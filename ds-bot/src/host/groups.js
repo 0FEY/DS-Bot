@@ -2923,7 +2923,7 @@ export function install(rt) {
     if (sessionId !== undefined) await rt.stopSubagents?.(sessionId)
     if (taskRunning) await rt.stopMemberRoomTasks?.(roomId, botId, 'stopped in group')
     if (turnRunning && sessionId !== undefined) {
-      const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
+      const agent = rt.liveAgent?.(sessionId) ?? await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId)
       agent?.cancel({ kind: 'user' })
     }
     rt.goalTaskReset?.(roomId, botId, 'Stopped by the user')

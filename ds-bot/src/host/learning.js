@@ -738,7 +738,12 @@ export function install(rt) {
     const id = agent?.id
     if (id === undefined) return
     started.delete(id)
-    noted.delete(id)
+    if (rt.isIdleUnloading?.(id) !== true) noted.delete(id)
+  })
+  ctx.on?.('workspace/session-archived', ({ sessionId }) => {
+    if (typeof sessionId !== 'string') return
+    started.delete(sessionId)
+    noted.delete(sessionId)
   })
 
   // The user's answer to a card. Serialized per proposal id so double-clicks or

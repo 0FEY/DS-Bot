@@ -2354,11 +2354,14 @@ export function install(rt) {
       ? [currentOf(owner)]
       : ownChatSessions(bot).filter(sid => rt.taskOwners?.get(sid)?.roomId === undefined)
     const name = owner.botId === undefined ? rt.roomOf(owner.roomId)?.name ?? owner.roomId : rt.botOf(owner.botId)?.name ?? owner.botId
+    const withLease = rt.withSessionLease ?? ((_id, fn) => fn())
     for (const sessionId of sessions) {
       if (sessionId === undefined || switches.has(sessionId) || readOnly()) continue
       try {
-        const agent = await rt.resolveAgent(sessionId)
-        if (isAgentIdle(agent) && await folderMove(agent) !== undefined) startSwitch(agent, { folder: true, idle: true })
+        await withLease(sessionId, async () => {
+          const agent = await rt.resolveAgent(sessionId)
+          if (isAgentIdle(agent) && await folderMove(agent) !== undefined) startSwitch(agent, { folder: true, idle: true })
+        })
       } catch (error) {
         rt.warn('ds-bot: %s did not move to its working folder: %s', name, error)
       }
@@ -2368,12 +2371,15 @@ export function install(rt) {
   // A Bot's new run mode reaches all its conversations at once: each part that is idle
   // moves on now, and one that is running at its next step (agent/pre-step).
   async function followEngine(botId) {
+    const withLease = rt.withSessionLease ?? ((_id, fn) => fn())
     for (const sessionId of [...ownChatSessions(rt.botOf(botId)), ...rt.groupSessionsOf(botId)]) {
       if (sessionId === undefined || switches.has(sessionId) || readOnly()) continue
       engineRetry.delete(sessionId)
       try {
-        const agent = await rt.resolveAgent(sessionId)
-        if (isAgentIdle(agent) && engineMoved(agent, placeOf(sessionId))) startSwitch(agent, { engine: true, idle: true })
+        await withLease(sessionId, async () => {
+          const agent = await rt.resolveAgent(sessionId)
+          if (isAgentIdle(agent) && engineMoved(agent, placeOf(sessionId))) startSwitch(agent, { engine: true, idle: true })
+        })
       } catch (error) {
         rt.warn('ds-bot: %s did not follow its run mode in %s: %s', rt.botOf(botId)?.name ?? botId, sessionId, error)
       }
@@ -2428,45 +2434,48 @@ export function install(rt) {
     if (switches.has(agent.id) || freshParts.has(agent.id) || checking.has(agent.id) || readOnly()) return
     if (lastTurnEnd(agent)?.data?.reason?.kind === 'error') return
     if (localPart(agent.session)) return checkLocal(agent)
-    // Twice in a row stopped by the route's window (nothing written, or a short answer
-    // far below any real output limit): the request is over the window the route really
-    // has, so the same size is not sent again. The part moves on the way an overflow
-    // moves it, without a note at that size.
-    if ((cutOffs.get(agent.id) ?? 0) >= 2) {
-      if (await canMakeRoom(agent) && startSwitch(agent, { cutoff: true, idle: true }) !== false) {
-        cutOffs.delete(agent.id)
-      }
-      return
-    }
-    const lines = await contextLines(agent.session)
-    const tokens = tokensOf(agent.session)
-    lowerPartBase(agent.id, tokens)
-    if (lines === undefined || tokens === undefined || tokens < lines.check || !grown(agent.id, tokens, lines)) return
-    const hard = tokens >= lines.hard
-    if (!hard && Date.now() < (noteFailures.get(agent.id)?.until ?? 0)) return
-    checking.add(agent.id)
-    try {
-      const pruned = await pruneToolResults(agent, { inTurn: false })
-      if (pruned.busy === true) return
-      if (pruned.pruned > 0) {
-        const afterPrune = tokensOf(agent.session)
-        if (afterPrune !== undefined && afterPrune < lines.check) {
-          partBase.set(agent.id, afterPrune)
-          return
+    const withLease = rt.withSessionLease ?? ((_id, fn) => fn())
+    return withLease(agent.id, async () => {
+      // Twice in a row stopped by the route's window (nothing written, or a short answer
+      // far below any real output limit): the request is over the window the route really
+      // has, so the same size is not sent again. The part moves on the way an overflow
+      // moves it, without a note at that size.
+      if ((cutOffs.get(agent.id) ?? 0) >= 2) {
+        if (await canMakeRoom(agent) && startSwitch(agent, { cutoff: true, idle: true }) !== false) {
+          cutOffs.delete(agent.id)
         }
+        return
       }
-      if (!isAgentIdle(agent)) return
-      const outcome = { overflow: false }
-      if (await decide(agent, { midTurn: false }) === 'compact') {
-        const condensed = await condense(agent, lines, { inTurn: false, outcome })
-        if (condensed !== false) return
+      const lines = await contextLines(agent.session)
+      const tokens = tokensOf(agent.session)
+      lowerPartBase(agent.id, tokens)
+      if (lines === undefined || tokens === undefined || tokens < lines.check || !grown(agent.id, tokens, lines)) return
+      const hard = tokens >= lines.hard
+      if (!hard && Date.now() < (noteFailures.get(agent.id)?.until ?? 0)) return
+      checking.add(agent.id)
+      try {
+        const pruned = await pruneToolResults(agent, { inTurn: false })
+        if (pruned.busy === true) return
+        if (pruned.pruned > 0) {
+          const afterPrune = tokensOf(agent.session)
+          if (afterPrune !== undefined && afterPrune < lines.check) {
+            partBase.set(agent.id, afterPrune)
+            return
+          }
+        }
+        if (!isAgentIdle(agent)) return
+        const outcome = { overflow: false }
+        if (await decide(agent, { midTurn: false }) === 'compact') {
+          const condensed = await condense(agent, lines, { inTurn: false, outcome })
+          if (condensed !== false) return
+        }
+        if (switches.has(agent.id) || !isAgentIdle(agent)) return
+        if (!await canMakeRoom(agent)) return
+        startSwitch(agent, { hard: (tokensOf(agent.session) ?? tokens) >= lines.hard || outcome.overflow, ...(outcome.overflow ? { overflow: true } : {}), idle: true })
+      } finally {
+        checking.delete(agent.id)
       }
-      if (switches.has(agent.id) || !isAgentIdle(agent)) return
-      if (!await canMakeRoom(agent)) return
-      startSwitch(agent, { hard: (tokensOf(agent.session) ?? tokens) >= lines.hard || outcome.overflow, ...(outcome.overflow ? { overflow: true } : {}), idle: true })
-    } finally {
-      checking.delete(agent.id)
-    }
+    })
   }
 
   // A part on a local agent CLI, at the end of a turn. The CLI also condenses on its
@@ -2474,41 +2483,44 @@ export function install(rt) {
   // steward decides as well, so the part moves on at a stopping point instead of being
   // condensed again and again; the compactions so far make a fresh part likelier.
   async function checkLocal(agent) {
-    const context = rt.localAgentContext?.(agent.id)
-    const lines = await contextLines(agent.session).catch(() => undefined)
-    if (context === undefined || lines === undefined) return
-    const tokens = context.used
-    lowerPartBase(agent.id, tokens)
-    const condensed = context.compactions > (cliCompactions.get(agent.id) ?? 0)
-    cliCompactions.set(agent.id, context.compactions)
-    // Condensed past the check line and still there: a checkpoint that did not make
-    // room, so the part moves on.
-    if (condensedUnmeasured.has(agent.id) && tokens !== undefined) {
-      if (tokens >= lines.check) {
-        if (await canMakeRoom(agent) && startSwitch(agent, { hard: tokens >= lines.hard, idle: true }) !== false) {
-          condensedUnmeasured.delete(agent.id)
-        }
-        return
-      }
-      condensedUnmeasured.delete(agent.id)
-    }
-    const past = tokens !== undefined && tokens >= lines.check && grown(agent.id, tokens, lines)
-    if (!past && !condensed) return
-    checking.add(agent.id)
-    try {
-      if (await decide(agent, { midTurn: false }) === 'compact') {
-        // The CLI has just condensed: there is nothing more to do until it grows.
-        if (!past) {
-          partBase.set(agent.id, tokens ?? 0)
+    const withLease = rt.withSessionLease ?? ((_id, fn) => fn())
+    return withLease(agent.id, async () => {
+      const context = rt.localAgentContext?.(agent.id)
+      const lines = await contextLines(agent.session).catch(() => undefined)
+      if (context === undefined || lines === undefined) return
+      const tokens = context.used
+      lowerPartBase(agent.id, tokens)
+      const condensed = context.compactions > (cliCompactions.get(agent.id) ?? 0)
+      cliCompactions.set(agent.id, context.compactions)
+      // Condensed past the check line and still there: a checkpoint that did not make
+      // room, so the part moves on.
+      if (condensedUnmeasured.has(agent.id) && tokens !== undefined) {
+        if (tokens >= lines.check) {
+          if (await canMakeRoom(agent) && startSwitch(agent, { hard: tokens >= lines.hard, idle: true }) !== false) {
+            condensedUnmeasured.delete(agent.id)
+          }
           return
         }
-        if (await condense(agent, lines, { inTurn: false }) !== false) return
+        condensedUnmeasured.delete(agent.id)
       }
-      if (switches.has(agent.id) || !isAgentIdle(agent) || !await canMakeRoom(agent)) return
-      startSwitch(agent, { hard: (sizeOf(agent.session) ?? tokens ?? 0) >= lines.hard, idle: true })
-    } finally {
-      checking.delete(agent.id)
-    }
+      const past = tokens !== undefined && tokens >= lines.check && grown(agent.id, tokens, lines)
+      if (!past && !condensed) return
+      checking.add(agent.id)
+      try {
+        if (await decide(agent, { midTurn: false }) === 'compact') {
+          // The CLI has just condensed: there is nothing more to do until it grows.
+          if (!past) {
+            partBase.set(agent.id, tokens ?? 0)
+            return
+          }
+          if (await condense(agent, lines, { inTurn: false }) !== false) return
+        }
+        if (switches.has(agent.id) || !isAgentIdle(agent) || !await canMakeRoom(agent)) return
+        startSwitch(agent, { hard: (sizeOf(agent.session) ?? tokens ?? 0) >= lines.hard, idle: true })
+      } finally {
+        checking.delete(agent.id)
+      }
+    })
   }
 
   // The newest turn/end among the Session's last events in memory.
@@ -2544,7 +2556,7 @@ export function install(rt) {
   }
   ctx.on('workspace/session-stop', keepCurrent)
   ctx.on('workspace/session-activity', (request, next) => {
-    keepCurrent(request)
+    if (rt.isCheckingIdleActivity?.(request?.sessionId) !== true) keepCurrent(request)
     return next()
   })
 
@@ -3169,5 +3181,5 @@ export function install(rt) {
     if (id !== undefined && !rt.isBotSession?.(id) && rt.roomOf?.(id) === undefined) forgetSessionParts(id)
   })
 
-  Object.assign(rt, { clock, partsOf, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, isSwitchingPart: id => switches.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), sessionTokens: session => tokensOf(session), switchJobs: () => switches.values() })
+  Object.assign(rt, { clock, partsOf, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), sessionTokens: session => tokensOf(session), switchJobs: () => switches.values() })
 }
