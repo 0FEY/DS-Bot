@@ -87,7 +87,7 @@ export async function reviewContext(rt, owner, signal) {
     let pending
     if (rt.readSessionInbox !== undefined) {
       const state = await rt.readSessionInbox(id)
-      const matchedId = state?.live ? state.agent?.session?.id : state?.header?.id
+      const matchedId = state?.agent?.session?.id ?? state?.session?.id ?? state?.header?.id
       if (state === undefined || matchedId !== id || state.inboxPresent === false) {
         throw new Error('An approval context Session is unavailable; review manually')
       }
