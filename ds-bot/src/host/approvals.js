@@ -110,18 +110,29 @@ export function install(rt) {
 
   async function ownerOf(agent) {
     const sessionId = sessionOf(agent)
-    let current = agent
+    let id = sessionId
+    let header = agent?.session?.header
     const seen = new Set()
-    while (current && seen.size < 16) {
-      const id = sessionOf(current)
-      if (id === undefined || seen.has(id)) break
+    while (id !== undefined && seen.size < 16) {
+      if (seen.has(id)) break
       seen.add(id)
       const owner = ownerAt(sessionId, id, seen)
       if (owner) return owner
-      const parent = current.session?.header?.parentSession
-      if (!parent || current.session.header.origin !== 'subagent') break
-      current = await rt.resolveAgent(parent).catch(() => undefined)
-      if (sessionOf(current) !== parent) break
+      const parent = header?.parentSession
+      if (!parent || header?.origin !== 'subagent') break
+      const nextHeader = rt.readSessionHeader !== undefined
+        ? await rt.readSessionHeader(parent).catch(() => undefined)
+        : (await rt.resolveAgent(parent).catch(() => undefined))?.session?.header
+      if (nextHeader === undefined) {
+        const live = await rt.resolveLiveAgent?.(parent)
+        if (sessionOf(live) !== parent) break
+        id = parent
+        header = live.session?.header
+      } else {
+        if (nextHeader.id !== undefined && nextHeader.id !== parent) break
+        id = parent
+        header = nextHeader
+      }
     }
     return undefined
   }
@@ -275,6 +286,11 @@ export function install(rt) {
   const approvalsView = () => [...pending.values()].map(view)
   const approvalReviewsView = () => rt.state.approvalReviews ?? []
   const waitsForApproval = sessionId => [...pending.values()].some(entry => entry.sessionId === sessionId)
+  const hasPendingApproval = sessionId => [...pending.values()].some(
+    entry => entry.sessionId === sessionId
+      || entry.ownerSessionId === sessionId
+      || entry.lineageSessionIds?.includes(sessionId),
+  )
   function answerApproval(id, choice) {
     const entry = pending.get(String(id ?? ''))
     if (!entry?.answer) throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
@@ -299,5 +315,5 @@ export function install(rt) {
     actionScope.disable()
   }, 'ds-bot: approval review')
   const onApproval = listener => { approvalListeners.add(listener); return () => approvalListeners.delete(listener) }
-  Object.assign(rt, { approvalsView, approvalReviewsView, waitsForApproval, answerApproval, cancelApprovals, cancelApprovalReviews, onApproval, requestActionApproval })
+  Object.assign(rt, { approvalsView, approvalReviewsView, waitsForApproval, hasPendingApproval, answerApproval, cancelApprovals, cancelApprovalReviews, onApproval, requestActionApproval })
 }

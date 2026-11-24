@@ -460,8 +460,11 @@ export function install(rt) {
     }
     if (fresh.length === 0) return active
     const target = sessionFor(sessionId, fresh[0].args)
-    const agent = await rt.resolveAgent(target)
-    const waiting = new Set([...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])].map(message => message.source?.exchangeId))
+    const inbox = rt.readSessionInbox !== undefined
+      ? await rt.readSessionInbox(target)
+      : await rt.resolveAgent(target).then(agent => ({ nextStep: agent.inbox?.nextStep ?? [], nextTurn: agent.inbox?.nextTurn ?? [] }))
+    if (inbox === undefined) throw Object.assign(new Error(`session "${target}" not found`), { code: 'session/not-found' })
+    const waiting = new Set([...(inbox.nextStep ?? []), ...(inbox.nextTurn ?? [])].map(message => message.source?.exchangeId))
     for (const { args } of fresh) {
       const dest = sessionFor(sessionId, args)
       if (waiting.has(args.exchangeId)) {
@@ -718,8 +721,10 @@ export function install(rt) {
       ...(Array.isArray(room.log) ? room.log : []),
     ]
     const roomSessionId = rt.sessionOfRoom?.(room) ?? room.sessionId ?? room.id
-    const roomAgent = await rt.resolveAgent(roomSessionId).catch(() => undefined)
-    const queuedPosts = [...(roomAgent?.inbox?.nextStep ?? []), ...(roomAgent?.inbox?.nextTurn ?? [])]
+    const roomInbox = rt.readSessionInbox !== undefined
+      ? await rt.readSessionInbox(roomSessionId).catch(() => undefined)
+      : await rt.resolveAgent(roomSessionId).then(agent => ({ nextStep: agent?.inbox?.nextStep ?? [], nextTurn: agent?.inbox?.nextTurn ?? [] }), () => undefined)
+    const queuedPosts = [...(roomInbox?.nextStep ?? []), ...(roomInbox?.nextTurn ?? [])]
       .filter(msg => msg?.source?.kind === SOURCE_KIND && msg.source.role === 'post' && msg.source.senderSessionId === bot.id)
     const info = record.trigger ?? { role: 'room', roomId: room.id }
     const isMemberFailureLine = (line, botId) => (line?.about === botId || line?.botId === botId)
@@ -828,7 +833,9 @@ export function install(rt) {
           }
         }
       }
-      const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+      const inbox = rt.readSessionInbox !== undefined
+        ? await rt.readSessionInbox(sessionId).catch(() => undefined)
+        : await rt.resolveAgent(sessionId).then(agent => ({ nextStep: agent?.inbox?.nextStep ?? [], nextTurn: agent?.inbox?.nextTurn ?? [] }), () => undefined)
       const saved = turn.messages?.[exchangeId]
       const content = Array.isArray(saved?.content) ? saved.content : []
       const text = typeof saved?.text === 'string'
@@ -849,7 +856,7 @@ export function install(rt) {
         ...(liveEntry?.carry?.later ?? []).map(later => later?.info),
       ]
       const alreadyHandedBack = rt.unreadOf?.(sessionId)?.some(args => args.exchangeId === exchangeId) === true
-        || [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]
+        || [...(inbox?.nextStep ?? []), ...(inbox?.nextTurn ?? [])]
           .some(message => message?.source?.exchangeId === exchangeId
             || message?.source?.joined?.some(item => item?.info?.exchangeId === exchangeId))
         || liveHeld.some(item => item?.exchangeId === exchangeId)
@@ -1092,27 +1099,34 @@ export function install(rt) {
 
         let blockedByAgent = false
         for (const sid of syncCheck.inspectSids) {
-          let agent
+          let inbox
           try {
-            agent = await rt.resolveAgent(sid)
+            inbox = rt.readSessionInbox !== undefined
+              ? await rt.readSessionInbox(sid)
+              : await rt.resolveAgent(sid).then(agent => (agent === undefined ? undefined : {
+                  status: agent.status,
+                  inboxPresent: true,
+                  nextStep: agent.inbox?.nextStep ?? [],
+                  nextTurn: agent.inbox?.nextTurn ?? [],
+                }))
           } catch (error) {
             if (error?.code === 'plugin/disposed') return totalSettled
             blockedByAgent = true
             break
           }
-          if (agent === undefined) {
+          if (inbox === undefined || inbox.inboxPresent === false) {
             blockedByAgent = true
             break
           }
-          if (agent.status === 'running') {
+          if (inbox.status === 'running') {
             const liveEntry = rt.live?.get(sid)
             if (liveEntry?.turn === undefined || liveEntry.info === undefined || liveHeldMatchesWork(liveEntry, workId)) {
               blockedByAgent = true
               break
             }
           }
-          const hasMatchingInbox = (agent.inbox?.nextTurn ?? []).some(msg => sourceMatchesWork(msg?.source, workId))
-            || (agent.inbox?.nextStep ?? []).some(msg => isWakingNextStepMsg(msg) && sourceMatchesWork(msg?.source, workId))
+          const hasMatchingInbox = (inbox.nextTurn ?? []).some(msg => sourceMatchesWork(msg?.source, workId))
+            || (inbox.nextStep ?? []).some(msg => isWakingNextStepMsg(msg) && sourceMatchesWork(msg?.source, workId))
           if (hasMatchingInbox) {
             blockedByAgent = true
             break
@@ -1153,10 +1167,14 @@ export function install(rt) {
                 ?? (current.fromPart === undefined ? undefined : threadCurrentOfPart(parentBot, current.fromPart))
                 ?? (parent.toSession === undefined ? undefined : threadCurrentOfPart(parentBot, parent.toSession))
                 ?? rt.chatOf(parentBotId)
-              const parentAgent = parentSid === undefined ? undefined : await rt.resolveAgent(parentSid).catch(() => undefined)
+              const parentInbox = parentSid === undefined
+                ? undefined
+                : (rt.readSessionInbox !== undefined
+                    ? await rt.readSessionInbox(parentSid).catch(() => undefined)
+                    : await rt.resolveAgent(parentSid).then(agent => ({ nextStep: agent?.inbox?.nextStep ?? [], nextTurn: agent?.inbox?.nextTurn ?? [] }), () => undefined))
               const replyAlreadyQueued = (rt.unreadOf?.(parentSid) ?? []).some(args => args?.replyTo === workId)
-                || (parentAgent?.inbox?.nextTurn ?? []).some(msg => msg?.source?.replyTo === workId)
-                || (parentAgent?.inbox?.nextStep ?? []).some(msg => isWakingNextStepMsg(msg) && msg?.source?.replyTo === workId)
+                || (parentInbox?.nextTurn ?? []).some(msg => msg?.source?.replyTo === workId)
+                || (parentInbox?.nextStep ?? []).some(msg => isWakingNextStepMsg(msg) && msg?.source?.replyTo === workId)
                 || liveHeldMatchesWork(rt.live?.get(parentSid), workId)
               wokenWorks.add(parentId)
               if (!replyAlreadyQueued) {
@@ -1191,10 +1209,14 @@ export function install(rt) {
             const task = taskThread?.thread === 'task' ? callerBot.tasks?.[taskThread.index] : undefined
             if (task !== undefined && isActiveTask(task)) {
               const taskSid = threadCurrentOfPart(callerBot, current.fromPart) ?? task.sessionId
-              const taskAgent = taskSid === undefined ? undefined : await rt.resolveAgent(taskSid).catch(() => undefined)
+              const taskInbox = taskSid === undefined
+                ? undefined
+                : (rt.readSessionInbox !== undefined
+                    ? await rt.readSessionInbox(taskSid).catch(() => undefined)
+                    : await rt.resolveAgent(taskSid).then(agent => ({ nextStep: agent?.inbox?.nextStep ?? [], nextTurn: agent?.inbox?.nextTurn ?? [] }), () => undefined))
               const replyAlreadyQueued = (rt.unreadOf?.(taskSid) ?? []).some(args => args?.replyTo === workId)
-                || (taskAgent?.inbox?.nextTurn ?? []).some(msg => msg?.source?.replyTo === workId)
-                || (taskAgent?.inbox?.nextStep ?? []).some(msg => isWakingNextStepMsg(msg) && msg?.source?.replyTo === workId)
+                || (taskInbox?.nextTurn ?? []).some(msg => msg?.source?.replyTo === workId)
+                || (taskInbox?.nextStep ?? []).some(msg => isWakingNextStepMsg(msg) && msg?.source?.replyTo === workId)
                 || liveHeldMatchesWork(rt.live?.get(taskSid), workId)
               if (!replyAlreadyQueued) {
                 const long = replyText.length > MESSAGE_INLINE_MAX
@@ -1280,8 +1302,9 @@ export function install(rt) {
           await settleEnded(sessionId, record, first)
           continue
         }
-        // Still running: noted again, as if it had started here.
-        if (first === undefined && (await rt.resolveAgent(sessionId).catch(() => undefined))?.status === 'running') {
+        // Still running: noted again, as if it had started here. A cold Session is
+        // always idle on resume, so only an already-live Agent can still be running.
+        if (first === undefined && (await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined))?.status === 'running') {
           update(sessionId, () => record)
           keepTaskSessions.add(sessionId)
           const activeWork = record.trigger === undefined ? undefined : rt.workOf?.(record.trigger)

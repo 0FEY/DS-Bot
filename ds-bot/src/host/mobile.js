@@ -362,13 +362,10 @@ export function install(rt) {
     const index = Number.isInteger(cursor?.part) ? cursor.part : parts.length - 1
     if (index < 0 || index >= parts.length) return { roomId: room.id, items: [], cursor: null, running: false, speaking: null }
     const part = parts[index]
-    const agent = await rt.resolveAgent(part.sessionId).catch((error) => {
-      if (index === parts.length - 1) throw error
-      return undefined
-    })
+    const live = rt.liveAgent?.(part.sessionId)
     const page = await ctx.sessionController.page({
       address: { kind: 'session', sessionId: part.sessionId },
-      ...(agent ? { throughSeq: Number(agent.session.seq) - 1 } : {}),
+      ...(live ? { throughSeq: Number(live.session.seq) - 1 } : {}),
       ...(Number.isInteger(cursor?.beforeSeq) ? { beforeSeq: cursor.beforeSeq } : {}),
       maxMessages: ROOM_PAGE,
     }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
@@ -675,8 +672,10 @@ export function install(rt) {
       : (sessionId === botId && pastOwner === undefined && !rt.chatOwners.has(sessionId)
         ? rt.chatOf(botId) ?? sessionId
         : sessionId)
-    const agent = await rt.resolveAgent(targetSessionId).catch(() => undefined)
-    const baseDir = rt.sessionFolder?.(agent?.session) ?? rt.workDirOf?.({ botId, roomId: room?.id }) ?? rt.teamFolder?.() ?? rt.defaultTeamFolder?.()
+    const readDir = async (id) => (rt.readSessionFolder !== undefined
+      ? rt.readSessionFolder(id).catch(() => undefined)
+      : rt.resolveAgent(id).then(agent => rt.sessionFolder?.(agent?.session), () => undefined))
+    const baseDir = await readDir(targetSessionId) ?? rt.workDirOf?.({ botId, roomId: room?.id }) ?? rt.teamFolder?.() ?? rt.defaultTeamFolder?.()
     if (!baseDir) throw Object.assign(new Error('Workspace unavailable'), { code: 'bot/not-found' })
     const realBase = await (rt.realBeyond?.(baseDir) ?? rt.real(baseDir))
     const candidate = resolve(realBase, cleanPath)
@@ -718,8 +717,7 @@ export function install(rt) {
           ] : []),
         ])
         for (const partSessionId of partIds) {
-          const partAgent = await rt.resolveAgent(partSessionId).catch(() => undefined)
-          const partDir = rt.sessionFolder?.(partAgent?.session)
+          const partDir = await readDir(partSessionId)
           if (partDir && within(realPath, await rt.real(partDir))) { allowed = true; break }
         }
       }

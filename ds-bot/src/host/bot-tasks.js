@@ -754,9 +754,11 @@ export function install(rt) {
       .trim()
     const failure = reason?.kind === 'error' ? turnFailure(reason.error) : undefined
     if (reason?.kind !== 'error' && reason?.kind !== 'aborted') {
-      const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+      const inbox = rt.readSessionInbox !== undefined
+        ? await rt.readSessionInbox(sessionId).catch(() => undefined)
+        : await rt.resolveAgent(sessionId).then(agent => ({ nextStep: agent?.inbox?.nextStep ?? [], nextTurn: agent?.inbox?.nextTurn ?? [] }), () => undefined)
       // A child work can already be closed while its reply still waits for replay.
-      if (hasWakingInboxInput(agent) || rt.unreadOf?.(sessionId)?.length > 0) return false
+      if (hasWakingInboxInput(inbox ? { inbox } : undefined) || rt.unreadOf?.(sessionId)?.length > 0) return false
     }
     await handleTurnEnd(bot, task, reason, failure, said)
     return true
@@ -782,8 +784,10 @@ export function install(rt) {
         if (state.switching?.[sid] !== undefined || rt.isSwitchingPart?.(sid)) continue
         if ((rt.runningJobs?.(sid)?.length ?? 0) > 0) continue
         if ((rt.unreadOf?.(sid)?.length ?? 0) > 0) continue
-        const agent = await rt.resolveAgent(sid).catch(() => undefined)
-        if (agent?.status === 'running' || hasWakingInboxInput(agent)) continue
+        const inbox = rt.readSessionInbox !== undefined
+          ? await rt.readSessionInbox(sid).catch(() => undefined)
+          : await rt.resolveAgent(sid).then(agent => ({ status: agent?.status, nextStep: agent?.inbox?.nextStep ?? [], nextTurn: agent?.inbox?.nextTurn ?? [] }), () => undefined)
+        if (inbox?.status === 'running' || hasWakingInboxInput(inbox ? { inbox } : undefined)) continue
         if (hasOpenOutgoingWorks(bot, task) || isAwaitingHandoffInput(task)) {
           if (task.status !== 'waiting_work') {
             task.status = 'waiting_work'
@@ -847,8 +851,21 @@ export function install(rt) {
           let admittedElsewhere = false
           for (const sid of movedSids) {
             if (sid === targetSid) continue
-            const movedAgent = ctx.get('agents')?.get(sid) ?? await rt.resolveAgent(sid).catch(() => undefined)
-            if (isAdmittedOn(movedAgent, id) || (entry.source?.rpcId !== undefined && isAdmittedOn(movedAgent, entry.source.rpcId))) {
+            const liveMoved = ctx.get('agents')?.get(sid)
+            let movedView = liveMoved
+            if (movedView === undefined && rt.readSessionInbox !== undefined) {
+              const cold = await rt.readSessionInbox(sid, { includeEvents: true }).catch(() => undefined)
+              if (cold !== undefined) {
+                movedView = cold.agent ?? {
+                  id: sid,
+                  inbox: { nextStep: cold.nextStep, nextTurn: cold.nextTurn },
+                  session: { id: sid, snapshotEvents: () => cold.events ?? [] },
+                }
+              }
+            } else if (movedView === undefined) {
+              movedView = await rt.resolveAgent(sid).catch(() => undefined)
+            }
+            if (isAdmittedOn(movedView, id) || (entry.source?.rpcId !== undefined && isAdmittedOn(movedView, entry.source.rpcId))) {
               admittedElsewhere = true
               break
             }
@@ -1725,8 +1742,21 @@ export function install(rt) {
       const header = `${task.id} · ${task.title} · ${statusOf(task)}`
       const saved = readReportFile(task.reportFile)
       if (saved !== undefined) return `${header}\n\n${saved}`
-      const agent = ctx.get('agents')?.get(task.sessionId) ?? await rt.resolveAgent(task.sessionId).catch(() => undefined)
-      const latest = agent !== undefined ? lastReplyOf(agent.session, task.workDir) : ''
+      let latest = ''
+      const liveTask = ctx.get('agents')?.get(task.sessionId)
+      if (liveTask !== undefined) {
+        latest = lastReplyOf(liveTask.session, task.workDir)
+      } else {
+        const inspected = rt.inspectSession !== undefined
+          ? await rt.inspectSession(task.sessionId, session => lastReplyOf(session, task.workDir)).catch(() => undefined)
+          : undefined
+        if (inspected?.ok) {
+          latest = inspected.value
+        } else {
+          const agent = await rt.resolveAgent(task.sessionId).catch(() => undefined)
+          if (agent !== undefined) latest = lastReplyOf(agent.session, task.workDir)
+        }
+      }
       if (latest !== '') return `${header}\n\n${latest}`
       if (task.summary) return `${header}\n\n${task.summary}`
       if (task.error) return `${header}\n\nError: ${task.error}`

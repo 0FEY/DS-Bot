@@ -460,7 +460,7 @@ export function install(rt) {
         try { childAgent.cancel?.({ kind: 'user' }) } catch {}
       }
     }
-    const parent = await rt.resolveAgent(sessionId).catch(() => undefined)
+    const parent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
     for (const message of [...(parent?.inbox?.nextStep ?? []), ...(parent?.inbox?.nextTurn ?? [])]) {
       if (message?.source?.kind === 'subagent-settled' || stoppedSubagents.has(message?.source?.senderSessionId)) {
         parent.inbox.remove(message.id)
@@ -528,7 +528,7 @@ export function install(rt) {
     if (groupOwner !== undefined) {
       await rt.stopMemberRoomTasks?.(groupOwner.roomId, groupOwner.botId, 'group round stopped')
     }
-    const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+    const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
     if (agent === undefined) return
     const entry = live.get(sessionId)
     if (entry?.turn !== undefined && entry.info?.exchangeId === exchangeId) {
@@ -555,7 +555,7 @@ export function install(rt) {
     await rt.load()
     const running = (rt.agentById?.(agentId)?.sessions ?? []).filter(id => live.get(id)?.turn !== undefined)
     for (const sessionId of running) {
-      const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+      const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
       agent?.cancel?.({ kind: 'user' })
     }
     return running.length > 0
@@ -572,7 +572,7 @@ export function install(rt) {
     if (!turnRunning && !subRunning) return false
     await stopSubagents(sessionId)
     if (turnRunning) {
-      const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+      const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
       agent?.cancel?.({ kind: 'user' })
     }
     return true
@@ -740,7 +740,7 @@ export function install(rt) {
       const entry = live.get(id)
       const held = [entry?.info, entry?.pending, ...(entry?.joined ?? []).map(joined => joined.info)]
       if (entry?.turn !== undefined) {
-        const agent = await rt.resolveAgent(id).catch(() => undefined)
+        const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(id).catch(() => undefined)
         held.push(...[...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])].map(message => message.source))
       }
       for (const source of held) {
@@ -1260,7 +1260,7 @@ export function install(rt) {
           }
           if (stoppedSubagentParents.has(id) || (childId !== undefined && stoppedSubagents.has(childId))) {
             entry.suppressedSubagent = true
-            void rt.resolveAgent(id).then(agent => agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })).catch(() => {})
+            void (rt.resolveLiveAgent ?? rt.resolveAgent)(id).then(agent => agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })).catch(() => {})
             break
           }
           // An ending the lifecycle event never brought here (a reload lost it) still
@@ -1462,7 +1462,7 @@ export function install(rt) {
         if (stoppedSubagentParents.has(id)) {
           for (const inserted of event.data?.inserted ?? []) {
             if (inserted?.source?.kind === 'subagent-settled' || stoppedSubagents.has(inserted?.source?.senderSessionId)) {
-              void rt.resolveAgent(id).then(agent => agent?.inbox?.remove(inserted.id)).catch(() => {})
+              void (rt.resolveLiveAgent ?? rt.resolveAgent)(id).then(agent => agent?.inbox?.remove(inserted.id)).catch(() => {})
             }
           }
         }

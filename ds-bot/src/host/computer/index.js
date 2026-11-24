@@ -358,8 +358,10 @@ export function install(rt) {
     windowTokens.delete(id)
     winGeo.delete(id)
     if (typeof id === 'string') {
-      for (const key of sessionDecisions.keys()) {
-        if (key.endsWith(`:${id}`)) sessionDecisions.delete(key)
+      if (rt.isIdleUnloading?.(id) !== true) {
+        for (const key of sessionDecisions.keys()) {
+          if (key.endsWith(`:${id}`)) sessionDecisions.delete(key)
+        }
       }
       const prefix = `${id}|`
       lastWindowOf.delete(id)
@@ -1416,6 +1418,37 @@ export function install(rt) {
     }
   }
 
+  rt.isComputerBusy = (botId, sessionId) => {
+    if (typeof sessionId === 'string' && sessionId !== '') {
+      for (const call of inFlight.values()) if (call.sessionId === sessionId) return true
+      for (const ask of pendingAsks.values()) if (ask.sessionId === sessionId) return true
+    }
+    if (typeof botId === 'string' && botId !== '') {
+      if (holds.has(botId)) return true
+      if (leases.ofBot(botId).length > 0) return true
+      for (const call of inFlight.values()) if (call.botId === botId) return true
+      for (const ask of pendingAsks.values()) if (ask.botId === botId) return true
+    }
+    return false
+  }
+  const forgetSessionComputer = (id) => {
+    if (typeof id !== 'string' || id === '') return
+    sessionApps.delete(id)
+    windowTokens.delete(id)
+    winGeo.delete(id)
+    for (const key of sessionDecisions.keys()) {
+      if (key.endsWith(`:${id}`)) sessionDecisions.delete(key)
+    }
+    const prefix = `${id}|`
+    lastWindowOf.delete(id)
+    for (const key of lastWindowOf.keys()) {
+      if (key.startsWith(prefix)) lastWindowOf.delete(key)
+    }
+  }
+  rt.forgetSessionComputer = forgetSessionComputer
+  const offArchived = ctx.on?.('workspace/session-archived', ({ sessionId }) => {
+    forgetSessionComputer(sessionId)
+  })
   const offBotDelete = typeof rt.onBotDelete === 'function'
     ? rt.onBotDelete((botId) => {
       abortCalls(botId)
@@ -1436,6 +1469,7 @@ export function install(rt) {
   ctx.effect(() => () => {
     stopped = true
     offSaved?.()
+    offArchived?.()
     offBotDelete?.()
     leases.dispose()
     rt.closeComputerWaiters()

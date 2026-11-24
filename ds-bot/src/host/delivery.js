@@ -8,16 +8,6 @@ import { sameConversation, threadCurrentOfPart } from './threads.js'
 export function install(rt) {
   const { ctx, state } = rt
 
-  const resolveAgent = async (sessionId) => {
-    if (ctx.fiber?.uid === null || ctx.sessionController === undefined) {
-      throw Object.assign(new Error('Plugin context is inactive'), { code: 'plugin/disposed' })
-    }
-    const resolved = await ctx.sessionController.resolveAgent(sessionId)
-    if ('error' in resolved) throw Object.assign(new Error(resolved.error?.message ?? 'Session unavailable'), { code: resolved.error?.code })
-    rt.hideBotUnusedTools(resolved.agent)
-    return resolved.agent
-  }
-
   const headerFor = (role, fromName, roomName, audience, note, deferred = false, { resumed = false, retried = false, resent = false, abandoned = false, abandonedReason, asker, workRef } = {}) => {
     const label = note ?? 'new message'
     const reportLabel = note ?? 'replies to your post'
@@ -135,35 +125,38 @@ export function install(rt) {
     if (message?.id !== undefined) pendingIds.add(message.id)
     return true
   }
+  const withLease = (sessionId, fn) => (rt.withSessionLease ? rt.withSessionLease(sessionId, fn) : fn())
   async function flushSilentNotes(sessionId, { rethrow = false } = {}) {
     if (!pendingSilent.has(sessionId) || flushingSilent.has(sessionId)) return
     if (rt.live?.get(sessionId)?.turn !== undefined) return
     flushingSilent.add(sessionId)
     let queued
     try {
-      const agent = await resolveAgent(sessionId).catch(() => undefined)
-      if (agent === undefined) {
-        if (rt.selfOf?.(sessionId) === undefined) {
-          pendingSilent.delete(sessionId)
-          syncSilent(sessionId)
+      await withLease(sessionId, async () => {
+        const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+        if (agent === undefined) {
+          if (rt.selfOf?.(sessionId) === undefined) {
+            pendingSilent.delete(sessionId)
+            syncSilent(sessionId)
+          }
+          return
         }
-        return
-      }
-      if (isBusyAgent(agent, sessionId)) {
-        if (typeof agent.whenIdle === 'function') {
-          void Promise.resolve(agent.whenIdle()).then(() => flushSilentNotes(sessionId)).catch(() => {})
+        if (isBusyAgent(agent, sessionId)) {
+          if (typeof agent.whenIdle === 'function') {
+            void Promise.resolve(agent.whenIdle()).then(() => flushSilentNotes(sessionId)).catch(() => {})
+          }
+          return
         }
-        return
-      }
-      queued = pendingSilent.get(sessionId)
-      if (queued === undefined || queued.length === 0) return
-      pendingSilent.delete(sessionId)
-      const pendingIds = pendingMessageIds(agent)
-      for (const entry of queued) injectIfNotPending(agent, entry.message, pendingIds)
-      await ctx.sessions.flush(agent.session)
-      syncSilent(sessionId)
-      void markSilentDelivered(queued, sessionId)
-      queued = undefined
+        queued = pendingSilent.get(sessionId)
+        if (queued === undefined || queued.length === 0) return
+        pendingSilent.delete(sessionId)
+        const pendingIds = pendingMessageIds(agent)
+        for (const entry of queued) injectIfNotPending(agent, entry.message, pendingIds)
+        await ctx.sessions.flush(agent.session)
+        syncSilent(sessionId)
+        void markSilentDelivered(queued, sessionId)
+        queued = undefined
+      })
     } catch (error) {
       if (queued !== undefined && queued.length > 0) putBackSilentNotes(sessionId, queued)
       if (rethrow) throw error
@@ -516,54 +509,56 @@ export function install(rt) {
         rt.ledger.append(book, { id: exchangeId, from: fromId ?? 'user', to: toId, role, text, time: Date.now(), ...(resolvedWorkRef ? { workRef: resolvedWorkRef } : {}), ...(length !== undefined ? { length, files } : {}), ...(replyTo ? { replyTo } : {}), ...(audience === 'user' ? { audience } : {}), ...(roomId ? { roomId } : {}) })
         await rt.ledger.written(book)
       }
-      await rt.ensureCapabilities(targetSessionId)
-      const agent = await resolveAgent(targetSessionId)
-      // A non-waking note/cancel injects model-facing context ONLY while the target is idle
-      // (buffering until idle if the target is currently running, so DSH never runs an extra
-      // model step or starts a spurious turn). A steered message cuts into a running turn at
-      // its next step; a follow-up queues.
-      const message = createUserMessage({
-        content: [
-          { type: 'text', text: `${headerFor(role, fromName, room?.name, audience, note, deferred, { resumed, retried, resent, abandoned, abandonedReason, asker, workRef: resolvedWorkRef })}\n${text}` },
-          ...images.map(attachment => ({ type: 'image', attachment })),
-          ...files.map(attachment => ({ type: 'file', attachment })),
-        ],
-        source,
-      })
-      if (wake === false) {
-        if (afterCancel && isBusyAgent(agent, targetSessionId)) await waitIdleBriefly(agent)
-        const injected = injectSilent(targetSessionId, message, agent, ledgerMeta)
-        enqueued = true
-        if (injected) {
-          await ctx.sessions.flush(agent.session)
-        } else {
-          // Buffered until idle / next pre-step: pair-ledger 'delivered' is written once flushed.
-          deliveredNow = false
-        }
-      } else {
-        const takenSilent = !isBusyAgent(agent, targetSessionId) && pendingSilent.has(targetSessionId)
-          ? takeSilentEntries(targetSessionId)
-          : []
-        let woke = false
-        try {
-          const pendingIds = pendingMessageIds(agent)
-          for (const entry of takenSilent) injectIfNotPending(agent, entry.message, pendingIds)
-          if (steer) agent.steer(message)
-          else agent.followup(message)
-          woke = true
+      await withLease(targetSessionId, async () => {
+        await rt.ensureCapabilities(targetSessionId)
+        const agent = await rt.resolveAgent(targetSessionId)
+        // A non-waking note/cancel injects model-facing context ONLY while the target is idle
+        // (buffering until idle if the target is currently running, so DSH never runs an extra
+        // model step or starts a spurious turn). A steered message cuts into a running turn at
+        // its next step; a follow-up queues.
+        const message = createUserMessage({
+          content: [
+            { type: 'text', text: `${headerFor(role, fromName, room?.name, audience, note, deferred, { resumed, retried, resent, abandoned, abandonedReason, asker, workRef: resolvedWorkRef })}\n${text}` },
+            ...images.map(attachment => ({ type: 'image', attachment })),
+            ...files.map(attachment => ({ type: 'file', attachment })),
+          ],
+          source,
+        })
+        if (wake === false) {
+          if (afterCancel && isBusyAgent(agent, targetSessionId)) await waitIdleBriefly(agent)
+          const injected = injectSilent(targetSessionId, message, agent, ledgerMeta)
           enqueued = true
-          await ctx.sessions.flush(agent.session)
-        } catch (error) {
-          // Restore silent notes only if the waking call itself never ran; once steer/followup
-          // woke the turn, already-injected notes sit in the agent's inbox for that turn and
-          // must not be re-buffered (which would duplicate them or collide on message.id).
-          if (!woke && takenSilent.length > 0) {
-            putBackSilentNotes(targetSessionId, takenSilent)
+          if (injected) {
+            await ctx.sessions.flush(agent.session)
+          } else {
+            // Buffered until idle / next pre-step: pair-ledger 'delivered' is written once flushed.
+            deliveredNow = false
           }
-          throw error
+        } else {
+          const takenSilent = !isBusyAgent(agent, targetSessionId) && pendingSilent.has(targetSessionId)
+            ? takeSilentEntries(targetSessionId)
+            : []
+          let woke = false
+          try {
+            const pendingIds = pendingMessageIds(agent)
+            for (const entry of takenSilent) injectIfNotPending(agent, entry.message, pendingIds)
+            if (steer) agent.steer(message)
+            else agent.followup(message)
+            woke = true
+            enqueued = true
+            await ctx.sessions.flush(agent.session)
+          } catch (error) {
+            // Restore silent notes only if the waking call itself never ran; once steer/followup
+            // woke the turn, already-injected notes sit in the agent's inbox for that turn and
+            // must not be re-buffered (which would duplicate them or collide on message.id).
+            if (!woke && takenSilent.length > 0) {
+              putBackSilentNotes(targetSessionId, takenSilent)
+            }
+            throw error
+          }
+          if (takenSilent.length > 0) void markSilentDelivered(takenSilent, targetSessionId)
         }
-        if (takenSilent.length > 0) void markSilentDelivered(takenSilent, targetSessionId)
-      }
+      })
     } catch (error) {
       if (error !== null && typeof error === 'object' && error.delivered === undefined) {
         error.delivered = enqueued
@@ -667,10 +662,13 @@ export function install(rt) {
     return (state.exchanges ?? []).find(item => item?.id === id)
   }
 
+  const hasPendingSilent = (sessionId) => (pendingSilent.get(sessionId)?.length ?? 0) > 0
+
   Object.assign(rt, {
-    resolveAgent, deliver, flushSilentNotes, takeSilentNotes, takeSilentEntries, putBackSilentNotes,
-    markSilentDelivered, moveSilentNotes, restoreSilentNotes, injectSilent, dropBotLedgers,
-    migrateLegacyExchanges, exchangeText, attachLong, fileText, exchangesOf, exchangeOf, exchangeById,
-    deliveredReplyOf, wasReplyDelivered, deliveredFailuresOf, wasFailureRequestDelivered,
+    deliver, flushSilentNotes, takeSilentNotes, takeSilentEntries, putBackSilentNotes,
+    markSilentDelivered, moveSilentNotes, restoreSilentNotes, injectSilent, hasPendingSilent,
+    dropBotLedgers, migrateLegacyExchanges, exchangeText, attachLong, fileText, exchangesOf,
+    exchangeOf, exchangeById, deliveredReplyOf, wasReplyDelivered, deliveredFailuresOf,
+    wasFailureRequestDelivered,
   })
 }

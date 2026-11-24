@@ -39,7 +39,7 @@ export function install(rt) {
     const target = typeof workspaceId === 'string' && ctx.workspaceRegistry.get(workspaceId)
       ? workspaceId
       : await rt.ensureWorkspace()
-    const { sessionId } = await ctx.sessionController.create({ workspaceId: target })
+    const { sessionId } = await (rt.createManagedSession ?? ctx.sessionController.create.bind(ctx.sessionController))({ workspaceId: target })
     agent.sessions.push(sessionId)
     await rt.save()
     return sessionId
@@ -52,7 +52,17 @@ export function install(rt) {
     writeCheck()
     const agent = record(agentId)
     if (agent.sessions.includes(sessionId)) return sessionId
-    await rt.resolveAgent(sessionId)
+    if (rt.readSessionHeader !== undefined && (ctx.get?.('sessionPersistence') !== undefined || ctx.get?.('sessionQuery') !== undefined)) {
+      const header = await rt.readSessionHeader(sessionId)
+      if (header?.id !== sessionId || header?.cwd === undefined) {
+        throw Object.assign(new Error(`session "${sessionId}" not found`), { code: 'session/not-found' })
+      }
+      if (header.origin === 'subagent') {
+        throw Object.assign(new Error(`session "${sessionId}" is a subagent session; use subagent delivery`), { code: 'session/subagent-owned' })
+      }
+    } else {
+      await rt.resolveAgent(sessionId)
+    }
     const owned = rt.selfOf(sessionId) !== undefined || rt.botOf(sessionId) !== undefined
       || rt.roomOf(sessionId) !== undefined || agentOf(sessionId) !== undefined
     if (owned) throw new Error('Session already belongs to the team')

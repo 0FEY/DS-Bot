@@ -462,29 +462,35 @@ export function createRoomReports(rt, deps) {
   // queue the new plugin will consume (live inbox, or preStep before user/message is emitted).
   // Does not mutate room-wide state mid-loop so a surviving sibling never hides a missing report.
   const inspectLiveQueuedRelay = async (room, report, roomAgentCache) => {
-    let agent = roomAgentCache.get(room.id)
-    if (agent === undefined && !roomAgentCache.has(room.id)) {
+    let entry = roomAgentCache.get(room.id)
+    if (entry === undefined && !roomAgentCache.has(room.id)) {
       const roomSid = rt.sessionOfRoom(room)
-      agent = ctx.get?.('agents')?.get(roomSid)
-        ?? await rt.resolveAgent?.(roomSid).catch(() => undefined)
-      roomAgentCache.set(room.id, agent ?? null)
+      if (rt.readSessionInbox !== undefined) {
+        entry = await rt.readSessionInbox(roomSid).catch(() => undefined) ?? null
+      } else {
+        const agent = ctx.get?.('agents')?.get(roomSid)
+          ?? await rt.resolveAgent?.(roomSid).catch(() => undefined)
+        entry = agent ? { live: true, agent, status: agent.status, nextStep: agent.inbox?.nextStep ?? [], nextTurn: agent.inbox?.nextTurn ?? [] } : null
+      }
+      roomAgentCache.set(room.id, entry)
     }
-    if (!agent) return { alive: false }
+    if (!entry) return { alive: false }
+    const agent = entry.agent
     const matchesReport = (src) => src?.kind === SOURCE_KIND && src.role === 'post'
       && (src.reportId === report.id || (report.sub !== undefined && src.sub === report.sub))
-    const lanes = [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]
+    const lanes = [...(entry.nextStep ?? []), ...(entry.nextTurn ?? [])]
     const queuedMsg = lanes.find(msg => matchesReport(msg?.source))
     if (queuedMsg !== undefined) {
-      // Register synchronously while the entry is confirmed in agent.inbox so if the room
+      // Register synchronously while the entry is confirmed in inbox so if the room
       // consumes it during a later await (e.g. resolving another room's agent), roomRelayTaken
       // removes it cleanly instead of a deferred insert stranding the room.
       if (typeof queuedMsg.source.exchangeId === 'string' && queuedMsg.source.exchangeId !== '') {
         noteRoomRelayQueued(room.id, queuedMsg.source.exchangeId, report.id)
         return { alive: true }
       }
-      return { alive: true, recheckAgent: agent }
+      return { alive: true, ...(agent ? { recheckAgent: agent } : {}) }
     }
-    if (agent.status !== 'running') return { alive: false }
+    if (!agent || agent.status !== 'running') return { alive: false }
     const snapshot = agent.session?.snapshotEvents?.()
     if (!Array.isArray(snapshot)) return { alive: true, recheckAgent: agent }
     const lastStart = snapshot.findLastIndex(ev => ev?.type === 'turn/start')

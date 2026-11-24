@@ -616,8 +616,9 @@ export function install(rt) {
           if (config.agentsMd !== false) {
             for (const entry of read) {
               try {
-                const agent = await rt.resolveAgent(entry.sessionId)
-                const reported = rt.sessionFolder(agent.session)
+                const reported = rt.readSessionFolder !== undefined
+                  ? await rt.readSessionFolder(entry.sessionId)
+                  : rt.sessionFolder((await rt.resolveAgent(entry.sessionId)).session)
                 if (!reported) continue
                 const folder = await rt.real(reported)
                 try { await rt.workFolder(folder) } catch { continue }

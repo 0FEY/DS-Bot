@@ -504,8 +504,8 @@ export function install(rt) {
   const backfilled = new Set()
   const backfilling = new Map()
   async function sessionEvents(sessionId, signal) {
-    const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
-    const throughSeq = agent?.session?.seq !== undefined ? Number(agent.session.seq) - 1 : undefined
+    const live = rt.liveAgent?.(sessionId)
+    const throughSeq = live?.session?.seq !== undefined ? Number(live.session.seq) - 1 : undefined
     if (throughSeq !== undefined && throughSeq < 0) return []
     const pages = []
     let beforeSeq
@@ -862,7 +862,9 @@ export function install(rt) {
       .catch(error => rt.warn('ds-bot: permission for %s in %s not applied: %s', member.name, room.name, error))
     await rt.save()
     // The Session was resolved before the group owned it, so its scoped tools land now.
-    await rt.resolveAgent(id)
+    await (rt.resolveLiveAgent !== undefined
+      ? rt.resolveLiveAgent(id).then(agent => { if (agent !== undefined) rt.hideBotUnusedTools?.(agent) })
+      : rt.resolveAgent(id))
       .catch(error => rt.warn('ds-bot: scoped tools for %s in %s not applied: %s', member.name, room.name, error))
     await rt.ensureCapabilities(id)
     return { id, brief: await rt.ownChatBrief(member) }
@@ -2736,8 +2738,18 @@ export function install(rt) {
       // The post names its batch: its line is a result of it, and the wake that closes the
       // batch carries the results.
       const inBatch = batch === undefined ? {} : { batch: batch.key, ...(waitingPeers ? {} : { batchEnd: true }) }
-      const session = await rt.resolveAgent(sessionId).then(agent => agent?.session, () => undefined)
-      const claims = isPass(text) ? undefined : claimsOf(session, text, toolCount > 0, named.length > 0)
+      let claims
+      if (!isPass(text)) {
+        const inspected = rt.inspectSession !== undefined
+          ? await rt.inspectSession(sessionId, session => claimsOf(session, text, toolCount > 0, named.length > 0)).catch(() => undefined)
+          : undefined
+        if (inspected?.ok) {
+          claims = inspected.value
+        } else {
+          const session = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).then(agent => agent?.session, () => undefined)
+          claims = claimsOf(session, text, toolCount > 0, named.length > 0)
+        }
+      }
       // What this turn changed in the member's folder, so the group can open the review from
       // the same row. Read before posting: the review needs the turn that just ended.
       const changes = await rt.turnChanges?.(sessionId, turn)
@@ -2911,8 +2923,8 @@ export function install(rt) {
     if (sessionId !== undefined) await rt.stopSubagents?.(sessionId)
     if (taskRunning) await rt.stopMemberRoomTasks?.(roomId, botId, 'stopped in group')
     if (turnRunning && sessionId !== undefined) {
-      const agent = await rt.resolveAgent(sessionId)
-      agent.cancel({ kind: 'user' })
+      const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
+      agent?.cancel({ kind: 'user' })
     }
     rt.goalTaskReset?.(roomId, botId, 'Stopped by the user')
     rt.blockTasks?.(roomId, botId, { cause: 'stopped' })
@@ -2959,14 +2971,24 @@ export function install(rt) {
     // Withdraw matching queued Bot/goal follow-ups from the group's own Session inbox
     // so stopped posts never start later (user messages and goal drafts stay intact).
     try {
-      const roomAgent = await rt.resolveAgent(rt.sessionOfRoom(room))
+      const isCancelableRelay = (message) => {
+        const src = message?.source
+        return src?.kind === SOURCE_KIND
+          && ((src.role === 'post' && src.stopped !== true) || (src.role === 'goal' && src.goal !== 'draft'))
+      }
+      const roomSid = rt.sessionOfRoom(room)
+      let roomAgent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(roomSid).catch(() => undefined)
+      if (roomAgent === undefined && rt.readSessionInbox !== undefined) {
+        const cold = await rt.readSessionInbox(roomSid).catch(() => undefined)
+        if ([...(cold?.nextStep ?? []), ...(cold?.nextTurn ?? [])].some(isCancelableRelay)) {
+          roomAgent = await rt.resolveAgent(roomSid).catch(() => undefined)
+        }
+      }
       if (typeof roomAgent?.inbox?.remove === 'function') {
         for (const lane of [roomAgent.inbox.nextStep, roomAgent.inbox.nextTurn]) {
           for (const message of Array.from(lane ?? [])) {
-            const src = message?.source
-            const cancelable = src?.kind === SOURCE_KIND
-              && ((src.role === 'post' && src.stopped !== true) || (src.role === 'goal' && src.goal !== 'draft'))
-            if (!cancelable) continue
+            if (!isCancelableRelay(message)) continue
+            const src = message.source
             rememberStoppedRelay(src.exchangeId)
             rememberStoppedRelay(src.reportId)
             if (src.batchEnd && src.batch) closeBatch(src.batch)

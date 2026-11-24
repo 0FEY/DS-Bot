@@ -453,7 +453,15 @@ export function install(rt) {
     ].filter(Boolean))]
     let cancelledAny = false
     for (const sid of sessionIds) {
-      const agent = await rt.resolveAgent(sid).catch(() => undefined)
+      let agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sid).catch(() => undefined)
+      const matchesCancelled = (message) => message?.source?.exchangeId === snapshot.id
+        || message?.source?.work === snapshot.id
+        || message?.source?.askWork === snapshot.id
+      if (agent === undefined && rt.readSessionInbox !== undefined) {
+        const cold = await rt.readSessionInbox(sid).catch(() => undefined)
+        const hasMatch = [...(cold?.nextStep ?? []), ...(cold?.nextTurn ?? [])].some(matchesCancelled)
+        if (hasMatch) agent = await rt.resolveAgent(sid).catch(() => undefined)
+      }
       if (agent === undefined) continue
       const liveEntry = rt.live.get(sid)
       if (liveEntry?.turn !== undefined && rt.workOf?.(liveEntry.info) === snapshot.id) {
@@ -461,7 +469,7 @@ export function install(rt) {
         cancelledAny = true
       }
       for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
-        if (message?.source?.exchangeId === snapshot.id || message?.source?.work === snapshot.id || message?.source?.askWork === snapshot.id) {
+        if (matchesCancelled(message)) {
           agent.inbox?.remove?.(message.id)
         }
       }
@@ -1001,15 +1009,24 @@ export function install(rt) {
         places.push(`${activeTasks.length} background task${activeTasks.length === 1 ? '' : 's'}`)
       }
       for (const sessionId of nonTaskRunning) {
-        const agent = await rt.resolveAgent(sessionId)
-        agent.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })
+        const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
+        agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })
       }
       if (cancelledSnapshots.length > 0) {
         const cancelledIds = new Set(cancelledSnapshots.map(item => item.id))
+        const matchesCancelled = (message) => cancelledIds.has(message?.source?.exchangeId)
+          || cancelledIds.has(message?.source?.work)
+          || cancelledIds.has(message?.source?.askWork)
         const chat = rt.chatOf(target.id)
-        const chatAgent = await rt.resolveAgent(chat).catch(() => undefined)
+        let chatAgent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(chat).catch(() => undefined)
+        if (chatAgent === undefined && rt.readSessionInbox !== undefined) {
+          const cold = await rt.readSessionInbox(chat).catch(() => undefined)
+          if ([...(cold?.nextStep ?? []), ...(cold?.nextTurn ?? [])].some(matchesCancelled)) {
+            chatAgent = await rt.resolveAgent(chat).catch(() => undefined)
+          }
+        }
         for (const message of [...(chatAgent?.inbox?.nextStep ?? []), ...(chatAgent?.inbox?.nextTurn ?? [])]) {
-          if (cancelledIds.has(message?.source?.exchangeId) || cancelledIds.has(message?.source?.work) || cancelledIds.has(message?.source?.askWork)) {
+          if (matchesCancelled(message)) {
             chatAgent.inbox?.remove?.(message.id)
           }
         }

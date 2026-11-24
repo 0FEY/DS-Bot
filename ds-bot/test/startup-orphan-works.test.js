@@ -411,7 +411,7 @@ test('non-empty inflight: resumeAll protects resumed work while reconciling unre
   t.mock.timers.tick(3000)
   for (let i = 0; i < 40; i += 1) {
     await flushMicrotasks()
-    if (host.rt.state.works['w-orphan'] === undefined && host.agentOf('dm-b').calls.length > 0) break
+    if (host.rt.state.works['w-orphan'] === undefined && host.agentOf('dm-b').calls.length > 0 && host.agentOf('dm-a').calls.length > 0) break
   }
 
   assert.ok(host.rt.state.works['w-resumed'] !== undefined, 'resumed in-flight work stays open')

@@ -155,8 +155,10 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     freshMemoryView: sessionId => rt.freshMemoryView?.(sessionId),
     cwdFor: async (sessionId) => {
       try {
-        const agent = await rt.resolveAgent(sessionId)
-        return agent.session.header?.cwd ?? rt.workDirOf?.({ botId: rt.selfOf(sessionId), roomId: rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId }) ?? rt.teamFolder?.() ?? tmpdir()
+        const header = rt.readSessionHeader !== undefined
+          ? await rt.readSessionHeader(sessionId)
+          : (await rt.resolveAgent(sessionId))?.session?.header
+        return header?.cwd ?? rt.workDirOf?.({ botId: rt.selfOf(sessionId), roomId: rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId }) ?? rt.teamFolder?.() ?? tmpdir()
       } catch {
         return rt.teamFolder?.() ?? tmpdir()
       }

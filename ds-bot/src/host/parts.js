@@ -2755,9 +2755,11 @@ export function install(rt) {
   async function partPage(parts, index, cursor, steps = false, options = {}) {
     const part = parts[index]
     const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
-    // An archived earlier part may have no live agent left; its stored events
-    // still page fine, so resolve failure only drops the live-session cap.
-    const agent = await rt.resolveAgent(part.sessionId).catch(() => undefined)
+    // Only use a live Agent when already resident; cold/archived parts page cleanly
+    // without waking an Agent, and the walkback below seeds turn numbers when cold.
+    const agent = rt.resolveLiveAgent !== undefined
+      ? await rt.resolveLiveAgent(part.sessionId)
+      : await rt.resolveAgent(part.sessionId).catch(() => undefined)
     const page = await ctx.sessionController.page({
       address: { kind: 'session', sessionId: part.sessionId },
       ...(agent ? { throughSeq: Number(agent.session.seq) - 1 } : {}),
@@ -2976,9 +2978,10 @@ export function install(rt) {
     const isLocal = rt.localAgentBadge?.(bot.model ?? bot.appliedModel) !== undefined
     let sessionId
     let forked = false
-    if (fork !== false && !isLocal && dir === defaultDir && typeof ctx.sessionController?.fork === 'function') {
+    const doFork = rt.forkManagedSession ?? (typeof ctx.sessionController?.fork === 'function' ? req => ctx.sessionController.fork(req) : undefined)
+    if (fork !== false && !isLocal && dir === defaultDir && doFork !== undefined) {
       try {
-        const res = await ctx.sessionController.fork({ sessionId: fromSessionId })
+        const res = await doFork({ sessionId: fromSessionId })
         if (typeof res?.sessionId === 'string' && res.sessionId !== '') {
           sessionId = res.sessionId
           forked = true
@@ -3002,9 +3005,23 @@ export function install(rt) {
     }
     let startSeq = 0
     if (forked) {
-      const forkedAgent = await rt.resolveAgent(sessionId).catch(() => undefined)
-      const inherited = forkedAgent?.session?.inheritedEventCount
-      const seq = forkedAgent?.session?.seq
+      const live = rt.liveAgent?.(sessionId)
+      let inherited = live?.session?.inheritedEventCount
+      let seq = live?.session?.seq
+      if (live === undefined) {
+        const observed = await rt.observeSession?.(sessionId, obs => ({
+          inherited: obs.inheritedEventCount,
+          seq: typeof obs.cursor === 'number' ? obs.cursor + 1 : undefined,
+        }), { projectionMode: 'none' })
+        if (observed !== undefined) {
+          inherited = observed.inherited
+          seq = observed.seq
+        } else {
+          const forkedAgent = await rt.resolveAgent(sessionId).catch(() => undefined)
+          inherited = forkedAgent?.session?.inheritedEventCount
+          seq = forkedAgent?.session?.seq
+        }
+      }
       if (Number.isInteger(inherited) && inherited > 0) startSeq = inherited
       else if (Number.isInteger(seq) && seq > 0) startSeq = seq
     }
@@ -3043,9 +3060,10 @@ export function install(rt) {
     const dir = rt.workDirOf({ botId: bot.id })
     let sessionId
     let forked = false
-    if (typeof ctx.sessionController?.fork === 'function') {
+    const doFork = rt.forkManagedSession ?? (typeof ctx.sessionController?.fork === 'function' ? req => ctx.sessionController.fork(req) : undefined)
+    if (doFork !== undefined) {
       try {
-        const res = await ctx.sessionController.fork({ sessionId: fromSessionId })
+        const res = await doFork({ sessionId: fromSessionId })
         if (typeof res?.sessionId === 'string' && res.sessionId !== '') {
           sessionId = res.sessionId
           forked = true
@@ -3092,18 +3110,34 @@ export function install(rt) {
     const hasStoredStart = Number.isInteger(task.startSeq) && task.startSeq >= 0
     let minSeq = hasStoredStart ? task.startSeq : undefined
     if (index === 0 && !hasStoredStart) {
-      const firstAgent = await rt.resolveAgent(parts[0].sessionId).catch(() => undefined)
-      const inherited = firstAgent?.session?.inheritedEventCount
+      const firstSid = parts[0].sessionId
       const movedOrigin = task.origin === 'fg-handoff' || task.origin === 'bot-handoff'
+      const liveFirst = rt.liveAgent?.(firstSid)?.session
+      let inherited = liveFirst?.inheritedEventCount
+      let all = movedOrigin ? liveFirst?.snapshotEvents?.() : undefined
+      if (liveFirst === undefined) {
+        const observed = await rt.observeSession?.(firstSid, obs => ({
+          inherited: obs.inheritedEventCount,
+          events: movedOrigin ? [...obs.events] : undefined,
+        }), { projectionMode: 'none' })
+        if (observed !== undefined) {
+          inherited = observed.inherited
+          all = observed.events
+        } else {
+          const firstAgent = await rt.resolveAgent(firstSid).catch(() => undefined)
+          inherited = firstAgent?.session?.inheritedEventCount
+          all = movedOrigin ? firstAgent?.session?.snapshotEvents?.() : undefined
+        }
+      }
       if (!movedOrigin && Number.isInteger(inherited) && inherited > 0) {
         minSeq = inherited
       } else if (movedOrigin) {
-        const all = firstAgent?.session?.snapshotEvents?.() ?? []
-        const lastStart = all.findLastIndex(ev => ev?.type === 'turn/start')
-        const boundary = lastStart >= 0 ? lastStart : all.length
+        const events = all ?? []
+        const lastStart = events.findLastIndex(ev => ev?.type === 'turn/start')
+        const boundary = lastStart >= 0 ? lastStart : events.length
         for (let i = boundary - 1; i >= 0; i -= 1) {
-          if (all[i]?.type === 'turn/end') {
-            minSeq = Number.isInteger(all[i].seq) ? all[i].seq + 1 : i + 1
+          if (events[i]?.type === 'turn/end') {
+            minSeq = Number.isInteger(events[i].seq) ? events[i].seq + 1 : i + 1
             break
           }
         }

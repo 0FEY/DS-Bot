@@ -462,6 +462,12 @@ export function install(rt) {
       loadingSecrets -= 1
     }
   }
+  const forgetSessionPackState = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    loaded.delete(sessionId)
+    pendingDrops.delete(sessionId)
+    frozenCatalogs.delete(sessionId)
+  }
   async function reconcile() {
     if (stopped) return
     await loadInputs()
@@ -476,9 +482,7 @@ export function install(rt) {
       }
       agents.delete(sessionId)
       clearSession(sessionId)
-      loaded.delete(sessionId)
-      pendingDrops.delete(sessionId)
-      frozenCatalogs.delete(sessionId)
+      if (rt.isIdleUnloading?.(sessionId) !== true) forgetSessionPackState(sessionId)
     }
     await Promise.all(runs)
   }
@@ -534,9 +538,9 @@ export function install(rt) {
       if (agents.get(sessionId)?.deref() === agent) {
         agents.delete(sessionId)
         clearSession(sessionId)
-        loaded.delete(sessionId)
-        pendingDrops.delete(sessionId)
-        frozenCatalogs.delete(sessionId)
+        // Idle unload disposes a live Agent without retiring the Bot's session:
+        // preserve loaded packs so `agent/created` re-mounts them transparently on wake.
+        if (rt.isIdleUnloading?.(sessionId) !== true) forgetSessionPackState(sessionId)
       }
       for (const mount of mounts.get(agent)?.values() ?? []) void disposeMount(mount)
       mounts.delete(agent)
@@ -559,7 +563,12 @@ export function install(rt) {
     }
     for (const sessionId of sessionIds) {
       try {
-        trackAgent(await rt.resolveAgent(sessionId))
+        // Track only already-live Agents so boot and attachment changes never wake
+        // dormant Bots; `agent/created` and `ensureCapabilities` mount on wake.
+        const agent = rt.resolveLiveAgent !== undefined
+          ? await rt.resolveLiveAgent(sessionId)
+          : await rt.resolveAgent(sessionId)
+        if (agent !== undefined) trackAgent(agent)
       } catch (error) {
         rt.warn('ds-bot: capability Agent for %s could not be resolved: %s', sessionId, error)
       }
@@ -703,10 +712,15 @@ export function install(rt) {
     try {
       await rt.load()
       const bot = botOfSession(agent.session.id)
-      if ((bot?.capabilities ?? []).length > 0) await prepare(agent, agent.session.id)
+      if ((bot?.capabilities ?? []).length > 0 || (loaded.get(agent.session.id)?.size ?? 0) > 0) {
+        await prepare(agent, agent.session.id)
+      }
     } catch (error) {
       rt.warn('ds-bot: capability load failed: %s', error)
     }
+  })
+  const offArchived = ctx.on?.('workspace/session-archived', ({ sessionId }) => {
+    forgetSessionPackState(sessionId)
   })
   ctx.effect(() => {
     void rt.load().then(async () => {
@@ -717,6 +731,7 @@ export function install(rt) {
     }).catch(error => rt.warn('ds-bot: capability startup failed: %s', error))
     return async () => {
       stopped = true
+      offArchived?.()
       const live = [...mounts.values()]
       mounts.clear()
       agents.clear()

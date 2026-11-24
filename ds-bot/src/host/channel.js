@@ -412,9 +412,23 @@ export function install(rt) {
           const projections = ctx.get?.('sessionProjections')
           if (projections === undefined) return ok(null)
           const sessionId = rt.chatOf(bot.id)
-          const agent = await rt.resolveAgent(sessionId)
-          const values = projections.snapshot(agent.session, RUN_STATS).values
-          const isLocal = rt.isLocalAgentRoute?.(agent.session?.requestHeader?.()?.config?.provider ?? '') === true
+          const inspected = rt.inspectSession !== undefined
+            ? await rt.inspectSession(sessionId, session => ({
+                values: projections.snapshot(session, RUN_STATS).values,
+                provider: session?.requestHeader?.()?.config?.provider ?? '',
+              }))
+            : undefined
+          let values
+          let provider
+          if (inspected?.ok) {
+            values = inspected.value.values
+            provider = inspected.value.provider
+          } else {
+            const agent = await rt.resolveAgent(sessionId)
+            values = projections.snapshot(agent.session, RUN_STATS).values
+            provider = agent.session?.requestHeader?.()?.config?.provider ?? ''
+          }
+          const isLocal = rt.isLocalAgentRoute?.(provider) === true
             || rt.isLocalAgentSession?.(sessionId) === true
           if (values && isLocal) {
             const localContext = rt.localAgentContext?.(sessionId)
@@ -922,8 +936,8 @@ export function install(rt) {
           if (!rt.botOf(botId)) return fail('Unknown Bot', 'bot/not-found')
           const sessionId = rt.chatOf(botId)
           if (sessionId && rt.live.get(sessionId)?.turn !== undefined) {
-            const agent = await rt.resolveAgent(sessionId)
-            agent.cancel({ kind: 'user' })
+            const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId)
+            agent?.cancel({ kind: 'user' })
           }
           for (const room of Object.values(rt.state.rooms ?? {})) {
             if (room.members?.includes(botId)) await rt.stopMemberWork?.(room.id, botId)
@@ -1041,13 +1055,16 @@ export function install(rt) {
         sessionId = await rt.handoffForeground(bot, sessionId)
       }
     }
-    await rt.ensureCapabilities(sessionId)
-    await ctx.sessionController.prompt({
-      requestId,
-      sessionId,
-      mode: 'queue',
-      content,
-    }, AbortSignal.timeout(30_000))
+    const run = async () => {
+      await rt.ensureCapabilities(sessionId)
+      await ctx.sessionController.prompt({
+        requestId,
+        sessionId,
+        mode: 'queue',
+        content,
+      }, AbortSignal.timeout(30_000))
+    }
+    await (rt.withSessionLease ? rt.withSessionLease(sessionId, run) : run())
   }
 
   // The user's answer to an ask_user card, from the web or an IM chat. A Bot id or an
