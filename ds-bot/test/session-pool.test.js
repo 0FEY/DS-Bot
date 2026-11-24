@@ -802,7 +802,7 @@ test('real DSH SessionController: flush failure aborts unload safely, isChecking
   const sid = rt.chatOf(bot.id)
   await waitKickoffs(root, rt, seenPrompts, [sid])
 
-  // 1. P1-1: If `sessions.flush` rejects, idle unload MUST abort and keep the Agent live & owned.
+  // 1. P1-1: If `sessions.flush` rejects OR returns `false`, idle unload MUST abort and keep the Agent live & owned.
   const origFlush = root.sessions.flush.bind(root.sessions)
   root.sessions.flush = async () => { throw new Error('ENOSPC simulated') }
   try {
@@ -810,6 +810,11 @@ test('real DSH SessionController: flush failure aborts unload safely, isChecking
     assert.deepEqual(failedEvict.evicted, [], 'flush failure aborts idle unload')
     assert.ok(root.agents.get(sid) !== undefined, 'Agent remains live after flush failure')
     assert.ok(rt.sessionPoolStats().ownedIds.includes(sid), 'handle remains owned after flush failure')
+    root.sessions.flush = async () => false
+    const unconfirmedEvict = await rt.evictIdleSessions({ idleUnloadMs: 0 })
+    assert.deepEqual(unconfirmedEvict.evicted, [], 'flush() === false aborts idle unload')
+    assert.ok(root.agents.get(sid) !== undefined, 'Agent remains live after unconfirmed flush')
+    assert.ok(rt.sessionPoolStats().ownedIds.includes(sid), 'handle remains owned after unconfirmed flush')
   } finally {
     root.sessions.flush = origFlush
   }

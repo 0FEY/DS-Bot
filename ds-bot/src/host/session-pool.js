@@ -409,16 +409,21 @@ export function install(rt) {
     if (typeof sessionId !== 'string' || sessionId === '') return undefined
     const live = liveAgent(sessionId)
     if (live !== undefined) return liveInboxSnapshot(live)
-    const observed = await observeSession(sessionId, obs => ({
-      live: false,
-      agent: undefined,
-      status: 'idle',
-      header: obs.header,
-      ...(includeEvents ? { events: [...obs.events] } : {}),
-      inboxPresent: obs.projections?.values?.inbox !== undefined,
-      nextStep: obs.projections?.values?.inbox?.['next-step'] ?? [],
-      nextTurn: obs.projections?.values?.inbox?.['next-turn'] ?? [],
-    }), { projectionMode: 'all' })
+    const observed = await observeSession(sessionId, (obs) => {
+      const liveSession = obs.source === 'live' ? service('sessions')?.get?.(sessionId) : undefined
+      return {
+        live: obs.source === 'live',
+        source: obs.source,
+        agent: undefined,
+        ...(liveSession !== undefined ? { session: liveSession } : {}),
+        status: 'idle',
+        header: obs.header,
+        ...(includeEvents ? { events: [...obs.events] } : {}),
+        inboxPresent: obs.projections?.values?.inbox !== undefined,
+        nextStep: obs.projections?.values?.inbox?.['next-step'] ?? [],
+        nextTurn: obs.projections?.values?.inbox?.['next-turn'] ?? [],
+      }
+    }, { projectionMode: 'all' })
     const liveAfter = liveAgent(sessionId)
     if (liveAfter !== undefined) return liveInboxSnapshot(liveAfter)
     if (observed !== undefined) return observed
@@ -812,7 +817,11 @@ export function install(rt) {
       const sessions = service('sessions')
       if (typeof sessions?.flush === 'function') {
         try {
-          await sessions.flush(handle.agent.session)
+          const flushed = await sessions.flush(handle.agent.session)
+          if (flushed === false) {
+            rt.warn?.('ds-bot: flushing Session %s before idle unload was not confirmed; keeping live', sessionId)
+            return false
+          }
         } catch (error) {
           rt.warn?.('ds-bot: flushing Session %s before idle unload failed; keeping live: %s', sessionId, error)
           return false

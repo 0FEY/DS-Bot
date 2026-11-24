@@ -1050,13 +1050,15 @@ export function install(rt) {
             await clearPendingTransfers([{ id, token }])
             continue
           }
-          let matchedAgent
+          let matchedSession
+          let matchedLiveWithoutSession = false
           let matchedOnDisk = false
           let anyMovedUnreadable = false
           for (const sid of movedSids) {
             if (sid === targetSid) continue
             const liveMoved = ctx.get('agents')?.get(sid)
-            let movedView = liveMoved
+            const liveSessionOnly = liveMoved === undefined ? ctx.sessions?.get?.(sid) : undefined
+            let movedView = liveMoved ?? (liveSessionOnly !== undefined ? { id: sid, session: liveSessionOnly } : undefined)
             let fromColdDisk = false
             if (movedView === undefined && rt.readSessionInbox !== undefined) {
               const cold = await rt.readSessionInbox(sid, { includeEvents: true }).catch(() => undefined)
@@ -1064,11 +1066,14 @@ export function install(rt) {
                 if (cold.agent !== undefined) {
                   movedView = cold.agent
                 } else {
-                  fromColdDisk = true
+                  const attachedLive = cold.session ?? ctx.sessions?.get?.(sid)
+                  const isLiveSource = cold.live === true || cold.source === 'live' || attachedLive !== undefined
+                  fromColdDisk = !isLiveSource
                   movedView = {
                     id: sid,
                     inbox: { nextStep: cold.nextStep, nextTurn: cold.nextTurn },
-                    session: { id: sid, snapshotEvents: () => cold.events ?? [] },
+                    session: attachedLive ?? { id: sid, snapshotEvents: () => cold.events ?? [] },
+                    _hasRealSession: attachedLive !== undefined,
                   }
                 }
               }
@@ -1079,11 +1084,17 @@ export function install(rt) {
               anyMovedUnreadable = true
               continue
             }
-            if (isAdmittedOn(movedView, id)
-              || (entry.messageId !== undefined && isAdmittedOn(movedView, entry.messageId))
-              || (entry.source?.rpcId !== undefined && isAdmittedOn(movedView, entry.source.rpcId))) {
-              if (fromColdDisk) matchedOnDisk = true
-              else matchedAgent = movedView
+            const checkOpts = fromColdDisk ? { useMemoryCache: false } : undefined
+            if (isAdmittedOn(movedView, id, checkOpts)
+              || (entry.messageId !== undefined && isAdmittedOn(movedView, entry.messageId, checkOpts))
+              || (entry.source?.rpcId !== undefined && isAdmittedOn(movedView, entry.source.rpcId, checkOpts))) {
+              if (fromColdDisk) {
+                matchedOnDisk = true
+              } else {
+                const realSession = movedView._hasRealSession === false ? ctx.sessions?.get?.(sid) : movedView.session
+                if (realSession !== undefined) matchedSession = realSession
+                else matchedLiveWithoutSession = true
+              }
               break
             }
           }
@@ -1091,11 +1102,11 @@ export function install(rt) {
             await clearPendingTransfers([{ id, token }])
             continue
           }
-          if (matchedAgent !== undefined) {
+          if (matchedSession !== undefined || matchedLiveWithoutSession) {
             let flushed = false
             try {
-              if (typeof ctx.sessions?.flush === 'function' && matchedAgent.session !== undefined) {
-                flushed = (await ctx.sessions.flush(matchedAgent.session)) === true
+              if (typeof ctx.sessions?.flush === 'function' && matchedSession !== undefined) {
+                flushed = (await ctx.sessions.flush(matchedSession)) === true
               }
             } catch {
               flushed = false
@@ -1508,10 +1519,10 @@ export function install(rt) {
     return isAdmittedOnEvents(session.snapshotEvents?.(), rpcId)
   }
 
-  const isAdmittedOn = (agent, rpcId) => {
+  const isAdmittedOn = (agent, rpcId, { useMemoryCache = true } = {}) => {
     if (rpcId === undefined || agent === undefined) return false
     const sid = agent.id ?? agent.session?.id
-    if (sid !== undefined && admittedRpcIds.get(sid)?.has(rpcId)) return true
+    if (useMemoryCache && sid !== undefined && admittedRpcIds.get(sid)?.has(rpcId)) return true
     for (const list of [agent.inbox?.nextStep ?? [], agent.inbox?.nextTurn ?? []]) {
       if (list.some(msg => msg?.id === rpcId || msg?.source?.rpcId === rpcId)) return true
     }
