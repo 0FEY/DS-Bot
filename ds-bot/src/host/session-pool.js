@@ -15,6 +15,7 @@ const DSH_AGENT_PKG = '@deepseek-ai/dsh-agent'
 const DSH_FORK_PKG = '@deepseek-ai/dsh-session/fork'
 const ARCHIVED_IDLE_WAIT_MS = 10_000
 const OWNED_HANDLES = Symbol.for('ds-bot:session-pool-handles')
+const ACTIVE_FOLLOWERS = Symbol.for('ds-bot:session-pool-followers')
 
 function unwrapService(svc) {
   return svc !== null && typeof svc === 'object' ? (svc[symbols.original] ?? svc) : svc
@@ -35,13 +36,13 @@ function patchMethod(target, method, buildWrapper, restores) {
   })
 }
 
-function sharedOwnedMap(ctx) {
+function sharedRootMap(ctx, key) {
   const host = ctx.root ?? ctx
   if (host === undefined || host === null) return new Map()
-  let map = host[OWNED_HANDLES]
+  let map = host[key]
   if (!(map instanceof Map)) {
     map = new Map()
-    Object.defineProperty(host, OWNED_HANDLES, { value: map, enumerable: false, configurable: true })
+    Object.defineProperty(host, key, { value: map, enumerable: false, configurable: true })
   }
   return map
 }
@@ -110,7 +111,7 @@ export function install(rt) {
 
   // Owned live AgentHandles persisted on `ctx.root` so a hot-reloaded DS Bot
   // runtime adopts every surviving handle and continues managing idle unloads.
-  const owned = sharedOwnedMap(ctx)
+  const owned = sharedRootMap(ctx, OWNED_HANDLES)
   // Last observed activity timestamp (`ms`) for each live Session.
   const lastActiveAt = new Map()
   // Single-flight in-progress resumes (`sessionId -> Promise<Agent>`).
@@ -121,9 +122,10 @@ export function install(rt) {
   // Short-lived refcounted leases preventing idle eviction across multi-await
   // caller sequences (e.g. `ensureCapabilities` -> `resolveAgent` -> `prompt`).
   const leases = new Map()
-  // Refcounted active UI `sessionController.follow` streams per team Session so
-  // the currently viewed chat stays warm while open and unloads after switching away.
-  const activeFollowers = new Map()
+  // Refcounted active UI `sessionController.follow` streams per team Session,
+  // persisted on `ctx.root` so streams surviving an in-place hot reload keep
+  // protecting the viewed chat until they actually close.
+  const activeFollowers = sharedRootMap(ctx, ACTIVE_FOLLOWERS)
   // Sessions currently undergoing non-archived idle unloading (so capabilities,
   // learning, and computer-use preserve per-session state while clearing on real dispose).
   const idleUnloading = new Set()
@@ -588,9 +590,10 @@ export function install(rt) {
         await workspace.attachSession(sessionId)
       } catch (error) {
         await handle.dispose().catch(() => {})
-        throw Object.assign(
-          new Error(`session "${sessionId}" was created but could not attach to workspace "${workspace.id}": ${String(error)}`),
-          { code: 'session/workspace-attach-failed' },
+        throw new RemoteError(
+          'session/workspace-attach-failed',
+          `session "${sessionId}" was created but could not attach to workspace "${workspace.id}": ${String(error)}`,
+          { sessionId, workspaceId: workspace.id },
         )
       }
     }
@@ -685,9 +688,10 @@ export function install(rt) {
           await workspace.attachSession(childId)
         } catch (error) {
           await handle.dispose().catch(() => {})
-          throw Object.assign(
-            new Error(`session "${childId}" was forked but could not attach to workspace "${workspace.id}": ${String(error)}`),
-            { code: 'session/workspace-attach-failed' },
+          throw new RemoteError(
+            'session/workspace-attach-failed',
+            `session "${childId}" was forked but could not attach to workspace "${workspace.id}": ${String(error)}`,
+            { sessionId: childId, workspaceId: workspace.id },
           )
         }
       }
@@ -717,9 +721,14 @@ export function install(rt) {
       const task = bot?.tasks?.find?.(item => item?.id === taskOwner.taskId)
       if (task !== undefined && ['running', 'waiting_work', 'waiting_approval'].includes(task.status)) return true
     }
-    const room = rt.roomOf?.(sessionId) ?? rt.roomOf?.(rt.groupOwners?.get?.(sessionId)?.roomId)
-    if (room !== undefined && typeof rt.roomRunning === 'function' && rt.roomRunning(room.id) === true) {
-      return true
+    const roomId = rt.roomOf?.(sessionId)?.id ?? rt.groupOwners?.get?.(sessionId)?.roomId
+    if (roomId !== undefined) {
+      if (rt.roomActive?.(roomId) === true) return true
+      if (rt.roomProgress !== undefined) {
+        for (const round of rt.roomProgress.values()) {
+          if (round?.roomId === roomId) return true
+        }
+      }
     }
     const botId = rt.selfOf?.(sessionId)
     if (rt.isComputerBusy?.(botId, sessionId) === true) return true
@@ -1071,14 +1080,13 @@ export function install(rt) {
       stopped = true
       if (timer !== undefined) clearInterval(timer)
       for (const restore of restores.reverse()) restore()
-      // Keep live AgentHandles in the shared `ctx.root` map across in-place plugin
-      // hot reloads so the replacement runtime adopts and manages them; full host
-      // shutdown disposes every live Agent through `ctx.root` / `AgentLoop`.
+      // Keep live AgentHandles and active follow counts in the shared `ctx.root`
+      // maps across in-place plugin hot reloads so the replacement runtime adopts
+      // handles and keeps viewed chats protected until their follow streams close.
       lastActiveAt.clear()
       resuming.clear()
       disposing.clear()
       leases.clear()
-      activeFollowers.clear()
       idleUnloading.clear()
       archivedDisposing.clear()
       checkingIdleActivity.clear()

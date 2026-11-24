@@ -14,6 +14,7 @@ import SessionTitleService from '@deepseek-ai/dsh-session-title'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import * as StorageJson from '@deepseek-ai/dsh-storage-json'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
 import { createRuntime } from '../index.js'
@@ -520,7 +521,24 @@ test('real DSH SessionController: active holds (running turn, lease, DSH job/sub
   reopenAbort.abort()
   await reopened.next().catch(() => {})
 
-  // 8. Viewing an archived Session via `follow({ activate: true })` stays cold.
+  // 8. Active group round in `rt.roomProgress` blocks eviction of room & member group Sessions.
+  const peer = await rt.createBot({ name: 'GroupPeer', role: 'Helper', model: 'pool-test/m1' })
+  await waitKickoffs(root, rt, seenPrompts, [rt.chatOf(peer.id)])
+  const room = await rt.createRoom({ members: [bot.id, peer.id], name: 'ActiveRound' })
+  const roomSid = rt.sessionOfRoom(room)
+  await settle(() => root.agents.list().every(a => a.status === 'idle'), 4000, 'room idle')
+  assert.ok(root.agents.get(roomSid) !== undefined, 'room session live')
+  rt.roomProgress.set('round-hold-test', { roomId: room.id, slots: [] })
+  try {
+    const whileRound = await rt.evictIdleSessions({ forceIds: [roomSid] })
+    assert.deepEqual(whileRound.evicted, [], 'active rt.roomProgress round must block room eviction')
+  } finally {
+    rt.roomProgress.delete('round-hold-test')
+  }
+  const afterRound = await rt.evictIdleSessions({ forceIds: [roomSid] })
+  assert.deepEqual(afterRound.evicted, [roomSid], 'room session unloads once rt.roomProgress clears')
+
+  // 9. Viewing an archived Session via `follow({ activate: true })` stays cold.
   await rt.evictIdleSessions({ idleUnloadMs: 0 })
   await root.workspaceRegistry.archiveSession(sid, { stopActivity: true })
   const archivedAbort = new AbortController()
@@ -608,7 +626,7 @@ test('real DSH SessionController: loaded feature packs actually re-mount after i
   await settle(() => rt.hasLoadedPacks(sid) === false, 2000, 'cold archive cleared pack state')
 })
 
-test('real DSH SessionController: in-place hot reload restores Cordis Proxy wrappers cleanly, preserves running turns, and adopts handles into replacement runtime', async (t) => {
+test('real DSH SessionController: in-place hot reload restores Cordis Proxy wrappers cleanly, preserves running turns and active follow holds, and adopts handles into replacement runtime', async (t) => {
   const { root, fiber, rt, mountPlugin, controllerTarget, seenPrompts, holdGate, holdStarted } = await createRealDshHost(t, {
     idleUnloadMs: 60_000,
     sessionIdleSweepMs: 60_000,
@@ -616,10 +634,17 @@ test('real DSH SessionController: in-place hot reload restores Cordis Proxy wrap
   })
   await rt.load()
 
-  // Save the pre-DS-Bot descriptors we installed on controllerTarget.agents
   const bot = await rt.createBot({ name: 'HotReload', role: 'Daemon', model: 'pool-test/m1' })
+  const viewedBot = await rt.createBot({ name: 'ViewedReload', role: 'UI', model: 'pool-test/m1' })
   const sid = rt.chatOf(bot.id)
-  await waitKickoffs(root, rt, seenPrompts, [sid])
+  const viewedSid = rt.chatOf(viewedBot.id)
+  await waitKickoffs(root, rt, seenPrompts, [sid, viewedSid])
+
+  // Open an active UI `follow` stream on `viewedSid` BEFORE hot reload.
+  const preReloadFollowAbort = new AbortController()
+  const preReloadStream = root.sessionController.follow({ address: { kind: 'session', sessionId: viewedSid }, activate: false }, preReloadFollowAbort.signal)
+  const preFrame = await preReloadStream.next()
+  assert.equal(preFrame.value?.type, 'snapshot')
 
   await sendUser(root, sid, 'SURVIVE_RELOAD')
   await holdStarted.promise
@@ -643,13 +668,24 @@ test('real DSH SessionController: in-place hot reload restores Cordis Proxy wrap
   holdGate.resolve()
   await settle(() => root.agents.get(sid)?.status === 'idle', 4000, 'Agent completed turn cleanly after reload')
 
-  // Mount a replacement DS Bot runtime on the same `root`: it must adopt the surviving
-  // handle from `ctx.root` and unload it cleanly once idle!
+  // Mount a replacement DS Bot runtime on the same `root`: it must adopt BOTH surviving
+  // handles AND preserve the pre-reload `activeFollowers` hold on `viewedSid`!
   const { fiber: fiber2, rt: rt2 } = await mountPlugin()
   await rt2.load()
-  assert.ok(rt2.sessionPoolStats().ownedIds.includes(sid), 'replacement runtime adopted surviving AgentHandle across hot reload')
-  const evicted = await rt2.evictIdleSessions({ idleUnloadMs: 0 })
-  assert.deepEqual(evicted.evicted, [sid], 'replacement runtime cleanly unloaded adopted handle')
+  assert.ok(rt2.sessionPoolStats().ownedIds.includes(sid), 'replacement runtime adopted running handle across hot reload')
+  assert.ok(rt2.sessionPoolStats().ownedIds.includes(viewedSid), 'replacement runtime adopted viewed handle across hot reload')
+  assert.equal(rt2.sessionPoolStats().activeFollowers, 1, 'replacement runtime inherited pre-reload active follow count')
+
+  const evictedFirst = await rt2.evictIdleSessions({ idleUnloadMs: 0 })
+  assert.deepEqual(evictedFirst.evicted, [sid], 'replacement runtime unloads idle handle while keeping pre-reload followed chat warm')
+  assert.ok(root.agents.get(viewedSid) !== undefined, 'pre-reload followed chat stayed live across reload')
+
+  // Once the pre-reload follow stream closes, `rt2` sees activeFollowers drop to 0 and unloads it cleanly.
+  preReloadFollowAbort.abort()
+  await preReloadStream.next().catch(() => {})
+  assert.equal(rt2.sessionPoolStats().activeFollowers, 0)
+  const evictedSecond = await rt2.evictIdleSessions({ idleUnloadMs: 0 })
+  assert.deepEqual(evictedSecond.evicted, [viewedSid], 'viewed handle unloads cleanly after pre-reload follow closes')
   assert.equal(root.agents.list().length, 0)
 
   // Disposing the second runtime also leaves zero leaked wrappers.
@@ -721,6 +757,24 @@ test('real DSH SessionController: idle unload restores cold SessionSummary via a
   assert.ok(rt.sessionPoolStats().ownedIds.includes(forked.sessionId), 'forked child owned by SessionPool')
   const evictedChild = await rt.evictIdleSessions({ idleUnloadMs: 0 })
   assert.deepEqual(evictedChild.evicted, [forked.sessionId], 'forked child unloads cleanly')
+
+  // 3b. Fork attachSession failure throws RemoteError with sessionId & workspaceId details (for partial adoption).
+  const ws = root.workspaceRegistry.list().find(w => w.sessionIds.includes(sid))
+  assert.ok(ws, 'source session attached to workspace')
+  const origAttach = ws.attachSession.bind(ws)
+  ws.attachSession = async () => { throw new Error('workspace busy') }
+  try {
+    await assert.rejects(
+      () => root.sessionController.fork({ sessionId: sid }),
+      err => err instanceof RemoteError
+        && err.code === 'session/workspace-attach-failed'
+        && typeof err.details?.sessionId === 'string'
+        && err.details?.workspaceId === ws.id,
+      'fork attach failure preserves RemoteError code and sessionId/workspaceId details',
+    )
+  } finally {
+    ws.attachSession = origAttach
+  }
 
   // 4. Resume failure inside SessionPool propagates as RemoteError without falling back to raw activation.
   const origResume = root.agents.resume.bind(root.agents)
