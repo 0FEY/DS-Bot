@@ -2950,6 +2950,7 @@ export const JA = {
   "Engine settings are read-only in this profile.": "このプロファイルのエンジン設定は読み取り専用です。",
   "Overridden by {fields}": "{fields} により上書き済み",
   "Managed by environment": "環境変数で管理",
+  "Managed in Models": "モデル設定で管理",
 }
 
 export const HOST_ERRORS_JA = [

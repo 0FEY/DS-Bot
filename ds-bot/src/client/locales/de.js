@@ -2984,6 +2984,7 @@ export const DE = {
   "Engine settings are read-only in this profile.": "Engine-Einstellungen sind in diesem Profil schreibgeschützt.",
   "Overridden by {fields}": "Überschrieben durch {fields}",
   "Managed by environment": "Durch Umgebung verwaltet",
+  "Managed in Models": "In Modellen verwaltet",
 }
 
 export const HOST_ERRORS_DE = [

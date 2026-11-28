@@ -157,7 +157,7 @@ export const openSignIn = (win, id, view) => {
   win.close()
 }
 
-export function ConnectorRow({ connector, actions }) {
+export function ConnectorRow({ connector, actions, readOnly = false }) {
   const [form, setForm] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
@@ -167,19 +167,22 @@ export function ConnectorRow({ connector, actions }) {
   }
   const on = connector.state !== 'off' && connector.state !== 'needs-client'
   const pending = connector.pending
+  const locked = busy || readOnly
   const row = useRef(null)
   useMorph(row, `${form}:${error !== null}:${connector.state}:${pending?.kind ?? ''}`)
   const signIn = () => {
+    if (readOnly) return
     const win = reserveWindow()
     void run(actions.connectorConnect(connector.id, {}), view => openSignIn(win, connector.id, view), () => win.close())
   }
   const connect = () => {
+    if (readOnly) return undefined
     if (connector.auth?.kind === 'none') return void run(actions.connectorConnect(connector.id, {}))
     if (connector.auth?.kind === 'key') return setForm('token')
     if (connector.auth?.kind === 'oauth') return connector.auth.client?.id || !connector.auth.token ? signIn() : setForm('token')
     return undefined
   }
-  const button = (label, onClick) => h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy, onClick }, label)
+  const button = (label, onClick) => h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: locked, onClick: () => { if (!readOnly) onClick() } }, label)
   let actionsNode = null
   if (pending || form || connector.state === 'needs-client') actionsNode = null
   else if (connector.state === 'needs-sign-in') actionsNode = [button(t('Sign in again'), signIn), button(t('Disconnect'), () => void run(actions.connectorDisconnect(connector.id)))]
@@ -188,11 +191,11 @@ export function ConnectorRow({ connector, actions }) {
   else {
     actionsNode = [
       connector.auth?.kind === 'oauth' && connector.auth.token === true && connector.auth.client?.id
-        ? h('button', { key: 'token', type: 'button', className: 'bt-connector-link', disabled: busy, onClick: () => setForm('token') }, t('Use a token instead'))
+        ? h('button', { key: 'token', type: 'button', className: 'bt-connector-link', disabled: locked, onClick: () => { if (!readOnly) setForm('token') } }, t('Use a token instead'))
         : null,
-      h('button', { key: 'connect', type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy, onClick: connect }, busy ? t('Connecting…') : t('Connect')),
+      h('button', { key: 'connect', type: 'button', className: 'bt-soft bt-soft-sm', disabled: locked, onClick: connect }, busy ? t('Connecting…') : t('Connect')),
       // An added server that has no sign-in token yet still needs a way to be removed.
-      connector.custom ? h('button', { key: 'remove', type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy, onClick: () => void run(actions.connectorDisconnect(connector.id)) }, t('Remove')) : null,
+      connector.custom ? h('button', { key: 'remove', type: 'button', className: 'bt-soft bt-soft-sm', disabled: locked, onClick: () => { if (!readOnly) void run(actions.connectorDisconnect(connector.id)) } }, t('Remove')) : null,
     ]
   }
   return h('div', { ref: row, className: 'bt-connector', 'data-state': connector.state },
@@ -203,10 +206,10 @@ export function ConnectorRow({ connector, actions }) {
         h('span', { className: 'bt-connector-status' }, statusText(connector))),
       actionsNode ? h('span', { className: 'bt-connector-actions' }, actionsNode) : null),
     connector.readOnly !== undefined && on && connector.state === 'ready' ? h('div', { className: 'bt-connector-ro' },
-      h(SwitchRow, { label: t('Read-only'), on: connector.readOnly === true, onChange: checked => void run(actions.connectorSet(connector.id, { readOnly: checked })) })) : null,
-    h(SignInPanel, { connector, actions, run, onUseToken: () => setForm('token') }),
-    connector.state === 'needs-client' && !pending?.kind ? h(ClientPanel, { connector, actions, run }) : null,
-    form === 'token' ? h(TokenPanel, { connector, actions, run, onDone: () => { setForm(null); setError(null) } }) : null,
+      h(SwitchRow, { label: t('Read-only'), on: connector.readOnly === true, disabled: readOnly, onChange: checked => { if (!readOnly) void run(actions.connectorSet(connector.id, { readOnly: checked })) } })) : null,
+    h(SignInPanel, { connector, actions, run, onUseToken: () => { if (!readOnly) setForm('token') } }),
+    !readOnly && connector.state === 'needs-client' && !pending?.kind ? h(ClientPanel, { connector, actions, run }) : null,
+    !readOnly && form === 'token' ? h(TokenPanel, { connector, actions, run, onDone: () => { setForm(null); setError(null) } }) : null,
     error ? h('div', { className: 'bt-connector-error', role: 'alert' }, hostText(error)) : null)
 }
 
@@ -255,10 +258,10 @@ const MAIL_GUIDES = {
   },
 }
 
-export function MailAccount({ account, actions, run }) {
+export function MailAccount({ account, actions, run, readOnly = false }) {
   const [busy, setBusy] = useState(false)
   const remove = () => {
-    if (busy) return
+    if (busy || readOnly) return
     setBusy(true)
     void Promise.resolve(run(actions.mailAccountRemove(account.id))).finally(() => setBusy(false))
   }
@@ -270,7 +273,7 @@ export function MailAccount({ account, actions, run }) {
         h('span', { className: 'bt-connector-name' }, account.address),
         h('span', { className: 'bt-connector-status' }, account.error ? hostText(account.error) : t('Connected'))),
       h('span', { className: 'bt-connector-actions' },
-        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy, onClick: remove }, t('Remove')))))
+        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy || readOnly, onClick: remove }, t('Remove')))))
 }
 
 // A Google sign-in the host started; its page opened with the click.
@@ -286,7 +289,7 @@ export function MailPending({ pending }) {
 }
 
 // The sending rules a mail card added; they only show once there is one.
-export function MailRules({ mail, bots, actions, run }) {
+export function MailRules({ mail, bots, actions, run, readOnly = false }) {
   const allowed = mail?.allowedRecipients ?? []
   const direct = mail?.noDraftFor ?? []
   if (allowed.length === 0 && direct.length === 0) return null
@@ -294,7 +297,7 @@ export function MailRules({ mail, bots, actions, run }) {
     h('span', { className: 'bt-connector-text' },
       h('span', { className: 'bt-mail-rule-name' }, name),
       h('span', { className: 'bt-connector-status' }, kind)),
-    h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: onRemove }, t('Remove')))
+    h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly, onClick: () => { if (!readOnly) onRemove() } }, t('Remove')))
   return h('div', { className: 'bt-connector bt-mail-rules', 'data-state': 'ready' },
     h('div', { className: 'bt-mail-rules-title' }, t('Sending rules')),
     allowed.map(addr => rule(`r:${addr}`, addr, t('Allow recipient'), () => void run(actions.mailRuleSet({ removeRecipient: addr })))),
@@ -399,7 +402,7 @@ function MailForm({ mail, actions, onClose }) {
 }
 
 // The Mailbox in the catalog: one row for every mail service, with the add form.
-export function MailCatalogRow({ mail, actions }) {
+export function MailCatalogRow({ mail, actions, readOnly = false }) {
   const [open, setOpen] = useState(false)
   const row = useRef(null)
   useMorph(row, String(open))
@@ -410,12 +413,12 @@ export function MailCatalogRow({ mail, actions }) {
         h('span', { className: 'bt-connector-name' }, t('Mailbox')),
         h('span', { className: 'bt-connector-status' }, t('QQ, 163, 126, Gmail, iCloud, and other IMAP mail'))),
       open ? null : h('span', { className: 'bt-connector-actions' },
-        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => setOpen(true) }, (mail?.accounts?.length ?? 0) > 0 ? t('Add another') : t('Connect')))),
-    open ? h(MailForm, { mail, actions, onClose: () => setOpen(false) }) : null)
+        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly, onClick: () => { if (!readOnly) setOpen(true) } }, (mail?.accounts?.length ?? 0) > 0 ? t('Add another') : t('Connect')))),
+    !readOnly && open ? h(MailForm, { mail, actions, onClose: () => setOpen(false) }) : null)
 }
 
 // Your own MCP servers: an address, a command, or ones found in other apps.
-export function AddMenu({ actions, run, initialKind = null, onCancel = null }) {
+export function AddMenu({ actions, run, initialKind = null, onCancel = null, readOnly = false }) {
   const [kind, setKind] = useState(initialKind)
   const [name, setName] = useState('')
   const [url, setUrl] = useState('')
@@ -449,10 +452,10 @@ export function AddMenu({ actions, run, initialKind = null, onCancel = null }) {
       h('span', { className: 'bt-connector-text' },
         h('span', { className: 'bt-connector-name' }, t('Other MCP server')),
         h('span', { className: 'bt-connector-status' }, t('An address, a command, or one from Claude Desktop, Cursor, or VS Code'))),
-      kind === null ? h('span', { className: 'bt-connector-actions' }, h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => choose('url') }, t('Add'))) : null),
+      kind === null ? h('span', { className: 'bt-connector-actions' }, h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly, onClick: () => { if (!readOnly) choose('url') } }, t('Add'))) : null),
     kind === null ? null : h('div', { className: 'bt-connector-form' },
       h(Segmented, { label: t('Kind of server'), value: kind },
-        [['url', t('Address')], ['command', t('Command')], ['import', t('Import from other apps')]].map(([id, label]) => h('button', { key: id, type: 'button', 'aria-pressed': kind === id, onClick: () => choose(id) }, label))),
+        [['url', t('Address')], ['command', t('Command')], ['import', t('Import from other apps')]].map(([id, label]) => h('button', { key: id, type: 'button', 'aria-pressed': kind === id, disabled: readOnly, onClick: () => { if (!readOnly) choose(id) } }, label))),
       kind === 'import'
         ? (found === null ? h('span', { className: 'bt-set-hint' }, t('Scanning…'))
           : found.length === 0 ? h('span', { className: 'bt-set-hint' }, t('No MCP servers found in Claude Desktop, Cursor, or VS Code settings.'))
@@ -460,20 +463,20 @@ export function AddMenu({ actions, run, initialKind = null, onCancel = null }) {
               h('span', { className: 'bt-connector-text' },
                 h('span', { className: 'bt-mail-rule-name' }, item.name),
                 h('span', { className: 'bt-connector-status' }, `${item.source} · ${item.url ?? item.command}`)),
-              h(Switch, { label: item.name, on: picked.some(p => key(p) === key(item)), onChange: on => setPicked(list => on ? [...list, { source: item.source, name: item.name }] : list.filter(p => key(p) !== key(item))) })))))
+              h(Switch, { label: item.name, disabled: readOnly, on: picked.some(p => key(p) === key(item)), onChange: on => setPicked(list => on ? [...list, { source: item.source, name: item.name }] : list.filter(p => key(p) !== key(item))) })))))
         : [
-          h('input', { key: 'name', className: 'bt-input', 'aria-label': t('Name'), placeholder: t('Name'), value: name, onChange: e => setName(e.target.value) }),
+          h('input', { key: 'name', className: 'bt-input', 'aria-label': t('Name'), placeholder: t('Name'), value: name, disabled: readOnly, onChange: e => setName(e.target.value) }),
           kind === 'url'
-            ? h('input', { key: 'url', className: 'bt-input', 'aria-label': t('Server address'), placeholder: 'https://…', value: url, spellCheck: false, onChange: e => setUrl(e.target.value) })
-            : h('input', { key: 'cmd', className: 'bt-input', 'aria-label': t('Command'), placeholder: t('Command, e.g. npx -y some-mcp'), value: command, spellCheck: false, onChange: e => setCommand(e.target.value) }),
+            ? h('input', { key: 'url', className: 'bt-input', 'aria-label': t('Server address'), placeholder: 'https://…', value: url, spellCheck: false, disabled: readOnly, onChange: e => setUrl(e.target.value) })
+            : h('input', { key: 'cmd', className: 'bt-input', 'aria-label': t('Command'), placeholder: t('Command, e.g. npx -y some-mcp'), value: command, spellCheck: false, disabled: readOnly, onChange: e => setCommand(e.target.value) }),
           // A command has nowhere to send a browser sign-in; only an address offers it.
-          kind === 'url' ? h(SwitchRow, { key: 'oauth', label: t('Sign in'), on: oauth, onChange: setOauth }) : null,
+          kind === 'url' ? h(SwitchRow, { key: 'oauth', label: t('Sign in'), on: oauth, disabled: readOnly, onChange: setOauth }) : null,
         ],
       h('div', { className: 'bt-secret-row-actions' },
         h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: reset }, t('Cancel')),
         kind === 'import'
-          ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: picked.length === 0, onClick: () => void run(actions.connectorImport(picked), reset) }, t('Import {count}', { count: picked.length }))
-          : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: !ready, onClick: () => void run(kind === 'url' ? actions.connectorAdd({ name: name.trim(), url: url.trim(), ...(oauth ? { oauth: true } : {}) }) : actions.connectorAdd({ name: name.trim(), command: command.trim() }), reset) }, t('Add')))))
+          ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly || picked.length === 0, onClick: () => { if (!readOnly) void run(actions.connectorImport(picked), reset) } }, t('Import {count}', { count: picked.length }))
+          : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly || !ready, onClick: () => { if (!readOnly) void run(kind === 'url' ? actions.connectorAdd({ name: name.trim(), url: url.trim(), ...(oauth ? { oauth: true } : {}) }) : actions.connectorAdd({ name: name.trim(), command: command.trim() }), reset) } }, t('Add')))))
 }
 
 // Bot details → Connectors: one switch per connected connector (default on).

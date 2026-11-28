@@ -2984,6 +2984,7 @@ export const ES = {
   "Engine settings are read-only in this profile.": "Los ajustes del motor son de solo lectura en este perfil.",
   "Overridden by {fields}": "Anulado por {fields}",
   "Managed by environment": "Gestionado por el entorno",
+  "Managed in Models": "Gestionado en Modelos",
 }
 
 export const HOST_ERRORS_ES = [

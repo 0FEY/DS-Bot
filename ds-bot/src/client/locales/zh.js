@@ -3100,5 +3100,6 @@ const HOST_ZH = {
   "Engine settings are read-only in this profile.": "当前配置的引擎设置为只读。",
   "Overridden by {fields}": "已被 {fields} 覆盖",
   "Managed by environment": "由环境变量管理",
+  "Managed in Models": "在模型设置中管理",
 }
 Object.assign(ZH, HOST_ZH)

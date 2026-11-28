@@ -2984,6 +2984,7 @@ export const KO = {
   "Engine settings are read-only in this profile.": "이 프로필의 엔진 설정은 읽기 전용입니다.",
   "Overridden by {fields}": "{fields}에 의해 재정의됨",
   "Managed by environment": "환경 변수로 관리됨",
+  "Managed in Models": "모델 설정에서 관리됨",
 }
 
 export const HOST_ERRORS_KO = [
