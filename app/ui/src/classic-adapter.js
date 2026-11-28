@@ -262,9 +262,9 @@ export function createClassicAdapter({
       const snap = roster.getSnapshot()
       const rest = snap.agentsById?.[agentId]?.sessions ?? []
       if (rest.length > 0) actions.openAgent(agentId)
-      else if (surface.getSnapshot().mode === 'agent') shown.set(null)
+      else if (surface.getSnapshot().mode === 'agent') clearShown()
       else if (snap.mainBotId) actions.openSession(snap.mainBotId)
-      else shown.set(null)
+      else clearShown()
     }
     void fetchClassicSessions()
   }
@@ -289,9 +289,9 @@ export function createClassicAdapter({
     const currentShown = shown.getSnapshot()
     if (currentShown !== null && owned.includes(currentShown)) {
       const snap = roster.getSnapshot()
-      if (surface.getSnapshot().mode === 'agent') shown.set(null)
+      if (surface.getSnapshot().mode === 'agent') clearShown()
       else if (snap.mainBotId) actions.openSession(snap.mainBotId)
-      else shown.set(null)
+      else clearShown()
     }
     return result
   }

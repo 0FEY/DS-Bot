@@ -868,12 +868,13 @@ test('sidebar toggles cleanly between shown and 0px hidden, persists width, and 
   // full 0px Classic collapse, narrow Classic drawer keeps its close button, material.css still
   // matches live Bot DOM (.bt-leftcol), and macOS rail toggle rules live in app.css.
   const appSrc = readFileSync(fileURLToPath(new URL('../ui/src/app.js', import.meta.url)), 'utf8')
+  const teamSrc = readFileSync(fileURLToPath(new URL('../ui/src/team.js', import.meta.url)), 'utf8')
   const appCss = readFileSync(fileURLToPath(new URL('../ui/src/app.css', import.meta.url)), 'utf8')
   const macosCss = readFileSync(fileURLToPath(new URL('../src/macos.css', import.meta.url)), 'utf8')
   const materialCss = readFileSync(fileURLToPath(new URL('../src/material.css', import.meta.url)), 'utf8')
   assert.doesNotMatch(appSrc, /\bdsb-side-host\b/)
   assert.doesNotMatch(appSrc, /\bdata-mac-titlebar\b/)
-  assert.match(appSrc, /sidebarWidth:\s*effectiveSideW,\s*collapsedWidth:\s*0/)
+  assert.match(teamSrc, /sidebarWidth:\s*effectiveSideW,\s*collapsedWidth:\s*0/)
   assert.match(appSrc, /document\.body\.dataset\.btOs\s*=\s*'macos'/)
   assert.match(appCss, /\.dsb-frame\[data-surface=bot\],\.dsb-frame\[data-surface=agent\]\[data-collapsed\]\{grid-template-columns:minmax\(0,1fr\)\}/)
   assert.match(appCss, /@media \(min-width:769px\)\{html\[data-windows-titlebar\] \.dsb-classic-collapse\{display:none\}\}/)
@@ -1008,6 +1009,8 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     },
     hooks: {
       useLayout: selector => selector({ pref: 'open', width: 280 }),
+      useFrame: selector => selector({ viewport: 600, sidebarWidth: 280, collapsedWidth: 0 }),
+      useSidebarPref: selector => selector('open'),
       useSurface: selector => selector({ mode: surfaceMode }),
       useShown: selector => selector(shownId),
       useUi: selector => selector({}),

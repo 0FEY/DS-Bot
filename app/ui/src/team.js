@@ -19,6 +19,7 @@ import {
   createFeedController,
   createNavigationActions,
   createSessionStore,
+  createSource,
   createTeamPull,
   createTeamStore,
   createUpdateController,
@@ -210,20 +211,101 @@ export function createTeam() {
   })
   const after = promise => promise.then(async (value) => { await pull().catch(() => {}); return value })
 
-  const panelFolded = (view) => {
-    const state = ui.getSnapshot()
-    const rawViewport = typeof window === 'undefined' ? 1280 : window.innerWidth
-    const isNarrow = rawViewport <= 768
-    const lay = layout.getSnapshot()
+  // Reactive desktop frame and effective sidebar preference: single source of truth shared by
+  // TeamSidebar, Overlays, HeaderPill, ShellOverlayHost, and panelFolded without re-rendering <App>
+  // on continuous window resize.
+  const readViewport = () => (typeof window === 'undefined' || !Number.isFinite(window.innerWidth) ? 1280 : window.innerWidth)
+  const computeDesktopFrame = () => {
+    const vw = readViewport()
+    const isNarrow = vw <= 768
+    const sidebarWidth = layout.getSnapshot().width
+    const drawerOpen = ui.getSnapshot().leftDrawer === true
     const effectiveSideW = isNarrow
-      ? Math.min(lay.width, Math.max(264, Math.round(rawViewport * 0.84)))
-      : Math.min(lay.width, Math.max(264, rawViewport - 420))
-    const viewport = isNarrow ? Math.min(rawViewport, 680) : rawViewport
-    const pref = isNarrow ? (state.leftDrawer ? 'open' : 'hidden') : lay.pref
+      ? Math.min(sidebarWidth, Math.max(264, Math.round(vw * 0.84)))
+      : Math.min(sidebarWidth, Math.max(264, vw - 420))
+    return isNarrow
+      ? { viewport: Math.min(vw, 680), sidebarWidth: effectiveSideW, collapsedWidth: drawerOpen ? 88 : 0, collapsed: !drawerOpen }
+      : { viewport: vw, sidebarWidth: effectiveSideW, collapsedWidth: 0, collapsed: false }
+  }
+  const computeEffectiveSidebarPref = () => {
+    const vw = readViewport()
+    const isNarrow = vw <= 768
+    const drawerOpen = ui.getSnapshot().leftDrawer === true
+    const pref = sidebarPref.getSnapshot()
+    if (isNarrow) return drawerOpen ? 'open' : 'hidden'
+    return surface.getSnapshot().mode === 'agent' && pref === 'rail' ? 'open' : pref
+  }
+  frame.set(computeDesktopFrame())
+  const effectiveSidebarPref = createSource(computeEffectiveSidebarPref())
+  const syncViewportState = () => {
+    const nextFrame = computeDesktopFrame()
+    const curFrame = frame.getSnapshot()
+    if (
+      curFrame.viewport !== nextFrame.viewport
+      || curFrame.sidebarWidth !== nextFrame.sidebarWidth
+      || curFrame.collapsedWidth !== nextFrame.collapsedWidth
+      || curFrame.collapsed !== nextFrame.collapsed
+    ) {
+      frame.set(nextFrame)
+    }
+    const nextPref = computeEffectiveSidebarPref()
+    if (effectiveSidebarPref.getSnapshot() !== nextPref) effectiveSidebarPref.set(nextPref)
+  }
+  let resizeRefs = 0
+  let resizeRaf = 0
+  const onWindowResize = () => {
+    if (typeof requestAnimationFrame === 'function') {
+      if (resizeRaf) return
+      resizeRaf = requestAnimationFrame(() => { resizeRaf = 0; syncViewportState() })
+    } else {
+      syncViewportState()
+    }
+  }
+  const retainResizeListener = () => {
+    if (resizeRefs === 0) {
+      syncViewportState()
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('resize', onWindowResize)
+      }
+    }
+    resizeRefs += 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      resizeRefs -= 1
+      if (resizeRefs === 0) {
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('resize', onWindowResize)
+        }
+        if (resizeRaf && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(resizeRaf)
+          resizeRaf = 0
+        }
+      }
+    }
+  }
+  const withResizeTracking = source => ({
+    getSnapshot: () => source.getSnapshot(),
+    subscribe: (listener) => {
+      const release = retainResizeListener()
+      const off = source.subscribe(listener)
+      return () => { off(); release() }
+    },
+  })
+  layout.subscribe(syncViewportState)
+  sidebarPref.subscribe(syncViewportState)
+  surface.subscribe(syncViewportState)
+  ui.subscribe(syncViewportState)
+
+  const panelFolded = (view) => {
+    syncViewportState()
+    const state = ui.getSnapshot()
+    const f = frame.getSnapshot()
     return frameLayout({
-      viewport,
-      sidebarWidth: effectiveSideW,
-      pref,
+      viewport: f.viewport,
+      sidebarWidth: f.sidebarWidth,
+      pref: effectiveSidebarPref.getSnapshot(),
       drawer: state.leftDrawer === true,
       panel: { view: view ?? state.view, yielded: state.panelYield === true },
     }).panel === 'folded'
@@ -619,6 +701,7 @@ export function createTeam() {
       }),
       roster.subscribe(() => { questionDrafts.reconcileRoster(roster.getSnapshot()) }),
       store.attachWindowListeners(globalThis.window),
+      retainResizeListener(),
     ]
     if (typeof document === 'undefined' || !document.hidden) startTimer()
     if (typeof document?.addEventListener === 'function') document.addEventListener('visibilitychange', onVisibility)
@@ -663,8 +746,8 @@ export function createTeam() {
     useSessions: use(sessions),
     useSessionStatus: use(status),
     useSessionRetainInfo: (id, selector) => useSelect(sessions, list => selector(list.byId[id])),
-    useFrame: use(frame),
-    useSidebarPref: use(sidebarPref),
+    useFrame: use(withResizeTracking(frame)),
+    useSidebarPref: use(withResizeTracking(effectiveSidebarPref)),
     useLayout: use(layout),
     useSurface: use(surface),
     useShown: use(shown),

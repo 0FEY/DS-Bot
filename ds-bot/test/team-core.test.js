@@ -949,3 +949,49 @@ test('team-core navigation landOn always returns a Promise even on early exit', 
   assert.equal(typeof fastLand?.then, 'function', 'landOn must return a Promise on direct land')
   await fastLand
 })
+
+test('team-core assembleTeamActions rejects extra keys colliding with shared actions and forwards openSession message', () => {
+  const storage = makeStorage()
+  const store = createTeamStore({ storage })
+  store.roster.set(indexRoster({
+    revision: 1,
+    bots: [{ id: 'bot-a', sessionId: 'bot-a', parts: ['bot-a'] }],
+    rooms: [],
+  }))
+  const call = async () => ({})
+  const after = p => p
+  const nav = createNavigationActions({
+    call,
+    after,
+    pull: async () => false,
+    store,
+    onRetry: () => {},
+    onRecovered: () => {},
+    onLand: () => {},
+  })
+  const updateCtrl = createUpdateController({ call, update: store.update, getAppUpdates: () => null, getOwnAppUpdates: () => null })
+  const browserCtrl = createBrowserController({ call, store, bridge: null })
+  const baseArgs = { call, after, store, foldWrites: sectionFoldWrites(), panelFolded: () => false, nav, updateCtrl, browserCtrl }
+
+  assert.throws(
+    () => assembleTeamActions({ ...baseArgs, extra: { openSettings: () => {} } }),
+    /openSettings/,
+    'assembleTeamActions must throw when extra collides with a shared action key',
+  )
+  assert.throws(
+    () => assembleTeamActions({ ...baseArgs, extra: { toggleDetails: () => {} } }),
+    /toggleDetails/,
+    'assembleTeamActions must throw when extra collides with an assembled shared action key',
+  )
+
+  let seenMessage = null
+  const actions = assembleTeamActions({
+    ...baseArgs,
+    host: { openTeamSession: ({ message }) => { seenMessage = message } },
+    extra: { hostOnlyHelper: () => 'ok' },
+  })
+  assert.equal(actions.hostOnlyHelper(), 'ok')
+  const jump = { seq: 5, text: 'hello' }
+  actions.openSession('bot-a', jump)
+  assert.deepEqual(seenMessage, jump)
+})

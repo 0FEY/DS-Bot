@@ -1200,7 +1200,8 @@ export function assembleTeamActions({
   })
   const storeActions = createStoreActions({ store, clearPanelYieldOnToggle })
 
-  const actions = {
+  const actions = {}
+  const sharedActions = {
     ...baseActions,
     ...storeActions,
     ...nav.actions,
@@ -1295,9 +1296,14 @@ export function assembleTeamActions({
     accountT: () => host.account?.accountT?.() ?? (key => key),
 
     holdSettingsLook: () => (host.holdSettingsLook ? host.holdSettingsLook() : () => {}),
-
-    ...extra,
   }
+
+  for (const key of Object.keys(extra)) {
+    if (Object.hasOwn(sharedActions, key)) {
+      throw new Error(`assembleTeamActions: extra action "${key}" collides with a shared action`)
+    }
+  }
+  return Object.assign(actions, sharedActions, extra)
 
   return actions
 }

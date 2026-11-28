@@ -1,4 +1,4 @@
-import { Component, createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { Component, createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { maskOf } from '../../../ds-bot/src/client/characters.js'
 import { sendsOnEnter } from '../../../ds-bot/src/client/enter-key.js'
@@ -84,16 +84,6 @@ export function useNarrowViewport(win = typeof window === 'undefined' ? null : w
     return () => win.removeEventListener?.('resize', onResize)
   }, [win])
   return isNarrow
-}
-
-function buildOwnFrameSnapshot({ isNarrow, sidebarWidth, drawerOpen }) {
-  const vw = typeof window === 'undefined' ? 1280 : window.innerWidth
-  const effectiveSideW = isNarrow
-    ? Math.min(sidebarWidth, Math.max(264, Math.round(vw * 0.84)))
-    : Math.min(sidebarWidth, Math.max(264, vw - 420))
-  return isNarrow
-    ? { viewport: Math.min(vw, 680), sidebarWidth: effectiveSideW, collapsedWidth: drawerOpen ? 88 : 0 }
-    : { viewport: vw, sidebarWidth: effectiveSideW, collapsedWidth: 0 }
 }
 
 const CLASSIC_BROWSER_OWNER = 'classic'
@@ -319,7 +309,8 @@ export function App() {
     drawerOpenRef.current = true
     restoreMobileMenuFocusRef.current = false
     setDrawerOpen(true)
-  }, [])
+    actions.setLeftDrawer(true)
+  }, [actions])
   const closeDrawer = useCallback(({ restoreFocus = false } = {}) => {
     if (!drawerOpenRef.current) {
       if (!restoreFocus) restoreMobileMenuFocusRef.current = false
@@ -328,7 +319,8 @@ export function App() {
     drawerOpenRef.current = false
     restoreMobileMenuFocusRef.current = restoreFocus
     setDrawerOpen(false)
-  }, [])
+    actions.setLeftDrawer(false)
+  }, [actions])
   const renderPluginRows = wide => h(SidebarSlotRows, {
     wide, activePanel: sidebarPanel?.key,
     onSelectPanel: (id) => { setSidebarPanelId(id); closeDrawer({ restoreFocus: true }) },
@@ -395,82 +387,7 @@ export function App() {
     () => makeTeamUiHook(hooks.useUi, isNarrow, drawerOpen),
     [hooks.useUi, isNarrow, drawerOpen],
   )
-  // Bot mode renders `.dsb-frame[data-surface=bot]` as a single column and lets TeamSidebar's
-  // portalled `.bt-leftcol` own left offset via `chatRoom.setLeft(pushed)`. Keeping collapsedWidth
-  // at 0 on desktop makes `chatRoom.setLeft` the single source of truth for both layout and drag.
-  // Backed by an external store so resize updates reach `useFrame` subscribers without re-rendering `<App>`.
-  const frameParamsRef = useRef({ isNarrow, sidebarWidth, drawerOpen })
-  frameParamsRef.current = { isNarrow, sidebarWidth, drawerOpen }
-  const ownFrameStoreRef = useRef(null)
-  if (ownFrameStoreRef.current === null) {
-    const listeners = new Set()
-    let snap = buildOwnFrameSnapshot(frameParamsRef.current)
-    let raf = 0
-    const syncSnap = () => {
-      const next = buildOwnFrameSnapshot(frameParamsRef.current)
-      if (next.viewport === snap.viewport && next.sidebarWidth === snap.sidebarWidth && next.collapsedWidth === snap.collapsedWidth) return false
-      snap = next
-      return true
-    }
-    const refresh = () => {
-      if (!syncSnap()) return
-      for (const listener of listeners) listener()
-    }
-    const onResize = () => {
-      if (typeof requestAnimationFrame === 'function') {
-        if (raf) return
-        raf = requestAnimationFrame(() => { raf = 0; refresh() })
-      } else {
-        refresh()
-      }
-    }
-    ownFrameStoreRef.current = {
-      refresh,
-      getSnapshot: () => snap,
-      subscribe: (listener) => {
-        if (listeners.size === 0) {
-          syncSnap()
-          if (typeof window !== 'undefined') window.addEventListener('resize', onResize)
-        }
-        listeners.add(listener)
-        return () => {
-          listeners.delete(listener)
-          if (listeners.size === 0) {
-            if (typeof window !== 'undefined') window.removeEventListener('resize', onResize)
-            if (raf && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(raf); raf = 0 }
-          }
-        }
-      },
-    }
-  }
-  useLayoutEffect(() => {
-    ownFrameStoreRef.current?.refresh()
-  }, [isNarrow, sidebarWidth, drawerOpen])
-  const useOwnFrame = useCallback((selector) => {
-    const store = ownFrameStoreRef.current
-    const selectorRef = useRef(selector)
-    selectorRef.current = selector
-    const lastRef = useRef({ snap: null, value: undefined })
-    const getSelected = useCallback(() => {
-      const snap = store.getSnapshot()
-      if (lastRef.current.snap === snap) return lastRef.current.value
-      const next = selectorRef.current(snap)
-      if (Object.is(lastRef.current.value, next)) {
-        lastRef.current.snap = snap
-        return lastRef.current.value
-      }
-      lastRef.current = { snap, value: next }
-      return next
-    }, [store])
-    return useSyncExternalStore(store.subscribe, getSelected, getSelected)
-  }, [])
-  const effectivePref = isNarrow
-    ? (drawerOpen ? 'open' : 'hidden')
-    : (inClassicMode && sidebarPref === 'rail' ? 'open' : sidebarPref)
-  const useOwnSidebarPref = useMemo(
-    () => selector => selector(effectivePref),
-    [effectivePref],
-  )
+  const effectivePref = hooks.useSidebarPref(pref => pref)
   const browserEnabled = hooks.useRoster(value => value.browser !== false)
   const isNarrowRef = useRef(isNarrow)
   isNarrowRef.current = isNarrow
@@ -853,8 +770,6 @@ export function App() {
       ...views,
       useUi: useTeamUi,
       actions: teamSidebarActions,
-      useFrame: useOwnFrame,
-      useSidebarPref: useOwnSidebarPref,
       wide: effectivePref === 'open',
       hideTitleToggle: isNarrow,
       renderPluginRows,
@@ -890,7 +805,7 @@ export function App() {
         ? h('div', { className: 'dsb-classic-none' }, h(AgentEmptyHero, { actions, readOnly, noSession: true }))
         : (rosterReady ? h('div', { className: 'bt-empty' }, t('Setting up your Main Bot…')) : null)))),
   h(Contain, { onError: closeOverlays },
-    h(Overlays, { ...views, useFrame: useOwnFrame, useSidebarPref: useOwnSidebarPref, workspace, dsh: dshBridge }),
+    h(Overlays, { ...views, workspace, dsh: dshBridge }),
     h(DeepSeekSignIn, views),
     h(ShortcutsDialog, {
       open: shortcutsOpen,
