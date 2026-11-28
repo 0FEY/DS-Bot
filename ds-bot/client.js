@@ -23268,6 +23268,11 @@ function flushDrafts(storage = globalThis.localStorage) {
   }
   if (entry.dirtyKeys.size > 0) writeEntry(storage, entry);
 }
+function readDraftText(chatId, storage = globalThis.localStorage) {
+  if (typeof chatId !== "string" || chatId === "") return "";
+  const entry = entryFor(storage, { sync: true }).texts[chatId];
+  return textEntry(entry) ? entry.text : "";
+}
 function chatOfSession(roster, sessionId) {
   if (typeof sessionId !== "string" || sessionId === "") return void 0;
   const bots = Object.values(roster?.byId ?? {});
@@ -65176,7 +65181,7 @@ function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
         { label: t("Enter sends message") },
         (0, import_react76.createElement)(Switch, { label: t("Enter sends message"), on: prefs.enterToSend !== false, onChange: (enterToSend) => run2(actions.setPrefs({ enterToSend })) })
       ),
-      (0, import_react76.createElement)(
+      !basicDsh.includes("composer-enter") ? (0, import_react76.createElement)(
         SetRow,
         { label: t("Enter while running") },
         (0, import_react76.createElement)(Choice2, {
@@ -65185,8 +65190,7 @@ function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
           options: [["queue", "Queue"], ["steer", "Steer"]],
           pick: (runningEnter) => run2(actions.setPrefs({ runningEnter }))
         })
-      ),
-      basicDsh.includes("composer-enter") ? dshItem(dsh, "composer-enter") : null
+      ) : dshItem(dsh, "composer-enter")
     ),
     (0, import_react76.createElement)(
       SetSection,

@@ -5,7 +5,7 @@ import { BtwDock } from '../../../ds-bot/src/client/btw.js'
 import { ComposerPlus, ComposerVoice } from '../../../ds-bot/src/client/composer.js'
 import { AppAccessDock, ComputerHandoffDock } from '../../../ds-bot/src/client/computer.js'
 import { ConnectorDock, MailDock } from '../../../ds-bot/src/client/connectors.js'
-import { chatOfSession, keepDraft, keepDraftText, takeDraft } from '../../../ds-bot/src/client/draft-keep.js'
+import { chatOfSession, keepDraft, keepDraftText, readDraftText, takeDraft } from '../../../ds-bot/src/client/draft-keep.js'
 import { fileExtension, fileSizeText } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { isImeComposing, runningEnterMode, sendsOnEnter, submitModeForKey } from '../../../ds-bot/src/client/enter-key.js'
 import { HandoffDock } from '../../../ds-bot/src/client/handoff-card.js'
@@ -108,14 +108,7 @@ const writeDraft = (entry) => {
 }
 
 function readSavedDraftText(chatId) {
-  if (!chatId) return ''
-  try {
-    const map = JSON.parse(globalThis.localStorage?.getItem?.(STORAGE.drafts) ?? '{}')
-    const entry = map && typeof map === 'object' ? map[chatId] : null
-    return typeof entry?.text === 'string' ? entry.text : ''
-  } catch {
-    return ''
-  }
+  return readDraftText(chatId)
 }
 
 export function withdrawQueuedText({ chatId, chatKey, sessionId, text }) {
@@ -132,26 +125,36 @@ export function withdrawQueuedText({ chatId, chatKey, sessionId, text }) {
   keepDraftText({ chatId, part: sessionId, text: merged })
 }
 
-export async function stageSingleAttachment(item, actions, { onProgress } = {}) {
+function makeUploadAbortError() {
+  const err = new Error('Upload aborted')
+  err.name = 'AbortError'
+  return err
+}
+
+export async function stageSingleAttachment(item, actions, { onProgress, signal } = {}) {
+  if (signal?.aborted) throw makeUploadAbortError()
   onProgress?.(20)
-  const base64 = await fileToBase64(item.file)
+  const base64 = await fileToBase64(item.file, signal)
+  if (signal?.aborted) throw makeUploadAbortError()
   onProgress?.(65)
   if (item.isImage) {
     const staged = await (typeof actions?.stageImage === 'function'
-      ? actions.stageImage(item.mediaType, base64, item.name)
-      : call('stage-image', { mediaType: item.mediaType, data: base64, name: item.name }))
+      ? actions.stageImage(item.mediaType, base64, item.name, signal)
+      : call('stage-image', { mediaType: item.mediaType, data: base64, name: item.name }, signal))
+    if (signal?.aborted) throw makeUploadAbortError()
     onProgress?.(100)
     return staged.id
   }
   const staged = await (typeof actions?.stageFile === 'function'
-    ? actions.stageFile(item.name, base64, item.mediaType)
-    : call('stage-file', { name: item.name, data: base64, mediaType: item.mediaType }))
+    ? actions.stageFile(item.name, base64, item.mediaType, signal)
+    : call('stage-file', { name: item.name, data: base64, mediaType: item.mediaType }, signal))
+  if (signal?.aborted) throw makeUploadAbortError()
   onProgress?.(100)
   return staged.id
 }
 
 export async function stageAttachmentItems(items, actions, { forceReupload = false, pendingUploads = null, limits = null } = {}) {
-  if (!Array.isArray(items) || items.length === 0) return { images: [], files: [] }
+  if (!Array.isArray(items) || items.length === 0) return { images: [], files: [], hadPreStaged: false, stagedById: new Map() }
   const maxBatch = limits?.maxBatchBytes ?? FALLBACK_MAX_BATCH_BYTES
   const batchCost = items.reduce((sum, item) => sum + stagedByteCost(item.size, item.isImage), 0)
   if (batchCost > maxBatch) {
@@ -159,11 +162,15 @@ export async function stageAttachmentItems(items, actions, { forceReupload = fal
   }
   const images = []
   const files = []
+  const stagedById = new Map()
+  let hadPreStaged = false
   for (const item of items) {
     let stagedId = !forceReupload && typeof item.stagedId === 'string' && item.stagedId !== '' ? item.stagedId : null
+    if (stagedId) hadPreStaged = true
     if (!stagedId && !forceReupload && pendingUploads?.has?.(item.id)) {
       try {
         stagedId = await pendingUploads.get(item.id)
+        if (stagedId) hadPreStaged = true
       } catch {
         stagedId = null
       }
@@ -171,13 +178,11 @@ export async function stageAttachmentItems(items, actions, { forceReupload = fal
     if (!stagedId) {
       stagedId = await stageSingleAttachment(item, actions)
     }
-    if (stagedId && typeof item === 'object' && item !== null) {
-      item.stagedId = stagedId
-    }
+    if (stagedId && item?.id) stagedById.set(item.id, stagedId)
     if (item.isImage) images.push(stagedId)
     else files.push(stagedId)
   }
-  return { images, files }
+  return { images, files, hadPreStaged, stagedById }
 }
 
 export function bytesToBase64(bytes) {
@@ -195,20 +200,32 @@ export function bytesToBase64(bytes) {
   return ''
 }
 
-async function fileToBase64(file) {
+async function fileToBase64(file, signal) {
+  if (signal?.aborted) throw makeUploadAbortError()
   if (typeof file?.arrayBuffer === 'function') {
     const buf = await file.arrayBuffer()
+    if (signal?.aborted) throw makeUploadAbortError()
     return bytesToBase64(new Uint8Array(buf))
   }
   if (typeof globalThis.FileReader === 'function') {
     return new Promise((resolve, reject) => {
       const reader = new globalThis.FileReader()
+      const onAbort = () => {
+        try { reader.abort() } catch {}
+        reject(makeUploadAbortError())
+      }
+      signal?.addEventListener?.('abort', onAbort, { once: true })
       reader.onload = () => {
+        signal?.removeEventListener?.('abort', onAbort)
+        if (signal?.aborted) { reject(makeUploadAbortError()); return }
         const result = String(reader.result ?? '')
         const comma = result.indexOf(',')
         resolve(comma >= 0 ? result.slice(comma + 1) : result)
       }
-      reader.onerror = () => reject(reader.error ?? new Error(t('Failed to read file')))
+      reader.onerror = () => {
+        signal?.removeEventListener?.('abort', onAbort)
+        reject(reader.error ?? new Error(t('Failed to read file')))
+      }
       reader.readAsDataURL(file)
     })
   }
@@ -461,6 +478,27 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
   const steeringRef = useRef(false)
   const uploadPromisesRef = useRef(undefined)
   if (uploadPromisesRef.current === undefined) uploadPromisesRef.current = new Map()
+  const uploadControllersRef = useRef(undefined)
+  if (uploadControllersRef.current === undefined) uploadControllersRef.current = new Map()
+  const uploadResultsRef = useRef(undefined)
+  if (uploadResultsRef.current === undefined) uploadResultsRef.current = new Map()
+  const abortAllUploads = useCallback(() => {
+    for (const ctrl of uploadControllersRef.current.values()) {
+      try { ctrl.abort() } catch {}
+    }
+    uploadControllersRef.current.clear()
+    uploadPromisesRef.current.clear()
+    uploadResultsRef.current.clear()
+  }, [])
+  const abortUpload = useCallback((id) => {
+    const ctrl = uploadControllersRef.current.get(id)
+    if (ctrl) {
+      uploadControllersRef.current.delete(id)
+      try { ctrl.abort() } catch {}
+    }
+    uploadPromisesRef.current.delete(id)
+    uploadResultsRef.current.delete(id)
+  }, [])
   const classicCommandsRef = useRef(EMPTY_LIST)
   const commandsLoadedForRef = useRef(null)
   const commandsPromiseRef = useRef(null)
@@ -579,6 +617,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     commandsPromiseRef.current = null
     skillsLoadedForRef.current = null
     skillsPromiseRef.current = null
+    fileQuerySeq.current += 1
     setClassicCommands(EMPTY_LIST)
     setClassicSkills(EMPTY_LIST)
     setClassicFiles(EMPTY_LIST)
@@ -623,7 +662,16 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
   useEffect(() => { if (!running) setStopping(false) }, [running, sessionId])
   useEffect(() => {
     const owned = ownedUrlsRef.current
+    const controllers = uploadControllersRef.current
+    const promises = uploadPromisesRef.current
+    const results = uploadResultsRef.current
     return () => {
+      for (const ctrl of controllers.values()) {
+        try { ctrl.abort() } catch {}
+      }
+      controllers.clear()
+      promises.clear()
+      results.clear()
       for (const url of owned) {
         if (!heldFailedUrls.has(url) && !inFlightUrls.has(url)) revokeUrl(url)
       }
@@ -652,23 +700,38 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       ? (typeof actions?.stageImage === 'function' || typeof fetch === 'function')
       : (typeof actions?.stageFile === 'function' || typeof fetch === 'function')
     if (!canStage) return undefined
+    abortUpload(item.id)
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    if (controller) uploadControllersRef.current.set(item.id, controller)
+    uploadResultsRef.current.delete(item.id)
     patchAttachment(item.id, { status: 'uploading', progress: 15, uploadError: null, stagedId: null })
-    const promise = stageSingleAttachment(item, actions, {
+    let promise
+    promise = stageSingleAttachment(item, actions, {
+      signal: controller?.signal,
       onProgress: (progress) => {
-        if (chatKeyRef.current !== targetChatKey) return
+        if (controller?.signal?.aborted) return
+        if (uploadPromisesRef.current.get(item.id) !== promise || chatKeyRef.current !== targetChatKey) return
         patchAttachment(item.id, { status: 'uploading', progress })
       },
     })
       .then((stagedId) => {
+        if (controller?.signal?.aborted || uploadPromisesRef.current.get(item.id) !== promise) return stagedId
+        const settled = { status: 'ready', progress: 100, stagedId, uploadError: null }
+        uploadResultsRef.current.set(item.id, settled)
         if (chatKeyRef.current === targetChatKey) {
-          patchAttachment(item.id, { status: 'ready', progress: 100, stagedId, uploadError: null })
+          patchAttachment(item.id, settled)
         }
         return stagedId
       })
       .catch((failure) => {
+        if (controller?.signal?.aborted || failure?.name === 'AbortError' || uploadPromisesRef.current.get(item.id) !== promise) {
+          throw failure
+        }
         const msg = failure?.message || t('Upload failed')
+        const settled = { status: 'error', progress: 0, stagedId: null, uploadError: msg }
+        uploadResultsRef.current.set(item.id, settled)
         if (chatKeyRef.current === targetChatKey) {
-          patchAttachment(item.id, { status: 'error', progress: 0, stagedId: null, uploadError: msg })
+          patchAttachment(item.id, settled)
         }
         throw failure
       })
@@ -676,12 +739,15 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
         if (uploadPromisesRef.current.get(item.id) === promise) {
           uploadPromisesRef.current.delete(item.id)
         }
+        if (controller && uploadControllersRef.current.get(item.id) === controller) {
+          uploadControllersRef.current.delete(item.id)
+        }
       })
     uploadPromisesRef.current.set(item.id, promise)
     // Swallow unhandled rejection from eager background staging; error state renders per-item Retry.
     promise.catch(() => {})
     return promise
-  }, [actions, patchAttachment])
+  }, [actions, abortUpload, patchAttachment])
 
   const retryAttachment = useCallback((id) => {
     const target = (attachmentsRef.current ?? []).find(item => item.id === id)
@@ -742,6 +808,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     hydratedChatRef.current = chatId
     const savedText = readSavedDraftText(chatId)
     if (switching) {
+      abortAllUploads()
       for (const item of attachmentsRef.current ?? []) {
         if (item.previewUrl) {
           ownedUrlsRef.current.delete(item.previewUrl)
@@ -760,6 +827,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       const { next } = taken.files.length > 0 ? buildAttachmentEntries(taken.files) : { next: [] }
       attachmentsRef.current = next
       setAttachments(next)
+      for (const item of next) startAttachmentUpload(item)
       return
     }
     if (savedText !== '' && textRef.current === '') {
@@ -774,9 +842,10 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       if (next.length > 0) {
         skipNextSaveRef.current = true
         setAttachments(current => (current.length === 0 ? next : current))
+        for (const item of next) startAttachmentUpload(item)
       }
     }
-  }, [chatId, sessionId, buildAttachmentEntries])
+  }, [chatId, sessionId, buildAttachmentEntries, abortAllUploads, startAttachmentUpload])
 
   // Land rescued unsubmitted text from an externally cancelled/superseded question card into
   // the composer draft and persist it before clearing the rescue queue.
@@ -858,7 +927,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
 
   const removeAttachment = useCallback((id) => {
     draftEditSeqRef.current += 1
-    uploadPromisesRef.current.delete(id)
+    abortUpload(id)
     setZoomedAttachment(cur => (cur?.id === id ? null : cur))
     const current = attachmentsRef.current ?? []
     const target = current.find(item => item.id === id)
@@ -881,7 +950,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       })
     }
     setAttachments(next)
-  }, [chatId, sessionId])
+  }, [chatId, sessionId, abortUpload])
 
   const putBackPaste = useCallback((item) => {
     if (!item?.pastedText) return
@@ -1043,7 +1112,8 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     setCommandNotice(null)
     const prevPlanActive = Boolean(classicControlsRef.current?.plan?.active)
     try {
-      const extra = items.length > 0 ? await stageAttachmentItems(items, actions) : null
+      const staged = items.length > 0 ? await stageAttachmentItems(items, actions) : null
+      const extra = staged ? { images: staged.images, files: staged.files } : null
       const res = extra && (extra.images.length > 0 || extra.files.length > 0)
         ? await actions.runSessionCommand(sessionId, line, extra)
         : await actions.runSessionCommand(sessionId, line)
@@ -1085,15 +1155,16 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
   useEffect(() => {
     if (!trigger || (trigger.kind !== 'mention' && !(isAgentChat && trigger.kind === 'command'))) return undefined
     if (typeof actions?.sessionFiles !== 'function') return undefined
+    const targetSessionId = sessionId
     const seq = ++fileQuerySeq.current
-    void Promise.resolve(actions.sessionFiles(sessionId, trigger.query ?? ''))
+    void Promise.resolve(actions.sessionFiles(targetSessionId, trigger.query ?? ''))
       .then((res) => {
-        if (mountedRef.current && fileQuerySeq.current === seq && Array.isArray(res?.files)) {
+        if (mountedRef.current && fileQuerySeq.current === seq && sessionIdRef.current === targetSessionId && Array.isArray(res?.files)) {
           setClassicFiles(res.files)
         }
       })
       .catch(() => {})
-    return undefined
+    return () => { fileQuerySeq.current += 1 }
   }, [isAgentChat, sessionId, trigger?.kind, trigger?.query, actions])
 
   const planActive = Boolean(classicControls?.plan && (classicControls.plan.pending ? !classicControls.plan.active : classicControls.plan.active))
@@ -1311,9 +1382,17 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
         return value
       })
       if (items.length > 0) {
+        const restored = items.map((item) => {
+          const settled = uploadResultsRef.current.get(item.id)
+          if (settled) return { ...item, ...settled }
+          if (item.status === 'uploading' && !uploadPromisesRef.current.has(item.id)) {
+            return { ...item, status: 'error', progress: 0, stagedId: null, uploadError: errMsg }
+          }
+          return { ...item }
+        })
         setAttachments(() => {
-          attachmentsRef.current = items
-          return items
+          attachmentsRef.current = restored
+          return restored
         })
       }
       setError(errMsg)

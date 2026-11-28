@@ -385,12 +385,14 @@ export function Chat({ sessionId, team, registry, classic = false }) {
     }
     setPending(list => [...list, entry])
     const cancelSent = actions.noteSent(activeSessionId, { requestId: entry.requestId, text: entry.text, time: entry.time })
+    let lastHadPreStaged = false
     const dispatchSend = async (forceReupload) => {
-      const { images: imageIds, files: fileIds } = await stageAttachmentItems(items, actions, {
+      const { images: imageIds, files: fileIds, hadPreStaged } = await stageAttachmentItems(items, actions, {
         forceReupload,
         pendingUploads: options?.pendingUploads,
         limits: options?.limits,
       })
+      if (!forceReupload) lastHadPreStaged = hadPreStaged
       const sendOpts = {
         ...(imageIds.length > 0 ? { images: imageIds } : {}),
         ...(fileIds.length > 0 ? { files: fileIds } : {}),
@@ -406,8 +408,7 @@ export function Chat({ sessionId, team, registry, classic = false }) {
       try {
         await dispatchSend(false)
       } catch (firstError) {
-        const hadPreStaged = items.some(item => Boolean(item?.stagedId))
-        if (firstError?.code === 'bot/stale' && hadPreStaged) {
+        if (firstError?.code === 'bot/stale' && lastHadPreStaged) {
           await dispatchSend(true)
         } else {
           throw firstError

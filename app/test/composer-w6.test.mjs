@@ -134,6 +134,8 @@ const sandbox = {
   },
   Buffer,
   Uint8Array,
+  AbortController: globalThis.AbortController,
+  AbortSignal: globalThis.AbortSignal,
   console: { ...console, error() {} },
   setTimeout: () => 0,
   clearTimeout() {},
@@ -313,10 +315,135 @@ test('W6 PR C: attachments upload on select, show progress, support per-item ret
   tree = inst.render()
   assert.ok(all(tree, n => n.props?.role === 'dialog').length >= 1, 'clicking pending image should open zoom lightbox')
 
-  // stageAttachmentItems reuses already-staged id without calling stageImage again.
-  const reused = await stageAttachmentItems([{ id: 'att-1', isImage: true, size: 16, stagedId: 'img-2', file: imgFile }], actions)
-  assert.deepEqual(plain(reused), { images: ['img-2'], files: [] })
+  // stageAttachmentItems reuses already-staged id without calling stageImage again and does not mutate items.
+  const preStagedItem = { id: 'att-1', isImage: true, size: 16, stagedId: 'img-2', file: imgFile }
+  const reused = await stageAttachmentItems([preStagedItem], actions)
+  assert.deepEqual(plain(reused.images), ['img-2'])
+  assert.deepEqual(plain(reused.files), [])
+  assert.equal(reused.hadPreStaged, true)
+  assert.equal(reused.stagedById.get('att-1'), 'img-2')
   assert.equal(stageCalls, 2)
+
+  // Freshly staging an un-staged item must NOT mutate item.stagedId in place.
+  const freshItem = { id: 'att-fresh', isImage: false, size: 16, name: 'doc.txt', mediaType: 'text/plain', file: imgFile }
+  const freshStaged = await stageAttachmentItems([freshItem], actions)
+  assert.deepEqual(plain(freshStaged.files), ['file-1'])
+  assert.equal(freshStaged.hadPreStaged, false)
+  // Clean up test 1's attachment so draft-keep does not carry it into subsequent tests.
+  const rmBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-attach-x')[0]
+  rmBtn?.props.onClick()
+  inst.render()
+})
+
+test('W6 PR C: mid-upload send failure restores retryable attachment (never stuck uploading), remove/switch aborts upload, and stale @file response is ignored across session switch', async () => {
+  const abortedSignals = []
+  const rejectUploads = []
+  let resolveSlowFiles
+  const actions = {
+    stageImage: (_mediaType, _data, _name, signal) => new Promise((_resolve, reject) => {
+      signal?.addEventListener?.('abort', () => {
+        abortedSignals.push(true)
+        const err = new Error('aborted')
+        err.name = 'AbortError'
+        reject(err)
+      })
+      rejectUploads.push(reject)
+    }),
+    stageFile: async () => ({ id: 'f-1' }),
+    sessionFiles: async (sid, query) => {
+      if (sid === 'b1') {
+        return new Promise((resolve) => {
+          resolveSlowFiles = () => resolve({ files: [{ path: 'secret-b1.js', kind: 'file' }] })
+        })
+      }
+      return { files: [{ path: 'clean-b2.js', kind: 'file' }] }
+    },
+    noteSent: () => () => {},
+    canReferenceChat: () => false,
+    speech: () => null,
+    canOpenFiles: () => false,
+    canOpenTerminal: () => false,
+  }
+  const roster = makeRoster()
+  const addFilesRef = { current: null }
+  let failSend = true
+  const baseProps = sid => ({
+    sessionId: sid,
+    placeholder: 'Message',
+    disabled: false,
+    running: false,
+    onSend: async (_text, _items, opts) => {
+      if (failSend) {
+        // Wait for the pending upload to fail, or reject directly while upload failed.
+        if (opts?.pendingUploads) {
+          for (const p of opts.pendingUploads.values()) {
+            await p.catch(() => {})
+          }
+        }
+        throw new Error('Send failed mid-upload')
+      }
+    },
+    addFilesRef,
+    actions,
+    useUi: s => s({}),
+    useRoster: s => s(roster),
+    useWork: s => s({ bots: {}, approvals: [] }),
+    useSessions: s => s({ ids: [], byId: {} }),
+    useSessionQueues: s => s({}),
+  })
+
+  const inst = mount(Composer, baseProps('b1'))
+  inst.render()
+
+  // 1. Add an image whose upload is still pending; click Send while uploading, fail upload + send -> restored chip must be 'error' (retryable), never stuck 'uploading'.
+  const imgFile = { name: 'mid.png', type: 'image/png', size: 16, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }
+  addFilesRef.current([imgFile])
+  inst.render()
+  await tick()
+  let tree = inst.render()
+  assert.equal(all(tree, n => n.props?.className === 'dsb-attach-thumb')[0].props['data-status'], 'uploading')
+
+  const sendBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0]
+  sendBtn.props.onClick()
+  for (const reject of rejectUploads.splice(0)) reject(new Error('Upload timed out'))
+  await tick()
+  await tick()
+  await tick()
+  tree = inst.render()
+  const restoredThumb = all(tree, n => n.props?.className === 'dsb-attach-thumb')[0]
+  assert.ok(restoredThumb, 'attachment must be restored after send failure')
+  assert.equal(restoredThumb.props['data-status'], 'error', 'restored failed mid-upload attachment must NOT be stuck in uploading')
+  assert.ok(all(tree, n => n.type === 'button' && n.props?.className === 'dsb-attach-retry').length === 1, 'restored failed attachment must expose Retry')
+
+  // 2. Removing an uploading attachment aborts its in-flight upload via AbortSignal.
+  const retryBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-attach-retry')[0]
+  retryBtn.props.onClick()
+  tree = inst.render()
+  await tick()
+  tree = inst.render()
+  const removeBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-attach-x')[0]
+  removeBtn.props.onClick()
+  tree = inst.render()
+  assert.equal(abortedSignals.length, 1, 'removing an uploading attachment must abort its AbortController')
+
+  // 3. Cross-session @file race: type @ in b1, switch to b2 before b1 resolves -> b1 files must never leak into b2's menu.
+  let ta = all(tree, n => n.type === 'textarea')[0]
+  ta.props.onChange({ target: { value: '@sec', selectionStart: 4 } })
+  tree = inst.render()
+  await tick()
+  // Switch session to b2 while b1's sessionFiles is still in flight.
+  tree = inst.render(baseProps('b2'))
+  resolveSlowFiles?.()
+  await tick()
+  await tick()
+  tree = inst.render(baseProps('b2'))
+  ta = all(tree, n => n.type === 'textarea')[0]
+  ta.props.onChange({ target: { value: '@', selectionStart: 1 } })
+  tree = inst.render(baseProps('b2'))
+  await tick()
+  tree = inst.render(baseProps('b2'))
+  const menuText = textOf(tree)
+  assert.equal(menuText.includes('secret-b1.js'), false, 'stale @file response from b1 must never appear in b2')
 })
 
 test('W6 PR C: running Enter defaults to queue, setting flips to steer, Cmd/Ctrl+Enter does the opposite, and bare /goal runs directly', async () => {
@@ -511,4 +638,34 @@ test('W6 PR C: streaming upward scroll intent (wheel, touch, keyboard) immediate
   tree = inst.render()
   scrollerEl = all(tree, n => n.props?.className === 'dsb-scroll')[0]
   assert.equal(scrollerEl.props['data-bt-following-tail'], 'false')
+
+  // 3. Gentle trackpad upward scroll (-4px) stays detached on subsequent onScroll at dist=4 (must NOT snap back).
+  toBottomBtn.props.onClick()
+  scrollerNode.scrollTop = 540 // at bottom (scrollHeight 1040, clientHeight 500)
+  scrollerEl.props.onScroll()
+  tree = inst.render()
+  scrollerEl = all(tree, n => n.props?.className === 'dsb-scroll')[0]
+  assert.equal(scrollerEl.props['data-bt-following-tail'], 'true')
+
+  scrollerEl.props.onWheel({ deltaY: -4, target: scrollerNode })
+  scrollerNode.scrollTop = 536 // dist = 4px from bottom (< 20px, moving upward!)
+  scrollerEl.props.onScroll()
+  tree = inst.render()
+  scrollerEl = all(tree, n => n.props?.className === 'dsb-scroll')[0]
+  assert.equal(scrollerEl.props['data-bt-following-tail'], 'false', 'gentle -4px upward scroll must NOT re-engage follow on onScroll')
+
+  // Re-engage by scrolling down to bottom (delta > 0, dist <= 1).
+  scrollerNode.scrollTop = 540
+  scrollerEl.props.onScroll()
+  tree = inst.render()
+  scrollerEl = all(tree, n => n.props?.className === 'dsb-scroll')[0]
+  assert.equal(scrollerEl.props['data-bt-following-tail'], 'true')
+
+  // 4. Upward wheel inside an unscrollable transcript does NOT break follow.
+  scrollerNode.scrollHeight = 500
+  scrollerNode.scrollTop = 0
+  scrollerEl.props.onWheel({ deltaY: -10, target: scrollerNode })
+  tree = inst.render()
+  scrollerEl = all(tree, n => n.props?.className === 'dsb-scroll')[0]
+  assert.equal(scrollerEl.props['data-bt-following-tail'], 'true', 'wheel on unscrollable transcript must not falsely break follow')
 })
