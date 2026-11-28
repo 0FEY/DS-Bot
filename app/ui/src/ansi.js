@@ -27,8 +27,17 @@ export function hasAnsiSequence(raw) {
   return false
 }
 
+// Bound synthetic blank-cell expansion from untrusted CSI parameters so tiny sequences
+// like `\x1b[200000@X` or `\x1b[5000000CX` can never stack-overflow, OOM, or stall
+// quadratically, while preserving 100% of visible command output characters.
+const MAX_CSI_COL_ADVANCE = 256
+const MAX_CSI_INSERT = 256
+const MAX_LINE_PAD_CELLS = 4096
+
 /**
  * Parses ANSI escape sequences and terminal cursor edits into styled text spans.
+ * Uses a per-line gap buffer (`left` + reversed `right`) so repeated `CSI 1 @` / `CSI 1 P`
+ * edits execute in O(1) amortized time instead of quadratic array splicing.
  * @param {string} raw
  * @returns {Array<{ text: string, fg?: string, bold?: boolean, dim?: boolean }>}
  */
@@ -36,27 +45,55 @@ export function parseAnsiSpans(raw) {
   const src = String(raw ?? '')
   if (src === '') return []
   const lines = []
-  let line = []
-  let col = 0
+  // Gap buffer for the active line: cursor sits at index `left.length`.
+  // `right` holds cells after the cursor in reverse order (top of `right` is at cursor).
+  let left = []
+  let right = []
+  let padBudget = MAX_LINE_PAD_CELLS
   let fg
   let bold = false
   let dim = false
 
-  const finishLine = () => {
-    while (line.length > col) {
-      const tail = line[line.length - 1]
-      if (tail.ch !== ' ' || tail.fg || tail.bold || tail.dim) break
-      line.pop()
+  const isBlankCell = cell => cell.ch === ' ' && !cell.fg && !cell.bold && !cell.dim
+
+  const moveLeft = (count) => {
+    let steps = Math.min(count, left.length)
+    while (steps > 0) {
+      right.push(left.pop())
+      steps -= 1
     }
-    lines.push(line)
-    line = []
-    col = 0
+  }
+
+  const moveRight = (count) => {
+    let steps = count
+    while (steps > 0 && right.length > 0) {
+      left.push(right.pop())
+      steps -= 1
+    }
+    if (steps > 0 && padBudget > 0) {
+      const pad = Math.min(steps, MAX_CSI_COL_ADVANCE, padBudget)
+      padBudget -= pad
+      for (let p = 0; p < pad; p += 1) left.push({ ch: ' ' })
+    }
+  }
+
+  const finishLine = () => {
+    // Trim trailing unstyled spaces after the cursor, matching prior terminal-line semantics.
+    let trimRight = 0
+    while (trimRight < right.length && isBlankCell(right[trimRight])) trimRight += 1
+    const outLine = left
+    for (let idx = right.length - 1; idx >= trimRight; idx -= 1) {
+      outLine.push(right[idx])
+    }
+    lines.push(outLine)
+    left = []
+    right = []
+    padBudget = MAX_LINE_PAD_CELLS
   }
 
   const putChar = (ch) => {
-    while (line.length < col) line.push({ ch: ' ' })
-    line[col] = { ch, ...(fg ? { fg } : {}), ...(bold ? { bold: true } : {}), ...(dim ? { dim: true } : {}) }
-    col += 1
+    if (right.length > 0) right.pop()
+    left.push({ ch, ...(fg ? { fg } : {}), ...(bold ? { bold: true } : {}), ...(dim ? { dim: true } : {}) })
   }
 
   for (let i = 0; i < src.length; i += 1) {
@@ -66,7 +103,7 @@ export function parseAnsiSpans(raw) {
         i += 1
         finishLine()
       } else {
-        col = 0
+        while (left.length > 0) right.push(left.pop())
       }
       continue
     }
@@ -75,7 +112,7 @@ export function parseAnsiSpans(raw) {
       continue
     }
     if (code === 0x08) {
-      col = Math.max(0, col - 1)
+      moveLeft(1)
       continue
     }
     if (code === ESC_CODE) {
@@ -116,37 +153,41 @@ export function parseAnsiSpans(raw) {
         } else if (finalByte === 'K') {
           const mode = params === '' ? 0 : Number.parseInt(params.split(';')[0], 10)
           if (Number.isNaN(mode) || mode === 0) {
-            if (col < line.length) line.length = col
+            right.length = 0
           } else if (mode === 1) {
-            for (let k = 0; k <= Math.min(col, line.length - 1); k += 1) line[k] = { ch: ' ' }
+            for (let k = 0; k < left.length; k += 1) left[k] = { ch: ' ' }
+            if (right.length > 0) right[right.length - 1] = { ch: ' ' }
           } else if (mode === 2) {
-            line.length = 0
+            left.length = 0
+            right.length = 0
           }
         } else if (finalByte === 'J') {
           const mode = params === '' ? 0 : Number.parseInt(params.split(';')[0], 10)
           if (Number.isNaN(mode) || mode === 0) {
-            if (col < line.length) line.length = col
+            right.length = 0
           } else if (mode === 2 || mode === 3) {
             lines.length = 0
-            line = []
-            col = 0
+            left = []
+            right = []
+            padBudget = MAX_LINE_PAD_CELLS
           }
         } else if (finalByte === 'D') {
           const n = Math.max(1, Number.parseInt(params, 10) || 1)
-          col = Math.max(0, col - n)
+          moveLeft(n)
         } else if (finalByte === 'C') {
           const n = Math.max(1, Number.parseInt(params, 10) || 1)
-          col += n
+          moveRight(n)
         } else if (finalByte === 'G') {
-          const n = Math.max(1, Number.parseInt(params, 10) || 1)
-          col = n - 1
+          const target = Math.max(0, (Math.max(1, Number.parseInt(params, 10) || 1)) - 1)
+          if (target < left.length) moveLeft(left.length - target)
+          else if (target > left.length) moveRight(target - left.length)
         } else if (finalByte === 'P') {
           const n = Math.max(1, Number.parseInt(params, 10) || 1)
-          if (col < line.length) line.splice(col, n)
+          if (right.length > 0) right.length = Math.max(0, right.length - n)
         } else if (finalByte === '@') {
-          const n = Math.max(1, Number.parseInt(params, 10) || 1)
-          while (line.length < col) line.push({ ch: ' ' })
-          line.splice(col, 0, ...Array.from({ length: n }, () => ({ ch: ' ' })))
+          const n = Math.min(Math.max(1, Number.parseInt(params, 10) || 1), MAX_CSI_INSERT, padBudget)
+          padBudget -= n
+          for (let p = 0; p < n; p += 1) right.push({ ch: ' ' })
         }
         continue
       }

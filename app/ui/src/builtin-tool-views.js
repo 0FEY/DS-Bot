@@ -22,7 +22,7 @@ import { t } from '../../../ds-bot/src/client/i18n.js'
 import { BROWSER_TOOL_NAMES, BrowserToolView, ComputerToolView } from './browser-computer-tool-views.js'
 import { normalizeLanguage, renderTokenList, useHighlightedLines } from './code-highlight.js'
 import { ToolImageThumb } from './image-lightbox.js'
-import { buildDiffHunks, computeLineDiff } from './myers-diff.js'
+import { buildDiffHunks, computeLineDiff, computeLineDiffAsync, isLargeDiff } from './myers-diff.js'
 import { OFFICE_TOOL_NAMES, OfficeCliCard, OfficeToolView, parseOfficeCliCommand } from './office-tool-view.js'
 import { TOOL_VIEW_SLOT, slots as defaultSlots } from './slots.js'
 import {
@@ -375,7 +375,7 @@ function ReadToolView({ block, cwd, phase, useDisclosure, openFile, sessionId })
     : rawResult !== '' ? h(CodeSection, { label: isError ? t('Error') : t('Result'), text: rawResult, error: isError }) : null)
 }
 
-function ReadImageToolView({ block, cwd, phase, useDisclosure, openFile, loadImage }) {
+function ReadImageToolView({ block, cwd, phase, useDisclosure, openFile, loadImage, sessionId }) {
   const imageBlocks = useMemo(
     () => (Array.isArray(block?.content) ? block.content.filter(item => item?.type === 'image' && item.attachment) : []),
     [block?.content],
@@ -409,13 +409,13 @@ function ReadImageToolView({ block, cwd, phase, useDisclosure, openFile, loadIma
       .join('\n')
   }, [phase, imageBlocks.length, block])
   const errLine = errorLineOf(block, isError)
-  const canPreview = typeof openFile === 'function' && rawPath !== '' && !isError && phase === 'result'
+  const canPreview = isInteractiveOpenFile(openFile) && rawPath !== '' && !isError && phase === 'result'
   const headerAction = canPreview
     ? h('button', {
       type: 'button',
       className: 'dsb-tool-action',
       title: rawPath,
-      onClick: () => openFile(rawPath),
+      onClick: () => openFileAt(openFile, rawPath, undefined, sessionId),
     }, t('Preview'))
     : null
   const hasBody = imageBlocks.length > 0 || textOnlyResult !== '' || errLine !== ''
@@ -475,6 +475,13 @@ function patchPathsFromArg(patchText) {
   return paths
 }
 
+function formatUnifiedDiff(rows) {
+  return rows.flatMap(row => [
+    `${row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ' '}${row.text}`,
+    ...(row.noNewline ? ['\\ No newline at end of file'] : []),
+  ]).join('\n')
+}
+
 function DiffFileView({ diff, computed, cwd, openFile, sessionId }) {
   const [gapShown, setGapShown] = useState(() => ({}))
   const [hunkLimits, setHunkLimits] = useState(() => ({}))
@@ -486,24 +493,62 @@ function DiffFileView({ diff, computed, cwd, openFile, sessionId }) {
     return first?.newNum ?? first?.oldNum ?? 1
   }, [computed.rows])
   const lang = useMemo(() => langFromPath(diff.path), [diff.path])
-  const oldFull = typeof diff.oldText === 'string' && diff.oldText.length <= HIGHLIGHT_FULL_MAX_CHARS ? diff.oldText : ''
-  const newFull = typeof diff.newText === 'string' && diff.newText.length <= HIGHLIGHT_FULL_MAX_CHARS ? diff.newText : ''
+  const fullHighlightOk = (typeof diff.oldText !== 'string' || diff.oldText.length <= HIGHLIGHT_FULL_MAX_CHARS)
+    && (typeof diff.newText !== 'string' || diff.newText.length <= HIGHLIGHT_FULL_MAX_CHARS)
+  const oldFull = fullHighlightOk && typeof diff.oldText === 'string' ? diff.oldText : ''
+  const newFull = fullHighlightOk && typeof diff.newText === 'string' ? diff.newText : ''
   const oldHighlight = useHighlightedLines(oldFull, lang)
   const newHighlight = useHighlightedLines(newFull, lang)
 
-  const unifiedText = useMemo(
-    () => computed.rows.flatMap(row => [
-      `${row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ' '}${row.text}`,
-      ...(row.noNewline ? ['\\ No newline at end of file'] : []),
-    ]).join('\n'),
-    [computed.rows],
+  // When the full file exceeds 200 KB, fall back to highlighting only currently visible
+  // diff rows (matching ReadToolView) so syntax coloring stays active without large-file cost.
+  const visibleRowIndices = useMemo(() => {
+    if (fullHighlightOk || !lang) return null
+    const indices = []
+    let chars = 0
+    for (const blk of blocks) {
+      if (blk.type === 'gap') {
+        const revealed = gapShown[blk.id] ?? 0
+        for (let k = 0; k < revealed && blk.start + k < blk.end; k += 1) {
+          const idx = blk.start + k
+          chars += (computed.rows[idx]?.text?.length ?? 0) + 1
+          if (chars > HIGHLIGHT_FULL_MAX_CHARS) return indices
+          indices.push(idx)
+        }
+      } else {
+        const limit = hunkLimits[blk.id] ?? DIFF_HUNK_INITIAL_LINES
+        const count = Math.min(blk.end - blk.start, limit)
+        for (let k = 0; k < count; k += 1) {
+          const idx = blk.start + k
+          chars += (computed.rows[idx]?.text?.length ?? 0) + 1
+          if (chars > HIGHLIGHT_FULL_MAX_CHARS) return indices
+          indices.push(idx)
+        }
+      }
+    }
+    return indices
+  }, [fullHighlightOk, lang, blocks, gapShown, hunkLimits, computed.rows])
+  const visibleSliceText = useMemo(
+    () => (visibleRowIndices && visibleRowIndices.length > 0 ? visibleRowIndices.map(idx => computed.rows[idx]?.text ?? '').join('\n') : ''),
+    [visibleRowIndices, computed.rows],
   )
+  const visibleSliceHighlighted = useHighlightedLines(visibleSliceText, lang)
+  const visibleHighlightMap = useMemo(() => {
+    if (!visibleRowIndices || !visibleSliceHighlighted) return null
+    const map = new Map()
+    for (let i = 0; i < visibleRowIndices.length; i += 1) {
+      if (visibleSliceHighlighted[i]) map.set(visibleRowIndices[i], visibleSliceHighlighted[i])
+    }
+    return map
+  }, [visibleRowIndices, visibleSliceHighlighted])
 
   const renderDiffRow = (row, rowIndex) => {
     const lineNum = row.kind === 'del' ? row.oldNum : (row.newNum ?? row.oldNum)
-    const tokens = row.kind === 'del'
-      ? (row.oldNum > 0 ? oldHighlight?.[row.oldNum - 1] : null)
-      : (row.newNum > 0 ? newHighlight?.[row.newNum - 1] : null)
+    const tokens = fullHighlightOk
+      ? (row.kind === 'del'
+        ? (row.oldNum > 0 ? oldHighlight?.[row.oldNum - 1] : null)
+        : (row.newNum > 0 ? newHighlight?.[row.newNum - 1] : null))
+      : (visibleHighlightMap?.get(rowIndex) ?? null)
     return [
       h('div', { key: `${rowIndex}:l`, className: 'dsb-diff-row', 'data-kind': row.kind },
         canOpen && Number.isInteger(lineNum) && lineNum > 0
@@ -538,7 +583,7 @@ function DiffFileView({ diff, computed, cwd, openFile, sessionId }) {
         : h('span', { className: 'dsb-code-path', title: diff.path }, displayPath),
       computed.added > 0 ? h('span', { className: 'dsb-diff-plus' }, `+${computed.added}`) : null,
       computed.removed > 0 ? h('span', { className: 'dsb-diff-minus' }, `-${computed.removed}`) : null,
-      unifiedText !== '' ? h(MiniCopy, { text: unifiedText }) : null),
+      computed.rows.length > 0 ? h(MiniCopy, { getText: () => formatUnifiedDiff(computed.rows) }) : null),
     blocks.length > 0 ? h('div', { className: 'dsb-diff-lines' },
       blocks.flatMap((blk) => {
         if (blk.type === 'gap') {
@@ -598,10 +643,63 @@ function DiffToolView({ toolName, block, cwd, phase, useDisclosure, openFile, se
   // DSH `apply_patch` uses `input` for the patch payload; fall back to `patch` for compatibility.
   const patchArg = toolName === 'apply_patch' ? readArgText(block, 'input', 'patch') : ''
   const patchPaths = useMemo(() => (diffs.length === 0 ? patchPathsFromArg(patchArg) : []), [diffs.length, patchArg])
-  const computedDiffs = useMemo(
-    () => diffs.map(diff => ({ diff, computed: computeLineDiff(diff.oldText, diff.newText) })),
-    [diffs],
+  const hasLargeDiff = useMemo(() => diffs.some(diff => isLargeDiff(diff.oldText, diff.newText)), [diffs])
+  // Small diffs stay synchronous for instant badges and expansion; large diffs skip full
+  // computation while collapsed and run interruptible time-sliced Myers diff when expanded.
+  const syncComputedDiffs = useMemo(
+    () => (hasLargeDiff ? null : diffs.map(diff => ({ diff, computed: computeLineDiff(diff.oldText, diff.newText) }))),
+    [diffs, hasLargeDiff],
   )
+  const [asyncDiffState, setAsyncDiffState] = useState({ diffs: null, items: null, status: 'idle', pct: 0 })
+  const [retryToken, setRetryToken] = useState(0)
+  const asyncAbortRef = useRef(null)
+
+  useEffect(() => {
+    if (!hasLargeDiff || !disclosure.expanded) {
+      asyncAbortRef.current?.abort()
+      asyncAbortRef.current = null
+      return undefined
+    }
+    if (asyncDiffState.diffs === diffs && asyncDiffState.status === 'ready') return undefined
+    const controller = new AbortController()
+    asyncAbortRef.current = controller
+    setAsyncDiffState({ diffs, items: null, status: 'computing', pct: 0 })
+    let alive = true
+    ;(async () => {
+      const results = []
+      const count = Math.max(1, diffs.length)
+      for (let i = 0; i < diffs.length; i += 1) {
+        const diff = diffs[i]
+        const computed = await computeLineDiffAsync(diff.oldText, diff.newText, {
+          signal: controller.signal,
+          onProgress: ({ done, total }) => {
+            if (!alive) return
+            const pct = Math.min(99, Math.round(((i + done / Math.max(1, total)) / count) * 100))
+            setAsyncDiffState(prev => (prev.status === 'computing' && prev.pct !== pct ? { ...prev, pct } : prev))
+          },
+        })
+        results.push({ diff, computed })
+      }
+      if (!alive || controller.signal.aborted) return
+      setAsyncDiffState({ diffs, items: results, status: 'ready', pct: 100 })
+    })().catch((err) => {
+      if (!alive) return
+      if (err?.name === 'AbortError') {
+        setAsyncDiffState(prev => (prev.diffs === diffs && prev.status === 'computing' ? { ...prev, status: 'cancelled' } : prev))
+      } else {
+        setAsyncDiffState({ diffs, items: null, status: 'cancelled', pct: 0 })
+      }
+    })
+    return () => {
+      alive = false
+      controller.abort()
+      if (asyncAbortRef.current === controller) asyncAbortRef.current = null
+    }
+  }, [hasLargeDiff, disclosure.expanded, diffs, retryToken])
+
+  const computedDiffs = hasLargeDiff
+    ? (asyncDiffState.diffs === diffs && asyncDiffState.status === 'ready' ? (asyncDiffState.items ?? []) : [])
+    : (syncComputedDiffs ?? [])
   const totals = useMemo(() => {
     let added = 0
     let removed = 0
@@ -630,7 +728,13 @@ function DiffToolView({ toolName, block, cwd, phase, useDisclosure, openFile, se
   // Always preserve returned diagnostics on failed edits/writes even when preview diffs exist.
   const rawResult = phase === 'result' && (!meta || isError) ? formatResult(block) : ''
   const errLine = errorLineOf(block, isError)
-  const hasBody = computedDiffs.length > 0 || patchArg !== '' || rawResult !== '' || errLine !== ''
+  const hasBody = diffs.length > 0 || patchArg !== '' || rawResult !== '' || errLine !== ''
+
+  const cancelAsyncDiff = () => {
+    asyncAbortRef.current?.abort()
+    setAsyncDiffState(prev => ({ ...prev, status: 'cancelled' }))
+  }
+  const retryAsyncDiff = () => setRetryToken(token => token + 1)
 
   return h(ToolCardShell, {
     icon: DiffIcon,
@@ -656,7 +760,15 @@ function DiffToolView({ toolName, block, cwd, phase, useDisclosure, openFile, se
       openFile,
       sessionId,
     }))
-    : patchArg !== '' ? h(CodeSection, { label: t('Patch'), text: patchArg }) : null,
+    : (hasLargeDiff && diffs.length > 0
+      ? h('div', { className: 'dsb-diff-gap', role: 'status' },
+        asyncDiffState.status === 'cancelled'
+          ? h('button', { type: 'button', className: 'dsb-diff-gap-btn', onClick: retryAsyncDiff }, t('Retry'))
+          : [
+            h('span', { key: 'lbl' }, `${t('Loading…')}${asyncDiffState.pct > 0 ? ` ${asyncDiffState.pct}%` : ''}`),
+            h('button', { key: 'cancel', type: 'button', className: 'dsb-diff-gap-btn', onClick: cancelAsyncDiff }, t('Cancel')),
+          ])
+      : (patchArg !== '' ? h(CodeSection, { label: t('Patch'), text: patchArg }) : null)),
   rawResult !== '' && !isError ? h(CodeSection, { label: t('Result'), text: rawResult, error: false }) : null)
 }
 

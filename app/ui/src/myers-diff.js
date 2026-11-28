@@ -6,6 +6,31 @@
 // keeping exact optimal Myers alignment for realistic large diffs (including >200x200).
 const MAX_MYERS_D = 1500
 const ANCHOR_THRESHOLD = 1000
+// Total cross-subproblem diagonal-step budget so adversarial multi-anchor inputs
+// (e.g. 40 anchors x 2,500 dissimilar lines) cannot stack into multi-second stalls.
+const TOTAL_MYERS_WORK_BUDGET = 2_500_000
+export const ASYNC_DIFF_LINE_THRESHOLD = 3000
+export const ASYNC_DIFF_CHAR_THRESHOLD = 180_000
+
+function countNewlines(text) {
+  if (typeof text !== 'string' || text === '') return 0
+  let count = 1
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) count += 1
+  }
+  return count
+}
+
+/**
+ * Returns true when a diff is large enough to compute lazily / asynchronously rather
+ * than blocking the renderer on mount or while collapsed.
+ */
+export function isLargeDiff(oldText, newText) {
+  const oldStr = typeof oldText === 'string' ? oldText : ''
+  const newStr = typeof newText === 'string' ? newText : ''
+  if (oldStr.length + newStr.length >= ASYNC_DIFF_CHAR_THRESHOLD) return true
+  return countNewlines(oldStr) + countNewlines(newStr) >= ASYNC_DIFF_LINE_THRESHOLD
+}
 
 // Keep line terminators attached to each token so adding/removing a trailing newline
 // produces an exact diff rather than looking identical to an unchanged file.
@@ -86,8 +111,10 @@ function findUniqueAnchors(a, a0, a1, b, b0, b1) {
 }
 
 // Finds the middle snake of Myers' O(ND) linear-space algorithm for a[a0..a1) vs b[b0..b1).
-// Returns `{ x, y, u, v }` in local coordinates (0..n, 0..m) or `null` if edit distance > maxD.
-function findMiddleSnake(a, a0, a1, b, b0, b1, maxD) {
+// Returns `{ x, y, u, v }` in local coordinates (0..n, 0..m) or `null` if edit distance > maxD
+// or the shared cross-subproblem `budget` is exhausted.
+function findMiddleSnake(a, a0, a1, b, b0, b1, maxD, budget) {
+  if (budget && budget.remaining <= 0) return null
   const n = a1 - a0
   const m = b1 - b0
   const delta = n - m
@@ -101,6 +128,10 @@ function findMiddleSnake(a, a0, a1, b, b0, b1, maxD) {
   vb[offset + 1] = 0
 
   for (let d = 0; d <= half; d += 1) {
+    if (budget) {
+      budget.remaining -= (2 * d + 2)
+      if (budget.remaining <= 0) return null
+    }
     // Forward pass.
     for (let k = -d; k <= d; k += 2) {
       const idx = offset + k
@@ -161,17 +192,28 @@ function findMiddleSnake(a, a0, a1, b, b0, b1, maxD) {
   return null
 }
 
-function diffRange(a, a0, a1, b, b0, b1, out, showNoNewline) {
-  // Trim common prefix & suffix iteratively to minimize recursion depth.
-  let sA = a0
-  let eA = a1
-  let sB = b0
-  let eB = b1
+// Processes one task from the explicit LIFO work stack, emitting rows in exact document
+// order while staying interruptible between slices for large async diffs.
+function stepDiffTask(task, a, b, out, showNoNewline, stack, budget) {
+  if (task.kind === 'ctx-range') {
+    for (let k = 0; k < task.len; k += 1) {
+      const oi = task.a0 + k
+      const ni = task.b0 + k
+      out.push(makeDiffRow('ctx', a[oi], { oldNum: oi + 1, newNum: ni + 1 }))
+    }
+    return task.len * 2
+  }
+  let sA = task.a0
+  let eA = task.a1
+  let sB = task.b0
+  let eB = task.b1
 
+  let prefixCount = 0
   while (sA < eA && sB < eB && a[sA] === b[sB]) {
     out.push(makeDiffRow('ctx', a[sA], { oldNum: sA + 1, newNum: sB + 1 }))
     sA += 1
     sB += 1
+    prefixCount += 1
   }
 
   let suffix = 0
@@ -180,63 +222,81 @@ function diffRange(a, a0, a1, b, b0, b1, out, showNoNewline) {
   }
   const midEA = eA - suffix
   const midEB = eB - suffix
+  if (suffix > 0) stack.push({ kind: 'ctx-range', a0: midEA, b0: midEB, len: suffix })
 
   const n = midEA - sA
   const m = midEB - sB
-
   if (n === 0) {
     for (let j = sB; j < midEB; j += 1) {
       out.push(makeDiffRow('add', b[j], { newNum: j + 1 }, showNoNewline))
     }
-  } else if (m === 0) {
+    return prefixCount * 2 + m
+  }
+  if (m === 0) {
     for (let i = sA; i < midEA; i += 1) {
       out.push(makeDiffRow('del', a[i], { oldNum: i + 1 }, showNoNewline))
     }
-  } else {
-    // For very large spans, anchor on unique matching lines first to partition cleanly.
-    const anchors = n + m >= ANCHOR_THRESHOLD ? findUniqueAnchors(a, sA, midEA, b, sB, midEB) : []
-    if (anchors.length > 0) {
-      let curA = sA
-      let curB = sB
-      for (const [ai, bj] of anchors) {
-        if (ai > curA || bj > curB) diffRange(a, curA, ai, b, curB, bj, out, showNoNewline)
-        out.push(makeDiffRow('ctx', a[ai], { oldNum: ai + 1, newNum: bj + 1 }))
-        curA = ai + 1
-        curB = bj + 1
-      }
-      if (curA < midEA || curB < midEB) diffRange(a, curA, midEA, b, curB, midEB, out, showNoNewline)
-    } else {
-      const snake = findMiddleSnake(a, sA, midEA, b, sB, midEB, MAX_MYERS_D)
-      if (snake === null) {
-        // Edit distance exceeds single-pass budget on completely dissimilar giant blocks:
-        // emit all removed then added lines without dropping a single line.
-        for (let i = sA; i < midEA; i += 1) {
-          out.push(makeDiffRow('del', a[i], { oldNum: i + 1 }, showNoNewline))
-        }
-        for (let j = sB; j < midEB; j += 1) {
-          out.push(makeDiffRow('add', b[j], { newNum: j + 1 }, showNoNewline))
-        }
-      } else {
-        const { x, y, u, v } = snake
-        if (x > 0 || y > 0) diffRange(a, sA, sA + x, b, sB, sB + y, out, showNoNewline)
-        for (let k = 0; k < u - x; k += 1) {
-          out.push(makeDiffRow('ctx', a[sA + x + k], { oldNum: sA + x + k + 1, newNum: sB + y + k + 1 }))
-        }
-        if (u < n || v < m) diffRange(a, sA + u, midEA, b, sB + v, midEB, out, showNoNewline)
-      }
-    }
+    return prefixCount * 2 + n
   }
 
-  for (let k = 0; k < suffix; k += 1) {
-    const oi = midEA + k
-    const ni = midEB + k
-    out.push(makeDiffRow('ctx', a[oi], { oldNum: oi + 1, newNum: ni + 1 }))
+  const anchors = n + m >= ANCHOR_THRESHOLD ? findUniqueAnchors(a, sA, midEA, b, sB, midEB) : []
+  if (anchors.length > 0) {
+    // Push in reverse order onto LIFO stack so execution runs left-to-right.
+    let curA = midEA
+    let curB = midEB
+    for (let idx = anchors.length - 1; idx >= 0; idx -= 1) {
+      const [ai, bj] = anchors[idx]
+      if (ai + 1 < curA || bj + 1 < curB) {
+        stack.push({ kind: 'range', a0: ai + 1, a1: curA, b0: bj + 1, b1: curB })
+      }
+      stack.push({ kind: 'ctx-range', a0: ai, b0: bj, len: 1 })
+      curA = ai
+      curB = bj
+    }
+    if (sA < curA || sB < curB) {
+      stack.push({ kind: 'range', a0: sA, a1: curA, b0: sB, b1: curB })
+    }
+    return prefixCount * 2
   }
+
+  const snake = findMiddleSnake(a, sA, midEA, b, sB, midEB, MAX_MYERS_D, budget)
+  if (snake === null) {
+    // Edit distance exceeds budget on completely dissimilar giant blocks:
+    // emit all removed then added lines without dropping a single line.
+    for (let i = sA; i < midEA; i += 1) {
+      out.push(makeDiffRow('del', a[i], { oldNum: i + 1 }, showNoNewline))
+    }
+    for (let j = sB; j < midEB; j += 1) {
+      out.push(makeDiffRow('add', b[j], { newNum: j + 1 }, showNoNewline))
+    }
+    return prefixCount * 2 + n + m
+  }
+  const { x, y, u, v } = snake
+  if (u < n || v < m) stack.push({ kind: 'range', a0: sA + u, a1: midEA, b0: sB + v, b1: midEB })
+  if (u > x) stack.push({ kind: 'ctx-range', a0: sA + x, b0: sB + y, len: u - x })
+  if (x > 0 || y > 0) stack.push({ kind: 'range', a0: sA, a1: sA + x, b0: sB, b1: sB + y })
+  return prefixCount * 2
+}
+
+function finalizeRows(rows) {
+  let added = 0
+  let removed = 0
+  for (const row of rows) {
+    if (row.kind === 'add') added += 1
+    else if (row.kind === 'del') removed += 1
+  }
+  return { rows, added, removed }
+}
+
+function makeAbortError() {
+  const err = new Error('Diff computation aborted')
+  err.name = 'AbortError'
+  return err
 }
 
 /**
  * Computes an exact line diff using linear-space Myers O(ND) with Patience anchoring
- * for very large inputs. Never silently drops lines or hits a 200x200 DP wall.
+ * and a cross-subproblem work budget. Never silently drops lines or hits a 200x200 DP wall.
  * @param {string | null} oldText
  * @param {string} newText
  * @returns {{ rows: Array<{ kind: 'ctx'|'add'|'del', oldNum?: number, newNum?: number, text: string, noNewline?: boolean }>, added: number, removed: number }}
@@ -264,14 +324,69 @@ export function computeLineDiff(oldText, newText) {
   }
 
   const rows = []
-  diffRange(before, 0, before.length, after, 0, after.length, rows, showNoNewline)
-  let added = 0
-  let removed = 0
-  for (const row of rows) {
-    if (row.kind === 'add') added += 1
-    else if (row.kind === 'del') removed += 1
+  const stack = [{ kind: 'range', a0: 0, a1: before.length, b0: 0, b1: after.length }]
+  const budget = { remaining: TOTAL_MYERS_WORK_BUDGET }
+  while (stack.length > 0) {
+    stepDiffTask(stack.pop(), before, after, rows, showNoNewline, stack, budget)
   }
-  return { rows, added, removed }
+  return finalizeRows(rows)
+}
+
+/**
+ * Interruptible time-sliced async Myers line diff for very large files.
+ * Yields to the event loop every `sliceMs` milliseconds so the main thread stays
+ * responsive, supports cancellation via `signal`, reports progress, and never drops lines.
+ */
+export async function computeLineDiffAsync(oldText, newText, { signal, onProgress, sliceMs = 8 } = {}) {
+  if (signal?.aborted) throw makeAbortError()
+  const before = oldText === null ? [] : splitLineTokens(oldText)
+  const after = splitLineTokens(newText)
+  const showNoNewline = oldText !== null && oldText.length > 0 && newText.length > 0
+    && oldText.endsWith('\n') !== newText.endsWith('\n')
+  const totalUnits = Math.max(1, before.length + after.length)
+
+  if (before.length === 0 && after.length === 0) {
+    onProgress?.({ done: 1, total: 1 })
+    return { rows: [], added: 0, removed: 0 }
+  }
+  if (before.length === 0) {
+    onProgress?.({ done: totalUnits, total: totalUnits })
+    return {
+      rows: after.map((tok, index) => makeDiffRow('add', tok, { newNum: index + 1 })),
+      added: after.length,
+      removed: 0,
+    }
+  }
+  if (after.length === 0) {
+    onProgress?.({ done: totalUnits, total: totalUnits })
+    return {
+      rows: before.map((tok, index) => makeDiffRow('del', tok, { oldNum: index + 1 })),
+      added: 0,
+      removed: before.length,
+    }
+  }
+
+  const rows = []
+  const stack = [{ kind: 'range', a0: 0, a1: before.length, b0: 0, b1: after.length }]
+  const budget = { remaining: TOTAL_MYERS_WORK_BUDGET }
+  let doneUnits = 0
+  const now = typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? () => performance.now()
+    : () => Date.now()
+  let sliceStart = now()
+
+  while (stack.length > 0) {
+    if (signal?.aborted) throw makeAbortError()
+    doneUnits = Math.min(totalUnits, doneUnits + stepDiffTask(stack.pop(), before, after, rows, showNoNewline, stack, budget))
+    if (stack.length > 0 && now() - sliceStart >= sliceMs) {
+      onProgress?.({ done: doneUnits, total: totalUnits })
+      await new Promise(resolve => setTimeout(resolve, 0))
+      if (signal?.aborted) throw makeAbortError()
+      sliceStart = now()
+    }
+  }
+  onProgress?.({ done: totalUnits, total: totalUnits })
+  return finalizeRows(rows)
 }
 
 /**
@@ -303,23 +418,29 @@ export function buildDiffHunks(rows, { context = 3 } = {}) {
   const blocks = []
   let cursor = 0
   for (let idx = 0; idx < changeRanges.length; idx += 1) {
-    const { start, end } = changeRanges[idx]
+    let { start, end } = changeRanges[idx]
     if (start > cursor) {
-      // Avoid emitting a 1-line gap divider when the divider itself takes a full row.
-      if (start - cursor === 1 && blocks.length > 0 && blocks[blocks.length - 1].type === 'hunk') {
-        blocks[blocks.length - 1].end = end
-        cursor = end
-        continue
+      // Avoid emitting a 1-line gap divider when the divider itself takes a full row
+      // (both at file start and between adjacent hunks).
+      if (start - cursor === 1) {
+        if (blocks.length > 0 && blocks[blocks.length - 1].type === 'hunk') {
+          blocks[blocks.length - 1].end = end
+          cursor = end
+          continue
+        }
+        start = cursor
       }
-      blocks.push({
-        type: 'gap',
-        id: `g:${cursor}:${start}`,
-        start: cursor,
-        end: start,
-        count: start - cursor,
-        oldStart: rows[cursor]?.oldNum,
-        newStart: rows[cursor]?.newNum,
-      })
+      if (start > cursor) {
+        blocks.push({
+          type: 'gap',
+          id: `g:${cursor}:${start}`,
+          start: cursor,
+          end: start,
+          count: start - cursor,
+          oldStart: rows[cursor]?.oldNum,
+          newStart: rows[cursor]?.newNum,
+        })
+      }
     }
     blocks.push({ type: 'hunk', id: `h:${start}:${end}`, start, end })
     cursor = end
