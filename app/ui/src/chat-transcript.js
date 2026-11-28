@@ -584,7 +584,8 @@ export const Transcript = memo(function Transcript({
   }
 
   const onTranscriptKeyDown = (event) => {
-    if (event.altKey || event.ctrlKey || event.metaKey) return
+    // A focused control that handles the key itself (menus, radio groups, lists) does not scroll the transcript.
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return
     if (event.key !== 'PageUp' && event.key !== 'Home' && event.key !== 'ArrowUp') return
     const tag = String(event.target?.tagName ?? '').toUpperCase()
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.target?.isContentEditable) return

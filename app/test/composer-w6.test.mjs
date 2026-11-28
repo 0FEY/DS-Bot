@@ -634,6 +634,12 @@ test('W6 PR C: streaming upward scroll intent (wheel, touch, keyboard) immediate
   scrollerEl = all(tree, n => n.props?.className === 'dsb-scroll')[0]
   assert.equal(scrollerEl.props['data-bt-following-tail'], 'true')
 
+  // A focused control that consumed the key (preventDefault) does not scroll, so follow stays on.
+  scrollerEl.props.onKeyDown({ key: 'ArrowUp', defaultPrevented: true, target: { tagName: 'BUTTON' } })
+  tree = inst.render()
+  scrollerEl = all(tree, n => n.props?.className === 'dsb-scroll')[0]
+  assert.equal(scrollerEl.props['data-bt-following-tail'], 'true')
+
   scrollerEl.props.onKeyDown({ key: 'PageUp', target: { tagName: 'DIV' } })
   tree = inst.render()
   scrollerEl = all(tree, n => n.props?.className === 'dsb-scroll')[0]
