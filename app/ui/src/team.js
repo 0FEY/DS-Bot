@@ -9,6 +9,7 @@ import { noticeApprovals } from '../../../ds-bot/src/client/approval-notices.js'
 import { watchBotCompletions } from '../../../ds-bot/src/client/bot-completions.js'
 import { workPhrase } from '../../../ds-bot/src/client/cells.js'
 import { frameLayout } from '../../../ds-bot/src/client/frame-layout.js'
+import { messageJumpTarget } from '../../../ds-bot/src/client/message-jump.js'
 import { requestPreparation } from '../../../ds-bot/src/client/speech.js'
 import { writeMode } from '../../../ds-bot/src/client/surface.js'
 import {
@@ -170,7 +171,7 @@ export function createTeam() {
       })
     },
   })
-  const { browsers, browserHolds, browserPages, browserTabs } = browserCtrl
+  const { hasBrowser, browserHolds, browserPages, browserTabs } = browserCtrl
 
   const updateCtrl = createUpdateController({ call, update })
 
@@ -328,7 +329,8 @@ export function createTeam() {
     store,
     sessionStore,
     nav,
-    browsers,
+    hasBrowser,
+    browserTabs,
     classicBrowserOwner: CLASSIC_BROWSER_OWNER,
     pruneStaleWorkspace,
     pruneFailedSends,
@@ -365,7 +367,7 @@ export function createTeam() {
         }
       },
       isAgentSession: id => classic.isAgentSession(id),
-      openTeamSession: ({ id, target, fromInbox }) => {
+      openTeamSession: ({ id, target, fromInbox, message }) => {
         if (surface.getSnapshot().mode === 'agent') {
           writeMode('bot')
           surface.set({ mode: 'bot' })
@@ -374,12 +376,14 @@ export function createTeam() {
         const switched = target !== shown.getSnapshot()
         show(target)
         ui.set((state) => {
+          const messageJump = target === id ? messageJumpTarget(id, message) : null
           const dropOverlay = Boolean(state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.shortcuts || state.inbox || state.inboxTarget || state.pendingOpen)
           const rp = switched ? pruneStaleWorkspace(state.rightPanel) : state.rightPanel
           const foldWorkspace = switched && state.view === 'workspace' && rp === null
-          if (!dropOverlay && rp === state.rightPanel && !foldWorkspace) return state
+          if (!dropOverlay && rp === state.rightPanel && !foldWorkspace && !messageJump && !state.messageJump) return state
           return {
             ...state,
+            messageJump,
             ...(dropOverlay ? { newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, shortcuts: false, inbox: false, inboxTarget: fromInbox ? target : null, pendingOpen: null } : {}),
             ...(foldWorkspace ? { view: 'details' } : {}),
             rightPanel: rp,
@@ -478,16 +482,16 @@ export function createTeam() {
           const room = subjectId ? snap.roomsById?.[subjectId] : undefined
           if (bot || room) {
             const hasSide = Boolean(bot && state.side && (snap.sideChats?.[bot.id] ?? []).some(entry => entry?.id === state.side))
-            const hasBrowser = Boolean(
+            const hasBotBrowser = Boolean(
               bot
               && snap.browser === true
-              && browsers
-              && (browsers.tabs.getSnapshot()[bot.id]?.ids?.length ?? 0) > 0,
+              && hasBrowser
+              && (browserTabs.getSnapshot()[bot.id]?.ids?.length ?? 0) > 0,
             )
             return {
               ...state,
               rightPanel: null,
-              view: hasSide ? 'side' : hasBrowser ? 'browser' : 'details',
+              view: hasSide ? 'side' : hasBotBrowser ? 'browser' : 'details',
               ...(hasSide ? {} : { side: null }),
               renaming: false,
               tab: null,
@@ -495,8 +499,8 @@ export function createTeam() {
           }
           if (surface.getSnapshot().mode === 'agent'
             && snap.browser === true
-            && browsers
-            && (browsers.tabs.getSnapshot()[CLASSIC_BROWSER_OWNER]?.ids?.length ?? 0) > 0) {
+            && hasBrowser
+            && (browserTabs.getSnapshot()[CLASSIC_BROWSER_OWNER]?.ids?.length ?? 0) > 0) {
             return {
               ...state,
               rightPanel: null,
@@ -538,7 +542,7 @@ export function createTeam() {
   // DSH's Session status and its own tool cells.
   roster.subscribe(followWork)
   work.subscribe(followWork)
-  const isCovered = snap => snap.inbox === true || Boolean(snap.newChat)
+  const isCovered = snap => snap.inbox === true || Boolean(snap.newChat) || snap.chatCovered === true
   let wasCovered = isCovered(ui.getSnapshot())
   ui.subscribe(() => {
     const covered = isCovered(ui.getSnapshot())

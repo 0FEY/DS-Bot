@@ -2131,6 +2131,14 @@ var init_zh = __esm({
       "SMTP host": "SMTP 服务器",
       "Sign in with Google": "使用 Google 登录",
       "Verifying…": "正在验证…",
+      "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail 在 20 秒内没有响应。请检查你的网络或代理能否访问 Gmail，然后重试。",
+      "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "无法连接 Gmail。请检查网络、防火墙或代理，然后重试。",
+      "Could not open a secure connection to Gmail. Check your network or proxy settings, then try again.": "无法与 Gmail 建立安全连接。请检查网络或代理设置，然后重试。",
+      "Gmail needs a browser sign-in. Sign in to Google in your browser, complete any security checks, then try Add again.": "Gmail 需要在浏览器中登录。请在浏览器中登录 Google 并完成安全验证，然后再点添加。",
+      "Gmail refused the sign-in. Check your app password, then try again.": "Gmail 拒绝了登录。请检查应用专用密码，然后重试。",
+      "Could not verify Gmail. Try again, or copy the diagnostics for support.": "无法验证 Gmail。请重试，或复制诊断信息发给支持人员。",
+      "Checking Gmail. This can take up to 20 seconds.": "正在检查 Gmail，最长可能需要 20 秒。",
+      "Copy diagnostics": "复制诊断信息",
       "Import from other apps": "从其他应用导入",
       "Server address": "服务器地址",
       "Command, e.g. npx -y some-mcp": "命令,例如 npx -y some-mcp",
@@ -5222,6 +5230,14 @@ var init_ja = __esm({
       "SMTP host": "SMTP サーバー",
       "Sign in with Google": "Google でサインイン",
       "Verifying…": "確認中…",
+      "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail から 20 秒以内に応答がありませんでした。ネットワークまたはプロキシから Gmail に接続できるか確認して、もう一度お試しください。",
+      "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "Gmail に接続できませんでした。ネットワーク、ファイアウォール、またはプロキシを確認して、もう一度お試しください。",
+      "Could not open a secure connection to Gmail. Check your network or proxy settings, then try again.": "Gmail と安全な接続を確立できませんでした。ネットワークまたはプロキシの設定を確認して、もう一度お試しください。",
+      "Gmail needs a browser sign-in. Sign in to Google in your browser, complete any security checks, then try Add again.": "Gmail はブラウザでのサインインを求めています。ブラウザで Google にサインインしてセキュリティ確認を済ませてから、もう一度「追加」を押してください。",
+      "Gmail refused the sign-in. Check your app password, then try again.": "Gmail がサインインを拒否しました。アプリ パスワードを確認して、もう一度お試しください。",
+      "Could not verify Gmail. Try again, or copy the diagnostics for support.": "Gmail を確認できませんでした。もう一度お試しいただくか、診断情報をコピーしてサポートに送ってください。",
+      "Checking Gmail. This can take up to 20 seconds.": "Gmail を確認しています。最大 20 秒かかることがあります。",
+      "Copy diagnostics": "診断情報をコピー",
       "Import from other apps": "他のアプリからインポート",
       "Server address": "サーバーアドレス",
       "Command, e.g. npx -y some-mcp": "コマンド（例: npx -y some-mcp）",
@@ -8947,6 +8963,14 @@ var init_ko = __esm({
       "SMTP host": "SMTP 서버",
       "Sign in with Google": "Google로 로그인",
       "Verifying…": "확인 중…",
+      "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail이 20초 안에 응답하지 않았습니다. 네트워크나 프록시에서 Gmail에 연결할 수 있는지 확인한 뒤 다시 시도하세요.",
+      "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "Gmail에 연결할 수 없습니다. 네트워크, 방화벽 또는 프록시를 확인한 뒤 다시 시도하세요.",
+      "Could not open a secure connection to Gmail. Check your network or proxy settings, then try again.": "Gmail과 보안 연결을 만들 수 없습니다. 네트워크 또는 프록시 설정을 확인한 뒤 다시 시도하세요.",
+      "Gmail needs a browser sign-in. Sign in to Google in your browser, complete any security checks, then try Add again.": "Gmail에 브라우저 로그인이 필요합니다. 브라우저에서 Google에 로그인하고 보안 확인을 마친 뒤 다시 추가하세요.",
+      "Gmail refused the sign-in. Check your app password, then try again.": "Gmail이 로그인을 거부했습니다. 앱 비밀번호를 확인한 뒤 다시 시도하세요.",
+      "Could not verify Gmail. Try again, or copy the diagnostics for support.": "Gmail을 확인할 수 없습니다. 다시 시도하거나 진단 정보를 복사해 지원팀에 보내세요.",
+      "Checking Gmail. This can take up to 20 seconds.": "Gmail을 확인하는 중입니다. 최대 20초가 걸릴 수 있습니다.",
+      "Copy diagnostics": "진단 정보 복사",
       "Import from other apps": "다른 앱에서 가져오기",
       "Server address": "서버 주소",
       "Command, e.g. npx -y some-mcp": "명령어 (예: npx -y some-mcp)",
@@ -12675,6 +12699,14 @@ var init_es = __esm({
       "SMTP host": "Servidor SMTP",
       "Sign in with Google": "Iniciar sesión con Google",
       "Verifying…": "Verificando…",
+      "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail no respondió en 20 segundos. Comprueba que tu red o proxy puede llegar a Gmail y vuelve a intentarlo.",
+      "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "No se pudo conectar con Gmail. Revisa tu red, cortafuegos o proxy y vuelve a intentarlo.",
+      "Could not open a secure connection to Gmail. Check your network or proxy settings, then try again.": "No se pudo abrir una conexión segura con Gmail. Revisa la configuración de red o del proxy y vuelve a intentarlo.",
+      "Gmail needs a browser sign-in. Sign in to Google in your browser, complete any security checks, then try Add again.": "Gmail necesita que inicies sesión en el navegador. Inicia sesión en Google en tu navegador, completa las comprobaciones de seguridad y vuelve a pulsar Añadir.",
+      "Gmail refused the sign-in. Check your app password, then try again.": "Gmail rechazó el inicio de sesión. Revisa tu contraseña de aplicación y vuelve a intentarlo.",
+      "Could not verify Gmail. Try again, or copy the diagnostics for support.": "No se pudo verificar Gmail. Vuelve a intentarlo o copia el diagnóstico para el soporte.",
+      "Checking Gmail. This can take up to 20 seconds.": "Comprobando Gmail. Puede tardar hasta 20 segundos.",
+      "Copy diagnostics": "Copiar diagnóstico",
       "Import from other apps": "Importar desde otras aplicaciones",
       "Server address": "Dirección del servidor",
       "Command, e.g. npx -y some-mcp": "Comando, p. ej., npx -y some-mcp",
@@ -16361,6 +16393,14 @@ var init_fr = __esm({
       "SMTP host": "Serveur SMTP",
       "Sign in with Google": "Se connecter avec Google",
       "Verifying…": "Vérification…",
+      "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail n'a pas répondu en 20 secondes. Vérifiez que votre réseau ou proxy peut joindre Gmail, puis réessayez.",
+      "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "Impossible de joindre Gmail. Vérifiez votre réseau, pare-feu ou proxy, puis réessayez.",
+      "Could not open a secure connection to Gmail. Check your network or proxy settings, then try again.": "Impossible d'ouvrir une connexion sécurisée avec Gmail. Vérifiez vos paramètres réseau ou proxy, puis réessayez.",
+      "Gmail needs a browser sign-in. Sign in to Google in your browser, complete any security checks, then try Add again.": "Gmail demande une connexion dans le navigateur. Connectez-vous à Google dans votre navigateur, terminez les vérifications de sécurité, puis réessayez Ajouter.",
+      "Gmail refused the sign-in. Check your app password, then try again.": "Gmail a refusé la connexion. Vérifiez votre mot de passe d'application, puis réessayez.",
+      "Could not verify Gmail. Try again, or copy the diagnostics for support.": "Impossible de vérifier Gmail. Réessayez ou copiez le diagnostic pour l'assistance.",
+      "Checking Gmail. This can take up to 20 seconds.": "Vérification de Gmail. Cela peut prendre jusqu'à 20 secondes.",
+      "Copy diagnostics": "Copier le diagnostic",
       "Import from other apps": "Importer depuis d’autres applications",
       "Server address": "Adresse du serveur",
       "Command, e.g. npx -y some-mcp": "Commande, ex. npx -y some-mcp",
@@ -20086,6 +20126,14 @@ var init_de = __esm({
       "SMTP host": "SMTP-Server",
       "Sign in with Google": "Mit Google anmelden",
       "Verifying…": "Wird überprüft…",
+      "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail hat nicht innerhalb von 20 Sekunden geantwortet. Prüfe, ob dein Netzwerk oder Proxy Gmail erreicht, und versuche es erneut.",
+      "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "Gmail ist nicht erreichbar. Prüfe Netzwerk, Firewall oder Proxy und versuche es erneut.",
+      "Could not open a secure connection to Gmail. Check your network or proxy settings, then try again.": "Es konnte keine sichere Verbindung zu Gmail hergestellt werden. Prüfe deine Netzwerk- oder Proxy-Einstellungen und versuche es erneut.",
+      "Gmail needs a browser sign-in. Sign in to Google in your browser, complete any security checks, then try Add again.": "Gmail verlangt eine Anmeldung im Browser. Melde dich im Browser bei Google an, schließe die Sicherheitsprüfungen ab und tippe dann erneut auf Hinzufügen.",
+      "Gmail refused the sign-in. Check your app password, then try again.": "Gmail hat die Anmeldung abgelehnt. Prüfe dein App-Passwort und versuche es erneut.",
+      "Could not verify Gmail. Try again, or copy the diagnostics for support.": "Gmail konnte nicht überprüft werden. Versuche es erneut oder kopiere die Diagnose für den Support.",
+      "Checking Gmail. This can take up to 20 seconds.": "Gmail wird geprüft. Das kann bis zu 20 Sekunden dauern.",
+      "Copy diagnostics": "Diagnose kopieren",
       "Import from other apps": "Aus anderen Apps importieren",
       "Server address": "Serveradresse",
       "Command, e.g. npx -y some-mcp": "Befehl, z. B. npx -y some-mcp",
@@ -23348,9 +23396,9 @@ function hasOtherTabPartDraft({ chatId, part, text }, storage = globalThis.local
 var contentText2 = (content) => Array.isArray(content) ? content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text).join("") : "";
 var isQuoteLine = (line) => line.startsWith(">");
 function normalizeQuoteText(text) {
-  const normalized = text.replace(/\r\n?/gu, "\n").trim();
-  if (!normalized.includes(">")) return normalized;
-  const lines = normalized.split("\n");
+  const normalized2 = text.replace(/\r\n?/gu, "\n").trim();
+  if (!normalized2.includes(">")) return normalized2;
+  const lines = normalized2.split("\n");
   const out = [];
   let prevKind = null;
   let pendingBlanks = [];
@@ -24039,11 +24087,11 @@ function createTeamStore({
   surfaceExtra = null,
   initialViewport = typeof window === "undefined" ? 0 : window.innerWidth
 } = {}) {
-  migrateStorage();
+  migrateStorage(storage);
   const savedPrefs = readSavedPrefs(storage);
-  const unreadStore = sharedMap(STORAGE.unread);
-  const reactionStore = sharedMap(STORAGE.reactions);
-  const seenStore = sharedMap(STORAGE.seen);
+  const unreadStore = sharedMap(STORAGE.unread, storage);
+  const reactionStore = sharedMap(STORAGE.reactions, storage);
+  const seenStore = sharedMap(STORAGE.seen, storage);
   let seenAt = seenStore.read();
   const roster = createSource({ ...EMPTY_ROSTER, prefs: savedPrefs });
   const botCompletions = createSource({});
@@ -24079,7 +24127,9 @@ function createTeamStore({
     goalOpen: null,
     approvalOpen: null,
     inbox: false,
-    ...extraUi
+    chatCovered: false,
+    messageJump: null,
+    ...extraUi ?? {}
   });
   let sidebarSaved = readSidebar(storage);
   const sidebarPref = createSource(sidebarSaved.pref);
@@ -24439,6 +24489,7 @@ function createTeamPull({
   let applied = 0;
   let avatarIncomplete = false;
   let liveKey;
+  let appliedRosterLiveKey;
   let activityKey = "{}";
   let workKey = "";
   let computerKey = "{}";
@@ -24449,13 +24500,13 @@ function createTeamPull({
     const value = await call2("state", {
       since,
       models: known.modelsKey ?? "",
-      live: liveKey,
+      live: appliedRosterLiveKey,
       locale: language(),
       avatars: "ref"
     });
     if (order < applied) return false;
     applied = order;
-    const prevLiveKey = liveKey;
+    const prevLiveKey = appliedRosterLiveKey;
     const liveSame = liveKey !== void 0 && value.liveKey !== void 0 && value.liveKey === liveKey;
     if (value.liveKey !== void 0) liveKey = value.liveKey;
     if (!liveSame) {
@@ -24485,10 +24536,12 @@ function createTeamPull({
     }
     const current2 = roster.getSnapshot();
     const liveChanged = value.liveKey !== void 0 && value.liveKey !== prevLiveKey;
+    const rosterLiveSame = appliedRosterLiveKey !== void 0 && value.liveKey !== void 0 && value.liveKey === appliedRosterLiveKey;
     if (value.unchanged || !avatarIncomplete && value.revision === current2.revision && value.modelsKey === current2.modelsKey) {
-      if (!liveSame) {
+      if (!rosterLiveSame) {
         const changed = diffLiveRosterFields(value, current2);
         if (Object.keys(changed).length > 0 && current2.ready) roster.set({ ...current2, ...changed });
+        if (value.liveKey !== void 0 && current2.ready) appliedRosterLiveKey = value.liveKey;
       }
       return liveChanged;
     }
@@ -24499,9 +24552,11 @@ function createTeamPull({
     const sameState = hydrated.revision === latest.revision && hydrated.modelsKey === latest.modelsKey && latest.ready;
     const avatarsChanged = sameState && ((hydrated.bots ?? []).some((bot) => bot?.avatar?.image !== latest.byId?.[bot.id]?.avatar?.image) || (hydrated.rooms ?? []).some((room2) => room2?.avatar?.image !== latest.roomsById?.[room2.id]?.avatar?.image));
     if (sameState && !avatarsChanged) {
-      if (!liveSame) {
+      const latestRosterLiveSame = appliedRosterLiveKey !== void 0 && value.liveKey !== void 0 && value.liveKey === appliedRosterLiveKey;
+      if (!latestRosterLiveSame) {
         const changed = diffLiveRosterFields(value, latest);
         if (Object.keys(changed).length > 0) roster.set({ ...latest, ...changed });
+        if (value.liveKey !== void 0) appliedRosterLiveKey = value.liveKey;
       }
       return liveChanged;
     }
@@ -24513,6 +24568,7 @@ function createTeamPull({
     const removed = collectRemovedChatIds(latest, indexed);
     if (removed.length > 0) onChatsRemoved?.(removed, latest, indexed);
     roster.set(indexed);
+    if (value.liveKey !== void 0) appliedRosterLiveKey = value.liveKey;
     persistPrefs(indexed.prefs, storage);
     onHydrated?.(indexed, latest);
     return true;
@@ -24520,6 +24576,8 @@ function createTeamPull({
   const reset = () => {
     avatarRefs.clear();
     avatarIncomplete = false;
+    liveKey = void 0;
+    appliedRosterLiveKey = void 0;
   };
   return { pull, reset, avatarRefs };
 }
@@ -28167,10 +28225,15 @@ function createSessionStore({
     if (Object.entries(patch).every(([key, value]) => (entry[key] ?? false) === value)) return map;
     return new Map(map).set(id, { ...entry, ...patch });
   });
+  const clearMessageJump = () => {
+    const jump = store.ui.getSnapshot().messageJump;
+    if (jump) store.ui.set((state) => state.messageJump === jump ? { ...state, messageJump: null } : state);
+  };
   const clearShown = () => {
     const before = shown.getSnapshot();
     if (before === null) return;
     shown.set(null);
+    clearMessageJump();
     editRow(before, (row) => ({ ...row, retainedBy: { mainView: 0 } }));
   };
   const show2 = (id) => {
@@ -28178,6 +28241,7 @@ function createSessionStore({
     onShow?.(id, roster.getSnapshot());
     if (shown.getSnapshot() === id) return;
     const before = shown.getSnapshot();
+    clearMessageJump();
     shown.set(id);
     if (before) editRow(before, (row) => ({ ...row, retainedBy: { mainView: 0 } }));
     editRow(id, (row) => ({ ...row, replyCount: row.replyCount ?? 0, retainedBy: { mainView: 1 } }));
@@ -28606,7 +28670,7 @@ function createFeedController({
   openFeed,
   read,
   onNoteLive,
-  isCovered = (snap) => snap.inbox === true || Boolean(snap.newChat),
+  isCovered = (snap) => snap.inbox === true || Boolean(snap.newChat) || snap.chatCovered === true,
   reconnectNoticeMs = DEFAULT_RECONNECT_NOTICE_MS
 } = {}) {
   const { roster, ui } = store;
@@ -28667,6 +28731,8 @@ function createFeedController({
             turn: resolvedTurn,
             seq: hasSeq ? item.seq : null
           });
+          const entry = next.outline.find((candidate) => candidate.turn === next.turn);
+          if (entry?._synthetic && hasSeq) entry[item.kind === "bot" ? "responseSeq" : "promptSeq"] = item.seq;
           effectiveTurn = next.turn;
           return {
             ...row,
@@ -28698,6 +28764,7 @@ function createFeedController({
             turn: data.turn,
             seq: Number.isInteger(data.seq) ? data.seq : null
           });
+          if (typeof data.messageId === "string") next.outline.find((entry) => entry.turn === next.turn).messageId = data.messageId;
           return {
             ...row,
             updatedAt: Math.max(row.updatedAt ?? 0, data.time ?? 0),
@@ -28720,44 +28787,45 @@ function createFeedController({
     }
     chat.emit(event, data);
   };
-  let stopped = false;
+  let activeRun = 0;
+  let activeStop = null;
   let lostTimer;
   let lostSince = 0;
   let closeFeed = () => {
   };
-  const clearLost = () => {
+  const clearLostTimer = () => {
     if (lostTimer !== void 0) {
       clearTimeout(lostTimer);
       lostTimer = void 0;
     }
     lostSince = 0;
+  };
+  const clearLost = () => {
+    clearLostTimer();
     if (connection.getSnapshot().status !== "connected") {
       connection.set({ status: "connected", error: null, code: null });
     }
   };
-  const noteLost = () => {
-    if (stopped || lostSince > 0 || connection.getSnapshot().status === "error") return;
+  const noteLost = (run2) => {
+    if (activeRun !== run2 || lostSince > 0 || connection.getSnapshot().status === "error") return;
     lostSince = Date.now();
     lostTimer = setTimeout(() => {
+      if (activeRun !== run2) return;
       lostTimer = void 0;
-      if (!stopped && lostSince > 0) {
+      if (lostSince > 0) {
         connection.set({ status: "reconnecting", error: null, code: null });
       }
     }, reconnectNoticeMs);
   };
-  const handleFeedEvent = (event, data) => {
-    if (stopped) return;
+  const makeHandler = (run2) => (event, data) => {
+    if (activeRun !== run2) return;
     if (event === "lost") {
-      noteLost();
+      noteLost(run2);
       onFeed(event, data);
       return;
     }
     if (event === "error" && data?.fatal === true) {
-      if (lostTimer !== void 0) {
-        clearTimeout(lostTimer);
-        lostTimer = void 0;
-      }
-      lostSince = 0;
+      clearLostTimer();
       connection.set({ status: "error", error: data?.message ?? null, code: data?.code ?? null });
       onFeed(event, data);
       return;
@@ -28771,34 +28839,34 @@ function createFeedController({
     }
     onFeed(event, data);
   };
-  const connect = () => {
+  const connect = (run2) => {
     closeFeed();
-    closeFeed = openFeed(handleFeedEvent);
+    closeFeed = openFeed(makeHandler(run2));
   };
   const start = () => {
-    stopped = false;
-    connect();
-    return () => {
-      stopped = true;
-      if (lostTimer !== void 0) {
-        clearTimeout(lostTimer);
-        lostTimer = void 0;
-      }
-      lostSince = 0;
+    activeStop?.();
+    const run2 = ++activeRun;
+    clearLostTimer();
+    connect(run2);
+    const stop = () => {
+      if (activeRun !== run2) return;
+      activeRun += 1;
+      activeStop = null;
+      clearLostTimer();
       closeFeed();
       closeFeed = () => {
       };
     };
+    activeStop = stop;
+    return stop;
   };
   const restart = () => {
-    if (stopped) return;
-    if (lostTimer !== void 0) {
-      clearTimeout(lostTimer);
-      lostTimer = void 0;
-    }
+    if (activeStop === null) return;
+    const run2 = activeRun;
+    clearLostTimer();
     lostSince = Date.now();
     connection.set({ status: "reconnecting", error: null, code: null });
-    connect();
+    connect(run2);
   };
   return { onFeed, start, restart };
 }
@@ -30094,6 +30162,10 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     closeInbox: () => {
       ui.set((state) => state.inbox ? { ...state, inbox: false, inboxTarget: null } : state);
     },
+    setChatCovered: (covered) => ui.set((state) => Boolean(state.chatCovered) === Boolean(covered) ? state : { ...state, chatCovered: Boolean(covered) }),
+    finishMessageJump: (jump) => {
+      if (jump) ui.set((state) => state.messageJump === jump ? { ...state, messageJump: null } : state);
+    },
     openPalette: (query = "") => {
       ui.set((state) => ({ ...state, ...clearShortcutsPatch(state), palette: { query, token: Date.now() }, newChat: null, menu: null }));
     },
@@ -30668,29 +30740,27 @@ function createNavigationActions({
           recovering.delete(botId);
         }
       },
-      landOn: (id, last, expectedSeq) => {
-        if (expectedSeq !== void 0 && expectedSeq !== seq) return void 0;
+      landOn: async (id, last, expectedSeq) => {
+        if (expectedSeq !== void 0 && expectedSeq !== seq) return;
         const mySeq = ++seq;
         if (!last && !shouldAbortLand) {
-          const target = partFor(id);
-          if (target && (!canLandTarget || canLandTarget(target, last))) onLand(target);
-          return void 0;
+          const target2 = partFor(id);
+          if (target2 && (!canLandTarget || canLandTarget(target2, last))) onLand(target2);
+          return;
         }
-        return (async () => {
-          let moved = currentOfLast(roster.getSnapshot(), last);
-          if (last && (moved === void 0 || moved === last.sessionId)) {
-            await pull().catch(() => {
-            });
-            if (mySeq !== seq) return;
-            moved = currentOfLast(roster.getSnapshot(), last);
-          }
+        let moved = currentOfLast(roster.getSnapshot(), last);
+        if (last && (moved === void 0 || moved === last.sessionId)) {
+          await pull().catch(() => {
+          });
           if (mySeq !== seq) return;
-          if (shouldAbortLand?.(last)) return;
-          const target = moved !== void 0 && moved !== last?.sessionId ? moved : partFor(id);
-          if (!target) return;
-          if (canLandTarget && !canLandTarget(target, last)) return;
-          onLand(target);
-        })();
+          moved = currentOfLast(roster.getSnapshot(), last);
+        }
+        if (mySeq !== seq) return;
+        if (shouldAbortLand?.(last)) return;
+        const target = moved !== void 0 && moved !== last?.sessionId ? moved : partFor(id);
+        if (!target) return;
+        if (canLandTarget && !canLandTarget(target, last)) return;
+        onLand(target);
       }
     }
   };
@@ -30709,7 +30779,11 @@ function createUpdateController({
   };
   let scheduleUpdate = () => {
   };
+  let activeRun = 0;
+  let activeStop = null;
   const start = () => {
+    activeStop?.();
+    const run2 = ++activeRun;
     let stopped = false;
     let updateTimer;
     const nextDelay = (value) => value?.phase === "installing" || value?.dsh?.phase === "installing" ? 2e3 : 60 * 6e4;
@@ -30752,16 +30826,22 @@ function createUpdateController({
       });
       unsubscribeOwn = ownAppUpdates.subscribe(takeOwn);
     }
-    return () => {
+    const stop = () => {
+      if (stopped) return;
       stopped = true;
       clearTimeout(updateTimer);
-      wakeUpdate = () => {
-      };
-      scheduleUpdate = () => {
-      };
+      if (activeRun === run2) {
+        activeStop = null;
+        wakeUpdate = () => {
+        };
+        scheduleUpdate = () => {
+        };
+      }
       unsubscribeApp?.();
       unsubscribeOwn?.();
     };
+    activeStop = stop;
+    return stop;
   };
   const actions = {
     checkUpdate: async () => {
@@ -30816,23 +30896,59 @@ function createBrowserController({
   onClosePanel = null
 }) {
   const { roster, ui } = store;
-  const browsers = bridge2 ? createBotBrowsers({ bridge: bridge2, createSource }) : null;
-  const browserHolds = browsers?.holds ?? createSource({});
-  const browserPages = browsers?.pages ?? createSource({});
-  const browserTabs = browsers?.tabs ?? createSource({});
+  const hasBrowser = Boolean(bridge2);
+  const browserHolds = createSource({});
+  const browserPages = createSource({});
+  const browserTabs = createSource({});
+  let currentBrowsers = null;
+  let detachMirrors = null;
+  let activeRun = 0;
+  let activeStop = null;
+  const detachCurrent = () => {
+    detachMirrors?.();
+    detachMirrors = null;
+  };
+  const ensureBrowsers = () => {
+    if (!bridge2) return null;
+    if (currentBrowsers) return currentBrowsers;
+    const next = createBotBrowsers({ bridge: bridge2, createSource });
+    currentBrowsers = next;
+    browserTabs.set(next.tabs.getSnapshot());
+    browserPages.set(next.pages.getSnapshot());
+    const existingHolds = browserHolds.getSnapshot();
+    if (existingHolds && Object.keys(existingHolds).length > 0) next.setHolds(existingHolds);
+    else browserHolds.set(next.holds.getSnapshot());
+    const offTabs = next.tabs.subscribe(() => {
+      if (currentBrowsers === next) browserTabs.set(next.tabs.getSnapshot());
+    });
+    const offPages = next.pages.subscribe(() => {
+      if (currentBrowsers === next) browserPages.set(next.pages.getSnapshot());
+    });
+    const offHolds = next.holds.subscribe(() => {
+      if (currentBrowsers === next) browserHolds.set(next.holds.getSnapshot());
+    });
+    detachMirrors = () => {
+      offTabs();
+      offPages();
+      offHolds();
+    };
+    return next;
+  };
+  if (hasBrowser) ensureBrowsers();
   const defaultResolveOwner = (id) => {
     const bot = id ? roster.getSnapshot().byId?.[id] : void 0;
     return bot ? { ownerId: bot.id, detailsId: id, isClassic: false } : null;
   };
   const ownerOf = resolveOwner ?? defaultResolveOwner;
   const actions = {};
-  if (browsers) {
+  if (hasBrowser) {
     Object.assign(actions, {
       openBrowser: (id) => {
         const target = ownerOf(id);
-        if (!target) return;
-        browsers.ensureTabs(target.ownerId);
-        if (browsers.tabs.getSnapshot()[target.ownerId]?.active == null) browsers.openTab(target.ownerId);
+        const inst = ensureBrowsers();
+        if (!target || !inst) return;
+        inst.ensureTabs(target.ownerId);
+        if (inst.tabs.getSnapshot()[target.ownerId]?.active == null) inst.openTab(target.ownerId);
         ui.set((state) => ({
           ...state,
           inbox: false,
@@ -30858,9 +30974,10 @@ function createBrowserController({
       },
       browserNewTab: (id) => {
         const target = ownerOf(id);
-        if (!target) return null;
-        browsers.ensureTabs(target.ownerId);
-        const tabId = browsers.openTab(target.ownerId);
+        const inst = ensureBrowsers();
+        if (!target || !inst) return null;
+        inst.ensureTabs(target.ownerId);
+        const tabId = inst.openTab(target.ownerId);
         ui.set((state) => ({
           ...state,
           inbox: false,
@@ -30874,8 +30991,9 @@ function createBrowserController({
       },
       browserPick: (id, tabId) => {
         const target = ownerOf(id);
-        if (!target) return;
-        browsers.activate(target.ownerId, tabId);
+        const inst = ensureBrowsers();
+        if (!target || !inst) return;
+        inst.activate(target.ownerId, tabId);
         ui.set((state) => ({
           ...state,
           inbox: false,
@@ -30886,18 +31004,20 @@ function createBrowserController({
           panelYield: yieldBrowser(state)
         }));
       },
-      browserEnsure: (botId) => browsers.ensureTabs(botId),
+      browserEnsure: (botId) => ensureBrowsers()?.ensureTabs(botId),
       browserCloseTab: onTabsEmptied ? async (botId, tabId) => {
-        await browsers.closeTab(botId, tabId);
-        const remaining = browsers.tabs.getSnapshot()[botId];
+        const inst = ensureBrowsers();
+        if (!inst) return;
+        await inst.closeTab(botId, tabId);
+        const remaining = inst.tabs.getSnapshot()[botId];
         if (remaining && remaining.ids.length > 0) return;
         onTabsEmptied(botId);
-      } : (botId, tabId) => browsers.closeTab(botId, tabId),
-      browserActivate: (botId, tabId) => browsers.activate(botId, tabId),
-      browserShow: (tabId, box) => browsers.show(tabId, box),
-      browserNavigate: (tabId, input) => browsers.navigate(tabId, input),
-      browserCommand: (tabId, name) => browsers.command(tabId, name),
-      browserFocus: (tabId) => browsers.focus(tabId),
+      } : (botId, tabId) => ensureBrowsers()?.closeTab(botId, tabId),
+      browserActivate: (botId, tabId) => ensureBrowsers()?.activate(botId, tabId),
+      browserShow: (tabId, box) => ensureBrowsers()?.show(tabId, box),
+      browserNavigate: (tabId, input) => ensureBrowsers()?.navigate(tabId, input),
+      browserCommand: (tabId, name) => ensureBrowsers()?.command(tabId, name),
+      browserFocus: (tabId) => ensureBrowsers()?.focus(tabId),
       browserTakeover: bridge2.views ? async (botId) => {
         const result = await call2("browser-takeover", { botId });
         await bridge2.views.hold(botId, true);
@@ -30935,8 +31055,11 @@ function createBrowserController({
     });
   }
   const start = () => {
-    if (!browsers) return () => {
+    if (!hasBrowser) return () => {
     };
+    activeStop?.();
+    const run2 = ++activeRun;
+    const inst = ensureBrowsers();
     let stopped = false;
     let stopReads = null;
     const sync = () => {
@@ -30944,13 +31067,13 @@ function createBrowserController({
       const snapshot = roster.getSnapshot();
       if (!snapshot.ready) return;
       const on = snapshot.browser === true;
-      if (on && !stopReads) stopReads = serveBrowserReads({ browsers, post: call2 });
+      if (on && !stopReads) stopReads = serveBrowserReads({ browsers: inst, post: call2 });
       if (!on && stopReads) {
         stopReads();
         stopReads = null;
       }
       const retainIds = [...snapshot.bots.map((bot) => bot.id), ...extraRetainIds()];
-      void Promise.resolve(browsers.retain(retainIds)).catch(() => {
+      void Promise.resolve(inst.retain(retainIds)).catch(() => {
       });
       if (reconcileUi) {
         reconcileUi(snapshot, on);
@@ -30960,16 +31083,29 @@ function createBrowserController({
     };
     sync();
     const offRoster = roster.subscribe(sync);
-    return () => {
+    const stop = () => {
+      if (stopped) return;
       stopped = true;
       offRoster();
       stopReads?.();
       stopReads = null;
-      browsers.dispose();
+      if (activeRun === run2) {
+        activeStop = null;
+        if (currentBrowsers === inst) {
+          currentBrowsers = null;
+          detachCurrent();
+        }
+        inst.dispose();
+      }
     };
+    activeStop = stop;
+    return stop;
   };
   return {
-    browsers,
+    get browsers() {
+      return currentBrowsers;
+    },
+    hasBrowser,
     browserHolds,
     browserPages,
     browserTabs,
@@ -31096,7 +31232,8 @@ function startComputerBridge({
           }
         } catch {
           if (pollAbort === ctrl) pollAbort = null;
-          if (!stopped && roster.getSnapshot().computer?.enabled === true) await pause(2e3);
+          if (stopped || ctrl?.signal?.aborted) continue;
+          if (roster.getSnapshot().computer?.enabled === true) await pause(2e3);
         }
       }
     };
@@ -31254,12 +31391,12 @@ function assembleTeamActions({
       await host.steerQueued(sessionId, { tryBotBatch, reportSteerError, actions });
     },
     isAgentSession: (id) => Boolean(host.isAgentSession?.(id)),
-    openSession: (id) => {
+    openSession: (id, message) => {
       if (host.isAgentSession?.(id)) return actions.openAgentSession(id);
       nav.bumpNavSeq();
       const target = partFor(id);
       const fromInbox = ui.getSnapshot().inbox === true;
-      return host.openTeamSession?.({ id, target, fromInbox, actions });
+      return host.openTeamSession?.({ id, target, fromInbox, message, actions });
     },
     openAgentSession: (sessionId) => host.openAgentSession?.(sessionId, { nav, actions }),
     setSurface: (mode) => host.setSurface?.(mode, { actions }),
@@ -32204,23 +32341,67 @@ function painted({ appearance, background, pictureUrl: pictureUrl2 = () => void 
   return { shown, paint: shown === void 0 ? void 0 : backgroundPaint(shown, pictureUrl2) };
 }
 var backgroundShown = (options) => painted(options).paint !== void 0;
+function dataUrlToBlob(url, fallbackMime = "") {
+  if (typeof url !== "string" || url.slice(0, 5).toLowerCase() !== "data:") return null;
+  const comma = url.indexOf(",");
+  if (comma === -1) return null;
+  const meta = url.slice(5, comma);
+  const isBase64 = /;base64$/i.test(meta);
+  const mime = (isBase64 ? meta.slice(0, -7) : meta).split(";")[0] || fallbackMime;
+  const payload = url.slice(comma + 1);
+  try {
+    let bytes;
+    if (isBase64) {
+      if (typeof Uint8Array.fromBase64 === "function") {
+        bytes = Uint8Array.fromBase64(payload);
+      } else {
+        const binary2 = atob(payload);
+        bytes = new Uint8Array(binary2.length);
+        for (let i = 0; i < binary2.length; i += 1) bytes[i] = binary2.charCodeAt(i);
+      }
+    } else {
+      bytes = new TextEncoder().encode(decodeURIComponent(payload));
+    }
+    return new Blob([bytes], { type: mime });
+  } catch {
+    return null;
+  }
+}
 var pictures = /* @__PURE__ */ new Map();
 var RETRY_MS = 6e4;
 function pictureUrl(id, call2, loaded) {
   const known = pictures.get(id);
   if (typeof known === "string") return known;
+  if (known instanceof Set) {
+    if (typeof loaded === "function") known.add(loaded);
+    return void 0;
+  }
   if (known === void 0 || typeof known === "number" && Date.now() - known > RETRY_MS) {
-    pictures.set(id, null);
+    const waiters = /* @__PURE__ */ new Set();
+    if (typeof loaded === "function") waiters.add(loaded);
+    pictures.set(id, waiters);
     const failed = () => pictures.set(id, Date.now());
-    void call2("background-picture", { id }).then(async (picture) => {
-      if (picture?.image === void 0) {
+    void call2("background-picture", { id }).then((picture) => {
+      const blob = dataUrlToBlob(picture?.image, picture?.mime);
+      if (blob === null) {
         failed();
         return;
       }
-      const blob = await (await fetch(picture.image)).blob();
-      pictures.set(id, URL.createObjectURL(blob));
-      loaded();
-    }).catch(failed);
+      let objectUrl;
+      try {
+        objectUrl = URL.createObjectURL(blob);
+      } catch {
+        failed();
+        return;
+      }
+      pictures.set(id, objectUrl);
+      for (const notify of waiters) {
+        try {
+          notify();
+        } catch {
+        }
+      }
+    }, failed);
   }
   return void 0;
 }
@@ -32429,6 +32610,55 @@ function writeSkinSurfaceVars(doc, read) {
       }
     }
   };
+}
+
+// src/client/message-jump.js
+var HIGHLIGHT_MS = 1800;
+var HIGHLIGHT_CLASS = "bt-message-jump";
+var messageJumpTarget = (sessionId, target) => Number.isInteger(target?.turn) && !(target.group && target.synthetic && !target.messageId) ? { sessionId, turn: target.turn, snippet: target.snippet, synthetic: target.synthetic === true, role: target.role, ...target.group ? { group: true } : {}, ...target.messageId ? { messageId: target.messageId } : {} } : null;
+var messageAnchor = (sessionId, turn, role, messageId) => sessionId !== void 0 ? { "data-bt-message-session": sessionId, "data-bt-message-turn": Number.isInteger(turn) ? turn : void 0, "data-bt-message-role": role, "data-bt-message-id": messageId } : void 0;
+var sessionEventMessageId = (seq) => Number.isInteger(seq) ? `event:${seq}` : void 0;
+var normalized = (text) => String(text ?? "").replace(/\s+/g, "").toLowerCase();
+function findMessageRow(root, { sessionId, turn, snippet, synthetic, role, group, messageId }, allowFallback = true) {
+  const selector = messageId ? "[data-bt-message-id]" : synthetic ? "[data-bt-message-session]" : `[data-bt-message-turn="${turn}"]`;
+  const rows2 = [...root?.querySelectorAll(selector) ?? []].filter((row) => row.getAttribute("data-bt-message-session") === sessionId);
+  const preferred = role === void 0 ? rows2 : rows2.filter((row) => row.getAttribute("data-bt-message-role") === role);
+  if (messageId) return preferred.find((row) => row.getAttribute("data-bt-message-id") === messageId);
+  if (group) return synthetic ? void 0 : preferred[0];
+  const match = normalized(snippet).replace(/^…/, "");
+  const matches3 = match ? preferred.filter((row) => normalized(row.textContent).includes(match)) : [];
+  if (synthetic) return matches3.length === 1 ? matches3[0] : void 0;
+  return matches3[0] ?? (allowFallback ? preferred[0] ?? rows2[0] : void 0);
+}
+var highlights = /* @__PURE__ */ new WeakMap();
+function highlightMessage(row, onClear) {
+  highlights.get(row)?.();
+  row.scrollIntoView({ block: "center", behavior: "instant" });
+  row.classList.add(HIGHLIGHT_CLASS);
+  const clear = () => {
+    clearTimeout(timer2);
+    row.classList.remove(HIGHLIGHT_CLASS);
+    highlights.delete(row);
+    onClear?.();
+  };
+  const timer2 = setTimeout(clear, HIGHLIGHT_MS);
+  highlights.set(row, clear);
+}
+function jumpToMountedMessage(root, target, currentSession, isCurrent) {
+  const started = Date.now();
+  const find = () => {
+    if (!isCurrent() || Date.now() - started >= 2e3) return;
+    const row = currentSession() === target.sessionId ? findMessageRow(root, target) : void 0;
+    if (row) highlightMessage(row);
+    else setTimeout(find, 50);
+  };
+  setTimeout(find, 0);
+}
+function messageJumpStep({ row, waiting, failed, cursor }, triedCursors) {
+  if (row) return "found";
+  if (waiting) return "wait";
+  if (failed || cursor == null || triedCursors.has(cursor)) return "stop";
+  return "load";
 }
 
 // src/client/css-scale.js
@@ -34480,6 +34710,9 @@ body[data-bt-effects=off] :is(.bt-settings-layer,.bt-mem-layer,.bt-palette-layer
 body[data-bt-effects=off] :is(.bt-spin,.bt-model-spin,.bt-mem-spin,.bt-loading-spin){animation-timing-function:steps(8)!important;transition:none!important}
 `;
 var CONVERSATION_CSS = `
+.bt-message-jump{outline:2px solid var(--bt-accent);outline-offset:2px;border-radius:8px}
+@media(prefers-reduced-motion:no-preference){.bt-message-jump{animation:bt-message-jump-fade 1.8s both}}
+@keyframes bt-message-jump-fade{75%{outline-color:var(--bt-accent)}to{outline-color:transparent}}
 .bt-think{font-size:13px;line-height:18px;color:var(--bt-ink-2);margin:2px 0 4px;max-width:calc(var(--bt-msg-w) * 100%)}
 body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-think summary{cursor:pointer;list-style:none;display:inline-flex;align-items:center;gap:6px}
@@ -42368,8 +42601,10 @@ function useAnchoredMenu(minWidth = 240, align = "right") {
     const onKey = (event) => {
       stepMenuFocus(menu.current, event, button.current);
     };
-    const onScroll = (event) => {
-      if (!menu.current?.contains(event.target)) close();
+    const onScroll = ({ target }) => {
+      if (target !== document && !(target instanceof Element)) return;
+      if (menu.current?.contains(target)) return;
+      if (target === document || target === document.scrollingElement || target.contains(button.current)) close();
     };
     window.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey, true);
@@ -47464,10 +47699,31 @@ var guessProvider = (address) => {
   if (["icloud.com", "me.com", "mac.com"].includes(domain)) return "icloud";
   return "";
 };
+var GMAIL_FAILURES = {
+  "bot/mail-gmail-timeout": "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.",
+  "bot/mail-gmail-network": "Could not reach Gmail. Check your network, firewall, or proxy, then try again.",
+  "bot/mail-gmail-tls": "Could not open a secure connection to Gmail. Check your network or proxy settings, then try again.",
+  "bot/mail-gmail-auth": "Gmail refused the sign-in. Check your app password, then try again.",
+  "bot/mail-gmail-signin": "Gmail needs a browser sign-in. Sign in to Google in your browser, complete any security checks, then try Add again.",
+  "bot/mail-gmail-verification": "Could not verify Gmail. Try again, or copy the diagnostics for support."
+};
+function mailDiagnostics(code, provider) {
+  const facts = clientFacts();
+  return [
+    "DS Bot mailbox add diagnostics",
+    `Code: ${code}`,
+    `Provider: ${provider}`,
+    `Surface: ${facts.surface}`,
+    `Language: ${facts.language}`,
+    `User agent: ${facts.userAgent}`,
+    `Time: ${(/* @__PURE__ */ new Date()).toISOString()}`
+  ].join("\n");
+}
 function MailForm({ mail, actions, onClose }) {
   const [fields, setFields] = (0, import_react34.useState)({ address: "", password: "", provider: "", imapHost: "", smtpHost: "" });
   const [busy, setBusy] = (0, import_react34.useState)(false);
   const [error, setError] = (0, import_react34.useState)(null);
+  const [copies, setCopies] = (0, import_react34.useState)(0);
   const busyRef = (0, import_react34.useRef)(false);
   const set = (key, value) => setFields((current2) => ({ ...current2, [key]: value }));
   const chosen = fields.provider || guessProvider(fields.address) || "qq";
@@ -47478,11 +47734,18 @@ function MailForm({ mail, actions, onClose }) {
     busyRef.current = true;
     setBusy(true);
     setError(null);
+    setCopies(0);
     void Promise.resolve().then(task).then(done, (failure) => {
-      setError(failure?.message ?? String(failure));
+      const code = typeof failure?.code === "string" ? failure.code : void 0;
+      setError({ message: failure?.message ?? String(failure), code, provider: chosen });
     }).finally(() => {
       busyRef.current = false;
       setBusy(false);
+    });
+  };
+  const gmailFailure = error && Object.hasOwn(GMAIL_FAILURES, error.code ?? "") ? GMAIL_FAILURES[error.code] : null;
+  const copyDiagnostics = () => {
+    void navigator.clipboard?.writeText(mailDiagnostics(error.code, error.provider)).then(() => setCopies((n) => n + 1), () => {
     });
   };
   const add = () => go(() => actions.mailAccountAdd({ address: fields.address.trim(), password: fields.password, provider: chosen, imapHost: fields.imapHost.trim(), smtpHost: fields.smtpHost.trim() }), onClose);
@@ -47521,7 +47784,18 @@ function MailForm({ mail, actions, onClose }) {
     input("address", t("Email address"), { type: "email" }),
     (0, import_react34.createElement)("label", { className: "bt-q-field bt-secret-field" }, (0, import_react34.createElement)(MaskedInput, { value: fields.password, onChange: (value) => set("password", value), onEnter: add, label: t(guide?.label ?? "Password or app password"), disabled: busy })),
     chosen === "other" ? (0, import_react34.createElement)("div", { className: "bt-provider-pair" }, input("imapHost", t("IMAP host")), input("smtpHost", t("SMTP host"))) : null,
-    error ? (0, import_react34.createElement)("div", { className: "bt-mail-error", role: "alert" }, hostText(error)) : null,
+    busy && chosen === "gmail" ? (0, import_react34.createElement)("div", { className: "bt-set-hint", role: "status" }, t("Checking Gmail. This can take up to 20 seconds.")) : null,
+    error ? (0, import_react34.createElement)("div", { className: "bt-mail-error", role: "alert" }, gmailFailure ? t(gmailFailure) : hostText(error.message)) : null,
+    gmailFailure ? (0, import_react34.createElement)(
+      "div",
+      { className: "bt-mail-links" },
+      (0, import_react34.createElement)("button", { type: "button", className: "bt-connector-link", onClick: copyDiagnostics }, t("Copy diagnostics")),
+      (0, import_react34.createElement)(
+        "span",
+        { className: "bt-connector-copied", role: "status" },
+        copies > 0 ? (0, import_react34.createElement)("span", { key: copies, className: "bt-connector-copied-text" }, (0, import_react34.createElement)(CheckIcon), t("Copied to clipboard")) : null
+      )
+    ) : null,
     (0, import_react34.createElement)(
       "div",
       { className: "bt-secret-row-actions" },
@@ -49181,7 +49455,7 @@ function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageIma
   const fold = { data, text, shown, folded, control, onClick: tapTools };
   return (0, import_react38.createElement)(
     "div",
-    { ref: row, className: "bt-umsg", "data-steering": steering || void 0 },
+    { ref: row, className: "bt-umsg", "data-steering": steering || void 0, ...messageAnchor(sessionId, node.location?.turn?.turn ?? data.turn, "prompt") },
     (0, import_react38.createElement)(
       "div",
       { className: "bt-ustack" },
@@ -49244,8 +49518,8 @@ var ASSISTANT_ROSTER_FIELDS = ["bots", "byId", "roomsById", "exchangeTurns", "pr
 var TRIGGER_ROSTER_FIELDS = ["bots", "byId", "roomsById", "exchangeTurns", "prefs", "closedCards"];
 var TOOL_ROSTER_FIELDS = ["bots", "byId", "rooms", "roomsById", "exchangeTurns", "prefs", "closedCards", "questions", "views", "secrets", "secretRequests", "connectors", "connectorRequests", "mailRequests", "browser", "computer"];
 var sameStringList = (a, b2) => a === b2 || Array.isArray(a) && Array.isArray(b2) && a.length === b2.length && a.every((item, i) => item === b2[i]);
-var sameBubbles = (a, b2) => sameStringList(a.texts, b2.texts) && a.selfId === b2.selfId && a.actions === b2.actions && a.streaming === b2.streaming && a.lang === b2.lang && a.sessionId === b2.sessionId && a.msgKey === b2.msgKey && a.useUi === b2.useUi && a.lead === b2.lead && a.mentions === b2.mentions && a.fold === b2.fold && a.whole === b2.whole && a.time === b2.time && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
-var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, streaming, sessionId, msgKey, useUi, lead, mentions, lang, fold = FOLD_AT, whole: whole2, time, textInteractionSource }) {
+var sameBubbles = (a, b2) => sameStringList(a.texts, b2.texts) && a.selfId === b2.selfId && a.actions === b2.actions && a.streaming === b2.streaming && a.lang === b2.lang && a.sessionId === b2.sessionId && a.anchor === b2.anchor && a.turn === b2.turn && a.messageId === b2.messageId && a.msgKey === b2.msgKey && a.useUi === b2.useUi && a.lead === b2.lead && a.mentions === b2.mentions && a.fold === b2.fold && a.whole === b2.whole && a.time === b2.time && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
+var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, streaming, sessionId, anchor = true, turn, messageId, msgKey, useUi, lead, mentions, lang, fold = FOLD_AT, whole: whole2, time, textInteractionSource }) {
   const onClick = (event) => {
     const target = mentionTarget(event);
     if (target === null) return;
@@ -49258,7 +49532,7 @@ var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, s
   const reactions = useReadUi((state) => msgKey ? state.reactions?.[msgKey] ?? null : null);
   return (0, import_react39.createElement)(
     "div",
-    { className: "bt-astack", "data-lead": lead ? "" : void 0, onClickCapture: onClick },
+    { className: "bt-astack", "data-lead": lead ? "" : void 0, ...anchor ? messageAnchor(sessionId, turn, "response", messageId) : void 0, onClickCapture: onClick },
     cleaned.map((text, index) => {
       const first = index === 0;
       const last = index === cleaned.length - 1;
@@ -49584,7 +49858,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
       // time makes one Elapsed show settled + running.
       ...thinking !== void 0 ? { at: typeof thinking.time === "number" ? thinking.time - (ms ?? 0) : void 0 } : { ms }
     }) : null,
-    texts2.length ? (0, import_react39.createElement)(Bubbles, { texts: texts2, roster, selfId, actions, streaming: running, sessionId, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ""}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === void 0 ? data.time : void 0, textInteractionSource }) : null
+    texts2.length ? (0, import_react39.createElement)(Bubbles, { texts: texts2, roster, selfId, actions, streaming: running, sessionId, turn: data.turn, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ""}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === void 0 ? data.time : void 0, textInteractionSource }) : null
   );
 }
 var activityParts = (line) => line.split("`").map((part, index) => index % 2 === 1 ? (0, import_react39.createElement)("code", { key: index }, part) : part);
@@ -49671,7 +49945,7 @@ function claimLines(claims) {
   for (const path2 of claims.missingFiles ?? []) lines.push({ kind: "file", text: t("File not found: {path}", { path: path2 }) });
   return lines;
 }
-function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile, room: room2, sessionId, roster, actions, msgKey, useUi, whole: whole2, time, duration, claims, changes }) {
+function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile, room: room2, sessionId, roster, actions, msgKey, useUi, whole: whole2, time, duration, claims, changes, anchorSessionId, turn, messageId }) {
   const ref = (0, import_react39.useRef)(null);
   (0, import_react39.useLayoutEffect)(() => {
     const el = ref.current;
@@ -49696,7 +49970,7 @@ function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile,
   const fileCards = fileList.length > 0 ? (0, import_react39.createElement)(PresentedFiles, { files: fileList, openFile, actions }) : null;
   return (0, import_react39.createElement)(
     "div",
-    { ref, className: "bt-group-msg", "data-bot-id": bot.id },
+    { ref, className: "bt-group-msg", "data-bot-id": bot.id, ...messageAnchor(anchorSessionId, turn, "response", messageId) },
     (0, import_react39.createElement)(
       "span",
       { className: "bt-group-name", style: flat ? void 0 : { color: inkText(colorOf(bot)) } },
@@ -49709,7 +49983,7 @@ function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile,
     filesOnly ? flat ? fileCards : (0, import_react39.createElement)("div", { className: "bt-pfiles-row" }, lead, fileCards) : (0, import_react39.createElement)(
       import_react39.Fragment,
       null,
-      (0, import_react39.createElement)(Bubbles, { texts: visibleTexts, roster, selfId: bot.id, actions, sessionId: quoteSession, msgKey, useUi, lead: flat ? null : lead, whole: whole2, textInteractionSource: true }),
+      (0, import_react39.createElement)(Bubbles, { texts: visibleTexts, roster, selfId: bot.id, actions, sessionId: quoteSession, anchor: anchorSessionId === void 0, msgKey, useUi, lead: flat ? null : lead, whole: whole2, textInteractionSource: true }),
       fileCards
     ),
     changes === void 0 ? null : (0, import_react39.createElement)(ChangesCard, { changes, actions }),
@@ -49881,7 +50155,7 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
   const hasMeta = row.via !== void 0 || showTime && Number.isFinite(row.time);
   return (0, import_react39.createElement)(
     "div",
-    { className: "bt-urow" },
+    { className: "bt-urow", ...messageAnchor(row.sessionId, row.turn, "prompt") },
     attachments,
     showBubble ? (0, import_react39.createElement)(
       "div",
@@ -49924,7 +50198,7 @@ function earlierItems(pages, { cursor, loading } = {}) {
   }
   return { items, hasContent: items.some((item) => item.kind !== "divider") };
 }
-function EarlierParts({ sessionId, roster, actions, openFile, renderUserText }) {
+function EarlierParts({ sessionId, roster, actions, openFile, renderUserText, wrapBotReply }) {
   const [view, setView] = (0, import_react39.useState)({ pages: [], cursor: void 0, loading: true, failed: false, startedAt: null });
   const top = (0, import_react39.useRef)(null);
   const busy = (0, import_react39.useRef)(false);
@@ -49993,7 +50267,7 @@ function EarlierParts({ sessionId, roster, actions, openFile, renderUserText }) 
       { ref: top, className: "bt-earlier-top" },
       view.loading ? (0, import_react39.createElement)(Shimmer, null, t("Loading earlier messages…")) : view.failed ? (0, import_react39.createElement)("button", { type: "button", className: "bt-soft", onClick: () => load(view.cursor) }, t("Couldn’t load earlier messages · Retry")) : view.cursor ? (0, import_react39.createElement)("button", { type: "button", className: "bt-soft", onClick: () => load(view.cursor) }, t("Load earlier")) : null
     ),
-    (0, import_react39.createElement)(ChatRows, { items, sessionId, roster, actions, openFile, onBtwDelete: removeBtw, renderUserText }),
+    (0, import_react39.createElement)(ChatRows, { items, sessionId, roster, actions, openFile, onBtwDelete: removeBtw, renderUserText, wrapBotReply }),
     hasContent ? (0, import_react39.createElement)(PartLine, { time: view.startedAt }) : null
   );
 }
@@ -50086,7 +50360,7 @@ var stableEventOpen = (row, selfId, otherId, actions) => {
   }
   return cached.value;
 };
-function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete, renderUserAttachments, renderUserText, locale }) {
+function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale }) {
   switch (row.kind) {
     case "divider":
       return (0, import_react39.createElement)(MemoPartLine, { key, time: row.time, locale });
@@ -50103,7 +50377,8 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
     case "bot": {
       const bubbles = (0, import_react39.createElement)(MemoBubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? sessionId : void 0, msgKey: useUi ? `${sessionId}:${row.time}` : void 0, useUi, fold: FOLD_HUGE, textInteractionSource: true, locale });
       const speaker = layoutOf(roster.prefs) === "flat" ? roster.byId[selfId] : void 0;
-      return speaker ? (0, import_react39.createElement)(import_react39.Fragment, { key }, (0, import_react39.createElement)(SpeakerHead, { bot: speaker, time: row.time }), bubbles) : bubbles;
+      const reply = speaker ? (0, import_react39.createElement)(import_react39.Fragment, { key }, (0, import_react39.createElement)(SpeakerHead, { bot: speaker, time: row.time }), bubbles) : bubbles;
+      return wrapBotReply ? wrapBotReply(reply, row.sessionId, key) : reply;
     }
     case "btw":
       return (0, import_react39.createElement)(BtwCardView, { key, card: row.card, sessionId, actions, onDeleted: onBtwDelete });
@@ -50127,7 +50402,10 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
         changes: row.changes,
         useUi,
         whole: stableWhole(row, actions),
-        locale
+        locale,
+        anchorSessionId: row.sessionId,
+        turn: row.turn,
+        messageId: row.messageId
       });
     }
     case "relay": {
@@ -50152,7 +50430,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
       return null;
   }
 }
-function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: clock5 = false, openFile, onBtwDelete, renderUserAttachments, renderUserText }) {
+function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: clock5 = false, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply }) {
   const selfId = roster.byId[sessionId]?.id;
   const visit = useUi((state) => state?.visits?.[sessionId]);
   const locale = localeKey();
@@ -50203,7 +50481,7 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
     const count = seenKeys.get(baseKey) ?? 0;
     seenKeys.set(baseKey, count + 1);
     const key = count === 0 ? baseKey : `${baseKey}#${count}`;
-    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete, renderUserAttachments, renderUserText, locale });
+    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale });
     if (row.kind === "divider") {
       before = void 0;
       return [shown];
@@ -50274,6 +50552,8 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
           useUi,
           time: data.time,
           claims: source.claims,
+          anchorSessionId: sessionId,
+          turn,
           changes: source.changes,
           whole: file ? { length: source.length, load: () => actions.fileText(file) } : void 0
         });
@@ -54285,7 +54565,10 @@ function TeamSidebar(props) {
   const wideContent = shown !== "rail";
   const updated = useSessions((list) => {
     const stamps = {};
-    for (const id of list.ids) stamps[id] = list.byId[id]?.updatedAt ?? 0;
+    for (const id of list.ids) {
+      const at2 = list.byId[id]?.updatedAt;
+      if (Number.isFinite(at2)) stamps[id] = at2;
+    }
     return JSON.stringify(stamps);
   });
   const order = (0, import_react47.useMemo)(() => {
@@ -54766,13 +55049,14 @@ function TeamSidebar(props) {
     main ? (0, import_react47.createElement)(BotRow, { ...rowProps, bot: main, marked: markedUnread[main.id] === true }) : roster.ready ? null : bootFailed ? (0, import_react47.createElement)(BootFailed, { actions }) : (0, import_react47.createElement)("div", { className: "bt-hint" }, t("Setting up your Main Bot…")),
     (0, import_react47.createElement)("span", { className: "bt-rail-sep", "aria-hidden": true })
   );
-  const foot = wideContent ? (0, import_react47.createElement)("div", { className: "bt-leftcol-foot" }, (0, import_react47.createElement)(AccountLauncher, { seat: false, actions }), (0, import_react47.createElement)(PluginsButton, { actions })) : (0, import_react47.createElement)(
+  const foot = wideContent ? (0, import_react47.createElement)("div", { className: "bt-leftcol-foot" }, (0, import_react47.createElement)(AccountLauncher, { seat: false, actions }), (0, import_react47.createElement)(PluginsButton, { actions }), props.renderFooterActions?.(wideContent)) : (0, import_react47.createElement)(
     "div",
     { className: "bt-leftcol-foot bt-leftcol-foot-rail" },
     (0, import_react47.createElement)(InboxEntry, { roster, open: inboxOpen, rail: true, actions: rowActions }),
     (0, import_react47.createElement)("button", { type: "button", className: "bt-round", "aria-label": t("New…"), title: t("New…"), onClick: () => actions.openNewChat("new") }, (0, import_react47.createElement)(PlusIcon)),
     (0, import_react47.createElement)(AccountLauncher, { seat: false, actions }),
-    (0, import_react47.createElement)(PluginsButton, { actions })
+    (0, import_react47.createElement)(PluginsButton, { actions }),
+    props.renderFooterActions?.(wideContent)
   );
   const content = (0, import_react47.createElement)(
     "div",
@@ -54794,6 +55078,7 @@ function TeamSidebar(props) {
           if (!event.currentTarget.contains(event.relatedTarget)) setDropTarget(null);
         }
       },
+      props.renderPluginRows?.(wideContent),
       wideContent ? main ? (0, import_react47.createElement)(BotRow, { ...rowProps, bot: main, marked: markedUnread[main.id] === true }) : roster.ready ? null : bootFailed ? (0, import_react47.createElement)(BootFailed, { actions }) : (0, import_react47.createElement)("div", { className: "bt-hint" }, t("Setting up your Main Bot…")) : null,
       sections.length > 0 && wideContent ? (0, import_react47.createElement)("div", {
         className: "bt-sec-ungrouped",
@@ -56809,9 +57094,9 @@ function loadShortcutOverrides(storage = typeof localStorage === "undefined" ? n
       if (value === null) {
         if (def.defaultBinding !== null) clean[id] = null;
       } else {
-        const normalized = normalizeBinding(value);
-        if (normalized && validateBinding(normalized, mac).ok && !bindingsEqual(normalized, def.defaultBinding, mac)) {
-          clean[id] = normalized;
+        const normalized2 = normalizeBinding(value);
+        if (normalized2 && validateBinding(normalized2, mac).ok && !bindingsEqual(normalized2, def.defaultBinding, mac)) {
+          clean[id] = normalized2;
         }
       }
     }
@@ -56836,9 +57121,9 @@ function saveShortcutOverrides(overrides, storage = typeof localStorage === "und
       if (value === null) {
         if (def.defaultBinding !== null) clean[id] = null;
       } else {
-        const normalized = normalizeBinding(value);
-        if (normalized && validateBinding(normalized, mac).ok && !bindingsEqual(normalized, def.defaultBinding, mac)) {
-          clean[id] = normalized;
+        const normalized2 = normalizeBinding(value);
+        if (normalized2 && validateBinding(normalized2, mac).ok && !bindingsEqual(normalized2, def.defaultBinding, mac)) {
+          clean[id] = normalized2;
         }
       }
     }
@@ -56887,18 +57172,18 @@ function createShortcutStore({ storage, mac = isMacPlatform() } = {}) {
         commit(nextExplicit);
         return { ok: true };
       }
-      const normalized = normalizeBinding(binding);
-      const check = validateBinding(normalized, mac);
+      const normalized2 = normalizeBinding(binding);
+      const check = validateBinding(normalized2, mac);
       if (!check.ok) return check;
-      const conflict = findConflict(id, normalized, effective, mac);
+      const conflict = findConflict(id, normalized2, effective, mac);
       if (conflict) {
         if (!replaceConflict) return { ok: false, reason: "conflict", conflict };
         nextExplicit[conflict.id] = null;
       }
-      if (bindingsEqual(normalized, def.defaultBinding, mac)) {
+      if (bindingsEqual(normalized2, def.defaultBinding, mac)) {
         delete nextExplicit[id];
       } else {
-        nextExplicit[id] = normalized;
+        nextExplicit[id] = normalized2;
       }
       commit(nextExplicit);
       return { ok: true };
@@ -56986,7 +57271,7 @@ function visibleSidebarTargets(roster, sessionsById = {}, activeId = null, secti
   if (!roster) return [];
   const stamps = {};
   for (const [id, entry] of Object.entries(sessionsById ?? {})) {
-    stamps[id] = entry?.updatedAt ?? 0;
+    if (Number.isFinite(entry?.updatedAt)) stamps[id] = entry.updatedAt;
   }
   const stampOf2 = (item, kind) => {
     if (kind === "agent") {
@@ -69677,8 +69962,8 @@ function selectReleaseNotes(entry, locale = "en") {
   if (notes === null || typeof notes !== "object") return null;
   const byLower = /* @__PURE__ */ new Map();
   for (const [key, val] of Object.entries(notes)) {
-    const normalized = normalizeNoteValue(val);
-    if (normalized !== null) byLower.set(key.toLowerCase(), { locale: key, ...normalized });
+    const normalized2 = normalizeNoteValue(val);
+    if (normalized2 !== null) byLower.set(key.toLowerCase(), { locale: key, ...normalized2 });
   }
   if (byLower.size === 0) return null;
   const raw = String(locale ?? "en").trim().toLowerCase().replace(/_/gu, "-");
@@ -73146,7 +73431,8 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
     setTimeout(() => actions.closePalette(token), PALETTE_EXIT_MS);
   };
   useEscape(close);
-  const ids = [...roster.bots.map(currentPart), ...roster.rooms.map(currentPart)];
+  const rooms = new Map(roster.rooms.map((room2) => [currentPart(room2), room2]));
+  const ids = [...roster.bots.map(currentPart), ...rooms.keys()];
   const found = useSessions((list) => {
     if (wanted.length < 2) return "[]";
     const hits = [];
@@ -73157,12 +73443,14 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
       for (let index2 = outline2.length - 1; index2 >= 0 && hits.length < 30; index2 -= 1) {
         const entry = outline2[index2];
         if (hidden.includes(entry.turn)) continue;
-        for (const raw of [entry.response, entry.prompt]) {
-          const text = stripHeader(raw ?? "").replace(/\s+/g, " ").trim();
+        for (const role of ["response", "prompt"]) {
+          const text = stripHeader(entry[role] ?? "").replace(/\s+/g, " ").trim();
           const at2 = text.toLowerCase().indexOf(wanted);
           if (at2 < 0) continue;
           const from = Math.max(0, at2 - 24);
-          hits.push([id, entry.turn, (from > 0 ? "…" : "") + text.slice(from, at2 + wanted.length + 60)]);
+          const synthetic = entry._synthetic === true;
+          const messageId = rooms.has(id) ? role === "response" ? entry.messageId : void 0 : synthetic ? sessionEventMessageId(entry[`${role}Seq`]) : void 0;
+          hits.push([id, entry.turn, (from > 0 ? "…" : "") + text.slice(from, at2 + wanted.length + 60), synthetic, role, messageId]);
           break;
         }
       }
@@ -73204,15 +73492,15 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
     run: () => actions.openAgent(agent.id)
   }));
   if (agents.length) sections.push(["DSH Agent", agents]);
-  const messages = JSON.parse(found).map(([id, turn, snippet]) => {
+  const messages = JSON.parse(found).map(([id, turn, snippet, synthetic, role, messageId]) => {
     const bot = roster.byId[id];
-    const room2 = roster.roomsById[id];
+    const room2 = rooms.get(id);
     return {
       key: `${id}:${turn}`,
       title: bot?.name ?? room2?.name ?? t("Bot"),
       subtitle: snippet,
       avatar: bot ? (0, import_react86.createElement)(BotAvatar, { bot, size: 24, badge: false, live: false }) : (0, import_react86.createElement)(RoomAvatar, { room: room2, roster, size: 24 }),
-      run: () => actions.openSession(id)
+      run: () => actions.openSession(id, { turn, snippet, role, ...synthetic ? { synthetic } : {}, ...room2 ? { group: true } : {}, ...messageId ? { messageId } : {} })
     };
   });
   if (messages.length) sections.push([t("Messages"), messages]);
@@ -78653,6 +78941,7 @@ function watchBotCompletions({ roster, sessions, statuses, unread, ui, onReconci
     const statusMap = statuses?.getSnapshot();
     const uiSnap = ui?.getSnapshot?.();
     const inboxOpen = uiSnap?.inbox === true;
+    const covered = inboxOpen || uiSnap?.chatCovered === true;
     const rawTarget = typeof uiSnap?.inboxTarget === "string" && uiSnap.inboxTarget !== "" ? uiSnap.inboxTarget : null;
     if (inboxOpen) {
       lastTarget = null;
@@ -78669,7 +78958,7 @@ function watchBotCompletions({ roster, sessions, statuses, unread, ui, onReconci
       const id = currentPart(bot);
       parts.add(id);
       const row = list.byId[id];
-      const active = (row?.retainedBy?.mainView ?? 0) > 0 && !inboxOpen && (pendingTarget === null || pendingTarget === id);
+      const active = (row?.retainedBy?.mainView ?? 0) > 0 && !covered && (pendingTarget === null || pendingTarget === id);
       const status = statusMap?.get(id);
       const hidden = team.exchangeTurns?.[id] ?? [];
       const outline2 = turnOutlineOf(list, id);
@@ -78745,7 +79034,6 @@ function apply(ctx) {
   }, "ds-bot: interface copy lifecycle");
   const sessionStatus = createSessionStatusSource(ctx);
   ctx.effect(() => () => sessionStatus.dispose(), "ds-bot: session status");
-  const PREFS_KEY = STORAGE.prefs;
   const store = createTeamStore({ surfaceExtra: { plain: false } });
   const {
     savedPrefs,
@@ -78884,7 +79172,7 @@ function apply(ctx) {
     onClosePanel: () => actions.closePanel()
   });
   const { browserPages, browserTabs, browserHolds } = browserCtrl;
-  if (browserCtrl.browsers) {
+  if (browserCtrl.hasBrowser) {
     ctx.effect(() => browserCtrl.start(), "ds-bot: Bot browsers");
   }
   ctx.effect(() => () => {
@@ -79005,12 +79293,6 @@ function apply(ctx) {
       const release = releaseTokens;
       releaseTokens = ctx.theme.overrideTokens("ds-bot", shellTokens(themes[id], through ? surfaceColors(themes[id]) : void 0));
       if (typeof release === "function") release();
-      if (snapshot.ready) {
-        try {
-          localStorage.setItem(PREFS_KEY, JSON.stringify({ theme: prefs.theme, accent: prefs.accent, motion: prefs.motion, layout: prefs.layout, effects: prefs.effects, width: prefs.width, flatWidth: prefs.flatWidth, thinking: prefs.thinking, defaultBotModel: prefs.defaultBotModel, enterToSend: prefs.enterToSend }));
-        } catch {
-        }
-      }
     };
     render();
     const offRoster = roster.subscribe(render);
@@ -79206,10 +79488,13 @@ function apply(ctx) {
         if (await steerQueued(session, steerBatch) === "failed") reportSteerError();
       },
       isAgentSession: (id) => isAgentSessionId(id),
-      openTeamSession: ({ target, fromInbox }) => {
+      openTeamSession: ({ id, target, fromInbox, message }) => {
         ui.set((state) => state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.inbox || state.inboxTarget ? { ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, inbox: false, inboxTarget: fromInbox ? target : null } : state);
         setPlain(false);
         show2(target);
+        const jump = messageJumpTarget(id, message);
+        const seq = nav.actions.navSeq();
+        if (jump && target === id) jumpToMountedMessage(document, jump, mainView, () => seq === nav.actions.navSeq());
       },
       // The conversation replacements withdraw for a plain Session; set the surface
       // before the navigation so the Bot skin never flashes.

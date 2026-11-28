@@ -20,6 +20,7 @@ import { appearanceCss, backgroundShown, onSafeAppearance, pictureUrl, safeAppea
 import { dshAppearanceCss } from './appearance-dsh.js'
 import { readSkinSurfaceVars, writeSkinSurfaceVars } from './skin.js'
 import { MENTION_ORIGIN, currentPart } from './text.js'
+import { jumpToMountedMessage, messageJumpTarget } from './message-jump.js'
 import { SHELL_CSS, CONVERSATION_CSS, botOwnCss, installStyles, installLastStyles, installCompiledStyles, RETURN_TOKENS } from './styles.js'
 import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS, dshThemeCss } from './styles-dsh.js'
 import { installDshAdapter } from './adapter-dsh.js'
@@ -130,7 +131,6 @@ export function apply(ctx) {
   }, 'ds-bot: interface copy lifecycle')
   const sessionStatus = createSessionStatusSource(ctx)
   ctx.effect(() => () => sessionStatus.dispose(), 'ds-bot: session status')
-  const PREFS_KEY = STORAGE.prefs
   // Bot mode paints the whole team surface; Agent mode withdraws every slot and
   // style so the shell's own interface returns. `plain` stays false until a Bot-mode
   // view hosts a plain session, which drops only the conversation replacements.
@@ -282,7 +282,7 @@ export function apply(ctx) {
     onClosePanel: () => actions.closePanel(),
   })
   const { browserPages, browserTabs, browserHolds } = browserCtrl
-  if (browserCtrl.browsers) {
+  if (browserCtrl.hasBrowser) {
     ctx.effect(() => browserCtrl.start(), 'ds-bot: Bot browsers')
   }
 
@@ -418,9 +418,6 @@ export function apply(ctx) {
       const release = releaseTokens
       releaseTokens = ctx.theme.overrideTokens('ds-bot', shellTokens(themes[id], through ? surfaceColors(themes[id]) : undefined))
       if (typeof release === 'function') release()
-      if (snapshot.ready) {
-        try { localStorage.setItem(PREFS_KEY, JSON.stringify({ theme: prefs.theme, accent: prefs.accent, motion: prefs.motion, layout: prefs.layout, effects: prefs.effects, width: prefs.width, flatWidth: prefs.flatWidth, thinking: prefs.thinking, defaultBotModel: prefs.defaultBotModel, enterToSend: prefs.enterToSend })) } catch { /* storage unavailable */ }
-      }
     }
     render()
     const offRoster = roster.subscribe(render)
@@ -619,12 +616,15 @@ export function apply(ctx) {
         if (await steerQueued(session, steerBatch) === 'failed') reportSteerError()
       },
       isAgentSession: id => isAgentSessionId(id),
-      openTeamSession: ({ target, fromInbox }) => {
+      openTeamSession: ({ id, target, fromInbox, message }) => {
         ui.set(state => (state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.inbox || state.inboxTarget
           ? { ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, inbox: false, inboxTarget: fromInbox ? target : null }
           : state))
         setPlain(false)
         show(target)
+        const jump = messageJumpTarget(id, message)
+        const seq = nav.actions.navSeq()
+        if (jump && target === id) jumpToMountedMessage(document, jump, mainView, () => seq === nav.actions.navSeq())
       },
       // The conversation replacements withdraw for a plain Session; set the surface
       // before the navigation so the Bot skin never flashes.

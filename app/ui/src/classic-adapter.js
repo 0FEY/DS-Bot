@@ -26,7 +26,8 @@ export function createClassicAdapter({
   store,
   sessionStore,
   nav,
-  browsers,
+  hasBrowser,
+  browserTabs,
   classicBrowserOwner,
   pruneStaleWorkspace,
   pruneFailedSends,
@@ -110,8 +111,8 @@ export function createClassicAdapter({
     lastAgentSession = sessionId
     const hasClassicBrowser = Boolean(
       roster.getSnapshot().browser === true
-      && browsers
-      && (browsers.tabs.getSnapshot()[classicBrowserOwner]?.ids?.length ?? 0) > 0,
+      && hasBrowser
+      && (browserTabs.getSnapshot()[classicBrowserOwner]?.ids?.length ?? 0) > 0,
     )
     show(sessionId)
     ui.set((state) => {
