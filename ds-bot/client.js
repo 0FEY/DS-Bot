@@ -31414,7 +31414,8 @@ function assembleTeamActions({
     openFiles: () => host.openFiles?.(actions),
     canOpenTerminal: () => Boolean(host.canOpenTerminal?.()),
     newTerminal: () => host.newTerminal?.(actions),
-    watchAgentTerminals: (sessionId) => host.watchAgentTerminals?.(sessionId, actions),
+    watchAgentTerminals: (sessionId) => host.watchAgentTerminals?.(sessionId, actions) ?? (() => {
+    }),
     canReferenceChat: () => Boolean(host.canReferenceChat?.()),
     referenceChat: (sessionId, arg) => host.referenceChat?.(sessionId, arg),
     speech: () => host.speech?.(),
@@ -31438,7 +31439,6 @@ function assembleTeamActions({
     }
   }
   return Object.assign(actions, sharedActions, extra);
-  return actions;
 }
 
 // src/shared/appearance.js
