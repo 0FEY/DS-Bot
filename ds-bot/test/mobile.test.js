@@ -188,6 +188,17 @@ test('roomItems turns a group Session into speaker-attributed items, oldest firs
   assert.deepEqual(open, [{ callId: 'r2', at: 7 }])
 })
 
+test('roomItems carries the current turn across pages and changes it at the next turn start', () => {
+  const user = seq => ({ seq, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Hello' }] } })
+  const { items } = roomItems([
+    user(1),
+    { seq: 2, type: 'turn/start', data: { turn: 8 } },
+    user(3),
+    relayResult(4, 'round', [{ botId: 'm1', text: 'Reply', time: 11 }]),
+  ], undefined, 7)
+  assert.deepEqual(items.map(item => [item.kind, item.turn]), [['user', 7], ['user', 8], ['bot', 8]])
+})
+
 test('roomItems reads group_relay results prefixed with a §N§ handle', () => {
   const seenRanges = []
   const events = [
@@ -255,6 +266,10 @@ test('a group round logs notices a returning client reads back, and the feed say
   assert.equal(caught.reset, false)
   const groupNotices = caught.notices.filter(notice => notice.kind === 'group')
   assert.deepEqual(groupNotices.map(notice => [notice.botId, notice.roomId, notice.title, notice.text]), [[chief, room.id, 'Launch', 'Chief here.'], [writer.id, room.id, 'Launch', 'Writer here.']])
+  assert.match(groupNotices[0].messageId, /^line:\d+$/)
+  assert.notEqual(groupNotices[0].messageId, groupNotices[1].messageId)
+  assert.deepEqual(done.items.filter(item => item.kind === 'bot').map(item => item.messageId), groupNotices.map(notice => notice.messageId))
+  assert.equal(live.items[1].messageId, groupNotices[0].messageId)
   const latest = caught.seq
   assert.deepEqual((await call('notices', { boot, since: latest })).value.notices, [])
   // A client from before a restart starts over.
@@ -1149,6 +1164,243 @@ test('markdown-image resolves archived part workspaces, returns rev, allows grou
   assert.equal(Buffer.from(readOnlyImg.value.bytes, 'base64').equals(updatedBytes), true)
 })
 
+test('markdown-image opens images from the chat and group author’s configured extra folders (#2405)', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const { chief, writer, room } = await team(call)
+  const root = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-extras-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const [botDir, roomDir, otherDir, groupWorkDir] = ['bot', 'room', 'other', 'workspace'].map(name => join(root, name))
+  for (const dir of [botDir, roomDir, otherDir, groupWorkDir]) mkdirSync(dir)
+  const [botImage, roomImage, otherImage] = [botDir, roomDir, otherDir].map(dir => join(dir, 'plot.png'))
+  const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  for (const path of [botImage, roomImage, otherImage]) writeFileSync(path, bytes)
+  rt.state.bots[chief].extraDirs = [botDir]
+  rt.state.bots[writer.id].extraDirs = [otherDir]
+  rt.state.rooms[room.id].extraDirs = [roomDir]
+  const chatId = rt.chatOf(chief)
+  const groupId = rt.sessionOfRoom(rt.state.rooms[room.id])
+  history[groupId] = [relayCall(1, 'round'), relayResult(2, 'round', [{ botId: chief, text: `![Plot](<${botImage}>)` }])]
+
+  const read = (sessionId, path, botId) => call('markdown-image', { sessionId, path, botId })
+  const results = await Promise.all([
+    read(chatId, botImage),
+    read(groupId, roomImage),
+    read(groupId, botImage, chief),
+  ])
+  assert.deepEqual(results.map(result => result.value?.bytes ?? result.error?.message), Array(3).fill(bytes.toString('base64')))
+  assert.equal((await read(chatId, otherImage, writer.id)).error?.code, 'bot/forbidden')
+  assert.equal((await read(groupId, otherImage, chief)).error?.code, 'bot/forbidden')
+  rt.state.rooms[room.id].workDir = groupWorkDir
+  assert.equal((await read(groupId, botImage, chief)).error?.code, 'bot/forbidden')
+  assert.equal((await read(groupId, roomImage, chief)).value?.bytes, bytes.toString('base64'))
+})
+
+test('markdown-image still opens workspace images from a nonmember Main Bot in a group', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief, writer, room } = await team(call)
+  const root = mkdtempSync(join(tmpdir(), 'ds-bot-md-main-workspace-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const plot = join(root, 'plot.png')
+  writeFileSync(plot, 'main workspace')
+  rt.state.bots[chief].workDir = root
+  rt.state.rooms[room.id].members = [writer.id]
+  const sessionId = rt.sessionOfRoom(rt.state.rooms[room.id])
+  for (const path of [plot, './plot.png']) {
+    const image = await call('markdown-image', { sessionId, botId: chief, path })
+    assert.equal(image.value?.bytes, Buffer.from('main workspace').toString('base64'))
+  }
+})
+
+test('markdown-image keeps configured extra-folder roots anchored after symlink replacement (#2405)', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief } = await team(call)
+  const root = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-extra-root-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const parent = join(root, 'approved-parent')
+  const extra = join(parent, 'extra')
+  const outside = join(root, 'outside')
+  mkdirSync(extra, { recursive: true })
+  mkdirSync(join(outside, 'extra'), { recursive: true })
+  writeFileSync(join(extra, 'plot.png'), 'approved')
+  writeFileSync(join(outside, 'plot.png'), 'outside')
+  writeFileSync(join(outside, 'extra', 'plot.png'), 'outside')
+  rt.state.bots[chief].extraDirs = [extra]
+  const read = path => call('markdown-image', { sessionId: rt.chatOf(chief), path })
+  assert.equal((await read(join(extra, 'plot.png'))).ok, true)
+
+  symlinkSync(join(outside, 'plot.png'), join(extra, 'escape.png'))
+  const childLink = await read(join(extra, 'escape.png'))
+  rmSync(extra, { recursive: true })
+  symlinkSync(outside, extra, 'junction')
+  const rootLink = await read(join(extra, 'plot.png'))
+  rmSync(parent, { recursive: true })
+  symlinkSync(outside, parent, 'junction')
+  const parentLink = await read(join(extra, 'plot.png'))
+  assert.deepEqual([childLink, rootLink, parentLink].map(result => result.error?.code), Array(3).fill('bot/forbidden'))
+})
+
+test('markdown-image only grants group author extra folders for attributed replies (#2405)', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const { chief, writer, room } = await team(call)
+  const outsider = (await call('create-bot', { name: 'Outsider' })).value
+  const root = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-authors-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const [outside, member] = ['outside', 'member'].map(name => join(root, name))
+  for (const dir of [outside, member]) {
+    mkdirSync(dir)
+    for (const name of ['plot.png', 'unlinked.png']) writeFileSync(join(dir, name), name)
+  }
+  rt.state.bots[outsider.id].extraDirs = [outside]
+  rt.state.bots[writer.id].extraDirs = [member]
+  const sessionId = rt.sessionOfRoom(rt.state.rooms[room.id])
+  const read = (botId, path) => call('markdown-image', { sessionId, path, botId })
+  const plot = join(member, 'plot.png')
+  const unlinked = `![Unlinked](<${join(member, 'unlinked.png')}>)`
+  history[sessionId] = [
+    relayCall(1, 'round'),
+    relayResult(2, 'round', [{ botId: writer.id, text: `![Plot](<${plot}>)` }, { botId: chief, text: unlinked }]),
+    { ...relayCall(3, 'other'), data: { callId: 'other', name: 'shell' } },
+    relayResult(4, 'other', [{ botId: writer.id, text: unlinked }]),
+  ]
+  assert.deepEqual((await Promise.all([
+    read(outsider.id, join(outside, 'plot.png')),
+    read(writer.id, join(member, 'unlinked.png')),
+    read(writer.id, plot),
+  ])).map(result => result.error?.code ?? result.ok), ['bot/forbidden', 'bot/forbidden', true])
+
+  rt.state.rooms[room.id].members = [chief]
+  const archivedSession = 'archived-image-room'
+  rt.state.rooms[room.id].parts = [{ sessionId: archivedSession, endedAt: 2 }]
+  rt.pastOwners.set(archivedSession, { roomId: room.id })
+  history[archivedSession] = history[sessionId]
+  delete history[sessionId]
+  assert.equal((await call('markdown-image', { sessionId: archivedSession, path: plot, botId: writer.id })).ok, true)
+  assert.equal((await read(writer.id, plot)).error?.code, 'bot/forbidden')
+})
+
+test('markdown-image verifies group replies returned by the PTC relay wrapper', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const { writer, room } = await team(call)
+  const root = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-ptc-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  rt.state.bots[writer.id].extraDirs = [root]
+  const sessionId = rt.sessionOfRoom(rt.state.rooms[room.id])
+  const [legacy, current, spoofed] = ['legacy.png', 'current.png', 'spoofed.png'].map(name => join(root, name))
+  for (const path of [legacy, current, spoofed]) writeFileSync(path, path)
+  const ptc = (seq, callId, code) => ({
+    seq, type: 'tool/call', data: { callId, name: 'run_code', arguments: JSON.stringify({ code }) },
+  })
+  const reply = path => ({ botId: writer.id, text: `![Plot](<${path}>)` })
+  rt.ledger.append(`group-${room.id}`, { event: 'anchor', id: 'anchor', from: 1, time: 1 })
+  rt.logRoom(rt.roomOf(room.id), { who: 'Writer', ...reply(current) })
+  history[sessionId] = [
+    ptc(1, 'legacy', 'return await tools.group_relay({})'),
+    relayResult(2, 'legacy', [reply(legacy)]),
+    ptc(3, 'current', 'return await tools.group_relay({ roundId: "1-abcdef" })'),
+    relayResult(4, 'current', JSON.stringify({ from: 1, anchor: 'anchor' })),
+    ptc(5, 'spoofed', 'return []; // group_relay'),
+    relayResult(6, 'spoofed', [reply(spoofed)]),
+  ]
+  const read = path => call('markdown-image', { sessionId, path, botId: writer.id })
+  assert.equal((await read(legacy)).ok, true)
+  assert.equal((await read(current)).ok, true)
+  assert.equal((await read(spoofed)).error?.code, 'bot/forbidden')
+})
+
+test('markdown-image requires a saved reply to use a group member Session’s Bot extra folders (#2405)', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const { writer, room } = await team(call)
+  const root = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-member-session-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const botExtra = join(root, 'bot')
+  const roomExtra = join(root, 'room')
+  mkdirSync(botExtra)
+  mkdirSync(roomExtra)
+  const replyImage = join(botExtra, 'linked.png')
+  const unlinkedImage = join(botExtra, 'unlinked.png')
+  const sharedImage = join(roomExtra, 'shared.png')
+  for (const path of [replyImage, unlinkedImage, sharedImage]) writeFileSync(path, 'image')
+  rt.state.bots[writer.id].extraDirs = [botExtra]
+  const entry = rt.state.rooms[room.id]
+  entry.extraDirs = [roomExtra]
+  const current = 'member-image-current'
+  const archived = 'member-image-archived'
+  entry.sessions = { [writer.id]: current }
+  entry.segments = { [writer.id]: [{ sessionId: archived, endedAt: 2 }] }
+  rt.groupOwners.set(current, { botId: writer.id, roomId: room.id })
+  rt.pastOwners.set(archived, { botId: writer.id, roomId: room.id })
+  const text = path => [{ type: 'text', text: `![Plot](<${path}>)` }]
+  for (const sessionId of [current, archived]) {
+    history[sessionId] = [
+      { seq: 1, type: 'assistant/message', data: { message: { content: text(replyImage) } } },
+      { seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: text(unlinkedImage) } },
+    ]
+  }
+  assert.ok((await call('state', {})).value.rooms.find(item => item.id === room.id).parts.includes(archived))
+  const read = (sessionId, path) => call('markdown-image', { sessionId, path, botId: writer.id, trustedAuthorId: writer.id })
+  assert.deepEqual((await Promise.all([current, archived].map(sessionId => read(sessionId, unlinkedImage))))
+    .map(result => result.error?.code), ['bot/forbidden', 'bot/forbidden'])
+  for (const sessionId of [current, archived]) {
+    assert.equal((await read(sessionId, replyImage)).ok, true)
+    assert.equal((await read(sessionId, sharedImage)).ok, true)
+  }
+  assert.equal((await read(rt.chatOf(writer.id), unlinkedImage)).ok, true)
+  const trusted = await rt.mobileEndpoint('markdown-image', { sessionId: current, path: unlinkedImage }, { trustedAuthorId: writer.id })
+  assert.equal(trusted.bytes, Buffer.from('image').toString('base64'))
+})
+
+test('markdown-image expands home links but limits default artifacts to the Antigravity author (#2405)', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief, writer, room } = await team(call)
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-md-home-'))
+  const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+  const previousHome = process.env[homeKey]
+  process.env[homeKey] = home
+  t.after(() => {
+    if (previousHome === undefined) delete process.env[homeKey]
+    else process.env[homeKey] = previousHome
+    rmSync(home, { recursive: true, force: true })
+  })
+  const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  const cli = '.gemini/antigravity-cli/brain/turn/plot.png'
+  const desktop = '.gemini/antigravity/brain/turn/plot.png'
+  for (const path of [cli, desktop]) {
+    mkdirSync(join(home, path, '..'), { recursive: true })
+    writeFileSync(join(home, path), bytes)
+  }
+  writeFileSync(join(home, 'unrelated.png'), bytes)
+  symlinkSync(join(home, 'unrelated.png'), join(home, cli, '..', 'escape.png'))
+  rt.state.bots[chief].model = 'local-antigravity/default'
+  const chatId = rt.chatOf(chief)
+  const groupId = rt.sessionOfRoom(rt.state.rooms[room.id])
+  const read = (sessionId, path, botId) => rt.mobileEndpoint('markdown-image', { sessionId, path, botId }, { allowAgentArtifacts: true })
+  const results = await Promise.all([
+    read(chatId, `~/${cli}`),
+    read(chatId, `~\\${desktop}`),
+    read(groupId, join(home, cli), chief),
+  ])
+  assert.deepEqual(results.map(result => result.bytes), Array(3).fill(bytes.toString('base64')))
+  await assert.rejects(read(groupId, join(home, cli), writer.id), { code: 'bot/forbidden' })
+  await assert.rejects(read(rt.chatOf(writer.id), join(home, cli), chief), { code: 'bot/forbidden' })
+  await assert.rejects(read(chatId, '~/unrelated.png'), { code: 'bot/forbidden' })
+  await assert.rejects(read(chatId, '~/.gemini/antigravity-cli/brain/turn/escape.png'), { code: 'bot/forbidden' })
+
+  const extra = join(home, 'extra')
+  mkdirSync(extra)
+  writeFileSync(join(extra, 'plot.png'), bytes)
+  rt.state.bots[writer.id].extraDirs = [await rt.real(extra)]
+  for (const path of ['~/extra/plot.png', '~\\extra/plot.png']) {
+    assert.equal((await call('markdown-image', { sessionId: rt.chatOf(writer.id), path })).value?.bytes, bytes.toString('base64'))
+  }
+})
+
 test('files larger than the secure message limit download through bounded chunks without a total-size cap', async t => {
   const { call, history, stop } = start()
   t.after(stop)
@@ -1538,4 +1790,262 @@ test('file-download rejects presented files in private Bot folders, protected da
   assert.equal(orphanDl.ok, false)
   assert.equal(orphanDl.error.code, 'bot/not-found')
   assert.match(orphanDl.error.message, /no longer available/)
+})
+
+test('room-chat serves incremental deltas via `after` without re-reading the whole page and falls back on part rollover', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { chief, room } = await team(call)
+  history[room.id] = [
+    { seq: 1, time: 100, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] } },
+    { seq: 2, time: 110, type: 'tool/call', data: { callId: 'call-1', name: 'group_relay' } },
+  ]
+  ctx.sessions.get = () => ({ seq: 3 })
+  rt.roomProgress.set('call-1', {
+    roomId: room.id,
+    replies: [{ botId: chief, name: 'Chief', text: 'first live reply', time: 115 }],
+  })
+
+  let pageCalls = 0
+  const origPage = ctx.sessionController.page
+  ctx.sessionController.page = async (...args) => {
+    pageCalls += 1
+    return origPage(...args)
+  }
+
+  // Initial load returns items + tip (without dead `tailCallId`) and stamps `sessionId` on every item.
+  const first = (await call('room-chat', { roomId: room.id })).value
+  assert.equal(first.items.length, 2)
+  assert.ok(first.tip, 'initial room-chat returns tip metadata')
+  assert.equal('tailCallId' in first.tip, false, 'tip omits unreachable tailCallId field')
+  assert.ok(first.items.every(i => i.sessionId === room.id), 'every room-chat item carries its part sessionId')
+  assert.equal(pageCalls, 1)
+
+  // Quiescent poll (same session.seq, same room.seq, unchanged openCounts) skips sessionController.page completely.
+  const quiescent = (await call('room-chat', { roomId: room.id, after: first.tip })).value
+  assert.equal(quiescent.incremental, true)
+  assert.deepEqual(quiescent.items, [])
+  assert.equal(pageCalls, 1, 'quiescent poll skips sessionController.page completely')
+
+  // Live round appends a second reply and bumps room.seq -> fail-closed fallback to full page.
+  rt.roomProgress.get('call-1').replies.push({ botId: chief, name: 'Chief', text: 'second live reply', time: 120 })
+  rt.state.rooms[room.id].seq = (rt.state.rooms[room.id].seq ?? 0) + 1
+  const liveAfterAppend = (await call('room-chat', { roomId: room.id, after: quiescent.tip })).value
+  assert.equal(liveAfterAppend.incremental, undefined, 'live round append falls back to full page instead of relying on unreachable tailCallId')
+  assert.ok(liveAfterAppend.items.some(i => i.id === 'call-1:1' && i.text === 'second live reply'))
+
+  // While call-1 is still active, a new session event falls back to full page so live splice order stays exact.
+  history[room.id].push({
+    seq: 3, time: 130, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'interleaved' }] },
+  })
+  ctx.sessions.get = () => ({ seq: 4 })
+  const interleaved = (await call('room-chat', { roomId: room.id, after: liveAfterAppend.tip })).value
+  assert.equal(interleaved.incremental, undefined, 'new session event while an earlier live round is open falls back to full page')
+
+  // Once the live round finishes (no open rounds), a new committed user message takes the delta-page incremental path.
+  rt.roomProgress.delete('call-1')
+  const settled = (await call('room-chat', { roomId: room.id, after: interleaved.tip })).value
+  assert.equal(settled.incremental, undefined, 'vanished/finished live round falls back to full page')
+
+  // Invariant check: any visible row written through `say()` bumps `room.seq` even if `agent.session.seq`
+  // is unchanged (e.g. zero-wake post / notice / rt.logRoom). `room-chat` MUST fail closed to a full page
+  // rather than returning `{ incremental: true, items: [] }`.
+  rt.state.rooms[room.id].seq = (rt.state.rooms[room.id].seq ?? 0) + 1
+  const afterRoomSeqBump = (await call('room-chat', { roomId: room.id, after: settled.tip })).value
+  assert.equal(afterRoomSeqBump.incremental, undefined, 'room.seq bump from say() invalidates zero-I/O incremental path')
+  assert.equal(afterRoomSeqBump.tip.roomSeq, rt.state.rooms[room.id].seq)
+
+  history[room.id].push({
+    seq: 4, time: 140, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'follow-up' }] },
+  })
+  ctx.sessions.get = () => ({ seq: 5 })
+  const seqDelta = (await call('room-chat', { roomId: room.id, after: afterRoomSeqBump.tip })).value
+  assert.equal(seqDelta.incremental, true)
+  assert.deepEqual(seqDelta.items.map(i => [i.sessionId, i.id, i.text]), [[room.id, '4', 'follow-up']])
+
+  // Part rollover -> `after.part` no longer matches current part -> falls back to full page (`incremental` absent).
+  const nextPart = 'room-part-2'
+  rt.state.rooms[room.id].ownParts = [room.id]
+  rt.state.rooms[room.id].sessionId = nextPart
+  history[nextPart] = [
+    { seq: 1, time: 200, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'fresh part' }] } },
+    { seq: 2, time: 205, type: 'tool/result', data: { callId: 'c-ev', name: 'group_relay', result: { replies: [{ kind: 'done', botId: chief, name: 'Chief', text: '', time: 205 }] } } },
+  ]
+  ctx.sessions.get = () => ({ seq: 3 })
+  const rollover = (await call('room-chat', { roomId: room.id, after: seqDelta.tip })).value
+  assert.equal(rollover.incremental, undefined)
+  assert.equal(rollover.sessionId, undefined, 'full room-chat keeps part sessionId inside tip so clients merge across part rollovers')
+  assert.equal(rollover.tip?.sessionId, nextPart)
+  assert.ok(rollover.items.every(i => i.sessionId === nextPart), 'rollover stamps part sessionId on all items including event rows')
+  assert.deepEqual(rollover.items.filter(i => i.kind === 'user').map(i => i.text), ['fresh part'])
+})
+
+test('room-chat differential: incremental deltas match full pages across concurrent rounds, cancellations, unresolved agent, restart, rollover, and truncation', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { chief, other, room } = await team(call)
+
+  // Client-side incremental merge helper matching app/ui/src/chat-transcript.js composite-key semantics.
+  const itemKey = (item) => (item?.id !== undefined && item?.id !== null ? `${item.sessionId ?? ''}:${item.id}` : null)
+  const applyDelta = (current, delta) => {
+    const out = current.slice()
+    const byId = new Map()
+    for (let i = 0; i < out.length; i += 1) {
+      const k = itemKey(out[i])
+      if (k !== null) byId.set(k, i)
+    }
+    for (const item of delta) {
+      const k = itemKey(item)
+      const idx = k !== null ? byId.get(k) : undefined
+      if (idx !== undefined) out[idx] = item
+      else {
+        if (k !== null) byId.set(k, out.length)
+        out.push(item)
+      }
+    }
+    return out
+  }
+
+  // Reference full-refresh merge matching `mergeLatestPage` in app/ui/src/chat-transcript.js.
+  const sameItem = (a, b) => (a.id !== undefined && b.id !== undefined
+    ? a.id === b.id && (a.sessionId ?? null) === (b.sessionId ?? null) && a.kind === b.kind && (a.time ?? null) === (b.time ?? null)
+    : a.kind === b.kind && (a.sessionId ?? null) === (b.sessionId ?? null) && a.time === b.time && a.text === b.text)
+  const applyFull = (current, nextItems, nextCursor) => {
+    if (current.length === 0) return nextItems
+    if (nextItems.length === 0) return []
+    let cut = -1
+    for (const next of nextItems) {
+      for (let i = current.length - 1; i >= 0; i -= 1) {
+        if (sameItem(current[i], next)) { cut = i; break }
+      }
+      if (cut !== -1) break
+    }
+    if (cut > 0) return [...current.slice(0, cut), ...nextItems]
+    if (cut === 0) return nextItems
+    if (nextCursor && nextCursor.beforeSeq === undefined && Number.isInteger(nextCursor.part)) {
+      return [...current, ...nextItems]
+    }
+    return nextItems
+  }
+
+  let curPart = room.id
+  let seq = 0
+  let callCounter = 0
+  let agentResolved = true
+  history[curPart] = []
+  ctx.sessions.get = (sid) => (agentResolved ? { seq: (history[sid]?.at(-1)?.seq ?? 0) + 1 } : undefined)
+  const origResolve = ctx.sessionController.resolveAgent
+  ctx.sessionController.resolveAgent = async (sid) => {
+    if (!agentResolved) return { agent: undefined }
+    return origResolve(sid)
+  }
+
+  let incClientItems = []
+  let fullClientItems = []
+  let clientTip = null
+
+  const verifyStep = async (label, { forceRestartBoot = false } = {}) => {
+    const afterArg = clientTip
+      ? (forceRestartBoot ? { ...clientTip, boot: 'stale-boot-before-restart' } : clientTip)
+      : undefined
+    const incResp = (await call('room-chat', { roomId: room.id, ...(afterArg ? { after: afterArg } : {}) })).value
+    const fullResp = (await call('room-chat', { roomId: room.id })).value
+    incClientItems = incResp.incremental === true
+      ? applyDelta(incClientItems, incResp.items)
+      : applyFull(incClientItems, incResp.items, incResp.cursor)
+    fullClientItems = applyFull(fullClientItems, fullResp.items, fullResp.cursor)
+    clientTip = incResp.tip ?? null
+    assert.deepEqual(incClientItems, fullClientItems, `differential client mismatch at step: ${label}`)
+    assert.deepEqual(
+      incClientItems.slice(-fullResp.items.length),
+      fullResp.items,
+      `differential tail-window mismatch at step: ${label}`,
+    )
+    return { incResp, fullResp }
+  }
+
+  // Deterministic PRNG driving randomized group-chat event sequences + targeted adversarial steps.
+  let seed = 0x2483c0de
+  const rand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return seed / 0x100000000
+  }
+
+  // 1. Targeted Blocking 1B: unresolved agent (`currentSeq === -1`) must NOT return stuck empty delta.
+  agentResolved = false
+  history[curPart].push({ seq: ++seq, time: 10, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'disk-1' }] } })
+  await verifyStep('unresolved-initial')
+  history[curPart].push({ seq: ++seq, time: 11, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'disk-2' }] } })
+  const unresolvedStep = await verifyStep('unresolved-second')
+  assert.notEqual(unresolvedStep.incResp.incremental, true, 'unresolved agent must fall back to full page')
+  agentResolved = true
+  await verifyStep('resolved-again')
+
+  // 2. Targeted Blocking 1A: live round opened before `after.seq`, then BOTH a new user message AND
+  //    a new live reply arrive -> must preserve full-page splice order `[user, call-1:0, call-1:1, user2]`.
+  const c1 = `call-${++callCounter}`
+  history[curPart].push({ seq: ++seq, time: 20, type: 'tool/call', data: { callId: c1, name: 'group_relay' } })
+  rt.roomProgress.set(c1, { roomId: room.id, replies: [{ botId: chief, name: 'Chief', text: 'r1-0', time: 21 }] })
+  await verifyStep('open-c1')
+  history[curPart].push({ seq: ++seq, time: 22, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'interleaved-user' }] } })
+  rt.roomProgress.get(c1).replies.push({ botId: other, name: 'Other', text: 'r1-1', time: 23 })
+  await verifyStep('interleaved-user-plus-live-reply')
+
+  // 3. Targeted Blocking 1A (zero-seq case): `seq` unchanged while `c1` (non-tail slot!) emits another live reply.
+  rt.roomProgress.get(c1).replies.push({ botId: chief, name: 'Chief', text: 'r1-2', time: 24 })
+  await verifyStep('non-tail-live-reply-same-seq')
+
+  // 4. Targeted Blocking 1C: round cancelled/vanished, reply count shrinks, roomSeq rewinds, and host restart boot changes.
+  rt.roomProgress.delete(c1)
+  await verifyStep('cancelled-round-vanished')
+
+  const c2 = `call-${++callCounter}`
+  history[curPart].push({ seq: ++seq, time: 30, type: 'tool/call', data: { callId: c2, name: 'group_relay' } })
+  rt.roomProgress.set(c2, { roomId: room.id, replies: [{ botId: chief, name: 'Chief', text: 'a', time: 31 }, { botId: other, name: 'Other', text: 'b', time: 32 }] })
+  await verifyStep('open-c2-two-replies')
+  rt.roomProgress.get(c2).replies.pop()
+  await verifyStep('shrunk-open-count')
+  rt.state.rooms[room.id].seq = Math.max(0, (rt.state.rooms[room.id].seq ?? 1) - 1)
+  await verifyStep('roomSeq-rewind')
+  await verifyStep('host-restart-boot-mismatch', { forceRestartBoot: true })
+  rt.roomProgress.delete(c2)
+  await verifyStep('clear-c2')
+
+  // 5. Randomized fuzz sequence (40 steps): user msgs, concurrent live rounds, live replies,
+  //    cancellations, roomSeq increments, part rollover, and large >60 event burst (truncation).
+  for (let step = 0; step < 40; step += 1) {
+    const roll = rand()
+    const activeCalls = [...rt.roomProgress.keys()]
+    if (roll < 0.25) {
+      history[curPart].push({ seq: ++seq, time: 100 + step, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `u-${step}` }] } })
+    } else if (roll < 0.45) {
+      const cid = `call-${++callCounter}`
+      history[curPart].push({ seq: ++seq, time: 100 + step, type: 'tool/call', data: { callId: cid, name: 'group_relay' } })
+      rt.roomProgress.set(cid, { roomId: room.id, replies: [{ botId: chief, name: 'Chief', text: `live-${cid}-0`, time: 100 + step }] })
+    } else if (roll < 0.70 && activeCalls.length > 0) {
+      const cid = activeCalls[Math.floor(rand() * activeCalls.length)]
+      const round = rt.roomProgress.get(cid)
+      round.replies.push({ botId: step % 2 === 0 ? chief : other, name: step % 2 === 0 ? 'Chief' : 'Other', text: `live-${cid}-${round.replies.length}`, time: 100 + step })
+      rt.state.rooms[room.id].seq = (rt.state.rooms[room.id].seq ?? 0) + 1
+    } else if (roll < 0.85 && activeCalls.length > 0) {
+      const cid = activeCalls[Math.floor(rand() * activeCalls.length)]
+      rt.roomProgress.delete(cid)
+    } else if (roll < 0.92) {
+      // Part rollover
+      rt.roomProgress.clear()
+      const nextPart = `room-fuzz-part-${step}`
+      rt.state.rooms[room.id].ownParts = [...(rt.state.rooms[room.id].ownParts ?? []), curPart]
+      rt.state.rooms[room.id].sessionId = nextPart
+      curPart = nextPart
+      seq = 0
+      history[curPart] = [{ seq: ++seq, time: 500 + step, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `rollover-${step}` }] } }]
+    } else {
+      // Truncation burst (> ROOM_PAGE = 60 events)
+      rt.roomProgress.clear()
+      for (let k = 0; k < 65; k += 1) {
+        history[curPart].push({ seq: ++seq, time: 900 + step * 100 + k, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `burst-${step}-${k}` }] } })
+      }
+    }
+    await verifyStep(`fuzz-${step}`)
+  }
 })
