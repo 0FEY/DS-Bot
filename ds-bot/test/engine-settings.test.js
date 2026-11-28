@@ -870,7 +870,15 @@ test('engine-credentials-* endpoints enforce web-search allowlist, profile writa
   const { rt: roProfileRt } = makeHarness({
     services: {
       credentials,
-      settings: { writable: false, describe: () => [{ ns: 'web-search-deepseek', value: {}, base: {} }] },
+      settings: {
+        writable: false,
+        describe: () => [{
+          ns: 'web-search-deepseek',
+          value: {},
+          base: {},
+          schema: { type: 'object', dict: { apiKeyEnv: { type: 'string', meta: { role: 'credential-ref', default: 'DEEPSEEK_API_KEY' } } } },
+        }],
+      },
     },
   })
   const roProfileDesc = await roProfileRt.engineEndpoint('credentials-describe', { refs: ['DEEPSEEK_API_KEY'] })
@@ -991,4 +999,152 @@ test('engine-plugins-inventory reads pluginInventory service or falls back to pl
   assert.equal(recSnap.available, true)
   assert.equal(recSnap.entries[0].entryId, 'rec1')
   assert.equal(recSnap.agentPresets[0].id, 'standard')
+})
+
+test('engine-credentials-* blocks second-order settings-mutate bypass onto model/catalog refs while allowing static defaults and non-conflicting custom refs', async () => {
+  const store = new Map([
+    ['DEEPSEEK_API_KEY', 'sk-model-ds'],
+    ['OPENAI_API_KEY', 'sk-model-oa'],
+    ['ANTHROPIC_API_KEY', 'sk-model-an'],
+    ['CUSTOM_LLM_KEY', 'sk-model-custom'],
+  ])
+  const envSources = new Set(['ENV_ONLY_WEB_KEY'])
+  const credentials = {
+    async describe(ref) {
+      if (envSources.has(ref)) return { configured: true, writable: true, source: 'env' }
+      const val = store.get(ref)
+      return { configured: Boolean(val), writable: true, ...(val ? { source: 'file' } : {}) }
+    },
+    async set(ref, value) { store.set(ref, value) },
+    async unset(ref) { store.delete(ref) },
+    async listRecords() {
+      return [{ key: 'llm-pi-ai/custom-gw', kind: 'api-key', ref: 'RECORD_MODEL_KEY' }]
+    },
+  }
+  const descriptors = [
+    {
+      ns: 'web-search-deepseek',
+      revision: 1,
+      value: { apiKeyEnv: 'WEB_SEARCH_DEFAULT_KEY' },
+      base: { apiKeyEnv: 'WEB_SEARCH_DEFAULT_KEY' },
+      schema: { type: 'object', dict: { apiKeyEnv: { type: 'string', meta: { role: 'credential-ref', default: 'WEB_SEARCH_DEFAULT_KEY' } } } },
+    },
+    {
+      ns: 'web-deepseek-api',
+      revision: 1,
+      value: {},
+      base: {},
+      schema: {
+        type: 'object',
+        dict: {
+          searchApiKeyEnv: { type: 'string', meta: { role: 'credential-ref' } },
+          fetchApiKeyEnv: { type: 'string', meta: { role: 'credential-ref' } },
+        },
+      },
+    },
+    {
+      ns: 'llm-deepseek-api-key',
+      revision: 1,
+      value: { apiKeyEnv: 'DEEPSEEK_API_KEY' },
+      base: { apiKeyEnv: 'DEEPSEEK_API_KEY' },
+      schema: { type: 'object', dict: { apiKeyEnv: { type: 'string', meta: { role: 'credential-ref', default: 'DEEPSEEK_API_KEY' } } } },
+    },
+    {
+      ns: 'llm-pi-ai',
+      revision: 1,
+      value: { providers: { 'my-gw': { apiKeyEnv: 'CUSTOM_LLM_KEY' } } },
+      base: { providers: {} },
+      schema: { type: 'object', dict: { providers: { type: 'dict' } } },
+    },
+  ]
+  const settings = {
+    writable: true,
+    describe: () => descriptors.map(d => structuredClone(d)),
+    mutate(ns, ops) {
+      const target = descriptors.find(d => d.ns === ns)
+      assert.ok(target, `missing ns ${ns}`)
+      for (const op of ops) {
+        if (op.op === 'set') target.value[op.path[0]] = op.value
+        else if (op.op === 'unset') delete target.value[op.path[0]]
+      }
+      target.revision += 1
+      return structuredClone(target)
+    },
+  }
+  const llm = {
+    listConfigurableProviders: () => [
+      { provider: 'openai', displayName: 'OpenAI', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'openai'], nativeAuth: { env: ['OPENAI_API_KEY'], oauth: false } },
+      { provider: 'anthropic', displayName: 'Anthropic', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'anthropic'], nativeAuth: { env: ['ANTHROPIC_API_KEY'], oauth: false } },
+      { provider: 'groq', displayName: 'Groq', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'groq'] },
+    ],
+  }
+  const { rt } = makeHarness({ services: { credentials, settings, llm } })
+
+  // 1. Second-order bypass attempts: mutate web-deepseek-api.searchApiKeyEnv to model/catalog refs -> describe/set/unset MUST be refused!
+  for (const targetRef of ['DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GROQ_API_KEY', 'CUSTOM_LLM_KEY', 'RECORD_MODEL_KEY']) {
+    await rt.engineEndpoint('settings-mutate', {
+      ns: 'web-deepseek-api',
+      ops: [{ op: 'set', path: ['searchApiKeyEnv'], value: targetRef }],
+    })
+    await assert.rejects(
+      () => rt.engineEndpoint('credentials-describe', { refs: [targetRef] }),
+      err => err?.code === 'bot/refused' && /Models/i.test(err.message),
+      `describe must refuse second-order mutated model ref ${targetRef}`,
+    )
+    await assert.rejects(
+      () => rt.engineEndpoint('credentials-set', { ref: targetRef, value: 'sk-hijacked' }),
+      err => err?.code === 'bot/refused' && /Models/i.test(err.message),
+      `set must refuse second-order mutated model ref ${targetRef}`,
+    )
+    await assert.rejects(
+      () => rt.engineEndpoint('credentials-unset', { ref: targetRef }),
+      err => err?.code === 'bot/refused' && /Models/i.test(err.message),
+      `unset must refuse second-order mutated model ref ${targetRef}`,
+    )
+  }
+  assert.equal(store.get('DEEPSEEK_API_KEY'), 'sk-model-ds')
+  assert.equal(store.get('OPENAI_API_KEY'), 'sk-model-oa')
+  assert.equal(store.get('ANTHROPIC_API_KEY'), 'sk-model-an')
+  assert.equal(store.get('CUSTOM_LLM_KEY'), 'sk-model-custom')
+
+  // 2. Static schema default that collides with llm-deepseek-api-key (real DSH web-search-deepseek default = DEEPSEEK_API_KEY):
+  //    describe shows read-only managedBy: 'models' status, while set/unset are strictly refused!
+  descriptors[0].base.apiKeyEnv = 'DEEPSEEK_API_KEY'
+  descriptors[0].value.apiKeyEnv = 'DEEPSEEK_API_KEY'
+  descriptors[0].schema.dict.apiKeyEnv.meta.default = 'DEEPSEEK_API_KEY'
+  const sharedDesc = await rt.engineEndpoint('credentials-describe', { refs: ['DEEPSEEK_API_KEY'] })
+  assert.deepEqual(sharedDesc.views.DEEPSEEK_API_KEY, { configured: true, writable: false, source: 'file', managedBy: 'models' })
+  await assert.rejects(() => rt.engineEndpoint('credentials-set', { ref: 'DEEPSEEK_API_KEY', value: 'sk-overwrite' }), err => err?.code === 'bot/refused' && /Models/i.test(err.message))
+  await assert.rejects(() => rt.engineEndpoint('credentials-unset', { ref: 'DEEPSEEK_API_KEY' }), err => err?.code === 'bot/refused' && /Models/i.test(err.message))
+  assert.equal(store.get('DEEPSEEK_API_KEY'), 'sk-model-ds')
+
+  // 3. Static schema default NOT referenced by any model provider IS writable.
+  descriptors[0].base.apiKeyEnv = 'WEB_SEARCH_DEFAULT_KEY'
+  descriptors[0].value.apiKeyEnv = 'WEB_SEARCH_DEFAULT_KEY'
+  descriptors[0].schema.dict.apiKeyEnv.meta.default = 'WEB_SEARCH_DEFAULT_KEY'
+  const defSet = await rt.engineEndpoint('credentials-set', { ref: 'WEB_SEARCH_DEFAULT_KEY', value: 'sk-web-default' })
+  assert.equal(defSet.configured, true)
+  assert.equal(store.get('WEB_SEARCH_DEFAULT_KEY'), 'sk-web-default')
+  await rt.engineEndpoint('credentials-unset', { ref: 'WEB_SEARCH_DEFAULT_KEY' })
+  assert.equal(store.has('WEB_SEARCH_DEFAULT_KEY'), false)
+
+  // 4. Non-conflicting custom ref configured in web-deepseek-api.searchApiKeyEnv IS allowed for describe/set/unset.
+  await rt.engineEndpoint('settings-mutate', {
+    ns: 'web-deepseek-api',
+    ops: [{ op: 'set', path: ['searchApiKeyEnv'], value: 'MY_CUSTOM_SEARCH_KEY' }],
+  })
+  const customDesc = await rt.engineEndpoint('credentials-describe', { refs: ['MY_CUSTOM_SEARCH_KEY'] })
+  assert.equal(customDesc.views.MY_CUSTOM_SEARCH_KEY.configured, false)
+  const customSet = await rt.engineEndpoint('credentials-set', { ref: 'MY_CUSTOM_SEARCH_KEY', value: 'sk-web-custom' })
+  assert.equal(customSet.configured, true)
+  assert.equal(store.get('MY_CUSTOM_SEARCH_KEY'), 'sk-web-custom')
+  await rt.engineEndpoint('credentials-unset', { ref: 'MY_CUSTOM_SEARCH_KEY' })
+  assert.equal(store.has('MY_CUSTOM_SEARCH_KEY'), false)
+
+  // 5. Env-sourced credential where local provider still reports writable: true -> unset MUST be refused uniformly on host.
+  await rt.engineEndpoint('settings-mutate', {
+    ns: 'web-deepseek-api',
+    ops: [{ op: 'set', path: ['searchApiKeyEnv'], value: 'ENV_ONLY_WEB_KEY' }],
+  })
+  await assert.rejects(() => rt.engineEndpoint('credentials-unset', { ref: 'ENV_ONLY_WEB_KEY' }), { code: 'bot/refused' })
 })

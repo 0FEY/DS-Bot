@@ -1189,7 +1189,7 @@ function dropKeysFromMap(map, keys) {
 }
 
 function CredentialRefRow({ refName, readOnly = false, fallbackField = null, fallbackDisabled = false, onFallbackMutate }) {
-  const [state, setState] = useState({ status: 'loading', available: false, configured: false, writable: true, source: '' })
+  const [state, setState] = useState({ status: 'loading', available: false, configured: false, writable: true, source: '', managedBy: '' })
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
@@ -1206,20 +1206,26 @@ function CredentialRefRow({ refName, readOnly = false, fallbackField = null, fal
       const res = await call('engine-credentials-describe', { refs: [refName] })
       if (!mounted.current) return
       if (res?.available !== true) {
-        setState({ status: 'unavailable', available: false, configured: false, writable: true, source: '' })
+        setState({ status: 'unavailable', available: false, configured: false, writable: true, source: '', managedBy: '' })
         return
       }
       const view = res?.views?.[refName]
+      const managedBy = typeof view?.managedBy === 'string' ? view.managedBy : ''
       setState({
         status: 'ready',
         available: true,
         configured: Boolean(view?.configured),
-        writable: view?.writable !== false,
+        writable: view?.writable !== false && managedBy !== 'models',
         source: typeof view?.source === 'string' ? view.source : '',
+        managedBy,
       })
-    } catch {
-      if (mounted.current) {
-        setState({ status: 'unavailable', available: false, configured: false, writable: true, source: '' })
+    } catch (failure) {
+      if (!mounted.current) return
+      const msg = String(failure?.message ?? failure ?? '')
+      if (/managed by model settings|Settings → Models/i.test(msg)) {
+        setState({ status: 'ready', available: true, configured: false, writable: false, source: '', managedBy: 'models' })
+      } else {
+        setState({ status: 'unavailable', available: false, configured: false, writable: true, source: '', managedBy: '' })
       }
     }
   }, [refName])
@@ -1233,7 +1239,8 @@ function CredentialRefRow({ refName, readOnly = false, fallbackField = null, fal
         h(SchemaSecretField, { field: fallbackField, disabled: fallbackDisabled, onSave: onFallbackMutate })))
   }
 
-  const locked = readOnly || busy || !state.writable
+  const modelManaged = state.managedBy === 'models'
+  const locked = readOnly || busy || !state.writable || modelManaged
   const saveKey = async () => {
     const clean = draft.trim()
     if (!clean || locked) return
@@ -1276,16 +1283,18 @@ function CredentialRefRow({ refName, readOnly = false, fallbackField = null, fal
     }
   }
 
-  const envManaged = !state.writable || state.source === 'env'
-  const statusTag = envManaged
-    ? t('Managed by environment')
-    : state.configured ? t('Configured') : t('Not set')
+  const envManaged = !modelManaged && (!state.writable || state.source === 'env')
+  const statusTag = modelManaged
+    ? t('Managed in Models')
+    : envManaged
+      ? t('Managed by environment')
+      : state.configured ? t('Configured') : t('Not set')
 
-  return h('div', { className: 'dsb-engine-field-wrap', 'data-credential-ref': refName },
+  return h('div', { className: 'dsb-engine-field-wrap', 'data-credential-ref': refName, 'data-managed-by': modelManaged ? 'models' : undefined },
     h(EngineRow, { label: t('API key'), hint: refName },
       h('div', { className: 'dsb-engine-inline' },
         h('span', { className: 'dsb-ui-plug-status', 'data-status': state.configured ? 'active' : 'idle' }, statusTag),
-        h('input', {
+        !modelManaged ? h('input', {
           className: 'bt-input dsb-engine-secret',
           type: 'password',
           autoComplete: 'off',
@@ -1295,14 +1304,14 @@ function CredentialRefRow({ refName, readOnly = false, fallbackField = null, fal
           value: draft,
           onChange: event => { setDraft(event.target.value); setErr('') },
           onKeyDown: event => { if (event.key === 'Enter') { event.preventDefault(); void saveKey() } },
-        }),
-        h('button', {
+        }) : null,
+        !modelManaged ? h('button', {
           type: 'button',
           className: 'bt-soft bt-soft-sm',
           disabled: locked || draft.trim() === '',
           onClick: () => { void saveKey() },
-        }, t('Save')),
-        state.configured && state.writable && state.source !== 'env'
+        }, t('Save')) : null,
+        !modelManaged && state.configured && state.writable && state.source !== 'env'
           ? h('button', {
             type: 'button',
             className: 'bt-soft bt-soft-sm',

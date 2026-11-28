@@ -1986,6 +1986,32 @@ test('WebSearchDetailForm gates provider-specific fields strictly, handles env-m
   assert.match(textOf(roTree), /Engine settings are read-only in this profile/)
   profileWritable = true
 
+  // 4b. Model-managed credential ref (managedBy: 'models') renders Managed in Models and hides input/Save/Clear.
+  credView = { configured: true, writable: false, source: 'file', managedBy: 'models' }
+  const modelCredHarness = createHarness(mod.PluginsSettingsPage, { readOnly: false, subTarget: 'web-search' })
+  modelCredHarness.render()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  let modelCredTree = modelCredHarness.render({ readOnly: false, subTarget: 'web-search' })
+  const pickMenuOn = (hObj, tObj, ariaLabel, optionLabel) => {
+    const trig = findAll(tObj, n => n.type === 'button' && n.props?.['aria-label'] === ariaLabel)[0]
+    if (trig?.props?.ref) trig.props.ref.current = { getBoundingClientRect: () => ({ left: 400, right: 620, top: 180, bottom: 212, width: 220, height: 32 }), focus() {} }
+    trig.props.onClick({ detail: 1 })
+    hObj.render({ readOnly: false, subTarget: 'web-search' })
+    const openT = hObj.render({ readOnly: false, subTarget: 'web-search' })
+    const opt = findAll(openT, n => n.props?.role === 'option' && textOf(n) === optionLabel)[0]
+    opt.props.onClick()
+    return hObj.render({ readOnly: false, subTarget: 'web-search' })
+  }
+  modelCredTree = pickMenuOn(modelCredHarness, modelCredTree, 'Search provider', 'DeepSeek Messages search')
+  await new Promise(resolve => setTimeout(resolve, 25))
+  modelCredTree = modelCredHarness.render({ readOnly: false, subTarget: 'web-search' })
+  const modelCredRow = findAll(modelCredTree, n => n.props?.['data-credential-ref'] === 'DEEPSEEK_API_KEY')[0]
+  assert.ok(modelCredRow, 'model-managed credential row renders')
+  assert.equal(modelCredRow.props['data-managed-by'], 'models')
+  assert.match(textOf(modelCredRow), /Managed in Models/)
+  assert.equal(findAll(modelCredRow, n => n.type === 'input').length, 0, 'model-managed credential hides password input')
+  assert.equal(findAll(modelCredRow, n => n.type === 'button').length, 0, 'model-managed credential hides Save/Clear buttons')
+
   // 5. AgentDefaultModelDetailForm: resetting provider reconciles model against baseProvider (never saving cross-provider pair).
   harness.render({ readOnly: false, subTarget: 'default-model', jump: 2 })
   await new Promise(resolve => setTimeout(resolve, 25))
