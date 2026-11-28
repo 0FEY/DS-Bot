@@ -110,9 +110,9 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     ? JSON.stringify((work.approvals ?? []).filter(entry => entry.roomId === room.id))
     : bot
       ? JSON.stringify((work.approvals ?? []).filter(entry => entry.botId === bot.id
-        && entry.roomId === undefined
-        && entry.answerable === true
-        && (!dockOwnsForegroundApprovals || entry.taskId !== undefined)))
+        && !entry.roomId
+        && entry.answerable !== false
+        && (!dockOwnsForegroundApprovals || Boolean(entry.taskId))))
       : '')) ?? '[]'
   const computerAsksKey = useComputer?.(comp => (room ? JSON.stringify(Object.values(comp?.asks ?? {}).filter(ask => ask.roomId === room.id)) : '')) ?? '[]'
   const approvals = room

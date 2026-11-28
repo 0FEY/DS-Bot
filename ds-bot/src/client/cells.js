@@ -923,10 +923,35 @@ const stableEventOpen = (row, selfId, otherId, actions) => {
   return cached.value
 }
 
+function resolveBotReactionKey(reactions, partSessionId, sessionId, row) {
+  const liveKey = row.turn !== undefined || row.seq !== undefined
+    ? `${partSessionId}:${row.turn ?? ''}:${row.seq ?? ''}`
+    : undefined
+  const partTimeKey = `${partSessionId}:${row.time}`
+  const legacyTimeKey = partSessionId !== sessionId ? `${sessionId}:${row.time}` : undefined
+  if (reactions) {
+    if (liveKey && reactions[liveKey]) return liveKey
+    if (reactions[partTimeKey]) return partTimeKey
+    if (legacyTimeKey && reactions[legacyTimeKey]) return legacyTimeKey
+  }
+  return liveKey ?? partTimeKey
+}
+
+function resolvePostReactionKey(reactions, partSessionId, sessionId, row) {
+  const suffix = row.seq ?? row.time
+  const partKey = `${partSessionId}:post:${suffix}`
+  const legacyKey = partSessionId !== sessionId ? `${sessionId}:post:${suffix}` : undefined
+  if (reactions) {
+    if (reactions[partKey]) return partKey
+    if (legacyKey && reactions[legacyKey]) return legacyKey
+  }
+  return partKey
+}
+
 // `useUi` gives a block its reactions and its Reply tool.
 // Each row component is individually memoized with stable keys and stable props so
 // appending a new group message (or prepending an earlier page) skips unchanged rows.
-function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale }) {
+function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, reactions, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale }) {
   switch (row.kind) {
     case 'divider': return h(MemoPartLine, { key, time: row.time, locale })
     case 'user': return h(MemoEarlierUser, { key, row, sessionId, roster, actions, renderUserAttachments, renderUserText, locale })
@@ -939,7 +964,10 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
     case 'view': return h(WidgetCell, { key, sessionId, callId: row.callId, args: stableViewArgs(row), done: true, isError: false, roster, actions })
     case 'bot': {
       const partSessionId = row.sessionId ?? sessionId
-      const bubbles = h(MemoBubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? partSessionId : undefined, msgKey: useUi ? `${partSessionId}:${row.time}` : undefined, useUi, fold: FOLD_HUGE, textInteractionSource: true, locale })
+      const msgKey = useUi ? resolveBotReactionKey(reactions, partSessionId, sessionId, row) : undefined
+      // Keep `sessionId` pointed at the active chat so Reply quotes into the live composer,
+      // while `msgKey` stays scoped to `partSessionId` so reactions survive segment rollover.
+      const bubbles = h(MemoBubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? sessionId : undefined, msgKey, useUi, fold: FOLD_HUGE, textInteractionSource: true, locale })
       const speaker = layoutOf(roster.prefs) === 'flat' ? roster.byId[selfId] : undefined
       const reply = speaker ? h(Fragment, { key }, h(SpeakerHead, { bot: speaker, time: row.time }), bubbles) : bubbles
       return wrapBotReply ? wrapBotReply(reply, row.sessionId, key) : reply
@@ -951,7 +979,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
       const poster = roster.byId[row.botId] ?? stableFallbackBot(row, row.botId, row.name ?? t('a Bot'), row.color ?? 'gray')
       return h(MemoGroupMessage, {
         key, bot: poster, text: row.file ? stripLongNote(row.text) : row.text, texts: row.texts, files: row.presented ?? row.files, openFile, room: roster.roomsById[sessionId], sessionId, roster, actions,
-        msgKey: `${partSessionId}:post:${row.seq ?? row.time}`, time: row.time, duration: row.duration, claims: row.claims, changes: row.changes, useUi,
+        msgKey: resolvePostReactionKey(reactions, partSessionId, sessionId, row), time: row.time, duration: row.duration, claims: row.claims, changes: row.changes, useUi,
         whole: stableWhole(row, actions), locale, anchorSessionId: row.sessionId, turn: row.turn, messageId: row.messageId,
       })
     }
@@ -982,6 +1010,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
 export function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock = false, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply }) {
   const selfId = roster.byId[sessionId]?.id
   const visit = useUi(state => state?.visits?.[sessionId])
+  const reactions = useUi(state => state?.reactions)
   const locale = localeKey()
   // Preserve merged `bot` row object identity across appends/prepends so memoized rows stay hit.
   const botRunCacheRef = useRef(new Map())
@@ -1003,10 +1032,19 @@ export function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, c
           texts.push(items[i].text)
           end = items[i].time
         }
-        const runKey = `${item.sessionId ?? ''}:${item.id ?? ''}:${item.time ?? ''}:${end ?? ''}:${texts.length}`
+        const runKey = `${item.sessionId ?? ''}:${item.id ?? ''}:${item.turn ?? ''}:${item.seq ?? ''}:${item.time ?? ''}:${end ?? ''}:${texts.length}`
         const cached = prevCache.get(runKey)
         const same = cached && cached.texts.length === texts.length && cached.texts.every((value, idx) => value === texts[idx])
-        const merged = same ? cached : { ...(item.sessionId !== undefined ? { sessionId: item.sessionId } : {}), ...(item.id !== undefined ? { id: item.id } : {}), kind: 'bot', texts, time: item.time, end }
+        const merged = same ? cached : {
+          ...(item.sessionId !== undefined ? { sessionId: item.sessionId } : {}),
+          ...(item.id !== undefined ? { id: item.id } : {}),
+          ...(item.turn !== undefined ? { turn: item.turn } : {}),
+          ...(item.seq !== undefined ? { seq: item.seq } : {}),
+          kind: 'bot',
+          texts,
+          time: item.time,
+          end,
+        }
         nextCache.set(runKey, merged)
         out.push(merged)
       } else {
@@ -1033,7 +1071,7 @@ export function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, c
     const count = seenKeys.get(baseKey) ?? 0
     seenKeys.set(baseKey, count + 1)
     const key = count === 0 ? baseKey : `${baseKey}#${count}`
-    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale })
+    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, reactions, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale })
     // A part's first entry shows its time under the part's line, as a chat's first one does.
     if (row.kind === 'divider') {
       before = undefined

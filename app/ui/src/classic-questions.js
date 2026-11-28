@@ -69,6 +69,7 @@ function readStoredProgress(stableKey, questions) {
       index: 0,
       drafts: questions.map(emptyDraftFor),
       minimized: false,
+      visited: [0],
     }
   }
   const sameIds = saved.drafts.every((d, idx) => d?.id === questions[idx]?.id)
@@ -77,12 +78,18 @@ function readStoredProgress(stableKey, questions) {
       index: 0,
       drafts: questions.map(emptyDraftFor),
       minimized: false,
+      visited: [0],
     }
   }
+  const clampedIndex = Math.max(0, Math.min(saved.index ?? 0, Math.max(0, questions.length - 1)))
+  const visited = Array.isArray(saved.visited) && saved.visited.length > 0
+    ? Array.from(new Set([...saved.visited.filter(n => Number.isInteger(n) && n >= 0 && n < questions.length), clampedIndex]))
+    : [clampedIndex]
   return {
-    index: Math.max(0, Math.min(saved.index ?? 0, Math.max(0, questions.length - 1))),
+    index: clampedIndex,
     drafts: saved.drafts.map(d => ({ ...d, selected: [...(d.selected ?? [])] })),
     minimized: Boolean(saved.minimized),
+    visited,
   }
 }
 
@@ -117,6 +124,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
   const [index, setIndex] = useState(() => initialProgress.index)
   const [drafts, setDrafts] = useState(() => initialProgress.drafts)
   const [minimized, setMinimized] = useState(() => initialProgress.minimized)
+  const [visited, setVisited] = useState(() => initialProgress.visited)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [remainingMs, setRemainingMs] = useState(() => (
@@ -137,14 +145,21 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
     setIndex(restored.index)
     setDrafts(restored.drafts)
     setMinimized(restored.minimized)
+    setVisited(restored.visited)
     setBusy(false)
     setError('')
   }, [stableKey])
 
+  // Record every visited question index so multi-question cards with every option marked
+  // `(Recommended)` still guide the user through each question before offering Submit.
+  useEffect(() => {
+    setVisited(prev => (prev.includes(index) ? prev : [...prev, index]))
+  }, [index])
+
   // Persist live progress so switching away from this session and coming back keeps answers.
   useEffect(() => {
-    classicQuestionProgress.set(stableKey, { index, drafts, minimized })
-  }, [stableKey, index, drafts, minimized])
+    classicQuestionProgress.set(stableKey, { index, drafts, minimized, visited })
+  }, [stableKey, index, drafts, minimized, visited])
 
   useEffect(() => {
     if (entry.mode !== 'blocking' || !Number.isFinite(entry.deadlineAt)) {
@@ -253,6 +268,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
 
   const answeredCount = drafts.filter(isDraftAnswered).length
   const allReady = drafts.every(isDraftAnswered)
+  const allVisited = total <= 1 || visited.length >= total
   const currentReady = isDraftAnswered(draft)
   const ownLetter = options.length > 0 ? keyLetter(options.length) : undefined
 
@@ -262,7 +278,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
       if (currentReady) void submitDrafts(drafts)
       return
     }
-    if (allReady) {
+    if (allReady && (allVisited || safeIndex === total - 1)) {
       void submitDrafts(drafts)
     } else if (safeIndex < total - 1) {
       setIndex(safeIndex + 1)
@@ -404,7 +420,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
         disabled: busy || readOnly,
         onClick: skipCurrent,
       }, t('Skip')),
-      total > 1 && safeIndex < total - 1 && !allReady
+      total > 1 && safeIndex < total - 1 && (!allReady || !allVisited)
         ? h('button', {
           type: 'button',
           className: 'bt-q-submit',
@@ -418,16 +434,20 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
         }, total > 1 ? t('Submit ({answered}/{total})', { answered: answeredCount, total }) : t('Submit')))))
 }
 
-export function ClassicQuestionDock({ sessionId, useUserQuestions, useRoster, actions, readOnly = false }) {
+const NO_CONN_HOOK = selector => selector({ state: 'live' })
+
+export function ClassicQuestionDock({ sessionId, useUserQuestions, useRoster, useConnection = NO_CONN_HOOK, actions, readOnly = false }) {
   const list = useUserQuestions?.(items => (Array.isArray(items) ? items : [])) ?? []
   const enterToSend = useRoster(state => sendsOnEnter(state.prefs))
+  const connState = useConnection(state => state?.state ?? 'live')
   useEffect(() => {
-    if (classicQuestionProgress.size === 0) return
+    // Do not wipe in-progress answers on transient disconnects when the feed drops `list` temporarily.
+    if (connState !== 'live' || classicQuestionProgress.size === 0) return
     const activeKeys = new Set(list.map(item => item?.callId ?? item?.id).filter(Boolean))
     for (const key of classicQuestionProgress.keys()) {
       if (!activeKeys.has(key)) classicQuestionProgress.delete(key)
     }
-  }, [list])
+  }, [list, connState])
   const entry = useMemo(
     () => list.find(item => item?.sessionId === sessionId && item.kind !== 'plan-review'),
     [list, sessionId],

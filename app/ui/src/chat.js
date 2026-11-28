@@ -226,7 +226,7 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
 // One conversation in the main view, split into `Transcript` (subscribes to the live
 // streaming session log) and `ComposerArea` (composer, docks, and queue, isolated from
 // streaming frames so streaming tokens never re-render the input or docks).
-export function Chat({ sessionId, team, registry, classic = false }) {
+export function Chat({ sessionId, team, registry, classic = false, onViewingSubagentChange }) {
   const { actions, hooks, chat: feed } = team
   const roster = hooks.useRoster(value => value)
   const bot = roster.byId[sessionId]
@@ -317,6 +317,10 @@ export function Chat({ sessionId, team, registry, classic = false }) {
   }, [clearPendingUsers])
 
   const viewingSubagent = !isRoom && subagentStack.length > 0 ? subagentStack.at(-1) : null
+  useEffect(() => {
+    onViewingSubagentChange?.(Boolean(viewingSubagent))
+    return () => { onViewingSubagentChange?.(false) }
+  }, [Boolean(viewingSubagent), onViewingSubagentChange])
   const viewedSessionId = viewingSubagent ? viewingSubagent.sessionId : activeSessionId
   const subagentAncestors = useMemo(() => {
     if (!viewingSubagent || subagentStack.length <= 1 || !activeSessionId) return undefined

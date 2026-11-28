@@ -46915,7 +46915,28 @@ var stableEventOpen = (row, selfId, otherId, actions) => {
   }
   return cached.value;
 };
-function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale }) {
+function resolveBotReactionKey(reactions, partSessionId, sessionId, row) {
+  const liveKey = row.turn !== void 0 || row.seq !== void 0 ? `${partSessionId}:${row.turn ?? ""}:${row.seq ?? ""}` : void 0;
+  const partTimeKey = `${partSessionId}:${row.time}`;
+  const legacyTimeKey = partSessionId !== sessionId ? `${sessionId}:${row.time}` : void 0;
+  if (reactions) {
+    if (liveKey && reactions[liveKey]) return liveKey;
+    if (reactions[partTimeKey]) return partTimeKey;
+    if (legacyTimeKey && reactions[legacyTimeKey]) return legacyTimeKey;
+  }
+  return liveKey ?? partTimeKey;
+}
+function resolvePostReactionKey(reactions, partSessionId, sessionId, row) {
+  const suffix = row.seq ?? row.time;
+  const partKey = `${partSessionId}:post:${suffix}`;
+  const legacyKey = partSessionId !== sessionId ? `${sessionId}:post:${suffix}` : void 0;
+  if (reactions) {
+    if (reactions[partKey]) return partKey;
+    if (legacyKey && reactions[legacyKey]) return legacyKey;
+  }
+  return partKey;
+}
+function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, reactions, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale }) {
   switch (row.kind) {
     case "divider":
       return (0, import_react39.createElement)(MemoPartLine, { key, time: row.time, locale });
@@ -46931,7 +46952,8 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
       return (0, import_react39.createElement)(WidgetCell, { key, sessionId, callId: row.callId, args: stableViewArgs(row), done: true, isError: false, roster, actions });
     case "bot": {
       const partSessionId = row.sessionId ?? sessionId;
-      const bubbles = (0, import_react39.createElement)(MemoBubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? partSessionId : void 0, msgKey: useUi ? `${partSessionId}:${row.time}` : void 0, useUi, fold: FOLD_HUGE, textInteractionSource: true, locale });
+      const msgKey = useUi ? resolveBotReactionKey(reactions, partSessionId, sessionId, row) : void 0;
+      const bubbles = (0, import_react39.createElement)(MemoBubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? sessionId : void 0, msgKey, useUi, fold: FOLD_HUGE, textInteractionSource: true, locale });
       const speaker = layoutOf(roster.prefs) === "flat" ? roster.byId[selfId] : void 0;
       const reply = speaker ? (0, import_react39.createElement)(import_react39.Fragment, { key }, (0, import_react39.createElement)(SpeakerHead, { bot: speaker, time: row.time }), bubbles) : bubbles;
       return wrapBotReply ? wrapBotReply(reply, row.sessionId, key) : reply;
@@ -46952,7 +46974,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
         sessionId,
         roster,
         actions,
-        msgKey: `${partSessionId}:post:${row.seq ?? row.time}`,
+        msgKey: resolvePostReactionKey(reactions, partSessionId, sessionId, row),
         time: row.time,
         duration: row.duration,
         claims: row.claims,
@@ -46990,6 +47012,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
 function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: clock5 = false, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply }) {
   const selfId = roster.byId[sessionId]?.id;
   const visit = useUi((state) => state?.visits?.[sessionId]);
+  const reactions = useUi((state) => state?.reactions);
   const locale = localeKey();
   const botRunCacheRef = (0, import_react39.useRef)(/* @__PURE__ */ new Map());
   const rows2 = (0, import_react39.useMemo)(() => {
@@ -47009,10 +47032,19 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
           texts2.push(items[i].text);
           end = items[i].time;
         }
-        const runKey = `${item.sessionId ?? ""}:${item.id ?? ""}:${item.time ?? ""}:${end ?? ""}:${texts2.length}`;
+        const runKey = `${item.sessionId ?? ""}:${item.id ?? ""}:${item.turn ?? ""}:${item.seq ?? ""}:${item.time ?? ""}:${end ?? ""}:${texts2.length}`;
         const cached = prevCache.get(runKey);
         const same = cached && cached.texts.length === texts2.length && cached.texts.every((value, idx) => value === texts2[idx]);
-        const merged = same ? cached : { ...item.sessionId !== void 0 ? { sessionId: item.sessionId } : {}, ...item.id !== void 0 ? { id: item.id } : {}, kind: "bot", texts: texts2, time: item.time, end };
+        const merged = same ? cached : {
+          ...item.sessionId !== void 0 ? { sessionId: item.sessionId } : {},
+          ...item.id !== void 0 ? { id: item.id } : {},
+          ...item.turn !== void 0 ? { turn: item.turn } : {},
+          ...item.seq !== void 0 ? { seq: item.seq } : {},
+          kind: "bot",
+          texts: texts2,
+          time: item.time,
+          end
+        };
         nextCache.set(runKey, merged);
         out.push(merged);
       } else {
@@ -47038,7 +47070,7 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
     const count = seenKeys.get(baseKey) ?? 0;
     seenKeys.set(baseKey, count + 1);
     const key = count === 0 ? baseKey : `${baseKey}#${count}`;
-    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale });
+    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, reactions, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale });
     if (row.kind === "divider") {
       before = void 0;
       return [shown];
@@ -68068,7 +68100,7 @@ function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSe
   const activeTasks = chatTasks.filter(isActiveTask);
   const roomWorkKey = useWork?.((work) => room2 ? JSON.stringify(work.rooms?.[room2.id] ?? []) : "") ?? "[]";
   const roomWork = room2 ? JSON.parse(roomWorkKey || "[]") : [];
-  const workApprovalsKey = useWork?.((work) => room2 ? JSON.stringify((work.approvals ?? []).filter((entry) => entry.roomId === room2.id)) : bot ? JSON.stringify((work.approvals ?? []).filter((entry) => entry.botId === bot.id && entry.roomId === void 0 && entry.answerable === true && (!dockOwnsForegroundApprovals || entry.taskId !== void 0))) : "") ?? "[]";
+  const workApprovalsKey = useWork?.((work) => room2 ? JSON.stringify((work.approvals ?? []).filter((entry) => entry.roomId === room2.id)) : bot ? JSON.stringify((work.approvals ?? []).filter((entry) => entry.botId === bot.id && !entry.roomId && entry.answerable !== false && (!dockOwnsForegroundApprovals || Boolean(entry.taskId)))) : "") ?? "[]";
   const computerAsksKey = useComputer?.((comp) => room2 ? JSON.stringify(Object.values(comp?.asks ?? {}).filter((ask) => ask.roomId === room2.id)) : "") ?? "[]";
   const approvals = room2 ? roomApprovals(room2, { approvals: JSON.parse(workApprovalsKey || "[]") }, { asks: JSON.parse(computerAsksKey || "[]") }, roster) : bot ? JSON.parse(workApprovalsKey || "[]").map((entry) => ({ kind: "tool", id: entry.id, bot, approval: entry, at: entry.at ?? 0 })) : [];
   const view = goal ? goalView(goal, { roster, roomWork }) : null;
