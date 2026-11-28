@@ -1805,6 +1805,24 @@ export function install(rt) {
 
   const prunerOf = agent => ctx.get?.('agentPresets')?.serviceFor?.(agent, 'toolResultPruner') ?? ctx.get?.('toolResultPruner')
 
+  // Whether the Session currently has an open turn. The Session-format reader rejects a
+  // tool/result replacement recorded outside one ("tool/result is outside an open turn"),
+  // and that rejection makes the whole log unloadable with no way to heal it — so pruning
+  // may only write its replacement events while a turn is open. Fail closed: when the
+  // agents registry cannot answer, treat the turn as closed and prune nothing.
+  const turnIsOpen = session => {
+    if (session === undefined) return false
+    const agents = ctx.get?.('agents')
+    if (typeof agents?.turnBoundaryOf !== 'function') return false
+    let boundary
+    try {
+      boundary = agents.turnBoundaryOf(session)
+    } catch {
+      return false
+    }
+    return boundary?.openTurnStartSeq !== null && boundary?.openTurnStartSeq !== undefined
+  }
+
   // Sequence boundary of the active turn's start so mid-turn pruning protects every
   // tool output produced in this turn — including ones before a mid-turn steer or
   // runtime-context user/message. Falls back to the last waking user/message only
@@ -1912,6 +1930,10 @@ export function install(rt) {
     const pruner = prunerOf(agent)
     if (typeof pruner?.pruneSession !== 'function') return { pruned: 0 }
     const run = async () => {
+      // A replacement recorded outside an open turn corrupts the whole log (see
+      // turnIsOpen): an idle pass defers instead, and the next turn's pre-step reclaims it.
+      // This guard covers the closed-turn path only; `inTurn` callers already run inside one.
+      if (!inTurn && !turnIsOpen(agent.session)) return { pruned: 0, deferred: true }
       const before = tokensOf(agent.session)
       let count = 0
       let charsRemoved = 0
@@ -4073,21 +4095,15 @@ export function install(rt) {
       // prefix cache intact so writeNote / writeCheckpoint run on the hot KV prefix.
       const pruner = prunerOf(agent)
       const dry = pruner === undefined ? { count: 0, saved: 0 } : estimatePrunableSavings(agent.session, pruner)
-      const shouldPruneFirst = pruner !== undefined && (dry === undefined || (dry.count > 0 && tokens - dry.saved < lines.check))
-      if (shouldPruneFirst) {
-        const pruned = await pruneToolResults(agent, { inTurn: false })
-        if (pruned.busy === true) return
-        if (pruned.pruned > 0) {
-          const afterPrune = tokensOf(agent.session)
-          if (afterPrune !== undefined && afterPrune < lines.check) {
-            midTurnCondensed.delete(agent.id)
-            partBase.set(agent.id, afterPrune)
-            return
-          }
-        }
-      } else if (!await tryMaintenanceIdle(agent)) {
+      const prunableOnly = pruner !== undefined && (dry === undefined || (dry.count > 0 && tokens - dry.saved < lines.check))
+      if (prunableOnly) {
+        // Pruning alone would land below the line, but its replacement records may only be
+        // written inside an open turn (see turnIsOpen): leave the history alone here and let
+        // the next turn's pre-step reclaim it. Still no LLM pass for a size pruning covers.
+        ctx.logger.info('ds-bot: deferring tool-result pruning for %s to its next turn (%d tokens at the check line %d)', agent.id, tokens, lines.check)
         return
       }
+      if (!await tryMaintenanceIdle(agent)) return
       if (!isAgentIdle(agent)) return
       midTurnCondensed.delete(agent.id)
       if (engineOf(agent) === undefined && !await canMakeRoom(agent)) {
