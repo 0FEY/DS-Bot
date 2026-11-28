@@ -17,6 +17,7 @@ import { t } from '../../../ds-bot/src/client/i18n.js'
 import { LearningTurnTail } from '../../../ds-bot/src/client/learning-card.js'
 import { BotMark, RoomAvatar } from '../../../ds-bot/src/client/mark.js'
 import { noHover } from '../../../ds-bot/src/client/motion.js'
+import { botReactionIdentity } from '../../../ds-bot/src/client/reaction-key.js'
 import { ReplyGuide } from '../../../ds-bot/src/client/reading.js'
 import { addPage, applyFrame, emptyLog, pageBefore, writingBlocks } from '../../../ds-bot/src/client/session-log.js'
 import { messageAnchor, sessionEventMessageId } from '../../../ds-bot/src/client/message-jump.js'
@@ -62,7 +63,6 @@ const PAGE_SIZE = 40
 const SEPARATOR_GAP_MS = 30 * 60 * 1000
 const EMPTY_OBJ = {}
 const EMPTY_WORK = { bots: {}, approvals: [] }
-const NO_UI_HOOK = () => false
 const NO_OBJECT_HOOK = selector => selector(EMPTY_OBJ)
 const NO_WORK_HOOK = selector => selector(EMPTY_WORK)
 const NO_HELD_CARDS_HOOK = () => undefined
@@ -809,13 +809,20 @@ const AssistantRow = memo(function AssistantRow({
   const showThinking = thinkingShown(roster.prefs)
   const selfId = bot?.id ?? sessionId
   const flat = layoutOf(roster.prefs) === 'flat'
-  // Preserve reactions saved under legacy `ChatRows` keys (`${sessionId}:${time}`) while
-  // using DSH-aligned `${sessionId}:${turn}:${seq}` for newly added reactions.
-  const legacyKey = Number.isFinite(row.time) ? `${sessionId}:${row.time}` : undefined
-  const primaryKey = `${sessionId}:${row.turn ?? ''}:${row.seq ?? ''}`
-  const useReadUi = typeof useUi === 'function' ? useUi : NO_UI_HOOK
-  const hasLegacyReaction = useReadUi(state => Boolean(legacyKey && state?.reactions?.[legacyKey]))
-  const msgKey = row.streaming ? undefined : (hasLegacyReaction ? legacyKey : primaryKey)
+  const reactionId = useMemo(
+    () => (row.streaming ? null : botReactionIdentity({
+      partSessionId: sessionId,
+      sessionId,
+      roster,
+      seq: row.seq,
+      turn: row.turn,
+      step: row.step,
+      time: row.time,
+    })),
+    [row.streaming, sessionId, roster, row.seq, row.turn, row.step, row.time],
+  )
+  const msgKey = reactionId?.key
+  const legacyMsgKeys = reactionId?.legacy
   const classicBodyRef = useRef(null)
 
   const hasThinking = showThinking && row.reasoning !== ''
@@ -894,6 +901,7 @@ const AssistantRow = memo(function AssistantRow({
       turn: row.turn,
       messageId: sessionEventMessageId(row.seq),
       msgKey,
+      legacyMsgKeys,
       mentions: fileMentions,
       useUi,
       lang,

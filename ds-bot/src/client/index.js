@@ -58,6 +58,7 @@ import { APPEARANCE_PAGE_CSS } from './appearance-page.js'
 import { SHORTCUTS_PAGE_CSS } from './shortcuts-page.js'
 import { registerPluginShortcuts } from './plugin-shortcuts.js'
 import { STORAGE, migrateStorage } from './storage.js'
+import { migrateReactionKeys } from './reaction-key.js'
 import { noteLeft, setUnread, sharedMap, toggleReaction } from './shared-map.js'
 import { freePriority, groupsFor, readMode, surfaceGroups, writeMode } from './surface.js'
 import './locales/all.js'
@@ -967,9 +968,14 @@ export function apply(ctx) {
         return { ...state, visits }
       })
     },
-    toggleReaction: (key, index, emoji) => {
-      const reactions = reactionStore.update(saved => toggleReaction(saved, key, index, emoji), ui.getSnapshot().reactions)
+    toggleReaction: (key, index, emoji, legacyKeys) => {
+      const reactions = reactionStore.update(saved => toggleReaction(migrateReactionKeys(saved, key, legacyKeys), key, index, emoji), ui.getSnapshot().reactions)
       ui.set(state => ({ ...state, reactions }))
+    },
+    migrateReactions: (key, legacyKeys) => {
+      const current = ui.getSnapshot().reactions
+      const reactions = reactionStore.update(saved => migrateReactionKeys(saved, key, legacyKeys), current)
+      if (reactions !== current) ui.set(state => ({ ...state, reactions }))
     },
     clearUnread: id => writeUnread(id, false),
   }

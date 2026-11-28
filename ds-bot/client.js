@@ -45686,6 +45686,7 @@ var viaIsIm = (via) => typeof via === "string" && imPlatform(via) !== void 0;
 
 // src/client/user-message.js
 var import_react38 = require("react");
+var import_react_dom7 = require("react-dom");
 var EMPTY_REVEALED_SECRETS = /* @__PURE__ */ new Set();
 var projects = typeof import_dsh_client_ui_primitives.projectUserText === "function";
 var canDrawUserMessages = (drawsUserContent = false) => projects || drawsUserContent;
@@ -45812,6 +45813,144 @@ function BotMention({ node, raw, interactive, sessionId, useRoster, actions }) {
   if (!bot) return raw;
   const mark2 = (0, import_react38.createElement)(BotMark, { bot, size: 16 });
   return interactive ? (0, import_react38.createElement)("button", { type: "button", className: "bt-umention", title: `@${bot.name}`, onClick: () => actions.openSession(bot.id) }, mark2, node.data.label) : (0, import_react38.createElement)("span", { className: "bt-umention", "data-static": "", title: `@${bot.name}` }, mark2, node.data.label);
+}
+var MAX_EARLIER_IMAGES = 64;
+var earlierImageCache = /* @__PURE__ */ new Map();
+var earlierImageInflight = /* @__PURE__ */ new Map();
+function loadEarlierImage(sessionId, attachmentId, preview = true) {
+  const key = `${sessionId}:${attachmentId}:${preview ? "p" : "f"}`;
+  if (preview) {
+    const cached = lruGet(earlierImageCache, key);
+    if (cached !== void 0) return Promise.resolve(cached);
+    const inflight = earlierImageInflight.get(key);
+    if (inflight !== void 0) return inflight;
+  }
+  const promise = Promise.resolve(call("image", { sessionId, attachmentId, preview })).then((res) => {
+    if (!res?.mime || !res?.data) return null;
+    const url = `data:${res.mime};base64,${res.data}`;
+    if (preview) lruSet(earlierImageCache, key, url, MAX_EARLIER_IMAGES);
+    return url;
+  }).catch(() => null).finally(() => {
+    if (preview) earlierImageInflight.delete(key);
+  });
+  if (preview) earlierImageInflight.set(key, promise);
+  return promise;
+}
+function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, onClose }) {
+  const [fullSrc, setFullSrc] = (0, import_react38.useState)(null);
+  useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX });
+  (0, import_react38.useEffect)(() => {
+    if (!open || !sessionId || !attachmentId) {
+      setFullSrc(null);
+      return void 0;
+    }
+    let alive = true;
+    void loadEarlierImage(sessionId, attachmentId, false).then((url) => {
+      if (alive && url) setFullSrc(url);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [open, sessionId, attachmentId]);
+  if (!open || typeof document === "undefined" || !document.body) return null;
+  const shown = fullSrc || previewSrc;
+  return (0, import_react_dom7.createPortal)((0, import_react38.createElement)(
+    "div",
+    {
+      className: "bt-lightbox",
+      role: "dialog",
+      "aria-modal": true,
+      "aria-label": alt,
+      onClick: (event) => {
+        if (event.target === event.currentTarget) onClose();
+      }
+    },
+    (0, import_react38.createElement)("button", {
+      type: "button",
+      className: "bt-lightbox-close",
+      "aria-label": t("Close"),
+      title: t("Close"),
+      onClick: onClose
+    }, (0, import_react38.createElement)(CloseIcon)),
+    (0, import_react38.createElement)(
+      "figure",
+      { className: "bt-lightbox-fig" },
+      (0, import_react38.createElement)("img", { className: "bt-lightbox-img", src: shown, alt }),
+      alt ? (0, import_react38.createElement)("figcaption", { className: "bt-lightbox-cap" }, alt) : null
+    )
+  ), document.body);
+}
+function EarlierUserImage({ sessionId, attachment }) {
+  const name = attachment?.name || t("Image");
+  const attachmentId = attachment?.attachmentId;
+  const cacheKey = sessionId && attachmentId ? `${sessionId}:${attachmentId}:p` : void 0;
+  const [src, setSrc] = (0, import_react38.useState)(() => cacheKey ? lruGet(earlierImageCache, cacheKey) ?? null : null);
+  const [zoomed, setZoomed] = (0, import_react38.useState)(false);
+  (0, import_react38.useEffect)(() => {
+    if (!sessionId || !attachmentId) return void 0;
+    const cached = lruGet(earlierImageCache, `${sessionId}:${attachmentId}:p`);
+    if (cached !== void 0) {
+      setSrc(cached);
+      return void 0;
+    }
+    let alive = true;
+    void loadEarlierImage(sessionId, attachmentId, true).then((url) => {
+      if (alive && url) setSrc(url);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [sessionId, attachmentId]);
+  if (!src) {
+    return (0, import_react38.createElement)(
+      "span",
+      { className: "bt-ufile", title: name },
+      (0, import_react38.createElement)("span", { className: "bt-ufile-icon bt-pfile-ico", "aria-hidden": true }, (0, import_react38.createElement)(ImageIcon)),
+      (0, import_react38.createElement)("span", { className: "bt-ufile-text" }, (0, import_react38.createElement)("span", { className: "bt-ufile-name" }, name))
+    );
+  }
+  return (0, import_react38.createElement)(
+    import_react38.Fragment,
+    null,
+    (0, import_react38.createElement)("button", {
+      type: "button",
+      className: "bt-uimg-btn",
+      title: name,
+      "aria-label": name,
+      onClick: () => setZoomed(true)
+    }, (0, import_react38.createElement)("img", { className: "bt-uimg", src, alt: name, loading: "lazy" })),
+    (0, import_react38.createElement)(EarlierImageLightbox, { open: zoomed, previewSrc: src, sessionId, attachmentId, alt: name, onClose: () => setZoomed(false) })
+  );
+}
+function EarlierUserAttachments({ row, sessionId }) {
+  const imageRefs = Array.isArray(row?.imageRefs) ? row.imageRefs : [];
+  const fileRefs = Array.isArray(row?.fileRefs) ? row.fileRefs : [];
+  if (imageRefs.length === 0 && fileRefs.length === 0) return null;
+  const ownerSessionId = row?.sessionId ?? sessionId;
+  return (0, import_react38.createElement)(
+    "div",
+    { className: "bt-uattach" },
+    imageRefs.map((ref, index) => (0, import_react38.createElement)(EarlierUserImage, {
+      key: ref?.attachmentId ?? `img:${index}`,
+      sessionId: ownerSessionId,
+      attachment: ref
+    })),
+    fileRefs.map((file, index) => {
+      const name = file?.name || t("File");
+      const meta = [import_dsh_client_ui_primitives.fileExtension?.(name)?.toUpperCase().slice(0, 8), import_dsh_client_ui_primitives.fileSizeText?.(file?.bytes)].filter(Boolean).join(" · ");
+      return (0, import_react38.createElement)(
+        "span",
+        { key: file?.attachmentId ?? `file:${name}:${index}`, className: "bt-ufile", title: name },
+        import_dsh_client_ui_primitives.FileTypeIcon ? (0, import_react38.createElement)(import_dsh_client_ui_primitives.FileTypeIcon, { path: name, className: "bt-ufile-icon" }) : (0, import_react38.createElement)("span", { className: "bt-ufile-icon bt-pfile-ico", "aria-hidden": true }, (0, import_react38.createElement)(FileIcon)),
+        (0, import_react38.createElement)(
+          "span",
+          { className: "bt-ufile-text" },
+          (0, import_react38.createElement)("span", { className: "bt-ufile-name" }, name),
+          meta ? (0, import_react38.createElement)("span", { className: "bt-ufile-meta" }, meta) : null
+        )
+      );
+    })
+  );
 }
 function Attachments({ attachments, renderMessageImages }) {
   const compact2 = attachments.length > 1;
@@ -46041,6 +46180,16 @@ var USER_MESSAGE_CSS = `
 .bt-ufile-text{display:flex;flex-direction:column;min-width:0}
 .bt-ufile-name{font-size:14px;line-height:22px;font-weight:500;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-ufile-meta{font-size:12px;line-height:15px;color:var(--bt-ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bt-uimg-btn{padding:0;border:.5px solid var(--bt-line-2);border-radius:12px;overflow:hidden;background:var(--bt-card);cursor:zoom-in;display:block;max-width:240px;max-height:220px;line-height:0}
+.bt-uimg-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-uimg{display:block;max-width:240px;max-height:220px;width:auto;height:auto;object-fit:cover}
+.bt-lightbox{position:fixed;inset:0;z-index:90;display:grid;place-items:center;padding:24px;background:rgba(0,0,0,.72)}
+.bt-lightbox-close{position:fixed;top:16px;right:16px;width:36px;height:36px;padding:0;border:0;border-radius:50%;display:inline-grid;place-items:center;background:var(--bt-card);color:var(--bt-ink);cursor:pointer;box-shadow:var(--bt-glass-shadow)}
+.bt-lightbox-close:hover{background:var(--bt-hover)}
+.bt-lightbox-close:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-lightbox-fig{margin:0;display:flex;flex-direction:column;align-items:center;gap:10px;max-width:min(92vw,1200px);max-height:90vh}
+.bt-lightbox-img{max-width:min(92vw,1200px);max-height:82vh;border-radius:12px;object-fit:contain;box-shadow:0 12px 36px rgba(0,0,0,.4)}
+.bt-lightbox-cap{padding:4px 12px;border-radius:999px;background:var(--bt-card);color:var(--bt-ink-2);font-size:12px;line-height:16px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;box-shadow:var(--bt-glass-shadow)}
 .bt-pfiles{display:flex;flex-wrap:wrap;gap:8px;max-width:100%}
 .bt-pfiles-row{display:flex;align-items:flex-end;gap:8px;max-width:100%}
 .bt-pfiles-row>.bt-lead{margin-bottom:3px}
@@ -46064,17 +46213,138 @@ body:not([data-bt-layout=flat]) .bt-group-msg>.bt-pfiles{margin-left:30px}
 .dsb-secret-toggle svg{width:13px;height:13px}
 `;
 
+// src/client/reaction-key.js
+function assistantStepContextKey(turn, step) {
+  if (!Number.isInteger(turn) || !Number.isInteger(step)) return void 0;
+  const kind = "assistant-step";
+  return `${kind.length}:${kind}${turn}:${step}`;
+}
+function laterPartIdsOf(roster, partSessionId, activeSessionId, { room: room2 = false } = {}) {
+  if (typeof partSessionId !== "string" || partSessionId === "") return [];
+  const entry = room2 ? roster?.roomsById?.[partSessionId] ?? roster?.roomsById?.[activeSessionId] : roster?.byId?.[partSessionId] ?? roster?.byId?.[activeSessionId];
+  const raw = room2 ? [...entry?.ownParts ?? [], entry?.sessionId, activeSessionId] : [...entry?.parts ?? [], entry?.sessionId, activeSessionId];
+  const chain = [];
+  for (const id of raw) {
+    if (typeof id === "string" && id !== "" && !chain.includes(id)) chain.push(id);
+  }
+  const idx = chain.indexOf(partSessionId);
+  if (idx >= 0) return chain.slice(idx + 1);
+  return typeof activeSessionId === "string" && activeSessionId !== "" && activeSessionId !== partSessionId ? [activeSessionId] : [];
+}
+function uniqueKeys(canonical, candidates) {
+  const legacy = [];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string" || candidate === "" || candidate === canonical || legacy.includes(candidate)) continue;
+    legacy.push(candidate);
+  }
+  return legacy.length > 0 ? legacy : void 0;
+}
+function botReactionIdentity({ partSessionId, sessionId, roster, seq, turn, step, time, nodeKey } = {}) {
+  const owner = typeof partSessionId === "string" && partSessionId !== "" ? partSessionId : typeof sessionId === "string" && sessionId !== "" ? sessionId : void 0;
+  if (owner === void 0) return null;
+  const hasSeq = Number.isInteger(seq);
+  const hasTurn = Number.isInteger(turn);
+  const hasTime = Number.isFinite(time);
+  const key = hasSeq ? `${owner}:msg:${seq}` : hasTime ? `${owner}:${time}` : typeof nodeKey === "string" && nodeKey !== "" ? `${owner}:${turn ?? ""}:${nodeKey}` : void 0;
+  if (key === void 0) return null;
+  const candidates = [];
+  if (hasSeq && hasTurn) candidates.push(`${owner}:${turn}:${seq}`);
+  if (typeof nodeKey === "string" && nodeKey !== "" && turn !== void 0) {
+    candidates.push(`${owner}:${turn}:${nodeKey}`);
+  }
+  const derivedStepKey = assistantStepContextKey(turn, step);
+  if (derivedStepKey !== void 0) {
+    candidates.push(`${owner}:${turn}:${derivedStepKey}`);
+  }
+  if (hasTime) {
+    candidates.push(`${owner}:${time}`);
+    for (const laterId of laterPartIdsOf(roster, owner, sessionId, { room: false })) {
+      candidates.push(`${laterId}:${time}`);
+    }
+  }
+  return { key, legacy: uniqueKeys(key, candidates) };
+}
+function postReactionIdentity({ partSessionId, sessionId, roster, seq, callId, index, messageId, time, claimedKeys } = {}) {
+  const owner = typeof partSessionId === "string" && partSessionId !== "" ? partSessionId : typeof sessionId === "string" && sessionId !== "" ? sessionId : void 0;
+  if (owner === void 0) return null;
+  const hasMessageId = typeof messageId === "string" && messageId !== "";
+  const hasCall = typeof callId === "string" && callId !== "" && Number.isInteger(index);
+  const hasSeq = seq !== void 0 && seq !== null && seq !== "";
+  const hasTime = Number.isFinite(time);
+  const key = hasMessageId ? `${owner}:post:${messageId}` : hasCall ? `${owner}:post:${callId}:${index}` : hasSeq ? `${owner}:post:${seq}` : hasTime ? `${owner}:post:${time}` : void 0;
+  if (key === void 0) return null;
+  const candidates = [];
+  if (hasCall) {
+    candidates.push(`${owner}:${callId}:${index}`);
+    candidates.push(`${owner}:post:${callId}:${index}`);
+  }
+  if (hasSeq) candidates.push(`${owner}:post:${seq}`);
+  if (hasTime) candidates.push(`${owner}:post:${time}`);
+  for (const laterId of laterPartIdsOf(roster, owner, sessionId, { room: true })) {
+    if (hasCall) candidates.push(`${laterId}:post:${callId}:${index}`);
+    if (hasSeq) {
+      const candidate = `${laterId}:post:${seq}`;
+      if (!claimedKeys?.has(candidate)) candidates.push(candidate);
+    }
+    if (hasTime) {
+      const candidate = `${laterId}:post:${time}`;
+      if (!claimedKeys?.has(candidate)) candidates.push(candidate);
+    }
+  }
+  return { key, legacy: uniqueKeys(key, candidates) };
+}
+function readReactionsFor(reactions, key, legacyKeys2) {
+  if (!reactions || typeof reactions !== "object" || !key) return null;
+  const own = reactions[key];
+  if (!Array.isArray(legacyKeys2) || legacyKeys2.length === 0) return own ?? null;
+  let merged = null;
+  for (const legacy of legacyKeys2) {
+    if (!legacy || legacy === key || !Object.hasOwn(reactions, legacy)) continue;
+    const entry = reactions[legacy];
+    if (!entry || typeof entry !== "object") continue;
+    if (merged === null) {
+      merged = {};
+      if (own && typeof own === "object") {
+        for (const [idx, list] of Object.entries(own)) {
+          if (Array.isArray(list) && list.length > 0) merged[idx] = [...list];
+        }
+      }
+    }
+    for (const [idx, list] of Object.entries(entry)) {
+      if (!Array.isArray(list) || list.length === 0) continue;
+      const target = merged[idx] ?? (merged[idx] = []);
+      for (const emoji of list) {
+        if (!target.includes(emoji)) target.push(emoji);
+      }
+    }
+  }
+  return merged ?? own ?? null;
+}
+function migrateReactionKeys(reactions, canonicalKey, legacyKeys2) {
+  if (!reactions || typeof reactions !== "object" || !canonicalKey || !Array.isArray(legacyKeys2) || legacyKeys2.length === 0) {
+    return reactions;
+  }
+  const present = legacyKeys2.filter((legacy) => legacy && legacy !== canonicalKey && Object.hasOwn(reactions, legacy));
+  if (present.length === 0) return reactions;
+  const merged = readReactionsFor(reactions, canonicalKey, present);
+  const next = { ...reactions };
+  for (const legacy of present) delete next[legacy];
+  if (merged && Object.keys(merged).length > 0) next[canonicalKey] = merged;
+  else delete next[canonicalKey];
+  return next;
+}
+
 // src/client/cells.js
 var import_react39 = require("react");
-var import_react_dom7 = require("react-dom");
+var import_react_dom8 = require("react-dom");
 var useNullUi = () => null;
 var EMPTY_PICKED = [];
 var ASSISTANT_ROSTER_FIELDS = ["bots", "byId", "roomsById", "exchangeTurns", "prefs"];
 var TRIGGER_ROSTER_FIELDS = ["bots", "byId", "roomsById", "exchangeTurns", "prefs", "closedCards"];
 var TOOL_ROSTER_FIELDS = ["bots", "byId", "rooms", "roomsById", "exchangeTurns", "prefs", "closedCards", "questions", "views", "secrets", "secretRequests", "connectors", "connectorRequests", "mailRequests", "browser", "computer"];
 var sameStringList = (a, b2) => a === b2 || Array.isArray(a) && Array.isArray(b2) && a.length === b2.length && a.every((item, i) => item === b2[i]);
-var sameBubbles = (a, b2) => sameStringList(a.texts, b2.texts) && a.selfId === b2.selfId && a.actions === b2.actions && a.streaming === b2.streaming && a.lang === b2.lang && a.sessionId === b2.sessionId && a.anchor === b2.anchor && a.turn === b2.turn && a.messageId === b2.messageId && a.msgKey === b2.msgKey && a.useUi === b2.useUi && a.lead === b2.lead && a.mentions === b2.mentions && a.fold === b2.fold && a.whole === b2.whole && a.time === b2.time && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
-var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, streaming, sessionId, anchor = true, turn, messageId, msgKey, useUi, lead, mentions, lang, fold = FOLD_AT, whole: whole2, time, textInteractionSource }) {
+var sameBubbles = (a, b2) => sameStringList(a.texts, b2.texts) && a.selfId === b2.selfId && a.actions === b2.actions && a.streaming === b2.streaming && a.lang === b2.lang && a.sessionId === b2.sessionId && a.anchorSessionId === b2.anchorSessionId && a.anchor === b2.anchor && a.turn === b2.turn && a.messageId === b2.messageId && a.msgKey === b2.msgKey && sameStringList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.useUi === b2.useUi && a.lead === b2.lead && a.mentions === b2.mentions && a.fold === b2.fold && a.whole === b2.whole && a.time === b2.time && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
+var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, streaming, sessionId, anchorSessionId, anchor = true, turn, messageId, msgKey, legacyMsgKeys, useUi, lead, mentions, lang, fold = FOLD_AT, whole: whole2, time, textInteractionSource }) {
   const onClick = (event) => {
     const target = mentionTarget(event);
     if (target === null) return;
@@ -46084,10 +46354,22 @@ var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, s
   };
   const cleaned = texts2.map(stripToolCallTags).filter((text) => text.trim() !== "");
   const useReadUi = useUi ?? useNullUi;
-  const reactions = useReadUi((state) => msgKey ? state.reactions?.[msgKey] ?? null : null);
+  const ownReactions = useReadUi((state) => msgKey ? state?.reactions?.[msgKey] ?? null : null);
+  const firstLegacyKey = useReadUi((state) => {
+    if (!msgKey || !Array.isArray(legacyMsgKeys) || legacyMsgKeys.length === 0 || !state?.reactions) return null;
+    return legacyMsgKeys.find((legacy) => legacy && legacy !== msgKey && Object.hasOwn(state.reactions, legacy)) ?? null;
+  });
+  const allReactions = useReadUi((state) => firstLegacyKey ? state?.reactions ?? null : null);
+  const reactions = (0, import_react39.useMemo)(
+    () => firstLegacyKey ? readReactionsFor(allReactions, msgKey, legacyMsgKeys) : ownReactions,
+    [firstLegacyKey, allReactions, ownReactions, msgKey, legacyMsgKeys]
+  );
+  (0, import_react39.useEffect)(() => {
+    if (firstLegacyKey && msgKey) actions?.migrateReactions?.(msgKey, legacyMsgKeys);
+  }, [firstLegacyKey, msgKey, legacyMsgKeys, actions]);
   return (0, import_react39.createElement)(
     "div",
-    { className: "bt-astack", "data-lead": lead ? "" : void 0, ...anchor ? messageAnchor(sessionId, turn, "response", messageId) : void 0, onClickCapture: onClick },
+    { className: "bt-astack", "data-lead": lead ? "" : void 0, ...anchor ? messageAnchor(anchorSessionId ?? sessionId, turn, "response", messageId) : void 0, onClickCapture: onClick },
     cleaned.map((text, index) => {
       const first = index === 0;
       const last = index === cleaned.length - 1;
@@ -46102,6 +46384,7 @@ var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, s
         actions,
         sessionId,
         msgKey,
+        legacyMsgKeys,
         mentions,
         fold,
         textInteractionSource,
@@ -46141,8 +46424,8 @@ var foldArea = (body, code, codeHead, actions) => code === void 0 ? body : (0, i
   (0, import_react39.createElement)("pre", { className: "bt-fold-pre" }, (0, import_react39.createElement)("code", null, codeHead)),
   (0, import_react39.createElement)(FoldCodeCopy, { code, actions })
 );
-var sameBubble = (a, b2) => a.text === b2.text && a.index === b2.index && a.first === b2.first && a.last === b2.last && a.selfId === b2.selfId && a.lang === b2.lang && a.actions === b2.actions && a.sessionId === b2.sessionId && a.msgKey === b2.msgKey && a.mentions === b2.mentions && a.fold === b2.fold && sameStringList(a.picked, b2.picked) && a.live === b2.live && a.lead === b2.lead && a.whole === b2.whole && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
-var Bubble = memo(function Bubble2({ text, index, first = true, last = true, roster, selfId, actions, sessionId, msgKey, mentions, fold, picked, live, lead, whole: whole2, textInteractionSource }) {
+var sameBubble = (a, b2) => a.text === b2.text && a.index === b2.index && a.first === b2.first && a.last === b2.last && a.selfId === b2.selfId && a.lang === b2.lang && a.actions === b2.actions && a.sessionId === b2.sessionId && a.msgKey === b2.msgKey && sameStringList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.mentions === b2.mentions && a.fold === b2.fold && sameStringList(a.picked, b2.picked) && a.live === b2.live && a.lead === b2.lead && a.whole === b2.whole && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
+var Bubble = memo(function Bubble2({ text, index, first = true, last = true, roster, selfId, actions, sessionId, msgKey, legacyMsgKeys, mentions, fold, picked, live, lead, whole: whole2, textInteractionSource }) {
   const { shown, folded, control, code, codeHead } = useFold(text, { limit: fold, whole: whole2, live });
   const key = msgKey ? `${msgKey}:${index}` : void 0;
   const labels2 = mdLabels();
@@ -46192,14 +46475,14 @@ var Bubble = memo(function Bubble2({ text, index, first = true, last = true, ros
         control
       ),
       (0, import_react39.createElement)(ReplyGuide, { box: bubble, active: !live && !folded }),
-      live ? null : (0, import_react39.createElement)(MessageTools, { text: folded ? text : shown, name: roster.byId[selfId]?.name ?? t("Bot"), sessionId, react: key ? (emoji) => actions.toggleReaction(msgKey, index, emoji) : void 0, actions, open: toolsOpen })
+      live ? null : (0, import_react39.createElement)(MessageTools, { text: folded ? text : shown, name: roster.byId[selfId]?.name ?? t("Bot"), sessionId, react: key ? (emoji) => actions.toggleReaction(msgKey, index, emoji, legacyMsgKeys) : void 0, actions, open: toolsOpen })
     ),
     picked.length ? (0, import_react39.createElement)("div", { className: "bt-reacts" }, picked.map((emoji) => (0, import_react39.createElement)("button", {
       key: emoji,
       type: "button",
       className: "bt-react",
       "aria-label": t("Remove reaction {emoji}", { emoji }),
-      onClick: () => actions.toggleReaction(msgKey, index, emoji)
+      onClick: () => actions.toggleReaction(msgKey, index, emoji, legacyMsgKeys)
     }, emoji))) : null
   );
 }, sameBubble, "Bubble");
@@ -46264,7 +46547,7 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
     react ? (0, import_react39.createElement)("button", { type: "button", className: "bt-tool", "aria-label": t("Add reaction"), title: t("Add reaction"), "aria-expanded": panel?.kind === "react", onClick: (event) => open("react", event) }, (0, import_react39.createElement)(SmileIcon)) : null,
     sessionId ? (0, import_react39.createElement)("button", { type: "button", className: "bt-tool", "aria-label": t("Reply"), title: t("Reply"), onClick: () => actions.quote(sessionId, text) }, (0, import_react39.createElement)(ReplyIcon)) : null,
     (0, import_react39.createElement)("button", { type: "button", className: "bt-tool", "aria-label": t("More message actions"), title: t("More"), "aria-haspopup": "menu", "aria-expanded": panel?.kind === "more", onClick: (event) => open("more", event) }, copied ? (0, import_react39.createElement)(CheckIcon) : (0, import_react39.createElement)(DotsIcon)),
-    panel?.kind === "react" ? (0, import_react_dom7.createPortal)((0, import_react39.createElement)(
+    panel?.kind === "react" ? (0, import_react_dom8.createPortal)((0, import_react39.createElement)(
       "div",
       { ref: pop, className: "bt-react-strip", role: "menu", "aria-label": t("Reactions"), style: place },
       REACTIONS.map((emoji) => (0, import_react39.createElement)("button", { key: emoji, type: "button", role: "menuitem", "aria-label": emoji, onClick: () => {
@@ -46272,7 +46555,7 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
         react(emoji);
       } }, emoji))
     ), document.body) : null,
-    panel?.kind === "more" ? (0, import_react_dom7.createPortal)((0, import_react39.createElement)(
+    panel?.kind === "more" ? (0, import_react_dom8.createPortal)((0, import_react39.createElement)(
       "div",
       { ref: pop, className: "bt-menu", role: "menu", "aria-label": t("Message actions"), style: place },
       item(t("Copy"), CopyIcon, copy2),
@@ -46413,7 +46696,36 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
       // time makes one Elapsed show settled + running.
       ...thinking !== void 0 ? { at: typeof thinking.time === "number" ? thinking.time - (ms ?? 0) : void 0 } : { ms }
     }) : null,
-    texts2.length ? (0, import_react39.createElement)(Bubbles, { texts: texts2, roster, selfId, actions, streaming: running, sessionId, turn: data.turn, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ""}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === void 0 ? data.time : void 0, textInteractionSource }) : null
+    texts2.length ? (() => {
+      const eventSeq = data.finalNode?.seq ?? data.seq;
+      const reactionId = running ? null : botReactionIdentity({
+        partSessionId: sessionId,
+        sessionId,
+        roster,
+        seq: eventSeq,
+        turn: data.turn,
+        step: data.step,
+        time: data.time,
+        nodeKey: node.key
+      });
+      return (0, import_react39.createElement)(Bubbles, {
+        texts: texts2,
+        roster,
+        selfId,
+        actions,
+        streaming: running,
+        sessionId,
+        turn: data.turn,
+        messageId: sessionEventMessageId(eventSeq),
+        msgKey: reactionId?.key,
+        legacyMsgKeys: reactionId?.legacy,
+        useUi,
+        mentions,
+        fold: FOLD_HUGE,
+        time: speaker === void 0 ? data.time : void 0,
+        textInteractionSource
+      });
+    })() : null
   );
 }
 var activityParts = (line) => line.split("`").map((part, index) => index % 2 === 1 ? (0, import_react39.createElement)("code", { key: index }, part) : part);
@@ -46500,7 +46812,7 @@ function claimLines(claims) {
   for (const path2 of claims.missingFiles ?? []) lines.push({ kind: "file", text: t("File not found: {path}", { path: path2 }) });
   return lines;
 }
-function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile, room: room2, sessionId, roster, actions, msgKey, useUi, whole: whole2, time, duration, claims, changes, anchorSessionId, turn, messageId }) {
+function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile, room: room2, sessionId, roster, actions, msgKey, legacyMsgKeys, useUi, whole: whole2, time, duration, claims, changes, anchorSessionId, turn, messageId }) {
   const ref = (0, import_react39.useRef)(null);
   (0, import_react39.useLayoutEffect)(() => {
     const el = ref.current;
@@ -46538,7 +46850,7 @@ function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile,
     filesOnly ? flat ? fileCards : (0, import_react39.createElement)("div", { className: "bt-pfiles-row" }, lead, fileCards) : (0, import_react39.createElement)(
       import_react39.Fragment,
       null,
-      (0, import_react39.createElement)(Bubbles, { texts: visibleTexts, roster, selfId: bot.id, actions, sessionId: quoteSession, anchor: anchorSessionId === void 0, msgKey, useUi, lead: flat ? null : lead, whole: whole2, textInteractionSource: true }),
+      (0, import_react39.createElement)(Bubbles, { texts: visibleTexts, roster, selfId: bot.id, actions, sessionId: quoteSession, anchor: anchorSessionId === void 0, msgKey, legacyMsgKeys, useUi, lead: flat ? null : lead, whole: whole2, textInteractionSource: true }),
       fileCards
     ),
     changes === void 0 ? null : (0, import_react39.createElement)(ChangesCard, { changes, actions }),
@@ -46840,7 +47152,7 @@ function stableChatRowBaseKey(row) {
     case "divider":
       return `${seg}divider:${row.time ?? ""}`;
     case "bot":
-      return `${seg}bot:${row.time ?? ""}`;
+      return `${seg}bot:${row.seq ?? row.time ?? ""}`;
     case "relay":
       return `${seg}relay:${row.reply?.botId ?? ""}:${row.reply?.kind ?? ""}:${row.time ?? row.reply?.time ?? ""}`;
     case "event":
@@ -46915,28 +47227,7 @@ var stableEventOpen = (row, selfId, otherId, actions) => {
   }
   return cached.value;
 };
-function resolveBotReactionKey(reactions, partSessionId, sessionId, row) {
-  const liveKey = row.turn !== void 0 || row.seq !== void 0 ? `${partSessionId}:${row.turn ?? ""}:${row.seq ?? ""}` : void 0;
-  const partTimeKey = `${partSessionId}:${row.time}`;
-  const legacyTimeKey = partSessionId !== sessionId ? `${sessionId}:${row.time}` : void 0;
-  if (reactions) {
-    if (liveKey && reactions[liveKey]) return liveKey;
-    if (reactions[partTimeKey]) return partTimeKey;
-    if (legacyTimeKey && reactions[legacyTimeKey]) return legacyTimeKey;
-  }
-  return liveKey ?? partTimeKey;
-}
-function resolvePostReactionKey(reactions, partSessionId, sessionId, row) {
-  const suffix = row.seq ?? row.time;
-  const partKey = `${partSessionId}:post:${suffix}`;
-  const legacyKey = partSessionId !== sessionId ? `${sessionId}:post:${suffix}` : void 0;
-  if (reactions) {
-    if (reactions[partKey]) return partKey;
-    if (legacyKey && reactions[legacyKey]) return legacyKey;
-  }
-  return partKey;
-}
-function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, reactions, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale }) {
+function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, claimedPostKeys, showSpeaker = true, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale }) {
   switch (row.kind) {
     case "divider":
       return (0, import_react39.createElement)(MemoPartLine, { key, time: row.time, locale });
@@ -46952,9 +47243,33 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, reaction
       return (0, import_react39.createElement)(WidgetCell, { key, sessionId, callId: row.callId, args: stableViewArgs(row), done: true, isError: false, roster, actions });
     case "bot": {
       const partSessionId = row.sessionId ?? sessionId;
-      const msgKey = useUi ? resolveBotReactionKey(reactions, partSessionId, sessionId, row) : void 0;
-      const bubbles = (0, import_react39.createElement)(MemoBubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? sessionId : void 0, msgKey, useUi, fold: FOLD_HUGE, textInteractionSource: true, locale });
-      const speaker = layoutOf(roster.prefs) === "flat" ? roster.byId[selfId] : void 0;
+      const reactionId = hasUi ? botReactionIdentity({
+        partSessionId,
+        sessionId,
+        roster,
+        seq: row.seq,
+        turn: row.turn,
+        step: row.step,
+        time: row.time
+      }) : null;
+      const bubbles = (0, import_react39.createElement)(MemoBubbles, {
+        key,
+        texts: row.texts,
+        roster,
+        selfId,
+        actions,
+        sessionId: hasUi ? sessionId : void 0,
+        anchorSessionId: partSessionId,
+        turn: row.turn,
+        messageId: sessionEventMessageId(row.seq),
+        msgKey: reactionId?.key,
+        legacyMsgKeys: reactionId?.legacy,
+        useUi: hasUi ? useUi : void 0,
+        fold: FOLD_HUGE,
+        textInteractionSource: true,
+        locale
+      });
+      const speaker = showSpeaker && layoutOf(roster.prefs) === "flat" ? roster.byId[selfId] : void 0;
       const reply = speaker ? (0, import_react39.createElement)(import_react39.Fragment, { key }, (0, import_react39.createElement)(SpeakerHead, { bot: speaker, time: row.time }), bubbles) : bubbles;
       return wrapBotReply ? wrapBotReply(reply, row.sessionId, key) : reply;
     }
@@ -46963,6 +47278,17 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, reaction
     case "post": {
       const partSessionId = row.sessionId ?? sessionId;
       const poster = roster.byId[row.botId] ?? stableFallbackBot(row, row.botId, row.name ?? t("a Bot"), row.color ?? "gray");
+      const reactionId = hasUi ? postReactionIdentity({
+        partSessionId,
+        sessionId,
+        roster,
+        seq: row.seq,
+        callId: row.callId,
+        index: row.relayIndex,
+        messageId: row.messageId,
+        time: row.time,
+        claimedKeys: claimedPostKeys
+      }) : null;
       return (0, import_react39.createElement)(MemoGroupMessage, {
         key,
         bot: poster,
@@ -46974,12 +47300,13 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, reaction
         sessionId,
         roster,
         actions,
-        msgKey: resolvePostReactionKey(reactions, partSessionId, sessionId, row),
+        msgKey: reactionId?.key,
+        legacyMsgKeys: reactionId?.legacy,
         time: row.time,
         duration: row.duration,
         claims: row.claims,
         changes: row.changes,
-        useUi,
+        useUi: hasUi ? useUi : void 0,
         whole: stableWhole(row, actions),
         locale,
         anchorSessionId: row.sessionId,
@@ -47011,8 +47338,8 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, reaction
 }
 function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: clock5 = false, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply }) {
   const selfId = roster.byId[sessionId]?.id;
+  const hasUi = typeof useUi === "function" && useUi !== NOOP_UI;
   const visit = useUi((state) => state?.visits?.[sessionId]);
-  const reactions = useUi((state) => state?.reactions);
   const locale = localeKey();
   const botRunCacheRef = (0, import_react39.useRef)(/* @__PURE__ */ new Map());
   const rows2 = (0, import_react39.useMemo)(() => {
@@ -47027,12 +47354,12 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
       } else if (item.kind === "bot") {
         const texts2 = [item.text];
         let end = item.time;
-        while (i + 1 < items.length && items[i + 1].kind === "bot" && (items[i + 1].sessionId ?? null) === (item.sessionId ?? null)) {
+        while (i + 1 < items.length && items[i + 1].kind === "bot" && (items[i + 1].sessionId ?? null) === (item.sessionId ?? null) && (item.seq !== void 0 || items[i + 1].seq !== void 0 ? items[i + 1].seq === item.seq : true)) {
           i += 1;
           texts2.push(items[i].text);
           end = items[i].time;
         }
-        const runKey = `${item.sessionId ?? ""}:${item.id ?? ""}:${item.turn ?? ""}:${item.seq ?? ""}:${item.time ?? ""}:${end ?? ""}:${texts2.length}`;
+        const runKey = `${item.sessionId ?? ""}:${item.id ?? ""}:${item.turn ?? ""}:${item.seq ?? ""}:${item.step ?? ""}:${item.time ?? ""}:${end ?? ""}:${texts2.length}`;
         const cached = prevCache.get(runKey);
         const same = cached && cached.texts.length === texts2.length && cached.texts.every((value, idx) => value === texts2[idx]);
         const merged = same ? cached : {
@@ -47040,6 +47367,7 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
           ...item.id !== void 0 ? { id: item.id } : {},
           ...item.turn !== void 0 ? { turn: item.turn } : {},
           ...item.seq !== void 0 ? { seq: item.seq } : {},
+          ...item.step !== void 0 ? { step: item.step } : {},
           kind: "bot",
           texts: texts2,
           time: item.time,
@@ -47054,6 +47382,17 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
     botRunCacheRef.current = nextCache;
     return out;
   }, [items]);
+  const claimedPostKeys = (0, import_react39.useMemo)(() => {
+    const claimed = /* @__PURE__ */ new Set();
+    for (const row of rows2) {
+      if (row.kind !== "post") continue;
+      const owner = row.sessionId ?? sessionId;
+      if (!owner) continue;
+      if (row.seq !== void 0 && row.seq !== null && row.seq !== "") claimed.add(`${owner}:post:${row.seq}`);
+      if (Number.isFinite(row.time)) claimed.add(`${owner}:post:${row.time}`);
+    }
+    return claimed;
+  }, [rows2, sessionId]);
   (0, import_react39.useEffect)(() => {
     if (!clock5 || typeof actions?.noteTurnTime !== "function") return;
     rows2.forEach((row, index) => {
@@ -47064,19 +47403,23 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
   }, [clock5, sessionId, rows2, actions]);
   let before;
   let newShown = false;
+  let prevBotRun = null;
   const seenKeys = /* @__PURE__ */ new Map();
   return rows2.flatMap((row) => {
     const baseKey = stableChatRowBaseKey(row);
     const count = seenKeys.get(baseKey) ?? 0;
     seenKeys.set(baseKey, count + 1);
     const key = count === 0 ? baseKey : `${baseKey}#${count}`;
-    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, reactions, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale });
     if (row.kind === "divider") {
       before = void 0;
-      return [shown];
+      prevBotRun = null;
+      return [chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, claimedPostKeys, showSpeaker: true, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale })];
     }
     const pause = clock5 && Number.isFinite(row.time) && (before === void 0 || row.time - before >= SEPARATOR_GAP_MS);
     if (Number.isFinite(row.end ?? row.time)) before = row.end ?? row.time;
+    const showSpeaker = row.kind !== "bot" || pause || prevBotRun === null || (row.sessionId ?? null) !== prevBotRun.sessionId || row.turn !== void 0 && prevBotRun.turn !== void 0 && row.turn !== prevBotRun.turn;
+    prevBotRun = row.kind === "bot" ? { sessionId: row.sessionId ?? null, turn: row.turn } : null;
+    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, claimedPostKeys, showSpeaker, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale });
     const showNew = clock5 && !newShown && unseenSince(visit, row.time);
     if (showNew) newShown = true;
     const out = [];
@@ -47110,13 +47453,17 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
   const hiddenTurns = roster.exchangeTurns[sessionId];
   const unreadOpening = useTurnClock((state) => {
     const first = openingTurn(state[sessionId], order, hiddenTurns);
-    return first?.turn === turn && unseenSince(visit, first.start) ? clockLabel(first.start) : "";
+    return first !== null && first.turn === turn && unseenSince(visit, first.start) ? clockLabel(first.start) : "";
   });
+  const renderEarlierAttachments = (0, import_react39.useCallback)(
+    (row) => (0, import_react39.createElement)(EarlierUserAttachments, { row, sessionId }),
+    [sessionId]
+  );
   const body = triggerBody();
   return unreadOpening ? (0, import_react39.createElement)(import_react39.Fragment, null, (0, import_react39.createElement)("div", { className: "bt-open-new" }, (0, import_react39.createElement)(NewDivider), (0, import_react39.createElement)("div", { className: "bt-time-sep", role: "separator" }, unreadOpening)), body) : body ?? (0, import_react39.createElement)(CellEmpty);
   function triggerBody() {
     if (source.kind === "bot") {
-      if (source.handoff === true) return (0, import_react39.createElement)(EarlierParts, { sessionId, roster, actions, openFile });
+      if (source.handoff === true) return (0, import_react39.createElement)(EarlierParts, { sessionId, roster, actions, openFile, useUi, renderUserAttachments: renderEarlierAttachments });
       if (source.role === "kickoff" || source.role === "room" || source.role === "goal" || source.role === "task-handoff" || source.role === "handback") return null;
       if (source.role === "secret" || deferred) return null;
       if (source.role === "note" || source.role === "cancelled" || source.silent === true) return null;
@@ -47128,6 +47475,15 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
         const poster = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t("a Bot"), color: "gray" };
         const file = source.length === void 0 ? void 0 : (data.content ?? []).find((block) => block?.type === "file")?.attachment;
         const text = stripHeader(contentText(data.content));
+        const postMessageId = typeof source.exchangeId === "string" && source.exchangeId !== "" ? `post:${source.exchangeId}` : void 0;
+        const reactionId = postReactionIdentity({
+          partSessionId: sessionId,
+          sessionId,
+          roster,
+          seq: data.seq ?? node.key,
+          messageId: postMessageId,
+          time: data.time
+        });
         return (0, import_react39.createElement)(GroupMessage, {
           bot: poster,
           text: file ? stripLongNote(text) : text,
@@ -47137,12 +47493,14 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
           sessionId,
           roster,
           actions,
-          msgKey: `${sessionId}:post:${data.seq ?? node.key}`,
+          msgKey: reactionId?.key,
+          legacyMsgKeys: reactionId?.legacy,
           useUi,
           time: data.time,
           claims: source.claims,
           anchorSessionId: sessionId,
           turn,
+          messageId: postMessageId,
           changes: source.changes,
           whole: file ? { length: source.length, load: () => actions.fileText(file) } : void 0
         });
@@ -47633,7 +47991,17 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
       if (reply.kind !== void 0) {
         return (0, import_react39.createElement)(RelayEvent, { key: `${reply.botId ?? reply.kind}-${index}`, reply, bot, room: room2, sessionId, actions, latestPaused: at2 === lastPausedIndex });
       }
-      return (0, import_react39.createElement)(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts: texts2, files, openFile, room: room2, sessionId, roster, actions, msgKey: callId ? `${sessionId}:${callId}:${index}` : void 0, useUi, time, duration, claims, changes });
+      const postMessageId = Number.isInteger(reply.roomSeq) ? `line:${reply.roomSeq}` : void 0;
+      const reactionId = postReactionIdentity({
+        partSessionId: sessionId,
+        sessionId,
+        roster,
+        callId,
+        index,
+        messageId: postMessageId,
+        time
+      });
+      return (0, import_react39.createElement)(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts: texts2, files, openFile, room: room2, sessionId, roster, actions, msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, messageId: postMessageId, useUi, time, duration, claims, changes });
     }),
     pending.map((id, at2) => {
       const bot = roster.byId[id];
@@ -48709,7 +49077,7 @@ body[data-ds-dark-theme] .bt-btask-btn.is-danger:hover:not(:disabled){background
 
 // src/client/activity-row.js
 var import_react41 = require("react");
-var import_react_dom8 = require("react-dom");
+var import_react_dom9 = require("react-dom");
 var PHRASE_HOLD_MS = 800;
 var drawPhrase = (pool) => t(pool[Math.min(pool.length - 1, Math.floor(Math.random() * pool.length))]);
 var rowVisible = ({ running, streaming, tools, relaying, bot, room: room2 }) => running && (!streaming || tools.length > 0) && !relaying && (bot !== void 0 || room2 !== void 0);
@@ -48996,7 +49364,7 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
     (0, import_react41.createElement)("span", { key: `${shown.key}:${shown.at}`, className: "bt-typing-label" }, (0, import_react41.createElement)(Shimmer, null, `${shown.text}…`)),
     elapsedAt > 0 ? (0, import_react41.createElement)(Elapsed, { key: "time", at: elapsedAt, className: "bt-typing-time" }) : null
   ];
-  return (0, import_react_dom8.createPortal)((0, import_react41.createElement)(
+  return (0, import_react_dom9.createPortal)((0, import_react41.createElement)(
     "div",
     {
       ref: rowRef,
@@ -50538,7 +50906,7 @@ var INBOX_CSS = `
 
 // src/client/sidebar.js
 var import_react47 = require("react");
-var import_react_dom9 = require("react-dom");
+var import_react_dom10 = require("react-dom");
 var MAX_COLLAPSE_RETRIES = 3;
 function useMarkedUnread(id, active, marked2, actions) {
   (0, import_react47.useEffect)(() => {
@@ -51099,7 +51467,7 @@ function useListGlide(listRef, layout, key) {
   }, [layout, key]);
 }
 function LeftColumn({ columnRef, mode, width, onGrip, leaving, children }) {
-  return (0, import_react_dom9.createPortal)((0, import_react47.createElement)(
+  return (0, import_react_dom10.createPortal)((0, import_react47.createElement)(
     "div",
     { ref: columnRef, className: "bt-leftcol", "data-left": mode, "data-leaving": leaving || void 0, "aria-hidden": leaving || void 0, style: { width: `${width}px` } },
     children,
@@ -51111,7 +51479,7 @@ function TitleToggle({ hidden, mode, onToggle }) {
   const titlebar = document.documentElement.hasAttribute("data-windows-titlebar");
   if (!titlebar && !hidden) return null;
   const label = t(hidden ? "Expand sidebar" : "Collapse sidebar");
-  return (0, import_react_dom9.createPortal)((0, import_react47.createElement)("button", {
+  return (0, import_react_dom10.createPortal)((0, import_react47.createElement)("button", {
     type: "button",
     className: titlebar ? "bt-title-toggle" : "bt-round bt-title-toggle",
     "data-left": mode,
@@ -51771,7 +52139,7 @@ function UpdateButton({ useUpdate, actions }) {
       "aria-expanded": open,
       onClick: toggle
     }, (0, import_react47.createElement)(CloudDownloadIcon, { done: phase === "installed" || phase === "updated" }), phase === "failed" || dshPhase === "failed" ? (0, import_react47.createElement)("span", { className: "bt-update-dot", "aria-hidden": true }) : null),
-    shown && box ? (0, import_react_dom9.createPortal)((0, import_react47.createElement)(
+    shown && box ? (0, import_react_dom10.createPortal)((0, import_react47.createElement)(
       "div",
       { className: "bt-update-pop", role: "dialog", "aria-label": update?.available || phase !== "idle" ? t("DS Bot update") : t("DSH update"), style: box, "data-leaving": leaving || void 0 },
       update?.available || phase !== "idle" ? (0, import_react47.createElement)(
@@ -51946,7 +52314,7 @@ function AccountLauncher({ seat = true, settingsOpen, actions }) {
       { ref: button, type: "button", className: "bt-account", "aria-label": t("Account"), "aria-haspopup": "menu", "aria-expanded": open, onClick: toggle },
       (0, import_react47.createElement)("span", { className: "bt-you", "aria-hidden": true }, (0, import_react47.createElement)(GearIcon))
     ),
-    open && box ? (0, import_react_dom9.createPortal)((0, import_react47.createElement)(
+    open && box ? (0, import_react_dom10.createPortal)((0, import_react47.createElement)(
       "div",
       { ref: menuRef, className: "bt-menu bt-menu-up bt-account-menu", role: "menu", "aria-label": t("Account"), style: box },
       confirm !== null ? (0, import_react47.createElement)(
@@ -53043,7 +53411,7 @@ function requestWindowReload({ reload, onBlocked } = {}) {
 
 // src/client/settings-preferences.js
 var import_react50 = require("react");
-var import_react_dom10 = require("react-dom");
+var import_react_dom11 = require("react-dom");
 var PREFERENCE_ITEMS = /* @__PURE__ */ new Set(["language", "transcript-view", "link-opening", "composer-enter", "performance-usage", "permission"]);
 var CHAT_CHOICES = {
   transcriptView: ["compact", "standard", "detailed", "verbose"],
@@ -53107,7 +53475,7 @@ function PreferenceSelect({ label, value, options, disabled, pick: pick2 }) {
         }
       }
     }, selected?.label ?? (options.length === 0 ? t("Loading…") : value ?? "")),
-    menu.shownPlace ? (0, import_react_dom10.createPortal)((0, import_react50.createElement)("div", {
+    menu.shownPlace ? (0, import_react_dom11.createPortal)((0, import_react50.createElement)("div", {
       ref: menu.menu,
       role: "menu",
       "aria-label": label,
@@ -58967,7 +59335,7 @@ var stringToBytes = qrcode.stringToBytes;
 
 // src/client/im-page.js
 var import_react61 = require("react");
-var import_react_dom11 = require("react-dom");
+var import_react_dom12 = require("react-dom");
 var BRAND = { telegram: "telegram", weixin: "wechat", qq: "qq", discord: "discord", slack: "slack" };
 var MONO = { feishu: "飞", dingtalk: "钉", wecom: "企" };
 var GUIDES = {
@@ -59056,7 +59424,7 @@ function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = fa
       (0, import_react61.createElement)("span", { className: "bt-model-name" }, bot?.name ?? room2?.name ?? t("Not bound")),
       (0, import_react61.createElement)(Caret)
     ),
-    shownPlace ? (0, import_react_dom11.createPortal)((0, import_react61.createElement)(
+    shownPlace ? (0, import_react_dom12.createPortal)((0, import_react61.createElement)(
       "div",
       { ref: menu, className: `bt-menu bt-model-menu bt-im-menu${shownPlace.bottom !== void 0 ? " bt-menu-up" : ""}`, role: "menu", "aria-label": label, style: shownPlace, "data-leaving": leaving || void 0 },
       rooms ? (0, import_react61.createElement)("button", { type: "button", role: "menuitemradio", "aria-checked": !bot && !room2, onClick: () => pick2(null) }, (0, import_react61.createElement)("span", { className: "bt-menu-label" }, t("Not bound")), (0, import_react61.createElement)(Tick2, { on: !bot && !room2 })) : null,
@@ -67283,7 +67651,7 @@ function createSessionStatusSource(ctx) {
 
 // src/client/settings-shell.js
 var import_react80 = require("react");
-var import_react_dom12 = require("react-dom");
+var import_react_dom13 = require("react-dom");
 var SETTINGS_CHILDREN = {
   "settings.launcher": { kind: "single", scope: "root" },
   "settings.trigger": { kind: "single", scope: "root" },
@@ -67563,7 +67931,7 @@ function SettingsShell(props) {
       reset: `${kept.page}:${kept.id ?? ""}`,
       onDismiss: () => actions.closeSettings?.(),
       actions
-    }, (0, import_react_dom12.createPortal)((0, import_react80.createElement)(SettingsDialog, {
+    }, (0, import_react_dom13.createPortal)((0, import_react80.createElement)(SettingsDialog, {
       page: kept.page,
       id: kept.id,
       roster,
@@ -67579,7 +67947,7 @@ function SettingsShell(props) {
       reset: `${rnKept.mode ?? "manual"}:${rnKept.current ?? roster.releaseNotes?.current ?? ""}`,
       onDismiss: () => actions.closeReleaseNotes?.(),
       actions
-    }, (0, import_react_dom12.createPortal)((0, import_react80.createElement)(ReleaseNotesDialog, {
+    }, (0, import_react_dom13.createPortal)((0, import_react80.createElement)(ReleaseNotesDialog, {
       mode: rnKept.mode ?? "manual",
       current: rnKept.current ?? roster.releaseNotes?.current ?? null,
       notesUrl: rnKept.notesUrl ?? updateNotesUrl,
@@ -68020,7 +68388,7 @@ function installFrameWatch(frame3) {
 
 // src/client/header.js
 var import_react81 = require("react");
-var import_react_dom13 = require("react-dom");
+var import_react_dom14 = require("react-dom");
 var GoArrow = () => (0, import_react81.createElement)("svg", { width: 14, height: 14, viewBox: "-12 -12 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react81.createElement)("path", { d: "M-7 0H7M2 -5L7 0L2 5" }));
 var MEMORY_NOTICE_MS = 3200;
 var noNews = (select) => select({});
@@ -68361,7 +68729,7 @@ function NewMessagePills({ sessionId, headRef, useSessions, useUi, useTurnClock 
     const scroller = document.querySelector("[data-bt-scroll]");
     if (scroller) newDividerIn(scroller)?.scrollIntoView({ block: "center", behavior: "smooth" });
   };
-  return (0, import_react_dom13.createPortal)(
+  return (0, import_react_dom14.createPortal)(
     (0, import_react81.createElement)(
       import_react81.Fragment,
       null,
@@ -68592,7 +68960,7 @@ function turnDetector({ loud = 0.12, quiet = 0.06, quietMs = 1200 } = {}) {
 
 // src/client/composer.js
 var import_react82 = require("react");
-var import_react_dom14 = require("react-dom");
+var import_react_dom15 = require("react-dom");
 var speechApi = () => window.SpeechRecognition ?? window.webkitSpeechRecognition;
 var keepComposerFocus = (event) => event.preventDefault();
 var WORD_EDGE = /[\p{L}\p{N}]/u;
@@ -69015,7 +69383,7 @@ function ComposerPlus({ sessionId, inputActions, useInput, useRoster, useWork, a
       onMouseDown: keepComposerFocus,
       onClick: toggle
     }, (0, import_react82.createElement)(PlusIcon)),
-    shown ? (0, import_react_dom14.createPortal)((0, import_react82.createElement)(
+    shown ? (0, import_react_dom15.createPortal)((0, import_react82.createElement)(
       "div",
       {
         ref: menu,
@@ -72798,7 +73166,7 @@ function rectsOverlap(a, b2) {
 
 // src/client/browser-pane.js
 var import_react95 = require("react");
-var import_react_dom15 = require("react-dom");
+var import_react_dom16 = require("react-dom");
 var PANEL_LINGER_MS = 300;
 var WIDTH_KEY = STORAGE.browserWidth;
 var DEFAULT_WIDTH = 520;
@@ -73827,7 +74195,7 @@ function BotPanel({ pane, leaving, room: room2, overlay, roster, actions, useSes
     leaving || overlay ? null : (0, import_react95.createElement)("div", { className: "bt-panel-grip", role: "separator", "aria-orientation": "vertical", "aria-label": t("Resize panel"), onPointerDown: startResize }),
     // Over the whole window while dragging: the cursor stays a resize cursor and the
     // pages underneath (the chat, the guest) see no pointer.
-    dragging ? (0, import_react_dom15.createPortal)((0, import_react95.createElement)("div", { className: "bt-drag-shield", "aria-hidden": true }), document.body) : null,
+    dragging ? (0, import_react_dom16.createPortal)((0, import_react95.createElement)("div", { className: "bt-drag-shield", "aria-hidden": true }), document.body) : null,
     hasStrip ? (0, import_react95.createElement)(PanelStrip, {
       bot,
       roomSubject,
@@ -74244,7 +74612,7 @@ var OPENING_CSS = `
 
 // src/client/overlays.js
 var import_react97 = require("react");
-var import_react_dom16 = require("react-dom");
+var import_react_dom17 = require("react-dom");
 var DIALOG_EXIT_MS2 = 160;
 var MENU_EXIT_MS4 = 120;
 var useDefaultFrame = () => ({ viewport: typeof window === "undefined" ? 0 : window.innerWidth, sidebarWidth: FALLBACK_SIDEBAR_WIDTH, collapsedWidth: 0 });
@@ -74411,7 +74779,7 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
     opening ? (0, import_react97.createElement)(
       OverlayBoundary,
       { name: "opening", reset: opening.id, notify: false },
-      (0, import_react_dom16.createPortal)((0, import_react97.createElement)(OpeningCover, { model: opening, column: layout.column, onNewSession: actions?.recoverOpening, onRetry: actions?.retryOpening }), document.body)
+      (0, import_react_dom17.createPortal)((0, import_react97.createElement)(OpeningCover, { model: opening, column: layout.column, onNewSession: actions?.recoverOpening, onRetry: actions?.retryOpening }), document.body)
     ) : null,
     pane ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "panel",
@@ -74420,43 +74788,43 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
       reset: `${roster.byId[pane.id]?.id ?? roster.roomsById[pane.id]?.id ?? pane.id}:${pane.view}:${pane.tab ?? ""}:${pane.side ?? ""}:${pane.task?.botId ?? ""}:${pane.task?.taskId ?? ""}:${workspace?.active ?? ""}`,
       onDismiss: () => actions.closePanel?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(BotPanel, { pane, leaving: shown === null, room: layout.room, overlay: layout.panel === "overlay", roster, actions, useSessions, useSessionStatus, useActivity, useWork, useComputer, useBrowserTabs, useBrowserPages, useBrowserHolds, workspace }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(BotPanel, { pane, leaving: shown === null, room: layout.room, overlay: layout.panel === "overlay", roster, actions, useSessions, useSessionStatus, useActivity, useWork, useComputer, useBrowserTabs, useBrowserPages, useBrowserHolds, workspace }), document.body)) : null,
     ui.newChat ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "new-chat",
       reset: `${ui.newChat}:${ui.newChatSection ?? ""}`,
       onDismiss: () => (actions.closeNewChat ?? actions.closeOverlay)?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(NewChat, { key: `${ui.newChat}:${ui.newChatSection ?? ""}`, mode: ui.newChat, sectionId: ui.newChatSection ?? null, paneLeft: layout.column, roster, actions }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(NewChat, { key: `${ui.newChat}:${ui.newChatSection ?? ""}`, mode: ui.newChat, sectionId: ui.newChatSection ?? null, paneLeft: layout.column, roster, actions }), document.body)) : null,
     ui.inbox === true && !ui.newChat ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "inbox",
       reset: "inbox",
       onDismiss: () => actions.closeInbox?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(InboxPane, { paneLeft: layout.column, roster, actions, useSessions, useWork, useComputer, useSessionStatus, useBotCompletions, useBrowserHolds, useBrowserTabs, useBrowserPages }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(InboxPane, { paneLeft: layout.column, roster, actions, useSessions, useWork, useComputer, useSessionStatus, useBotCompletions, useBrowserHolds, useBrowserTabs, useBrowserPages }), document.body)) : null,
     ui.palette ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "palette",
       reset: paletteToken,
       onDismiss: () => actions.closePalette?.(paletteToken),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(CommandPalette, { key: ui.palette.token, start: ui.palette.query, token: ui.palette.token, roster, actions, useSessions }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(CommandPalette, { key: ui.palette.token, start: ui.palette.query, token: ui.palette.token, roster, actions, useSessions }), document.body)) : null,
     ui.groupSearch && roster.roomsById[ui.groupSearch.roomId] ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "group-search",
       reset: groupSearchToken,
       onDismiss: () => actions.closeGroupSearch?.(groupSearchToken),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(GroupSearch, { key: ui.groupSearch.token, room: roster.roomsById[ui.groupSearch.roomId], roster, token: ui.groupSearch.token, actions }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(GroupSearch, { key: ui.groupSearch.token, room: roster.roomsById[ui.groupSearch.roomId], roster, token: ui.groupSearch.token, actions }), document.body)) : null,
     ui.exchange ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "exchange",
       reset: Array.isArray(ui.exchange) ? ui.exchange.join(":") : String(ui.exchange),
       onDismiss: () => (actions.closeExchange ?? actions.closeOverlay)?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(ExchangeDialog, { pair: ui.exchange, paneLeft: layout.column, roster, actions, useWork }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(ExchangeDialog, { pair: ui.exchange, paneLeft: layout.column, roster, actions, useWork }), document.body)) : null,
     ui.voice ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "voice",
       reset: ui.voice,
       onDismiss: () => actions.closeVoice?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(VoiceMode, { key: ui.voice, sessionId: ui.voice, paneLeft: layout.column, roster, actions, useSessions, useSessionStatus }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(VoiceMode, { key: ui.voice, sessionId: ui.voice, paneLeft: layout.column, roster, actions, useSessions, useSessionStatus }), document.body)) : null,
     menu ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "menu",
       active: !menuLeaving,
@@ -74464,7 +74832,7 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
       reset: `${menu.kind ?? ""}:${menu.id}:${menu.x}:${menu.y}`,
       onDismiss: () => actions.closeMenu?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(ContextMenu, { key: `${menu.kind ?? ""}:${menu.id}:${menu.x}:${menu.y}`, menu, roster, actions, useWork, leaving: menuLeaving }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(ContextMenu, { key: `${menu.kind ?? ""}:${menu.id}:${menu.x}:${menu.y}`, menu, roster, actions, useWork, leaving: menuLeaving }), document.body)) : null,
     settings ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "settings",
       active: !settingsLeaving,
@@ -74472,7 +74840,7 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
       reset: `${settings.page}:${settings.id ?? ""}`,
       onDismiss: () => actions.closeSettings?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(SettingsDialog, { page: settings.page, id: settings.id, roster, actions, useUpdate, dsh, leaving: settingsLeaving }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(SettingsDialog, { page: settings.page, id: settings.id, roster, actions, useUpdate, dsh, leaving: settingsLeaving }), document.body)) : null,
     owner ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "memory",
       active: !memoryLeaving,
@@ -74480,14 +74848,14 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
       reset: owner.id,
       onDismiss: () => actions.closeMemory?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(MemoryDialog, { key: owner.id, owner, actions, leaving: memoryLeaving }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(MemoryDialog, { key: owner.id, owner, actions, leaving: memoryLeaving }), document.body)) : null,
     noticeOpen ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "telemetry-notice",
       active: !noticeLeaving,
       notify: false,
       onDismiss: () => setNoticeDismissed(true),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(TelemetryNotice, { actions, leaving: noticeLeaving, onDone: () => setNoticeDismissed(true) }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(TelemetryNotice, { actions, leaving: noticeLeaving, onDone: () => setNoticeDismissed(true) }), document.body)) : null,
     releaseNotesOpen ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "release-notes",
       active: !releaseNotesLeaving,
@@ -74495,7 +74863,7 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
       reset: `${releaseNotesOpen.mode ?? "manual"}:${releaseNotesOpen.current ?? rnCurrent ?? ""}`,
       onDismiss: closeReleaseNotes,
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(ReleaseNotesDialog, {
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(ReleaseNotesDialog, {
       mode: releaseNotesOpen.mode ?? "manual",
       current: releaseNotesOpen.current ?? rnCurrent,
       notesUrl: releaseNotesOpen.notesUrl ?? updateNotesUrl,
@@ -77800,9 +78168,14 @@ function apply(ctx) {
         return { ...state, visits };
       });
     },
-    toggleReaction: (key, index, emoji) => {
-      const reactions = reactionStore.update((saved) => toggleReaction(saved, key, index, emoji), ui.getSnapshot().reactions);
+    toggleReaction: (key, index, emoji, legacyKeys2) => {
+      const reactions = reactionStore.update((saved) => toggleReaction(migrateReactionKeys(saved, key, legacyKeys2), key, index, emoji), ui.getSnapshot().reactions);
       ui.set((state) => ({ ...state, reactions }));
+    },
+    migrateReactions: (key, legacyKeys2) => {
+      const current2 = ui.getSnapshot().reactions;
+      const reactions = reactionStore.update((saved) => migrateReactionKeys(saved, key, legacyKeys2), current2);
+      if (reactions !== current2) ui.set((state) => ({ ...state, reactions }));
     },
     clearUnread: (id) => writeUnread(id, false)
   };

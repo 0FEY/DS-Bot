@@ -17,6 +17,7 @@ import { lookOf, toolState } from '../../../ds-bot/src/client/mark.js'
 import { messageJumpTarget } from '../../../ds-bot/src/client/message-jump.js'
 import { needsIdleSample } from '../../../ds-bot/src/client/polling.js'
 import { createQuestionDrafts } from '../../../ds-bot/src/client/question-draft.js'
+import { migrateReactionKeys } from '../../../ds-bot/src/client/reaction-key.js'
 import { noteLeft, setUnread, sharedMap, toggleReaction } from '../../../ds-bot/src/client/shared-map.js'
 import { createSource, EMPTY_ROSTER, indexRoster } from '../../../ds-bot/src/client/sources.js'
 import { requestPreparation } from '../../../ds-bot/src/client/speech.js'
@@ -1280,9 +1281,14 @@ export function createTeam() {
         return { ...state, visits }
       })
     },
-    toggleReaction: (key, index, emoji) => {
-      const reactions = reactionStore.update(saved => toggleReaction(saved, key, index, emoji), ui.getSnapshot().reactions)
+    toggleReaction: (key, index, emoji, legacyKeys) => {
+      const reactions = reactionStore.update(saved => toggleReaction(migrateReactionKeys(saved, key, legacyKeys), key, index, emoji), ui.getSnapshot().reactions)
       ui.set(state => ({ ...state, reactions }))
+    },
+    migrateReactions: (key, legacyKeys) => {
+      const current = ui.getSnapshot().reactions
+      const reactions = reactionStore.update(saved => migrateReactionKeys(saved, key, legacyKeys), current)
+      if (reactions !== current) ui.set(state => ({ ...state, reactions }))
     },
     // The window has no DSH status bar, so the Bot's details show its figures.
     runStats: botId => call('run-stats', { botId }),

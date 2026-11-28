@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
+import { claimsFor } from '../node_modules/ds-bot/src/host/claims.js'
+import { roomItems } from '../node_modules/ds-bot/src/host/mobile.js'
 
 const { outputFiles } = await build({
   stdin: {
@@ -13,6 +18,8 @@ const { outputFiles } = await build({
       export { SessionTranscript } from './app/ui/src/session-chat.js'
       export { adaptRoomItem } from './app/ui/src/chat-transcript.js'
       export { ChatRows, EarlierParts } from './ds-bot/src/client/cells.js'
+      export { migrateReactionKeys } from './ds-bot/src/client/reaction-key.js'
+      export { toggleReaction } from './ds-bot/src/client/shared-map.js'
       export { ClassicQuestionDock, clearClassicQuestionProgress } from './app/ui/src/classic-questions.js'
       export { ClassicPlanCard } from './app/ui/src/classic-plan-view.js'
       export { Composer } from './app/ui/src/composer-area.js'
@@ -154,6 +161,8 @@ const {
   SessionTranscript,
   adaptRoomItem,
   ChatRows,
+  migrateReactionKeys,
+  toggleReaction,
   ClassicQuestionDock,
   clearClassicQuestionProgress,
   ClassicPlanCard,
@@ -297,14 +306,21 @@ test('W6 PR D: Bot DM foreground approvals belong only to ApprovalDock when dock
   assert.match(textOf(headerNullish.render()), /waiting for your approval/i)
 })
 
-test('W6 PR D: current segment renders ask_back & answer, hides silent/note/cancelled; group claims & reaction continuity/migration + earlier-part Reply target active sessionId', () => {
-  const bot1 = { id: 'b1', name: 'Chief', sessionId: 'b1-part2' }
+test('W6 PR D: current segment renders ask_back & answer, hides silent/note/cancelled; real object claims render end-to-end; unified reaction identity + multi-rollover migration + earlier-part Reply target active sessionId', (t) => {
+  const bot1 = { id: 'b1', name: 'Chief', sessionId: 'b1-part3', parts: ['b1-part1', 'b1-part2'] }
   const bot2 = { id: 'b2', name: 'Writer', sessionId: 'b2' }
-  const room = { id: 'r1', name: 'Launch', members: ['b1', 'b2'], sessionId: 'r1-part2' }
-  const roster = { ready: true, bots: [bot1, bot2], byId: { b1: bot1, 'b1-part2': bot1, b2: bot2 }, rooms: [room], roomsById: { r1: room, 'r1-part2': room }, prefs: {} }
+  const room = { id: 'r1', name: 'Launch', members: ['b1', 'b2'], sessionId: 'r1-part2', ownParts: ['r1-part1'] }
+  const roster = {
+    ready: true,
+    bots: [bot1, bot2],
+    byId: { b1: bot1, 'b1-part1': bot1, 'b1-part2': bot1, 'b1-part3': bot1, b2: bot2 },
+    rooms: [room],
+    roomsById: { r1: room, 'r1-part1': room, 'r1-part2': room },
+    prefs: {},
+  }
 
   const log = {
-    header: { id: 'b1-part2', cwd: '/repo' },
+    header: { id: 'b1-part3', cwd: '/repo' },
     events: [
       { type: 'user/message', seq: 1, time: 100, data: { turn: 1, source: { kind: 'bot', role: 'ask_back', senderSessionId: 'b2', senderName: 'Writer' }, content: [{ type: 'text', text: '?' }] } },
       { type: 'user/message', seq: 2, time: 200, data: { turn: 2, source: { kind: 'bot', role: 'answer', senderSessionId: 'b2', senderName: 'Writer' }, content: [{ type: 'text', text: '!' }] } },
@@ -314,12 +330,12 @@ test('W6 PR D: current segment renders ask_back & answer, hides silent/note/canc
     ],
     writing: null,
   }
-  const rows = buildSessionRows(log, roster, 'b1-part2')
+  const rows = buildSessionRows(log, roster, 'b1-part3')
   assert.deepEqual(plain(rows.map(r => r.eventKind)), ['ask_back', 'answer'], 'silent, note, and cancelled events must produce 0 rows in current segment')
 
   const tx = mount(SessionTranscript, {
     log,
-    sessionId: 'b1-part2',
+    sessionId: 'b1-part3',
     bot: bot1,
     roster,
     actions: { openExchange() {}, openFile() {} },
@@ -332,67 +348,109 @@ test('W6 PR D: current segment renders ask_back & answer, hides silent/note/canc
   assert.equal(txText.includes('Note from'), false)
   assert.equal(txText.includes('Cancelled by'), false)
 
-  // Group adaptRoomItem forwards claims.
-  const adapted = adaptRoomItem({
-    kind: 'bot',
-    id: 5,
-    sessionId: 'part-old',
-    botId: 'b2',
-    name: 'Writer',
-    text: 'Done',
-    time: 500,
-    claims: [{ kind: 'file', path: 'out.md' }],
+  // Real host `claimsFor` -> `roomItems` -> desktop `adaptRoomItem` -> `ChatRows` / `GroupMessage` -> `claimLines`.
+  const claimsDir = mkdtempSync(join(tmpdir(), 'ds-bot-app-claims-'))
+  t.after(() => rmSync(claimsDir, { recursive: true, force: true }))
+  const replyText = '正在导出报告到 [report](./out/report.pptx)，稍后汇报。'
+  const realClaims = claimsFor({ text: replyText, base: claimsDir, worked: false, subagents: false, runningJobs: 0, calledPeer: false })
+  assert.deepEqual(realClaims, { missingFiles: ['./out/report.pptx'], inProgress: true })
+  const hostRoomItems = roomItems([
+    { type: 'turn/start', seq: 1, time: 490, data: { turn: 1 } },
+    { type: 'tool/call', seq: 2, time: 495, data: { callId: 'call-g1', name: 'group_relay' } },
+    {
+      type: 'tool/result',
+      seq: 3,
+      time: 500,
+      data: {
+        message: {
+          toolCallId: 'call-g1',
+          content: [{ type: 'text', text: JSON.stringify({ replies: [{ botId: 'b2', name: 'Writer', text: replyText, time: 500, roomSeq: 12, claims: realClaims }] }) }],
+        },
+      },
+    },
+  ]).items
+  const adapted = adaptRoomItem({ ...hostRoomItems[0], sessionId: 'r1-part2' })
+  assert.deepEqual(plain(adapted.claims), { missingFiles: ['./out/report.pptx'], inProgress: true })
+  const claimsView = mount(ChatRows, {
+    items: [adapted],
+    sessionId: 'r1-part2',
+    roster,
+    actions: { openSession() {}, quote() {} },
+    useUi: s => s({}),
   })
-  assert.deepEqual(plain(adapted.claims), [{ kind: 'file', path: 'out.md' }])
+  const claimsText = textOf(claimsView.render())
+  assert.match(claimsText, /No background work detected/, 'desktop group transcript must render real object-shaped inProgress claim')
+  assert.match(claimsText, /File not found: \.\/out\/report\.pptx/, 'desktop group transcript must render real object-shaped missingFiles claim')
+  // Malformed/empty claims objects or arrays are ignored cleanly.
+  assert.equal(adaptRoomItem({ kind: 'bot', id: 6, botId: 'b2', text: 'Ok', time: 501, claims: {} }).claims, undefined)
+  assert.equal(adaptRoomItem({ kind: 'bot', id: 7, botId: 'b2', text: 'Ok', time: 502, claims: ['invalid'] }).claims, undefined)
 
-  // Reactions: post-rollover `${partSessionId}:${turn}:${seq}` survives rollover, legacy `${sessionId}:${time}` & `${sessionId}:post:${seq}` remain visible, and Reply quotes into current active sessionId.
+  // Reactions: canonical `${partSessionId}:msg:${seq}` survives rollover on BOTH first and non-first consecutive bot messages,
+  // legacy keys (including 2+ rollovers ago under `b1-part2:2000` when active is `b1-part3`) recover and migrate idempotently,
+  // and Reply quotes into current active sessionId.
   const quoted = []
+  const uiState = {
+    reactions: {
+      'b1-part1:msg:14': { 0: ['🔥'] },
+      'b1-part1:msg:18': { 0: ['✅'] },
+      'b1-part2:2000': { 0: ['❤️'] }, // saved 2 rollovers ago while b1-part2 was current for a b1-part1 message
+    },
+  }
+  const reactionActions = {
+    quote: (sid, text) => quoted.push([sid, text]),
+    toggleReaction: (key, index, emoji, legacyKeys) => {
+      uiState.reactions = toggleReaction(migrateReactionKeys(uiState.reactions, key, legacyKeys), key, index, emoji)
+    },
+    migrateReactions: (key, legacyKeys) => {
+      uiState.reactions = migrateReactionKeys(uiState.reactions, key, legacyKeys)
+    },
+  }
   const botRows = mount(ChatRows, {
     items: [
-      { kind: 'bot', sessionId: 'b1-part1', turn: 2, seq: 14, text: 'Rolled-over reply', time: 1000 },
+      { kind: 'bot', sessionId: 'b1-part1', turn: 2, seq: 14, step: 1, text: 'Step 1 reply', time: 1000 },
+      { kind: 'bot', sessionId: 'b1-part1', turn: 2, seq: 18, step: 2, text: 'Step 2 non-first reply', time: 1100 },
       { kind: 'user', sessionId: 'b1-part1', text: 'Next', time: 1500 },
-      { kind: 'bot', sessionId: 'b1-part1', turn: 3, seq: 20, text: 'Legacy reacted reply', time: 2000 },
+      { kind: 'bot', sessionId: 'b1-part1', turn: 3, seq: 20, step: 1, text: 'Legacy reacted reply', time: 2000 },
     ],
-    sessionId: 'b1-part2',
+    sessionId: 'b1-part3',
     roster,
-    actions: { quote: (sid, text) => quoted.push([sid, text]), react() {} },
-    useUi: s => s({
-      reactions: {
-        'b1-part1:2:14': { 0: ['🔥'] },
-        'b1-part2:2000': { 0: ['❤️'] },
-      },
-    }),
+    actions: reactionActions,
+    useUi: s => s(uiState),
   })
   const botTree = botRows.render()
   const botText = textOf(botTree)
-  assert.match(botText, /🔥/, 'reaction added on live segment (${partSessionId}:${turn}:${seq}) must survive rollover')
-  assert.match(botText, /❤️/, 'legacy reaction under ${sessionId}:${time} must stay visible')
+  assert.match(botText, /🔥/, 'canonical reaction on first bot message must survive rollover')
+  assert.match(botText, /✅/, 'canonical reaction on non-first consecutive bot message must survive rollover')
+  assert.match(botText, /❤️/, 'legacy reaction from 2+ rollovers ago must stay visible')
+  assert.deepEqual(plain(uiState.reactions['b1-part1:msg:20']), { 0: ['❤️'] }, 'legacy reaction must migrate into canonical key')
+  assert.equal(Object.hasOwn(uiState.reactions, 'b1-part2:2000'), false, 'migrated legacy key must be removed')
   const replyBtns = all(botTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Reply')
-  assert.ok(replyBtns.length >= 1, 'earlier-part Bot messages must render Reply button')
+  assert.equal(replyBtns.length, 3, 'every earlier-part Bot message must render Reply button')
   replyBtns[0].props.onClick()
-  assert.deepEqual(quoted[0], ['b1-part2', 'Rolled-over reply'], 'Reply on earlier-part Bot message must target current active sessionId')
+  assert.deepEqual(quoted[0], ['b1-part3', 'Step 1 reply'], 'Reply on earlier-part Bot message must target current active sessionId')
 
+  const groupUiState = {
+    reactions: {
+      'r1-part2:post:1': { 0: ['🎉'] },
+      'r1-part2:post:9': { 0: ['🙌'] },
+    },
+  }
   const groupRows = mount(ChatRows, {
     items: [
-      { kind: 'post', sessionId: 'r1-part1', seq: 1, botId: 'b2', text: 'Part 1 reply', time: 1000 },
-      { kind: 'post', sessionId: 'r1-part2', seq: 1, botId: 'b2', text: 'Part 2 reply', time: 2000 },
+      { kind: 'post', sessionId: 'r1-part1', seq: 1, botId: 'b2', text: 'Part 1 unreacted reply', time: 1000 },
+      { kind: 'post', sessionId: 'r1-part2', seq: 1, botId: 'b2', text: 'Part 2 reacted reply', time: 2000 },
       { kind: 'post', sessionId: 'r1-part1', seq: 9, botId: 'b2', text: 'Legacy post', time: 3000 },
     ],
     sessionId: 'r1-part2',
     roster,
-    actions: { react() {} },
-    useUi: s => s({
-      reactions: {
-        'r1-part1:post:1': { 0: ['👍'] },
-        'r1-part2:post:1': { 0: ['🎉'] },
-        'r1-part2:post:9': { 0: ['🙌'] },
-      },
-    }),
+    actions: { openSession() {}, quote() {}, toggleReaction() {}, migrateReactions() {} },
+    useUi: s => s(groupUiState),
   })
-  const groupText = textOf(groupRows.render())
-  assert.match(groupText, /👍/)
-  assert.match(groupText, /🎉/)
-  assert.match(groupText, /🙌/, 'legacy group reaction under ${sessionId}:post:${seq} must stay visible')
+  const groupTree = groupRows.render()
+  const groupPosts = all(groupTree, n => n.props?.className === 'bt-group-msg')
+  assert.equal(textOf(groupPosts[0]).includes('🎉'), false, 'part 1 seq=1 must NOT collide with part 2 seq=1 reaction')
+  assert.match(textOf(groupPosts[1]), /🎉/)
+  assert.match(textOf(groupPosts[2]), /🙌/, 'uncontested legacy group reaction under ${sessionId}:post:${seq} must stay visible')
 })
 
 test('W6 PR D: Classic question card persists progress across chat switches, renders Markdown detail, pre-selects Recommended, and single-select does not auto-submit on click', async () => {
@@ -470,20 +528,21 @@ test('W6 PR D: Classic question card persists progress across chat switches, ren
       { id: 'm2', question: 'Q2', options: [{ label: 'X (Recommended)' }, { label: 'Y' }] },
     ],
   }
-  let connState = 'live'
+  // Real desktop `connection` source shape from `app/ui/src/team.js:112` (`status: 'connected'|'reconnecting'|'error'`).
+  let connSnapshot = { status: 'connected', error: null, code: null }
   let qList = [multiEntry]
   const multiDock = mount(ClassicQuestionDock, {
     sessionId: 's1',
     useUserQuestions: s => s(qList),
     useRoster: s => s(roster),
-    useConnection: s => s({ state: connState }),
+    useConnection: s => s(connSnapshot),
     actions,
   })
   let mTree = multiDock.render()
   const submitBtnQ1 = all(mTree, n => n.type === 'button' && n.props?.className === 'bt-q-submit')[0]
   assert.equal(textOf(submitBtnQ1), 'Next question', 'Q1 must show Next question even when every question has (Recommended)')
 
-  // Advance to Q2, pick Y, then simulate transient disconnect (empty list while reconnecting) -> selection survives!
+  // Advance to Q2, pick Y, then simulate transient disconnects (`reconnecting` AND `error` with empty list) -> selection survives!
   submitBtnQ1.props.onClick()
   mTree = multiDock.render()
   const q2Opts = all(mTree, n => n.type === 'button' && n.props?.className === 'bt-q-opt')
@@ -491,14 +550,31 @@ test('W6 PR D: Classic question card persists progress across chat switches, ren
   mTree = multiDock.render()
   assert.match(textOf(all(mTree, n => n.type === 'button' && n.props?.className === 'bt-q-submit')[0]), /Submit \(2\/2\)/)
 
-  connState = 'reconnecting'
+  connSnapshot = { status: 'reconnecting', error: null, code: null }
   qList = []
   multiDock.render()
-  connState = 'live'
+  connSnapshot = { status: 'error', error: 'Feed disconnected', code: 'NET' }
+  multiDock.render()
+  connSnapshot = { status: 'connected', error: null, code: null }
   qList = [multiEntry]
   mTree = multiDock.render()
   const restoredQ2Opts = all(mTree, n => n.type === 'button' && n.props?.className === 'bt-q-opt')
-  assert.equal(restoredQ2Opts[1].props['aria-pressed'], true, 'in-progress multi-question selection must survive transient reconnect')
+  assert.equal(restoredQ2Opts[1].props['aria-pressed'], true, 'in-progress multi-question selection must survive reconnecting/error disconnects')
+
+  // When genuinely connected and the question resolves (list empties), the draft IS pruned.
+  qList = []
+  multiDock.render()
+  qList = [multiEntry]
+  const freshMultiDock = mount(ClassicQuestionDock, {
+    sessionId: 's1',
+    useUserQuestions: s => s(qList),
+    useRoster: s => s(roster),
+    useConnection: s => s(connSnapshot),
+    actions,
+  })
+  mTree = freshMultiDock.render()
+  assert.equal(textOf(all(mTree, n => n.type === 'button' && n.props?.className === 'bt-q-submit')[0]), 'Next question',
+    'resolved question while connected must prune stored progress back to fresh Q1')
 })
 
 test('W6 PR D: ClassicPlanCard open state updates when status transitions, and Classic slash command ignores stale results after session switch', async () => {

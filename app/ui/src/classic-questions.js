@@ -434,20 +434,20 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
         }, total > 1 ? t('Submit ({answered}/{total})', { answered: answeredCount, total }) : t('Submit')))))
 }
 
-const NO_CONN_HOOK = selector => selector({ state: 'live' })
+const NO_CONN_HOOK = selector => selector({ status: 'connected' })
 
 export function ClassicQuestionDock({ sessionId, useUserQuestions, useRoster, useConnection = NO_CONN_HOOK, actions, readOnly = false }) {
   const list = useUserQuestions?.(items => (Array.isArray(items) ? items : [])) ?? []
   const enterToSend = useRoster(state => sendsOnEnter(state.prefs))
-  const connState = useConnection(state => state?.state ?? 'live')
+  const connected = useConnection(state => (state?.status ?? 'connected') === 'connected')
   useEffect(() => {
     // Do not wipe in-progress answers on transient disconnects when the feed drops `list` temporarily.
-    if (connState !== 'live' || classicQuestionProgress.size === 0) return
+    if (!connected || classicQuestionProgress.size === 0) return
     const activeKeys = new Set(list.map(item => item?.callId ?? item?.id).filter(Boolean))
     for (const key of classicQuestionProgress.keys()) {
       if (!activeKeys.has(key)) classicQuestionProgress.delete(key)
     }
-  }, [list, connState])
+  }, [list, connected])
   const entry = useMemo(
     () => list.find(item => item?.sessionId === sessionId && item.kind !== 'plan-review'),
     [list, sessionId],
