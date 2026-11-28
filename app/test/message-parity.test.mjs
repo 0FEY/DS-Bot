@@ -1135,6 +1135,66 @@ test('W6 Markdown details: CJK punctuation strong, single-tilde disabled, and ma
       }),
     }
     assert.equal(serializeMathCopySelection(plainSel, mdRoot), null)
+
+    // Selection across math + code block toolbar + Markdown table skips toolbar chrome and separates cells with \t.
+    const richFrag = document.createElement('div')
+    const p = document.createElement('p')
+    p.appendChild(document.createTextNode('Formula '))
+    const m1 = document.createElement('span')
+    m1.setAttribute('data-math-inline', '')
+    m1.setAttribute('data-tex', 'E = mc^2')
+    m1.textContent = 'E=mc2'
+    p.appendChild(m1)
+    richFrag.appendChild(p)
+    const codeWrap = document.createElement('div')
+    codeWrap.className = 'md-code'
+    const bar = document.createElement('div')
+    bar.className = 'md-code-bar'
+    const langSpan = document.createElement('span')
+    langSpan.className = 'md-code-lang'
+    langSpan.textContent = 'js'
+    const copyBtn = document.createElement('button')
+    copyBtn.className = 'md-copy'
+    copyBtn.textContent = 'Copy'
+    bar.appendChild(langSpan)
+    bar.appendChild(copyBtn)
+    const pre = document.createElement('pre')
+    pre.textContent = 'const x = 1'
+    codeWrap.appendChild(bar)
+    codeWrap.appendChild(pre)
+    richFrag.appendChild(codeWrap)
+    const table = document.createElement('table')
+    const tr1 = document.createElement('tr')
+    const th1 = document.createElement('th'); th1.textContent = 'A'
+    const th2 = document.createElement('th'); th2.textContent = 'B'
+    tr1.appendChild(th1); tr1.appendChild(th2)
+    const tr2 = document.createElement('tr')
+    const td1 = document.createElement('td'); td1.textContent = '1'
+    const td2 = document.createElement('td')
+    const m2 = document.createElement('span')
+    m2.setAttribute('data-math-inline', '')
+    m2.setAttribute('data-tex', 'y')
+    m2.textContent = 'y'
+    td2.appendChild(m2)
+    tr2.appendChild(td1); tr2.appendChild(td2)
+    table.appendChild(tr1); table.appendChild(tr2)
+    richFrag.appendChild(table)
+    const richSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: mdRoot,
+        startContainer: mdRoot,
+        endContainer: mdRoot,
+        cloneContents: () => richFrag,
+      }),
+    }
+    const richOut = serializeMathCopySelection(richSel, mdRoot)
+    assert.equal(richOut.includes('jsCopy'), false, `copy must skip code toolbar chrome, got: ${JSON.stringify(richOut)}`)
+    assert.equal(richOut.includes('Copy'), false, `copy must skip buttons, got: ${JSON.stringify(richOut)}`)
+    assert.ok(richOut.includes('const x = 1'), 'code content is preserved')
+    assert.ok(richOut.includes('A\tB'), `table header cells must be tab-separated, got: ${JSON.stringify(richOut)}`)
+    assert.ok(richOut.includes('1\t$y$'), `table body cells with math must be tab-separated, got: ${JSON.stringify(richOut)}`)
   } finally {
     view.unmount()
   }
@@ -1229,7 +1289,7 @@ test('W6 assistant image blocks and cumulative turn thinking duration work acros
     view.unmount()
   }
 
-  // 2. Paginated turn missing its start fetches authoritative cumulative thinking duration from host.
+  // 2. Paginated multi-step turn missing its start deduplicates and caches `thinking` RPC across rows and remounts.
   const slicedLog = {
     header: { cwd: '/repo' },
     events: [
@@ -1237,8 +1297,16 @@ test('W6 assistant image blocks and cumulative turn thinking duration work acros
         seq: 20, time: 9000, type: 'assistant/message',
         data: {
           turn: 3, step: 2,
-          message: { content: [{ type: 'reasoning', text: 'Later step' }, { type: 'text', text: 'Done' }] },
+          message: { content: [{ type: 'reasoning', text: 'Middle step' }] },
           stream: [{ type: 'reasoning-chunks', time0: 8000, dt: [1000], texts: ['x'] }],
+        },
+      },
+      {
+        seq: 21, time: 11000, type: 'assistant/message',
+        data: {
+          turn: 3, step: 3,
+          message: { content: [{ type: 'reasoning', text: 'Later step' }, { type: 'text', text: 'Done' }] },
+          stream: [{ type: 'reasoning-chunks', time0: 10000, dt: [1000], texts: ['y'] }],
         },
       },
     ],
@@ -1254,10 +1322,27 @@ test('W6 assistant image blocks and cumulative turn thinking duration work acros
   }))
   try {
     await flush(40)
-    assert.equal(thinkingRpcCalls.length, 1)
+    assert.equal(thinkingRpcCalls.length, 1, 'multiple rows in the same paginated turn share 1 thinking RPC')
     assert.deepEqual(plain(thinkingRpcCalls[0]), { sessionId: 'b1', turn: 3 })
-    assert.ok(slicedView.host.querySelector('.bt-think-time')?.textContent.includes('9s'))
+    const slicedTimes = Array.from(slicedView.host.querySelectorAll('.bt-think-time')).map(el => el.textContent)
+    assert.ok(slicedTimes.some(txt => txt.includes('9s')), `primary thinking row shows cumulative 9s, got ${slicedTimes.join(', ')}`)
+    assert.equal(slicedTimes.filter(txt => txt.includes('9s')).length, 1, 'cumulative turn total is shown once on primary/final reasoning row, not duplicated on every step')
   } finally {
     slicedView.unmount()
+  }
+  // Remounting same session/turn reuses cached thinking duration with zero extra RPCs.
+  const remountedView = mountDom(React.createElement(SessionTranscript, {
+    log: slicedLog,
+    sessionId: 'b1',
+    bot: roster.byId.b1,
+    roster,
+    actions,
+    classic: false,
+  }))
+  try {
+    await flush(40)
+    assert.equal(thinkingRpcCalls.length, 1, 'remounting same paginated turn hits shared LRU cache')
+  } finally {
+    remountedView.unmount()
   }
 })

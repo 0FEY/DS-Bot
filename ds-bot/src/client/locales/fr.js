@@ -1,6 +1,7 @@
 // French (fr) localization for DS Bot client and DSH settings namespaces.
 
 export const FR = {
+  'Could not copy the message': 'Impossible de copier le message',
   'Reconnecting…': 'Reconnexion…',
   'Reconnect': 'Reconnecter',
   'Waiting to confirm…': 'En attente de confirmation…',

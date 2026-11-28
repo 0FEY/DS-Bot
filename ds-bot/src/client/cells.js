@@ -259,7 +259,7 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
   }, [panel, tick])
   const copy = async () => {
     try {
-      if (!await writeClipboard(text)) throw new Error('Could not copy the message')
+      if (!await writeClipboard(text)) throw new Error(t('Could not copy the message'))
       setCopied(true)
       setTimeout(() => setCopied(false), 1000)
     } catch (error) {

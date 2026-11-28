@@ -1,6 +1,7 @@
 // Korean (ko) localization for DS Bot client and DSH settings namespaces.
 
 export const KO = {
+  'Could not copy the message': '메시지를 복사할 수 없습니다',
   'Reconnecting…': '다시 연결하는 중…',
   'Reconnect': '다시 연결',
   'Waiting to confirm…': '확인 대기 중…',

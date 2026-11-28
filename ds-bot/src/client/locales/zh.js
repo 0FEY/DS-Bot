@@ -1,6 +1,7 @@
 // Simplified Chinese (zh) localization for DS Bot client and host messages.
 
 export const ZH = {
+  'Could not copy the message': '无法复制消息',
   'Reconnecting…': '正在重新连接…',
   'Reconnect': '重新连接',
   'Waiting to confirm…': '等待确认…',

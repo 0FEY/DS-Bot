@@ -180,7 +180,7 @@ function leadingNewlines(text, start) {
  * blockquotes), and inline backtick spans completely untouched, calling
  * `onProseChar(text, i, out, quoteDepth)` for non-code characters.
  */
-function walkMarkdownProse(text, onProseChar) {
+function walkMarkdownProse(text, onProseChar, { skipMath = false } = {}) {
   const out = []
   let i = 0
   let segStart = 0
@@ -191,6 +191,8 @@ function walkMarkdownProse(text, onProseChar) {
   let fenceChar = ''
   let fenceLen = 0
   let fenceQuoteDepth = 0
+  let mathFenceLen = 0
+  let mathFenceQuoteDepth = 0
 
   const flushSeg = (end) => {
     if (end > segStart) out.push(text.slice(segStart, end))
@@ -211,6 +213,11 @@ function walkMarkdownProse(text, onProseChar) {
         fenceQuoteDepth = 0
       }
 
+      if (mathFenceLen > 0 && quoteDepth < mathFenceQuoteDepth) {
+        mathFenceLen = 0
+        mathFenceQuoteDepth = 0
+      }
+
       if (fenceChar !== '') {
         if (col <= 3) {
           const ch = text[firstNonWs]
@@ -222,6 +229,22 @@ function walkMarkdownProse(text, onProseChar) {
               fenceLen = 0
               fenceQuoteDepth = 0
             }
+          }
+        }
+        i = lineEnd
+        lineStart = true
+        prevLineBlank = isBlank
+        prevQuoteDepth = quoteDepth
+        continue
+      }
+
+      if (mathFenceLen > 0) {
+        if (col <= 3 && text[firstNonWs] === '$') {
+          let count = 0
+          while (firstNonWs + count < lineEnd && text[firstNonWs + count] === '$') count += 1
+          if (count >= mathFenceLen && text.slice(firstNonWs + count, lineEnd).trim() === '') {
+            mathFenceLen = 0
+            mathFenceQuoteDepth = 0
           }
         }
         i = lineEnd
@@ -274,6 +297,16 @@ function walkMarkdownProse(text, onProseChar) {
             lineStart = true
             continue
           }
+        } else if (ch === '$') {
+          let count = 0
+          while (firstNonWs + count < lineEnd && text[firstNonWs + count] === '$') count += 1
+          if (count >= 2 && text.slice(firstNonWs + count, lineEnd).trim() === '') {
+            mathFenceLen = count
+            mathFenceQuoteDepth = quoteDepth
+            i = lineEnd
+            lineStart = true
+            continue
+          }
         }
       }
 
@@ -298,6 +331,28 @@ function walkMarkdownProse(text, onProseChar) {
       continue
     }
 
+    // Optionally skip inline `$...$` and inline `$$...$$` math spans using the same
+    // delimiter rules as `escapeCurrencyDollars` / `remark-math`.
+    if (skipMath && ch === '$') {
+      if (text[i + 1] === '$') {
+        const limit = findParagraphEnd(text, i + 2)
+        let j = i + 2
+        let closed = -1
+        while (j + 1 < limit) {
+          if (text[j] === '\\') { j += 2; continue }
+          if (text[j] === '$' && text[j + 1] === '$') { closed = j + 2; break }
+          j += 1
+        }
+        i = closed !== -1 ? closed : i + 2
+        continue
+      }
+      const closer = findNextSingleDollar(text, i + 1, true)
+      if (closer) {
+        i = closer.index + 1
+        continue
+      }
+    }
+
     const beforeLen = out.length
     const next = onProseChar(text, i, out, prevQuoteDepth, flushSeg)
     if (next > i) {
@@ -318,49 +373,82 @@ function walkMarkdownProse(text, onProseChar) {
   return out.join('')
 }
 
-export const CJK_STRONG_SENTINEL = '\u200A'
 const CJK_LETTER_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
 const CJK_PUNCT_SYM_RE = /[\p{P}\p{S}]/u
+const CJK_STRONG_SPACE = '\u200A'
+const CJK_STRONG_TAG_BASE = '\uE000\uE001'
+const CJK_STRONG_SKIP_NODES = new Set(['code', 'inlineCode', 'math', 'inlineMath', 'html', 'definition', 'yaml', 'toml'])
+
+function codePointBefore(str, index) {
+  if (index <= 0) return ''
+  const lo = str.charCodeAt(index - 1)
+  if (lo >= 0xDC00 && lo <= 0xDFFF && index >= 2) {
+    const hi = str.charCodeAt(index - 2)
+    if (hi >= 0xD800 && hi <= 0xDBFF) return str.slice(index - 2, index)
+  }
+  return str[index - 1]
+}
+
+function codePointAtPos(str, index) {
+  if (index >= str.length) return ''
+  const cp = str.codePointAt(index)
+  return String.fromCodePoint(cp)
+}
+
+function chooseUnusedTag(text) {
+  let tag = CJK_STRONG_TAG_BASE
+  while (text.includes(tag)) tag += '\uE002'
+  return tag
+}
 
 /**
- * Inserts a transient Unicode `Zs` space sentinel (`\u200A`) at CJK+punctuation emphasis
- * boundaries (e.g. `这是**“重要”**内容`) outside code blocks and inline code spans so
- * CommonMark's flanking rules pair `**...**` accurately; `remarkStripCjkStrongSentinel`
- * removes every inserted sentinel from parsed AST text nodes so copied text stays exact.
+ * Block-local preprocessing for CJK punctuation-flanking `**strong**` (e.g. `这是**“重要”**内容`,
+ * `𠀀**「增补字」**𠀁`). Uses a collision-free private-use tag paired with `\u200A` (`Zs` space)
+ * so user-authored `\u200A` is never stripped or used as a global short-circuit, and skips
+ * code blocks, inline code, flow `$$...$$`, and inline `$...$` math spans.
+ * Returns `{ source, tag }` where `tag` is `null` if no marker was injected.
  */
 export function prepareCjkStrong(text) {
-  if (typeof text !== 'string' || !text.includes('**') || !CJK_LETTER_RE.test(text) || text.includes(CJK_STRONG_SENTINEL)) {
-    return text
+  if (typeof text !== 'string' || !text.includes('**') || !CJK_LETTER_RE.test(text)) {
+    return { source: text ?? '', tag: null }
   }
-  return walkMarkdownProse(text, (src, i, out, _quoteDepth, flushSeg) => {
+  const tag = chooseUnusedTag(text)
+  const beforeMarker = `${tag}${CJK_STRONG_SPACE}`
+  const afterMarker = `${CJK_STRONG_SPACE}${tag}`
+  let injected = false
+  const source = walkMarkdownProse(text, (src, i, out, _quoteDepth, flushSeg) => {
     const ch = src[i]
     if (ch === '\\' && i + 1 < src.length) return i + 2
     if (ch !== '*') return i
     let run = 1
     while (i + run < src.length && src[i + run] === '*') run += 1
     if (run !== 2 && run !== 3) return i + run
-    const prev = i > 0 ? src[i - 1] : ''
-    const next = i + run < src.length ? src[i + run] : ''
+    const prev = codePointBefore(src, i)
+    const next = codePointAtPos(src, i + run)
     const needBefore = prev !== '' && next !== '' && CJK_LETTER_RE.test(prev) && CJK_PUNCT_SYM_RE.test(next)
     const needAfter = prev !== '' && next !== '' && CJK_PUNCT_SYM_RE.test(prev) && CJK_LETTER_RE.test(next)
     if (!needBefore && !needAfter) return i + run
+    injected = true
     flushSeg(i)
-    out.push(`${needBefore ? CJK_STRONG_SENTINEL : ''}${src.slice(i, i + run)}${needAfter ? CJK_STRONG_SENTINEL : ''}`)
+    out.push(`${needBefore ? beforeMarker : ''}${src.slice(i, i + run)}${needAfter ? afterMarker : ''}`)
     return i + run
-  })
+  }, { skipMath: true })
+  return { source, tag: injected ? tag : null }
 }
 
 /**
- * Remark plugin paired with `prepareCjkStrong`: strips transient `\u200A` sentinels from
- * prose text nodes after CommonMark emphasis parsing completes.
+ * Remark plugin paired with `prepareCjkStrong`: removes ONLY the exact `tag + \u200A` /
+ * `\u200A + tag` markers injected for the current block, leaving user-authored `\u200A`
+ * completely intact.
  */
-export function remarkStripCjkStrongSentinel() {
-  const SKIP = new Set(['code', 'inlineCode', 'math', 'inlineMath', 'html', 'definition', 'yaml', 'toml'])
+export function remarkStripCjkStrongTag(tag) {
+  if (!tag) return () => {}
+  const beforeMarker = `${tag}${CJK_STRONG_SPACE}`
+  const afterMarker = `${CJK_STRONG_SPACE}${tag}`
   function walk(node) {
-    if (!node || typeof node !== 'object') return
-    if (SKIP.has(node.type)) return
-    if (node.type === 'text' && typeof node.value === 'string' && node.value.includes(CJK_STRONG_SENTINEL)) {
-      node.value = node.value.replaceAll(CJK_STRONG_SENTINEL, '')
+    if (!node || typeof node !== 'object' || CJK_STRONG_SKIP_NODES.has(node.type)) return
+    if (node.type === 'text' && typeof node.value === 'string' && node.value.includes(tag)) {
+      node.value = node.value.replaceAll(beforeMarker, '').replaceAll(afterMarker, '')
       return
     }
     if (Array.isArray(node.children)) {
@@ -652,6 +740,20 @@ export const MathExpression = memo(function MathExpression({ tex, display = fals
 })
 
 const BLOCK_COPY_TAGS = new Set(['ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'TR', 'UL'])
+const COPY_SKIP_TAGS = new Set(['BUTTON', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'])
+
+function isCopyIgnoredElement(el) {
+  if (!el || el.nodeType !== 1) return false
+  if (COPY_SKIP_TAGS.has(el.tagName)) return true
+  if (typeof el.getAttribute === 'function') {
+    if (el.getAttribute('aria-hidden') === 'true') return true
+    if (el.hasAttribute?.('data-copy-ignore')) return true
+    const cls = el.getAttribute('class') ?? ''
+    if (/(?:^|\s)(?:md-code-bar|md-copy|md-code-lang|bt-tools|bt-tool)(?:\s|$)/.test(cls)) return true
+  }
+  if (el.style?.userSelect === 'none') return true
+  return false
+}
 
 function closestMathElement(node, boundary) {
   let cur = node
@@ -680,7 +782,19 @@ function extractPlainText(node, state) {
     if (state) state.touchedMath = true
     return formatCopiedMath(node)
   }
+  if (node.nodeType === 1 && isCopyIgnoredElement(node)) return ''
   if (node.nodeType === 1 && node.tagName === 'BR') return '\n'
+  if (node.nodeType === 1 && node.tagName === 'TR') {
+    const cells = []
+    const children = node.childNodes ?? []
+    for (let i = 0; i < children.length; i += 1) {
+      const child = children[i]
+      if (child.nodeType === 1 && (child.tagName === 'TD' || child.tagName === 'TH')) {
+        cells.push(extractPlainText(child, state).replace(/\n+/g, ' '))
+      }
+    }
+    if (cells.length > 0) return cells.join('\t')
+  }
   const parts = []
   const children = node.childNodes ?? []
   for (let i = 0; i < children.length; i += 1) {

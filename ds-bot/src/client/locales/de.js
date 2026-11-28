@@ -1,6 +1,7 @@
 // German (de) localization for DS Bot client and DSH settings namespaces.
 
 export const DE = {
+  'Could not copy the message': 'Nachricht konnte nicht kopiert werden',
   'Reconnecting…': 'Verbindung wird wiederhergestellt…',
   'Reconnect': 'Neu verbinden',
   'Waiting to confirm…': 'Warte auf Bestätigung…',

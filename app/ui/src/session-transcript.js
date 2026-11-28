@@ -807,9 +807,18 @@ function buildCommittedRows(events, roster, sessionId) {
   for (const [turn, bucket] of turnReasoningTotals) {
     if (!bucket.timed) continue
     const hasStart = startsAtZero || turnStarts.has(turn) || (minSeenTurn !== undefined && minSeenTurn < turn)
-    for (const row of bucket.rows) {
+    let primaryIdx = -1
+    for (let idx = bucket.rows.length - 1; idx >= 0; idx -= 1) {
+      if (bucket.rows[idx].reasoning !== '') {
+        primaryIdx = idx
+        break
+      }
+    }
+    for (let idx = 0; idx < bucket.rows.length; idx += 1) {
+      const row = bucket.rows[idx]
       row.turnReasoningMs = bucket.ms
       row.turnHasStart = hasStart
+      row.isPrimaryTurnThinking = idx === primaryIdx
     }
   }
 

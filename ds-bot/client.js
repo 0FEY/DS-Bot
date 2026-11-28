@@ -49,6 +49,7 @@ var ZH, HOST_ERRORS, HOST_ZH;
 var init_zh = __esm({
   "src/client/locales/zh.js"() {
     ZH = {
+      "Could not copy the message": "无法复制消息",
       "Reconnecting…": "正在重新连接…",
       "Reconnect": "重新连接",
       "Waiting to confirm…": "等待确认…",
@@ -3267,6 +3268,7 @@ var JA, HOST_ERRORS_JA, DSH_JA;
 var init_ja = __esm({
   "src/client/locales/ja.js"() {
     JA = {
+      "Could not copy the message": "メッセージをコピーできませんでした",
       "Reconnecting…": "再接続中…",
       "Reconnect": "再接続",
       "Waiting to confirm…": "確認待ち…",
@@ -6958,6 +6960,7 @@ var KO, HOST_ERRORS_KO, DSH_KO;
 var init_ko = __esm({
   "src/client/locales/ko.js"() {
     KO = {
+      "Could not copy the message": "메시지를 복사할 수 없습니다",
       "Reconnecting…": "다시 연결하는 중…",
       "Reconnect": "다시 연결",
       "Waiting to confirm…": "확인 대기 중…",
@@ -10694,6 +10697,7 @@ var ES, HOST_ERRORS_ES, DSH_ES;
 var init_es = __esm({
   "src/client/locales/es.js"() {
     ES = {
+      "Could not copy the message": "No se pudo copiar el mensaje",
       "Reconnecting…": "Reconectando…",
       "Reconnect": "Reconectar",
       "Waiting to confirm…": "Esperando confirmación…",
@@ -14430,6 +14434,7 @@ var FR, HOST_ERRORS_FR, DSH_FR;
 var init_fr = __esm({
   "src/client/locales/fr.js"() {
     FR = {
+      "Could not copy the message": "Impossible de copier le message",
       "Reconnecting…": "Reconnexion…",
       "Reconnect": "Reconnecter",
       "Waiting to confirm…": "En attente de confirmation…",
@@ -18121,6 +18126,7 @@ var DE, HOST_ERRORS_DE, DSH_DE;
 var init_de = __esm({
   "src/client/locales/de.js"() {
     DE = {
+      "Could not copy the message": "Nachricht konnte nicht kopiert werden",
       "Reconnecting…": "Verbindung wird wiederhergestellt…",
       "Reconnect": "Neu verbinden",
       "Waiting to confirm…": "Warte auf Bestätigung…",
@@ -46251,7 +46257,7 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
   }, [panel, tick]);
   const copy2 = async () => {
     try {
-      if (!await (0, import_dsh_client_ui_primitives.writeClipboard)(text)) throw new Error("Could not copy the message");
+      if (!await (0, import_dsh_client_ui_primitives.writeClipboard)(text)) throw new Error(t("Could not copy the message"));
       setCopied(true);
       setTimeout(() => setCopied(false), 1e3);
     } catch (error) {

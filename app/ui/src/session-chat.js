@@ -790,24 +790,77 @@ function SpeakerHead({ bot, time }) {
     Number.isFinite(time) ? h('span', { className: 'bt-group-time', title: clockLabel(time) }, messageClock(time)) : null)
 }
 
-function AssistantImages({ images, sessionId, parent, mode, ancestors }) {
-  if (!Array.isArray(images) || images.length === 0) return null
-  return h('div', { className: 'dsb-asst-images' }, images.map((block, index) => {
-    const file = block?.attachment
-      ? block.attachment
-      : (typeof block?.data === 'string' && typeof block?.mediaType === 'string'
-        ? { name: block.name || t('Image'), previewUrl: buildImageUrl(block.mediaType, block.data, { blob: false }).url }
-        : null)
-    if (!file) return null
-    return h(UserImageThumb, {
-      key: file.attachmentId ?? file.previewUrl ?? `asst-img:${index}`,
-      sessionId,
-      parent,
-      mode,
-      ancestors,
-      attachment: file,
+const INLINE_IMAGE_MIME_RE = /^image\/[a-z\d.+-]+$/i
+const MAX_TURN_THINKING_CACHE = 500
+const turnThinkingCache = new Map()
+const turnThinkingInflight = new Map()
+
+function readCachedTurnThinking(key) {
+  if (!turnThinkingCache.has(key)) return undefined
+  const value = turnThinkingCache.get(key)
+  turnThinkingCache.delete(key)
+  turnThinkingCache.set(key, value)
+  return value
+}
+
+function writeCachedTurnThinking(key, ms) {
+  if (turnThinkingCache.has(key)) turnThinkingCache.delete(key)
+  turnThinkingCache.set(key, ms)
+  if (turnThinkingCache.size > MAX_TURN_THINKING_CACHE) {
+    const oldest = turnThinkingCache.keys().next().value
+    if (oldest !== undefined) turnThinkingCache.delete(oldest)
+  }
+}
+
+function fetchTurnThinkingMs(sessionId, turn) {
+  const key = `${sessionId}:${turn}`
+  const cached = readCachedTurnThinking(key)
+  if (cached !== undefined) return Promise.resolve(cached)
+  const inflight = turnThinkingInflight.get(key)
+  if (inflight) return inflight
+  const promise = Promise.resolve(call('thinking', { sessionId, turn }))
+    .then((res) => {
+      const ms = Number.isFinite(res?.ms) ? res.ms : undefined
+      if (ms !== undefined) writeCachedTurnThinking(key, ms)
+      return ms
     })
-  }))
+    .catch(() => undefined)
+    .finally(() => {
+      if (turnThinkingInflight.get(key) === promise) turnThinkingInflight.delete(key)
+    })
+  turnThinkingInflight.set(key, promise)
+  return promise
+}
+
+function AssistantImages({ images, sessionId, parent, mode, ancestors }) {
+  const files = useMemo(() => {
+    if (!Array.isArray(images) || images.length === 0) return []
+    const out = []
+    for (let index = 0; index < images.length; index += 1) {
+      const block = images[index]
+      if (block?.attachment) {
+        out.push({ key: block.attachment.attachmentId ?? `asst-img:${index}`, file: block.attachment })
+      } else if (
+        typeof block?.data === 'string'
+        && block.data !== ''
+        && typeof block?.mediaType === 'string'
+        && INLINE_IMAGE_MIME_RE.test(block.mediaType)
+      ) {
+        const previewUrl = buildImageUrl(block.mediaType, block.data, { blob: false }).url
+        out.push({ key: `asst-inline:${index}:${block.name ?? ''}:${block.data.length}`, file: { name: block.name || t('Image'), previewUrl } })
+      }
+    }
+    return out
+  }, [images])
+  if (files.length === 0) return null
+  return h('div', { className: 'dsb-asst-images' }, files.map(({ key, file }) => h(UserImageThumb, {
+    key,
+    sessionId,
+    parent,
+    mode,
+    ancestors,
+    attachment: file,
+  })))
 }
 
 const AssistantRow = memo(function AssistantRow({
@@ -831,25 +884,28 @@ const AssistantRow = memo(function AssistantRow({
   const hasActivity = row.activity.length > 0
   const hasTexts = row.texts.length > 0
   const hasImages = Array.isArray(row.images) && row.images.length > 0
+  // Only the primary (final) reasoning row in a multi-step turn displays the cumulative turn total;
+  // earlier steps show their own step duration so a 2-step turn does not repeat the same total twice.
+  const showCumulativeTurnMs = row.isPrimaryTurnThinking !== false
   // When a multi-step turn was sliced by window pagination (`turnHasStart === false`),
-  // fetch the host's exact cumulative turn thinking duration so the settled total is never undercounted.
-  const needHostThinkingMs = hasThinking && !row.thinkingLive && !classic && row.turnHasStart === false && Number.isInteger(row.turn) && Boolean(sessionId)
-  const [fetchedTurnMs, setFetchedTurnMs] = useState(undefined)
+  // fetch the host's exact cumulative turn thinking duration via a shared per-turn LRU cache + inflight dedup.
+  const needHostThinkingMs = hasThinking && !row.thinkingLive && !classic && showCumulativeTurnMs && row.turnHasStart === false && Number.isInteger(row.turn) && Boolean(sessionId)
+  const thinkingKey = needHostThinkingMs ? `${sessionId}:${row.turn}` : ''
+  const [fetchedTurnMs, setFetchedTurnMs] = useState(() => (thinkingKey ? readCachedTurnThinking(thinkingKey) : undefined))
   useEffect(() => {
     if (!needHostThinkingMs) { setFetchedTurnMs(undefined); return undefined }
-    const control = typeof AbortController === 'function' ? new AbortController() : null
+    const cached = readCachedTurnThinking(thinkingKey)
+    if (cached !== undefined) { setFetchedTurnMs(cached); return undefined }
     let alive = true
-    void Promise.resolve(call('thinking', { sessionId, turn: row.turn }, control?.signal))
-      .then((res) => {
-        if (alive && Number.isFinite(res?.ms)) setFetchedTurnMs(res.ms)
-      })
-      .catch(() => {})
-    return () => { alive = false; control?.abort() }
-  }, [needHostThinkingMs, sessionId, row.turn, row.seq])
+    void fetchTurnThinkingMs(sessionId, row.turn).then((ms) => {
+      if (alive && ms !== undefined) setFetchedTurnMs(ms)
+    })
+    return () => { alive = false }
+  }, [needHostThinkingMs, thinkingKey, sessionId, row.turn])
   if (!hasThinking && !hasActivity && !hasTexts && !hasImages) return null
   const rawLiveAt = row.thinkingLive ? thinkingAt?.[row.attemptId ?? 'live'] : undefined
   const liveAt = typeof rawLiveAt === 'number' ? rawLiveAt - (row.priorReasoningMs ?? 0) : undefined
-  const settledThinkingMs = fetchedTurnMs ?? row.turnReasoningMs ?? row.reasoningMs
+  const settledThinkingMs = showCumulativeTurnMs ? (fetchedTurnMs ?? row.turnReasoningMs ?? row.reasoningMs) : row.reasoningMs
   const imageNodes = hasImages ? h(AssistantImages, { images: row.images, sessionId, parent, mode, ancestors }) : null
   if (classic) {
     const combinedText = row.texts.join('\n\n')

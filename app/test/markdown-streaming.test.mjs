@@ -922,9 +922,113 @@ test('W6 Markdown additions (CJK punctuation strong, single-tilde off, local ima
     streamed.render(h(MarkdownText, { text: doc, streaming: true, labels }))
     streamed.render(h(MarkdownText, { text: doc, streaming: false, labels }))
     assert.equal(fold(streamed.container.innerHTML), expected, 'W6 Markdown additions match settled DOM byte-for-byte')
-    assert.equal(streamed.container.innerHTML.includes('\u200A'), false, 'transient CJK strong sentinel is completely stripped from DOM')
   } finally {
     streamed.unmount()
+  }
+})
+
+test('W6 review guard: U+200A preserved, math untouched, $$ containing fence markers never diverges, and seeded CJK/math/U+200A fuzz stays 100% identical', async () => {
+  await ensureKatex()
+  const fold = html => html.replace(/>\n</g, '><')
+  const pad = 'Introductory prose long enough to cross the 512-byte streaming split threshold cleanly. '.repeat(7).trim()
+
+  // Repro 1: Real U+200A in a later paragraph must survive untouched and never disable CJK strong in earlier blocks.
+  const hairDoc = `${pad}\n\n这是**“重要”**内容，以及𠀀**「增补字」**𠀁。\n\n另一个段落包含\u200A字符。`
+  const hairSettled = mounted()
+  hairSettled.render(h(MarkdownText, { text: hairDoc, streaming: false, labels }))
+  const hairExpected = fold(hairSettled.container.innerHTML)
+  assert.ok(hairSettled.container.textContent.includes('\u200A'), 'user-authored U+200A must be preserved verbatim')
+  assert.deepEqual(Array.from(hairSettled.container.querySelectorAll('strong')).map(el => el.textContent), ['“重要”', '「增补字」'])
+  hairSettled.unmount()
+  const hairStreamed = mounted()
+  try {
+    for (let at = 17; at < hairDoc.length; at += 17) {
+      hairStreamed.render(h(MarkdownText, { text: hairDoc.slice(0, at), streaming: true, labels }))
+    }
+    hairStreamed.render(h(MarkdownText, { text: hairDoc, streaming: false, labels }))
+    assert.equal(fold(hairStreamed.container.innerHTML), hairExpected, 'U+200A doc must match settled DOM byte-for-byte')
+  } finally {
+    hairStreamed.unmount()
+  }
+
+  // Repro 2: Math spans with CJK+`**` never get corrupted, and `$$` containing `~~~` or ``` never breaks later blocks.
+  const mathFenceDoc = [
+    pad,
+    '',
+    '行内公式 $中文**+1$ 不应改变。',
+    '',
+    '$$',
+    '中文**+1',
+    '~~~',
+    '```',
+    '$$',
+    '',
+    '后续段落这是**“正常加粗”**内容。',
+  ].join('\n')
+  const mfSettled = mounted()
+  mfSettled.render(h(MarkdownText, { text: mathFenceDoc, streaming: false, labels }))
+  const mfExpected = fold(mfSettled.container.innerHTML)
+  const texVals = Array.from(mfSettled.container.querySelectorAll('[data-tex]')).map(el => el.getAttribute('data-tex'))
+  assert.ok(texVals.every(v => !v.includes('\u200A')), `math data-tex must never contain U+200A: ${JSON.stringify(texVals)}`)
+  assert.ok(texVals.some(v => v.includes('中文**+1')), 'math content with ** must stay literal')
+  assert.deepEqual(Array.from(mfSettled.container.querySelectorAll('strong')).map(el => el.textContent), ['“正常加粗”'])
+  mfSettled.unmount()
+  const mfStreamed = mounted()
+  try {
+    for (let at = 19; at < mathFenceDoc.length; at += 19) {
+      mfStreamed.render(h(MarkdownText, { text: mathFenceDoc.slice(0, at), streaming: true, labels }))
+    }
+    mfStreamed.render(h(MarkdownText, { text: mathFenceDoc, streaming: false, labels }))
+    assert.equal(fold(mfStreamed.container.innerHTML), mfExpected, '$$ with fence markers must match settled DOM byte-for-byte')
+  } finally {
+    mfStreamed.unmount()
+  }
+
+  // Seeded differential fuzz guard (400 random docs mixing **, ~, CJK punctuation, U+200A, math, code).
+  let seed = 0x2542cafe
+  const nextRand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return seed / 0x100000000
+  }
+  const pick = arr => arr[Math.floor(nextRand() * arr.length)]
+  const blocks = [
+    '这是**“重要”**内容，还有**（说明）**与**「含`code`标题」**。',
+    '𠀀**“非BMP”**𠀁和**「开头」**文字，还有末尾**（结束）**。',
+    '用户文本包含\u200A窄空格与**“加粗”**共存。',
+    '单波浪号~100ms~到~200ms，而~~真删除~~保留。',
+    '行内公式 $中文**+1$ 和 $E = mc^2$ 与价格 $5 和 $10。',
+    '$$\n中文**+1\n~~~\n```js\n$$',
+    '```js\nconst s = "这是**“代码”**和\u200A"\n```',
+    '转义星号 \\*\\*“字面”\\*\\* 与混合 **普通粗体** 文本。',
+    '> 引用段落：这是**“引用内加粗”**与\u200A字符。',
+    '- 列表项：这是**（第一项）**内容\n- 第二项：~约50%~ 与 $x+1$',
+  ]
+  for (let i = 0; i < 400; i += 1) {
+    const count = 2 + Math.floor(nextRand() * 4)
+    const parts = [pad]
+    for (let k = 0; k < count; k += 1) parts.push(pick(blocks))
+    const full = `${parts.join('\n\n')}\n`
+
+    const sView = mounted()
+    sView.render(h(MarkdownText, { text: full, streaming: false, labels }))
+    const expectedHtml = fold(sView.container.innerHTML)
+    const hairCountExpected = (full.match(/\u200A/g) ?? []).length
+    const hairCountActual = (sView.container.textContent.match(/\u200A/g) ?? []).length
+    assert.equal(hairCountActual, hairCountExpected, `fuzz #${i} must preserve exact U+200A count`)
+    sView.unmount()
+
+    const stView = mounted()
+    try {
+      let at = 0
+      while (at < full.length) {
+        at += 23 + Math.floor(nextRand() * 97)
+        stView.render(h(MarkdownText, { text: full.slice(0, at), streaming: true, labels }))
+      }
+      stView.render(h(MarkdownText, { text: full, streaming: false, labels }))
+      assert.equal(fold(stView.container.innerHTML), expectedHtml, `W6 CJK/math/U+200A fuzz mismatch #${i}`)
+    } finally {
+      stView.unmount()
+    }
   }
 })
 
