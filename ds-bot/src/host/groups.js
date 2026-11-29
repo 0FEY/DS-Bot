@@ -32,7 +32,7 @@ import {
   isWorkTool,
 } from './constants.js'
 import { searchGroupBook } from './group-search.js'
-import { extractClaimKeys, normalizeGoalKey, stripLeadingMentions } from './handoffs.js'
+import { extractClaimKeys, mergeDuplicateRevision, normalizeGoalKey, stripLeadingMentions } from './handoffs.js'
 import { parseBook } from './ledger.js'
 import {
   addressedMembers,
@@ -943,40 +943,19 @@ export function install(rt) {
     // `delegate_work` and group `@mention` entry points.
     const goalKey = normalizeGoalKey(stripLeadingMentions(String(goalText ?? '')))
     const claimKeys = extractClaimKeys(String(goalText ?? ''))
-    return handle.transaction(() => {
+    const outcome = handle.transaction(() => {
       // Dedup FIRST, before any caller barrier or child work is created: a callee already
       // executing this exact task must not be scheduled again, and no orphaned caller work
-      // may be left behind when every callee is a duplicate.
+      // may be left behind when every callee is a duplicate. Both the duplicate scan AND
+      // cycle detection run before ANY mutation (no revise rows, no caller barrier), so a
+      // cycle rejection leaves zero side effects.
       const duplicates = []
       const admitted = []
       if (typeof rt.scanDuplicateAdmission === 'function') {
         for (const peer of callees) {
-          const scan = rt.scanDuplicateAdmission(handle, { calleeBotId: peer.id, goalKey, claimKeys })
+          const scan = rt.scanDuplicateAdmission(handle, { calleeBotId: peer.id, goalKey, claimKeys, callerBotId })
           if (scan.collision !== undefined) {
-            const existing = scan.collision.work
-            if (existing !== undefined && existing.botId === peer.id && existing.roomId !== room.id && typeof goalText === 'string' && goalText.trim() !== '') {
-              // Merge the mention text as a revision of the existing execution: it is
-              // already working on exactly this, so the input joins that single execution
-              // instead of spawning a parallel one (#2359). For a duplicate inside the
-              // same room the mention is already in the room log the callee reads, so no
-              // revision is needed (and one would only churn the room orchestration).
-              try {
-                handle.receiveMessage({
-                  workId: existing.workId,
-                  kind: 'revise',
-                  dedupKey: `room-revise:${randomUUID()}`,
-                  senderBotId: callerBotId,
-                  bodyPreview: String(goalText).replace(/\s+/g, ' ').trim().slice(0, 400),
-                  payload: {
-                    role: 'revise',
-                    text: stripLeadingMentions(String(goalText)).trim(),
-                    renderedText: `[Update from ${callerBot?.name ?? 'a teammate'} in "${room.name}" to work already in progress · added information, not a new task · do not restart; continue your current execution with this in mind]\n${stripLeadingMentions(String(goalText)).trim()}`,
-                    source: { senderName: callerBot?.name ?? 'teammate', roomId: room.id, mergedInto: existing.workId },
-                  },
-                })
-              } catch { /* best-effort merge; the duplicate is still skipped */ }
-            }
-            duplicates.push({ peer, existing, collision: scan.collision })
+            duplicates.push({ peer, existing: scan.collision.work, collision: scan.collision })
             continue
           }
           admitted.push({ peer })
@@ -984,24 +963,54 @@ export function install(rt) {
       } else {
         for (const peer of callees) admitted.push({ peer })
       }
+      // Cycle detection on pure reads, before anything is written. When no reusable caller
+      // barrier exists yet, the caller's active room works still capture its wait chain.
+      const reusableCaller = parentWorkId !== undefined
+        ? undefined
+        : handle.listWorks({
+            botId: callerBotId,
+            kind: 'room_work',
+            roomId: room.id,
+            status: 'waiting',
+            limit: 20,
+          }).filter(w => isCallerWork(w)
+            && (callerExchangeId === undefined || w.meta?.callerExchangeId === callerExchangeId))[0]
+      const cycleCallerWorkId = parentWorkId ?? reusableCaller?.workId
+      for (const { peer } of admitted) {
+        if (waitsOnMember(handle, room.id, callerBotId, peer.id, cycleCallerWorkId !== undefined ? { callerWorkId: cycleCallerWorkId } : {})) {
+          return { cycle: true, target: peer, parentWork: undefined }
+        }
+      }
       if (admitted.length === 0) {
-        return { cycle: false, duplicate: true, duplicates, parentWork: undefined, children: [] }
+        // Everything is a duplicate: merge content into the existing executions where they
+        // can honestly consume it — never into a group `room_work` (its inbox is skipped,
+        // the callee reads the room log), never into a `paused`/`needs_verification` work,
+        // and never for a duplicate inside the same room, where the mention already stands
+        // in the room log the callee reads.
+        const kickTargets = []
+        for (const dup of duplicates) {
+          const existing = dup.existing
+          if (existing === undefined || existing.roomId === room.id) continue
+          if (typeof goalText !== 'string' || goalText.trim() === '') continue
+          const merge = mergeDuplicateRevision(handle, {
+            existing,
+            callerBotId,
+            roomId: room.id,
+            roomName: room.name,
+            text: stripLeadingMentions(String(goalText)).trim(),
+            dedupKey: `room-revise:${randomUUID()}`,
+            senderAddress: `room:${room.id}:${callerBotId}`,
+            senderBotId: callerBotId,
+            senderName: callerBot?.name ?? 'teammate',
+          })
+          dup.merged = merge.merged === true
+          dup.mergeSkipped = merge.skipped
+          if (merge.merged === true) kickTargets.push({ botId: dup.peer.id, workId: existing.workId })
+        }
+        return { cycle: false, duplicate: true, duplicates, parentWork: undefined, children: [], kickTargets }
       }
       const chainWork = ensureRoomChainWork(handle, room, callerBotId)
-      let parentWork = parentWorkId ? getRoomWork(parentWorkId) : undefined
-      if (parentWork === undefined) {
-        // Reuse an open fan-out caller work from the same turn so multiple `delegate_work`
-        // calls in one step (`@B` then `@C`) share a single barrier and wake the caller once.
-        const existingCallers = handle.listWorks({
-          botId: callerBotId,
-          kind: 'room_work',
-          roomId: room.id,
-          status: 'waiting',
-          limit: 20,
-        }).filter(w => isCallerWork(w)
-          && (callerExchangeId === undefined || w.meta?.callerExchangeId === callerExchangeId))
-        parentWork = existingCallers[0]
-      }
+      let parentWork = parentWorkId ? getRoomWork(parentWorkId) : (reusableCaller ?? undefined)
       if (parentWork === undefined) {
         const callerId = `rw_caller_${randomUUID()}`
         parentWork = handle.createWork({
@@ -1029,9 +1038,6 @@ export function install(rt) {
       const rootWorkId = parentWork.rootWorkId ?? chainWork.workId
       const children = []
       for (const { peer } of admitted) {
-        if (waitsOnMember(handle, room.id, callerBotId, peer.id, { callerWorkId: parentWork.workId })) {
-          return { cycle: true, target: peer, parentWork }
-        }
         const childId = `rw_call_${randomUUID()}`
         const childWork = handle.createWork({
           workId: childId,
@@ -1076,8 +1082,36 @@ export function install(rt) {
         })
         children.push({ peer, work: childWork, call: callRes.call })
       }
-      return { cycle: false, parentWork, children, duplicates }
+      // Partial fan-out: merge the repeated input into each duplicate's existing execution
+      // under the same rules as a full duplicate, so nothing is silently dropped.
+      const kickTargets = []
+      for (const dup of duplicates) {
+        const existing = dup.existing
+        if (existing === undefined || existing.roomId === room.id) continue
+        if (typeof goalText !== 'string' || goalText.trim() === '') continue
+        const merge = mergeDuplicateRevision(handle, {
+          existing,
+          callerBotId,
+          roomId: room.id,
+          roomName: room.name,
+          text: stripLeadingMentions(String(goalText)).trim(),
+          dedupKey: `room-revise:${randomUUID()}`,
+          senderAddress: `room:${room.id}:${callerBotId}`,
+          senderBotId: callerBotId,
+          senderName: callerBot?.name ?? 'teammate',
+        })
+        dup.merged = merge.merged === true
+        dup.mergeSkipped = merge.skipped
+        if (merge.merged === true) kickTargets.push({ botId: dup.peer.id, workId: existing.workId })
+      }
+      return { cycle: false, parentWork, children, duplicates, kickTargets }
     })
+    // The transaction has committed, so merged revisions are durable: wake each callee's
+    // scheduler so an idle/queued/waiting existing execution picks its revision up promptly.
+    for (const target of outcome?.kickTargets ?? []) {
+      void rt.kickScheduler?.({ botId: target.botId, workId: target.workId })?.catch?.(() => {})
+    }
+    return outcome
   }
 
   const recordParentResult = (parentWorkId, { botId, name, seq, worked = false }) => {
@@ -2962,9 +2996,13 @@ export function install(rt) {
       })
       if (result.cycle) return 'cycle'
       if (result.duplicate === true) return 'duplicate'
-      expandScopedReports(room.id, sender.id, speakers)
-      if (rt.isAdminOf(room, sender.id)) for (const peer of speakers) rt.goalTaskWorking?.(room.id, peer.id)
-      if (extra.reportBack) trackScopedReport(room, sender, extra, speakers.map(peer => peer.id))
+      // Only actually-admitted peers get report tracking, goal accounting and scoped-report
+      // expansion: a duplicate peer already has its execution elsewhere and counts in neither.
+      const duplicateIds = new Set((result.duplicates ?? []).map(item => item.peer?.id).filter(Boolean))
+      const admittedSpeakers = duplicateIds.size === 0 ? speakers : speakers.filter(peer => !duplicateIds.has(peer.id))
+      expandScopedReports(room.id, sender.id, admittedSpeakers)
+      if (rt.isAdminOf(room, sender.id)) for (const peer of admittedSpeakers) rt.goalTaskWorking?.(room.id, peer.id)
+      if (extra.reportBack) trackScopedReport(room, sender, extra, admittedSpeakers.map(peer => peer.id))
       return true
     }
     // `invite`
@@ -3258,6 +3296,7 @@ export function install(rt) {
       const opened = openingCall(room, post)
       const afterSeq = post._afterSeq ?? (typeof post.logged === 'number' ? post.logged + 1 : startSeq)
       const { speakers, kind, ordered } = opened
+      let admittedSpeakersForPost
       if (speakers.length > 0) {
         const postNote = post.kickoff ? 'the group was just created'
           : post.goal === 'draft' ? 'the user wants to set a goal for this group'
@@ -3284,16 +3323,21 @@ export function install(rt) {
           }
         } else if (kind === 'call' && poster !== undefined) {
           const callParentId = post.parentWorkId ?? post.parentBatchKey
-          callIn(round, speakers, postNote ?? `${poster.name} delegated a task to you`, poster.id, {
+          const callResult = callIn(round, speakers, postNote ?? `${poster.name} delegated a task to you`, poster.id, {
             ordered,
             parentWorkId: callParentId,
             callerExchangeId: post.callerExchangeId,
             follows: post.route?.follows,
             returnAddress: post.returnAddress,
+            goalText: post.text,
           })
           clearPendingChildRelay(callParentId, post.exchangeId)
-          if (rt.isAdminOf(room, poster.id)) for (const member of speakers) rt.goalTaskWorking?.(room.id, member.id)
-          expandScopedReports(room.id, poster.id, speakers)
+          // Only actually-admitted peers count for goal accounting and scoped reports:
+          // a duplicate peer's execution lives elsewhere and was never scheduled here.
+          const duplicateIds = new Set((callResult?.duplicates ?? []).map(item => item.peer?.id).filter(Boolean))
+          admittedSpeakersForPost = duplicateIds.size === 0 ? speakers : speakers.filter(member => !duplicateIds.has(member.id))
+          if (rt.isAdminOf(room, poster.id)) for (const member of admittedSpeakersForPost) rt.goalTaskWorking?.(room.id, member.id)
+          expandScopedReports(room.id, poster.id, admittedSpeakersForPost)
         } else {
           callIn(round, speakers, postNote ?? 'new message in the group', undefined, { ordered })
           if (poster !== undefined && rt.isAdminOf(room, poster.id)) {
@@ -3303,9 +3347,10 @@ export function install(rt) {
         }
       }
       if (post.reportBack && poster !== undefined) {
-        if (multiPost) trackScopedReport(room, poster, post, speakers.map(member => member.id), afterSeq)
+        if (multiPost) trackScopedReport(room, poster, post, (admittedSpeakersForPost ?? speakers).map(member => member.id), afterSeq)
         else trackRoundReport(room, post, afterSeq)
       }
+      admittedSpeakersForPost = undefined
     }
 
     if (hasUserPost) resumePausedRoomWorks(room, round, { reason: 'user_message' })

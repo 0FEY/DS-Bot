@@ -10,6 +10,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { extractClaimKeys, normalizeGoalKey, stripLeadingMentions } from '../src/host/handoffs.js'
@@ -351,30 +352,25 @@ test('#2551: disjoint sibling sub-batches parallelize while overlapping scopes c
   assert.match(s2, /Delegated/)
 })
 
-test('#2551: a claim collision across Bots is refused naming the owner and merges nothing', async (t) => {
+test('#2551: claim keys never match across Bots — the same issue number can legitimately be different jobs', async (t) => {
   const env = await startEnv()
   t.after(env.stop)
   const dmA = env.agentMap.get('dm-a')
   await makeHelperBusy(env)
 
-  // Tester already runs the cleanup of #2551.
+  // Tester runs the cleanup of #2551. "Fix #2551" for Coder and "Review #2551" for Tester
+  // are different jobs: cross-Bot claim matching only produces false positives, so dedup
+  // is strictly per callee Bot.
   await env.tool('delegate_work').execute({ to: 'Tester', goal: 'Run the cleanup batch of #2551' }, execOf(dmA))
+  const other = await env.tool('delegate_work').execute({ to: 'Helper', goal: 'Review the fix for #2551' }, execOf(dmA))
+  assert.match(other, /Delegated/, 'a different Bot working the same reference is a different job, admitted in parallel')
+  assert.equal((env.rt.botOf('b').tasks ?? []).length, 1)
 
-  // Handing overlapping scope to Helper too is refused: first-write-wins, team-wide.
+  // But the SAME Bot may never run overlapping scope twice.
   await assert.rejects(
-    () => env.tool('delegate_work').execute({ to: 'Helper', goal: 'Clean up everything in #2551' }, execOf(dmA)),
-    (error) => {
-      assert.equal(error.code, 'coordination/duplicate_goal')
-      assert.equal(error.details?.via, 'claim')
-      assert.equal(error.details?.executorBotId, 'c')
-      assert.match(error.message, /already claimed/)
-      assert.match(error.message, /Nothing was delivered/)
-      return true
-    },
+    () => env.tool('delegate_work').execute({ to: 'Tester', goal: 'Clean up everything in #2551' }, execOf(dmA)),
+    (error) => error.code === 'coordination/duplicate_goal' && error.details?.via === 'claim',
   )
-  assert.equal((env.rt.botOf('b').tasks ?? []).length, 0, 'the refused delegation spawns no executor')
-  const helperWorks = activeNonFgWorks(env.rt).filter(w => w.botId === 'b')
-  assert.equal(helperWorks.length, 0)
 })
 
 test('#2359: a duplicate notice to a busy Bot is merged as input, never executed by a parallel background session', async (t) => {
@@ -481,13 +477,194 @@ test('#2551: reverse cross-entry order — a group-admitted goal dedups the late
   assert.equal(opened.children[0].work.meta?.goalKey, 'clean up the stale branches')
 
   // The private repeat collides with the room work and spawns no bot-handoff executor.
+  // A group `room_work` can never consume a `revise` inbox row (the dispatcher skips it and
+  // the group runtime reads only the room log), so nothing merges: the refusal reports the
+  // duplicate honestly instead of pretending the input joined the execution.
   await assert.rejects(
     () => env.tool('delegate_work').execute({ to: 'Helper', goal: 'Clean up the stale branches' }, execOf(dmA)),
-    (error) => error.code === 'coordination/duplicate_goal' && error.details?.merged === true,
+    (error) => {
+      assert.equal(error.code, 'coordination/duplicate_goal')
+      assert.equal(error.details?.merged, false)
+      assert.equal(error.details?.mergeSkipped, 'room_log')
+      assert.match(error.message, /already executing this exact task/)
+      return true
+    },
   )
   assert.equal((env.rt.botOf('b').tasks ?? []).length, 0, 'no private executor is spawned for the duplicate')
   const inbox = env.rt.coordDb.listInbox?.(opened.children[0].work.workId) ?? []
-  assert.ok(inbox.some(msg => msg.kind === 'revise'), 'the private repeat merged into the room work as a revision')
+  assert.equal(inbox.filter(msg => msg.kind === 'revise').length, 0, 'a revise is never written into a room_work inbox')
+})
+
+test('extractClaimKeys never keys list indices, hex colors, or file line anchors', () => {
+  // Small list indices (`#1`–`#99`) are enumeration, never issue references.
+  assert.deepEqual(extractClaimKeys('1. fix\n2. see #3 in the list\n3. done'), [])
+  assert.deepEqual(extractClaimKeys('point #9 of the checklist'), [])
+  // Hex colors are all-digit or digit-letter tokens but never references.
+  assert.deepEqual(extractClaimKeys('set the color to #000 and the accent to #123abc'), [])
+  assert.deepEqual(extractClaimKeys('use #123456 for the background'), [], 'six-digit hex colors never claim')
+  assert.deepEqual(extractClaimKeys('paint #fff3cd highlights'), [])
+  // File line anchors (`src/app.js#12`) are navigation, never references.
+  assert.deepEqual(extractClaimKeys('edit src/app.js#12 and lib/util.ts#40'), [])
+  // Real references still key: bare 3+ digit tokens, qualified `org/repo#N`, URLs, and
+  // short numbers with explicit issue/PR context.
+  assert.deepEqual(extractClaimKeys('fix #2551 first'), ['#2551'])
+  assert.deepEqual(extractClaimKeys('see issue #42 for context'), ['#42'])
+  assert.deepEqual(extractClaimKeys('track PR #77 and gh-88'), ['#77', '#88'])
+  assert.deepEqual(extractClaimKeys('close Fei-Craft/DS-Bot#2359'), ['fei-craft/ds-bot#2359'])
+})
+
+test('the admission dedup query uses the (bot_id, status) index, never a full works scan', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  env.rt.coordDb.listWorks({ limit: 1 }) // materializes coordination.sqlite on first use
+  const db = new DatabaseSync(join(env.home, 'coordination.sqlite'))
+  t.after(() => db.close())
+  const plan = db.prepare(
+    "EXPLAIN QUERY PLAN SELECT * FROM works WHERE bot_id = ? AND status NOT IN ('done', 'failed', 'stopped') ORDER BY updated_at DESC, work_id ASC LIMIT ?",
+  ).all('b', 1000)
+  const scanRows = plan.filter(row => /SCAN works/i.test(String(row.detail ?? '')))
+  assert.equal(scanRows.length, 0, `expected an indexed lookup, got: ${plan.map(row => row.detail).join(' | ')}`)
+  assert.ok(plan.some(row => /idx_works_bot_status/i.test(String(row.detail ?? ''))), 'the (bot_id, status) index must serve the scan')
+})
+
+test('#2359: a delegation matching a prompt the callee is executing in its own chat merges there instead of spawning a background executor', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const dmA = env.agentMap.get('dm-a')
+  await makeHelperBusy(env)
+
+  // Helper is actively executing this exact task in its own foreground chat: the request
+  // prompt sits in the foreground work's inbox (unread while the turn is underway).
+  const fg = env.rt.ensureForegroundWorkForBot('b')
+  env.rt.coordDb.receiveMessage({
+    workId: fg.workId,
+    kind: 'request',
+    dedupKey: 'fg-prompt-1',
+    senderAddress: 'foreground:a',
+    senderBotId: 'a',
+    bodyPreview: 'Reset the checkout and restart the service for #2359',
+    payload: {
+      role: 'request',
+      text: 'Reset the checkout and restart the service for #2359',
+      source: { senderName: 'Chief' },
+    },
+    wake: false,
+  })
+
+  // Before the fix, the foreground work was skipped during admission dedup, so this repeat
+  // spawned a parallel background bot-handoff executor which re-ran the side effects.
+  await assert.rejects(
+    () => env.tool('delegate_work').execute({ to: 'Helper', goal: 'User approved. Reset the checkout and restart the service for #2359' }, execOf(dmA)),
+    (error) => {
+      assert.equal(error.code, 'coordination/duplicate_goal')
+      assert.equal(error.details?.merged, true)
+      assert.equal(error.details?.existingWorkId, fg.workId)
+      return true
+    },
+  )
+  assert.equal((env.rt.botOf('b').tasks ?? []).length, 0, 'no parallel background executor is spawned')
+  assert.equal(activeNonFgWorks(env.rt).filter(w => w.botId === 'b').length, 0, 'no background delegation work exists')
+  const inbox = env.rt.coordDb.listInbox?.(fg.workId) ?? []
+  const revise = inbox.find(msg => msg.kind === 'revise')
+  assert.ok(revise !== undefined, 'the repeated input merged into the foreground execution as a revision')
+  assert.match(revise.payload?.text ?? '', /User approved/)
+})
+
+test('a paused work still blocks re-execution but honestly reports its state and merges nothing', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const dmA = env.agentMap.get('dm-a')
+  await makeHelperBusy(env)
+
+  await env.tool('delegate_work').execute({ to: 'Helper', goal: 'Clean up the stale branches' }, execOf(dmA))
+  const workId = env.rt.botOf('b').tasks[0].exchangeId
+  env.rt.pauseWork(workId, { reason: 'user_pause' })
+
+  await assert.rejects(
+    () => env.tool('delegate_work').execute({ to: 'Helper', goal: 'Clean up the stale branches' }, execOf(dmA)),
+    (error) => {
+      assert.equal(error.code, 'coordination/duplicate_goal')
+      assert.equal(error.details?.merged, false, 'a revision is never injected into a paused work as if it were running')
+      assert.equal(error.details?.mergeSkipped, 'held')
+      assert.equal(error.details?.existingStatus, 'paused')
+      assert.match(error.message, /paused/)
+      assert.doesNotMatch(error.message, /added as a revision/)
+      return true
+    },
+  )
+  const inbox = env.rt.coordDb.listInbox?.(workId) ?? []
+  assert.equal(inbox.filter(msg => msg.kind === 'revise').length, 0, 'nothing is written into the paused inbox')
+})
+
+test('privacy isolation: a private-scoped work never matches or leaks to an outside caller', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+
+  // Tester owns a private-scoped active work delegated by Chief.
+  const parent = env.rt.ensureForegroundWorkForBot('a')
+  env.rt.coordDb.createWork({
+    workId: 'w_private_1',
+    botId: 'c',
+    kind: 'task',
+    logicalAddress: 'task:w_private_1',
+    status: 'running',
+    priority: 'interactive',
+    parentWorkId: parent.workId,
+    originKind: 'bot',
+    visibility: 'private',
+    privacyScoped: true,
+    meta: { goalKey: 'clean up the stale branches', callerBotId: 'a' },
+  })
+
+  // The same caller sees the collision; any other caller does not — the private work and
+  // its references are invisible across the privacy boundary.
+  const own = env.rt.scanDuplicateAdmission(env.rt.coordDb, {
+    calleeBotId: 'c',
+    goalKey: 'clean up the stale branches',
+    callerBotId: 'a',
+  })
+  assert.equal(own.collision?.work?.workId, 'w_private_1')
+  const outside = env.rt.scanDuplicateAdmission(env.rt.coordDb, {
+    calleeBotId: 'c',
+    goalKey: 'clean up the stale branches',
+    callerBotId: 'b',
+  })
+  assert.equal(outside.collision, undefined, 'an outside caller never matches a private-scoped work')
+})
+
+test('a duplicate refusal does not poison request_id: the key is reusable with a different goal, and the refusal outcome is definitive', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const dmA = env.agentMap.get('dm-a')
+  await makeHelperBusy(env)
+
+  await env.tool('delegate_work').execute({ to: 'Helper', goal: 'Clean up the stale branches' }, execOf(dmA))
+
+  // First use of a request_id colliding with the existing work: definitively refused.
+  await assert.rejects(
+    () => env.tool('delegate_work').execute({ to: 'Helper', goal: 'Clean up the stale branches', request_id: 'cleanup-1' }, execOf(dmA)),
+    (error) => error.code === 'coordination/duplicate_goal',
+  )
+
+  // The exact same request_id with the same duplicate payload is refused as the duplicate
+  // it is — never as an unknown-outcome `uncertain` retry.
+  await assert.rejects(
+    () => env.tool('delegate_work').execute({ to: 'Helper', goal: 'Clean up the stale branches', request_id: 'cleanup-1' }, execOf(dmA)),
+    (error) => {
+      assert.equal(error.code, 'coordination/duplicate_goal', `expected duplicate_goal, got: ${error.message}`)
+      assert.doesNotMatch(error.message, /outcome .* not known/)
+      return true
+    },
+  )
+
+  // The request_id is not poisoned: a genuinely different task under the same key is
+  // admitted cleanly, because the definitive refusal was corrected to `unsent` instead of
+  // the unknown-outcome `uncertain` that requests.js writes for raw rejections.
+  const different = await env.tool('delegate_work').execute({ to: 'Tester', goal: 'Write the release notes', request_id: 'cleanup-1' }, execOf(dmA))
+  assert.match(different, /Delegated/)
+  const rows = env.rt.coordDb.listInbox('reqlog:a', { limit: 500 })
+  const outcomes = rows.map(row => row.payload?.outcome).filter(Boolean)
+  assert.ok(outcomes.includes('unsent'), `the definitive refusal is corrected to unsent: ${outcomes.join(',')}`)
 })
 
 test('normal delegations to an idle Bot still work unchanged', async (t) => {
