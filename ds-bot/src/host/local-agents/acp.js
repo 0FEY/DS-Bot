@@ -80,12 +80,21 @@ export class AcpEngine {
     // reply whose request went out before a newer config notification was
     // processed cannot roll the catalog back to its older snapshot (#2564).
     this.catalog.configGeneration ??= 0
-    // Per-model catalog ordering is separate from session config ordering: the
-    // generation stamped on model M's evidence is the shared counter's value
-    // when it was applied, so one session's late in-flight reply cannot restore
-    // what another session already cleared or refreshed for that same model —
-    // while sessions working on different models never block each other (#2564).
-    this.catalog.modelGenerations ??= new Map()
+    // Config evidence is ordered by send time, not by what the catalog has
+    // applied so far: every open()/setOption() mints its own strictly
+    // increasing sequence synchronously before its first await, and every
+    // unsolicited config notification mints its own on arrival — strictly
+    // newer than every request sent before it. A captured-at-apply counter
+    // cannot order concurrent requests at all: two in-flight requests would
+    // read the same value and whichever replied first would win, rejecting
+    // the semantically newer one (#2564). Per-model and shared-config slots
+    // record the sequence of the evidence they last applied, so a late reply
+    // — from any session — can restore neither what a newer complete snapshot
+    // cleared for that model nor the shared config slot itself, while
+    // sessions working on different models never block each other.
+    this.catalog.nextConfigSeq ??= 0
+    this.catalog.modelAppliedSeq ??= new Map()
+    this.catalog.configAppliedSeq ??= 0
     this.listed = this.catalog.listed
     // The commands each agent session lists, by the agent's session id.
     this.commands = new Map()
@@ -152,7 +161,7 @@ export class AcpEngine {
         defaultEfforts: new Map(this.defaultEfforts),
         sessionEfforts: this.sessionEfforts,
         cancelAckTimeoutMs: this.cancelAckTimeoutMs,
-        onListedUpdate: update => this.remember(update),
+        onListedUpdate: (update, configSeq) => this.remember(update, configSeq === undefined ? {} : { configSeq }),
         ...(isolated ? {} : { catalog: this.catalog }),
       },
     )
@@ -408,12 +417,15 @@ export class AcpEngine {
           session.configOptions = update.configOptions
           session.modes = update.modes?.availableModes ?? configOptionsOf(update.configOptions, 'mode')?.options ?? session.modes
           if (update.configOptions.length > 0) {
-            // A notification carries the CLI's state as of now: every config
-            // reply for this session whose request predates it is semantically
-            // older and must never roll the session or the catalog back.
+            // A notification carries the CLI's state as of now and mints its
+            // own sequence on arrival — strictly newer than every config
+            // request sent before it: every in-flight reply whose request
+            // predates it is semantically older and must never roll the
+            // session or the catalog back.
             session.configGeneration = (session.configGeneration ?? 0) + 1
-            this.remember(update)
-            this.onListedUpdate?.(update)
+            const configSeq = (this.catalog.nextConfigSeq = (this.catalog.nextConfigSeq ?? 0) + 1)
+            this.remember(update, { configSeq })
+            this.onListedUpdate?.(update, configSeq)
             // Notices carry the config but no model variants, so the catalog is
             // parsed from what the CLI has listed so far, not this update alone:
             // parsing it bare would drop the per-model thinking tiers (#2145).
@@ -584,11 +596,14 @@ export class AcpEngine {
   async open(dshSessionId, openArgs) {
     if (this.engine.cwdPerProcess) return this.openInWorker(dshSessionId, openArgs)
     const { cwd, mcp, resumeId, resumeOnly = false, preset, model } = openArgs
+    // The catalog send-time sequence is minted synchronously, before the first
+    // yield point: it orders the evidence this request's reply carries against
+    // every other in-flight request and notification, whoever replies first.
+    const configSeq = (this.catalog.nextConfigSeq = (this.catalog.nextConfigSeq ?? 0) + 1)
     const peer = await this.ensure()
     const session = this.sessionFor(dshSessionId)
     try {
       const configGen = session.configGeneration ?? 0
-      const catalogGen = this.catalog.configGeneration
       const { reply, loaded } = resumeId !== undefined
         ? await this.loadSession(peer, { cwd, mcp, resumeId, resumeOnly })
         : { reply: await this.newSession(peer, { cwd, mcp }), loaded: false }
@@ -607,7 +622,7 @@ export class AcpEngine {
       // per-session state: a fresh reply's own config wins, the notice's newer
       // config stands over a stale reply, and only a reply without config falls
       // back to what the catalog holds.
-      const listed = this.remember(reply, { configStale, configGen: catalogGen })
+      const listed = this.remember(reply, { configStale, configSeq })
       session.configOptions = (Array.isArray(reply?.configOptions) && reply.configOptions.length > 0)
         ? (configStale ? session.configOptions : reply.configOptions)
         : (session.configOptions ?? listed.configOptions)
@@ -661,10 +676,13 @@ export class AcpEngine {
     // even a notification processed while this call was still awaiting its peer
     // is semantically newer than the reply this request will bring back.
     const configGen = session.configGeneration ?? 0
-    // The shared catalog generation is captured the same way: evidence in the
-    // reply this request will bring back is older than anything applied to the
-    // catalog — by this or any other session — after this moment (#2564).
-    const catalogGen = this.catalog.configGeneration
+    // The catalog send-time sequence is minted the same way, synchronously
+    // before the first yield point: the evidence the reply this request will
+    // bring back is older than anything — a later request's reply, or a
+    // notification — whose sequence is newer, never older than what another
+    // in-flight request will apply merely because it happened to land first
+    // (#2564).
+    const configSeq = (this.catalog.nextConfigSeq = (this.catalog.nextConfigSeq ?? 0) + 1)
     const worker = this.workerOf(session)
     if (worker !== undefined && worker !== this) return worker.setOption(session, category, value, { strict })
     const peer = await this.ensure()
@@ -687,7 +705,7 @@ export class AcpEngine {
         // the shared catalog's upsert/prune/clear state (#2564).
         const configStale = (session.configGeneration ?? 0) > configGen
         if (!configStale) session.configOptions = reply.configOptions
-        this.remember(reply, { configStale, configGen: catalogGen })
+        this.remember(reply, { configStale, configSeq })
         // remember() can rebuild listed.models with fresh evidence; the session's
         // snapshot must not keep pointing at the pre-merge list.
         session.models = this.listed.models
@@ -956,7 +974,7 @@ export class AcpEngine {
     }
   }
 
-  remember(reply, { epoch, configGen, configStale = false } = {}) {
+  remember(reply, { epoch, configSeq, configStale = false } = {}) {
     // A probe passes the generation it started in. After an invalidation its
     // evidence is from before the refresh and drops entirely; after ordinary
     // concurrent writes only its replacing slots (config, modes) drop, while
@@ -965,25 +983,28 @@ export class AcpEngine {
     const preRefresh = epoch !== undefined && epoch.invalidate !== this.catalog.invalidateEpoch
     if (preRefresh) return this.listed
     const stale = epoch !== undefined && epoch.write !== this.catalog.writeEpoch
-    // The shared config slot keeps last-write-wins across concurrent sessions —
-    // a reply that is not stale for its own session is valid evidence for what
-    // the CLI offers — while configStale still stops a reply whose request
-    // predates a newer notification for that same session. Per-model evidence
-    // is ordered separately, by the per-model catalog generation below.
-    const configOutdated = configStale
+    // The sequence orders config evidence by send time: requests mint theirs
+    // synchronously before their first await, notifications mint theirs on
+    // arrival — strictly newer than every request sent before them. Anything
+    // remembered without one (a probe's reply, a legacy catalog sync) mints
+    // its own here on arrival. Two concurrent requests can therefore never
+    // share a sequence, and the semantically newer one applies no matter
+    // which reply lands first (#2564).
+    const seq = configSeq ?? (this.catalog.nextConfigSeq = (this.catalog.nextConfigSeq ?? 0) + 1)
+    // The shared config slot applies only evidence at least as new as what it
+    // last applied: a late reply can never roll it back to a stale snapshot,
+    // and configStale still stops a reply whose request predates a newer
+    // notification for that same session. Per-model evidence is ordered
+    // separately, by the per-model applied sequence below.
+    const configOutdated = configStale || seq < (this.catalog.configAppliedSeq ?? 0)
     const configOptions = !stale && !configOutdated && Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 ? reply.configOptions : undefined
-    // configGen orders per-model effort evidence by the shared catalog
-    // generation captured synchronously when the request went out, so a late
-    // reply — from any session — cannot restore what a newer complete snapshot
-    // already cleared or refreshed for that model (#2564). Notifications carry
-    // no configGen: they always describe the CLI's state as of now.
+    // seq orders per-model effort evidence, so a late reply — from any
+    // session — cannot restore what a newer complete snapshot already cleared
+    // or refreshed for that model (#2564).
     const rawConfig = !stale && Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 ? reply.configOptions : undefined
-    const generations = this.catalog.modelGenerations ??= new Map()
-    const stampModel = (modelId) => {
-      this.catalog.configGeneration += 1
-      generations.set(modelId, this.catalog.configGeneration)
-    }
-    const evidenceFresh = modelId => configGen === undefined || configGen >= (generations.get(modelId) ?? 0)
+    const appliedSeqs = this.catalog.modelAppliedSeq ??= new Map()
+    const stampModel = modelId => appliedSeqs.set(modelId, seq)
+    const evidenceFresh = modelId => seq >= (appliedSeqs.get(modelId) ?? 0)
     if (configOptionsOf(configOptions ?? [], 'model') !== undefined) this.hasModelConfig = true
     const rawModes = !stale ? reply?.modes?.availableModes ?? configOptionsOf(configOptions ?? [], 'mode')?.options : undefined
     const modes = Array.isArray(rawModes) && rawModes.length > 0 ? rawModes : undefined
@@ -999,6 +1020,7 @@ export class AcpEngine {
       // removal joins with the next invalidation, which clears this state.
       if (configOptions !== undefined) {
         this.listed.configOptions = configOptions
+        this.catalog.configAppliedSeq = seq
         this.catalog.configGeneration += 1
         configStamps.set(configOptions, this.catalog.configGeneration)
       }
@@ -1022,11 +1044,15 @@ export class AcpEngine {
       if (isClearingShape(rawConfig)) {
         const modelId = scalarValueOf(configOptionsOf(rawConfig, 'model')?.currentValue).trim()
         if (modelId !== '' && evidenceFresh(modelId)) {
-          const cleared = clearedObservedEfforts(this.listed.models, rawConfig)
-          if (cleared !== undefined) this.listed.models = cleared
-          // Even with nothing left to clear the snapshot is the newest word on
-          // this model: stamping it stops older in-flight replies from re-adding
-          // the efforts it no longer offers (#2564).
+          // A complete snapshot that shows no thought_level is the newest word
+          // on this model: it always records an explicit empty effort list —
+          // even when the model never had a catalog entry before — so the
+          // parse never falls back to the shared session-wide thought_level
+          // for it, and older in-flight replies can neither re-add the efforts
+          // it no longer offers nor resurrect them through the fallback
+          // (#2564). The CLI's own native efforts are never touched: the
+          // upsert leaves a native entry alone.
+          this.listed.models = upsertModelEffortEvidence(this.listed.models, { modelId, efforts: [], synthetic: true })
           stampModel(modelId)
         }
       }
@@ -1435,26 +1461,6 @@ function isClearingShape(configOptions) {
   if (configOptionsOf(configOptions, 'model') === undefined || configOptionsOf(configOptions, 'mode') === undefined) return false
   if (configOptionsOf(configOptions, 'thought_level') !== undefined) return false
   return scalarValueOf(configOptionsOf(configOptions, 'model')?.currentValue).trim() !== ''
-}
-
-// A complete live config snapshot — one carrying both the model and the mode
-// select, as a full session/new, session/set_config_option or full update does
-// — that shows no thought_level contradicts earlier observed evidence: the
-// current model has no levels, so its stale observation is cleared to an
-// explicit empty list, which still blocks the shared fallback. A partial update
-// proves nothing, and the CLI's own native efforts are never touched.
-function clearedObservedEfforts(availableModels, configOptions) {
-  if (!isClearingShape(configOptions)) return undefined
-  const modelId = scalarValueOf(configOptionsOf(configOptions, 'model')?.currentValue).trim()
-  const entries = Array.isArray(availableModels) ? availableModels : []
-  const index = entries.findIndex(entry => catalogEntryId(entry) === modelId)
-  if (index === -1) return undefined
-  const entry = entries[index]
-  if (entry?._meta?.[OBSERVED_EFFORTS] !== true) return undefined
-  if (!Array.isArray(entry._meta?.reasoningEfforts) || entry._meta.reasoningEfforts.length === 0) return undefined
-  const out = [...entries]
-  out[index] = { ...entry, _meta: { ...entry._meta, reasoningEfforts: [], [OBSERVED_EFFORTS]: true } }
-  return out
 }
 
 function liveModelEffortEvidence(configOptions) {

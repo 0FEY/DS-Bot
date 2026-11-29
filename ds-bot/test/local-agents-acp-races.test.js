@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { AcpEngine } from '../src/host/local-agents/acp.js'
+import { AcpEngine, modelsFromProbe } from '../src/host/local-agents/acp.js'
 
 const deferred = () => {
   let resolve
@@ -250,12 +250,115 @@ test('one session\'s late reply cannot restore shared catalog efforts another se
       { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] },
       modeOption,
     ],
-  }, { configGen: 0 })
+  }, { configSeq: 0 })
   assert.deepEqual(
     engine.listed.models.find(entry => entry.modelId === 'fake-large')?._meta?.reasoningEfforts?.map(effort => effort.id),
     ['low', 'high'],
     'evidence for a different, untouched model still applies',
   )
+})
+
+test('a notification that clears a never-listed model keeps a late in-flight reply from resurrecting its efforts through the shared fallback (#2564)', async t => {
+  const engine = new AcpEngine('local-test', {
+    name: 'Test ACP', kind: 'acp', command: process.execPath,
+  }, { findExecutable: path => path })
+  t.after(() => engine.close())
+  const peer = { request: async () => ({}) }
+  engine.ensure = async () => peer
+  const modelOption = { id: 'model', category: 'model', name: 'Model', currentValue: 'fake-small', options: [{ value: 'fake-small', name: 'Fake Small' }] }
+  const modeOption = { id: 'mode', category: 'mode', name: 'Mode', currentValue: 'build', options: [{ value: 'build', name: 'build' }] }
+  const thoughtOption = { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }] }
+  const sessionA = engine.createSession('session-a')
+  sessionA.acpSessionId = 'acp-a'
+  sessionA.configOptions = [modelOption, thoughtOption, modeOption]
+  engine.sessions.set('session-a', sessionA)
+  const sessionB = engine.createSession('session-b')
+  sessionB.acpSessionId = 'acp-b'
+  sessionB.configOptions = [modelOption, thoughtOption, modeOption]
+  engine.sessions.set('session-b', sessionB)
+
+  // Session A's model switch goes out while the catalog holds NO entry for
+  // fake-small at all. Session B's complete notification without thought_level
+  // then confirms the model has no efforts: it must record an explicit empty
+  // list even though no prior evidence existed to clear.
+  const pending = deferred()
+  let switchRequests = 0
+  peer.request = async (method) => {
+    if (method === 'session/set_config_option') { switchRequests += 1; return pending.promise }
+    return {}
+  }
+  const switching = engine.setOption(sessionA, 'model', 'fake-small')
+  await waitFor(() => switchRequests === 1)
+  assert.equal(engine.listed.models.some(entry => entry.modelId === 'fake-small'), false, 'no catalog entry exists before the notification')
+  engine.onNotice('session/update', {
+    sessionId: 'acp-b',
+    update: { sessionUpdate: 'config_option_update', configOptions: [modelOption, modeOption] },
+  })
+  assert.deepEqual(engine.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts, [], 'the clearing notification records an explicit empty list for a never-listed model')
+
+  // Session A's late reply still carries the pre-notification snapshot with
+  // thought_level: its older send-time sequence must lose to the notification,
+  // so it can neither overwrite the explicit empty list nor roll the shared
+  // config slot back to a snapshot whose session-wide thought_level would
+  // resurrect low for fake-small.
+  pending.resolve({ configOptions: [modelOption, thoughtOption, modeOption] })
+  await switching
+  assert.deepEqual(engine.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts, [], 'the explicit empty list survives the late reply')
+  assert.equal(configOptionsOfTest(engine.listed.configOptions, 'thought_level'), undefined, 'the shared config slot is not rolled back to the stale snapshot')
+  const discovered = engine.discoveredModels({})
+  assert.equal(discovered.find(model => model.id === 'fake-small')?.reasoning, undefined, 'discoveredModels shows no efforts for fake-small')
+  // Even against a config that still carries a session-wide thought_level, the
+  // explicit empty list blocks the shared fallback.
+  const parsed = modelsFromProbe({ configOptions: [modelOption, thoughtOption, modeOption], models: { availableModels: engine.listed.models } })
+  assert.equal(parsed.find(model => model.id === 'fake-small')?.reasoning, undefined, 'the explicit empty list blocks the shared thought_level fallback')
+})
+
+test('a later concurrent request wins over an earlier one even when the earlier reply lands first (#2564)', async t => {
+  const engine = new AcpEngine('local-test', {
+    name: 'Test ACP', kind: 'acp', command: process.execPath,
+  }, { findExecutable: path => path })
+  t.after(() => engine.close())
+  const peer = { request: async () => ({}) }
+  engine.ensure = async () => peer
+  const modelOption = { id: 'model', category: 'model', name: 'Model', currentValue: 'fake-small', options: [{ value: 'fake-small', name: 'Fake Small' }] }
+  const modeOption = { id: 'mode', category: 'mode', name: 'Mode', currentValue: 'build', options: [{ value: 'build', name: 'build' }] }
+  const thoughtOption = { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] }
+  const sessionA = engine.createSession('session-a')
+  sessionA.acpSessionId = 'acp-a'
+  sessionA.configOptions = [modelOption, thoughtOption, modeOption]
+  engine.sessions.set('session-a', sessionA)
+  const sessionB = engine.createSession('session-b')
+  sessionB.acpSessionId = 'acp-b'
+  sessionB.configOptions = [modelOption, thoughtOption, modeOption]
+  engine.sessions.set('session-b', sessionB)
+
+  // A's request goes out first, B's second; both target the same model. With a
+  // captured-at-apply generation both read the same value, so the first reply
+  // to land would win and the semantically newer request would be rejected.
+  const pendingA = deferred()
+  const pendingB = deferred()
+  const calls = []
+  peer.request = async (method, params) => {
+    if (method !== 'session/set_config_option') return {}
+    calls.push(params)
+    return calls.length === 1 ? pendingA.promise : pendingB.promise
+  }
+  const switchingA = engine.setOption(sessionA, 'model', 'fake-small')
+  const switchingB = engine.setOption(sessionB, 'model', 'fake-small')
+  await waitFor(() => calls.length === 2)
+
+  // A replies first with thought_level evidence; B replies second with a
+  // complete empty-efforts snapshot. B's send-time sequence is strictly newer,
+  // so B must clear what A just applied — first-reply-wins must not happen.
+  pendingA.resolve({ configOptions: [modelOption, thoughtOption, modeOption] })
+  await switchingA
+  assert.deepEqual(engine.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts?.map(effort => effort.id), ['low', 'high'], 'A\'s earlier reply applies first')
+  pendingB.resolve({ configOptions: [modelOption, modeOption] })
+  await switchingB
+  assert.deepEqual(engine.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts, [], 'B\'s newer complete snapshot clears A\'s efforts')
+  assert.equal(configOptionsOfTest(engine.listed.configOptions, 'thought_level'), undefined, 'the shared config slot ends on B\'s newer snapshot')
+  const discovered = engine.discoveredModels({})
+  assert.equal(discovered.find(model => model.id === 'fake-small')?.reasoning, undefined, 'discoveredModels shows no efforts for fake-small')
 })
 
 const configOptionsOfTest = (options, category) => (Array.isArray(options) ? options : []).find(option => option?.category === category)

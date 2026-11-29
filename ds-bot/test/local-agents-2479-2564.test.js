@@ -557,7 +557,7 @@ test('a config reply whose request predates a newer complete notification cannot
       { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] },
       modeOption,
     ],
-  }, { configGen: 0 })
+  }, { configSeq: 0 })
   assert.deepEqual(engine.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts, [])
 
   // A reply that is not outdated may still refresh the observation.
