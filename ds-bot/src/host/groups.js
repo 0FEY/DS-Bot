@@ -962,6 +962,49 @@ export function install(rt) {
     return rest.trim()
   }
 
+  const openRoomInviteWork = (room, callees, { goal } = {}) => {
+    const handle = writableDb()
+    const cleanGoal = typeof goal === 'string' && goal.trim() !== '' ? goal.trim() : undefined
+    if (handle === null || callees.length === 0 || cleanGoal === undefined) return undefined
+    return handle.transaction(() => {
+      const children = []
+      const duplicates = []
+      for (const peer of callees) {
+        const peerSession = room.sessions?.[peer.id]
+        const workId = `rw_invite_${randomUUID()}`
+        let work
+        try {
+          work = handle.createWork({
+            workId,
+            botId: peer.id,
+            kind: 'room_work',
+            logicalAddress: `room:${room.id}:${peer.id}`,
+            status: 'queued',
+            priority: 'background',
+            roomId: room.id,
+            originKind: 'group',
+            visibility: isPrivateBot(peer) ? 'private' : 'room',
+            privacyScoped: isPrivateBot(peer),
+            sessionId: peerSession,
+            goal: cleanGoal,
+            meta: { role: 'room_invite', roomId: room.id },
+          })
+        } catch (error) {
+          if (error?.code === 'coordination/duplicate_goal' || error?.code === 'coordination/claim_conflict') {
+            duplicates.push({ peer, error })
+            continue
+          }
+          throw error
+        }
+        children.push({ peer, work })
+      }
+      if (children.length === 0 && duplicates.length > 0) {
+        return { duplicate: true, target: duplicates[0].peer, error: duplicates[0].error, duplicates }
+      }
+      return { children, duplicates }
+    })
+  }
+
   const openRoomCall = (room, callerBotId, callees, { parentWorkId, callerExchangeId, follows, returnAddress, goal } = {}) => {
     const handle = writableDb()
     if (handle === null || !callerBotId || callees.length === 0) return undefined
@@ -2969,7 +3012,13 @@ export function install(rt) {
       return true
     }
     // `invite`
-    callIn(round, speakers, `${sender.name} invited you to reply`, undefined, { ordered })
+    const preopened = extra.preopenedChildren && typeof extra.preopenedChildren === 'object'
+      ? new Map(Object.entries(extra.preopenedChildren))
+      : undefined
+    callIn(round, speakers, `${sender.name} invited you to reply`, undefined, {
+      ordered,
+      ...(preopened ? { existingChildren: preopened } : {}),
+    })
     if (rt.isAdminOf(room, sender.id)) for (const peer of speakers) rt.goalTaskWorking?.(room.id, peer.id)
     expandScopedReports(room.id, sender.id, speakers)
     if (extra.reportBack) trackScopedReport(room, sender, extra, speakers.map(peer => peer.id))
@@ -3307,7 +3356,13 @@ export function install(rt) {
             expandScopedReports(room.id, poster.id, speakers)
           }
         } else {
-          callIn(round, speakers, postNote ?? 'new message in the group', undefined, { ordered })
+          const preopened = post.preopenedChildren && typeof post.preopenedChildren === 'object'
+            ? new Map(Object.entries(post.preopenedChildren))
+            : undefined
+          callIn(round, speakers, postNote ?? 'new message in the group', undefined, {
+            ordered,
+            ...(preopened ? { existingChildren: preopened } : {}),
+          })
           if (poster !== undefined && rt.isAdminOf(room, poster.id)) {
             for (const member of speakers) rt.goalTaskWorking?.(room.id, member.id)
           }
@@ -3671,20 +3726,23 @@ export function install(rt) {
 
     const agent = await rt.resolveAgent(rt.sessionOfRoom(room))
     let preopenedWorkIds = []
-    if (!noticeOnly && isCallRoute(postExtra.route) && openingCall(room, { ...postExtra, botId: sender.id, name: sender.name, text }).kind === 'call') {
+    if (!noticeOnly && isCallRoute(postExtra.route)) {
       const members = room.members.map(rt.botOf).filter(Boolean)
       const callTargets = addressedMembers(postExtra.route, members, sender.id)
       const callGoal = typeof postExtra.taskGoal === 'string' && postExtra.taskGoal.trim() !== ''
         ? postExtra.taskGoal.trim()
         : stripLeadingMentions(text, members)
       if (callTargets.length > 0 && callGoal !== '') {
-        const opened = openRoomCall(room, sender.id, callTargets, {
-          parentWorkId: postExtra.parentWorkId ?? postExtra.parentBatchKey,
-          callerExchangeId: postExtra.callerExchangeId,
-          follows: postExtra.route?.follows,
-          returnAddress: postExtra.returnAddress,
-          goal: callGoal,
-        })
+        const callKind = openingCall(room, { ...postExtra, botId: sender.id, name: sender.name, text }).kind
+        const opened = callKind === 'call'
+          ? openRoomCall(room, sender.id, callTargets, {
+              parentWorkId: postExtra.parentWorkId ?? postExtra.parentBatchKey,
+              callerExchangeId: postExtra.callerExchangeId,
+              follows: postExtra.route?.follows,
+              returnAddress: postExtra.returnAddress,
+              goal: callGoal,
+            })
+          : openRoomInviteWork(room, callTargets, { goal: callGoal })
         if (opened?.cycle === true) return { cycle: true }
         if (opened?.duplicate === true) return { duplicate: true, error: opened.error, target: opened.target }
         if (opened?.children?.length > 0) {
