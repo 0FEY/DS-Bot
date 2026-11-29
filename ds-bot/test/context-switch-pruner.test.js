@@ -14,6 +14,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createRuntime } from '../index.js'
 import { HANDOFF_ACK, REPLY_KIND, SOURCE_KIND } from '../src/host/constants.js'
 import { FORWARDED_UNKNOWN_SOURCE_KIND } from '../src/host/context-messages.js'
+import { isReplacementToolResult } from '../src/host/context-pack.js'
 import { install as installParts } from '../src/host/parts.js'
 import { output } from '../src/host/tools.js'
 import { fakeContext } from './fake-ctx.js'
@@ -678,6 +679,12 @@ test('P1-4: the prune deferred by an idle check lands inside the next turn and t
 
   await runTurn('Check second.log')
   assert.equal(await waitFor(() => agent.session.snapshotEvents().some(ev => ev.type === 'compaction/prune')), true, 'the next turn must reclaim the deferred prune inside the turn')
+  // Any prune would satisfy the line above; this names the row that was deferred, so a
+  // prune that only takes the second turn's own output cannot stand in for the reclaim.
+  const events = agent.session.snapshotEvents()
+  const deferred = events.find(ev => ev.type === 'tool/result' && ev.data?.message?.toolCallId === 'tc-reclaim-1')
+  assert.ok(deferred, 'the first turn must record the oversized tool result')
+  assert.equal(events.some(ev => isReplacementToolResult(ev) && (ev.sourceEventSeqs ?? []).includes(deferred.seq)), true, 'the deferred tool result itself must be replaced by the next turn')
   assert.doesNotThrow(() => loadThroughV4Reader(agent), 'a prune recorded inside a turn must keep the log loadable')
 })
 
