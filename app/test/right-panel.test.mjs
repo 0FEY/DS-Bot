@@ -687,6 +687,16 @@ test('Unified right sidebar coexists across Details, Side chat, Files, Preview, 
     assert.equal(probe.render().props.details, null)
 
     team.actions.openFile('src/app.js')
+    team.actions.openFile('README.md')
+    team.actions.closeWorkspaceTab(appPreviewId)
+    snap = probe.render().props
+    assert.equal(snap.view, 'workspace')
+    assert.deepEqual(plain(snap.rightPanel.tabs), [readmePreviewId])
+    team.actions.closeWorkspaceTab(readmePreviewId)
+    assert.equal(probe.render().props.details, null, 'the remaining preview restores collapse even when the first preview closed earlier')
+    assert.equal(probe.render().props.rightPanel, null)
+
+    team.actions.openFile('src/app.js')
     team.actions.openFiles()
     team.actions.closeWorkspaceTab(appPreviewId)
     assert.equal(probe.render().props.rightPanel.tab, 'files')
