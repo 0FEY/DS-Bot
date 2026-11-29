@@ -3030,6 +3030,10 @@ export const KO = {
   "Confirm sign out": "로그아웃 확인",
   "Could not sign in": "로그인할 수 없습니다",
   "Managed in Models": "모델 설정에서 관리됨",
+  "Engine diagnostics": "엔진 진단",
+  "Credential name": "자격 증명 이름",
+  "Custom endpoint": "사용자 지정 엔드포인트",
+  "Enter letters, numbers, and underscores only": "영문자, 숫자, 밑줄만 입력하세요",
 }
 
 export const HOST_ERRORS_KO = [

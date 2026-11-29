@@ -2996,6 +2996,10 @@ export const JA = {
   "Confirm sign out": "ログアウトを確認",
   "Could not sign in": "ログインできませんでした",
   "Managed in Models": "モデル設定で管理",
+  "Engine diagnostics": "エンジン診断",
+  "Credential name": "認証情報名",
+  "Custom endpoint": "カスタムエンドポイント",
+  "Enter letters, numbers, and underscores only": "英数字とアンダースコアのみ入力してください",
 }
 
 export const HOST_ERRORS_JA = [

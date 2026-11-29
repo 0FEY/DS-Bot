@@ -3030,6 +3030,10 @@ export const ES = {
   "Confirm sign out": "Confirmar cierre de sesión",
   "Could not sign in": "No se pudo iniciar sesión",
   "Managed in Models": "Gestionado en Modelos",
+  "Engine diagnostics": "Diagnóstico del motor",
+  "Credential name": "Nombre de credencial",
+  "Custom endpoint": "Endpoint personalizado",
+  "Enter letters, numbers, and underscores only": "Usa solo letras, números y guiones bajos",
 }
 
 export const HOST_ERRORS_ES = [
