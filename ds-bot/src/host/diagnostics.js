@@ -33,7 +33,10 @@ const CREDENTIALS = [
   // JSON web tokens: three base64url parts, the first always starting eyJ.
   [/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, '[hidden]'],
   [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=*-]{8,}/gi, '$1 [hidden]'],
-  [/(?<!\[)(["']?(?:api[_-]?key|authorization|x-api-key|password|secret)["']?\s*[:=]\s*["']?)[^\s"',}&#]{6,}/gi, '$1[hidden]'],
+  // Runs after `redactQueryCredentials`, so URL query params (?/&/#) are already
+  // replaced with `[hidden]` and skipped here, while standalone key/password fields
+  // still consume `&` and `#` inside the credential value instead of leaking suffixes.
+  [/(?<![?&#\[])(["']?(?:api[_-]?key|authorization|x-api-key|password|secret)["']?\s*[:=]\s*["']?)(?!\[hidden\])[^\s"',}]{6,}/gi, '$1[hidden]'],
 ]
 
 const QUERY_CREDENTIAL_KEYS = new Set([
@@ -498,9 +501,9 @@ const replacePathRoot = (text, root, label) => {
 
 export function cleanText(text, { redact = value => value, home = homedir(), maxLength = TEXT_MAX, paths = [], replacements = [], strictNames = false, redactPaths = true } = {}) {
   let out = redactSecretsForLog(redact(String(text ?? '')))
-  for (const [pattern, replacement] of CREDENTIALS) out = out.replace(pattern, replacement)
   out = out.replace(URL_USERINFO, '$1[hidden]@')
   out = redactQueryCredentials(out)
+  for (const [pattern, replacement] of CREDENTIALS) out = out.replace(pattern, replacement)
   const named = [...replacements]
     .map(item => Array.isArray(item) ? item : [item?.value, item?.label, item?.kind])
     .filter(([value, label]) => typeof value === 'string' && value !== '' && typeof label === 'string' && label !== '')

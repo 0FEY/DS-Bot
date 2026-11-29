@@ -954,6 +954,11 @@ test('cleanText redacts query credentials with balanced parens, IPv6 file URIs, 
     cleanText('GET https://example.test/?token=demo(fake-tail)&v=1 and ?token=demo)fake-tail&v=1 (https://example.test/?token=abc)'),
     'GET https://example.test/?token=[hidden]&v=1 and ?token=[hidden]&v=1 (https://example.test/?token=[hidden])',
   )
+  // Standalone password / API-key fields must redact `&` and `#` suffixes instead of truncating at query delimiters.
+  assert.equal(
+    cleanText('password: my&secret#123 api_key=abc&def#ghi https://example.test/?api_key=abc123&v=1'),
+    'password: [hidden] api_key=[hidden] https://example.test/?api_key=[hidden]&v=1',
+  )
 
   // IPv6 authority `[::1]` is NOT a redaction placeholder: the local file path MUST be redacted,
   // including when the path after `[::1]` equals a known root.
