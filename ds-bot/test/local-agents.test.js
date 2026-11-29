@@ -2333,6 +2333,19 @@ test('the OpenCode picker keeps workspace models from the live catalog', async (
   assert.deepEqual(projectModel.reasoning.efforts.map(effort => effort.id), ['low', 'high', 'max'])
 })
 
+test('OpenCode probes an uninspected model after the catalog probe times out', async (t) => {
+  const adapter = makeAdapter({ acpArgs: ['--opencode-thoughts', '--opencode-probe-timeout'] })
+  t.after(() => adapter.dispose())
+  const provider = 'local-opencode'
+  const catalog = await adapter.probeModels(provider)
+  assert.equal(catalog.find(entry => entry.id === 'fake-large').reasoning, undefined)
+  const model = await adapter.resolveModel(provider, 'fake-large')
+  assert.deepEqual(model.reasoning?.efforts.map(effort => effort.id), ['low', 'high', 'max'])
+  adapter.dropModelCache(provider)
+  const [, concurrent] = await Promise.all([adapter.probeModels(provider), adapter.resolveModel(provider, 'fake-large')])
+  assert.deepEqual(concurrent.reasoning?.efforts.map(effort => effort.id), ['low', 'high', 'max'])
+})
+
 test('the loopback bridge carries the DSH schedule tools alongside the team tools', async (t) => {
   const ctx = fakeContext()
   // A custom agent holds its route whether or not a CLI is on this machine, so the

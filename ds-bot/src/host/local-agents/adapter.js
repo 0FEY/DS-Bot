@@ -235,37 +235,47 @@ export class LocalAgentAdapter extends LlmAdapter {
     return true
   }
 
-  // Asks one CLI what it serves, once. A failure is not kept, so the next look tries
-  // again. The process it took leaves unless a Session runs on it.
-  async probeModels(route) {
+  // Asks one CLI what it serves. Failed probes can be retried; the process
+  // leaves unless a Session runs on it.
+  async probeModels(route, model) {
     const spec = this.specOf(route)
     if (spec === undefined) return []
-    const workspace = this.modelCatalogCwds.get(route)
-    if (this.modelCache.has(route) && (!spec.modelScopedThoughtLevels || this.engines.get(route)?.hasProbedThoughtOptions(workspace))) return this.listModels(route)
-    const epoch = this.modelEpochOf(route)
-    let entry = this.probes.get(route)
-    if (entry === undefined || entry.epoch !== epoch) {
-      entry = { epoch, promise: undefined }
-      entry.promise = this.askModels(route, epoch, workspace).finally(() => {
-        if (this.probes.get(route) === entry) this.probes.delete(route)
-      })
-      this.probes.set(route, entry)
-    }
-    await entry.promise
-    while (this.probes.get(route) !== undefined && this.probes.get(route) !== entry) {
-      entry = this.probes.get(route)
+    const target = spec.modelScopedThoughtLevels ? model : undefined
+    for (;;) {
+      const workspace = this.modelCatalogCwds.get(route)
+      const cache = this.modelCache.get(route)
+      const epoch = this.modelEpochOf(route)
+      let entry = this.probes.get(route)
+      if (cache !== undefined && entry?.epoch !== epoch) {
+        if (!spec.modelScopedThoughtLevels) return this.listModels(route)
+        const wanted = target === undefined ? cache.map(entry => entry.id) : cache.some(entry => entry.id === target) ? [target] : []
+        if (this.engines.get(route)?.hasProbedThoughtOptions(workspace, wanted)) return this.listModels(route)
+      }
+      if (entry === undefined || entry.epoch !== epoch) {
+        entry = { epoch, target, promise: undefined }
+        entry.promise = this.askModels(route, epoch, workspace, target).finally(() => {
+          if (this.probes.get(route) === entry) this.probes.delete(route)
+        })
+        this.probes.set(route, entry)
+      }
       await entry.promise
+      const attempted = entry.target === target
+      while (this.probes.get(route) !== undefined && this.probes.get(route) !== entry) {
+        entry = this.probes.get(route)
+        await entry.promise
+      }
+      // A catalog probe may have stopped before it reached this model.
+      if (target === undefined || ((attempted || entry.target === target) && this.modelCatalogCwds.get(route) === workspace)) return this.listModels(route)
     }
-    return this.listModels(route)
   }
 
-  async askModels(route, epoch = this.modelEpochOf(route), workspace) {
+  async askModels(route, epoch = this.modelEpochOf(route), workspace, target) {
     const engine = this.engine(route)
     const token = { route, engine, epoch }
     const cwd = workspace ?? this.deps.probeCwd()
     this.activeProbes.add(token)
     try {
-      const models = await engine.listModels({ cwd, mcp: undefined, workspace })
+      const models = await engine.listModels({ cwd, mcp: undefined, workspace, target })
       this.recordDiscoveredModels(route, models, { epoch })
     } catch { /* the menu still has the CLI's default */ } finally {
       this.activeProbes.delete(token)
@@ -322,7 +332,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     // 'default' stays lazy (no CLI starts just for a model-card look). A CLI that is
     // not there fails the probe silently and the entry stays level-less, as before.
     if (model !== 'default' && listed?.reasoning === undefined && (!this.modelCache.has(route) || spec?.modelScopedThoughtLevels)) {
-      await this.probeModels(route).catch(() => [])
+      await this.probeModels(route, model).catch(() => [])
       listed = (await this.listModels(route).catch(() => [])).find(entry => entry.id === model)
     }
     const supportsImage = spec?.kind !== 'acp' || this.engines.get(route)?.supportsImages?.() !== false

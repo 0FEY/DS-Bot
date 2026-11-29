@@ -959,19 +959,21 @@ export class AcpEngine {
     })
   }
 
-  hasProbedThoughtOptions(workspace) {
-    return this.catalog.modelThoughtOptions !== undefined && this.catalog.modelThoughtWorkspace === workspace
+  hasProbedThoughtOptions(workspace, targets = []) {
+    const options = this.catalog.modelThoughtOptions
+    return options !== undefined && this.catalog.modelThoughtWorkspace === workspace && targets.every(target => options.has(target))
   }
 
-  async probeThoughtOptions(peer, reply) {
+  async probeThoughtOptions(peer, reply, { target, previousThoughtOptions }) {
     const model = configOptionsOf(reply.configOptions ?? [], 'model')
-    const modelThoughtOptions = new Map()
+    const modelThoughtOptions = new Map(previousThoughtOptions)
     if (model?.currentValue === undefined) return modelThoughtOptions
     const deadline = Date.now() + THOUGHT_PROBE_TIMEOUT_MS
     modelThoughtOptions.set(model.currentValue, configOptionsOf(reply.configOptions, 'thought_level')?.options ?? [])
     for (const entry of model.options ?? []) {
       const value = entry.value ?? entry.id
       if (typeof value !== 'string' || modelThoughtOptions.has(value)) continue
+      if (target !== undefined && value !== target) continue
       const timeout = deadline - Date.now()
       if (timeout <= 0) break
       try {
@@ -987,13 +989,13 @@ export class AcpEngine {
     return modelThoughtOptions
   }
 
-  async probeOnOwnPeer({ cwd, mcp, probe }) {
+  async probeOnOwnPeer({ cwd, mcp, probe, target, previousThoughtOptions }) {
     const peer = await this.ensure({ probe })
     const listing = this.probeModelsListing()
     const reply = await this.newSession(peer, { cwd, mcp })
     if (reply?.sessionId !== undefined) {
       try {
-        if (this.engine.modelScopedThoughtLevels) reply.modelThoughtOptions = await this.probeThoughtOptions(peer, reply)
+        if (this.engine.modelScopedThoughtLevels) reply.modelThoughtOptions = await this.probeThoughtOptions(peer, reply, { target, previousThoughtOptions })
       } finally {
         this.commands.delete(reply.sessionId)
         if (this.caps.close) await peer.request('session/close', { sessionId: reply.sessionId }, { timeout: 15_000 }).catch(() => {})
@@ -1025,7 +1027,7 @@ export class AcpEngine {
   }
 
   // Models (and per-model thinking levels) the agent advertises on a probe session.
-  async listModels({ cwd, mcp, workspace }) {
+  async listModels({ cwd, mcp, workspace, target }) {
     const epoch = this.catalogEpoch()
     const fresherModels = () => this.modelsFromListing({ configOptions: this.listed.configOptions, models: { availableModels: this.listed.models } })
     if (this.engine.cwdPerProcess) {
@@ -1092,7 +1094,8 @@ export class AcpEngine {
     )
     this.probeWorkers.add(temp)
     try {
-      const probe = await temp.probeOnOwnPeer({ cwd, mcp, probe: true })
+      const previousThoughtOptions = this.hasProbedThoughtOptions(workspace) ? this.catalog.modelThoughtOptions : undefined
+      const probe = await temp.probeOnOwnPeer({ cwd, mcp, probe: true, target, previousThoughtOptions })
       probe.modelThoughtWorkspace = workspace
       const stale = !this.catalogEpochMatches(epoch)
       this.remember(probe, { epoch })
