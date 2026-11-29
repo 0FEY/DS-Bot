@@ -1,6 +1,13 @@
 // Japanese (ja) localization for DS Bot client and DSH settings namespaces.
 
 export const JA = {
+  'Enter while running': '実行中の Enter',
+  'Queue': 'キュー',
+  'Steer': '割り込み',
+  'Open a side chat': 'サイドチャットを開く',
+  'Uploading…': 'アップロード中…',
+  'Upload failed': 'アップロードに失敗しました',
+  'Retry upload': '再アップロード',
   'Could not copy the message': 'メッセージをコピーできませんでした',
   'Reconnecting…': '再接続中…',
   'Reconnect': '再接続',
@@ -1290,6 +1297,7 @@ export const JA = {
   "Created group": "グループを作成しました",
   "Couldn't create the group": "グループを作成できませんでした",
   "Updated group": "グループを更新しました",
+  "Couldn't update the Bot": "Bot を更新できませんでした",
   "Couldn't update the group": "グループを更新できませんでした",
   "Deleted group": "グループを削除しました",
   "Couldn't delete the group": "グループを削除できませんでした",
@@ -2066,6 +2074,7 @@ export const JA = {
   "This file cannot be read here": "このファイルはここでは読み取れません",
   "That wait is no longer open": "その待機はすでに終了しています",
   "Nothing to send": "送信する内容がありません",
+  "This question is no longer open": "この質問はすでに閉じられています",
   "This view is no longer open": "このビューはすでに閉じられています",
   "This is not a photo DS Bot can send": "これは DS Bot が送信できる画像ではありません",
   "A photo did not arrive. Send it again.": "画像が届きませんでした。もう一度送信してください。",

@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -271,7 +272,6 @@ test('claude: late result within grace window preserves real success and error, 
   })
   const fixture = join(dir, 'fake-claude-late.mjs')
   writeFileSync(fixture, `
-import { spawn } from 'node:child_process'
 import { writeSync } from 'node:fs'
 const send = (m) => writeSync(1, JSON.stringify(m) + '\\n')
 let buf = ''
@@ -304,16 +304,9 @@ process.stdin.on('data', (chunk) => {
         process.exit(0)
       }, 150)
     } else if (text.includes('exit-before-drain-success') || text.includes('exit-before-drain-error')) {
-      // Spawn a helper that inherits stdout, writes the closing result AFTER this process exits 0, then closes stdout.
-      // Flush stdout via callback before exiting so Windows overlapped pipes deliver the line before process exit.
-      const payload = text.includes('exit-before-drain-error')
-        ? JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 'claude-late-' + process.pid, result: 'late drain failure' })
-        : JSON.stringify({ type: 'result', subtype: 'success', session_id: 'claude-late-' + process.pid, result: 'ok', usage: { input_tokens: 77, output_tokens: 11 } })
-      const helper = spawn(process.execPath, ['-e', 'setTimeout(() => { process.stdout.write(process.argv[1] + String.fromCharCode(10), () => process.exit(0)) }, 60)', payload], {
-        stdio: ['ignore', 1, 'ignore'],
-      })
-      helper.unref()
-      process.exit(0)
+      process.stdin.once('end', () => send(text.includes('exit-before-drain-error')
+        ? { type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 'claude-late-' + process.pid, result: 'late drain failure' }
+        : { type: 'result', subtype: 'success', session_id: 'claude-late-' + process.pid, result: 'ok', usage: { input_tokens: 77, output_tokens: 11 } }))
     }
   }
 })
@@ -344,19 +337,27 @@ process.stdin.on('data', (chunk) => {
 
   const drainEvents = async (sessionId, promptText) => {
     const session = await engine.open(sessionId, { cwd: dir, mode: 'default', model: 'claude-sonnet' })
-    const closed = new Promise(resolve => session.child.once('close', resolve))
-    await engine.prompt(session, [{ type: 'text', text: promptText }])
-    await Promise.race([
-      closed,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('child did not close in time')), 5_000)),
-    ])
-    await new Promise(resolve => setImmediate(resolve))
-    const terminal = []
-    while (session.events.length > 0) {
-      const event = session.events.shift()
-      if (event.type === 'done' || event.type === 'error') terminal.push(event)
+    const { child } = session
+    const closed = once(child, 'close', { signal: AbortSignal.timeout(5_000) })
+    const terminalEvents = () => session.events.filter(event => event.type === 'done' || event.type === 'error')
+    let terminalAtExit
+    child.once('exit', () => {
+      terminalAtExit = terminalEvents()
+      child.stdout.resume()
+    })
+    const pauseAfterMessage = () => {
+      if (!session.messageStopped) return
+      child.stdout.off('data', pauseAfterMessage)
+      // Hold the result in the direct child's pipe until exit, without passing stdout to a grandchild.
+      child.stdout.pause()
+      child.stdin.end()
     }
-    return terminal
+    child.stdout.on('data', pauseAfterMessage)
+    await engine.prompt(session, [{ type: 'text', text: promptText }])
+    assert.deepEqual(await closed, [0, null])
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(terminalAtExit, [], 'the turn must still be pending when the child exits')
+    return terminalEvents()
   }
 
   const okDrain = await drainEvents('d-ok', 'exit-before-drain-success')

@@ -1416,12 +1416,12 @@ export function install(rt) {
 
   // A part on a local agent CLI: the CLI writes the note in its own session, which
   // holds the whole working context, as one more prompt the conversation never sees.
-  async function writeLocalNote(agent, signal, { folder = false } = {}) {
+  async function writeLocalNote(agent, signal, { folder = false, interruptSuspended = false } = {}) {
     const route = agent.session.requestHeader()?.config ?? {}
     let reachedCli = false
     const written = await noteAttempts(agent.session, route, folder ? FOLDER_PROMPT : HANDOFF_PROMPT,
       async (prompt) => {
-        const text = String(await rt.localAgentNote(agent.id, prompt, signal) ?? '').trim()
+        const text = String(await rt.localAgentNote(agent.id, prompt, signal, { interruptSuspended }) ?? '').trim()
         reachedCli = true
         return { text, finish: 'stop' }
       },
@@ -3430,7 +3430,9 @@ export function install(rt) {
     if (!job.preset && !job.engine && !job.overflow && job.cutoff !== true && job.runtimeLost !== true && job.failed === undefined && !whole && bot !== undefined) {
       try {
         const noteSignal = AbortSignal.any([signal, AbortSignal.timeout(NOTE_TIMEOUT_MS)])
-        written = local ? await writeLocalNote(agent, noteSignal, { folder: job.folder }) : await writeNote(agent, noteSignal, { folder: job.folder })
+        written = local
+          ? await writeLocalNote(agent, noteSignal, { folder: job.folder, interruptSuspended: job.folder && job.resume })
+          : await writeNote(agent, noteSignal, { folder: job.folder })
       } catch (error) {
         if (signal.aborted) throw error
         failure = error
@@ -4366,8 +4368,11 @@ export function install(rt) {
         const isLiveBotTurn = !sawTurnBoundary && liveBotTriggered
           && (live.turn === undefined || eventTurn === undefined || eventTurn === live.turn)
         if (options.taskView !== true && (turnKind === 'bot' || isLiveBotTurn) && isSilentTurnText(textOf(content))) continue
+        const step = typeof event.data?.step === 'number' && Number.isInteger(event.data.step) ? event.data.step : undefined
         for (const block of content) {
-          if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') stamp(event, { kind: 'bot', text: block.text, time: event.time })
+          if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
+            stamp(event, { kind: 'bot', text: block.text, time: event.time, ...(step !== undefined ? { step } : {}) })
+          }
         }
         continue
       }
@@ -4436,14 +4441,29 @@ export function install(rt) {
         const replies = range === undefined
           ? (preview === undefined ? null : rt.groupRelayReplies(partId, preview)) ?? parseReplies(text).replies
           : room === undefined ? [] : rt.groupRows(room.id, range.from, range.to, range.anchor)
-        for (const { reply, texts, files, time, duration, claims, changes } of stackReplies(replies)) {
+        const callId = typeof message?.toolCallId === 'string' && message.toolCallId !== '' ? message.toolCallId : undefined
+        for (const { reply, index, texts, files, time, duration, claims, changes } of stackReplies(replies)) {
           // Reply rows take the reply's own time, and no seq: several rows share
           // the result event's seq, which the chat keys a post's anchor by.
           const item = { time: time ?? reply.time ?? event.time }
           if (turn !== undefined) item.turn = turn
           if (reply.kind === 'user') items.push({ kind: 'user', text: reply.text, ...(reply.via ? { via: reply.via } : {}), ...item })
-          else if (reply.kind === undefined) items.push({ kind: 'post', botId: reply.botId ?? null, name: reply.name ?? null, texts, ...(files.length > 0 ? { presented: files } : {}), ...(claims === undefined ? {} : { claims }), ...(changes === undefined ? {} : { changes }), ...item, ...(duration === undefined ? {} : { duration }) })
-          else items.push({ kind: 'relay', reply, ...item })
+          else if (reply.kind === undefined) {
+            const messageId = Number.isInteger(reply.roomSeq) ? `line:${reply.roomSeq}` : undefined
+            items.push({
+              kind: 'post',
+              botId: reply.botId ?? null,
+              name: reply.name ?? null,
+              texts,
+              ...(files.length > 0 ? { presented: files } : {}),
+              ...(claims === undefined ? {} : { claims }),
+              ...(changes === undefined ? {} : { changes }),
+              ...(messageId !== undefined ? { messageId } : {}),
+              ...(callId !== undefined ? { callId, relayIndex: index } : {}),
+              ...item,
+              ...(duration === undefined ? {} : { duration }),
+            })
+          } else items.push({ kind: 'relay', reply, ...item })
         }
         continue
       }
@@ -4462,9 +4482,11 @@ export function install(rt) {
         const content = Array.isArray(event.data.content) ? event.data.content : []
         const imageRefs = content.filter(block => block?.type === 'image' && block.attachment !== undefined)
           .map(block => ({ attachmentId: block.attachment.attachmentId, mime: block.attachment.mediaType ?? block.attachment.mime ?? block.attachment.mimeType, name: block.attachment.name }))
+        const fileRefs = content.filter(block => block?.type === 'file' && block.attachment !== undefined)
+          .map(block => ({ attachmentId: block.attachment.attachmentId, name: block.attachment.name, bytes: block.attachment.bytes }))
         const images = content.filter(block => block?.type === 'image').length
         const via = viaOf(source)
-        stamp(event, { kind: 'user', text: textOf(content), ...(images > 0 ? { images } : {}), ...(imageRefs.length > 0 ? { imageRefs } : {}), ...(via ? { via } : {}), time: event.time })
+        stamp(event, { kind: 'user', text: textOf(content), ...(images > 0 ? { images } : {}), ...(imageRefs.length > 0 ? { imageRefs } : {}), ...(fileRefs.length > 0 ? { fileRefs } : {}), ...(via ? { via } : {}), time: event.time })
       } else if (source?.kind === REPLY_KIND) {
         const text = textOf(event.data.content)
         const reply = readReply(text)
@@ -4482,6 +4504,7 @@ export function install(rt) {
           kind: 'post',
           botId: source.senderSessionId ?? null,
           name: source.senderName ?? null,
+          ...(typeof source.exchangeId === 'string' && source.exchangeId !== '' ? { messageId: `post:${source.exchangeId}` } : {}),
           ...(source.claims === undefined ? {} : { claims: source.claims }),
           ...(source.changes === undefined ? {} : { changes: source.changes }),
           text: textOf(content).replace(/^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, ''),
@@ -4574,7 +4597,9 @@ export function install(rt) {
       }
     } else if (index < parts.length - 1) {
       for (const item of items) {
-        if (item.sessionId === undefined && (item.kind === 'bot' || item.kind === 'post')) item.sessionId = part.sessionId
+        if (item.sessionId === undefined && (item.kind === 'bot' || item.kind === 'post' || (item.kind === 'user' && (item.imageRefs !== undefined || item.fileRefs !== undefined)))) {
+          item.sessionId = part.sessionId
+        }
       }
     }
     const more = !hitFloor && page.hasMore && events.length > 0

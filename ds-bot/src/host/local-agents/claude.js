@@ -63,6 +63,11 @@ export class ClaudeEngine {
     return session.running === true
   }
 
+  toolRunning(session) {
+    return session?.running === true && !session.dead && !session.retired &&
+      (session.pendingToolUses.size > 0 || session.awaitingToolResult)
+  }
+
   steer(session, input) {
     return session.steer(input)
   }
