@@ -24,7 +24,7 @@ export const SEARCH_ENTRIES = [
   { id: 'appearance', label: 'Appearance', group: 'Appearance', page: 'appearance', icon: 'appearance', keywords: 'theme accent color dark light font size background material mica vibrancy corners density stylesheet css 主题 强调色 颜色 深色 浅色 字体 字号 背景 材质 窗口材质 圆角 密度 样式表' },
   { id: 'layout', label: 'Message layout', group: 'Appearance', page: 'appearance', icon: 'appearance', keywords: 'bubble flat text bubble width text width show thinking 气泡 平铺 宽度 气泡宽度 正文宽度 显示思考过程 思考' },
   { id: 'motion', label: 'Motion', group: 'Appearance', page: 'appearance', icon: 'appearance', keywords: 'interface motion bot animation quiet normal lively full reduced 界面动效 动画 安静 正常 活泼' },
-  { id: 'models', label: 'Providers', group: 'Models', page: 'models', icon: 'models', keywords: 'api key openai anthropic gemini deepseek 模型 服务商 密钥' },
+  { id: 'models', label: 'Providers', group: 'Models', page: 'models', icon: 'models', keywords: 'api key openai anthropic gemini deepseek endpoint custom context window max output reasoning retry advanced settings 模型 服务商 密钥 接口 自定义 上下文 推理 重试 高级设置' },
   { id: 'local-agents', label: 'Local agents', group: 'Models', page: 'local-agents', icon: 'local-agents', keywords: 'cli claude codex antigravity acp 本地 代理' },
   { id: 'bot-models', label: 'Bot models', group: 'Models', page: 'bot-models', icon: 'bot-models', keywords: 'batch switch models 批量 切换 模型' },
   { id: 'deepseek-services', label: 'DeepSeek services', group: 'Models', page: 'deepseek-services', icon: 'deepseek-services', keywords: 'ocr tts asr speech voice dictation document 识图 语音 朗读 听写 文档' },
@@ -72,14 +72,6 @@ const ENGINE_DIAGNOSTICS_SEARCH_ENTRIES = [
   { id: 'engine:subagent', label: 'Subagents', page: 'plugins', target: 'diagnostics:subagent', icon: 'bot-models', surfaceMode: 'agent', keywords: 'subagents subagent max depth active models 子代理 子智能体 深度' },
 ]
 
-const ENGINE_MODELS_SEARCH_ENTRY = {
-  id: 'engine:models',
-  label: 'Advanced settings',
-  page: 'models',
-  target: 'advanced',
-  icon: 'models',
-  keywords: 'advanced settings engine models provider config 高级设置 引擎 模型 配置',
-}
 const QUICK_IDS = ['general', 'appearance', 'models', 'bots', 'plugins', 'connectors', 'usage']
 const matches = (haystack, tokens) => tokens.every(token => haystack.includes(token))
 const scoreSetting = (entry, raw, tokens) => {
@@ -112,7 +104,6 @@ export function searchHits(query, { roster, extra = [], dsh = null, pageAvailabl
   if (tokens.length === 0) return []
   const dshSections = dsh?.sections ?? []
   const hasDshPlugins = dshSections.some(row => row?.id === 'plugins')
-  const hasDshModels = dshSections.some(row => row?.id === 'models')
   const hasWebSearch = dshSections.some(row => row?.id === 'web-search')
   const hasEngineDiagnostics = dshSections.some(row => row?.id === 'engine-diagnostics')
   const supportsPluginSubTarget = Boolean(dsh?.pluginSubTarget || dsh?.ownWindow)
@@ -142,15 +133,6 @@ export function searchHits(query, { roster, extra = [], dsh = null, pageAvailabl
           meta: t('Plugins'),
           haystack: `${entry.label} ${t(entry.label)} plugins advanced ${t('Plugins')} ${t('Advanced')} ${entry.keywords}`.toLowerCase(),
         }))
-      : []),
-    ...(hasDshModels && pageAvailable('models')
-      ? [{
-        ...ENGINE_MODELS_SEARCH_ENTRY,
-        kind: 'setting',
-        title: t(ENGINE_MODELS_SEARCH_ENTRY.label),
-        meta: t('Engine'),
-        haystack: `${ENGINE_MODELS_SEARCH_ENTRY.label} ${t(ENGINE_MODELS_SEARCH_ENTRY.label)} dsh engine ${t('Engine')} ${ENGINE_MODELS_SEARCH_ENTRY.keywords}`.toLowerCase(),
-      }]
       : []),
   ]
   const hasDesktopProxy = Boolean(globalThis.dsBotApp?.proxy)

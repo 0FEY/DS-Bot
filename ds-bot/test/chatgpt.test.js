@@ -132,6 +132,14 @@ test('each launch updates the secret and relay endpoint even when model discover
   assert.equal((await f.post('chatgpt-models')).ok, false)
 })
 
+test('a launch keeps the retry policy set on the provider page, rewriting only the connection and models', async t => {
+  const retryPolicy = { mode: 'normal', maxRetries: 7 }
+  const f = await fixture(t, { previous: { models: [{ id: 'old-model' }], baseURL: 'http://127.0.0.1:1/v1', api: 'openai-responses', retryPolicy }, modelError: true })
+  await f.start()
+  assert.equal(f.routes['openai-chatgpt'].baseURL, 'http://127.0.0.1:12345/v1')
+  assert.deepEqual(f.routes['openai-chatgpt'].retryPolicy, retryPolicy)
+})
+
 test('signed-out accounts keep their route, while never-signed-in installations remove it', async t => {
   for (const account of [undefined, { email: 'person@example.test' }]) {
     const f = await fixture(t, { previous: { models: [{ id: 'old-model' }], api: 'openai-responses' }, status: { state: 'signed-out', ...(account ? { account } : {}) } })
