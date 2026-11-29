@@ -23972,14 +23972,41 @@ function historicalMentionSpans(text, bots, time, options) {
   }
   return mentionSpans(text, names, options).map((span) => span.bot ? { ...span, bot: span.bot.bot, renamed: span.bot.name !== span.bot.bot.name } : span);
 }
+var captureMentionRefs = (text, bots, options) => mentionSpans(text, bots, options).flatMap(({ start, end, bot }) => bot ? [{ start, end, botId: bot.id }] : []);
+var sliceMentionRefs = (refs, start, end) => refs?.flatMap((ref) => ref.start >= start && ref.end <= end ? [{ ...ref, start: ref.start - start, end: ref.end - start }] : []);
+function resolvedMentionSpans(text, bots, time, { references = [], refs } = {}) {
+  if (refs === void 0) return historicalMentionSpans(text, bots, time, { references });
+  const skip = referenceSpans(text, references);
+  return refs.flatMap(({ start, end, botId }) => {
+    if (end > text.length || text[start] !== "@" || overlaps(skip, start, end)) return [];
+    const bot = bots.find((item) => item?.id === botId);
+    return bot ? [{ start, end, bot, renamed: true }] : [];
+  });
+}
+
+// src/shared/assistant-text.js
+var DSML_CLOSING_TAG = /<\/DSML\s+(?:invoke|calls)\s*>/i;
+var DSML_EDGE_TOP = /^(?:[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?:\r?\n|$))+/i;
+var DSML_EDGE_END = /(?:\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*)+$/i;
+var DSML_TAG_LINE = /\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?=\r?\n)/gi;
+var DSML_TAG_INLINE = /[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*/gi;
+var stripToolCallTags = (text) => {
+  const value = String(text ?? "");
+  if (!DSML_CLOSING_TAG.test(value)) return value;
+  return value.replace(DSML_EDGE_TOP, "").replace(DSML_EDGE_END, "").replace(DSML_TAG_LINE, "").replace(DSML_TAG_INLINE, (match, offset, whole2) => {
+    const before = offset > 0 ? whole2[offset - 1] : "";
+    const after = whole2[offset + match.length] ?? "";
+    return before && after && !/\s/.test(before) && !/\s/.test(after) ? " " : "";
+  });
+};
 
 // src/client/text.js
 var MENTION_ORIGIN = "https://bots.local/";
-function linkMentions(text, bots, selfId, time) {
+function linkMentions(text, bots, selfId, time, refs) {
   if (!text || !text.includes("@")) return text;
   let out = "";
   let cursor = 0;
-  for (const span of historicalMentionSpans(text, bots, time)) {
+  for (const span of resolvedMentionSpans(text, bots, time, { refs })) {
     if (!span.bot || span.bot.id === selfId) continue;
     const label = span.renamed ? span.bot.name : text.slice(span.start + 1, span.end);
     out += `${text.slice(cursor, span.start)}[${label.replace(/[[\]\\]/g, "\\$&")}](${MENTION_ORIGIN}${span.bot.id})`;
@@ -24224,20 +24251,6 @@ function elapsedLabel(ms) {
   const hours = Math.floor(total / 3600);
   return `${hours > 0 ? `${hours}h ` : ""}${total >= 60 ? `${Math.floor(total / 60) % 60}m ` : ""}${total % 60}s`;
 }
-var DSML_CLOSING_TAG = /<\/DSML\s+(?:invoke|calls)\s*>/i;
-var DSML_EDGE_TOP = /^(?:[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?:\r?\n|$))+/i;
-var DSML_EDGE_END = /(?:\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*)+$/i;
-var DSML_TAG_LINE = /\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?=\r?\n)/gi;
-var DSML_TAG_INLINE = /[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*/gi;
-var stripToolCallTags = (text) => {
-  const value = String(text ?? "");
-  if (!DSML_CLOSING_TAG.test(value)) return value;
-  return value.replace(DSML_EDGE_TOP, "").replace(DSML_EDGE_END, "").replace(DSML_TAG_LINE, "").replace(DSML_TAG_INLINE, (match, offset, whole2) => {
-    const before = offset > 0 ? whole2[offset - 1] : "";
-    const after = whole2[offset + match.length] ?? "";
-    return before && after && !/\s/.test(before) && !/\s/.test(after) ? " " : "";
-  });
-};
 var contentText = (content) => (content ?? []).filter((block) => block?.type === "text").map((block) => typeof block.text === "string" ? stripToolCallTags(block.text) : "").join("\n");
 var HEADER = /^\[(Message from|Reply from|Work(?:\s+#W\d+)?(?:\s+from|\s+completed\s+by|\s+cancelled\s+by|\s+·)|Note from|Stopped by|Waiting given up|Group chat|Group post from|Bot team setup|Handoff · part|Secret card)(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/;
 var currentPart = (bot) => bot.sessionId ?? bot.id;
@@ -25908,6 +25921,7 @@ var LIVE_ROSTER_FIELDS = [
   { key: "imStatus", mode: "json", fallback: {} },
   { key: "imVia", mode: "json", fallback: {} },
   { key: "apiVia", mode: "json", fallback: {} },
+  { key: "sessionMentions", mode: "json", fallback: {} },
   { key: "memoryReviews", mode: "json", fallback: {} },
   { key: "plugins", mode: "json", fallback: null },
   { key: "inbox", mode: "json", fallback: null },
@@ -49886,8 +49900,11 @@ function stackReplies(replies) {
     const last = items.at(-1);
     if (reply.kind === "working" && last?.reply.kind === "working" && reply.botId !== void 0 && reply.botId === last.reply.botId) return;
     const texts2 = reply.kind === void 0 && typeof reply.text === "string" && reply.text !== "" ? [reply.text] : [];
+    const refs = texts2.length > 0 && reply.mentionRefs !== void 0 ? [reply.mentionRefs] : void 0;
     const files = reply.kind === void 0 ? presentedFiles(reply.presented) : [];
     if (reply.kind === void 0 && last?.reply.kind === void 0 && last?.reply.botId === reply.botId && last.claims === void 0 && (last.changes === void 0 || reply.changes?.sessionId === last.changes.sessionId && reply.changes?.turn === last.changes.turn)) {
+      if (refs !== void 0 && last.mentionRefsByText === void 0) last.mentionRefsByText = last.texts.map(() => null);
+      if (texts2.length > 0) last.mentionRefsByText?.push(refs?.[0] ?? null);
       last.texts.push(...texts2);
       if (files.length > 0) {
         last.files = [...last.files.filter((file) => !files.some((again) => again.path === file.path)), ...files];
@@ -49901,6 +49918,7 @@ function stackReplies(replies) {
         reply,
         index,
         texts: texts2,
+        ...refs === void 0 ? {} : { mentionRefsByText: refs },
         files,
         time: reply.time,
         duration: reply.duration,
@@ -50788,7 +50806,7 @@ function contentParts(content) {
   }
   return { text: texts2.join("\n"), attachments, rest };
 }
-function hostContent(content, { referenceLabels, skillNames, time } = {}) {
+function hostContent(content, { referenceLabels, skillNames, time, mentionRefs } = {}) {
   const texts2 = [];
   const attachments = [];
   const extraBlocks = [];
@@ -50805,7 +50823,8 @@ function hostContent(content, { referenceLabels, skillNames, time } = {}) {
     facts: {
       ...referenceLabels === void 0 ? {} : { sessionLabels: referenceLabels },
       ...skillNames === void 0 ? {} : { skillNames },
-      ...Number.isFinite(time) ? { botMentionTime: time } : {}
+      ...Number.isFinite(time) ? { botMentionTime: time } : {},
+      ...mentionRefs === void 0 ? {} : { botMentionRefs: mentionRefs }
     }
   };
 }
@@ -50814,10 +50833,10 @@ function mentionableBots(roster, sessionId) {
   if (room2) return room2.members.map((id) => roster.byId[id]).filter(Boolean);
   return roster.byId[sessionId] ? roster.bots : [];
 }
-function userTextParts(text, bots, referenceLabels = [], time) {
+function userTextParts(text, bots, referenceLabels = [], time, mentionRefs) {
   const parts = [];
   let cursor = 0;
-  for (const span of historicalMentionSpans(text, bots, time, { references: referenceLabels })) {
+  for (const span of resolvedMentionSpans(text, bots, time, { references: referenceLabels, refs: mentionRefs })) {
     if (!span.bot) continue;
     if (span.start > cursor) parts.push({ text: text.slice(cursor, span.start) });
     parts.push({ bot: span.bot, label: span.renamed ? span.bot.name : text.slice(span.start + 1, span.end) });
@@ -50826,25 +50845,25 @@ function userTextParts(text, bots, referenceLabels = [], time) {
   if (cursor < text.length) parts.push({ text: text.slice(cursor) });
   return parts;
 }
-function renderProjectedSegment(text, keyPrefix, bots, referenceLabels, skillNames, references, actions, time) {
-  return userTextParts(text, bots, referenceLabels, time).map((part, index) => part.bot ? (0, import_react38.createElement)(
+function renderProjectedSegment(text, keyPrefix, bots, referenceLabels, skillNames, references, actions, time, mentionRefs) {
+  return userTextParts(text, bots, referenceLabels, time, mentionRefs).map((part, index) => part.bot ? (0, import_react38.createElement)(
     "button",
     { key: `${keyPrefix}:${index}`, type: "button", className: "bt-umention", title: `@${part.bot.name}`, onClick: () => actions.openSession(part.bot.id) },
     (0, import_react38.createElement)(BotMark, { bot: part.bot, size: 16 }),
     part.label
   ) : (0, import_react38.createElement)(import_react38.Fragment, { key: `${keyPrefix}:${index}` }, import_dsh_client_ui_primitives.projectUserText(part.text, referenceLabels, skillNames, "skill", references)));
 }
-function UserText({ text, fullText, fullSecrets, revealedSecrets, onToggleSecret, bots, referenceLabels, skillNames, references, actions, time }) {
+function UserText({ text, fullText, fullSecrets, revealedSecrets, onToggleSecret, bots, referenceLabels, skillNames, references, actions, time, mentionRefs }) {
   const secretSpans = fullSecrets && fullSecrets.length > 0 ? projectSecretsToSlice(fullText ?? text, text, fullSecrets) : [];
   if (secretSpans.length === 0) {
-    return renderProjectedSegment(text, "p", bots, referenceLabels, skillNames, references, actions, time);
+    return renderProjectedSegment(text, "p", bots, referenceLabels, skillNames, references, actions, time, mentionRefs);
   }
   const nodes = [];
   let cursor = 0;
   for (let i = 0; i < secretSpans.length; i += 1) {
     const span = secretSpans[i];
     if (span.start > cursor) {
-      nodes.push(...renderProjectedSegment(text.slice(cursor, span.start), `t${i}`, bots, referenceLabels, skillNames, references, actions, time));
+      nodes.push(...renderProjectedSegment(text.slice(cursor, span.start), `t${i}`, bots, referenceLabels, skillNames, references, actions, time, sliceMentionRefs(mentionRefs, cursor, span.start)));
     }
     const isOpen = Boolean(revealedSecrets?.has(span.key));
     const label = isOpen ? t("Hide secret") : t("Reveal secret");
@@ -50871,7 +50890,7 @@ function UserText({ text, fullText, fullSecrets, revealedSecrets, onToggleSecret
     cursor = span.end;
   }
   if (cursor < text.length) {
-    nodes.push(...renderProjectedSegment(text.slice(cursor), "end", bots, referenceLabels, skillNames, references, actions, time));
+    nodes.push(...renderProjectedSegment(text.slice(cursor), "end", bots, referenceLabels, skillNames, references, actions, time, sliceMentionRefs(mentionRefs, cursor, text.length)));
   }
   return nodes;
 }
@@ -51106,13 +51125,14 @@ var ViaTag = ({ via }) => {
   }
   return (0, import_react38.createElement)("span", { className: "bt-uvia" }, t("via {platform}", { platform: t(imPlatform(via)?.name ?? via) }));
 };
-function ProjectedContent({ data, text, shown, folded, control, fullSecrets, revealedSecrets, onToggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, onClick }) {
+function ProjectedContent({ data, text, shown, folded, control, fullSecrets, revealedSecrets, onToggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, onClick, mentionRefs }) {
   const { attachments, rest } = contentParts(data.content);
   const referenceLabels = data.referenceLabels ?? [];
   const references = openFile && openSkill ? { openFile, openSkill } : void 0;
   const body = (0, import_react38.createElement)(UserText, {
     text: shown,
     time: data.time,
+    mentionRefs,
     fullText: text,
     fullSecrets,
     revealedSecrets,
@@ -51160,6 +51180,7 @@ function HostContent({ data, prepared, shown, folded, control, loadImage, render
 var USER_ROSTER_FIELDS = ["bots", "byId", "roomsById", "imVia", "apiVia", "api"];
 function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageImages, openFile, openSkill, loadImage, renderFactorySlot }) {
   const data = node.data ?? {};
+  const mentionRefs = useRoster((value) => value.sessionMentions?.[sessionId]?.[data.seq]);
   const prev = (0, import_react38.useRef)(null);
   const picked = useRoster((value) => {
     if (!projects) {
@@ -51173,7 +51194,7 @@ function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageIma
   });
   const roster = projects ? picked : null;
   const apiName = projects ? roster.apiVia?.[sessionId]?.[data.seq] : void 0;
-  const prepared = projects ? void 0 : hostContent(data.content, data);
+  const prepared = projects ? void 0 : hostContent(data.content, { ...data, mentionRefs: mentionRefs?.joined });
   const text = prepared?.text ?? contentParts(data.content).text;
   const steering = node.kind === "steering";
   const sentAt = Number.isFinite(data.time) ? messageClock(data.time) : void 0;
@@ -51221,7 +51242,7 @@ function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageIma
     (0, import_react38.createElement)(
       "div",
       { className: "bt-ustack" },
-      prepared === void 0 ? (0, import_react38.createElement)(ProjectedContent, { ...fold, fullSecrets, revealedSecrets, onToggleSecret: toggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill }) : (0, import_react38.createElement)(HostContent, { ...fold, prepared, loadImage, renderFactorySlot }),
+      prepared === void 0 ? (0, import_react38.createElement)(ProjectedContent, { ...fold, fullSecrets, revealedSecrets, onToggleSecret: toggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, mentionRefs: mentionRefs?.lines }) : (0, import_react38.createElement)(HostContent, { ...fold, prepared, loadImage, renderFactorySlot }),
       sentAt || via ? (0, import_react38.createElement)("div", { className: "bt-utime", title: clockLabel(data.time) }, ...via ? [(0, import_react38.createElement)(ViaTag, { key: "via", via })] : [], sentAt) : null
     ),
     text === "" ? null : (0, import_react38.createElement)("div", { className: "bt-utools", "data-open": toolsOpen || void 0 }, (0, import_react38.createElement)(CopyButton, { text: copyText }))
@@ -51287,7 +51308,7 @@ var import_react_dom8 = require("react-dom");
 var useNullUi = () => null;
 var EMPTY_PICKED = [];
 var ASSISTANT_ROSTER_FIELDS = ["bots", "byId", "roomsById", "exchangeTurns", "prefs"];
-var TRIGGER_ROSTER_FIELDS = ["bots", "byId", "roomsById", "exchangeTurns", "prefs", "closedCards"];
+var TRIGGER_ROSTER_FIELDS = ["bots", "byId", "roomsById", "exchangeTurns", "prefs", "closedCards", "sessionMentions"];
 var TOOL_ROSTER_FIELDS = ["bots", "byId", "rooms", "roomsById", "exchangeTurns", "prefs", "closedCards", "questions", "views", "secrets", "secretRequests", "connectors", "connectorRequests", "mailRequests", "browser", "computer"];
 var sameStringList = (a, b2) => a === b2 || Array.isArray(a) && Array.isArray(b2) && a.length === b2.length && a.every((item, i) => item === b2[i]);
 var sameLegacyEntry = (a, b2) => {
@@ -51300,8 +51321,8 @@ var sameLegacyEntry = (a, b2) => {
 };
 var sameLegacyList = (a, b2) => a === b2 || Array.isArray(a) && Array.isArray(b2) && a.length === b2.length && a.every((item, i) => sameLegacyEntry(item, b2[i]));
 var countBubbleTexts = (texts2) => texts2.map(stripToolCallTags).filter((text) => text.trim() !== "").length;
-var sameBubbles = (a, b2) => sameStringList(a.texts, b2.texts) && a.selfId === b2.selfId && a.actions === b2.actions && a.streaming === b2.streaming && a.lang === b2.lang && a.sessionId === b2.sessionId && a.anchorSessionId === b2.anchorSessionId && a.anchor === b2.anchor && a.turn === b2.turn && a.messageId === b2.messageId && a.msgKey === b2.msgKey && sameLegacyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.useUi === b2.useUi && a.lead === b2.lead && a.mentions === b2.mentions && a.fold === b2.fold && a.whole === b2.whole && a.time === b2.time && a.mentionTime === b2.mentionTime && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
-var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, streaming, sessionId, anchorSessionId, anchor = true, turn, messageId, msgKey, legacyMsgKeys, useUi, lead, mentions, lang, fold = FOLD_AT, whole: whole2, time, mentionTime = time, textInteractionSource }) {
+var sameBubbles = (a, b2) => sameStringList(a.texts, b2.texts) && a.selfId === b2.selfId && a.actions === b2.actions && a.streaming === b2.streaming && a.lang === b2.lang && a.sessionId === b2.sessionId && a.anchorSessionId === b2.anchorSessionId && a.anchor === b2.anchor && a.turn === b2.turn && a.messageId === b2.messageId && a.msgKey === b2.msgKey && sameLegacyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.useUi === b2.useUi && a.lead === b2.lead && a.mentions === b2.mentions && a.fold === b2.fold && a.whole === b2.whole && a.time === b2.time && a.mentionTime === b2.mentionTime && a.mentionRefsByText === b2.mentionRefsByText && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
+var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, streaming, sessionId, anchorSessionId, anchor = true, turn, messageId, msgKey, legacyMsgKeys, useUi, lead, mentions, lang, fold = FOLD_AT, whole: whole2, time, mentionTime = time, mentionRefsByText, textInteractionSource }) {
   const onClick = (event) => {
     const target = mentionTarget(event);
     if (target === null) return;
@@ -51344,6 +51365,7 @@ var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, s
         textInteractionSource,
         lang,
         mentionTime,
+        mentionRefs: mentionRefsByText?.[index] ?? void 0,
         picked: msgKey ? reactions?.[index] ?? EMPTY_PICKED : EMPTY_PICKED,
         live: streaming && last,
         lead: lead && last ? lead : null,
@@ -51379,12 +51401,12 @@ var foldArea = (body, code, codeHead, actions) => code === void 0 ? body : (0, i
   (0, import_react39.createElement)("pre", { className: "bt-fold-pre" }, (0, import_react39.createElement)("code", null, codeHead)),
   (0, import_react39.createElement)(FoldCodeCopy, { code, actions })
 );
-var sameBubble = (a, b2) => a.text === b2.text && a.index === b2.index && a.first === b2.first && a.last === b2.last && a.selfId === b2.selfId && a.lang === b2.lang && a.actions === b2.actions && a.sessionId === b2.sessionId && a.msgKey === b2.msgKey && sameLegacyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.mentions === b2.mentions && a.mentionTime === b2.mentionTime && a.fold === b2.fold && sameStringList(a.picked, b2.picked) && a.live === b2.live && a.lead === b2.lead && a.whole === b2.whole && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
-var Bubble = memo(function Bubble2({ text, index, first = true, last = true, roster, selfId, actions, sessionId, msgKey, legacyMsgKeys, mentions, fold, picked, live, lead, whole: whole2, mentionTime, textInteractionSource }) {
+var sameBubble = (a, b2) => a.text === b2.text && a.index === b2.index && a.first === b2.first && a.last === b2.last && a.selfId === b2.selfId && a.lang === b2.lang && a.actions === b2.actions && a.sessionId === b2.sessionId && a.msgKey === b2.msgKey && sameLegacyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.mentions === b2.mentions && a.mentionTime === b2.mentionTime && a.mentionRefs === b2.mentionRefs && a.fold === b2.fold && sameStringList(a.picked, b2.picked) && a.live === b2.live && a.lead === b2.lead && a.whole === b2.whole && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
+var Bubble = memo(function Bubble2({ text, index, first = true, last = true, roster, selfId, actions, sessionId, msgKey, legacyMsgKeys, mentions, fold, picked, live, lead, whole: whole2, mentionTime, mentionRefs, textInteractionSource }) {
   const { shown, folded, control, code, codeHead } = useFold(text, { limit: fold, whole: whole2, live });
   const key = msgKey ? `${msgKey}:${index}` : void 0;
   const labels2 = mdLabels();
-  const linked = (0, import_react39.useMemo)(() => shown === "" ? "" : linkMentions(normalizeFileLinks(shown), roster.bots, selfId, mentionTime), [shown, roster.bots, selfId, mentionTime]);
+  const linked = (0, import_react39.useMemo)(() => normalizeFileLinks(linkMentions(shown, roster.bots, selfId, mentionTime, mentionRefs)), [shown, roster.bots, selfId, mentionTime, mentionRefs]);
   const openFile = (0, import_react39.useMemo)(() => typeof actions?.openFile === "function" ? (target) => actions.openFile(typeof target === "string" ? { path: target, sessionId } : { ...target, sessionId: target?.sessionId ?? sessionId }) : void 0, [actions, sessionId]);
   const revealFolder = (0, import_react39.useMemo)(() => typeof actions?.revealFolder === "function" ? (target) => actions.revealFolder(typeof target === "string" ? { path: target, sessionId } : { ...target, sessionId: target?.sessionId ?? sessionId }) : void 0, [actions, sessionId]);
   const body = (0, import_react39.useMemo)(
@@ -51676,6 +51698,7 @@ function useFileMentions({ node, openFile, fileMentions, useTurnData }) {
 function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, useTurnData, useRoster, useUi, useTurnSteps, useTurnContext, actions }) {
   const roster = useRosterPick(useRoster, ASSISTANT_ROSTER_FIELDS);
   const data = node.data;
+  const mentionRefs = useRoster((value) => value.sessionMentions?.[sessionId]?.[data.finalNode?.seq ?? data.seq]?.assistant);
   const steps = useTurnSteps(String(data.turn));
   const contexts = useTurnContext(String(data.turn));
   const mentions = useFileMentions({ node, openFile, fileMentions, useTurnData });
@@ -51754,6 +51777,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
         fold: FOLD_HUGE,
         time: speaker === void 0 ? data.time : void 0,
         mentionTime: data.time,
+        mentionRefsByText: mentionRefs,
         textInteractionSource
       });
     })() : null
@@ -51843,7 +51867,7 @@ function claimLines(claims) {
   for (const path2 of claims.missingFiles ?? []) lines.push({ kind: "file", text: t("File not found: {path}", { path: path2 }) });
   return lines;
 }
-function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile, room: room2, sessionId, roster, actions, msgKey, legacyMsgKeys, useUi, whole: whole2, time, duration, claims, changes, anchorSessionId, turn, messageId }) {
+function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile, room: room2, sessionId, roster, actions, msgKey, legacyMsgKeys, useUi, whole: whole2, time, duration, claims, changes, anchorSessionId, turn, messageId, mentionRefs, mentionRefsByText }) {
   const ref = (0, import_react39.useRef)(null);
   (0, import_react39.useLayoutEffect)(() => {
     const el = ref.current;
@@ -51881,7 +51905,7 @@ function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile,
     filesOnly ? flat ? fileCards : (0, import_react39.createElement)("div", { className: "bt-pfiles-row" }, lead, fileCards) : (0, import_react39.createElement)(
       import_react39.Fragment,
       null,
-      (0, import_react39.createElement)(Bubbles, { texts: visibleTexts, roster, selfId: bot.id, actions, sessionId: quoteSession, anchor: anchorSessionId === void 0, msgKey, legacyMsgKeys, useUi, lead: flat ? null : lead, whole: whole2, mentionTime: time, textInteractionSource: true }),
+      (0, import_react39.createElement)(Bubbles, { texts: visibleTexts, roster, selfId: bot.id, actions, sessionId: quoteSession, anchor: anchorSessionId === void 0, msgKey, legacyMsgKeys, useUi, lead: flat ? null : lead, whole: whole2, mentionTime: time, mentionRefsByText: mentionRefsByText ?? (mentionRefs === void 0 ? void 0 : [mentionRefs]), textInteractionSource: true }),
       fileCards
     ),
     changes === void 0 ? null : (0, import_react39.createElement)(ChangesCard, { changes, actions }),
@@ -52039,13 +52063,19 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
       text: shown,
       fullText,
       time: row.time,
+      mentionRefs: row.mentionRefs,
       sessionId,
       roster,
       actions,
       revealedSecrets,
       onToggleSecret: toggleSecret
     })
-  ) : secretSpans.length > 0 ? (0, import_react39.createElement)(MaskedUserInline, { text: shown, spans: secretSpans, revealed: revealedSecrets, onToggle: toggleSecret }) : (0, import_react39.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: shown, labels: mdLabels(), variant: "compact" }) : null;
+  ) : secretSpans.length > 0 ? (0, import_react39.createElement)(MaskedUserInline, { text: shown, spans: secretSpans, revealed: revealedSecrets, onToggle: toggleSecret }) : (0, import_react39.createElement)("div", { onClick: (event) => {
+    const target = mentionTarget(event);
+    if (target === null) return;
+    event.preventDefault();
+    actions.openSession(target);
+  } }, (0, import_react39.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: linkMentions(shown, roster.bots, void 0, row.time, row.mentionRefs), labels: mdLabels(), variant: "compact" })) : null;
   const area = foldArea(body, code, codeHead, actions);
   const hasRich = typeof renderUserAttachments === "function" && ((row.imageRefs?.length ?? 0) > 0 || (row.fileRefs?.length ?? 0) > 0);
   const attachments = hasRich ? renderUserAttachments(row) : null;
@@ -52300,6 +52330,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
         useUi: hasUi ? useUi : void 0,
         fold: FOLD_HUGE,
         mentionTime: row.time,
+        mentionRefsByText: row.mentionRefsByText,
         textInteractionSource: true,
         locale
       });
@@ -52345,7 +52376,9 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
         locale,
         anchorSessionId: row.sessionId,
         turn: row.turn,
-        messageId: row.messageId
+        messageId: row.messageId,
+        mentionRefs: row.mentionRefs,
+        mentionRefsByText: row.mentionRefsByText
       });
     }
     case "relay": {
@@ -52393,13 +52426,15 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
         while (j < items.length && items[j].kind === "bot" && (items[j].sessionId ?? null) === partKey) {
           const head = items[j];
           const texts2 = [head.text];
+          const mentionRefs = [head.mentionRefs];
           let end = head.time;
           while (j + 1 < items.length && items[j + 1].kind === "bot" && (items[j + 1].sessionId ?? null) === partKey && (head.seq !== void 0 || items[j + 1].seq !== void 0 ? items[j + 1].seq === head.seq : true)) {
             j += 1;
             texts2.push(items[j].text);
+            mentionRefs.push(items[j].mentionRefs);
             end = items[j].time;
           }
-          splitRuns.push({ head, texts: texts2, end, bubbleCount: countBubbleTexts(texts2) });
+          splitRuns.push({ head, texts: texts2, end, mentionRefs, bubbleCount: countBubbleTexts(texts2) });
           j += 1;
         }
         i = j - 1;
@@ -52422,10 +52457,11 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
         }
         const splitSig = sharedSegments ? `|split:${spanStartTime}:${sharedSegments.map((seg) => `${seg.seq ?? ""}/${seg.time ?? ""}/${seg.offset}/${seg.count}`).join(",")}` : "";
         for (let r = 0; r < splitRuns.length; r += 1) {
-          const { head, texts: texts2, end, bubbleCount } = splitRuns[r];
+          const { head, texts: texts2, end, bubbleCount, mentionRefs } = splitRuns[r];
           const runKey = `${head.sessionId ?? ""}:${head.id ?? ""}:${head.turn ?? ""}:${head.seq ?? ""}:${head.step ?? ""}:${head.time ?? ""}:${end ?? ""}:${texts2.length}${splitSig ? `${splitSig}@${r}` : ""}`;
           const cached = prevCache.get(runKey);
-          const same2 = cached && cached.texts.length === texts2.length && cached.texts.every((value, idx) => value === texts2[idx]);
+          const refsByText = mentionRefs.some((refs) => refs !== void 0) ? mentionRefs : void 0;
+          const same2 = cached && sameStringList(cached.texts, texts2) && sameStringList(cached.mentionRefsByText, refsByText);
           const merged = same2 ? cached : {
             ...head.sessionId !== void 0 ? { sessionId: head.sessionId } : {},
             ...head.id !== void 0 ? { id: head.id } : {},
@@ -52435,6 +52471,7 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
             ...sharedSegments ? { legacyRun: { time: spanStartTime, offset: offsets[r], count: bubbleCount, segments: sharedSegments } } : {},
             kind: "bot",
             texts: texts2,
+            mentionRefsByText: refsByText,
             time: head.time,
             end
           };
@@ -52568,6 +52605,7 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
           turn,
           messageId: postMessageId,
           changes: source.changes,
+          mentionRefs: roster.sessionMentions?.[sessionId]?.[data.seq]?.post,
           whole: file ? { length: source.length, load: () => actions.fileText(file) } : void 0
         });
       }
@@ -53048,7 +53086,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
   return (0, import_react39.createElement)(
     "div",
     { className: "bt-group-replies" },
-    stacked.map(({ reply, index, texts: texts2, files, time, duration, claims, changes }, at2) => {
+    stacked.map(({ reply, index, texts: texts2, files, time, duration, claims, changes, mentionRefsByText }, at2) => {
       const bot = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name, color: reply.color ?? "gray" };
       if (reply.kind === "user") {
         return (0, import_react39.createElement)(EarlierUser, {
@@ -53081,7 +53119,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
         messageId: postMessageId,
         time
       });
-      return (0, import_react39.createElement)(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts: texts2, files, openFile, room: room2, sessionId, roster, actions, msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, messageId: postMessageId, useUi, time, duration, claims, changes });
+      return (0, import_react39.createElement)(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts: texts2, files, openFile, room: room2, sessionId, roster, actions, msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, messageId: postMessageId, useUi, time, duration, claims, changes, mentionRefsByText });
     }),
     pending.map((id, at2) => {
       const bot = roster.byId[id];
@@ -81918,7 +81956,7 @@ function botMentionRule(bots) {
     match(text, from, context) {
       if (named.length === 0) return void 0;
       const references = context.read("sessionLabels") ?? [];
-      const span = historicalMentionSpans(text, named, context.read("botMentionTime"), { references }).find((item) => item.bot !== void 0 && item.start >= from);
+      const span = resolvedMentionSpans(text, named, context.read("botMentionTime"), { references, refs: context.read("botMentionRefs") }).find((item) => item.bot !== void 0 && item.start >= from);
       if (span === void 0) return void 0;
       return { id: BOT_MENTION_ID, start: span.start, end: span.end, data: { botId: span.bot.id, label: span.renamed ? span.bot.name : text.slice(span.start + 1, span.end) } };
     }

@@ -83,3 +83,19 @@ export function historicalMentionSpans(text, bots, time, options) {
   }
   return mentionSpans(text, names, options).map(span => (span.bot ? { ...span, bot: span.bot.bot, renamed: span.bot.name !== span.bot.bot.name } : span))
 }
+
+export const captureMentionRefs = (text, bots, options) => mentionSpans(text, bots, options)
+  .flatMap(({ start, end, bot }) => bot ? [{ start, end, botId: bot.id }] : [])
+
+export const sliceMentionRefs = (refs, start, end) => refs?.flatMap(ref =>
+  ref.start >= start && ref.end <= end ? [{ ...ref, start: ref.start - start, end: ref.end - start }] : [])
+
+export function resolvedMentionSpans(text, bots, time, { references = [], refs } = {}) {
+  if (refs === undefined) return historicalMentionSpans(text, bots, time, { references })
+  const skip = referenceSpans(text, references)
+  return refs.flatMap(({ start, end, botId }) => {
+    if (end > text.length || text[start] !== '@' || overlaps(skip, start, end)) return []
+    const bot = bots.find(item => item?.id === botId)
+    return bot ? [{ start, end, bot, renamed: true }] : []
+  })
+}

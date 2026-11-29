@@ -398,6 +398,31 @@ test('folded user messages, URL credentials, group chats, and earlier parts neve
     renamedGroupView.unmount()
   }
 
+  const storedMentionView = mountDom(React.createElement(ChatRows, {
+    items: [{ kind: 'user', text: '@Chief inspect this', time: 1000, mentionRefs: [{ start: 0, end: 6, botId: 'b1' }] }],
+    sessionId: 'r1',
+    roster,
+    actions,
+    renderUserText: ({ text, time, mentionRefs }) => React.createElement(UserMessageText, {
+      text,
+      time,
+      mentionRefs,
+      bots: [
+        { id: 'b1', name: 'Editor', mentionNames: [{ name: 'Chief', until: 1000 }] },
+        { id: 'b2', name: 'Chief', createdAt: 1000 },
+      ],
+      onOpenBot: id => groupBots.push(id),
+    }),
+  }))
+  try {
+    const mention = storedMentionView.host.querySelector('.bt-umention')
+    assert.equal(mention?.getAttribute('title'), '@Editor')
+    await React.act(async () => { clickEl(mention) })
+    assert.deepEqual(plain(groupBots.splice(0)), ['b1'])
+  } finally {
+    storedMentionView.unmount()
+  }
+
   const ownGroupView = mountDom(React.createElement(ChatRows, {
     items: [{ kind: 'user', text: `@Chief inspect @README.md:42 with ${sk}`, time: 1000 }],
     sessionId: 'r1',

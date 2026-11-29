@@ -79,6 +79,7 @@ export function adaptRoomItem(item) {
       name: item.name,
       color: item.color,
       text: item.text,
+      ...(item.mentionRefs === undefined ? {} : { mentionRefs: item.mentionRefs }),
       time: item.time,
       ...(Number.isFinite(item.duration) ? { duration: item.duration } : {}),
       ...(item.changes ? { changes: item.changes } : {}),
@@ -737,10 +738,11 @@ export const Transcript = memo(function Transcript({
     () => (Array.isArray(roster?.bots) ? mentionableBots(roster, activeSessionId) : []),
     [roster, activeSessionId],
   )
-  const renderRoomUserText = useCallback(({ text, fullText, time, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
+  const renderRoomUserText = useCallback(({ text, fullText, time, mentionRefs, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
     text,
     fullText,
     time,
+    mentionRefs,
     bots: roomMentionBots,
     revealedSecrets,
     onToggleSecret,

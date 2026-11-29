@@ -420,6 +420,7 @@ export function install(rt) {
     imStatus: rt.imStatusView?.() ?? {},
     imVia: rt.imViaView?.() ?? {},
     apiVia: rt.apiViaView?.() ?? {},
+    sessionMentions: rt.sessionMentionsView?.() ?? {},
     // Why this host cannot write the team, or null. It changes without a save — the
     // other dsh can quit while this window stays open and this host takes the lock
     // over — so a window learns that it may write again without a reload.

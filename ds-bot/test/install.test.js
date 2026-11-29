@@ -60,6 +60,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: state lock',
     'effect ds-bot: coordination db',
     'effect ds-bot: ledger',
+    'on session/event',
     'on agent/pre-step',
     'effect ds-bot: dsh adapter',
     'on agent/pre-step (prepend)',

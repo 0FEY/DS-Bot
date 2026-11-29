@@ -156,6 +156,42 @@ test('group history keeps a mention linked to the same Bot after its name is reu
   assert.deepEqual(match(Object.values(saved.bots), sentAt), { botId: 'b', label: 'Editor' })
 })
 
+test('a group mention keeps its Bot when a rename shares its timestamp', async (t) => {
+  const host = await start(t)
+  const text = '@Writer please check this.'
+  host.emit('a', 'user/message', host.say(text))
+  const round = host.round('same-time-rename', host.say(text))
+  await until(() => host.agentOf('gb').calls.length === 1)
+  const line = rt.roomOf('r1').log.find(item => item.text === text)
+  host.begin('gb')
+  host.finish('gb', 'Checked.')
+  await until(() => round() !== undefined)
+  const now = t.mock.method(Date, 'now', () => line.time)
+  try {
+    assert.equal((await host.call('update-bot', { id: 'b', name: 'Editor' })).ok, true)
+  } finally {
+    now.mock.restore()
+  }
+  const bots = (await host.call('state', {})).value.bots
+  const match = botMentionRule(bots).match(text, 0, {
+    read: key => key === 'botMentionTime' ? line.time : key === 'botMentionRefs' ? line.mentionRefs : undefined,
+  })
+  assert.deepEqual(match?.data, { botId: 'b', label: 'Editor' })
+  assert.deepEqual(line.mentionRefs, [{ start: 0, end: 7, botId: 'b' }])
+  await rt.ledger.flush()
+  const groupRecord = readFileSync(join(host.home, 'ledger', 'group-r1.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).find(record => record.seq === line.seq)
+  assert.deepEqual(groupRecord?.mentionRefs, line.mentionRefs)
+  const state = (await host.call('state', {})).value
+  const [recorded] = Object.values(state.sessionMentions.r1)
+  assert.deepEqual(recorded.joined, line.mentionRefs)
+  const [direct] = Object.values(state.sessionMentions.a)
+  assert.deepEqual(botMentionRule(bots).match(text, 0, {
+    read: key => key === 'botMentionTime' ? line.time : key === 'botMentionRefs' ? direct.joined : undefined,
+  })?.data, { botId: 'b', label: 'Editor' })
+  const [event] = readFileSync(join(host.home, 'ledger', 'mentions-r1.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
+  assert.deepEqual(event.trimmed, line.mentionRefs)
+})
+
 // The save before a group post runs on a real timer/threadpool turn; waiting with
 // setImmediate starves it, and mocked setTimeout must not freeze polling.
 const until = async (check, ms = 15_000, stepMs = 20) => {
