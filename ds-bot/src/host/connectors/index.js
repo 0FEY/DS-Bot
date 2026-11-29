@@ -22,6 +22,7 @@ export const GITHUB_SECRET = 'GITHUB_TOKEN'
 const MCP_CLIENT = '@deepseek-ai/dsh-mcp-client'
 const CHECK_TIMEOUT_MS = 15_000
 const SIGN_IN_TIMEOUT_MS = 10 * 60_000
+const BOT_RETRY_COOLDOWN_MS = 5_000
 const SECRET_REF = /\$DSH_SECRET_([A-Z][A-Z0-9_]*)/g
 const MAX_REQUESTS = 20
 const GITHUB_API = 'https://api.github.com'
@@ -52,6 +53,8 @@ export function install(rt) {
   let stopped = false
   let queue = Promise.resolve()
   const mounts = new Map()
+  const botRetries = new Map()
+  const botRetryCooldowns = new WeakMap()
   const statuses = new Map()
   const pendings = new Map()
   const refreshes = new Map()
@@ -278,11 +281,15 @@ export function install(rt) {
     await reconcile()
   })
 
-  function remount(id, shouldRetry = () => true) {
+  async function restartMount(id) {
+    await unmount(id)
+    if (!stopped && hasCredential(id)) await mountOne(id)
+  }
+
+  function remount(id, shouldRetry) {
     return enqueue(async () => {
       if (stopped || !shouldRetry() || !hasCredential(id)) return
-      await unmount(id)
-      if (!stopped && hasCredential(id)) await mountOne(id)
+      await restartMount(id)
     })
   }
 
@@ -630,6 +637,46 @@ export function install(rt) {
     },
   }))
 
+  function retryRefusal(id, agentId) {
+    const bot = rt.botOf(rt.selfOf(agentId))
+    if (bot === undefined) return 'Only Bots on the team can use retry_connector.'
+    const entry = entryFor(id)
+    if (entry === undefined || id === 'github' && options === null) return `No connector named ${id}.`
+    if (offFor(id).includes(bot.id)) return `${entry.name} is turned off for you. The user can turn it on in your details.`
+    const readOnly = rt.readOnly()
+    if (readOnly !== undefined) return `The connector cannot be retried now. ${readOnly}`
+    if (entry.remote?.url === undefined && entry.custom?.url === undefined) return `${entry.name} is not a remote MCP connector.`
+  }
+
+  function queueBotRetry(id, agentId) {
+    const pending = botRetries.get(id)
+    if (pending !== undefined) {
+      pending.callers.add(agentId)
+      return pending.done
+    }
+    const mount = mounts.get(id)
+    const callers = new Set([agentId])
+    const canRestart = () => {
+      if (stopped || mounts.get(id) !== mount) return false
+      for (const caller of callers) if (retryRefusal(id, caller) === undefined) return true
+      return false
+    }
+    const done = enqueue(async () => {
+      if (!canRestart()) return
+      await rt.loadSecrets()
+      await resolveConnectorSecrets(id)
+      if (!canRestart() || !hasCredential(id) || statuses.get(id)?.state === 'needs-sign-in') return
+      if (!statuses.has(id) && Date.now() < (botRetryCooldowns.get(mount) ?? 0)) return 'recently-retried'
+      await restartMount(id)
+      const replacement = mounts.get(id)
+      if (replacement?.fiber !== undefined && !statuses.has(id)) {
+        botRetryCooldowns.set(replacement, Date.now() + BOT_RETRY_COOLDOWN_MS)
+      }
+    }).finally(() => botRetries.delete(id))
+    botRetries.set(id, { callers, done })
+    return done
+  }
+
   rt.teamTools.push(defineTool({
     name: 'retry_connector',
     description: 'Restart a connected remote MCP connector if its session stopped working. This keeps its credentials and does not repeat the failed tool call.',
@@ -637,18 +684,16 @@ export function install(rt) {
     output,
     async execute(args, exec) {
       await rt.load()
-      const bot = rt.botOf(rt.selfOf(exec.agent?.id))
-      if (bot === undefined) return 'Only Bots on the team can use retry_connector.'
       const id = String(args.id ?? '').trim()
+      const agentId = exec.agent?.id
+      const refusal = retryRefusal(id, agentId)
+      if (refusal !== undefined) return refusal
+      const result = await queueBotRetry(id, agentId)
+      const currentRefusal = retryRefusal(id, agentId)
+      if (currentRefusal !== undefined) return currentRefusal
       const entry = entryFor(id)
-      if (entry === undefined || id === 'github' && options === null) return `No connector named ${id}.`
-      if (offFor(id).includes(bot.id)) return `${entry.name} is turned off for you. The user can turn it on in your details.`
-      if (rt.readOnly() !== undefined) return `The connector cannot be retried now. ${rt.readOnly()}`
-      if (entry.remote?.url === undefined && entry.custom?.url === undefined) return `${entry.name} is not a remote MCP connector.`
-      await rt.loadSecrets()
-      await resolveConnectorSecrets(id)
       if (!hasCredential(id) || statuses.get(id)?.state === 'needs-sign-in') return `${entry.name} needs sign-in. Use request_connector to ask the user to connect it.`
-      await remount(id)
+      if (result === 'recently-retried') return `${entry.name} was just retried; use its tools instead of restarting it again.`
       const status = statuses.get(id)
       if (status === undefined && mounts.get(id)?.fiber !== undefined) return `${entry.name} reconnected.`
       return `${entry.name} did not reconnect.${status?.error === undefined ? '' : ` ${status.error}`}`

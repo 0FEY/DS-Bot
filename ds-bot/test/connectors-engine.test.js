@@ -624,6 +624,93 @@ test('only a Bot with access can retry a connected remote MCP connector', async 
   assert.deepEqual(rt.connectorsInternals.upstreamOf('target'), configBefore)
 })
 
+async function retryBench(t, blockId) {
+  const home = teamHome()
+  const ctx = fakeContext({ services: { loader: { import: async () => ({ name: 'mcp', apply() {} }) } } })
+  const list = mounts(ctx)
+  const plugin = ctx.plugin
+  const started = Promise.withResolvers()
+  const gate = Promise.withResolvers()
+  let block = false
+  ctx.plugin = (given, config) => {
+    const fiber = plugin(given, config)
+    if (!block || config.serverName !== blockId) return fiber
+    block = false
+    started.resolve()
+    return { ...fiber, await: () => gate.promise }
+  }
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { gate.resolve(); await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+  await rt.connectorEndpoint('connector-add', { name: 'Other', url: 'https://other.test' })
+  await rt.connectorEndpoint('connector-add', { name: 'Target', url: 'https://target.test' })
+  const retry = rt.teamTools.find(d => d.name === 'retry_connector')
+  block = true
+  return { rt, list, started, gate, ask: id => retry.execute({ id }, { agent: { id: 'm1' } }) }
+}
+
+test('a queued Bot retry refuses to restart a connector after access is revoked', async (t) => {
+  const { rt, list, started, gate, ask } = await retryBench(t, 'other')
+  const target = list.findLast(m => m.config.serverName === 'target')
+  const other = ask('other')
+  await started.promise
+  const queued = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  await rt.connectorEndpoint('connector-set', { id: 'target', offFor: ['m1'] })
+  gate.resolve()
+  await other
+  assert.match(await queued, /turned off for you/)
+  assert.equal(target.disposed, false)
+})
+
+test('a Bot retry refuses to restart a connector if its host becomes read-only while loading secrets', async (t) => {
+  const { rt, list, ask } = await retryBench(t, 'other')
+  const target = list.findLast(m => m.config.serverName === 'target')
+  const loading = Promise.withResolvers()
+  const ready = Promise.withResolvers()
+  t.mock.method(rt, 'loadSecrets', () => { loading.resolve(); return ready.promise })
+  const retry = ask('target')
+  await loading.promise
+  t.mock.method(rt, 'readOnly', () => 'The team is open elsewhere')
+  ready.resolve()
+  assert.match(await retry, /open elsewhere/)
+  assert.equal(target.disposed, false)
+})
+
+test('concurrent and rapid Bot retries share one remount of their connector', async (t) => {
+  const { list, started, gate, ask } = await retryBench(t, 'target')
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const first = ask('target')
+  const second = ask('target')
+  await started.promise
+  const replacement = list.findLast(m => m.config.serverName === 'target')
+  const third = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  gate.resolve()
+  assert.deepEqual(await Promise.all([first, second, third]), Array(3).fill('Target reconnected.'))
+  assert.equal(list.filter(m => m.config.serverName === 'target').length, 2)
+  assert.equal(replacement.disposed, false)
+  assert.match(await ask('target'), /just retried/)
+  assert.equal(replacement.disposed, false)
+  t.mock.timers.tick(5001)
+  assert.equal(await ask('target'), 'Target reconnected.')
+  assert.equal(replacement.disposed, true)
+})
+
+test('a queued Bot retry leaves a replacement mount intact', async (t) => {
+  const { rt, list, started, gate, ask } = await retryBench(t, 'other')
+  const count = () => list.filter(m => m.config.serverName === 'target').length
+  const before = count()
+  const refresh = rt.connectorEndpoint('connector-retry', { id: 'other' })
+  await started.promise
+  const queued = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  gate.resolve()
+  await refresh
+  assert.equal(await queued, 'Target reconnected.')
+  assert.equal(count(), before + 1)
+})
+
 test('import scan returns env names only and never writes the source files', async (t) => {
   const fakeHome = mkdtempSync(join(tmpdir(), 'dsb-fakehome-'))
   const appData = join(fakeHome, 'AppData', 'Roaming')
