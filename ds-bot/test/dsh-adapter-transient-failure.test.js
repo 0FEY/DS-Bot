@@ -37,6 +37,8 @@ function makeFakeAgent(sessionId) {
     capabilities: {},
     followup(msg, opts) { followups.push({ msg, opts }) },
     followups,
+    cancelled: [],
+    cancel(reason) { this.cancelled.push(reason) },
   }
 }
 
@@ -382,8 +384,95 @@ describe('dsh-adapter transient turn failure retry', () => {
       })
       await new Promise(resolve => setTimeout(resolve, 15))
       assert.equal(rt.coordDb.getWork(work.workId).status, 'running')
+      assert.equal(agent.followups.length, 1)
       assert.equal(settled.length, 0)
     } finally {
+      ctx.dispose()
+    }
+  })
+
+  it('late D2 ownership proof never overwrites a manual pause', async () => {
+    const { agent, ctx, rt, settled } = makeHarness()
+    let resolveDeliveryStatus
+    ctx.sessionController.deliveryStatus = () => new Promise((resolve) => { resolveDeliveryStatus = resolve })
+    try {
+      const work = createDelegatedWork(rt)
+      await rt.kickScheduler({ workId: work.workId })
+      assert.equal(agent.followups.length, 1)
+
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 1 })
+      rt.notifyTurnLifecycle({
+        type: 'turn/failed',
+        sessionId: 'sess-child',
+        turn: 1,
+        reasonKind: 'error',
+        failure: { code: 'TRANSPORT', message: 'pre-commit failure' },
+        hadUserMessage: false,
+        toolCount: 0,
+      })
+      await waitUntil(() => resolveDeliveryStatus !== undefined)
+      rt.coordDb.pauseWork(work.workId, { reason: 'manual_pause', detail: { source: 'test' } })
+      resolveDeliveryStatus({ status: 'failed', consumed: false, turn: 1, toolCalls: 0, interruptedTools: [] })
+
+      await new Promise(resolve => setTimeout(resolve, 15))
+      const latest = rt.coordDb.getWork(work.workId)
+      assert.equal(latest.status, 'paused')
+      assert.equal(latest.pauseReason, 'manual_pause')
+      assert.equal(agent.followups.length, 1)
+      assert.equal(settled.length, 0)
+    } finally {
+      ctx.dispose()
+    }
+  })
+
+  it('stopping a work in retry backoff does not cancel another work on the same session', async () => {
+    const { agent, ctx, rt } = makeHarness(makeHome(), 200)
+    try {
+      const first = createDelegatedWork(rt, { text: 'First work' })
+      const second = createDelegatedWork(rt, { text: 'Second work' })
+      await rt.kickScheduler({ workId: first.workId })
+      assert.equal(agent.followups.length, 1)
+
+      failSentTurn(rt, 'sess-child', 1, agent.followups[0], { code: 'SERVER', status: 503, message: 'temporary 503' })
+      assert.equal(rt.coordDb.getWork(first.workId).status, 'paused')
+      await waitUntil(() => agent.followups.length === 2)
+      assert.equal(rt.coordDb.getWork(second.workId).status, 'running')
+      agent.status = 'running'
+
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 2 })
+      await rt.abortWorkExecution(first.workId, { reason: 'Stopped by test' })
+      assert.equal(rt.coordDb.getWork(first.workId).status, 'stopped')
+      assert.equal(rt.coordDb.getWork(second.workId).status, 'running')
+      assert.equal(rt.coordDb.getWork(second.workId).activeTurn, 2)
+      assert.equal(agent.cancelled.length, 0)
+      assert.equal(agent.followups.length, 2)
+
+      completeSentTurn(rt, 'sess-child', 2, agent.followups[1], 'Second work done')
+      assert.equal(rt.coordDb.getWork(second.workId).status, 'done')
+    } finally {
+      ctx.dispose()
+    }
+  })
+
+  it('rolls back the transient pause when the retry count write fails inside the transaction', async () => {
+    const { agent, ctx, rt } = makeHarness()
+    const originalUpdateApiMeta = rt.coordDb.updateApiMeta
+    rt.coordDb.updateApiMeta = () => { throw new Error('injected meta write failure') }
+    try {
+      const work = createDelegatedWork(rt)
+      await rt.kickScheduler({ workId: work.workId })
+      assert.equal(agent.followups.length, 1)
+
+      assert.throws(
+        () => failSentTurn(rt, 'sess-child', 1, agent.followups[0], { code: 'SERVER', status: 503, message: 'temporary 503' }),
+        /injected meta write failure/,
+      )
+      const latest = rt.coordDb.getWork(work.workId)
+      assert.equal(latest.status, 'running')
+      assert.equal(latest.pauseDetail, null)
+      assert.equal(latest.apiMeta?.transientRetryCount ?? 0, 0)
+    } finally {
+      rt.coordDb.updateApiMeta = originalUpdateApiMeta
       ctx.dispose()
     }
   })

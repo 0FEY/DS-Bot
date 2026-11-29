@@ -427,6 +427,14 @@ export function install(rt) {
     || event?.verifiedDeliveryKey === deliveryKey
   )
 
+  const activeClaimOwnsWork = (coordDb, active, work = coordDb?.getWork?.(active?.workId)) => (
+    work?.status === 'running'
+    && typeof work.claimToken === 'string' && work.claimToken !== ''
+    && work.claimToken === active?.claimToken
+    && typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== ''
+    && work.activeDeliveryKey === active?.deliveryKey
+  )
+
   const emitWorkSettled = (payload) => {
     for (const listener of workSettledListeners) {
       try { listener(payload) } catch (error) { rt.warn?.('ds-bot: work settled listener failed: %s', error) }
@@ -979,20 +987,25 @@ export function install(rt) {
       ...(delay.providerDelayMs !== undefined ? { providerRetryAfterMs: delay.providerDelayMs } : {}),
     }
     const exceedsCap = delay.exceedsCap === true
-    const yielded = coordDb.yieldWork({
-      workId: work.workId,
-      claimToken: active.claimToken,
-      nextStatus: exceedsCap ? 'needs_verification' : 'paused',
-      expectedRevision: active.claimedRevision,
-      expectedInboxSeq: active.claimedInboxSeq,
-      ...(hadUserMessage === true ? { ackThroughSeq: active.throughSeq } : {}),
-      pauseReason: exceedsCap ? 'transient_failure_retry_after_exceeds_cap' : 'transient_failure_retry',
-      pauseDetail: exceedsCap
-        ? { ...pauseDetail, message: `Provider asked to wait ${Math.ceil(delay.providerDelayMs)}ms, above the automatic retry wait cap` }
-        : pauseDetail,
+    let yielded
+    coordDb.transaction(() => {
+      yielded = coordDb.yieldWork({
+        workId: work.workId,
+        claimToken: active.claimToken,
+        nextStatus: exceedsCap ? 'needs_verification' : 'paused',
+        expectedRevision: active.claimedRevision,
+        expectedInboxSeq: active.claimedInboxSeq,
+        ...(hadUserMessage === true ? { ackThroughSeq: active.throughSeq } : {}),
+        pauseReason: exceedsCap ? 'transient_failure_retry_after_exceeds_cap' : 'transient_failure_retry',
+        pauseDetail: exceedsCap
+          ? { ...pauseDetail, message: `Provider asked to wait ${Math.ceil(delay.providerDelayMs)}ms, above the automatic retry wait cap` }
+          : pauseDetail,
+      })
+      if (yielded.yielded === true) {
+        coordDb.updateApiMeta?.(work.workId, current => ({ ...current, transientRetryCount: retryCount }))
+      }
     })
     if (yielded.yielded !== true) return false
-    coordDb.updateApiMeta?.(work.workId, current => ({ ...current, transientRetryCount: retryCount }))
     if (!exceedsCap) armTransientRetryTimer(work.workId, retryId, delay.delayMs)
     return true
   }
@@ -1476,6 +1489,13 @@ export function install(rt) {
                 return
               }
               if (disposed || activeClaims.get(sessionId) !== activeSnapshot) return
+              const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+              if (isStopped(latestDb)) return
+              if (!activeClaimOwnsWork(latestDb, activeSnapshot)) {
+                activeClaims.delete(sessionId)
+                if (activeWorkClaims.get(activeSnapshot.workId) === sessionId) activeWorkClaims.delete(activeSnapshot.workId)
+                return
+              }
               const ownsTurn = status?.turn === event.turn && status?.status !== 'not_found' && status?.status !== 'queued'
               if (ownsTurn) {
                 notifyTurnLifecycle({
@@ -1483,21 +1503,8 @@ export function install(rt) {
                   verifiedDeliveryKey: activeSnapshot.deliveryKey,
                   toolCount: event.toolCount ?? status.toolCalls,
                 })
-                return
               }
-              if (status?.status === 'not_found' || (status?.status === 'aborted' && status.consumed !== true)) {
-                activeClaims.delete(sessionId)
-                if (activeWorkClaims.get(activeSnapshot.workId) === sessionId) activeWorkClaims.delete(activeSnapshot.workId)
-                try {
-                  const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
-                  if (!isStopped(latestDb)) {
-                    latestDb.reconcileDeliveryStatus({ workId: activeSnapshot.workId, deliveryStatus: status })
-                    queueMicrotask(() => void kickScheduler({ workId: activeSnapshot.workId }))
-                  }
-                } catch (error) {
-                  rt.warn?.('ds-bot: unre delivered work %s reconciliation failed: %s', activeSnapshot.workId, error?.message ?? error)
-                }
-              }
+              // D2 `not_found` is absence of evidence, not proof that this failed turn carried the work.
             })()
             return
           }
@@ -1568,6 +1575,7 @@ export function install(rt) {
 
       const work = coordDb.getWork(active.workId)
       if (!work) return
+      if (!activeClaimOwnsWork(coordDb, active, work)) return
       const isYielded = event.type === 'turn/yielded' || fallbackYield !== undefined || event.reasonKind === 'yielded'
 
       if (event.type === 'turn/aborted' && event.cancelCause === 'disposed') {
@@ -1744,6 +1752,7 @@ export function install(rt) {
           const origLength = fullText.length > TEXT_KEPT ? fullText.length : undefined
           const finalizeDone = (long) => {
             if (isStopped(rt.coordDb)) return
+            if (!activeClaimOwnsWork(rt.coordDb, active)) return
             const resultRef = needsResultFile ? rt.keepResultFile?.(active.workId, fullText) : undefined
             if (origLength !== undefined) {
               try { rt.coordDb.updateApiMeta?.(active.workId, { resultLength: origLength }) } catch {}
@@ -1910,13 +1919,25 @@ export function install(rt) {
     if (workId) clearTransientRetryTimer(workId)
 
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    let ownsExecutionOnSession = workId === undefined
     if (workId && coordDb && !coordDb.readonly && !coordDb.isClosed()) {
       const existing = coordDb.getWork(workId)
       if (existing) {
         sessionId ??= rt.resolveLogicalSession?.(existing.logicalAddress) ?? existing.sessionId
+        const memoryClaim = sessionId ? activeClaims.get(sessionId) : undefined
+        const memoryOwnsTurn = memoryClaim?.workId === workId
+        const durableOwnsTurn = existing.status === 'running'
+          && existing.sessionId === sessionId
+          && typeof existing.claimToken === 'string'
+          && typeof existing.activeDeliveryKey === 'string'
+          && Number.isInteger(existing.activeTurn)
+        ownsExecutionOnSession = memoryOwnsTurn || durableOwnsTurn
         settledResult = coordDb.stopWork(workId, { reason, by, cascadeChildren })
         for (const childWorkId of settledResult.stoppedChildren ?? []) clearTransientRetryTimer(childWorkId)
         if (settledResult.settled) emitWorkSettled({ outcome: 'stopped', ...settledResult })
+      } else {
+        // Legacy pre-coordination snapshots carry no SQLite row; preserve their direct cancel path.
+        ownsExecutionOnSession = true
       }
     }
 
@@ -1928,10 +1949,10 @@ export function install(rt) {
     }
 
     if (typeof sessionId === 'string' && sessionId !== '') {
-      await rt.stopSubagents?.(sessionId).catch(() => {})
+      if (ownsExecutionOnSession) await rt.stopSubagents?.(sessionId).catch(() => {})
       const agent = ctx.get?.('agents')?.get?.(sessionId) ?? await rt.resolveAgent?.(sessionId).catch(() => undefined)
       if (agent) {
-        if (agent.status === 'running') {
+        if (ownsExecutionOnSession && agent.status === 'running') {
           try { agent.cancel?.({ kind: 'hook', reason: 'ds-bot/stopped' }) } catch {}
         }
         for (const msg of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
