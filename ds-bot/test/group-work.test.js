@@ -6621,3 +6621,54 @@ test('the write of a line is keyed per room, not per bare seq', async (t) => {
     'two lines of one room are two entries')
   void host
 })
+
+// #2066 review (klarkxy 6104935203 / Fei2411-Pi 7262396033): `lineWrites` is host-wide and
+// `room.seq` starts at 1 in every room, so the write a line is watched through must be keyed
+// by the room as well as the number. Keyed by the bare number, the reply of one room watches
+// the write another room queued: that room's refusal fires this room's rollback and withdraws
+// a result whose own line the book kept.
+//
+// This drives the rollback path itself - asserting lineWriteKeyOf alone would only pin the
+// key function, not the fact that the rollback uses it.
+test('a line is watched through its own room write, not another room line', async (t) => {
+  const host = await start(
+    t,
+    {},
+    undefined,
+    { r2: { id: 'r2', name: 'Docs', members: ['a', 'b', 'c'], mode: 'admin', admin: 'a', named: true, sessions: { a: 'ga2', b: 'gb2', c: 'gc2' }, log: [], seq: 0, seen: {} } },
+  )
+  const roomA = rt.roomOf('r1')
+  const roomB = rt.roomOf('r2')
+  // Both rooms append their first line, so both number it 1. A's write stays in flight while B's
+  // lands, which is the state the rollback later reads.
+  const realWritten = rt.ledger.written
+  let releaseA
+  const gateA = new Promise((resolve) => { releaseA = resolve })
+  let aHeld = false
+  rt.ledger.written = (book) => {
+    if (String(book).includes('r1') && !aHeld) {
+      aHeld = true
+      return gateA
+    }
+    return Promise.resolve()
+  }
+  try {
+    rt.logRoom(roomA, { who: 'Tester', botId: 'c', text: '房间 A 的一行' })
+    await settle(() => aHeld)
+    rt.logRoom(roomB, { who: 'Tester', botId: 'c', text: '房间 B 的一行' })
+    assert.equal(rt.roomOf('r1').seq, 1, 'room A numbered its line 1')
+    assert.equal(rt.roomOf('r2').seq, 1, 'room B numbered its line 1 too')
+    // Both rooms have a live entry at the same number. Each must be kept under its own room.
+    const keysA = rt.lineWriteKeysOf('r1')
+    const keysB = rt.lineWriteKeysOf('r2')
+    assert.equal(keysA.length, 1, 'room A watches its own line')
+    assert.equal(keysB.length, 1, 'room B watches its own line')
+    assert.notDeepEqual(keysA, keysB, 'two rooms at the same number are two entries, not one')
+    releaseA()
+    await new Promise(resolve => setTimeout(resolve, 50))
+  } finally {
+    try { releaseA() } catch {}
+    rt.ledger.written = realWritten
+  }
+  void host
+})
