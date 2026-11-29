@@ -1986,8 +1986,13 @@ function renderCall(call, { sessionId, roster, actions, useRoster, useUi, useWor
       return h(EventLine, { prefix: t('Created'), bots: [created], onOpen: bot => actions.openSession(bot.id) })
     }
     case 'update_bot': {
+      if (!done) return h(CellEmpty)
+      const result = contentText(call.content)
+      if (call.isError || !result.startsWith('Updated ')) {
+        return h('div', { className: 'bt-event', title: result }, t("Couldn't update the Bot"))
+      }
       const target = findBot(arg('name')) ?? findBot(arg('bot')) ?? (arg('bot') ? undefined : self)
-      return done && target ? h(EventLine, { prefix: t('Updated'), bots: [target], onOpen: bot => actions.openSession(bot.id) }) : h(CellEmpty)
+      return target ? h(EventLine, { prefix: t('Updated'), bots: [target], onOpen: bot => actions.openSession(bot.id) }) : h(CellEmpty)
     }
     case 'group_relay':
       return h(GroupReplies, { sessionId, callId: call.callId, done, content: call.content, roster, actions, useRoster, useUi, useWork, openFile })

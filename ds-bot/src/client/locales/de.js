@@ -1309,6 +1309,7 @@ export const DE = {
   'Created group': 'Gruppenchat erstellt',
   "Couldn't create the group": 'Gruppenchat konnte nicht erstellt werden',
   'Updated group': 'Gruppenchat aktualisiert',
+  "Couldn't update the Bot": 'Bot konnte nicht aktualisiert werden',
   "Couldn't update the group": 'Gruppenchat konnte nicht aktualisiert werden',
   'Deleted group': 'Gruppenchat gelöscht',
   "Couldn't delete the group": 'Gruppenchat konnte nicht gelöscht werden',
