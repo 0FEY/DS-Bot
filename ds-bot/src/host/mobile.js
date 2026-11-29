@@ -197,7 +197,12 @@ export function roomItems(events, rowsOf = () => [], seedTurn, mentionRefsOf = (
           ...roomMessageId(undefined, source.exchangeId),
           ...(source.claims ? { claims: source.claims } : {}),
           ...(source.changes ? { changes: source.changes } : {}),
-          ...(file ? { whole: { length: source.length, file } } : {}),
+          ...(file ? {
+            whole: {
+              length: source.length, file,
+              ...(source.wholePostMentionRefs === undefined ? {} : { mentionRefs: source.wholePostMentionRefs }),
+            },
+          } : {}),
           ...(files.length > 0 ? { files } : {}),
           ...anchor,
         })

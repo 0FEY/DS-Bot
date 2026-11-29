@@ -87,7 +87,11 @@ export function adaptRoomItem(item) {
         && (item.claims.inProgress === true || (Array.isArray(item.claims.missingFiles) && item.claims.missingFiles.length > 0))
         ? { claims: item.claims } : {}),
       ...(Array.isArray(item.files) && item.files.length > 0 ? { presented: item.files } : {}),
-      ...(item.whole?.file ? { file: item.whole.file, length: item.whole.length } : {}),
+      ...(item.whole?.file ? {
+        file: item.whole.file,
+        length: item.whole.length,
+        ...(item.whole.mentionRefs === undefined ? {} : { wholePostMentionRefs: item.whole.mentionRefs }),
+      } : {}),
     }
   }
   if (item.kind === 'event') {
