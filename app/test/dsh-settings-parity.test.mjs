@@ -201,20 +201,30 @@ function assertManifestEntryValid(kind, key, entry, fileCache) {
     assert.ok(entry.reason.trim().length >= 12, `${kind} "${key}" exclusion reason is too short`)
     return
   }
-  assert.ok(entry.anchor && typeof entry.anchor.file === 'string' && typeof entry.anchor.pattern === 'string',
-    `${kind} "${key}" is implemented and must declare anchor.file and anchor.pattern`)
-  const abs = join(REPO_ROOT, entry.anchor.file)
-  assert.equal(existsSync(abs), true, `${kind} "${key}" anchor file does not exist: ${entry.anchor.file}`)
-  let contents = fileCache.get(abs)
-  if (contents === undefined) {
-    contents = readFileSync(abs, 'utf8')
-    fileCache.set(abs, contents)
+  if (entry.location !== undefined) {
+    assert.equal(typeof entry.location, 'string', `${kind} "${key}" location must be a string`)
+    assert.ok(entry.location.trim().length > 0, `${kind} "${key}" location must not be empty`)
   }
-  assert.equal(
-    contents.includes(entry.anchor.pattern),
-    true,
-    `${kind} "${key}" anchor pattern "${entry.anchor.pattern}" not found in ${entry.anchor.file}`,
-  )
+  const anchors = Array.isArray(entry.anchors)
+    ? entry.anchors
+    : (entry.anchor ? [entry.anchor] : [])
+  assert.ok(anchors.length > 0, `${kind} "${key}" is implemented and must declare anchor or anchors`)
+  for (const anchor of anchors) {
+    assert.ok(anchor && typeof anchor.file === 'string' && typeof anchor.pattern === 'string',
+      `${kind} "${key}" anchor must declare file and pattern`)
+    const abs = join(REPO_ROOT, anchor.file)
+    assert.equal(existsSync(abs), true, `${kind} "${key}" anchor file does not exist: ${anchor.file}`)
+    let contents = fileCache.get(abs)
+    if (contents === undefined) {
+      contents = readFileSync(abs, 'utf8')
+      fileCache.set(abs, contents)
+    }
+    assert.equal(
+      contents.includes(anchor.pattern),
+      true,
+      `${kind} "${key}" anchor pattern "${anchor.pattern}" not found in ${anchor.file}`,
+    )
+  }
 }
 
 test('slot parser handles built lib/ outputs, >600-char nested objects, template literals, and excludes catalog examples', () => {
@@ -241,7 +251,7 @@ test('slot parser handles built lib/ outputs, >600-char nested objects, template
   assert.deepEqual(extractSlotRegistrations(synthetic), [{ name: 'settings.section', id: 'deep-entry' }])
 })
 
-test('every DSH settings slot registration is covered by Desktop or explicitly excluded with rationale', () => {
+test('every DSH settings capability discovered from slots has a DS Bot entry point or explicit exclusion', () => {
   const manifest = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8'))
   const discovered = discoverDshSettingsSlots()
   assert.ok(discovered.size >= 30, `Expected to discover DSH settings slots, found ${discovered.size}`)
@@ -249,13 +259,57 @@ test('every DSH settings slot registration is covered by Desktop or explicitly e
   const manifestKeys = new Set(Object.keys(manifest.slots ?? {}))
   const missing = [...discovered].filter(key => !manifestKeys.has(key)).sort()
   const stale = [...manifestKeys].filter(key => !discovered.has(key)).sort()
-  assert.deepEqual(missing, [], `Uncovered DSH settings slots missing from docs/design/dsh-settings-parity.json:\n${missing.join('\n')}`)
-  assert.deepEqual(stale, [], `Stale DSH settings slots no longer present in installed DSH packages:\n${stale.join('\n')}`)
+  assert.deepEqual(missing, [], `Uncovered DSH settings capabilities missing from docs/design/dsh-settings-parity.json:\n${missing.join('\n')}`)
+  assert.deepEqual(stale, [], `Stale DSH settings capabilities no longer present in installed DSH packages:\n${stale.join('\n')}`)
 
   const fileCache = new Map()
   for (const [key, entry] of Object.entries(manifest.slots)) {
     assertManifestEntryValid('slot', key, entry, fileCache)
   }
+})
+
+test('DS Bot settings IA keeps common items promoted, technical diagnostics default-collapsed, and no duplicate default model', () => {
+  const settingsSrc = readFileSync(join(REPO_ROOT, 'ds-bot/src/client/settings.js'), 'utf8')
+  const paletteSrc = readFileSync(join(REPO_ROOT, 'ds-bot/src/client/settings-palette.js'), 'utf8')
+  const shellSrc = readFileSync(join(REPO_ROOT, 'ds-bot/src/client/settings-shell.js'), 'utf8')
+  const pluginsPageSrc = readFileSync(join(REPO_ROOT, 'ds-bot/src/client/plugins-page.js'), 'utf8')
+  const bridgeSrc = readFileSync(join(REPO_ROOT, 'app/ui/src/engine-settings-bridge.js'), 'utf8')
+  const engineSrc = readFileSync(join(REPO_ROOT, 'app/ui/src/engine-settings.js'), 'utf8')
+
+  // 1. Account is promoted to the main rail above General and excluded from the bottom Engine section.
+  const accountIdx = settingsSrc.indexOf("id: 'account'")
+  const generalIdx = settingsSrc.indexOf("id: 'general'")
+  assert.ok(accountIdx > 0 && generalIdx > accountIdx, 'Account must appear before General in NAV_GROUPS')
+  assert.match(settingsSrc, /MERGED_SECTIONS\s*=\s*new Set\(\[[^\]]*'account'/)
+  assert.match(shellSrc, /if\s*\(id === 'account'\)\s*return \['account'\]/)
+  assert.match(paletteSrc, /id:\s*'account'[\s\S]*?page:\s*'account'/)
+
+  // 2. Web search sits in Tools alongside Computer use, Browser, Capabilities, and Secrets.
+  assert.match(settingsSrc, /id:\s*'tools'[\s\S]*?\['web-search',\s*'Web search'\]/)
+  assert.match(settingsSrc, /MERGED_SECTIONS\s*=\s*new Set\(\[[^\]]*'web-search'/)
+  assert.match(bridgeSrc, /id:\s*'web-search'[\s\S]*?LazyWebSearchSection/)
+  assert.match(paletteSrc, /id:\s*'web-search'[\s\S]*?group:\s*'Tools'/)
+
+  // 3. No duplicate Default model inside Engine plugins / diagnostics (owned by General / Models).
+  assert.match(engineSrc, /DEDICATED_NAMESPACES\s*=\s*new Set\(\[[\s\S]*?'agent-default-model'/)
+  assert.equal(engineSrc.includes('AgentDefaultModelDetailForm'), false, 'duplicate AgentDefaultModelDetailForm must stay removed')
+  assert.equal(engineSrc.includes("id: 'default-model'"), false, 'default-model must not reappear in BUILTIN_CONFIG_GROUPS')
+  assert.equal(paletteSrc.includes('engine:default-model'), false, 'duplicate engine:default-model palette entry must stay removed')
+
+  // 4. Technical diagnostics (Shell, Agent loop, Plugin list) live inside default-collapsed Engine diagnostics under Plugins.
+  assert.match(settingsSrc, /MERGED_SECTIONS\s*=\s*new Set\(\[[^\]]*'engine-diagnostics'/)
+  assert.match(bridgeSrc, /id:\s*'engine-diagnostics'[\s\S]*?LazyEngineDiagnosticsSection/)
+  assert.match(pluginsPageSrc, /engineDiagnostics/)
+  assert.match(engineSrc, /export function EngineDiagnosticsSection[\s\S]*?useState\(\(\)\s*=>\s*Boolean\(openToken \|\| subTarget\)\)/)
+  assert.match(engineSrc, /export function EngineDiagnosticsSection[\s\S]*?PluginInventorySection/)
+  assert.match(paletteSrc, /ENGINE_DIAGNOSTICS_SEARCH_ENTRIES[\s\S]*?diagnostics:inventory[\s\S]*?diagnostics:shell[\s\S]*?diagnostics:agent-loop/)
+
+  // PluginsSettingsPage main view must not splay PluginInventorySection or Built-in plugin settings open directly.
+  const pluginsPageStart = engineSrc.indexOf('export function PluginsSettingsPage')
+  const nextExportIdx = engineSrc.indexOf('\nexport ', pluginsPageStart + 1)
+  const pluginsPageBody = engineSrc.slice(pluginsPageStart, nextExportIdx > 0 ? nextExportIdx : undefined)
+  assert.equal(pluginsPageBody.includes('PluginInventorySection'), false, 'PluginsSettingsPage must not render PluginInventorySection directly')
+  assert.equal(pluginsPageBody.includes('Built-in plugin settings'), false, 'PluginsSettingsPage must not render Built-in plugin settings directly')
 })
 
 test('every DSH volatile settings schema package, field, and parity capability is covered by Desktop or explicitly excluded', async () => {

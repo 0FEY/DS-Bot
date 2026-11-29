@@ -1,34 +1,62 @@
 {
-  "description": "Parity inventory mapping every user-visible DSH settings slot, schema field, and settings capability in app/node_modules/@deepseek-ai/* to its DS Bot Desktop implementation or explicit exclusion rationale.",
+  "description": "Capability-based parity inventory mapping every user-visible DSH settings capability (discovered from DSH slots and volatile schemas in app/node_modules/@deepseek-ai/*) to its DS Bot Desktop entry point in DS Bot's reorganized settings IA, or explicit exclusion rationale.",
   "slots": {
     "plugins.item::agent-loop::dsh-client-ui-settings-agent-loop": {
       "status": "implemented",
-      "anchor": {
-        "file": "app/ui/src/engine-settings.js",
-        "pattern": "id: 'agent-loop'"
-      }
+      "location": "Settings -> Plugins -> Advanced -> Engine diagnostics",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "id: 'agent-loop'"
+        },
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "export function EngineDiagnosticsSection"
+        }
+      ]
     },
     "plugins.item::shell::dsh-client-ui-settings-shell": {
       "status": "implemented",
-      "anchor": {
-        "file": "app/ui/src/engine-settings.js",
-        "pattern": "id: 'shell'"
-      }
+      "location": "Settings -> Plugins -> Advanced -> Engine diagnostics",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "id: 'shell'"
+        },
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "export function EngineDiagnosticsSection"
+        }
+      ]
     },
     "plugins.item::subagent::dsh-client-ui-settings-subagent": {
       "status": "implemented",
-      "anchor": {
-        "file": "app/ui/src/engine-settings.js",
-        "pattern": "SUBAGENT_CONFIG_GROUP"
-      },
-      "note": "Exposed in Classic Agent mode; intentionally disabled by policy in Bot mode."
+      "location": "Settings -> Plugins -> Advanced -> Engine diagnostics (Classic Agent mode)",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "SUBAGENT_CONFIG_GROUP"
+        },
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "export function EngineDiagnosticsSection"
+        }
+      ],
+      "note": "Exposed in Classic Agent mode inside Engine diagnostics; intentionally disabled by policy in Bot mode."
     },
     "plugins.item::web-search::dsh-client-ui-settings-web-search": {
       "status": "implemented",
-      "anchor": {
-        "file": "app/ui/src/engine-settings.js",
-        "pattern": "function WebSearchDetailForm"
-      }
+      "location": "Settings -> Tools -> Web search",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "export function WebSearchSettingsPage"
+        },
+        {
+          "file": "ds-bot/src/client/settings.js",
+          "pattern": "['web-search', 'Web search']"
+        }
+      ]
     },
     "settings.action::open-document::dsh-client-ui-settings-general": {
       "status": "implemented",
@@ -160,17 +188,31 @@
     },
     "settings.plugins.tab::all::dsh-client-ui-settings-plugin-inventory": {
       "status": "implemented",
-      "anchor": {
-        "file": "app/ui/src/engine-settings.js",
-        "pattern": "function PluginInventorySection"
-      }
+      "location": "Settings -> Plugins -> Advanced -> Engine diagnostics",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "function PluginInventorySection"
+        },
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "export function EngineDiagnosticsSection"
+        }
+      ]
     },
     "settings.section::account::dsh-client-ui-settings-account": {
       "status": "implemented",
-      "anchor": {
-        "file": "app/ui/src/engine-settings.js",
-        "pattern": "export function AccountSettingsPage"
-      }
+      "location": "Settings -> Account",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "export function AccountSettingsPage"
+        },
+        {
+          "file": "ds-bot/src/client/settings.js",
+          "pattern": "{ id: 'account', label: 'Account', icon: 'account', pages: [['account', 'Account']], section: 'main' }"
+        }
+      ]
     },
     "settings.section::agent-presets::dsh-client-ui-agent-preset": {
       "status": "implemented",
@@ -258,35 +300,39 @@
     },
     "dsh-web-deepseek-api::searchBaseURL": {
       "status": "implemented",
+      "location": "Settings -> Tools -> Web search",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
         "pattern": "searchBaseURL"
       },
-      "note": "Surfaced as YAML billing-override indicator in WebSearchDetailForm, matching DSH Web."
+      "note": "Surfaced as a custom-endpoint indicator in Settings -> Tools -> Web search without exposing internal DSH namespace names."
     },
     "dsh-web-deepseek-api::searchApiKeyEnv": {
       "status": "implemented",
+      "location": "Settings -> Tools -> Web search",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
         "pattern": "searchApiKeyEnv"
       },
-      "note": "Surfaced as YAML billing-override indicator in WebSearchDetailForm, matching DSH Web."
+      "note": "Surfaced in Settings -> Tools -> Web search with credential allowlist protection."
     },
     "dsh-web-deepseek-api::fetchBaseURL": {
       "status": "implemented",
+      "location": "Settings -> Tools -> Web search",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
         "pattern": "fetchBaseURL"
       },
-      "note": "Surfaced as YAML billing-override indicator in WebSearchDetailForm, matching DSH Web."
+      "note": "Surfaced as a custom-endpoint indicator in Settings -> Tools -> Web search without exposing internal DSH namespace names."
     },
     "dsh-web-deepseek-api::fetchApiKeyEnv": {
       "status": "implemented",
+      "location": "Settings -> Tools -> Web search",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
         "pattern": "fetchApiKeyEnv"
       },
-      "note": "Surfaced as YAML billing-override indicator in WebSearchDetailForm, matching DSH Web."
+      "note": "Surfaced in Settings -> Tools -> Web search with credential allowlist protection."
     },
     "dsh-web-search-deepseek::apiKey": {
       "status": "implemented",
@@ -386,24 +432,42 @@
     },
     "dsh-agent-default-model::provider": {
       "status": "implemented",
-      "anchor": {
-        "file": "app/ui/src/engine-settings.js",
-        "pattern": "function AgentDefaultModelDetailForm"
-      }
+      "location": "Settings -> General -> Basics -> Default model",
+      "anchors": [
+        {
+          "file": "ds-bot/src/client/settings.js",
+          "pattern": "defaultBotModel"
+        },
+        {
+          "file": "ds-bot/src/client/providers-page.js",
+          "pattern": "export function ProvidersPage"
+        }
+      ],
+      "note": "Owned by Settings -> General -> Default model and Settings -> Models; intentionally not duplicated under Engine plugins."
     },
     "dsh-agent-default-model::model": {
       "status": "implemented",
-      "anchor": {
-        "file": "app/ui/src/engine-settings.js",
-        "pattern": "function AgentDefaultModelDetailForm"
-      }
+      "location": "Settings -> General -> Basics -> Default model",
+      "anchors": [
+        {
+          "file": "ds-bot/src/client/settings.js",
+          "pattern": "defaultBotModel"
+        },
+        {
+          "file": "ds-bot/src/client/providers-page.js",
+          "pattern": "export function ProvidersPage"
+        }
+      ],
+      "note": "Owned by Settings -> General -> Default model and Settings -> Models; intentionally not duplicated under Engine plugins."
     },
     "dsh-agent-default-model::reasoningEffort": {
       "status": "implemented",
+      "location": "Settings -> Models / Bot model picker",
       "anchor": {
-        "file": "app/ui/src/engine-settings.js",
-        "pattern": "reasoningEffort: 'Reasoning effort'"
-      }
+        "file": "ds-bot/src/client/model-menu.js",
+        "pattern": "export function EffortBar"
+      },
+      "note": "Per-model thinking level is configured in DS Bot's model picker rather than a duplicate Engine plugins default-model entry."
     },
     "dsh-agent-loop::maxParallelToolCalls": {
       "status": "implemented",
@@ -689,8 +753,85 @@
     }
   },
   "capabilities": {
+    "ia.tools-web-search": {
+      "status": "implemented",
+      "location": "Settings -> Tools -> Web search",
+      "anchors": [
+        {
+          "file": "ds-bot/src/client/settings.js",
+          "pattern": "['web-search', 'Web search']"
+        },
+        {
+          "file": "app/ui/src/engine-settings-bridge.js",
+          "pattern": "id: 'web-search'"
+        },
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "export function WebSearchSettingsPage"
+        },
+        {
+          "file": "ds-bot/src/client/settings-palette.js",
+          "pattern": "id: 'web-search'"
+        }
+      ]
+    },
+    "ia.rail-account": {
+      "status": "implemented",
+      "location": "Settings -> Account",
+      "anchors": [
+        {
+          "file": "ds-bot/src/client/settings.js",
+          "pattern": "{ id: 'account', label: 'Account', icon: 'account', pages: [['account', 'Account']], section: 'main' }"
+        },
+        {
+          "file": "ds-bot/src/client/settings-palette.js",
+          "pattern": "id: 'account'"
+        },
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "export function AccountSettingsPage"
+        }
+      ]
+    },
+    "ia.plugins-engine-diagnostics": {
+      "status": "implemented",
+      "location": "Settings -> Plugins -> Advanced -> Engine diagnostics",
+      "anchors": [
+        {
+          "file": "ds-bot/src/client/plugins-page.js",
+          "pattern": "engineDiagnostics"
+        },
+        {
+          "file": "app/ui/src/engine-settings-bridge.js",
+          "pattern": "id: 'engine-diagnostics'"
+        },
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "export function EngineDiagnosticsSection"
+        },
+        {
+          "file": "ds-bot/src/client/settings-palette.js",
+          "pattern": "ENGINE_DIAGNOSTICS_SEARCH_ENTRIES"
+        }
+      ]
+    },
+    "ia.no-duplicate-default-model": {
+      "status": "implemented",
+      "location": "Settings -> General -> Basics -> Default model",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "'agent-default-model'"
+        },
+        {
+          "file": "ds-bot/src/client/settings.js",
+          "pattern": "defaultBotModel"
+        }
+      ]
+    },
     "web-search.credentials": {
       "status": "implemented",
+      "location": "Settings -> Tools -> Web search",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
         "pattern": "engine-credentials-describe"
@@ -698,6 +839,7 @@
     },
     "engine-settings.reset-all": {
       "status": "implemented",
+      "location": "Settings -> Plugins -> Advanced -> Engine diagnostics",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
         "pattern": "dsb-engine-reset-all"
@@ -705,6 +847,7 @@
     },
     "engine-settings.read-only-banner": {
       "status": "implemented",
+      "location": "Settings -> Account / Tools -> Web search / Plugins -> Advanced -> Engine diagnostics",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
         "pattern": "function ReadOnlyBanner"
@@ -712,6 +855,7 @@
     },
     "plugin-inventory.endpoint": {
       "status": "implemented",
+      "location": "Settings -> Plugins -> Advanced -> Engine diagnostics",
       "anchor": {
         "file": "ds-bot/src/host/engine-settings.js",
         "pattern": "case 'plugins-inventory':"
@@ -719,6 +863,7 @@
     },
     "plugin-inventory.session-and-global-scopes": {
       "status": "implemented",
+      "location": "Settings -> Plugins -> Advanced -> Engine diagnostics",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
         "pattern": "data-plugin-scope"
@@ -726,6 +871,7 @@
     },
     "plugin-inventory.cross-preset-search": {
       "status": "implemented",
+      "location": "Settings -> Plugins -> Advanced -> Engine diagnostics",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
         "pattern": "data-jump-preset"
@@ -733,6 +879,7 @@
     },
     "account.exact-balance-formatting": {
       "status": "implemented",
+      "location": "Settings -> Account",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
         "pattern": "export function formatAccountBalance"
@@ -740,6 +887,7 @@
     },
     "account.granted-bonus-balance": {
       "status": "implemented",
+      "location": "Settings -> Account",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
         "pattern": "data-account-bonus"
@@ -747,6 +895,7 @@
     },
     "account.copy-signin-link": {
       "status": "implemented",
+      "location": "Settings -> Account",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
         "pattern": "data-copy-signin-link"
@@ -754,6 +903,7 @@
     },
     "account.api-keys-entry": {
       "status": "implemented",
+      "location": "Settings -> Account",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
         "pattern": "data-platform-api-keys"
@@ -761,6 +911,7 @@
     },
     "account.signout-running-tasks-guard": {
       "status": "implemented",
+      "location": "Settings -> Account",
       "anchor": {
         "file": "ds-bot/src/host/engine-settings.js",
         "pattern": "case 'account-running-tasks':"
