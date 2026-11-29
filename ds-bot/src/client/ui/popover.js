@@ -12,7 +12,7 @@ import { registerPopupOwner } from '../popup-ownership.js'
 export const MENU_EXIT_MS = 120
 
 // A menu that opens under its trigger, or above when the window has no room below.
-// A click outside, Escape, or a scroll outside it closes it.
+// A click outside, Escape, or scrolling the page or a trigger ancestor closes it.
 export function useAnchoredMenu(minWidth = 240, align = 'right') {
   const [anchor, setAnchor] = useState(null)
   const [place, setPlace] = useState(null)
@@ -31,7 +31,11 @@ export function useAnchoredMenu(minWidth = 240, align = 'right') {
     const onKey = (event) => {
       stepMenuFocus(menu.current, event, button.current)
     }
-    const onScroll = (event) => { if (!menu.current?.contains(event.target)) close() }
+    const onScroll = ({ target }) => {
+      if (target !== document && !(target instanceof Element)) return
+      if (menu.current?.contains(target)) return
+      if (target === document || target === document.scrollingElement || target.contains(button.current)) close()
+    }
     window.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey, true)
     window.addEventListener('scroll', onScroll, true)
