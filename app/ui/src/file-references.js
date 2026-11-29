@@ -343,9 +343,9 @@ const CJK_PUNCT_RE = /[，。、；：！？（）【】《》〈〉「」『』
 const MAX_CUT_TOKEN = 1024
 const URL_SCHEME_CHAR_RE = /[A-Za-z0-9+.-]/
 const URL_END_RE = /[\s"`<>]/
-const SCHEME_RELATIVE_URL_RE = /^\/\/[A-Za-z0-9-]/
+const SCHEME_RELATIVE_URL_RE = /^\/\/[^/]/
 // A bracket right before `//host` opens a URL even when a path touches it: `./x(//example.com/a)`.
-const BRACKETED_SCHEME_RELATIVE_URL_RE = /[(（「『【《〈]\/\/(?=[A-Za-z0-9-])/g
+const BRACKETED_SCHEME_RELATIVE_URL_RE = /[(（「『【《〈]\/\/(?=[^/\s"'`<>])/g
 const URL_CLOSERS = { "'": "'", '(': ')', '（': '）', '「': '」', '『': '』', '【': '】', '《': '》', '〈': '〉' }
 
 // A URL runs to whitespace, `"`, a backtick, `<`/`>`, or the unmatched closer of a bracket or quote that
@@ -363,7 +363,7 @@ function urlEnd(text, start, end) {
   return end
 }
 
-// Spans of `scheme://…` and bracketed `//host…`, sorted and merged.
+// Spans of `scheme://…` and bracketed `//host…`, sorted and merged. Linear apart from the sort.
 function urlSpans(text) {
   const spans = []
   let floor = 0
@@ -375,9 +375,16 @@ function urlSpans(text) {
     floor = urlEnd(text, start, i + 3)
     spans.push([start, floor])
   }
+  const schemeSpans = spans.length
+  let next = 0
+  floor = 0
   for (const m of text.matchAll(BRACKETED_SCHEME_RELATIVE_URL_RE)) {
     const start = m.index + 1
-    if (!spans.some(([from, to]) => start >= from && start < to)) spans.push([start, urlEnd(text, start, start + 2)])
+    if (start < floor) continue
+    while (next < schemeSpans && spans[next][1] <= start) next++
+    if (next < schemeSpans && spans[next][0] <= start) continue
+    floor = urlEnd(text, start, start + 2)
+    spans.push([start, floor])
   }
   spans.sort((a, b) => a[0] - b[0])
   const merged = []
@@ -412,7 +419,7 @@ function scanFileRefs(text, { allowAt = false } = {}) {
   while ((m = USER_PATH_SCAN_RE.exec(text)) !== null) {
     const start = m.index
     let raw = m[0]
-    // A scanner token opening with `//host` is a scheme-relative URL; a `//` inside a path token is not.
+    // Any scanner token opening with `//` and a host, whatever its form, is a scheme-relative URL; a `//` inside a path token is not.
     if (m[5] !== undefined && SCHEME_RELATIVE_URL_RE.test(raw) && !insideUrl(start)) relative = [start, urlEnd(text, start, start + 2)]
     if (!isTokenBoundaryBefore(text, start)) continue
     if (m[1] !== undefined) {
