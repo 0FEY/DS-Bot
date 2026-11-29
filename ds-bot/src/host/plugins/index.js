@@ -19,7 +19,7 @@ import {
 import { hashPluginTree, localPluginDirOf } from './content-hash.js'
 import { consentFingerprint, evaluateConsent } from './consent.js'
 import { envNullificationOverlay, sanitizePluginEnv } from './env.js'
-import { canonicalPathEnv, refreshUserPathDirs } from './user-path.js'
+import { refreshUserPathDirs, transportPathEnv } from './user-path.js'
 import { createKillListStore } from './kill-list.js'
 import { normalizeExecutionWithImplied, tryNormalizeExecution } from './tiers.js'
 import { defaultRegistryUrl } from './registry-url.js'
@@ -184,10 +184,10 @@ export function install(rt) {
     fetchImpl: rt.config.pluginFetch ?? globalThis.fetch,
     dnsLookup: rt.config.pluginDnsLookup,
     allowHttp: rt.config.allowHttpPluginRegistry === true,
-    // Read-only windows share the team's data directory: the catalog cache belongs
-    // to the writable window, so they never write it (same contract as the kill list).
-    // Lazy because read-only state is assigned after plugin-module creation.
-    writable: () => rt.readOnly?.() === undefined,
+    // Read-only windows share the team's data directory: only the current state.lock
+    // owner may replace the shared catalog cache. `teamWriteAccess` re-checks real
+    // lock ownership instead of trusting a stale read-only flag.
+    writable: () => rt.teamWriteAccess?.() !== undefined,
   })
 
   // Kill-list circuit breaker: local, offline-first cache fed by the kill lists
@@ -403,7 +403,7 @@ export function install(rt) {
     // absent; see env.js for the exact boundary), then the allowlisted runner env,
     // then the manifest's own declared entries verbatim on top: a deliberate user
     // declaration can still consciously re-enable one of these variables.
-    const env = canonicalPathEnv({
+    const env = transportPathEnv({
       ...envNullificationOverlay(),
       ...sanitizePluginEnv(runnerEnv ?? {}, declaredEnv),
     })

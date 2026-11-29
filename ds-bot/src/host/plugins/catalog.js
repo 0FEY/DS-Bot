@@ -8,7 +8,7 @@ import { accessSync, constants, statSync } from 'node:fs'
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname, posix, win32 } from 'node:path'
 import { replaceFile } from '../files.js'
-import { canonicalPathEnv, childPathEntry, userPathDirs } from './user-path.js'
+import { childPathEntry, transportPathEnv, userPathDirs } from './user-path.js'
 import { BUNDLED_PLUGIN_CATALOG, defaultRegistryUrl } from './registry-url.js'
 import { PLUGIN_CATEGORIES } from './sdk.js'
 import { normalizeExecutionWithImplied } from './tiers.js'
@@ -395,7 +395,7 @@ export function hasExecutable(bin, { env = process.env, platform = process.platf
   } else {
     const sep = isWin ? ';' : ':'
     for (const rawDir of pathEnv.split(sep)) {
-      const dir = isWin ? rawDir.trim().replace(/^"|"$/g, '') : rawDir
+      const dir = isWin ? rawDir.replace(/^"|"$/g, '') : rawDir
       if (!dir) continue
       for (const ext of exts) {
         if (checkFile(pathApi.join(dir, `${bin}${ext}`))) return true
@@ -460,9 +460,9 @@ export function resolveMcpPresetCommand(mcp, {
   // Child-env layering: the computed PATH first, the runner's own env over it (an
   // explicit runner PATH wins on identical spelling; the sanitizePluginEnv allowlist
   // downstream keeps PATH either way).
-  // Windows treats env names case-insensitively and Node applies them in sorted-key
-  // order, so `PATH` would shadow `Path` when both exist. Merging case-insensitively —
-  // the runner's own env winning — keeps exactly one PATH spelling in the child config.
+  // Windows treats env names case-insensitively, so the runner's own PATH first
+  // wins as one logical value here; `transportPathEnv` then writes that winning
+  // value under the spellings needed to survive DSH's parent-env merge.
   const withChildEnv = (result) => {
     const merged = { ...childEnv }
     for (const [key, value] of Object.entries(result.env ?? {})) {
@@ -473,7 +473,7 @@ export function resolveMcpPresetCommand(mcp, {
       }
       merged[key] = value
     }
-    return { ...result, env: canonicalPathEnv(merged) }
+    return { ...result, env: transportPathEnv(merged, { platform, parentEnv: env }) }
   }
   const probeEnv = { ...env }
   for (const key of Object.keys(probeEnv)) {
@@ -865,6 +865,9 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
   // and the temp file is cleaned up whatever happens so a failed write never leaves debris.
   async function writeDiskCache(payload) {
     if (!cachePath) return
+    const ensureWritable = () => {
+      if (!isWritable()) throw new Error('catalog cache is read-only')
+    }
     // Read-only windows share the team's data directory: the cache belongs to the
     // writable window, so they never write it (mirroring the kill-list store contract).
     if (!isWritable()) return
@@ -880,8 +883,8 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
       // Writability can change while the temp file is being written (the writable
       // window can close and hand the team to a read-only one). Re-check at the
       // commit boundary so the read-only window never replaces the shared cache.
-      if (!isWritable()) throw new Error('catalog cache became read-only during write')
-      await replaceFile(temp, cachePath)
+      ensureWritable()
+      await replaceFile(temp, cachePath, ensureWritable)
     } catch {
       await unlink(temp).catch(() => {})
       // cache write is best-effort
@@ -907,6 +910,15 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
     return [...byId.values()]
   }
 
+  const completeSnapshotFor = (signature, snapshot) => (
+    snapshot
+    && snapshot.signature === signature
+    && snapshot.offline !== true
+    && (!Array.isArray(snapshot.errors) || snapshot.errors.length === 0)
+      ? snapshot
+      : null
+  )
+
   async function load({ sources = [], force = false, signal } = {}) {
     const officialUrl = defaultRegistryUrl(env)
     const activeSources = [
@@ -930,8 +942,17 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
 
     const bucket = force ? inFlightForcedLoads : inFlightLoads
     const task = (async () => {
+      let diskRead = false
+      let diskSnapshot = null
+      const readDiskOnce = async () => {
+        if (!diskRead) {
+          diskSnapshot = await readDiskCache()
+          diskRead = true
+        }
+        return diskSnapshot
+      }
       if (!force && !memoryCache) {
-        const disk = await readDiskCache()
+        const disk = await readDiskOnce()
         if (disk && disk.signature === sourceSignature && now() - (disk.fetchedAt ?? 0) < CATALOG_CACHE_TTL_MS) {
           if (!memoryCache) memoryCache = disk
           return disk
@@ -957,13 +978,25 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
       // Precedence: live official registry > bundled curated snapshot > third-party custom sources,
       // so a third-party source cannot hijack official/curated plugin IDs when the official registry is offline.
       const entries = mergeEntries([officialList, bundledEntries(), ...customLists])
-      const snapshot = {
+      let snapshot = {
         fetchedAt: now(),
         signature: sourceSignature,
         entries,
         errors,
         offline: officialList.length === 0 && customLists.length === 0,
         killLists,
+      }
+      if (snapshot.offline) {
+        const fallback = completeSnapshotFor(sourceSignature, memoryCache)
+          ?? completeSnapshotFor(sourceSignature, await readDiskOnce())
+        if (fallback) {
+          snapshot = {
+            ...fallback,
+            errors,
+            offline: true,
+            killLists: fallback.killLists ?? [],
+          }
+        }
       }
       memoryCache = snapshot
       await writeDiskCache(snapshot)

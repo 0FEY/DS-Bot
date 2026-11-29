@@ -9,11 +9,12 @@
 //      `#!/usr/bin/env node` shims of npm-delivered MCP servers.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, join, win32 } from 'node:path'
 import { test } from 'node:test'
-import { createCatalogManager, resolveMcpPresetCommand } from '../src/host/plugins/catalog.js'
+import { createCatalogManager, hasExecutable, resolveMcpPresetCommand } from '../src/host/plugins/catalog.js'
 import {
   buildChildPath,
   childPathEntry,
@@ -273,7 +274,14 @@ test('#2406: MCP runtime config gives the child a PATH with the parent prefix pl
     assert.ok(mountedConfigs.length > 0, 'the MCP plugin mounted')
     const env = mountedConfigs.at(-1).env
     const runtimePathKeys = Object.keys(env).filter(k => k.toUpperCase() === 'PATH')
-    assert.deepEqual(runtimePathKeys, ['PATH'], 'the final runtime config uses canonical uppercase PATH')
+    if (process.platform === 'win32') {
+      assert.ok(runtimePathKeys.includes('PATH') && runtimePathKeys.includes('Path'),
+        'Windows transport configs overwrite both standard PATH spellings')
+      assert.equal(new Set(runtimePathKeys.map(k => env[k])).size, 1,
+        'every Windows PATH spelling carries the same winning value')
+    } else {
+      assert.deepEqual(runtimePathKeys, ['PATH'], 'POSIX runtime config uses canonical uppercase PATH')
+    }
     const pathEntry = Object.entries(env).find(([k]) => k.toUpperCase() === 'PATH')
     assert.ok(pathEntry, 'the stdio MCP child config carries a PATH')
     const childDirs = pathEntry[1].split(delimiter)
@@ -363,9 +371,9 @@ test('npm prefix -g probes strictly after the login shell, against the composed 
       'npm prefix -g must run after the login-shell probe, never concurrently')
     const npmEnv = envs[1]
     assert.ok(npmEnv && typeof npmEnv.PATH === 'string', 'the npm probe receives an explicit composed PATH')
-    assert.ok(npmEnv.PATH.split(':').includes('/opt/login/bin'),
+    assert.ok(npmEnv.PATH.split(delimiter).includes('/opt/login/bin'),
       'the composed PATH fed to npm already includes the login-shell entries')
-    assert.ok(npmEnv.PATH.split(':')[0] === fakeBin, 'the parent PATH leads the composition')
+    assert.ok(npmEnv.PATH.split(delimiter)[0] === fakeBin, 'the parent PATH leads the composition')
     assert.ok(dirs.includes(join('/opt/npm-prefix', 'bin')), 'the npm global bin dir joins the result')
   } finally {
     rmSync(fakeBin, { recursive: true, force: true })
@@ -439,28 +447,24 @@ test('an explicit runner PATH wins case-insensitively over the computed child PA
     },
   )
   const pathKeys = Object.keys(resolved.env).filter(k => k.toUpperCase() === 'PATH')
-  assert.equal(pathKeys.length, 1, 'exactly one PATH spelling survives — a second one would shadow unpredictably on Windows')
-  assert.equal(resolved.env[pathKeys[0]], 'C:\\runner-dir', 'the explicit runner PATH wins over the computed one')
+  assert.ok(pathKeys.includes('PATH') && pathKeys.includes('Path'), 'both standard Windows spellings are overwritten')
+  assert.deepEqual([...new Set(pathKeys.map(k => resolved.env[k]))], ['C:\\runner-dir'],
+    'the explicit runner PATH wins under every spelling, so merge order cannot resurrect the computed one')
 })
 
-test('the child env never carries duplicate PATH keys even when the parent spells it Path', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-winpath-'))
-  try {
-    const resolved = resolveMcpPresetCommand(
-      { transport: 'stdio', command: 'C:\\tools\\server.exe', args: [] },
-      {
-        env: { Path: 'C:\\Windows' },
-        platform: 'win32',
-        extraPathDirs: ['C:\\Extras'],
-      },
-    )
-    const pathKeys = Object.keys(resolved.env).filter(k => k.toUpperCase() === 'PATH')
-    assert.equal(pathKeys.length, 1)
-    assert.equal(pathKeys[0], 'PATH', 'the final spelling cleanly overrides the MCP SDK default PATH')
-    assert.equal(resolved.env.PATH, 'C:\\Windows;C:\\Extras')
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
+test('the child env writes one winning value under every Windows PATH spelling', () => {
+  const resolved = resolveMcpPresetCommand(
+    { transport: 'stdio', command: 'C:\\tools\\server.exe', args: [] },
+    {
+      env: { Path: 'C:\\Windows' },
+      platform: 'win32',
+      extraPathDirs: ['C:\\Extras'],
+    },
+  )
+  const pathKeys = Object.keys(resolved.env).filter(k => k.toUpperCase() === 'PATH')
+  assert.ok(pathKeys.includes('PATH') && pathKeys.includes('Path'))
+  assert.deepEqual([...new Set(pathKeys.map(k => resolved.env[k]))], ['C:\\Windows;C:\\Extras'],
+    'duplicate-safe spellings all carry the enhanced value, never conflicting values')
 })
 
 test('read-only catalog managers never write the disk cache', async () => {
@@ -507,8 +511,8 @@ test('an offline snapshot never clobbers a good persisted remote catalog', async
     const offline = createCatalogManager({ cachePath, fetchImpl: flakyFetch })
     const snap = await offline.load({ force: true })
     assert.equal(snap.offline, true, 'with no source reachable the snapshot is honestly offline')
-    assert.equal(snap.entries.some(e => e.id === 'mcp:remote-only'), false,
-      'the offline snapshot only holds bundled entries')
+    assert.equal(snap.entries.some(e => e.id === 'mcp:remote-only'), true,
+      'the offline snapshot retains the last complete remote entries instead of dropping to bundled-only')
     assert.equal(readFileSync(cachePath, 'utf8'), goodCache,
       'the offline snapshot never overwrote the last good remote catalog')
 
@@ -516,6 +520,43 @@ test('an offline snapshot never clobbers a good persisted remote catalog', async
     const restarted = createCatalogManager({ cachePath, fetchImpl: flakyFetch })
     const hydrated = await restarted.hydrate()
     assert.equal(hydrated.entries.some(e => e.id === 'mcp:remote-only'), true)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('an offline refresh after memory TTL expiry keeps the last complete snapshot', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-ttlcat-'))
+  try {
+    const cachePath = join(home, 'plugin-catalog-cache.json')
+    const remoteEntry = { id: 'mcp:ttl-remote', name: 'TTL Remote', kind: 'mcp', install: { mcp: { transport: 'stdio', packageSpec: 'ttl@1.0.0' } } }
+    let time = 1_000_000
+    let online = true
+    const fetchImpl = async () => {
+      if (!online) throw new Error('network down')
+      return new Response(registryDoc([remoteEntry]), { status: 200 })
+    }
+    const manager = createCatalogManager({ cachePath, fetchImpl, now: () => time })
+    const first = await manager.load()
+    assert.equal(first.entries.some(e => e.id === 'mcp:ttl-remote'), true)
+
+    time += 61 * 60 * 1000
+    online = false
+    const expired = await manager.load()
+    assert.equal(expired.offline, true)
+    assert.equal(expired.errors.length, 1, 'the failed refresh is still reported')
+    assert.equal(expired.entries.some(e => e.id === 'mcp:ttl-remote'), true,
+      'the expired in-memory complete catalog is retained instead of falling back to bundled-only')
+    assert.equal(expired.fetchedAt, first.fetchedAt, 'the fallback keeps its honest age so the next load retries')
+
+    const restarted = createCatalogManager({ cachePath, fetchImpl, now: () => time })
+    const fromDisk = await restarted.load()
+    assert.equal(fromDisk.entries.some(e => e.id === 'mcp:ttl-remote'), true,
+      'an expired complete disk snapshot is the offline fallback for a fresh manager')
+
+    online = true
+    const recovered = await manager.load()
+    assert.equal(recovered.errors.length, 0, 'because the fallback stayed expired, recovery is retried immediately')
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
@@ -589,29 +630,42 @@ test('PATH parsing strips only protocol newlines and preserves directory whitesp
     'spaces inside or at the end of a real directory name survive; only protocol CR/LF is stripped')
 })
 
+test('hasExecutable preserves leading and trailing whitespace in Windows PATH entries', () => {
+  const spacedDir = 'C:\\Tools With Space '
+  const expected = win32.join(spacedDir, 'tool.exe')
+  const seen = []
+  const found = hasExecutable('tool', {
+    env: { PATH: `C:\\System32;${spacedDir}`, PATHEXT: '.exe' },
+    platform: 'win32',
+    isFile: (file) => {
+      seen.push(file)
+      return file === expected
+    },
+  })
+  assert.equal(found, true, 'a real directory whose name ends in a space remains searchable')
+  assert.ok(seen.includes(expected), 'the whitespace-bearing entry is probed verbatim')
+})
+
 test('npm prefix -g output must be one absolute PATH-safe directory', async () => {
-  const fakeNpm = mkdtempSync(join(tmpdir(), 'ds-bot-npmvalidate-'))
-  try {
-    writeFileSync(join(fakeNpm, 'npm'), '#!/bin/sh\n')
-    const runWithPrefix = async (prefix) => refreshUserPathDirs({
-      env: { PATH: fakeNpm },
-      platform: 'linux',
-      probe: async (_file, args) => {
-        if (args.includes('prefix')) return `noise\n${prefix}\n`
-        return `${LOGIN_PATH_START}\n/opt/login/bin\n${LOGIN_PATH_END}\n`
-      },
-    })
-    for (const bad of ['relative/prefix', '/opt/one:/opt/two', '/opt/control\rbad']) {
-      const dirs = await runWithPrefix(bad)
-      assert.equal(dirs.some(dir => dir.includes('relative') || dir.includes('/opt/one') || dir.includes('control')),
-        false, `invalid npm prefix is ignored: ${JSON.stringify(bad)}`)
-    }
-    const valid = '/opt/npm prefix '
-    const dirs = await runWithPrefix(valid)
-    assert.ok(dirs.includes(join(valid, 'bin')), 'an absolute prefix with valid whitespace is preserved verbatim')
-  } finally {
-    rmSync(fakeNpm, { recursive: true, force: true })
+  // The Linux platform simulation uses POSIX-only fixture paths. A real Windows
+  // temp dir would contain a drive-letter colon and is not a valid POSIX PATH entry.
+  const runWithPrefix = async (prefix) => refreshUserPathDirs({
+    env: { PATH: '/fake-npm-bin' },
+    platform: 'linux',
+    exists: (file) => String(file).replace(/\\/g, '/') === '/fake-npm-bin/npm',
+    probe: async (_file, args) => {
+      if (args.includes('prefix')) return `noise\n${prefix}\n`
+      return `${LOGIN_PATH_START}\n/opt/login/bin\n${LOGIN_PATH_END}\n`
+    },
+  })
+  for (const bad of ['relative/prefix', '/opt/one:/opt/two', '/opt/control\rbad']) {
+    const dirs = await runWithPrefix(bad)
+    assert.equal(dirs.some(dir => dir.includes('relative') || dir.includes('/opt/one') || dir.includes('control')),
+      false, `invalid npm prefix is ignored: ${JSON.stringify(bad)}`)
   }
+  const valid = '/opt/npm prefix '
+  const dirs = await runWithPrefix(valid)
+  assert.ok(dirs.includes(join(valid, 'bin')), 'an absolute prefix with valid whitespace is preserved verbatim')
 })
 
 test('childPathEntry computes default extra dirs without a parameter TDZ failure', () => {
@@ -714,16 +768,58 @@ test('Windows bundled package manager outranks npx.cmd discovered on the augment
   assert.equal(probes.includes('npx.cmd'), false, 'npx.cmd is not even probed once the bundled runner resolves')
 })
 
-test('the resolved env cannot be shadowed by the MCP SDK default uppercase PATH', () => {
+test('Windows transport PATH wins the real DSH merge order and cross-spawn path-key choice', () => {
+  const require = createRequire(import.meta.url)
+  const crossSpawnRequire = createRequire(require.resolve('cross-spawn'))
+  const pathKey = crossSpawnRequire('path-key')
+
+  // The stale parent deliberately inserts uppercase PATH before mixed-case Path.
+  // Object spread keeps an overwritten uppercase key at that early position, so a
+  // config carrying only PATH still loses when path-key picks the later stale Path.
+  const staleUpper = 'C:\\StaleUpper'
+  const staleMixed = 'C:\\StaleMixed'
+  const parentEnv = { PATH: staleUpper, SystemRoot: 'C:\\Windows', Path: staleMixed }
+  const enhancedDir = 'C:\\Enhanced'
+  const enhanced = `${staleUpper};${enhancedDir}`
   const resolved = resolveMcpPresetCommand(
     { transport: 'stdio', command: 'C:\\tools\\server.exe', args: [] },
-    { env: { Path: 'C:\\Windows' }, platform: 'win32', extraPathDirs: ['C:\\Extras'] },
+    { env: parentEnv, platform: 'win32', extraPathDirs: [enhancedDir] },
   )
-  assert.deepEqual(Object.keys(resolved.env).filter(k => k.toUpperCase() === 'PATH'), ['PATH'])
-  const sdkMerged = { PATH: 'C:\\SparseDefault', ...resolved.env }
-  assert.equal(sdkMerged.PATH, 'C:\\Windows;C:\\Extras',
-    'because the explicit key is uppercase too, the SDK merge cannot keep the sparse default')
-  assert.equal(Object.hasOwn(sdkMerged, 'Path'), false)
+
+  // dsh-mcp-client buildChildEnv is `{ ...scrubbedParentEnv(), ...config.env }`;
+  // this parent has no scrubbed credential names, so the object merge is the exact order contract.
+  const merged = { ...parentEnv, ...resolved.env }
+  for (const [key, value] of Object.entries(merged)) {
+    if (key.toUpperCase() === 'PATH') {
+      assert.equal(value, enhanced, `${key} must not survive with the stale parent value`)
+    }
+  }
+  const selectedKey = pathKey({ env: merged, platform: 'win32' })
+  assert.equal(merged[selectedKey], enhanced,
+    'cross-spawn resolves whichever PATH spelling path-key chooses to the enhanced value')
+
+  if (process.platform === 'win32') {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-crossspawn-'))
+    try {
+      const realEnhanced = join(root, 'enhanced')
+      const realStale = join(root, 'stale')
+      mkdirSync(realEnhanced)
+      mkdirSync(realStale)
+      writeFileSync(join(realEnhanced, 'tool.exe'), '')
+      const realParent = { PATH: realStale, SystemRoot: 'C:\\Windows', Path: realStale, PATHEXT: '.COM;.EXE;.BAT;.CMD' }
+      const realResolved = resolveMcpPresetCommand(
+        { transport: 'stdio', command: join(realStale, 'server.exe'), args: [] },
+        { env: realParent, platform: 'win32', extraPathDirs: [realEnhanced] },
+      )
+      const realMerged = { ...realParent, ...realResolved.env }
+      const parse = crossSpawnRequire('cross-spawn/lib/parse')
+      const parsed = parse('tool', [], { env: realMerged })
+      assert.equal(parsed.file?.toLowerCase(), join(realEnhanced, 'tool.exe').toLowerCase(),
+        'the locked cross-spawn implementation really resolves the enhanced directory')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
 })
 
 test('a window that becomes read-only mid-write aborts before replacing the cache', async () => {

@@ -197,10 +197,10 @@ export function extractLoginPathSlice(raw) {
 export function parseLoginPathOutput(text, { delim = delimiter, max = MAX_EXTRA_DIRS } = {}) {
   const slice = extractLoginPathSlice(text)
   if (slice === null) return []
+  const outputLine = slice.replace(/^[\r\n]+|[\r\n]+$/g, '')
   return [...new Set(
-    slice
+    outputLine
       .split(delim)
-      .map(entry => entry.replace(/^[\r\n]+|[\r\n]+$/g, ''))
       .filter(entry => (entry.startsWith('/') || /^[A-Za-z]:[\\/]/.test(entry))
         && !entry.includes('\r') && !entry.includes('\n') && !entry.includes('\0')),
   )].slice(0, max)
@@ -417,12 +417,17 @@ export function pathKeyOf(env) {
 }
 
 /**
- * Return a copy of an env object whose PATH spelling is canonical uppercase.
- * The MCP SDK's default environment uses uppercase `PATH` even on Windows; any
- * mixed-case `Path` in the explicit layer would coexist with it instead of
- * overriding it. The last PATH-spelled entry wins, matching object-merge order.
+ * Return the final explicit env for an MCP stdio transport. POSIX keeps one
+ * canonical uppercase PATH. Windows needs every PATH spelling the parent can
+ * contribute overwritten with the same winning value: DSH merges
+ * `{ ...scrubbedParentEnv(), ...config.env }`, object spread keeps an overwritten
+ * key at its original position, and cross-spawn's path-key picks the LAST
+ * case-variant in the merged object. Writing only uppercase PATH can therefore
+ * lose to a later stale parent `Path`; writing PATH, the standard Windows `Path`,
+ * and every spelling present in the parent makes whichever key wins resolve to
+ * the same enhanced value.
  */
-export function canonicalPathEnv(env) {
+export function transportPathEnv(env, { platform = process.platform, parentEnv = process.env } = {}) {
   const out = {}
   let hasPath = false
   let pathValue
@@ -434,16 +439,31 @@ export function canonicalPathEnv(env) {
       out[key] = value
     }
   }
-  if (hasPath) out.PATH = pathValue
+  if (!hasPath) return out
+  if (platform !== 'win32') {
+    out.PATH = pathValue
+    return out
+  }
+  const keys = []
+  const add = (key) => {
+    if (!keys.includes(key)) keys.push(key)
+  }
+  add('PATH')
+  add('Path')
+  for (const key of Object.keys(parentEnv ?? {})) {
+    if (key.toUpperCase() === 'PATH') add(key)
+  }
+  for (const key of keys) out[key] = pathValue
   return out
 }
 
 /**
  * The explicit PATH entry for a plugin child's env config, given the base env the
- * host would otherwise pass. The key is always canonical uppercase `PATH` so it
- * cleanly overrides the MCP SDK's default uppercase PATH on every platform. The
- * default extra dirs and the separator both follow the TARGET platform, so a
- * win32 child path is always `;`-joined even when computed from a POSIX host test.
+ * host would otherwise pass. The key is canonical uppercase `PATH` as the stable
+ * computation baseline; `transportPathEnv` decides the final Windows spellings at
+ * the transport boundary. The default extra dirs and the separator both follow
+ * the TARGET platform, so a win32 child path is always `;`-joined even when
+ * computed from a POSIX host test.
  */
 export function childPathEntry(env = process.env, {
   platform = process.platform,
