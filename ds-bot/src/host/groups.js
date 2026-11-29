@@ -3751,6 +3751,11 @@ export function install(rt) {
         if (opened?.children?.length > 0) {
           postExtra.preopenedChildren = Object.fromEntries(opened.children.map(item => [item.peer.id, item.work.workId]))
           preopenedWorkIds = opened.children.map(item => item.work.workId)
+          if (opened.duplicates?.length > 0) {
+            const admittedIds = opened.children.map(item => item.peer.id)
+            if (Array.isArray(postExtra.route?.to)) postExtra.route = { ...postExtra.route, to: admittedIds }
+            if (Array.isArray(postExtra.mentions?.ids)) postExtra.mentions = { ...postExtra.mentions, ids: admittedIds }
+          }
         }
       }
     }
