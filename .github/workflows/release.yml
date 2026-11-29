@@ -100,13 +100,15 @@ jobs:
           set -euo pipefail
           version="$(node -p "require('./package.json').version")"
           prev_tag="$(git describe --tags --abbrev=0 --match 'v*' --exclude='*-*' HEAD^ 2>/dev/null || true)"
-          # Only inspect commits introduced by this release (HEAD itself, and for merge commits the
-          # second-parent range HEAD^1..HEAD), never older main history on HEAD^1 so a regular
-          # release after a hotfix cannot inherit the previous hotfix's trailer.
+          # Only inspect release commits introduced by this release (HEAD itself, or the second-parent
+          # range HEAD^1..HEAD for merge commits), anchoring trailer checks strictly to `release: v*`
+          # commits touching ds-bot/package.json so ordinary dev commits cannot smuggle trailers.
           if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-            release_commits_msg="$(git log --format=%B HEAD^1..HEAD 2>/dev/null || true)"
+            merge_commit_msg="$(git log -1 --format=%B HEAD 2>/dev/null || true)"
+            release_commits_msg="$(git log --no-merges --grep='^release: v' --format=%B HEAD^1..HEAD -- ds-bot/package.json 2>/dev/null || true)"
           else
-            release_commits_msg="$(git log -1 --format=%B HEAD 2>/dev/null || true)"
+            merge_commit_msg=""
+            release_commits_msg="$(git log -1 --no-merges --grep='^release: v' --format=%B HEAD -- ds-bot/package.json 2>/dev/null || true)"
           fi
           args=(--version "v$version" --repo "$GITHUB_REPOSITORY" --head-ref HEAD)
           if [ -n "$prev_tag" ]; then
@@ -115,7 +117,8 @@ jobs:
           if [ "$EVENT" = "workflow_dispatch" ] && [ "$DRY_RUN" = "true" ]; then
             args+=(--allow-open)
           elif grep -Fq '<!-- hotfix -->' <<< "$RELEASE_BODY" \
-            || grep -qE '(^Hotfix-Release:\s*true$|Merge pull request #[0-9]+ from [^/]+/(hotfix/|fix/hot-))' <<< "$release_commits_msg"; then
+            || grep -qE '^Hotfix-Release:\s*true$' <<< "$release_commits_msg" \
+            || grep -qE 'Merge pull request #[0-9]+ from [^/]+/(hotfix/|fix/hot-)' <<< "$merge_commit_msg"; then
             args+=(--hotfix)
           elif grep -Fq '<!-- daily-train -->' <<< "$RELEASE_BODY" \
             || grep -qE '^Daily-Release-Train:\s*true$' <<< "$release_commits_msg"; then

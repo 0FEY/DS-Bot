@@ -551,6 +551,41 @@ describe('release milestone gate', () => {
     assert.equal(resolvedBlockerPass.ok, true)
     assert.deepEqual(resolvedBlockerPass.resolvedPendingMain.map(i => i.number), [2600, 2601])
 
+    // Open PR labeled release-blocker is never exempted by resolvedIssueNumbers, is ignored only via ignorePrNumber,
+    // and duplicate issue entries across openItems + releaseBlockerItems are deduplicated cleanly.
+    const blockerPrAndDedup = evaluateReleaseMilestone({
+      targetVersion: 'v0.4.3',
+      milestones: [{ number: 4, title: 'v0.4.3', state: 'open', open_issues: 1 }],
+      openItems: [
+        { number: 2601, title: 'Data loss on save', state: 'open', labels: [{ name: 'release-blocker' }, { name: 'P0' }] },
+      ],
+      releaseBlockerItems: [
+        { number: 2601, title: 'Data loss on save', state: 'open', labels: [{ name: 'release-blocker' }] },
+        { number: 2602, title: 'Blocking PR', state: 'open', pull_request: {}, labels: [{ name: 'release-blocker' }] },
+        { number: 2699, title: 'Self release PR', state: 'open', pull_request: {}, labels: [{ name: 'release-blocker' }] },
+      ],
+      ignorePrNumber: 2699,
+      resolvedIssueNumbers: [2602],
+      dailyTrain: true,
+    })
+    assert.equal(blockerPrAndDedup.ok, false)
+    assert.deepEqual(blockerPrAndDedup.blockingItems.map(i => i.number), [2601, 2602])
+
+    // --allow-open reports warning without failing under dailyTrain.
+    const allowedWarning = evaluateReleaseMilestone({
+      targetVersion: 'v0.4.3',
+      milestones: [],
+      openItems: [],
+      releaseBlockerItems: [
+        { number: 2601, title: 'Data loss on save', state: 'open', labels: [{ name: 'release-blocker' }] },
+      ],
+      allowOpen: true,
+      dailyTrain: true,
+    })
+    assert.equal(allowedWarning.ok, true)
+    assert.equal(allowedWarning.allowedOpen, true)
+    assert.equal(allowedWarning.reason, 'release-blockers-allowed')
+
     // HTTP + CLI integration check with mock GitHub API
     let blockerList = [{ number: 3001, title: 'Critical blocker', state: 'open', labels: [{ name: 'release-blocker' }] }]
     const server = createServer((req, res) => {

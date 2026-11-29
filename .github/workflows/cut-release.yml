@@ -145,8 +145,10 @@ jobs:
             for (const item of (out.resolvedPendingMain || [])) {
               if (Number.isSafeInteger(item?.number) && item.number > 0) nums.add(item.number);
             }
-            for (const n of (out.gitClosingIssues || [])) {
-              if (Number.isSafeInteger(n) && n > 0) nums.add(n);
+            if (process.env.MODE === "daily") {
+              for (const n of (out.gitClosingIssues || [])) {
+                if (Number.isSafeInteger(n) && n > 0) nums.add(n);
+              }
             }
             fs.writeFileSync(process.argv[2], [...nums].sort((a, b) => a - b).join(" "));
           ' "$RUNNER_TEMP/milestone-check.json" "$RUNNER_TEMP/resolved-issues.txt"
@@ -300,17 +302,29 @@ jobs:
           if [ -n "$existing" ]; then
             pr_num="$existing"
             echo "Reusing existing release PR #$pr_num"
-            # Idempotently refresh the <!-- auto-fixes --> block on existing stable/daily release PRs
-            # without touching maintainer-authored text.
-            if [ "$MODE" != "hotfix" ] && [ -n "$RESOLVED_ISSUES" ]; then
+            # Idempotently reconcile mode marker and <!-- auto-fixes --> block on existing
+            # stable/daily release PRs without touching maintainer-authored text.
+            if [ "$MODE" != "hotfix" ]; then
               gh pr view "$pr_num" --json body --jq .body > "$RUNNER_TEMP/existing-pr-body.md"
-              RESOLVED_ISSUES="$RESOLVED_ISSUES" node -e '
+              RESOLVED_ISSUES="$RESOLVED_ISSUES" MODE="$MODE" node -e '
                 const fs = require("node:fs");
-                const nums = process.env.RESOLVED_ISSUES.trim().split(/\s+/).filter(Boolean);
-                const block = ["<!-- auto-fixes -->", ...nums.map(n => `Fixes #${n}`), "<!-- /auto-fixes -->"].join("\n");
+                const nums = (process.env.RESOLVED_ISSUES || "").trim().split(/\s+/).filter(Boolean);
                 const prev = fs.readFileSync(process.argv[1], "utf8");
+                let next = prev;
+                if (process.env.MODE === "daily") {
+                  if (!next.includes("<!-- daily-train -->")) {
+                    next = `${next.trimEnd()}\n\n<!-- daily-train -->\n`;
+                  }
+                } else {
+                  next = next.replace(/\n*<!-- daily-train -->\n*/gu, "\n\n");
+                }
                 const re = /<!-- auto-fixes -->[\s\S]*?<!-- \/auto-fixes -->/u;
-                const next = re.test(prev) ? prev.replace(re, block) : `${prev.trimEnd()}\n\n${block}\n`;
+                if (nums.length > 0) {
+                  const block = ["<!-- auto-fixes -->", ...nums.map(n => `Fixes #${n}`), "<!-- /auto-fixes -->"].join("\n");
+                  next = re.test(next) ? next.replace(re, block) : `${next.trimEnd()}\n\n${block}\n`;
+                } else if (re.test(next)) {
+                  next = next.replace(re, "").replace(/\n{3,}/gu, "\n\n").trimEnd() + "\n";
+                }
                 fs.writeFileSync(process.argv[2], next);
               ' "$RUNNER_TEMP/existing-pr-body.md" "$RUNNER_TEMP/updated-pr-body.md"
               gh pr edit "$pr_num" --body-file "$RUNNER_TEMP/updated-pr-body.md"
