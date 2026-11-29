@@ -37626,6 +37626,14 @@ function releaseInert(element) {
     element.inert = existing.initial;
   }
 }
+function useInert(ref, active) {
+  useSafeLayoutEffect(() => {
+    const element = ref.current;
+    if (!active || !element) return void 0;
+    acquireInert(element);
+    return () => releaseInert(element);
+  }, [ref, active]);
+}
 var FOCUSABLE_SELECTOR = "button,input,select,textarea,a[href],[tabindex],[contenteditable],summary,audio[controls],video[controls]";
 function isElementFocusable(element, doc, requireRects) {
   if (!element || typeof element.focus !== "function") return false;
@@ -55684,7 +55692,7 @@ function Empty({ text }) {
     (0, import_react45.createElement)("span", { className: "bt-ib-empty-text" }, text)
   );
 }
-function InboxPane({ paneLeft, roster, actions, useSessions, useWork, useComputer, useSessionStatus, useBotCompletions, useBrowserHolds, useBrowserTabs, useBrowserPages }) {
+function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, useComputer, useSessionStatus, useBotCompletions, useBrowserHolds, useBrowserTabs, useBrowserPages }) {
   const [tab, setTab] = (0, import_react45.useState)("wait");
   const [who, setWho] = (0, import_react45.useState)("all");
   const paneRef = (0, import_react45.useRef)(null);
@@ -55772,7 +55780,7 @@ function InboxPane({ paneLeft, roster, actions, useSessions, useWork, useCompute
     (0, import_react45.createElement)(OptionKeyGuard),
     (0, import_react45.createElement)(
       "div",
-      { ref: paneRef, tabIndex: -1, className: "bt-ib-page", role: "region", "aria-label": t("Inbox"), onKeyDown: onKey },
+      { ref: paneRef, tabIndex: -1, className: "bt-ib-page", role: "dialog", "aria-modal": modal || void 0, "aria-label": t("Inbox"), onKeyDown: onKey },
       (0, import_react45.createElement)(
         "header",
         { className: "bt-ib-top", "data-window-drag": true },
@@ -62333,7 +62341,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   if (inline) return (0, import_react58.createElement)("div", { className: "bt-create-inline", role: "group", "aria-label": t("Create Bot") }, card);
   return (0, import_react58.createElement)(
     "div",
-    { className: "bt-create", role: "dialog", "aria-label": t("Create Bot") },
+    { className: "bt-create", role: "dialog", "aria-modal": true, "aria-label": t("Create Bot") },
     (0, import_react58.createElement)(
       "div",
       { className: "bt-create-head" },
@@ -78004,7 +78012,7 @@ ${listed}`, { axis: "y", ...QUICK_EDGES });
     { className: "bt-pane", style: { left: paneLeft } },
     (0, import_react91.createElement)(
       "div",
-      { className: "bt-newchat", role: "dialog", "aria-label": mode === "search" ? t("Search") : t("New chat") },
+      { className: "bt-newchat", role: "dialog", "aria-modal": true, "aria-label": mode === "search" ? t("Search") : t("New chat") },
       (0, import_react91.createElement)(
         "div",
         { className: "bt-to-wrap" },
@@ -80733,7 +80741,7 @@ function BrowserView({ bot, ownerId, tabId, leaving, landed, actions, useBrowser
     )
   );
 }
-function BotPanel({ pane, leaving, room: room2, overlay, roster, actions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer, workspace }) {
+function BotPanel({ pane, leaving, covered, room: room2, overlay, roster, actions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer, workspace }) {
   const bot = roster.byId[pane.id];
   const roomSubject = roster.roomsById?.[pane.id];
   const subjectId = bot?.id ?? roomSubject?.id ?? pane.id;
@@ -80753,6 +80761,7 @@ function BotPanel({ pane, leaving, room: room2, overlay, roster, actions, useSes
   const page = useBrowserPages((pages) => (active ? pages[active] : null) ?? EMPTY_PAGE);
   const hold = useBrowserHolds?.((map) => bot ? map[bot.id] ?? null : null) ?? null;
   const root = (0, import_react97.useRef)(null);
+  useInert(root, covered);
   const [flight] = (0, import_react97.useState)(() => createFlight({ shape: SPRING_SHAPE }));
   const intent = (0, import_react97.useRef)(null);
   const [landed, setLanded] = (0, import_react97.useState)(false);
@@ -80994,7 +81003,7 @@ function BotPanel({ pane, leaving, room: room2, overlay, roster, actions, useSes
       "data-view": view,
       "aria-label": view === "browser" ? bot ? t("{name}'s browser", { name: bot.name }) : t("Browser") : view === "side" ? t("Side chat") : view === "task" && taskEntry ? taskEntry.title : view === "workspace" ? activeWsTab?.label || t("Workspace") : t("Conversation details"),
       "data-leaving": leaving || void 0,
-      "aria-hidden": leaving || void 0,
+      "aria-hidden": leaving || covered || void 0,
       "data-settling": settling || void 0,
       "data-instant": instant || void 0,
       "data-dragging": dragging || void 0,
@@ -81431,6 +81440,7 @@ var useDefaultFrame = () => ({ viewport: typeof window === "undefined" ? 0 : win
 var useDefaultSidebarPref = () => "open";
 var useDefaultFalse = () => false;
 var useDefaultNull = () => null;
+var coversConversation = (ui) => Boolean(ui.newChat) || ui.inbox === true;
 function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity, useWork, useComputer, useRegistry, useBrowserPages, useBrowserTabs, useBrowserHolds, useBotCompletions, useUpdate, useFrame, useSidebarPref, useSettingsShellHeld, dsh, actions, workspace }) {
   const roster = useRoster((value) => value);
   const ui = useUi((value) => value);
@@ -81600,7 +81610,7 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
       reset: `${roster.byId[pane.id]?.id ?? roster.roomsById[pane.id]?.id ?? pane.id}:${pane.view}:${pane.tab ?? ""}:${pane.side ?? ""}:${pane.task?.botId ?? ""}:${pane.task?.taskId ?? ""}:${workspace?.active ?? ""}`,
       onDismiss: () => actions.closePanel?.(),
       actions
-    }, (0, import_react_dom18.createPortal)((0, import_react99.createElement)(BotPanel, { pane, leaving: shown === null, room: layout.room, overlay: layout.panel === "overlay", roster, actions, useSessions, useSessionStatus, useActivity, useWork, useComputer, useBrowserTabs, useBrowserPages, useBrowserHolds, workspace }), document.body)) : null,
+    }, (0, import_react_dom18.createPortal)((0, import_react99.createElement)(BotPanel, { pane, leaving: shown === null, covered: coversConversation(ui), room: layout.room, overlay: layout.panel === "overlay", roster, actions, useSessions, useSessionStatus, useActivity, useWork, useComputer, useBrowserTabs, useBrowserPages, useBrowserHolds, workspace }), document.body)) : null,
     ui.newChat ? (0, import_react99.createElement)(OverlayBoundary, {
       name: "new-chat",
       reset: `${ui.newChat}:${ui.newChatSection ?? ""}`,
@@ -81612,7 +81622,7 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
       reset: "inbox",
       onDismiss: () => actions.closeInbox?.(),
       actions
-    }, (0, import_react_dom18.createPortal)((0, import_react99.createElement)(InboxPane, { paneLeft: layout.column, roster, actions, useSessions, useWork, useComputer, useSessionStatus, useBotCompletions, useBrowserHolds, useBrowserTabs, useBrowserPages }), document.body)) : null,
+    }, (0, import_react_dom18.createPortal)((0, import_react99.createElement)(InboxPane, { paneLeft: layout.column, modal: !ui.settings && !settings, roster, actions, useSessions, useWork, useComputer, useSessionStatus, useBotCompletions, useBrowserHolds, useBrowserTabs, useBrowserPages }), document.body)) : null,
     ui.palette ? (0, import_react99.createElement)(OverlayBoundary, {
       name: "palette",
       reset: paletteToken,
