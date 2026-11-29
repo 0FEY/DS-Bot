@@ -1930,7 +1930,7 @@ export function install(rt) {
             ...(Number.isInteger(request.info.coordThroughSeq) ? { coordThroughSeq: request.info.coordThroughSeq } : {}),
             deferred: true,
           })).catch((error) => {
-            if (request.info.role === 'room') rt.finishLateRoomExchange?.(request.info.exchangeId)
+            if (request.info.role === 'room' && error?.delivered !== true) rt.finishLateRoomExchange?.(request.info.exchangeId)
             rt.warn('ds-bot: deferred request delivery failed: %s', error)
           })
         }

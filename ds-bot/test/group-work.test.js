@@ -6048,3 +6048,55 @@ test('#2551: opening rt.save() rejection sweeps inflightDequeuedPosts so later d
   const next = await host.tool('delegate_work', { to: 'Writer', goal: '清理缓存' }, 'a')
   assert.match(next, /Delegated/, 'a failed opening save must sweep dequeued posts so later delegations are not falsely deduped')
 })
+
+test('#2551: a post-enqueue flush failure (delivered: true) during busy handback keeps the invite active until the handed-back turn ends', async (t) => {
+  const host = await start(t)
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'user/message', {
+    source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'old-flush-1' },
+    content: [{ type: 'text', text: 'earlier unrelated task' }],
+  })
+
+  const round = host.round('c1', host.say('@Writer 核对发布清单'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const inviteCall = host.agentOf('gb').calls[0]
+  const inviteExchangeId = inviteCall.source.exchangeId
+  await settle(() => round() !== undefined)
+
+  // Inject a post-enqueue flush error (`delivered: true`) on the deferred handback.
+  const originalDeliver = rt.deliver
+  let failOnce = true
+  rt.deliver = async (opts) => {
+    const res = await originalDeliver(opts)
+    if (failOnce && opts?.deferred === true && opts?.exchangeId === inviteExchangeId) {
+      failOnce = false
+      const err = new Error('injected post-enqueue flush failure')
+      err.delivered = true
+      throw err
+    }
+    return res
+  }
+  t.after(() => { rt.deliver = originalDeliver })
+
+  host.emit('gb', 'user/message', { source: inviteCall.source, content: inviteCall.content })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settle(() => host.agentOf('gb').calls.length === 2)
+  await settle(() => true, 100)
+
+  // Because `err.delivered === true`, the handed-back turn is still running this invite:
+  // duplicate private delegation MUST still be rejected until Turn 2 actually ends.
+  const handbackCall = host.agentOf('gb').calls[1]
+  host.emit('gb', 'turn/start', { turn: 2 })
+  host.emit('gb', 'user/message', { source: handbackCall.source, content: handbackCall.content })
+  await assert.rejects(
+    host.tool('delegate_work', { to: 'Writer', goal: '核对发布清单' }, 'a'),
+    (error) => {
+      assert.equal(error.code, 'coordination/duplicate_goal', `post-enqueue flush error must not retire a live handed-back invite: ${error.message}`)
+      return true
+    },
+  )
+
+  host.emit('gb', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  const afterTurn2 = await host.tool('delegate_work', { to: 'Writer', goal: '核对发布清单' }, 'a')
+  assert.match(afterTurn2, /Delegated/, 'once Turn 2 finishes, the invite retires cleanly')
+})
