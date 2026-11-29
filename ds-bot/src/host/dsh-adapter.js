@@ -415,6 +415,19 @@ export function install(rt) {
     Number.isInteger(turn) && turnDeliveryEvidence.get(sessionId)?.get(turn)?.has(deliveryKey) === true
   )
 
+  // True while any still-open turn on this session provably committed `deliveryKey` as a
+  // user/message. Evidence rows are cleared the moment their turn's terminal lifecycle event
+  // is processed, so a hit means the turn carrying this input has not ended yet.
+  const hasOpenTurnDeliveryEvidence = (sessionId, deliveryKey) => {
+    if (typeof deliveryKey !== 'string' || deliveryKey === '') return false
+    const byTurn = turnDeliveryEvidence.get(sessionId)
+    if (byTurn === undefined) return false
+    for (const evidence of byTurn.values()) {
+      if (evidence.has(deliveryKey)) return true
+    }
+    return false
+  }
+
   const clearTurnDeliveryEvidence = (sessionId, turn) => {
     if (!Number.isInteger(turn)) return
     const byTurn = turnDeliveryEvidence.get(sessionId)
@@ -422,10 +435,11 @@ export function install(rt) {
     if (byTurn?.size === 0) turnDeliveryEvidence.delete(sessionId)
   }
 
-  const exactTurnDeliveryEvidence = (sessionId, event, deliveryKey) => (
+  const exactTurnDeliveryEvidence = (sessionId, event, deliveryKey, turnEvidence) => (
     sourceClaimsDeliveryKey(event?.info, deliveryKey)
     || sourceClaimsDeliveryKey(event?.source, deliveryKey)
     || turnClaimsDeliveryKey(sessionId, event?.turn, deliveryKey)
+    || turnEvidence?.has(deliveryKey) === true
     || event?.verifiedDeliveryKey === deliveryKey
   )
 
@@ -1475,10 +1489,24 @@ export function install(rt) {
       }
       pendingFallbackNoteAcks.delete(sessionId)
 
+      // Snapshot this turn's committed delivery evidence, then clear it: the turn is over, so
+      // its evidence must never grant ownership or cancellation authority for LATER turns.
+      // The snapshot still answers ownership questions ABOUT this turn below.
+      const turnEvidence = turnDeliveryEvidence.get(sessionId)?.get(event.turn)
+      clearTurnDeliveryEvidence(sessionId, event.turn)
+
       let active = activeClaims.get(sessionId)
       if (active) {
-        const exact = exactTurnDeliveryEvidence(sessionId, event, active.deliveryKey)
-        if (!exact) {
+        const exact = exactTurnDeliveryEvidence(sessionId, event, active.deliveryKey, turnEvidence)
+        // `info` is the message that OPENED this turn (never a steered/joined one): when it
+        // names this exact coordDb work, the turn is dedicated to the work regardless of
+        // key bookkeeping, because within one session a turn for this work cannot overlap
+        // with a newer delivery of the same work. `coordWorkId` is compared RAW: `rt.workOf`
+        // deliberately strips `fg:` ids, but foreground works are exactly the coordDb works
+        // a dispatch targets here.
+        const openedForWork = event.info !== undefined && event.info.coordWorkId !== undefined
+          && (event.info.coordWorkId === active.workId || rt.workOf?.(event.info) === active.workId)
+        if (!exact && !openedForWork) {
           if (event.hadUserMessage !== true) {
             // This turn never committed any user/message and carries zero exact delivery evidence,
             // so it provably never carried the active work's input. A pre-commit terminal event means
@@ -1528,15 +1556,23 @@ export function install(rt) {
           // Never infer ownership merely from an active claim on the same session.
           return
         }
-        if (event.info !== undefined) {
-          if (event.info.coordWorkId === undefined) {
-            // A direct non-coordDb relay turn finished while `active` was queued or deferred here.
-            return
-          }
-          if (event.info.coordWorkId !== active.workId) {
+        if (event.info !== undefined && event.info.coordWorkId !== undefined) {
+          if (event.info.coordWorkId !== active.workId && rt.workOf?.(event.info) !== active.workId) {
             // An unrelated coordDb work's turn ended on this session: do not settle `active`.
             active = undefined
           }
+        } else if (!exact && event.verifiedDeliveryKey === undefined) {
+          // The turn was opened by a user message or a direct non-coordDb relay (`info`
+          // undefined / without coordWorkId) and this delivery was not provably its input:
+          // it never carries this work's answer.
+          return
+        } else if (event.isUserTurn === true && event.verifiedDeliveryKey === undefined) {
+          // A user-opened turn. The work's delivery may have been steered in mid-turn and
+          // even committed (`exact`), but this turn's answer belongs to the user's message:
+          // the joined request is re-asked in a turn of its own (`turns.js` deferred
+          // handback), and only that dedicated turn may settle the work. The live claim
+          // deliberately survives so the session stays claimed until then.
+          return
         }
       }
       if (!active) {
@@ -1550,9 +1586,12 @@ export function install(rt) {
         if (dbWork && dbWork.kind !== 'foreground' && dbWork.kind !== 'room_work'
           && (verified || !(dbWork.kind === 'task' && dbWork.originKind !== 'bot'))
           && !['done', 'failed', 'stopped'].includes(dbWork.status)
-          && exactTurnDeliveryEvidence(sessionId, event, dbWork.activeDeliveryKey)) {
-          // Turn carrying the exact active delivery key completed after a restart/reload before
-          // `activeClaims` was hydrated.
+          && (exactTurnDeliveryEvidence(sessionId, event, dbWork.activeDeliveryKey, turnEvidence)
+            || (event.info?.coordWorkId !== undefined && (event.info.coordWorkId === dbWork.workId || infoWorkId === dbWork.workId)))) {
+          // Turn carrying the work's input completed after a restart/reload before
+          // `activeClaims` was hydrated. `info` naming this exact work is proof on its own:
+          // it is the message that opened the turn, and the work may have been requeued in
+          // the meantime (clearing its durable key) by a sweep that falsely found no delivery.
           active = {
             workId: dbWork.workId,
             claimToken: dbWork.claimToken,
@@ -1597,7 +1636,12 @@ export function install(rt) {
 
       const work = coordDb.getWork(active.workId)
       if (!work) return
-      if (!activeClaimOwnsWork(coordDb, active, work)) return
+      // Restart/reload recovery actives (`forceSettle`) carry the work's own durable snapshot,
+      // not a live claim: the durable row may already have been requeued (claim token and
+      // delivery key cleared) by a sweep that found no delivery evidence. The turn still
+      // provably carried this work's input, so the settlement must not be dropped —
+      // only the terminal check matters. Live-claim actives keep the strict gate.
+      if (!active.forceSettle && !activeClaimOwnsWork(coordDb, active, work)) return
       const isYielded = event.type === 'turn/yielded' || fallbackYield !== undefined || event.reasonKind === 'yielded'
 
       if (event.type === 'turn/aborted' && event.cancelCause === 'disposed') {
@@ -1774,7 +1818,7 @@ export function install(rt) {
           const origLength = fullText.length > TEXT_KEPT ? fullText.length : undefined
           const finalizeDone = (long) => {
             if (isStopped(rt.coordDb)) return
-            if (!activeClaimOwnsWork(rt.coordDb, active)) return
+            if (!active.forceSettle && !activeClaimOwnsWork(rt.coordDb, active)) return
             const resultRef = needsResultFile ? rt.keepResultFile?.(active.workId, fullText) : undefined
             if (origLength !== undefined) {
               try { rt.coordDb.updateApiMeta?.(active.workId, { resultLength: origLength }) } catch {}
@@ -1978,12 +2022,13 @@ export function install(rt) {
                 memoryClaim,
                 activeTurn: existing.activeTurn,
                 // Cancellation authority requires proof the input was actually committed
-                // (`turn/user-message` evidence). An integer `active_turn` alone only proves a turn
-                // STARTED — it may have terminated before committing the input or may be a stray
-                // `turn/start` recorded from an unrelated user turn, in which case there is nothing
-                // of this work's to cancel and a later unrelated turn must never be hit.
-                committedInput: Number.isInteger(existing.activeTurn)
-                  && turnClaimsDeliveryKey(sessionId, existing.activeTurn, memoryClaim.deliveryKey),
+                // (`turn/user-message` evidence). Evidence rows live exactly as long as their
+                // turn is open, so a hit means a turn currently carrying this work's input is
+                // still running. Neither an integer `active_turn` alone (a turn merely STARTED)
+                // nor the work row's surviving fields can prove that — and once the work is
+                // settled first (the `cancelWork` path does), those fields are NULLed, so only
+                // the live evidence can still name the running turn's input.
+                committedInput: hasOpenTurnDeliveryEvidence(sessionId, memoryClaim.deliveryKey),
               }
             : undefined
           settledResult = coordDb.stopWork(workId, { reason, by, cascadeChildren })
@@ -2009,12 +2054,11 @@ export function install(rt) {
             && ownsExecutionOnSession
             && claimSnapshot?.memoryClaim !== undefined
             && claimSnapshot.committedInput === true
-            && activeClaims.get(sessionId) === claimSnapshot.memoryClaim) {
-            let latestActiveTurn = claimSnapshot.activeTurn
-            try { latestActiveTurn = coordDb?.getWork?.(workId)?.activeTurn ?? latestActiveTurn } catch {}
-            stillOwnsExecutionOnSession = Number.isInteger(claimSnapshot.activeTurn)
-              && latestActiveTurn === claimSnapshot.activeTurn
-              && turnClaimsDeliveryKey(sessionId, claimSnapshot.activeTurn, claimSnapshot.memoryClaim.deliveryKey)
+            && activeClaims.get(sessionId) === claimSnapshot.memoryClaim
+            && hasOpenTurnDeliveryEvidence(sessionId, claimSnapshot.memoryClaim.deliveryKey)) {
+            // The claim survived (no terminal event consumed it) and the turn carrying this
+            // work's input is still open: it is the exact same execution, still ours to cancel.
+            stillOwnsExecutionOnSession = true
           }
           if (stillOwnsExecutionOnSession && agent.status === 'running') {
             try { agent.cancel?.({ kind: 'hook', reason: 'ds-bot/stopped' }) } catch {}
