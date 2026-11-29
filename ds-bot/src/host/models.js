@@ -318,9 +318,20 @@ export function install(rt) {
     try { return (await describe(credentials))?.configured !== false } catch { return true }
   }
 
+  function workspaceModels(ref, scope) {
+    if (scope === undefined || rt.localAgentWorkspaceModels === undefined) return undefined
+    const route = splitRef(ref)
+    if (route === undefined) return undefined
+    scope.models ??= new Map()
+    if (!scope.models.has(ref)) scope.models.set(ref, rt.localAgentWorkspaceModels(route.provider, route.model, scope.cwd))
+    return scope.models.get(ref)
+  }
+
   // The thinking levels a model serves: `{efforts: [{id, name, description?}],
   // defaultEffort?}`, or undefined when it has none or the provider cannot say.
-  async function reasoningOf(ref) {
+  async function reasoningOf(ref, scope) {
+    const scoped = workspaceModels(ref, scope)
+    if (scoped !== undefined) return (await scoped).find(entry => entry.id === splitRef(ref).model)?.reasoning
     const now = Date.now()
     const cached = reasoningCache.get(ref)
     if (cached !== undefined && now - cached.at < CATALOG_TTL_MS) return cached.value
@@ -442,13 +453,14 @@ export function install(rt) {
 
   // A local agent's model, by its full ref only, so a short name never moves a Bot onto
   // a CLI. Its CLI is asked only when DS Bot does not know the model yet.
-  async function resolveLocalModel(ref) {
+  async function resolveLocalModel(ref, scope) {
     const { provider, model } = splitRef(ref)
     if (rt.isLocalAgentAvailable?.(provider) === false) throw new Error(`Model ${ref} is not available: its local agent route is not registered`)
     const service = llm()
     if (service === undefined) throw new Error('DS Bot is shutting down')
-    const known = await service.listModels(provider).catch(() => [])
-    const probed = !known.some(entry => entry.id === model)
+    const scoped = workspaceModels(ref, scope)
+    const known = scoped === undefined ? await service.listModels(provider).catch(() => []) : await scoped
+    const probed = scoped === undefined && !known.some(entry => entry.id === model)
     const served = probed ? await rt.localAgentModels(provider) : known
     if (served.some(entry => entry.id === model)) {
       if (probed) dropCatalog()
@@ -458,9 +470,9 @@ export function install(rt) {
   }
 
   // A full `provider/model` ref, or a model id or name that only one provider serves.
-  async function resolveModel(text) {
+  async function resolveModel(text, scope) {
     const wanted = String(text ?? '').trim()
-    if (isLocal(wanted)) return resolveLocalModel(wanted)
+    if (isLocal(wanted)) return resolveLocalModel(wanted, scope)
     const entries = (await catalog({ fresh: true })).filter(entry => !isLocal(entry.ref))
     const exact = entries.find(entry => entry.ref === wanted)
     if (exact) return exact.ref
@@ -488,17 +500,17 @@ export function install(rt) {
   // The thinking level a Bot asked for, when the model it runs on serves it; else the
   // model's own default applies. A level the model does not have is ignored, never
   // sent: an explicit effort a provider does not know is a hard refusal there.
-  async function desiredEffort(bot, ref) {
+  async function desiredEffort(bot, ref, scope = { cwd: bot.workDir ?? rt.teamFolder?.() }) {
     if (bot.effort === undefined || ref === undefined) return undefined
-    const reasoning = await reasoningOf(ref)
+    const reasoning = await reasoningOf(ref, scope)
     return reasoning?.efforts?.some(effort => effort.id === bot.effort) ? bot.effort : undefined
   }
 
   // A thinking level id, or a name only one level of the model has, like resolveModel.
-  async function resolveEffort(ref, text) {
+  async function resolveEffort(ref, text, scope) {
     const wanted = String(text ?? '').trim()
     if (wanted === '') return undefined
-    const reasoning = await reasoningOf(ref)
+    const reasoning = await reasoningOf(ref, scope)
     const efforts = reasoning?.efforts ?? []
     if (efforts.length === 0) throw new Error(`Model ${ref} has no thinking levels`)
     const key = normalize(wanted)
@@ -656,14 +668,14 @@ export function install(rt) {
   // model picker can move the Session without telling this plugin. `forceSessions` does
   // the same for the named Sessions only, which is how a retry touches nothing else
   // (#2002 review).
-  async function applyModel(bot, { force = false, forceSessions, syncGroups = true } = {}) {
+  async function applyModel(bot, { force = false, forceSessions, syncGroups = true, modelScope } = {}) {
     if (llm() === undefined || readOnly()) return undefined
     const ref = await desiredModel(bot)
     if (ref === undefined) {
       if (syncGroups) await syncBotRooms(bot.id)
       return ref
     }
-    const effort = await desiredEffort(bot, ref)
+    const effort = await desiredEffort(bot, ref, modelScope)
     if (llm() === undefined || readOnly()) return
     const ownChanged = force || bot.appliedModel !== ref || (bot.appliedEffort ?? undefined) !== effort
     const route = { ...splitRef(ref), ...(effort === undefined ? {} : { reasoningEffort: effort }) }

@@ -269,7 +269,17 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
   }
 
-  async askModels(route, epoch = this.modelEpochOf(route), workspace, target) {
+  modelsInWorkspace(route, model, cwd) {
+    if (!this.specOf(route)?.modelScopedThoughtLevels) return undefined
+    if (model === 'default') return Promise.resolve([{ id: 'default' }])
+    if (cwd === this.modelCatalogCwds.get(route) && this.engines.get(route)?.hasProbedThoughtOptions(cwd, [model])) {
+      const cached = this.modelCache.get(route)
+      if (cached?.some(entry => entry.id === model)) return Promise.resolve(cached)
+    }
+    return this.askModels(route, this.modelEpochOf(route), cwd, model, { readOnly: true })
+  }
+
+  async askModels(route, epoch = this.modelEpochOf(route), workspace, target, { readOnly = false } = {}) {
     const engine = this.engine(route)
     const token = { route, engine, epoch }
     const cwd = workspace ?? this.deps.probeCwd()
@@ -277,9 +287,12 @@ export class LocalAgentAdapter extends LlmAdapter {
     try {
       const publishModels = models => this.recordDiscoveredModels(route, models, { epoch })
       const scoped = this.specOf(route)?.modelScopedThoughtLevels
-      const models = await engine.listModels({ cwd, mcp: undefined, workspace, target, publishModels: scoped ? publishModels : undefined })
-      if (!scoped) publishModels(models)
-    } catch { /* the menu still has the CLI's default */ } finally {
+      const models = await engine.listModels({ cwd, mcp: undefined, workspace, target, publishModels: scoped && !readOnly ? publishModels : undefined, readOnly })
+      if (!scoped && !readOnly) publishModels(models)
+      return models
+    } catch {
+      return []
+    } finally {
       this.activeProbes.delete(token)
       if (!this.engineInUse(engine, token)) await engine.close?.({ forceKillAfterMs: PROBE_FORCE_KILL_AFTER_MS }).catch(() => {})
       if (workspace === undefined) await cleanupProbeDir(cwd)

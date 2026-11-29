@@ -2352,6 +2352,48 @@ test('OpenCode does not reuse unselected model thinking levels in another worksp
   assert.deepEqual(secondModel.reasoning?.efforts.map(effort => effort.id), ['low', 'medium', 'high', 'max'])
 })
 
+test('updateBot validates OpenCode thinking levels in the Bot’s own workspace', async (t) => {
+  const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const provider = 'local-opencode'
+  const model = `${provider}/fake-large`
+  const a = { id: 'a', name: 'First', workDir: first, model }
+  const b = { id: 'b', name: 'Second', workDir: second, model }
+  const bots = { a, b }
+  const adapter = makeAdapter({ cwdFor: async id => bots[id].workDir, acpArgs: ['--opencode-thoughts', `--opencode-workspace=${second}`] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(first, { recursive: true, force: true })
+    rmSync(second, { recursive: true, force: true })
+  })
+  await collect(adapter.stream(options('a', [user('m1', 'Hello')], { provider })))
+  await collect(adapter.stream(options('b', [user('m2', 'Hello')], { provider })))
+  const last = await adapter.resolveModel(provider, 'fake-large')
+  assert.ok(last.reasoning?.efforts.some(effort => effort.id === 'medium'))
+  const rt = {
+    ctx: { llm: {
+      listModels: route => adapter.listModels(route),
+      resolveModelInfo: (route, id) => adapter.resolveModel(route, id),
+    } },
+    state: { bots },
+    botOf: id => bots[id],
+    isLocalAgentRef: ref => ref?.startsWith(`${provider}/`) === true,
+    localAgentWorkspaceModels: (route, id, cwd) => adapter.modelsInWorkspace(route, id, cwd),
+    onLocalAgent: () => true,
+    checkPrivacyChange: async () => {},
+    chatOf: id => id,
+    save: async () => {},
+  }
+  modelsInstall(rt)
+  rosterInstall(rt)
+  rt.applyModel = async () => {}
+  await assert.rejects(rt.updateBot(a.id, { effort: 'medium' }), /Thinking level medium is not available/)
+  assert.equal(a.effort, undefined)
+  await rt.updateBot(b.id, { model, effort: 'medium' })
+  assert.equal(b.effort, 'medium')
+  assert.equal(await rt.desiredEffort(b, model), 'medium')
+})
+
 test('OpenCode retries a model probe discarded after a workspace race', async (t) => {
   const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
   const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
