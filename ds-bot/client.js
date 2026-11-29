@@ -73218,6 +73218,24 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
 // src/shared/release-notes-generated.js
 var RELEASE_NOTES = [
   {
+    "version": "0.4.3",
+    "date": "2026-11-29",
+    "notes": {
+      "en": {
+        "items": [
+          "Redesigned Settings → Models with per-provider editing: click any provider to manage its API key, endpoint, full model fields (display name, id, context-window presets and custom values, max output, image input, reasoning levels), model order, and retry policy, with a single sticky Save bar and live Bot reassignment confirmation.",
+          "Settings parity & reorganized layout: promoted Account to the top of Settings with exact balance formatting and sign-in link copy; unified Tools → Web search with credential management; folded technical engine parameters and the live Plugin list into a default-collapsed Plugins → Advanced → Engine diagnostics section; refined Classic Subagents model selection and conflict handling; enforced read-only window controls across Settings.",
+          "Upgraded Workspace Right Panel: added workspace file search, multi-tab previews, virtualized large code viewing, closable plugin tabs, interactive terminal shell picker / inline tab rename / server scrollback clear / Appearance font-size sync, Open in App for local editors and terminals, native file drag-out, image copy/save, Excel formula/unsupported-element hints, and categorized Office conversion errors.",
+          "Desktop system proxy settings: configure HTTP, SOCKS, or PAC proxy rules and bypass lists directly in Settings → General → Network.",
+          "Risk-driven automatic approval V2: expanded shell/project risk analysis, sensitive header/credential redaction, and safe automatic approval handling.",
+          "Android in-app file preview: preview Markdown, HTML, and Word (.docx) files directly inside the mobile app with hardened archive parsing and clear error reporting.",
+          "Grok CLI & local CLI context stats: added Grok CLI thinking effort, scheduler bridging, and tool activity reporting; persisted local CLI context windows with run-stats overlay.",
+          "Conversation & composer parity: added eager attachment upload with per-item progress/retry and lightbox zoom, configurable Enter while running (Queue default / Steer, Cmd/Ctrl+Enter opposite), Bot / skill and @file menus, syntax-highlighted Read/Diff cards with Myers hunk folding and ANSI output rendering, click-to-preview file links, CJK punctuation-flanking bold parity, LaTeX copy restore for math, Markdown thinking blocks, single-owner Bot DM foreground approvals, and rollover-safe reaction continuity."
+        ]
+      }
+    }
+  },
+  {
     "version": "0.4.2",
     "date": "2026-11-28",
     "notes": {
