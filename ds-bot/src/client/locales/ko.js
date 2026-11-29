@@ -2985,6 +2985,10 @@ export const KO = {
   "Overridden by {fields}": "{fields}에 의해 재정의됨",
   "Managed by environment": "환경 변수로 관리됨",
   "Managed in Models": "모델 설정에서 관리됨",
+  "Engine diagnostics": "엔진 진단",
+  "Credential name": "자격 증명 이름",
+  "Custom endpoint": "사용자 지정 엔드포인트",
+  "Enter letters, numbers, and underscores only": "영문자, 숫자, 밑줄만 입력하세요",
 }
 
 export const HOST_ERRORS_KO = [

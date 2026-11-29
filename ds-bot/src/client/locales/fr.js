@@ -2951,6 +2951,10 @@ export const FR = {
   "Overridden by {fields}": "Remplacé par {fields}",
   "Managed by environment": "Géré par l'environnement",
   "Managed in Models": "Géré dans Modèles",
+  "Engine diagnostics": "Diagnostics du moteur",
+  "Credential name": "Nom de l’identifiant",
+  "Custom endpoint": "Point de terminaison personnalisé",
+  "Enter letters, numbers, and underscores only": "Utilisez uniquement des lettres, des chiffres et des underscores",
 }
 
 export const HOST_ERRORS_FR = [

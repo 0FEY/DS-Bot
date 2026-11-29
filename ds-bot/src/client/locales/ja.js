@@ -2951,6 +2951,10 @@ export const JA = {
   "Overridden by {fields}": "{fields} により上書き済み",
   "Managed by environment": "環境変数で管理",
   "Managed in Models": "モデル設定で管理",
+  "Engine diagnostics": "エンジン診断",
+  "Credential name": "認証情報名",
+  "Custom endpoint": "カスタムエンドポイント",
+  "Enter letters, numbers, and underscores only": "英数字とアンダースコアのみ入力してください",
 }
 
 export const HOST_ERRORS_JA = [

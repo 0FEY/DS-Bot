@@ -2985,6 +2985,10 @@ export const DE = {
   "Overridden by {fields}": "Überschrieben durch {fields}",
   "Managed by environment": "Durch Umgebung verwaltet",
   "Managed in Models": "In Modellen verwaltet",
+  "Engine diagnostics": "Engine-Diagnose",
+  "Credential name": "Name der Zugangsdaten",
+  "Custom endpoint": "Benutzerdefinierter Endpunkt",
+  "Enter letters, numbers, and underscores only": "Nur Buchstaben, Ziffern und Unterstriche eingeben",
 }
 
 export const HOST_ERRORS_DE = [
