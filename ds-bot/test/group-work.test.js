@@ -5697,3 +5697,261 @@ test('#2551: an all-deduplicated cold-round nested delegation never strands the 
     || rt.coordDb.listWaits({ workId: writerWork.workId, status: 'open' }).length > 0,
   `the parent work settles cleanly (status: ${after?.status})`)
 })
+
+test('#2551: a partially deduped cold-round Bot invite registers the surviving Bot as an active invite', async (t) => {
+  const host = await start(t)
+  // Writer already executes the exact task privately: it dedups out of the cold-round post.
+  await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'a')
+  const privateWork = rt.coordDb.listWorks({ botId: 'b', activeOnly: true, limit: 100 })
+    .find(work => work.kind !== 'foreground' && !work.roomId)
+  assert.ok(privateWork !== undefined)
+
+  // Chief posts one cold-round invite targeting BOTH Writer and Tester: admission dedups
+  // Writer, Tester survives — and Tester's surviving invite MUST register as an active
+  // execution when the round arms it, or a private repeat delegates the same task twice.
+  const posted = await host.tool('post_to_group', { group: 'Ops', message: '@Writer @Tester 把文档整理好', report_back: false }, 'ga')
+  assert.match(posted, /Posted in "Ops"/)
+  await settle(() => host.agentOf('r1').calls.length === 1)
+  const first = host.round('c-partial', host.takePost())
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  assert.equal(host.agentOf('gb').calls.length, 0, 'Writer is deduped: never woken by the group post')
+  host.begin('gc')
+
+  // The surviving Tester executes the invite with no work row of its own: a private repeat
+  // of the same task must see it instead of launching a parallel execution.
+  assert.equal(rt.coordDb.listWorks({ botId: 'c', roomId: 'r1', activeOnly: true, limit: 100 })
+    .filter(work => work.meta?.kind === 'room_call').length, 0, 'an invite opens no work row of its own')
+  await assert.rejects(
+    host.tool('delegate_work', { to: 'Tester', goal: '把文档整理好' }, 'a'),
+    (error) => {
+      assert.equal(error.code, 'coordination/duplicate_goal', `the surviving Bot's invite must be visible: ${error.message}`)
+      assert.match(error.message, /already executing this exact task/)
+      return true
+    },
+  )
+  const privateWorks = rt.coordDb.listWorks({ botId: 'c', activeOnly: true, limit: 100 })
+    .filter(work => work.kind !== 'foreground' && !work.roomId)
+  assert.equal(privateWorks.length, 0, 'no parallel private execution is spawned for Tester')
+
+  host.finish('gc', '整理好了。')
+  await settle(() => first() !== undefined)
+})
+
+test('#2551: a work-grace timeout while the invited Bot still runs keeps the invite active until the turn ends', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = await start(t)
+  // The user invites Writer; Writer starts real work whose grace expires mid-turn: the
+  // round moves on and closes while the turn is STILL executing the invited input.
+  const first = host.round('c-grace-invite', host.say('@Writer 把文档整理好'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'tool/call', { callId: 'k-grace', name: 'pwsh', arguments: '{}' })
+  t.mock.timers.tick(ROOM_WORK_GRACE_MS)
+  await settle(() => first() !== undefined)
+
+  // The invited execution is still underway: consuming the invite on the grace timeout
+  // would reopen the duplicate window for the rest of the turn — a private repeat right
+  // here must be refused as a duplicate, never spawn a parallel execution.
+  await assert.rejects(
+    host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'a'),
+    (error) => {
+      assert.equal(error.code, 'coordination/duplicate_goal', `the invite must stay active while the turn runs: ${error.message}`)
+      assert.match(error.message, /already executing this exact task/)
+      return true
+    },
+  )
+  const privateWorks = rt.coordDb.listWorks({ botId: 'b', activeOnly: true, limit: 100 })
+    .filter(work => work.kind !== 'foreground' && !work.roomId)
+  assert.equal(privateWorks.length, 0, 'no parallel private execution is spawned')
+
+  // When the turn actually finishes the invite retires: re-assignment is a fresh task.
+  host.emit('gb', 'tool/result', { callId: 'k-grace' })
+  host.finish('gb', '整理好了，在 docs/ 下。')
+  await settle(() => true, 500)
+  const admitted = await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'a')
+  assert.match(admitted, /Delegated/, 'after the invited turn finished, re-assignment is a fresh task')
+})
+
+test('#2551: a duplicate delegation arriving inside the dequeued save window returns the accurate duplicate receipt', async (t) => {
+  let host
+  host = await start(t, undefined, { agents: { get: id => host?.agentOf(id) } })
+  // A genuinely cold admission: warm the binding, then let the round finish completely.
+  const warmup = host.round('c0', host.say('@Chief 安排一下文档'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => warmup() !== undefined)
+  await settle(() => true, 300)
+
+  // The first cold-round delegation is admitted and queued.
+  const first = await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好', request_id: 'save-window-1' }, 'ga')
+  assert.match(first, /Called Writer in "Ops"/, `the first delegation is admitted: ${first}`)
+  assert.match(first, /Its result returns in the group/)
+  await settle(() => host.agentOf('r1').calls.length === 1)
+  const relayPost = host.takePost()
+  host.emit('r1', 'user/message', relayPost)
+  // A real Session consumes its inbox copy when it takes the message up: clear the fake's
+  // lanes so the scan cannot see the post through them — the in-flight dequeue lane is the
+  // ONLY remaining visibility once the relay starts.
+  host.agentOf('r1').inbox.nextTurn.length = 0
+  host.agentOf('r1').inbox.nextStep.length = 0
+
+  // Freeze the pipeline inside the exact save window: once the round starts, EVERY team
+  // save is held back, so the dequeued post can never reach durable admission before the
+  // duplicate delegation below has scanned — the post provably sits in NO scanned queue
+  // and NO child work exists while the scan runs. The scan inside the duplicate call
+  // itself is exempted (`inDelegate`), or the freeze would deadlock it.
+  const originalSave = rt.save
+  let gateArmed = false
+  let gateHit = false
+  let inDelegate = false
+  const heldSaves = []
+  rt.save = (...args) => {
+    if (!gateArmed || inDelegate) return originalSave(...args)
+    gateHit = true
+    return new Promise((resolve) => {
+      heldSaves.push(() => Promise.resolve(originalSave(...args)).then(resolve, resolve))
+    })
+  }
+  try {
+    gateArmed = true
+    const stop = new AbortController()
+    const relayRun = host.tool('group_relay', {}, 'r1', { callId: 'c-save-window', signal: stop.signal })
+    relayRun.catch(() => {})
+    await settle(() => gateHit === true)
+    assert.equal(rt.coordDb.listWorks({ botId: 'b', roomId: 'r1', activeOnly: true, limit: 100 })
+      .filter(work => work.meta?.kind === 'room_call').length, 0, 'no child work exists inside the save window')
+    assert.equal((rt.roomInbox.get('r1') ?? []).length, 0, 'the post is already out of the room inbox')
+
+    // Inside the exact save window the post is in NO scanned queue and NOT yet a child
+    // work: a concurrent identical delegation must still see it through the in-flight lane
+    // and return — and persist — the accurate duplicate receipt instead of the false
+    // "result returns in the group" promise.
+    inDelegate = true
+    let second
+    try {
+      second = await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好', request_id: 'save-window-2' }, 'ga')
+    } finally {
+      inDelegate = false
+    }
+    assert.match(second, /already executing this exact task/, `the second call admits nothing new: ${second}`)
+    assert.match(second, /no result returns/, 'the receipt never promises a result that cannot come')
+    assert.doesNotMatch(second, /Its result returns in the group/)
+
+    // The request_id replay matches the persisted receipt verbatim.
+    const replay = await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好', request_id: 'save-window-2' }, 'ga')
+    assert.equal(replay, second, 'the request_id replay returns the persisted accurate receipt verbatim')
+    assert.doesNotMatch(replay, /Its result returns in the group/)
+  } finally {
+    rt.save = originalSave
+    for (const flush of heldSaves.splice(0)) flush()
+  }
+
+  // The first delegation still executes exactly once.
+  await settle(() => host.agentOf('gb').calls.length === 1, 8000)
+  const roomChildren = rt.coordDb.listWorks({ botId: 'b', roomId: 'r1', activeOnly: true, limit: 100 })
+    .filter(work => work.meta?.kind === 'room_call')
+  assert.equal(roomChildren.length, 1, 'exactly one execution opened for the two duplicate delegations')
+  host.begin('gb')
+  host.finish('gb', '整理好了。')
+  await settle(() => host.agentOf('ga').calls.length === 2, 8000)
+  host.begin('ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => true, 500)
+})
+
+test('#2551: a target leaving the group while its delegation relay is queued never strands the parent in waiting', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = await start(t)
+  // Chief delegates to Writer in the group; Writer's turn runs past the work grace so the
+  // round CLOSES — what follows is a genuinely cold nested delegation.
+  const first = host.round('c1', host.say('@Chief ask Writer to coordinate the check'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: '协调数据核对' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'tool/call', { callId: 'w-slow-leave', name: 'pwsh', arguments: '{}' })
+  t.mock.timers.tick(ROOM_WORK_GRACE_MS)
+  await settle(() => first() !== undefined)
+
+  // Cold nested delegation to Tester: the relay queues in the group session.
+  await host.tool('delegate_work', { to: 'Tester', goal: '核对数据' }, 'gb')
+  await settle(() => host.agentOf('r1').calls.length === 1)
+  const childRelay = host.takePost()
+  host.emit('gb', 'tool/result', { callId: 'w-slow-leave' })
+  host.finish('gb', '核对安排出去了。')
+  await settle(() => true, 500)
+
+  const writerWork = activeCallWorks('r1').find(work => work.botId === 'b')
+  assert.ok(writerWork !== undefined, "Writer's call work is parked on the queued relay")
+
+  // Tester leaves the group BEFORE the relay's round consumes it: the relay resolves to
+  // NOTHING because its target became undeliverable — the parent must still settle.
+  const room = rt.roomOf('r1')
+  room.members = room.members.filter(id => id !== 'c')
+
+  const round2 = host.round('c2', childRelay)
+  await settle(() => round2() !== undefined)
+  await settle(() => true, 500)
+
+  assert.equal(host.agentOf('gc').calls.length, 0, 'the departed Tester is never woken')
+  assert.equal(rt.coordDb.listWorks({ botId: 'c', roomId: 'r1', activeOnly: true, limit: 100 })
+    .filter(work => work.meta?.kind === 'room_call').length, 0, 'no child work opened for the departed target')
+
+  const after = rt.coordDb.getWork(writerWork.workId)
+  assert.notEqual(after?.status, 'waiting', 'the parent must not stay parked on a relay that silently vanished')
+  assert.ok(after === undefined || ['done', 'failed', 'stopped'].includes(after.status)
+    || rt.coordDb.listWaits({ workId: writerWork.workId, status: 'open' }).length > 0,
+  `the parent work settles cleanly (status: ${after?.status})`)
+})
+
+test('#2551: an all-deduplicated relay clearing during the parent late-reply save never strands the parent in running', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = await start(t)
+  // Tester already executes the exact task privately, so any group delegation of it dedups.
+  await host.tool('delegate_work', { to: 'Tester', goal: '核对数据' }, 'a')
+  const privateChild = rt.coordDb.listWorks({ botId: 'c', activeOnly: true, limit: 100 })
+    .find(work => work.kind !== 'foreground' && !work.roomId)
+  assert.ok(privateChild !== undefined)
+
+  // Chief delegates to Writer; Writer's turn outlives the grace and the round closes.
+  const first = host.round('c1', host.say('@Chief ask Writer to coordinate the check'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: '协调数据核对' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'tool/call', { callId: 'w-slow-race', name: 'pwsh', arguments: '{}' })
+  t.mock.timers.tick(ROOM_WORK_GRACE_MS)
+  await settle(() => first() !== undefined)
+
+  // Cold nested delegation: the relay queues in the group session.
+  await host.tool('delegate_work', { to: 'Tester', goal: '核对数据' }, 'gb')
+  await settle(() => host.agentOf('r1').calls.length === 1)
+  const childRelay = host.takePost()
+
+  // Start consuming the relay CONCURRENTLY with the parent's late reply. The marker is
+  // still present when the late reply enters (the round's first awaits have not finished),
+  // so the reply posts its progress line and awaits its save — while the round resolves
+  // the relay to NOTHING and clears the pending relay in the same window. Before the fix
+  // the parent was neither parked nor settled at that point and stranded in `running`.
+  const round2 = host.round('c2', childRelay)
+  host.emit('gb', 'tool/result', { callId: 'w-slow-race' })
+  host.finish('gb', '进度: 核对已经有人在做了。')
+
+  await settle(() => round2() !== undefined)
+  await settle(() => true, 800)
+
+  const writerWork = rt.coordDb.listWorks({ botId: 'b', roomId: 'r1', limit: 100 })
+    .find(work => work.meta?.kind === 'room_call')
+  assert.ok(writerWork !== undefined, "Writer's call work exists")
+  const after = rt.coordDb.getWork(writerWork.workId)
+  assert.notEqual(after?.status, 'running', 'the finished parent must not strand in running')
+  assert.notEqual(after?.status, 'waiting', 'the finished parent must not strand in waiting')
+  assert.ok(after === undefined || ['done', 'failed', 'stopped'].includes(after.status)
+    || rt.coordDb.listWaits({ workId: writerWork.workId, status: 'open' }).length > 0,
+  `the parent work settles cleanly (status: ${after?.status})`)
+})

@@ -1229,14 +1229,94 @@ export function install(rt) {
     // every turn it armed has finished, so both consumed and unconsumed entries of THIS
     // round are dead either way — while entries of any other round (registered for a round
     // that started or posts that arrived during this round's execution) are keyed by their
-    // own round object and are never touched here.
+    // own round object and are never touched here. The single exception: entries handed to
+    // a turn that outlives its round (deferred consumption, see `pendingLateTurnInvites`)
+    // are STILL being executed by that turn — they are never dropped here, and retire only
+    // when the late turn actually ends.
     for (const [botId, list] of activeInvites) {
-      const kept = list.filter(entry => entry.round !== round)
+      const kept = list.filter(entry => entry.round !== round || inviteProtectedFromRoundClose(entry))
       if (kept.length !== list.length) {
         if (kept.length === 0) activeInvites.delete(botId)
         else activeInvites.set(botId, kept)
       }
     }
+  }
+
+  // Invites a member turn snapshotted but must NOT retire yet because the member's turn
+  // outlived the round's view of it (the 15s work grace expired, the turn was busy, or the
+  // relay yielded): the execution of the invited input is still underway, so consuming the
+  // entries here would open the exact duplicate window the tracker exists to close. They
+  // are consumed when the real turn end reaches `lateRoomReply` / `lateRoomFailure`, or
+  // when the round closes without any such turn outstanding.
+  /** @type {Map<string, {sessionId?:string, entries:Set<object>}>} exchangeId -> invites pending true turn end */
+  const pendingLateTurnInvites = new Map()
+  const deferInvitesForLateTurn = (exchangeId, entries, sessionId) => {
+    if (typeof exchangeId !== 'string' || exchangeId === '' || entries === undefined || entries.size === 0) return
+    pendingLateTurnInvites.set(exchangeId, { sessionId, entries })
+    if (pendingLateTurnInvites.size > 500) pendingLateTurnInvites.delete(pendingLateTurnInvites.keys().next().value)
+  }
+  const consumeLateTurnInvites = (exchangeId) => {
+    const pending = pendingLateTurnInvites.get(exchangeId)
+    if (pending === undefined) return
+    pendingLateTurnInvites.delete(exchangeId)
+    consumeInvites(pending.entries)
+  }
+  // Entries handed to a turn that is still executing must survive their round's close —
+  // dropping them there would retire a live execution's visibility while it still runs.
+  const inviteProtectedFromRoundClose = (entry) => {
+    for (const pending of pendingLateTurnInvites.values()) {
+      if (pending.entries.has(entry)) return true
+    }
+    return false
+  }
+
+  // Posts already dequeued from `rt.roomInbox` (and the Session inbox) but not yet admitted
+  // as child works / active invites: the window between `group_relay` taking the queue and
+  // the round's synchronous `say` + `callIn` pipeline registering anything durable. Without
+  // this lane a concurrent private delegation arriving exactly inside that window scans
+  // neither the queue (already emptied) nor SQLite (not yet written) and returns — and
+  // persists — the false "result returns in the group" receipt for a parallel execution.
+  // Entries are keyed by their owning round and cleared per post the moment the round's
+  // opening pipeline has durably decided them (child work, registered invite, or durable
+  // dedup outcome); the whole lane is swept when its round closes so nothing can leak.
+  /** @type {Map<object, Map<string, object[]>>} round -> roomId -> dequeued posts in flight */
+  const inflightDequeuedPosts = new Map()
+  const noteDequeuedPosts = (roundKey, roomId, posts) => {
+    if (roundKey === undefined || roundKey === null || !Array.isArray(posts) || posts.length === 0) return
+    let byRoom = inflightDequeuedPosts.get(roundKey)
+    if (byRoom === undefined) inflightDequeuedPosts.set(roundKey, byRoom = new Map())
+    const list = byRoom.get(roomId) ?? []
+    list.push(...posts)
+    byRoom.set(roomId, list)
+    if (inflightDequeuedPosts.size > 200) inflightDequeuedPosts.delete(inflightDequeuedPosts.keys().next().value)
+  }
+  const clearDequeuedPost = (roundKey, roomId, post) => {
+    const byRoom = inflightDequeuedPosts.get(roundKey)
+    const list = byRoom?.get(roomId)
+    if (list === undefined) return
+    const at = list.indexOf(post)
+    if (at !== -1) list.splice(at, 1)
+    if (list.length === 0) byRoom.delete(roomId)
+    if (byRoom.size === 0) inflightDequeuedPosts.delete(roundKey)
+  }
+  const sweepDequeuedPosts = (roundKey) => {
+    inflightDequeuedPosts.delete(roundKey)
+  }
+  // Moves a lane entry from one owner key to the next without a visibility gap: the posts
+  // stay scannable under SOME key for the whole hand-off (round holder -> resolved round).
+  const rekeyDequeuedPosts = (fromKey, toKey) => {
+    if (fromKey === toKey) return
+    const lane = inflightDequeuedPosts.get(fromKey)
+    if (lane === undefined) return
+    inflightDequeuedPosts.delete(fromKey)
+    if (toKey === undefined || toKey === null) return
+    const existing = inflightDequeuedPosts.get(toKey) ?? new Map()
+    for (const [roomId, list] of lane) {
+      const merged = existing.get(roomId) ?? []
+      merged.push(...list.filter(post => !merged.includes(post)))
+      existing.set(roomId, merged)
+    }
+    inflightDequeuedPosts.set(toKey, existing)
   }
 
   // The invite input a Bot is executing or about to execute in groups, for
@@ -1299,6 +1379,11 @@ export function install(rt) {
     }
     for (const [roomId, posts] of rt.roomInbox ?? []) scanPosts(roomId, posts)
     for (const [roomId, posts] of laterPosts) scanPosts(roomId, posts)
+    // Posts mid-flight between queue removal and durable admission (see above) must count
+    // exactly as if they still sat in their queue: zero visibility gap.
+    for (const byRoom of inflightDequeuedPosts.values()) {
+      for (const [roomId, posts] of byRoom) scanPosts(roomId, posts)
+    }
     // Posts actually queue in the group Session's own inbox: they only reach `roomInbox`
     // once the Session takes them up, which can be arbitrarily late while the Session is
     // busy. Scan both lanes so the whole queued window is visible to admission dedup.
@@ -3056,8 +3141,17 @@ export function install(rt) {
       () => consumeParentResults(slot.workId, consumedResultSeq, consumedFinished),
     )
     // The turn took up every input queued for it: the invites it consumed no longer count
-    // as pending executions.
-    consumeInvites(turnInvites)
+    // as pending executions — BUT only once the turn actually finished. When the reply is
+    // `{ working: true }` (the 15s work grace expired, the turn was steered onto a busy
+    // member, or the relay yielded early) the member's turn is still executing the invited
+    // input: consuming the entries here would reopen the duplicate window for the whole
+    // rest of the turn, so they defer to the true turn end (`lateRoomReply` /
+    // `lateRoomFailure`, keyed by this exchange) instead.
+    if (reply?.working === true) {
+      deferInvitesForLateTurn(slot.exchangeId, turnInvites, session.id)
+    } else {
+      consumeInvites(turnInvites)
+    }
     if (reply?.left === true) {
       clearPresented(room.id, member.id)
       if (slot.exchangeId !== undefined) explicitCallsByExchange.delete(slot.exchangeId)
@@ -3331,18 +3425,37 @@ export function install(rt) {
   }
 
   async function joinRound(room, running, posts, agent) {
+    // The posts left every scanned queue the moment `group_relay` dequeued them, but the
+    // round that decides them admits nothing durable before this function returns: they are
+    // visible to admission dedup under the owner key of the round lane the whole way —
+    // noted BEFORE the `await` below, so even the wait for a still-starting round (and the
+    // save inside this function) never opens a visibility gap.
+    noteDequeuedPosts(running, room.id, posts)
     const round = running.starting ? await running.ready : running
     if (round === undefined) {
       const current = runningRound(room.id)
-      if (current !== undefined) return joinRound(room, current, posts, agent)
+      if (current !== undefined) {
+        // Hand the lane to the round the recursion re-notes it under: no leaked entries
+        // under the dead starter key, no visibility gap in between.
+        rekeyDequeuedPosts(running, current)
+        return joinRound(room, current, posts, agent)
+      }
+      sweepDequeuedPosts(running)
       if (finalizing.has(room.id)) laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
       else startRound(room, posts, agent ?? await rt.resolveAgent(rt.sessionOfRoom(room)))
       return
     }
     if (round.closed || round.abort?.signal.aborted) {
+      // Back into a scanned queue: release the dequeue-time lane first so the transfer is
+      // never double-counted or invisible.
+      sweepDequeuedPosts(running)
       laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
       return
     }
+    // The lane moves onto the round that owns the posts now; the sweep in this round's
+    // finalization retires whatever the loop below never durably decided.
+    rekeyDequeuedPosts(running, round)
+    try {
     const members = room.members.map(rt.botOf).filter(Boolean)
     for (const post of posts) {
       if (post.logged !== undefined || isStoppedRelay(post)) continue
@@ -3361,6 +3474,9 @@ export function install(rt) {
       }
       const own = round.kickoff || post.kickoff || post.goal !== undefined || post.images !== undefined || (post.references?.length ?? 0) > 0
       if (own) {
+        // Back into a scanned queue: leave the in-flight lane before the transfer, so the
+        // post is never double-counted (or invisible) while it moves.
+        clearDequeuedPost(round, room.id, post)
         laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), post])
         continue
       }
@@ -3376,6 +3492,7 @@ export function install(rt) {
         }
         callPost(room, round, sender, post.text ?? '', post)
         settleQueuedReportInRound(room, post)
+        clearDequeuedPost(round, room.id, post)
         continue
       }
       if (post.botId !== undefined) continue
@@ -3388,9 +3505,16 @@ export function install(rt) {
       const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions })
       callIn(round, addressedMembers(invite, members), mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user', undefined, { ordered: invite.ordered === true, inviteText: post.text ?? '' })
       resumePausedRoomWorks(room, round, { reason: 'user_message' })
+      clearDequeuedPost(round, room.id, post)
     }
     round.nudge?.()
     await rt.save()
+    } finally {
+      // Any post still in the lane here was never durably decided (resumed-pause relays,
+      // unknown senders, dropped Bot posts): release it — a re-delivery re-enters through
+      // the scanned queues on its own.
+      sweepDequeuedPosts(round)
+    }
   }
 
   const DISPOSE_ROUND_WAIT_MS = 2_000
@@ -3445,6 +3569,22 @@ export function install(rt) {
       })
     }
     if (files.size > 0) presented.set(key, [...files.values()])
+  })
+  // Terminal backstop for deferred invite consumption: `lateRoomReply` / `lateRoomFailure`
+  // cover the normal turn ends, but an ABORTED turn reaches neither. A Session runs one
+  // turn at a time, so any `turn/end` of a session with deferred entries IS the end of the
+  // turn that snapshotted them — consume them here no matter which path the end took,
+  // rather than leaving a live execution's visibility stranded (or blocking re-admission
+  // forever) when the turn never reports back. Both consumers are idempotent: entries are
+  // already marked consumed and the map entry is gone for whichever arrives second.
+  ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'turn/end') return
+    const owner = rt.groupOwners.get(session?.id)
+    if (owner === undefined) return
+    for (const [exchangeId, pending] of [...pendingLateTurnInvites]) {
+      if (pending.sessionId !== session.id) continue
+      consumeLateTurnInvites(exchangeId)
+    }
   })
   const clearPresented = (roomId, botId) => {
     if (typeof roomId !== 'string' || roomId === '') return
@@ -3506,6 +3646,10 @@ export function install(rt) {
     const filtered = queued.filter(post => !isStoppedRelay(post))
     if (queued.length > 0 && filtered.length === 0) return
     const posts = filtered.length > 0 ? filtered : [{ text: '' }]
+    // Every post this round took out of the queues is visible to admission dedup from THIS
+    // moment — before the first `await` in the opening pipeline — until its child works /
+    // invites are durably registered (or the round closes without ever admitting it).
+    noteDequeuedPosts(holder, room.id, posts)
     for (const post of [...posts]) {
       if (post.goal === 'nudge' || post.goal === 'resume') {
         if (room.goal?.id !== post.goalId || room.goal.status !== 'active' || (post.goal === 'nudge' && room.goal.idle === true)) posts.splice(posts.indexOf(post), 1)
@@ -3594,8 +3738,26 @@ export function install(rt) {
     }
 
     const actionable = open.filter(postIsActionable)
+    // A relay whose targets all became undeliverable while it queued (the target left the
+    // group, its Session died, or the post otherwise lost every speaker) resolves to
+    // NOTHING: no slot is ever armed for it, so the actionable loop below never runs for it
+    // — and its parent would wait forever on a pending relay that silently vanished. Clear
+    // every dropped/filtered zero-target relay right here; NEVER filter out a relay with a
+    // `callerWorkId` without clearing its pending entry and re-checking parent settlement.
+    for (const post of open) {
+      if (actionable.includes(post)) continue
+      const poster = post.botId === undefined ? undefined : rt.botOf(post.botId)
+      if (poster === undefined) continue
+      if (openingCall(room, post).kind !== 'call') continue
+      const droppedRelayParent = post.parentWorkId ?? post.parentBatchKey
+      if (droppedRelayParent !== undefined) clearPendingChildRelay(droppedRelayParent, post.exchangeId)
+    }
     const multiPost = actionable.length > 1
     for (const post of actionable) {
+      // The pipeline below decides this post synchronously end to end (no `await` inside
+      // the loop): clearing it from the in-flight lane first can never open a visibility
+      // gap, and every `continue` inside the loop still drops it exactly once.
+      clearDequeuedPost(holder, room.id, post)
       const resumedIds = post.resumedWorkIds ?? takePendingResumedWorks(post.exchangeId)
       if (post.resumedPause === true || resumedIds !== undefined) {
         for (const wId of resumedIds ?? []) {
@@ -3684,9 +3846,15 @@ export function install(rt) {
           }
           expandScopedReports(room.id, poster.id, deduped.speakers)
         } else {
+          // The speakers this invite arms — including every SURVIVOR of a partially deduped
+          // cold-round post (`dedupAdmitted` arrived here without passing through
+          // `dedupeInviteSpeakers` again) — execute the post's task with no work row of
+          // their own: register the invite with its poster identity so the original
+          // poster's private-DM admission dedup sees the execution while it runs.
           callIn(round, speakers, postNote ?? 'new message in the group', undefined, {
             ordered,
-            ...(poster === undefined ? { inviteText: post.text ?? '' } : {}),
+            inviteText: post.text ?? '',
+            ...(poster !== undefined ? { invitePosterId: poster.id } : {}),
           })
           if (poster !== undefined && rt.isAdminOf(room, poster.id)) {
             for (const member of speakers) rt.goalTaskWorking?.(room.id, member.id)
@@ -3733,6 +3901,10 @@ export function install(rt) {
       // ended before the slot spoke) are no execution at all: their entries retire with the
       // round instead of blocking later admissions forever.
       dropRoundInvites(round)
+      // Nothing this round dequeued may outlive it in the scan lane: posts the pipeline
+      // dropped before admitting are simply gone (a re-delivery re-enters through
+      // `laterPosts` / the queues, which are scanned on their own).
+      sweepDequeuedPosts(holder)
       finalizing.add(room.id)
       rt.roomProgress.delete(key)
       round.to = room.seq
@@ -4180,7 +4352,22 @@ export function install(rt) {
         const unreadAfterProgress = unreadChildResultsOf(workId)
         if (unreadAfterProgress.length > 0) {
           await resumeParentWithUnreadResults(room, member, latestAfterProgress, { unreadResults: unreadAfterProgress })
+          return
         }
+        // Every child obligation resolved during the progress post — including a relay
+        // whose every target was deduplicated, which cleared its pending-relay marker while
+        // the parent's late reply awaited `rt.save()` before it was ever registered in
+        // `turnEndParkedCallers`. This turn HAS ended and nothing keeps the work open, so
+        // it must settle here exactly as the end-of-turn path below would: returning early
+        // strands the parent in `running` forever. `settleRoomCallWork` re-checks open
+        // waits and unread results internally, so a child or result landing mid-await still
+        // parks/resumes instead of settling wrong. The reply text already stands in the
+        // room log as the progress post above, so the settle only carries it as summary.
+        await settleRoomCallWork(room, workId, (!isPass(text) || hasFiles) ? 'done' : 'stopped', {
+          member,
+          text: isPass(text) ? '' : text,
+          worked: toolCount > 0,
+        })
         return
       }
       // Perform all async reads BEFORE entering the synchronous SQLite decision + settlement critical section.
@@ -4288,6 +4475,9 @@ export function install(rt) {
         })
       }
     } finally {
+      // The true end of a turn that outlived its round's view (work grace / busy steering):
+      // the invites it snapshotted retire exactly now, never before.
+      if (info?.exchangeId !== undefined) consumeLateTurnInvites(info.exchangeId)
       if (!keepExplicit && info?.exchangeId !== undefined) explicitCallsByExchange.delete(info.exchangeId)
       leaveLate(room.id)
       void settleRoomReports(room.id).catch(error => rt.warn('ds-bot: settling reports in %s failed: %s', room.name, error))
@@ -4597,6 +4787,7 @@ export function install(rt) {
       }
       await rt.save()
     } finally {
+      if (info?.exchangeId !== undefined) consumeLateTurnInvites(info.exchangeId)
       if (info?.exchangeId !== undefined) explicitCallsByExchange.delete(info.exchangeId)
       leaveLate(room.id)
       void settleRoomReports(room.id).catch(error => rt.warn('ds-bot: settling reports in %s failed: %s', room.name, error))
