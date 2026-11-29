@@ -508,6 +508,8 @@ test('file and folder references parse cleanly with no false positives and open 
     ['看 /tmp/a.md;[x](http:例/《]/;a/b/c.js/)', ['/tmp/a.md;[x](http:例/《]/;a/b/c.js/)'], ['/tmp/a.md;[x](http:例/《]/;a/b/c.js/)']],
     ['/tmp/x.md，@"/tmp/a.md"', ['/tmp/x.md', '/tmp/a.md'], ['/tmp/x.md', '/tmp/a.md']],
     ['/tmp/x.md，@"/tmp/a，b.md"', ['/tmp/x.md', '/tmp/a，b.md'], ['/tmp/x.md', '/tmp/a，b.md']],
+    ['/tmp/x.md，然后，@"/tmp/a.md"', ['/tmp/x.md', '/tmp/a.md'], ['/tmp/x.md', '/tmp/a.md']],
+    ['/tmp/c.md、请看@"/tmp/a.md"', ['/tmp/c.md', '/tmp/a.md'], ['/tmp/c.md', '/tmp/a.md']],
     ["看 //example.com/team'@file.md，notes", [], []],
     ['看 （https://example.com/a），/tmp/a/b.md', [], []],
     ['/tmp/a.md，https://example.com/a，docs/usage.md', ['/tmp/a.md'], ['/tmp/a.md']],

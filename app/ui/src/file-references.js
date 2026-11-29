@@ -375,11 +375,11 @@ function scanFileRefs(text, { allowAt = false } = {}) {
   while ((m = USER_PATH_SCAN_RE.exec(text)) !== null) {
     const start = m.index
     let raw = m[0]
-    if (!isTokenBoundaryBefore(text, start)) continue
+    const boundary = isTokenBoundaryBefore(text, start)
     if (m[1] !== undefined) {
-      if (!allowAt) {
-        // Right after a cut, dev's longer token had eaten the `@` and scanned inside the quotes uncut.
-        if (start === resumedAt) {
+      if (!allowAt || !boundary) {
+        // Inside a token a cut split, dev had eaten the `@` and scanned inside the quotes uncut.
+        if (start < splitEnd) {
           USER_PATH_SCAN_RE.lastIndex = start + 1
           uncutUntil = start + raw.length
         }
@@ -390,6 +390,7 @@ function scanFileRefs(text, { allowAt = false } = {}) {
       matches.push({ start, end: start + raw.length, raw, label: target.display, target })
       continue
     }
+    if (!boundary) continue
     if (raw.startsWith('@') && !allowAt) continue
     const cut = raw.search(CJK_PUNCT_RE)
     const head = cut > 0 ? raw.slice(0, cut) : raw
