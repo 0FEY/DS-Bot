@@ -813,6 +813,7 @@ export function openCoordinationDb({
     `),
     deleteTaskClaim: db.prepare('DELETE FROM task_claims WHERE claim_key = ?'),
     deleteTaskClaimsByWork: db.prepare('DELETE FROM task_claims WHERE work_id = ?'),
+    deleteTaskClaimsByBot: db.prepare('DELETE FROM task_claims WHERE bot_id = ?'),
     listTaskClaims: db.prepare('SELECT * FROM task_claims ORDER BY created_at ASC LIMIT ?'),
     listTaskClaimsByBot: db.prepare('SELECT * FROM task_claims WHERE bot_id = ? ORDER BY created_at ASC LIMIT ?'),
     listTaskClaimsByWork: db.prepare('SELECT * FROM task_claims WHERE work_id = ? ORDER BY created_at ASC LIMIT ?'),
@@ -3698,6 +3699,11 @@ export function openCoordinationDb({
     })
   }
 
+  function releaseBotClaims(botId) {
+    nonEmptyString(botId, 'botId')
+    return transaction(() => stmt.deleteTaskClaimsByBot.run(botId).changes ?? 0)
+  }
+
   function getClaim(key) {
     ensureOpen()
     const canonicalKey = normalizeClaimKey(key)
@@ -3738,6 +3744,7 @@ export function openCoordinationDb({
     createWork,
     claimTask,
     releaseClaim,
+    releaseBotClaims,
     getClaim,
     listClaims,
     rebindSession,

@@ -1362,6 +1362,10 @@ export function install(rt) {
       // Atomically stop all coordination works/calls/waits for this Bot and notify upstream
       // BEFORE releasing turns, dropping state, or archiving Sessions.
       await stopCoordWorks({ botId: id, reason: `${bot.name} was deleted from the team before it could finish.`, by: 'roster:deleteBot' })
+      try {
+        const db = rt.existingCoordDb?.()
+        if (db && !db.readonly && !db.isClosed?.()) db.releaseBotClaims?.(id)
+      } catch {}
       rt.forgetBotTasks?.(bot)
       rt.forgetBotPermissions?.(id)
       // Before the Bot and its group Sessions leave the state, which the archive reads.
