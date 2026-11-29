@@ -1,12 +1,16 @@
 // main.log: the main process's console output and the Host's, in the app's own userData
 // (%APPDATA%\DS Bot\logs on Windows), redacted before it is written and kept to three
 // files of 2 MB (docs/plans/2026-10-26-windows-onboarding.md §3).
-import { closeSync, fstatSync, mkdirSync, openSync, readSync, renameSync, statSync, writeSync } from 'node:fs'
+import { closeSync, fstatSync, mkdirSync, openSync, readSync, renameSync, writeSync } from 'node:fs'
+import { mkdir, open, rename } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 export const LOG_LIMIT = 2 * 1024 * 1024
 export const LOG_FILES = 3
+export const LOG_BUFFER_LIMIT = 2 * 1024 * 1024
+const FLUSH_INTERVAL_MS = 30
+const FLUSH_HIGH_WATER = 64 * 1024
 // A line without its end (a progress line redrawn with \r) is written once it gets this long.
 const PARTIAL_MAX = 8 * 1024
 const TAIL_BLOCK = 16 * 1024
@@ -71,6 +75,40 @@ export function rotate(dir, count = LOG_FILES) {
   }
 }
 
+async function rotateAsync(dir, count = LOG_FILES) {
+  const names = logNames(count)
+  for (let index = names.length - 1; index > 0; index -= 1) {
+    try {
+      await rename(join(dir, names[index - 1]), join(dir, names[index]))
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+    }
+  }
+}
+
+function writeAllSync(fd, text) {
+  if (text === '') return 0
+  // writeSync may take only part of a buffer; the rest of the batch must still reach the file.
+  const buffer = Buffer.from(text)
+  for (let done = 0; done < buffer.length;) {
+    const wrote = writeSync(fd, buffer, done, buffer.length - done)
+    if (wrote <= 0) throw new Error('log write made no progress')
+    done += wrote
+  }
+  return buffer.length
+}
+
+async function writeAllAsync(fh, text) {
+  if (text === '') return 0
+  const buffer = Buffer.from(text)
+  for (let done = 0; done < buffer.length;) {
+    const { bytesWritten } = await fh.write(buffer, done, buffer.length - done)
+    if (bytesWritten <= 0) throw new Error('log write made no progress')
+    done += bytesWritten
+  }
+  return buffer.length
+}
+
 /** The last `count` lines of a text. */
 export function tailLines(text, count) {
   if (count <= 0) return []
@@ -121,19 +159,51 @@ function readTailSnapshot(fd, count) {
 export class LogFile {
   #dir
   #file
-  #fd
-  #size = 0
   #limit
+  #maxBufferBytes
+  #flushIntervalMs
   #redact
   #now
   #rests = new Map()
+  #queue = []
+  #head = 0
+  #queuedBytes = 0
+  #droppedLines = 0
+  #timer
+  #timerImmediate = false
+  #flushing = null
+  #syncEpoch = 0
+  #exitHooked = false
+  #closed = false
   #broken = false
+  #onExit = () => {
+    this.#exitHooked = false
+    this.flush()
+  }
 
-  /** @param {{ dir: string, limit?: number, redact?: (text: string) => string, now?: () => Date }} options */
-  constructor({ dir, limit = LOG_LIMIT, redact = redactor(), now = () => new Date() }) {
+  /**
+   * @param {{
+   *   dir: string,
+   *   limit?: number,
+   *   redact?: (text: string) => string,
+   *   now?: () => Date,
+   *   maxBufferBytes?: number,
+   *   flushIntervalMs?: number,
+   * }} options
+   */
+  constructor({
+    dir,
+    limit = LOG_LIMIT,
+    redact = redactor(),
+    now = () => new Date(),
+    maxBufferBytes = LOG_BUFFER_LIMIT,
+    flushIntervalMs = FLUSH_INTERVAL_MS,
+  }) {
     this.#dir = dir
     this.#file = join(dir, logNames()[0])
     this.#limit = limit
+    this.#maxBufferBytes = Math.max(0, maxBufferBytes)
+    this.#flushIntervalMs = Math.max(0, flushIntervalMs)
     this.#redact = redact
     this.#now = now
   }
@@ -143,18 +213,80 @@ export class LogFile {
   /** Redacts sensitive tokens, keys and home paths using this log's redactor. */
   redact(text) { return this.#redact(String(text)) }
 
-  /** Writes the whole lines of a chunk of output, each with the time and its source. */
+  /** Buffers the whole lines of a chunk for async disk flush, each with time and source. */
   write(source, chunk, { redacted = false } = {}) {
+    if (this.#closed || this.#broken) return
     const previous = this.#rests.get(source) ?? ''
     const { lines, rest } = splitLines(previous, String(chunk))
-    this.#rests.set(source, rest)
-    this.#lines(source, lines, redacted && previous === '')
+    if (rest === '') this.#rests.delete(source)
+    else this.#rests.set(source, rest)
+    if (lines.length > 0) this.#lines(source, lines, redacted && previous === '', true)
+    if (rest !== '') this.#ensureExitHook()
   }
 
-  /** Writes the lines still waiting for their end. */
+  /** Flushes incomplete lines and synchronously writes all buffered entries to disk. */
   flush() {
-    for (const [source, rest] of this.#rests) if (rest !== '') this.#lines(source, [rest], false)
-    this.#rests.clear()
+    this.#flushPartials()
+    this.flushSync()
+  }
+
+  /** Synchronously drains buffered entries to disk; used for close, tail and exit safety. */
+  flushSync() {
+    this.#clearTimer()
+    this.#syncEpoch += 1
+    if (this.#broken) {
+      this.#clearBuffer()
+      this.#maybeRemoveExitHook()
+      return
+    }
+    if (!this.#hasPending()) {
+      this.#maybeRemoveExitHook()
+      return
+    }
+    let fd
+    try {
+      mkdirSync(this.#dir, { recursive: true })
+      fd = openSync(this.#file, 'a')
+      let size = fstatSync(fd).size
+      let canRotate = true
+      while (this.#hasPending()) {
+        const batch = this.#takeBatch(size, canRotate)
+        if (batch.rotateFirst) {
+          closeSync(fd)
+          fd = undefined
+          // Another process can still hold main.log open (the one that relaunched this one);
+          // then the file grows past the limit until the next start.
+          try { rotate(this.#dir) } catch { canRotate = false }
+          fd = openSync(this.#file, 'a')
+          size = fstatSync(fd).size
+          continue
+        }
+        size += writeAllSync(fd, batch.text)
+      }
+    } catch {
+      // A log that cannot be written must not stop the app.
+      this.#fail()
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd) } catch { /* ignore */ }
+      }
+      this.#maybeRemoveExitHook()
+    }
+  }
+
+  /** Asynchronously flushes all buffered entries and resolves once disk writes settle. */
+  async flushAsync({ partials = false } = {}) {
+    if (partials && !this.#closed && !this.#broken) this.#flushPartials()
+    this.#clearTimer()
+    while (true) {
+      if (this.#flushing !== null) {
+        await this.#flushing
+        continue
+      }
+      if (this.#broken || this.#closed || !this.#hasPending()) break
+      this.#startAsyncFlush()
+      await this.#flushing
+    }
   }
 
   /** The last `count` lines across the files, oldest first, redacted. */
@@ -181,64 +313,218 @@ export class LogFile {
   }
 
   close() {
+    if (this.#closed) return
     this.flush()
-    if (this.#fd !== undefined) closeSync(this.#fd)
-    this.#fd = undefined
+    this.#closed = true
+    this.#clearTimer()
+    this.#removeExitHook()
+    this.#syncEpoch += 1
   }
 
-  // One write for the lines of a chunk: a chatty Host must not cost a disk write per line on the
-  // main (UI) thread. The batch is cut where the file must rotate, so the limit still holds.
-  #lines(source, lines, redacted = false) {
-    if (this.#broken || lines.length === 0) return
-    try {
-      if (this.#fd === undefined) this.#open()
-      let text = ''
-      let bytes = 0
-      for (const line of lines) {
-        const body = redacted ? line : this.#redact(line)
-        const entry = `${this.#now().toISOString()} [${source}] ${body}\n`
-        const size = Buffer.byteLength(entry)
-        if (shouldRotate(this.#size + bytes, size, this.#limit)) {
-          this.#put(text, bytes)
-          text = ''
-          bytes = 0
-          this.#rotate()
-        }
-        text += entry
-        bytes += size
+  #hasPending() {
+    return this.#head < this.#queue.length || this.#droppedLines > 0
+  }
+
+  #aborted(epoch) {
+    return this.#syncEpoch !== epoch || this.#closed || this.#broken
+  }
+
+  #flushPartials() {
+    if (this.#rests.size === 0) return
+    for (const [source, rest] of this.#rests) {
+      if (rest !== '') this.#lines(source, [rest], false, false)
+    }
+    this.#rests.clear()
+  }
+
+  #lines(source, lines, redacted = false, schedule = true) {
+    if (this.#closed || this.#broken || lines.length === 0) return
+    for (const line of lines) {
+      const body = redacted ? line : this.#redact(line)
+      const entry = `${this.#now().toISOString()} [${source}] ${body}\n`
+      this.#enqueue(entry, Buffer.byteLength(entry), schedule)
+    }
+  }
+
+  #enqueue(entry, bytes, schedule) {
+    if (this.#maxBufferBytes > 0 && bytes > this.#maxBufferBytes) {
+      const queuedCount = this.#queue.length - this.#head
+      if (queuedCount > 0) {
+        this.#droppedLines += queuedCount
+        this.#queue = []
+        this.#head = 0
+        this.#queuedBytes = 0
       }
-      this.#put(text, bytes)
+      this.#droppedLines += 1
+    } else {
+      while (this.#maxBufferBytes > 0 && this.#queuedBytes + bytes > this.#maxBufferBytes && this.#head < this.#queue.length) {
+        const oldest = this.#queue[this.#head]
+        this.#queue[this.#head] = undefined
+        this.#head += 1
+        this.#queuedBytes -= oldest.bytes
+        this.#droppedLines += 1
+      }
+      this.#compactQueue()
+      this.#queue.push({ text: entry, bytes })
+      this.#queuedBytes += bytes
+    }
+    this.#ensureExitHook()
+    if (schedule) this.#scheduleFlush()
+  }
+
+  #compactQueue() {
+    if (this.#head === 0) return
+    if (this.#head === this.#queue.length) {
+      this.#queue = []
+      this.#head = 0
+    } else if (this.#head >= 1024 && this.#head * 2 >= this.#queue.length) {
+      this.#queue = this.#queue.slice(this.#head)
+      this.#head = 0
+    }
+  }
+
+  #takeBatch(currentSize, canRotate) {
+    const parts = []
+    let bytes = 0
+    if (this.#droppedLines > 0) {
+      const marker = `${this.#now().toISOString()} [logs] ... dropped ${String(this.#droppedLines)} log line(s) (buffer limit reached)\n`
+      const markerBytes = Buffer.byteLength(marker)
+      if (canRotate && shouldRotate(currentSize, markerBytes, this.#limit)) {
+        return { rotateFirst: true, text: '', bytes: 0 }
+      }
+      this.#droppedLines = 0
+      parts.push(marker)
+      bytes += markerBytes
+    }
+    while (this.#head < this.#queue.length) {
+      const item = this.#queue[this.#head]
+      if (canRotate && shouldRotate(currentSize + bytes, item.bytes, this.#limit)) {
+        if (parts.length === 0) return { rotateFirst: true, text: '', bytes: 0 }
+        break
+      }
+      this.#queue[this.#head] = undefined
+      this.#head += 1
+      this.#queuedBytes -= item.bytes
+      parts.push(item.text)
+      bytes += item.bytes
+    }
+    this.#compactQueue()
+    return { rotateFirst: false, text: parts.length === 1 ? parts[0] : parts.join(''), bytes }
+  }
+
+  #scheduleFlush() {
+    if (this.#flushing !== null || this.#closed || this.#broken || !this.#hasPending()) return
+    const urgent = this.#queuedBytes >= FLUSH_HIGH_WATER || this.#droppedLines > 0
+    if (this.#timer !== undefined) {
+      if (!urgent || this.#timerImmediate) return
+      clearTimeout(this.#timer)
+      this.#timer = undefined
+    }
+    if (urgent || this.#flushIntervalMs === 0) {
+      this.#timerImmediate = true
+      this.#timer = setImmediate(() => {
+        this.#timer = undefined
+        this.#timerImmediate = false
+        this.#startAsyncFlush()
+      })
+      this.#timer.unref?.()
+    } else {
+      this.#timerImmediate = false
+      this.#timer = setTimeout(() => {
+        this.#timer = undefined
+        this.#startAsyncFlush()
+      }, this.#flushIntervalMs)
+      this.#timer.unref?.()
+    }
+  }
+
+  #clearTimer() {
+    if (this.#timer === undefined) return
+    if (this.#timerImmediate) clearImmediate(this.#timer)
+    else clearTimeout(this.#timer)
+    this.#timer = undefined
+    this.#timerImmediate = false
+  }
+
+  #startAsyncFlush() {
+    if (this.#flushing !== null || this.#broken || this.#closed || !this.#hasPending()) return
+    this.#flushing = this.#runAsyncFlush()
+  }
+
+  async #runAsyncFlush() {
+    const epoch = this.#syncEpoch
+    let fh
+    try {
+      await mkdir(this.#dir, { recursive: true })
+      if (this.#aborted(epoch)) return
+      fh = await open(this.#file, 'a')
+      if (this.#aborted(epoch)) return
+      let size = (await fh.stat()).size
+      if (this.#aborted(epoch)) return
+      let canRotate = true
+      while (this.#hasPending() && !this.#aborted(epoch)) {
+        const batch = this.#takeBatch(size, canRotate)
+        if (batch.rotateFirst) {
+          const closing = fh
+          fh = undefined
+          await closing.close()
+          if (this.#aborted(epoch)) return
+          // Another process can still hold main.log open (the one that relaunched this one);
+          // then the file grows past the limit until the next start.
+          try { await rotateAsync(this.#dir) } catch { canRotate = false }
+          if (this.#aborted(epoch)) return
+          fh = await open(this.#file, 'a')
+          if (this.#aborted(epoch)) return
+          size = (await fh.stat()).size
+          continue
+        }
+        size += await writeAllAsync(fh, batch.text)
+      }
     } catch {
       // A log that cannot be written must not stop the app.
-      this.#broken = true
+      if (!this.#aborted(epoch)) this.#fail()
+    } finally {
+      if (fh !== undefined) {
+        try { await fh.close() } catch { /* ignore */ }
+      }
+      this.#flushing = null
+      if (!this.#closed && !this.#broken && this.#hasPending()) {
+        this.#scheduleFlush()
+      } else {
+        this.#maybeRemoveExitHook()
+      }
     }
   }
 
-  #put(text, bytes) {
-    if (text === '') return
-    // writeSync may take only part of a buffer; the rest of the batch must still reach the file.
-    const buffer = Buffer.from(text)
-    for (let done = 0; done < buffer.length;) {
-      const wrote = writeSync(this.#fd, buffer, done, buffer.length - done)
-      if (wrote <= 0) throw new Error('log write made no progress')
-      done += wrote
-    }
-    this.#size += bytes
+  #ensureExitHook() {
+    if (this.#exitHooked || this.#closed || this.#broken) return
+    this.#exitHooked = true
+    process.once('exit', this.#onExit)
   }
 
-  #rotate() {
-    closeSync(this.#fd)
-    this.#fd = undefined
-    // Another process can still hold main.log open (the one that relaunched this one);
-    // then the file grows past the limit until the next start.
-    try { rotate(this.#dir) } catch { /* kept */ }
-    this.#open()
+  #removeExitHook() {
+    if (!this.#exitHooked) return
+    this.#exitHooked = false
+    process.off('exit', this.#onExit)
   }
 
-  #open() {
-    mkdirSync(this.#dir, { recursive: true })
-    this.#fd = openSync(this.#file, 'a')
-    this.#size = statSync(this.#file).size
+  #maybeRemoveExitHook() {
+    if (!this.#hasPending() && this.#rests.size === 0) this.#removeExitHook()
+  }
+
+  #clearBuffer() {
+    this.#queue = []
+    this.#head = 0
+    this.#queuedBytes = 0
+    this.#droppedLines = 0
+    this.#rests.clear()
+  }
+
+  #fail() {
+    this.#broken = true
+    this.#clearTimer()
+    this.#clearBuffer()
+    this.#removeExitHook()
   }
 }
 

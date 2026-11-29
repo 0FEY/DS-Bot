@@ -227,10 +227,13 @@ test('the lines of a chunk go to disk in one write, cut where the file rotates',
   const line = index => `2026-10-28T08:00:00.000Z [engine] line ${String(index).padStart(2, '0')}\n`
   const log = new LogFile({ dir, limit: 400, redact: windows, now: at })
   log.write('engine', 'line 00\nline 01\nline 02\n')
+  assert.equal(writes.mock.callCount(), 0)
+  log.flushSync()
   assert.equal(writes.mock.callCount(), 1)
   log.write('engine', Array.from({ length: 12 }, (_, index) => `line ${String(index + 3).padStart(2, '0')}\n`).join(''))
-  assert.equal(writes.mock.callCount(), 3)
+  assert.equal(writes.mock.callCount(), 1)
   log.close()
+  assert.equal(writes.mock.callCount(), 3)
   assert.equal(readFileSync(join(dir, 'main.1.log'), 'utf8'), Array.from({ length: 9 }, (_, index) => line(index)).join(''))
   assert.equal(readFileSync(join(dir, 'main.log'), 'utf8'), Array.from({ length: 6 }, (_, index) => line(index + 9)).join(''))
 })
@@ -293,6 +296,7 @@ test('a console whose reader went away fails its writes quietly (#2171)', async 
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(stream.destroyed, true)
   assert.deepEqual(uncaught, [])
+  await log.flushAsync()
   assert.match(readFileSync(join(dir, 'main.log'), 'utf8'), /\[main\] Checking for update\n/)
 })
 
