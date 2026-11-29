@@ -3669,6 +3669,7 @@ export function install(rt) {
       return undefined
     }
 
+    const agent = await rt.resolveAgent(rt.sessionOfRoom(room))
     let preopenedWorkIds = []
     if (!noticeOnly && isCallRoute(postExtra.route) && openingCall(room, { ...postExtra, botId: sender.id, name: sender.name, text }).kind === 'call') {
       const members = room.members.map(rt.botOf).filter(Boolean)
@@ -3693,22 +3694,25 @@ export function install(rt) {
       }
     }
 
-    const agent = await rt.resolveAgent(rt.sessionOfRoom(room))
     const exchangeId = randomUUID()
-    const tracksRelay = postExtra.reportBack === true
-      || (!noticeOnly && (text !== '' || files.length > 0 || presented.length > 0 || openingSpeakers(room, { ...postExtra, botId: sender.id, name: sender.name, text }).length > 0))
-    const snapshot = openingBotPost ? snapshotOriginState(room.id) : undefined
-    const originUpdate = openingBotPost
-      ? applyIncomingOrigin(room, postOrigin, { excludeReportId: postExtra.reportId })
-      : { tainted: false, version: undefined }
-    if (postExtra.reportBack === true) {
-      registerQueuedReport(room, sender, postExtra, { imOrigin, tainted: imOrigin !== undefined && originUpdate.tainted })
-    }
-    const tracksChildParent = typeof postExtra.parentWorkId === 'string' && postExtra.parentWorkId !== '' && isCallRoute(postExtra.route)
-    if (tracksChildParent) notePendingChildRelay(postExtra.parentWorkId, exchangeId)
-    if (tracksRelay) noteRoomRelayQueued(room.id, exchangeId, postExtra.reportId)
+    let tracksRelay = false
+    let tracksChildParent = false
+    let snapshot
+    let originUpdate = { tainted: false, version: undefined }
     let enqueued = false
     try {
+      tracksRelay = postExtra.reportBack === true
+        || (!noticeOnly && (text !== '' || files.length > 0 || presented.length > 0 || openingSpeakers(room, { ...postExtra, botId: sender.id, name: sender.name, text }).length > 0))
+      snapshot = openingBotPost ? snapshotOriginState(room.id) : undefined
+      originUpdate = openingBotPost
+        ? applyIncomingOrigin(room, postOrigin, { excludeReportId: postExtra.reportId })
+        : { tainted: false, version: undefined }
+      if (postExtra.reportBack === true) {
+        registerQueuedReport(room, sender, postExtra, { imOrigin, tainted: imOrigin !== undefined && originUpdate.tainted })
+      }
+      tracksChildParent = typeof postExtra.parentWorkId === 'string' && postExtra.parentWorkId !== '' && isCallRoute(postExtra.route)
+      if (tracksChildParent) notePendingChildRelay(postExtra.parentWorkId, exchangeId)
+      if (tracksRelay) noteRoomRelayQueued(room.id, exchangeId, postExtra.reportId)
       const msg = createUserMessage({
         content: [{ type: 'text', text: `[Group post from ${sender.name}]\n${text}` }, ...files.map(attachment => ({ type: 'file', attachment }))],
         source: { kind: SOURCE_KIND, form: 'relay', role: 'post', exchangeId, senderName: sender.name, senderSessionId: sender.id, roomId: room.id, ...(openingBotPost ? { openingPost: true } : {}), ...postExtra },
