@@ -373,6 +373,8 @@ export function install(rt) {
   const activeClaims = new Map()
   /** @type {Map<string, string>} workId -> sessionId */
   const activeWorkClaims = new Map()
+  /** @type {Map<string, number>} works whose live claim is intentionally held while cancellation finishes */
+  const stoppingWorkIds = new Map()
   /** @type {Map<string, {reason:string, at:number}>} fallback D4 yielded sessions */
   const fallbackYieldedSessions = new Map()
   /** @type {Map<string, number>} fallback D4 yield turn marker for non-activeClaims observers (e.g. groups.js) */
@@ -1056,6 +1058,7 @@ export function install(rt) {
     if (coordDb && !coordDb.isClosed?.()) {
       const w = coordDb.getWork(claim.workId)
       if (!w || w.status === 'done' || w.status === 'failed' || w.status === 'stopped') {
+        if (stoppingWorkIds.has(claim.workId)) return claim
         activeClaims.delete(sessionId)
         if (activeWorkClaims.get(claim.workId) === sessionId) activeWorkClaims.delete(claim.workId)
         return undefined
@@ -1919,50 +1922,81 @@ export function install(rt) {
     if (workId) clearTransientRetryTimer(workId)
 
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
-    let ownsExecutionOnSession = workId === undefined
-    if (workId && coordDb && !coordDb.readonly && !coordDb.isClosed()) {
-      const existing = coordDb.getWork(workId)
-      if (existing) {
-        sessionId ??= rt.resolveLogicalSession?.(existing.logicalAddress) ?? existing.sessionId
-        const memoryClaim = sessionId ? activeClaims.get(sessionId) : undefined
-        const memoryOwnsTurn = memoryClaim?.workId === workId
-        const durableOwnsTurn = existing.status === 'running'
-          && existing.sessionId === sessionId
-          && typeof existing.claimToken === 'string'
-          && typeof existing.activeDeliveryKey === 'string'
-          && Number.isInteger(existing.activeTurn)
-        ownsExecutionOnSession = memoryOwnsTurn || durableOwnsTurn
-        settledResult = coordDb.stopWork(workId, { reason, by, cascadeChildren })
-        for (const childWorkId of settledResult.stoppedChildren ?? []) clearTransientRetryTimer(childWorkId)
-        if (settledResult.settled) emitWorkSettled({ outcome: 'stopped', ...settledResult })
-      } else {
-        // Legacy pre-coordination snapshots carry no SQLite row; preserve their direct cancel path.
-        ownsExecutionOnSession = true
-      }
-    }
-
     const mappedSession = workId ? activeWorkClaims.get(workId) : undefined
     sessionId ??= mappedSession
-    if (mappedSession) {
-      activeWorkClaims.delete(workId)
-      if (activeClaims.get(mappedSession)?.workId === workId) activeClaims.delete(mappedSession)
-    }
-
-    if (typeof sessionId === 'string' && sessionId !== '') {
-      if (ownsExecutionOnSession) await rt.stopSubagents?.(sessionId).catch(() => {})
-      const agent = ctx.get?.('agents')?.get?.(sessionId) ?? await rt.resolveAgent?.(sessionId).catch(() => undefined)
-      if (agent) {
-        if (ownsExecutionOnSession && agent.status === 'running') {
-          try { agent.cancel?.({ kind: 'hook', reason: 'ds-bot/stopped' }) } catch {}
+    let ownsExecutionOnSession = workId === undefined
+    let legacyDirectCancel = false
+    let claimSnapshot
+    if (workId) stoppingWorkIds.set(workId, (stoppingWorkIds.get(workId) ?? 0) + 1)
+    try {
+      if (workId && coordDb && !coordDb.readonly && !coordDb.isClosed()) {
+        const existing = coordDb.getWork(workId)
+        if (existing) {
+          sessionId ??= rt.resolveLogicalSession?.(existing.logicalAddress) ?? existing.sessionId
+          let memoryClaim = sessionId ? activeClaims.get(sessionId) : undefined
+          const memoryOwnsTurn = memoryClaim?.workId === workId
+          const durableOwnsTurn = existing.status === 'running'
+            && existing.sessionId === sessionId
+            && typeof existing.claimToken === 'string'
+            && typeof existing.activeDeliveryKey === 'string'
+            && Number.isInteger(existing.activeTurn)
+          ownsExecutionOnSession = memoryClaim !== undefined ? memoryOwnsTurn : durableOwnsTurn
+          if (!memoryClaim && durableOwnsTurn) {
+            memoryClaim = {
+              workId,
+              claimToken: existing.claimToken,
+              claimedRevision: existing.claimedRevision ?? existing.revision,
+              claimedInboxSeq: existing.claimedInboxSeq ?? existing.lastDeliveredSeq ?? 0,
+              deliveryKey: existing.activeDeliveryKey,
+              throughSeq: existing.lastDeliveredSeq ?? existing.claimedInboxSeq ?? 0,
+              logicalAddress: existing.logicalAddress,
+            }
+            activeClaims.set(sessionId, memoryClaim)
+            activeWorkClaims.set(workId, sessionId)
+          }
+          claimSnapshot = ownsExecutionOnSession ? { memoryClaim } : undefined
+          settledResult = coordDb.stopWork(workId, { reason, by, cascadeChildren })
+          for (const childWorkId of settledResult.stoppedChildren ?? []) clearTransientRetryTimer(childWorkId)
+          if (settledResult.settled) emitWorkSettled({ outcome: 'stopped', ...settledResult })
+        } else {
+          // Legacy pre-coordination snapshots carry no SQLite row; preserve their direct cancel path.
+          ownsExecutionOnSession = true
+          legacyDirectCancel = true
         }
-        for (const msg of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
-          if (workId && (msg?.source?.coordWorkId === workId || msg?.source?.exchangeId === workId)) {
-            agent.inbox?.remove?.(msg.id)
+      }
+
+      if (typeof sessionId === 'string' && sessionId !== '') {
+        if (ownsExecutionOnSession) await rt.stopSubagents?.(sessionId).catch(() => {})
+        const agent = ctx.get?.('agents')?.get?.(sessionId) ?? await rt.resolveAgent?.(sessionId).catch(() => undefined)
+        if (agent) {
+          // `stopSubagents` yields the event loop; only the exact surviving claim still names this turn.
+          const stillOwnsExecutionOnSession = workId === undefined || legacyDirectCancel
+            || (ownsExecutionOnSession && claimSnapshot?.memoryClaim !== undefined && activeClaims.get(sessionId) === claimSnapshot.memoryClaim)
+          if (stillOwnsExecutionOnSession && agent.status === 'running') {
+            try { agent.cancel?.({ kind: 'hook', reason: 'ds-bot/stopped' }) } catch {}
+          }
+          for (const msg of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
+            if (workId && (msg?.source?.coordWorkId === workId || msg?.source?.exchangeId === workId)) {
+              agent.inbox?.remove?.(msg.id)
+            }
           }
         }
       }
+    } finally {
+      if (workId) {
+        const holds = (stoppingWorkIds.get(workId) ?? 1) - 1
+        if (holds > 0) stoppingWorkIds.set(workId, holds)
+        else stoppingWorkIds.delete(workId)
+      }
     }
 
+    if (workId) {
+      const currentMappedSession = activeWorkClaims.get(workId)
+      if (currentMappedSession) {
+        activeWorkClaims.delete(workId)
+        if (activeClaims.get(currentMappedSession)?.workId === workId) activeClaims.delete(currentMappedSession)
+      }
+    }
     queueMicrotask(() => void kickScheduler())
     return { stopped: Boolean(settledResult?.settled || sessionId), work: settledResult?.work }
   }
@@ -1971,6 +2005,7 @@ export function install(rt) {
     disposed = true
     activeClaims.clear()
     activeWorkClaims.clear()
+    stoppingWorkIds.clear()
     fallbackYieldedSessions.clear()
     recentFallbackYieldTurns.clear()
     pendingFallbackNoteAcks.clear()

@@ -425,6 +425,50 @@ describe('dsh-adapter transient turn failure retry', () => {
     }
   })
 
+  it('re-verifies session ownership after stopping subagents before cancelling a turn', async () => {
+    const { agent, ctx, rt } = makeHarness()
+    try {
+      let releaseSubagents
+      rt.stopSubagents = () => new Promise((resolve) => { releaseSubagents = resolve })
+      const first = createDelegatedWork(rt, { text: 'First work' })
+      const second = createDelegatedWork(rt, { text: 'Second work' })
+      await rt.kickScheduler({ workId: first.workId })
+      assert.equal(agent.followups.length, 1)
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 1 })
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-child', turn: 1, source: agent.followups[0].msg.source })
+      agent.status = 'running'
+      agent.currentTurn = 1
+      const cancelCalls = []
+      const originalCancel = agent.cancel.bind(agent)
+      agent.cancel = (reason) => {
+        cancelCalls.push({ reason, turn: agent.currentTurn })
+        originalCancel(reason)
+      }
+
+      const stopping = rt.abortWorkExecution(first.workId, { reason: 'Stopped by test' })
+      await waitUntil(() => releaseSubagents !== undefined)
+      assert.equal(rt.coordDb.getWork(first.workId).status, 'stopped')
+
+      rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-child', turn: 1, reasonKind: 'completed', text: 'First work finished during stop' })
+      agent.status = 'idle'
+      agent.currentTurn = undefined
+      await rt.kickScheduler({ workId: second.workId })
+      assert.equal(agent.followups.length, 2)
+      assert.equal(rt.coordDb.getWork(second.workId).status, 'running')
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 2 })
+      assert.equal(rt.coordDb.getWork(second.workId).activeTurn, 2)
+      agent.status = 'running'
+      agent.currentTurn = 2
+
+      releaseSubagents()
+      await stopping
+      assert.equal(cancelCalls.some(call => call.turn === 2), false)
+      assert.equal(rt.coordDb.getWork(second.workId).status, 'running')
+    } finally {
+      ctx.dispose()
+    }
+  })
+
   it('stopping a work in retry backoff does not cancel another work on the same session', async () => {
     const { agent, ctx, rt } = makeHarness(makeHome(), 200)
     try {
