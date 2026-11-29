@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { afterPack, WINDOWS_INSTALL_MANIFEST_REL } from '../scripts/after-pack.mjs'
 import { LEGACY_PRODUCT_NAME, PRODUCT_NAME } from '../src/legacy.mjs'
 import { cleanupWindowsUpdateArtifacts, DEFAULT_MIN_AGE_MS, isDsBotNsisTempDir, latestTreeMtimeMs } from '../src/update-cleanup.mjs'
 
@@ -24,7 +25,7 @@ function nsisFunction(name) {
 function extractRecoveryPs1() {
   const body = macro('dsbArmRecovery')
   const writeLines = [...body.matchAll(/FileWrite \$R9 `([^`]*)`/gu)].map(match => match[1])
-  assert.ok(writeLines.length >= 30, 'recovery script must be emitted line-by-line')
+  assert.ok(writeLines.length >= 40, 'recovery script must be emitted line-by-line')
   for (const raw of writeLines) {
     // Strip valid NSIS escapes ($$, $\r, $\n) and compile-time ${...} defines; no bare $var may remain.
     const stripped = raw
@@ -40,25 +41,44 @@ function extractRecoveryPs1() {
       .replaceAll('$\\r', '\r')
       .replaceAll('$\\n', '\n')
       .replaceAll('${DSB_RECOVERY_REG_KEY}', 'Software\\DSBot\\UpdateRecovery')
+      .replaceAll('${DSB_RUNONCE_KEY}', 'Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce')
+      .replaceAll('${DSB_RUNONCE_VALUE}', '!DSBotUpdateRecovery')
+      .replaceAll('${DSB_INSTALL_MANIFEST}', 'resources\\dsb-install-manifest.txt')
       .replaceAll('${APP_EXECUTABLE_FILENAME}', `${PRODUCT_NAME}.exe`))
     .join('')
 }
 
-test('a silent Windows update acquires an exclusive lock and prepares a size-verified backup before the old uninstaller runs', () => {
+test('a silent Windows update acquires exclusive locks and prepares a size-verified backup before the old uninstaller runs', () => {
   // electron-builder calls customInit from .onInit, before the install section runs.
   const body = macro('customInit')
   assert.match(body, /CreateFileW\(w R0, i 0x40000000, i 0, p 0, i 2, i 0x04000080, p 0\)/)
+  assert.match(body, /StrCpy \$R0 "\$PLUGINSDIR\\installer\.lock"\s+System::Call 'kernel32::CreateFileW\(w R0, i 0x40000000, i 0, p 0, i 2, i 0x04000080, p 0\) p \.r0'/)
   assert.match(body, /\$\{Silent\}[\s\S]*\$\{isUpdated\}/)
   assert.match(body, /Push "\$\{DSB_ROLLBACK\}\\resources\\app\.asar"\s+Call dsbGetFileSize/)
   assert.match(body, /CopyFiles \/SILENT "\$INSTDIR\\\*" "\$\{DSB_ROLLBACK_STAGING\}"\s+IfErrors rollbackBackupFailed/)
   assert.match(body, /!insertmacro dsbSafeRemoveDir "\$\{DSB_ROLLBACK\}"\s+ClearErrors\s+Rename "\$\{DSB_ROLLBACK_STAGING\}" "\$\{DSB_ROLLBACK\}"\s+IfErrors rollbackBackupFailed/)
-  assert.match(body, /!insertmacro dsbArmRecovery/)
+  assert.match(body, /!insertmacro dsbArmRecovery\s+\$\{If\} \$dsbRecoveryArmed != "1"\s+Goto rollbackBackupFailed/)
 })
 
-test('a failed rollback backup cleans up staging safely and lets the silent update continue', () => {
-  const body = macro('customInit')
-  assert.doesNotMatch(body, /^\s*(?:Abort|Quit|SetErrorLevel)\b/im)
-  assert.match(body, /rollbackBackupFailed:[\s\S]*?!insertmacro dsbSafeRemoveDir "\$\{DSB_ROLLBACK_STAGING\}"\s+rollbackBackupDone:\s+ClearErrors\s*$/)
+test('a failed backup or recovery registration ABORTS a silent update BEFORE uninstallOldVersion runs (R2 P0)', () => {
+  const initBody = macro('customInit')
+  const failBlock = initBody.slice(initBody.indexOf('rollbackBackupFailed:'))
+  assert.match(failBlock, /!insertmacro dsbSafeRemoveDir "\$\{DSB_ROLLBACK_STAGING\}"/)
+  assert.match(failBlock, /\$\{If\} \$dsbRollbackPreexisted != "1"\s+!insertmacro dsbSafeRemoveDir "\$\{DSB_ROLLBACK\}"/)
+  assert.match(failBlock, /Delete "\$PLUGINSDIR\\\$\{DSB_TEMP_MARKER\}"/)
+  assert.match(failBlock, /\$\{If\} \$\{Silent\}[\s\S]*?Call dsbReleaseInstallerLock\s+SetErrorLevel 1\s+Abort\s+\$\{EndIf\}/)
+
+  // dsbArmRecovery must check IfErrors on WriteRegStr for RunOnce as well as core reg/script writes.
+  const armBody = macro('dsbArmRecovery')
+  assert.match(armBody, /StrCpy \$dsbRecoveryArmed "0"/)
+  assert.match(
+    armBody,
+    /ClearErrors\s+WriteRegStr HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}" 'powershell\.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "\$\{DSB_RECOVERY_SCRIPT\}"'\s+\$\{IfNot\} \$\{Errors\}\s+StrCpy \$dsbRecoveryArmed "1"/,
+  )
+  assert.match(
+    armBody,
+    /\$\{If\} \$dsbRecoveryArmed != "1"\s+DeleteRegValue HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}"\s+DeleteRegKey HKCU "\$\{DSB_RECOVERY_REG_KEY\}"\s+Delete "\$\{DSB_RECOVERY_SCRIPT\}"/,
+  )
 })
 
 test('a silent update backs up the legacy executable in the registered installation directory', () => {
@@ -69,43 +89,133 @@ test('a silent update backs up the legacy executable in the registered installat
   assert.match(body, /Push "\$\{DSB_ROLLBACK_STAGING\}\\\$R8"\s+Call dsbGetFileSize/)
 })
 
-test('installer.nsh uses reparse-point-safe recursive deletion everywhere and contains zero bare RMDir /r calls', () => {
+test('afterPack generates a Windows ASCII size manifest for existing critical files and refreshes it after signing (R2 P1-1)', async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'dsb-win-manifest-'))
+  t.after(() => rmSync(work, { recursive: true, force: true }))
+
+  mkdirSync(join(work, 'resources'), { recursive: true })
+  writeFileSync(join(work, `${PRODUCT_NAME}.exe`), Buffer.alloc(4096, 0x4d))
+  writeFileSync(join(work, 'resources', 'app.asar'), Buffer.alloc(16384, 0x41))
+  writeFileSync(join(work, 'icudtl.dat'), Buffer.alloc(2048, 0x49))
+  writeFileSync(join(work, 'v8_context_snapshot.bin'), Buffer.alloc(1024, 0x56))
+  // Deliberately omit snapshot_blob.bin and leave ffmpeg.dll absent so we assert only existing files are listed.
+
+  const listeners = new Map()
+  const eventEmitter = {
+    on(event, fn) {
+      const list = listeners.get(event) ?? []
+      list.push(fn)
+      listeners.set(event, list)
+    },
+    off(event, fn) {
+      listeners.set(event, (listeners.get(event) ?? []).filter(item => item !== fn))
+    },
+    async emit(event, payload) {
+      for (const fn of [...(listeners.get(event) ?? [])]) {
+        await fn(payload)
+      }
+    },
+  }
+
+  const context = {
+    electronPlatformName: 'win32',
+    appOutDir: work,
+    packager: {
+      appInfo: { productFilename: PRODUCT_NAME },
+      info: { eventEmitter },
+    },
+  }
+
+  const logs = []
+  const entries = await afterPack(context, { info: line => logs.push(line) })
+  assert.deepEqual(entries, [
+    { path: `${PRODUCT_NAME}.exe`, size: 4096 },
+    { path: 'resources\\app.asar', size: 16384 },
+    { path: 'icudtl.dat', size: 2048 },
+    { path: 'v8_context_snapshot.bin', size: 1024 },
+  ])
+
+  const manifestPath = join(work, WINDOWS_INSTALL_MANIFEST_REL)
+  assert.equal(existsSync(manifestPath), true)
+  const initialRaw = readFileSync(manifestPath, 'ascii')
+  assert.equal(
+    initialRaw,
+    `4096|${PRODUCT_NAME}.exe\r\n16384|resources\\app.asar\r\n2048|icudtl.dat\r\n1024|v8_context_snapshot.bin\r\n`,
+  )
+  assert.doesNotMatch(initialRaw, /snapshot_blob\.bin|ffmpeg\.dll/)
+  assert.equal(logs.length, 1)
+
+  // Simulate electron-builder WinPackager editWindowsResources + Authenticode signing mutating DS Bot.exe after afterPack.
+  writeFileSync(join(work, `${PRODUCT_NAME}.exe`), Buffer.alloc(4608, 0x4d))
+  await eventEmitter.emit('afterSign', context)
+  const refreshedRaw = readFileSync(manifestPath, 'ascii')
+  assert.equal(
+    refreshedRaw,
+    `4608|${PRODUCT_NAME}.exe\r\n16384|resources\\app.asar\r\n2048|icudtl.dat\r\n1024|v8_context_snapshot.bin\r\n`,
+  )
+  // Listener must be one-shot so subsequent builds do not accumulate stale listeners.
+  assert.equal((listeners.get('afterSign') ?? []).length, 0)
+})
+
+test('installer.nsh uses reparse-point-safe recursive deletion, aborts on reparse-point root, and respects sibling installer.lock (R2 P1-3 & P2)', () => {
   assert.doesNotMatch(include, /\bRMDir\s+\/r\b/i, 'bare RMDir /r traverses NTFS junctions/reparse points')
 
   const removeFn = nsisFunction('dsbSafeRemoveDir')
   assert.match(removeFn, /kernel32::GetFileAttributesW\(w R0\) i \.R1/)
   assert.match(removeFn, /IntOp \$R2 \$R1 & 0x400/)
-  // Reparse point branch must unlink via non-recursive RMDir/Delete and never recurse.
   assert.match(removeFn, /IntOp \$R2 \$R1 & 0x400[\s\S]*?\$\{If\} \$R2 != 0[\s\S]*?RMDir "\$R0"[\s\S]*?Delete "\$R0"/)
 
+  // R2 P1-3: dsbSafeClearDir must reject reparse-point roots and non-empty directories after clear.
   const clearFn = nsisFunction('dsbSafeClearDir')
-  assert.match(clearFn, /kernel32::GetFileAttributesW\(w R0\) i \.R1/)
+  assert.match(clearFn, /StrCpy \$R6 "0"/)
+  assert.match(clearFn, /kernel32::GetFileAttributesW\(w R0\) i \.R1 \?e/)
   assert.match(clearFn, /IntOp \$R2 \$R1 & 0x400/)
   assert.match(clearFn, /\$\{If\} \$R2 == 0\s+\$\{AndIf\} \$R5 != 0/)
+  // Must re-enumerate after clearing and return "0" if any child remains.
+  assert.match(clearFn, /StrCpy \$R6 "1"\s+ClearErrors\s+FindFirst \$R3 \$R4 "\$R0\\\*"[\s\S]*?StrCpy \$R6 "0"\s+\$\{ExitDo\}/)
+  assert.match(clearFn, /StrCpy \$R0 \$R6[\s\S]*?Exch \$R0/)
 
-  // Top-level ns*.tmp must be checked for reparse point attribute BEFORE inspecting markers inside it.
+  // Top-level ns*.tmp must be checked for reparse point attribute BEFORE inspecting markers inside it,
+  // and must probe sibling installer.lock with exclusive CreateFileW before calling dsbSafeRemoveDir (R2 P2).
   const cleanupBody = macro('dsbCleanupStaleTempDirs')
   const attrIdx = cleanupBody.indexOf('GetFileAttributesW(w R2)')
   const reparseIdx = cleanupBody.indexOf('0x400')
   const markerIdx = cleanupBody.indexOf('${DSB_TEMP_MARKER}')
+  const lockCheckIdx = cleanupBody.indexOf('$R2\\installer.lock')
+  const removeIdx = cleanupBody.indexOf('!insertmacro dsbSafeRemoveDir "$R2"')
   assert.ok(attrIdx > 0 && reparseIdx > attrIdx && markerIdx > reparseIdx, 'must reject reparse points before inspecting markers inside ns*.tmp')
-  assert.match(cleanupBody, /!insertmacro dsbSafeRemoveDir "\$R2"/)
+  assert.ok(lockCheckIdx > markerIdx && removeIdx > lockCheckIdx, 'must check sibling installer.lock before deleting ns*.tmp')
+  assert.match(cleanupBody, /CreateFileW\(w R4, i 0x40000000, i 0, p 0, i 3, i 0x80, p 0\) p \.R3/)
+  assert.match(cleanupBody, /CloseHandle\(p R3\)/)
+  assert.match(cleanupBody, /\$\{If\} \$R5 == "0"\s+!insertmacro dsbSafeRemoveDir "\$R2"/)
 })
 
-test('customInstall marks Completed=1 only after non-empty verification and rolls back + Aborts on verification failure', () => {
+test('customInstall verifies manifest exact byte sizes before marking Completed=1 and rolls back + Aborts on mismatch (R2 P1-1)', () => {
   // electron-builder calls customInstall after installing files and writing registry entries.
   assert.doesNotMatch(macro('customInit'), /Rename "\$\{DSB_ROLLBACK\}" "\$\{DSB_ROLLBACK_STAGING\}"/)
+  assert.ok(include.includes('!define DSB_INSTALL_MANIFEST "resources\\dsb-install-manifest.txt"'))
   const body = macro('customInstall')
   assert.match(body, /IfFileExists "\$INSTDIR\\\$\{APP_EXECUTABLE_FILENAME\}" 0 dsbInstallVerifyFailed/)
   assert.match(body, /IfFileExists "\$INSTDIR\\resources\\app\.asar" 0 dsbInstallVerifyFailed/)
+  assert.match(body, /IfFileExists "\$INSTDIR\\\$\{DSB_INSTALL_MANIFEST\}" 0 dsbInstallVerifyFailed/)
   assert.match(body, /Push "\$INSTDIR\\\$\{APP_EXECUTABLE_FILENAME\}"\s+Call dsbGetFileSize/)
   assert.match(body, /Push "\$INSTDIR\\resources\\app\.asar"\s+Call dsbGetFileSize/)
+  assert.match(body, /Push "\$INSTDIR"\s+Call dsbVerifyInstallManifest\s+Pop \$R0\s+\$\{If\} \$R0 != "1"\s+Goto dsbInstallVerifyFailed/)
 
-  // Completed=1 must be written AFTER verification and BEFORE rollback retirement.
+  // Verify dsbVerifyInstallManifest parses <size>|<relPath>, checks exact size, and requires both exe & app.asar.
+  const verifyFn = nsisFunction('dsbVerifyInstallManifest')
+  assert.match(verifyFn, /FileOpen \$1 "\$R1" r/)
+  assert.match(verifyFn, /FileRead \$1 \$2/)
+  assert.match(verifyFn, /Push "\$0\\\$6"\s+Call dsbGetFileSize\s+Pop \$7\s+\$\{If\} \$7 == 0\s+\$\{OrIf\} \$7 != \$5/)
+  assert.match(verifyFn, /\$\{If\} \$6 == "\$\{APP_EXECUTABLE_FILENAME\}"\s+StrCpy \$8 "1"\s+\$\{ElseIf\} \$6 == "resources\\app\.asar"\s+StrCpy \$9 "1"/)
+  assert.match(verifyFn, /\$\{If\} \$8 == "1"\s+\$\{AndIf\} \$9 == "1"\s+StrCpy \$R0 "1"/)
+
+  // Completed=1 must be written AFTER manifest verification and BEFORE rollback retirement.
+  const manifestIdx = body.indexOf('Call dsbVerifyInstallManifest')
   const completedIdx = body.indexOf('WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "Completed" "1"')
   const renameIdx = body.indexOf('Rename "${DSB_ROLLBACK}" "${DSB_ROLLBACK_STAGING}"')
   const disarmIdx = body.indexOf('DeleteRegValue HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"')
-  assert.ok(completedIdx > 0 && renameIdx > completedIdx && disarmIdx > renameIdx)
+  assert.ok(manifestIdx > 0 && completedIdx > manifestIdx && renameIdx > completedIdx && disarmIdx > renameIdx)
 
   assert.match(body, /!insertmacro dsbSafeRemoveDir "\$\{DSB_ROLLBACK_STAGING\}"/)
   assert.match(body, /DeleteRegKey HKCU "\$\{DSB_RECOVERY_REG_KEY\}"/)
@@ -113,15 +223,18 @@ test('customInstall marks Completed=1 only after non-empty verification and roll
   assert.match(body, /!insertmacro dsbCleanupStaleTempDirs/)
   assert.match(body, /Call dsbReleaseInstallerLock/)
 
-  // Verification failure must NOT fall through as success: must restore rollback, clean temp, and Abort non-zero.
+  // Verification failure must NOT fall through as success: must restore rollback, clean temp, release lock, and Abort non-zero.
   const failBlock = body.slice(body.indexOf('dsbInstallVerifyFailed:'))
   assert.match(failBlock, /Call dsbRestoreRollback/)
   assert.match(failBlock, /!insertmacro dsbCleanupStaleTempDirs/)
+  assert.match(failBlock, /Call dsbReleaseInstallerLock/)
   assert.match(failBlock, /SetErrorLevel 1/)
   assert.match(failBlock, /\bAbort\b/)
 })
 
-test('dsbArmRecovery snapshots full uninstall metadata and writes a Completed-gated, reparse-safe recover.ps1', () => {
+test('dsbArmRecovery uses deferred-delete !DSBotUpdateRecovery, re-arms on error, and aborts on reparse-point root (R2 P1-2 & P1-3)', () => {
+  assert.ok(include.includes('!define DSB_RUNONCE_VALUE "!DSBotUpdateRecovery"'))
+
   const body = macro('dsbArmRecovery')
   assert.doesNotMatch(body, /^\s*(?:Abort|Quit|SetErrorLevel)\b/im)
   assert.match(body, /WriteRegStr HKCU "\$\{DSB_RECOVERY_REG_KEY\}" "Completed" "0"/)
@@ -136,7 +249,6 @@ test('dsbArmRecovery snapshots full uninstall metadata and writes a Completed-ga
     assert.match(body, new RegExp(`WriteRegStr HKCU "\\$\\{DSB_RECOVERY_REG_KEY\\}" "Snap${field}"`))
   }
   assert.match(body, /WriteRegStr HKCU "\$\{DSB_RECOVERY_REG_KEY\}" "SnapInstallLocation"/)
-  assert.match(body, /WriteRegStr HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}" 'powershell\.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "\$\{DSB_RECOVERY_SCRIPT\}"'/)
 
   const ps1 = extractRecoveryPs1()
   const opens = (ps1.match(/\{/gu) ?? []).length
@@ -144,35 +256,52 @@ test('dsbArmRecovery snapshots full uninstall metadata and writes a Completed-ga
   assert.equal(opens, closes, 'recover.ps1 braces must balance')
 
   // P0 invariant: NEVER treat Test-Path on $inst as proof of a healthy install!
-  // Only Completed == '1' skips rollback; otherwise unconditionally clear & restore $rb.
   assert.match(ps1, /\$ErrorActionPreference = 'Stop'/u)
+  assert.match(ps1, /\$runOnceName = '!DSBotUpdateRecovery'/u)
+  assert.match(ps1, /function Rearm-Recovery/u)
   assert.match(ps1, /\$completed = \[string\]\$cfg\.Completed/u)
   assert.match(ps1, /if \(\$completed -eq '1'\)/u)
   assert.doesNotMatch(ps1, /Test-Path \(Join-Path \$inst/u, 'must never skip rollback based on file existence in $inst (truncated app.asar would fool Test-Path)')
-  assert.match(ps1, /Remove-TreeSafe -Path \$inst -RemoveSelf \$false/u, 'must clear partial $inst files safely before restoring rollback')
-  assert.match(ps1, /\[System\.IO\.FileAttributes\]::ReparsePoint/u, 'Remove-TreeSafe must guard against reparse points')
-  assert.match(ps1, /\[System\.IO\.Directory\]::Delete\(\$Path, \$false\)/u, 'Remove-TreeSafe must unlink junctions non-recursively')
-  assert.match(ps1, /Copy-Item -LiteralPath \$_\.FullName -Destination \$inst -Recurse -Force/u)
-  assert.match(ps1, /\$instExe\.Length -eq \$rbExe\.Length.*\$instAsar\.Length -eq \$rbAsar\.Length/u, 'must verify restored file sizes match backup before retiring rollback')
 
-  // P1-3 invariant: restore full install & uninstall registry metadata.
+  // R2 P1-3 invariant: Remove-TreeSafe MUST throw when asked to clear (-RemoveSelf $false) a reparse-point root or non-empty dir.
+  assert.match(ps1, /\[System\.IO\.FileAttributes\]::ReparsePoint/u, 'Remove-TreeSafe must guard against reparse points')
+  assert.match(ps1, /throw "Refusing to clear reparse point root: \$Path"/u)
+  assert.match(ps1, /throw "Directory not empty after clear: \$Path"/u)
+  assert.match(ps1, /throw "InstallDir is a reparse point or non-directory"/u)
+  assert.match(ps1, /throw "InstallDir is not empty after clear"/u)
+  assert.match(ps1, /\[System\.IO\.Directory\]::Delete\(\$Path, \$false\)/u, 'Remove-TreeSafe must unlink junctions non-recursively')
+  assert.match(ps1, /Remove-TreeSafe -Path \$inst -RemoveSelf \$false/u)
+  assert.match(ps1, /Copy-Item -LiteralPath \$_\.FullName -Destination \$inst -Recurse -Force/u)
+  assert.match(ps1, /\$instExe\.Length -eq \$rbExe\.Length.*\$instAsar\.Length -eq \$rbAsar\.Length/u)
+  assert.match(ps1, /if \(-not \$ok\) \{ throw "Restored file verification failed" \}/u)
+  assert.match(ps1, /\$rbManifest = Join-Path \$rb 'resources\\dsb-install-manifest\.txt'/u)
+
+  // R2 P1-2 invariant: registry restore must NOT swallow errors with -ErrorAction SilentlyContinue,
+  // catch block MUST re-arm !DSBotUpdateRecovery and exit non-zero leaving rollback intact,
+  // and rollback/RunOnce/UpdateRecovery are ONLY retired AFTER try succeeds.
   for (const name of ['InstallLocation', 'UninstallString', 'QuietUninstallString', 'DisplayName', 'DisplayVersion', 'Publisher', 'DisplayIcon', 'NoModify', 'NoRepair']) {
-    assert.match(ps1, new RegExp(`Set-ItemProperty -Path \\$(?:keyPath|uKeyPath) -Name '${name}'`, 'u'))
+    assert.match(ps1, new RegExp(`Set-ItemProperty -Path \\$(?:keyPath|uKeyPath) -Name '${name}'(?!.*SilentlyContinue)`, 'u'))
   }
-  assert.match(ps1, /if \(\$ok\)\s*\{[\s\S]*?Remove-TreeSafe -Path \$rb -RemoveSelf \$true/u, 'must only retire rollback after verifying restored files')
+  assert.match(ps1, /\} catch \{\r?\n\s*Rearm-Recovery\r?\n\s*exit 1\r?\n\}/u)
+  const catchIdx = ps1.indexOf('} catch {')
+  const retireRbIdx = ps1.lastIndexOf('Remove-TreeSafe -Path $rb -RemoveSelf $true')
+  const retireRunOnceIdx = ps1.lastIndexOf('Remove-ItemProperty -Path $runOncePath -Name $runOnceName')
+  const retireRegIdx = ps1.lastIndexOf('Remove-Item -Path $regPath -Recurse -Force')
+  assert.ok(catchIdx > 0 && retireRbIdx > catchIdx && retireRunOnceIdx > retireRbIdx && retireRegIdx > retireRunOnceIdx)
 })
 
-test('customHeader defines installer-only unconditional rollback, registry restore, and .onInstFailed guarded by !ifndef BUILD_UNINSTALLER', () => {
+test('customHeader defines installer-only reparse-safe rollback, strict registry restore, and .onInstFailed guarded by !ifndef BUILD_UNINSTALLER', () => {
   const header = macro('customHeader')
-  assert.match(header, /!ifndef BUILD_UNINSTALLER[\s\S]*Function dsbRestoreRollback[\s\S]*Function \.onInstFailed[\s\S]*FunctionEnd[\s\S]*!endif/)
+  assert.match(header, /!ifndef BUILD_UNINSTALLER[\s\S]*Function dsbVerifyInstallManifest[\s\S]*Function dsbRestoreRollback[\s\S]*Function \.onInstFailed[\s\S]*FunctionEnd[\s\S]*!endif/)
 
   const restoreFn = nsisFunction('dsbRestoreRollback')
   // P0 invariant: never skip rollback if $INSTDIR\resources\app.asar happens to exist (could be truncated).
   assert.doesNotMatch(restoreFn, /IfNot.*FileExists.*\$INSTDIR\\resources\\app\.asar/i)
-  assert.match(restoreFn, /!insertmacro dsbSafeClearDir "\$INSTDIR"/)
-  assert.match(restoreFn, /CopyFiles \/SILENT "\$\{DSB_ROLLBACK\}\\\*" "\$INSTDIR"/)
+  // R2 P1-3 invariant: must abort without copying or retiring rollback if dsbSafeClearDir fails or $INSTDIR is a reparse point.
+  assert.match(restoreFn, /!insertmacro dsbSafeClearDir "\$INSTDIR"\s+Pop \$R4\s+\$\{If\} \$R4 == "1"/)
+  assert.match(restoreFn, /GetFileAttributesW\(w R5\) i \.R4[\s\S]*?IntOp \$R5 \$R4 & 0x400[\s\S]*?IntOp \$R4 \$R4 & 0x10[\s\S]*?\$\{If\} \$R5 == 0\s+\$\{AndIf\} \$R4 != 0[\s\S]*?CopyFiles \/SILENT "\$\{DSB_ROLLBACK\}\\\*" "\$INSTDIR"/)
   assert.match(restoreFn, /\$\{If\} \$R4 == \$R6\s+\$\{AndIf\} \$R5 == \$R7/)
-  assert.match(restoreFn, /Call dsbRestoreRegistry/)
+  assert.match(restoreFn, /Call dsbRestoreRegistry\s+Pop \$R4\s+\$\{If\} \$R4 == "1"/)
   assert.match(restoreFn, /DeleteRegValue HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}"/)
 
   const regFn = nsisFunction('dsbRestoreRegistry')
@@ -181,14 +310,19 @@ test('customHeader defines installer-only unconditional rollback, registry resto
     assert.match(regFn, new RegExp(`WriteRegStr HKCU "\\$\\{UNINSTALL_REGISTRY_KEY\\}" "${field}"`))
   }
   assert.match(regFn, /WriteRegStr HKCU "\$\{INSTALL_REGISTRY_KEY\}" "InstallLocation"/)
+  assert.match(regFn, /StrCpy \$R1 "0"/)
 
   const failedFn = nsisFunction('.onInstFailed')
   assert.match(failedFn, /Call dsbRestoreRollback/)
   assert.match(failedFn, /!insertmacro dsbCleanupStaleTempDirs/)
   assert.match(failedFn, /Call dsbReleaseInstallerLock/)
+
+  const releaseFn = nsisFunction('dsbReleaseInstallerLock')
+  assert.match(releaseFn, /\$dsbInstallerLockHandle/)
+  assert.match(releaseFn, /\$dsbPluginsLockHandle/)
 })
 
-test('cleanupWindowsUpdateArtifacts uses a generous threshold, checks deep subtree mtimes, and honors active installer lock', async (t) => {
+test('cleanupWindowsUpdateArtifacts uses a generous threshold, checks deep subtree mtimes, and honors global and per-dir installer.lock', async (t) => {
   assert.ok(DEFAULT_MIN_AGE_MS >= 60 * 60_000, 'default stale threshold must be at least 60 minutes')
 
   const work = mkdtempSync(join(tmpdir(), 'dsb-win-cleanup-'))
@@ -231,6 +365,13 @@ test('cleanupWindowsUpdateArtifacts uses a generous threshold, checks deep subtr
   utimesSync(join(slowActiveExtract, '7z-out', 'resources'), oldDate, oldDate)
   utimesSync(join(slowActiveExtract, '7z-out'), oldDate, oldDate)
   utimesSync(slowActiveExtract, oldDate, oldDate)
+
+  // R2 P2 regression test: aged sibling ns*.tmp holding an active per-dir installer.lock must be skipped.
+  const siblingLocked = makeTemp('ns9999.tmp', '.dsbot-installer', oldDate)
+  const siblingLockPath = join(siblingLocked, 'installer.lock')
+  writeFileSync(siblingLockPath, '')
+  utimesSync(siblingLockPath, oldDate, oldDate)
+  utimesSync(siblingLocked, oldDate, oldDate)
 
   const foreignNsis = makeTemp('ns5555.tmp', join('7z-out', 'OtherApp.exe'), oldDate)
   const regularFile = join(tempDir, 'ns6666.tmp')
@@ -302,14 +443,23 @@ test('cleanupWindowsUpdateArtifacts uses a generous threshold, checks deep subtr
   assert.equal(activeHookResult.skippedActiveInstaller, true)
   assert.equal(existsSync(agedMarker), true)
 
-  // 4) Once installer.lock is aged & unlocked (orphaned by power cut), stale cleanup runs
-  //    while STILL preserving slowActiveExtract (fresh deep file) and freshDsBot.
+  // 4) Once global installer.lock is aged & unlocked, stale cleanup runs while STILL
+  //    preserving slowActiveExtract (fresh deep file), freshDsBot, and siblingLocked (active per-dir lock).
   utimesSync(lockPath, oldDate, oldDate)
   const logs = []
+  const { open } = await import('node:fs/promises')
   const result = await cleanupWindowsUpdateArtifacts({
     tempDir,
     localAppData,
     now,
+    openFile: async (path, flags) => {
+      if (path === siblingLockPath) {
+        const error = new Error('resource busy')
+        error.code = 'EBUSY'
+        throw error
+      }
+      return open(path, flags)
+    },
     log: { info: line => logs.push(line), warn: line => logs.push(line) },
   })
 
@@ -322,6 +472,7 @@ test('cleanupWindowsUpdateArtifacts uses a generous threshold, checks deep subtr
   assert.equal(existsSync(agedLegacy), false)
   assert.equal(existsSync(freshDsBot), true, 'fresh DS Bot temp dir may belong to an active installer')
   assert.equal(existsSync(slowActiveExtract), true, 'dir with fresh deep 7z-out/resources/app.asar must never be deleted')
+  assert.equal(existsSync(siblingLocked), true, 'sibling ns*.tmp with active installer.lock must never be deleted')
   assert.equal(existsSync(foreignNsis), true, 'other apps ns*.tmp must never be removed')
   assert.equal(existsSync(regularFile), true)
   assert.equal(existsSync(externalTarget), true, 'symlink target must never be removed')
@@ -339,6 +490,14 @@ test('cleanupWindowsUpdateArtifacts uses a generous threshold, checks deep subtr
     tempDir,
     localAppData,
     now,
+    openFile: async (path, flags) => {
+      if (path === siblingLockPath) {
+        const error = new Error('resource busy')
+        error.code = 'EBUSY'
+        throw error
+      }
+      return open(path, flags)
+    },
     log: { info() {}, warn() {} },
   })
   assert.equal(freshStagingResult.removedStaging, false)

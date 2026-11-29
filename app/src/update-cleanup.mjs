@@ -176,6 +176,7 @@ export async function cleanupWindowsUpdateArtifacts({
       if (!stat.isDirectory() || stat.isSymbolicLink()) continue
       if (now - stat.mtimeMs < minAgeMs) continue
       if (!isDsBotNsisTempDir(fullPath, { exists })) continue
+      if (await checkInstallerLock(join(fullPath, 'installer.lock'), { now, minAgeMs, openFile })) continue
       const latestMtime = await latestTreeMtimeMs(fullPath, { baseMtimeMs: stat.mtimeMs })
       if (now - latestMtime < minAgeMs) continue
       try {
