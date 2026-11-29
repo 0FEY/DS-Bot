@@ -56710,13 +56710,36 @@ function readListTops(list) {
   }
   return { next, visible };
 }
+function orderPositionMap(orderKey) {
+  const positions = /* @__PURE__ */ new Map();
+  if (typeof orderKey !== "string" || orderKey === "") return positions;
+  const sep = orderKey.indexOf("|");
+  const secPart = sep >= 0 ? orderKey.slice(0, sep) : "";
+  const itemPart = sep >= 0 ? orderKey.slice(sep + 1) : orderKey;
+  if (secPart !== "") {
+    const secs = secPart.split(",");
+    for (let i = 0; i < secs.length; i += 1) {
+      if (secs[i] !== "") positions.set(`sec:${secs[i]}`, i);
+    }
+  }
+  if (itemPart !== "") {
+    const items = itemPart.split(",");
+    for (let i = 0; i < items.length; i += 1) {
+      const entry = items[i];
+      const colon = entry.indexOf(":");
+      const id = colon >= 0 ? entry.slice(0, colon) : entry;
+      if (id !== "") positions.set(id, i);
+    }
+  }
+  return positions;
+}
 function useListGlide(listRef, layout, orderKey, foldKey) {
-  const tops = (0, import_react47.useRef)({ layout, orderKey: null, foldKey, map: /* @__PURE__ */ new Map() });
+  const tops = (0, import_react47.useRef)({ layout, orderKey: null, foldKey, map: /* @__PURE__ */ new Map(), orderPos: /* @__PURE__ */ new Map(), foldPending: false });
   (0, import_react47.useLayoutEffect)(() => {
     const list = listRef.current;
     if (!list) return;
     if (reducedMotion()) {
-      tops.current = { layout, orderKey, foldKey, map: /* @__PURE__ */ new Map() };
+      tops.current = { layout, orderKey, foldKey, map: /* @__PURE__ */ new Map(), orderPos: orderPositionMap(orderKey), foldPending: false };
       return;
     }
     const prev = tops.current;
@@ -56725,21 +56748,24 @@ function useListGlide(listRef, layout, orderKey, foldKey) {
     const layoutChanged = prev.layout !== layout;
     if (foldChanged && !orderChanged && !layoutChanged) {
       prev.foldKey = foldKey;
+      prev.foldPending = true;
       return;
     }
     const { next, visible } = readListTops(list);
+    const nextOrderPos = orderPositionMap(orderKey);
     const still = layoutChanged || foldChanged || prev.map.size === 0;
     const moves = [];
     if (!still) {
       for (let i = 0; i < visible.length; i += 1) {
         const { row, id, top } = visible[i];
+        if (prev.foldPending && prev.orderPos.get(id) === nextOrderPos.get(id)) continue;
         const before = prev.map.get(id);
         if (before !== void 0 && Math.abs(before - top) > 0.5) {
           moves.push({ row, dy: before - top });
         }
       }
     }
-    tops.current = { layout, orderKey, foldKey, map: next };
+    tops.current = { layout, orderKey, foldKey, map: next, orderPos: nextOrderPos, foldPending: false };
     for (let i = 0; i < moves.length; i += 1) {
       moves[i].row.animate([{ transform: `translateY(${moves[i].dy}px)` }, { transform: "none" }], SPRING_GLIDE);
     }
@@ -56754,6 +56780,7 @@ function useListGlide(listRef, layout, orderKey, foldKey) {
       if (!list || reducedMotion()) return;
       const { next } = readListTops(list);
       tops.current.map = next;
+      tops.current.foldPending = false;
     }, SPRING_SHAPE.duration + 32);
     return () => clearTimeout(timer2);
   }, [layout, foldKey]);
@@ -56879,7 +56906,7 @@ function TeamSidebar(props) {
     [sectionIdKey, order]
   );
   const foldKey = (0, import_react47.useMemo)(
-    () => sections.map((s) => `${s.id}:${s.collapsed ? 1 : 0}`).join(","),
+    () => sections.map((s) => `${s.id}:${s.collapsed ? 1 : 0}`).sort().join(","),
     [sections]
   );
   useListGlide(listRef, wideContent, orderKey, foldKey);

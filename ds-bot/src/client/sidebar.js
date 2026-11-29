@@ -621,13 +621,37 @@ function readListTops(list) {
 // collapse/expand (`foldKey`) is already driven by CSS `grid-template-rows` and skips
 // synchronous reflows and WAAPI layers completely, passively re-seeding cached offsets
 // once the fold transition settles (#2251).
+function orderPositionMap(orderKey) {
+  const positions = new Map()
+  if (typeof orderKey !== 'string' || orderKey === '') return positions
+  const sep = orderKey.indexOf('|')
+  const secPart = sep >= 0 ? orderKey.slice(0, sep) : ''
+  const itemPart = sep >= 0 ? orderKey.slice(sep + 1) : orderKey
+  if (secPart !== '') {
+    const secs = secPart.split(',')
+    for (let i = 0; i < secs.length; i += 1) {
+      if (secs[i] !== '') positions.set(`sec:${secs[i]}`, i)
+    }
+  }
+  if (itemPart !== '') {
+    const items = itemPart.split(',')
+    for (let i = 0; i < items.length; i += 1) {
+      const entry = items[i]
+      const colon = entry.indexOf(':')
+      const id = colon >= 0 ? entry.slice(0, colon) : entry
+      if (id !== '') positions.set(id, i)
+    }
+  }
+  return positions
+}
+
 function useListGlide(listRef, layout, orderKey, foldKey) {
-  const tops = useRef({ layout, orderKey: null, foldKey, map: new Map() })
+  const tops = useRef({ layout, orderKey: null, foldKey, map: new Map(), orderPos: new Map(), foldPending: false })
   useLayoutEffect(() => {
     const list = listRef.current
     if (!list) return
     if (reducedMotion()) {
-      tops.current = { layout, orderKey, foldKey, map: new Map() }
+      tops.current = { layout, orderKey, foldKey, map: new Map(), orderPos: orderPositionMap(orderKey), foldPending: false }
       return
     }
     const prev = tops.current
@@ -636,25 +660,31 @@ function useListGlide(listRef, layout, orderKey, foldKey) {
     const layoutChanged = prev.layout !== layout
     // Pure section fold/unfold: zero offsetTop reads and zero WAAPI animations.
     // Keep pre-fold coordinates until the passive post-transition re-seed runs so a
-    // genuine reorder inside the collapse window still glides instead of snapping.
+    // genuine reorder inside the collapse window still glides moved rows without animating
+    // stationary rows shifted solely by the CSS fold transition.
     if (foldChanged && !orderChanged && !layoutChanged) {
       prev.foldKey = foldKey
+      prev.foldPending = true
       return
     }
     // Phase 1: batch all DOM reads before any animation writes.
     const { next, visible } = readListTops(list)
+    const nextOrderPos = orderPositionMap(orderKey)
     const still = layoutChanged || foldChanged || prev.map.size === 0
     const moves = []
     if (!still) {
       for (let i = 0; i < visible.length; i += 1) {
         const { row, id, top } = visible[i]
+        // During an in-flight fold transition, only glide rows/sections whose logical order
+        // actually changed so stationary items shifted by collapse/expand do not jump.
+        if (prev.foldPending && prev.orderPos.get(id) === nextOrderPos.get(id)) continue
         const before = prev.map.get(id)
         if (before !== undefined && Math.abs(before - top) > 0.5) {
           moves.push({ row, dy: before - top })
         }
       }
     }
-    tops.current = { layout, orderKey, foldKey, map: next }
+    tops.current = { layout, orderKey, foldKey, map: next, orderPos: nextOrderPos, foldPending: false }
     // Phase 2: issue all WAAPI animations after reads complete.
     for (let i = 0; i < moves.length; i += 1) {
       moves[i].row.animate([{ transform: `translateY(${moves[i].dy}px)` }, { transform: 'none' }], SPRING_GLIDE)
@@ -673,6 +703,7 @@ function useListGlide(listRef, layout, orderKey, foldKey) {
       if (!list || reducedMotion()) return
       const { next } = readListTops(list)
       tops.current.map = next
+      tops.current.foldPending = false
     }, SPRING_SHAPE.duration + 32)
     return () => clearTimeout(timer)
   }, [layout, foldKey])
@@ -809,7 +840,7 @@ export function TeamSidebar(props) {
     [sectionIdKey, order],
   )
   const foldKey = useMemo(
-    () => sections.map(s => `${s.id}:${s.collapsed ? 1 : 0}`).join(','),
+    () => sections.map(s => `${s.id}:${s.collapsed ? 1 : 0}`).sort().join(','),
     [sections],
   )
   useListGlide(listRef, wideContent, orderKey, foldKey)

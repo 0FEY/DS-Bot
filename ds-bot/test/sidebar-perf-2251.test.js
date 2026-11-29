@@ -401,11 +401,13 @@ test('#2251 TeamSidebar: collapsing a section keeps siblings memoized, unmounts 
     assert.equal(readCount, 0, `section expand must perform 0 synchronous offsetTop reads, got ${readCount}`)
 
     // Reorder INSIDE the fold transition window (before the post-expand passive re-seed fires)
-    // must still glide moved rows using preserved pre-fold coordinates instead of snapping.
+    // must still glide moved rows using preserved pre-fold coordinates WITHOUT animating
+    // stationary rows whose offsetTop shifted solely due to the collapse/expand transition.
     glideOps.length = 0
     animateCount = 0
     fakeTops.set('u2', 60)
     fakeTops.set('u1', 110)
+    fakeTops.set('sec:sec-2', 490)
     React.act(() => {
       const cur = sessionsSrc.source.getSnapshot()
       sessionsSrc.source.set({
@@ -413,10 +415,29 @@ test('#2251 TeamSidebar: collapsing a section keeps siblings memoized, unmounts 
         byId: { ...cur.byId, u2: { ...cur.byId.u2, updatedAt: 95 } },
       })
     })
-    assert.ok(animateCount >= 2, `reorder inside fold transition window must still glide moved rows (got ${animateCount})`)
+    assert.equal(animateCount, 2, `reorder inside fold window must glide only the 2 swapped rows, not stationary shifted rows (got ${animateCount})`)
     assert.ok(glideOps.indexOf('animate') > glideOps.lastIndexOf('read'), `in-window reorder must batch reads before animate() writes (ops: ${glideOps.join(',')})`)
 
-    // Flush post-expand re-seed timer so tops are ready, then perform another genuine reorder (u1 moves back above u2).
+    // Moving a whole section up/down must NOT change foldKey so section reorder still glides.
+    flushTimers(SPRING_SHAPE.duration)
+    glideOps.length = 0
+    animateCount = 0
+    const swappedSectionsRaw = makeRawState({ revision: 4, sec1Collapsed: false, sec2Collapsed: false })
+    swappedSectionsRaw.sections = [swappedSectionsRaw.sections[1], swappedSectionsRaw.sections[0]]
+    fakeTops.set('sec:sec-1', 500)
+    fakeTops.set('sec:sec-2', 200)
+    React.act(() => {
+      rosterSrc.source.set(indexRoster(swappedSectionsRaw))
+    })
+    assert.ok(animateCount >= 2, `reordering sections without changing collapsed flags must keep glide animations (got ${animateCount})`)
+
+    // Restore original section order and flush before final row-reorder batching check.
+    flushTimers(SPRING_SHAPE.duration)
+    fakeTops.set('sec:sec-1', 200)
+    fakeTops.set('sec:sec-2', 500)
+    React.act(() => {
+      rosterSrc.source.set(indexRoster(makeRawState({ revision: 5, sec1Collapsed: false, sec2Collapsed: false })))
+    })
     flushTimers(SPRING_SHAPE.duration)
     glideOps.length = 0
     animateCount = 0
