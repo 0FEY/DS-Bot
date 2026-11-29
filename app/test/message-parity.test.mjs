@@ -501,6 +501,8 @@ test('file and folder references parse cleanly with no false positives and open 
     ["看 [x](https://example.com/a\\)'@file.md，notes)", [], []],
     ["看 https:/example.com/(a)'@file.md，notes", [], []],
     ["看 www.example.com/a'@file.md，notes", [], []],
+    ['(/tmp/config.md，然后重启)', ['/tmp/config.md'], ['/tmp/config.md']],
+    ['看 (https://example.com/a，docs/usage.md)', [], []],
     ['/tmp/a.md、「http:(/」，/health，/tmp/a/b.md', ['/tmp/a.md'], ['/tmp/a.md']],
     ['看 www.example.com/a，docs/usage.md', ['docs/usage.md'], ['docs/usage.md']],
     ['看 /tmp/a.md;[x](http:例/《]/;a/b/c.js/)', ['/tmp/a.md;[x](http:例/《]/;a/b/c.js/)'], ['/tmp/a.md;[x](http:例/《]/;a/b/c.js/)']],

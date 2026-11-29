@@ -342,16 +342,18 @@ const CJK_PUNCT_RE = /[，。、；：！？（）【】《》〈〉「」『』
 // Longer tokens keep the old boundaries: rescanning after each cut would be quadratic.
 const MAX_CUT_TOKEN = 1024
 // The cut only fires when its text is a plain path (letters, digits, `._~-/\`, an optional leading `@`, a drive
-// `X:\`, a `:line` or `#L` suffix; no `//` or `www.`) with no ASCII before it in the same word. No URL can start
+// `X:\`, a `:line` or `#L` suffix; no `//` or `www.`) with no ASCII but an opening bracket before it in the same word. No URL can start
 // before such a cut, so it never fires inside one; other tokens keep the old boundaries.
 const PLAIN_PATH_RE =
   /^@?(?:[A-Za-z]:\\)?[\p{L}\p{N}\p{M}._~\-/\\]*(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:-L?\d+)?)?$/u
 const URL_HINT_RE = /\/\/|(?:^|[^\p{L}\p{N}])www\./iu
 const WORD_BREAK_RE = /[\s"`<>]/
+// An opening bracket cannot begin a URL, so `(/tmp/a.md，…)` still cuts.
+const OPENERS = '([{'
 
 function startsWord(text, start, floor) {
   for (let i = start - 1; i >= floor && !WORD_BREAK_RE.test(text[i]); i--) {
-    if (text.charCodeAt(i) < 0x80 || start - i > MAX_CUT_TOKEN) return false
+    if ((text.charCodeAt(i) < 0x80 && !OPENERS.includes(text[i])) || start - i > MAX_CUT_TOKEN) return false
   }
   return true
 }
