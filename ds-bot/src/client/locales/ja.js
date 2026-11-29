@@ -1297,6 +1297,7 @@ export const JA = {
   "Created group": "グループを作成しました",
   "Couldn't create the group": "グループを作成できませんでした",
   "Updated group": "グループを更新しました",
+  "Couldn't update the Bot": "Bot を更新できませんでした",
   "Couldn't update the group": "グループを更新できませんでした",
   "Deleted group": "グループを削除しました",
   "Couldn't delete the group": "グループを削除できませんでした",

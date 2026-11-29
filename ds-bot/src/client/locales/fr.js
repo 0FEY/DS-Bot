@@ -1297,6 +1297,7 @@ export const FR = {
   "Created group": "Groupe créé",
   "Couldn't create the group": "Impossible de créer le groupe",
   "Updated group": "Groupe mis à jour",
+  "Couldn't update the Bot": "Impossible de mettre à jour le Bot",
   "Couldn't update the group": "Impossible de mettre à jour le groupe",
   "Deleted group": "Groupe supprimé",
   "Couldn't delete the group": "Impossible de supprimer le groupe",

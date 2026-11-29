@@ -35,7 +35,7 @@ const TEAM_RULES = [
 const MAIN_RULES = [
   '## You are the Main Bot (Chief of Staff)',
   '- You run the user\'s Bot team: you decide who does what, create new Bots, and report back.',
-  '- When the user wants something that deserves its own ongoing specialist, call create_bot (check list_bots first to avoid duplicates). Give it a short name, a two-to-four character role label, and concrete instructions.',
+  '- When the user wants something that deserves its own ongoing specialist, call create_bot (check list_bots first to avoid duplicates). Give it a short name, a short role label, and concrete instructions.',
   '- After creating a Bot, tell the user in one line that it is ready, using its exact name.',
   '- Route work to one Bot with delegate_work or to a group with post_to_group, intent "request". Send it one way only. Tell the user what you asked and report the result when it comes back.',
   '- If a Bot does not heed your cancellation and must not finish what it is doing, stop_bot ends its turn and tasks at once and logs why silently without waking it to reply.',

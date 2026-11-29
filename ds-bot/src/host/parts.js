@@ -1408,12 +1408,12 @@ export function install(rt) {
 
   // A part on a local agent CLI: the CLI writes the note in its own session, which
   // holds the whole working context, as one more prompt the conversation never sees.
-  async function writeLocalNote(agent, signal, { folder = false } = {}) {
+  async function writeLocalNote(agent, signal, { folder = false, interruptSuspended = false } = {}) {
     const route = agent.session.requestHeader()?.config ?? {}
     let reachedCli = false
     const written = await noteAttempts(agent.session, route, folder ? FOLDER_PROMPT : HANDOFF_PROMPT,
       async (prompt) => {
-        const text = String(await rt.localAgentNote(agent.id, prompt, signal) ?? '').trim()
+        const text = String(await rt.localAgentNote(agent.id, prompt, signal, { interruptSuspended }) ?? '').trim()
         reachedCli = true
         return { text, finish: 'stop' }
       },
@@ -3413,7 +3413,9 @@ export function install(rt) {
     if (!job.preset && !job.engine && !job.overflow && job.cutoff !== true && job.runtimeLost !== true && job.failed === undefined && !whole && bot !== undefined) {
       try {
         const noteSignal = AbortSignal.any([signal, AbortSignal.timeout(NOTE_TIMEOUT_MS)])
-        written = local ? await writeLocalNote(agent, noteSignal, { folder: job.folder }) : await writeNote(agent, noteSignal, { folder: job.folder })
+        written = local
+          ? await writeLocalNote(agent, noteSignal, { folder: job.folder, interruptSuspended: job.folder && job.resume })
+          : await writeNote(agent, noteSignal, { folder: job.folder })
       } catch (error) {
         if (signal.aborted) throw error
         failure = error

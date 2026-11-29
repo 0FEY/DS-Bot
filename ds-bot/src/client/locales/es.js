@@ -1309,6 +1309,7 @@ export const ES = {
   'Created group': 'Grupo creado',
   "Couldn't create the group": 'No se pudo crear el grupo',
   'Updated group': 'Grupo actualizado',
+  "Couldn't update the Bot": 'No se pudo actualizar el Bot',
   "Couldn't update the group": 'No se pudo actualizar el grupo',
   'Deleted group': 'Grupo eliminado',
   "Couldn't delete the group": 'No se pudo eliminar el grupo',

@@ -11,6 +11,7 @@ import { createRuntime } from '../index.js'
 import { CATALOG_PACK_TOOLS, GROUP_ONLY_TOOLS, TASK_HIDDEN_TEAM_TOOLS, TEAM_TOOLS } from '../src/host/constants.js'
 import { fakeContext } from './fake-ctx.js'
 import { BUILTIN_PACKS } from '../src/host/builtin-packs.js'
+import { LoopbackMcp } from '../src/host/local-agents/mcp.js'
 
 // tools.js keeps the DSH names a Bot Session never serves in one place; the
 // assemble must add none of them.
@@ -922,6 +923,47 @@ test('reapplying a connector mask keeps tools that the current scope already hid
   rt.connectorOffFor = () => []
   rt.reapplyToolMasks()
   assert.equal(host.restricted.some(entry => entry.sessionId === 'a' && entry.deny.includes(name)), false)
+})
+
+test('a POST-only Codex Main Bot can update its first group without refreshing the catalog', async (t) => {
+  const team = structuredClone(TEAM)
+  team.rooms = {}
+  team.bots.a.model = 'local-codex-cli/default'
+  const host = start(team)
+  t.after(host.stop)
+  await host.call('state', {})
+  await host.agentCreated('a')
+
+  const agent = host.agentOf('a')
+  const mcp = new LoopbackMcp(() => host.ctx.tools.schemas(agent), async ({ name, arguments: args, callId }) => {
+    const scoped = host.scoped.find(entry => entry.sessionId === agent.id && entry.name === name)
+    assert.ok(scoped, `${name} is no longer registered for this Session`)
+    return { text: await scoped.tool.execute(args, { agent, name, callId }) }
+  })
+  await mcp.listen()
+  t.after(() => mcp.close())
+  const post = (method, params) => fetch(mcp.url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${mcp.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  })
+  host.emit('a', 'turn/start', { turn: 1 })
+  const listed = await post('tools/list')
+  const catalog = (await listed.json()).result.tools.map(tool => tool.name)
+  const call = async (name, args) => {
+    assert.ok(catalog.includes(name), `${name} is missing from Codex's cached tools/list`)
+    const response = await post('tools/call', { name, arguments: args })
+    const result = JSON.parse((await response.text()).trim().slice('data: '.length)).result
+    assert.equal(result.isError, false)
+    return result.content[0].text
+  }
+  assert.match(await call('create_group', { name: 'Launch', members: ['Writer'] }), /Created group "Launch"/)
+  host.emit('a', 'turn/end', { turn: 1 })
+  host.emit('a', 'turn/start', { turn: 2 })
+  await call('update_group', { group: 'Launch', notice: 'Notice V2' })
+  assert.equal(Object.values(rt.state.rooms)[0].notice, 'Notice V2')
+  for (const name of [...GROUP_ONLY_TOOLS, 'delete_group']) assert.ok(catalog.includes(name), name)
+  host.emit('a', 'turn/end', { turn: 2 })
 })
 
 test('role and context tool pruning adapts across groupless/group, Main/Worker, packs, and task transitions', async (t) => {

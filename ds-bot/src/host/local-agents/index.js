@@ -846,7 +846,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     // answer the context steward when the team has no model of its own.
     localAgentContext: sessionId => adapter.contextOf(String(sessionId)),
     localAgentCompact: (sessionId, signal) => adapter.compact(String(sessionId), signal),
-    localAgentNote: (sessionId, text, signal) => adapter.note(String(sessionId), text, signal),
+    localAgentNote: (sessionId, text, signal, options) => adapter.note(String(sessionId), text, signal, options),
     localAgentAsk: (sessionId, request) => adapter.ask(String(sessionId), request),
     notifyLocalAgentToolsChanged: sessionId => adapter.notifyToolsChanged(sessionId),
     localAgentBadge: (ref) => {
