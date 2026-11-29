@@ -1502,9 +1502,9 @@ export function install(rt) {
         return 'Nobody would answer: your post only calls the members you name. Write "@Name" for each member who should answer, or post with report_back: false.'
       }
       const reportBack = !notice && !(member && named.length === 0) && args.report_back !== false
-      const postMentionRefs = text.length > MESSAGE_INLINE_MAX
-        ? captureMentionRefs(stripToolCallTags(text), Object.values(rt.state.bots))
-        : undefined
+      const mentionBots = text.length > MESSAGE_INLINE_MAX ? Object.values(rt.state.bots) : undefined
+      const postMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(stripToolCallTags(text), mentionBots)
+      const wholePostMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(text, mentionBots)
       const long = await rt.attachLong(text, `Post from ${sender.name}.txt`)
       if (long === undefined) return tooLong(text)
 
@@ -1541,6 +1541,7 @@ export function install(rt) {
           ...(sub ? { sub } : {}),
           ...(long.length ? { length: long.length } : {}),
           ...(postMentionRefs === undefined ? {} : { postMentionRefs }),
+          ...(wholePostMentionRefs === undefined ? {} : { wholePostMentionRefs }),
         }, long.files)
       } catch (failure) {
         if (failure?.delivered !== true && reportId !== undefined) {

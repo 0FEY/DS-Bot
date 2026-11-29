@@ -156,7 +156,7 @@ export function useFold(text, { limit = FOLD_AT, whole, live = false, markdown =
       : t('Only the start of this message is kept here')
   return {
     shown: loaded?.text ?? text,
-    shownMentionRefs: mentionRefs,
+    shownMentionRefs: loaded === undefined ? mentionRefs : whole?.mentionRefs ?? mentionRefs,
     control: h('span', { className: 'bt-fold' },
       note ? h('span', { className: 'bt-fold-note' }, note) : null,
       h('button', { type: 'button', className: 'bt-more', onClick: () => setOpen(false) }, t('Show less'))),

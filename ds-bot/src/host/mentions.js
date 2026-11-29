@@ -51,6 +51,7 @@ export function install(rt) {
         seq: event.seq,
         trimmed: refs,
         post: refs,
+        ...(source.wholePostMentionRefs === undefined ? {} : { wholePost: source.wholePostMentionRefs }),
       })
       return
     }

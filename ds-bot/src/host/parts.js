@@ -4498,7 +4498,7 @@ export function install(rt) {
           ...(source.changes === undefined ? {} : { changes: source.changes }),
           text: textOf(content).replace(/^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, ''),
           ...(mentionRefs === undefined ? {} : { mentionRefs }),
-          ...(file ? { file, length: source.length } : {}),
+          ...(file ? { file, length: source.length, ...(source.wholePostMentionRefs === undefined ? {} : { wholePostMentionRefs: source.wholePostMentionRefs }) } : {}),
           ...(presented.length > 0 ? { presented } : {}),
           time: event.time,
         })

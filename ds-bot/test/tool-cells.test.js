@@ -1416,6 +1416,25 @@ test('a group reply shows presented file cards, preserves avatar on files-only m
   assert.equal(notices.length, 1)
 })
 
+test('expanding a long group post preserves the attachment’s literal DSML example', async () => {
+  const file = { attachmentId: 'attachment' }
+  const whole = { whole: true, text: '```xml\n</DSML invoke>\n</DSML calls>\n```\n' + 'x'.repeat(2000) }
+  const actions = { fileText: async () => whole }
+  const preview = '[A long message: 2040 characters.]\n```xml\n</DSML invoke>\n…'
+  const node = {
+    key: 'trigger', kind: 'turn-trigger', location: { turn: { turn: 1 } },
+    data: {
+      seq: 8, content: [...text$('[Group post from Writer]\n' + preview), { type: 'file', attachment: file }],
+      source: { kind: 'bot', role: 'post', senderSessionId: 'writer', length: whole.text.length },
+    },
+  }
+  const trigger = TriggerCell({
+    node, sessionId: 'room', actions, useRoster: select => select(team()), useSessions: select => select({ byId: {} }),
+    useTurnClock: select => select({}), useUi: select => select({ visits: {}, reactions: {} }),
+  })
+  assert.equal((await trigger.props.whole.load()).text, whole.text)
+})
+
 test('a group post trigger and ChatRows earlier part pass openFile through to presented file cards', async () => {
   const opened = []
   const openFile = path => { opened.push(path); return Promise.resolve() }

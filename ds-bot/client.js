@@ -50143,7 +50143,7 @@ function useFold(text, { limit = FOLD_AT, whole: whole2, live = false, markdown 
   const note = !cut || read === void 0 || read === "loading" || loaded?.whole ? null : loaded !== void 0 && loaded.text.length > text.length ? t("Showing the first {count} characters", { count: loaded.text.length.toLocaleString() }) : t("Only the start of this message is kept here");
   return {
     shown: loaded?.text ?? text,
-    shownMentionRefs: mentionRefs,
+    shownMentionRefs: loaded === void 0 ? mentionRefs : whole2?.mentionRefs ?? mentionRefs,
     control: (0, import_react35.createElement)(
       "span",
       { className: "bt-fold" },
@@ -52341,10 +52341,6 @@ function stableFallbackBot(row, id, name, color) {
   }
   return cached;
 }
-async function readPostText(actions, file) {
-  const value = await actions.fileText(file);
-  return typeof value?.text === "string" ? { ...value, text: stripToolCallTags(value.text) } : value;
-}
 function stableWhole(row, actions) {
   if (!row.file) return void 0;
   let cached = wholeLoaderCache.get(row);
@@ -52353,7 +52349,7 @@ function stableWhole(row, actions) {
       file: row.file,
       length: row.length,
       actions,
-      value: { length: row.length, load: () => readPostText(actions, row.file) }
+      value: { length: row.length, load: () => actions.fileText(row.file), mentionRefs: row.wholePostMentionRefs }
     };
     wholeLoaderCache.set(row, cached);
   }
@@ -52710,7 +52706,7 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
           messageId: postMessageId,
           changes: source.changes,
           mentionRefs: source.postMentionRefs ?? legacyPostMentions?.post,
-          whole: file ? { length: source.length, load: () => readPostText(actions, file) } : void 0
+          whole: file ? { length: source.length, load: () => actions.fileText(file), mentionRefs: source.wholePostMentionRefs ?? legacyPostMentions?.wholePost } : void 0
         });
       }
       if (source.role === "report") {
