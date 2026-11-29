@@ -934,7 +934,7 @@ export function install(rt) {
     return false
   }
 
-  const openRoomCall = (room, callerBotId, callees, { parentWorkId, callerExchangeId, follows, returnAddress, goalText } = {}) => {
+  const openRoomCall = (room, callerBotId, callees, { parentWorkId, callerExchangeId, follows, returnAddress, goalText, dedupExcludeExchangeId } = {}) => {
     const handle = writableDb()
     if (handle === null || !callerBotId || callees.length === 0) return undefined
     const callerBot = rt.botOf(callerBotId)
@@ -954,7 +954,7 @@ export function install(rt) {
       const admitted = []
       if (typeof rt.scanDuplicateAdmission === 'function') {
         for (const peer of callees) {
-          const scan = rt.scanDuplicateAdmission(handle, { calleeBotId: peer.id, goalKey, claimKeys, callerBotId })
+          const scan = rt.scanDuplicateAdmission(handle, { calleeBotId: peer.id, goalKey, claimKeys, callerBotId, excludeExchangeId: dedupExcludeExchangeId })
           if (scan.collision !== undefined) {
             duplicates.push({ peer, existing: scan.collision.work, collision: scan.collision })
             continue
@@ -1123,7 +1123,15 @@ export function install(rt) {
   // execution under exactly the rules of `openRoomCall` (never into a group `room_work`,
   // never into a paused work, never across caller/room boundaries, nothing merged for a
   // duplicate inside the same room where the post already stands in the room log).
-  const dedupeInviteSpeakers = (room, callerBotId, speakers, goalText) => {
+  const dedupeInviteSpeakers = (room, callerBotId, speakers, goalText, { priorDuplicates, excludeExchangeId } = {}) => {
+    // A post already deduped at admission (a queued cold-round post) never scans or merges
+    // again: the admission-time outcome is the single point of decision, so the input is
+    // merged exactly once and the same speakers stay excluded however long the post waits.
+    if (priorDuplicates !== undefined) {
+      const duplicateIds = new Set(priorDuplicates.map(item => item.peer?.id ?? item).filter(Boolean))
+      if (duplicateIds.size === 0) return { speakers, duplicates: [] }
+      return { speakers: speakers.filter(peer => !duplicateIds.has(peer.id)), duplicates: priorDuplicates }
+    }
     const handle = writableDb()
     if (handle === null || !callerBotId || speakers.length === 0 || typeof rt.scanDuplicateAdmission !== 'function') {
       return { speakers, duplicates: [] }
@@ -1137,7 +1145,7 @@ export function install(rt) {
       const duplicates = []
       const admitted = []
       for (const peer of speakers) {
-        const scan = rt.scanDuplicateAdmission(handle, { calleeBotId: peer.id, goalKey, claimKeys, callerBotId })
+        const scan = rt.scanDuplicateAdmission(handle, { calleeBotId: peer.id, goalKey, claimKeys, callerBotId, excludeExchangeId })
         if (scan.collision !== undefined) {
           duplicates.push({ peer, existing: scan.collision.work, collision: scan.collision })
         } else {
@@ -1171,6 +1179,134 @@ export function install(rt) {
     }
     return { speakers: outcome?.admitted ?? speakers, duplicates: outcome?.duplicates ?? [] }
   }
+
+  // ---------------------------------------------------------------------------
+  // Group-invite visibility for admission dedup (the reverse direction of #2551): an
+  // invite wakes its Bot without any work row of its own, so work scans alone would never
+  // see that the callee already executes the task in the group. Every state a mention
+  // passes through is covered:
+  //  - `queued`: the post sits in `rt.roomInbox` / `laterPosts`, not yet consumed by a round
+  //    (queued user posts live only there; Bot posts additionally register at admission so
+  //    nothing depends on how the relay pipeline carries them).
+  //  - `active`: the round armed the member's slot — registered when the invite calls the
+  //    member in, retired when the member's turn consuming it ends or the round closes.
+  // Entries are process-local like the rounds they mirror; a restart re-derives state from
+  // the durable side of the pipeline.
+  /** @type {Map<string, Array<{roomId:string, botId:string, posterId?:string, text:string, round?:object, consumedAt?:number}>>} */
+  const activeInvites = new Map()
+  const registerInvites = (roomId, botIds, { posterId, text, round } = {}) => {
+    if (typeof text !== 'string' || text.trim() === '') return
+    for (const botId of botIds) {
+      if (typeof botId !== 'string' || botId === '') continue
+      const entry = { roomId, botId, posterId, text, round }
+      const list = activeInvites.get(botId) ?? []
+      if (!list.some(item => item.roomId === roomId && item.text === text && item.consumedAt === undefined)) {
+        list.push(entry)
+        activeInvites.set(botId, list)
+      }
+    }
+  }
+  const consumeInvitesOf = (roomId, botId) => {
+    const list = activeInvites.get(botId)
+    if (list === undefined) return
+    const ts = Date.now()
+    for (const entry of list) {
+      if (entry.roomId === roomId && entry.consumedAt === undefined) entry.consumedAt = ts
+    }
+  }
+  const dropRoundInvites = (round) => {
+    for (const [botId, list] of activeInvites) {
+      const kept = list.filter(entry => entry.round !== round || entry.consumedAt !== undefined)
+      if (kept.length !== list.length) {
+        if (kept.length === 0) activeInvites.delete(botId)
+        else activeInvites.set(botId, kept)
+      }
+    }
+  }
+
+  // The invite input a Bot is executing or about to execute in groups, for
+  // `scanDuplicateAdmission`: unconsumed registered entries plus the posts still waiting
+  // for their round. Admission-deduped speakers are not invited at all, so a post carrying
+  // its admission result never counts as inviting them.
+  const scanGroupInvites = (botId, { excludeExchangeId } = {}) => {
+    if (typeof botId !== 'string' || botId === '') return []
+    const out = []
+    const push = (roomId, posterId, text) => {
+      if (typeof text !== 'string' || text.trim() === '') return
+      if (out.some(item => item.roomId === roomId && item.text === text)) return
+      out.push({ roomId, posterId, text })
+    }
+    for (const entry of activeInvites.get(botId) ?? []) {
+      if (entry.consumedAt !== undefined) continue
+      if (rt.roomOf(entry.roomId) === undefined) continue
+      push(entry.roomId, entry.posterId, entry.text)
+    }
+    const everyone = new Map()
+    const membersOf = (room) => {
+      if (!everyone.has(room.id)) everyone.set(room.id, room.members.map(rt.botOf).filter(Boolean))
+      return everyone.get(room.id)
+    }
+    const postInvitesBot = (room, post) => {
+      if (post.logged !== undefined || isStoppedRelay(post)) return false
+      if (post.botId === botId) return false
+      if (post.kickoff === true || post.goal !== undefined) return false
+      if (post.progress === true || post.late === true || post.quiet === true) return false
+      if (post.failed !== undefined || post.resumed === true || post.stopped === true || post.done === true) return false
+      if (post.resumedPause === true) return false
+      if ((post.dedupDuplicateIds ?? []).includes(botId)) return false
+      const members = membersOf(room)
+      let opened
+      if (post.botId === undefined) {
+        const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions: mentionsIn(String(post.text ?? ''), members) })
+        opened = { speakers: addressedMembers(invite, members), kind: 'invite' }
+      } else {
+        opened = openingCall(room, { ...post, botId: post.botId })
+      }
+      if (opened.kind !== 'invite' && opened.kind !== 'call') return false
+      return opened.speakers.some(peer => peer.id === botId)
+    }
+    const scanPosts = (roomId, posts) => {
+      const room = rt.roomOf(roomId)
+      if (room === undefined) return
+      for (const post of posts ?? []) {
+        // The post being deduped right now is never evidence against itself: admission
+        // passes its exchange identity so the scan only sees OTHER executions.
+        if (excludeExchangeId !== undefined && post.exchangeId === excludeExchangeId) continue
+        const text = String(post.text ?? '')
+        if (text.trim() === '') continue
+        if (postInvitesBot(room, post)) push(roomId, post.botId, text)
+      }
+    }
+    for (const [roomId, posts] of rt.roomInbox ?? []) scanPosts(roomId, posts)
+    for (const [roomId, posts] of laterPosts) scanPosts(roomId, posts)
+    // Posts actually queue in the group Session's own inbox: they only reach `roomInbox`
+    // once the Session takes them up, which can be arbitrarily late while the Session is
+    // busy. Scan both lanes so the whole queued window is visible to admission dedup.
+    for (const room of Object.values(rt.state?.rooms ?? {})) {
+      if (!Array.isArray(room.members) || !room.members.includes(botId)) continue
+      const sessionId = rt.sessionOfRoom?.(room)
+      if (typeof sessionId !== 'string' || sessionId === '') continue
+      const agent = rt.ctx?.get?.('agents')?.get?.(sessionId)
+      for (const lane of [agent?.inbox?.nextTurn, agent?.inbox?.nextStep]) {
+        for (const msg of Array.isArray(lane) ? lane : []) {
+          const src = msg?.source
+          if (excludeExchangeId !== undefined && src?.exchangeId === excludeExchangeId) continue
+          if (src?.kind === SOURCE_KIND && src.role === 'post') {
+            if ((src.dedupDuplicateIds ?? []).includes(botId)) continue
+            const raw = textOf(msg.content).replace(/^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '')
+            if (raw.trim() === '') continue
+            if (postInvitesBot(room, { ...src, botId: src.senderSessionId, text: raw })) push(room.id, src.senderSessionId, raw)
+          } else if (src?.kind === 'user') {
+            const text = textOf(msg.content)
+            if (text.trim() === '') continue
+            if (postInvitesBot(room, { botId: undefined, text })) push(room.id, undefined, text)
+          }
+        }
+      }
+    }
+    return out
+  }
+  rt.scanGroupInvites = scanGroupInvites
 
   const recordParentResult = (parentWorkId, { botId, name, seq, worked = false }) => {
     const handle = writableDb()
@@ -2502,13 +2638,23 @@ export function install(rt) {
     resumeBy,
     existingChildren,
     goalText,
+    inviteText,
+    dedupExcludeExchangeId,
   } = {}) {
     if (callees.length === 0) return { ok: true }
+    // A genuine user invite (no delegating Bot, no result, no resume) wakes its members
+    // without any work row: register the input it carries so admission dedup sees the
+    // execution starting here (`scanGroupInvites`). Bot-authored invites register at
+    // admission instead — their posts carry `dedupAdmitted`, and a cold post waits in the
+    // queue long before any round exists.
+    if (by === undefined && !resultOnly && resumeWorkId === undefined && typeof inviteText === 'string' && inviteText.trim() !== '') {
+      registerInvites(round.roomId, callees.map(peer => peer.id), { posterId: undefined, text: inviteText, round })
+    }
     const room = rt.roomOf(round.roomId)
     let childWorkByBot = existingChildren
     let duplicates = []
     if (by !== undefined && !resultOnly && resumeWorkId === undefined && childWorkByBot === undefined && room !== undefined) {
-      const opened = openRoomCall(room, by, callees, { parentWorkId, callerExchangeId, follows, returnAddress, goalText })
+      const opened = openRoomCall(room, by, callees, { parentWorkId, callerExchangeId, follows, returnAddress, goalText, dedupExcludeExchangeId })
       if (opened?.cycle === true) {
         return { cycle: true, target: opened.target }
       }
@@ -2722,7 +2868,7 @@ export function install(rt) {
       const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions })
       const speakers = addressedMembers(invite, members)
       const note = mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user'
-      callIn(round, speakers, note, undefined, { ordered: invite.ordered === true })
+      callIn(round, speakers, note, undefined, { ordered: invite.ordered === true, inviteText: line.text ?? '' })
     }
     resumePausedRoomWorks(room, round, { reason: 'user_message' })
     saveSoon()
@@ -2836,6 +2982,10 @@ export function install(rt) {
       (turnNumber) => { finishedTurn = turnNumber },
       () => consumeParentResults(slot.workId, consumedResultSeq, consumedFinished),
     )
+    // The turn took up every input queued for it: the invites it consumed no longer count
+    // as pending executions. Invites posted DURING the turn keep their entries — they arm
+    // the next turn, which has not consumed them yet.
+    consumeInvitesOf(room.id, member.id)
     if (reply?.left === true) {
       clearPresented(room.id, member.id)
       if (slot.exchangeId !== undefined) explicitCallsByExchange.delete(slot.exchangeId)
@@ -3021,8 +3171,15 @@ export function install(rt) {
     if (extra.resumed || (extra.stopped && !extra.askedBy)) return false
     const post = { ...extra, botId: sender.id, name: sender.name, text }
     const opened = openingCall(room, post)
-    const { speakers, kind, ordered } = opened
-    if (speakers.length === 0) return false
+    const { kind, ordered } = opened
+    // A post deduped at admission carries its final speaker outcome: its deduped members
+    // are never woken, even if the post queued into a running round, and nothing scans or
+    // merges a second time.
+    const admissionDuplicateIds = post.dedupAdmitted === true ? new Set((post.dedupDuplicateIds ?? []).filter(Boolean)) : undefined
+    const speakers = admissionDuplicateIds === undefined
+      ? opened.speakers
+      : opened.speakers.filter(peer => !admissionDuplicateIds.has(peer.id))
+    if (speakers.length === 0) return admissionDuplicateIds !== undefined && admissionDuplicateIds.size > 0 ? 'duplicate' : false
     if (kind === 'result') {
       const resultWorkId = extra.parentWorkId ?? extra.batch ?? extra.route?.callId ?? extra.route?.batch
       const resultWork = resultWorkId ? db()?.getWork(resultWorkId) : undefined
@@ -3051,6 +3208,7 @@ export function install(rt) {
         follows: extra.route?.follows,
         returnAddress: extra.returnAddress,
         goalText: text,
+        dedupExcludeExchangeId: extra.exchangeId,
       })
       if (result.cycle) return 'cycle'
       if (result.duplicate === true) return 'duplicate'
@@ -3068,13 +3226,18 @@ export function install(rt) {
     // plus a group `@Bot` repeat started the same Bot twice). A member already executing
     // this exact task is not woken; its input merged into that single execution inside
     // `dedupeInviteSpeakers`. Duplicates count in neither goal accounting nor scoped-report
-    // expansion, exactly as on the `call` path.
-    const deduped = dedupeInviteSpeakers(room, sender.id, speakers, text)
+    // expansion, exactly as on the `call` path. A post deduped at admission reuses that
+    // single outcome instead of scanning and merging again.
+    const deduped = admissionDuplicateIds !== undefined
+      ? { speakers, duplicates: [] }
+      : dedupeInviteSpeakers(room, sender.id, speakers, text, { excludeExchangeId: extra.exchangeId })
     const admittedSpeakers = deduped.speakers
     if (admittedSpeakers.length === 0) {
       return deduped.duplicates.length > 0 ? 'duplicate' : true
     }
-    callIn(round, admittedSpeakers, `${sender.name} invited you to reply`, undefined, { ordered })
+    // `by` is undefined for an invite even though a Bot posted it: no `openRoomCall` work
+    // opens, so the invite registers its input for reverse-direction dedup instead.
+    callIn(round, admittedSpeakers, `${sender.name} invited you to reply`, undefined, { ordered, inviteText: text })
     if (rt.isAdminOf(room, sender.id)) for (const peer of admittedSpeakers) rt.goalTaskWorking?.(room.id, peer.id)
     expandScopedReports(room.id, sender.id, admittedSpeakers)
     if (extra.reportBack) trackScopedReport(room, sender, extra, admittedSpeakers.map(peer => peer.id))
@@ -3137,7 +3300,7 @@ export function install(rt) {
       rt.goalUserMessage?.(room.id)
       const mentions = mentionsIn(post.text ?? '', members)
       const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions })
-      callIn(round, addressedMembers(invite, members), mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user', undefined, { ordered: invite.ordered === true })
+      callIn(round, addressedMembers(invite, members), mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user', undefined, { ordered: invite.ordered === true, inviteText: post.text ?? '' })
       resumePausedRoomWorks(room, round, { reason: 'user_message' })
     }
     round.nudge?.()
@@ -3363,7 +3526,14 @@ export function install(rt) {
       const poster = post.botId === undefined ? undefined : rt.botOf(post.botId)
       const opened = openingCall(room, post)
       const afterSeq = post._afterSeq ?? (typeof post.logged === 'number' ? post.logged + 1 : startSeq)
-      const { speakers, kind, ordered } = opened
+      const { kind, ordered } = opened
+      // A post deduped at admission carries its final speaker outcome: its deduped members
+      // are never woken, however long the post queued, and nothing is scanned or merged
+      // a second time (the admission-time merge is the single one).
+      const admissionDuplicateIds = post.dedupAdmitted === true ? new Set((post.dedupDuplicateIds ?? []).filter(Boolean)) : undefined
+      const speakers = admissionDuplicateIds === undefined
+        ? opened.speakers
+        : opened.speakers.filter(peer => !admissionDuplicateIds.has(peer.id))
       let admittedSpeakersForPost
       if (speakers.length > 0) {
         const postNote = post.kickoff ? 'the group was just created'
@@ -3398,6 +3568,7 @@ export function install(rt) {
             follows: post.route?.follows,
             returnAddress: post.returnAddress,
             goalText: post.text,
+            dedupExcludeExchangeId: post.exchangeId,
           })
           clearPendingChildRelay(callParentId, post.exchangeId)
           // Only actually-admitted peers count for goal accounting and scoped reports:
@@ -3406,8 +3577,21 @@ export function install(rt) {
           admittedSpeakersForPost = duplicateIds.size === 0 ? speakers : speakers.filter(member => !duplicateIds.has(member.id))
           if (rt.isAdminOf(room, poster.id)) for (const member of admittedSpeakersForPost) rt.goalTaskWorking?.(room.id, member.id)
           expandScopedReports(room.id, poster.id, admittedSpeakersForPost)
+        } else if (poster !== undefined && admissionDuplicateIds === undefined) {
+          // A Bot-authored invite inside a round: dedupe before anyone is woken, exactly as
+          // `callPost` does — a post that queued for a cold round carries its admission-time
+          // outcome (`dedupAdmitted`), so its speakers are already final and nothing merges twice.
+          const deduped = dedupeInviteSpeakers(room, poster.id, speakers, post.text ?? '', { excludeExchangeId: post.exchangeId })
+          callIn(round, deduped.speakers, postNote ?? 'new message in the group', undefined, { ordered })
+          if (rt.isAdminOf(room, poster.id)) {
+            for (const member of deduped.speakers) rt.goalTaskWorking?.(room.id, member.id)
+          }
+          expandScopedReports(room.id, poster.id, deduped.speakers)
         } else {
-          callIn(round, speakers, postNote ?? 'new message in the group', undefined, { ordered })
+          callIn(round, speakers, postNote ?? 'new message in the group', undefined, {
+            ordered,
+            ...(poster === undefined ? { inviteText: post.text ?? '' } : {}),
+          })
           if (poster !== undefined && rt.isAdminOf(room, poster.id)) {
             for (const member of speakers) rt.goalTaskWorking?.(room.id, member.id)
           }
@@ -3448,6 +3632,10 @@ export function install(rt) {
     } catch (error) {
       rt.warn('ds-bot: group round in %s stopped: %s', room.name, error)
     } finally {
+      // Invites this round never consumed (a member left, its Session failed, or the round
+      // ended before the slot spoke) are no execution at all: their entries retire with the
+      // round instead of blocking later admissions forever.
+      dropRoundInvites(round)
       finalizing.add(room.id)
       rt.roomProgress.delete(key)
       round.to = room.seq
@@ -3768,6 +3956,28 @@ export function install(rt) {
 
     const agent = await rt.resolveAgent(rt.sessionOfRoom(room))
     const exchangeId = randomUUID()
+
+    // Cold-round admission dedup (#2551, both directions): the post will queue for a round
+    // that does not exist yet, so the round-time dedup ran too late — `delegate_work`'s
+    // receipt was already persisted as "Its result returns in the group", a promise nothing
+    // kept when the mention turned out a duplicate, and a `request_id` replay repeated it.
+    // The scan runs NOW, inside admission: duplicate speakers are fixed for this post
+    // (`dedupAdmitted`/`dedupDuplicateIds` travel with it and the round never re-scans or
+    // re-merges), their content merges into the existing executions exactly once, and the
+    // entry caller learns synchronously whether the post woke anybody at all.
+    let coldDuplicate = false
+    if (!noticeOnly) {
+      const opening = openingCall(room, { ...postExtra, botId: sender.id, name: sender.name, text })
+      if ((opening.kind === 'call' || opening.kind === 'invite') && opening.speakers.length > 0) {
+        const deduped = dedupeInviteSpeakers(room, sender.id, opening.speakers, text, { excludeExchangeId: exchangeId })
+        if (deduped.duplicates.length > 0) {
+          postExtra.dedupAdmitted = true
+          postExtra.dedupDuplicateIds = deduped.duplicates.map(item => item.peer?.id).filter(Boolean)
+          coldDuplicate = deduped.speakers.length === 0
+        }
+      }
+    }
+
     const tracksRelay = postExtra.reportBack === true
       || (!noticeOnly && (text !== '' || files.length > 0 || presented.length > 0 || openingSpeakers(room, { ...postExtra, botId: sender.id, name: sender.name, text }).length > 0))
     const snapshot = openingBotPost ? snapshotOriginState(room.id) : undefined
@@ -3818,7 +4028,11 @@ export function install(rt) {
       }
       throw error
     }
-    return undefined
+    // The admission scan already knows the outcome: a fully duplicate post wakes nobody and
+    // no result can ever come back from it, so the entry caller (and the request receipt it
+    // persists) must say exactly that instead of the false promise "Its result returns in
+    // the group" that a cold round used to write before dedup even ran.
+    return coldDuplicate ? { duplicate: true } : undefined
   }
   rt.postToRoom = postToRoom
 

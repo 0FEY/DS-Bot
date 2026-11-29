@@ -1516,8 +1516,9 @@ export function install(rt) {
       const missingFiles = folder === undefined ? [] : missingFileRefs(text, folder)
       const claims = missingFiles.length > 0 ? { missingFiles } : undefined
 
+      let posted
       try {
-        await rt.postToRoom(room, sender, long.text, {
+        posted = await rt.postToRoom(room, sender, long.text, {
           mentions,
           externalPost: true,
           ...(notice ? { route: roomNote(), quiet: true } : named.length > 0 ? { route: roomRequest(named) } : {}),
@@ -1542,6 +1543,12 @@ export function install(rt) {
           rt.dropRoomReport?.(reportId)
         }
         return `Could not post in "${room.name}": ${failure.message}`
+      }
+      // A fully duplicate post woke nobody: the exact same task is already executing, so no
+      // result can ever come back from it. The receipt says exactly that — it is what a
+      // request replay shows later, so it must never carry the false promise of an outcome.
+      if (posted?.duplicate === true) {
+        return `Posted in "${room.name}", where the user and its members read it. Nobody answers it again: this exact task is already underway, so your post woke nobody and no result returns from it.`
       }
       if (member && named.length === 0) return `Posted in "${room.name}", where the user and its members read it. Nobody answers it: your post only calls the members you name with @Name.`
       if (notice) return `Posted in "${room.name}" as a notice. Nobody answers it.`

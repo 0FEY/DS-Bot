@@ -907,3 +907,152 @@ test('normal delegations to an idle Bot still work unchanged', async (t) => {
   assert.match(second, /Delegated work #W\d+ to Helper/)
   assert.equal(activeNonFgWorks(env.rt).length, 2)
 })
+
+test('#2359: a brand-new Bot with NO foreground Work row in SQLite is still deduped on a live direct user prompt', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const dmA = env.agentMap.get('dm-a')
+  const dmB = env.agentMap.get('dm-b')
+
+  // Helper is brand-new: nothing about it ever entered the coordination database — no
+  // foreground Work row exists in SQLite at all. The user directly asked it in its own
+  // chat and the turn is running, so the task lives only in the live session event log.
+  assert.equal(env.rt.coordDb.getForegroundWork('b'), undefined, 'no foreground work row exists yet')
+  dmB.status = 'running'
+  await env.emit('dm-b', 'turn/start', { turn: 1 })
+  dmB.session.events.push({
+    type: 'user/message',
+    seq: dmB.session.events.length + 1,
+    data: { content: [{ type: 'text', text: 'Reset the checkout and restart the service' }], source: { kind: 'user' } },
+  })
+
+  // Before the fix the scan only ran while iterating an existing foreground Work row, so
+  // this admission missed the live execution entirely and launched a duplicate delegation.
+  await assert.rejects(
+    () => env.tool('delegate_work').execute({ to: 'Helper', goal: 'Reset the checkout and restart the service' }, execOf(dmA)),
+    (error) => {
+      assert.equal(error.code, 'coordination/duplicate_goal')
+      assert.equal(error.details?.merged, true)
+      assert.equal(error.details?.existingWorkId, 'fg:b', 'the foreground work is ensured so the input merges there')
+      return true
+    },
+  )
+  assert.equal((env.rt.botOf('b').tasks ?? []).length, 0, 'no parallel background executor is spawned')
+  assert.equal(activeNonFgWorks(env.rt).filter(w => w.botId === 'b').length, 0)
+  const fg = env.rt.coordDb.getForegroundWork('b')
+  assert.ok(fg !== undefined, 'the foreground work row now exists')
+  const revise = (env.rt.coordDb.listInbox(fg.workId) ?? []).find(msg => msg.kind === 'revise')
+  assert.ok(revise !== undefined, 'the repeated input merged into the foreground execution as a revision')
+
+  // A queued (not yet executing) direct user prompt in the DSH inbox is covered the same way.
+  env.rt.coordDb.settleWork({ workId: fg.workId, outcome: 'done', force: true, summary: 'done' })
+  dmB.status = 'idle'
+  dmB.inbox.nextTurn.push({
+    id: 'queued-user-1',
+    content: [{ type: 'text', text: 'Write the release notes for the sprint' }],
+    source: { kind: 'user' },
+  })
+  await assert.rejects(
+    () => env.tool('delegate_work').execute({ to: 'Helper', goal: 'Write the release notes for the sprint' }, execOf(dmA)),
+    (error) => error.code === 'coordination/duplicate_goal',
+  )
+  assert.equal((env.rt.botOf('b').tasks ?? []).length, 0)
+})
+
+test('#2359: every row of a 101-message in-flight batch is scanned — no fixed lookback truncation', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const dmA = env.agentMap.get('dm-a')
+  await makeHelperBusy(env)
+
+  // 101 unread rows in one batch; the FIRST row carries the task text. A fixed 100-row
+  // lookback from the watermark never reaches row #1, so the duplicate used to slip through.
+  const fg = env.rt.ensureForegroundWorkForBot('b')
+  for (let i = 0; i < 101; i += 1) {
+    env.rt.coordDb.receiveMessage({
+      workId: fg.workId,
+      kind: 'request',
+      dedupKey: `batch-${i}`,
+      senderAddress: 'foreground:a',
+      senderBotId: 'a',
+      bodyPreview: i === 0 ? 'Reset the checkout and restart the service' : `batch item ${i}`,
+      payload: { role: 'request', text: i === 0 ? 'Reset the checkout and restart the service' : `batch item ${i}`, source: { senderName: 'Chief' } },
+      wake: true,
+    })
+  }
+  const claimed = env.rt.coordDb.claimReady({ workId: fg.workId, owner: 'test' })
+  assert.ok(claimed?.work !== undefined)
+  const upto = Math.max(...env.rt.coordDb.listInbox(fg.workId, { limit: 500 }).map(row => row.seq))
+  assert.equal(upto, 101)
+  env.rt.coordDb.markDelivered(fg.workId, upto)
+  env.rt.coordDb.ackInbox(fg.workId, upto, { claimToken: claimed.claimToken })
+  const running = env.rt.coordDb.getWork(fg.workId)
+  assert.equal(running.status, 'running')
+  assert.equal((env.rt.coordDb.listInbox(fg.workId, { unreadOnly: true }) ?? []).length, 0, 'the whole batch is consumed: only the in-flight scan can still see row #1')
+
+  await assert.rejects(
+    () => env.tool('delegate_work').execute({ to: 'Helper', goal: 'Reset the checkout and restart the service' }, execOf(dmA)),
+    (error) => {
+      assert.equal(error.code, 'coordination/duplicate_goal', `row #1 of the batch must still match: ${error.message}`)
+      assert.equal(error.details?.existingWorkId, fg.workId)
+      return true
+    },
+  )
+  assert.equal((env.rt.botOf('b').tasks ?? []).length, 0)
+})
+
+test('#2359: rows a completed previous turn already consumed never match as current duplicates', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const dmA = env.agentMap.get('dm-a')
+  await makeHelperBusy(env)
+
+  // Turn 1: a batch whose task text is executed and fully consumed.
+  const fg = env.rt.ensureForegroundWorkForBot('b')
+  env.rt.coordDb.receiveMessage({
+    workId: fg.workId,
+    kind: 'request',
+    dedupKey: 'old-batch-1',
+    senderAddress: 'foreground:a',
+    senderBotId: 'a',
+    bodyPreview: 'Reset the checkout and restart the service',
+    payload: { role: 'request', text: 'Reset the checkout and restart the service', source: { senderName: 'Chief' } },
+    wake: true,
+  })
+  const first = env.rt.coordDb.claimReady({ workId: fg.workId, owner: 'test' })
+  assert.ok(first?.work !== undefined)
+  env.rt.coordDb.markDelivered(fg.workId, 1)
+  env.rt.coordDb.ackInbox(fg.workId, 1, { claimToken: first.claimToken })
+  env.rt.coordDb.yieldWork({ workId: fg.workId, claimToken: first.claimToken, nextStatus: 'idle' })
+  // A clock tick separates the turns the way real time does: the ack of the finished batch
+  // strictly predates the next claim, which is what tells old rows apart from current ones.
+  await new Promise(r => setTimeout(r, 5))
+
+  // Turn 2: unrelated input drives a new batch. The previous turn's row is finished input —
+  // repeating its task as a NEW request is a legitimate fresh assignment, never a duplicate.
+  env.rt.coordDb.receiveMessage({
+    workId: fg.workId,
+    kind: 'request',
+    dedupKey: 'new-batch-1',
+    senderAddress: 'foreground:a',
+    senderBotId: 'a',
+    bodyPreview: 'Write the weekly summary',
+    payload: { role: 'request', text: 'Write the weekly summary', source: { senderName: 'Chief' } },
+    wake: true,
+  })
+  const second = env.rt.coordDb.claimReady({ workId: fg.workId, owner: 'test' })
+  assert.ok(second?.work !== undefined)
+  env.rt.coordDb.markDelivered(fg.workId, 2)
+  env.rt.coordDb.ackInbox(fg.workId, 2, { claimToken: second.claimToken })
+  assert.equal(env.rt.coordDb.getWork(fg.workId).status, 'running')
+
+  const admitted = await env.tool('delegate_work').execute({ to: 'Helper', goal: 'Reset the checkout and restart the service' }, execOf(dmA))
+  assert.match(admitted, /Delegated/, 'the completed turn\'s consumed row must not falsely refuse the new request')
+  assert.equal((env.rt.botOf('b').tasks ?? []).length, 1, 'the fresh delegation is admitted')
+
+  // But the CURRENT batch's own row still dedups while it is in flight.
+  await assert.rejects(
+    () => env.tool('delegate_work').execute({ to: 'Helper', goal: 'Write the weekly summary' }, execOf(dmA)),
+    (error) => error.code === 'coordination/duplicate_goal',
+  )
+})

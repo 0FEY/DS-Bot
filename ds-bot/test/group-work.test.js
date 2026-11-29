@@ -5398,3 +5398,131 @@ test('#2551: a fully duplicate delegate_work in a group honestly says no result 
   host.finish('ga', '[PASS]')
   await settle(() => first() !== undefined)
 })
+
+test('#2551: a cold-round post_to_group mention of a member already executing the task wakes nobody when the round starts and never double-merges', async (t) => {
+  const host = await start(t)
+  // Private entry point first: Tester delegates the exact task to Writer directly.
+  await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'c')
+  const privateWork = rt.coordDb.listWorks({ botId: 'b', activeOnly: true, limit: 100 })
+    .find(work => work.kind !== 'foreground' && !work.roomId)
+  assert.ok(privateWork !== undefined, 'the private delegation opened a tracked work')
+
+  // The group entry point repeats the same task while NO round is running: the post queues
+  // cold, so the admission dedup must already have removed Writer from its speakers — before
+  // the fix a queued @mention bypassed dedup entirely and woke the Bot a second time.
+  const posted = await host.tool('post_to_group', { group: 'Ops', message: '@Writer 把文档整理好', report_back: false }, 'c')
+  assert.match(posted, /Nobody answers it again/, 'the receipt says nobody was woken for the duplicate')
+  await settle(() => host.agentOf('r1').calls.length === 1)
+
+  // The round starts and consumes the post: Writer must never be called.
+  const first = host.round('c-cold', host.takePost())
+  await settle(() => first() !== undefined)
+  await settle(() => true, 500)
+  assert.equal(host.agentOf('gb').calls.length, 0, 'Writer is never woken for the task it already executes')
+
+  const roomChildren = rt.coordDb.listWorks({ botId: 'b', roomId: 'r1', activeOnly: true, limit: 100 })
+    .filter(work => work.meta?.kind === 'room_call')
+  assert.equal(roomChildren.length, 0, 'no second execution opened for the duplicate mention')
+  const revisions = (rt.coordDb.listInbox(privateWork.workId) ?? []).filter(msg => msg.kind === 'revise')
+  assert.equal(revisions.length, 1, 'the repeated input merged exactly once — admission time only, never again at round time')
+  assert.match(revisions[0].payload?.text ?? '', /把文档整理好/)
+})
+
+test('#2551: an active group invite is visible to private dedup — a repeat private delegation launches no second execution', async (t) => {
+  const host = await start(t)
+  // The user invites Writer in the group with the task; the round starts and Writer is
+  // actively executing it there — with no work row of its own, because an invite opens none.
+  const first = host.round('c1', host.say('@Writer 把文档整理好'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+
+  // A peer privately repeats the exact same task. Before the fix nothing matched the active
+  // invite (no work row exists for it), so a second, parallel execution launched.
+  await assert.rejects(
+    host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'c'),
+    (error) => {
+      assert.equal(error.code, 'coordination/duplicate_goal', `expected duplicate_goal, got: ${error.message}`)
+      assert.equal(error.details?.merged, false, 'nothing can merge into a group invite execution')
+      assert.match(error.message, /already executing this exact task/)
+      return true
+    },
+  )
+  const privateWorks = rt.coordDb.listWorks({ botId: 'b', activeOnly: true, limit: 100 })
+    .filter(work => work.kind !== 'foreground' && !work.roomId)
+  assert.equal(privateWorks.length, 0, 'no parallel private execution is spawned')
+
+  // Once Writer finishes the invite, a fresh delegation of the same goal is a new task.
+  host.finish('gb', '整理好了。')
+  await settle(() => first() !== undefined)
+  await settle(() => true, 300)
+  const admitted = await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'c')
+  assert.match(admitted, /Delegated/, 'after the invite execution finished, re-assignment is a fresh task')
+})
+
+test('#2551: a queued cold-round group invite is visible to private dedup before its round even starts', async (t) => {
+  let host
+  host = await start(t, undefined, { agents: { get: id => host?.agentOf(id) } })
+  // Tester posts the task into the group while no round is running: the mention queues in
+  // the group Session's inbox — nothing has started, no round exists yet.
+  const posted = await host.tool('post_to_group', { group: 'Ops', message: '@Writer 把文档整理好', report_back: false }, 'c')
+  assert.match(posted, /Posted in "Ops"/)
+  await settle(() => host.agentOf('r1').calls.length === 1)
+  assert.equal(host.agentOf('gb').calls.length, 0, 'nothing started yet: the post is still queued')
+
+  // A private repeat of the exact task while the invite is still queued must not launch a
+  // parallel execution — the queued post already carries the assignment.
+  await assert.rejects(
+    host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'a'),
+    (error) => error.code === 'coordination/duplicate_goal',
+  )
+  const privateWorks = rt.coordDb.listWorks({ botId: 'b', activeOnly: true, limit: 100 })
+    .filter(work => work.kind !== 'foreground' && !work.roomId)
+  assert.equal(privateWorks.length, 0, 'no parallel private execution is spawned')
+
+  // The queued invite itself still executes once its round starts.
+  const first = host.round('c-queued', host.takePost())
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', '整理好了。')
+  await settle(() => first() !== undefined)
+})
+
+test('#2551: a cold-round duplicate delegate_work in a group persists the accurate receipt and its request_id replay repeats it, never the false promise', async (t) => {
+  const host = await start(t)
+  // Writer already executes the exact task from a private delegation.
+  await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'a')
+  const privateWork = rt.coordDb.listWorks({ botId: 'b', activeOnly: true, limit: 100 })
+    .find(work => work.kind !== 'foreground' && !work.roomId)
+  assert.ok(privateWork !== undefined)
+
+  // Warm up the group session binding, then let the round finish completely: what follows
+  // is a genuinely cold admission — no round is running when the tool executes.
+  const warmup = host.round('c0', host.say('@Chief 安排一下文档'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => warmup() !== undefined)
+  await settle(() => true, 300)
+
+  // Cold-round duplicate with a request_id: before the fix the tool returned and persisted
+  // "Called … Its result returns in the group" BEFORE dedup rejected the invite, and the
+  // request_id replay repeated that false promise of a result that could never come.
+  const receipt = await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好', request_id: 'cold-dup-1' }, 'ga')
+  assert.match(receipt, /already executing this exact task/, 'the receipt says the task is already underway')
+  assert.match(receipt, /no result returns/, 'the receipt never promises a result that cannot come')
+  assert.doesNotMatch(receipt, /Its result returns in the group/)
+  await settle(() => true, 500)
+  assert.equal(host.agentOf('gb').calls.length, 0, 'no group execution was started')
+  const roomChildren = rt.coordDb.listWorks({ botId: 'b', roomId: 'r1', activeOnly: true, limit: 100 })
+    .filter(work => work.meta?.kind === 'room_call')
+  assert.equal(roomChildren.length, 0)
+  const revisions = (rt.coordDb.listInbox(privateWork.workId) ?? []).filter(msg => msg.kind === 'revise')
+  assert.equal(revisions.length, 1, 'the input merged exactly once at admission')
+
+  // The request_id replay must return exactly what happened — the duplicate receipt — and
+  // never spawn anything.
+  const replay = await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好', request_id: 'cold-dup-1' }, 'ga')
+  assert.equal(replay, receipt, 'the replay returns the persisted accurate receipt verbatim')
+  assert.doesNotMatch(replay, /Its result returns in the group/)
+  assert.equal(host.agentOf('gb').calls.length, 0)
+})

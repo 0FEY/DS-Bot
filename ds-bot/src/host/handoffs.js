@@ -671,15 +671,34 @@ export function install(rt) {
   }
 
   // The rows the active execution was dispatched on (delivered or consumed, still driving
-  // the running turn): the contiguous batch ending exactly at the claimed/delivered seq,
-  // read backwards from that watermark — never a fixed ascending window whose "newest" row
-  // is simply the oldest ten's last.
+  // the running turn). The batch is bounded EXACTLY: everything up to the claim/delivery
+  // watermark, except rows an earlier turn already consumed — their read stamp predates the
+  // current claim, because a batch is acked (read) after its claim and every later claim
+  // posts after that. Reads paginate to the watermark with no fixed window: a capped
+  // lookback both truncates a large in-flight batch (its first rows never matched) and
+  // sweeps completed previous turns into the scan as false current duplicates.
   const inflightRequestsOf = (db, work) => {
     const upto = Math.max(work.claimedInboxSeq ?? 0, work.lastDeliveredSeq ?? 0)
     if (upto <= 0) return []
-    const afterSeq = Math.max(0, upto - 100)
-    return db.listInbox(work.workId, { afterSeq, includeNotes: false, limit: 200 })
-      .filter(msg => msg.seq <= upto && (msg.kind === 'request' || msg.kind === 'revise'))
+    const claimedAt = work.claimedAt ?? 0
+    const rows = []
+    let afterSeq = 0
+    while (true) {
+      const page = db.listInbox(work.workId, { afterSeq, includeNotes: false, limit: 500 })
+      if (page.length === 0) break
+      let maxSeq = afterSeq
+      for (const msg of page) {
+        if (msg.seq <= afterSeq) continue
+        maxSeq = Math.max(maxSeq, msg.seq)
+        if (msg.seq > upto) continue
+        if (msg.kind !== 'request' && msg.kind !== 'revise') continue
+        if (msg.readAt !== null && msg.readAt !== undefined && claimedAt > 0 && msg.readAt < claimedAt) continue
+        rows.push(msg)
+      }
+      if (maxSeq >= upto || page.length < 500) break
+      afterSeq = maxSeq
+    }
+    return rows
   }
 
   // Foreground work is NOT skipped (#2359): when the callee is actively executing a
@@ -687,7 +706,7 @@ export function install(rt) {
   // unread / in-flight `request`/`revise` inbox message — a background delegation for the
   // same task would parallelize exactly that execution, so it collides and merges into the
   // foreground inbox instead.
-  function scanDuplicateAdmission(db, { calleeBotId, goalKey, claimKeys = [], excludeWorkId, callerBotId } = {}) {
+  function scanDuplicateAdmission(db, { calleeBotId, goalKey, claimKeys = [], excludeWorkId, callerBotId, excludeExchangeId } = {}) {
     const keys = [...new Set(claimKeys.filter(key => typeof key === 'string' && key !== ''))]
     if (goalKey === undefined && keys.length === 0) return { collision: undefined }
     const works = db.listWorks({ botId: calleeBotId, activeOnly: true, limit: 1000 })
@@ -699,6 +718,31 @@ export function install(rt) {
       const overlap = claimKeyIntersection(keys, textKeys)
       if (overlap.length > 0 && claimScopesOverlap(keys, textKeys)) return { via: 'claim', overlap }
       return undefined
+    }
+    // A direct USER prompt the callee is executing lives only in the live session — never
+    // in any SQLite row — so this scan runs even when the Bot has NO foreground Work row at
+    // all (a brand-new Bot answering its first message). The collision still reports the
+    // foreground work: when none exists yet, the scan ensures it (the row is the Bot's
+    // single input surface and would be created by the first inbox write anyway), so the
+    // repeated input can merge there and the refusal names where the execution runs.
+    const fgRow = db.getForegroundWork?.(calleeBotId)
+    const activeFg = fgRow !== undefined && !TERMINAL_STATUSES.has(fgRow.status) && fgRow.status !== 'stopping' ? fgRow : undefined
+    const fgPrivate = activeFg?.privacyScoped === true
+      || (activeFg === undefined && rt.botOf(calleeBotId)?.private === true)
+    const fgOrigCaller = activeFg?.meta?.callerBotId
+      ?? (activeFg !== undefined ? db.listCalls({ childWorkId: activeFg.workId, limit: 1 })[0]?.callerBotId : undefined)
+    const fgInvisibleToCaller = fgPrivate === true && (callerBotId === undefined || fgOrigCaller !== callerBotId)
+    if (!fgInvisibleToCaller) {
+      for (const text of foregroundInputTexts(calleeBotId)) {
+        const hit = scanText(text)
+        if (hit !== undefined) {
+          const ensured = activeFg ?? ensureForegroundWorkForBot(calleeBotId)
+          if (ensured !== undefined) {
+            const room = ensured.roomId !== undefined && ensured.roomId !== null ? rt.roomOf?.(ensured.roomId) : undefined
+            return { collision: { work: ensured, via: hit.via, overlap: hit.overlap, foregroundInput: true, callerSees: callerSeesWork(ensured, room, callerBotId) } }
+          }
+        }
+      }
     }
     for (const work of works) {
       if (work.workId === excludeWorkId || work.status === 'stopping' || work.originKind === 'request_dedup') continue
@@ -732,10 +776,6 @@ export function install(rt) {
           const hit = scanText(msg.payload?.text ?? msg.bodyPreview ?? '')
           if (hit !== undefined) return { collision: { work, via: hit.via, overlap: hit.overlap, foregroundSeq: msg.seq, callerSees } }
         }
-        for (const text of foregroundInputTexts(calleeBotId)) {
-          const hit = scanText(text)
-          if (hit !== undefined) return { collision: { work, via: hit.via, overlap: hit.overlap, foregroundInput: true, callerSees } }
-        }
         continue
       }
       const wGoal = typeof work.meta?.goalKey === 'string' ? work.meta.goalKey : undefined
@@ -745,6 +785,24 @@ export function install(rt) {
       }
       if (wKeys.length > 0 && claimScopesOverlap(keys, wKeys)) {
         return { collision: { work, via: 'claim', overlap: claimKeyIntersection(keys, wKeys), callerSees } }
+      }
+    }
+    // An invite in a group — already waking the callee in an active round or queued in a
+    // post the next round will consume — executes the task without any work row of its own,
+    // so work scans alone miss it and a private delegation re-ran the task in parallel.
+    // The collision carries no work: nothing can merge (the group execution reads the room
+    // log, which the private input never reaches), so the refusal protects without
+    // pretending the input joined anything. Privacy is strict in both directions: a private
+    // Bot's invite matches only for the poster that caused it, and a non-member caller is
+    // protected but told nothing about the room.
+    for (const invite of rt.scanGroupInvites?.(calleeBotId, { excludeExchangeId }) ?? []) {
+      const room = rt.roomOf?.(invite.roomId)
+      if (room === undefined) continue
+      if (rt.botOf(calleeBotId)?.private === true && (callerBotId === undefined || invite.posterId !== callerBotId)) continue
+      const hit = scanText(invite.text)
+      if (hit !== undefined) {
+        const callerSees = rt.isMain?.(callerBotId) === true || room.members.includes(callerBotId)
+        return { collision: { via: hit.via, overlap: hit.overlap, invite, callerSees } }
       }
     }
     return { collision: undefined }
@@ -759,7 +817,9 @@ export function install(rt) {
     const visible = collision?.callerSees !== false
     const ref = visible && existing?.workRef !== undefined && existing?.workRef !== null ? ` #${existing.workRef}` : ''
     const targetName = nameOf(calleeBotId) ?? calleeBotId ?? 'the target Bot'
-    const place = existing?.kind === 'foreground' ? 'in its own chat' : visible ? `as work${ref}` : ''
+    const place = collision?.invite !== undefined
+      ? (visible ? 'in the group' : '')
+      : existing?.kind === 'foreground' ? 'in its own chat' : visible ? `as work${ref}` : ''
     const held = mergeSkipped === 'held'
     const stateWord = held
       ? (existing?.status === 'needs_verification' ? 'paused waiting for the user to verify' : 'paused')
@@ -777,7 +837,11 @@ export function install(rt) {
         ? ' Nothing was delivered anywhere: the work is suspended, so added input would sit unread. Resume or cancel the existing work first, or rephrase the goal so it does not name the same references.'
         : mergeSkipped === 'room_log' && visible
           ? ' Nothing was delivered anywhere: the existing group execution reads the room log, where this message already stands. If this really is a separate task, cancel the existing work first or rephrase the goal so it does not name the same references.'
-          : ' Nothing was delivered anywhere. If this really is a separate task, cancel the existing work first or rephrase the goal so it does not name the same references.'
+          : collision?.invite !== undefined
+            ? (visible
+              ? ' Nothing was delivered anywhere: input for that execution goes through the group. If this really is a separate task, rephrase the goal so it does not name the same references.'
+              : ' Nothing was delivered anywhere. If this really is a separate task, rephrase the goal so it does not name the same references.')
+            : ' Nothing was delivered anywhere. If this really is a separate task, cancel the existing work first or rephrase the goal so it does not name the same references.'
     const error = new CoordinationError('coordination/duplicate_goal', `${message}${tail}`, {
       ...(visible ? {
         existingWorkId: existing?.workId,
