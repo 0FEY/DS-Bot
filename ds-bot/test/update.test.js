@@ -1085,7 +1085,7 @@ test('no-lockfile rollback preserves original GitHub-tag install spec instead of
   rmSync(home, { recursive: true, force: true, maxRetries: 5 })
 })
 
-test('no-lockfile rollback preserves non-registry git, tarball, file, workspace, and npm alias specs', async () => {
+test('no-lockfile rollback preserves non-registry git, tarball, file, and workspace specs', async () => {
   const cases = [
     {
       originalSpec: 'git+https://github.com/Fei-Craft/DS-Bot.git#v0.4.0',
@@ -1102,10 +1102,6 @@ test('no-lockfile rollback preserves non-registry git, tarball, file, workspace,
     {
       originalSpec: 'workspace:*',
       expectedArgs: ['add', `${PKG.name}@workspace:*`, '--config.lockfile=false', '--prefer-offline', '--force'],
-    },
-    {
-      originalSpec: 'npm:@scope/alt-ds-bot@^0.4.0',
-      expectedArgs: ['add', `${PKG.name}@npm:@scope/alt-ds-bot@^0.4.0`, '--config.lockfile=false', '--prefer-offline', '--force', '--registry=https://registry.example/'],
     },
   ]
   for (const { originalSpec, expectedArgs } of cases) {
@@ -1125,6 +1121,7 @@ test('no-lockfile rollback preserves non-registry git, tarball, file, workspace,
     mkdirSync(installedDir, { recursive: true })
     writeFileSync(installedManifest, healthyManifest)
     writeFileSync(installedEntry, healthyEntry)
+    const beforeManifest = readFileSync(manifestPath, 'utf8')
     const calls = []
     const { rt, warnings } = start({
       source: `${PKG.name}@^${PKG.version}`,
@@ -1150,6 +1147,78 @@ test('no-lockfile rollback preserves non-registry git, tarball, file, workspace,
     await settle(rt)
     assert.equal(calls.length, 2, originalSpec)
     assert.deepEqual(calls[1], expectedArgs, originalSpec)
+    assert.equal(readFileSync(manifestPath, 'utf8'), beforeManifest, originalSpec)
+    assert.equal(warnings.filter(args => String(args[0]).includes('failed to repair')).length, 0, originalSpec)
+    rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  }
+})
+
+test('no-lockfile rollback pins npm alias targets to exact oldVersion and restores original package.json', async () => {
+  const cases = [
+    { originalSpec: 'npm:alt-ds-bot@^0.4.0', aliasPkg: 'alt-ds-bot' },
+    { originalSpec: 'npm:alt-ds-bot@latest', aliasPkg: 'alt-ds-bot' },
+    { originalSpec: 'npm:alt-ds-bot', aliasPkg: 'alt-ds-bot' },
+    { originalSpec: 'npm:@scope/alt-ds-bot@^0.4.0', aliasPkg: '@scope/alt-ds-bot' },
+    { originalSpec: 'npm:@scope/alt-ds-bot', aliasPkg: '@scope/alt-ds-bot' },
+  ]
+  for (const { originalSpec, aliasPkg } of cases) {
+    const home = newHome()
+    const profileDir = mkdtempSync(join(tmpdir(), 'ds-bot-update-npm-alias-nolock-'))
+    const manifestPath = join(profileDir, 'package.json')
+    writeFileSync(manifestPath, JSON.stringify({
+      name: 'dsh-profile',
+      dependencies: { [PKG.name]: originalSpec },
+      dsh: { profile: { bundles: [PKG.name] } },
+    }, null, 2))
+    const installedDir = join(profileDir, 'node_modules', PKG.name)
+    const installedManifest = join(installedDir, 'package.json')
+    const installedEntry = join(installedDir, 'plugin.js')
+    const healthyManifest = JSON.stringify({ name: aliasPkg, version: PKG.version, main: 'plugin.js' }, null, 2)
+    const healthyEntry = `export const alias = ${JSON.stringify(aliasPkg)}\n`
+    mkdirSync(installedDir, { recursive: true })
+    writeFileSync(installedManifest, healthyManifest)
+    writeFileSync(installedEntry, healthyEntry)
+    const beforeManifest = readFileSync(manifestPath, 'utf8')
+    const calls = []
+    const { rt, warnings } = start({
+      source: originalSpec,
+      config: { updateRegistry: 'https://registry.example' },
+      answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+      result: { error: { code: 'already-installed' } },
+      profileDir,
+      runPluginCommand: async (_context, args) => {
+        calls.push(args)
+        if (calls.length === 1) {
+          writeFileSync(manifestPath, JSON.stringify({ name: 'dsh-profile', dependencies: { [PKG.name]: '9.0.0' } }))
+          writeFileSync(installedManifest, JSON.stringify({ name: PKG.name, version: '9.0.0', main: 'plugin.js' }, null, 2))
+          return { exitCode: 1, output: 'failed mid-install', truncated: false, logPath: '' }
+        }
+        assert.equal(existsSync(installedDir), false, originalSpec)
+        writeFileSync(manifestPath, JSON.stringify({
+          name: 'dsh-profile',
+          dependencies: { [PKG.name]: `npm:${aliasPkg}@${PKG.version}` },
+        }))
+        writeFileSync(join(profileDir, 'pnpm-lock.yaml'), 'accidental-lock\n')
+        mkdirSync(installedDir, { recursive: true })
+        writeFileSync(installedManifest, healthyManifest)
+        writeFileSync(installedEntry, healthyEntry)
+        return { exitCode: 0, output: '', truncated: false, logPath: '' }
+      },
+      home,
+    })
+    await rt.updateCheck()
+    rt.updateStart()
+    await settle(rt)
+    assert.equal(calls.length, 2, originalSpec)
+    assert.deepEqual(
+      calls[1],
+      ['add', `${PKG.name}@npm:${aliasPkg}@${PKG.version}`, '--save-exact', '--config.lockfile=false', '--prefer-offline', '--force', '--registry=https://registry.example/'],
+      originalSpec,
+    )
+    assert.equal(readFileSync(manifestPath, 'utf8'), beforeManifest, originalSpec)
+    assert.equal(existsSync(join(profileDir, 'pnpm-lock.yaml')), false, originalSpec)
+    assert.equal(readFileSync(installedEntry, 'utf8'), healthyEntry, originalSpec)
     assert.equal(warnings.filter(args => String(args[0]).includes('failed to repair')).length, 0, originalSpec)
     rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })

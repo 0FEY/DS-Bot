@@ -179,7 +179,12 @@ function readInstalledPackageState(dir, name) {
   }
 }
 
-const NON_REGISTRY_ALIASED_PROTOCOL = /^(npm|workspace|jsr|catalog|portal|patch):/i
+const NON_REGISTRY_ALIASED_PROTOCOL = /^(workspace|jsr|catalog|portal|patch):/i
+const NPM_ALIAS_PACKAGE = /^npm:(@[^/\s@]+\/[^/\s@]+|[^/\s@]+)(?:@[\s\S]*)?$/i
+
+function parseNpmAliasPackage(spec) {
+  return typeof spec === 'string' ? NPM_ALIAS_PACKAGE.exec(spec)?.[1] ?? null : null
+}
 
 function readProfileDependencySpec(pkgContent, name) {
   if (typeof pkgContent !== 'string') return null
@@ -257,6 +262,19 @@ function rollbackRepairArgs(snapshot, chosen) {
   }
   const spec = snapshot.originalSpec
   if (spec) {
+    if (/^npm:/i.test(spec)) {
+      const aliasPkg = parseNpmAliasPackage(spec)
+      const pinned = Boolean(aliasPkg && snapshot.oldVersion)
+      return [
+        'add',
+        pinned ? `${PKG.name}@npm:${aliasPkg}@${snapshot.oldVersion}` : `${PKG.name}@${spec}`,
+        ...(pinned ? ['--save-exact'] : []),
+        '--config.lockfile=false',
+        '--prefer-offline',
+        '--force',
+        ...(chosen.registry ? [`--registry=${chosen.registry}`] : []),
+      ]
+    }
     if (NON_REGISTRY_ALIASED_PROTOCOL.test(spec)) {
       return [
         'add',
@@ -264,7 +282,6 @@ function rollbackRepairArgs(snapshot, chosen) {
         '--config.lockfile=false',
         '--prefer-offline',
         '--force',
-        ...(/^npm:/i.test(spec) && chosen.registry ? [`--registry=${chosen.registry}`] : []),
       ]
     }
     const kind = sourceOf(spec).kind
