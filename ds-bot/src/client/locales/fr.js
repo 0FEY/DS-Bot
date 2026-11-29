@@ -2952,6 +2952,9 @@ export const FR = {
   "No new replies": "Aucune nouvelle réponse",
   "New replies": "Nouvelles réponses",
   "Filter by Bot or group chat": "Filtrer par Bot ou discussion de groupe",
+  "Saved but currently unavailable": "Enregistré mais actuellement indisponible",
+  "Currently unavailable": "Actuellement indisponible",
+  "Settings changed elsewhere. Discard your changes and try again.": "Les paramètres ont été modifiés ailleurs. Abandonnez vos modifications et réessayez.",
 }
 
 export const HOST_ERRORS_FR = [

@@ -3102,5 +3102,8 @@ const HOST_ZH = {
   'Local': '本地',
   'Open config file': '打开配置文件',
   'Open folder': '打开文件夹',
+  'Saved but currently unavailable': '已保存但当前不可用',
+  'Currently unavailable': '当前不可用',
+  'Settings changed elsewhere. Discard your changes and try again.': '设置已在别处更改。请放弃当前修改后重试。',
 }
 Object.assign(ZH, HOST_ZH)

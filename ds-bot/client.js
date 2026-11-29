@@ -3153,7 +3153,10 @@ var init_zh = __esm({
       "Incompatible": "版本不兼容",
       "Local": "本地",
       "Open config file": "打开配置文件",
-      "Open folder": "打开文件夹"
+      "Open folder": "打开文件夹",
+      "Saved but currently unavailable": "已保存但当前不可用",
+      "Currently unavailable": "当前不可用",
+      "Settings changed elsewhere. Discard your changes and try again.": "设置已在别处更改。请放弃当前修改后重试。"
     };
     Object.assign(ZH, HOST_ZH);
   }
@@ -6221,7 +6224,10 @@ var init_ja = __esm({
       "Nothing waits for you": "対応待ちはありません",
       "No new replies": "新しい返信はありません",
       "New replies": "新しい返信",
-      "Filter by Bot or group chat": "Bot またはグループチャットで絞り込む"
+      "Filter by Bot or group chat": "Bot またはグループチャットで絞り込む",
+      "Saved but currently unavailable": "保存済み（現在利用不可）",
+      "Currently unavailable": "現在利用不可",
+      "Settings changed elsewhere. Discard your changes and try again.": "別の場所で設定が変更されました。変更を破棄して再試行してください。"
     };
     HOST_ERRORS_JA = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "これらの外観設定はこのコンピューターでのみ変更できます: $1"],
@@ -9961,7 +9967,10 @@ var init_ko = __esm({
       "Nothing waits for you": "확인할 항목이 없습니다",
       "No new replies": "새 답장이 없습니다",
       "New replies": "새 답장",
-      "Filter by Bot or group chat": "Bot 또는 그룹 채팅으로 필터"
+      "Filter by Bot or group chat": "Bot 또는 그룹 채팅으로 필터",
+      "Saved but currently unavailable": "저장되었으나 현재 사용 불가",
+      "Currently unavailable": "현재 사용 불가",
+      "Settings changed elsewhere. Discard your changes and try again.": "다른 곳에서 설정이 변경되었습니다. 변경사항을 취소하고 다시 시도하세요."
     };
     HOST_ERRORS_KO = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "이러한 모양 설정은 이 컴퓨터에서만 변경할 수 있습니다: $1"],
@@ -13702,7 +13711,10 @@ var init_es = __esm({
       "Nothing waits for you": "No hay nada pendiente",
       "No new replies": "No hay respuestas nuevas",
       "New replies": "Respuestas nuevas",
-      "Filter by Bot or group chat": "Filtrar por Bot o chat de grupo"
+      "Filter by Bot or group chat": "Filtrar por Bot o chat de grupo",
+      "Saved but currently unavailable": "Guardados pero no disponibles actualmente",
+      "Currently unavailable": "No disponible actualmente",
+      "Settings changed elsewhere. Discard your changes and try again.": "Los ajustes cambiaron en otro lugar. Descarta tus cambios e inténtalo de nuevo."
     };
     HOST_ERRORS_ES = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Estos ajustes de apariencia solo se pueden cambiar en este ordenador: $1"],
@@ -17399,7 +17411,10 @@ var init_fr = __esm({
       "Nothing waits for you": "Rien ne vous attend",
       "No new replies": "Aucune nouvelle réponse",
       "New replies": "Nouvelles réponses",
-      "Filter by Bot or group chat": "Filtrer par Bot ou discussion de groupe"
+      "Filter by Bot or group chat": "Filtrer par Bot ou discussion de groupe",
+      "Saved but currently unavailable": "Enregistré mais actuellement indisponible",
+      "Currently unavailable": "Actuellement indisponible",
+      "Settings changed elsewhere. Discard your changes and try again.": "Les paramètres ont été modifiés ailleurs. Abandonnez vos modifications et réessayez."
     };
     HOST_ERRORS_FR = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Ces réglages d’apparence ne peuvent être modifiés que sur cet ordinateur : $1"],
@@ -21139,7 +21154,10 @@ var init_de = __esm({
       "Nothing waits for you": "Nichts wartet auf dich",
       "No new replies": "Keine neuen Antworten",
       "New replies": "Neue Antworten",
-      "Filter by Bot or group chat": "Nach Bot oder Gruppenchat filtern"
+      "Filter by Bot or group chat": "Nach Bot oder Gruppenchat filtern",
+      "Saved but currently unavailable": "Gespeichert, aber derzeit nicht verfügbar",
+      "Currently unavailable": "Derzeit nicht verfügbar",
+      "Settings changed elsewhere. Discard your changes and try again.": "Die Einstellungen wurden an anderer Stelle geändert. Verwirf deine Änderungen und versuche es erneut."
     };
     HOST_ERRORS_DE = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Diese Darstellungseinstellungen können nur auf diesem Computer geändert werden: $1"],
