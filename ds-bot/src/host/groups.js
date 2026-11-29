@@ -580,6 +580,9 @@ export function install(rt) {
   // `room-chat` incremental fast-path tips whenever a visible row lands (including zero-wake
   // posts, notices, and `rt.logRoom` cards).
   // Invariant: room.seq only ever moves here, once per line; drawLine never numbers.
+  // The write each drawn seq queued, so a caller can name it instead of guessing from the
+  // book's tail. Dropped as soon as its outcome is known.
+  const lineWrites = new Map()
   const appendLine = (room, line) => {
     ensureRoomLog(room)
     room.seq += 1
@@ -594,6 +597,17 @@ export function install(rt) {
         ?? captureMentionRefs(text, bots, { references: labels })
     }
     rt.ledger.append(bookOf(room.id), record)
+    // The write this record queued is the last one of the book right now: `append` returned
+    // after pushing it, and nothing else can have appended to this book in between (no await).
+    // A caller that must undo its result when the line never lands takes this, never the tail
+    // it would read later, which by then may belong to an unrelated line. Kept beside the
+    // record so nothing about the write reaches the book itself.
+    const write = rt.ledger.written?.(bookOf(room.id))
+    if (write !== undefined) {
+      lineWrites.set(record.seq, write)
+      if (lineWrites.size > ROOM_LOG_MAX) lineWrites.delete(lineWrites.keys().next().value)
+      void write.then(() => lineWrites.delete(record.seq), () => lineWrites.delete(record.seq))
+    }
     return record
   }
   const drawLine = (room, record) => {
@@ -606,26 +620,31 @@ export function install(rt) {
     return record
   }
   const unsavedNotice = error => `The last line may not have been saved: ${error?.message ?? error}`
-  // Known limit: this looks at the last unsaved notice anywhere in the log, not only the
-  // trailing line, so a failure after a recovered one with the same message is told once.
+  // Whether the room was already told this exact thing by the line just before. Only the
+  // trailing line counts: a notice anywhere in the window means a failure that has since been
+  // recovered from, and a new one after it must be told again.
   const toldUnsaved = (room, text) => {
-    const tail = [...room.log].reverse().find(line => line.kind === 'notice' && line.reason === 'unsaved')
-    return tail !== undefined && tail.text === text
+    const tail = room.log.at(-1)
+    return tail !== undefined && tail.kind === 'notice' && tail.reason === 'unsaved' && tail.text === text
   }
-  // A line the book did not keep is told once to the room here, so every caller is covered;
-  // a caller that waits for written() hears the rejection as well. The notice is not told
-  // about itself, and two refusals with the same message are told once.
+  // One way to tell the room a line it wrote did not reach the book, so every path dedupes
+  // the same way and none of them can flood the room on a retry loop.
+  const sayUnsaved = (room, error) => {
+    const text = unsavedNotice(error)
+    if (toldUnsaved(room, text)) return
+    try {
+      say(room, { who: 'DS Bot', kind: 'notice', reason: 'unsaved', text })
+    } catch {}
+  }
+  // A line the book did not keep calls nobody: the caller hears the rejection (and closes its
+  // batch), the room hears a warning of its own. A line the book refused is never drawn.
   const say = (room, line) => {
     const record = appendLine(room, line)
     // `written` is part of the ledger contract; only a partial test facade can lack it.
     if (record.reason !== 'unsaved') {
       rt.ledger.written?.(bookOf(room.id)).catch((error) => {
         rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
-        const text = unsavedNotice(error)
-        if (toldUnsaved(room, text)) return
-        try {
-          say(room, { who: 'DS Bot', kind: 'notice', reason: 'unsaved', text })
-        } catch {}
+        sayUnsaved(room, error)
       })
     }
     return drawLine(room, record)
@@ -1957,8 +1976,12 @@ export function install(rt) {
       })
       const target = seq
       const store = handle
-      // No `written` (partial facade) means no evidence of a failed write, so nothing to undo.
-      void rt.ledger.written?.(bookOf(room.id)).catch((error) => {
+      // The write to watch is the one THIS result's line queued, named when it was appended.
+      // `written(book)` is the tail, which by now may be an unrelated line: hanging the undo
+      // there would roll back a target nobody recorded and never undo the one that was lost.
+      // No write handle (no line of its own, or a partial facade) means nothing to undo.
+      const watched = Number.isInteger(target) ? lineWrites.get(target) : undefined
+      void watched?.catch((error) => {
         rt.warn('ds-bot: rolling back a result whose line was not saved in %s: %s', room.name, error?.message ?? error)
         try {
           // Withdrawing a phantom entry is correcting a false record, not changing a state:
@@ -3401,6 +3424,26 @@ export function install(rt) {
   const roundRuns = new Map()
   rt.roomRounds = roomId => [...(roundRuns.get(roomId) ?? [])]
   const runningRound = roomId => [...rt.roomProgress.values()].find(round => round.roomId === roomId)
+  // A post whose line landed after its round closed waits here for the next round, which
+  // opens right away when nothing else is running. The line is already on the book, so the
+  // post carries `logged` and the relay says it without numbering it again.
+  const holdForNextRound = async (room, posts) => {
+    laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
+    const open = [...rt.roomProgress.values()].find(other => other.roomId === room.id
+      && other.closed !== true && other.abort?.signal.aborted !== true)
+    if (open !== undefined) return
+    // Resolve the agent before taking the queue: a post that lands while the lookup runs
+    // would otherwise see an empty queue and open a second round of its own.
+    const resolved = await rt.resolveAgent(rt.sessionOfRoom(room)).catch(() => undefined)
+    if (resolved === undefined) return
+    const later = laterPosts.get(room.id) ?? []
+    if (later.length === 0 || finalizing.has(room.id)) return
+    const claimed = [...rt.roomProgress.values()].some(other => other.roomId === room.id
+      && other.closed !== true && other.abort?.signal.aborted !== true)
+    if (claimed) return
+    laterPosts.delete(room.id)
+    startRound(room, later, resolved)
+  }
   const stoppedFinishing = new Set()
   rt.stopRoomRound = (roomId) => {
     const round = runningRound(roomId)
@@ -4324,16 +4367,64 @@ export function install(rt) {
         try {
           await rt.ledger.written?.(bookOf(room.id))
         } catch (error) {
+          // The receipt was queued before this write; a line the book did not keep has no
+          // delivery to report, so its receipt goes with it.
+          if (postExtra.reportId !== undefined) dropRoomReport(postExtra.reportId)
           rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
-          say(room, { who: 'DS Bot', kind: 'notice', reason: 'unsaved', text: unsavedNotice(error) })
+          sayUnsaved(room, error)
           throw error
         }
         drawLine(room, record)
-        loggedSeq = record.seq
+        // The round can close while that write is awaited. `running` is the snapshot found
+        // above, so a round that closed meanwhile still reads as open here: ask the live map.
+        const live = runningRound(room.id)
+        // A stop and a natural close are not the same ending: a stopped round was ended on
+        // purpose, so the line is drawn and goes no further.
+        const aborted = running.abort?.signal.aborted === true || live?.abort?.signal.aborted === true
+        if (!noticeOnly && aborted) {
+          try {
+            await rt.save()
+          } catch (error) {
+            const failure = error && typeof error === 'object' ? error : new Error(String(error))
+            failure.delivered = true
+            throw failure
+          }
+          return loggedSeq === undefined ? undefined : { seq: loggedSeq }
+        }
+        if (!noticeOnly && (running.closed || live === undefined || live !== running || live.closed === true)) {
+          // A post that would join a round that has ended belongs to the next one, which calls
+          // its members at the line: one already closed cannot.
+          await holdForNextRound(room, [{
+            ...postExtra,
+            botId: sender.id,
+            name: sender.name,
+            text,
+            ...(files.length > 0 ? { files } : {}),
+            logged: record.seq,
+          }])
+          try {
+            await rt.save()
+          } catch (error) {
+            // The line is on the book either way, so a failure to keep this state is not a
+            // reason to post it again.
+            const failure = error && typeof error === 'object' ? error : new Error(String(error))
+            failure.delivered = true
+            throw failure
+          }
+          return undefined
+        }
       }
       const callOutcome = callPost(room, running, sender, text, postExtra)
       settleQueuedReportInRound(room, postExtra)
-      await rt.save()
+      try {
+        await rt.save()
+      } catch (error) {
+        // The members have the line by now, so a caller that reads this as "nothing landed"
+        // would post it a second time.
+        const failure = error && typeof error === 'object' ? error : new Error(String(error))
+        failure.delivered = true
+        throw failure
+      }
       const outcome = {
         ...(callOutcome === 'cycle' ? { cycle: true } : callOutcome === 'duplicate' ? { duplicate: true } : {}),
         ...(typeof loggedSeq === 'number' ? { seq: loggedSeq } : {}),
@@ -4363,7 +4454,7 @@ export function install(rt) {
         await rt.ledger.written?.(bookOf(room.id))
       } catch (error) {
         rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
-        say(room, { who: 'DS Bot', kind: 'notice', reason: 'unsaved', text: unsavedNotice(error) })
+        sayUnsaved(room, error)
         return undefined
       }
       drawLine(room, record)
@@ -4547,8 +4638,18 @@ export function install(rt) {
           try {
             await rt.ledger.written?.(bookOf(room.id))
           } catch (error) {
+            // The line is not on the book, but the turn is over either way: the caller must be
+            // parked before this leaves, or it waits on a work that will never settle.
+            if (pendingNow) {
+              try {
+                handle?.parkWaiting?.(workId)
+                await rt.save()
+              } catch (parkError) {
+                rt.warn('ds-bot: parking %s after a refused line in %s failed: %s', workId, room.name, parkError?.message ?? parkError)
+              }
+            }
             rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
-            say(room, { who: 'DS Bot', kind: 'notice', reason: 'unsaved', text: unsavedNotice(error) })
+            sayUnsaved(room, error)
             throw error
           }
           drawLine(room, record)
