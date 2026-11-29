@@ -6100,3 +6100,57 @@ test('#2551: a post-enqueue flush failure (delivered: true) during busy handback
   const afterTurn2 = await host.tool('delegate_work', { to: 'Writer', goal: '核对发布清单' }, 'a')
   assert.match(afterTurn2, /Delegated/, 'once Turn 2 finishes, the invite retires cleanly')
 })
+
+test('#2551: postToRoom returns exact logged seq so concurrent writes during rt.save() cannot shift progressSeq', async (t) => {
+  const host = await start(t)
+  const room = rt.roomOf('r1')
+  const writer = rt.botOf('b')
+  // Seed room anchor so pure visible postToRoom takes the synchronous logging branch.
+  const seed = host.round('c1', host.say('@Chief seed anchor'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  host.finish('ga', 'anchored')
+  await settle(() => seed() !== undefined)
+
+  const originalSave = rt.save
+  let injected = false
+  rt.save = async (...args) => {
+    if (!injected) {
+      injected = true
+      // Simulate another room line logging while the progress post's save is awaiting.
+      rt.logRoom(room, { who: 'Chief', botId: 'a', text: 'unrelated concurrent line' })
+    }
+    return originalSave(...args)
+  }
+  t.after(() => { rt.save = originalSave })
+
+  const seqBefore = room.seq
+  const res = await rt.postToRoom(room, writer, 'Writer exact progress reply', { progress: true, quiet: true, route: { kind: 'visible' } })
+  assert.equal(res?.seq, seqBefore + 1, 'postToRoom returns the exact seq of the logged progress line, not the later room.seq')
+  assert.ok(room.seq > res.seq, 'a concurrent message advanced room.seq during rt.save()')
+})
+
+test('#2551: repeated long Bot-authored group invite without claim refs matches active invite via fullText', async (t) => {
+  const host = await start(t)
+  const longBrief = `请整理本次发布说明并逐项核对细节：${'核对模块状态与回滚步骤。'.repeat(400)}`
+
+  // Start a round so Chief's post_to_group enters the active round (`callPost`) and registers
+  // Writer's active invite with the full assignment text (`extra.fullText ?? text`).
+  const round = host.round('c1', host.say('@Chief 请安排整理发布说明'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+
+  const first = await host.tool('post_to_group', { group: 'Ops', message: `@Writer ${longBrief}`, report_back: false }, 'a')
+  assert.doesNotMatch(first, /woke nobody/)
+  await settle(() => host.agentOf('gb').calls.length === 1)
+
+  // While Writer is actively handling the invite, Chief repeats the exact same long assignment.
+  const second = await host.tool('post_to_group', { group: 'Ops', message: `@Writer ${longBrief}`, report_back: false }, 'a')
+  assert.match(second, /woke nobody/, 'active invite must match fullText instead of the truncated preview')
+  assert.equal(host.agentOf('gb').calls.length, 1, 'Writer must not be woken a second time for the identical long assignment')
+
+  host.finish('ga', '已通知 Writer')
+  host.begin('gb')
+  host.finish('gb', '发布说明已整理完成')
+  await settle(() => round() !== undefined)
+})

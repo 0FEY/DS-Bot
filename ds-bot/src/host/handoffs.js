@@ -787,6 +787,15 @@ export function install(rt) {
           // A private Bot's foreground inbox matches only input the same caller sent:
           // anything else is invisible across the privacy boundary.
           if (work.privacyScoped === true && msg.senderBotId !== callerBotId) continue
+          if (goalKey !== undefined && typeof msg.payload?.goalKey === 'string' && msg.payload.goalKey === goalKey) {
+            return { collision: { work, via: 'goal', foregroundSeq: msg.seq, callerSees } }
+          }
+          const msgKeys = Array.isArray(msg.payload?.claimKeys)
+            ? msg.payload.claimKeys.filter(key => typeof key === 'string' && key !== '')
+            : []
+          if (msgKeys.length > 0 && claimScopesOverlap(keys, msgKeys)) {
+            return { collision: { work, via: 'claim', overlap: claimKeyIntersection(keys, msgKeys), foregroundSeq: msg.seq, callerSees } }
+          }
           const hit = scanText(msg.payload?.text ?? msg.bodyPreview ?? '')
           if (hit !== undefined) return { collision: { work, via: hit.via, overlap: hit.overlap, foregroundSeq: msg.seq, callerSees } }
         }
@@ -849,7 +858,9 @@ export function install(rt) {
       ? ' What you sent was added as a revision to that work: the existing execution reads it, so nothing is lost and nothing runs twice.'
       : held && visible
         ? ' Nothing was delivered anywhere: the work is suspended, so added input would sit unread. Resume or cancel the existing work first, or rephrase the goal so it does not name the same references.'
-        : mergeSkipped === 'room_log' && visible
+        : mergeSkipped === 'destination_mismatch' && visible
+          ? ` Nothing was delivered anywhere: that existing work replies to its original caller or group rather than directly to the user in ${targetName}'s chat. Wait for its result or cancel the existing work first if you want a user-facing reply.`
+          : mergeSkipped === 'room_log' && visible
           ? ' Nothing was delivered anywhere: the existing group execution reads the room log, where this message already stands. If this really is a separate task, cancel the existing work first or rephrase the goal so it does not name the same references.'
           : collision?.invite !== undefined
             ? (visible
@@ -2079,8 +2090,26 @@ export function install(rt) {
       const outcome = rt.coordDb.transaction(() => {
         const scan = scanDuplicateAdmission(rt.coordDb, { calleeBotId, goalKey, claimKeys, callerBotId })
         if (scan.collision !== undefined) {
+          const existing = scan.collision.work
+          // A `deliver_to: 'user'` delegation asks the callee to answer the user directly in
+          // its own foreground chat. Merging into a non-foreground execution (`task` or
+          // `room_work`) would keep that execution's private/group return address and never
+          // deliver to the user, so only collisions with an existing `foreground` work are
+          // destination-compatible for revision merging; anything else returns an explicit
+          // `unsent` refusal instead of pretending the user-directed request was delivered.
+          if (existing?.kind !== 'foreground') {
+            return {
+              duplicate: {
+                collision: scan.collision,
+                merged: false,
+                mergeSkipped: existing !== undefined ? 'destination_mismatch' : undefined,
+                mergedWorkId: undefined,
+                shouldKick: false,
+              },
+            }
+          }
           const merge = mergeDuplicateRevision(rt.coordDb, {
-            existing: scan.collision.work,
+            existing,
             callerBotId,
             text: stripLeadingMentions(String(text ?? ''), roster).trim(),
             dedupKey: dedupKey !== undefined ? `revise:${dedupKey}` : undefined,
@@ -2098,8 +2127,8 @@ export function install(rt) {
               collision: scan.collision,
               merged: merge.merged === true,
               mergeSkipped: merge.skipped,
-              mergedWorkId: merge.merged === true ? scan.collision.work.workId : undefined,
-              shouldKick: merge.merged === true && !(scan.collision.work?.kind === 'task' && scan.collision.work?.status === 'idle'),
+              mergedWorkId: merge.merged === true ? existing.workId : undefined,
+              shouldKick: merge.merged === true,
             },
           }
         }
@@ -2110,7 +2139,11 @@ export function install(rt) {
           senderAddress,
           senderBotId,
           bodyPreview,
-          payload,
+          payload: {
+            ...(payload ?? {}),
+            ...(goalKey !== undefined ? { goalKey } : {}),
+            ...(claimKeys.length > 0 ? { claimKeys } : {}),
+          },
           priority: 'foreground',
           wake: true,
         })

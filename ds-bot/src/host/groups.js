@@ -3460,7 +3460,7 @@ export function install(rt) {
     // `by` is undefined for an invite even though a Bot posted it: no `openRoomCall` work
     // opens, so the invite registers its input for reverse-direction dedup instead — with
     // the poster's identity, so a private Bot's invite matches only for the poster.
-    callIn(round, admittedSpeakers, `${sender.name} invited you to reply`, undefined, { ordered, inviteText: text, invitePosterId: sender.id })
+    callIn(round, admittedSpeakers, `${sender.name} invited you to reply`, undefined, { ordered, inviteText: extra.fullText ?? text, invitePosterId: sender.id })
     if (rt.isAdminOf(room, sender.id)) for (const peer of admittedSpeakers) rt.goalTaskWorking?.(room.id, peer.id)
     expandScopedReports(room.id, sender.id, admittedSpeakers)
     if (extra.reportBack) trackScopedReport(room, sender, extra, admittedSpeakers.map(peer => peer.id))
@@ -3876,7 +3876,7 @@ export function install(rt) {
           // own: register the invite's input (text + poster) so private-DM admission dedup
           // sees the execution while it runs — Bot-authored cold-round posts dequeue exactly
           // here, and without registration a repeat private delegation re-ran the task.
-          callIn(round, deduped.speakers, postNote ?? 'new message in the group', undefined, { ordered, inviteText: post.text ?? '', invitePosterId: poster.id })
+          callIn(round, deduped.speakers, postNote ?? 'new message in the group', undefined, { ordered, inviteText: post.fullText ?? post.text ?? '', invitePosterId: poster.id })
           if (rt.isAdminOf(room, poster.id)) {
             for (const member of deduped.speakers) rt.goalTaskWorking?.(room.id, member.id)
           }
@@ -3889,7 +3889,7 @@ export function install(rt) {
           // poster's private-DM admission dedup sees the execution while it runs.
           callIn(round, speakers, postNote ?? 'new message in the group', undefined, {
             ordered,
-            inviteText: post.text ?? '',
+            inviteText: post.fullText ?? post.text ?? '',
             ...(poster !== undefined ? { invitePosterId: poster.id } : {}),
           })
           if (poster !== undefined && rt.isAdminOf(room, poster.id)) {
@@ -4225,19 +4225,24 @@ export function install(rt) {
       if (postExtra.reportBack === true) {
         registerQueuedReport(room, sender, postExtra, { imOrigin, tainted: imOrigin !== undefined && tainted })
       }
+      let loggedSeq
       if (postExtra.failed !== undefined) {
         running.failed.push(sender.name)
       } else if (postExtra.resumed === true || postExtra.stopped === true || postExtra.done === true) {
         const kind = postExtra.done === true ? 'done' : postExtra.stopped === true ? 'stopped' : postExtra.again === true ? 'cut' : 'resumed'
-        say(room, { who: sender.name, botId: sender.id, kind, text: '', ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }) })
+        loggedSeq = say(room, { who: sender.name, botId: sender.id, kind, text: '', ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }) })?.seq
       } else {
         const line = [text, ...files.map(fileLine)].filter(Boolean).join('\n')
-        say(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) })
+        loggedSeq = say(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) })?.seq
       }
       const callOutcome = callPost(room, running, sender, text, postExtra)
       settleQueuedReportInRound(room, postExtra)
       await rt.save()
-      return callOutcome === 'cycle' ? { cycle: true } : callOutcome === 'duplicate' ? { duplicate: true } : undefined
+      const outcome = {
+        ...(callOutcome === 'cycle' ? { cycle: true } : callOutcome === 'duplicate' ? { duplicate: true } : {}),
+        ...(typeof loggedSeq === 'number' ? { seq: loggedSeq } : {}),
+      }
+      return Object.keys(outcome).length > 0 ? outcome : undefined
     }
 
     // Pure `visible` (zero-wake) post when no round is running and the room already has an
@@ -4245,7 +4250,7 @@ export function install(rt) {
     const hasAnchor = rt.ledger.records(bookOf(room.id)).some(record => record.event === 'anchor')
     if (hasAnchor && isVisibleRoute(postExtra.route) && postExtra.reportBack !== true && postExtra.late !== true && !noticeOnly && postExtra.done !== true && postExtra.stopped !== true && postExtra.failed === undefined) {
       const line = [text, ...files.map(fileLine)].filter(Boolean).join('\n')
-      say(room, {
+      const record = say(room, {
         who: sender.name,
         botId: sender.id,
         text: line,
@@ -4256,7 +4261,7 @@ export function install(rt) {
         ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }),
       })
       await rt.save()
-      return undefined
+      return typeof record?.seq === 'number' ? { seq: record.seq } : undefined
     }
 
     const agent = await rt.resolveAgent(rt.sessionOfRoom(room))
@@ -4372,7 +4377,7 @@ export function install(rt) {
         if (!isPass(text) || hasFiles) {
           const postedProgress = await postToRoom(room, member, isPass(text) ? '' : text, { progress: true, quiet: true, route: roomVisible(), ...delivered })
             .catch(error => { rt.warn('ds-bot: background progress from %s failed: %s', member.name, error); return undefined })
-          progressSeq = typeof postedProgress?.seq === 'number' ? postedProgress.seq : room.seq
+          progressSeq = typeof postedProgress?.seq === 'number' ? postedProgress.seq : undefined
         }
         if (hasBg || workId === undefined || handle === null) return
         // Re-read SQLite AFTER `await postToRoom` (no TOCTOU): a fast child may have closed its wait

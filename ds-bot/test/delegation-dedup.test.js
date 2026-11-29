@@ -1236,3 +1236,74 @@ test('claimed_from_seq freezes the consumed watermark exactly — a controlled-c
   assert.equal(third.lastDeliveredSeq, 3, 'the mid-turn delivery extends the batch tail exactly')
   tick += 0 // keep the clock fixed; structure, not time, must carry the truth
 })
+
+test('deliver_to: "user" colliding with a private task returns unsent destination_mismatch instead of routing user reply to caller', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const dmA = env.agentMap.get('dm-a')
+
+  // 1. Chief delegates privately to Helper (reply goes back to Chief, NOT user chat).
+  const first = await env.tool('delegate_work').execute(
+    { to: 'Helper', goal: 'Summarize the release notes for the team' },
+    execOf(dmA),
+  )
+  assert.match(first, /Delegated/)
+  const taskWorks = env.rt.coordDb.listWorks({ botId: 'b', kind: 'task', statuses: ['idle', 'queued', 'running'] })
+  assert.equal(taskWorks.length, 1)
+  const taskWorkId = taskWorks[0].workId
+  const inboxBefore = env.rt.coordDb.listInbox(taskWorkId)
+
+  // 2. Chief now delegates the same goal with deliver_to: 'user'. It MUST NOT merge into the
+  //    private task (whose reply returns to Chief) and MUST mark requestOutcome as 'unsent'.
+  await assert.rejects(
+    () => env.tool('delegate_work').execute(
+      { to: 'Helper', goal: 'Summarize the release notes for the team', deliver_to: 'user' },
+      execOf(dmA),
+    ),
+    (error) => {
+      assert.equal(error.code, 'coordination/duplicate_goal')
+      assert.equal(error.requestOutcome, 'unsent', 'never mark an unrouted user-directed request as delivered')
+      assert.equal(error.details?.merged, false)
+      assert.equal(error.details?.mergeSkipped, 'destination_mismatch')
+      assert.match(error.message, /directly to the user/)
+      return true
+    },
+  )
+  assert.equal(env.rt.coordDb.listInbox(taskWorkId).length, inboxBefore.length, 'private task inbox must not receive a user-directed revision')
+})
+
+test('long deliver_to: "user" request without claim keys deduplicates via persisted goalKey', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const dmA = env.agentMap.get('dm-a')
+  const longGoal = `Compile the release readiness checklist without ticket refs: ${'verify step '.repeat(500)}`
+
+  const first = await env.tool('delegate_work').execute(
+    { to: 'Helper', goal: longGoal, deliver_to: 'user' },
+    execOf(dmA),
+  )
+  assert.match(first, /Sent|Queued|chat/i)
+
+  const fg = env.rt.ensureForegroundWorkForBot('b')
+  const fgInboxBefore = env.rt.coordDb.listInbox(fg.workId)
+  assert.equal(fgInboxBefore.length, 1)
+  assert.equal(typeof fgInboxBefore[0].payload?.goalKey, 'string', 'persisted full goalKey on the foreground request row')
+
+  // Repeating the identical long user-directed request collides with the foreground work
+  // and merges as a destination-compatible revision instead of enqueuing a second request.
+  await assert.rejects(
+    () => env.tool('delegate_work').execute(
+      { to: 'Helper', goal: longGoal, deliver_to: 'user' },
+      execOf(dmA),
+    ),
+    (error) => {
+      assert.equal(error.code, 'coordination/duplicate_goal')
+      assert.equal(error.details?.merged, true)
+      assert.equal(error.requestOutcome, 'delivered')
+      return true
+    },
+  )
+  const fgInboxAfter = env.rt.coordDb.listInbox(fg.workId)
+  assert.equal(fgInboxAfter.filter(row => row.kind === 'request').length, 1, 'no duplicate foreground request row enqueued')
+  assert.equal(fgInboxAfter.filter(row => row.kind === 'revise').length, 1, 'merged cleanly as a revision on the foreground work')
+})
