@@ -1158,6 +1158,9 @@ export class LocalAgentAdapter extends LlmAdapter {
           if (live.spec.kind === 'codex' || error?.code === 'LOCAL_AGENT_SESSION_LOST') await this.closeLive(live)
         },
       })
+      if (live.dead || live.engineSession === undefined) {
+        throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
+      }
       // A resumed CLI reports its id only with `system/init`: keep the saved one
       // in the meantime, or a resume that fails would erase it. When DS Bot owns
       // the Bot part, a lost CLI session escalates to a formal `runtime-lost` part
@@ -1878,6 +1881,9 @@ export class LocalAgentAdapter extends LlmAdapter {
       defaultEffort: live.record === undefined || live.record.model === live.model ? live.defaultEffort : undefined,
       effort: live.effort,
     }))
+    if (live.dead || live.engineSession === undefined) {
+      throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
+    }
     const reportedId = live.engineSession.acpSessionId ?? live.engineSession.threadId ?? live.engineSession.cliSessionId
     if (priorCliId !== undefined && (live.engineSession.resumed === false || (reportedId !== undefined && reportedId !== priorCliId))) {
       const opened = live.engineSession
