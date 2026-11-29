@@ -387,6 +387,8 @@ export function install(rt) {
   const pendingFallbackNoteAcks = new Map()
   /** @type {Map<string, Map<number, Set<string>>>} sessionId -> turn -> committed delivery evidence keys */
   const turnDeliveryEvidence = new Map()
+  /** @type {Map<string, {turn:number, active:boolean}>} latest lifecycle turn observed on each session */
+  const latestObservedTurn = new Map()
 
   const deliveryEvidenceKeys = (source) => [
     source?.idempotencyKey,
@@ -1473,6 +1475,12 @@ export function install(rt) {
     }
 
     if (event.type === 'turn/started') {
+      if (Number.isInteger(event.turn)) {
+        const prev = latestObservedTurn.get(sessionId)
+        if (prev === undefined || event.turn >= prev.turn) {
+          latestObservedTurn.set(sessionId, { turn: event.turn, active: true })
+        }
+      }
       // A session runs exactly one turn at a time, so a new turn/start proves every earlier
       // turn is over — even when its terminal lifecycle event never arrived (steer-cut turns
       // skip it in turns.js). Any delivery evidence still bound to those earlier turns is
@@ -1494,6 +1502,12 @@ export function install(rt) {
     }
 
     if (event.type === 'turn/ended' || event.type === 'turn/yielded' || event.type === 'turn/failed' || event.type === 'turn/aborted') {
+      if (Number.isInteger(event.turn)) {
+        const prev = latestObservedTurn.get(sessionId)
+        if (prev === undefined || event.turn >= prev.turn) {
+          latestObservedTurn.set(sessionId, { turn: event.turn, active: false })
+        }
+      }
       const fallbackYield = fallbackYieldedSessions.get(sessionId)
       if (fallbackYield !== undefined) {
         fallbackYieldedSessions.delete(sessionId)
@@ -1903,6 +1917,11 @@ export function install(rt) {
     if (typeof deliveryKey !== 'string' || deliveryKey === '') return
     const turn = Number.isInteger(deliveryStatus.turn) ? deliveryStatus.turn : fallbackTurn
     if (!Number.isInteger(turn)) return
+    // Guard against async D2 staleness: if a newer turn has already started on this
+    // session (or this turn already ended) while the D2 query was in flight, never
+    // re-seed stale evidence that could cancel the newer turn.
+    const latest = latestObservedTurn.get(sessionId)
+    if (latest !== undefined && (latest.turn !== turn || !latest.active)) return
     recordTurnDeliveryEvidence(sessionId, turn, { idempotencyKey: deliveryKey })
   }
 

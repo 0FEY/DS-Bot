@@ -906,6 +906,40 @@ describe('dsh-adapter transient turn failure retry', () => {
     }
   })
 
+  it('stale adopt_live after a newer native turn started never re-seeds turn A evidence or cancels turn B', async () => {
+    const home = makeHome()
+    const first = makeHarness(home)
+    const work = createDelegatedWork(first.rt)
+    await first.rt.kickScheduler({ workId: work.workId })
+    first.rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 1 })
+    first.rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-child', turn: 1, source: first.agent.followups[0].msg.source })
+    const running = first.rt.coordDb.getWork(work.workId)
+    first.ctx.dispose()
+
+    const second = makeHarness(home)
+    try {
+      const stopCalls = []
+      second.rt.stopSubagents = async () => { stopCalls.push(1) }
+      // Native turn B (turn 2) starts BEFORE the stale async D2 snapshot for turn 1 resolves.
+      second.agent.status = 'running'
+      second.rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 2 })
+
+      await second.rt.adoptActiveDelivery(running, 'sess-child', {
+        status: 'running',
+        consumed: true,
+        turn: 1,
+        idempotencyKey: running.activeDeliveryKey,
+      })
+
+      await second.rt.abortWorkExecution(work.workId, { reason: 'Stopped by test' })
+      assert.equal(second.rt.coordDb.getWork(work.workId).status, 'stopped')
+      assert.equal(stopCalls.length, 0, 'stale adopt_live must never stop subagents of newer turn B')
+      assert.equal(second.agent.cancelled.length, 0, 'stale adopt_live must never cancel newer turn B')
+    } finally {
+      second.ctx.dispose()
+    }
+  })
+
   it('direct stopWork during retry backoff clears the armed timer', async () => {
     const { agent, ctx, rt } = makeHarness()
     try {
