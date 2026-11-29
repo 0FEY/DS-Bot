@@ -30,7 +30,6 @@ const SEAL_AFTER_MS = 60_000
 const SLOT_MS = 15 * 60_000
 const WAL_BUSY_TIMEOUT_MS = 5000
 const WAL_AUTOCHECKPOINT_PAGES = 250
-const WAL_JOURNAL_SIZE_LIMIT = 2 * 1024 * 1024
 const WAL_TRUNCATE_PAGES = 250
 const WAL_CHECKPOINT_INTERVAL_MS = 10 * 60_000
 const WAL_CHECKPOINT_WRITES = 50
@@ -208,9 +207,11 @@ export function sqliteLedger(DatabaseSync, path) {
     // briefly, and the timeout must be armed before the WAL pragma can block.
     db.exec(`PRAGMA busy_timeout = ${WAL_BUSY_TIMEOUT_MS}`)
     db.exec('PRAGMA journal_mode = WAL')
+    // Intentional WAL power-loss durability tradeoff: skips per-commit fsync; usage.sqlite is
+    // derived from Session logs, so an unexpected power loss can at most lose the tail of
+    // non-critical metered calls.
     db.exec('PRAGMA synchronous = NORMAL')
     db.exec(`PRAGMA wal_autocheckpoint = ${WAL_AUTOCHECKPOINT_PAGES}`)
-    db.exec(`PRAGMA journal_size_limit = ${WAL_JOURNAL_SIZE_LIMIT}`)
     const version = db.prepare('PRAGMA user_version').get().user_version
     if (version !== LEDGER_VERSION) {
       db.exec('BEGIN IMMEDIATE')

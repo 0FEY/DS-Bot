@@ -20,6 +20,9 @@ const SEARCH_MAX = 20
 const MAX_BOOKS = 32
 const MAX_BYTES = 32 * 1024 * 1024
 const LEDGER_CONCURRENCY = 8
+// `bookFile()` hashes non-plain book ids into 32-char lowercase hex stems; directory-scan
+// `preload()` skips those stems so it never caches a file under its hash instead of its real id.
+const HASHED_BOOK_STEM = /^[0-9a-f]{32}$/
 
 async function eachLimited(items, limit, work) {
   if (items.length === 0) return
@@ -265,10 +268,12 @@ export function install(rt) {
     }
   }
 
+  const emptyEntry = () => ({ records: [], bySeq: new Map(), size: -1, bytes: 0, ino: 0, dev: 0, readOnly: !writes(), torn: false })
+
   // Non-blocking counterpart to `open(book)`: single-flight per book, racing safely
   // with sync `open()`, `append()`, `prepend()`, `mergeRecords()`, and `drop()`.
   async function openAsync(book) {
-    if (disposed) return { records: [], bySeq: new Map(), size: -1, bytes: 0, ino: 0, dev: 0, readOnly: !writes(), torn: false }
+    if (disposed) return emptyEntry()
     const known = books.get(book)
     const canWrite = writes()
     if (known !== undefined && canWrite && !known.readOnly) {
@@ -282,6 +287,9 @@ export function install(rt) {
     const startWriting = writing.get(book)
     const job = (async () => {
       const currentKnown = books.get(book)
+      const startSize = currentKnown?.size ?? -1
+      const startCount = currentKnown?.records.length ?? 0
+      const startRecords = currentKnown?.records
       const writableNow = writes()
       if (currentKnown !== undefined && writableNow && !currentKnown.readOnly) {
         touch(book, currentKnown)
@@ -289,8 +297,8 @@ export function install(rt) {
         return currentKnown
       }
       const fileStat = !writableNow ? await statOfAsync(book) : undefined
-      if (disposed || (dropGen.get(book) ?? 0) !== gen) return open(book)
-      if (currentKnown !== undefined && !writableNow && books.get(book) === currentKnown) {
+      if (disposed || (dropGen.get(book) ?? 0) !== gen) return emptyEntry()
+      if (currentKnown !== undefined && !writableNow && !writes() && books.get(book) === currentKnown) {
         const currentSize = fileStat?.size ?? -1
         const sameFile = fileStat !== undefined && fileStat.ino !== 0 && fileStat.ino === currentKnown.ino && fileStat.dev === currentKnown.dev
         if ((fileStat === undefined && currentKnown.size === -1) || (!currentKnown.torn && sameFile && currentSize === currentKnown.size)) {
@@ -304,20 +312,32 @@ export function install(rt) {
           try {
             fh = await openFile(pathOf(book), 'r')
             const fdStat = await fh.stat()
-            if (!disposed && (dropGen.get(book) ?? 0) === gen && books.get(book) === currentKnown
+            if (!disposed && !writes() && (dropGen.get(book) ?? 0) === gen && books.get(book) === currentKnown
+              && !currentKnown.torn
               && fdStat.ino !== 0 && fdStat.ino === currentKnown.ino && fdStat.dev === currentKnown.dev && fdStat.size >= currentKnown.size) {
-              const length = fdStat.size - currentKnown.size
+              const baseSize = currentKnown.size
+              const baseCount = currentKnown.records.length
+              const baseRecords = currentKnown.records
+              const length = fdStat.size - baseSize
               if (length === 0) {
                 validTail = true
               } else {
                 const tailBuf = Buffer.alloc(length)
                 let offset = 0
                 while (offset < length) {
-                  const { bytesRead } = await fh.read(tailBuf, offset, length - offset, currentKnown.size + offset)
+                  const { bytesRead } = await fh.read(tailBuf, offset, length - offset, baseSize + offset)
                   if (bytesRead === 0) break
                   offset += bytesRead
                 }
-                if (!disposed && (dropGen.get(book) ?? 0) === gen && books.get(book) === currentKnown) {
+                if (offset > 0
+                  && !disposed && !writes() && (dropGen.get(book) ?? 0) === gen
+                  && books.get(book) === currentKnown
+                  && currentKnown.size === baseSize
+                  && currentKnown.records === baseRecords
+                  && currentKnown.records.length === baseCount
+                  && currentKnown.ino === fdStat.ino
+                  && currentKnown.dev === fdStat.dev
+                  && !currentKnown.torn) {
                   const chunk = tailBuf.subarray(0, offset)
                   const added = parseBook(chunk.toString('utf8'))
                   for (const record of added) {
@@ -328,7 +348,16 @@ export function install(rt) {
                   currentKnown.size += offset
                   currentKnown.bytes += offset
                   totalBytes += offset
-                  if (offset > 0 && chunk[offset - 1] !== 0x0a) currentKnown.torn = true
+                  if (chunk[offset - 1] !== 0x0a) currentKnown.torn = true
+                  validTail = true
+                } else if (!disposed && !writes() && (dropGen.get(book) ?? 0) === gen
+                  && books.get(book) === currentKnown
+                  && currentKnown.ino === fdStat.ino
+                  && currentKnown.dev === fdStat.dev
+                  && currentKnown.size >= fdStat.size
+                  && !currentKnown.torn) {
+                  // A concurrent sync open() already tail-read at least up to fdStat.size;
+                  // discard our stale tail buffer and reuse the up-to-date cache entry.
                   validTail = true
                 }
               }
@@ -345,6 +374,11 @@ export function install(rt) {
           }
         }
       }
+      if (disposed || (dropGen.get(book) ?? 0) !== gen) return emptyEntry()
+      const preFullKnown = books.get(book)
+      const preFullSize = preFullKnown?.size ?? -1
+      const preFullCount = preFullKnown?.records.length ?? 0
+      const preFullRecords = preFullKnown?.records
       let buf
       let text
       let size = -1
@@ -364,12 +398,19 @@ export function install(rt) {
       } finally {
         await fh?.close().catch(() => {})
       }
-      if (disposed || (dropGen.get(book) ?? 0) !== gen) {
-        return { records: [], bySeq: new Map(), size: -1, bytes: 0, ino: 0, dev: 0, readOnly: !writes(), torn: false }
+      if (disposed || (dropGen.get(book) ?? 0) !== gen) return emptyEntry()
+      // If a synchronous open/append/prepend/mergeRecords populated or mutated this book
+      // (including in-place tail growth on the same cache entry) while we read, keep the live entry.
+      const racedWithEntry = (live) => {
+        if (live === undefined) return false
+        if (live !== currentKnown) return true
+        if (live === preFullKnown && (live.size !== preFullSize || live.records !== preFullRecords || live.records.length !== preFullCount)) return true
+        if ((live.size > startSize || live.records !== startRecords || live.records.length > startCount)
+          && (size < 0 || (live.ino === ino && live.dev === dev && live.size >= size))) return true
+        return false
       }
-      // If a synchronous open/append/prepend/mergeRecords populated or mutated this book while we read, keep the live entry.
       const raced = books.get(book)
-      if ((raced !== undefined && raced !== currentKnown) || writing.get(book) !== startWriting || writes() !== writableNow) {
+      if (racedWithEntry(raced) || writing.get(book) !== startWriting || writes() !== writableNow) {
         return raced ?? open(book)
       }
       let records = text === undefined ? [] : parseBook(text)
@@ -400,11 +441,9 @@ export function install(rt) {
           }
         }
       }
-      if (disposed || (dropGen.get(book) ?? 0) !== gen) {
-        return { records: [], bySeq: new Map(), size: -1, bytes: 0, ino: 0, dev: 0, readOnly: !writes(), torn: false }
-      }
+      if (disposed || (dropGen.get(book) ?? 0) !== gen) return emptyEntry()
       const latest = books.get(book)
-      if ((latest !== undefined && latest !== currentKnown) || writing.get(book) !== startWriting) {
+      if (racedWithEntry(latest) || writing.get(book) !== startWriting || writes() !== writableNow) {
         return latest ?? open(book)
       }
       const entry = {
@@ -432,7 +471,14 @@ export function install(rt) {
     if (bookNames === undefined) {
       try {
         const entries = await readdir(dir)
-        names = entries.filter(name => name.endsWith('.jsonl')).map(name => name.slice(0, -6)).slice(0, MAX_BOOKS)
+        // Skip 32-char lowercase hex hashed stems during directory discovery so we never
+        // create phantom hash-keyed cache entries that duplicate real books (callers with
+        // non-plain book ids can still pass them explicitly in `bookNames`).
+        names = entries
+          .filter(name => name.endsWith('.jsonl'))
+          .map(name => name.slice(0, -6))
+          .filter(stem => !HASHED_BOOK_STEM.test(stem))
+          .slice(0, MAX_BOOKS)
       } catch (error) {
         if (error?.code !== 'ENOENT') rt.warn('ds-bot: ledger directory could not be read: %s', error?.message ?? error)
         return 0

@@ -1807,7 +1807,7 @@ export function install(rt) {
   }
   // Removes orphaned snapshot and `.seen` files left behind by settled background
   // tasks, archived segments, removed group members, or deleted Bots/groups.
-  function liveSnapshotIds() {
+  function collectLiveSnapshotIds() {
     const live = new Set()
     const liveRaw = new Set()
     const keep = (sid) => {
@@ -1837,6 +1837,10 @@ export function install(rt) {
       keep(oldSid)
       keep(sw?.next)
     }
+    return { live, liveRaw }
+  }
+  function liveSnapshotIds() {
+    const { live, liveRaw } = collectLiveSnapshotIds()
     contextRuntime.prune(liveRaw)
     rt.pruneLocalAgentSessions?.(liveRaw)
     return live
@@ -1873,7 +1877,6 @@ export function install(rt) {
   }
   async function pruneSnapshotsAsync() {
     if (rt.readOnly() !== undefined || rt.hasLoaded?.() === false) return 0
-    const live = liveSnapshotIds()
     const dir = join(root, 'snapshots')
     let entries
     try {
@@ -1881,19 +1884,27 @@ export function install(rt) {
     } catch {
       entries = []
     }
+    if (rt.readOnly() !== undefined || rt.hasLoaded?.() === false) return 0
+    const initialLive = collectLiveSnapshotIds().live
     const stale = entries.filter((name) => {
       if (!name.endsWith('.md') && !name.endsWith('.seen')) return false
       const stem = name.endsWith('.md') ? name.slice(0, -3) : name.slice(0, -5)
-      return !live.has(stem)
+      return !initialLive.has(stem)
     })
     let removed = 0
     await mapLimited(stale, MEMORY_IO_CONCURRENCY, async (name) => {
+      if (rt.readOnly() !== undefined || rt.hasLoaded?.() === false) return
+      const stem = name.endsWith('.md') ? name.slice(0, -3) : name.slice(0, -5)
+      // Re-check live sessions right before unlinking so a session/part that became
+      // live during `await readdir` or prior unlinks is never mistakenly deleted.
+      if (collectLiveSnapshotIds().live.has(stem)) return
       try {
         await unlink(join(dir, name))
         removed += 1
       } catch { /* already gone */ }
     })
-    pruneSnapshotMaps(live)
+    if (rt.readOnly() !== undefined || rt.hasLoaded?.() === false) return removed
+    pruneSnapshotMaps(liveSnapshotIds())
     return removed
   }
   // Current authorized memory view for a Session whose working context is being

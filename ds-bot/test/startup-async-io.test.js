@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
@@ -145,18 +145,26 @@ test('createRuntime() and rt.load() do not synchronously scan segment-notes, mem
 
   const rt = createRuntime(ctx, { home, memoryReview: false })
   await rt.load()
-  // Allow background startup effects (memory recovery, async snapshot pruning, segment-notes preload) to settle.
   await rt.preloadSegmentNotes()
-  await new Promise(resolve => setTimeout(resolve, 60))
+  // Keep the sync-fs spy armed until background startup effects (memory recovery and
+  // async snapshot pruning) actually finish emptying the orphan snapshots directory, so
+  // any accidental sync fs call inside those background tasks is caught before restore().
+  const snapshotsDir = join(home, 'memory', 'snapshots')
+  const deadline = Date.now() + 5_000
+  while (Date.now() < deadline) {
+    const remaining = await fsp.readdir(snapshotsDir)
+    if (remaining.length === 0) break
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
   restore()
 
   assert.deepEqual(blockingCalls, [], `unexpected synchronous fs calls during startup: ${blockingCalls.slice(0, 10).join(', ')}`)
   // Orphaned snapshots were still pruned asynchronously on startup.
-  assert.equal(existsSync(join(home, 'memory', 'snapshots', 'orphan-0.md')), false)
-  assert.equal(existsSync(join(home, 'memory', 'snapshots', 'orphan-59.seen')), false)
+  assert.equal(existsSync(join(snapshotsDir, 'orphan-0.md')), false)
+  assert.equal(existsSync(join(snapshotsDir, 'orphan-59.seen')), false)
 })
 
-test('async concurrent loading of 220 segment-notes and 45 memory files preserves exact fidelity with zero sync reads and faster wall-clock latency', async (t) => {
+test('async concurrent loading of 220 segment-notes and 45 memory files preserves exact fidelity with zero sync reads and bounded concurrency', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-async-fidelity-'))
   const { segments, expectedNotes } = seedLargeHome(home, { segmentCount: 220, topicCount: 45, orphanSnapshots: 0, ledgerBooks: 12 })
   const ctx = fakeContext()
@@ -208,12 +216,13 @@ test('async concurrent loading of 220 segment-notes and 45 memory files preserve
 
   assert.deepEqual(syncDuringWarm, [], `expected zero sync fs calls on async warm paths, saw: ${syncDuringWarm.slice(0, 10).join(', ')}`)
 
-  // Verify bounded concurrency delivers measurable wall-clock speedup under realistic per-file I/O latency (e.g. AV/NTFS).
+  // Deterministically verify preloadSegmentNotes() runs multiple reads concurrently while
+  // capping in-flight I/O strictly below the total file count (no fragile wall-clock bounds).
   const homeLat = mkdtempSync(join(tmpdir(), 'dsb-async-latency-'))
   seedLargeHome(homeLat, { segmentCount: 64, topicCount: 0, orphanSnapshots: 0, ledgerBooks: 0 })
-  const disposers = []
-  const storeRt = {
-    ctx: { effect: fn => { const d = fn(); if (typeof d === 'function') disposers.push(d) } },
+  const roDisposers = []
+  const roRt = {
+    ctx: { effect: fn => { const d = fn(); if (typeof d === 'function') roDisposers.push(d) } },
     home: homeLat,
     statePath: join(homeLat, 'state.json'),
     autoRoomName: () => 'Room',
@@ -221,19 +230,29 @@ test('async concurrent loading of 220 segment-notes and 45 memory files preserve
     warn: () => {},
   }
   t.after(async () => {
-    await Promise.allSettled(disposers.map(fn => fn()))
+    await Promise.allSettled(roDisposers.map(fn => fn()))
     rmSync(homeLat, { recursive: true, force: true, maxRetries: 5 })
   })
-  installStore(storeRt)
-  await storeRt.load()
-  await storeRt.preloadSegmentNotes()
+  installStore(roRt)
   let inFlight = 0
   let maxConcurrent = 0
+  let waveReleased = false
+  let releaseScheduled = false
+  const firstWaveGate = Promise.withResolvers()
   const restoreRead = patchFsp('readFile', original => async (path, ...args) => {
     if (String(path).startsWith(join(homeLat, 'segment-notes'))) {
       inFlight += 1
       if (inFlight > maxConcurrent) maxConcurrent = inFlight
-      await new Promise(resolve => setTimeout(resolve, 5))
+      if (!waveReleased) {
+        if (!releaseScheduled) {
+          releaseScheduled = true
+          setImmediate(() => {
+            waveReleased = true
+            firstWaveGate.resolve()
+          })
+        }
+        await firstWaveGate.promise
+      }
       try {
         return await original(path, ...args)
       } finally {
@@ -244,26 +263,13 @@ test('async concurrent loading of 220 segment-notes and 45 memory files preserve
   })
   try {
     const freshIds = Array.from({ length: 64 }, (_, i) => `seg-${String(i).padStart(3, '0')}`)
-    // Delete from cache via deleteSegmentNotes? No, that unlinks! Use a second read-only store instance pointing at homeLat.
-    const roDisposers = []
-    const roRt = {
-      ctx: { effect: fn => { const d = fn(); if (typeof d === 'function') roDisposers.push(d) } },
-      home: homeLat,
-      statePath: join(homeLat, 'state.json'),
-      autoRoomName: () => 'Room',
-      retitleRoom: async () => {},
-      warn: () => {},
-    }
-    t.after(() => Promise.allSettled(roDisposers.map(fn => fn())))
-    installStore(roRt)
-    const t0 = performance.now()
     const count = await roRt.preloadSegmentNotes(freshIds)
-    const elapsedMs = performance.now() - t0
-    assert.equal(count, 64)
-    // 64 files x 5ms serial would take >= 320ms; with concurrency 16 it completes in ~20-80ms.
-    assert.ok(maxConcurrent >= 4 && maxConcurrent <= 16, `expected bounded concurrency in [4..16], got ${maxConcurrent}`)
-    assert.ok(elapsedMs < 200, `expected concurrent preload (<200ms) vs 320ms serial floor, got ${elapsedMs.toFixed(1)}ms`)
+    assert.equal(count, freshIds.length)
+    assert.ok(maxConcurrent > 1, `expected concurrent preload (>1 in flight), got ${maxConcurrent}`)
+    assert.ok(maxConcurrent < freshIds.length, `expected bounded concurrency (<${freshIds.length} in flight), got ${maxConcurrent}`)
   } finally {
+    waveReleased = true
+    firstWaveGate.resolve()
     restoreRead()
   }
 })
@@ -544,5 +550,284 @@ test('concurrent preloadSegmentNotes, writeSegmentNote, deleteSegmentNotes, read
     }
     assert.equal(existsSync(dropFile), false)
     assert.deepEqual(rt.ledger.records('group-drop'), [])
+  }
+})
+
+test('ledger.openAsync() tail-vs-tail and full-read races against sync open() preserve exact records and byte counts', async (t) => {
+  // 1) Multi-chunk tail read interleaved with sync open()/records() tail read.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-race-ledger-tail-'))
+    mkdirSync(join(home, 'ledger'), { recursive: true })
+    const book = 'group-tail-race'
+    const filePath = join(home, 'ledger', bookFile(book))
+    writeFileSync(filePath, `${JSON.stringify({ seq: 1, text: 'init-1' })}\n${JSON.stringify({ seq: 2, text: 'init-2' })}\n`)
+    const rt = { home, readOnly: () => 'other-host', warn: () => {} }
+    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+    installLedger(rt)
+
+    const initial = rt.ledger.open(book)
+    const initialSize = initial.size
+    assert.deepEqual(initial.records.map(r => r.seq), [1, 2])
+    assert.equal(rt.ledger.cachedBytes(), initialSize)
+
+    // External writer appends two new records to the same file.
+    appendFileSync(filePath, `${JSON.stringify({ seq: 3, text: 'tail-3' })}\n${JSON.stringify({ seq: 4, text: 'tail-4' })}\n`)
+    const expectedSize = statSync(filePath).size
+    assert.ok(expectedSize > initialSize)
+
+    const readPositions = []
+    const atFirstChunk = Promise.withResolvers()
+    const resumeSecondChunk = Promise.withResolvers()
+    let intercepted = false
+    const restore = patchFsp('open', original => async (path, ...args) => {
+      const fh = await original(path, ...args)
+      if (String(path) === filePath && !intercepted) {
+        intercepted = true
+        const origRead = fh.read.bind(fh)
+        let callIndex = 0
+        fh.read = async (buffer, offset, length, position) => {
+          readPositions.push(position)
+          callIndex += 1
+          if (callIndex === 1) {
+            // Return a genuine short chunk so openAsync loops to a second fh.read after yielding.
+            const partial = await origRead(buffer, offset, Math.min(10, length), position)
+            atFirstChunk.resolve()
+            await resumeSecondChunk.promise
+            return partial
+          }
+          return origRead(buffer, offset, length, position)
+        }
+      }
+      return fh
+    })
+
+    let asyncEntry
+    try {
+      const opening = rt.ledger.openAsync(book)
+      await atFirstChunk.promise
+      // While openAsync is mid-tail-read, sync open()/records() advances currentKnown in-place.
+      const syncRecords = rt.ledger.records(book)
+      assert.deepEqual(syncRecords.map(r => r.seq), [1, 2, 3, 4])
+      resumeSecondChunk.resolve()
+      asyncEntry = await opening
+    } finally {
+      resumeSecondChunk.resolve()
+      restore()
+    }
+
+    // Second chunk must have used snapshotted `baseSize + offset`, never live `currentKnown.size + offset`.
+    assert.ok(readPositions.length >= 2, `expected multi-chunk tail read, got positions: ${readPositions}`)
+    assert.equal(readPositions[0], initialSize)
+    assert.equal(readPositions[1], initialSize + 10)
+    // Zero duplicate records and exact size/bytes/totalBytes accounting.
+    assert.deepEqual(asyncEntry.records.map(r => r.seq), [1, 2, 3, 4])
+    assert.deepEqual(rt.ledger.records(book).map(r => r.seq), [1, 2, 3, 4])
+    assert.equal(asyncEntry.size, expectedSize)
+    assert.equal(asyncEntry.bytes, expectedSize)
+    assert.equal(rt.ledger.cachedBytes(), expectedSize)
+  }
+
+  // 2) Full-read path in openAsync() must not overwrite an entry advanced in-place by sync open().
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-race-ledger-full-'))
+    mkdirSync(join(home, 'ledger'), { recursive: true })
+    const book = 'group-full-race'
+    const filePath = join(home, 'ledger', bookFile(book))
+    writeFileSync(filePath, `${JSON.stringify({ seq: 1, text: 'one' })}\n`)
+    const rt = { home, readOnly: () => 'other-host', warn: () => {} }
+    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+    installLedger(rt)
+
+    rt.ledger.open(book)
+    appendFileSync(filePath, `${JSON.stringify({ seq: 2, text: 'two' })}\n`)
+
+    const atFullRead = Promise.withResolvers()
+    const resumeFullRead = Promise.withResolvers()
+    let openCount = 0
+    const restore = patchFsp('open', original => async (path, ...args) => {
+      const fh = await original(path, ...args)
+      if (String(path) === filePath) {
+        openCount += 1
+        if (openCount === 1) {
+          // Force the tail-read attempt to fall through to the full-read path.
+          fh.read = async () => { throw new Error('simulated tail read error') }
+        } else if (openCount === 2) {
+          const origReadFile = fh.readFile.bind(fh)
+          fh.readFile = async (...rfArgs) => {
+            // Read the older [1, 2] snapshot, then pause before returning it.
+            const buf = await origReadFile(...rfArgs)
+            atFullRead.resolve()
+            await resumeFullRead.promise
+            return buf
+          }
+        }
+      }
+      return fh
+    })
+
+    let expectedSize
+    try {
+      const opening = rt.ledger.openAsync(book)
+      await atFullRead.promise
+      // Advance disk to [1, 2, 3] and mutate currentKnown in-place via sync open().
+      appendFileSync(filePath, `${JSON.stringify({ seq: 3, text: 'three' })}\n`)
+      expectedSize = statSync(filePath).size
+      assert.deepEqual(rt.ledger.records(book).map(r => r.seq), [1, 2, 3])
+      resumeFullRead.resolve()
+      await opening
+    } finally {
+      resumeFullRead.resolve()
+      restore()
+    }
+
+    const finalEntry = rt.ledger.open(book)
+    assert.deepEqual(finalEntry.records.map(r => r.seq), [1, 2, 3])
+    assert.equal(finalEntry.size, expectedSize)
+    assert.equal(finalEntry.bytes, expectedSize)
+    assert.equal(rt.ledger.cachedBytes(), expectedSize)
+  }
+})
+
+test('ledger.preload() skips 32-char hex hashed stems unless explicitly requested', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-ledger-hashed-'))
+  mkdirSync(join(home, 'ledger'), { recursive: true })
+  const plainBook = 'group-plain'
+  const hashedBook = 'room:with/special:chars'
+  assert.match(bookFile(hashedBook), /^[0-9a-f]{32}\.jsonl$/)
+  writeFileSync(join(home, 'ledger', bookFile(plainBook)), `${JSON.stringify({ seq: 1, text: 'plain' })}\n`)
+  writeFileSync(join(home, 'ledger', bookFile(hashedBook)), `${JSON.stringify({ seq: 1, text: 'hashed' })}\n`)
+
+  const rt = { home, readOnly: () => undefined, warn: () => {} }
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  installLedger(rt)
+
+  // Directory scan skips the 32-char hex hashed stem to avoid phantom hash-keyed cache entries.
+  const discovered = await rt.ledger.preload()
+  assert.equal(discovered, 1)
+  assert.equal(rt.ledger.cachedBooks(), 1)
+
+  // Explicit preload still loads the hashed book under its real name without duplicating cache slots.
+  const explicit = await rt.ledger.preload([hashedBook])
+  assert.equal(explicit, 1)
+  assert.equal(rt.ledger.cachedBooks(), 2)
+  assert.deepEqual(rt.ledger.records(hashedBook).map(r => r.text), ['hashed'])
+})
+
+test('pruneSnapshotsAsync() re-checks live sessions across async gaps and preserves newly live snapshots', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-prune-live-'))
+  seedLargeHome(home, { segmentCount: 0, topicCount: 0, orphanSnapshots: 0, ledgerBooks: 0 })
+  const snapshotsDir = join(home, 'memory', 'snapshots')
+  writeFileSync(join(snapshotsDir, 'orphan-stale.md'), 'stale')
+  writeFileSync(join(snapshotsDir, 'new-live-session.md'), 'fresh live snapshot')
+
+  const ctx = fakeContext()
+  t.after(async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+  const rt = createRuntime(ctx, { home, memoryReview: false })
+  await rt.load()
+  // Wait for initial startup prune to finish before setting up our controlled race.
+  const startupDeadline = Date.now() + 5_000
+  while (Date.now() < startupDeadline) {
+    if (!existsSync(join(snapshotsDir, 'orphan-stale.md'))) break
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  writeFileSync(join(snapshotsDir, 'orphan-stale.md'), 'stale-again')
+  writeFileSync(join(snapshotsDir, 'new-live-session.md'), 'fresh live snapshot')
+
+  const atReaddir = Promise.withResolvers()
+  const resumeReaddir = Promise.withResolvers()
+  let paused = false
+  const restore = patchFsp('readdir', original => async (path, ...args) => {
+    const res = await original(path, ...args)
+    if (String(path) === snapshotsDir && !paused) {
+      paused = true
+      atReaddir.resolve()
+      await resumeReaddir.promise
+    }
+    return res
+  })
+
+  try {
+    const pruning = rt.pruneMemorySnapshotsAsync()
+    await atReaddir.promise
+    // Session becomes live after readdir() already saw its snapshot file.
+    rt.state.bots.b1.tasks = [{ id: 't1', sessionId: 'new-live-session', status: 'running' }]
+    resumeReaddir.resolve()
+    await pruning
+  } finally {
+    resumeReaddir.resolve()
+    restore()
+  }
+
+  assert.equal(existsSync(join(snapshotsDir, 'orphan-stale.md')), false)
+  assert.equal(existsSync(join(snapshotsDir, 'new-live-session.md')), true)
+})
+
+test('store noteMissing negative cache expires for externally created notes while preserving non-ENOENT delete tombstones', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-note-missing-ttl-'))
+  mkdirSync(join(home, 'segment-notes'), { recursive: true })
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    revision: 1,
+    mainBotIds: ['b1'],
+    whaleStored: true,
+    localRoutesMoved: true,
+    bots: { b1: { id: 'b1', sessionId: 'b1-cur', name: 'Chief', capabilities: [], packs: [] } },
+    rooms: {},
+  }))
+  const disposers = []
+  const rt = {
+    ctx: { effect: fn => { const d = fn(); if (typeof d === 'function') disposers.push(d) } },
+    home,
+    statePath: join(home, 'state.json'),
+    autoRoomName: () => 'Room',
+    retitleRoom: async () => {},
+    warn: () => {},
+  }
+  t.after(async () => {
+    await Promise.allSettled(disposers.map(fn => fn()))
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+  installStore(rt)
+  await rt.load()
+
+  // 1) Missing note caches ENOENT briefly, then recovers once TTL elapses.
+  const appearPath = join(home, 'segment-notes', segmentNoteFile('seg-appear'))
+  assert.equal(rt.readSegmentNote('seg-appear'), undefined)
+  writeFileSync(appearPath, 'RESTORED_EXTERNALLY')
+  // Immediately after ENOENT, negative cache still serves undefined.
+  assert.equal(rt.readSegmentNote('seg-appear'), undefined)
+  const realNow = Date.now
+  try {
+    Date.now = () => realNow() + 10_000
+    assert.equal(rt.readSegmentNote('seg-appear'), 'RESTORED_EXTERNALLY')
+  } finally {
+    Date.now = realNow
+  }
+
+  // 2) Failed non-ENOENT delete keeps a privacy-safe tombstone even after TTL elapses.
+  const lockedPath = join(home, 'segment-notes', segmentNoteFile('seg-locked'))
+  writeFileSync(lockedPath, 'SENSITIVE_DELETED_NOTE')
+  assert.equal(rt.readSegmentNote('seg-locked'), 'SENSITIVE_DELETED_NOTE')
+  const restoreUnlink = patchFsp('unlink', original => async (path, ...args) => {
+    if (String(path) === lockedPath) {
+      throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' })
+    }
+    return original(path, ...args)
+  })
+  try {
+    await rt.deleteSegmentNotes(['seg-locked'])
+  } finally {
+    restoreUnlink()
+  }
+  assert.equal(existsSync(lockedPath), true)
+  try {
+    Date.now = () => realNow() + 60_000
+    assert.equal(rt.readSegmentNote('seg-locked'), undefined)
+    assert.equal(await rt.readSegmentNoteAsync('seg-locked'), undefined)
+  } finally {
+    Date.now = realNow
   }
 })

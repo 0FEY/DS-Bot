@@ -27,6 +27,7 @@ export const own = (table, key) => (table != null && Object.hasOwn(table, key) ?
 const SAFE_SEGMENT_ID = /^[a-z0-9_-]{1,120}$/
 const WIN_RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
 const SEGMENT_NOTE_CONCURRENCY = 16
+const NOTE_MISSING_TTL_MS = 5_000
 export function segmentNoteFile(sessionId) {
   const raw = String(sessionId ?? '')
   if (SAFE_SEGMENT_ID.test(raw) && !WIN_RESERVED.test(raw)) return `${raw}.md`
@@ -65,8 +66,21 @@ export function install(rt) {
   const notesDir = join(home, 'segment-notes')
   /** @type {Map<string, string>} */
   const noteCache = new Map()
-  /** @type {Set<string>} */
-  const noteMissing = new Set()
+  // Negative cache mapping sessionId -> expiry timestamp (ms) so an externally restored
+  // file recovers after NOTE_MISSING_TTL_MS, or Infinity for a privacy-safe delete
+  // tombstone when unlink failed with a non-ENOENT error.
+  /** @type {Map<string, number>} */
+  const noteMissing = new Map()
+  const isNoteMissing = (sid) => {
+    const until = noteMissing.get(sid)
+    if (until === undefined) return false
+    if (until === Infinity || Date.now() < until) return true
+    noteMissing.delete(sid)
+    return false
+  }
+  const markNoteMissing = (sid, tombstone = false) => {
+    noteMissing.set(sid, tombstone ? Infinity : Date.now() + NOTE_MISSING_TTL_MS)
+  }
   /** @type {Map<string, Promise<string | undefined>>} */
   const noteReads = new Map()
   /** @type {Set<Promise<unknown>>} */
@@ -94,14 +108,14 @@ export function install(rt) {
     return next
   }
   const loadSegmentNoteFromDisk = (sid) => {
-    if (noteMissing.has(sid)) return undefined
+    if (isNoteMissing(sid)) return undefined
     try {
       const text = readFileSync(join(notesDir, segmentNoteFile(sid)), 'utf8')
       noteMissing.delete(sid)
       noteCache.set(sid, text)
       return text
     } catch (error) {
-      if (error?.code === 'ENOENT') noteMissing.add(sid)
+      if (error?.code === 'ENOENT') markNoteMissing(sid)
       else warn('ds-bot: segment note for %s could not be read: %s', sid, error)
       return undefined
     }
@@ -137,12 +151,12 @@ export function install(rt) {
       if (sid === undefined) return undefined
       if (noteCache.has(sid)) return noteCache.get(sid)
     }
-    if (noteMissing.has(sid)) return undefined
+    if (isNoteMissing(sid)) return undefined
     const pendingOp = noteOps.get(sid)
     if (pendingOp !== undefined) {
       await pendingOp
       if (noteCache.has(sid)) return noteCache.get(sid)
-      if (noteMissing.has(sid)) return undefined
+      if (isNoteMissing(sid)) return undefined
     }
     const existing = noteReads.get(sid)
     if (existing !== undefined) return existing
@@ -165,7 +179,7 @@ export function install(rt) {
       } catch (error) {
         if (error?.code === 'ENOENT') {
           if (!stopped && lockEpoch === epoch && (noteSeq.get(sid) ?? 0) === seq && !noteOps.has(sid)) {
-            noteMissing.add(sid)
+            markNoteMissing(sid)
           }
           return undefined
         }
@@ -197,7 +211,7 @@ export function install(rt) {
       } else {
         sid = sessionIdOf(item)
       }
-      if (sid === undefined || seenIds.has(sid) || noteCache.has(sid) || noteMissing.has(sid)) continue
+      if (sid === undefined || seenIds.has(sid) || noteCache.has(sid) || isNoteMissing(sid)) continue
       seenIds.add(sid)
       ids.push(sid)
     }
@@ -273,13 +287,19 @@ export function install(rt) {
       noteSeq.set(sid, seq)
       return queueNoteOp(sid, async () => {
         if (readOnly() !== undefined || lockEpoch !== epoch) return
+        let deleteFailed = false
         await unlink(join(notesDir, segmentNoteFile(sid))).catch((error) => {
-          if (error?.code !== 'ENOENT') warn('ds-bot: segment note for %s not deleted: %s', sid, error)
+          if (error?.code !== 'ENOENT') {
+            deleteFailed = true
+            warn('ds-bot: segment note for %s not deleted: %s', sid, error)
+          }
         })
         // Re-evict after any earlier in-flight write settled so deleted notes cannot stay cached.
+        // Preserve a privacy-safe indefinite tombstone when unlink fails with a non-ENOENT error
+        // so the leftover disk file cannot resurface on later reads.
         if (lockEpoch === epoch && noteSeq.get(sid) === seq) {
           noteCache.delete(sid)
-          noteMissing.add(sid)
+          markNoteMissing(sid, deleteFailed)
         }
       })
     })).then(() => {})
