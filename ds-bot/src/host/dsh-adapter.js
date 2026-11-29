@@ -766,6 +766,26 @@ export function install(rt) {
     return busy
   }
 
+  function settleAckedUserDelegations(coordDb, fgWork, outcome, explicitIds = []) {
+    const ids = new Set(Array.isArray(explicitIds) ? explicitIds : [])
+    if (fgWork?.workId) {
+      const unreadIds = new Set(
+        coordDb.listInbox(fgWork.workId, { unreadOnly: true })
+          .map(m => m.payload?.trackingWorkId)
+          .filter(id => typeof id === 'string' && id !== ''),
+      )
+      const waiting = coordDb.listWorks({ botId: fgWork.botId, kind: 'task', statuses: ['waiting'], limit: 200 })
+      for (const w of waiting) {
+        if (w.meta?.role === 'user_delegation' && w.meta?.fgWorkId === fgWork.workId && !unreadIds.has(w.workId)) {
+          ids.add(w.workId)
+        }
+      }
+    }
+    for (const tid of ids) {
+      try { coordDb.settleWork({ workId: tid, outcome, force: true }) } catch {}
+    }
+  }
+
   async function dispatchClaimedWork(claim, { onError } = {}) {
     const coordDb = rt.coordDb
     if (isStopped(coordDb)) return 'stopped'
@@ -782,22 +802,32 @@ export function install(rt) {
       })
       return 'deferred'
     }
+    const activeUnreadMessages = work.kind === 'foreground'
+      ? unreadMessages.filter(m => {
+          const tid = m.payload?.trackingWorkId
+          if (typeof tid !== 'string' || tid === '') return true
+          const tw = coordDb.getWork(tid)
+          return tw !== undefined && !['done', 'failed', 'stopped'].includes(tw.status)
+        })
+      : unreadMessages
     // Never emit a ghost `(continue work)` turn into a user's foreground chat when no waking inbox message exists.
-    if (work.kind === 'foreground' && unreadMessages.length === 0) {
+    if (work.kind === 'foreground' && activeUnreadMessages.length === 0) {
+      const ackThroughSeq = unreadMessages.length > 0 ? claimedInboxSeq : undefined
       coordDb.yieldWork({
         workId: work.workId,
         claimToken,
         nextStatus: 'idle',
         expectedRevision: claimedRevision,
         expectedInboxSeq: claimedInboxSeq,
+        ...(ackThroughSeq !== undefined ? { ackThroughSeq } : {}),
       })
       return 'yielded'
     }
     const explicitSessionId = work.kind === 'foreground'
-      ? unreadMessages.find(m => typeof m.payload?.sessionId === 'string' && m.payload.sessionId !== '')?.payload?.sessionId
+      ? activeUnreadMessages.find(m => typeof m.payload?.sessionId === 'string' && m.payload.sessionId !== '')?.payload?.sessionId
       : undefined
     const trackingWorkIds = work.kind === 'foreground'
-      ? unreadMessages.map(m => m.payload?.trackingWorkId).filter(id => typeof id === 'string' && id !== '')
+      ? activeUnreadMessages.map(m => m.payload?.trackingWorkId).filter(id => typeof id === 'string' && id !== '')
       : []
     const sessionId = explicitSessionId ?? rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
     if (!sessionId) {
@@ -896,12 +926,12 @@ export function install(rt) {
         }
       }
 
-      const body = formatInboxBatch(work, unreadMessages)
-      const lastMsg = unreadMessages.at(-1)
+      const body = formatInboxBatch(work, activeUnreadMessages)
+      const lastMsg = activeUnreadMessages.at(-1)
       const msgPayload = lastMsg?.payload ?? {}
       const extraSource = msgPayload.source && typeof msgPayload.source === 'object' ? msgPayload.source : {}
-      const images = unreadMessages.flatMap(m => (Array.isArray(m.payload?.images) ? m.payload.images : []))
-      const files = unreadMessages.flatMap(m => [
+      const images = activeUnreadMessages.flatMap(m => (Array.isArray(m.payload?.images) ? m.payload.images : []))
+      const files = activeUnreadMessages.flatMap(m => [
         ...(Array.isArray(m.payload?.files) ? m.payload.files : []),
         ...(Array.isArray(m.payload?.workMeta?.files) && !Array.isArray(m.payload?.files) ? m.payload.workMeta.files : []),
       ])
@@ -1011,9 +1041,9 @@ export function install(rt) {
         activeClaims.set(sessionId, claimRecord)
         activeWorkClaims.set(work.workId, sessionId)
       } else {
-        coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: status })
-        if (trackingWorkIds.length > 0) {
-          const trackOutcome = status.status === 'failed' ? 'failed' : status.status === 'completed' ? 'done' : 'stopped'
+        const reconciled = coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: status })
+        if (trackingWorkIds.length > 0 && reconciled?.action !== 'requeue' && (status.status === 'failed' || status.status === 'completed')) {
+          const trackOutcome = status.status === 'failed' ? 'failed' : 'done'
           for (const tid of trackingWorkIds) {
             try { coordDb.settleWork({ workId: tid, outcome: trackOutcome, force: true }) } catch {}
           }
@@ -1206,6 +1236,16 @@ export function install(rt) {
         }
       }
       if (!active) {
+        if (event.type !== 'turn/yielded' && !rt.waitsForApproval?.(sessionId)) {
+          const owner = rt.ownerOf?.(sessionId)
+          if (owner !== undefined && rt.chatOf?.(owner.id) === sessionId) {
+            const fgWork = coordDb.getWorkByAddress(`foreground:${owner.id}`)
+            if (fgWork) {
+              const trackOutcome = event.type === 'turn/failed' ? 'failed' : event.type === 'turn/aborted' ? 'stopped' : 'done'
+              settleAckedUserDelegations(coordDb, fgWork, trackOutcome)
+            }
+          }
+        }
         // Late reply for an abandoned coordDb work whose active claim was already cleared:
         // deliver `[Late answer: ...]` back to the caller via `answerSender` if it finished cleanly.
         const infoWorkId = event.type === 'turn/ended' && event.info?.coordWorkId !== undefined
@@ -1290,11 +1330,9 @@ export function install(rt) {
           expectedInboxSeq: active.claimedInboxSeq,
           ackThroughSeq: active.throughSeq,
         })
-        if (!isYielded && Array.isArray(active.trackingWorkIds) && active.trackingWorkIds.length > 0) {
+        if (!isYielded && work.kind === 'foreground') {
           const trackOutcome = event.type === 'turn/failed' ? 'failed' : event.type === 'turn/aborted' ? 'stopped' : 'done'
-          for (const tid of active.trackingWorkIds) {
-            try { coordDb.settleWork({ workId: tid, outcome: trackOutcome, force: true }) } catch {}
-          }
+          settleAckedUserDelegations(coordDb, work, trackOutcome, active.trackingWorkIds)
         }
       } else if (event.type === 'turn/failed') {
         const failure = event.failure ?? { code: 'turn/failed', message: 'Turn failed' }
