@@ -501,7 +501,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           return
         }
         if (live.state === 'running' && quietMs < activeToolCloseMs && live.engine.toolRunning?.(live.engineSession) === true) {
-          arm(activeToolCloseMs - quietMs)
+          arm(Math.min(idleCloseMs, activeToolCloseMs - quietMs))
           return
         }
         const error = live.state === 'running'
