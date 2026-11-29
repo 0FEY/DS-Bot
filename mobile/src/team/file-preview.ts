@@ -12,6 +12,15 @@ const MAX_DOCX = 4 * 1024 * 1024
 const TOO_LARGE = 'This file is too large to preview'
 const UNREADABLE = 'This file cannot be read here'
 
+export class PreviewError extends Error {
+  readonly kind: 'too-large' | 'unreadable'
+  constructor(kind: 'too-large' | 'unreadable') {
+    super(kind === 'too-large' ? TOO_LARGE : UNREADABLE)
+    this.name = 'PreviewError'
+    this.kind = kind
+  }
+}
+
 export function fileTarget(file: FileRef, sessionId?: string) {
   const targetSession = file.sessionId ?? sessionId
   return file.attachmentId !== undefined
@@ -41,15 +50,28 @@ function decodeText(bytes: Uint8Array, html: boolean) {
   const littleEndian = bytes[0] === 0xff && bytes[1] === 0xfe
   if (littleEndian || (bytes[0] === 0xfe && bytes[1] === 0xff)) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    let text = ''
-    for (let i = 2; i + 1 < bytes.length; i += 2) text += String.fromCharCode(view.getUint16(i, littleEndian))
+    const parts: string[] = []
+    const codes: number[] = []
+    for (let i = 2; i + 1 < bytes.length; i += 2) {
+      codes.push(view.getUint16(i, littleEndian))
+      if (codes.length === 4096) { parts.push(String.fromCharCode(...codes)); codes.length = 0 }
+    }
+    if (codes.length > 0) parts.push(String.fromCharCode(...codes))
+    const text = parts.join('')
     return bytes.length % 2 === 0 ? text : text + '\uFFFD'
   }
   if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return strFromU8(bytes.subarray(3))
   if (html) {
     const prefix = strFromU8(bytes.subarray(0, 1024), true)
-    const meta = DomUtils.findOne(tag => tag.name === 'meta' && 'charset' in tag.attribs, parseDocument(prefix).children)
-    const charset = meta?.attribs.charset.trim().toLowerCase()
+    const metas = DomUtils.findAll(tag => tag.name === 'meta', parseDocument(prefix).children)
+    let charset: string | undefined
+    for (const meta of metas) {
+      if ('charset' in meta.attribs) { charset = meta.attribs.charset.trim().toLowerCase(); break }
+      if (meta.attribs['http-equiv']?.trim().toLowerCase() === 'content-type' && meta.attribs.content) {
+        const match = /charset\s*=\s*["']?([^"';\s]+)/i.exec(meta.attribs.content)
+        if (match) { charset = match[1].trim().toLowerCase(); break }
+      }
+    }
     if (charset && /^(?:windows-1252|cp1252|iso-8859-1|latin-?1)$/.test(charset)) {
       return strFromU8(bytes, true).replace(/[\u0080-\u009f]/g, char => WINDOWS_1252[char.charCodeAt(0) - 0x80])
     }
@@ -64,7 +86,7 @@ function staticHtml(source: string) {
   }
 
   function render(node: Node, depth: number): string {
-    if (depth > 100) throw new Error(UNREADABLE)
+    if (depth > 100) throw new PreviewError('unreadable')
     if (node.type === 'text') return escapeText(node.data)
     if (!DomUtils.isTag(node) || SKIP.has(node.name)) return ''
     if (node.name === 'img') return escapeText(node.attribs.alt ?? '')
@@ -97,15 +119,18 @@ function joinBytes(chunks: Uint8Array[], size: number) {
 
 function docxBody(archive: Uint8Array) {
   let xml: string | undefined
+  let seen = false
   const unzip = new Unzip(file => {
     if (file.name !== 'word/document.xml') return
-    if (file.originalSize !== undefined && file.originalSize > MAX_TEXT) throw new Error(TOO_LARGE)
+    if (seen) throw new PreviewError('unreadable')
+    seen = true
+    if (file.originalSize !== undefined && file.originalSize > MAX_TEXT) throw new PreviewError('too-large')
     const chunks: Uint8Array[] = []
     let size = 0
     file.ondata = (error, data, final) => {
-      if (error) throw new Error(UNREADABLE)
+      if (error) throw new PreviewError('unreadable')
       size += data.length
-      if (size > MAX_TEXT) throw new Error(TOO_LARGE)
+      if (size > MAX_TEXT) throw new PreviewError('too-large')
       chunks.push(data)
       if (final) xml = decodeText(joinBytes(chunks, size), false)
     }
@@ -114,25 +139,26 @@ function docxBody(archive: Uint8Array) {
   unzip.register(UnzipInflate)
   for (let i = 0; i < archive.length; i += 8192) {
     unzip.push(archive.subarray(i, i + 8192), i + 8192 >= archive.length)
+    if (xml !== undefined) break
   }
-  if (xml === undefined) throw new Error(UNREADABLE)
+  if (xml === undefined) throw new PreviewError('unreadable')
 
   const root = parseDocument(xml, { xmlMode: true }).children.find(DomUtils.isTag)
-  if (root === undefined || root.name.split(':').pop() !== 'document') throw new Error(UNREADABLE)
+  if (root === undefined || root.name.split(':').pop() !== 'document') throw new PreviewError('unreadable')
   const colon = root.name.indexOf(':')
   const prefix = colon < 0 ? '' : root.name.slice(0, colon + 1)
   const namespace = root.attribs[colon < 0 ? 'xmlns' : `xmlns:${prefix.slice(0, -1)}`]
   if (namespace !== 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
-    && namespace !== 'http://purl.oclc.org/ooxml/wordprocessingml/main') throw new Error(UNREADABLE)
+    && namespace !== 'http://purl.oclc.org/ooxml/wordprocessingml/main') throw new PreviewError('unreadable')
   const body = root.children.find(node => DomUtils.isTag(node) && node.name === `${prefix}body`)
-  if (body === undefined) throw new Error(UNREADABLE)
+  if (body === undefined) throw new PreviewError('unreadable')
 
   function render(node: Node, depth: number): string {
-    if (depth > 100) throw new Error(UNREADABLE)
+    if (depth > 100) throw new PreviewError('unreadable')
     if (!DomUtils.isTag(node) || !node.name.startsWith(prefix)) return ''
     const renderChildren = () => node.children.map(child => render(child, depth + 1)).join('')
     switch (node.name.slice(prefix.length)) {
-      case 't': return node.children.map(child => child.type === 'text' ? escapeText(child.data) : '').join('')
+      case 't': return escapeText(DomUtils.getText(node))
       case 'br': case 'cr': return '<br>'
       case 'tab': return ' '
       case 'body': case 'r': case 'hyperlink': case 'ins': case 'moveTo': case 'sdt': case 'sdtContent': return renderChildren()
@@ -154,17 +180,17 @@ function docxBody(archive: Uint8Array) {
 
 export async function readFilePreview(call: (endpoint: string, payload: object) => Promise<unknown>, file: FileRef, sessionId: string | undefined, signal: AbortSignal): Promise<FilePreview> {
   const format = previewFormat(file.name)
-  if (format === undefined) throw new Error(UNREADABLE)
+  if (format === undefined) throw new PreviewError('unreadable')
   const limit = format === 'docx' ? MAX_DOCX : MAX_TEXT
-  if (file.bytes !== undefined && file.bytes > limit) throw new Error(TOO_LARGE)
+  if (file.bytes !== undefined && file.bytes > limit) throw new PreviewError('too-large')
   const chunks: Uint8Array[] = []
   let size = 0
   const releaseHold = acquireTransferHold()
   try {
     for await (const part of fileChunks(call, fileTarget(file, sessionId))) {
-      if (signal.aborted) throw new Error(UNREADABLE)
+      if (signal.aborted) throw new PreviewError('unreadable')
       size += part.data.length
-      if (part.size > limit || size > limit) throw new Error(TOO_LARGE)
+      if (part.size > limit || size > limit) throw new PreviewError('too-large')
       chunks.push(part.data)
     }
   } finally {

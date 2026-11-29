@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { strToU8, zipSync } from 'fflate'
-import { previewFormat, readFilePreview, type FileRef } from './file-preview.ts'
+import { PreviewError, previewFormat, readFilePreview, type FileRef } from './file-preview.ts'
 
 function preview(file: FileRef, data: string | Uint8Array, requests: object[] = []) {
   const bytes = typeof data === 'string' ? strToU8(data) : data
@@ -113,4 +113,51 @@ test('previews refuse invalid and oversized documents', async () => {
   const requests: object[] = []
   await assert.rejects(preview({ name: 'large.html' }, new Uint8Array(2 * 1024 * 1024 + 1), requests), /too large/)
   assert.equal(requests.length, 1)
+})
+
+test('DOCX rejects duplicate word/document.xml entries and stops once body is read', async () => {
+  const doc = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t><![CDATA[Hello <CDATA>]]></w:t></w:r></w:p></w:body></w:document>'
+  const single = zipSync({ 'word/document.xml': strToU8(doc) })
+  assert.deepEqual(await preview({ name: 'cdata.docx', seq: 1 }, single), { kind: 'html', content: '<p>Hello &lt;CDATA&gt;</p>' })
+
+  // Craft a ZIP with two local file entries named word/document.xml by concatenating two small entries
+  // where the first is valid but followed by a duplicate before the central directory, or two entries within one chunk.
+  const firstEntry = zipSync({ 'word/document.xml': strToU8('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>One</w:t></w:r></w:p></w:body></w:document>') })
+  // Extract just the local file header + data (before central directory signature PK\x01\x02)
+  let cdOffset = -1
+  for (let i = 0; i + 3 < firstEntry.length; i += 1) {
+    if (firstEntry[i] === 0x50 && firstEntry[i + 1] === 0x4b && firstEntry[i + 2] === 0x01 && firstEntry[i + 3] === 0x02) {
+      cdOffset = i
+      break
+    }
+  }
+  assert.ok(cdOffset > 0)
+  const local = firstEntry.subarray(0, cdOffset)
+  const dup = new Uint8Array(local.length * 2 + (firstEntry.length - cdOffset))
+  dup.set(local, 0)
+  dup.set(local, local.length)
+  dup.set(firstEntry.subarray(cdOffset), local.length * 2)
+  await assert.rejects(preview({ name: 'dup.docx', seq: 1 }, dup), (err: unknown) => err instanceof PreviewError && err.kind === 'unreadable')
+})
+
+test('HTML previews reject deeply nested trees, honor legacy Content-Type charset, and surface host errors', async () => {
+  const deep = '<div>'.repeat(105) + 'x' + '</div>'.repeat(105)
+  await assert.rejects(preview({ name: 'deep.html', seq: 1 }, deep), (err: unknown) => err instanceof PreviewError && err.kind === 'unreadable')
+
+  const legacy = '<meta http-equiv="Content-Type" content="text/html; charset=windows-1252"><p>\x93Hi\x94</p>'
+  assert.deepEqual(await preview({ name: 'legacy.html', seq: 1 }, Uint8Array.from(legacy, ch => ch.charCodeAt(0))), { kind: 'html', content: '<p>“Hi”</p>' })
+
+  // Host/network error must not be wrapped as PreviewError so Chat can display the actual reason.
+  await assert.rejects(readFilePreview(async () => { throw new Error('Not connected to the computer') }, { name: 'a.md', seq: 1 }, 's1', new AbortController().signal),
+    (err: unknown) => !(err instanceof PreviewError) && (err as Error).message === 'Not connected to the computer')
+
+  // Mid-transfer abort stops fetching subsequent chunks.
+  const controller = new AbortController()
+  let calls = 0
+  await assert.rejects(readFilePreview(async () => {
+    calls += 1
+    controller.abort()
+    return { bytes: Buffer.from('abcd').toString('base64'), nextOffset: 4, size: 100, version: 'v1', done: false }
+  }, { name: 'abort.txt', seq: 1 }, 's1', controller.signal), (err: unknown) => err instanceof PreviewError && err.kind === 'unreadable')
+  assert.equal(calls, 1)
 })

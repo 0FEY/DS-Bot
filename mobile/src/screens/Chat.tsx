@@ -4,7 +4,7 @@ import { useIsFocused, useNavigation } from '@react-navigation/native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import { downloadFile } from '../team/file-download'
-import { fileTarget, previewFormat, readFilePreview, type FilePreview, type FileRef } from '../team/file-preview.ts'
+import { PreviewError, fileTarget, previewFormat, readFilePreview, type FilePreview, type FileRef } from '../team/file-preview.ts'
 import { shareFile } from '../team/share-file'
 import type { Agent, Approval, Bot, Question, Room } from '../connection.ts'
 import { createChatCache, createChatHistory, refreshChatHistory, roomHeadPart } from '../team/chat-cache.ts'
@@ -392,7 +392,11 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     void readFilePreview(call, file, sessionId, request.signal).then(body => {
       if (!request.signal.aborted) setPreview({ name: file.name, body })
     }, failure => {
-      if (!request.signal.aborted) setPreview({ name: file.name, error: failure?.message === 'This file is too large to preview' ? t('This file is too large to preview') : t('This file cannot be read here') })
+      if (request.signal.aborted) return
+      const msg = failure instanceof PreviewError
+        ? t(failure.kind === 'too-large' ? 'This file is too large to preview' : 'This file cannot be read here')
+        : ((failure as { message?: string })?.message || t('This file cannot be read here'))
+      setPreview({ name: file.name, error: msg })
     })
   }, [call, readLongMessage, saveFile, sessionId])
   // One stable toggle per steps row, so a memoized row is not redrawn for a new closure.
