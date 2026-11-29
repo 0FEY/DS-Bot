@@ -9,6 +9,10 @@ function noopErrorListener() {}
 const BOT_PREFIX = 'dsbot/bot/'
 const GROUP_PREFIX = 'dsbot/group/'
 const DEFAULT_SYNC_WAIT_SEC = 180
+// Same guards as the /v1 SSE streams: a stalled slow consumer must not grow
+// buffered bytes without bound, and a torn-down end() must actually disconnect.
+const SSE_BACKPRESSURE_LIMIT = 2 * 1024 * 1024
+const SSE_DESTROY_GRACE_MS = 1_500
 
 function extractLastUserText(messages) {
   if (!Array.isArray(messages)) return ''
@@ -116,11 +120,18 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
           if (dead()) { cleanup(); return false }
           try {
             res.write(chunk)
-            return true
           } catch {
             cleanup()
             return false
           }
+          // Backpressure guard: a stalled slow socket would otherwise accumulate
+          // unbounded buffered bytes in memory. Tear the stream down cleanly.
+          if ((res.writableLength ?? 0) > SSE_BACKPRESSURE_LIMIT) {
+            cleanup()
+            try { res.destroy?.() } catch { /* already gone */ }
+            return false
+          }
+          return true
         }
         const sendDoneAndEnd = () => {
           if (!res.writableEnded) {
@@ -150,7 +161,19 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
         const client = {
           res,
           close: () => {
+            const hadEnded = res.writableEnded
             sendDoneAndEnd()
+            if (!hadEnded) {
+              // A slow or stalled socket can swallow end() without ever flushing
+              // or closing; guarantee a revoked/expired stream actually disconnects.
+              const fallback = setTimeout(() => {
+                try { res.destroy?.() } catch { /* already gone */ }
+              }, SSE_DESTROY_GRACE_MS)
+              fallback.unref?.()
+              const cancel = () => clearTimeout(fallback)
+              res.once?.('finish', cancel)
+              res.once?.('close', cancel)
+            }
             cleanup()
           },
         }

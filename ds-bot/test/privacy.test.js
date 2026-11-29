@@ -974,6 +974,51 @@ test('telemetry consent file stays protected from Bots even when no Bot is priva
   assert.equal((await run('bash', { command: `cat "${telFile}"` }, 'b', agent)).ran, false)
 })
 
+test('api token usage sidecar and its atomic temp files stay protected exactly like api-tokens.json', async (t) => {
+  const { run, home, project, agentOf, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const usageFile = join(home, 'api-token-usage.json')
+  writeFileSync(usageFile, JSON.stringify({ deadbeef: Date.now() }))
+  // The sidecar carries token IDs plus usage timestamps: file tools, searches,
+  // shells, and patches must treat it (and its atomic-write *.tmp variants, and
+  // the api-tokens.json temp files) exactly like api-tokens.json itself.
+  for (const [toolName, args] of [
+    ['read', { file_path: usageFile }],
+    ['write', { file_path: usageFile, content: '{}' }],
+    ['write', { file_path: `${usageFile}.12345.abcdef.tmp`, content: '{}' }],
+    ['write', { file_path: `${join(home, 'api-tokens.json')}.12345.abcdef.tmp`, content: '{}' }],
+    ['edit', { file_path: usageFile, old_string: 'deadbeef', new_string: 'beefdead' }],
+    ['read', { file_path: `${usageFile}.99999.123abc.tmp` }],
+    ['grep', { pattern: 'deadbeef', path: home }],
+    ['glob', { pattern: 'api-token-usage*', path: home }],
+    ['bash', { command: `cat "${usageFile}"` }],
+    ['bash', { command: `cat "${usageFile}.12345.abcdef.tmp"` }],
+    ['bash', { command: 'cat ../api-token-usage.json' }],
+    ['bash', { command: 'cat ../api-token-usa*.tmp' }],
+    ['bash', { command: 'ls ../api-token-usage.json*' }],
+  ]) {
+    const res = await run(toolName, args, 'b')
+    assert.equal(res.ran, false, `${toolName} must not access api-token-usage.json: ${JSON.stringify(args)}`)
+    assert.match(res.error, /API token/)
+  }
+  // Textual mentions of the exact sidecar name (or its prefixes) are blocked in
+  // shell text everywhere — the same rule api-tokens.json has always had — while
+  // genuinely unrelated lookalike text stays allowed.
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+  for (const command of [
+    'echo api-token-usage.json',
+    'echo api-token-usage',
+    `cat "${usageFile}"`,
+  ]) {
+    const res = await run('bash', { command }, 'b', agent)
+    assert.equal(res.ran, false, command)
+    assert.match(res.error, /API token/)
+  }
+  assert.deepEqual(await run('bash', { command: 'rg token-usage src/' }, 'b', agent), { ran: true })
+  assert.deepEqual(await run('bash', { command: 'git switch -c feat/api-usage' }, 'b', agent), { ran: true })
+})
+
 test('apply_patch enforces private Bot, shared-state, API, secret fences and private outbound approval', async (t) => {
   const approval = fakeApproval('allowed-once')
   const { rt, run, home, diary, team, project, agentOf, stop } = await start({ services: { approval } })
@@ -1147,14 +1192,14 @@ test('run_code enforces private Bot, shared-state, API, secret fences and privat
   }
   // Relative traversal from team workspace (<home>/workspace) up to rt.home API/MCP/telemetry files stays blocked.
   writerAgent.session.header.cwd = team
-  for (const rel of ['../api-tokens.json', '../mcp.json', '../telemetry.json']) {
+  for (const rel of ['../api-tokens.json', '../api-token-usage.json', '../mcp.json', '../telemetry.json']) {
     const res = await run('run_code', { code: `return await tools.read({ file_path: '${rel}' })`, description: 'Traverse to host api file' }, 'b', writerAgent)
     assert.equal(res.ran, false, `expected block for ${rel}`)
     assert.match(res.error, /API token|telemetry|private Bot/)
   }
   // Bare API/MCP filenames when cwd is rt.home itself stay blocked.
   writerAgent.session.header.cwd = home
-  for (const bare of ['api-tokens.json', 'mcp.json', 'telemetry.json']) {
+  for (const bare of ['api-tokens.json', 'api-token-usage.json', 'mcp.json', 'telemetry.json']) {
     const res = await run('run_code', { code: `return await tools.read({ file_path: '${bare}' })`, description: 'Bare host api file' }, 'b', writerAgent)
     assert.equal(res.ran, false, `expected block for bare ${bare} in home`)
     assert.match(res.error, /API token|telemetry|private Bot/)
@@ -1217,6 +1262,9 @@ test('shell still blocks host API file references', async (t) => {
     'cat ../api-runs.json',
     'cat ../api-audit.jsonl',
     'cat ../api-tokens.json.bak',
+    'cat ../api-token-usage.json',
+    'cat ../api-token-usage.json.12345.abcdef.tmp',
+    'cat ../api-token-u*',
     'cat ../api-*',
     'cat ../api-t*.json',
     'ls ../api-uploads',
@@ -1294,6 +1342,8 @@ test('run_code allows workspace api-*/mcp.json files while guardApiFiles still b
   agent.session.header.cwd = project
   for (const code of [
     `return await tools.read({ file_path: ${JSON.stringify(join(home, 'api-tokens.json'))} })`,
+    `return await tools.read({ file_path: ${JSON.stringify(join(home, 'api-token-usage.json'))} })`,
+    `return '${join(home, 'api-token-usage.json').replace(/[\\/]/g, '\\\\')}'`,
     `return '${join(home, 'api-tokens.json').replace(/[\\/]/g, '\\\\')}'`,
     `return await tools.read({ file_path: ${JSON.stringify(join(home, 'mcp.json'))} })`,
     `return await tools.read({ file_path: ${JSON.stringify(join(home, 'telemetry.json'))} })`,
@@ -1303,13 +1353,13 @@ test('run_code allows workspace api-*/mcp.json files while guardApiFiles still b
     assert.match(res.error, /API token|telemetry/)
   }
   agent.session.header.cwd = team
-  for (const rel of ['../api-tokens.json', '../mcp.json', '../telemetry.json']) {
+  for (const rel of ['../api-tokens.json', '../api-token-usage.json', '../mcp.json', '../telemetry.json']) {
     const res = await run('run_code', { code: `return await tools.read({ file_path: '${rel}' })`, description: 'Traverse to host api file' }, 'b', agent)
     assert.equal(res.ran, false, `expected guardApiFiles block for: ${rel}`)
     assert.match(res.error, /API token|telemetry/)
   }
   agent.session.header.cwd = home
-  for (const bare of ['api-tokens.json', 'mcp.json', 'telemetry.json']) {
+  for (const bare of ['api-tokens.json', 'api-token-usage.json', 'mcp.json', 'telemetry.json']) {
     const res = await run('run_code', { code: `return await tools.read({ file_path: '${bare}' })`, description: 'Bare host api file' }, 'b', agent)
     assert.equal(res.ran, false, `expected guardApiFiles block for bare ${bare}`)
     assert.match(res.error, /API token|telemetry/)

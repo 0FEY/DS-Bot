@@ -40,7 +40,7 @@ function activeFiresAndIntervals() {
   }
 }
 
-async function openStream(t, transport, { rt, auth, runs, clients, principal }) {
+async function openStream(t, transport, { rt, auth, runs, clients, principal, stallEnd = false }) {
   const routes = createApiRoutes(rt, { auth, runs, sseClients: clients })
   const req = transport === 'openai'
     ? new Readable({ autoDestroy: false, read() { this.push(JSON.stringify({ model: 'dsbot/bot/b1', stream: true, messages: [{ role: 'user', content: 'Go' }] })); this.push(null) } })
@@ -49,12 +49,25 @@ async function openStream(t, transport, { rt, auth, runs, clients, principal }) 
   req.headers = {}
   let output = ''
   // Real http responses are EventEmitters: modeling that here lets tests prove
-  // late socket 'error' events never surface as unhandled crashes.
+  // late socket 'error' events never surface as unhandled crashes. end() flushes
+  // and emits 'finish' asynchronously like a healthy socket, so teardown grace
+  // timers are cancelled the way production sockets cancel them; tests that need
+  // a stalled socket pass { stallEnd: true } to suppress the 'finish'/'close'.
   const res = Object.assign(new EventEmitter(), {
     writableEnded: false,
+    writableLength: 0,
+    destroyed: false,
     writeHead() {},
     write(value) { output += value },
-    end() { this.writableEnded = true },
+    end() {
+      this.writableEnded = true
+      if (stallEnd) return
+      queueMicrotask(() => {
+        this.emit('finish')
+        this.emit('close')
+      })
+    },
+    destroy() { this.destroyed = true },
   })
   t.after(() => { req.emit('close'); routes.dispose() })
   if (transport === 'openai') {
@@ -236,4 +249,99 @@ test('a late error event on the response after stream close never crashes', asyn
   stream.res.emit('error', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))
   assert.equal(counter.live(), 0)
   assert.equal(clients.size, 0)
+})
+
+test('SSE backpressure beyond the 2 MiB high-water mark tears the stream down', async t => {
+  const { rt, auth, counter, runs, clients } = streamHarness(t)
+  const created = auth.createToken({ name: 'SlowSocket', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const checked = await auth.authenticate({
+    headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
+    socket: { remoteAddress: 'local' },
+  })
+  assert.equal(checked.ok, true)
+  const stream = await openStream(t, 'events', { rt, auth, runs, clients, principal: checked.token })
+  assert.equal(clients.size, 1)
+  // A stalled consumer leaves megabytes of unsent bytes buffered: the next write
+  // must close the stream and destroy the socket instead of growing memory.
+  stream.res.writableLength = 2 * 1024 * 1024 + 1
+  rt.apiEmitGlobal('notice.info', { botId: 'b1', text: 'backpressure probe' })
+  assert.equal(stream.res.destroyed, true, 'socket is destroyed once buffered bytes exceed the cap')
+  assert.equal(clients.size, 0, 'stream is removed from the shared client set')
+  assert.equal(counter.live(), 0, 'token listener is unsubscribed')
+})
+
+test('a revoked stream whose stalled socket never closes is destroyed after the grace window', async t => {
+  const { rt, auth, counter, runs, clients } = streamHarness(t)
+  t.mock.timers.enable({ apis: ['setTimeout'], now: Date.now() })
+  const created = auth.createToken({ name: 'RevokedStall', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const checked = await auth.authenticate({
+    headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
+    socket: { remoteAddress: 'local' },
+  })
+  assert.equal(checked.ok, true)
+  // stallEnd: end() never flushes and the socket never emits 'finish'/'close',
+  // exactly what a frozen client connection looks like.
+  const stream = await openStream(t, 'events', { rt, auth, runs, clients, principal: checked.token, stallEnd: true })
+  assert.equal(clients.size, 1)
+  auth.revokeToken(created.meta.keyId)
+  assert.equal(stream.res.writableEnded, true, 'end() was attempted synchronously on revoke')
+  assert.equal(stream.res.destroyed, false, 'healthy sockets still get the grace window')
+  t.mock.timers.tick(1_499)
+  assert.equal(stream.res.destroyed, false)
+  t.mock.timers.tick(1)
+  assert.equal(stream.res.destroyed, true, 'fallback timer destroys the stalled socket')
+  assert.equal(clients.size, 0)
+  assert.equal(counter.live(), 0)
+})
+
+test('a revoked stream on a healthy socket never triggers the destroy fallback', async t => {
+  const { rt, auth, counter, runs, clients } = streamHarness(t)
+  t.mock.timers.enable({ apis: ['setTimeout'], now: Date.now() })
+  const created = auth.createToken({ name: 'RevokedHealthy', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const checked = await auth.authenticate({
+    headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
+    socket: { remoteAddress: 'local' },
+  })
+  assert.equal(checked.ok, true)
+  const stream = await openStream(t, 'events', { rt, auth, runs, clients, principal: checked.token })
+  auth.revokeToken(created.meta.keyId)
+  assert.equal(stream.res.writableEnded, true)
+  // The harness socket flushes end() and emits 'finish'/'close' on a microtask.
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(5_000)
+  assert.equal(stream.res.destroyed, false, 'no destroy once the socket closed inside the grace window')
+  assert.equal(clients.size, 0)
+  assert.equal(counter.live(), 0)
+})
+
+test('openai streaming transport applies the same backpressure and destroy-grace guards', async t => {
+  const { rt, auth, counter, runs, clients, emitRun } = streamHarness(t)
+  t.mock.timers.enable({ apis: ['setTimeout'], now: Date.now() })
+  const created = auth.createToken({ name: 'OpenAiGuards', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const checked = await auth.authenticate({
+    headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
+    socket: { remoteAddress: 'local' },
+  })
+  assert.equal(checked.ok, true)
+
+  // Backpressure: a delta write into a backed-up socket destroys it.
+  const slow = await openStream(t, 'openai', { rt, auth, runs, clients, principal: checked.token })
+  assert.equal(clients.size, 1)
+  slow.res.writableLength = 2 * 1024 * 1024 + 1
+  emitRun({ event: 'delta', data: { text: 'backed up' } })
+  assert.equal(slow.res.destroyed, true, 'openai stream is destroyed once buffered bytes exceed the cap')
+  assert.equal(clients.size, 0)
+
+  // Revoke on a stalled socket: destroy fallback fires after the grace window.
+  const stalled = await openStream(t, 'openai', { rt, auth, runs, clients, principal: checked.token, stallEnd: true })
+  assert.equal(clients.size, 1)
+  auth.revokeToken(created.meta.keyId)
+  assert.equal(stalled.res.writableEnded, true)
+  assert.equal(stalled.res.destroyed, false)
+  t.mock.timers.tick(1_499)
+  assert.equal(stalled.res.destroyed, false)
+  t.mock.timers.tick(1)
+  assert.equal(stalled.res.destroyed, true, 'openai transport destroys the stalled socket after the grace window')
+  assert.equal(clients.size, 0)
+  assert.equal(counter.live(), 0)
 })

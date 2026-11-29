@@ -173,6 +173,12 @@ export function createApiAuth(rt) {
   // the clear MUST stop draining, so the clear's rm can never wipe post-clear entries.
   let auditEpoch = 0
   let auditWriteScheduled = false
+  // Epoch of the drain currently scheduled or in flight. Entries recorded after
+  // clearAudit() belong to a NEWER epoch, so a stale-epoch drain can never cover
+  // them: recordAudit must schedule a fresh-epoch drain right away (inside the
+  // serial queue, strictly behind clearAudit's rm) instead of trusting the stale
+  // drain's tail re-enqueue, which would land behind flushAudit/readAudit/dispose.
+  let auditScheduledEpoch = 0
   // High-frequency lastUsedAt timestamps live in their own async sidecar file
   // (api-token-usage.json), merged into reads on load. api-tokens.json keeps a
   // SINGLE synchronous writer (saveTokens) and can never be raced or clobbered
@@ -961,16 +967,12 @@ export function createApiAuth(rt) {
   // when it runs: a drain enqueued before clearAudit() must see the stale epoch
   // even though clearAudit already ran by the time the drain executes.
   async function writePendingAudits(epoch) {
-    let staleEpoch = false
     try {
       while (auditPending.length > 0) {
         // clearAudit() ran while this writer was queued or mid-flight: stop
         // immediately so the clear's rm executes BEFORE any post-clear entries
         // are drained, never deleting lines recorded after the clear.
-        if (auditEpoch !== epoch) {
-          staleEpoch = true
-          return
-        }
+        if (auditEpoch !== epoch) return
         const batch = auditPending.splice(0, auditPending.length)
         const payload = batch.join('')
         try {
@@ -991,14 +993,13 @@ export function createApiAuth(rt) {
         } catch { /* best-effort */ }
       }
     } finally {
-      auditWriteScheduled = false
-      if (staleEpoch && auditPending.length > 0 && writes()) {
-        // Entries recorded after the clear must still be written — but strictly
-        // AFTER the clear's rm. Re-enqueueing here lands the drain behind it.
-        auditWriteScheduled = true
-        const nextEpoch = auditEpoch
-        void enqueueAudit(() => writePendingAudits(nextEpoch))
-      }
+      // Only the drain that matches the scheduled epoch clears the flag: a stale
+      // pre-clear drain exiting must not clobber the newer drain's scheduled
+      // state. Post-clear entries never need a tail re-enqueue from here —
+      // recordAudit itself guarantees a fresh-epoch drain link in the queue, so
+      // flushAudit/readAudit/dispose enqueued after such a recordAudit ALWAYS
+      // wait for the post-clear entries to hit disk.
+      if (auditScheduledEpoch === epoch) auditWriteScheduled = false
     }
   }
 
@@ -1024,9 +1025,13 @@ export function createApiAuth(rt) {
     auditPending.push(`${JSON.stringify(record)}\n`)
     if (auditPending.length > AUDIT_MAX_ENTRIES) auditPending.shift()
     // Coalesce drain scheduling: at most one drain link per flush window
-    // instead of chaining one .then() per audit line.
-    if (!auditWriteScheduled) {
+    // instead of chaining one .then() per audit line. A drain scheduled for an
+    // OLDER epoch (a clear happened since) can never drain this entry — schedule
+    // a fresh-epoch drain synchronously now so it lands in the serial queue
+    // before any flushAudit/readAudit/dispose the caller chains next.
+    if (!auditWriteScheduled || auditScheduledEpoch !== auditEpoch) {
       auditWriteScheduled = true
+      auditScheduledEpoch = auditEpoch
       const epoch = auditEpoch
       return enqueueAudit(() => writePendingAudits(epoch))
     }

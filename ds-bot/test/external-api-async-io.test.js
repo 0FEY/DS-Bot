@@ -256,3 +256,67 @@ test('audit pending memory is bounded even when the disk write stalls', async t 
   assert.equal(lines.some(line => line.path === '/v1/flood/0'), false, 'oldest entries are dropped on overflow')
   await auth.dispose()
 })
+
+test('recordAudit after clearAudit is visible to the very first readAudit and survives dispose', async t => {
+  const { home, auth } = authHarness(t)
+  // Reproduces the post-clear ordering race in one synchronous tick: the stale
+  // pre-clear drain is still queued when recordAudit runs after clearAudit().
+  // The fresh-epoch drain must be chained into the serial queue right there, so
+  // any readAudit/flushAudit/dispose enqueued afterwards strictly waits for the
+  // post-clear entries to hit disk (not just for the stale drain's exit).
+  auth.recordAudit({ method: 'GET', path: '/v1/pre-clear', status: 200 })
+  const cleared = auth.clearAudit()
+  auth.recordAudit({ method: 'GET', path: '/v1/post-clear', status: 200 })
+  const view = await auth.readAudit()
+  assert.equal(await cleared, true)
+  assert.equal(view.total, 1, 'the first readAudit already sees the post-clear entry')
+  assert.equal(view.entries[0]?.path, '/v1/post-clear')
+  // dispose() must leave the post-clear entry written on disk, not pending.
+  await auth.dispose()
+  const lines = auditLines(home)
+  assert.deepEqual(lines.map(line => line.path), ['/v1/post-clear'],
+    'dispose leaves the post-clear audit entries written on disk')
+})
+
+test('flushAudit chained right after a post-clear recordAudit waits for the write', async t => {
+  const { home, auth } = authHarness(t)
+  auth.recordAudit({ method: 'GET', path: '/v1/pre', status: 200 })
+  auth.clearAudit()
+  auth.recordAudit({ method: 'GET', path: '/v1/post', status: 200 })
+  await auth.flushAudit()
+  assert.deepEqual(auditLines(home).map(line => line.path), ['/v1/post'])
+  await auth.dispose()
+})
+
+test('dispose awaits in-flight upload writes so no orphan temp file is left mid-write', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-api-async-dispose-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const routes = createApiRoutes({ home, ctx: {}, state: {} }, { auth: {}, runs: {}, sseClients: new Set() })
+  const chunk = Buffer.alloc(UPLOAD_BODY_LIMIT - 4096, 9)
+  const req = Readable.from([chunk])
+  req.method = 'POST'
+  req.headers = { 'content-type': 'application/octet-stream' }
+  let body = ''
+  const res = {
+    writeHead(status) { this.status = status },
+    write(value) { body += value },
+    end(value) { if (typeof value === 'string') body += value },
+  }
+  let uploadSettled = false
+  const uploadP = routes.handleV1(req, res, new URL('http://localhost/v1/uploads'), { keyId: 'k', hasScope: () => true }, {})
+    .then(() => { uploadSettled = true }, () => { uploadSettled = true })
+  // Wait until the staging write has actually started: the temp file appears on
+  // disk as soon as writeFile opens it, while 8 MiB of copy keeps the op busy.
+  const dir = join(home, 'api-uploads')
+  const staged = () => { try { return readdirSync(dir).length } catch { return 0 } }
+  for (let i = 0; i < 200 && staged() === 0; i += 1) {
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.ok(staged() > 0, 'the staging write actually started before dispose runs')
+  const disposeP = routes.dispose()
+  assert.equal(uploadSettled, false, 'upload write is still in flight when dispose starts')
+  await disposeP
+  assert.equal(uploadSettled, true, 'dispose only resolves after the in-flight upload op settled')
+  await uploadP
+  assert.deepEqual(readdirSync(dir), [], 'no orphan temp upload file remains on disk')
+})

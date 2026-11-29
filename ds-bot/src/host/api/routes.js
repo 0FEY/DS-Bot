@@ -17,6 +17,13 @@ const UPLOADS_PER_TOKEN = 20
 const UPLOAD_BYTES_PER_TOKEN = 128 * 1024 * 1024
 const GLOBAL_STREAM_BUFFER = 500
 const SSE_KEEPALIVE_MS = 20_000
+// A stalled slow consumer must never grow the kernel/app write buffer without
+// bound: past 2 MiB of unsent bytes the SSE stream is torn down instead.
+const SSE_BACKPRESSURE_LIMIT = 2 * 1024 * 1024
+// After a teardown end(), a stalled/half-open socket gets this long to flush and
+// close before the response is destroyed — guaranteeing revoked streams actually
+// disconnect instead of lingering half-open forever.
+const SSE_DESTROY_GRACE_MS = 1_500
 const BOT_FIELDS = new Set(['name', 'role', 'instructions', 'color', 'avatar', 'model', 'effort'])
 const GROUP_FIELDS = new Set(['name', 'notice', 'mode', 'members', 'add', 'remove', 'avatar'])
 
@@ -160,6 +167,10 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
   const uploadsDir = join(rt.home, 'api-uploads')
   const uploads = new Map() // uploadId -> { id, path, name, mime, size, tokenId, createdAt }
   const pendingUploads = new Map() // uploadId -> { tokenId, size }
+  // In-flight upload write + cleanup promises, so dispose() can wait for every
+  // staged temp file to be fully written (or fully removed on failure) before
+  // shutdown returns — never leaving orphan files mid-write on disk.
+  const activeUploadOps = new Set()
   let uploadsDirReady = null
   let disposed = false
   const dedupeEvents = new Map()
@@ -876,11 +887,18 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       if (dead()) { cleanup(); return false }
       try {
         res.write(chunk)
-        return true
       } catch {
         cleanup()
         return false
       }
+      // Backpressure guard: a stalled slow socket would otherwise accumulate
+      // unbounded buffered bytes in memory. Tear the stream down cleanly.
+      if ((res.writableLength ?? 0) > SSE_BACKPRESSURE_LIMIT) {
+        cleanup()
+        try { res.destroy?.() } catch { /* already gone */ }
+        return false
+      }
+      return true
     }
     const keepalive = setInterval(() => {
       safeWrite(': keepalive\n\n')
@@ -915,6 +933,15 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         if (!res.writableEnded) {
           safeWrite('event: shutdown\ndata: {"reason":"server_shutdown"}\n\n')
           try { res.end() } catch {}
+          // A slow or stalled socket can swallow end() without ever flushing
+          // or closing; guarantee a revoked/expired stream actually disconnects.
+          const fallback = setTimeout(() => {
+            try { res.destroy?.() } catch { /* already gone */ }
+          }, SSE_DESTROY_GRACE_MS)
+          fallback.unref?.()
+          const cancel = () => clearTimeout(fallback)
+          res.once?.('finish', cancel)
+          res.once?.('close', cancel)
         }
         cleanup()
       },
@@ -1020,27 +1047,37 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     const uploadId = `upl_${randomBytes(8).toString('hex')}`
     const filePath = join(uploadsDir, uploadId)
     pendingUploads.set(uploadId, { tokenId: principal.keyId, size: bytes.length })
-    try {
-      if (disposed) throw httpError(503, 'api/shutting-down', 'API server is shutting down')
-      await ensureUploadsDir()
+    // The write + any failure cleanup is one tracked op: dispose() awaits the
+    // whole set so shutdown never returns while a temp upload file is still
+    // being written or deleted.
+    const op = (async () => {
       try {
-        await writeFile(filePath, bytes, { mode: 0o600, flag: 'wx' })
-      } catch (error) {
-        if (error?.code !== 'ENOENT') throw error
-        uploadsDirReady = null
+        if (disposed) throw httpError(503, 'api/shutting-down', 'API server is shutting down')
         await ensureUploadsDir()
-        await writeFile(filePath, bytes, { mode: 0o600, flag: 'wx' })
+        try {
+          await writeFile(filePath, bytes, { mode: 0o600, flag: 'wx' })
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error
+          uploadsDirReady = null
+          await ensureUploadsDir()
+          await writeFile(filePath, bytes, { mode: 0o600, flag: 'wx' })
+        }
+        if (disposed) throw httpError(503, 'api/shutting-down', 'API server is shutting down')
+        uploads.set(uploadId, { id: uploadId, path: filePath, name, mime, size: bytes.length, tokenId: principal.keyId, createdAt: Date.now() })
+      } catch (error) {
+        // EEXIST means the file was never created by us (flag 'wx'): deleting
+        // someone else's file would be wrong, so only clean up our own writes.
+        // The removal is awaited inside the op so dispose() covers it too.
+        if (error?.code !== 'EEXIST') await rm(filePath, { force: true }).catch(() => {})
+        throw error
+      } finally {
+        pendingUploads.delete(uploadId)
       }
-      if (disposed) throw httpError(503, 'api/shutting-down', 'API server is shutting down')
-      uploads.set(uploadId, { id: uploadId, path: filePath, name, mime, size: bytes.length, tokenId: principal.keyId, createdAt: Date.now() })
-    } catch (error) {
-      // EEXIST means the file was never created by us (flag 'wx'): deleting
-      // someone else's file would be wrong, so only clean up our own writes.
-      if (error?.code !== 'EEXIST') void rm(filePath, { force: true }).catch(() => {})
-      throw error
-    } finally {
-      pendingUploads.delete(uploadId)
-    }
+    })()
+    activeUploadOps.add(op)
+    const untrack = () => { activeUploadOps.delete(op) }
+    op.then(untrack, untrack)
+    await op
     sendJson(res, 201, { uploadId, name, mime, size: bytes.length })
   }
 
@@ -1464,17 +1501,20 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     return false
   }
 
-  function dispose() {
+  async function dispose() {
     disposed = true
     clearInterval(uploadCleaner)
     offFeed?.()
     globalSubscribers.clear()
+    // Never return while an upload write (or its failure cleanup) is still in
+    // flight: that would leave orphan temp files mid-write on disk.
+    // Snapshot the set: ops can only shrink after `disposed = true`.
+    await Promise.allSettled(activeUploadOps)
     const paths = []
     for (const entry of uploads.values()) paths.push(entry.path)
     uploads.clear()
     pendingUploads.clear()
-    // Return the cleanup promise so host shutdown can drain temp-file removal.
-    return Promise.all(paths.map(path => rm(path, { force: true }).catch(() => {}))).then(() => {})
+    await Promise.all(paths.map(path => rm(path, { force: true }).catch(() => {})))
   }
 
   return { service, handleV1, dispose }
