@@ -6,6 +6,7 @@ import { ALWAYS_AUX_RETRY_MAX, ALWAYS_RETRY_MAX } from './constants.js'
 import { normalize, splitRef } from './text.js'
 import { serviceOf } from './services.js'
 import { isMissingSessionError, ownChatSessions } from './threads.js'
+import { isOverloadFailure } from './turns.js'
 
 const CATALOG_TTL_MS = 10_000
 const ROUTE_WAIT_MS = 30_000
@@ -20,9 +21,6 @@ const SCHEDULED_REQUEST_RETRIES = 2
 const GROUP_OVERLOAD_RETRIES = 3
 const GROUP_OVERLOAD_BACKOFF = { initialDelayMs: 10_000, maxDelayMs: 120_000, jitterRatio: 0.2 }
 const GROUP_OVERLOAD_CODES = new Set(['SERVER', 'RATE_LIMIT', 'TRANSPORT', 'TIMEOUT'])
-// pi-ai maps provider overload messages without an HTTP 5xx status to PI_AI_ERROR (#2555).
-// Match only the provider error message, never tool output or conversation transcript.
-const PI_AI_OVERLOADED = /\boverloaded\b|\bat capacity\b|service unavailable|temporarily unavailable|\b52[49]\b|\b503\b/i
 // Fatal or deterministic failures that must never spin under `retryPolicy.mode === 'always'`.
 const NON_RETRYABLE_ALWAYS_CODES = new Set([
   'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL',
@@ -50,39 +48,16 @@ const GEMINI_MALFORMED = new Set([
 function failureCode(failure) {
   const code = failure?.code
   if (code === 'PI_AI_ERROR' && GEMINI_MALFORMED.has(failure?.message)) return 'MALFORMED_RESPONSE'
-  if (code === 'PI_AI_ERROR' && typeof failure?.message === 'string' && PI_AI_OVERLOADED.test(failure.message)) return 'SERVER'
+  if (code === 'PI_AI_ERROR' && isOverloadFailure(failure)) return 'SERVER'
   return code
 }
 
-function streamHasOutput(stream) {
-  if (!Array.isArray(stream)) return false
-  for (const record of stream) {
-    if (record?.type === 'text-chunks' && Array.isArray(record.texts) && record.texts.some(text => text !== '')) return true
-    if (record?.type === 'tool-call-chunks') return true
-    if (record?.type === 'chunk') {
-      const chunk = record.chunk
-      if (chunk?.type === 'tool-call-delta') return true
-      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') return true
-      if (chunk?.type === 'block-start' && chunk.blockType === 'tool-call') return true
-      if (chunk?.type === 'block-end' && (chunk.block?.type === 'tool-call' || (chunk.block?.type === 'text' && typeof chunk.block.text === 'string' && chunk.block.text !== ''))) return true
-    }
-  }
-  return false
-}
-
-// DSH commits an `assistant/attempt` event immediately before dispatching
-// `agent/request-error`; inspect that failed attempt so overload retries never
-// duplicate partial assistant output or tool calls.
-function lastAttemptProducedOutput(agent, turn, step) {
-  if (typeof agent?.session?.snapshotEvents !== 'function') return false
-  const events = agent.session.snapshotEvents()
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const event = events[i]
-    if (event?.type === 'turn/start' || event?.type === 'step/start') break
-    if (event?.type === 'assistant/attempt' && event.data?.turn === turn && event.data?.step === step) {
-      return streamHasOutput(event.data.stream)
-    }
-  }
+function chunkHasOutput(chunk) {
+  if (chunk == null || typeof chunk !== 'object') return false
+  if (chunk.type === 'tool-call-delta') return true
+  if (chunk.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') return true
+  if (chunk.type === 'block-start' && chunk.blockType === 'tool-call') return true
+  if (chunk.type === 'block-end' && (chunk.block?.type === 'tool-call' || (chunk.block?.type === 'text' && typeof chunk.block.text === 'string' && chunk.block.text !== ''))) return true
   return false
 }
 
@@ -193,6 +168,13 @@ export function install(rt) {
   const groupRetries = new WeakMap()
   const singleToolRetries = new WeakMap()
   const scheduledTurns = new WeakMap()
+  // O(1) tracker of whether the latest streaming attempt per sessionId emitted any
+  // visible text or tool-call chunks, avoiding deprecated O(N) `snapshotEvents()` scans.
+  const attemptOutput = new Map()
+  const lastAttemptProducedOutput = (agent, turn, step) => {
+    const entry = agent?.id === undefined ? undefined : attemptOutput.get(agent.id)
+    return entry !== undefined && entry.turn === turn && entry.step === step && entry.hasOutput === true
+  }
   const stepBudget = (map, agent, turn, step) => {
     let retries = map.get(agent)
     if (retries?.turn !== turn || retries?.step !== step) {
@@ -202,6 +184,7 @@ export function install(rt) {
     return retries
   }
   ctx.on?.('agent/pre-step', async ({ agent, step, signal }, next) => {
+    if (agent?.id !== undefined) attemptOutput.delete(agent.id)
     const decision = await next()
     if (step === 1 && signal !== undefined && rt.chatOwners?.has(agent.id) && !rt.taskOwners?.has(agent.id)
       && decision?.kind === 'enter' && decision.messages.some(message => message.source.kind === 'schedule')) {
@@ -209,6 +192,27 @@ export function install(rt) {
     }
     return decision
   }, { prepend: true })
+  ctx.on?.('agent/assistant-stream', ({ agent, frame } = {}) => {
+    const id = agent?.id
+    if (id === undefined || frame === undefined) return
+    if (frame.type === 'start') {
+      attemptOutput.set(id, { turn: frame.turn, step: frame.step, attemptId: frame.attemptId, hasOutput: false })
+      return
+    }
+    if (frame.type === 'chunk') {
+      if (!chunkHasOutput(frame.chunk)) return
+      const current = attemptOutput.get(id)
+      if (current !== undefined && current.attemptId === frame.attemptId) current.hasOutput = true
+      else attemptOutput.set(id, { turn: current?.turn, step: current?.step, attemptId: frame.attemptId, hasOutput: true })
+      return
+    }
+    if (frame.type === 'end' && frame.outcome?.kind === 'committed' && frame.outcome.eventType === 'assistant/message') {
+      if (attemptOutput.get(id)?.attemptId === frame.attemptId) attemptOutput.delete(id)
+    }
+  })
+  ctx.on?.('session/event', (session, event) => {
+    if (event?.type === 'turn/end' && session?.id !== undefined) attemptOutput.delete(session.id)
+  })
   serviceOf(ctx, 'systemPrompt')?.context?.({
     name: 'ds-bot:single-tool-retry',
     order: 0,
@@ -1152,6 +1156,7 @@ export function install(rt) {
 
   const forgetSessionModel = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
+    attemptOutput.delete(sessionId)
     sessionSelections.delete(sessionId)
     selectedSessions.delete(sessionId)
     sessionRetry.delete(sessionId)
@@ -1163,6 +1168,7 @@ export function install(rt) {
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id
     if (id === undefined) return
+    attemptOutput.delete(id)
     sessionSelections.delete(id)
     selectedSessions.delete(id)
   })
@@ -1174,6 +1180,7 @@ export function install(rt) {
       clearTimeout(adaptersSyncTimer)
       adaptersSyncTimer = undefined
     }
+    attemptOutput.clear()
     reasoningCache.clear()
     sessionSelections.clear()
     selectedSessions.clear()

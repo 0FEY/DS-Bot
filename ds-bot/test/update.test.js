@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
-import { cleanVersion, IN_PLACE_IDLE_TIMEOUT_MS, install, newer, sourceOf } from '../src/host/update.js'
+import { cleanVersion, IN_PLACE_IDLE_TIMEOUT_MS, install, newer, ROLLBACK_REPAIR_TIMEOUT_MS, sourceOf } from '../src/host/update.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const flush = async () => { for (let index = 0; index < 14; index += 1) await Promise.resolve() }
-// Longer chains than `flush` covers: wait until the update leaves 'installing'.
-const settle = async (rt) => { for (let index = 0; index < 200 && (await rt.updateCheck()).phase === 'installing'; index += 1) await Promise.resolve() }
+// Longer chains than `flush` covers: wait until the update leaves 'installing', yielding
+// to I/O callbacks so async atomic rollback writes and repairs always settle.
+const settle = async (rt) => {
+  for (let index = 0; index < 200 && (await rt.updateCheck()).phase === 'installing'; index += 1) {
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+}
 const realFetch = globalThis.fetch
 afterEach(() => { globalThis.fetch = realFetch })
 
@@ -626,6 +631,154 @@ test('issue #2574 regression: already-installed never removes the plugin before 
   const after = JSON.parse(readFileSync(manifestPath, 'utf8'))
   assert.equal(after.dependencies[PKG.name], `^${PKG.version}`)
   assert.deepEqual(after.dsh.profile.bundles, [PKG.name])
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('rollback restores manifest/lockfile atomically and repairs mutated or deleted node_modules inside the profile lock', async () => {
+  const home = newHome()
+  const profileDir = newProfile()
+  const manifestPath = join(profileDir, 'package.json')
+  const lockPath = join(profileDir, 'pnpm-lock.yaml')
+  const installedDir = join(profileDir, 'node_modules', PKG.name)
+  const installedManifest = join(installedDir, 'package.json')
+  mkdirSync(installedDir, { recursive: true })
+  writeFileSync(installedManifest, JSON.stringify({ name: PKG.name, version: PKG.version }, null, 2))
+  const beforeManifest = readFileSync(manifestPath, 'utf8')
+  const beforeLock = readFileSync(lockPath, 'utf8')
+  const events = []
+  let lockDepth = 0
+  const { rt, removes, warnings } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateRegistry: 'https://registry.example' },
+    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+    result: { error: { code: 'already-installed' } },
+    profile: { name: 'desktop', dir: profileDir, installAnchor: join(profileDir, 'anchor.json'), cwd: profileDir },
+    loader: {
+      import: async (specifier) => {
+        if (specifier === '@deepseek-ai/dsh-plugin-manager/operations') {
+          return {
+            runProfilePnpm: async (_context, args, options) => {
+              events.push({ kind: 'pnpm', args, locked: lockDepth > 0, aborted: options.signal?.aborted, idleTimeoutMs: options.idleTimeoutMs, expected: options.expected, activateNewBundles: options.activateNewBundles })
+              if (args[0] === 'add') {
+                // Mutate package.json, pnpm-lock.yaml, AND node_modules/ds-bot before failing.
+                writeFileSync(manifestPath, JSON.stringify({ name: 'dsh-profile', dependencies: { [PKG.name]: '9.0.0' }, dsh: { profile: { bundles: [] } } }))
+                writeFileSync(lockPath, 'mutated-lockfile\n')
+                writeFileSync(installedManifest, JSON.stringify({ name: PKG.name, version: '9.0.0' }, null, 2))
+                return { exitCode: 1, output: 'network error after partial unpack', truncated: false, logPath: '' }
+              }
+              // Repair command must observe the already-restored manifest and lockfile.
+              assert.equal(readFileSync(manifestPath, 'utf8'), beforeManifest)
+              assert.equal(readFileSync(lockPath, 'utf8'), beforeLock)
+              writeFileSync(installedManifest, JSON.stringify({ name: PKG.name, version: PKG.version }, null, 2))
+              return { exitCode: 0, output: '', truncated: false, logPath: '' }
+            },
+          }
+        }
+        if (specifier === '@deepseek-ai/dsh-atomic-write') {
+          return {
+            withFileLock: async (target, fn) => {
+              events.push({ kind: 'lock-enter', target })
+              lockDepth += 1
+              try { return await fn() } finally {
+                lockDepth -= 1
+                events.push({ kind: 'lock-exit', target })
+              }
+            },
+            writeFileAtomic: async (filePath, content) => {
+              events.push({ kind: 'atomic-write', filePath, locked: lockDepth > 0 })
+              writeFileSync(filePath, content)
+            },
+          }
+        }
+        throw new Error(`unexpected import ${specifier}`)
+      },
+      unwrapExports: mod => mod,
+    },
+    home,
+  })
+  await rt.updateCheck()
+  rt.updateStart()
+  await settle(rt)
+  assert.deepEqual(removes, [])
+  assert.equal(readFileSync(manifestPath, 'utf8'), beforeManifest)
+  assert.equal(readFileSync(lockPath, 'utf8'), beforeLock)
+  assert.equal(JSON.parse(readFileSync(installedManifest, 'utf8')).version, PKG.version)
+  assert.equal(readdirSync(profileDir).some(name => name.endsWith('.tmp')), false)
+  // Both pnpm add, atomic file restores, and node_modules repair ran inside the same file lock.
+  assert.equal(events[0].kind, 'lock-enter')
+  assert.equal(events.at(-1).kind, 'lock-exit')
+  const pnpmCalls = events.filter(item => item.kind === 'pnpm')
+  assert.equal(pnpmCalls.length, 2)
+  assert.equal(pnpmCalls[0].locked, true)
+  assert.equal(pnpmCalls[1].locked, true)
+  assert.deepEqual(pnpmCalls[1].args, ['install', '--frozen-lockfile', '--prefer-offline'])
+  assert.equal(pnpmCalls[1].aborted, false)
+  assert.equal(pnpmCalls[1].idleTimeoutMs, ROLLBACK_REPAIR_TIMEOUT_MS)
+  assert.equal(pnpmCalls[1].expected, undefined)
+  assert.equal(pnpmCalls[1].activateNewBundles, false)
+  const atomicWrites = events.filter(item => item.kind === 'atomic-write')
+  assert.equal(atomicWrites.length, 2)
+  assert.ok(atomicWrites.every(item => item.locked === true))
+  // Only the outer update-failed warning is logged; repair succeeded cleanly.
+  assert.equal(warnings.filter(args => String(args[0]).includes('failed to repair')).length, 0)
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('aborted upgrade that deleted node_modules repairs with a fresh non-aborted signal and logs if repair fails', async () => {
+  const home = newHome()
+  const profileDir = mkdtempSync(join(tmpdir(), 'ds-bot-update-nolock-'))
+  const manifestPath = join(profileDir, 'package.json')
+  writeFileSync(manifestPath, JSON.stringify({
+    name: 'dsh-profile',
+    dependencies: { [PKG.name]: `^${PKG.version}` },
+    dsh: { profile: { bundles: [PKG.name] } },
+  }, null, 2))
+  const installedDir = join(profileDir, 'node_modules', PKG.name)
+  const installedManifest = join(installedDir, 'package.json')
+  mkdirSync(installedDir, { recursive: true })
+  writeFileSync(installedManifest, JSON.stringify({ name: PKG.name, version: PKG.version }, null, 2))
+  const beforeManifest = readFileSync(manifestPath, 'utf8')
+  const calls = []
+  let releaseAdd
+  const { rt, warnings, dispose } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateRegistry: 'https://registry.example' },
+    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+    result: { error: { code: 'already-installed' } },
+    profileDir,
+    runPluginCommand: async (_context, args, options) => {
+      calls.push({ args, signal: options.signal, abortedAtStart: options.signal?.aborted })
+      if (args[0] === 'add') {
+        writeFileSync(manifestPath, JSON.stringify({ name: 'dsh-profile', dependencies: { [PKG.name]: '9.0.0' } }))
+        rmSync(installedDir, { recursive: true, force: true })
+        await new Promise((resolve) => {
+          releaseAdd = resolve
+          options.signal.addEventListener('abort', resolve, { once: true })
+        })
+        return { exitCode: 1, output: 'cancelled', truncated: false, logPath: '' }
+      }
+      // Simulate repair failing so we verify clear diagnostic logging.
+      return { exitCode: 1, output: 'offline cache miss', truncated: false, logPath: '' }
+    },
+    home,
+  })
+  await rt.updateCheck()
+  rt.updateStart()
+  await flush()
+  dispose()
+  releaseAdd?.()
+  await settle(rt)
+  assert.equal(readFileSync(manifestPath, 'utf8'), beforeManifest)
+  assert.equal(readdirSync(profileDir).some(name => name.endsWith('.tmp')), false)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].signal.aborted, true)
+  // Without an original lockfile, repair avoids --frozen-lockfile and uses a fresh non-aborted signal.
+  assert.deepEqual(calls[1].args, ['install', '--config.lockfile=false', '--prefer-offline'])
+  assert.notEqual(calls[1].signal, calls[0].signal)
+  assert.equal(calls[1].abortedAtStart, false)
+  assert.ok(warnings.some(args => String(args[0]).includes('failed to repair node_modules')), JSON.stringify(warnings))
   rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
   rmSync(home, { recursive: true, force: true, maxRetries: 5 })
 })

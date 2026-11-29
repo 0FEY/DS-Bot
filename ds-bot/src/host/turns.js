@@ -33,7 +33,22 @@ const SIGN_IN_CODES = new Set(['ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT',
 // and the body says which one it is. A rekey cannot fix an audit, so it keeps its own
 // code; the audit body and request id stay for the card and the diagnostics.
 const CONTENT_POLICY = /content[\s_-]?polic|content[\s_-]?violation|content[\s_-]?filter|内容审计|内容安全|风险规则/i
-const PROVIDER_OVERLOADED = /\boverloaded\b|\bat capacity\b|service unavailable|temporarily unavailable|\b52[49]\b|\b503\b/i
+// Explicit auth/quota/billing signals always take precedence so non-standard
+// provider errors are never misclassified as transient server overload (#2555).
+const NON_OVERLOAD_INDICATOR = /\b(?:insufficient_quota|quota|billing|unauthorized|invalid[_\s-]?api[_\s-]?key|api[_\s-]?key\s+(?:is\s+)?invalid|authentication\s+fail(?:ed|ure)?|payment\s+required|credit\s+balance|out\s+of\s+(?:quota|balance|credits?)|usage\s+limit\s+exceeded)\b|\b402\b/i
+const NON_OVERLOAD_STATUSES = new Set([401, 402, 403])
+const NON_OVERLOAD_CODES = new Set([
+  'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL',
+  'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID',
+  'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_MISSING',
+  'CONTENT_POLICY', 'CONTENT_REFUSED', 'INVALID_REQUEST', 'INVALID_CONFIG',
+  'CONTEXT_WINDOW_EXCEEDED',
+])
+const OVERLOAD_STATUSES = new Set([503, 529])
+const OVERLOAD_PROVIDER_CODES = new Set(['overloaded_error', 'service_unavailable'])
+// Narrow text matching to explicit capacity/overload phrases, provider error
+// codes, or HTTP/status-prefixed 503/529 (never bare 503 inside paths/ids).
+const OVERLOAD_MESSAGE = /\b(?:overloaded_error|service_unavailable|overloaded|at\s+capacity|server(?:s)?\s+(?:is|are)\s+(?:currently\s+)?busy|high\s+demand|temporarily\s+overloaded)\b|(?:^|\b(?:http(?:\/\d(?:\.\d)?)?|status|code|error|returned)\s*[:=(]?\s*)(?:503|529)\b/i
 const REQUEST_ID = /(?:request[-_ ]?id|x-request-id)["'\s:=]+([A-Za-z0-9._:-]{6,})/i
 
 const requestIdOf = (message) => {
@@ -41,20 +56,43 @@ const requestIdOf = (message) => {
   return found === null ? undefined : found[1].replace(/[.,;:)+]+$/, '')
 }
 
-export function turnFailure(error) {
+/**
+ * Whether an error/failure represents a temporary provider capacity/overload
+ * condition, prioritizing structured HTTP status (503/529) and provider error
+ * codes while giving explicit auth/quota/billing indicators precedence.
+ */
+export function isOverloadFailure(error) {
+  if (error == null || typeof error !== 'object') return false
+  const rawCode = typeof error.code === 'string' ? error.code : ''
+  const status = typeof error.status === 'number' ? error.status : undefined
+  const raw = typeof error.message === 'string' ? error.message.trim() : ''
+  if (NON_OVERLOAD_CODES.has(rawCode) || (status !== undefined && NON_OVERLOAD_STATUSES.has(status))) return false
+  if (raw !== '' && NON_OVERLOAD_INDICATOR.test(raw)) return false
+  if (rawCode === 'LOCAL_AGENT_BUSY') return true
+  if (status !== undefined && OVERLOAD_STATUSES.has(status)) return true
+  for (const field of [error.providerCode, error.errorCode, error.type]) {
+    if (typeof field === 'string' && OVERLOAD_PROVIDER_CODES.has(field.trim().toLowerCase())) return true
+  }
+  return raw !== '' && OVERLOAD_MESSAGE.test(raw)
+}
+
+/**
+ * Normalize a raw failure code across turn and retry paths: 403 content audits
+ * become CONTENT_POLICY, pi-ai overload becomes SERVER, and local-agent
+ * capacity overload becomes non-blocking LOCAL_AGENT_BUSY.
+ */
+export function normalizeFailureCode(error) {
   const rawCode = typeof error?.code === 'string' && error.code !== '' ? error.code : 'UNKNOWN'
   const raw = typeof error?.message === 'string' ? error.message.trim() : ''
-  const contentPolicy = rawCode === 'AUTH' && error?.status === 403 && CONTENT_POLICY.test(raw)
-  const piAiOverloaded = rawCode === 'PI_AI_ERROR' && PROVIDER_OVERLOADED.test(raw)
-  const localOverloaded = rawCode === 'LOCAL_AGENT_ERROR'
-    && (error?.status === 503 || error?.status === 529 || PROVIDER_OVERLOADED.test(raw))
-  const code = contentPolicy
-    ? 'CONTENT_POLICY'
-    : piAiOverloaded
-      ? 'SERVER'
-      : localOverloaded
-        ? 'LOCAL_AGENT_BUSY'
-        : rawCode
+  if (rawCode === 'AUTH' && error?.status === 403 && CONTENT_POLICY.test(raw)) return 'CONTENT_POLICY'
+  if (rawCode === 'PI_AI_ERROR' && isOverloadFailure(error)) return 'SERVER'
+  if (rawCode === 'LOCAL_AGENT_ERROR' && isOverloadFailure(error)) return 'LOCAL_AGENT_BUSY'
+  return rawCode
+}
+
+export function turnFailure(error) {
+  const raw = typeof error?.message === 'string' ? error.message.trim() : ''
+  const code = normalizeFailureCode(error)
   const message = code === 'AUTH' || raw === '' ? '' : cleanText(raw).slice(0, 500)
   const requestId = typeof error?.requestId === 'string' && error.requestId !== '' ? error.requestId : requestIdOf(raw)
   return {

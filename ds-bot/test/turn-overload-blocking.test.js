@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { BLOCKING_CODES, install as installTurns, turnFailure } from '../src/host/turns.js'
+import { BLOCKING_CODES, install as installTurns, isOverloadFailure, normalizeFailureCode, turnFailure } from '../src/host/turns.js'
 
 test('temporary overload codes are never in BLOCKING_CODES', () => {
   for (const code of ['LOCAL_AGENT_BUSY', 'SERVER', 'RATE_LIMIT', 'TRANSPORT', 'TIMEOUT']) {
@@ -8,6 +8,40 @@ test('temporary overload codes are never in BLOCKING_CODES', () => {
   }
   assert.equal(BLOCKING_CODES.has('LOCAL_AGENT_QUOTA'), true)
   assert.equal(BLOCKING_CODES.has('LOCAL_AGENT_ERROR'), true)
+})
+
+test('isOverloadFailure and normalizeFailureCode prioritize structured signals and reject false positives', () => {
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', status: 503, message: 'Upstream failure' }), true)
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', status: 529, message: 'Upstream failure' }), true)
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', errorCode: 'overloaded_error', message: 'retry later' }), true)
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', errorCode: 'service_unavailable', message: 'retry later' }), true)
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'HTTP 503 Service Unavailable' }), true)
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'status 503 from provider' }), true)
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: '503 Service Unavailable' }), true)
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'Server is busy due to high demand' }), true)
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'Model temporarily overloaded' }), true)
+
+  // Bare 503 inside file paths, line numbers, or request IDs must NEVER match.
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'error in /path/503/file.js' }), false)
+  assert.equal(normalizeFailureCode({ code: 'PI_AI_ERROR', message: 'error in /path/503/file.js' }), 'PI_AI_ERROR')
+  assert.equal(normalizeFailureCode({ code: 'LOCAL_AGENT_ERROR', message: 'error in /path/503/file.js' }), 'LOCAL_AGENT_ERROR')
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'Syntax error at line 503' }), false)
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'request-id: req-503-xyz failed' }), false)
+
+  // Auth, quota, and billing indicators ALWAYS take precedence over overload wording or status.
+  for (const error of [
+    { code: 'PI_AI_ERROR', message: 'quota exceeded: service temporarily unavailable' },
+    { code: 'PI_AI_ERROR', status: 503, message: 'insufficient_quota: servers overloaded' },
+    { code: 'PI_AI_ERROR', message: 'billing suspended: server is busy' },
+    { code: 'PI_AI_ERROR', message: 'unauthorized: service_unavailable' },
+    { code: 'PI_AI_ERROR', message: '402 payment required: model at capacity' },
+    { code: 'PI_AI_ERROR', message: 'invalid api key: temporarily overloaded' },
+    { code: 'PI_AI_ERROR', status: 402, message: 'overloaded' },
+    { code: 'LOCAL_AGENT_ERROR', message: 'quota exceeded: service temporarily unavailable' },
+  ]) {
+    assert.equal(isOverloadFailure(error), false, `must not classify as overload: ${JSON.stringify(error)}`)
+    assert.equal(normalizeFailureCode(error), error.code, `must preserve ${error.code}: ${JSON.stringify(error)}`)
+  }
 })
 
 test('turnFailure classifies provider overload on PI_AI_ERROR as SERVER and on LOCAL_AGENT_ERROR as LOCAL_AGENT_BUSY', () => {

@@ -13,6 +13,8 @@ const fastBackoff = { initialDelayMs: 1, maxDelayMs: 4, jitterRatio: 0 }
 async function runGroupTurn(t, {
   code = 'SERVER',
   message = 'Provider overloaded',
+  status,
+  errorCode,
   providerRetryAfterMs,
   failures = 2,
   policyConfig = { mode: 'normal', maxRetries: 1, backoff: fastBackoff },
@@ -53,6 +55,8 @@ async function runGroupTurn(t, {
             failure: {
               code,
               message,
+              ...(status === undefined ? {} : { status }),
+              ...(errorCode === undefined ? {} : { errorCode }),
               ...(providerRetryAfterMs === undefined ? {} : { providerRetryAfterMs }),
             },
           },
@@ -81,6 +85,13 @@ async function runGroupTurn(t, {
   })
   const harness = await mountAgentLoopTestHarness(ctx)
   const agent = await harness.create(sessionId, { provider: providerId, model: 'mock' })
+  // Production retry logic must never call deprecated `session.snapshotEvents()`.
+  let snapshotCalls = 0
+  const originalSnapshotEvents = agent.session.snapshotEvents.bind(agent.session)
+  agent.session.snapshotEvents = () => {
+    snapshotCalls += 1
+    return originalSnapshotEvents()
+  }
   if (stopAtAttempt !== undefined) {
     ctx.on('agent/request-error', (_, next) => {
       if (attempts === stopAtAttempt) setImmediate(() => agent.cancel({ kind: 'user' }))
@@ -89,7 +100,8 @@ async function runGroupTurn(t, {
   }
   agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Please answer in group' }], source: { kind: 'user' } }))
   await agent.whenIdle()
-  const events = agent.session.snapshotEvents()
+  assert.equal(snapshotCalls, 0, 'production models.js retry path must not call deprecated session.snapshotEvents()')
+  const events = originalSnapshotEvents()
   return {
     attempts,
     events,
@@ -99,19 +111,26 @@ async function runGroupTurn(t, {
   }
 }
 
-for (const message of [
-  'The servers are currently overloaded, please try again later.',
-  'Selected model is at capacity. Please try a different model.',
-  '503 Service Unavailable',
-  'Upstream temporarily unavailable',
-  'Cloudflare 524 timeout',
-  'Anthropic returned 529 overloaded_error',
+for (const spec of [
+  { label: 'servers overloaded', message: 'The servers are currently overloaded, please try again later.' },
+  { label: 'at capacity', message: 'Selected model is at capacity. Please try a different model.' },
+  { label: '503 status prefix', message: '503 Service Unavailable' },
+  { label: 'HTTP 503 prefix', message: 'HTTP 503 from upstream gateway' },
+  { label: 'status 503 prefix', message: 'Upstream returned status 503' },
+  { label: 'server is busy', message: 'The server is busy right now, please retry' },
+  { label: 'high demand', message: 'Model is experiencing high demand' },
+  { label: '529 overloaded_error', message: 'Anthropic returned 529 overloaded_error' },
+  { label: 'structured status 503', status: 503, message: 'Upstream failure' },
+  { label: 'structured status 529', status: 529, message: 'Upstream failure' },
+  { label: 'structured service_unavailable code', errorCode: 'service_unavailable', message: 'Upstream failure' },
 ]) {
-  test(`group turn classifies PI_AI_ERROR "${message}" as SERVER and retries to recovery`, async (t) => {
+  test(`group turn classifies PI_AI_ERROR (${spec.label}) as SERVER and retries to recovery`, async (t) => {
     // DSH llm-retry does NOT retry PI_AI_ERROR; ds-bot group overload retry handles it.
     const { attempts, ends, touched } = await runGroupTurn(t, {
       code: 'PI_AI_ERROR',
-      message,
+      message: spec.message,
+      status: spec.status,
+      errorCode: spec.errorCode,
       failures: 2,
     })
     assert.deepEqual(ends, ['completed'])
@@ -120,15 +139,28 @@ for (const message of [
   })
 }
 
-test('group turn does not retry non-overload PI_AI_ERROR', async (t) => {
-  const { attempts, ends } = await runGroupTurn(t, {
-    code: 'PI_AI_ERROR',
-    message: 'Invalid parameter: temperature out of range',
-    failures: 2,
+for (const message of [
+  'Invalid parameter: temperature out of range',
+  'error in /path/503/file.js',
+  'line 503: unexpected token',
+  'request-id: req-503-abc failed',
+  'quota exceeded: service temporarily unavailable',
+  'insufficient_quota: servers are currently overloaded',
+  'billing account suspended: server is busy',
+  'unauthorized: service_unavailable',
+  'HTTP 402 payment required: model at capacity',
+  'invalid api key (temporarily overloaded)',
+]) {
+  test(`group turn does not misclassify "${message}" as overload`, async (t) => {
+    const { attempts, ends } = await runGroupTurn(t, {
+      code: 'PI_AI_ERROR',
+      message,
+      failures: 2,
+    })
+    assert.deepEqual(ends, ['error'])
+    assert.equal(attempts, 1)
   })
-  assert.deepEqual(ends, ['error'])
-  assert.equal(attempts, 1)
-})
+}
 
 test('group turn retries SERVER up to 3 extra times after DSH normal policy exhausts, then fails cleanly', async (t) => {
   // policy maxRetries=1 -> 2 attempts by DSH (1 initial + 1 retry), then 3 group retries = 5 total attempts.
@@ -213,7 +245,12 @@ test('group overload retries count toward ALWAYS_RETRY_MAX per step', async () =
     warn: (...args) => warnings.push(args.join(' ')),
   })
   const run = listeners.get('agent/request-error')
-  const agent = { id: 'g1', session: { snapshotEvents: () => [] } }
+  const agent = {
+    id: 'g1',
+    session: {
+      snapshotEvents: () => { throw new Error('deprecated snapshotEvents() must not be called') },
+    },
+  }
   const signal = new AbortController().signal
   const policy = resolveRetryPolicy({ mode: 'normal', maxRetries: ALWAYS_RETRY_MAX - 1, backoff: fastBackoff }, 'mock')
 
