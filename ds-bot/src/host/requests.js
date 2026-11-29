@@ -279,17 +279,42 @@ export function install(rt) {
           }
           return receipt
         } catch (error) {
-          try {
-            writeDbEvent(request.caller, settleDedupKey(request.key, epoch), {
-              op: 'settle',
-              key: request.key,
-              fingerprint: request.print,
-              outcome: 'uncertain',
-              at: Date.now(),
-              epoch,
-            })
+          if (request.unsent === true) {
+            try {
+              writeDbEvent(request.caller, settleDedupKey(request.key, epoch), {
+                op: 'settle',
+                key: request.key,
+                outcome: 'unsent',
+                at: Date.now(),
+                epoch,
+              })
+            } catch (settleError) {
+              rt.warn?.('ds-bot: the removal of the request receipt was not saved: %s', settleError)
+              try {
+                writeDbEvent(request.caller, settleDedupKey(request.key, epoch), {
+                  op: 'settle',
+                  key: request.key,
+                  fingerprint: request.print,
+                  outcome: 'uncertain',
+                  at: Date.now(),
+                  epoch,
+                })
+              } catch {}
+            }
             syncCallerFromDb(request.caller)
-          } catch {}
+          } else {
+            try {
+              writeDbEvent(request.caller, settleDedupKey(request.key, epoch), {
+                op: 'settle',
+                key: request.key,
+                fingerprint: request.print,
+                outcome: 'uncertain',
+                at: Date.now(),
+                epoch,
+              })
+              syncCallerFromDb(request.caller)
+            } catch {}
+          }
           throw error
         }
       })()
