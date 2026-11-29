@@ -50,218 +50,243 @@
     Call dsbGetFileSize
     Pop $R6
     ${If} $R6 != 0
-      ; Detect whether a prior valid armed recovery already exists before re-arming,
-      ; so a failed retry never destroys an intact recovery path.
+      ; Detect whether a prior valid armed recovery already exists before re-arming.
+      ; If one exists, preserve and reuse its validated UpdateRecovery metadata,
+      ; Snap* snapshot, recover.ps1, and RunOnce entry intact without mutating
+      ; InstallDir or Snap* in place.
       ClearErrors
       ReadRegStr $R6 HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"
       ${If} $R6 != ""
       ${AndIf} ${FileExists} "${DSB_RECOVERY_SCRIPT}"
-        ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "Completed"
-        ${If} $R6 == "0"
-          ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "InstallDir"
-          ${If} $R6 != ""
-            ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "RollbackDir"
+        Push "${DSB_RECOVERY_SCRIPT}"
+        Call dsbGetFileSize
+        Pop $R6
+        ${If} $R6 != 0
+          ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "Completed"
+          ${If} $R6 == "0"
+            ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "InstallDir"
             ${If} $R6 != ""
-              ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "Executable"
-              ${If} $R6 != ""
-                StrCpy $dsbHadPriorRecovery "1"
+              ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "RollbackDir"
+              ${If} $R6 == "${DSB_ROLLBACK}"
+                ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "Executable"
+                ${If} $R6 != ""
+                  Push "${DSB_ROLLBACK}\$R6"
+                  Call dsbGetFileSize
+                  Pop $R6
+                  ${If} $R6 != 0
+                    StrCpy $dsbHadPriorRecovery "1"
+                  ${EndIf}
+                ${EndIf}
               ${EndIf}
             ${EndIf}
           ${EndIf}
         ${EndIf}
       ${EndIf}
 
-      ClearErrors
-      CreateDirectory "${DSB_UPDATER_DIR}"
-      ; Explicitly mark the update incomplete; customInstall writes Completed=1
-      ; only after verifying the new installation is intact.
-      WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "Completed" "0"
-      WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "InstallDir" "$INSTDIR"
-      WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "RollbackDir" "${DSB_ROLLBACK}"
-      WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "Executable" "$R7"
-      WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "InstallRegKey" "${INSTALL_REGISTRY_KEY}"
-      WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "UninstallRegKey" "${UNINSTALL_REGISTRY_KEY}"
-      ${IfNot} ${Errors}
-        ; Snapshot essential install and uninstall registry metadata before the old
-        ; uninstaller removes them. Preserve an earlier snapshot if a retry runs
-        ; after the old uninstaller already cleared the live keys.
-        ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "UninstallString"
-        ${If} $R6 != ""
-          WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapUninstallString" "$R6"
-          ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "QuietUninstallString"
-          WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapQuietUninstallString" "$R6"
-          ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "DisplayName"
-          WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapDisplayName" "$R6"
-          ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "DisplayVersion"
-          WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapDisplayVersion" "$R6"
-          ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "Publisher"
-          WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapPublisher" "$R6"
-          ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "DisplayIcon"
-          WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapDisplayIcon" "$R6"
-        ${EndIf}
-        ReadRegStr $R6 HKCU "${INSTALL_REGISTRY_KEY}" "InstallLocation"
-        ${If} $R6 != ""
-          WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapInstallLocation" "$R6"
-        ${Else}
-          ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "SnapInstallLocation"
-          ${If} $R6 == ""
-            WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapInstallLocation" "$INSTDIR"
+      ${If} $dsbHadPriorRecovery == "1"
+        StrCpy $dsbRecoveryArmed "1"
+      ${Else}
+        ; Fresh arming: write and atomically publish recover.ps1 first, then
+        ; populate UpdateRecovery metadata + Snap* snapshot, and finally activate
+        ; RunOnce so any failure leaves zero broken recovery state.
+        ClearErrors
+        CreateDirectory "${DSB_UPDATER_DIR}"
+        ${IfNot} ${Errors}
+          ClearErrors
+          Delete "${DSB_RECOVERY_SCRIPT_TMP}"
+          ClearErrors
+          FileOpen $R9 "${DSB_RECOVERY_SCRIPT_TMP}" w
+          ${IfNot} ${Errors}
+            FileWrite $R9 `$$ErrorActionPreference = 'Stop'$\r$\n`
+            FileWrite $R9 `$$regPath = 'HKCU:\${DSB_RECOVERY_REG_KEY}'$\r$\n`
+            FileWrite $R9 `$$runOncePath = 'HKCU:\${DSB_RUNONCE_KEY}'$\r$\n`
+            FileWrite $R9 `$$runOnceName = '${DSB_RUNONCE_VALUE}'$\r$\n`
+            FileWrite $R9 `$$runOnceCmd = 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $$PSCommandPath + '"'$\r$\n`
+            FileWrite $R9 `function Rearm-Recovery {$\r$\n`
+            FileWrite $R9 `  try {$\r$\n`
+            FileWrite $R9 `    if (-not (Test-Path $$runOncePath)) { New-Item -Path $$runOncePath -Force | Out-Null }$\r$\n`
+            FileWrite $R9 `    Set-ItemProperty -Path $$runOncePath -Name $$runOnceName -Value $$runOnceCmd$\r$\n`
+            FileWrite $R9 `  } catch {}$\r$\n`
+            FileWrite $R9 `}$\r$\n`
+            FileWrite $R9 `if (-not (Test-Path $$regPath)) { exit 0 }$\r$\n`
+            FileWrite $R9 `$$cfg = Get-ItemProperty -Path $$regPath$\r$\n`
+            FileWrite $R9 `$$inst = $$cfg.InstallDir$\r$\n`
+            FileWrite $R9 `$$rb = $$cfg.RollbackDir$\r$\n`
+            FileWrite $R9 `$$exe = $$cfg.Executable$\r$\n`
+            FileWrite $R9 `$$instReg = $$cfg.InstallRegKey$\r$\n`
+            FileWrite $R9 `$$uninstReg = $$cfg.UninstallRegKey$\r$\n`
+            FileWrite $R9 `$$completed = [string]$$cfg.Completed$\r$\n`
+            FileWrite $R9 `function Remove-TreeSafe([string]$$Path, [bool]$$RemoveSelf = $$true) {$\r$\n`
+            FileWrite $R9 `  $$item = Get-Item -LiteralPath $$Path -Force -ErrorAction SilentlyContinue$\r$\n`
+            FileWrite $R9 `  if ($$null -eq $$item) { return }$\r$\n`
+            FileWrite $R9 `  if ($$item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {$\r$\n`
+            FileWrite $R9 `    if ($$RemoveSelf) {$\r$\n`
+            FileWrite $R9 `      if ($$item.PSIsContainer) { [System.IO.Directory]::Delete($$Path, $$false) }$\r$\n`
+            FileWrite $R9 `      else { [System.IO.File]::Delete($$Path) }$\r$\n`
+            FileWrite $R9 `      return$\r$\n`
+            FileWrite $R9 `    }$\r$\n`
+            FileWrite $R9 `    throw "Refusing to clear reparse point root: $$Path"$\r$\n`
+            FileWrite $R9 `  }$\r$\n`
+            FileWrite $R9 `  if ($$item.PSIsContainer) {$\r$\n`
+            FileWrite $R9 `    Get-ChildItem -LiteralPath $$Path -Force | ForEach-Object { Remove-TreeSafe -Path $$_.FullName -RemoveSelf $$true }$\r$\n`
+            FileWrite $R9 `    if ($$RemoveSelf) {$\r$\n`
+            FileWrite $R9 `      $$item.Attributes = [System.IO.FileAttributes]::Normal$\r$\n`
+            FileWrite $R9 `      [System.IO.Directory]::Delete($$Path, $$false)$\r$\n`
+            FileWrite $R9 `    } else {$\r$\n`
+            FileWrite $R9 `      if (@(Get-ChildItem -LiteralPath $$Path -Force).Count -gt 0) { throw "Directory not empty after clear: $$Path" }$\r$\n`
+            FileWrite $R9 `    }$\r$\n`
+            FileWrite $R9 `  } else {$\r$\n`
+            FileWrite $R9 `    if (-not $$RemoveSelf) { throw "Target root is not a directory: $$Path" }$\r$\n`
+            FileWrite $R9 `    $$item.Attributes = [System.IO.FileAttributes]::Normal$\r$\n`
+            FileWrite $R9 `    [System.IO.File]::Delete($$Path)$\r$\n`
+            FileWrite $R9 `  }$\r$\n`
+            FileWrite $R9 `}$\r$\n`
+            FileWrite $R9 `if ($$completed -eq '1') {$\r$\n`
+            FileWrite $R9 `  if (-not [string]::IsNullOrWhiteSpace($$rb)) { try { Remove-TreeSafe -Path $$rb -RemoveSelf $$true } catch {} }$\r$\n`
+            FileWrite $R9 `  Remove-ItemProperty -Path $$runOncePath -Name $$runOnceName -Force -ErrorAction SilentlyContinue$\r$\n`
+            FileWrite $R9 `  Remove-Item -Path $$regPath -Recurse -Force -ErrorAction SilentlyContinue$\r$\n`
+            FileWrite $R9 `  Remove-Item -LiteralPath $$PSCommandPath -Force -ErrorAction SilentlyContinue$\r$\n`
+            FileWrite $R9 `  exit 0$\r$\n`
+            FileWrite $R9 `}$\r$\n`
+            FileWrite $R9 `if ([string]::IsNullOrWhiteSpace($$inst) -or [string]::IsNullOrWhiteSpace($$rb) -or [string]::IsNullOrWhiteSpace($$exe)) { exit 0 }$\r$\n`
+            FileWrite $R9 `$$asar = Join-Path 'resources' 'app.asar'$\r$\n`
+            FileWrite $R9 `$$rbExe = Get-Item -LiteralPath (Join-Path $$rb $$exe) -Force -ErrorAction SilentlyContinue$\r$\n`
+            FileWrite $R9 `$$rbAsar = Get-Item -LiteralPath (Join-Path $$rb $$asar) -Force -ErrorAction SilentlyContinue$\r$\n`
+            FileWrite $R9 `if (($$null -eq $$rbExe) -or ($$null -eq $$rbAsar) -or ($$rbExe.Length -le 0) -or ($$rbAsar.Length -le 0)) { exit 0 }$\r$\n`
+            FileWrite $R9 `try {$\r$\n`
+            FileWrite $R9 `  $$instItem = Get-Item -LiteralPath $$inst -Force -ErrorAction SilentlyContinue$\r$\n`
+            FileWrite $R9 `  if ($$null -ne $$instItem) {$\r$\n`
+            FileWrite $R9 `    if (($$instItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or (-not $$instItem.PSIsContainer)) { throw "InstallDir is a reparse point or non-directory" }$\r$\n`
+            FileWrite $R9 `  }$\r$\n`
+            FileWrite $R9 `  Remove-TreeSafe -Path $$inst -RemoveSelf $$false$\r$\n`
+            FileWrite $R9 `  if (-not (Test-Path -LiteralPath $$inst)) { New-Item -ItemType Directory -Path $$inst -Force | Out-Null }$\r$\n`
+            FileWrite $R9 `  $$instItem = Get-Item -LiteralPath $$inst -Force$\r$\n`
+            FileWrite $R9 `  if (($$instItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or (-not $$instItem.PSIsContainer)) { throw "InstallDir is a reparse point or non-directory" }$\r$\n`
+            FileWrite $R9 `  if (@(Get-ChildItem -LiteralPath $$inst -Force).Count -gt 0) { throw "InstallDir is not empty after clear" }$\r$\n`
+            FileWrite $R9 `  Get-ChildItem -LiteralPath $$rb -Force | ForEach-Object { Copy-Item -LiteralPath $$_.FullName -Destination $$inst -Recurse -Force }$\r$\n`
+            FileWrite $R9 `  $$instExe = Get-Item -LiteralPath (Join-Path $$inst $$exe) -Force -ErrorAction SilentlyContinue$\r$\n`
+            FileWrite $R9 `  $$instAsar = Get-Item -LiteralPath (Join-Path $$inst $$asar) -Force -ErrorAction SilentlyContinue$\r$\n`
+            FileWrite $R9 `  $$ok = ($$null -ne $$instExe) -and ($$null -ne $$instAsar) -and ($$instExe.Length -eq $$rbExe.Length) -and ($$instAsar.Length -eq $$rbAsar.Length)$\r$\n`
+            FileWrite $R9 `  if (-not $$ok) { throw "Restored file verification failed" }$\r$\n`
+            FileWrite $R9 `  $$rbManifest = Join-Path $$rb '${DSB_INSTALL_MANIFEST}'$\r$\n`
+            FileWrite $R9 `  if (Test-Path -LiteralPath $$rbManifest) {$\r$\n`
+            FileWrite $R9 `    $$checked = 0$\r$\n`
+            FileWrite $R9 `    foreach ($$line in Get-Content -LiteralPath $$rbManifest) {$\r$\n`
+            FileWrite $R9 `      if ([string]::IsNullOrWhiteSpace($$line)) { continue }$\r$\n`
+            FileWrite $R9 `      $$sep = $$line.IndexOf('|')$\r$\n`
+            FileWrite $R9 `      if ($$sep -le 0) { throw "Malformed manifest entry" }$\r$\n`
+            FileWrite $R9 `      $$expectedSize = [int64]$$line.Substring(0, $$sep)$\r$\n`
+            FileWrite $R9 `      $$relPath = $$line.Substring($$sep + 1)$\r$\n`
+            FileWrite $R9 `      if (($$expectedSize -le 0) -or [string]::IsNullOrWhiteSpace($$relPath)) { throw "Malformed manifest entry" }$\r$\n`
+            FileWrite $R9 `      $$restoredItem = Get-Item -LiteralPath (Join-Path $$inst $$relPath) -Force -ErrorAction SilentlyContinue$\r$\n`
+            FileWrite $R9 `      if (($$null -eq $$restoredItem) -or ($$restoredItem.Length -ne $$expectedSize)) { throw "Restored manifest mismatch: $$relPath" }$\r$\n`
+            FileWrite $R9 `      $$checked += 1$\r$\n`
+            FileWrite $R9 `    }$\r$\n`
+            FileWrite $R9 `    if ($$checked -eq 0) { throw "Empty rollback manifest" }$\r$\n`
+            FileWrite $R9 `  }$\r$\n`
+            FileWrite $R9 `  if (-not [string]::IsNullOrWhiteSpace($$instReg)) {$\r$\n`
+            FileWrite $R9 `    $$keyPath = 'HKCU:\' + $$instReg$\r$\n`
+            FileWrite $R9 `    if (-not (Test-Path $$keyPath)) { New-Item -Path $$keyPath -Force | Out-Null }$\r$\n`
+            FileWrite $R9 `    $$snapInstLoc = if ([string]::IsNullOrWhiteSpace($$cfg.SnapInstallLocation)) { $$inst } else { $$cfg.SnapInstallLocation }$\r$\n`
+            FileWrite $R9 `    Set-ItemProperty -Path $$keyPath -Name 'InstallLocation' -Value $$snapInstLoc$\r$\n`
+            FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapKeepShortcuts)) { Set-ItemProperty -Path $$keyPath -Name 'KeepShortcuts' -Value $$cfg.SnapKeepShortcuts }$\r$\n`
+            FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapShortcutName)) { Set-ItemProperty -Path $$keyPath -Name 'ShortcutName' -Value $$cfg.SnapShortcutName }$\r$\n`
+            FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapMenuDirectory)) { Set-ItemProperty -Path $$keyPath -Name 'MenuDirectory' -Value $$cfg.SnapMenuDirectory }$\r$\n`
+            FileWrite $R9 `  }$\r$\n`
+            FileWrite $R9 `  if (-not [string]::IsNullOrWhiteSpace($$uninstReg) -and -not [string]::IsNullOrWhiteSpace($$cfg.SnapUninstallString)) {$\r$\n`
+            FileWrite $R9 `    $$uKeyPath = 'HKCU:\' + $$uninstReg$\r$\n`
+            FileWrite $R9 `    if (-not (Test-Path $$uKeyPath)) { New-Item -Path $$uKeyPath -Force | Out-Null }$\r$\n`
+            FileWrite $R9 `    Set-ItemProperty -Path $$uKeyPath -Name 'UninstallString' -Value $$cfg.SnapUninstallString$\r$\n`
+            FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapQuietUninstallString)) { Set-ItemProperty -Path $$uKeyPath -Name 'QuietUninstallString' -Value $$cfg.SnapQuietUninstallString }$\r$\n`
+            FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapDisplayName)) { Set-ItemProperty -Path $$uKeyPath -Name 'DisplayName' -Value $$cfg.SnapDisplayName }$\r$\n`
+            FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapDisplayVersion)) { Set-ItemProperty -Path $$uKeyPath -Name 'DisplayVersion' -Value $$cfg.SnapDisplayVersion }$\r$\n`
+            FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapPublisher)) { Set-ItemProperty -Path $$uKeyPath -Name 'Publisher' -Value $$cfg.SnapPublisher }$\r$\n`
+            FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapDisplayIcon)) { Set-ItemProperty -Path $$uKeyPath -Name 'DisplayIcon' -Value $$cfg.SnapDisplayIcon }$\r$\n`
+            FileWrite $R9 `    Set-ItemProperty -Path $$uKeyPath -Name 'NoModify' -Value 1 -Type DWord$\r$\n`
+            FileWrite $R9 `    Set-ItemProperty -Path $$uKeyPath -Name 'NoRepair' -Value 1 -Type DWord$\r$\n`
+            FileWrite $R9 `  }$\r$\n`
+            FileWrite $R9 `} catch {$\r$\n`
+            FileWrite $R9 `  Rearm-Recovery$\r$\n`
+            FileWrite $R9 `  exit 1$\r$\n`
+            FileWrite $R9 `}$\r$\n`
+            FileWrite $R9 `Set-ItemProperty -Path $$regPath -Name 'Completed' -Value '1' -ErrorAction SilentlyContinue$\r$\n`
+            FileWrite $R9 `try { Remove-TreeSafe -Path $$rb -RemoveSelf $$true } catch {}$\r$\n`
+            FileWrite $R9 `Remove-ItemProperty -Path $$runOncePath -Name $$runOnceName -Force -ErrorAction SilentlyContinue$\r$\n`
+            FileWrite $R9 `Remove-Item -Path $$regPath -Recurse -Force -ErrorAction SilentlyContinue$\r$\n`
+            FileWrite $R9 `Remove-Item -LiteralPath $$PSCommandPath -Force -ErrorAction SilentlyContinue$\r$\n`
+            FileWrite $R9 `exit 0$\r$\n`
+            FileClose $R9
           ${EndIf}
-        ${EndIf}
-        ReadRegStr $R6 HKCU "${INSTALL_REGISTRY_KEY}" "KeepShortcuts"
-        ${If} $R6 != ""
-          WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapKeepShortcuts" "$R6"
-        ${EndIf}
-        ReadRegStr $R6 HKCU "${INSTALL_REGISTRY_KEY}" "ShortcutName"
-        ${If} $R6 != ""
-          WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapShortcutName" "$R6"
-        ${EndIf}
-        ReadRegStr $R6 HKCU "${INSTALL_REGISTRY_KEY}" "MenuDirectory"
-        ${If} $R6 != ""
-          WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapMenuDirectory" "$R6"
-        ${EndIf}
+          ${IfNot} ${Errors}
+            Push "${DSB_RECOVERY_SCRIPT_TMP}"
+            Call dsbGetFileSize
+            Pop $R6
+            ${If} $R6 != 0
+              Push $R7
+              StrCpy $R6 "${DSB_RECOVERY_SCRIPT_TMP}"
+              StrCpy $R7 "${DSB_RECOVERY_SCRIPT}"
+              StrCpy $R9 "0"
+              System::Call 'kernel32::MoveFileExW(w R6, w R7, i 0x9) i .R9'
+              Pop $R7
+              ${If} $R9 != ""
+              ${AndIf} $R9 != "0"
+              ${AndIf} ${FileExists} "${DSB_RECOVERY_SCRIPT}"
+                ; Explicitly mark the update incomplete; customInstall writes Completed=1
+                ; only after verifying the new installation is intact.
+                ClearErrors
+                WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "Completed" "0"
+                WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "InstallDir" "$INSTDIR"
+                WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "RollbackDir" "${DSB_ROLLBACK}"
+                WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "Executable" "$R7"
+                WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "InstallRegKey" "${INSTALL_REGISTRY_KEY}"
+                WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "UninstallRegKey" "${UNINSTALL_REGISTRY_KEY}"
+                ${IfNot} ${Errors}
+                  ; Snapshot essential install and uninstall registry metadata before the old
+                  ; uninstaller removes them. Preserve an earlier snapshot if a retry runs
+                  ; after the old uninstaller already cleared the live keys.
+                  ClearErrors
+                  ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "UninstallString"
+                  ${If} $R6 != ""
+                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapUninstallString" "$R6"
+                    ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "QuietUninstallString"
+                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapQuietUninstallString" "$R6"
+                    ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "DisplayName"
+                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapDisplayName" "$R6"
+                    ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "DisplayVersion"
+                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapDisplayVersion" "$R6"
+                    ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "Publisher"
+                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapPublisher" "$R6"
+                    ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "DisplayIcon"
+                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapDisplayIcon" "$R6"
+                  ${EndIf}
+                  ReadRegStr $R6 HKCU "${INSTALL_REGISTRY_KEY}" "InstallLocation"
+                  ${If} $R6 != ""
+                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapInstallLocation" "$R6"
+                  ${Else}
+                    ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "SnapInstallLocation"
+                    ${If} $R6 == ""
+                      WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapInstallLocation" "$INSTDIR"
+                    ${EndIf}
+                  ${EndIf}
+                  ReadRegStr $R6 HKCU "${INSTALL_REGISTRY_KEY}" "KeepShortcuts"
+                  ${If} $R6 != ""
+                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapKeepShortcuts" "$R6"
+                  ${EndIf}
+                  ReadRegStr $R6 HKCU "${INSTALL_REGISTRY_KEY}" "ShortcutName"
+                  ${If} $R6 != ""
+                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapShortcutName" "$R6"
+                  ${EndIf}
+                  ReadRegStr $R6 HKCU "${INSTALL_REGISTRY_KEY}" "MenuDirectory"
+                  ${If} $R6 != ""
+                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapMenuDirectory" "$R6"
+                  ${EndIf}
 
-        ClearErrors
-        Delete "${DSB_RECOVERY_SCRIPT_TMP}"
-        ClearErrors
-        FileOpen $R9 "${DSB_RECOVERY_SCRIPT_TMP}" w
-        ${IfNot} ${Errors}
-          FileWrite $R9 `$$ErrorActionPreference = 'Stop'$\r$\n`
-          FileWrite $R9 `$$regPath = 'HKCU:\${DSB_RECOVERY_REG_KEY}'$\r$\n`
-          FileWrite $R9 `$$runOncePath = 'HKCU:\${DSB_RUNONCE_KEY}'$\r$\n`
-          FileWrite $R9 `$$runOnceName = '${DSB_RUNONCE_VALUE}'$\r$\n`
-          FileWrite $R9 `$$runOnceCmd = 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $$PSCommandPath + '"'$\r$\n`
-          FileWrite $R9 `function Rearm-Recovery {$\r$\n`
-          FileWrite $R9 `  try {$\r$\n`
-          FileWrite $R9 `    if (-not (Test-Path $$runOncePath)) { New-Item -Path $$runOncePath -Force | Out-Null }$\r$\n`
-          FileWrite $R9 `    Set-ItemProperty -Path $$runOncePath -Name $$runOnceName -Value $$runOnceCmd$\r$\n`
-          FileWrite $R9 `  } catch {}$\r$\n`
-          FileWrite $R9 `}$\r$\n`
-          FileWrite $R9 `if (-not (Test-Path $$regPath)) { exit 0 }$\r$\n`
-          FileWrite $R9 `$$cfg = Get-ItemProperty -Path $$regPath$\r$\n`
-          FileWrite $R9 `$$inst = $$cfg.InstallDir$\r$\n`
-          FileWrite $R9 `$$rb = $$cfg.RollbackDir$\r$\n`
-          FileWrite $R9 `$$exe = $$cfg.Executable$\r$\n`
-          FileWrite $R9 `$$instReg = $$cfg.InstallRegKey$\r$\n`
-          FileWrite $R9 `$$uninstReg = $$cfg.UninstallRegKey$\r$\n`
-          FileWrite $R9 `$$completed = [string]$$cfg.Completed$\r$\n`
-          FileWrite $R9 `function Remove-TreeSafe([string]$$Path, [bool]$$RemoveSelf = $$true) {$\r$\n`
-          FileWrite $R9 `  $$item = Get-Item -LiteralPath $$Path -Force -ErrorAction SilentlyContinue$\r$\n`
-          FileWrite $R9 `  if ($$null -eq $$item) { return }$\r$\n`
-          FileWrite $R9 `  if ($$item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {$\r$\n`
-          FileWrite $R9 `    if ($$RemoveSelf) {$\r$\n`
-          FileWrite $R9 `      if ($$item.PSIsContainer) { [System.IO.Directory]::Delete($$Path, $$false) }$\r$\n`
-          FileWrite $R9 `      else { [System.IO.File]::Delete($$Path) }$\r$\n`
-          FileWrite $R9 `      return$\r$\n`
-          FileWrite $R9 `    }$\r$\n`
-          FileWrite $R9 `    throw "Refusing to clear reparse point root: $$Path"$\r$\n`
-          FileWrite $R9 `  }$\r$\n`
-          FileWrite $R9 `  if ($$item.PSIsContainer) {$\r$\n`
-          FileWrite $R9 `    Get-ChildItem -LiteralPath $$Path -Force | ForEach-Object { Remove-TreeSafe -Path $$_.FullName -RemoveSelf $$true }$\r$\n`
-          FileWrite $R9 `    if ($$RemoveSelf) {$\r$\n`
-          FileWrite $R9 `      $$item.Attributes = [System.IO.FileAttributes]::Normal$\r$\n`
-          FileWrite $R9 `      [System.IO.Directory]::Delete($$Path, $$false)$\r$\n`
-          FileWrite $R9 `    } else {$\r$\n`
-          FileWrite $R9 `      if (@(Get-ChildItem -LiteralPath $$Path -Force).Count -gt 0) { throw "Directory not empty after clear: $$Path" }$\r$\n`
-          FileWrite $R9 `    }$\r$\n`
-          FileWrite $R9 `  } else {$\r$\n`
-          FileWrite $R9 `    if (-not $$RemoveSelf) { throw "Target root is not a directory: $$Path" }$\r$\n`
-          FileWrite $R9 `    $$item.Attributes = [System.IO.FileAttributes]::Normal$\r$\n`
-          FileWrite $R9 `    [System.IO.File]::Delete($$Path)$\r$\n`
-          FileWrite $R9 `  }$\r$\n`
-          FileWrite $R9 `}$\r$\n`
-          FileWrite $R9 `if ($$completed -eq '1') {$\r$\n`
-          FileWrite $R9 `  if (-not [string]::IsNullOrWhiteSpace($$rb)) { try { Remove-TreeSafe -Path $$rb -RemoveSelf $$true } catch {} }$\r$\n`
-          FileWrite $R9 `  Remove-ItemProperty -Path $$runOncePath -Name $$runOnceName -Force -ErrorAction SilentlyContinue$\r$\n`
-          FileWrite $R9 `  Remove-Item -Path $$regPath -Recurse -Force -ErrorAction SilentlyContinue$\r$\n`
-          FileWrite $R9 `  Remove-Item -LiteralPath $$PSCommandPath -Force -ErrorAction SilentlyContinue$\r$\n`
-          FileWrite $R9 `  exit 0$\r$\n`
-          FileWrite $R9 `}$\r$\n`
-          FileWrite $R9 `if ([string]::IsNullOrWhiteSpace($$inst) -or [string]::IsNullOrWhiteSpace($$rb) -or [string]::IsNullOrWhiteSpace($$exe)) { exit 0 }$\r$\n`
-          FileWrite $R9 `$$asar = Join-Path 'resources' 'app.asar'$\r$\n`
-          FileWrite $R9 `$$rbExe = Get-Item -LiteralPath (Join-Path $$rb $$exe) -Force -ErrorAction SilentlyContinue$\r$\n`
-          FileWrite $R9 `$$rbAsar = Get-Item -LiteralPath (Join-Path $$rb $$asar) -Force -ErrorAction SilentlyContinue$\r$\n`
-          FileWrite $R9 `if (($$null -eq $$rbExe) -or ($$null -eq $$rbAsar) -or ($$rbExe.Length -le 0) -or ($$rbAsar.Length -le 0)) { exit 0 }$\r$\n`
-          FileWrite $R9 `try {$\r$\n`
-          FileWrite $R9 `  $$instItem = Get-Item -LiteralPath $$inst -Force -ErrorAction SilentlyContinue$\r$\n`
-          FileWrite $R9 `  if ($$null -ne $$instItem) {$\r$\n`
-          FileWrite $R9 `    if (($$instItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or (-not $$instItem.PSIsContainer)) { throw "InstallDir is a reparse point or non-directory" }$\r$\n`
-          FileWrite $R9 `  }$\r$\n`
-          FileWrite $R9 `  Remove-TreeSafe -Path $$inst -RemoveSelf $$false$\r$\n`
-          FileWrite $R9 `  if (-not (Test-Path -LiteralPath $$inst)) { New-Item -ItemType Directory -Path $$inst -Force | Out-Null }$\r$\n`
-          FileWrite $R9 `  $$instItem = Get-Item -LiteralPath $$inst -Force$\r$\n`
-          FileWrite $R9 `  if (($$instItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or (-not $$instItem.PSIsContainer)) { throw "InstallDir is a reparse point or non-directory" }$\r$\n`
-          FileWrite $R9 `  if (@(Get-ChildItem -LiteralPath $$inst -Force).Count -gt 0) { throw "InstallDir is not empty after clear" }$\r$\n`
-          FileWrite $R9 `  Get-ChildItem -LiteralPath $$rb -Force | ForEach-Object { Copy-Item -LiteralPath $$_.FullName -Destination $$inst -Recurse -Force }$\r$\n`
-          FileWrite $R9 `  $$instExe = Get-Item -LiteralPath (Join-Path $$inst $$exe) -Force -ErrorAction SilentlyContinue$\r$\n`
-          FileWrite $R9 `  $$instAsar = Get-Item -LiteralPath (Join-Path $$inst $$asar) -Force -ErrorAction SilentlyContinue$\r$\n`
-          FileWrite $R9 `  $$ok = ($$null -ne $$instExe) -and ($$null -ne $$instAsar) -and ($$instExe.Length -eq $$rbExe.Length) -and ($$instAsar.Length -eq $$rbAsar.Length)$\r$\n`
-          FileWrite $R9 `  if (-not $$ok) { throw "Restored file verification failed" }$\r$\n`
-          FileWrite $R9 `  $$rbManifest = Join-Path $$rb '${DSB_INSTALL_MANIFEST}'$\r$\n`
-          FileWrite $R9 `  if (Test-Path -LiteralPath $$rbManifest) {$\r$\n`
-          FileWrite $R9 `    $$checked = 0$\r$\n`
-          FileWrite $R9 `    foreach ($$line in Get-Content -LiteralPath $$rbManifest) {$\r$\n`
-          FileWrite $R9 `      if ([string]::IsNullOrWhiteSpace($$line)) { continue }$\r$\n`
-          FileWrite $R9 `      $$sep = $$line.IndexOf('|')$\r$\n`
-          FileWrite $R9 `      if ($$sep -le 0) { throw "Malformed manifest entry" }$\r$\n`
-          FileWrite $R9 `      $$expectedSize = [int64]$$line.Substring(0, $$sep)$\r$\n`
-          FileWrite $R9 `      $$relPath = $$line.Substring($$sep + 1)$\r$\n`
-          FileWrite $R9 `      if (($$expectedSize -le 0) -or [string]::IsNullOrWhiteSpace($$relPath)) { throw "Malformed manifest entry" }$\r$\n`
-          FileWrite $R9 `      $$restoredItem = Get-Item -LiteralPath (Join-Path $$inst $$relPath) -Force -ErrorAction SilentlyContinue$\r$\n`
-          FileWrite $R9 `      if (($$null -eq $$restoredItem) -or ($$restoredItem.Length -ne $$expectedSize)) { throw "Restored manifest mismatch: $$relPath" }$\r$\n`
-          FileWrite $R9 `      $$checked += 1$\r$\n`
-          FileWrite $R9 `    }$\r$\n`
-          FileWrite $R9 `    if ($$checked -eq 0) { throw "Empty rollback manifest" }$\r$\n`
-          FileWrite $R9 `  }$\r$\n`
-          FileWrite $R9 `  if (-not [string]::IsNullOrWhiteSpace($$instReg)) {$\r$\n`
-          FileWrite $R9 `    $$keyPath = 'HKCU:\' + $$instReg$\r$\n`
-          FileWrite $R9 `    if (-not (Test-Path $$keyPath)) { New-Item -Path $$keyPath -Force | Out-Null }$\r$\n`
-          FileWrite $R9 `    $$snapInstLoc = if ([string]::IsNullOrWhiteSpace($$cfg.SnapInstallLocation)) { $$inst } else { $$cfg.SnapInstallLocation }$\r$\n`
-          FileWrite $R9 `    Set-ItemProperty -Path $$keyPath -Name 'InstallLocation' -Value $$snapInstLoc$\r$\n`
-          FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapKeepShortcuts)) { Set-ItemProperty -Path $$keyPath -Name 'KeepShortcuts' -Value $$cfg.SnapKeepShortcuts }$\r$\n`
-          FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapShortcutName)) { Set-ItemProperty -Path $$keyPath -Name 'ShortcutName' -Value $$cfg.SnapShortcutName }$\r$\n`
-          FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapMenuDirectory)) { Set-ItemProperty -Path $$keyPath -Name 'MenuDirectory' -Value $$cfg.SnapMenuDirectory }$\r$\n`
-          FileWrite $R9 `  }$\r$\n`
-          FileWrite $R9 `  if (-not [string]::IsNullOrWhiteSpace($$uninstReg) -and -not [string]::IsNullOrWhiteSpace($$cfg.SnapUninstallString)) {$\r$\n`
-          FileWrite $R9 `    $$uKeyPath = 'HKCU:\' + $$uninstReg$\r$\n`
-          FileWrite $R9 `    if (-not (Test-Path $$uKeyPath)) { New-Item -Path $$uKeyPath -Force | Out-Null }$\r$\n`
-          FileWrite $R9 `    Set-ItemProperty -Path $$uKeyPath -Name 'UninstallString' -Value $$cfg.SnapUninstallString$\r$\n`
-          FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapQuietUninstallString)) { Set-ItemProperty -Path $$uKeyPath -Name 'QuietUninstallString' -Value $$cfg.SnapQuietUninstallString }$\r$\n`
-          FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapDisplayName)) { Set-ItemProperty -Path $$uKeyPath -Name 'DisplayName' -Value $$cfg.SnapDisplayName }$\r$\n`
-          FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapDisplayVersion)) { Set-ItemProperty -Path $$uKeyPath -Name 'DisplayVersion' -Value $$cfg.SnapDisplayVersion }$\r$\n`
-          FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapPublisher)) { Set-ItemProperty -Path $$uKeyPath -Name 'Publisher' -Value $$cfg.SnapPublisher }$\r$\n`
-          FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapDisplayIcon)) { Set-ItemProperty -Path $$uKeyPath -Name 'DisplayIcon' -Value $$cfg.SnapDisplayIcon }$\r$\n`
-          FileWrite $R9 `    Set-ItemProperty -Path $$uKeyPath -Name 'NoModify' -Value 1 -Type DWord$\r$\n`
-          FileWrite $R9 `    Set-ItemProperty -Path $$uKeyPath -Name 'NoRepair' -Value 1 -Type DWord$\r$\n`
-          FileWrite $R9 `  }$\r$\n`
-          FileWrite $R9 `} catch {$\r$\n`
-          FileWrite $R9 `  Rearm-Recovery$\r$\n`
-          FileWrite $R9 `  exit 1$\r$\n`
-          FileWrite $R9 `}$\r$\n`
-          FileWrite $R9 `Set-ItemProperty -Path $$regPath -Name 'Completed' -Value '1' -ErrorAction SilentlyContinue$\r$\n`
-          FileWrite $R9 `try { Remove-TreeSafe -Path $$rb -RemoveSelf $$true } catch {}$\r$\n`
-          FileWrite $R9 `Remove-ItemProperty -Path $$runOncePath -Name $$runOnceName -Force -ErrorAction SilentlyContinue$\r$\n`
-          FileWrite $R9 `Remove-Item -Path $$regPath -Recurse -Force -ErrorAction SilentlyContinue$\r$\n`
-          FileWrite $R9 `Remove-Item -LiteralPath $$PSCommandPath -Force -ErrorAction SilentlyContinue$\r$\n`
-          FileWrite $R9 `exit 0$\r$\n`
-          FileClose $R9
-        ${EndIf}
-        ${IfNot} ${Errors}
-          Push "${DSB_RECOVERY_SCRIPT_TMP}"
-          Call dsbGetFileSize
-          Pop $R6
-          ${If} $R6 != 0
-            StrCpy $R6 "${DSB_RECOVERY_SCRIPT_TMP}"
-            StrCpy $R7 "${DSB_RECOVERY_SCRIPT}"
-            StrCpy $R9 "0"
-            System::Call 'kernel32::MoveFileExW(w R6, w R7, i 0x9) i .R9'
-            ${If} $R9 != ""
-            ${AndIf} $R9 != "0"
-            ${AndIf} ${FileExists} "${DSB_RECOVERY_SCRIPT}"
-              ClearErrors
-              WriteRegStr HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}" 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${DSB_RECOVERY_SCRIPT}"'
-              ${IfNot} ${Errors}
-                StrCpy $dsbRecoveryArmed "1"
+                  ClearErrors
+                  WriteRegStr HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}" 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${DSB_RECOVERY_SCRIPT}"'
+                  ${IfNot} ${Errors}
+                    StrCpy $dsbRecoveryArmed "1"
+                  ${EndIf}
+                ${EndIf}
               ${EndIf}
             ${EndIf}
           ${EndIf}
@@ -429,8 +454,8 @@
       IfErrors rollbackBackupFailed
     ${Else}
       ; No pre-existing verified rollback exists and old install files could not
-      ; be read (e.g. locked/unreadable). If a registered or on-disk old install
-      ; exists, abort BEFORE uninstallOldVersion runs unprotected.
+      ; be read (e.g. locked/unreadable). If a registered (per-user or per-machine)
+      ; or on-disk old install exists, abort BEFORE uninstallOldVersion runs unprotected.
       StrCpy $R2 "0"
       ClearErrors
       ReadRegStr $R3 HKCU "${UNINSTALL_REGISTRY_KEY}" "UninstallString"
@@ -447,6 +472,27 @@
       ${If} $R2 == "0"
         ClearErrors
         ReadRegStr $R3 HKCU "${INSTALL_REGISTRY_KEY}" "InstallLocation"
+        ${If} $R3 != ""
+          StrCpy $R2 "1"
+        ${EndIf}
+      ${EndIf}
+      ${If} $R2 == "0"
+        ClearErrors
+        ReadRegStr $R3 HKLM "${UNINSTALL_REGISTRY_KEY}" "UninstallString"
+        ${If} $R3 != ""
+          StrCpy $R2 "1"
+        ${EndIf}
+      ${EndIf}
+      ${If} $R2 == "0"
+        ClearErrors
+        ReadRegStr $R3 HKLM "${UNINSTALL_REGISTRY_KEY}" "QuietUninstallString"
+        ${If} $R3 != ""
+          StrCpy $R2 "1"
+        ${EndIf}
+      ${EndIf}
+      ${If} $R2 == "0"
+        ClearErrors
+        ReadRegStr $R3 HKLM "${INSTALL_REGISTRY_KEY}" "InstallLocation"
         ${If} $R3 != ""
           StrCpy $R2 "1"
         ${EndIf}
@@ -779,6 +825,9 @@
       Push $R4
       Push $R5
       Push $R6
+      Push $R7
+      Push $R8
+      Push $R9
 
       StrCpy $R6 "0"
       ClearErrors
@@ -810,35 +859,61 @@
             FindClose $R3
           ${EndIf}
 
-          ; Confirm the directory is readable and has zero remaining entries.
-          ; On any readable Windows directory, FindFirst "$R0\*" succeeds without
-          ; error and yields "." before finishing. If FindFirst fails immediately
-          ; (e.g. ERROR_ACCESS_DENIED) or never enumerates ".", report failure ("0").
-          StrCpy $R5 "0"
-          StrCpy $R2 "0"
-          ClearErrors
-          FindFirst $R3 $R4 "$R0\*"
-          ${IfNot} ${Errors}
-          ${AndIf} $R3 != ""
-            ${DoWhile} $R4 != ""
-              ${If} $R4 == "."
-                StrCpy $R5 "1"
-              ${ElseIf} $R4 != ".."
-                StrCpy $R2 "1"
-                ${ExitDo}
+          ; Confirm the directory is readable and has zero remaining entries using
+          ; Win32 FindFirstFileW / FindNextFileW with ?e so mid-enumeration I/O
+          ; errors are distinguished from genuine ERROR_NO_MORE_FILES (18).
+          ; Only succeed ("1") after seeing "." with 0 non-dot entries and EOF=18.
+          System::Alloc 592
+          Pop $R7
+          ${If} $R7 != ""
+          ${AndIf} $R7 != "0"
+            StrCpy $R8 "$R0\*"
+            StrCpy $R3 "-1"
+            System::Call 'kernel32::FindFirstFileW(w R8, p R7) p .R3 ?e'
+            Pop $R9
+            ${If} $R3 != ""
+            ${AndIf} $R3 != "0"
+            ${AndIf} $R3 != "-1"
+              StrCpy $R5 "0"
+              StrCpy $R2 "0"
+              StrCpy $R9 "0"
+              ${Do}
+                StrCpy $R4 ""
+                System::Call '*$R7(i, i, i, i, i, i, i, i, i, i, i, &w260.R4)'
+                ${If} $R4 == "."
+                  StrCpy $R5 "1"
+                ${ElseIf} $R4 != ".."
+                  StrCpy $R2 "1"
+                  ${ExitDo}
+                ${EndIf}
+                StrCpy $R1 "0"
+                System::Call 'kernel32::FindNextFileW(p R3, p R7) i .R1 ?e'
+                Pop $R8
+                ${If} $R1 == 0
+                ${OrIf} $R1 == ""
+                  ${If} $R1 == 0
+                  ${AndIf} $R8 == 18
+                    StrCpy $R9 "1"
+                  ${EndIf}
+                  ${ExitDo}
+                ${EndIf}
+              ${Loop}
+              System::Call 'kernel32::FindClose(p R3)'
+              ${If} $R5 == "1"
+              ${AndIf} $R2 == "0"
+              ${AndIf} $R9 == "1"
+                StrCpy $R6 "1"
               ${EndIf}
-              FindNext $R3 $R4
-            ${Loop}
-            FindClose $R3
-          ${EndIf}
-          ${If} $R5 == "1"
-          ${AndIf} $R2 == "0"
-            StrCpy $R6 "1"
+            ${EndIf}
+            System::Free $R7
           ${EndIf}
         ${EndIf}
       ${EndIf}
 
       StrCpy $R0 $R6
+      Pop $R9
+      Pop $R8
+      Pop $R7
       Pop $R6
       Pop $R5
       Pop $R4
