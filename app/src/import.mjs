@@ -1,6 +1,7 @@
 // The first-run import: a copy of the Bot team in the user's own DSH home. It only reads there.
+import { execFileSync } from 'node:child_process'
 import { homedir, hostname } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { parseSessionFormatLogFilename } from '@deepseek-ai/dsh-session-format'
 import { sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
 import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
@@ -10,7 +11,7 @@ import { copyTree, disk, within } from './copy-tree.mjs'
 
 export { within }
 
-const { existsSync, readdirSync, readFileSync, statSync } = disk
+const { closeSync, existsSync, openSync, readdirSync, readFileSync, statSync } = disk
 const { chmod, cp, lstat, mkdir, readdir, readFile, rename, rm, writeFile } = disk.promises
 
 // The rows of a profile patch that hold model settings: DeepSeek's API and account, other
@@ -81,21 +82,116 @@ function modelProfiles(from) {
 
 /**
  * Whether a running DSH holds the team, by the rule of ds-bot's own lock (src/host/home-lock.js):
- * the holder bumps the lock's mtime, so a stale lock is a holder that is gone, even when its pid
- * now belongs to another process.
+ * the holder bumps the lock's mtime, so a stale lock is a holder that is gone. One exception keeps
+ * a stalled holder safe: a same-host lock that records the kernel identity of its holder's process
+ * (`pidStart`) is still in use when the pid is alive and the identity matches — the heartbeat only
+ * stopped because the process cannot run (heavy load, a machine just woken), and the import must
+ * not copy a team its owner still writes. An identity that does not match means the pid was reused
+ * after the holder died, and the lock is free. A lock without an identity (written before they
+ * existed) keeps the old rule: stale means gone.
  */
-export function teamInUse(from, { host = hostname(), now = Date.now(), isAlive = pidAlive } = {}) {
+export function teamInUse(from, { host = hostname(), now = Date.now(), isAlive = pidAlive, platform = process.platform, processStart = processStartDefault, guardAlive } = {}) {
   const path = join(from, 'bot', 'state.lock')
   const lock = statSync(path, { throwIfNoEntry: false })
-  if (lock === undefined || now - lock.mtimeMs >= LOCK_STALE_MS) return false
+  if (lock === undefined) return false
+  const fresh = now - lock.mtimeMs < LOCK_STALE_MS
+  if (fresh) {
+    let holder
+    try {
+      holder = JSON.parse(readFileSync(path, 'utf8'))
+    } catch {
+      // Being written right now.
+      return true
+    }
+    return holder?.host !== host || isAlive(holder.pid)
+  }
+  // The heartbeat stopped. On this machine a recorded process identity can still prove the
+  // holder is only stalled; without one the old rule applies and no process is asked at all.
   let holder
   try {
     holder = JSON.parse(readFileSync(path, 'utf8'))
   } catch {
-    // Being written right now.
-    return true
+    return false
   }
-  return holder?.host !== host || isAlive(holder.pid)
+  if (holder?.host !== host || typeof holder.pid !== 'number') return false
+  const startOf = (pid) => {
+    try {
+      const start = processStart(platform, pid)
+      return typeof start === 'string' && start !== '' ? start : undefined
+    } catch {
+      return undefined
+    }
+  }
+  if (typeof holder.pidStart === 'string' && holder.pidStart !== '') {
+    if (!isAlive(holder.pid)) return false
+    const start = startOf(holder.pid)
+    if (start !== undefined) return start === holder.pidStart
+  }
+  // Windows holders keep a guard file open instead of recording pidStart. This probe only
+  // reads: it must never delete the file, so an import cannot disarm the lock it checks.
+  if (typeof holder.guard === 'string' && guardNamePattern(basename(path)).test(holder.guard)) {
+    const probe = guardAlive ?? (platform === 'win32' ? peekGuardFile : () => undefined)
+    if (!isAlive(holder.pid)) return false
+    if (probe(join(dirname(path), holder.guard)) === true) return true
+  }
+  return false
+}
+
+// The 22nd field of /proc/<pid>/stat, the process start time in clock ticks since boot; the
+// command in parentheses may itself contain spaces and closing parentheses, so the fields
+// after it count from the LAST ')'. Same as in ds-bot's src/host/home-lock.js.
+export function procStatStart(stat, pid) {
+  if (typeof stat !== 'string' || !stat.startsWith(`${pid} (`)) return undefined
+  const close = stat.lastIndexOf(')')
+  if (close === -1) return undefined
+  const fields = stat.slice(close + 1).trim().split(/\s+/)
+  const start = fields[19]
+  return start !== undefined && /^\d+$/.test(start) ? start : undefined
+}
+
+// `ps -o lstart=` prints one line with the process start time; a dead or foreign pid makes ps
+// print nothing and exit nonzero. Same as in ds-bot's src/host/home-lock.js.
+export function psLstart(output) {
+  const trimmed = output.trim()
+  return trimmed === '' ? undefined : trimmed
+}
+
+function processStartDefault(platform, pid) {
+  try {
+    if (platform === 'linux' || platform === 'android') {
+      return procStatStart(readFileSync(`/proc/${pid}/stat`, 'utf8'), pid)
+    }
+    if (platform === 'darwin') {
+      const output = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+        encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'],
+        env: { ...process.env, LC_ALL: 'C' },
+      })
+      return psLstart(output)
+    }
+  } catch {}
+  return undefined
+}
+
+// A guard file name is always `<lock basename>.<uuid>.alive` in the lock's own directory;
+// anything else in a corrupt lock is not a guard. Same as in ds-bot's src/host/home-lock.js.
+const guardNamePattern = (lockBase) => new RegExp(
+  `^${lockBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.alive$`,
+)
+
+// The read-only counterpart of home-lock.js's guard probe: a file a live process holds open
+// resists being opened for writing on Windows, so EPERM/EBUSY/EACCES means the holder's kernel
+// handle is still there. Anything else — gone, or openable — says nothing the heartbeat would
+// not, and the import keeps the old rule. It never unlinks.
+function peekGuardFile(path) {
+  let fd
+  try {
+    fd = openSync(path, 'r+')
+  } catch (error) {
+    if (error?.code === 'EBUSY' || error?.code === 'EPERM' || error?.code === 'EACCES') return true
+    return undefined
+  }
+  try { closeSync(fd) } catch {}
+  return undefined
 }
 
 function pidAlive(pid) {

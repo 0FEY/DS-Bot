@@ -12,7 +12,7 @@ import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
 import { load } from 'js-yaml'
 import { parse } from 'yaml'
 import { disk } from '../src/copy-tree.mjs'
-import { copySessions, findTeam, importTeam, restoreSessions, sessionDirs, sessionIdsOf, teamInUse, teamSizes, userDshHome } from '../src/import.mjs'
+import { copySessions, findTeam, importTeam, procStatStart, psLstart, restoreSessions, sessionDirs, sessionIdsOf, teamInUse, teamSizes, userDshHome } from '../src/import.mjs'
 
 const write = (path, text) => {
   mkdirSync(dirname(path), { recursive: true })
@@ -872,6 +872,57 @@ describe('finding the team', () => {
     const asked = []
     assert.equal(teamInUse(from, { host: 'here', now: at + 120_000, isAlive: (pid) => { asked.push(pid); return true } }), false)
     assert.deepEqual(asked, [])
+  })
+
+  // #2549: a stalled holder is not a dead one. A stale lock whose recorded process identity
+  // still matches the pid's kernel start time is in use; a mismatch means the pid was reused.
+  test('a stale lock whose process identity still matches is in use, a reused pid is not', () => {
+    const lock = join(from, 'bot', 'state.lock')
+    write(lock, JSON.stringify({ pid: 4242, host: 'here', pidStart: 'start-of-4242' }))
+    const at = statSync(lock).mtimeMs
+    const stale = at + 120_000
+    const same = { host: 'here', now: stale, isAlive: () => true, processStart: (platform, pid) => pid === 4242 ? 'start-of-4242' : undefined }
+    assert.equal(teamInUse(from, same), true, 'a stalled but alive holder still owns the team')
+    const reused = { ...same, processStart: () => 'start-of-the-reuser' }
+    assert.equal(teamInUse(from, reused), false, 'the pid now belongs to another process')
+    const opaque = { ...same, processStart: () => undefined }
+    assert.equal(teamInUse(from, opaque), false, 'no identity to be read keeps the old rule')
+    const dead = { ...same, isAlive: () => false }
+    assert.equal(teamInUse(from, dead), false, 'a dead pid is gone whatever the identity')
+    const elsewhere = { ...same, host: 'other-machine' }
+    assert.equal(teamInUse(from, elsewhere), false, 'a stale lock of another machine stays gone')
+    write(lock, JSON.stringify({ pid: 4242, host: 'here', pidStart: 'start-of-4242' }))
+    assert.equal(teamInUse(from, { ...same, now: statSync(lock).mtimeMs + 59_000 }), true, 'a fresh lock is in use as before')
+  })
+
+  test('a guard the kernel still holds keeps a stale Windows lock in use, and the probe never deletes it', () => {
+    const lock = join(from, 'bot', 'state.lock')
+    const uuid = '12345678-1234-1234-1234-123456789abc'
+    const guard = `state.lock.${uuid}.alive`
+    write(lock, JSON.stringify({ pid: 4242, host: 'here', guard }))
+    const guardFile = join(from, 'bot', guard)
+    write(guardFile, '')
+    const at = statSync(lock).mtimeMs
+    const held = { host: 'here', now: at + 120_000, isAlive: () => true, platform: 'win32', guardAlive: () => true }
+    assert.equal(teamInUse(from, held), true, 'a held guard means a stalled but alive holder')
+    assert.equal(existsSync(guardFile), true, 'the probe is read-only')
+    const gone = { ...held, guardAlive: () => undefined }
+    assert.equal(teamInUse(from, gone), false, 'no sign of life keeps the old rule')
+    const hostile = { ...held }
+    write(lock, JSON.stringify({ pid: 4242, host: 'here', guard: '../../etc/passwd' }))
+    const probed = []
+    assert.equal(teamInUse(from, { ...hostile, guardAlive: (file) => { probed.push(file); return true } }), false)
+    assert.deepEqual(probed, [], 'a guard that is not the lock exact companion is never probed')
+    rmSync(guardFile, { force: true })
+  })
+
+  test('procStatStart and psLstart read process identities as the host lock does', () => {
+    const tail = ' S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 424242 19 20'
+    assert.equal(procStatStart(`101 (node)${tail}`, 101), '424242')
+    assert.equal(procStatStart(`101 (DS Bot (v2))${tail}`, 101), '424242')
+    assert.equal(procStatStart(`101 (node)${tail}`, 102), undefined)
+    assert.equal(psLstart('Wed Dec  3 10:20:30 2025    \n'), 'Wed Dec  3 10:20:30 2025')
+    assert.equal(psLstart('\n'), undefined)
   })
 
   test('reads DSH_HOME as DSH does', () => {
