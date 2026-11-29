@@ -3029,6 +3029,14 @@ export const KO = {
   "Proxy address": "프록시 주소",
   "Bypass": "우회 목록",
   "Invalid proxy address": "유효하지 않은 프록시 주소입니다",
+  "Engine settings are read-only in this profile.": "이 프로필의 엔진 설정은 읽기 전용입니다.",
+  "Overridden by {fields}": "{fields}에 의해 재정의됨",
+  "Managed by environment": "환경 변수로 관리됨",
+  "Managed in Models": "모델 설정에서 관리됨",
+  "Engine diagnostics": "엔진 진단",
+  "Credential name": "자격 증명 이름",
+  "Custom endpoint": "사용자 지정 엔드포인트",
+  "Enter letters, numbers, and underscores only": "영문자, 숫자, 밑줄만 입력하세요",
 }
 
 export const HOST_ERRORS_KO = [

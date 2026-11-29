@@ -12,6 +12,9 @@ const MAX_SPEC_LENGTH = 500
 const AGENT_PRESET_SETTINGS_NS = 'agent-preset-registry'
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype'])
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
+const CREDENTIAL_REF_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
+const MAX_CREDENTIAL_REFS = 16
+const MAX_CREDENTIAL_VALUE_BYTES = 16 * 1024
 const APP_BOOT_MODULE = '@deepseek-ai/dsh-app-boot'
 const CORE_DS_BOT_BUNDLES = new Set(['ds-bot', '@deepseek-ai/ds-bot', 'dsbot-engine', '@deepseek-ai/dsh-base'])
 const MAX_PKG_JSON_BYTES = 256 * 1024
@@ -294,28 +297,218 @@ export function install(rt) {
     return map
   }
 
+  function safeService(name) {
+    if (typeof ctx.get === 'function') return ctx.get(name)
+    return ctx[name]
+  }
+
   function settingsService() {
-    return ctx.get?.('settings') ?? ctx.settings
+    return safeService('settings')
   }
 
   function accountService() {
-    return ctx.get?.('deepseekAccount') ?? ctx.deepseekAccount
+    return safeService('deepseekAccount')
   }
 
   function pluginManagerService() {
-    return ctx.get?.('pluginManager') ?? ctx.pluginManager
+    return safeService('pluginManager')
   }
 
   function agentPresetsService() {
-    return ctx.get?.('agentPresets') ?? ctx.agentPresets
+    return safeService('agentPresets')
   }
 
   function webService() {
-    return ctx.get?.('web') ?? ctx.web
+    return safeService('web')
   }
 
   function llmService() {
-    return ctx.get?.('llm') ?? ctx.llm
+    return safeService('llm')
+  }
+
+  function credentialsService() {
+    return safeService('credentials')
+  }
+
+  function validateCredentialRef(raw) {
+    const ref = typeof raw === 'string' ? raw.trim() : ''
+    if (!CREDENTIAL_REF_RE.test(ref)) throw invalid('A valid credential reference is required')
+    return ref
+  }
+
+  const providerKeyRefFor = provider => `${String(provider).toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`
+
+  function addValidRef(set, raw) {
+    if (typeof raw !== 'string') return
+    const trimmed = raw.trim()
+    if (CREDENTIAL_REF_RE.test(trimmed)) set.add(trimmed)
+  }
+
+  function schemaDefaultOf(schema, key) {
+    if (!schema || typeof schema !== 'object') return undefined
+    const refs = schema.refs
+    const at = node => (typeof node === 'number' || typeof node === 'string' ? refs?.[String(node)] : node)
+    const root = at(schema.uid ?? schema)
+    const dict = root?.dict ?? (Array.isArray(root?.list) ? root.list.map(at).find(item => item?.dict)?.dict : undefined)
+    const field = at(dict?.[key])
+    return typeof field?.meta?.default === 'string' ? field.meta.default.trim() : undefined
+  }
+
+  function collectSchemaCredentialDefaults(schema, out) {
+    if (!schema || typeof schema !== 'object') return
+    const refs = schema.refs
+    const at = node => (typeof node === 'number' || typeof node === 'string' ? refs?.[String(node)] : node)
+    const seen = new Set()
+    const walk = (rawNode, depth) => {
+      if (depth > 6) return
+      const node = at(rawNode)
+      if (!node || typeof node !== 'object' || seen.has(node)) return
+      seen.add(node)
+      if (node.meta?.role === 'credential-ref' && typeof node.meta?.default === 'string') {
+        addValidRef(out, node.meta.default)
+      }
+      if (node.dict && typeof node.dict === 'object') {
+        for (const child of Object.values(node.dict)) walk(child, depth + 1)
+      }
+      if (Array.isArray(node.list)) {
+        for (const child of node.list) walk(child, depth + 1)
+      }
+      if (node.inner) walk(node.inner, depth + 1)
+    }
+    walk(schema.uid ?? schema, 0)
+  }
+
+  function collectObjApiKeyEnvs(node, out, depth = 0) {
+    if (!node || typeof node !== 'object' || depth > 5) return
+    if (Array.isArray(node)) {
+      for (const item of node) collectObjApiKeyEnvs(item, out, depth + 1)
+      return
+    }
+    for (const [key, val] of Object.entries(node)) {
+      if (typeof val === 'string' && /apikeyenv$/i.test(key)) {
+        addValidRef(out, val)
+      } else if (val && typeof val === 'object') {
+        collectObjApiKeyEnvs(val, out, depth + 1)
+      }
+    }
+  }
+
+  const WEB_CREDENTIAL_FIELDS = {
+    'web-search-deepseek': ['apiKeyEnv'],
+    'web-deepseek-api': ['searchApiKeyEnv', 'fetchApiKeyEnv'],
+  }
+
+  async function webCredentialPolicy() {
+    const staticDefaults = new Set()
+    const configured = new Set()
+    const modelRefs = new Set()
+
+    const settings = settingsService()
+    let descriptors = []
+    if (settings && typeof settings.describe === 'function') {
+      try {
+        const listed = settings.describe({ redactSecrets: true })
+        if (Array.isArray(listed)) descriptors = listed
+      } catch {}
+    }
+
+    for (const desc of descriptors) {
+      const ns = String(desc?.ns ?? '')
+      const webFields = WEB_CREDENTIAL_FIELDS[ns]
+      if (webFields) {
+        for (const field of webFields) {
+          addValidRef(staticDefaults, schemaDefaultOf(desc?.schema, field))
+          addValidRef(staticDefaults, desc?.base?.[field])
+          addValidRef(configured, desc?.value?.[field])
+        }
+        continue
+      }
+      // Every non-web-search namespace's credential refs (e.g. llm-deepseek-api-key, llm-pi-ai)
+      // are owned by that component and must never be mutated through web-search settings.
+      collectSchemaCredentialDefaults(desc?.schema, modelRefs)
+      collectObjApiKeyEnvs(desc?.value, modelRefs)
+      collectObjApiKeyEnvs(desc?.base, modelRefs)
+      collectObjApiKeyEnvs(desc?.user, modelRefs)
+      if (ns === 'llm-pi-ai') {
+        for (const layer of [desc?.value?.providers, desc?.base?.providers, desc?.user?.providers]) {
+          if (!layer || typeof layer !== 'object') continue
+          for (const id of Object.keys(layer)) addValidRef(modelRefs, providerKeyRefFor(id))
+        }
+      }
+    }
+
+    const llm = llmService()
+    if (llm && typeof llm.listConfigurableProviders === 'function') {
+      try {
+        for (const entry of llm.listConfigurableProviders() ?? []) {
+          if (typeof entry?.provider === 'string' && entry.provider.trim() !== '') {
+            addValidRef(modelRefs, providerKeyRefFor(entry.provider.trim()))
+          }
+          for (const env of entry?.nativeAuth?.env ?? []) addValidRef(modelRefs, env)
+          for (const env of entry?.baseURLEnv ?? []) addValidRef(modelRefs, env)
+        }
+      } catch {}
+    }
+    if (llm && typeof llm.listProviders === 'function') {
+      try {
+        for (const provider of llm.listProviders() ?? []) {
+          if (typeof provider?.id === 'string' && provider.id.trim() !== '') {
+            addValidRef(modelRefs, providerKeyRefFor(provider.id.trim()))
+          }
+        }
+      } catch {}
+    }
+    if (typeof rt.cachedCatalog === 'function') {
+      try {
+        for (const entry of rt.cachedCatalog() ?? []) {
+          if (typeof entry?.provider === 'string' && entry.provider.trim() !== '') {
+            addValidRef(modelRefs, providerKeyRefFor(entry.provider.trim()))
+          }
+        }
+      } catch {}
+    }
+
+    const creds = credentialsService()
+    if (creds && typeof creds.listRecords === 'function') {
+      try {
+        for (const record of await creds.listRecords() ?? []) {
+          const key = typeof record?.key === 'string' ? record.key : ''
+          const scope = key.includes('/') ? key.slice(0, key.indexOf('/')) : ''
+          const id = key.includes('/') ? key.slice(key.indexOf('/') + 1) : ''
+          if (/^(?:llm|model|provider|deepseek-account)/i.test(scope)) {
+            addValidRef(modelRefs, record?.ref)
+            addValidRef(modelRefs, record?.env)
+            if (id) addValidRef(modelRefs, providerKeyRefFor(id))
+          }
+        }
+      } catch {}
+    }
+
+    return { staticDefaults, configured, modelRefs }
+  }
+
+  function checkWebCredentialAccess(ref, policy, { forWrite }) {
+    const inStatic = policy.staticDefaults.has(ref)
+    const inConfigured = policy.configured.has(ref)
+    if (!inStatic && !inConfigured) {
+      throw refused(`Credential reference "${ref}" is not managed by web search settings`)
+    }
+    if (policy.modelRefs.has(ref)) {
+      if (forWrite || !inStatic) {
+        throw refused(`Credential "${ref}" is managed by model settings. Update it in Settings → Models.`)
+      }
+      return { managedBy: 'models' }
+    }
+    return { managedBy: null }
+  }
+
+  function cleanCredentialInfo(info, extra = {}) {
+    return {
+      configured: Boolean(info?.configured),
+      writable: extra.managedBy === 'models' ? false : info?.writable !== false,
+      ...(typeof info?.source === 'string' && info.source !== '' ? { source: info.source } : {}),
+      ...(extra.managedBy ? { managedBy: extra.managedBy } : {}),
+    }
   }
 
   function cleanWebProvider(provider) {
@@ -327,7 +520,7 @@ export function install(rt) {
   }
 
   function profileContextService() {
-    return ctx.get?.('profileContext') ?? ctx.profileContext ?? null
+    return safeService('profileContext') ?? null
   }
 
   function resolveUiPluginsPath() {
@@ -796,6 +989,78 @@ export function install(rt) {
           search: Array.isArray(raw?.search) ? raw.search.map(cleanWebProvider).filter(p => p.id !== '') : [],
           fetch: Array.isArray(raw?.fetch) ? raw.fetch.map(cleanWebProvider).filter(p => p.id !== '') : [],
         }
+      }
+      case 'credentials-describe': {
+        const creds = credentialsService()
+        if (creds === undefined || typeof creds.describe !== 'function') {
+          return { available: false, views: {} }
+        }
+        const rawRefs = Array.isArray(body.refs) ? body.refs : (body.ref !== undefined ? [body.ref] : [])
+        if (rawRefs.length === 0 || rawRefs.length > MAX_CREDENTIAL_REFS) {
+          throw invalid('Credential describe requires 1 to 16 references')
+        }
+        const unique = [...new Set(rawRefs.map(validateCredentialRef))]
+        const policy = await webCredentialPolicy()
+        const accessByRef = new Map()
+        for (const ref of unique) {
+          accessByRef.set(ref, checkWebCredentialAccess(ref, policy, { forWrite: false }))
+        }
+        const views = {}
+        for (const ref of unique) {
+          const info = await creds.describe(ref)
+          views[ref] = cleanCredentialInfo(info, accessByRef.get(ref))
+        }
+        return { available: true, views }
+      }
+      case 'credentials-set': {
+        writeCheck()
+        const settings = settingsService()
+        if (settings !== undefined && !settings.writable) {
+          throw refused('Engine settings are read-only in this profile')
+        }
+        const creds = credentialsService()
+        if (creds === undefined || typeof creds.set !== 'function') {
+          throw refused('Credential storage is not available on this host')
+        }
+        const ref = validateCredentialRef(body.ref)
+        const policy = await webCredentialPolicy()
+        checkWebCredentialAccess(ref, policy, { forWrite: true })
+        const value = typeof body.value === 'string' ? body.value.trim() : ''
+        if (value === '' || Buffer.byteLength(value, 'utf8') > MAX_CREDENTIAL_VALUE_BYTES) {
+          throw invalid('A non-empty credential value is required')
+        }
+        if (typeof creds.describe === 'function') {
+          const current = await creds.describe(ref)
+          if (current?.writable === false) {
+            throw refused(`Credential "${ref}" is managed externally and cannot be modified here`)
+          }
+        }
+        await creds.set(ref, value)
+        const info = typeof creds.describe === 'function' ? await creds.describe(ref) : { configured: true, writable: true }
+        return { ref, ...cleanCredentialInfo(info) }
+      }
+      case 'credentials-unset': {
+        writeCheck()
+        const settings = settingsService()
+        if (settings !== undefined && !settings.writable) {
+          throw refused('Engine settings are read-only in this profile')
+        }
+        const creds = credentialsService()
+        if (creds === undefined || typeof creds.unset !== 'function') {
+          throw refused('Credential storage is not available on this host')
+        }
+        const ref = validateCredentialRef(body.ref)
+        const policy = await webCredentialPolicy()
+        checkWebCredentialAccess(ref, policy, { forWrite: true })
+        if (typeof creds.describe === 'function') {
+          const current = await creds.describe(ref)
+          if (current?.writable === false || current?.source === 'env') {
+            throw refused(`Credential "${ref}" is managed externally and cannot be cleared here`)
+          }
+        }
+        await creds.unset(ref)
+        const info = typeof creds.describe === 'function' ? await creds.describe(ref) : { configured: false, writable: true }
+        return { ref, ...cleanCredentialInfo(info) }
       }
       case 'model-catalog': {
         const llm = llmService()

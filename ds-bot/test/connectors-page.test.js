@@ -590,3 +590,55 @@ test('BotConnectors reflects mail.offFor and preserves other Bots when toggling 
   mailSwitch().props.onClick()
   assert.deepEqual(structuredClone(calls), [{ id: 'mail', patch: { offFor: ['b1'] } }])
 })
+
+test('ConnectorsPage disables ConnectorRow actions in detail and connected views when readOnly', () => {
+  const calls = []
+  const actions = {
+    connectorConnect: (id) => { calls.push(['connect', id]); return Promise.resolve() },
+    connectorDisconnect: (id) => { calls.push(['disconnect', id]); return Promise.resolve() },
+    connectorSet: (id, patch) => { calls.push(['set', id, patch]); return Promise.resolve() },
+  }
+  const github = {
+    id: 'github',
+    name: 'GitHub',
+    category: 'dev',
+    state: 'off',
+    auth: { kind: 'oauth', token: true, client: { id: 'cid' } },
+  }
+  const slack = {
+    id: 'slack',
+    name: 'Slack',
+    category: 'work',
+    state: 'ready',
+    readOnly: false,
+  }
+  slots.length = 0
+  renderPage({
+    roster: {
+      readOnly: 'Another window holds this team',
+      connectors: { connectors: [github, slack], mail: { accounts: [] } },
+    },
+    actions,
+  })
+  // Click GitHub tile to open its detail view (renders ConnectorRow).
+  const tileMain = collect(n => n.type === 'button' && n.props?.className === 'bt-app-main' && flatten(n).join('').includes('GitHub'))[0]
+  assert.ok(tileMain, 'GitHub tile opens detail')
+  tileMain.props.onClick()
+  const connectBtn = collect(n => n.type === 'button' && flatten(n).join('') === 'Connect')[0]
+  const tokenBtn = collect(n => n.type === 'button' && flatten(n).join('') === 'Use a token instead')[0]
+  assert.ok(connectBtn, 'detail Connect button rendered')
+  assert.equal(connectBtn.props.disabled, true, 'detail Connect button disabled in read-only mode')
+  assert.equal(tokenBtn?.props.disabled, true, 'Use a token instead disabled in read-only mode')
+  connectBtn.props.onClick?.()
+  tokenBtn?.props.onClick?.()
+  assert.deepEqual(calls, [], 'read-only detail actions never fire host calls')
+
+  // Direct ConnectorRow for a ready connector also disables Disconnect and Read-only switch.
+  slots.length = 0
+  active = () => expand(ConnectorRow({ connector: slack, actions, readOnly: true }))
+  rerender()
+  const disconnectBtn = collect(n => n.type === 'button' && flatten(n).join('') === 'Disconnect')[0]
+  const roSwitch = collect(n => n.props?.role === 'switch')[0]
+  assert.equal(disconnectBtn?.props.disabled, true, 'Disconnect disabled in read-only mode')
+  assert.equal(roSwitch?.props.disabled, true, 'Read-only switch disabled in read-only mode')
+})

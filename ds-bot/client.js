@@ -3194,6 +3194,14 @@ var init_zh = __esm({
       "Local": "本地",
       "Open config file": "打开配置文件",
       "Open folder": "打开文件夹",
+      "Engine settings are read-only in this profile.": "当前配置的引擎设置为只读。",
+      "Overridden by {fields}": "已被 {fields} 覆盖",
+      "Managed by environment": "由环境变量管理",
+      "Managed in Models": "在模型设置中管理",
+      "Engine diagnostics": "引擎诊断",
+      "Credential name": "凭据名称",
+      "Custom endpoint": "自定义端点",
+      "Enter letters, numbers, and underscores only": "只能输入字母、数字和下划线",
       "Saved but currently unavailable": "已保存但当前不可用",
       "Currently unavailable": "当前不可用",
       "Settings changed elsewhere. Discard your changes and try again.": "设置已在别处更改。请放弃当前修改后重试。"
@@ -6307,7 +6315,15 @@ var init_ja = __esm({
       "No proxy": "直接接続",
       "Proxy address": "プロキシアドレス",
       "Bypass": "バイパス",
-      "Invalid proxy address": "無効なプロキシアドレスです"
+      "Invalid proxy address": "無効なプロキシアドレスです",
+      "Engine settings are read-only in this profile.": "このプロファイルのエンジン設定は読み取り専用です。",
+      "Overridden by {fields}": "{fields} により上書き済み",
+      "Managed by environment": "環境変数で管理",
+      "Managed in Models": "モデル設定で管理",
+      "Engine diagnostics": "エンジン診断",
+      "Credential name": "認証情報名",
+      "Custom endpoint": "カスタムエンドポイント",
+      "Enter letters, numbers, and underscores only": "英数字とアンダースコアのみ入力してください"
     };
     HOST_ERRORS_JA = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "これらの外観設定はこのコンピューターでのみ変更できます: $1"],
@@ -10090,7 +10106,15 @@ var init_ko = __esm({
       "No proxy": "직접 연결",
       "Proxy address": "프록시 주소",
       "Bypass": "우회 목록",
-      "Invalid proxy address": "유효하지 않은 프록시 주소입니다"
+      "Invalid proxy address": "유효하지 않은 프록시 주소입니다",
+      "Engine settings are read-only in this profile.": "이 프로필의 엔진 설정은 읽기 전용입니다.",
+      "Overridden by {fields}": "{fields}에 의해 재정의됨",
+      "Managed by environment": "환경 변수로 관리됨",
+      "Managed in Models": "모델 설정에서 관리됨",
+      "Engine diagnostics": "엔진 진단",
+      "Credential name": "자격 증명 이름",
+      "Custom endpoint": "사용자 지정 엔드포인트",
+      "Enter letters, numbers, and underscores only": "영문자, 숫자, 밑줄만 입력하세요"
     };
     HOST_ERRORS_KO = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "이러한 모양 설정은 이 컴퓨터에서만 변경할 수 있습니다: $1"],
@@ -13874,7 +13898,15 @@ var init_es = __esm({
       "No proxy": "Sin proxy",
       "Proxy address": "Dirección del proxy",
       "Bypass": "Omitir para",
-      "Invalid proxy address": "Dirección de proxy no válida"
+      "Invalid proxy address": "Dirección de proxy no válida",
+      "Engine settings are read-only in this profile.": "Los ajustes del motor son de solo lectura en este perfil.",
+      "Overridden by {fields}": "Anulado por {fields}",
+      "Managed by environment": "Gestionado por el entorno",
+      "Managed in Models": "Gestionado en Modelos",
+      "Engine diagnostics": "Diagnóstico del motor",
+      "Credential name": "Nombre de credencial",
+      "Custom endpoint": "Endpoint personalizado",
+      "Enter letters, numbers, and underscores only": "Usa solo letras, números y guiones bajos"
     };
     HOST_ERRORS_ES = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Estos ajustes de apariencia solo se pueden cambiar en este ordenador: $1"],
@@ -17614,7 +17646,15 @@ var init_fr = __esm({
       "No proxy": "Sans proxy",
       "Proxy address": "Adresse du proxy",
       "Bypass": "Ignorer pour",
-      "Invalid proxy address": "Adresse de proxy invalide"
+      "Invalid proxy address": "Adresse de proxy invalide",
+      "Engine settings are read-only in this profile.": "Les paramètres du moteur sont en lecture seule dans ce profil.",
+      "Overridden by {fields}": "Remplacé par {fields}",
+      "Managed by environment": "Géré par l'environnement",
+      "Managed in Models": "Géré dans Modèles",
+      "Engine diagnostics": "Diagnostics du moteur",
+      "Credential name": "Nom de l’identifiant",
+      "Custom endpoint": "Point de terminaison personnalisé",
+      "Enter letters, numbers, and underscores only": "Utilisez uniquement des lettres, des chiffres et des underscores"
     };
     HOST_ERRORS_FR = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Ces réglages d’apparence ne peuvent être modifiés que sur cet ordinateur : $1"],
@@ -21397,7 +21437,15 @@ var init_de = __esm({
       "No proxy": "Kein Proxy",
       "Proxy address": "Proxy-Adresse",
       "Bypass": "Umgehen für",
-      "Invalid proxy address": "Ungültige Proxy-Adresse"
+      "Invalid proxy address": "Ungültige Proxy-Adresse",
+      "Engine settings are read-only in this profile.": "Engine-Einstellungen sind in diesem Profil schreibgeschützt.",
+      "Overridden by {fields}": "Überschrieben durch {fields}",
+      "Managed by environment": "Durch Umgebung verwaltet",
+      "Managed in Models": "In Modellen verwaltet",
+      "Engine diagnostics": "Engine-Diagnose",
+      "Credential name": "Name der Zugangsdaten",
+      "Custom endpoint": "Benutzerdefinierter Endpunkt",
+      "Enter letters, numbers, and underscores only": "Nur Buchstaben, Ziffern und Unterstriche eingeben"
     };
     HOST_ERRORS_DE = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Diese Darstellungseinstellungen können nur auf diesem Computer geändert werden: $1"],
@@ -47817,7 +47865,7 @@ var openSignIn = (win, id, view) => {
   }
   win.close();
 };
-function ConnectorRow({ connector, actions }) {
+function ConnectorRow({ connector, actions, readOnly = false }) {
   const [form, setForm] = (0, import_react34.useState)(null);
   const [busy, setBusy] = (0, import_react34.useState)(false);
   const [error, setError] = (0, import_react34.useState)(null);
@@ -47833,19 +47881,24 @@ function ConnectorRow({ connector, actions }) {
   };
   const on = connector.state !== "off" && connector.state !== "needs-client";
   const pending = connector.pending;
+  const locked = busy || readOnly;
   const row = (0, import_react34.useRef)(null);
   useMorph(row, `${form}:${error !== null}:${connector.state}:${pending?.kind ?? ""}`);
   const signIn = () => {
+    if (readOnly) return;
     const win = reserveWindow();
     void run2(actions.connectorConnect(connector.id, {}), (view) => openSignIn(win, connector.id, view), () => win.close());
   };
   const connect = () => {
+    if (readOnly) return void 0;
     if (connector.auth?.kind === "none") return void run2(actions.connectorConnect(connector.id, {}));
     if (connector.auth?.kind === "key") return setForm("token");
     if (connector.auth?.kind === "oauth") return connector.auth.client?.id || !connector.auth.token ? signIn() : setForm("token");
     return void 0;
   };
-  const button = (label, onClick) => (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick }, label);
+  const button = (label, onClick) => (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: locked, onClick: () => {
+    if (!readOnly) onClick();
+  } }, label);
   let actionsNode = null;
   if (pending || form || connector.state === "needs-client") actionsNode = null;
   else if (connector.state === "needs-sign-in") actionsNode = [button(t("Sign in again"), signIn), button(t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id)))];
@@ -47853,10 +47906,14 @@ function ConnectorRow({ connector, actions }) {
   else if (on) actionsNode = button(connector.custom ? t("Remove") : t("Disconnect"), () => void run2(actions.connectorDisconnect(connector.id)));
   else {
     actionsNode = [
-      connector.auth?.kind === "oauth" && connector.auth.token === true && connector.auth.client?.id ? (0, import_react34.createElement)("button", { key: "token", type: "button", className: "bt-connector-link", disabled: busy, onClick: () => setForm("token") }, t("Use a token instead")) : null,
-      (0, import_react34.createElement)("button", { key: "connect", type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick: connect }, busy ? t("Connecting…") : t("Connect")),
+      connector.auth?.kind === "oauth" && connector.auth.token === true && connector.auth.client?.id ? (0, import_react34.createElement)("button", { key: "token", type: "button", className: "bt-connector-link", disabled: locked, onClick: () => {
+        if (!readOnly) setForm("token");
+      } }, t("Use a token instead")) : null,
+      (0, import_react34.createElement)("button", { key: "connect", type: "button", className: "bt-soft bt-soft-sm", disabled: locked, onClick: connect }, busy ? t("Connecting…") : t("Connect")),
       // An added server that has no sign-in token yet still needs a way to be removed.
-      connector.custom ? (0, import_react34.createElement)("button", { key: "remove", type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick: () => void run2(actions.connectorDisconnect(connector.id)) }, t("Remove")) : null
+      connector.custom ? (0, import_react34.createElement)("button", { key: "remove", type: "button", className: "bt-soft bt-soft-sm", disabled: locked, onClick: () => {
+        if (!readOnly) void run2(actions.connectorDisconnect(connector.id));
+      } }, t("Remove")) : null
     ];
   }
   return (0, import_react34.createElement)(
@@ -47877,11 +47934,15 @@ function ConnectorRow({ connector, actions }) {
     connector.readOnly !== void 0 && on && connector.state === "ready" ? (0, import_react34.createElement)(
       "div",
       { className: "bt-connector-ro" },
-      (0, import_react34.createElement)(SwitchRow, { label: t("Read-only"), on: connector.readOnly === true, onChange: (checked) => void run2(actions.connectorSet(connector.id, { readOnly: checked })) })
+      (0, import_react34.createElement)(SwitchRow, { label: t("Read-only"), on: connector.readOnly === true, disabled: readOnly, onChange: (checked) => {
+        if (!readOnly) void run2(actions.connectorSet(connector.id, { readOnly: checked }));
+      } })
     ) : null,
-    (0, import_react34.createElement)(SignInPanel, { connector, actions, run: run2, onUseToken: () => setForm("token") }),
-    connector.state === "needs-client" && !pending?.kind ? (0, import_react34.createElement)(ClientPanel, { connector, actions, run: run2 }) : null,
-    form === "token" ? (0, import_react34.createElement)(TokenPanel, { connector, actions, run: run2, onDone: () => {
+    (0, import_react34.createElement)(SignInPanel, { connector, actions, run: run2, onUseToken: () => {
+      if (!readOnly) setForm("token");
+    } }),
+    !readOnly && connector.state === "needs-client" && !pending?.kind ? (0, import_react34.createElement)(ClientPanel, { connector, actions, run: run2 }) : null,
+    !readOnly && form === "token" ? (0, import_react34.createElement)(TokenPanel, { connector, actions, run: run2, onDone: () => {
       setForm(null);
       setError(null);
     } }) : null,
@@ -47931,10 +47992,10 @@ var MAIL_GUIDES = {
     ]
   }
 };
-function MailAccount({ account, actions, run: run2 }) {
+function MailAccount({ account, actions, run: run2, readOnly = false }) {
   const [busy, setBusy] = (0, import_react34.useState)(false);
   const remove = () => {
-    if (busy) return;
+    if (busy || readOnly) return;
     setBusy(true);
     void Promise.resolve(run2(actions.mailAccountRemove(account.id))).finally(() => setBusy(false));
   };
@@ -47955,7 +48016,7 @@ function MailAccount({ account, actions, run: run2 }) {
       (0, import_react34.createElement)(
         "span",
         { className: "bt-connector-actions" },
-        (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick: remove }, t("Remove"))
+        (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy || readOnly, onClick: remove }, t("Remove"))
       )
     )
   );
@@ -47982,7 +48043,7 @@ function MailPending({ pending }) {
     )
   );
 }
-function MailRules({ mail, bots, actions, run: run2 }) {
+function MailRules({ mail, bots, actions, run: run2, readOnly = false }) {
   const allowed2 = mail?.allowedRecipients ?? [];
   const direct = mail?.noDraftFor ?? [];
   if (allowed2.length === 0 && direct.length === 0) return null;
@@ -47995,7 +48056,9 @@ function MailRules({ mail, bots, actions, run: run2 }) {
       (0, import_react34.createElement)("span", { className: "bt-mail-rule-name" }, name),
       (0, import_react34.createElement)("span", { className: "bt-connector-status" }, kind)
     ),
-    (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: onRemove }, t("Remove"))
+    (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly, onClick: () => {
+      if (!readOnly) onRemove();
+    } }, t("Remove"))
   );
   return (0, import_react34.createElement)(
     "div",
@@ -48121,7 +48184,7 @@ function MailForm({ mail, actions, onClose }) {
     )
   );
 }
-function MailCatalogRow({ mail, actions }) {
+function MailCatalogRow({ mail, actions, readOnly = false }) {
   const [open, setOpen] = (0, import_react34.useState)(false);
   const row = (0, import_react34.useRef)(null);
   useMorph(row, String(open));
@@ -48141,13 +48204,15 @@ function MailCatalogRow({ mail, actions }) {
       open ? null : (0, import_react34.createElement)(
         "span",
         { className: "bt-connector-actions" },
-        (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => setOpen(true) }, (mail?.accounts?.length ?? 0) > 0 ? t("Add another") : t("Connect"))
+        (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly, onClick: () => {
+          if (!readOnly) setOpen(true);
+        } }, (mail?.accounts?.length ?? 0) > 0 ? t("Add another") : t("Connect"))
       )
     ),
-    open ? (0, import_react34.createElement)(MailForm, { mail, actions, onClose: () => setOpen(false) }) : null
+    !readOnly && open ? (0, import_react34.createElement)(MailForm, { mail, actions, onClose: () => setOpen(false) }) : null
   );
 }
-function AddMenu({ actions, run: run2, initialKind = null, onCancel = null }) {
+function AddMenu({ actions, run: run2, initialKind = null, onCancel = null, readOnly = false }) {
   const [kind, setKind] = (0, import_react34.useState)(initialKind);
   const [name, setName] = (0, import_react34.useState)("");
   const [url, setUrl] = (0, import_react34.useState)("");
@@ -48187,7 +48252,9 @@ function AddMenu({ actions, run: run2, initialKind = null, onCancel = null }) {
         (0, import_react34.createElement)("span", { className: "bt-connector-name" }, t("Other MCP server")),
         (0, import_react34.createElement)("span", { className: "bt-connector-status" }, t("An address, a command, or one from Claude Desktop, Cursor, or VS Code"))
       ),
-      kind === null ? (0, import_react34.createElement)("span", { className: "bt-connector-actions" }, (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => choose("url") }, t("Add"))) : null
+      kind === null ? (0, import_react34.createElement)("span", { className: "bt-connector-actions" }, (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly, onClick: () => {
+        if (!readOnly) choose("url");
+      } }, t("Add"))) : null
     ),
     kind === null ? null : (0, import_react34.createElement)(
       "div",
@@ -48195,7 +48262,9 @@ function AddMenu({ actions, run: run2, initialKind = null, onCancel = null }) {
       (0, import_react34.createElement)(
         Segmented,
         { label: t("Kind of server"), value: kind },
-        [["url", t("Address")], ["command", t("Command")], ["import", t("Import from other apps")]].map(([id, label]) => (0, import_react34.createElement)("button", { key: id, type: "button", "aria-pressed": kind === id, onClick: () => choose(id) }, label))
+        [["url", t("Address")], ["command", t("Command")], ["import", t("Import from other apps")]].map(([id, label]) => (0, import_react34.createElement)("button", { key: id, type: "button", "aria-pressed": kind === id, disabled: readOnly, onClick: () => {
+          if (!readOnly) choose(id);
+        } }, label))
       ),
       kind === "import" ? found === null ? (0, import_react34.createElement)("span", { className: "bt-set-hint" }, t("Scanning…")) : found.length === 0 ? (0, import_react34.createElement)("span", { className: "bt-set-hint" }, t("No MCP servers found in Claude Desktop, Cursor, or VS Code settings.")) : (0, import_react34.createElement)("div", { className: "bt-mail-rules" }, found.map((item) => (0, import_react34.createElement)(
         "div",
@@ -48206,18 +48275,22 @@ function AddMenu({ actions, run: run2, initialKind = null, onCancel = null }) {
           (0, import_react34.createElement)("span", { className: "bt-mail-rule-name" }, item.name),
           (0, import_react34.createElement)("span", { className: "bt-connector-status" }, `${item.source} · ${item.url ?? item.command}`)
         ),
-        (0, import_react34.createElement)(Switch, { label: item.name, on: picked.some((p) => key(p) === key(item)), onChange: (on) => setPicked((list) => on ? [...list, { source: item.source, name: item.name }] : list.filter((p) => key(p) !== key(item))) })
+        (0, import_react34.createElement)(Switch, { label: item.name, disabled: readOnly, on: picked.some((p) => key(p) === key(item)), onChange: (on) => setPicked((list) => on ? [...list, { source: item.source, name: item.name }] : list.filter((p) => key(p) !== key(item))) })
       ))) : [
-        (0, import_react34.createElement)("input", { key: "name", className: "bt-input", "aria-label": t("Name"), placeholder: t("Name"), value: name, onChange: (e) => setName(e.target.value) }),
-        kind === "url" ? (0, import_react34.createElement)("input", { key: "url", className: "bt-input", "aria-label": t("Server address"), placeholder: "https://…", value: url, spellCheck: false, onChange: (e) => setUrl(e.target.value) }) : (0, import_react34.createElement)("input", { key: "cmd", className: "bt-input", "aria-label": t("Command"), placeholder: t("Command, e.g. npx -y some-mcp"), value: command, spellCheck: false, onChange: (e) => setCommand(e.target.value) }),
+        (0, import_react34.createElement)("input", { key: "name", className: "bt-input", "aria-label": t("Name"), placeholder: t("Name"), value: name, disabled: readOnly, onChange: (e) => setName(e.target.value) }),
+        kind === "url" ? (0, import_react34.createElement)("input", { key: "url", className: "bt-input", "aria-label": t("Server address"), placeholder: "https://…", value: url, spellCheck: false, disabled: readOnly, onChange: (e) => setUrl(e.target.value) }) : (0, import_react34.createElement)("input", { key: "cmd", className: "bt-input", "aria-label": t("Command"), placeholder: t("Command, e.g. npx -y some-mcp"), value: command, spellCheck: false, disabled: readOnly, onChange: (e) => setCommand(e.target.value) }),
         // A command has nowhere to send a browser sign-in; only an address offers it.
-        kind === "url" ? (0, import_react34.createElement)(SwitchRow, { key: "oauth", label: t("Sign in"), on: oauth, onChange: setOauth }) : null
+        kind === "url" ? (0, import_react34.createElement)(SwitchRow, { key: "oauth", label: t("Sign in"), on: oauth, disabled: readOnly, onChange: setOauth }) : null
       ],
       (0, import_react34.createElement)(
         "div",
         { className: "bt-secret-row-actions" },
         (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: reset }, t("Cancel")),
-        kind === "import" ? (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: picked.length === 0, onClick: () => void run2(actions.connectorImport(picked), reset) }, t("Import {count}", { count: picked.length })) : (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: !ready, onClick: () => void run2(kind === "url" ? actions.connectorAdd({ name: name.trim(), url: url.trim(), ...oauth ? { oauth: true } : {} }) : actions.connectorAdd({ name: name.trim(), command: command.trim() }), reset) }, t("Add"))
+        kind === "import" ? (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly || picked.length === 0, onClick: () => {
+          if (!readOnly) void run2(actions.connectorImport(picked), reset);
+        } }, t("Import {count}", { count: picked.length })) : (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly || !ready, onClick: () => {
+          if (!readOnly) void run2(kind === "url" ? actions.connectorAdd({ name: name.trim(), url: url.trim(), ...oauth ? { oauth: true } : {} }) : actions.connectorAdd({ name: name.trim(), command: command.trim() }), reset);
+        } }, t("Add"))
       )
     )
   );
@@ -60435,10 +60508,10 @@ function ConnectorsPage({ roster, actions }) {
       (0, import_react57.createElement)(
         "div",
         { className: "bt-set-card bt-connectors-card" },
-        accounts.map((account) => (0, import_react57.createElement)(MailAccount, { key: account.id, account, actions, run: run2 })),
+        accounts.map((account) => (0, import_react57.createElement)(MailAccount, { key: account.id, account, actions, run: run2, readOnly })),
         (mail.pending ?? []).map((p) => (0, import_react57.createElement)(MailPending, { key: p.address ?? "google", pending: p })),
-        (0, import_react57.createElement)(MailCatalogRow, { mail, actions }),
-        (0, import_react57.createElement)(MailRules, { mail, bots: roster?.bots, actions, run: run2 })
+        (0, import_react57.createElement)(MailCatalogRow, { mail, actions, readOnly }),
+        (0, import_react57.createElement)(MailRules, { mail, bots: roster?.bots, actions, run: run2, readOnly })
       )
     );
   }
@@ -60447,7 +60520,7 @@ function ConnectorsPage({ roster, actions }) {
     return (0, import_react57.createElement)(
       Subview,
       { title: shown.name, onBack: back },
-      (0, import_react57.createElement)("div", { className: "bt-set-card bt-connectors-card bt-app-detail" }, (0, import_react57.createElement)(ConnectorRow, { connector: shown, actions })),
+      (0, import_react57.createElement)("div", { className: "bt-set-card bt-connectors-card bt-app-detail" }, (0, import_react57.createElement)(ConnectorRow, { connector: shown, actions, readOnly })),
       shown.about ? (0, import_react57.createElement)("p", { className: "bt-app-about" }, t(shown.about)) : null
     );
   }
@@ -60461,10 +60534,10 @@ function ConnectorsPage({ roster, actions }) {
         "div",
         { className: "bt-set-card bt-connectors-card" },
         count === 0 ? (0, import_react57.createElement)("div", { className: "bt-set-row" }, (0, import_react57.createElement)("span", { className: "bt-set-hint" }, t("No connectors connected"))) : null,
-        rows2.map((app) => (0, import_react57.createElement)(ConnectorRow, { key: app.id, connector: app, actions })),
-        accounts.map((account) => (0, import_react57.createElement)(MailAccount, { key: account.id, account, actions, run: run2 })),
+        rows2.map((app) => (0, import_react57.createElement)(ConnectorRow, { key: app.id, connector: app, actions, readOnly })),
+        accounts.map((account) => (0, import_react57.createElement)(MailAccount, { key: account.id, account, actions, run: run2, readOnly })),
         (mail.pending ?? []).map((p) => (0, import_react57.createElement)(MailPending, { key: p.address ?? "google", pending: p })),
-        (0, import_react57.createElement)(MailRules, { mail, bots: roster?.bots, actions, run: run2 })
+        (0, import_react57.createElement)(MailRules, { mail, bots: roster?.bots, actions, run: run2, readOnly })
       )
     );
   }
@@ -60473,7 +60546,7 @@ function ConnectorsPage({ roster, actions }) {
       Subview,
       { title: t("Other MCP server"), onBack: back },
       banner,
-      (0, import_react57.createElement)("div", { className: "bt-set-card bt-connectors-card" }, (0, import_react57.createElement)(AddMenu, { actions, run: run2, initialKind: "url", onCancel: back }))
+      (0, import_react57.createElement)("div", { className: "bt-set-card bt-connectors-card" }, (0, import_react57.createElement)(AddMenu, { actions, run: run2, initialKind: "url", onCancel: back, readOnly }))
     );
   }
   const inCategory = (id) => apps.filter((app) => app.category === id);
@@ -65052,7 +65125,7 @@ function InstalledSummary({ plugins, count, onClick }) {
     (0, import_react66.createElement)(ChevronRightIcon)
   );
 }
-function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFilter = null, openEnginePlugins = null, ownWindow = Boolean(globalThis.dsBotApp) }) {
+function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFilter = null, openEnginePlugins = null, engineDiagnostics = null, ownWindow = Boolean(globalThis.dsBotApp) }) {
   const [view, setView] = (0, import_react66.useState)(null);
   const [loading, setLoading] = (0, import_react66.useState)(true);
   const [error, setError] = (0, import_react66.useState)("");
@@ -65566,7 +65639,8 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
         )
       ) : null,
       !showBrowserSection && generalInstalled.length === 0 && visibleDiscover.length === 0 ? (0, import_react66.createElement)("p", { key: "empty", className: "bt-plg-empty" }, t("No matching plugins")) : null
-    ]
+    ],
+    engineDiagnostics
   );
 }
 
@@ -65673,15 +65747,30 @@ function PrivacyPage({ actions, run: run2, Section: Section2, Row: Row4, readOnl
     (0, import_react67.createElement)(
       Section2,
       { key: "dsh", title: t("DeepSeek Harness (Engine)") },
-      (0, import_react67.createElement)(Row4, {
-        label: t("Upload Session Log to DeepSeek API"),
-        hint: t("Sends incremental session logs to DeepSeek when using the official DeepSeek API. Private Bots are always excluded.")
-      }, (0, import_react67.createElement)(Switch, {
-        label: t("Upload Session Log to DeepSeek API"),
-        on: state?.dshSessionLog === true,
-        disabled: readOnly || state === null,
-        onChange: (dshSessionLog) => save({ dshSessionLog })
-      })),
+      state?.dshSessionLogWritable === false ? (0, import_react67.createElement)(
+        "div",
+        { className: "bt-set-row", role: "status" },
+        (0, import_react67.createElement)("span", { className: "bt-set-hint" }, t("Engine settings are read-only in this profile."))
+      ) : null,
+      (0, import_react67.createElement)(
+        Row4,
+        {
+          label: t("Upload Session Log to DeepSeek API"),
+          hint: t("Sends incremental session logs to DeepSeek when using the official DeepSeek API. Private Bots are always excluded.")
+        },
+        state?.dshSessionLogOverridden === true ? (0, import_react67.createElement)("button", {
+          type: "button",
+          className: "bt-mini",
+          disabled: readOnly || state === null || state?.dshSessionLogWritable === false,
+          onClick: () => save({ resetDshSessionLog: true })
+        }, t("Reset")) : null,
+        (0, import_react67.createElement)(Switch, {
+          label: t("Upload Session Log to DeepSeek API"),
+          on: state?.dshSessionLog === true,
+          disabled: readOnly || state === null || state?.dshSessionLogWritable === false,
+          onChange: (dshSessionLog) => save({ dshSessionLog })
+        })
+      ),
       (0, import_react67.createElement)(Row4, {
         label: t("Send feedback sessions to DeepSeek"),
         hint: t("Only used when submitting feedback in Classic Agent mode. Private Bots and secrets are excluded. Restart to apply fully.")
@@ -67401,9 +67490,10 @@ var SEARCH_ENTRIES = [
   { id: "api", label: "API", group: "Connect", page: "api", icon: "api", keywords: "token port client external agent mcp api 端口 令牌" },
   { id: "computer", label: "Computer use", group: "Tools", page: "computer", icon: "computer", keywords: "screen accessibility mouse keyboard desktop 电脑操控 屏幕 辅助功能" },
   { id: "browser", label: "Browser", group: "Tools", page: "browser", icon: "browser", keywords: "grants site web interactive cookies import login 浏览器 权限 网站 导入 登录" },
+  { id: "web-search", label: "Web search", group: "Tools", page: "web-search", icon: "web-search", keywords: "web search fetch provider billing deepseek search api credential 联网搜索 网页搜索 搜索引擎 抓取 计费 凭据" },
   { id: "capabilities", label: "Capabilities", group: "Tools", page: "capabilities", icon: "capabilities", keywords: "shared mcp skill pack 能力 技能 包" },
   { id: "secrets", label: "Secrets", group: "Tools", page: "secrets", icon: "secrets", keywords: "encrypt passphrase password keys 密钥 加密 口令" },
-  { id: "plugins", label: "Plugins", group: "Plugins", page: "plugins", icon: "plugins", keywords: "plugin extension browser ego playwright mcp registry catalog web search shell bash agent loop 插件 扩展 浏览器 市场 仓库 网页搜索 命令执行 运行" },
+  { id: "plugins", label: "Plugins", group: "Plugins", page: "plugins", icon: "plugins", keywords: "plugin extension browser ego playwright mcp registry catalog diagnostics shell bash agent loop 插件 扩展 浏览器 市场 仓库 诊断 命令执行 运行" },
   { id: "usage", label: "Usage", group: "Usage", page: "usage", icon: "usage", keywords: "tokens cost stats chart 用量 统计 消耗" },
   { id: "about", label: "About DS Bot", group: "About DS Bot", page: "about", icon: "about", keywords: "version update auto-update automatic release github guide walkthrough 关于 版本 更新 自动更新 引导" },
   { id: "privacy", label: "Privacy", group: "About DS Bot", page: "privacy", icon: "privacy", keywords: "telemetry analytics usage crash bug error log dsh session log opt out 隐私 遥测 统计 崩溃 错误 日志 数据 关闭" },
@@ -67417,10 +67507,16 @@ var DSH_KEYWORDS = {
 };
 var ENGINE_PLUGIN_SEARCH_ENTRIES = [
   { id: "engine:plugins", label: "Engine plugins", page: "plugins", target: "dsh", icon: "plugins", keywords: "engine plugins bundles extensions install 引擎插件 插件 扩展 安装" },
-  { id: "engine:web-search", label: "Web search", page: "plugins", target: "dsh:web-search", icon: "browser", keywords: "web search fetch provider billing deepseek search api 网页搜索 搜索引擎 抓取 计费" },
-  { id: "engine:shell", label: "Shell", page: "plugins", target: "dsh:shell", icon: "local-agents", keywords: "shell bash powershell sandbox timeout cwd working directory 命令执行 终端 沙箱 超时" },
-  { id: "engine:agent-loop", label: "Agent loop", page: "plugins", target: "dsh:agent-loop", icon: "models", keywords: "agent loop max parallel tool calls turns 智能体 运行 循环 并行 工具调用" },
-  { id: "engine:subagent", label: "Subagents", page: "plugins", target: "dsh:subagent", icon: "bot-models", surfaceMode: "agent", keywords: "subagents subagent max depth active models 子代理 子智能体 深度" }
+  { id: "engine:web-search", label: "Web search", page: "plugins", target: "dsh:web-search", icon: "browser", legacyWebSearch: true, keywords: "web search fetch provider billing deepseek search api 联网搜索 网页搜索 搜索引擎 抓取 计费" },
+  { id: "engine:shell", label: "Shell", page: "plugins", target: "dsh:shell", icon: "local-agents", legacyDiag: true, keywords: "shell bash powershell sandbox timeout cwd working directory 命令执行 终端 沙箱 超时" },
+  { id: "engine:agent-loop", label: "Agent loop", page: "plugins", target: "dsh:agent-loop", icon: "models", legacyDiag: true, keywords: "agent loop max parallel tool calls turns 智能体 运行 循环 并行 工具调用" },
+  { id: "engine:subagent", label: "Subagents", page: "plugins", target: "dsh:subagent", icon: "bot-models", legacyDiag: true, surfaceMode: "agent", keywords: "subagents subagent max depth active models 子代理 子智能体 深度" }
+];
+var ENGINE_DIAGNOSTICS_SEARCH_ENTRIES = [
+  { id: "engine:diagnostics", label: "Engine diagnostics", page: "plugins", target: "diagnostics", icon: "plugins", keywords: "engine diagnostics advanced shell agent loop 引擎诊断 高级 诊断 参数" },
+  { id: "engine:shell", label: "Shell", page: "plugins", target: "diagnostics:shell", icon: "local-agents", keywords: "shell bash powershell sandbox timeout spill output cwd working directory 命令执行 终端 沙箱 超时" },
+  { id: "engine:agent-loop", label: "Agent loop", page: "plugins", target: "diagnostics:agent-loop", icon: "models", keywords: "agent loop max parallel tool calls turns 智能体 运行 循环 并行 工具调用" },
+  { id: "engine:subagent", label: "Subagents", page: "plugins", target: "diagnostics:subagent", icon: "bot-models", surfaceMode: "agent", keywords: "subagents subagent max depth active models 子代理 子智能体 深度" }
 ];
 var ENGINE_MODELS_SEARCH_ENTRY = {
   id: "engine:models",
@@ -67462,15 +67558,24 @@ function searchHits(query, { roster, extra = [], dsh = null, pageAvailable = () 
   const dshSections = dsh?.sections ?? [];
   const hasDshPlugins = dshSections.some((row) => row?.id === "plugins");
   const hasDshModels = dshSections.some((row) => row?.id === "models");
+  const hasWebSearch = dshSections.some((row) => row?.id === "web-search");
+  const hasEngineDiagnostics = dshSections.some((row) => row?.id === "engine-diagnostics");
   const supportsPluginSubTarget = Boolean(dsh?.pluginSubTarget || dsh?.ownWindow);
   const surfaceMode = dsh?.surfaceMode ?? "bot";
   const engineEntries = [
-    ...hasDshPlugins && pageAvailable("plugins") ? ENGINE_PLUGIN_SEARCH_ENTRIES.filter((entry) => (entry.target === "dsh" || supportsPluginSubTarget) && (!entry.surfaceMode || entry.surfaceMode === surfaceMode)).map((entry) => ({
+    ...hasDshPlugins && pageAvailable("plugins") ? ENGINE_PLUGIN_SEARCH_ENTRIES.filter((entry) => (entry.target === "dsh" || supportsPluginSubTarget) && (!entry.legacyWebSearch || !hasWebSearch) && (!entry.legacyDiag || !hasEngineDiagnostics) && (!entry.surfaceMode || entry.surfaceMode === surfaceMode)).map((entry) => ({
       ...entry,
       kind: "setting",
       title: t(entry.label),
       meta: t("Engine"),
       haystack: `${entry.label} ${t(entry.label)} dsh engine ${t("Engine")} ${entry.keywords}`.toLowerCase()
+    })) : [],
+    ...hasEngineDiagnostics && pageAvailable("plugins") ? ENGINE_DIAGNOSTICS_SEARCH_ENTRIES.filter((entry) => !entry.surfaceMode || entry.surfaceMode === surfaceMode).map((entry) => ({
+      ...entry,
+      kind: "setting",
+      title: t(entry.label),
+      meta: t("Plugins"),
+      haystack: `${entry.label} ${t(entry.label)} plugins advanced ${t("Plugins")} ${t("Advanced")} ${entry.keywords}`.toLowerCase()
     })) : [],
     ...hasDshModels && pageAvailable("models") ? [{
       ...ENGINE_MODELS_SEARCH_ENTRY,
@@ -69040,7 +69145,7 @@ var NAV_GROUPS = [
     id: "tools",
     label: "Tools",
     icon: "capabilities",
-    pages: [["computer", "Computer use"], ["browser", "Browser"], ["capabilities", "Capabilities"], ["secrets", "Secrets"]],
+    pages: [["computer", "Computer use"], ["browser", "Browser"], ["web-search", "Web search"], ["capabilities", "Capabilities"], ["secrets", "Secrets"]],
     section: "main"
   },
   { id: "plugins", label: "Plugins", icon: "plugins", pages: [["plugins", "Plugins"]], section: "main" },
@@ -69054,7 +69159,8 @@ var NAV_GROUPS = [
   }
 ];
 var GROUP_ALIASES = { team: "bots", connect: "connectors", tools: "computer", guide: "overview" };
-var MERGED_SECTIONS = /* @__PURE__ */ new Set(["general", "models", "plugins"]);
+var MERGED_SECTIONS = /* @__PURE__ */ new Set(["general", "models", "plugins", "web-search", "engine-diagnostics"]);
+var DIAGNOSTIC_TARGETS = /* @__PURE__ */ new Set(["shell", "agent-loop", "subagent", "inventory"]);
 var LOOK_ITEMS = ["appearance", "font-size"];
 var BASIC_ITEMS = ["language", "composer-enter"];
 var PRIVACY_ITEMS = ["session-log-deepseek"];
@@ -69067,7 +69173,7 @@ var dshItem = (dsh, id) => (0, import_react76.createElement)(
   { key: id, className: "bt-dsh-item", "data-item": id },
   dsh.preferences && PREFERENCE_ITEMS.has(id) ? (0, import_react76.createElement)(SettingsPreferences, { id, preferences: dsh.preferences }) : dsh.renderSlot("settings.general.item", {}, { only: id })
 );
-var PAGE_ICONS = { ...SETTINGS_ICONS, overview: OverviewIcon, shortcuts: KeyboardIcon, appearance: PaletteIcon, models: SlidersIcon, "bot-models": LayersIcon, "local-agents": TerminalIcon, connectors: ConnectorIcon, im: SendIcon, phone: PhoneIcon, api: ApiIcon, capabilities: BlocksIcon, "deepseek-services": WaveIcon, browser: GlobeIcon, plugins: PuzzleIcon, computer: MonitorIcon, schedules: ClockIcon, secrets: KeyIcon, privacy: ShieldIcon, feedback: FeedbackIcon, about: InfoIcon };
+var PAGE_ICONS = { ...SETTINGS_ICONS, overview: OverviewIcon, shortcuts: KeyboardIcon, appearance: PaletteIcon, models: SlidersIcon, "bot-models": LayersIcon, "local-agents": TerminalIcon, connectors: ConnectorIcon, im: SendIcon, phone: PhoneIcon, api: ApiIcon, capabilities: BlocksIcon, "deepseek-services": WaveIcon, browser: GlobeIcon, "web-search": SearchIcon, plugins: PuzzleIcon, computer: MonitorIcon, schedules: ClockIcon, secrets: KeyIcon, privacy: ShieldIcon, feedback: FeedbackIcon, about: InfoIcon };
 var MEMORY_SIZES = [
   { scope: "group", label: "Group memory size", size: 12e3 },
   { scope: "bot", label: "Bot memory size", size: 8e3 },
@@ -69669,20 +69775,27 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
   const hasProviders = actions.providers !== void 0;
   const hasServices = actions.deepseekServices !== void 0;
   const hasSurface = typeof actions.setSurface === "function";
+  const hasWebSearch = hasSection(dsh, "web-search");
+  const hasEngineDiagnostics = hasSection(dsh, "engine-diagnostics");
   const ownWindow = dsh?.ownWindow ?? dsh === void 0;
-  const pageAvailable = (key) => (key !== "models" || actions.providers !== void 0) && (key !== "deepseek-services" || actions.deepseekServices !== void 0) && (key !== "shortcuts" || ownWindow);
+  const pageAvailable = (key) => (key !== "models" || actions.providers !== void 0) && (key !== "deepseek-services" || actions.deepseekServices !== void 0) && (key !== "web-search" || hasWebSearch) && (key !== "shortcuts" || ownWindow);
   const groups = (0, import_react76.useMemo)(() => NAV_GROUPS.map((group) => ({
     ...group,
     pages: group.pages.filter(([key]) => pageAvailable(key))
-  })).filter((group) => group.pages.length > 0), [hasProviders, hasServices, ownWindow]);
+  })).filter((group) => group.pages.length > 0), [hasProviders, hasServices, hasWebSearch, ownWindow]);
   const extra = dshPages(dsh);
   const [rawSectionId, rawSubTarget] = typeof id === "string" && (page === "dsh" || page === "plugins") ? id.split(":", 2) : [id, void 0];
-  const legacyEnginePlugins = page === "dsh" && rawSectionId === "plugins" && hasSection(dsh, "plugins");
-  const resolvedPage = legacyEnginePlugins ? "plugins" : GROUP_ALIASES[page] ?? (page === "models" && !hasProviders ? "bot-models" : page);
-  const [sectionId, subTarget] = legacyEnginePlugins || resolvedPage === "plugins" && rawSectionId === "dsh" ? ["plugins", rawSubTarget] : [rawSectionId, rawSubTarget];
+  const legacyWebSearch = hasWebSearch && (page === "dsh" && (rawSectionId === "web-search" || rawSectionId === "plugins" && rawSubTarget === "web-search") || page === "plugins" && rawSectionId === "dsh" && rawSubTarget === "web-search");
+  const directDiag = hasEngineDiagnostics && page === "plugins" && rawSectionId === "diagnostics";
+  const legacyDiag = hasEngineDiagnostics && (page === "plugins" && rawSectionId === "dsh" && DIAGNOSTIC_TARGETS.has(rawSubTarget) || page === "dsh" && rawSectionId === "plugins" && DIAGNOSTIC_TARGETS.has(rawSubTarget));
+  const isDiagRoute = directDiag || legacyDiag;
+  const diagSubTarget = isDiagRoute ? rawSubTarget ?? "" : null;
+  const legacyEnginePlugins = !legacyWebSearch && !legacyDiag && page === "dsh" && rawSectionId === "plugins" && hasSection(dsh, "plugins");
+  const resolvedPage = legacyWebSearch ? "web-search" : legacyEnginePlugins || legacyDiag ? "plugins" : GROUP_ALIASES[page] ?? (page === "models" && !hasProviders ? "bot-models" : page);
+  const [sectionId, subTarget] = legacyEnginePlugins || resolvedPage === "plugins" && rawSectionId === "dsh" && !legacyDiag ? ["plugins", rawSubTarget] : [rawSectionId, rawSubTarget];
   const section = resolvedPage === "dsh" ? extra.find((row) => row.id === sectionId) : void 0;
   const advanced = resolvedPage === "models" && id === "advanced" && hasSection(dsh, "models");
-  const enginePlugins = (legacyEnginePlugins || resolvedPage === "plugins" && rawSectionId === "dsh") && hasSection(dsh, "plugins");
+  const enginePlugins = (legacyEnginePlugins || resolvedPage === "plugins" && rawSectionId === "dsh" && !legacyDiag) && hasSection(dsh, "plugins");
   const validPage = groups.some((group) => group.pages.some(([key]) => key === resolvedPage));
   const shown = section ? "dsh" : validPage ? resolvedPage : "overview";
   const creatingBot = shown === "bots" && id === "new";
@@ -69770,6 +69883,40 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     const top = key === partKeys[0] ? 0 : target.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
     box.scrollTo?.({ top: Math.max(0, top), behavior: smooth && !reducedMotion2() ? "smooth" : "auto" });
   };
+  const diagOpenToken = isDiagRoute ? jump + 1 : 0;
+  (0, import_react76.useEffect)(() => {
+    if (shown !== "plugins" || enginePlugins || !isDiagRoute) return void 0;
+    let stopped = false;
+    const scrollToDiag = () => {
+      if (stopped) return;
+      const box3 = dialogRef.current?.querySelector?.(".bt-settings-scroll");
+      const target = (diagSubTarget ? box3?.querySelector?.(`[data-diagnostic-item="${diagSubTarget}"]`) : null) ?? box3?.querySelector?.("[data-engine-diagnostics]");
+      if (!box3 || !target) return;
+      const top = target.getBoundingClientRect().top - box3.getBoundingClientRect().top + box3.scrollTop - 16;
+      box3.scrollTo?.({ top: Math.max(0, top), behavior: "auto" });
+    };
+    const frame3 = typeof requestAnimationFrame === "function" ? requestAnimationFrame(scrollToDiag) : 0;
+    const later = setTimeout(scrollToDiag, 350);
+    let observer2 = null;
+    let stopObserve = 0;
+    const box = dialogRef.current?.querySelector?.(".bt-settings-scroll");
+    if (box && typeof ResizeObserver === "function") {
+      observer2 = new ResizeObserver(scrollToDiag);
+      if (box.firstElementChild) observer2.observe(box.firstElementChild);
+      else observer2.observe(box);
+      stopObserve = setTimeout(() => {
+        observer2?.disconnect();
+        observer2 = null;
+      }, 2500);
+    }
+    return () => {
+      stopped = true;
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame3);
+      clearTimeout(later);
+      clearTimeout(stopObserve);
+      observer2?.disconnect();
+    };
+  }, [shown, enginePlugins, isDiagRoute, diagSubTarget, diagOpenToken]);
   (0, import_react76.useEffect)(() => {
     if (shown !== "general" || advancedToken === 0 || !pendingAdvancedScroll.current) return void 0;
     userScrolled.current = false;
@@ -69992,7 +70139,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
           Switch,
           Segmented,
           readOnly: Boolean(roster?.readOnly),
-          onOpenWebSearch: hasSection(dsh, "plugins") ? () => actions.openSettings("plugins", "dsh:web-search") : void 0,
+          onOpenWebSearch: hasWebSearch ? () => actions.openSettings("web-search") : hasSection(dsh, "plugins") ? () => actions.openSettings("plugins", "dsh:web-search") : void 0,
           openEnginePlugins: hasSection(dsh, "plugins") ? () => actions.openSettings("plugins", "dsh") : null
         });
       case "bots":
@@ -70013,6 +70160,8 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
         return (0, import_react76.createElement)(ComputerPage, { roster, actions, run: run2, Section: SetSection, Row: SetRow, Switch });
       case "browser":
         return (0, import_react76.createElement)(BrowserPage, { roster, actions, run: run2, Section: SetSection, Row: SetRow });
+      case "web-search":
+        return hasWebSearch ? dsh.renderSlot("settings.section", { close }, { only: "web-search" }) : null;
       case "capabilities":
         return (0, import_react76.createElement)(CapabilitiesPage, { roster, actions, run: run2 });
       case "secrets":
@@ -70092,7 +70241,16 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
         }) : null,
         shown === "general" ? (0, import_react76.createElement)(GeneralPage, { roster, actions, run: run2, dsh, openAdvanced: advancedToken }) : null,
         shown === "appearance" ? (0, import_react76.createElement)(AppearancePage, { roster, actions, run: run2, Section: SetSection, Row: SetRow, Choice: Choice2, Switch, ownWindow: dsh?.ownWindow ?? dsh === void 0, dshRows: lookRows(dsh) }) : null,
-        shown === "plugins" && !enginePlugins ? (0, import_react76.createElement)(PluginsPage, { roster, actions, Section: SetSection, Row: SetRow, initialFilter: id === "browser" ? "browser" : null, ownWindow: dsh?.ownWindow, openEnginePlugins: hasSection(dsh, "plugins") ? () => actions.openSettings("plugins", "dsh") : null }) : null,
+        shown === "plugins" && !enginePlugins ? (0, import_react76.createElement)(PluginsPage, {
+          roster,
+          actions,
+          Section: SetSection,
+          Row: SetRow,
+          initialFilter: id === "browser" ? "browser" : null,
+          ownWindow: dsh?.ownWindow,
+          openEnginePlugins: hasSection(dsh, "plugins") ? () => actions.openSettings("plugins", "dsh") : null,
+          engineDiagnostics: hasEngineDiagnostics ? dsh.renderSlot("settings.section", { close, subTarget: diagSubTarget, openToken: diagOpenToken }, { only: "engine-diagnostics" }) : null
+        }) : null,
         enginePlugins ? (0, import_react76.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, subTarget, jump }, { only: "plugins" })) : null,
         advanced ? (0, import_react76.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close }, { only: "models" })) : null,
         section ? (0, import_react76.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, subTarget }, { only: section.id })) : null,

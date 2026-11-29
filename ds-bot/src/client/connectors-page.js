@@ -154,15 +154,15 @@ export function ConnectorsPage({ roster, actions }) {
   if (view?.app === 'mail') {
     return h(Subview, { title: t('Mailbox'), onBack: back }, banner,
       h('div', { className: 'bt-set-card bt-connectors-card' },
-        accounts.map(account => h(MailAccount, { key: account.id, account, actions, run })),
+        accounts.map(account => h(MailAccount, { key: account.id, account, actions, run, readOnly })),
         (mail.pending ?? []).map(p => h(MailPending, { key: p.address ?? 'google', pending: p })),
-        h(MailCatalogRow, { mail, actions }),
-        h(MailRules, { mail, bots: roster?.bots, actions, run })))
+        h(MailCatalogRow, { mail, actions, readOnly }),
+        h(MailRules, { mail, bots: roster?.bots, actions, run, readOnly })))
   }
   const shown = view?.app ? apps.find(app => app.id === view.app) : null
   if (shown) {
     return h(Subview, { title: shown.name, onBack: back },
-      h('div', { className: 'bt-set-card bt-connectors-card bt-app-detail' }, h(ConnectorRow, { connector: shown, actions })),
+      h('div', { className: 'bt-set-card bt-connectors-card bt-app-detail' }, h(ConnectorRow, { connector: shown, actions, readOnly })),
       shown.about ? h('p', { className: 'bt-app-about' }, t(shown.about)) : null)
   }
   if (view === 'connected') {
@@ -170,14 +170,14 @@ export function ConnectorsPage({ roster, actions }) {
     return h(Subview, { title: t('Connected'), onBack: back }, banner,
       h('div', { className: 'bt-set-card bt-connectors-card' },
         count === 0 ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No connectors connected'))) : null,
-        rows.map(app => h(ConnectorRow, { key: app.id, connector: app, actions })),
-        accounts.map(account => h(MailAccount, { key: account.id, account, actions, run })),
+        rows.map(app => h(ConnectorRow, { key: app.id, connector: app, actions, readOnly })),
+        accounts.map(account => h(MailAccount, { key: account.id, account, actions, run, readOnly })),
         (mail.pending ?? []).map(p => h(MailPending, { key: p.address ?? 'google', pending: p })),
-        h(MailRules, { mail, bots: roster?.bots, actions, run })))
+        h(MailRules, { mail, bots: roster?.bots, actions, run, readOnly })))
   }
   if (view === 'custom') {
     return h(Subview, { title: t('Other MCP server'), onBack: back }, banner,
-      h('div', { className: 'bt-set-card bt-connectors-card' }, h(AddMenu, { actions, run, initialKind: 'url', onCancel: back })))
+      h('div', { className: 'bt-set-card bt-connectors-card' }, h(AddMenu, { actions, run, initialKind: 'url', onCancel: back, readOnly })))
   }
 
   const inCategory = id => apps.filter(app => app.category === id)

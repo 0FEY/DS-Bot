@@ -817,3 +817,238 @@ test('engine-plugins-list annotates clientSurface and custom cordis.patch.yml pl
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('engine-credentials-* endpoints enforce web-search allowlist, profile writability, env-managed refusal, and computer-only/read-only', async () => {
+  const store = new Map()
+  const credentials = {
+    async describe(ref) {
+      const val = store.get(ref)
+      return { configured: Boolean(val), writable: ref !== 'ENV_ONLY_KEY', source: val ? 'file' : (ref === 'ENV_ONLY_KEY' ? 'env' : undefined), preview: 'sk-***' }
+    },
+    async set(ref, value) { store.set(ref, value) },
+    async unset(ref) { store.delete(ref) },
+  }
+  const settings = {
+    writable: true,
+    describe: () => [
+      { ns: 'web-search-deepseek', value: { apiKeyEnv: 'ENV_ONLY_KEY' }, base: { apiKeyEnv: 'DEEPSEEK_API_KEY' } },
+    ],
+  }
+  const { rt } = makeHarness({ services: { credentials, settings } })
+
+  // Describe never leaks raw secret values or preview.
+  const d0 = await rt.engineEndpoint('credentials-describe', { refs: ['DEEPSEEK_API_KEY', 'ENV_ONLY_KEY'] })
+  assert.equal(d0.available, true)
+  assert.deepEqual(d0.views.DEEPSEEK_API_KEY, { configured: false, writable: true })
+  assert.deepEqual(d0.views.ENV_ONLY_KEY, { configured: false, writable: false, source: 'env' })
+  assert.equal(JSON.stringify(d0).includes('sk-'), false)
+
+  // Arbitrary credential refs outside the web-search allowlist are refused on describe, set, and unset.
+  await assert.rejects(() => rt.engineEndpoint('credentials-describe', { refs: ['OPENAI_API_KEY'] }), { code: 'bot/refused' })
+  await assert.rejects(() => rt.engineEndpoint('credentials-set', { ref: 'OPENAI_API_KEY', value: 'sk-hijack' }), { code: 'bot/refused' })
+  await assert.rejects(() => rt.engineEndpoint('credentials-unset', { ref: 'OPENAI_API_KEY' }), { code: 'bot/refused' })
+  assert.equal(store.has('OPENAI_API_KEY'), false)
+
+  // Non-writable (env-managed) ref is refused on set and unset.
+  await assert.rejects(() => rt.engineEndpoint('credentials-set', { ref: 'ENV_ONLY_KEY', value: 'sk-1' }), { code: 'bot/refused' })
+  await assert.rejects(() => rt.engineEndpoint('credentials-unset', { ref: 'ENV_ONLY_KEY' }), { code: 'bot/refused' })
+
+  // Set and unset update stored value without echoing it.
+  const s1 = await rt.engineEndpoint('credentials-set', { ref: 'DEEPSEEK_API_KEY', value: 'sk-test-secret-999' })
+  assert.deepEqual(s1, { ref: 'DEEPSEEK_API_KEY', configured: true, writable: true, source: 'file' })
+  assert.equal(JSON.stringify(s1).includes('sk-test-secret-999'), false)
+  assert.equal(store.get('DEEPSEEK_API_KEY'), 'sk-test-secret-999')
+
+  const u1 = await rt.engineEndpoint('credentials-unset', { ref: 'DEEPSEEK_API_KEY' })
+  assert.deepEqual(u1, { ref: 'DEEPSEEK_API_KEY', configured: false, writable: true })
+  assert.equal(store.has('DEEPSEEK_API_KEY'), false)
+
+  // Reject invalid refs and empty values.
+  await assert.rejects(() => rt.engineEndpoint('credentials-describe', { refs: ['bad ref!'] }), { code: 'bot/invalid' })
+  await assert.rejects(() => rt.engineEndpoint('credentials-set', { ref: 'DEEPSEEK_API_KEY', value: '   ' }), { code: 'bot/invalid' })
+
+  // Read-only profile (settings.writable === false) refuses set/unset while keeping describe working.
+  const { rt: roProfileRt } = makeHarness({
+    services: {
+      credentials,
+      settings: {
+        writable: false,
+        describe: () => [{
+          ns: 'web-search-deepseek',
+          value: {},
+          base: {},
+          schema: { type: 'object', dict: { apiKeyEnv: { type: 'string', meta: { role: 'credential-ref', default: 'DEEPSEEK_API_KEY' } } } },
+        }],
+      },
+    },
+  })
+  const roProfileDesc = await roProfileRt.engineEndpoint('credentials-describe', { refs: ['DEEPSEEK_API_KEY'] })
+  assert.equal(roProfileDesc.available, true)
+  await assert.rejects(() => roProfileRt.engineEndpoint('credentials-set', { ref: 'DEEPSEEK_API_KEY', value: 'sk-1' }), { code: 'bot/refused' })
+  await assert.rejects(() => roProfileRt.engineEndpoint('credentials-unset', { ref: 'DEEPSEEK_API_KEY' }), { code: 'bot/refused' })
+
+  // Remote/phone callers are refused on all engine-credentials-* endpoints.
+  for (const ep of ['engine-credentials-describe', 'engine-credentials-set', 'engine-credentials-unset']) {
+    assert.equal(remoteAccessError({ deviceId: 'p1', kind: 'phone' }, ep)?.code, 'bot/refused')
+    assert.equal(remoteAccessError({ deviceId: 'b1', kind: 'browser' }, ep)?.code, 'bot/refused')
+  }
+
+  // Read-only host allows describe (in READS) and blocks set/unset.
+  const { rt: roRt } = makeHarness({ readOnly: 'Another dsh holds this team', services: { credentials, settings } })
+  const roDesc = await roRt.channelCall('engine-credentials-describe', { refs: ['DEEPSEEK_API_KEY'] })
+  assert.equal(roDesc.ok, true)
+  const roSet = await roRt.channelCall('engine-credentials-set', { ref: 'DEEPSEEK_API_KEY', value: 'sk-1' })
+  assert.equal(roSet.ok, false)
+  assert.equal(roSet.error?.code, 'bot/read-only')
+  const roUnset = await roRt.channelCall('engine-credentials-unset', { ref: 'DEEPSEEK_API_KEY' })
+  assert.equal(roUnset.ok, false)
+  assert.equal(roUnset.error?.code, 'bot/read-only')
+})
+
+test('engine-credentials-* blocks second-order settings-mutate bypass onto model/catalog refs while allowing static defaults and non-conflicting custom refs', async () => {
+  const store = new Map([
+    ['DEEPSEEK_API_KEY', 'sk-model-ds'],
+    ['OPENAI_API_KEY', 'sk-model-oa'],
+    ['ANTHROPIC_API_KEY', 'sk-model-an'],
+    ['CUSTOM_LLM_KEY', 'sk-model-custom'],
+  ])
+  const envSources = new Set(['ENV_ONLY_WEB_KEY'])
+  const credentials = {
+    async describe(ref) {
+      if (envSources.has(ref)) return { configured: true, writable: true, source: 'env' }
+      const val = store.get(ref)
+      return { configured: Boolean(val), writable: true, ...(val ? { source: 'file' } : {}) }
+    },
+    async set(ref, value) { store.set(ref, value) },
+    async unset(ref) { store.delete(ref) },
+    async listRecords() {
+      return [{ key: 'llm-pi-ai/custom-gw', kind: 'api-key', ref: 'RECORD_MODEL_KEY' }]
+    },
+  }
+  const descriptors = [
+    {
+      ns: 'web-search-deepseek',
+      revision: 1,
+      value: { apiKeyEnv: 'WEB_SEARCH_DEFAULT_KEY' },
+      base: { apiKeyEnv: 'WEB_SEARCH_DEFAULT_KEY' },
+      schema: { type: 'object', dict: { apiKeyEnv: { type: 'string', meta: { role: 'credential-ref', default: 'WEB_SEARCH_DEFAULT_KEY' } } } },
+    },
+    {
+      ns: 'web-deepseek-api',
+      revision: 1,
+      value: {},
+      base: {},
+      schema: {
+        type: 'object',
+        dict: {
+          searchApiKeyEnv: { type: 'string', meta: { role: 'credential-ref' } },
+          fetchApiKeyEnv: { type: 'string', meta: { role: 'credential-ref' } },
+        },
+      },
+    },
+    {
+      ns: 'llm-deepseek-api-key',
+      revision: 1,
+      value: { apiKeyEnv: 'DEEPSEEK_API_KEY' },
+      base: { apiKeyEnv: 'DEEPSEEK_API_KEY' },
+      schema: { type: 'object', dict: { apiKeyEnv: { type: 'string', meta: { role: 'credential-ref', default: 'DEEPSEEK_API_KEY' } } } },
+    },
+    {
+      ns: 'llm-pi-ai',
+      revision: 1,
+      value: { providers: { 'my-gw': { apiKeyEnv: 'CUSTOM_LLM_KEY' } } },
+      base: { providers: {} },
+      schema: { type: 'object', dict: { providers: { type: 'dict' } } },
+    },
+  ]
+  const settings = {
+    writable: true,
+    describe: () => descriptors.map(d => structuredClone(d)),
+    mutate(ns, ops) {
+      const target = descriptors.find(d => d.ns === ns)
+      assert.ok(target, `missing ns ${ns}`)
+      for (const op of ops) {
+        if (op.op === 'set') target.value[op.path[0]] = op.value
+        else if (op.op === 'unset') delete target.value[op.path[0]]
+      }
+      target.revision += 1
+      return structuredClone(target)
+    },
+  }
+  const llm = {
+    listConfigurableProviders: () => [
+      { provider: 'openai', displayName: 'OpenAI', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'openai'], nativeAuth: { env: ['OPENAI_API_KEY'], oauth: false } },
+      { provider: 'anthropic', displayName: 'Anthropic', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'anthropic'], nativeAuth: { env: ['ANTHROPIC_API_KEY'], oauth: false } },
+      { provider: 'groq', displayName: 'Groq', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'groq'] },
+    ],
+  }
+  const { rt } = makeHarness({ services: { credentials, settings, llm } })
+
+  // 1. Second-order bypass attempts: mutate web-deepseek-api.searchApiKeyEnv to model/catalog refs -> describe/set/unset MUST be refused!
+  for (const targetRef of ['DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GROQ_API_KEY', 'CUSTOM_LLM_KEY', 'RECORD_MODEL_KEY']) {
+    await rt.engineEndpoint('settings-mutate', {
+      ns: 'web-deepseek-api',
+      ops: [{ op: 'set', path: ['searchApiKeyEnv'], value: targetRef }],
+    })
+    await assert.rejects(
+      () => rt.engineEndpoint('credentials-describe', { refs: [targetRef] }),
+      err => err?.code === 'bot/refused' && /Models/i.test(err.message),
+      `describe must refuse second-order mutated model ref ${targetRef}`,
+    )
+    await assert.rejects(
+      () => rt.engineEndpoint('credentials-set', { ref: targetRef, value: 'sk-hijacked' }),
+      err => err?.code === 'bot/refused' && /Models/i.test(err.message),
+      `set must refuse second-order mutated model ref ${targetRef}`,
+    )
+    await assert.rejects(
+      () => rt.engineEndpoint('credentials-unset', { ref: targetRef }),
+      err => err?.code === 'bot/refused' && /Models/i.test(err.message),
+      `unset must refuse second-order mutated model ref ${targetRef}`,
+    )
+  }
+  assert.equal(store.get('DEEPSEEK_API_KEY'), 'sk-model-ds')
+  assert.equal(store.get('OPENAI_API_KEY'), 'sk-model-oa')
+  assert.equal(store.get('ANTHROPIC_API_KEY'), 'sk-model-an')
+  assert.equal(store.get('CUSTOM_LLM_KEY'), 'sk-model-custom')
+
+  // 2. Static schema default that collides with llm-deepseek-api-key (real DSH web-search-deepseek default = DEEPSEEK_API_KEY):
+  //    describe shows read-only managedBy: 'models' status, while set/unset are strictly refused!
+  descriptors[0].base.apiKeyEnv = 'DEEPSEEK_API_KEY'
+  descriptors[0].value.apiKeyEnv = 'DEEPSEEK_API_KEY'
+  descriptors[0].schema.dict.apiKeyEnv.meta.default = 'DEEPSEEK_API_KEY'
+  const sharedDesc = await rt.engineEndpoint('credentials-describe', { refs: ['DEEPSEEK_API_KEY'] })
+  assert.deepEqual(sharedDesc.views.DEEPSEEK_API_KEY, { configured: true, writable: false, source: 'file', managedBy: 'models' })
+  await assert.rejects(() => rt.engineEndpoint('credentials-set', { ref: 'DEEPSEEK_API_KEY', value: 'sk-overwrite' }), err => err?.code === 'bot/refused' && /Models/i.test(err.message))
+  await assert.rejects(() => rt.engineEndpoint('credentials-unset', { ref: 'DEEPSEEK_API_KEY' }), err => err?.code === 'bot/refused' && /Models/i.test(err.message))
+  assert.equal(store.get('DEEPSEEK_API_KEY'), 'sk-model-ds')
+
+  // 3. Static schema default NOT referenced by any model provider IS writable.
+  descriptors[0].base.apiKeyEnv = 'WEB_SEARCH_DEFAULT_KEY'
+  descriptors[0].value.apiKeyEnv = 'WEB_SEARCH_DEFAULT_KEY'
+  descriptors[0].schema.dict.apiKeyEnv.meta.default = 'WEB_SEARCH_DEFAULT_KEY'
+  const defSet = await rt.engineEndpoint('credentials-set', { ref: 'WEB_SEARCH_DEFAULT_KEY', value: 'sk-web-default' })
+  assert.equal(defSet.configured, true)
+  assert.equal(store.get('WEB_SEARCH_DEFAULT_KEY'), 'sk-web-default')
+  await rt.engineEndpoint('credentials-unset', { ref: 'WEB_SEARCH_DEFAULT_KEY' })
+  assert.equal(store.has('WEB_SEARCH_DEFAULT_KEY'), false)
+
+  // 4. Non-conflicting custom ref configured in web-deepseek-api.searchApiKeyEnv IS allowed for describe/set/unset.
+  await rt.engineEndpoint('settings-mutate', {
+    ns: 'web-deepseek-api',
+    ops: [{ op: 'set', path: ['searchApiKeyEnv'], value: 'MY_CUSTOM_SEARCH_KEY' }],
+  })
+  const customDesc = await rt.engineEndpoint('credentials-describe', { refs: ['MY_CUSTOM_SEARCH_KEY'] })
+  assert.equal(customDesc.views.MY_CUSTOM_SEARCH_KEY.configured, false)
+  const customSet = await rt.engineEndpoint('credentials-set', { ref: 'MY_CUSTOM_SEARCH_KEY', value: 'sk-web-custom' })
+  assert.equal(customSet.configured, true)
+  assert.equal(store.get('MY_CUSTOM_SEARCH_KEY'), 'sk-web-custom')
+  await rt.engineEndpoint('credentials-unset', { ref: 'MY_CUSTOM_SEARCH_KEY' })
+  assert.equal(store.has('MY_CUSTOM_SEARCH_KEY'), false)
+
+  // 5. Env-sourced credential where local provider still reports writable: true -> unset MUST be refused uniformly on host.
+  await rt.engineEndpoint('settings-mutate', {
+    ns: 'web-deepseek-api',
+    ops: [{ op: 'set', path: ['searchApiKeyEnv'], value: 'ENV_ONLY_WEB_KEY' }],
+  })
+  await assert.rejects(() => rt.engineEndpoint('credentials-unset', { ref: 'ENV_ONLY_WEB_KEY' }), { code: 'bot/refused' })
+})

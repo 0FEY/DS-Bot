@@ -2995,6 +2995,14 @@ export const FR = {
   "Proxy address": "Adresse du proxy",
   "Bypass": "Ignorer pour",
   "Invalid proxy address": "Adresse de proxy invalide",
+  "Engine settings are read-only in this profile.": "Les paramètres du moteur sont en lecture seule dans ce profil.",
+  "Overridden by {fields}": "Remplacé par {fields}",
+  "Managed by environment": "Géré par l'environnement",
+  "Managed in Models": "Géré dans Modèles",
+  "Engine diagnostics": "Diagnostics du moteur",
+  "Credential name": "Nom de l’identifiant",
+  "Custom endpoint": "Point de terminaison personnalisé",
+  "Enter letters, numbers, and underscores only": "Utilisez uniquement des lettres, des chiffres et des underscores",
 }
 
 export const HOST_ERRORS_FR = [

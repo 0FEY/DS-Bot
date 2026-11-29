@@ -36,9 +36,10 @@ export const SEARCH_ENTRIES = [
   { id: 'api', label: 'API', group: 'Connect', page: 'api', icon: 'api', keywords: 'token port client external agent mcp api 端口 令牌' },
   { id: 'computer', label: 'Computer use', group: 'Tools', page: 'computer', icon: 'computer', keywords: 'screen accessibility mouse keyboard desktop 电脑操控 屏幕 辅助功能' },
   { id: 'browser', label: 'Browser', group: 'Tools', page: 'browser', icon: 'browser', keywords: 'grants site web interactive cookies import login 浏览器 权限 网站 导入 登录' },
+  { id: 'web-search', label: 'Web search', group: 'Tools', page: 'web-search', icon: 'web-search', keywords: 'web search fetch provider billing deepseek search api credential 联网搜索 网页搜索 搜索引擎 抓取 计费 凭据' },
   { id: 'capabilities', label: 'Capabilities', group: 'Tools', page: 'capabilities', icon: 'capabilities', keywords: 'shared mcp skill pack 能力 技能 包' },
   { id: 'secrets', label: 'Secrets', group: 'Tools', page: 'secrets', icon: 'secrets', keywords: 'encrypt passphrase password keys 密钥 加密 口令' },
-  { id: 'plugins', label: 'Plugins', group: 'Plugins', page: 'plugins', icon: 'plugins', keywords: 'plugin extension browser ego playwright mcp registry catalog web search shell bash agent loop 插件 扩展 浏览器 市场 仓库 网页搜索 命令执行 运行' },
+  { id: 'plugins', label: 'Plugins', group: 'Plugins', page: 'plugins', icon: 'plugins', keywords: 'plugin extension browser ego playwright mcp registry catalog diagnostics shell bash agent loop 插件 扩展 浏览器 市场 仓库 诊断 命令执行 运行' },
   { id: 'usage', label: 'Usage', group: 'Usage', page: 'usage', icon: 'usage', keywords: 'tokens cost stats chart 用量 统计 消耗' },
   { id: 'about', label: 'About DS Bot', group: 'About DS Bot', page: 'about', icon: 'about', keywords: 'version update auto-update automatic release github guide walkthrough 关于 版本 更新 自动更新 引导' },
   { id: 'privacy', label: 'Privacy', group: 'About DS Bot', page: 'privacy', icon: 'privacy', keywords: 'telemetry analytics usage crash bug error log dsh session log opt out 隐私 遥测 统计 崩溃 错误 日志 数据 关闭' },
@@ -55,10 +56,18 @@ const DSH_KEYWORDS = {
 // Engine sub-pages hosted under merged DSH sections (`plugins` / `models`), indexed in ⌘K search.
 const ENGINE_PLUGIN_SEARCH_ENTRIES = [
   { id: 'engine:plugins', label: 'Engine plugins', page: 'plugins', target: 'dsh', icon: 'plugins', keywords: 'engine plugins bundles extensions install 引擎插件 插件 扩展 安装' },
-  { id: 'engine:web-search', label: 'Web search', page: 'plugins', target: 'dsh:web-search', icon: 'browser', keywords: 'web search fetch provider billing deepseek search api 网页搜索 搜索引擎 抓取 计费' },
-  { id: 'engine:shell', label: 'Shell', page: 'plugins', target: 'dsh:shell', icon: 'local-agents', keywords: 'shell bash powershell sandbox timeout cwd working directory 命令执行 终端 沙箱 超时' },
-  { id: 'engine:agent-loop', label: 'Agent loop', page: 'plugins', target: 'dsh:agent-loop', icon: 'models', keywords: 'agent loop max parallel tool calls turns 智能体 运行 循环 并行 工具调用' },
-  { id: 'engine:subagent', label: 'Subagents', page: 'plugins', target: 'dsh:subagent', icon: 'bot-models', surfaceMode: 'agent', keywords: 'subagents subagent max depth active models 子代理 子智能体 深度' },
+  { id: 'engine:web-search', label: 'Web search', page: 'plugins', target: 'dsh:web-search', icon: 'browser', legacyWebSearch: true, keywords: 'web search fetch provider billing deepseek search api 联网搜索 网页搜索 搜索引擎 抓取 计费' },
+  { id: 'engine:shell', label: 'Shell', page: 'plugins', target: 'dsh:shell', icon: 'local-agents', legacyDiag: true, keywords: 'shell bash powershell sandbox timeout cwd working directory 命令执行 终端 沙箱 超时' },
+  { id: 'engine:agent-loop', label: 'Agent loop', page: 'plugins', target: 'dsh:agent-loop', icon: 'models', legacyDiag: true, keywords: 'agent loop max parallel tool calls turns 智能体 运行 循环 并行 工具调用' },
+  { id: 'engine:subagent', label: 'Subagents', page: 'plugins', target: 'dsh:subagent', icon: 'bot-models', legacyDiag: true, surfaceMode: 'agent', keywords: 'subagents subagent max depth active models 子代理 子智能体 深度' },
+]
+
+// Technical engine diagnostics folded under Settings → Plugins → Advanced → Engine diagnostics.
+const ENGINE_DIAGNOSTICS_SEARCH_ENTRIES = [
+  { id: 'engine:diagnostics', label: 'Engine diagnostics', page: 'plugins', target: 'diagnostics', icon: 'plugins', keywords: 'engine diagnostics advanced shell agent loop 引擎诊断 高级 诊断 参数' },
+  { id: 'engine:shell', label: 'Shell', page: 'plugins', target: 'diagnostics:shell', icon: 'local-agents', keywords: 'shell bash powershell sandbox timeout spill output cwd working directory 命令执行 终端 沙箱 超时' },
+  { id: 'engine:agent-loop', label: 'Agent loop', page: 'plugins', target: 'diagnostics:agent-loop', icon: 'models', keywords: 'agent loop max parallel tool calls turns 智能体 运行 循环 并行 工具调用' },
+  { id: 'engine:subagent', label: 'Subagents', page: 'plugins', target: 'diagnostics:subagent', icon: 'bot-models', surfaceMode: 'agent', keywords: 'subagents subagent max depth active models 子代理 子智能体 深度' },
 ]
 
 const ENGINE_MODELS_SEARCH_ENTRY = {
@@ -102,18 +111,34 @@ export function searchHits(query, { roster, extra = [], dsh = null, pageAvailabl
   const dshSections = dsh?.sections ?? []
   const hasDshPlugins = dshSections.some(row => row?.id === 'plugins')
   const hasDshModels = dshSections.some(row => row?.id === 'models')
+  const hasWebSearch = dshSections.some(row => row?.id === 'web-search')
+  const hasEngineDiagnostics = dshSections.some(row => row?.id === 'engine-diagnostics')
   const supportsPluginSubTarget = Boolean(dsh?.pluginSubTarget || dsh?.ownWindow)
   const surfaceMode = dsh?.surfaceMode ?? 'bot'
   const engineEntries = [
     ...(hasDshPlugins && pageAvailable('plugins')
       ? ENGINE_PLUGIN_SEARCH_ENTRIES
-        .filter(entry => (entry.target === 'dsh' || supportsPluginSubTarget) && (!entry.surfaceMode || entry.surfaceMode === surfaceMode))
+        .filter(entry => (entry.target === 'dsh' || supportsPluginSubTarget)
+          && (!entry.legacyWebSearch || !hasWebSearch)
+          && (!entry.legacyDiag || !hasEngineDiagnostics)
+          && (!entry.surfaceMode || entry.surfaceMode === surfaceMode))
         .map(entry => ({
           ...entry,
           kind: 'setting',
           title: t(entry.label),
           meta: t('Engine'),
           haystack: `${entry.label} ${t(entry.label)} dsh engine ${t('Engine')} ${entry.keywords}`.toLowerCase(),
+        }))
+      : []),
+    ...(hasEngineDiagnostics && pageAvailable('plugins')
+      ? ENGINE_DIAGNOSTICS_SEARCH_ENTRIES
+        .filter(entry => !entry.surfaceMode || entry.surfaceMode === surfaceMode)
+        .map(entry => ({
+          ...entry,
+          kind: 'setting',
+          title: t(entry.label),
+          meta: t('Plugins'),
+          haystack: `${entry.label} ${t(entry.label)} plugins advanced ${t('Plugins')} ${t('Advanced')} ${entry.keywords}`.toLowerCase(),
         }))
       : []),
     ...(hasDshModels && pageAvailable('models')

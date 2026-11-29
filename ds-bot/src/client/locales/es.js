@@ -3029,6 +3029,14 @@ export const ES = {
   "Proxy address": "Dirección del proxy",
   "Bypass": "Omitir para",
   "Invalid proxy address": "Dirección de proxy no válida",
+  "Engine settings are read-only in this profile.": "Los ajustes del motor son de solo lectura en este perfil.",
+  "Overridden by {fields}": "Anulado por {fields}",
+  "Managed by environment": "Gestionado por el entorno",
+  "Managed in Models": "Gestionado en Modelos",
+  "Engine diagnostics": "Diagnóstico del motor",
+  "Credential name": "Nombre de credencial",
+  "Custom endpoint": "Endpoint personalizado",
+  "Enter letters, numbers, and underscores only": "Usa solo letras, números y guiones bajos",
 }
 
 export const HOST_ERRORS_ES = [
