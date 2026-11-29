@@ -145,6 +145,119 @@ test('a late setOption reply can overwrite neither the session config nor the cl
   assert.equal(configOptionsOfTest(engine.listed.configOptions, 'thought_level'), undefined, 'the catalog config keeps the newer notification state')
 })
 
+test('a stale setOption reply cannot pin the default tier a newer notification already moved past (#2564)', async t => {
+  const engine = new AcpEngine('local-test', {
+    name: 'Test ACP', kind: 'acp', command: process.execPath,
+  }, { findExecutable: path => path })
+  t.after(() => engine.close())
+  const modelOption = { id: 'model', category: 'model', name: 'Model', currentValue: 'fake-small', options: [{ value: 'fake-small', name: 'Fake Small' }] }
+  const modeOption = { id: 'mode', category: 'mode', name: 'Mode', currentValue: 'build', options: [{ value: 'build', name: 'build' }] }
+  const thoughtAt = currentValue => ({ id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue, options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] })
+  const switching = deferred()
+  let switchRequests = 0
+  const peer = {
+    request: async (method) => {
+      if (method === 'session/new') return { sessionId: 'acp-1', configOptions: [modelOption, thoughtAt('low'), modeOption] }
+      if (method === 'session/set_config_option') { switchRequests += 1; return switching.promise }
+      if (method === 'session/prompt') return { stopReason: 'end_turn' }
+      return {}
+    },
+  }
+  engine.ensure = async () => peer
+  const opening = engine.open('target', { cwd: process.cwd(), preset: undefined, model: 'fake-small' })
+  await waitFor(() => switchRequests === 1)
+
+  // While the model switch is in flight, the CLI's own notification reports the
+  // session now sits at high: semantically newer than the pending reply.
+  engine.onNotice('session/update', {
+    sessionId: 'acp-1',
+    update: { sessionUpdate: 'config_option_update', configOptions: [modelOption, thoughtAt('high'), modeOption] },
+  })
+  // The late reply still carries the pre-notification snapshot at low.
+  switching.resolve({ configOptions: [modelOption, thoughtAt('low'), modeOption] })
+  const session = await opening
+  assert.equal(session.defaultEffort, 'high', 'the stale reply must not record its outdated tier as the session default')
+
+  // The next turn asking for low must actually switch: the session sits at high.
+  const sent = []
+  peer.request = async (method, params) => {
+    if (method === 'session/set_config_option') { sent.push(params); return { configOptions: [modelOption, thoughtAt(params.value), modeOption] } }
+    if (method === 'session/prompt') return { stopReason: 'end_turn' }
+    return {}
+  }
+  await engine.prompt(session, [{ type: 'text', text: 'hi' }], { effort: 'low' })
+  assert.ok(
+    sent.some(params => params.configId === 'thought_level' && params.value === 'low'),
+    'a turn requesting low must send the thought_level switch instead of trusting the stale default',
+  )
+})
+
+test('one session\'s late reply cannot restore shared catalog efforts another session already cleared (#2564)', async t => {
+  const engine = new AcpEngine('local-test', {
+    name: 'Test ACP', kind: 'acp', command: process.execPath,
+  }, { findExecutable: path => path })
+  t.after(() => engine.close())
+  const peer = { request: async () => ({}) }
+  engine.ensure = async () => peer
+  const modelOption = { id: 'model', category: 'model', name: 'Model', currentValue: 'fake-small', options: [{ value: 'fake-small', name: 'Fake Small' }] }
+  const modeOption = { id: 'mode', category: 'mode', name: 'Mode', currentValue: 'build', options: [{ value: 'build', name: 'build' }] }
+  const thoughtOption = { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] }
+  engine.remember({
+    configOptions: [modelOption, thoughtOption, modeOption],
+    models: { availableModels: [{ modelId: 'fake-small', name: 'Fake Small', _meta: { reasoningEfforts: [{ id: 'low', name: 'low' }, { id: 'high', name: 'high' }], reasoningEffortsObserved: true } }] },
+  })
+  const sessionA = engine.createSession('session-a')
+  sessionA.acpSessionId = 'acp-a'
+  sessionA.configOptions = [modelOption, thoughtOption, modeOption]
+  engine.sessions.set('session-a', sessionA)
+  const sessionB = engine.createSession('session-b')
+  sessionB.acpSessionId = 'acp-b'
+  sessionB.configOptions = [modelOption, thoughtOption, modeOption]
+  engine.sessions.set('session-b', sessionB)
+
+  // Session A's model switch goes out; while it is in flight, session B's
+  // complete notification without thought_level clears the shared evidence.
+  const pending = deferred()
+  let switchRequests = 0
+  peer.request = async (method) => {
+    if (method === 'session/set_config_option') { switchRequests += 1; return pending.promise }
+    return {}
+  }
+  const switching = engine.setOption(sessionA, 'model', 'fake-small')
+  await waitFor(() => switchRequests === 1)
+  engine.onNotice('session/update', {
+    sessionId: 'acp-b',
+    update: { sessionUpdate: 'config_option_update', configOptions: [modelOption, modeOption] },
+  })
+  assert.deepEqual(engine.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts, [])
+
+  // Session A's late reply still carries the pre-clear snapshot: session A's
+  // own per-session ordering does not see session B's notification as newer,
+  // yet the shared per-model catalog ordering must refuse the restore.
+  pending.resolve({ configOptions: [modelOption, thoughtOption, modeOption] })
+  await switching
+  assert.deepEqual(
+    engine.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts,
+    [],
+    'the efforts session B cleared must not be restored by session A\'s older in-flight reply',
+  )
+
+  // Per-model ordering is not a global freeze: the very same stale generation
+  // may still contribute evidence for a model nobody touched since.
+  engine.remember({
+    configOptions: [
+      { id: 'model', category: 'model', name: 'Model', currentValue: 'fake-large', options: [{ value: 'fake-large', name: 'Fake Large' }] },
+      { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] },
+      modeOption,
+    ],
+  }, { configGen: 0 })
+  assert.deepEqual(
+    engine.listed.models.find(entry => entry.modelId === 'fake-large')?._meta?.reasoningEfforts?.map(effort => effort.id),
+    ['low', 'high'],
+    'evidence for a different, untouched model still applies',
+  )
+})
+
 const configOptionsOfTest = (options, category) => (Array.isArray(options) ? options : []).find(option => option?.category === category)
 
 test('closing a coordinator during mode setup cannot spawn a replacement worker for model setup', async t => {

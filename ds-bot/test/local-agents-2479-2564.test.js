@@ -578,3 +578,73 @@ const MODEL_OPTIONS = [
 ]
 
 const catalogIdOf = entry => String(entry?.modelId ?? entry?.id ?? '')
+
+test('a family whose variants the config lists explicitly does not collapse into a synthetic base (#2564)', () => {
+  // A mixed catalog: the config serves concrete <base>-<tier> ids as models of
+  // their own, next to a plain base with its own variants. Folding the explicit
+  // family would re-derive the pruned synthetic base `m` the catalog dropped.
+  const models = modelsFromProbe({
+    configOptions: [
+      {
+        id: 'model', category: 'model', name: 'Model', currentValue: 'm-low',
+        options: [
+          { value: 'other', name: 'Other' },
+          { value: 'm-low', name: 'M (Low)' },
+          { value: 'm-high', name: 'M (High)' },
+        ],
+      },
+    ],
+    models: {
+      availableModels: [
+        { modelId: 'other-low', name: 'Other Low' },
+        { modelId: 'other-high', name: 'Other High' },
+        { modelId: 'm-low', name: 'M (Low)' },
+        { modelId: 'm-high', name: 'M (High)' },
+      ],
+    },
+  })
+  assert.equal(models.some(model => model.id === 'm'), false, 'the explicit-variant family must not re-derive the absent base m')
+  assert.ok(models.some(model => model.id === 'm-low'), 'the concrete variant stays a model of its own')
+  assert.ok(models.some(model => model.id === 'm-high'), 'the concrete variant stays a model of its own')
+  assert.deepEqual(models.find(model => model.id === 'other')?.reasoning?.efforts?.map(effort => effort.id), ['low', 'high'], 'genuine unlisted families still collapse to their base')
+})
+
+test('folding a variant family keeps native efforts attached to a concrete variant entry (#2564)', () => {
+  const parse = () => modelsFromProbe({
+    configOptions: [
+      { id: 'model', category: 'model', name: 'Model', currentValue: 'other', options: [{ value: 'other', name: 'Other' }] },
+    ],
+    models: {
+      availableModels: [
+        { modelId: 'other-low', name: 'Other Low' },
+        { modelId: 'other-high', name: 'Other High' },
+        { modelId: 'm-low', name: 'M Low' },
+        { modelId: 'm-high', name: 'M High', _meta: { reasoningEfforts: [{ id: 'xhigh', name: 'Extra high' }] } },
+      ],
+    },
+  })
+  const folded = parse().find(model => model.id === 'm')
+  assert.deepEqual(
+    folded?.reasoning?.efforts?.map(effort => effort.id),
+    ['low', 'high', 'xhigh'],
+    'the folded family unions the native efforts m-high itself carries, weak-to-strong',
+  )
+
+  // A base the config does list keeps the same native evidence from its variants.
+  const listed = modelsFromProbe({
+    configOptions: [
+      { id: 'model', category: 'model', name: 'Model', currentValue: 'm', options: [{ value: 'm', name: 'M' }] },
+    ],
+    models: {
+      availableModels: [
+        { modelId: 'm-low', name: 'M Low' },
+        { modelId: 'm-high', name: 'M High', _meta: { reasoningEfforts: [{ id: 'xhigh', name: 'Extra high' }] } },
+      ],
+    },
+  })
+  assert.deepEqual(
+    listed.find(model => model.id === 'm')?.reasoning?.efforts?.map(effort => effort.id),
+    ['low', 'high', 'xhigh'],
+    'a config-listed base keeps the native efforts attached to its variants too',
+  )
+})

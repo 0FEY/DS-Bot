@@ -80,6 +80,12 @@ export class AcpEngine {
     // reply whose request went out before a newer config notification was
     // processed cannot roll the catalog back to its older snapshot (#2564).
     this.catalog.configGeneration ??= 0
+    // Per-model catalog ordering is separate from session config ordering: the
+    // generation stamped on model M's evidence is the shared counter's value
+    // when it was applied, so one session's late in-flight reply cannot restore
+    // what another session already cleared or refreshed for that same model —
+    // while sessions working on different models never block each other (#2564).
+    this.catalog.modelGenerations ??= new Map()
     this.listed = this.catalog.listed
     // The commands each agent session lists, by the agent's session id.
     this.commands = new Map()
@@ -582,23 +588,26 @@ export class AcpEngine {
     const session = this.sessionFor(dshSessionId)
     try {
       const configGen = session.configGeneration ?? 0
+      const catalogGen = this.catalog.configGeneration
       const { reply, loaded } = resumeId !== undefined
         ? await this.loadSession(peer, { cwd, mcp, resumeId, resumeOnly })
         : { reply: await this.newSession(peer, { cwd, mcp }), loaded: false }
       session.acpSessionId = reply?.sessionId ?? resumeId
       session.cwd = cwd
       session.resumed = loaded
-      const loadedEffort = configOptionsOf(reply?.configOptions ?? [], 'thought_level')?.currentValue
       // The reply is semantically older than any config notification processed
       // for this session since the request went out: it must not roll the
       // session config back nor restore evidence the notification cleared.
       const configStale = Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 && (session.configGeneration ?? 0) > configGen
+      // A stale reply's own tiers are outdated: the live session config the
+      // newer notification left behind is the authoritative read instead (#2564).
+      const loadedEffort = configOptionsOf((configStale ? session.configOptions : reply?.configOptions) ?? [], 'thought_level')?.currentValue
       // Some agents list nothing on session/load: the session reads what this CLI
       // listed before rather than guessing a mode or model list. The config is
       // per-session state: a fresh reply's own config wins, the notice's newer
       // config stands over a stale reply, and only a reply without config falls
       // back to what the catalog holds.
-      const listed = this.remember(reply, { configStale })
+      const listed = this.remember(reply, { configStale, configGen: catalogGen })
       session.configOptions = (Array.isArray(reply?.configOptions) && reply.configOptions.length > 0)
         ? (configStale ? session.configOptions : reply.configOptions)
         : (session.configOptions ?? listed.configOptions)
@@ -652,6 +661,10 @@ export class AcpEngine {
     // even a notification processed while this call was still awaiting its peer
     // is semantically newer than the reply this request will bring back.
     const configGen = session.configGeneration ?? 0
+    // The shared catalog generation is captured the same way: evidence in the
+    // reply this request will bring back is older than anything applied to the
+    // catalog — by this or any other session — after this moment (#2564).
+    const catalogGen = this.catalog.configGeneration
     const worker = this.workerOf(session)
     if (worker !== undefined && worker !== this) return worker.setOption(session, category, value, { strict })
     const peer = await this.ensure()
@@ -674,10 +687,14 @@ export class AcpEngine {
         // the shared catalog's upsert/prune/clear state (#2564).
         const configStale = (session.configGeneration ?? 0) > configGen
         if (!configStale) session.configOptions = reply.configOptions
-        this.remember(reply, { configStale })
+        this.remember(reply, { configStale, configGen: catalogGen })
         // remember() can rebuild listed.models with fresh evidence; the session's
         // snapshot must not keep pointing at the pre-merge list.
         session.models = this.listed.models
+        // Callers read the reply's config as the state they asked for. A stale
+        // reply must not hand them its outdated snapshot: what the session
+        // actually runs is the live config the newer notification left (#2564).
+        if (configStale && Array.isArray(session.configOptions)) return { ...reply, configOptions: session.configOptions }
       }
       return reply
     } catch (error) {
@@ -948,14 +965,25 @@ export class AcpEngine {
     const preRefresh = epoch !== undefined && epoch.invalidate !== this.catalog.invalidateEpoch
     if (preRefresh) return this.listed
     const stale = epoch !== undefined && epoch.write !== this.catalog.writeEpoch
-    // configGen orders probe config snapshots by when their request went out,
-    // not by when their reply finished awaiting; configStale marks a session
-    // reply whose request predates a newer notification for that same session.
-    // Either way the late reply must not roll the config — or the
-    // observed-effort evidence a newer complete snapshot already cleared —
-    // back to its older state.
-    const configOutdated = configStale || (configGen !== undefined && configGen < this.catalog.configGeneration)
+    // The shared config slot keeps last-write-wins across concurrent sessions —
+    // a reply that is not stale for its own session is valid evidence for what
+    // the CLI offers — while configStale still stops a reply whose request
+    // predates a newer notification for that same session. Per-model evidence
+    // is ordered separately, by the per-model catalog generation below.
+    const configOutdated = configStale
     const configOptions = !stale && !configOutdated && Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 ? reply.configOptions : undefined
+    // configGen orders per-model effort evidence by the shared catalog
+    // generation captured synchronously when the request went out, so a late
+    // reply — from any session — cannot restore what a newer complete snapshot
+    // already cleared or refreshed for that model (#2564). Notifications carry
+    // no configGen: they always describe the CLI's state as of now.
+    const rawConfig = !stale && Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 ? reply.configOptions : undefined
+    const generations = this.catalog.modelGenerations ??= new Map()
+    const stampModel = (modelId) => {
+      this.catalog.configGeneration += 1
+      generations.set(modelId, this.catalog.configGeneration)
+    }
+    const evidenceFresh = modelId => configGen === undefined || configGen >= (generations.get(modelId) ?? 0)
     if (configOptionsOf(configOptions ?? [], 'model') !== undefined) this.hasModelConfig = true
     const rawModes = !stale ? reply?.modes?.availableModes ?? configOptionsOf(configOptions ?? [], 'mode')?.options : undefined
     const modes = Array.isArray(rawModes) && rawModes.length > 0 ? rawModes : undefined
@@ -976,17 +1004,37 @@ export class AcpEngine {
       }
       if (modes !== undefined) this.listed.modes = modes
       if (models !== undefined) this.listed.models = unionById(this.listed.models, models, { stale })
-      const effortEvidence = liveModelEffortEvidence(configOptions)
-      if (effortEvidence !== undefined && !liveEvidenceSuppressed(this.listed.models, configOptions, effortEvidence)) {
+    }
+    // Per-model effort evidence applies even when the shared config slot above
+    // was outdated for this session: the snapshot can still be the freshest
+    // knowledge the catalog has for the model it names, and only the per-model
+    // generation decides whether it is semantically older than what landed.
+    if (rawConfig !== undefined) {
+      const effortEvidence = liveModelEffortEvidence(rawConfig)
+      if (effortEvidence !== undefined && evidenceFresh(effortEvidence.modelId) && !liveEvidenceSuppressed(this.listed.models, rawConfig, effortEvidence)) {
         // A live update can name a model the CLI's own catalog never listed:
         // the entry created for it is a synthetic inference, flagged so the
         // variant catalog can prune it later without ever pruning a model
         // the CLI itself listed (#2564).
         this.listed.models = upsertModelEffortEvidence(this.listed.models, { ...effortEvidence, synthetic: true })
+        stampModel(effortEvidence.modelId)
       }
+      if (isClearingShape(rawConfig)) {
+        const modelId = scalarValueOf(configOptionsOf(rawConfig, 'model')?.currentValue).trim()
+        if (modelId !== '' && evidenceFresh(modelId)) {
+          const cleared = clearedObservedEfforts(this.listed.models, rawConfig)
+          if (cleared !== undefined) this.listed.models = cleared
+          // Even with nothing left to clear the snapshot is the newest word on
+          // this model: stamping it stops older in-flight replies from re-adding
+          // the efforts it no longer offers (#2564).
+          stampModel(modelId)
+        }
+      }
+    }
+    // A reply that carries models but no config still prunes: the variants the
+    // listing itself just delivered are what retire the synthetic base entries.
+    if (rawConfig !== undefined || models !== undefined) {
       this.listed.models = pruneSyntheticBaseEntries(this.listed.models, this.listed.configOptions)
-      const cleared = clearedObservedEfforts(this.listed.models, configOptions)
-      if (cleared !== undefined) this.listed.models = cleared
     }
     return this.listed
   }
@@ -1378,6 +1426,17 @@ function pruneSyntheticBaseEntries(availableModels, configOptions) {
   })
 }
 
+// The shape that proves a model has no thought levels at all: a complete live
+// config snapshot — carrying both the model and the mode select, as a full
+// session/new, session/set_config_option or full update does — that shows no
+// thought_level. A partial update proves nothing.
+function isClearingShape(configOptions) {
+  if (!Array.isArray(configOptions)) return false
+  if (configOptionsOf(configOptions, 'model') === undefined || configOptionsOf(configOptions, 'mode') === undefined) return false
+  if (configOptionsOf(configOptions, 'thought_level') !== undefined) return false
+  return scalarValueOf(configOptionsOf(configOptions, 'model')?.currentValue).trim() !== ''
+}
+
 // A complete live config snapshot — one carrying both the model and the mode
 // select, as a full session/new, session/set_config_option or full update does
 // — that shows no thought_level contradicts earlier observed evidence: the
@@ -1385,11 +1444,8 @@ function pruneSyntheticBaseEntries(availableModels, configOptions) {
 // explicit empty list, which still blocks the shared fallback. A partial update
 // proves nothing, and the CLI's own native efforts are never touched.
 function clearedObservedEfforts(availableModels, configOptions) {
-  if (!Array.isArray(configOptions)) return undefined
-  if (configOptionsOf(configOptions, 'model') === undefined || configOptionsOf(configOptions, 'mode') === undefined) return undefined
-  if (configOptionsOf(configOptions, 'thought_level') !== undefined) return undefined
+  if (!isClearingShape(configOptions)) return undefined
   const modelId = scalarValueOf(configOptionsOf(configOptions, 'model')?.currentValue).trim()
-  if (modelId === '') return undefined
   const entries = Array.isArray(availableModels) ? availableModels : []
   const index = entries.findIndex(entry => catalogEntryId(entry) === modelId)
   if (index === -1) return undefined
@@ -1575,6 +1631,23 @@ export function modelsFromProbe(probe) {
     for (const effort of own) if (!known.has(effort.id)) merged.push(effort)
     return sortEfforts(merged)
   }
+  // A variant family's native evidence can sit on any of its entries: the base
+  // id itself, or attached to one concrete variant (<base>-<tier>) — folding
+  // the family must not drop either side. An explicit empty list anywhere is
+  // evidence of its own and contributes nothing to the union.
+  const familyNativeOf = (baseId) => {
+    const seen = new Map()
+    let found = false
+    const collect = (own) => {
+      if (own === undefined || own === null) return
+      found = true
+      for (const effort of own) if (!seen.has(effort.id)) seen.set(effort.id, effort)
+    }
+    collect(nativeLevelsOf(baseId))
+    const group = groups.get(baseId)
+    if (group !== undefined) for (const tier of group.keys()) collect(nativeLevelsOf(`${baseId}-${tier}`))
+    return found ? sortEfforts([...seen.values()]) : undefined
+  }
 
   const configIds = new Set(configBases.map(base => base.id))
   const variantMode = configBases.some(base => groups.has(base.id))
@@ -1605,7 +1678,7 @@ export function modelsFromProbe(probe) {
   }
   const out = configBases.map((model) => {
     // Leave defaultEffort unset so a Bot without a chosen level keeps the CLI's default.
-    const efforts = unionEfforts(tiersOf(model.id), nativeLevelsOf(model.id))
+    const efforts = unionEfforts(tiersOf(model.id), familyNativeOf(model.id))
     return efforts.length > 0 ? { ...model, reasoning: { efforts } } : model
   })
 
@@ -1613,13 +1686,22 @@ export function modelsFromProbe(probe) {
   // collapsed to their base so a pick reaches it the way the config entries do.
   for (const [baseId, group] of groups) {
     if (configIds.has(baseId) || group.size < 2) continue
+    // The config already lists this family's variants explicitly: it serves
+    // the concrete tier ids as models of their own, so collapsing them into a
+    // base id would synthesize an entry the CLI does not offer — and would
+    // re-derive the pruned synthetic base in a mixed catalog (#2564).
+    let explicit = true
+    for (const tier of group.keys()) {
+      if (!configIds.has(`${baseId}-${tier}`)) { explicit = false; break }
+    }
+    if (explicit) continue
     for (const tier of group.keys()) consumed.add(`${baseId}-${tier}`)
     const first = group.values().next().value
     const stripped = String(first?.name ?? '').replace(/\s*\([^()]*\)\s*$/u, '').trim()
     out.push({
       id: baseId,
       name: stripped !== '' ? stripped : baseId,
-      reasoning: { efforts: unionEfforts(vocabulary.filter(tier => group.has(tier)).map(effortOf), nativeLevelsOf(baseId)) },
+      reasoning: { efforts: unionEfforts(vocabulary.filter(tier => group.has(tier)).map(effortOf), familyNativeOf(baseId)) },
     })
   }
 
