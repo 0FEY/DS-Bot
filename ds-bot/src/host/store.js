@@ -906,15 +906,18 @@ export function install(rt) {
     // snapshot when it runs, so it already holds this caller's change.
     const joined = queued !== undefined
     const epoch = lockEpoch
-    queued ??= queueWrite()
-    const settle = skipped => {
-      if (skipped !== undefined && required) throw new Error(`This host cannot save the Bot team: ${skipped}`)
-    }
     // A caller that joined would have had a write of its own, so a shared write
     // that failed (e.g. a rename blocked on Windows) gets one more try for it. Not
     // once an adopt replaced or is about to replace the state: that state lacks the
     // caller's change, and writing it must not settle a required save.
     const replaced = () => adopting !== undefined || lockEpoch !== epoch
+    const lockLost = () => Object.assign(new Error('ds-bot: the Bot team file changed and was adopted before this save'), { code: 'ELOCKLOST' })
+    if (required && replaced()) return Promise.reject(lockLost())
+    queued ??= queueWrite()
+    const settle = ({ skipped, epoch: writtenEpoch } = {}) => {
+      if (skipped !== undefined && required) throw new Error(`This host cannot save the Bot team: ${skipped}`)
+      if (required && writtenEpoch !== epoch) throw lockLost()
+    }
     return queued.then(settle, error => {
       if (!joined || error?.code === 'ELOCKLOST' || stopped || replaced() || !writable() || replaced()) throw error
       queued ??= queueWrite()
@@ -928,7 +931,7 @@ export function install(rt) {
       // it may have made this host read-only (e.g. a file a newer DS Bot wrote).
       if (stuck !== undefined || holder !== undefined) {
         warnReadOnly()
-        return readOnly()
+        return { skipped: readOnly() }
       }
       // The snapshot is taken here, so a save made while an adopt was pending
       // writes the adopted state, not the stale one it had.
@@ -966,6 +969,7 @@ export function install(rt) {
         for (const listener of savedListeners) {
           try { listener() } catch (error) { warn('ds-bot: saved listener failed: %s', error) }
         }
+        return { epoch }
       } catch (error) {
         await unlink(temp).catch(() => {})
         throw error
