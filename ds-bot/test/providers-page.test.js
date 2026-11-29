@@ -164,7 +164,15 @@ const teamRoster = (bots = [writer()]) => ({
 // The page keeps an unsaved draft per provider revision until the window reloads, so
 // each visit gets a revision of its own unless a test returns to the same one.
 let serial = 100
-const open = async (route, { detail: given, roster = teamRoster(), acts = {}, revision = ++serial } = {}) => {
+const open = async (route, options = {}) => {
+  const calls = await mount(route, options)
+  // A draft an earlier test left stays until it is discarded, as it would for a user.
+  const leftover = options.fresh === false ? undefined : all(byClass('bt-pv-savebar')[0]).find(node => node.type === 'button' && /^(Discard|Cancel)$/.test(textOf(node)))
+  if (leftover === undefined) return calls
+  leftover.props.onClick()
+  return mount(route, options)
+}
+const mount = async (route, { detail: given, roster = teamRoster(), acts = {}, revision = ++serial } = {}) => {
   instances = new Map()
   const detail = { ...(given ?? relayDetail()), revision }
   const calls = { save: [], add: [], detail: [], discover: [], remove: [], opened: [], revision }
@@ -391,6 +399,16 @@ test('a retry policy saves only the fields that were set', async () => {
   assert.deepEqual(plain(calls.save[0].patch), { retryPolicy: { mode: 'normal', maxRetries: 3 } })
 })
 
+test('a round trip through All errors keeps the tuned retry count', async () => {
+  await open('provider:relay')
+  click('Transient errors')
+  type(input('Max retries'), '3')
+  click('All errors')
+  assert.equal(input('Max retries'), undefined)
+  click('Transient errors')
+  assert.equal(input('Max retries').props.value, '3')
+})
+
 test('the custom form names every field it still needs, then adds the provider', async () => {
   const calls = await open('custom', { detail: relayDetail({ id: '', name: '', isNew: true, removable: false, key: null, displayName: { value: '' }, baseURL: { value: '' }, api: { value: '', choices: ['openai-completions'] }, models: { ...relayDetail().models, user: [], served: [] } }) })
   assert.deepEqual(plain(calls.detail), [['', { custom: true }]])
@@ -428,14 +446,16 @@ test('removing a provider asks once, inline', async () => {
   assert.deepEqual(calls.opened.at(-1), ['models'])
 })
 
-test('a draft survives leaving the page, until the provider changes underneath', async () => {
-  await open('provider:relay', { revision: 5 })
+test('a draft survives leaving the page and edits elsewhere, until this provider changes underneath', async () => {
+  const detail = relayDetail({ displayName: { value: 'Draft relay', placeholder: 'relay' } })
+  await open('provider:relay', { detail, revision: 5 })
   type(input('Endpoint'), 'https://draft.example')
-  await open('provider:relay', { revision: 5 })
+  // Another provider's save moved the shared revision; this one reads the same.
+  await open('provider:relay', { detail, revision: 6, fresh: false })
   assert.equal(input('Endpoint').props.value, 'https://draft.example')
   assert.match(saveBar(), /Unsaved changes/)
-  await open('provider:relay', { revision: 6 })
-  assert.equal(input('Endpoint').props.value, 'https://relay.example/v1')
+  await open('provider:relay', { detail: { ...detail, baseURL: { value: 'https://moved.example/v1', placeholder: '' } }, revision: 7, fresh: false })
+  assert.equal(input('Endpoint').props.value, 'https://moved.example/v1')
 })
 
 const selectMenu = label => all().find(node => typeof node.type === 'function' && node.type.name === 'SelectMenu' && node.props['aria-label'] === label)

@@ -319,10 +319,15 @@ test('an existing custom provider refreshes through its saved profile without a 
   assert.deepEqual(store, { RELAY_API_KEY: 'sk' })
 })
 
-test('a protocol whose listing pi-ai cannot read offers no refresh entry', async () => {
-  const user = { providers: { gem: { api: 'google-generative-ai', baseURL: 'https://gem.example/v1beta', models: [{ id: 'g' }] } } }
+test('a protocol whose listing pi-ai cannot read offers no refresh entry; Gemini\'s it can', async () => {
+  const user = { providers: {
+    gem: { api: 'google-generative-ai', baseURL: 'https://gem.example/v1beta', models: [{ id: 'g' }] },
+    odd: { api: 'bedrock-converse', baseURL: 'https://odd.example', models: [{ id: 'o' }] },
+  } }
   const { rt } = dsh({ user })
-  assert.equal(row(await rt.providersView(), 'gem').refreshable, false)
+  const view = await rt.providersView()
+  assert.equal(row(view, 'gem').refreshable, true)
+  assert.equal(row(view, 'odd').refreshable, false)
 })
 
 test('saving a provider writes only the fields it names, keeps advanced fields, and leaves the Bot model alone', async () => {
@@ -461,6 +466,38 @@ test('a backoff whose first delay outlasts the longest is refused before DSH see
   await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { retryPolicy: { mode: 'always', backoff: { maxDelayMs: 2 ** 31 } } } }), /at most 2147483647/)
 })
 
+test('a retry policy and model customizations are written leaf by leaf; fields the page did not restate stay', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', models: [{ id: 'a' }], retryPolicy: { mode: 'normal', maxRetries: 2, backoff: { initialDelayMs: 500, maxDelayMs: 9000 } } } } }
+  const { rt, writes } = dsh({ user })
+  const detail = await rt.providerDetail('relay')
+  await rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { retryPolicy: { mode: 'normal', maxRetries: 4, backoff: { initialDelayMs: 500, maxDelayMs: 9000 } } } })
+  assert.deepEqual(writes.at(-1)[1], [{ op: 'set', path: ['providers', 'relay', 'retryPolicy', 'maxRetries'], value: 4 }])
+  const again = await rt.providerDetail('relay')
+  await rt.saveProvider({ provider: 'relay', revision: again.revision, patch: { retryPolicy: { mode: 'always', backoff: { initialDelayMs: 500 } } } })
+  assert.deepEqual(writes.at(-1)[1], [
+    { op: 'unset', path: ['providers', 'relay', 'retryPolicy', 'maxRetries'] },
+    { op: 'set', path: ['providers', 'relay', 'retryPolicy', 'mode'], value: 'always' },
+    { op: 'unset', path: ['providers', 'relay', 'retryPolicy', 'backoff', 'maxDelayMs'] },
+  ])
+})
+
+test('a switch between the OpenAI protocols keeps compatibility switches set by hand', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', compat: { supportsDeveloperRole: true, supportsStore: false }, models: [{ id: 'a' }] } } }
+  const { rt, writes } = dsh({ user })
+  const detail = await rt.providerDetail('relay')
+  await rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { api: 'openai-responses' } })
+  assert.deepEqual(writes.at(-1)[1][1], { op: 'set', path: ['providers', 'relay', 'compat'], value: { supportsDeveloperRole: true } })
+})
+
+test('a Gemini route can list its models; the environment key on an add page says where it comes from', async () => {
+  const user = { providers: { gem: { api: 'google-generative-ai', baseURL: 'https://generativelanguage.googleapis.com/v1beta', models: [{ id: 'g' }] } } }
+  const { rt } = dsh({ user })
+  assert.equal((await rt.providerDetail('gem')).models.listable, true)
+  rt.ctx.get('credentials').describe = async ref => (ref === 'MOONSHOTAI_API_KEY' ? { configured: true, source: 'env', writable: true } : { configured: false, writable: true })
+  const adding = await rt.providerDetail('moonshotai')
+  assert.deepEqual(adding.key, { ref: 'MOONSHOTAI_API_KEY', configured: true, writable: true, source: 'env' })
+})
+
 test('a protocol typed on the page but not saved is asked as a draft, without the stored key', async () => {
   const user = { providers: { relay: { baseURL: 'https://relay.example/v1', apiKeyEnv: 'RELAY_API_KEY', models: [{ id: 'a' }] } } }
   const { rt, discovered } = dsh({ user, keys: { RELAY_API_KEY: 'sk-relay' } })
@@ -482,7 +519,7 @@ test('a protocol change on a declared route takes that protocol\'s compatibility
   ])
 })
 
-test('a retry policy is checked and written whole; null puts the inherited one back', async () => {
+test('a retry policy is checked and written by field; null puts the inherited one back', async () => {
   const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', models: [{ id: 'a' }], retryPolicy: { mode: 'always' } } } }
   const { rt, writes } = dsh({ user })
   const detail = await rt.providerDetail('relay')
@@ -492,7 +529,12 @@ test('a retry policy is checked and written whole; null puts the inherited one b
   await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { retryPolicy: { mode: 'normal', backoff: { jitterRatio: 2 } } } }), /between 0 and 1/)
   writes.length = 0
   await rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { retryPolicy: { mode: 'normal', maxRetries: 2, retryableCodes: ['RATE_LIMIT', 'MY_CODE'], backoff: { initialDelayMs: 1000 } } } })
-  assert.deepEqual(writes.at(-1)[1], [{ op: 'set', path: ['providers', 'relay', 'retryPolicy'], value: { mode: 'normal', maxRetries: 2, retryableCodes: ['RATE_LIMIT', 'MY_CODE'], backoff: { initialDelayMs: 1000 } } }])
+  assert.deepEqual(writes.at(-1)[1], [
+    { op: 'set', path: ['providers', 'relay', 'retryPolicy', 'mode'], value: 'normal' },
+    { op: 'set', path: ['providers', 'relay', 'retryPolicy', 'maxRetries'], value: 2 },
+    { op: 'set', path: ['providers', 'relay', 'retryPolicy', 'retryableCodes'], value: ['RATE_LIMIT', 'MY_CODE'] },
+    { op: 'set', path: ['providers', 'relay', 'retryPolicy', 'backoff'], value: { initialDelayMs: 1000 } },
+  ])
   const again = await rt.providerDetail('relay')
   await rt.saveProvider({ provider: 'relay', revision: again.revision, patch: { retryPolicy: null } })
   assert.deepEqual(writes.at(-1)[1], [{ op: 'unset', path: ['providers', 'relay', 'retryPolicy'] }])

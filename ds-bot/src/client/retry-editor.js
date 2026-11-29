@@ -49,7 +49,9 @@ export function RetryEditor({ retry, value, disabled, onChange }) {
   const pick = (next) => {
     if (next === mode) return
     if (next === 'default') { onChange(undefined); return }
-    onChange({ mode: next, ...(value?.backoff ? { backoff: value.backoff } : {}) })
+    // Transient-only fields ride along, so a round trip through All errors keeps them.
+    const { mode: _mode, ...rest } = value ?? {}
+    onChange({ ...rest, mode: next })
   }
   const set = (field, fieldValue) => {
     const next = { ...value }

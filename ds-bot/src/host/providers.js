@@ -12,7 +12,7 @@ const DEEPSEEK = 'llm-deepseek'
 const ROUTE_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
 // The protocols whose model-listing the pi-ai adapter can read. A route on any other
 // protocol has no refresh entry: the adapter would answer DISCOVERY_UNSUPPORTED.
-const LISTABLE_PROTOCOLS = new Set(PROTOCOLS)
+const LISTABLE_PROTOCOLS = new Set([...PROTOCOLS, 'google-generative-ai'])
 // DeepSeek's Messages endpoint when neither the profile nor $DEEPSEEK_BASE_URL names one.
 const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/anthropic'
 // What an empty capacity field is worth on each adapter family, shown beside the field.
@@ -167,6 +167,22 @@ const stale = () => Object.assign(new Error('The provider settings changed in an
 const whole = value => (Number.isInteger(value) && value > 0 ? value : undefined)
 const isRecord = value => typeof value === 'object' && value !== null && !Array.isArray(value)
 const MODALITIES = ['text', 'image']
+const sameValue = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+// Path writes that turn `before` into `after` leaf by leaf, as DSH's own Models page
+// writes them: an object field the page did not restate keeps what it holds. Arrays
+// and other values are written whole.
+function leafOps(path, before, after) {
+  if (!isRecord(before) || !isRecord(after)) return sameValue(before, after) ? [] : [{ op: 'set', path, value: after }]
+  const ops = []
+  for (const key of Object.keys(before)) {
+    if (!Object.hasOwn(after, key)) ops.push({ op: 'unset', path: [...path, key] })
+  }
+  for (const [key, value] of Object.entries(after)) {
+    if (!Object.hasOwn(before, key)) ops.push({ op: 'set', path: [...path, key], value })
+    else ops.push(...leafOps([...path, key], before[key], value))
+  }
+  return ops
+}
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 // Node timers, which DSH's retry backoff uses, take at most this many milliseconds.
 const MAX_DELAY_MS = 2_147_483_647
@@ -653,7 +669,12 @@ export function install(rt) {
       // Adding keeps a key already stored under the derived reference; an existing route
       // that names no reference does not read it.
       const info = await credentials.describe(keyRefFor(entry.provider)).catch(() => undefined)
-      key = { ref: keyRefFor(entry.provider), configured: isNew && info?.configured === true, writable: info?.writable !== false }
+      const configured = isNew && info?.configured === true
+      key = {
+        ref: keyRefFor(entry.provider), configured, writable: info?.writable !== false,
+        ...(configured && typeof info?.source === 'string' ? { source: info.source } : {}),
+        ...(configured && typeof info?.masked === 'string' && info.masked !== '' ? { masked: info.masked } : {}),
+      }
     }
     const env = key === null || key.configured ? [] : await Promise.all(credentialHints(entry)
       .filter(name => !name.toLowerCase().includes('oauth'))
@@ -661,7 +682,8 @@ export function install(rt) {
       .map(async name => ({ name, configured: (await credentials.describe(name).catch(() => undefined))?.configured === true })))
     const declared = entry.declared === true
     const api = typeof profile?.api === 'string' ? profile.api : undefined
-    const listable = family === 'pi-ai' && (declared || typeof profile?.baseURL === 'string')
+    // ChatGPT's route lists its models through its own sign-in, not an endpoint.
+    const listable = family === 'pi-ai' && !isChatGPT && (declared || typeof profile?.baseURL === 'string')
       ? LISTABLE_PROTOCOLS.has(api ?? 'openai-completions')
       : false
     // A catalog route's installed models, read from the adapter's own registry without
@@ -770,6 +792,8 @@ export function install(rt) {
       }
       if (value === undefined) {
         if (user[field] !== undefined) ops.push({ op: 'unset', path: sectionPath(entry, field) })
+      } else if ((field === 'retryPolicy' || field === 'modelOverrides') && isRecord(user[field])) {
+        ops.push(...leafOps(sectionPath(entry, field), user[field], value))
       } else {
         ops.push({ op: 'set', path: sectionPath(entry, field), value })
       }
@@ -781,9 +805,15 @@ export function install(rt) {
     }
     // A protocol change takes that protocol's compatibility switches; the old ones would
     // be refused by a protocol that does not declare them.
+    // A switch between the two OpenAI protocols keeps switches the user set by hand to
+    // something other than the old defaults, where the new protocol has them too.
     if (typeof patch.api === 'string' && patch.api !== profile?.api) {
       const compat = CUSTOM_COMPAT[patch.api]
-      if (compat !== undefined) ops.push({ op: 'set', path: sectionPath(entry, 'compat'), value: { ...compat } })
+      const oldDefaults = CUSTOM_COMPAT[profile?.api ?? 'openai-completions'] ?? {}
+      const tuned = compat !== undefined && isRecord(user.compat)
+        ? Object.fromEntries(Object.entries(user.compat).filter(([key, value]) => Object.hasOwn(compat, key) && !sameValue(value, oldDefaults[key])))
+        : {}
+      if (compat !== undefined) ops.push({ op: 'set', path: sectionPath(entry, 'compat'), value: { ...compat, ...tuned } })
       else if (user.compat !== undefined) ops.push({ op: 'unset', path: sectionPath(entry, 'compat') })
     }
     let newKey

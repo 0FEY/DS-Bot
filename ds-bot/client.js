@@ -63622,7 +63622,8 @@ function RetryEditor({ retry, value, disabled, onChange }) {
       onChange(void 0);
       return;
     }
-    onChange({ mode: next, ...value?.backoff ? { backoff: value.backoff } : {} });
+    const { mode: _mode, ...rest } = value ?? {};
+    onChange({ ...rest, mode: next });
   };
   const set = (field, fieldValue) => {
     const next = { ...value };
@@ -64091,7 +64092,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
     const remembered = drafts.get(memoryKey);
     setDetail(next);
     setBase(start);
-    if (keepDraft2 && remembered && remembered.revision === next.revision) setDraftState({ ...remembered.draft, key: "" });
+    if (keepDraft2 && remembered && remembered.base === JSON.stringify(start)) setDraftState({ ...remembered.draft, key: "" });
     else {
       drafts.delete(memoryKey);
       setDraftState(start);
@@ -64121,7 +64122,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
       if (patch2.api === GEMINI && current2.api !== GEMINI) next.models = toGemini(next.models);
       if (detail) {
         const { key: _key, ...kept } = next;
-        drafts.set(memoryKey, { revision: detail.revision, draft: kept });
+        drafts.set(memoryKey, { base: JSON.stringify(base), draft: kept });
       }
       return next;
     });
@@ -64366,7 +64367,10 @@ function ProviderEditor({ kind, id, actions, roster }) {
       onSave: () => {
         void save();
       },
-      onDiscard: creating ? () => actions.openSettings("models", "add") : discard
+      onDiscard: creating ? () => {
+        drafts.delete(memoryKey);
+        actions.openSettings("models", "add");
+      } : discard
     })
   );
 }

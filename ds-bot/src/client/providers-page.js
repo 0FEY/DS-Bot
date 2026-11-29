@@ -250,6 +250,8 @@ function AddChooser({ actions }) {
 }
 
 // Drafts outlive a visit to another page until the window reloads; a typed key does not.
+// A draft holds while the provider reads as it did when the draft began: an edit to
+// another provider moves the shared revision but not this one.
 const drafts = new Map()
 
 function initialDraft(detail, kind) {
@@ -327,7 +329,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
     const remembered = drafts.get(memoryKey)
     setDetail(next)
     setBase(start)
-    if (keepDraft && remembered && remembered.revision === next.revision) setDraftState({ ...remembered.draft, key: '' })
+    if (keepDraft && remembered && remembered.base === JSON.stringify(start)) setDraftState({ ...remembered.draft, key: '' })
     else { drafts.delete(memoryKey); setDraftState(start) }
   }
   // Only the newest read lands; an older one that answers late is dropped.
@@ -348,7 +350,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
       if (patch.api === GEMINI && current.api !== GEMINI) next.models = toGemini(next.models)
       if (detail) {
         const { key: _key, ...kept } = next
-        drafts.set(memoryKey, { revision: detail.revision, draft: kept })
+        drafts.set(memoryKey, { base: JSON.stringify(base), draft: kept })
       }
       return next
     })
@@ -513,7 +515,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
         : h('button', { type: 'button', className: 'bt-pv-link bt-pv-danger', disabled: saving, onClick: () => setConfirmRemove(true) }, h(TrashIcon), t('Remove provider'))) : null,
     h(SaveBar, {
       shown: dirty || notice !== '' || saveError !== '', creating, saving, ready, notice, error: saveError, missing, impact, confirmImpact,
-      onSave: () => { void save() }, onDiscard: creating ? () => actions.openSettings('models', 'add') : discard,
+      onSave: () => { void save() }, onDiscard: creating ? () => { drafts.delete(memoryKey); actions.openSettings('models', 'add') } : discard,
     }))
 }
 
