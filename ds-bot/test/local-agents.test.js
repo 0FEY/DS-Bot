@@ -1341,6 +1341,91 @@ test('codex app-server: permission downgrade during mid-recycle closeLive spawns
   assert.equal(resumes[0].params.approvalPolicy, 'on-request', 'replacement Codex process must launch with on-request approvalPolicy, never stale never')
 })
 
+test('codex app-server: permission downgrade during maintain()/openFor() reopens with tightened policy before turn/start (#2565)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-codex-maint-perm-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const recordPath = join(dir, 'rpc.jsonl')
+  const records = {}
+  let preset = 'danger-full-access'
+  const adapter = makeAdapter({
+    records,
+    preset: () => preset,
+    codexArgs: ['--record', recordPath],
+  })
+  t.after(() => adapter.dispose())
+
+  // Establish a saved Codex thread under danger-full-access, then close it so
+  // maintain() / note() must open a fresh bridge through openFor().
+  await collect(adapter.stream(options('s1', [user('m1', 'hello')], { provider: 'local-codex-cli' })))
+  const threadId = records.s1.cliSessionId
+  assert.ok(threadId)
+  await adapter.closeSession('s1')
+  assert.equal(adapter.live.size, 0)
+
+  const openPresets = []
+  const origSpawnEngine = adapter.deps.spawnEngine
+  let downgradeOnFirstOpen = true
+  adapter.deps.spawnEngine = (...args) => {
+    const engine = origSpawnEngine(...args)
+    const origOpen = engine.open.bind(engine)
+    engine.open = async (sessionId, openArgs) => {
+      openPresets.push(openArgs.preset)
+      const session = await origOpen(sessionId, openArgs)
+      if (downgradeOnFirstOpen) {
+        downgradeOnFirstOpen = false
+        // Simulate a permission downgrade landing while openFor() awaits engine.open(),
+        // before closeSession() reaches this maintenance bridge.
+        preset = 'read-only'
+      }
+      return session
+    }
+    return engine
+  }
+
+  const reply = await adapter.note('s1', 'Write a handoff note', AbortSignal.timeout(10_000))
+  assert.match(reply, /Write a handoff note/)
+  assert.deepEqual(openPresets, ['danger-full-access', 'read-only'])
+  assert.equal(adapter.live.size, 0)
+
+  const calls = readFileSync(recordPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  const resumes = calls.filter(c => c.method === 'thread/resume')
+  assert.equal(resumes.length, 2, 'stale open must be discarded and reopened with tightened policy')
+  assert.equal(resumes[0].params.threadId, threadId)
+  assert.equal(resumes[0].params.sandbox, 'danger-full-access')
+  assert.equal(resumes[0].params.approvalPolicy, 'never')
+  assert.equal(resumes[1].params.threadId, threadId)
+  assert.equal(resumes[1].params.sandbox, 'read-only')
+  assert.equal(resumes[1].params.approvalPolicy, 'on-request')
+
+  const lastResumeIndex = calls.findLastIndex(c => c.method === 'thread/resume')
+  const lastTurnIndex = calls.findLastIndex(c => c.method === 'turn/start')
+  assert.ok(lastTurnIndex > lastResumeIndex, 'maintain() must only send turn/start after reopening under read-only')
+  assert.equal(calls.filter(c => c.method === 'turn/start').length, 2, 'no turn/start may run on the discarded danger-full-access open')
+
+  // If closeSession() marks live dead while openFor() is awaiting engine.open(),
+  // maintain() must abort cleanly without dispatching turn/start.
+  preset = 'danger-full-access'
+  adapter.deps.spawnEngine = (...args) => {
+    const engine = origSpawnEngine(...args)
+    const origOpen = engine.open.bind(engine)
+    engine.open = async (sessionId, openArgs) => {
+      const session = await origOpen(sessionId, openArgs)
+      preset = 'read-only'
+      await adapter.closeSession(sessionId, 'the permission mode changed')
+      return session
+    }
+    return engine
+  }
+
+  await assert.rejects(
+    () => adapter.note('s1', 'Should not run', AbortSignal.timeout(10_000)),
+    err => err.code === 'LOCAL_AGENT_EXIT',
+  )
+  assert.equal(adapter.live.size, 0)
+  const afterAbortCalls = readFileSync(recordPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.equal(afterAbortCalls.filter(c => c.method === 'turn/start').length, 2, 'aborted maintenance open must not issue turn/start')
+})
+
 // #1144: Codex 0.166 reads ThreadStartParams at the top level and the MCP servers from
 // `config`; keys it does not know are dropped silently. With the old snake_case shape
 // the team tools never registered and the permission preset never applied.

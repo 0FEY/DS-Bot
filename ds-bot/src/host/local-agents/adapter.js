@@ -1131,66 +1131,33 @@ export class LocalAgentAdapter extends LlmAdapter {
     let resumeDropped = false
     if (live.engineSession === undefined) {
       const isForkOpen = live.forkFrom === true && priorCliId !== undefined
-      for (let attempt = 0; ; attempt += 1) {
-        if (live.dead) {
-          throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed before opening.`, 'LOCAL_AGENT_EXIT'), live)
-        }
-        // Re-read effective permissions right before opening so a downgrade
-        // during recycle, ensureMcp, or cwdFor never launches with stale policy.
-        const effectivePreset = this.deps.presetFor(sessionId)
-        const effectiveReview = this.deps.reviewFor?.(sessionId) === true
-        live.preset = effectivePreset
-        const openArgs = {
-          cwd,
-          mcp,
-          resumeId: priorCliId,
-          forkSession: isForkOpen,
-          resumeOnly: switchOnResumeLost && priorCliId !== undefined && !isForkOpen,
-          mode: cliMode(live.spec.kind, effectivePreset),
-          preset: effectivePreset,
-          requiredPreset: () => this.deps.requiredPresetFor?.(sessionId),
-          review: effectiveReview,
-          model: options.model,
-          defaultEffort: live.defaultEffort,
-          effort: live.effort,
-          // Codex carries the team instructions as developer config on a new
-          // thread (including when thread/resume falls back to thread/start, where
-          // the callback refreshes memory before thread/start sends startup config;
-          // thread/resume itself ignores `instructions`); Claude gets them
-          // appended at spawn; ACP reads them in the first prompt below.
-          instructions: live.spec.kind === 'codex'
-            ? () => {
-                if (!freshCli) refreshMemory()
-                return instructions
-              }
-            : undefined,
-          system: live.spec.kind === 'claude' ? instructions : undefined,
-        }
-        live.engineSession = await live.engine.open(sessionId, openArgs)
-          .catch(async error => {
-            if (live.spec.kind === 'codex' || error?.code === 'LOCAL_AGENT_SESSION_LOST') await this.closeLive(live)
-            throw toLlmError(error, live)
-          })
-        if (live.dead) {
-          const openedSession = live.engineSession
-          live.engineSession = undefined
-          await live.engine.closeSession?.(openedSession).catch(() => {})
-          live.engine.forget?.(sessionId)
-          throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
-        }
-        const latestPreset = this.deps.presetFor(sessionId)
-        const latestReview = this.deps.reviewFor?.(sessionId) === true
-        if (latestPreset === effectivePreset && latestReview === effectiveReview) break
-        const openedSession = live.engineSession
-        live.engineSession = undefined
-        await live.engine.closeSession?.(openedSession).catch(() => {})
-        live.engine.forget?.(sessionId)
-        if (live.spec.kind === 'codex') await live.engine.close?.().catch(() => {})
-        if (attempt >= 2) {
-          await this.closeLive(live, { idle: true }).catch(() => {})
-          throw new LlmError(`${live.spec.name} permission mode changed repeatedly while opening.`, 'LOCAL_AGENT_EXIT')
-        }
-      }
+      await this.openEngineSession(live, sessionId, permissionArgs => ({
+        cwd,
+        mcp,
+        resumeId: priorCliId,
+        forkSession: isForkOpen,
+        resumeOnly: switchOnResumeLost && priorCliId !== undefined && !isForkOpen,
+        ...permissionArgs,
+        model: options.model,
+        defaultEffort: live.defaultEffort,
+        effort: live.effort,
+        // Codex carries the team instructions as developer config on a new
+        // thread (including when thread/resume falls back to thread/start, where
+        // the callback refreshes memory before thread/start sends startup config;
+        // thread/resume itself ignores `instructions`); Claude gets them
+        // appended at spawn; ACP reads them in the first prompt below.
+        instructions: live.spec.kind === 'codex'
+          ? () => {
+              if (!freshCli) refreshMemory()
+              return instructions
+            }
+          : undefined,
+        system: live.spec.kind === 'claude' ? instructions : undefined,
+      }), {
+        onOpenError: async (error) => {
+          if (live.spec.kind === 'codex' || error?.code === 'LOCAL_AGENT_SESSION_LOST') await this.closeLive(live)
+        },
+      })
       // A resumed CLI reports its id only with `system/init`: keep the saved one
       // in the meantime, or a resume that fails would erase it. When DS Bot owns
       // the Bot part, a lost CLI session escalates to a formal `runtime-lost` part
@@ -1850,26 +1817,67 @@ export class LocalAgentAdapter extends LlmAdapter {
     return await this.maintain(sessionId, signal, work, { retryCliFlags: retryCliFlags - 1 })
   }
 
+  // Opens `live.engineSession` with the latest effective permissions and re-checks
+  // both `live.dead` and preset/review after `engine.open()` returns so a mid-open
+  // downgrade never launches or runs with stale policy.
+  async openEngineSession(live, sessionId, buildOpenArgs, { onOpenError } = {}) {
+    for (let attempt = 0; ; attempt += 1) {
+      if (live.dead) {
+        throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed before opening.`, 'LOCAL_AGENT_EXIT'), live)
+      }
+      // Re-read effective permissions right before opening so a downgrade
+      // during recycle, ensureMcp, or cwdFor never launches with stale policy.
+      const effectivePreset = this.deps.presetFor(sessionId)
+      const effectiveReview = this.deps.reviewFor?.(sessionId) === true
+      live.preset = effectivePreset
+      const openArgs = buildOpenArgs({
+        mode: cliMode(live.spec.kind, effectivePreset),
+        preset: effectivePreset,
+        requiredPreset: () => this.deps.requiredPresetFor?.(sessionId),
+        review: effectiveReview,
+      })
+      live.engineSession = await live.engine.open(sessionId, openArgs)
+        .catch(async (error) => {
+          if (onOpenError !== undefined) await onOpenError(error)
+          throw toLlmError(error, live)
+        })
+      if (live.dead) {
+        const openedSession = live.engineSession
+        live.engineSession = undefined
+        await live.engine.closeSession?.(openedSession).catch(() => {})
+        live.engine.forget?.(sessionId)
+        if (live.spec.kind === 'codex') await live.engine.close?.().catch(() => {})
+        throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
+      }
+      const latestPreset = this.deps.presetFor(sessionId)
+      const latestReview = this.deps.reviewFor?.(sessionId) === true
+      if (latestPreset === effectivePreset && latestReview === effectiveReview) return live.engineSession
+      const openedSession = live.engineSession
+      live.engineSession = undefined
+      await live.engine.closeSession?.(openedSession).catch(() => {})
+      live.engine.forget?.(sessionId)
+      if (live.spec.kind === 'codex') await live.engine.close?.().catch(() => {})
+      if (attempt >= 2) {
+        await this.closeLive(live, { idle: true }).catch(() => {})
+        throw new LlmError(`${live.spec.name} permission mode changed repeatedly while opening.`, 'LOCAL_AGENT_EXIT')
+      }
+    }
+  }
+
   async openFor(live, sessionId) {
     const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
-    const effectivePreset = this.deps.presetFor(sessionId)
-    live.preset = effectivePreset
     const priorCliId = live.cliSessionId
-    live.engineSession = await live.engine.open(sessionId, {
+    await this.openEngineSession(live, sessionId, permissionArgs => ({
       cwd,
       mcp: undefined,
       resumeId: priorCliId,
       resumeOnly: priorCliId !== undefined,
-      mode: cliMode(live.spec.kind, effectivePreset),
-      preset: effectivePreset,
-      requiredPreset: () => this.deps.requiredPresetFor?.(sessionId),
-      review: this.deps.reviewFor?.(sessionId) === true,
+      ...permissionArgs,
       model: live.model,
       defaultEffort: live.record === undefined || live.record.model === live.model ? live.defaultEffort : undefined,
       effort: live.effort,
-    })
-      .catch(error => { throw toLlmError(error, live) })
+    }))
     const reportedId = live.engineSession.acpSessionId ?? live.engineSession.threadId ?? live.engineSession.cliSessionId
     if (priorCliId !== undefined && (live.engineSession.resumed === false || (reportedId !== undefined && reportedId !== priorCliId))) {
       const opened = live.engineSession
