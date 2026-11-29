@@ -620,7 +620,7 @@ test('browser_task uses the Bot session model route when no test completion is i
 
   assert.equal(value, 'Session-routed response.')
   assert.equal(requests[0].model, 'bot-session-model')
-  assert.ok(requests[0].sessionId.startsWith('browser-task:'))
+  assert.ok(requests[0].sessionId.startsWith('h:browser-task:'))
   assert.notEqual(requests[0].sessionId, 'session-b2')
   assert.deepEqual(requests[0].tools.map(tool => tool.name), ['browser_snapshot'])
 })

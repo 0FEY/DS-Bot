@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { sessionComplete } from '../src/host/browser/session-model.js'
+import { stableCacheKey } from '../src/host/cache-key.js'
 
 const header = {
   config: { provider: 'mock-provider', model: 'session-model', temperature: 0.25 },
@@ -118,7 +119,7 @@ test('follow-up assistant tool call and tool result are converted to DSH message
   }])
   assert.equal(request.model, 'session-model')
   assert.equal(request.provider, 'mock-provider')
-  assert.equal(request.sessionId, 'browser-task:call-browser-task')
+  assert.equal(request.sessionId, stableCacheKey('browser-task', 'call-browser-task'))
   assert.deepEqual(setup.tags, [{ sessionId: 'session-browser-task', kind: 'browser-task' }])
 })
 
