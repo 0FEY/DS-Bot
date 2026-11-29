@@ -59,6 +59,17 @@ const { outputFiles } = await build({
   // Resolve React and Markdown deps strictly from app/node_modules so standalone
   // `Desktop app profile` CI (without ds-bot/node_modules) bundles ../ds-bot/src/client/*.
   nodePaths: [join(appDir, 'node_modules')],
+  // One React for the whole bundle, like `resolve.dedupe` in vite.config.js: shared
+  // ../ds-bot/src/client/* modules (e.g. overlay hooks) must not pick up ds-bot's own copy.
+  plugins: [{
+    name: 'dedupe-react',
+    setup(bundler) {
+      bundler.onResolve({ filter: /^react(?:-dom)?(?:\/|$)/ }, (args) => {
+        if (args.pluginData?.deduped) return undefined
+        return bundler.resolve(args.path, { kind: args.kind, resolveDir: appDir, pluginData: { deduped: true } })
+      })
+    },
+  }],
 })
 
 const bundlePath = join(dir, 'bundle.mjs')

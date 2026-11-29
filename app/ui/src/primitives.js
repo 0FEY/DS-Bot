@@ -339,8 +339,8 @@ function InlineCode({ className, children, onOpenFile, onRevealFolder, fileMenti
 
 // Links open outside the window; mention links stay for the chat's own click handler;
 // local file/folder links open in the workspace right panel.
-const elements = ({ labels, onOpenFile, onRevealFolder, fileMentions, workspaceImages }) => ({
-  ...(workspaceImages ? { img: MarkdownImage } : {}),
+const elements = ({ labels, onOpenFile, onRevealFolder, fileMentions }) => ({
+  img: function MarkdownImg(props) { return h(MarkdownImage, { ...props, inLink: useContext(InLinkContext) }) },
   a: ({ node: _node, children, ...props }) => {
     if (props.href?.startsWith(MENTION_ORIGIN)) {
       return h(InLinkContext.Provider, { value: true }, h('a', props, children))

@@ -542,6 +542,7 @@ test('desktop Bot replies load local Markdown images through the session-scoped 
     '![Network](//example.com/sample.png)',
     '![Data](data:image/png;base64,AAAA)',
     '![Blocked](javascript:alert(1))',
+    '[![Linked](https://example.com/linked.png)](https://example.com/page)',
   ].join('\n\n')
   const log = {
     header: { cwd: '/repo' },
@@ -571,7 +572,22 @@ test('desktop Bot replies load local Markdown images through the session-scoped 
       Network: '//example.com/sample.png',
       Data: null,
       Blocked: null,
+      Linked: 'https://example.com/linked.png',
     })
+    // Loaded reply images open the shared lightbox on click; images inside links stay plain.
+    const imgByAlt = alt => Array.from(view.host.querySelectorAll('img')).find(img => img.getAttribute('alt') === alt)
+    for (const alt of ['Local 0', 'Remote']) {
+      assert.equal(imgByAlt(alt).parentNode.getAttribute('class'), 'dsb-md-img-btn', `${alt} is wrapped in a zoom button`)
+    }
+    assert.equal(imgByAlt('Local 3').parentNode.getAttribute('class'), null, 'an image that failed to load is not zoomable')
+    assert.equal(imgByAlt('Linked').parentNode.tagName, 'A', 'an image inside a link keeps the link click')
+    assert.equal(document.querySelector('.dsb-lightbox'), null)
+    await React.act(async () => { clickEl(imgByAlt('Local 0').parentNode) })
+    const box = document.querySelector('.dsb-lightbox')
+    assert.ok(box, 'clicking a reply image opens the lightbox')
+    assert.equal(box.querySelector('.dsb-lightbox-img')?.getAttribute('src'), `data:image/png;base64,${bytes}`)
+    await React.act(async () => { clickEl(box.querySelector('.dsb-lightbox-close')) })
+    assert.equal(document.querySelector('.dsb-lightbox'), null, 'the close button dismisses the lightbox')
   } finally {
     view.unmount()
     sandbox.__testCall = previousCall
