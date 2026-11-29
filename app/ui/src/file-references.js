@@ -339,10 +339,12 @@ function isExplicitPathCandidate(raw, { allowAt = false } = {}) {
 // A filename containing it can still be referenced as `@"quoted"` or inline code.
 const UNQUOTED_PATH_CHARS = '[^\\s"\'`<>，。、；：！？（）【】《》〈〉「」『』]+'
 
-// Scanner matching `@"quoted"`, `@path`, Windows paths, `./`/`../` paths, `/abs/paths`, and `dir/file.ext`.
+// Scanner matching `@"quoted"`, `@path`, Windows paths, `./`/`../` paths, `/abs/paths`, `dir/file.ext`, and URLs to skip.
 const USER_PATH_SCAN_RE = new RegExp(
   `@"([^"\\r\\n]+)"|@(${UNQUOTED_PATH_CHARS})|([A-Za-z]:[\\\\/]${UNQUOTED_PATH_CHARS})|(\\.\\.?\\/${UNQUOTED_PATH_CHARS})|(\\/${UNQUOTED_PATH_CHARS})|` +
-  '([A-Za-z0-9._-]+(?:\\/[A-Za-z0-9._-]+)+\\/?(?::\\d+(?::\\d+)?(?:-\\d+(?::\\d+)?)?|#L\\d+(?:-L?\\d+)?)?)',
+  '([A-Za-z0-9._-]+(?:\\/[A-Za-z0-9._-]+)+\\/?(?::\\d+(?::\\d+)?(?:-\\d+(?::\\d+)?)?|#L\\d+(?:-L?\\d+)?)?)|' +
+  // A URL is consumed whole (up to whitespace) so no path chip starts inside it.
+  '([A-Za-z][A-Za-z0-9+.-]*:\\/\\/[^\\s<>]+)',
   'g',
 )
 
@@ -355,6 +357,7 @@ function scanFileRefs(text, { allowAt = false } = {}) {
     const start = m.index
     if (!isTokenBoundaryBefore(text, start)) continue
     let raw = m[0]
+    if (m[7] !== undefined) continue
     if (m[1] !== undefined) {
       if (!allowAt) continue
       const target = parseFileTarget(m[1])

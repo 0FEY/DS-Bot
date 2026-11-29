@@ -468,6 +468,8 @@ test('file and folder references parse cleanly with no false positives and open 
   }
   assert.deepEqual(plain(extractUserFileRefs('看 @docs/spec.md，然后改。').map(r => r.target.path)), ['docs/spec.md'])
   assert.deepEqual(plain(extractUserFileRefs('请检查 @"/tmp/my，config.md" 文件。').map(r => r.target.path)), ['/tmp/my，config.md'])
+  assert.deepEqual(plain(extractUserFileRefs('看 https://example.com/a，docs/usage.md 也改').map(r => r.target.path)), [])
+  assert.deepEqual(plain(extractProseFileRefs('见 https://example.com/x，/tmp/a/b.md').map(r => r.target.path)), [])
 
   const openedFiles = []
   const revealedFolders = []
