@@ -589,11 +589,16 @@ export function install(rt) {
     return cwd === undefined || cwd === fallback.cwd ? fallback : { cwd }
   }
 
-  async function botSessionRoute(bot, ref, sessionId, fallback, destination) {
+  async function botSessionRoute(bot, ref, sessionId, fallback, destination, fixedFolder = false) {
     const modelScope = await sessionModelScope(sessionId, fallback, ref)
     if (destination !== undefined && modelScope.cwd !== destination.cwd) {
       const models = workspaceModels(ref, modelScope)
-      if (models !== undefined && !(await models).some(entry => entry.id === splitRef(ref).model)) return undefined
+      const route = splitRef(ref)
+      if (models !== undefined && !(await models).some(entry => entry.id === route.model)) {
+        // A fixed task has no folder handoff to apply the new selection. Record
+        // the model without importing thinking levels from the destination.
+        return fixedFolder ? { route, modelScope: destination } : undefined
+      }
     }
     const effort = await desiredEffort(bot, ref, modelScope)
     return { route: { ...splitRef(ref), ...(effort === undefined ? {} : { reasoningEffort: effort }) }, modelScope }
@@ -766,7 +771,9 @@ export function install(rt) {
         const roomId = rt.taskOwners?.get(sessionId)?.roomId ?? task?.roomId
         const fallback = task?.workDir !== undefined ? { cwd: task.workDir ?? undefined }
           : roomId === undefined ? modelScope : { cwd: rt.workDirOf?.({ botId: bot.id, roomId }) }
-        const picked = sessionId === currentChat ? foreground : await botSessionRoute(bot, ref, sessionId, fallback, destination)
+        const fixedFolder = destination !== undefined && (task?.workDir !== undefined || roomId !== undefined)
+          && (fallback.cwd ?? rt.teamFolder?.()) !== destination.cwd
+        const picked = sessionId === currentChat ? foreground : await botSessionRoute(bot, ref, sessionId, fallback, destination, fixedFolder)
         if (picked === undefined || !owesWrite(sessionId, picked.route)) continue
         await selectSessionModel(sessionId, picked.route, { force: sessionForced, modelScope: picked.modelScope })
         if (llm() === undefined || readOnly()) return

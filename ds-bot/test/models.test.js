@@ -225,6 +225,31 @@ test('task sync keeps thinking levels scoped to each task workspace', async () =
   assert.equal(bot.appliedEffort, 'medium')
 })
 
+test('a folder move still selects the new model for tasks that keep their folder', async () => {
+  const { rt, selected } = bench({ services: { agents: { get: id => ({ session: { header: {
+    cwd: id === 'fixed' ? '/fixed' : '/old',
+  } } }) } } })
+  const ref = 'local-opencode/project/model'
+  const bot = {
+    id: 'b1', sessionId: 'b1', model: ref, effort: 'high', workDir: '/new',
+    tasks: [
+      { id: 't1', sessionId: 'fixed', status: 'running', workDir: '/fixed', segments: [] },
+      { id: 't2', sessionId: 'inherited', status: 'running', segments: [] },
+    ],
+  }
+  rt.isLocalAgentRef = value => value === ref
+  rt.localAgentWorkspaceModels = (_provider, id, cwd) => Promise.resolve(
+    cwd === '/new' ? [{ id, reasoning: { efforts: [{ id: 'high' }] } }] : [],
+  )
+  rt.withLocalAgentWorkspaceModels = async (_provider, models, select) => {
+    assert.ok((await models).some(entry => entry.id === 'project/model'))
+    return select()
+  }
+
+  await rt.applyModel(bot, { force: true, movingFolder: true })
+  assert.deepEqual(selected, [`fixed:${ref}`])
+})
+
 test('task sync repairs a saved level that the cold Session workspace does not support', async () => {
   const { rt, selected } = bench({ services: { sessionQuery: {
     listSessions: async () => [{ header: { id: 'task', cwd: '/actual' } }],
