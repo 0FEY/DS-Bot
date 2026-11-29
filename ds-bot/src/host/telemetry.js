@@ -884,6 +884,13 @@ export function install(rt) {
           if (typeof patch.errors !== 'boolean' && fresh('errors')) data.errors = false
         }
       }
+      // Even if a later notice-only acknowledgement superseded `notice` while this
+      // withdrawal waited on DSH settings I/O, withdrawing consent still turns off
+      // usage and error reporting unless a newer explicit toggle superseded them.
+      if (patch.noticeAccepted === false) {
+        if (typeof patch.usage !== 'boolean' && fresh('usage')) data.usage = false
+        if (typeof patch.errors !== 'boolean' && fresh('errors')) data.errors = false
+      }
       if (typeof patch.usage === 'boolean' && fresh('usage')) data.usage = patch.usage
       if (typeof patch.errors === 'boolean' && fresh('errors')) data.errors = patch.errors
       if (sessionLogOps.length > 0 && fresh('dshSessionLog')) data.dshSessionLog = nextDshSessionLog

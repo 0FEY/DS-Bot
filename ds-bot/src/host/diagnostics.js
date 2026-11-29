@@ -43,11 +43,10 @@ const QUERY_CREDENTIAL_KEYS = new Set([
   'x-amz-security-token', 'x-amz-credential', 'jwt',
 ])
 const QUERY_KEY_BREAK = /[\s=&?#"'`()<>\]{}[]/
-// Brackets are not value delimiters: an earlier pass may have replaced part of a
-// credential value with a `[hidden]` or `[secret:...]` placeholder, and stopping at
-// the bracket would leave the rest of the credential tail unredacted. The value ends
-// only at real delimiters (whitespace, `&`, `#`, quotes) or never inside a token.
-const QUERY_VALUE_BREAK = /[\s&#"'`()<>{}]/
+// Brackets and balanced parentheses stay inside query values: RFC 3986 allows
+// `(` and `)` in query values (`?token=demo(tail)&v=1`), while an unmatched outer
+// `)` closing a parenthesized URL `(https://example.test?token=abc)` ends the value.
+const QUERY_VALUE_BREAK = /[\s&#"'`<>{}]/
 const redactQueryCredentials = (text) => {
   let out = ''
   let copied = 0
@@ -75,7 +74,18 @@ const redactQueryCredentials = (text) => {
     }
     const valueStart = keyEnd + 1
     let valueEnd = valueStart
-    while (valueEnd < text.length && !QUERY_VALUE_BREAK.test(text[valueEnd])) valueEnd += 1
+    let parenDepth = 0
+    while (valueEnd < text.length) {
+      const ch = text[valueEnd]
+      if (QUERY_VALUE_BREAK.test(ch)) break
+      if (ch === '(') {
+        parenDepth += 1
+      } else if (ch === ')') {
+        if (parenDepth === 0) break
+        parenDepth -= 1
+      }
+      valueEnd += 1
+    }
     if (valueEnd > valueStart) {
       out += text.slice(copied, valueStart) + '[hidden]'
       copied = valueEnd
@@ -181,13 +191,29 @@ const structuralRouteToken = (text, start, end) => {
 // route segment or an @mention. `\p{...}` is a real Unicode property escape because
 // the pattern is compiled with the `u` flag below.
 const contextualName = value => `(?<=[/@])${escapeRegExp(value)}(?!` + '[\\p{L}\\p{N}_])'
+const encodedHexPattern = encoded => escapeRegExp(encoded).replace(/%[0-9A-Fa-f]{2}/g, hex => {
+  const digits = hex.slice(1)
+  return '%' + [...digits].map(ch => /[A-Za-z]/.test(ch) ? `[${ch.toLowerCase()}${ch.toUpperCase()}]` : ch).join('')
+})
+const contextualEncodedName = encoded => `(?<=[/@])${encodedHexPattern(encoded)}(?=[/?#&\\s"'` + '`' + `()<>\\]{}]|$)`
 const replaceNamed = (text, named, { strictNames = false } = {}) => {
   if (named.length === 0) return text
   const labels = new Map()
+  const foldedLabels = new Map()
   const alternatives = []
   for (const [value, label, kind] of named) {
     if (!labels.has(value)) labels.set(value, label)
     const always = kind === 'id' || kind === 'model' || strictNames
+    let encoded
+    try {
+      const candidate = encodeURIComponent(value)
+      if (candidate !== value && candidate.includes('%')) encoded = candidate
+    } catch {}
+    if (encoded !== undefined) {
+      const lower = encoded.toLowerCase()
+      if (!foldedLabels.has(lower)) foldedLabels.set(lower, label)
+      alternatives.push(contextualEncodedName(encoded))
+    }
     if (ASCII_WORD.test(value)) {
       // One or two ASCII letters are ordinary prose far too often. Private-source
       // entries opt into strict scrubbing, while identifiers are scrubbed at any length.
@@ -219,7 +245,7 @@ const replaceNamed = (text, named, { strictNames = false } = {}) => {
     const start = match.index
     const end = start + match[0].length
     if (overlapsSpan(spans, start, end) || structuralRouteToken(text, start, end)) continue
-    out += text.slice(copied, start) + (labels.get(match[0]) ?? match[0])
+    out += text.slice(copied, start) + (labels.get(match[0]) ?? foldedLabels.get(match[0].toLowerCase()) ?? match[0])
     copied = end
     changed = true
   }
@@ -276,7 +302,7 @@ const splitPathSuffix = (raw) => {
 // File URIs are neither POSIX routes nor HTTP routes. Redact their authority and path
 // in one dedicated pass, including file://host/path and file:///api/... forms. A query
 // or fragment suffix is already credential-scrubbed and stays attached to the redacted URI.
-const redactFileUris = (text) => {
+const redactFileUris = (text, pathLabels = new Set()) => {
   const spans = atomicSpans(text, { routes: false })
   let out = ''
   let copied = 0
@@ -294,17 +320,13 @@ const redactFileUris = (text) => {
       const rest = pathRaw.slice(7)
       const hostSlash = rest.indexOf('/')
       const hasPath = rest.startsWith('/') ? rest.length > 1 : hostSlash > 0 && hostSlash < rest.length - 1
-      // A bracketed redaction label that IS the URI's first path segment
-      // (`file://[home-base]/x`) is already a maximally redacted form with a more
-      // precise label: replacing it with file://[path] would only lose that label.
-      // A placeholder deeper in the path must not exempt the URI, so those are
-      // still collapsed into file://[path].
-      let rootedInPlaceholder = false
-      if (rest.startsWith('[')) {
-        const close = rest.indexOf(']')
-        const slash = rest.indexOf('/')
-        rootedInPlaceholder = close > 1 && (slash === -1 || close < slash)
-      }
+      // Only a known or caller-configured redaction label at the URI's first segment
+      // (`file://[workspace]/x`, `file://[home-base]/x`) is already maximally redacted.
+      // Bracketed IPv6 hosts like `file://[::1]/Users/Shared/secret.txt` are real
+      // authorities and MUST be collapsed into `file://[path]`.
+      const firstSeg = hostSlash === -1 ? rest : rest.slice(0, hostSlash)
+      const rootedInPlaceholder = pathLabels.has(firstSeg)
+        || /^\[(?:private Bot|private group|bot workspace|group workspace|extra folder|private archive|dsh-home|bot-home|dsh-profile|workspace|plugin|cwd|path|hidden|secret:[^\]\r\n]+|redacted:[^\]\r\n]+)\]$/.test(firstSeg)
       if (hasPath && !rootedInPlaceholder) {
         const suffix = nodeModulesSuffix(pathRaw)
         out += text.slice(copied, i) + 'file://[path]' + suffix + uriSuffix + trailing
@@ -391,7 +413,16 @@ const pathSpellings = (root) => {
   return [...spellings].sort((a, b) => b.length - a.length)
 }
 
-const pathEnd = (text, index) => index === text.length || /[\s"'`()\]{},;:.?#<>|[]/.test(text[index]) || text[index] === '/' || text[index] === '\\'
+// Plain POSIX/Windows filenames may legally contain `?` and `#`; only `file://`
+// URIs split query/fragment suffixes at `?` or `#`, so known root replacement must
+// not stop at `?`/`#` on plain paths and leave a trailing filename suffix exposed.
+const pathEnd = (text, pos, index) => {
+  if (index === text.length) return true
+  const ch = text[index]
+  if (ch === '/' || ch === '\\') return true
+  if (ch === '?' || ch === '#') return pos >= 7 && text.slice(pos - 7, pos).toLowerCase() === 'file://'
+  return /[\s"'`()\]{},;:.<>|[]/.test(ch)
+}
 const windowsPath = value => /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
 const replacePathSpelling = (text, needle, label) => {
   const foldCase = windowsPath(needle) || process.platform !== 'linux'
@@ -403,7 +434,7 @@ const replacePathSpelling = (text, needle, label) => {
     const pos = haystack.indexOf(sought, at)
     if (pos === -1) break
     const end = pos + needle.length
-    if (!pathEnd(text, end)) {
+    if (!pathEnd(text, pos, end)) {
       out += text.slice(at, end)
       at = end
       continue
@@ -446,7 +477,8 @@ export function cleanText(text, { redact = value => value, home = homedir(), max
   // Paths go first: a private name inside a directory must not break exact root
   // matching, and the placeholders produced here are atomic for the name pass below.
   for (const [root, label] of roots) out = replacePathRoot(out, root, label)
-  out = redactFileUris(out)
+  const pathLabels = new Set(roots.map(([, label]) => label).filter(label => label.startsWith('[') && label.endsWith(']')))
+  out = redactFileUris(out, pathLabels)
   out = redactAbsolutePaths(out)
   out = replaceNamed(out, named, { strictNames })
   return Number.isFinite(maxLength) && out.length > maxLength ? `${out.slice(0, maxLength)}…` : out

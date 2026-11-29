@@ -947,3 +947,30 @@ test('a browser error is noted once, repeats are counted, and clear empties the 
   clearClientErrors()
   assert.equal(clientErrors().length, 0)
 })
+
+test('cleanText redacts query credentials with balanced parens, IPv6 file URIs, known-root ?/# filenames, and URL-encoded short private names', () => {
+  // Balanced parens inside query values stay part of the credential; outer wrapping `)` stays outside.
+  assert.equal(
+    cleanText('GET https://example.test/?token=demo(fake-tail)&v=1 (https://example.test/?token=abc)'),
+    'GET https://example.test/?token=[hidden]&v=1 (https://example.test/?token=[hidden])',
+  )
+
+  // IPv6 authority `[::1]` is NOT a redaction placeholder: the local file path MUST be redacted.
+  assert.equal(
+    cleanText('open file://[::1]/Users/Shared/secret.txt'),
+    'open file://[path]',
+  )
+
+  // Known root matching must not terminate at `?` or `#` on plain paths and leak the filename suffix.
+  const knownRootOut = cleanText('read /Users/Shared/work?secret#file', {
+    paths: [['/Users/Shared/work', '[workspace]']],
+  })
+  assert.equal(knownRootOut, 'read [path]')
+  assert.doesNotMatch(knownRootOut, /secret|file/)
+
+  // URL-encoded short private Bot name in a route segment is redacted even on non-private logs.
+  const encodedRoute = cleanText('GET /bots/%E7%A7%98/messages and GET /bots/%e7%a7%98/status', {
+    replacements: [['秘', '[private Bot]', 'name']],
+  })
+  assert.equal(encodedRoute, 'GET /bots/[private Bot]/messages and GET /bots/[private Bot]/status')
+})

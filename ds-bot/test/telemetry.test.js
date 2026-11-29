@@ -1008,3 +1008,51 @@ test('telemetry reads ctx.get("settings") safely on strict Cordis Context, forwa
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('consent withdrawal paired with a blocked DSH settings write still disables errors even if a notice-only ack arrives concurrently', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-withdraw-race-'))
+  let releaseMutate = () => {}
+  const env = makeRt(home)
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: true })
+    assert.equal(env.rt.telemetry.status().errors, true)
+
+    let mutateStarted
+    const started = new Promise(resolve => { mutateStarted = resolve })
+    const gate = new Promise(resolve => { releaseMutate = resolve })
+    env.rt.ctx.get = name => (name === 'settings'
+      ? {
+          writable: true,
+          describe: () => [{ ns: 'session-log-deepseek', revision: 1, value: { enabled: true }, base: { enabled: false }, user: {} }],
+          mutate: async () => {
+            mutateStarted()
+            await gate
+          },
+        }
+      : undefined)
+
+    // Withdrawal submitted together with a DSH settings change stalls in settings.mutate.
+    const withdrawing = env.rt.telemetry.update({ noticeAccepted: false, dshSessionLog: false })
+    await started
+
+    // A concurrent notice-only ack arrives while withdrawal is blocked.
+    await env.rt.telemetry.update({ noticeAccepted: true })
+
+    // Withdrawal finishes: noticeAccepted stays true, but usage & errors MUST be disabled.
+    releaseMutate()
+    await withdrawing
+
+    assert.equal(env.rt.telemetry.status().noticeAccepted, true)
+    assert.equal(env.rt.telemetry.status().usage, false)
+    assert.equal(env.rt.telemetry.status().errors, false)
+    assert.equal(
+      await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns', stack: 'at f (/x/ds-bot/src/host/turns.js:1:1)' }),
+      false,
+    )
+    assert.equal(env.sent.filter(payload => payload.type === 'error').length, 0)
+  } finally {
+    releaseMutate()
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
