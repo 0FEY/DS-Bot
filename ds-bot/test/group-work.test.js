@@ -6267,3 +6267,51 @@ test('#2551: repeated long Bot-authored group invite without claim refs matches 
   host.finish('gb', '发布说明已整理完成')
   await settle(() => round() !== undefined)
 })
+
+test('a result the book did not keep is rolled back from the parent work', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = await start(t)
+  let recordSeq = null
+  let recordWorkId = null
+  const realMeta = rt.coordDb.updateApiMeta
+  rt.coordDb.updateApiMeta = (workId, patch) => {
+    const before = (rt.coordDb.getWork(workId)?.apiMeta?.results ?? []).map(item => item.seq)
+    const out = realMeta.call(rt.coordDb, workId, patch)
+    const after = (rt.coordDb.getWork(workId)?.apiMeta?.results ?? []).map(item => item.seq)
+    const added = after.find(seq => !before.includes(seq))
+    if (added !== undefined && recordSeq === null) { recordSeq = added; recordWorkId = workId }
+    return out
+  }
+  try {
+    const first = host.round('c1', host.say('@Chief 安排一下文档'))
+    await settle(() => host.agentOf('ga').calls.length === 1)
+    host.begin('ga')
+    await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'ga')
+    host.finish('ga', '[PASS]')
+    await settle(() => host.agentOf('gb').calls.length === 1)
+    host.begin('gb')
+    host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
+    t.mock.timers.tick(ROOM_WORK_GRACE_MS - 1)
+    await settle(() => true)
+    t.mock.timers.tick(1)
+    await settle(() => first() !== undefined)
+    host.emit('gb', 'tool/result', { callId: 'k1' })
+    // The book refuses the line the member just posted.
+    const realWritten = rt.ledger.written
+    rt.ledger.written = () => Promise.reject(new Error('book refused'))
+    try {
+      host.finish('gb', '整理好了，在 docs/ 下。')
+      await settle(() => host.agentOf('r1').calls.length === 1)
+      t.mock.timers.tick(50)
+      await settle(() => true)
+      rt.ledger.written = realWritten
+    } finally {
+      rt.ledger.written = realWritten
+    }
+  } finally {
+    rt.coordDb.updateApiMeta = realMeta
+  }
+  assert.notEqual(recordSeq, null, 'the parent work recorded that line first')
+  const kept = rt.coordDb.getWork(recordWorkId).apiMeta.results.filter(item => item.seq === recordSeq)
+  assert.equal(kept.length, 0, 'a result the book did not keep is rolled back from the parent work')
+})
