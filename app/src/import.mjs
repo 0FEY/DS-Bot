@@ -119,6 +119,7 @@ export function teamInUse(from, { host = hostname(), now = Date.now(), isAlive =
   const startOf = (pid) => {
     try {
       const start = processStart(platform, pid)
+      if (start === null) return null
       return typeof start === 'string' && start !== '' ? start : undefined
     } catch {
       return undefined
@@ -126,11 +127,13 @@ export function teamInUse(from, { host = hostname(), now = Date.now(), isAlive =
   }
   if (typeof holder.pidStart === 'string' && holder.pidStart !== '') {
     if (!isAlive(holder.pid)) return false
-    // A match is the stalled holder, still writing; a mismatch is a reused pid, and the lock
-    // is free. An identity that cannot be read at all is no evidence of death, so the import
-    // keeps its hands off a team whose pid is alive — once the holder truly dies, the pid
-    // check above frees the lock without deadlock.
+    // null means the kernel confirmed exit (an unreaped zombie); a match is the stalled
+    // holder, still writing; a mismatch is a reused pid, and the lock is free. An
+    // identity that cannot be read at all (undefined) is no evidence of death, so the
+    // import keeps its hands off a team whose pid is alive — once the holder truly dies,
+    // the pid check above frees the lock without deadlock.
     const start = startOf(holder.pid)
+    if (start === null) return false
     return start === undefined || start === holder.pidStart
   }
   return false
@@ -138,28 +141,41 @@ export function teamInUse(from, { host = hostname(), now = Date.now(), isAlive =
 
 // The 22nd field of /proc/<pid>/stat, the process start time in clock ticks since boot; the
 // command in parentheses may itself contain spaces and closing parentheses, so the fields
-// after it count from the LAST ')'. Same as in ds-bot's src/host/home-lock.js.
+// after it count from the LAST ')'. Field 3 (fields[0]) is the run state: an unreaped
+// zombie ('Z') or dead ('X'/'x') process returns null (confirmed exited). Same as in
+// ds-bot's src/host/home-lock.js.
 export function procStatStart(stat, pid) {
   if (typeof stat !== 'string' || !stat.startsWith(`${pid} (`)) return undefined
   const close = stat.lastIndexOf(')')
   if (close === -1) return undefined
   const fields = stat.slice(close + 1).trim().split(/\s+/)
+  const state = fields[0]
   const start = fields[19]
-  return start !== undefined && /^\d+$/.test(start) ? start : undefined
+  if (start === undefined || !/^\d+$/.test(start)) return undefined
+  if (state === 'Z' || state === 'X' || state === 'x') return null
+  return start
 }
 
-// `ps -o lstart=` prints one line with the process start time; a dead or foreign pid makes ps
-// print nothing and exit nonzero. Same as in ds-bot's src/host/home-lock.js.
+// `ps -o state=,lstart=` prints one line: BSD run-state flags (first char Z for an
+// unreaped zombie, returning null) followed by the process start time. Same as in
+// ds-bot's src/host/home-lock.js.
 export function psLstart(output) {
+  if (typeof output !== 'string') return undefined
   const trimmed = output.trim()
-  return trimmed === '' ? undefined : trimmed
+  if (trimmed === '') return undefined
+  const match = /^(\S+)\s+(.+)$/.exec(trimmed)
+  if (match === null) return undefined
+  const [, state, start] = match
+  if (state[0] === 'Z') return null
+  return start
 }
 
 // `(Get-Process -Id <pid>).StartTime.ToFileTimeUtc()` is the kernel start time in 100ns ticks
-// since 1601 UTC: timezone- and locale-free, stable for the life of one process. Same as in
+// since 1601 UTC: timezone- and locale-free, stable for the life of one process. HasExited
+// returns null when the process exited while an open handle keeps its pid alive. Same as in
 // ds-bot's src/host/home-lock.js.
 function powershellFileTime(pid) {
-  const command = `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`
+  const command = `$p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p.HasExited) { 'EXITED' } else { $p.StartTime.ToFileTimeUtc() }`
   const options = { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
   const shell = process.env.SystemRoot
     ? win32.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
@@ -168,6 +184,7 @@ function powershellFileTime(pid) {
   for (const candidate of candidates) {
     try {
       const trimmed = execFileSync(candidate, ['-NoProfile', '-NonInteractive', '-Command', command], options).trim()
+      if (trimmed === 'EXITED') return null
       return /^\d+$/.test(trimmed) ? trimmed : undefined
     } catch (error) {
       if (error?.code !== 'ENOENT' || candidate === 'powershell.exe') return undefined
@@ -185,7 +202,7 @@ export function processStartDefault(platform, pid) {
       return procStatStart(readFileSync(`/proc/${pid}/stat`, 'utf8'), pid)
     }
     if (platform === 'darwin') {
-      const output = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      const output = execFileSync('ps', ['-o', 'state=,lstart=', '-p', String(pid)], {
         encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'],
         // LC_ALL pins the date format, but not the timezone: a machine that changes its timezone
         // (or lives through a DST jump) would print a different string for the very same process.
@@ -195,7 +212,7 @@ export function processStartDefault(platform, pid) {
     }
     if (platform === 'win32') {
       const start = powershellFileTime(pid)
-      return start === undefined ? undefined : `win:${start}`
+      return typeof start === 'string' ? `win:${start}` : start
     }
   } catch {}
   return undefined

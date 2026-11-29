@@ -887,6 +887,8 @@ describe('finding the team', () => {
     assert.equal(teamInUse(from, reused), false, 'the pid now belongs to another process')
     const opaque = { ...same, processStart: () => undefined }
     assert.equal(teamInUse(from, opaque), true, 'an identity that cannot be read is no evidence of death while the pid is alive')
+    const zombie = { ...same, processStart: () => null }
+    assert.equal(teamInUse(from, zombie), false, 'a confirmed exited zombie must not block import')
     const opaqueDead = { ...same, isAlive: () => false, processStart: () => undefined }
     assert.equal(teamInUse(from, opaqueDead), false, 'the lock still frees at once once the pid truly dies')
     const dead = { ...same, isAlive: () => false }
@@ -923,8 +925,11 @@ describe('finding the team', () => {
     const tail = ' S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 424242 19 20'
     assert.equal(procStatStart(`101 (node)${tail}`, 101), '424242')
     assert.equal(procStatStart(`101 (DS Bot (v2))${tail}`, 101), '424242')
+    assert.equal(procStatStart(`101 (node)${tail.replace(' S ', ' Z ')}`, 101), null)
+    assert.equal(procStatStart(`101 (node)${tail.replace(' S ', ' X ')}`, 101), null)
     assert.equal(procStatStart(`101 (node)${tail}`, 102), undefined)
-    assert.equal(psLstart('Wed Dec  3 10:20:30 2025    \n'), 'Wed Dec  3 10:20:30 2025')
+    assert.equal(psLstart('Ss+  Wed Dec  3 10:20:30 2025    \n'), 'Wed Dec  3 10:20:30 2025')
+    assert.equal(psLstart('Z+   Wed Dec  3 10:20:30 2025    \n'), null)
     assert.equal(psLstart('\n'), undefined)
   })
 

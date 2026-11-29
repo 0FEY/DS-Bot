@@ -38,31 +38,46 @@ export function pidAlive(pid) {
 // The 22nd field of /proc/<pid>/stat, the process start time in clock ticks since boot:
 // stable for the life of one process and different for any later process that reuses the
 // pid. The command in parentheses may itself contain spaces and closing parentheses, so
-// the fields after it count from the LAST ')'.
+// the fields after it count from the LAST ')'. Field 3 (fields[0]) is the kernel run
+// state: an unreaped zombie ('Z') or dead ('X'/'x') process still succeeds kill(pid, 0)
+// and keeps its original starttime, so it returns null (confirmed exited) rather than
+// the start time or undefined.
 export function procStatStart(stat, pid) {
   if (typeof stat !== 'string' || !stat.startsWith(`${pid} (`)) return undefined
   const close = stat.lastIndexOf(')')
   if (close === -1) return undefined
   const fields = stat.slice(close + 1).trim().split(/\s+/)
+  const state = fields[0]
   const start = fields[19]
-  return start !== undefined && /^\d+$/.test(start) ? start : undefined
+  if (start === undefined || !/^\d+$/.test(start)) return undefined
+  if (state === 'Z' || state === 'X' || state === 'x') return null
+  return start
 }
 
-// `ps -o lstart=` prints one line with the process start time; a dead or foreign pid
-// makes ps print nothing and exit nonzero. The exact string is the same for every probe
-// of one process, so it identifies it without parsing.
+// `ps -o state=,lstart=` prints one line: the BSD run-state flags followed by the
+// process start time. A dead or foreign pid makes ps print nothing and exit nonzero; an
+// unreaped zombie still succeeds kill(pid, 0) and prints its original start time under a
+// state starting with 'Z', which returns null (confirmed exited) so takeover is not
+// blocked until the parent reaps it.
 export function psLstart(output) {
+  if (typeof output !== 'string') return undefined
   const trimmed = output.trim()
-  return trimmed === '' ? undefined : trimmed
+  if (trimmed === '') return undefined
+  const match = /^(\S+)\s+(.+)$/.exec(trimmed)
+  if (match === null) return undefined
+  const [, state, start] = match
+  if (state[0] === 'Z') return null
+  return start
 }
 
 // `(Get-Process -Id <pid>).StartTime.ToFileTimeUtc()` is the kernel start time in 100ns
 // ticks since 1601 UTC: timezone- and locale-free, stable for the life of one process.
-// The absolute powershell.exe under SystemRoot goes first, a bare one is the fallback for
-// a machine whose SystemRoot a minimal image or sandbox does not carry. Anything but a
-// missing shell — a dead pid, a timeout — is an answer too: there is no identity to read.
+// Checking HasExited first catches a process that has exited while another handle keeps
+// its pid alive in the kernel table, returning null (confirmed exited). The absolute
+// powershell.exe under SystemRoot goes first, a bare one is the fallback for a machine
+// whose SystemRoot a minimal image or sandbox does not carry.
 function powershellFileTime(pid) {
-  const command = `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`
+  const command = `$p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p.HasExited) { 'EXITED' } else { $p.StartTime.ToFileTimeUtc() }`
   const options = { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
   const shell = process.env.SystemRoot
     ? win32.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
@@ -71,6 +86,7 @@ function powershellFileTime(pid) {
   for (const candidate of candidates) {
     try {
       const trimmed = execFileSync(candidate, ['-NoProfile', '-NonInteractive', '-Command', command], options).trim()
+      if (trimmed === 'EXITED') return null
       return /^\d+$/.test(trimmed) ? trimmed : undefined
     } catch (error) {
       if (error?.code !== 'ENOENT' || candidate === 'powershell.exe') return undefined
@@ -79,11 +95,13 @@ function powershellFileTime(pid) {
   return undefined
 }
 
-// The kernel identity of `pid` on this machine, or undefined where it cannot be known
-// (an unsupported platform, a dead or foreign pid, no /proc). Linux reads one pure-memory
-// file; macOS forks ps once per claim and per rare stale-lock probe — never on a fresh
-// heartbeat path; Windows pays one cold-starting PowerShell for the same rare cases. The
-// pid must be a plain integer: it ends up in a file path and a shell command line.
+// The kernel identity of `pid` on this machine: a non-empty string for a live process,
+// null when the kernel confirms the process has exited (an unreaped zombie), or undefined
+// where it cannot be known (an unsupported platform, a missing/foreign pid, a timed-out
+// probe, no /proc). Linux reads one pure-memory file; macOS forks ps once per claim and
+// per rare stale-lock probe — never on a fresh heartbeat path; Windows pays one
+// cold-starting PowerShell for the same rare cases. The pid must be a plain integer: it
+// ends up in a file path and a shell command line.
 export function processStartDefault(platform, pid) {
   if (!Number.isSafeInteger(pid) || pid < 0) return undefined
   try {
@@ -91,7 +109,7 @@ export function processStartDefault(platform, pid) {
       return procStatStart(readFileSync(`/proc/${pid}/stat`, 'utf8'), pid)
     }
     if (platform === 'darwin') {
-      const output = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      const output = execFileSync('ps', ['-o', 'state=,lstart=', '-p', String(pid)], {
         encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'],
         // LC_ALL pins the date format, but not the timezone: a machine that changes its
         // timezone (or lives through a DST jump) would print a different string for the
@@ -102,7 +120,7 @@ export function processStartDefault(platform, pid) {
     }
     if (platform === 'win32') {
       const start = powershellFileTime(pid)
-      return start === undefined ? undefined : `win:${start}`
+      return typeof start === 'string' ? `win:${start}` : start
     }
   } catch {}
   return undefined
@@ -148,6 +166,7 @@ export function homeLock(path, {
   const startOf = (target) => {
     try {
       const start = processStart(platform, target)
+      if (start === null) return null
       return typeof start === 'string' && start !== '' ? start : undefined
     } catch {
       return undefined
@@ -161,7 +180,7 @@ export function homeLock(path, {
   const ownProcessStart = () => {
     if (!startKnown && (pid === process.pid || processStart !== processStartDefault)) {
       const start = startOf(pid)
-      if (start !== undefined) {
+      if (typeof start === 'string') {
         ownStart = start
         startKnown = true
       }
@@ -177,15 +196,18 @@ export function homeLock(path, {
     if (!isAlive(holder.pid)) return false
     if (age() < staleMs) return true
     // The pid is alive but the heartbeat stopped: either the holder is stalled (heavy
-    // load, a machine just woken) or it is dead and an unrelated process now owns the
-    // pid. Only the process identity can tell them apart, and when the lock records one
-    // the identity decides fully: a match means the very process is alive, a mismatch a
-    // reused pid. An identity that cannot be read at all — a machine so loaded that ps
-    // or PowerShell times out, restricted permissions — is no evidence of death either,
-    // so the probe stays conservative and never takes the lock from a live pid: a truly
-    // dead holder fails the pid check above, freeing the lock at once without deadlock.
+    // load, a machine just woken), it is dead and an unrelated process now owns the pid,
+    // or it exited and sits unreaped as a zombie (where kill(pid, 0) still succeeds).
+    // Only the process identity can tell them apart, and when the lock records one the
+    // probe decides fully: null means confirmed exited (zombie), a match means the very
+    // process is still running, a mismatch a reused pid. An identity that cannot be read
+    // at all (undefined — a machine so loaded that ps or PowerShell times out, restricted
+    // permissions) is no evidence of death either, so the probe stays conservative and
+    // never takes the lock from a live pid: a truly dead holder fails the pid check above,
+    // freeing the lock at once without deadlock.
     if (typeof holder.pidStart === 'string' && holder.pidStart !== '') {
       const start = startOf(holder.pid)
+      if (start === null) return false
       return start === undefined || start === holder.pidStart
     }
     // A lock from before process identities: the heartbeat alone decides, as it always did.

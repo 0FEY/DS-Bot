@@ -7,7 +7,7 @@ import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { homeLock, processStartDefault, procStatStart, psLstart } from '../src/host/home-lock.js'
+import { homeLock, pidAlive, processStartDefault, procStatStart, psLstart } from '../src/host/home-lock.js'
 import { fakeContext } from './fake-ctx.js'
 
 const tempHome = (t) => {
@@ -250,6 +250,21 @@ test('a stale same-host lock whose identity cannot be read keeps its live pid sa
   assert.equal(probe.owns(), false)
 })
 
+test('a stale same-host lock held by a confirmed exited zombie is taken over immediately', (t) => {
+  const path = join(tempHome(t), 'state.lock')
+  writeFileSync(path, JSON.stringify({ pid: 101, host: hostname(), token: 'zombie', pidStart: 'start-of-101' }))
+  const old = new Date(Date.now() - 120_000)
+  utimesSync(path, old, old)
+  // kill(pid, 0) still succeeds on an unreaped zombie, so isAlive returns true, but the
+  // OS probe returns null (confirmed exited) rather than undefined (unreadable).
+  const probe = homeLock(path, { pid: 202, isAlive: () => true, processStart: (platform, target) => target === 101 ? null : 'start-of-202' })
+  t.after(() => probe.release())
+  assert.equal(probe.claim(), undefined, 'an exited zombie must not block takeover')
+  assert.equal(probe.owns(), true)
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 202)
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).pidStart, 'start-of-202')
+})
+
 test('the holder identity is probed only for stale locks, never on the fresh path', (t) => {
   const path = join(tempHome(t), 'state.lock')
   writeFileSync(path, JSON.stringify({ pid: 101, host: hostname(), token: 'fresh', pidStart: 'start-of-101' }))
@@ -260,25 +275,32 @@ test('the holder identity is probed only for stale locks, never on the fresh pat
   assert.deepEqual(probes.filter(target => target === 101), [], 'a fresh heartbeat must not pay for a process probe')
 })
 
-test('procStatStart reads the start time around any command in parentheses', () => {
+test('procStatStart reads the start time around any command in parentheses and flags zombies as exited', () => {
   // Fields after the last ')': state ppid pgrp session tty_nr tpgid flags minflt cminflt
   // majflt cmajflt utime stime cutime cstime priority nice num_threads itrealvalue starttime
   const tail = ' S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 424242 19 20'
   assert.equal(procStatStart(`101 (node)${tail}`, 101), '424242')
   assert.equal(procStatStart(`101 (DS Bot (v2))${tail}`, 101), '424242', 'spaces and parentheses in comm')
   assert.equal(procStatStart(`101 ((weird) comm)${tail}`, 101), '424242')
+  assert.equal(procStatStart(`101 (node)${tail.replace(' S ', ' Z ')}`, 101), null, 'a Linux zombie is confirmed exited')
+  assert.equal(procStatStart(`101 (node)${tail.replace(' S ', ' X ')}`, 101), null, 'a Linux dead task is confirmed exited')
   assert.equal(procStatStart(`101 (node)${tail}`, 102), undefined, 'a stat of another pid')
   assert.equal(procStatStart(`101 (node${tail}`, 101), undefined, 'no closing parenthesis at all')
   assert.equal(procStatStart('not a stat', 101), undefined)
   assert.equal(procStatStart(undefined, 101), undefined)
   const missing = ' S 1 2 3'
   assert.equal(procStatStart(`101 (node)${missing}`, 101), undefined, 'a truncated stat')
+  assert.equal(procStatStart(`101 (node) Z 1 2 3`, 101), undefined, 'a truncated zombie stat stays malformed')
 })
 
-test('psLstart keeps the start time of a live process and drops an empty answer', () => {
-  assert.equal(psLstart('Wed Dec  3 10:20:30 2025    \n'), 'Wed Dec  3 10:20:30 2025')
+test('psLstart keeps the start time of a live process, flags zombies as exited, and drops empty answers', () => {
+  assert.equal(psLstart('Ss+  Wed Dec  3 10:20:30 2025    \n'), 'Wed Dec  3 10:20:30 2025')
+  assert.equal(psLstart('R    Wed Dec  3 10:20:30 2025\n'), 'Wed Dec  3 10:20:30 2025')
+  assert.equal(psLstart('Z+   Wed Dec  3 10:20:30 2025    \n'), null, 'an unreaped macOS zombie is confirmed exited')
+  assert.equal(psLstart('Z    Wed Dec  3 10:20:30 2025\n'), null)
   assert.equal(psLstart('\n'), undefined, 'a dead pid prints nothing')
   assert.equal(psLstart('   '), undefined)
+  assert.equal(psLstart('Ss+\n'), undefined)
 })
 
 // A process identity must not depend on the machine's timezone: a user crossing timezones,
@@ -390,6 +412,73 @@ test('a killed holder frees the lock at once, without waiting out the stale wind
   t.after(() => probe.release())
   assert.equal(probe.claim(), undefined, 'a dead pid must not hold the lock for the whole stale window')
   assert.equal(probe.owns(), true)
+})
+
+// A POSIX holder killed without cleanup whose parent has not reaped it yet stays in the
+// process table as a zombie: kill(pid, 0) still succeeds and its start time is unchanged,
+// so stale-lock takeover must see the exited state and free the lock immediately.
+test('an exited holder that remains unreaped as a zombie frees its stale lock', { skip: process.platform === 'win32' }, async (t) => {
+  const path = join(tempHome(t), 'state.lock')
+  const grandchild = `
+    import { homeLock } from ${JSON.stringify(lockModule)}
+    const lock = homeLock(${JSON.stringify(path)})
+    if (lock.claim() !== undefined) { console.error('the lock was not free'); process.exit(3) }
+    process.stdout.write('held')
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)
+  `
+  // The parent kills the grandchild with SIGKILL (skipping exit cleanup) and immediately
+  // blocks its own event loop before libuv can call waitpid, holding the grandchild as a
+  // real unreaped zombie until the test kills the parent.
+  const parent = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { spawn } from 'node:child_process'
+    import { writeSync } from 'node:fs'
+    const child = spawn(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(grandchild)}], { stdio: ['ignore', 'pipe', 'pipe'] })
+    child.stderr.pipe(process.stderr)
+    child.stdout.once('data', () => {
+      process.kill(child.pid, 'SIGKILL')
+      writeSync(1, String(child.pid))
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)
+    })
+  `], { stdio: ['ignore', 'pipe', 'pipe'] })
+  let zombiePid
+  t.after(async () => {
+    parent.kill('SIGKILL')
+    if (zombiePid !== undefined) {
+      try { process.kill(zombiePid, 'SIGKILL') } catch {}
+    }
+    if (parent.exitCode === null && parent.signalCode === null) {
+      await new Promise(resolve => parent.once('exit', resolve))
+    }
+  })
+  let stderr = ''
+  parent.stderr.on('data', chunk => { stderr += chunk })
+  const pidText = await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error(`the parent produced no zombie pid: ${stderr}`)), 15_000)
+    parent.stdout.once('data', (chunk) => { clearTimeout(timeout); resolve(chunk.toString('utf8').trim()) })
+    parent.once('exit', () => { clearTimeout(timeout); reject(new Error(`the parent exited early: ${stderr}`)) })
+  })
+  zombiePid = Number(pidText)
+  assert.ok(Number.isSafeInteger(zombiePid) && zombiePid > 0)
+
+  // Wait briefly for the kernel to finish transitioning the SIGKILLed grandchild to Z.
+  const deadline = Date.now() + 5_000
+  while (Date.now() < deadline && processStartDefault(process.platform, zombiePid) !== null) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.equal(pidAlive(zombiePid), true, 'the unreaped zombie still passes kill(pid, 0)')
+  assert.equal(processStartDefault(process.platform, zombiePid), null, 'the kernel probe reports confirmed exit for the zombie')
+
+  const written = JSON.parse(readFileSync(path, 'utf8'))
+  assert.equal(written.pid, zombiePid)
+  assert.equal(typeof written.pidStart, 'string')
+  const old = new Date(Date.now() - 120_000)
+  utimesSync(path, old, old)
+
+  const probe = homeLock(path)
+  t.after(() => probe.release())
+  assert.equal(probe.claim(), undefined, 'an unreaped zombie must not block stale-lock takeover')
+  assert.equal(probe.owns(), true)
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, process.pid)
 })
 
 test('a host that exits without its cleanup leaves no lock behind', async (t) => {
