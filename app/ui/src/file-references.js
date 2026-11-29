@@ -343,39 +343,27 @@ const CJK_PUNCT_RE = /[，。、；：！？（）【】《》〈〉「」『』
 const MAX_CUT_TOKEN = 1024
 const URL_SCHEME_CHAR_RE = /[A-Za-z0-9+.-]/
 const URL_END_RE = /[\s"`<>]/
-// `//host.tld` not preceded by a path character, so `a//b.c` inside a real path is not a URL.
-const SCHEME_RELATIVE_URL_RE = /(^|[^A-Za-z0-9._~%/\\:@-])\/\/(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g
+const SCHEME_RELATIVE_URL_RE = /^\/\/[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/
 const URL_CLOSERS = { "'": "'", '(': ')', '（': '）', '「': '」', '『': '』', '【': '】', '《': '》', '〈': '〉' }
 
-// True when the word before `index` already holds a slash, as `./项目//config.d` does.
-function continuesPath(text, index) {
-  for (let i = index - 1; i >= 0 && !/[\s"'`<>(（「『【《〈，。、；：！？]/.test(text[i]); i--) {
-    if (text[i] === '/' || text[i] === '\\') return true
-  }
-  return false
+// A URL runs to whitespace, `"`, a backtick, `<`/`>`, or the closer of a bracket or quote that opened it.
+function urlEnd(text, start, end) {
+  const closer = URL_CLOSERS[text[start - 1]]
+  while (end < text.length && !URL_END_RE.test(text[end]) && text[end] !== closer) end++
+  return end
 }
 
-// Spans of `scheme://…` and scheme-relative `//host.tld…` up to whitespace, `"`, a backtick, `<`/`>`, or the
-// closer of a bracket or quote that opened the URL. Linear: every character is walked at most twice.
+// Spans of `scheme://…`. Linear: every character is walked at most twice.
 function urlSpans(text) {
   const spans = []
-  const extend = (start, end) => {
-    const closer = URL_CLOSERS[text[start - 1]]
-    while (end < text.length && !URL_END_RE.test(text[end]) && text[end] !== closer) end++
-    spans.push([start, end])
-    return end
-  }
   let floor = 0
   for (let i = text.indexOf('://'); i !== -1; i = text.indexOf('://', Math.max(i + 3, floor))) {
     let start = i
     while (start > floor && URL_SCHEME_CHAR_RE.test(text[start - 1])) start--
     while (start < i && !/[A-Za-z]/.test(text[start])) start++
     if (start === i) continue
-    floor = extend(start, i + 3)
-  }
-  for (const m of text.matchAll(SCHEME_RELATIVE_URL_RE)) {
-    const start = m.index + m[1].length
-    if (!continuesPath(text, start) && !spans.some(([from, to]) => start >= from && start < to)) extend(start, start + 2)
+    floor = urlEnd(text, start, i + 3)
+    spans.push([start, floor])
   }
   return spans
 }
@@ -386,14 +374,24 @@ const USER_PATH_SCAN_RE = /@"([^"\r\n]+)"|@([^\s"'`<>]+)|([A-Za-z]:[\\/][^\s"'`<
 function scanFileRefs(text, { allowAt = false } = {}) {
   if (typeof text !== 'string' || text === '') return []
   const matches = []
+  // Queried at non-decreasing indexes, since the scan only moves forward, so one pointer walks the spans.
   let spans = null
-  const insideUrl = index => (spans ??= urlSpans(text)).some(([from, to]) => index >= from && index < to)
+  let next = 0
+  let relative = null
+  const insideUrl = index => {
+    spans ??= urlSpans(text)
+    while (next < spans.length && spans[next][1] <= index) next++
+    if (next < spans.length && spans[next][0] <= index) return true
+    return relative !== null && index >= relative[0] && index < relative[1]
+  }
   USER_PATH_SCAN_RE.lastIndex = 0
   let m
   while ((m = USER_PATH_SCAN_RE.exec(text)) !== null) {
     const start = m.index
-    if (!isTokenBoundaryBefore(text, start)) continue
     let raw = m[0]
+    // A scanner token opening with `//host.tld` is a scheme-relative URL; a `//` inside a path token is not.
+    if (m[5] !== undefined && SCHEME_RELATIVE_URL_RE.test(raw) && !insideUrl(start)) relative = [start, urlEnd(text, start, start + 2)]
+    if (!isTokenBoundaryBefore(text, start)) continue
     if (m[1] !== undefined) {
       if (!allowAt) continue
       const target = parseFileTarget(m[1])
