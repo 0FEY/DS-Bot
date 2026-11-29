@@ -2,6 +2,7 @@
 // reply, resolves them through workspace boundaries, and separates uploadable
 // media from the reply text.
 import { basename, extname } from 'node:path'
+import { decodePercentEncoding, isRemoteLocalTarget, stripTargetSuffix } from '../local-targets.js'
 
 const RASTER_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
 const MIME_EXT = {
@@ -11,30 +12,8 @@ const MIME_EXT = {
   'image/webp': 'webp',
 }
 
-const UNC_PREFIX = /^[\\/]{2}/
-export const hasUncPrefix = (value) => {
-  const text = String(value ?? '')
-  if (UNC_PREFIX.test(text)) return true
-  try { return UNC_PREFIX.test(decodeURIComponent(text)) } catch { return false }
-}
-
-const isRemoteTarget = (target) => {
-  const value = String(target ?? '').trim()
-  if (value === '') return true
-  // Windows drive paths and local-host file:// URLs are local; network paths and all other schemes are remote.
-  if (hasUncPrefix(value)) return true
-  if (/^file:\/\//i.test(value)) {
-    try {
-      const url = new URL(value)
-      const hostname = url.hostname.toLowerCase()
-      return (hostname !== '' && hostname !== 'localhost') || hasUncPrefix(url.pathname)
-    } catch {
-      return true
-    }
-  }
-  if (/^[a-z]:[\\/]/i.test(value)) return false
-  return /^[a-z][a-z0-9+.-]*:/i.test(value)
-}
+// Windows drive paths and local-host file:// URLs are local; network paths and all other schemes are remote.
+const isRemoteTarget = isRemoteLocalTarget
 
 // Decodes CommonMark backslash escapes before ASCII punctuation (e.g. `./plot\(1\).png`
 // → `./plot(1).png`) while leaving Windows drive paths verbatim.
@@ -488,9 +467,7 @@ export const FILE_EXTENSIONS = new Set([
 export function extractLocalMarkdownFiles(markdown) {
   return extractMarkdownLinks(markdown, true).filter((link) => {
     if (link.image === true || /#l\d+(?:-\d+)?(?:\b|$)/i.test(link.path)) return false
-    const clean = link.path.split('#')[0].split('?')[0]
-    let decoded = clean
-    try { decoded = decodeURIComponent(clean) } catch { /* keep raw */ }
+    const decoded = decodePercentEncoding(stripTargetSuffix(link.path))
     return FILE_EXTENSIONS.has(extname(decoded.replace(/\\/g, '/')).toLowerCase())
   })
 }
@@ -499,8 +476,7 @@ export const MAX_OUTBOUND_FILES = 10
 export const MAX_OUTBOUND_FILE_BYTES = 20 * 1024 * 1024
 
 const safeFilename = (rawPath, mediaType, index) => {
-  let cleaned = String(rawPath ?? '').split('#')[0].split('?')[0]
-  try { cleaned = decodeURIComponent(cleaned) } catch { /* keep raw */ }
+  const cleaned = decodePercentEncoding(stripTargetSuffix(rawPath))
   const base = basename(cleaned.replace(/\\/g, '/')).replaceAll('\r', '').replaceAll('\n', '').replaceAll('\0', '').replaceAll('/', '').replaceAll('\\', '')
   const ext = MIME_EXT[mediaType] ?? 'png'
   if (!base || base === '.' || base === '..') return `image-${index + 1}.${ext}`
@@ -603,8 +579,7 @@ export async function prepareOutboundReply(body, { resolveImage, maxBytes, resol
   let rewritten = source
   for (let idx = outcomes.length - 1; idx >= 0; idx -= 1) {
     const { link, outcome } = outcomes[idx]
-    let fallbackBase = link.path.split('#')[0].split('?')[0]
-    try { fallbackBase = decodeURIComponent(fallbackBase) } catch { /* keep raw */ }
+    const fallbackBase = decodePercentEncoding(stripTargetSuffix(link.path))
     const label = link.alt || basename(fallbackBase.replace(/\\/g, '/')) || (link.kind === 'image' ? 'image' : 'file')
     let replacement
     if (outcome.ok) replacement = link.kind === 'file' ? label : ''

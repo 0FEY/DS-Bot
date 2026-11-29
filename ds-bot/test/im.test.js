@@ -2336,6 +2336,24 @@ test('QQ coalesces consecutive bot text blocks and still filters bot-triggered s
   ]])
 })
 
+
+test('QQ keeps silent-looking text when the Bot reply is addressed to the user (#2488)', async (t) => {
+  const s = await start({ platform: 'qq' })
+  t.after(s.stop)
+  await pairedConn(s)
+  await dm(s, 'u1', 'status')
+  const requestId = s.prompts.at(-1).requestId
+  s.emitEvent('a', 'turn/start', { turn: 1 })
+  s.emitEvent('a', 'user/message', { source: { kind: 'bot', role: 'request', audience: 'user' }, content: [{ type: 'text', text: 'answer the user' }] })
+  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'status' }] })
+  s.emitEvent('a', 'assistant/message', {
+    turn: 1,
+    message: { content: [{ type: 'text', text: 'Pass' }, { type: 'text', text: '(done)' }] },
+  })
+  await s.rt.imWhenIdle()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'Pass\n\n(done)']])
+})
+
 test('reply origin: an unregistered Feishu request after a desktop turn is withheld and diagnosed once', async (t) => {
   const s = await start({ platform: 'feishu' })
   t.after(s.stop)

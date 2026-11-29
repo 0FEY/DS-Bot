@@ -99,12 +99,18 @@ test('extractLocalMarkdownImages and files treat mixed and percent-encoded UNC t
     String.raw`![MixA](\\/attacker\\share\\a.png)`,
     String.raw`![MixB](/\attacker\share\a.png)`,
     String.raw`![Encoded](%5C%5Cattacker%5Cshare%5Ca.png)`,
+    String.raw`![FileEncodedQuery](file://%5C%5Cevil/share/a.png?bad=%ZZ)`,
+    String.raw`![PlainQuery](//evil/share/a.png?bad=%ZZ)`,
+    String.raw`![MixedHash](\\%5Cevil\share\a.png#bad=%ZZ)`,
   ].join('\n')
   assert.deepEqual(extractLocalMarkdownImages(imageMd), [])
   const fileMd = [
     String.raw`[MixA](\\/attacker\\share\\a.pdf)`,
     String.raw`[MixB](/\attacker\share\a.pdf)`,
     String.raw`[Encoded](%5C%5Cattacker%5Cshare%5Ca.pdf)`,
+    String.raw`[FileEncodedQuery](file://%5C%5Cevil/share/a.pdf?bad=%ZZ)`,
+    String.raw`[PlainQuery](//evil/share/a.pdf?bad=%ZZ)`,
+    String.raw`[MixedHash](\\%5Cevil\share\a.pdf#bad=%ZZ)`,
   ].join('\n')
   assert.deepEqual(extractLocalMarkdownFiles(fileMd), [])
 })

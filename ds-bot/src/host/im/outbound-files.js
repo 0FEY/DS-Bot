@@ -1,12 +1,12 @@
 // Resolves a local file a Bot linked in Markdown through the same workspace,
 // approved-folder, private-Bot and data-root fences used for outbound images.
-import { constants } from 'node:fs'
-import { lstat, open, realpath, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, extname, isAbsolute, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { expandHome, within } from '../folders.js'
-import { FILE_EXTENSIONS, hasUncPrefix } from './outbound-images.js'
+import { within } from '../folders.js'
+import { cleanLocalTarget } from '../local-targets.js'
+import { approvedRealDirectory, readFileWithinRoot, rootedAccessPath } from '../safe-file.js'
+import { FILE_EXTENSIONS } from './outbound-images.js'
 
 const FILE_MAX = 5 * 1024 * 1024
 const MIME_BY_EXT = new Map([
@@ -43,75 +43,20 @@ const MIME_BY_EXT = new Map([
   ['.webm', 'video/webm'],
 ])
 
-const cleanLocalPath = (raw) => {
-  const noHash = String(raw ?? '').trim().split('#')[0].split('?')[0]
-  if (noHash === '') throw new Error('No file named')
-  if (hasUncPrefix(noHash)) throw new Error('Unsupported file scheme')
-  let decoded = noHash
-  try { decoded = decodeURIComponent(noHash) } catch { /* keep malformed escapes verbatim */ }
-  if (hasUncPrefix(decoded)) throw new Error('Unsupported file scheme')
-  if (/^[a-z][a-z0-9+.-]*:/i.test(decoded) && !/^[a-z]:[\\/]/i.test(decoded) && !/^file:\/\//i.test(decoded)) {
-    throw new Error('Unsupported file scheme')
-  }
-  if (/^file:\/\//i.test(noHash)) {
-    try {
-      const url = new URL(noHash)
-      if (url.hostname !== '' && url.hostname.toLowerCase() !== 'localhost') throw new Error('Unsupported file scheme')
-      const converted = fileURLToPath(url)
-      if (hasUncPrefix(converted)) throw new Error('Unsupported file scheme')
-      return expandHome(converted)
-    } catch (error) {
-      if (error?.message === 'Unsupported file scheme') throw error
-      throw new Error('Invalid file URL')
-    }
-  }
-  return expandHome(decoded)
-}
+const cleanLocalPath = raw => cleanLocalTarget(raw, {
+  empty: 'No file named',
+  unsupported: 'Unsupported file scheme',
+  invalidFileUrl: 'Invalid file URL',
+})
 
 const realOf = async (rt, path) => (rt.realBeyond?.(path) ?? rt.real(path))
 
-const approvedExtraDir = async (dir) => {
-  const resolved = resolve(dir)
-  const info = await lstat(resolved).catch(() => undefined)
-  if (info === undefined || info.isSymbolicLink()) return undefined
-  const realDir = await realpath(resolved).catch(() => undefined)
-  return realDir === resolved ? resolved : undefined
-}
-
-const readBoundedFile = async (realPath, maxBytes) => {
-  const overLimit = () => new Error(`File over the IM platform's ${maxBytes}-byte limit`)
-  let beforeStat
+const readBoundedFile = async (root, path, maxBytes) => {
   try {
-    beforeStat = await lstat(realPath)
-  } catch {
-    throw new Error('File not found')
-  }
-  if (!beforeStat.isFile() || beforeStat.isSymbolicLink()) throw new Error('File not found')
-  let handle
-  try {
-    handle = await open(realPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
-  } catch {
-    throw new Error('File not found')
-  }
-  try {
-    const info = await handle.stat()
-    if (!info.isFile()) throw new Error('File not found')
-    if (info.size > maxBytes) throw overLimit()
-    if (info.dev !== beforeStat.dev || info.ino !== beforeStat.ino) throw new Error('File outside workspace')
-    if (await realpath(realPath).catch(() => undefined) !== realPath) throw new Error('File outside workspace')
-    const capacity = Math.min(info.size + 1, maxBytes + 1)
-    const buffer = Buffer.alloc(capacity)
-    let size = 0
-    while (size < capacity) {
-      const { bytesRead } = await handle.read(buffer, size, capacity - size, null)
-      if (bytesRead === 0) break
-      size += bytesRead
-    }
-    if (size > maxBytes) throw overLimit()
-    if (size === capacity && info.size < maxBytes) throw new Error('File changed while reading')
-    return buffer.subarray(0, size)
-  } finally {
-    await handle.close()
+    return await readFileWithinRoot(root, path, maxBytes)
+  } catch (error) {
+    if (error?.safeFileReason === 'too-large') throw new Error(`File over the IM platform's ${maxBytes}-byte limit`)
+    throw error
   }
 }
 
@@ -138,17 +83,24 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
   const baseDir = rt.sessionFolder?.(agent?.session) ?? rt.workDirOf?.({ botId, roomId: room?.id }) ?? rt.teamFolder?.() ?? rt.defaultTeamFolder?.()
   if (!baseDir) throw new Error('Workspace unavailable')
   const realBase = await realOf(rt, baseDir)
-  let realPath = await realOf(rt, resolve(realBase, cleanPath))
-  let allowed = within(realPath, realBase)
+  const baseOpenPath = await rootedAccessPath(cleanPath, baseDir, realBase)
+  let openPath = baseOpenPath
+  let authorizedRoot = realBase
+  let realPath = await realOf(rt, baseOpenPath ?? resolve(realBase, cleanPath))
+  let allowed = baseOpenPath !== undefined && within(baseOpenPath, realBase) && within(realPath, realBase)
 
   if (!isAbsolute(cleanPath) && authorId !== undefined) {
     const authorDir = rt.workDirOf?.({ botId: authorId, roomId: room?.id })
     if (authorDir) {
       const realAuthorBase = await realOf(rt, authorDir)
       if (realAuthorBase !== realBase) {
-        const authorPath = await realOf(rt, resolve(realAuthorBase, cleanPath))
-        if (within(authorPath, realAuthorBase) && await stat(authorPath).then(info => info.isFile(), () => false)) {
+        const authorOpenPath = await rootedAccessPath(cleanPath, authorDir, realAuthorBase)
+        const authorPath = await realOf(rt, authorOpenPath ?? resolve(realAuthorBase, cleanPath))
+        if (authorOpenPath !== undefined && within(authorOpenPath, realAuthorBase) && within(authorPath, realAuthorBase)
+          && await stat(authorPath).then(info => info.isFile(), () => false)) {
           realPath = authorPath
+          openPath = authorOpenPath
+          authorizedRoot = realAuthorBase
           allowed = true
         }
       }
@@ -162,13 +114,25 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
       ...(authorId === undefined ? [] : [rt.workDirOf?.({ botId: authorId, roomId }), rt.workDirOf?.({ botId: authorId })]),
     ].filter(Boolean)
     for (const dir of new Set(workDirs)) {
-      if (within(realPath, await rt.real(dir))) { allowed = true; break }
+      const realDir = await rt.real(dir)
+      const candidate = await rootedAccessPath(cleanPath, dir, realDir)
+      if (candidate !== undefined && within(candidate, realDir) && within(realPath, realDir)) {
+        openPath = candidate
+        authorizedRoot = realDir
+        allowed = true
+        break
+      }
     }
     if (!allowed) {
       const containsFile = async (dirs) => {
         for (const dir of dirs ?? []) {
-          const approved = await approvedExtraDir(dir)
-          if (approved !== undefined && within(realPath, approved)) return true
+          const approved = await approvedRealDirectory(dir)
+          const candidate = approved === undefined ? undefined : await rootedAccessPath(cleanPath, approved, approved)
+          if (candidate !== undefined && within(candidate, approved) && within(realPath, approved)) {
+            openPath = candidate
+            authorizedRoot = approved
+            return true
+          }
         }
         return false
       }
@@ -180,8 +144,19 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
       }
     }
     if (!allowed && rt.engineOfBot?.(rt.botOf?.(authorId ?? botId)) === 'local-antigravity') {
-      const userHome = await rt.real(homedir())
-      allowed = ['antigravity-cli', 'antigravity'].some(dir => within(realPath, resolve(userHome, '.gemini', dir, 'brain')))
+      const rawUserHome = resolve(homedir())
+      const realUserHome = await rt.real(homedir())
+      for (const dir of ['antigravity-cli', 'antigravity']) {
+        const artifactRoot = resolve(rawUserHome, '.gemini', dir, 'brain')
+        const realArtifactRoot = resolve(realUserHome, '.gemini', dir, 'brain')
+        const candidate = await rootedAccessPath(cleanPath, artifactRoot, realArtifactRoot)
+        if (candidate !== undefined && within(candidate, realArtifactRoot) && within(realPath, realArtifactRoot)) {
+          openPath = candidate
+          authorizedRoot = realArtifactRoot
+          allowed = true
+          break
+        }
+      }
     }
     if (!allowed) {
       const partIds = new Set([
@@ -194,7 +169,16 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
       for (const partSessionId of partIds) {
         const partAgent = await rt.resolveAgent?.(partSessionId).catch(() => undefined)
         const partDir = rt.sessionFolder?.(partAgent?.session)
-        if (partDir && within(realPath, await rt.real(partDir))) { allowed = true; break }
+        if (partDir) {
+          const realPartDir = await rt.real(partDir)
+          const candidate = await rootedAccessPath(cleanPath, partDir, realPartDir)
+          if (candidate !== undefined && within(candidate, realPartDir) && within(realPath, realPartDir)) {
+            openPath = candidate
+            authorizedRoot = realPartDir
+            allowed = true
+            break
+          }
+        }
       }
     }
   }
@@ -214,11 +198,11 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
   for (const dir of [resolve(home, '.dsh'), resolve(home, '.ds-bot')]) {
     if (await hitsSensitive(dir)) { sensitive = true; break }
   }
-  if (!allowed || privateOwner !== undefined || sensitive || await rt.inData?.(realPath)) {
+  if (!allowed || authorizedRoot === undefined || openPath === undefined || privateOwner !== undefined || sensitive || await rt.inData?.(realPath)) {
     throw new Error('File outside workspace')
   }
   if (!FILE_EXTENSIONS.has(extname(realPath).toLowerCase())) throw new Error('Unsupported file format')
-  const bytes = await readBoundedFile(realPath, maxBytes)
+  const bytes = await readBoundedFile(authorizedRoot, openPath, maxBytes)
   return {
     name: basename(realPath).replaceAll('\r', '').replaceAll('\n', '').replaceAll('\0', '').replaceAll('/', '').replaceAll('\\', '') || 'file',
     mime: MIME_BY_EXT.get(extname(realPath).toLowerCase()) ?? 'application/octet-stream',

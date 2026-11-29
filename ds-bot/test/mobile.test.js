@@ -1073,6 +1073,31 @@ test('markdown-image serves workspace images and blocks traversal, unowned sessi
 
   const unowned = await call('markdown-image', { sessionId: 's-other', path: './charts/plot.png' })
   assert.deepEqual([unowned.ok, unowned.error.code], [false, 'bot/not-found'])
+
+  for (const path of [
+    'file://%5C%5Cevil/share/a.png?bad=%ZZ',
+    '//evil/share/a.png?bad=%ZZ',
+    String.raw`\\%5Cevil\share\a.png#bad=%ZZ`,
+  ]) {
+    const unc = await call('markdown-image', { sessionId, path })
+    assert.deepEqual([unc.ok, unc.error.code], [false, 'bot/invalid'])
+  }
+})
+
+test('markdown-image rejects an intermediate symlink inside an authorized workspace', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief } = await team(call)
+  const workDir = mkdtempSync(join(tmpdir(), 'ds-bot-md-midlink-'))
+  t.after(() => rmSync(workDir, { recursive: true, force: true }))
+  const realDir = join(workDir, 'real')
+  mkdirSync(realDir, { recursive: true })
+  writeFileSync(join(realDir, 'plot.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+  symlinkSync(realDir, join(workDir, 'link'), 'dir')
+  rt.state.bots[chief].workDir = workDir
+  const sessionId = (await call('state', {})).value.bots.find(bot => bot.id === chief).sessionId
+  const result = await call('markdown-image', { sessionId, path: './link/plot.png' })
+  assert.deepEqual([result.ok, result.error?.code], [false, 'bot/forbidden'])
 })
 
 test('markdown-image resolves archived part workspaces, returns rev, allows group author links, and works read-only', async (t) => {

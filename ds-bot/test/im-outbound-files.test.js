@@ -123,6 +123,9 @@ test('resolveOutboundFile rejects network file URLs and UNC paths before runtime
     '/\\attacker.example\\share\\a.pdf',
     '%5C%5Cattacker.example%5Cshare%5Ca.pdf',
     '%5C%2Fattacker.example%2Fshare%2Fa.pdf',
+    'file://%5C%5Cevil/share/a.pdf?bad=%ZZ',
+    '//evil/share/a.pdf?bad=%ZZ',
+    String.raw`\\%5Cevil\share\a.pdf#bad=%ZZ`,
   ]) {
     await assert.rejects(
       () => resolveOutboundFile({}, { sessionId: 's', path, trustedAuthorId: 'a' }),
@@ -195,6 +198,28 @@ test('resolveOutboundFile rejects an approved extra folder replaced by a symlink
   const rt = makeRt({ home, workspace, extraDirs: [approvedReal] })
   await assert.rejects(
     () => resolveOutboundFile(rt, { sessionId: 's', path: join(approvedReal, 'report.pdf'), trustedAuthorId: 'a' }),
+    /File outside workspace/,
+  )
+})
+
+
+test('resolveOutboundFile rejects an intermediate symlink inside an authorized workspace', async (t) => {
+  const root = fixture(t, 'intermediate-link')
+  const home = join(root, 'home')
+  const workspace = join(root, 'workspace')
+  const realDir = join(workspace, 'real')
+  mkdirSync(realDir, { recursive: true })
+  mkdirSync(home, { recursive: true })
+  writeFileSync(join(realDir, 'report.pdf'), 'through link')
+  try {
+    symlinkSync(realDir, join(workspace, 'link'), 'dir')
+  } catch (error) {
+    t.skip(`directory symlink unavailable: ${error.message}`)
+    return
+  }
+  const rt = makeRt({ home, workspace })
+  await assert.rejects(
+    () => resolveOutboundFile(rt, { sessionId: 's', path: './link/report.pdf', trustedAuthorId: 'a' }),
     /File outside workspace/,
   )
 })

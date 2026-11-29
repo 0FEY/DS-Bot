@@ -2795,13 +2795,15 @@ export function install(rt) {
       return
     }
     const origin = originOf(session.id)
+    const liveInfo = rt.live?.get(session.id)?.info
+    const silentBotTurn = liveInfo?.kind === SOURCE_KIND && liveInfo.audience !== 'user'
     const displayItems = rt.displayItems(session.id, [event])
     const outboundItems = origin?.conn?.platform === 'qq' ? [] : displayItems
     if (origin?.conn?.platform === 'qq') {
       // QQ passive replies have a hard per-inbound-message quota. One assistant
       // event can carry many progress text blocks; send consecutive blocks as one
       // reply so the final answer is not pushed past that quota.
-      const botTriggered = rt.live?.get(session.id)?.info?.kind === SOURCE_KIND
+      const botTriggered = silentBotTurn
       let pendingText = ''
       const flushText = () => {
         if (pendingText !== '') outboundItems.push({ kind: 'bot', text: pendingText })
@@ -2824,7 +2826,7 @@ export function install(rt) {
         continue
       }
       const body = item.kind === 'bot' ? item.text : viewCardText({ title: item.title, view: item.view }) || (item.title ?? '')
-      if (item.kind === 'bot' && rt.live?.get(session.id)?.info?.kind === SOURCE_KIND && isSilentTurnText(body)) continue
+      if (item.kind === 'bot' && silentBotTurn && isSilentTurnText(body)) continue
       sendReply(origin, body, { sessionId: session.id, botId })
     }
   })
