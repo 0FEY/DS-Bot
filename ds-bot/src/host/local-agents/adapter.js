@@ -212,7 +212,8 @@ export class LocalAgentAdapter extends LlmAdapter {
   recordDiscoveredModels(route, models, { epoch } = {}) {
     const current = this.modelEpochOf(route)
     if (epoch !== undefined && epoch !== current) return false
-    if (epoch === undefined) {
+    // An OpenCode session only knows its own levels; its update cannot replace a catalog probe.
+    if (epoch === undefined && !(this.probes.has(route) && this.specOf(route)?.modelScopedThoughtLevels)) {
       this.bumpModelEpoch(route)
       this.probes.delete(route)
     }
@@ -233,8 +234,9 @@ export class LocalAgentAdapter extends LlmAdapter {
   // Asks one CLI what it serves, once. A failure is not kept, so the next look tries
   // again. The process it took leaves unless a Session runs on it.
   async probeModels(route) {
-    if (this.modelCache.has(route)) return this.listModels(route)
-    if (this.specOf(route) === undefined) return []
+    const spec = this.specOf(route)
+    if (spec === undefined) return []
+    if (this.modelCache.has(route) && (!spec.modelScopedThoughtLevels || this.engines.get(route)?.hasProbedThoughtOptions())) return this.listModels(route)
     const epoch = this.modelEpochOf(route)
     let entry = this.probes.get(route)
     if (entry === undefined || entry.epoch !== epoch) {
@@ -312,7 +314,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     // A named model whose levels are not known yet gets the probe it needs first;
     // 'default' stays lazy (no CLI starts just for a model-card look). A CLI that is
     // not there fails the probe silently and the entry stays level-less, as before.
-    if (model !== 'default' && listed?.reasoning === undefined && !this.modelCache.has(route)) {
+    if (model !== 'default' && listed?.reasoning === undefined && (!this.modelCache.has(route) || spec?.modelScopedThoughtLevels)) {
       await this.probeModels(route).catch(() => [])
       listed = (await this.listModels(route).catch(() => [])).find(entry => entry.id === model)
     }

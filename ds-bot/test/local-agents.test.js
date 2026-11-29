@@ -21,6 +21,7 @@ import { AGENT_BADGES, agentAvatar, badgeOf, isLocalRoute } from '../src/client/
 import { INKS } from '../src/client/inks.js'
 import { install as partsInstall } from '../src/host/parts.js'
 import { install as modelsInstall } from '../src/host/models.js'
+import { install as rosterInstall } from '../src/host/roster.js'
 import { fakeContext } from './fake-ctx.js'
 
 const FIXTURE = name => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url))
@@ -2265,6 +2266,56 @@ test('resolveModel probes a named model before answering, so a saved effort surv
   const plain = await lazy.resolveModel('local-acp-fake', 'default')
   assert.equal(plain.reasoning, undefined)
   assert.equal(lazy.engines.size, 0, 'no CLI starts for the default model card')
+})
+
+test('an OpenCode Bot accepts a cold model and thinking level update without a turn', async (t) => {
+  const adapter = makeAdapter({ acpArgs: ['--opencode-thoughts'] })
+  t.after(() => adapter.dispose())
+  const route = 'local-opencode'
+  const target = `${route}/fake-large`
+  const bot = { id: 'b1', name: 'ProbeBot', model: `${route}/default` }
+  const applied = []
+  const rt = {
+    ctx: { llm: {
+      listModels: provider => adapter.listModels(provider),
+      resolveModelInfo: (provider, model) => adapter.resolveModel(provider, model),
+    } },
+    state: { bots: { b1: bot } },
+    botOf: id => id === bot.id ? bot : undefined,
+    isLocalAgentRef: ref => ref?.startsWith(`${route}/`) === true,
+    localAgentModels: provider => adapter.probeModels(provider),
+    onLocalAgent: () => true,
+    checkPrivacyChange: async () => {},
+    chatOf: () => 's1',
+    save: async () => {},
+  }
+  modelsInstall(rt)
+  rosterInstall(rt)
+  rt.applyModel = async ({ model, effort }) => { applied.push({ model, effort }) }
+
+  await rt.updateBot(bot.id, { model: target, effort: 'high' })
+  assert.deepEqual(applied, [{ model: target, effort: 'high' }])
+  const catalog = await adapter.probeModels(route)
+  assert.deepEqual(catalog.find(entry => entry.id === 'fake-large').reasoning.efforts.map(effort => effort.id), ['low', 'high', 'max'])
+  assert.equal(catalog.find(entry => entry.id === 'fake-small').reasoning, undefined)
+  await assert.rejects(rt.updateBot(bot.id, { model: `${route}/fake-small`, effort: 'high' }), /has no thinking levels/)
+  assert.deepEqual({ model: bot.model, effort: bot.effort }, { model: target, effort: 'high' })
+  assert.equal(adapter.live.size, 0)
+})
+
+test('an OpenCode live catalog still probes levels for unselected models', async (t) => {
+  const adapter = makeAdapter({ acpArgs: ['--opencode-thoughts'] })
+  t.after(() => adapter.dispose())
+  const provider = 'local-opencode'
+  await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider })))
+  const engine = adapter.live.get('s1').engine
+  const peer = engine.peer
+  assert.ok(peer)
+  assert.equal((await adapter.listModels(provider)).find(entry => entry.id === 'fake-large').reasoning, undefined)
+  const model = await adapter.resolveModel(provider, 'fake-large')
+  assert.deepEqual(model.reasoning.efforts.map(effort => effort.id), ['low', 'high', 'max'])
+  assert.equal(engine.peer, peer)
+  assert.equal(engine.sessions.size, 1)
 })
 
 test('the loopback bridge carries the DSH schedule tools alongside the team tools', async (t) => {

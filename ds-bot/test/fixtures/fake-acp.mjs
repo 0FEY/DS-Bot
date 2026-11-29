@@ -58,6 +58,7 @@ const emitConfigUpdate = process.argv.includes('--emit-config-update')
 // descends xhigh → low, and each model carries its own `_meta.reasoningEfforts`,
 // fake-small having no xhigh, like grok-4.5.
 const grokThoughts = process.argv.includes('--grok-thoughts')
+const opencodeThoughts = process.argv.includes('--opencode-thoughts')
 // Marks each emitted config_option_update so a test can wait for it exactly.
 const noticeFile = process.argv.find(arg => arg.startsWith('--notice-file='))?.slice('--notice-file='.length)
 const modelResetsThought = process.argv.includes('--model-resets-thought')
@@ -134,6 +135,11 @@ const reply = (id, result) => send({ jsonrpc: '2.0', id, result })
 const fail = (id, message) => send({ jsonrpc: '2.0', id, error: { code: -32601, message } })
 const update = (sessionId, update) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } })
 const modeOption = mode => ({ id: 'mode', category: 'mode', name: 'Mode', currentValue: mode, options: MODES.map(value => ({ value, name: value })) })
+const opencodeConfigOptions = session => [
+  { id: 'model', category: 'model', currentValue: session.model ?? 'fake-small', options: [{ value: 'fake-small', name: 'Fake Small' }, { value: 'fake-large', name: 'Fake Large' }] },
+  ...(session.model === 'fake-large' ? [{ id: 'effort', category: 'thought_level', currentValue: 'low', options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }, { value: 'max', name: 'Max' }] }] : []),
+  modeOption(session.mode),
+]
 // The CLI switches itself to its most permissive mode and says so.
 const flipMode = (sessionId) => {
   const session = sessions.get(sessionId)
@@ -492,7 +498,7 @@ process.stdin.on('data', (chunk) => {
             { modelId: 'fake-small', name: 'Fake Small' },
           ],
         } : undefined
-        reply(id, { sessionId: session.id, ...(models ? { models } : {}), configOptions })
+        reply(id, { sessionId: session.id, ...(models ? { models } : {}), configOptions: opencodeThoughts ? opencodeConfigOptions(session) : configOptions })
         break
       }
       case 'session/load': {
@@ -536,6 +542,10 @@ process.stdin.on('data', (chunk) => {
           if (params.configId === 'model') {
             const session = sessions.get(params.sessionId)
             session.model = params.value
+            if (opencodeThoughts) {
+              reply(id, { configOptions: opencodeConfigOptions(session) })
+              break
+            }
             if (agyCatalog && emitConfigUpdate) {
               // agy answers with the full config (thought levels per model, no
               // models key) and repeats it as a config_option_update notice.
