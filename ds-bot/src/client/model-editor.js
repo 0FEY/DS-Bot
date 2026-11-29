@@ -57,10 +57,14 @@ const recordOf = value => (value && typeof value === 'object' && !Array.isArray(
 // models state. Any other size is typed in the model's form.
 export const CONTEXT_PRESETS = [200000, 262144, 300000, 400000, 500000, 700000, 1000000]
 const CUSTOM_CONTEXT = 'custom'
-const presetOptions = value => [
-  ...(Number.isInteger(value) && value > 0 && !CONTEXT_PRESETS.includes(value) ? [{ value, label: shortCapacity(value) }] : []),
-  ...CONTEXT_PRESETS.map(size => ({ value: size, label: shortCapacity(size) })),
-]
+// A current size that reads like a preset (DeepSeek's 1,048,576 is "1M" too) takes
+// that preset's place, so the menu never lists one label twice.
+const presetOptions = (value) => {
+  const current = Number.isInteger(value) && value > 0 ? value : undefined
+  const label = current === undefined ? undefined : shortCapacity(current)
+  const presets = CONTEXT_PRESETS.map(size => ({ value: shortCapacity(size) === label ? current : size, label: shortCapacity(size) }))
+  return current === undefined || presets.some(option => option.value === current) ? presets : [{ value: current, label }, ...presets]
+}
 
 const LEVEL_NAMES = { off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' }
 const levelName = level => (LEVEL_NAMES[level] ? t(LEVEL_NAMES[level]) : level)

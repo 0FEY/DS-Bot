@@ -62832,10 +62832,12 @@ var inputKey = (family) => family === "deepseek" ? "inputModalities" : "input";
 var recordOf = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
 var CONTEXT_PRESETS = [2e5, 262144, 3e5, 4e5, 5e5, 7e5, 1e6];
 var CUSTOM_CONTEXT = "custom";
-var presetOptions = (value) => [
-  ...Number.isInteger(value) && value > 0 && !CONTEXT_PRESETS.includes(value) ? [{ value, label: shortCapacity(value) }] : [],
-  ...CONTEXT_PRESETS.map((size) => ({ value: size, label: shortCapacity(size) }))
-];
+var presetOptions = (value) => {
+  const current2 = Number.isInteger(value) && value > 0 ? value : void 0;
+  const label = current2 === void 0 ? void 0 : shortCapacity(current2);
+  const presets = CONTEXT_PRESETS.map((size) => ({ value: shortCapacity(size) === label ? current2 : size, label: shortCapacity(size) }));
+  return current2 === void 0 || presets.some((option) => option.value === current2) ? presets : [{ value: current2, label }, ...presets];
+};
 var LEVEL_NAMES = { off: "Off", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
 var levelName = (level) => LEVEL_NAMES[level] ? t(LEVEL_NAMES[level]) : level;
 function modelRows(detail, draft) {

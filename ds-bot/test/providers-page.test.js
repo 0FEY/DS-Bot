@@ -550,6 +550,14 @@ test('a row\'s context window picks a common size in one click, or opens its fie
   assert.deepEqual(plain(calls.save[0].patch), { modelOverrides: { x: { contextWindow: 262144 }, y: { contextWindow: 1500000 } } })
 })
 
+test('a size that reads like a preset is that preset, not a second one', async () => {
+  await open('provider:relay', { roster: teamRoster([]), detail: relayDetail({ models: { ...relayDetail().models, user: [{ id: 'a', contextWindow: 1048576 }] } }) })
+  const options = plain(contextPicks()[0].props.options)
+  assert.deepEqual(options.map(option => option.label), ['200K', '256K', '300K', '400K', '500K', '700K', '1M', 'Custom…'])
+  assert.equal(options.find(option => option.label === '1M').value, 1048576)
+  assert.equal(contextPicks()[0].props.value, 1048576)
+})
+
 test('a model without its own context window shows the default it gets, and the form offers the same sizes', async () => {
   const calls = await open('provider:relay', { roster: teamRoster([]) })
   const [a] = contextPicks()
