@@ -66,6 +66,87 @@ for (const order of ['old-first', 'replacement-first']) {
   })
 }
 
+test('parallel opens keep their own per-session config instead of stealing or discarding each other\'s replies (#2564)', async t => {
+  const engine = new AcpEngine('local-test', {
+    name: 'Test ACP', kind: 'acp', command: process.execPath,
+  }, { findExecutable: path => path })
+  t.after(() => engine.close())
+  const peer = {}
+  engine.ensure = async () => peer
+  const opens = []
+  engine.newSession = () => {
+    const pending = deferred()
+    opens.push(pending)
+    return pending.promise
+  }
+  const configFor = model => [{
+    id: 'model', category: 'model', name: 'Model', currentValue: model,
+    options: [{ value: 'model-a', name: 'Model A' }, { value: 'model-b', name: 'Model B' }],
+  }]
+  const cwd = process.cwd()
+  const openA = engine.open('session-a', { cwd, preset: undefined, model: 'default' })
+  const openB = engine.open('session-b', { cwd, preset: undefined, model: 'default' })
+  await waitFor(() => opens.length === 2)
+  // Both replies carry different configs; session A's reply lands first and
+  // writes the catalog, session B's lands second. With one shared generation
+  // counter B's valid reply would be discarded and B would end up with A's
+  // config; per-session ordering keeps each reply valid for its own session.
+  opens[0].resolve({ sessionId: 'acp-a', configOptions: configFor('model-a') })
+  const sessionA = await openA
+  opens[1].resolve({ sessionId: 'acp-b', configOptions: configFor('model-b') })
+  const sessionB = await openB
+  assert.equal(sessionA.configOptions?.[0]?.currentValue, 'model-a', 'session A keeps its own config')
+  assert.equal(sessionB.configOptions?.[0]?.currentValue, 'model-b', 'session B keeps its own config, not a copy of A\'s')
+  assert.equal(engine.listed.configOptions?.[0]?.currentValue, 'model-b', 'the last-arriving valid reply still reaches the catalog')
+})
+
+test('a late setOption reply can overwrite neither the session config nor the cleared catalog evidence (#2564)', async t => {
+  const engine = new AcpEngine('local-test', {
+    name: 'Test ACP', kind: 'acp', command: process.execPath,
+  }, { findExecutable: path => path })
+  t.after(() => engine.close())
+  const peer = { request: async () => ({}) }
+  engine.ensure = async () => peer
+  const session = engine.createSession('target')
+  session.acpSessionId = 'acp-target'
+  engine.sessions.set('target', session)
+  const modelOption = { id: 'model', category: 'model', name: 'Model', currentValue: 'fake-small', options: [{ value: 'fake-small', name: 'Fake Small' }] }
+  const modeOption = { id: 'mode', category: 'mode', name: 'Mode', currentValue: 'build', options: [{ value: 'build', name: 'build' }] }
+  const thoughtOption = { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] }
+  // The session's config and the catalog's config are separate arrays: real
+  // notice handling replaces the session array rather than mutating it.
+  session.configOptions = [modelOption, thoughtOption, modeOption]
+  engine.remember({
+    configOptions: [modelOption, thoughtOption, modeOption],
+    models: { availableModels: [{ modelId: 'fake-small', name: 'Fake Small', _meta: { reasoningEfforts: [{ id: 'low', name: 'low' }, { id: 'high', name: 'high' }], reasoningEffortsObserved: true } }] },
+  })
+
+  // The model switch goes out; while it is in flight a complete notification
+  // without thought_level arrives: the observed evidence clears, and the
+  // notification is semantically newer than the pending reply.
+  const pending = deferred()
+  peer.request = async (method) => {
+    if (method === 'session/set_config_option') return pending.promise
+    return {}
+  }
+  const switching = engine.setOption(session, 'model', 'fake-small')
+  session.configOptions = [modelOption, modeOption]
+  session.configGeneration = (session.configGeneration ?? 0) + 1
+  engine.remember({ configOptions: [modelOption, modeOption] })
+  assert.deepEqual(engine.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts, [])
+
+  // The late reply still carries the pre-notification snapshot: it must roll
+  // back neither the session's config nor the catalog's cleared evidence. Its
+  // config is its own array, distinct from the session's current one.
+  pending.resolve({ configOptions: [modelOption, thoughtOption, modeOption] })
+  await switching
+  assert.equal(configOptionsOfTest(session.configOptions, 'thought_level'), undefined, 'the session config keeps the newer notification state')
+  assert.deepEqual(engine.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts, [], 'the cleared evidence stays cleared')
+  assert.equal(configOptionsOfTest(engine.listed.configOptions, 'thought_level'), undefined, 'the catalog config keeps the newer notification state')
+})
+
+const configOptionsOfTest = (options, category) => (Array.isArray(options) ? options : []).find(option => option?.category === category)
+
 test('closing a coordinator during mode setup cannot spawn a replacement worker for model setup', async t => {
   const { engine, worker, cwd } = sharedWorker()
   t.after(() => engine.close())

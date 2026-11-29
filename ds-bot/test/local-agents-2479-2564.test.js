@@ -430,7 +430,13 @@ test('a stale session snapshot cannot resurrect a pruned synthetic base entry (#
   const staleModels = engine.listed.models
   assert.equal(staleModels.some(entry => catalogIdOf(entry) === 'claude-sonnet'), true)
 
+  // Once the variants are listed the CLI's own config no longer offers the bare
+  // base (it serves concrete variant ids now), so the synthetic entry is pruned
+  // and the fresher config carries no claude-sonnet base either.
   engine.remember({
+    configOptions: [
+      { id: 'model', category: 'model', name: 'Model', currentValue: 'claude-sonnet-low', options: [{ value: 'claude-sonnet-low', name: 'Claude Sonnet Low' }, { value: 'claude-sonnet-high', name: 'Claude Sonnet High' }] },
+    ],
     models: { availableModels: [{ modelId: 'claude-sonnet-low', name: 'Claude Sonnet Low' }, { modelId: 'claude-sonnet-high', name: 'Claude Sonnet High' }] },
   })
   assert.equal(engine.listed.models.some(entry => catalogIdOf(entry) === 'claude-sonnet'), false)
@@ -438,6 +444,96 @@ test('a stale session snapshot cannot resurrect a pruned synthetic base entry (#
   const discovered = engine.discoveredModels({ models: staleModels, configOptions: [] })
   assert.equal(discovered.some(model => model.id === 'claude-sonnet'), false, 'the pruned synthetic entry must not resurrect')
   assert.equal(discovered.some(model => model.id === 'claude-sonnet-low'), true)
+})
+
+test('a stale session config cannot resurrect the pruned synthetic base through the parse when the CLI carries no custom efforts (#2564)', () => {
+  const engine = new AcpEngine('local-resurrectcfg', { name: 'Resurrect Config Fake', kind: 'acp', command: 'x', args: [] }, { findExecutable: path => path })
+  // The stale session config still offers the bare base with thought levels.
+  const staleConfig = [
+    { id: 'model', category: 'model', name: 'Model', currentValue: 'claude-sonnet', options: [{ value: 'claude-sonnet', name: 'Claude Sonnet' }] },
+    { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] },
+  ]
+  engine.remember({ configOptions: staleConfig })
+  const staleModels = engine.listed.models
+  // The variants arrive together with the CLI's fresher config, which no longer
+  // offers the bare base. No catalog entry carries reasoningEfforts, so no
+  // custom effort evidence exists beyond the standard vocabulary.
+  engine.remember({
+    configOptions: [
+      { id: 'model', category: 'model', name: 'Model', currentValue: 'claude-sonnet-low', options: [{ value: 'claude-sonnet-low', name: 'Claude Sonnet Low' }, { value: 'claude-sonnet-high', name: 'Claude Sonnet High' }] },
+    ],
+    models: { availableModels: [{ modelId: 'claude-sonnet-low', name: 'Claude Sonnet Low' }, { modelId: 'claude-sonnet-high', name: 'Claude Sonnet High' }] },
+  })
+  assert.equal(engine.listed.models.some(entry => catalogIdOf(entry) === 'claude-sonnet'), false)
+
+  // The session still holds its pre-prune snapshot AND its stale config: neither
+  // may resurrect the base — not as a union entry and not through the parse.
+  const discovered = engine.discoveredModels({ models: staleModels, configOptions: staleConfig })
+  assert.equal(discovered.some(model => model.id === 'claude-sonnet'), false, 'the stale config must not resurrect the base through the parse')
+  assert.equal(discovered.some(model => model.id === 'claude-sonnet-low'), true)
+  assert.equal(discovered.some(model => model.id === 'claude-sonnet-high'), true)
+})
+
+test('a session-only synthetic entry the catalog never listed does not surface in discoveredModels (#2564)', () => {
+  const engine = new AcpEngine('local-neverlisted', { name: 'Never Listed Fake', kind: 'acp', command: 'x', args: [] }, { findExecutable: path => path })
+  engine.remember({
+    models: { availableModels: [{ modelId: 'claude-sonnet-low', name: 'Claude Sonnet Low' }, { modelId: 'claude-sonnet-high', name: 'Claude Sonnet High' }] },
+  })
+  // The session snapshot alone carries a synthetic base entry: the catalog never
+  // confirmed it, and the fresher catalog state must win over the stale snapshot.
+  const staleModels = [
+    { modelId: 'claude-sonnet', name: 'Claude Sonnet', _meta: { reasoningEfforts: [{ id: 'low', name: 'low' }], reasoningEffortsObserved: true, syntheticBaseEntry: true } },
+  ]
+  const discovered = engine.discoveredModels({ models: staleModels, configOptions: [] })
+  assert.equal(discovered.some(model => model.id === 'claude-sonnet'), false, 'a synthetic inference the catalog never confirmed must not surface')
+})
+
+test('a catalog entry carrying native efforts alongside its <base>-<tier> variants keeps both (#2564)', () => {
+  const entries = [
+    { modelId: 'claude-sonnet', name: 'Claude Sonnet', _meta: { reasoningEfforts: [{ id: 'xhigh', name: 'Extra high' }] } },
+    { modelId: 'claude-sonnet-low', name: 'Claude Sonnet Low' },
+    { modelId: 'claude-sonnet-high', name: 'Claude Sonnet High' },
+  ]
+  const config = [
+    { id: 'model', category: 'model', name: 'Model', currentValue: 'claude-sonnet', options: [{ value: 'claude-sonnet', name: 'Claude Sonnet' }] },
+  ]
+  const models = modelsFromProbe({ configOptions: config, models: { availableModels: entries } })
+  const base = models.find(model => model.id === 'claude-sonnet')
+  assert.deepEqual(base?.reasoning?.efforts?.map(effort => effort.id), ['low', 'high', 'xhigh'], 'variant tiers and native efforts union weak-to-strong')
+
+  // A config base whose family has no variants keeps its native efforts in
+  // variant mode too: without the fallback the mode would drop them entirely.
+  const mixed = modelsFromProbe({
+    configOptions: [
+      { id: 'model', category: 'model', name: 'Model', currentValue: 'other', options: [{ value: 'other', name: 'Other' }, { value: 'native-only', name: 'Native Only' }] },
+    ],
+    models: {
+      availableModels: [
+        { modelId: 'other-low', name: 'Other Low' },
+        { modelId: 'other-high', name: 'Other High' },
+        { modelId: 'native-only', name: 'Native Only', _meta: { reasoningEfforts: [{ id: 'high', name: 'High' }] } },
+      ],
+    },
+  })
+  assert.deepEqual(mixed.find(model => model.id === 'other')?.reasoning?.efforts?.map(effort => effort.id), ['low', 'high'])
+  assert.deepEqual(mixed.find(model => model.id === 'native-only')?.reasoning?.efforts?.map(effort => effort.id), ['high'], 'native efforts survive variant mode on a variantless base')
+
+  // A variant family the config does not list collapses to its base and keeps
+  // the entry's native efforts as well.
+  const family = modelsFromProbe({
+    configOptions: [
+      { id: 'model', category: 'model', name: 'Model', currentValue: 'other', options: [{ value: 'other', name: 'Other' }] },
+    ],
+    models: {
+      availableModels: [
+        { modelId: 'other-low', name: 'Other Low' },
+        { modelId: 'other-high', name: 'Other High' },
+        ...entries,
+      ],
+    },
+  })
+  const collapsed = family.find(model => model.id === 'claude-sonnet')
+  assert.deepEqual(collapsed?.reasoning?.efforts?.map(effort => effort.id), ['low', 'high', 'xhigh'], 'a collapsed family keeps native efforts beside its variant tiers')
 })
 
 test('a config reply whose request predates a newer complete notification cannot restore cleared observed efforts (#2564)', () => {

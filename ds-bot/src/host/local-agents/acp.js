@@ -37,6 +37,11 @@ export function stdioBridgePath(source = BUNDLED_MCP_STDIO) {
 }
 
 const EFFORT_NAMES = { off: 'Off', none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' }
+// Config arrays a session or the catalog applied, stamped with the shared
+// catalog generation at the time they were applied. discoveredModels() compares
+// the stamps to parse against the fresher config rather than a stale session
+// snapshot, while unstamped ad-hoc arrays keep the session-first fallback.
+const configStamps = new WeakMap()
 const TOOL_CALL_CACHE_MAX = 100
 const REPORTED_TOOL_CALLS_MAX = 1_000
 
@@ -247,6 +252,11 @@ export class AcpEngine {
       acpSessionId: undefined,
       dead: false,
       modes: [],
+      // Per-session ordering of config snapshots: only a notification for THIS
+      // session can make an in-flight RPC reply semantically older. One shared
+      // counter across parallel opens would let two sessions steal each other's
+      // config and discard each other's perfectly valid replies.
+      configGeneration: 0,
       toolCalls: new Map(),
       reportedToolCalls: new Set(),
       failedToolCalls: new Set(),
@@ -392,6 +402,10 @@ export class AcpEngine {
           session.configOptions = update.configOptions
           session.modes = update.modes?.availableModes ?? configOptionsOf(update.configOptions, 'mode')?.options ?? session.modes
           if (update.configOptions.length > 0) {
+            // A notification carries the CLI's state as of now: every config
+            // reply for this session whose request predates it is semantically
+            // older and must never roll the session or the catalog back.
+            session.configGeneration = (session.configGeneration ?? 0) + 1
             this.remember(update)
             this.onListedUpdate?.(update)
             // Notices carry the config but no model variants, so the catalog is
@@ -567,7 +581,7 @@ export class AcpEngine {
     const peer = await this.ensure()
     const session = this.sessionFor(dshSessionId)
     try {
-      const configGen = this.catalog.configGeneration
+      const configGen = session.configGeneration ?? 0
       const { reply, loaded } = resumeId !== undefined
         ? await this.loadSession(peer, { cwd, mcp, resumeId, resumeOnly })
         : { reply: await this.newSession(peer, { cwd, mcp }), loaded: false }
@@ -575,10 +589,19 @@ export class AcpEngine {
       session.cwd = cwd
       session.resumed = loaded
       const loadedEffort = configOptionsOf(reply?.configOptions ?? [], 'thought_level')?.currentValue
+      // The reply is semantically older than any config notification processed
+      // for this session since the request went out: it must not roll the
+      // session config back nor restore evidence the notification cleared.
+      const configStale = Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 && (session.configGeneration ?? 0) > configGen
       // Some agents list nothing on session/load: the session reads what this CLI
-      // listed before rather than guessing a mode or model list.
-      const listed = this.remember(reply, { configGen })
-      session.configOptions = listed.configOptions
+      // listed before rather than guessing a mode or model list. The config is
+      // per-session state: a fresh reply's own config wins, the notice's newer
+      // config stands over a stale reply, and only a reply without config falls
+      // back to what the catalog holds.
+      const listed = this.remember(reply, { configStale })
+      session.configOptions = (Array.isArray(reply?.configOptions) && reply.configOptions.length > 0)
+        ? (configStale ? session.configOptions : reply.configOptions)
+        : (session.configOptions ?? listed.configOptions)
       session.modes = listed.modes
       session.models = listed.models
       // The preset maps to a mode only once the agent has listed its own.
@@ -625,6 +648,10 @@ export class AcpEngine {
   }
 
   async setOption(session, category, value, { strict = false } = {}) {
+    // The generation is captured synchronously, before the first yield point:
+    // even a notification processed while this call was still awaiting its peer
+    // is semantically newer than the reply this request will bring back.
+    const configGen = session.configGeneration ?? 0
     const worker = this.workerOf(session)
     if (worker !== undefined && worker !== this) return worker.setOption(session, category, value, { strict })
     const peer = await this.ensure()
@@ -640,11 +667,14 @@ export class AcpEngine {
     }
     try {
       const configId = option?.id ?? category
-      const configGen = this.catalog.configGeneration
       const reply = await peer.request('session/set_config_option', { sessionId: session.acpSessionId, configId, value }, { timeout: 15_000, onReply })
       if (Array.isArray(reply?.configOptions)) {
-        session.configOptions = reply.configOptions
-        this.remember(reply, { configGen })
+        // A late reply whose request predates a newer config notification for
+        // this same session must overwrite neither the session's own config nor
+        // the shared catalog's upsert/prune/clear state (#2564).
+        const configStale = (session.configGeneration ?? 0) > configGen
+        if (!configStale) session.configOptions = reply.configOptions
+        this.remember(reply, { configStale })
         // remember() can rebuild listed.models with fresh evidence; the session's
         // snapshot must not keep pointing at the pre-merge list.
         session.models = this.listed.models
@@ -909,7 +939,7 @@ export class AcpEngine {
     }
   }
 
-  remember(reply, { epoch, configGen } = {}) {
+  remember(reply, { epoch, configGen, configStale = false } = {}) {
     // A probe passes the generation it started in. After an invalidation its
     // evidence is from before the refresh and drops entirely; after ordinary
     // concurrent writes only its replacing slots (config, modes) drop, while
@@ -918,12 +948,13 @@ export class AcpEngine {
     const preRefresh = epoch !== undefined && epoch.invalidate !== this.catalog.invalidateEpoch
     if (preRefresh) return this.listed
     const stale = epoch !== undefined && epoch.write !== this.catalog.writeEpoch
-    // configGen orders config snapshots by when their request went out, not by
-    // when their reply finished awaiting: a notification processed while an
-    // RPC reply was still in flight is newer than that reply, so the late
-    // reply must not roll the config — or the observed-effort evidence a
-    // newer complete snapshot already cleared — back to its older state.
-    const configOutdated = configGen !== undefined && configGen < this.catalog.configGeneration
+    // configGen orders probe config snapshots by when their request went out,
+    // not by when their reply finished awaiting; configStale marks a session
+    // reply whose request predates a newer notification for that same session.
+    // Either way the late reply must not roll the config — or the
+    // observed-effort evidence a newer complete snapshot already cleared —
+    // back to its older state.
+    const configOutdated = configStale || (configGen !== undefined && configGen < this.catalog.configGeneration)
     const configOptions = !stale && !configOutdated && Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 ? reply.configOptions : undefined
     if (configOptionsOf(configOptions ?? [], 'model') !== undefined) this.hasModelConfig = true
     const rawModes = !stale ? reply?.modes?.availableModes ?? configOptionsOf(configOptions ?? [], 'mode')?.options : undefined
@@ -941,6 +972,7 @@ export class AcpEngine {
       if (configOptions !== undefined) {
         this.listed.configOptions = configOptions
         this.catalog.configGeneration += 1
+        configStamps.set(configOptions, this.catalog.configGeneration)
       }
       if (modes !== undefined) this.listed.modes = modes
       if (models !== undefined) this.listed.models = unionById(this.listed.models, models, { stale })
@@ -964,17 +996,38 @@ export class AcpEngine {
     const availableModels = []
     // The session's snapshot can go stale behind the catalog's enriched entries;
     // the union keeps extra ids the session alone knows while fresher _meta
-    // evidence in the catalog wins per entry (#2564). It can also be the exact
-    // pre-prune array: pruning runs on the union too, or a synthetic base entry
-    // the catalog already dropped would resurrect through the stale snapshot.
-    const union = pruneSyntheticBaseEntries(unionById(session?.models, this.listed.models), session?.configOptions ?? this.listed.configOptions)
+    // evidence in the catalog wins per entry (#2564). A synthetic inference the
+    // current catalog no longer carries is dropped before the union at all:
+    // whether it was pruned when the CLI's <base>-<tier> variants arrived or
+    // never had evidence, the stale snapshot must not resurrect it — even when
+    // the CLI's entries carry no efforts of their own and the tier vocabulary
+    // the prune relies on cannot come from them (#2564). An empty catalog (post-
+    // invalidation) proves nothing, so it keeps the union as it is.
+    const catalogModels = Array.isArray(this.listed.models) ? this.listed.models : []
+    const sessionModels = Array.isArray(session?.models) && catalogModels.length > 0
+      ? session.models.filter((entry) => {
+          if (entry?._meta?.[SYNTHETIC_BASE_ENTRY] !== true) return true
+          return catalogModels.some(listed => catalogEntryId(listed) === catalogEntryId(entry))
+        })
+      : session?.models
+    const sessionConfig = session?.configOptions
+    const catalogConfig = this.listed.configOptions
+    // Config snapshots are stamped when the catalog applies them: the parse
+    // uses the fresher of the session's and the catalog's config, so a stale
+    // session config cannot revive what a newer complete CLI config no longer
+    // offers. Unstamped (ad-hoc) arrays keep the session-first fallback.
+    const config = sessionConfig !== undefined && catalogConfig !== undefined
+      && (configStamps.get(catalogConfig) ?? 0) > (configStamps.get(sessionConfig) ?? 0)
+      ? catalogConfig
+      : (sessionConfig ?? catalogConfig)
+    const union = pruneSyntheticBaseEntries(unionById(sessionModels, this.listed.models), config)
     for (const entry of union) {
       if (seen.has(catalogEntryId(entry))) continue
       seen.add(catalogEntryId(entry))
       availableModels.push(entry)
     }
     return modelsFromProbe({
-      configOptions: session?.configOptions ?? this.listed.configOptions,
+      configOptions: config,
       models: availableModels.length > 0 ? { availableModels } : undefined,
     })
   }
@@ -1492,6 +1545,37 @@ export function modelsFromProbe(probe) {
     return { entry, id, tier, baseId: tier === undefined ? undefined : id.slice(0, -(tier.length + 1)) }
   })
 
+  // A catalog entry's own level list (the CLI's native per-model
+  // `_meta.reasoningEfforts`, or evidence DS Bot observed), normalized
+  // weak-to-strong: the CLI's own order is never trusted. An explicit empty
+  // list is evidence the model has no levels and comes back as null; a missing
+  // list is no evidence at all and comes back undefined.
+  const nativeLevelsOf = (id) => {
+    const own = entries.find(item => item.id === id)?.entry?._meta?.reasoningEfforts
+    if (!Array.isArray(own)) return undefined
+    const efforts = sortEfforts(own.map((entry) => {
+      const raw = typeof entry === 'string' ? entry : (entry?.id ?? entry?.value ?? entry?.name)
+      const effortId = String(raw ?? '').trim()
+      const label = typeof entry === 'string' ? effortId : String(entry?.name ?? entry?.label ?? raw ?? '').trim()
+      return {
+        id: effortId,
+        name: label || effortId,
+        ...(typeof entry === 'object' && entry?.description ? { description: String(entry.description) } : {}),
+      }
+    }).filter(entry => entry.id !== ''))
+    return efforts.length > 0 ? efforts : null
+  }
+  // Variant tiers and the entry's own list both count as evidence: a catalog
+  // entry that carries native efforts alongside its <base>-<tier> variants must
+  // not lose either side. The union is weak-to-strong by effort id, each id once.
+  const unionEfforts = (variantTiers, own) => {
+    if (own === undefined || own === null) return variantTiers
+    const merged = [...variantTiers]
+    const known = new Set(merged.map(effort => effort.id))
+    for (const effort of own) if (!known.has(effort.id)) merged.push(effort)
+    return sortEfforts(merged)
+  }
+
   const configIds = new Set(configBases.map(base => base.id))
   const variantMode = configBases.some(base => groups.has(base.id))
   if (!variantMode) {
@@ -1499,24 +1583,8 @@ export function modelsFromProbe(probe) {
     // wins over the session-wide one — Grok's availableModels carry
     // `_meta.reasoningEfforts` (descending, and per model: grok-4.5 has no xhigh),
     // which the shared option cannot say. An explicit empty list is evidence the
-    // model has no levels; only a missing list may use the shared option. Whatever
-    // the source, the list is normalized weak-to-strong: the CLI's own order is
-    // never trusted.
-    const ownLevelsOf = (model) => {
-      const own = entries.find(entry => entry.id === model.id)?.entry?._meta?.reasoningEfforts
-      if (!Array.isArray(own)) return undefined
-      const efforts = sortEfforts(own.map((entry) => {
-        const raw = typeof entry === 'string' ? entry : (entry?.id ?? entry?.value ?? entry?.name)
-        const id = String(raw ?? '').trim()
-        const label = typeof entry === 'string' ? id : String(entry?.name ?? entry?.label ?? raw ?? '').trim()
-        return {
-          id,
-          name: label || id,
-          ...(typeof entry === 'object' && entry?.description ? { description: String(entry.description) } : {}),
-        }
-      }).filter(entry => entry.id !== ''))
-      return efforts.length > 0 ? efforts : null
-    }
+    // model has no levels; only a missing list may use the shared option.
+    const ownLevelsOf = model => nativeLevelsOf(model.id)
     const shared = sortEfforts(thoughtOptions)
     const baseModels = configBases.length > 0
       ? configBases
@@ -1537,7 +1605,7 @@ export function modelsFromProbe(probe) {
   }
   const out = configBases.map((model) => {
     // Leave defaultEffort unset so a Bot without a chosen level keeps the CLI's default.
-    const efforts = tiersOf(model.id)
+    const efforts = unionEfforts(tiersOf(model.id), nativeLevelsOf(model.id))
     return efforts.length > 0 ? { ...model, reasoning: { efforts } } : model
   })
 
@@ -1551,16 +1619,18 @@ export function modelsFromProbe(probe) {
     out.push({
       id: baseId,
       name: stripped !== '' ? stripped : baseId,
-      reasoning: { efforts: vocabulary.filter(tier => group.has(tier)).map(effortOf) },
+      reasoning: { efforts: unionEfforts(vocabulary.filter(tier => group.has(tier)).map(effortOf), nativeLevelsOf(baseId)) },
     })
   }
 
   // Whatever is left over is a concrete model of its own (a single-level model
   // whose id happens to end in a level word, or a variant of a family too thin
-  // to read). It is listed as itself, untiered, rather than dropped.
+  // to read). It is listed as itself, with its own native levels when it carries
+  // them, rather than dropped.
   for (const { entry, id } of entries) {
     if (consumed.has(id) || configIds.has(id)) continue
-    out.push({ id, name: String(entry.name ?? id) })
+    const own = nativeLevelsOf(id)
+    out.push(own !== undefined && own !== null ? { id, name: String(entry.name ?? id), reasoning: { efforts: own } } : { id, name: String(entry.name ?? id) })
   }
 
   const seen = new Set()
