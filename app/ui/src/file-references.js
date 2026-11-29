@@ -335,10 +335,34 @@ function isExplicitPathCandidate(raw, { allowAt = false } = {}) {
   return null
 }
 
-// Full-width CJK punctuation ends an unquoted path when what precedes it is a path: Chinese prose puts
-// no space around it. A token whose prefix is not a path (a URL) stays one token, as before.
+// Full-width CJK punctuation ends an unquoted path: Chinese prose puts no space around it.
+// Inside a URL it does not: there the scan keeps its old token boundaries, so no new chip starts mid-URL.
 // A filename containing the punctuation can still be referenced as `@"quoted"` or inline code.
 const CJK_PUNCT_RE = /[，。、；：！？（）【】《》〈〉「」『』]/
+// Longer tokens keep the old boundaries: rescanning after each cut would be quadratic.
+const MAX_CUT_TOKEN = 1024
+const URL_SCHEME_CHAR_RE = /[A-Za-z0-9+.-]/
+const URL_END_RE = /[\s"`<>]/
+const URL_CLOSERS = { "'": "'", '(': ')', '（': '）', '「': '」', '『': '』', '【': '】', '《': '》', '〈': '〉' }
+
+// Spans of `scheme://…` up to whitespace, `"`, a backtick, `<`/`>`, or the closer of a bracket or quote
+// that opened the URL. Linear: every character is walked at most twice.
+function urlSpans(text) {
+  const spans = []
+  let floor = 0
+  for (let i = text.indexOf('://'); i !== -1; i = text.indexOf('://', Math.max(i + 3, floor))) {
+    let start = i
+    while (start > floor && URL_SCHEME_CHAR_RE.test(text[start - 1])) start--
+    while (start < i && !/[A-Za-z]/.test(text[start])) start++
+    if (start === i) continue
+    const closer = URL_CLOSERS[text[start - 1]]
+    let end = i + 3
+    while (end < text.length && !URL_END_RE.test(text[end]) && text[end] !== closer) end++
+    spans.push([start, end])
+    floor = end
+  }
+  return spans
+}
 
 // Scanner matching `@"quoted"`, `@path`, Windows paths, `./`/`../` paths, `/abs/paths`, and `dir/file.ext`.
 const USER_PATH_SCAN_RE = /@"([^"\r\n]+)"|@([^\s"'`<>]+)|([A-Za-z]:[\\/][^\s"'`<>]+)|(\.\.?\/[^\s"'`<>]+)|(\/[^\s"'`<>]+)|([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+\/?(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:-L?\d+)?)?)/g
@@ -346,6 +370,8 @@ const USER_PATH_SCAN_RE = /@"([^"\r\n]+)"|@([^\s"'`<>]+)|([A-Za-z]:[\\/][^\s"'`<
 function scanFileRefs(text, { allowAt = false } = {}) {
   if (typeof text !== 'string' || text === '') return []
   const matches = []
+  let spans = null
+  const insideUrl = index => (spans ??= urlSpans(text)).some(([from, to]) => index >= from && index < to)
   USER_PATH_SCAN_RE.lastIndex = 0
   let m
   while ((m = USER_PATH_SCAN_RE.exec(text)) !== null) {
@@ -361,11 +387,14 @@ function scanFileRefs(text, { allowAt = false } = {}) {
     }
     if (raw.startsWith('@') && !allowAt) continue
     const cut = raw.search(CJK_PUNCT_RE)
-    const trimmed = trimTrailing(cut > 0 ? raw.slice(0, cut) : raw)
+    if (cut > 0 && raw.length <= MAX_CUT_TOKEN && !insideUrl(start) && !insideUrl(start + cut)) {
+      raw = raw.slice(0, cut)
+      USER_PATH_SCAN_RE.lastIndex = start + cut
+    }
+    const trimmed = trimTrailing(raw)
     if (trimmed === '') continue
     const target = isExplicitPathCandidate(trimmed, { allowAt })
     if (!target) continue
-    if (cut > 0) USER_PATH_SCAN_RE.lastIndex = start + cut
     matches.push({
       start,
       end: start + trimmed.length,

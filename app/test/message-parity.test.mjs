@@ -479,11 +479,17 @@ test('file and folder references parse cleanly with no false positives and open 
     ['见 `https://example.com/a`，/tmp/a.md', ['/tmp/a.md'], ['/tmp/a.md']],
     ['看（https://example.com/a）。', [], []],
     ['看 https://example.com/a docs/usage.md', ['docs/usage.md'], ['docs/usage.md']],
+    ["看 https://example.com/team'@file.md，notes", [], []],
+    ['看 （https://example.com/a），/tmp/a/b.md', [], []],
+    ['/tmp/a.md，https://example.com/a，docs/usage.md', ['/tmp/a.md'], ['/tmp/a.md']],
   ]) {
     assert.deepEqual(plain(extractUserFileRefs(text).map(r => r.target.path)), userPaths, text)
     assert.deepEqual(plain(extractProseFileRefs(text).map(r => r.target.path)), prosePaths, text)
   }
   assert.deepEqual(plain(extractUserFileRefs('看 /tmp/a.md，./b.md').map(r => r.target.path)), ['/tmp/a.md', './b.md'])
+  assert.deepEqual(plain(extractUserFileRefs('调用 /health，/tmp/a/b.md').map(r => r.target.path)), ['/tmp/a/b.md'])
+  assert.deepEqual(plain(extractProseFileRefs('调用 /health，./b.md').map(r => r.target.path)), ['./b.md'])
+  assert.deepEqual(plain(extractUserFileRefs('调用 /health，@"/tmp/my dir/a.md"').map(r => r.target.path)), ['/tmp/my dir/a.md'])
 
   const openedFiles = []
   const revealedFolders = []
