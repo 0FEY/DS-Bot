@@ -702,6 +702,92 @@ test('a stale in-flight opt-in cannot overwrite a newer confirmed opt-out', asyn
   }
 })
 
+test('a privacy-notice-only ack does not cancel an in-flight error opt-out awaiting DSH settings', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-notice-race-'))
+  let releaseMutate
+  let mutateStarted
+  const started = new Promise(resolve => { mutateStarted = resolve })
+  const gate = new Promise(resolve => { releaseMutate = resolve })
+  const env = makeRt(home, {
+    settings: {
+      writable: true,
+      describe: () => [],
+      mutate: async () => {
+        mutateStarted()
+        await gate
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: true })
+    // The opt-out is stuck on the DSH session-log write...
+    const optingOut = env.rt.telemetry.update({ errors: false, dshSessionLog: false })
+    await started
+    // ...while the user re-acknowledges only the privacy notice. A notice ack must
+    // never invalidate the in-flight usage/error intent of the older update.
+    await env.rt.telemetry.update({ noticeAccepted: true })
+    releaseMutate()
+    await optingOut
+
+    assert.equal(env.rt.telemetry.status().errors, false, 'the confirmed opt-out must commit despite the racing notice ack')
+    const onDisk = JSON.parse(readFileSync(join(home, 'telemetry.json'), 'utf8'))
+    assert.equal(onDisk.errors, false)
+    assert.equal(await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns' }), false)
+    assert.equal(env.sent.filter(payload => payload.type === 'error').length, 0)
+  } finally {
+    releaseMutate()
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('an error confirmed across UTC midnight claims its emission day, not the next day', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-midnight-'))
+  let clock = Date.parse('2026-11-25T23:59:59Z')
+  let finish
+  let startedOnce
+  let calls = 0
+  const fetching = new Promise(resolve => { startedOnce = resolve })
+  const response = new Promise(resolve => { finish = resolve })
+  const env = makeRt(home, {
+    now: () => clock,
+    config: {
+      telemetryFetch: () => {
+        calls += 1
+        startedOnce()
+        return response
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: true })
+    const args = { source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns', stack: 'at f (/x/ds-bot/src/host/turns.js:10:2)' }
+    // Emitted at 23:59:59Z on the 25th...
+    const sending = env.rt.telemetry.noteError(args)
+    await fetching
+    // ...but confirmed at 00:00:01Z on the 26th.
+    clock = Date.parse('2026-11-26T00:00:01Z')
+    finish({ ok: true, status: 204 })
+    assert.equal(await sending, true)
+
+    const onDisk = JSON.parse(readFileSync(join(home, 'telemetry.json'), 'utf8'))
+    assert.equal(onDisk.sentErrors.countsByDay['2026-11-25'] !== undefined, true, 'the fingerprint is committed under the emission day')
+    const emissionDay = Object.keys(onDisk.sentErrors.countsByDay['2026-11-25'])
+    assert.equal(emissionDay.length, 1)
+
+    // The exact same error again on the 26th is the first report of that new day
+    // and must not be suppressed by the cross-midnight confirmation.
+    assert.equal(await env.rt.telemetry.noteError(args), true)
+    assert.equal(calls, 2)
+    // A third occurrence on the same day is deduplicated as usual.
+    assert.equal(await env.rt.telemetry.noteError(args), false)
+  } finally {
+    finish({ ok: false, status: 500 })
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('real createRuntime wires every host view into a schema-valid daily payload and enforces noticeVersion', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'dsb-tel-real-'))
   const dsh = join(root, 'dsh')

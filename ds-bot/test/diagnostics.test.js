@@ -256,11 +256,42 @@ test('cleanText handles file URIs, quoted paths, encoded query keys, atomic rout
     home: '',
     replacements: [['GET', '[private Bot]'], ['secret', '[private Bot]'], ['data', '[private Bot]'], ['api', '[private Bot]'], ['TOKEN', '[private Bot]']],
   })
-  assert.match(atomic, /POST \/data\/export/)
+  // A private identifier inside a route segment must still be scrubbed, while the
+  // structural tokens GET and api of the route itself stay readable.
+  assert.match(atomic, /POST \/\[private Bot\]\/export/)
+  assert.equal(atomic.includes('POST /data/export'), false)
   assert.match(atomic, /GET \/api\/health/)
   assert.match(atomic, /\[secret:TOKEN\]/)
   assert.match(atomic, /\[redacted:x\]/)
   assert.equal(atomic.includes('/opt/private'), false)
+
+  // A question mark inside a query parameter value does not end the value
+  // (RFC 3986), so the whole credential up to the next delimiter is redacted.
+  const ambiguous = cleanText('https://x/?token=abc?secret123&next=ok', { home: '' })
+  assert.equal(ambiguous, 'https://x/?token=[hidden]&next=ok')
+  assert.equal(ambiguous.includes('secret123'), false)
+
+  // Redaction passes compose: a sensitive query parameter on a file URI or a local
+  // path must not exempt the path itself, and the path must not swallow the
+  // redacted parameter.
+  const fileQuery = cleanText('open file:///Users/Shared/project/doc.md?token=secret done', { home: '' })
+  assert.equal(fileQuery, 'open file://[path]?token=[hidden] done')
+  assert.equal(fileQuery.includes('Shared/project'), false)
+  assert.equal(fileQuery.includes('secret'), false)
+  const pathQuery = cleanText('path /Users/Shared/project/doc.md?token=secret end', { home: '' })
+  assert.equal(pathQuery, 'path [path]?token=[hidden] end')
+  assert.equal(pathQuery.includes('Shared/project'), false)
+
+  // A private Bot id or short name inside an HTTP route is scrubbed without
+  // destroying the surrounding route structure.
+  const route = cleanText('GET /api/bots/abc123/messages and abc123 POST /u/ab/keys', {
+    home: '',
+    replacements: [['abc123', '[private Bot]', 'id'], ['ab', '[private Bot]', 'id'], ['u', '[private Bot]', 'id']],
+  })
+  assert.equal(route.includes('abc123'), false)
+  assert.equal(route.includes('/u/ab/keys'), false)
+  assert.match(route, /GET \/api\/bots\/\[private Bot\]\/messages/)
+  assert.match(route, /POST \/\[private Bot\]\/\[private Bot\]\/keys/)
 
   const repeated = 'POST /data/export and /opt/private/x; '.repeat(5000)
   assert.ok(repeated.length >= 150_000)
@@ -343,6 +374,31 @@ test('custom provider and model identifiers are scrubbed inside structured log e
   assert.equal(entry.model, 'custom/[hidden]')
   assert.equal(entry.text.includes('corp-gateway'), false)
   assert.equal(entry.text.includes('internal-model'), false)
+  await rt.stop()
+})
+
+test('an entry from a custom provider hides a bare model name that is not in bot state', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-custom-bare-model-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  t.mock.method(console, 'error', () => {})
+  const rt = host(home, {
+    state: {
+      bots: { pub: { id: 'pub', name: 'Chief', model: 'deepseek-official/deepseek-chat' } },
+      mainBotIds: ['pub'],
+      rooms: {},
+    },
+  })
+  rt.noteFailure({
+    source: 'turn',
+    text: 'call failed',
+    bot: 'Chief',
+    provider: 'corp-gateway',
+    model: 'unregistered-internal-model',
+  })
+  const [entry] = await rt.diagnostics.entries()
+  assert.equal(entry.provider, 'custom/[hidden]')
+  assert.equal(entry.model, 'custom/[hidden]')
+  assert.equal(entry.model.includes('unregistered'), false)
   await rt.stop()
 })
 

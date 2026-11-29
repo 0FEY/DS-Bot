@@ -43,7 +43,7 @@ const QUERY_CREDENTIAL_KEYS = new Set([
   'x-amz-security-token', 'x-amz-credential', 'jwt',
 ])
 const QUERY_KEY_BREAK = /[\s=&?#"'`()<>\]{}[]/
-const QUERY_VALUE_BREAK = /[\s&#?"'`()<>\]{}[]/
+const QUERY_VALUE_BREAK = /[\s&#"'`()<>\]{}[]/
 const redactQueryCredentials = (text) => {
   let out = ''
   let copied = 0
@@ -100,10 +100,9 @@ const mergeSpans = (spans) => {
   return merged
 }
 
-// Routes and labels already produced by this scrubber are atomic tokens: a private
-// name such as GET or api must not rewrite a route, and a later path pass must not
-// eat a placeholder such as [secret:NAME] or [path].
-const atomicSpans = (text, { routes = true } = {}) => {
+// Labels produced by this scrubber are atomic tokens. Routes are protected only
+// from the path pass: a private identifier inside a route still has to be scrubbed.
+const placeholderSpans = (text) => {
   const spans = []
   for (const match of text.matchAll(PLACEHOLDER_RE)) {
     let start = match.index
@@ -114,6 +113,10 @@ const atomicSpans = (text, { routes = true } = {}) => {
     }
     spans.push([start, end])
   }
+  return mergeSpans(spans)
+}
+const atomicSpans = (text, { routes = true } = {}) => {
+  const spans = placeholderSpans(text)
   if (routes) {
     for (const match of text.matchAll(HTTP_ROUTE_RE)) spans.push([match.index, match.index + match[0].length])
     for (const match of text.matchAll(API_ROUTE_SPAN_RE)) spans.push([match.index, match.index + match[0].length])
@@ -142,6 +145,31 @@ const containingSpan = (spans, index) => {
   return span !== undefined && span[0] <= index && index < span[1] ? span : undefined
 }
 
+// A redacted query parameter stays atomic for the name pass: a private name such as
+// `api` must not rewrite the fixed credential key x-api-key around the placeholder.
+// Routes are intentionally NOT atomic here, because a private identifier inside a
+// route segment still has to be scrubbed.
+const nameProtectedSpans = (text) => {
+  const spans = placeholderSpans(text)
+  for (const match of text.matchAll(REDACTED_QUERY_RE)) spans.push([match.index, match.index + match[0].length])
+  return mergeSpans(spans)
+}
+
+const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'])
+const structuralRouteToken = (text, start, end) => {
+  const word = text.slice(start, end)
+  if (HTTP_METHODS.has(word)) {
+    let next = end
+    while (text[next] === ' ' || text[next] === '\t') next += 1
+    if (text[next] === '/') return true
+  }
+  if ((word === 'api' || /^v\d+$/.test(word)) && text[start - 1] === '/') {
+    const beforeSlash = text[start - 2]
+    if (beforeSlash === undefined || /[\s"'`()<>\]{}[]/.test(beforeSlash)) return true
+  }
+  return false
+}
+
 const replaceNamed = (text, named, { strictNames = false } = {}) => {
   if (named.length === 0) return text
   const labels = new Map()
@@ -160,14 +188,14 @@ const replaceNamed = (text, named, { strictNames = false } = {}) => {
   }
   if (alternatives.length === 0) return text
   const pattern = new RegExp(alternatives.join('|'), 'g')
-  const spans = atomicSpans(text)
+  const spans = nameProtectedSpans(text)
   let out = ''
   let copied = 0
   let changed = false
   for (const match of text.matchAll(pattern)) {
     const start = match.index
     const end = start + match[0].length
-    if (overlapsSpan(spans, start, end)) continue
+    if (overlapsSpan(spans, start, end) || structuralRouteToken(text, start, end)) continue
     out += text.slice(copied, start) + (labels.get(match[0]) ?? match[0])
     copied = end
     changed = true
@@ -213,8 +241,18 @@ const scanPathToken = (text, start) => {
   return { raw, trailing, end }
 }
 
+const splitPathSuffix = (raw) => {
+  let cut = raw.length
+  for (const mark of ['?', '#']) {
+    const index = raw.indexOf(mark)
+    if (index !== -1 && index < cut) cut = index
+  }
+  return [raw.slice(0, cut), raw.slice(cut)]
+}
+
 // File URIs are neither POSIX routes nor HTTP routes. Redact their authority and path
-// in one dedicated pass, including file://host/path and file:///api/... forms.
+// in one dedicated pass, including file://host/path and file:///api/... forms. A query
+// or fragment suffix is already credential-scrubbed and stays attached to the redacted URI.
 const redactFileUris = (text) => {
   const spans = atomicSpans(text, { routes: false })
   let out = ''
@@ -229,12 +267,13 @@ const redactFileUris = (text) => {
     if (candidateBoundary(text, i) && text.slice(i, i + 7).toLowerCase() === 'file://') {
       const token = scanPathToken(text, i)
       const { raw, trailing, end } = token
-      const rest = raw.slice(7)
+      const [pathRaw, uriSuffix] = splitPathSuffix(raw)
+      const rest = pathRaw.slice(7)
       const hostSlash = rest.indexOf('/')
       const hasPath = rest.startsWith('/') ? rest.length > 1 : hostSlash > 0 && hostSlash < rest.length - 1
-      if (hasPath && !overlapsSpan(spans, i, end)) {
-        const suffix = nodeModulesSuffix(raw)
-        out += text.slice(copied, i) + 'file://[path]' + suffix + trailing
+      if (hasPath && !overlapsSpan(spans, i, i + pathRaw.length)) {
+        const suffix = nodeModulesSuffix(pathRaw)
+        out += text.slice(copied, i) + 'file://[path]' + suffix + uriSuffix + trailing
         copied = end
         i = end
         continue
@@ -267,15 +306,19 @@ const redactAbsolutePaths = (text) => {
     else if (bounded && /[A-Za-z]/.test(text[i]) && text[i + 1] === ':' && (text[i + 2] === '/' || text[i + 2] === '\\')) kind = 'windows'
     if (kind !== undefined) {
       const { raw, trailing, end } = scanPathToken(text, i)
-      if (raw.length > 1 && !overlapsSpan(spans, i, end)) {
+      // A query or fragment suffix is already credential-scrubbed upstream. Split it
+      // off so the redacted `[hidden]` span cannot exempt the path itself from
+      // redaction, then reattach it to the placeholder.
+      const [pathRaw, uriSuffix] = splitPathSuffix(raw)
+      if (pathRaw.length > 1 && !overlapsSpan(spans, i, i + pathRaw.length)) {
         const redact = kind === 'windows'
-          || (kind === 'unc' && /^\\\\[^\\/\s]+\\[^\\/\s]+/.test(raw))
-          || (kind === 'posix' && redactablePosix(raw))
+          || (kind === 'unc' && /^\\\\[^\\/\s]+\\[^\\/\s]+/.test(pathRaw))
+          || (kind === 'posix' && redactablePosix(pathRaw))
         if (redact) {
-          const suffix = nodeModulesSuffix(raw)
-          const scrubbedLength = raw.length - suffix.length
+          const suffix = nodeModulesSuffix(pathRaw)
+          const scrubbedLength = pathRaw.length - suffix.length
           if (scrubbedLength > 1) {
-            out += text.slice(copied, i) + '[path]' + suffix + trailing
+            out += text.slice(copied, i) + '[path]' + suffix + uriSuffix + trailing
             copied = end
             i = end
             continue
@@ -698,14 +741,16 @@ export function install(rt) {
       if (typeof out[key] === 'string') out[key] = cleanTechnical(out[key])
     }
     const modelFacts = customModelFacts()
+    let providerIsCustom = false
     if (typeof out.provider === 'string') {
       const provider = cleanTechnical(out.provider)
       out.provider = KNOWN_MODEL_PROVIDERS.has(provider.trim().toLowerCase()) ? provider : 'custom/[hidden]'
+      providerIsCustom = out.provider === 'custom/[hidden]'
     }
     for (const key of ['model', 'appliedModel', 'modelRef']) {
       if (typeof out[key] !== 'string') continue
       const model = cleanTechnical(out[key])
-      out[key] = model.includes('/') ? diagnosticModel(model) : (modelFacts.models.has(model) ? 'custom/[hidden]' : model)
+      out[key] = model.includes('/') ? diagnosticModel(model) : (modelFacts.models.has(model) || providerIsCustom ? 'custom/[hidden]' : model)
     }
     if (typeof out.bot === 'string') out.bot = botIsPrivate ? '[private Bot]' : cleanBody(out.bot)
     if (typeof out.where === 'string') out.where = cleanWhere(out.where, info, privateSource)

@@ -239,7 +239,7 @@ function defaultState(now = Date.now()) {
     firstSeenDay: day,
     lastPingDay: null,
     daily: { day, turns: 0, features: [] },
-    sentErrors: { day, counts: {} },
+    sentErrors: { day, countsByDay: { [day]: {} } },
     recentSent: [],
   }
 }
@@ -259,9 +259,19 @@ function readInitialState(filePath, now) {
           features: Array.isArray(parsed.daily.features) ? parsed.daily.features.filter(f => KNOWN_FEATURES.has(f)) : [],
         }
       : { day, turns: 0, features: [] }
-    const sentErrors = parsed.sentErrors && parsed.sentErrors.day === day && parsed.sentErrors.counts && typeof parsed.sentErrors.counts === 'object'
-      ? { day, counts: { ...parsed.sentErrors.counts } }
-      : { day, counts: {} }
+    const countsByDay = {}
+    if (parsed.sentErrors && typeof parsed.sentErrors === 'object') {
+      if (parsed.sentErrors.countsByDay && typeof parsed.sentErrors.countsByDay === 'object') {
+        for (const [countDay, counts] of Object.entries(parsed.sentErrors.countsByDay)) {
+          if (/^\d{4}-\d{2}-\d{2}$/.test(countDay) && counts && typeof counts === 'object' && !Array.isArray(counts)) countsByDay[countDay] = { ...counts }
+        }
+      }
+      if (parsed.sentErrors.day === day && parsed.sentErrors.counts && typeof parsed.sentErrors.counts === 'object' && !Array.isArray(parsed.sentErrors.counts)) {
+        countsByDay[day] = { ...countsByDay[day], ...parsed.sentErrors.counts }
+      }
+    }
+    if (!countsByDay[day]) countsByDay[day] = {}
+    const sentErrors = { day, countsByDay }
     const noticeAccepted = parsed.noticeAccepted === true
     return {
       version: 1,
@@ -329,7 +339,13 @@ export function install(rt) {
       changed = true
     }
     if (data.sentErrors.day !== day) {
-      data.sentErrors = { day, counts: {} }
+      const keep = new Set([day])
+      for (const reservation of errorReservations) keep.add(reservation.slice(0, 10))
+      const countsByDay = {}
+      for (const countDay of keep) {
+        countsByDay[countDay] = { ...data.sentErrors.countsByDay?.[countDay] }
+      }
+      data.sentErrors = { day, countsByDay }
       changed = true
     }
     return changed
@@ -709,7 +725,8 @@ export function install(rt) {
     const now = nowFn()
     rotateIfNeeded(now)
     const day = utcDay(now)
-    const counts = data.sentErrors.counts
+    const countsByDay = data.sentErrors.countsByDay
+    const counts = countsByDay[day] ?? (countsByDay[day] = {})
     if ((counts[fp] ?? 0) > 0) return false
     const reservation = `${day}:${fp}`
     if (errorReservations.has(reservation)) return false
@@ -742,7 +759,7 @@ export function install(rt) {
         rotateIfNeeded(nowFn())
         data.recentSent.push({ sentAt: new Date(nowFn()).toISOString(), payload })
         if (data.recentSent.length > RECENT_MAX) data.recentSent = data.recentSent.slice(-RECENT_MAX)
-        const confirmed = data.sentErrors.counts
+        const confirmed = data.sentErrors.countsByDay[day] ?? (data.sentErrors.countsByDay[day] = {})
         confirmed[fp] = Math.min((confirmed[fp] ?? 0) + 1, 1000)
         await persist()
         return true
@@ -815,11 +832,7 @@ export function install(rt) {
     // update may finish its cancellation work but must never commit its stale value.
     const intent = {}
     const touch = (channel) => { intent[channel] = ++intentSeq[channel] }
-    if (typeof patch.noticeAccepted === 'boolean') {
-      touch('notice')
-      touch('usage')
-      touch('errors')
-    }
+    if (typeof patch.noticeAccepted === 'boolean') touch('notice')
     if (typeof patch.usage === 'boolean') touch('usage')
     if (typeof patch.errors === 'boolean') touch('errors')
     if (patch.resetDshSessionLog === true || typeof patch.dshSessionLog === 'boolean') touch('dshSessionLog')
