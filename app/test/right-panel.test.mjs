@@ -692,18 +692,24 @@ test('Unified right sidebar coexists across Details, Side chat, Files, Preview, 
     assert.equal(probe.render().props.rightPanel.tab, 'files')
     team.actions.closeWorkspaceTab('files')
     snap = probe.render().props
-    assert.equal(snap.details, 'b1', 'explicitly opening Files makes closing its tab use the usual fallback')
+    assert.equal(snap.details, 'b1', 'closing Files after the original preview uses the normal fallback')
     assert.equal(snap.view, 'details')
     assert.equal(snap.rightPanel, null)
 
     team.actions.closePanel()
     team.actions.openFile('src/app.js')
+    team.actions.openFiles()
+    team.actions.closeWorkspaceTab('files')
+    assert.equal(probe.render().props.rightPanel.tab, appPreviewId)
+    team.actions.closeWorkspaceTab(appPreviewId)
+    assert.equal(probe.render().props.details, null, 'closing the original preview after Files restores collapse')
+    assert.equal(probe.render().props.rightPanel, null)
+
+    team.actions.openFile('src/app.js')
     team.actions.setPanelView('details')
-    team.actions.setPanelView('workspace')
-    team.actions.setRightPanelTab(appPreviewId)
     team.actions.closeWorkspaceTab(appPreviewId)
     snap = probe.render().props
-    assert.equal(snap.details, 'b1', 'explicitly selecting Details makes the preview return to Details')
+    assert.equal(snap.details, 'b1', 'closing the original preview while Details is active keeps Details open')
     assert.equal(snap.view, 'details')
     assert.equal(snap.rightPanel, null)
 

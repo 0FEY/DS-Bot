@@ -313,7 +313,7 @@ export function createTeam() {
 
   // Unified right sidebar workspace state: coexists with Bot/Group details, browser, side
   // chats, and tasks inside one shared `BotPanel` strip.
-  const EMPTY_RIGHT_PANEL = { tabs: [], tab: 'files', previews: {}, file: null, fileLine: null, fileSessionId: null, fileRoot: null, fileFallback: null, revealDir: null, revealNonce: 0, changes: null, terminalNonce: 0 }
+  const EMPTY_RIGHT_PANEL = { tabs: [], tab: 'files', previews: {}, collapsedPreviewTab: null, file: null, fileLine: null, fileSessionId: null, fileRoot: null, fileFallback: null, revealDir: null, revealNonce: 0, changes: null, terminalNonce: 0 }
   const isPreviewTabId = id => id === 'preview' || (typeof id === 'string' && id.startsWith('preview:'))
   const normalizePreviewPosix = (raw) => {
     if (typeof raw !== 'string' || raw === '') return ''
@@ -418,6 +418,7 @@ export function createTeam() {
       tabs: keptTabs,
       tab: nextTab,
       previews: {},
+      collapsedPreviewTab: null,
       file: null,
       fileLine: null,
       fileSessionId: null,
@@ -434,9 +435,10 @@ export function createTeam() {
     ui.set((state) => {
       const prev = normalizeRightPanel(state.rightPanel)
       const nextTabs = prev.tabs.includes(tabId) ? prev.tabs : [...prev.tabs, tabId]
-      const openedFromCollapsed = isPreviewTabId(tabId)
-        && (prev.tabs.length === 0 ? state.details === null : prev.openedFromCollapsed)
-      const base = { ...prev, tabs: nextTabs, tab: tabId, openedFromCollapsed }
+      const collapsedPreviewTab = prev.tabs.length === 0 && state.details === null && isPreviewTabId(tabId)
+        ? tabId
+        : prev.collapsedPreviewTab
+      const base = { ...prev, tabs: nextTabs, tab: tabId, collapsedPreviewTab }
       const nextPanel = typeof updateFn === 'function' ? updateFn(base) : base
       const details = state.details ?? fallbackId
       return {
@@ -450,9 +452,6 @@ export function createTeam() {
       }
     })
   }
-  const forgetCollapsedWorkspace = () => ui.set(state => (state.rightPanel?.openedFromCollapsed
-    ? { ...state, rightPanel: { ...state.rightPanel, openedFromCollapsed: false } }
-    : state))
 
   const actions = {
     ...baseActions,
@@ -476,20 +475,7 @@ export function createTeam() {
     },
     toggleDetails: (id, force) => {
       baseActions.toggleDetails(id, force)
-      forgetCollapsedWorkspace()
       ui.set(state => (state.details === null && (state.rightPanel !== null || state.panelYield) ? { ...state, rightPanel: null, panelYield: false } : state))
-    },
-    showDetails: (id, tab) => {
-      baseActions.showDetails(id, tab)
-      forgetCollapsedWorkspace()
-    },
-    renameBot: (id) => {
-      baseActions.renameBot(id)
-      forgetCollapsedWorkspace()
-    },
-    setPanelView: (view) => {
-      baseActions.setPanelView(view)
-      if (view === 'details') forgetCollapsedWorkspace()
     },
     selectPanel: (id) => {
       if (typeof id !== 'string' || id === '') return
@@ -892,6 +878,7 @@ export function createTeam() {
         const targetId = tabId === 'preview' && !prev.tabs.includes('preview')
           ? (isPreviewTabId(prev.tab) ? prev.tab : prev.tabs.find(id => isPreviewTabId(id)) ?? tabId)
           : tabId
+        const restoreCollapsed = targetId === prev.collapsedPreviewTab
         const remaining = prev.tabs.filter(id => id !== targetId)
         const nextPreviews = { ...prev.previews }
         if (isPreviewTabId(targetId)) delete nextPreviews[targetId]
@@ -903,6 +890,7 @@ export function createTeam() {
               tabs: remaining,
               tab: prev.tab === targetId ? remaining[remaining.length - 1] : prev.tab,
               previews: nextPreviews,
+              collapsedPreviewTab: restoreCollapsed ? null : prev.collapsedPreviewTab,
               ...(targetId === 'changes' ? { changes: null } : {}),
               ...(targetId === 'terminal' ? { terminalNonce: 0 } : {}),
             }),
@@ -912,7 +900,7 @@ export function createTeam() {
         const subjectId = state.details
         const bot = subjectId ? snap.byId?.[subjectId] : undefined
         const room = subjectId ? snap.roomsById?.[subjectId] : undefined
-        if (!prev.openedFromCollapsed && (bot || room)) {
+        if (!restoreCollapsed && (bot || room)) {
           const hasSide = Boolean(bot && state.side && (snap.sideChats?.[bot.id] ?? []).some(chat => chat?.id === state.side))
           const hasBotBrowser = Boolean(
             bot
@@ -929,7 +917,7 @@ export function createTeam() {
             tab: null,
           }
         }
-        if (!prev.openedFromCollapsed && surface.getSnapshot().mode === 'agent'
+        if (!restoreCollapsed && surface.getSnapshot().mode === 'agent'
           && snap.browser === true
           && hasBrowser
           && (browserTabs.getSnapshot()[CLASSIC_BROWSER_OWNER]?.ids?.length ?? 0) > 0) {
