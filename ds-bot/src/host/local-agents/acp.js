@@ -639,6 +639,9 @@ export class AcpEngine {
       if (Array.isArray(reply?.configOptions)) {
         session.configOptions = reply.configOptions
         this.remember(reply)
+        // remember() can rebuild listed.models with fresh evidence; the session's
+        // snapshot must not keep pointing at the pre-merge list.
+        session.models = this.listed.models
       }
       return reply
     } catch (error) {
@@ -925,9 +928,11 @@ export class AcpEngine {
       // removal joins with the next invalidation, which clears this state.
       if (configOptions !== undefined) this.listed.configOptions = configOptions
       if (modes !== undefined) this.listed.modes = modes
-      if (models !== undefined) this.listed.models = unionById(this.listed.models, models)
+      if (models !== undefined) this.listed.models = unionById(this.listed.models, models, { stale })
       const effortEvidence = liveModelEffortEvidence(configOptions)
-      if (effortEvidence !== undefined) this.listed.models = upsertModelEffortEvidence(this.listed.models, effortEvidence)
+      if (effortEvidence !== undefined && !liveEvidenceSuppressed(this.listed.models, configOptions, effortEvidence)) {
+        this.listed.models = upsertModelEffortEvidence(this.listed.models, effortEvidence)
+      }
     }
     return this.listed
   }
@@ -935,14 +940,13 @@ export class AcpEngine {
   discoveredModels(session) {
     const seen = new Set()
     const availableModels = []
-    for (const list of [session?.models, this.listed.models]) {
-      if (!Array.isArray(list)) continue
-      for (const entry of list) {
-        const id = String(entry?.modelId ?? entry?.id ?? '')
-        if (id === '' || seen.has(id)) continue
-        seen.add(id)
-        availableModels.push(entry)
-      }
+    // The session's snapshot can go stale behind the catalog's enriched entries;
+    // the union keeps extra ids the session alone knows while fresher _meta
+    // evidence in the catalog wins per entry (#2564).
+    for (const entry of unionById(session?.models, this.listed.models)) {
+      if (seen.has(catalogEntryId(entry))) continue
+      seen.add(catalogEntryId(entry))
+      availableModels.push(entry)
     }
     return modelsFromProbe({
       configOptions: session?.configOptions ?? this.listed.configOptions,
@@ -954,13 +958,19 @@ export class AcpEngine {
     const peer = await this.ensure({ probe })
     const listing = this.probeModelsListing()
     const reply = await this.newSession(peer, { cwd, mcp })
-    let evidence = reply
-    if (reply?.sessionId !== undefined) {
-      evidence = await this.probeModelEffortEvidence(peer, reply).catch(() => reply)
-      this.commands.delete(reply.sessionId)
-      if (this.caps.close) await peer.request('session/close', { sessionId: reply.sessionId }, { timeout: 15_000 }).catch(() => {})
+    // The CLI's own listing merges in before the effort probe decides whether
+    // variant evidence already covers the catalog: without it an `agy models`
+    // answer could never spare the walk.
+    const merged = mergeModelEvidence(reply, await listing)
+    let evidence = merged
+    if (merged?.sessionId !== undefined) {
+      evidence = await this.probeModelEffortEvidence(peer, merged).catch(() => merged)
+      this.commands.delete(merged.sessionId)
+      // A dead or replaced peer must not be asked for one more request: it would
+      // sit out the close timeout on a connection that is already gone.
+      if (this.caps.close && this.peer === peer) await peer.request('session/close', { sessionId: merged.sessionId }, { timeout: 15_000 }).catch(() => {})
     }
-    return mergeModelEvidence(evidence, await listing)
+    return evidence
   }
 
   // Some ACP agents expose `thought_level` only after the session leaves a
@@ -982,28 +992,70 @@ export class AcpEngine {
     }
     if (candidates.length === 0 || reply?.sessionId === undefined) return reply
 
+    // The model the session already runs needs no switch: its thought levels are
+    // the snapshot's own. They count as evidence only once a switch proves the
+    // CLI answers per model — otherwise the snapshot may be one session-wide
+    // default that must not be pinned on this model (#2564).
+    const currentModelId = scalarValueOf(modelOption?.currentValue)
+    const currentEfforts = effortEvidenceOf(thought?.options ?? [])
+    let supported = false
+
     const evidence = []
     const deadline = Date.now() + MODEL_EFFORT_PROBE_BUDGET_MS
+    let consecutiveTimeouts = 0
     for (const candidate of candidates) {
+      if (candidate.id === currentModelId) continue
       const remaining = deadline - Date.now()
-      if (remaining <= 0) break
-      let options
+      if (remaining <= 0 || this.peer !== peer || consecutiveTimeouts >= 2) break
       try {
         const switched = await peer.request('session/set_config_option', {
           sessionId: reply.sessionId,
           configId: modelOption?.id ?? 'model',
           value: candidate.id,
         }, { timeout: Math.min(MODEL_EFFORT_PROBE_REQUEST_MS, remaining) })
-        const switchedOptions = switched?.configOptions ?? []
+        if (!Array.isArray(switched?.configOptions)) {
+          // A bare acknowledgement carries no per-model state: model switching
+          // cannot be observed this way, so the walk stops after one request.
+          break
+        }
+        supported = true
+        const switchedOptions = switched.configOptions
         const switchedModel = configOptionsOf(switchedOptions, 'model')
         if (scalarValueOf(switchedModel?.currentValue) !== candidate.id) continue
-        options = configOptionsOf(switchedOptions, 'thought_level')?.options ?? []
-      } catch {
+        consecutiveTimeouts = 0
+        evidence.push({ modelId: candidate.id, name: candidate.name, efforts: effortEvidenceOf(configOptionsOf(switchedOptions, 'thought_level')?.options ?? []) })
+      } catch (error) {
+        if (this.peer !== peer) break
+        // The method itself does not exist: every later candidate would fail the
+        // same way, so one request is the whole answer.
+        if (error?.code === -32601) break
+        if (TIMEOUT_ERROR.test(String(error?.message ?? ''))) consecutiveTimeouts += 1
+        else consecutiveTimeouts = 0
         continue
       }
-      evidence.push({ modelId: candidate.id, name: candidate.name, efforts: effortEvidenceOf(options) })
     }
-    return evidence.length > 0 ? withModelEffortEvidence(reply, evidence) : reply
+
+    // One model needs no walk at all: nothing can differ from it.
+    if (candidates.length <= 1) supported = true
+    if (supported && currentEfforts.length > 0 && candidates.some(candidate => candidate.id === currentModelId)) {
+      const current = candidates.find(candidate => candidate.id === currentModelId)
+      evidence.push({ modelId: current.id, name: current.name, efforts: currentEfforts })
+    }
+    if (evidence.length === 0) return reply
+
+    // The walk proved the levels differ per model, so nothing may inherit the
+    // snapshot's shared list: a model the walk never reached (budget, dead peer,
+    // a failed switch) gets an explicit empty list that blocks the shared
+    // fallback. Selecting it later still lets a live config notice fill it in.
+    const distinctEfforts = new Set(evidence.map(item => JSON.stringify(item.efforts.map(effort => effort.id))))
+    if (distinctEfforts.size >= 2) {
+      for (const candidate of candidates) {
+        if (!evidence.some(item => item.modelId === candidate.id)) {
+          evidence.push({ modelId: candidate.id, name: candidate.name, efforts: [] })
+        }
+      }
+    }
+    return withModelEffortEvidence(reply, evidence)
   }
 
   // Some CLIs advertise their catalog in two places at once: the ACP session reply
@@ -1149,11 +1201,11 @@ function upsertModelEffortEvidence(availableModels, { modelId, name, efforts }) 
   const entries = [...availableModels]
   const index = entries.findIndex(entry => catalogEntryId(entry) === modelId)
   if (index === -1) {
-    entries.push({ modelId, name: name ?? modelId, _meta: { reasoningEfforts: efforts } })
+    entries.push({ modelId, name: name ?? modelId, _meta: { reasoningEfforts: efforts, [OBSERVED_EFFORTS]: true } })
     return entries
   }
   const entry = entries[index]
-  entries[index] = { ...entry, _meta: { ...entry?._meta, reasoningEfforts: efforts } }
+  entries[index] = { ...entry, _meta: { ...entry?._meta, reasoningEfforts: efforts, [OBSERVED_EFFORTS]: true } }
   return entries
 }
 
@@ -1163,10 +1215,17 @@ function withModelEffortEvidence(reply, evidence) {
   return { ...reply, models: { ...reply?.models, availableModels } }
 }
 
-function hasModelSpecificEffortEvidence(reply, thought) {
-  const available = reply?.models?.availableModels ?? []
-  if (available.some(entry => Array.isArray(entry?._meta?.reasoningEfforts))) return true
-  const vocabulary = [...new Set([...EFFORT_ORDER, ...effortEvidenceOf(thought?.options ?? []).map(entry => entry.id)])]
+// `_meta` flag on reasoningEfforts DS Bot itself observed (a probe walk or a live
+// config notice). The CLI's own per-model lists carry no flag, so they stay
+// authoritative and a session-wide thought_level snapshot can never overwrite
+// them (Grok), while observed evidence may be refreshed by newer observations.
+const OBSERVED_EFFORTS = 'reasoningEffortsObserved'
+
+const effortVocabulary = thought => [...new Set([...EFFORT_ORDER, ...effortEvidenceOf(thought?.options ?? []).map(entry => entry.id)])]
+
+// baseId -> Set(tier) for every catalog entry whose id ends in a known level
+// token. Shared by the probe's skip decision and the live-evidence guard.
+function variantGroupsOf(available, vocabulary) {
   const groups = new Map()
   for (const entry of available) {
     const id = catalogEntryId(entry)
@@ -1177,7 +1236,33 @@ function hasModelSpecificEffortEvidence(reply, thought) {
     tiers.add(tier)
     groups.set(baseId, tiers)
   }
-  return [...groups.values()].some(tiers => tiers.size >= 2)
+  return groups
+}
+
+function hasModelSpecificEffortEvidence(reply, thought) {
+  const available = reply?.models?.availableModels ?? []
+  if (available.some(entry => Array.isArray(entry?._meta?.reasoningEfforts))) return true
+  const groups = variantGroupsOf(available, effortVocabulary(thought))
+  // The exact predicate modelsFromProbe parses on: variants count as evidence
+  // when the model config itself lists their base. A looser read would skip the
+  // walk for variant families the config does not even offer (OpenCode).
+  const configBases = (configOptionsOf(reply?.configOptions ?? [], 'model')?.options ?? []).map(entry => optionValueOf(entry))
+  return configBases.some(base => groups.has(base))
+}
+
+// The live session-wide thought_level must not be written onto the catalog when:
+// the model already carries the CLI's own per-model list (Grok), or the catalog
+// speaks in `<base>-<tier>` variants — a synthetic bare entry would pollute it
+// (Antigravity).
+function liveEvidenceSuppressed(availableModels, configOptions, { modelId }) {
+  const entries = Array.isArray(availableModels) ? availableModels : []
+  const existing = entries.find(entry => catalogEntryId(entry) === modelId)
+  if (Array.isArray(existing?._meta?.reasoningEfforts) && existing._meta[OBSERVED_EFFORTS] !== true) return true
+  const thought = configOptionsOf(configOptions ?? [], 'thought_level')
+  const groups = variantGroupsOf(entries, effortVocabulary(thought))
+  if (groups.has(modelId)) return true
+  const configBases = (configOptionsOf(configOptions ?? [], 'model')?.options ?? []).map(entry => optionValueOf(entry))
+  return configBases.some(base => groups.has(base))
 }
 
 function liveModelEffortEvidence(configOptions) {
@@ -1190,24 +1275,26 @@ function liveModelEffortEvidence(configOptions) {
   return { modelId, name: optionNameOf(own ?? modelId), efforts }
 }
 
-function mergeCatalogEntry(previous, next) {
+function mergeCatalogEntry(previous, next, { stale = false } = {}) {
   const nextMeta = next?._meta
-  if (!Object.prototype.hasOwnProperty.call(nextMeta ?? {}, 'reasoningEfforts')) return previous
+  if (!Array.isArray(nextMeta?.reasoningEfforts)) return previous
+  // A write from before the catalog's latest refresh must not push its older
+  // level evidence over what a fresher answer already recorded.
+  if (stale && Array.isArray(previous?._meta?.reasoningEfforts)) return previous
+  const meta = { ...nextMeta, ...previous?._meta, reasoningEfforts: nextMeta.reasoningEfforts }
+  if (nextMeta[OBSERVED_EFFORTS] === true) meta[OBSERVED_EFFORTS] = true
+  else delete meta[OBSERVED_EFFORTS]
   return {
     ...next,
     ...previous,
-    _meta: {
-      ...nextMeta,
-      ...previous?._meta,
-      reasoningEfforts: nextMeta.reasoningEfforts,
-    },
+    _meta: meta,
   }
 }
 
-function unionById(previous = [], next = []) {
+function unionById(previous = [], next = [], { stale = false } = {}) {
   const indexes = new Map()
   const out = []
-  for (const entry of [...previous, ...next]) {
+  for (const entry of [...(Array.isArray(previous) ? previous : []), ...(Array.isArray(next) ? next : [])]) {
     const id = catalogEntryId(entry)
     if (id === '') continue
     const index = indexes.get(id)
@@ -1215,7 +1302,7 @@ function unionById(previous = [], next = []) {
       indexes.set(id, out.length)
       out.push(entry)
     } else {
-      out[index] = mergeCatalogEntry(out[index], entry)
+      out[index] = mergeCatalogEntry(out[index], entry, { stale })
     }
   }
   return out

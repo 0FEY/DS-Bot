@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -13,8 +13,9 @@ import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 const FIXTURE_OPENCODE = fileURLToPath(new URL('./fixtures/fake-opencode-acp.mjs', import.meta.url))
 const ROUTE = 'local-acp-opencodefake'
 
-function makeOpencodeAdapter({ args = [] } = {}) {
+function makeOpencodeAdapter({ args = [], t } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-opencode-probe-'))
+  t?.after(() => rmSync(dir, { recursive: true, force: true }))
   return new LocalAgentAdapter({
     rt: { warn: () => {} },
     customAgents: () => [{ id: 'opencodefake', name: 'OpenCode Fake', command: 'x', args: [] }],
@@ -54,7 +55,7 @@ test('Antigravity reads its file-backed ACP token on Windows, Linux, and file-ba
 })
 
 test('an OpenCode-shaped cold probe discovers thought levels hidden behind the default model (#2564)', async (t) => {
-  const adapter = makeOpencodeAdapter()
+  const adapter = makeOpencodeAdapter({ t })
   t.after(() => adapter.dispose())
 
   const catalog = await adapter.probeModels(ROUTE)
@@ -66,7 +67,7 @@ test('an OpenCode-shaped cold probe discovers thought levels hidden behind the d
 
 
 test("a cold probe does not flatten the default model's thought options onto every model (#2564)", async (t) => {
-  const adapter = makeOpencodeAdapter({ args: ['--default-thoughts'] })
+  const adapter = makeOpencodeAdapter({ args: ['--default-thoughts'], t })
   t.after(() => adapter.dispose())
 
   const catalog = await adapter.probeModels(ROUTE)
@@ -105,3 +106,105 @@ test('cold-probe thought-level evidence is preserved in the engine catalog and l
   const afterLiveEvidence = modelsFromProbe({ configOptions: engine.listed.configOptions, models: { availableModels: engine.listed.models } })
   assert.deepEqual(afterLiveEvidence.find(model => model.id === 'opencode-go/deepseek-v4.1-flash')?.reasoning?.efforts?.map(effort => effort.id), ['low', 'high', 'max'])
 })
+
+test('a peer that dies mid-probe settles fast instead of hanging for the probe budget (#2564)', async (t) => {
+  const adapter = makeOpencodeAdapter({ args: ['--exit-on-set-config'], t })
+  t.after(() => adapter.dispose())
+
+  const started = Date.now()
+  await adapter.probeModels(ROUTE).catch(() => [])
+  assert.ok(Date.now() - started < 2_000, `probe settled in ${Date.now() - started}ms`)
+})
+
+test('disposing the adapter mid-probe settles fast instead of hanging for the probe budget (#2564)', async (t) => {
+  const adapter = makeOpencodeAdapter({ args: ['--slow-set-config'], t })
+
+  const started = Date.now()
+  const probing = adapter.probeModels(ROUTE).catch(() => [])
+  await new Promise(resolve => setTimeout(resolve, 300))
+  await adapter.dispose()
+  await probing
+  assert.ok(Date.now() - started < 2_000, `probe settled in ${Date.now() - started}ms`)
+})
+
+test('a probe stops after one request when set_config_option is not implemented or answers bare (#2564)', async (t) => {
+  for (const flag of ['--refuse-set-config', '--bare-set-config']) {
+    const countFile = join(mkdtempSync(join(tmpdir(), 'dsb-probe-count-')), 'count')
+    const adapter = makeOpencodeAdapter({ args: [flag, '--count-file', countFile], t })
+    await adapter.probeModels(ROUTE).catch(() => [])
+    await adapter.dispose()
+    const requests = readFileSync(countFile, 'utf8').trim().split('\n').filter(Boolean)
+    assert.equal(requests.length, 1, `${flag} probe sent ${requests.length} requests`)
+    rmSync(dirname(countFile), { recursive: true, force: true })
+  }
+})
+
+test('an OpenCode catalog with foreign variant entries still runs the model walk (#2564)', async (t) => {
+  const adapter = makeOpencodeAdapter({ args: ['--variants'], t })
+  t.after(() => adapter.dispose())
+
+  const catalog = await adapter.probeModels(ROUTE)
+  const byId = Object.fromEntries(catalog.map(model => [model.id, model]))
+  assert.deepEqual(byId['opencode-go/deepseek-v4.1-flash']?.reasoning?.efforts?.map(effort => effort.id), ['low', 'high', 'max'])
+  assert.equal(byId['opencode-go/no-thinking']?.reasoning, undefined)
+})
+
+test("live thought_level evidence never clobbers the CLI's own per-model efforts and never synthesizes entries on a variant catalog (#2564)", () => {
+  // Grok: availableModels carry authoritative per-model reasoningEfforts.
+  const grok = new AcpEngine('local-grokfake', { name: 'Grok Fake', kind: 'acp', command: 'x', args: [] }, { findExecutable: path => path })
+  grok.remember({
+    configOptions: [
+      { id: 'model', category: 'model', name: 'Model', currentValue: 'fake-small', options: [{ value: 'fake-small', name: 'Fake Small' }] },
+      { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] },
+    ],
+    models: { availableModels: [{ modelId: 'fake-small', name: 'Fake Small', _meta: { reasoningEfforts: [{ id: 'low', name: 'Low' }] } }] },
+  })
+  // A config_option_update-shaped remember carries no models, only config.
+  grok.remember({
+    configOptions: [
+      { id: 'model', category: 'model', name: 'Model', currentValue: 'fake-small', options: [{ value: 'fake-small', name: 'Fake Small' }] },
+      { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'high', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }, { value: 'max', name: 'max' }] },
+    ],
+  })
+  const small = grok.listed.models.find(entry => entry.modelId === 'fake-small')
+  assert.deepEqual(small?._meta?.reasoningEfforts, [{ id: 'low', name: 'Low' }])
+
+  // Antigravity: the catalog speaks in <base>-<tier> variants; live evidence must
+  // not add a synthetic bare base entry next to them.
+  const agy = new AcpEngine('local-agyfake', { name: 'Agy Fake', kind: 'acp', command: 'x', args: [] }, { findExecutable: path => path })
+  agy.remember({
+    configOptions: [
+      { id: 'model', category: 'model', name: 'Model', currentValue: 'claude-sonnet', options: [{ value: 'claude-sonnet', name: 'Claude Sonnet' }] },
+      { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] },
+    ],
+    models: { availableModels: [{ modelId: 'claude-sonnet-low', name: 'Claude Sonnet Low' }, { modelId: 'claude-sonnet-high', name: 'Claude Sonnet High' }] },
+  })
+  agy.remember({
+    configOptions: [
+      { id: 'model', category: 'model', name: 'Model', currentValue: 'claude-sonnet', options: [{ value: 'claude-sonnet', name: 'Claude Sonnet' }] },
+      { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'high', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] },
+    ],
+  })
+  assert.equal(agy.listed.models.some(entry => catalogIdOf(entry) === 'claude-sonnet'), false)
+})
+
+test('discoveredModels keeps per-model efforts after open and a model switch (#2564)', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dsb-opencode-open-'))
+  const engine = new AcpEngine(ROUTE, {
+    name: 'OpenCode Fake', kind: 'acp', command: process.execPath, args: [FIXTURE_OPENCODE],
+  }, { findExecutable: path => path })
+  t.after(async () => {
+    await engine.close().catch(() => {})
+    rmSync(cwd, { recursive: true, force: true })
+  })
+
+  await engine.listModels({ cwd, mcp: undefined })
+  const session = await engine.open('dsh-test-session', { cwd, mcp: undefined })
+  await engine.setOption(session, 'model', 'opencode-go/deepseek-v4.1-flash')
+  const discovered = engine.discoveredModels(session)
+  const byId = Object.fromEntries(discovered.map(model => [model.id, model]))
+  assert.deepEqual(byId['opencode-go/deepseek-v4.1-flash']?.reasoning?.efforts?.map(effort => effort.id), ['low', 'high', 'max'])
+  assert.equal(byId['opencode-go/no-thinking']?.reasoning, undefined)
+})
+
+const catalogIdOf = entry => String(entry?.modelId ?? entry?.id ?? '')
