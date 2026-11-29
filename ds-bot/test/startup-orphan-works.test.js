@@ -170,7 +170,8 @@ test('restart skips answered legacy exchange shells but preserves unanswered del
       works: {
         'ex-empty': { id: 'ex-empty', from: 'a', to: 'b', at: 1000, open: [], results: [] },
         'ex-gone': { id: 'ex-gone', from: 'a', to: 'deleted-bot', at: 1001 },
-        'ex-pending': { from: 'c', to: 'b', at: 1002, open: [], results: [] },
+        'ex-pending': { from: 'c', to: 'b', at: 1002, goal: 'Check in', open: [], results: [] },
+        'ex-unanswered': { from: 'c', to: 'b', at: 1003, open: [], results: [] },
         'w-real': { ref: 'W1', state: 'open', from: 'c', to: 'b', at: 1002, goal: 'Review a change', open: [], results: [] },
       },
     }),
@@ -188,6 +189,83 @@ test('restart skips answered legacy exchange shells but preserves unanswered del
   assert.ok(db.listWaits({ workId: 'fg:c', status: 'open' }).some(wait => wait.targetWorkId === 'handoff:ex-pending'))
   assert.equal(db.getWork('handoff:w-real')?.title, 'Review a change')
   assert.equal(db.getCall('call:w-real')?.status, 'open')
+  // An unanswered legacy shell without any goal has nothing recoverable: it is dropped
+  // silently rather than kept as an unfinishable waiting zombie or announced as restart work.
+  const dropped = db.getWork('handoff:ex-unanswered')
+  assert.ok(dropped === undefined || ['done', 'failed', 'stopped'].includes(dropped.status), `empty unanswered shell must not stay active, got ${dropped?.status}`)
+  assert.equal(db.listWaits({ workId: 'fg:c', status: 'open' }).some(wait => wait.targetWorkId === 'handoff:ex-unanswered'), false)
+  assert.equal(host.agentOf('dm-a').calls.length, 0, 'dropping an empty shell never wakes its caller')
+})
+
+test('an interrupted empty work shell is dropped silently instead of requeued into a ghost turn or restart notice', async (t) => {
+  const home = tempHome('ds-bot-empty-shell-running-')
+
+  seedCoord(home, (db) => {
+    db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'dm-a' })
+    db.ensureForegroundWork({ botId: 'b', workId: 'fg:b', logicalAddress: 'foreground:b', sessionId: 'dm-b' })
+    // A shell keyed by a Bot-to-Bot exchange id: no goal, no inbox content, nothing in flight,
+    // no delivery evidence — the host died before a single byte ever moved for it, leaving a
+    // bare 'running' row behind.
+    db.createWork({
+      workId: 'ex-shell', botId: 'b', kind: 'task', logicalAddress: 'task:ex-shell',
+      status: 'running', parentWorkId: 'fg:a', sessionId: 'dm-b',
+    })
+    db.createCall({
+      callId: 'c_ex-shell', parentWorkId: 'fg:a', childWorkId: 'ex-shell',
+      callerBotId: 'a', calleeBotId: 'b', returnAddress: 'foreground:a',
+    })
+  })
+
+  const host = startHost(t, { home, team: seedTeam() })
+  await host.rt.adoptLiveWork()
+
+  const shell = host.rt.coordDb.getWork('ex-shell')
+  assert.ok(shell !== undefined && shell.status === 'stopped', `empty shell must be dropped silently, got ${shell?.status}`)
+
+  // Give the scheduler every chance to misfire: no ghost followup may reach the callee
+  // and nothing may reach the caller either.
+  await realDelay(300)
+  assert.equal(host.agentOf('dm-b').calls.length, 0, 'the empty shell must never dispatch a ghost turn to its target')
+  assert.equal(host.agentOf('dm-a').calls.length, 0, 'the caller must never hear about a shell that carried nothing')
+  assert.equal(host.rt.coordDb.claimReady?.() ?? null, null, 'no ready work should remain queued behind the shell')
+})
+
+test('a queued empty work shell is never ghost-dispatched as "(continue work)" across restart', async (t) => {
+  const home = tempHome('ds-bot-empty-shell-queued-')
+
+  seedCoord(home, (db) => {
+    db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'dm-a' })
+    db.ensureForegroundWork({ botId: 'b', workId: 'fg:b', logicalAddress: 'foreground:b', sessionId: 'dm-b' })
+    db.createWork({
+      workId: 'ex-queued-shell', botId: 'b', kind: 'task', logicalAddress: 'task:ex-queued-shell',
+      status: 'queued', parentWorkId: 'fg:a', sessionId: 'dm-b',
+    })
+    db.createCall({
+      callId: 'c_ex-queued-shell', parentWorkId: 'fg:a', childWorkId: 'ex-queued-shell',
+      callerBotId: 'a', calleeBotId: 'b', returnAddress: 'foreground:a',
+    })
+    // A real delegation beside the shell: it must still be dispatched normally.
+    db.createWork({
+      workId: 'w-real2', workRef: 'W2', botId: 'b', kind: 'task', logicalAddress: 'task:w-real2',
+      status: 'queued', parentWorkId: 'fg:a', sessionId: 'dm-b', title: 'Real work',
+    })
+    db.createCall({
+      callId: 'c_w-real2', parentWorkId: 'fg:a', childWorkId: 'w-real2',
+      callerBotId: 'a', calleeBotId: 'b', returnAddress: 'foreground:a',
+      initialMessage: { dedupKey: 'req-w-real2', bodyPreview: 'Real work', payload: { text: 'Real work', role: 'request' } },
+    })
+  })
+
+  const host = startHost(t, { home, team: seedTeam() })
+  await host.rt.adoptLiveWork()
+  await settle(() => host.agentOf('dm-b').calls.some(([kind]) => kind === 'followup'), 2000, 'the real delegation must still be dispatched')
+
+  const deliveries = host.agentOf('dm-b').calls.filter(([kind]) => kind === 'followup')
+  assert.equal(deliveries.length, 1, 'exactly the real delegation is dispatched')
+  assert.equal(deliveries[0][1].source.coordWorkId, 'w-real2')
+  const shell = host.rt.coordDb.getWork('ex-queued-shell')
+  assert.ok(shell !== undefined && shell.status === 'stopped', `queued empty shell must be dropped silently, got ${shell?.status}`)
+  assert.equal(host.agentOf('dm-a').calls.length, 0, 'the caller never hears about the empty shell')
 })
 
 test('empty inflight: orphan leaf work settles visibly, wakes parent without killing parent, frees result files and upstreamOf', async (t) => {
@@ -548,10 +626,11 @@ test('non-empty inflight: legacy inflight.json migration protects live running w
   assert.equal(resumed.status, 'running', 'live running work stays adopted')
   assert.equal(host.agentOf('dm-b').calls.length, 0, 'live running turn must not be duplicated')
 
-  // Unrelated unresolvable legacy work `w-orphan` (missing sessionId) settles as failed and wakes its caller (Helper).
-  await settle(() => host.rt.coordDb.getWork('handoff:w-orphan')?.status === 'failed' && host.agentOf('dm-d').calls.length >= 1)
-  const dCalls = host.agentOf('dm-d').calls.filter(([kind]) => kind === 'followup')
-  assert.equal(dCalls.length, 1)
+  // Unrelated legacy shell `w-orphan` (no goal, no content, missing session) is dropped silently:
+  // it never reaches the scheduler and its caller (Helper) is never woken with a restart notice.
+  await settle(() => ['done', 'failed', 'stopped'].includes(host.rt.coordDb.getWork('handoff:w-orphan')?.status), 2000, 'empty orphan shell must be dropped')
+  await realDelay(250)
+  assert.equal(host.agentOf('dm-d').calls.length, 0, 'dropping an empty shell never wakes its caller')
 })
 
 test('reconcileLostWorks protects living Bots across part switches while abandoning works whose target Bot or group was deleted', async (t) => {
@@ -570,7 +649,9 @@ test('reconcileLostWorks protects living Bots across part switches while abandon
   seedCoord(home, (db) => {
     db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'dm-a' })
     db.createWork({ workId: 'w-sw-state', workRef: 'W30', botId: 'i', kind: 'task', logicalAddress: 'task:w-sw-state', status: 'waiting', parentWorkId: 'fg:a', sessionId: 'dm-i-2' })
+    db.receiveMessage({ workId: 'w-sw-state', kind: 'request', dedupKey: 'req-w-sw', bodyPreview: 'Real content', payload: { text: 'Real content', role: 'request' }, wake: false })
     db.createWork({ workId: 'w-gone-bot', workRef: 'W32', botId: 'deleted-helper', kind: 'task', logicalAddress: 'task:w-gone-bot', status: 'waiting', parentWorkId: 'fg:a' })
+    db.receiveMessage({ workId: 'w-gone-bot', kind: 'request', dedupKey: 'req-w-gone', bodyPreview: 'Gone content', payload: { text: 'Gone content', role: 'request' }, wake: false })
     db.createCall({ callId: 'c-gone-bot', parentWorkId: 'fg:a', childWorkId: 'w-gone-bot', callerBotId: 'a', calleeBotId: 'deleted-helper', returnAddress: 'foreground:a' })
     db.createWork({ workId: 'w-gone-room', workRef: 'W33', botId: 'a', kind: 'room_work', roomId: 'r-deleted', logicalAddress: 'room:r-deleted:a', status: 'waiting', parentWorkId: 'fg:a' })
   })

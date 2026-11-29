@@ -7,6 +7,7 @@ import { existsSync, readFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { isWorkTool, STEER_CUT } from './constants.js'
 import { textOf } from './text.js'
+import { isActiveTask } from './threads.js'
 
 export const RESUME_DELAY_MS = 3000
 
@@ -126,6 +127,89 @@ export function install(rt) {
   let disposed = false
   rt.ctx?.effect?.(() => () => { disposed = true }, 'ds-bot: resume lifecycle')
 
+  // An "empty work shell" is a work row that carries nothing: no goal, no inbox content
+  // (real delegations always land their initial request in the child's inbox inside the
+  // same transaction that creates the work), no open child calls, and no active background
+  // task. Legacy Bot-to-Bot exchanges (pre-SQLite) left such shells behind keyed by
+  // exchangeId, and migration can import them. Restart recovery must never treat one as
+  // unfinished work: requeueing it would dispatch a contentless ghost "(continue work)"
+  // turn, and settling it loudly would spam the caller with a meaningless restart notice.
+  // Whatever was truly delivered to the target Session still returns through the normal
+  // late-answer path, so dropping the shell silently loses nothing.
+  const emptyWorkShell = (coordDb, work) => {
+    if (work === undefined || work === null) return false
+    if (work.kind === 'foreground') return false
+    if (work.roomId !== undefined && work.roomId !== null) return false
+    if (work.originKind === 'group' || work.originKind === 'request_dedup' || work.originKind === 'api') return false
+    if (work.apiRunId !== undefined && work.apiRunId !== null) return false
+    // Paused and verification-needed works are user-visible recovery state: they carry
+    // their meaning in `pauseDetail`, never in inbox rows, so they are never shells.
+    if (work.status === 'paused' || work.status === 'needs_verification') return false
+    // A work whose target Bot or room is gone can never be recovered or redelivered:
+    // it is abandoned visibly through `reconcileLostWorks` like any real delegation,
+    // so only shells whose target still exists are ever dropped silently.
+    if (typeof work.botId === 'string' && work.botId !== '' && rt.botOf?.(work.botId) === undefined) return false
+    if (typeof work.title === 'string' && work.title.trim() !== '') return false
+    // Recovered legacy results are content, so a work carrying them is never empty.
+    if (Array.isArray(work.meta?.legacyResults) && work.meta.legacyResults.length > 0) return false
+    // A work a user-started task directly waits on is a durable, user-visible commitment:
+    // dropping it silently would leave the task hanging or misreport what it asked for.
+    if (typeof work.parentWorkId === 'string' && work.parentWorkId.startsWith('task:')) return false
+    // Any evidence a delivery was started or content was consumed means real bytes once
+    // moved: inbox rows may have been compacted away since, so such a work is never a shell.
+    if (typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') return false
+    if (Number.isInteger(work.activeTurn)) return false
+    if ((work.lastDeliveredSeq ?? 0) > 0 || (work.lastConsumedSeq ?? 0) > 0) return false
+    if (work.startedAt !== undefined && work.startedAt !== null) return false
+    try {
+      if (coordDb.listInbox(work.workId, { limit: 1 }).length > 0) return false
+      if (coordDb.listCalls({ parentWorkId: work.workId, status: 'open', limit: 1 }).length > 0) return false
+      // A work with any open wait row (an ask it asked, a question, an approval, a secret)
+      // is genuinely in flight; a shell waits for nothing of its own.
+      if (coordDb.listWaits({ workId: work.workId, status: 'open', limit: 1 }).length > 0) return false
+    } catch {
+      return false
+    }
+    for (const bot of Object.values(rt.state?.bots ?? {})) {
+      for (const task of bot?.tasks ?? []) {
+        if (!isActiveTask(task)) continue
+        if (task.workId === work.workId) return false
+        if (task.exchangeId !== undefined && task.exchangeId === work.workId) return false
+        if (typeof task.id === 'string' && task.id !== ''
+          && (work.workId === `task:${task.id}` || work.logicalAddress === `task:${task.id}`)) return false
+      }
+    }
+    return true
+  }
+
+  // Silently retire one empty shell: the call closes without waking or notifying anyone,
+  // exactly as if the never-received exchange had never been tracked.
+  const dropEmptyShell = (coordDb, work) => {
+    try {
+      const res = coordDb.settleWork({
+        workId: work.workId,
+        outcome: 'stopped',
+        force: true,
+        notifyParents: false,
+        summary: '',
+        error: { code: 'coordination/empty_shell', message: 'Empty work shell dropped silently on restart' },
+      })
+      return res?.settled === true
+    } catch (error) {
+      rt.warn?.('ds-bot: dropping empty work shell %s failed: %s', work.workId, error?.message ?? error)
+      return false
+    }
+  }
+
+  const sweepEmptyWorkShells = (coordDb) => {
+    let dropped = 0
+    for (const work of coordDb.listWorks({ activeOnly: true, limit: 1000 })) {
+      if (!emptyWorkShell(coordDb, work)) continue
+      if (dropEmptyShell(coordDb, work)) dropped += 1
+    }
+    return dropped
+  }
+
   function migrateLegacyToCoordDb() {
     if (migratedLegacy || disposed) return false
     if (rt.readOnly?.() !== undefined) return false
@@ -202,6 +286,10 @@ export function install(rt) {
       if (disposed || !coordDb || coordDb.readonly || coordDb.isClosed()) return
 
       migrateLegacyToCoordDb()
+      // Drop empty exchange shells before anything else interprets them as unfinished work:
+      // `reconcileLostWorks` would otherwise abandon them loudly, and the scheduler would
+      // otherwise ghost-dispatch them as contentless "(continue work)" turns.
+      sweepEmptyWorkShells(coordDb)
       rt.reconcileLostWorks?.()
 
       // Cancel orphan open `approval` waits whose in-memory approval no longer exists after
@@ -279,6 +367,10 @@ export function install(rt) {
         const sessionId = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
         if (!sessionId) {
           if (work.kind !== 'foreground') {
+            if (emptyWorkShell(coordDb, work)) {
+              dropEmptyShell(coordDb, work)
+              continue
+            }
             const settled = coordDb.settleWork({
               workId: work.workId,
               outcome: 'failed',
@@ -299,6 +391,13 @@ export function install(rt) {
           // (e.g. legacy `state.json` left-over tasks) cannot be replayed via `kickScheduler`; let
           // `reconcileTasksAfterRestart` inspect and settle them as `interrupted`.
           if (work.kind === 'task' && coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length === 0) {
+            if (emptyWorkShell(coordDb, work)) dropEmptyShell(coordDb, work)
+            continue
+          }
+          if (emptyWorkShell(coordDb, work)) {
+            // A contentless shell has nothing a re-delivery could redo: it never wakes
+            // the target with a ghost turn and never announces a restart failure upstream.
+            dropEmptyShell(coordDb, work)
             continue
           }
           coordDb.requeueInterruptedWork(work.workId, { reason: 'restart_no_delivery_key' })
@@ -329,6 +428,14 @@ export function install(rt) {
           deliveryStatus,
           autoSettle: true,
         })
+        // `reconcileDeliveryStatus` requeues works whose delivery never started (or whose
+        // turn aborted before consuming anything). For an empty shell that requeue would be
+        // a contentless ghost turn, so it is dropped silently instead; a genuinely completed
+        // shell still settles through `autoSettle` above with its recovered D2 reply text.
+        if (reconciled.action === 'requeue' && emptyWorkShell(coordDb, reconciled.work ?? work)) {
+          dropEmptyShell(coordDb, reconciled.work ?? work)
+          continue
+        }
         if (reconciled.action === 'adopt_live') {
           liveTaskSessions.add(sessionId)
           await rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)

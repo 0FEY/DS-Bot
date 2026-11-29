@@ -9,6 +9,44 @@
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 
 const MAX_TITLE = 120
+
+// DSH's schedule service fans out one `[SCHEDULE CHANGE]` notice per involved Session
+// on EVERY edit — even one that changes nothing. Those notices pile up in a busy or
+// high-frequency chat and surface as the notification storm of #2373. DS Bot therefore
+// (a) never writes a no-op change itself, and (b) coalesces pending notices for the same
+// task so only the newest one survives. Only genuine changes may still notify.
+const SCHEDULE_CHANGE_PREFIX = '[SCHEDULE CHANGE]'
+
+// `formatScheduleLocalTime` exists on dsh-schedule 0.2.2-rc.x; older optional installs
+// may lack it entirely. It is needed only to mirror DSH's own edit output shape, so the
+// no-op fast path falls back to a real edit whenever it cannot reproduce the formatting.
+let scheduleFmtPromise = null
+const scheduleFormatters = () => {
+  if (scheduleFmtPromise === null) {
+    scheduleFmtPromise = import('@deepseek-ai/dsh-schedule')
+      .then(mod => (typeof mod.formatScheduleLocalTime === 'function' ? mod : null))
+      .catch(() => null)
+  }
+  return scheduleFmtPromise
+}
+
+const textOfContent = content => (Array.isArray(content) ? content.map(block => block?.text ?? '').join('\n') : String(content ?? ''))
+
+// A `[SCHEDULE CHANGE]` notice's task id, or undefined for any other message
+// (including genuine `[SCHEDULE REMINDER]` deliveries, which must never be coalesced).
+const scheduleChangeTaskId = (message) => {
+  if (message?.source?.kind !== 'schedule') return undefined
+  const text = textOfContent(message.content)
+  if (!text.startsWith(SCHEDULE_CHANGE_PREFIX)) return undefined
+  const match = /^schedule_id_json: (.*)$/m.exec(text)
+  if (match === null) return undefined
+  try {
+    const id = JSON.parse(match[1])
+    return typeof id === 'string' && id !== '' ? id : undefined
+  } catch {
+    return undefined
+  }
+}
 // A time input reports HH:mm, or HH:mm:ss when the browser's picker shows seconds.
 const TIME = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/
 const withSeconds = time => (time.length === 5 ? `${time}:00` : time)
@@ -479,6 +517,10 @@ export function install(rt) {
       // Moving in place keeps the next firing and carries paused tasks forward too.
       for (const entry of await schedule.catalog()) {
         if (entry.status === 'ended' || sessionOf(entry) !== fromId) continue
+        // A re-run of the same move (restart, chained migration, duplicate part switch)
+        // must not write anything for a task that already delivers to the destination:
+        // every edit fans out one [SCHEDULE CHANGE] notice per involved Session in DSH.
+        if (entry.target?.kind === 'session' && entry.target.sessionId === targetId) continue
         await schedule.edit({ id: entry.id, action: 'update', patch: { target: { kind: 'session', sessionId: targetId } } })
       }
     })
@@ -540,6 +582,100 @@ export function install(rt) {
     if (result.isError || !Array.isArray(result.value?.items)) return result
     const items = result.value.items.filter(mine).slice(0, limit)
     return { ...result, value: { ...result.value, items, shown: items.length, total: positions.length, limit, offset } }
+  })
+
+  // `schedule_edit` writes every field it is given, and DSH announces every write to all
+  // involved Sessions. Batch rewrites (the migration pattern of #2373) mostly re-write
+  // what is already stored, so fields identical to the current record are stripped here
+  // before the tool runs; a patch that ends up empty never reaches the service at all.
+  ctx.on('tools/execute', async function skipNoopScheduleEdits(exec, next) {
+    if (exec.name !== 'schedule_edit' || service === null || !hostWide(service)) return next()
+    const args = exec.arguments
+    if (args?.action !== 'update' || typeof args.id !== 'string' || args.id === '') return next()
+    let entry
+    try {
+      await rt.load()
+      entry = (await service.catalog()).find(task => task.id === args.id)
+    } catch {
+      return next()
+    }
+    if (entry === undefined) return next()
+
+    const stripped = { ...args }
+    let droppedAny = false
+    const drop = (field) => { delete stripped[field]; droppedAny = true }
+    if (typeof args.title === 'string' && args.title.trim() === entry.title) drop('title')
+    if (typeof args.prompt === 'string' && args.prompt.trim() === entry.prompt) drop('prompt')
+    // Only an exact canonical rrule echo counts as unchanged: RRULE parsing canonicalizes,
+    // so anything uncertain goes through as a real change rather than being misjudged.
+    if (typeof args.rrule === 'string' && entry.kind === 'rrule' && args.rrule === entry.rrule) drop('rrule')
+    // `this_session` resolves to the caller's own Session; `new`/`new_once` always carry
+    // fresh creation settings, so only the resolvable form is ever stripped.
+    if (args.target === 'this_session') {
+      const callerSession = exec.agent?.session?.id ?? exec.agent?.id
+      if (typeof callerSession === 'string' && callerSession !== ''
+        && entry.target?.kind === 'session' && entry.target.sessionId === callerSession) drop('target')
+    }
+    // active:true on an already-active task would still re-anchor its recurrence in DSH
+    // and notify every involved Session, while active:false on an already-paused task
+    // cannot change anything at all.
+    if (args.active === true && entry.status === 'active') drop('active')
+    if (args.active === false && entry.status === 'paused') drop('active')
+
+    const stillChanging = ['title', 'prompt', 'rrule', 'target', 'active'].some(field => stripped[field] !== undefined)
+    if (!droppedAny) return next()
+    if (stillChanging) {
+      exec.arguments = stripped
+      try {
+        return await next()
+      } finally {
+        exec.arguments = args
+      }
+    }
+
+    // Nothing in the patch would change: answer with the task as it stands, in the exact
+    // shape DSH's own edit result takes, so the caller believes the write it asked for.
+    const mod = await scheduleFormatters()
+    if (mod === null) return next()
+    const { involvedSessionIds: _involved, createdAt: _created, executionActive: _execution, deliveryFloorEndsAt: _floor, lastDelivery, ...record } = entry
+    return {
+      isError: false,
+      value: {
+        ...record,
+        ...(typeof entry.scheduledAt === 'string'
+          ? { scheduledAtLocal: mod.formatScheduleLocalTime(entry, entry.scheduledAt) }
+          : {}),
+        ...(lastDelivery === undefined ? {} : {
+          lastDelivery: {
+            scheduledAt: lastDelivery.scheduledAt,
+            deliveredAt: lastDelivery.deliveredAt,
+            targetSessionId: lastDelivery.targetSessionId,
+          },
+        }),
+      },
+    }
+  })
+
+  // DSH injects one `[SCHEDULE CHANGE]` notice per involved Session per edit, with no
+  // cross-edit deduplication. A batch rewrite therefore leaves several obsolete notices
+  // for the same task pending in one chat, and they surface one batch per turn as noise.
+  // Every notice already describes the task's CURRENT state and needs no action, so when
+  // a newer notice for the same task arrives, pending older ones for it are obsolete and
+  // are dropped here; reminders and messages of any other kind are never touched.
+  ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    const taskId = scheduleChangeTaskId(message)
+    if (taskId === undefined) return
+    const inbox = agent?.inbox
+    if (typeof inbox?.remove !== 'function') return
+    const insertedId = message.id
+    for (const list of [inbox.nextStep ?? [], inbox.nextTurn ?? []]) {
+      for (const pending of [...list]) {
+        if (pending === message || (insertedId !== undefined && pending?.id === insertedId)) continue
+        if (scheduleChangeTaskId(pending) !== taskId) continue
+        if (typeof pending?.id !== 'string' || pending.id === '') continue
+        try { inbox.remove(pending.id) } catch { /* a notice that already left the inbox is gone anyway */ }
+      }
+    }
   })
 
   Object.assign(rt, { scheduleEndpoint: (endpoint, body, meta) => endpoints[endpoint](body ?? {}, meta ?? {}), moveSchedules, schedulesPending })
