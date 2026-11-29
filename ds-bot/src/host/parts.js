@@ -570,18 +570,10 @@ export function install(rt) {
     const ref = bot === undefined ? undefined : await Promise.resolve(rt.desiredModel?.(bot)).catch(() => undefined)
     const target = splitRef(ref)
     if (target !== undefined) {
-      const ceiling = contextRuntime.learnedCeilingOf?.(target.provider, target.model)
-      const clamp = value => (ceiling !== undefined ? Math.min(value, ceiling) : value)
       const current = session?.requestHeader?.()?.config
-      if (current?.provider === target.provider && current?.model === target.model && localPart(session)) {
-        const reported = rt.localAgentContext?.(session.id)?.size
-        if (Number.isInteger(reported) && reported > 0) return clamp(reported)
-      }
-      const info = await ctx.llm?.resolveModelInfo?.(target.provider, target.model).catch(() => undefined)
-      const declared = info?.context?.contextWindow
-      if (Number.isInteger(declared) && declared > 0) return clamp(declared)
-      if (ceiling !== undefined) return ceiling
-      if (Number.isInteger(config.contextWindow) && config.contextWindow > 0) return config.contextWindow
+      const sameLocal = current?.provider === target.provider && current?.model === target.model && localPart(session)
+      const resolved = await contextRuntime.resolveWindow?.(sameLocal ? session : { route: target }, { route: target }).catch(() => undefined)
+      if (Number.isInteger(resolved?.window) && resolved.window > 0) return resolved.window
     }
     return Number.isInteger(fallbackWindow) && fallbackWindow > 0 ? fallbackWindow : undefined
   }
@@ -1108,12 +1100,8 @@ export function install(rt) {
     const effort = efforts.length === 0 ? undefined
       : efforts.some(entry => entry.id === 'off') ? 'off' : efforts.at(0)?.id
     const limit = route.maxTokens ?? info?.defaultMaxTokens ?? NOTE_RETRY_MAX_TOKENS
-    const declared = Number.isInteger(info?.context?.contextWindow) && info.context.contextWindow > 0
-      ? info.context.contextWindow : undefined
-    const ceiling = contextRuntime.learnedCeilingOf?.(route.provider, route.model, { route, declared })
-    const window = declared !== undefined
-      ? (ceiling !== undefined ? Math.min(declared, ceiling) : declared)
-      : ceiling
+    const resolved = await contextRuntime.resolveWindow?.(undefined, { route, info }).catch(() => undefined)
+    const window = Number.isInteger(resolved?.window) && resolved.window > 0 ? resolved.window : undefined
     return { effort, limit, window }
   }
 
@@ -1410,6 +1398,7 @@ export function install(rt) {
     )
     for (let attempt = 1; attempt <= NOTE_ATTEMPTS; attempt += 1) {
       const prompt = retry === undefined ? base : `${base}\n\n${retry}`
+      const routeEpoch = route?.provider && route?.model ? contextRuntime.captureRouteEpoch?.(route) : undefined
       let text
       let finish
       let usage
@@ -1421,8 +1410,10 @@ export function install(rt) {
           contextRuntime.learnWindowCeiling?.(route, {
             error,
             code: error?.code ?? error?.failure?.code,
+            status: error?.status ?? error?.statusCode ?? error?.failure?.status ?? error?.failure?.statusCode,
             message: error?.message ?? error?.failure?.message,
             lastInputTokens: !compactInput ? tokensOf(session) : undefined,
+            routeEpoch,
           })
         }
         const shapeFailure = !sizeFailure && !withoutTools && isPrefixShapeError(error)
@@ -1758,11 +1749,14 @@ export function install(rt) {
         if (candidate?.finish !== 'max-tokens' || candidate.summary.length < CHECKPOINT_PARTIAL_MIN) return
         if (bestTruncated === undefined || candidate.summary.length > bestTruncated.summary.length) bestTruncated = candidate
       }
+      let routeEpoch
       try {
         let withoutTools = false
+        routeEpoch = one?.provider && one?.model ? contextRuntime.captureRouteEpoch?.(one) : undefined
         let res = await callOnce(one, { routeMaxTokens })
         if (res.finish !== 'max-tokens' && (res.summary === '' || res.finish === 'tool-calls') && input.tools?.length > 0) {
           withoutTools = true
+          routeEpoch = one?.provider && one?.model ? contextRuntime.captureRouteEpoch?.(one) : undefined
           res = await callOnce(one, { routeMaxTokens, withoutTools })
         }
         if (res.finish === 'max-tokens') {
@@ -1770,6 +1764,7 @@ export function install(rt) {
           rt.warn('ds-bot: checkpoint summary for %s on %s/%s was cut off at output limit (output %s tokens, %d chars); retrying shorter without tools', session.id, one.provider, one.model, res.usage?.outputTokens ?? 'unknown', res.summary.length)
           withoutTools = true
           compacted = true
+          routeEpoch = one?.provider && one?.model ? contextRuntime.captureRouteEpoch?.(one) : undefined
           res = await callOnce(one, { routeMaxTokens, withoutTools, compactInput: true, shorter: true, lowerEffort: true })
           rememberTruncated(res)
         }
@@ -1788,8 +1783,10 @@ export function install(rt) {
           contextRuntime.learnWindowCeiling?.(one, {
             error: failure,
             code: failure?.code ?? failure?.failure?.code,
+            status: failure?.status ?? failure?.statusCode ?? failure?.failure?.status ?? failure?.failure?.statusCode,
             message: failure?.message ?? failure?.failure?.message,
             lastInputTokens: !compacted ? tokensOf(session) : undefined,
+            routeEpoch,
           })
         }
         if (!signal?.aborted && isSizeError(failure) && (!compacted || (forSwitch && index > 0))) {
@@ -2448,6 +2445,16 @@ export function install(rt) {
     set: (sessionId, count) => contextRuntime.setCliCompactions(sessionId, count),
   }
   const condensedUnmeasured = new Set()
+  // Route generation + provider fingerprint captured when a session dispatches
+  // an LLM request, so late errors from an old endpoint never re-poison a new one.
+  const inFlightRouteEpoch = new Map()
+  const rememberInFlightRoute = (sessionId, route) => {
+    if (typeof sessionId !== 'string' || sessionId === '' || !route?.provider || !route?.model) return
+    const epoch = contextRuntime.captureRouteEpoch?.(route)
+    if (epoch !== undefined) {
+      inFlightRouteEpoch.set(sessionId, { key: `${route.provider}/${route.model}`, epoch })
+    }
+  }
   // Turns a route stopped at its window, in a row, per part: nothing written, or a
   // short answer far below the model's output limit (#1104, #1461).
   const cutOffs = new Map()
@@ -3259,6 +3266,13 @@ export function install(rt) {
     const place = placeOf(agent.id)
     if (place === undefined || switches.has(agent.id) || readOnly()) return false
     if (idle && !isAgentIdle(agent)) return false
+    if (idle && !hard) {
+      const liveSignals = activeWorkSignals(agent)
+      if (liveSignals.hasLiveActivity) {
+        ctx.logger.info('ds-bot: deferring idle part switch for %s while live activity is active (%s)', agent.id, liveSignals.reasons.join(', '))
+        return false
+      }
+    }
     const resumeOrigin = resume || place.botId === undefined ? rt.holdImOrigin?.(agent.id) : undefined
     const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, runtimeLost, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
     switches.set(agent.id, job)
@@ -3930,6 +3944,7 @@ export function install(rt) {
     if (place.botId === undefined) return next()
     if (!readOnly() && engineMoved(agent, place, payload.modelSelection)) return switchBeforeStep(agent, payload, { engine: true })
     if (offEngine(agent, place, payload.modelSelection)) return holdStep(agent, payload)
+    rememberInFlightRoute(agent.id, payload.modelSelection?.provider && payload.modelSelection?.model ? payload.modelSelection : agent.session?.requestHeader?.()?.config)
     // A local agent CLI condenses on its own inside a running turn, and DS Bot cannot
     // step in between its model calls: a part on one is checked when its turn ends.
     if (localPart(agent.session)) return next()
@@ -4206,11 +4221,15 @@ export function install(rt) {
     if (isSizeError(payload.failure)) {
       const route = agent.session?.requestHeader?.()?.config
       if (route?.provider && route?.model) {
+        const captured = inFlightRouteEpoch.get(agent.id)
+        const routeEpoch = captured?.key === `${route.provider}/${route.model}` ? captured.epoch : undefined
         contextRuntime.learnWindowCeiling?.(route, {
           error: payload.failure,
           code: payload.failure?.code,
+          status: payload.failure?.status ?? payload.failure?.statusCode,
           message: payload.failure?.message,
           lastInputTokens: tokensOf(agent.session),
+          routeEpoch,
         })
       }
     }
@@ -4237,6 +4256,36 @@ export function install(rt) {
     const wait = NOTE_COOLDOWN_MS[Math.min(count, NOTE_COOLDOWN_MS.length) - 1]
     roomRetry.set(agent.id, { count, until: Date.now() + wait })
     ctx.logger.info('ds-bot: %s cannot make room by switching at %d tokens (next check in %ds)', agent.id, current, wait / 1000)
+  }
+
+  // Unified idle part-switch entry shared by checkContext, checkLocal, and
+  // condensedUnmeasured: enforces the below-hard activeWorkSignals guard both
+  // before and after `await canMakeRoom(agent)` so approvals or required waits
+  // opened before or during room estimation are never interrupted below hard.
+  async function tryIdleContextSwitch(agent, { tokens, lines, overflow = false, local = false, recordRoomFailure = true }) {
+    if (switches.has(agent.id) || !isAgentIdle(agent)) return false
+    const evaluateGuard = () => {
+      const currentTokens = local ? sizeOf(agent.session) : tokensOf(agent.session)
+      const effectiveHard = (currentTokens ?? tokens ?? 0) >= lines.hard || overflow
+      if (!effectiveHard) {
+        const liveSignals = activeWorkSignals(agent)
+        if (liveSignals.hasLiveActivity) {
+          ctx.logger.info('ds-bot: deferring %spart switch for %s while live activity is active (%s)', local ? 'local ' : '', agent.id, liveSignals.reasons.join(', '))
+          return { blocked: true, effectiveHard }
+        }
+      }
+      return { blocked: false, effectiveHard }
+    }
+    if (evaluateGuard().blocked) return false
+    if (!await canMakeRoom(agent)) {
+      if (recordRoomFailure) recordNoRoom(agent, tokens)
+      return false
+    }
+    if (switches.has(agent.id) || !isAgentIdle(agent)) return false
+    const afterRoom = evaluateGuard()
+    if (afterRoom.blocked) return false
+    roomRetry.delete(agent.id)
+    return startSwitch(agent, { hard: afterRoom.effectiveHard, ...(overflow ? { overflow: true } : {}), idle: true }) !== false
   }
 
   // At the end of a turn past the check line, the steward decides once. Either way
@@ -4311,21 +4360,7 @@ export function install(rt) {
           return
         }
       }
-      if (switches.has(agent.id) || !isAgentIdle(agent)) return
-      const effectiveHard = (tokensOf(agent.session) ?? tokens) >= lines.hard || outcome.overflow
-      // Do not archive a part with active jobs, subagents, pending approvals, or open
-      // required waits below the hard line; archiveSession({ stopActivity: true }) would disrupt them.
-      const liveSignals = activeWorkSignals(agent)
-      if (!effectiveHard && liveSignals.hasLiveActivity) {
-        ctx.logger.info('ds-bot: deferring part switch for %s while live activity is active (%s)', agent.id, liveSignals.reasons.join(', '))
-        return
-      }
-      if (!await canMakeRoom(agent)) {
-        recordNoRoom(agent, tokens)
-        return
-      }
-      roomRetry.delete(agent.id)
-      startSwitch(agent, { hard: effectiveHard, ...(outcome.overflow ? { overflow: true } : {}), idle: true })
+      await tryIdleContextSwitch(agent, { tokens, lines, overflow: outcome.overflow })
     } finally {
       checking.delete(agent.id)
     }
@@ -4344,11 +4379,16 @@ export function install(rt) {
     const condensed = context.compactions > (cliCompactions.get(agent.id) ?? 0)
     cliCompactions.set(agent.id, context.compactions)
     // Condensed past the check line and still there: a checkpoint that did not make
-    // room, so the part moves on.
+    // room, so the part moves on once no below-hard live activity would be interrupted.
     if (condensedUnmeasured.has(agent.id) && tokens !== undefined) {
       if (tokens >= lines.check) {
-        if (await canMakeRoom(agent) && startSwitch(agent, { hard: tokens >= lines.hard, idle: true }) !== false) {
-          condensedUnmeasured.delete(agent.id)
+        checking.add(agent.id)
+        try {
+          if (await tryIdleContextSwitch(agent, { tokens, lines, local: true, recordRoomFailure: false })) {
+            condensedUnmeasured.delete(agent.id)
+          }
+        } finally {
+          checking.delete(agent.id)
         }
         return
       }
@@ -4372,19 +4412,7 @@ export function install(rt) {
           return
         }
       }
-      if (switches.has(agent.id) || !isAgentIdle(agent)) return
-      const effectiveHard = (sizeOf(agent.session) ?? tokens ?? 0) >= lines.hard
-      const liveSignals = activeWorkSignals(agent)
-      if (!effectiveHard && liveSignals.hasLiveActivity) {
-        ctx.logger.info('ds-bot: deferring local part switch for %s while live activity is active (%s)', agent.id, liveSignals.reasons.join(', '))
-        return
-      }
-      if (!await canMakeRoom(agent)) {
-        recordNoRoom(agent, tokens)
-        return
-      }
-      roomRetry.delete(agent.id)
-      startSwitch(agent, { hard: effectiveHard, idle: true })
+      await tryIdleContextSwitch(agent, { tokens, lines, local: true })
     } finally {
       checking.delete(agent.id)
     }
@@ -4448,7 +4476,10 @@ export function install(rt) {
   })
 
   ctx.on('agent/status', ({ agent, status }) => {
-    if (status === 'idle') rt.retireSettledTasksAfterIdle?.(agent.id)
+    if (status === 'idle') {
+      inFlightRouteEpoch.delete(agent.id)
+      rt.retireSettledTasksAfterIdle?.(agent.id)
+    }
     if (status === 'idle' && rt.isBotSession(agent.id)) {
       releaseRescued(agent)
       const end = lastTurnEnd(agent)
@@ -4468,7 +4499,10 @@ export function install(rt) {
   // in the part's history. When nothing is left to do, that turn's reply is a fixed
   // line instead of a model call.
   ctx.on('llm/stream', (options, next) => {
-    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || options.purpose !== undefined || rt.ownRequest(options)) return next()
+    if (options.sessionId !== undefined && options.purpose === undefined && !rt.ownRequest?.(options) && options.provider && options.model) {
+      rememberInFlightRoute(options.sessionId, options)
+    }
+    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || options.purpose !== undefined || rt.ownRequest?.(options)) return next()
     const messages = options.messages ?? []
     const since = messages.findLastIndex(message => message.role === 'assistant' || message.role === 'tool') + 1
     const opened = messages.slice(since).filter(message => message.role === 'user' && isWakingSource(message.source))
@@ -5301,6 +5335,7 @@ export function install(rt) {
     rt.forgetLocalAgentSession?.(sessionId)
     rt.forgetChatIndexSession?.(sessionId)
     condensedUnmeasured.delete(sessionId)
+    inFlightRouteEpoch.delete(sessionId)
     cutOffs.delete(sessionId)
     rescued.delete(sessionId)
     freshParts.delete(sessionId)

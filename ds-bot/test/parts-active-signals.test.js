@@ -182,6 +182,191 @@ test('activeWorkSignals protects open required coordDb waits (call/ask/need_inpu
   assert.equal(host.counts().switchesStarted, 1, 'after waits resolve, idle switch proceeds')
 })
 
+test('activeWorkSignals is re-checked AFTER await canMakeRoom() so an approval opened mid-check blocks below-hard switch', async () => {
+  let approvalOpen = false
+  let switchesStarted = 0
+  let releaseCanMakeRoom
+  let canMakeRoomWaiting = false
+  const canMakeRoomGate = () => new Promise((resolve) => {
+    canMakeRoomWaiting = true
+    releaseCanMakeRoom = resolve
+  })
+
+  const ctx = fakeContext({
+    services: {
+      tokenMeter: {
+        measure: () => ({ totalTokens: 38_000 }),
+        estimateMessage: msg => Math.ceil((msg.content ?? []).map(b => b.text ?? '').join('').length / 4),
+      },
+      compaction: {
+        compactIfNeeded: async () => null,
+        compactNow: async () => null,
+        compactRegion: async () => null,
+        summarize: async () => ({ summary: [] }),
+      },
+    },
+  })
+  ctx.sessions = { flush: async () => {} }
+  ctx.workspaceRegistry = { archiveSession: async () => {} }
+  const VALID_NOTE = ['Goals', 'Constraints and preferences', 'Progress', 'Decisions', 'Facts to keep', 'Open threads', 'Next step', 'Where to look']
+    .map(name => `## ${name}\n- ok`)
+    .join('\n\n')
+  ctx.llm = {
+    resolveModelInfo: async () => ({ context: { contextWindow: 50_000 }, defaultMaxTokens: 4_000 }),
+    stream: (req) => (async function* () {
+      const isSteward = req?.system?.includes('context steward') === true
+      const text = isSteward ? JSON.stringify({ action: 'switch', reason: 'done' }) : VALID_NOTE
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })(),
+  }
+
+  const bot = { id: 'b1', name: 'Chief', sessionId: 's1', model: 'mock/m', segments: [] }
+  const session = {
+    id: 's1', seq: 2, header: { cwd: '/tmp/team' },
+    requestHeader: () => ({ config: { provider: 'mock', model: 'm' } }),
+    // Include a handoff message and large history so canMakeRoom() runs its async scan and returns true!
+    deriveMessages: () => [
+      { role: 'user', content: [{ type: 'text', text: '[Handoff]' }], source: { kind: 'ds-bot', handoff: true } },
+      { role: 'user', content: [{ type: 'text', text: 'x'.repeat(120_000) }], source: { kind: 'user' } },
+    ],
+    toolHistory: () => [],
+  }
+  const agent = {
+    id: 's1', status: 'idle', session,
+    whenIdle: async () => {},
+    runMaintenance: async fn => fn(AbortSignal.timeout(5_000)),
+    inbox: { nextStep: [], nextTurn: [] },
+    followup: () => {},
+    send: async () => {},
+  }
+  let scanCalls = 0
+  const rt = {
+    ctx, home: '/unused', config: { checkRatio: 0.7 }, // usable=46k, check=32.2k, hard=43.7k
+    state: { bots: { b1: bot }, rooms: {}, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
+    warn: () => {}, load: async () => {}, save: async () => {}, readOnly: () => undefined,
+    tagUsage: messages => messages,
+    botOf: id => rt.state.bots[id], roomOf: () => undefined, selfOf: () => 'b1',
+    chatOf: () => bot.sessionId, sessionOfRoom: () => undefined,
+    isBotSession: id => id === 's1' || id === 's2', isLocalAgentRef: () => false, isLocalAgentRoute: () => false,
+    chatOwners: new Map([['s1', 'b1']]), groupOwners: new Map(), pastOwners: new Map(), roomOwners: new Map(),
+    live: new Map(), liveOf: () => ({}), teamTools: [], groupSessionsOf: () => [], unreadOf: () => [],
+    waitsForApproval: id => approvalOpen && id === 's1',
+    eventsBackwards: async function* (_sid, _sig, _pages, scan) {
+      scanCalls += 1
+      // First scan is askSteward; second scan is inside await canMakeRoom()!
+      if (scanCalls === 2) await canMakeRoomGate()
+      yield { type: 'user/message', seq: 1, time: 1, data: { content: [{ type: 'text', text: 'run task' }], source: { kind: 'user' } } }
+      if (scan) scan.complete = true
+    },
+    resolveAgent: async () => agent,
+    createSession: async () => { switchesStarted += 1; return 's2' },
+    desiredModel: async () => 'mock/m', desiredEffort: async () => undefined,
+    selectSessionModel: async () => {}, applyPermission: async () => {}, ensureCapabilities: async () => {},
+    renewMemory: () => {}, moveSchedules: async () => {}, deliver: async () => {},
+    teamFolder: () => '/tmp/team', workDirOf: () => '/tmp/team', isFolder: async () => true,
+    roomProgress: new Map(),
+  }
+  installParts(rt)
+  for (const listener of ctx.listeners.get('agent/created') ?? []) listener({ agent })
+
+  // Start idle check while approvalOpen is false; pause inside canMakeRoom().
+  for (const listener of ctx.listeners.get('agent/status') ?? []) listener({ agent, status: 'idle' })
+  assert.equal(await waitFor(() => canMakeRoomWaiting), true, 'reached async canMakeRoom()')
+
+  // Approval opens BEFORE canMakeRoom() finishes!
+  approvalOpen = true
+  releaseCanMakeRoom()
+  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal(switchesStarted, 0, 'approval opened during await canMakeRoom() must block below-hard idle switch')
+
+  // Once approval closes, next idle check switches cleanly.
+  approvalOpen = false
+  for (const listener of ctx.listeners.get('agent/status') ?? []) listener({ agent, status: 'idle' })
+  assert.equal(await waitFor(() => switchesStarted === 1), true, 'after approval clears, idle switch proceeds')
+})
+
+test('checkLocal condensedUnmeasured respects activeWorkSignals below lines.hard and resumes switching once activity clears', async () => {
+  let approvalOpen = false
+  let switchesStarted = 0
+  let localContext = { size: 50_000, used: 38_000, compactions: 0 }
+
+  const ctx = fakeContext()
+  ctx.sessions = { flush: async () => {} }
+  ctx.workspaceRegistry = { archiveSession: async () => {} }
+  ctx.llm = {
+    resolveModelInfo: async () => ({ context: { contextWindow: 50_000 } }),
+  }
+
+  const bot = { id: 'b1', name: 'CliBot', sessionId: 's1', model: 'codex/gpt-5', segments: [] }
+  const session = {
+    id: 's1', seq: 2, header: { cwd: '/tmp/team' },
+    requestHeader: () => ({ config: { provider: 'codex', model: 'gpt-5' } }),
+    deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'run cli task' }], source: { kind: 'user' } }],
+    toolHistory: () => [],
+  }
+  const agent = {
+    id: 's1', status: 'idle', session,
+    whenIdle: async () => {},
+    runMaintenance: async fn => fn(AbortSignal.timeout(5_000)),
+    inbox: { nextStep: [], nextTurn: [] },
+    followup: () => {},
+    send: async () => {},
+  }
+  const rt = {
+    ctx, home: '/unused', config: { checkRatio: 0.7 }, // window=50k, check=35k, hard=47.5k
+    state: { bots: { b1: bot }, rooms: {}, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
+    warn: () => {}, load: async () => {}, save: async () => {}, readOnly: () => undefined,
+    botOf: id => rt.state.bots[id], roomOf: () => undefined, selfOf: () => 'b1',
+    chatOf: () => bot.sessionId, sessionOfRoom: () => undefined,
+    isBotSession: id => id === 's1' || id === 's2',
+    isLocalAgentRef: ref => String(ref).startsWith('codex/'),
+    isLocalAgentRoute: provider => provider === 'codex',
+    localAgentContext: id => (id === 's1' ? localContext : undefined),
+    localAgentAsk: async () => JSON.stringify({ action: 'compact', reason: 'still working' }),
+    localAgentCompact: async () => {
+      // Simulate CLI compaction whose post-compaction token size is temporarily unmeasured (undefined).
+      localContext = { size: 50_000, used: undefined, compactions: 1 }
+      return 'ok'
+    },
+    localAgentNote: async () => ['Goals', 'Constraints and preferences', 'Progress', 'Decisions', 'Facts to keep', 'Open threads', 'Next step', 'Where to look'].map(n => `## ${n}\n- ok`).join('\n\n'),
+    chatOwners: new Map([['s1', 'b1']]), groupOwners: new Map(), pastOwners: new Map(), roomOwners: new Map(),
+    live: new Map(), liveOf: () => ({}), teamTools: [], groupSessionsOf: () => [], unreadOf: () => [],
+    waitsForApproval: id => approvalOpen && id === 's1',
+    eventsBackwards: async function* (_sid, _sig, _pages, scan) {
+      yield { type: 'user/message', seq: 1, time: 1, data: { content: [{ type: 'text', text: 'run cli task' }], source: { kind: 'user' } } }
+      if (scan) scan.complete = true
+    },
+    resolveAgent: async () => agent,
+    createSession: async () => { switchesStarted += 1; return 's2' },
+    desiredModel: async () => 'codex/gpt-5', desiredEffort: async () => undefined,
+    selectSessionModel: async () => {}, applyPermission: async () => {}, ensureCapabilities: async () => {},
+    renewMemory: () => {}, moveSchedules: async () => {}, deliver: async () => {},
+    teamFolder: () => '/tmp/team', workDirOf: () => '/tmp/team', isFolder: async () => true,
+    roomProgress: new Map(),
+  }
+  installParts(rt)
+
+  // Step 1: idle check triggers CLI compaction which leaves `used: undefined` -> enters `condensedUnmeasured`.
+  for (const listener of ctx.listeners.get('agent/status') ?? []) listener({ agent, status: 'idle' })
+  assert.equal(await waitFor(() => localContext.compactions === 1), true, 'CLI compacted into condensedUnmeasured')
+  assert.equal(switchesStarted, 0)
+
+  // Step 2: CLI reports `used: 38_000` (>= check 35k, < hard 47.5k) WHILE approval is pending!
+  localContext = { size: 50_000, used: 38_000, compactions: 1 }
+  approvalOpen = true
+  for (const listener of ctx.listeners.get('agent/status') ?? []) listener({ agent, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal(switchesStarted, 0, 'condensedUnmeasured must NOT switch below lines.hard while approval is pending')
+
+  // Step 3: Approval clears -> condensedUnmeasured was preserved and now switches cleanly!
+  approvalOpen = false
+  for (const listener of ctx.listeners.get('agent/status') ?? []) listener({ agent, status: 'idle' })
+  assert.equal(await waitFor(() => switchesStarted === 1), true, 'after approval clears, condensedUnmeasured switches cleanly')
+})
+
 // -----------------------------------------------------------------------------
 // Fix 5a: writeCheckpoint shrinks oversized summary unconditionally (not only forSwitch)
 // -----------------------------------------------------------------------------

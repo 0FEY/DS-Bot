@@ -698,9 +698,21 @@ export function install(rt) {
       ? (Array.isArray(base.models) ? base.models : schemaDefault(section, ['models']) ?? [])
       : (Array.isArray(base.models) ? base.models : [])
     const number = (value, fallback) => (typeof value === 'number' && value > 0 ? value : fallback)
+    const explicitDefaultWindow = number(user.defaultContextWindow, number(base.defaultContextWindow, undefined))
+    const explicitDefaultMaxTokens = number(user.defaultMaxTokens, number(base.defaultMaxTokens, undefined))
     const defaults = family === 'deepseek'
-      ? { contextWindow: number(profile?.defaultContextWindow, DEEPSEEK_DEFAULTS.contextWindow), maxTokens: number(profile?.maxTokens, DEEPSEEK_DEFAULTS.maxTokens), input: DEEPSEEK_DEFAULTS.input }
-      : { contextWindow: number(profile?.defaultContextWindow, PI_AI_DEFAULTS.contextWindow), maxTokens: number(profile?.defaultMaxTokens, PI_AI_DEFAULTS.maxTokens), input: Array.isArray(profile?.defaultInput) && profile.defaultInput.length > 0 ? profile.defaultInput : PI_AI_DEFAULTS.input }
+      ? {
+          contextWindow: explicitDefaultWindow ?? number(profile?.defaultContextWindow, DEEPSEEK_DEFAULTS.contextWindow),
+          maxTokens: number(user.maxTokens, number(base.maxTokens, number(profile?.maxTokens, DEEPSEEK_DEFAULTS.maxTokens))),
+          input: DEEPSEEK_DEFAULTS.input,
+        }
+      : {
+          // DSH's llm-pi-ai schema fills 1,000,000 / 128,000 on `value` when neither
+          // user nor base declared defaults; surface DS Bot's conservative defaults instead.
+          contextWindow: explicitDefaultWindow ?? (profile?.defaultContextWindow !== 1_000_000 ? number(profile?.defaultContextWindow, PI_AI_DEFAULTS.contextWindow) : PI_AI_DEFAULTS.contextWindow),
+          maxTokens: explicitDefaultMaxTokens ?? (profile?.defaultMaxTokens !== 128_000 ? number(profile?.defaultMaxTokens, PI_AI_DEFAULTS.maxTokens) : PI_AI_DEFAULTS.maxTokens),
+          input: Array.isArray(profile?.defaultInput) && profile.defaultInput.length > 0 ? profile.defaultInput : PI_AI_DEFAULTS.input,
+        }
     const retry = fields.includes('retryPolicy') ? retryShapeOf(section, sectionPath(entry, 'retryPolicy')) : undefined
     const reasoningLevels = family === 'pi-ai' && declared ? reasoningLevelsOf(section) : []
     return {
