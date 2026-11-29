@@ -139,7 +139,6 @@ function docxBody(archive: Uint8Array) {
   unzip.register(UnzipInflate)
   for (let i = 0; i < archive.length; i += 8192) {
     unzip.push(archive.subarray(i, i + 8192), i + 8192 >= archive.length)
-    if (xml !== undefined) break
   }
   if (xml === undefined) throw new PreviewError('unreadable')
 

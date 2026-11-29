@@ -115,7 +115,7 @@ test('previews refuse invalid and oversized documents', async () => {
   assert.equal(requests.length, 1)
 })
 
-test('DOCX rejects duplicate word/document.xml entries and stops once body is read', async () => {
+test('DOCX previews read CDATA and reject duplicate word/document.xml entries in the same ZIP block', async () => {
   const doc = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t><![CDATA[Hello <CDATA>]]></w:t></w:r></w:p></w:body></w:document>'
   const single = zipSync({ 'word/document.xml': strToU8(doc) })
   assert.deepEqual(await preview({ name: 'cdata.docx', seq: 1 }, single), { kind: 'html', content: '<p>Hello &lt;CDATA&gt;</p>' })
@@ -138,6 +138,22 @@ test('DOCX rejects duplicate word/document.xml entries and stops once body is re
   dup.set(local, local.length)
   dup.set(firstEntry.subarray(cdOffset), local.length * 2)
   await assert.rejects(preview({ name: 'dup.docx', seq: 1 }, dup), (err: unknown) => err instanceof PreviewError && err.kind === 'unreadable')
+})
+
+test('DOCX rejects duplicate body entries in a later ZIP block', async () => {
+  const doc = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>One</w:t></w:r></w:p></w:body></w:document>'
+  const archive = Buffer.from(zipSync({
+    'word/document.xml': strToU8(doc),
+    'padding.bin': new Uint8Array(8192),
+    'word/document.xm2': strToU8(doc),
+  }, { level: 0 }))
+  const duplicate = 'word/document.xm2'
+  const local = archive.indexOf(duplicate)
+  const central = archive.indexOf(duplicate, local + duplicate.length)
+  assert.ok(local >= 8192 && central > local)
+  archive.write('word/document.xml', local)
+  archive.write('word/document.xml', central)
+  await assert.rejects(preview({ name: 'dup.docx', seq: 1 }, archive), (err: unknown) => err instanceof PreviewError && err.kind === 'unreadable')
 })
 
 test('HTML previews reject deeply nested trees, honor legacy Content-Type charset, and surface host errors', async () => {
