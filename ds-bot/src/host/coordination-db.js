@@ -2734,6 +2734,43 @@ export function openCoordinationDb({
     })
   }
 
+  // Repairs the waiting-with-nothing starvation invariant: a work left in `waiting`
+  // with zero open required waits must never sit there forever. One caller-side path
+  // (dropping an empty shell silently) closes a wait without waking the waiter, so the
+  // waiter is re-derived here exactly as `settleWork`/`resolveWait` do for loud closes:
+  // unread waking inbox content means something arrived it has not seen — requeue it;
+  // a foreground work with nothing unread simply yields back to `idle` (it belongs to
+  // the user's chat and must never dispatch a ghost turn); any other live work is
+  // requeued so it can finish and report instead of deadlocking its own parent.
+  // Works with any open required wait, non-waiting works and terminal works are untouched.
+  function unstarveWaitingWork(workId, { reason = 'waits_closed_silently' } = {}) {
+    nonEmptyString(workId, 'workId')
+    return transaction(() => {
+      const work = stmt.getWork.get(workId)
+      if (!work) throw new CoordinationError('coordination/not_found', `Work ${workId} not found`)
+      if (TERMINAL_WORK_STATUSES.has(work.status)) {
+        return { action: 'untouched', reason: 'work_terminal', work: mapWork(work) }
+      }
+      if (work.status !== 'waiting') {
+        return { action: 'untouched', reason: 'not_waiting', work: mapWork(work) }
+      }
+      const openRequired = stmt.countOpenRequiredWaits.get(workId).n
+      if (openRequired > 0) {
+        return { action: 'untouched', reason: 'still_waiting', work: mapWork(work) }
+      }
+      const ts = now()
+      const unreadWaking = stmt.hasUnreadWakingAfter.get(workId, 0)
+      if (unreadWaking !== undefined || work.kind !== 'foreground') {
+        db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, workId)
+        const refreshed = stmt.getWork.get(workId)
+        enqueueReadyInternal(refreshed, refreshed.kind === 'foreground' ? 'foreground' : refreshed.priority, reason, ts)
+        return { action: 'requeued', reason: unreadWaking !== undefined ? 'unread_inbox' : 'finish_unstarved', work: mapWork(refreshed) }
+      }
+      db.prepare("UPDATE works SET status = 'idle', updated_at = ? WHERE work_id = ?").run(ts, workId)
+      return { action: 'idled', reason: 'nothing_pending', work: mapWork(stmt.getWork.get(workId)) }
+    })
+  }
+
   // Idempotent migration of legacy state.json / inflight.json / api-runs.json into SQLite.
   function importLegacyState({
     state: legacyState,
@@ -2902,7 +2939,11 @@ export function openCoordinationDb({
           imOrigin: lw.imOrigin,
           privacyScoped: bot?.private === true || bot?.privacy === true,
           sessionId: resolvedSessionId,
-          meta: { migratedFrom: 'state.works', legacyWorkId: id, legacyState: lw.state ?? 'open', ...(Array.isArray(lw.results) && lw.results.length > 0 ? { legacyResults: lw.results } : {}) },
+          // A v1 work that handed part of itself on (`open` child ids) was mid-delegation,
+          // never bare exchange bookkeeping: the marker survives the migration so restart
+          // recovery can tell it apart from a contentless leaf shell even though v1 never
+          // stored the delegation text itself.
+          meta: { migratedFrom: 'state.works', legacyWorkId: id, legacyState: lw.state ?? 'open', ...(Array.isArray(lw.results) && lw.results.length > 0 ? { legacyResults: lw.results } : {}), ...(Array.isArray(lw.open) && lw.open.length > 0 ? { legacyOpenChildren: lw.open.filter(child => typeof child === 'string' && child !== '') } : {}) },
         })
         trackWork(res)
         if (lw.state === 'paused' && res.created) {
@@ -3421,6 +3462,7 @@ export function openCoordinationDb({
     recordProgressCheck,
     setCallDeliveryStatus,
     requeueInterruptedWork,
+    unstarveWaitingWork,
     importLegacyState,
     getWork,
     getWorkByRef,

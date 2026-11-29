@@ -18,14 +18,39 @@ const MAX_TITLE = 120
 const SCHEDULE_CHANGE_PREFIX = '[SCHEDULE CHANGE]'
 
 // `formatScheduleLocalTime` exists on dsh-schedule 0.2.2-rc.x; older optional installs
-// may lack it entirely. It is needed only to mirror DSH's own edit output shape, so the
-// no-op fast path falls back to a real edit whenever it cannot reproduce the formatting.
+// may lack it entirely, and in strict pnpm plugin isolation the dynamic import may not
+// resolve at all. The no-op fast path only needs to mirror DSH's own edit output shape,
+// so when the real formatter cannot be imported a local `Intl` reproduction of the exact
+// same shape (`YYYY-MM-DDTHH:mm:ss±HH:MM` in the record's zone) is used instead of
+// silently degrading back into a real notice-storming edit.
+const localFallbackFormatters = {
+  formatScheduleLocalTime(record, instant) {
+    const tzid = record?.kind === 'rrule' && typeof record.rrule === 'string'
+      ? /(?:^|\n)DTSTART(?:;[^:\n;]*)*;TZID=([^:\n;]+)/m.exec(record.rrule)?.[1]
+      : undefined
+    const timeZone = record?.kind === 'rrule'
+      ? (tzid ?? 'UTC')
+      : (typeof record?.timeZone === 'string' && record.timeZone !== '' ? record.timeZone : 'UTC')
+    const parts = Object.fromEntries(
+      new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+        hourCycle: 'h23', timeZoneName: 'longOffset',
+      }).formatToParts(new Date(instant))
+        .filter(part => part.type !== 'literal')
+        .map(part => [part.type, part.value]),
+    )
+    const offset = parts.timeZoneName === 'GMT' ? '+00:00' : parts.timeZoneName.slice(3)
+    return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${offset}`
+  },
+}
 let scheduleFmtPromise = null
 const scheduleFormatters = () => {
   if (scheduleFmtPromise === null) {
     scheduleFmtPromise = import('@deepseek-ai/dsh-schedule')
-      .then(mod => (typeof mod.formatScheduleLocalTime === 'function' ? mod : null))
-      .catch(() => null)
+      .then(mod => (typeof mod?.formatScheduleLocalTime === 'function' ? mod : localFallbackFormatters))
+      .catch(() => localFallbackFormatters)
   }
   return scheduleFmtPromise
 }
@@ -516,11 +541,10 @@ export function install(rt) {
       if (!hostWide(schedule)) return moveLegacySchedules(schedule, fromId, targetId, stopActivity)
       // Moving in place keeps the next firing and carries paused tasks forward too.
       for (const entry of await schedule.catalog()) {
+        // A task already delivering to the destination never shows up here: with
+        // `fromId !== targetId` its `sessionOf` is the target, not `fromId`, so the
+        // filter above already keeps it out — no separate skip is needed or reachable.
         if (entry.status === 'ended' || sessionOf(entry) !== fromId) continue
-        // A re-run of the same move (restart, chained migration, duplicate part switch)
-        // must not write anything for a task that already delivers to the destination:
-        // every edit fans out one [SCHEDULE CHANGE] notice per involved Session in DSH.
-        if (entry.target?.kind === 'session' && entry.target.sessionId === targetId) continue
         await schedule.edit({ id: entry.id, action: 'update', patch: { target: { kind: 'session', sessionId: targetId } } })
       }
     })
@@ -590,6 +614,14 @@ export function install(rt) {
   // before the tool runs; a patch that ends up empty never reaches the service at all.
   ctx.on('tools/execute', async function skipNoopScheduleEdits(exec, next) {
     if (exec.name !== 'schedule_edit' || service === null || !hostWide(service)) return next()
+    // The no-op fast path answers from cache instead of running the tool, so it must never
+    // bypass DSH's own caller authorization: a call without an Agent is `internal_error` in
+    // DSH, and a delegated subagent is refused as `subagent_session`. Both must reach the
+    // real tool unchanged.
+    const agent = exec.agent
+    if (agent === undefined || agent === null) return next()
+    const delegationDepth = Math.max(agent.session?.header?.delegationDepth ?? 0, agent.options?.subagentDepth ?? 0)
+    if (!Number.isSafeInteger(delegationDepth) || delegationDepth < 0 || delegationDepth > 0) return next()
     const args = exec.arguments
     if (args?.action !== 'update' || typeof args.id !== 'string' || args.id === '') return next()
     let entry
@@ -600,6 +632,10 @@ export function install(rt) {
       return next()
     }
     if (entry === undefined) return next()
+    // The optimistic lock is part of the write contract: a caller editing against a stale
+    // `updatedAt` must hit the real service so it gets `schedule_conflict` and nothing
+    // changes — even when every field it passed already matches the current record.
+    if (args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== (entry.updatedAt ?? null)) return next()
 
     const stripped = { ...args }
     let droppedAny = false
@@ -635,24 +671,30 @@ export function install(rt) {
 
     // Nothing in the patch would change: answer with the task as it stands, in the exact
     // shape DSH's own edit result takes, so the caller believes the write it asked for.
-    const mod = await scheduleFormatters()
-    if (mod === null) return next()
-    const { involvedSessionIds: _involved, createdAt: _created, executionActive: _execution, deliveryFloorEndsAt: _floor, lastDelivery, ...record } = entry
-    return {
-      isError: false,
-      value: {
-        ...record,
-        ...(typeof entry.scheduledAt === 'string'
-          ? { scheduledAtLocal: mod.formatScheduleLocalTime(entry, entry.scheduledAt) }
-          : {}),
-        ...(lastDelivery === undefined ? {} : {
-          lastDelivery: {
-            scheduledAt: lastDelivery.scheduledAt,
-            deliveredAt: lastDelivery.deliveredAt,
-            targetSessionId: lastDelivery.targetSessionId,
-          },
-        }),
-      },
+    // Any failure to reproduce that shape falls back to the real edit rather than risking
+    // a malformed cached answer.
+    try {
+      const mod = await scheduleFormatters()
+      if (mod === null) return next()
+      const { involvedSessionIds: _involved, createdAt: _created, executionActive: _execution, deliveryFloorEndsAt: _floor, lastDelivery, ...record } = entry
+      return {
+        isError: false,
+        value: {
+          ...record,
+          ...(typeof entry.scheduledAt === 'string'
+            ? { scheduledAtLocal: mod.formatScheduleLocalTime(entry, entry.scheduledAt) }
+            : {}),
+          ...(lastDelivery === undefined ? {} : {
+            lastDelivery: {
+              scheduledAt: lastDelivery.scheduledAt,
+              deliveredAt: lastDelivery.deliveredAt,
+              targetSessionId: lastDelivery.targetSessionId,
+            },
+          }),
+        },
+      }
+    } catch {
+      return next()
     }
   })
 
@@ -662,7 +704,8 @@ export function install(rt) {
   // Every notice already describes the task's CURRENT state and needs no action, so when
   // a newer notice for the same task arrives, pending older ones for it are obsolete and
   // are dropped here; reminders and messages of any other kind are never touched.
-  ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+  ctx.on('agent/inbox/inserted', ({ agent, message } = {}) => {
+    if (message === undefined || message === null) return
     const taskId = scheduleChangeTaskId(message)
     if (taskId === undefined) return
     const inbox = agent?.inbox

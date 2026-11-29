@@ -205,6 +205,34 @@ export function install(rt) {
 
   const wasReplyDelivered = (fromId, toId, replyTo) => deliveredReplyOf(fromId, toId, replyTo) !== undefined
 
+  // A reply that was WRITTEN but never confirmed delivered. Restart recovery must treat
+  // its delegation as real work in flight: the bytes exist in the ledger and only the
+  // delivery mark is missing, so the reply still goes out through the late-answer path.
+  // `state.exchanges` entries count as delivered the moment they migrate or land there.
+  function undeliveredReplyOf(fromId, toId, replyTo) {
+    if (typeof fromId !== 'string' || fromId === '' || typeof replyTo !== 'string' || replyTo === '') return undefined
+    const undeliveredIn = (a, b) => {
+      const { written, shown } = pairRecords(a, b)
+      for (const record of written.values()) {
+        if (record.from !== a || record.role !== 'reply' || record.replyTo !== replyTo) continue
+        if (shown.has(record.id)) continue
+        return record
+      }
+      return undefined
+    }
+    if (typeof toId === 'string' && toId !== '' && rt.botOf(fromId) !== undefined && rt.botOf(toId) !== undefined) {
+      return undeliveredIn(fromId, toId)
+    }
+    if (rt.botOf(fromId) !== undefined) {
+      for (const otherId of Object.keys(state.bots ?? {})) {
+        if (otherId === fromId) continue
+        const found = undeliveredIn(fromId, otherId)
+        if (found !== undefined) return found
+      }
+    }
+    return undefined
+  }
+
   function deliveredFailuresOf(fromId, toId, requestId, targetSessionId, parentWork) {
     if (typeof fromId !== 'string' || typeof toId !== 'string' || typeof requestId !== 'string' || requestId === '') return []
     if (rt.botOf(fromId) === undefined || rt.botOf(toId) === undefined) return []
@@ -494,6 +522,7 @@ export function install(rt) {
     exchangeOf,
     exchangeById,
     deliveredReplyOf,
+    undeliveredReplyOf,
     wasReplyDelivered,
     deliveredFailuresOf,
     wasFailureRequestDelivered,

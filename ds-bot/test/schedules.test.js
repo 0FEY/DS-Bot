@@ -804,7 +804,21 @@ test('on DSH 0.2.2 schedule_edit fields that change nothing are never written, s
   const before = schedule.edits.length
   const noop = await run({ id: "own", action: "update", title: "Mine", prompt: "do it", rrule: "DTSTART:20300101T000000Z\nRRULE:FREQ=DAILY", target: "this_session", active: true })
   assert.equal(noop.isError, false)
-  assert.equal(noop.value?.id ?? noop.value?.record?.id ?? 'own', 'own')
+  // The cached answer must be the exact ModelTask shape DSH's own edit returns: identity,
+  // timing with its localized rendering, target, status and revision — never a tautology.
+  assert.equal(noop.value.id, 'own')
+  assert.equal(noop.value.kind, 'rrule')
+  assert.equal(noop.value.title, 'Mine')
+  assert.equal(noop.value.prompt, 'do it')
+  assert.equal(noop.value.rrule, 'DTSTART:20300101T000000Z\nRRULE:FREQ=DAILY')
+  assert.equal(noop.value.scheduledAt, '2030-01-01T00:00:00.000Z')
+  assert.equal(typeof noop.value.scheduledAtLocal, 'string', 'ModelTask always carries the localized instant')
+  assert.match(noop.value.scheduledAtLocal, /^2030-01-01T00:00:00(?:\.\d+)?[+-]\d{2}:\d{2}$/, 'scheduledAtLocal is the same instant with a numeric zone offset')
+  assert.deepEqual(noop.value.target, { kind: 'session', sessionId: 'w2' })
+  assert.equal(noop.value.status, 'active')
+  assert.equal(noop.value.updatedAt, '2026-01-01T00:00:00.000Z')
+  assert.equal('involvedSessionIds' in noop.value, false, 'Host bookkeeping stays out of the model shape')
+  assert.equal('lastDelivery' in noop.value, false, 'no delivery yet means no lastDelivery')
   assert.equal(schedule.edits.length, before, 'a patch whose every field already matches must never reach schedule.edit')
 
   // 2) Pausing an already-paused task is a no-op too.
@@ -874,4 +888,74 @@ test('[SCHEDULE CHANGE] notices for the same task coalesce to the newest one in 
   assert.equal(afterDelete.filter(msg => msg?.id?.startsWith('n-task-1')).length, 1)
   assert.ok(afterDelete.includes(del))
   assert.equal(afterDelete.length, beforeDelete + 1 - 1, 'the obsolete update notice is removed, nothing else')
+})
+
+// The no-op fast path must never bypass DSH's own write contract: a stale expectedUpdatedAt
+// is a conflict even when every field matches, and a caller DSH would refuse (no Agent, or
+// a delegated subagent) must reach the real tool rather than getting a cached answer.
+const noopGateSetup = async (t) => {
+  const schedule = hostSchedule()
+  const { ctx, home, rt } = setup({ schedule })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  schedule.tasks.set('own', {
+    record: { id: 'own', kind: 'at', title: 'Mine', prompt: 'do it', scheduledAt: '2030-01-01T00:00:00.000Z' },
+    target: { kind: 'session', sessionId: 'w2' }, status: 'active', updatedAt: '2026-01-01T00:00:00.000Z',
+  })
+  const run = (args, agent) => {
+    const exec = {
+      name: 'schedule_edit', arguments: args,
+      ...(agent === undefined ? {} : { agent }),
+    }
+    return ctx.listeners.get('tools/execute').reduceRight((next, gate) => () => gate(exec, next), async () => {
+      const patch = {
+        ...(exec.arguments.title === undefined ? {} : { title: exec.arguments.title }),
+        ...(exec.arguments.prompt === undefined ? {} : { prompt: exec.arguments.prompt }),
+        ...(exec.arguments.active === undefined ? {} : { active: exec.arguments.active }),
+      }
+      const result = await schedule.edit({
+        id: exec.arguments.id,
+        action: exec.arguments.action,
+        patch,
+        ...(exec.arguments.expectedUpdatedAt === undefined ? {} : { expectedUpdatedAt: exec.arguments.expectedUpdatedAt }),
+      })
+      return { isError: false, value: result }
+    })()
+  }
+  const rootAgent = { id: 'w2', session: { id: 'w2', header: {} }, options: {}, ctx: { get: () => undefined } }
+  return { schedule, run, rootAgent }
+}
+
+test('on DSH 0.2.2 a stale expectedUpdatedAt is never answered from cache: the conflict reaches the service', async (t) => {
+  const { schedule, run, rootAgent } = await noopGateSetup(t)
+  // Every field matches the stored record, but the caller's version is stale: DSH's contract
+  // says schedule_conflict and nothing changes — the no-op path must not paper over it.
+  const result = await run({ id: 'own', action: 'update', title: 'Mine', prompt: 'do it', expectedUpdatedAt: '2025-12-31T00:00:00.000Z' }, rootAgent)
+  assert.equal(schedule.edits.length, 1, 'a stale write reaches the real service')
+  assert.equal(schedule.edits[0].expectedUpdatedAt, '2025-12-31T00:00:00.000Z', 'the optimistic-lock token passes through untouched')
+  assert.equal(result.value.code, 'schedule_conflict', 'the caller gets the conflict it must retry against')
+  // A matching version still takes the fast path as before.
+  const cached = await run({ id: 'own', action: 'update', title: 'Mine', prompt: 'do it', expectedUpdatedAt: '2026-01-01T00:00:00.000Z' }, rootAgent)
+  assert.equal(schedule.edits.length, 1, 'a fresh no-op write never reaches the service')
+  assert.equal(cached.value.id, 'own')
+})
+
+test('on DSH 0.2.2 the no-op fast path never answers callers DSH itself would refuse', async (t) => {
+  const { schedule, run } = await noopGateSetup(t)
+  // A delegated subagent cannot use scheduled tasks in DSH (`subagent_session`): it must
+  // reach the real tool, not a cached answer that pretends its write went through.
+  const subagent = { id: 'w2-child', session: { id: 'w2-child', header: { delegationDepth: 1 } }, options: {}, ctx: { get: () => undefined } }
+  const before = schedule.edits.length
+  const sub = await run({ id: 'own', action: 'update', title: 'Mine', prompt: 'do it' }, subagent)
+  assert.equal(schedule.edits.length, before + 1, 'a subagent call reaches the real service (which refuses it there)')
+  assert.equal(sub.value.code !== 'schedule_not_found' || 'kind' in sub.value || sub.value.id === 'own', true, 'the result is whatever the real service answers, never the cached no-op')
+
+  // Depth from runtime options counts exactly like the session header in DSH.
+  const optionDepth = { id: 'w2-child2', session: { id: 'w2-child2', header: {} }, options: { subagentDepth: 1 }, ctx: { get: () => undefined } }
+  await run({ id: 'own', action: 'update', title: 'Mine', prompt: 'do it' }, optionDepth)
+  assert.equal(schedule.edits.length, before + 2, 'runtime subagentDepth is honored the same way')
+
+  // A call without any Agent is an internal error in DSH, never a cached success.
+  await run({ id: 'own', action: 'update', title: 'Mine', prompt: 'do it' }, undefined)
+  assert.equal(schedule.edits.length, before + 3, 'an agent-less call reaches the real service')
 })

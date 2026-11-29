@@ -448,7 +448,7 @@ test('a work that still waits for what it handed on stays waiting and is not pre
   const first = await start(home)
   const request = await askWriter(first)
   const parentId = request.source.coordWorkId
-  first.rt.openWork('y1', { from: 'b', to: 'c', parent: parentId, toSession: 'c', goal: 'Review the handed-on part' })
+  first.rt.openWork('y1', { from: 'b', to: 'c', parent: parentId, toSession: 'c' })
   assert.equal(first.rt.waitsWork(parentId), true)
 
   // Writer's turn ends while y1 is still open -> dsh-adapter yields parent work to `waiting`, NOT `done`!

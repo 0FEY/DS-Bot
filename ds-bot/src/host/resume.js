@@ -136,7 +136,24 @@ export function install(rt) {
   // turn, and settling it loudly would spam the caller with a meaningless restart notice.
   // Whatever was truly delivered to the target Session still returns through the normal
   // late-answer path, so dropping the shell silently loses nothing.
-  const emptyWorkShell = (coordDb, work) => {
+  // Shell classification has two layers:
+  //
+  // `baseShellEvidence` carries every unconditional guard: user-visible state (title,
+  // work reference, pause detail, recovered content), proof bytes once moved (delivery
+  // keys, turns, consumed or delivered rows, started timestamp, any delivery attempt),
+  // inbox content, legacy undelivered replies, live bot-task references, and every kind
+  // of wait that is not caller-side bookkeeping (a question or approval it asked, a
+  // secret it waits for, an ask directed at it). A work failing any of these is REAL.
+  //
+  // Chain guards are the second layer, and they are relational: a child of a
+  // non-foreground parent is a delegation stage and never bare bookkeeping — UNLESS the
+  // parent is itself nothing but a shell. That recursion cannot be resolved one work at
+  // a time (an outer shell's wait on its inner shell protects the inner one while the
+  // inner one's open call protects the outer one: a cyclic deadlock of evidence), so the
+  // sweep classifies the whole active work set as a fixed point instead: candidates
+  // start as every base-empty work, and any candidate chained to REAL work is promoted
+  // out until nothing moves.
+  const baseShellEvidence = (coordDb, work) => {
     if (work === undefined || work === null) return false
     if (work.kind === 'foreground') return false
     if (work.roomId !== undefined && work.roomId !== null) return false
@@ -152,9 +169,16 @@ export function install(rt) {
     if (typeof work.title === 'string' && work.title.trim() !== '') return false
     // Recovered legacy results are content, so a work carrying them is never empty.
     if (Array.isArray(work.meta?.legacyResults) && work.meta.legacyResults.length > 0) return false
+    // A v1 work recorded mid-delegation (it had handed part of itself on) is never bare
+    // bookkeeping: its meaning lives in the chain below it, which v1 stored structurally.
+    if (Array.isArray(work.meta?.legacyOpenChildren) && work.meta.legacyOpenChildren.length > 0) return false
     // A work a user-started task directly waits on is a durable, user-visible commitment:
     // dropping it silently would leave the task hanging or misreport what it asked for.
     if (typeof work.parentWorkId === 'string' && work.parentWorkId.startsWith('task:')) return false
+    // A user-facing work reference or any attempted delivery is durable bookkeeping the
+    // caller may quote back; contentless rows never carry either.
+    if (typeof work.workRef === 'string' && work.workRef !== '') return false
+    if ((work.deliveryAttempt ?? 0) > 0) return false
     // Any evidence a delivery was started or content was consumed means real bytes once
     // moved: inbox rows may have been compacted away since, so such a work is never a shell.
     if (typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') return false
@@ -163,12 +187,26 @@ export function install(rt) {
     if (work.startedAt !== undefined && work.startedAt !== null) return false
     try {
       if (coordDb.listInbox(work.workId, { limit: 1 }).length > 0) return false
-      if (coordDb.listCalls({ parentWorkId: work.workId, status: 'open', limit: 1 }).length > 0) return false
-      // A work with any open wait row (an ask it asked, a question, an approval, a secret)
-      // is genuinely in flight; a shell waits for nothing of its own.
-      if (coordDb.listWaits({ workId: work.workId, status: 'open', limit: 1 }).length > 0) return false
+      // An open ask directed AT this work is live engagement from its caller: the asker
+      // awaits an answer only this work can give, so it is never empty.
+      if (coordDb.listWaits({ targetWorkId: work.workId, kind: 'ask', status: 'open', limit: 1 }).length > 0) return false
+      // Every non-call wait of its own (an ask it asked, a question, an approval, a secret)
+      // is genuine engagement; call waits are caller-side bookkeeping decided relationally.
+      if (coordDb.listWaits({ workId: work.workId, status: 'open', limit: 20 }).some(wait => wait.kind !== 'call')) return false
     } catch {
       return false
+    }
+    // A migrated legacy exchange whose reply was written but never delivered is real work
+    // in flight: its bytes exist in the pair ledger and still go out through the late-answer
+    // path, so its bookkeeping row is never bare.
+    const legacyId = work.meta?.migratedFrom === 'state.works' ? work.meta?.legacyWorkId : undefined
+    if (typeof legacyId === 'string' && legacyId !== '') {
+      try {
+        const caller = coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: 1 })[0]?.callerBotId
+        if (typeof caller === 'string' && caller !== '' && rt.undeliveredReplyOf?.(work.botId, caller, legacyId) !== undefined) return false
+      } catch {
+        return false
+      }
     }
     for (const bot of Object.values(rt.state?.bots ?? {})) {
       for (const task of bot?.tasks ?? []) {
@@ -182,9 +220,126 @@ export function install(rt) {
     return true
   }
 
+  // Single-work conservative check for the interrupted-work loop: chain protection is
+  // unconditional here (any non-foreground caller or open child involvement protects),
+  // because the sweep has already collapsed nested bookkeeping chains as a fixed point.
+  const emptyWorkShell = (coordDb, work) => {
+    if (!baseShellEvidence(coordDb, work)) return false
+    try {
+      if (coordDb.listCalls({ parentWorkId: work.workId, status: 'open', limit: 1 }).length > 0) return false
+      if (coordDb.listWaits({ workId: work.workId, status: 'open', limit: 1 }).length > 0) return false
+      if (typeof work.parentWorkId === 'string' && work.parentWorkId !== '' && !work.parentWorkId.startsWith('fg:')) return false
+      for (const call of coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: 2 })) {
+        const parent = coordDb.getWork(call.parentWorkId)
+        if (parent !== undefined && parent.kind !== 'foreground') return false
+      }
+    } catch {
+      return false
+    }
+    return true
+  }
+
+  // Fixed-point classification of every empty shell in the active work set. Candidates
+  // are the base-empty works; a candidate is promoted back to REAL while any of these
+  // holds: its non-foreground parent is real (a delegation stage), a non-foreground
+  // caller waiting on it is real, its own call wait targets a real child, or one of its
+  // open child calls reaches a real child. Shells chained only to other shells stay
+  // candidates and collapse together bottom-up.
+  const collectEmptyShells = (coordDb) => {
+    const works = coordDb.listWorks({ activeOnly: true, limit: 1000 })
+    const byId = new Map(works.map(work => [work.workId, work]))
+    const candidates = new Set()
+    for (const work of works) {
+      try {
+        if (baseShellEvidence(coordDb, work)) candidates.add(work.workId)
+      } catch { /* a work the check cannot read is never a shell */ }
+    }
+    const real = workId => {
+      if (workId === undefined || workId === null || workId === '') return false
+      // A terminal or unknown work protects nothing: the chain over it is already closed.
+      // Everything else live that is not itself a bare candidate counts as real — including
+      // the migration's v1 delegation rows, whose `waiting` state IS their content: the
+      // chain tie always breaks toward keeping a live delegation, never toward collapsing
+      // one into silence.
+      return byId.has(workId) && !candidates.has(workId)
+    }
+    let moved = true
+    while (moved) {
+      moved = false
+      for (const workId of [...candidates]) {
+        const work = byId.get(workId)
+        if (work === undefined) { candidates.delete(workId); continue }
+        let protective = false
+        try {
+          // A work interrupted in any way is evidence of life down-chain: a candidate
+          // waiting on it is watching real bytes move, so it is never bare bookkeeping.
+          const liveChild = targetId => {
+            if (targetId === undefined || targetId === null) return false
+            const target = byId.get(targetId)
+            if (target === undefined) return false
+            if (!candidates.has(targetId)) return true
+            // A candidate child counts as life when it is genuinely in flight itself:
+            // running or queued works are mid-delivery, never resting bookkeeping.
+            return target.status === 'running' || target.status === 'queued'
+          }
+          // A non-foreground delegation parent that is itself real.
+          if (typeof work.parentWorkId === 'string' && work.parentWorkId !== '' && !work.parentWorkId.startsWith('fg:') && real(work.parentWorkId)) {
+            protective = true
+          }
+          if (!protective) {
+            for (const call of coordDb.listCalls({ childWorkId: workId, status: 'open', limit: 5 })) {
+              const caller = byId.get(call.parentWorkId) ?? coordDb.getWork(call.parentWorkId)
+              if (caller !== undefined && caller.kind !== 'foreground' && real(caller.workId)) { protective = true; break }
+            }
+          }
+          // Own call waits or child calls reaching live works are genuine delegations.
+          if (!protective) {
+            for (const wait of coordDb.listWaits({ workId, kind: 'call', status: 'open', limit: 20 })) {
+              if (liveChild(wait.targetWorkId)) { protective = true; break }
+            }
+          }
+          if (!protective) {
+            for (const call of coordDb.listCalls({ parentWorkId: workId, status: 'open', limit: 20 })) {
+              if (liveChild(call.childWorkId)) { protective = true; break }
+            }
+          }
+        } catch {
+          protective = true
+        }
+        if (protective) {
+          candidates.delete(workId)
+          moved = true
+        }
+      }
+    }
+    return candidates
+  }
+
+  // Repair one caller a dropped shell hung under: the silent settle closes the caller's
+  // call wait without waking anyone, so a caller left in `waiting` with nothing left to
+  // wait for is un-starved here — requeued when real content (e.g. a sibling child that
+  // finished) already landed unread in its inbox, requeued so it can finish and report
+  // upstream when it is itself a delegation, or yielded back to `idle` when a foreground
+  // work truly has nothing pending. A foreground work must never ghost-dispatch over a
+  // shell that carried nothing, and nothing may sit in `waiting` with zero open waits.
+  const unstarveCaller = (coordDb, workId) => {
+    try {
+      coordDb.unstarveWaitingWork(workId, { reason: 'empty_shell_dropped' })
+    } catch (error) {
+      rt.warn?.('ds-bot: un-starving caller %s failed: %s', workId, error?.message ?? error)
+    }
+  }
+
   // Silently retire one empty shell: the call closes without waking or notifying anyone,
   // exactly as if the never-received exchange had never been tracked.
   const dropEmptyShell = (coordDb, work) => {
+    // The callers are read BEFORE the settle closes the calls and their waits.
+    let callerIds = []
+    try {
+      callerIds = new Set(coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: 20 }).map(call => call.parentWorkId).filter(Boolean))
+    } catch {
+      callerIds = []
+    }
     try {
       const res = coordDb.settleWork({
         workId: work.workId,
@@ -194,17 +349,42 @@ export function install(rt) {
         summary: '',
         error: { code: 'coordination/empty_shell', message: 'Empty work shell dropped silently on restart' },
       })
-      return res?.settled === true
+      const droppedNow = res?.settled === true
+      if (droppedNow) {
+        for (const callerId of callerIds) unstarveCaller(coordDb, callerId)
+      }
+      return droppedNow
     } catch (error) {
       rt.warn?.('ds-bot: dropping empty work shell %s failed: %s', work.workId, error?.message ?? error)
       return false
     }
   }
 
+  // Drops every shell the fixed point found, bottom-up (deepest nesting first) so each
+  // caller is un-starved exactly once and no parent is requeued for a child that is
+  // itself about to be dropped. One pass suffices: the fixed point already accounted for
+  // every layer, and the un-starving step never creates new shells — it either idles a
+  // foreground work or requeues a real one so its result can finish upstream.
   const sweepEmptyWorkShells = (coordDb) => {
+    const shells = collectEmptyShells(coordDb)
+    if (shells.size === 0) return 0
+    const depthOf = (workId) => {
+      let depth = 0
+      let current = coordDb.getWork(workId)
+      const seen = new Set()
+      while (current?.parentWorkId && shells.has(current.parentWorkId) && !seen.has(current.workId)) {
+        seen.add(current.workId)
+        depth += 1
+        current = coordDb.getWork(current.parentWorkId)
+      }
+      return depth
+    }
+    const ordered = [...shells]
+      .map(workId => coordDb.getWork(workId))
+      .filter(work => work !== undefined)
+      .sort((a, b) => depthOf(b.workId) - depthOf(a.workId))
     let dropped = 0
-    for (const work of coordDb.listWorks({ activeOnly: true, limit: 1000 })) {
-      if (!emptyWorkShell(coordDb, work)) continue
+    for (const work of ordered) {
       if (dropEmptyShell(coordDb, work)) dropped += 1
     }
     return dropped
@@ -316,6 +496,9 @@ export function install(rt) {
                 resolution: { reason: 'host_restarted' },
                 wake: false,
               })
+              // The cancelled wait leaves nothing to wait for: requeue the work when real
+              // content is already unread in its inbox, or un-starve it from `waiting` so it
+              // never deadlocks with zero open required waits.
               const openReq = coordDb.listWaits({ workId: wait.workId, status: 'open', limit: 20 })
                 .filter(item => item.required)
               if (openReq.length === 0) {
@@ -324,6 +507,8 @@ export function install(rt) {
                   const unreadWaking = coordDb.listInbox(wait.workId, { unreadOnly: true, includeNotes: false, limit: 1 })
                   if (unreadWaking.length > 0) {
                     coordDb.requeueInterruptedWork(wait.workId, { reason: 'orphan_approval_cleared' })
+                  } else if (work.status === 'waiting') {
+                    coordDb.unstarveWaitingWork(wait.workId, { reason: 'orphan_approval_cleared' })
                   }
                 }
               }
@@ -429,10 +614,18 @@ export function install(rt) {
           autoSettle: true,
         })
         // `reconcileDeliveryStatus` requeues works whose delivery never started (or whose
-        // turn aborted before consuming anything). For an empty shell that requeue would be
-        // a contentless ghost turn, so it is dropped silently instead; a genuinely completed
-        // shell still settles through `autoSettle` above with its recovered D2 reply text.
-        if (reconciled.action === 'requeue' && emptyWorkShell(coordDb, reconciled.work ?? work)) {
+        // turn aborted before consuming anything) — and clears `active_delivery_key` /
+        // `active_turn` while doing so. Emptiness must therefore be judged on the work as
+        // it was BEFORE reconciliation cleared its delivery evidence: a work that once
+        // carried a delivery key or turn, or whose delivery consumed anything, is never a
+        // shell, whatever the reconciled row now looks like. For a genuinely bare shell the
+        // requeue would be a contentless ghost turn, so it is dropped silently instead; a
+        // genuinely completed shell still settles through `autoSettle` above with its
+        // recovered D2 reply text.
+        const hadDeliveryEvidence = deliveryStatus?.consumed === true
+          || (typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '')
+          || Number.isInteger(work.activeTurn)
+        if (reconciled.action === 'requeue' && !hadDeliveryEvidence && emptyWorkShell(coordDb, reconciled.work ?? work)) {
           dropEmptyShell(coordDb, reconciled.work ?? work)
           continue
         }
