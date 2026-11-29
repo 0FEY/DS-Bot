@@ -1718,6 +1718,11 @@ export function install(rt) {
   }
   const seenOfAsync = async (sessionId) => {
     if (seenTimes.has(sessionId)) return seenTimes.get(sessionId)
+    const inflight = snapshotOps.get(safeId(sessionId))
+    if (inflight !== undefined) {
+      await inflight
+      if (seenTimes.has(sessionId)) return seenTimes.get(sessionId)
+    }
     try {
       const time = (await readFile(seenPath(sessionId), 'utf8')).trim()
       if (time !== '') seenTimes.set(sessionId, time)
@@ -1808,7 +1813,17 @@ export function install(rt) {
     if (existsSync(path)) {
       const snap = sectionRead(path)
       if (snap.text !== '' && (snap.text.includes(OWN_HEADING) || snap.text.includes(GROUP_HEADING)) && holds(snap.text)) {
-        if (snap.failed === undefined) frozen.set(sessionId, snap.text)
+        if (snap.failed === undefined) {
+          frozen.set(sessionId, snap.text)
+          const stem = safeId(sessionId)
+          if (snapshotOps.has(stem) && rt.readOnly() === undefined) {
+            void withSnapshotWrite(sessionId, async () => {
+              if (rt.readOnly() === undefined && frozen.get(sessionId) === snap.text) {
+                await writeText(path, snap.text).catch(() => {})
+              }
+            })
+          }
+        }
         return snap.text
       }
     }
@@ -1823,14 +1838,22 @@ export function install(rt) {
     const kept = frozen.get(sessionId)
     if (kept !== undefined && (kept.includes(OWN_HEADING) || kept.includes(GROUP_HEADING)) && holds(kept)) return kept
     const path = snapshotPath(sessionId)
-    if (await existsAsync(path)) {
-      const snap = await sectionReadAsync(path)
-      if (snap.text !== '' && (snap.text.includes(OWN_HEADING) || snap.text.includes(GROUP_HEADING)) && holds(snap.text)) {
-        if (snap.failed === undefined) frozen.set(sessionId, snap.text)
-        return snap.text
+    // Coordinate with `snapshotOps` / `activeSnapshotWrites` so a re-activated session
+    // reusing an old `.md` waits for any in-flight `pruneSnapshotsAsync` op on its sid
+    // (or prevents a queued prune from unlinking it mid-read) and falls back cleanly if
+    // the file was already unlinked.
+    return await withSnapshotWrite(sessionId, async () => {
+      const cached = frozen.get(sessionId)
+      if (cached !== undefined && (cached.includes(OWN_HEADING) || cached.includes(GROUP_HEADING)) && holds(cached)) return cached
+      if (await existsAsync(path)) {
+        const snap = await sectionReadAsync(path)
+        if (snap.text !== '' && (snap.text.includes(OWN_HEADING) || snap.text.includes(GROUP_HEADING)) && holds(snap.text)) {
+          if (snap.failed === undefined) frozen.set(sessionId, snap.text)
+          return snap.text
+        }
       }
-    }
-    return memoryRulesSection(bot)
+      return memoryRulesSection(bot)
+    })
   }
   // The Session's next render freezes the memory as it is then.
   function renewMemory(sessionId) {
@@ -2189,6 +2212,17 @@ export function install(rt) {
     })
   }
 
+  const SNAPSHOT_READ_ATTEMPTS = 3
+  const snapshotStatAsync = async (path) => {
+    try {
+      const s = await stat(path, { bigint: true })
+      return `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`
+    } catch (error) {
+      if (error?.code === 'ENOENT') return ''
+      return null
+    }
+  }
+
   async function ownSnapshotAsync(agent, bot, decision, historyOf) {
     if ((await sectionForAsync(agent.id)).includes(OWN_HEADING)) return undefined
     const epoch = contextRuntime.epochOf(agent.id)
@@ -2197,16 +2231,28 @@ export function install(rt) {
       ? historyOf()
       : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
     if (history.some(message => isOwnMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
-    // Serialize pending check + journal cursor + snapshot body read through the same
-    // `queued` chain as `publish()` and `recover()`, so an initial snapshot can never
-    // freeze uncommitted MEMORY.md edits while a write's journal/pending state is in flight.
+    // Serialize within this runtime via `queued()` AND bracket the read with
+    // pre/post `pendingChangeAsync()` + `MEMORY.md` stat checks so even a read-only
+    // runtime sharing disk with another writer runtime can never freeze an
+    // uncommitted `MEMORY.md` edit whose `pending.json` appeared mid-read.
     const result = await queued(async () => {
-      const pending = await pendingChangeAsync()
-      if (pending.pending === true || pending.failed === true) return { pending }
+      const ownPaths = [join(dirOf(ownScope(bot.id)), MAIN), join(dirOf(TEAM), MAIN)]
       const ownKeys = new Set([scopeKey(ownScope(bot.id)), scopeKey(TEAM)])
-      const cursor = await cursorBeforeReadAsync(ownKeys, await botJournalPathsAsync(bot.id))
-      const own = await ownMemoryBodyAsync(bot)
-      return { cursor, own }
+      for (let attempt = 0; attempt < SNAPSHOT_READ_ATTEMPTS; attempt += 1) {
+        const pendingBefore = await pendingChangeAsync()
+        if (pendingBefore.pending === true || pendingBefore.failed === true) return { pending: pendingBefore }
+        const statsBefore = await Promise.all(ownPaths.map(snapshotStatAsync))
+        const cursor = await cursorBeforeReadAsync(ownKeys, await botJournalPathsAsync(bot.id))
+        const own = await ownMemoryBodyAsync(bot)
+        const pendingAfter = await pendingChangeAsync()
+        if (pendingAfter.pending === true || pendingAfter.failed === true) return { pending: pendingAfter }
+        if (own.failed) return { cursor, own }
+        const statsAfter = await Promise.all(ownPaths.map(snapshotStatAsync))
+        if (statsBefore.every((before, i) => before !== null && before === statsAfter[i])) {
+          return { cursor, own }
+        }
+      }
+      return { pending: { unstable: true } }
     })
     if (result.pending !== undefined) {
       if (result.pending.pending === true) void recover().catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
@@ -2241,11 +2287,23 @@ export function install(rt) {
       : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
     if (history.some(message => isGroupMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
     const result = await queued(async () => {
-      const pending = await pendingChangeAsync()
-      if (pending.pending === true || pending.failed === true) return { pending }
-      const groupCursor = await cursorBeforeReadAsync(new Set([scopeKey(groupScope(roomId))]), [journalPath])
-      const group = await groupSectionAsync(roomId, bot)
-      return { groupCursor, group }
+      const groupMainPath = join(dirOf(groupScope(roomId)), MAIN)
+      const groupKeys = new Set([scopeKey(groupScope(roomId))])
+      for (let attempt = 0; attempt < SNAPSHOT_READ_ATTEMPTS; attempt += 1) {
+        const pendingBefore = await pendingChangeAsync()
+        if (pendingBefore.pending === true || pendingBefore.failed === true) return { pending: pendingBefore }
+        const statBefore = await snapshotStatAsync(groupMainPath)
+        const groupCursor = await cursorBeforeReadAsync(groupKeys, [journalPath])
+        const group = await groupSectionAsync(roomId, bot)
+        const pendingAfter = await pendingChangeAsync()
+        if (pendingAfter.pending === true || pendingAfter.failed === true) return { pending: pendingAfter }
+        if (group.failed) return { groupCursor, group }
+        const statAfter = await snapshotStatAsync(groupMainPath)
+        if (statBefore !== null && statBefore === statAfter) {
+          return { groupCursor, group }
+        }
+      }
+      return { pending: { unstable: true } }
     })
     if (result.pending !== undefined) {
       if (result.pending.pending === true) void recover().catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))

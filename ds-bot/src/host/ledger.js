@@ -9,8 +9,8 @@
 // readers that draw a conversation can stay synchronous. Writes go out in order, one
 // queue per book. A window that only reads the team follows the file another host
 // writes: it reads a book again when the file has grown.
-import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs'
-import { appendFile, mkdir, open as openFile, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { closeSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFile, link, mkdir, open as openFile, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { replaceFile } from './files.js'
@@ -35,6 +35,62 @@ async function eachLimited(items, limit, work) {
     }
   }
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane))
+}
+
+// Kernel-atomic non-overwriting file creation for first-time ledger book imports:
+// writes the complete book to a unique temp file, then hardlinks it into place so
+// neither sync `open()` nor async `openAsync()` can ever clobber an existing book
+// or an in-flight `append()`. Falls back to `flag: 'wx'` only on filesystems where
+// hardlinks are unsupported. Returns `true` if this call created `target`, or
+// `false` if `target` already existed (`EEXIST`).
+const LINK_UNSUPPORTED = new Set(['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM'])
+
+function createExclusiveSync(target, text) {
+  const temp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+  try {
+    writeFileSync(temp, text, 'utf8')
+    try {
+      linkSync(temp, target)
+      return true
+    } catch (error) {
+      if (error?.code === 'EEXIST') return false
+      if (!LINK_UNSUPPORTED.has(error?.code)) throw error
+      try {
+        writeFileSync(target, text, { encoding: 'utf8', flag: 'wx' })
+        return true
+      } catch (wxError) {
+        if (wxError?.code === 'EEXIST') return false
+        throw wxError
+      }
+    }
+  } finally {
+    try { unlinkSync(temp) } catch {}
+  }
+}
+
+async function createExclusiveAsync(target, text, check = () => {}) {
+  const temp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+  try {
+    await writeFile(temp, text, 'utf8')
+    check()
+    try {
+      await link(temp, target)
+      return true
+    } catch (error) {
+      if (error?.code === 'EEXIST') return false
+      if (!LINK_UNSUPPORTED.has(error?.code)) throw error
+      check()
+      try {
+        await writeFile(target, text, { encoding: 'utf8', flag: 'wx' })
+        return true
+      } catch (wxError) {
+        if (wxError?.code === 'EEXIST') return false
+        throw wxError
+      }
+    }
+  } finally {
+    await unlink(temp).catch(() => {})
+  }
 }
 
 // A file name for a book: readable when the id is plain, hashed when it is not.
@@ -230,13 +286,32 @@ export function install(rt) {
         if (canWrite) {
           try {
             mkdirSync(dir, { recursive: true })
-            const temp = `${pathOf(book)}.${process.pid}.tmp`
-            writeFileSync(temp, records.map(record => `${JSON.stringify(record)}\n`).join(''), 'utf8')
-            renameSync(temp, pathOf(book))
-            const writtenStat = statOf(book)
-            size = writtenStat?.size ?? -1
-            ino = writtenStat?.ino ?? 0
-            dev = writtenStat?.dev ?? 0
+            const payload = records.map(record => `${JSON.stringify(record)}\n`).join('')
+            if (createExclusiveSync(pathOf(book), payload)) {
+              const writtenStat = statOf(book)
+              size = writtenStat?.size ?? -1
+              ino = writtenStat?.ino ?? 0
+              dev = writtenStat?.dev ?? 0
+            } else {
+              // Another path created the book concurrently; discard temp import and
+              // read the canonical on-disk book file instead.
+              let rereadFd
+              try {
+                rereadFd = openSync(pathOf(book), 'r')
+                const rereadStat = fstatSync(rereadFd)
+                ino = rereadStat.ino
+                dev = rereadStat.dev
+                buf = readFileSync(rereadFd)
+                size = buf.length
+                text = buf.toString('utf8')
+                records = parseBook(text)
+              } catch (rereadError) {
+                if (rereadError?.code !== 'ENOENT') rt.warn('ds-bot: ledger %s could not be read: %s', book, rereadError?.message ?? rereadError)
+                records = []
+              } finally {
+                if (rereadFd !== undefined) try { closeSync(rereadFd) } catch {}
+              }
+            }
           } catch (error) {
             rt.warn('ds-bot: ledger %s could not be started from earlier messages: %s', book, error?.message ?? error)
           }
@@ -284,12 +359,8 @@ export function install(rt) {
     const inflight = opening.get(book)
     if (inflight !== undefined) return inflight
     const gen = dropGen.get(book) ?? 0
-    const startWriting = writing.get(book)
     const job = (async () => {
       const currentKnown = books.get(book)
-      const startSize = currentKnown?.size ?? -1
-      const startCount = currentKnown?.records.length ?? 0
-      const startRecords = currentKnown?.records
       const writableNow = writes()
       if (currentKnown !== undefined && writableNow && !currentKnown.readOnly) {
         touch(book, currentKnown)
@@ -374,14 +445,24 @@ export function install(rt) {
               evict(book)
               return currentKnown
             }
+            // Host transitioned to writable or cache entry was replaced/evicted while
+            // closing the tail handle: fall through to a fresh full read below instead
+            // of returning the stale read-only entry.
           }
         }
       }
       if (disposed || (dropGen.get(book) ?? 0) !== gen) return emptyEntry()
+      const fullWritable = writes()
       const preFullKnown = books.get(book)
+      if (preFullKnown !== undefined && fullWritable && !preFullKnown.readOnly) {
+        touch(book, preFullKnown)
+        evict(book)
+        return preFullKnown
+      }
       const preFullSize = preFullKnown?.size ?? -1
       const preFullCount = preFullKnown?.records.length ?? 0
       const preFullRecords = preFullKnown?.records
+      const preFullWriting = writing.get(book)
       let buf
       let text
       let size = -1
@@ -403,18 +484,25 @@ export function install(rt) {
       }
       if (disposed || (dropGen.get(book) ?? 0) !== gen) return emptyEntry()
       // If a synchronous open/append/prepend/mergeRecords populated or mutated this book
-      // (including in-place tail growth on the same cache entry) while we read, keep the live entry.
-      const racedWithEntry = (live) => {
+      // (including in-place tail growth on the same cache entry) while we read, keep the
+      // live entry — unless a read-only→writable transition invalidated it.
+      const racedFull = (live) => {
         if (live === undefined) return false
-        if (live !== currentKnown) return true
-        if (live === preFullKnown && (live.size !== preFullSize || live.records !== preFullRecords || live.records.length !== preFullCount)) return true
-        if ((live.size > startSize || live.records !== startRecords || live.records.length > startCount)
-          && (size < 0 || (live.ino === ino && live.dev === dev && live.size >= size))) return true
+        if (live !== preFullKnown) return true
+        if (live.size !== preFullSize || live.records !== preFullRecords || live.records.length !== preFullCount) return true
         return false
       }
+      const liveFallback = (live) => {
+        if (live !== undefined) {
+          const canWriteNow = writes()
+          if (canWriteNow && !live.readOnly) return live
+          if (!canWriteNow && live.readOnly && writes() === fullWritable) return live
+        }
+        return open(book)
+      }
       const raced = books.get(book)
-      if (racedWithEntry(raced) || writing.get(book) !== startWriting || writes() !== writableNow) {
-        return raced ?? open(book)
+      if (racedFull(raced) || writing.get(book) !== preFullWriting || writes() !== fullWritable) {
+        return liveFallback(raced)
       }
       let records = text === undefined ? [] : parseBook(text)
       let ranImport = false
@@ -425,10 +513,11 @@ export function install(rt) {
         const imported = importers.get(prefix)?.(book)
         if (imported !== undefined && imported.length > 0) {
           records = imported
-          if (writableNow) {
+          if (fullWritable) {
             ranImport = true
+            const payload = records.map(record => `${JSON.stringify(record)}\n`).join('')
             const importRun = (writing.get(book) ?? Promise.resolve()).then(async () => {
-              if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedWithEntry(books.get(book))) {
+              if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedFull(books.get(book))) {
                 importAborted = true
                 return
               }
@@ -436,38 +525,26 @@ export function install(rt) {
                 importAborted = true
                 return
               }
-              if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedWithEntry(books.get(book))) {
+              if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedFull(books.get(book))) {
                 importAborted = true
                 return
               }
               await mkdir(dir, { recursive: true })
-              if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedWithEntry(books.get(book))) {
-                importAborted = true
-                return
+              const guard = () => {
+                if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedFull(books.get(book))) {
+                  const err = new Error('ds-bot: ledger import superseded')
+                  err.code = 'ESUPERSEDED'
+                  throw err
+                }
               }
-              const temp = `${pathOf(book)}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+              guard()
               try {
-                await writeFile(temp, records.map(record => `${JSON.stringify(record)}\n`).join(''), 'utf8')
-                if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedWithEntry(books.get(book)) || await statOfAsync(book) !== undefined) {
+                const created = await createExclusiveAsync(pathOf(book), payload, guard)
+                if (!created) {
                   importAborted = true
-                  await unlink(temp).catch(() => {})
                   return
                 }
-                if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedWithEntry(books.get(book))) {
-                  importAborted = true
-                  await unlink(temp).catch(() => {})
-                  return
-                }
-                const guard = () => {
-                  if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedWithEntry(books.get(book))) {
-                    const err = new Error('ds-bot: ledger import superseded')
-                    err.code = 'ESUPERSEDED'
-                    throw err
-                  }
-                }
-                await replaceFile(temp, pathOf(book), guard)
               } catch (writeError) {
-                await unlink(temp).catch(() => {})
                 if (writeError?.code === 'ESUPERSEDED') {
                   importAborted = true
                   return
@@ -498,9 +575,9 @@ export function install(rt) {
       const latest = books.get(book)
       const writeRaced = ranImport
         ? (importAborted || importQueuedBehind || writing.get(book) !== undefined)
-        : (writing.get(book) !== startWriting)
-      if (racedWithEntry(latest) || writeRaced || writes() !== writableNow) {
-        return latest ?? open(book)
+        : (writing.get(book) !== preFullWriting)
+      if (racedFull(latest) || writeRaced || writes() !== fullWritable) {
+        return liveFallback(latest)
       }
       const entry = {
         records,
@@ -509,7 +586,7 @@ export function install(rt) {
         bytes: Math.max(size, 0),
         ino,
         dev,
-        readOnly: !writableNow,
+        readOnly: !fullWritable,
         torn: buf !== undefined && buf.length > 0 && buf[buf.length - 1] !== 0x0a,
       }
       setBook(book, entry)
