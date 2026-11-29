@@ -76,6 +76,7 @@ export function PermissionPicker({ catalog, saved, onPick, repick = false, wide 
   const currentLabel = presetName(current, catalog)
   const currentDanger = presetDanger(current)
   const pick = (value) => {
+    if (disabled) return
     close()
     button.current?.focus?.({ preventScroll: true })
     if (value === current && !repick) return
