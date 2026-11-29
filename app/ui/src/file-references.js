@@ -343,19 +343,27 @@ const CJK_PUNCT_RE = /[，。、；：！？（）【】《》〈〉「」『』
 const MAX_CUT_TOKEN = 1024
 const URL_SCHEME_CHAR_RE = /[A-Za-z0-9+.-]/
 const URL_END_RE = /[\s"`<>]/
-const SCHEME_RELATIVE_URL_RE = /^\/\/[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/
-// A bracket right before `//host.tld` opens a URL even when a path touches it: `./x(//example.com/a)`.
-const BRACKETED_SCHEME_RELATIVE_URL_RE = /[(（「『【《〈]\/\/(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g
+const SCHEME_RELATIVE_URL_RE = /^\/\/[A-Za-z0-9-]/
+// A bracket right before `//host` opens a URL even when a path touches it: `./x(//example.com/a)`.
+const BRACKETED_SCHEME_RELATIVE_URL_RE = /[(（「『【《〈]\/\/(?=[A-Za-z0-9-])/g
 const URL_CLOSERS = { "'": "'", '(': ')', '（': '）', '「': '」', '『': '』', '【': '】', '《': '》', '〈': '〉' }
 
-// A URL runs to whitespace, `"`, a backtick, `<`/`>`, or the closer of a bracket or quote that opened it.
+// A URL runs to whitespace, `"`, a backtick, `<`/`>`, or the unmatched closer of a bracket or quote that
+// opened it, so `[x](https://e.com/(team)/a)` keeps `(team)`.
 function urlEnd(text, start, end) {
-  const closer = URL_CLOSERS[text[start - 1]]
-  while (end < text.length && !URL_END_RE.test(text[end]) && text[end] !== closer) end++
+  const opener = text[start - 1]
+  const closer = URL_CLOSERS[opener]
+  let depth = 0
+  for (; end < text.length && !URL_END_RE.test(text[end]); end++) {
+    if (text[end] === closer) {
+      if (depth === 0) break
+      depth--
+    } else if (text[end] === opener && opener !== closer) depth++
+  }
   return end
 }
 
-// Spans of `scheme://…` and bracketed `//host.tld…`, sorted and merged.
+// Spans of `scheme://…` and bracketed `//host…`, sorted and merged.
 function urlSpans(text) {
   const spans = []
   let floor = 0
@@ -391,6 +399,7 @@ function scanFileRefs(text, { allowAt = false } = {}) {
   let spans = null
   let next = 0
   let relative = null
+  let resumedAt = -1
   const insideUrl = index => {
     spans ??= urlSpans(text)
     while (next < spans.length && spans[next][1] <= index) next++
@@ -402,11 +411,15 @@ function scanFileRefs(text, { allowAt = false } = {}) {
   while ((m = USER_PATH_SCAN_RE.exec(text)) !== null) {
     const start = m.index
     let raw = m[0]
-    // A scanner token opening with `//host.tld` is a scheme-relative URL; a `//` inside a path token is not.
+    // A scanner token opening with `//host` is a scheme-relative URL; a `//` inside a path token is not.
     if (m[5] !== undefined && SCHEME_RELATIVE_URL_RE.test(raw) && !insideUrl(start)) relative = [start, urlEnd(text, start, start + 2)]
     if (!isTokenBoundaryBefore(text, start)) continue
     if (m[1] !== undefined) {
-      if (!allowAt) continue
+      if (!allowAt) {
+        // Right after a cut, dev's longer token had eaten the `@`, so it still chipped the quoted path.
+        if (start === resumedAt) USER_PATH_SCAN_RE.lastIndex = start + 1
+        continue
+      }
       const target = parseFileTarget(m[1])
       if (!target) continue
       matches.push({ start, end: start + raw.length, raw, label: target.display, target })
@@ -417,6 +430,7 @@ function scanFileRefs(text, { allowAt = false } = {}) {
     if (cut > 0 && raw.length <= MAX_CUT_TOKEN && !insideUrl(start) && !insideUrl(start + cut)) {
       raw = raw.slice(0, cut)
       USER_PATH_SCAN_RE.lastIndex = start + cut
+      resumedAt = start + cut + 1
     }
     const trimmed = trimTrailing(raw)
     if (trimmed === '') continue
