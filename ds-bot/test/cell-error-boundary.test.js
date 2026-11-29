@@ -387,16 +387,18 @@ test('GroupMessage filters null/non-object files safely and ChatRows isolates th
     get() { throw new Error('corrupted post text getter') },
     enumerable: true,
   })
+  const nonStringableBotIdPost = { kind: 'post', botId: { toString: null }, text: 'Null-toString botId post', time: 2750 }
   const items = [
     { kind: 'post', botId: 'b1', text: 'Healthy null-file post', files: [null], time: 1000 },
     { kind: 'post', botId: 'b1', file: 'long.txt', length: 5000, text: null, time: 1500 },
     { kind: 'post', botId: 'b1', text: 'Crashing post', claims: brokenClaims, time: 2000 },
     throwingPreprocessPost,
+    nonStringableBotIdPost,
     { kind: 'post', botId: 'b1', text: 'Healthy post after crash', time: 3000 },
   ]
   const tree = render(react.createElement(ChatRows, { items, sessionId: 'g1', roster, actions: {} }))
   const fallbacks = collect(tree, isCardErrorRoot)
-  assert.equal(fallbacks.length, 2, 'both throwing group posts degrade to isolated card error fallbacks')
+  assert.equal(fallbacks.length, 3, 'all three malformed/throwing group posts degrade to isolated card error fallbacks')
   assert.ok(fallbacks.every(node => node.props['data-boundary'] === 'post'))
   assert.match(textOf(tree), /Healthy null-file post/)
   assert.match(textOf(tree), /Healthy post after crash/)

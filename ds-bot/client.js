@@ -52306,28 +52306,37 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserA
   );
 }
 var NOOP_UI = () => void 0;
+function safeKeyPart(value) {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return `${value}`;
+  return "";
+}
 function stableChatRowBaseKey(row) {
-  const seg = row.sessionId !== void 0 && row.sessionId !== null ? `${row.sessionId}:` : "";
-  if (row.id !== void 0 && row.id !== null) return `${seg}${row.kind}:id:${row.id}`;
+  if (row === null || row === void 0 || typeof row !== "object") return "row:";
+  const segId = safeKeyPart(row.sessionId);
+  const seg = segId !== "" ? `${segId}:` : "";
+  const kind = safeKeyPart(row.kind) || "row";
+  const id = safeKeyPart(row.id);
+  if (id !== "") return `${seg}${kind}:id:${id}`;
   switch (row.kind) {
     case "post":
-      return `${seg}post:${row.seq ?? row.time ?? ""}:${row.botId ?? ""}`;
+      return `${seg}post:${safeKeyPart(row.seq) || safeKeyPart(row.time)}:${safeKeyPart(row.botId)}`;
     case "view":
-      return `${seg}view:${row.callId ?? row.time ?? ""}`;
+      return `${seg}view:${safeKeyPart(row.callId) || safeKeyPart(row.time)}`;
     case "btw":
-      return `${seg}btw:${row.card?.id ?? row.time ?? ""}`;
+      return `${seg}btw:${safeKeyPart(row.card?.id) || safeKeyPart(row.time)}`;
     case "divider":
-      return `${seg}divider:${row.time ?? ""}`;
+      return `${seg}divider:${safeKeyPart(row.time)}`;
     case "bot":
-      return `${seg}bot:${row.seq ?? row.time ?? ""}`;
+      return `${seg}bot:${safeKeyPart(row.seq) || safeKeyPart(row.time)}`;
     case "relay":
-      return `${seg}relay:${row.reply?.botId ?? ""}:${row.reply?.kind ?? ""}:${row.time ?? row.reply?.time ?? ""}`;
+      return `${seg}relay:${safeKeyPart(row.reply?.botId)}:${safeKeyPart(row.reply?.kind)}:${safeKeyPart(row.time) || safeKeyPart(row.reply?.time)}`;
     case "event":
-      return `${seg}event:${row.role ?? ""}:${row.botId ?? row.roomId ?? ""}:${row.time ?? ""}`;
+      return `${seg}event:${safeKeyPart(row.role)}:${safeKeyPart(row.botId) || safeKeyPart(row.roomId)}:${safeKeyPart(row.time)}`;
     case "user":
-      return `${seg}user:${row.seq ?? row.time ?? ""}`;
+      return `${seg}user:${safeKeyPart(row.seq) || safeKeyPart(row.time)}`;
     default:
-      return `${seg}${row.kind ?? "row"}:${row.seq ?? row.time ?? ""}`;
+      return `${seg}${kind}:${safeKeyPart(row.seq) || safeKeyPart(row.time)}`;
   }
 }
 var MemoEarlierUser = memo(EarlierUser, void 0, "EarlierUser");

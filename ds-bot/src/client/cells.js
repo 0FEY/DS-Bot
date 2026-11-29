@@ -973,19 +973,29 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, rend
 // `clock` adds the time separators: one above the first entry, and one after each pause.
 const NOOP_UI = () => undefined
 
+function safeKeyPart(value) {
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return `${value}`
+  return ''
+}
+
 function stableChatRowBaseKey(row) {
-  const seg = row.sessionId !== undefined && row.sessionId !== null ? `${row.sessionId}:` : ''
-  if (row.id !== undefined && row.id !== null) return `${seg}${row.kind}:id:${row.id}`
+  if (row === null || row === undefined || typeof row !== 'object') return 'row:'
+  const segId = safeKeyPart(row.sessionId)
+  const seg = segId !== '' ? `${segId}:` : ''
+  const kind = safeKeyPart(row.kind) || 'row'
+  const id = safeKeyPart(row.id)
+  if (id !== '') return `${seg}${kind}:id:${id}`
   switch (row.kind) {
-    case 'post': return `${seg}post:${row.seq ?? row.time ?? ''}:${row.botId ?? ''}`
-    case 'view': return `${seg}view:${row.callId ?? row.time ?? ''}`
-    case 'btw': return `${seg}btw:${row.card?.id ?? row.time ?? ''}`
-    case 'divider': return `${seg}divider:${row.time ?? ''}`
-    case 'bot': return `${seg}bot:${row.seq ?? row.time ?? ''}`
-    case 'relay': return `${seg}relay:${row.reply?.botId ?? ''}:${row.reply?.kind ?? ''}:${row.time ?? row.reply?.time ?? ''}`
-    case 'event': return `${seg}event:${row.role ?? ''}:${row.botId ?? row.roomId ?? ''}:${row.time ?? ''}`
-    case 'user': return `${seg}user:${row.seq ?? row.time ?? ''}`
-    default: return `${seg}${row.kind ?? 'row'}:${row.seq ?? row.time ?? ''}`
+    case 'post': return `${seg}post:${safeKeyPart(row.seq) || safeKeyPart(row.time)}:${safeKeyPart(row.botId)}`
+    case 'view': return `${seg}view:${safeKeyPart(row.callId) || safeKeyPart(row.time)}`
+    case 'btw': return `${seg}btw:${safeKeyPart(row.card?.id) || safeKeyPart(row.time)}`
+    case 'divider': return `${seg}divider:${safeKeyPart(row.time)}`
+    case 'bot': return `${seg}bot:${safeKeyPart(row.seq) || safeKeyPart(row.time)}`
+    case 'relay': return `${seg}relay:${safeKeyPart(row.reply?.botId)}:${safeKeyPart(row.reply?.kind)}:${safeKeyPart(row.time) || safeKeyPart(row.reply?.time)}`
+    case 'event': return `${seg}event:${safeKeyPart(row.role)}:${safeKeyPart(row.botId) || safeKeyPart(row.roomId)}:${safeKeyPart(row.time)}`
+    case 'user': return `${seg}user:${safeKeyPart(row.seq) || safeKeyPart(row.time)}`
+    default: return `${seg}${kind}:${safeKeyPart(row.seq) || safeKeyPart(row.time)}`
   }
 }
 
