@@ -488,6 +488,7 @@ test('file and folder references parse cleanly with no false positives and open 
     ['看 api/v1,//example.com/a，docs/usage.md', [], []],
     ['看 src/a.js,//example.com/a，docs/usage.md', ['src/a.js'], ['src/a.js']],
     ['看//example.com/a，docs/usage.md', [], []],
+    ['看 src/a.js（//example.com/a，docs/usage.md）', ['src/a.js'], ['src/a.js']],
     ["看 //example.com/team'@file.md，notes", [], []],
     ['看 （https://example.com/a），/tmp/a/b.md', [], []],
     ['/tmp/a.md，https://example.com/a，docs/usage.md', ['/tmp/a.md'], ['/tmp/a.md']],

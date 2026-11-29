@@ -344,6 +344,8 @@ const MAX_CUT_TOKEN = 1024
 const URL_SCHEME_CHAR_RE = /[A-Za-z0-9+.-]/
 const URL_END_RE = /[\s"`<>]/
 const SCHEME_RELATIVE_URL_RE = /^\/\/[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/
+// A bracket right before `//host.tld` opens a URL even when a path touches it: `./x(//example.com/a)`.
+const BRACKETED_SCHEME_RELATIVE_URL_RE = /[(（「『【《〈]\/\/(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g
 const URL_CLOSERS = { "'": "'", '(': ')', '（': '）', '「': '」', '『': '』', '【': '】', '《': '》', '〈': '〉' }
 
 // A URL runs to whitespace, `"`, a backtick, `<`/`>`, or the closer of a bracket or quote that opened it.
@@ -353,7 +355,7 @@ function urlEnd(text, start, end) {
   return end
 }
 
-// Spans of `scheme://…`. Linear: every character is walked at most twice.
+// Spans of `scheme://…` and bracketed `//host.tld…`, sorted and merged.
 function urlSpans(text) {
   const spans = []
   let floor = 0
@@ -365,7 +367,18 @@ function urlSpans(text) {
     floor = urlEnd(text, start, i + 3)
     spans.push([start, floor])
   }
-  return spans
+  for (const m of text.matchAll(BRACKETED_SCHEME_RELATIVE_URL_RE)) {
+    const start = m.index + 1
+    if (!spans.some(([from, to]) => start >= from && start < to)) spans.push([start, urlEnd(text, start, start + 2)])
+  }
+  spans.sort((a, b) => a[0] - b[0])
+  const merged = []
+  for (const span of spans) {
+    const last = merged[merged.length - 1]
+    if (last && span[0] < last[1]) last[1] = Math.max(last[1], span[1])
+    else merged.push(span)
+  }
+  return merged
 }
 
 // Scanner matching `@"quoted"`, `@path`, Windows paths, `./`/`../` paths, `/abs/paths`, and `dir/file.ext`.
