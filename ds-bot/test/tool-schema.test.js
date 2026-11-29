@@ -238,6 +238,52 @@ test('a scalar enum next to a type union loses its null entry once the type is a
   assert.deepEqual(plain.properties.sort, { type: 'string', enum: ['ASC', 'DESC'] })
 })
 
+test('an enum paired with a multi-type union picks the first matching type and retains only matching values', () => {
+  const plain = plainToolSchema({
+    type: 'object',
+    properties: {
+      // Only the second declared type admits [1, 2].
+      priority: { type: ['string', 'integer'], enum: [1, 2] },
+      // First declared type matches 'low'; numeric and null entries drop so every enum value matches type.
+      mixed: { type: ['string', 'integer', 'null'], enum: ['low', 1, 2, null] },
+      // Integer rejects decimals, so 'number' is selected.
+      ratio: { type: ['integer', 'number'], enum: [0.5, 1.5] },
+      // Wrapped in oneOf with enum on the parent schema.
+      wrapped: { oneOf: [{ type: ['string', 'integer'] }], enum: [10, 20] },
+    },
+  })
+  assert.deepEqual(plain.properties.priority, { type: 'integer', enum: [1, 2] })
+  assert.deepEqual(plain.properties.mixed, { type: 'string', enum: ['low'] })
+  assert.deepEqual(plain.properties.ratio, { type: 'number', enum: [0.5, 1.5] })
+  assert.deepEqual(plain.properties.wrapped, { type: 'integer', enum: [10, 20] })
+  assert.deepEqual(arrayTypes(plain), [])
+})
+
+test('a null-only type array under `not` stays type: "null" so null exclusion still accepts non-null values', () => {
+  const plain = plainToolSchema({
+    type: 'object',
+    properties: {
+      value: { not: { type: ['null'] } },
+      wrapped: { not: { anyOf: [{ type: ['null'] }] } },
+      nested: { not: { type: 'object', properties: { inner: { type: ['null'] } } } },
+      doubleNegated: { not: { not: { type: ['null'] } } },
+    },
+  })
+  assert.deepEqual(plain.properties.value, { not: { type: 'null' } })
+  assert.deepEqual(plain.properties.wrapped, { not: { type: 'null' } })
+  assert.deepEqual(plain.properties.nested, { not: { type: 'object', properties: { inner: { type: 'null' } } } })
+  assert.deepEqual(plain.properties.doubleNegated, { not: { not: {} } })
+  assert.deepEqual(arrayTypes(plain), [])
+  // Evaluate the normalized `not` predicate directly: non-null (42) passes, null fails.
+  const satisfiesNot = (schema, candidate) => {
+    const innerType = schema.not?.type
+    if (innerType === undefined) return false // empty `not: {}` rejects everything
+    return (candidate === null ? 'null' : typeof candidate) !== innerType
+  }
+  assert.equal(satisfiesNot(plain.properties.value, 42), true)
+  assert.equal(satisfiesNot(plain.properties.value, null), false)
+})
+
 test('parameters named after schema keywords are kept, with their own type unions collapsed', () => {
   const input = {
     type: 'object',

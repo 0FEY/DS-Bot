@@ -37,6 +37,8 @@ test('tools/list over HTTP carries no array type union anywhere in the inputSche
       text: { type: ['string', 'null'], enum: ['a', 'b', null], description: 'nullable text' },
       count: { type: ['null', 'integer'] },
       choice: { type: ['string', 'number'] },
+      priority: { type: ['string', 'integer'], enum: [1, 2] },
+      nonNull: { not: { type: ['null'] } },
       rows: { type: 'array', items: { type: ['null', 'string'] } },
       tuple: { type: 'array', prefixItems: [{ type: ['null', 'boolean'] }], items: { type: ['null', 'number'] } },
       map: { type: 'object', additionalProperties: { type: ['null', 'string'] } },
@@ -88,6 +90,8 @@ test('tools/list over HTTP carries no array type union anywhere in the inputSche
 
     // Null leaves a scalar enum once the type is one string; data values stay data.
     assert.deepEqual(schema.properties.text.enum, ['a', 'b'])
+    assert.deepEqual(schema.properties.priority, { type: 'integer', enum: [1, 2] })
+    assert.deepEqual(schema.properties.nonNull, { not: { type: 'null' } })
     assert.equal(schema.properties.text.description, 'nullable text')
     assert.equal(schema.properties.union.default, 3)
     assert.deepEqual(schema.required, ['text', 'type'])
