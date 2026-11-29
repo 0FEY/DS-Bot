@@ -134,7 +134,7 @@ const assistantText = text => ({ message: { content: textBlock(text) } })
 const textOf = content => content.map(block => block.text ?? '').join('\n')
 const callsOf = (agents, id) => agents.get(id)?.calls ?? []
 const settled = async (check) => {
-  for (let count = 0; count < 200 && !check(); count += 1) await delay(5)
+  while (!check()) await delay(1)
 }
 
 // Each Session takes up the newest message it was sent as its next turn.

@@ -66,6 +66,26 @@ async function team(t, archived) {
   writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
   const ctx = fakeContext({})
   const registry = await dshRegistry(t, join(home, 'dsh'), ['m1', 'w1', 'w2', 'g1', 'gw', 'outside'], ctx)
+  const unarchiveSession = registry.unarchiveSession.bind(registry)
+  const unarchives = new Set()
+  registry.unarchiveSession = (sessionId) => {
+    const unarchived = unarchiveSession(sessionId)
+    const tracked = unarchived.finally(() => unarchives.delete(tracked))
+    unarchives.add(tracked)
+    tracked.catch(() => {})
+    return unarchived
+  }
+  const flushUnarchives = async () => {
+    for (;;) {
+      const pending = [...unarchives]
+      if (pending.length > 0) {
+        await Promise.allSettled(pending)
+        continue
+      }
+      await new Promise(resolve => setImmediate(resolve))
+      if (unarchives.size === 0) return
+    }
+  }
   for (const id of archived) await registry.archiveSession(SessionId(id), { stopActivity: true })
   ctx.workspaceRegistry = registry
   const register = ctx.connection.fetch.register
@@ -73,11 +93,7 @@ async function team(t, archived) {
   const rt = createRuntime(ctx, { home })
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
   const call = async (endpoint, payload = {}) => (await ctx.route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))).json()
-  return { home, registry, call, rt }
-}
-
-const settled = async (check) => {
-  for (let i = 0; i < 50 && !check(); i += 1) await new Promise(resolve => setTimeout(resolve, 10))
+  return { home, registry, call, rt, flushUnarchives }
 }
 
 test('a pruned task Session stays archived when the DSH Workspace registry reopens', async (t) => {
@@ -128,18 +144,18 @@ test('settled fg-handoff Sessions are archived on startup and stay archived when
 })
 
 test('current team Sessions held archived in DSH are taken back out; earlier parts stay', async (t) => {
-  const { registry, call } = await team(t, ['w1', 'w2', 'g1', 'gw', 'outside'])
+  const { registry, call, flushUnarchives } = await team(t, ['w1', 'w2', 'g1', 'gw', 'outside'])
   await call('state')
-  await settled(() => registry.archivedSessionIds.length === 2)
+  await flushUnarchives()
   assert.deepEqual([...registry.archivedSessionIds].sort(), ['outside', 'w1'])
 })
 
 test('a current Session archived in DSH while the team runs is taken back out', async (t) => {
-  const { registry, call } = await team(t, [])
+  const { registry, call, flushUnarchives } = await team(t, [])
   await call('state')
   await registry.archiveSession(SessionId('w2'), { stopActivity: true })
   await registry.archiveSession(SessionId('gw'))
   await registry.archiveSession(SessionId('outside'))
-  await settled(() => registry.archivedSessionIds.length === 1)
+  await flushUnarchives()
   assert.deepEqual([...registry.archivedSessionIds], ['outside'])
 })

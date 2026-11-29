@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
@@ -31,6 +32,15 @@ const { outputFiles } = await build({
     setup(bundler) {
       bundler.onResolve({ filter: /^@deepseek-ai\/dsh-util-values$/ }, () => ({ path: utilValues }))
       bundler.onResolve({ filter: /(dsh-primitives|primitives)\.js$/ }, () => ({ path: 'primitives.js', namespace: 'btv-stub' }))
+      bundler.onLoad({ filter: /myers-diff\.js$/ }, async (args) => {
+        const source = await readFile(args.path, 'utf8')
+        const marker = 'export function computeLineDiff(oldText, newText) {'
+        if (!source.includes(marker)) throw new Error('computeLineDiff instrumentation point missing')
+        return {
+          contents: source.replace(marker, `${marker}\n  globalThis.__computeLineDiffCalls = (globalThis.__computeLineDiffCalls ?? 0) + 1`),
+          loader: 'js',
+        }
+      })
       bundler.onLoad({ filter: /.*/, namespace: 'btv-stub' }, () => ({
         contents: `
           export const writeClipboard = async (text) => { globalThis.__copied.push(text); return true }
@@ -670,7 +680,7 @@ test('W6 PR B: Myers diff handles >200x200 accurately without silent drops, fold
 
 test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping visible text, large diffs stay non-blocking & cancellable, and non-blocking polish holds', async () => {
   // 1. Adversarial ANSI payloads must never stack-overflow, OOM, stall quadratically, or drop visible text.
-  const t0 = performance.now()
+  const insertPayload = count => `${'A'.repeat(count)}\r${'\x1b[1@'.repeat(count)}TAIL_INS`
   const stackBomb = parseAnsiSpans('\x1b[200000@KEEP_STACK_BOMB')
   const stackText = stackBomb.map(s => s.text).join('')
   assert.ok(stackText.includes('KEEP_STACK_BOMB'), 'CSI 200000@ keeps all visible command text')
@@ -684,12 +694,49 @@ test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping v
   assert.ok(oomG.includes('KEEP_G'))
   assert.ok(oomG.length < 10_000, `CSI 5000000G must stay bounded, got len=${oomG.length}`)
 
-  const quadInsert = parseAnsiSpans(`${'A'.repeat(20_000)}\r${'\x1b[1@'.repeat(20_000)}TAIL_INS`).map(s => s.text).join('')
+  const quadInsert = parseAnsiSpans(insertPayload(20_000)).map(s => s.text).join('')
   assert.ok(quadInsert.includes('TAIL_INS'))
   const quadDel = parseAnsiSpans(`${'B'.repeat(20_000)}\r${'\x1b[1P'.repeat(20_000)}TAIL_DEL`).map(s => s.text).join('')
   assert.ok(quadDel.includes('TAIL_DEL'))
-  const ansiMs = performance.now() - t0
-  assert.ok(ansiMs < 150, `all hostile ANSI payloads combined must finish well under 150ms, took ${ansiMs.toFixed(1)}ms`)
+
+  // Wall-clock budgets flake under parallel test load. Compare aggregate CPU time at N
+  // and 2N instead: external load stays out of process CPU time, while a quadratic edit
+  // still scales near 4x rather than the linear 2x (plus cache and measurement noise).
+  const cpuMs = (run) => {
+    const before = process.cpuUsage()
+    run()
+    const after = process.cpuUsage(before)
+    return (after.user + after.system) / 1000
+  }
+  const smallInsert = insertPayload(5_000)
+  const largeInsert = insertPayload(10_000)
+  let observed = 0
+  const measureBatch = (input, iterations) => cpuMs(() => {
+    for (let count = 0; count < iterations; count += 1) observed += parseAnsiSpans(input).length
+  }) / iterations
+  for (let count = 0; count < 4; count += 1) {
+    parseAnsiSpans(smallInsert)
+    parseAnsiSpans(largeInsert)
+  }
+  let smallMs = 0
+  let largeMs = 0
+  let smallBatches = 0
+  let largeBatches = 0
+  for (let round = 0; round < 8; round += 1) {
+    smallMs += measureBatch(smallInsert, 3)
+    smallBatches += 1
+    largeMs += measureBatch(largeInsert, 3)
+    largeBatches += 1
+    largeMs += measureBatch(largeInsert, 3)
+    largeBatches += 1
+    smallMs += measureBatch(smallInsert, 3)
+    smallBatches += 1
+  }
+  const smallAverage = smallMs / smallBatches
+  const largeAverage = largeMs / largeBatches
+  const scalingRatio = largeAverage / smallAverage
+  assert.ok(observed > 0)
+  assert.ok(scalingRatio < 3.25, `hostile ANSI CPU scaling must stay linear, got ${scalingRatio.toFixed(2)}x at 2N (N ${smallAverage.toFixed(2)}ms, 2N ${largeAverage.toFixed(2)}ms)`)
 
   // 2. buildDiffHunks merges a 1-line leading gap at file start into the first hunk.
   const leadingGapRows = [
@@ -724,8 +771,8 @@ test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping v
   const registry = createSlotRegistry()
   const dispose = registerBuiltinToolViews(registry)
   try {
-    // Collapsed render must be nearly instant (must NOT run full sync diff while collapsed).
-    const tMount = performance.now()
+    // A collapsed large diff must not pay for the synchronous full diff at all.
+    sandbox.__computeLineDiffCalls = 0
     const collapsedLarge = renderTree(ToolCallCard, {
       registry,
       cwd: '/repo',
@@ -735,8 +782,7 @@ test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping v
       }),
     })
     collapsedLarge.render()
-    const mountMs = performance.now() - tMount
-    assert.ok(mountMs < 50, `collapsed large DiffToolView must not block main thread, took ${mountMs.toFixed(1)}ms`)
+    assert.equal(sandbox.__computeLineDiffCalls, 0, 'collapsed large DiffToolView must not run the synchronous line diff')
 
     // Async diff supports cancellation via AbortController.
     const cancelCtrl = new AbortController()
