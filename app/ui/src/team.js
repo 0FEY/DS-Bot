@@ -434,9 +434,8 @@ export function createTeam() {
     ui.set((state) => {
       const prev = normalizeRightPanel(state.rightPanel)
       const nextTabs = prev.tabs.includes(tabId) ? prev.tabs : [...prev.tabs, tabId]
-      const openedFromCollapsed = prev.tabs.length === 0
-        ? state.details === null && isPreviewTabId(tabId)
-        : prev.openedFromCollapsed
+      const openedFromCollapsed = isPreviewTabId(tabId)
+        && (prev.tabs.length === 0 ? state.details === null : prev.openedFromCollapsed)
       const base = { ...prev, tabs: nextTabs, tab: tabId, openedFromCollapsed }
       const nextPanel = typeof updateFn === 'function' ? updateFn(base) : base
       const details = state.details ?? fallbackId
@@ -451,6 +450,9 @@ export function createTeam() {
       }
     })
   }
+  const forgetCollapsedWorkspace = () => ui.set(state => (state.rightPanel?.openedFromCollapsed
+    ? { ...state, rightPanel: { ...state.rightPanel, openedFromCollapsed: false } }
+    : state))
 
   const actions = {
     ...baseActions,
@@ -474,7 +476,20 @@ export function createTeam() {
     },
     toggleDetails: (id, force) => {
       baseActions.toggleDetails(id, force)
+      forgetCollapsedWorkspace()
       ui.set(state => (state.details === null && (state.rightPanel !== null || state.panelYield) ? { ...state, rightPanel: null, panelYield: false } : state))
+    },
+    showDetails: (id, tab) => {
+      baseActions.showDetails(id, tab)
+      forgetCollapsedWorkspace()
+    },
+    renameBot: (id) => {
+      baseActions.renameBot(id)
+      forgetCollapsedWorkspace()
+    },
+    setPanelView: (view) => {
+      baseActions.setPanelView(view)
+      if (view === 'details') forgetCollapsedWorkspace()
     },
     selectPanel: (id) => {
       if (typeof id !== 'string' || id === '') return
