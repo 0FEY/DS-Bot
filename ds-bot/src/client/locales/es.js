@@ -1177,6 +1177,8 @@ export const ES = {
   'Message actions': 'Acciones del mensaje',
   Download: 'Descargar',
   'Thought it through': 'Razonamiento',
+  '1 action': '1 acción',
+  '{count} actions': '{count} acciones',
   'Earlier messages': 'Mensajes anteriores',
   'Loading earlier messages…': 'Cargando mensajes anteriores…',
   'Couldn’t load earlier messages · Retry': 'No se pudieron cargar los mensajes anteriores · Reintentar',
@@ -3018,6 +3020,12 @@ export const ES = {
   "No new replies": "No hay respuestas nuevas",
   "New replies": "Respuestas nuevas",
   "Filter by Bot or group chat": "Filtrar por Bot o chat de grupo",
+  "Network": "Red",
+  "Proxy": "Proxy",
+  "No proxy": "Sin proxy",
+  "Proxy address": "Dirección del proxy",
+  "Bypass": "Omitir para",
+  "Invalid proxy address": "Dirección de proxy no válida",
 }
 
 export const HOST_ERRORS_ES = [

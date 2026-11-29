@@ -1166,6 +1166,8 @@ export const JA = {
   "Message actions": "メッセージの操作",
   "Download": "ダウンロード",
   "Thought it through": "思考プロセス",
+  "1 action": "1 件の操作",
+  "{count} actions": "{count} 件の操作",
   "Earlier messages": "以前のメッセージ",
   "Loading earlier messages…": "以前のメッセージを読み込み中…",
   "Couldn’t load earlier messages · Retry": "以前のメッセージを読み込めませんでした · 再試行",
@@ -2984,6 +2986,12 @@ export const JA = {
   "No new replies": "新しい返信はありません",
   "New replies": "新しい返信",
   "Filter by Bot or group chat": "Bot またはグループチャットで絞り込む",
+  "Network": "ネットワーク",
+  "Proxy": "プロキシ",
+  "No proxy": "直接接続",
+  "Proxy address": "プロキシアドレス",
+  "Bypass": "バイパス",
+  "Invalid proxy address": "無効なプロキシアドレスです",
 }
 
 export const HOST_ERRORS_JA = [

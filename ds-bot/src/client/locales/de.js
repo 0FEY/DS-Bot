@@ -1177,6 +1177,8 @@ export const DE = {
   'Message actions': 'Nachrichtenaktionen',
   Download: 'Herunterladen',
   'Thought it through': 'Gedankengang',
+  '1 action': '1 Aktion',
+  '{count} actions': '{count} Aktionen',
   'Earlier messages': 'Frühere Nachrichten',
   'Loading earlier messages…': 'Frühere Nachrichten werden geladen…',
   'Couldn’t load earlier messages · Retry': 'Frühere Nachrichten konnten nicht geladen werden · Erneut versuchen',
@@ -3018,6 +3020,12 @@ export const DE = {
   "No new replies": "Keine neuen Antworten",
   "New replies": "Neue Antworten",
   "Filter by Bot or group chat": "Nach Bot oder Gruppenchat filtern",
+  "Network": "Netzwerk",
+  "Proxy": "Proxy",
+  "No proxy": "Kein Proxy",
+  "Proxy address": "Proxy-Adresse",
+  "Bypass": "Umgehen für",
+  "Invalid proxy address": "Ungültige Proxy-Adresse",
 }
 
 export const HOST_ERRORS_DE = [

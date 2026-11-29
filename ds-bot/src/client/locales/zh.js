@@ -1248,6 +1248,8 @@ export const ZH = {
   'Message actions': '消息操作',
   Download: '下载',
   'Thought it through': '思考过程',
+  '1 action': '1 个操作',
+  '{count} actions': '{count} 个操作',
   'Earlier messages': '更早的消息',
   'Loading earlier messages…': '正在加载更早的消息…',
   'Couldn’t load earlier messages · Retry': '更早的消息没加载出来 · 重试',
@@ -2772,7 +2774,13 @@ export const ZH = {
   "Nothing waits for you": "没有等你处理的事",
   "No new replies": "没有新回复",
   "New replies": "新回复",
-  "Filter by Bot or group chat": "按 Bot 或群聊筛选",
+  'Filter by Bot or group chat': '按 Bot 或群聊筛选',
+  Network: '网络',
+  Proxy: '代理',
+  'No proxy': '直连',
+  'Proxy address': '代理地址',
+  Bypass: '绕过列表',
+  'Invalid proxy address': '代理地址格式无效',
 }
 
 // Host errors stay English, since Bots read them too; they are translated where the
