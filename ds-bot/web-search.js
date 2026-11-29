@@ -125,7 +125,10 @@ const attrOf = (attrs, attr) => {
   return match === null ? undefined : decodeEntities(match[2] ?? match[3] ?? '')
 }
 
-const plain = value => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '')
+// NEL (U+0085) is not in JavaScript's \s but is a line terminator elsewhere, so it is
+// collapsed here too: a single line must never split lines in a body or JSON metadata.
+const plain = value => (typeof value === 'string' ? value.replace(/[\s\u0085]+/g, ' ').trim() : '')
+const singleLine = value => value.replace(/[\r\n\u0085\u2028\u2029]+/g, ' ')
 
 /** One portable source from plain-text fields; empty optional fields are omitted rather than invented. */
 const sourceOf = (url, title, snippet, publishedAt, summary) => {
@@ -536,9 +539,15 @@ export function resolveConfig(config = {}) {
 }
 
 const MODEL_ERROR_MARK = /(?:notfound|invalid|unsupported|doesnotexist|unknown|nosuch)/
-const MODEL_ROUTE_BEFORE = /\b(?:endpoints?|routes?|paths?|urls?|methods?)\b[\s\S]{0,80}?\bfor\s+(?:this\s+)?model\b/i
+// Route words count only as standalone tokens: `endpoint` inside a quoted or hyphenated
+// model id like 'my-endpoint-v2' is part of the model name, not a route.
+const ROUTE_WORD = /(?<![\w-])(?:endpoints?|routes?|paths?|urls?|methods?)(?![\w-])/
+const MODEL_ROUTE_BEFORE = new RegExp(`${ROUTE_WORD.source}[\\s\\S]{0,80}?\\bfor\\s+(?:this\\s+)?model\\b`, 'i')
 const MODEL_PREDICATE = /\b(?:not\s+found|does\s+not\s+exist|not\s+supported|unsupported|invalid|unknown)\b/
-const ROUTE_WORD = /\b(?:endpoints?|routes?|paths?|urls?|methods?)\b/
+// "Unknown model endpoint: /v1/messages" complains about the route the host lacks, not the model.
+const MODEL_AS_ROUTE = /\b(?:invalid|unknown|unsupported)\s+model\s+(?:endpoints?|routes?|paths?|urls?|methods?)\b/i
+const ROUTE_CODE = /(?:route|endpoint|path|url)/
+const unquoted = value => value.replace(/'[^']*'|"[^"]*"|`[^`]*`/g, ' ')
 const EXPLICIT_MODELS_ERROR = /(?:^|[^a-z0-9_/-])models\/[^\s,;]+?\s+(?:(?:is|was)\s+(?:not\s+found|not\s+supported)|does\s+not\s+exist)\b/i
 const MODEL_DETAIL_ERRORS = [
   /(?<!\/)\bmodel\b\s+(?:\S+\s+){0,3}was\s+not\s+found\b/i,
@@ -564,24 +573,27 @@ const routeWordBeforePredicate = (detail) => {
   for (const match of lower.matchAll(/(?<![\w/])model(?!\w)/g)) {
     const after = lower.slice(match.index + 5, match.index + 130)
     const predicate = MODEL_PREDICATE.exec(after)
-    if (predicate !== null && ROUTE_WORD.test(after.slice(0, predicate.index))) return true
+    if (predicate !== null && ROUTE_WORD.test(unquoted(after.slice(0, predicate.index)))) return true
   }
   return false
 }
 const detailSaysModelError = (detail) => {
-  if (MODEL_ROUTE_BEFORE.test(detail) || routeWordBeforePredicate(detail)) return false
+  if (MODEL_AS_ROUTE.test(detail) || MODEL_ROUTE_BEFORE.test(detail) || routeWordBeforePredicate(detail)) return false
   return EXPLICIT_MODELS_ERROR.test(detail) || MODEL_DETAIL_ERRORS.some(pattern => pattern.test(detail))
 }
 const modelErrorIn = (detail, codes, param) => {
+  const compactCodes = codes.map(compactCode).filter(value => value !== undefined)
+  // A code like model_route_not_found names a missing route, so it must not downgrade
+  // route absence into a model error that bypasses the route check.
   const coded = codes.find((code) => {
     const compact = compactCode(code)
-    return compact !== undefined && compact.includes('model') && MODEL_ERROR_MARK.test(compact)
+    return compact !== undefined && compact.includes('model') && MODEL_ERROR_MARK.test(compact) && !ROUTE_CODE.test(compact)
   })
   if (coded !== undefined) return clip(plain(coded), 64)
-  if (detail === undefined) return undefined
-  const compactCodes = codes.map(compactCode).filter(value => value !== undefined)
-  const modelNamed = compactCode(param) === 'model' || /(?<!\/)\bmodel\s*:\s*\S/i.test(detail)
   const missingOrInvalid = compactCodes.some(code => code.includes('notfound') || code.includes('invalidrequest'))
+  const paramIsModel = compactCode(param) === 'model'
+  if (detail === undefined) return paramIsModel && missingOrInvalid ? 'model error' : undefined
+  const modelNamed = paramIsModel || /(?<!\/)\bmodel\s*:\s*\S/i.test(detail)
   return detailSaysModelError(detail) || (modelNamed && missingOrInvalid)
     ? 'model error'
     : undefined
@@ -839,7 +851,7 @@ export function createAutoSearchProvider(deps, config = {}) {
           // the parseable content line carries compact provenance through that projection.
           return {
             ...provenance,
-            content: `Search backend: keyless fallback, parsed from the public ${fallback.result.engine.name} results page at ${fallback.result.at} (no API key, no charge; less reliable than an API search). Native search was not used: ${nativeReason}.\nSearch backend metadata: ${JSON.stringify(provenance)}`,
+            content: `Search backend: keyless fallback, parsed from the public ${fallback.result.engine.name} results page at ${fallback.result.at} (no API key, no charge; less reliable than an API search). Native search was not used: ${nativeReason}.\nSearch backend metadata: ${singleLine(JSON.stringify(provenance))}`,
             sources: fallback.result.sources,
             truncated: false,
           }
