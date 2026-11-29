@@ -156,6 +156,13 @@ export function install(rt) {
       credential: upstreamOf,
       readOnly: id => state.connectors?.[id]?.readOnly === true,
       onUnauthorized: id => refreshConnector(id),
+      sessionRecovery: id => {
+        const mount = mounts.get(id)
+        if (mount?.fiber === undefined || statuses.has(id)) return undefined
+        return isCurrent => {
+          void remount(id, () => mounts.get(id) === mount && isCurrent())
+        }
+      },
       log: (...args) => rt.warn(...args),
     })
     await gateways.gw.listen()
@@ -259,12 +266,21 @@ export function install(rt) {
       await mountOne(entry.id)
     }
   }
-  const sync = (force = false) => {
-    queue = queue.then(async () => {
-      if (force) { for (const id of mounts.keys()) await unmount(id) }
-      await reconcile()
-    }).catch(error => rt.warn('ds-bot: connectors: %s', reason(error)))
+  const enqueue = (work) => {
+    queue = queue.then(work).catch(error => rt.warn('ds-bot: connectors: %s', reason(error)))
     return queue
+  }
+  const sync = (force = false) => enqueue(async () => {
+    if (force) { for (const id of mounts.keys()) await unmount(id) }
+    await reconcile()
+  })
+
+  function remount(id, shouldRetry = () => true) {
+    return enqueue(async () => {
+      if (stopped || !shouldRetry() || !hasCredential(id)) return
+      await unmount(id)
+      if (!stopped && hasCredential(id)) await mountOne(id)
+    })
   }
 
   // --- secrets ----------------------------------------------------------
@@ -608,6 +624,30 @@ export function install(rt) {
         return `- ${entry.name} (${entry.id}) — ${entry.about} — ${connected ? 'connected' : 'not connected'}${usable ? '' : '; turned off for you'}`
       })
       return ['Connectors:', ...lines].join('\n')
+    },
+  }))
+
+  rt.teamTools.push(defineTool({
+    name: 'retry_connector',
+    description: 'Restart a connected remote MCP connector if its session stopped working. This keeps its credentials and does not repeat the failed tool call.',
+    parameters: { id: { type: 'string', required: true, description: 'Connector id from list_connectors' } },
+    output,
+    async execute(args, exec) {
+      await rt.load()
+      const bot = rt.botOf(rt.selfOf(exec.agent?.id))
+      if (bot === undefined) return 'Only Bots on the team can use retry_connector.'
+      const id = String(args.id ?? '').trim()
+      const entry = entryFor(id)
+      if (entry === undefined || id === 'github' && options === null) return `No connector named ${id}.`
+      if (offFor(id).includes(bot.id)) return `${entry.name} is turned off for you. The user can turn it on in your details.`
+      if (rt.readOnly() !== undefined) return `The connector cannot be retried now. ${rt.readOnly()}`
+      if (entry.remote?.url === undefined && entry.custom?.url === undefined) return `${entry.name} is not a remote MCP connector.`
+      await rt.loadSecrets()
+      if (!hasCredential(id) || statuses.get(id)?.state === 'needs-sign-in') return `${entry.name} needs sign-in. Use request_connector to ask the user to connect it.`
+      await remount(id)
+      const status = statuses.get(id)
+      if (status === undefined && mounts.get(id)?.fiber !== undefined) return `${entry.name} reconnected.`
+      return `${entry.name} did not reconnect.${status?.error === undefined ? '' : ` ${status.error}`}`
     },
   }))
 
