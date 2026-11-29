@@ -599,7 +599,8 @@ export function createStoreActions({ store, clearPanelYieldOnToggle = false }) {
     clearUnread: id => store.writeUnread(id, false),
     beginVisit: id => store.beginVisit(id),
     endVisit: id => store.endVisit(id),
-    toggleReaction: (key, index, emoji) => store.toggleReaction(key, index, emoji),
+    toggleReaction: (key, index, emoji, legacyKeys) => store.toggleReaction(key, index, emoji, legacyKeys),
+    migrateReactions: (key, legacyKeys) => store.migrateReactions(key, legacyKeys),
   }
 }
 
