@@ -18,9 +18,11 @@
 // searching. What plugins need is exactly the user's own PATH, reconstructed:
 //   1. the login shell's `$PATH` entries (nvm/fnm/asdf/mise inject themselves there),
 //   2. the npm global prefix bin folder,
-//   3. the directory containing the running Node binary, when it holds one —
-//      DS Bot itself provably runs on this Node, so `env node` can always resolve it,
-//   4. well-known user install folders (Homebrew, ~/.local/bin, volta, mise, asdf,
+//   3. the directory containing the running Node binary, or the desktop app's own
+//      standalone runtime Node when the host itself is an Electron executable,
+//   4. the newest nvm-installed Node on POSIX when the login shell did not resolve one
+//      (zshrc-only nvm setup never reaches a login-shell probe),
+//   5. well-known user install folders (Homebrew, ~/.local/bin, volta, mise, asdf,
 //      bun, pnpm, npm-global, scoop shims) that exist on disk.
 //
 // Everything here is additive: the parent PATH order leads, extras are deduplicated
@@ -32,9 +34,9 @@
 // `cleanEnv()`, which would inject agent-specific search dirs into PATH and leak
 // credential-shaped variables (`AWS_*`, `GITHUB_TOKEN`, `NPM_TOKEN`, `SSH_AUTH_SOCK`,
 // `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) into whatever the user's login shell executes.
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, delimiter, dirname, join } from 'node:path'
+import { basename, delimiter, dirname, join, posix, win32 } from 'node:path'
 import { runProbeCommand } from '../local-agents/discover.js'
 import { sanitizePluginEnv } from './env.js'
 
@@ -96,6 +98,81 @@ function nodeRuntimeDir({ execPath = process.execPath, platform = process.platfo
   return names.some(name => exists(join(dir, name))) ? dir : null
 }
 
+function nodeBinaryName(platform) {
+  return platform === 'win32' ? 'node.exe' : 'node'
+}
+
+// A standalone-Node hint is trusted only when it names the platform's Node binary.
+// In particular, an Electron app executable is never a fallback: on macOS it lives
+// in `<App>.app/Contents/MacOS`, and launching it without ELECTRON_RUN_AS_NODE would
+// start the shell rather than run the npm shim. The bundled Office runtime path is
+// the desktop app's own payload contract (`app/src/host.mjs` exports the location).
+function validStandaloneNode(file, { platform, exists, execPath = process.execPath } = {}) {
+  if (typeof file !== 'string' || file === '') return false
+  const pathApi = platform === 'win32' ? win32 : posix
+  const expected = nodeBinaryName(platform)
+  const base = pathApi.basename(file)
+  if ((platform === 'win32' ? base.toLowerCase() : base) !== expected) return false
+  if (platform === 'darwin' && /(?:^|\/)[^/]+\.app\/Contents\/MacOS\/[^/]+$/.test(file)) return false
+  if (file === execPath && process.versions.electron !== undefined) return false
+  return exists(file)
+}
+
+// Node locations the host environment can expose even when the host itself is an
+// Electron binary: the desktop Office payload, its runtime root, and Node-launched
+// wrapper conventions. Only existing files with the real Node binary name qualify.
+function standaloneNodeDirs({ env = process.env, platform = process.platform, exists = existsSync, execPath = process.execPath } = {}) {
+  const pathApi = platform === 'win32' ? win32 : posix
+  const nodeName = nodeBinaryName(platform)
+  const out = []
+  const addFile = (file) => {
+    if (!validStandaloneNode(file, { platform, exists, execPath })) return
+    const dir = pathApi.dirname(file)
+    if (!out.includes(dir)) out.push(dir)
+  }
+  for (const key of ['DS_BOT_OFFICE_NODE', 'DSH_NODE_PATH', 'DS_BOT_NODE_PATH', 'NODE', 'npm_node_execpath']) {
+    addFile(env?.[key])
+  }
+  const runtimeDir = env?.DS_BOT_RUNTIME_DIR
+  if (typeof runtimeDir === 'string' && runtimeDir !== '') {
+    addFile(pathApi.join(runtimeDir, 'primary-runtime', 'dependencies', 'node', 'bin', nodeName))
+  }
+  return out
+}
+
+function latestNvmNodeBin({ home = homedir(), platform = process.platform, exists = existsSync, readdir = readdirSync } = {}) {
+  if (platform === 'win32') return null
+  const root = join(home, '.nvm', 'versions', 'node')
+  if (!exists(root)) return null
+  let names
+  try {
+    names = readdir(root)
+  } catch {
+    return null
+  }
+  const versions = []
+  for (const name of names) {
+    const match = /^v(\d+)\.(\d+)\.(\d+)$/.exec(String(name))
+    if (match) versions.push({ name, parts: match.slice(1).map(Number) })
+  }
+  versions.sort((a, b) => {
+    for (let i = 0; i < 3; i += 1) {
+      if (a.parts[i] !== b.parts[i]) return b.parts[i] - a.parts[i]
+    }
+    return 0
+  })
+  for (const version of versions) {
+    const bin = join(root, version.name, 'bin')
+    if (exists(bin) && exists(join(bin, 'node'))) return bin
+  }
+  return null
+}
+
+function dirsContainNode(dirs, { platform, exists }) {
+  const nodeName = nodeBinaryName(platform)
+  return dirs.some(dir => exists(join(dir, nodeName)))
+}
+
 // Extract the trusted PATH slice out of raw probe stdout: the content between the
 // LAST start sentinel and the first end sentinel that follows it. Profile noise
 // before the last start marker (including any spurious earlier marker a profile
@@ -123,7 +200,7 @@ export function parseLoginPathOutput(text, { delim = delimiter, max = MAX_EXTRA_
   return [...new Set(
     slice
       .split(delim)
-      .map(entry => entry.trim())
+      .map(entry => entry.replace(/^[\r\n]+|[\r\n]+$/g, ''))
       .filter(entry => (entry.startsWith('/') || /^[A-Za-z]:[\\/]/.test(entry))
         && !entry.includes('\r') && !entry.includes('\n') && !entry.includes('\0')),
   )].slice(0, max)
@@ -157,8 +234,20 @@ async function defaultProbe(file, args, { env } = {}) {
 // Last non-empty line of a probe's stdout: `npm prefix -g` prints exactly one line,
 // but a noisy npmrc script or shell wrapper can prepend junk.
 function lastMeaningfulLine(raw) {
-  const lines = String(raw ?? '').split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  const lines = String(raw ?? '').split(/\r?\n/).map(line => line.replace(/^[\r\n]+|[\r\n]+$/g, '')).filter(line => line !== '')
   return lines.at(-1)
+}
+
+// npm's global prefix must be one absolute path that can safely become a PATH entry.
+// A relative answer, an embedded delimiter, or control characters mean wrapper noise
+// (or a corrupt npm installation), not a directory plugins may search.
+function validNpmPrefix(line, platform) {
+  if (typeof line !== 'string' || line === '') return false
+  const pathApi = platform === 'win32' ? win32 : posix
+  const pathDelimiter = platform === 'win32' ? ';' : ':'
+  return pathApi.isAbsolute(line)
+    && !line.includes(pathDelimiter)
+    && !line.includes('\r') && !line.includes('\n') && !line.includes('\0')
 }
 
 // True when `npm` exists in one of the candidate PATH directories. Existence-only
@@ -211,19 +300,14 @@ export async function refreshUserPathDirs({
     if (loginDirs.length > 0) out.push(...loginDirs)
     const parentKey = pathKeyOf(env)
     const parentPath = typeof env?.[parentKey] === 'string' ? env[parentKey] : ''
-    const runtimeDir = nodeRuntimeDir({ execPath, platform, exists })
     const candidate = buildChildPath(parentPath, {
-      extraDirs: [
-        ...loginDirs,
-        ...(runtimeDir !== null ? [runtimeDir] : []),
-        ...wellKnownDirs({ home, platform, env, exists }),
-      ],
+      extraDirs: userPathDirs({ loginDirs, platform, env, exists, execPath, home }),
       delim: platform === 'win32' ? ';' : ':',
     })
     if (npmExistsOnPath(candidate, { platform, exists })) {
       const prefix = await probe('npm', ['prefix', '-g'], { env: pluginProbeEnv({ baseEnv: env, pathOverride: candidate }) }).catch(() => undefined)
       const line = typeof prefix === 'string' ? lastMeaningfulLine(prefix) : undefined
-      if (line) {
+      if (validNpmPrefix(line, platform)) {
         const npmBin = platform === 'win32' ? line : join(line, 'bin')
         if (!out.includes(npmBin)) out.push(npmBin)
       }
@@ -255,13 +339,8 @@ export async function refreshUserPathDirs({
     // prefix against THAT — the sparse launchd PATH alone rarely carries npm.
     const parentKey = pathKeyOf(process.env)
     const parentPath = typeof process.env?.[parentKey] === 'string' ? process.env[parentKey] : ''
-    const runtimeDir = nodeRuntimeDir()
     const candidate = buildChildPath(parentPath, {
-      extraDirs: [
-        ...loginDirs,
-        ...(runtimeDir !== null ? [runtimeDir] : []),
-        ...wellKnownDirs(),
-      ],
+      extraDirs: userPathDirs({ loginDirs }),
       delim: ':',
     })
     if (npmExistsOnPath(candidate, { platform, exists: existsSync })) {
@@ -269,7 +348,7 @@ export async function refreshUserPathDirs({
         env: pluginProbeEnv({ pathOverride: candidate }),
       })
       const line = typeof prefix === 'string' ? lastMeaningfulLine(prefix) : undefined
-      if (line) {
+      if (validNpmPrefix(line, platform)) {
         const npmBin = join(line, 'bin')
         if (!out.includes(npmBin) && existsSync(npmBin)) out.push(npmBin)
       }
@@ -282,9 +361,10 @@ export async function refreshUserPathDirs({
 
 /**
  * Extra directories (beyond the parent PATH) a plugin subprocess may need, deduped
- * in lookup order: frozen login-shell entries, then the running Node's bin folder,
- * then well-known install folders that exist. Pure and synchronous so both command
- * probing and child-env construction can share it; `loginDirs` is injectable for tests.
+ * in lookup order: frozen login-shell entries, the running or bundled Node's bin
+ * folder, the newest nvm fallback when login PATH has no Node, then well-known
+ * install folders that exist. Pure and synchronous so both command probing and
+ * child-env construction can share it; `loginDirs` is injectable for tests.
  */
 export function userPathDirs({
   loginDirs = frozenLoginDirs ?? [],
@@ -293,6 +373,7 @@ export function userPathDirs({
   exists = existsSync,
   execPath = process.execPath,
   home = homedir(),
+  readdir = readdirSync,
 } = {}) {
   const out = []
   for (const dir of loginDirs) {
@@ -300,6 +381,16 @@ export function userPathDirs({
   }
   const runtimeDir = nodeRuntimeDir({ execPath, platform, exists })
   if (runtimeDir !== null && !out.includes(runtimeDir)) out.push(runtimeDir)
+  for (const dir of standaloneNodeDirs({ env, platform, exists, execPath })) {
+    if (!out.includes(dir)) out.push(dir)
+  }
+  // zsh users often initialize nvm in .zshrc, which a login probe does not read.
+  // Only scan the newest installed nvm Node when the login result itself has none;
+  // an explicit login-shell Node keeps the user's chosen precedence.
+  if (!dirsContainNode(loginDirs, { platform, exists })) {
+    const nvmBin = latestNvmNodeBin({ home, platform, exists, readdir })
+    if (nvmBin !== null && !out.includes(nvmBin)) out.push(nvmBin)
+  }
   for (const dir of wellKnownDirs({ home, platform, env, exists })) {
     if (!out.includes(dir)) out.push(dir)
   }
@@ -326,19 +417,41 @@ export function pathKeyOf(env) {
 }
 
 /**
+ * Return a copy of an env object whose PATH spelling is canonical uppercase.
+ * The MCP SDK's default environment uses uppercase `PATH` even on Windows; any
+ * mixed-case `Path` in the explicit layer would coexist with it instead of
+ * overriding it. The last PATH-spelled entry wins, matching object-merge order.
+ */
+export function canonicalPathEnv(env) {
+  const out = {}
+  let hasPath = false
+  let pathValue
+  for (const [key, value] of Object.entries(env ?? {})) {
+    if (key.toUpperCase() === 'PATH') {
+      hasPath = true
+      pathValue = value
+    } else {
+      out[key] = value
+    }
+  }
+  if (hasPath) out.PATH = pathValue
+  return out
+}
+
+/**
  * The explicit PATH entry for a plugin child's env config, given the base env the
- * host would otherwise pass. Returns `{ key, value }` — `key` preserves the parent
- * spelling (`Path` on Windows) so the merged child env carries exactly one PATH.
- * The default extra dirs and the separator both follow the TARGET platform, so a
+ * host would otherwise pass. The key is always canonical uppercase `PATH` so it
+ * cleanly overrides the MCP SDK's default uppercase PATH on every platform. The
+ * default extra dirs and the separator both follow the TARGET platform, so a
  * win32 child path is always `;`-joined even when computed from a POSIX host test.
  */
 export function childPathEntry(env = process.env, {
-  extraDirs = userPathDirs({ env, platform }),
   platform = process.platform,
+  extraDirs = userPathDirs({ env, platform }),
 } = {}) {
   const isWin = platform === 'win32'
   const delim = isWin ? ';' : ':'
-  const key = pathKeyOf(env)
-  const parentValue = env && typeof env === 'object' && typeof env[key] === 'string' ? env[key] : ''
-  return { key, value: buildChildPath(parentValue, { extraDirs, delim }) }
+  const parentKey = pathKeyOf(env)
+  const parentValue = env && typeof env === 'object' && typeof env[parentKey] === 'string' ? env[parentKey] : ''
+  return { key: 'PATH', value: buildChildPath(parentValue, { extraDirs, delim }) }
 }

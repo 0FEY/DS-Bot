@@ -19,7 +19,7 @@ import {
 import { hashPluginTree, localPluginDirOf } from './content-hash.js'
 import { consentFingerprint, evaluateConsent } from './consent.js'
 import { envNullificationOverlay, sanitizePluginEnv } from './env.js'
-import { refreshUserPathDirs } from './user-path.js'
+import { canonicalPathEnv, refreshUserPathDirs } from './user-path.js'
 import { createKillListStore } from './kill-list.js'
 import { normalizeExecutionWithImplied, tryNormalizeExecution } from './tiers.js'
 import { defaultRegistryUrl } from './registry-url.js'
@@ -403,10 +403,10 @@ export function install(rt) {
     // absent; see env.js for the exact boundary), then the allowlisted runner env,
     // then the manifest's own declared entries verbatim on top: a deliberate user
     // declaration can still consciously re-enable one of these variables.
-    const env = {
+    const env = canonicalPathEnv({
       ...envNullificationOverlay(),
       ...sanitizePluginEnv(runnerEnv ?? {}, declaredEnv),
-    }
+    })
     return { transport: 'stdio', serverName, command, args: expandedArgs, env, failOnStartupError: true }
   }
 

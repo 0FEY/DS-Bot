@@ -8,7 +8,7 @@ import { accessSync, constants, statSync } from 'node:fs'
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname, posix, win32 } from 'node:path'
 import { replaceFile } from '../files.js'
-import { childPathEntry, userPathDirs } from './user-path.js'
+import { canonicalPathEnv, childPathEntry, userPathDirs } from './user-path.js'
 import { BUNDLED_PLUGIN_CATALOG, defaultRegistryUrl } from './registry-url.js'
 import { PLUGIN_CATEGORIES } from './sdk.js'
 import { normalizeExecutionWithImplied } from './tiers.js'
@@ -473,7 +473,7 @@ export function resolveMcpPresetCommand(mcp, {
       }
       merged[key] = value
     }
-    return { ...result, env: merged }
+    return { ...result, env: canonicalPathEnv(merged) }
   }
   const probeEnv = { ...env }
   for (const key of Object.keys(probeEnv)) {
@@ -493,23 +493,34 @@ export function resolveMcpPresetCommand(mcp, {
   }
   const npxBin = platform === 'win32' ? 'npx.cmd' : 'npx'
   const pnpmBin = platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
-  let runner
-  if (probeWithPath(npxBin)) {
-    runner = (spec, args) => ({ command: npxBin, args: ['-y', spec, ...args] })
-  } else if (packageManager?.command && probeWithPath(packageManager.command)) {
+  const npxRunner = () => (probeWithPath(npxBin)
+    ? (spec, args) => ({ command: npxBin, args: ['-y', spec, ...args] })
+    : null)
+  const packageManagerRunner = () => {
+    if (!packageManager?.command || !probeWithPath(packageManager.command)) return null
     const pmArgs = [...(packageManager.args ?? [])]
     const pmEnv = { ...packageManager.env }
     const hasPmEnv = Object.keys(pmEnv).length > 0
-    runner = (spec, args) => ({
+    return (spec, args) => ({
       command: packageManager.command,
       args: [...pmArgs, 'dlx', spec, ...args],
       ...(hasPmEnv ? { env: { ...pmEnv } } : {}),
     })
-  } else if (pnpmPath && probeWithPath(pnpmPath)) {
-    runner = (spec, args) => ({ command: pnpmPath, args: ['dlx', spec, ...args] })
-  } else if (probeWithPath(pnpmBin)) {
-    runner = (spec, args) => ({ command: pnpmBin, args: ['dlx', spec, ...args] })
-  } else {
+  }
+  const configuredPnpmRunner = () => (pnpmPath && probeWithPath(pnpmPath)
+    ? (spec, args) => ({ command: pnpmPath, args: ['dlx', spec, ...args] })
+    : null)
+  const pathPnpmRunner = (bin = pnpmBin) => (probeWithPath(bin)
+    ? (spec, args) => ({ command: bin, args: ['dlx', spec, ...args] })
+    : null)
+  // Windows batch wrappers are not directly executable for the MCP client's
+  // `shell: false` spawn. A bundled executable runner therefore outranks an
+  // npx.cmd merely discovered on the augmented PATH; the batch wrappers remain
+  // explicit fallbacks when no directly executable runner exists.
+  const runner = platform === 'win32'
+    ? (packageManagerRunner() ?? configuredPnpmRunner() ?? pathPnpmRunner('pnpm.exe') ?? npxRunner() ?? pathPnpmRunner())
+    : (npxRunner() ?? packageManagerRunner() ?? configuredPnpmRunner() ?? pathPnpmRunner())
+  if (runner === null) {
     throw new Error('Neither npx nor pnpm is available on PATH to run this MCP plugin.')
   }
   if (probe === hasExecutable) {
@@ -857,14 +868,19 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
     // Read-only windows share the team's data directory: the cache belongs to the
     // writable window, so they never write it (mirroring the kill-list store contract).
     if (!isWritable()) return
-    // A bundled-only offline snapshot must never overwrite a good persisted remote
-    // catalog: the offline entries are a strict subset of what a healthy cache holds,
-    // and the surviving cache is what offline restarts hydrate from.
-    if (payload?.offline === true) return
+    // An incomplete snapshot must never overwrite a good persisted remote catalog:
+    // bundled-only offline entries are a strict subset of a healthy cache, and a
+    // partial multi-source refresh is missing whichever source failed. The surviving
+    // complete cache is what offline restarts hydrate from.
+    if (payload?.offline === true || (Array.isArray(payload?.errors) && payload.errors.length > 0)) return
     const temp = `${cachePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
     try {
       await mkdir(dirname(cachePath), { recursive: true })
       await writeFile(temp, JSON.stringify(payload, null, 2), 'utf8')
+      // Writability can change while the temp file is being written (the writable
+      // window can close and hand the team to a read-only one). Re-check at the
+      // commit boundary so the read-only window never replaces the shared cache.
+      if (!isWritable()) throw new Error('catalog cache became read-only during write')
       await replaceFile(temp, cachePath)
     } catch {
       await unlink(temp).catch(() => {})

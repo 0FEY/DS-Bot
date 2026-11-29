@@ -8,7 +8,8 @@
 //      macOS Dock launch hands the host a sparse launchd PATH that breaks the
 //      `#!/usr/bin/env node` shims of npm-delivered MCP servers.
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { test } from 'node:test'
@@ -271,6 +272,8 @@ test('#2406: MCP runtime config gives the child a PATH with the parent prefix pl
     await call('plugins-retry', {})
     assert.ok(mountedConfigs.length > 0, 'the MCP plugin mounted')
     const env = mountedConfigs.at(-1).env
+    const runtimePathKeys = Object.keys(env).filter(k => k.toUpperCase() === 'PATH')
+    assert.deepEqual(runtimePathKeys, ['PATH'], 'the final runtime config uses canonical uppercase PATH')
     const pathEntry = Object.entries(env).find(([k]) => k.toUpperCase() === 'PATH')
     assert.ok(pathEntry, 'the stdio MCP child config carries a PATH')
     const childDirs = pathEntry[1].split(delimiter)
@@ -412,12 +415,12 @@ test('probe env is plugin-sanitized: raw parent PATH, no agent search dirs, no c
   assert.equal(overridden.PATH, '/a:/b')
 })
 
-test('childPathEntry follows the target platform: ; delimiter and Windows-cased Path on win32', () => {
+test('childPathEntry follows the target platform delimiter and canonical uppercase PATH', () => {
   const entry = childPathEntry(
     { Path: 'C:\\Windows' },
     { platform: 'win32', extraDirs: ['C:\\Users\\x\\bin'] },
   )
-  assert.equal(entry.key, 'Path', 'the parent spelling is preserved')
+  assert.equal(entry.key, 'PATH', 'the final key is canonical even when the parent spells it Path')
   assert.equal(entry.value, 'C:\\Windows;C:\\Users\\x\\bin', 'win32 children are ;-joined even when composed off-platform')
   const posix = childPathEntry({ PATH: '/usr/bin' }, { platform: 'linux', extraDirs: ['/opt/homebrew/bin'] })
   assert.equal(posix.key, 'PATH')
@@ -453,8 +456,8 @@ test('the child env never carries duplicate PATH keys even when the parent spell
     )
     const pathKeys = Object.keys(resolved.env).filter(k => k.toUpperCase() === 'PATH')
     assert.equal(pathKeys.length, 1)
-    assert.equal(pathKeys[0], 'Path', 'the parent spelling leads the merged child env')
-    assert.equal(resolved.env.Path, 'C:\\Windows;C:\\Extras')
+    assert.equal(pathKeys[0], 'PATH', 'the final spelling cleanly overrides the MCP SDK default PATH')
+    assert.equal(resolved.env.PATH, 'C:\\Windows;C:\\Extras')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -574,5 +577,215 @@ test('streamable-http MCP mounts never spawn the login-shell probe; stdio mounts
     await ctx.dispose()
   } finally {
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  }
+})
+
+// --- 4. Review round 2 regressions ---
+
+test('PATH parsing strips only protocol newlines and preserves directory whitespace', () => {
+  const spaced = `/opt/space bin ${delimiter}/opt/trailing-space `
+  const parsed = parseLoginPathOutput(`${LOGIN_PATH_START}\n${spaced}\n${LOGIN_PATH_END}`)
+  assert.deepEqual(parsed, ['/opt/space bin ', '/opt/trailing-space '],
+    'spaces inside or at the end of a real directory name survive; only protocol CR/LF is stripped')
+})
+
+test('npm prefix -g output must be one absolute PATH-safe directory', async () => {
+  const fakeNpm = mkdtempSync(join(tmpdir(), 'ds-bot-npmvalidate-'))
+  try {
+    writeFileSync(join(fakeNpm, 'npm'), '#!/bin/sh\n')
+    const runWithPrefix = async (prefix) => refreshUserPathDirs({
+      env: { PATH: fakeNpm },
+      platform: 'linux',
+      probe: async (_file, args) => {
+        if (args.includes('prefix')) return `noise\n${prefix}\n`
+        return `${LOGIN_PATH_START}\n/opt/login/bin\n${LOGIN_PATH_END}\n`
+      },
+    })
+    for (const bad of ['relative/prefix', '/opt/one:/opt/two', '/opt/control\rbad']) {
+      const dirs = await runWithPrefix(bad)
+      assert.equal(dirs.some(dir => dir.includes('relative') || dir.includes('/opt/one') || dir.includes('control')),
+        false, `invalid npm prefix is ignored: ${JSON.stringify(bad)}`)
+    }
+    const valid = '/opt/npm prefix '
+    const dirs = await runWithPrefix(valid)
+    assert.ok(dirs.includes(join(valid, 'bin')), 'an absolute prefix with valid whitespace is preserved verbatim')
+  } finally {
+    rmSync(fakeNpm, { recursive: true, force: true })
+  }
+})
+
+test('childPathEntry computes default extra dirs without a parameter TDZ failure', () => {
+  const entry = childPathEntry({ PATH: '/usr/bin' })
+  assert.equal(entry.key, 'PATH')
+  assert.equal(entry.value.split(delimiter)[0], '/usr/bin')
+})
+
+test('userPathDirs uses the newest installed nvm Node only when the login shell has none', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ds-bot-nvm-'))
+  try {
+    const home = join(root, 'home')
+    for (const version of ['v20.9.0', 'v22.11.0']) {
+      mkdirSync(join(home, '.nvm', 'versions', 'node', version, 'bin'), { recursive: true })
+      writeFileSync(join(home, '.nvm', 'versions', 'node', version, 'bin', 'node'), '')
+    }
+    const missingLogin = join(root, 'login-without-node')
+    mkdirSync(missingLogin)
+    const execPath = join(root, 'Electron')
+    const dirs = userPathDirs({ loginDirs: [missingLogin], home, execPath, env: {}, platform: 'linux' })
+    assert.ok(dirs.includes(join(home, '.nvm', 'versions', 'node', 'v22.11.0', 'bin')),
+      'the newest installed nvm Node bin is a POSIX fallback')
+    assert.equal(dirs.includes(join(home, '.nvm', 'versions', 'node', 'v20.9.0', 'bin')), false,
+      'older nvm installations do not shadow the newest one')
+
+    const loginWithNode = join(root, 'login-with-node')
+    mkdirSync(loginWithNode)
+    writeFileSync(join(loginWithNode, 'node'), '')
+    const withLoginNode = userPathDirs({ loginDirs: [loginWithNode], home, execPath, env: {}, platform: 'linux' })
+    assert.equal(withLoginNode.includes(join(home, '.nvm', 'versions', 'node', 'v22.11.0', 'bin')), false,
+      'an nvm fallback is not needed when the login shell already resolves node')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('packaged runtime Node is a PATH fallback and a real env-node shim executes with sparse PATH', () => {
+  if (process.platform === 'win32') return
+  const root = mkdtempSync(join(tmpdir(), 'ds-bot-shimpath-'))
+  try {
+    const runtime = join(root, 'runtime')
+    const nodeBin = join(runtime, 'primary-runtime', 'dependencies', 'node', 'bin')
+    mkdirSync(nodeBin, { recursive: true })
+    symlinkSync(process.execPath, join(nodeBin, 'node'))
+    const home = join(root, 'home')
+    mkdirSync(home)
+    const fakeElectron = join(root, 'DS Bot.app', 'Contents', 'MacOS', 'DS Bot')
+    const dirs = userPathDirs({
+      loginDirs: [],
+      env: { PATH: '/usr/bin:/bin', DS_BOT_RUNTIME_DIR: runtime },
+      execPath: fakeElectron,
+      home,
+    })
+    assert.ok(dirs.includes(nodeBin), 'the packaged primary-runtime Node bin is exposed as a fallback')
+
+    const shim = join(root, 'shim')
+    writeFileSync(shim, '#!/usr/bin/env node\nprocess.stdout.write("env-node-shim-ok")\n')
+    chmodSync(shim, 0o755)
+    const childPath = buildChildPath('/usr/bin:/bin', { extraDirs: dirs, delim: delimiter })
+    const result = spawnSync(shim, [], { env: { PATH: childPath }, encoding: 'utf8' })
+    assert.equal(result.error, undefined)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout, 'env-node-shim-ok')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('standalone Node hints reject the packaged Electron app executable', () => {
+  const electron = '/Applications/DS Bot.app/Contents/MacOS/DS Bot'
+  const dirs = userPathDirs({
+    loginDirs: [],
+    platform: 'darwin',
+    env: { DS_BOT_OFFICE_NODE: electron },
+    exists: (file) => file === electron,
+    execPath: electron,
+    home: '/nonexistent-home',
+  })
+  assert.equal(dirs.includes('/Applications/DS Bot.app/Contents/MacOS'), false,
+    'the Electron shell executable is never treated as Node')
+})
+
+test('Windows bundled package manager outranks npx.cmd discovered on the augmented PATH', () => {
+  const probes = []
+  const resolved = resolveMcpPresetCommand(
+    { transport: 'stdio', packageSpec: 'x@1.0.0', args: [] },
+    {
+      env: { Path: 'C:\\Windows' },
+      platform: 'win32',
+      extraPathDirs: ['C:\\Users\\x\\bin'],
+      probe: (bin) => {
+        probes.push(bin)
+        return bin === 'C:\\runner.exe' || bin === 'npx.cmd'
+      },
+      packageManager: { command: 'C:\\runner.exe', args: ['--expose-internals', 'C:\\pnpm.cjs'], env: { ELECTRON_RUN_AS_NODE: '1' } },
+    },
+  )
+  assert.equal(resolved.command, 'C:\\runner.exe', 'the directly executable bundled runner wins')
+  assert.deepEqual(resolved.args.slice(0, 3), ['--expose-internals', 'C:\\pnpm.cjs', 'dlx'])
+  assert.equal(probes.includes('npx.cmd'), false, 'npx.cmd is not even probed once the bundled runner resolves')
+})
+
+test('the resolved env cannot be shadowed by the MCP SDK default uppercase PATH', () => {
+  const resolved = resolveMcpPresetCommand(
+    { transport: 'stdio', command: 'C:\\tools\\server.exe', args: [] },
+    { env: { Path: 'C:\\Windows' }, platform: 'win32', extraPathDirs: ['C:\\Extras'] },
+  )
+  assert.deepEqual(Object.keys(resolved.env).filter(k => k.toUpperCase() === 'PATH'), ['PATH'])
+  const sdkMerged = { PATH: 'C:\\SparseDefault', ...resolved.env }
+  assert.equal(sdkMerged.PATH, 'C:\\Windows;C:\\Extras',
+    'because the explicit key is uppercase too, the SDK merge cannot keep the sparse default')
+  assert.equal(Object.hasOwn(sdkMerged, 'Path'), false)
+})
+
+test('a window that becomes read-only mid-write aborts before replacing the cache', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-midwrite-ro-'))
+  try {
+    const cachePath = join(home, 'plugin-catalog-cache.json')
+    let calls = 0
+    const manager = createCatalogManager({
+      cachePath,
+      writable: () => {
+        calls += 1
+        return calls === 1
+      },
+      fetchImpl: async () => new Response(registryDoc([{ id: 'mcp:x', name: 'X', kind: 'mcp', install: { mcp: { transport: 'stdio', packageSpec: 'x@1.0.0' } } }]), { status: 200 }),
+    })
+    const snap = await manager.load({ force: true })
+    assert.ok(snap.entries.some(e => e.id === 'mcp:x'), 'the in-memory load still succeeds')
+    assert.equal(existsSync(cachePath), false, 'the read-only window never commits the shared cache')
+    assert.equal(readdirSync(home).filter(name => name.endsWith('.tmp')).length, 0, 'the aborted temp file is removed')
+    assert.ok(calls >= 2, 'writability is checked again at the commit boundary')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a partially failed remote refresh never overwrites the last complete disk cache', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-partialcat-'))
+  try {
+    const cachePath = join(home, 'plugin-catalog-cache.json')
+    const custom = { id: 'custom', name: 'Custom', url: 'https://custom.example.com/catalog.json', enabled: true }
+    const entry = { id: 'mcp:complete', name: 'Complete', kind: 'mcp', install: { mcp: { transport: 'stdio', packageSpec: 'complete@1.0.0' } } }
+    let failCustom = false
+    let failOfficial = false
+    const fetchImpl = async (url) => {
+      if (String(url).includes('custom.example.com')) {
+        if (failCustom) throw new Error('custom source down')
+        return new Response(registryDoc([]), { status: 200 })
+      }
+      if (failOfficial) throw new Error('official source down')
+      return new Response(registryDoc([entry]), { status: 200 })
+    }
+    const manager = createCatalogManager({ cachePath, fetchImpl })
+    const first = await manager.load({ sources: [custom], force: true })
+    assert.equal(first.errors.length, 0)
+    const completeCache = readFileSync(cachePath, 'utf8')
+    assert.ok(completeCache.includes('mcp:complete'))
+
+    failCustom = true
+    const partialCustom = await manager.load({ sources: [custom], force: true })
+    assert.equal(partialCustom.errors.length, 1)
+    assert.equal(partialCustom.offline, false, 'the official source still succeeded')
+    assert.equal(readFileSync(cachePath, 'utf8'), completeCache,
+      'a custom-source failure must not replace the complete cache with a partial catalog')
+
+    failCustom = false
+    failOfficial = true
+    const partialOfficial = await manager.load({ sources: [custom], force: true })
+    assert.equal(partialOfficial.errors.length, 1)
+    assert.equal(partialOfficial.offline, false, 'the custom source still succeeded')
+    assert.equal(readFileSync(cachePath, 'utf8'), completeCache,
+      'an official-source failure must not replace the complete cache with a partial catalog')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
   }
 })
