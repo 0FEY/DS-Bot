@@ -28,6 +28,43 @@ const RESCAN_AFTER_MS = 5_000
 const SEAL_AFTER_MS = 60_000
 // Calls are summed per quarter hour, which every time zone offset divides.
 const SLOT_MS = 15 * 60_000
+const WAL_BUSY_TIMEOUT_MS = 5000
+const WAL_AUTOCHECKPOINT_PAGES = 250
+const WAL_JOURNAL_SIZE_LIMIT = 2 * 1024 * 1024
+const WAL_TRUNCATE_PAGES = 250
+const WAL_CHECKPOINT_INTERVAL_MS = 10 * 60_000
+const WAL_CHECKPOINT_WRITES = 50
+
+function checkpointWal(db, { truncate = false, closing = false, truncateAtPages = WAL_TRUNCATE_PAGES } = {}) {
+  if (db === undefined || db === null) return undefined
+  try {
+    if (closing) {
+      try { db.exec('PRAGMA busy_timeout = 0') } catch {}
+      try {
+        const res = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()
+        if (res?.busy === 0) return res
+      } catch {}
+      try {
+        return db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get()
+      } catch {
+        return undefined
+      }
+    }
+    const passive = db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get()
+    const shouldTruncate = truncate || (passive?.busy === 0 && Number(passive?.log ?? 0) >= truncateAtPages)
+    if (!shouldTruncate) return passive
+    try {
+      db.exec('PRAGMA busy_timeout = 0')
+      return db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() ?? passive
+    } catch {
+      return passive
+    } finally {
+      try { db.exec(`PRAGMA busy_timeout = ${WAL_BUSY_TIMEOUT_MS}`) } catch {}
+    }
+  } catch {
+    return undefined
+  }
+}
 
 const count = value => (Number.isSafeInteger(value) && value > 0 ? value : 0)
 const callCount = value => (Number.isSafeInteger(value) && value > 0 ? value : 1)
@@ -159,6 +196,7 @@ function memoryLedger() {
       for (const row of calls.values()) addTo(groups, row)
       return [...groups.values()]
     },
+    checkpoint() { return undefined },
     close() {},
   }
 }
@@ -168,8 +206,11 @@ export function sqliteLedger(DatabaseSync, path) {
   try {
     // Desktop and Web may share one DSH home; the other writer holds the lock
     // briefly, and the timeout must be armed before the WAL pragma can block.
-    db.exec('PRAGMA busy_timeout = 5000')
+    db.exec(`PRAGMA busy_timeout = ${WAL_BUSY_TIMEOUT_MS}`)
     db.exec('PRAGMA journal_mode = WAL')
+    db.exec('PRAGMA synchronous = NORMAL')
+    db.exec(`PRAGMA wal_autocheckpoint = ${WAL_AUTOCHECKPOINT_PAGES}`)
+    db.exec(`PRAGMA journal_size_limit = ${WAL_JOURNAL_SIZE_LIMIT}`)
     const version = db.prepare('PRAGMA user_version').get().user_version
     if (version !== LEDGER_VERSION) {
       db.exec('BEGIN IMMEDIATE')
@@ -233,6 +274,7 @@ export function sqliteLedger(DatabaseSync, path) {
     const putKind = db.prepare('INSERT OR REPLACE INTO kinds (session, kind) VALUES (?, ?)')
     const grouped = db.prepare('SELECT session, provider, model, kind, slot, input, cache_read AS cacheRead, cache_write AS cacheWrite, output, calls FROM call_slots ORDER BY session, provider, model, kind, slot')
     const insert = (row, live) => put.run(row.key, row.session, row.time, row.provider, row.model, row.kind, live ? 1 : 0, row.input, row.cacheRead, row.cacheWrite, row.output, callCount(row.calls))
+    checkpointWal(db)
     return {
       mark(session) {
         const row = getMark.get(session)
@@ -256,7 +298,11 @@ export function sqliteLedger(DatabaseSync, path) {
       kinds: () => new Map(allKinds.all().map(row => [row.session, row.kind])),
       setKind: (session, kind) => putKind.run(session, kind),
       groups: () => grouped.all().map(row => ({ ...row, slot: Number(row.slot) })),
-      close: () => db.close(),
+      checkpoint: opts => checkpointWal(db, opts),
+      close: () => {
+        checkpointWal(db, { closing: true })
+        db.close()
+      },
     }
   } catch (error) {
     db.close()
@@ -360,32 +406,39 @@ export function install(rt) {
     })
     return job
   }
-  ctx.effect(() => () => {
-    // Persist any usage already observed by active metered streams before closing the DB.
-    if (ledger !== undefined) {
-      for (const meter of activeMeters) meter.flush(ledger)
-    }
-    activeMeters.clear()
-    disposed = true
-    for (const timer of turnSyncTimers.values()) clearTimeout(timer)
-    turnSyncTimers.clear()
-    turnSyncing.clear()
-    turnSyncPending.clear()
-    turnSyncAbort.abort()
-    scanAbort?.abort()
-    scanAbort = undefined
-    const pending = opening
-    opening = undefined
-    ledger?.close()
-    ledger = undefined
-    early.length = 0
-    listed = []
-    journaled.clear()
-    unreadable.clear()
-    return pending?.then(() => {
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      if (!disposed && scanning === undefined && ledger !== undefined) ledger.checkpoint?.()
+    }, WAL_CHECKPOINT_INTERVAL_MS)
+    timer.unref?.()
+    return () => {
+      clearInterval(timer)
+      // Persist any usage already observed by active metered streams before closing the DB.
+      if (ledger !== undefined) {
+        for (const meter of activeMeters) meter.flush(ledger)
+      }
+      activeMeters.clear()
+      disposed = true
+      for (const timer of turnSyncTimers.values()) clearTimeout(timer)
+      turnSyncTimers.clear()
+      turnSyncing.clear()
+      turnSyncPending.clear()
+      turnSyncAbort.abort()
+      scanAbort?.abort()
+      scanAbort = undefined
+      const pending = opening
+      opening = undefined
       ledger?.close()
       ledger = undefined
-    }, () => {})
+      early.length = 0
+      listed = []
+      journaled.clear()
+      unreadable.clear()
+      return pending?.then(() => {
+        ledger?.close()
+        ledger = undefined
+      }, () => {})
+    }
   }, 'ds-bot: usage ledger')
 
   // Who each Session's calls belong to, from the team as it is now. Sessions forked or
@@ -604,6 +657,7 @@ export function install(rt) {
           cut > 0 ? ' before the scan ran out of time' : '',
           failed.length > 0 ? `: ${failed.map(([sessionId]) => sessionId).join(', ')} (first error: ${failed[0][1]})` : '')
       }
+      book.checkpoint?.()
     })().finally(() => {
       if (!disposed) scannedAt = Date.now()
       if (scanAbort === abort) scanAbort = undefined
@@ -760,12 +814,20 @@ export function install(rt) {
       try { journal(book, sessionId) } catch (error) { rt.warn('ds-bot: usage could not journal %s: %s', sessionId, error) }
     })()
   }
+  let liveWritesSinceCheckpoint = 0
   function record({ sessionId, kind, provider, model, usage }) {
     if (disposed) return
     noteSession(sessionId)
     const row = { key: `live:${randomUUID()}`, session: sessionId ?? '', time: Date.now(), provider: provider ?? '', model: model ?? '', kind, ...tokensOf(usage) }
     if (ledger !== undefined) {
-      try { ledger.add(row) } catch (error) { rt.warn('ds-bot: usage could not record a call: %s', error) }
+      try {
+        ledger.add(row)
+        liveWritesSinceCheckpoint += 1
+        if (liveWritesSinceCheckpoint >= WAL_CHECKPOINT_WRITES) {
+          liveWritesSinceCheckpoint = 0
+          ledger.checkpoint?.()
+        }
+      } catch (error) { rt.warn('ds-bot: usage could not record a call: %s', error) }
       return
     }
     early.push(row)
@@ -868,5 +930,6 @@ export function install(rt) {
 
   // A request DS Bot makes of a local agent CLI outside the model stream.
   const recordUsage = entry => record(entry)
-  Object.assign(rt, { usageView, tagUsage, carryUsageTag, ownRequest, recordUsage })
+  const checkpointUsageLedger = opts => (disposed ? undefined : ledger?.checkpoint?.(opts))
+  Object.assign(rt, { usageView, tagUsage, carryUsageTag, ownRequest, recordUsage, checkpointUsageLedger })
 }

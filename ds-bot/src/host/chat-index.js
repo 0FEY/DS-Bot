@@ -21,6 +21,43 @@ const ANY_TERM_HITS = 50
 const INDEX_TIMEOUT_MS = 120_000
 // A part still gets a few events (a title, a late reply) just after it ends.
 const SEAL_AFTER_MS = 60_000
+const WAL_BUSY_TIMEOUT_MS = 5000
+const WAL_AUTOCHECKPOINT_PAGES = 250
+const WAL_JOURNAL_SIZE_LIMIT = 2 * 1024 * 1024
+const WAL_TRUNCATE_PAGES = 250
+const WAL_CHECKPOINT_INTERVAL_MS = 10 * 60_000
+const WAL_CHECKPOINT_COMMITS = 20
+
+function checkpointWal(db, { truncate = false, closing = false, truncateAtPages = WAL_TRUNCATE_PAGES } = {}) {
+  if (db === undefined || db === null) return undefined
+  try {
+    if (closing) {
+      try { db.exec('PRAGMA busy_timeout = 0') } catch {}
+      try {
+        const res = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()
+        if (res?.busy === 0) return res
+      } catch {}
+      try {
+        return db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get()
+      } catch {
+        return undefined
+      }
+    }
+    const passive = db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get()
+    const shouldTruncate = truncate || (passive?.busy === 0 && Number(passive?.log ?? 0) >= truncateAtPages)
+    if (!shouldTruncate) return passive
+    try {
+      db.exec('PRAGMA busy_timeout = 0')
+      return db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() ?? passive
+    } catch {
+      return passive
+    } finally {
+      try { db.exec(`PRAGMA busy_timeout = ${WAL_BUSY_TIMEOUT_MS}`) } catch {}
+    }
+  } catch {
+    return undefined
+  }
+}
 
 const likeOf = term => `%${term.replace(/[\\%_]/g, char => `\\${char}`)}%`
 const HAN_RUN = /\p{Script=Han}{4,}/u
@@ -187,7 +224,7 @@ export function install(rt) {
     })().then((index) => {
       // The plugin may have been disposed while the file opened.
       if (disposed || indexOpening !== opening) {
-        index?.db.close()
+        closeIndex(index)
         return null
       }
       return chatIndex = index
@@ -195,10 +232,29 @@ export function install(rt) {
     return opening
   }
 
+  let commitsSinceCheckpoint = 0
+  let lastCheckpointAt = 0
+  function closeIndex(index) {
+    if (index === undefined || index === null) return
+    checkpointWal(index.db, { closing: true })
+    try { index.db.close() } catch {}
+  }
+  function maybeCheckpoint(index, { force = false } = {}) {
+    if (disposed || index === undefined || index === null || index !== chatIndex) return undefined
+    const now = Date.now()
+    if (!force && commitsSinceCheckpoint < WAL_CHECKPOINT_COMMITS && now - lastCheckpointAt < WAL_CHECKPOINT_INTERVAL_MS) return undefined
+    commitsSinceCheckpoint = 0
+    lastCheckpointAt = now
+    return checkpointWal(index.db)
+  }
+
   function createIndex(db) {
     try {
-      db.exec('PRAGMA busy_timeout = 5000')
+      db.exec(`PRAGMA busy_timeout = ${WAL_BUSY_TIMEOUT_MS}`)
       db.exec('PRAGMA journal_mode = WAL')
+      db.exec('PRAGMA synchronous = NORMAL')
+      db.exec(`PRAGMA wal_autocheckpoint = ${WAL_AUTOCHECKPOINT_PAGES}`)
+      db.exec(`PRAGMA journal_size_limit = ${WAL_JOURNAL_SIZE_LIMIT}`)
       if (db.prepare('PRAGMA user_version').get().user_version !== INDEX_VERSION) {
         db.exec(`
           DROP TABLE IF EXISTS lines;
@@ -226,6 +282,8 @@ export function install(rt) {
       // Keyed by (session, seq): pruned surfaceOp replacements are skipped before insert,
       // while short call_ids reused across later turns (e.g. `call_0`) keep every turn's output.
       const insertToolOutput = db.prepare('INSERT OR IGNORE INTO tool_outputs (call_id, session, seq, time, name, ok, text) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      checkpointWal(db)
+      lastCheckpointAt = Date.now()
       return {
         db,
         mark: db.prepare('SELECT through, keep, sealed, turn FROM marks WHERE session = ?'),
@@ -248,16 +306,23 @@ export function install(rt) {
       throw error
     }
   }
-  ctx.effect(() => () => {
-    disposed = true
-    const pending = indexOpening
-    indexOpening = undefined
-    chatIndex?.db.close()
-    chatIndex = undefined
-    return pending?.then(() => {
-      chatIndex?.db.close()
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      if (!disposed && chatIndex !== undefined && chatIndex !== null) maybeCheckpoint(chatIndex, { force: true })
+    }, WAL_CHECKPOINT_INTERVAL_MS)
+    timer.unref?.()
+    return () => {
+      clearInterval(timer)
+      disposed = true
+      const pending = indexOpening
+      indexOpening = undefined
+      closeIndex(chatIndex)
       chatIndex = undefined
-    }, () => {})
+      return pending?.then(() => {
+        closeIndex(chatIndex)
+        chatIndex = undefined
+      }, () => {})
+    }
   }, 'ds-bot: chat index')
 
   // Adds what a part said since its mark. Reads of one part wait for each other, so no
@@ -323,6 +388,8 @@ export function install(rt) {
         index.setMark.run(part.sessionId, last, keep ? 1 : 0, seal ? 1 : 0, turn)
         if (advanceToolMark) index.setToolMark.run(part.sessionId, last, seal ? 1 : 0)
         index.db.exec('COMMIT')
+        commitsSinceCheckpoint += 1
+        maybeCheckpoint(index)
       } catch (error) {
         index.db.exec('ROLLBACK')
         throw error
@@ -380,6 +447,8 @@ export function install(rt) {
         }
         index.setToolMark.run(part.sessionId, last, seal ? 1 : 0)
         index.db.exec('COMMIT')
+        commitsSinceCheckpoint += 1
+        maybeCheckpoint(index)
       } catch (error) {
         index.db.exec('ROLLBACK')
         throw error
@@ -696,5 +765,7 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { eventsBackwards, searchOwnChat, latestOwnChat, aroundOwnChat, recallToolOutput, forgetChatIndexSession, partIndex, ownChatBrief })
+  const checkpointChatIndex = opts => (disposed || !chatIndex ? undefined : checkpointWal(chatIndex.db, opts))
+
+  Object.assign(rt, { eventsBackwards, searchOwnChat, latestOwnChat, aroundOwnChat, recallToolOutput, forgetChatIndexSession, checkpointChatIndex, partIndex, ownChatBrief })
 }

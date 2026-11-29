@@ -10,7 +10,7 @@
 // queue per book. A window that only reads the team follows the file another host
 // writes: it reads a book again when the file has grown.
 import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs'
-import { appendFile, mkdir, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, open as openFile, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { replaceFile } from './files.js'
@@ -19,6 +19,20 @@ import { searchTextFor } from './search-text.js'
 const SEARCH_MAX = 20
 const MAX_BOOKS = 32
 const MAX_BYTES = 32 * 1024 * 1024
+const LEDGER_CONCURRENCY = 8
+
+async function eachLimited(items, limit, work) {
+  if (items.length === 0) return
+  let next = 0
+  const lane = async () => {
+    while (next < items.length) {
+      const item = items[next]
+      next += 1
+      await work(item)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane))
+}
 
 // A file name for a book: readable when the id is plain, hashed when it is not.
 export const bookFile = (book) => {
@@ -59,6 +73,9 @@ export function install(rt) {
   const activeMerges = new Map()
   /** @type {Map<string, (book: string) => object[] | undefined>} */
   const importers = new Map()
+  /** @type {Map<string, Promise<object>>} */
+  const opening = new Map()
+  let disposed = false
 
   const evict = (keepBook) => {
     if (books.size <= MAX_BOOKS && totalBytes <= MAX_BYTES) return
@@ -239,6 +256,200 @@ export function install(rt) {
     return entry
   }
 
+  const statOfAsync = async (book) => {
+    try {
+      const s = await stat(pathOf(book))
+      return { size: s.size, ino: s.ino, dev: s.dev }
+    } catch {
+      return undefined
+    }
+  }
+
+  // Non-blocking counterpart to `open(book)`: single-flight per book, racing safely
+  // with sync `open()`, `append()`, `prepend()`, `mergeRecords()`, and `drop()`.
+  async function openAsync(book) {
+    if (disposed) return { records: [], bySeq: new Map(), size: -1, bytes: 0, ino: 0, dev: 0, readOnly: !writes(), torn: false }
+    const known = books.get(book)
+    const canWrite = writes()
+    if (known !== undefined && canWrite && !known.readOnly) {
+      touch(book, known)
+      evict(book)
+      return known
+    }
+    const inflight = opening.get(book)
+    if (inflight !== undefined) return inflight
+    const gen = dropGen.get(book) ?? 0
+    const startWriting = writing.get(book)
+    const job = (async () => {
+      const currentKnown = books.get(book)
+      const writableNow = writes()
+      if (currentKnown !== undefined && writableNow && !currentKnown.readOnly) {
+        touch(book, currentKnown)
+        evict(book)
+        return currentKnown
+      }
+      const fileStat = !writableNow ? await statOfAsync(book) : undefined
+      if (disposed || (dropGen.get(book) ?? 0) !== gen) return open(book)
+      if (currentKnown !== undefined && !writableNow && books.get(book) === currentKnown) {
+        const currentSize = fileStat?.size ?? -1
+        const sameFile = fileStat !== undefined && fileStat.ino !== 0 && fileStat.ino === currentKnown.ino && fileStat.dev === currentKnown.dev
+        if ((fileStat === undefined && currentKnown.size === -1) || (!currentKnown.torn && sameFile && currentSize === currentKnown.size)) {
+          touch(book, currentKnown)
+          evict(book)
+          return currentKnown
+        }
+        if (sameFile && currentSize > currentKnown.size && currentKnown.size > 0 && !currentKnown.torn) {
+          let fh
+          let validTail = false
+          try {
+            fh = await openFile(pathOf(book), 'r')
+            const fdStat = await fh.stat()
+            if (!disposed && (dropGen.get(book) ?? 0) === gen && books.get(book) === currentKnown
+              && fdStat.ino !== 0 && fdStat.ino === currentKnown.ino && fdStat.dev === currentKnown.dev && fdStat.size >= currentKnown.size) {
+              const length = fdStat.size - currentKnown.size
+              if (length === 0) {
+                validTail = true
+              } else {
+                const tailBuf = Buffer.alloc(length)
+                let offset = 0
+                while (offset < length) {
+                  const { bytesRead } = await fh.read(tailBuf, offset, length - offset, currentKnown.size + offset)
+                  if (bytesRead === 0) break
+                  offset += bytesRead
+                }
+                if (!disposed && (dropGen.get(book) ?? 0) === gen && books.get(book) === currentKnown) {
+                  const chunk = tailBuf.subarray(0, offset)
+                  const added = parseBook(chunk.toString('utf8'))
+                  for (const record of added) {
+                    currentKnown.records.push(record)
+                    if (Number.isInteger(record.seq)) currentKnown.bySeq.set(record.seq, record)
+                    if (currentKnown.view !== undefined) note(currentKnown.view, record, currentKnown.records.length - 1)
+                  }
+                  currentKnown.size += offset
+                  currentKnown.bytes += offset
+                  totalBytes += offset
+                  if (offset > 0 && chunk[offset - 1] !== 0x0a) currentKnown.torn = true
+                  validTail = true
+                }
+              }
+            }
+          } catch {
+            // Fall back to a full async read below.
+          } finally {
+            await fh?.close().catch(() => {})
+          }
+          if (validTail) {
+            touch(book, currentKnown)
+            evict(book)
+            return currentKnown
+          }
+        }
+      }
+      let buf
+      let text
+      let size = -1
+      let ino = 0
+      let dev = 0
+      let fh
+      try {
+        fh = await openFile(pathOf(book), 'r')
+        const st = await fh.stat()
+        ino = st.ino
+        dev = st.dev
+        buf = await fh.readFile()
+        size = buf.length
+        text = buf.toString('utf8')
+      } catch (error) {
+        if (error?.code !== 'ENOENT') rt.warn('ds-bot: ledger %s could not be read: %s', book, error?.message ?? error)
+      } finally {
+        await fh?.close().catch(() => {})
+      }
+      if (disposed || (dropGen.get(book) ?? 0) !== gen) {
+        return { records: [], bySeq: new Map(), size: -1, bytes: 0, ino: 0, dev: 0, readOnly: !writes(), torn: false }
+      }
+      // If a synchronous open/append/prepend/mergeRecords populated or mutated this book while we read, keep the live entry.
+      const raced = books.get(book)
+      if ((raced !== undefined && raced !== currentKnown) || writing.get(book) !== startWriting || writes() !== writableNow) {
+        return raced ?? open(book)
+      }
+      let records = text === undefined ? [] : parseBook(text)
+      if (text === undefined) {
+        const prefix = book.slice(0, book.indexOf('-') + 1)
+        const imported = importers.get(prefix)?.(book)
+        if (imported !== undefined && imported.length > 0) {
+          records = imported
+          if (writableNow) {
+            try {
+              await mkdir(dir, { recursive: true })
+              if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes()) return books.get(book) ?? { records, bySeq: index(records), size: -1, bytes: 0, ino: 0, dev: 0, readOnly: true, torn: false }
+              const temp = `${pathOf(book)}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+              try {
+                await writeFile(temp, records.map(record => `${JSON.stringify(record)}\n`).join(''), 'utf8')
+                await replaceFile(temp, pathOf(book))
+              } catch (writeError) {
+                await unlink(temp).catch(() => {})
+                throw writeError
+              }
+              const writtenStat = await statOfAsync(book)
+              size = writtenStat?.size ?? -1
+              ino = writtenStat?.ino ?? 0
+              dev = writtenStat?.dev ?? 0
+            } catch (error) {
+              rt.warn('ds-bot: ledger %s could not be started from earlier messages: %s', book, error?.message ?? error)
+            }
+          }
+        }
+      }
+      if (disposed || (dropGen.get(book) ?? 0) !== gen) {
+        return { records: [], bySeq: new Map(), size: -1, bytes: 0, ino: 0, dev: 0, readOnly: !writes(), torn: false }
+      }
+      const latest = books.get(book)
+      if ((latest !== undefined && latest !== currentKnown) || writing.get(book) !== startWriting) {
+        return latest ?? open(book)
+      }
+      const entry = {
+        records,
+        bySeq: index(records),
+        size,
+        bytes: Math.max(size, 0),
+        ino,
+        dev,
+        readOnly: !writableNow,
+        torn: buf !== undefined && buf.length > 0 && buf[buf.length - 1] !== 0x0a,
+      }
+      setBook(book, entry)
+      return entry
+    })().finally(() => {
+      if (opening.get(book) === job) opening.delete(book)
+    })
+    opening.set(book, job)
+    return job
+  }
+
+  async function preload(bookNames) {
+    if (disposed) return 0
+    let names
+    if (bookNames === undefined) {
+      try {
+        const entries = await readdir(dir)
+        names = entries.filter(name => name.endsWith('.jsonl')).map(name => name.slice(0, -6)).slice(0, MAX_BOOKS)
+      } catch (error) {
+        if (error?.code !== 'ENOENT') rt.warn('ds-bot: ledger directory could not be read: %s', error?.message ?? error)
+        return 0
+      }
+    } else {
+      names = [...new Set((Array.isArray(bookNames) ? bookNames : [bookNames]).filter(name => typeof name === 'string' && name !== ''))].slice(0, MAX_BOOKS)
+    }
+    if (disposed || names.length === 0) return 0
+    let loadedCount = 0
+    await eachLimited(names, LEDGER_CONCURRENCY, async (book) => {
+      if (disposed) return
+      const entry = await openAsync(book)
+      if (entry.size >= 0 || entry.records.length > 0) loadedCount += 1
+    })
+    return loadedCount
+  }
+
   // Appends a record: in memory at once, on disk in order.
   function append(book, record) {
     const entry = open(book)
@@ -389,10 +600,11 @@ export function install(rt) {
         if (!writes() || (dropGen.get(book) ?? 0) !== gen) return false
         let diskText
         try {
-          diskText = readFileSync(pathOf(book), 'utf8')
+          diskText = await readFile(pathOf(book), 'utf8')
         } catch (error) {
           if (error?.code !== 'ENOENT') throw error
         }
+        if (!writes() || (dropGen.get(book) ?? 0) !== gen) return false
         const existingOnDisk = diskText !== undefined
         const current = preIncluded !== undefined
           ? initialKnown.records.filter(record => preIncluded.has(record))
@@ -510,6 +722,8 @@ export function install(rt) {
 
   const ledger = {
     open,
+    openAsync,
+    preload,
     hasBook: book => books.has(book) || statOf(book) !== undefined,
     append,
     prepend,
@@ -598,8 +812,12 @@ export function install(rt) {
   }
   rt.ledger = ledger
   // What is still on its way to disk lands before the plugin goes.
-  rt.ctx?.effect?.(() => () => flush().finally(() => {
-    books.clear()
-    totalBytes = 0
-  }), 'ds-bot: ledger')
+  rt.ctx?.effect?.(() => () => {
+    disposed = true
+    return Promise.allSettled([flush(), ...opening.values()]).finally(() => {
+      books.clear()
+      opening.clear()
+      totalBytes = 0
+    })
+  }, 'ds-bot: ledger')
 }
