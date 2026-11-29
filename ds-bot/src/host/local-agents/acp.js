@@ -70,7 +70,11 @@ export class AcpEngine {
     // or bare answer from one process cannot erase what another already listed
     // (#2145). A probe's temporary worker gets no catalog: its evidence reaches
     // the family only through the guarded sync in listModels().
-    this.catalog = catalog ?? { listed: { modes: [], configOptions: [], models: [] }, writeEpoch: 0, invalidateEpoch: 0 }
+    this.catalog = catalog ?? { listed: { modes: [], configOptions: [], models: [] }, writeEpoch: 0, invalidateEpoch: 0, configGeneration: 0 }
+    // Config snapshots are ordered by a monotonic generation, so a late RPC
+    // reply whose request went out before a newer config notification was
+    // processed cannot roll the catalog back to its older snapshot (#2564).
+    this.catalog.configGeneration ??= 0
     this.listed = this.catalog.listed
     // The commands each agent session lists, by the agent's session id.
     this.commands = new Map()
@@ -563,6 +567,7 @@ export class AcpEngine {
     const peer = await this.ensure()
     const session = this.sessionFor(dshSessionId)
     try {
+      const configGen = this.catalog.configGeneration
       const { reply, loaded } = resumeId !== undefined
         ? await this.loadSession(peer, { cwd, mcp, resumeId, resumeOnly })
         : { reply: await this.newSession(peer, { cwd, mcp }), loaded: false }
@@ -572,7 +577,7 @@ export class AcpEngine {
       const loadedEffort = configOptionsOf(reply?.configOptions ?? [], 'thought_level')?.currentValue
       // Some agents list nothing on session/load: the session reads what this CLI
       // listed before rather than guessing a mode or model list.
-      const listed = this.remember(reply)
+      const listed = this.remember(reply, { configGen })
       session.configOptions = listed.configOptions
       session.modes = listed.modes
       session.models = listed.models
@@ -635,10 +640,11 @@ export class AcpEngine {
     }
     try {
       const configId = option?.id ?? category
+      const configGen = this.catalog.configGeneration
       const reply = await peer.request('session/set_config_option', { sessionId: session.acpSessionId, configId, value }, { timeout: 15_000, onReply })
       if (Array.isArray(reply?.configOptions)) {
         session.configOptions = reply.configOptions
-        this.remember(reply)
+        this.remember(reply, { configGen })
         // remember() can rebuild listed.models with fresh evidence; the session's
         // snapshot must not keep pointing at the pre-merge list.
         session.models = this.listed.models
@@ -903,7 +909,7 @@ export class AcpEngine {
     }
   }
 
-  remember(reply, { epoch } = {}) {
+  remember(reply, { epoch, configGen } = {}) {
     // A probe passes the generation it started in. After an invalidation its
     // evidence is from before the refresh and drops entirely; after ordinary
     // concurrent writes only its replacing slots (config, modes) drop, while
@@ -912,7 +918,13 @@ export class AcpEngine {
     const preRefresh = epoch !== undefined && epoch.invalidate !== this.catalog.invalidateEpoch
     if (preRefresh) return this.listed
     const stale = epoch !== undefined && epoch.write !== this.catalog.writeEpoch
-    const configOptions = !stale && Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 ? reply.configOptions : undefined
+    // configGen orders config snapshots by when their request went out, not by
+    // when their reply finished awaiting: a notification processed while an
+    // RPC reply was still in flight is newer than that reply, so the late
+    // reply must not roll the config — or the observed-effort evidence a
+    // newer complete snapshot already cleared — back to its older state.
+    const configOutdated = configGen !== undefined && configGen < this.catalog.configGeneration
+    const configOptions = !stale && !configOutdated && Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 ? reply.configOptions : undefined
     if (configOptionsOf(configOptions ?? [], 'model') !== undefined) this.hasModelConfig = true
     const rawModes = !stale ? reply?.modes?.availableModes ?? configOptionsOf(configOptions ?? [], 'mode')?.options : undefined
     const modes = Array.isArray(rawModes) && rawModes.length > 0 ? rawModes : undefined
@@ -926,12 +938,19 @@ export class AcpEngine {
       // keeps last-write-wins: its entries are the CLI's select state, and
       // variant families it omits still surface through the parse. A real
       // removal joins with the next invalidation, which clears this state.
-      if (configOptions !== undefined) this.listed.configOptions = configOptions
+      if (configOptions !== undefined) {
+        this.listed.configOptions = configOptions
+        this.catalog.configGeneration += 1
+      }
       if (modes !== undefined) this.listed.modes = modes
       if (models !== undefined) this.listed.models = unionById(this.listed.models, models, { stale })
       const effortEvidence = liveModelEffortEvidence(configOptions)
       if (effortEvidence !== undefined && !liveEvidenceSuppressed(this.listed.models, configOptions, effortEvidence)) {
-        this.listed.models = upsertModelEffortEvidence(this.listed.models, effortEvidence)
+        // A live update can name a model the CLI's own catalog never listed:
+        // the entry created for it is a synthetic inference, flagged so the
+        // variant catalog can prune it later without ever pruning a model
+        // the CLI itself listed (#2564).
+        this.listed.models = upsertModelEffortEvidence(this.listed.models, { ...effortEvidence, synthetic: true })
       }
       this.listed.models = pruneSyntheticBaseEntries(this.listed.models, this.listed.configOptions)
       const cleared = clearedObservedEfforts(this.listed.models, configOptions)
@@ -945,8 +964,11 @@ export class AcpEngine {
     const availableModels = []
     // The session's snapshot can go stale behind the catalog's enriched entries;
     // the union keeps extra ids the session alone knows while fresher _meta
-    // evidence in the catalog wins per entry (#2564).
-    for (const entry of unionById(session?.models, this.listed.models)) {
+    // evidence in the catalog wins per entry (#2564). It can also be the exact
+    // pre-prune array: pruning runs on the union too, or a synthetic base entry
+    // the catalog already dropped would resurrect through the stale snapshot.
+    const union = pruneSyntheticBaseEntries(unionById(session?.models, this.listed.models), session?.configOptions ?? this.listed.configOptions)
+    for (const entry of union) {
       if (seen.has(catalogEntryId(entry))) continue
       seen.add(catalogEntryId(entry))
       availableModels.push(entry)
@@ -1125,7 +1147,11 @@ export class AcpEngine {
         if (this.catalogEpochMatches(epoch)) {
           this.caps.image = temp.caps.image
           this.remember(reply, { epoch })
-          return models
+          // The adapter caches what this returns, so it must be the merged
+          // catalog — where native per-model efforts survive the probe's own
+          // observed evidence — not the probe's bare parse (#2564).
+          const merged = fresherModels()
+          return merged.length > 0 ? merged : models
         }
         // Even when fresher writes landed mid-probe the evidence unions in; only
         // an invalidation discards a probe wholesale (see remember()).
@@ -1142,13 +1168,9 @@ export class AcpEngine {
     // never inherits MISE_OFFLINE=1 on the shared engine peer.
     if (this.peer !== undefined || this.starting !== undefined) {
       const probe = await this.probeOnOwnPeer({ cwd, mcp, probe: false })
-      const stale = !this.catalogEpochMatches(epoch)
       this.remember(probe, { epoch })
-      if (stale) {
-        const fresher = fresherModels()
-        if (fresher.length > 0) return fresher
-      }
-      return modelsFromProbe(probe)
+      const merged = fresherModels()
+      return merged.length > 0 ? merged : modelsFromProbe(probe)
     }
     const temp = new AcpEngine(
       this.route,
@@ -1160,10 +1182,7 @@ export class AcpEngine {
       const probe = await temp.probeOnOwnPeer({ cwd, mcp, probe: true })
       const stale = !this.catalogEpochMatches(epoch)
       this.remember(probe, { epoch })
-      if (!stale) {
-        this.caps.image = temp.caps.image
-        return modelsFromProbe(probe)
-      }
+      if (!stale) this.caps.image = temp.caps.image
       const fresher = fresherModels()
       return fresher.length > 0 ? fresher : modelsFromProbe(probe)
     } finally {
@@ -1205,11 +1224,19 @@ function effortEvidenceOf(options = []) {
   }).filter(entry => entry.id !== '')
 }
 
-function upsertModelEffortEvidence(availableModels, { modelId, name, efforts }) {
+function upsertModelEffortEvidence(availableModels, { modelId, name, efforts, synthetic = false }) {
   const entries = [...availableModels]
   const index = entries.findIndex(entry => catalogEntryId(entry) === modelId)
   if (index === -1) {
-    entries.push({ modelId, name: name ?? modelId, _meta: { reasoningEfforts: efforts, [OBSERVED_EFFORTS]: true } })
+    entries.push({
+      modelId,
+      name: name ?? modelId,
+      _meta: {
+        reasoningEfforts: efforts,
+        [OBSERVED_EFFORTS]: true,
+        ...(synthetic ? { [SYNTHETIC_BASE_ENTRY]: true } : {}),
+      },
+    })
     return entries
   }
   const entry = entries[index]
@@ -1231,6 +1258,12 @@ function withModelEffortEvidence(reply, evidence) {
 // authoritative and a session-wide thought_level snapshot can never overwrite
 // them (Grok), while observed evidence may be refreshed by newer observations.
 const OBSERVED_EFFORTS = 'reasoningEffortsObserved'
+// `_meta` flag on a base entry DS Bot itself inferred — created by the effort
+// upsert because the CLI's own models catalog never listed it. Only these may
+// be pruned once `<base>-<tier>` variants arrive; a real CLI-listed model that
+// merely carries observed efforts must never be pruned (#2564). The flag
+// clears as soon as the CLI's own listing confirms the entry.
+const SYNTHETIC_BASE_ENTRY = 'syntheticBaseEntry'
 
 const effortVocabulary = thought => [...new Set([...EFFORT_ORDER, ...effortEvidenceOf(thought?.options ?? []).map(entry => entry.id)])]
 
@@ -1279,7 +1312,7 @@ function liveEvidenceSuppressed(availableModels, configOptions, { modelId }) {
 // A live config update that arrives before the CLI's own variant catalog can add
 // a synthetic bare base entry. Once the `<base>-<tier>` variants themselves are
 // listed, that entry only pollutes the parse as an untiered duplicate, so it is
-// dropped. Native entries never carry the observed flag, and an entry whose
+// dropped. Native entries never carry the synthetic flag, and an entry whose
 // variants never arrive is kept — it is the only evidence for that model.
 function pruneSyntheticBaseEntries(availableModels, configOptions) {
   const entries = Array.isArray(availableModels) ? availableModels : []
@@ -1288,7 +1321,7 @@ function pruneSyntheticBaseEntries(availableModels, configOptions) {
   if (groups.size === 0) return entries
   return entries.filter((entry) => {
     const id = catalogEntryId(entry)
-    return !(entry?._meta?.[OBSERVED_EFFORTS] === true && groups.has(id))
+    return !(entry?._meta?.[SYNTHETIC_BASE_ENTRY] === true && groups.has(id))
   })
 }
 
@@ -1325,20 +1358,40 @@ function liveModelEffortEvidence(configOptions) {
   return { modelId, name: optionNameOf(own ?? modelId), efforts }
 }
 
+// An entry the CLI's own listing confirms is no longer a synthetic inference,
+// so the prune flag clears even when the listing carries no effort evidence.
+function confirmCatalogEntry(entry) {
+  if (entry?._meta?.[SYNTHETIC_BASE_ENTRY] !== true) return entry
+  const meta = { ...entry._meta }
+  delete meta[SYNTHETIC_BASE_ENTRY]
+  return { ...entry, _meta: meta }
+}
+
 function mergeCatalogEntry(previous, next, { stale = false } = {}) {
   const nextMeta = next?._meta
-  if (!Array.isArray(nextMeta?.reasoningEfforts)) return previous
+  if (!Array.isArray(nextMeta?.reasoningEfforts)) return confirmCatalogEntry(previous)
+  const nextObserved = nextMeta[OBSERVED_EFFORTS] === true
+  const previousNative = Array.isArray(previous?._meta?.reasoningEfforts) && previous._meta[OBSERVED_EFFORTS] !== true
+  // The CLI's own per-model list is authoritative in either arrival order:
+  // DS Bot's observed or probed evidence may refresh itself, but it can never
+  // overwrite a native entry — a reply that omits availableModels must not let
+  // probed tiers widen what the CLI itself narrowed (Grok's per-model
+  // reasoningEfforts, #2564) — and a native list arriving late overrides the
+  // observed evidence that landed before it, even across a stale write.
+  if (nextObserved && previousNative) return previous
+  if (!nextObserved && previous?._meta?.[OBSERVED_EFFORTS] === true) {
+    return { ...previous, ...next, _meta: { ...nextMeta } }
+  }
   // A write from before the catalog's latest refresh must not push its older
   // level evidence over what a fresher answer already recorded.
   if (stale && Array.isArray(previous?._meta?.reasoningEfforts)) return previous
-  // The CLI's own per-model list is authoritative: DS Bot's observed or probed
-  // evidence may refresh itself, but it can never overwrite a native entry —
-  // a reply that omits availableModels must not let probed tiers widen what
-  // the CLI itself narrowed (Grok's per-model reasoningEfforts, #2564).
-  if (nextMeta[OBSERVED_EFFORTS] === true && Array.isArray(previous?._meta?.reasoningEfforts) && previous._meta[OBSERVED_EFFORTS] !== true) return previous
   const meta = { ...nextMeta, ...previous?._meta, reasoningEfforts: nextMeta.reasoningEfforts }
-  if (nextMeta[OBSERVED_EFFORTS] === true) meta[OBSERVED_EFFORTS] = true
+  if (nextObserved) meta[OBSERVED_EFFORTS] = true
   else delete meta[OBSERVED_EFFORTS]
+  // The merged entry stays a synthetic inference only when both sides are:
+  // a CLI-confirmed listing on either side clears the flag for good.
+  if (nextMeta[SYNTHETIC_BASE_ENTRY] === true && previous?._meta?.[SYNTHETIC_BASE_ENTRY] === true) meta[SYNTHETIC_BASE_ENTRY] = true
+  else delete meta[SYNTHETIC_BASE_ENTRY]
   return {
     ...next,
     ...previous,

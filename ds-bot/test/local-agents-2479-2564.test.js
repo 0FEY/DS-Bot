@@ -331,6 +331,150 @@ test('a complete live config snapshot without thought_level clears stale observe
   assert.deepEqual(partial.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts, [{ id: 'low', name: 'low' }, { id: 'high', name: 'high' }])
 })
 
+test('listModels returns the merged catalog: native per-model efforts survive the probe observation (#2564)', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dsb-opencode-native-'))
+  const engine = new AcpEngine(ROUTE, {
+    name: 'OpenCode Fake', kind: 'acp', command: process.execPath, args: [FIXTURE_OPENCODE],
+  }, { findExecutable: path => path })
+  t.after(async () => {
+    await engine.close().catch(() => {})
+    rmSync(cwd, { recursive: true, force: true })
+  })
+
+  // The CLI's own listing already narrowed this model to 'low'.
+  engine.remember({
+    models: { availableModels: [{ modelId: 'opencode-go/deepseek-v4.1-flash', name: 'DeepSeek v4.1 Flash', _meta: { reasoningEfforts: [{ id: 'low', name: 'Low' }] } }] },
+  })
+
+  const probed = await engine.listModels({ cwd, mcp: undefined })
+  // The probe walk observes ['low', 'high', 'max'] for the same model, but the
+  // native list wins in the engine catalog AND in the catalog the adapter caches.
+  assert.deepEqual(
+    engine.listed.models.find(entry => entry.modelId === 'opencode-go/deepseek-v4.1-flash')?._meta?.reasoningEfforts,
+    [{ id: 'low', name: 'Low' }],
+  )
+  assert.deepEqual(probed.find(model => model.id === 'opencode-go/deepseek-v4.1-flash')?.reasoning?.efforts?.map(effort => effort.id), ['low'])
+})
+
+test('a late native per-model effort list overrides earlier observed evidence even across a stale write (#2564)', () => {
+  const config = [
+    { id: 'model', category: 'model', name: 'Model', currentValue: 'fake-small', options: [{ value: 'fake-small', name: 'Fake Small' }] },
+  ]
+  const observed = { modelId: 'fake-small', name: 'Fake Small', _meta: { reasoningEfforts: [{ id: 'low', name: 'low' }, { id: 'high', name: 'high' }], reasoningEffortsObserved: true } }
+  const native = { modelId: 'fake-small', name: 'Fake Small', _meta: { reasoningEfforts: [{ id: 'low', name: 'Low' }] } }
+
+  // Fresh order: observed evidence first, the CLI's own list afterwards.
+  const fresh = new AcpEngine('local-latenative', { name: 'Late Native Fake', kind: 'acp', command: 'x', args: [] }, { findExecutable: path => path })
+  fresh.remember({ configOptions: config, models: { availableModels: [observed] } })
+  fresh.remember({ configOptions: config, models: { availableModels: [native] } })
+  assert.deepEqual(fresh.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts, [{ id: 'low', name: 'Low' }])
+
+  // Stale write: the write captured the catalog epoch before the observed
+  // evidence landed, yet its late native listing must still win.
+  const stale = new AcpEngine('local-latenative2', { name: 'Late Native Fake 2', kind: 'acp', command: 'x', args: [] }, { findExecutable: path => path })
+  const epoch = stale.catalogEpoch()
+  stale.remember({ configOptions: config, models: { availableModels: [observed] } })
+  stale.remember({ configOptions: config, models: { availableModels: [native] } }, { epoch })
+  assert.deepEqual(stale.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts, [{ id: 'low', name: 'Low' }])
+})
+
+test('a real CLI-listed model carrying observed efforts is never pruned when variants exist (#2564)', () => {
+  const engine = new AcpEngine('local-keepreal', { name: 'Keep Real Fake', kind: 'acp', command: 'x', args: [] }, { findExecutable: path => path })
+  const config = [
+    { id: 'model', category: 'model', name: 'Model', currentValue: 'claude-sonnet', options: [{ value: 'claude-sonnet', name: 'Claude Sonnet' }] },
+    { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] },
+  ]
+  // The CLI's own catalog lists the bare model, so live evidence attaches to a
+  // real entry instead of inferring a synthetic one.
+  engine.remember({
+    configOptions: config,
+    models: { availableModels: [{ modelId: 'claude-sonnet', name: 'Claude Sonnet' }] },
+  })
+  // Variant entries arrive later: they prune synthetic inferences only.
+  engine.remember({
+    models: { availableModels: [{ modelId: 'claude-sonnet-low', name: 'Claude Sonnet Low' }] },
+  })
+  const bare = engine.listed.models.find(entry => catalogIdOf(entry) === 'claude-sonnet')
+  assert.ok(bare !== undefined, 'the CLI-listed model must survive pruning')
+  assert.equal(bare?._meta?.syntheticBaseEntry, undefined)
+})
+
+test('a synthetic base entry is confirmed, not pruned, once the CLI lists the model itself (#2564)', () => {
+  const engine = new AcpEngine('local-confirmsynth', { name: 'Confirm Synthetic Fake', kind: 'acp', command: 'x', args: [] }, { findExecutable: path => path })
+  const config = [
+    { id: 'model', category: 'model', name: 'Model', currentValue: 'claude-sonnet', options: [{ value: 'claude-sonnet', name: 'Claude Sonnet' }] },
+    { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] },
+  ]
+  // A live update with no models catalog yet infers the synthetic base entry.
+  engine.remember({ configOptions: config })
+  assert.equal(engine.listed.models.find(entry => catalogIdOf(entry) === 'claude-sonnet')?._meta?.syntheticBaseEntry, true)
+
+  // The CLI's own listing then confirms the bare model next to its variants:
+  // the entry is real evidence now, so pruning must leave it alone.
+  engine.remember({
+    models: { availableModels: [{ modelId: 'claude-sonnet', name: 'Claude Sonnet' }, { modelId: 'claude-sonnet-low', name: 'Claude Sonnet Low' }] },
+  })
+  const bare = engine.listed.models.find(entry => catalogIdOf(entry) === 'claude-sonnet')
+  assert.ok(bare !== undefined, 'the CLI-confirmed model must survive pruning')
+  assert.equal(bare?._meta?.syntheticBaseEntry, undefined)
+})
+
+test('a stale session snapshot cannot resurrect a pruned synthetic base entry (#2564)', () => {
+  const engine = new AcpEngine('local-resurrect', { name: 'Resurrect Fake', kind: 'acp', command: 'x', args: [] }, { findExecutable: path => path })
+  const config = [
+    { id: 'model', category: 'model', name: 'Model', currentValue: 'claude-sonnet', options: [{ value: 'claude-sonnet', name: 'Claude Sonnet' }] },
+    { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] },
+  ]
+  engine.remember({ configOptions: config })
+  // The session snapshot keeps pointing at the pre-prune array.
+  const staleModels = engine.listed.models
+  assert.equal(staleModels.some(entry => catalogIdOf(entry) === 'claude-sonnet'), true)
+
+  engine.remember({
+    models: { availableModels: [{ modelId: 'claude-sonnet-low', name: 'Claude Sonnet Low' }, { modelId: 'claude-sonnet-high', name: 'Claude Sonnet High' }] },
+  })
+  assert.equal(engine.listed.models.some(entry => catalogIdOf(entry) === 'claude-sonnet'), false)
+
+  const discovered = engine.discoveredModels({ models: staleModels, configOptions: [] })
+  assert.equal(discovered.some(model => model.id === 'claude-sonnet'), false, 'the pruned synthetic entry must not resurrect')
+  assert.equal(discovered.some(model => model.id === 'claude-sonnet-low'), true)
+})
+
+test('a config reply whose request predates a newer complete notification cannot restore cleared observed efforts (#2564)', () => {
+  const engine = new AcpEngine('local-stalereply', { name: 'Stale Reply Fake', kind: 'acp', command: 'x', args: [] }, { findExecutable: path => path })
+  const modelOption = { id: 'model', category: 'model', name: 'Model', currentValue: 'fake-small', options: [{ value: 'fake-small', name: 'Fake Small' }] }
+  const modeOption = { id: 'mode', category: 'mode', name: 'Mode', currentValue: 'build', options: [{ value: 'build', name: 'build' }] }
+
+  // A complete snapshot without thought_level clears the observed evidence.
+  engine.remember({
+    configOptions: [modelOption, modeOption],
+    models: { availableModels: [{ modelId: 'fake-small', name: 'Fake Small', _meta: { reasoningEfforts: [{ id: 'low', name: 'low' }, { id: 'high', name: 'high' }], reasoningEffortsObserved: true } }] },
+  })
+  assert.deepEqual(engine.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts, [])
+
+  // An RPC reply whose request went out before that notification lands late:
+  // its older snapshot still carries thought_level, yet the cleared evidence
+  // must not be restored.
+  engine.remember({
+    configOptions: [
+      modelOption,
+      { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }, { value: 'high', name: 'high' }] },
+      modeOption,
+    ],
+  }, { configGen: 0 })
+  assert.deepEqual(engine.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts, [])
+
+  // A reply that is not outdated may still refresh the observation.
+  engine.remember({
+    configOptions: [
+      modelOption,
+      { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'low', options: [{ value: 'low', name: 'low' }] },
+      modeOption,
+    ],
+  })
+  assert.deepEqual(engine.listed.models.find(entry => entry.modelId === 'fake-small')?._meta?.reasoningEfforts, [{ id: 'low', name: 'low' }])
+})
+
 const MODEL_OPTIONS = [
   { value: 'opencode/big-pickle', name: 'Big Pickle' },
   { value: 'opencode-go/deepseek-v4.1-flash', name: 'DeepSeek v4.1 Flash' },
