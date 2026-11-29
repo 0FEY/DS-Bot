@@ -968,10 +968,17 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
       let officialList = []
       const customLists = []
       const killLists = []
+      // A source counts as reached only when its document fetched AND parsed: an empty
+      // `plugins` array is a perfectly healthy response (e.g. a registry retracting
+      // entries while pushing fresh kill-list revocations), never a sign of being offline.
+      // Offline fallback is reserved for actual request failures — otherwise a stale
+      // cached catalog (and its stale kill lists) would resurrect revoked plugins.
+      let reachedSources = 0
       for (const src of activeSources) {
         try {
           const json = await fetchJsonWithGuard(src.url, { fetchImpl, dnsLookup, allowHttp })
           const parsed = parsePluginRegistry(json, { sourceId: src.id, sourceName: src.name || src.id, sourceUrl: src.url })
+          reachedSources += 1
           if (src.official) officialList = parsed.plugins
           else customLists.push(parsed.plugins)
           if (parsed.killList) killLists.push({ sourceId: src.id, killList: parsed.killList })
@@ -988,7 +995,7 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
         signature: sourceSignature,
         entries,
         errors,
-        offline: officialList.length === 0 && customLists.length === 0,
+        offline: reachedSources === 0,
         killLists,
       }
       if (snapshot.offline) {

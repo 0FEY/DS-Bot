@@ -352,32 +352,59 @@ test('fish login shells get a list-aware join command while POSIX shells use pri
     'the probe command brackets its output with sentinels')
 })
 
-test('npm prefix -g probes strictly after the login shell, against the composed candidate PATH', async () => {
-  const fakeBin = mkdtempSync(join(tmpdir(), 'ds-bot-npmorder-'))
-  try {
-    writeFileSync(join(fakeBin, 'npm'), '#!/bin/sh\n')
-    const order = []
-    const envs = []
-    const dirs = await refreshUserPathDirs({
-      env: { PATH: fakeBin },
-      probe: async (file, args, opts) => {
-        order.push(args.includes('prefix') ? 'npm-prefix' : 'login-shell')
-        envs.push(opts?.env ?? null)
-        if (args.includes('prefix')) return `noise line\n/opt/npm-prefix\n`
-        return `${LOGIN_PATH_START}\n/opt/login/bin\n${LOGIN_PATH_END}\n`
-      },
-    })
-    assert.deepEqual(order, ['login-shell', 'npm-prefix'],
-      'npm prefix -g must run after the login-shell probe, never concurrently')
-    const npmEnv = envs[1]
-    assert.ok(npmEnv && typeof npmEnv.PATH === 'string', 'the npm probe receives an explicit composed PATH')
-    assert.ok(npmEnv.PATH.split(delimiter).includes('/opt/login/bin'),
-      'the composed PATH fed to npm already includes the login-shell entries')
-    assert.ok(npmEnv.PATH.split(delimiter)[0] === fakeBin, 'the parent PATH leads the composition')
-    assert.ok(dirs.includes(join('/opt/npm-prefix', 'bin')), 'the npm global bin dir joins the result')
-  } finally {
-    rmSync(fakeBin, { recursive: true, force: true })
-  }
+// The npm global bin dir contract is platform-specific: POSIX appends `bin` to the
+// prefix, while npm on Windows installs global shims directly INTO the prefix. The
+// tests below simulate each target platform explicitly (fake POSIX/Windows-shaped
+// paths plus injected `exists`) so the assertions are identical on every CI host.
+const slashNorm = (dir) => String(dir).replace(/\\/g, '/')
+
+test('npm prefix -g probes strictly after the login shell, against the composed candidate PATH (POSIX)', async () => {
+  const fakeBin = '/fake-npm-bin'
+  const order = []
+  const envs = []
+  const dirs = await refreshUserPathDirs({
+    env: { PATH: fakeBin },
+    platform: 'linux',
+    exists: (file) => slashNorm(file) === '/fake-npm-bin/npm',
+    probe: async (file, args, opts) => {
+      order.push(args.includes('prefix') ? 'npm-prefix' : 'login-shell')
+      envs.push(opts?.env ?? null)
+      if (args.includes('prefix')) return `noise line\n/opt/npm-prefix\n`
+      return `${LOGIN_PATH_START}\n/opt/login/bin\n${LOGIN_PATH_END}\n`
+    },
+  })
+  assert.deepEqual(order, ['login-shell', 'npm-prefix'],
+    'npm prefix -g must run after the login-shell probe, never concurrently')
+  const npmEnv = envs[1]
+  assert.ok(npmEnv && typeof npmEnv.PATH === 'string', 'the npm probe receives an explicit composed PATH')
+  assert.ok(npmEnv.PATH.split(':').includes('/opt/login/bin'),
+    'the composed PATH fed to npm already includes the login-shell entries')
+  assert.ok(npmEnv.PATH.split(':')[0] === fakeBin, 'the parent PATH leads the composition')
+  assert.ok(dirs.some(dir => slashNorm(dir) === '/opt/npm-prefix/bin'),
+    'POSIX appends `bin` to the npm global prefix')
+  assert.equal(dirs.some(dir => slashNorm(dir) === '/opt/npm-prefix'), false,
+    'the bare prefix itself is never a POSIX search dir')
+})
+
+test('npm prefix -g uses the raw prefix directory on Windows', async () => {
+  const fakeBin = 'C:\\fake-npm'
+  const order = []
+  const dirs = await refreshUserPathDirs({
+    env: { Path: fakeBin },
+    platform: 'win32',
+    exists: (file) => /npm(?:\.cmd|\.exe)?$/i.test(slashNorm(file)),
+    probe: async (file, args) => {
+      order.push(args.includes('prefix') ? 'npm-prefix' : 'login-shell')
+      if (args.includes('prefix')) return `noise line\nC:\\npm-prefix\n`
+      return `${LOGIN_PATH_START}\n/c/login/bin\n${LOGIN_PATH_END}\n`
+    },
+  })
+  assert.deepEqual(order, ['login-shell', 'npm-prefix'],
+    'the probe ordering contract is identical on Windows')
+  assert.ok(dirs.some(dir => slashNorm(dir).replace(/\/$/, '') === 'C:/npm-prefix'),
+    'npm on Windows installs global shims directly into the prefix, so the prefix itself is the search dir')
+  assert.equal(dirs.some(dir => slashNorm(dir).endsWith('/npm-prefix/bin')), false,
+    'Windows never appends `bin` to the npm global prefix')
 })
 
 test('the npm prefix probe is skipped when npm is absent from the candidate PATH', async () => {
@@ -888,6 +915,58 @@ test('a partially failed remote refresh never overwrites the last complete disk 
     assert.equal(partialOfficial.offline, false, 'the custom source still succeeded')
     assert.equal(readFileSync(cachePath, 'utf8'), completeCache,
       'an official-source failure must not replace the complete cache with a partial catalog')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a healthy empty official registry applies fresh kill lists instead of resurrecting the cached catalog', async () => {
+  // Regression: an empty `plugins` array is a valid healthy response (a registry retracting
+  // entries while pushing fresh revocations), NOT a sign of being offline. Treating it as
+  // offline fell back to the stale cached snapshot — resurrecting revoked plugins and
+  // discarding the fresh kill list entirely.
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-emptycat-'))
+  try {
+    const cachePath = join(home, 'plugin-catalog-cache.json')
+    const revoked = { id: 'mcp:revoked-plugin', name: 'Revoked', kind: 'mcp', install: { mcp: { transport: 'stdio', packageSpec: 'revoked@1.0.0' } } }
+    let offline = false
+    const fetchImpl = async () => {
+      if (offline) {
+        return new Response(JSON.stringify({
+          schemaVersion: 1,
+          updatedAt: '2026-02-01T00:00:00Z',
+          plugins: [],
+          killList: {
+            schemaVersion: 1,
+            issuedAt: new Date().toISOString(),
+            entries: [{ id: 'mcp:revoked-plugin', versions: '*', reason: 'malicious' }],
+          },
+        }), { status: 200 })
+      }
+      return new Response(registryDoc([revoked]), { status: 200 })
+    }
+    const manager = createCatalogManager({ cachePath, fetchImpl })
+    const populated = await manager.load({ force: true })
+    assert.equal(populated.entries.some(e => e.id === 'mcp:revoked-plugin'), true, 'the plugin was live before revocation')
+
+    offline = true
+    const refreshed = await manager.load({ force: true })
+    assert.equal(refreshed.offline, false, 'a successfully reached source is never offline, even with zero plugins')
+    assert.equal(refreshed.errors.length, 0)
+    assert.equal(refreshed.entries.some(e => e.id === 'mcp:revoked-plugin'), false,
+      'the retracted plugin must not be resurrected from the stale cache')
+    const officialKillList = refreshed.killLists.find(k => k.sourceId === 'official')
+    assert.ok(officialKillList, 'the fresh kill list is applied, not replaced by the stale cache')
+    assert.equal(officialKillList.killList.entries.some(e => e.id === 'mcp:revoked-plugin'), true,
+      'the revocation entry rides the fresh response')
+
+    // The fresh revocation is persisted, so an offline restart cannot un-revoke the plugin.
+    const persisted = JSON.parse(readFileSync(cachePath, 'utf8'))
+    const persistedKillList = (persisted.killLists ?? []).find(k => k.sourceId === 'official')
+    assert.ok(persistedKillList?.killList?.entries?.some(e => e.id === 'mcp:revoked-plugin'),
+      'the fresh kill list reaches the disk cache')
+    assert.equal((persisted.entries ?? []).some(e => e.id === 'mcp:revoked-plugin'), false,
+      'the retracted plugin does not survive in the persisted cache')
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
