@@ -102,13 +102,14 @@ jobs:
           prev_tag="$(git describe --tags --abbrev=0 --match 'v*' --exclude='*-*' HEAD^ 2>/dev/null || true)"
           # Only inspect release commits introduced by this release (HEAD itself, or the second-parent
           # range HEAD^1..HEAD for merge commits), anchoring trailer checks strictly to `release: v*`
-          # commits touching ds-bot/package.json so ordinary dev commits cannot smuggle trailers.
+          # commits touching ds-bot/package.json (pathspec :(top) works from working-directory: ds-bot)
+          # so ordinary dev commits cannot smuggle trailers.
           if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
             merge_commit_msg="$(git log -1 --format=%B HEAD 2>/dev/null || true)"
-            release_commits_msg="$(git log --no-merges --grep='^release: v' --format=%B HEAD^1..HEAD -- ds-bot/package.json 2>/dev/null || true)"
+            release_commits_msg="$(git log --no-merges --grep='^release: v' --format=%B HEAD^1..HEAD -- ':(top)ds-bot/package.json' 2>/dev/null || true)"
           else
             merge_commit_msg=""
-            release_commits_msg="$(git log -1 --no-merges --grep='^release: v' --format=%B HEAD -- ds-bot/package.json 2>/dev/null || true)"
+            release_commits_msg="$(git log -1 --no-merges --grep='^release: v' --format=%B HEAD -- ':(top)ds-bot/package.json' 2>/dev/null || true)"
           fi
           args=(--version "v$version" --repo "$GITHUB_REPOSITORY" --head-ref HEAD)
           if [ -n "$prev_tag" ]; then

@@ -696,21 +696,15 @@ export async function runReleaseMilestoneCheck({
     }
 
     if (!hotfix && headRef) {
+      // Discover closing PRs via timeline for all open non-PR issues in the target milestone
+      // and (in dailyTrain mode) all open release-blocker issues, while keeping blocking logic
+      // strictly controlled by evaluateReleaseMilestone.
       const candidateIssues = new Map()
+      for (const item of openItems) {
+        if (item && item.state !== 'closed' && !item.pull_request) candidateIssues.set(Number(item.number), item)
+      }
       if (dailyTrain) {
         for (const item of releaseBlockerItems) {
-          if (item && item.state !== 'closed' && !item.pull_request) candidateIssues.set(Number(item.number), item)
-        }
-        for (const item of openItems) {
-          if (
-            item && item.state !== 'closed' && !item.pull_request
-            && (itemHasLabel(item, RELEASE_BLOCKER_LABEL) || itemHasLabel(item, P0_LABEL))
-          ) {
-            candidateIssues.set(Number(item.number), item)
-          }
-        }
-      } else {
-        for (const item of openItems) {
           if (item && item.state !== 'closed' && !item.pull_request) candidateIssues.set(Number(item.number), item)
         }
       }

@@ -404,15 +404,21 @@ describe('CI workflow separation and path classification', () => {
     const releaseWf = loadWorkflow('release.yml')
     const releaseValidateRuns = (releaseWf.jobs.validate.steps || []).map((s) => s.run || '').join('\n')
     assert.match(releaseValidateRuns, /<!-- daily-train -->/u)
-    assert.match(releaseValidateRuns, /--grep='\^release: v'.*-- ds-bot\/package\.json/u)
+    assert.match(releaseValidateRuns, /--grep='\^release: v'.*-- ':\(top\)ds-bot\/package\.json'/u)
     assert.match(releaseValidateRuns, /--daily-train/u)
+    assert.match(cutAllRuns, /was previously cut in daily mode/u)
+    assert.match(cutAllRuns, /was previously cut in stable mode/u)
 
-    // Execute the actual test.yml release-milestone shell step against a real temp git repo and
-    // stub script to verify: (1) fork PR cannot opt into --daily-train, (2) an ordinary dev commit
-    // smuggling Daily-Release-Train: true cannot downgrade a stable release, and (3) a genuine
-    // same-repo `release: v*` commit touching ds-bot/package.json does pass --daily-train.
+    // Execute the actual test.yml release-milestone step AND release.yml Check release Milestone step
+    // (from working-directory: ds-bot) against a real temp git repo to verify:
+    // (1) fork PR cannot opt into --daily-train, (2) an ordinary dev commit smuggling
+    // Daily-Release-Train: true cannot downgrade a stable release, and (3) a genuine same-repo
+    // `release: v*` commit touching ds-bot/package.json passes --daily-train in both test.yml and
+    // release.yml (even when RELEASE_BODY omits <!-- daily-train --> and cwd is ds-bot/).
     const milestoneStep = testWf.jobs['release-milestone'].steps.find((s) => String(s.run || '').includes('check-release-milestone.mjs'))
+    const releaseMilestoneStep = releaseWf.jobs.validate.steps.find((s) => String(s.run || '').includes('check-release-milestone.mjs'))
     assert.ok(milestoneStep?.run)
+    assert.ok(releaseMilestoneStep?.run)
     const gateDir = mkdtempSync(join(tmpdir(), 'dsb-milestone-step-'))
     try {
       const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
@@ -455,20 +461,41 @@ describe('CI workflow separation and path classification', () => {
         return JSON.parse(res.stdout.trim())
       }
 
+      const runReleaseValidate = (extraEnv) => {
+        const res = spawnSync(BASH_EXE, ['-c', releaseMilestoneStep.run], {
+          cwd: join(gateDir, 'ds-bot'),
+          encoding: 'utf8',
+          env: {
+            ...gitEnv,
+            GITHUB_REPOSITORY: 'Fei-Craft/DS-Bot',
+            EVENT: 'release',
+            DRY_RUN: 'false',
+            RELEASE_BODY: 'Manual release notes without marker',
+            ...extraEnv,
+          },
+        })
+        assert.equal(res.status, 0, res.stderr)
+        return JSON.parse(res.stdout.trim())
+      }
+
       const smuggledArgs = runGate({})
       assert.ok(!smuggledArgs.includes('--daily-train'), 'ordinary dev commit body must never trigger --daily-train')
+      const smuggledReleaseArgs = runReleaseValidate({})
+      assert.ok(!smuggledReleaseArgs.includes('--daily-train'), 'release.yml must ignore smuggled dev commit trailer')
 
       // Fork PR with marker in body must NOT trigger --daily-train
       const forkArgs = runGate({ IS_FORK: 'true', PR_BODY: '<!-- daily-train -->' })
       assert.ok(!forkArgs.includes('--daily-train'), 'fork PR must never opt into --daily-train')
       assert.ok(forkArgs.includes('--allow-missing-token'))
 
-      // Genuine same-repo release commit touching ds-bot/package.json DOES trigger --daily-train
+      // Genuine same-repo release commit touching ds-bot/package.json DOES trigger --daily-train in both workflows
       writeFileSync(join(gateDir, 'ds-bot', 'package.json'), '{"version":"0.4.3"}\n')
       g(['add', 'ds-bot/package.json'])
       g(['commit', '-m', 'release: v0.4.3', '-m', 'Daily-Release-Train: true'])
       const genuineArgs = runGate({})
       assert.ok(genuineArgs.includes('--daily-train'), 'release: v* commit with Daily-Release-Train trailer must pass --daily-train')
+      const genuineReleaseArgs = runReleaseValidate({})
+      assert.ok(genuineReleaseArgs.includes('--daily-train'), 'release.yml running from ds-bot/ must detect Daily-Release-Train trailer without PR body marker')
     } finally {
       rmSync(gateDir, { recursive: true, force: true })
     }

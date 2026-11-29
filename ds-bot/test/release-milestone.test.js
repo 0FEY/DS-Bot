@@ -603,6 +603,25 @@ describe('release milestone gate', () => {
         res.end(JSON.stringify(blockerList))
         return
       }
+      if (url.pathname === '/repos/acme/daily/issues/2432/timeline') {
+        res.end(JSON.stringify([{
+          event: 'cross-referenced',
+          source: { issue: { number: 2555, state: 'closed', pull_request: {}, repository: { full_name: 'acme/daily' } } },
+        }]))
+        return
+      }
+      if (url.pathname === '/repos/acme/daily/pulls/2555') {
+        res.end(JSON.stringify({
+          number: 2555,
+          merged: true,
+          merged_at: '2026-11-29T00:00:00Z',
+          base: { ref: 'dev' },
+          title: 'feat: finish tracking item',
+          body: 'Fixes #2432',
+          merge_commit_sha: 'deadbeef',
+        }))
+        return
+      }
       res.statusCode = 404
       res.end(JSON.stringify({ message: 'Not Found' }))
     })
@@ -620,7 +639,18 @@ describe('release milestone gate', () => {
       assert.equal(blocked.reason, 'release-blockers-remaining')
       assert.deepEqual(blocked.blockingItems.map(i => i.number), [3001])
 
+      // Non-blocking milestone issue fixed via PR body-only `Fixes #2432` is still discovered for auto-fixes.
       blockerList = []
+      const withTimelineFix = await runReleaseMilestoneCheck({
+        version: 'v0.4.3',
+        repo: 'acme/daily',
+        apiBase,
+        headRef: 'origin/dev',
+        cwd: tmpdir(),
+        dailyTrain: true,
+      })
+      assert.equal(withTimelineFix.ok, true)
+      assert.deepEqual(withTimelineFix.resolvedPendingMain.map(i => i.number), [2432])
       const cliPass = await new Promise((resolve, reject) => {
         const child = spawn(process.execPath, [
           MILESTONE_SCRIPT,

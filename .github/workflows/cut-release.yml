@@ -179,6 +179,20 @@ jobs:
                 echo "::error::Dispatch branch '$GITHUB_REF_NAME' ($BASE_SHA) does not descend from the source commit ($prev_sha) already merged into '$TARGET_BRANCH'. Delete the obsolete branch and close its PR before replacing it."
                 exit 1
               fi
+            elif [ "$MODE" != "hotfix" ]; then
+              existing_release_msg="$(git log --no-merges --grep='^release: v' --format=%B origin/main.."origin/$TARGET_BRANCH" -- ':(top)ds-bot/package.json' 2>/dev/null || true)"
+              had_daily=false
+              if grep -qE '^Daily-Release-Train:\s*true$' <<< "$existing_release_msg"; then
+                had_daily=true
+              fi
+              if [ "$MODE" = "stable" ] && [ "$had_daily" = "true" ]; then
+                echo "::error::Remote branch '$TARGET_BRANCH' was previously cut in daily mode (carries Daily-Release-Train: true). Delete the branch and close its PR before cutting a stable release for $TARGET_TAG."
+                exit 1
+              fi
+              if [ "$MODE" = "daily" ] && [ "$had_daily" = "false" ] && [ -n "$existing_release_msg" ]; then
+                echo "::error::Remote branch '$TARGET_BRANCH' was previously cut in stable mode. Delete the branch and close its PR before cutting a daily release for $TARGET_TAG."
+                exit 1
+              fi
             fi
             git checkout -B "$TARGET_BRANCH" "origin/$TARGET_BRANCH"
             if ! git merge-base --is-ancestor "$BASE_REF" HEAD; then
