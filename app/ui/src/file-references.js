@@ -335,8 +335,16 @@ function isExplicitPathCandidate(raw, { allowAt = false } = {}) {
   return null
 }
 
+// Full-width CJK punctuation ends an unquoted path: Chinese prose puts no space around it.
+// A filename containing it can still be referenced as `@"quoted"` or inline code.
+const UNQUOTED_PATH_CHARS = '[^\\s"\'`<>，。、；：！？（）【】《》〈〉「」『』]+'
+
 // Scanner matching `@"quoted"`, `@path`, Windows paths, `./`/`../` paths, `/abs/paths`, and `dir/file.ext`.
-const USER_PATH_SCAN_RE = /@"([^"\r\n]+)"|@([^\s"'`<>]+)|([A-Za-z]:[\\/][^\s"'`<>]+)|(\.\.?\/[^\s"'`<>]+)|(\/[^\s"'`<>]+)|([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+\/?(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:-L?\d+)?)?)/g
+const USER_PATH_SCAN_RE = new RegExp(
+  `@"([^"\\r\\n]+)"|@(${UNQUOTED_PATH_CHARS})|([A-Za-z]:[\\\\/]${UNQUOTED_PATH_CHARS})|(\\.\\.?\\/${UNQUOTED_PATH_CHARS})|(\\/${UNQUOTED_PATH_CHARS})|` +
+  '([A-Za-z0-9._-]+(?:\\/[A-Za-z0-9._-]+)+\\/?(?::\\d+(?::\\d+)?(?:-\\d+(?::\\d+)?)?|#L\\d+(?:-L?\\d+)?)?)',
+  'g',
+)
 
 function scanFileRefs(text, { allowAt = false } = {}) {
   if (typeof text !== 'string' || text === '') return []

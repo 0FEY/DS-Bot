@@ -23,7 +23,7 @@ const entryCode = `
   export { gfm as dshGfm } from 'micromark-extension-gfm'
   export { math as dshMath } from 'micromark-extension-math'
   export { cjkFriendlyStrong as dshCjkFriendlyStrong } from '@deepseek-ai/dsh-client-ui-primitives/src/markdown/cjkFriendlyStrong.ts'
-  export { parseFileTarget, parseLocalFileHref, isInlineCodeFilePath, extractUserFileRefs, matchFileMention } from './ui/src/file-references.js'
+  export { parseFileTarget, parseLocalFileHref, isInlineCodeFilePath, extractUserFileRefs, extractProseFileRefs, matchFileMention } from './ui/src/file-references.js'
   export { UserMessageText, tokenizeUserText, copyableUserText } from './ui/src/user-text.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
   export { buildSessionRows } from './ui/src/session-transcript.js'
@@ -151,6 +151,7 @@ const {
   parseLocalFileHref,
   isInlineCodeFilePath,
   extractUserFileRefs,
+  extractProseFileRefs,
   matchFileMention,
   UserMessageText,
   copyableUserText,
@@ -451,6 +452,22 @@ test('file and folder references parse cleanly with no false positives and open 
     ['src/app.js', 10, false],
     ['./folder', null, true],
   ])
+
+  // Full-width CJK punctuation ends an unquoted path; quoted `@"..."` keeps it.
+  for (const extract of [extractUserFileRefs, extractProseFileRefs]) {
+    for (const [text, path] of [
+      ['请先阅读 /tmp/demo-config.md，再核对端口配置。', '/tmp/demo-config.md'],
+      ['请检查 ./config/app.yaml、再核对端口。', './config/app.yaml'],
+      ['请看 /tmp/demo-config.md；然后重启服务。', '/tmp/demo-config.md'],
+      ['请看 /tmp/demo-config.md（最新版）。', '/tmp/demo-config.md'],
+      ['打开 C:\\repo\\notes.md：第二节', 'C:/repo/notes.md'],
+      ['请先阅读 /tmp/demo-config.md， 再核对端口配置。', '/tmp/demo-config.md'],
+    ]) {
+      assert.deepEqual(plain(extract(text).map(r => r.target.path)), [path], text)
+    }
+  }
+  assert.deepEqual(plain(extractUserFileRefs('看 @docs/spec.md，然后改。').map(r => r.target.path)), ['docs/spec.md'])
+  assert.deepEqual(plain(extractUserFileRefs('请检查 @"/tmp/my，config.md" 文件。').map(r => r.target.path)), ['/tmp/my，config.md'])
 
   const openedFiles = []
   const revealedFolders = []
