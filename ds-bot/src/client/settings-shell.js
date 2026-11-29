@@ -347,7 +347,7 @@ export function settingsShellMirror({ actions, ui }) {
   const derive = () => {
     const settings = readSettings()
     if (settings === null || settings === undefined) {
-      return { open: false, activeId: undefined }
+      return { open: false, activeId: staged }
     }
     return { open: true, activeId: sectionOfRoute(settings.page, settings.id) }
   }
@@ -359,7 +359,9 @@ export function settingsShellMirror({ actions, ui }) {
     const next = derive()
     if (mirror !== undefined && next.open === mirror.open && next.activeId === mirror.activeId) return
     mirror = next
-    for (const listener of [...listeners]) listener()
+    for (const listener of Array.from(listeners)) {
+      try { listener() } catch { /* isolate third-party subscriber errors from the shell ui source */ }
+    }
   }
   // The first snapshot mirrors reality; listeners join before any change.
   mirror = derive()
@@ -378,6 +380,7 @@ export function settingsShellMirror({ actions, ui }) {
       if (!live) return
       staged = undefined
       actions.closeSettings()
+      recompute()
     },
     select: (id) => {
       if (!live || !valid(id)) return
@@ -386,6 +389,7 @@ export function settingsShellMirror({ actions, ui }) {
         return
       }
       staged = id
+      recompute()
     },
     openSection: (id) => {
       if (!live || !valid(id)) return
@@ -565,7 +569,7 @@ export function installSettingsShell(ctx, { face, actions, ui, held }) {
     // SettingsShell holds the seat itself while it is mounted (`holdSeat`).
     slots.inject('sidebar.settings', () => {
       // DSH's own shell publishes its live shell store on the seat so a plugin outside it
-      // can deep-link into its settings section (entries('sidebar.settings')[0].options.store).
+      // can deep-link into its settings section (`entries('sidebar.settings')[0].store`).
       // Holding the seat in its place means publishing the same handle (#2637).
       const mirror = settingsShellMirror({ actions, ui })
       let off
@@ -579,7 +583,14 @@ export function installSettingsShell(ctx, { face, actions, ui, held }) {
         console.warn('[ds-bot] DSH settings shell is on; DS Bot settings show its own pages only', error)
         return () => {}
       }
-      const trigger = slots.inject('settings.trigger', () => slots.register({ name: 'settings.trigger' }, TriggerContent))
+      let trigger
+      try {
+        trigger = slots.inject('settings.trigger', () => slots.register({ name: 'settings.trigger' }, TriggerContent))
+      } catch (error) {
+        off()
+        mirror.dispose()
+        throw error
+      }
       return () => { trigger(); off(); mirror.dispose() }
     }),
   ]

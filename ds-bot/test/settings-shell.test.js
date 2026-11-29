@@ -177,7 +177,7 @@ function settingsInstall({ dsh = false, ready = true } = {}) {
         if (declared.has(child)) throw new Error(`duplicate declaration: ${child}`)
       }
       entries.set(id, component)
-      const row = { options, component }
+      const row = { options, store: options.store, component }
       if (!rows.has(name)) rows.set(name, [])
       rows.get(name).push(row)
       bump(name)
@@ -337,7 +337,7 @@ function seatRig() {
   const installed = rig.install()
   const seats = rig.slots.entries('sidebar.settings')
   assert.equal(seats.length, 1)
-  const store = seats[0].options.store
+  const store = seats[0].store
   return { ...rig, installed, store }
 }
 
@@ -407,10 +407,15 @@ test('open raises the dialog on the selection a closed select staged, else on Ov
   assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: undefined })
   instance.actions.close()
   assert.deepEqual(snap(instance.getSnapshot()), { open: false, activeId: undefined })
-  // A select while the dialog is closed draws nothing and stages the section.
+  // A select while the dialog is closed draws nothing and stages the section
+  // (mirroring createSettingsShellStore where select updates activeId while open stays false).
   instance.actions.select('agent-presets')
   assert.equal(ui.getSnapshot().settings, null)
+  assert.deepEqual(snap(instance.getSnapshot()), { open: false, activeId: 'agent-presets' })
+  // Closing while closed clears the staged selection too.
+  instance.actions.close()
   assert.deepEqual(snap(instance.getSnapshot()), { open: false, activeId: undefined })
+  instance.actions.select('agent-presets')
   instance.actions.open()
   assert.deepEqual(ui.getSnapshot().settings, { page: 'dsh', id: 'agent-presets' })
   assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'agent-presets' })
@@ -481,7 +486,7 @@ test('the snapshot follows the dialog wherever it moves, with a stable reference
 test('disposing the seat unsubscribes the store and its actions go inert with it', () => {
   const rig = settingsInstall()
   const installed = rig.install()
-  const store = rig.slots.entries('sidebar.settings')[0].options.store
+  const store = rig.slots.entries('sidebar.settings')[0].store
   const instance = store.create()
   let notified = 0
   instance.subscribe(() => { notified += 1 })
@@ -495,11 +500,26 @@ test('disposing the seat unsubscribes the store and its actions go inert with it
   assert.equal(instance.getSnapshot(), snapshot)
 })
 
+test('a throwing third-party subscriber does not break later subscribers or the ui source', () => {
+  const { store, ui, installed } = seatRig()
+  const instance = store.create()
+  let after = 0
+  let uiAfter = 0
+  instance.subscribe(() => { throw new Error('plugin listener boom') })
+  instance.subscribe(() => { after += 1 })
+  ui.subscribe(() => { uiAfter += 1 })
+  instance.actions.openSection('prompt-enhancer')
+  assert.equal(after, 1)
+  assert.equal(uiAfter, 1)
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'prompt-enhancer' })
+  installed.dispose()
+})
+
 test('a fresh install after a dispose publishes a live store again', () => {
   const rig = settingsInstall()
   rig.install().dispose()
   const installed = rig.install()
-  const store = rig.slots.entries('sidebar.settings')[0].options.store
+  const store = rig.slots.entries('sidebar.settings')[0].store
   const instance = store.create()
   instance.actions.openSection('prompt-enhancer')
   assert.deepEqual(rig.ui.getSnapshot().settings, { page: 'dsh', id: 'prompt-enhancer' })

@@ -74931,7 +74931,7 @@ function settingsShellMirror({ actions, ui }) {
   const derive = () => {
     const settings = readSettings();
     if (settings === null || settings === void 0) {
-      return { open: false, activeId: void 0 };
+      return { open: false, activeId: staged };
     }
     return { open: true, activeId: sectionOfRoute(settings.page, settings.id) };
   };
@@ -74942,7 +74942,12 @@ function settingsShellMirror({ actions, ui }) {
     const next = derive();
     if (mirror2 !== void 0 && next.open === mirror2.open && next.activeId === mirror2.activeId) return;
     mirror2 = next;
-    for (const listener of [...listeners3]) listener();
+    for (const listener of Array.from(listeners3)) {
+      try {
+        listener();
+      } catch {
+      }
+    }
   };
   mirror2 = derive();
   const offUi = typeof ui.subscribe === "function" ? ui.subscribe(recompute) : () => {
@@ -74963,6 +74968,7 @@ function settingsShellMirror({ actions, ui }) {
       if (!live) return;
       staged = void 0;
       actions.closeSettings();
+      recompute();
     },
     select: (id) => {
       if (!live || !valid(id)) return;
@@ -74971,6 +74977,7 @@ function settingsShellMirror({ actions, ui }) {
         return;
       }
       staged = id;
+      recompute();
     },
     openSection: (id) => {
       if (!live || !valid(id)) return;
@@ -75194,7 +75201,14 @@ function installSettingsShell(ctx, { face, actions, ui, held }) {
         return () => {
         };
       }
-      const trigger = slots.inject("settings.trigger", () => slots.register({ name: "settings.trigger" }, TriggerContent));
+      let trigger;
+      try {
+        trigger = slots.inject("settings.trigger", () => slots.register({ name: "settings.trigger" }, TriggerContent));
+      } catch (error) {
+        off();
+        mirror2.dispose();
+        throw error;
+      }
       return () => {
         trigger();
         off();
