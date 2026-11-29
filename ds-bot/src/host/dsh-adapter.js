@@ -812,14 +812,17 @@ export function install(rt) {
       : unreadMessages
     // Never emit a ghost `(continue work)` turn into a user's foreground chat when no waking inbox message exists.
     if (work.kind === 'foreground' && activeUnreadMessages.length === 0) {
-      const ackThroughSeq = unreadMessages.length > 0 ? claimedInboxSeq : undefined
+      for (const m of unreadMessages) {
+        if (Number.isInteger(m.seq)) {
+          try { coordDb.ackInboxSeq(work.workId, m.seq) } catch {}
+        }
+      }
       coordDb.yieldWork({
         workId: work.workId,
         claimToken,
         nextStatus: 'idle',
         expectedRevision: claimedRevision,
         expectedInboxSeq: claimedInboxSeq,
-        ...(ackThroughSeq !== undefined ? { ackThroughSeq } : {}),
       })
       return 'yielded'
     }
