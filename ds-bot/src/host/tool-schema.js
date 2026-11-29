@@ -4,7 +4,15 @@
 // while others accept it. Every connector schema is handed on plain instead, so the same
 // tool list works on every provider.
 
-const scalarType = type => typeof type === 'string' || (Array.isArray(type) && type.every(part => typeof part === 'string'))
+const scalarType = type => typeof type === 'string'
+
+// A branch a union can fall back to: anything except a bare null. A null-only type
+// union ("type": ["null"], or the unsatisfiable empty one) names no usable type either.
+const nullBranch = (branch) => {
+  const type = branch?.type
+  if (type === 'null') return true
+  return Array.isArray(type) && !type.some(part => typeof part === 'string' && part !== 'null')
+}
 
 // The type a non-empty enum implies, for a schema that carries none.
 function enumType(values) {
@@ -26,15 +34,23 @@ function typed(node) {
   delete out.definitions
   delete out.const
   for (const key of ['oneOf', 'anyOf', 'allOf']) {
-    const first = node[key]?.find?.(branch => branch?.type !== 'null')
+    const first = node[key]?.find?.(branch => !nullBranch(branch))
     delete out[key]
     if (first !== undefined) Object.assign(out, typed(first))
+  }
+  // A type union collapses to its first non-null type; a null-only or empty one
+  // disappears, so the shape or enum below can still name one instead. This runs after
+  // the union merge so a chosen branch carrying a union type is collapsed as well.
+  if (Array.isArray(out.type)) {
+    const named = out.type.filter(part => typeof part === 'string' && part !== 'null')
+    if (named.length > 0) out.type = named[0]
+    else delete out.type
   }
   // Property names and enum/default payloads are data, not schema keywords.
   for (const key of ['properties', 'patternProperties']) {
     if (out[key] !== undefined) out[key] = Object.fromEntries(Object.entries(out[key]).map(([name, schema]) => [name, typed(schema)]))
   }
-  for (const key of ['items', 'additionalProperties', 'contains', 'not', 'if', 'then', 'else']) {
+  for (const key of ['items', 'prefixItems', 'additionalItems', 'additionalProperties', 'contains', 'not', 'if', 'then', 'else']) {
     if (out[key] !== undefined) out[key] = Array.isArray(out[key]) ? out[key].map(typed) : typed(out[key])
   }
   if (out.type === undefined) {
@@ -47,8 +63,8 @@ function typed(node) {
 }
 
 // One tool's parameters, plain enough for any provider: unions collapsed to their
-// first non-null branch, no refs or const, every object typed, null out of a scalar enum.
-// The input is never changed.
+// first non-null branch, array type unions collapsed to one string, no refs or const,
+// every object typed, null out of a scalar enum. The input is never changed.
 export function plainToolSchema(parameters) {
   return typed(parameters ?? {})
 }
