@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -119,6 +119,10 @@ test('resolveOutboundFile rejects network file URLs and UNC paths before runtime
     'file:////attacker.example/share/a.pdf',
     '\\\\attacker.example\\share\\a.pdf',
     '//attacker.example/share/a.pdf',
+    '\\/attacker.example\\share\\a.pdf',
+    '/\\attacker.example\\share\\a.pdf',
+    '%5C%5Cattacker.example%5Cshare%5Ca.pdf',
+    '%5C%2Fattacker.example%2Fshare%2Fa.pdf',
   ]) {
     await assert.rejects(
       () => resolveOutboundFile({}, { sessionId: 's', path, trustedAuthorId: 'a' }),
@@ -170,4 +174,40 @@ test('resolveOutboundFile enforces the byte cap without reading beyond it', asyn
     () => resolveOutboundFile(rt, { sessionId: 's', path: './report.pdf', trustedAuthorId: 'a', maxBytes: 5 }),
     /5-byte limit/,
   )
+})
+
+test('resolveOutboundFile rejects an approved extra folder replaced by a symlink', async (t) => {
+  const root = fixture(t, 'extra-swap')
+  const home = join(root, 'home')
+  const workspace = join(root, 'workspace')
+  const approved = join(root, 'approved-extra')
+  const redirected = join(root, 'redirected')
+  for (const dir of [home, workspace, approved, redirected]) mkdirSync(dir, { recursive: true })
+  writeFileSync(join(redirected, 'report.pdf'), 'redirected secret')
+  const approvedReal = realpathSync(approved)
+  rmSync(approvedReal, { recursive: true, force: true })
+  try {
+    symlinkSync(redirected, approvedReal, 'dir')
+  } catch (error) {
+    t.skip(`directory symlink unavailable: ${error.message}`)
+    return
+  }
+  const rt = makeRt({ home, workspace, extraDirs: [approvedReal] })
+  await assert.rejects(
+    () => resolveOutboundFile(rt, { sessionId: 's', path: join(approvedReal, 'report.pdf'), trustedAuthorId: 'a' }),
+    /File outside workspace/,
+  )
+})
+
+test('resolveOutboundFile does not pin a platform-sized slab for a tiny file', async (t) => {
+  const root = fixture(t, 'tiny-buffer')
+  const home = join(root, 'home')
+  const workspace = join(root, 'workspace')
+  mkdirSync(workspace, { recursive: true })
+  mkdirSync(home, { recursive: true })
+  writeFileSync(join(workspace, 'report.pdf'), 'abc')
+  const rt = makeRt({ home, workspace })
+  const got = await resolveOutboundFile(rt, { sessionId: 's', path: './report.pdf', trustedAuthorId: 'a' })
+  assert.equal(got.bytes.length, 3)
+  assert.ok(got.bytes.buffer.byteLength < 128 * 1024, `backing store is ${got.bytes.buffer.byteLength} bytes`)
 })

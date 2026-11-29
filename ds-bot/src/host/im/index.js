@@ -2801,6 +2801,7 @@ export function install(rt) {
       // QQ passive replies have a hard per-inbound-message quota. One assistant
       // event can carry many progress text blocks; send consecutive blocks as one
       // reply so the final answer is not pushed past that quota.
+      const botTriggered = rt.live?.get(session.id)?.info?.kind === SOURCE_KIND
       let pendingText = ''
       const flushText = () => {
         if (pendingText !== '') outboundItems.push({ kind: 'bot', text: pendingText })
@@ -2808,7 +2809,7 @@ export function install(rt) {
       }
       for (const item of displayItems) {
         if (item.kind === 'bot') {
-          if (!isSilentTurnText(item.text)) pendingText = pendingText === '' ? item.text : `${pendingText}\n\n${item.text}`
+          if (!(botTriggered && isSilentTurnText(item.text))) pendingText = pendingText === '' ? item.text : `${pendingText}\n\n${item.text}`
         } else {
           flushText()
           outboundItems.push(item)

@@ -1,12 +1,12 @@
 // Resolves a local file a Bot linked in Markdown through the same workspace,
 // approved-folder, private-Bot and data-root fences used for outbound images.
 import { constants } from 'node:fs'
-import { open, stat } from 'node:fs/promises'
+import { lstat, open, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, extname, isAbsolute, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expandHome, within } from '../folders.js'
-import { FILE_EXTENSIONS } from './outbound-images.js'
+import { FILE_EXTENSIONS, hasUncPrefix } from './outbound-images.js'
 
 const FILE_MAX = 5 * 1024 * 1024
 const MIME_BY_EXT = new Map([
@@ -46,9 +46,10 @@ const MIME_BY_EXT = new Map([
 const cleanLocalPath = (raw) => {
   const noHash = String(raw ?? '').trim().split('#')[0].split('?')[0]
   if (noHash === '') throw new Error('No file named')
+  if (hasUncPrefix(noHash)) throw new Error('Unsupported file scheme')
   let decoded = noHash
   try { decoded = decodeURIComponent(noHash) } catch { /* keep malformed escapes verbatim */ }
-  if (/^(\\\\|\/\/)/.test(decoded)) throw new Error('Unsupported file scheme')
+  if (hasUncPrefix(decoded)) throw new Error('Unsupported file scheme')
   if (/^[a-z][a-z0-9+.-]*:/i.test(decoded) && !/^[a-z]:[\\/]/i.test(decoded) && !/^file:\/\//i.test(decoded)) {
     throw new Error('Unsupported file scheme')
   }
@@ -57,7 +58,7 @@ const cleanLocalPath = (raw) => {
       const url = new URL(noHash)
       if (url.hostname !== '' && url.hostname.toLowerCase() !== 'localhost') throw new Error('Unsupported file scheme')
       const converted = fileURLToPath(url)
-      if (/^(\\\\|\/\/)/.test(converted)) throw new Error('Unsupported file scheme')
+      if (hasUncPrefix(converted)) throw new Error('Unsupported file scheme')
       return expandHome(converted)
     } catch (error) {
       if (error?.message === 'Unsupported file scheme') throw error
@@ -69,8 +70,23 @@ const cleanLocalPath = (raw) => {
 
 const realOf = async (rt, path) => (rt.realBeyond?.(path) ?? rt.real(path))
 
+const approvedExtraDir = async (dir) => {
+  const resolved = resolve(dir)
+  const info = await lstat(resolved).catch(() => undefined)
+  if (info === undefined || info.isSymbolicLink()) return undefined
+  const realDir = await realpath(resolved).catch(() => undefined)
+  return realDir === resolved ? resolved : undefined
+}
+
 const readBoundedFile = async (realPath, maxBytes) => {
   const overLimit = () => new Error(`File over the IM platform's ${maxBytes}-byte limit`)
+  let beforeStat
+  try {
+    beforeStat = await lstat(realPath)
+  } catch {
+    throw new Error('File not found')
+  }
+  if (!beforeStat.isFile() || beforeStat.isSymbolicLink()) throw new Error('File not found')
   let handle
   try {
     handle = await open(realPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
@@ -81,8 +97,10 @@ const readBoundedFile = async (realPath, maxBytes) => {
     const info = await handle.stat()
     if (!info.isFile()) throw new Error('File not found')
     if (info.size > maxBytes) throw overLimit()
-    const capacity = maxBytes + 1
-    const buffer = Buffer.allocUnsafe(capacity)
+    if (info.dev !== beforeStat.dev || info.ino !== beforeStat.ino) throw new Error('File outside workspace')
+    if (await realpath(realPath).catch(() => undefined) !== realPath) throw new Error('File outside workspace')
+    const capacity = Math.min(info.size + 1, maxBytes + 1)
+    const buffer = Buffer.alloc(capacity)
     let size = 0
     while (size < capacity) {
       const { bytesRead } = await handle.read(buffer, size, capacity - size, null)
@@ -90,6 +108,7 @@ const readBoundedFile = async (realPath, maxBytes) => {
       size += bytesRead
     }
     if (size > maxBytes) throw overLimit()
+    if (size === capacity && info.size < maxBytes) throw new Error('File changed while reading')
     return buffer.subarray(0, size)
   } finally {
     await handle.close()
@@ -148,7 +167,8 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
     if (!allowed) {
       const containsFile = async (dirs) => {
         for (const dir of dirs ?? []) {
-          if (within(realPath, await rt.real(dir))) return true
+          const approved = await approvedExtraDir(dir)
+          if (approved !== undefined && within(realPath, approved)) return true
         }
         return false
       }

@@ -2309,12 +2309,15 @@ test('reply origin: alternating desktop and Feishu private turns only sends Feis
   assert.deepEqual(warnings, [])
 })
 
-test('QQ coalesces consecutive bot text blocks from one assistant event to preserve passive replies (#2488)', async (t) => {
+test('QQ coalesces consecutive bot text blocks and still filters bot-triggered silent blocks (#2488)', async (t) => {
   const s = await start({ platform: 'qq' })
   t.after(s.stop)
   await pairedConn(s)
   await dm(s, 'u1', 'make a pdf')
-  s.imTurn('a')
+  const requestId = s.prompts.at(-1).requestId
+  s.emitEvent('a', 'turn/start', { turn: 1 })
+  s.emitEvent('a', 'user/message', { source: { kind: 'bot', role: 'continue' }, content: [{ type: 'text', text: 'continue' }] })
+  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'from the chat' }] })
   s.emitEvent('a', 'assistant/message', {
     turn: 1,
     message: {

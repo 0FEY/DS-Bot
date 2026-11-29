@@ -11,16 +11,23 @@ const MIME_EXT = {
   'image/webp': 'webp',
 }
 
+const UNC_PREFIX = /^[\\/]{2}/
+export const hasUncPrefix = (value) => {
+  const text = String(value ?? '')
+  if (UNC_PREFIX.test(text)) return true
+  try { return UNC_PREFIX.test(decodeURIComponent(text)) } catch { return false }
+}
+
 const isRemoteTarget = (target) => {
   const value = String(target ?? '').trim()
   if (value === '') return true
   // Windows drive paths and local-host file:// URLs are local; network paths and all other schemes are remote.
-  if (/^(\\\\|\/\/)/.test(value)) return true
+  if (hasUncPrefix(value)) return true
   if (/^file:\/\//i.test(value)) {
     try {
       const url = new URL(value)
       const hostname = url.hostname.toLowerCase()
-      return (hostname !== '' && hostname !== 'localhost') || url.pathname.startsWith('//')
+      return (hostname !== '' && hostname !== 'localhost') || hasUncPrefix(url.pathname)
     } catch {
       return true
     }
@@ -488,6 +495,9 @@ export function extractLocalMarkdownFiles(markdown) {
   })
 }
 
+export const MAX_OUTBOUND_FILES = 10
+export const MAX_OUTBOUND_FILE_BYTES = 20 * 1024 * 1024
+
 const safeFilename = (rawPath, mediaType, index) => {
   let cleaned = String(rawPath ?? '').split('#')[0].split('?')[0]
   try { cleaned = decodeURIComponent(cleaned) } catch { /* keep raw */ }
@@ -517,6 +527,7 @@ export async function prepareOutboundReply(body, { resolveImage, maxBytes, resol
   const outFiles = []
   const failed = []
   const outcomes = []
+  let outboundFileBytes = 0
 
   const links = [
     ...images.map(link => ({ ...link, kind: 'image' })),
@@ -556,21 +567,28 @@ export async function prepareOutboundReply(body, { resolveImage, maxBytes, resol
             outcome = { ok: true, kind: link.kind, image }
           }
         } else {
-          const got = await resolveFile(link.path)
-          const data = typeof got?.bytes === 'string' ? Buffer.from(got.bytes, 'base64') : Buffer.isBuffer(got?.bytes) ? got.bytes : undefined
-          if (data === undefined || data.byteLength === 0) {
-            outcome = { ok: false, kind: link.kind, reason: 'Empty file' }
-          } else if (maxFileBytes !== undefined && data.byteLength > maxFileBytes) {
-            outcome = { ok: false, kind: link.kind, reason: `File over the IM platform's ${maxFileBytes}-byte limit` }
+          if (outFiles.length >= MAX_OUTBOUND_FILES) {
+            outcome = { ok: false, kind: link.kind, reason: `Too many files in one reply (limit ${MAX_OUTBOUND_FILES})` }
           } else {
-            const file = {
-              data,
-              mediaType: typeof got?.mime === 'string' ? got.mime : undefined,
-              name: typeof got?.name === 'string' && got.name !== '' ? got.name : safeFilename(link.path, undefined, outFiles.length),
-              alt: link.alt,
+            const got = await resolveFile(link.path)
+            const data = typeof got?.bytes === 'string' ? Buffer.from(got.bytes, 'base64') : Buffer.isBuffer(got?.bytes) ? got.bytes : undefined
+            if (data === undefined || data.byteLength === 0) {
+              outcome = { ok: false, kind: link.kind, reason: 'Empty file' }
+            } else if (maxFileBytes !== undefined && data.byteLength > maxFileBytes) {
+              outcome = { ok: false, kind: link.kind, reason: `File over the IM platform's ${maxFileBytes}-byte limit` }
+            } else if (outboundFileBytes + data.byteLength > MAX_OUTBOUND_FILE_BYTES) {
+              outcome = { ok: false, kind: link.kind, reason: `Files over the reply's ${MAX_OUTBOUND_FILE_BYTES}-byte total limit` }
+            } else {
+              const file = {
+                data,
+                mediaType: typeof got?.mime === 'string' ? got.mime : undefined,
+                name: typeof got?.name === 'string' && got.name !== '' ? got.name : safeFilename(link.path, undefined, outFiles.length),
+                alt: link.alt,
+              }
+              outFiles.push(file)
+              outboundFileBytes += data.byteLength
+              outcome = { ok: true, kind: link.kind, file }
             }
-            outFiles.push(file)
-            outcome = { ok: true, kind: link.kind, file }
           }
         }
       } catch (error) {

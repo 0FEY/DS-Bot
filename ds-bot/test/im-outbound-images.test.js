@@ -94,6 +94,21 @@ test('extractLocalMarkdownFiles finds deliverable local documents but skips imag
   ])
 })
 
+test('extractLocalMarkdownImages and files treat mixed and percent-encoded UNC targets as remote', () => {
+  const imageMd = [
+    String.raw`![MixA](\\/attacker\\share\\a.png)`,
+    String.raw`![MixB](/\attacker\share\a.png)`,
+    String.raw`![Encoded](%5C%5Cattacker%5Cshare%5Ca.png)`,
+  ].join('\n')
+  assert.deepEqual(extractLocalMarkdownImages(imageMd), [])
+  const fileMd = [
+    String.raw`[MixA](\\/attacker\\share\\a.pdf)`,
+    String.raw`[MixB](/\attacker\share\a.pdf)`,
+    String.raw`[Encoded](%5C%5Cattacker%5Cshare%5Ca.pdf)`,
+  ].join('\n')
+  assert.deepEqual(extractLocalMarkdownFiles(fileMd), [])
+})
+
 test('prepareOutboundReply extracts local files and keeps failures visible (#2488)', async () => {
   const pdf = Buffer.from('%PDF-1.4 test')
   const prepared = await prepareOutboundReply('Done [Report](./report.pdf) and [Missing](./missing.pdf)', {
@@ -106,6 +121,24 @@ test('prepareOutboundReply extracts local files and keeps failures visible (#248
   assert.equal(prepared.files[0].name, 'report.pdf')
   assert.deepEqual(prepared.files[0].data, pdf)
   assert.deepEqual(prepared.failed.map(item => [item.kind, item.path, item.reason]), [['file', './missing.pdf', 'File outside workspace']])
+})
+
+test('prepareOutboundReply caps the file count and their aggregate bytes in one reply', async () => {
+  const many = await prepareOutboundReply(
+    Array.from({ length: 11 }, (_, index) => `[F${index}](./f${index}.pdf)`).join(' '),
+    { resolveFile: async path => ({ name: path.slice(2), mime: 'application/pdf', bytes: Buffer.from('x') }) },
+  )
+  assert.equal(many.files.length, 10)
+  assert.equal(many.failed.length, 1)
+  assert.match(many.failed[0].reason, /Too many files/)
+
+  const big = Buffer.alloc(11 * 1024 * 1024, 1)
+  const wide = await prepareOutboundReply('[A](./a.pdf) [B](./b.pdf)', {
+    resolveFile: async path => ({ name: path.slice(2), mime: 'application/pdf', bytes: big }),
+  })
+  assert.equal(wide.files.length, 1)
+  assert.equal(wide.failed.length, 1)
+  assert.match(wide.failed[0].reason, /total limit/)
 })
 
 test('prepareOutboundReply drops the nested thumbnail span in an image-linked file without corrupting following text', async () => {
@@ -978,4 +1011,13 @@ test('an image-only reply over the QQ upload cap leaves an unavailable notice in
     ['text', '[Image unavailable: plot]'],
     ['image', 'small.png'],
   ])
+
+  events.length = 0
+  emitEvent('turn/end', { turn: 1 })
+  await fake.handlers.onMessage({ chat: { key: 'u-dm', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'answer exactly', images: [], files: [], mentioned: false, messageId: 'm2' })
+  emitEvent('turn/start', { turn: 2 })
+  emitEvent('user/message', { content: [{ type: 'text', text: 'answer exactly' }], source: { rpcId: prompts.at(-1).requestId } })
+  emitEvent('assistant/message', { message: { content: [{ type: 'text', text: 'Pass' }, { type: 'text', text: '(done)' }] } })
+  await until(() => events.length === 1)
+  assert.deepEqual(events, [['text', 'Pass\n\n(done)']])
 })
