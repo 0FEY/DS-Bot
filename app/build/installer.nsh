@@ -104,9 +104,30 @@
         StrCpy $dsbRecoveryArmed "1"
       ${Else}
         StrCpy $dsbRestoreTarget ""
-        ; Fresh arming: write and atomically publish recover.ps1 first, then
-        ; populate UpdateRecovery metadata + Snap* snapshot, and finally activate
-        ; RunOnce so any failure leaves zero broken recovery state.
+        ; Fresh arming: delete any stale !DSBotUpdateRecovery RunOnce value FIRST
+        ; so a power loss mid-arming can never trigger a stale RunOnce executing an
+        ; incomplete snapshot, then trim and validate $INSTDIR via
+        ; dsbValidateTargetDir (aborting arming cleanly when invalid), then write and
+        ; atomically publish recover.ps1, then populate UpdateRecovery metadata +
+        ; Snap* snapshot, and finally activate RunOnce so any failure leaves zero
+        ; broken recovery state.
+        DeleteRegValue HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"
+        ; Trim trailing separators off a copy of $INSTDIR so drive roots like C:\
+        ; are rejected by dsbValidateTargetDir (same boundary recover.ps1 enforces).
+        StrCpy $R6 "$INSTDIR"
+        ${Do}
+          StrCpy $R5 $R6 1 -1
+          ${If} $R5 == "\"
+          ${OrIf} $R5 == "/"
+            StrCpy $R6 $R6 -1
+          ${Else}
+            ${ExitDo}
+          ${EndIf}
+        ${Loop}
+        Push "$R6"
+        Call dsbValidateTargetDir
+        Pop $R6
+        ${If} $R6 == "1"
         ClearErrors
         CreateDirectory "${DSB_UPDATER_DIR}"
         ${IfNot} ${Errors}
@@ -159,6 +180,16 @@
             FileWrite $R9 `    [System.IO.File]::Delete($$Path)$\r$\n`
             FileWrite $R9 `  }$\r$\n`
             FileWrite $R9 `}$\r$\n`
+            FileWrite $R9 `function Test-ValidTargetDir([string]$$Path) {$\r$\n`
+            FileWrite $R9 `  $$p = [string]$$Path$\r$\n`
+            FileWrite $R9 `  if ([string]::IsNullOrWhiteSpace($$p)) { return $$false }$\r$\n`
+            FileWrite $R9 `  $$p = $$p.Trim().TrimEnd([char[]]('\', '/'))$\r$\n`
+            FileWrite $R9 `  if (($$p.Length -le 3) -or ($$p -notmatch '^[A-Za-z]:[\\/]')) { return $$false }$\r$\n`
+            FileWrite $R9 `  foreach ($$seg in $$p.Split([char[]]('\', '/'))) {$\r$\n`
+            FileWrite $R9 `    if (($$seg -eq '.') -or ($$seg -eq '..')) { return $$false }$\r$\n`
+            FileWrite $R9 `  }$\r$\n`
+            FileWrite $R9 `  return $$true$\r$\n`
+            FileWrite $R9 `}$\r$\n`
             FileWrite $R9 `if ($$completed -eq '1') {$\r$\n`
             FileWrite $R9 `  if (-not [string]::IsNullOrWhiteSpace($$rb)) { try { Remove-TreeSafe -Path $$rb -RemoveSelf $$true } catch {} }$\r$\n`
             FileWrite $R9 `  Remove-ItemProperty -Path $$runOncePath -Name $$runOnceName -Force -ErrorAction SilentlyContinue$\r$\n`
@@ -172,6 +203,7 @@
             FileWrite $R9 `$$rbAsar = Get-Item -LiteralPath (Join-Path $$rb $$asar) -Force -ErrorAction SilentlyContinue$\r$\n`
             FileWrite $R9 `if (($$null -eq $$rbExe) -or ($$null -eq $$rbAsar) -or ($$rbExe.Length -le 0) -or ($$rbAsar.Length -le 0)) { exit 0 }$\r$\n`
             FileWrite $R9 `try {$\r$\n`
+            FileWrite $R9 `  if (-not (Test-ValidTargetDir $$inst)) { throw "InstallDir is not a safe rollback target" }$\r$\n`
             FileWrite $R9 `  $$instItem = Get-Item -LiteralPath $$inst -Force -ErrorAction SilentlyContinue$\r$\n`
             FileWrite $R9 `  if ($$null -ne $$instItem) {$\r$\n`
             FileWrite $R9 `    if (($$instItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or (-not $$instItem.PSIsContainer)) { throw "InstallDir is a reparse point or non-directory" }$\r$\n`
@@ -202,7 +234,8 @@
             FileWrite $R9 `    }$\r$\n`
             FileWrite $R9 `    if ($$checked -eq 0) { throw "Empty rollback manifest" }$\r$\n`
             FileWrite $R9 `  }$\r$\n`
-            FileWrite $R9 `  if (-not [string]::IsNullOrWhiteSpace($$instReg)) {$\r$\n`
+            FileWrite $R9 `  if ([string]$$cfg.SnapComplete -eq '1') {$\r$\n`
+            FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$instReg)) {$\r$\n`
             FileWrite $R9 `    $$keyPath = 'HKCU:\' + $$instReg$\r$\n`
             FileWrite $R9 `    if (-not (Test-Path $$keyPath)) { New-Item -Path $$keyPath -Force | Out-Null }$\r$\n`
             FileWrite $R9 `    $$snapInstLoc = if ([string]::IsNullOrWhiteSpace($$cfg.SnapInstallLocation)) { $$inst } else { $$cfg.SnapInstallLocation }$\r$\n`
@@ -222,6 +255,7 @@
             FileWrite $R9 `    if (-not [string]::IsNullOrWhiteSpace($$cfg.SnapDisplayIcon)) { Set-ItemProperty -Path $$uKeyPath -Name 'DisplayIcon' -Value $$cfg.SnapDisplayIcon }$\r$\n`
             FileWrite $R9 `    Set-ItemProperty -Path $$uKeyPath -Name 'NoModify' -Value 1 -Type DWord$\r$\n`
             FileWrite $R9 `    Set-ItemProperty -Path $$uKeyPath -Name 'NoRepair' -Value 1 -Type DWord$\r$\n`
+            FileWrite $R9 `    }$\r$\n`
             FileWrite $R9 `  }$\r$\n`
             FileWrite $R9 `} catch {$\r$\n`
             FileWrite $R9 `  Rearm-Recovery$\r$\n`
@@ -397,6 +431,7 @@
               ${EndIf}
             ${EndIf}
           ${EndIf}
+        ${EndIf}
         ${EndIf}
       ${EndIf}
       ${If} $dsbRecoveryArmed != "1"

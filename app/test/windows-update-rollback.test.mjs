@@ -109,6 +109,19 @@ test('a failed backup, unreadable registered old install, or recovery registrati
       runOnceWriteIdx > snapCompleteIdx,
     'fresh arming must run only in ${Else} after prior-recovery reuse, committing recover.ps1 before UpdateRecovery/Snap*, writing SnapComplete=1 after all Snap* writes, and activating RunOnce last',
   )
+  // R2e P1-1 & P1-2 invariants: fresh arming must delete any stale !DSBotUpdateRecovery
+  // RunOnce value FIRST (before writing SnapComplete "0" or rewriting Snap*), and must
+  // trim + validate $INSTDIR via dsbValidateTargetDir, skipping arming entirely when invalid.
+  assert.match(
+    armBody,
+    /\$\{Else\}\s+StrCpy \$dsbRestoreTarget ""[\s\S]*?DeleteRegValue HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}"[\s\S]*?StrCpy \$R6 "\$INSTDIR"[\s\S]*?Push "\$R6"\s+Call dsbValidateTargetDir\s+Pop \$R6\s+\$\{If\} \$R6 == "1"\s+ClearErrors\s+CreateDirectory "\$\{DSB_UPDATER_DIR\}"/,
+    'fresh arming must delete stale RunOnce first, then validate trimmed $INSTDIR before any writes',
+  )
+  const staleRunOnceDeleteIdx = armBody.indexOf('DeleteRegValue HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"')
+  assert.ok(
+    staleRunOnceDeleteIdx > reuseElseIdx && staleRunOnceDeleteIdx < moveIdx && staleRunOnceDeleteIdx < snapInitIdx,
+    'stale RunOnce deletion must run inside the fresh-arm ${Else} before recover.ps1 publication and SnapComplete "0"',
+  )
   assert.match(armBody, /FileOpen \$R9 "\$\{DSB_RECOVERY_SCRIPT_TMP\}" w/)
   assert.doesNotMatch(armBody, /FileOpen\s+\$R9\s+"\$\{DSB_RECOVERY_SCRIPT\}"/)
   assert.match(
@@ -337,6 +350,30 @@ test('dsbArmRecovery uses deferred-delete !DSBotUpdateRecovery, re-arms on error
   assert.match(ps1, /\$completed = \[string\]\$cfg\.Completed/u)
   assert.match(ps1, /if \(\$completed -eq '1'\)/u)
   assert.doesNotMatch(ps1, /Test-Path \(Join-Path \$inst/u, 'must never skip rollback based on file existence in $inst (truncated app.asar would fool Test-Path)')
+
+  // R2e P1-1 invariant: recover.ps1 must reject empty, relative, UNC, drive-root, or
+  // dot-traversal InstallDir values BEFORE clearing/writing the target, sharing the exact
+  // same target safety boundary as NSIS dsbValidateTargetDir.
+  assert.match(ps1, /function Test-ValidTargetDir\(\[string\]\$Path\)/u)
+  assert.ok(ps1.includes("$p.Trim().TrimEnd([char[]]('\\', '/'))"), 'recover.ps1 must trim trailing separators off InstallDir')
+  assert.ok(ps1.includes("$p.Split([char[]]('\\', '/'))"), 'recover.ps1 must split InstallDir on both separator kinds')
+  assert.match(ps1, /\(\$p\.Length -le 3\) -or \(\$p -notmatch '\^\[A-Za-z\]:\[\\\\\/\]'\)/u)
+  assert.match(ps1, /\(\$seg -eq '\.'\) -or \(\$seg -eq '\.\.'\)/u)
+  assert.match(ps1, /if \(-not \(Test-ValidTargetDir \$inst\)\) \{ throw "InstallDir is not a safe rollback target" \}/u)
+  const targetValidIdx = ps1.indexOf('Test-ValidTargetDir $inst')
+  const clearTargetIdx = ps1.indexOf('Remove-TreeSafe -Path $inst -RemoveSelf $false')
+  assert.ok(targetValidIdx > 0 && clearTargetIdx > targetValidIdx, 'target validation must gate clearing InstallDir')
+
+  // R2e P1-2 invariant: Snap* registry restore must be gated behind SnapComplete == '1' so a
+  // torn/incomplete snapshot is never applied to the real registry.
+  assert.match(ps1, /if \(\[string\]\$cfg\.SnapComplete -eq '1'\)/u)
+  const snapGateIdx = ps1.indexOf("$cfg.SnapComplete -eq '1'")
+  const instRegRestoreIdx = ps1.indexOf("$keyPath = 'HKCU:\\' + $instReg")
+  const uninstRegRestoreIdx = ps1.indexOf("$uKeyPath = 'HKCU:\\' + $uninstReg")
+  assert.ok(
+    snapGateIdx > 0 && instRegRestoreIdx > snapGateIdx && uninstRegRestoreIdx > snapGateIdx,
+    'Snap* registry restore must run only inside the SnapComplete == 1 gate',
+  )
 
   // R2 P1-3 invariant: Remove-TreeSafe MUST throw when asked to clear (-RemoveSelf $false) a reparse-point root or non-empty dir.
   assert.match(ps1, /\[System\.IO\.FileAttributes\]::ReparsePoint/u, 'Remove-TreeSafe must guard against reparse points')
