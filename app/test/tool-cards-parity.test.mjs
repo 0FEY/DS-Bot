@@ -449,9 +449,9 @@ test('read_image renders clickable thumbnail, loads full-res on lightbox enlarge
     assert.equal(lightImg.props.src, 'data:image/png;base64,img-42:full')
     assert.deepEqual(calls, [{ id: 'img-42', preview: true }, { id: 'img-42', preview: false }])
 
-    // Preview header button opens file in right panel.
+    // Preview header button opens file in right panel via openFileAt.
     h.all(tree, n => n.type === 'button' && n.props?.className === 'dsb-tool-action')[0].props.onClick()
-    assert.deepEqual(opened, ['/ws/chart.png'])
+    assert.deepEqual(JSON.parse(JSON.stringify(opened)), [{ path: '/ws/chart.png' }])
     inst.unmount()
   } finally {
     dispose()
