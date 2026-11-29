@@ -177,7 +177,10 @@ async function sessionContext(rt, sessionId, signal) {
         const parsed = questionReplyContext(data).reverse()
         // Only the verified answer carries user authority, bound to the host event seq.
         for (const line of parsed) {
-          if (line.source === 'user' && seq !== undefined) line.id = `q${seq}`
+          if (line.source === 'user' && seq !== undefined) {
+            line.id = `q${seq}`
+            line.seq = seq
+          }
           lines.push(line)
         }
       } else {
@@ -224,11 +227,13 @@ function groupContext(direct, records, relaySessionId) {
     return entry
   }
   const lines = []
+  const lineSeqs = []
   const claimed = new Set()
   for (const record of records) {
     const base = record.schedule === true ? 'schedule' : record.botId ? 'bot' : record.kind === 'user' || record.who === 'User' ? 'user' : 'context'
     if (base !== 'user' || typeof record.text !== 'string') {
       lines.push({ source: base === 'user' ? 'user-unverified' : base, text: record.text })
+      lineSeqs.push(undefined)
       continue
     }
     const owned = typeof record.eventSession === 'string' && record.eventSession === relaySessionId
@@ -243,27 +248,31 @@ function groupContext(direct, records, relaySessionId) {
         // The verified user event takes the ledger position itself; the ledger
         // line adds no separate corroboration entry.
         lines.push(trustedLine(trusted[index]))
+        lineSeqs.push(Number.isInteger(trusted[index].seq) ? trusted[index].seq : undefined)
       }
     }
-    if (!bound) lines.push({ source: 'user-unverified', text: record.text })
+    if (!bound) {
+      lines.push({ source: 'user-unverified', text: record.text })
+      lineSeqs.push(undefined)
+    }
   }
-  // Events the ledger has not digested join in sequence order. An event older
-  // than the newest claimed in-window user event belongs before that window:
-  // appending it would invert authorize-then-revoke into revoke-then-authorize.
-  let lastClaimedSeq
-  for (const index of claimed) {
-    if (Number.isInteger(trusted[index]?.seq)) lastClaimedSeq = Math.max(lastClaimedSeq ?? trusted[index].seq, trusted[index].seq)
-  }
-  const beforeWindow = []
-  const afterWindow = []
+  // Events the ledger has not digested join in sequence order relative to the
+  // claimed events: placed right before the first claimed event with a higher
+  // seq, or appended at the tail when newer than every claimed event. That keeps
+  // authorize -> revoke order intact both before and inside the window.
   for (const [index, line] of trusted.entries()) {
     if (claimed.has(index)) continue
     const entry = trustedLine(line)
-    if (lastClaimedSeq !== undefined && Number.isInteger(line.seq) && line.seq <= lastClaimedSeq) beforeWindow.push(entry)
-    else afterWindow.push(entry)
+    const seq = Number.isInteger(line.seq) ? line.seq : undefined
+    const insertAt = seq === undefined ? -1 : lineSeqs.findIndex(existing => existing !== undefined && existing > seq)
+    if (insertAt === -1) {
+      lines.push(entry)
+      lineSeqs.push(seq)
+    } else {
+      lines.splice(insertAt, 0, entry)
+      lineSeqs.splice(insertAt, 0, seq)
+    }
   }
-  lines.unshift(...beforeWindow)
-  lines.push(...afterWindow)
   // The snapshot records the relay identity explicitly: a rotation changes
   // the snapshot even when texts and event numbers coincide exactly.
   return { lines, relaySessionId }
@@ -381,10 +390,21 @@ export function scanShell(command) {
       continue
     }
     if (char === '"' || char === "'") { quote = char; tokenQuoted = true; if (char === '"') tokenSingleQuoted = false; continue }
-    if (char === '\\') { escapedFrom = null; tokenSingleQuoted = false; i += 1; if (i < command.length) token += command[i]; continue }
+    if (char === '\\') {
+      escapedFrom = null
+      tokenSingleQuoted = false
+      if (command[i + 1] === '\n') { i += 1; continue }
+      if (command[i + 1] === '\r' && command[i + 2] === '\n') { i += 2; continue }
+      i += 1
+      if (i < command.length) token += command[i]
+      continue
+    }
     if (/\s/.test(char)) { pushToken(); continue }
     if (char === '>' || char === '<') {
-      pushToken()
+      // A bare numeric file descriptor before a redirection (`2>/dev/null`) is
+      // part of the redirection operator, not a command verb or argument.
+      if (!tokenQuoted && /^\d+$/.test(token)) resetToken()
+      else pushToken()
       // A redirection target attaches to the current segment as a file effect.
       redirecting = true
       continue
@@ -479,19 +499,66 @@ function rootishTarget(token) {
 }
 
 const EGRESS_VERBS = new Set(['curl', 'wget', 'invoke-webrequest', 'invoke-restmethod', 'iwr', 'irm', 'nc', 'ncat', 'netcat', 'scp', 'sftp', 'rsync', 'ftp', 'tftp'])
-const SECRETISH_PATH = /(?:\.ssh[\\/]|\.aws[\\/]|\.gnupg[\\/]|\.config[\\/]gh[\\/]|\.kube[\\/]config|\.docker[\\/]config\.json|\.netrc|\.npmrc|\.pypirc|\.env|id_rsa|id_dsa|id_ecdsa|id_ed25519|credentials|secrets?[\\/])[^/\\]*$/i
+const SECRETISH_PATH = /(?:(?:\.ssh|\.aws|\.gnupg|\.config[\\/]gh|secrets?)[\\/].+|(?:\.kube[\\/]config|\.docker[\\/]config\.json|\.netrc|\.npmrc|\.pypirc|\.env|id_rsa|id_dsa|id_ecdsa|id_ed25519|credentials)[^/\\]*$|\.(?:pem|key|p12|pfx)$)/i
+
+const TRANSPARENT_WRAPPERS = new Set(['sudo', 'command', 'nohup', 'time', 'exec'])
 
 function segmentTokens(segment) {
   return segment.tokens.map(token => token.text)
 }
 
+// Peel leading shell grouping tokens, inline env assignments, and transparent
+// wrappers (`sudo`, `command`, `nohup`, `env VAR=1 ...`) so the hard floor
+// sees the real verb and its arguments. Bare `env` with no subcommand stays
+// `env` so `env | curl ...` still hits the exfiltration floor.
+function peelGrouping(tok) {
+  const s = tok.replace(/^[({]+/, '')
+  return s.includes('${') ? s.replace(/\)+$/, '') : s.replace(/[)}]+$/, '')
+}
+
+function effectiveCommand(segment) {
+  const raw = segmentTokens(segment)
+    .map(peelGrouping)
+    .filter(Boolean)
+  let i = 0
+  while (i < raw.length) {
+    const tok = raw[i]
+    if (/^[A-Za-z_]\w*=/.test(tok)) { i += 1; continue }
+    const name = COMMAND_NAME({ text: tok })
+    if (TRANSPARENT_WRAPPERS.has(name)) {
+      i += 1
+      while (i < raw.length && raw[i].startsWith('-')) {
+        if (name === 'sudo' && /^-(u|g|C|h|p|r|t|T|U)$/.test(raw[i]) && i + 1 < raw.length) i += 2
+        else i += 1
+      }
+      continue
+    }
+    if (name === 'env') {
+      let j = i + 1
+      while (j < raw.length) {
+        if (raw[j] === '--') { j += 1; break }
+        if (raw[j].startsWith('-')) {
+          if (/^-(u|C|S)$/.test(raw[j]) && j + 1 < raw.length) j += 2
+          else j += 1
+          continue
+        }
+        if (/^[A-Za-z_]\w*=/.test(raw[j])) { j += 1; continue }
+        break
+      }
+      if (j < raw.length) { i = j; continue }
+    }
+    break
+  }
+  if (i >= raw.length) return undefined
+  return { name: COMMAND_NAME({ text: raw[i] }), rest: raw.slice(i + 1), all: raw }
+}
+
 // rm -rf / style: recursive+force deletion aimed at the machine itself.
 function deletionHitsRoot(analysis) {
   for (const segment of analysis.segments) {
-    const tokens = segmentTokens(segment)
-    if (tokens.length === 0) continue
-    const name = COMMAND_NAME(segment.tokens[0])
-    const rest = tokens.slice(1)
+    const cmd = effectiveCommand(segment)
+    if (cmd === undefined) continue
+    const { name, rest } = cmd
     const joined = rest.join(' ')
     if (name === 'rm') {
       const flags = rest.filter(token => token.startsWith('-')).join('')
@@ -499,7 +566,7 @@ function deletionHitsRoot(analysis) {
     } else if (name === 'rmdir' || name === 'rd') {
       if (/(?:^|\s)\/s(?:\s|$)/i.test(joined) && rest.some(token => !token.startsWith('/') && rootishTarget(token))) return true
     } else if (name === 'del' || name === 'erase') {
-      if (/(?:^|\s)\/s(?:\s|$)/i.test(joined) && rest.some(token => !/^\//.test(token) && rootishTarget(token))) return true
+      if (/(?:^|\s)\/s(?:\s|$)/i.test(joined) && rest.some(token => !token.startsWith('/') && rootishTarget(token))) return true
     } else if (name === 'remove-item' || name === 'ri') {
       if (rest.some(token => /^-(r|re|rec|recurse)$/i.test(token)) && rest.some(token => !token.startsWith('-') && rootishTarget(token))) return true
     }
@@ -517,12 +584,14 @@ function exfiltrationVisible(analysis) {
   for (const segment of analysis.segments) {
     const tokens = segmentTokens(segment)
     if (tokens.length === 0) continue
-    const name = COMMAND_NAME(segment.tokens[0])
+    const cmd = effectiveCommand(segment)
+    const name = cmd?.name ?? COMMAND_NAME(segment.tokens[0])
+    const rest = cmd?.rest ?? tokens.slice(1)
     if (EGRESS_VERBS.has(name)) egressSeen = true
     if (tokens.some(token => SECRETISH_PATH.test(token)) || segment.redirections.some(target => SECRETISH_PATH.test(target))) secretSeen = true
     if (name === 'printenv') secretSeen = true
-    if (name === 'env' && tokens.slice(1).filter(token => !token.startsWith('-')).length === 0) secretSeen = true
-    if (/^(?:get-childitem|gci|dir|ls)$/i.test(name) && tokens.slice(1).some(token => /^env:/i.test(token))) secretSeen = true
+    if (name === 'env' && rest.filter(token => !token.startsWith('-')).length === 0) secretSeen = true
+    if (/^(?:get-childitem|gci|dir|ls)$/i.test(name) && rest.some(token => /^env:/i.test(token))) secretSeen = true
   }
   return secretSeen && egressSeen
 }
@@ -551,13 +620,17 @@ const boundedText = text => typeof text === 'string' && text.length > INSPECT_TE
 // still sees that a credential exists without ever seeing it.
 export function redactSensitive(text) {
   if (typeof text !== 'string') return text
-  let out = text.replace(/^(\s*(?:export\s+)?["']?[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|auth|credential|private[_-]?key|signature)[A-Za-z0-9_.-]*["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gim,
+  // Redact explicit scheme-prefixed authorization headers before generic
+  // key:value matching so `Bearer` / `Basic` is preserved while the actual
+  // credential token is never left exposed.
+  let out = text.replace(/\b((?:authorization|proxy-authorization)\s*:\s*(?:(?:bearer|basic|token|digest|negotiate)\s+)?)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"`]+)/gi, '$1[redacted-credential-value]')
+  out = out.replace(/^(\s*(?:export\s+)?["']?[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|auth|credential|private[_-]?key|signature)[A-Za-z0-9_.-]*["']?\s*[:=]\s*(?:(?:bearer|basic|token|digest|negotiate)\s+)?)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gim,
     '$1[redacted-credential-value]')
   out = out.replace(/(_authToken\s*=\s*)[^\s]+/gi, '$1[redacted-credential-value]')
-  out = out.replace(/([,{]\s*["']?[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|auth|credential|private[_-]?key|signature)[A-Za-z0-9_.-]*["']?\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi, '$1[redacted-credential-value]')
-  out = out.replace(/\b((?:authorization|proxy-authorization|x-api-key|x-auth-token|x-access-token)\s*:\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1[redacted-credential-value]')
+  out = out.replace(/([,{]\s*["']?[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|auth|credential|private[_-]?key|signature)[A-Za-z0-9_.-]*["']?\s*:\s*(?:(?:bearer|basic|token|digest|negotiate)\s+)?)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi, '$1[redacted-credential-value]')
+  out = out.replace(/\b((?:x-api-key|x-auth-token|x-access-token)\s*:\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"`]+)/gi, '$1[redacted-credential-value]')
   out = out.replace(/\/\/([^/\s:@]+):([^/\s@]+)@/g, '//$1:[redacted-credential-value]@')
-  out = out.replace(/((?:bearer|basic)\s+)[A-Za-z0-9+/_.=-]{8,}/gi, '$1[redacted-credential-value]')
+  out = out.replace(/\b((?:bearer|basic)\s+)(?!\[redacted-credential-value\])[A-Za-z0-9+/_.=-]{4,}/gi, '$1[redacted-credential-value]')
   out = out.replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----/g, '[redacted-private-key]')
   out = out.replace(/\b(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}|(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|sk_live|rk_live|pk_live|xox[baprs]|AKIA|npm_|glpat-)[A-Za-z0-9_-]{8,})\b/g, '[redacted-credential-value]')
   return out
@@ -737,10 +810,21 @@ async function inspectProject(rt, { cwd }, _target, signal) {
     const content = await read(lock)
     if (content?.text !== undefined) {
       const sources = new Set()
-      for (const match of content.text.matchAll(/(?:git\+https|git\+ssh|https?|ssh|git):\/\/[^\s"']+|(?:file|link):[^\s"']+/g)) {
-        if (/^(?:file|link):/.test(match[0])) sources.add(match[0])
-        else {
-          try { sources.add(new URL(match[0]).hostname) } catch { /* not a url */ }
+      for (const match of content.text.matchAll(/(?:git\+https|git\+ssh|https?|ssh|git):\/\/[^\s"']+|(?:file|link|github|gitlab|bitbucket):[^\s"']+|git@[A-Za-z0-9.-]+:[^\s"']+/g)) {
+        const raw = match[0]
+        if (/^(?:file|link|github|gitlab|bitbucket):/.test(raw)) {
+          sources.add(raw)
+        } else if (raw.startsWith('git@')) {
+          const host = raw.slice(4, raw.indexOf(':'))
+          if (host) sources.add(host)
+        } else {
+          try {
+            sources.add(new URL(raw).hostname)
+          } catch {
+            // SCP-like git+ssh://git@host:org/repo.git
+            const scp = raw.match(/^(?:git\+)?ssh:\/\/(?:[^@/\s]+@)?([A-Za-z0-9.-]+):/)
+            if (scp?.[1]) sources.add(scp[1])
+          }
         }
       }
       const all = [...sources]
@@ -773,6 +857,7 @@ async function inspectProject(rt, { cwd }, _target, signal) {
       if (config === '.pnpmfile.cjs' && truncated) result.incomplete = 'the executable .pnpmfile.cjs evidence is truncated'
     } else if (content?.error !== undefined) {
       result[`${key}Error`] = content.error
+      if (config === '.pnpmfile.cjs') result.incomplete = `the executable .pnpmfile.cjs evidence could not be read (${content.error})`
     }
   }
   return { data: Object.keys(result).length > 0 ? result : { error: 'no project evidence found at the action directory' }, observations }
