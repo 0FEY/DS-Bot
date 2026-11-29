@@ -581,6 +581,9 @@ test('desktop Bot replies load local Markdown images through the session-scoped 
     }
     assert.equal(imgByAlt('Local 3').parentNode.getAttribute('class'), null, 'an image that failed to load is not zoomable')
     assert.equal(imgByAlt('Linked').parentNode.tagName, 'A', 'an image inside a link keeps the link click')
+    // A remote image that fails to load is no longer zoomable.
+    await React.act(async () => { imgByAlt('Remote').dispatchEvent(new Event('error')) })
+    assert.equal(imgByAlt('Remote').parentNode.getAttribute('class'), null, 'a remote image that failed to load is not zoomable')
     assert.equal(document.querySelector('.dsb-lightbox'), null)
     await React.act(async () => { clickEl(imgByAlt('Local 0').parentNode) })
     const box = document.querySelector('.dsb-lightbox')

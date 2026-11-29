@@ -433,8 +433,8 @@ export function MarkdownText({ text, labels, variant, streaming = false, onOpenF
     : (linkFiles ? markdownUrlTransform : defaultSafeUrlTransform)
   // New element types on every render would remount each code block as a reply streams in.
   const components = useMemo(
-    () => elements({ labels, onOpenFile, onRevealFolder, fileMentions, workspaceImages }),
-    [labels?.code?.copyLabel, labels?.code?.copiedLabel, onOpenFile, onRevealFolder, fileMentions, workspaceImages],
+    () => elements({ labels, onOpenFile, onRevealFolder, fileMentions }),
+    [labels?.code?.copyLabel, labels?.code?.copiedLabel, onOpenFile, onRevealFolder, fileMentions],
   )
   const onCopy = useCallback((event) => {
     const selection = typeof window !== 'undefined' && typeof window.getSelection === 'function' ? window.getSelection() : null

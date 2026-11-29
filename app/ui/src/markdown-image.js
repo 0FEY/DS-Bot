@@ -14,19 +14,21 @@ export function isLocalMarkdownImage(src) {
 
 // A reply image opens the shared lightbox on click, like images the model returns.
 // Inside a link the link keeps the click, so the image stays plain.
-function ZoomableImage({ src, alt, inLink = false, ...props }) {
+function ZoomableImage({ src, alt, inLink = false, onError, ...props }) {
   const [open, setOpen] = useState(false)
-  if (!src || inLink) return h('img', { ...props, alt, src: src || undefined })
-  const label = alt || t('Image')
+  const [failed, setFailed] = useState(false)
+  useEffect(() => { setFailed(false) }, [src])
+  const fail = (event) => { setFailed(true); onError?.(event) }
+  if (!src || inLink || failed) return h('img', { ...props, alt, onError, src: src || undefined })
   return h(Fragment, null,
+    // The image's alt names the button; a bare image gets a generic label.
     h('button', {
       type: 'button',
       className: 'dsb-md-img-btn',
-      title: alt || undefined,
-      'aria-label': label,
+      'aria-label': alt ? undefined : t('Image'),
       onClick: () => setOpen(true),
-    }, h('img', { ...props, alt, src })),
-    h(ImageLightbox, { open, src, alt: label, onClose: () => setOpen(false) }))
+    }, h('img', { ...props, alt, src, onError: fail })),
+    h(ImageLightbox, { open, src, alt: alt || t('Image'), onClose: () => setOpen(false) }))
 }
 
 function WorkspaceImage({ sessionId, path, ...props }) {
