@@ -215,7 +215,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     return next
   }
 
-  recordDiscoveredModels(route, models, { epoch, cwd } = {}) {
+  recordDiscoveredModels(route, models, { epoch, cwd, liveModel } = {}) {
     const current = this.modelEpochOf(route)
     if (epoch !== undefined && epoch !== current) return false
     const scoped = this.specOf(route)?.modelScopedThoughtLevels
@@ -226,7 +226,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       this.bumpModelEpoch(route)
       this.probes.delete(route)
     }
-    this.modelCache.set(route, (models ?? []).filter(model => model.id !== 'default')
+    const listed = (models ?? []).filter(model => model.id !== 'default')
       .map(model => ({
         provider: route,
         id: model.id,
@@ -236,7 +236,13 @@ export class LocalAgentAdapter extends LlmAdapter {
         // weak-to-strong list, while CLIs report their own order (Grok lists
         // xhigh first). The list is normalized here, once, at the intake.
         ...(model.reasoning ? { reasoning: { ...model.reasoning, efforts: sortEfforts(model.reasoning.efforts ?? []) } } : {}),
-      })))
+      }))
+    this.modelCache.set(route, listed)
+    // Only the selected model's live options are authoritative; other entries
+    // may still be filled in from a probe.
+    if (scoped && cwd !== undefined && liveModel !== undefined && listed.some(entry => entry.id === liveModel)) {
+      this.workspaceProbesFor(route).set(`${cwd}\u0000${liveModel}`, Promise.resolve(listed))
+    }
     return true
   }
 
@@ -274,11 +280,16 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
   }
 
+  workspaceProbesFor(route) {
+    let probes = this.workspaceModelProbes.get(route)
+    if (probes === undefined) this.workspaceModelProbes.set(route, probes = new Map())
+    return probes
+  }
+
   modelsInWorkspace(route, model, cwd) {
     if (!this.specOf(route)?.modelScopedThoughtLevels) return undefined
     if (model === 'default') return Promise.resolve([{ id: 'default' }])
-    let probes = this.workspaceModelProbes.get(route)
-    if (probes === undefined) this.workspaceModelProbes.set(route, probes = new Map())
+    const probes = this.workspaceProbesFor(route)
     const key = `${cwd}\u0000${model}`
     if (probes.has(key)) return probes.get(key)
     if (cwd === this.modelCatalogCwds.get(route) && this.engines.get(route)?.hasProbedThoughtOptions(cwd, [model])) {
@@ -288,8 +299,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     let complete = false
     const pending = this.askModels(route, this.modelEpochOf(route), cwd, model, {
       publishWorkspaceModels: options => { complete = options?.has(model) === true },
+    }).then(models => {
+      const latest = probes.get(key)
+      return latest !== undefined && latest !== pending ? latest : models
     }).finally(() => {
-      if (!complete) probes.delete(key)
+      if (!complete && probes.get(key) === pending) probes.delete(key)
     })
     probes.set(key, pending)
     return pending
@@ -635,7 +649,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // except where it reported during the compaction itself (Codex).
   observe(live, event) {
     if (event?.type === 'models') {
-      if (Array.isArray(event.models) && event.models.length > 0) this.recordDiscoveredModels(live.route, event.models, { cwd: live.cwd })
+      if (Array.isArray(event.models) && event.models.length > 0) this.recordDiscoveredModels(live.route, event.models, { cwd: live.cwd, liveModel: event.liveModel })
       return
     }
     if (event?.type === 'effort') {
@@ -1198,7 +1212,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.effort = live.engineSession.effort
       }
       const discovered = live.engine.discoveredModels?.(live.engineSession)
-      if (Array.isArray(discovered) && discovered.length > 0) this.recordDiscoveredModels(live.route, discovered, { cwd: live.cwd })
+      if (Array.isArray(discovered) && discovered.length > 0) this.recordDiscoveredModels(live.route, discovered, {
+        cwd: live.cwd, liveModel: live.engineSession.liveModel,
+      })
       live.started = true
       // The session's events feed this Session's queue: a call from any engine
       // kind reaches drain() through live.next().

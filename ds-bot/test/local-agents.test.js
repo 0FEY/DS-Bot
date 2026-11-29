@@ -2352,6 +2352,34 @@ test('OpenCode does not reuse unselected model thinking levels in another worksp
   assert.deepEqual(secondModel.reasoning?.efforts.map(effort => effort.id), ['low', 'medium', 'high', 'max'])
 })
 
+test('a reopened OpenCode Session refreshes probed levels only in its workspace', async (t) => {
+  const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const marker = join(first, 'extra-level')
+  const provider = 'local-opencode'
+  const model = 'fake-large'
+  const adapter = makeAdapter({ cwdFor: async () => first, acpArgs: [
+    '--opencode-thoughts', `--opencode-workspace=${first}`, `--opencode-extra-level-file=${marker}`,
+  ] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(first, { recursive: true, force: true })
+    rmSync(second, { recursive: true, force: true })
+  })
+  const efforts = models => models.find(entry => entry.id === model)?.reasoning?.efforts.map(effort => effort.id)
+  const original = ['low', 'high', 'max']
+  const updated = ['low', 'medium', 'high', 'max']
+  assert.deepEqual(efforts(await adapter.modelsInWorkspace(provider, model, first)), original)
+  assert.deepEqual(efforts(await adapter.modelsInWorkspace(provider, model, second)), original)
+  await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider, model })))
+  await adapter.closeSession('s1')
+  writeFileSync(marker, '')
+  await collect(adapter.stream(options('s1', [user('m2', 'Hello again')], { provider, model })))
+  assert.deepEqual(efforts(await adapter.listModels(provider)), updated)
+  assert.deepEqual(efforts(await adapter.modelsInWorkspace(provider, model, first)), updated)
+  assert.deepEqual(efforts(await adapter.modelsInWorkspace(provider, model, second)), original)
+})
+
 test('updateBot validates OpenCode thinking levels in the Bot’s own workspace', async (t) => {
   const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
   const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))

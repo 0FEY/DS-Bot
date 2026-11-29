@@ -22,7 +22,7 @@
 // `--cursor-modes` lists the modes cursor-agent 2026.11.05 does (agent, plan, ask)
 // and refuses any other, as it does.
 import { spawn } from 'node:child_process'
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
 const exitAfterTurn = process.argv.includes('--exit-after-turn')
@@ -60,6 +60,7 @@ const emitConfigUpdate = process.argv.includes('--emit-config-update')
 const grokThoughts = process.argv.includes('--grok-thoughts')
 const opencodeThoughts = process.argv.includes('--opencode-thoughts')
 const opencodeWorkspace = process.argv.find(arg => arg.startsWith('--opencode-workspace='))?.slice('--opencode-workspace='.length)
+const opencodeExtraLevelFile = process.argv.find(arg => arg.startsWith('--opencode-extra-level-file='))?.slice('--opencode-extra-level-file='.length)
 const opencodeProbeTimeout = process.argv.includes('--opencode-probe-timeout')
 // Marks each emitted config_option_update so a test can wait for it exactly.
 const noticeFile = process.argv.find(arg => arg.startsWith('--notice-file='))?.slice('--notice-file='.length)
@@ -146,7 +147,7 @@ const opencodeConfigOptions = session => [
   ] },
   ...(['fake-large', 'project/model'].includes(session.model) ? [{ id: 'effort', category: 'thought_level', currentValue: 'low', options: [
     { value: 'low', name: 'Low' },
-    ...(session.workspace && session.model === 'fake-large' ? [{ value: 'medium', name: 'Medium' }] : []),
+    ...(session.workspace && session.model === 'fake-large' && (opencodeExtraLevelFile === undefined || existsSync(opencodeExtraLevelFile)) ? [{ value: 'medium', name: 'Medium' }] : []),
     { value: 'high', name: 'High' },
     { value: 'max', name: 'Max' },
   ] }] : []),
@@ -527,6 +528,7 @@ process.stdin.on('data', (chunk) => {
         let session = sessions.get(params.sessionId)
         // Bare on purpose: some agents list no modes on load (cursor-agent does).
         if (session === undefined) { session = { id: params.sessionId, mcp: undefined, mode: MODES[0], thoughtLevel: 'medium', ...(legacyModels ? { model: 'legacy-std' } : {}) }; sessions.set(session.id, session) }
+        if (opencodeWorkspace !== undefined) session.workspace = params.cwd === opencodeWorkspace
         if (server !== undefined) {
           session.mcp = server.command !== undefined
             ? { command: server.command, args: server.args ?? [], env: server.env }

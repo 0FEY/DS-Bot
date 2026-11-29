@@ -393,7 +393,9 @@ export class AcpEngine {
             // parsed from what the CLI has listed so far, not this update alone:
             // parsing it bare would drop the per-model thinking tiers (#2145).
             const discovered = this.modelsFromListing({ configOptions: update.configOptions, models: { availableModels: this.listed.models } }, session.cwd)
-            if (discovered.length > 0) session.push({ type: 'models', models: discovered })
+            if (discovered.length > 0) session.push({
+              type: 'models', models: discovered, liveModel: this.observedModel(update.configOptions),
+            })
           }
         }
         break
@@ -596,6 +598,8 @@ export class AcpEngine {
         })
       }
       const switchedEffort = configOptionsOf(modelReply?.configOptions ?? [], 'thought_level')?.currentValue
+      session.liveModel = this.observedModel(modelReply?.configOptions, modelKey)
+        ?? this.observedModel(reply?.configOptions)
       if (!loaded) {
         const freshDefault = switchedEffort ?? configOptionsOf(session.configOptions ?? [], 'thought_level')?.currentValue
         if (freshDefault !== undefined && modelKey !== '') this.defaultEfforts.set(modelKey, freshDefault)
@@ -932,6 +936,12 @@ export class AcpEngine {
       if (models !== undefined) this.listed.models = unionById(this.listed.models, models)
     }
     return this.listed
+  }
+
+  observedModel(options = [], selected) {
+    if (!this.engine.modelScopedThoughtLevels || !Array.isArray(options)) return undefined
+    const current = configOptionsOf(options, 'model')?.currentValue
+    if (current !== undefined && (current === selected || Array.isArray(configOptionsOf(options, 'thought_level')?.options))) return current
   }
 
   discoveredModels(session) {
