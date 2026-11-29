@@ -805,7 +805,15 @@ export function apply(ctx) {
     work,
     roster,
     shownSession: shownSessionId,
-    openSession: id => actions.openSession(id),
+    chatCovered: () => {
+      const { settings, inbox, newChat } = ui.getSnapshot()
+      return Boolean(settings || inbox || newChat || ctx.layout.panelInfo?.getSnapshot().activePanelId)
+    },
+    openSession: (id) => {
+      actions.closeSettings()
+      if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null)
+      actions.openSession(id)
+    },
   }), 'ds-bot: approval notifications')
   const assistantFace = (sessionId) => {
     const binding = ctx.sessions.binding(sessionId)
