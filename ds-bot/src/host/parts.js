@@ -1407,12 +1407,16 @@ export function install(rt) {
       } catch (error) {
         const sizeFailure = isSizeError(error)
         if (sizeFailure && route?.provider && route?.model) {
+          const currentLines = !compactInput
+            ? await contextRuntime.linesForSession?.(session, { route, checkRatio: config.checkRatio, checkTokens: config.checkTokens }).catch(() => undefined)
+            : undefined
           contextRuntime.learnWindowCeiling?.(route, {
             error,
             code: error?.code ?? error?.failure?.code,
             status: error?.status ?? error?.statusCode ?? error?.failure?.status ?? error?.failure?.statusCode,
             message: error?.message ?? error?.failure?.message,
             lastInputTokens: !compactInput ? tokensOf(session) : undefined,
+            currentHard: currentLines?.hard,
             routeEpoch,
           })
         }
@@ -1780,12 +1784,16 @@ export function install(rt) {
       } catch (error) {
         let failure = error
         if (isSizeError(failure) && one?.provider && one?.model) {
+          const currentLines = !compacted
+            ? await contextRuntime.linesForSession?.(session, { route: one, checkRatio: config.checkRatio, checkTokens: config.checkTokens }).catch(() => undefined)
+            : undefined
           contextRuntime.learnWindowCeiling?.(one, {
             error: failure,
             code: failure?.code ?? failure?.failure?.code,
             status: failure?.status ?? failure?.statusCode ?? failure?.failure?.status ?? failure?.failure?.statusCode,
             message: failure?.message ?? failure?.failure?.message,
             lastInputTokens: !compacted ? tokensOf(session) : undefined,
+            currentHard: currentLines?.hard,
             routeEpoch,
           })
         }
@@ -4223,12 +4231,14 @@ export function install(rt) {
       if (route?.provider && route?.model) {
         const captured = inFlightRouteEpoch.get(agent.id)
         const routeEpoch = captured?.key === `${route.provider}/${route.model}` ? captured.epoch : undefined
+        const currentLines = await contextLines(agent.session).catch(() => undefined)
         contextRuntime.learnWindowCeiling?.(route, {
           error: payload.failure,
           code: payload.failure?.code,
           status: payload.failure?.status ?? payload.failure?.statusCode,
           message: payload.failure?.message,
           lastInputTokens: tokensOf(agent.session),
+          currentHard: currentLines?.hard,
           routeEpoch,
         })
       }

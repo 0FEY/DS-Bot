@@ -840,3 +840,70 @@ test('real dsh-llm-pi-ai custom ID-only model ignores DSH synthetic 1M default a
   const explicitProvDetail = await rt.providerDetail('explicit-default-gw')
   assert.equal(explicitProvDetail.models.defaults.contextWindow, 1_000_000)
 })
+
+test('unparsed overflow at/past known hard line does not falsely shrink a healthy declared window, while premature or explicit overflows still learn', async () => {
+  const ctx = fakeContext()
+  ctx.llm = {
+    resolveModelInfo: async () => ({ context: { contextWindow: 100_000 }, defaultMaxTokens: 8_000 }),
+  }
+  const rt = { ctx, config: {}, state: {} }
+  const cr = installContextRuntime(rt)
+  const route = { provider: 'deepseek', model: 'v4' }
+  const session = { id: 's1', requestHeader: () => ({ config: route }) }
+
+  const before = await cr.linesForSession(session)
+  assert.equal(before.window, 100_000)
+  assert.equal(before.usable, 92_000)
+  assert.equal(before.hard, 87_400)
+
+  // 1) Expected overflow at/past hard line (90k >= 87.4k) with no explicit limit number must NOT shrink 100k -> 81k.
+  assert.equal(
+    cr.learnWindowCeiling(route, {
+      code: 'CONTEXT_WINDOW_EXCEEDED',
+      message: 'context window exceeded',
+      lastInputTokens: 90_000,
+      currentHard: before.hard,
+    }),
+    undefined,
+  )
+  assert.equal((await cr.resolveWindow(session)).window, 100_000)
+  assert.equal((await cr.resolveWindow(session)).source, 'model-declared')
+
+  // 2) Premature unparsed overflow strictly below hard line (50k < 87.4k) DOES learn 45k.
+  assert.equal(
+    cr.learnWindowCeiling(route, {
+      code: 'CONTEXT_WINDOW_EXCEEDED',
+      message: 'context window exceeded',
+      lastInputTokens: 50_000,
+      currentHard: before.hard,
+    }),
+    45_000,
+  )
+  const afterPremature = await cr.linesForSession(session)
+  assert.equal(afterPremature.window, 45_000)
+  assert.equal(afterPremature.source, 'learned')
+
+  // 3) Later unparsed overflow at/past the new hard line does NOT ratchet 45k down further.
+  assert.equal(
+    cr.learnWindowCeiling(route, {
+      code: 'CONTEXT_WINDOW_EXCEEDED',
+      message: 'context window exceeded',
+      lastInputTokens: afterPremature.hard,
+      currentHard: afterPremature.hard,
+    }),
+    undefined,
+  )
+  assert.equal((await cr.resolveWindow(session)).window, 45_000)
+
+  // 4) Explicit limit parsed from the error message STILL learns even at/past hard line.
+  assert.equal(
+    cr.learnWindowCeiling(route, {
+      code: 'CONTEXT_WINDOW_EXCEEDED',
+      message: "This model's maximum context length is 32768 tokens.",
+      lastInputTokens: 90_000,
+      currentHard: afterPremature.hard,
+    }),
+    32_768,
+  )
+  assert.equal((await cr.resolveWindow(session)).window, 32_768)
+})

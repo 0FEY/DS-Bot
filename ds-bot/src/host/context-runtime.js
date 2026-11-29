@@ -355,9 +355,11 @@ export function install(rt) {
   // token/context-window overflow: prefers an explicit context limit parsed
   // from the error message (even on HTTP 413), and only falls back to 90% of
   // `lastInputTokens` when the failure carries genuine token-context overflow
-  // evidence (never for bare HTTP 413 / byte-size payload rejections or stale
-  // in-flight requests whose provider/config generation has moved on).
-  function learnWindowCeiling(route, { error, code, status, message, lastInputTokens, routeEpoch, expectedGeneration, expectedFingerprint } = {}) {
+  // evidence AND occurred prematurely below the route's known hard line (never
+  // for bare HTTP 413 / byte-size payload rejections, stale in-flight requests
+  // whose provider/config generation has moved on, or expected overflows at/past
+  // the declared hard line that would falsely shrink a healthy window).
+  function learnWindowCeiling(route, { error, code, status, message, lastInputTokens, currentHard, routeEpoch, expectedGeneration, expectedFingerprint } = {}) {
     const key = modelRouteKey(route?.provider, route?.model)
     if (key === undefined) return undefined
     const currentGeneration = routeGenerationOf(route.provider, route.model)
@@ -372,7 +374,8 @@ export function install(rt) {
       : { code, status, message }
     const genuineOverflow = parsed !== undefined || isTokenContextOverflow(failureSignal)
     if (!genuineOverflow) return undefined
-    const estimated = parsed === undefined && Number.isFinite(lastInputTokens) && lastInputTokens > 0
+    const belowKnownHard = !Number.isFinite(currentHard) || currentHard <= 0 || lastInputTokens < currentHard
+    const estimated = parsed === undefined && Number.isFinite(lastInputTokens) && lastInputTokens > 0 && belowKnownHard
       ? Math.max(MIN_LEARNED_WINDOW, Math.floor(lastInputTokens * 0.9))
       : undefined
     const candidate = parsed ?? estimated
