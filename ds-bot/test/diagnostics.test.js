@@ -236,6 +236,116 @@ test('a private Bot named Bot or a does not recursively nest labels or corrupt p
   await rt.stop()
 })
 
+test('cleanText handles file URIs, quoted paths, encoded query keys, atomic routes, and large input linearly', () => {
+  const fileAndPaths = cleanText([
+    'open file:///api/secret/x file://host/Users/<user>/y',
+    'quoted "/Users/<user>/My Project/file.txt" and \'C:\\Users\\<user>\\My Name\\a.txt\'',
+  ].join(' '), { home: '', replacements: [['My Project', '[private Bot]'], ['My Name', '[private Bot]']] })
+  assert.match(fileAndPaths, /file:\/\/\[path\]/)
+  assert.equal(fileAndPaths.includes('/api/secret'), false)
+  assert.equal(fileAndPaths.includes('file://host/Users'), false)
+  assert.match(fileAndPaths, /"\[path\]"/)
+  assert.match(fileAndPaths, /'\[path\]'/)
+  assert.equal(fileAndPaths.includes('My Project'), false)
+  assert.equal(fileAndPaths.includes('My Name'), false)
+
+  const query = cleanText('https://x/cb?%61pi_key=secret1&ok=1&client_secret=secret2&x-api-key=secret3#next=abc', { home: '', replacements: [['api', '[private Bot]']] })
+  assert.equal(query, 'https://x/cb?%61pi_key=[hidden]&ok=1&client_secret=[hidden]&x-api-key=[hidden]#next=abc')
+
+  const atomic = cleanText('POST /data/export GET /api/health [secret:TOKEN] [redacted:x] /opt/private/x', {
+    home: '',
+    replacements: [['GET', '[private Bot]'], ['secret', '[private Bot]'], ['data', '[private Bot]'], ['api', '[private Bot]'], ['TOKEN', '[private Bot]']],
+  })
+  assert.match(atomic, /POST \/data\/export/)
+  assert.match(atomic, /GET \/api\/health/)
+  assert.match(atomic, /\[secret:TOKEN\]/)
+  assert.match(atomic, /\[redacted:x\]/)
+  assert.equal(atomic.includes('/opt/private'), false)
+
+  const repeated = 'POST /data/export and /opt/private/x; '.repeat(5000)
+  assert.ok(repeated.length >= 150_000)
+  const started = performance.now()
+  cleanText(repeated, { home: '' })
+  assert.ok(performance.now() - started < 100, '150 KB repeated-command input must scrub in under 100ms')
+})
+
+test('private-source entries scrub archived, group, and short identifiers before export', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-private-ids-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  t.mock.method(console, 'error', () => {})
+  const rt = host(home, {
+    state: {
+      bots: {
+        pub: { id: 'pub', name: 'Chief' },
+        p: { id: 'p', name: 'a', private: true, sessionId: 'ps' },
+      },
+      mainBotIds: ['pub'],
+      rooms: {
+        g: {
+          id: 'g',
+          name: 'g',
+          sessionId: 'gs',
+          members: ['pub', 'p'],
+          sessions: { p: 'sp', pub: 'qs' },
+          segments: { p: [{ sessionId: 'os' }] },
+          parts: [{ sessionId: 'pt' }],
+        },
+      },
+      privateArchives: [{ id: 'ar', name: 'Archived', sessionIds: ['as'] }],
+    },
+    selfOf: id => (id === 'p' || id === 'ps' ? 'p' : undefined),
+  })
+  rt.noteFailure({
+    source: 'turn',
+    text: 'a p ps as gs sp qs os pt failed',
+    bot: 'a',
+    where: 'group "g"',
+    sessionId: 'ps',
+    botId: 'p',
+  })
+  rt.noteFailure({ source: 'host', text: 'background mention as qs pt', bot: 'Chief' })
+  const [privateEntry, publicEntry] = await rt.diagnostics.entries()
+  for (const leaked of [' a ', ' p ', ' ps ', ' as ', ' gs ', ' sp ', ' qs ', ' os ', ' pt ']) {
+    assert.equal(` ${privateEntry.text} `.includes(leaked), false, leaked)
+  }
+  assert.equal(privateEntry.sessionId, undefined)
+  assert.equal(privateEntry.botId, undefined)
+  assert.equal(privateEntry.bot, '[private Bot]')
+  assert.equal(privateEntry.where, 'group "[private group]"')
+  for (const leaked of ['as', 'qs', 'pt']) assert.equal(publicEntry.text.includes(leaked), false, leaked)
+  const report = await rt.diagnostics.report()
+  for (const leaked of ['ps', 'archived session as', ' sp ', ' qs ', ' os ', ' pt ']) {
+    assert.equal(report.markdown.includes(leaked), false, leaked)
+  }
+  await rt.stop()
+})
+
+test('custom provider and model identifiers are scrubbed inside structured log entries', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-custom-model-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  t.mock.method(console, 'error', () => {})
+  const rt = host(home, {
+    state: {
+      bots: { pub: { id: 'pub', name: 'Chief', model: 'corp-gateway/internal-model' } },
+      mainBotIds: ['pub'],
+      rooms: {},
+    },
+  })
+  rt.noteFailure({
+    source: 'turn',
+    text: 'corp-gateway/internal-model failed',
+    bot: 'Chief',
+    provider: 'corp-gateway',
+    model: 'internal-model',
+  })
+  const [entry] = await rt.diagnostics.entries()
+  assert.equal(entry.provider, 'custom/[hidden]')
+  assert.equal(entry.model, 'custom/[hidden]')
+  assert.equal(entry.text.includes('corp-gateway'), false)
+  assert.equal(entry.text.includes('internal-model'), false)
+  await rt.stop()
+})
+
 test('warnings send only cleaned text to the logger and stderr', (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-'))
   t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))

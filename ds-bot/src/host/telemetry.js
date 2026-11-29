@@ -301,6 +301,9 @@ export function install(rt) {
   let errorsEpoch = 0
   const inFlight = new Set()
   const pendingRevocations = { daily: 0, error: 0 }
+  const intentSeq = { notice: 0, usage: 0, errors: 0, dshSessionLog: 0, dshFeedbackTelemetry: 0 }
+  const errorReservations = new Set()
+  let settingsQueue = Promise.resolve()
 
   const hasTestOverride = typeof config.telemetryFetch === 'function' || typeof config.telemetryUrl === 'string'
   const envReason = () => {
@@ -654,9 +657,6 @@ export function install(rt) {
         signal: controller.signal,
       })
       if (!response?.ok || !allowed()) return false
-      data.recentSent.push({ sentAt: new Date(nowFn()).toISOString(), payload })
-      if (data.recentSent.length > RECENT_MAX) data.recentSent = data.recentSent.slice(-RECENT_MAX)
-      await persist()
       return true
     } catch {
       return false
@@ -680,6 +680,10 @@ export function install(rt) {
       if (usageEpoch !== epoch || pendingRevocations.daily > 0 || stopped || isDisabled() || rt.readOnly?.() !== undefined || !isNoticeCurrent() || !data.usage) return false
       const ok = await sendPayload(payload)
       if (ok && usageEpoch === epoch && !stopped && !isDisabled() && isNoticeCurrent() && data.usage) {
+        // Network success is confirmed before any accounting changes, then the visible
+        // payload and the day's fingerprint move together in one in-memory commit.
+        data.recentSent.push({ sentAt: new Date(nowFn()).toISOString(), payload })
+        if (data.recentSent.length > RECENT_MAX) data.recentSent = data.recentSent.slice(-RECENT_MAX)
         data.lastPingDay = day
         await persist()
       }
@@ -706,14 +710,12 @@ export function install(rt) {
     rotateIfNeeded(now)
     const day = utcDay(now)
     const counts = data.sentErrors.counts
-    const already = counts[fp] ?? 0
-    if (already === 0 && Object.keys(counts).length >= MAX_ERRORS_PER_DAY) return false
-    counts[fp] = Math.min(already + 1, 1000)
-    // Send once per unique fingerprint per UTC day.
-    if (already > 0) {
-      void persist()
-      return false
-    }
+    if ((counts[fp] ?? 0) > 0) return false
+    const reservation = `${day}:${fp}`
+    if (errorReservations.has(reservation)) return false
+    const reservedToday = [...errorReservations].filter(key => key.startsWith(`${day}:`)).length
+    if (Object.keys(counts).length + reservedToday >= MAX_ERRORS_PER_DAY) return false
+    errorReservations.add(reservation)
     const rawArch = arch()
     const payload = {
       schema_v: 1,
@@ -734,10 +736,21 @@ export function install(rt) {
       count: 1,
     }
     const epoch = errorsEpoch
-    const ok = await sendPayload(payload)
-    if (!ok && errorsEpoch === epoch && !stopped && !isDisabled() && isNoticeCurrent() && data.errors) delete counts[fp]
-    else if (ok) await persist()
-    return ok
+    try {
+      const ok = await sendPayload(payload)
+      if (ok && errorsEpoch === epoch && !stopped && !isDisabled() && isNoticeCurrent() && data.errors) {
+        rotateIfNeeded(nowFn())
+        data.recentSent.push({ sentAt: new Date(nowFn()).toISOString(), payload })
+        if (data.recentSent.length > RECENT_MAX) data.recentSent = data.recentSent.slice(-RECENT_MAX)
+        const confirmed = data.sentErrors.counts
+        confirmed[fp] = Math.min((confirmed[fp] ?? 0) + 1, 1000)
+        await persist()
+        return true
+      }
+      return false
+    } finally {
+      errorReservations.delete(reservation)
+    }
   }
 
   const settingsService = () => (typeof ctx.get === 'function' ? ctx.get('settings') : ctx.settings)
@@ -764,6 +777,11 @@ export function install(rt) {
     const sl = readSessionLogDescriptor()
     const expectedRevision = Number.isInteger(sl?.desc?.revision) ? sl.desc.revision : undefined
     await settings.mutate('session-log-deepseek', ops, expectedRevision)
+  }
+  const queuedSyncDshSessionLog = (ops) => {
+    const run = settingsQueue.then(() => syncDshSessionLog(ops))
+    settingsQueue = run.catch(() => {})
+    return run
   }
 
   const status = () => {
@@ -792,12 +810,28 @@ export function install(rt) {
   }
 
   const update = async (patch = {}) => {
-    const wasCurrent = isNoticeCurrent()
-    const wasUsage = data.usage
-    const wasErrors = data.errors
-    const revokeAll = patch.noticeAccepted === false && wasCurrent
-    const revokeUsage = revokeAll || (patch.usage === false && wasUsage)
-    const revokeErrors = revokeAll || (patch.errors === false && wasErrors)
+    // Toggle intent is sequence-stamped synchronously, before the first await. If a
+    // newer intent arrives while engine settings or I/O are in flight, the older
+    // update may finish its cancellation work but must never commit its stale value.
+    const intent = {}
+    const touch = (channel) => { intent[channel] = ++intentSeq[channel] }
+    if (typeof patch.noticeAccepted === 'boolean') {
+      touch('notice')
+      touch('usage')
+      touch('errors')
+    }
+    if (typeof patch.usage === 'boolean') touch('usage')
+    if (typeof patch.errors === 'boolean') touch('errors')
+    if (patch.resetDshSessionLog === true || typeof patch.dshSessionLog === 'boolean') touch('dshSessionLog')
+    if (typeof patch.dshFeedbackTelemetry === 'boolean') touch('dshFeedbackTelemetry')
+    const fresh = channel => intent[channel] === undefined || intentSeq[channel] === intent[channel]
+
+    const arrivedCurrent = isNoticeCurrent()
+    const arrivedUsage = data.usage
+    const arrivedErrors = data.errors
+    const revokeAll = patch.noticeAccepted === false && arrivedCurrent
+    const revokeUsage = revokeAll || (patch.usage === false && arrivedUsage)
+    const revokeErrors = revokeAll || (patch.errors === false && arrivedErrors)
     if (revokeUsage) beginRevocation('daily')
     if (revokeErrors) beginRevocation('error')
     try {
@@ -811,22 +845,26 @@ export function install(rt) {
         sessionLogOps.push({ op: 'set', path: ['enabled'], value: nextDshSessionLog })
       }
       if (sessionLogOps.length > 0) {
-        await syncDshSessionLog(sessionLogOps)
+        await queuedSyncDshSessionLog(sessionLogOps)
       }
-      if (typeof patch.noticeAccepted === 'boolean') {
+
+      const wasCurrent = isNoticeCurrent()
+      const wasUsage = data.usage
+      const wasErrors = data.errors
+      if (typeof patch.noticeAccepted === 'boolean' && fresh('notice')) {
         data.noticeAccepted = patch.noticeAccepted
         data.noticeVersion = NOTICE_VERSION
         // On first-time consent, each switch requires explicit opt-in; never silently
         // enable usage statistics when the user only toggles error reports.
         if (!wasCurrent && patch.noticeAccepted === true) {
-          if (typeof patch.usage !== 'boolean') data.usage = false
-          if (typeof patch.errors !== 'boolean') data.errors = false
+          if (typeof patch.usage !== 'boolean' && fresh('usage')) data.usage = false
+          if (typeof patch.errors !== 'boolean' && fresh('errors')) data.errors = false
         }
       }
-      if (typeof patch.usage === 'boolean') data.usage = patch.usage
-      if (typeof patch.errors === 'boolean') data.errors = patch.errors
-      if (sessionLogOps.length > 0) data.dshSessionLog = nextDshSessionLog
-      if (typeof patch.dshFeedbackTelemetry === 'boolean') {
+      if (typeof patch.usage === 'boolean' && fresh('usage')) data.usage = patch.usage
+      if (typeof patch.errors === 'boolean' && fresh('errors')) data.errors = patch.errors
+      if (sessionLogOps.length > 0 && fresh('dshSessionLog')) data.dshSessionLog = nextDshSessionLog
+      if (typeof patch.dshFeedbackTelemetry === 'boolean' && fresh('dshFeedbackTelemetry')) {
         data.dshFeedbackTelemetry = patch.dshFeedbackTelemetry
       }
       if ((wasCurrent && !isNoticeCurrent()) || (wasUsage && !data.usage)) cancelInFlight('daily')

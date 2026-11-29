@@ -435,7 +435,7 @@ test('DSH safeguards fail closed on offline/disk-resumed subagents, openParts, a
   }
 })
 
-test('opting out aborts an in-flight error send, records nothing, and never retries that send', async () => {
+test('opting out aborts an in-flight error send, records nothing, and does not claim its fingerprint', async () => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-tel-abort-error-'))
   let started
   let finish
@@ -467,10 +467,10 @@ test('opting out aborts an in-flight error send, records nothing, and never retr
     await updating
     assert.equal(env.rt.telemetry.status().recentSent.length, 0)
 
-    // Re-enabling error reports must not retry the cancelled one-shot fingerprint.
+    // The aborted send never claimed the day's fingerprint, so a later opt-in can send it.
     await env.rt.telemetry.update({ errors: true })
-    assert.equal(await env.rt.telemetry.noteError(args), false)
-    assert.equal(calls, 1)
+    assert.equal(await env.rt.telemetry.noteError(args), true)
+    assert.equal(calls, 2)
   } finally {
     finish({ ok: false, status: 500 })
     await env.dispose()
@@ -657,6 +657,44 @@ test('a channel stays pending-revoked while DSH session-log sync is awaited', as
     await env.rt.telemetry.update({ errors: true })
     assert.equal(await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns' }), true)
     assert.equal(env.sent.filter(payload => payload.type === 'error').length, 1)
+  } finally {
+    releaseMutate()
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a stale in-flight opt-in cannot overwrite a newer confirmed opt-out', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-stale-intent-'))
+  let releaseMutate
+  let mutateStarted
+  const started = new Promise(resolve => { mutateStarted = resolve })
+  const gate = new Promise(resolve => { releaseMutate = resolve })
+  const env = makeRt(home, {
+    settings: {
+      writable: true,
+      describe: () => [],
+      mutate: async () => {
+        mutateStarted()
+        await gate
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: false })
+    const optingIn = env.rt.telemetry.update({ usage: true, dshSessionLog: true })
+    await started
+
+    // The newer opt-out commits while the older opt-in is still awaiting DSH settings.
+    await env.rt.telemetry.update({ usage: false })
+    releaseMutate()
+    await optingIn
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    assert.equal(env.rt.telemetry.status().usage, false)
+    assert.equal(env.sent.filter(payload => payload.type === 'daily').length, 0)
+    const onDisk = JSON.parse(readFileSync(join(home, 'telemetry.json'), 'utf8'))
+    assert.equal(onDisk.usage, false)
   } finally {
     releaseMutate()
     await env.dispose()

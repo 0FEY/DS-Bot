@@ -33,6 +33,9 @@ const SHELL_ENV_TOOLS = new Set(['bash', 'pwsh', 'terminal_open', 'terminal_send
 export const envName = name => `${ENV_PREFIX}${name}`
 export const envFileName = name => `${ENV_FILE_PREFIX}${name}`
 const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+// Injection is intentionally literal: the variable name must appear in the executed
+// shell command string. Scripts that reference it only internally or build the name
+// indirectly are not auto-injected.
 export const secretKeyReferenced = (command, key, { caseInsensitive = false } = {}) => typeof command === 'string' && command !== ''
   && new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(key)}(?![A-Za-z0-9_])`, caseInsensitive ? 'i' : '').test(command)
 export const canUse = (secret, botId) => secret !== undefined && botId !== undefined
