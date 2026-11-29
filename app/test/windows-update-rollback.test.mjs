@@ -76,31 +76,38 @@ test('a failed backup, unreadable registered old install, or recovery registrati
     /\$\{Else\}[\s\S]*?ReadRegStr \$R3 HKCU "\$\{UNINSTALL_REGISTRY_KEY\}" "UninstallString"[\s\S]*?ReadRegStr \$R3 HKCU "\$\{UNINSTALL_REGISTRY_KEY\}" "QuietUninstallString"[\s\S]*?ReadRegStr \$R3 HKCU "\$\{INSTALL_REGISTRY_KEY\}" "InstallLocation"[\s\S]*?ReadRegStr \$R3 HKLM "\$\{UNINSTALL_REGISTRY_KEY\}" "UninstallString"[\s\S]*?ReadRegStr \$R3 HKLM "\$\{UNINSTALL_REGISTRY_KEY\}" "QuietUninstallString"[\s\S]*?ReadRegStr \$R3 HKLM "\$\{INSTALL_REGISTRY_KEY\}" "InstallLocation"[\s\S]*?\$\{FileExists\} "\$INSTDIR\\\$\{APP_EXECUTABLE_FILENAME\}"[\s\S]*?\$\{OrIf\} \$\{FileExists\} "\$INSTDIR\\\$\{DSB_LEGACY_EXECUTABLE\}"[\s\S]*?\$\{OrIf\} \$\{FileExists\} "\$INSTDIR\\resources\\app\.asar"[\s\S]*?\$\{If\} \$R2 == "1"\s+Goto rollbackBackupFailed\s+\$\{EndIf\}\s+\$\{EndIf\}/,
   )
 
-  // R2 final P1-1 & R2c P1-1: dsbArmRecovery must validate prior armed recovery and reuse it directly
-  // without mutating InstallDir, Snap*, recover.ps1, or RunOnce in place. Fresh arming must commit
-  // recover.ps1 atomically via recover.ps1.tmp + MoveFileExW BEFORE writing UpdateRecovery & RunOnce,
-  // check IfErrors on RunOnce write, and NEVER delete a pre-existing valid recovery path.
+  // R2 final P1-1, R2c P1-1 & R2d P1-1/P1-2: dsbArmRecovery must validate prior armed recovery
+  // (including SnapComplete == "1" and dsbValidateTargetDir on InstallDir) and reuse it directly
+  // without mutating InstallDir, Snap*, recover.ps1, or RunOnce in place, while syncing $INSTDIR.
+  // Fresh arming must commit recover.ps1 atomically via recover.ps1.tmp + MoveFileExW BEFORE writing
+  // UpdateRecovery & Snap*, track write errors across EVERY WriteRegStr without clearing unchecked
+  // errors, write SnapComplete=1 only after zero write errors, gate RunOnce behind SnapComplete=1,
+  // and NEVER delete a pre-existing valid recovery path.
   assert.ok(include.includes('!define DSB_RECOVERY_SCRIPT_TMP "${DSB_UPDATER_DIR}\\recover.ps1.tmp"'))
   const armBody = macro('dsbArmRecovery')
   assert.match(armBody, /StrCpy \$dsbRecoveryArmed "0"\s+StrCpy \$dsbHadPriorRecovery "0"/)
   assert.match(
     armBody,
-    /ReadRegStr \$R6 HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}"\s+\$\{If\} \$R6 != ""\s+\$\{AndIf\} \$\{FileExists\} "\$\{DSB_RECOVERY_SCRIPT\}"[\s\S]*?Push "\$\{DSB_RECOVERY_SCRIPT\}"\s+Call dsbGetFileSize[\s\S]*?ReadRegStr \$R6 HKCU "\$\{DSB_RECOVERY_REG_KEY\}" "Completed"\s+\$\{If\} \$R6 == "0"[\s\S]*?ReadRegStr \$R6 HKCU "\$\{DSB_RECOVERY_REG_KEY\}" "RollbackDir"\s+\$\{If\} \$R6 == "\$\{DSB_ROLLBACK\}"[\s\S]*?ReadRegStr \$R6 HKCU "\$\{DSB_RECOVERY_REG_KEY\}" "Executable"[\s\S]*?Push "\$\{DSB_ROLLBACK\}\\\$R6"\s+Call dsbGetFileSize[\s\S]*?StrCpy \$dsbHadPriorRecovery "1"/,
+    /ReadRegStr \$R6 HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}"\s+\$\{If\} \$R6 != ""\s+\$\{AndIf\} \$\{FileExists\} "\$\{DSB_RECOVERY_SCRIPT\}"[\s\S]*?Push "\$\{DSB_RECOVERY_SCRIPT\}"\s+Call dsbGetFileSize[\s\S]*?ReadRegStr \$R6 HKCU "\$\{DSB_RECOVERY_REG_KEY\}" "Completed"\s+\$\{If\} \$R6 == "0"\s+ReadRegStr \$R6 HKCU "\$\{DSB_RECOVERY_REG_KEY\}" "SnapComplete"\s+\$\{If\} \$R6 == "1"\s+ReadRegStr \$dsbRestoreTarget HKCU "\$\{DSB_RECOVERY_REG_KEY\}" "InstallDir"[\s\S]*?Push "\$dsbRestoreTarget"\s+Call dsbValidateTargetDir\s+Pop \$R6\s+\$\{If\} \$R6 == "1"\s+ReadRegStr \$R6 HKCU "\$\{DSB_RECOVERY_REG_KEY\}" "RollbackDir"\s+\$\{If\} \$R6 == "\$\{DSB_ROLLBACK\}"[\s\S]*?ReadRegStr \$R6 HKCU "\$\{DSB_RECOVERY_REG_KEY\}" "Executable"[\s\S]*?Push "\$\{DSB_ROLLBACK\}\\\$R6"\s+Call dsbGetFileSize[\s\S]*?StrCpy \$dsbHadPriorRecovery "1"/,
   )
-  // Valid prior recovery must short-circuit into StrCpy $dsbRecoveryArmed "1" BEFORE any writes.
-  assert.match(armBody, /\$\{If\} \$dsbHadPriorRecovery == "1"\s+StrCpy \$dsbRecoveryArmed "1"\s+\$\{Else\}/)
+  // Valid prior recovery must short-circuit into syncing $INSTDIR and setting $dsbRecoveryArmed "1" BEFORE any writes.
+  assert.match(armBody, /\$\{If\} \$dsbHadPriorRecovery == "1"\s+StrCpy \$INSTDIR "\$dsbRestoreTarget"\s+StrCpy \$dsbRecoveryArmed "1"\s+\$\{Else\}/)
   const reuseElseIdx = armBody.indexOf('${If} $dsbHadPriorRecovery == "1"')
   const moveIdx = armBody.indexOf("System::Call 'kernel32::MoveFileExW(w R6, w R7, i 0x9) i .R9'")
+  const snapInitIdx = armBody.indexOf('WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapComplete" "0"')
   const installDirWriteIdx = armBody.indexOf('WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "InstallDir"')
   const snapWriteIdx = armBody.indexOf('WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapUninstallString"')
+  const snapCompleteIdx = armBody.indexOf('WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapComplete" "1"')
   const runOnceWriteIdx = armBody.indexOf('WriteRegStr HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"')
   assert.ok(
     reuseElseIdx > 0 &&
       moveIdx > reuseElseIdx &&
-      installDirWriteIdx > moveIdx &&
+      snapInitIdx > moveIdx &&
+      installDirWriteIdx > snapInitIdx &&
       snapWriteIdx > installDirWriteIdx &&
-      runOnceWriteIdx > snapWriteIdx,
-    'fresh arming must run only in ${Else} after prior-recovery reuse, committing recover.ps1 before UpdateRecovery/Snap* and activating RunOnce last',
+      snapCompleteIdx > snapWriteIdx &&
+      runOnceWriteIdx > snapCompleteIdx,
+    'fresh arming must run only in ${Else} after prior-recovery reuse, committing recover.ps1 before UpdateRecovery/Snap*, writing SnapComplete=1 after all Snap* writes, and activating RunOnce last',
   )
   assert.match(armBody, /FileOpen \$R9 "\$\{DSB_RECOVERY_SCRIPT_TMP\}" w/)
   assert.doesNotMatch(armBody, /FileOpen\s+\$R9\s+"\$\{DSB_RECOVERY_SCRIPT\}"/)
@@ -108,9 +115,35 @@ test('a failed backup, unreadable registered old install, or recovery registrati
     armBody,
     /Push "\$\{DSB_RECOVERY_SCRIPT_TMP\}"\s+Call dsbGetFileSize\s+Pop \$R6\s+\$\{If\} \$R6 != 0\s+Push \$R7\s+StrCpy \$R6 "\$\{DSB_RECOVERY_SCRIPT_TMP\}"\s+StrCpy \$R7 "\$\{DSB_RECOVERY_SCRIPT\}"\s+StrCpy \$R9 "0"\s+System::Call 'kernel32::MoveFileExW\(w R6, w R7, i 0x9\) i \.R9'\s+Pop \$R7\s+\$\{If\} \$R9 != ""\s+\$\{AndIf\} \$R9 != "0"\s+\$\{AndIf\} \$\{FileExists\} "\$\{DSB_RECOVERY_SCRIPT\}"/,
   )
+  // R2d P1-2 invariant: every Snap* WriteRegStr must be checked for ${Errors} immediately without
+  // ever clearing ${Errors} after an unchecked WriteRegStr, and SnapComplete=1 must succeed before RunOnce.
+  const regArmSection = armBody.slice(snapInitIdx, runOnceWriteIdx)
+  assert.doesNotMatch(
+    regArmSection,
+    /WriteRegStr[^\n]*\r?\n\s*ClearErrors/,
+    'must never ClearErrors immediately after WriteRegStr without checking ${Errors} first',
+  )
+  for (const snapField of [
+    'SnapUninstallString',
+    'SnapQuietUninstallString',
+    'SnapDisplayName',
+    'SnapDisplayVersion',
+    'SnapPublisher',
+    'SnapDisplayIcon',
+    'SnapInstallLocation',
+    'SnapKeepShortcuts',
+    'SnapShortcutName',
+    'SnapMenuDirectory',
+  ]) {
+    assert.match(
+      regArmSection,
+      new RegExp(`ClearErrors\\s+WriteRegStr HKCU "\\$\\{DSB_RECOVERY_REG_KEY\\}" "${snapField}"[^\\n]*\\s+\\$\\{If\\} \\$\\{Errors\\}\\s+StrCpy \\$R9 "1"\\s+\\$\\{EndIf\\}`),
+      `${snapField} write must check \${Errors} and record failure in $R9`,
+    )
+  }
   assert.match(
     armBody,
-    /ClearErrors\s+WriteRegStr HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}" 'powershell\.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "\$\{DSB_RECOVERY_SCRIPT\}"'\s+\$\{IfNot\} \$\{Errors\}\s+StrCpy \$dsbRecoveryArmed "1"/,
+    /\$\{If\} \$R9 == "0"\s+ClearErrors\s+WriteRegStr HKCU "\$\{DSB_RECOVERY_REG_KEY\}" "SnapComplete" "1"\s+\$\{IfNot\} \$\{Errors\}\s+ClearErrors\s+WriteRegStr HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}" 'powershell\.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "\$\{DSB_RECOVERY_SCRIPT\}"'\s+\$\{IfNot\} \$\{Errors\}\s+StrCpy \$dsbRecoveryArmed "1"/,
   )
   assert.match(
     armBody,
@@ -334,19 +367,38 @@ test('dsbArmRecovery uses deferred-delete !DSBotUpdateRecovery, re-arms on error
 
 test('customHeader defines installer-only reparse-safe rollback, strict registry restore, and .onInstFailed guarded by !ifndef BUILD_UNINSTALLER', () => {
   const header = macro('customHeader')
-  assert.match(header, /!ifndef BUILD_UNINSTALLER[\s\S]*Function dsbVerifyInstallManifest[\s\S]*Function dsbRestoreRollback[\s\S]*Function \.onInstFailed[\s\S]*FunctionEnd[\s\S]*!endif/)
+  assert.match(header, /!ifndef BUILD_UNINSTALLER[\s\S]*Function dsbValidateTargetDir[\s\S]*Function dsbVerifyInstallManifest[\s\S]*Function dsbRestoreRollback[\s\S]*Function \.onInstFailed[\s\S]*FunctionEnd[\s\S]*!endif/)
+
+  // R2d P1-1 invariant: dsbValidateTargetDir rejects empty/root/relative/UNC/dot-traversal paths
+  // and reparse points or non-directories.
+  const validateFn = nsisFunction('dsbValidateTargetDir')
+  assert.match(validateFn, /StrLen \$R2 \$R1\s+\$\{If\} \$R1 != ""\s+\$\{AndIf\} \$R2 > 3/)
+  assert.match(validateFn, /\$\{If\} \$R3 == ":\\"/)
+  assert.match(validateFn, /\$\{If\} \$R4 == "\."\s+\$\{OrIf\} \$R4 == "\.\."/)
+  assert.match(validateFn, /kernel32::GetFileAttributesW\(w R1\) i \.R3 \?e[\s\S]*?IntOp \$R4 \$R3 & 0x400\s+IntOp \$R3 \$R3 & 0x10\s+\$\{If\} \$R4 == 0\s+\$\{AndIf\} \$R3 != 0/)
 
   const restoreFn = nsisFunction('dsbRestoreRollback')
-  // P0 invariant: never skip rollback if $INSTDIR\resources\app.asar happens to exist (could be truncated).
-  assert.doesNotMatch(restoreFn, /IfNot.*FileExists.*\$INSTDIR\\resources\\app\.asar/i)
-  // R2 P1-3 invariant: must abort without copying or retiring rollback if dsbSafeClearDir fails or $INSTDIR is a reparse point.
-  assert.match(restoreFn, /!insertmacro dsbSafeClearDir "\$INSTDIR"\s+Pop \$R4\s+\$\{If\} \$R4 == "1"/)
-  assert.match(restoreFn, /GetFileAttributesW\(w R5\) i \.R4[\s\S]*?IntOp \$R5 \$R4 & 0x400[\s\S]*?IntOp \$R4 \$R4 & 0x10[\s\S]*?\$\{If\} \$R5 == 0\s+\$\{AndIf\} \$R4 != 0[\s\S]*?CopyFiles \/SILENT "\$\{DSB_ROLLBACK\}\\\*" "\$INSTDIR"/)
-  assert.match(restoreFn, /\$\{If\} \$R4 == \$R6\s+\$\{AndIf\} \$R5 == \$R7/)
+  // P0 invariant: never skip rollback if target resources\app.asar happens to exist (could be truncated).
+  assert.doesNotMatch(restoreFn, /IfNot.*FileExists.*resources\\app\.asar/i)
+  // R2d P1-1 invariant: immediate rollback must resolve and validate UpdateRecovery\InstallDir
+  // (falling back to $INSTDIR only if empty), sync $INSTDIR, and use $dsbRestoreTarget consistently
+  // for clearing, copying, size/manifest verification, and registry restore (matching recover.ps1).
+  assert.match(
+    restoreFn,
+    /ReadRegStr \$dsbRestoreTarget HKCU "\$\{DSB_RECOVERY_REG_KEY\}" "InstallDir"\s+\$\{If\} \$dsbRestoreTarget == ""\s+StrCpy \$dsbRestoreTarget "\$INSTDIR"\s+\$\{EndIf\}[\s\S]*?Push "\$dsbRestoreTarget"\s+Call dsbValidateTargetDir\s+Pop \$R4\s+\$\{If\} \$R4 == "1"\s+StrCpy \$INSTDIR "\$dsbRestoreTarget"/,
+  )
+  assert.doesNotMatch(restoreFn, /!insertmacro dsbSafeClearDir "\$INSTDIR"/, 'must clear validated $dsbRestoreTarget, not raw $INSTDIR')
+  assert.doesNotMatch(restoreFn, /CopyFiles \/SILENT "\$\{DSB_ROLLBACK\}\\\*" "\$INSTDIR"/, 'must copy into validated $dsbRestoreTarget, not raw $INSTDIR')
+  // R2 P1-3 invariant: must abort without copying or retiring rollback if dsbSafeClearDir fails or target is a reparse point.
+  assert.match(restoreFn, /!insertmacro dsbSafeClearDir "\$dsbRestoreTarget"\s+Pop \$R4\s+\$\{If\} \$R4 == "1"/)
+  assert.match(restoreFn, /CreateDirectory "\$dsbRestoreTarget"[\s\S]*?GetFileAttributesW\(w R5\) i \.R4[\s\S]*?IntOp \$R5 \$R4 & 0x400[\s\S]*?IntOp \$R4 \$R4 & 0x10[\s\S]*?\$\{If\} \$R5 == 0\s+\$\{AndIf\} \$R4 != 0[\s\S]*?CopyFiles \/SILENT "\$\{DSB_ROLLBACK\}\\\*" "\$dsbRestoreTarget"/)
+  assert.match(restoreFn, /Push "\$dsbRestoreTarget\\\$R8"\s+Call dsbGetFileSize[\s\S]*?Push "\$dsbRestoreTarget\\resources\\app\.asar"\s+Call dsbGetFileSize[\s\S]*?\$\{If\} \$R4 == \$R6\s+\$\{AndIf\} \$R5 == \$R7/)
+  assert.match(restoreFn, /Push "\$dsbRestoreTarget"\s+Call dsbVerifyInstallManifest/)
   assert.match(restoreFn, /Call dsbRestoreRegistry\s+Pop \$R4\s+\$\{If\} \$R4 == "1"/)
   assert.match(restoreFn, /DeleteRegValue HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}"/)
 
   const regFn = nsisFunction('dsbRestoreRegistry')
+  assert.match(regFn, /ReadRegStr \$R0 HKCU "\$\{DSB_RECOVERY_REG_KEY\}" "SnapInstallLocation"\s+\$\{If\} \$R0 == ""\s+StrCpy \$R0 "\$dsbRestoreTarget"\s+\$\{EndIf\}/)
   for (const field of ['UninstallString', 'QuietUninstallString', 'DisplayName', 'DisplayVersion', 'Publisher', 'DisplayIcon']) {
     assert.match(regFn, new RegExp(`ReadRegStr \\$R0 HKCU "\\$\\{DSB_RECOVERY_REG_KEY\\}" "Snap${field}"`))
     assert.match(regFn, new RegExp(`WriteRegStr HKCU "\\$\\{UNINSTALL_REGISTRY_KEY\\}" "${field}"`))

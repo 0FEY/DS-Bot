@@ -54,6 +54,7 @@
       ; If one exists, preserve and reuse its validated UpdateRecovery metadata,
       ; Snap* snapshot, recover.ps1, and RunOnce entry intact without mutating
       ; InstallDir or Snap* in place.
+      StrCpy $dsbRestoreTarget ""
       ClearErrors
       ReadRegStr $R6 HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"
       ${If} $R6 != ""
@@ -64,17 +65,32 @@
         ${If} $R6 != 0
           ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "Completed"
           ${If} $R6 == "0"
-            ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "InstallDir"
-            ${If} $R6 != ""
-              ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "RollbackDir"
-              ${If} $R6 == "${DSB_ROLLBACK}"
-                ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "Executable"
-                ${If} $R6 != ""
-                  Push "${DSB_ROLLBACK}\$R6"
-                  Call dsbGetFileSize
-                  Pop $R6
-                  ${If} $R6 != 0
-                    StrCpy $dsbHadPriorRecovery "1"
+            ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "SnapComplete"
+            ${If} $R6 == "1"
+              ReadRegStr $dsbRestoreTarget HKCU "${DSB_RECOVERY_REG_KEY}" "InstallDir"
+              ${Do}
+                StrCpy $R6 $dsbRestoreTarget 1 -1
+                ${If} $R6 == "\"
+                ${OrIf} $R6 == "/"
+                  StrCpy $dsbRestoreTarget $dsbRestoreTarget -1
+                ${Else}
+                  ${ExitDo}
+                ${EndIf}
+              ${Loop}
+              Push "$dsbRestoreTarget"
+              Call dsbValidateTargetDir
+              Pop $R6
+              ${If} $R6 == "1"
+                ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "RollbackDir"
+                ${If} $R6 == "${DSB_ROLLBACK}"
+                  ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "Executable"
+                  ${If} $R6 != ""
+                    Push "${DSB_ROLLBACK}\$R6"
+                    Call dsbGetFileSize
+                    Pop $R6
+                    ${If} $R6 != 0
+                      StrCpy $dsbHadPriorRecovery "1"
+                    ${EndIf}
                   ${EndIf}
                 ${EndIf}
               ${EndIf}
@@ -84,8 +100,10 @@
       ${EndIf}
 
       ${If} $dsbHadPriorRecovery == "1"
+        StrCpy $INSTDIR "$dsbRestoreTarget"
         StrCpy $dsbRecoveryArmed "1"
       ${Else}
+        StrCpy $dsbRestoreTarget ""
         ; Fresh arming: write and atomically publish recover.ps1 first, then
         ; populate UpdateRecovery metadata + Snap* snapshot, and finally activate
         ; RunOnce so any failure leaves zero broken recovery state.
@@ -231,60 +249,149 @@
               ${If} $R9 != ""
               ${AndIf} $R9 != "0"
               ${AndIf} ${FileExists} "${DSB_RECOVERY_SCRIPT}"
-                ; Explicitly mark the update incomplete; customInstall writes Completed=1
-                ; only after verifying the new installation is intact.
+                ; Explicitly mark the update incomplete and SnapComplete=0 before
+                ; snapshotting; customInstall writes Completed=1 only after verifying
+                ; the new installation is intact.
+                StrCpy $R9 "0"
                 ClearErrors
                 WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "Completed" "0"
+                WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapComplete" "0"
                 WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "InstallDir" "$INSTDIR"
                 WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "RollbackDir" "${DSB_ROLLBACK}"
                 WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "Executable" "$R7"
                 WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "InstallRegKey" "${INSTALL_REGISTRY_KEY}"
                 WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "UninstallRegKey" "${UNINSTALL_REGISTRY_KEY}"
-                ${IfNot} ${Errors}
-                  ; Snapshot essential install and uninstall registry metadata before the old
-                  ; uninstaller removes them. Preserve an earlier snapshot if a retry runs
-                  ; after the old uninstaller already cleared the live keys.
+                ${If} ${Errors}
+                  StrCpy $R9 "1"
+                ${EndIf}
+
+                ; Snapshot essential install and uninstall registry metadata before the old
+                ; uninstaller removes them. Track write errors across every WriteRegStr;
+                ; any failure aborts arming immediately without writing SnapComplete=1 or RunOnce.
+                ${If} $R9 == "0"
                   ClearErrors
                   ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "UninstallString"
                   ${If} $R6 != ""
+                    ClearErrors
                     WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapUninstallString" "$R6"
-                    ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "QuietUninstallString"
-                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapQuietUninstallString" "$R6"
-                    ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "DisplayName"
-                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapDisplayName" "$R6"
-                    ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "DisplayVersion"
-                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapDisplayVersion" "$R6"
-                    ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "Publisher"
-                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapPublisher" "$R6"
-                    ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "DisplayIcon"
-                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapDisplayIcon" "$R6"
-                  ${EndIf}
-                  ReadRegStr $R6 HKCU "${INSTALL_REGISTRY_KEY}" "InstallLocation"
-                  ${If} $R6 != ""
-                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapInstallLocation" "$R6"
-                  ${Else}
-                    ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "SnapInstallLocation"
-                    ${If} $R6 == ""
-                      WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapInstallLocation" "$INSTDIR"
+                    ${If} ${Errors}
+                      StrCpy $R9 "1"
+                    ${EndIf}
+                    ${If} $R9 == "0"
+                      ClearErrors
+                      ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "QuietUninstallString"
+                      ClearErrors
+                      WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapQuietUninstallString" "$R6"
+                      ${If} ${Errors}
+                        StrCpy $R9 "1"
+                      ${EndIf}
+                    ${EndIf}
+                    ${If} $R9 == "0"
+                      ClearErrors
+                      ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "DisplayName"
+                      ClearErrors
+                      WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapDisplayName" "$R6"
+                      ${If} ${Errors}
+                        StrCpy $R9 "1"
+                      ${EndIf}
+                    ${EndIf}
+                    ${If} $R9 == "0"
+                      ClearErrors
+                      ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "DisplayVersion"
+                      ClearErrors
+                      WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapDisplayVersion" "$R6"
+                      ${If} ${Errors}
+                        StrCpy $R9 "1"
+                      ${EndIf}
+                    ${EndIf}
+                    ${If} $R9 == "0"
+                      ClearErrors
+                      ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "Publisher"
+                      ClearErrors
+                      WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapPublisher" "$R6"
+                      ${If} ${Errors}
+                        StrCpy $R9 "1"
+                      ${EndIf}
+                    ${EndIf}
+                    ${If} $R9 == "0"
+                      ClearErrors
+                      ReadRegStr $R6 HKCU "${UNINSTALL_REGISTRY_KEY}" "DisplayIcon"
+                      ClearErrors
+                      WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapDisplayIcon" "$R6"
+                      ${If} ${Errors}
+                        StrCpy $R9 "1"
+                      ${EndIf}
                     ${EndIf}
                   ${EndIf}
+                ${EndIf}
+
+                ${If} $R9 == "0"
+                  ClearErrors
+                  ReadRegStr $R6 HKCU "${INSTALL_REGISTRY_KEY}" "InstallLocation"
+                  ${If} $R6 != ""
+                    ClearErrors
+                    WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapInstallLocation" "$R6"
+                    ${If} ${Errors}
+                      StrCpy $R9 "1"
+                    ${EndIf}
+                  ${Else}
+                    ClearErrors
+                    ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "SnapInstallLocation"
+                    ${If} $R6 == ""
+                      ClearErrors
+                      WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapInstallLocation" "$INSTDIR"
+                      ${If} ${Errors}
+                        StrCpy $R9 "1"
+                      ${EndIf}
+                    ${EndIf}
+                  ${EndIf}
+                ${EndIf}
+
+                ${If} $R9 == "0"
+                  ClearErrors
                   ReadRegStr $R6 HKCU "${INSTALL_REGISTRY_KEY}" "KeepShortcuts"
                   ${If} $R6 != ""
+                    ClearErrors
                     WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapKeepShortcuts" "$R6"
+                    ${If} ${Errors}
+                      StrCpy $R9 "1"
+                    ${EndIf}
                   ${EndIf}
+                ${EndIf}
+
+                ${If} $R9 == "0"
+                  ClearErrors
                   ReadRegStr $R6 HKCU "${INSTALL_REGISTRY_KEY}" "ShortcutName"
                   ${If} $R6 != ""
+                    ClearErrors
                     WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapShortcutName" "$R6"
+                    ${If} ${Errors}
+                      StrCpy $R9 "1"
+                    ${EndIf}
                   ${EndIf}
+                ${EndIf}
+
+                ${If} $R9 == "0"
+                  ClearErrors
                   ReadRegStr $R6 HKCU "${INSTALL_REGISTRY_KEY}" "MenuDirectory"
                   ${If} $R6 != ""
+                    ClearErrors
                     WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapMenuDirectory" "$R6"
+                    ${If} ${Errors}
+                      StrCpy $R9 "1"
+                    ${EndIf}
                   ${EndIf}
+                ${EndIf}
 
+                ${If} $R9 == "0"
                   ClearErrors
-                  WriteRegStr HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}" 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${DSB_RECOVERY_SCRIPT}"'
+                  WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "SnapComplete" "1"
                   ${IfNot} ${Errors}
-                    StrCpy $dsbRecoveryArmed "1"
+                    ClearErrors
+                    WriteRegStr HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}" 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${DSB_RECOVERY_SCRIPT}"'
+                    ${IfNot} ${Errors}
+                      StrCpy $dsbRecoveryArmed "1"
+                    ${EndIf}
                   ${EndIf}
                 ${EndIf}
               ${EndIf}
@@ -376,6 +483,7 @@
   StrCpy $dsbRecoveryArmed "0"
   StrCpy $dsbHadPriorRecovery "0"
   StrCpy $dsbRollbackPreexisted "0"
+  StrCpy $dsbRestoreTarget ""
   StrCpy $R0 "${DSB_INSTALLER_LOCK}"
   System::Call 'kernel32::CreateFileW(w R0, i 0x40000000, i 0, p 0, i 2, i 0x04000080, p 0) p .r0'
   StrCpy $dsbInstallerLockHandle $0
@@ -605,6 +713,101 @@
     Var /GLOBAL dsbRecoveryArmed
     Var /GLOBAL dsbHadPriorRecovery
     Var /GLOBAL dsbRollbackPreexisted
+    Var /GLOBAL dsbRestoreTarget
+
+    ; Validate that a recovery/rollback target path is a non-empty local drive
+    ; subdirectory (never empty, relative, UNC, drive root, or dot-traversal)
+    ; and, if it currently exists, is a real directory (not a reparse point /
+    ; junction / symlink or regular file). Pops target path; pushes "1" or "0".
+    Function dsbValidateTargetDir
+      Exch $R0
+      Push $R1
+      Push $R2
+      Push $R3
+      Push $R4
+      Push $R5
+
+      StrCpy $R5 "0"
+      StrCpy $R1 "$R0"
+      ${Do}
+        StrCpy $R2 $R1 1 -1
+        ${If} $R2 == "\"
+        ${OrIf} $R2 == "/"
+          StrCpy $R1 $R1 -1
+        ${Else}
+          ${ExitDo}
+        ${EndIf}
+      ${Loop}
+
+      StrLen $R2 $R1
+      ${If} $R1 != ""
+      ${AndIf} $R2 > 3
+        StrCpy $R3 $R1 2 1
+        StrCpy $R4 $R1 1 0
+        ${If} $R3 == ":\"
+        ${AndIf} $R4 != " "
+        ${AndIf} $R4 != "\"
+        ${AndIf} $R4 != "/"
+        ${AndIf} $R4 != ":"
+          StrCpy $R4 "0"
+          StrCpy $R3 3
+          ${DoWhile} $R3 < $R2
+            StrCpy $R0 $R1 1 $R3
+            ${If} $R0 == "\"
+            ${OrIf} $R0 == "/"
+              IntOp $R3 $R3 + 1
+            ${Else}
+              StrCpy $R0 $R3
+              ${DoWhile} $R0 < $R2
+                StrCpy $R4 $R1 1 $R0
+                ${If} $R4 == "\"
+                ${OrIf} $R4 == "/"
+                  ${ExitDo}
+                ${EndIf}
+                IntOp $R0 $R0 + 1
+              ${Loop}
+              IntOp $R4 $R0 - $R3
+              StrCpy $R4 $R1 $R4 $R3
+              ${If} $R4 == "."
+              ${OrIf} $R4 == ".."
+                StrCpy $R4 "1"
+                ${ExitDo}
+              ${EndIf}
+              StrCpy $R4 "0"
+              StrCpy $R3 $R0
+            ${EndIf}
+          ${Loop}
+
+          ${If} $R4 == "0"
+            ClearErrors
+            System::Call 'kernel32::GetFileAttributesW(w R1) i .R3 ?e'
+            Pop $R4
+            ${If} $R3 == -1
+              ${If} $R4 == 2
+              ${OrIf} $R4 == 3
+                StrCpy $R5 "1"
+              ${EndIf}
+            ${Else}
+              IntOp $R4 $R3 & 0x400
+              IntOp $R3 $R3 & 0x10
+              ${If} $R4 == 0
+              ${AndIf} $R3 != 0
+                StrCpy $R5 "1"
+              ${EndIf}
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+
+      StrCpy $R0 $R5
+      Pop $R5
+      Pop $R4
+      Pop $R3
+      Pop $R2
+      Pop $R1
+      Exch $R0
+      ClearErrors
+    FunctionEnd
 
     ; Return file byte size on the stack, or 0 if missing, empty, or unreadable.
     Function dsbGetFileSize
@@ -956,6 +1159,9 @@
 
       ReadRegStr $R0 HKCU "${DSB_RECOVERY_REG_KEY}" "SnapInstallLocation"
       ${If} $R0 == ""
+        StrCpy $R0 "$dsbRestoreTarget"
+      ${EndIf}
+      ${If} $R0 == ""
         StrCpy $R0 "$INSTDIR"
       ${EndIf}
       ClearErrors
@@ -1049,10 +1255,11 @@
       ClearErrors
     FunctionEnd
 
-    ; Unconditionally clear partial $INSTDIR files (reparse-safe) and restore
-    ; ${DSB_ROLLBACK} along with snapshotted install/uninstall registry metadata.
-    ; If $INSTDIR is a reparse point or cannot be cleared completely, aborts
-    ; immediately without copying into $INSTDIR or retiring ${DSB_ROLLBACK}.
+    ; Unconditionally clear partial target install files (reparse-safe) and restore
+    ; ${DSB_ROLLBACK} along with snapshotted install/uninstall registry metadata to
+    ; the validated UpdateRecovery\InstallDir target (falling back to $INSTDIR only
+    ; if empty), matching recover.ps1. If the target is invalid, a reparse point, or
+    ; cannot be cleared completely, aborts without copying or retiring ${DSB_ROLLBACK}.
     Function dsbRestoreRollback
       Push $R4
       Push $R5
@@ -1072,53 +1279,73 @@
         Call dsbGetFileSize
         Pop $R6
         ${If} $R6 != 0
-          SetOutPath "$TEMP"
-          !insertmacro dsbSafeClearDir "$INSTDIR"
+          ClearErrors
+          ReadRegStr $dsbRestoreTarget HKCU "${DSB_RECOVERY_REG_KEY}" "InstallDir"
+          ${If} $dsbRestoreTarget == ""
+            StrCpy $dsbRestoreTarget "$INSTDIR"
+          ${EndIf}
+          ${Do}
+            StrCpy $R4 $dsbRestoreTarget 1 -1
+            ${If} $R4 == "\"
+            ${OrIf} $R4 == "/"
+              StrCpy $dsbRestoreTarget $dsbRestoreTarget -1
+            ${Else}
+              ${ExitDo}
+            ${EndIf}
+          ${Loop}
+          Push "$dsbRestoreTarget"
+          Call dsbValidateTargetDir
           Pop $R4
           ${If} $R4 == "1"
-            ClearErrors
-            CreateDirectory "$INSTDIR"
-            ${IfNot} ${Errors}
-              StrCpy $R5 "$INSTDIR"
-              System::Call 'kernel32::GetFileAttributesW(w R5) i .R4'
-              ${If} $R4 != -1
-                IntOp $R5 $R4 & 0x400
-                IntOp $R4 $R4 & 0x10
-                ${If} $R5 == 0
-                ${AndIf} $R4 != 0
-                  ClearErrors
-                  CopyFiles /SILENT "${DSB_ROLLBACK}\*" "$INSTDIR"
-                  ${IfNot} ${Errors}
-                    Push "$INSTDIR\$R8"
-                    Call dsbGetFileSize
-                    Pop $R4
-                    Push "$INSTDIR\resources\app.asar"
-                    Call dsbGetFileSize
-                    Pop $R5
-                    ${If} $R4 == $R6
-                    ${AndIf} $R5 == $R7
-                      StrCpy $R4 "1"
-                      ${If} ${FileExists} "${DSB_ROLLBACK}\${DSB_INSTALL_MANIFEST}"
-                        Push "$INSTDIR"
-                        Call dsbVerifyInstallManifest
-                        Pop $R4
-                      ${EndIf}
-                      ${If} $R4 == "1"
-                        Call dsbRestoreRegistry
-                        Pop $R4
+            StrCpy $INSTDIR "$dsbRestoreTarget"
+            SetOutPath "$TEMP"
+            !insertmacro dsbSafeClearDir "$dsbRestoreTarget"
+            Pop $R4
+            ${If} $R4 == "1"
+              ClearErrors
+              CreateDirectory "$dsbRestoreTarget"
+              ${IfNot} ${Errors}
+                StrCpy $R5 "$dsbRestoreTarget"
+                System::Call 'kernel32::GetFileAttributesW(w R5) i .R4'
+                ${If} $R4 != -1
+                  IntOp $R5 $R4 & 0x400
+                  IntOp $R4 $R4 & 0x10
+                  ${If} $R5 == 0
+                  ${AndIf} $R4 != 0
+                    ClearErrors
+                    CopyFiles /SILENT "${DSB_ROLLBACK}\*" "$dsbRestoreTarget"
+                    ${IfNot} ${Errors}
+                      Push "$dsbRestoreTarget\$R8"
+                      Call dsbGetFileSize
+                      Pop $R4
+                      Push "$dsbRestoreTarget\resources\app.asar"
+                      Call dsbGetFileSize
+                      Pop $R5
+                      ${If} $R4 == $R6
+                      ${AndIf} $R5 == $R7
+                        StrCpy $R4 "1"
+                        ${If} ${FileExists} "${DSB_ROLLBACK}\${DSB_INSTALL_MANIFEST}"
+                          Push "$dsbRestoreTarget"
+                          Call dsbVerifyInstallManifest
+                          Pop $R4
+                        ${EndIf}
                         ${If} $R4 == "1"
-                          WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "Completed" "1"
-                          ClearErrors
-                          Rename "${DSB_ROLLBACK}" "${DSB_ROLLBACK_STAGING}"
-                          ${IfNot} ${Errors}
-                            !insertmacro dsbSafeRemoveDir "${DSB_ROLLBACK_STAGING}"
-                          ${Else}
-                            !insertmacro dsbSafeRemoveDir "${DSB_ROLLBACK}"
+                          Call dsbRestoreRegistry
+                          Pop $R4
+                          ${If} $R4 == "1"
+                            WriteRegStr HKCU "${DSB_RECOVERY_REG_KEY}" "Completed" "1"
+                            ClearErrors
+                            Rename "${DSB_ROLLBACK}" "${DSB_ROLLBACK_STAGING}"
+                            ${IfNot} ${Errors}
+                              !insertmacro dsbSafeRemoveDir "${DSB_ROLLBACK_STAGING}"
+                            ${Else}
+                              !insertmacro dsbSafeRemoveDir "${DSB_ROLLBACK}"
+                            ${EndIf}
+                            DeleteRegValue HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"
+                            DeleteRegKey HKCU "${DSB_RECOVERY_REG_KEY}"
+                            Delete "${DSB_RECOVERY_SCRIPT}"
+                            Delete "${DSB_RECOVERY_SCRIPT_TMP}"
                           ${EndIf}
-                          DeleteRegValue HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"
-                          DeleteRegKey HKCU "${DSB_RECOVERY_REG_KEY}"
-                          Delete "${DSB_RECOVERY_SCRIPT}"
-                          Delete "${DSB_RECOVERY_SCRIPT_TMP}"
                         ${EndIf}
                       ${EndIf}
                     ${EndIf}
