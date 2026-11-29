@@ -286,7 +286,9 @@ export function install(rt) {
       nextOwned = [...new Set([...keptOwned, ...createdSecrets])]
       if (nextOwned.length > 0) item.ownedSecrets = nextOwned
       items[item.name] = item
-      await rt.save()
+      // A save the store skips (read-only mid-flight) or fails must surface here:
+      // a quiet success is how detach-and-save mutations used to vanish (#2576).
+      await rt.save({ required: true })
     } catch (error) {
       if (item?.name) {
         if (previous !== undefined) items[item.name] = previous
@@ -311,13 +313,36 @@ export function install(rt) {
     const item = own(items, String(name ?? ''))
     if (!item) throw new Error(`No capability named ${name}.`)
     if (!ui) editCheck(item, botId, 'delete')
+    // Snapshot the attachment lists for the rollback: a write the store cannot
+    // land must not leave memory claiming the capability is gone (#2576).
+    const packItems = new Map(Object.values(items).filter(pack => pack.kind === 'pack').map(pack => [pack, pack.items]))
+    const botLists = new Map(Object.values(state.bots).map(bot => [bot, [bot.capabilities, bot.packs]]))
     delete items[item.name]
-    for (const pack of Object.values(items)) if (pack.kind === 'pack') pack.items = (pack.items ?? []).filter(child => child !== item.name)
+    const packAfter = new Map()
+    for (const pack of Object.values(items)) if (pack.kind === 'pack') {
+      pack.items = (pack.items ?? []).filter(child => child !== item.name)
+      packAfter.set(pack, pack.items)
+    }
+    const botAfter = new Map()
     for (const bot of Object.values(state.bots)) {
       bot.capabilities = (bot.capabilities ?? []).filter(attached => attached !== item.name)
       bot.packs = (bot.packs ?? []).filter(attached => attached !== item.name)
+      botAfter.set(bot, [bot.capabilities, bot.packs])
     }
-    await rt.save()
+    try {
+      await rt.save({ required: true })
+    } catch (error) {
+      if (own(items, item.name) === undefined) items[item.name] = item
+      for (const [pack, before] of packItems) {
+        if (pack.items === packAfter.get(pack)) pack.items = before
+      }
+      for (const [bot, [capabilities, packs]] of botLists) {
+        const after = botAfter.get(bot)
+        if (bot.capabilities === after?.[0]) bot.capabilities = capabilities
+        if (bot.packs === after?.[1]) bot.packs = packs
+      }
+      throw error
+    }
     for (const owned of item.ownedSecrets ?? []) {
       await rt.secretEndpoint('secret-delete', { name: owned }).catch(() => {})
     }
@@ -354,24 +379,53 @@ export function install(rt) {
     if (target.id !== caller.id && !rt.isMain(callerId)) throw new Error('Only a Main Bot can change another Bot’s capabilities.')
     const item = own(ensureLibrary(), String(name ?? ''))
     if (!item) throw new Error(`No capability named ${name}.`)
-    await setAttached(target, item.name, endpoint === 'attach', mode)
-    return { bot: target.name, attached: endpoint === 'attach' }
+    const result = await setAttached(target, item.name, endpoint === 'attach', mode)
+    return { bot: target.name, attached: endpoint === 'attach', changed: result.changed, inheritedVia: result.inheritedVia }
   }
   // Changes one name against the saved list, so two quick changes both land.
+  // The save is required and the mutation rolls back when it cannot land: a
+  // skipped write used to report success while nothing persisted, leaving the
+  // mount in place and state.json frozen (#2576).
   const setAttached = async (bot, name, attached, mode = 'always') => {
     if (!['always', 'catalog'].includes(mode)) throw new Error('Capability mode must be always or catalog.')
     bot.capabilities ??= []
     bot.packs ??= []
+    const beforeCapabilities = bot.capabilities
+    const beforePacks = bot.packs
     const wasEmpty = bot.capabilities.length === 0
     bot.capabilities = bot.capabilities.filter(entry => entry !== name)
     bot.packs = bot.packs.filter(entry => entry !== name)
     if (attached) bot[mode === 'catalog' ? 'packs' : 'capabilities'].push(name)
-    await rt.save()
+    const afterCapabilities = bot.capabilities
+    const afterPacks = bot.packs
+    // Nothing changed: identical tier contents in the same order. No save either —
+    // a no-op detach must not claim success, and a no-op save must not freeze the
+    // caller into thinking a write it needed has landed.
+    const changed = JSON.stringify(beforeCapabilities) !== JSON.stringify(afterCapabilities) || JSON.stringify(beforePacks) !== JSON.stringify(afterPacks)
+    if (changed) {
+      try {
+        await rt.save({ required: true })
+      } catch (error) {
+        // Identity rollback: restore only when nothing else changed the lists since,
+        // so concurrent attachments made after this one are never clobbered.
+        if (bot.capabilities === afterCapabilities) bot.capabilities = beforeCapabilities
+        if (bot.packs === afterPacks) bot.packs = beforePacks
+        throw error
+      }
+    }
+    // Packs still attached to this Bot whose items include the detached name:
+    // the capability stays mounted through them, which the caller must disclose
+    // instead of reporting a clean detach (#2576).
+    const inheritedVia = attached ? [] : [...new Set([...bot.capabilities, ...bot.packs])].filter(entry => {
+      if (entry === name) return false
+      const pack = own(library(), entry)
+      return pack?.kind === 'pack' && (pack.items ?? []).includes(name)
+    })
     if (wasEmpty && bot.capabilities.length > 0) {
       await trackBotAgents(bot)
       void scheduleReconcile()
     }
-    return bot.capabilities
+    return { capabilities: bot.capabilities, packs: bot.packs, changed, inheritedVia }
   }
 
   const statusSet = (botId, itemName, sessionId, status) => {
@@ -762,9 +816,17 @@ export function install(rt) {
       writeCheck()
       const item = own(library(), String(body.name ?? ''))
       if (!item || item.kind !== 'mcp' || item.transport !== 'stdio') throw new Error(`No unapproved stdio MCP named ${body.name}.`)
+      const beforeApproved = item.approved
+      const beforeUpdatedAt = item.updatedAt
       item.approved = true
       item.updatedAt = Date.now()
-      await rt.save()
+      try {
+        await rt.save({ required: true })
+      } catch (error) {
+        item.approved = beforeApproved
+        item.updatedAt = beforeUpdatedAt
+        throw error
+      }
       return item
     }
     if (endpoint === 'bot-capability') {

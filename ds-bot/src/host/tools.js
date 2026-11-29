@@ -30,6 +30,39 @@ import { BUILTIN_PACKS, install as installBuiltinPacks } from './builtin-packs.j
 
 export const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
 export const GROUP_REF = { type: 'string', required: true, description: 'Exact group chat name from list_bots' }
+
+// The model-facing tool schemas an Agent is served, enumerated through whichever
+// API the host's tools service offers: `tools.schemas(scope)` on DSH up to
+// 0.2.2, `tools.getAll(scope)` since 0.2.3-alpha.1 renamed it (the entries of
+// the root the scope selects), `tools.definitions(scope)` as the last resort.
+// getAll() entries are full definitions; only the model-facing schema fields
+// are projected, as `projectToolSchema()` does inside DSH. `undefined` means the
+// host offers no enumeration — or it refused this read (e.g. a PTC-rooted host
+// whose root is not selected yet) — not that the Agent serves no tools; callers
+// that mask by enumeration must then decide how to fail, never crash with
+// `ctx.tools.schemas is not a function` (#2553).
+export function toolSchemasOf(ctx, agent) {
+  const tools = ctx?.tools
+  const enumerate = typeof tools?.schemas === 'function' ? () => tools.schemas(agent)
+    : typeof tools?.getAll === 'function' ? () => tools.getAll(agent)
+      : typeof tools?.definitions === 'function' ? () => tools.definitions(agent)
+        : undefined
+  if (enumerate === undefined) return undefined
+  let entries
+  try {
+    entries = enumerate()
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(entries)) return undefined
+  return entries.map(entry => entry === null || typeof entry !== 'object' ? entry
+    : {
+      name: entry.name,
+      description: entry.description,
+      parameters: entry.parameters,
+      ...(entry.deferLoading === true ? { deferLoading: true } : {}),
+    })
+}
 const BLOCKING_QUESTION_TOOL = 'ask_user_question'
 const GOAL_TOOLS = ['create_goal', 'update_goal', 'get_goal']
 const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'subagent_codex', 'subagent_claude_code', 'list_subagent_models', 'send_message', 'interrupt_agent', 'list_agents', 'workflow', 'ralph', 'spawn_teammate', 'wait_agent', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update']
@@ -2037,13 +2070,18 @@ export function install(rt) {
       }
 
       // 2. Mask inherited global connector tools via `agent.ctx.tools.restrict()`.
-      if (typeof agent.ctx?.tools?.restrict !== 'function' || typeof ctx.tools?.schemas !== 'function') return
+      if (typeof agent.ctx?.tools?.restrict !== 'function') return
       // Taking the served schemas is the expensive part: every schema is walked when the
       // tool scope is taken, and most Bots have no connector off.
       if (prefixes.length === 0 && (held.connectorLifts?.length ?? 0) === 0 && (held.connectorDenied?.size ?? 0) === 0) return
-      // schemas(agent) omits tools our current mask already hid. Keep those names
+      // Prefix matching enumerates what the Agent serves; a host whose tools service
+      // offers no enumeration (DSH 0.2.3 renamed schemas() to getAll(), and a PTC-rooted
+      // host may refuse the read) cannot be prefix-masked, but must never crash (#2553).
+      const schemas = toolSchemasOf(ctx, agent)
+      if (schemas === undefined) return
+      // The enumeration omits tools our current mask already hid. Keep those names
       // while computing the next mask, or the next tools/change would lift it.
-      const served = new Set([...ctx.tools.schemas(agent).map(schema => schema.name), ...(held.connectorDenied ?? [])])
+      const served = new Set([...schemas.map(schema => schema.name), ...(held.connectorDenied ?? [])])
       // One restrict() per connector: one per tool would take the scope once for each.
       // A tool two prefixes match is denied once, by the first prefix that names it.
       const deny = new Set()
@@ -2126,9 +2164,11 @@ export function install(rt) {
         }
       }
 
-      if (typeof agent.ctx?.tools?.restrict !== 'function' || typeof ctx.tools?.schemas !== 'function') return
+      if (typeof agent.ctx?.tools?.restrict !== 'function') return
       if (prefixes.length === 0 && exact.length === 0 && (held.pluginLifts?.length ?? 0) === 0 && (held.pluginDenied?.size ?? 0) === 0) return
-      const served = new Set([...ctx.tools.schemas(agent).map(schema => schema.name), ...(held.pluginDenied ?? [])])
+      const schemas = toolSchemasOf(ctx, agent)
+      if (schemas === undefined) return
+      const served = new Set([...schemas.map(schema => schema.name), ...(held.pluginDenied ?? [])])
       const deny = new Set()
       for (const name of exact) {
         if (served.has(name) && !held.added?.has(name)) deny.add(name)
@@ -2172,14 +2212,16 @@ export function install(rt) {
   const maskingTaskGlobals = new WeakSet()
   const maskTaskGlobalTools = (agent, held) => {
     if (maskingTaskGlobals.has(agent)) return
-    if (typeof agent.ctx?.tools?.restrict !== 'function' || typeof ctx.tools?.schemas !== 'function') return
+    if (typeof agent.ctx?.tools?.restrict !== 'function') return
     const id = agent.session?.id
     const s = scopeOf(id)
     const isTask = rt.isBotSession(id) && s.isTask && !s.preserveTaskPrefix
     if (!isTask && (held.taskGlobalLifts?.length ?? 0) === 0 && (held.taskGlobalDenied?.size ?? 0) === 0) return
     maskingTaskGlobals.add(agent)
     try {
-      const served = new Set([...ctx.tools.schemas(agent).map(schema => schema.name), ...(held.taskGlobalDenied ?? [])])
+      const schemas = toolSchemasOf(ctx, agent)
+      if (schemas === undefined) return
+      const served = new Set([...schemas.map(schema => schema.name), ...(held.taskGlobalDenied ?? [])])
       const deny = new Set()
       if (isTask) {
         for (const name of TASK_HIDDEN_GLOBAL_TOOLS) {
@@ -2235,7 +2277,13 @@ export function install(rt) {
   }
 
   const maskHiddenTools = (agent, held, served) => {
-    const groups = HIDDEN_TOOL_GROUPS.map(group => group.filter(name => served.has(name))).filter(group => group.length > 0)
+    // Exact-name denials fail closed when the host cannot enumerate what the Agent
+    // serves (#2553): the hidden groups are denied whole, and names nothing offers —
+    // or the Agent's own scope registrations, which restriction cannot mask — fail
+    // one at a time without effect instead of skipping the mask entirely.
+    const groups = HIDDEN_TOOL_GROUPS
+      .map(group => (served === undefined ? [...group] : group.filter(name => served.has(name))))
+      .filter(group => group.length > 0)
     if (groups.length === 0) return
     held.restricted = true
     for (const deny of groups) {
@@ -2273,7 +2321,8 @@ export function install(rt) {
     held.agent = agent
     scoped.set(id, held)
     if (held.restricted !== true && typeof agent.ctx?.tools?.restrict === 'function') {
-      maskHiddenTools(agent, held, new Set(ctx.tools.schemas(agent).map(schema => schema.name)))
+      const schemas = toolSchemasOf(ctx, agent)
+      maskHiddenTools(agent, held, schemas === undefined ? undefined : new Set(schemas.map(schema => schema.name)))
     }
     maskTaskGlobalTools(agent, held)
     maskConnectorTools(agent, held)
@@ -2362,10 +2411,11 @@ export function install(rt) {
       } else {
         const pending = [...held.unlisted]
         held.unlisted.clear()
-        if (!(assembled.tools.length === 1 && assembled.tools[0].name === 'run_code') && typeof ctx.tools?.schemas === 'function') {
+        const schemas = toolSchemasOf(ctx, agent)
+        if (!(assembled.tools.length === 1 && assembled.tools[0].name === 'run_code') && schemas !== undefined) {
           try {
             const wanted = new Set(pending)
-            const current = new Map(ctx.tools.schemas(agent).filter(schema => wanted.has(schema.name)).map(schema => [schema.name, schema]))
+            const current = new Map(schemas.filter(schema => wanted.has(schema.name)).map(schema => [schema.name, schema]))
             let changed = false
             const tools = assembled.tools.map((tool) => {
               const schema = current.get(tool.name)
@@ -2543,7 +2593,20 @@ export function install(rt) {
             .filter(item => item.kind === 'mcp' && item.transport === 'stdio' && item.approved !== true)
             .map(item => ` The user must allow ${item.name} in DS Bot settings before it can work.`)
             .join('')
-          return `${verb} ${args.name} ${args.bot ? `to ${result.bot}` : 'to yourself'}. Changes apply from ${result.bot}'s next message.${endpoint === 'attach' ? approvals : ''}`
+          if (endpoint === 'detach') {
+            // An honest answer (#2576): a no-op detach or a capability that stays
+            // mounted through an attached pack must never read as a plain success.
+            const whom = args.bot ? `from ${result.bot}` : 'from yourself'
+            if (result.changed !== true && result.inheritedVia.length > 0) {
+              return `Nothing detached: ${args.name} is not directly attached to ${result.bot}, but it stays mounted through ${result.inheritedVia.join(', ')}. Detach ${result.inheritedVia.length === 1 ? `${result.inheritedVia[0]} itself` : 'those packs'} to remove it.`
+            }
+            if (result.changed !== true) return `${args.name} was not attached to ${result.bot}; nothing changed.`
+            const inherited = result.inheritedVia.length > 0
+              ? ` It is still mounted through ${result.inheritedVia.join(', ')}; detach ${result.inheritedVia.length === 1 ? `${result.inheritedVia[0]} itself` : 'those packs'} to remove it fully.`
+              : ''
+            return `Detached ${args.name} ${whom}. Changes apply from ${result.bot}'s next message.${inherited}`
+          }
+          return `${verb} ${args.name} ${args.bot ? `to ${result.bot}` : 'to yourself'}. Changes apply from ${result.bot}'s next message.${approvals}`
         } catch (error) { return error.message }
       },
     }))

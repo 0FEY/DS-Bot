@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { serviceOf } from '../services.js'
 import { splitRef } from '../text.js'
-import { output } from '../tools.js'
+import { output, toolSchemasOf } from '../tools.js'
 import { LocalAgentAdapter } from './adapter.js'
 import { AcpEngine } from './acp.js'
 import { CodexEngine } from './codex.js'
@@ -389,9 +389,8 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       // without waiting for the next adapter.stream() turn.
       const names = new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action', ...BRIDGED_SCHEDULE_TOOLS])
       const liveAgent = sessionId === undefined ? undefined : ctx.get?.('agents')?.get?.(sessionId)
-      const schemas = liveAgent !== undefined && typeof ctx.tools?.schemas === 'function'
-        ? ctx.tools.schemas(liveAgent)
-        : (options?.tools ?? [])
+      const live = liveAgent === undefined ? undefined : toolSchemasOf(ctx, liveAgent)
+      const schemas = live ?? (options?.tools ?? [])
       return schemas.filter(tool => names.has(tool.name))
     },
   })
