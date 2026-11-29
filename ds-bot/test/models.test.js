@@ -198,6 +198,23 @@ test('a thinking-level change reaches active background tasks too', async () => 
   assert.equal(selected.length, 4)
 })
 
+test('a group member uses the group workspace thinking levels, not the Bot workspace levels', async () => {
+  const { rt, selected } = bench()
+  const model = 'local-opencode/fake-large'
+  const bot = { id: 'b1', sessionId: 'b1', model, effort: 'medium', workDir: '/bot' }
+  rt.isLocalAgentRef = ref => ref === model
+  rt.groupSessionsOf = () => ['member']
+  rt.groupOwners = new Map([['member', { roomId: 'room', botId: bot.id }]])
+  rt.workDirOf = ({ roomId }) => roomId === 'room' ? '/group' : bot.workDir
+  rt.localAgentWorkspaceModels = (_provider, id, cwd) => Promise.resolve([{
+    id, reasoning: { efforts: cwd === '/bot' ? [{ id: 'medium' }] : [{ id: 'low' }] },
+  }])
+  rt.withLocalAgentWorkspaceModels = (_provider, _models, select) => select()
+  await rt.applyModel(bot)
+  assert.equal(bot.appliedEffort, 'medium')
+  assert.deepEqual(selected, [`b1:${model}:medium`, `member:${model}`])
+})
+
 test('group selections sync per Session even when the Bot-level fields already match', async () => {
   const { rt, selected } = bench({ reasoning: { 'deepseek/v4-flash': { reasoning: { efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'high' } } } })
   const bot = { id: 'b1', model: 'deepseek/v4-flash', effort: 'low', appliedModel: 'deepseek/v4-flash', appliedEffort: 'low' }

@@ -770,10 +770,16 @@ export function install(rt) {
         continue
       }
       const sessionForced = forced(sessionId)
+      const owner = rt.groupOwners?.get(sessionId)
+      const cwd = owner === undefined ? modelScope.cwd
+        : ctx.get?.('agents')?.get?.(sessionId)?.session?.header?.cwd ?? rt.workDirOf?.({ botId: bot.id, roomId: owner.roomId })
+      const groupScope = cwd === modelScope.cwd ? modelScope : { cwd }
+      const groupEffort = groupScope === modelScope ? effort : await desiredEffort(bot, ref, groupScope)
+      const groupRoute = { ...splitRef(ref), ...(groupEffort === undefined ? {} : { reasoningEffort: groupEffort }) }
       const applied = sessionSelections.get(sessionId)
-      if (!sessionForced && applied !== undefined && sameSelection(applied, route)) { settleSessionRetry(sessionId, false); continue }
+      if (!sessionForced && applied !== undefined && sameSelection(applied, groupRoute)) { settleSessionRetry(sessionId, false); continue }
       try {
-        await selectSessionModel(sessionId, route, { force: sessionForced, modelScope })
+        await selectSessionModel(sessionId, groupRoute, { force: sessionForced, modelScope: groupScope })
         if (llm() === undefined || readOnly()) return
         settleSessionRetry(sessionId, sessionForced)
       } catch (error) {
