@@ -1,0 +1,197 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import { test } from 'node:test'
+import { createApiAuth } from '../src/host/api/auth.js'
+import { createApiRoutes, UPLOAD_BODY_LIMIT } from '../src/host/api/routes.js'
+
+function authHarness(t) {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-api-async-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const auth = createApiAuth({ home, botOf: () => undefined, roomOf: () => undefined })
+  return { home, auth }
+}
+
+function auditLines(home) {
+  try {
+    return readFileSync(join(home, 'api-audit.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+  } catch {
+    return []
+  }
+}
+
+test('audit records are serialized in order across concurrent flushes', async t => {
+  const { home, auth } = authHarness(t)
+  const total = 40
+  await Promise.all(Array.from({ length: total }, (_, i) => auth.recordAudit({
+    method: 'GET', path: `/v1/order/${i}`, status: 200, tokenId: 'tok', durationMs: i,
+  })))
+  await auth.flushAudit()
+  const lines = auditLines(home)
+  assert.equal(lines.length, total)
+  for (let i = 0; i < total; i += 1) {
+    assert.equal(lines[i].path, `/v1/order/${i}`, 'audit lines keep strict recording order')
+  }
+  await auth.dispose()
+})
+
+test('readAudit never observes a partially written batch and paginates newest first', async t => {
+  const { home, auth } = authHarness(t)
+  for (let i = 0; i < 7; i += 1) {
+    auth.recordAudit({ method: 'POST', path: `/v1/item/${i}`, status: 201, tokenId: 'tok' })
+  }
+  // readAudit is queued behind the pending writes, so it must see all 7 lines.
+  const view = await auth.readAudit({ limit: 3 })
+  assert.equal(view.total, 7)
+  assert.equal(view.entries.length, 3)
+  assert.equal(view.entries[0].path, '/v1/item/6', 'newest first')
+  assert.equal(view.entries[2].path, '/v1/item/4')
+  const older = await auth.readAudit({ limit: 3, offset: 3 })
+  assert.equal(older.entries[0].path, '/v1/item/3')
+  assert.equal(older.entries.length, 3)
+  const rest = await auth.readAudit({ limit: 3, offset: 6 })
+  assert.equal(rest.entries.length, 1)
+  assert.equal(rest.entries[0].path, '/v1/item/0')
+  assert.equal(auditLines(home).length, 7)
+  await auth.dispose()
+})
+
+test('clearAudit drops queued lines and deletes the file', async t => {
+  const { home, auth } = authHarness(t)
+  auth.recordAudit({ method: 'GET', path: '/v1/before', status: 200 })
+  await auth.flushAudit()
+  assert.equal(auditLines(home).length, 1)
+  auth.recordAudit({ method: 'GET', path: '/v1/queued', status: 200 })
+  assert.equal(await auth.clearAudit(), true)
+  assert.equal(auditLines(home).length, 0)
+  const view = await auth.readAudit()
+  assert.equal(view.total, 0)
+  assert.deepEqual(view.entries, [])
+  // The writer keeps working after a clear.
+  auth.recordAudit({ method: 'GET', path: '/v1/after', status: 200 })
+  await auth.flushAudit()
+  assert.equal(auditLines(home).length, 1)
+  assert.equal(auditLines(home)[0].path, '/v1/after')
+  await auth.dispose()
+})
+
+test('the audit writer recovers after the audit file is removed externally', async t => {
+  const { home, auth } = authHarness(t)
+  auth.recordAudit({ method: 'GET', path: '/v1/one', status: 200 })
+  await auth.flushAudit()
+  rmSync(join(home, 'api-audit.jsonl'), { force: true })
+  auth.recordAudit({ method: 'GET', path: '/v1/two', status: 200 })
+  await auth.flushAudit()
+  const lines = auditLines(home)
+  assert.equal(lines.length, 1)
+  assert.equal(lines[0].path, '/v1/two')
+  await auth.dispose()
+})
+
+function uploadHarness(t) {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-api-async-up-'))
+  const routes = createApiRoutes({ home, ctx: {}, state: {} }, { auth: {}, runs: {}, sseClients: new Set() })
+  t.after(() => { routes.dispose(); rmSync(home, { recursive: true, force: true }) })
+  const upload = (keyId, bytes, { headers = {} } = {}) => {
+    const req = Readable.from([bytes])
+    req.method = 'POST'
+    req.headers = { 'content-type': 'application/octet-stream', ...headers }
+    let body = ''
+    const res = {
+      writeHead(status) { this.status = status },
+      write(value) { body += value },
+      end(value) { if (typeof value === 'string') body += value },
+    }
+    const done = routes.handleV1(req, res, new URL('http://localhost/v1/uploads'), { keyId, hasScope: () => true }, {})
+      .then(() => ({ status: res.status, body: body ? JSON.parse(body) : null }))
+    return done
+  }
+  return { home, routes, upload }
+}
+
+test('concurrent uploads stay consistent and count against the byte budget', async t => {
+  const { upload } = uploadHarness(t)
+  // 5 MiB of slow-streamed chunks in flight at once for the same token.
+  const chunk = Buffer.alloc(1024 * 1024, 7)
+  const many = Array.from({ length: 5 }, () => upload('same', chunk))
+  const results = await Promise.all(many)
+  assert.ok(results.every(result => result.status === 201), JSON.stringify(results.map(r => r.status)))
+  const ids = new Set(results.map(result => result.body.uploadId))
+  assert.equal(ids.size, 5, 'every concurrent upload gets its own staging file')
+  // 4 × 32 MiB fill the 128 MiB budget exactly; the next upload must be rejected.
+  const big = Buffer.alloc(UPLOAD_BODY_LIMIT)
+  for (let i = 0; i < 4; i += 1) assert.equal((await upload('budget', big)).status, 201)
+  await assert.rejects(() => upload('budget', big), error => error.status === 413)
+})
+
+test('a failed async upload write leaves no staged file behind and the error propagates', async t => {
+  const { home, upload } = uploadHarness(t)
+  // Replace the uploads directory with a regular file so the async staging write
+  // cannot create its target: the failure must surface to the caller, not hang
+  // or swallow, and must not leave partial staging state behind.
+  rmSync(join(home, 'api-uploads'), { recursive: true, force: true })
+  writeFileSync(join(home, 'api-uploads'), 'blocked')
+  let failure
+  try {
+    await upload('victim', Buffer.from('payload'))
+  } catch (error) {
+    failure = error
+  }
+  assert.ok(['ENOTDIR', 'EEXIST'].includes(failure?.code), `the write failure propagates to the caller, got ${failure?.code}`)
+  // The blockade leaves nothing staged behind, and uploads recover once the disk does.
+  rmSync(join(home, 'api-uploads'), { force: true })
+  assert.equal((await upload('victim', Buffer.from('payload'))).status, 201, 'uploads recover once the disk does')
+  assert.equal(readdirSync(join(home, 'api-uploads')).length, 1)
+})
+
+test('upload mime sniffing and byte integrity survive the async write path', async t => {
+  const { home, upload } = uploadHarness(t)
+  const png = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(2048, 3),
+  ])
+  const result = await upload('img', png)
+  assert.equal(result.status, 201)
+  assert.equal(result.body.mime, 'image/png')
+  assert.equal(result.body.size, png.length)
+  const onDisk = readFileSync(join(home, 'api-uploads', result.body.uploadId))
+  assert.deepEqual(onDisk, png, 'staged bytes are bit-identical')
+})
+
+test('resolving an attachment whose staged file vanished reports invalid-attachment', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-api-async-resolve-'))
+  const rt = { home, ctx: {}, state: {}, botOf: id => ({ id, name: id }) }
+  const runs = { startBotRun: async () => ({ run: { runId: 'r' }, replayed: false }) }
+  const routes = createApiRoutes(rt, { auth: {}, runs, sseClients: new Set() })
+  t.after(() => { routes.dispose(); rmSync(home, { recursive: true, force: true }) })
+  const req = Readable.from([Buffer.from('vanishing')])
+  req.method = 'POST'
+  req.headers = { 'content-type': 'application/octet-stream' }
+  let body = ''
+  const res = {
+    writeHead(status) { this.status = status },
+    write(value) { body += value },
+    end(value) { if (typeof value === 'string') body += value },
+  }
+  await routes.handleV1(req, res, new URL('http://localhost/v1/uploads'), { keyId: 'k', hasScope: () => true }, {})
+  const { uploadId } = JSON.parse(body)
+  assert.equal(res.status, 201)
+  // Remove the staged file externally, then try to attach it to a message.
+  rmSync(join(home, 'api-uploads', uploadId), { force: true })
+  const principal = {
+    keyId: 'k',
+    hasScope: () => true,
+    canAccessBot: () => true,
+    assertBotAccess: id => ({ ok: true, bot: { id } }),
+  }
+  let failure
+  try {
+    await routes.service.sendToBot(principal, 'b1', { text: 'hi', attachments: [{ uploadId }] })
+  } catch (error) {
+    failure = error
+  }
+  assert.equal(failure?.code, 'api/invalid-attachment')
+  assert.equal(failure?.status, 400)
+})

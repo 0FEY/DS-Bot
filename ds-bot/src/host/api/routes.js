@@ -1,7 +1,8 @@
 // External API /v1/* service handlers and HTTP + SSE route dispatcher.
 // Exported `service` methods are shared verbatim by REST routes, MCP (/mcp), and OpenAI compat.
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { openTasksOf } from '../tasks.js'
 import { API_ACTOR } from '../roster.js'
@@ -154,6 +155,9 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
   const { ctx, state } = rt
   const uploadsDir = join(rt.home, 'api-uploads')
   const uploads = new Map() // uploadId -> { id, path, name, mime, size, tokenId, createdAt }
+  const pendingUploads = new Map() // uploadId -> { tokenId, size }
+  let uploadsDirReady = null
+  let disposed = false
   const dedupeEvents = new Map()
   const globalBuffer = [] // { id, event, data, targetKind, targetId }
   let globalSeq = 0
@@ -161,13 +165,23 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
   const writes = () => rt.readOnly?.() === undefined
 
+  const ensureUploadsDir = () => {
+    if (uploadsDirReady === null) {
+      uploadsDirReady = mkdir(uploadsDir, { recursive: true }).catch((error) => {
+        uploadsDirReady = null
+        throw error
+      })
+    }
+    return uploadsDirReady
+  }
+
   // Clean up expired temporary uploads periodically.
   const uploadCleaner = setInterval(() => {
     const cutoff = Date.now() - UPLOAD_TTL_MS
     for (const [id, entry] of uploads) {
       if (entry.createdAt < cutoff) {
         uploads.delete(id)
-        try { rmSync(entry.path, { force: true }) } catch {}
+        void rm(entry.path, { force: true }).catch(() => {})
       }
     }
   }, 5 * 60_000)
@@ -272,7 +286,16 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       if (staged === undefined || staged.tokenId !== principal.keyId) {
         throw httpError(400, 'api/invalid-attachment', `Unknown or expired uploadId "${uploadId}"`)
       }
-      const bytes = readFileSync(staged.path)
+      let bytes
+      try {
+        bytes = await readFile(staged.path)
+      } catch (error) {
+        if (error?.code === 'ENOENT') {
+          uploads.delete(uploadId)
+          throw httpError(400, 'api/invalid-attachment', `Unknown or expired uploadId "${uploadId}"`)
+        }
+        throw error
+      }
       if (IMAGE_MIMES.has(staged.mime)) {
         resolved.push({
           id: uploadId,
@@ -836,12 +859,47 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
   function openSse(res, req, principal) {
     const closers = new Set()
-    let authTimer
+    let offTokenChange
+    let expiryTimer
+    let cleaned = false
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-store',
       connection: 'keep-alive',
     })
+    const keepalive = setInterval(() => {
+      if (!res.writableEnded) res.write(': keepalive\n\n')
+    }, SSE_KEEPALIVE_MS)
+    keepalive.unref?.()
+    const cleanup = () => {
+      if (cleaned) return
+      cleaned = true
+      clearInterval(keepalive)
+      if (expiryTimer !== undefined) {
+        clearTimeout(expiryTimer)
+        expiryTimer = undefined
+      }
+      offTokenChange?.()
+      offTokenChange = undefined
+      sseClients.delete(client)
+      req.removeListener?.('close', cleanup)
+      res.removeListener?.('close', cleanup)
+      res.removeListener?.('error', cleanup)
+      for (const close of closers) {
+        try { close() } catch { /* one failing closer must not leak the rest */ }
+      }
+      closers.clear()
+    }
+    const client = {
+      res,
+      close: () => {
+        if (!res.writableEnded) {
+          try { res.write('event: shutdown\ndata: {"reason":"server_shutdown"}\n\n') } catch {}
+          try { res.end() } catch {}
+        }
+        cleanup()
+      },
+    }
     const writeEvent = (event, data, id) => {
       if (principal?.isCurrent?.() === false) { client.close(); return }
       if (res.writableEnded) return
@@ -851,36 +909,41 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       lines.push(`data: ${JSON.stringify(data)}`)
       res.write(`${lines.join('\n')}\n\n`)
     }
-    const keepalive = setInterval(() => {
-      if (!res.writableEnded) res.write(': keepalive\n\n')
-    }, SSE_KEEPALIVE_MS)
-    keepalive.unref?.()
-    const client = {
-      res,
-      close: () => {
-        clearInterval(keepalive)
-        sseClients.delete(client)
-        if (!res.writableEnded) {
-          try { res.write('event: shutdown\ndata: {"reason":"server_shutdown"}\n\n') } catch {}
-          try { res.end() } catch {}
-        }
-        cleanup()
+    sseClients.add(client)
+    offTokenChange = auth?.onTokenChange?.(() => {
+      if (principal?.isCurrent?.() === false) client.close()
+    })
+    const scheduleExpiry = () => {
+      if (typeof principal?.expiresAt !== 'number' || !Number.isFinite(principal.expiresAt)) return
+      const remaining = principal.expiresAt - Date.now()
+      if (remaining <= 0) {
+        client.close()
+        return
+      }
+      const delayMs = Math.min(2_147_483_647, remaining)
+      expiryTimer = setTimeout(() => {
+        expiryTimer = undefined
+        if (principal?.isCurrent?.() === false) client.close()
+        else scheduleExpiry()
+      }, delayMs)
+      expiryTimer.unref?.()
+    }
+    scheduleExpiry()
+    if (!cleaned && principal?.isCurrent?.() === false) {
+      client.close()
+    } else if (!cleaned) {
+      req.on?.('close', cleanup)
+      res.on?.('close', cleanup)
+      res.on?.('error', cleanup)
+    }
+    return {
+      writeEvent,
+      cleanup,
+      onClose: (fn) => {
+        if (cleaned) { fn(); return }
+        closers.add(fn)
       },
     }
-    sseClients.add(client)
-    const cleanup = () => {
-      clearInterval(keepalive)
-      clearInterval(authTimer)
-      sseClients.delete(client)
-      for (const close of closers) close()
-      closers.clear()
-    }
-    authTimer = setInterval(() => {
-      if (principal?.isCurrent?.() === false) client.close()
-    }, 1_000)
-    authTimer.unref?.()
-    req.on('close', cleanup)
-    return { writeEvent, cleanup, onClose: fn => closers.add(fn) }
   }
 
   async function handleUpload(req, res, principal) {
@@ -889,11 +952,18 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     const checkCapacity = (size = 0) => {
       let count = 0
       let total = 0
+      const now = Date.now()
       for (const [id, entry] of uploads) {
-        if (Date.now() - entry.createdAt >= UPLOAD_TTL_MS) {
+        if (now - entry.createdAt >= UPLOAD_TTL_MS) {
           uploads.delete(id)
-          try { rmSync(entry.path, { force: true }) } catch {}
+          void rm(entry.path, { force: true }).catch(() => {})
         } else if (entry.tokenId === principal.keyId) {
+          count += 1
+          total += entry.size
+        }
+      }
+      for (const entry of pendingUploads.values()) {
+        if (entry.tokenId === principal.keyId) {
           count += 1
           total += entry.size
         }
@@ -929,10 +999,29 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     checkCapacity(bytes.length)
     mime = mimeOf(bytes) ?? 'application/octet-stream'
     const uploadId = `upl_${randomBytes(8).toString('hex')}`
-    mkdirSync(uploadsDir, { recursive: true })
     const filePath = join(uploadsDir, uploadId)
-    writeFileSync(filePath, bytes, { mode: 0o600 })
-    uploads.set(uploadId, { id: uploadId, path: filePath, name, mime, size: bytes.length, tokenId: principal.keyId, createdAt: Date.now() })
+    pendingUploads.set(uploadId, { tokenId: principal.keyId, size: bytes.length })
+    try {
+      await ensureUploadsDir()
+      try {
+        await writeFile(filePath, bytes, { mode: 0o600, flag: 'wx' })
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error
+        uploadsDirReady = null
+        await ensureUploadsDir()
+        await writeFile(filePath, bytes, { mode: 0o600, flag: 'wx' })
+      }
+      if (disposed) {
+        void rm(filePath, { force: true }).catch(() => {})
+        throw httpError(503, 'api/shutting-down', 'API server is shutting down')
+      }
+      uploads.set(uploadId, { id: uploadId, path: filePath, name, mime, size: bytes.length, tokenId: principal.keyId, createdAt: Date.now() })
+    } catch (error) {
+      void rm(filePath, { force: true }).catch(() => {})
+      throw error
+    } finally {
+      pendingUploads.delete(uploadId)
+    }
     sendJson(res, 201, { uploadId, name, mime, size: bytes.length })
   }
 
@@ -985,6 +1074,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
   function streamRunSse(req, res, runId, principal) {
     const lastEventId = req.headers['last-event-id'] ? String(req.headers['last-event-id']) : undefined
     const { writeEvent, cleanup, onClose } = openSse(res, req, principal)
+    if (res.writableEnded) return
     const unsub = runs.subscribeRun(runId, (entry) => {
       writeEvent(entry.event, entry.data, entry.id)
       if (entry.event === 'run.completed' || entry.event === 'run.failed' || entry.event === 'run.stopped') {
@@ -998,8 +1088,6 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       return
     }
     onClose(unsub)
-    if (res.writableEnded) unsub()
-    req.on('close', () => unsub())
   }
 
   function streamGlobalEvents(req, res, principal, url) {
@@ -1028,6 +1116,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     const { writeEvent, onClose } = openSse(res, req, principal)
     writeEvent('hello', { apiVersion: 'v1', revision: state.revision })
+    if (res.writableEnded) return
 
     if (lastEventId) {
       const idx = globalBuffer.findIndex(item => item.id === lastEventId)
@@ -1037,16 +1126,13 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         }
       }
     }
+    if (res.writableEnded) return
     const listener = (record) => {
       if (visible(record)) writeEvent(record.event, record.data, record.id)
     }
     globalSubscribers.add(listener)
     onClose(() => { globalSubscribers.delete(listener); syncFeedTap() })
     syncFeedTap()
-    req.on('close', () => {
-      globalSubscribers.delete(listener)
-      syncFeedTap()
-    })
   }
 
   async function handleV1(req, res, url, principal, audit) {
@@ -1355,13 +1441,15 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
   }
 
   function dispose() {
+    disposed = true
     clearInterval(uploadCleaner)
     offFeed?.()
     globalSubscribers.clear()
-    for (const entry of uploads.values()) {
-      try { rmSync(entry.path, { force: true }) } catch {}
-    }
+    const paths = []
+    for (const entry of uploads.values()) paths.push(entry.path)
     uploads.clear()
+    pendingUploads.clear()
+    for (const path of paths) void rm(path, { force: true }).catch(() => {})
   }
 
   return { service, handleV1, dispose }

@@ -97,7 +97,9 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
 
       if (wantsStream) {
         let unsub
-        let authTimer
+        let offTokenChange
+        let expiryTimer
+        let cleaned = false
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-store',
@@ -105,6 +107,31 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
           'x-dsbot-run-id': run.runId,
           'x-dsbot-status': run.status,
         })
+        const cleanup = () => {
+          if (cleaned) return
+          cleaned = true
+          if (expiryTimer !== undefined) {
+            clearTimeout(expiryTimer)
+            expiryTimer = undefined
+          }
+          offTokenChange?.()
+          offTokenChange = undefined
+          unsub?.()
+          unsub = undefined
+          sseClients.delete(client)
+          req.removeListener?.('close', cleanup)
+          res.removeListener?.('close', cleanup)
+          res.removeListener?.('error', cleanup)
+        }
+        const client = {
+          res,
+          close: () => {
+            cleanup()
+            if (!res.writableEnded) {
+              try { res.write('data: [DONE]\n\n'); res.end() } catch {}
+            }
+          },
+        }
         const sendChunk = (delta, finishReason = null) => {
           if (principal.isCurrent?.() === false) { client.close(); return }
           if (res.writableEnded) return
@@ -116,23 +143,38 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
             choices: [{ index: 0, delta, finish_reason: finishReason }],
           })}\n\n`)
         }
-        const client = {
-          res,
-          close: () => {
-            clearInterval(authTimer)
-            unsub?.()
-            sseClients.delete(client)
-            if (!res.writableEnded) {
-              try { res.write('data: [DONE]\n\n'); res.end() } catch {}
-            }
-          },
-        }
         sseClients.add(client)
-        authTimer = setInterval(() => {
+        offTokenChange = auth?.onTokenChange?.(() => {
           if (principal.isCurrent?.() === false) client.close()
-        }, 1_000)
-        authTimer.unref?.()
+        })
+        const scheduleExpiry = () => {
+          if (typeof principal?.expiresAt !== 'number' || !Number.isFinite(principal.expiresAt)) return
+          const remaining = principal.expiresAt - Date.now()
+          if (remaining <= 0) {
+            client.close()
+            return
+          }
+          const delayMs = Math.min(2_147_483_647, remaining)
+          expiryTimer = setTimeout(() => {
+            expiryTimer = undefined
+            if (principal.isCurrent?.() === false) client.close()
+            else scheduleExpiry()
+          }, delayMs)
+          expiryTimer.unref?.()
+        }
+        scheduleExpiry()
+        if (!cleaned && principal.isCurrent?.() === false) {
+          client.close()
+        } else if (!cleaned) {
+          req.on?.('close', cleanup)
+          res.on?.('close', cleanup)
+          res.on?.('error', cleanup)
+        }
         sendChunk({ role: 'assistant' })
+        if (cleaned || res.writableEnded) {
+          cleanup()
+          return true
+        }
         let sawDelta = false
         unsub = runs.subscribeRun(run.runId, (entry) => {
           if (entry.event === 'delta' && typeof entry.data?.text === 'string') {
@@ -148,9 +190,7 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
               res.write('data: [DONE]\n\n')
               res.end()
             }
-            sseClients.delete(client)
-            clearInterval(authTimer)
-            unsub?.()
+            cleanup()
           } else if (entry.event === 'run.completed' || entry.event === 'run.failed' || entry.event === 'run.stopped') {
             if (!sawDelta && entry.data?.output?.text) {
               sendChunk({ content: entry.data.output.text })
@@ -160,17 +200,14 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
               res.write('data: [DONE]\n\n')
               res.end()
             }
-            sseClients.delete(client)
-            clearInterval(authTimer)
-            unsub?.()
+            cleanup()
           }
         })
-        if (res.writableEnded) { clearInterval(authTimer); unsub?.() }
-        req.on('close', () => {
-          clearInterval(authTimer)
-          sseClients.delete(client)
+        if (cleaned || res.writableEnded) {
           unsub?.()
-        })
+          unsub = undefined
+          cleanup()
+        }
         return true
       }
 

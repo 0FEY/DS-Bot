@@ -1,7 +1,8 @@
 // External API configuration, token store, scope/target authorization, rate limits,
 // DNS-rebinding guards, and metadata-only audit log.
 import { createHash, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFile, chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { isIP } from 'node:net'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -135,7 +136,17 @@ export function createApiAuth(rt) {
   let config = normalizeConfig(readJson(configPath, {}))
   let tokens = []
   let migratedLegacyMcp = false
-  let auditWrites = 0
+  let writesSinceRotate = 0
+  let auditDirReady = false
+  let auditQueue = Promise.resolve()
+  // Lines recorded but not yet consumed by a write. The writer drains this
+  // array atomically (splice) at the moment a write starts, so a line pushed
+  // after the drain can never be stranded in an already-written batch.
+  const auditPending = []
+  let tokenWriteQueue = Promise.resolve()
+  let tokenMutationSeq = 0
+  let lastSavedTokensPayload = null
+  const tokenChangeListeners = new Set()
   // Sliding 60-second request timestamps per token keyId for optional per-minute limits.
   const rateWindows = new Map()
   // Active concurrent run counter per token keyId.
@@ -146,6 +157,24 @@ export function createApiAuth(rt) {
   const tokenFingerprint = entry => JSON.stringify({ ...entry, lastUsedAt: undefined })
 
   const writes = () => rt.readOnly?.() === undefined
+
+  function onTokenChange(listener) {
+    if (typeof listener !== 'function') return () => {}
+    tokenChangeListeners.add(listener)
+    let active = true
+    return () => {
+      if (!active) return
+      active = false
+      tokenChangeListeners.delete(listener)
+    }
+  }
+
+  function notifyTokenChange(event = {}) {
+    if (tokenChangeListeners.size === 0) return
+    for (const listener of tokenChangeListeners) {
+      try { listener(event) } catch { /* isolate */ }
+    }
+  }
 
   // One-time seamless migration from v0.3.9's standalone mcp.json into unified
   // api-config.json + api-tokens.json so existing MCP clients keep working without
@@ -220,20 +249,86 @@ export function createApiAuth(rt) {
     writeJsonAtomic(configPath, config)
   }
 
-  const reloadTokens = () => {
-    const raw = readJson(tokensPath, [])
+  const computeTokenVersion = list => JSON.stringify(list.map(tokenFingerprint))
+
+  const applyLoadedTokens = (raw) => {
     tokens = Array.isArray(raw) ? raw.filter(item => item && typeof item === 'object' && typeof item.keyId === 'string') : []
-    const version = JSON.stringify(tokens.map(tokenFingerprint))
+    const version = computeTokenVersion(tokens)
     if (version !== tokenVersion) {
+      const hadVersion = tokenVersion !== ''
       verified.clear()
       tokenVersion = version
+      if (hadVersion) notifyTokenChange({ keyId: null, reason: 'reloaded' })
     }
     return tokens
   }
 
+  const reloadTokens = () => applyLoadedTokens(readJson(tokensPath, []))
+
+  const reloadTokensAsync = async () => {
+    const seqBefore = tokenMutationSeq
+    let raw = []
+    try { raw = JSON.parse(await readFile(tokensPath, 'utf8')) } catch {}
+    if (seqBefore !== tokenMutationSeq) return tokens
+    return applyLoadedTokens(raw)
+  }
+
   const saveTokens = () => {
     if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { code: 'bot/read-only' })
+    tokenMutationSeq += 1
+    lastSavedTokensPayload = `${JSON.stringify(tokens, null, 2)}\n`
     writeJsonAtomic(tokensPath, tokens)
+  }
+
+  async function ensureHomeDirAsync() {
+    if (auditDirReady) return
+    await mkdir(rt.home, { recursive: true })
+    auditDirReady = true
+  }
+
+  async function writeTokensPayloadAsync(payload) {
+    await ensureHomeDirAsync()
+    const temp = `${tokensPath}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
+    try {
+      await writeFile(temp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+      auditDirReady = false
+      await ensureHomeDirAsync()
+      await writeFile(temp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    }
+    try { await chmod(temp, 0o600) } catch { /* windows */ }
+    return temp
+  }
+
+  function persistLastUsedAsync() {
+    if (!writes()) return Promise.resolve()
+    const seq = tokenMutationSeq
+    const payload = `${JSON.stringify(tokens, null, 2)}\n`
+    const next = tokenWriteQueue.then(async () => {
+      if (!writes() || seq !== tokenMutationSeq) return
+      let temp = null
+      try {
+        temp = await writeTokensPayloadAsync(payload)
+        if (seq !== tokenMutationSeq) {
+          await rm(temp, { force: true }).catch(() => {})
+          return
+        }
+        await rename(temp, tokensPath)
+        temp = null
+        // If a synchronous create/update/revoke landed during the rename syscall,
+        // immediately re-persist the authoritative snapshot so disk never regresses.
+        if (seq !== tokenMutationSeq && lastSavedTokensPayload !== null && writes()) {
+          const authoritative = lastSavedTokensPayload
+          const repairTemp = await writeTokensPayloadAsync(authoritative)
+          await rename(repairTemp, tokensPath)
+        }
+      } catch {
+        if (temp !== null) await rm(temp, { force: true }).catch(() => {})
+      }
+    })
+    tokenWriteQueue = next.catch(() => {})
+    return tokenWriteQueue
   }
 
   reloadTokens()
@@ -358,6 +453,7 @@ export function createApiAuth(rt) {
     reloadTokens()
     tokens.push(entry)
     saveTokens()
+    tokenVersion = computeTokenVersion(tokens)
     return {
       token: `${TOKEN_PREFIX}${keyId}_${secret}`,
       meta: publicTokenMeta(entry),
@@ -407,6 +503,12 @@ export function createApiAuth(rt) {
       entry.rateLimitPerMin = sanitizeLimit(patch.rateLimitPerMin, { name: 'Rate limit per minute', min: 1, max: 10_000 })
     }
     saveTokens()
+    const nextVersion = computeTokenVersion(tokens)
+    if (nextVersion !== tokenVersion) {
+      verified.clear()
+      tokenVersion = nextVersion
+      notifyTokenChange({ keyId: entry.keyId, reason: 'updated' })
+    }
     return publicTokenMeta(entry)
   }
 
@@ -419,6 +521,12 @@ export function createApiAuth(rt) {
     entry.revokedAt = Date.now()
     saveTokens()
     rateWindows.delete(entry.keyId)
+    const nextVersion = computeTokenVersion(tokens)
+    if (nextVersion !== tokenVersion) {
+      verified.clear()
+      tokenVersion = nextVersion
+    }
+    notifyTokenChange({ keyId: entry.keyId, reason: 'revoked' })
     return true
   }
 
@@ -478,7 +586,7 @@ export function createApiAuth(rt) {
     const cached = verified.get(key)
     if (cached?.fingerprint === fingerprint && cached.until > Date.now()) return true
     if (!await verifySecret(entry, secret, presented)) return false
-    reloadTokens()
+    await reloadTokensAsync()
     if (!tokens.some(item => item.keyId === entry.keyId && tokenFingerprint(item) === fingerprint)) return false
     if (verified.size >= AUTH_CACHE_LIMIT) verified.delete(verified.keys().next().value)
     verified.set(key, { fingerprint, until: Date.now() + VERIFICATION_TTL_MS })
@@ -542,7 +650,7 @@ export function createApiAuth(rt) {
       return { ok: false, status: 401, code: 'api/unauthorized', message: 'Missing Bearer token' }
     }
     const presented = raw.slice('Bearer '.length).trim()
-    reloadTokens()
+    await reloadTokensAsync()
     let entry
     let secretChecked = false
     if (presented.startsWith(TOKEN_PREFIX)) {
@@ -591,7 +699,7 @@ export function createApiAuth(rt) {
     const now = Date.now()
     if (!entry.lastUsedAt || now - entry.lastUsedAt >= LAST_USED_THROTTLE_MS) {
       entry.lastUsedAt = now
-      try { if (writes()) saveTokens() } catch { /* best-effort */ }
+      await persistLastUsedAsync()
     }
     return { ok: true, token: buildPrincipal(entry) }
   }
@@ -600,7 +708,6 @@ export function createApiAuth(rt) {
   function buildPrincipal(entry) {
     const fingerprint = tokenFingerprint(entry)
     const isCurrent = () => {
-      reloadTokens()
       const current = tokens.find(item => item.keyId === entry.keyId)
       return current !== undefined && current.revoked !== true && current.paused !== true
         && !(typeof current.expiresAt === 'number' && Date.now() >= current.expiresAt)
@@ -666,6 +773,7 @@ export function createApiAuth(rt) {
       name: entry.name,
       scopes: [...scopes],
       targetScope,
+      expiresAt: entry.expiresAt ?? null,
       maxConcurrentRuns: positiveLimit(entry.maxConcurrentRuns, config.maxConcurrentRuns),
       rateLimitPerMin: positiveLimit(entry.rateLimitPerMin, config.rateLimitPerMin),
       hasScope,
@@ -728,9 +836,55 @@ export function createApiAuth(rt) {
     }
   }
 
+  function enqueueAudit(fn) {
+    const next = auditQueue.then(fn, fn)
+    auditQueue = next.catch(() => {})
+    return next
+  }
+
+  async function rotateAuditAsync() {
+    let temp = null
+    try {
+      const raw = await readFile(auditPath, 'utf8')
+      const lines = raw.split('\n').filter(Boolean)
+      if (lines.length <= AUDIT_MAX_ENTRIES) return
+      const kept = lines.slice(-AUDIT_MAX_ENTRIES)
+      temp = `${auditPath}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
+      await writeFile(temp, `${kept.join('\n')}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      try { await chmod(temp, 0o600) } catch { /* windows */ }
+      await rename(temp, auditPath)
+      temp = null
+    } catch {
+      if (temp !== null) await rm(temp, { force: true }).catch(() => {})
+    }
+  }
+
+  async function writePendingAudits() {
+    while (auditPending.length > 0) {
+      const batch = auditPending.splice(0, auditPending.length)
+      const payload = batch.join('')
+      try {
+        await ensureHomeDirAsync()
+        try {
+          await appendFile(auditPath, payload, { encoding: 'utf8', mode: 0o600 })
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error
+          auditDirReady = false
+          await ensureHomeDirAsync()
+          await appendFile(auditPath, payload, { encoding: 'utf8', mode: 0o600 })
+        }
+        writesSinceRotate += batch.length
+        if (writesSinceRotate >= AUDIT_ROTATE_CHECK_EVERY) {
+          writesSinceRotate = 0
+          await rotateAuditAsync()
+        }
+      } catch { /* best-effort */ }
+    }
+  }
+
   // Metadata-only audit log: never writes token secrets, request bodies, or replies.
   function recordAudit(entry) {
-    if (!writes()) return
+    if (!writes()) return Promise.resolve()
     const record = {
       time: Date.now(),
       tokenId: entry.tokenId ?? null,
@@ -745,50 +899,48 @@ export function createApiAuth(rt) {
       ...(entry.runId ? { runId: entry.runId } : {}),
       durationMs: Math.max(0, Math.round(Number(entry.durationMs ?? 0))),
     }
-    try {
-      mkdirSync(rt.home, { recursive: true })
-      appendFileSync(auditPath, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 })
-      auditWrites += 1
-      if (auditWrites % AUDIT_ROTATE_CHECK_EVERY === 0) rotateAudit()
-    } catch { /* best-effort */ }
+    auditPending.push(`${JSON.stringify(record)}\n`)
+    return enqueueAudit(writePendingAudits)
   }
 
-  function rotateAudit() {
-    try {
-      if (!existsSync(auditPath)) return
-      const lines = readFileSync(auditPath, 'utf8').split('\n').filter(Boolean)
-      if (lines.length <= AUDIT_MAX_ENTRIES) return
-      const kept = lines.slice(-AUDIT_MAX_ENTRIES)
-      const temp = `${auditPath}.${process.pid}.tmp`
-      writeFileSync(temp, `${kept.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 })
-      try { chmodSync(temp, 0o600) } catch {}
-      renameSync(temp, auditPath)
-    } catch { /* best-effort */ }
+  function flushAudit() {
+    return enqueueAudit(() => {})
   }
 
   function readAudit({ limit = 100, offset = 0 } = {}) {
-    try {
-      if (!existsSync(auditPath)) return { entries: [], total: 0 }
-      const lines = readFileSync(auditPath, 'utf8').split('\n').filter(Boolean)
-      const total = lines.length
-      const cap = Math.max(1, Math.min(500, Number(limit) || 100))
-      const skip = Math.max(0, Number(offset) || 0)
-      const end = Math.max(0, total - skip)
-      const start = Math.max(0, end - cap)
-      const entries = []
-      for (let i = end - 1; i >= start; i -= 1) {
-        try { entries.push(JSON.parse(lines[i])) } catch {}
+    return enqueueAudit(async () => {
+      try {
+        const raw = await readFile(auditPath, 'utf8')
+        const lines = raw.split('\n').filter(Boolean)
+        const total = lines.length
+        const cap = Math.max(1, Math.min(500, Number(limit) || 100))
+        const skip = Math.max(0, Number(offset) || 0)
+        const end = Math.max(0, total - skip)
+        const start = Math.max(0, end - cap)
+        const entries = []
+        for (let i = end - 1; i >= start; i -= 1) {
+          try { entries.push(JSON.parse(lines[i])) } catch {}
+        }
+        return { entries, total }
+      } catch {
+        return { entries: [], total: 0 }
       }
-      return { entries, total }
-    } catch {
-      return { entries: [], total: 0 }
-    }
+    })
   }
 
   function clearAudit() {
     if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { code: 'bot/read-only' })
-    try { unlinkSync(auditPath) } catch {}
-    return true
+    auditPending.length = 0
+    writesSinceRotate = 0
+    return enqueueAudit(async () => {
+      try { await rm(auditPath, { force: true }) } catch {}
+      return true
+    })
+  }
+
+  function dispose() {
+    tokenChangeListeners.clear()
+    return Promise.all([auditQueue, tokenWriteQueue]).then(() => {})
   }
 
   return {
@@ -800,12 +952,16 @@ export function createApiAuth(rt) {
     revokeToken,
     listTokens,
     tokenById,
+    reloadTokens,
+    onTokenChange,
     authenticate,
     checkRateLimit,
     acquireRunSlot,
     recordAudit,
     readAudit,
     clearAudit,
+    flushAudit,
+    dispose,
     paths: { configPath, tokensPath, auditPath },
   }
 }
