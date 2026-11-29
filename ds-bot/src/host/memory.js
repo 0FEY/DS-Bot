@@ -26,8 +26,9 @@
 // anyway), freezes it anew.
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs'
-import { appendFile, mkdir, rename, truncate, unlink, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readdir, rename, truncate, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
+import { setImmediate as yieldToLoop } from 'node:timers/promises'
 import { HarnessError, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { REPLY_KIND } from './constants.js'
@@ -92,6 +93,7 @@ const FAILED = 'memory/failed'
 const EMPTY = 'memory/empty'
 const NEWS_TEXT_MAX = 160
 const SNAPSHOT_PRUNE_MS = 30 * 60_000
+const SNAPSHOT_PRUNE_BATCH = 8
 // The re-add guard: an entry memory dropped is not silently re-added within this
 // window. The scan reads back from the end of each log until a row older than the
 // window turns up, bounded in bytes so a large log stays a bounded read.
@@ -844,14 +846,19 @@ export function install(rt) {
 
   // A change that was interrupted is finished when the host starts, and orphaned
   // snapshots from settled tasks or retired segments are pruned once loaded.
+  let snapshotPruneStopped = false
+  const pruneInBackground = () => pruneSnapshots().catch(error => rt.warn('ds-bot: memory snapshot cleanup failed: %s', error))
   ctx.effect(() => {
     void rt.load().then(async () => {
       await recover()
-      pruneSnapshots()
+      await pruneInBackground()
     }).catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
-    const timer = setInterval(() => pruneSnapshots(), SNAPSHOT_PRUNE_MS)
+    const timer = setInterval(() => void pruneInBackground(), SNAPSHOT_PRUNE_MS)
     timer.unref?.()
-    return () => clearInterval(timer)
+    return () => {
+      snapshotPruneStopped = true
+      clearInterval(timer)
+    }
   }, 'ds-bot: memory recovery')
 
   // Checked when the write runs: a Bot or group chat deleted after the write was
@@ -1207,7 +1214,7 @@ export function install(rt) {
       if (!existsSync(dir)) {
         mainCache.delete(dir)
         recallCache.delete(dir)
-        pruneSnapshots()
+        await pruneSnapshots()
         return
       }
       const name = `${safeId(botId)}-${new Date().toISOString().replace(/[:.]/g, '-')}`
@@ -1216,7 +1223,7 @@ export function install(rt) {
       mainCache.delete(dir)
       recallCache.delete(dir)
       tailsRead.delete(join(dir, 'journal.jsonl'))
-      pruneSnapshots()
+      await pruneSnapshots()
       // The memory is in the archive from here: a log row that cannot be written must not
       // hide where it went, which the privacy guard needs to keep a private archive closed.
       await journalRow({ id: randomUUID(), time: nextRowTime(), op: 'archive', scope: scopeKey(ownScope(botId)), actor: 'user', actorName: 'user', botName: bot?.name, to: `archive/${name}` })
@@ -1247,7 +1254,7 @@ export function install(rt) {
       if (!existsSync(dir)) {
         mainCache.delete(dir)
         recallCache.delete(dir)
-        pruneSnapshots()
+        await pruneSnapshots()
         return
       }
       const name = `group-${safeId(room.id)}-${new Date().toISOString().replace(/[:.]/g, '-')}`
@@ -1256,7 +1263,7 @@ export function install(rt) {
       mainCache.delete(dir)
       recallCache.delete(dir)
       tailsRead.delete(join(dir, 'journal.jsonl'))
-      pruneSnapshots()
+      await pruneSnapshots()
       await journalRow({ id: randomUUID(), time: nextRowTime(), op: 'archive', scope: scopeKey(groupScope(room.id)), actor: 'user', actorName: 'user', groupName: room.name, to: `archive/${name}` })
     }).catch(error => rt.warn('ds-bot: memory of group %s not archived: %s', room.name, error))
   }
@@ -1518,10 +1525,7 @@ export function install(rt) {
     try { unlinkSync(snapshotPath(sessionId)) } catch { /* none saved */ }
     try { unlinkSync(seenPath(sessionId)) } catch { /* none saved */ }
   }
-  // Removes orphaned snapshot and `.seen` files left behind by settled background
-  // tasks, archived segments, removed group members, or deleted Bots/groups.
-  function pruneSnapshots() {
-    if (rt.readOnly() !== undefined || rt.hasLoaded?.() === false) return 0
+  function liveSnapshotIds() {
     const live = new Set()
     const liveRaw = new Set()
     const keep = (sid) => {
@@ -1551,28 +1555,42 @@ export function install(rt) {
       keep(oldSid)
       keep(sw?.next)
     }
-    contextRuntime.prune(liveRaw)
-    rt.pruneLocalAgentSessions?.(liveRaw)
+    return { live, liveRaw }
+  }
+
+  const canPruneSnapshots = () => !snapshotPruneStopped && rt.hasLoaded?.() !== false && rt.readOnly() === undefined
+    && (rt.teamWriteAccess === undefined || rt.teamWriteAccess() !== undefined)
+
+  // Snapshot writes are synchronous. Keep the live check and removal in the same
+  // turn so a session that becomes active between batches keeps its frozen memory.
+  async function pruneSnapshots() {
+    if (!canPruneSnapshots()) return 0
     const dir = join(root, 'snapshots')
-    let entries
-    try {
-      entries = readdirSync(dir)
-    } catch {
-      entries = []
-    }
+    const entries = await readdir(dir).catch(() => [])
+    if (!canPruneSnapshots()) return 0
+    let active = liveSnapshotIds()
+    const stemOf = name => name.endsWith('.md') ? name.slice(0, -3) : name.slice(0, -5)
+    const candidates = entries.filter(name => (name.endsWith('.md') || name.endsWith('.seen')) && !active.live.has(stemOf(name)))
     let removed = 0
-    for (const name of entries) {
-      if (!name.endsWith('.md') && !name.endsWith('.seen')) continue
-      const stem = name.endsWith('.md') ? name.slice(0, -3) : name.slice(0, -5)
-      if (live.has(stem)) continue
-      try {
-        unlinkSync(join(dir, name))
-        removed += 1
-      } catch { /* already gone */ }
+    for (let offset = 0; offset < candidates.length; offset += SNAPSHOT_PRUNE_BATCH) {
+      if (offset > 0) {
+        await yieldToLoop()
+        if (!canPruneSnapshots()) return removed
+        active = liveSnapshotIds()
+      }
+      for (const name of candidates.slice(offset, offset + SNAPSHOT_PRUNE_BATCH)) {
+        if (active.live.has(stemOf(name))) continue
+        try {
+          unlinkSync(join(dir, name))
+          removed += 1
+        } catch { /* already gone */ }
+      }
     }
+    contextRuntime.prune(active.liveRaw)
+    rt.pruneLocalAgentSessions?.(active.liveRaw)
     for (const map of [frozen, ownSnapshots, seenTimes, seenAtIds, groupSeen]) {
       for (const sid of map.keys()) {
-        if (!live.has(safeId(sid))) map.delete(sid)
+        if (!active.live.has(safeId(sid))) map.delete(sid)
       }
     }
     return removed
