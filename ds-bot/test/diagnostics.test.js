@@ -967,12 +967,13 @@ test('cleanText redacts query credentials with balanced parens, IPv6 file URIs, 
   )
 
   // Known root matching must not terminate at `?` or `#` on plain paths and leak the filename suffix,
-  // even for single-segment roots like `/workspace`, while preserving host-qualified `file://` and `https://` URIs.
+  // even for single-segment roots like `/workspace`, while preserving host-qualified `file://` and `https://` URIs
+  // (including `;`-delimited path segments) and still redacting braced roots like `{/project}`.
   const knownRootOut = cleanText(
-    'read /Users/Shared/work?secret#file and /workspace?private-note#draft and file://example.test/workspace?ok=1 and https://example.test/workspace?ok=1',
-    { paths: [['/Users/Shared/work', '[workspace]'], ['/workspace', '[workspace]']] },
+    'read /Users/Shared/work?secret#file and /workspace?private-note#draft and {/project} and file://example.test/workspace?ok=1 and https://example.test/path;/workspace?ok=1',
+    { paths: [['/Users/Shared/work', '[workspace]'], ['/workspace', '[workspace]'], ['/project', '[workspace]']] },
   )
-  assert.equal(knownRootOut, 'read [path] and [path] and file://[path]?ok=1 and https://example.test/workspace?ok=1')
+  assert.equal(knownRootOut, 'read [path] and [path] and {[workspace]} and file://[path]?ok=1 and https://example.test/path;/workspace?ok=1')
   assert.doesNotMatch(knownRootOut, /secret|private-note|draft/)
 
   // URL-encoded short private Bot name in a route segment is redacted even on non-private logs.

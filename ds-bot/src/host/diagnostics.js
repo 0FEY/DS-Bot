@@ -430,10 +430,28 @@ const pathEnd = (text, pos, index) => {
   return /[\s"'`()\]{},;:.<>|[]/.test(ch)
 }
 const windowsPath = value => /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
+const AUTHORITY_URI_RE = /\b([a-z][a-z0-9+.-]{1,30}):\/\/([^\s"'`()<>{}]+)/gi
+const authorityUriSpans = (text) => {
+  const spans = []
+  AUTHORITY_URI_RE.lastIndex = 0
+  for (const match of text.matchAll(AUTHORITY_URI_RE)) {
+    const scheme = match[1].toLowerCase()
+    const rest = match[2]
+    // Direct local file URIs (`file:///path`) have an empty authority and ARE eligible
+    // for known-root labeling (`file://[home-base]/x`); all other URIs (HTTP/HTTPS,
+    // host-qualified `file://host/path`, `file://[::1]/path`) carry an authority and
+    // must never have path segments rewritten inside them by known-root substitution.
+    if (scheme === 'file' && rest.startsWith('/')) continue
+    spans.push([match.index, match.index + match[0].length])
+  }
+  return spans
+}
+
 const replacePathSpelling = (text, needle, label) => {
   const foldCase = windowsPath(needle) || process.platform !== 'linux'
   const haystack = foldCase ? text.toLowerCase() : text
   const sought = foldCase ? needle.toLowerCase() : needle
+  const uriSpans = text.includes('://') ? authorityUriSpans(text) : []
   let out = ''
   let at = 0
   while (at <= text.length - needle.length) {
@@ -442,10 +460,7 @@ const replacePathSpelling = (text, needle, label) => {
     const end = pos + needle.length
     const nextChar = text[end]
     const isDirectFileUri = pos >= 7 && text.slice(pos - 7, pos).toLowerCase() === 'file://'
-    if (!isDirectFileUri && !candidateBoundary(text, pos)) {
-      // Do not rewrite path segments inside URIs with authorities (such as
-      // `file://example.test/workspace?ok=1` or `https://example.test/workspace?ok=1`);
-      // `redactFileUris` handles `file://` URIs cleanly while preserving safe query params.
+    if (uriSpans.length > 0 && overlapsSpan(uriSpans, pos, end)) {
       out += text.slice(at, end)
       at = end
       continue
