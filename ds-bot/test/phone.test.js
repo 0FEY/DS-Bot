@@ -222,7 +222,7 @@ test('the host enforces a default-deny browser allowlist across every channel ro
     ...gatedRoutes,
     'connector-add', 'connector-remove', 'connector-set', 'connector-import', 'connector-import-scan', 'connector-cancel',
     'secret-encrypt', 'secret-decrypt', 'secret-unlock', 'secret-store',
-    'provider-models', 'provider-models-save',
+    'provider-models', 'provider-save', 'provider-detail', 'provider-add', 'provider-key', 'provider-remove',
     'im-add', 'im-update', 'im-remove', 'im-pair', 'im-unpair', 'im-chat', 'im-retry', 'im-login-start', 'im-login-wait',
     'local-agents', 'local-agent-models', 'local-agent-refresh', 'local-agent-add', 'local-agent-update', 'local-agent-remove',
     'mail-account-add', 'mail-account-remove', 'mail-rule-set', 'mail-send-answer', 'mail-sign-in-code',

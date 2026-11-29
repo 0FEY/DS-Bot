@@ -290,15 +290,20 @@ test('a DSH page that left the ledger falls back to Overview', () => {
   assert.ok(!drawn.some(([name]) => name === 'settings.section'))
 })
 
-test('DSH\'s Models page is Models → Advanced settings, with a way back', () => {
-  const page = dialog({ page: 'models', id: 'advanced' })
-  assert.ok(page.drawn.some(([name, only]) => name === 'settings.section' && only === 'models'))
-  const [back] = walk(page.tree, node => node.type === 'button' && node.props['aria-label'] === 'Back to models')
-  back.props.onClick()
-  assert.deepEqual(page.calls, [['models']])
-  const providersOf = tree => walk(tree, node => typeof node.type === 'function' && node.type.name === 'ProvidersPage')[0]
-  assert.equal(typeof providersOf(dialog({ page: 'models' }).tree).props.advanced, 'function')
-  assert.equal(providersOf(dialog({ page: 'models', sections: [] }).tree).props.advanced, null)
+test('a model provider opens one level into Models, with a way back; DS Bot edits it, not DSH\'s page', () => {
+  for (const route of ['provider:relay', 'new:openrouter', 'custom', 'add']) {
+    const page = dialog({ page: 'models', id: route })
+    const [editor] = walk(page.tree, node => typeof node.type === 'function' && node.type.name === 'ProviderPage')
+    assert.equal(editor?.props.route, route)
+    assert.ok(!page.drawn.some(([name, only]) => name === 'settings.section' && only === 'models'))
+    const [back] = walk(page.tree, node => node.type === 'button' && node.props['aria-label'] === 'Back to models')
+    back.props.onClick()
+    assert.deepEqual(page.calls, [['models']])
+  }
+  // The old Advanced settings link lands on the providers list.
+  const legacy = dialog({ page: 'models', id: 'advanced' })
+  assert.ok(walk(legacy.tree, node => typeof node.type === 'function' && node.type.name === 'ProvidersPage').length > 0)
+  assert.ok(!legacy.drawn.some(([name, only]) => name === 'settings.section' && only === 'models'))
 })
 
 test('DSH\'s Plugins page is Plugins → Engine plugins, with a way back', () => {

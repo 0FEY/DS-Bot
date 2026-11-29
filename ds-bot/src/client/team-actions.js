@@ -307,7 +307,8 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     setProviderKey: (provider, value) => after(call('provider-key', { provider, value })),
     addProvider: body => after(call('provider-add', body)),
     providerModels: body => call('provider-models', body),
-    saveProviderModels: body => call('provider-models-save', body),
+    providerDetail: (provider, options) => call('provider-detail', { provider, ...options }),
+    saveProvider: body => after(call('provider-save', body)),
     removeProvider: provider => after(call('provider-remove', { provider })),
     // After a failed turn: the Bot answers the user's last unanswered message, which is never sent again.
     resume: botId => after(call('resume', { botId })),

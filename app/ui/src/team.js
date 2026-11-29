@@ -1292,6 +1292,8 @@ export function createTeam() {
     setProviderKey: (provider, value) => after(call('provider-key', { provider, value })),
     addProvider: body => after(call('provider-add', body)),
     providerModels: body => call('provider-models', body),
+    providerDetail: (provider, options) => call('provider-detail', { provider, ...options }),
+    saveProvider: body => after(call('provider-save', body)),
     removeProvider: provider => after(call('provider-remove', { provider })),
     openModels: () => actions.openSettings('models'),
     hasRightSidebar: () => true,
