@@ -114,6 +114,39 @@ export function install(rt) {
     mutationQueue = run.catch(() => {})
     return run
   }
+  // Stage -> snapshot -> revert happens synchronously inside store.js's serialized
+  // write step so concurrent `rt.save()` callers and live readers never observe or
+  // flush uncommitted capability mutations (#2576). Test doubles whose `rt.save()`
+  // ignores `stage`/`commit` still commit cleanly after `rt.save` resolves.
+  const commitMutation = async ({ apply, rollback }) => {
+    let applied = false
+    const stage = () => {
+      if (applied) return rollback
+      applied = true
+      apply()
+      return () => {
+        if (!applied) return
+        applied = false
+        rollback()
+      }
+    }
+    const commit = () => {
+      if (!applied) {
+        applied = true
+        apply()
+      }
+    }
+    try {
+      await rt.save({ required: true, stage, commit })
+    } catch (error) {
+      if (applied) {
+        applied = false
+        rollback()
+      }
+      throw error
+    }
+    commit()
+  }
   const ensureLibrary = () => {
     state.capabilities ??= { items: {} }
     state.capabilities.items ??= {}
@@ -288,7 +321,6 @@ export function install(rt) {
     // Validate the full capability payload BEFORE consuming any one-time secret-ref handles.
     buildItemInput(input, options)
     const { body: resolvedBody, createdSecrets } = await consumeSecretRefsInBody(input, options)
-    const items = ensureLibrary()
     let item
     let nextOwned = []
     // `previous` is re-read here, inside the serialized section and after the
@@ -296,22 +328,25 @@ export function install(rt) {
     // before that await is not the state this write commits against.
     let previous
     try {
+      writeCheck()
       ;({ item, previous } = buildItemInput(resolvedBody, options))
       const referenced = referencedSecretNames(item)
       const keptOwned = (previous?.ownedSecrets ?? []).filter(secretName => referenced.has(secretName))
       nextOwned = [...new Set([...keptOwned, ...createdSecrets])]
       if (nextOwned.length > 0) item.ownedSecrets = nextOwned
-      items[item.name] = item
-      // A save the store skips (read-only mid-flight) or fails must surface here:
-      // a quiet success is how detach-and-save mutations used to vanish (#2576).
-      await rt.save({ required: true })
+      // A save the store skips (read-only mid-flight) or fails must surface here
+      // without exposing uncommitted edits to concurrent `rt.save()` callers (#2576).
+      await commitMutation({
+        apply: () => { ensureLibrary()[item.name] = item },
+        rollback: () => {
+          const lib = ensureLibrary()
+          if (lib[item.name] === item) {
+            if (previous !== undefined) lib[item.name] = previous
+            else delete lib[item.name]
+          }
+        },
+      })
     } catch (error) {
-      // Identity rollback: restore only when the library still holds exactly
-      // this write's item, so a change made after it is never clobbered.
-      if (item?.name && items[item.name] === item) {
-        if (previous !== undefined) items[item.name] = previous
-        else delete items[item.name]
-      }
       for (const secretName of createdSecrets) {
         await rt.secretEndpoint('secret-delete', { name: secretName }).catch(() => {})
       }
@@ -331,46 +366,42 @@ export function install(rt) {
     const item = own(items, String(name ?? ''))
     if (!item) throw new Error(`No capability named ${name}.`)
     if (!ui) editCheck(item, botId, 'delete')
-    // Snapshot the attachment lists for the rollback: a write the store cannot
-    // land must not leave memory claiming the capability is gone (#2576).
-    const packItems = new Map(Object.values(items).filter(pack => pack.kind === 'pack').map(pack => [pack, pack.items]))
-    const botLists = new Map(Object.values(state.bots).map(bot => [bot, [bot.capabilities, bot.packs]]))
-    delete items[item.name]
-    const packAfter = new Map()
-    for (const pack of Object.values(items)) if (pack.kind === 'pack') {
-      pack.items = (pack.items ?? []).filter(child => child !== item.name)
-      packAfter.set(pack, pack.items)
-    }
-    const botAfter = new Map()
-    for (const bot of Object.values(state.bots)) {
-      bot.capabilities = (bot.capabilities ?? []).filter(attached => attached !== item.name)
-      bot.packs = (bot.packs ?? []).filter(attached => attached !== item.name)
-      botAfter.set(bot, [bot.capabilities, bot.packs])
-    }
-    try {
-      await rt.save({ required: true })
-    } catch (error) {
-      if (own(items, item.name) === undefined) items[item.name] = item
-      for (const [pack, before] of packItems) {
-        if (pack.items === packAfter.get(pack)) pack.items = before
-      }
-      let packsRestored = false
-      for (const [bot, [capabilities, packs]] of botLists) {
-        const after = botAfter.get(bot)
-        if (bot.capabilities === after?.[0]) bot.capabilities = capabilities
-        if (bot.packs === after?.[1]) {
-          bot.packs = packs
-          packsRestored = true
+    let snapshot
+    await commitMutation({
+      apply: () => {
+        const lib = ensureLibrary()
+        const packBefore = new Map()
+        const packAfter = new Map()
+        const botBefore = new Map()
+        const botAfter = new Map()
+        delete lib[item.name]
+        for (const pack of Object.values(lib)) if (pack.kind === 'pack') {
+          packBefore.set(pack, pack.items)
+          pack.items = (pack.items ?? []).filter(child => child !== item.name)
+          packAfter.set(pack, pack.items)
         }
-      }
-      // The rollback restores catalog attachments the scoped-tool scope reads
-      // (packs decide hasPacks → use_pack/drop_pack visibility): re-sync so the
-      // tools the memory rollback brings back are actually served again.
-      if (packsRestored) {
-        try { rt.syncScopedTools?.() } catch (syncError) { rt.warn('ds-bot: scoped-tool sync after a rolled-back capability delete failed: %s', syncError) }
-      }
-      throw error
-    }
+        for (const bot of Object.values(state.bots)) {
+          botBefore.set(bot, [bot.capabilities, bot.packs])
+          bot.capabilities = (bot.capabilities ?? []).filter(attached => attached !== item.name)
+          bot.packs = (bot.packs ?? []).filter(attached => attached !== item.name)
+          botAfter.set(bot, [bot.capabilities, bot.packs])
+        }
+        snapshot = { lib, packBefore, packAfter, botBefore, botAfter }
+      },
+      rollback: () => {
+        if (!snapshot) return
+        const { lib, packBefore, packAfter, botBefore, botAfter } = snapshot
+        if (own(lib, item.name) === undefined) lib[item.name] = item
+        for (const [pack, before] of packBefore) {
+          if (pack.items === packAfter.get(pack)) pack.items = before
+        }
+        for (const [bot, [capabilities, packs]] of botBefore) {
+          const after = botAfter.get(bot)
+          if (bot.capabilities === after?.[0]) bot.capabilities = capabilities
+          if (bot.packs === after?.[1]) bot.packs = packs
+        }
+      },
+    })
     for (const owned of item.ownedSecrets ?? []) {
       await rt.secretEndpoint('secret-delete', { name: owned }).catch(() => {})
     }
@@ -396,7 +427,63 @@ export function install(rt) {
       droppedSecrets.map(name => rt.secretEndpoint('secret-delete', { name }).catch(() => {})),
     )
   }
-  const changeAttachment = async (endpoint, { name, bot: targetRef, mode }, callerId) => {
+  // Validation, existence/permission checks, mutation, and persistence all run inside
+  // the same serialized critical section so concurrent delete + attach can never leave
+  // a dangling attachment in state.json (#2576).
+  const applyAttachment = async (bot, name, attached, mode = 'always') => {
+    if (!['always', 'catalog'].includes(mode)) throw new Error('Capability mode must be always or catalog.')
+    const hadCapabilities = Object.hasOwn(bot, 'capabilities')
+    const hadPacks = Object.hasOwn(bot, 'packs')
+    const prevCapabilities = bot.capabilities
+    const prevPacks = bot.packs
+    const beforeCapabilities = prevCapabilities ?? []
+    const beforePacks = prevPacks ?? []
+    const wasEmpty = beforeCapabilities.length === 0
+    const nextCapabilities = beforeCapabilities.filter(entry => entry !== name)
+    const nextPacks = beforePacks.filter(entry => entry !== name)
+    if (attached) (mode === 'catalog' ? nextPacks : nextCapabilities).push(name)
+    // Nothing changed: identical tier contents in the same order. No save either —
+    // a no-op detach must not claim success, and a no-op save must not freeze the
+    // caller into thinking a write it needed has landed.
+    const changed = JSON.stringify(beforeCapabilities) !== JSON.stringify(nextCapabilities) || JSON.stringify(beforePacks) !== JSON.stringify(nextPacks)
+    if (changed) {
+      await commitMutation({
+        apply: () => {
+          bot.capabilities = nextCapabilities
+          bot.packs = nextPacks
+        },
+        rollback: () => {
+          if (bot.capabilities === nextCapabilities) {
+            if (hadCapabilities) bot.capabilities = prevCapabilities
+            else delete bot.capabilities
+          }
+          if (bot.packs === nextPacks) {
+            if (hadPacks) bot.packs = prevPacks
+            else delete bot.packs
+          }
+        },
+      })
+    }
+    const capabilities = bot.capabilities ?? []
+    const packs = bot.packs ?? []
+    // Packs still attached to this Bot whose items include the detached name:
+    // the capability stays mounted through the always-on ones, or stays
+    // available through the catalog-only ones — the caller must disclose both
+    // instead of reporting a clean detach (#2576).
+    const inherited = entry => {
+      if (entry === name) return false
+      const pack = own(library(), entry)
+      return pack?.kind === 'pack' && (pack.items ?? []).includes(name)
+    }
+    const inheritedVia = attached ? [] : [...new Set(capabilities)].filter(inherited)
+    const inheritedViaCatalog = attached ? [] : [...new Set(packs)].filter(inherited)
+    if (wasEmpty && capabilities.length > 0) {
+      await trackBotAgents(bot)
+      void scheduleReconcile()
+    }
+    return { capabilities, packs, changed, inheritedVia, inheritedViaCatalog }
+  }
+  const changeAttachment = async (endpoint, { name, bot: targetRef, mode }, callerId) => serializeMutation(async () => {
     await rt.load()
     writeCheck()
     const caller = rt.botOf(callerId)
@@ -407,66 +494,8 @@ export function install(rt) {
     if (target.id !== caller.id && !rt.isMain(callerId)) throw new Error('Only a Main Bot can change another Bot’s capabilities.')
     const item = own(ensureLibrary(), String(name ?? ''))
     if (!item) throw new Error(`No capability named ${name}.`)
-    const result = await setAttached(target, item.name, endpoint === 'attach', mode)
+    const result = await applyAttachment(target, item.name, endpoint === 'attach', mode)
     return { bot: target.name, attached: endpoint === 'attach', changed: result.changed, inheritedVia: result.inheritedVia, inheritedViaCatalog: result.inheritedViaCatalog }
-  }
-  // Changes one name against the saved list, so two quick changes both land.
-  // The save is required and the mutation rolls back when it cannot land: a
-  // skipped write used to report success while nothing persisted, leaving the
-  // mount in place and state.json frozen (#2576).
-  const setAttached = async (bot, name, attached, mode = 'always') => serializeMutation(async () => {
-    if (!['always', 'catalog'].includes(mode)) throw new Error('Capability mode must be always or catalog.')
-    bot.capabilities ??= []
-    bot.packs ??= []
-    const beforeCapabilities = bot.capabilities
-    const beforePacks = bot.packs
-    const wasEmpty = bot.capabilities.length === 0
-    bot.capabilities = bot.capabilities.filter(entry => entry !== name)
-    bot.packs = bot.packs.filter(entry => entry !== name)
-    if (attached) bot[mode === 'catalog' ? 'packs' : 'capabilities'].push(name)
-    const afterCapabilities = bot.capabilities
-    const afterPacks = bot.packs
-    // Nothing changed: identical tier contents in the same order. No save either —
-    // a no-op detach must not claim success, and a no-op save must not freeze the
-    // caller into thinking a write it needed has landed.
-    const changed = JSON.stringify(beforeCapabilities) !== JSON.stringify(afterCapabilities) || JSON.stringify(beforePacks) !== JSON.stringify(afterPacks)
-    if (changed) {
-      try {
-        await rt.save({ required: true })
-      } catch (error) {
-        // Identity rollback: restore only when nothing else changed the lists since,
-        // so concurrent attachments made after this one are never clobbered.
-        if (bot.capabilities === afterCapabilities) bot.capabilities = beforeCapabilities
-        let packsRestored = false
-        if (bot.packs === afterPacks) {
-          bot.packs = beforePacks
-          packsRestored = true
-        }
-        // The rollback restores catalog attachments the scoped-tool scope reads
-        // (packs decide hasPacks → use_pack/drop_pack visibility): re-sync so
-        // the tools the memory rollback brings back are actually served again.
-        if (packsRestored) {
-          try { rt.syncScopedTools?.() } catch (syncError) { rt.warn('ds-bot: scoped-tool sync after a rolled-back capability change failed: %s', syncError) }
-        }
-        throw error
-      }
-    }
-    // Packs still attached to this Bot whose items include the detached name:
-    // the capability stays mounted through the always-on ones, or stays
-    // available through the catalog-only ones — the caller must disclose both
-    // instead of reporting a clean detach (#2576).
-    const inherited = entry => {
-      if (entry === name) return false
-      const pack = own(library(), entry)
-      return pack?.kind === 'pack' && (pack.items ?? []).includes(name)
-    }
-    const inheritedVia = attached ? [] : [...new Set(bot.capabilities)].filter(inherited)
-    const inheritedViaCatalog = attached ? [] : [...new Set(bot.packs)].filter(inherited)
-    if (wasEmpty && bot.capabilities.length > 0) {
-      await trackBotAgents(bot)
-      void scheduleReconcile()
-    }
-    return { capabilities: bot.capabilities, packs: bot.packs, changed, inheritedVia, inheritedViaCatalog }
   })
 
   const statusSet = (botId, itemName, sessionId, status) => {
@@ -860,32 +889,30 @@ export function install(rt) {
       if (!item || item.kind !== 'mcp' || item.transport !== 'stdio') throw new Error(`No unapproved stdio MCP named ${body.name}.`)
       const beforeApproved = item.approved
       const beforeUpdatedAt = item.updatedAt
-      item.approved = true
-      item.updatedAt = Date.now()
-      const nextUpdatedAt = item.updatedAt
-      try {
-        await rt.save({ required: true })
-      } catch (error) {
-        // Identity rollback: restore only when the library still holds this
-        // item untouched since the write, so a change made after it is never
-        // clobbered.
-        if (own(items, item.name) === item && item.updatedAt === nextUpdatedAt) {
-          item.approved = beforeApproved
-          item.updatedAt = beforeUpdatedAt
-        }
-        throw error
-      }
+      const nextUpdatedAt = Date.now()
+      await commitMutation({
+        apply: () => {
+          item.approved = true
+          item.updatedAt = nextUpdatedAt
+        },
+        rollback: () => {
+          if (own(ensureLibrary(), item.name) === item && item.updatedAt === nextUpdatedAt) {
+            item.approved = beforeApproved
+            item.updatedAt = beforeUpdatedAt
+          }
+        },
+      })
       return item
     })
-    if (endpoint === 'bot-capability') {
+    if (endpoint === 'bot-capability') return serializeMutation(async () => {
       await rt.load()
       writeCheck()
       const bot = rt.botOf(String(body.botId ?? ''))
       if (!bot) throw new Error('Unknown Bot')
       const name = String(body.name ?? '')
-      if (!own(library(), name)) throw new Error(`No capability named ${name}.`)
-      return setAttached(bot, name, body.attached === true, body.mode)
-    }
+      if (!own(ensureLibrary(), name)) throw new Error(`No capability named ${name}.`)
+      return applyAttachment(bot, name, body.attached === true, body.mode)
+    })
     throw new Error('Unknown capability operation.')
   }
   let secretsRev = 0

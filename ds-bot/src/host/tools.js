@@ -31,6 +31,52 @@ import { BUILTIN_PACKS, install as installBuiltinPacks } from './builtin-packs.j
 export const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
 export const GROUP_REF = { type: 'string', required: true, description: 'Exact group chat name from list_bots' }
 
+function clonePlainJson(value, seen = new WeakSet()) {
+  if (value === null || typeof value !== 'object') return value
+  if (seen.has(value)) return undefined
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      const out = []
+      for (const item of value) {
+        if (typeof item === 'function' || typeof item === 'symbol') continue
+        out.push(clonePlainJson(item, seen))
+      }
+      return out
+    }
+    const out = {}
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry === undefined || typeof entry === 'function' || typeof entry === 'symbol') continue
+      const cloned = clonePlainJson(entry, seen)
+      if (cloned !== undefined) out[key] = cloned
+    }
+    return out
+  } finally {
+    seen.delete(value)
+  }
+}
+
+function detachParameters(parameters) {
+  if (parameters === null || typeof parameters !== 'object') return parameters
+  try {
+    return structuredClone(parameters)
+  } catch {
+    // Non-cloneable schema properties (e.g. helper functions/symbols) must still
+    // produce a detached copy instead of leaking the host's live mutable object.
+    return clonePlainJson(parameters)
+  }
+}
+
+export function projectToolSchemaEntry(entry) {
+  if (entry === null || typeof entry !== 'object' || typeof entry.name !== 'string') return undefined
+  return {
+    name: entry.name,
+    description: entry.description,
+    parameters: detachParameters(entry.parameters),
+    ...(entry.deferLoading === true ? { deferLoading: true } : {}),
+  }
+}
+
 // The model-facing tool schemas an Agent is served, enumerated through whichever
 // API the host's tools service offers: `tools.schemas(scope)` on DSH up to
 // 0.2.2, `tools.getAll(scope)` since 0.2.3-alpha.1 renamed it (the entries of
@@ -64,20 +110,35 @@ export function toolSchemasOf(ctx, agent) {
   // the projected schema is detached from the host's live definition: callers
   // compare and re-register these, so they must not alias or leak a mutable
   // parameters object another fiber rewrites.
-  return entries
-    .filter(entry => entry !== null && typeof entry === 'object' && typeof entry.name === 'string')
-    .map((entry) => {
-      let parameters = entry.parameters
-      if (parameters !== null && typeof parameters === 'object') {
-        try { parameters = structuredClone(parameters) } catch { parameters = entry.parameters }
-      }
-      return {
-        name: entry.name,
-        description: entry.description,
-        parameters,
-        ...(entry.deferLoading === true ? { deferLoading: true } : {}),
-      }
-    })
+  const projected = []
+  for (const entry of entries) {
+    const schema = projectToolSchemaEntry(entry)
+    if (schema !== undefined) projected.push(schema)
+  }
+  return projected
+}
+
+// Probe a finite set of tool names through `tools.get(name, agent)` when bulk
+// enumeration is unavailable (e.g. a PTC-rooted host whose bulk list exposes
+// only `run_code`), preserving per-Agent scoping and restrictions (#2553).
+export function toolSchemasByName(ctx, agent, names) {
+  const get = typeof ctx?.tools?.get === 'function' ? name => ctx.tools.get(name, agent)
+    : typeof agent?.ctx?.tools?.get === 'function' ? name => agent.ctx.tools.get(name, agent)
+      : undefined
+  if (get === undefined) return undefined
+  const projected = []
+  for (const name of names ?? []) {
+    if (typeof name !== 'string' || name === '') continue
+    let entry
+    try {
+      entry = get(name)
+    } catch {
+      return undefined
+    }
+    const schema = projectToolSchemaEntry(entry)
+    if (schema !== undefined) projected.push(schema)
+  }
+  return projected
 }
 const BLOCKING_QUESTION_TOOL = 'ask_user_question'
 const GOAL_TOOLS = ['create_goal', 'update_goal', 'get_goal']
@@ -1897,7 +1958,7 @@ export function install(rt) {
     }
     if (!wanted) return
     if (held === undefined) {
-      held = { agent, relay: relayOnly, tools: false, restricted: false, disposers: [], unlisted: new Set() }
+      held = { agent, relay: relayOnly, tools: false, hiddenChecked: false, hiddenDenied: new Set(), hiddenPending: new Set(), disposers: [], unlisted: new Set() }
       scoped.set(id, held)
       agent.ctx?.effect?.(() => () => { if (scoped.get(id) === held) unscope(id) })
     }
@@ -2293,6 +2354,15 @@ export function install(rt) {
       for (const held of scoped.values()) {
         if (held.agent === undefined) continue
         try { rt.refreshShellShadows?.(held.agent) } catch (error) { rt.warn('ds-bot: shell shadow refresh failed: %s', error) }
+        if (rt.isBotSession(held.agent.session?.id) && typeof held.agent.ctx?.tools?.restrict === 'function'
+          && (held.hiddenChecked !== true || (held.hiddenPending?.size ?? 0) > 0)) {
+          try {
+            const served = held.hiddenChecked !== true
+              ? (() => { const schemas = toolSchemasOf(ctx, held.agent); return schemas === undefined ? undefined : new Set(schemas.map(schema => schema.name)) })()
+              : undefined
+            maskHiddenTools(held.agent, held, served)
+          } catch (error) { rt.warn('ds-bot: hidden tool mask failed: %s', error) }
+        }
         try { maskTaskGlobalTools(held.agent, held) } catch (error) { rt.warn('ds-bot: task tool mask failed: %s', error) }
         try { maskConnectorTools(held.agent, held) } catch (error) { rt.warn('ds-bot: connector mask failed: %s', error) }
         try { maskPluginTools(held.agent, held) } catch (error) { rt.warn('ds-bot: plugin mask failed: %s', error) }
@@ -2306,39 +2376,52 @@ export function install(rt) {
     }
   }
 
+  const maskingHidden = new WeakSet()
   const maskHiddenTools = (agent, held, served) => {
-    // Exact-name denials fail closed when the host cannot enumerate what the Agent
-    // serves (#2553): the hidden groups are denied whole, and names nothing offers —
-    // or the Agent's own scope registrations, which restriction cannot mask — fail
-    // one at a time without effect instead of skipping the mask entirely.
+    if (maskingHidden.has(agent)) return
+    if (typeof agent?.ctx?.tools?.restrict !== 'function') return
+    const denied = (held.hiddenDenied ??= new Set())
+    const pending = (held.hiddenPending ??= new Set())
+    const initial = held.hiddenChecked !== true
+    if (!initial && pending.size === 0) return
+    // Track actually-applied restrictions per tool name and retry only failed
+    // targets instead of a coarse boolean latch (#2553): if every restrict()
+    // call throws (even when enumerable), or one group lands while another
+    // fails under PTC, every unmasked target stays in `hiddenPending` for retry
+    // while already-masked Agents keep the zero-schema-read fast path.
     const groups = HIDDEN_TOOL_GROUPS
-      .map(group => (served === undefined ? [...group] : group.filter(name => served.has(name))))
+      .map(group => group.filter(name => !denied.has(name) && !held.added?.has(name)
+        && (initial ? (served === undefined || served.has(name)) : pending.has(name))))
       .filter(group => group.length > 0)
+    held.hiddenChecked = true
     if (groups.length === 0) return
-    // The latch sets only after a restriction actually lands: latching before
-    // the loop let a first call whose restrict() all threw (a host mid-scope
-    // swap) mark the Agent masked while nothing was — permanently, since the
-    // latch keeps every later call out. When the enumeration is known, any
-    // denial the filter kept is one the host serves, so the latch holds even if
-    // a register-time hiccup throws; a blind deny latches only once one
-    // restriction applied.
-    let applied = false
-    for (const deny of groups) {
-      try {
-        const lift = agent.ctx.tools.restrict({ deny })
-        applied = true
-        if (typeof lift === 'function') held.disposers.push(lift)
-      } catch {
-        for (const name of deny) {
-          try {
-            const lift = agent.ctx.tools.restrict({ deny: [name] })
-            applied = true
-            if (typeof lift === 'function') held.disposers.push(lift)
-          } catch { /* Expected for names in the Agent's own scope. */ }
+    maskingHidden.add(agent)
+    try {
+      for (const deny of groups) {
+        try {
+          const lift = agent.ctx.tools.restrict({ deny })
+          if (typeof lift === 'function') held.disposers.push(lift)
+          for (const name of deny) {
+            denied.add(name)
+            pending.delete(name)
+          }
+        } catch {
+          for (const name of deny) {
+            try {
+              const lift = agent.ctx.tools.restrict({ deny: [name] })
+              if (typeof lift === 'function') held.disposers.push(lift)
+              denied.add(name)
+              pending.delete(name)
+            } catch {
+              // Keep failed names pending so later hideBotUnusedTools / reapplyToolMasks retry them.
+              pending.add(name)
+            }
+          }
         }
       }
+    } finally {
+      maskingHidden.delete(agent)
     }
-    if (served !== undefined || applied) held.restricted = true
   }
 
   const hideBotUnusedTools = (agent) => {
@@ -2351,18 +2434,22 @@ export function install(rt) {
     const id = agent?.session?.id
     const shadows = rt.shadowShells?.(agent) ?? []
     if (shadows.length > 0) {
-      const held = scoped.get(id) ?? { relay: false, tools: false, restricted: false, disposers: [], unlisted: new Set() }
+      const held = scoped.get(id) ?? { relay: false, tools: false, hiddenChecked: false, hiddenDenied: new Set(), hiddenPending: new Set(), disposers: [], unlisted: new Set() }
       held.agent = agent
       held.disposers.push(...shadows)
       scoped.set(id, held)
     }
     if (agent === undefined || !rt.isBotSession(id)) return
-    const held = scoped.get(id) ?? { relay: false, tools: false, restricted: false, disposers: [], unlisted: new Set() }
+    const held = scoped.get(id) ?? { relay: false, tools: false, hiddenChecked: false, hiddenDenied: new Set(), hiddenPending: new Set(), disposers: [], unlisted: new Set() }
     held.agent = agent
     scoped.set(id, held)
-    if (held.restricted !== true && typeof agent.ctx?.tools?.restrict === 'function') {
-      const schemas = toolSchemasOf(ctx, agent)
-      maskHiddenTools(agent, held, schemas === undefined ? undefined : new Set(schemas.map(schema => schema.name)))
+    if (typeof agent.ctx?.tools?.restrict === 'function') {
+      if (held.hiddenChecked !== true) {
+        const schemas = toolSchemasOf(ctx, agent)
+        maskHiddenTools(agent, held, schemas === undefined ? undefined : new Set(schemas.map(schema => schema.name)))
+      } else if ((held.hiddenPending?.size ?? 0) > 0) {
+        maskHiddenTools(agent, held, undefined)
+      }
     }
     maskTaskGlobalTools(agent, held)
     maskConnectorTools(agent, held)
@@ -2688,6 +2775,19 @@ export function install(rt) {
   }
 
   const hiddenToolsFor = id => new Set([...HIDDEN_TOOLS, ...hiddenSessionTools(id)])
+  const scopedToolsOf = (id) => {
+    const held = scoped.get(id)
+    if (held?.added === undefined || held.added.size === 0) return []
+    const hidden = hiddenToolsFor(id)
+    const catalog = new Map([...rt.teamTools, ...(rt.localAgentTools ?? [])].map(def => [def.name, def]))
+    const projected = []
+    for (const name of held.added) {
+      if (hidden.has(name)) continue
+      const schema = projectToolSchemaEntry(catalog.get(name))
+      if (schema !== undefined) projected.push(schema)
+    }
+    return projected
+  }
   Object.assign(rt, {
     pickRoom,
     hideBotUnusedTools,
@@ -2696,6 +2796,7 @@ export function install(rt) {
     hiddenTeamToolsFor,
     hiddenSessionTools,
     hiddenToolsFor,
+    scopedToolsOf,
     addTeamTool,
     removeTeamTool,
     reapplyToolMasks,

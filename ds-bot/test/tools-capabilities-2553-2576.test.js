@@ -13,13 +13,31 @@
 //     (no-op detach, pack-inherited capability).
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fsp from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
+import { Context } from '@deepseek-ai/cordis'
+import { createScope } from '@deepseek-ai/dsh-scope'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createRuntime } from '../index.js'
 import { toolSchemasOf } from '../src/host/tools.js'
 import { install as installLocalAgents } from '../src/host/local-agents/index.js'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
+import { AcpEngine } from '../src/host/local-agents/acp.js'
 import { fakeContext } from './fake-ctx.js'
+
+function patchFsp(method, replace) {
+  const original = fsp[method]
+  fsp[method] = replace(original)
+  syncBuiltinESMExports()
+  return () => {
+    fsp[method] = original
+    syncBuiltinESMExports()
+  }
+}
 
 const team = () => ({
   version: 1,
@@ -608,7 +626,7 @@ test('#2576 concurrent attach/detach mutations serialize and roll back independe
   assert.deepEqual(rt.state.bots.chief.capabilities, ['guide', 'extra'])
 })
 
-test('#2576 a rolled-back catalog detach re-syncs the scoped pack tools', async t => {
+test('#2576 a failed catalog detach never drops bot.packs in memory so scoped pack tools stay served', async t => {
   const env = setup()
   t.after(env.stop)
   const { rt } = env
@@ -618,14 +636,21 @@ test('#2576 a rolled-back catalog detach re-syncs the scoped pack tools', async 
   await rt.changeCapabilityAttachment('attach', { name: 'bundle', mode: 'catalog' }, 'chief')
   assert.deepEqual(rt.state.bots.chief.packs, ['bundle'])
 
-  let syncs = 0
-  const realSync = rt.syncScopedTools
-  rt.syncScopedTools = () => { syncs += 1; return realSync?.() }
-  const realSave = rt.save
-  rt.save = options => (options?.required === true ? Promise.reject(new Error('write skipped')) : realSave(options))
-  await assert.rejects(rt.changeCapabilityAttachment('detach', { name: 'bundle' }, 'chief'))
-  assert.deepEqual(rt.state.bots.chief.packs, ['bundle'], 'the catalog pack is restored')
-  assert.ok(syncs > 0, 'syncScopedTools re-runs so use_pack/drop_pack stay served')
+  const statePath = join(env.home, 'state.json')
+  let packsDuringWrite
+  const restore = patchFsp('writeFile', original => async (path, ...args) => {
+    if (String(path).startsWith(`${statePath}.`)) {
+      packsDuringWrite = [...(rt.state.bots.chief.packs ?? [])]
+      throw Object.assign(new Error('disk write failed'), { code: 'EIO' })
+    }
+    return original(path, ...args)
+  })
+  t.after(restore)
+
+  await assert.rejects(rt.changeCapabilityAttachment('detach', { name: 'bundle' }, 'chief'), /disk write failed/)
+  assert.deepEqual(packsDuringWrite, ['bundle'], 'bot.packs stays committed during async I/O so use_pack/drop_pack are never transiently dropped')
+  assert.deepEqual(rt.state.bots.chief.packs, ['bundle'], 'the catalog pack remains intact after failure')
+  assert.deepEqual(stateFile(env.home).bots.chief.packs, ['bundle'], 'disk keeps the catalog pack')
 })
 
 test('#2576 a catalog-only pack reads as available, not mounted, after a detach', async t => {
@@ -657,4 +682,455 @@ test('#2576 a catalog-only pack reads as available, not mounted, after a detach'
   await rt.changeCapabilityAttachment('attach', { name: 'guide' }, 'chief')
   const mounted = await tool.execute({ name: 'guide' }, exec)
   assert.match(String(mounted), /still mounted/, `an always-on pack keeps it mounted, got: ${mounted}`)
+})
+
+// ---------------------------------------------------------------------------
+// Review round 2 — P1-1..P1-5 + non-blocking detached parameters fallback
+// ---------------------------------------------------------------------------
+
+test('#2576 P1-1 concurrent delete + attach serializes existence checks and leaves no dangling attachment', async t => {
+  const env = setup()
+  t.after(env.stop)
+  const { rt } = env
+  await rt.load()
+  await rt.capabilitySave({ name: 'guide', kind: 'skill', content: 'Instructions' }, { ui: true })
+
+  const statePath = join(env.home, 'state.json')
+  const atDeleteWrite = Promise.withResolvers()
+  const releaseDeleteWrite = Promise.withResolvers()
+  let gated = false
+  const restore = patchFsp('writeFile', original => async (path, ...args) => {
+    if (!gated && String(path).startsWith(`${statePath}.`)) {
+      gated = true
+      atDeleteWrite.resolve()
+      await releaseDeleteWrite.promise
+    }
+    return original(path, ...args)
+  })
+  t.after(() => {
+    releaseDeleteWrite.resolve()
+    restore()
+  })
+
+  // Start delete first; while delete is in flight on disk, race BOTH attach
+  // entrypoints (`changeCapabilityAttachment` and `bot-capability` UI endpoint).
+  const deleting = rt.capabilityDelete('guide', { ui: true })
+  await atDeleteWrite.promise
+  const racingBotAttach = rt.changeCapabilityAttachment('attach', { name: 'guide' }, 'chief')
+  const racingUiAttach = rt.capabilityEndpoint('bot-capability', { botId: 'worker', name: 'guide', attached: true })
+  releaseDeleteWrite.resolve()
+
+  const [delResult, botAttachResult, uiAttachResult] = await Promise.allSettled([deleting, racingBotAttach, racingUiAttach])
+  assert.equal(delResult.status, 'fulfilled', 'delete succeeds')
+  assert.equal(botAttachResult.status, 'rejected', 'concurrent tool attach rejects after delete')
+  assert.match(String(botAttachResult.reason?.message), /No capability named guide/)
+  assert.equal(uiAttachResult.status, 'rejected', 'concurrent UI attach rejects after delete')
+  assert.match(String(uiAttachResult.reason?.message), /No capability named guide/)
+  assert.deepEqual(rt.state.bots.chief.capabilities ?? [], [], 'chief has no dangling attachment in memory')
+  assert.deepEqual(rt.state.bots.worker.capabilities ?? [], [], 'worker has no dangling attachment in memory')
+  assert.deepEqual(stateFile(env.home).bots.chief.capabilities ?? [], [], 'chief has no dangling attachment on disk')
+  assert.deepEqual(stateFile(env.home).bots.worker.capabilities ?? [], [], 'worker has no dangling attachment on disk')
+  assert.equal(stateFile(env.home).capabilities.items.guide, undefined, 'deleted capability is absent on disk')
+})
+
+test('#2576 P1-2 failed detach never exposes uncommitted state to concurrent rt.save() callers', async t => {
+  const env = setup()
+  t.after(env.stop)
+  const { rt } = env
+  await rt.load()
+  await rt.capabilitySave({ name: 'guide', kind: 'skill', content: 'Instructions' }, { ui: true })
+  await rt.changeCapabilityAttachment('attach', { name: 'guide' }, 'chief')
+  assert.deepEqual(stateFile(env.home).bots.chief.capabilities, ['guide'])
+
+  const statePath = join(env.home, 'state.json')
+  const atDetachWrite = Promise.withResolvers()
+  const failDetachWrite = Promise.withResolvers()
+  let writeAttempt = 0
+  let capsDuringDetachWrite
+  const restore = patchFsp('writeFile', original => async (path, ...args) => {
+    if (String(path).startsWith(`${statePath}.`)) {
+      writeAttempt += 1
+      if (writeAttempt === 1) {
+        capsDuringDetachWrite = [...(rt.state.bots.chief.capabilities ?? [])]
+        atDetachWrite.resolve()
+        await failDetachWrite.promise
+        throw Object.assign(new Error('synthetic EIO on detach'), { code: 'EIO' })
+      }
+    }
+    return original(path, ...args)
+  })
+  t.after(() => {
+    failDetachWrite.resolve()
+    restore()
+  })
+
+  const detaching = rt.changeCapabilityAttachment('detach', { name: 'guide' }, 'chief')
+  await atDetachWrite.promise
+  assert.deepEqual(capsDuringDetachWrite, ['guide'], 'live memory never exposes uncommitted detach during disk I/O')
+
+  // Concurrent unrelated rt.save() queues behind the failing detach write.
+  rt.state.prefs.unrelated = 'persisted'
+  const concurrentSave = rt.save()
+  failDetachWrite.resolve()
+
+  await assert.rejects(detaching, /synthetic EIO/)
+  await concurrentSave
+  assert.deepEqual(rt.state.bots.chief.capabilities, ['guide'], 'memory keeps the attachment after failed detach')
+  assert.deepEqual(stateFile(env.home).bots.chief.capabilities, ['guide'], 'concurrent rt.save() did not flush uncommitted detach to disk')
+  assert.equal(stateFile(env.home).prefs.unrelated, 'persisted', 'concurrent rt.save() still landed its own change')
+})
+
+test('#2576 P1-3 lock takeover adopting external state rejects required save instead of reporting changed: true', async t => {
+  const env = setup()
+  t.after(env.stop)
+  const { rt } = env
+  await rt.load()
+  await rt.capabilitySave({ name: 'guide', kind: 'skill', content: 'Instructions' }, { ui: true })
+  await rt.changeCapabilityAttachment('attach', { name: 'guide' }, 'chief')
+  assert.deepEqual(stateFile(env.home).bots.chief.capabilities, ['guide'])
+
+  // Another process modifies state.json (keeping guide attached) and removes state.lock.
+  const external = stateFile(env.home)
+  external.revision = 900
+  external.prefs = { ...external.prefs, externalMarker: 'from-other-host' }
+  writeFileSync(join(env.home, 'state.json'), JSON.stringify(external))
+  rmSync(join(env.home, 'state.lock'))
+
+  // A required detach must reject when lock reclaim adopts external state, never
+  // resolving with changed: true while both memory and disk still have guide.
+  await assert.rejects(
+    rt.changeCapabilityAttachment('detach', { name: 'guide' }, 'chief'),
+    error => error?.code === 'ELOCKLOST' && /external team state/i.test(error.message),
+  )
+  assert.equal(rt.state.prefs.externalMarker, 'from-other-host', 'external state was adopted in memory')
+  assert.deepEqual(rt.state.bots.chief.capabilities, ['guide'], 'adopted memory still has guide attached')
+  assert.deepEqual(stateFile(env.home).bots.chief.capabilities, ['guide'], 'disk still has guide attached')
+
+  // Direct non-transactional rt.save({ required: true }) also rejects when a lock
+  // takeover adopts external state.
+  const external2 = stateFile(env.home)
+  external2.revision = 901
+  external2.prefs = { ...external2.prefs, externalMarker: 'second-external' }
+  writeFileSync(join(env.home, 'state.json'), JSON.stringify(external2))
+  rmSync(join(env.home, 'state.lock'))
+  rt.state.prefs.lostLocalEdit = true
+  await assert.rejects(
+    rt.save({ required: true }),
+    error => error?.code === 'ELOCKLOST' && /external team state/i.test(error.message),
+  )
+  assert.equal(rt.state.prefs.externalMarker, 'second-external', 'second external state adopted')
+  assert.equal(rt.state.prefs.lostLocalEdit, undefined, 'superseded local edit was not falsely confirmed')
+  assert.equal(stateFile(env.home).prefs.externalMarker, 'second-external', 'disk keeps second external state')
+})
+
+test('#2553 P1-4 maskHiddenTools retries after total enumerable failure and after partial PTC group failure', async t => {
+  await t.test('enumerable host: total restrict() failure retries on next pass without duplicating succeeded masks', async t => {
+    const tools = {
+      register: () => () => {},
+      restrict: () => () => {},
+      guard: () => () => {},
+      getAll: () => [
+        { name: 'ask_user_question', description: '', parameters: {} },
+        { name: 'subagent', description: '', parameters: {} },
+      ],
+    }
+    const env = setup({ tools })
+    t.after(env.stop)
+    await env.rt.load()
+    const agent = env.agentOf('chief')
+    const originalRestrict = agent.ctx.tools.restrict
+    let fail = true
+    agent.ctx.tools.restrict = filter => {
+      if (fail) throw new Error('transient restrict failure')
+      return originalRestrict(filter)
+    }
+
+    // First pass: every restrict() throws, so nothing may be marked masked.
+    env.rt.hideBotUnusedTools(agent)
+    assert.equal(env.record.restrictions.length, 0, 'nothing restricted while restrict throws')
+
+    // Second pass: restrict recovers -> both hidden tools are masked.
+    fail = false
+    env.rt.hideBotUnusedTools(agent)
+    const denied = env.record.restrictions.flatMap(entry => entry.deny)
+    assert.ok(denied.includes('ask_user_question'), 'ask_user_question masked on retry')
+    assert.ok(denied.includes('subagent'), 'subagent masked on retry')
+
+    // Third pass: already-masked tools are not re-restricted redundantly.
+    const countAfterMask = env.record.restrictions.length
+    env.rt.hideBotUnusedTools(agent)
+    assert.equal(env.record.restrictions.length, countAfterMask, 'already-masked hidden tools are not restricted twice')
+  })
+
+  await t.test('PTC non-enumerable host: partial group failure retries only the failed group via reapplyToolMasks', async t => {
+    const tools = {
+      register: () => () => {},
+      restrict: () => () => {},
+      guard: () => () => {},
+      getAll: () => [{ name: 'run_code', description: 'PTC transport', parameters: {} }],
+    }
+    const env = setup({ tools })
+    t.after(env.stop)
+    await env.rt.load()
+    const agent = env.agentOf('chief')
+    const originalRestrict = agent.ctx.tools.restrict
+    let failDelegation = true
+    agent.ctx.tools.restrict = filter => {
+      if (failDelegation && (filter.deny ?? []).some(name => name === 'subagent' || name === 'workflow')) {
+        throw new Error('delegation group unavailable yet')
+      }
+      return originalRestrict(filter)
+    }
+
+    // First pass: group 0 (ask_user_question + goals) succeeds; group 1 (delegation) fails.
+    env.rt.hideBotUnusedTools(agent)
+    const firstDenied = env.record.restrictions.flatMap(entry => entry.deny)
+    assert.ok(firstDenied.includes('ask_user_question'), 'first group landed')
+    assert.ok(!firstDenied.includes('subagent'), 'failed delegation group did not land')
+
+    // Delegation group becomes restrictable; reapplyToolMasks retries only unmasked tools.
+    failDelegation = false
+    const beforeRetry = env.record.restrictions.length
+    env.rt.reapplyToolMasks()
+    const retryDenied = env.record.restrictions.slice(beforeRetry).flatMap(entry => entry.deny)
+    assert.ok(retryDenied.includes('subagent'), 'failed delegation group retried and masked')
+    assert.ok(!retryDenied.includes('ask_user_question'), 'already-masked group is not duplicated')
+  })
+})
+
+test('#2553 toolSchemasOf detaches parameters even when structuredClone throws on non-cloneable fields', () => {
+  const parameters = {
+    type: 'object',
+    properties: { query: { type: 'string' } },
+    helper: () => 'not cloneable',
+  }
+  const ctx = { tools: { getAll: () => [{ name: 'search', description: 'Search', parameters }] } }
+  const schemas = toolSchemasOf(ctx, { id: 'a' })
+  assert.equal(schemas?.length, 1)
+  assert.notEqual(schemas[0].parameters, parameters, 'parameters is detached even after structuredClone throws')
+  assert.deepEqual(schemas[0].parameters, { type: 'object', properties: { query: { type: 'string' } } })
+  parameters.properties.query.type = 'number'
+  assert.equal(schemas[0].parameters.properties.query.type, 'string', 'mutations to host parameters never leak')
+})
+
+test('#2553 P1-5 real DSH PtcExecutor root: local-agent bridge discovers and executes bridged tools end-to-end', async t => {
+  const [{ mountAgentLoopTestDependencies, provideWorkingDirectoryFixture }, { PtcRuntime }] = await Promise.all([
+    import('@deepseek-ai/dsh-agent-loop-testkit'),
+    import('@deepseek-ai/dsh-ptc-runtime'),
+  ])
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+  const fakeAcp = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url))
+
+  for (const variant of [
+    { label: 'DSH 0.2.2 PTC root (function-body)', programFormat: 'function-body', hideBulkEnumeration: false },
+    { label: 'DSH 0.2.3 PTC root run_code-only getAll (repl expression)', programFormat: 'repl', hideBulkEnumeration: true },
+  ]) {
+    await t.test(variant.label, async t => {
+      const ctx = new Context()
+      t.after(() => ctx.fiber.dispose())
+      const format = variant.programFormat
+      class ContractPtcRuntime extends PtcRuntime {
+        language = 'typescript'
+        isolation = 'test'
+        get programFormat() { return format }
+        resolve(request) { return { ...request, cwd: process.cwd(), timeoutMs: 120_000 } }
+        async run(spec) {
+          const logs = []
+          const bindings = spec.bindings.find(binding => binding.global === 'tools').functions
+          try {
+            // Mirror real DSH PtcProgramFormat contract: repl rejects top-level `return`.
+            const body = format === 'function-body'
+              ? spec.program
+              : (() => {
+                if (/^\s*return\b/m.test(spec.program)) throw new SyntaxError('Illegal return statement in repl mode')
+                return `return (${spec.program})`
+              })()
+            const value = await new AsyncFunction('tools', 'console', body)(bindings, { log: value => logs.push(String(value)) })
+            return { logs, ...(value === undefined ? {} : { value }) }
+          } catch (error) {
+            return { logs, error: { kind: 'exception', message: error.message } }
+          }
+        }
+      }
+      await ctx.plugin(ContractPtcRuntime)
+      await mountAgentLoopTestDependencies(ctx, { tools: { mode: 'ptc' } })
+      await provideWorkingDirectoryFixture(ctx)
+
+      const events = []
+      const agent = {
+        id: 'ptc-bot',
+        session: {
+          id: 'ptc-bot',
+          header: { cwd: process.cwd() },
+          append(type, data) { const event = { seq: events.length, type, data }; events.push(event); return event },
+        },
+      }
+      const agentScope = createScope(ctx, agent)
+      agent.ctx = agentScope.ctx
+      t.after(() => agentScope.dispose())
+
+      // Global non-bridged tool + scoped bridged team tool + approval tool.
+      ctx.tools.register(defineTool({
+        name: 'bash',
+        description: 'Run shell',
+        parameters: { command: { type: 'string' } },
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+        execute: async () => 'bash-output',
+      }))
+      const receivedCalls = []
+      const messageBotDef = defineTool({
+        name: 'message_bot',
+        description: 'Message another Bot',
+        parameters: { bot: { type: 'string' }, text: { type: 'string' } },
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+        execute: async (args) => {
+          receivedCalls.push(args)
+          return `Kai replied to ${args.bot ?? 'team'}: ${args.text ?? ''}`
+        },
+      })
+      await agent.ctx.plugin({
+        inject: ['tools'],
+        apply(scopedCtx) {
+          scopedCtx.tools.register(messageBotDef)
+        },
+      })
+
+      // Under a real PtcExecutor root, systemPrompt.assemble() exposes ONLY `run_code`.
+      const assembled = await ctx.systemPrompt.assemble({ scope: agent })
+      assert.deepEqual(assembled.tools.map(tool => tool.name), ['run_code'], 'real PtcExecutor exposes only run_code to stream')
+
+      // Direct execution of `message_bot` is rejected by real PtcExecutor.
+      const directAttempt = await ctx.tools.execute({
+        calls: [{ type: 'tool-call', id: 'direct-1', name: 'message_bot', arguments: JSON.stringify({ bot: 'Kai', text: 'hi' }) }],
+        agent,
+        signal: new AbortController().signal,
+      })
+      assert.equal(directAttempt.results[0].result.isError, true, 'real PtcExecutor rejects direct calls to bound tools')
+      assert.match(directAttempt.results[0].result.content.map(block => block.text).join('\n'), /run_code/)
+
+      // Simulate DSH 0.2.3 PTC root where bulk enumeration returns run_code-only while
+      // tools.get(name, agent) resolves bound tools (keeping ctx.tools.schemas intact
+      // for PtcExecutor's internal binding loop).
+      const bridgeCtx = variant.hideBulkEnumeration
+        ? {
+          get: name => (name === 'agents' ? { get: id => (id === 'ptc-bot' ? agent : undefined), list: () => [agent] } : ctx.get(name)),
+          tools: {
+            getAll: () => [{ name: 'run_code', description: 'PTC', parameters: {} }],
+            get: (name, scope) => ctx.tools.get(name, scope),
+          },
+        }
+        : {
+          get: name => (name === 'agents' ? { get: id => (id === 'ptc-bot' ? agent : undefined), list: () => [agent] } : ctx.get(name)),
+          tools: ctx.tools,
+        }
+
+      // Install local-agents bridge with real discovery logic against bridgeCtx.
+      const registeredAdapters = []
+      const localCtx = fakeContext()
+      localCtx.get = name => (name === 'llm' ? localCtx.llm : bridgeCtx.get(name))
+      localCtx.reflect = { get: name => localCtx.get(name) }
+      localCtx.tools = bridgeCtx.tools
+      localCtx.llm = {
+        listProviders: () => [],
+        registerAdapter: (routes, adapter) => {
+          registeredAdapters.push({ routes, adapter })
+          const handle = () => {}
+          handle.replace = () => {}
+          return handle
+        },
+      }
+      const localRt = {
+        ctx: localCtx,
+        state: { bots: {}, localAgents: { custom: [{ id: 'fake', name: 'Fake ACP', command: process.execPath, args: [fakeAcp] }], sessions: {} } },
+        teamTools: [messageBotDef],
+        warn() {},
+        save: async () => {},
+      }
+      installLocalAgents(localRt)
+      t.after(() => localCtx.dispose())
+      const installedAdapter = registeredAdapters[0]?.adapter
+      assert.ok(installedAdapter, 'local-agent adapter registered')
+
+      // 1. Discovery check: toolsFor discovers message_bot + approve_agent_action (not bash)
+      //    even though assembled.tools only contains [{ name: 'run_code' }].
+      const discovered = installedAdapter.deps.toolsFor({ tools: assembled.tools, sessionId: 'ptc-bot' })
+      assert.deepEqual(
+        discovered.map(tool => tool.name).sort(),
+        ['approve_agent_action', 'message_bot'],
+        'bridge discovers bound bridged tools and excludes host-native bash under real PTC root',
+      )
+
+      // 2. Full list -> call -> PtcExecutor.execute -> result roundtrip via real LoopbackMcp + fake-acp.mjs.
+      const cwd = mkdtempSync(join(tmpdir(), 'dsb-ptc-local-agent-'))
+      t.after(() => rmSync(cwd, { recursive: true, force: true }))
+      const records = {}
+      const adapter = new LocalAgentAdapter({
+        rt: { warn: () => {} },
+        customAgents: () => [{ id: 'fake', name: 'Fake ACP', command: process.execPath, args: [] }],
+        findExecutable: path => path,
+        spawnEngine: (_kind, route, spec) => new AcpEngine(route, { ...spec, command: process.execPath, args: [fakeAcp] }, { findExecutable: path => path }),
+        record: id => records[id],
+        saveRecord: (id, rec) => { records[id] = rec },
+        presetFor: () => 'workspace-write',
+        cwdFor: async () => cwd,
+        probeCwd: () => cwd,
+        ptcRuntime: () => ctx.get('ptcRuntime'),
+        toolsFor: (opts, sid) => installedAdapter.deps.toolsFor(opts, sid),
+      })
+      t.after(() => adapter.dispose())
+
+      const collect = async (stream) => {
+        const out = { text: '', calls: [], finish: undefined }
+        for await (const chunk of stream) {
+          if (chunk.type === 'text-delta') out.text += chunk.text
+          else if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') out.calls.push(chunk.block)
+          else if (chunk.type === 'finish') out.finish = chunk.reason
+        }
+        return out
+      }
+      const userMsg = { id: 'm1', role: 'user', content: [{ type: 'text', text: 'please call-tool now' }], source: { kind: 'user' } }
+      const first = await collect(adapter.stream({
+        provider: 'local-acp-fake',
+        model: 'default',
+        sessionId: 'ptc-bot',
+        messages: [userMsg],
+        tools: assembled.tools,
+        signal: AbortSignal.timeout(30_000),
+      }))
+      assert.equal(first.finish?.kind, 'tool-calls', 'CLI tool call suspends the turn')
+      assert.equal(first.calls.length, 1)
+      assert.equal(first.calls[0].name, 'run_code', 'under PTC-only stream, bridged tool call is wrapped in run_code')
+
+      // Execute the emitted tool call through the REAL DSH PtcExecutor!
+      const batch = await ctx.tools.execute({
+        calls: first.calls,
+        agent,
+        log: { turn: 1, step: 1 },
+        signal: AbortSignal.timeout(30_000),
+      })
+      assert.equal(batch.results.length, 1)
+      assert.equal(batch.results[0].result.isError, false, `real PtcExecutor executed wrapped tool call cleanly: ${JSON.stringify(batch.results[0].result)}`)
+      assert.equal(receivedCalls.length, 1, 'real bound message_bot tool ran once')
+
+      const resultText = batch.results[0].result.content.map(block => block.text ?? '').join('\n')
+      const toolResultMsg = {
+        id: 'm2',
+        role: 'tool',
+        toolCallId: first.calls[0].id,
+        content: [{ type: 'text', text: resultText }],
+        isError: batch.results[0].result.isError,
+        source: { kind: 'tool', callId: first.calls[0].id },
+      }
+      const second = await collect(adapter.stream({
+        provider: 'local-acp-fake',
+        model: 'default',
+        sessionId: 'ptc-bot',
+        messages: [userMsg, toolResultMsg],
+        tools: assembled.tools,
+        signal: AbortSignal.timeout(30_000),
+      }))
+      assert.equal(second.finish?.kind, 'stop', 'CLI turn completes after PTC tool result')
+      assert.match(second.text, /tool said: Kai replied to/, `CLI received real PTC tool result, got: ${second.text}`)
+    })
+  }
 })

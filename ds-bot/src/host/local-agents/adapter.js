@@ -1481,14 +1481,43 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (textIndex !== -1) { yield { type: 'block-end', index: textIndex, block: { type: 'text', text: textBuf } }; textIndex = -1; textBuf = '' }
       if (thinkIndex !== -1) { yield { type: 'block-end', index: thinkIndex, block: { type: 'reasoning', text: thinkBuf } }; thinkIndex = -1; thinkBuf = '' }
     }
+    const declaredTools = new Set((options.tools ?? []).map(tool => tool?.name).filter(Boolean))
+    // Under a PTC root (`PtcExecutor` or code-only code mode), `options.tools`
+    // exposes only `run_code` and direct calls to any other tool are rejected with
+    // ToolNotFoundError: wrap bridged calls inside a minimal `run_code` program
+    // targeting `tools[name](args)` matching the active PTC runtime flavor (#2553).
+    const wrapCall = (call) => {
+      if (!declaredTools.has('run_code') || declaredTools.has(call.name)) {
+        return { name: call.name, argsJson: JSON.stringify(call.args ?? {}) }
+      }
+      const ptcRuntime = this.deps.ptcRuntime?.()
+      const language = ptcRuntime?.language ?? 'typescript'
+      const format = ptcRuntime?.programFormat ?? 'function-body'
+      const encodedArgs = JSON.stringify(call.args ?? {}).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+      const code = language === 'python'
+        ? (format === 'function-body'
+          ? `import json\nreturn await tools[${JSON.stringify(call.name)}](json.loads(${JSON.stringify(encodedArgs)}))`
+          : `import json\nawait tools[${JSON.stringify(call.name)}](json.loads(${JSON.stringify(encodedArgs)}))`)
+        : (format === 'function-body'
+          ? `return await tools[${JSON.stringify(call.name)}](${encodedArgs})`
+          : `await tools[${JSON.stringify(call.name)}](${encodedArgs})`)
+      return {
+        name: 'run_code',
+        argsJson: JSON.stringify({
+          description: `Run bridged tool ${call.name}`,
+          code,
+        }),
+      }
+    }
     const emitCalls = (calls) => {
       const chunks = []
       calls.forEach((call, offset) => {
         const at = index + offset
+        const { name, argsJson } = wrapCall(call)
         chunks.push(
           { type: 'block-start', index: at, blockType: 'tool-call' },
-          { type: 'tool-call-delta', index: at, id: call.dshCallId, name: call.name, argumentsDelta: JSON.stringify(call.args ?? {}) },
-          { type: 'block-end', index: at, block: { type: 'tool-call', id: call.dshCallId, name: call.name, arguments: JSON.stringify(call.args ?? {}) } },
+          { type: 'tool-call-delta', index: at, id: call.dshCallId, name, argumentsDelta: argsJson },
+          { type: 'block-end', index: at, block: { type: 'tool-call', id: call.dshCallId, name, arguments: argsJson } },
         )
       })
       index += calls.length

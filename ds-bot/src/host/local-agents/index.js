@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { serviceOf } from '../services.js'
 import { splitRef } from '../text.js'
-import { output, toolSchemasOf } from '../tools.js'
+import { output, toolSchemasByName, toolSchemasOf } from '../tools.js'
 import { LocalAgentAdapter } from './adapter.js'
 import { AcpEngine } from './acp.js'
 import { CodexEngine } from './codex.js'
@@ -378,6 +378,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       }
     },
     probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-probe-')),
+    ptcRuntime: () => serviceOf(ctx, 'ptcRuntime') ?? ctx.get?.('ptcRuntime'),
     toolsFor: (options, sessionId = options?.sessionId) => {
       // DS Bot's own team tools cross the bridge; the CLI keeps its own. DSH's
       // schedule tools ride along too: they are not team tools (they belong to the
@@ -390,8 +391,24 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       const names = new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action', ...BRIDGED_SCHEDULE_TOOLS])
       const liveAgent = sessionId === undefined ? undefined : ctx.get?.('agents')?.get?.(sessionId)
       const live = liveAgent === undefined ? undefined : toolSchemasOf(ctx, liveAgent)
-      const schemas = live ?? (options?.tools ?? [])
-      return schemas.filter(tool => names.has(tool.name))
+      if (live !== undefined) return live.filter(tool => names.has(tool.name))
+      // Under a PTC root whose bulk enumeration returns only `run_code` (or throws),
+      // probe the registry per bridged tool name so Agent-scoped registrations and
+      // restrictions remain authoritative (#2553).
+      if (liveAgent !== undefined) {
+        const probed = toolSchemasByName(ctx, liveAgent, names)
+        if (probed !== undefined && probed.length > 0) return probed
+      }
+      const fromOptions = (options?.tools ?? []).filter(tool => names.has(tool.name))
+      if (fromOptions.length > 0) return fromOptions
+      // Last resort under a PTC-only stream (`options.tools === [run_code]`) when
+      // the host cannot enumerate or look up bound tools by name: project the Bot's
+      // currently scoped team/local-agent tools directly.
+      const ptcOnly = Array.isArray(options?.tools) && options.tools.some(tool => tool?.name === 'run_code')
+      if (ptcOnly && sessionId !== undefined && typeof rt.scopedToolsOf === 'function') {
+        return rt.scopedToolsOf(sessionId).filter(tool => names.has(tool.name))
+      }
+      return []
     },
   })
 
@@ -546,6 +563,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
         ...(exec.signal ? { signal: exec.signal } : {}),
       }
       const evidence = adapter.approvalEvidence(exec.agent.session.id, exec.callId)
+        ?? (exec.rootCallId !== undefined ? adapter.approvalEvidence(exec.agent.session.id, exec.rootCallId) : undefined)
       const outcome = await (rt.requestActionApproval
         ? rt.requestActionApproval(request, evidence)
         : approval.request(request))
