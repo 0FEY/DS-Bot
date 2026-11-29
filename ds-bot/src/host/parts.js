@@ -1931,8 +1931,9 @@ export function install(rt) {
     if (typeof pruner?.pruneSession !== 'function') return { pruned: 0 }
     const run = async () => {
       // A replacement recorded outside an open turn corrupts the whole log (see
-      // turnIsOpen): an idle pass defers instead, and the next turn's pre-step reclaims it.
-      // This guard covers the closed-turn path only; `inTurn` callers already run inside one.
+      // turnIsOpen): an idle pass defers instead, and a later turn's pre-step reclaims it
+      // once that turn grows past the mid-turn soft line. This guard covers the
+      // closed-turn path only; `inTurn` callers already run inside one.
       if (!inTurn && !turnIsOpen(agent.session)) return { pruned: 0, deferred: true }
       const before = tokensOf(agent.session)
       let count = 0
@@ -4097,9 +4098,10 @@ export function install(rt) {
       const dry = pruner === undefined ? { count: 0, saved: 0 } : estimatePrunableSavings(agent.session, pruner)
       const prunableOnly = pruner !== undefined && (dry === undefined || (dry.count > 0 && tokens - dry.saved < lines.check))
       if (prunableOnly) {
-        // Pruning alone would land below the line, but its replacement records may only be
+        // Pruning alone may land below the line, but its replacement records may only be
         // written inside an open turn (see turnIsOpen): leave the history alone here and let
-        // the next turn's pre-step reclaim it. Still no LLM pass for a size pruning covers.
+        // a later turn's pre-step reclaim it once that turn grows past the mid-turn soft
+        // line. Still no LLM pass for a size pruning covers.
         ctx.logger.info('ds-bot: deferring tool-result pruning for %s to its next turn (%d tokens at the check line %d)', agent.id, tokens, lines.check)
         return
       }
