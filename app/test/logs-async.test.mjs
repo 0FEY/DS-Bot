@@ -200,7 +200,7 @@ test('bounded buffer cap drops oldest queued lines and emits a single truncation
   assert.equal(lines.at(-1), '2026-10-28T08:00:00.000Z [engine] item 099')
 })
 
-test('bounded buffer cap handles a single line larger than maxBufferBytes without exceeding cap', async (t) => {
+test('bounded buffer cap drops only a single line larger than maxBufferBytes', async (t) => {
   const dir = folder(t)
   const log = new LogFile({ dir, maxBufferBytes: 128, now: at, flushIntervalMs: 5000 })
   t.after(() => { log.close() })
@@ -211,9 +211,165 @@ test('bounded buffer cap handles a single line larger than maxBufferBytes withou
   await log.flushAsync()
 
   const lines = readFileSync(join(dir, 'main.log'), 'utf8').trim().split('\n')
-  assert.equal(lines.length, 2)
-  assert.match(lines[0], /dropped 2 log line\(s\) \(buffer limit reached\)$/)
-  assert.equal(lines[1], '2026-10-28T08:00:00.000Z [engine] after')
+  assert.equal(lines.length, 3)
+  assert.match(lines[0], /dropped 1 log line\(s\) \(buffer limit reached\)$/)
+  assert.equal(lines[1], '2026-10-28T08:00:00.000Z [engine] small')
+  assert.equal(lines[2], '2026-10-28T08:00:00.000Z [engine] after')
+})
+
+test('flushSync() during a paused async rotation does not overwrite main.1.log or lose main.log', async (t) => {
+  const dir = folder(t)
+  writeFileSync(join(dir, 'main.log'), `${'seed'.repeat(18)}\n`)
+  writeFileSync(join(dir, 'main.1.log'), 'rotated-one\n')
+  writeFileSync(join(dir, 'main.2.log'), 'rotated-two\n')
+
+  const realRename = fsp.rename
+  let renameCalls = 0
+  let firstRenameDone
+  let releaseFirstRename
+  const firstRenameEntered = new Promise(resolve => { firstRenameDone = resolve })
+  const firstRenameGate = new Promise(resolve => { releaseFirstRename = resolve })
+  const renameSpy = t.mock.method(fsp, 'rename', async (...args) => {
+    renameCalls += 1
+    if (renameCalls === 1) {
+      await realRename(...args)
+      firstRenameDone()
+      await firstRenameGate
+      return
+    }
+    return realRename(...args)
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    releaseFirstRename?.()
+    renameSpy.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const log = new LogFile({ dir, limit: 90, now: at, flushIntervalMs: 1 })
+  t.after(() => { log.close() })
+  log.write('main', 'rotation-preempted\n')
+  await firstRenameEntered
+
+  // main.1.log has already moved aside, but main.log must not move while sync output preempts.
+  log.flushSync()
+  releaseFirstRename()
+  await log.flushAsync()
+
+  assert.equal(renameCalls, 1, 'the second rotation step must observe the sync epoch and stop')
+  const main = readFileSync(join(dir, 'main.log'), 'utf8')
+  assert.ok(main.includes('seed'.repeat(18)))
+  assert.ok(main.includes('[main] rotation-preempted\n'))
+  assert.equal(existsSync(join(dir, 'main.1.log')), false)
+  assert.equal(readFileSync(join(dir, 'main.2.log'), 'utf8'), 'rotated-one\n')
+})
+
+test('flushSync() resumes a partially written async batch exactly once and keeps the exit hook', async (t) => {
+  const dir = folder(t)
+  const realOpen = fsp.open
+  const baseline = process.listenerCount('exit')
+  let writeCalls = 0
+  let secondWriteEntered
+  let releaseSecondWrite
+  let preempted = false
+  const secondWriteStarted = new Promise(resolve => { secondWriteEntered = resolve })
+  const secondWriteGate = new Promise(resolve => { releaseSecondWrite = resolve })
+
+  const openSpy = t.mock.method(fsp, 'open', async (...args) => {
+    const fh = await realOpen(...args)
+    const realWrite = fh.write.bind(fh)
+    fh.write = async (buffer, offset, length) => {
+      writeCalls += 1
+      if (writeCalls === 1) {
+        return realWrite(buffer, offset, Math.min(length, 11))
+      }
+      if (writeCalls === 2) {
+        secondWriteEntered()
+        await secondWriteGate
+        if (preempted) {
+          // This write is still before submission; sync preemption canceled its disk side.
+          return { bytesWritten: length, buffer }
+        }
+      }
+      return realWrite(buffer, offset, length)
+    }
+    return fh
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    releaseSecondWrite?.()
+    openSpy.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
+  t.after(() => { log.close() })
+  log.write('main', 'partial-write-survives-sync-preemption\n')
+  assert.equal(process.listenerCount('exit'), baseline + 1)
+  await secondWriteStarted
+
+  preempted = true
+  log.flushSync()
+  assert.equal(process.listenerCount('exit'), baseline + 1, 'exit hook must stay while async flush is in flight')
+  releaseSecondWrite()
+  await log.flushAsync()
+  assert.equal(process.listenerCount('exit'), baseline)
+
+  const lines = readFileSync(join(dir, 'main.log'), 'utf8').trim().split('\n')
+  assert.deepEqual(lines, ['2026-10-28T08:00:00.000Z [main] partial-write-survives-sync-preemption'])
+})
+
+test('transient open errors retry without breaking logging; permanent errors still break immediately', async (t) => {
+  const dir = folder(t)
+  const realOpen = fsp.open
+  let transientCalls = 0
+  let transientFailures = 0
+  const openSpy = t.mock.method(fsp, 'open', async (...args) => {
+    transientCalls += 1
+    if (transientFailures < 2) {
+      transientFailures += 1
+      throw Object.assign(new Error('resource busy'), { code: 'EBUSY' })
+    }
+    return realOpen(...args)
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    openSpy.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const recovered = new LogFile({ dir, now: at, flushIntervalMs: 5000 })
+  recovered.write('main', 'transient-recovered\n')
+  await recovered.flushAsync()
+  assert.equal(transientCalls, 3)
+  assert.match(readFileSync(join(dir, 'main.log'), 'utf8'), /transient-recovered\n/)
+  recovered.close()
+  openSpy.mock.restore()
+  syncBuiltinESMExports()
+
+  const blockedDir = mkdtempSync(join(tmpdir(), 'ds-bot-logs-permanent-'))
+  t.after(() => { rmSync(blockedDir, { recursive: true, force: true, maxRetries: 5 }) })
+  let permanentCalls = 0
+  const permanentSpy = t.mock.method(fsp, 'open', async () => {
+    permanentCalls += 1
+    throw Object.assign(new Error('not a directory'), { code: 'ENOTDIR' })
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    permanentSpy.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const broken = new LogFile({ dir: blockedDir, now: at, flushIntervalMs: 5000 })
+  broken.write('main', 'permanent-fails\n')
+  await broken.flushAsync()
+  assert.equal(permanentCalls, 1, 'ENOTDIR must not be retried')
+  permanentSpy.mock.restore()
+  syncBuiltinESMExports()
+  broken.write('main', 'after-broken\n')
+  await broken.flushAsync()
+  assert.equal(existsSync(join(blockedDir, 'main.log')), false)
+  broken.close()
 })
 
 test('no process exit listener leaks across repeated open/write/close and tail cycles', async (t) => {
@@ -262,6 +418,28 @@ test('process exit flushes unflushed lines synchronously and unref timer does no
   const text = readFileSync(join(dir, 'main.log'), 'utf8')
   assert.match(text, /\[main\] survives-exit\n/)
   assert.match(text, /\[engine\] survives-partial\n/)
+})
+
+test('writes from a later process exit listener flush synchronously', (t) => {
+  const dir = folder(t)
+  const script = `
+    import { LogFile } from ${JSON.stringify(logsModulePath)};
+    const log = new LogFile({ dir: ${JSON.stringify(dir)}, flushIntervalMs: 60000 });
+    log.write('main', 'before-exit\\n');
+    process.on('exit', () => {
+      log.write('main', 'late-exit-line\\n');
+      log.write('engine', 'late-exit-partial');
+    });
+  `
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    timeout: 5000,
+  })
+  assert.equal(res.status, 0, res.stderr)
+  const text = readFileSync(join(dir, 'main.log'), 'utf8')
+  assert.match(text, /\[main\] before-exit\n/)
+  assert.match(text, /\[main\] late-exit-line\n/)
+  assert.match(text, /\[engine\] late-exit-partial\n/)
 })
 
 test('async flush failure fails safely without unhandled rejections or leaked listeners', async (t) => {
