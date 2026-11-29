@@ -48,7 +48,14 @@ async function openStream(t, transport, { rt, auth, runs, clients, principal }) 
   req.method = transport === 'openai' ? 'POST' : 'GET'
   req.headers = {}
   let output = ''
-  const res = { writableEnded: false, writeHead() {}, write(value) { output += value }, end() { this.writableEnded = true } }
+  // Real http responses are EventEmitters: modeling that here lets tests prove
+  // late socket 'error' events never surface as unhandled crashes.
+  const res = Object.assign(new EventEmitter(), {
+    writableEnded: false,
+    writeHead() {},
+    write(value) { output += value },
+    end() { this.writableEnded = true },
+  })
   t.after(() => { req.emit('close'); routes.dispose() })
   if (transport === 'openai') {
     const handler = createOpenAiHandler({ auth, runs, sseClients: clients, service: { sendToBot: async () => ({ run: runs.run }) } })
@@ -184,4 +191,49 @@ test('a token change unrelated to the stream token closes nothing', async t => {
   auth.revokeToken(first.meta.keyId)
   assert.equal(stream.res.writableEnded, true)
   assert.equal(counter.live(), 0)
+})
+
+test('expiresAt beyond the 32-bit setTimeout clamp keeps the stream open and still closes at expiry', async t => {
+  const { rt, auth, runs, clients } = streamHarness(t)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+  // 40 days out: longer than the 2_147_483_647 ms (~24.8 days) 32-bit setTimeout
+  // clamp, so the stream must be re-armed, not closed early nor overflow-fired.
+  const expiresAt = Date.now() + 40 * 24 * 60 * 60 * 1_000
+  const created = auth.createToken({ name: 'FarFuture', scopes: ['read', 'message'], targetScope: 'all_public', expiresAt })
+  const checked = await auth.authenticate({
+    headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
+    socket: { remoteAddress: 'local' },
+  })
+  assert.equal(checked.ok, true)
+  const stream = await openStream(t, 'events', { rt, auth, runs, clients, principal: checked.token })
+  assert.equal(stream.res.writableEnded, false)
+  // The first clamp-length timer fires and re-arms instead of closing.
+  t.mock.timers.tick(2_147_483_647)
+  assert.equal(stream.res.writableEnded, false, 'stream stays open past the 32-bit clamp')
+  assert.equal(clients.size, 1)
+  // Advancing to the real expiry closes the stream exactly there.
+  t.mock.timers.tick(40 * 24 * 60 * 60 * 1_000 - 2_147_483_647)
+  assert.equal(stream.res.writableEnded, true, 'stream closes at the real far-future expiry')
+  assert.equal(clients.size, 0)
+})
+
+test('a late error event on the response after stream close never crashes', async t => {
+  const { rt, auth, counter, runs, clients } = streamHarness(t)
+  const created = auth.createToken({ name: 'LateError', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const checked = await auth.authenticate({
+    headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
+    socket: { remoteAddress: 'local' },
+  })
+  assert.equal(checked.ok, true)
+  const stream = await openStream(t, 'events', { rt, auth, runs, clients, principal: checked.token })
+  assert.equal(counter.live(), 1)
+  auth.revokeToken(created.meta.keyId)
+  assert.equal(stream.res.writableEnded, true)
+  assert.equal(clients.size, 0)
+  // EPIPE/ECONNRESET arriving after teardown is routine on half-closed sockets:
+  // the absorbed error must neither throw nor resurrect listeners.
+  stream.res.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
+  stream.res.emit('error', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))
+  assert.equal(counter.live(), 0)
+  assert.equal(clients.size, 0)
 })

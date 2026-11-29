@@ -241,7 +241,7 @@ export function install(rt) {
         return auth.readAudit({ limit: body.limit, offset: body.offset })
       }
       case 'api-audit-clear': {
-        auth.clearAudit()
+        await auth.clearAudit()
         return { entries: [], total: 0 }
       }
       default:
@@ -261,11 +261,15 @@ export function install(rt) {
 
   ctx.effect(() => {
     void rt.load().then(() => reconcile(), () => {})
-    return () => {
+    return async () => {
       process.removeListener('exit', onProcessExit)
       runs.dispose()
-      routes.dispose()
-      return stopServer()
+      // Stop accepting/serving first so closing SSE streams emit their final
+      // audit entries, then drain upload temp-file cleanup and pending
+      // audit/usage writes before the host tears down.
+      await stopServer()
+      await routes.dispose()
+      await auth.dispose()
     }
   }, 'ds-bot: external API gateway')
 }

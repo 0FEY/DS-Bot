@@ -195,3 +195,64 @@ test('resolving an attachment whose staged file vanished reports invalid-attachm
   assert.equal(failure?.code, 'api/invalid-attachment')
   assert.equal(failure?.status, 400)
 })
+
+function tokenHarness(t) {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-api-tokenrace-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const auth = createApiAuth({ home, botOf: () => undefined, roomOf: () => undefined })
+  const created = auth.createToken({ name: 'Race', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const req = () => ({
+    headers: { host: 'localhost', authorization: `Bearer ${created.token}` }, url: '/v1/health',
+    socket: { remoteAddress: 'race-address' },
+  })
+  return { home, auth, created, req }
+}
+
+test('concurrent revokeToken + lastUsedAt persistence never resurrects a revoked token on disk', async t => {
+  const { home, auth, created, req } = tokenHarness(t)
+  // Authenticate once: this records in-memory usage and queues a fire-and-forget
+  // async usage write. Revoking synchronously during (or around) that write used
+  // to race the async token-file rewrite; the single-sync-writer + usage-sidecar
+  // design makes resurrection impossible by construction.
+  assert.equal((await auth.authenticate(req())).ok, true)
+  auth.revokeToken(created.meta.keyId)
+  await auth.flushUsage()
+  await auth.flushUsage()
+  const disk = JSON.parse(readFileSync(join(home, 'api-tokens.json'), 'utf8'))
+  const entry = disk.find(item => item.keyId === created.meta.keyId)
+  assert.ok(entry, 'token entry still exists')
+  assert.equal(entry.revoked, true, 'revocation is never clobbered by a usage write')
+  assert.ok(Number.isFinite(entry.revokedAt))
+  // Usage lives in its own sidecar file, never in a second writer of api-tokens.json.
+  assert.equal((await auth.authenticate(req())).status, 401, 'revoked token stays unusable')
+  await auth.dispose()
+})
+
+test('clearAudit racing with recordAudit preserves post-clear entries', async t => {
+  const { home, auth } = authHarness(t)
+  auth.recordAudit({ method: 'GET', path: '/v1/pre-clear', status: 200 })
+  const cleared = auth.clearAudit()
+  auth.recordAudit({ method: 'GET', path: '/v1/post-clear', status: 200 })
+  assert.equal(await cleared, true)
+  await auth.flushAudit()
+  const lines = auditLines(home)
+  assert.deepEqual(lines.map(line => line.path), ['/v1/post-clear'],
+    'pre-clear entries are dropped, post-clear entries survive the rm')
+  await auth.dispose()
+})
+
+test('audit pending memory is bounded even when the disk write stalls', async t => {
+  const { home, auth } = authHarness(t)
+  // Flood far beyond the 5k cap in one synchronous burst; the pending array is
+  // capped (oldest dropped) and the file rotation keeps the newest lines.
+  const total = 6_000
+  for (let i = 0; i < total; i += 1) {
+    auth.recordAudit({ method: 'GET', path: `/v1/flood/${i}`, status: 200 })
+  }
+  await auth.flushAudit()
+  const lines = auditLines(home)
+  assert.ok(lines.length <= 5_000, `bounded, got ${lines.length}`)
+  assert.ok(lines.some(line => line.path === `/v1/flood/${total - 1}`), 'newest entries survive')
+  assert.equal(lines.some(line => line.path === '/v1/flood/0'), false, 'oldest entries are dropped on overflow')
+  await auth.dispose()
+})

@@ -62,6 +62,10 @@ export function httpError(status, code, message, details = {}) {
   return Object.assign(new Error(message), { status, code, details })
 }
 
+// Shared no-op 'error' absorber: keeps late EPIPE/ECONNRESET events on torn-down
+// SSE responses from surfacing as unhandled 'error' events that crash the host.
+function noopErrorListener() {}
+
 async function avatarMutation(change) {
   try {
     return await change()
@@ -867,8 +871,19 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       'cache-control': 'no-store',
       connection: 'keep-alive',
     })
+    const dead = () => cleaned || res.writableEnded || res.destroyed === true
+    const safeWrite = (chunk) => {
+      if (dead()) { cleanup(); return false }
+      try {
+        res.write(chunk)
+        return true
+      } catch {
+        cleanup()
+        return false
+      }
+    }
     const keepalive = setInterval(() => {
-      if (!res.writableEnded) res.write(': keepalive\n\n')
+      safeWrite(': keepalive\n\n')
     }, SSE_KEEPALIVE_MS)
     keepalive.unref?.()
     const cleanup = () => {
@@ -885,6 +900,10 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       req.removeListener?.('close', cleanup)
       res.removeListener?.('close', cleanup)
       res.removeListener?.('error', cleanup)
+      // A half-closed socket can still emit 'error' (EPIPE/ECONNRESET) after the
+      // stream is torn down; without a listener that would crash the host with an
+      // unhandled 'error' event. Absorb it until the response object dies.
+      res.on?.('error', noopErrorListener)
       for (const close of closers) {
         try { close() } catch { /* one failing closer must not leak the rest */ }
       }
@@ -894,7 +913,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       res,
       close: () => {
         if (!res.writableEnded) {
-          try { res.write('event: shutdown\ndata: {"reason":"server_shutdown"}\n\n') } catch {}
+          safeWrite('event: shutdown\ndata: {"reason":"server_shutdown"}\n\n')
           try { res.end() } catch {}
         }
         cleanup()
@@ -902,12 +921,12 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     }
     const writeEvent = (event, data, id) => {
       if (principal?.isCurrent?.() === false) { client.close(); return }
-      if (res.writableEnded) return
+      if (dead()) { cleanup(); return }
       const lines = []
       if (id !== undefined) lines.push(`id: ${id}`)
       lines.push(`event: ${event}`)
       lines.push(`data: ${JSON.stringify(data)}`)
-      res.write(`${lines.join('\n')}\n\n`)
+      safeWrite(`${lines.join('\n')}\n\n`)
     }
     sseClients.add(client)
     offTokenChange = auth?.onTokenChange?.(() => {
@@ -1002,6 +1021,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     const filePath = join(uploadsDir, uploadId)
     pendingUploads.set(uploadId, { tokenId: principal.keyId, size: bytes.length })
     try {
+      if (disposed) throw httpError(503, 'api/shutting-down', 'API server is shutting down')
       await ensureUploadsDir()
       try {
         await writeFile(filePath, bytes, { mode: 0o600, flag: 'wx' })
@@ -1011,13 +1031,12 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         await ensureUploadsDir()
         await writeFile(filePath, bytes, { mode: 0o600, flag: 'wx' })
       }
-      if (disposed) {
-        void rm(filePath, { force: true }).catch(() => {})
-        throw httpError(503, 'api/shutting-down', 'API server is shutting down')
-      }
+      if (disposed) throw httpError(503, 'api/shutting-down', 'API server is shutting down')
       uploads.set(uploadId, { id: uploadId, path: filePath, name, mime, size: bytes.length, tokenId: principal.keyId, createdAt: Date.now() })
     } catch (error) {
-      void rm(filePath, { force: true }).catch(() => {})
+      // EEXIST means the file was never created by us (flag 'wx'): deleting
+      // someone else's file would be wrong, so only clean up our own writes.
+      if (error?.code !== 'EEXIST') void rm(filePath, { force: true }).catch(() => {})
       throw error
     } finally {
       pendingUploads.delete(uploadId)
@@ -1075,16 +1094,21 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     const lastEventId = req.headers['last-event-id'] ? String(req.headers['last-event-id']) : undefined
     const { writeEvent, cleanup, onClose } = openSse(res, req, principal)
     if (res.writableEnded) return
+    const endSafely = () => {
+      if (!res.writableEnded) {
+        try { res.end() } catch { /* half-closed socket */ }
+      }
+    }
     const unsub = runs.subscribeRun(runId, (entry) => {
       writeEvent(entry.event, entry.data, entry.id)
       if (entry.event === 'run.completed' || entry.event === 'run.failed' || entry.event === 'run.stopped') {
+        endSafely()
         cleanup()
-        if (!res.writableEnded) res.end()
       }
     }, { lastEventId })
     if (unsub === null) {
+      endSafely()
       cleanup()
-      if (!res.writableEnded) res.end()
       return
     }
     onClose(unsub)
@@ -1449,7 +1473,8 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     for (const entry of uploads.values()) paths.push(entry.path)
     uploads.clear()
     pendingUploads.clear()
-    for (const path of paths) void rm(path, { force: true }).catch(() => {})
+    // Return the cleanup promise so host shutdown can drain temp-file removal.
+    return Promise.all(paths.map(path => rm(path, { force: true }).catch(() => {}))).then(() => {})
   }
 
   return { service, handleV1, dispose }

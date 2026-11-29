@@ -164,7 +164,10 @@ test('default off, auth rejections, query token rejection, DNS rebinding, and ra
   assert.equal(limited.status, 429)
   assert.ok(Number(limited.headers.get('retry-after')) >= 1)
 
-  // Audit log stores metadata only — never token secret, request body, or reply text
+  // Audit log stores metadata only — never token secret, request body, or reply text.
+  // Audit writes are async; draining the queue through a readAudit round-trip first
+  // guarantees every preceding line is on disk before we read the file.
+  await rt.apiEndpoint('api-audit', {})
   const auditRaw = readFileSync(join(home, 'api-audit.jsonl'), 'utf8')
   assert.ok(auditRaw.includes(meta.keyId))
   assert.equal(auditRaw.includes(token), false)

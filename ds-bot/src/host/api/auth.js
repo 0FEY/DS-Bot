@@ -1,7 +1,7 @@
 // External API configuration, token store, scope/target authorization, rate limits,
 // DNS-rebinding guards, and metadata-only audit log.
 import { createHash, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { appendFile, chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { isIP } from 'node:net'
 import { join } from 'node:path'
@@ -16,6 +16,7 @@ export const HIGH_RISK_SCOPES = new Set(['approval', 'team:manage'])
 
 const CONFIG_FILE = 'api-config.json'
 const TOKENS_FILE = 'api-tokens.json'
+const TOKEN_USAGE_FILE = 'api-token-usage.json'
 const AUDIT_FILE = 'api-audit.jsonl'
 const LEGACY_MCP_FILE = 'mcp.json'
 const LAST_USED_THROTTLE_MS = 60_000
@@ -41,9 +42,33 @@ function readJson(path, fallback) {
 function writeJsonAtomic(path, data) {
   mkdirSync(join(path, '..'), { recursive: true })
   const temp = `${path}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
-  writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
-  try { chmodSync(temp, 0o600) } catch { /* windows */ }
-  renameSync(temp, path)
+  try {
+    writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+    try { chmodSync(temp, 0o600) } catch { /* windows */ }
+    renameSync(temp, path)
+  } finally {
+    // Never strand a temp file next to the token store when the rename fails.
+    try { if (existsSync(temp)) rmSync(temp, { force: true }) } catch { /* best-effort */ }
+  }
+}
+
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+
+// Windows antivirus/search indexing transiently locks freshly written files;
+// retry the atomic rename a few times before giving up.
+async function renameWithRetry(temp, target, attempts = 5) {
+  let lastError
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      await rename(temp, target)
+      return
+    } catch (error) {
+      lastError = error
+      if (!RENAME_RETRY_CODES.has(error?.code) || i === attempts - 1) throw error
+      await new Promise(resolve => setTimeout(resolve, 25 * (i + 1)))
+    }
+  }
+  throw lastError
 }
 
 function hashSha256(salt, secret) {
@@ -130,6 +155,7 @@ function uniqueIds(list) {
 export function createApiAuth(rt) {
   const configPath = join(rt.home, CONFIG_FILE)
   const tokensPath = join(rt.home, TOKENS_FILE)
+  const tokenUsagePath = join(rt.home, TOKEN_USAGE_FILE)
   const auditPath = join(rt.home, AUDIT_FILE)
   const legacyMcpPath = join(rt.home, LEGACY_MCP_FILE)
 
@@ -143,9 +169,19 @@ export function createApiAuth(rt) {
   // array atomically (splice) at the moment a write starts, so a line pushed
   // after the drain can never be stranded in an already-written batch.
   const auditPending = []
-  let tokenWriteQueue = Promise.resolve()
+  // Monotonic epoch incremented by clearAudit(): any writer loop started before
+  // the clear MUST stop draining, so the clear's rm can never wipe post-clear entries.
+  let auditEpoch = 0
+  let auditWriteScheduled = false
+  // High-frequency lastUsedAt timestamps live in their own async sidecar file
+  // (api-token-usage.json), merged into reads on load. api-tokens.json keeps a
+  // SINGLE synchronous writer (saveTokens) and can never be raced or clobbered
+  // by background usage writes.
+  let tokenUsage = Object.create(null)
+  let usageQueue = Promise.resolve()
+  // Bumped by every synchronous token mutation; a slow async reload started
+  // before the mutation must never clobber the newer in-memory state.
   let tokenMutationSeq = 0
-  let lastSavedTokensPayload = null
   const tokenChangeListeners = new Set()
   // Sliding 60-second request timestamps per token keyId for optional per-minute limits.
   const rateWindows = new Map()
@@ -200,7 +236,7 @@ export function createApiAuth(rt) {
     writeJsonAtomic(configPath, config)
     const legacyClients = Array.isArray(legacy.clients) ? legacy.clients : []
     if (legacyClients.length > 0) {
-      const existing = readJson(tokensPath, [])
+      const existing = loadTokensSync()
       const list = Array.isArray(existing) ? existing : []
       const usedKeys = new Set(list.map(item => item?.keyId).filter(Boolean))
       for (const client of legacyClients) {
@@ -251,6 +287,58 @@ export function createApiAuth(rt) {
 
   const computeTokenVersion = list => JSON.stringify(list.map(tokenFingerprint))
 
+  // Only ENOENT means "no tokens on disk". A transient EPERM/EBUSY/EACCES read
+  // error (Windows file locks) or a torn parse must NEVER wipe the in-memory
+  // token set: it is the last good snapshot and dropping it would revoke every
+  // token and kill active SSE streams.
+  const loadTokensSync = () => {
+    try {
+      return JSON.parse(readFileSync(tokensPath, 'utf8'))
+    } catch (error) {
+      return error?.code === 'ENOENT' ? [] : tokens
+    }
+  }
+
+  const loadTokensAsync = async () => {
+    try {
+      return JSON.parse(await readFile(tokensPath, 'utf8'))
+    } catch (error) {
+      return error?.code === 'ENOENT' ? [] : tokens
+    }
+  }
+
+  const loadUsageSync = () => {
+    try {
+      const raw = JSON.parse(readFileSync(tokenUsagePath, 'utf8'))
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const [key, value] of Object.entries(raw)) {
+          if (Number.isFinite(value) && value > (tokenUsage[key] ?? 0)) tokenUsage[key] = value
+        }
+      }
+    } catch { /* absent or corrupt sidecar is non-fatal */ }
+  }
+
+  const loadUsageAsync = async () => {
+    try {
+      const raw = JSON.parse(await readFile(tokenUsagePath, 'utf8'))
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const [key, value] of Object.entries(raw)) {
+          if (Number.isFinite(value) && value > (tokenUsage[key] ?? 0)) tokenUsage[key] = value
+        }
+      }
+    } catch { /* absent or corrupt sidecar is non-fatal */ }
+  }
+
+  // Usage sidecar merged with the tokens-file copy: take the newest so a
+  // restart never regresses a token's last-use timestamp.
+  const usageOf = (entry) => {
+    const sidecar = tokenUsage[entry.keyId]
+    const embedded = Number.isFinite(entry.lastUsedAt) ? entry.lastUsedAt : null
+    if (sidecar === undefined) return embedded
+    if (embedded === null) return sidecar
+    return Math.max(sidecar, embedded)
+  }
+
   const applyLoadedTokens = (raw) => {
     tokens = Array.isArray(raw) ? raw.filter(item => item && typeof item === 'object' && typeof item.keyId === 'string') : []
     const version = computeTokenVersion(tokens)
@@ -263,12 +351,15 @@ export function createApiAuth(rt) {
     return tokens
   }
 
-  const reloadTokens = () => applyLoadedTokens(readJson(tokensPath, []))
+  const reloadTokens = () => {
+    loadUsageSync()
+    return applyLoadedTokens(loadTokensSync())
+  }
 
   const reloadTokensAsync = async () => {
     const seqBefore = tokenMutationSeq
-    let raw = []
-    try { raw = JSON.parse(await readFile(tokensPath, 'utf8')) } catch {}
+    await loadUsageAsync()
+    const raw = await loadTokensAsync()
     if (seqBefore !== tokenMutationSeq) return tokens
     return applyLoadedTokens(raw)
   }
@@ -276,7 +367,8 @@ export function createApiAuth(rt) {
   const saveTokens = () => {
     if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { code: 'bot/read-only' })
     tokenMutationSeq += 1
-    lastSavedTokensPayload = `${JSON.stringify(tokens, null, 2)}\n`
+    // The single writer of api-tokens.json: fully synchronous, so create/update/
+    // revoke ordering can never be inverted by background async writes.
     writeJsonAtomic(tokensPath, tokens)
   }
 
@@ -286,49 +378,50 @@ export function createApiAuth(rt) {
     auditDirReady = true
   }
 
-  async function writeTokensPayloadAsync(payload) {
+  async function writeJsonFileAtomicAsync(targetPath, payload) {
     await ensureHomeDirAsync()
-    const temp = `${tokensPath}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
+    const temp = `${targetPath}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
     try {
-      await writeFile(temp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
-    } catch (error) {
-      if (error?.code !== 'ENOENT') throw error
-      auditDirReady = false
-      await ensureHomeDirAsync()
-      await writeFile(temp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      try {
+        await writeFile(temp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error
+        auditDirReady = false
+        await ensureHomeDirAsync()
+        await writeFile(temp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      }
+      try { await chmod(temp, 0o600) } catch { /* windows */ }
+      await renameWithRetry(temp, targetPath)
+    } finally {
+      // A failed rename must never strand its temp file beside the target.
+      await rm(temp, { force: true }).catch(() => {})
     }
-    try { await chmod(temp, 0o600) } catch { /* windows */ }
-    return temp
   }
 
-  function persistLastUsedAsync() {
+  async function writeUsageNow() {
+    // Prune entries whose token no longer exists so the sidecar stays bounded.
+    const live = new Set(tokens.map(item => item.keyId))
+    const snapshot = Object.create(null)
+    for (const [key, value] of Object.entries(tokenUsage)) {
+      if (live.has(key)) snapshot[key] = value
+    }
+    try {
+      await writeJsonFileAtomicAsync(tokenUsagePath, `${JSON.stringify(snapshot, null, 2)}\n`)
+    } catch { /* usage timestamps are best-effort metadata */ }
+  }
+
+  // Fire-and-forget usage persistence: serialized on usageQueue, coalesced by
+  // snapshot-at-write-time so a burst of authentications collapses into one
+  // write chain instead of one link per request.
+  function persistUsageAsync() {
     if (!writes()) return Promise.resolve()
-    const seq = tokenMutationSeq
-    const payload = `${JSON.stringify(tokens, null, 2)}\n`
-    const next = tokenWriteQueue.then(async () => {
-      if (!writes() || seq !== tokenMutationSeq) return
-      let temp = null
-      try {
-        temp = await writeTokensPayloadAsync(payload)
-        if (seq !== tokenMutationSeq) {
-          await rm(temp, { force: true }).catch(() => {})
-          return
-        }
-        await rename(temp, tokensPath)
-        temp = null
-        // If a synchronous create/update/revoke landed during the rename syscall,
-        // immediately re-persist the authoritative snapshot so disk never regresses.
-        if (seq !== tokenMutationSeq && lastSavedTokensPayload !== null && writes()) {
-          const authoritative = lastSavedTokensPayload
-          const repairTemp = await writeTokensPayloadAsync(authoritative)
-          await rename(repairTemp, tokensPath)
-        }
-      } catch {
-        if (temp !== null) await rm(temp, { force: true }).catch(() => {})
-      }
-    })
-    tokenWriteQueue = next.catch(() => {})
-    return tokenWriteQueue
+    const next = usageQueue.then(writeUsageNow, writeUsageNow)
+    usageQueue = next.catch(() => {})
+    return usageQueue
+  }
+
+  function flushUsage() {
+    return usageQueue
   }
 
   reloadTokens()
@@ -542,7 +635,7 @@ export function createApiAuth(rt) {
       privateBotIds: Array.isArray(entry.privateBotIds) ? entry.privateBotIds : [],
       createdAt: entry.createdAt ?? 0,
       expiresAt: entry.expiresAt ?? null,
-      lastUsedAt: entry.lastUsedAt ?? null,
+      lastUsedAt: usageOf(entry),
       paused: entry.paused === true,
       revoked: entry.revoked === true,
       maxConcurrentRuns: positiveLimit(entry.maxConcurrentRuns, config.maxConcurrentRuns),
@@ -696,12 +789,17 @@ export function createApiAuth(rt) {
       return { ok: false, status: 401, code: 'api/token-expired', message: 'This API token has expired' }
     }
 
+    // Build the principal BEFORE any further await: once the entry is validated,
+    // the auth decision is final. The usage persist is fire-and-forget so no disk
+    // latency (and no TOCTOU window) exists on the authentication hot path.
+    const principal = buildPrincipal(entry)
     const now = Date.now()
-    if (!entry.lastUsedAt || now - entry.lastUsedAt >= LAST_USED_THROTTLE_MS) {
-      entry.lastUsedAt = now
-      await persistLastUsedAsync()
+    const lastUsed = usageOf(entry)
+    if (!lastUsed || now - lastUsed >= LAST_USED_THROTTLE_MS) {
+      tokenUsage[entry.keyId] = now
+      void persistUsageAsync()
     }
-    return { ok: true, token: buildPrincipal(entry) }
+    return { ok: true, token: principal }
   }
 
   // Builds a live authorization principal that always re-checks current Bot privacy on rt.state.
@@ -852,33 +950,55 @@ export function createApiAuth(rt) {
       temp = `${auditPath}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
       await writeFile(temp, `${kept.join('\n')}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
       try { await chmod(temp, 0o600) } catch { /* windows */ }
-      await rename(temp, auditPath)
+      await renameWithRetry(temp, auditPath)
       temp = null
     } catch {
       if (temp !== null) await rm(temp, { force: true }).catch(() => {})
     }
   }
 
-  async function writePendingAudits() {
-    while (auditPending.length > 0) {
-      const batch = auditPending.splice(0, auditPending.length)
-      const payload = batch.join('')
-      try {
-        await ensureHomeDirAsync()
+  // `epoch` is captured when the drain is SCHEDULED (inside recordAudit), not
+  // when it runs: a drain enqueued before clearAudit() must see the stale epoch
+  // even though clearAudit already ran by the time the drain executes.
+  async function writePendingAudits(epoch) {
+    let staleEpoch = false
+    try {
+      while (auditPending.length > 0) {
+        // clearAudit() ran while this writer was queued or mid-flight: stop
+        // immediately so the clear's rm executes BEFORE any post-clear entries
+        // are drained, never deleting lines recorded after the clear.
+        if (auditEpoch !== epoch) {
+          staleEpoch = true
+          return
+        }
+        const batch = auditPending.splice(0, auditPending.length)
+        const payload = batch.join('')
         try {
-          await appendFile(auditPath, payload, { encoding: 'utf8', mode: 0o600 })
-        } catch (error) {
-          if (error?.code !== 'ENOENT') throw error
-          auditDirReady = false
           await ensureHomeDirAsync()
-          await appendFile(auditPath, payload, { encoding: 'utf8', mode: 0o600 })
-        }
-        writesSinceRotate += batch.length
-        if (writesSinceRotate >= AUDIT_ROTATE_CHECK_EVERY) {
-          writesSinceRotate = 0
-          await rotateAuditAsync()
-        }
-      } catch { /* best-effort */ }
+          try {
+            await appendFile(auditPath, payload, { encoding: 'utf8', mode: 0o600 })
+          } catch (error) {
+            if (error?.code !== 'ENOENT') throw error
+            auditDirReady = false
+            await ensureHomeDirAsync()
+            await appendFile(auditPath, payload, { encoding: 'utf8', mode: 0o600 })
+          }
+          writesSinceRotate += batch.length
+          if (writesSinceRotate >= AUDIT_ROTATE_CHECK_EVERY) {
+            writesSinceRotate = 0
+            await rotateAuditAsync()
+          }
+        } catch { /* best-effort */ }
+      }
+    } finally {
+      auditWriteScheduled = false
+      if (staleEpoch && auditPending.length > 0 && writes()) {
+        // Entries recorded after the clear must still be written — but strictly
+        // AFTER the clear's rm. Re-enqueueing here lands the drain behind it.
+        auditWriteScheduled = true
+        const nextEpoch = auditEpoch
+        void enqueueAudit(() => writePendingAudits(nextEpoch))
+      }
     }
   }
 
@@ -899,8 +1019,18 @@ export function createApiAuth(rt) {
       ...(entry.runId ? { runId: entry.runId } : {}),
       durationMs: Math.max(0, Math.round(Number(entry.durationMs ?? 0))),
     }
+    // Bounded pending memory: drop the oldest line on overflow rather than
+    // growing without limit when the disk stalls.
     auditPending.push(`${JSON.stringify(record)}\n`)
-    return enqueueAudit(writePendingAudits)
+    if (auditPending.length > AUDIT_MAX_ENTRIES) auditPending.shift()
+    // Coalesce drain scheduling: at most one drain link per flush window
+    // instead of chaining one .then() per audit line.
+    if (!auditWriteScheduled) {
+      auditWriteScheduled = true
+      const epoch = auditEpoch
+      return enqueueAudit(() => writePendingAudits(epoch))
+    }
+    return auditQueue
   }
 
   function flushAudit() {
@@ -930,6 +1060,7 @@ export function createApiAuth(rt) {
 
   function clearAudit() {
     if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { code: 'bot/read-only' })
+    auditEpoch += 1
     auditPending.length = 0
     writesSinceRotate = 0
     return enqueueAudit(async () => {
@@ -940,7 +1071,7 @@ export function createApiAuth(rt) {
 
   function dispose() {
     tokenChangeListeners.clear()
-    return Promise.all([auditQueue, tokenWriteQueue]).then(() => {})
+    return Promise.all([auditQueue, usageQueue]).then(() => {})
   }
 
   return {
@@ -961,7 +1092,8 @@ export function createApiAuth(rt) {
     readAudit,
     clearAudit,
     flushAudit,
+    flushUsage,
     dispose,
-    paths: { configPath, tokensPath, auditPath },
+    paths: { configPath, tokensPath, tokenUsagePath, auditPath },
   }
 }

@@ -2,6 +2,10 @@
 // Run coordinator, auth, scopes, and privacy filters as /v1/*.
 import { httpError, readJsonBody, sendJson } from './routes.js'
 
+// Shared no-op 'error' absorber: keeps late EPIPE/ECONNRESET events on torn-down
+// SSE responses from surfacing as unhandled 'error' events that crash the host.
+function noopErrorListener() {}
+
 const BOT_PREFIX = 'dsbot/bot/'
 const GROUP_PREFIX = 'dsbot/group/'
 const DEFAULT_SYNC_WAIT_SEC = 180
@@ -107,6 +111,23 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
           'x-dsbot-run-id': run.runId,
           'x-dsbot-status': run.status,
         })
+        const dead = () => cleaned || res.writableEnded || res.destroyed === true
+        const safeWrite = (chunk) => {
+          if (dead()) { cleanup(); return false }
+          try {
+            res.write(chunk)
+            return true
+          } catch {
+            cleanup()
+            return false
+          }
+        }
+        const sendDoneAndEnd = () => {
+          if (!res.writableEnded) {
+            safeWrite('data: [DONE]\n\n')
+            try { res.end() } catch { /* half-closed socket */ }
+          }
+        }
         const cleanup = () => {
           if (cleaned) return
           cleaned = true
@@ -122,20 +143,21 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
           req.removeListener?.('close', cleanup)
           res.removeListener?.('close', cleanup)
           res.removeListener?.('error', cleanup)
+          // A half-closed socket can still emit 'error' (EPIPE/ECONNRESET) after
+          // the stream is torn down; absorb it so the host never crashes.
+          res.on?.('error', noopErrorListener)
         }
         const client = {
           res,
           close: () => {
+            sendDoneAndEnd()
             cleanup()
-            if (!res.writableEnded) {
-              try { res.write('data: [DONE]\n\n'); res.end() } catch {}
-            }
           },
         }
         const sendChunk = (delta, finishReason = null) => {
           if (principal.isCurrent?.() === false) { client.close(); return }
-          if (res.writableEnded) return
-          res.write(`data: ${JSON.stringify({
+          if (dead()) { cleanup(); return }
+          safeWrite(`data: ${JSON.stringify({
             id: chatId,
             object: 'chat.completion.chunk',
             created,
@@ -186,20 +208,14 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
           } else if (entry.event === 'human.required') {
             const latest = runs.getRunForPrincipal(run.runId, principal)
             sendChunk({ content: `\n${waitingNotice(latest.ok ? latest.run : run)}` }, 'stop')
-            if (!res.writableEnded) {
-              res.write('data: [DONE]\n\n')
-              res.end()
-            }
+            sendDoneAndEnd()
             cleanup()
           } else if (entry.event === 'run.completed' || entry.event === 'run.failed' || entry.event === 'run.stopped') {
             if (!sawDelta && entry.data?.output?.text) {
               sendChunk({ content: entry.data.output.text })
             }
             sendChunk({}, 'stop')
-            if (!res.writableEnded) {
-              res.write('data: [DONE]\n\n')
-              res.end()
-            }
+            sendDoneAndEnd()
             cleanup()
           }
         })
