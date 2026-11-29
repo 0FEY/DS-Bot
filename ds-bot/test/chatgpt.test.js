@@ -399,7 +399,7 @@ test('ChatGPT models expose selectable reasoning efforts through real DSH pi-ai 
   assert.equal(step2Req.headers['session-id'], step1Req.headers['session-id'])
   assert.equal(step2Req.headers['x-client-request-id'], step1Req.headers['x-client-request-id'])
   assert.deepEqual(step2Req.body.input[2], reasoningItem)
-  assert.deepEqual(step2Req.body.input[3], callItem)
+  assert.deepEqual(step2Req.body.input[3], { ...callItem, status: 'completed' })
   assert.deepEqual(step2Req.body.input[4], { type: 'function_call_output', call_id: 'call_step1', output: '22C sunny' })
 
   // Forked sessions mapped to a parent cache affinity root route onto the parent's

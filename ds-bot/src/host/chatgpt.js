@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { serviceOf } from './services.js'
 
 export const CHATGPT_PROVIDER = 'openai-chatgpt'
@@ -92,14 +92,36 @@ export function install(rt, { env = process.env, request = appChatGPTRequest, ip
   const affinityOriginal = new WeakMap()
   const isCacheAffinityRewritten = options => options !== null && typeof options === 'object' && affinityOriginal.has(options)
   const originalSessionId = options => (options !== null && typeof options === 'object' ? affinityOriginal.get(options) : undefined)
+  const CACHE_KEY_MAX = 64
+  const VALID_CACHE_KEY = /^[\x21-\x7E]{1,64}$/
+  const stableCacheKey = (key) => {
+    if (typeof key !== 'string' || key === '') return undefined
+    if (VALID_CACHE_KEY.test(key)) return key
+    const colon = key.indexOf(':')
+    const prefix = (colon > 0 ? key.slice(0, colon) : 'cache').replace(/[^\x21-\x7E]/g, '').slice(0, 24) || 'cache'
+    const digest = createHash('sha256').update(key).digest('hex').slice(0, CACHE_KEY_MAX - prefix.length - 1)
+    return `${prefix}:${digest}`
+  }
+  const prefixPreservingCompaction = options => options.purpose === 'compaction'
+    && options.system === undefined && Array.isArray(options.messages) && options.messages.length > 1
   rt.ctx.on?.('llm/stream', function cacheAffinitySession(options, next) {
     if (affinityOriginal.has(options)) return next()
     if (typeof options.sessionId !== 'string' || options.sessionId === '') return next()
-    if (options.purpose !== undefined || rt.ownRequest?.(options)) return next()
+    if (rt.ownRequest?.(options)) return next()
     if (rt.isLocalAgentRoute?.(options.provider) === true) return next()
-    const affinity = rt.cacheAffinityOf?.(options.sessionId)
-    if (affinity === undefined || affinity === options.sessionId) return next()
-    const nextOptions = { ...options, sessionId: affinity }
+    const affinity = rt.cacheAffinityOf?.(options.sessionId) ?? options.sessionId
+    let cacheSessionId
+    if (options.purpose === 'session-title') {
+      cacheSessionId = stableCacheKey(`title:${options.sessionId}`)
+    } else if (options.purpose === 'aside' || prefixPreservingCompaction(options)) {
+      cacheSessionId = stableCacheKey(affinity)
+    } else if (options.purpose !== undefined) {
+      return next()
+    } else {
+      cacheSessionId = stableCacheKey(affinity)
+    }
+    if (cacheSessionId === undefined || cacheSessionId === options.sessionId) return next()
+    const nextOptions = { ...options, sessionId: cacheSessionId }
     affinityOriginal.set(nextOptions, options.sessionId)
     return rt.ctx.llm.stream(nextOptions)
   })

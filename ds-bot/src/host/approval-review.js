@@ -9,6 +9,15 @@ export const REVIEW_TIMEOUT_MS = 30_000
 const INPUT_MAX = 96_000
 const INSPECT_MAX_CALLS = 6
 const INSPECT_TEXT_MAX = 32 * 1024
+const CACHE_KEY_MAX = 64
+const VALID_CACHE_KEY = /^[\x21-\x7E]{1,64}$/
+const stableCacheKey = (key) => {
+  if (VALID_CACHE_KEY.test(key)) return key
+  const colon = key.indexOf(':')
+  const prefix = (colon > 0 ? key.slice(0, colon) : 'cache').replace(/[^\x21-\x7E]/g, '').slice(0, 24) || 'cache'
+  const digest = createHash('sha256').update(key).digest('hex').slice(0, CACHE_KEY_MAX - prefix.length - 1)
+  return `${prefix}:${digest}`
+}
 
 // A failure of the automatic review itself, never a verdict on the action. The
 // code is the stable diagnostic key persisted in the audit record; the message
@@ -1016,18 +1025,22 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
   // withholds the entire call; what crosses is the structurally redacted
   // form. Shape survives so judgment survives; the material itself never
   // leaves the host.
-  const buildInput = evidenceItems => {
+  const buildInitialInput = () => {
     const structure = {
       tool: request.toolName,
       action: payloadAction,
       context: fullContext,
-      ...(evidenceItems.length > 0 ? { evidence: evidenceItems } : {}),
     }
     const raw = JSON.stringify(structure)
     return { raw, text: JSON.stringify(redactValue(structure)) }
   }
+  const buildEvidenceInput = item => {
+    const structure = { evidence: [item] }
+    const raw = JSON.stringify(structure)
+    return { raw, text: JSON.stringify(redactValue(structure)) }
+  }
 
-  const firstInput = buildInput([])
+  const firstInput = buildInitialInput()
   if (firstInput.text.length > INPUT_MAX) throw reviewError('input-limit', 'The action and context are too large for automatic review')
   // Secret substitution would hide the very data being approved. Keep that
   // case manual — the scan runs on the raw payload, before any structural
@@ -1044,15 +1057,18 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
   let rounds = 0
   let verdict
   let evidenceIncomplete = false
+  const ownerSessionId = owner.ownerSessionId ?? owner.sessionId ?? 'owner'
+  const reviewSessionId = stableCacheKey(`approval:${ownerSessionId}:${request.callId ?? owner.sessionId ?? 'review'}`)
+  let messages = [{ role: 'user', content: [{ type: 'text', text: firstInput.text }] }]
+  let inputLength = firstInput.text.length
   for (;;) {
     rounds += 1
     if (rounds > INSPECT_MAX_CALLS + 1) throw reviewError('input-limit', 'The review used up its inspection budget')
-    const messages = [{ role: 'user', content: [{ type: 'text', text: buildInput(evidenceItems).text }] }]
     rt.tagUsage?.(messages, { sessionId: owner.sessionId, kind: 'approval' })
     const assembler = new BlockAssembler()
     try {
       for await (const chunk of rt.ctx.llm.stream({
-        ...route, system: REVIEW_SYSTEM, messages, tools: [],
+        ...route, system: REVIEW_SYSTEM, messages, tools: [], sessionId: reviewSessionId,
         maxTokens: Math.min(info?.defaultMaxTokens ?? 8000, 8000), signal,
       })) assembler.push(chunk)
     } catch (error) {
@@ -1087,9 +1103,14 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
     } else {
       evidenceItems.push({ kind: inspection.kind, target: inspection.target, result })
     }
-    const nextInput = buildInput(evidenceItems)
-    if (nextInput.text.length > INPUT_MAX) throw reviewError('input-limit', 'The action and context are too large for automatic review')
+    const nextInput = buildEvidenceInput(evidenceItems.at(-1))
+    inputLength += nextInput.text.length
+    if (inputLength > INPUT_MAX) throw reviewError('input-limit', 'The action and context are too large for automatic review')
     if (rt.redactSecrets && rt.redactSecrets(nextInput.raw) !== nextInput.raw) throw reviewError('protected-evidence', 'The action contains protected information; review it manually')
+    messages = [...messages,
+      { role: 'assistant', content: [{ type: 'text', text: output }] },
+      { role: 'user', content: [{ type: 'text', text: nextInput.text }] },
+    ]
   }
 
   try {
