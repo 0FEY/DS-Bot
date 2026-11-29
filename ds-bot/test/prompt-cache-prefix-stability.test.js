@@ -5,7 +5,9 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
-import LlmRuntime, { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { install as installChatGPT } from '../src/host/chatgpt.js'
 import { sessionComplete } from '../src/host/browser/session-model.js'
 import { install as installExtraFolders } from '../src/host/extra-folders.js'
@@ -115,6 +117,14 @@ test('stable cache keys cannot collide across tuple shape, colons, or raw and ha
 })
 
 
+function deepFreeze(value) {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) deepFreeze(child)
+    Object.freeze(value)
+  }
+  return value
+}
+
 test('a prepared session-title dispatch rewrites its cache key without preparing twice', async t => {
   const llmContext = new Context()
   await llmContext.plugin(LlmRuntime)
@@ -141,17 +151,72 @@ test('a prepared session-title dispatch rewrites its cache key without preparing
   installChatGPT(rt, { env: {}, request: async () => ({ state: 'unsupported' }), ipc: { on() {}, off() {} } })
 
   const call = await llmContext.llm.prepareCall({ provider: 'mock', model: 'default' })
-  for await (const chunk of call.stream({
+  for await (const chunk of call.stream(deepFreeze({
     ...call.config,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'Name this chat' }] }],
     sessionId: 'title-owner',
     purpose: 'session-title',
-  })) void chunk
+  }))) void chunk
 
   assert.equal(prepares, 1, 'cache rewriting must stay inside the prepared dispatch')
   assert.equal(delivered.length, 1)
   assert.equal(delivered[0].sessionId, stableCacheKey('title', 'title-owner'))
   assert.equal(rt.originalSessionId(delivered[0]), 'title-owner')
+})
+
+test('real Agent Loop frozen main chat and prefix-preserving compaction share one cache key', async t => {
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx)
+  let prepares = 0
+  const delivered = []
+  class LoopAdapter extends LlmAdapter {
+    async prepareCall(provider, model, signal) {
+      prepares += 1
+      return super.prepareCall(provider, model, signal)
+    }
+    async *stream(options) {
+      delivered.push(options)
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'ok' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  ctx.llm.registerAdapter(['mock'], new LoopAdapter())
+  const frozenAtEntry = []
+  ctx.on('llm/stream', (options, next) => { frozenAtEntry.push(Object.isFrozen(options)); return next() })
+  const rt = {
+    ctx,
+    cacheAffinityOf: id => id === 'cache-child' ? 'cache-parent' : undefined,
+    ownRequest: () => false,
+    isLocalAgentRoute: () => false,
+  }
+  installChatGPT(rt, { env: {}, request: async () => ({ state: 'unsupported' }), ipc: { on() {}, off() {} } })
+  const harness = await mountAgentLoopTestHarness(ctx)
+  const agent = await harness.create(SessionId('cache-child'), { provider: 'mock', model: 'default' })
+  const idle = new Promise(resolve => {
+    const dispose = ctx.on('agent/status', ({ status }) => { if (status === 'idle') { dispose(); resolve() } })
+  })
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }))
+  await idle
+
+  const expected = stableCacheKey('session', 'cache-parent')
+  assert.equal(prepares, 1, 'the real loop request stays on its single prepared call')
+  assert.equal(frozenAtEntry[0], true, 'the real Agent Loop request enters llm/stream deep-frozen')
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0].sessionId, expected)
+  assert.ok(Object.isFrozen(delivered[0]), 'the adapter receives an immutable rewritten request')
+  assert.equal(rt.originalSessionId(delivered[0]), 'cache-child')
+
+  const compaction = markPrefixReusableCompaction({
+    provider: 'mock', model: 'default', sessionId: 'cache-child', purpose: 'compaction',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'compact' }] }],
+    toolHistory: { additions: [], removals: [] },
+  })
+  for await (const chunk of ctx.llm.stream(compaction)) void chunk
+  assert.equal(delivered.length, 2)
+  assert.equal(delivered[1].sessionId, expected, 'main chat and prefix-preserving compaction share the exact cache key')
 })
 
 test('/btw on a forked child inherits the clamped parent affinity key while usage stays on the child', async t => {
