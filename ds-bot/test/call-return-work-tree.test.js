@@ -1423,7 +1423,14 @@ test('R1 P1-1: user turn abort/yield and direct non-coordDb relay end do NOT set
   assert.equal(rt.coordDb.listInbox(workId, { unreadOnly: true }).length, 1, 'unread inbox must NOT be prematurely acked')
 
   // 4) Pre-step hard failure before user/message (isUserTurn: true, hadUserMessage: false) -> MUST fail active claim!
+  // Mirror real DSH ReactLoopAgent inbox-claim events so D2 proves turn 13 carried this delivery
+  // (without D2 proof, an unrelated user turn failing pre-commit must NOT touch activeClaim).
+  const dmB = agents.get('dm-b')
+  dmB.session.events.length = 0
+  dmB.inbox.nextTurn.length = 0
+  emit('dm-b', 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 0, inserted: [{ id: reqMsg.id ?? 'm-prestep', source: reqMsg.source }] })
   emit('dm-b', 'turn/start', { turn: 13 })
+  emit('dm-b', 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'claimed' })
   emit('dm-b', 'turn/end', { turn: 13, reason: { kind: 'error', error: { code: 'MODEL_ERR', message: 'pre-step boom' } } })
   await settle(() => rt.coordDb.getWork(workId).status === 'failed', 2000, 'pre-step hard failure must fail active claim')
 })
