@@ -2131,7 +2131,7 @@ export function install(rt) {
     const spokeThisRound = (room.seen[member.id] ?? 0) >= round.startSeq
     const overrideInstructions = slot.resultOnly
       ? `These are results of a finished request. Your reply is for the group; names in it do not call anyone. For a distinct next task use delegate_work with follow_up_to "${slot.resultRef}".`
-      : slot.workId !== undefined
+      : (slot.workId !== undefined && slot.by !== undefined)
         ? 'This is a delegated request. Your final answer goes back to its caller. Names in your progress or answer do not call other members; use delegate_work to assign a separate task.'
         : undefined
     const instructions = overrideInstructions ?? ROOM_CALLS
@@ -3919,7 +3919,7 @@ export function install(rt) {
 
       const askedBy = info.role === 'room' ? info.askedBy : (info.askedBy ?? work?.meta?.callerBotId)
       if (askedBy === room.admin && (!isPass(text) || shown || hasFiles)) rt.goalTaskReported?.(room.id, member.id)
-      if (workId !== undefined && work !== undefined) {
+      if (workId !== undefined && work !== undefined && work.meta?.role !== 'room_invite') {
         let postedSeq
         if (!isPass(text) || hasFiles) {
           const line = say(room, {
@@ -3959,23 +3959,29 @@ export function install(rt) {
           worked: toolCount > 0,
         })
         if (postedSeq !== undefined) await rt.save()
-      } else if (!isPass(text) || hasFiles) {
-        await postToRoom(room, member, isPass(text) ? '' : text, {
-          late: true,
-          route: askedBy ? roomResult(askedBy) : roomVisible(),
-          ...(askedBy ? { askedBy } : {}),
-          ...delivered,
-          ...(claims === undefined ? {} : { claims }),
-          ...(changes === undefined ? {} : { changes }),
-        })
-      } else if (changes !== undefined) {
-        await postToRoom(room, member, '', {
-          late: true,
-          done: true,
-          quiet: true,
-          route: roomVisible(),
-          changes,
-        })
+      } else {
+        if (workId !== undefined && work?.meta?.role === 'room_invite') {
+          const outcome = (!isPass(text) || shown || hasFiles || changes !== undefined) ? 'done' : 'stopped'
+          try { handle?.settleWork({ workId, outcome, force: true, summary: isPass(text) ? '' : text }) } catch {}
+        }
+        if (!isPass(text) || hasFiles) {
+          await postToRoom(room, member, isPass(text) ? '' : text, {
+            late: true,
+            route: askedBy ? roomResult(askedBy) : roomVisible(),
+            ...(askedBy ? { askedBy } : {}),
+            ...delivered,
+            ...(claims === undefined ? {} : { claims }),
+            ...(changes === undefined ? {} : { changes }),
+          })
+        } else if (changes !== undefined) {
+          await postToRoom(room, member, '', {
+            late: true,
+            done: true,
+            quiet: true,
+            route: roomVisible(),
+            changes,
+          })
+        }
       }
     } finally {
       if (!keepExplicit && info?.exchangeId !== undefined) explicitCallsByExchange.delete(info.exchangeId)

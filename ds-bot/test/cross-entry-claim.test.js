@@ -369,17 +369,17 @@ test('explicit claim_task / release_claim / list_claims enforce first-write-wins
     /Cannot release claim "queue:cleanup-42": it is held by Dev/,
   )
 
-  // Private Bot's claim is hidden from non-private Bots in list_claims AND conflict refusals.
-  await tool('claim_task', { key: 'secret:audit-99' }, 'p')
+  // Private Bot's claim is hidden from non-private Bots in list_claims AND conflict refusals (including repo name).
+  await tool('claim_task', { key: 'secret-org/secret-repo#9999' }, 'p')
   const opsList = await tool('list_claims', {}, 'c')
   assert.match(opsList, /queue:cleanup-42: Dev/)
-  assert.doesNotMatch(opsList, /secret:audit-99/)
+  assert.doesNotMatch(opsList, /secret-org/)
   await assert.rejects(
-    tool('claim_task', { key: 'secret:audit-99' }, 'c'),
-    (err) => /already held by another Bot/.test(err.message) && !/Vault/.test(err.message),
+    tool('claim_task', { key: '#9999' }, 'c'),
+    (err) => /already claimed by another Bot/.test(err.message) && !/Vault/.test(err.message) && !/secret-org/.test(err.message),
   )
   const privateList = await tool('list_claims', {}, 'p')
-  assert.match(privateList, /secret:audit-99: Vault/)
+  assert.match(privateList, /gh:secret-org\/secret-repo#9999: Vault/)
 
   // Owner releases claim, then Ops can acquire it.
   const released = await tool('release_claim', { key: 'queue:cleanup-42' }, 'b')
@@ -427,7 +427,16 @@ test('external post_to_group reserves invite work, resolveAgent failure strands 
   }, 'a')
   assert.match(posted, /Posted in "Eng"/)
 
-  // 2. Duplicate delegate_work from another Bot (Ops) with request_id fails without poisoning request_id as uncertain.
+  // 2. Duplicate delegate_work (both deliver_to me and deliver_to user) with request_id fails without poisoning request_id as uncertain.
+  await assert.rejects(
+    tool('delegate_work', {
+      to: 'Dev',
+      goal: 'audit external invite path for #2551',
+      deliver_to: 'user',
+      request_id: 'req-dup-user-1',
+    }, 'c'),
+    /Not sent:/,
+  )
   await assert.rejects(
     tool('delegate_work', {
       to: 'Dev',
