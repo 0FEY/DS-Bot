@@ -589,8 +589,8 @@ export function install(rt) {
   // `room.seq` starts at 1 in every room, so a key of the seq alone would collide across rooms.
   // Exported so a test can pin the key space without pretending to drive the whole round.
   const lineWriteKey = (room, seq) => lineWriteKeyOf(room.id, seq)
-  // Read-only view of the table for tests: the rollback reads it, so pinning what it holds is
-  // the only way to see that a line is watched through its own room's write.
+  // Read-only observation point for tests: it only reads the keys already in the table, never
+  // takes part in a write, and scopes itself to one room through the `bookOf` prefix above.
   rt.lineWriteKeysOf = roomId => [...lineWrites.keys()].filter(key => String(key).startsWith(`${bookOf(roomId)}:`))
   const appendLine = (room, line) => {
     ensureRoomLog(room)

@@ -6628,8 +6628,11 @@ test('the write of a line is keyed per room, not per bare seq', async (t) => {
 // the write another room queued: that room's refusal fires this room's rollback and withdraws
 // a result whose own line the book kept.
 //
-// This drives the rollback path itself - asserting lineWriteKeyOf alone would only pin the
-// key function, not the fact that the rollback uses it.
+// This pins the key space the table is written with. Asserting lineWriteKeyOf alone would only
+// pin the key function, not the fact that `appendLine` files the write under it. The lookup
+// side is covered by the rollback regressions earlier in this file: they drive a seq-bearing
+// settle, and with only `lineWrites.get` reverted to the bare seq they withdraw a result they
+// must keep (`1 !== 0`). Between them the two sides are pinned; neither test covers both.
 test('a line is watched through its own room write, not another room line', async (t) => {
   const host = await start(
     t,
