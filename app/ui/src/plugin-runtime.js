@@ -7,24 +7,13 @@ import { noteClientError } from '../../../ds-bot/src/client/diagnostics.js'
 import { sanitizeUserSheet } from '../../../ds-bot/src/client/theme-css.js'
 import { registerShape, registerTheme } from '../../../ds-bot/src/client/themes.js'
 import { themeCssLoadsRemoteFiles, themeCssWithoutImports } from '../../../ds-bot/src/shared/theme-css.js'
+import { bustImportUrl } from './import-url.js'
 import { slots as defaultSlots } from './slots.js'
+
+export { bustImportUrl }
 
 const EMPTY_PLUGINS = Object.freeze([])
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' && typeof document !== 'undefined' ? useLayoutEffect : useEffect
-
-export function bustImportUrl(url, attempt = 0) {
-  const raw = String(url ?? '')
-  if (!raw || attempt <= 0) return raw
-  const hashIdx = raw.indexOf('#')
-  const hash = hashIdx >= 0 ? raw.slice(hashIdx) : ''
-  const withoutHash = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw
-  const queryIdx = withoutHash.indexOf('?')
-  if (queryIdx < 0) return `${withoutHash}?retry=${attempt}${hash}`
-  const base = withoutHash.slice(0, queryIdx)
-  const params = new URLSearchParams(withoutHash.slice(queryIdx + 1))
-  params.set('retry', String(attempt))
-  return `${base}?${params.toString()}${hash}`
-}
 
 function defaultImporter(specifier) {
   return import(/* @vite-ignore */ specifier)
@@ -225,13 +214,37 @@ export function createPluginRuntime({
       return safe
     }
 
+    const registerSlot = (spec, component) => track(slots.register({ ...spec, pluginId: entry.id, runtime: runtimeRef.api }, component))
+    const pluginSlots = Object.freeze({
+      ...slots,
+      register: registerSlot,
+      ...(slots.declare && { declare: (name, spec) => track(slots.declare(name, spec)) }),
+      inject: (name, callback) => {
+        if (entry.disposed || entry.generation !== gen) return () => {}
+        let installing = true
+        const dispose = slots.inject(name, function* () {
+          try {
+            const effect = callback()
+            if (typeof effect === 'function') yield effect
+            else if (effect?.[Symbol.iterator]) yield* effect
+          } catch (error) {
+            if (installing) throw error
+            fail(entry, error)
+            scheduleReconcile()
+          }
+        })
+        installing = false
+        return track(dispose)
+      },
+    })
     const ctx = Object.freeze({
       id: entry.id,
       retryCount: entry.retryCount,
-      get: name => services.get(name),
+      get: name => name === 'slots' && services.get(name) === slots ? pluginSlots : services.get(name),
       has: name => services.has(name),
       provide: (name, value) => track(provide(name, value)),
-      slot: (spec, component) => track(slots.register({ ...spec, pluginId: entry.id, runtime: runtimeRef.api }, component)),
+      slots: pluginSlots,
+      slot: registerSlot,
       theme: (id, themeDef) => {
         if (themeDef && typeof themeDef === 'object' && typeof themeDef.css === 'string' && themeDef.css.trim() !== '') {
           const safeCss = sanitizePluginCss(themeDef.css)

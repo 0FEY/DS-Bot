@@ -1,11 +1,14 @@
 // Bridges UI plugin slot registrations (`settings.section`, `settings.section.icon`,
 // `settings.general.item`, `settings.action`) into `SettingsDialog`'s `dsh` prop, and
 // registers the built-in Engine settings pages and Language control through the plugin runtime.
-import { Suspense, createElement as h, lazy, useEffect, useMemo, useState } from 'react'
+import { Suspense, createElement as h, useEffect, useMemo, useState } from 'react'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { SelectMenu } from '../../../ds-bot/src/client/select-menu.js'
+import { bustImportUrl } from './import-url.js'
 import { LANGUAGE_OPTIONS, getAppLocale } from './locale.js'
-import { bustImportUrl, pluginRuntime, usePlugins } from './plugin-runtime.js'
+import { pluginRuntime, usePlugins } from './plugin-runtime.js'
+import { createRetryableLazy } from './retryable-lazy.js'
+export { createRetryableLazy }
 import {
   SETTINGS_GENERAL_ITEM_SLOT,
   SETTINGS_SECTION_SLOT,
@@ -51,42 +54,15 @@ function defaultLoadEngineSettings(attempt = 0) {
   })
 }
 
-/**
- * Wraps `React.lazy` so a failed module load is not stuck on React's cached rejected
- * payload: calling `Component.reset()` bumps the attempt counter and creates a fresh
- * lazy wrapper that invokes `loadModule(attempt)` again on the next render.
- */
-export function createRetryableLazy(loadModule, pickExport) {
-  let attempt = 0
-  let Inner = null
-  const ensure = () => {
-    if (Inner === null) {
-      const currentAttempt = attempt
-      Inner = lazy(() => Promise.resolve(loadModule(currentAttempt)).then((mod) => {
-        const picked = typeof pickExport === 'function' ? pickExport(mod) : mod?.default
-        if (!picked) throw new Error('Settings module did not provide the expected view')
-        return { default: picked }
-      }))
-    }
-    return Inner
-  }
-  function RetryableLazy(props) {
-    const Target = ensure()
-    return h(Target, props)
-  }
-  RetryableLazy.reset = () => {
-    attempt += 1
-    Inner = null
-  }
-  RetryableLazy.attempt = () => attempt
-  return RetryableLazy
-}
-
 const LazyFallback = () => h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
+
+function InjectedSettingsSlot({ entry, owner }) {
+  return h(entry.component, { ...entry.inject(), ...owner })
+}
 
 function renderSlotComponent(entry, props, slotName, isLazy = true) {
   const Component = entry.component
-  const child = h(Component, props)
+  const child = entry.inject ? h(InjectedSettingsSlot, { entry, owner: props }) : h(Component, props)
   return h(SlotErrorBoundary, {
     slotName,
     resetKey: slotName,
@@ -97,6 +73,16 @@ function renderSlotComponent(entry, props, slotName, isLazy = true) {
       entry.onRetry?.()
     },
   }, isLazy ? h(Suspense, { fallback: h(LazyFallback) }, child) : child)
+}
+
+function sectionLabel(entry) {
+  if (entry.meta?.labelKey) return t(entry.meta.labelKey)
+  const label = entry.meta?.label ?? entry.options?.label
+  try {
+    return String((typeof label === 'function' ? label() : label) ?? entry.id)
+  } catch {
+    return entry.id
+  }
 }
 
 /**
@@ -172,7 +158,7 @@ export function useDshSettingsBridge(registry = defaultSlots, extraProps = {}) {
     const failedEnginePlugin = plugins.find(p => p.id === 'ds-bot.engine-settings' && p.status === 'error')
     const sections = visibleSectionEntries.map(entry => ({
       id: entry.id,
-      label: entry.meta?.labelKey ? t(entry.meta.labelKey) : String(entry.meta?.label ?? entry.id),
+      label: sectionLabel(entry),
     }))
     if (failedEnginePlugin && !sections.some(s => s.id === 'plugins')) {
       sections.push({ id: 'plugins', label: t('Plugins') })
