@@ -425,17 +425,53 @@ export const Transcript = memo(function Transcript({
 
   const earlierTopRef = useRef(null)
   const follow = useRef(true)
+  const userBrokeFollowRef = useRef(false)
+  const lastScrollTopRef = useRef(0)
+  const touchStartYRef = useRef(null)
   const smoothScrollRef = useRef(null)
   const [following, setFollowing] = useState(true)
   const keep = useRef(null)
   const jumpProgress = useRef(null)
   const stopJumpCentering = useRef()
 
+  const isInsideNestedScrollable = (target, root) => {
+    let el = target
+    while (el && el !== root && el.nodeType === 1) {
+      if ((el.scrollHeight ?? 0) > (el.clientHeight ?? 0) + 1) {
+        const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : el.style
+        const oy = style?.overflowY || ''
+        if (oy === 'auto' || oy === 'scroll' || oy === 'overlay' || oy === '') {
+          // Only treat `<pre>` / scrollable elements with overflow as nested scrollers;
+          // elements with explicit `overflowY: visible` or `hidden` pass through.
+          if (oy !== '' || el.tagName === 'PRE' || el.tagName === 'TEXTAREA') {
+            if ((el.scrollTop ?? 0) > 0) return true
+            if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') return true
+          }
+        }
+      }
+      el = el.parentNode
+    }
+    return false
+  }
+
+  const breakFollow = useCallback((target) => {
+    const node = scrollerRef.current
+    if (!node || (node.scrollHeight ?? 0) <= (node.clientHeight ?? 0) + 1) return
+    if (target && isInsideNestedScrollable(target, node)) return
+    smoothScrollRef.current = null
+    userBrokeFollowRef.current = true
+    lastScrollTopRef.current = node.scrollTop ?? 0
+    if (follow.current) follow.current = false
+    setFollowing(prev => (prev ? false : prev))
+  }, [scrollerRef])
+
   useLayoutEffect(() => () => stopJumpCentering.current?.(), [viewedSessionId])
 
   useLayoutEffect(() => {
     keep.current = null
     follow.current = true
+    userBrokeFollowRef.current = false
+    lastScrollTopRef.current = 0
     smoothScrollRef.current = null
     setFollowing(true)
   }, [activeSessionId])
@@ -445,11 +481,13 @@ export const Transcript = memo(function Transcript({
       followBottom() {
         stopJumpCentering.current?.()
         follow.current = true
+        userBrokeFollowRef.current = false
         setFollowing(true)
       },
       resetFollow() {
         stopJumpCentering.current?.()
         follow.current = true
+        userBrokeFollowRef.current = false
         setFollowing(true)
         keep.current = null
       },
@@ -494,7 +532,7 @@ export const Transcript = memo(function Transcript({
       node.scrollTop = node.scrollHeight - keep.current
       keep.current = null
     } else if (follow.current) node.scrollTop = node.scrollHeight
-    if (!follow.current && node.scrollHeight - node.scrollTop - node.clientHeight < FOLLOW_PX) {
+    if (!follow.current && !userBrokeFollowRef.current && node.scrollHeight - node.scrollTop - node.clientHeight < FOLLOW_PX) {
       follow.current = true
       setFollowing(true)
     }
@@ -503,15 +541,25 @@ export const Transcript = memo(function Transcript({
   const onScroll = () => {
     const node = scrollerRef.current
     if (!node || messageJump) return
-    const atBottom = node.scrollHeight - node.scrollTop - node.clientHeight < FOLLOW_PX
+    const top = node.scrollTop ?? 0
+    const delta = top - lastScrollTopRef.current
+    lastScrollTopRef.current = top
+    const dist = node.scrollHeight - top - node.clientHeight
+    // Once the user intentionally scrolled upward, do NOT snap back on small trackpad
+    // ticks near the bottom (e.g. deltaY -4 -> dist 4); only re-engage follow when
+    // scrolling downward back to the bottom (dist <= 1).
+    const atBottom = userBrokeFollowRef.current
+      ? (dist <= 1 && delta > 0)
+      : dist < FOLLOW_PX
     if (atBottom) {
       smoothScrollRef.current = null
+      userBrokeFollowRef.current = false
     } else if (smoothScrollRef.current !== null) {
       // Keep following during an in-flight smooth scroll to bottom unless the user scrolls back up.
-      if (node.scrollTop < smoothScrollRef.current.lastTop - 2 || Date.now() > smoothScrollRef.current.until) {
+      if (top < smoothScrollRef.current.lastTop - 2 || Date.now() > smoothScrollRef.current.until) {
         smoothScrollRef.current = null
       } else {
-        smoothScrollRef.current.lastTop = node.scrollTop
+        smoothScrollRef.current.lastTop = top
         return
       }
     }
@@ -519,9 +567,38 @@ export const Transcript = memo(function Transcript({
     setFollowing(prev => (prev === atBottom ? prev : atBottom))
   }
 
+  const onWheel = (event) => {
+    if (event.deltaY < 0) breakFollow(event.target)
+  }
+
+  const onTouchStart = (event) => {
+    touchStartYRef.current = event.touches?.[0]?.clientY ?? null
+  }
+
+  const onTouchMove = (event) => {
+    const y = event.touches?.[0]?.clientY
+    if (touchStartYRef.current !== null && typeof y === 'number' && y - touchStartYRef.current > 4) {
+      breakFollow(event.target)
+    }
+  }
+
+  const onTouchEnd = () => {
+    touchStartYRef.current = null
+  }
+
+  const onTranscriptKeyDown = (event) => {
+    // A focused control that handles the key itself (menus, radio groups, lists) does not scroll the transcript.
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return
+    if (event.key !== 'PageUp' && event.key !== 'Home' && event.key !== 'ArrowUp') return
+    const tag = String(event.target?.tagName ?? '').toUpperCase()
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.target?.isContentEditable) return
+    breakFollow(event.target)
+  }
+
   const scrollToBottom = () => {
     stopJumpCentering.current?.()
     follow.current = true
+    userBrokeFollowRef.current = false
     setFollowing(true)
     const node = scrollerRef.current
     if (!node) return
@@ -691,7 +768,20 @@ export const Transcript = memo(function Transcript({
       onBack: onPopSubagent,
       onSelectDepth: onSelectSubagentDepth,
     }) : null,
-    h('div', { ref: scrollerRef, className: 'dsb-scroll', 'data-bt-scroll': '', 'data-bt-following-tail': following ? 'true' : 'false', 'data-empty-hero': !viewingSubagent && showAgentHero ? '' : undefined, onScroll },
+    h('div', {
+      ref: scrollerRef,
+      className: 'dsb-scroll',
+      'data-bt-scroll': '',
+      'data-bt-following-tail': following ? 'true' : 'false',
+      'data-empty-hero': !viewingSubagent && showAgentHero ? '' : undefined,
+      tabIndex: -1,
+      onScroll,
+      onWheel,
+      onTouchStart,
+      onTouchMove,
+      onTouchEnd,
+      onKeyDown: onTranscriptKeyDown,
+    },
       !viewingSubagent && showAgentHero ? h(AgentEmptyHero, { cwd: heroCwd, actions, readOnly }) : null,
       h('div', { className: 'dsb-column' },
         earlier ? h('div', { ref: earlierTopRef, className: 'bt-earlier-top' }, earlier) : null,
