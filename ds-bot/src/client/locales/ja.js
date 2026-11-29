@@ -3031,6 +3031,11 @@ export const JA = {
   "Jitter must be between 0 and 1": "ジッターは 0 から 1 の間にしてください",
   "Model customizations must be an object": "モデルのカスタマイズの形式が正しくありません",
   "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "この接続は API キーではなく、ChatGPT のサインインとサインアウトで管理してください。",
+  "Click a provider to set its API key, endpoint, and models.": "プロバイダーをクリックして、API キー・エンドポイント・モデルを設定します。",
+  "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "ここをクリックして、既知のプロバイダーか、カスタムの OpenAI・Anthropic・Gemini エンドポイントを追加します。",
+  "Fix the highlighted fields": "強調表示された項目を直してください",
+  "A delay must be at most 2147483647 ms": "待機時間は 2147483647 ms 以下にしてください",
+  "The first delay cannot be longer than the longest delay": "初回の待機は最長の待機より長くできません",
 }
 
 export const HOST_ERRORS_JA = [

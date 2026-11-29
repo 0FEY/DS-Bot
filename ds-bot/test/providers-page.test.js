@@ -438,6 +438,79 @@ test('a draft survives leaving the page, until the provider changes underneath',
   assert.equal(input('Endpoint').props.value, 'https://relay.example/v1')
 })
 
+const selectMenu = label => all().find(node => typeof node.type === 'function' && node.type.name === 'SelectMenu' && node.props['aria-label'] === label)
+
+test('moving a route onto Gemini keeps only the levels Gemini sends, each under its own name', async () => {
+  const user = [{ id: 'a', reasoningEfforts: { off: null, low: 'lo', xhigh: 'x' } }, { id: 'b', reasoningEfforts: { max: 'm' } }]
+  const calls = await open('provider:relay', { roster: teamRoster([]), detail: relayDetail({ api: { value: 'openai-completions', choices: ['openai-completions', 'google-generative-ai'] }, models: { ...relayDetail().models, user, reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] } }) })
+  selectMenu('Protocol').props.onChange('google-generative-ai')
+  render()
+  click(byClass('bt-pv-model-main')[0])
+  assert.deepEqual(all(byClass('bt-pv-levels')[0]).filter(node => node.type === 'button').map(textOf), ['Minimal', 'Low', 'Medium', 'High'])
+  click('Save')
+  await settle()
+  assert.deepEqual(plain(calls.save[0].patch), { api: 'google-generative-ai', models: [{ id: 'a', reasoningEfforts: { low: 'low' } }, { id: 'b' }] })
+})
+
+test('a custom Gemini route asks for its key before Add', async () => {
+  await open('custom', { detail: relayDetail({ id: '', name: '', isNew: true, key: null, displayName: { value: '' }, baseURL: { value: '' }, api: { value: '', choices: ['google-generative-ai'] }, models: { ...relayDetail().models, user: [] } }) })
+  assert.match(saveBar(), /Please enter: Provider ID, Endpoint, At least one model, API key/)
+  type(input('API key'), 'g-key')
+  assert.doesNotMatch(saveBar(), /API key/)
+})
+
+test('a key from the environment is used, not offered for removal', async () => {
+  await open('provider:relay', { detail: relayDetail({ key: { ref: 'RELAY_API_KEY', configured: true, writable: true, source: 'env' } }) })
+  assert.equal(button('Remove'), undefined)
+  assert.equal(input('API key').props.placeholder, 'Using RELAY_API_KEY')
+  assert.match(textOf(tree), /Found RELAY_API_KEY in the environment/)
+})
+
+test('adding a provider over a key already stored offers no Remove it would ignore', async () => {
+  await open('new:openrouter', { detail: { ...catalogDetail(), isNew: true, key: { ref: 'OPENROUTER_API_KEY', configured: true, writable: true } } })
+  assert.equal(button('Remove'), undefined)
+})
+
+test('an endpoint that lists an id twice offers it once', async () => {
+  await open('provider:relay', { roster: teamRoster([]), acts: { providerModels: async () => [{ id: 'a' }, { id: 'b' }, { id: 'b', name: 'B again' }] } })
+  click('Fetch models')
+  await settle()
+  assert.deepEqual(all().filter(node => node.props?.role === 'option').map(node => node.key ?? node.props.key), ['a', 'b'])
+})
+
+test('picking from an unedited catalog makes the checked models the list', async () => {
+  const calls = await open('provider:openrouter', { detail: catalogDetail(), roster: teamRoster([]), acts: { providerModels: async () => [{ id: 'x' }, { id: 'z' }] } })
+  click('Choose models')
+  await settle()
+  click('Update list')
+  click('Save')
+  await settle()
+  assert.deepEqual(plain(calls.save[0].patch), { models: [{ id: 'x' }, { id: 'z' }] })
+})
+
+test('a declared route shows the models it takes from the base settings, and an edit lists them', async () => {
+  const calls = await open('provider:relay', { roster: teamRoster([]), detail: relayDetail({ models: { ...relayDetail().models, user: null, inherited: [{ id: 'base-a', name: 'Base A' }] } }) })
+  assert.deepEqual(byClass('bt-pv-model-main').map(textOf), ['Base Abase-a'])
+  click('Add')
+  type(input('Model id'), 'c')
+  click(all(byClass('bt-pv-add')[0]).find(node => node.type === 'button' && textOf(node) === 'Add'))
+  click('Save')
+  await settle()
+  assert.deepEqual(plain(calls.save[0].patch), { models: [{ id: 'base-a', name: 'Base A' }, { id: 'c' }] })
+})
+
+test('a second Save while the first is on its way sends nothing more', async () => {
+  let release
+  const calls = await open('provider:relay', { acts: { saveProvider: body => new Promise((resolve) => { calls.save.push(body); release = () => resolve(relayDetail({ revision: 999 })) }) } })
+  type(input('Endpoint'), 'https://twice.example')
+  const saveButton = button('Save')
+  saveButton.props.onClick()
+  saveButton.props.onClick()
+  release()
+  await settle()
+  assert.equal(calls.save.length, 1)
+})
+
 test('fallback follows the configured default, not the old effective default', () => {
   const saved = { id: 'relay', name: 'Relay', key: { configured: true } }
   const rows = [

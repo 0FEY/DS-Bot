@@ -2820,6 +2820,11 @@ export const ZH = {
   "Jitter must be between 0 and 1": "抖动必须在 0 到 1 之间",
   "Model customizations must be an object": "模型自定义格式不对",
   "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "这个连接请用 ChatGPT 登录和退出来管理，不用 API 密钥。",
+  "Click a provider to set its API key, endpoint, and models.": "点击服务商，设置它的 API 密钥、接口和模型。",
+  "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "点这里添加常用服务商，或自定义 OpenAI、Anthropic、Gemini 接口。",
+  "Fix the highlighted fields": "请先改正标红的输入",
+  "A delay must be at most 2147483647 ms": "等待时间最长 2147483647 毫秒",
+  "The first delay cannot be longer than the longest delay": "首次等待不能长于最长等待",
 }
 
 // Host errors stay English, since Bots read them too; they are translated where the

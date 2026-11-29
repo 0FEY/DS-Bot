@@ -3065,6 +3065,11 @@ export const DE = {
   "Jitter must be between 0 and 1": "Jitter muss zwischen 0 und 1 liegen",
   "Model customizations must be an object": "Die Modellanpassungen haben nicht das richtige Format",
   "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "Verwalte diese Verbindung über die ChatGPT-Anmeldung und -Abmeldung, nicht über einen API-Schlüssel.",
+  "Click a provider to set its API key, endpoint, and models.": "Klicke auf einen Anbieter, um API-Schlüssel, Endpunkt und Modelle festzulegen.",
+  "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "Klicke hier, um einen bekannten Anbieter oder einen eigenen OpenAI-, Anthropic- oder Gemini-Endpunkt hinzuzufügen.",
+  "Fix the highlighted fields": "Korrigiere die markierten Felder",
+  "A delay must be at most 2147483647 ms": "Eine Wartezeit darf höchstens 2147483647 ms betragen",
+  "The first delay cannot be longer than the longest delay": "Die erste Wartezeit darf nicht länger als die längste sein",
 }
 
 export const HOST_ERRORS_DE = [

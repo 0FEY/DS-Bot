@@ -1285,8 +1285,10 @@ test('searchHits indexes Engine settings subpages when DSH plugins/models sectio
   const subAgentHits = searchHits('subagents', { roster, extra, dsh: dshAgent })
   assert.ok(subAgentHits.some(h => h.page === 'plugins' && h.target === 'dsh:subagent'), 'Subagents indexed in Classic Agent mode search')
 
+  // DS Bot edits model providers itself; a search for the old DSH page lands on Providers.
   const advModelsHits = searchHits('advanced settings', { roster, extra, dsh: dshAgent })
-  assert.ok(advModelsHits.some(h => h.page === 'models' && h.target === 'advanced'), 'Advanced models indexed when dsh models section exists')
+  assert.equal(advModelsHits.some(h => h.target === 'advanced'), false)
+  assert.ok(advModelsHits.some(h => h.page === 'models' && h.id === 'models'), 'Providers found by the old page name')
 
   // Respects pageAvailable('plugins') === false symmetrically with models.
   assert.equal(

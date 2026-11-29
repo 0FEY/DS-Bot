@@ -3031,6 +3031,11 @@ export const FR = {
   "Jitter must be between 0 and 1": "La gigue doit être comprise entre 0 et 1",
   "Model customizations must be an object": "Les personnalisations du modèle n’ont pas le bon format",
   "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "Gérez cette connexion via la connexion et la déconnexion ChatGPT, pas avec une clé API.",
+  "Click a provider to set its API key, endpoint, and models.": "Cliquez sur un fournisseur pour définir sa clé API, son point de terminaison et ses modèles.",
+  "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "Cliquez ici pour ajouter un fournisseur connu ou un point de terminaison OpenAI, Anthropic ou Gemini personnalisé.",
+  "Fix the highlighted fields": "Corrigez les champs signalés",
+  "A delay must be at most 2147483647 ms": "Un délai ne peut pas dépasser 2147483647 ms",
+  "The first delay cannot be longer than the longest delay": "Le premier délai ne peut pas dépasser le délai maximal",
 }
 
 export const HOST_ERRORS_FR = [

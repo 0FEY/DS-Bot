@@ -167,6 +167,9 @@ const stale = () => Object.assign(new Error('The provider settings changed in an
 const whole = value => (Number.isInteger(value) && value > 0 ? value : undefined)
 const isRecord = value => typeof value === 'object' && value !== null && !Array.isArray(value)
 const MODALITIES = ['text', 'image']
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+// Node timers, which DSH's retry backoff uses, take at most this many milliseconds.
+const MAX_DELAY_MS = 2_147_483_647
 
 // One model as the page sent it, with the fields this page edits checked and every other
 // field (compatibility switches, descriptions, image limits) kept as stored.
@@ -174,7 +177,7 @@ function cleanModel(raw, family, { withId = true } = {}) {
   if (!isRecord(raw)) throw invalid('Every model needs an id')
   const out = {}
   for (const [field, value] of Object.entries(raw)) {
-    if (value === undefined || value === null) continue
+    if (value === undefined || value === null || UNSAFE_KEYS.has(field)) continue
     out[field] = value
   }
   if (withId) {
@@ -201,8 +204,8 @@ function cleanModel(raw, family, { withId = true } = {}) {
     if (kinds.length === 0) delete out[inputField]
     else out[inputField] = kinds
   }
-  // DeepSeek refuses image limits on a model that takes no images.
-  if (family === 'deepseek' && out.inputModalities !== undefined && !out.inputModalities.includes('image')) {
+  // DeepSeek refuses image limits on a model that takes no images, text-only by default.
+  if (family === 'deepseek' && !(out.inputModalities ?? []).includes('image')) {
     delete out.imagePixelBudget
     delete out.imageMaxBytes
   }
@@ -250,7 +253,11 @@ function cleanRetry(raw) {
       const value = raw.backoff[field]
       if (value === undefined || value === null) continue
       if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) throw invalid('A delay must be a number above zero')
+      if (value > MAX_DELAY_MS) throw invalid('A delay must be at most 2147483647 ms')
       backoff[field] = value
+    }
+    if (backoff.initialDelayMs !== undefined && backoff.maxDelayMs !== undefined && backoff.initialDelayMs > backoff.maxDelayMs) {
+      throw invalid('The first delay cannot be longer than the longest delay')
     }
     const jitter = raw.backoff.jitterRatio
     if (jitter !== undefined && jitter !== null) {
@@ -536,7 +543,8 @@ export function install(rt) {
     // with only the key typed for it: a stored key never goes to an unsaved endpoint.
     const draftURL = typeof body.baseURL === 'string' && body.baseURL.trim() !== '' ? checkEndpoint(body.baseURL) : undefined
     const draftApi = protocols.includes(body.api) ? body.api : undefined
-    const drafted = stored && ((draftURL !== undefined && draftURL !== (profile?.baseURL ?? entry.defaultBaseURL)) || (draftApi !== undefined && profile?.api !== undefined && draftApi !== profile.api))
+    const savedApi = profile?.api ?? (entry?.declared === false ? catalogProtocol(provider) : 'openai-completions')
+    const drafted = stored && ((draftURL !== undefined && draftURL !== (profile?.baseURL ?? entry.defaultBaseURL)) || (draftApi !== undefined && savedApi !== undefined && draftApi !== savedApi))
     const typedKey = typeof body.key === 'string' && body.key.trim() !== '' ? checkKey(body.key) : undefined
     const request = stored && !drafted
       ? {
@@ -786,7 +794,8 @@ export function install(rt) {
       if (body.key === null) {
         if (named === undefined) throw invalid(`${provider} has no stored API key`)
         const info = await credentials.describe(named)
-        if (info.writable === false) throw invalid(`The API key for ${provider} is set outside DS Bot and cannot be changed here`)
+        // Only a key DS Bot stored can be removed here; one from the environment stays.
+        if (info.writable === false || (info.source !== undefined && info.source !== 'file')) throw invalid(`The API key for ${provider} is set outside DS Bot and cannot be changed here`)
         dropRef = named
         // A catalog route that authenticates natively goes back to it once the key this
         // page derived is gone; any other reference stays for its environment fallback.
@@ -805,19 +814,24 @@ export function install(rt) {
         newKey = { ref, value }
       }
     }
-    // A removed key goes first: a later settings failure cannot bring back a deleted
-    // secret, and the page says what is left.
-    if (dropRef !== undefined) await credentials.unset(dropRef)
-    if (ops.length > 0) {
-      try {
-        await settings.mutate(entry.settingsNs, ops, section?.revision)
-      } catch (error) {
-        if (error?.code === 'SETTINGS_CONFLICT' || error?.code === 'settings/conflict') throw stale()
-        throw error
+    // The settings write goes first: it is the step that can be refused (a stale revision,
+    // a schema check), and a refused save then leaves the stored key as it was. A key
+    // step that fails after it still drops the catalog, and the page reads the provider
+    // again.
+    try {
+      if (ops.length > 0) {
+        try {
+          await settings.mutate(entry.settingsNs, ops, section?.revision)
+        } catch (error) {
+          if (error?.code === 'SETTINGS_CONFLICT' || error?.code === 'settings/conflict') throw stale()
+          throw error
+        }
       }
+      if (dropRef !== undefined) await credentials.unset(dropRef)
+      if (newKey !== undefined) await credentials.set(newKey.ref, newKey.value)
+    } finally {
+      if (ops.length > 0 || dropRef !== undefined || newKey !== undefined) rt.dropCatalog()
     }
-    if (newKey !== undefined) await credentials.set(newKey.ref, newKey.value)
-    rt.dropCatalog()
     return providerDetail(provider)
   }
 

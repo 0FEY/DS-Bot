@@ -3065,6 +3065,11 @@ export const KO = {
   "Jitter must be between 0 and 1": "지터는 0과 1 사이여야 합니다",
   "Model customizations must be an object": "모델 사용자 지정 형식이 올바르지 않습니다",
   "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "이 연결은 API 키가 아니라 ChatGPT 로그인과 로그아웃으로 관리하세요.",
+  "Click a provider to set its API key, endpoint, and models.": "제공자를 클릭해 API 키, 엔드포인트, 모델을 설정하세요.",
+  "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "여기를 클릭해 알려진 제공자나 사용자 지정 OpenAI, Anthropic, Gemini 엔드포인트를 추가하세요.",
+  "Fix the highlighted fields": "표시된 항목을 먼저 고치세요",
+  "A delay must be at most 2147483647 ms": "대기 시간은 최대 2147483647ms입니다",
+  "The first delay cannot be longer than the longest delay": "첫 대기는 최대 대기보다 길 수 없습니다",
 }
 
 export const HOST_ERRORS_KO = [

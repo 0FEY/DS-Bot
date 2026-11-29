@@ -68,10 +68,12 @@ export function modelRows(detail, draft) {
     return { mode: 'readonly', rows: (models.served ?? []).map(model => ({ id: model.id, model: { id: model.id, name: model.name, input: model.input }, info: null })) }
   }
   if (Array.isArray(draft.models)) {
-    return { mode: 'list', rows: draft.models.map(model => ({ id: model.id, model, info: installed.get(model.id) ?? inheritedById.get(model.id) ?? null })) }
+    const rows = draft.models.filter(model => typeof model?.id === 'string' && model.id !== '')
+    return { mode: 'list', rows: rows.map(model => ({ id: model.id, model, info: installed.get(model.id) ?? inheritedById.get(model.id) ?? null })) }
   }
-  if (family === 'deepseek') {
-    return { mode: 'inherited', rows: inherited.filter(model => typeof model?.id === 'string').map(model => ({ id: model.id, model, info: null })) }
+  // DeepSeek's catalog, or the list a hand-declared route takes from the base settings.
+  if (family === 'deepseek' || (detail.declared && inherited.length > 0)) {
+    return { mode: 'inherited', rows: inherited.filter(model => typeof model?.id === 'string' && model.id !== '').map(model => ({ id: model.id, model, info: null })) }
   }
   if (detail.declared) return { mode: 'list', rows: [] }
   const base = (models.installed?.length ?? 0) > 0 ? models.installed : (models.served ?? [])
@@ -85,7 +87,7 @@ export function modelRows(detail, draft) {
 // The explicit list an edit that adds, removes or moves a row works on.
 function materialize(detail, draft, rows) {
   if (Array.isArray(draft.models)) return draft.models.map(model => ({ ...model }))
-  if (detail.family === 'deepseek') return rows.map(row => structuredClone(row.model))
+  if (detail.family === 'deepseek' || (detail.declared && !Array.isArray(draft.models))) return rows.map(row => structuredClone(row.model))
   return rows.map(row => ({ ...row.model }))
 }
 
@@ -123,6 +125,8 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
   const [showAll, setShowAll] = useState(false)
   const list = useRef(null)
   const box = useRef(null)
+  const mounted = useRef(true)
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
   const order = view.rows.map(row => row.id).join('\u0000')
   useFlip(list, order, '[data-flip]:not([data-dragging])')
   useMorph(box, picker === null ? 'list' : 'picker')
@@ -133,7 +137,7 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
   }, [expandId])
 
   const overridden = Array.isArray(draft.models) || (draft.overrides !== undefined && Object.keys(recordOf(draft.overrides)).length > 0)
-  const canReset = overridden && (view.mode === 'list' || view.mode === 'catalog') && !detail.declared
+  const canReset = overridden && (view.mode === 'list' || view.mode === 'catalog') && (!detail.declared || (detail.models?.inherited?.length ?? 0) > 0)
   const setList = models => update({ models, overrides: undefined })
   const editRow = (index, next) => {
     if (view.mode === 'catalog') {
@@ -178,17 +182,27 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
     setAskError('')
     void Promise.resolve(discover())
       .then((candidates) => {
-        const found = Array.isArray(candidates) ? candidates.filter(model => typeof model?.id === 'string' && model.id !== '') : []
+        if (!mounted.current) return
+        // Gateways can list an id twice; the first entry stands.
+        const seen = new Set()
+        const found = (Array.isArray(candidates) ? candidates : []).filter((model) => {
+          if (typeof model?.id !== 'string' || model.id === '' || seen.has(model.id)) return false
+          seen.add(model.id)
+          return true
+        })
         if (found.length === 0) { setAskError(t('The endpoint lists no models. Add them by id.')); return }
         setPicker(found)
       })
-      .catch(error => setAskError(error?.message ?? String(error)))
-      .finally(() => setAsking(false))
+      .catch((error) => { if (mounted.current) setAskError(error?.message ?? String(error)) })
+      .finally(() => { if (mounted.current) setAsking(false) })
   }
+  // A catalog the user never edited is not a list of their choices: what the picker
+  // checks becomes the list. An edited list keeps the ids the endpoint does not name.
+  const keepUnlisted = view.mode !== 'catalog'
   const applyPicker = (selected) => {
     const returned = new Set(picker.map(model => model.id))
     const current = materialize(detail, draft, view.rows)
-    const kept = current.filter(model => selected.has(model.id) || !returned.has(model.id))
+    const kept = current.filter(model => selected.has(model.id) || (keepUnlisted && !returned.has(model.id)))
     const have = new Set(kept.map(model => model.id))
     const added = picker.filter(model => selected.has(model.id) && !have.has(model.id)).map(model => adopt(model, detail.family))
     setList([...kept, ...added])
@@ -213,7 +227,7 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'aria-expanded': adding, onClick: () => setAdding(value => !value) }, h(PlusIcon), t('Add'))) : null)
 
   const body = picker !== null
-    ? h(ModelPicker, { key: 'picker', candidates: picker, rows: view.rows, catalogMode: view.mode === 'catalog' && !overridden, onCancel: () => setPicker(null), onApply: applyPicker })
+    ? h(ModelPicker, { key: 'picker', candidates: picker, rows: view.rows, catalogMode: view.mode === 'catalog' && !overridden, keepUnlisted, onCancel: () => setPicker(null), onApply: applyPicker })
     : h('div', { key: 'list' },
         adding && editable ? h(AddModel, { onAdd: id => addRow(id), onClose: () => setAdding(false) }) : null,
         long ? h('div', { className: 'bt-pv-filter' },
@@ -469,7 +483,7 @@ function ReasoningEditor({ value, levels, levelsOnly, disabled, onChange }) {
 
 // What the endpoint (or the installed catalog) offers, checked against the list: Update
 // list adds the newly checked and drops the unchecked; rows it does not list stay.
-function ModelPicker({ candidates, rows, catalogMode, onCancel, onApply }) {
+function ModelPicker({ candidates, rows, catalogMode, keepUnlisted, onCancel, onApply }) {
   const configured = useMemo(() => new Set(rows.map(row => row.id)), [rows])
   const [selected, setSelected] = useState(() => new Set(candidates.filter(model => catalogMode || configured.has(model.id) || configured.size === 0).map(model => model.id)))
   const [query, setQuery] = useState('')
@@ -477,7 +491,7 @@ function ModelPicker({ candidates, rows, catalogMode, onCancel, onApply }) {
   const visible = needle === '' ? candidates : candidates.filter(model => model.id.toLowerCase().includes(needle) || (model.name ?? '').toLowerCase().includes(needle))
   const added = candidates.filter(model => selected.has(model.id) && !configured.has(model.id)).length
   const removed = candidates.filter(model => !selected.has(model.id) && configured.has(model.id)).length
-  const kept = rows.filter(row => !candidates.some(model => model.id === row.id)).length
+  const kept = keepUnlisted ? rows.filter(row => !candidates.some(model => model.id === row.id)).length : 0
   const total = candidates.filter(model => selected.has(model.id)).length + kept
   const allVisible = visible.length > 0 && visible.every(model => selected.has(model.id))
   const toggle = id => setSelected((current) => {

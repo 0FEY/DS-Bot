@@ -2874,7 +2874,12 @@ var init_zh = __esm({
       "A delay must be a number above zero": "等待时间必须大于 0",
       "Jitter must be between 0 and 1": "抖动必须在 0 到 1 之间",
       "Model customizations must be an object": "模型自定义格式不对",
-      "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "这个连接请用 ChatGPT 登录和退出来管理，不用 API 密钥。"
+      "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "这个连接请用 ChatGPT 登录和退出来管理，不用 API 密钥。",
+      "Click a provider to set its API key, endpoint, and models.": "点击服务商，设置它的 API 密钥、接口和模型。",
+      "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "点这里添加常用服务商，或自定义 OpenAI、Anthropic、Gemini 接口。",
+      "Fix the highlighted fields": "请先改正标红的输入",
+      "A delay must be at most 2147483647 ms": "等待时间最长 2147483647 毫秒",
+      "The first delay cannot be longer than the longest delay": "首次等待不能长于最长等待"
     };
     HOST_ERRORS = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "这些外观设置只能在电脑上修改：$1"],
@@ -6384,7 +6389,12 @@ var init_ja = __esm({
       "A delay must be a number above zero": "待機時間は 0 より大きくしてください",
       "Jitter must be between 0 and 1": "ジッターは 0 から 1 の間にしてください",
       "Model customizations must be an object": "モデルのカスタマイズの形式が正しくありません",
-      "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "この接続は API キーではなく、ChatGPT のサインインとサインアウトで管理してください。"
+      "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "この接続は API キーではなく、ChatGPT のサインインとサインアウトで管理してください。",
+      "Click a provider to set its API key, endpoint, and models.": "プロバイダーをクリックして、API キー・エンドポイント・モデルを設定します。",
+      "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "ここをクリックして、既知のプロバイダーか、カスタムの OpenAI・Anthropic・Gemini エンドポイントを追加します。",
+      "Fix the highlighted fields": "強調表示された項目を直してください",
+      "A delay must be at most 2147483647 ms": "待機時間は 2147483647 ms 以下にしてください",
+      "The first delay cannot be longer than the longest delay": "初回の待機は最長の待機より長くできません"
     };
     HOST_ERRORS_JA = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "これらの外観設定はこのコンピューターでのみ変更できます: $1"],
@@ -10208,7 +10218,12 @@ var init_ko = __esm({
       "A delay must be a number above zero": "대기 시간은 0보다 커야 합니다",
       "Jitter must be between 0 and 1": "지터는 0과 1 사이여야 합니다",
       "Model customizations must be an object": "모델 사용자 지정 형식이 올바르지 않습니다",
-      "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "이 연결은 API 키가 아니라 ChatGPT 로그인과 로그아웃으로 관리하세요."
+      "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "이 연결은 API 키가 아니라 ChatGPT 로그인과 로그아웃으로 관리하세요.",
+      "Click a provider to set its API key, endpoint, and models.": "제공자를 클릭해 API 키, 엔드포인트, 모델을 설정하세요.",
+      "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "여기를 클릭해 알려진 제공자나 사용자 지정 OpenAI, Anthropic, Gemini 엔드포인트를 추가하세요.",
+      "Fix the highlighted fields": "표시된 항목을 먼저 고치세요",
+      "A delay must be at most 2147483647 ms": "대기 시간은 최대 2147483647ms입니다",
+      "The first delay cannot be longer than the longest delay": "첫 대기는 최대 대기보다 길 수 없습니다"
     };
     HOST_ERRORS_KO = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "이러한 모양 설정은 이 컴퓨터에서만 변경할 수 있습니다: $1"],
@@ -14033,7 +14048,12 @@ var init_es = __esm({
       "A delay must be a number above zero": "Una espera debe ser un número mayor que cero",
       "Jitter must be between 0 and 1": "La variación debe estar entre 0 y 1",
       "Model customizations must be an object": "Las personalizaciones del modelo no tienen el formato correcto",
-      "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "Gestiona esta conexión iniciando y cerrando sesión en ChatGPT, no con una clave de API."
+      "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "Gestiona esta conexión iniciando y cerrando sesión en ChatGPT, no con una clave de API.",
+      "Click a provider to set its API key, endpoint, and models.": "Haz clic en un proveedor para configurar su clave de API, su endpoint y sus modelos.",
+      "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "Haz clic aquí para añadir un proveedor conocido o un endpoint personalizado de OpenAI, Anthropic o Gemini.",
+      "Fix the highlighted fields": "Corrige los campos marcados",
+      "A delay must be at most 2147483647 ms": "Una espera puede ser como máximo de 2147483647 ms",
+      "The first delay cannot be longer than the longest delay": "La primera espera no puede ser mayor que la espera máxima"
     };
     HOST_ERRORS_ES = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Estos ajustes de apariencia solo se pueden cambiar en este ordenador: $1"],
@@ -17814,7 +17834,12 @@ var init_fr = __esm({
       "A delay must be a number above zero": "Un délai doit être supérieur à zéro",
       "Jitter must be between 0 and 1": "La gigue doit être comprise entre 0 et 1",
       "Model customizations must be an object": "Les personnalisations du modèle n’ont pas le bon format",
-      "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "Gérez cette connexion via la connexion et la déconnexion ChatGPT, pas avec une clé API."
+      "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "Gérez cette connexion via la connexion et la déconnexion ChatGPT, pas avec une clé API.",
+      "Click a provider to set its API key, endpoint, and models.": "Cliquez sur un fournisseur pour définir sa clé API, son point de terminaison et ses modèles.",
+      "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "Cliquez ici pour ajouter un fournisseur connu ou un point de terminaison OpenAI, Anthropic ou Gemini personnalisé.",
+      "Fix the highlighted fields": "Corrigez les champs signalés",
+      "A delay must be at most 2147483647 ms": "Un délai ne peut pas dépasser 2147483647 ms",
+      "The first delay cannot be longer than the longest delay": "Le premier délai ne peut pas dépasser le délai maximal"
     };
     HOST_ERRORS_FR = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Ces réglages d’apparence ne peuvent être modifiés que sur cet ordinateur : $1"],
@@ -21638,7 +21663,12 @@ var init_de = __esm({
       "A delay must be a number above zero": "Eine Wartezeit muss größer als null sein",
       "Jitter must be between 0 and 1": "Jitter muss zwischen 0 und 1 liegen",
       "Model customizations must be an object": "Die Modellanpassungen haben nicht das richtige Format",
-      "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "Verwalte diese Verbindung über die ChatGPT-Anmeldung und -Abmeldung, nicht über einen API-Schlüssel."
+      "Use ChatGPT sign-in and sign-out to manage this connection, not an API key.": "Verwalte diese Verbindung über die ChatGPT-Anmeldung und -Abmeldung, nicht über einen API-Schlüssel.",
+      "Click a provider to set its API key, endpoint, and models.": "Klicke auf einen Anbieter, um API-Schlüssel, Endpunkt und Modelle festzulegen.",
+      "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "Klicke hier, um einen bekannten Anbieter oder einen eigenen OpenAI-, Anthropic- oder Gemini-Endpunkt hinzuzufügen.",
+      "Fix the highlighted fields": "Korrigiere die markierten Felder",
+      "A delay must be at most 2147483647 ms": "Eine Wartezeit darf höchstens 2147483647 ms betragen",
+      "The first delay cannot be longer than the longest delay": "Die erste Wartezeit darf nicht länger als die längste sein"
     };
     HOST_ERRORS_DE = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Diese Darstellungseinstellungen können nur auf diesem Computer geändert werden: $1"],
@@ -62800,10 +62830,11 @@ function modelRows(detail, draft) {
     return { mode: "readonly", rows: (models2.served ?? []).map((model) => ({ id: model.id, model: { id: model.id, name: model.name, input: model.input }, info: null })) };
   }
   if (Array.isArray(draft.models)) {
-    return { mode: "list", rows: draft.models.map((model) => ({ id: model.id, model, info: installed.get(model.id) ?? inheritedById.get(model.id) ?? null })) };
+    const rows2 = draft.models.filter((model) => typeof model?.id === "string" && model.id !== "");
+    return { mode: "list", rows: rows2.map((model) => ({ id: model.id, model, info: installed.get(model.id) ?? inheritedById.get(model.id) ?? null })) };
   }
-  if (family === "deepseek") {
-    return { mode: "inherited", rows: inherited.filter((model) => typeof model?.id === "string").map((model) => ({ id: model.id, model, info: null })) };
+  if (family === "deepseek" || detail.declared && inherited.length > 0) {
+    return { mode: "inherited", rows: inherited.filter((model) => typeof model?.id === "string" && model.id !== "").map((model) => ({ id: model.id, model, info: null })) };
   }
   if (detail.declared) return { mode: "list", rows: [] };
   const base = (models2.installed?.length ?? 0) > 0 ? models2.installed : models2.served ?? [];
@@ -62815,7 +62846,7 @@ function modelRows(detail, draft) {
 }
 function materialize(detail, draft, rows2) {
   if (Array.isArray(draft.models)) return draft.models.map((model) => ({ ...model }));
-  if (detail.family === "deepseek") return rows2.map((row) => structuredClone(row.model));
+  if (detail.family === "deepseek" || detail.declared && !Array.isArray(draft.models)) return rows2.map((row) => structuredClone(row.model));
   return rows2.map((row) => ({ ...row.model }));
 }
 function adopt(candidate, family) {
@@ -62848,6 +62879,13 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
   const [showAll, setShowAll] = (0, import_react70.useState)(false);
   const list = (0, import_react70.useRef)(null);
   const box = (0, import_react70.useRef)(null);
+  const mounted2 = (0, import_react70.useRef)(true);
+  (0, import_react70.useEffect)(() => {
+    mounted2.current = true;
+    return () => {
+      mounted2.current = false;
+    };
+  }, []);
   const order = view.rows.map((row) => row.id).join("\0");
   useFlip(list, order, "[data-flip]:not([data-dragging])");
   useMorph(box, picker === null ? "list" : "picker");
@@ -62857,7 +62895,7 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
     onExpanded?.();
   }, [expandId]);
   const overridden = Array.isArray(draft.models) || draft.overrides !== void 0 && Object.keys(recordOf(draft.overrides)).length > 0;
-  const canReset = overridden && (view.mode === "list" || view.mode === "catalog") && !detail.declared;
+  const canReset = overridden && (view.mode === "list" || view.mode === "catalog") && (!detail.declared || (detail.models?.inherited?.length ?? 0) > 0);
   const setList = (models2) => update({ models: models2, overrides: void 0 });
   const editRow = (index, next) => {
     if (view.mode === "catalog") {
@@ -62904,18 +62942,29 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
     setAsking(true);
     setAskError("");
     void Promise.resolve(discover()).then((candidates) => {
-      const found = Array.isArray(candidates) ? candidates.filter((model) => typeof model?.id === "string" && model.id !== "") : [];
+      if (!mounted2.current) return;
+      const seen = /* @__PURE__ */ new Set();
+      const found = (Array.isArray(candidates) ? candidates : []).filter((model) => {
+        if (typeof model?.id !== "string" || model.id === "" || seen.has(model.id)) return false;
+        seen.add(model.id);
+        return true;
+      });
       if (found.length === 0) {
         setAskError(t("The endpoint lists no models. Add them by id."));
         return;
       }
       setPicker(found);
-    }).catch((error) => setAskError(error?.message ?? String(error))).finally(() => setAsking(false));
+    }).catch((error) => {
+      if (mounted2.current) setAskError(error?.message ?? String(error));
+    }).finally(() => {
+      if (mounted2.current) setAsking(false);
+    });
   };
+  const keepUnlisted = view.mode !== "catalog";
   const applyPicker = (selected) => {
     const returned = new Set(picker.map((model) => model.id));
     const current2 = materialize(detail, draft, view.rows);
-    const kept = current2.filter((model) => selected.has(model.id) || !returned.has(model.id));
+    const kept = current2.filter((model) => selected.has(model.id) || keepUnlisted && !returned.has(model.id));
     const have = new Set(kept.map((model) => model.id));
     const added = picker.filter((model) => selected.has(model.id) && !have.has(model.id)).map((model) => adopt(model, detail.family));
     setList([...kept, ...added]);
@@ -62944,7 +62993,7 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
       (0, import_react70.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-with-icon", "aria-expanded": adding, onClick: () => setAdding((value) => !value) }, (0, import_react70.createElement)(PlusIcon), t("Add"))
     ) : null
   );
-  const body = picker !== null ? (0, import_react70.createElement)(ModelPicker, { key: "picker", candidates: picker, rows: view.rows, catalogMode: view.mode === "catalog" && !overridden, onCancel: () => setPicker(null), onApply: applyPicker }) : (0, import_react70.createElement)(
+  const body = picker !== null ? (0, import_react70.createElement)(ModelPicker, { key: "picker", candidates: picker, rows: view.rows, catalogMode: view.mode === "catalog" && !overridden, keepUnlisted, onCancel: () => setPicker(null), onApply: applyPicker }) : (0, import_react70.createElement)(
     "div",
     { key: "list" },
     adding && editable ? (0, import_react70.createElement)(AddModel, { onAdd: (id) => addRow2(id), onClose: () => setAdding(false) }) : null,
@@ -63347,7 +63396,7 @@ function ReasoningEditor({ value, levels, levelsOnly, disabled, onChange }) {
     ) : null
   );
 }
-function ModelPicker({ candidates, rows: rows2, catalogMode, onCancel, onApply }) {
+function ModelPicker({ candidates, rows: rows2, catalogMode, keepUnlisted, onCancel, onApply }) {
   const configured = (0, import_react70.useMemo)(() => new Set(rows2.map((row) => row.id)), [rows2]);
   const [selected, setSelected] = (0, import_react70.useState)(() => new Set(candidates.filter((model) => catalogMode || configured.has(model.id) || configured.size === 0).map((model) => model.id)));
   const [query, setQuery] = (0, import_react70.useState)("");
@@ -63355,7 +63404,7 @@ function ModelPicker({ candidates, rows: rows2, catalogMode, onCancel, onApply }
   const visible = needle === "" ? candidates : candidates.filter((model) => model.id.toLowerCase().includes(needle) || (model.name ?? "").toLowerCase().includes(needle));
   const added = candidates.filter((model) => selected.has(model.id) && !configured.has(model.id)).length;
   const removed = candidates.filter((model) => !selected.has(model.id) && configured.has(model.id)).length;
-  const kept = rows2.filter((row) => !candidates.some((model) => model.id === row.id)).length;
+  const kept = keepUnlisted ? rows2.filter((row) => !candidates.some((model) => model.id === row.id)).length : 0;
   const total = candidates.filter((model) => selected.has(model.id)).length + kept;
   const allVisible = visible.length > 0 && visible.every((model) => selected.has(model.id));
   const toggle = (id) => setSelected((current2) => {
@@ -63721,6 +63770,15 @@ var ENDPOINT_HINTS = {
   "google-generative-ai": "https://generativelanguage.googleapis.com/v1beta"
 };
 var ROUTE_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
+var GEMINI = "google-generative-ai";
+var GEMINI_LEVELS = ["minimal", "low", "medium", "high"];
+var toGemini = (models2) => Array.isArray(models2) ? models2.map((model) => {
+  const efforts = model?.reasoningEfforts;
+  if (!efforts || typeof efforts !== "object") return model;
+  const kept = GEMINI_LEVELS.filter((level) => Object.hasOwn(efforts, level));
+  const { reasoningEfforts: _old, ...rest } = model;
+  return kept.length > 0 ? { ...rest, reasoningEfforts: Object.fromEntries(kept.map((level) => [level, level])) } : rest;
+}) : models2;
 var MASK_BY_CSS2 = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("-webkit-text-security", "disc");
 var translated = (promise) => Promise.resolve(promise).catch((failure) => {
   throw new Error(hostText(failure?.message ?? String(failure)));
@@ -63997,7 +64055,8 @@ function impactOf(detail, draft, roster) {
   const after = new Set(modelRows(detail, draft).rows.map((row) => row.id));
   const rows2 = served.map((model) => ({ id: model.id, model: { ref: model.ref, name: model.name }, existing: true, returned: true, selected: after.has(model.id) }));
   for (const id of after) if (!served.some((model) => model.id === id)) rows2.push({ id, model: { id }, existing: false, returned: true, selected: true });
-  return fallbacksFor({ id: detail.id, name: detail.name, key: detail.key }, { rows: rows2 }, roster);
+  const key = draft.key === null ? { configured: false } : typeof draft.key === "string" && draft.key.trim() !== "" ? { configured: true } : detail.key;
+  return fallbacksFor({ id: detail.id, name: detail.name, key }, { rows: rows2 }, roster);
 }
 function ProviderEditor({ kind, id, actions, roster }) {
   const creating = kind !== "provider";
@@ -64011,10 +64070,22 @@ function ProviderEditor({ kind, id, actions, roster }) {
   const [notice, setNotice] = (0, import_react72.useState)("");
   const [confirmImpact, setConfirmImpact] = (0, import_react72.useState)(false);
   const [confirmRemove, setConfirmRemove] = (0, import_react72.useState)(false);
+  const [epoch, setEpoch] = (0, import_react72.useState)(0);
   const live = (0, import_react72.useRef)(true);
-  (0, import_react72.useEffect)(() => () => {
-    live.current = false;
+  const busy = (0, import_react72.useRef)(false);
+  const loads = (0, import_react72.useRef)(0);
+  const page = (0, import_react72.useRef)(null);
+  (0, import_react72.useEffect)(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
   }, []);
+  (0, import_react72.useEffect)(() => {
+    if (!notice) return void 0;
+    const timer2 = setTimeout(() => setNotice(""), 1600);
+    return () => clearTimeout(timer2);
+  }, [notice]);
   const adopt2 = (next, keepDraft2) => {
     const start = initialDraft(next, kind);
     const remembered = drafts.get(memoryKey);
@@ -64026,14 +64097,18 @@ function ProviderEditor({ kind, id, actions, roster }) {
       setDraftState(start);
     }
   };
-  const load = (keepDraft2 = true) => translated(actions.providerDetail(id, kind === "custom" ? { custom: true } : void 0)).then((next) => {
-    if (live.current) {
-      setLoadError("");
-      adopt2(next, keepDraft2);
-    }
-  }, (failure) => {
-    if (live.current) setLoadError(failure.message);
-  });
+  const load = (keepDraft2 = true) => {
+    const ticket = ++loads.current;
+    const current2 = () => live.current && ticket === loads.current;
+    return translated(actions.providerDetail(id, kind === "custom" ? { custom: true } : void 0)).then((next) => {
+      if (current2()) {
+        setLoadError("");
+        adopt2(next, keepDraft2);
+      }
+    }, (failure) => {
+      if (current2()) setLoadError(failure.message);
+    });
+  };
   (0, import_react72.useEffect)(() => {
     void load(true);
   }, []);
@@ -64043,6 +64118,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
     setNotice("");
     setDraftState((current2) => {
       const next = { ...current2, ...patch2 };
+      if (patch2.api === GEMINI && current2.api !== GEMINI) next.models = toGemini(next.models);
       if (detail) {
         const { key: _key, ...kept } = next;
         drafts.set(memoryKey, { revision: detail.revision, draft: kept });
@@ -64053,6 +64129,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
   if (loadError) return (0, import_react72.createElement)("div", { className: "bt-pv-page" }, (0, import_react72.createElement)("p", { className: "bt-set-hint", "data-error": "", role: "alert" }, loadError));
   if (detail === null || draft === null) return (0, import_react72.createElement)("div", { className: "bt-pv-page" }, (0, import_react72.createElement)(Skeleton2, { rows: 4 }));
   const writable = detail.writable !== false;
+  const api = draft.api || detail.api?.value || "";
   const patch = patchOf(detail, base, draft);
   const keyChange = draft.key === null || typeof draft.key === "string" && draft.key.trim() !== "";
   const dirty = creating || Object.keys(patch).length > 0 || keyChange;
@@ -64063,14 +64140,24 @@ function ProviderEditor({ kind, id, actions, roster }) {
     if (draft.baseURL.trim() === "") missing.push(t("Endpoint"));
     if ((draft.models ?? []).length === 0) missing.push(t("At least one model"));
   }
+  const typedKeyNow = typeof draft.key === "string" && draft.key.trim() !== "";
+  const needsKey2 = api === GEMINI && (kind === "custom" || patch.api === GEMINI) && !typedKeyNow && !(detail.key?.configured && draft.key !== null);
+  if (needsKey2) missing.push(t("API key"));
   const badId = kind === "custom" && draft.id.trim() !== "" && !ROUTE_ID.test(draft.id.trim());
   const ready = missing.length === 0 && !badId && !saving;
   const save = async () => {
-    if (!ready) return;
+    if (!ready || busy.current) return;
+    const bad = page.current?.querySelector?.('[aria-invalid="true"]');
+    if (bad) {
+      setSaveError(t("Fix the highlighted fields"));
+      bad.focus?.();
+      return;
+    }
     if ((impact.switching.length > 0 || impact.failed.length > 0) && !confirmImpact) {
       setConfirmImpact(true);
       return;
     }
+    busy.current = true;
     setSaving(true);
     setSaveError("");
     try {
@@ -64088,7 +64175,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
           ...draft.retry ? { config: { retryPolicy: draft.retry } } : {}
         }));
         drafts.delete(memoryKey);
-        actions.openSettings("models", `provider:${provider}`);
+        if (live.current) actions.openSettings("models", `provider:${provider}`);
         return;
       }
       if (kind === "new") {
@@ -64099,7 +64186,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
         if (patch.retryPolicy) config.retryPolicy = patch.retryPolicy;
         await translated(actions.addProvider({ provider: id, key: typedKey ?? "", ...Object.keys(config).length > 0 ? { config } : {} }));
         drafts.delete(memoryKey);
-        actions.openSettings("models", `provider:${id}`);
+        if (live.current) actions.openSettings("models", `provider:${id}`);
         return;
       }
       const next = await translated(actions.saveProvider({
@@ -64117,12 +64204,14 @@ function ProviderEditor({ kind, id, actions, roster }) {
     } catch (failure) {
       if (live.current) setSaveError(failure?.message ?? String(failure));
     } finally {
+      busy.current = false;
       if (live.current) setSaving(false);
     }
   };
   const discard = () => {
     drafts.delete(memoryKey);
     setDraftState(base);
+    setEpoch((value) => value + 1);
     setSaveError("");
     setConfirmImpact(false);
   };
@@ -64130,16 +64219,20 @@ function ProviderEditor({ kind, id, actions, roster }) {
     kind === "custom" ? { baseURL: draft.baseURL, api: draft.api, key: typeof draft.key === "string" ? draft.key : "" } : { provider: id, ...draft.baseURL.trim() !== "" ? { baseURL: draft.baseURL } : {}, ...draft.api ? { api: draft.api } : {}, ...typeof draft.key === "string" && draft.key.trim() !== "" ? { key: draft.key } : {} }
   ));
   const remove = () => {
+    if (busy.current) return;
+    busy.current = true;
     setSaving(true);
     void translated(actions.removeProvider(id)).then(() => {
       drafts.delete(memoryKey);
-      actions.openSettings("models");
+      if (live.current) actions.openSettings("models");
     }).catch((failure) => {
       if (live.current) {
         setSaveError(failure.message);
         setSaving(false);
         setConfirmRemove(false);
       }
+    }).finally(() => {
+      busy.current = false;
     });
   };
   const apply2 = (promise) => translated(promise).then(() => {
@@ -64160,7 +64253,8 @@ function ProviderEditor({ kind, id, actions, roster }) {
     value: draft.key,
     disabled: !writable && !customFields,
     autoFocus: kind === "new",
-    required: customFields && draft.api === "google-generative-ai",
+    removable: kind === "provider",
+    required: needsKey2,
     onChange: (value) => setDraft({ key: value }),
     onEnter: () => {
       if (dirty) void save();
@@ -64168,9 +64262,9 @@ function ProviderEditor({ kind, id, actions, roster }) {
   }) : null;
   return (0, import_react72.createElement)(
     "div",
-    { className: "bt-pv-page", "data-tour": "provider-page" },
+    { ref: page, className: "bt-pv-page", "data-tour": "provider-page" },
     (0, import_react72.createElement)(Hero, { detail, draft, kind, roster }),
-    (detail.id === "openai" || isChatGPT) && actions.chatgpt && !creating ? (0, import_react72.createElement)("section", { className: "bt-set-section" }, (0, import_react72.createElement)(ChatGPTSettings, { actions, apply: apply2, provider: isChatGPT ? { ...detail, models: detail.models?.served ?? [] } : void 0 })) : null,
+    (detail.id === "openai" || isChatGPT) && actions.chatgpt && kind !== "custom" ? (0, import_react72.createElement)("section", { className: "bt-set-section" }, (0, import_react72.createElement)(ChatGPTSettings, { actions, apply: apply2, provider: isChatGPT ? { ...detail, models: detail.models?.served ?? [] } : void 0 })) : null,
     showConnection ? (0, import_react72.createElement)(
       "section",
       { className: "bt-set-section" },
@@ -64210,7 +64304,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
             "aria-label": t("Protocol"),
             value: draft.api,
             disabled: !writable && !customFields,
-            options: (detail.api?.choices ?? []).map((api) => ({ value: api, label: PROTOCOL_NAMES[api] ?? api })),
+            options: (detail.api?.choices ?? []).map((api2) => ({ value: api2, label: PROTOCOL_NAMES[api2] ?? api2 })),
             onChange: (value) => setDraft({ api: value })
           })
         ) : null,
@@ -64218,13 +64312,15 @@ function ProviderEditor({ kind, id, actions, roster }) {
       )
     ) : null,
     detail.family !== void 0 ? (0, import_react72.createElement)(ModelsEditor, {
+      key: `models-${epoch}`,
       detail: {
         ...detail,
         isCustom: customFields,
         models: {
           ...detail.models,
           listable: customFields ? draft.baseURL.trim() !== "" : detail.models?.listable,
-          levelsOnly: (draft.api || detail.api?.value) === "google-generative-ai"
+          levelsOnly: api === GEMINI,
+          reasoningLevels: api === GEMINI ? (detail.models?.reasoningLevels ?? []).filter((level) => GEMINI_LEVELS.includes(level)) : detail.models?.reasoningLevels
         }
       },
       draft,
@@ -64239,7 +64335,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
       (0, import_react72.createElement)(
         "div",
         { className: "bt-set-card bt-pv-card bt-pv-fields" },
-        (0, import_react72.createElement)(RetryEditor, { retry: detail.retry, value: draft.retry, disabled: !writable && !customFields, onChange: (value) => setDraft({ retry: value }) })
+        (0, import_react72.createElement)(RetryEditor, { key: `retry-${epoch}`, retry: detail.retry, value: draft.retry, disabled: !writable && !customFields, onChange: (value) => setDraft({ retry: value }) })
       )
     ) : null,
     detail.removable && !creating ? (0, import_react72.createElement)(
@@ -64255,7 +64351,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
           (0, import_react72.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => setConfirmRemove(false) }, t("Keep")),
           (0, import_react72.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-secret-danger", disabled: saving, onClick: remove }, t("Remove"))
         )
-      ) : (0, import_react72.createElement)("button", { type: "button", className: "bt-pv-link bt-pv-danger", onClick: () => setConfirmRemove(true) }, (0, import_react72.createElement)(TrashIcon), t("Remove provider"))
+      ) : (0, import_react72.createElement)("button", { type: "button", className: "bt-pv-link bt-pv-danger", disabled: saving, onClick: () => setConfirmRemove(true) }, (0, import_react72.createElement)(TrashIcon), t("Remove provider"))
     ) : null,
     (0, import_react72.createElement)(SaveBar, {
       shown: dirty || notice !== "" || saveError !== "",
@@ -64313,16 +64409,17 @@ function Field2({ label, hint = "", error = "", children }) {
     )
   );
 }
-function KeyField({ info, env, value, disabled, autoFocus, required, onChange, onEnter }) {
+function KeyField({ info, env, value, disabled, autoFocus, required, removable = true, onChange, onEnter }) {
   const [shown, setShown] = (0, import_react72.useState)(false);
   const outside = info !== null && info !== void 0 && info.configured && !info.writable;
-  const saved = info?.configured === true && !outside;
+  const fromEnv = info?.configured === true && !outside && info.source !== void 0 && info.source !== "file";
+  const saved = info?.configured === true && !outside && !fromEnv;
   const removing = value === null;
   const typed = typeof value === "string" ? value : "";
   const detected = env.find((entry) => entry.configured);
   const masked = !shown && typed !== "";
-  const placeholder = outside ? info.masked ?? t("Set outside DS Bot") : removing ? t("Removed when you save") : saved ? info.masked ?? "••••••••••••" : detected ? t("Using {name}", { name: detected.name }) : t("Paste the API key");
-  const hint = outside ? t("This key comes from outside DS Bot, such as an environment variable, and cannot be changed here.") : typed !== "" && saved ? t("Replaces the saved key when you save") : required && typed === "" ? t("This protocol needs an API key") : detected && !saved && typed === "" ? t("Found {name} in the environment", { name: detected.name }) : "";
+  const placeholder = outside ? info.masked ?? t("Set outside DS Bot") : removing ? t("Removed when you save") : saved ? info.masked ?? "••••••••••••" : fromEnv ? t("Using {name}", { name: info.ref }) : detected ? t("Using {name}", { name: detected.name }) : t("Paste the API key");
+  const hint = outside ? t("This key comes from outside DS Bot, such as an environment variable, and cannot be changed here.") : typed !== "" && saved ? t("Replaces the saved key when you save") : required && typed === "" ? t("This protocol needs an API key") : fromEnv && typed === "" ? t("Found {name} in the environment", { name: info.ref }) : detected && !saved && typed === "" ? t("Found {name} in the environment", { name: detected.name }) : "";
   return (0, import_react72.createElement)(
     Field2,
     { label: t("API key"), hint },
@@ -64356,7 +64453,7 @@ function KeyField({ info, env, value, disabled, autoFocus, required, onChange, o
             event.preventDefault();
             onEnter?.();
           }
-          if ((event.key === "Backspace" || event.key === "Delete") && typed === "" && saved) {
+          if ((event.key === "Backspace" || event.key === "Delete") && typed === "" && saved && removable) {
             event.preventDefault();
             onChange(null);
           }
@@ -64370,7 +64467,7 @@ function KeyField({ info, env, value, disabled, autoFocus, required, onChange, o
       }),
       typed !== "" ? (0, import_react72.createElement)("button", { type: "button", className: "bt-icon-btn bt-pv-key-eye", "aria-label": shown ? t("Hide key") : t("Show key"), title: shown ? t("Hide key") : t("Show key"), onClick: () => setShown((value2) => !value2) }, shown ? (0, import_react72.createElement)(HideIcon) : (0, import_react72.createElement)(EyeIcon)) : null,
       saved && typed === "" && !removing ? (0, import_react72.createElement)("span", { className: "bt-pv-key-tag" }, (0, import_react72.createElement)(CheckIcon), t("Saved")) : null,
-      saved && typed === "" && !removing && !disabled ? (0, import_react72.createElement)("button", { type: "button", className: "bt-pv-link", onClick: () => onChange(null) }, t("Remove")) : null,
+      saved && removable && typed === "" && !removing && !disabled ? (0, import_react72.createElement)("button", { type: "button", className: "bt-pv-link", onClick: () => onChange(null) }, t("Remove")) : null,
       removing ? (0, import_react72.createElement)("button", { type: "button", className: "bt-pv-link", onClick: () => onChange("") }, t("Undo")) : null
     )
   );
@@ -64382,14 +64479,13 @@ function SaveBar({ shown, creating, saving, ready, notice, error, missing, impac
       setPresent(true);
       return void 0;
     }
+    if (reducedMotion()) {
+      setPresent(false);
+      return void 0;
+    }
     const timer2 = setTimeout(() => setPresent(false), 160);
     return () => clearTimeout(timer2);
   }, [shown]);
-  (0, import_react72.useEffect)(() => {
-    if (!notice) return void 0;
-    const timer2 = setTimeout(() => setPresent(false), 1600);
-    return () => clearTimeout(timer2);
-  }, [notice]);
   const onlyNotice = notice !== "" && !error && !creating;
   if (!present && !shown) return null;
   const warnings = confirmImpact ? [
@@ -64399,7 +64495,7 @@ function SaveBar({ shown, creating, saving, ready, notice, error, missing, impac
   const message = error || (warnings.length > 0 ? warnings.join(" ") : "") || (missing.length > 0 ? t("Please enter: {fields}", { fields: missing.join(t(", ")) }) : "") || (onlyNotice ? notice : creating ? "" : t("Unsaved changes"));
   return (0, import_react72.createElement)(
     "div",
-    { className: "bt-pv-savebar", "data-leaving": !shown || onlyNotice && !present ? "" : void 0, role: "region", "aria-label": t("Save changes") },
+    { className: "bt-pv-savebar", "data-leaving": !shown ? "" : void 0, role: "region", "aria-label": t("Save changes") },
     (0, import_react72.createElement)(
       "span",
       { className: "bt-pv-savebar-text", "data-error": error || warnings.length > 0 ? "" : void 0, "data-ok": onlyNotice ? "" : void 0, role: error ? "alert" : "status" },
@@ -64419,6 +64515,15 @@ function SaveBar({ shown, creating, saving, ready, notice, error, missing, impac
   );
 }
 var PROVIDERS_CSS = `
+.bt-chatgpt{padding:12px;border:1px solid var(--bt-line);border-radius:12px;min-width:0}
+.bt-chatgpt-account{display:flex;flex-direction:column;gap:2px;overflow-wrap:anywhere}
+.bt-chatgpt .bt-set-hint{margin:0}
+.bt-chatgpt [data-error]{color:var(--bt-danger)}
+.bt-chatgpt .bt-secret-row-actions{flex-wrap:wrap}
+.bt-chatgpt button:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-provider-models{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.bt-provider-models .bt-tag{max-width:220px}
+.bt-pv-page .bt-chatgpt .bt-provider-models{display:none}
 .bt-pv-logo{flex:none;width:32px;height:32px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;background:var(--bt-hover);color:var(--bt-ink);font-size:13px;font-weight:600;line-height:1;box-shadow:inset 0 0 0 .5px var(--bt-line-2)}
 .bt-pv-logo[data-size="36"]{width:36px;height:36px;border-radius:10px;font-size:14px}
 .bt-pv-logo[data-size="44"]{width:44px;height:44px;border-radius:12px;font-size:17px}
@@ -64433,7 +64538,7 @@ var PROVIDERS_CSS = `
 .bt-pv-row-title{display:flex;align-items:baseline;gap:8px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-pv-row-id{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:var(--bt-ink-3)}
 .bt-pv-row .bt-set-hint[data-error]{color:var(--bt-danger)}
-.bt-pv-chevron{display:inline-flex;color:var(--bt-ink-3);transition:translate .12s ease}
+.bt-pv-chevron{display:inline-flex;color:var(--bt-ink-3);transition:translate ${SPRING_TAP.duration}ms ${SPRING_TAP.easing}}
 .bt-pv-row:hover .bt-pv-chevron,.bt-pv-tile:hover .bt-pv-chevron{translate:2px 0}
 .bt-pv-state{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--bt-ink-2);white-space:nowrap}
 .bt-pv-state::before{content:"";width:7px;height:7px;border-radius:50%;corner-shape:round;background:var(--bt-ink-3)}
@@ -64478,7 +64583,7 @@ var PROVIDERS_CSS = `
 .bt-pv-key-input{font-size:13px;line-height:18px}
 .bt-pv-key[data-saved] .bt-pv-key-input::placeholder{color:var(--bt-ink-2);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.04em}
 .bt-pv-key[data-removing] .bt-pv-key-input::placeholder{color:var(--bt-danger)}
-.bt-pv-key-eye{flex:none;width:26px;height:26px}
+.bt-pv-key-eye{flex:none;width:28px;height:28px}
 .bt-pv-key-tag{flex:none;display:inline-flex;align-items:center;gap:3px;font-size:12px;color:var(--bt-green)}
 .bt-pv-key-tag svg{width:13px;height:13px}
 .bt-pv-link{display:inline-flex;align-items:center;gap:5px;flex:none;height:28px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer;transition:background .12s ease,color .12s ease}
@@ -64492,7 +64597,7 @@ var PROVIDERS_CSS = `
 .bt-pv-confirm{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;width:100%;padding:10px 12px 10px 14px;border-radius:12px;background:color-mix(in srgb,var(--bt-danger) 8%,transparent);font-size:13px;line-height:18px;color:var(--bt-ink);animation:bt-veil-in .22s ease-out backwards}
 .bt-pv-confirm-actions{display:flex;gap:8px}
 .bt-pv-savebar{position:sticky;bottom:12px;margin-top:28px;z-index:5;align-self:center;display:flex;align-items:center;gap:16px;min-height:44px;max-width:100%;box-sizing:border-box;padding:6px 6px 6px 16px;border-radius:999px;background:var(--bt-main);border:.5px solid var(--bt-line-2);box-shadow:0 10px 20px -3px rgba(0,0,0,.1),0 4px 6px -4px rgba(0,0,0,.1);animation:bt-pv-rise ${SPRING_TAP.duration}ms ${SPRING_TAP.easing} backwards}
-.bt-pv-savebar[data-leaving]{animation:bt-pv-sink .16s ease-in forwards}
+.bt-pv-savebar[data-leaving]{animation:bt-pv-sink .16s ease-in forwards;pointer-events:none}
 .bt-pv-savebar-text:empty{display:none}
 .bt-pv-savebar:has(.bt-pv-savebar-text:empty){padding-left:6px}
 .bt-pv-savebar-text{display:inline-flex;align-items:center;gap:6px;min-width:0;font-size:13px;line-height:18px;color:var(--bt-ink-2)}
@@ -64521,7 +64626,7 @@ ${RETRY_EDITOR_CSS}
 @container (max-width:520px){.bt-pv-field{grid-template-columns:minmax(0,1fr);gap:6px}.bt-pv-field-top>.bt-pv-label{padding-top:0}.bt-pv-row .bt-used-by{display:none}}
 @container (max-width:440px){.bt-pv-row .bt-pv-state-text{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}}
 @media (max-width:768px){.bt-pv-field{grid-template-columns:minmax(0,1fr);gap:6px}.bt-pv-field-top>.bt-pv-label{padding-top:0}.bt-pv-row .bt-used-by{display:none}.bt-pv-savebar{border-radius:16px}}
-@media (prefers-reduced-motion:reduce){.bt-pv-page,.bt-pv-add-page,.bt-pv-confirm{animation:none}.bt-pv-savebar,.bt-pv-savebar[data-leaving]{animation:none}.bt-pv-tile{transition:none}}
+@media (prefers-reduced-motion:reduce){.bt-pv-page,.bt-pv-add-page,.bt-pv-confirm{animation:none}.bt-pv-savebar,.bt-pv-savebar[data-leaving]{animation:none}.bt-pv-tile,.bt-pv-chevron{transition:none}}
 `;
 
 // src/client/services-settings.js
@@ -65208,7 +65313,7 @@ var SEARCH_ENTRIES = [
   { id: "appearance", label: "Appearance", group: "Appearance", page: "appearance", icon: "appearance", keywords: "theme accent color dark light font size background material mica vibrancy corners density stylesheet css 主题 强调色 颜色 深色 浅色 字体 字号 背景 材质 窗口材质 圆角 密度 样式表" },
   { id: "layout", label: "Message layout", group: "Appearance", page: "appearance", icon: "appearance", keywords: "bubble flat text bubble width text width show thinking 气泡 平铺 宽度 气泡宽度 正文宽度 显示思考过程 思考" },
   { id: "motion", label: "Motion", group: "Appearance", page: "appearance", icon: "appearance", keywords: "interface motion bot animation quiet normal lively full reduced 界面动效 动画 安静 正常 活泼" },
-  { id: "models", label: "Providers", group: "Models", page: "models", icon: "models", keywords: "api key openai anthropic gemini deepseek 模型 服务商 密钥" },
+  { id: "models", label: "Providers", group: "Models", page: "models", icon: "models", keywords: "api key openai anthropic gemini deepseek endpoint custom context window max output reasoning retry advanced settings 模型 服务商 密钥 接口 自定义 上下文 推理 重试 高级设置" },
   { id: "local-agents", label: "Local agents", group: "Models", page: "local-agents", icon: "local-agents", keywords: "cli claude codex antigravity acp 本地 代理" },
   { id: "bot-models", label: "Bot models", group: "Models", page: "bot-models", icon: "bot-models", keywords: "batch switch models 批量 切换 模型" },
   { id: "deepseek-services", label: "DeepSeek services", group: "Models", page: "deepseek-services", icon: "deepseek-services", keywords: "ocr tts asr speech voice dictation document 识图 语音 朗读 听写 文档" },
@@ -65242,14 +65347,6 @@ var ENGINE_PLUGIN_SEARCH_ENTRIES = [
   { id: "engine:agent-loop", label: "Agent loop", page: "plugins", target: "dsh:agent-loop", icon: "models", keywords: "agent loop max parallel tool calls turns 智能体 运行 循环 并行 工具调用" },
   { id: "engine:subagent", label: "Subagents", page: "plugins", target: "dsh:subagent", icon: "bot-models", surfaceMode: "agent", keywords: "subagents subagent max depth active models 子代理 子智能体 深度" }
 ];
-var ENGINE_MODELS_SEARCH_ENTRY = {
-  id: "engine:models",
-  label: "Advanced settings",
-  page: "models",
-  target: "advanced",
-  icon: "models",
-  keywords: "advanced settings engine models provider config 高级设置 引擎 模型 配置"
-};
 var QUICK_IDS = ["general", "appearance", "models", "bots", "plugins", "connectors", "usage"];
 var matches2 = (haystack, tokens) => tokens.every((token) => haystack.includes(token));
 var scoreSetting = (entry, raw, tokens) => {
@@ -65281,7 +65378,6 @@ function searchHits(query, { roster, extra = [], dsh = null, pageAvailable = () 
   if (tokens.length === 0) return [];
   const dshSections = dsh?.sections ?? [];
   const hasDshPlugins = dshSections.some((row) => row?.id === "plugins");
-  const hasDshModels = dshSections.some((row) => row?.id === "models");
   const supportsPluginSubTarget = Boolean(dsh?.pluginSubTarget || dsh?.ownWindow);
   const surfaceMode = dsh?.surfaceMode ?? "bot";
   const engineEntries = [
@@ -65291,14 +65387,7 @@ function searchHits(query, { roster, extra = [], dsh = null, pageAvailable = () 
       title: t(entry.label),
       meta: t("Engine"),
       haystack: `${entry.label} ${t(entry.label)} dsh engine ${t("Engine")} ${entry.keywords}`.toLowerCase()
-    })) : [],
-    ...hasDshModels && pageAvailable("models") ? [{
-      ...ENGINE_MODELS_SEARCH_ENTRY,
-      kind: "setting",
-      title: t(ENGINE_MODELS_SEARCH_ENTRY.label),
-      meta: t("Engine"),
-      haystack: `${ENGINE_MODELS_SEARCH_ENTRY.label} ${t(ENGINE_MODELS_SEARCH_ENTRY.label)} dsh engine ${t("Engine")} ${ENGINE_MODELS_SEARCH_ENTRY.keywords}`.toLowerCase()
-    }] : []
+    })) : []
   ];
   const settings = [
     ...SEARCH_ENTRIES.filter((entry) => pageAvailable(entry.page) && (!entry.requiresSurface || hasSurface)).map((entry) => ({

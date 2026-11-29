@@ -414,8 +414,60 @@ test('a key typed on the page names the derived reference, and removing it resto
   assert.equal(detail.key.configured, true)
   writes.length = 0
   await rt.saveProvider({ provider: 'anthropic', revision: detail.revision, key: null })
-  assert.deepEqual(writes, [['unset', 'ANTHROPIC_API_KEY'], ['llm-pi-ai', [{ op: 'unset', path: ['providers', 'anthropic', 'apiKeyEnv'] }]]])
+  assert.deepEqual(writes, [['llm-pi-ai', [{ op: 'unset', path: ['providers', 'anthropic', 'apiKeyEnv'] }]], ['unset', 'ANTHROPIC_API_KEY']])
   assert.deepEqual(store, {})
+})
+
+test('a save the settings refuse leaves the stored key where it was', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', apiKeyEnv: 'RELAY_API_KEY', models: [{ id: 'a' }] } } }
+  const { rt, store } = dsh({ user, keys: { RELAY_API_KEY: 'sk-relay' } })
+  const detail = await rt.providerDetail('relay')
+  rt.ctx.get('settings').mutate = async () => { throw new Error('llm-pi-ai: the schema refused it') }
+  await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { baseURL: 'https://other.example/v1' }, key: null }), /schema refused/)
+  assert.deepEqual(store, { RELAY_API_KEY: 'sk-relay' })
+})
+
+test('a key the environment supplies is used but not removed from the page', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', apiKeyEnv: 'RELAY_API_KEY', models: [{ id: 'a' }] } } }
+  const { rt, writes } = dsh({ user })
+  rt.ctx.get('credentials').describe = async ref => (ref === 'RELAY_API_KEY' ? { configured: true, source: 'env', writable: true } : { configured: false, writable: true })
+  const detail = await rt.providerDetail('relay')
+  assert.equal(detail.key.source, 'env')
+  writes.length = 0
+  await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, key: null }), /set outside DS Bot/)
+  assert.deepEqual(writes, [])
+})
+
+test('model rows keep their other fields but no prototype keys, and DeepSeek text models lose image limits', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', models: [{ id: 'a' }] } } }
+  const { rt, writes } = dsh({ user })
+  const detail = await rt.providerDetail('relay')
+  const row = JSON.parse('{"id":"a","__proto__":{"polluted":true},"compat":{"supportsStore":false}}')
+  await rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { models: [row] } })
+  const saved = writes.at(-1)[1][0].value[0]
+  assert.deepEqual(Object.keys(saved), ['id', 'compat'])
+  assert.equal(Object.getPrototypeOf(saved), Object.prototype)
+  const other = dsh()
+  const deepseek = await other.rt.providerDetail('deepseek-official')
+  await other.rt.saveProvider({ provider: 'deepseek-official', revision: deepseek.revision, patch: { models: [{ id: 'deepseek-flash', imagePixelBudget: 4, imageMaxBytes: 9 }] } })
+  assert.deepEqual(other.writes.at(-1), ['llm-deepseek', [{ op: 'set', path: ['models'], value: [{ id: 'deepseek-flash' }] }]])
+})
+
+test('a backoff whose first delay outlasts the longest is refused before DSH sees it', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', models: [{ id: 'a' }] } } }
+  const { rt } = dsh({ user })
+  const detail = await rt.providerDetail('relay')
+  await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { retryPolicy: { mode: 'always', backoff: { initialDelayMs: 5000, maxDelayMs: 1000 } } } }), /cannot be longer/)
+  await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { retryPolicy: { mode: 'always', backoff: { maxDelayMs: 2 ** 31 } } } }), /at most 2147483647/)
+})
+
+test('a protocol typed on the page but not saved is asked as a draft, without the stored key', async () => {
+  const user = { providers: { relay: { baseURL: 'https://relay.example/v1', apiKeyEnv: 'RELAY_API_KEY', models: [{ id: 'a' }] } } }
+  const { rt, discovered } = dsh({ user, keys: { RELAY_API_KEY: 'sk-relay' } })
+  await rt.discoverModels({ provider: 'relay', api: 'anthropic-messages' })
+  assert.deepEqual(discovered.at(-1)[1], { baseURL: 'https://relay.example/v1', api: 'anthropic-messages' })
+  await rt.discoverModels({ provider: 'relay', api: 'openai-completions' })
+  assert.equal(discovered.at(-1)[1].provider, 'relay')
 })
 
 test('a protocol change on a declared route takes that protocol\'s compatibility switches', async () => {

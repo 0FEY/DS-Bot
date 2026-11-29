@@ -7,6 +7,7 @@ import { BotAvatar } from './mark.js'
 import { CheckIcon, ChevronRightIcon, EyeIcon, HideIcon, PlusIcon, SearchIcon, TrashIcon } from './icons.js'
 import { KeyIcon, MaskedInput } from './secret-card.js'
 import { SPRING_SHAPE, SPRING_TAP } from './motion.js'
+import { reducedMotion } from './effects.js'
 import { isLocalRoute } from './agent-routes.js'
 import { ProviderLogo, matchProviderId } from './provider-logos.js'
 import { SelectMenu } from './select-menu.js'
@@ -27,6 +28,18 @@ const ENDPOINT_HINTS = {
   'google-generative-ai': 'https://generativelanguage.googleapis.com/v1beta',
 }
 const ROUTE_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
+// pi-ai's Gemini protocol needs a key, and sends only these thinking levels, each
+// under its own name.
+const GEMINI = 'google-generative-ai'
+const GEMINI_LEVELS = ['minimal', 'low', 'medium', 'high']
+// A model list moved onto Gemini keeps only the levels Gemini sends.
+const toGemini = models => (Array.isArray(models) ? models.map((model) => {
+  const efforts = model?.reasoningEfforts
+  if (!efforts || typeof efforts !== 'object') return model
+  const kept = GEMINI_LEVELS.filter(level => Object.hasOwn(efforts, level))
+  const { reasoningEfforts: _old, ...rest } = model
+  return kept.length > 0 ? { ...rest, reasoningEfforts: Object.fromEntries(kept.map(level => [level, level])) } : rest
+}) : models)
 const MASK_BY_CSS = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('-webkit-text-security', 'disc')
 
 // A failure in the interface language; the page's error line shows it.
@@ -279,7 +292,9 @@ function impactOf(detail, draft, roster) {
   const after = new Set(modelRows(detail, draft).rows.map(row => row.id))
   const rows = served.map(model => ({ id: model.id, model: { ref: model.ref, name: model.name }, existing: true, returned: true, selected: after.has(model.id) }))
   for (const id of after) if (!served.some(model => model.id === id)) rows.push({ id, model: { id }, existing: false, returned: true, selected: true })
-  return fallbacksFor({ id: detail.id, name: detail.name, key: detail.key }, { rows }, roster)
+  // The key as this save leaves it: removed, newly typed, or as stored.
+  const key = draft.key === null ? { configured: false } : typeof draft.key === 'string' && draft.key.trim() !== '' ? { configured: true } : detail.key
+  return fallbacksFor({ id: detail.id, name: detail.name, key }, { rows }, roster)
 }
 
 function ProviderEditor({ kind, id, actions, roster }) {
@@ -294,8 +309,18 @@ function ProviderEditor({ kind, id, actions, roster }) {
   const [notice, setNotice] = useState('')
   const [confirmImpact, setConfirmImpact] = useState(false)
   const [confirmRemove, setConfirmRemove] = useState(false)
+  const [epoch, setEpoch] = useState(0)
   const live = useRef(true)
-  useEffect(() => () => { live.current = false }, [])
+  const busy = useRef(false)
+  const loads = useRef(0)
+  const page = useRef(null)
+  useEffect(() => { live.current = true; return () => { live.current = false } }, [])
+  // The Saved notice leaves on its own; the next edit clears it sooner.
+  useEffect(() => {
+    if (!notice) return undefined
+    const timer = setTimeout(() => setNotice(''), 1600)
+    return () => clearTimeout(timer)
+  }, [notice])
 
   const adopt = (next, keepDraft) => {
     const start = initialDraft(next, kind)
@@ -305,8 +330,13 @@ function ProviderEditor({ kind, id, actions, roster }) {
     if (keepDraft && remembered && remembered.revision === next.revision) setDraftState({ ...remembered.draft, key: '' })
     else { drafts.delete(memoryKey); setDraftState(start) }
   }
-  const load = (keepDraft = true) => translated(actions.providerDetail(id, kind === 'custom' ? { custom: true } : undefined))
-    .then((next) => { if (live.current) { setLoadError(''); adopt(next, keepDraft) } }, (failure) => { if (live.current) setLoadError(failure.message) })
+  // Only the newest read lands; an older one that answers late is dropped.
+  const load = (keepDraft = true) => {
+    const ticket = ++loads.current
+    const current = () => live.current && ticket === loads.current
+    return translated(actions.providerDetail(id, kind === 'custom' ? { custom: true } : undefined))
+      .then((next) => { if (current()) { setLoadError(''); adopt(next, keepDraft) } }, (failure) => { if (current()) setLoadError(failure.message) })
+  }
   useEffect(() => { void load(true) }, [])
 
   const setDraft = (patch) => {
@@ -315,6 +345,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
     setNotice('')
     setDraftState((current) => {
       const next = { ...current, ...patch }
+      if (patch.api === GEMINI && current.api !== GEMINI) next.models = toGemini(next.models)
       if (detail) {
         const { key: _key, ...kept } = next
         drafts.set(memoryKey, { revision: detail.revision, draft: kept })
@@ -327,6 +358,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
   if (detail === null || draft === null) return h('div', { className: 'bt-pv-page' }, h(Skeleton, { rows: 4 }))
 
   const writable = detail.writable !== false
+  const api = draft.api || detail.api?.value || ''
   const patch = patchOf(detail, base, draft)
   const keyChange = draft.key === null || (typeof draft.key === 'string' && draft.key.trim() !== '')
   const dirty = creating || Object.keys(patch).length > 0 || keyChange
@@ -337,12 +369,19 @@ function ProviderEditor({ kind, id, actions, roster }) {
     if (draft.baseURL.trim() === '') missing.push(t('Endpoint'))
     if ((draft.models ?? []).length === 0) missing.push(t('At least one model'))
   }
+  const typedKeyNow = typeof draft.key === 'string' && draft.key.trim() !== ''
+  const needsKey = api === GEMINI && (kind === 'custom' || patch.api === GEMINI) && !typedKeyNow && !(detail.key?.configured && draft.key !== null)
+  if (needsKey) missing.push(t('API key'))
   const badId = kind === 'custom' && draft.id.trim() !== '' && !ROUTE_ID.test(draft.id.trim())
   const ready = missing.length === 0 && !badId && !saving
 
   const save = async () => {
-    if (!ready) return
+    if (!ready || busy.current) return
+    // A field showing a value it cannot take (letters in a number) holds the save.
+    const bad = page.current?.querySelector?.('[aria-invalid="true"]')
+    if (bad) { setSaveError(t('Fix the highlighted fields')); bad.focus?.(); return }
     if ((impact.switching.length > 0 || impact.failed.length > 0) && !confirmImpact) { setConfirmImpact(true); return }
+    busy.current = true
     setSaving(true)
     setSaveError('')
     try {
@@ -354,7 +393,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
           ...(draft.retry ? { config: { retryPolicy: draft.retry } } : {}),
         }))
         drafts.delete(memoryKey)
-        actions.openSettings('models', `provider:${provider}`)
+        if (live.current) actions.openSettings('models', `provider:${provider}`)
         return
       }
       if (kind === 'new') {
@@ -365,7 +404,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
         if (patch.retryPolicy) config.retryPolicy = patch.retryPolicy
         await translated(actions.addProvider({ provider: id, key: typedKey ?? '', ...(Object.keys(config).length > 0 ? { config } : {}) }))
         drafts.delete(memoryKey)
-        actions.openSettings('models', `provider:${id}`)
+        if (live.current) actions.openSettings('models', `provider:${id}`)
         return
       }
       const next = await translated(actions.saveProvider({
@@ -381,12 +420,14 @@ function ProviderEditor({ kind, id, actions, roster }) {
     } catch (failure) {
       if (live.current) setSaveError(failure?.message ?? String(failure))
     } finally {
+      busy.current = false
       if (live.current) setSaving(false)
     }
   }
   const discard = () => {
     drafts.delete(memoryKey)
     setDraftState(base)
+    setEpoch(value => value + 1)
     setSaveError('')
     setConfirmImpact(false)
   }
@@ -396,10 +437,13 @@ function ProviderEditor({ kind, id, actions, roster }) {
       : { provider: id, ...(draft.baseURL.trim() !== '' ? { baseURL: draft.baseURL } : {}), ...(draft.api ? { api: draft.api } : {}), ...(typeof draft.key === 'string' && draft.key.trim() !== '' ? { key: draft.key } : {}) },
   ))
   const remove = () => {
+    if (busy.current) return
+    busy.current = true
     setSaving(true)
     void translated(actions.removeProvider(id))
-      .then(() => { drafts.delete(memoryKey); actions.openSettings('models') })
+      .then(() => { drafts.delete(memoryKey); if (live.current) actions.openSettings('models') })
       .catch((failure) => { if (live.current) { setSaveError(failure.message); setSaving(false); setConfirmRemove(false) } })
+      .finally(() => { busy.current = false })
   }
   // ChatGPT's own sign-in reports through `apply`; the page reads the provider again.
   const apply = promise => translated(promise).then(() => { void load(false); return true }, (failure) => { setSaveError(failure.message); return false })
@@ -411,13 +455,14 @@ function ProviderEditor({ kind, id, actions, roster }) {
   const keyField = !isChatGPT && (detail.key !== null || customFields) ? h(KeyField, {
     key: 'key',
     info: detail.key, env: detail.env ?? [], value: draft.key, disabled: !writable && !customFields, autoFocus: kind === 'new',
-    required: customFields && draft.api === 'google-generative-ai',
+    removable: kind === 'provider',
+    required: needsKey,
     onChange: value => setDraft({ key: value }),
     onEnter: () => { if (dirty) void save() },
   }) : null
-  return h('div', { className: 'bt-pv-page', 'data-tour': 'provider-page' },
+  return h('div', { ref: page, className: 'bt-pv-page', 'data-tour': 'provider-page' },
     h(Hero, { detail, draft, kind, roster }),
-    (detail.id === 'openai' || isChatGPT) && actions.chatgpt && !creating
+    (detail.id === 'openai' || isChatGPT) && actions.chatgpt && kind !== 'custom'
       ? h('section', { className: 'bt-set-section' }, h(ChatGPTSettings, { actions, apply, provider: isChatGPT ? { ...detail, models: detail.models?.served ?? [] } : undefined })) : null,
     showConnection ? h('section', { className: 'bt-set-section' },
       h('h3', null, t('Connection')),
@@ -441,13 +486,15 @@ function ProviderEditor({ kind, id, actions, roster }) {
           })) : null,
         customFields ? keyField : null)) : null,
     detail.family !== undefined ? h(ModelsEditor, {
+      key: `models-${epoch}`,
       detail: {
         ...detail,
         isCustom: customFields,
         models: {
           ...detail.models,
           listable: customFields ? draft.baseURL.trim() !== '' : detail.models?.listable,
-          levelsOnly: (draft.api || detail.api?.value) === 'google-generative-ai',
+          levelsOnly: api === GEMINI,
+          reasoningLevels: api === GEMINI ? (detail.models?.reasoningLevels ?? []).filter(level => GEMINI_LEVELS.includes(level)) : detail.models?.reasoningLevels,
         },
       },
       draft, update: setDraft, disabled: !writable && !customFields, discover,
@@ -455,7 +502,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
     detail.retry ? h('section', { className: 'bt-set-section' },
       h('h3', null, t('Advanced')),
       h('div', { className: 'bt-set-card bt-pv-card bt-pv-fields' },
-        h(RetryEditor, { retry: detail.retry, value: draft.retry, disabled: !writable && !customFields, onChange: value => setDraft({ retry: value }) }))) : null,
+        h(RetryEditor, { key: `retry-${epoch}`, retry: detail.retry, value: draft.retry, disabled: !writable && !customFields, onChange: value => setDraft({ retry: value }) }))) : null,
     detail.removable && !creating ? h('section', { className: 'bt-set-section bt-pv-danger-zone' },
       confirmRemove
         ? h('div', { className: 'bt-pv-confirm', role: 'alertdialog', 'aria-label': t('Remove provider') },
@@ -463,7 +510,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
             h('div', { className: 'bt-pv-confirm-actions' },
               h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => setConfirmRemove(false) }, t('Keep')),
               h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-secret-danger', disabled: saving, onClick: remove }, t('Remove'))))
-        : h('button', { type: 'button', className: 'bt-pv-link bt-pv-danger', onClick: () => setConfirmRemove(true) }, h(TrashIcon), t('Remove provider'))) : null,
+        : h('button', { type: 'button', className: 'bt-pv-link bt-pv-danger', disabled: saving, onClick: () => setConfirmRemove(true) }, h(TrashIcon), t('Remove provider'))) : null,
     h(SaveBar, {
       shown: dirty || notice !== '' || saveError !== '', creating, saving, ready, notice, error: saveError, missing, impact, confirmImpact,
       onSave: () => { void save() }, onDiscard: creating ? () => actions.openSettings('models', 'add') : discard,
@@ -499,10 +546,13 @@ function Field({ label, hint = '', error = '', children }) {
 
 // The API key: blank keeps what is stored; typing replaces it; Remove stages its removal
 // until Save. A stored key shows only the store's masked preview, never the key.
-function KeyField({ info, env, value, disabled, autoFocus, required, onChange, onEnter }) {
+function KeyField({ info, env, value, disabled, autoFocus, required, removable = true, onChange, onEnter }) {
   const [shown, setShown] = useState(false)
   const outside = info !== null && info !== undefined && info.configured && !info.writable
-  const saved = info?.configured === true && !outside
+  // A key DS Bot stored can be removed; one the environment supplies is only used, and
+  // a typed key saves over it.
+  const fromEnv = info?.configured === true && !outside && info.source !== undefined && info.source !== 'file'
+  const saved = info?.configured === true && !outside && !fromEnv
   const removing = value === null
   const typed = typeof value === 'string' ? value : ''
   const detected = env.find(entry => entry.configured)
@@ -510,12 +560,14 @@ function KeyField({ info, env, value, disabled, autoFocus, required, onChange, o
   const placeholder = outside ? (info.masked ?? t('Set outside DS Bot'))
     : removing ? t('Removed when you save')
       : saved ? (info.masked ?? '••••••••••••')
-        : detected ? t('Using {name}', { name: detected.name })
+        : fromEnv ? t('Using {name}', { name: info.ref })
+          : detected ? t('Using {name}', { name: detected.name })
           : t('Paste the API key')
   const hint = outside ? t('This key comes from outside DS Bot, such as an environment variable, and cannot be changed here.')
     : typed !== '' && saved ? t('Replaces the saved key when you save')
       : required && typed === '' ? t('This protocol needs an API key')
-        : detected && !saved && typed === '' ? t('Found {name} in the environment', { name: detected.name })
+        : fromEnv && typed === '' ? t('Found {name} in the environment', { name: info.ref })
+          : detected && !saved && typed === '' ? t('Found {name} in the environment', { name: detected.name })
           : ''
   return h(Field, { label: t('API key'), hint },
     h('div', { className: 'bt-pv-key', 'data-saved': saved && typed === '' && !removing ? '' : undefined, 'data-removing': removing || undefined },
@@ -531,30 +583,27 @@ function KeyField({ info, env, value, disabled, autoFocus, required, onChange, o
         onChange: (event) => { setShown(false); onChange(event.target.value) },
         onKeyDown: (event) => {
           if (event.key === 'Enter' && !event.nativeEvent?.isComposing) { event.preventDefault(); onEnter?.() }
-          if ((event.key === 'Backspace' || event.key === 'Delete') && typed === '' && saved) { event.preventDefault(); onChange(null) }
+          if ((event.key === 'Backspace' || event.key === 'Delete') && typed === '' && saved && removable) { event.preventDefault(); onChange(null) }
         },
         onCopy: (event) => { if (masked) event.preventDefault() },
         onCut: (event) => { if (masked) event.preventDefault() },
       }),
       typed !== '' ? h('button', { type: 'button', className: 'bt-icon-btn bt-pv-key-eye', 'aria-label': shown ? t('Hide key') : t('Show key'), title: shown ? t('Hide key') : t('Show key'), onClick: () => setShown(value => !value) }, shown ? h(HideIcon) : h(EyeIcon)) : null,
       saved && typed === '' && !removing ? h('span', { className: 'bt-pv-key-tag' }, h(CheckIcon), t('Saved')) : null,
-      saved && typed === '' && !removing && !disabled ? h('button', { type: 'button', className: 'bt-pv-link', onClick: () => onChange(null) }, t('Remove')) : null,
+      saved && removable && typed === '' && !removing && !disabled ? h('button', { type: 'button', className: 'bt-pv-link', onClick: () => onChange(null) }, t('Remove')) : null,
       removing ? h('button', { type: 'button', className: 'bt-pv-link', onClick: () => onChange('') }, t('Undo')) : null))
 }
 
 // The page's one save: it rises when something changed and says what saving would do.
 function SaveBar({ shown, creating, saving, ready, notice, error, missing, impact, confirmImpact, onSave, onDiscard }) {
   const [present, setPresent] = useState(shown)
+  // It sinks away before it leaves; without motion it leaves at once.
   useEffect(() => {
     if (shown) { setPresent(true); return undefined }
+    if (reducedMotion()) { setPresent(false); return undefined }
     const timer = setTimeout(() => setPresent(false), 160)
     return () => clearTimeout(timer)
   }, [shown])
-  useEffect(() => {
-    if (!notice) return undefined
-    const timer = setTimeout(() => setPresent(false), 1600)
-    return () => clearTimeout(timer)
-  }, [notice])
   const onlyNotice = notice !== '' && !error && !creating
   if (!present && !shown) return null
   const warnings = confirmImpact ? [
@@ -562,7 +611,7 @@ function SaveBar({ shown, creating, saving, ready, notice, error, missing, impac
     ...impact.failed.map(bot => t('{name} has no model to fall back to; its next turn will fail.', { name: bot.name })),
   ] : []
   const message = error || (warnings.length > 0 ? warnings.join(' ') : '') || (missing.length > 0 ? t('Please enter: {fields}', { fields: missing.join(t(', ')) }) : '') || (onlyNotice ? notice : creating ? '' : t('Unsaved changes'))
-  return h('div', { className: 'bt-pv-savebar', 'data-leaving': !shown || (onlyNotice && !present) ? '' : undefined, role: 'region', 'aria-label': t('Save changes') },
+  return h('div', { className: 'bt-pv-savebar', 'data-leaving': !shown ? '' : undefined, role: 'region', 'aria-label': t('Save changes') },
     h('span', { className: 'bt-pv-savebar-text', 'data-error': error || warnings.length > 0 ? '' : undefined, 'data-ok': onlyNotice ? '' : undefined, role: error ? 'alert' : 'status' },
       onlyNotice ? h(CheckIcon) : null, message),
     onlyNotice ? null : h('div', { className: 'bt-pv-savebar-actions' },
@@ -572,6 +621,15 @@ function SaveBar({ shown, creating, saving, ready, notice, error, missing, impac
 }
 
 export const PROVIDERS_CSS = `
+.bt-chatgpt{padding:12px;border:1px solid var(--bt-line);border-radius:12px;min-width:0}
+.bt-chatgpt-account{display:flex;flex-direction:column;gap:2px;overflow-wrap:anywhere}
+.bt-chatgpt .bt-set-hint{margin:0}
+.bt-chatgpt [data-error]{color:var(--bt-danger)}
+.bt-chatgpt .bt-secret-row-actions{flex-wrap:wrap}
+.bt-chatgpt button:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-provider-models{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.bt-provider-models .bt-tag{max-width:220px}
+.bt-pv-page .bt-chatgpt .bt-provider-models{display:none}
 .bt-pv-logo{flex:none;width:32px;height:32px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;background:var(--bt-hover);color:var(--bt-ink);font-size:13px;font-weight:600;line-height:1;box-shadow:inset 0 0 0 .5px var(--bt-line-2)}
 .bt-pv-logo[data-size="36"]{width:36px;height:36px;border-radius:10px;font-size:14px}
 .bt-pv-logo[data-size="44"]{width:44px;height:44px;border-radius:12px;font-size:17px}
@@ -586,7 +644,7 @@ export const PROVIDERS_CSS = `
 .bt-pv-row-title{display:flex;align-items:baseline;gap:8px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-pv-row-id{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:var(--bt-ink-3)}
 .bt-pv-row .bt-set-hint[data-error]{color:var(--bt-danger)}
-.bt-pv-chevron{display:inline-flex;color:var(--bt-ink-3);transition:translate .12s ease}
+.bt-pv-chevron{display:inline-flex;color:var(--bt-ink-3);transition:translate ${SPRING_TAP.duration}ms ${SPRING_TAP.easing}}
 .bt-pv-row:hover .bt-pv-chevron,.bt-pv-tile:hover .bt-pv-chevron{translate:2px 0}
 .bt-pv-state{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--bt-ink-2);white-space:nowrap}
 .bt-pv-state::before{content:"";width:7px;height:7px;border-radius:50%;corner-shape:round;background:var(--bt-ink-3)}
@@ -631,7 +689,7 @@ export const PROVIDERS_CSS = `
 .bt-pv-key-input{font-size:13px;line-height:18px}
 .bt-pv-key[data-saved] .bt-pv-key-input::placeholder{color:var(--bt-ink-2);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.04em}
 .bt-pv-key[data-removing] .bt-pv-key-input::placeholder{color:var(--bt-danger)}
-.bt-pv-key-eye{flex:none;width:26px;height:26px}
+.bt-pv-key-eye{flex:none;width:28px;height:28px}
 .bt-pv-key-tag{flex:none;display:inline-flex;align-items:center;gap:3px;font-size:12px;color:var(--bt-green)}
 .bt-pv-key-tag svg{width:13px;height:13px}
 .bt-pv-link{display:inline-flex;align-items:center;gap:5px;flex:none;height:28px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer;transition:background .12s ease,color .12s ease}
@@ -645,7 +703,7 @@ export const PROVIDERS_CSS = `
 .bt-pv-confirm{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;width:100%;padding:10px 12px 10px 14px;border-radius:12px;background:color-mix(in srgb,var(--bt-danger) 8%,transparent);font-size:13px;line-height:18px;color:var(--bt-ink);animation:bt-veil-in .22s ease-out backwards}
 .bt-pv-confirm-actions{display:flex;gap:8px}
 .bt-pv-savebar{position:sticky;bottom:12px;margin-top:28px;z-index:5;align-self:center;display:flex;align-items:center;gap:16px;min-height:44px;max-width:100%;box-sizing:border-box;padding:6px 6px 6px 16px;border-radius:999px;background:var(--bt-main);border:.5px solid var(--bt-line-2);box-shadow:0 10px 20px -3px rgba(0,0,0,.1),0 4px 6px -4px rgba(0,0,0,.1);animation:bt-pv-rise ${SPRING_TAP.duration}ms ${SPRING_TAP.easing} backwards}
-.bt-pv-savebar[data-leaving]{animation:bt-pv-sink .16s ease-in forwards}
+.bt-pv-savebar[data-leaving]{animation:bt-pv-sink .16s ease-in forwards;pointer-events:none}
 .bt-pv-savebar-text:empty{display:none}
 .bt-pv-savebar:has(.bt-pv-savebar-text:empty){padding-left:6px}
 .bt-pv-savebar-text{display:inline-flex;align-items:center;gap:6px;min-width:0;font-size:13px;line-height:18px;color:var(--bt-ink-2)}
@@ -674,5 +732,5 @@ ${RETRY_EDITOR_CSS}
 @container (max-width:520px){.bt-pv-field{grid-template-columns:minmax(0,1fr);gap:6px}.bt-pv-field-top>.bt-pv-label{padding-top:0}.bt-pv-row .bt-used-by{display:none}}
 @container (max-width:440px){.bt-pv-row .bt-pv-state-text{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}}
 @media (max-width:768px){.bt-pv-field{grid-template-columns:minmax(0,1fr);gap:6px}.bt-pv-field-top>.bt-pv-label{padding-top:0}.bt-pv-row .bt-used-by{display:none}.bt-pv-savebar{border-radius:16px}}
-@media (prefers-reduced-motion:reduce){.bt-pv-page,.bt-pv-add-page,.bt-pv-confirm{animation:none}.bt-pv-savebar,.bt-pv-savebar[data-leaving]{animation:none}.bt-pv-tile{transition:none}}
+@media (prefers-reduced-motion:reduce){.bt-pv-page,.bt-pv-add-page,.bt-pv-confirm{animation:none}.bt-pv-savebar,.bt-pv-savebar[data-leaving]{animation:none}.bt-pv-tile,.bt-pv-chevron{transition:none}}
 `
