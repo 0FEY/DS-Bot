@@ -624,7 +624,7 @@ test('only a Bot with access can retry a connected remote MCP connector', async 
   assert.deepEqual(rt.connectorsInternals.upstreamOf('target'), configBefore)
 })
 
-async function retryBench(t, blockId) {
+async function retryBench(t, blockId, { tail = false } = {}) {
   const home = teamHome()
   const ctx = fakeContext({ services: { loader: { import: async () => ({ name: 'mcp', apply() {} }) } } })
   const list = mounts(ctx)
@@ -644,9 +644,10 @@ async function retryBench(t, blockId) {
   await rt.load()
   await rt.connectorEndpoint('connector-add', { name: 'Other', url: 'https://other.test' })
   await rt.connectorEndpoint('connector-add', { name: 'Target', url: 'https://target.test' })
+  if (tail) await rt.connectorEndpoint('connector-add', { name: 'Tail', url: 'https://tail.test' })
   const retry = rt.teamTools.find(d => d.name === 'retry_connector')
   block = true
-  return { rt, list, started, gate, ask: id => retry.execute({ id }, { agent: { id: 'm1' } }) }
+  return { rt, ctx, list, started, gate, ask: id => retry.execute({ id }, { agent: { id: 'm1' } }) }
 }
 
 test('a queued Bot retry refuses to restart a connector after access is revoked', async (t) => {
@@ -709,6 +710,53 @@ test('a queued Bot retry leaves a replacement mount intact', async (t) => {
   await refresh
   assert.equal(await queued, 'Target reconnected.')
   assert.equal(count(), before + 1)
+})
+
+test('a fresh Bot retry restarts a failed replacement instead of joining a stale retry', async (t) => {
+  const { rt, ctx, list, started, gate, ask } = await retryBench(t, 'other', { tail: true })
+  const tailStarted = Promise.withResolvers()
+  const tailGate = Promise.withResolvers()
+  t.after(() => tailGate.resolve())
+  const other = ask('other')
+  await started.promise
+  const plugin = ctx.plugin
+  let failTarget = true
+  ctx.plugin = (given, config) => {
+    const fiber = plugin(given, config)
+    if (config.serverName === 'target' && failTarget) {
+      failTarget = false
+      return { ...fiber, async await() { throw new Error('test startup failed once') } }
+    }
+    if (config.serverName === 'tail') {
+      tailStarted.resolve()
+      return { ...fiber, await: () => tailGate.promise }
+    }
+    return fiber
+  }
+  const count = () => list.filter(m => m.config.serverName === 'target').length
+  const before = count()
+  const refresh = rt.connectorEndpoint('connector-retry', { id: 'target' })
+  await new Promise(resolve => setImmediate(resolve))
+  const stale = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  gate.resolve()
+  await tailStarted.promise
+  assert.equal(count(), before + 1)
+  assert.equal(rt.connectorsInternals.statuses.get('target')?.state, 'error')
+  const fresh = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  tailGate.resolve()
+  await Promise.all([other, refresh, stale])
+  assert.equal(await fresh, 'Target reconnected.')
+  assert.equal(count(), before + 2)
+})
+
+test('a failed Bot retry does not report success while the old mount is intact', async (t) => {
+  const { rt, list, ask } = await retryBench(t, 'other')
+  const target = list.findLast(m => m.config.serverName === 'target')
+  t.mock.method(rt, 'loadSecrets', async () => { throw new Error('test secrets failed') })
+  assert.equal(await ask('target'), 'Target did not reconnect.')
+  assert.equal(target.disposed, false)
 })
 
 test('import scan returns env names only and never writes the source files', async (t) => {

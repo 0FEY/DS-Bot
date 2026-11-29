@@ -649,32 +649,37 @@ export function install(rt) {
   }
 
   function queueBotRetry(id, agentId) {
-    const pending = botRetries.get(id)
-    if (pending !== undefined) {
-      pending.callers.add(agentId)
-      return pending.done
-    }
     const mount = mounts.get(id)
-    const callers = new Set([agentId])
+    const pending = botRetries.get(id)
+    const replacing = pending?.restarting && (mount === undefined || statuses.get(id)?.state === 'connecting')
+    if (pending !== undefined && (pending.mount === mount || replacing)) {
+      pending.callers.add(agentId)
+      return pending
+    }
+    const retry = { mount, callers: new Set([agentId]), restarting: false, done: undefined }
     const canRestart = () => {
       if (stopped || mounts.get(id) !== mount) return false
-      for (const caller of callers) if (retryRefusal(id, caller) === undefined) return true
+      for (const caller of retry.callers) if (retryRefusal(id, caller) === undefined) return true
       return false
     }
-    const done = enqueue(async () => {
+    retry.done = enqueue(async () => {
       if (!canRestart()) return
       await rt.loadSecrets()
       await resolveConnectorSecrets(id)
       if (!canRestart() || !hasCredential(id) || statuses.get(id)?.state === 'needs-sign-in') return
       if (!statuses.has(id) && Date.now() < (botRetryCooldowns.get(mount) ?? 0)) return 'recently-retried'
+      retry.restarting = true
       await restartMount(id)
       const replacement = mounts.get(id)
       if (replacement?.fiber !== undefined && !statuses.has(id)) {
         botRetryCooldowns.set(replacement, Date.now() + BOT_RETRY_COOLDOWN_MS)
       }
-    }).finally(() => botRetries.delete(id))
-    botRetries.set(id, { callers, done })
-    return done
+    }).finally(() => {
+      retry.restarting = false
+      if (botRetries.get(id) === retry) botRetries.delete(id)
+    })
+    botRetries.set(id, retry)
+    return retry
   }
 
   rt.teamTools.push(defineTool({
@@ -688,14 +693,16 @@ export function install(rt) {
       const agentId = exec.agent?.id
       const refusal = retryRefusal(id, agentId)
       if (refusal !== undefined) return refusal
-      const result = await queueBotRetry(id, agentId)
+      const retry = queueBotRetry(id, agentId)
+      const result = await retry.done
       const currentRefusal = retryRefusal(id, agentId)
       if (currentRefusal !== undefined) return currentRefusal
       const entry = entryFor(id)
       if (!hasCredential(id) || statuses.get(id)?.state === 'needs-sign-in') return `${entry.name} needs sign-in. Use request_connector to ask the user to connect it.`
       if (result === 'recently-retried') return `${entry.name} was just retried; use its tools instead of restarting it again.`
       const status = statuses.get(id)
-      if (status === undefined && mounts.get(id)?.fiber !== undefined) return `${entry.name} reconnected.`
+      const mount = mounts.get(id)
+      if (mount !== retry.mount && status === undefined && mount?.fiber !== undefined) return `${entry.name} reconnected.`
       return `${entry.name} did not reconnect.${status?.error === undefined ? '' : ` ${status.error}`}`
     },
   }))
