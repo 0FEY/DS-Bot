@@ -166,7 +166,7 @@ async function routeReadsImages(ctx, config, rt) {
 }
 
 export function sessionComplete(ctx, exec, rt) {
-  const cacheSessionId = stableCacheKey(`browser-task:${typeof exec?.callId === 'string' && exec.callId !== '' ? exec.callId : randomUUID()}`)
+  const cacheSessionId = stableCacheKey('browser-task', typeof exec?.callId === 'string' && exec.callId !== '' ? exec.callId : randomUUID())
   return async ({ messages, tools }) => {
     const { header, sessionId } = routeOf(exec)
     const hasImages = (messages ?? []).some(message => (

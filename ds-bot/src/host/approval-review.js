@@ -1049,7 +1049,7 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
   let verdict
   let evidenceIncomplete = false
   const ownerSessionId = owner.ownerSessionId ?? owner.sessionId ?? 'owner'
-  const reviewSessionId = stableCacheKey(`approval:${ownerSessionId}:${request.callId ?? owner.sessionId ?? 'review'}`)
+  const reviewSessionId = stableCacheKey('approval', ownerSessionId, request.callId ?? owner.sessionId ?? 'review')
   let messages = [createUserMessage({ content: [{ type: 'text', text: firstInput.text }], source: { kind: 'user' } })]
   let inputLength = firstInput.text.length
   for (;;) {
@@ -1098,9 +1098,16 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
     inputLength += output.length + nextInput.text.length
     if (inputLength > INPUT_MAX) throw reviewError('input-limit', 'The action and context are too large for automatic review')
     if (rt.redactSecrets && rt.redactSecrets(nextInput.raw) !== nextInput.raw) throw reviewError('protected-evidence', 'The action contains protected information; review it manually')
+    const replayInspection = JSON.stringify(redactValue({
+      inspect: {
+        kind: inspection.kind,
+        ...(inspection.target === undefined ? {} : { target: inspection.target }),
+        reason: inspection.reason,
+      },
+    }))
     messages = [...messages,
       createAssistantMessage({
-        content: [{ type: 'text', text: output }],
+        content: [{ type: 'text', text: replayInspection }],
         source: { provider: route.provider, model: route.model },
       }),
       createUserMessage({

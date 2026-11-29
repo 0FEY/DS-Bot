@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import * as dshLlm from '@deepseek-ai/dsh-llm'
 import * as dshPiAi from '@deepseek-ai/dsh-llm-pi-ai'
+import { stableCacheKey } from '../src/host/cache-key.js'
 import { install as installChatGPT, appChatGPTRequest } from '../src/host/chatgpt.js'
 import { install as installModels } from '../src/host/models.js'
 import { install as installProviders } from '../src/host/providers.js'
@@ -338,9 +339,9 @@ test('ChatGPT models expose selectable reasoning efforts through real DSH pi-ai 
   assert.deepEqual(requests.at(-1).body.include, ['reasoning.encrypted_content'])
   assert.equal(requests.at(-1).body.instructions, undefined)
   assert.equal(requests.at(-1).body.input[0].role, 'developer')
-  assert.equal(requests.at(-1).body.prompt_cache_key, 'sess-chatgpt-cache-1')
-  assert.equal(requests.at(-1).headers['session-id'], 'sess-chatgpt-cache-1')
-  assert.equal(requests.at(-1).headers['x-client-request-id'], 'sess-chatgpt-cache-1')
+  assert.equal(requests.at(-1).body.prompt_cache_key, stableCacheKey('session', 'sess-chatgpt-cache-1'))
+  assert.equal(requests.at(-1).headers['session-id'], stableCacheKey('session', 'sess-chatgpt-cache-1'))
+  assert.equal(requests.at(-1).headers['x-client-request-id'], stableCacheKey('session', 'sess-chatgpt-cache-1'))
 
   // Explicit 'xhigh' sends reasoning.effort + reasoning.encrypted_content through the relay.
   await runTurn('gpt-6.2-sol', 'xhigh')
@@ -411,9 +412,9 @@ test('ChatGPT models expose selectable reasoning efforts through real DSH pi-ai 
 
   await runTurn('gpt-6.2-sol', undefined, { sessionId: 'sess-fork-child', tools: [toolDef], messages: [userMsg] })
   const forkReq = requests.at(-1)
-  assert.equal(forkReq.body.prompt_cache_key, 'sess-chatgpt-cache-1')
-  assert.equal(forkReq.headers['session-id'], 'sess-chatgpt-cache-1')
-  assert.equal(forkReq.headers['x-client-request-id'], 'sess-chatgpt-cache-1')
+  assert.equal(forkReq.body.prompt_cache_key, stableCacheKey('session', 'sess-chatgpt-cache-1'))
+  assert.equal(forkReq.headers['session-id'], stableCacheKey('session', 'sess-chatgpt-cache-1'))
+  assert.equal(forkReq.headers['x-client-request-id'], stableCacheKey('session', 'sess-chatgpt-cache-1'))
   assert.deepEqual(forkReq.body.tools, step1Req.body.tools)
   assert.deepEqual(forkReq.body.input, step1Req.body.input)
 
@@ -544,7 +545,7 @@ test('full llm/stream middleware chain skips pre-chatgpt hooks on cache affinity
   })) void chunk
 
   assert.equal(delivered.length, 1)
-  assert.equal(delivered[0].sessionId, 'parent-1', 'upstream must receive parent cache affinity root')
+  assert.equal(delivered[0].sessionId, stableCacheKey('session', 'parent-1'), 'upstream must receive parent cache affinity root')
   assert.equal(delivered[0].messages[0].content[0].text, 'value=[secret:DEMO_AFFINITY]', 'secrets must be redacted')
   assert.deepEqual(delivered[0].tools.map(tool => tool.name), ['ask_user'], 'forked task keeps ask_user and strips group_relay')
   assert.equal(rt.originalSessionId(delivered[0]), 'fork-child-1', 'originalSessionId must point to the real child session')

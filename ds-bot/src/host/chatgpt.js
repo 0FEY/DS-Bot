@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { serviceOf } from './services.js'
 import { stableCacheKey } from './cache-key.js'
+import { isPrefixReusableCompaction } from './cache-prefix.js'
 
 export const CHATGPT_PROVIDER = 'openai-chatgpt'
 const KEY_REF = 'OPENAI_CHATGPT_API_KEY'
@@ -93,11 +94,6 @@ export function install(rt, { env = process.env, request = appChatGPTRequest, ip
   const affinityOriginal = new WeakMap()
   const isCacheAffinityRewritten = options => options !== null && typeof options === 'object' && affinityOriginal.has(options)
   const originalSessionId = options => (options !== null && typeof options === 'object' ? affinityOriginal.get(options) : undefined)
-  // parts.js preserves the exact conversation prefix only on its full-fidelity
-  // compaction path; every compacted or tool-stripped fallback drops toolHistory.
-  const prefixPreservingCompaction = options => options.purpose === 'compaction'
-    && options.system === undefined && Array.isArray(options.messages) && options.messages.length > 1
-    && options.toolHistory !== undefined
   rt.ctx.on?.('llm/stream', function cacheAffinitySession(options, next) {
     if (affinityOriginal.has(options)) return next()
     if (typeof options.sessionId !== 'string' || options.sessionId === '') return next()
@@ -106,20 +102,25 @@ export function install(rt, { env = process.env, request = appChatGPTRequest, ip
     const affinity = rt.cacheAffinityOf?.(options.sessionId) ?? options.sessionId
     let cacheSessionId
     if (options.purpose === 'session-title') {
-      cacheSessionId = stableCacheKey(`title:${options.sessionId}`)
-    } else if (options.purpose === 'aside' || prefixPreservingCompaction(options)) {
-      cacheSessionId = stableCacheKey(affinity)
+      cacheSessionId = stableCacheKey('title', options.sessionId)
+    } else if (options.purpose === 'aside' || (options.purpose === 'compaction' && isPrefixReusableCompaction(options))) {
+      cacheSessionId = stableCacheKey('session', affinity)
     } else if (options.purpose === 'compaction') {
-      cacheSessionId = stableCacheKey(`compact:${options.sessionId}`)
+      cacheSessionId = stableCacheKey('compact', options.sessionId)
     } else if (options.purpose !== undefined) {
       return next()
     } else {
-      cacheSessionId = stableCacheKey(affinity)
+      cacheSessionId = stableCacheKey('session', affinity)
     }
     if (cacheSessionId === undefined || cacheSessionId === options.sessionId) return next()
-    const nextOptions = { ...options, sessionId: cacheSessionId }
-    affinityOriginal.set(nextOptions, options.sessionId)
-    return rt.ctx.llm.stream(nextOptions)
+    // The waterfall delegates one in-flight request object; re-entering llm.stream
+    // would prepare the same model call a second time. DSH freezes some prepared
+    // auxiliary requests (notably session titles); those keep their already unique
+    // raw session key rather than breaking the dispatch.
+    if (Object.isFrozen(options)) return next()
+    affinityOriginal.set(options, options.sessionId)
+    options.sessionId = cacheSessionId
+    return next()
   })
   Object.assign(rt, { chatgpt, chatgptSignIn, chatgptModels, isCacheAffinityRewritten, originalSessionId,
     chatgptCancel: () => call('chatgpt:cancel'),

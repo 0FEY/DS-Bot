@@ -11,6 +11,7 @@ import { sessionComplete } from '../src/host/browser/session-model.js'
 import { install as installExtraFolders } from '../src/host/extra-folders.js'
 import { install as installBuiltinPacks } from '../src/host/builtin-packs.js'
 import { stableCacheKey } from '../src/host/cache-key.js'
+import { isPrefixReusableCompaction, markPrefixReusableCompaction } from '../src/host/cache-prefix.js'
 import { install as installUsage } from '../src/host/usage.js'
 import { fakeContext } from './fake-ctx.js'
 import { inspect, review, setupV2 } from './approval-v2-helpers.js'
@@ -20,7 +21,7 @@ function chatGPTCacheHook() {
   const rewritten = []
   const ctx = {
     on(name, listener) { if (name === 'llm/stream') listeners.push(listener) },
-    llm: { stream(options) { rewritten.push(options); return options } },
+    llm: {},
   }
   const rt = {
     ctx,
@@ -31,45 +32,53 @@ function chatGPTCacheHook() {
   installChatGPT(rt, { env: {}, request: async () => ({ state: 'unsupported' }), ipc: { on() {}, off() {} } })
   const listener = listeners.find(fn => fn.name === 'cacheAffinitySession')
   assert.ok(listener)
-  const invoke = options => listener({ messages: [{ role: 'user', content: [] }], ...options }, () => 'passed')
+  const invoke = options => {
+    const request = { messages: [{ role: 'user', content: [] }], ...options }
+    if (isPrefixReusableCompaction(options)) markPrefixReusableCompaction(request)
+    listener(request, () => { rewritten.push(request); return 'passed' })
+    return request
+  }
   return { rt, rewritten, invoke }
 }
 
 const longRoot = `parent-${'x'.repeat(90)}`
 
-test('cache affinity isolates titles, inherits aside and prefix-preserving compaction, and clamps rewritten keys', () => {
+test('cache affinity isolates titles, inherits aside only for explicit prefix-preserving compaction, and clamps rewritten keys', () => {
   const { rt, rewritten, invoke } = chatGPTCacheHook()
 
   invoke({ sessionId: 'child', purpose: 'session-title' })
-  assert.equal(rewritten.at(-1).sessionId, 'title:child', 'session-title uses an isolated title namespace')
+  assert.equal(rewritten.at(-1).sessionId, stableCacheKey('title', 'child'), 'session-title uses an isolated title namespace')
   const longTitle = `session-${'t'.repeat(90)}`
   invoke({ sessionId: longTitle, purpose: 'session-title' })
   const title = rewritten.at(-1)
-  assert.ok(title.sessionId.startsWith('title:'), 'session-title uses an isolated title namespace')
+  assert.ok(title.sessionId.startsWith('h:title:'), 'long session-title keys hash inside the isolated title namespace')
   assert.ok(title.sessionId.length <= 64)
-  assert.notEqual(title.sessionId, `title:${longRoot}`)
   assert.equal(rt.originalSessionId(title), longTitle)
 
   rewritten.length = 0
   invoke({ sessionId: 'aside', purpose: 'aside' })
-  assert.equal(rewritten[0].sessionId, 'parent', '/btw inherits the parent cache affinity root')
+  assert.equal(rewritten[0].sessionId, stableCacheKey('session', 'parent'), '/btw inherits the parent cache affinity root')
   assert.equal(rt.originalSessionId(rewritten[0]), 'aside')
+
+  rewritten.length = 0
+  const marked = markPrefixReusableCompaction({
+    sessionId: 'compact', purpose: 'compaction', system: undefined, toolHistory: { additions: [], removals: [] },
+    messages: [{ role: 'system' }, { role: 'user' }, { role: 'assistant' }, { role: 'user' }],
+  })
+  invoke(marked)
+  assert.equal(rewritten[0].sessionId, stableCacheKey('session', 'parent'), 'explicitly marked full-prefix compaction inherits the parent cache affinity root')
 
   rewritten.length = 0
   invoke({
     sessionId: 'compact', purpose: 'compaction', system: undefined, toolHistory: { additions: [], removals: [] },
     messages: [{ role: 'system' }, { role: 'user' }, { role: 'assistant' }, { role: 'user' }],
   })
-  assert.equal(rewritten[0].sessionId, 'parent', 'prefix-preserving compaction inherits the parent cache affinity root')
-  invoke({
-    sessionId: 'compact', purpose: 'compaction', system: undefined, toolHistory: { additions: [], removals: [] },
-    messages: [{ role: 'user' }, { role: 'assistant' }, { role: 'user' }],
-  })
-  assert.equal(rewritten[1].sessionId, 'parent', 'the same full-fidelity signal does not depend on a synthetic system-role position')
+  assert.equal(rewritten[0].sessionId, stableCacheKey('compact', 'compact'), 'toolHistory alone never proves a preserved prefix')
+  assert.equal(rt.originalSessionId(rewritten[0]), 'compact')
 
   rewritten.length = 0
   invoke({ sessionId: 'compact', purpose: 'compaction', system: 'Standalone decision', messages: [{ role: 'user' }] })
-  assert.equal(rewritten[0].sessionId, stableCacheKey('compact:compact'), 'standalone compaction uses an isolated compact namespace')
+  assert.equal(rewritten[0].sessionId, stableCacheKey('compact', 'compact'), 'standalone compaction uses an isolated compact namespace')
   assert.equal(rt.originalSessionId(rewritten[0]), 'compact')
 
   rewritten.length = 0
@@ -77,22 +86,72 @@ test('cache affinity isolates titles, inherits aside and prefix-preserving compa
     sessionId: 'compact', purpose: 'compaction', system: 'Standalone decision',
     messages: [{ role: 'user', source: { kind: 'memory-own' }, content: [] }],
   })
-  assert.equal(rewritten[0].sessionId, stableCacheKey('compact:compact'), 'usage-tagged one-off compaction decisions are isolated too')
+  assert.equal(rewritten[0].sessionId, stableCacheKey('compact', 'compact'), 'usage-tagged one-off compaction decisions are isolated too')
   assert.equal(rt.originalSessionId(rewritten[0]), 'compact')
 
-  rewritten.length = 0
-  invoke({
-    sessionId: 'compact', purpose: 'compaction', system: undefined,
-    messages: [{ role: 'system' }, { role: 'user' }, { role: 'assistant' }, { role: 'user' }],
-  })
-  assert.equal(rewritten[0].sessionId, stableCacheKey('compact:compact'), 'compacted tool-stripped retries do not share the live session prefix')
-  assert.equal(invoke({ sessionId: 'child', purpose: 'memory-review' }), 'passed', 'unrelated auxiliary purposes stay isolated')
+  invoke({ sessionId: 'child', purpose: 'memory-review' })
+  assert.equal(rewritten.at(-1).sessionId, 'child', 'unrelated auxiliary purposes stay isolated')
 
   rewritten.length = 0
   invoke({ sessionId: 'longchild' })
   const clamped = rewritten[0].sessionId
-  assert.ok(clamped.length <= 64, 'rewritten cache keys fit pi-ai\'s prompt_cache_key clamp')
+  assert.ok(clamped.length <= 64, "rewritten cache keys fit pi-ai prompt_cache_key clamp")
   assert.equal(rt.originalSessionId(rewritten[0]), 'longchild')
+})
+
+test('stable cache keys cannot collide across tuple shape, colons, or raw and hashed forms', () => {
+  assert.notEqual(stableCacheKey('approval', 'a:b', 'c'), stableCacheKey('approval', 'a', 'b:c'))
+  assert.notEqual(stableCacheKey('title', 'x'), stableCacheKey('compact', 'x'))
+  const longPart = `session-${'z'.repeat(120)}`
+  const hashed = stableCacheKey('title', longPart)
+  assert.ok(hashed.startsWith('h:title:'))
+  assert.ok(hashed.length <= 64)
+  for (const candidate of ['title', 'short', 'title:short', hashed.slice(2, 20)]) {
+    const raw = stableCacheKey('title', candidate)
+    assert.ok(raw.startsWith('r:'), 'short keys stay in the explicitly tagged raw form')
+    assert.notEqual(raw, hashed, 'no raw key can reproduce a hashed output')
+  }
+  assert.notEqual(stableCacheKey('approval', 'owner', 'call'), stableCacheKey('approval', 'owner:call'))
+})
+
+
+test('a prepared session-title dispatch rewrites its cache key without preparing twice', async t => {
+  const llmContext = new Context()
+  await llmContext.plugin(LlmRuntime)
+  t.after(() => llmContext.fiber.dispose())
+  let prepares = 0
+  const delivered = []
+  class TitleAdapter extends LlmAdapter {
+    async prepareCall(provider, model, signal) {
+      prepares += 1
+      return super.prepareCall(provider, model, signal)
+    }
+    async *stream(options) {
+      delivered.push(options)
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  llmContext.llm.registerAdapter(['mock'], new TitleAdapter())
+  const rt = {
+    ctx: llmContext,
+    cacheAffinityOf: () => undefined,
+    ownRequest: () => false,
+    isLocalAgentRoute: () => false,
+  }
+  installChatGPT(rt, { env: {}, request: async () => ({ state: 'unsupported' }), ipc: { on() {}, off() {} } })
+
+  const call = await llmContext.llm.prepareCall({ provider: 'mock', model: 'default' })
+  for await (const chunk of call.stream({
+    ...call.config,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Name this chat' }] }],
+    sessionId: 'title-owner',
+    purpose: 'session-title',
+  })) void chunk
+
+  assert.equal(prepares, 1, 'cache rewriting must stay inside the prepared dispatch')
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0].sessionId, stableCacheKey('title', 'title-owner'))
+  assert.equal(rt.originalSessionId(delivered[0]), 'title-owner')
 })
 
 test('/btw on a forked child inherits the clamped parent affinity key while usage stays on the child', async t => {
@@ -147,7 +206,7 @@ test('/btw on a forked child inherits the clamped parent affinity key while usag
   })) void chunk
 
   assert.equal(delivered.length, 1)
-  assert.equal(delivered[0].sessionId, stableCacheKey(parentAffinity), 'the provider sees the parent cache affinity root, clamped to a valid cache key')
+  assert.equal(delivered[0].sessionId, stableCacheKey('session', parentAffinity), 'the provider sees the parent cache affinity root, clamped to a valid cache key')
   assert.ok(delivered[0].sessionId.length <= 64)
   assert.notEqual(delivered[0].sessionId, childSessionId)
   assert.equal(rt.originalSessionId(delivered[0]), childSessionId)
@@ -157,7 +216,7 @@ test('/btw on a forked child inherits the clamped parent affinity key while usag
     provider: 'mock', model: 'default', sessionId: childSessionId, purpose: 'compaction', system: 'Standalone decision',
     messages: [{ role: 'user', content: [{ type: 'text', text: 'summarize' }] }],
   })) void chunk
-  assert.equal(delivered[0].sessionId, stableCacheKey(`compact:${childSessionId}`), 'non-prefix compaction is isolated from the live child session')
+  assert.equal(delivered[0].sessionId, stableCacheKey('compact', childSessionId), 'non-prefix compaction is isolated from the live child session')
   assert.equal(rt.originalSessionId(delivered[0]), childSessionId)
 
   const { DatabaseSync } = await import('node:sqlite')
@@ -202,7 +261,7 @@ test('browser_task uses one stable isolated cache key per tool loop while usage 
 
   assert.equal(requests.length, 2)
   assert.equal(requests[1].sessionId, requests[0].sessionId, 'steps 2..8 of one loop share one cache key')
-  assert.ok(requests[0].sessionId.startsWith('browser-task:'))
+  assert.ok(requests[0].sessionId.startsWith('h:browser-task:'))
   assert.ok(requests[0].sessionId.length <= 64)
   assert.notEqual(requests[0].sessionId, session.id, 'the nested loop must not collide with the parent Bot session')
   assert.deepEqual(tags, [
@@ -295,7 +354,7 @@ test('approval inspections are append-only on a stable isolated key with real us
   assert.equal(delta.evidence[0].kind, 'inspect_project')
   assert.equal(first.sessionId, second.sessionId, 'every inspection round shares one stable cache key')
   assert.ok(first.sessionId.length <= 64)
-  assert.ok(first.sessionId.startsWith('approval:'), 'approval review cache keys use an isolated namespace')
+  assert.ok(first.sessionId.startsWith('r:["approval"'), 'approval review cache keys use an isolated namespace')
   assert.notEqual(first.sessionId, 'b', 'approval review must not collide with the owner chat session')
   assert.equal(tags.length, 2)
   assert.deepEqual(tags.map(entry => entry.tag), [
@@ -304,6 +363,25 @@ test('approval inspections are append-only on a stable isolated key with real us
   ], 'usage attribution remains the real owner session on every round')
   assert.equal(tags[0].messages, first.messages, 'round 1 usage follows its immutable transcript prefix')
   assert.equal(tags[1].messages, second.messages, 'round 2 usage follows its append-only transcript')
+})
+
+
+test('approval round 2 replays only the minimized redacted inspection request', async t => {
+  const secret = `ghp_${'a'.repeat(24)}`
+  const inspection = inspect('inspect_project', undefined, `Check because token=${secret}`)
+  const setup = setupV2(t, { script: [inspection, review({ risk: 'medium', auth: 'unknown' })] })
+  const result = setup.ask()
+  assert.equal(await setup.outcome(result), 'allowed-once')
+  assert.equal(setup.calls.length, 2)
+
+  const replayed = setup.calls[1].messages[1].content[0].text
+  assert.ok(!replayed.includes(secret), 'the model rationale must not replay credential-shaped material')
+  assert.ok(replayed.includes('[redacted-credential-value]'))
+  const parsed = JSON.parse(replayed)
+  assert.deepEqual(Object.keys(parsed), ['inspect'])
+  assert.deepEqual(Object.keys(parsed.inspect).sort(), ['kind', 'reason'])
+  assert.equal(parsed.inspect.kind, 'inspect_project')
+  assert.equal(parsed.inspect.reason, 'Check because token=[redacted-credential-value]')
 })
 
 test('built-in pack scope stays frozen during a turn but refreshes after create_group and next turn', t => {
