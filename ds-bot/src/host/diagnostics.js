@@ -430,7 +430,10 @@ const pathEnd = (text, pos, index) => {
   return /[\s"'`()\]{},;:.<>|[]/.test(ch)
 }
 const windowsPath = value => /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
-const AUTHORITY_URI_RE = /\b([a-z][a-z0-9+.-]{1,30}):\/\/([^\s"'`()<>{}]+)/gi
+// Allow an IPv6 literal authority right after `://` (`file://[::1]/...`), but stop
+// at `[` or `]` elsewhere so bracket-delimited logs like `[https://example.test],/project`
+// do not swallow a following local path into the URI span.
+const AUTHORITY_URI_RE = /\b([a-z][a-z0-9+.-]{1,30}):\/\/((?:\[[0-9A-Fa-f:.%]+\])?[^\s"'`()<>{}[\]]*)/gi
 const authorityUriSpans = (text) => {
   const spans = []
   AUTHORITY_URI_RE.lastIndex = 0
