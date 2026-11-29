@@ -14,7 +14,7 @@ import { buildCompactDigest, buildReplayPack } from '../context-pack.js'
 import { truncateUtf8Bytes, utf8Bytes } from '../handoff-budget.js'
 import { GROUP_MEMORY_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, OWN_HEADING, OWN_MEMORY_SOURCE } from '../memory-copy.js'
 import { textOf } from '../text.js'
-import { engineOf, cliMode, signInFor } from './engines.js'
+import { engineOf, cliMode, localTeamCall, signInFor, sortEfforts } from './engines.js'
 import { PROBE_FORCE_KILL_AFTER_MS } from './discover.js'
 import { LoopbackMcp } from './mcp.js'
 
@@ -59,6 +59,24 @@ const APPROVE_TOOL = 'approve_agent_action'
 const COMPACT_START_MS = 15_000
 // What a request DS Bot makes of the CLI for itself answers to a tool call it tries.
 const NO_TOOLS = 'Tools are not available for this request. Answer with text only.'
+
+// Bridge rules appended to the team instructions a CLI session is opened with.
+// Two facts the CLI's own prompt cannot know: the team's tools arrive over the
+// loopback MCP server (a runtime that defers them must search/activate first),
+// and scheduled tasks belong to that server alone — the CLI's native scheduler,
+// cron or reminder tools act outside the user's team and invisibly to it.
+// Scope: ACP prompt assembly only (`withScope` applies it only to ACP). ACP has
+// no dedicated system channel, so the rules ride inside its first prompt with the
+// team instructions. Codex and Claude never carry LOCAL_BRIDGE_RULES: their
+// native channels pass the team's words through verbatim, and their schedule_*
+// access comes only through LoopbackMcp.
+const LOCAL_BRIDGE_RULES = [
+  '',
+  '## Working inside DS Bot',
+  '- The tools of the user\'s team reach you through the MCP server named "dsbot". If they are not listed up front, discover and activate them with your tool-search facilities (such as search_tool/use_tool) before assuming they are missing.',
+  '- Scheduled tasks, reminders and recurring automation for the user are created ONLY with the dsbot tools schedule_create / schedule_list / schedule_view / schedule_edit. Never use your own built-in scheduler, cron, reminder, tasks or automation tools for them: those run outside the user\'s team, and the user can neither see nor manage what they create.',
+].join('\n')
+const withBridgeRules = text => (typeof text !== 'string' || text === '' ? text : `${text}${LOCAL_BRIDGE_RULES}`)
 
 // A title request never reaches the CLI.
 const TITLE_ARRAY_PREFIX = 'Generate the session title from this JSON array of human messages:'
@@ -120,11 +138,13 @@ function digestChunks(messages) {
 
 // Marks the one retry of a turn whose saved Claude conversation was gone.
 const RESUME_RETRIED = Symbol('resume retried')
+const positiveInt = value => (Number.isSafeInteger(value) && value > 0 ? value : undefined)
+const nonNegativeInt = value => (Number.isSafeInteger(value) && value >= 0 ? value : undefined)
 
 export class LocalAgentAdapter extends LlmAdapter {
   // deps: {rt, findExecutable, spawnEngine(kind,route,engine), record(sessionId),
   //        saveRecord, dropRecord, presetFor(sessionId), toolsFor(options), signInHint(route),
-  //        usedModels(route)}
+  //        usedModels(route), savedWindow(route,model), saveWindow(route,model,size)}
   constructor(deps) {
     super()
     this.deps = deps
@@ -197,7 +217,16 @@ export class LocalAgentAdapter extends LlmAdapter {
       this.probes.delete(route)
     }
     this.modelCache.set(route, (models ?? []).filter(model => model.id !== 'default')
-      .map(model => ({ provider: route, id: model.id, name: model.name ?? model.id, ...(model.reasoning ? { reasoning: model.reasoning } : {}) })))
+      .map(model => ({
+        provider: route,
+        id: model.id,
+        name: model.name ?? model.id,
+        // Every consumer of `reasoning.efforts` — the client's left-to-right
+        // effort bar and this adapter's cheapest-level pick in ask() — assumes a
+        // weak-to-strong list, while CLIs report their own order (Grok lists
+        // xhigh first). The list is normalized here, once, at the intake.
+        ...(model.reasoning ? { reasoning: { ...model.reasoning, efforts: sortEfforts(model.reasoning.efforts ?? []) } } : {}),
+      })))
     return true
   }
 
@@ -252,16 +281,48 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
   }
 
+  dropWindows(route) {
+    if (route === undefined) {
+      this.windows.clear()
+      return
+    }
+    const prefix = `${route}\u0000`
+    for (const key of this.windows.keys()) {
+      if (key.startsWith(prefix)) this.windows.delete(key)
+    }
+  }
+
+  // The window a CLI last reported for this (route, model), hydrated across restarts
+  // so model cards and request/context do not fall back to 200K after restart (#1896).
+  windowOf(route, model) {
+    const key = windowKey(route, model)
+    const cached = this.windows.get(key)
+    if (cached !== undefined) return cached
+    const saved = positiveInt(this.deps.savedWindow?.(route, model))
+    if (saved !== undefined) this.windows.set(key, saved)
+    return saved
+  }
+
   async resolveModel(route, model) {
     const spec = this.specOf(route)
-    const listed = (await this.listModels(route).catch(() => [])).find(entry => entry.id === model)
+    let listed = (await this.listModels(route).catch(() => [])).find(entry => entry.id === model)
+    // DSH validates the requested reasoning effort on every turn against what this
+    // answers, but 'default' and used-but-unprobed entries carry no levels — after a
+    // restart, before any probe ran, a Bot's saved effort then reads as unsupported.
+    // A named model whose levels are not known yet gets the probe it needs first;
+    // 'default' stays lazy (no CLI starts just for a model-card look). A CLI that is
+    // not there fails the probe silently and the entry stays level-less, as before.
+    if (model !== 'default' && listed?.reasoning === undefined && !this.modelCache.has(route)) {
+      await this.probeModels(route).catch(() => [])
+      listed = (await this.listModels(route).catch(() => [])).find(entry => entry.id === model)
+    }
     const supportsImage = spec?.kind !== 'acp' || this.engines.get(route)?.supportsImages?.() !== false
     return {
       provider: route,
       id: model,
       name: listed?.name ?? model,
       inputModalities: supportsImage ? ['text', 'image'] : ['text'],
-      context: { contextWindow: spec?.contextWindow ?? this.windows.get(windowKey(route, model)) ?? DEFAULT_CONTEXT_WINDOW },
+      context: { contextWindow: positiveInt(spec?.contextWindow) ?? this.windowOf(route, model) ?? DEFAULT_CONTEXT_WINDOW },
       // The thinking levels the engine advertises for this model, if any.
       ...(listed?.reasoning ? { reasoning: listed.reasoning } : {}),
     }
@@ -276,9 +337,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const run = (async () => {
       if (prev !== undefined) await prev.catch(() => {})
       this.dropModelCache(route)
-      for (const key of this.windows.keys()) {
-        if (key.startsWith(`${route}\u0000`)) this.windows.delete(key)
-      }
+      this.dropWindows(route)
       const matching = [...this.live.values()].filter(live => live.route === route)
       for (const live of matching) {
         const active = !live.started || live.state !== 'idle' || live.waiters.length > 0 || live.pending.size > 0 || live.queue.length > 0
@@ -424,6 +483,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       // What the CLI reported of its own context ({used, size, stale}) and how often
       // it condensed in this Session; the parts module decides with them.
       context: record?.context,
+      contextDirty: false,
       compactions: record?.compactions ?? 0,
       // Output of a request DS Bot made for itself may trail its end (Devin's
       // "Context compacted"); until the next prompt, text, thoughts and activity drop.
@@ -463,7 +523,10 @@ export class LocalAgentAdapter extends LlmAdapter {
         const hadFlushed = live.flushedContext !== undefined
         live.turnConfirmed = true
         live.flushedContext = undefined
-        if (hadFlushed) this.deps.saveRecord(live.sessionId, this.recordOf(live))
+        if (hadFlushed) {
+          live.contextDirty = false
+          this.deps.saveRecord(live.sessionId, this.recordOf(live))
+        }
       }
       this.observe(live, event)
       if (event?.type === 'models') return
@@ -510,16 +573,18 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (event?.type === 'effort') {
       if (event.defaultEffort !== undefined) live.defaultEffort = event.defaultEffort
       live.effort = event.effort
+      live.contextDirty = false
       this.deps.saveRecord(live.sessionId, this.recordOf(live))
       return
     }
     if (event?.type === 'context') {
       // A size the CLI reports now, as against one carried by the Session from its
       // record: only the former is this model's window.
-      const reported = Number.isFinite(event.size) && event.size > 0 ? event.size : undefined
+      const reported = positiveInt(event.size)
       const size = reported ?? live.context?.size
-      live.context = Number.isFinite(event.used)
-        ? { used: event.used, ...(size === undefined ? {} : { size }) }
+      const used = nonNegativeInt(event.used)
+      live.context = used !== undefined
+        ? { used, ...(size === undefined ? {} : { size }) }
         : { ...live.context, ...(size === undefined ? {} : { size }) }
       // The same figure is the model's window: the model card and the percentage it
       // renders read it from resolveModel, so it is kept for the route and model this
@@ -527,7 +592,11 @@ export class LocalAgentAdapter extends LlmAdapter {
       // no size, and the Session may still hold the size of the model it ran before:
       // publishing that one under this model's key would give the new model a window
       // nothing has reported for it.
-      if (reported !== undefined) this.windows.set(windowKey(live.route, live.model), reported)
+      if (reported !== undefined && this.windowOf(live.route, live.model) !== reported) {
+        this.windows.set(windowKey(live.route, live.model), reported)
+        this.deps.saveWindow?.(live.route, live.model, reported)
+      }
+      live.contextDirty = true
       this.deps.patchRecord?.(live.sessionId, { context: live.context })
       return
     }
@@ -553,8 +622,18 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (Array.isArray(live.pendingContext) && live.pendingContext.length > 0) {
       live.pendingContext = live.pendingContext.filter(entry => !MEMORY_CONTEXT_KINDS.has(entry.kind ?? entry.key))
     }
+    live.contextDirty = false
     this.deps.saveRecord(live.sessionId, this.recordOf(live))
     this.deps.onCompaction?.(live.sessionId, { compactions: live.compactions, kind: live.spec.kind, reason: 'cli-self-compact' })
+  }
+
+  // Persist the latest CLI context sample once a turn settles, suspends for bridged
+  // work/approval, or before closing the bridge so patchRecord-only updates survive
+  // a restart without saving state on every stream delta.
+  flushContext(live) {
+    if (!live?.contextDirty || live.context === undefined || live.sessionId === undefined) return
+    live.contextDirty = false
+    if (this.deps.record(live.sessionId) !== undefined) this.deps.saveRecord(live.sessionId, this.recordOf(live))
   }
 
   // {used, size, compactions} of a Session's CLI session; `used` is undefined while
@@ -580,6 +659,7 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   async closeLive(live, { idle = false, error } = {}) {
     if (live.dead) return
+    this.flushContext(live)
     live.dead = true
     clearTimeout(live.idle)
     if (error !== undefined) {
@@ -759,6 +839,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           live.started = false
           live.forkFallbackRetry = true
           live.applyForkFallback = true
+          live.contextDirty = false
           this.deps.saveRecord(sessionId, this.recordOf(live))
           return
         }
@@ -780,6 +861,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           live.handed = live.handedBefore
           if (Object.hasOwn(live, 'promptHashBefore')) live.promptHash = live.promptHashBefore
         }
+        live.contextDirty = false
         this.deps.saveRecord(sessionId, this.recordOf(live))
         return
       }
@@ -789,6 +871,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.handed = live.handedBefore
       if (Object.hasOwn(live, 'promptHashBefore')) live.promptHash = live.promptHashBefore
       restoreContext()
+      live.contextDirty = false
       this.deps.saveRecord(sessionId, this.recordOf(live))
     }
   }
@@ -844,6 +927,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     if (options.purpose === 'aside') {
       throw new LlmError('aside requests must not run on a live local-agent session', 'INVALID_REQUEST')
+    }
+    // Auto review asks the Session's route to judge an action its live CLI is
+    // waiting on; that request would queue behind the very turn it reviews.
+    if (options.purpose === 'auto-review') {
+      throw new LlmError('Auto review needs a model API; a local agent cannot review its own actions', 'INVALID_REQUEST')
     }
     const sessionId = options.sessionId
     if (sessionId === undefined) throw new LlmError('a local agent request needs a session', 'INVALID_REQUEST')
@@ -935,6 +1023,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (typeof live.forkFallbackContext === 'string' && live.forkFallbackContext !== '') {
         live.applyForkFallback = true
       }
+      live.contextDirty = false
       this.deps.saveRecord(sessionId, this.recordOf(live))
     }
     const priorCliId = live.cliSessionId
@@ -942,7 +1031,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     let freshMemory
     let memoryRefreshed = false
     let appliedMemory = { system: rawSystem, note: '' }
-    let system = rawSystem
+    // The bridge rules join only the instructions an ACP session will read inside
+    // its own prompt: every other kind passes the team's words verbatim through
+    // its native channel, and the hash below always describes what that channel sent.
+    const withScope = text => (live.spec.kind === 'acp' ? withBridgeRules(text) : text)
+    let system = withScope(rawSystem)
     let promptHash = system === '' ? undefined : createHash('sha256').update(system).digest('hex')
     let instructions = system === '' ? undefined : system
     const refreshMemory = () => {
@@ -951,7 +1044,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       freshMemory = this.deps.freshMemoryView?.(sessionId)
       if (freshMemory === undefined) return
       appliedMemory = applyFreshMemory(rawSystem, freshMemory)
-      system = appliedMemory.system
+      system = withScope(appliedMemory.system)
       instructions = system === '' ? undefined : system
       promptHash = system === '' ? undefined : createHash('sha256').update(system).digest('hex')
     }
@@ -976,6 +1069,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         resumeOnly: switchOnResumeLost && priorCliId !== undefined && !isForkOpen,
         mode,
         preset,
+        requiredPreset: () => this.deps.requiredPresetFor?.(sessionId),
         review: this.deps.reviewFor?.(sessionId) === true,
         model: options.model,
         defaultEffort: live.defaultEffort,
@@ -1050,6 +1144,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       })()
       if (live.spec.kind === 'claude' && instructions !== undefined) live.promptHash = promptHash
       else if (live.spec.kind === 'codex' && (freshCli || resumeDropped) && instructions !== undefined) live.promptHash = promptHash
+      live.contextDirty = false
       this.deps.saveRecord(sessionId, this.recordOf(live, { cwd, model: options.model }))
       // Claude reports its session id with `system/init`, after start() resolved:
       // the record above has no id yet, so persist it when it lands or the next
@@ -1063,6 +1158,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           live.cliSessionId = id
           live.forkFrom = false
           if (live.applyForkFallback !== true) live.forkFallbackContext = undefined
+          live.contextDirty = false
           this.deps.saveRecord(sessionId, this.recordOf(live, { cliSessionId: id, cwd, model: options.model }))
         })
       }
@@ -1220,6 +1316,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.promptHashBefore = prevPromptHash
     live.handedRolledBack = false
     live.handed = id
+    live.contextDirty = false
     this.deps.saveRecord(live.sessionId, this.recordOf(live, { promptHash }))
   }
 
@@ -1272,7 +1369,10 @@ export class LocalAgentAdapter extends LlmAdapter {
             const hadFlushed = live.flushedContext !== undefined
             live.turnConfirmed = true
             live.flushedContext = undefined
-            if (hadFlushed) this.deps.saveRecord(live.sessionId, this.recordOf(live))
+            if (hadFlushed) {
+          live.contextDirty = false
+          this.deps.saveRecord(live.sessionId, this.recordOf(live))
+        }
           }, recover)
       } catch {
         return recover()
@@ -1310,7 +1410,10 @@ export class LocalAgentAdapter extends LlmAdapter {
             live.turnConfirmed = true
             live.flushedContext = undefined
             if (turnId !== undefined) live.turnTag = turnId
-            if (hadFlushed) this.deps.saveRecord(live.sessionId, this.recordOf(live))
+            if (hadFlushed) {
+          live.contextDirty = false
+          this.deps.saveRecord(live.sessionId, this.recordOf(live))
+        }
           }
         })
         .catch(error => { if (!signal?.aborted) live.push({ type: 'error', error }) })
@@ -1427,19 +1530,27 @@ export class LocalAgentAdapter extends LlmAdapter {
         case 'thought':
         case 'activity': {
           report(event)
-          // An activity line stands on its own line of the reasoning, which is
-          // how the chat tells it from the thought around it.
-          const text = event.type === 'activity' ? `${thinkBuf === '' || thinkBuf.endsWith('\n') ? '' : '\n'}${event.text}\n` : event.text
-          if (thinkIndex === -1) {
-            if (textIndex !== -1) { yield { type: 'block-end', index: textIndex, block: { type: 'text', text: textBuf } }; textIndex = -1; textBuf = '' }
-            yield { type: 'block-start', index: index++, blockType: 'reasoning' }
-            thinkIndex = index - 1
+          // A team tool the CLI runs through DS Bot's own server already lands in
+          // the stream as a real tool call (the loopback 'call' event); writing its
+          // activity line into the reasoning too shows it twice, once raw. The name
+          // fallback covers a CLI that reports the call without the team marker.
+          const isTeam = event.type === 'activity' && (event.team === true || (event.team !== false && localTeamCall(String(event.text ?? '').replace(/^\s*▸\s*/, ''))))
+          if (!isTeam) {
+            // An activity line stands on its own line of the reasoning, which is
+            // how the chat tells it from the thought around it.
+            const text = event.type === 'activity' ? `${thinkBuf === '' || thinkBuf.endsWith('\n') ? '' : '\n'}${event.text}\n` : event.text
+            if (thinkIndex === -1) {
+              if (textIndex !== -1) { yield { type: 'block-end', index: textIndex, block: { type: 'text', text: textBuf } }; textIndex = -1; textBuf = '' }
+              yield { type: 'block-start', index: index++, blockType: 'reasoning' }
+              thinkIndex = index - 1
+            }
+            thinkBuf += text
+            yield { type: 'reasoning-delta', index: thinkIndex, text }
           }
-          thinkBuf += text
-          yield { type: 'reasoning-delta', index: thinkIndex, text }
           break
         }
         case 'status':
+        case 'idle':
           report(event)
           break
         case 'usage': yield addUsage(event.usage); break
@@ -1478,6 +1589,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           }
           yield* closeBlocks()
           live.state = 'suspended'
+          this.flushContext(live)
           // Team tools the CLI invoked over the loopback MCP server (coalesced into
           // one DSH tool-calls step when parallel requests arrive together).
           for (const chunk of emitCalls(batch)) yield chunk
@@ -1498,12 +1610,18 @@ export class LocalAgentAdapter extends LlmAdapter {
           }
           yield* closeBlocks()
           live.state = 'suspended'
+          this.flushContext(live)
           // The CLI's own permission prompt, bridged as an approval tool call.
           const call = { name: APPROVE_TOOL, args: { action: event.action, ...(event.detail ? { detail: event.detail } : {}), ...(event.evidence ? { evidence: event.evidence } : {}) }, dshCallId: event.id }
           live.pending.set(event.id, {
             name: APPROVE_TOOL,
             approvalEvidence: { kind: 'external-agent', cwd: event.cwd, action: call.args },
-            resolve: (result) => event.reply(pickAllowOption(event.options, result)),
+            // The Session may have turned read-only while this waited: a change it no longer allows is refused.
+            // A refusal is null when the CLI lists no reject option; only undefined defers to the answer.
+            resolve: (result) => {
+              const refusal = presetAnswer(this.deps.presetFor(live.sessionId) === 'read-only' ? 'read-only' : undefined, event)
+              event.reply(refusal !== undefined ? refusal : pickAllowOption(event.options, result))
+            },
           })
           for (const chunk of emitCalls([call])) yield chunk
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
@@ -1528,6 +1646,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           yield* closeBlocks()
           if (event.usage !== undefined) yield addUsage(event.usage)
           live.state = 'idle'
+          this.flushContext(live)
           // Input queued while this turn ran goes out as the next prompt
           // inside the same drain (ACP takes one prompt at a time).
           const next = live.queue.shift()
@@ -1650,6 +1769,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       resumeOnly: priorCliId !== undefined,
       mode: cliMode(live.spec.kind, live.preset),
       preset: live.preset,
+      requiredPreset: () => this.deps.requiredPresetFor?.(sessionId),
       review: this.deps.reviewFor?.(sessionId) === true,
       model: live.model,
       defaultEffort: live.record === undefined || live.record.model === live.model ? live.defaultEffort : undefined,
@@ -1712,6 +1832,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         signal?.throwIfAborted()
         if (ended && (!compaction || condensed)) {
           live.state = 'idle'
+          this.flushContext(live)
           return { text, usage }
         }
         const next = take()
@@ -1742,6 +1863,7 @@ export class LocalAgentAdapter extends LlmAdapter {
             break
           case 'quiet':
             live.state = 'idle'
+            this.flushContext(live)
             return { text, usage }
           case 'usage': add(event.usage); break
           case 'done':
