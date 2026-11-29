@@ -989,7 +989,7 @@ export function install(rt) {
             goal: cleanGoal,
             ...(Array.isArray(claimKeys) && claimKeys.length > 0 ? { claimKeys } : {}),
             meta: { role: 'room_invite', roomId: room.id },
-          })
+          }).work
         } catch (error) {
           if (error?.code === 'coordination/duplicate_goal' || error?.code === 'coordination/claim_conflict') {
             duplicates.push({ peer, error })
