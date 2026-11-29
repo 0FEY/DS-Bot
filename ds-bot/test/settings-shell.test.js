@@ -326,19 +326,50 @@ test('sectionOfRoute reads the section a Settings route shows, as the dialog res
   assert.equal(shell.sectionOfRoute('dsh', 'plugins'), 'plugins')
   assert.equal(shell.sectionOfRoute('plugins', 'dsh'), 'plugins')
   assert.equal(shell.sectionOfRoute('plugins', 'plugins'), undefined)
+  // When registered sections are supplied, fallbacks mirror SettingsDialog (settings.js):
+  // without standalone web-search, the DeepSeek Services route stays inside Engine plugins;
+  // an unregistered third-party or promoted section falls back to Overview (undefined).
+  const withoutWebSearch = new Set(['plugins', 'account'])
+  assert.equal(shell.sectionOfRoute('dsh', 'plugins:web-search', withoutWebSearch), 'plugins')
+  assert.equal(shell.sectionOfRoute('plugins', 'dsh:web-search', withoutWebSearch), 'plugins')
+  assert.equal(shell.sectionOfRoute('dsh', 'web-search', withoutWebSearch), undefined)
+  assert.equal(shell.sectionOfRoute('web-search', null, withoutWebSearch), undefined)
+  assert.equal(shell.sectionOfRoute('dsh', 'plugins:shell', withoutWebSearch), 'plugins')
+  assert.equal(shell.sectionOfRoute('plugins', 'dsh:shell', withoutWebSearch), 'plugins')
+  assert.equal(shell.sectionOfRoute('plugins', 'diagnostics', withoutWebSearch), undefined)
+  assert.equal(shell.sectionOfRoute('dsh', 'prompt-enhancer', withoutWebSearch), undefined)
+  assert.equal(shell.sectionOfRoute('dsh', 'account', new Set(['plugins'])), undefined)
+  assert.equal(shell.sectionOfRoute('account', null, new Set(['plugins'])), undefined)
+  const withWebSearch = new Set(['plugins', 'web-search', 'prompt-enhancer'])
+  assert.equal(shell.sectionOfRoute('dsh', 'plugins:web-search', withWebSearch), 'web-search')
+  assert.equal(shell.sectionOfRoute('plugins', 'dsh:web-search', withWebSearch), 'web-search')
+  assert.equal(shell.sectionOfRoute('dsh', 'prompt-enhancer', withWebSearch), 'prompt-enhancer')
 })
 
 // Snapshot objects come from the shell's realm, so deep equality copies them here.
 const snap = value => ({ ...value })
 
+const DEFAULT_SECTIONS = ['account', 'general', 'models', 'plugins', 'web-search', 'engine-diagnostics', 'prompt-enhancer', 'agent-presets']
+
 // A rig with the seat installed, as a plugin outside the seat sees it.
-function seatRig() {
+function seatRig(sectionIds = DEFAULT_SECTIONS) {
   const rig = settingsInstall()
   const installed = rig.install()
   const seats = rig.slots.entries('sidebar.settings')
   assert.equal(seats.length, 1)
   const store = seats[0].store
-  return { ...rig, installed, store }
+  const offs = new Map()
+  const registerSection = (id) => {
+    const off = rig.slots.register({ name: 'settings.section', id }, () => null)
+    offs.set(id, off)
+    return off
+  }
+  const unregisterSection = (id) => {
+    offs.get(id)?.()
+    offs.delete(id)
+  }
+  for (const id of sectionIds) registerSection(id)
+  return { ...rig, installed, store, registerSection, unregisterSection }
 }
 
 test('DSH\'s own shell publishes a working shell store on the seat, and DS Bot\'s seat matches its contract (#2637)', () => {
@@ -486,13 +517,15 @@ test('the snapshot follows the dialog wherever it moves, with a stable reference
 test('disposing the seat unsubscribes the store and its actions go inert with it', () => {
   const rig = settingsInstall()
   const installed = rig.install()
+  const offSection = rig.slots.register({ name: 'settings.section', id: 'prompt-enhancer' }, () => null)
   const store = rig.slots.entries('sidebar.settings')[0].store
   const instance = store.create()
   let notified = 0
   instance.subscribe(() => { notified += 1 })
   installed.dispose()
+  offSection()
   rig.ui.set(state => ({ ...state, settings: { page: 'general', id: null } }))
-  assert.equal(notified, 0, 'disposed: no ui subscription survives')
+  assert.equal(notified, 0, 'disposed: no ui or section subscription survives')
   const snapshot = instance.getSnapshot()
   instance.actions.openSection('prompt-enhancer')
   instance.actions.open()
@@ -519,11 +552,50 @@ test('a fresh install after a dispose publishes a live store again', () => {
   const rig = settingsInstall()
   rig.install().dispose()
   const installed = rig.install()
+  rig.slots.register({ name: 'settings.section', id: 'prompt-enhancer' }, () => null)
   const store = rig.slots.entries('sidebar.settings')[0].store
   const instance = store.create()
   instance.actions.openSection('prompt-enhancer')
   assert.deepEqual(rig.ui.getSnapshot().settings, { page: 'dsh', id: 'prompt-enhancer' })
   assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'prompt-enhancer' })
+  installed.dispose()
+})
+
+test('the mirror tracks live settings.section registrations for fallback routes and third-party removals', () => {
+  const { store, ui, installed, registerSection, unregisterSection } = seatRig(['plugins', 'prompt-enhancer'])
+  const instance = store.create()
+  const seen = []
+  instance.subscribe(() => { seen.push(snap(instance.getSnapshot())) })
+
+  // Without standalone web-search, the DeepSeek Services route opens Engine plugins.
+  ui.set(state => ({ ...state, settings: { page: 'dsh', id: 'plugins:web-search' } }))
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'plugins' })
+  ui.set(state => ({ ...state, settings: { page: 'plugins', id: 'dsh:web-search' } }))
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'plugins' })
+  assert.equal(seen.length, 1, 'same activeId across both fallback routes emits once')
+
+  // Registering standalone web-search promotes the open route live and notifies subscribers.
+  registerSection('web-search')
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'web-search' })
+  assert.equal(seen.length, 2)
+
+  // Unregistering web-search falls back to plugins live.
+  unregisterSection('web-search')
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'plugins' })
+  assert.equal(seen.length, 3)
+
+  // Active third-party section: unregistering it makes SettingsDialog fall back to Overview (undefined).
+  instance.actions.openSection('prompt-enhancer')
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'prompt-enhancer' })
+  unregisterSection('prompt-enhancer')
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: undefined })
+  assert.equal(seen.length, 5)
+
+  // Re-registering restores the activeId live.
+  registerSection('prompt-enhancer')
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'prompt-enhancer' })
+  assert.equal(seen.length, 6)
+
   installed.dispose()
 })
 

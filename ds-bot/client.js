@@ -74908,32 +74908,38 @@ function settingsPlace(id) {
 }
 var MERGED_SETTINGS_SECTIONS = /* @__PURE__ */ new Set(["general", "models", "plugins", "web-search", "engine-diagnostics", "account"]);
 var DIAGNOSTIC_SUBTARGETS = /* @__PURE__ */ new Set(["shell", "agent-loop", "subagent", "inventory"]);
-function sectionOfRoute(page, id) {
+function sectionOfRoute(page, id, registered) {
+  const has = (name) => registered === void 0 || registered === null || registered.has(name);
   if (page !== "dsh" && page !== "plugins") {
-    if (page === "general" || page === "account" || page === "web-search" || page === "models") return page;
+    if (page === "general" || page === "models") return page;
+    if (page === "account" || page === "web-search") return has(page) ? page : void 0;
     return void 0;
   }
   const [sectionId, subTarget] = typeof id === "string" ? id.split(":", 2) : [void 0, void 0];
-  if (sectionId === void 0) return void 0;
-  if (page === "dsh" && sectionId === "account") return "account";
-  if (page === "dsh" && (sectionId === "web-search" || sectionId === "plugins" && subTarget === "web-search") || page === "plugins" && sectionId === "dsh" && subTarget === "web-search") return "web-search";
-  if (page === "plugins" && sectionId === "diagnostics" || page === "plugins" && sectionId === "dsh" && DIAGNOSTIC_SUBTARGETS.has(subTarget) || page === "dsh" && sectionId === "plugins" && DIAGNOSTIC_SUBTARGETS.has(subTarget)) return "engine-diagnostics";
-  if (page === "dsh" && sectionId === "plugins" || page === "plugins" && sectionId === "dsh") return "plugins";
-  if (page === "dsh" && !MERGED_SETTINGS_SECTIONS.has(sectionId)) return sectionId;
+  if (sectionId === void 0 || sectionId === "") return void 0;
+  if (has("account") && page === "dsh" && sectionId === "account") return "account";
+  if (has("web-search") && (page === "dsh" && (sectionId === "web-search" || sectionId === "plugins" && subTarget === "web-search") || page === "plugins" && sectionId === "dsh" && subTarget === "web-search")) return "web-search";
+  if (has("engine-diagnostics") && (page === "plugins" && sectionId === "diagnostics" || page === "plugins" && sectionId === "dsh" && DIAGNOSTIC_SUBTARGETS.has(subTarget) || page === "dsh" && sectionId === "plugins" && DIAGNOSTIC_SUBTARGETS.has(subTarget))) return "engine-diagnostics";
+  if (has("plugins") && (page === "dsh" && sectionId === "plugins" || page === "plugins" && sectionId === "dsh")) return "plugins";
+  if (page === "dsh" && !MERGED_SETTINGS_SECTIONS.has(sectionId) && has(sectionId)) return sectionId;
   return void 0;
 }
-function settingsShellMirror({ actions, ui }) {
+function settingsShellMirror({ actions, ui, sections }) {
   const listeners3 = /* @__PURE__ */ new Set();
   let live = true;
   let staged;
   let mirror2;
   const readSettings = () => ui.getSnapshot()?.settings ?? null;
+  const readRegistered = () => {
+    if (typeof sections?.getSnapshot !== "function") return null;
+    return new Set(sections.getSnapshot().map((row) => row.id).filter(Boolean));
+  };
   const derive = () => {
     const settings = readSettings();
     if (settings === null || settings === void 0) {
       return { open: false, activeId: staged };
     }
-    return { open: true, activeId: sectionOfRoute(settings.page, settings.id) };
+    return { open: true, activeId: sectionOfRoute(settings.page, settings.id, readRegistered()) };
   };
   const recompute = () => {
     if (!live) return;
@@ -74951,6 +74957,8 @@ function settingsShellMirror({ actions, ui }) {
   };
   mirror2 = derive();
   const offUi = typeof ui.subscribe === "function" ? ui.subscribe(recompute) : () => {
+  };
+  const offSections = typeof sections?.subscribe === "function" ? sections.subscribe(recompute) : () => {
   };
   const valid = (id) => typeof id === "string" && id !== "";
   const openPlace = (id) => {
@@ -74997,6 +75005,7 @@ function settingsShellMirror({ actions, ui }) {
     dispose: () => {
       live = false;
       offUi();
+      offSections();
       listeners3.clear();
     }
   };
@@ -75186,7 +75195,7 @@ function installSettingsShell(ctx, { face, actions, ui, held }) {
     // declared already, and DS Bot's dialog stays on its own pages.
     // SettingsShell holds the seat itself while it is mounted (`holdSeat`).
     slots.inject("sidebar.settings", () => {
-      const mirror2 = settingsShellMirror({ actions, ui });
+      const mirror2 = settingsShellMirror({ actions, ui, sections });
       let off;
       try {
         off = slots.register({
