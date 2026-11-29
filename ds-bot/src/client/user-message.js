@@ -5,6 +5,7 @@ import { fileChunks } from '../shared/file-chunks.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { imPlatform } from '../shared/im-platforms.js'
 import { resolvedMentionSpans, sliceMentionRefs } from '../shared/mentions.js'
+import { useSessionMentions } from './session-mentions.js'
 import { detectSecrets, maskSecrets, projectSecretsToSlice } from '../shared/secret-mask.js'
 import { call } from './api.js'
 import { BotMark } from './mark.js'
@@ -445,7 +446,6 @@ const USER_ROSTER_FIELDS = ['bots', 'byId', 'roomsById', 'imVia', 'apiVia', 'api
 // A sent message, or one that joined a running turn ("steering").
 export function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageImages, openFile, openSkill, loadImage, renderFactorySlot }) {
   const data = node.data ?? {}
-  const mentionRefs = useRoster(value => value.sessionMentions?.[sessionId]?.[data.seq])
   const prev = useRef(null)
   const picked = useRoster((value) => {
     if (!projects) {
@@ -459,8 +459,9 @@ export function UserMessageCell({ node, sessionId, useRoster, actions, renderMes
   })
   const roster = projects ? picked : null
   const apiName = projects ? roster.apiVia?.[sessionId]?.[data.seq] : undefined
-  const prepared = projects ? undefined : hostContent(data.content, { ...data, mentionRefs: mentionRefs?.joined })
+  const prepared = projects ? undefined : hostContent(data.content, data)
   const text = prepared?.text ?? contentParts(data.content).text
+  const mentionRefs = useSessionMentions(sessionId, text.includes('@') ? data.seq : undefined)
   const steering = node.kind === 'steering'
   const sentAt = Number.isFinite(data.time) ? messageClock(data.time) : undefined
   const via = projects

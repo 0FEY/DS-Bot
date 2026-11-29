@@ -24,6 +24,7 @@ import { turnReasoning, turnActivity, thinkingStep, opensReply, stepLiveActivity
 import { compressedRelayPreview, parseReplies, presentedFiles, relayRange, stackReplies } from '../shared/group-replies.js'
 import { metaToolTextName } from '../shared/meta-tools.js'
 import { FOLD_AT, FOLD_HUGE, stripLongNote, useFold } from './fold.js'
+import { useSessionMentions } from './session-mentions.js'
 import { ReplyGuide } from './reading.js'
 import { noHover, useViewport, viewBottom } from './motion.js'
 import { BtwCardView } from './btw.js'
@@ -43,7 +44,7 @@ export { clockLabel }
 const useNullUi = () => null
 const EMPTY_PICKED = []
 const ASSISTANT_ROSTER_FIELDS = ['bots', 'byId', 'roomsById', 'exchangeTurns', 'prefs']
-const TRIGGER_ROSTER_FIELDS = ['bots', 'byId', 'roomsById', 'exchangeTurns', 'prefs', 'closedCards', 'sessionMentions']
+const TRIGGER_ROSTER_FIELDS = ['bots', 'byId', 'roomsById', 'exchangeTurns', 'prefs', 'closedCards']
 export const TOOL_ROSTER_FIELDS = ['bots', 'byId', 'rooms', 'roomsById', 'exchangeTurns', 'prefs', 'closedCards', 'questions', 'views', 'secrets', 'secretRequests', 'connectors', 'connectorRequests', 'mailRequests', 'browser', 'computer']
 
 const sameStringList = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, i) => item === b[i]))
@@ -466,7 +467,6 @@ function useFileMentions({ node, openFile, fileMentions, useTurnData }) {
 export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, useTurnData, useRoster, useUi, useTurnSteps, useTurnContext, actions }) {
   const roster = useRosterPick(useRoster, ASSISTANT_ROSTER_FIELDS)
   const data = node.data
-  const mentionRefs = useRoster(value => value.sessionMentions?.[sessionId]?.[data.finalNode?.seq ?? data.seq]?.assistant)
   const steps = useTurnSteps(String(data.turn))
   const contexts = useTurnContext(String(data.turn))
   const mentions = useFileMentions({ node, openFile, fileMentions, useTurnData })
@@ -476,6 +476,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
     .map(block => stripToolCallTags(block.text))
     .filter(text => text.trim() !== '')
   const running = data.status === 'running'
+  const mentionRefs = useSessionMentions(sessionId, !running && !hidden && texts.some(text => text.includes('@')) ? data.finalNode?.seq ?? data.seq : undefined)?.assistant
   const textInteractionSource = data.status === 'settled' && data.finalNode?.messageId !== undefined
   const members = steps.length ? steps : [data]
   const shown = thinkingShown(roster.prefs)
@@ -1339,6 +1340,8 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
   const roster = useRosterPick(useRoster, TRIGGER_ROSTER_FIELDS)
   const data = node.data
   const source = data.source !== null && typeof data.source === 'object' ? data.source : {}
+  const legacyPostMentions = useSessionMentions(sessionId, source.kind === 'bot' && source.role === 'post'
+    && source.postMentionRefs === undefined && contentText(data.content).includes('@') ? data.seq : undefined)
   // Team state (exchanges) is keyed by the Bot id; Session state by the part shown.
   const selfId = roster.byId[sessionId]?.id ?? sessionId
   // A resumed handoff keeps the relayed message's source, but it opens a part, not a run.
@@ -1416,7 +1419,7 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
           msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, useUi, time: data.time,
           claims: source.claims, anchorSessionId: sessionId, turn, messageId: postMessageId,
           changes: source.changes,
-          mentionRefs: roster.sessionMentions?.[sessionId]?.[data.seq]?.post,
+          mentionRefs: source.postMentionRefs ?? legacyPostMentions?.post,
           whole: file ? { length: source.length, load: () => readPostText(actions, file) } : undefined,
         })
       }

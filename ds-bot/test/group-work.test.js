@@ -181,10 +181,9 @@ test('a group mention keeps its Bot when a rename shares its timestamp', async (
   await rt.ledger.flush()
   const groupRecord = readFileSync(join(host.home, 'ledger', 'group-r1.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).find(record => record.seq === line.seq)
   assert.deepEqual(groupRecord?.mentionRefs, line.mentionRefs)
-  const state = (await host.call('state', {})).value
-  const [recorded] = Object.values(state.sessionMentions.r1)
+  const [recorded] = await mentionPage(host, 'r1')
   assert.deepEqual(recorded.joined, line.mentionRefs)
-  const [direct] = Object.values(state.sessionMentions.a)
+  const [direct] = await mentionPage(host, 'a')
   assert.deepEqual(botMentionRule(bots).match(text, 0, {
     read: key => key === 'botMentionTime' ? line.time : key === 'botMentionRefs' ? direct.joined : undefined,
   })?.data, { botId: 'b', label: 'Editor' })
@@ -192,25 +191,37 @@ test('a group mention keeps its Bot when a rename shares its timestamp', async (
   assert.deepEqual(event.trimmed, line.mentionRefs)
 })
 
-test('unchanged mention books stay cached after the ledger evicts them', async (t) => {
-  await start(t)
+async function mentionPage(host, sessionId) {
+  const seqs = rt.ledger.records(`mentions-${sessionId}`).map(({ seq }) => seq)
+  return Object.values((await host.call('session-mentions', { sessionId, seqs })).value)
+}
+
+test('roster polls do not read mention history and transcript lookups return only requested messages', async (t) => {
+  const host = await start(t)
   const refs = [{ start: 0, end: 7, botId: 'b' }]
   for (let part = 0; part < 34; part += 1) {
     rt.pastOwners.set(`part-${part}`, { botId: 'a' })
     rt.ledger.append(`mentions-part-${part}`, { seq: 1, lines: refs })
   }
+  for (let seq = 1; seq <= 10000; seq += 1) {
+    rt.ledger.append('mentions-a', { seq: seq + 100, lines: refs })
+  }
   await rt.ledger.flush()
   const read = t.mock.method(rt.ledger, 'records')
-  const view = rt.sessionMentionsView()
-  assert.equal(Object.keys(view).length, 34)
-  assert.equal(read.mock.callCount(), 34)
-  assert.deepEqual(rt.sessionMentionsView(), view)
-  assert.equal(read.mock.callCount(), 34)
-
-  rt.ledger.append('mentions-part-0', { seq: 2, lines: [] })
-  await rt.ledger.flush()
-  assert.deepEqual(rt.sessionMentionsView()['part-0'], { 1: { lines: refs }, 2: { lines: [] } })
-  assert.equal(read.mock.callCount(), 35)
+  const open = t.mock.method(rt.ledger, 'record')
+  for (let poll = 0; poll < 2; poll += 1) {
+    assert.equal(Object.hasOwn((await host.call('state', {})).value, 'sessionMentions'), false)
+  }
+  assert.equal(read.mock.callCount(), 0)
+  assert.equal(open.mock.callCount(), 0)
+  assert.deepEqual((await host.call('session-mentions', { sessionId: 'a', seqs: [101, 10100] })).value,
+    { 101: { lines: refs }, 10100: { lines: refs } })
+  assert.equal((await host.call('session-mentions', { sessionId: 'a', seqs: Array.from({ length: 65 }, (_, i) => i) })).error.code, 'bot/invalid')
+  assert.equal(read.mock.callCount(), 0)
+  assert.equal(open.mock.callCount(), 2)
+  const notify = t.mock.method(rt, 'publishFeed')
+  host.emit('a', 'assistant/message', { message: { content: [{ type: 'text', text: '@Writer' }] } })
+  assert.equal(notify.mock.calls.some(({ arguments: args }) => args[0] === 'live' && Object.keys(args[1] ?? {}).length === 0), false)
 })
 
 // The save before a group post runs on a real timer/threadpool turn; waiting with
@@ -975,8 +986,8 @@ test('a long post keeps Bot links in its preview and full attachment after a ren
   const { whole } = fileOf(store, post)
   assert.equal((await host.call('update-bot', { id: 'c', name: 'Reviewer' })).ok, true)
   assert.equal((await host.call('update-bot', { id: 'b', name: 'Editor' })).ok, true)
-  const { bots, sessionMentions } = (await host.call('state', {})).value
-  const [record] = Object.values(sessionMentions.r1)
+  const { bots } = (await host.call('state', {})).value
+  const [record] = await mentionPage(host, 'r1')
   assert.match(linkMentions(preview, bots, 'a', undefined, record.post), /^\[Reviewer\]\(https:\/\/bots\.local\/c\)/)
   assert.match(linkMentions(whole, bots, 'a', undefined, record.post), /\[Editor\]\(https:\/\/bots\.local\/b\) check the end/)
 })
