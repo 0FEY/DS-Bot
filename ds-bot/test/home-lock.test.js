@@ -265,6 +265,39 @@ test('a stale same-host lock held by a confirmed exited zombie is taken over imm
   assert.equal(JSON.parse(readFileSync(path, 'utf8')).pidStart, 'start-of-202')
 })
 
+test('non-positive pids are never treated as live and a holder exiting mid-probe frees its lock', (t) => {
+  assert.equal(pidAlive(0), false)
+  assert.equal(pidAlive(-1), false)
+  assert.equal(pidAlive(1.5), false)
+  assert.equal(processStartDefault(process.platform, 0), undefined)
+  assert.equal(processStartDefault(process.platform, -1), undefined)
+
+  // A malformed lock with pid 0 and pidStart must never deadlock via kill(0, 0).
+  const malformed = join(tempHome(t), 'state.lock')
+  writeFileSync(malformed, JSON.stringify({ pid: 0, host: hostname(), token: 'bad', pidStart: 'x' }))
+  const old = new Date(Date.now() - 120_000)
+  utimesSync(malformed, old, old)
+  const recovery = homeLock(malformed, { pid: 202, processStart: () => undefined })
+  t.after(() => recovery.release())
+  assert.equal(recovery.claim(), undefined)
+  assert.equal(recovery.owns(), true)
+
+  // If the holder exits right after the initial isAlive check and before processStart
+  // answers, rechecking isAlive when processStart returns undefined frees the lock at once.
+  const race = join(tempHome(t), 'state.lock')
+  writeFileSync(race, JSON.stringify({ pid: 101, host: hostname(), token: 'exiting', pidStart: 'start-of-101' }))
+  utimesSync(race, old, old)
+  let checks = 0
+  const racer = homeLock(race, {
+    pid: 202,
+    isAlive: () => ++checks === 1,
+    processStart: () => undefined,
+  })
+  t.after(() => racer.release())
+  assert.equal(racer.claim(), undefined)
+  assert.equal(racer.owns(), true)
+})
+
 test('the holder identity is probed only for stale locks, never on the fresh path', (t) => {
   const path = join(tempHome(t), 'state.lock')
   writeFileSync(path, JSON.stringify({ pid: 101, host: hostname(), token: 'fresh', pidStart: 'start-of-101' }))

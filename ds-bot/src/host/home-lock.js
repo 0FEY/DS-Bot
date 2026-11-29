@@ -26,6 +26,9 @@ import { hostname } from 'node:os'
 import { win32 } from 'node:path'
 
 export function pidAlive(pid) {
+  // POSIX treats 0 (current process group) and negative pids (process groups / all
+  // signalable processes) as special targets where kill(pid, 0) always succeeds.
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
     return true
@@ -72,12 +75,14 @@ export function psLstart(output) {
 
 // `(Get-Process -Id <pid>).StartTime.ToFileTimeUtc()` is the kernel start time in 100ns
 // ticks since 1601 UTC: timezone- and locale-free, stable for the life of one process.
-// Checking HasExited first catches a process that has exited while another handle keeps
-// its pid alive in the kernel table, returning null (confirmed exited). The absolute
+// Checking HasExited and ObjectNotFound catches exited processes (even while an open
+// handle keeps the pid alive); Win32 Access Denied (code 5) catches pid reuse by a
+// higher-privilege or SYSTEM service (e.g. svchost.exe) so it never deadlocks the lock,
+// while timeouts or missing shells still return undefined (fail-closed). The absolute
 // powershell.exe under SystemRoot goes first, a bare one is the fallback for a machine
 // whose SystemRoot a minimal image or sandbox does not carry.
 function powershellFileTime(pid) {
-  const command = `$p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p.HasExited) { 'EXITED' } else { $p.StartTime.ToFileTimeUtc() }`
+  const command = `try { $p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p.HasExited) { 'EXITED' } else { $p.StartTime.ToFileTimeUtc() } } catch { $e = $_.Exception; while ($null -ne $e -and $null -ne $e.InnerException) { $e = $e.InnerException }; if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { 'EXITED' } elseif (($e -is [System.ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 5) -or $e -is [System.UnauthorizedAccessException]) { 'DENIED' } else { throw } }`
   const options = { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
   const shell = process.env.SystemRoot
     ? win32.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
@@ -86,7 +91,7 @@ function powershellFileTime(pid) {
   for (const candidate of candidates) {
     try {
       const trimmed = execFileSync(candidate, ['-NoProfile', '-NonInteractive', '-Command', command], options).trim()
-      if (trimmed === 'EXITED') return null
+      if (trimmed === 'EXITED' || trimmed === 'DENIED') return null
       return /^\d+$/.test(trimmed) ? trimmed : undefined
     } catch (error) {
       if (error?.code !== 'ENOENT' || candidate === 'powershell.exe') return undefined
@@ -96,14 +101,14 @@ function powershellFileTime(pid) {
 }
 
 // The kernel identity of `pid` on this machine: a non-empty string for a live process,
-// null when the kernel confirms the process has exited (an unreaped zombie), or undefined
-// where it cannot be known (an unsupported platform, a missing/foreign pid, a timed-out
-// probe, no /proc). Linux reads one pure-memory file; macOS forks ps once per claim and
-// per rare stale-lock probe — never on a fresh heartbeat path; Windows pays one
-// cold-starting PowerShell for the same rare cases. The pid must be a plain integer: it
-// ends up in a file path and a shell command line.
+// null when the kernel confirms the process has exited (an unreaped zombie) or belongs to
+// a higher-privilege service on Windows, or undefined where it cannot be known (an
+// unsupported platform, a timed-out probe, no /proc). Linux reads one pure-memory file;
+// macOS forks ps once per claim and per rare stale-lock probe — never on a fresh
+// heartbeat path; Windows pays one cold-starting PowerShell for the same rare cases. The
+// pid must be a positive integer: it ends up in a file path and a shell command line.
 export function processStartDefault(platform, pid) {
-  if (!Number.isSafeInteger(pid) || pid < 0) return undefined
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined
   try {
     if (platform === 'linux' || platform === 'android') {
       return procStatStart(readFileSync(`/proc/${pid}/stat`, 'utf8'), pid)
@@ -208,7 +213,8 @@ export function homeLock(path, {
     if (typeof holder.pidStart === 'string' && holder.pidStart !== '') {
       const start = startOf(holder.pid)
       if (start === null) return false
-      return start === undefined || start === holder.pidStart
+      if (start === undefined) return isAlive(holder.pid)
+      return start === holder.pidStart
     }
     // A lock from before process identities: the heartbeat alone decides, as it always did.
     return false

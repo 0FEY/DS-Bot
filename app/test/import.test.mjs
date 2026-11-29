@@ -889,8 +889,16 @@ describe('finding the team', () => {
     assert.equal(teamInUse(from, opaque), true, 'an identity that cannot be read is no evidence of death while the pid is alive')
     const zombie = { ...same, processStart: () => null }
     assert.equal(teamInUse(from, zombie), false, 'a confirmed exited zombie must not block import')
+    let checks = 0
+    const exitedMidProbe = { ...same, isAlive: () => ++checks === 1, processStart: () => undefined }
+    assert.equal(teamInUse(from, exitedMidProbe), false, 'a holder exiting during the probe frees the lock on recheck')
     const opaqueDead = { ...same, isAlive: () => false, processStart: () => undefined }
     assert.equal(teamInUse(from, opaqueDead), false, 'the lock still frees at once once the pid truly dies')
+    write(lock, JSON.stringify({ pid: 0, host: 'here', pidStart: 'x' }))
+    utimesSync(lock, new Date(at), new Date(at))
+    assert.equal(teamInUse(from, { host: 'here', now: stale }), false, 'a malformed non-positive pid is never in use')
+    write(lock, JSON.stringify({ pid: 4242, host: 'here', pidStart: 'start-of-4242' }))
+    utimesSync(lock, new Date(at), new Date(at))
     const dead = { ...same, isAlive: () => false }
     assert.equal(teamInUse(from, dead), false, 'a dead pid is gone whatever the identity')
     const elsewhere = { ...same, host: 'other-machine' }

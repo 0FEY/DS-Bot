@@ -127,14 +127,14 @@ export function teamInUse(from, { host = hostname(), now = Date.now(), isAlive =
   }
   if (typeof holder.pidStart === 'string' && holder.pidStart !== '') {
     if (!isAlive(holder.pid)) return false
-    // null means the kernel confirmed exit (an unreaped zombie); a match is the stalled
-    // holder, still writing; a mismatch is a reused pid, and the lock is free. An
-    // identity that cannot be read at all (undefined) is no evidence of death, so the
-    // import keeps its hands off a team whose pid is alive — once the holder truly dies,
-    // the pid check above frees the lock without deadlock.
+    // null means the kernel confirmed exit (an unreaped zombie) or a foreign elevated
+    // service on Windows; a match is the stalled holder, still writing; a mismatch is a
+    // reused pid, and the lock is free. An unreadable probe (undefined) rechecks isAlive
+    // to close exit-during-probe races, then stays conservative while the pid still lives.
     const start = startOf(holder.pid)
     if (start === null) return false
-    return start === undefined || start === holder.pidStart
+    if (start === undefined) return isAlive(holder.pid)
+    return start === holder.pidStart
   }
   return false
 }
@@ -171,11 +171,11 @@ export function psLstart(output) {
 }
 
 // `(Get-Process -Id <pid>).StartTime.ToFileTimeUtc()` is the kernel start time in 100ns ticks
-// since 1601 UTC: timezone- and locale-free, stable for the life of one process. HasExited
-// returns null when the process exited while an open handle keeps its pid alive. Same as in
-// ds-bot's src/host/home-lock.js.
+// since 1601 UTC: timezone- and locale-free, stable for the life of one process. HasExited,
+// ObjectNotFound and Win32 Access Denied (code 5) return null so exited handles and pid reuse
+// by a higher-privilege service never deadlock import. Same as in ds-bot's src/host/home-lock.js.
 function powershellFileTime(pid) {
-  const command = `$p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p.HasExited) { 'EXITED' } else { $p.StartTime.ToFileTimeUtc() }`
+  const command = `try { $p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p.HasExited) { 'EXITED' } else { $p.StartTime.ToFileTimeUtc() } } catch { $e = $_.Exception; while ($null -ne $e -and $null -ne $e.InnerException) { $e = $e.InnerException }; if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { 'EXITED' } elseif (($e -is [System.ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 5) -or $e -is [System.UnauthorizedAccessException]) { 'DENIED' } else { throw } }`
   const options = { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
   const shell = process.env.SystemRoot
     ? win32.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
@@ -184,7 +184,7 @@ function powershellFileTime(pid) {
   for (const candidate of candidates) {
     try {
       const trimmed = execFileSync(candidate, ['-NoProfile', '-NonInteractive', '-Command', command], options).trim()
-      if (trimmed === 'EXITED') return null
+      if (trimmed === 'EXITED' || trimmed === 'DENIED') return null
       return /^\d+$/.test(trimmed) ? trimmed : undefined
     } catch (error) {
       if (error?.code !== 'ENOENT' || candidate === 'powershell.exe') return undefined
@@ -193,10 +193,10 @@ function powershellFileTime(pid) {
   return undefined
 }
 
-// The pid must be a plain integer: it ends up in a file path and a shell command line. Same
+// The pid must be a positive integer: it ends up in a file path and a shell command line. Same
 // as in ds-bot's src/host/home-lock.js.
 export function processStartDefault(platform, pid) {
-  if (!Number.isSafeInteger(pid) || pid < 0) return undefined
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined
   try {
     if (platform === 'linux' || platform === 'android') {
       return procStatStart(readFileSync(`/proc/${pid}/stat`, 'utf8'), pid)
@@ -219,6 +219,7 @@ export function processStartDefault(platform, pid) {
 }
 
 function pidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
     return true
