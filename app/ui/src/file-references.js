@@ -341,59 +341,19 @@ function isExplicitPathCandidate(raw, { allowAt = false } = {}) {
 const CJK_PUNCT_RE = /[，。、；：！？（）【】《》〈〉「」『』]/
 // Longer tokens keep the old boundaries: rescanning after each cut would be quadratic.
 const MAX_CUT_TOKEN = 1024
-const URL_SCHEME_CHAR_RE = /[A-Za-z0-9+.-]/
-const URL_END_RE = /[\s"`<>]/
-const SCHEME_RELATIVE_URL_RE = /^\/\//
-// A bracket right before `//host` opens a URL even when a path touches it: `./x(//example.com/a)`.
-const BRACKETED_SCHEME_RELATIVE_URL_RE = /[(（「『【《〈]\/\//g
-const URL_CLOSERS = { "'": "'", '(': ')', '（': '）', '「': '」', '『': '』', '【': '】', '《': '》', '〈': '〉' }
+// The cut only fires when its text is a plain path (letters, digits, `._~-/\`, an optional leading `@`, a drive
+// `X:\`, a `:line` or `#L` suffix; no `//` or `www.`) with no ASCII before it in the same word. No URL can start
+// before such a cut, so it never fires inside one; other tokens keep the old boundaries.
+const PLAIN_PATH_RE =
+  /^@?(?:[A-Za-z]:\\)?[\p{L}\p{N}\p{M}._~\-/\\]*(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:-L?\d+)?)?$/u
+const URL_HINT_RE = /\/\/|(?:^|[^\p{L}\p{N}])www\./iu
+const WORD_BREAK_RE = /[\s"`<>]/
 
-// A URL runs to whitespace, `"`, a backtick, `<`/`>`, or the unmatched closer of a bracket or quote that
-// opened it, so `[x](https://e.com/(team)/a)` keeps `(team)`.
-function urlEnd(text, start, end) {
-  const opener = text[start - 1]
-  const closer = URL_CLOSERS[opener]
-  let depth = 0
-  for (; end < text.length && !URL_END_RE.test(text[end]); end++) {
-    if (text[end] === closer) {
-      if (depth === 0) break
-      depth--
-    } else if (text[end] === opener && opener !== closer) depth++
+function startsWord(text, start, floor) {
+  for (let i = start - 1; i >= floor && !WORD_BREAK_RE.test(text[i]); i--) {
+    if (text.charCodeAt(i) < 0x80 || start - i > MAX_CUT_TOKEN) return false
   }
-  return end
-}
-
-// Spans of `scheme://…` and bracketed `//host…`, sorted and merged. Linear apart from the sort.
-function urlSpans(text) {
-  const spans = []
-  let floor = 0
-  for (let i = text.indexOf('://'); i !== -1; i = text.indexOf('://', Math.max(i + 3, floor))) {
-    let start = i
-    while (start > floor && URL_SCHEME_CHAR_RE.test(text[start - 1])) start--
-    while (start < i && !/[A-Za-z]/.test(text[start])) start++
-    if (start === i) continue
-    floor = urlEnd(text, start, i + 3)
-    spans.push([start, floor])
-  }
-  const schemeSpans = spans.length
-  let next = 0
-  floor = 0
-  for (const m of text.matchAll(BRACKETED_SCHEME_RELATIVE_URL_RE)) {
-    const start = m.index + 1
-    if (start < floor) continue
-    while (next < schemeSpans && spans[next][1] <= start) next++
-    if (next < schemeSpans && spans[next][0] <= start) continue
-    floor = urlEnd(text, start, start + 2)
-    spans.push([start, floor])
-  }
-  spans.sort((a, b) => a[0] - b[0])
-  const merged = []
-  for (const span of spans) {
-    const last = merged[merged.length - 1]
-    if (last && span[0] < last[1]) last[1] = Math.max(last[1], span[1])
-    else merged.push(span)
-  }
-  return merged
+  return true
 }
 
 // Scanner matching `@"quoted"`, `@path`, Windows paths, `./`/`../` paths, `/abs/paths`, and `dir/file.ext`.
@@ -402,25 +362,17 @@ const USER_PATH_SCAN_RE = /@"([^"\r\n]+)"|@([^\s"'`<>]+)|([A-Za-z]:[\\/][^\s"'`<
 function scanFileRefs(text, { allowAt = false } = {}) {
   if (typeof text !== 'string' || text === '') return []
   const matches = []
-  // Queried at non-decreasing indexes, since the scan only moves forward, so one pointer walks the spans.
-  let spans = null
-  let next = 0
-  let relative = null
   let resumedAt = -1
+  let wordFloor = 0
   let uncutUntil = -1
-  const insideUrl = index => {
-    spans ??= urlSpans(text)
-    while (next < spans.length && spans[next][1] <= index) next++
-    if (next < spans.length && spans[next][0] <= index) return true
-    return relative !== null && index >= relative[0] && index < relative[1]
-  }
+  // End of the old token a cut split: tokens inside it that could not be cut themselves were never seen
+  // before, so meeting one resumes the old scan at its end.
+  let splitEnd = -1
   USER_PATH_SCAN_RE.lastIndex = 0
   let m
   while ((m = USER_PATH_SCAN_RE.exec(text)) !== null) {
     const start = m.index
     let raw = m[0]
-    // Any scanner token opening with two or more slashes is a scheme-relative URL; a `//` inside a path token is not.
-    if (m[5] !== undefined && SCHEME_RELATIVE_URL_RE.test(raw) && !insideUrl(start)) relative = [start, urlEnd(text, start, start + 2)]
     if (!isTokenBoundaryBefore(text, start)) continue
     if (m[1] !== undefined) {
       if (!allowAt) {
@@ -438,10 +390,19 @@ function scanFileRefs(text, { allowAt = false } = {}) {
     }
     if (raw.startsWith('@') && !allowAt) continue
     const cut = raw.search(CJK_PUNCT_RE)
-    if (cut > 0 && raw.length <= MAX_CUT_TOKEN && start >= uncutUntil && !insideUrl(start) && !insideUrl(start + cut)) {
-      raw = raw.slice(0, cut)
+    const head = cut > 0 ? raw.slice(0, cut) : raw
+    const plain = PLAIN_PATH_RE.test(head) && !URL_HINT_RE.test(head) && startsWord(text, start, wordFloor)
+    if (start < splitEnd && !plain) {
+      USER_PATH_SCAN_RE.lastIndex = splitEnd
+      splitEnd = -1
+      continue
+    }
+    if (cut > 0 && raw.length <= MAX_CUT_TOKEN && start >= uncutUntil && plain) {
+      if (start >= splitEnd) splitEnd = start + raw.length
+      raw = head
       USER_PATH_SCAN_RE.lastIndex = start + cut
       resumedAt = start + cut + 1
+      wordFloor = resumedAt
     }
     const trimmed = trimTrailing(raw)
     if (trimmed === '') continue
