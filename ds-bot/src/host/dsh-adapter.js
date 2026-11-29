@@ -34,6 +34,13 @@ const TRANSIENT_RETRY_MAX_ATTEMPTS = 3
 const TRANSIENT_RETRY_INITIAL_DELAY_MS = 500
 const TRANSIENT_RETRY_MAX_DELAY_MS = 10_000
 const TRANSIENT_CAPACITY_MESSAGE = /(?:overloaded|at capacity)/i
+const PERMANENT_FAILURE_CODES = new Set([
+  'BAD_REQUEST', 'INVALID_REQUEST', 'INVALID_MODEL', 'UNKNOWN_MODEL', 'NO_ADAPTER',
+  'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT', 'UNSUPPORTED_OPTION', 'INVALID_CONFIG',
+  'CONTENT_POLICY', 'CONTENT_REFUSED', 'HOSTED_ENGINE_ROUTE',
+])
+const PERMANENT_HTTP_STATUSES = new Set([400, 401, 402, 403, 404, 422])
+const PERMANENT_FAILURE_MESSAGE = /(?:insufficient[_ -]?quota|billing|invalid[_ -]?api[_ -]?key|invalid model)/i
 
 const httpStatusOf = (failure) => {
   if (Number.isInteger(failure?.status)) return failure.status
@@ -41,11 +48,53 @@ const httpStatusOf = (failure) => {
   return matched === null ? undefined : Number(matched[1])
 }
 
+const failureText = failure => [
+  failure?.code,
+  failure?.message,
+  failure?.type,
+  failure?.error?.code,
+  failure?.error?.message,
+  failure?.details?.type,
+  failure?.details?.error?.type,
+  failure?.details?.error?.message,
+].filter(value => typeof value === 'string' && value !== '').join('\n')
+
+const isPermanentTurnFailure = (failure) => {
+  const code = failure?.code
+  if (typeof code === 'string' && PERMANENT_FAILURE_CODES.has(code)) return true
+  if (PERMANENT_HTTP_STATUSES.has(httpStatusOf(failure))) return true
+  return PERMANENT_FAILURE_MESSAGE.test(failureText(failure))
+}
+
 const isTransientTurnFailure = (failure) => {
   const code = failure?.code
   if (typeof code !== 'string' || code === '' || BLOCKING_CODES.has(code) || code === 'CONTEXT_WINDOW_EXCEEDED') return false
+  if (isPermanentTurnFailure(failure)) return false
   if (TRANSIENT_FAILURE_CODES.has(code) || TRANSIENT_HTTP_STATUSES.has(httpStatusOf(failure))) return true
   return TRANSIENT_CAPACITY_MESSAGE.test(failure?.message ?? '')
+}
+
+const providerRetryAfterMsOf = (failure) => {
+  const candidates = [failure?.providerRetryAfterMs, failure?.retryAfterMs]
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null) continue
+    const value = Number(candidate)
+    return Number.isFinite(value) && value >= 0 ? value : undefined
+  }
+  if (failure?.retryAfter !== undefined && failure.retryAfter !== null) {
+    const seconds = Number(failure.retryAfter)
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined
+  }
+  const header = typeof failure?.headers?.get === 'function'
+    ? failure.headers.get('retry-after')
+    : failure?.headers?.['retry-after'] ?? failure?.headers?.['Retry-After']
+  if (header !== undefined && header !== null && header !== '') {
+    const seconds = Number(header)
+    if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000
+    const at = Date.parse(header)
+    if (Number.isFinite(at)) return Math.max(0, at - Date.now())
+  }
+  return undefined
 }
 
 // Pure D2 delivery status inspector over a session's event log (+ optional live inbox).
@@ -334,6 +383,49 @@ export function install(rt) {
   }
   /** @type {Map<string, {workId:string, seqs:number[]}>} fallback D1 notes attached in pre-step awaiting user/message confirmation */
   const pendingFallbackNoteAcks = new Map()
+  /** @type {Map<string, Map<number, Set<string>>>} sessionId -> turn -> committed delivery evidence keys */
+  const turnDeliveryEvidence = new Map()
+
+  const deliveryEvidenceKeys = (source) => [
+    source?.idempotencyKey,
+    source?.rpcId,
+    source?.exchangeId,
+    source?.transferId,
+  ].filter(key => typeof key === 'string' && key !== '')
+
+  const sourceClaimsDeliveryKey = (source, deliveryKey) => (
+    typeof deliveryKey === 'string' && deliveryKey !== '' && deliveryEvidenceKeys(source).includes(deliveryKey)
+  )
+
+  const recordTurnDeliveryEvidence = (sessionId, turn, source) => {
+    if (!Number.isInteger(turn)) return
+    const keys = deliveryEvidenceKeys(source)
+    if (keys.length === 0) return
+    let byTurn = turnDeliveryEvidence.get(sessionId)
+    if (byTurn === undefined) turnDeliveryEvidence.set(sessionId, byTurn = new Map())
+    let evidence = byTurn.get(turn)
+    if (evidence === undefined) byTurn.set(turn, evidence = new Set())
+    for (const key of keys) evidence.add(key)
+    if (byTurn.size > 80) byTurn.delete(byTurn.keys().next().value)
+  }
+
+  const turnClaimsDeliveryKey = (sessionId, turn, deliveryKey) => (
+    Number.isInteger(turn) && turnDeliveryEvidence.get(sessionId)?.get(turn)?.has(deliveryKey) === true
+  )
+
+  const clearTurnDeliveryEvidence = (sessionId, turn) => {
+    if (!Number.isInteger(turn)) return
+    const byTurn = turnDeliveryEvidence.get(sessionId)
+    byTurn?.delete(turn)
+    if (byTurn?.size === 0) turnDeliveryEvidence.delete(sessionId)
+  }
+
+  const exactTurnDeliveryEvidence = (sessionId, event, deliveryKey) => (
+    sourceClaimsDeliveryKey(event?.info, deliveryKey)
+    || sourceClaimsDeliveryKey(event?.source, deliveryKey)
+    || turnClaimsDeliveryKey(sessionId, event?.turn, deliveryKey)
+    || event?.verifiedDeliveryKey === deliveryKey
+  )
 
   const emitWorkSettled = (payload) => {
     for (const listener of workSettledListeners) {
@@ -760,7 +852,10 @@ export function install(rt) {
   const pendingWorkIds = new Set()
   /** @type {Set<string>} workIds currently awaiting async `attachLong` before SQLite settlement */
   const pendingAttachWorks = new Set()
-  const isStopped = db => disposed || !db || db.readonly || db.isClosed()
+  const isStopped = (db) => {
+    if (db) hookCoordDbTimerCleanup(db)
+    return disposed || !db || db.readonly || db.isClosed()
+  }
 
   /** @type {Map<string, {retryId:string, timer:NodeJS.Timeout}>} workId -> bounded transient retry timer */
   const transientRetryTimers = new Map()
@@ -772,18 +867,83 @@ export function install(rt) {
     transientRetryTimers.delete(workId)
   }
 
+  const timerCleanupHooked = new WeakSet()
+  const hookCoordDbTimerCleanup = (coordDb) => {
+    if (!coordDb || typeof coordDb !== 'object' || timerCleanupHooked.has(coordDb)) return
+    timerCleanupHooked.add(coordDb)
+    if (typeof coordDb.settleWork === 'function') {
+      const original = coordDb.settleWork
+      coordDb.settleWork = function wrappedSettleWork(...args) {
+        const result = original.apply(this, args)
+        const workId = args[0]?.workId
+        if (typeof workId === 'string' && (result?.settled === true || result?.alreadyTerminal === true || result?.conflict === true)) {
+          clearTransientRetryTimer(workId)
+        }
+        return result
+      }
+    }
+    if (typeof coordDb.stopWork === 'function') {
+      const original = coordDb.stopWork
+      coordDb.stopWork = function wrappedStopWork(...args) {
+        const result = original.apply(this, args)
+        const workId = args[0]
+        if (typeof workId === 'string' && result?.settled === true) clearTransientRetryTimer(workId)
+        for (const childWorkId of result?.stoppedChildren ?? []) clearTransientRetryTimer(childWorkId)
+        return result
+      }
+    }
+    if (typeof coordDb.resumeWork === 'function') {
+      const original = coordDb.resumeWork
+      coordDb.resumeWork = function wrappedResumeWork(...args) {
+        const result = original.apply(this, args)
+        for (const resumedWorkId of result?.resumedWorkIds ?? []) clearTransientRetryTimer(resumedWorkId)
+        return result
+      }
+    }
+    if (typeof coordDb.close === 'function') {
+      const original = coordDb.close
+      coordDb.close = function wrappedClose(...args) {
+        for (const workId of [...transientRetryTimers.keys()]) clearTransientRetryTimer(workId)
+        return original.apply(this, args)
+      }
+    }
+  }
+
   const transientRetryDelayMs = (attempt, failure) => {
+    const providerDelay = providerRetryAfterMsOf(failure)
+    if (providerDelay !== undefined) {
+      return {
+        delayMs: Math.min(providerDelay, TRANSIENT_RETRY_MAX_DELAY_MS),
+        providerDelayMs: providerDelay,
+        exceedsCap: providerDelay > TRANSIENT_RETRY_MAX_DELAY_MS,
+      }
+    }
     const configured = typeof rt.coordinationTransientRetryBackoffMs === 'function'
       ? rt.coordinationTransientRetryBackoffMs(attempt, failure)
       : rt.coordinationTransientRetryBackoffMs
-    if (Number.isFinite(configured) && configured >= 0) return Math.min(configured, TRANSIENT_RETRY_MAX_DELAY_MS)
-    const providerDelay = Number(failure?.providerRetryAfterMs)
+    if (Number.isFinite(configured) && configured >= 0) {
+      return { delayMs: Math.min(configured, TRANSIENT_RETRY_MAX_DELAY_MS), exceedsCap: false }
+    }
     const localDelay = TRANSIENT_RETRY_INITIAL_DELAY_MS * (2 ** Math.max(0, attempt - 1))
-    return Math.min(Number.isFinite(providerDelay) && providerDelay > 0 ? providerDelay : localDelay, TRANSIENT_RETRY_MAX_DELAY_MS)
+    return { delayMs: Math.min(localDelay, TRANSIENT_RETRY_MAX_DELAY_MS), exceedsCap: false }
+  }
+
+  const transientRetryCountOf = work => Math.max(0, Math.trunc(
+    work?.apiMeta?.transientRetryCount ?? work?.pauseDetail?.transientRetryCount ?? 0,
+  ))
+
+  const resetTransientRetryCount = (coordDb, workId) => {
+    try {
+      const work = coordDb.getWork(workId)
+      if (transientRetryCountOf(work) > 0) {
+        coordDb.updateApiMeta?.(workId, current => ({ ...current, transientRetryCount: 0 }))
+      }
+    } catch {}
   }
 
   const armTransientRetryTimer = (workId, retryId, delayMs) => {
     clearTransientRetryTimer(workId)
+    const boundedDelay = Math.min(Math.max(0, Number.isFinite(delayMs) ? delayMs : 0), TRANSIENT_RETRY_MAX_DELAY_MS)
     const timer = setTimeout(() => {
       transientRetryTimers.delete(workId)
       if (disposed) return
@@ -801,47 +961,68 @@ export function install(rt) {
       } catch (error) {
         if (!isStopped(coordDb)) rt.warn?.('ds-bot: transient retry for work %s failed: %s', workId, error?.message ?? error)
       }
-    }, delayMs)
+    }, boundedDelay)
     timer.unref?.()
     transientRetryTimers.set(workId, { retryId, timer })
   }
 
-  const pauseForTransientRetry = (coordDb, work, active, failure, hadUserMessage) => {
-    const attempt = Math.max(1, work.deliveryAttempt ?? 1)
+  const pauseForTransientRetry = (coordDb, work, active, failure, hadUserMessage, retryCount) => {
     const retryId = randomUUID()
-    const delayMs = transientRetryDelayMs(attempt, failure)
+    const delay = transientRetryDelayMs(retryCount, failure)
+    const pauseDetail = {
+      retryId,
+      transientRetryCount: retryCount,
+      maxAttempts: TRANSIENT_RETRY_MAX_ATTEMPTS,
+      retryAt: Date.now() + delay.delayMs,
+      inputCommitted: hadUserMessage === true,
+      failure,
+      ...(delay.providerDelayMs !== undefined ? { providerRetryAfterMs: delay.providerDelayMs } : {}),
+    }
+    const exceedsCap = delay.exceedsCap === true
     const yielded = coordDb.yieldWork({
       workId: work.workId,
       claimToken: active.claimToken,
-      nextStatus: 'paused',
+      nextStatus: exceedsCap ? 'needs_verification' : 'paused',
       expectedRevision: active.claimedRevision,
       expectedInboxSeq: active.claimedInboxSeq,
       ...(hadUserMessage === true ? { ackThroughSeq: active.throughSeq } : {}),
-      pauseReason: 'transient_failure_retry',
-      pauseDetail: {
-        retryId,
-        attempt,
-        maxAttempts: TRANSIENT_RETRY_MAX_ATTEMPTS,
-        retryAt: Date.now() + delayMs,
-        inputCommitted: hadUserMessage === true,
-        failure,
-      },
+      pauseReason: exceedsCap ? 'transient_failure_retry_after_exceeds_cap' : 'transient_failure_retry',
+      pauseDetail: exceedsCap
+        ? { ...pauseDetail, message: `Provider asked to wait ${Math.ceil(delay.providerDelayMs)}ms, above the automatic retry wait cap` }
+        : pauseDetail,
     })
     if (yielded.yielded !== true) return false
-    armTransientRetryTimer(work.workId, retryId, delayMs)
+    coordDb.updateApiMeta?.(work.workId, current => ({ ...current, transientRetryCount: retryCount }))
+    if (!exceedsCap) armTransientRetryTimer(work.workId, retryId, delay.delayMs)
     return true
+  }
+
+  const listAllPausedWorks = (coordDb) => {
+    const all = []
+    let limit = 1000
+    for (;;) {
+      const batch = coordDb.listWorks({ statuses: ['paused'], limit })
+      const seen = new Set(all.map(work => work.workId))
+      for (const work of batch) {
+        if (!seen.has(work.workId)) all.push(work)
+      }
+      if (batch.length < limit) return all
+      if (limit >= 1_000_000) return all
+      limit *= 2
+    }
   }
 
   let transientRetryRestoreNeeded = true
   const restoreTransientRetries = () => {
-    if (disposed || !transientRetryRestoreNeeded) return
+    if (disposed || !transientRetryRestoreNeeded || rt.readOnly?.() !== undefined) return
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (isStopped(coordDb)) return
     transientRetryRestoreNeeded = false
     let paused
     try {
-      paused = coordDb.listWorks({ statuses: ['paused'], limit: 1000 })
+      paused = listAllPausedWorks(coordDb)
     } catch {
+      transientRetryRestoreNeeded = true
       return
     }
     for (const work of paused) {
@@ -849,7 +1030,8 @@ export function install(rt) {
       const retryId = work.pauseDetail?.retryId
       if (typeof retryId !== 'string' || retryId === '') continue
       const retryAt = Number(work.pauseDetail?.retryAt)
-      armTransientRetryTimer(work.workId, retryId, Number.isFinite(retryAt) ? Math.max(0, retryAt - Date.now()) : 0)
+      const delayMs = Number.isFinite(retryAt) ? retryAt - Date.now() : 0
+      armTransientRetryTimer(work.workId, retryId, Math.min(Math.max(0, delayMs), TRANSIENT_RETRY_MAX_DELAY_MS))
     }
   }
   queueMicrotask(restoreTransientRetries)
@@ -1053,6 +1235,17 @@ export function install(rt) {
         },
       })
 
+      const latestBeforeSend = coordDb.getWork(work.workId)
+      const stillValid = latestBeforeSend?.status === 'running'
+        && latestBeforeSend.claimToken === claimToken
+        && latestBeforeSend.activeDeliveryKey === deliveryKey
+        && latestBeforeSend.sessionId === sessionId
+      if (!stillValid) {
+        if (activeClaims.get(sessionId) === claimRecord) activeClaims.delete(sessionId)
+        if (activeWorkClaims.get(work.workId) === sessionId) activeWorkClaims.delete(work.workId)
+        return latestBeforeSend === undefined || ['done', 'failed', 'stopped'].includes(latestBeforeSend.status) ? 'stopped' : 'deferred'
+      }
+
       const useSteer = msgPayload.steer === true && cliCap?.supportsSteer !== false
       if (useSteer && typeof agent.steer === 'function') {
         agent.steer(message, { idempotencyKey: deliveryKey })
@@ -1227,6 +1420,7 @@ export function install(rt) {
 
     if (event.type === 'turn/user-message') {
       const src = event.source
+      recordTurnDeliveryEvidence(sessionId, event.turn, src)
       if (src?.coordWorkId && Number.isInteger(src.coordNoteSeq)) {
         // Single-row note ack: NEVER marks earlier unread waking messages read.
         try { coordDb.ackInboxSeq(src.coordWorkId, src.coordNoteSeq, { turn: event.turn }) } catch {}
@@ -1266,23 +1460,59 @@ export function install(rt) {
       pendingFallbackNoteAcks.delete(sessionId)
 
       let active = activeClaims.get(sessionId)
-      if (active && event.info !== undefined) {
-        if (event.info.coordWorkId === undefined) {
-          // A direct non-coordDb relay turn (`task-report`, `kickoff`, `continue`, `secret`,
-          // `answerSender`, etc.) finished while `active` was queued or deferred on this session:
-          // never settle or yield `active` from an unrelated relay turn.
+      if (active) {
+        const exact = exactTurnDeliveryEvidence(sessionId, event, active.deliveryKey)
+        if (!exact) {
+          if (event.type === 'turn/failed' && event.hadUserMessage !== true && event.verifiedDeliveryKey === undefined) {
+            // A pre-commit failure carries no user/message evidence yet. Prove ownership from D2
+            // before attributing it; an unrelated user turn on the same session must never settle this work.
+            const activeSnapshot = active
+            void (async () => {
+              let status
+              try {
+                status = await queryDeliveryStatus(sessionId, { idempotencyKey: activeSnapshot.deliveryKey })
+              } catch (error) {
+                if (!disposed) rt.warn?.('ds-bot: delivery ownership check for work %s failed: %s', activeSnapshot.workId, error?.message ?? error)
+                return
+              }
+              if (disposed || activeClaims.get(sessionId) !== activeSnapshot) return
+              const ownsTurn = status?.turn === event.turn && status?.status !== 'not_found' && status?.status !== 'queued'
+              if (ownsTurn) {
+                notifyTurnLifecycle({
+                  ...event,
+                  verifiedDeliveryKey: activeSnapshot.deliveryKey,
+                  toolCount: event.toolCount ?? status.toolCalls,
+                })
+                return
+              }
+              if (status?.status === 'not_found' || (status?.status === 'aborted' && status.consumed !== true)) {
+                activeClaims.delete(sessionId)
+                if (activeWorkClaims.get(activeSnapshot.workId) === sessionId) activeWorkClaims.delete(activeSnapshot.workId)
+                try {
+                  const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+                  if (!isStopped(latestDb)) {
+                    latestDb.reconcileDeliveryStatus({ workId: activeSnapshot.workId, deliveryStatus: status })
+                    queueMicrotask(() => void kickScheduler({ workId: activeSnapshot.workId }))
+                  }
+                } catch (error) {
+                  rt.warn?.('ds-bot: unre delivered work %s reconciliation failed: %s', activeSnapshot.workId, error?.message ?? error)
+                }
+              }
+            })()
+            return
+          }
+          // Never infer ownership merely from an active claim on the same session.
           return
         }
-        if (event.info.coordWorkId !== active.workId) {
-          // An unrelated coordDb work's turn ended on this session: do not settle `active`.
-          active = undefined
-        }
-      } else if (active && event.isUserTurn === true) {
-        // A user turn ended/aborted/failed/yielded while `active` was queued or deferred on this
-        // session: never settle or yield `active`, except for a pre-step hard error before any
-        // `user/message` committed (which belongs to the dispatched `active` claim).
-        if (!(event.type === 'turn/failed' && event.hadUserMessage !== true)) {
-          return
+        if (event.info !== undefined) {
+          if (event.info.coordWorkId === undefined) {
+            // A direct non-coordDb relay turn finished while `active` was queued or deferred here.
+            return
+          }
+          if (event.info.coordWorkId !== active.workId) {
+            // An unrelated coordDb work's turn ended on this session: do not settle `active`.
+            active = undefined
+          }
         }
       }
       if (!active) {
@@ -1290,8 +1520,10 @@ export function install(rt) {
         const dbWork = infoWorkId !== undefined ? coordDb.getWork(infoWorkId) : undefined
         if (dbWork && dbWork.kind !== 'foreground' && dbWork.kind !== 'room_work'
           && !(dbWork.kind === 'task' && dbWork.originKind !== 'bot')
-          && !['done', 'failed', 'stopped'].includes(dbWork.status)) {
-          // Turn carrying `coordWorkId` completed after a restart/reload before `activeClaims` was hydrated.
+          && !['done', 'failed', 'stopped'].includes(dbWork.status)
+          && exactTurnDeliveryEvidence(sessionId, event, dbWork.activeDeliveryKey)) {
+          // Turn carrying the exact active delivery key completed after a restart/reload before
+          // `activeClaims` was hydrated.
           active = {
             workId: dbWork.workId,
             claimToken: dbWork.claimToken,
@@ -1330,6 +1562,7 @@ export function install(rt) {
         }
         return
       }
+      clearTurnDeliveryEvidence(sessionId, event.turn)
       activeClaims.delete(sessionId)
       if (activeWorkClaims.get(active.workId) === sessionId) activeWorkClaims.delete(active.workId)
 
@@ -1340,6 +1573,7 @@ export function install(rt) {
       if (event.type === 'turn/aborted' && event.cancelCause === 'disposed') {
         return
       }
+      if (event.type === 'turn/ended' || event.type === 'turn/yielded') resetTransientRetryCount(coordDb, active.workId)
 
       const buildResultMeta = (outcome, bodyText, failure, long) => {
         const senderName = rt.botOf?.(work.botId)?.name ?? 'The other Bot'
@@ -1392,32 +1626,56 @@ export function install(rt) {
       } else if (event.type === 'turn/failed') {
         const failure = event.failure ?? { code: 'turn/failed', message: 'Turn failed' }
         const transient = isTransientTurnFailure(failure)
-        const attempt = Math.max(1, work.deliveryAttempt ?? 1)
+        const retryCount = transientRetryCountOf(work) + 1
+        const toolCalls = Number.isFinite(event.toolCount) ? Math.max(0, Math.trunc(event.toolCount)) : undefined
         let transientHandled = false
-        if (transient && attempt < TRANSIENT_RETRY_MAX_ATTEMPTS) {
-          const openReqWaits = coordDb.listWaits({ workId: active.workId, status: 'open' }).filter(w => w.required)
-          const hasRunningJobs = (rt.runningJobs?.(sessionId)?.length ?? 0) > 0
-          const hasPendingApproval = rt.waitsForApproval?.(sessionId) === true
-          const hasActiveSubagents = rt.hasSubagents?.(sessionId) === true
-          if (openReqWaits.length > 0 || hasRunningJobs || hasPendingApproval || hasActiveSubagents) {
+        if (transient && retryCount < TRANSIENT_RETRY_MAX_ATTEMPTS) {
+          if (toolCalls !== 0) {
+            // A transient failure after a tool call has an unknown side-effect boundary. Never
+            // blindly re-enter with `(continue work)`: pause for explicit verification instead.
             transientHandled = coordDb.yieldWork({
               workId: active.workId,
               claimToken: active.claimToken,
-              nextStatus: 'waiting',
+              nextStatus: 'needs_verification',
               expectedRevision: active.claimedRevision,
               expectedInboxSeq: active.claimedInboxSeq,
               ...(event.hadUserMessage === true ? { ackThroughSeq: active.throughSeq } : {}),
+              pauseReason: 'transient_failure_after_tool_execution',
+              pauseDetail: {
+                failure,
+                toolCalls: toolCalls ?? null,
+                evidence: toolCalls === undefined ? 'unavailable' : 'turn_tool_calls',
+                inputCommitted: event.hadUserMessage === true,
+                deliveryKey: active.deliveryKey,
+                message: 'Transient failure happened after tool execution (or tool evidence is unavailable); verify before resuming so side effects are not duplicated',
+              },
             }).yielded === true
           } else {
-            transientHandled = pauseForTransientRetry(coordDb, work, active, failure, event.hadUserMessage)
+            const openWaits = coordDb.listWaits({ workId: active.workId, status: 'open' })
+            const hasDurableWake = openWaits.some(wait => wait.required === true || wait.kind === 'approval' || wait.kind === 'subagent')
+            if (hasDurableWake) {
+              const yielded = coordDb.yieldWork({
+                workId: active.workId,
+                claimToken: active.claimToken,
+                nextStatus: 'waiting',
+                expectedRevision: active.claimedRevision,
+                expectedInboxSeq: active.claimedInboxSeq,
+                ...(event.hadUserMessage === true ? { ackThroughSeq: active.throughSeq } : {}),
+              })
+              // A revision/new revise inbox legitimately requeues the work; that is a handled
+              // outcome, not a failure to force-settle.
+              transientHandled = yielded.yielded === true || yielded.requeued === true
+            } else {
+              transientHandled = pauseForTransientRetry(coordDb, work, active, failure, event.hadUserMessage, retryCount)
+            }
           }
         }
-        const exhausted = transient && !transientHandled && attempt >= TRANSIENT_RETRY_MAX_ATTEMPTS
+        const exhausted = transient && !transientHandled && retryCount >= TRANSIENT_RETRY_MAX_ATTEMPTS
         const effectiveFailure = exhausted
           ? {
               ...failure,
               code: 'TRANSIENT_RETRY_EXHAUSTED',
-              message: `Transient failure persisted after ${attempt} attempts (${failure.code}${failure.message ? `: ${failure.message}` : ''})`,
+              message: `Transient failure persisted after ${retryCount} attempts (${failure.code}${failure.message ? `: ${failure.message}` : ''})`,
               transientCode: failure.code,
             }
           : failure
@@ -1695,6 +1953,7 @@ export function install(rt) {
     fallbackYieldedSessions.clear()
     recentFallbackYieldTurns.clear()
     pendingFallbackNoteAcks.clear()
+    turnDeliveryEvidence.clear()
     pendingBotIds.clear()
     pendingWorkIds.clear()
     pendingPumpAll = false

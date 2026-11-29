@@ -132,6 +132,7 @@ function failSentTurn(rt, sessionId, turn, sent, failure) {
     failure,
     text: '',
     hadUserMessage: true,
+    toolCount: 0,
   })
 }
 
@@ -168,7 +169,7 @@ describe('dsh-adapter transient turn failure retry', () => {
         const paused = rt.coordDb.getWork(work.workId)
         assert.equal(paused.status, 'paused', name)
         assert.equal(paused.pauseReason, 'transient_failure_retry', name)
-        assert.equal(paused.pauseDetail.attempt, 1, name)
+        assert.equal(paused.pauseDetail.transientRetryCount, 1, name)
         assert.equal(settled.length, 0, name)
 
         await waitUntil(() => agent.followups.length === 2)
@@ -192,17 +193,25 @@ describe('dsh-adapter transient turn failure retry', () => {
       assert.equal(agent.followups.length, 1)
 
       rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 1 })
+      const sent = agent.followups[0]
+      const failure = { code: 'TRANSPORT', message: 'connection reset before commit' }
+      agent.session.snapshotEvents = () => [
+        { seq: 1, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [{ id: 'm1', source: sent.msg.source }] } },
+        { seq: 2, type: 'turn/start', data: { turn: 1 } },
+        { seq: 3, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'claimed' } },
+        { seq: 4, type: 'turn/end', data: { reason: { kind: 'error', error: failure } } },
+      ]
       rt.notifyTurnLifecycle({
         type: 'turn/failed',
         sessionId: 'sess-child',
         turn: 1,
         reasonKind: 'error',
-        failure: { code: 'TRANSPORT', message: 'connection reset before commit' },
+        failure,
         text: '',
         hadUserMessage: false,
       })
-      assert.equal(rt.coordDb.getWork(work.workId).pauseDetail.inputCommitted, false)
       assert.equal(settled.length, 0)
+      await waitUntil(() => rt.coordDb.getWork(work.workId).pauseDetail?.inputCommitted === false)
 
       await waitUntil(() => agent.followups.length === 2)
       assert.match(agent.followups[1].msg.content[0].text, /Build report/)
@@ -338,4 +347,238 @@ describe('dsh-adapter transient turn failure retry', () => {
     await new Promise(resolve => setTimeout(resolve, 20))
     assert.equal(agent.followups.length, 1)
   })
+  it('never attributes an unrelated user-turn failure on the same session to delegated work', async () => {
+    const { agent, ctx, rt, settled } = makeHarness()
+    try {
+      const work = createDelegatedWork(rt)
+      await rt.kickScheduler({ workId: work.workId })
+      assert.equal(agent.followups.length, 1)
+
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 9 })
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-child', turn: 9, source: { kind: 'user' } })
+      rt.notifyTurnLifecycle({
+        type: 'turn/failed',
+        sessionId: 'sess-child',
+        turn: 9,
+        reasonKind: 'error',
+        failure: { code: 'TRANSPORT', message: 'user turn network failure' },
+        isUserTurn: true,
+        hadUserMessage: true,
+        toolCount: 0,
+      })
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'running')
+      assert.equal(settled.length, 0)
+
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 10 })
+      rt.notifyTurnLifecycle({
+        type: 'turn/failed',
+        sessionId: 'sess-child',
+        turn: 10,
+        reasonKind: 'error',
+        failure: { code: 'TRANSPORT', message: 'unrelated pre-commit user failure' },
+        isUserTurn: true,
+        hadUserMessage: false,
+        toolCount: 0,
+      })
+      await new Promise(resolve => setTimeout(resolve, 15))
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'running')
+      assert.equal(settled.length, 0)
+    } finally {
+      ctx.dispose()
+    }
+  })
+
+  it('rechecks the SQLite claim immediately before sending and never enqueues into stopped work', async () => {
+    const agent = makeFakeAgent('sess-child')
+    const ctx = makeFakeCtx(agent)
+    const rt = {
+      ctx,
+      home: makeHome(),
+      readOnly: () => undefined,
+      warn: () => {},
+      coordinationTransientRetryBackoffMs: 5,
+      resolveAgent: async (id) => {
+        if (id === agent.id) {
+          rt.coordDb.stopWork(work.workId, { reason: 'stopped during resolve' })
+          return agent
+        }
+        return undefined
+      },
+      botOf: id => (id === 'botB' ? { id: 'botB', name: 'Builder' } : undefined),
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+    const work = createDelegatedWork(rt)
+    try {
+      await rt.kickScheduler({ workId: work.workId })
+      assert.equal(agent.followups.length, 0)
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'stopped')
+    } finally {
+      ctx.dispose()
+    }
+  })
+
+  it('pauses for verification instead of retrying when a transient failure follows tool execution', async () => {
+    const { agent, ctx, rt, settled } = makeHarness()
+    try {
+      const work = createDelegatedWork(rt)
+      await rt.kickScheduler({ workId: work.workId })
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 1 })
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-child', turn: 1, source: agent.followups[0].msg.source })
+      rt.notifyTurnLifecycle({
+        type: 'turn/failed',
+        sessionId: 'sess-child',
+        turn: 1,
+        reasonKind: 'error',
+        failure: { code: 'SERVER', status: 503, message: 'temporary 503' },
+        hadUserMessage: true,
+        toolCount: 1,
+      })
+      const paused = rt.coordDb.getWork(work.workId)
+      assert.equal(paused.status, 'needs_verification')
+      assert.equal(paused.pauseReason, 'transient_failure_after_tool_execution')
+      assert.equal(paused.pauseDetail.toolCalls, 1)
+      await new Promise(resolve => setTimeout(resolve, 20))
+      assert.equal(agent.followups.length, 1)
+      assert.equal(settled.length, 0)
+    } finally {
+      ctx.dispose()
+    }
+  })
+
+  it('treats permanent bad-request quota billing key and invalid-model failures as non-transient', async () => {
+    const cases = [
+      { code: 'BAD_REQUEST', status: 400, message: 'Invalid model name "overloaded"' },
+      { code: 'HTTP_429', status: 429, message: 'insufficient_quota: billing hard limit' },
+      { code: 'HTTP_400', status: 400, message: 'bad request' },
+      { code: 'UNKNOWN', status: 401, message: 'invalid_api_key' },
+      { code: 'UNKNOWN', status: 422, message: 'unprocessable' },
+    ]
+    for (const failure of cases) {
+      const { agent, ctx, rt, settled } = makeHarness()
+      try {
+        const work = createDelegatedWork(rt)
+        await rt.kickScheduler({ workId: work.workId })
+        failSentTurn(rt, 'sess-child', 1, agent.followups[0], failure)
+        assert.equal(rt.coordDb.getWork(work.workId).status, 'failed', failure.message)
+        assert.equal(settled.map(event => event.outcome).join(','), 'failed')
+        await new Promise(resolve => setTimeout(resolve, 15))
+        assert.equal(agent.followups.length, 1)
+      } finally {
+        ctx.dispose()
+      }
+    }
+  })
+
+  it('preserves provider Retry-After inside the cap and pauses visibly above the cap', async () => {
+    {
+      const { agent, ctx, rt } = makeHarness(makeHome(), 1)
+      try {
+        const work = createDelegatedWork(rt)
+        await rt.kickScheduler({ workId: work.workId })
+        const before = Date.now()
+        failSentTurn(rt, 'sess-child', 1, agent.followups[0], {
+          code: 'RATE_LIMIT', status: 429, message: 'rate limited', providerRetryAfterMs: 250,
+        })
+        const paused = rt.coordDb.getWork(work.workId)
+        assert.equal(paused.status, 'paused')
+        assert.equal(paused.pauseDetail.providerRetryAfterMs, 250)
+        assert.ok(paused.pauseDetail.retryAt - before >= 240)
+        await new Promise(resolve => setTimeout(resolve, 20))
+        assert.equal(agent.followups.length, 1, 'must not fire before provider Retry-After')
+      } finally {
+        ctx.dispose()
+      }
+    }
+    {
+      const { agent, ctx, rt } = makeHarness()
+      try {
+        const work = createDelegatedWork(rt)
+        await rt.kickScheduler({ workId: work.workId })
+        failSentTurn(rt, 'sess-child', 1, agent.followups[0], {
+          code: 'RATE_LIMIT', status: 429, message: 'rate limited', providerRetryAfterMs: 60_000,
+        })
+        const paused = rt.coordDb.getWork(work.workId)
+        assert.equal(paused.status, 'needs_verification')
+        assert.equal(paused.pauseReason, 'transient_failure_retry_after_exceeds_cap')
+        await new Promise(resolve => setTimeout(resolve, 15))
+        assert.equal(agent.followups.length, 1)
+      } finally {
+        ctx.dispose()
+      }
+    }
+  })
+
+  it('memory-only runningJobs do not count as a durable wake source after transient failure', async () => {
+    const { agent, ctx, rt } = makeHarness()
+    rt.runningJobs = () => [{ status: 'running' }]
+    rt.waitsForApproval = () => true
+    rt.hasSubagents = () => true
+    try {
+      const work = createDelegatedWork(rt)
+      await rt.kickScheduler({ workId: work.workId })
+      failSentTurn(rt, 'sess-child', 1, agent.followups[0], { code: 'SERVER', status: 503, message: 'temporary 503' })
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'paused')
+      assert.equal(rt.coordDb.getWork(work.workId).pauseReason, 'transient_failure_retry')
+    } finally {
+      ctx.dispose()
+    }
+  })
+
+  it('a requeued revise outcome is not force-settled failed', async () => {
+    const { agent, ctx, rt, settled } = makeHarness()
+    try {
+      const work = createDelegatedWork(rt)
+      await rt.kickScheduler({ workId: work.workId })
+      rt.coordDb.addWait({ workId: work.workId, kind: 'approval', targetId: 'approval:test', required: true })
+      rt.coordDb.receiveMessage({ workId: work.workId, kind: 'revise', bodyPreview: 'new instructions', wake: true })
+      failSentTurn(rt, 'sess-child', 1, agent.followups[0], { code: 'SERVER', status: 503, message: 'temporary 503' })
+      const latest = rt.coordDb.getWork(work.workId)
+      assert.equal(latest.status, 'queued')
+      assert.equal(settled.length, 0)
+      await rt.kickScheduler({ workId: work.workId })
+      assert.equal(agent.followups.length, 2)
+      assert.match(agent.followups[1].msg.content[0].text, /new instructions/)
+    } finally {
+      ctx.dispose()
+    }
+  })
+
+  it('restart re-arm scans beyond one thousand unrelated paused works', async () => {
+    const home = makeHome()
+    const first = makeHarness(home, 20)
+    const work = createDelegatedWork(first.rt)
+    await first.rt.kickScheduler({ workId: work.workId })
+    failSentTurn(first.rt, 'sess-child', 1, first.agent.followups[0], { code: 'SERVER', status: 503, message: 'temporary 503' })
+    assert.equal(first.rt.coordDb.getWork(work.workId).status, 'paused')
+    for (let i = 0; i < 1005; i += 1) {
+      const extra = first.rt.coordDb.createWork({ botId: 'botB', kind: 'task', sessionId: `sess-extra-${i}` }).work
+      first.rt.coordDb.pauseWork(extra.workId, { reason: 'unrelated_pause' })
+    }
+    first.ctx.dispose()
+
+    const second = makeHarness(home, 5)
+    try {
+      await waitUntil(() => second.agent.followups.length === 1, 500)
+      assert.equal(second.agent.followups[0].msg.content[0].text, '(continue work)')
+    } finally {
+      second.ctx.dispose()
+    }
+  })
+
+  it('direct stopWork during retry backoff clears the armed timer', async () => {
+    const { agent, ctx, rt } = makeHarness()
+    try {
+      const work = createDelegatedWork(rt)
+      await rt.kickScheduler({ workId: work.workId })
+      failSentTurn(rt, 'sess-child', 1, agent.followups[0], { code: 'SERVER', status: 503, message: 'temporary 503' })
+      rt.coordDb.stopWork(work.workId, { reason: 'direct cancel path' })
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'stopped')
+      await new Promise(resolve => setTimeout(resolve, 20))
+      assert.equal(agent.followups.length, 1)
+    } finally {
+      ctx.dispose()
+    }
+  })
+
 })
