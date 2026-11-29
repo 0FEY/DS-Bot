@@ -48,7 +48,7 @@ import { AssistantCell, TriggerCell, TurnProcessCell, Nothing, CellEmpty, TurnTa
 import { SaveFileAction } from './file-save.js'
 import { fileMentionSource } from './mention-source.js'
 import { FailureCell, TURN_ERROR_CSS } from './turn-error.js'
-import { Overlays } from './overlays.js'
+import { coversConversation, Overlays } from './overlays.js'
 import { BROWSER_CSS } from './browser-pane.js'
 import { SECRET_CSS, SecretDock } from './secret-card.js'
 import { ConnectorDock, MailDock, CONNECTOR_CSS } from './connectors.js'
@@ -1095,7 +1095,11 @@ export function apply(ctx) {
   const installShell = () => [
     () => { shellSheets += 1; return () => { shellSheets -= 1 } },
     ...SHELL_SHEETS.map(([text, tag]) => () => installCompiledStyles(text, tag)),
-    () => installDshAdapter(document),
+    () => installDshAdapter(document, sync => {
+      const updateCover = () => sync(coversConversation(ui.getSnapshot()))
+      updateCover()
+      return ui.subscribe(updateCover)
+    }),
     () => installFrameWatch(frame),
     () => installFrameSync(),
     () => installTheme(),
