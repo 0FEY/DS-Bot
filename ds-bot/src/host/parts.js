@@ -4425,7 +4425,7 @@ export function install(rt) {
           ? (preview === undefined ? null : rt.groupRelayReplies(partId, preview)) ?? parseReplies(text).replies
           : room === undefined ? [] : rt.groupRows(room.id, range.from, range.to, range.anchor)
         const callId = typeof message?.toolCallId === 'string' && message.toolCallId !== '' ? message.toolCallId : undefined
-        for (const { reply, index, texts, files, time, duration, claims, changes, mentionRefsByText } of stackReplies(replies)) {
+        for (const { reply, index, texts, files, time, duration, claims, changes, mentionRefsByText, mentionTimesByText } of stackReplies(replies)) {
           // Reply rows take the reply's own time, and no seq: several rows share
           // the result event's seq, which the chat keys a post's anchor by.
           const item = { time: time ?? reply.time ?? event.time }
@@ -4438,6 +4438,7 @@ export function install(rt) {
               botId: reply.botId ?? null,
               name: reply.name ?? null,
               texts,
+              ...(mentionTimesByText.length > 1 ? { mentionTimesByText } : {}),
               ...(mentionRefsByText === undefined ? {} : { mentionRefsByText }),
               ...(files.length > 0 ? { presented: files } : {}),
               ...(claims === undefined ? {} : { claims }),

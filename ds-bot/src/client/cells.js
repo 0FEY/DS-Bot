@@ -81,6 +81,7 @@ const sameBubbles = (a, b) => sameStringList(a.texts, b.texts)
   && a.whole === b.whole
   && a.time === b.time
   && a.mentionTime === b.mentionTime
+  && sameStringList(a.mentionTimesByText, b.mentionTimesByText)
   && a.mentionRefsByText === b.mentionRefsByText
   && a.textInteractionSource === b.textInteractionSource
   && a.roster?.bots === b.roster?.bots
@@ -91,7 +92,7 @@ const sameBubbles = (a, b) => sameStringList(a.texts, b.texts)
 // `fold`: past what a bubble folds (fold.js); `whole`: the last text is only the start
 // of its message (see useFold). `time` marks the bubbles' message below them; a caller
 // whose own head already shows one (the flat speaker line, the group name row) leaves it unset.
-export const Bubbles = memo(function Bubbles({ texts, roster, selfId, actions, streaming, sessionId, anchorSessionId, anchor = true, turn, messageId, msgKey, legacyMsgKeys, useUi, lead, mentions, lang, fold = FOLD_AT, whole, time, mentionTime = time, mentionRefsByText, textInteractionSource }) {
+export const Bubbles = memo(function Bubbles({ texts, roster, selfId, actions, streaming, sessionId, anchorSessionId, anchor = true, turn, messageId, msgKey, legacyMsgKeys, useUi, lead, mentions, lang, fold = FOLD_AT, whole, time, mentionTime = time, mentionTimesByText, mentionRefsByText, textInteractionSource }) {
   const onClick = (event) => {
     const target = mentionTarget(event)
     if (target === null) return
@@ -99,7 +100,7 @@ export const Bubbles = memo(function Bubbles({ texts, roster, selfId, actions, s
     event.stopPropagation()
     actions.openSession(target)
   }
-  const cleaned = texts.map(stripToolCallTags).filter(text => text.trim() !== '')
+  const cleaned = texts.map((text, sourceIndex) => ({ text: stripToolCallTags(text), sourceIndex })).filter(({ text }) => text.trim() !== '')
   const useReadUi = useUi ?? useNullUi
   // Select direct store references / primitives so `useSyncExternalStore` never sees a freshly allocated snapshot.
   const ownReactions = useReadUi(state => (msgKey ? state?.reactions?.[msgKey] ?? null : null))
@@ -113,11 +114,13 @@ export const Bubbles = memo(function Bubbles({ texts, roster, selfId, actions, s
     if (firstLegacyKey && msgKey) actions?.migrateReactions?.(msgKey, legacyMsgKeys)
   }, [firstLegacyKey, msgKey, legacyMsgKeys, actions])
   return h('div', { className: 'bt-astack', 'data-lead': lead ? '' : undefined, ...(anchor ? messageAnchor(anchorSessionId ?? sessionId, turn, 'response', messageId) : undefined), onClickCapture: onClick },
-    cleaned.map((text, index) => {
+    cleaned.map(({ text, sourceIndex }, index) => {
       const first = index === 0
       const last = index === cleaned.length - 1
       return h(Bubble, {
-        key: index, text, index, first, last, roster, selfId, actions, sessionId, msgKey, legacyMsgKeys, mentions, fold, textInteractionSource, lang, mentionTime, mentionRefs: mentionRefsByText?.[index] ?? undefined,
+        key: index, text, index, first, last, roster, selfId, actions, sessionId, msgKey, legacyMsgKeys, mentions, fold, textInteractionSource, lang,
+        mentionTime: mentionTimesByText === undefined ? mentionTime : mentionTimesByText[sourceIndex],
+        mentionRefs: mentionRefsByText?.[sourceIndex] ?? undefined,
         picked: msgKey ? reactions?.[index] ?? EMPTY_PICKED : EMPTY_PICKED,
         live: streaming && last,
         lead: lead && last ? lead : null,
@@ -638,7 +641,7 @@ export function claimLines(claims) {
   return lines
 }
 
-export function GroupMessage({ bot, text, texts = [text], files = [], openFile, room, sessionId, roster, actions, msgKey, legacyMsgKeys, useUi, whole, time, duration, claims, changes, anchorSessionId, turn, messageId, mentionRefs, mentionRefsByText }) {
+export function GroupMessage({ bot, text, texts = [text], files = [], openFile, room, sessionId, roster, actions, msgKey, legacyMsgKeys, useUi, whole, time, duration, claims, changes, anchorSessionId, turn, messageId, mentionRefs, mentionRefsByText, mentionTimesByText }) {
   const ref = useRef(null)
   useLayoutEffect(() => {
     const el = ref.current
@@ -668,7 +671,7 @@ export function GroupMessage({ bot, text, texts = [text], files = [], openFile, 
     filesOnly
       ? (flat ? fileCards : h('div', { className: 'bt-pfiles-row' }, lead, fileCards))
       : h(Fragment, null,
-        h(Bubbles, { texts: visibleTexts, roster, selfId: bot.id, actions, sessionId: quoteSession, anchor: anchorSessionId === undefined, msgKey, legacyMsgKeys, useUi, lead: flat ? null : lead, whole, mentionTime: time, mentionRefsByText: mentionRefsByText ?? (mentionRefs === undefined ? undefined : [mentionRefs]), textInteractionSource: true }),
+        h(Bubbles, { texts: visibleTexts, roster, selfId: bot.id, actions, sessionId: quoteSession, anchor: anchorSessionId === undefined, msgKey, legacyMsgKeys, useUi, lead: flat ? null : lead, whole, mentionTime: time, mentionTimesByText, mentionRefsByText: mentionRefsByText ?? (mentionRefs === undefined ? undefined : [mentionRefs]), textInteractionSource: true }),
         fileCards),
     changes === undefined ? null : h(ChangesCard, { changes, actions }),
     claimLines(claims).map(line => h('div', { key: line.kind + line.text, className: `bt-claim bt-claim-${line.kind}`, role: 'status', title: line.detail ?? undefined }, line.text)))
@@ -1154,6 +1157,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
         whole: stableWhole(row, actions), locale, anchorSessionId: row.sessionId, turn: row.turn, messageId: row.messageId,
         mentionRefs: row.mentionRefs,
         mentionRefsByText: row.mentionRefsByText,
+        mentionTimesByText: row.mentionTimesByText,
       })
     }
     case 'relay': {
@@ -1890,7 +1894,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
     }
   }
   return h('div', { className: 'bt-group-replies' },
-    stacked.map(({ reply, index, texts, files, time, duration, claims, changes, mentionRefsByText }, at) => {
+    stacked.map(({ reply, index, texts, files, time, duration, claims, changes, mentionRefsByText, mentionTimesByText }, at) => {
       const bot = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name, color: reply.color ?? 'gray' }
       if (reply.kind === 'user') {
         return h(EarlierUser, {
@@ -1919,7 +1923,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
         messageId: postMessageId,
         time,
       })
-      return h(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts, files, openFile, room, sessionId, roster, actions, msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, messageId: postMessageId, useUi, time, duration, claims, changes, mentionRefsByText })
+      return h(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts, files, openFile, room, sessionId, roster, actions, msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, messageId: postMessageId, useUi, time, duration, claims, changes, mentionRefsByText, mentionTimesByText })
     }),
     pending.map((id, at) => {
       const bot = roster.byId[id]

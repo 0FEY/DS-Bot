@@ -110,6 +110,7 @@ export function stackReplies(replies) {
         || (reply.changes?.sessionId === last.changes.sessionId && reply.changes?.turn === last.changes.turn))) {
       if (refs !== undefined && last.mentionRefsByText === undefined) last.mentionRefsByText = last.texts.map(() => null)
       if (texts.length > 0) last.mentionRefsByText?.push(refs?.[0] ?? null)
+      if (texts.length > 0) last.mentionTimesByText.push(reply.time)
       last.texts.push(...texts)
       // A path presented again keeps one card, with its last description and locator.
       if (files.length > 0) {
@@ -125,6 +126,7 @@ export function stackReplies(replies) {
       items.push({
         reply, index,
         texts,
+        mentionTimesByText: texts.map(() => reply.time),
         ...(refs === undefined ? {} : { mentionRefsByText: refs }),
         files,
         time: reply.time, duration: reply.duration,

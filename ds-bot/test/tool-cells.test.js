@@ -154,6 +154,24 @@ test('a stacked block shows a path its member presented twice as one card, with 
   ])
 })
 
+test('stacked legacy replies use their own times when a Bot name is reused', () => {
+  const editor = { ...writer, name: 'Editor', mentionNames: [{ name: 'Writer', until: 15 }] }
+  const replacement = { id: 'replacement', name: 'Writer', createdAt: 15 }
+  const [block] = stackReplies([
+    { botId: chief.id, text: '@Writer first', time: 10 },
+    { botId: chief.id, text: '@Writer second', time: 20 },
+  ])
+  markdownTexts.length = 0
+  expand(Bubbles({
+    texts: block.texts, roster: team({ bots: [chief, editor, replacement] }), selfId: chief.id,
+    mentionTime: block.time, mentionTimesByText: block.mentionTimesByText,
+  }))
+  assert.deepEqual(markdownTexts, [
+    '[Editor](https://bots.local/writer) first',
+    '[Writer](https://bots.local/replacement) second',
+  ])
+})
+
 // A time in the machine's own zone, some days back, so the test does not depend on the zone.
 const at = (daysAgo, hour, minute) => {
   const today = new Date()
