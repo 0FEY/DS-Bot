@@ -73,6 +73,8 @@ const isPrivateBot = bot => bot?.private === true || bot?.privacy === true
 const roomChainWorkId = roomId => `rw_chain:${roomId}`
 
 const SHOWN_ONLY = new Set(['working', 'approval'])
+// Kind rows that stay visible after a refused write (a notice carries its own kind).
+const KIND_RESIDUE = new Set(['done', 'stopped', 'cut', 'resumed', 'lookup'])
 const memberLine = record => record !== undefined && !SHOWN_ONLY.has(record.kind)
 
 const unseenWindow = (room, memberId) => {
@@ -577,7 +579,8 @@ export function install(rt) {
   // so `room.seq` advances monotonically. `host/mobile.js` relies on `room.seq` to invalidate
   // `room-chat` incremental fast-path tips whenever a visible row lands (including zero-wake
   // posts, notices, and `rt.logRoom` cards).
-  const say = (room, line, references) => {
+  // Invariant: room.seq only ever moves here, once per line; drawLine never numbers.
+  const appendLine = (room, line) => {
     ensureRoomLog(room)
     room.seq += 1
     const record = { ...line, seq: room.seq, time: line.time ?? Date.now() }
@@ -591,6 +594,9 @@ export function install(rt) {
         ?? captureMentionRefs(text, bots, { references: labels })
     }
     rt.ledger.append(bookOf(room.id), record)
+    return record
+  }
+  const drawLine = (room, record) => {
     rt.roomLineAdded?.(room, record)
     if (!memberLine(record)) return record
     room.log = [...room.log, cutLine(record)].slice(-ROOM_LOG_MAX)
@@ -598,6 +604,31 @@ export function install(rt) {
       try { listener(room, record) } catch (error) { rt.warn('ds-bot: room line listener failed: %s', error) }
     }
     return record
+  }
+  const unsavedNotice = error => `The last line may not have been saved: ${error?.message ?? error}`
+  // Known limit: this looks at the last unsaved notice anywhere in the log, not only the
+  // trailing line, so a failure after a recovered one with the same message is told once.
+  const toldUnsaved = (room, text) => {
+    const tail = [...room.log].reverse().find(line => line.kind === 'notice' && line.reason === 'unsaved')
+    return tail !== undefined && tail.text === text
+  }
+  // A line the book did not keep is told once to the room here, so every caller is covered;
+  // a caller that waits for written() hears the rejection as well. The notice is not told
+  // about itself, and two refusals with the same message are told once.
+  const say = (room, line) => {
+    const record = appendLine(room, line)
+    // `written` is part of the ledger contract; only a partial test facade can lack it.
+    if (record.reason !== 'unsaved') {
+      rt.ledger.written?.(bookOf(room.id)).catch((error) => {
+        rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+        const text = unsavedNotice(error)
+        if (toldUnsaved(room, text)) return
+        try {
+          say(room, { who: 'DS Bot', kind: 'notice', reason: 'unsaved', text })
+        } catch {}
+      })
+    }
+    return drawLine(room, record)
   }
 
   function rowOf(record) {
@@ -627,6 +658,8 @@ export function install(rt) {
       case 'admin-passed': return { kind: 'admin-passed', ...who, time }
       case 'paused': return { kind: 'paused', idle: record.idle, ...(record.cause !== undefined ? { cause: record.cause } : {}), ...who, name: bot?.name ?? record.from, count: record.count ?? record.limit, limit: record.limit, names: record.names, time }
       case 'folder': return { kind: 'folder', text: noticeText(record), time }
+      // A line the book refused is said in the room; the history draws it as plain text.
+      case 'unsaved': return { kind: 'folder', text: noticeText(record), time }
       case 'goal': {
         const { who: _who, kind: _kind, reason: _reason, seq: _seq, time: _time, about: _about, ...fields } = record
         return { kind: 'goal', ...fields, time }
@@ -643,7 +676,17 @@ export function install(rt) {
       const nextFrom = rt.ledger.nextAnchor(bookOf(roomId), from, anchor)
       if (nextFrom !== undefined) end = nextFrom - 1
     }
-    const rows = rt.ledger.range(bookOf(roomId), from, end).filter(record => record.session !== true).map(rowOf).filter(Boolean)
+    const booked = rt.ledger.range(bookOf(roomId), from, end).filter(record => record.session !== true)
+    const known = new Set(booked.map(record => record.seq).filter(Number.isInteger))
+    // A line the book refused stays only in room.log; the window must still see the ones the
+    // chat itself shows (the unsaved notice and the kind rows). A refused text line never is
+    // one of them, so the tail merge is a named set, not "whatever the book does not have".
+    const refused = (room?.log ?? []).filter(line => Number.isInteger(line.seq)
+      && (from === undefined || line.seq >= from)
+      && (end === undefined || line.seq <= end)
+      && !known.has(line.seq)
+      && (line.kind === 'notice' || KIND_RESIDUE.has(line.kind)))
+    const rows = [...booked, ...refused].sort((a, b) => a.seq - b.seq).map(rowOf).filter(Boolean)
     return { rows, open: end === undefined }
   }
   const groupRows = (roomId, from, to, anchor) => rowsView(roomId, from, to, anchor).rows
@@ -1901,11 +1944,34 @@ export function install(rt) {
     const parentWorkId = work.parentWorkId ?? work.meta?.parentWorkId
     const callerBotId = work.meta?.callerBotId
     if (outcome === 'done' && parentWorkId) {
+      // Optimistic, like the book itself: the result is recorded here (same order as dev8),
+      // and a write that never lands rolls it back below. Nothing here awaits, so settling a
+      // child stays synchronous and the parent never misses an unread result.
+      // Known limit: a wake that already carried this entry cannot be recalled; the rollback
+      // only promises the stored state holds no seq the book refused.
       recordParentResult(parentWorkId, {
         botId: member?.id ?? work.botId,
         name: member?.name ?? rt.botOf(work.botId)?.name,
         seq,
         worked,
+      })
+      const target = seq
+      const store = handle
+      // No `written` (partial facade) means no evidence of a failed write, so nothing to undo.
+      void rt.ledger.written?.(bookOf(room.id)).catch((error) => {
+        rt.warn('ds-bot: rolling back a result whose line was not saved in %s: %s', room.name, error?.message ?? error)
+        try {
+          // Withdrawing a phantom entry is correcting a false record, not changing a state:
+          // a terminal work is trustworthy only while it holds no result the book never kept.
+          const kept = store.getWork(parentWorkId)
+          if (!kept) return
+          store.updateApiMeta(parentWorkId, (prev) => {
+            const results = Array.isArray(prev?.results) ? prev.results : []
+            return { ...prev, results: results.filter(item => item.seq !== target) }
+          })
+        } catch (rollbackError) {
+          rt.warn('ds-bot: rolling back %s failed: %s', parentWorkId, rollbackError?.message ?? rollbackError)
+        }
       })
     }
     const res = handle.settleWork({
@@ -2629,6 +2695,8 @@ export function install(rt) {
     return lines
   }
 
+  // A member's line inside an open round. The number is taken synchronously (callers read
+  // `postedSeq` straight away), but the line is drawn only once the book kept it.
   const postInRound = (room, member, text, duration, claims, changes, route = roomVisible(), files = []) => {
     say(room, { who: member.name, botId: member.id, text, route, ...(duration === undefined ? {} : { duration }), ...(claims === undefined ? {} : { claims }), ...(changes === undefined ? {} : { changes }), ...(files.length > 0 ? { presented: files } : {}) })
     saveSoon()
@@ -4249,7 +4317,19 @@ export function install(rt) {
         loggedSeq = say(room, { who: sender.name, botId: sender.id, kind, text: '', ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }) })?.seq
       } else {
         const line = [text, ...files.map(fileLine)].filter(Boolean).join('\n')
-        loggedSeq = say(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) })?.seq
+        // The round must not go on as if the book had the line: draw only once it landed.
+        // `record.seq` is the number this line took; it is the seq the caller reports, and it
+        // is known even when the write later fails (which throws and reports nothing).
+        const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) })
+        try {
+          await rt.ledger.written?.(bookOf(room.id))
+        } catch (error) {
+          rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+          say(room, { who: 'DS Bot', kind: 'notice', reason: 'unsaved', text: unsavedNotice(error) })
+          throw error
+        }
+        drawLine(room, record)
+        loggedSeq = record.seq
       }
       const callOutcome = callPost(room, running, sender, text, postExtra)
       settleQueuedReportInRound(room, postExtra)
@@ -4266,7 +4346,9 @@ export function install(rt) {
     const hasAnchor = rt.ledger.records(bookOf(room.id)).some(record => record.event === 'anchor')
     if (hasAnchor && isVisibleRoute(postExtra.route) && postExtra.reportBack !== true && postExtra.late !== true && !noticeOnly && postExtra.done !== true && postExtra.stopped !== true && postExtra.failed === undefined) {
       const line = [text, ...files.map(fileLine)].filter(Boolean).join('\n')
-      const record = say(room, {
+      // Nobody waits on this path, so the line is drawn only once the book has it; a refusal
+      // tells the room and stays out of the rows (see rowsView).
+      const record = appendLine(room, {
         who: sender.name,
         botId: sender.id,
         text: line,
@@ -4276,6 +4358,15 @@ export function install(rt) {
         ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }),
         ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }),
       })
+      try {
+        // `written` is part of the ledger contract; only a partial test facade can lack it.
+        await rt.ledger.written?.(bookOf(room.id))
+      } catch (error) {
+        rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+        say(room, { who: 'DS Bot', kind: 'notice', reason: 'unsaved', text: unsavedNotice(error) })
+        return undefined
+      }
+      drawLine(room, record)
       await rt.save()
       return typeof record?.seq === 'number' ? { seq: record.seq } : undefined
     }
@@ -4443,7 +4534,8 @@ export function install(rt) {
       if (work !== undefined && (pendingNow || unreadNow.length > 0)) {
         let parkedSeq
         if (!isPass(text) || hasFiles) {
-          say(room, {
+          // Draw only once the book kept the line; a refusal tells the room and stops the turn.
+          const record = appendLine(room, {
             who: member.name,
             botId: member.id,
             text: isPass(text) ? '' : text,
@@ -4452,7 +4544,15 @@ export function install(rt) {
             ...(claims === undefined ? {} : { claims }),
             ...(changes === undefined ? {} : { changes }),
           })
-          parkedSeq = room.seq
+          try {
+            await rt.ledger.written?.(bookOf(room.id))
+          } catch (error) {
+            rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+            say(room, { who: 'DS Bot', kind: 'notice', reason: 'unsaved', text: unsavedNotice(error) })
+            throw error
+          }
+          drawLine(room, record)
+          parkedSeq = record.seq
         }
         if (pendingNow) {
           noteTurnEndParked(workId, {
