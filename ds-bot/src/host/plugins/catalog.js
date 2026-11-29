@@ -910,6 +910,7 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
     return [...byId.values()]
   }
 
+  const completeSnapshots = new Map()
   const completeSnapshotFor = (signature, snapshot) => (
     snapshot
     && snapshot.signature === signature
@@ -918,6 +919,9 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
       ? snapshot
       : null
   )
+  const rememberCompleteSnapshot = (signature, snapshot) => {
+    if (completeSnapshotFor(signature, snapshot)) completeSnapshots.set(signature, snapshot)
+  }
 
   async function load({ sources = [], force = false, signal } = {}) {
     const officialUrl = defaultRegistryUrl(env)
@@ -954,6 +958,7 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
       if (!force && !memoryCache) {
         const disk = await readDiskOnce()
         if (disk && disk.signature === sourceSignature && now() - (disk.fetchedAt ?? 0) < CATALOG_CACHE_TTL_MS) {
+          rememberCompleteSnapshot(sourceSignature, disk)
           if (!memoryCache) memoryCache = disk
           return disk
         }
@@ -987,9 +992,12 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
         killLists,
       }
       if (snapshot.offline) {
+        const diskFallback = completeSnapshotFor(sourceSignature, await readDiskOnce())
         const fallback = completeSnapshotFor(sourceSignature, memoryCache)
-          ?? completeSnapshotFor(sourceSignature, await readDiskOnce())
+          ?? completeSnapshots.get(sourceSignature)
+          ?? diskFallback
         if (fallback) {
+          rememberCompleteSnapshot(sourceSignature, fallback)
           snapshot = {
             ...fallback,
             errors,
@@ -997,6 +1005,8 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
             killLists: fallback.killLists ?? [],
           }
         }
+      } else {
+        rememberCompleteSnapshot(sourceSignature, snapshot)
       }
       memoryCache = snapshot
       await writeDiskCache(snapshot)
@@ -1013,6 +1023,7 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
     if (memoryCache) return memoryCache
     const disk = await readDiskCache()
     if (disk) {
+      rememberCompleteSnapshot(disk.signature, disk)
       memoryCache = disk
       return disk
     }

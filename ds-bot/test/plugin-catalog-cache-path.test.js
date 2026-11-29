@@ -549,10 +549,17 @@ test('an offline refresh after memory TTL expiry keeps the last complete snapsho
       'the expired in-memory complete catalog is retained instead of falling back to bundled-only')
     assert.equal(expired.fetchedAt, first.fetchedAt, 'the fallback keeps its honest age so the next load retries')
 
+    const secondOffline = await manager.load()
+    assert.equal(secondOffline.entries.some(e => e.id === 'mcp:ttl-remote'), true,
+      'repeated offline refreshes keep the same complete fallback instead of degrading later')
+
     const restarted = createCatalogManager({ cachePath, fetchImpl, now: () => time })
     const fromDisk = await restarted.load()
     assert.equal(fromDisk.entries.some(e => e.id === 'mcp:ttl-remote'), true,
       'an expired complete disk snapshot is the offline fallback for a fresh manager')
+    const secondFromDisk = await restarted.load()
+    assert.equal(secondFromDisk.entries.some(e => e.id === 'mcp:ttl-remote'), true,
+      'the disk fallback also survives repeated offline refreshes')
 
     online = true
     const recovered = await manager.load()
