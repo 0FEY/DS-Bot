@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, posix as posixPath, resolve, win32 as win32Path } from 'node:path'
+import { dirname, posix as posixPath, win32 as win32Path } from 'node:path'
 
 const SENSITIVE_ENV_RE = /KEY|PASSWORD|SECRET|TOKEN|AUTH|CREDENTIAL|COOKIE|PRIVATE/i
 const STRIPPED_ENV_RE = /^(DS_BOT_|DSBOT_|DSH_|ELECTRON_RUN_AS_NODE$|ACP_BACKEND$|DEEPSEEK_|ANTIGRAVITY_|AGY_)/i
@@ -320,7 +320,7 @@ export function buildLaunchSpec(app, targetPath, { platform = process.platform, 
  * so a residual race requires an actor that already holds write access inside the active workspace.
  */
 export function openInExternalApp(app, targetPath, { platform = process.platform, env = process.env, spawnFn = spawn, statFn = statSync, isDirectory: knownIsDirectory } = {}) {
-  const checkAbs = platform === 'win32' ? win32Path.isAbsolute : isAbsolute
+  const checkAbs = platform === 'win32' ? win32Path.isAbsolute : posixPath.isAbsolute
   if (!app || typeof targetPath !== 'string' || !checkAbs(targetPath)) {
     throw new Error('Invalid app or target path')
   }
@@ -354,7 +354,10 @@ export function openInExternalApp(app, targetPath, { platform = process.platform
 
 function normalizeDirKey(dirPath, platform = process.platform) {
   if (typeof dirPath !== 'string' || dirPath.trim() === '') return ''
-  const norm = resolve(dirPath).replace(/[\\/]+$/, '')
+  const pathApi = platform === 'win32' ? win32Path : posixPath
+  const resolved = pathApi.resolve(dirPath)
+  const root = pathApi.parse(resolved).root
+  const norm = resolved === root ? resolved : resolved.replace(/[\\/]+$/, '')
   return platform === 'win32' ? norm.toLowerCase() : norm
 }
 

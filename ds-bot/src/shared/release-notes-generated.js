@@ -4,17 +4,29 @@ export const RELEASE_NOTES = [
     "version": "0.4.3",
     "date": "2026-11-29",
     "notes": {
+      "zh": {
+        "items": [
+          "全新设置与模型管理：按服务商独立编辑模型全字段、上下文窗口预设、排序与重试策略；新增顶层账号页、统一联网搜索设置、默认折叠的引擎诊断与插件清单，以及只读窗口保护",
+          "右侧工作区全面升级：支持文件树全文搜索、多标签预览、超大代码文件虚拟化浏览、终端多 Shell 选择/重命名/清空回滚与自动跟随字号、一键用本机编辑器打开与原生拖出文件",
+          "对话与输入框体验对齐：支持附件即选即传与进度重试、运行态回车排队/插话切换、流式 Markdown 线性化与公式复制还原 LaTeX、代码高亮与折叠差异卡片、图片灯箱以及跨换段表情回应延续",
+          "启动与长会话性能优化：修复 macOS 升级后启动白屏与浮窗隐藏 Dock 图标，首屏加载体积近乎减半，支持推送游标续接，显著提升超长会话滚动与流式重绘性能",
+          "系统代理与风险自动审批：新增桌面端系统代理（HTTP/SOCKS/PAC）与绕过规则配置，升级风险驱动自动审批 V2 并增强敏感凭证脱敏",
+          "手机端与本地 CLI 增强：Android 支持应用内预览 Markdown、HTML 与 Word（.docx）文件；新增 Grok CLI 思考强度与本地 CLI 上下文统计",
+          "修复大量稳定性问题：涵盖 Windows 静默更新回滚备份与右侧栏布局、Claude/ACP 回合挂起、飞书/Gmail 连接诊断、定时任务重试与隐私拦截边界"
+        ],
+        "intro": "全新设置与模型管理、全面升级的右侧工作区、对话与输入框体验对齐，并大幅优化启动、流式渲染与长会话性能。"
+      },
       "en": {
         "items": [
-          "Redesigned Settings → Models with per-provider editing: click any provider to manage its API key, endpoint, full model fields (display name, id, context-window presets and custom values, max output, image input, reasoning levels), model order, and retry policy, with a single sticky Save bar and live Bot reassignment confirmation.",
-          "Settings parity & reorganized layout: promoted Account to the top of Settings with exact balance formatting and sign-in link copy; unified Tools → Web search with credential management; folded technical engine parameters and the live Plugin list into a default-collapsed Plugins → Advanced → Engine diagnostics section; refined Classic Subagents model selection and conflict handling; enforced read-only window controls across Settings.",
-          "Upgraded Workspace Right Panel: added workspace file search, multi-tab previews, virtualized large code viewing, closable plugin tabs, interactive terminal shell picker / inline tab rename / server scrollback clear / Appearance font-size sync, Open in App for local editors and terminals, native file drag-out, image copy/save, Excel formula/unsupported-element hints, and categorized Office conversion errors.",
-          "Desktop system proxy settings: configure HTTP, SOCKS, or PAC proxy rules and bypass lists directly in Settings → General → Network.",
-          "Risk-driven automatic approval V2: expanded shell/project risk analysis, sensitive header/credential redaction, and safe automatic approval handling.",
-          "Android in-app file preview: preview Markdown, HTML, and Word (.docx) files directly inside the mobile app with hardened archive parsing and clear error reporting.",
-          "Grok CLI & local CLI context stats: added Grok CLI thinking effort, scheduler bridging, and tool activity reporting; persisted local CLI context windows with run-stats overlay.",
-          "Conversation & composer parity: added eager attachment upload with per-item progress/retry and lightbox zoom, configurable Enter while running (Queue default / Steer, Cmd/Ctrl+Enter opposite), Bot / skill and @file menus, syntax-highlighted Read/Diff cards with Myers hunk folding and ANSI output rendering, click-to-preview file links, CJK punctuation-flanking bold parity, LaTeX copy restore for math, Markdown thinking blocks, single-owner Bot DM foreground approvals, and rollover-safe reaction continuity."
-        ]
+          "Redesigned Settings & Models: edit every model field, context-window presets, ordering, and retry policy per provider; added a top-level Account page, unified Web search settings, collapsed Engine diagnostics & runtime plugin list, and read-only window guards",
+          "Upgraded Workspace Right Panel: workspace search, multi-tab file preview, virtualized large code viewing, terminal shell picker/rename/scrollback clear/font-size sync, Open in App, native drag-out, and Excel/Office hints",
+          "Conversation & Composer Parity: eager attachment upload with progress and retry, configurable Enter-while-running (Queue/Steer), linearized streaming Markdown with LaTeX copy restore, highlighted Myers hunk diffs, image lightbox, and rollover-safe reactions",
+          "Startup & Long-Session Performance: fixed macOS post-upgrade blank launch and Dock icon hiding, nearly halved initial bundle size, added resumable feed cursors, and sped up long-session scrolling and streaming rendering",
+          "System Proxy & Risk-Based Auto-Approval: added HTTP/SOCKS/PAC proxy settings with bypass rules, plus Risk-Based Auto-Approval V2 with stronger credential redaction",
+          "Mobile & Local CLI Upgrades: Android in-app preview for Markdown, HTML, and Word (.docx) files; Grok CLI thinking effort and persisted local CLI context-window stats",
+          "Stability & Bug Fixes: fixes for Windows silent-update recovery and right-panel layout, Claude/ACP turn hangs, Feishu/Gmail diagnostics, scheduled turn retries, and privacy guard boundaries"
+        ],
+        "intro": "Redesigned Settings and Models, an upgraded Workspace Right Panel, full conversation and composer parity, plus major startup and long-session performance gains."
       }
     }
   },

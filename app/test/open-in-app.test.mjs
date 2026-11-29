@@ -81,17 +81,28 @@ test('OpenInAppStore remembers per-directory default apps across reloads and ope
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const file = join(dir, 'open-in-app-defaults.json')
 
-  const store1 = new OpenInAppStore(file)
+  const store1 = new OpenInAppStore(file, { platform: 'darwin' })
   assert.equal(store1.getDefault('/work/alpha'), null)
   store1.setDefault('/work/alpha/', 'cursor')
   store1.setDefault('/work/beta', 'zed')
+  store1.setDefault('/', 'finder')
   assert.equal(store1.getDefault('/work/alpha'), 'cursor')
   assert.equal(store1.getDefault('/work/beta'), 'zed')
+  assert.equal(store1.getDefault('/'), 'finder')
 
   // Reload from disk in a new store instance.
-  const store2 = new OpenInAppStore(file)
+  const store2 = new OpenInAppStore(file, { platform: 'darwin' })
   assert.equal(store2.getDefault('/work/alpha'), 'cursor')
   assert.equal(store2.getDefault('/work/beta'), 'zed')
+  assert.equal(store2.getDefault('/'), 'finder')
+
+  // Windows platform key normalization preserves drive root and folds case across OSes.
+  const winFile = join(dir, 'open-in-app-win.json')
+  const winStore = new OpenInAppStore(winFile, { platform: 'win32' })
+  winStore.setDefault('C:\\Work\\Alpha\\', 'vscode')
+  winStore.setDefault('C:\\', 'explorer')
+  assert.equal(winStore.getDefault('c:\\work\\alpha'), 'vscode')
+  assert.equal(winStore.getDefault('c:\\'), 'explorer')
 
   // openInExternalApp strips secret env keys and spawns shell-free.
   let captured = null
@@ -104,7 +115,7 @@ test('OpenInAppStore remembers per-directory default apps across reloads and ope
   }
   await openInExternalApp(
     { id: 'vscode', name: 'VS Code', category: 'editor', kind: 'mac-bundle', target: '/Applications/Visual Studio Code.app' },
-    dir,
+    '/work/alpha',
     {
       platform: 'darwin',
       env: {
