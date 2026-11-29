@@ -2284,6 +2284,59 @@ test('CodeLines jumps once to targetLine, renders scrolled rows without blanking
   }
 })
 
+test('Chat file previews show workspace boundary errors without Retry and can retry other failures', async () => {
+  const outsidePath = '/outside/chat-link.js'
+  const insidePath = '/repo/chat-link.js'
+  let insideReads = 0
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint !== 'workspace-read') return {}
+    if (body.path === outsidePath) {
+      throw Object.assign(new Error('Path is outside the active workspace'), { code: 'bot/refused' })
+    }
+    assert.equal(body.path, insidePath)
+    if (++insideReads === 1) {
+      throw Object.assign(new Error('Host is shutting down'), { code: 'bot/refused' })
+    }
+    return { kind: 'code', name: 'chat-link.js', path: 'chat-link.js', text: '// retry succeeded' }
+  }
+
+  const team = createTeam()
+  team.actions.openSession('b1')
+  const uiProbe = mount(() => ({ type: 'probe', props: team.hooks.useUi(s => s.rightPanel) }), {})
+  const renderPreview = async (path, check) => {
+    team.actions.openFile({ path, sessionId: 'b1' })
+    const panel = uiProbe.render().props
+    const body = mount(WorkspacePaneBody, { sessionId: 'b1', panel, team, visible: true })
+    try {
+      body.render()
+      await tick()
+      await check(body)
+    } finally {
+      body.unmount()
+    }
+  }
+  const findRetry = tree => all(tree, n => n.type === 'button' && textOf(n) === 'Retry')[0]
+  try {
+    await renderPreview(outsidePath, body => {
+      const tree = body.render()
+      assert.match(textOf(tree), /Path is outside the active workspace/)
+      assert.equal(findRetry(tree), undefined)
+      team.actions.closeWorkspaceTab(body.props.panel.tab)
+    })
+    await renderPreview(insidePath, async body => {
+      const tree = body.render()
+      assert.match(textOf(tree), /Host is shutting down/)
+      const retry = findRetry(tree)
+      assert.ok(retry)
+      retry.props.onClick()
+      await tick()
+      assert.match(textOf(body.render()), /\/\/ retry succeeded/)
+    })
+  } finally {
+    uiProbe.unmount()
+  }
+})
+
 test('Absolute chat file links use canonical workspace-relative paths for workspace-watch dirs and live update matching', async () => {
   sandbox.localStorage.removeItem('dsb.preview.autoRefresh')
   let version = 1
