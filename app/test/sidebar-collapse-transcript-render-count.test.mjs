@@ -245,7 +245,7 @@ const { createElement: h, act, useSyncExternalStore, createRoot, Chat, createSou
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
-function makeRawRoster({ revision = 1, sec1Collapsed = false, thinking = true, botName = 'Bot One' } = {}) {
+function makeRawRoster({ revision = 1, sec1Collapsed = false, thinking = true, botName = 'Bot One', browser = true, computerEnabled = false } = {}) {
   return {
     revision,
     mainBotId: 'b1',
@@ -269,6 +269,8 @@ function makeRawRoster({ revision = 1, sec1Collapsed = false, thinking = true, b
     apiVia: {},
     imVia: {},
     api: { tokens: [] },
+    browser,
+    computer: { enabled: computerEnabled },
     inbox: { count: 0, counts: { decide: 0, fix: 0, suggest: 0 }, items: [] },
   }
 }
@@ -432,6 +434,29 @@ test('#2251 collapsing and expanding a sidebar section causes 0 re-renders of Tr
     assert.ok(commitsOf('Transcript') >= 1, 'prefs.thinking change must re-render Transcript')
     assert.ok(commitsOf('SessionTranscript') >= 1, 'prefs.thinking change must re-render SessionTranscript')
     assert.doesNotMatch(container.textContent, /Thought 1/, 'disabling prefs.thinking hides thinking rows live')
+
+    // Positive controls for tool-row settings: toggling ONLY `roster.computer` or ONLY `roster.browser`
+    // MUST re-render `Transcript` so mounted browser/computer tool rows update their header actions.
+    resetProfiles()
+    act(() => {
+      rosterSource.set(indexRoster(makeRawRoster({ revision: 5, sec1Collapsed: false, thinking: false, browser: true, computerEnabled: true })))
+    })
+    assert.ok(commitsOf('Transcript') >= 1, 'roster.computer change must re-render Transcript')
+    assert.ok(commitsOf('SessionTranscript') >= 1, 'roster.computer change must re-render SessionTranscript')
+
+    resetProfiles()
+    act(() => {
+      rosterSource.set(indexRoster(makeRawRoster({ revision: 6, sec1Collapsed: false, thinking: false, browser: false, computerEnabled: true })))
+    })
+    assert.ok(commitsOf('Transcript') >= 1, 'roster.browser change must re-render Transcript')
+    assert.ok(commitsOf('SessionTranscript') >= 1, 'roster.browser change must re-render SessionTranscript')
+
+    // Folding/unfolding after toggling computer/browser still triggers 0 Transcript renders.
+    resetProfiles()
+    act(() => {
+      rosterSource.set(indexRoster(makeRawRoster({ revision: 7, sec1Collapsed: true, thinking: false, browser: false, computerEnabled: true })))
+    })
+    assert.equal(commitsOf('Transcript'), 0, 'folding section after browser/computer toggle must still render Transcript 0 times')
   } finally {
     act(() => root.unmount())
     container.remove()

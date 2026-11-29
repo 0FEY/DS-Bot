@@ -400,8 +400,8 @@ test('#2251 TeamSidebar: collapsing a section keeps siblings memoized, unmounts 
     assert.equal(animateCount, 0, `section expand must spawn 0 WAAPI row animations, got ${animateCount}`)
     assert.equal(readCount, 0, `section expand must perform 0 synchronous offsetTop reads, got ${readCount}`)
 
-    // Flush post-expand re-seed timer so tops are ready, then perform a genuine reorder (u2 moves above u1).
-    flushTimers(SPRING_SHAPE.duration)
+    // Reorder INSIDE the fold transition window (before the post-expand passive re-seed fires)
+    // must still glide moved rows using preserved pre-fold coordinates instead of snapping.
     glideOps.length = 0
     animateCount = 0
     fakeTops.set('u2', 60)
@@ -411,6 +411,22 @@ test('#2251 TeamSidebar: collapsing a section keeps siblings memoized, unmounts 
       sessionsSrc.source.set({
         ...cur,
         byId: { ...cur.byId, u2: { ...cur.byId.u2, updatedAt: 95 } },
+      })
+    })
+    assert.ok(animateCount >= 2, `reorder inside fold transition window must still glide moved rows (got ${animateCount})`)
+    assert.ok(glideOps.indexOf('animate') > glideOps.lastIndexOf('read'), `in-window reorder must batch reads before animate() writes (ops: ${glideOps.join(',')})`)
+
+    // Flush post-expand re-seed timer so tops are ready, then perform another genuine reorder (u1 moves back above u2).
+    flushTimers(SPRING_SHAPE.duration)
+    glideOps.length = 0
+    animateCount = 0
+    fakeTops.set('u1', 60)
+    fakeTops.set('u2', 110)
+    React.act(() => {
+      const cur = sessionsSrc.source.getSnapshot()
+      sessionsSrc.source.set({
+        ...cur,
+        byId: { ...cur.byId, u1: { ...cur.byId.u1, updatedAt: 96 } },
       })
     })
     assert.ok(animateCount >= 2, `genuine reorder must still glide moved rows (got ${animateCount})`)

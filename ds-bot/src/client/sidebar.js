@@ -635,9 +635,10 @@ function useListGlide(listRef, layout, orderKey, foldKey) {
     const orderChanged = prev.orderKey !== orderKey
     const layoutChanged = prev.layout !== layout
     // Pure section fold/unfold: zero offsetTop reads and zero WAAPI animations.
+    // Keep pre-fold coordinates until the passive post-transition re-seed runs so a
+    // genuine reorder inside the collapse window still glides instead of snapping.
     if (foldChanged && !orderChanged && !layoutChanged) {
       prev.foldKey = foldKey
-      prev.map.clear()
       return
     }
     // Phase 1: batch all DOM reads before any animation writes.

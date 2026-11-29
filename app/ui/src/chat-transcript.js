@@ -23,10 +23,11 @@ const NO_WORK_HOOK = selector => selector(EMPTY_WORK)
 const NO_SESSIONS_HOOK = selector => selector(EMPTY_SESSIONS)
 const MemoChatRows = memo(ChatRows)
 // Narrow roster fields actually read by the transcript and its rows (`SessionTranscript`,
-// `ChatRows`, `UserRow`, `AssistantRow`, `SessionEventRow`, `EarlierParts`). Unrelated
-// fields like `sections`, `revision`, `inbox`, `models`, or other chats' `questions`
-// preserve the previous reference so collapsing a sidebar section triggers 0 transcript re-renders.
-const TRANSCRIPT_ROSTER_FIELDS = ['bots', 'byId', 'rooms', 'roomsById', 'prefs', 'exchangeTurns', 'closedCards', 'apiVia', 'imVia', 'api', 'readOnly']
+// `ChatRows`, `UserRow`, `AssistantRow`, `SessionEventRow`, `EarlierParts`, and tool views
+// like `BrowserToolView`/`ComputerToolView`). Unrelated fields like `sections`, `revision`,
+// `inbox`, `models`, or other chats' `questions` preserve the previous reference so
+// collapsing a sidebar section triggers 0 transcript re-renders.
+const TRANSCRIPT_ROSTER_FIELDS = ['bots', 'byId', 'rooms', 'roomsById', 'prefs', 'exchangeTurns', 'closedCards', 'apiVia', 'imVia', 'api', 'readOnly', 'browser', 'computer']
 
 function watchMessageCenter(node, row, onStop) {
   if (typeof ResizeObserver !== 'function') return undefined

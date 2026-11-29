@@ -131,6 +131,7 @@ const DERIVED_KEYS = new Set(['bots', 'rooms', 'agents', 'sections', 'byId', 'ro
 // unchanged sub-trees (`bots`, `byId`, `rooms`, `roomsById`, `agents`, `prefs`,
 // `exchangeTurns`, individual unchanged entries, etc.) preserve exact object identity
 // so unrelated `state.revision` bumps (like section collapse) do not defeat `React.memo`.
+// Inputs must be fresh immutable snapshots — never mutate `value` or `prev` in place.
 export function indexRoster(value, prev) {
   const hasPrev = prev !== null && prev !== undefined && typeof prev === 'object'
   const bots = hasPrev ? shareListById(value.bots, prev.bots, prev.byId) : (value.bots ?? [])

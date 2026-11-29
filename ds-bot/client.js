@@ -56725,7 +56725,6 @@ function useListGlide(listRef, layout, orderKey, foldKey) {
     const layoutChanged = prev.layout !== layout;
     if (foldChanged && !orderChanged && !layoutChanged) {
       prev.foldKey = foldKey;
-      prev.map.clear();
       return;
     }
     const { next, visible } = readListTops(list);

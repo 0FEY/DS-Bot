@@ -882,6 +882,7 @@ const AssistantRow = memo(function AssistantRow({
   const showThinking = thinkingShown(roster.prefs)
   const selfId = bot?.id ?? sessionId
   const flat = layoutOf(roster.prefs) === 'flat'
+  // DM reactions depend only on `roster?.byId` via `botReactionIdentity` (room reactions use `postReactionIdentity`).
   const reactionId = useMemo(
     () => (row.streaming ? null : botReactionIdentity({
       partSessionId: sessionId,
