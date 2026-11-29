@@ -4,6 +4,7 @@ import { ChatRows, Shimmer } from '../../../ds-bot/src/client/cells.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ArrowDownIcon } from '../../../ds-bot/src/client/icons.js'
 import { findMessageRow, highlightMessage, messageJumpStep } from '../../../ds-bot/src/client/message-jump.js'
+import { useRosterPick } from '../../../ds-bot/src/client/memo.js'
 import { reducedMotion } from '../../../ds-bot/src/client/motion.js'
 import { pageBefore, writingBlocks } from '../../../ds-bot/src/client/session-log.js'
 import { mentionableBots } from '../../../ds-bot/src/client/user-message.js'
@@ -21,6 +22,11 @@ const NO_OBJ_HOOK = selector => selector(EMPTY_OBJ)
 const NO_WORK_HOOK = selector => selector(EMPTY_WORK)
 const NO_SESSIONS_HOOK = selector => selector(EMPTY_SESSIONS)
 const MemoChatRows = memo(ChatRows)
+// Narrow roster fields actually read by the transcript and its rows (`SessionTranscript`,
+// `ChatRows`, `UserRow`, `AssistantRow`, `SessionEventRow`, `EarlierParts`). Unrelated
+// fields like `sections`, `revision`, `inbox`, `models`, or other chats' `questions`
+// preserve the previous reference so collapsing a sidebar section triggers 0 transcript re-renders.
+const TRANSCRIPT_ROSTER_FIELDS = ['bots', 'byId', 'rooms', 'roomsById', 'prefs', 'exchangeTurns', 'closedCards', 'apiVia', 'imVia', 'api', 'readOnly']
 
 function watchMessageCenter(node, row, onStop) {
   if (typeof ResizeObserver !== 'function') return undefined
@@ -408,7 +414,9 @@ export const Transcript = memo(function Transcript({
   feed,
   registry,
 }) {
-  const roster = hooks.useRoster(value => value)
+  const roster = useRosterPick(hooks.useRoster, TRANSCRIPT_ROSTER_FIELDS)
+  const question = hooks.useRoster(value => value?.questions?.[activeSessionId] ?? value?.questions?.[sessionId])
+  const rosterWorkspace = hooks.useRoster(value => value?.workspace || '')
   const useSessions = hooks.useSessions ?? NO_SESSIONS_HOOK
   const useWork = hooks.useWork ?? NO_WORK_HOOK
   const useHeldCards = hooks.useHeldCards ?? NO_OBJ_HOOK
@@ -520,7 +528,6 @@ export const Transcript = memo(function Transcript({
     return () => actions.noteLive(activeSessionId, 'session-reply', null)
   }, [isRoom, activeSessionId, dmWritingText, actions])
 
-  const question = roster.questions?.[activeSessionId] ?? roster.questions?.[sessionId]
   const running = sessionRunning || dmWriting
 
   const contentRevision = isRoom ? roomChat.view.items : dmChat.log.revision
@@ -735,7 +742,7 @@ export const Transcript = memo(function Transcript({
       : undefined), [actions, activeSessionId, openRoomFile])
   const roomMentionBots = useMemo(
     () => (Array.isArray(roster?.bots) ? mentionableBots(roster, activeSessionId) : []),
-    [roster, activeSessionId],
+    [roster?.bots, roster?.byId, roster?.roomsById, activeSessionId],
   )
   const renderRoomUserText = useCallback(({ text, fullText, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
     text,
@@ -758,7 +765,7 @@ export const Transcript = memo(function Transcript({
     && pending.length === 0
     && dmChat.log.writing === null
     && !hasAgentMessages
-  const heroCwd = dmChat.log?.header?.cwd || roster.workspace || ''
+  const heroCwd = dmChat.log?.header?.cwd || rosterWorkspace || ''
 
   return h(Fragment, null,
     viewingSubagent ? h(SubagentLineageBar, {

@@ -680,7 +680,7 @@ const UserRow = memo(function UserRow({ row, sessionId, parent, mode, ancestors,
   const copyText = useMemo(() => copyableUserText(row.text ?? '', revealedSecrets), [row.text, revealedSecrets])
   const bots = useMemo(
     () => (Array.isArray(roster?.bots) ? mentionableBots(roster, sessionId) : []),
-    [roster, sessionId],
+    [roster?.bots, roster?.byId, roster?.roomsById, sessionId],
   )
   const hasAttachments = Array.isArray(row.attachments) && row.attachments.length > 0
   if (row.text === '' && !hasAttachments) return null
@@ -892,7 +892,7 @@ const AssistantRow = memo(function AssistantRow({
       step: row.step,
       time: row.time,
     })),
-    [row.streaming, sessionId, roster, row.seq, row.turn, row.step, row.time],
+    [row.streaming, sessionId, roster?.byId, row.seq, row.turn, row.step, row.time],
   )
   const msgKey = reactionId?.key
   const legacyMsgKeys = reactionId?.legacy
@@ -1385,7 +1385,7 @@ export function advanceReplyWatermark(state, sessionId, ready, rows, options = {
   return { next: { sessionId, maxSeq, reloadEpoch }, added }
 }
 
-export function SessionTranscript({
+export const SessionTranscript = memo(function SessionTranscript({
   log, sessionId, parent, mode, ancestors, bot, roster, actions, classic = false, feed, readOnly = false, onOpenSubagent,
   useUi, useRoster, useWork, useTurnClock, useHeldCards,
   useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer,
@@ -1411,9 +1411,11 @@ export function SessionTranscript({
   const turnSig = useMemo(() => turnFactsSignature(turnFacts), [turnFacts])
   const turnFactsRef = useRef(turnFacts)
   turnFactsRef.current = turnFacts
-  const safeRoster = useMemo(() => ({
-    bots: [], rooms: [], byId: {}, roomsById: {}, exchangeTurns: {}, ...roster,
-  }), [roster])
+  const safeRoster = useMemo(() => (
+    roster && roster.bots && roster.rooms && roster.byId && roster.roomsById && roster.exchangeTurns
+      ? roster
+      : { bots: [], rooms: [], byId: {}, roomsById: {}, exchangeTurns: {}, ...roster }
+  ), [roster])
   const fallbackUseRoster = useCallback(selector => selector(safeRoster), [safeRoster])
   const resolvedUseRoster = typeof useRoster === 'function' ? useRoster : fallbackUseRoster
   const resolvedUseUi = typeof useUi === 'function' ? useUi : NO_OBJECT_HOOK
@@ -1530,7 +1532,7 @@ export function SessionTranscript({
 
   const earlierMentionBots = useMemo(
     () => (Array.isArray(roster?.bots) ? mentionableBots(roster, sessionId) : []),
-    [roster, sessionId],
+    [roster?.bots, roster?.byId, roster?.roomsById, sessionId],
   )
   const renderEarlierUserText = useCallback(({ text, fullText, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
     text,
@@ -1680,4 +1682,4 @@ export function SessionTranscript({
     ...projected,
     ...(feedbackDialog ? [feedbackDialog] : []),
   ]
-}
+})

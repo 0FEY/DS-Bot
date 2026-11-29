@@ -304,41 +304,54 @@ test('section-add menu offers both creating a new Bot/group in the section and a
   buttons[3].props.onClick()
   assert.deepEqual(JSON.parse(JSON.stringify(flagged)), [['writer', { sectionId: null }], ['editor', { sectionId: 'sec-1' }]])
 
-  // Collapsed section in TeamSidebar keeps the active conversation peeking out
-  // once, and marks the folded body inert + aria-hidden.
-  const sidebarTree = TeamSidebar({
-    wide: true,
-    actions: { ...actions, openSession: id => id, openAgent: id => id, openAgentSession: id => id, newAgentSession: id => id },
-    useRoster: pick => pick(roster),
-    useUi: pick => pick({ unread: {} }),
-    useRegistry: pick => pick({}),
-    useSessions: pick => pick({ ids: ['writer'], byId: { writer: { id: 'writer', retainedBy: { mainView: 1 } } } }),
-    useSessionStatus: pick => pick(new Map()),
-    useSessionRetainInfo: (id, pick) => pick(id === 'writer' ? { retainedBy: { mainView: 1 } } : {}),
-    useActivity: pick => pick({}),
-    useWork: pick => pick({}),
-    useUpdate: () => ({}),
-  })
-  let peekFound = false
-  let bodyInert = false
-  let writerRows = 0
-  let writerInBody = false
-  const walkSidebar = (node, inBody = false) => {
-    if (Array.isArray(node)) { node.forEach(child => walkSidebar(child, inBody)); return }
-    if (!node || typeof node !== 'object') return
-    if (typeof node.type === 'function' && node.type !== react.Fragment) {
-      walkSidebar(node.type(node.props ?? {}), inBody)
-      return
+  // Collapsed section in TeamSidebar marks the folded body inert + aria-hidden and
+  // keeps collapsed rows unmounted at rest so folded sections hold no live subscriptions;
+  // expanding the section mounts the row inside `.bt-sec-body` with no duplicate peek.
+  const renderSection = (collapsed) => {
+    const nextRoster = {
+      ...roster,
+      sections: [{ ...roster.sections[0], collapsed }],
     }
-    if (node.props?.className === 'bt-sec-peek') peekFound = true
-    if (node.props?.className === 'bt-sec-body' && node.props?.inert === true && node.props?.['aria-hidden'] === true) bodyInert = true
-    const here = inBody || node.props?.className === 'bt-sec-body'
-    if (node.props?.['data-bot-id'] === 'writer') { writerRows += 1; writerInBody = here }
-    walkSidebar(node.props?.children, here)
+    const sidebarTree = TeamSidebar({
+      wide: true,
+      actions: { ...actions, openSession: id => id, openAgent: id => id, openAgentSession: id => id, newAgentSession: id => id },
+      useRoster: pick => pick(nextRoster),
+      useUi: pick => pick({ unread: {} }),
+      useRegistry: pick => pick({}),
+      useSessions: pick => pick({ ids: ['writer'], byId: { writer: { id: 'writer', retainedBy: { mainView: 1 } } } }),
+      useSessionStatus: pick => pick(new Map()),
+      useSessionRetainInfo: (id, pick) => pick(id === 'writer' ? { retainedBy: { mainView: 1 } } : {}),
+      useActivity: pick => pick({}),
+      useWork: pick => pick({}),
+      useUpdate: () => ({}),
+    })
+    let peekFound = false
+    let bodyInert = false
+    let writerRows = 0
+    let writerInBody = false
+    const walkSidebar = (node, inBody = false) => {
+      if (Array.isArray(node)) { node.forEach(child => walkSidebar(child, inBody)); return }
+      if (!node || typeof node !== 'object') return
+      if (typeof node.type === 'function' && node.type !== react.Fragment) {
+        walkSidebar(node.type(node.props ?? {}), inBody)
+        return
+      }
+      if (node.props?.className === 'bt-sec-peek') peekFound = true
+      if (node.props?.className === 'bt-sec-body' && node.props?.inert === true && node.props?.['aria-hidden'] === true) bodyInert = true
+      const here = inBody || node.props?.className === 'bt-sec-body'
+      if (node.props?.['data-bot-id'] === 'writer') { writerRows += 1; writerInBody = here }
+      walkSidebar(node.props?.children, here)
+    }
+    walkSidebar(sidebarTree)
+    return { peekFound, bodyInert, writerRows, writerInBody }
   }
-  walkSidebar(sidebarTree)
-  assert.equal(peekFound, false)
-  assert.equal(bodyInert, true)
-  assert.equal(writerRows, 1)
-  assert.equal(writerInBody, true)
+  const collapsedView = renderSection(true)
+  assert.equal(collapsedView.peekFound, false)
+  assert.equal(collapsedView.bodyInert, true)
+  assert.equal(collapsedView.writerRows, 0)
+  const expandedView = renderSection(false)
+  assert.equal(expandedView.peekFound, false)
+  assert.equal(expandedView.bodyInert, false)
+  assert.equal(expandedView.writerRows, 1)
+  assert.equal(expandedView.writerInBody, true)
 })

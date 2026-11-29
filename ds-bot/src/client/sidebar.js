@@ -51,6 +51,7 @@ const nameIfCut = (event) => {
 const useFalse = () => false
 const useEmptyArrayJson = () => '[]'
 const useNullJson = () => 'null'
+const EMPTY_ENTRIES = Object.freeze([])
 
 // What waits for the user in a Bot's own chat or a group chat comes from the host's
 // one list (inbox.js), the same one the inbox page, the phone and the notifications
@@ -95,7 +96,7 @@ const sameBotRow = (a, b) => a.bot === b.bot
 const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotCompletions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, wide, marked, onDragStart }) {
   const id = bot.id
   const part = currentPart(bot)
-  const preview = useSessions(list => previewOf(list, part, roster.exchangeTurns[part]))
+  const preview = useSessions(list => previewOf(list, part, roster.exchangeTurns?.[part]))
   const completionUnread = useBotCompletions(unread => unread[part] === true)
   const running = useSessionStatus(map => map.get(part)?.running === true)
   const active = useSessionRetainInfo(part, info => (info?.retainedBy?.mainView ?? 0) > 0)
@@ -279,9 +280,18 @@ function AgentSessionRow({ session, agent, actions, renaming, index }) {
   h('span', { className: 'bt-agent-sub-time' }, session.at > 0 ? relativeShort(session.at) : ''))
 }
 
+const sameAgentRow = (a, b) => a.agent === b.agent
+  && a.wide === b.wide
+  && a.marked === b.marked
+  && a.actions === b.actions
+  && a.onDragStart === b.onDragStart
+  && a.useSessions === b.useSessions
+  && a.useSessionStatus === b.useSessionStatus
+  && a.useUi === b.useUi
+
 // The DSH Agent row: a plain dsh Session list lives in the Bot workspace, so it
 // sits among the Bots with the harness's own whale mark.
-function AgentRow({ agent, actions, useSessions, useSessionStatus, useUi, wide, marked, onDragStart }) {
+const AgentRow = memo(function AgentRow({ agent, actions, useSessions, useSessionStatus, useUi, wide, marked, onDragStart }) {
   const info = useSessions(list => JSON.stringify(agent.sessions.map((id) => {
     const row = list.byId[id]
     return {
@@ -337,7 +347,7 @@ function AgentRow({ agent, actions, useSessions, useSessionStatus, useUi, wide, 
           key: session.id, session, agent, actions, index: index + 1,
           renaming: renaming === session.id,
         })))) : null)
-}
+}, sameAgentRow, 'AgentRow')
 
 function renderSidebarEntry(entry, rowProps, markedUnread, onDragStart) {
   return entry.kind === 'bot'
@@ -353,7 +363,26 @@ const entrySessionIds = entry => (
       : entry.item.sessions ?? []
 )
 
-function SectionBlock({ section, entries, rowProps, markedUnread, renaming, dropTarget, onDragStart, onDragOverSec, onDropSec }) {
+function sameMarkedForEntries(a, b, entries) {
+  if (a === b) return true
+  for (let i = 0; i < entries.length; i += 1) {
+    const id = entries[i].item.id
+    if ((a?.[id] === true) !== (b?.[id] === true)) return false
+  }
+  return true
+}
+
+const sameSectionBlock = (a, b) => a.section === b.section
+  && a.entries === b.entries
+  && a.rowProps === b.rowProps
+  && a.renaming === b.renaming
+  && a.isDropTarget === b.isDropTarget
+  && a.onDragStart === b.onDragStart
+  && a.onDragOverSec === b.onDragOverSec
+  && a.onDropSec === b.onDropSec
+  && sameMarkedForEntries(a.markedUnread, b.markedUnread, a.entries)
+
+const SectionBlock = memo(function SectionBlock({ section, entries, rowProps, markedUnread, renaming, isDropTarget, onDragStart, onDragOverSec, onDropSec }) {
   const { roster, actions, useSessions, useBotCompletions, useSessionStatus, useWork, wide } = rowProps
   const input = useRef(null)
   useLayoutEffect(() => {
@@ -361,7 +390,27 @@ function SectionBlock({ section, entries, rowProps, markedUnread, renaming, drop
     input.current?.focus()
     input.current?.select()
   }, [renaming])
-  const visibleEntries = entries.filter(entry => !entry.item.hidden || (entry.kind === 'bot' && isMainOf(roster, entry.item.id)))
+  const collapsed = Boolean(section.collapsed)
+  const expanded = !collapsed
+  // Keep rows mounted only while expanded or playing the collapse grid transition;
+  // once collapsed settles (or on initial collapsed mount), unmount rows so folded
+  // sections hold zero live store subscriptions or live avatar loops (#2251).
+  const [bodyMounted, setBodyMounted] = useState(expanded)
+  useEffect(() => {
+    if (expanded) {
+      setBodyMounted(true)
+      return undefined
+    }
+    if (!bodyMounted) return undefined
+    const timer = setTimeout(() => setBodyMounted(false), reducedMotion() ? 0 : SPRING_SHAPE.duration)
+    return () => clearTimeout(timer)
+  }, [expanded, bodyMounted])
+  const showBody = expanded || bodyMounted
+
+  const visibleEntries = useMemo(
+    () => entries.filter(entry => !entry.item.hidden || (entry.kind === 'bot' && isMainOf(roster, entry.item.id))),
+    [entries, roster.mainBotIds],
+  )
   const botsInSec = useMemo(() => {
     const seen = new Set()
     const list = []
@@ -377,52 +426,89 @@ function SectionBlock({ section, entries, rowProps, markedUnread, renaming, drop
     }
     return list
   }, [visibleEntries, roster.byId])
+  const hasHidden = useMemo(() => entries.some(entry => entry.item.hidden), [entries])
   const sessionIds = useMemo(() => entries.flatMap(entrySessionIds), [entries])
-  const activeSession = useSessions(list => sessionIds.find(id => (list.byId[id]?.retainedBy?.mainView ?? 0) > 0) ?? '')
+  // Collapsed headers show aggregate status and active state; expanded sections let
+  // their mounted rows display status directly, so skip active/status tracking when open.
+  const trackActive = collapsed || hasHidden
+  const activeSession = useSessions(list => (trackActive ? (sessionIds.find(id => (list.byId[id]?.retainedBy?.mainView ?? 0) > 0) ?? '') : ''))
   const activeEntry = useMemo(() => {
-    if (activeSession === '') return undefined
+    if (!trackActive || activeSession === '') return undefined
     return entries.find(entry => (
       entry.kind === 'bot' ? currentPart(entry.item) === activeSession
         : entry.kind === 'room' ? (entry.item.sessionId ?? entry.item.id) === activeSession
           : (entry.item.sessions ?? []).includes(activeSession)
     ))
-  }, [entries, activeSession])
-  const shownEntries = useMemo(() => entries.filter(entry => (
-    !entry.item.hidden || entry === activeEntry || (entry.kind === 'bot' && isMainOf(roster, entry.item.id))
-  )), [entries, activeEntry, roster])
+  }, [entries, activeSession, trackActive])
+  const activeForHidden = hasHidden ? activeEntry : undefined
+  const mainBotIdsForHidden = hasHidden ? roster.mainBotIds : undefined
+  const shownEntries = useMemo(() => (
+    hasHidden
+      ? entries.filter(entry => !entry.item.hidden || entry === activeForHidden || (entry.kind === 'bot' && (mainBotIdsForHidden ?? []).includes(entry.item.id)))
+      : entries
+  ), [entries, hasHidden, activeForHidden, mainBotIdsForHidden])
   const shownSessionIds = useMemo(() => shownEntries.flatMap(entrySessionIds), [shownEntries])
   const shownBotParts = useMemo(
     () => new Set(shownEntries.filter(entry => entry.kind === 'bot').map(entry => currentPart(entry.item))),
     [shownEntries],
   )
-  const statusBits = useSessionStatus(map => JSON.stringify(shownSessionIds.map(id => [
-    id,
-    map.get(id)?.running === true ? 1 : 0,
-    (!shownBotParts.has(id) && map.get(id)?.completionUnread === true) || map.get(id)?.pendingInteraction !== undefined ? 1 : 0,
-  ])))
+  const shownBotIds = useMemo(
+    () => new Set(shownEntries.filter(entry => entry.kind === 'bot').map(entry => entry.item.id)),
+    [shownEntries],
+  )
+  const shownRoomIds = useMemo(
+    () => new Set(shownEntries.filter(entry => entry.kind === 'room').map(entry => entry.item.id)),
+    [shownEntries],
+  )
+  // Pack running (bit 0) and unread/pending (bit 1) into a single primitive bitmask so
+  // `useSessionStatus` avoids JSON serialization and only re-renders on actual flips.
+  const statusMask = useSessionStatus((map) => {
+    if (!collapsed) return 0
+    let mask = 0
+    for (let i = 0; i < shownSessionIds.length; i += 1) {
+      const id = shownSessionIds[i]
+      const info = map.get(id)
+      if (!info) continue
+      if (info.running === true) mask |= 1
+      if (id !== activeSession && ((!shownBotParts.has(id) && info.completionUnread === true) || info.pendingInteraction !== undefined)) mask |= 2
+      if (mask === 3) break
+    }
+    return mask
+  })
   const useReadSectionWork = useWork ?? useFalse
   const hasRoomWork = useReadSectionWork((work) => {
-    const botIds = new Set(shownEntries.filter(e => e.kind === 'bot').map(e => e.item.id))
-    const roomIds = new Set(shownEntries.filter(e => e.kind === 'room').map(e => e.item.id))
-    return Object.entries(work.rooms ?? {}).some(([rId, list]) => (
-      (roomIds.has(rId) && list.some(e => e.botId !== undefined)) || list.some(e => botIds.has(e.botId))
-    ))
+    if (!collapsed) return false
+    const rooms = work.rooms
+    if (!rooms) return false
+    for (const [rId, list] of Object.entries(rooms)) {
+      if (shownRoomIds.has(rId) && list.some(e => e.botId !== undefined)) return true
+      if (list.some(e => shownBotIds.has(e.botId))) return true
+    }
+    return false
   })
-  const parsedStatuses = JSON.parse(statusBits)
-  const hasAlert = shownEntries.some(entry => (entry.kind === 'bot' || entry.kind === 'room')
-    && waitsOf(roster, entry.kind === 'bot' ? { botId: entry.item.id } : { roomId: entry.item.id }).any)
-  const hasWorking = hasRoomWork || parsedStatuses.some(([, run]) => run === 1)
   const useReadSectionBotCompletions = useBotCompletions ?? useFalse
-  const hasBotUnread = useReadSectionBotCompletions(unread => [...shownBotParts].some(id => id !== activeSession && unread[id] === true))
-  const hasUnread = hasBotUnread || parsedStatuses.some(([id, , unread]) => unread === 1 && id !== activeSession)
-    || shownEntries.some(entry => markedUnread[entry.item.id] === true && entry !== activeEntry)
-  const statusKind = hasAlert ? 'alert' : hasWorking ? 'working' : hasUnread ? 'unread' : null
+  const hasBotUnread = useReadSectionBotCompletions((unread) => {
+    if (!collapsed) return false
+    for (const id of shownBotParts) {
+      if (id !== activeSession && unread[id] === true) return true
+    }
+    return false
+  })
+  let statusKind = null
+  if (collapsed) {
+    const hasAlert = shownEntries.some(entry => (entry.kind === 'bot' || entry.kind === 'room')
+      && waitsOf(roster, entry.kind === 'bot' ? { botId: entry.item.id } : { roomId: entry.item.id }).any)
+    const hasWorking = hasRoomWork || (statusMask & 1) !== 0
+    const hasUnread = hasBotUnread || (statusMask & 2) !== 0
+      || shownEntries.some(entry => markedUnread[entry.item.id] === true && entry !== activeEntry)
+    statusKind = hasAlert ? 'alert' : hasWorking ? 'working' : hasUnread ? 'unread' : null
+  }
   const toggle = () => {
-    void Promise.resolve(actions.saveSection({ id: section.id, collapsed: !section.collapsed })).catch(error => actions.reportError(error, 'section'))
+    void Promise.resolve(actions.saveSection({ id: section.id, collapsed: !collapsed })).catch(error => actions.reportError(error, 'section'))
   }
   const openSecMenu = (kind, x, y) => actions.openMenu({ kind, id: section.id, x, y })
   if (!wide) {
-    if (section.collapsed) {
+    if (collapsed) {
       const folderRoom = { id: section.id, name: section.name, members: botsInSec.map(bot => bot.id) }
       return h('div', { className: 'bt-rail-sec', 'data-sec-id': section.id },
         h('div', { className: 'bt-rail-sec-div', title: section.name, onClick: toggle },
@@ -450,8 +536,8 @@ function SectionBlock({ section, entries, rowProps, markedUnread, renaming, drop
   return h('div', {
     className: 'bt-sec',
     'data-sec-id': section.id,
-    'data-collapsed': section.collapsed ? 'true' : 'false',
-    'data-drop': dropTarget === section.id ? 'true' : undefined,
+    'data-collapsed': collapsed ? 'true' : 'false',
+    'data-drop': isDropTarget ? 'true' : undefined,
     onDragOver: onDragOverSec ? event => onDragOverSec(event, section.id) : undefined,
     onDrop: onDropSec ? event => onDropSec(event, section.id) : undefined,
   },
@@ -468,7 +554,7 @@ function SectionBlock({ section, entries, rowProps, markedUnread, renaming, drop
         }))
     : h('div', { className: 'bt-sec-head-wrap' },
         h('button', {
-          type: 'button', className: 'bt-sec-head', 'aria-expanded': !section.collapsed,
+          type: 'button', className: 'bt-sec-head', 'aria-expanded': !collapsed,
           onClick: toggle,
           onDoubleClick: (event) => { event.stopPropagation(); actions.beginSectionRename(section.id) },
           onContextMenu: (event) => { event.preventDefault(); event.stopPropagation(); openSecMenu('section', event.clientX, event.clientY) },
@@ -476,14 +562,14 @@ function SectionBlock({ section, entries, rowProps, markedUnread, renaming, drop
         h('span', { className: 'bt-sec-chev', 'aria-hidden': true }, h(ChevronRightIcon)),
         section.color ? h('span', { className: 'bt-sec-dot', style: { background: inkFill(section.color) }, 'aria-hidden': true }) : null,
         h('span', { className: 'bt-sec-title' }, section.name),
-        h('span', { className: `bt-sec-count${!section.collapsed ? ' bt-sec-count-hide' : ''}` }, visibleEntries.length),
+        h('span', { className: `bt-sec-count${!collapsed ? ' bt-sec-count-hide' : ''}` }, visibleEntries.length),
         h('span', { className: 'bt-sec-tail' },
-          section.collapsed && botsInSec.length > 0
+          collapsed && botsInSec.length > 0
             ? h('span', { className: 'bt-sec-pile', 'aria-hidden': true },
                 botsInSec.slice(0, 3).map(bot => h('span', { key: bot.id, className: 'bt-sec-pile-item' }, h(BotMark, { bot, size: 18 }))),
                 botsInSec.length > 3 ? h('span', { className: 'bt-sec-pile-more' }, `+${botsInSec.length - 3}`) : null)
             : null,
-          section.collapsed && statusKind
+          collapsed && statusKind
             ? h('span', { className: 'bt-sec-status', 'data-kind': statusKind, 'aria-hidden': true }, statusKind === 'alert' ? '?' : null)
             : null)),
         h('span', { className: 'bt-sec-acts' },
@@ -505,33 +591,90 @@ function SectionBlock({ section, entries, rowProps, markedUnread, renaming, drop
           }, h(DotsIcon)))),
   h('div', {
     className: 'bt-sec-body',
-    inert: section.collapsed ? true : undefined,
-    'aria-hidden': section.collapsed ? true : undefined,
+    inert: collapsed ? true : undefined,
+    'aria-hidden': collapsed ? true : undefined,
   },
     h('div', { className: 'bt-sec-body-in' },
-      entries.map(entry => renderSidebarEntry(entry, rowProps, markedUnread, onDragStart)))))
+      showBody ? entries.map(entry => renderSidebarEntry(entry, rowProps, markedUnread, onDragStart)) : null)))
+}, sameSectionBlock, 'SectionBlock')
+
+const GLIDE_SELECTOR = '[data-bot-id],[data-room-id],[data-agent-id],[data-sec-id]'
+
+function readListTops(list) {
+  const next = new Map()
+  const rows = list.querySelectorAll(GLIDE_SELECTOR)
+  const visible = []
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]
+    if (row.closest?.('[aria-hidden="true"]')) continue
+    const id = row.dataset.secId ? `sec:${row.dataset.secId}` : (row.dataset.botId ?? row.dataset.roomId ?? row.dataset.agentId)
+    // offsetTop ignores transforms, so a glide in flight does not skew the next one.
+    const top = row.offsetTop
+    next.set(id, top)
+    visible.push({ row, id, top })
+  }
+  return { next, visible }
 }
 
-function useListGlide(listRef, layout, key) {
-  const tops = useRef({ layout, map: new Map() })
+// Glides rows strictly on genuine order/membership changes (`orderKey`), batching all
+// `offsetTop` reads before any `row.animate` writes so layout never thrashes. Section
+// collapse/expand (`foldKey`) is already driven by CSS `grid-template-rows` and skips
+// synchronous reflows and WAAPI layers completely, passively re-seeding cached offsets
+// once the fold transition settles (#2251).
+function useListGlide(listRef, layout, orderKey, foldKey) {
+  const tops = useRef({ layout, orderKey: null, foldKey, map: new Map() })
   useLayoutEffect(() => {
     const list = listRef.current
     if (!list) return
-    const next = new Map()
-    const still = reducedMotion() || tops.current.layout !== layout
-    for (const row of list.querySelectorAll('[data-bot-id],[data-room-id],[data-agent-id],[data-sec-id]')) {
-      if (row.closest?.('[aria-hidden="true"]')) continue
-      const id = row.dataset.secId ? `sec:${row.dataset.secId}` : (row.dataset.botId ?? row.dataset.roomId ?? row.dataset.agentId)
-      // offsetTop ignores transforms, so a glide in flight does not skew the next one.
-      const top = row.offsetTop
-      next.set(id, top)
-      const before = tops.current.map.get(id)
-      if (!still && before !== undefined && Math.abs(before - top) > 0.5) {
-        row.animate([{ transform: `translateY(${before - top}px)` }, { transform: 'none' }], SPRING_GLIDE)
+    if (reducedMotion()) {
+      tops.current = { layout, orderKey, foldKey, map: new Map() }
+      return
+    }
+    const prev = tops.current
+    const foldChanged = prev.foldKey !== foldKey
+    const orderChanged = prev.orderKey !== orderKey
+    const layoutChanged = prev.layout !== layout
+    // Pure section fold/unfold: zero offsetTop reads and zero WAAPI animations.
+    if (foldChanged && !orderChanged && !layoutChanged) {
+      prev.foldKey = foldKey
+      prev.map.clear()
+      return
+    }
+    // Phase 1: batch all DOM reads before any animation writes.
+    const { next, visible } = readListTops(list)
+    const still = layoutChanged || foldChanged || prev.map.size === 0
+    const moves = []
+    if (!still) {
+      for (let i = 0; i < visible.length; i += 1) {
+        const { row, id, top } = visible[i]
+        const before = prev.map.get(id)
+        if (before !== undefined && Math.abs(before - top) > 0.5) {
+          moves.push({ row, dy: before - top })
+        }
       }
     }
-    tops.current = { layout, map: next }
-  }, [layout, key])
+    tops.current = { layout, orderKey, foldKey, map: next }
+    // Phase 2: issue all WAAPI animations after reads complete.
+    for (let i = 0; i < moves.length; i += 1) {
+      moves[i].row.animate([{ transform: `translateY(${moves[i].dy}px)` }, { transform: 'none' }], SPRING_GLIDE)
+    }
+  }, [layout, orderKey, foldKey])
+
+  // After a section fold/unfold transition settles, passively re-seed offsets (read-only)
+  // so subsequent genuine row reorders still glide smoothly.
+  const settledFold = useRef(foldKey)
+  useEffect(() => {
+    if (settledFold.current === foldKey) return undefined
+    settledFold.current = foldKey
+    if (reducedMotion()) return undefined
+    const timer = setTimeout(() => {
+      const list = listRef.current
+      if (!list || reducedMotion()) return
+      const { next } = readListTops(list)
+      tops.current.map = next
+    }, SPRING_SHAPE.duration + 32)
+    return () => clearTimeout(timer)
+  }, [layout, foldKey])
 }
 
 // In the Bot view the left column is ours, drawn on <body> over the shell's
@@ -628,50 +771,74 @@ export function TeamSidebar(props) {
       ...(roster.agents ?? []).map(agent => ({ kind: 'agent', item: agent, at: Math.max(0, ...agent.sessions.map(id => stamps[id] ?? 0)) || agent.createdAt })),
     ]
     return entries.sort((a, b) => Number(Boolean(b.item.pinned)) - Number(Boolean(a.item.pinned)) || b.at - a.at)
-  }, [roster, updated])
+  }, [roster.bots, roster.mainBotId, roster.rooms, roster.agents, updated])
   const sections = useMemo(() => {
-    const sections = roster.sections ?? []
-    return sectionFolds ? sections.map(section => {
+    const base = roster.sections ?? EMPTY_ENTRIES
+    if (!sectionFolds) return base
+    let changed = false
+    const mapped = base.map((section) => {
       const collapsed = sectionCollapsed(section, sectionFolds)
-      return collapsed === section.collapsed ? section : { ...section, collapsed }
-    }) : sections
+      if (Boolean(collapsed) === Boolean(section.collapsed)) return section
+      changed = true
+      return { ...section, collapsed }
+    })
+    return changed ? mapped : base
   }, [roster.sections, sectionFolds])
-  const sectionSet = useMemo(() => new Set(sections.map(sec => sec.id)), [sections])
+  const sectionIdKey = useMemo(() => sections.map(sec => sec.id).join('\0'), [sections])
+  const sectionSet = useMemo(() => new Set(sections.map(sec => sec.id)), [sectionIdKey])
   const ungrouped = useMemo(
     () => order.filter(entry => !entry.item.sectionId || !sectionSet.has(entry.item.sectionId)),
     [order, sectionSet],
   )
+  const entriesBySection = useMemo(() => {
+    const map = new Map()
+    for (let i = 0; i < order.length; i += 1) {
+      const entry = order[i]
+      const secId = entry.item.sectionId
+      if (!secId) continue
+      let list = map.get(secId)
+      if (list === undefined) { list = []; map.set(secId, list) }
+      list.push(entry)
+    }
+    return map
+  }, [order])
   const main = roster.byId[roster.mainBotId]
-  const glideKey = useMemo(
-    () => `${sections.map(s => `${s.id}:${s.collapsed ? 1 : 0}`).join(',')}|${order.map(entry => `${entry.item.id}:${entry.item.sectionId ?? ''}`).join(',')}`,
-    [sections, order],
+  const orderKey = useMemo(
+    () => `${sectionIdKey}|${order.map(entry => `${entry.item.id}:${entry.item.sectionId ?? ''}`).join(',')}`,
+    [sectionIdKey, order],
   )
-  useListGlide(listRef, wideContent, glideKey)
+  const foldKey = useMemo(
+    () => sections.map(s => `${s.id}:${s.collapsed ? 1 : 0}`).join(','),
+    [sections],
+  )
+  useListGlide(listRef, wideContent, orderKey, foldKey)
   useLandOnMainBot(roster, useSessions, actions)
   useReportReady(roster.ready, roster)
   const [dragId, setDragId] = useState(null)
   const [dropTarget, setDropTarget] = useState(null)
+  const dragCtxRef = useRef({ dragId: null, dropTarget: null, sections, actions })
+  dragCtxRef.current = { dragId, dropTarget, sections, actions }
   const onDragStart = useCallback((event, id) => {
     setDragId(id)
     event.dataTransfer?.setData?.('text/plain', id)
     if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
   }, [])
-  const onDragOverSec = (event, secId) => {
-    if (!dragId) return
+  const onDragOverSec = useCallback((event, secId) => {
+    if (!dragCtxRef.current.dragId) return
     event.preventDefault()
-    if (dropTarget !== secId) setDropTarget(secId)
-  }
-  const onDropSec = (event, secId) => {
+    if (dragCtxRef.current.dropTarget !== secId) setDropTarget(secId)
+  }, [])
+  const onDropSec = useCallback((event, secId) => {
     event.preventDefault()
-    const id = dragId
+    const { dragId: id, sections: currentSections, actions: currentActions } = dragCtxRef.current
     setDragId(null)
     setDropTarget(null)
     if (!id) return
-    void Promise.resolve(actions.setFlags(id, { sectionId: secId })).catch(error => actions.reportError(error, 'section'))
-    if (secId && sections.find(s => s.id === secId)?.collapsed) {
-      void Promise.resolve(actions.saveSection({ id: secId, collapsed: false })).catch(() => {})
+    void Promise.resolve(currentActions.setFlags(id, { sectionId: secId })).catch(error => currentActions.reportError(error, 'section'))
+    if (secId && currentSections.find(s => s.id === secId)?.collapsed) {
+      void Promise.resolve(currentActions.saveSection({ id: secId, collapsed: false })).catch(() => {})
     }
-  }
+  }, [])
 
   // Our column pushes the conversation over by what it takes beyond the shell's
   // collapsed track; a drawer floats over the rail's place, so it pushes as much
@@ -1089,7 +1256,27 @@ export function TeamSidebar(props) {
       },
     }
   }, [actions])
-  const rowProps = { roster, actions: rowActions, useSessions, useUi, useBotCompletions: props.useBotCompletions ?? useFalse, useSessionStatus: props.useSessionStatus, useSessionRetainInfo: props.useSessionRetainInfo, useActivity: props.useActivity, useWork: props.useWork, wide: wideContent }
+  const rowRoster = useMemo(() => ({
+    mainBotId: roster.mainBotId,
+    mainBotIds: roster.mainBotIds,
+    byId: roster.byId,
+    roomsById: roster.roomsById,
+    exchangeTurns: roster.exchangeTurns,
+    inbox: roster.inbox,
+  }), [roster.mainBotId, roster.mainBotIds, roster.byId, roster.roomsById, roster.exchangeTurns, roster.inbox])
+  const useBotCompletionsProp = props.useBotCompletions ?? useFalse
+  const rowProps = useMemo(() => ({
+    roster: rowRoster,
+    actions: rowActions,
+    useSessions,
+    useUi,
+    useBotCompletions: useBotCompletionsProp,
+    useSessionStatus: props.useSessionStatus,
+    useSessionRetainInfo: props.useSessionRetainInfo,
+    useActivity: props.useActivity,
+    useWork: props.useWork,
+    wide: wideContent,
+  }), [rowRoster, rowActions, useSessions, useUi, useBotCompletionsProp, props.useSessionStatus, props.useSessionRetainInfo, props.useActivity, props.useWork, wideContent])
   // Typing while the sidebar has focus starts a search.
   const typeToSearch = (event) => {
     if (event.defaultPrevented || event.key.length !== 1 || event.key === ' ' || event.metaKey || event.ctrlKey || event.altKey || event.nativeEvent.isComposing) return
@@ -1162,11 +1349,11 @@ export function TeamSidebar(props) {
       sections.map(section => h(SectionBlock, {
         key: section.id,
         section,
-        entries: order.filter(entry => entry.item.sectionId === section.id),
+        entries: entriesBySection.get(section.id) ?? EMPTY_ENTRIES,
         rowProps,
         markedUnread,
         renaming: renameSection === section.id,
-        dropTarget,
+        isDropTarget: dropTarget === section.id,
         onDragStart,
         onDragOverSec,
         onDropSec,

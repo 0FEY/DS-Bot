@@ -341,10 +341,9 @@ test('a running Bot paused on a tool approval shows "Waiting for your approval",
   // Unanswerable approvals are not the user's (the inbox leaves them out), so nothing marks
   // the Bot, Room, or collapsed Section, even when host activityView() reports 'alert'.
   const room = { id: 'r1', name: 'Ops Room', members: ['coder'], sectionId: 'sec-1', createdAt: 2 }
-  const unanswerable = renderSidebar({
+  const unanswerableProps = {
     bots: [{ ...bot, sectionId: 'sec-1' }],
     rooms: [room],
-    sections: [{ id: 'sec-1', name: 'Ops', collapsed: true }],
     activity: { coder: 'alert' },
     statusMap: new Map([['coder', { running: true }]]),
     work: {
@@ -355,14 +354,22 @@ test('a running Bot paused on a tool approval shows "Waiting for your approval",
         { id: 'a3', botId: 'coder', roomId: 'r1', answerable: false },
       ],
     },
+  }
+  const unanswerableOpen = renderSidebar({
+    ...unanswerableProps,
+    sections: [{ id: 'sec-1', name: 'Ops', collapsed: false }],
   })
-  const [quietRow] = walk(unanswerable, node => node.props?.['data-bot-id'] === 'coder')
-  const [quietRoom] = walk(unanswerable, node => node.props?.['data-room-id'] === 'r1')
+  const [quietRow] = walk(unanswerableOpen, node => node.props?.['data-bot-id'] === 'coder')
+  const [quietRoom] = walk(unanswerableOpen, node => node.props?.['data-room-id'] === 'r1')
   assert.equal(walk(quietRow, node => classes(node).includes('bt-badge-alert')).length, 0)
   assert.equal(walk(quietRow, node => classes(node).includes('bt-row-preview-wait')).length, 0)
   assert.equal(walk(quietRoom, node => classes(node).includes('bt-row-preview-wait')).length, 0)
   assert.equal(walk(quietRoom, node => classes(node).includes('bt-unread-wait')).length, 0)
-  const [secStatus] = walk(unanswerable, node => classes(node).includes('bt-sec-status'))
+  const unanswerableCollapsed = renderSidebar({
+    ...unanswerableProps,
+    sections: [{ id: 'sec-1', name: 'Ops', collapsed: true }],
+  })
+  const [secStatus] = walk(unanswerableCollapsed, node => classes(node).includes('bt-sec-status'))
   assert.equal(secStatus?.props?.['data-kind'], 'working')
 })
 
@@ -607,22 +614,24 @@ test('a running DM keeps its working shimmer line even if stale alert activity a
 
 test('browser_handoff and computer_handoff holds surface alert state on BotRow and collapsed SectionBlock, while manual takeovers do not', () => {
   const ops = { id: 'ops', name: 'Ops', sectionId: 'sec-1', createdAt: 1 }
-  const sections = [{ id: 'sec-1', name: 'Ops', collapsed: true }]
+  const openSections = [{ id: 'sec-1', name: 'Ops', collapsed: false }]
+  const collapsedSections = [{ id: 'sec-1', name: 'Ops', collapsed: true }]
 
   // Browser and computer handoffs in the host inbox surface alert on BotRow and collapsed SectionBlock.
   for (const surface of ['browser', 'computer']) {
-    const tree = renderSidebar({
+    const common = {
       bots: [ops],
-      sections,
       rosterExtra: waiting(['handoff', `h-${surface}`, { botId: 'ops', surface }]),
       activity: { ops: 'working' },
       statusMap: new Map([['ops', { running: true }]]),
-    })
-    const [row] = walk(tree, node => node.props?.['data-bot-id'] === 'ops')
+    }
+    const openTree = renderSidebar({ ...common, sections: openSections })
+    const [row] = walk(openTree, node => node.props?.['data-bot-id'] === 'ops')
     assert.equal(walk(row, node => classes(node).includes('bt-badge-alert')).length, 1)
     assert.equal(textOf(walk(row, node => classes(node).includes('bt-row-preview-wait'))[0]), 'Waiting for you')
     assert.equal(walk(row, node => classes(node).includes('bt-unread-wait')).length, 1)
-    const [secStatus] = walk(tree, node => classes(node).includes('bt-sec-status'))
+    const collapsedTree = renderSidebar({ ...common, sections: collapsedSections })
+    const [secStatus] = walk(collapsedTree, node => classes(node).includes('bt-sec-status'))
     assert.equal(secStatus?.props?.['data-kind'], 'alert')
   }
 
@@ -631,11 +640,12 @@ test('browser_handoff and computer_handoff holds surface alert state on BotRow a
     { browserHolds: { ops: { by: 'user', reason: 'takeover', note: 'The user is controlling this browser.' } } },
     { computer: { asks: {}, holds: { ops: { id: 'ch-m', by: 'user', surface: 'computer', reason: 'takeover' } } } },
   ]) {
-    const tree = renderSidebar({ bots: [ops], sections, ...extra })
-    const [row] = walk(tree, node => node.props?.['data-bot-id'] === 'ops')
+    const openTree = renderSidebar({ bots: [ops], sections: openSections, ...extra })
+    const [row] = walk(openTree, node => node.props?.['data-bot-id'] === 'ops')
     assert.equal(walk(row, node => classes(node).includes('bt-badge-alert')).length, 0)
     assert.equal(walk(row, node => classes(node).includes('bt-row-preview-wait')).length, 0)
-    assert.equal(walk(tree, node => classes(node).includes('bt-sec-status')).length, 0)
+    const collapsedTree = renderSidebar({ bots: [ops], sections: collapsedSections, ...extra })
+    assert.equal(walk(collapsedTree, node => classes(node).includes('bt-sec-status')).length, 0)
   }
 
   // Priority: earlier blocking question in the inbox takes precedence over a later handoff.

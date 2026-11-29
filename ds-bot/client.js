@@ -23708,6 +23708,94 @@ function maskOf(shape) {
 var DEFAULT_MASK = maskOf(FALLBACK_SHAPE);
 
 // src/client/sources.js
+var unsharedRosters = /* @__PURE__ */ new WeakSet();
+function isPlainObject(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+function deepEqual(a, b2) {
+  if (Object.is(a, b2)) return true;
+  if (a === null || b2 === null || typeof a !== "object" || typeof b2 !== "object") return false;
+  const isArrA = Array.isArray(a);
+  if (isArrA !== Array.isArray(b2)) return false;
+  if (isArrA) {
+    if (a.length !== b2.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepEqual(a[i], b2[i])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b2);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i];
+    if (!Object.hasOwn(b2, key) || !deepEqual(a[key], b2[key])) return false;
+  }
+  return true;
+}
+function sameShallowRecord(a, b2) {
+  if (a === b2) return true;
+  if (!a || !b2 || typeof a !== "object" || typeof b2 !== "object") return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b2);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i];
+    if (!Object.hasOwn(b2, key) || !Object.is(a[key], b2[key])) return false;
+  }
+  return true;
+}
+function shareListById(nextList, prevList, prevMap) {
+  const list = Array.isArray(nextList) ? nextList : [];
+  if (!Array.isArray(prevList)) return list;
+  if (list.length === 0 && prevList.length === 0) return prevList;
+  let lookup = prevMap;
+  if (!lookup) {
+    lookup = /* @__PURE__ */ new Map();
+    for (let i = 0; i < prevList.length; i += 1) {
+      const entry = prevList[i];
+      if (entry && entry.id !== void 0) lookup.set(entry.id, entry);
+    }
+  }
+  let sameOrder = list.length === prevList.length;
+  const out = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    const prevItem = item && item.id !== void 0 ? lookup instanceof Map ? lookup.get(item.id) : lookup[item.id] : void 0;
+    const shared2 = prevItem !== void 0 && deepEqual(item, prevItem) ? prevItem : item;
+    out.push(shared2);
+    if (sameOrder && shared2 !== prevList[i]) sameOrder = false;
+  }
+  return sameOrder ? prevList : out;
+}
+function shareValue(nextVal, prevVal) {
+  if (Object.is(nextVal, prevVal)) return prevVal;
+  if (prevVal === void 0 || prevVal === null || nextVal === null || typeof nextVal !== "object" || typeof prevVal !== "object") {
+    return nextVal;
+  }
+  if (Array.isArray(nextVal) || Array.isArray(prevVal)) {
+    return deepEqual(nextVal, prevVal) ? prevVal : nextVal;
+  }
+  if (!isPlainObject(nextVal) || !isPlainObject(prevVal)) {
+    return nextVal;
+  }
+  const keysNext = Object.keys(nextVal);
+  const keysPrev = Object.keys(prevVal);
+  let same2 = keysNext.length === keysPrev.length;
+  const out = {};
+  for (let i = 0; i < keysNext.length; i += 1) {
+    const key = keysNext[i];
+    if (Object.hasOwn(prevVal, key) && deepEqual(nextVal[key], prevVal[key])) {
+      out[key] = prevVal[key];
+    } else {
+      out[key] = nextVal[key];
+      same2 = false;
+    }
+  }
+  return same2 ? prevVal : out;
+}
 function createSource(initial) {
   let value = initial;
   const listeners3 = /* @__PURE__ */ new Set();
@@ -23720,7 +23808,11 @@ function createSource(initial) {
       };
     },
     set(next) {
-      const resolved = typeof next === "function" ? next(value) : next;
+      let resolved = typeof next === "function" ? next(value) : next;
+      if (resolved === value) return;
+      if (typeof resolved === "object" && resolved !== null && unsharedRosters.has(resolved) && value && typeof value === "object" && value.ready === true) {
+        resolved = indexRoster(resolved, value);
+      }
       if (resolved === value) return;
       value = resolved;
       for (const listener of [...listeners3]) listener();
@@ -23730,23 +23822,48 @@ function createSource(initial) {
 var EMPTY_ROSTER = { revision: -1, mainBotId: null, mainBotIds: [], bots: [], rooms: [], agents: [], sections: [], exchangeTurns: {}, questions: {}, views: {}, btwCards: {}, sideChats: {}, learning: {}, secrets: [], capabilities: [], capabilityStatuses: {}, phone: null, secretRequests: {}, connectorRequests: {}, mailRequests: {}, models: [], defaultModel: null, modelsKey: null, prefs: {}, byId: {}, roomsById: {}, agentsById: {}, agentOf: {}, ready: false };
 var isMainOf = (roster, id) => id !== void 0 && (roster.mainBotIds ?? []).includes(id);
 var sectionCollapsed = (section, sectionFolds) => sectionFolds?.[section.id] ?? section.collapsed;
-function indexRoster(value) {
-  const byId = {};
-  for (const bot of value.bots ?? []) {
+var DERIVED_KEYS = /* @__PURE__ */ new Set(["bots", "rooms", "agents", "sections", "byId", "roomsById", "agentsById", "agentOf", "ready"]);
+function indexRoster(value, prev) {
+  const hasPrev = prev !== null && prev !== void 0 && typeof prev === "object";
+  const bots = hasPrev ? shareListById(value.bots, prev.bots, prev.byId) : value.bots ?? [];
+  const rooms = hasPrev ? shareListById(value.rooms, prev.rooms, prev.roomsById) : value.rooms ?? [];
+  const agents = hasPrev ? shareListById(value.agents, prev.agents, prev.agentsById) : value.agents ?? [];
+  const sections = hasPrev ? shareListById(value.sections, prev.sections) : value.sections ?? [];
+  let byId = {};
+  for (const bot of bots) {
     const tasks = (bot.tasks ?? []).flatMap((task) => [task.sessionId, ...task.parts ?? []]);
     for (const id of [...bot.parts ?? [], ...tasks, bot.sessionId ?? bot.id, bot.id]) byId[id] = bot;
   }
-  const roomsById = {};
-  for (const room2 of value.rooms ?? []) {
+  if (hasPrev && prev.byId && sameShallowRecord(byId, prev.byId)) byId = prev.byId;
+  let roomsById = {};
+  for (const room2 of rooms) {
     for (const id of [room2.id, room2.sessionId, ...room2.ownParts ?? []]) roomsById[id] = room2;
   }
-  const agentsById = {};
-  const agentOf = {};
-  for (const agent of value.agents ?? []) {
+  if (hasPrev && prev.roomsById && sameShallowRecord(roomsById, prev.roomsById)) roomsById = prev.roomsById;
+  let agentsById = {};
+  let agentOf = {};
+  for (const agent of agents) {
     agentsById[agent.id] = agent;
     for (const sessionId of agent.sessions ?? []) agentOf[sessionId] = agent.id;
   }
-  return { ...value, bots: value.bots ?? [], rooms: value.rooms ?? [], agents: value.agents ?? [], sections: value.sections ?? [], byId, roomsById, agentsById, agentOf, ready: true };
+  if (hasPrev && prev.agentsById && sameShallowRecord(agentsById, prev.agentsById)) agentsById = prev.agentsById;
+  if (hasPrev && prev.agentOf && sameShallowRecord(agentOf, prev.agentOf)) agentOf = prev.agentOf;
+  const out = {};
+  for (const key of Object.keys(value)) {
+    if (DERIVED_KEYS.has(key)) continue;
+    out[key] = hasPrev && Object.hasOwn(prev, key) ? shareValue(value[key], prev[key]) : value[key];
+  }
+  out.bots = bots;
+  out.rooms = rooms;
+  out.agents = agents;
+  out.sections = sections;
+  out.byId = byId;
+  out.roomsById = roomsById;
+  out.agentsById = agentsById;
+  out.agentOf = agentOf;
+  out.ready = true;
+  if (!hasPrev) unsharedRosters.add(out);
+  return out;
 }
 function isAgentSession(roster, cache, sessionId) {
   if (sessionId === void 0 || sessionId === null || sessionId === "") return false;
@@ -55995,6 +56112,7 @@ var nameIfCut = (event) => {
 var useFalse2 = () => false;
 var useEmptyArrayJson = () => "[]";
 var useNullJson = () => "null";
+var EMPTY_ENTRIES = Object.freeze([]);
 var useGroupWork = (useWork, pick2) => {
   const useReadWork = useWork ?? useEmptyArrayJson;
   const raw = useReadWork((work) => JSON.stringify(pick2(work.rooms ?? {})));
@@ -56011,7 +56129,7 @@ var sameBotRow = (a, b2) => a.bot === b2.bot && a.wide === b2.wide && a.marked =
 var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCompletions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, wide, marked: marked2, onDragStart }) {
   const id = bot.id;
   const part = currentPart(bot);
-  const preview = useSessions((list) => previewOf(list, part, roster.exchangeTurns[part]));
+  const preview = useSessions((list) => previewOf(list, part, roster.exchangeTurns?.[part]));
   const completionUnread = useBotCompletions((unread2) => unread2[part] === true);
   const running = useSessionStatus((map) => map.get(part)?.running === true);
   const active = useSessionRetainInfo(part, (info) => (info?.retainedBy?.mainView ?? 0) > 0);
@@ -56210,7 +56328,8 @@ function AgentSessionRow({ session, agent, actions, renaming, index }) {
     (0, import_react47.createElement)("span", { className: "bt-agent-sub-time" }, session.at > 0 ? relativeShort(session.at) : "")
   );
 }
-function AgentRow({ agent, actions, useSessions, useSessionStatus, useUi, wide, marked: marked2, onDragStart }) {
+var sameAgentRow = (a, b2) => a.agent === b2.agent && a.wide === b2.wide && a.marked === b2.marked && a.actions === b2.actions && a.onDragStart === b2.onDragStart && a.useSessions === b2.useSessions && a.useSessionStatus === b2.useSessionStatus && a.useUi === b2.useUi;
+var AgentRow = memo(function AgentRow2({ agent, actions, useSessions, useSessionStatus, useUi, wide, marked: marked2, onDragStart }) {
   const info = useSessions((list) => JSON.stringify(agent.sessions.map((id) => {
     const row = list.byId[id];
     return {
@@ -56299,12 +56418,21 @@ function AgentRow({ agent, actions, useSessions, useSessionStatus, useUi, wide, 
       )
     ) : null
   );
-}
+}, sameAgentRow, "AgentRow");
 function renderSidebarEntry(entry, rowProps, markedUnread, onDragStart) {
   return entry.kind === "bot" ? (0, import_react47.createElement)(BotRow, { key: entry.item.id, ...rowProps, bot: entry.item, marked: markedUnread[entry.item.id] === true, onDragStart }) : entry.kind === "room" ? (0, import_react47.createElement)(RoomRow, { key: entry.item.id, ...rowProps, room: entry.item, marked: markedUnread[entry.item.id] === true, onDragStart }) : (0, import_react47.createElement)(AgentRow, { key: entry.item.id, ...rowProps, agent: entry.item, marked: markedUnread[entry.item.id] === true, onDragStart });
 }
 var entrySessionIds = (entry) => entry.kind === "bot" ? [currentPart(entry.item)] : entry.kind === "room" ? [entry.item.sessionId ?? entry.item.id] : entry.item.sessions ?? [];
-function SectionBlock({ section, entries: entries2, rowProps, markedUnread, renaming, dropTarget, onDragStart, onDragOverSec, onDropSec }) {
+function sameMarkedForEntries(a, b2, entries2) {
+  if (a === b2) return true;
+  for (let i = 0; i < entries2.length; i += 1) {
+    const id = entries2[i].item.id;
+    if (a?.[id] === true !== (b2?.[id] === true)) return false;
+  }
+  return true;
+}
+var sameSectionBlock = (a, b2) => a.section === b2.section && a.entries === b2.entries && a.rowProps === b2.rowProps && a.renaming === b2.renaming && a.isDropTarget === b2.isDropTarget && a.onDragStart === b2.onDragStart && a.onDragOverSec === b2.onDragOverSec && a.onDropSec === b2.onDropSec && sameMarkedForEntries(a.markedUnread, b2.markedUnread, a.entries);
+var SectionBlock = memo(function SectionBlock2({ section, entries: entries2, rowProps, markedUnread, renaming, isDropTarget, onDragStart, onDragOverSec, onDropSec }) {
   const { roster, actions, useSessions, useBotCompletions, useSessionStatus, useWork, wide } = rowProps;
   const input = (0, import_react47.useRef)(null);
   (0, import_react47.useLayoutEffect)(() => {
@@ -56312,7 +56440,23 @@ function SectionBlock({ section, entries: entries2, rowProps, markedUnread, rena
     input.current?.focus();
     input.current?.select();
   }, [renaming]);
-  const visibleEntries = entries2.filter((entry) => !entry.item.hidden || entry.kind === "bot" && isMainOf(roster, entry.item.id));
+  const collapsed = Boolean(section.collapsed);
+  const expanded = !collapsed;
+  const [bodyMounted, setBodyMounted] = (0, import_react47.useState)(expanded);
+  (0, import_react47.useEffect)(() => {
+    if (expanded) {
+      setBodyMounted(true);
+      return void 0;
+    }
+    if (!bodyMounted) return void 0;
+    const timer2 = setTimeout(() => setBodyMounted(false), reducedMotion() ? 0 : SPRING_SHAPE.duration);
+    return () => clearTimeout(timer2);
+  }, [expanded, bodyMounted]);
+  const showBody = expanded || bodyMounted;
+  const visibleEntries = (0, import_react47.useMemo)(
+    () => entries2.filter((entry) => !entry.item.hidden || entry.kind === "bot" && isMainOf(roster, entry.item.id)),
+    [entries2, roster.mainBotIds]
+  );
   const botsInSec = (0, import_react47.useMemo)(() => {
     const seen = /* @__PURE__ */ new Set();
     const list = [];
@@ -56334,42 +56478,75 @@ function SectionBlock({ section, entries: entries2, rowProps, markedUnread, rena
     }
     return list;
   }, [visibleEntries, roster.byId]);
+  const hasHidden = (0, import_react47.useMemo)(() => entries2.some((entry) => entry.item.hidden), [entries2]);
   const sessionIds = (0, import_react47.useMemo)(() => entries2.flatMap(entrySessionIds), [entries2]);
-  const activeSession = useSessions((list) => sessionIds.find((id) => (list.byId[id]?.retainedBy?.mainView ?? 0) > 0) ?? "");
+  const trackActive = collapsed || hasHidden;
+  const activeSession = useSessions((list) => trackActive ? sessionIds.find((id) => (list.byId[id]?.retainedBy?.mainView ?? 0) > 0) ?? "" : "");
   const activeEntry = (0, import_react47.useMemo)(() => {
-    if (activeSession === "") return void 0;
+    if (!trackActive || activeSession === "") return void 0;
     return entries2.find((entry) => entry.kind === "bot" ? currentPart(entry.item) === activeSession : entry.kind === "room" ? (entry.item.sessionId ?? entry.item.id) === activeSession : (entry.item.sessions ?? []).includes(activeSession));
-  }, [entries2, activeSession]);
-  const shownEntries = (0, import_react47.useMemo)(() => entries2.filter((entry) => !entry.item.hidden || entry === activeEntry || entry.kind === "bot" && isMainOf(roster, entry.item.id)), [entries2, activeEntry, roster]);
+  }, [entries2, activeSession, trackActive]);
+  const activeForHidden = hasHidden ? activeEntry : void 0;
+  const mainBotIdsForHidden = hasHidden ? roster.mainBotIds : void 0;
+  const shownEntries = (0, import_react47.useMemo)(() => hasHidden ? entries2.filter((entry) => !entry.item.hidden || entry === activeForHidden || entry.kind === "bot" && (mainBotIdsForHidden ?? []).includes(entry.item.id)) : entries2, [entries2, hasHidden, activeForHidden, mainBotIdsForHidden]);
   const shownSessionIds = (0, import_react47.useMemo)(() => shownEntries.flatMap(entrySessionIds), [shownEntries]);
   const shownBotParts = (0, import_react47.useMemo)(
     () => new Set(shownEntries.filter((entry) => entry.kind === "bot").map((entry) => currentPart(entry.item))),
     [shownEntries]
   );
-  const statusBits = useSessionStatus((map) => JSON.stringify(shownSessionIds.map((id) => [
-    id,
-    map.get(id)?.running === true ? 1 : 0,
-    !shownBotParts.has(id) && map.get(id)?.completionUnread === true || map.get(id)?.pendingInteraction !== void 0 ? 1 : 0
-  ])));
+  const shownBotIds = (0, import_react47.useMemo)(
+    () => new Set(shownEntries.filter((entry) => entry.kind === "bot").map((entry) => entry.item.id)),
+    [shownEntries]
+  );
+  const shownRoomIds = (0, import_react47.useMemo)(
+    () => new Set(shownEntries.filter((entry) => entry.kind === "room").map((entry) => entry.item.id)),
+    [shownEntries]
+  );
+  const statusMask = useSessionStatus((map) => {
+    if (!collapsed) return 0;
+    let mask = 0;
+    for (let i = 0; i < shownSessionIds.length; i += 1) {
+      const id = shownSessionIds[i];
+      const info = map.get(id);
+      if (!info) continue;
+      if (info.running === true) mask |= 1;
+      if (id !== activeSession && (!shownBotParts.has(id) && info.completionUnread === true || info.pendingInteraction !== void 0)) mask |= 2;
+      if (mask === 3) break;
+    }
+    return mask;
+  });
   const useReadSectionWork = useWork ?? useFalse2;
   const hasRoomWork = useReadSectionWork((work) => {
-    const botIds = new Set(shownEntries.filter((e) => e.kind === "bot").map((e) => e.item.id));
-    const roomIds = new Set(shownEntries.filter((e) => e.kind === "room").map((e) => e.item.id));
-    return Object.entries(work.rooms ?? {}).some(([rId, list]) => roomIds.has(rId) && list.some((e) => e.botId !== void 0) || list.some((e) => botIds.has(e.botId)));
+    if (!collapsed) return false;
+    const rooms = work.rooms;
+    if (!rooms) return false;
+    for (const [rId, list] of Object.entries(rooms)) {
+      if (shownRoomIds.has(rId) && list.some((e) => e.botId !== void 0)) return true;
+      if (list.some((e) => shownBotIds.has(e.botId))) return true;
+    }
+    return false;
   });
-  const parsedStatuses = JSON.parse(statusBits);
-  const hasAlert = shownEntries.some((entry) => (entry.kind === "bot" || entry.kind === "room") && waitsOf(roster, entry.kind === "bot" ? { botId: entry.item.id } : { roomId: entry.item.id }).any);
-  const hasWorking = hasRoomWork || parsedStatuses.some(([, run2]) => run2 === 1);
   const useReadSectionBotCompletions = useBotCompletions ?? useFalse2;
-  const hasBotUnread = useReadSectionBotCompletions((unread) => [...shownBotParts].some((id) => id !== activeSession && unread[id] === true));
-  const hasUnread = hasBotUnread || parsedStatuses.some(([id, , unread]) => unread === 1 && id !== activeSession) || shownEntries.some((entry) => markedUnread[entry.item.id] === true && entry !== activeEntry);
-  const statusKind = hasAlert ? "alert" : hasWorking ? "working" : hasUnread ? "unread" : null;
+  const hasBotUnread = useReadSectionBotCompletions((unread) => {
+    if (!collapsed) return false;
+    for (const id of shownBotParts) {
+      if (id !== activeSession && unread[id] === true) return true;
+    }
+    return false;
+  });
+  let statusKind = null;
+  if (collapsed) {
+    const hasAlert = shownEntries.some((entry) => (entry.kind === "bot" || entry.kind === "room") && waitsOf(roster, entry.kind === "bot" ? { botId: entry.item.id } : { roomId: entry.item.id }).any);
+    const hasWorking = hasRoomWork || (statusMask & 1) !== 0;
+    const hasUnread = hasBotUnread || (statusMask & 2) !== 0 || shownEntries.some((entry) => markedUnread[entry.item.id] === true && entry !== activeEntry);
+    statusKind = hasAlert ? "alert" : hasWorking ? "working" : hasUnread ? "unread" : null;
+  }
   const toggle = () => {
-    void Promise.resolve(actions.saveSection({ id: section.id, collapsed: !section.collapsed })).catch((error) => actions.reportError(error, "section"));
+    void Promise.resolve(actions.saveSection({ id: section.id, collapsed: !collapsed })).catch((error) => actions.reportError(error, "section"));
   };
   const openSecMenu = (kind, x, y) => actions.openMenu({ kind, id: section.id, x, y });
   if (!wide) {
-    if (section.collapsed) {
+    if (collapsed) {
       const folderRoom = { id: section.id, name: section.name, members: botsInSec.map((bot) => bot.id) };
       return (0, import_react47.createElement)(
         "div",
@@ -56420,8 +56597,8 @@ function SectionBlock({ section, entries: entries2, rowProps, markedUnread, rena
     {
       className: "bt-sec",
       "data-sec-id": section.id,
-      "data-collapsed": section.collapsed ? "true" : "false",
-      "data-drop": dropTarget === section.id ? "true" : void 0,
+      "data-collapsed": collapsed ? "true" : "false",
+      "data-drop": isDropTarget ? "true" : void 0,
       onDragOver: onDragOverSec ? (event) => onDragOverSec(event, section.id) : void 0,
       onDrop: onDropSec ? (event) => onDropSec(event, section.id) : void 0
     },
@@ -56448,7 +56625,7 @@ function SectionBlock({ section, entries: entries2, rowProps, markedUnread, rena
         {
           type: "button",
           className: "bt-sec-head",
-          "aria-expanded": !section.collapsed,
+          "aria-expanded": !collapsed,
           onClick: toggle,
           onDoubleClick: (event) => {
             event.stopPropagation();
@@ -56463,17 +56640,17 @@ function SectionBlock({ section, entries: entries2, rowProps, markedUnread, rena
         (0, import_react47.createElement)("span", { className: "bt-sec-chev", "aria-hidden": true }, (0, import_react47.createElement)(ChevronRightIcon)),
         section.color ? (0, import_react47.createElement)("span", { className: "bt-sec-dot", style: { background: inkFill(section.color) }, "aria-hidden": true }) : null,
         (0, import_react47.createElement)("span", { className: "bt-sec-title" }, section.name),
-        (0, import_react47.createElement)("span", { className: `bt-sec-count${!section.collapsed ? " bt-sec-count-hide" : ""}` }, visibleEntries.length),
+        (0, import_react47.createElement)("span", { className: `bt-sec-count${!collapsed ? " bt-sec-count-hide" : ""}` }, visibleEntries.length),
         (0, import_react47.createElement)(
           "span",
           { className: "bt-sec-tail" },
-          section.collapsed && botsInSec.length > 0 ? (0, import_react47.createElement)(
+          collapsed && botsInSec.length > 0 ? (0, import_react47.createElement)(
             "span",
             { className: "bt-sec-pile", "aria-hidden": true },
             botsInSec.slice(0, 3).map((bot) => (0, import_react47.createElement)("span", { key: bot.id, className: "bt-sec-pile-item" }, (0, import_react47.createElement)(BotMark, { bot, size: 18 }))),
             botsInSec.length > 3 ? (0, import_react47.createElement)("span", { className: "bt-sec-pile-more" }, `+${botsInSec.length - 3}`) : null
           ) : null,
-          section.collapsed && statusKind ? (0, import_react47.createElement)("span", { className: "bt-sec-status", "data-kind": statusKind, "aria-hidden": true }, statusKind === "alert" ? "?" : null) : null
+          collapsed && statusKind ? (0, import_react47.createElement)("span", { className: "bt-sec-status", "data-kind": statusKind, "aria-hidden": true }, statusKind === "alert" ? "?" : null) : null
         )
       ),
       (0, import_react47.createElement)(
@@ -56507,36 +56684,80 @@ function SectionBlock({ section, entries: entries2, rowProps, markedUnread, rena
       "div",
       {
         className: "bt-sec-body",
-        inert: section.collapsed ? true : void 0,
-        "aria-hidden": section.collapsed ? true : void 0
+        inert: collapsed ? true : void 0,
+        "aria-hidden": collapsed ? true : void 0
       },
       (0, import_react47.createElement)(
         "div",
         { className: "bt-sec-body-in" },
-        entries2.map((entry) => renderSidebarEntry(entry, rowProps, markedUnread, onDragStart))
+        showBody ? entries2.map((entry) => renderSidebarEntry(entry, rowProps, markedUnread, onDragStart)) : null
       )
     )
   );
+}, sameSectionBlock, "SectionBlock");
+var GLIDE_SELECTOR = "[data-bot-id],[data-room-id],[data-agent-id],[data-sec-id]";
+function readListTops(list) {
+  const next = /* @__PURE__ */ new Map();
+  const rows2 = list.querySelectorAll(GLIDE_SELECTOR);
+  const visible = [];
+  for (let i = 0; i < rows2.length; i += 1) {
+    const row = rows2[i];
+    if (row.closest?.('[aria-hidden="true"]')) continue;
+    const id = row.dataset.secId ? `sec:${row.dataset.secId}` : row.dataset.botId ?? row.dataset.roomId ?? row.dataset.agentId;
+    const top = row.offsetTop;
+    next.set(id, top);
+    visible.push({ row, id, top });
+  }
+  return { next, visible };
 }
-function useListGlide(listRef, layout, key) {
-  const tops = (0, import_react47.useRef)({ layout, map: /* @__PURE__ */ new Map() });
+function useListGlide(listRef, layout, orderKey, foldKey) {
+  const tops = (0, import_react47.useRef)({ layout, orderKey: null, foldKey, map: /* @__PURE__ */ new Map() });
   (0, import_react47.useLayoutEffect)(() => {
     const list = listRef.current;
     if (!list) return;
-    const next = /* @__PURE__ */ new Map();
-    const still = reducedMotion() || tops.current.layout !== layout;
-    for (const row of list.querySelectorAll("[data-bot-id],[data-room-id],[data-agent-id],[data-sec-id]")) {
-      if (row.closest?.('[aria-hidden="true"]')) continue;
-      const id = row.dataset.secId ? `sec:${row.dataset.secId}` : row.dataset.botId ?? row.dataset.roomId ?? row.dataset.agentId;
-      const top = row.offsetTop;
-      next.set(id, top);
-      const before = tops.current.map.get(id);
-      if (!still && before !== void 0 && Math.abs(before - top) > 0.5) {
-        row.animate([{ transform: `translateY(${before - top}px)` }, { transform: "none" }], SPRING_GLIDE);
+    if (reducedMotion()) {
+      tops.current = { layout, orderKey, foldKey, map: /* @__PURE__ */ new Map() };
+      return;
+    }
+    const prev = tops.current;
+    const foldChanged = prev.foldKey !== foldKey;
+    const orderChanged = prev.orderKey !== orderKey;
+    const layoutChanged = prev.layout !== layout;
+    if (foldChanged && !orderChanged && !layoutChanged) {
+      prev.foldKey = foldKey;
+      prev.map.clear();
+      return;
+    }
+    const { next, visible } = readListTops(list);
+    const still = layoutChanged || foldChanged || prev.map.size === 0;
+    const moves = [];
+    if (!still) {
+      for (let i = 0; i < visible.length; i += 1) {
+        const { row, id, top } = visible[i];
+        const before = prev.map.get(id);
+        if (before !== void 0 && Math.abs(before - top) > 0.5) {
+          moves.push({ row, dy: before - top });
+        }
       }
     }
-    tops.current = { layout, map: next };
-  }, [layout, key]);
+    tops.current = { layout, orderKey, foldKey, map: next };
+    for (let i = 0; i < moves.length; i += 1) {
+      moves[i].row.animate([{ transform: `translateY(${moves[i].dy}px)` }, { transform: "none" }], SPRING_GLIDE);
+    }
+  }, [layout, orderKey, foldKey]);
+  const settledFold = (0, import_react47.useRef)(foldKey);
+  (0, import_react47.useEffect)(() => {
+    if (settledFold.current === foldKey) return void 0;
+    settledFold.current = foldKey;
+    if (reducedMotion()) return void 0;
+    const timer2 = setTimeout(() => {
+      const list = listRef.current;
+      if (!list || reducedMotion()) return;
+      const { next } = readListTops(list);
+      tops.current.map = next;
+    }, SPRING_SHAPE.duration + 32);
+    return () => clearTimeout(timer2);
+  }, [layout, foldKey]);
 }
 function LeftColumn({ columnRef, mode, width, onGrip, leaving, children }) {
   return (0, import_react_dom10.createPortal)((0, import_react47.createElement)(
@@ -56619,51 +56840,78 @@ function TeamSidebar(props) {
       ...(roster.agents ?? []).map((agent) => ({ kind: "agent", item: agent, at: Math.max(0, ...agent.sessions.map((id) => stamps[id] ?? 0)) || agent.createdAt }))
     ];
     return entries2.sort((a, b2) => Number(Boolean(b2.item.pinned)) - Number(Boolean(a.item.pinned)) || b2.at - a.at);
-  }, [roster, updated]);
+  }, [roster.bots, roster.mainBotId, roster.rooms, roster.agents, updated]);
   const sections = (0, import_react47.useMemo)(() => {
-    const sections2 = roster.sections ?? [];
-    return sectionFolds ? sections2.map((section) => {
+    const base = roster.sections ?? EMPTY_ENTRIES;
+    if (!sectionFolds) return base;
+    let changed = false;
+    const mapped = base.map((section) => {
       const collapsed = sectionCollapsed(section, sectionFolds);
-      return collapsed === section.collapsed ? section : { ...section, collapsed };
-    }) : sections2;
+      if (Boolean(collapsed) === Boolean(section.collapsed)) return section;
+      changed = true;
+      return { ...section, collapsed };
+    });
+    return changed ? mapped : base;
   }, [roster.sections, sectionFolds]);
-  const sectionSet = (0, import_react47.useMemo)(() => new Set(sections.map((sec) => sec.id)), [sections]);
+  const sectionIdKey = (0, import_react47.useMemo)(() => sections.map((sec) => sec.id).join("\0"), [sections]);
+  const sectionSet = (0, import_react47.useMemo)(() => new Set(sections.map((sec) => sec.id)), [sectionIdKey]);
   const ungrouped = (0, import_react47.useMemo)(
     () => order.filter((entry) => !entry.item.sectionId || !sectionSet.has(entry.item.sectionId)),
     [order, sectionSet]
   );
+  const entriesBySection = (0, import_react47.useMemo)(() => {
+    const map = /* @__PURE__ */ new Map();
+    for (let i = 0; i < order.length; i += 1) {
+      const entry = order[i];
+      const secId = entry.item.sectionId;
+      if (!secId) continue;
+      let list = map.get(secId);
+      if (list === void 0) {
+        list = [];
+        map.set(secId, list);
+      }
+      list.push(entry);
+    }
+    return map;
+  }, [order]);
   const main = roster.byId[roster.mainBotId];
-  const glideKey = (0, import_react47.useMemo)(
-    () => `${sections.map((s) => `${s.id}:${s.collapsed ? 1 : 0}`).join(",")}|${order.map((entry) => `${entry.item.id}:${entry.item.sectionId ?? ""}`).join(",")}`,
-    [sections, order]
+  const orderKey = (0, import_react47.useMemo)(
+    () => `${sectionIdKey}|${order.map((entry) => `${entry.item.id}:${entry.item.sectionId ?? ""}`).join(",")}`,
+    [sectionIdKey, order]
   );
-  useListGlide(listRef, wideContent, glideKey);
+  const foldKey = (0, import_react47.useMemo)(
+    () => sections.map((s) => `${s.id}:${s.collapsed ? 1 : 0}`).join(","),
+    [sections]
+  );
+  useListGlide(listRef, wideContent, orderKey, foldKey);
   useLandOnMainBot(roster, useSessions, actions);
   useReportReady(roster.ready, roster);
   const [dragId, setDragId] = (0, import_react47.useState)(null);
   const [dropTarget, setDropTarget] = (0, import_react47.useState)(null);
+  const dragCtxRef = (0, import_react47.useRef)({ dragId: null, dropTarget: null, sections, actions });
+  dragCtxRef.current = { dragId, dropTarget, sections, actions };
   const onDragStart = (0, import_react47.useCallback)((event, id) => {
     setDragId(id);
     event.dataTransfer?.setData?.("text/plain", id);
     if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
   }, []);
-  const onDragOverSec = (event, secId) => {
-    if (!dragId) return;
+  const onDragOverSec = (0, import_react47.useCallback)((event, secId) => {
+    if (!dragCtxRef.current.dragId) return;
     event.preventDefault();
-    if (dropTarget !== secId) setDropTarget(secId);
-  };
-  const onDropSec = (event, secId) => {
+    if (dragCtxRef.current.dropTarget !== secId) setDropTarget(secId);
+  }, []);
+  const onDropSec = (0, import_react47.useCallback)((event, secId) => {
     event.preventDefault();
-    const id = dragId;
+    const { dragId: id, sections: currentSections, actions: currentActions } = dragCtxRef.current;
     setDragId(null);
     setDropTarget(null);
     if (!id) return;
-    void Promise.resolve(actions.setFlags(id, { sectionId: secId })).catch((error) => actions.reportError(error, "section"));
-    if (secId && sections.find((s) => s.id === secId)?.collapsed) {
-      void Promise.resolve(actions.saveSection({ id: secId, collapsed: false })).catch(() => {
+    void Promise.resolve(currentActions.setFlags(id, { sectionId: secId })).catch((error) => currentActions.reportError(error, "section"));
+    if (secId && currentSections.find((s) => s.id === secId)?.collapsed) {
+      void Promise.resolve(currentActions.saveSection({ id: secId, collapsed: false })).catch(() => {
       });
     }
-  };
+  }, []);
   const openWidth = drag?.width ?? frameSnap.sidebarWidth;
   const ourWidth = shown === "rail" ? RAIL_WIDTH : openWidth;
   const pushed = mode === "open" ? openWidth : mode === "hidden" ? 0 : RAIL_WIDTH;
@@ -57049,7 +57297,27 @@ function TeamSidebar(props) {
       }
     };
   }, [actions]);
-  const rowProps = { roster, actions: rowActions, useSessions, useUi, useBotCompletions: props.useBotCompletions ?? useFalse2, useSessionStatus: props.useSessionStatus, useSessionRetainInfo: props.useSessionRetainInfo, useActivity: props.useActivity, useWork: props.useWork, wide: wideContent };
+  const rowRoster = (0, import_react47.useMemo)(() => ({
+    mainBotId: roster.mainBotId,
+    mainBotIds: roster.mainBotIds,
+    byId: roster.byId,
+    roomsById: roster.roomsById,
+    exchangeTurns: roster.exchangeTurns,
+    inbox: roster.inbox
+  }), [roster.mainBotId, roster.mainBotIds, roster.byId, roster.roomsById, roster.exchangeTurns, roster.inbox]);
+  const useBotCompletionsProp = props.useBotCompletions ?? useFalse2;
+  const rowProps = (0, import_react47.useMemo)(() => ({
+    roster: rowRoster,
+    actions: rowActions,
+    useSessions,
+    useUi,
+    useBotCompletions: useBotCompletionsProp,
+    useSessionStatus: props.useSessionStatus,
+    useSessionRetainInfo: props.useSessionRetainInfo,
+    useActivity: props.useActivity,
+    useWork: props.useWork,
+    wide: wideContent
+  }), [rowRoster, rowActions, useSessions, useUi, useBotCompletionsProp, props.useSessionStatus, props.useSessionRetainInfo, props.useActivity, props.useWork, wideContent]);
   const typeToSearch = (event) => {
     if (event.defaultPrevented || event.key.length !== 1 || event.key === " " || event.metaKey || event.ctrlKey || event.altKey || event.nativeEvent.isComposing) return;
     if (event.target instanceof Element && event.target.closest("input,textarea,[contenteditable]")) return;
@@ -57129,11 +57397,11 @@ function TeamSidebar(props) {
       sections.map((section) => (0, import_react47.createElement)(SectionBlock, {
         key: section.id,
         section,
-        entries: order.filter((entry) => entry.item.sectionId === section.id),
+        entries: entriesBySection.get(section.id) ?? EMPTY_ENTRIES,
         rowProps,
         markedUnread,
         renaming: renameSection === section.id,
-        dropTarget,
+        isDropTarget: dropTarget === section.id,
         onDragStart,
         onDragOverSec,
         onDropSec
