@@ -231,14 +231,14 @@ export function install(rt) {
     }
   }
 
-  function referencedConnectorSecrets() {
+  function referencedConnectorSecrets(id) {
     const names = new Set()
     const scan = (raw) => {
       if (typeof raw !== 'string') return
       for (const match of raw.matchAll(/\$DSH_SECRET_([A-Z][A-Z0-9_]*)/g)) names.add(match[1])
     }
     for (const entry of entries()) {
-      if (entry.id === 'mail') continue
+      if (entry.id === 'mail' || id !== undefined && entry.id !== id) continue
       if (state.connectors?.[entry.id] === undefined) continue
       if (entry.auth.kind === 'oauth') names.add(tokenSecretOf(entry.id))
       if (entry.auth.kind === 'key') names.add(keySecretOf(entry.id))
@@ -251,13 +251,16 @@ export function install(rt) {
     return names
   }
 
-  async function reconcile() {
-    if (typeof rt.resolveExternalForBot === 'function') {
-      const names = referencedConnectorSecrets()
-      if (names.size > 0) {
-        await rt.resolveExternalForBot(undefined, { names }).catch(() => {})
-      }
+  async function resolveConnectorSecrets(id) {
+    if (typeof rt.resolveExternalForBot !== 'function') return
+    const names = referencedConnectorSecrets(id)
+    if (names.size > 0) {
+      await rt.resolveExternalForBot(undefined, { names }).catch(() => {})
     }
+  }
+
+  async function reconcile() {
+    await resolveConnectorSecrets()
     for (const id of mounts.keys()) {
       if (!hasCredential(id)) await unmount(id)
     }
@@ -643,6 +646,7 @@ export function install(rt) {
       if (rt.readOnly() !== undefined) return `The connector cannot be retried now. ${rt.readOnly()}`
       if (entry.remote?.url === undefined && entry.custom?.url === undefined) return `${entry.name} is not a remote MCP connector.`
       await rt.loadSecrets()
+      await resolveConnectorSecrets(id)
       if (!hasCredential(id) || statuses.get(id)?.state === 'needs-sign-in') return `${entry.name} needs sign-in. Use request_connector to ask the user to connect it.`
       await remount(id)
       const status = statuses.get(id)
