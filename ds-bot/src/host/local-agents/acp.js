@@ -933,6 +933,9 @@ export class AcpEngine {
       if (effortEvidence !== undefined && !liveEvidenceSuppressed(this.listed.models, configOptions, effortEvidence)) {
         this.listed.models = upsertModelEffortEvidence(this.listed.models, effortEvidence)
       }
+      this.listed.models = pruneSyntheticBaseEntries(this.listed.models, this.listed.configOptions)
+      const cleared = clearedObservedEfforts(this.listed.models, configOptions)
+      if (cleared !== undefined) this.listed.models = cleared
     }
     return this.listed
   }
@@ -1037,7 +1040,12 @@ export class AcpEngine {
 
     // One model needs no walk at all: nothing can differ from it.
     if (candidates.length <= 1) supported = true
-    if (supported && currentEfforts.length > 0 && candidates.some(candidate => candidate.id === currentModelId)) {
+    // Once one switch proved the CLI answers per model, the default model's own
+    // levels count as evidence even when empty: `[]` vs a switched model's list
+    // is exactly the per-model variation that pins unprobed models to `[]`, so a
+    // bare or timed-out switch late in the walk cannot let the shared fallback
+    // flatten a reasoning model's tiers onto the non-reasoning default (#2564).
+    if (supported && candidates.some(candidate => candidate.id === currentModelId)) {
       const current = candidates.find(candidate => candidate.id === currentModelId)
       evidence.push({ modelId: current.id, name: current.name, efforts: currentEfforts })
     }
@@ -1205,6 +1213,9 @@ function upsertModelEffortEvidence(availableModels, { modelId, name, efforts }) 
     return entries
   }
   const entry = entries[index]
+  // The upserted evidence is always DS Bot's own observation, so it must never
+  // overwrite the CLI's native per-model list (same rule as mergeCatalogEntry).
+  if (Array.isArray(entry?._meta?.reasoningEfforts) && entry._meta[OBSERVED_EFFORTS] !== true) return entries
   entries[index] = { ...entry, _meta: { ...entry?._meta, reasoningEfforts: efforts, [OBSERVED_EFFORTS]: true } }
   return entries
 }
@@ -1265,6 +1276,45 @@ function liveEvidenceSuppressed(availableModels, configOptions, { modelId }) {
   return configBases.some(base => groups.has(base))
 }
 
+// A live config update that arrives before the CLI's own variant catalog can add
+// a synthetic bare base entry. Once the `<base>-<tier>` variants themselves are
+// listed, that entry only pollutes the parse as an untiered duplicate, so it is
+// dropped. Native entries never carry the observed flag, and an entry whose
+// variants never arrive is kept — it is the only evidence for that model.
+function pruneSyntheticBaseEntries(availableModels, configOptions) {
+  const entries = Array.isArray(availableModels) ? availableModels : []
+  const thought = configOptionsOf(configOptions ?? [], 'thought_level')
+  const groups = variantGroupsOf(entries, effortVocabulary(thought))
+  if (groups.size === 0) return entries
+  return entries.filter((entry) => {
+    const id = catalogEntryId(entry)
+    return !(entry?._meta?.[OBSERVED_EFFORTS] === true && groups.has(id))
+  })
+}
+
+// A complete live config snapshot — one carrying both the model and the mode
+// select, as a full session/new, session/set_config_option or full update does
+// — that shows no thought_level contradicts earlier observed evidence: the
+// current model has no levels, so its stale observation is cleared to an
+// explicit empty list, which still blocks the shared fallback. A partial update
+// proves nothing, and the CLI's own native efforts are never touched.
+function clearedObservedEfforts(availableModels, configOptions) {
+  if (!Array.isArray(configOptions)) return undefined
+  if (configOptionsOf(configOptions, 'model') === undefined || configOptionsOf(configOptions, 'mode') === undefined) return undefined
+  if (configOptionsOf(configOptions, 'thought_level') !== undefined) return undefined
+  const modelId = scalarValueOf(configOptionsOf(configOptions, 'model')?.currentValue).trim()
+  if (modelId === '') return undefined
+  const entries = Array.isArray(availableModels) ? availableModels : []
+  const index = entries.findIndex(entry => catalogEntryId(entry) === modelId)
+  if (index === -1) return undefined
+  const entry = entries[index]
+  if (entry?._meta?.[OBSERVED_EFFORTS] !== true) return undefined
+  if (!Array.isArray(entry._meta?.reasoningEfforts) || entry._meta.reasoningEfforts.length === 0) return undefined
+  const out = [...entries]
+  out[index] = { ...entry, _meta: { ...entry._meta, reasoningEfforts: [], [OBSERVED_EFFORTS]: true } }
+  return out
+}
+
 function liveModelEffortEvidence(configOptions) {
   const model = configOptionsOf(configOptions ?? [], 'model')
   const thought = configOptionsOf(configOptions ?? [], 'thought_level')
@@ -1281,6 +1331,11 @@ function mergeCatalogEntry(previous, next, { stale = false } = {}) {
   // A write from before the catalog's latest refresh must not push its older
   // level evidence over what a fresher answer already recorded.
   if (stale && Array.isArray(previous?._meta?.reasoningEfforts)) return previous
+  // The CLI's own per-model list is authoritative: DS Bot's observed or probed
+  // evidence may refresh itself, but it can never overwrite a native entry —
+  // a reply that omits availableModels must not let probed tiers widen what
+  // the CLI itself narrowed (Grok's per-model reasoningEfforts, #2564).
+  if (nextMeta[OBSERVED_EFFORTS] === true && Array.isArray(previous?._meta?.reasoningEfforts) && previous._meta[OBSERVED_EFFORTS] !== true) return previous
   const meta = { ...nextMeta, ...previous?._meta, reasoningEfforts: nextMeta.reasoningEfforts }
   if (nextMeta[OBSERVED_EFFORTS] === true) meta[OBSERVED_EFFORTS] = true
   else delete meta[OBSERVED_EFFORTS]

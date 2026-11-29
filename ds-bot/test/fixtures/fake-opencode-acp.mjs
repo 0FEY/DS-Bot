@@ -5,6 +5,7 @@
 //   --variants               the catalog also lists <base>-<tier> variant entries
 //   --refuse-set-config      session/set_config_option fails with -32601
 //   --bare-set-config        session/set_config_option answers a bare {}
+//   --bare-after-first       the second model switch answers a bare {} (late bare acknowledgement)
 //   --exit-on-set-config     the process dies on the first model switch
 //   --slow-set-config        model switches answer after a delay
 //   --count-file <path>      append one line per session/set_config_option
@@ -18,6 +19,7 @@ const argAfter = flag => {
 const countFile = argAfter('--count-file')
 const refuseSetConfig = process.argv.includes('--refuse-set-config')
 const bareSetConfig = process.argv.includes('--bare-set-config')
+const bareAfterFirst = process.argv.includes('--bare-after-first')
 const exitOnSetConfig = process.argv.includes('--exit-on-set-config')
 const slowSetConfig = process.argv.includes('--slow-set-config')
 const withVariants = process.argv.includes('--variants')
@@ -121,6 +123,10 @@ for await (const line of rl) {
       } else if (params.configId === 'mode') {
         if (!MODES.includes(params.value)) { fail(id, `unknown mode ${params.value}`); break }
         session.mode = params.value
+      }
+      if (params.configId === 'model' && bareAfterFirst) {
+        session.bareSwitches = (session.bareSwitches ?? 0) + 1
+        if (session.bareSwitches > 1) { reply(id, {}); break }
       }
       reply(id, { configOptions: configOptionsOf(session) })
       break
