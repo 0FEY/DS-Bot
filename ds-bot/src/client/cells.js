@@ -651,7 +651,7 @@ export function GroupMessage({ bot, text, texts = [text], files = [], openFile, 
   // The Reply tool quotes into the composer of the chat on screen: a group that has split
   // its public chat keeps going in a new Session, while its room id stays the same.
   const quoteSession = sessionId ?? room?.sessionId ?? room?.id
-  const visibleTexts = (Array.isArray(texts) ? texts : []).filter(entry => entry !== '' && entry !== undefined)
+  const visibleTexts = (Array.isArray(texts) ? texts : []).filter(entry => typeof entry === 'string' && entry !== '')
   const safeFiles = Array.isArray(files) ? files.filter(file => file !== null && typeof file === 'object') : []
   const fileList = presentedFiles(safeFiles).filter(file => file !== null && typeof file === 'object')
   const filesOnly = visibleTexts.length === 0 && fileList.length > 0
@@ -991,6 +991,46 @@ function stableChatRowBaseKey(row) {
 
 const MemoEarlierUser = memo(EarlierUser, undefined, 'EarlierUser')
 const MemoGroupMessage = memo(GroupMessage, undefined, 'GroupMessage')
+const MemoGroupPostRow = memo(function GroupPostRow({ row, sessionId, roster, actions, useUi, hasUi, claimedPostKeys, openFile, locale }) {
+  const partSessionId = row.sessionId ?? sessionId
+  const poster = roster?.byId?.[row.botId] ?? stableFallbackBot(row, row.botId, row.name ?? t('a Bot'), row.color ?? 'gray')
+  const reactionId = hasUi
+    ? postReactionIdentity({
+      partSessionId,
+      sessionId,
+      roster,
+      seq: row.seq,
+      callId: row.callId,
+      index: row.relayIndex,
+      messageId: row.messageId,
+      time: row.time,
+      claimedKeys: claimedPostKeys,
+    })
+    : null
+  return h(MemoGroupMessage, {
+    bot: poster,
+    text: row.file ? stripLongNote(row.text) : row.text,
+    texts: row.texts,
+    files: row.presented ?? row.files,
+    openFile,
+    room: roster?.roomsById?.[sessionId],
+    sessionId,
+    roster,
+    actions,
+    msgKey: reactionId?.key,
+    legacyMsgKeys: reactionId?.legacy,
+    time: row.time,
+    duration: row.duration,
+    claims: row.claims,
+    changes: row.changes,
+    useUi: hasUi ? useUi : undefined,
+    whole: stableWhole(row, actions),
+    locale,
+    anchorSessionId: row.sessionId,
+    turn: row.turn,
+    messageId: row.messageId,
+  })
+}, undefined, 'GroupPostRow')
 const MemoPartLine = memo(PartLine, undefined, 'PartLine')
 const MemoEventLine = memo(EventLine, undefined, 'EventLine')
 const MemoGroupEvent = memo(GroupEvent, undefined, 'GroupEvent')
@@ -1119,29 +1159,22 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
       return wrapBotReply ? wrapBotReply(reply, row.sessionId, key) : reply
     }
     case 'btw': return cardBoundary('btw', h(BtwCardView, { key, card: row.card, sessionId, actions, onDeleted: onBtwDelete }))
-    case 'post': {
+    case 'post':
       // A member's message in a group's earlier part, as the live row shows it.
-      const partSessionId = row.sessionId ?? sessionId
-      const poster = roster?.byId?.[row.botId] ?? stableFallbackBot(row, row.botId, row.name ?? t('a Bot'), row.color ?? 'gray')
-      const reactionId = hasUi
-        ? postReactionIdentity({
-          partSessionId,
-          sessionId,
-          roster,
-          seq: row.seq,
-          callId: row.callId,
-          index: row.relayIndex,
-          messageId: row.messageId,
-          time: row.time,
-          claimedKeys: claimedPostKeys,
-        })
-        : null
-      return cardBoundary('post', h(MemoGroupMessage, {
-        key, bot: poster, text: row.file ? stripLongNote(row.text) : row.text, texts: row.texts, files: row.presented ?? row.files, openFile, room: roster?.roomsById?.[sessionId], sessionId, roster, actions,
-        msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, time: row.time, duration: row.duration, claims: row.claims, changes: row.changes, useUi: hasUi ? useUi : undefined,
-        whole: stableWhole(row, actions), locale, anchorSessionId: row.sessionId, turn: row.turn, messageId: row.messageId,
+      // Preprocess and render inside the card boundary child so malformed fields
+      // (null text, throwing getters, bad files/claims) stay isolated to this row.
+      return cardBoundary('post', h(MemoGroupPostRow, {
+        key,
+        row,
+        sessionId,
+        roster,
+        actions,
+        useUi,
+        hasUi,
+        claimedPostKeys,
+        openFile,
+        locale,
       }))
-    }
     case 'relay': {
       // A round notice from a group_relay result on an earlier part, the row the
       // live chat draws for it.

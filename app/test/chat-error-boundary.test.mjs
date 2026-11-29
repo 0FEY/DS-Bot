@@ -25,7 +25,7 @@ function clickEl(el) {
   })
 }
 
-async function loadBundledUi(entryContents) {
+async function loadBundledUi(entryContents, { extraPlugins = [], sandboxExtras = {} } = {}) {
   const { outputFiles } = await build({
     stdin: {
       contents: entryContents,
@@ -39,13 +39,17 @@ async function loadBundledUi(entryContents) {
     logLevel: 'silent',
     nodePaths: [`${appDir}/node_modules`],
     external: ['react', 'react-dom'],
-    plugins: [{
+    plugins: [...extraPlugins, {
       name: 'chat-eb-primitives-stub',
       setup(bundler) {
         bundler.onResolve({ filter: /dsh-primitives\.js$/ }, () => ({ path: 'primitives.js', namespace: 'ceb-stub' }))
         bundler.onLoad({ filter: /.*/, namespace: 'ceb-stub' }, () => ({
           contents: `
             import { createElement as h } from 'react'
+            export const FishLogo = () => null
+            export const FileTypeIcon = () => null
+            export const JsonBlock = () => null
+            export const projectUserText = text => text
             export const MarkdownText = ({ text }) => h('div', { className: 'md_markdown' }, text)
             export const writeClipboard = async () => true
             export const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ''))?.[1] ?? ''
@@ -72,6 +76,7 @@ async function loadBundledUi(entryContents) {
     requestAnimationFrame: cb => setTimeout(cb, 0),
     cancelAnimationFrame: clearTimeout,
     require: name => (name === 'react' ? React : name === 'react-dom' ? ReactDOM : {}),
+    ...sandboxExtras,
   }
   sandbox.globalThis = sandbox
   runInNewContext(outputFiles[0].text, sandbox)
@@ -347,12 +352,15 @@ test('CardErrorBoundary resets retryCount after clean recovery so a second indep
     const firstBtn = container.querySelector('.dsb-card-error')?.querySelector('button')
     assert.equal(firstBtn?.textContent, 'Retry')
 
-    // 2. Retry succeeds -> child mounts once and retryCount resets cleanly without remounting child again.
+    // 2. Retry succeeds -> child mounts once and retryCount resets cleanly after the post-commit
+    // stability tick without remounting the healthy child.
     shouldThrow = false
     await React.act(async () => { clickEl(firstBtn) })
     assert.equal(container.querySelector('.dsb-card-error'), null)
     assert.equal(container.querySelector('.dock-ok')?.textContent, 'Dock healthy 1')
     assert.equal(mounts, 1, 'resetting retryCount after recovery must not remount the recovered child')
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    assert.equal(mounts, 1, 'deferred retryCount reset must not remount the recovered child')
 
     // 3. Later independent crash on the SAME resetKey must still offer Retry (not Reload window).
     shouldThrow = true
@@ -423,6 +431,268 @@ test('ComposerArea isolates a crashing MemoDesktopQueueDock in dock:queue withou
     assert.ok(queueErr, 'crashing MemoDesktopQueueDock must render isolated dock:queue fallback')
     assert.ok(container.querySelector('.dsb-composer'), 'Composer must stay mounted when queue dock crashes')
     assert.ok(container.querySelector('textarea'), 'Composer textarea must stay interactive when queue dock crashes')
+  } finally {
+    await React.act(async () => { root.unmount() })
+    container.remove()
+    console.error = origErr
+  }
+})
+
+test('ChatErrorBoundary and CardErrorBoundary escalate to Reload window when useLayoutEffect or useEffect throws repeatedly on Retry', async () => {
+  const { ChatErrorBoundary, CardErrorBoundary } = await import('../ui/src/error-boundary.js')
+  installMiniDom()
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+  const origErr = console.error
+  console.error = () => {}
+
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    function LayoutThrower() {
+      React.useLayoutEffect(() => {
+        throw new Error('layout effect crash')
+      }, [])
+      return React.createElement('div', { className: 'layout-ok' }, 'Mounted')
+    }
+    function EffectThrower() {
+      React.useEffect(() => {
+        throw new Error('passive effect crash')
+      }, [])
+      return React.createElement('div', { className: 'effect-ok' }, 'Mounted')
+    }
+
+    // 1. Repeated `useLayoutEffect` throw escalates CardErrorBoundary to "Reload window".
+    let layoutReloads = 0
+    await React.act(async () => {
+      root.render(React.createElement(CardErrorBoundary, {
+        name: 'dock:layout',
+        resetKey: 's-layout',
+        onReload: () => { layoutReloads += 1 },
+      }, React.createElement(LayoutThrower)))
+    })
+    const layoutFirstBtn = container.querySelector('.dsb-card-error')?.querySelector('button')
+    assert.equal(layoutFirstBtn?.textContent, 'Retry', 'initial useLayoutEffect crash offers Retry')
+    await React.act(async () => { clickEl(layoutFirstBtn) })
+    const layoutReloadBtn = container.querySelector('.dsb-card-error')?.querySelector('button')
+    assert.equal(layoutReloadBtn?.textContent, 'Reload window', 'repeated useLayoutEffect crash on Retry must escalate to Reload window')
+    await React.act(async () => { clickEl(layoutReloadBtn) })
+    assert.equal(layoutReloads, 1)
+
+    // 2. Repeated `useEffect` throw escalates ChatErrorBoundary to "Reload window".
+    let effectReloads = 0
+    await React.act(async () => {
+      root.render(React.createElement(ChatErrorBoundary, {
+        name: 'transcript',
+        resetKey: 's-effect',
+        variant: 'pane',
+        onReload: () => { effectReloads += 1 },
+      }, React.createElement(EffectThrower)))
+    })
+    const effectButtonsBefore = [...container.querySelectorAll('button')].map(b => b.textContent)
+    assert.deepEqual(effectButtonsBefore, ['Retry'], 'initial useEffect crash offers only Retry')
+    const effectRetryBtn = container.querySelector('button')
+    await React.act(async () => { clickEl(effectRetryBtn) })
+    const effectButtonsAfter = [...container.querySelectorAll('button')].map(b => b.textContent)
+    assert.deepEqual(effectButtonsAfter, ['Retry', 'Reload window'], 'repeated useEffect crash on Retry must escalate to Reload window')
+    const effectReloadBtn = [...container.querySelectorAll('button')].find(b => b.textContent === 'Reload window')
+    await React.act(async () => { clickEl(effectReloadBtn) })
+    assert.equal(effectReloads, 1)
+  } finally {
+    await React.act(async () => { root.unmount() })
+    container.remove()
+    console.error = origErr
+  }
+})
+
+test('ChatRows (real React) handles { file, text: null } and isolates throwing group post payloads without crashing siblings', async () => {
+  installMiniDom()
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const { ChatRows } = await loadBundledUi(`
+    export { ChatRows } from './ds-bot/src/client/cells.js'
+  `)
+
+  const origErr = console.error
+  console.error = () => {}
+
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    const roster = {
+      bots: [{ id: 'b1', name: 'Chief', color: 'blue' }],
+      byId: { b1: { id: 'b1', name: 'Chief', color: 'blue' } },
+      rooms: [{ id: 'g1', name: 'Group', members: ['b1'] }],
+      roomsById: { g1: { id: 'g1', name: 'Group', members: ['b1'] } },
+      prefs: {},
+      exchangeTurns: {},
+    }
+    const throwingPost = { kind: 'post', botId: 'b1', file: 'long.md', time: 2000 }
+    Object.defineProperty(throwingPost, 'text', {
+      get() { throw new Error('malformed post getter') },
+      enumerable: true,
+    })
+    const items = [
+      { kind: 'post', botId: 'b1', text: 'First healthy post', time: 1000 },
+      { kind: 'post', botId: 'b1', file: 'attached-long.md', length: 4200, text: null, time: 1500 },
+      throwingPost,
+      { kind: 'post', botId: 'b1', text: 'Last healthy post', time: 3000 },
+    ]
+    await React.act(async () => {
+      root.render(React.createElement(ChatRows, {
+        items,
+        sessionId: 'g1',
+        roster,
+        actions: { fileText: async () => ({ text: '', whole: false }) },
+      }))
+    })
+    const postFallbacks = [...container.querySelectorAll('.bt-card-error')]
+      .filter(el => el.getAttribute('data-boundary') === 'post')
+    assert.equal(postFallbacks.length, 1, 'only the throwing post renders a card error fallback')
+    assert.match(container.textContent, /First healthy post/, 'sibling post before bad row stays rendered')
+    assert.match(container.textContent, /Last healthy post/, 'sibling post after bad row stays rendered')
+  } finally {
+    await React.act(async () => { root.unmount() })
+    container.remove()
+    console.error = origErr
+  }
+})
+
+test('Chat re-attaches ResizeObserver to the remounted Composer DOM node after composer ErrorBoundary Retry', async () => {
+  installMiniDom()
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+  const observers = []
+  class FakeResizeObserver {
+    constructor(cb) {
+      this.cb = cb
+      this.targets = new Set()
+      this.disconnected = false
+      observers.push(this)
+    }
+    observe(el) {
+      this.targets.add(el)
+    }
+    unobserve(el) {
+      this.targets.delete(el)
+    }
+    disconnect() {
+      this.disconnected = true
+      this.targets.clear()
+    }
+    trigger() {
+      if (!this.disconnected && this.targets.size > 0) this.cb()
+    }
+  }
+
+  const { Chat } = await loadBundledUi(`
+    export { Chat } from './app/ui/src/chat.js'
+  `, {
+    sandboxExtras: { ResizeObserver: FakeResizeObserver },
+    extraPlugins: [{
+      name: 'chat-ro-stubs',
+      setup(bundler) {
+        bundler.onResolve({ filter: /^\.\/chat-transcript\.js$/ }, () => ({
+          path: 'chat-transcript.js',
+          namespace: 'chat-ro-stub',
+        }))
+        bundler.onLoad({ filter: /.*/, namespace: 'chat-ro-stub' }, () => ({
+          contents: `
+            export const Transcript = () => null
+            export const adaptRoomItem = x => x
+            export const adaptRoomItems = x => x
+            export const mergeIncrementalItems = x => x
+            export const mergeLatestPage = x => x
+          `,
+          loader: 'js',
+        }))
+      },
+    }],
+  })
+
+  const origErr = console.error
+  console.error = () => {}
+
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    let crashComposer = false
+    let activeHeight = 84
+    const origCreateElement = document.createElement.bind(document)
+    document.createElement = (tag) => {
+      const el = origCreateElement(tag)
+      el.getBoundingClientRect = () => ({ height: activeHeight, top: 0, left: 0, width: 400, bottom: activeHeight, right: 400 })
+      return el
+    }
+    try {
+      const roster = {
+        bots: [],
+        byId: {},
+        rooms: [],
+        roomsById: {},
+        prefs: {},
+        ready: true,
+      }
+      const hooks = {
+        useRoster: sel => sel(roster),
+        useSessionStatus: sel => {
+          if (crashComposer) throw new Error('composer crash')
+          return sel(new Map())
+        },
+        useSessions: sel => sel({ ids: [], byId: {} }),
+        useSessionQueues: sel => sel({}),
+        useUi: sel => sel({}),
+      }
+      const makeChat = tick => React.createElement(Chat, {
+        sessionId: 's1',
+        team: {
+          actions: { speech: () => ({}), noteSent: () => () => {} },
+          hooks: { ...hooks },
+          chat: { on: () => () => {} },
+        },
+        registry: { tick },
+      })
+
+      // 1. Initial mount observes first Composer root node and sets `--bt-composer-h`.
+      await React.act(async () => { root.render(makeChat(1)) })
+      const chatEl = container.querySelector('.dsb-chat')
+      const firstComposerRoot = container.querySelector('.dsb-composer-root')
+      assert.ok(chatEl && firstComposerRoot)
+      assert.equal(chatEl.style.getPropertyValue('--bt-composer-h'), '84px')
+      assert.equal(observers.length, 1)
+      assert.ok(observers[0].targets.has(firstComposerRoot))
+
+      // 2. Composer crashes inside its ErrorBoundary -> old observer disconnects cleanly.
+      crashComposer = true
+      await React.act(async () => { root.render(makeChat(2)) })
+      assert.equal(container.querySelector('.dsb-composer-root'), null)
+      assert.ok(observers[0].disconnected, 'observer on unmounted composer node must disconnect on crash')
+      const retryBtn = [...container.querySelectorAll('.dsb-card-error')]
+        .find(el => el.getAttribute('data-boundary') === 'composer')
+        ?.querySelector('button')
+      assert.ok(retryBtn, 'composer boundary fallback must expose Retry button')
+
+      // 3. Retry remounts Composer with a new DOM node -> new ResizeObserver attaches and tracks height updates.
+      crashComposer = false
+      activeHeight = 96
+      await React.act(async () => { clickEl(retryBtn) })
+      const remountedComposerRoot = container.querySelector('.dsb-composer-root')
+      assert.ok(remountedComposerRoot, 'Composer root remounts after Retry')
+      assert.notEqual(remountedComposerRoot, firstComposerRoot, 'Retry mounts a fresh Composer DOM node')
+      assert.equal(chatEl.style.getPropertyValue('--bt-composer-h'), '96px', 'initial measurement on remounted node updates offset')
+      assert.equal(observers.length, 2, 'fresh ResizeObserver is created for remounted Composer node')
+      assert.equal(observers[1].disconnected, false)
+      assert.ok(observers[1].targets.has(remountedComposerRoot), 'new ResizeObserver observes the remounted Composer node')
+
+      // 4. Subsequent resize on the remounted Composer node updates `--bt-composer-h`.
+      activeHeight = 148
+      observers[1].trigger()
+      assert.equal(chatEl.style.getPropertyValue('--bt-composer-h'), '148px', 'height change on remounted Composer updates scroll-to-bottom offset')
+    } finally {
+      document.createElement = origCreateElement
+    }
   } finally {
     await React.act(async () => { root.unmount() })
     container.remove()

@@ -11,6 +11,8 @@ import { reloadWindowSafely } from './retryable-lazy.js'
 export class ChatErrorBoundary extends Component {
   constructor(props) {
     super(props)
+    this._resetTimer = null
+    this._unmounted = false
     this.state = {
       failed: false,
       resetKey: props?.resetKey,
@@ -34,16 +36,38 @@ export class ChatErrorBoundary extends Component {
     }
   }
 
-  componentDidUpdate() {
-    // Once a recovered child commits cleanly, clear the per-incident retry counter while
-    // keeping `remountNonce` unchanged so a later independent crash still offers in-place Retry
-    // without remounting the healthy child.
-    if (!this.state.failed && (this.state.retryCount ?? 0) > 0) {
-      this.setState({ retryCount: 0 })
+  clearResetTimer() {
+    if (this._resetTimer !== null) {
+      clearTimeout(this._resetTimer)
+      this._resetTimer = null
     }
   }
 
+  componentDidUpdate() {
+    if (this.state.failed || (this.state.retryCount ?? 0) === 0) {
+      this.clearResetTimer()
+      return
+    }
+    // Defer resetting `retryCount` past commit + passive effects (`useLayoutEffect` / `useEffect`)
+    // so a child that throws again in an effect cancels this timer in `componentDidCatch` and
+    // escalates to "Reload window", while a genuinely stable recovery clears `retryCount`
+    // without touching `remountNonce`.
+    if (this._resetTimer === null) {
+      this._resetTimer = setTimeout(() => {
+        this._resetTimer = null
+        if (this._unmounted) return
+        this.setState(prev => (!prev.failed && (prev.retryCount ?? 0) > 0 ? { retryCount: 0 } : null))
+      }, 0)
+    }
+  }
+
+  componentWillUnmount() {
+    this._unmounted = true
+    this.clearResetTimer()
+  }
+
   componentDidCatch(error, info) {
+    this.clearResetTimer()
     const name = this.props?.name || 'chat'
     console.error(`ds-bot: ${name} view failed`, error, info?.componentStack ?? '')
     try {
@@ -63,6 +87,7 @@ export class ChatErrorBoundary extends Component {
   }
 
   retry = () => {
+    this.clearResetTimer()
     try {
       this.props?.onRetry?.()
     } catch { /* ignore retry hook failure */ }

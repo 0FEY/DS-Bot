@@ -256,7 +256,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   const isRoomRef = useRef(isRoom)
   isRoomRef.current = isRoom
   const chatRef = useRef(null)
-  const composerRootRef = useRef(null)
+  const [composerRootEl, setComposerRootEl] = useState(null)
   const scroller = useRef(null)
   const seenQueuedIdsRef = useRef(new Set())
 
@@ -350,7 +350,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   }, [isRoom])
 
   useEffect(() => {
-    const root = composerRootRef.current
+    const root = composerRootEl
     const chatEl = chatRef.current
     if (!root || !chatEl) return undefined
     const writeHeight = () => {
@@ -362,7 +362,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     const observer = new ResizeObserver(writeHeight)
     observer.observe(root)
     return () => observer.disconnect()
-  }, [])
+  }, [composerRootEl])
 
   // Shown at once: the message can arrive on the follow/feed before the request returns.
   const send = useCallback(async (text, items = [], options = {}) => {
@@ -580,7 +580,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       viewingSubagent,
       dmWriting,
       pendingQueue,
-      composerRootRef,
+      composerRootRef: setComposerRootEl,
       addFilesRef,
       withdrawRef,
       insertQuoteRef,

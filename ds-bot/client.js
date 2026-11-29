@@ -50071,7 +50071,7 @@ ${opened.marker}`,
     code: blockCode(body, opened.line, opened.marker)
   };
 }
-var stripLongNote = (text) => text.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\n/, "");
+var stripLongNote = (text) => typeof text === "string" ? text.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\n/, "") : "";
 function useFold(text, { limit = FOLD_AT, whole: whole2, live = false, markdown = true } = {}) {
   const [open, setOpen] = (0, import_react35.useState)(false);
   const [read, setRead] = (0, import_react35.useState)();
@@ -51997,7 +51997,7 @@ function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile,
   const flat = layoutOf(roster?.prefs) === "flat";
   const took = Number.isFinite(duration) && duration >= 1e3 ? elapsedLabel(duration) : void 0;
   const quoteSession = sessionId ?? room2?.sessionId ?? room2?.id;
-  const visibleTexts = (Array.isArray(texts2) ? texts2 : []).filter((entry) => entry !== "" && entry !== void 0);
+  const visibleTexts = (Array.isArray(texts2) ? texts2 : []).filter((entry) => typeof entry === "string" && entry !== "");
   const safeFiles = Array.isArray(files) ? files.filter((file) => file !== null && typeof file === "object") : [];
   const fileList = presentedFiles(safeFiles).filter((file) => file !== null && typeof file === "object");
   const filesOnly = visibleTexts.length === 0 && fileList.length > 0;
@@ -52332,6 +52332,44 @@ function stableChatRowBaseKey(row) {
 }
 var MemoEarlierUser = memo(EarlierUser, void 0, "EarlierUser");
 var MemoGroupMessage = memo(GroupMessage, void 0, "GroupMessage");
+var MemoGroupPostRow = memo(function GroupPostRow({ row, sessionId, roster, actions, useUi, hasUi, claimedPostKeys, openFile, locale }) {
+  const partSessionId = row.sessionId ?? sessionId;
+  const poster = roster?.byId?.[row.botId] ?? stableFallbackBot(row, row.botId, row.name ?? t("a Bot"), row.color ?? "gray");
+  const reactionId = hasUi ? postReactionIdentity({
+    partSessionId,
+    sessionId,
+    roster,
+    seq: row.seq,
+    callId: row.callId,
+    index: row.relayIndex,
+    messageId: row.messageId,
+    time: row.time,
+    claimedKeys: claimedPostKeys
+  }) : null;
+  return (0, import_react40.createElement)(MemoGroupMessage, {
+    bot: poster,
+    text: row.file ? stripLongNote(row.text) : row.text,
+    texts: row.texts,
+    files: row.presented ?? row.files,
+    openFile,
+    room: roster?.roomsById?.[sessionId],
+    sessionId,
+    roster,
+    actions,
+    msgKey: reactionId?.key,
+    legacyMsgKeys: reactionId?.legacy,
+    time: row.time,
+    duration: row.duration,
+    claims: row.claims,
+    changes: row.changes,
+    useUi: hasUi ? useUi : void 0,
+    whole: stableWhole(row, actions),
+    locale,
+    anchorSessionId: row.sessionId,
+    turn: row.turn,
+    messageId: row.messageId
+  });
+}, void 0, "GroupPostRow");
 var MemoPartLine = memo(PartLine, void 0, "PartLine");
 var MemoEventLine = memo(EventLine, void 0, "EventLine");
 var MemoGroupEvent = memo(GroupEvent, void 0, "GroupEvent");
@@ -52450,45 +52488,19 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
     }
     case "btw":
       return cardBoundary("btw", (0, import_react40.createElement)(BtwCardView, { key, card: row.card, sessionId, actions, onDeleted: onBtwDelete }));
-    case "post": {
-      const partSessionId = row.sessionId ?? sessionId;
-      const poster = roster?.byId?.[row.botId] ?? stableFallbackBot(row, row.botId, row.name ?? t("a Bot"), row.color ?? "gray");
-      const reactionId = hasUi ? postReactionIdentity({
-        partSessionId,
-        sessionId,
-        roster,
-        seq: row.seq,
-        callId: row.callId,
-        index: row.relayIndex,
-        messageId: row.messageId,
-        time: row.time,
-        claimedKeys: claimedPostKeys
-      }) : null;
-      return cardBoundary("post", (0, import_react40.createElement)(MemoGroupMessage, {
+    case "post":
+      return cardBoundary("post", (0, import_react40.createElement)(MemoGroupPostRow, {
         key,
-        bot: poster,
-        text: row.file ? stripLongNote(row.text) : row.text,
-        texts: row.texts,
-        files: row.presented ?? row.files,
-        openFile,
-        room: roster?.roomsById?.[sessionId],
+        row,
         sessionId,
         roster,
         actions,
-        msgKey: reactionId?.key,
-        legacyMsgKeys: reactionId?.legacy,
-        time: row.time,
-        duration: row.duration,
-        claims: row.claims,
-        changes: row.changes,
-        useUi: hasUi ? useUi : void 0,
-        whole: stableWhole(row, actions),
-        locale,
-        anchorSessionId: row.sessionId,
-        turn: row.turn,
-        messageId: row.messageId
+        useUi,
+        hasUi,
+        claimedPostKeys,
+        openFile,
+        locale
       }));
-    }
     case "relay": {
       const reply = row.reply;
       if (!reply || typeof reply !== "object") return null;
