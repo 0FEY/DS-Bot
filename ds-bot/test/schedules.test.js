@@ -800,9 +800,10 @@ test('on DSH 0.2.2 schedule_edit fields that change nothing are never written, s
   }
 
   // 1) A pure no-op rewrite (the exact migration pattern of #2373): same title, same prompt,
-  //    same rrule, same target, active already active — must not reach the service at all.
+  //    same rrule, same target — must not reach the service at all. (active is deliberately
+  //    left out: active:true is never a no-op, see the regression tests below.)
   const before = schedule.edits.length
-  const noop = await run({ id: "own", action: "update", title: "Mine", prompt: "do it", rrule: "DTSTART:20300101T000000Z\nRRULE:FREQ=DAILY", target: "this_session", active: true })
+  const noop = await run({ id: "own", action: "update", title: "Mine", prompt: "do it", rrule: "DTSTART:20300101T000000Z\nRRULE:FREQ=DAILY", target: "this_session" })
   assert.equal(noop.isError, false)
   // The cached answer must be the exact ModelTask shape DSH's own edit returns: identity,
   // timing with its localized rendering, target, status and revision — never a tautology.
@@ -826,14 +827,118 @@ test('on DSH 0.2.2 schedule_edit fields that change nothing are never written, s
   assert.equal(pausedResult.isError, false)
   assert.equal(schedule.edits.length, before, 'active:false on an already-paused task must never reach schedule.edit')
 
-  // 3) A real change mixed with no-op fields: the change goes through, untouched fields are dropped.
+  // 3) A real change mixed with no-op fields: the COMPLETE caller patch goes through
+  //    untouched — nothing is ever stripped, because the catalog snapshot is unguarded and a
+  //    concurrent write in between would silently drop part of the update.
   const mixed = await run({ id: 'own', action: 'update', title: 'Renamed', prompt: 'do it', active: true })
   assert.equal(mixed.isError, false)
   assert.equal(schedule.edits.length, before + 1, 'a real change still reaches schedule.edit exactly once')
   const written = schedule.edits.at(-1)
   assert.equal(written.patch.title, 'Renamed')
-  assert.equal('prompt' in written.patch, false, 'unchanged prompt is stripped from the patch')
-  assert.equal('active' in written.patch, false, 'active:true on an already-active task is stripped')
+  assert.equal(written.patch.prompt, 'do it', 'an unchanged field the caller sent is forwarded untouched, never stripped')
+  assert.equal(written.patch.active, true, 'active:true always reaches DSH, even on an already-active task')
+})
+
+test('on DSH 0.2.2 a mixed update racing a concurrent writer never drops a field the caller asked for', async (t) => {
+  const inner = hostSchedule()
+  // Interleaving model: the middleware's catalog() snapshot sees prompt === 'do it'; a
+  // concurrent writer then changes the stored prompt BEFORE the real edit commits. Since the
+  // middleware reads catalog() first and only then invokes the tool's own edit (which reads
+  // catalog() again downstream of it), mutating the record on the FIRST catalog() of each
+  // edit attempt places the concurrent write exactly in the unguarded window. The caller
+  // asked for prompt 'do it' explicitly: stripping it would silently lose the caller's
+  // write (the record would keep 'rewritten elsewhere' while reporting success).
+  let mutated = false
+  const schedule = {
+    tasks: inner.tasks,
+    edits: inner.edits,
+    touch: inner.touch,
+    create: inner.create.bind(inner),
+    async catalog() {
+      const rows = await inner.catalog()
+      // The first catalog read that actually contains the task IS the middleware's
+      // snapshot: the concurrent write lands immediately after it, before the real edit.
+      if (!mutated && rows.some(row => row.id === 'own')) {
+        mutated = true
+        inner.tasks.get('own').record.prompt = 'rewritten elsewhere'
+      }
+      return rows
+    },
+    edit: inner.edit.bind(inner),
+  }
+  const { ctx, home, rt } = setup({ schedule })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  inner.tasks.set('own', {
+    record: { id: 'own', kind: 'at', title: 'Mine', prompt: 'do it', scheduledAt: '2030-01-01T00:00:00.000Z' },
+    target: { kind: 'session', sessionId: 'w2' }, status: 'active', updatedAt: '2026-01-01T00:00:00.000Z',
+  })
+  const run = (args, sessionId = 'w2') => {
+    const exec = { name: 'schedule_edit', arguments: args, agent: { id: sessionId, session: { id: sessionId, header: {} }, ctx: { get: () => undefined } } }
+    return ctx.listeners.get('tools/execute').reduceRight((next, gate) => () => gate(exec, next), async () => {
+      const patch = {
+        ...(exec.arguments.title === undefined ? {} : { title: exec.arguments.title }),
+        ...(exec.arguments.prompt === undefined ? {} : { prompt: exec.arguments.prompt }),
+      }
+      const result = await schedule.edit({ id: exec.arguments.id, action: exec.arguments.action, patch })
+      // DSH's real update applies the complete patch atomically; model that here.
+      const task = inner.tasks.get('own')
+      if (!('code' in result)) {
+        if (patch.title !== undefined) task.record.title = patch.title
+        if (patch.prompt !== undefined) task.record.prompt = patch.prompt
+      }
+      return { isError: false, value: result }
+    })()
+  }
+  const result = await run({ id: 'own', action: 'update', title: 'Renamed', prompt: 'do it' })
+  assert.equal(result.isError, false)
+  assert.equal(inner.edits.length, 1, 'the update reaches the real service')
+  assert.equal(inner.edits[0].patch.title, 'Renamed')
+  assert.equal(inner.edits[0].patch.prompt, 'do it', 'the caller-supplied prompt is forwarded even though it matched the pre-write snapshot — no field is ever dropped under concurrency')
+  assert.equal(inner.tasks.get('own').record.prompt, 'do it', 'the atomic update applies the complete patch: the concurrent write is overwritten by the caller’s intent, not silently kept')
+})
+
+test('on DSH 0.2.2 active:true on an already-active task is never a no-op: it reaches DSH and propagates not_future', async (t) => {
+  const schedule = hostSchedule()
+  const { ctx, home, rt } = setup({ schedule })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  // An already-active one-time task whose time has already passed: DSH recomputes the next
+  // fire time on every active:true and answers not_future when none exists. The middleware
+  // must not swallow that verdict behind a cached success.
+  schedule.tasks.set('past-active', {
+    record: { id: 'past-active', kind: 'at', title: 'Due', prompt: 'x', scheduledAt: '2020-01-01T00:00:00.000Z' },
+    target: { kind: 'session', sessionId: 'w2' }, status: 'active', updatedAt: '2026-01-01T00:00:00.000Z',
+  })
+  schedule.tasks.set('live-active', {
+    record: { id: 'live-active', kind: 'daily', title: 'Up', prompt: 'x', scheduledAt: '2030-01-01T00:00:00.000Z' },
+    target: { kind: 'session', sessionId: 'w2' }, status: 'active', updatedAt: '2026-01-01T00:00:00.000Z',
+  })
+  const run = (args, sessionId = 'w2') => {
+    const exec = { name: 'schedule_edit', arguments: args, agent: { id: sessionId, session: { id: sessionId, header: {} }, ctx: { get: () => undefined } } }
+    return ctx.listeners.get('tools/execute').reduceRight((next, gate) => () => gate(exec, next), async () => {
+      const patch = {
+        ...(exec.arguments.active === undefined ? {} : { active: exec.arguments.active }),
+      }
+      const result = await schedule.edit({ id: exec.arguments.id, action: exec.arguments.action, patch })
+      return { isError: false, value: result }
+    })()
+  }
+  const before = schedule.edits.length
+  // 1) active:true on an already-active task ALWAYS reaches the real service: DSH revalidates
+  //    the target and recomputes the next fire time, it is never answered from cache.
+  const live = await run({ id: 'live-active', action: 'update', active: true })
+  assert.equal(live.isError, false)
+  assert.equal(schedule.edits.length, before + 1, 'active:true on an already-active task reaches schedule.edit')
+  assert.equal(schedule.edits.at(-1).patch.active, true)
+  // 2) On a one-time task with no future occurrence, DSH's not_future propagates to the
+  //    caller instead of a stale cached success.
+  await assert.rejects(
+    () => run({ id: 'past-active', action: 'update', active: true }),
+    error => error?.code === 'not_future' || /no future occurrence/i.test(error?.message ?? ''),
+    'not_future must propagate to the caller',
+  )
+  assert.equal(schedule.edits.length, before + 2, 'the rejected active:true also reached the real service')
 })
 
 test('[SCHEDULE CHANGE] notices for the same task coalesce to the newest one in the pending inbox', async (t) => {

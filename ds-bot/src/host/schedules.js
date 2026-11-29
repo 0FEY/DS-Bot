@@ -610,8 +610,11 @@ export function install(rt) {
 
   // `schedule_edit` writes every field it is given, and DSH announces every write to all
   // involved Sessions. Batch rewrites (the migration pattern of #2373) mostly re-write
-  // what is already stored, so fields identical to the current record are stripped here
-  // before the tool runs; a patch that ends up empty never reaches the service at all.
+  // what is already stored, so a patch whose every field already matches the record is
+  // answered from cache and never reaches the service at all. Whenever ANY field is a
+  // real change, the complete caller patch goes through untouched: fields are never
+  // stripped against an unguarded catalog snapshot, because a concurrent write in
+  // between would silently drop part of the update while reporting success.
   ctx.on('tools/execute', async function skipNoopScheduleEdits(exec, next) {
     if (exec.name !== 'schedule_edit' || service === null || !hostWide(service)) return next()
     // The no-op fast path answers from cache instead of running the tool, so it must never
@@ -637,37 +640,39 @@ export function install(rt) {
     // changes — even when every field it passed already matches the current record.
     if (args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== (entry.updatedAt ?? null)) return next()
 
-    const stripped = { ...args }
-    let droppedAny = false
-    const drop = (field) => { delete stripped[field]; droppedAny = true }
-    if (typeof args.title === 'string' && args.title.trim() === entry.title) drop('title')
-    if (typeof args.prompt === 'string' && args.prompt.trim() === entry.prompt) drop('prompt')
-    // Only an exact canonical rrule echo counts as unchanged: RRULE parsing canonicalizes,
-    // so anything uncertain goes through as a real change rather than being misjudged.
-    if (typeof args.rrule === 'string' && entry.kind === 'rrule' && args.rrule === entry.rrule) drop('rrule')
-    // `this_session` resolves to the caller's own Session; `new`/`new_once` always carry
-    // fresh creation settings, so only the resolvable form is ever stripped.
-    if (args.target === 'this_session') {
-      const callerSession = exec.agent?.session?.id ?? exec.agent?.id
-      if (typeof callerSession === 'string' && callerSession !== ''
-        && entry.target?.kind === 'session' && entry.target.sessionId === callerSession) drop('target')
-    }
-    // active:true on an already-active task would still re-anchor its recurrence in DSH
-    // and notify every involved Session, while active:false on an already-paused task
-    // cannot change anything at all.
-    if (args.active === true && entry.status === 'active') drop('active')
-    if (args.active === false && entry.status === 'paused') drop('active')
-
-    const stillChanging = ['title', 'prompt', 'rrule', 'target', 'active'].some(field => stripped[field] !== undefined)
-    if (!droppedAny) return next()
-    if (stillChanging) {
-      exec.arguments = stripped
-      try {
-        return await next()
-      } finally {
-        exec.arguments = args
+    // A field counts as "same as stored" only toward the pure no-op decision below. The
+    // fields themselves are NEVER rewritten: without `expectedUpdatedAt` the caller's lock
+    // is unguarded, so this catalog snapshot can already be stale the moment it is read.
+    // Stripping a field whose stored value a concurrent writer changed in between would
+    // silently drop part of the caller's requested patch while reporting success — the
+    // complete caller patch must reach DSH's authoritative atomic update untouched.
+    const same = (field) => {
+      if (field === 'title') return typeof args.title === 'string' && args.title.trim() === entry.title
+      if (field === 'prompt') return typeof args.prompt === 'string' && args.prompt.trim() === entry.prompt
+      // Only an exact canonical rrule echo counts as unchanged: RRULE parsing canonicalizes,
+      // so anything uncertain counts as a real change rather than being misjudged.
+      if (field === 'rrule') return typeof args.rrule === 'string' && entry.kind === 'rrule' && args.rrule === entry.rrule
+      if (field === 'target') {
+        // `this_session` resolves to the caller's own Session; `new`/`new_once` always carry
+        // fresh creation settings, so only the resolvable form is ever same-valued.
+        if (args.target !== 'this_session') return false
+        const callerSession = exec.agent?.session?.id ?? exec.agent?.id
+        return typeof callerSession === 'string' && callerSession !== ''
+          && entry.target?.kind === 'session' && entry.target.sessionId === callerSession
       }
+      if (field === 'active') {
+        // active:true is NEVER a no-op, even on an already-active task: DSH validates the
+        // target and recomputes the next fire time (and answers not_future when a one-time
+        // task has no occurrence left), so it must always reach the real service. Only
+        // active:false on an already-paused task cannot change anything at all.
+        return args.active === false && entry.status === 'paused'
+      }
+      return false
     }
+    const fields = ['title', 'prompt', 'rrule', 'target', 'active'].filter(field => args[field] !== undefined)
+    if (fields.length === 0) return next()
+    const anyChanging = fields.some(field => !same(field))
+    if (anyChanging) return next()
 
     // Nothing in the patch would change: answer with the task as it stands, in the exact
     // shape DSH's own edit result takes, so the caller believes the write it asked for.

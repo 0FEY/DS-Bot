@@ -233,6 +233,25 @@ export function install(rt) {
     return undefined
   }
 
+  // Confirms an already-written ledger reply as delivered WITHOUT re-sending it: restart
+  // recovery replays an undelivered reply by settling the delegation through coordDb
+  // (atomic, wakes the caller's inbox), so the ledger only needs its `delivered` mark for
+  // bookkeeping consistency — otherwise every later boot would replay the same reply again
+  // and `deliveredReplyOf`/`undeliveredReplyOf` would disagree with reality forever.
+  async function markReplyDelivered(fromId, toId, replyTo, { sessionId } = {}) {
+    const record = undeliveredReplyOf(fromId, toId, replyTo)
+    if (record === undefined) return false
+    const book = pairBook(record.from, record.to)
+    rt.ledger.append(book, {
+      event: 'delivered',
+      id: record.id,
+      sessionId: sessionId ?? record.sessionId,
+      time: Date.now(),
+    })
+    await rt.ledger.written(book).catch(() => {})
+    return true
+  }
+
   function deliveredFailuresOf(fromId, toId, requestId, targetSessionId, parentWork) {
     if (typeof fromId !== 'string' || typeof toId !== 'string' || typeof requestId !== 'string' || requestId === '') return []
     if (rt.botOf(fromId) === undefined || rt.botOf(toId) === undefined) return []
@@ -523,6 +542,7 @@ export function install(rt) {
     exchangeById,
     deliveredReplyOf,
     undeliveredReplyOf,
+    markReplyDelivered,
     wasReplyDelivered,
     deliveredFailuresOf,
     wasFailureRequestDelivered,

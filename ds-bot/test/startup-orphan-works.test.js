@@ -5,7 +5,7 @@
 // needs_verification, need_input, non-leaf, group room_work, live running,
 // inbox-queued, question, approval, and secret-waiting works stay untouched.
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as realDelay } from 'node:timers/promises'
@@ -158,7 +158,7 @@ test('restart skips answered legacy exchange shells but preserves unanswered del
   mkdirSync(ledger)
   const writeBook = (name, entries) => writeFileSync(join(ledger, `${name}.jsonl`), entries.map(entry => JSON.stringify(entry)).join('\n') + '\n')
   writeBook('pair-b-c', [
-    { id: 'reply-pending', from: 'b', to: 'c', role: 'reply', replyTo: 'ex-pending' },
+    { id: 'reply-pending', from: 'b', to: 'c', role: 'reply', replyTo: 'ex-pending', text: 'The pending reply body.' },
   ])
 
   const host = startHost(t, {
@@ -184,11 +184,21 @@ test('restart skips answered legacy exchange shells but preserves unanswered del
   assert.equal(db.listWaits({ workId: 'fg:a', status: 'open' }).length, 0)
   assert.equal(db.listInbox('fg:a').length, 0)
   assert.deepEqual(host.agentOf('dm-a').calls, [])
-  // The unconfirmed written reply keeps the delegation alive even without a goal text:
-  // the ledger holds its bytes, so the shell check must never mistake it for bare bookkeeping.
-  assert.equal(db.getWork('handoff:ex-pending')?.status, 'waiting')
-  assert.equal(db.getCall('call:ex-pending')?.status, 'open', 'an unconfirmed reply does not end the delegation')
-  assert.ok(db.listWaits({ workId: 'fg:c', status: 'open' }).some(wait => wait.targetWorkId === 'handoff:ex-pending'))
+  // The unconfirmed written reply is REPLAYED on startup: its bytes already exist in the
+  // ledger, so the delegation completes through the coordDb-native delivery instead of
+  // hanging `waiting` forever behind an open call nobody will ever close.
+  assert.equal(db.getWork('handoff:ex-pending')?.status, 'done', 'an undelivered ledger reply completes the delegation on startup')
+  assert.equal(db.getCall('call:ex-pending')?.status, 'done', 'the open call closes with the reply as its result')
+  assert.equal(db.getCall('call:ex-pending')?.resultSummary, 'The pending reply body.')
+  const fgInbox = db.listInbox('fg:c')
+  assert.ok(fgInbox.some(msg => msg.kind === 'result' && msg.bodyPreview?.includes('The pending reply body.')), 'the reply text lands in the caller’s inbox')
+  assert.equal(db.listWaits({ workId: 'fg:c', status: 'open' }).some(wait => wait.targetWorkId === 'handoff:ex-pending'), false, 'the caller’s wait resolves with the delivery')
+  // The ledger gets its delivered mark so the replay never repeats.
+  const ledgerLines = readFileSync(join(ledger, 'pair-b-c.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.ok(ledgerLines.some(record => record.event === 'delivered' && record.id === 'reply-pending'), 'the ledger is marked delivered')
+  // The caller still legitimately waits on the real delegation w-real here, so it is NOT
+  // requeued yet — the result waits in its inbox for the normal required-wait path (the
+  // dedicated wake case is covered by the replay regression test below).
   assert.equal(db.getWork('handoff:w-real')?.title, 'Review a change')
   assert.equal(db.getCall('call:w-real')?.status, 'open')
   // An unanswered legacy shell without any goal has nothing recoverable: it is dropped
@@ -197,6 +207,228 @@ test('restart skips answered legacy exchange shells but preserves unanswered del
   assert.ok(dropped === undefined || ['done', 'failed', 'stopped'].includes(dropped.status), `empty unanswered shell must not stay active, got ${dropped?.status}`)
   assert.equal(db.listWaits({ workId: 'fg:c', status: 'open' }).some(wait => wait.targetWorkId === 'handoff:ex-unanswered'), false)
   assert.equal(host.agentOf('dm-a').calls.length, 0, 'dropping an empty shell never wakes its caller')
+})
+
+test('restart actively replays an undelivered legacy ledger reply and wakes the caller instead of hanging forever', async (t) => {
+  const home = tempHome('ds-bot-ledger-replay-')
+  const ledger = join(home, 'ledger')
+  mkdirSync(ledger)
+  // The v1 crash window: the reply bytes were written to the pair ledger, but the host died
+  // before the delivery finished — so the work is still waiting, the call is still open and
+  // the caller's inbox is empty. Nothing schedulable remains because the late-answer path
+  // only fires on a new turn-end that will never come.
+  writeFileSync(join(ledger, 'pair-b-c.jsonl'), JSON.stringify({ id: 'reply-crash', from: 'b', to: 'c', role: 'reply', replyTo: 'ex-reply-crash', text: 'Recovered answer from Writer.' }) + '\n')
+
+  const team = seedTeam({
+    works: {
+      'ex-reply-crash': { from: 'c', to: 'b', at: 1002, open: [], results: [] },
+    },
+  })
+  const host = startHost(t, { home, team })
+  await host.rt.adoptLiveWork()
+
+  const db = host.rt.coordDb
+  assert.equal(db.getWork('handoff:ex-reply-crash')?.status, 'done', 'the undelivered reply completes its delegation on startup')
+  assert.equal(db.getCall('call:ex-reply-crash')?.status, 'done', 'the open call closes with the replayed reply')
+  assert.equal(db.getCall('call:ex-reply-crash')?.resultSummary, 'Recovered answer from Writer.')
+  assert.ok(db.listInbox('fg:c').some(msg => msg.kind === 'result' && msg.bodyPreview?.includes('Recovered answer from Writer.')), 'the reply lands in the caller’s inbox')
+  assert.equal(db.listWaits({ workId: 'fg:c', status: 'open' }).length, 0, 'the caller’s wait resolves')
+
+  // The caller was waiting on nothing else: it wakes and the replayed reply is delivered.
+  await settle(() => host.agentOf('dm-c').calls.some(([kind]) => kind === 'followup'), 2000, 'the caller must wake for the replayed reply instead of hanging forever')
+  const replayMsg = host.agentOf('dm-c').calls.find(([kind]) => kind === 'followup')[1]
+  assert.match(textOf(replayMsg.content), /Recovered answer from Writer\./)
+
+  // The ledger is marked delivered, so a crash-restart cycle never replays it twice.
+  const ledgerLines = readFileSync(join(ledger, 'pair-b-c.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.ok(ledgerLines.some(record => record.event === 'delivered' && record.id === 'reply-crash'), 'the ledger is marked delivered')
+  // Consume the delivered turn so the restart below has nothing left to redeliver (an
+  // unconsumed in-flight delivery legitimately redelivers at-least-once and is NOT a replay).
+  host.emit('dm-c', 'turn/start', { turn: 2 })
+  host.emit('dm-c', 'user/message', { content: replayMsg.content, source: replayMsg.source })
+  host.emit('dm-c', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await realDelay(100)
+  await host.ctx.dispose()
+  const host2 = startHost(t, { home, team: seedTeam() })
+  await host2.rt.adoptLiveWork()
+  await realDelay(300)
+  assert.equal(host2.rt.undeliveredReplyOf?.('b', 'c', 'ex-reply-crash'), undefined, 'the replayed reply reads as delivered')
+  assert.equal(host2.agentOf('dm-c').calls.filter(([kind]) => kind === 'followup').length, 0, 'the replayed reply is never delivered twice')
+})
+
+test('startup invariant sweep heals a caller left waiting with zero open waits by a crash before the atomic repair', async (t) => {
+  const home = tempHome('ds-bot-shell-crash-heal-')
+
+  seedCoord(home, (db) => {
+    db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'dm-a' })
+    db.ensureForegroundWork({ botId: 'b', workId: 'fg:b', logicalAddress: 'foreground:b', sessionId: 'dm-b' })
+    db.createWork({
+      workId: 'ex-crash-shell', botId: 'b', kind: 'task', logicalAddress: 'task:ex-crash-shell',
+      status: 'waiting', parentWorkId: 'fg:a', sessionId: 'dm-b',
+    })
+    db.createCall({
+      callId: 'c_ex-crash-shell', parentWorkId: 'fg:a', childWorkId: 'ex-crash-shell',
+      callerBotId: 'a', calleeBotId: 'b', returnAddress: 'foreground:a',
+    })
+    db.parkWaiting('fg:a')
+    // The crash window of the pre-atomic-drop implementation: the shell settle COMMITTED
+    // (closing the caller's wait silently), the un-starving of the caller NEVER did. What
+    // remains is the exact poisoned state: the caller is `waiting` with zero open waits.
+    db.settleWork({
+      workId: 'ex-crash-shell',
+      outcome: 'stopped',
+      force: true,
+      notifyParents: false,
+      summary: '',
+      error: { code: 'coordination/empty_shell', message: 'Empty work shell dropped silently on restart' },
+    })
+  })
+
+  const host = startHost(t, { home, team: seedTeam() })
+  await host.rt.adoptLiveWork()
+  await realDelay(300)
+
+  // The invariant sweep repairs the poisoned caller: a foreground work with nothing unread
+  // yields back to idle — never stuck in waiting, never ghost-dispatched.
+  const fg = host.rt.coordDb.getWork('fg:a')
+  assert.ok(fg !== undefined && fg.status !== 'waiting', `no work may sit in waiting with zero open waits, got ${fg?.status}`)
+  assert.equal(fg.status, 'idle')
+  assert.equal(host.agentOf('dm-a').calls.length, 0, 'a caller with nothing pending is never ghost-dispatched')
+  assert.equal(host.agentOf('dm-b').calls.length, 0)
+
+  // A non-foreground caller in the same poisoned state is requeued instead of idled: it is
+  // itself a delegation stage that must finish and report upstream.
+  const home2 = tempHome('ds-bot-shell-crash-heal-delegation-')
+  seedCoord(home2, (db) => {
+    db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'dm-a' })
+    db.ensureForegroundWork({ botId: 'b', workId: 'fg:b', logicalAddress: 'foreground:b', sessionId: 'dm-b' })
+    db.ensureForegroundWork({ botId: 'c', workId: 'fg:c', logicalAddress: 'foreground:c', sessionId: 'dm-c' })
+    db.createWork({
+      workId: 'w-mid-caller', workRef: 'W5', botId: 'b', kind: 'task', logicalAddress: 'task:w-mid-caller',
+      status: 'waiting', parentWorkId: 'fg:a', sessionId: 'dm-b', title: 'Real middle stage',
+    })
+    db.createCall({
+      callId: 'c_w-mid-caller', parentWorkId: 'fg:a', childWorkId: 'w-mid-caller',
+      callerBotId: 'a', calleeBotId: 'b', returnAddress: 'foreground:a',
+    })
+    db.createWork({
+      workId: 'ex-crash-shell2', botId: 'c', kind: 'task', logicalAddress: 'task:ex-crash-shell2',
+      status: 'waiting', parentWorkId: 'w-mid-caller', sessionId: 'dm-c',
+    })
+    db.createCall({
+      callId: 'c_ex-crash-shell2', parentWorkId: 'w-mid-caller', childWorkId: 'ex-crash-shell2',
+      callerBotId: 'b', calleeBotId: 'c', returnAddress: 'task:w-mid-caller',
+    })
+    db.settleWork({
+      workId: 'ex-crash-shell2',
+      outcome: 'stopped',
+      force: true,
+      notifyParents: false,
+      summary: '',
+      error: { code: 'coordination/empty_shell', message: 'Empty work shell dropped silently on restart' },
+    })
+  })
+
+  const host2 = startHost(t, { home: home2, team: seedTeam() })
+  await host2.rt.adoptLiveWork()
+  const mid = host2.rt.coordDb.getWork('w-mid-caller')
+  assert.ok(mid !== undefined && mid.status !== 'waiting', `a poisoned delegation stage must never stay waiting on nothing, got ${mid?.status}`)
+  assert.ok(['queued', 'running'].includes(mid.status), `the delegation stage is requeued to finish upstream, got ${mid.status}`)
+})
+
+test('an evidence-less queued shell chain collapses instead of staying alive for a ghost claim', async (t) => {
+  const home = tempHome('ds-bot-queued-shell-chain-')
+
+  seedCoord(home, (db) => {
+    db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'dm-a' })
+    db.ensureForegroundWork({ botId: 'b', workId: 'fg:b', logicalAddress: 'foreground:b', sessionId: 'dm-b' })
+    db.ensureForegroundWork({ botId: 'c', workId: 'fg:c', logicalAddress: 'foreground:c', sessionId: 'dm-c' })
+    db.createWork({
+      workId: 'ex-outer-queued', botId: 'b', kind: 'task', logicalAddress: 'task:ex-outer-queued',
+      status: 'waiting', parentWorkId: 'fg:a', sessionId: 'dm-b',
+    })
+    db.createCall({
+      callId: 'c_ex-outer-queued', parentWorkId: 'fg:a', childWorkId: 'ex-outer-queued',
+      callerBotId: 'a', calleeBotId: 'b', returnAddress: 'foreground:a',
+    })
+    // The inner shell is bare but QUEUED: before the fix it counted as "in flight", so the
+    // whole chain stayed alive and the scheduler could claim a contentless ghost turn.
+    db.createWork({
+      workId: 'ex-inner-queued', botId: 'c', kind: 'task', logicalAddress: 'task:ex-inner-queued',
+      status: 'queued', parentWorkId: 'ex-outer-queued', sessionId: 'dm-c',
+    })
+    db.createCall({
+      callId: 'c_ex-inner-queued', parentWorkId: 'ex-outer-queued', childWorkId: 'ex-inner-queued',
+      callerBotId: 'b', calleeBotId: 'c', returnAddress: 'task:ex-outer-queued',
+    })
+    db.parkWaiting('fg:a')
+  })
+
+  const host = startHost(t, { home, team: seedTeam() })
+  await host.rt.adoptLiveWork()
+  await realDelay(300)
+
+  assert.equal(host.rt.coordDb.getWork('ex-inner-queued')?.status, 'stopped', 'the queued empty shell is dropped')
+  assert.equal(host.rt.coordDb.getWork('ex-outer-queued')?.status, 'stopped', 'the outer empty shell collapses with it')
+  assert.equal(host.agentOf('dm-c').calls.length, 0, 'the queued shell is never ghost-claimed')
+  assert.equal(host.agentOf('dm-b').calls.length, 0, 'the outer shell is never ghost-dispatched')
+  const fg = host.rt.coordDb.getWork('fg:a')
+  assert.ok(fg !== undefined && fg.status === 'idle', `the chain caller is un-starved to idle, got ${fg?.status}`)
+})
+
+test('fixed-point shell classification sees real children beyond the first 1000 rows and never silently stops their chain', async (t) => {
+  const home = tempHome('ds-bot-shell-window-')
+
+  seedCoord(home, (db) => {
+    db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'dm-a' })
+    db.ensureForegroundWork({ botId: 'b', workId: 'fg:b', logicalAddress: 'foreground:b', sessionId: 'dm-b' })
+    db.ensureForegroundWork({ botId: 'c', workId: 'fg:c', logicalAddress: 'foreground:c', sessionId: 'dm-c' })
+    // The middle stage is intentionally BARE apart from its outgoing delegation: no title,
+    // no ref, no inbox content — only its real child makes it a delegation stage. The leaf
+    // is the OLDEST active row: 1100 filler rows (paused, so the sweep never touches them)
+    // push it far beyond row 1000 in `updated_at DESC` order, while the middle stage is
+    // re-touched last so it lands inside the first rows. Any truncated fixed-point window
+    // drops the leaf off the back and the middle stage suddenly looks bare.
+    db.createWork({
+      workId: 'aa-real-mid', botId: 'b', kind: 'task', logicalAddress: 'task:aa-real-mid',
+      status: 'waiting', parentWorkId: 'fg:a', sessionId: 'dm-b',
+    })
+    db.createWork({
+      workId: 'zz-real-leaf', botId: 'c', kind: 'task', logicalAddress: 'task:zz-real-leaf',
+      status: 'queued', parentWorkId: 'aa-real-mid', sessionId: 'dm-c', title: 'Real leaf work',
+    })
+    db.createCall({
+      callId: 'c_aa-real-mid', parentWorkId: 'fg:a', childWorkId: 'aa-real-mid',
+      callerBotId: 'a', calleeBotId: 'b', returnAddress: 'foreground:a',
+    })
+    db.createCall({
+      callId: 'c_zz-real-leaf', parentWorkId: 'aa-real-mid', childWorkId: 'zz-real-leaf',
+      callerBotId: 'b', calleeBotId: 'c', returnAddress: 'task:aa-real-mid',
+      initialMessage: { dedupKey: 'req-zz-real-leaf', bodyPreview: 'Leaf', payload: { text: 'Leaf', role: 'request' } },
+    })
+    db.transaction(() => {
+      for (let i = 0; i < 1100; i += 1) {
+        db.createWork({
+          workId: `zz-filler-${String(i).padStart(4, '0')}`, botId: 'c', kind: 'task',
+          logicalAddress: `task:zz-filler-${i}`, status: 'paused', sessionId: 'dm-c',
+        })
+      }
+    })
+    // Re-touching the middle stage makes it the newest row (ties break toward 'aa-*' too),
+    // so it is inside any window while its leaf is out of it.
+    db.rebindSession('aa-real-mid', 'dm-b')
+  })
+
+  const host = startHost(t, { home, team: seedTeam() })
+  await host.rt.adoptLiveWork()
+  await realDelay(400)
+
+  // The middle stage survives: its real child exists beyond row 1000 and must still count.
+  const mid = host.rt.coordDb.getWork('aa-real-mid')
+  assert.ok(mid !== undefined && !['done', 'failed', 'stopped'].includes(mid.status), `the middle stage must never be silently stopped, got ${mid?.status}`)
+  assert.equal(host.rt.coordDb.getCall('c_zz-real-leaf')?.status, 'open', 'the delegation chain stays intact')
+  const leaf = host.rt.coordDb.getWork('zz-real-leaf')
+  assert.ok(leaf !== undefined && !['done', 'failed', 'stopped'].includes(leaf.status), `the real leaf survives, got ${leaf?.status}`)
 })
 
 test('an interrupted empty work shell is dropped silently instead of requeued into a ghost turn or restart notice', async (t) => {
@@ -445,7 +677,12 @@ test('a child shell of a non-foreground parent is never dropped, and nested shel
   const bCalls = host.agentOf('dm-b').calls.filter(([kind]) => kind === 'followup')
   assert.ok(bCalls.length <= 1, `at most the real stage's request reaches dm-b, got ${bCalls.length}`)
   if (bCalls.length === 1) assert.equal(bCalls[0][1].source.coordWorkId, 'w-stage', 'only the real stage dispatches')
-  assert.equal(host.agentOf('dm-c').calls.length, 0)
+  // The chain-protected bare child is a migration-shaped delegation stage waiting on
+  // nothing: the invariant sweep requeues it to finish upstream, so dm-c may receive at
+  // most its own continuation — never anything for the collapsed shells.
+  const cCalls = host.agentOf('dm-c').calls.filter(([kind]) => kind === 'followup')
+  assert.ok(cCalls.length <= 1, `at most the delegation stage's continuation reaches dm-c, got ${cCalls.length}`)
+  if (cCalls.length === 1) assert.equal(cCalls[0][1].source.coordWorkId, 'w-stage-child', 'only the surviving delegation stage may dispatch to dm-c')
 })
 
 test('a work whose delivery evidence was cleared by reconciliation is requeued, never dropped as a shell', async (t) => {
@@ -877,7 +1114,11 @@ test('reconcileLostWorks protects living Bots across part switches while abandon
   await settle(() => host.rt.coordDb.getWork('w-gone-bot')?.status === 'stopped'
     && host.rt.coordDb.getWork('w-gone-room')?.status === 'stopped')
 
-  assert.equal(host.rt.coordDb.getWork('w-sw-state')?.status, 'waiting', 'living Bot work across part switch stays untouched')
+  // The work is genuinely starved by design here (waiting with unread content and zero
+  // required waits): the startup invariant sweep requeues it so the unread request is
+  // consumed instead of sitting forever. What matters is reconcileLostWorks never abandons
+  // it — it stays live and is never terminal.
+  assert.ok(['waiting', 'queued', 'running'].includes(host.rt.coordDb.getWork('w-sw-state')?.status), `living Bot work across part switch stays untouched, got ${host.rt.coordDb.getWork('w-sw-state')?.status}`)
   assert.equal(host.rt.coordDb.getWork('w-gone-bot')?.status, 'stopped', 'work targeting deleted Bot settles as stopped')
   assert.equal(host.rt.coordDb.getWork('w-gone-room')?.status, 'stopped', 'work targeting deleted group settles as stopped')
 })

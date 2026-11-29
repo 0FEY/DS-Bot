@@ -246,7 +246,10 @@ export function install(rt) {
   // open child calls reaches a real child. Shells chained only to other shells stay
   // candidates and collapse together bottom-up.
   const collectEmptyShells = (coordDb) => {
-    const works = coordDb.listWorks({ activeOnly: true, limit: 1000 })
+    // Chain classification is a global fixed point, so it must see EVERY live work: a
+    // truncated window treats a real child beyond the cutoff as nonexistent and drops
+    // the live delegation stage above it. `limit: null` loads all non-terminal rows.
+    const works = coordDb.listWorks({ activeOnly: true, limit: null })
     const byId = new Map(works.map(work => [work.workId, work]))
     const candidates = new Set()
     for (const work of works) {
@@ -278,28 +281,34 @@ export function install(rt) {
             const target = byId.get(targetId)
             if (target === undefined) return false
             if (!candidates.has(targetId)) return true
-            // A candidate child counts as life when it is genuinely in flight itself:
-            // running or queued works are mid-delivery, never resting bookkeeping.
-            return target.status === 'running' || target.status === 'queued'
+            // A candidate child counts as life only while it is genuinely in flight:
+            // `running` means bytes are moving right now. An evidence-less `queued`
+            // candidate is NOT in flight — a real queued delegation carries its initial
+            // request in the inbox, so a queued candidate is by construction a contentless
+            // shell whose turn would be a ghost, and counting it as life would keep the
+            // whole chain of empty shells alive and let the scheduler claim it.
+            return target.status === 'running'
           }
           // A non-foreground delegation parent that is itself real.
           if (typeof work.parentWorkId === 'string' && work.parentWorkId !== '' && !work.parentWorkId.startsWith('fg:') && real(work.parentWorkId)) {
             protective = true
           }
           if (!protective) {
-            for (const call of coordDb.listCalls({ childWorkId: workId, status: 'open', limit: 5 })) {
+            // Every edge is loaded unbounded: a real caller or child hiding beyond an
+            // arbitrary row cutoff must never make a live delegation look bare.
+            for (const call of coordDb.listCalls({ childWorkId: workId, status: 'open', limit: null })) {
               const caller = byId.get(call.parentWorkId) ?? coordDb.getWork(call.parentWorkId)
               if (caller !== undefined && caller.kind !== 'foreground' && real(caller.workId)) { protective = true; break }
             }
           }
           // Own call waits or child calls reaching live works are genuine delegations.
           if (!protective) {
-            for (const wait of coordDb.listWaits({ workId, kind: 'call', status: 'open', limit: 20 })) {
+            for (const wait of coordDb.listWaits({ workId, kind: 'call', status: 'open', limit: null })) {
               if (liveChild(wait.targetWorkId)) { protective = true; break }
             }
           }
           if (!protective) {
-            for (const call of coordDb.listCalls({ parentWorkId: workId, status: 'open', limit: 20 })) {
+            for (const call of coordDb.listCalls({ parentWorkId: workId, status: 'open', limit: null })) {
               if (liveChild(call.childWorkId)) { protective = true; break }
             }
           }
@@ -331,33 +340,93 @@ export function install(rt) {
   }
 
   // Silently retire one empty shell: the call closes without waking or notifying anyone,
-  // exactly as if the never-received exchange had never been tracked.
+  // exactly as if the never-received exchange had never been tracked. The settle, the
+  // caller reads and the un-starving of every affected caller commit in ONE SQLite
+  // transaction: a crash between two separate commits once left a caller in `waiting`
+  // with zero open required waits and nothing ever requeued it. Whatever still slipped
+  // past a crash before this fix existed is healed by the startup invariant sweep.
   const dropEmptyShell = (coordDb, work) => {
-    // The callers are read BEFORE the settle closes the calls and their waits.
-    let callerIds = []
     try {
-      callerIds = new Set(coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: 20 }).map(call => call.parentWorkId).filter(Boolean))
-    } catch {
-      callerIds = []
-    }
-    try {
-      const res = coordDb.settleWork({
-        workId: work.workId,
-        outcome: 'stopped',
-        force: true,
-        notifyParents: false,
-        summary: '',
-        error: { code: 'coordination/empty_shell', message: 'Empty work shell dropped silently on restart' },
+      return coordDb.transaction(() => {
+        // The callers are read BEFORE the settle closes the calls and their waits.
+        const callerIds = new Set(coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: null }).map(call => call.parentWorkId).filter(Boolean))
+        const res = coordDb.settleWork({
+          workId: work.workId,
+          outcome: 'stopped',
+          force: true,
+          notifyParents: false,
+          summary: '',
+          error: { code: 'coordination/empty_shell', message: 'Empty work shell dropped silently on restart' },
+        })
+        const droppedNow = res?.settled === true
+        if (droppedNow) {
+          for (const callerId of callerIds) unstarveCaller(coordDb, callerId)
+        }
+        return droppedNow
       })
-      const droppedNow = res?.settled === true
-      if (droppedNow) {
-        for (const callerId of callerIds) unstarveCaller(coordDb, callerId)
-      }
-      return droppedNow
     } catch (error) {
       rt.warn?.('ds-bot: dropping empty work shell %s failed: %s', work.workId, error?.message ?? error)
       return false
     }
+  }
+
+  // Replay one undelivered legacy reply the ledger holds for a migrated delegation: the
+  // v1 writer crashed after writing the reply bytes but before delivering them, so on
+  // restart the child work is still `waiting` on nothing, its call is open and the
+  // caller's inbox is empty — and no new turn-end will ever fire the late-answer path.
+  // Settling the child as done with the reply text is the coordDb-native delivery: the
+  // call closes atomically, the reply lands in the caller's inbox as its result and the
+  // caller is requeued to consume it. The ledger then gets its `delivered` mark so the
+  // replay never repeats and the pair view agrees with what the caller actually saw.
+  const replayUndeliveredLegacyReplies = async (coordDb) => {
+    let replayed = 0
+    if (typeof rt.undeliveredReplyOf !== 'function') return 0
+    for (const work of coordDb.listWorks({ activeOnly: true, limit: null })) {
+      if (work.meta?.migratedFrom !== 'state.works') continue
+      const legacyId = work.meta?.legacyWorkId
+      if (typeof legacyId !== 'string' || legacyId === '') continue
+      let replyRecord
+      try {
+        const caller = coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: null })[0]?.callerBotId
+        replyRecord = rt.undeliveredReplyOf(work.botId, typeof caller === 'string' && caller !== '' ? caller : undefined, legacyId)
+      } catch (error) {
+        rt.warn?.('ds-bot: reading undelivered reply for %s failed: %s', work.workId, error?.message ?? error)
+        continue
+      }
+      if (replyRecord === undefined) continue
+      const text = typeof replyRecord.text === 'string' ? replyRecord.text : ''
+      const isTerminal = id => ['done', 'failed', 'stopped'].includes(coordDb.getWork(id)?.status)
+      let settled = false
+      try {
+        // `closeWork` resolves the legacy id to the migrated coordDb work, keeps a long
+        // reply whole in its result file and settles as done with parents notified — the
+        // caller wakes through the normal required-wait path instead of hanging forever.
+        // Whether it fired is read from the work itself, never from its return value (a
+        // parentless work settles just the same while returning undefined).
+        rt.closeWork?.(legacyId, rt.botOf?.(work.botId)?.name ?? 'The other Bot', text)
+        settled = isTerminal(work.workId)
+        if (!settled) {
+          const res = coordDb.settleWork({
+            workId: work.workId,
+            outcome: 'done',
+            force: true,
+            summary: text,
+          })
+          settled = res?.settled === true
+        }
+      } catch (error) {
+        rt.warn?.('ds-bot: replaying undelivered reply of %s failed: %s', work.workId, error?.message ?? error)
+        continue
+      }
+      if (!settled) continue
+      try {
+        await rt.markReplyDelivered?.(replyRecord.from, replyRecord.to, legacyId)
+      } catch (error) {
+        rt.warn?.('ds-bot: marking replayed reply of %s delivered failed: %s', work.workId, error?.message ?? error)
+      }
+      replayed += 1
+    }
+    return replayed
   }
 
   // Drops every shell the fixed point found, bottom-up (deepest nesting first) so each
@@ -470,6 +539,15 @@ export function install(rt) {
       // `reconcileLostWorks` would otherwise abandon them loudly, and the scheduler would
       // otherwise ghost-dispatch them as contentless "(continue work)" turns.
       sweepEmptyWorkShells(coordDb)
+      // Replay undelivered legacy ledger replies before reconciliation: their works are real
+      // delegations in flight whose result bytes already exist, so they complete now instead
+      // of hanging `waiting` forever behind an open call nobody will ever close.
+      try {
+        await replayUndeliveredLegacyReplies(coordDb)
+      } catch (error) {
+        rt.warn?.('ds-bot: replaying undelivered legacy replies failed: %s', error?.message ?? error)
+      }
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       rt.reconcileLostWorks?.()
 
       // Cancel orphan open `approval` waits whose in-memory approval no longer exists after
@@ -649,6 +727,15 @@ export function install(rt) {
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.reconcileApiRuns?.()
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      // Invariant sweep, always last before the scheduler wakes: no live work may sit in
+      // `waiting` with zero open required waits. Every wait-closing path repairs its waiter
+      // atomically now, but a database recovered from a crash before those repairs existed
+      // (or killed between them) self-heals here instead of deadlocking silently forever.
+      try {
+        coordDb.sweepStarvedWaitingWorks?.()
+      } catch (error) {
+        rt.warn?.('ds-bot: starved-waiter invariant sweep failed: %s', error?.message ?? error)
+      }
       await rt.kickScheduler?.()
     })().finally(() => {
       if (adopting === run) adopting = null
