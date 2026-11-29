@@ -168,11 +168,13 @@ export function install(rt) {
   const groupRetries = new WeakMap()
   const singleToolRetries = new WeakMap()
   const scheduledTurns = new WeakMap()
-  // O(1) tracker of whether the latest streaming attempt per sessionId emitted any
-  // visible text or tool-call chunks, avoiding deprecated O(N) `snapshotEvents()` scans.
-  const attemptOutput = new Map()
-  const lastAttemptProducedOutput = (agent, turn, step) => {
-    const entry = agent?.id === undefined ? undefined : attemptOutput.get(agent.id)
+  // O(1) tracker of whether any streaming attempt in the current step per sessionId
+  // emitted visible text or tool-call chunks, avoiding deprecated O(N) `snapshotEvents()`
+  // scans. Never reset on `agent/assistant-stream` `start` for the same (turn, step), so
+  // DSH's internal short retry cannot wipe partial output recorded on an earlier attempt.
+  const stepOutput = new Map()
+  const stepProducedOutput = (agent, turn, step) => {
+    const entry = agent?.id === undefined ? undefined : stepOutput.get(agent.id)
     return entry !== undefined && entry.turn === turn && entry.step === step && entry.hasOutput === true
   }
   const stepBudget = (map, agent, turn, step) => {
@@ -184,7 +186,7 @@ export function install(rt) {
     return retries
   }
   ctx.on?.('agent/pre-step', async ({ agent, step, signal }, next) => {
-    if (agent?.id !== undefined) attemptOutput.delete(agent.id)
+    if (agent?.id !== undefined) stepOutput.delete(agent.id)
     const decision = await next()
     if (step === 1 && signal !== undefined && rt.chatOwners?.has(agent.id) && !rt.taskOwners?.has(agent.id)
       && decision?.kind === 'enter' && decision.messages.some(message => message.source.kind === 'schedule')) {
@@ -196,22 +198,21 @@ export function install(rt) {
     const id = agent?.id
     if (id === undefined || frame === undefined) return
     if (frame.type === 'start') {
-      attemptOutput.set(id, { turn: frame.turn, step: frame.step, attemptId: frame.attemptId, hasOutput: false })
+      const current = stepOutput.get(id)
+      if (current === undefined || current.turn !== frame.turn || current.step !== frame.step) {
+        stepOutput.set(id, { turn: frame.turn, step: frame.step, hasOutput: false })
+      }
       return
     }
     if (frame.type === 'chunk') {
       if (!chunkHasOutput(frame.chunk)) return
-      const current = attemptOutput.get(id)
-      if (current !== undefined && current.attemptId === frame.attemptId) current.hasOutput = true
-      else attemptOutput.set(id, { turn: current?.turn, step: current?.step, attemptId: frame.attemptId, hasOutput: true })
-      return
-    }
-    if (frame.type === 'end' && frame.outcome?.kind === 'committed' && frame.outcome.eventType === 'assistant/message') {
-      if (attemptOutput.get(id)?.attemptId === frame.attemptId) attemptOutput.delete(id)
+      const current = stepOutput.get(id)
+      if (current !== undefined) current.hasOutput = true
+      else stepOutput.set(id, { turn: frame.turn, step: frame.step, hasOutput: true })
     }
   })
   ctx.on?.('session/event', (session, event) => {
-    if (event?.type === 'turn/end' && session?.id !== undefined) attemptOutput.delete(session.id)
+    if (event?.type === 'turn/end' && session?.id !== undefined) stepOutput.delete(session.id)
   })
   serviceOf(ctx, 'systemPrompt')?.context?.({
     name: 'ds-bot:single-tool-retry',
@@ -234,6 +235,7 @@ export function install(rt) {
     const { agent, turn, step, signal, failure } = payload
     const code = failureCode(failure)
     const policy = payload.retryPolicy ?? retryPolicyOf(ctx, payload.provider)
+    const hadOutputBeforeNext = stepProducedOutput(agent, turn, step)
     // DSH's `retryPolicy.mode === 'always'` ignores both retryableCodes and maxRetries,
     // which turns fatal quota/auth errors or persistent provider failures into an endless
     // loop. Short-circuit fatal codes and cap transient retries per step for Bot sessions,
@@ -271,13 +273,13 @@ export function install(rt) {
     }
     // Group turns retry transient provider overload with longer bounded waits (10s -> 120s)
     // after DSH's own short normal-mode retry budget runs out (#2555). Skip local-agent
-    // routes, disabled retry policies, and any failed attempt that already emitted output
-    // or tool calls so nothing is duplicated.
+    // routes, disabled retry policies, and any step that already emitted output or tool
+    // calls on any attempt so nothing is duplicated.
     if (decided === undefined && signal !== undefined && !signal.aborted
       && rt.groupOwners?.has(agent.id) && !rt.isLocalAgentRoute?.(payload.provider)
       && policy?.mode === 'normal' && (policy.maxRetries ?? 1) > 0
       && GROUP_OVERLOAD_CODES.has(code) && totalRetries.count < ALWAYS_RETRY_MAX
-      && !lastAttemptProducedOutput(agent, turn, step)) {
+      && !hadOutputBeforeNext && !stepProducedOutput(agent, turn, step)) {
       const retries = stepBudget(groupRetries, agent, turn, step)
       if (retries.count < GROUP_OVERLOAD_RETRIES) {
         const delay = retryDelayMs(policy, failure, retries.count + 1, rt.config?.llmRetryBackoff ?? GROUP_OVERLOAD_BACKOFF, Math.random)
@@ -1156,7 +1158,7 @@ export function install(rt) {
 
   const forgetSessionModel = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
-    attemptOutput.delete(sessionId)
+    stepOutput.delete(sessionId)
     sessionSelections.delete(sessionId)
     selectedSessions.delete(sessionId)
     sessionRetry.delete(sessionId)
@@ -1168,7 +1170,7 @@ export function install(rt) {
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id
     if (id === undefined) return
-    attemptOutput.delete(id)
+    stepOutput.delete(id)
     sessionSelections.delete(id)
     selectedSessions.delete(id)
   })
@@ -1180,7 +1182,7 @@ export function install(rt) {
       clearTimeout(adaptersSyncTimer)
       adaptersSyncTimer = undefined
     }
-    attemptOutput.clear()
+    stepOutput.clear()
     reasoningCache.clear()
     sessionSelections.clear()
     selectedSessions.clear()

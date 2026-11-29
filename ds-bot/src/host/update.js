@@ -151,14 +151,31 @@ async function writeFileAtomically(filePath, content, atomic) {
 }
 
 function readInstalledPackageState(dir, name) {
-  const manifestPath = join(dir, 'node_modules', name, 'package.json')
-  if (!existsSync(manifestPath)) return { exists: false, raw: undefined, version: null }
+  const pkgDir = join(dir, 'node_modules', name)
+  const manifestPath = join(pkgDir, 'package.json')
+  if (!existsSync(manifestPath)) return { exists: false, raw: undefined, version: null, entryExists: false, entryRaw: undefined }
   try {
     const raw = readFileSync(manifestPath, 'utf8')
-    const version = cleanVersion(JSON.parse(raw)?.version)
-    return { exists: true, raw, version }
+    const parsed = JSON.parse(raw)
+    const version = cleanVersion(parsed?.version)
+    const main = typeof parsed?.main === 'string' && parsed.main.trim() !== '' ? parsed.main.trim() : 'index.js'
+    const candidate = join(pkgDir, main)
+    const entryPath = existsSync(candidate) || /\.[cm]?js$/i.test(main)
+      ? candidate
+      : existsSync(`${candidate}.js`) ? `${candidate}.js` : candidate
+    let entryExists = false
+    let entryRaw
+    if (existsSync(entryPath)) {
+      try {
+        entryRaw = readFileSync(entryPath, 'utf8')
+        entryExists = true
+      } catch {
+        entryExists = false
+      }
+    }
+    return { exists: true, raw, version, entryExists, entryRaw }
   } catch {
-    return { exists: true, raw: undefined, version: null }
+    return { exists: true, raw: undefined, version: null, entryExists: false, entryRaw: undefined }
   }
 }
 
@@ -172,7 +189,7 @@ function snapshotProfileState(dir) {
     files,
     hadLockfile: files.some(file => file.name === 'pnpm-lock.yaml' && file.content !== undefined),
     installed,
-    oldVersion: installed.version ?? PKG.version,
+    oldVersion: installed.exists ? installed.version : cleanVersion(PKG.version),
   }
 }
 
@@ -195,7 +212,10 @@ async function restoreProfileFiles(files, atomic, note) {
 function needsNodeModulesRepair(dir, snapshot) {
   const after = readInstalledPackageState(dir, PKG.name)
   if (!snapshot.installed.exists) return after.exists
-  return !after.exists || after.version !== snapshot.oldVersion || after.raw !== snapshot.installed.raw
+  if (!after.exists || after.version !== snapshot.oldVersion || after.raw !== snapshot.installed.raw) return true
+  if (!after.entryExists) return true
+  if (snapshot.installed.entryExists && after.entryRaw !== snapshot.installed.entryRaw) return true
+  return false
 }
 
 export function install(rt) {
@@ -358,16 +378,16 @@ export function install(rt) {
         }
       }
       const operations = hasCustomRunner ? null : await loadDshModule(ctx, PLUGIN_OPERATIONS)
-      if (!hasCustomRunner && typeof operations?.runPluginCommand !== 'function' && typeof operations?.runProfilePnpm !== 'function') {
+      const atomic = hasCustomRunner ? null : await loadDshModule(ctx, ATOMIC_WRITE)
+      if (!hasCustomRunner && (typeof atomic?.withFileLock !== 'function' || typeof operations?.runProfilePnpm !== 'function')) {
         return {
           application: 'failed',
           error: {
             code: 'in-place-unavailable',
-            diagnostic: `In-place update is unavailable in this profile; update ${PKG.name} from DSH Plugins or run "pnpm add ${chosen.spec}" in the profile directory.`,
+            diagnostic: `In-place update is unavailable in this profile because DSH transactional profile locking is unavailable; update ${PKG.name} from DSH Plugins or run "pnpm add ${chosen.spec}" in the profile directory.`,
           },
         }
       }
-      const atomic = hasCustomRunner ? null : await loadDshModule(ctx, ATOMIC_WRITE)
       const context = {
         profile: profile.name ?? 'default',
         dir: profile.dir,
@@ -396,12 +416,9 @@ export function install(rt) {
         // Never bind rollback to `lifetime.signal` (which may already be aborted on host
         // shutdown/restart): atomically restore package.json + pnpm-lock.yaml first, then
         // repair node_modules under a fresh bounded timeout if pnpm add already removed
-        // or mutated the installed package.
+        // or corrupted the installed package or its entry file.
         const restored = await restoreProfileFiles(snapshot.files, atomic, note)
         if (!restored || !needsNodeModulesRepair(profile.dir, snapshot)) return
-        const repairArgs = snapshot.hadLockfile
-          ? ['install', '--frozen-lockfile', '--prefer-offline']
-          : ['install', '--config.lockfile=false', '--prefer-offline']
         const repairOptions = {
           ...baseOptions,
           signal: AbortSignal.timeout(ROLLBACK_REPAIR_TIMEOUT_MS),
@@ -409,17 +426,44 @@ export function install(rt) {
           idleTimeoutMs: ROLLBACK_REPAIR_TIMEOUT_MS,
         }
         try {
-          const repaired = await invoke(repairArgs, repairOptions)
+          let repaired
+          if (snapshot.hadLockfile) {
+            repaired = await invoke(['install', '--frozen-lockfile', '--prefer-offline'], repairOptions)
+          } else if (snapshot.installed.exists) {
+            // Without an original lockfile, running `pnpm install` against a range like
+            // `^0.4.2` could resolve to the NEW version. Pin the exact old version during
+            // repair and then atomically restore the original package.json (and remove
+            // any lockfile pnpm created).
+            const repairArgs = [
+              'add',
+              `${PKG.name}@${snapshot.oldVersion}`,
+              '--save-exact',
+              '--config.lockfile=false',
+              '--prefer-offline',
+              ...(chosen.registry ? [`--registry=${chosen.registry}`] : []),
+            ]
+            try {
+              repaired = await invoke(repairArgs, repairOptions)
+            } finally {
+              await restoreProfileFiles(snapshot.files, atomic, note)
+            }
+          } else {
+            repaired = await invoke(['install', '--config.lockfile=false', '--prefer-offline'], repairOptions)
+          }
           const verified = readInstalledPackageState(profile.dir, PKG.name)
           const versionOk = snapshot.installed.exists
-            ? (verified.exists && verified.version === snapshot.oldVersion)
+            ? (verified.exists && verified.version === snapshot.oldVersion && verified.entryExists)
             : !verified.exists
           if (repaired?.exitCode !== 0 || repaired?.timedOut === true || !versionOk) {
             const detail = repaired?.timedOut === true
               ? 'repair timed out'
               : repaired?.exitCode !== 0
                 ? `pnpm exited ${repaired?.exitCode ?? 'unknown'}`
-                : `installed version is ${verified.exists ? (verified.version ?? 'unreadable') : 'missing'} (expected ${snapshot.oldVersion})`
+                : !verified.exists
+                  ? `installed package is missing (expected ${snapshot.oldVersion})`
+                  : !verified.entryExists
+                    ? `installed entry file is missing for ${verified.version ?? 'unreadable'}`
+                    : `installed version is ${verified.version ?? 'unreadable'} (expected ${snapshot.oldVersion})`
             note('ds-bot: rollback restored manifest/lockfile but failed to repair node_modules/%s to %s: %s', PKG.name, snapshot.oldVersion, detail)
           }
         } catch (error) {
@@ -428,6 +472,11 @@ export function install(rt) {
       }
       const runWithRollback = async (invoke) => {
         const snapshot = snapshotProfileState(profile.dir)
+        if (!snapshot.oldVersion) {
+          return {
+            unavailable: `In-place update is unavailable because the installed ${PKG.name} version could not be determined.`,
+          }
+        }
         let run
         try {
           run = await invoke(args, runOptions)
@@ -446,18 +495,21 @@ export function install(rt) {
       // restart), and `hmr.runExclusive` cannot safely wrap a multi-minute network pnpm
       // run or shutdown rollback because HMR disposal awaits queued exclusive tasks and
       // rejects new ones once closing. Holding DSH's profile `package.json` file lock
-      // serializes this in-place upgrade (and its rollback/repair) against all
-      // `pluginManager` and CLI package mutations; an unrelated external file-watcher
-      // HMR recomposition during the pnpm run remains a DSH-layer limitation.
+      // via `withFileLock` + `runProfilePnpm` serializes the entire snapshot + upgrade +
+      // rollback/repair transaction against all `pluginManager` and CLI package mutations.
       const run = hasCustomRunner
         ? await runWithRollback((cmdArgs, cmdOptions) => rt.runPluginCommand(context, cmdArgs, cmdOptions))
-        : typeof atomic?.withFileLock === 'function' && typeof operations?.runProfilePnpm === 'function'
-          ? await atomic.withFileLock(
-            join(profile.dir, 'package.json'),
-            () => runWithRollback((cmdArgs, cmdOptions) => operations.runProfilePnpm(context, cmdArgs, cmdOptions)),
-            { waitMs: 120_000 },
-          )
-          : await runWithRollback((cmdArgs, cmdOptions) => operations.runPluginCommand(context, cmdArgs, cmdOptions))
+        : await atomic.withFileLock(
+          join(profile.dir, 'package.json'),
+          () => runWithRollback((cmdArgs, cmdOptions) => operations.runProfilePnpm(context, cmdArgs, cmdOptions)),
+          { waitMs: 120_000 },
+        )
+      if (run?.unavailable) {
+        return {
+          application: 'failed',
+          error: { code: 'in-place-unavailable', diagnostic: run.unavailable },
+        }
+      }
       if (lifetime.signal.aborted) {
         return { application: 'cancelled', error: { code: 'cancelled', diagnostic: 'update cancelled' } }
       }

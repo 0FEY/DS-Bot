@@ -22,6 +22,8 @@ async function runGroupTurn(t, {
   localRoute = false,
   emitOutputBeforeError = false,
   emitToolCallBeforeError = false,
+  emitOutputOnAttempt,
+  emitToolCallOnAttempt,
   backoff = fastBackoff,
   stopAtAttempt,
   providerId = 'mock',
@@ -39,12 +41,13 @@ async function runGroupTurn(t, {
       return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100000 } }
     }
     async *stream() {
-      if (++attempts <= failures) {
-        if (emitOutputBeforeError) {
+      const attempt = ++attempts
+      if (attempt <= failures) {
+        if (emitOutputBeforeError || emitOutputOnAttempt?.(attempt)) {
           yield { type: 'block-start', index: 0, blockType: 'text' }
           yield { type: 'text-delta', index: 0, text: 'Partial answer before error' }
         }
-        if (emitToolCallBeforeError) {
+        if (emitToolCallBeforeError || emitToolCallOnAttempt?.(attempt)) {
           yield { type: 'block-start', index: 0, blockType: 'tool-call' }
           yield { type: 'tool-call-delta', index: 0, id: 'call_1', name: 'bash', argumentsDelta: '{"command":"ls"}' }
         }
@@ -120,6 +123,7 @@ for (const spec of [
   { label: 'server is busy', message: 'The server is busy right now, please retry' },
   { label: 'high demand', message: 'Model is experiencing high demand' },
   { label: '529 overloaded_error', message: 'Anthropic returned 529 overloaded_error' },
+  { label: 'service unavailable', message: 'Service unavailable, please retry later' },
   { label: 'structured status 503', status: 503, message: 'Upstream failure' },
   { label: 'structured status 529', status: 529, message: 'Upstream failure' },
   { label: 'structured service_unavailable code', errorCode: 'service_unavailable', message: 'Upstream failure' },
@@ -141,6 +145,7 @@ for (const spec of [
 
 for (const message of [
   'Invalid parameter: temperature out of range',
+  '503/model.json not found',
   'error in /path/503/file.js',
   'line 503: unexpected token',
   'request-id: req-503-abc failed',
@@ -148,7 +153,9 @@ for (const message of [
   'insufficient_quota: servers are currently overloaded',
   'billing account suspended: server is busy',
   'unauthorized: service_unavailable',
+  'HTTP 401: service unavailable',
   'HTTP 402 payment required: model at capacity',
+  'HTTP 403: server overloaded',
   'invalid api key (temporarily overloaded)',
 ]) {
   test(`group turn does not misclassify "${message}" as overload`, async (t) => {
@@ -200,6 +207,31 @@ test('group turn does not retry when failed request already produced partial tex
   })
   assert.deepEqual(toolPartial.ends, ['error'])
   assert.equal(toolPartial.attempts, 1)
+})
+
+test('group turn does not fire a 3rd retry when Attempt 1 emitted output and DSH short retry (Attempt 2) failed with 0 output', async (t) => {
+  // Attempt 1 emits text + fails SERVER -> DSH built-in retry (maxRetries=1) runs Attempt 2
+  // with 0 output + fails SERVER -> DS Bot must remember Attempt 1 output for this step and
+  // NOT fire Attempt 3.
+  const textThenZero = await runGroupTurn(t, {
+    code: 'SERVER',
+    message: 'Provider overloaded',
+    failures: 5,
+    policyConfig: { mode: 'normal', maxRetries: 1, backoff: fastBackoff },
+    emitOutputOnAttempt: attempt => attempt === 1,
+  })
+  assert.deepEqual(textThenZero.ends, ['error'])
+  assert.equal(textThenZero.attempts, 2)
+
+  const toolThenZero = await runGroupTurn(t, {
+    code: 'SERVER',
+    message: 'Provider overloaded',
+    failures: 5,
+    policyConfig: { mode: 'normal', maxRetries: 1, backoff: fastBackoff },
+    emitToolCallOnAttempt: attempt => attempt === 1,
+  })
+  assert.deepEqual(toolThenZero.ends, ['error'])
+  assert.equal(toolThenZero.attempts, 2)
 })
 
 test('group turn retry honors Retry-After up to 120s and cancels immediately on abort', async (t) => {

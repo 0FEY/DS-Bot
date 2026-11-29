@@ -33,9 +33,10 @@ const SIGN_IN_CODES = new Set(['ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT',
 // and the body says which one it is. A rekey cannot fix an audit, so it keeps its own
 // code; the audit body and request id stay for the card and the diagnostics.
 const CONTENT_POLICY = /content[\s_-]?polic|content[\s_-]?violation|content[\s_-]?filter|内容审计|内容安全|风险规则/i
-// Explicit auth/quota/billing signals always take precedence so non-standard
-// provider errors are never misclassified as transient server overload (#2555).
-const NON_OVERLOAD_INDICATOR = /\b(?:insufficient_quota|quota|billing|unauthorized|invalid[_\s-]?api[_\s-]?key|api[_\s-]?key\s+(?:is\s+)?invalid|authentication\s+fail(?:ed|ure)?|payment\s+required|credit\s+balance|out\s+of\s+(?:quota|balance|credits?)|usage\s+limit\s+exceeded)\b|\b402\b/i
+// Explicit auth/quota/billing signals (including explicit HTTP/status 401/402/403)
+// always take precedence so non-standard provider errors are never misclassified as
+// transient server overload (#2555).
+const NON_OVERLOAD_INDICATOR = /\b(?:insufficient_quota|quota|billing|unauthorized|invalid[_\s-]?api[_\s-]?key|api[_\s-]?key\s+(?:is\s+)?invalid|authentication\s+fail(?:ed|ure)?|payment\s+required|credit\s+balance|out\s+of\s+(?:quota|balance|credits?)|usage\s+limit\s+exceeded)\b|(?:^(?:401|402|403)(?:\s|:|$)|\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:[\s_-]*code)?\s*[:=(]?\s*|(?:error|code|returned)\s*[:=(]?\s*)(?:401|402|403)(?=$|[\s:,)\]]|\.(?:\s|$)))/i
 const NON_OVERLOAD_STATUSES = new Set([401, 402, 403])
 const NON_OVERLOAD_CODES = new Set([
   'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL',
@@ -47,8 +48,8 @@ const NON_OVERLOAD_CODES = new Set([
 const OVERLOAD_STATUSES = new Set([503, 529])
 const OVERLOAD_PROVIDER_CODES = new Set(['overloaded_error', 'service_unavailable'])
 // Narrow text matching to explicit capacity/overload phrases, provider error
-// codes, or HTTP/status-prefixed 503/529 (never bare 503 inside paths/ids).
-const OVERLOAD_MESSAGE = /\b(?:overloaded_error|service_unavailable|overloaded|at\s+capacity|server(?:s)?\s+(?:is|are)\s+(?:currently\s+)?busy|high\s+demand|temporarily\s+overloaded)\b|(?:^|\b(?:http(?:\/\d(?:\.\d)?)?|status|code|error|returned)\s*[:=(]?\s*)(?:503|529)\b/i
+// codes, or HTTP/status-prefixed 503/529 (never bare 503 inside paths/ids such as 503/model.json).
+const OVERLOAD_MESSAGE = /\b(?:overloaded_error|service_unavailable|service\s+(?:is\s+)?(?:temporarily\s+)?unavailable|overloaded|at\s+capacity|server(?:s)?\s+(?:is|are)\s+(?:currently\s+)?busy|high\s+demand|temporarily\s+overloaded)\b|(?:^(?:503|529)(?:\s|:|$)|\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:[\s_-]*code)?\s*[:=(]?\s*|(?:error|code|returned)\s*[:=(]?\s*)(?:503|529)(?=$|[\s:,)\]]|\.(?:\s|$)))/i
 const REQUEST_ID = /(?:request[-_ ]?id|x-request-id)["'\s:=]+([A-Za-z0-9._:-]{6,})/i
 
 const requestIdOf = (message) => {

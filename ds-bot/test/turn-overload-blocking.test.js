@@ -17,27 +17,40 @@ test('isOverloadFailure and normalizeFailureCode prioritize structured signals a
   assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', errorCode: 'service_unavailable', message: 'retry later' }), true)
   assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'HTTP 503 Service Unavailable' }), true)
   assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'status 503 from provider' }), true)
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'status code: 503' }), true)
   assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: '503 Service Unavailable' }), true)
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'Service unavailable' }), true)
+  assert.equal(isOverloadFailure({ code: 'LOCAL_AGENT_ERROR', message: 'Service unavailable, please retry' }), true)
   assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'Server is busy due to high demand' }), true)
   assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'Model temporarily overloaded' }), true)
 
-  // Bare 503 inside file paths, line numbers, or request IDs must NEVER match.
+  // Bare 503 inside file paths, path segments, line numbers, or request IDs must NEVER match.
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: '503/model.json not found' }), false)
+  assert.equal(normalizeFailureCode({ code: 'PI_AI_ERROR', message: '503/model.json not found' }), 'PI_AI_ERROR')
+  assert.equal(normalizeFailureCode({ code: 'LOCAL_AGENT_ERROR', message: '503/model.json not found' }), 'LOCAL_AGENT_ERROR')
   assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'error in /path/503/file.js' }), false)
   assert.equal(normalizeFailureCode({ code: 'PI_AI_ERROR', message: 'error in /path/503/file.js' }), 'PI_AI_ERROR')
   assert.equal(normalizeFailureCode({ code: 'LOCAL_AGENT_ERROR', message: 'error in /path/503/file.js' }), 'LOCAL_AGENT_ERROR')
   assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'Syntax error at line 503' }), false)
   assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', message: 'request-id: req-503-xyz failed' }), false)
 
-  // Auth, quota, and billing indicators ALWAYS take precedence over overload wording or status.
+  // Auth, quota, and billing indicators (including HTTP 401/402/403) ALWAYS take precedence over overload wording or status.
   for (const error of [
     { code: 'PI_AI_ERROR', message: 'quota exceeded: service temporarily unavailable' },
     { code: 'PI_AI_ERROR', status: 503, message: 'insufficient_quota: servers overloaded' },
     { code: 'PI_AI_ERROR', message: 'billing suspended: server is busy' },
     { code: 'PI_AI_ERROR', message: 'unauthorized: service_unavailable' },
     { code: 'PI_AI_ERROR', message: '402 payment required: model at capacity' },
+    { code: 'PI_AI_ERROR', message: 'HTTP 401: service unavailable' },
+    { code: 'PI_AI_ERROR', message: 'HTTP 402: model at capacity' },
+    { code: 'PI_AI_ERROR', message: 'HTTP 403: server overloaded' },
+    { code: 'LOCAL_AGENT_ERROR', message: 'HTTP 403: server overloaded' },
+    { code: 'LOCAL_AGENT_ERROR', message: 'status 403: service unavailable' },
+    { code: 'LOCAL_AGENT_ERROR', message: '403: server is busy' },
     { code: 'PI_AI_ERROR', message: 'invalid api key: temporarily overloaded' },
     { code: 'PI_AI_ERROR', status: 402, message: 'overloaded' },
     { code: 'LOCAL_AGENT_ERROR', message: 'quota exceeded: service temporarily unavailable' },
+    { code: 'LOCAL_AGENT_ERROR', message: 'quota exceeded: service unavailable' },
   ]) {
     assert.equal(isOverloadFailure(error), false, `must not classify as overload: ${JSON.stringify(error)}`)
     assert.equal(normalizeFailureCode(error), error.code, `must preserve ${error.code}: ${JSON.stringify(error)}`)
@@ -51,6 +64,10 @@ test('turnFailure classifies provider overload on PI_AI_ERROR as SERVER and on L
   )
   assert.equal(
     turnFailure({ code: 'LOCAL_AGENT_ERROR', message: 'Selected model is at capacity. Please try a different model.' }).code,
+    'LOCAL_AGENT_BUSY',
+  )
+  assert.equal(
+    turnFailure({ code: 'LOCAL_AGENT_ERROR', message: 'Service unavailable, please retry later.' }).code,
     'LOCAL_AGENT_BUSY',
   )
   assert.equal(
