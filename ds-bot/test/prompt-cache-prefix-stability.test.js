@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { test } from 'node:test'
+import { Context } from '@deepseek-ai/cordis'
+import LlmRuntime, { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { install as installChatGPT } from '../src/host/chatgpt.js'
 import { sessionComplete } from '../src/host/browser/session-model.js'
 import { install as installExtraFolders } from '../src/host/extra-folders.js'
 import { install as installBuiltinPacks } from '../src/host/builtin-packs.js'
+import { stableCacheKey } from '../src/host/cache-key.js'
+import { install as installUsage } from '../src/host/usage.js'
 import { fakeContext } from './fake-ctx.js'
 import { inspect, review, setupV2 } from './approval-v2-helpers.js'
 
@@ -17,7 +25,7 @@ function chatGPTCacheHook() {
   const rt = {
     ctx,
     cacheAffinityOf: id => ({ child: 'parent', aside: 'parent', compact: 'parent', longchild: longRoot }[id]),
-    ownRequest: () => false,
+    ownRequest: options => options?.messages?.[0]?.source?.kind === 'memory-own',
     isLocalAgentRoute: () => false,
   }
   installChatGPT(rt, { env: {}, request: async () => ({ state: 'unsupported' }), ipc: { on() {}, off() {} } })
@@ -48,12 +56,36 @@ test('cache affinity isolates titles, inherits aside and prefix-preserving compa
   assert.equal(rt.originalSessionId(rewritten[0]), 'aside')
 
   rewritten.length = 0
-  invoke({ sessionId: 'compact', purpose: 'compaction', system: undefined, messages: [{ role: 'user' }, { role: 'assistant' }, { role: 'user' }] })
+  invoke({
+    sessionId: 'compact', purpose: 'compaction', system: undefined, toolHistory: { additions: [], removals: [] },
+    messages: [{ role: 'system' }, { role: 'user' }, { role: 'assistant' }, { role: 'user' }],
+  })
   assert.equal(rewritten[0].sessionId, 'parent', 'prefix-preserving compaction inherits the parent cache affinity root')
+  invoke({
+    sessionId: 'compact', purpose: 'compaction', system: undefined, toolHistory: { additions: [], removals: [] },
+    messages: [{ role: 'user' }, { role: 'assistant' }, { role: 'user' }],
+  })
+  assert.equal(rewritten[1].sessionId, 'parent', 'the same full-fidelity signal does not depend on a synthetic system-role position')
 
-  const before = rewritten.length
-  assert.equal(invoke({ sessionId: 'compact', purpose: 'compaction', system: 'Standalone decision', messages: [{ role: 'user' }] }), 'passed')
-  assert.equal(rewritten.length, before, 'standalone compaction stays isolated')
+  rewritten.length = 0
+  invoke({ sessionId: 'compact', purpose: 'compaction', system: 'Standalone decision', messages: [{ role: 'user' }] })
+  assert.equal(rewritten[0].sessionId, stableCacheKey('compact:compact'), 'standalone compaction uses an isolated compact namespace')
+  assert.equal(rt.originalSessionId(rewritten[0]), 'compact')
+
+  rewritten.length = 0
+  invoke({
+    sessionId: 'compact', purpose: 'compaction', system: 'Standalone decision',
+    messages: [{ role: 'user', source: { kind: 'memory-own' }, content: [] }],
+  })
+  assert.equal(rewritten[0].sessionId, stableCacheKey('compact:compact'), 'usage-tagged one-off compaction decisions are isolated too')
+  assert.equal(rt.originalSessionId(rewritten[0]), 'compact')
+
+  rewritten.length = 0
+  invoke({
+    sessionId: 'compact', purpose: 'compaction', system: undefined,
+    messages: [{ role: 'system' }, { role: 'user' }, { role: 'assistant' }, { role: 'user' }],
+  })
+  assert.equal(rewritten[0].sessionId, stableCacheKey('compact:compact'), 'compacted tool-stripped retries do not share the live session prefix')
   assert.equal(invoke({ sessionId: 'child', purpose: 'memory-review' }), 'passed', 'unrelated auxiliary purposes stay isolated')
 
   rewritten.length = 0
@@ -61,6 +93,94 @@ test('cache affinity isolates titles, inherits aside and prefix-preserving compa
   const clamped = rewritten[0].sessionId
   assert.ok(clamped.length <= 64, 'rewritten cache keys fit pi-ai\'s prompt_cache_key clamp')
   assert.equal(rt.originalSessionId(rewritten[0]), 'longchild')
+})
+
+test('/btw on a forked child inherits the clamped parent affinity key while usage stays on the child', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-aside-affinity-'))
+  const ctx = fakeContext()
+  const childSessionId = 'forked-child-session'
+  const parentAffinity = `parent-${'p'.repeat(90)}`
+  const delivered = []
+  ctx.llm = {
+    ...ctx.llm,
+    stream(options) {
+      const chain = ctx.listeners.get('llm/stream') ?? []
+      const terminal = async function* () {
+        yield { type: 'usage', usage: { inputTokens: 7, outputTokens: 3 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+      const run = (index) => {
+        if (index >= chain.length) {
+          delivered.push(options)
+          return terminal()
+        }
+        return chain[index](options, () => run(index + 1))
+      }
+      return run(0)
+    },
+  }
+  const rt = {
+    ctx,
+    home,
+    config: {},
+    state: { bots: {}, rooms: {}, agents: {}, revision: 0 },
+    warn() {},
+    load: async () => {},
+    hasLoaded: () => true,
+    readOnly: () => true,
+    chatOf: id => id,
+    botOf: () => undefined,
+    sessionOfRoom: () => undefined,
+    cacheAffinityOf: id => id === childSessionId ? parentAffinity : undefined,
+    isLocalAgentRoute: () => false,
+  }
+  installChatGPT(rt, { env: {}, request: async () => ({ state: 'unsupported' }), ipc: { on() {}, off() {} } })
+  installUsage(rt)
+  t.after(async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const messages = rt.tagUsage([{ role: 'user', content: [{ type: 'text', text: 'side question' }] }], { sessionId: childSessionId, kind: 'aside' })
+  for await (const chunk of ctx.llm.stream({
+    provider: 'mock', model: 'default', sessionId: childSessionId, purpose: 'aside', messages,
+  })) void chunk
+
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0].sessionId, stableCacheKey(parentAffinity), 'the provider sees the parent cache affinity root, clamped to a valid cache key')
+  assert.ok(delivered[0].sessionId.length <= 64)
+  assert.notEqual(delivered[0].sessionId, childSessionId)
+  assert.equal(rt.originalSessionId(delivered[0]), childSessionId)
+
+  delivered.length = 0
+  for await (const chunk of ctx.llm.stream({
+    provider: 'mock', model: 'default', sessionId: childSessionId, purpose: 'compaction', system: 'Standalone decision',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'summarize' }] }],
+  })) void chunk
+  assert.equal(delivered[0].sessionId, stableCacheKey(`compact:${childSessionId}`), 'non-prefix compaction is isolated from the live child session')
+  assert.equal(rt.originalSessionId(delivered[0]), childSessionId)
+
+  const { DatabaseSync } = await import('node:sqlite')
+  const deadline = Date.now() + 2_000
+  let rows = []
+  while (Date.now() < deadline) {
+    try {
+      const db = new DatabaseSync(join(home, 'usage.sqlite'))
+      try {
+        rows = db.prepare('SELECT session, kind, input, output FROM calls').all()
+      } finally { db.close() }
+      if (rows.length >= 2) break
+    } catch { /* ledger is still opening */ }
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  const asideRow = rows.find(entry => entry.kind === 'aside')
+  assert.equal(asideRow?.session, childSessionId, 'usage remains attributed to the real child session')
+  assert.equal(asideRow?.input, 7)
+  assert.equal(asideRow?.output, 3)
+  const compactRow = rows.find(entry => entry.kind === 'compaction')
+  assert.equal(compactRow?.session, childSessionId, 'isolated compaction usage remains attributed to the real child session')
+  assert.equal(compactRow?.input, 7)
+  assert.equal(compactRow?.output, 3)
 })
 
 test('browser_task uses one stable isolated cache key per tool loop while usage stays on the real session', async () => {
@@ -105,6 +225,55 @@ test('bot-extra-folders renders after the static DSH prefix and per-Bot identity
   installExtraFolders(rt)
   assert.equal(ctx.sections.get('bot-extra-folders').order, 10315)
   assert.ok(ctx.sections.get('bot-extra-folders').order > 10300, 'per-Bot folder text stays out of the cross-Bot static prefix')
+})
+
+test('approval inspection round 2 passes real LlmRuntime and pi-ai context conversion', async t => {
+  const { build } = await import('esbuild')
+  const outfile = fileURLToPath(new URL('../dev/harness/.prompt-cache-pi-context.mjs', import.meta.url))
+  await build({
+    entryPoints: [fileURLToPath(new URL('../dev/harness/node_modules/@deepseek-ai/dsh-llm-pi-ai/src/context.ts', import.meta.url))],
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    outfile,
+    external: ['@deepseek-ai/*', '@earendil-works/pi-ai'],
+    logLevel: 'silent',
+  })
+  t.after(() => rmSync(outfile, { force: true }))
+  const { toPiContext } = await import(pathToFileURL(outfile).href)
+
+  const llmContext = new Context()
+  await llmContext.plugin(LlmRuntime)
+  t.after(() => llmContext.fiber.dispose())
+  const inspection = inspect('inspect_project')
+  const requests = []
+  const converted = []
+  class ReviewAdapter extends LlmAdapter {
+    async *stream(options) {
+      requests.push(options)
+      converted.push(toPiContext(options))
+      yield { type: 'text-delta', index: 0, text: options.messages.length === 1 ? inspection : review({ risk: 'medium', auth: 'unknown' }) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  llmContext.llm.registerAdapter(['mock'], new ReviewAdapter())
+
+  const setup = setupV2(t)
+  setup.rt.ctx.llm = llmContext.llm
+  const result = setup.ask()
+  assert.equal(await setup.outcome(result), 'allowed-once')
+
+  assert.equal(requests.length, 2)
+  assert.equal(converted.length, 2, 'both rounds reached the real pi-ai history converter')
+  assert.deepEqual(requests[1].messages.map(message => message.role), ['user', 'assistant', 'user'])
+  assert.equal(requests[1].messages[0].source.kind, 'user')
+  assert.equal(requests[1].messages[1].source.kind, 'model')
+  assert.deepEqual(
+    { provider: requests[1].messages[1].source.provider, model: requests[1].messages[1].source.model },
+    { provider: 'mock', model: 'default' },
+  )
+  assert.equal(requests[1].messages[1].content[0].text, inspection)
+  assert.equal(typeof requests[1].messages[1].id, 'string')
 })
 
 test('approval inspections are append-only on a stable isolated key with real usage attribution', async t => {

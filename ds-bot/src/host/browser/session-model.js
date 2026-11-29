@@ -1,24 +1,15 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import {
   createAssistantMessage,
   createSystemMessage,
   createToolResultMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm'
+import { stableCacheKey } from '../cache-key.js'
 import { serviceOf } from '../services.js'
 import { assembleLlmStream } from '../models.js'
 
 const NO_SESSION_MODEL = 'browser_task needs a Bot session model'
-
-const CACHE_KEY_MAX = 64
-const VALID_CACHE_KEY = /^[\x21-\x7E]{1,64}$/
-const stableCacheKey = (key) => {
-  if (VALID_CACHE_KEY.test(key)) return key
-  const colon = key.indexOf(':')
-  const prefix = (colon > 0 ? key.slice(0, colon) : 'cache').replace(/[^\x21-\x7E]/g, '').slice(0, 24) || 'cache'
-  const digest = createHash('sha256').update(key).digest('hex').slice(0, CACHE_KEY_MAX - prefix.length - 1)
-  return `${prefix}:${digest}`
-}
 
 const OMITTED_IMAGE = '[Browser screenshot omitted.]'
 

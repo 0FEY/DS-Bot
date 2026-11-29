@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { isAbsolute, sep } from 'node:path'
-import { BlockAssembler } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { stableCacheKey } from './cache-key.js'
 import { splitRef, textOf } from './text.js'
 import { REFERENCE_KIND, REPLY_KIND } from './constants.js'
 import { isFileTool } from './native-targets.js'
@@ -9,16 +10,6 @@ export const REVIEW_TIMEOUT_MS = 30_000
 const INPUT_MAX = 96_000
 const INSPECT_MAX_CALLS = 6
 const INSPECT_TEXT_MAX = 32 * 1024
-const CACHE_KEY_MAX = 64
-const VALID_CACHE_KEY = /^[\x21-\x7E]{1,64}$/
-const stableCacheKey = (key) => {
-  if (VALID_CACHE_KEY.test(key)) return key
-  const colon = key.indexOf(':')
-  const prefix = (colon > 0 ? key.slice(0, colon) : 'cache').replace(/[^\x21-\x7E]/g, '').slice(0, 24) || 'cache'
-  const digest = createHash('sha256').update(key).digest('hex').slice(0, CACHE_KEY_MAX - prefix.length - 1)
-  return `${prefix}:${digest}`
-}
-
 // A failure of the automatic review itself, never a verdict on the action. The
 // code is the stable diagnostic key persisted in the audit record; the message
 // stays internal.
@@ -1059,7 +1050,7 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
   let evidenceIncomplete = false
   const ownerSessionId = owner.ownerSessionId ?? owner.sessionId ?? 'owner'
   const reviewSessionId = stableCacheKey(`approval:${ownerSessionId}:${request.callId ?? owner.sessionId ?? 'review'}`)
-  let messages = [{ role: 'user', content: [{ type: 'text', text: firstInput.text }] }]
+  let messages = [createUserMessage({ content: [{ type: 'text', text: firstInput.text }], source: { kind: 'user' } })]
   let inputLength = firstInput.text.length
   for (;;) {
     rounds += 1
@@ -1104,12 +1095,18 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
       evidenceItems.push({ kind: inspection.kind, target: inspection.target, result })
     }
     const nextInput = buildEvidenceInput(evidenceItems.at(-1))
-    inputLength += nextInput.text.length
+    inputLength += output.length + nextInput.text.length
     if (inputLength > INPUT_MAX) throw reviewError('input-limit', 'The action and context are too large for automatic review')
     if (rt.redactSecrets && rt.redactSecrets(nextInput.raw) !== nextInput.raw) throw reviewError('protected-evidence', 'The action contains protected information; review it manually')
     messages = [...messages,
-      { role: 'assistant', content: [{ type: 'text', text: output }] },
-      { role: 'user', content: [{ type: 'text', text: nextInput.text }] },
+      createAssistantMessage({
+        content: [{ type: 'text', text: output }],
+        source: { provider: route.provider, model: route.model },
+      }),
+      createUserMessage({
+        content: [{ type: 'text', text: nextInput.text }],
+        source: { kind: 'user' },
+      }),
     ]
   }
 
