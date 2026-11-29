@@ -10,7 +10,8 @@ import { viewCardText } from '../parts.js'
 import { imPlatform, IM_PLATFORMS } from '../../shared/im-platforms.js'
 import { isSilentTurnText, REPLY_KIND, SOURCE_KIND } from '../constants.js'
 import { normalizeImOrigin, sameImChat, sameImOrigin } from './origin.js'
-import { extractLocalMarkdownImages, prepareOutboundReply } from './outbound-images.js'
+import { extractLocalMarkdownFiles, extractLocalMarkdownImages, prepareOutboundReply } from './outbound-images.js'
+import { resolveOutboundFile } from './outbound-files.js'
 import { adapters } from './platforms/index.js'
 import { boundedFetch } from './platforms/media.js'
 import { imViewChoices } from './view-choices.js'
@@ -837,7 +838,7 @@ export function install(rt) {
   // IM origin held across a part switch until the resumed/handoff message opens.
   const resumedOrigins = new Map()
   const jobImageBytes = (job) => {
-    const data = job?.image?.data
+    const data = job?.image?.data ?? job?.file?.data
     if (data === undefined || data === null) return 0
     return typeof data === 'string' ? Buffer.byteLength(data) : Number(data.byteLength ?? data.length ?? 0)
   }
@@ -1200,6 +1201,11 @@ export function install(rt) {
               throw Object.assign(new Error('This IM platform cannot send images'), { permanent: true })
             }
             sent = await runner.handle.sendImage(job.chat, job.image)
+          } else if (job.file !== undefined) {
+            if (typeof runner.handle.sendFile !== 'function') {
+              throw Object.assign(new Error('This IM platform cannot send files'), { permanent: true })
+            }
+            sent = await runner.handle.sendFile(job.chat, job.file)
           } else {
             sent = await runner.handle.send(job.chat, job)
           }
@@ -1330,35 +1336,50 @@ export function install(rt) {
     const where = { key: chatKey, kind: chat.kind, title: chat.title }
     const stageKey = `${conn.id}:${chatKey}`
     const runner = runners.get(conn.id)
+    const imageLinks = extractLocalMarkdownImages(body)
+    const fileLinks = extractLocalMarkdownFiles(body)
     const maybeImages = typeof rt.mobileEndpoint === 'function'
       && (typeof runner?.handle?.sendImage === 'function' || runner?.handle === undefined)
-      && extractLocalMarkdownImages(body).length > 0
-    if (!maybeImages && !outboundStages.has(stageKey)) {
+      && imageLinks.length > 0
+    const maybeFiles = (typeof runner?.handle?.sendFile === 'function' || runner?.handle === undefined)
+      && fileLinks.length > 0
+    if (!maybeImages && !maybeFiles && !outboundStages.has(stageKey)) {
       enqueue(conn, chatKey, { chat: where, text: `${prefix}${body}` })
       return
     }
     afterStage(conn, chatKey, async () => {
       const before = originStillValid(conn.id, chatKey, runner, senderId, binding)
       if (before === undefined) return
-      if (!maybeImages || typeof runner?.handle?.sendImage !== 'function') {
+      const canImages = maybeImages && typeof runner?.handle?.sendImage === 'function'
+      const canFiles = maybeFiles && typeof runner?.handle?.sendFile === 'function'
+      if (!canImages && !canFiles) {
         enqueue(before, chatKey, { chat: where, text: `${prefix}${body}` })
         return
       }
       const prepared = await prepareOutboundReply(body, {
         maxBytes: adapters[conn.platform]?.imageMaxBytes,
-        resolveImage: (path) => rt.mobileEndpoint('markdown-image', {
+        resolveImage: canImages ? (path) => rt.mobileEndpoint('markdown-image', {
           sessionId,
           path,
-        }, { allowAgentArtifacts: true, trustedAuthorId: botId }),
+        }, { allowAgentArtifacts: true, trustedAuthorId: botId }) : undefined,
+        maxFileBytes: adapters[conn.platform]?.fileMaxBytes,
+        resolveFile: canFiles ? (path) => resolveOutboundFile(rt, {
+          sessionId,
+          path,
+          trustedAuthorId: botId,
+          maxBytes: adapters[conn.platform]?.fileMaxBytes,
+        }) : undefined,
       })
       for (const failure of prepared.failed) {
-        rt.warn('ds-bot: im outbound image %s skipped: %s', failure.path, failure.reason)
+        rt.warn('ds-bot: im outbound %s %s skipped: %s', failure.kind ?? 'image', failure.path, failure.reason)
       }
       const liveConn = originStillValid(conn.id, chatKey, runner, senderId, binding)
       if (liveConn === undefined) return
-      const fullText = prepared.text !== '' ? `${prefix}${prepared.text}` : (prepared.images.length > 0 && prefix !== '' ? prefix.trimEnd() : '')
+      const mediaCount = prepared.images.length + prepared.files.length
+      const fullText = prepared.text !== '' ? `${prefix}${prepared.text}` : (mediaCount > 0 && prefix !== '' ? prefix.trimEnd() : '')
       if (fullText !== '') enqueue(liveConn, chatKey, { chat: where, text: fullText })
       for (const image of prepared.images) enqueue(liveConn, chatKey, { chat: where, image })
+      for (const file of prepared.files) enqueue(liveConn, chatKey, { chat: where, file })
     })
   }
 
@@ -2774,7 +2795,28 @@ export function install(rt) {
       return
     }
     const origin = originOf(session.id)
-    for (const item of rt.displayItems(session.id, [event])) {
+    const displayItems = rt.displayItems(session.id, [event])
+    const outboundItems = origin?.conn?.platform === 'qq' ? [] : displayItems
+    if (origin?.conn?.platform === 'qq') {
+      // QQ passive replies have a hard per-inbound-message quota. One assistant
+      // event can carry many progress text blocks; send consecutive blocks as one
+      // reply so the final answer is not pushed past that quota.
+      let pendingText = ''
+      const flushText = () => {
+        if (pendingText !== '') outboundItems.push({ kind: 'bot', text: pendingText })
+        pendingText = ''
+      }
+      for (const item of displayItems) {
+        if (item.kind === 'bot') {
+          pendingText = pendingText === '' ? item.text : `${pendingText}\n${item.text}`
+        } else {
+          flushText()
+          outboundItems.push(item)
+        }
+      }
+      flushText()
+    }
+    for (const item of outboundItems) {
       if (item.kind !== 'bot' && (item.kind !== 'view' || item.pending === true)) continue
       if (origin === undefined) {
         warnWithheldOrigin(session.id, event.data?.turn ?? turnWork.get(session.id)?.turn)

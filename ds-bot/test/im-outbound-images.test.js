@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { createDecipheriv } from 'node:crypto'
 import { createServer } from 'node:http'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, win32 } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { extractLocalMarkdownImages, prepareOutboundReply } from '../src/host/im/outbound-images.js'
+import { extractLocalMarkdownFiles, extractLocalMarkdownImages, prepareOutboundReply } from '../src/host/im/outbound-images.js'
 import { adapters } from '../src/host/im/platforms/index.js'
 import feishu from '../src/host/im/platforms/feishu.js'
 import weixin from '../src/host/im/platforms/weixin.js'
@@ -70,6 +70,39 @@ test('extractLocalMarkdownImages handles CRLF fences, indented code, quoted fenc
     ['AfterCrlfFence', './after-crlf.png'],
     ['FileUrl', 'file:///tmp/demo.jpg'],
   ])
+})
+
+test('extractLocalMarkdownFiles finds deliverable local documents but skips images, remote links, code, and line anchors (#2488)', () => {
+  const md = [
+    '[Report](<./out/report final.pdf>)',
+    '[Sheet](./data.xlsx)',
+    '![Image](./plot.png)',
+    '[Remote](https://example.com/report.pdf)',
+    '[CodeRef](./src/index.js#L12)',
+    '`[Inline](./inline.pdf)`',
+    '',
+    '```md',
+    '[Fenced](./fenced.pdf)',
+    '```',
+  ].join('\n')
+  assert.deepEqual(extractLocalMarkdownFiles(md).map(link => [link.alt, link.path]), [
+    ['Report', './out/report final.pdf'],
+    ['Sheet', './data.xlsx'],
+  ])
+})
+
+test('prepareOutboundReply extracts local files and keeps failures visible (#2488)', async () => {
+  const pdf = Buffer.from('%PDF-1.4 test')
+  const prepared = await prepareOutboundReply('Done [Report](./report.pdf) and [Missing](./missing.pdf)', {
+    resolveFile: async path => (path === './report.pdf'
+      ? { name: 'report.pdf', mime: 'application/pdf', bytes: pdf.toString('base64') }
+      : Promise.reject(new Error('File outside workspace'))),
+  })
+  assert.equal(prepared.text, 'Done Report and [File unavailable: Missing]')
+  assert.equal(prepared.files.length, 1)
+  assert.equal(prepared.files[0].name, 'report.pdf')
+  assert.deepEqual(prepared.files[0].data, pdf)
+  assert.deepEqual(prepared.failed.map(item => [item.kind, item.path, item.reason]), [['file', './missing.pdf', 'File outside workspace']])
 })
 
 test('extractLocalMarkdownImages preserves Windows home-relative destinations (#2405)', () => {
@@ -380,6 +413,10 @@ test('IM outbound delivers private and group workspace images, blocks traversal/
           if (next !== undefined) throw next
           return { messageId: `i-${events.length}` }
         },
+        sendFile: async (chat, file) => {
+          events.push({ kind: 'file', chat: chat.key, name: file.name, mediaType: file.mediaType, bytes: file.data })
+          return { messageId: `f-${events.length}` }
+        },
         stop: () => {},
       }
     },
@@ -519,7 +556,57 @@ test('IM outbound delivers private and group workspace images, blocks traversal/
   ])
   assert.deepEqual(events[1].bytes, PNG)
 
-  // 4. Unpairing mid-staging blocks delivery of both text and images.
+  // 4. Approved extra folders deliver generated documents; private-Bot folders and
+  // sensitive data directories stay closed even when linked from Markdown.
+  events.length = 0
+  const extraDir = join(root, 'approved-extra')
+  const privateDir = join(workspace, 'private-bot')
+  const sensitiveDir = join(root, '.ds-bot')
+  mkdirSync(extraDir, { recursive: true })
+  mkdirSync(privateDir, { recursive: true })
+  mkdirSync(sensitiveDir, { recursive: true })
+  writeFileSync(join(extraDir, 'report.pdf'), Buffer.from('%PDF-1.4 approved'))
+  writeFileSync(join(extraDir, 'extra.png'), PNG)
+  writeFileSync(join(privateDir, 'secret.pdf'), Buffer.from('%PDF-1.4 private'))
+  writeFileSync(join(sensitiveDir, 'secret.pdf'), Buffer.from('%PDF-1.4 data'))
+  rt.state.bots.a.extraDirs = [realpathSync(extraDir)]
+  rt.state.bots.privatebot = { id: 'privatebot', name: 'Closed', role: 'Secret', sessionId: 'privatebot', workDir: privateDir, private: true, createdAt: 3 }
+  const warnings = []
+  const originalWarn = rt.warn
+  rt.warn = (...args) => warnings.push(args)
+  t.after(() => { rt.warn = originalWarn })
+
+  await fake.handlers.onMessage({ chat: { key: 'c-dm', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'send pdf', images: [], files: [], mentioned: false, messageId: 'm5' })
+  const pdfRpc = prompts.at(-1).requestId
+  emitEvent('a', 'turn/start', { turn: 4 })
+  emitEvent('a', 'user/message', { content: [{ type: 'text', text: 'send pdf' }], source: { rpcId: pdfRpc } })
+  emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: `Done [Report](<${join(extraDir, 'report.pdf')}>) ![Extra](<${join(extraDir, 'extra.png')}>)` }] } })
+  emitEvent('a', 'turn/end', { turn: 4 })
+  await until(() => events.filter(e => e.chat === 'c-dm').length === 3)
+  assert.deepEqual(events.map(e => [e.kind, e.kind === 'text' ? e.text : e.name]), [
+    ['text', 'Done Report'],
+    ['image', 'extra.png'],
+    ['file', 'report.pdf'],
+  ])
+  assert.deepEqual(events[1].bytes, PNG)
+  assert.equal(String(events[2].bytes), '%PDF-1.4 approved')
+
+  events.length = 0
+  await fake.handlers.onMessage({ chat: { key: 'c-dm', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'send secrets', images: [], files: [], mentioned: false, messageId: 'm6' })
+  const secretRpc = prompts.at(-1).requestId
+  emitEvent('a', 'turn/start', { turn: 5 })
+  emitEvent('a', 'user/message', { content: [{ type: 'text', text: 'send secrets' }], source: { rpcId: secretRpc } })
+  emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: `No [Private](<${join(privateDir, 'secret.pdf')}>) or [Data](<${join(sensitiveDir, 'secret.pdf')}>)` }] } })
+  emitEvent('a', 'turn/end', { turn: 5 })
+  await until(() => events.filter(e => e.chat === 'c-dm').length === 1)
+  assert.deepEqual(events.map(e => [e.kind, e.text]), [[
+    'text',
+    'No [File unavailable: Private] or [File unavailable: Data]',
+  ]])
+  assert.equal(events.some(e => e.kind === 'file'), false)
+  assert.ok(warnings.filter(args => args[1] === 'file').length >= 2)
+
+  // 5. Unpairing mid-staging blocks delivery of both text and images.
   events.length = 0
   let releaseRead
   const origMobile = rt.mobileEndpoint

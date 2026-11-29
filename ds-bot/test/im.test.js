@@ -159,6 +159,7 @@ const FIELDS = {
   telegram: { token: 'tok-1234' },
   dingtalk: { clientId: 'cli-1', clientSecret: 'sec-1234' },
   feishu: { domain: 'feishu', appId: 'app-1', appSecret: 'sec-1' },
+  qq: { appId: '1020', appSecret: 'sec-1' },
 }
 const add = (s, fields = FIELDS[s.platform]) => s.rt.imEndpoint('im-add', { platform: s.platform, botId: 'a', fields })
 const dm = (s, senderId, text, extra = {}) => s.fake.handlers.onMessage({
@@ -2306,6 +2307,29 @@ test('reply origin: alternating desktop and Feishu private turns only sends Feis
   await s.rt.imWhenIdle()
   assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'reply 2'], ['dm-u1', 'reply 4']])
   assert.deepEqual(warnings, [])
+})
+
+test('QQ coalesces consecutive bot text blocks from one assistant event to preserve passive replies (#2488)', async (t) => {
+  const s = await start({ platform: 'qq' })
+  t.after(s.stop)
+  await pairedConn(s)
+  await dm(s, 'u1', 'make a pdf')
+  s.imTurn('a')
+  s.emitEvent('a', 'assistant/message', {
+    turn: 1,
+    message: {
+      content: [
+        { type: 'text', text: 'Checking the environment' },
+        { type: 'text', text: 'Compiling the document' },
+        { type: 'text', text: 'Done: report.pdf' },
+      ],
+    },
+  })
+  await s.rt.imWhenIdle()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [[
+    'dm-u1',
+    'Checking the environment\nCompiling the document\nDone: report.pdf',
+  ]])
 })
 
 test('reply origin: an unregistered Feishu request after a desktop turn is withheld and diagnosed once', async (t) => {
