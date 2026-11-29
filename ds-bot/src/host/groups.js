@@ -836,6 +836,7 @@ export function install(rt) {
     || (work?.meta?.migratedFrom === 'state.roomBatches' && work.parentWorkId !== null && work.parentWorkId !== undefined)
   const isCallerWork = work => work?.meta?.kind === CALLER_WORK_KIND
     || (work?.meta?.migratedFrom === 'state.roomBatches' && (work.parentWorkId === null || work.parentWorkId === undefined))
+  const isInviteWork = work => work?.kind === 'room_work' && work?.meta?.role === 'room_invite'
 
   // Stable chain anchor per room so consecutive Bot-to-Bot delegation rounds between user
   // messages share one `root_work_id` for stagnation tracking (never enters `ready`/`running`).
@@ -1552,7 +1553,7 @@ export function install(rt) {
     const caller = rt.botOf(parentWork.botId ?? callerBotId)
     const wake = wakeSnapshotOfParent(parentWorkId)
     const inRound = round !== undefined && !round.closed
-    const isNestedUpstream = isCallWork(parentWork)
+    const isNestedUpstream = isCallWork(parentWork) || isInviteWork(parentWork)
 
     // Fast child finished while its nested parent is STILL running Turn 1:
     // - Inside an active round, queue the resumed Turn 2 slot right away (held by `startable` until Turn 1 finishes).
