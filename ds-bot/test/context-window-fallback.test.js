@@ -512,9 +512,16 @@ test('real DSH pi-ai adapter HTTP 413 (mapped to CONTEXT_WINDOW_EXCEEDED) and by
   assert.equal(parseContextWindowLimit(byteLimitFailure?.message), undefined, 'bytes must never parse as token window')
   assert.equal(isTokenContextOverflow(byteLimitFailure), false)
 
-  // Feed both real adapter failures into parts.js agent/request-error: recovery switch still triggers,
+  // Case 3: HTTP 413 with "maximum context length is 32768 bytes" -> DSH text classifier matches phrase,
+  // but byte-unit / 413 guard requires explicit token evidence so 128k ceiling stays untouched.
+  const contextBytesFailure = await stream413Failure('413 Payload Too Large: maximum context length is 32768 bytes')
+  assert.equal(contextBytesFailure?.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(parseContextWindowLimit(contextBytesFailure?.message), undefined, 'context bytes must never parse as token window')
+  assert.equal(isTokenContextOverflow(contextBytesFailure), false)
+
+  // Feed all real adapter failures into parts.js agent/request-error: recovery switch still triggers,
   // while the 128k window ceiling is NEVER poisoned down to 18k or 32,768!
-  for (const failure of [bareFailure, byteLimitFailure]) {
+  for (const failure of [bareFailure, byteLimitFailure, contextBytesFailure]) {
     const ctx = fakeContext({
       services: {
         tokenMeter: {

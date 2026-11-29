@@ -80,7 +80,8 @@ export function isTokenContextOverflow(errorOrFailure) {
   let sawContextCode = false
   let sawByteOr413 = false
   let sawNonContext = false
-  let sawExplicitContext = false
+  let sawParsedLimit = false
+  let sawClassifierMatch = false
   let sawPromptOverflow = false
   let sawTokenPromptOverflow = false
   const inspectMessage = (msg) => {
@@ -90,8 +91,11 @@ export function isTokenContextOverflow(errorOrFailure) {
       sawNonContext = true
       return
     }
-    if (parseContextWindowLimit(msg) !== undefined || isContextWindowExceededError(msg)) {
-      sawExplicitContext = true
+    if (parseContextWindowLimit(msg) !== undefined) {
+      sawParsedLimit = true
+    } else if (isContextWindowExceededError(msg)) {
+      sawClassifierMatch = true
+      if (/\btokens?\b/i.test(msg)) sawTokenPromptOverflow = true
     } else if (PROMPT_TOKEN_OVERFLOW.test(msg)) {
       sawPromptOverflow = true
       if (/\btokens?\b/i.test(msg)) sawTokenPromptOverflow = true
@@ -118,10 +122,10 @@ export function isTokenContextOverflow(errorOrFailure) {
       current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
     }
   }
-  if (sawExplicitContext) return true
+  if (sawParsedLimit) return true
   if (sawByteOr413) return sawTokenPromptOverflow
   if (sawNonContext) return false
-  if (sawPromptOverflow) return true
+  if (sawClassifierMatch || sawPromptOverflow) return true
   return sawContextCode
 }
 
