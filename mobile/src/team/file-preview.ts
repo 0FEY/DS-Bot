@@ -64,16 +64,16 @@ function decodeText(bytes: Uint8Array, html: boolean) {
   if (html) {
     const prefix = strFromU8(bytes.subarray(0, 1024), true)
     const metas = DomUtils.findAll(tag => tag.name === 'meta', parseDocument(prefix).children)
-    let charset: string | undefined
     for (const meta of metas) {
-      if ('charset' in meta.attribs) { charset = meta.attribs.charset.trim().toLowerCase(); break }
-      if (meta.attribs['http-equiv']?.trim().toLowerCase() === 'content-type' && meta.attribs.content) {
-        const match = /charset\s*=\s*["']?([^"';\s]+)/i.exec(meta.attribs.content)
-        if (match) { charset = match[1].trim().toLowerCase(); break }
+      let label: string | undefined = meta.attribs.charset
+      if (label === undefined && meta.attribs['http-equiv']?.trim().toLowerCase() === 'content-type') {
+        label = /charset\s*=\s*["']?([^"';\s]+)/i.exec(meta.attribs.content ?? '')?.[1]
       }
-    }
-    if (charset && /^(?:windows-1252|cp1252|iso-8859-1|latin-?1)$/.test(charset)) {
-      return strFromU8(bytes, true).replace(/[\u0080-\u009f]/g, char => WINDOWS_1252[char.charCodeAt(0) - 0x80])
+      const charset = label?.trim().toLowerCase()
+      if (charset === 'utf-8' || charset === 'utf8') break
+      if (charset && /^(?:windows-1252|cp1252|iso-8859-1|latin-?1)$/.test(charset)) {
+        return strFromU8(bytes, true).replace(/[\u0080-\u009f]/g, char => WINDOWS_1252[char.charCodeAt(0) - 0x80])
+      }
     }
   }
   return strFromU8(bytes)

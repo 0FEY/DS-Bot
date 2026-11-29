@@ -156,6 +156,16 @@ test('DOCX rejects duplicate body entries in a later ZIP block', async () => {
   await assert.rejects(preview({ name: 'dup.docx', seq: 1 }, archive), (err: unknown) => err instanceof PreviewError && err.kind === 'unreadable')
 })
 
+test('HTML previews skip unknown charset declarations before the first supported one', async () => {
+  const html = '<meta charset="unknown"><meta http-equiv="Content-Type" content="text/html; charset=windows-1252"><p>\x93Caf\xe9\x94</p>'
+  assert.deepEqual(await preview({ name: 'Legacy.html', seq: 1 }, Uint8Array.from(html, ch => ch.charCodeAt(0))), {
+    kind: 'html',
+    content: '<p>“Café”</p>',
+  })
+  const utf8 = '<meta charset="utf-8"><meta charset="windows-1252"><p>Café</p>'
+  assert.deepEqual(await preview({ name: 'UTF-8.html', seq: 1 }, utf8), { kind: 'html', content: '<p>Café</p>' })
+})
+
 test('HTML previews reject deeply nested trees, honor legacy Content-Type charset, and surface host errors', async () => {
   const deep = '<div>'.repeat(105) + 'x' + '</div>'.repeat(105)
   await assert.rejects(preview({ name: 'deep.html', seq: 1 }, deep), (err: unknown) => err instanceof PreviewError && err.kind === 'unreadable')
