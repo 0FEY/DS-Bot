@@ -1,17 +1,46 @@
 // Resolves a local file a Bot linked in Markdown through the same workspace,
 // approved-folder, private-Bot and data-root fences used for outbound images.
-import { readFile, stat } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { open, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, extname, isAbsolute, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expandHome, within } from '../folders.js'
+import { FILE_EXTENSIONS } from './outbound-images.js'
 
 const FILE_MAX = 5 * 1024 * 1024
 const MIME_BY_EXT = new Map([
-  ['.pdf', 'application/pdf'], ['.csv', 'text/csv'], ['.zip', 'application/zip'],
-  ['.txt', 'text/plain'], ['.md', 'text/markdown'], ['.html', 'text/html'], ['.htm', 'text/html'],
-  ['.json', 'application/json'], ['.xml', 'application/xml'], ['.mp3', 'audio/mpeg'], ['.wav', 'audio/wav'],
-  ['.ogg', 'audio/ogg'], ['.mp4', 'video/mp4'],
+  ['.pdf', 'application/pdf'],
+  ['.doc', 'application/msword'],
+  ['.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+  ['.xls', 'application/vnd.ms-excel'],
+  ['.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+  ['.ppt', 'application/vnd.ms-powerpoint'],
+  ['.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+  ['.csv', 'text/csv'],
+  ['.zip', 'application/zip'],
+  ['.rar', 'application/vnd.rar'],
+  ['.7z', 'application/x-7z-compressed'],
+  ['.tar', 'application/x-tar'],
+  ['.gz', 'application/gzip'],
+  ['.tgz', 'application/gzip'],
+  ['.epub', 'application/epub+zip'],
+  ['.tex', 'application/x-tex'],
+  ['.rtf', 'application/rtf'],
+  ['.odt', 'application/vnd.oasis.opendocument.text'],
+  ['.ods', 'application/vnd.oasis.opendocument.spreadsheet'],
+  ['.odp', 'application/vnd.oasis.opendocument.presentation'],
+  ['.txt', 'text/plain'],
+  ['.md', 'text/markdown'],
+  ['.html', 'text/html'],
+  ['.htm', 'text/html'],
+  ['.mp3', 'audio/mpeg'],
+  ['.wav', 'audio/wav'],
+  ['.ogg', 'audio/ogg'],
+  ['.flac', 'audio/flac'],
+  ['.mp4', 'video/mp4'],
+  ['.mov', 'video/quicktime'],
+  ['.webm', 'video/webm'],
 ])
 
 const cleanLocalPath = (raw) => {
@@ -19,16 +48,53 @@ const cleanLocalPath = (raw) => {
   if (noHash === '') throw new Error('No file named')
   let decoded = noHash
   try { decoded = decodeURIComponent(noHash) } catch { /* keep malformed escapes verbatim */ }
+  if (/^(\\\\|\/\/)/.test(decoded)) throw new Error('Unsupported file scheme')
   if (/^[a-z][a-z0-9+.-]*:/i.test(decoded) && !/^[a-z]:[\\/]/i.test(decoded) && !/^file:\/\//i.test(decoded)) {
     throw new Error('Unsupported file scheme')
   }
   if (/^file:\/\//i.test(noHash)) {
-    try { return expandHome(fileURLToPath(noHash)) } catch { throw new Error('Invalid file URL') }
+    try {
+      const url = new URL(noHash)
+      if (url.hostname !== '' && url.hostname.toLowerCase() !== 'localhost') throw new Error('Unsupported file scheme')
+      const converted = fileURLToPath(url)
+      if (/^(\\\\|\/\/)/.test(converted)) throw new Error('Unsupported file scheme')
+      return expandHome(converted)
+    } catch (error) {
+      if (error?.message === 'Unsupported file scheme') throw error
+      throw new Error('Invalid file URL')
+    }
   }
   return expandHome(decoded)
 }
 
 const realOf = async (rt, path) => (rt.realBeyond?.(path) ?? rt.real(path))
+
+const readBoundedFile = async (realPath, maxBytes) => {
+  const overLimit = () => new Error(`File over the IM platform's ${maxBytes}-byte limit`)
+  let handle
+  try {
+    handle = await open(realPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+  } catch {
+    throw new Error('File not found')
+  }
+  try {
+    const info = await handle.stat()
+    if (!info.isFile()) throw new Error('File not found')
+    if (info.size > maxBytes) throw overLimit()
+    const capacity = maxBytes + 1
+    const buffer = Buffer.allocUnsafe(capacity)
+    let size = 0
+    while (size < capacity) {
+      const { bytesRead } = await handle.read(buffer, size, capacity - size, null)
+      if (bytesRead === 0) break
+      size += bytesRead
+    }
+    if (size > maxBytes) throw overLimit()
+    return buffer.subarray(0, size)
+  } finally {
+    await handle.close()
+  }
+}
 
 export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId, maxBytes = FILE_MAX }) {
   const cleanPath = cleanLocalPath(path)
@@ -38,7 +104,10 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
   const botId = groupOwner?.botId ?? (pastOwner?.roomId !== undefined ? pastOwner.botId : undefined)
     ?? (room === undefined ? rt.chatOwners?.get(sessionId) ?? pastOwner?.botId ?? rt.botOf?.(sessionId)?.id : undefined)
   if (botId === undefined && room === undefined && rt.agentOf?.(sessionId) === undefined) throw new Error('Unknown session')
-  const authorId = typeof trustedAuthorId === 'string' && rt.botOf?.(trustedAuthorId) !== undefined ? trustedAuthorId : undefined
+  const authorId = room !== undefined && typeof trustedAuthorId === 'string' && rt.botOf?.(trustedAuthorId) !== undefined
+    && (room.members?.includes(trustedAuthorId) || rt.botOf?.(trustedAuthorId)?.private !== true)
+    ? trustedAuthorId
+    : undefined
   const targetSessionId = room !== undefined
     ? (sessionId === room.id && rt.sessionOfRoom?.(room) !== sessionId && !(room.parts ?? []).some(part => part.sessionId === sessionId)
       ? rt.sessionOfRoom?.(room) ?? sessionId
@@ -77,12 +146,17 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
       if (within(realPath, await rt.real(dir))) { allowed = true; break }
     }
     if (!allowed) {
-      const containsFile = dir => within(realPath, resolve(dir))
+      const containsFile = async (dirs) => {
+        for (const dir of dirs ?? []) {
+          if (within(realPath, await rt.real(dir))) return true
+        }
+        return false
+      }
       const extraRoomId = roomId ?? groupOwner?.roomId ?? pastOwner?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId
-      allowed = rt.extraDirsOf?.({ botId: extraRoomId === undefined ? botId : undefined, roomId: extraRoomId })?.some(containsFile) === true
+      allowed = await containsFile(rt.extraDirsOf?.({ botId: extraRoomId === undefined ? botId : undefined, roomId: extraRoomId }))
       const extraAuthorId = authorId ?? botId
       if (!allowed && extraRoomId !== undefined && typeof extraAuthorId === 'string') {
-        allowed = rt.extraDirsOf?.({ botId: extraAuthorId, roomId: extraRoomId })?.some(containsFile) === true
+        allowed = await containsFile(rt.extraDirsOf?.({ botId: extraAuthorId, roomId: extraRoomId }))
       }
     }
     if (!allowed && rt.engineOfBot?.(rt.botOf?.(authorId ?? botId)) === 'local-antigravity') {
@@ -109,18 +183,26 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
     ? await rt.privateOwnerOf(realPath, { self: authorId ?? botId, base: realBase })
     : undefined
   const home = await rt.real(homedir()).catch(() => resolve(homedir()))
-  const sensitive = [rt.home, resolve(home, '.dsh'), resolve(home, '.ds-bot')].filter(Boolean)
-  if (!allowed || privateOwner !== undefined || sensitive.some(dir => within(realPath, resolve(dir))) || await rt.inData?.(realPath)) {
+  const team = rt.teamFolder?.()
+  const realTeam = team === undefined ? undefined : await realOf(rt, team)
+  const hitsSensitive = async (dir) => {
+    const realDir = await realOf(rt, dir)
+    const workspaceException = realTeam !== undefined && within(realPath, realTeam) && realTeam !== realDir && within(realTeam, realDir)
+    return [resolve(dir), realDir].some(candidate => within(realPath, candidate) && !workspaceException)
+  }
+  let sensitive = false
+  for (const dir of [resolve(home, '.dsh'), resolve(home, '.ds-bot')]) {
+    if (await hitsSensitive(dir)) { sensitive = true; break }
+  }
+  if (!allowed || privateOwner !== undefined || sensitive || await rt.inData?.(realPath)) {
     throw new Error('File outside workspace')
   }
-  const info = await stat(realPath).catch(() => undefined)
-  if (info?.isFile() !== true) throw new Error('File not found')
-  if (info.size > maxBytes) throw new Error(`File over the IM platform's ${maxBytes}-byte limit`)
-  const bytes = await readFile(realPath)
+  if (!FILE_EXTENSIONS.has(extname(realPath).toLowerCase())) throw new Error('Unsupported file format')
+  const bytes = await readBoundedFile(realPath, maxBytes)
   return {
-    name: basename(realPath),
+    name: basename(realPath).replaceAll('\r', '').replaceAll('\n', '').replaceAll('\0', '').replaceAll('/', '').replaceAll('\\', '') || 'file',
     mime: MIME_BY_EXT.get(extname(realPath).toLowerCase()) ?? 'application/octet-stream',
-    bytes: bytes.toString('base64'),
+    bytes,
     size: bytes.length,
   }
 }

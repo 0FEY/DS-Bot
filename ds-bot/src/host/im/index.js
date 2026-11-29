@@ -1337,12 +1337,12 @@ export function install(rt) {
     const stageKey = `${conn.id}:${chatKey}`
     const runner = runners.get(conn.id)
     const imageLinks = extractLocalMarkdownImages(body)
-    const fileLinks = extractLocalMarkdownFiles(body)
+    const filesPossible = typeof runner?.handle?.sendFile === 'function' || runner?.handle === undefined
+    const fileLinks = filesPossible ? extractLocalMarkdownFiles(body) : []
     const maybeImages = typeof rt.mobileEndpoint === 'function'
       && (typeof runner?.handle?.sendImage === 'function' || runner?.handle === undefined)
       && imageLinks.length > 0
-    const maybeFiles = (typeof runner?.handle?.sendFile === 'function' || runner?.handle === undefined)
-      && fileLinks.length > 0
+    const maybeFiles = filesPossible && fileLinks.length > 0
     if (!maybeImages && !maybeFiles && !outboundStages.has(stageKey)) {
       enqueue(conn, chatKey, { chat: where, text: `${prefix}${body}` })
       return
@@ -2808,7 +2808,7 @@ export function install(rt) {
       }
       for (const item of displayItems) {
         if (item.kind === 'bot') {
-          pendingText = pendingText === '' ? item.text : `${pendingText}\n${item.text}`
+          if (!isSilentTurnText(item.text)) pendingText = pendingText === '' ? item.text : `${pendingText}\n\n${item.text}`
         } else {
           flushText()
           outboundItems.push(item)

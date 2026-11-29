@@ -14,9 +14,18 @@ const MIME_EXT = {
 const isRemoteTarget = (target) => {
   const value = String(target ?? '').trim()
   if (value === '') return true
-  // Windows drive path (C:\ or C:/) and file:// URLs are local; all other schemes are remote.
-  if (/^[a-z]:[\\/]/i.test(value) || /^file:\/\//i.test(value)) return false
-  if (/^\/\//.test(value)) return true
+  // Windows drive paths and local-host file:// URLs are local; network paths and all other schemes are remote.
+  if (/^(\\\\|\/\/)/.test(value)) return true
+  if (/^file:\/\//i.test(value)) {
+    try {
+      const url = new URL(value)
+      const hostname = url.hostname.toLowerCase()
+      return (hostname !== '' && hostname !== 'localhost') || url.pathname.startsWith('//')
+    } catch {
+      return true
+    }
+  }
+  if (/^[a-z]:[\\/]/i.test(value)) return false
   return /^[a-z][a-z0-9+.-]*:/i.test(value)
 }
 
@@ -463,9 +472,10 @@ export function extractLocalMarkdownImages(markdown) {
   return extractMarkdownLinks(markdown).filter(link => link.image === true)
 }
 
-const FILE_EXTENSIONS = new Set([
-  '.pdf', '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt', '.csv', '.zip', '.rar', '.7z', '.epub', '.tex',
-  '.txt', '.md', '.html', '.htm', '.json', '.xml', '.mp3', '.wav', '.ogg', '.mp4',
+export const FILE_EXTENSIONS = new Set([
+  '.pdf', '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt', '.csv', '.zip', '.rar', '.7z', '.tar', '.gz', '.tgz',
+  '.epub', '.tex', '.rtf', '.odt', '.ods', '.odp', '.txt', '.md', '.html', '.htm',
+  '.mp3', '.wav', '.ogg', '.flac', '.mp4', '.mov', '.webm',
 ])
 
 export function extractLocalMarkdownFiles(markdown) {
@@ -481,7 +491,7 @@ export function extractLocalMarkdownFiles(markdown) {
 const safeFilename = (rawPath, mediaType, index) => {
   let cleaned = String(rawPath ?? '').split('#')[0].split('?')[0]
   try { cleaned = decodeURIComponent(cleaned) } catch { /* keep raw */ }
-  const base = basename(cleaned.replace(/\\/g, '/')).replace(/[\r\n\0/\\]/g, '')
+  const base = basename(cleaned.replace(/\\/g, '/')).replaceAll('\r', '').replaceAll('\n', '').replaceAll('\0', '').replaceAll('/', '').replaceAll('\\', '')
   const ext = MIME_EXT[mediaType] ?? 'png'
   if (!base || base === '.' || base === '..') return `image-${index + 1}.${ext}`
   return /\.[a-z0-9]+$/i.test(base) ? base : `${base}.${ext}`
@@ -511,9 +521,16 @@ export async function prepareOutboundReply(body, { resolveImage, maxBytes, resol
   const links = [
     ...images.map(link => ({ ...link, kind: 'image' })),
     ...files.map(link => ({ ...link, kind: 'file' })),
-  ].sort((a, b) => a.start - b.start)
-
+  ].sort((a, b) => a.start - b.start || b.end - a.end)
+  const disjointLinks = []
+  let takenEnd = -1
   for (const link of links) {
+    if (link.start < takenEnd) continue
+    disjointLinks.push(link)
+    takenEnd = link.end
+  }
+
+  for (const link of disjointLinks) {
     const cacheKey = `${link.kind}:${link.path}`
     let outcome = cache.get(cacheKey)
     if (outcome === undefined) {

@@ -2320,6 +2320,7 @@ test('QQ coalesces consecutive bot text blocks from one assistant event to prese
     message: {
       content: [
         { type: 'text', text: 'Checking the environment' },
+        { type: 'text', text: '[PASS]' },
         { type: 'text', text: 'Compiling the document' },
         { type: 'text', text: 'Done: report.pdf' },
       ],
@@ -2328,7 +2329,7 @@ test('QQ coalesces consecutive bot text blocks from one assistant event to prese
   await s.rt.imWhenIdle()
   assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [[
     'dm-u1',
-    'Checking the environment\nCompiling the document\nDone: report.pdf',
+    'Checking the environment\n\nCompiling the document\n\nDone: report.pdf',
   ]])
 })
 

@@ -76,6 +76,8 @@ test('extractLocalMarkdownFiles finds deliverable local documents but skips imag
   const md = [
     '[Report](<./out/report final.pdf>)',
     '[Sheet](./data.xlsx)',
+    '[Readme](./README.md)',
+    '[Package](./package.json)',
     '![Image](./plot.png)',
     '[Remote](https://example.com/report.pdf)',
     '[CodeRef](./src/index.js#L12)',
@@ -88,6 +90,7 @@ test('extractLocalMarkdownFiles finds deliverable local documents but skips imag
   assert.deepEqual(extractLocalMarkdownFiles(md).map(link => [link.alt, link.path]), [
     ['Report', './out/report final.pdf'],
     ['Sheet', './data.xlsx'],
+    ['Readme', './README.md'],
   ])
 })
 
@@ -103,6 +106,18 @@ test('prepareOutboundReply extracts local files and keeps failures visible (#248
   assert.equal(prepared.files[0].name, 'report.pdf')
   assert.deepEqual(prepared.files[0].data, pdf)
   assert.deepEqual(prepared.failed.map(item => [item.kind, item.path, item.reason]), [['file', './missing.pdf', 'File outside workspace']])
+})
+
+test('prepareOutboundReply drops the nested thumbnail span in an image-linked file without corrupting following text', async () => {
+  const pdf = Buffer.from('%PDF-1.4 nested')
+  const prepared = await prepareOutboundReply('[![Preview](./thumb.png)](./report.pdf) Please review this carefully.', {
+    resolveImage: async () => ({ mime: 'image/png', bytes: PNG.toString('base64') }),
+    resolveFile: async () => ({ name: 'report.pdf', mime: 'application/pdf', bytes: pdf }),
+  })
+  assert.equal(prepared.images.length, 0)
+  assert.equal(prepared.files.length, 1)
+  assert.equal(prepared.files[0].name, 'report.pdf')
+  assert.ok(prepared.text.endsWith('Please review this carefully.'), prepared.text)
 })
 
 test('extractLocalMarkdownImages preserves Windows home-relative destinations (#2405)', () => {
