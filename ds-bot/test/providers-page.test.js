@@ -316,7 +316,8 @@ test('a discovery failure says why and leaves the list alone', async () => {
 
 test('a catalog route keeps its catalog: a field edit is a per-model customization', async () => {
   const calls = await open('provider:openrouter', { detail: catalogDetail(), roster: teamRoster([]) })
-  assert.deepEqual(byClass('bt-pv-model-main').map(node => textOf(node)), ['Xx200K', 'Yy64K'])
+  assert.deepEqual(byClass('bt-pv-model-main').map(node => textOf(node)), ['Xx', 'Yy'])
+  assert.deepEqual(plain(contextPicks().map(node => node.props.value)), [200000, 64000])
   click(byClass('bt-pv-model-main')[1])
   type(all(byClass('bt-pv-form')[0]).find(node => node.type === 'input' && node.props.placeholder === 'Y'), 'Why')
   click('Save')
@@ -458,6 +459,7 @@ test('a draft survives leaving the page and edits elsewhere, until this provider
   assert.equal(input('Endpoint').props.value, 'https://moved.example/v1')
 })
 
+const contextPicks = () => all().filter(node => typeof node.type === 'function' && node.type.name === 'SelectMenu' && String(node.props.className).includes('bt-pv-fact-sel'))
 const selectMenu = label => all().find(node => typeof node.type === 'function' && node.type.name === 'SelectMenu' && node.props['aria-label'] === label)
 
 test('moving a route onto Gemini keeps only the levels Gemini sends, each under its own name', async () => {
@@ -529,6 +531,38 @@ test('a second Save while the first is on its way sends nothing more', async () 
   release()
   await settle()
   assert.equal(calls.save.length, 1)
+})
+
+test('a row\'s context window picks a common size in one click, or opens its field for any other', async () => {
+  const calls = await open('provider:openrouter', { detail: catalogDetail(), roster: teamRoster([]) })
+  const [x] = contextPicks()
+  assert.deepEqual(plain(x.props.options.map(option => option.label)), ['200K', '256K', '300K', '400K', '500K', '700K', '1M', 'Custom…'])
+  x.props.onChange(262144)
+  render()
+  // Not a preset: the row shows its own size first, then the presets.
+  assert.deepEqual(plain(contextPicks()[1].props.options.map(option => option.label).slice(0, 2)), ['64K', '200K'])
+  contextPicks()[1].props.onChange('custom')
+  render()
+  assert.ok(byClass('bt-pv-form')[0], 'Custom… opens the row\'s form')
+  type(input('Context window'), '1.5M')
+  click('Save')
+  await settle()
+  assert.deepEqual(plain(calls.save[0].patch), { modelOverrides: { x: { contextWindow: 262144 }, y: { contextWindow: 1500000 } } })
+})
+
+test('a model without its own context window shows the default it gets, and the form offers the same sizes', async () => {
+  const calls = await open('provider:relay', { roster: teamRoster([]) })
+  const [a] = contextPicks()
+  assert.equal(a.props.value, 128000)
+  assert.match(a.props.className, /bt-pv-fact-inherited/)
+  click(byClass('bt-pv-model-main')[0])
+  const preset = all(byClass('bt-pv-form')[0]).find(node => typeof node.type === 'function' && node.type.name === 'SelectMenu' && node.props.className === 'bt-pv-preset')
+  preset.props.onChange(400000)
+  render()
+  assert.equal(input('Context window').props.value, '400K')
+  click('Save')
+  await settle()
+  assert.deepEqual(plain(calls.save[0].patch.models[0]), { id: 'a', name: 'A', contextWindow: 400000 })
 })
 
 test('fallback follows the configured default, not the old effective default', () => {

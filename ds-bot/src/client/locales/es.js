@@ -3070,6 +3070,8 @@ export const ES = {
   "Fix the highlighted fields": "Corrige los campos marcados",
   "A delay must be at most 2147483647 ms": "Una espera puede ser como máximo de 2147483647 ms",
   "The first delay cannot be longer than the longest delay": "La primera espera no puede ser mayor que la espera máxima",
+  "Custom…": "Personalizado…",
+  "Choose a context window": "Elegir ventana de contexto",
 }
 
 export const HOST_ERRORS_ES = [

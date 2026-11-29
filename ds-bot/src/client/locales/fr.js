@@ -3036,6 +3036,8 @@ export const FR = {
   "Fix the highlighted fields": "Corrigez les champs signalés",
   "A delay must be at most 2147483647 ms": "Un délai ne peut pas dépasser 2147483647 ms",
   "The first delay cannot be longer than the longest delay": "Le premier délai ne peut pas dépasser le délai maximal",
+  "Custom…": "Personnalisé…",
+  "Choose a context window": "Choisir la fenêtre de contexte",
 }
 
 export const HOST_ERRORS_FR = [

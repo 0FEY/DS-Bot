@@ -2825,6 +2825,8 @@ export const ZH = {
   "Fix the highlighted fields": "请先改正标红的输入",
   "A delay must be at most 2147483647 ms": "等待时间最长 2147483647 毫秒",
   "The first delay cannot be longer than the longest delay": "首次等待不能长于最长等待",
+  "Custom…": "自定义…",
+  "Choose a context window": "选择上下文窗口",
 }
 
 // Host errors stay English, since Bots read them too; they are translated where the

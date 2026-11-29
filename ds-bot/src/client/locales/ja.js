@@ -3036,6 +3036,8 @@ export const JA = {
   "Fix the highlighted fields": "強調表示された項目を直してください",
   "A delay must be at most 2147483647 ms": "待機時間は 2147483647 ms 以下にしてください",
   "The first delay cannot be longer than the longest delay": "初回の待機は最長の待機より長くできません",
+  "Custom…": "カスタム…",
+  "Choose a context window": "コンテキストウィンドウを選ぶ",
 }
 
 export const HOST_ERRORS_JA = [

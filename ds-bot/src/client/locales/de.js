@@ -3070,6 +3070,8 @@ export const DE = {
   "Fix the highlighted fields": "Korrigiere die markierten Felder",
   "A delay must be at most 2147483647 ms": "Eine Wartezeit darf höchstens 2147483647 ms betragen",
   "The first delay cannot be longer than the longest delay": "Die erste Wartezeit darf nicht länger als die längste sein",
+  "Custom…": "Benutzerdefiniert…",
+  "Choose a context window": "Kontextfenster wählen",
 }
 
 export const HOST_ERRORS_DE = [

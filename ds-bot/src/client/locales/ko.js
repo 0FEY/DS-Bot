@@ -3070,6 +3070,8 @@ export const KO = {
   "Fix the highlighted fields": "표시된 항목을 먼저 고치세요",
   "A delay must be at most 2147483647 ms": "대기 시간은 최대 2147483647ms입니다",
   "The first delay cannot be longer than the longest delay": "첫 대기는 최대 대기보다 길 수 없습니다",
+  "Custom…": "직접 입력…",
+  "Choose a context window": "컨텍스트 창 선택",
 }
 
 export const HOST_ERRORS_KO = [

@@ -6,6 +6,7 @@ import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { CheckIcon, ChevronDownIcon, CloseIcon, GripIcon, ImageIcon, PlusIcon, RefreshIcon, SearchIcon, TextIcon, TrashIcon } from './icons.js'
 import { SPRING_SHAPE, reducedMotion, useFlip, useMorph } from './motion.js'
 import { t } from './i18n.js'
+import { SelectMenu } from './select-menu.js'
 
 const SCALE = { k: 1000, m: 1000000 }
 const CAPACITY = /^(\d+(?:\.\d+)?)\s*([kKmM])?$/
@@ -52,6 +53,15 @@ const LONG_LIST = 12
 const SHORT_LIST = 8
 const inputKey = family => (family === 'deepseek' ? 'inputModalities' : 'input')
 const recordOf = value => (value && typeof value === 'object' && !Array.isArray(value) ? value : {})
+// Context windows models commonly ship with; 256K is the binary 262,144 most such
+// models state. Any other size is typed in the model's form.
+export const CONTEXT_PRESETS = [200000, 262144, 300000, 400000, 500000, 700000, 1000000]
+const CUSTOM_CONTEXT = 'custom'
+const presetOptions = value => [
+  ...(Number.isInteger(value) && value > 0 && !CONTEXT_PRESETS.includes(value) ? [{ value, label: shortCapacity(value) }] : []),
+  ...CONTEXT_PRESETS.map(size => ({ value: size, label: shortCapacity(size) })),
+]
+
 const LEVEL_NAMES = { off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' }
 const levelName = level => (LEVEL_NAMES[level] ? t(LEVEL_NAMES[level]) : level)
 
@@ -108,9 +118,10 @@ function facts(row, detail) {
   const key = inputKey(detail.family)
   const model = row.model
   const context = model.contextWindow ?? row.info?.contextWindow
+  const fallbackContext = context ?? (detail.family === 'pi-ai' ? detail.models?.defaults?.contextWindow : undefined)
   const input = model[key] ?? model.input ?? row.info?.input ?? row.info?.inputModalities ?? (detail.family === 'deepseek' ? undefined : detail.models?.defaults?.input)
   const reasoning = model.reasoningEfforts && typeof model.reasoningEfforts === 'object'
-  return { context, image: Array.isArray(input) && input.includes('image'), reasoning }
+  return { context, fallbackContext, image: Array.isArray(input) && input.includes('image'), reasoning }
 }
 
 export function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onExpanded }) {
@@ -123,6 +134,8 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
   const [askError, setAskError] = useState('')
   const [filter, setFilter] = useState('')
   const [showAll, setShowAll] = useState(false)
+  // "Custom…" on a row's context window opens its form at that field.
+  const [focusContext, setFocusContext] = useState(null)
   const list = useRef(null)
   const box = useRef(null)
   const mounted = useRef(true)
@@ -239,8 +252,14 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
               listRef: list, rows: shownRows, open, draggable: editable && needle === '' && view.rows.length > 1, detail,
               onToggle: id => setOpen(current => (current === id ? null : id)),
               onMove: moveRow,
+              editable,
+              onContext: (row, value) => {
+                if (value === CUSTOM_CONTEXT) { setOpen(row.id); setFocusContext(row.id); return }
+                editRow(row.index, { ...row.model, contextWindow: value })
+              },
               renderEditor: (row, index) => h(ModelForm, {
                 key: `${row.id}-form`, row, index, detail, mode: view.mode, disabled: !editable,
+                focusContext: focusContext === row.id, onFocused: () => setFocusContext(null),
                 taken: new Set(view.rows.filter(other => other.id !== row.id).map(other => other.id)),
                 canDelete: view.rows.length > 1,
                 onChange: next => editRow(index, next),
@@ -280,7 +299,7 @@ function AddModel({ onAdd, onClose }) {
 
 // Rows that drag by their handle (or move with the arrow keys on it) and slide aside for
 // each other; a row opens in place to show its form.
-function DragList({ listRef, rows, open, draggable, detail, onToggle, onMove, renderEditor }) {
+function DragList({ listRef, rows, open, draggable, detail, editable, onToggle, onMove, onContext, renderEditor }) {
   const drag = useRef(null)
   const [dragging, setDragging] = useState(null)
   const positionDragged = () => {
@@ -331,7 +350,8 @@ function DragList({ listRef, rows, open, draggable, detail, onToggle, onMove, re
   return h('div', { ref: listRef, className: 'bt-pv-rows', 'data-dragging': dragging ? '' : undefined },
     rows.map((row) => {
       const index = row.index
-      const { context, image, reasoning } = facts(row, detail)
+      const { context, fallbackContext, image, reasoning } = facts(row, detail)
+      const shownContext = context ?? fallbackContext
       const name = row.model.name || row.info?.name || row.id
       const expanded = open === row.id
       return h('div', {
@@ -348,25 +368,39 @@ function DragList({ listRef, rows, open, draggable, detail, onToggle, onMove, re
           },
         }, h(GripIcon)) : null,
         h('button', { type: 'button', className: 'bt-pv-model-main', 'aria-expanded': expanded, onClick: () => onToggle(row.id) },
-          h('span', { className: 'bt-pv-model-name' }, h('span', { className: 'bt-pv-model-title' }, name), name !== row.id ? h('code', { className: 'bt-pv-model-id' }, row.id) : null),
-          h('span', { className: 'bt-pv-facts' },
-            context ? h('span', { className: 'bt-pv-fact', title: t('Context window') }, shortCapacity(context)) : null,
-            image ? h('span', { className: 'bt-pv-fact', title: t('Images') }, h(ImageIcon)) : null,
-            reasoning ? h('span', { className: 'bt-pv-fact', title: t('Reasoning') }, t('Reasoning')) : null),
+          h('span', { className: 'bt-pv-model-name' }, h('span', { className: 'bt-pv-model-title' }, name), name !== row.id ? h('code', { className: 'bt-pv-model-id' }, row.id) : null)),
+        h('span', { className: 'bt-pv-facts' },
+          editable && shownContext
+            ? h(SelectMenu, {
+                value: shownContext, variant: 'compact', minMenuWidth: 112,
+                className: context === undefined ? 'bt-pv-fact-sel bt-pv-fact-inherited' : 'bt-pv-fact-sel',
+                'aria-label': t('Context window'), title: t('Context window'),
+                options: [...presetOptions(shownContext), { value: CUSTOM_CONTEXT, label: t('Custom…') }],
+                onChange: value => onContext(row, value),
+              })
+            : context ? h('span', { className: 'bt-pv-fact', title: t('Context window') }, shortCapacity(context)) : null,
+          image ? h('span', { className: 'bt-pv-fact', title: t('Images') }, h(ImageIcon)) : null,
+          reasoning ? h('span', { className: 'bt-pv-fact', title: t('Reasoning') }, t('Reasoning')) : null),
+        h('button', { type: 'button', className: 'bt-pv-model-toggle', tabIndex: -1, 'aria-hidden': true, onClick: () => onToggle(row.id) },
           h('span', { className: 'bt-chevron bt-collapse-chevron', 'data-open': expanded || undefined }, h(ChevronDownIcon)))),
       expanded ? renderEditor(row, index) : null)
     }))
 }
 
-function CapacityField({ label, value, placeholder, disabled, onChange }) {
+function CapacityField({ label, value, placeholder, disabled, presets = false, autoFocus = false, onFocused, onChange }) {
   const [text, setText] = useState(formatCapacity(value))
+  const field = useRef(null)
+  useEffect(() => {
+    if (!autoFocus) return
+    field.current?.focus?.()
+    field.current?.select?.()
+    onFocused?.()
+  }, [autoFocus])
   useEffect(() => { if (parseCapacity(text) !== value) setText(formatCapacity(value)) }, [value])
   const parsed = parseCapacity(text)
   const bad = text.trim() !== '' && !(Number.isInteger(parsed) && parsed > 0)
-  return h('label', { className: 'bt-pv-mini' },
-    h('span', null, label),
-    h('input', {
-      className: 'bt-input', inputMode: 'numeric', value: text, placeholder, disabled, spellCheck: false, 'aria-invalid': bad || undefined,
+  const input = h('input', {
+      ref: field, className: 'bt-input', inputMode: 'numeric', value: text, placeholder, disabled, spellCheck: false, 'aria-invalid': bad || undefined, 'aria-label': label,
       onChange: (event) => {
         setText(event.target.value)
         const next = parseCapacity(event.target.value)
@@ -374,7 +408,18 @@ function CapacityField({ label, value, placeholder, disabled, onChange }) {
         else if (Number.isInteger(next) && next > 0) onChange(next)
       },
       onBlur: () => { if (bad) setText(formatCapacity(value)) },
-    }))
+    })
+  return h('div', { className: 'bt-pv-mini' },
+    h('span', null, label),
+    presets
+      ? h('div', { className: 'bt-pv-capacity' }, input,
+          h(SelectMenu, {
+            value: null, placeholder: '', variant: 'compact', minMenuWidth: 112, disabled, className: 'bt-pv-preset',
+            'aria-label': t('Choose a context window'), title: t('Choose a context window'),
+            options: presetOptions(undefined),
+            onChange: (next) => { setText(formatCapacity(next)); onChange(next) },
+          }))
+      : input)
 }
 
 // A model's id, renamed when the field is left so the row keeps its place meanwhile.
@@ -397,7 +442,7 @@ function IdField({ id, disabled, taken, onChange }) {
 }
 
 // One model's form, opened under its row.
-function ModelForm({ row, detail, mode, disabled, canDelete, taken, onChange, onDelete }) {
+function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext, onFocused, onChange, onDelete }) {
   const model = row.model
   const info = row.info ?? {}
   const family = detail.family
@@ -427,7 +472,7 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, onChange, on
       h('label', { className: 'bt-pv-mini' }, h('span', null, t('Display name')),
         h('input', { className: 'bt-input', value: model.name ?? '', placeholder: info.name ?? row.id, disabled, onChange: event => set('name', event.target.value) })),
       h(IdField, { id: model.id, disabled: disabled || !idEditable, taken, onChange: id => onChange({ ...model, id }) }),
-      h(CapacityField, { label: t('Context window'), value: model.contextWindow, placeholder: formatCapacity(info.contextWindow ?? defaults.contextWindow) || '1M', disabled, onChange: value => set('contextWindow', value) }),
+      h(CapacityField, { label: t('Context window'), value: model.contextWindow, placeholder: formatCapacity(info.contextWindow ?? defaults.contextWindow) || '1M', disabled, presets: true, autoFocus: focusContext, onFocused, onChange: value => set('contextWindow', value) }),
       h(CapacityField, { label: t('Max output'), value: model.maxTokens, placeholder: formatCapacity(info.maxTokens ?? defaults.maxTokens) || '128K', disabled, onChange: value => set('maxTokens', value) })),
     h('div', { className: 'bt-pv-inline' },
       h('span', { className: 'bt-pv-inline-label' }, t('Input')),
@@ -546,7 +591,7 @@ export const MODEL_EDITOR_CSS = `
 .bt-pv-model:hover .bt-pv-grip,.bt-pv-grip:focus-visible,.bt-pv-model[data-dragging] .bt-pv-grip{opacity:1}
 .bt-pv-grip:hover{background:var(--bt-hover);color:var(--bt-ink-2)}
 .bt-pv-model[data-dragging] .bt-pv-grip{cursor:grabbing}
-.bt-pv-model-main{flex:1;min-width:0;display:flex;align-items:center;gap:12px;min-height:48px;padding:0 4px 0 8px;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer;border-radius:8px}
+.bt-pv-model-main{flex:1;min-width:0;display:flex;align-items:center;gap:12px;min-height:48px;padding:0 12px 0 8px;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer;border-radius:8px}
 .bt-pv-model-line:not(:has(.bt-pv-grip)) .bt-pv-model-main{padding-left:12px}
 .bt-pv-model-name{flex:1;min-width:0;display:flex;align-items:baseline;gap:8px;overflow:hidden}
 .bt-pv-model-title{font-size:13px;line-height:18px;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto;min-width:0}
@@ -554,6 +599,16 @@ export const MODEL_EDITOR_CSS = `
 .bt-pv-facts{flex:none;display:flex;align-items:center;gap:4px}
 .bt-pv-fact{display:inline-flex;align-items:center;gap:3px;height:20px;padding:0 6px;border-radius:4px;background:var(--bt-tag-bg);color:var(--bt-tag-ink);font-size:11px;line-height:16px;font-variant-numeric:tabular-nums}
 .bt-pv-fact svg{width:12px;height:12px}
+.bt-pv-facts .bt-sel.bt-pv-fact-sel{min-width:0;height:20px;gap:2px;padding:0 3px 0 6px;border:0;border-radius:4px;background:var(--bt-tag-bg);color:var(--bt-tag-ink);font-size:11px;line-height:16px;font-weight:400;font-variant-numeric:tabular-nums}
+.bt-pv-facts .bt-sel.bt-pv-fact-sel:hover:not(:disabled),.bt-pv-facts .bt-sel.bt-pv-fact-sel[aria-expanded=true]{background:var(--bt-hover);border:0}
+.bt-pv-facts .bt-sel.bt-pv-fact-sel .bt-sel-caret svg{width:10px;height:10px}
+.bt-pv-facts .bt-sel.bt-pv-fact-inherited .bt-sel-label{color:var(--bt-ink-3)}
+.bt-pv-model-toggle{flex:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;margin-left:4px;padding:0;border:0;border-radius:8px;background:none;color:inherit;cursor:pointer}
+.bt-pv-capacity{position:relative;display:flex;align-items:center;min-width:0}
+.bt-pv-capacity .bt-input{flex:1;padding-right:34px}
+.bt-pv-capacity .bt-sel.bt-pv-preset{position:absolute;right:2px;top:2px;min-width:0;width:28px;height:28px;padding:0;justify-content:center;border:0;border-radius:6px;background:none}
+.bt-pv-capacity .bt-sel.bt-pv-preset:hover:not(:disabled),.bt-pv-capacity .bt-sel.bt-pv-preset[aria-expanded=true]{background:var(--bt-hover)}
+.bt-pv-capacity .bt-sel.bt-pv-preset .bt-sel-label{display:none}
 .bt-pv-model .bt-chevron{flex:none;color:var(--bt-ink-3)}
 .bt-pv-model-main:focus-visible,.bt-pv-grip:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .bt-pv-form{display:flex;flex-direction:column;gap:12px;padding:4px 16px 16px 44px;animation:bt-veil-in .22s ease-out backwards}

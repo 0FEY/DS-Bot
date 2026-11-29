@@ -2879,7 +2879,9 @@ var init_zh = __esm({
       "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "点这里添加常用服务商，或自定义 OpenAI、Anthropic、Gemini 接口。",
       "Fix the highlighted fields": "请先改正标红的输入",
       "A delay must be at most 2147483647 ms": "等待时间最长 2147483647 毫秒",
-      "The first delay cannot be longer than the longest delay": "首次等待不能长于最长等待"
+      "The first delay cannot be longer than the longest delay": "首次等待不能长于最长等待",
+      "Custom…": "自定义…",
+      "Choose a context window": "选择上下文窗口"
     };
     HOST_ERRORS = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "这些外观设置只能在电脑上修改：$1"],
@@ -6394,7 +6396,9 @@ var init_ja = __esm({
       "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "ここをクリックして、既知のプロバイダーか、カスタムの OpenAI・Anthropic・Gemini エンドポイントを追加します。",
       "Fix the highlighted fields": "強調表示された項目を直してください",
       "A delay must be at most 2147483647 ms": "待機時間は 2147483647 ms 以下にしてください",
-      "The first delay cannot be longer than the longest delay": "初回の待機は最長の待機より長くできません"
+      "The first delay cannot be longer than the longest delay": "初回の待機は最長の待機より長くできません",
+      "Custom…": "カスタム…",
+      "Choose a context window": "コンテキストウィンドウを選ぶ"
     };
     HOST_ERRORS_JA = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "これらの外観設定はこのコンピューターでのみ変更できます: $1"],
@@ -10223,7 +10227,9 @@ var init_ko = __esm({
       "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "여기를 클릭해 알려진 제공자나 사용자 지정 OpenAI, Anthropic, Gemini 엔드포인트를 추가하세요.",
       "Fix the highlighted fields": "표시된 항목을 먼저 고치세요",
       "A delay must be at most 2147483647 ms": "대기 시간은 최대 2147483647ms입니다",
-      "The first delay cannot be longer than the longest delay": "첫 대기는 최대 대기보다 길 수 없습니다"
+      "The first delay cannot be longer than the longest delay": "첫 대기는 최대 대기보다 길 수 없습니다",
+      "Custom…": "직접 입력…",
+      "Choose a context window": "컨텍스트 창 선택"
     };
     HOST_ERRORS_KO = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "이러한 모양 설정은 이 컴퓨터에서만 변경할 수 있습니다: $1"],
@@ -14053,7 +14059,9 @@ var init_es = __esm({
       "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "Haz clic aquí para añadir un proveedor conocido o un endpoint personalizado de OpenAI, Anthropic o Gemini.",
       "Fix the highlighted fields": "Corrige los campos marcados",
       "A delay must be at most 2147483647 ms": "Una espera puede ser como máximo de 2147483647 ms",
-      "The first delay cannot be longer than the longest delay": "La primera espera no puede ser mayor que la espera máxima"
+      "The first delay cannot be longer than the longest delay": "La primera espera no puede ser mayor que la espera máxima",
+      "Custom…": "Personalizado…",
+      "Choose a context window": "Elegir ventana de contexto"
     };
     HOST_ERRORS_ES = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Estos ajustes de apariencia solo se pueden cambiar en este ordenador: $1"],
@@ -17839,7 +17847,9 @@ var init_fr = __esm({
       "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "Cliquez ici pour ajouter un fournisseur connu ou un point de terminaison OpenAI, Anthropic ou Gemini personnalisé.",
       "Fix the highlighted fields": "Corrigez les champs signalés",
       "A delay must be at most 2147483647 ms": "Un délai ne peut pas dépasser 2147483647 ms",
-      "The first delay cannot be longer than the longest delay": "Le premier délai ne peut pas dépasser le délai maximal"
+      "The first delay cannot be longer than the longest delay": "Le premier délai ne peut pas dépasser le délai maximal",
+      "Custom…": "Personnalisé…",
+      "Choose a context window": "Choisir la fenêtre de contexte"
     };
     HOST_ERRORS_FR = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Ces réglages d’apparence ne peuvent être modifiés que sur cet ordinateur : $1"],
@@ -21668,7 +21678,9 @@ var init_de = __esm({
       "Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.": "Klicke hier, um einen bekannten Anbieter oder einen eigenen OpenAI-, Anthropic- oder Gemini-Endpunkt hinzuzufügen.",
       "Fix the highlighted fields": "Korrigiere die markierten Felder",
       "A delay must be at most 2147483647 ms": "Eine Wartezeit darf höchstens 2147483647 ms betragen",
-      "The first delay cannot be longer than the longest delay": "Die erste Wartezeit darf nicht länger als die längste sein"
+      "The first delay cannot be longer than the longest delay": "Die erste Wartezeit darf nicht länger als die längste sein",
+      "Custom…": "Benutzerdefiniert…",
+      "Choose a context window": "Kontextfenster wählen"
     };
     HOST_ERRORS_DE = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Diese Darstellungseinstellungen können nur auf diesem Computer geändert werden: $1"],
@@ -62818,6 +62830,12 @@ var LONG_LIST = 12;
 var SHORT_LIST = 8;
 var inputKey = (family) => family === "deepseek" ? "inputModalities" : "input";
 var recordOf = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
+var CONTEXT_PRESETS = [2e5, 262144, 3e5, 4e5, 5e5, 7e5, 1e6];
+var CUSTOM_CONTEXT = "custom";
+var presetOptions = (value) => [
+  ...Number.isInteger(value) && value > 0 && !CONTEXT_PRESETS.includes(value) ? [{ value, label: shortCapacity(value) }] : [],
+  ...CONTEXT_PRESETS.map((size) => ({ value: size, label: shortCapacity(size) }))
+];
 var LEVEL_NAMES = { off: "Off", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
 var levelName = (level) => LEVEL_NAMES[level] ? t(LEVEL_NAMES[level]) : level;
 function modelRows(detail, draft) {
@@ -62863,9 +62881,10 @@ function facts(row, detail) {
   const key = inputKey(detail.family);
   const model = row.model;
   const context = model.contextWindow ?? row.info?.contextWindow;
+  const fallbackContext = context ?? (detail.family === "pi-ai" ? detail.models?.defaults?.contextWindow : void 0);
   const input = model[key] ?? model.input ?? row.info?.input ?? row.info?.inputModalities ?? (detail.family === "deepseek" ? void 0 : detail.models?.defaults?.input);
   const reasoning = model.reasoningEfforts && typeof model.reasoningEfforts === "object";
-  return { context, image: Array.isArray(input) && input.includes("image"), reasoning };
+  return { context, fallbackContext, image: Array.isArray(input) && input.includes("image"), reasoning };
 }
 function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onExpanded }) {
   const view = modelRows(detail, draft);
@@ -62877,6 +62896,7 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
   const [askError, setAskError] = (0, import_react70.useState)("");
   const [filter, setFilter] = (0, import_react70.useState)("");
   const [showAll, setShowAll] = (0, import_react70.useState)(false);
+  const [focusContext, setFocusContext] = (0, import_react70.useState)(null);
   const list = (0, import_react70.useRef)(null);
   const box = (0, import_react70.useRef)(null);
   const mounted2 = (0, import_react70.useRef)(true);
@@ -63015,6 +63035,15 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
       detail,
       onToggle: (id) => setOpen((current2) => current2 === id ? null : id),
       onMove: moveRow,
+      editable,
+      onContext: (row, value) => {
+        if (value === CUSTOM_CONTEXT) {
+          setOpen(row.id);
+          setFocusContext(row.id);
+          return;
+        }
+        editRow(row.index, { ...row.model, contextWindow: value });
+      },
       renderEditor: (row, index) => (0, import_react70.createElement)(ModelForm, {
         key: `${row.id}-form`,
         row,
@@ -63022,6 +63051,8 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
         detail,
         mode: view.mode,
         disabled: !editable,
+        focusContext: focusContext === row.id,
+        onFocused: () => setFocusContext(null),
         taken: new Set(view.rows.filter((other) => other.id !== row.id).map((other) => other.id)),
         canDelete: view.rows.length > 1,
         onChange: (next) => editRow(index, next),
@@ -63089,7 +63120,7 @@ function AddModel({ onAdd, onClose }) {
     (0, import_react70.createElement)("button", { type: "button", className: "bt-icon-btn", "aria-label": t("Close"), onClick: onClose }, (0, import_react70.createElement)(CloseIcon))
   );
 }
-function DragList({ listRef, rows: rows2, open, draggable, detail, onToggle, onMove, renderEditor }) {
+function DragList({ listRef, rows: rows2, open, draggable, detail, editable, onToggle, onMove, onContext, renderEditor }) {
   const drag = (0, import_react70.useRef)(null);
   const [dragging, setDragging] = (0, import_react70.useState)(null);
   const positionDragged = () => {
@@ -63142,7 +63173,8 @@ function DragList({ listRef, rows: rows2, open, draggable, detail, onToggle, onM
     { ref: listRef, className: "bt-pv-rows", "data-dragging": dragging ? "" : void 0 },
     rows2.map((row) => {
       const index = row.index;
-      const { context, image, reasoning } = facts(row, detail);
+      const { context, fallbackContext, image, reasoning } = facts(row, detail);
+      const shownContext = context ?? fallbackContext;
       const name = row.model.name || row.info?.name || row.id;
       const expanded = open === row.id;
       return (0, import_react70.createElement)(
@@ -63181,14 +63213,27 @@ function DragList({ listRef, rows: rows2, open, draggable, detail, onToggle, onM
           (0, import_react70.createElement)(
             "button",
             { type: "button", className: "bt-pv-model-main", "aria-expanded": expanded, onClick: () => onToggle(row.id) },
-            (0, import_react70.createElement)("span", { className: "bt-pv-model-name" }, (0, import_react70.createElement)("span", { className: "bt-pv-model-title" }, name), name !== row.id ? (0, import_react70.createElement)("code", { className: "bt-pv-model-id" }, row.id) : null),
-            (0, import_react70.createElement)(
-              "span",
-              { className: "bt-pv-facts" },
-              context ? (0, import_react70.createElement)("span", { className: "bt-pv-fact", title: t("Context window") }, shortCapacity(context)) : null,
-              image ? (0, import_react70.createElement)("span", { className: "bt-pv-fact", title: t("Images") }, (0, import_react70.createElement)(ImageIcon)) : null,
-              reasoning ? (0, import_react70.createElement)("span", { className: "bt-pv-fact", title: t("Reasoning") }, t("Reasoning")) : null
-            ),
+            (0, import_react70.createElement)("span", { className: "bt-pv-model-name" }, (0, import_react70.createElement)("span", { className: "bt-pv-model-title" }, name), name !== row.id ? (0, import_react70.createElement)("code", { className: "bt-pv-model-id" }, row.id) : null)
+          ),
+          (0, import_react70.createElement)(
+            "span",
+            { className: "bt-pv-facts" },
+            editable && shownContext ? (0, import_react70.createElement)(SelectMenu, {
+              value: shownContext,
+              variant: "compact",
+              minMenuWidth: 112,
+              className: context === void 0 ? "bt-pv-fact-sel bt-pv-fact-inherited" : "bt-pv-fact-sel",
+              "aria-label": t("Context window"),
+              title: t("Context window"),
+              options: [...presetOptions(shownContext), { value: CUSTOM_CONTEXT, label: t("Custom…") }],
+              onChange: (value) => onContext(row, value)
+            }) : context ? (0, import_react70.createElement)("span", { className: "bt-pv-fact", title: t("Context window") }, shortCapacity(context)) : null,
+            image ? (0, import_react70.createElement)("span", { className: "bt-pv-fact", title: t("Images") }, (0, import_react70.createElement)(ImageIcon)) : null,
+            reasoning ? (0, import_react70.createElement)("span", { className: "bt-pv-fact", title: t("Reasoning") }, t("Reasoning")) : null
+          ),
+          (0, import_react70.createElement)(
+            "button",
+            { type: "button", className: "bt-pv-model-toggle", tabIndex: -1, "aria-hidden": true, onClick: () => onToggle(row.id) },
             (0, import_react70.createElement)("span", { className: "bt-chevron bt-collapse-chevron", "data-open": expanded || void 0 }, (0, import_react70.createElement)(ChevronDownIcon))
           )
         ),
@@ -63197,35 +63242,64 @@ function DragList({ listRef, rows: rows2, open, draggable, detail, onToggle, onM
     })
   );
 }
-function CapacityField({ label, value, placeholder, disabled, onChange }) {
+function CapacityField({ label, value, placeholder, disabled, presets = false, autoFocus = false, onFocused, onChange }) {
   const [text, setText] = (0, import_react70.useState)(formatCapacity(value));
+  const field = (0, import_react70.useRef)(null);
+  (0, import_react70.useEffect)(() => {
+    if (!autoFocus) return;
+    field.current?.focus?.();
+    field.current?.select?.();
+    onFocused?.();
+  }, [autoFocus]);
   (0, import_react70.useEffect)(() => {
     if (parseCapacity(text) !== value) setText(formatCapacity(value));
   }, [value]);
   const parsed = parseCapacity(text);
   const bad = text.trim() !== "" && !(Number.isInteger(parsed) && parsed > 0);
+  const input = (0, import_react70.createElement)("input", {
+    ref: field,
+    className: "bt-input",
+    inputMode: "numeric",
+    value: text,
+    placeholder,
+    disabled,
+    spellCheck: false,
+    "aria-invalid": bad || void 0,
+    "aria-label": label,
+    onChange: (event) => {
+      setText(event.target.value);
+      const next = parseCapacity(event.target.value);
+      if (next === void 0) onChange(void 0);
+      else if (Number.isInteger(next) && next > 0) onChange(next);
+    },
+    onBlur: () => {
+      if (bad) setText(formatCapacity(value));
+    }
+  });
   return (0, import_react70.createElement)(
-    "label",
+    "div",
     { className: "bt-pv-mini" },
     (0, import_react70.createElement)("span", null, label),
-    (0, import_react70.createElement)("input", {
-      className: "bt-input",
-      inputMode: "numeric",
-      value: text,
-      placeholder,
-      disabled,
-      spellCheck: false,
-      "aria-invalid": bad || void 0,
-      onChange: (event) => {
-        setText(event.target.value);
-        const next = parseCapacity(event.target.value);
-        if (next === void 0) onChange(void 0);
-        else if (Number.isInteger(next) && next > 0) onChange(next);
-      },
-      onBlur: () => {
-        if (bad) setText(formatCapacity(value));
-      }
-    })
+    presets ? (0, import_react70.createElement)(
+      "div",
+      { className: "bt-pv-capacity" },
+      input,
+      (0, import_react70.createElement)(SelectMenu, {
+        value: null,
+        placeholder: "",
+        variant: "compact",
+        minMenuWidth: 112,
+        disabled,
+        className: "bt-pv-preset",
+        "aria-label": t("Choose a context window"),
+        title: t("Choose a context window"),
+        options: presetOptions(void 0),
+        onChange: (next) => {
+          setText(formatCapacity(next));
+          onChange(next);
+        }
+      })
+    ) : input
   );
 }
 function IdField({ id, disabled, taken, onChange }) {
@@ -63262,7 +63336,7 @@ function IdField({ id, disabled, taken, onChange }) {
     })
   );
 }
-function ModelForm({ row, detail, mode, disabled, canDelete, taken, onChange, onDelete }) {
+function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext, onFocused, onChange, onDelete }) {
   const model = row.model;
   const info = row.info ?? {};
   const family = detail.family;
@@ -63303,7 +63377,7 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, onChange, on
         (0, import_react70.createElement)("input", { className: "bt-input", value: model.name ?? "", placeholder: info.name ?? row.id, disabled, onChange: (event) => set("name", event.target.value) })
       ),
       (0, import_react70.createElement)(IdField, { id: model.id, disabled: disabled || !idEditable, taken, onChange: (id) => onChange({ ...model, id }) }),
-      (0, import_react70.createElement)(CapacityField, { label: t("Context window"), value: model.contextWindow, placeholder: formatCapacity(info.contextWindow ?? defaults.contextWindow) || "1M", disabled, onChange: (value) => set("contextWindow", value) }),
+      (0, import_react70.createElement)(CapacityField, { label: t("Context window"), value: model.contextWindow, placeholder: formatCapacity(info.contextWindow ?? defaults.contextWindow) || "1M", disabled, presets: true, autoFocus: focusContext, onFocused, onChange: (value) => set("contextWindow", value) }),
       (0, import_react70.createElement)(CapacityField, { label: t("Max output"), value: model.maxTokens, placeholder: formatCapacity(info.maxTokens ?? defaults.maxTokens) || "128K", disabled, onChange: (value) => set("maxTokens", value) })
     ),
     (0, import_react70.createElement)(
@@ -63488,7 +63562,7 @@ var MODEL_EDITOR_CSS = `
 .bt-pv-model:hover .bt-pv-grip,.bt-pv-grip:focus-visible,.bt-pv-model[data-dragging] .bt-pv-grip{opacity:1}
 .bt-pv-grip:hover{background:var(--bt-hover);color:var(--bt-ink-2)}
 .bt-pv-model[data-dragging] .bt-pv-grip{cursor:grabbing}
-.bt-pv-model-main{flex:1;min-width:0;display:flex;align-items:center;gap:12px;min-height:48px;padding:0 4px 0 8px;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer;border-radius:8px}
+.bt-pv-model-main{flex:1;min-width:0;display:flex;align-items:center;gap:12px;min-height:48px;padding:0 12px 0 8px;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer;border-radius:8px}
 .bt-pv-model-line:not(:has(.bt-pv-grip)) .bt-pv-model-main{padding-left:12px}
 .bt-pv-model-name{flex:1;min-width:0;display:flex;align-items:baseline;gap:8px;overflow:hidden}
 .bt-pv-model-title{font-size:13px;line-height:18px;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto;min-width:0}
@@ -63496,6 +63570,16 @@ var MODEL_EDITOR_CSS = `
 .bt-pv-facts{flex:none;display:flex;align-items:center;gap:4px}
 .bt-pv-fact{display:inline-flex;align-items:center;gap:3px;height:20px;padding:0 6px;border-radius:4px;background:var(--bt-tag-bg);color:var(--bt-tag-ink);font-size:11px;line-height:16px;font-variant-numeric:tabular-nums}
 .bt-pv-fact svg{width:12px;height:12px}
+.bt-pv-facts .bt-sel.bt-pv-fact-sel{min-width:0;height:20px;gap:2px;padding:0 3px 0 6px;border:0;border-radius:4px;background:var(--bt-tag-bg);color:var(--bt-tag-ink);font-size:11px;line-height:16px;font-weight:400;font-variant-numeric:tabular-nums}
+.bt-pv-facts .bt-sel.bt-pv-fact-sel:hover:not(:disabled),.bt-pv-facts .bt-sel.bt-pv-fact-sel[aria-expanded=true]{background:var(--bt-hover);border:0}
+.bt-pv-facts .bt-sel.bt-pv-fact-sel .bt-sel-caret svg{width:10px;height:10px}
+.bt-pv-facts .bt-sel.bt-pv-fact-inherited .bt-sel-label{color:var(--bt-ink-3)}
+.bt-pv-model-toggle{flex:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;margin-left:4px;padding:0;border:0;border-radius:8px;background:none;color:inherit;cursor:pointer}
+.bt-pv-capacity{position:relative;display:flex;align-items:center;min-width:0}
+.bt-pv-capacity .bt-input{flex:1;padding-right:34px}
+.bt-pv-capacity .bt-sel.bt-pv-preset{position:absolute;right:2px;top:2px;min-width:0;width:28px;height:28px;padding:0;justify-content:center;border:0;border-radius:6px;background:none}
+.bt-pv-capacity .bt-sel.bt-pv-preset:hover:not(:disabled),.bt-pv-capacity .bt-sel.bt-pv-preset[aria-expanded=true]{background:var(--bt-hover)}
+.bt-pv-capacity .bt-sel.bt-pv-preset .bt-sel-label{display:none}
 .bt-pv-model .bt-chevron{flex:none;color:var(--bt-ink-3)}
 .bt-pv-model-main:focus-visible,.bt-pv-grip:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .bt-pv-form{display:flex;flex-direction:column;gap:12px;padding:4px 16px 16px 44px;animation:bt-veil-in .22s ease-out backwards}
