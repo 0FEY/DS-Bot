@@ -805,6 +805,107 @@ describe('dsh-adapter transient turn failure retry', () => {
     }
   })
 
+  it('stale steer-cut turn A evidence never cancels native turn B on the same session', async () => {
+    const { agent, ctx, rt } = makeHarness()
+    try {
+      const stopCalls = []
+      rt.stopSubagents = async () => { stopCalls.push(1) }
+      const work = createDelegatedWork(rt)
+      await rt.kickScheduler({ workId: work.workId })
+      assert.equal(agent.followups.length, 1)
+
+      // Turn A commits the work's input, then is steer-cut: turns.js skips the terminal
+      // lifecycle notification entirely, so no turn/ended ever clears turn A's evidence.
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 1 })
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-child', turn: 1, source: agent.followups[0].msg.source })
+
+      // Native user turn B takes over the session while turn A's terminal event never arrives.
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 2 })
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-child', turn: 2, source: { kind: 'user' } })
+      agent.status = 'running'
+
+      await rt.abortWorkExecution(work.workId, { reason: 'Stopped by test' })
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'stopped')
+      assert.equal(agent.cancelled.length, 0, 'stale steer-cut evidence from turn A must never cancel native turn B')
+      assert.equal(stopCalls.length, 0, 'stale steer-cut evidence must never stop native turn B subagents')
+
+      agent.status = 'idle'
+      rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-child', turn: 2, reasonKind: 'completed', text: 'user done' })
+    } finally {
+      ctx.dispose()
+    }
+  })
+
+  it('pre-commit terminated work stop never stops subagents nor cancels native turn B', async () => {
+    const { agent, ctx, rt } = makeHarness()
+    try {
+      const stopCalls = []
+      rt.stopSubagents = async () => { stopCalls.push(1) }
+      const work = createDelegatedWork(rt)
+      await rt.kickScheduler({ workId: work.workId })
+      assert.equal(agent.followups.length, 1)
+
+      // Turn A terminates BEFORE committing any user/message (pre-commit), releasing the
+      // in-memory claim. The durable row still looks running, so ownership must be proven
+      // from open-turn delivery evidence — which does not exist for a pre-commit turn.
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 1 })
+      rt.notifyTurnLifecycle({
+        type: 'turn/aborted', sessionId: 'sess-child', turn: 1, reasonKind: 'aborted', text: '', hadUserMessage: false,
+      })
+
+      // Native user turn B takes over the same session.
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 2 })
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-child', turn: 2, source: { kind: 'user' } })
+      agent.status = 'running'
+
+      await rt.abortWorkExecution(work.workId, { reason: 'Stopped by test' })
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'stopped')
+      assert.equal(stopCalls.length, 0, 'a work terminated pre-commit must never stop native turn B subagents')
+      assert.equal(agent.cancelled.length, 0, 'a work terminated pre-commit must never cancel native turn B')
+
+      agent.status = 'idle'
+      rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-child', turn: 2, reasonKind: 'completed', text: 'user done' })
+    } finally {
+      ctx.dispose()
+    }
+  })
+
+  it('adopt_live of a running consumed turn seeds evidence so stop cancels the adopted turn', async () => {
+    const home = makeHome()
+    const first = makeHarness(home)
+    const work = createDelegatedWork(first.rt)
+    await first.rt.kickScheduler({ workId: work.workId })
+    assert.equal(first.agent.followups.length, 1)
+    first.rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 1 })
+    first.rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-child', turn: 1, source: first.agent.followups[0].msg.source })
+    const running = first.rt.coordDb.getWork(work.workId)
+    assert.equal(running.status, 'running')
+    assert.equal(running.activeTurn, 1)
+    first.ctx.dispose()
+
+    // Simulated restart: same SQLite home, fresh adapter with zero in-memory evidence.
+    const second = makeHarness(home)
+    try {
+      const stopCalls = []
+      second.rt.stopSubagents = async () => { stopCalls.push(1) }
+      const adopted = await second.rt.adoptActiveDelivery(running, 'sess-child', {
+        status: 'running',
+        consumed: true,
+        turn: 1,
+        idempotencyKey: running.activeDeliveryKey,
+      })
+      assert.equal(adopted.adopted, true)
+      second.agent.status = 'running'
+
+      await second.rt.abortWorkExecution(work.workId, { reason: 'Stopped by test' })
+      assert.equal(second.rt.coordDb.getWork(work.workId).status, 'stopped')
+      assert.equal(stopCalls.length, 1, 'an adopted live running turn must stop its subagents')
+      assert.equal(second.agent.cancelled.length, 1, 'an adopted live running turn must be cancelled on stop')
+    } finally {
+      second.ctx.dispose()
+    }
+  })
+
   it('direct stopWork during retry backoff clears the armed timer', async () => {
     const { agent, ctx, rt } = makeHarness()
     try {

@@ -1473,6 +1473,18 @@ export function install(rt) {
     }
 
     if (event.type === 'turn/started') {
+      // A session runs exactly one turn at a time, so a new turn/start proves every earlier
+      // turn is over — even when its terminal lifecycle event never arrived (steer-cut turns
+      // skip it in turns.js). Any delivery evidence still bound to those earlier turns is
+      // stale: clear it NOW so it can never grant ownership or cancellation authority over
+      // the NEW turn (e.g. a native user turn B after a steer-cut turn A).
+      const staleEvidence = turnDeliveryEvidence.get(sessionId)
+      if (staleEvidence !== undefined) {
+        for (const evidenceTurn of staleEvidence.keys()) {
+          if (evidenceTurn !== event.turn) staleEvidence.delete(evidenceTurn)
+        }
+        if (staleEvidence.size === 0) turnDeliveryEvidence.delete(sessionId)
+      }
       // Record active_turn only — NEVER mark inbox rows read before `user/message` commits!
       const active = activeClaims.get(sessionId)
       if (active && Number.isInteger(event.turn)) {
@@ -1880,6 +1892,20 @@ export function install(rt) {
     }
   }
 
+  // `adopt_live` for a confirmed live running turn (D2 reports `running` + `consumed: true`):
+  // the input provably committed on a turn that is STILL running, but this process has no
+  // memory of the commit (`turnDeliveryEvidence` is process-local). Re-seed the open-turn
+  // delivery evidence for the adopted work so `abortWorkExecution` regains cancellation
+  // authority over exactly that turn. The seeded evidence is invalidated automatically when
+  // the turn's terminal lifecycle event arrives or a new `turn/start` opens on the session.
+  const seedAdoptedLiveTurnEvidence = (sessionId, deliveryKey, deliveryStatus, fallbackTurn) => {
+    if (deliveryStatus?.status !== 'running' || deliveryStatus?.consumed !== true) return
+    if (typeof deliveryKey !== 'string' || deliveryKey === '') return
+    const turn = Number.isInteger(deliveryStatus.turn) ? deliveryStatus.turn : fallbackTurn
+    if (!Number.isInteger(turn)) return
+    recordTurnDeliveryEvidence(sessionId, turn, { idempotencyKey: deliveryKey })
+  }
+
   // Re-attaches an active claim after restart/reload (`adopt_live`) and wakes parked B2a
   // queued deliveries (`status: 'queued'`) in DSH without duplicating inbox entries.
   async function adoptActiveDelivery(work, sessionId, deliveryStatus) {
@@ -1898,6 +1924,7 @@ export function install(rt) {
     }
     activeClaims.set(sessionId, claimRecord)
     activeWorkClaims.set(work.workId, sessionId)
+    seedAdoptedLiveTurnEvidence(sessionId, work.activeDeliveryKey, deliveryStatus, work.activeTurn)
 
     if (deliveryStatus?.status !== 'queued') {
       return { adopted: true, woken: false }
@@ -1944,6 +1971,7 @@ export function install(rt) {
       if (reconciled.action === 'adopt_live') {
         activeClaims.set(sessionId, claimRecord)
         activeWorkClaims.set(work.workId, sessionId)
+        seedAdoptedLiveTurnEvidence(sessionId, key, rechecked, work.activeTurn)
       } else if (reconciled.settled && (reconciled.action === 'settled' || reconciled.action === 'failed' || reconciled.action === 'stopped')) {
         emitWorkSettled({
           outcome: reconciled.action === 'settled' ? 'done' : reconciled.action,
@@ -2042,24 +2070,30 @@ export function install(rt) {
       }
 
       if (typeof sessionId === 'string' && sessionId !== '') {
-        if (ownsExecutionOnSession) await rt.stopSubagents?.(sessionId).catch(() => {})
+        // Cancellation authority over the LIVE session requires proof that a turn carrying
+        // this work's committed input is still open: the exact surviving in-memory claim plus
+        // open-turn delivery evidence. Anything less — a durable row alone, a claim released
+        // by a pre-commit terminal event, or a stale steer-cut remnant — means whatever turn
+        // and subagents are running on this session belong to someone else entirely.
+        const directAuthority = workId === undefined || legacyDirectCancel
+        const ownsLiveCommittedTurn = () => Boolean(
+          ownsExecutionOnSession
+          && claimSnapshot?.memoryClaim !== undefined
+          && claimSnapshot.committedInput === true
+          && activeClaims.get(sessionId) === claimSnapshot.memoryClaim
+          && hasOpenTurnDeliveryEvidence(sessionId, claimSnapshot.memoryClaim.deliveryKey),
+        )
+        // Verify ownership BEFORE touching subagents: they belong to whatever turn is actually
+        // running on the session, so a work without proven ownership must never stop them.
+        if (directAuthority || ownsLiveCommittedTurn()) await rt.stopSubagents?.(sessionId).catch(() => {})
         const agent = ctx.get?.('agents')?.get?.(sessionId) ?? await rt.resolveAgent?.(sessionId).catch(() => undefined)
         if (agent) {
-          // `stopSubagents` yields the event loop; only the exact surviving claim on the exact same
-          // turn (with committed input) still names this work's execution. Anything else — the claim
-          // was released by its terminal event, a different turn started, or the input was never
-          // committed — means there is no owned turn to cancel and the inbox sweep alone suffices.
-          let stillOwnsExecutionOnSession = workId === undefined || legacyDirectCancel
-          if (!stillOwnsExecutionOnSession
-            && ownsExecutionOnSession
-            && claimSnapshot?.memoryClaim !== undefined
-            && claimSnapshot.committedInput === true
-            && activeClaims.get(sessionId) === claimSnapshot.memoryClaim
-            && hasOpenTurnDeliveryEvidence(sessionId, claimSnapshot.memoryClaim.deliveryKey)) {
-            // The claim survived (no terminal event consumed it) and the turn carrying this
-            // work's input is still open: it is the exact same execution, still ours to cancel.
-            stillOwnsExecutionOnSession = true
-          }
+          // `stopSubagents` yields the event loop; re-verify everything — the claim may have
+          // been released by its terminal event or a different turn may have started in the
+          // meantime. Only the exact surviving claim on the exact same open turn (with
+          // committed input) still names this work's execution; anything else means there is
+          // no owned turn to cancel and the inbox sweep alone suffices.
+          const stillOwnsExecutionOnSession = directAuthority || ownsLiveCommittedTurn()
           if (stillOwnsExecutionOnSession && agent.status === 'running') {
             try { agent.cancel?.({ kind: 'hook', reason: 'ds-bot/stopped' }) } catch {}
           }
