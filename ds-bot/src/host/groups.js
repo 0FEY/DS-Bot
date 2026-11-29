@@ -135,6 +135,9 @@ const transcript = (lines, textOfLine = line => line.text) => lines.map(line => 
 // Models often echo the transcript format ("Name: …") despite the instruction.
 export const stripOwnName = (name, text) => text.replace(new RegExp(`^\\s*\\**${escapeRegExp(name)}\\**\\s*[:：]\\s*`), '').trim()
 export const isPass = text => text === '' || /^\s*[[【(（]\s*pass\s*[\]】)）]|^\s*pass\s*[.。!！]?\s*$/i.test(text)
+// The write a drawn line queued is remembered per book AND seq: `room.seq` counts from 1 in
+// every room, so a bare seq would make two rooms share one entry in this host-wide table.
+export const lineWriteKeyOf = (roomId, seq) => `group-${roomId}:${seq}`
 
 // Who "@" names in order, using the same span rules as the chat bubbles.
 export const mentionsIn = (text, members, references = []) => {
@@ -583,6 +586,9 @@ export function install(rt) {
   // The write each drawn seq queued, so a caller can name it instead of guessing from the
   // book's tail. Dropped as soon as its outcome is known.
   const lineWrites = new Map()
+  // `room.seq` starts at 1 in every room, so a key of the seq alone would collide across rooms.
+  // Exported so a test can pin the key space without pretending to drive the whole round.
+  const lineWriteKey = (room, seq) => lineWriteKeyOf(room.id, seq)
   const appendLine = (room, line) => {
     ensureRoomLog(room)
     room.seq += 1
@@ -604,9 +610,12 @@ export function install(rt) {
     // record so nothing about the write reaches the book itself.
     const write = rt.ledger.written?.(bookOf(room.id))
     if (write !== undefined) {
-      lineWrites.set(record.seq, write)
+      // Keyed by book AND seq: room.seq counts from 1 in every room, so a bare seq would let
+      // two rooms overwrite each other's entry in this host-wide map.
+      const key = lineWriteKey(room, record.seq)
+      lineWrites.set(key, write)
       if (lineWrites.size > ROOM_LOG_MAX) lineWrites.delete(lineWrites.keys().next().value)
-      void write.then(() => lineWrites.delete(record.seq), () => lineWrites.delete(record.seq))
+      void write.then(() => lineWrites.delete(key), () => lineWrites.delete(key))
     }
     return record
   }
@@ -704,6 +713,8 @@ export function install(rt) {
       && (from === undefined || line.seq >= from)
       && (end === undefined || line.seq <= end)
       && !known.has(line.seq)
+      // A session row is the group Session's own copy of a line, never a row for the client.
+      && line.session !== true
       && (line.kind === 'notice' || KIND_RESIDUE.has(line.kind)))
     const rows = [...booked, ...refused].sort((a, b) => a.seq - b.seq).map(rowOf).filter(Boolean)
     return { rows, open: end === undefined }
@@ -1980,7 +1991,7 @@ export function install(rt) {
       // `written(book)` is the tail, which by now may be an unrelated line: hanging the undo
       // there would roll back a target nobody recorded and never undo the one that was lost.
       // No write handle (no line of its own, or a partial facade) means nothing to undo.
-      const watched = Number.isInteger(target) ? lineWrites.get(target) : undefined
+      const watched = Number.isInteger(target) ? lineWrites.get(lineWriteKey(room, target)) : undefined
       void watched?.catch((error) => {
         rt.warn('ds-bot: rolling back a result whose line was not saved in %s: %s', room.name, error?.message ?? error)
         try {
@@ -4378,18 +4389,24 @@ export function install(rt) {
         // The round can close while that write is awaited. `running` is the snapshot found
         // above, so a round that closed meanwhile still reads as open here: ask the live map.
         const live = runningRound(room.id)
-        // A stop and a natural close are not the same ending: a stopped round was ended on
-        // purpose, so the line is drawn and goes no further.
+        // A stop and a natural close are not the same ending. A stopped round was ended on
+        // purpose: the line is drawn and goes no further, because opening the next round here
+        // would restart what the user just stopped.
         const aborted = running.abort?.signal.aborted === true || live?.abort?.signal.aborted === true
         if (!noticeOnly && aborted) {
           try {
             await rt.save()
           } catch (error) {
+            // The line is on the book either way, so a failure to keep this state is not a
+            // reason to post it again.
             const failure = error && typeof error === 'object' ? error : new Error(String(error))
             failure.delivered = true
             throw failure
           }
-          return loggedSeq === undefined ? undefined : { seq: loggedSeq }
+          // The round was stopped, so this post opens none. It also reports no seq: the
+          // contract is that a returned seq names a delivery the caller may rely on, and this
+          // line reached no round to be delivered by.
+          return undefined
         }
         if (!noticeOnly && (running.closed || live === undefined || live !== running || live.closed === true)) {
           // A post that would join a round that has ended belongs to the next one, which calls
@@ -4458,7 +4475,15 @@ export function install(rt) {
         return undefined
       }
       drawLine(room, record)
-      await rt.save()
+      try {
+        await rt.save()
+      } catch (error) {
+        // The line is on the book and in the room, so a caller that reads this as "nothing
+        // landed" would post it a second time.
+        const failure = error && typeof error === 'object' ? error : new Error(String(error))
+        failure.delivered = true
+        throw failure
+      }
       return typeof record?.seq === 'number' ? { seq: record.seq } : undefined
     }
 
@@ -4638,15 +4663,26 @@ export function install(rt) {
           try {
             await rt.ledger.written?.(bookOf(room.id))
           } catch (error) {
-            // The line is not on the book, but the turn is over either way: the caller must be
-            // parked before this leaves, or it waits on a work that will never settle.
-            if (pendingNow) {
-              try {
-                handle?.parkWaiting?.(workId)
+            // The line is not on the book, but the turn is over either way: whatever this reply
+            // was going to advance must still happen, or a work is left with no one to wake it.
+            // The state is read again here because the refused write is an await: a child may
+            // have settled, or a wait closed, while this reply was in flight.
+            try {
+              const afterFailure = handle?.getWork(workId)
+              if (afterFailure !== undefined && !TERMINAL_STATUSES.has(afterFailure.status) && !isHeldRoomStatus(afterFailure.status)) {
+                // One of the two ways forward, never both: if something is still pending the
+                // work parks, and `resumeParentWithUnreadResults` re-reads the work and refuses
+                // to resume while an open wait exists, so the arms cannot both fire.
+                const pendingAfter = hasPendingChildWork(workId)
+                  || (handle?.listWaits({ workId, status: 'open' }).length ?? 0) > 0
+                if (pendingAfter) handle?.parkWaiting?.(workId)
                 await rt.save()
-              } catch (parkError) {
-                rt.warn('ds-bot: parking %s after a refused line in %s failed: %s', workId, room.name, parkError?.message ?? parkError)
+                // It re-reads the work and its unread results itself, so the state read before
+                // the refused write is never what decides this.
+                if (!pendingAfter) await resumeParentWithUnreadResults(room, member, afterFailure)
               }
+            } catch (stateError) {
+              rt.warn('ds-bot: advancing %s after a refused line in %s failed: %s', workId, room.name, stateError?.message ?? stateError)
             }
             rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
             sayUnsaved(room, error)

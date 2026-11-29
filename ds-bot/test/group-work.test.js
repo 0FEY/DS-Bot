@@ -7,6 +7,7 @@ import { afterRound, loopTurn } from './relay-rows.js'
 import { createRuntime } from '../index.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 import { LONG_HEAD, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS, SOURCE_KIND } from '../src/host/constants.js'
+import { lineWriteKeyOf } from '../src/host/groups.js'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { promisesWork } from '../src/host/turns.js'
 import { botMentionRule } from '../src/client/user-text-rule.js'
@@ -6535,4 +6536,88 @@ test('the host absorbs a rejected late reply instead of dying on it', async (t) 
   }
   const leaked = rejections.filter(error => String(error?.message ?? error).includes('the book refused the line'))
   assert.deepEqual(leaked, [], 'a rejected late reply is absorbed at the host call site')
+})
+
+// #2066 review (klarkxy 6104935203 / Fei2411-Pi 7262396033): the last reply of a round is
+// refused by the book while earlier children already have unread results waiting for the
+// parent to synthesise them. The catch parked the work only when `pendingNow` was true and
+// then threw, so the `unreadNow` arm below it never ran and the parent stayed `running`
+// with nothing left to wake it.
+test('a refused last reply still hands unread child results to its parent', async (t) => {
+  await start(t)
+  const room = rt.roomOf('r1')
+  // Writer calls Tester. Tester's result lands unread on Writer's work and its wait closes,
+  // so the reply that follows is the one that has to synthesise it.
+  const writerCallsTester = rt.openRoomCall(room, 'b', [rt.botOf('c')]).children[0].work
+  const openWait = rt.coordDb.listWaits({ kind: 'call', status: 'open' })
+    .find(wait => wait.targetWorkId === writerCallsTester.workId)
+  assert.ok(openWait, 'the call into Tester is still open')
+  const writerWork = openWait.workId
+  rt.coordDb.receiveMessage({
+    workId: writerWork,
+    kind: 'result',
+    senderBotId: 'c',
+    bodyPreview: 'TESTER-DONE: 测试全过。',
+    payload: { outcome: 'done' },
+    dedupKey: 'k-tester-done',
+  })
+  rt.coordDb.resolveWait({ waitId: openWait.waitId, status: 'resolved', resolution: { outcome: 'done' } })
+  const unread = rt.coordDb.listInbox(writerWork, { unreadOnly: true, includeNotes: false })
+    .filter(msg => msg.kind === 'result')
+  assert.ok(unread.length > 0, 'the parent has an unread child result to synthesise')
+  assert.equal(rt.coordDb.listWaits({ workId: writerWork, status: 'open' }).length, 0,
+    'nothing is still waiting, so the reply is the last hand-off')
+
+  const realWritten = rt.ledger.written
+  let refusal
+  try {
+    rt.ledger.written = () => { const p = Promise.reject(new Error('book refused')); p.catch(() => {}); return p }
+    await rt.lateRoomReply('gb', { roomId: 'r1', workId: writerWork, exchangeId: 'ex-last-refused' }, 'WRITER-DONE：最后一棒结果。', { toolCount: 1 })
+      .catch((error) => { refusal = error })
+    await new Promise(resolve => setTimeout(resolve, 250))
+  } finally {
+    rt.ledger.written = realWritten
+  }
+  assert.ok(refusal instanceof Error, 'the caller still hears the refusal')
+  const parent = rt.coordDb.getWork(writerWork)
+  assert.notEqual(parent?.status, 'running',
+    'a parent with unread child results is not left running when its last reply was refused')
+  const stillUnread = rt.coordDb.listInbox(writerWork, { unreadOnly: true, includeNotes: false })
+  assert.equal(stillUnread.length, 0, 'the unread child result was handed to the parent, not stranded')
+})
+
+
+// #2066 review (klarkxy 6104935203 / Fei2411-Pi 7262396033): `lineWrites` is one map for the
+// whole host, but `room.seq` counts from 1 in every room. Keyed by the seq alone, two rooms
+// that both write their first line share one entry: whichever wrote last owns the write the
+// other room's rollback will watch, so one room's refusal withdraws a result the other room's
+// kept line produced.
+test('the write of a line is keyed per room, not per bare seq', async (t) => {
+  const host = await start(
+    t,
+    {},
+    undefined,
+    { r2: { id: 'r2', name: 'Docs', members: ['a', 'b', 'c'], mode: 'admin', admin: 'a', named: true, sessions: { a: 'ga2', b: 'gb2', c: 'gc2' }, log: [], seq: 0, seen: {} } },
+  )
+  const roomA = rt.roomOf('r1')
+  const roomB = rt.roomOf('r2')
+  const realWritten = rt.ledger.written
+  rt.ledger.written = () => Promise.resolve()
+  try {
+    rt.logRoom(roomA, { who: 'Tester', botId: 'c', text: '房间 A 的一行' })
+    rt.logRoom(roomB, { who: 'Tester', botId: 'c', text: '房间 B 的一行' })
+    assert.equal(rt.roomOf('r1').seq, 1, 'room A numbered its line 1')
+    assert.equal(rt.roomOf('r2').seq, 1, 'room B numbered its line 1 too')
+  } finally {
+    rt.ledger.written = realWritten
+  }
+  // Both rooms wrote their first line. Their entries must be different: with a bare seq they
+  // are the same key, and one room's refusal then drives the other room's rollback.
+  assert.notEqual(lineWriteKeyOf(roomA.id, 1), lineWriteKeyOf(roomB.id, 1),
+    'two rooms at seq 1 must be two entries, not one shared key')
+  assert.equal(lineWriteKeyOf(roomA.id, 1), lineWriteKeyOf(roomA.id, 1),
+    'the same room and seq is one entry')
+  assert.notEqual(lineWriteKeyOf(roomA.id, 1), lineWriteKeyOf(roomA.id, 2),
+    'two lines of one room are two entries')
+  void host
 })
