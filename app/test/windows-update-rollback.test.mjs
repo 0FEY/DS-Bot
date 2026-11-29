@@ -109,13 +109,20 @@ test('a failed backup, unreadable registered old install, or recovery registrati
       runOnceWriteIdx > snapCompleteIdx,
     'fresh arming must run only in ${Else} after prior-recovery reuse, committing recover.ps1 before UpdateRecovery/Snap*, writing SnapComplete=1 after all Snap* writes, and activating RunOnce last',
   )
-  // R2e P1-1 & P1-2 invariants: fresh arming must delete any stale !DSBotUpdateRecovery
-  // RunOnce value FIRST (before writing SnapComplete "0" or rewriting Snap*), and must
-  // trim + validate $INSTDIR via dsbValidateTargetDir, skipping arming entirely when invalid.
+  // R2e/R2f P1-1 & P1-2 invariants: fresh arming must delete any stale !DSBotUpdateRecovery
+  // RunOnce value FIRST, verify via ReadRegStr that it is actually absent (aborting arming
+  // if deletion failed), and trim + validate $INSTDIR via dsbValidateTargetDir before any writes.
   assert.match(
     armBody,
-    /\$\{Else\}\s+StrCpy \$dsbRestoreTarget ""[\s\S]*?DeleteRegValue HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}"[\s\S]*?StrCpy \$R6 "\$INSTDIR"[\s\S]*?Push "\$R6"\s+Call dsbValidateTargetDir\s+Pop \$R6\s+\$\{If\} \$R6 == "1"\s+ClearErrors\s+CreateDirectory "\$\{DSB_UPDATER_DIR\}"/,
-    'fresh arming must delete stale RunOnce first, then validate trimmed $INSTDIR before any writes',
+    /\$\{Else\}\s+StrCpy \$dsbRestoreTarget ""[\s\S]*?DeleteRegValue HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}"\s+ClearErrors\s+ReadRegStr \$R5 HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}"\s+\$\{If\} \$\{Errors\}[\s\S]*?StrCpy \$R6 "\$INSTDIR"[\s\S]*?Push "\$R6"\s+Call dsbValidateTargetDir\s+Pop \$R6\s+\$\{Else\}[\s\S]*?StrCpy \$R6 "0"\s+\$\{EndIf\}\s+\$\{If\} \$R6 == "1"\s+ClearErrors\s+CreateDirectory "\$\{DSB_UPDATER_DIR\}"/,
+    'fresh arming must delete stale RunOnce first, verify absence via ReadRegStr, then validate trimmed $INSTDIR before any writes',
+  )
+  // recover.ps1 must also gate install-directory restore on SnapComplete == '1' before clearing $inst.
+  const snapGateIdx = armBody.indexOf("if ([string]$$cfg.SnapComplete -ne '1') { exit 0 }")
+  const removeTreeCallIdx = armBody.indexOf('Remove-TreeSafe -Path $$inst -RemoveSelf $$false')
+  assert.ok(
+    snapGateIdx > 0 && removeTreeCallIdx > snapGateIdx,
+    'recover.ps1 must verify SnapComplete == 1 before clearing or restoring $inst',
   )
   const staleRunOnceDeleteIdx = armBody.indexOf('DeleteRegValue HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"')
   assert.ok(

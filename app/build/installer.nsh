@@ -112,21 +112,29 @@
         ; Snap* snapshot, and finally activate RunOnce so any failure leaves zero
         ; broken recovery state.
         DeleteRegValue HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"
-        ; Trim trailing separators off a copy of $INSTDIR so drive roots like C:\
-        ; are rejected by dsbValidateTargetDir (same boundary recover.ps1 enforces).
-        StrCpy $R6 "$INSTDIR"
-        ${Do}
-          StrCpy $R5 $R6 1 -1
-          ${If} $R5 == "\"
-          ${OrIf} $R5 == "/"
-            StrCpy $R6 $R6 -1
-          ${Else}
-            ${ExitDo}
-          ${EndIf}
-        ${Loop}
-        Push "$R6"
-        Call dsbValidateTargetDir
-        Pop $R6
+        ClearErrors
+        ReadRegStr $R5 HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"
+        ${If} ${Errors}
+          ; Stale RunOnce is confirmed absent/deleted; now trim trailing separators
+          ; off a copy of $INSTDIR so drive roots like C:\ are rejected by
+          ; dsbValidateTargetDir (same boundary recover.ps1 enforces).
+          StrCpy $R6 "$INSTDIR"
+          ${Do}
+            StrCpy $R5 $R6 1 -1
+            ${If} $R5 == "\"
+            ${OrIf} $R5 == "/"
+              StrCpy $R6 $R6 -1
+            ${Else}
+              ${ExitDo}
+            ${EndIf}
+          ${Loop}
+          Push "$R6"
+          Call dsbValidateTargetDir
+          Pop $R6
+        ${Else}
+          ; Failed to remove stale RunOnce entry: abort arming before writing script or Snap*.
+          StrCpy $R6 "0"
+        ${EndIf}
         ${If} $R6 == "1"
         ClearErrors
         CreateDirectory "${DSB_UPDATER_DIR}"
@@ -198,6 +206,7 @@
             FileWrite $R9 `  exit 0$\r$\n`
             FileWrite $R9 `}$\r$\n`
             FileWrite $R9 `if ([string]::IsNullOrWhiteSpace($$inst) -or [string]::IsNullOrWhiteSpace($$rb) -or [string]::IsNullOrWhiteSpace($$exe)) { exit 0 }$\r$\n`
+            FileWrite $R9 `if ([string]$$cfg.SnapComplete -ne '1') { exit 0 }$\r$\n`
             FileWrite $R9 `$$asar = Join-Path 'resources' 'app.asar'$\r$\n`
             FileWrite $R9 `$$rbExe = Get-Item -LiteralPath (Join-Path $$rb $$exe) -Force -ErrorAction SilentlyContinue$\r$\n`
             FileWrite $R9 `$$rbAsar = Get-Item -LiteralPath (Join-Path $$rb $$asar) -Force -ErrorAction SilentlyContinue$\r$\n`
