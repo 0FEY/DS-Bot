@@ -309,11 +309,14 @@ process.stdin.on('data', (chunk) => {
       const payload = text.includes('exit-before-drain-error')
         ? JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 'claude-late-' + process.pid, result: 'late drain failure' })
         : JSON.stringify({ type: 'result', subtype: 'success', session_id: 'claude-late-' + process.pid, result: 'ok', usage: { input_tokens: 77, output_tokens: 11 } })
-      const helper = spawn(process.execPath, ['-e', 'setTimeout(() => { process.stdout.write(process.argv[1] + String.fromCharCode(10), () => process.exit(0)) }, 60)', payload], {
+      const helper = spawn(process.execPath, ['-e', 'setTimeout(() => { process.stdout.write(process.env.CLAUDE_LATE_PAYLOAD + String.fromCharCode(10), () => process.exit(0)) }, 60)'], {
         stdio: ['ignore', 1, 'ignore'],
+        env: { ...process.env, CLAUDE_LATE_PAYLOAD: payload },
       })
-      helper.unref()
-      process.exit(0)
+      helper.once('spawn', () => {
+        helper.unref()
+        process.exit(0)
+      })
     }
   }
 })

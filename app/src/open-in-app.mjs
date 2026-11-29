@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve, sep as nativeSep, win32 as win32Path } from 'node:path'
+import { dirname, isAbsolute, posix as posixPath, resolve, win32 as win32Path } from 'node:path'
 
 const SENSITIVE_ENV_RE = /KEY|PASSWORD|SECRET|TOKEN|AUTH|CREDENTIAL|COOKIE|PRIVATE/i
 const STRIPPED_ENV_RE = /^(DS_BOT_|DSBOT_|DSH_|ELECTRON_RUN_AS_NODE$|ACP_BACKEND$|DEEPSEEK_|ANTIGRAVITY_|AGY_)/i
@@ -12,7 +12,7 @@ const WIN_BATCH_RE = /\.(cmd|bat)$/i
 
 export function withinRoot(inner, outer, platform = process.platform) {
   if (typeof inner !== 'string' || typeof outer !== 'string' || !inner || !outer) return false
-  const sep = platform === 'win32' ? '\\' : nativeSep
+  const sep = platform === 'win32' ? '\\' : '/'
   const norm = p => (platform === 'win32' ? p.replace(/\//g, '\\').toLowerCase() : p)
   const a = norm(inner)
   const b = norm(outer)
@@ -54,7 +54,7 @@ function findInPath(names, env = process.env, platform = process.platform, exist
   const rawPath = env[pathKey] ?? ''
   const sep = platform === 'win32' ? ';' : ':'
   const dirs = rawPath.split(sep).map(s => s.trim()).filter(Boolean)
-  const pathJoin = platform === 'win32' ? win32Path.join : join
+  const pathJoin = platform === 'win32' ? win32Path.join : posixPath.join
   for (const dir of dirs) {
     for (const name of names) {
       const full = pathJoin(dir, name)
@@ -93,10 +93,10 @@ function findJetBrainsWindowsExe(baseDirs, subDirPrefix, exeName, existsFn, read
 }
 
 function findMacAppBundle(bundleNames, home, existsFn) {
-  const roots = ['/Applications', '/System/Applications', '/System/Applications/Utilities', join(home, 'Applications')]
+  const roots = ['/Applications', '/System/Applications', '/System/Applications/Utilities', posixPath.join(home, 'Applications')]
   for (const bundle of bundleNames) {
     for (const root of roots) {
-      const full = join(root, bundle)
+      const full = posixPath.join(root, bundle)
       try {
         if (existsFn(full)) return full
       } catch { /* ignore */ }
@@ -273,7 +273,8 @@ export function detectInstalledApps({
  * Builds a safe, shell-free `spawn` specification for opening `targetPath` in `app`.
  */
 export function buildLaunchSpec(app, targetPath, { platform = process.platform, isDirectory = true, env = process.env } = {}) {
-  const dirTarget = isDirectory ? targetPath : dirname(targetPath)
+  const dirFn = platform === 'win32' ? win32Path.dirname : posixPath.dirname
+  const dirTarget = isDirectory ? targetPath : dirFn(targetPath)
   const cleanEnv = scrubbedLaunchEnv(env)
   const baseOpts = { detached: true, stdio: 'ignore', shell: false, env: cleanEnv }
 

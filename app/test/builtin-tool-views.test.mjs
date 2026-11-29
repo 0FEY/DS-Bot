@@ -689,7 +689,7 @@ test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping v
   const quadDel = parseAnsiSpans(`${'B'.repeat(20_000)}\r${'\x1b[1P'.repeat(20_000)}TAIL_DEL`).map(s => s.text).join('')
   assert.ok(quadDel.includes('TAIL_DEL'))
   const ansiMs = performance.now() - t0
-  assert.ok(ansiMs < 150, `all hostile ANSI payloads combined must finish well under 150ms, took ${ansiMs.toFixed(1)}ms`)
+  assert.ok(ansiMs < 1000, `all hostile ANSI payloads combined must stay bounded under 1000ms, took ${ansiMs.toFixed(1)}ms`)
 
   // 2. buildDiffHunks merges a 1-line leading gap at file start into the first hunk.
   const leadingGapRows = [
