@@ -5,7 +5,7 @@ import { BlockAssembler, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import { ALWAYS_AUX_RETRY_MAX, ALWAYS_RETRY_MAX } from './constants.js'
 import { normalize, splitRef } from './text.js'
 import { serviceOf } from './services.js'
-import { isMissingSessionError, ownChatSessions } from './threads.js'
+import { isMissingSessionError, ownChatSessions, taskOfSession } from './threads.js'
 
 const CATALOG_TTL_MS = 10_000
 const ROUTE_WAIT_MS = 30_000
@@ -522,10 +522,10 @@ export function install(rt) {
   // The profile default model's thinking level, when the model a Bot starts on
   // serves it. A level the model does not know is ignored, like an inherited
   // `bot.effort` — the model's own default applies instead.
-  async function defaultEffort(ref) {
+  async function defaultEffort(ref, scope) {
     const wanted = ctx.get?.('agentDefaultModel')?.currentSelection?.()?.reasoningEffort
     if (ref === undefined || wanted === undefined) return undefined
-    return resolveEffort(ref, wanted).catch(() => undefined)
+    return resolveEffort(ref, wanted, scope).catch(() => undefined)
   }
 
   // DSH's selectModel also saves the selection as the profile default model, in the
@@ -579,6 +579,26 @@ export function install(rt) {
     }
   }
 
+  async function sessionModelScope(sessionId, fallback, ref) {
+    if (!isLocal(ref)) return fallback
+    const cliCwd = rt.localAgentSessionCwd?.(sessionId, splitRef(ref).provider)
+    const live = serviceOf(ctx, 'agents')?.get?.(sessionId)?.session ?? serviceOf(ctx, 'sessions')?.get?.(sessionId)
+    const cwd = cliCwd ?? (live === undefined ? undefined : rt.sessionFolder?.(live) ?? live.header?.cwd)
+      ?? (await listedSessions().catch(() => undefined))?.get(sessionId)?.header?.cwd
+    return cwd === undefined || cwd === fallback.cwd ? fallback : { cwd }
+  }
+
+  async function botSessionRoute(bot, ref, sessionId, fallback) {
+    const modelScope = await sessionModelScope(sessionId, fallback, ref)
+    const effort = await desiredEffort(bot, ref, modelScope)
+    return { route: { ...splitRef(ref), ...(effort === undefined ? {} : { reasoningEffort: effort }) }, modelScope }
+  }
+
+  function withSessionModelScope(provider, model, scope, select) {
+    const scoped = workspaceModels(`${provider}/${model}`, scope)
+    return scoped === undefined ? select() : rt.withLocalAgentWorkspaceModels(provider, scoped, select)
+  }
+
   function selectSessionModel(sessionId, { provider, model, reasoningEffort }, { force = false, modelScope } = {}) {
     if (readOnly()) return Promise.resolve()
     const run = selecting.then(async () => {
@@ -602,8 +622,7 @@ export function install(rt) {
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
       })
       // DSH validates the model and level again inside selectModel.
-      const scoped = workspaceModels(`${provider}/${model}`, modelScope)
-      const result = await (scoped === undefined ? select() : rt.withLocalAgentWorkspaceModels(provider, scoped, select))
+      const result = await withSessionModelScope(provider, model, modelScope, select)
       const saved = result?.selected ?? route
       state.sessionModelSelections ??= {}
       state.sessionModelSelections[sessionId] = { requested: { ...route }, resolved: { ...saved } }
@@ -678,10 +697,11 @@ export function install(rt) {
       if (syncGroups) await syncBotRooms(bot.id)
       return ref
     }
-    const effort = await desiredEffort(bot, ref, modelScope)
+    const currentChat = rt.chatOf?.(bot.id) ?? bot.sessionId ?? bot.id
+    const foreground = await botSessionRoute(bot, ref, currentChat, modelScope)
+    const effort = foreground.route.reasoningEffort
     if (llm() === undefined || readOnly()) return
     const ownChanged = force || bot.appliedModel !== ref || (bot.appliedEffort ?? undefined) !== effort
-    const route = { ...splitRef(ref), ...(effort === undefined ? {} : { reasoningEffort: effort }) }
     const own = ownChatSessions(bot)
     const groups = rt.groupSessionsOf(bot.id)
     // A Session of a group this Bot left, or a part moved on to a fresh one, owes nothing.
@@ -691,7 +711,7 @@ export function install(rt) {
     // its last applied selection in this process differs from the desired route (e.g. a
     // background part succeeded on a fallback while another part failed before
     // `appliedModel` updated, and the preferred provider then returned).
-    const owesWrite = (sessionId) => {
+    const owesWrite = (sessionId, route) => {
       if (ownChanged || forced(sessionId) || sessionRetry.has(sessionId)) return true
       const witnessed = state.sessionModelSelections?.[sessionId]
       const applied = sessionSelections.get(sessionId) ?? (witnessed?.requested ?? witnessed)
@@ -724,41 +744,43 @@ export function install(rt) {
         }
       }
     }
-    if (own.some(owesWrite)) {
-      const currentChat = rt.chatOf?.(bot.id) ?? bot.sessionId ?? bot.id
-      for (const sessionId of own) {
-        if (!owesWrite(sessionId)) continue
-        // A Session the library no longer holds cannot take a model, and retrying it
-        // would repeat the same not-found on every sync. The Bot keeps the marker so the
-        // client can offer a new Session, and a fresh part that replaces the lost one
-        // takes the model as usual (#1929).
-        if (bot.sessionMissing === sessionId || goneParts.has(sessionId)) {
+    for (const sessionId of own) {
+      // A Session the library no longer holds cannot take a model, and retrying it
+      // would repeat the same not-found on every sync. The Bot keeps the marker so the
+      // client can offer a new Session, and a fresh part that replaces the lost one
+      // takes the model as usual (#1929).
+      if (bot.sessionMissing === sessionId || goneParts.has(sessionId)) {
+        sessionRetry.delete(sessionId)
+        if (sessionId === currentChat && owesWrite(sessionId, foreground.route)) currentMissed = true
+        continue
+      }
+      const sessionForced = forced(sessionId)
+      try {
+        const task = taskOfSession(bot, sessionId)
+        const roomId = rt.taskOwners?.get(sessionId)?.roomId ?? task?.roomId
+        const fallback = task?.workDir !== undefined ? { cwd: task.workDir ?? undefined }
+          : roomId === undefined ? modelScope : { cwd: rt.workDirOf?.({ botId: bot.id, roomId }) }
+        const picked = sessionId === currentChat ? foreground : await botSessionRoute(bot, ref, sessionId, fallback)
+        if (!owesWrite(sessionId, picked.route)) continue
+        await selectSessionModel(sessionId, picked.route, { force: sessionForced, modelScope: picked.modelScope })
+        if (llm() === undefined || readOnly()) return
+        settleSessionRetry(sessionId, sessionForced)
+      } catch (error) {
+        if (isMissingSessionError(error)) {
           sessionRetry.delete(sessionId)
-          if (sessionId === currentChat) currentMissed = true
+          if (sessionId === currentChat) {
+            bot.sessionMissing = sessionId
+            currentMissed = true
+            rt.warn('ds-bot: the Session of %s is gone; a new session can replace it: %s', bot.name, sessionId)
+            if (!readOnly()) await rt.save().catch(() => {})
+          } else {
+            goneParts.add(sessionId)
+            rt.warn('ds-bot: a task Session of %s is gone; its model cannot be applied: %s', bot.name, sessionId)
+          }
           continue
         }
-        const sessionForced = forced(sessionId)
-        try {
-          await selectSessionModel(sessionId, route, { force: sessionForced, modelScope })
-          if (llm() === undefined || readOnly()) return
-          settleSessionRetry(sessionId, sessionForced)
-        } catch (error) {
-          if (isMissingSessionError(error)) {
-            sessionRetry.delete(sessionId)
-            if (sessionId === currentChat) {
-              bot.sessionMissing = sessionId
-              currentMissed = true
-              rt.warn('ds-bot: the Session of %s is gone; a new session can replace it: %s', bot.name, sessionId)
-              if (!readOnly()) await rt.save().catch(() => {})
-            } else {
-              goneParts.add(sessionId)
-              rt.warn('ds-bot: a task Session of %s is gone; its model cannot be applied: %s', bot.name, sessionId)
-            }
-            continue
-          }
-          noteSessionRetry(bot.id, sessionId, sessionForced)
-          failure ??= error
-        }
+        noteSessionRetry(bot.id, sessionId, sessionForced)
+        failure ??= error
       }
     }
     // Every group this Bot is in carries the same model on its member Session. One that
@@ -770,16 +792,13 @@ export function install(rt) {
         continue
       }
       const sessionForced = forced(sessionId)
-      const owner = rt.groupOwners?.get(sessionId)
-      const cwd = owner === undefined ? modelScope.cwd
-        : ctx.get?.('agents')?.get?.(sessionId)?.session?.header?.cwd ?? rt.workDirOf?.({ botId: bot.id, roomId: owner.roomId })
-      const groupScope = cwd === modelScope.cwd ? modelScope : { cwd }
-      const groupEffort = groupScope === modelScope ? effort : await desiredEffort(bot, ref, groupScope)
-      const groupRoute = { ...splitRef(ref), ...(groupEffort === undefined ? {} : { reasoningEffort: groupEffort }) }
-      const applied = sessionSelections.get(sessionId)
-      if (!sessionForced && applied !== undefined && sameSelection(applied, groupRoute)) { settleSessionRetry(sessionId, false); continue }
       try {
-        await selectSessionModel(sessionId, groupRoute, { force: sessionForced, modelScope: groupScope })
+        const owner = rt.groupOwners?.get(sessionId)
+        const fallback = owner === undefined ? modelScope : { cwd: rt.workDirOf?.(owner) }
+        const picked = await botSessionRoute(bot, ref, sessionId, fallback)
+        const applied = sessionSelections.get(sessionId)
+        if (!sessionForced && applied !== undefined && sameSelection(applied, picked.route)) { settleSessionRetry(sessionId, false); continue }
+        await selectSessionModel(sessionId, picked.route, { force: sessionForced, modelScope: picked.modelScope })
         if (llm() === undefined || readOnly()) return
         settleSessionRetry(sessionId, sessionForced)
       } catch (error) {
@@ -861,7 +880,8 @@ export function install(rt) {
       const route = splitRef(ref)
       const applied = sessionSelections.get(sessionId)
       if (!forced && applied !== undefined && sameSelection(applied, route)) { roomRetry.delete(sessionId); return }
-      await selectSessionModel(sessionId, route, { force: forced })
+      const modelScope = await sessionModelScope(sessionId, { cwd: room?.workDir }, ref)
+      await selectSessionModel(sessionId, route, { force: forced, modelScope })
       if (llm() === undefined || readOnly()) return
       roomRetry.delete(sessionId)
     } catch (error) {
@@ -1140,6 +1160,6 @@ export function install(rt) {
     hostClosing: () => llm() === undefined,
     catalog, cachedCatalog: () => answerable(catalogCache.value), cachedDefault: () => pickDefault(catalogCache.value),
     defaultRef, defaultModel, defaultBotModel, defaultEffort, isUsable, resolveModel, desiredModel, reasoningOf, resolveEffort, desiredEffort,
-    selectSessionModel, applyModel, selectRoomSession, syncRoomSessions, waitForModel, syncModels, retryModel, reapplyModel, routeRefused, dropCatalog, assembleLlm, forgetSessionModel,
+    sessionModelScope, withSessionModelScope, selectSessionModel, applyModel, selectRoomSession, syncRoomSessions, waitForModel, syncModels, retryModel, reapplyModel, routeRefused, dropCatalog, assembleLlm, forgetSessionModel,
   })
 }

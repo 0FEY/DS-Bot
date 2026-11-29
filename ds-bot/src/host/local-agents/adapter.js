@@ -359,13 +359,19 @@ export class LocalAgentAdapter extends LlmAdapter {
     return saved
   }
 
+  sessionCwd(sessionId, route) {
+    const live = this.live.get(sessionId)
+    if (live?.route === route && live?.cwd !== undefined) return live.cwd
+    return this.deps.record(sessionId)?.cwd
+  }
+
   async resolveModel(route, model) {
     const spec = this.specOf(route)
     const explicitlyScoped = this.workspaceModelScope.getStore()?.route === route
     const session = !explicitlyScoped && model !== 'default' && spec?.modelScopedThoughtLevels
       ? this.deps.rt?.ctx?.get?.('agents')?.currentInitiator?.()?.session : undefined
     const workspaceModels = session === undefined ? undefined : this.modelsInWorkspace(route, model,
-      this.live.get(session.id)?.cwd ?? session.header?.cwd ?? await this.deps.cwdFor(session.id))
+      this.sessionCwd(session.id, route) ?? await this.deps.cwdFor(session.id, session))
     let listed = (await (workspaceModels ?? this.listModels(route)).catch(() => [])).find(entry => entry.id === model)
     // DSH validates the requested reasoning effort on every turn against what this
     // answers, but 'default' and used-but-unprobed entries carry no levels — after a

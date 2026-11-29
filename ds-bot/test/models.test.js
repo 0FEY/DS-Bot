@@ -198,6 +198,56 @@ test('a thinking-level change reaches active background tasks too', async () => 
   assert.equal(selected.length, 4)
 })
 
+test('task sync keeps thinking levels scoped to each task workspace', async () => {
+  const { rt, selected } = bench({ services: { agents: { get: id => ({ session: { header: {
+    cwd: id === 'task' ? '/task' : '/bot',
+  } } }) } } })
+  const provider = 'local-opencode'
+  const model = 'fake-large'
+  const ref = `${provider}/${model}`
+  const bot = {
+    id: 'b1', sessionId: 'b1', model: ref, effort: 'medium', workDir: '/bot',
+    appliedModel: ref, appliedEffort: 'medium',
+    tasks: [{ id: 't1', sessionId: 'task', status: 'running', segments: [] }],
+  }
+  rt.isLocalAgentRef = value => value === ref
+  rt.localAgentWorkspaceModels = (_provider, id, cwd) => Promise.resolve([{
+    id, reasoning: { efforts: cwd === '/bot' ? [{ id: 'medium' }] : [{ id: 'low' }] },
+  }])
+  rt.withLocalAgentWorkspaceModels = (_provider, _models, select) => select()
+
+  await rt.selectSessionModel('task', { provider, model })
+  await rt.applyModel(bot)
+  assert.deepEqual(selected, [`task:${ref}`])
+
+  await rt.reapplyModel(bot, 'task')
+  assert.deepEqual(selected, [`task:${ref}`, `task:${ref}`])
+  assert.equal(bot.appliedEffort, 'medium')
+})
+
+test('task sync repairs a saved level that the cold Session workspace does not support', async () => {
+  const { rt, selected } = bench({ services: { sessionQuery: {
+    listSessions: async () => [{ header: { id: 'task', cwd: '/actual' } }],
+  } } })
+  const ref = 'local-opencode/fake-large'
+  const bot = {
+    id: 'b1', sessionId: 'b1', model: ref, effort: 'medium', workDir: '/bot',
+    appliedModel: ref, appliedEffort: 'medium',
+    tasks: [{ id: 't1', sessionId: 'task', status: 'running', workDir: '/configured', segments: [] }],
+  }
+  rt.state.sessionModelSelections = { task: { provider: 'local-opencode', model: 'fake-large', reasoningEffort: 'medium' } }
+  rt.isLocalAgentRef = value => value === ref
+  rt.localAgentWorkspaceModels = (_provider, id, cwd) => Promise.resolve([{
+    id, reasoning: { efforts: [{ id: cwd === '/actual' ? 'low' : 'medium' }] },
+  }])
+  rt.withLocalAgentWorkspaceModels = (_provider, _models, select) => select()
+
+  await rt.applyModel(bot)
+  assert.deepEqual(selected, [`task:${ref}`])
+  await rt.applyModel(bot)
+  assert.deepEqual(selected, [`task:${ref}`])
+})
+
 test('a group member uses the group workspace thinking levels, not the Bot workspace levels', async () => {
   const { rt, selected } = bench()
   const model = 'local-opencode/fake-large'
