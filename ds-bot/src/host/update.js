@@ -179,15 +179,30 @@ function readInstalledPackageState(dir, name) {
   }
 }
 
+const NON_REGISTRY_ALIASED_PROTOCOL = /^(npm|workspace|jsr|catalog|portal|patch):/i
+
+function readProfileDependencySpec(pkgContent, name) {
+  if (typeof pkgContent !== 'string') return null
+  try {
+    const parsed = JSON.parse(pkgContent)
+    const spec = parsed?.dependencies?.[name] ?? parsed?.optionalDependencies?.[name]
+    return typeof spec === 'string' && spec.trim() !== '' ? spec.trim() : null
+  } catch {
+    return null
+  }
+}
+
 function snapshotProfileState(dir) {
   const files = ['package.json', 'pnpm-lock.yaml'].map((name) => {
     const filePath = join(dir, name)
     return { name, filePath, content: existsSync(filePath) ? readFileSync(filePath, 'utf8') : undefined }
   })
   const installed = readInstalledPackageState(dir, PKG.name)
+  const manifest = files.find(file => file.name === 'package.json')?.content
   return {
     files,
     hadLockfile: files.some(file => file.name === 'pnpm-lock.yaml' && file.content !== undefined),
+    originalSpec: readProfileDependencySpec(manifest, PKG.name),
     installed,
     oldVersion: installed.exists ? installed.version : cleanVersion(PKG.version),
   }
@@ -209,13 +224,73 @@ async function restoreProfileFiles(files, atomic, note) {
   return ok
 }
 
-function needsNodeModulesRepair(dir, snapshot) {
-  const after = readInstalledPackageState(dir, PKG.name)
-  if (!snapshot.installed.exists) return after.exists
-  if (!after.exists || after.version !== snapshot.oldVersion || after.raw !== snapshot.installed.raw) return true
-  if (!after.entryExists) return true
-  if (snapshot.installed.entryExists && after.entryRaw !== snapshot.installed.entryRaw) return true
-  return false
+function inspectInstalledState(after, snapshot) {
+  if (!snapshot.installed.exists) {
+    return after.exists
+      ? { ok: false, reason: `unexpected installed package ${after.version ?? 'unreadable'} remains` }
+      : { ok: true, reason: null }
+  }
+  if (!after.exists) {
+    return { ok: false, reason: `installed package is missing (expected ${snapshot.oldVersion})` }
+  }
+  if (after.version !== snapshot.oldVersion) {
+    return { ok: false, reason: `installed version is ${after.version ?? 'unreadable'} (expected ${snapshot.oldVersion})` }
+  }
+  if (snapshot.installed.raw !== undefined && after.raw !== snapshot.installed.raw) {
+    return { ok: false, reason: `installed package.json does not match pre-update snapshot for ${snapshot.oldVersion}` }
+  }
+  if (!after.entryExists) {
+    return { ok: false, reason: `installed entry file is missing for ${after.version ?? 'unreadable'}` }
+  }
+  if (snapshot.installed.entryExists && after.entryRaw !== snapshot.installed.entryRaw) {
+    return { ok: false, reason: `installed entry file content does not match pre-update snapshot for ${after.version}` }
+  }
+  return { ok: true, reason: null }
+}
+
+function rollbackRepairArgs(snapshot, chosen) {
+  if (snapshot.hadLockfile) {
+    return ['install', '--frozen-lockfile', '--prefer-offline', '--force']
+  }
+  if (!snapshot.installed.exists) {
+    return ['install', '--config.lockfile=false', '--prefer-offline', '--force']
+  }
+  const spec = snapshot.originalSpec
+  if (spec) {
+    if (NON_REGISTRY_ALIASED_PROTOCOL.test(spec)) {
+      return [
+        'add',
+        `${PKG.name}@${spec}`,
+        '--config.lockfile=false',
+        '--prefer-offline',
+        '--force',
+        ...(/^npm:/i.test(spec) && chosen.registry ? [`--registry=${chosen.registry}`] : []),
+      ]
+    }
+    const kind = sourceOf(spec).kind
+    if ((kind !== 'registry' && kind !== 'unknown') || /^[a-z][a-z0-9+.-]*:/i.test(spec)) {
+      return [
+        'add',
+        spec,
+        '--config.lockfile=false',
+        '--prefer-offline',
+        '--force',
+      ]
+    }
+  }
+  // Without an original lockfile, running `pnpm install` against a range like
+  // `^0.4.2` could resolve to the NEW version. Pin the exact old version during
+  // repair and then atomically restore the original package.json (and remove
+  // any lockfile pnpm created).
+  return [
+    'add',
+    `${PKG.name}@${snapshot.oldVersion}`,
+    '--save-exact',
+    '--config.lockfile=false',
+    '--prefer-offline',
+    '--force',
+    ...(chosen.registry ? [`--registry=${chosen.registry}`] : []),
+  ]
 }
 
 export function install(rt) {
@@ -415,10 +490,20 @@ export function install(rt) {
       const rollbackProfile = async (snapshot, invoke) => {
         // Never bind rollback to `lifetime.signal` (which may already be aborted on host
         // shutdown/restart): atomically restore package.json + pnpm-lock.yaml first, then
-        // repair node_modules under a fresh bounded timeout if pnpm add already removed
-        // or corrupted the installed package or its entry file.
+        // remove any corrupted/mismatched installed package and repair node_modules under
+        // a fresh bounded timeout so pnpm genuinely re-materializes it.
         const restored = await restoreProfileFiles(snapshot.files, atomic, note)
-        if (!restored || !needsNodeModulesRepair(profile.dir, snapshot)) return
+        if (!restored) return 'failed to restore profile manifest/lockfile'
+        const beforeRepair = inspectInstalledState(readInstalledPackageState(profile.dir, PKG.name), snapshot)
+        if (beforeRepair.ok) return null
+        const pkgDir = join(profile.dir, 'node_modules', PKG.name)
+        if (existsSync(pkgDir)) {
+          try {
+            await rm(pkgDir, { recursive: true, force: true })
+          } catch (error) {
+            note('ds-bot: rollback could not remove corrupted node_modules/%s before repair: %s', PKG.name, error?.message ?? error)
+          }
+        }
         const repairOptions = {
           ...baseOptions,
           signal: AbortSignal.timeout(ROLLBACK_REPAIR_TIMEOUT_MS),
@@ -426,48 +511,35 @@ export function install(rt) {
           idleTimeoutMs: ROLLBACK_REPAIR_TIMEOUT_MS,
         }
         try {
+          const repairArgs = rollbackRepairArgs(snapshot, chosen)
           let repaired
-          if (snapshot.hadLockfile) {
-            repaired = await invoke(['install', '--frozen-lockfile', '--prefer-offline'], repairOptions)
-          } else if (snapshot.installed.exists) {
-            // Without an original lockfile, running `pnpm install` against a range like
-            // `^0.4.2` could resolve to the NEW version. Pin the exact old version during
-            // repair and then atomically restore the original package.json (and remove
-            // any lockfile pnpm created).
-            const repairArgs = [
-              'add',
-              `${PKG.name}@${snapshot.oldVersion}`,
-              '--save-exact',
-              '--config.lockfile=false',
-              '--prefer-offline',
-              ...(chosen.registry ? [`--registry=${chosen.registry}`] : []),
-            ]
+          let restoredAfterRepair = true
+          if (!snapshot.hadLockfile && snapshot.installed.exists) {
             try {
               repaired = await invoke(repairArgs, repairOptions)
             } finally {
-              await restoreProfileFiles(snapshot.files, atomic, note)
+              restoredAfterRepair = await restoreProfileFiles(snapshot.files, atomic, note)
             }
           } else {
-            repaired = await invoke(['install', '--config.lockfile=false', '--prefer-offline'], repairOptions)
+            repaired = await invoke(repairArgs, repairOptions)
           }
-          const verified = readInstalledPackageState(profile.dir, PKG.name)
-          const versionOk = snapshot.installed.exists
-            ? (verified.exists && verified.version === snapshot.oldVersion && verified.entryExists)
-            : !verified.exists
-          if (repaired?.exitCode !== 0 || repaired?.timedOut === true || !versionOk) {
+          const verified = inspectInstalledState(readInstalledPackageState(profile.dir, PKG.name), snapshot)
+          if (repaired?.exitCode !== 0 || repaired?.timedOut === true || !restoredAfterRepair || !verified.ok) {
             const detail = repaired?.timedOut === true
               ? 'repair timed out'
               : repaired?.exitCode !== 0
                 ? `pnpm exited ${repaired?.exitCode ?? 'unknown'}`
-                : !verified.exists
-                  ? `installed package is missing (expected ${snapshot.oldVersion})`
-                  : !verified.entryExists
-                    ? `installed entry file is missing for ${verified.version ?? 'unreadable'}`
-                    : `installed version is ${verified.version ?? 'unreadable'} (expected ${snapshot.oldVersion})`
+                : !restoredAfterRepair
+                  ? 'failed to restore profile manifest after repair'
+                  : verified.reason
             note('ds-bot: rollback restored manifest/lockfile but failed to repair node_modules/%s to %s: %s', PKG.name, snapshot.oldVersion, detail)
+            return detail
           }
+          return null
         } catch (error) {
-          note('ds-bot: rollback restored manifest/lockfile but node_modules/%s repair threw: %s', PKG.name, error?.message ?? error)
+          const detail = error?.message ?? String(error)
+          note('ds-bot: rollback restored manifest/lockfile but node_modules/%s repair threw: %s', PKG.name, detail)
+          return detail
         }
       }
       const runWithRollback = async (invoke) => {
@@ -485,7 +557,8 @@ export function install(rt) {
           throw error
         }
         if (lifetime.signal.aborted || run?.exitCode !== 0 || run?.timedOut === true) {
-          await rollbackProfile(snapshot, invoke)
+          const rollbackError = await rollbackProfile(snapshot, invoke)
+          if (rollbackError) return { ...run, rollbackError }
         }
         return run
       }
@@ -511,17 +584,23 @@ export function install(rt) {
         }
       }
       if (lifetime.signal.aborted) {
-        return { application: 'cancelled', error: { code: 'cancelled', diagnostic: 'update cancelled' } }
+        const diagnostic = run?.rollbackError
+          ? `update cancelled (rollback repair failed: ${run.rollbackError})`
+          : 'update cancelled'
+        return { application: 'cancelled', error: { code: 'cancelled', diagnostic } }
       }
       if (run?.exitCode !== 0 || run?.timedOut === true) {
         const tail = typeof run?.output === 'string' ? run.output.trim().slice(-400) : ''
-        const diagnostic = run?.incompatible?.length
+        const baseDiagnostic = run?.incompatible?.length
           ? `incompatible-version: ${run.incompatible.map(item => `${item.name}@${item.version}`).join(', ')}`
           : run?.unmet
             ? (tail ? `${run.unmet}: ${tail}` : run.unmet)
             : run?.timedOut
               ? (tail || 'pnpm timed out')
               : (tail || `pnpm exited ${run?.exitCode ?? 'unknown'}`)
+        const diagnostic = run?.rollbackError
+          ? `${baseDiagnostic} (rollback repair failed: ${run.rollbackError})`
+          : baseDiagnostic
         return {
           application: 'failed',
           error: {

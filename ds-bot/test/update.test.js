@@ -669,9 +669,12 @@ test('rollback restores manifest/lockfile atomically and repairs mutated or dele
                 writeFileSync(installedManifest, JSON.stringify({ name: PKG.name, version: '9.0.0', main: 'plugin.js' }, null, 2))
                 return { exitCode: 1, output: 'network error after partial unpack', truncated: false, logPath: '' }
               }
-              // Repair command must observe the already-restored manifest and lockfile.
+              // Repair command must observe the already-restored manifest and lockfile,
+              // and the mutated node_modules/ds-bot directory removed before clean reinstall.
               assert.equal(readFileSync(manifestPath, 'utf8'), beforeManifest)
               assert.equal(readFileSync(lockPath, 'utf8'), beforeLock)
+              assert.equal(existsSync(installedDir), false)
+              mkdirSync(installedDir, { recursive: true })
               writeFileSync(installedManifest, JSON.stringify({ name: PKG.name, version: PKG.version, main: 'plugin.js' }, null, 2))
               writeFileSync(installedEntry, 'export default {}\n')
               return { exitCode: 0, output: '', truncated: false, logPath: '' }
@@ -715,7 +718,7 @@ test('rollback restores manifest/lockfile atomically and repairs mutated or dele
   assert.equal(pnpmCalls.length, 2)
   assert.equal(pnpmCalls[0].locked, true)
   assert.equal(pnpmCalls[1].locked, true)
-  assert.deepEqual(pnpmCalls[1].args, ['install', '--frozen-lockfile', '--prefer-offline'])
+  assert.deepEqual(pnpmCalls[1].args, ['install', '--frozen-lockfile', '--prefer-offline', '--force'])
   assert.equal(pnpmCalls[1].aborted, false)
   assert.equal(pnpmCalls[1].idleTimeoutMs, ROLLBACK_REPAIR_TIMEOUT_MS)
   assert.equal(pnpmCalls[1].expected, undefined)
@@ -780,7 +783,7 @@ test('aborted upgrade that deleted node_modules repairs with pinned exact oldVer
   assert.equal(calls.length, 2)
   assert.equal(calls[0].signal.aborted, true)
   // Without an original lockfile, repair pins exact oldVersion so `^oldVersion` cannot re-resolve to the new release.
-  assert.deepEqual(calls[1].args, ['add', `${PKG.name}@${PKG.version}`, '--save-exact', '--config.lockfile=false', '--prefer-offline', '--registry=https://registry.example/'])
+  assert.deepEqual(calls[1].args, ['add', `${PKG.name}@${PKG.version}`, '--save-exact', '--config.lockfile=false', '--prefer-offline', '--force', '--registry=https://registry.example/'])
   assert.notEqual(calls[1].signal, calls[0].signal)
   assert.equal(calls[1].abortedAtStart, false)
   assert.ok(warnings.some(args => String(args[0]).includes('failed to repair node_modules')), JSON.stringify(warnings))
@@ -819,8 +822,10 @@ test('no-lockfile rollback installs pinned oldVersion and atomically restores or
         return { exitCode: 1, output: 'failed mid-install', truncated: false, logPath: '' }
       }
       // Simulate pnpm add pinning package.json and restoring node_modules to oldVersion.
+      assert.equal(existsSync(installedDir), false)
       writeFileSync(manifestPath, JSON.stringify({ name: 'dsh-profile', dependencies: { [PKG.name]: PKG.version } }))
       writeFileSync(join(profileDir, 'pnpm-lock.yaml'), 'accidental-lock\n')
+      mkdirSync(installedDir, { recursive: true })
       writeFileSync(installedManifest, JSON.stringify({ name: PKG.name, version: PKG.version, main: 'plugin.js' }, null, 2))
       writeFileSync(installedEntry, 'export const v = 1\n')
       return { exitCode: 0, output: '', truncated: false, logPath: '' }
@@ -831,7 +836,7 @@ test('no-lockfile rollback installs pinned oldVersion and atomically restores or
   rt.updateStart()
   await settle(rt)
   assert.equal(calls.length, 2)
-  assert.deepEqual(calls[1], ['add', `${PKG.name}@${PKG.version}`, '--save-exact', '--config.lockfile=false', '--prefer-offline', '--registry=https://registry.example/'])
+  assert.deepEqual(calls[1], ['add', `${PKG.name}@${PKG.version}`, '--save-exact', '--config.lockfile=false', '--prefer-offline', '--force', '--registry=https://registry.example/'])
   assert.equal(readFileSync(manifestPath, 'utf8'), beforeManifest)
   assert.equal(existsSync(join(profileDir, 'pnpm-lock.yaml')), false)
   assert.equal(JSON.parse(readFileSync(installedManifest, 'utf8')).version, PKG.version)
@@ -866,6 +871,9 @@ test('rollback still repairs when package.json version matches but entry file is
           else writeFileSync(installedEntry, 'truncated-partial-write')
           return { exitCode: 1, output: 'failed after corrupting entry', truncated: false, logPath: '' }
         }
+        assert.equal(existsSync(installedDir), false, `${mode} must remove corrupted node_modules/${PKG.name} before reinstall`)
+        mkdirSync(installedDir, { recursive: true })
+        writeFileSync(installedManifest, JSON.stringify({ name: PKG.name, version: PKG.version, main: 'plugin.js' }, null, 2))
         writeFileSync(installedEntry, 'export const healthy = true\n')
         return { exitCode: 0, output: '', truncated: false, logPath: '' }
       },
@@ -875,7 +883,7 @@ test('rollback still repairs when package.json version matches but entry file is
     rt.updateStart()
     await settle(rt)
     assert.equal(calls.length, 2, `${mode} must run node_modules repair`)
-    assert.deepEqual(calls[1], ['install', '--frozen-lockfile', '--prefer-offline'])
+    assert.deepEqual(calls[1], ['install', '--frozen-lockfile', '--prefer-offline', '--force'])
     assert.equal(readFileSync(installedEntry, 'utf8'), 'export const healthy = true\n')
     assert.equal(warnings.filter(args => String(args[0]).includes('failed to repair')).length, 0)
     rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
@@ -952,4 +960,198 @@ test('in-place update refuses safely when installed oldVersion cannot be determi
   assert.match(view.error, /version could not be determined/)
   rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
   rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('rollback detects when repair exits 0 without restoring pre-update entry content and succeeds when re-materialized', async () => {
+  for (const outcome of ['noop-exit-0', 'corrupted-entry-exit-0', 'restored']) {
+    const home = newHome()
+    const profileDir = newProfile()
+    const installedDir = join(profileDir, 'node_modules', PKG.name)
+    const installedManifest = join(installedDir, 'package.json')
+    const installedEntry = join(installedDir, 'plugin.js')
+    const healthyManifest = JSON.stringify({ name: PKG.name, version: PKG.version, main: 'plugin.js' }, null, 2)
+    const healthyEntry = 'export const healthy = true\n'
+    mkdirSync(installedDir, { recursive: true })
+    writeFileSync(installedManifest, healthyManifest)
+    writeFileSync(installedEntry, healthyEntry)
+    const calls = []
+    let removedBeforeRepair = false
+    const { rt, warnings } = start({
+      source: `${PKG.name}@^${PKG.version}`,
+      config: { updateRegistry: 'https://registry.example' },
+      answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+      result: { error: { code: 'already-installed' } },
+      profileDir,
+      runPluginCommand: async (_context, args) => {
+        calls.push(args)
+        if (calls.length === 1) {
+          writeFileSync(installedEntry, 'corrupted-partial-write')
+          return { exitCode: 1, output: 'failed after corrupting entry', truncated: false, logPath: '' }
+        }
+        removedBeforeRepair = !existsSync(installedDir)
+        if (outcome === 'corrupted-entry-exit-0') {
+          // Simulate pnpm exiting 0 while still leaving a corrupted-but-readable entry file of the same version.
+          mkdirSync(installedDir, { recursive: true })
+          writeFileSync(installedManifest, healthyManifest)
+          writeFileSync(installedEntry, 'corrupted-partial-write')
+        } else if (outcome === 'restored') {
+          mkdirSync(installedDir, { recursive: true })
+          writeFileSync(installedManifest, healthyManifest)
+          writeFileSync(installedEntry, healthyEntry)
+        }
+        return { exitCode: 0, output: '', truncated: false, logPath: '' }
+      },
+      home,
+    })
+    await rt.updateCheck()
+    rt.updateStart()
+    await settle(rt)
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[1], ['install', '--frozen-lockfile', '--prefer-offline', '--force'])
+    assert.equal(removedBeforeRepair, true, `${outcome}: corrupted node_modules/${PKG.name} must be removed before repair`)
+    const view = await rt.updateCheck()
+    assert.equal(view.phase, 'failed')
+    const repairWarnings = warnings.filter(args => String(args[0]).includes('failed to repair node_modules'))
+    if (outcome === 'restored') {
+      assert.equal(repairWarnings.length, 0)
+      assert.equal(readFileSync(installedEntry, 'utf8'), healthyEntry)
+      assert.doesNotMatch(view.error, /rollback repair failed/)
+    } else {
+      assert.equal(repairWarnings.length, 1, `${outcome}: must report rollback repair failure`)
+      assert.match(view.error, /rollback repair failed/)
+      if (outcome === 'corrupted-entry-exit-0') {
+        assert.match(view.error, /entry file content does not match pre-update snapshot/)
+      } else {
+        assert.match(view.error, /installed package is missing/)
+      }
+    }
+    rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  }
+})
+
+test('no-lockfile rollback preserves original GitHub-tag install spec instead of pinning an npm version', async () => {
+  const home = newHome()
+  const profileDir = mkdtempSync(join(tmpdir(), 'ds-bot-update-gh-nolock-'))
+  const originalSpec = 'github:Fei-Craft/DS-Bot#v0.4.0&path:/ds-bot'
+  const manifestPath = join(profileDir, 'package.json')
+  writeFileSync(manifestPath, JSON.stringify({
+    name: 'dsh-profile',
+    dependencies: { [PKG.name]: originalSpec },
+    dsh: { profile: { bundles: [PKG.name] } },
+  }, null, 2))
+  const installedDir = join(profileDir, 'node_modules', PKG.name)
+  const installedManifest = join(installedDir, 'package.json')
+  const installedEntry = join(installedDir, 'plugin.js')
+  const healthyManifest = JSON.stringify({ name: PKG.name, version: PKG.version, main: 'plugin.js' }, null, 2)
+  const healthyEntry = 'export const fromGithub = true\n'
+  mkdirSync(installedDir, { recursive: true })
+  writeFileSync(installedManifest, healthyManifest)
+  writeFileSync(installedEntry, healthyEntry)
+  const beforeManifest = readFileSync(manifestPath, 'utf8')
+  const calls = []
+  const { rt, warnings } = start({
+    source: originalSpec,
+    answers: { 'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest': { tag_name: 'v9.1.0' } },
+    result: { error: { code: 'already-installed' } },
+    profileDir,
+    runPluginCommand: async (_context, args) => {
+      calls.push(args)
+      if (calls.length === 1) {
+        writeFileSync(manifestPath, JSON.stringify({ name: 'dsh-profile', dependencies: { [PKG.name]: 'github:Fei-Craft/DS-Bot#v9.1.0&path:/ds-bot' } }))
+        writeFileSync(installedManifest, JSON.stringify({ name: PKG.name, version: '9.1.0', main: 'plugin.js' }, null, 2))
+        return { exitCode: 1, output: 'git fetch failed mid-install', truncated: false, logPath: '' }
+      }
+      assert.equal(existsSync(installedDir), false)
+      writeFileSync(join(profileDir, 'pnpm-lock.yaml'), 'accidental-lock\n')
+      mkdirSync(installedDir, { recursive: true })
+      writeFileSync(installedManifest, healthyManifest)
+      writeFileSync(installedEntry, healthyEntry)
+      return { exitCode: 0, output: '', truncated: false, logPath: '' }
+    },
+    home,
+  })
+  await rt.updateCheck()
+  rt.updateStart()
+  await settle(rt)
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[0], ['add', 'github:Fei-Craft/DS-Bot#v9.1.0&path:/ds-bot'])
+  assert.deepEqual(calls[1], ['add', originalSpec, '--config.lockfile=false', '--prefer-offline', '--force'])
+  assert.equal(readFileSync(manifestPath, 'utf8'), beforeManifest)
+  assert.equal(existsSync(join(profileDir, 'pnpm-lock.yaml')), false)
+  assert.equal(readFileSync(installedEntry, 'utf8'), healthyEntry)
+  assert.equal(warnings.filter(args => String(args[0]).includes('failed to repair')).length, 0)
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('no-lockfile rollback preserves non-registry git, tarball, file, workspace, and npm alias specs', async () => {
+  const cases = [
+    {
+      originalSpec: 'git+https://github.com/Fei-Craft/DS-Bot.git#v0.4.0',
+      expectedArgs: ['add', 'git+https://github.com/Fei-Craft/DS-Bot.git#v0.4.0', '--config.lockfile=false', '--prefer-offline', '--force'],
+    },
+    {
+      originalSpec: 'https://example.com/ds-bot-0.4.0.tgz',
+      expectedArgs: ['add', 'https://example.com/ds-bot-0.4.0.tgz', '--config.lockfile=false', '--prefer-offline', '--force'],
+    },
+    {
+      originalSpec: 'file:../local-ds-bot',
+      expectedArgs: ['add', 'file:../local-ds-bot', '--config.lockfile=false', '--prefer-offline', '--force'],
+    },
+    {
+      originalSpec: 'workspace:*',
+      expectedArgs: ['add', `${PKG.name}@workspace:*`, '--config.lockfile=false', '--prefer-offline', '--force'],
+    },
+    {
+      originalSpec: 'npm:@scope/alt-ds-bot@^0.4.0',
+      expectedArgs: ['add', `${PKG.name}@npm:@scope/alt-ds-bot@^0.4.0`, '--config.lockfile=false', '--prefer-offline', '--force', '--registry=https://registry.example/'],
+    },
+  ]
+  for (const { originalSpec, expectedArgs } of cases) {
+    const home = newHome()
+    const profileDir = mkdtempSync(join(tmpdir(), 'ds-bot-update-spec-nolock-'))
+    const manifestPath = join(profileDir, 'package.json')
+    writeFileSync(manifestPath, JSON.stringify({
+      name: 'dsh-profile',
+      dependencies: { [PKG.name]: originalSpec },
+      dsh: { profile: { bundles: [PKG.name] } },
+    }, null, 2))
+    const installedDir = join(profileDir, 'node_modules', PKG.name)
+    const installedManifest = join(installedDir, 'package.json')
+    const installedEntry = join(installedDir, 'plugin.js')
+    const healthyManifest = JSON.stringify({ name: PKG.name, version: PKG.version, main: 'plugin.js' }, null, 2)
+    const healthyEntry = 'export const intact = true\n'
+    mkdirSync(installedDir, { recursive: true })
+    writeFileSync(installedManifest, healthyManifest)
+    writeFileSync(installedEntry, healthyEntry)
+    const calls = []
+    const { rt, warnings } = start({
+      source: `${PKG.name}@^${PKG.version}`,
+      config: { updateRegistry: 'https://registry.example' },
+      answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+      result: { error: { code: 'already-installed' } },
+      profileDir,
+      runPluginCommand: async (_context, args) => {
+        calls.push(args)
+        if (calls.length === 1) {
+          writeFileSync(installedManifest, JSON.stringify({ name: PKG.name, version: '9.0.0', main: 'plugin.js' }, null, 2))
+          return { exitCode: 1, output: 'failed mid-install', truncated: false, logPath: '' }
+        }
+        mkdirSync(installedDir, { recursive: true })
+        writeFileSync(installedManifest, healthyManifest)
+        writeFileSync(installedEntry, healthyEntry)
+        return { exitCode: 0, output: '', truncated: false, logPath: '' }
+      },
+      home,
+    })
+    await rt.updateCheck()
+    rt.updateStart()
+    await settle(rt)
+    assert.equal(calls.length, 2, originalSpec)
+    assert.deepEqual(calls[1], expectedArgs, originalSpec)
+    assert.equal(warnings.filter(args => String(args[0]).includes('failed to repair')).length, 0, originalSpec)
+    rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  }
 })
