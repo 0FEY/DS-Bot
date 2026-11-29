@@ -111,13 +111,17 @@
         ; atomically publish recover.ps1, then populate UpdateRecovery metadata +
         ; Snap* snapshot, and finally activate RunOnce so any failure leaves zero
         ; broken recovery state.
-        DeleteRegValue HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"
-        ClearErrors
-        ReadRegStr $R5 HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"
-        ${If} ${Errors}
-          ; Stale RunOnce is confirmed absent/deleted; now trim trailing separators
-          ; off a copy of $INSTDIR so drive roots like C:\ are rejected by
-          ; dsbValidateTargetDir (same boundary recover.ps1 enforces).
+        Push $R7
+        StrCpy $R6 "${DSB_RUNONCE_KEY}"
+        StrCpy $R7 "${DSB_RUNONCE_VALUE}"
+        StrCpy $R5 "-1"
+        System::Call 'advapi32::RegDeleteKeyValueW(p 0x80000001, w R6, w R7) i .R5'
+        Pop $R7
+        ${If} $R5 == "0"
+        ${OrIf} $R5 == "2"
+          ; Stale RunOnce deleted (ERROR_SUCCESS=0) or absent (ERROR_FILE_NOT_FOUND=2);
+          ; now trim trailing separators off a copy of $INSTDIR so drive roots like C:\
+          ; are rejected by dsbValidateTargetDir (same boundary recover.ps1 enforces).
           StrCpy $R6 "$INSTDIR"
           ${Do}
             StrCpy $R5 $R6 1 -1
@@ -132,7 +136,7 @@
           Call dsbValidateTargetDir
           Pop $R6
         ${Else}
-          ; Failed to remove stale RunOnce entry: abort arming before writing script or Snap*.
+          ; Failed to remove stale RunOnce entry (e.g. ERROR_ACCESS_DENIED): abort arming before writing script or Snap*.
           StrCpy $R6 "0"
         ${EndIf}
         ${If} $R6 == "1"
