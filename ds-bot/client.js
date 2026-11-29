@@ -50036,16 +50036,18 @@ function foldView(text, limit = FOLD_AT, markdown = true) {
     head = cutAt(head, cut > 0 ? cut : PREVIEW_CHARS);
   }
   if (head.trim() === "") head = cutAt(body, PREVIEW_CHARS);
-  if (!markdown) return { head };
+  const start = text.length - body.length;
+  if (!markdown) return { head, start };
   let opened = openedFence(head.split("\n"));
   if (opened !== null && head.split("\n").slice(opened.line + 1).join("").trim() === "") {
     head = cutAt(body, PREVIEW_CHARS);
     opened = openedFence(head.split("\n"));
   }
-  if (opened === null) return { head };
+  if (opened === null) return { head, start };
   const lines = head.split("\n");
   lines[opened.line] = opened.marker;
   return {
+    start,
     head: `${lines.join("\n")}
 ${opened.marker}`,
     // The markdown before the block and the part of the block the preview
@@ -50056,12 +50058,12 @@ ${opened.marker}`,
     code: blockCode(body, opened.line, opened.marker)
   };
 }
-function useFold(text, { limit = FOLD_AT, whole: whole2, live = false, markdown = true } = {}) {
+function useFold(text, { limit = FOLD_AT, whole: whole2, live = false, markdown = true, mentionRefs } = {}) {
   const [open, setOpen] = (0, import_react35.useState)(false);
   const [read, setRead] = (0, import_react35.useState)();
   const cut = whole2 !== void 0 && whole2.length > text.length;
   const view = (0, import_react35.useMemo)(() => live ? null : foldView(text, cut ? ALWAYS : limit, markdown), [text, live, limit, markdown, cut]);
-  if (view === null) return { shown: text, control: null };
+  if (view === null) return { shown: text, control: null, shownMentionRefs: mentionRefs };
   const readWhole = async () => {
     if (typeof read?.text === "string") return read;
     setRead("loading");
@@ -50082,12 +50084,20 @@ function useFold(text, { limit = FOLD_AT, whole: whole2, live = false, markdown 
       setOpen(true);
       if (cut) await readWhole();
     };
-    return { shown, folded: true, code, codeHead: view.codeHead, control: (0, import_react35.createElement)("span", { className: "bt-fold" }, (0, import_react35.createElement)("button", { type: "button", className: "bt-more", onClick: show2 }, t("Show all · {count} characters", { count }))) };
+    return {
+      shown,
+      folded: true,
+      code,
+      codeHead: view.codeHead,
+      shownMentionRefs: sliceMentionRefs(mentionRefs, view.start, view.start + shown.length),
+      control: (0, import_react35.createElement)("span", { className: "bt-fold" }, (0, import_react35.createElement)("button", { type: "button", className: "bt-more", onClick: show2 }, t("Show all · {count} characters", { count })))
+    };
   }
   const loaded = typeof read?.text === "string" ? read : void 0;
   const note = !cut || read === void 0 || read === "loading" || loaded?.whole ? null : loaded !== void 0 && loaded.text.length > text.length ? t("Showing the first {count} characters", { count: loaded.text.length.toLocaleString() }) : t("Only the start of this message is kept here");
   return {
     shown: loaded?.text ?? text,
+    shownMentionRefs: mentionRefs,
     control: (0, import_react35.createElement)(
       "span",
       { className: "bt-fold" },
@@ -51157,12 +51167,12 @@ function ProjectedContent({ data, text, shown, folded, control, fullSecrets, rev
     referenceLabels.length > 0 ? (0, import_react38.createElement)("div", { className: "bt-urefs" }, t("Referenced {labels}", { labels: referenceLabels.join(t(", ")) })) : null
   );
 }
-function HostContent({ data, prepared, shown, folded, control, loadImage, renderFactorySlot, onClick }) {
+function HostContent({ data, prepared, shown, folded, control, loadImage, renderFactorySlot, onClick, mentionRefs }) {
   const referenceLabels = data.referenceLabels ?? [];
   const content = renderFactorySlot("conversation.chat.user.content", {
     content: { text: shown, attachments: prepared.attachments, extraBlocks: prepared.extraBlocks },
     loadImage,
-    facts: prepared.facts,
+    facts: mentionRefs === void 0 ? prepared.facts : { ...prepared.facts, botMentionRefs: mentionRefs },
     interactive: true
   });
   return (0, import_react38.createElement)(
@@ -51199,7 +51209,7 @@ function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageIma
   const steering = node.kind === "steering";
   const sentAt = Number.isFinite(data.time) ? messageClock(data.time) : void 0;
   const via = projects ? (apiName ? `api:${apiName}` : void 0) ?? viaOf2(data.source, roster) ?? roster.imVia?.[sessionId]?.[data.seq] : picked;
-  const { shown, folded, control } = useFold(text, { markdown: false });
+  const { shown, folded, control, shownMentionRefs } = useFold(text, { markdown: false, mentionRefs: projects ? mentionRefs?.lines : mentionRefs?.joined });
   const fullSecrets = (0, import_react38.useMemo)(() => detectSecrets(text), [text]);
   const [revealedSecrets, setRevealedSecrets] = (0, import_react38.useState)(EMPTY_REVEALED_SECRETS);
   (0, import_react38.useEffect)(() => {
@@ -51242,7 +51252,7 @@ function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageIma
     (0, import_react38.createElement)(
       "div",
       { className: "bt-ustack" },
-      prepared === void 0 ? (0, import_react38.createElement)(ProjectedContent, { ...fold, fullSecrets, revealedSecrets, onToggleSecret: toggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, mentionRefs: mentionRefs?.lines }) : (0, import_react38.createElement)(HostContent, { ...fold, prepared, loadImage, renderFactorySlot }),
+      prepared === void 0 ? (0, import_react38.createElement)(ProjectedContent, { ...fold, fullSecrets, revealedSecrets, onToggleSecret: toggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, mentionRefs: shownMentionRefs }) : (0, import_react38.createElement)(HostContent, { ...fold, prepared, loadImage, renderFactorySlot, mentionRefs: shownMentionRefs }),
       sentAt || via ? (0, import_react38.createElement)("div", { className: "bt-utime", title: clockLabel(data.time) }, ...via ? [(0, import_react38.createElement)(ViaTag, { key: "via", via })] : [], sentAt) : null
     ),
     text === "" ? null : (0, import_react38.createElement)("div", { className: "bt-utools", "data-open": toolsOpen || void 0 }, (0, import_react38.createElement)(CopyButton, { text: copyText }))
@@ -51403,10 +51413,10 @@ var foldArea = (body, code, codeHead, actions) => code === void 0 ? body : (0, i
 );
 var sameBubble = (a, b2) => a.text === b2.text && a.index === b2.index && a.first === b2.first && a.last === b2.last && a.selfId === b2.selfId && a.lang === b2.lang && a.actions === b2.actions && a.sessionId === b2.sessionId && a.msgKey === b2.msgKey && sameLegacyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.mentions === b2.mentions && a.mentionTime === b2.mentionTime && a.mentionRefs === b2.mentionRefs && a.fold === b2.fold && sameStringList(a.picked, b2.picked) && a.live === b2.live && a.lead === b2.lead && a.whole === b2.whole && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
 var Bubble = memo(function Bubble2({ text, index, first = true, last = true, roster, selfId, actions, sessionId, msgKey, legacyMsgKeys, mentions, fold, picked, live, lead, whole: whole2, mentionTime, mentionRefs, textInteractionSource }) {
-  const { shown, folded, control, code, codeHead } = useFold(text, { limit: fold, whole: whole2, live });
+  const { shown, folded, control, code, codeHead, shownMentionRefs } = useFold(text, { limit: fold, whole: whole2, live, mentionRefs });
   const key = msgKey ? `${msgKey}:${index}` : void 0;
   const labels2 = mdLabels();
-  const linked = (0, import_react39.useMemo)(() => normalizeFileLinks(linkMentions(shown, roster.bots, selfId, mentionTime, mentionRefs)), [shown, roster.bots, selfId, mentionTime, mentionRefs]);
+  const linked = (0, import_react39.useMemo)(() => normalizeFileLinks(linkMentions(shown, roster.bots, selfId, mentionTime, shownMentionRefs)), [shown, roster.bots, selfId, mentionTime, shownMentionRefs]);
   const openFile = (0, import_react39.useMemo)(() => typeof actions?.openFile === "function" ? (target) => actions.openFile(typeof target === "string" ? { path: target, sessionId } : { ...target, sessionId: target?.sessionId ?? sessionId }) : void 0, [actions, sessionId]);
   const revealFolder = (0, import_react39.useMemo)(() => typeof actions?.revealFolder === "function" ? (target) => actions.revealFolder(typeof target === "string" ? { path: target, sessionId } : { ...target, sessionId: target?.sessionId ?? sessionId }) : void 0, [actions, sessionId]);
   const body = (0, import_react39.useMemo)(
@@ -52037,8 +52047,9 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
   const fullText = row.text ?? "";
   const customRender = typeof renderUserText === "function" ? renderUserText : typeof actions?.renderUserText === "function" ? actions.renderUserText : null;
   const fullSecrets = (0, import_react39.useMemo)(() => detectSecrets(fullText), [fullText]);
-  const { shown, folded, control, code, codeHead } = useFold(fullText, {
-    markdown: customRender === null && fullSecrets.length === 0
+  const { shown, folded, control, code, codeHead, shownMentionRefs } = useFold(fullText, {
+    markdown: customRender === null && fullSecrets.length === 0,
+    mentionRefs: row.mentionRefs
   });
   const [revealedSecrets, setRevealedSecrets] = (0, import_react39.useState)(() => /* @__PURE__ */ new Set());
   (0, import_react39.useEffect)(() => {
@@ -52063,7 +52074,7 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
       text: shown,
       fullText,
       time: row.time,
-      mentionRefs: row.mentionRefs,
+      mentionRefs: shownMentionRefs,
       sessionId,
       roster,
       actions,
@@ -52075,7 +52086,7 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
     if (target === null) return;
     event.preventDefault();
     actions.openSession(target);
-  } }, (0, import_react39.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: linkMentions(shown, roster.bots, void 0, row.time, row.mentionRefs), labels: mdLabels(), variant: "compact" })) : null;
+  } }, (0, import_react39.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: linkMentions(shown, roster.bots, void 0, row.time, shownMentionRefs), labels: mdLabels(), variant: "compact" })) : null;
   const area = foldArea(body, code, codeHead, actions);
   const hasRich = typeof renderUserAttachments === "function" && ((row.imageRefs?.length ?? 0) > 0 || (row.fileRefs?.length ?? 0) > 0);
   const attachments = hasRich ? renderUserAttachments(row) : null;

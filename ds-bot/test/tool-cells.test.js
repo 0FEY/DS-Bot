@@ -106,6 +106,19 @@ const team = (over = {}) => ({
   bots: [writer, chief], byId: { writer, chief }, rooms: [room], roomsById: { room }, exchangeTurns: {},
   questions: {}, secretRequests: {}, secrets: [], ...over,
 })
+
+test('a folded reply links each Bot at its visible offset after blank lines', () => {
+  const tester = { id: 'tester', name: 'Tester' }
+  markdownTexts.length = 0
+  expand(Bubbles({
+    texts: ['\n'.repeat(8) + '@Writer @Tester review this\n' + 'x'.repeat(2000)],
+    roster: team({ bots: [writer, chief, tester] }),
+    selfId: chief.id,
+    mentionRefsByText: [[{ start: 8, end: 15, botId: writer.id }, { start: 16, end: 23, botId: tester.id }]],
+    useUi: select => select({ reactions: {} }),
+  }))
+  assert.equal(markdownTexts[0], '[Writer](https://bots.local/writer) [Tester](https://bots.local/tester) review this')
+})
 const question = (callId, over = {}) => ({ id: 'question', callId, question: 'Which draft?', options: [{ label: 'Short' }], allowCustom: true, ...over })
 const request = (callId, over = {}) => ({ id: 'request', callId, sessionId: chief.id, name: 'DEMO_TOKEN', purpose: 'Test card', status: 'pending', kind: 'fill', ...over })
 

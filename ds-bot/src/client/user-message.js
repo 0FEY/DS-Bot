@@ -425,12 +425,12 @@ function ProjectedContent({ data, text, shown, folded, control, fullSecrets, rev
 // mentions) and the other blocks, in its own bubble. The fold control sits under it.
 // The reference line is DS Bot's, so the fold's fade lands on the text, the last thing
 // the factory draws.
-function HostContent({ data, prepared, shown, folded, control, loadImage, renderFactorySlot, onClick }) {
+function HostContent({ data, prepared, shown, folded, control, loadImage, renderFactorySlot, onClick, mentionRefs }) {
   const referenceLabels = data.referenceLabels ?? []
   const content = renderFactorySlot('conversation.chat.user.content', {
     content: { text: shown, attachments: prepared.attachments, extraBlocks: prepared.extraBlocks },
     loadImage,
-    facts: prepared.facts,
+    facts: mentionRefs === undefined ? prepared.facts : { ...prepared.facts, botMentionRefs: mentionRefs },
     interactive: true,
   })
   return h(Fragment, null,
@@ -466,7 +466,7 @@ export function UserMessageCell({ node, sessionId, useRoster, actions, renderMes
   const via = projects
     ? ((apiName ? `api:${apiName}` : undefined) ?? viaOf(data.source, roster) ?? roster.imVia?.[sessionId]?.[data.seq])
     : picked
-  const { shown, folded, control } = useFold(text, { markdown: false })
+  const { shown, folded, control, shownMentionRefs } = useFold(text, { markdown: false, mentionRefs: projects ? mentionRefs?.lines : mentionRefs?.joined })
   const fullSecrets = useMemo(() => detectSecrets(text), [text])
   const [revealedSecrets, setRevealedSecrets] = useState(EMPTY_REVEALED_SECRETS)
   useEffect(() => {
@@ -502,8 +502,8 @@ export function UserMessageCell({ node, sessionId, useRoster, actions, renderMes
   return h('div', { ref: row, className: 'bt-umsg', 'data-steering': steering || undefined, ...messageAnchor(sessionId, node.location?.turn?.turn ?? data.turn, 'prompt') },
     h('div', { className: 'bt-ustack' },
       prepared === undefined
-        ? h(ProjectedContent, { ...fold, fullSecrets, revealedSecrets, onToggleSecret: toggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, mentionRefs: mentionRefs?.lines })
-        : h(HostContent, { ...fold, prepared, loadImage, renderFactorySlot }),
+        ? h(ProjectedContent, { ...fold, fullSecrets, revealedSecrets, onToggleSecret: toggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, mentionRefs: shownMentionRefs })
+        : h(HostContent, { ...fold, prepared, loadImage, renderFactorySlot, mentionRefs: shownMentionRefs }),
       (sentAt || via) ? h('div', { className: 'bt-utime', title: clockLabel(data.time) }, ...(via ? [h(ViaTag, { key: 'via', via })] : []), sentAt) : null),
     text === '' ? null : h('div', { className: 'bt-utools', 'data-open': toolsOpen || undefined }, h(CopyButton, { text: copyText })))
 }
