@@ -10,15 +10,37 @@ const textBlocks = content => (Array.isArray(content) ? content : [])
 
 export function install(rt) {
   const { ctx, ledger } = rt
+  const views = new Map()
+  const append = (sessionId, record) => {
+    ledger.append(bookOf(sessionId), record)
+    views.delete(sessionId)
+    rt.publishFeed?.('live', {})
+  }
   const recordOf = (sessionId, seq) => Number.isInteger(seq) && ledger.hasBook(bookOf(sessionId))
     ? ledger.record(bookOf(sessionId), seq) : undefined
   rt.sessionMentionRefs = (sessionId, seq) => recordOf(sessionId, seq)?.trimmed
   rt.assistantMentionRefs = (sessionId, seq) => recordOf(sessionId, seq)?.assistant
-  rt.sessionMentionsView = () => Object.fromEntries([...new Set([...rt.chatOwners.keys(), ...rt.roomOwners.keys(), ...rt.groupOwners.keys(), ...rt.pastOwners.keys()])]
-    .flatMap(sessionId => {
+  rt.sessionMentionsView = () => {
+    const sessions = new Set([...rt.chatOwners.keys(), ...rt.roomOwners.keys(), ...rt.groupOwners.keys(), ...rt.pastOwners.keys()])
+    for (const sessionId of views.keys()) {
+      if (!sessions.has(sessionId)) views.delete(sessionId)
+    }
+    const entries = []
+    for (const sessionId of sessions) {
       const book = bookOf(sessionId)
-      return ledger.hasBook(book) ? [[sessionId, Object.fromEntries(ledger.records(book).map(({ seq, trimmed, ...refs }) => [seq, refs]))]] : []
-    }))
+      const version = ledger.fileVersion(book)
+      let cached = views.get(sessionId)
+      if (cached === undefined || cached.version !== version) {
+        const refs = version !== undefined || ledger.hasBook(book)
+          ? Object.fromEntries(ledger.records(book).map(({ seq, trimmed, ...refs }) => [seq, refs]))
+          : undefined
+        cached = { version, refs }
+        views.set(sessionId, cached)
+      }
+      if (cached.refs !== undefined) entries.push([sessionId, cached.refs])
+    }
+    return Object.fromEntries(entries)
+  }
 
   ctx.on('session/event', (session, event) => {
     const assistant = event?.type === 'assistant/message'
@@ -34,8 +56,7 @@ export function install(rt) {
       const texts = textBlocks(event.data?.message?.content).map(stripToolCallTags).filter(text => text.trim() !== '')
       if (!texts.some(text => text.includes('@'))) return
       const refs = texts.map(text => captureMentionRefs(text, bots))
-      ledger.append(bookOf(sessionId), { seq: event.seq, assistant: refs })
-      rt.publishFeed?.('live', {})
+      append(sessionId, { seq: event.seq, assistant: refs })
       return
     }
     const blocks = textBlocks(event.data.content)
@@ -46,23 +67,21 @@ export function install(rt) {
       const shown = source.length === undefined ? preview : stripLongNote(preview)
       if (source.postMentionRefs === undefined && !shown.includes('@')) return
       const refs = source.postMentionRefs ?? captureMentionRefs(shown, bots)
-      ledger.append(bookOf(sessionId), {
+      append(sessionId, {
         seq: event.seq,
         trimmed: refs,
         post: refs,
       })
-      rt.publishFeed?.('live', {})
       return
     }
     if (!text.includes('@')) return
     const lines = captureMentionRefs(text, bots)
     const offset = text.length - text.trimStart().length
-    ledger.append(bookOf(sessionId), {
+    append(sessionId, {
       seq: event.seq,
       lines,
       joined: blocks.length <= 1 ? lines : captureMentionRefs(blocks.join(''), bots),
       trimmed: sliceMentionRefs(lines, offset, text.trimEnd().length),
     })
-    rt.publishFeed?.('live', {})
   })
 }

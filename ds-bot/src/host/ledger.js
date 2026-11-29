@@ -110,7 +110,7 @@ export function install(rt) {
   const statOf = (book) => {
     try {
       const stat = statSync(pathOf(book))
-      return { size: stat.size, ino: stat.ino, dev: stat.dev }
+      return { size: stat.size, ino: stat.ino, dev: stat.dev, mtime: stat.mtimeMs }
     } catch {
       return undefined
     }
@@ -511,6 +511,10 @@ export function install(rt) {
   const ledger = {
     open,
     hasBook: book => books.has(book) || statOf(book) !== undefined,
+    fileVersion: (book) => {
+      const stat = statOf(book)
+      return stat && `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtime}`
+    },
     append,
     prepend,
     mergeRecords,

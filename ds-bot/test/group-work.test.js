@@ -192,6 +192,27 @@ test('a group mention keeps its Bot when a rename shares its timestamp', async (
   assert.deepEqual(event.trimmed, line.mentionRefs)
 })
 
+test('unchanged mention books stay cached after the ledger evicts them', async (t) => {
+  await start(t)
+  const refs = [{ start: 0, end: 7, botId: 'b' }]
+  for (let part = 0; part < 34; part += 1) {
+    rt.pastOwners.set(`part-${part}`, { botId: 'a' })
+    rt.ledger.append(`mentions-part-${part}`, { seq: 1, lines: refs })
+  }
+  await rt.ledger.flush()
+  const read = t.mock.method(rt.ledger, 'records')
+  const view = rt.sessionMentionsView()
+  assert.equal(Object.keys(view).length, 34)
+  assert.equal(read.mock.callCount(), 34)
+  assert.deepEqual(rt.sessionMentionsView(), view)
+  assert.equal(read.mock.callCount(), 34)
+
+  rt.ledger.append('mentions-part-0', { seq: 2, lines: [] })
+  await rt.ledger.flush()
+  assert.deepEqual(rt.sessionMentionsView()['part-0'], { 1: { lines: refs }, 2: { lines: [] } })
+  assert.equal(read.mock.callCount(), 35)
+})
+
 // The save before a group post runs on a real timer/threadpool turn; waiting with
 // setImmediate starves it, and mocked setTimeout must not freeze polling.
 const until = async (check, ms = 15_000, stepMs = 20) => {
