@@ -1,6 +1,6 @@
 import { currentPart, turnOutlineOf } from './text.js'
 
-export function watchBotCompletions({ roster, sessions, statuses, unread, ui }) {
+export function watchBotCompletions({ roster, sessions, statuses, unread, ui, onReconcile }) {
   const seen = new Map()
   let lastTarget = null
   let pendingTarget = null
@@ -10,6 +10,7 @@ export function watchBotCompletions({ roster, sessions, statuses, unread, ui }) 
     const statusMap = statuses?.getSnapshot()
     const uiSnap = ui?.getSnapshot?.()
     const inboxOpen = uiSnap?.inbox === true
+    const covered = inboxOpen || uiSnap?.chatCovered === true
     const rawTarget = typeof uiSnap?.inboxTarget === 'string' && uiSnap.inboxTarget !== '' ? uiSnap.inboxTarget : null
     if (inboxOpen) {
       lastTarget = null
@@ -26,7 +27,7 @@ export function watchBotCompletions({ roster, sessions, statuses, unread, ui }) 
       const id = currentPart(bot)
       parts.add(id)
       const row = list.byId[id]
-      const active = (row?.retainedBy?.mainView ?? 0) > 0 && !inboxOpen && (pendingTarget === null || pendingTarget === id)
+      const active = (row?.retainedBy?.mainView ?? 0) > 0 && !covered && (pendingTarget === null || pendingTarget === id)
       const status = statusMap?.get(id)
       const hidden = team.exchangeTurns?.[id] ?? []
       const outline = turnOutlineOf(list, id)
@@ -62,6 +63,15 @@ export function watchBotCompletions({ roster, sessions, statuses, unread, ui }) 
   const offSessions = sessions.subscribe(sync)
   const offStatus = statuses?.subscribe(sync)
   const offUi = ui?.subscribe?.(sync)
+  const offReconcile = typeof onReconcile === 'function'
+    ? onReconcile((sessionId, maxTurn) => {
+      if (!seen.has(sessionId) || !Number.isInteger(maxTurn)) return
+      if (seen.get(sessionId) > maxTurn) {
+        seen.set(sessionId, maxTurn)
+        sync()
+      }
+    })
+    : null
   sync()
-  return () => { offRoster(); offSessions(); offStatus?.(); offUi?.() }
+  return () => { offRoster(); offSessions(); offStatus?.(); offUi?.(); offReconcile?.() }
 }

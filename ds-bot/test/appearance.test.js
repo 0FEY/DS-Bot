@@ -227,13 +227,14 @@ test('a chat can have its own background, and pictures nothing uses are removed 
 
 test('the page stylesheet follows the appearance, and safe appearance drops the background and the user stylesheet', async () => {
   const { appearanceCss, backgroundPaint, leaveSafeAppearance, watchSafeAppearance, safeAppearance } = await import('../src/client/appearance.js')
+  const { dshAppearanceCss } = await import('../src/client/appearance-dsh.js')
   const { themesOf } = await import('../src/client/themes.js')
   const theme = themesOf({}).deepseek
   const appearance = { radius: 50, density: 'compact', fontSize: 16, uiFont: 'Inter', background: { kind: 'image', image: 'b'.repeat(64), blur: 8, dim: 30, surface: 80 }, css: '.x{color:red}' }
   const css = appearanceCss({ appearance, theme, pictureUrl: () => 'blob:picture', fonts: true })
   assert.match(css, /--bt-r:0\.5/)
   assert.match(css, /--bt-fs:1\.142/)
-  assert.match(css, /--dsh-content-font-size:16px/)
+  assert.match(css, /--bt-content-fs:16px/)
   assert.match(css, /font-family:"Inter",-apple-system/)
   assert.match(css, /html body \.bt-row\{min-height:44px/)
   assert.match(css, /url\("blob:picture"\) center\/cover no-repeat/)
@@ -247,17 +248,19 @@ test('the page stylesheet follows the appearance, and safe appearance drops the 
   // The user stylesheet never joins the generated sheet's text: it reaches the page only
   // through the sanitized constructed stylesheet (theme-css.js, covered in theme-css.test).
   assert.doesNotMatch(css, /color:red/)
-  // In DSH the font size is DSH's setting; the fonts go through DSH's own font variables too.
+  // In DSH the font size is DSH's setting; the plugin bridge mirrors fonts onto DSH's own font variables.
   const inDsh = appearanceCss({ appearance, theme })
   assert.doesNotMatch(inDsh, /--bt-fs/)
-  assert.match(inDsh, /--dsh-font-family-text:"Inter"/)
+  assert.match(inDsh, /--bt-reply-font:"Inter"/)
   assert.match(inDsh, /font-family:"Inter",-apple-system/)
+  assert.match(dshAppearanceCss({ appearance }), /--dsh-font-family-text:"Inter"/)
+  assert.match(dshAppearanceCss({ appearance, fonts: true }), /--dsh-content-font-size:16px/)
   // DS Bot's own surfaces read its own font variables, in DSH and in the desktop window
   // alike (where no DSH stylesheet sets DSH's).
   for (const sheet of [css, inDsh]) assert.match(sheet, /html body\{[^}]*--bt-font:"Inter",-apple-system/)
   const coded = appearanceCss({ appearance: { codeFont: 'JetBrains Mono' }, theme })
   assert.match(coded, /--bt-mono:"JetBrains Mono",ui-monospace/)
-  assert.match(coded, /--dsh-font-family-code:"JetBrains Mono"/)
+  assert.match(dshAppearanceCss({ appearance: { codeFont: 'JetBrains Mono' } }), /--dsh-font-family-code:"JetBrains Mono"/)
   // Code that DS Bot and the desktop window draw reads --bt-mono, not a stack of its own: a
   // stronger rule with fixed fonts would keep the chosen code font out.
   const { readFileSync } = await import('node:fs')
@@ -326,6 +329,79 @@ test('a background is let through only once it is painted: a picture loading or 
   assert.equal(backgroundShown({ ...picture, pictureUrl: () => 'blob:x' }), true)
   assert.equal(backgroundShown({ ...picture, pictureUrl: () => 'blob:x', safe: true }), false)
   assert.equal(backgroundShown({ appearance: { background: { kind: 'color', color: '#112233' } } }), true)
+})
+
+test('pictureUrl decodes data URLs into blob URLs without calling fetch and notifies all waiters', async (t) => {
+  const { pictureUrl } = await import('../src/client/appearance.js')
+  const origFetch = globalThis.fetch
+  const origCreate = URL.createObjectURL
+  let fetchCalls = 0
+  let createdBlob = null
+  globalThis.fetch = async () => {
+    fetchCalls += 1
+    throw new TypeError('Failed to fetch')
+  }
+  URL.createObjectURL = (blob) => {
+    createdBlob = blob
+    return 'blob:decoded-png'
+  }
+  t.after(() => {
+    globalThis.fetch = origFetch
+    URL.createObjectURL = origCreate
+  })
+
+  let resolveCall
+  let apiCalls = 0
+  const call = (endpoint, payload) => {
+    assert.equal(endpoint, 'background-picture')
+    assert.equal(payload.id, '1'.repeat(64))
+    apiCalls += 1
+    return new Promise((resolve) => { resolveCall = resolve })
+  }
+
+  let firstLoaded = 0
+  let secondLoaded = 0
+  assert.equal(pictureUrl('1'.repeat(64), call, () => { firstLoaded += 1 }), undefined)
+  assert.equal(pictureUrl('1'.repeat(64), call, () => { secondLoaded += 1 }), undefined)
+  assert.equal(apiCalls, 1)
+
+  resolveCall({ id: '1'.repeat(64), mime: 'image/png', image: PNG })
+  await new Promise(resolve => setImmediate(resolve))
+
+  assert.equal(fetchCalls, 0)
+  assert.equal(firstLoaded, 1)
+  assert.equal(secondLoaded, 1)
+  assert.equal(pictureUrl('1'.repeat(64), call, () => {}), 'blob:decoded-png')
+  assert.ok(createdBlob instanceof Blob)
+  assert.equal(createdBlob.type, 'image/png')
+  const expected = Buffer.from(PNG.slice(PNG.indexOf(',') + 1), 'base64')
+  assert.deepEqual(Buffer.from(await createdBlob.arrayBuffer()), expected)
+
+  // A throwing waiter does not cancel other waiters, clear the cached URL, or cause an unhandled rejection.
+  let resolveThrow
+  const throwCall = () => new Promise((resolve) => { resolveThrow = resolve })
+  let survivorLoaded = 0
+  let unhandled = 0
+  const onUnhandled = () => { unhandled += 1 }
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => process.off('unhandledRejection', onUnhandled))
+  assert.equal(pictureUrl('3'.repeat(64), throwCall, () => { throw new Error('repaint failed') }), undefined)
+  assert.equal(pictureUrl('3'.repeat(64), throwCall, () => { survivorLoaded += 1 }), undefined)
+  resolveThrow({ id: '3'.repeat(64), mime: 'image/png', image: PNG })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(survivorLoaded, 1)
+  assert.equal(pictureUrl('3'.repeat(64), throwCall, () => {}), 'blob:decoded-png')
+  assert.equal(unhandled, 0)
+
+  // Missing or invalid data URLs mark failure and do not re-fetch within the retry window.
+  let badCalls = 0
+  let badLoaded = 0
+  const badCall = async () => { badCalls += 1; return { id: '2'.repeat(64), image: 'https://example.invalid/bg.png' } }
+  assert.equal(pictureUrl('2'.repeat(64), badCall, () => { badLoaded += 1 }), undefined)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(badLoaded, 0)
+  assert.equal(pictureUrl('2'.repeat(64), badCall, () => { badLoaded += 1 }), undefined)
+  assert.equal(badCalls, 1)
 })
 
 test('font names are written quoted, one by one, and a comment opener is refused', async () => {
@@ -430,7 +506,8 @@ test('the background and text move the surfaces from where they sat, also across
 test('the Appearance page words are its own, not a word from another page that reads differently', async () => {
   const { readFileSync } = await import('node:fs')
   const page = readFileSync(new URL('../src/client/appearance-page.js', import.meta.url), 'utf8')
-  const { DICTIONARY } = await import('../src/client/i18n.js')
+  const { DICTIONARY, loadAllLocales } = await import('../src/client/i18n.js')
+  await loadAllLocales()
   // Computer use's "Background", mail's "From" and "To", and the "Light" of an amount.
   for (const word of ['Background', 'From', 'To', 'Light']) {
     assert.doesNotMatch(page, new RegExp(`t\\('${word}'\\)|, '${word}'\\]`), word)
