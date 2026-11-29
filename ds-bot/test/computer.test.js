@@ -1841,6 +1841,8 @@ test('legacy display-name-only grants never match and dirty empty-key records ar
   await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
 
   // Empty and whitespace keys were cleaned on load and do not appear in computerView().
+  assert.equal(Object.hasOwn(rt.botOf('w1').computer.apps, ''), false)
+  assert.equal(Object.hasOwn(rt.botOf('w1').computer.apps, '   '), false)
   const viewApps = rt.computerView().bots.w1.apps
   assert.equal(Object.hasOwn(viewApps, ''), false)
   assert.equal(Object.hasOwn(viewApps, '   '), false)
@@ -1935,6 +1937,39 @@ test('prototype property names never false-match grantFor or revokeApp', async (
     await rt.computerEndpoint('app-answer', { id: Object.keys(rt.computerLive().asks)[0], answer: 'deny' })
     assert.equal((await pending).isError, true)
     assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: key }), true)
+  }
+})
+
+test('computerGate repairs object-valued cua params strings before validation and classification (#2410)', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const allow = async () => 'allowed'
+
+  // The batch executor parses the outer JSON, then pre-execute runs before defineTool's
+  // schema validation. A stringified object must become that object here, or validation
+  // rejects the call before the provider can execute it.
+  const capabilities = { name: 'cua', arguments: { method: 'getCapabilities', params: '{}' }, agent: { id: 'w1' }, callId: 'pre-caps' }
+  assert.equal(await gate(capabilities, allow), 'allowed')
+  assert.deepEqual(capabilities.arguments.params, {})
+
+  // Classification reads the repaired object too: a system-pointer move is foreground,
+  // not a background mouseMove merely because params arrived as a string.
+  const move = { name: 'cua', arguments: { method: 'mouseMove', params: JSON.stringify({ useSystemPointer: true }) }, agent: { id: 'w1' }, callId: 'pre-move' }
+  const moveDecision = await gate(move, allow)
+  assert.equal(moveDecision.kind, 'deny')
+  assert.match(moveDecision.reason, /foreground/)
+  assert.deepEqual(move.arguments.params, { useSystemPointer: true })
+
+  // Malformed JSON and JSON values that are not plain objects stay strict validation failures:
+  // the guard neither crashes nor silently coerces them.
+  for (const bad of ['not json', '[]', 'null', '123', '"str"', 'true']) {
+    const exec = { name: 'cua', arguments: { method: 'getCapabilities', params: bad }, agent: { id: 'w1' }, callId: `pre-bad-${bad}` }
+    assert.equal(await gate(exec, allow), 'allowed', bad)
+    assert.equal(exec.arguments.params, bad, bad)
   }
 })
 
