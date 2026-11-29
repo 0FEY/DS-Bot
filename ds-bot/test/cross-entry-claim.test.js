@@ -125,14 +125,18 @@ test('normalizeGoalKey and claim key helpers handle whitespace, case, and extern
 
   assert.equal(normalizeClaimKey('#2551'), 'gh:2551')
   assert.equal(normalizeClaimKey('gh:2551'), 'gh:2551')
-  assert.equal(normalizeClaimKey('Fei-Craft/DS-Bot#2551'), 'gh:2551')
-  assert.equal(normalizeClaimKey('https://github.com/Fei-Craft/DS-Bot/issues/2551'), 'gh:2551')
-  assert.equal(normalizeClaimKey('https://github.com/Fei-Craft/DS-Bot/pull/2551/'), 'gh:2551')
+  assert.equal(normalizeClaimKey('Fei-Craft/DS-Bot#2551'), 'gh:fei-craft/ds-bot#2551')
+  assert.equal(normalizeClaimKey('https://github.com/Fei-Craft/DS-Bot/issues/2551'), 'gh:fei-craft/ds-bot#2551')
+  assert.equal(normalizeClaimKey('https://github.com/Fei-Craft/DS-Bot/pull/2551/'), 'gh:fei-craft/ds-bot#2551')
+  assert.notEqual(
+    normalizeClaimKey('org-a/repo-a#2551'),
+    normalizeClaimKey('org-b/repo-b#2551'),
+  )
   assert.equal(normalizeClaimKey('  Queue:Item-42  '), 'queue:item-42')
 
   assert.deepEqual(
     extractClaimKeys('Fix #2551 and see https://github.com/Fei-Craft/DS-Bot/issues/2551 plus Fei-Craft/DS-Bot#1234'),
-    ['gh:2551', 'gh:1234'],
+    ['gh:fei-craft/ds-bot#2551', 'gh:fei-craft/ds-bot#1234'],
   )
   // Single-digit #1/#2 labels, work refs (#W1), and line anchors (#L3) are not GitHub issue refs.
   assert.deepEqual(extractClaimKeys('Check item #1, #2, work #W1, and notes.md#L3'), [])
@@ -267,23 +271,38 @@ test('different wording referencing the same external issue blocks duplicate del
     goal: 'Investigate regression in https://github.com/Fei-Craft/DS-Bot/issues/1234',
   }, 'a')
 
-  // Different wording + different target Bot (Ops) still blocked by gh:1234 claim held by Dev.
+  // Different wording + different target Bot (Ops) still blocked by repo-qualified claim held by Dev.
   await assert.rejects(
     tool('delegate_work', {
       to: 'Ops',
       goal: 'Patch Fei-Craft/DS-Bot#1234 immediately',
     }, 'a'),
-    /Not sent: task claim "gh:1234" is already held by Dev \(work #W1\)/,
+    /Not sent: task claim "gh:fei-craft\/ds-bot#1234" is already held by Dev \(work #W1\)/,
+  )
+  // Unqualified #1234 shorthand also conflicts with the active qualified claim.
+  await assert.rejects(
+    tool('delegate_work', {
+      to: 'Ops',
+      goal: 'Patch #1234 immediately',
+    }, 'a'),
+    /Not sent: task claim "gh:fei-craft\/ds-bot#1234" is already held by Dev \(work #W1\)/,
   )
   assert.equal(agents.get('c')?.calls.length ?? 0, 0)
 
-  // Cancelling #W1 auto-releases gh:1234 so Ops can take it over.
+  // Unrelated repository with the same issue number is NOT blocked.
+  const otherRepo = await tool('delegate_work', {
+    to: 'Ops',
+    goal: 'Patch other-org/other-repo#1234 immediately',
+  }, 'a')
+  assert.match(otherRepo, /^Delegated work #W2 to Ops/)
+
+  // Cancelling #W1 auto-releases gh:fei-craft/ds-bot#1234 so Ops can take it over.
   await tool('cancel_work', { target: 'W1', reason: 'reassigning to Ops' }, 'a')
   const reassigned = await tool('delegate_work', {
     to: 'Ops',
     goal: 'Patch Fei-Craft/DS-Bot#1234 immediately',
   }, 'a')
-  assert.match(reassigned, /^Delegated work #W2 to Ops/)
+  assert.match(reassigned, /^Delegated work #W3 to Ops/)
 })
 
 test('parallel distinct sub-batches and short numbered items are NOT falsely deduplicated', async (t) => {

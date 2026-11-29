@@ -116,10 +116,12 @@ export function computeProgressSignature({
 }
 
 const CLAIM_KEY_MAX = 128
-const GH_URL_RE = /https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/(\d+)/gi
-const GH_REPO_REF_RE = /\b[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#(\d+)\b/g
+const GH_URL_RE = /https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull)\/(\d+)/gi
+const GH_REPO_REF_RE = /\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\b/g
 const GH_HASH_REF_RE = /(?:^|[^A-Za-z0-9_/#])#(\d{2,7})\b/g
 const GH_EXPLICIT_REF_RE = /\bgh:(\d{1,7})\b/gi
+const GH_QUALIFIED_KEY_RE = /^gh:[a-z0-9_.-]+\/[a-z0-9_.-]+#(\d+)$/
+const GH_UNQUALIFIED_KEY_RE = /^gh:(\d+)$/
 
 export function normalizeGoalKey(goal) {
   if (typeof goal !== 'string') return undefined
@@ -132,15 +134,15 @@ export function normalizeClaimKey(raw) {
   if (typeof raw !== 'string') return undefined
   const trimmed = raw.trim()
   if (trimmed === '') return undefined
-  const urlMatch = /^https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/(\d+)\/?$/i.exec(trimmed)
+  const urlMatch = /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull)\/(\d+)\/?$/i.exec(trimmed)
   if (urlMatch) {
-    const num = Number(urlMatch[1])
-    if (Number.isSafeInteger(num) && num > 0) return `gh:${num}`
+    const num = Number(urlMatch[2])
+    if (Number.isSafeInteger(num) && num > 0) return `gh:${urlMatch[1].toLowerCase()}#${num}`
   }
-  const repoMatch = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#(\d+)$/.exec(trimmed)
+  const repoMatch = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/.exec(trimmed)
   if (repoMatch) {
-    const num = Number(repoMatch[1])
-    if (Number.isSafeInteger(num) && num > 0) return `gh:${num}`
+    const num = Number(repoMatch[2])
+    if (Number.isSafeInteger(num) && num > 0) return `gh:${repoMatch[1].toLowerCase()}#${num}`
   }
   const hashMatch = /^#(\d+)$/.exec(trimmed)
   if (hashMatch) {
@@ -159,12 +161,24 @@ export function normalizeClaimKey(raw) {
 export function extractClaimKeys(text) {
   if (typeof text !== 'string' || text.trim() === '') return []
   const found = new Set()
-  for (const re of [GH_URL_RE, GH_REPO_REF_RE, GH_HASH_REF_RE, GH_EXPLICIT_REF_RE]) {
+  const qualifiedNums = new Set()
+  for (const re of [GH_URL_RE, GH_REPO_REF_RE]) {
+    re.lastIndex = 0
+    let match
+    while ((match = re.exec(text)) !== null) {
+      const num = Number(match[2])
+      if (Number.isSafeInteger(num) && num > 0) {
+        found.add(`gh:${match[1].toLowerCase()}#${num}`)
+        qualifiedNums.add(num)
+      }
+    }
+  }
+  for (const re of [GH_HASH_REF_RE, GH_EXPLICIT_REF_RE]) {
     re.lastIndex = 0
     let match
     while ((match = re.exec(text)) !== null) {
       const num = Number(match[1])
-      if (Number.isSafeInteger(num) && num > 0) found.add(`gh:${num}`)
+      if (Number.isSafeInteger(num) && num > 0 && !qualifiedNums.has(num)) found.add(`gh:${num}`)
     }
   }
   return [...found]
@@ -792,6 +806,7 @@ export function openCoordinationDb({
       "SELECT * FROM works WHERE bot_id = ? AND goal_key = ? AND status NOT IN ('done', 'failed', 'stopped') LIMIT 1",
     ),
     getTaskClaim: db.prepare('SELECT * FROM task_claims WHERE claim_key = ?'),
+    listTaskClaimsByGhSuffix: db.prepare('SELECT * FROM task_claims WHERE claim_key LIKE ? ORDER BY created_at ASC'),
     insertTaskClaim: db.prepare(`
       INSERT INTO task_claims (claim_key, bot_id, work_id, work_ref, source, note, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1113,6 +1128,32 @@ export function openCoordinationDb({
     return bound !== undefined && !TERMINAL_WORK_STATUSES.has(bound.status)
   }
 
+  function findConflictingClaimRow(canonicalKey, { pruneStale = false } = {}) {
+    const exact = stmt.getTaskClaim.get(canonicalKey)
+    if (exact) {
+      if (isLiveClaimRow(exact)) return exact
+      if (pruneStale) stmt.deleteTaskClaim.run(exact.claim_key)
+    }
+    const qual = GH_QUALIFIED_KEY_RE.exec(canonicalKey)
+    if (qual) {
+      const bare = stmt.getTaskClaim.get(`gh:${qual[1]}`)
+      if (bare) {
+        if (isLiveClaimRow(bare)) return bare
+        if (pruneStale) stmt.deleteTaskClaim.run(bare.claim_key)
+      }
+      return undefined
+    }
+    const unqual = GH_UNQUALIFIED_KEY_RE.exec(canonicalKey)
+    if (unqual) {
+      const rows = stmt.listTaskClaimsByGhSuffix.all(`gh:%#${unqual[1]}`)
+      for (const row of rows) {
+        if (isLiveClaimRow(row)) return row
+        if (pruneStale) stmt.deleteTaskClaim.run(row.claim_key)
+      }
+    }
+    return undefined
+  }
+
   function findAdmissionConflict({ botId, goal, goalKey, claimKeys, parentWorkId } = {}) {
     ensureOpen()
     const effectiveGoalKey = typeof goalKey === 'string' && goalKey.trim() !== ''
@@ -1128,10 +1169,10 @@ export function openCoordinationDb({
     if (keys.length > 0) {
       const ancestors = ancestorsOf(parentWorkId)
       for (const key of keys) {
-        const existing = stmt.getTaskClaim.get(key)
-        if (!existing || !isLiveClaimRow(existing)) continue
+        const existing = findConflictingClaimRow(key)
+        if (!existing) continue
         if (existing.work_id !== null && ancestors.has(existing.work_id)) continue
-        return { kind: 'claim_conflict', claimKey: key, claim: mapTaskClaim(existing) }
+        return { kind: 'claim_conflict', claimKey: existing.claim_key, claim: mapTaskClaim(existing) }
       }
     }
     return undefined
@@ -1225,22 +1266,17 @@ export function openCoordinationDb({
       if (effectiveClaimKeys.length > 0 && !TERMINAL_WORK_STATUSES.has(status)) {
         const ancestors = ancestorsOf(parentWorkId)
         for (const key of effectiveClaimKeys) {
-          const existing = stmt.getTaskClaim.get(key)
+          const existing = findConflictingClaimRow(key, { pruneStale: true })
           if (existing) {
-            if (!isLiveClaimRow(existing)) {
-              stmt.deleteTaskClaim.run(key)
-              claimsToInsert.push(key)
-              continue
-            }
             if (existing.work_id !== null && ancestors.has(existing.work_id)) {
               // Parent -> child delegation in the same causal chain keeps the claim on the ancestor.
               continue
             }
             throw new CoordinationError(
               'coordination/claim_conflict',
-              `Task claim ${key} is already held by ${existing.bot_id}${existing.work_ref ? ` (${existing.work_ref})` : ''}`,
+              `Task claim ${existing.claim_key} is already held by ${existing.bot_id}${existing.work_ref ? ` (${existing.work_ref})` : ''}`,
               {
-                claimKey: key,
+                claimKey: existing.claim_key,
                 ownerBotId: existing.bot_id,
                 ownerWorkId: existing.work_id,
                 ownerWorkRef: existing.work_ref,
@@ -3613,15 +3649,12 @@ export function openCoordinationDb({
     nonEmptyString(botId, 'botId')
     oneOf(source, ['manual', 'auto'], 'source')
     return transaction(() => {
-      const existing = stmt.getTaskClaim.get(canonicalKey)
+      const existing = findConflictingClaimRow(canonicalKey, { pruneStale: true })
       if (existing) {
-        if (!isLiveClaimRow(existing)) {
-          stmt.deleteTaskClaim.run(canonicalKey)
-        } else if (workId && existing.work_id === workId && existing.bot_id === botId) {
+        if (workId && existing.work_id === workId && existing.bot_id === botId) {
           return { claimed: true, alreadyHeld: true, conflict: false, claim: mapTaskClaim(existing) }
-        } else {
-          return { claimed: false, alreadyHeld: false, conflict: true, claim: mapTaskClaim(existing) }
         }
+        return { claimed: false, alreadyHeld: false, conflict: true, claim: mapTaskClaim(existing) }
       }
       const ts = now()
       let resolvedRef = workRef
