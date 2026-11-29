@@ -30,10 +30,11 @@ export function flattenSchema(node) {
 export class LoopbackMcp {
   // onCall(name, args) -> Promise<{text, isError}> runs while the adapter waits
   // for the DSH result; it resolves when the tool call settles.
-  constructor(tools, onCall) {
+  constructor(tools, onCall, { onToolsListed } = {}) {
     this.token = randomBytes(32).toString('hex')
     this.tools = tools
     this.onCall = onCall
+    this.onToolsListed = onToolsListed
     this.calls = new Map()
     this.streams = new Set()
     this.server = createServer((request, response) => void this.serve(request, response).catch(() => {
@@ -59,15 +60,19 @@ export class LoopbackMcp {
 
   // Notify connected MCP clients (Streamable HTTP GET SSE streams) that the
   // Bot's scoped team tool list changed so they refresh tools/list without restart.
+  // Returns the number of open SSE streams that received the notification.
   notifyToolsChanged() {
     const payload = `data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`
+    let notified = 0
     for (const stream of [...this.streams]) {
       try {
         stream.response.write(payload)
+        notified += 1
       } catch {
         stream.close()
       }
     }
+    return notified
   }
 
   close() {
@@ -142,8 +147,11 @@ export class LoopbackMcp {
         return { jsonrpc: '2.0', id, result: { protocolVersion: params?.protocolVersion ?? PROTOCOL_VERSION, capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'ds-bot', version: '1' } } }
       case 'ping':
         return { jsonrpc: '2.0', id, result: {} }
-      case 'tools/list':
-        return { jsonrpc: '2.0', id, result: { tools: this.tools().map(tool => ({ name: tool.name, description: tool.description ?? '', inputSchema: flattenSchema(tool.parameters ?? { type: 'object', properties: {} }) })) } }
+      case 'tools/list': {
+        const listed = this.tools()
+        this.onToolsListed?.(listed)
+        return { jsonrpc: '2.0', id, result: { tools: listed.map(tool => ({ name: tool.name, description: tool.description ?? '', inputSchema: flattenSchema(tool.parameters ?? { type: 'object', properties: {} }) })) } }
+      }
       default:
         return { jsonrpc: '2.0', id, error: { code: -32601, message: `method not found: ${method}` } }
     }

@@ -363,7 +363,7 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   // ---------------------------------------------------------------------------
   // The live bridge for one DS Bot Session.
-  async liveFor(options, preset) {
+  async liveFor(options, preset, { checkTools = false } = {}) {
     const sessionId = String(options.sessionId)
     const route = options.provider
     let spec = this.specOf(route)
@@ -405,8 +405,26 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
       // A CLI takes its model and permission mode when its session opens. A
       // changed secret set also requires replacing the Codex process, even mid-turn.
+      // When the tool set changed and the CLI has no open GET /mcp SSE stream to
+      // receive `notifications/tools/list_changed` (codex app-server opens 0 GET
+      // streams, #2565), recycle an idle resumable session so the next turn cold-
+      // resumes the saved thread/session and re-fetches `tools/list`.
+      const canRecycleForTools = checkTools
+        && (live.spec.kind === 'codex' || live.spec.kind === 'claude')
+        && live.state === 'idle'
+        && live.pending.size === 0
+        && live.engineSession !== undefined
+        && live.cliSessionId !== undefined
+        && live.mcp !== undefined
+        && (live.mcp.streams?.size ?? 0) === 0
+        && live.toolNamesSig !== undefined
+      const needsToolRefresh = canRecycleForTools
+        && toolSignature(this.deps.toolsFor?.(options, sessionId)) !== live.toolNamesSig
       if (isDeepStrictEqual(live.secrets, resolveSecrets()) && isDeepStrictEqual(live.spec?.env ?? {}, spec.env ?? {})) {
-        if ((live.model === options.model && live.preset === preset) || live.state !== 'idle') return live
+        if ((live.model === options.model && live.preset === preset && !needsToolRefresh) || live.state !== 'idle') return live
+        if (Array.isArray(live.pendingContext) && live.pendingContext.length > 0) {
+          carriedContext = live.pendingContext.map(entry => ({ ...entry }))
+        }
       } else {
         if (live.pending.size > 0 || live.orphanedPending?.size > 0) {
           orphanedPending = new Map([
@@ -884,8 +902,10 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (live.mcp === undefined) continue
       const sig = toolSignature(live.tools?.())
       if (live.toolNamesSig === sig) continue
-      live.toolNamesSig = sig
-      live.mcp.notifyToolsChanged()
+      // Only advance the delivered signature when an open GET /mcp SSE stream
+      // actually received the notice; non-SSE clients (such as codex app-server)
+      // keep the stale signature so liveFor() recycles on the next idle turn (#2565).
+      if (live.mcp.notifyToolsChanged() > 0) live.toolNamesSig = sig
     }
   }
 
@@ -896,8 +916,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.tools = tools
     const sig = toolSignature(tools?.())
     if (live.mcp !== undefined) {
-      if (live.toolNamesSig !== undefined && live.toolNamesSig !== sig) live.mcp.notifyToolsChanged()
-      live.toolNamesSig = sig
+      if (live.toolNamesSig !== undefined && live.toolNamesSig !== sig) {
+        if (live.mcp.notifyToolsChanged() > 0) live.toolNamesSig = sig
+      } else if (live.toolNamesSig === undefined) {
+        live.toolNamesSig = sig
+      }
       return live.mcp
     }
     live.toolNamesSig = sig
@@ -907,6 +930,8 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.pending.set(dshCallId, { name, mcpCallId: callId, resolve })
         live.push({ type: 'call', name, args, dshCallId })
       })
+    }, {
+      onToolsListed: (listed) => { live.toolNamesSig = toolSignature(listed) },
     })
     await mcp.listen()
     live.mcp = mcp
@@ -936,7 +961,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const sessionId = options.sessionId
     if (sessionId === undefined) throw new LlmError('a local agent request needs a session', 'INVALID_REQUEST')
     const preset = this.deps.presetFor(sessionId)
-    const live = await this.liveFor(options, preset)
+    const live = await this.liveFor(options, preset, { checkTools: true })
 
     // What the request carries past the last handed message. When the marker is
     // gone the CLI session is stale or new: it gets a replay instead of a delta.
