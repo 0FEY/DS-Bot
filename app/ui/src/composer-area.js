@@ -1084,13 +1084,23 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
           ownedUrlsRef.current.add(item.previewUrl)
         }
         seqRef.current += 1
-        return { ...item, id: `att-${seqRef.current}` }
+        const alreadyStaged = item.status === 'ready' && typeof item.stagedId === 'string' && item.stagedId !== ''
+        return {
+          ...item,
+          id: `att-${seqRef.current}`,
+          ...(alreadyStaged || item.status !== 'uploading' ? {} : { status: 'ready', progress: 0, stagedId: null, uploadError: null }),
+        }
       })
       setAttachments((current) => {
         const next = [...current, ...rekeyed]
         attachmentsRef.current = next
         return next
       })
+      for (const item of rekeyed) {
+        if (!(item.status === 'ready' && typeof item.stagedId === 'string' && item.stagedId !== '')) {
+          startAttachmentUpload(item)
+        }
+      }
     }
     const targetKey = chatKeyRef.current
     const nextList = (pendingFailedByChat.get(targetKey) ?? []).filter(item => item.id !== entry.id)
@@ -1104,7 +1114,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     }
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusEnd)
     else focusEnd()
-  }, [])
+  }, [startAttachmentUpload])
 
   const runClassicCommand = useCallback(async (line, items = []) => {
     if (!isAgentChat || disabled || typeof actions?.runSessionCommand !== 'function') return false
@@ -1332,6 +1342,21 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       const isSameChat = chatKeyRef.current === originChatKey
         || (Array.isArray(activeBot?.parts) && activeBot.parts.includes(originSessionId))
         || (Array.isArray(activeRoom?.parts) && activeRoom.parts.includes(originSessionId))
+      const restored = items.map((item) => {
+        const settled = uploadResultsRef.current.get(item.id)
+        if (settled) return { ...item, ...settled }
+        if (item.status === 'uploading' && !uploadPromisesRef.current.has(item.id)) {
+          return { ...item, status: 'error', progress: 0, stagedId: null, uploadError: errMsg }
+        }
+        return { ...item }
+      })
+      // Snapshots saved to FailedSendBar leave the live composer rail and are rekeyed on
+      // restore, so never persist an orphaned `uploading` status there.
+      const failedItems = restored.map(item => (
+        item.status === 'uploading'
+          ? { ...item, status: 'error', progress: 0, stagedId: null, uploadError: errMsg }
+          : item
+      ))
       if (!mountedRef.current || !isSameChat) {
         if (originChatId && draftRevisions.get(originChatId) === clearedRev) {
           writeDraft({
@@ -1357,7 +1382,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
           pushFailedSend(originChatKey, {
             id: `fail-${++failedSendSeq}`,
             text: value,
-            items,
+            items: failedItems,
             error: errMsg,
             time: Date.now(),
           })
@@ -1371,7 +1396,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
         pushFailedSend(chatKeyRef.current, {
           id: `fail-${++failedSendSeq}`,
           text: value,
-          items,
+          items: failedItems,
           error: errMsg,
           time: Date.now(),
         })
@@ -1381,15 +1406,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
         textRef.current = value
         return value
       })
-      if (items.length > 0) {
-        const restored = items.map((item) => {
-          const settled = uploadResultsRef.current.get(item.id)
-          if (settled) return { ...item, ...settled }
-          if (item.status === 'uploading' && !uploadPromisesRef.current.has(item.id)) {
-            return { ...item, status: 'error', progress: 0, stagedId: null, uploadError: errMsg }
-          }
-          return { ...item }
-        })
+      if (restored.length > 0) {
         setAttachments(() => {
           attachmentsRef.current = restored
           return restored

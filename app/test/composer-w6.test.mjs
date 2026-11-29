@@ -7,7 +7,8 @@ import { build } from 'esbuild'
 const { outputFiles } = await build({
   stdin: {
     contents: `
-      export { Composer, attachmentLimitsOf, stageAttachmentItems } from './app/ui/src/composer-area.js'
+      export { Composer, attachmentLimitsOf, stageAttachmentItems, clearFailedSends } from './app/ui/src/composer-area.js'
+      export { pendingFailedByChat } from './app/ui/src/failed-send-bar.js'
       export { buildComposerMenuItems, buildSlashCommands, activeComposerTrigger } from './app/ui/src/composer-menus.js'
       export { Transcript } from './app/ui/src/chat-transcript.js'
     `,
@@ -159,6 +160,8 @@ const {
   Composer,
   attachmentLimitsOf,
   stageAttachmentItems,
+  clearFailedSends,
+  pendingFailedByChat,
   buildComposerMenuItems,
   Transcript,
 } = mod.exports
@@ -674,4 +677,116 @@ test('W6 PR C: streaming upward scroll intent (wheel, touch, keyboard) immediate
   tree = inst.render()
   scrollerEl = all(tree, n => n.props?.className === 'dsb-scroll')[0]
   assert.equal(scrollerEl.props['data-bt-following-tail'], 'true', 'wheel on unscrollable transcript must not falsely break follow')
+})
+
+test('W6 PR C: FailedSendBar never stores stale uploading snapshots and Restore re-triggers upload only for unstaged items', async () => {
+  clearFailedSends()
+  const stagedCalls = []
+  let failPendingUpload
+  let resolveReadyUpload
+  let resolveRestoredUpload
+  let imgAttempts = 0
+  let fileAttempts = 0
+  const actions = {
+    stageImage: (_mediaType, _data, name) => {
+      imgAttempts += 1
+      stagedCalls.push(['image', name, imgAttempts])
+      if (imgAttempts === 1) {
+        return new Promise((_resolve, reject) => {
+          failPendingUpload = () => reject(new Error('upload lost'))
+        })
+      }
+      return new Promise((resolve) => {
+        resolveRestoredUpload = () => resolve({ id: 'img-restored-2' })
+      })
+    },
+    stageFile: (name) => {
+      fileAttempts += 1
+      stagedCalls.push(['file', name, fileAttempts])
+      return new Promise((resolve) => {
+        resolveReadyUpload = () => resolve({ id: 'file-ready-1' })
+      })
+    },
+    noteSent: () => () => {},
+    canReferenceChat: () => false,
+    speech: () => null,
+    canOpenFiles: () => false,
+    canOpenTerminal: () => false,
+  }
+  let rejectSend
+  const roster = makeRoster()
+  const addFilesRef = { current: null }
+  const inst = mount(Composer, {
+    sessionId: 'b1',
+    placeholder: 'Message Chief',
+    disabled: false,
+    running: false,
+    onSend: () => new Promise((_resolve, reject) => { rejectSend = reject }),
+    addFilesRef,
+    actions,
+    useUi: s => s({}),
+    useRoster: s => s(roster),
+    useWork: s => s({ bots: {}, approvals: [] }),
+    useSessions: s => s({ ids: [], byId: {} }),
+    useSessionQueues: s => s({}),
+  })
+  inst.render()
+
+  // Add one image (will stay uploading / fail) and one file (will finish uploading before send rejects).
+  const imgFile = { name: 'pending.png', type: 'image/png', size: 16, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }
+  const docFile = { name: 'ready.txt', type: 'text/plain', size: 12, arrayBuffer: async () => new Uint8Array([4, 5, 6]).buffer }
+  addFilesRef.current([imgFile, docFile])
+  inst.render()
+  await tick()
+  let tree = inst.render()
+  assert.equal(imgAttempts, 1)
+  assert.equal(fileAttempts, 1)
+
+  // Click Send while both are still uploading; then user starts typing the next message so failure goes to FailedSendBar.
+  const sendBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0]
+  sendBtn.props.onClick()
+  tree = inst.render()
+  const ta = all(tree, n => n.type === 'textarea')[0]
+  ta.props.onChange({ target: { value: 'next draft', selectionStart: 10 } })
+  tree = inst.render()
+
+  // Settle docFile as ready while imgFile is still uploading, then reject onSend.
+  resolveReadyUpload()
+  await tick()
+  await tick()
+  rejectSend(new Error('Send failed'))
+  await tick()
+  await tick()
+  tree = inst.render()
+  // Even if the superseded first upload rejects later, FailedSendBar must already have normalized it.
+  failPendingUpload()
+  await tick()
+
+  // FailedSendBar snapshot must have settled ready status for docFile and error (never 'uploading') for imgFile.
+  const savedEntries = pendingFailedByChat.get('b1') ?? []
+  assert.equal(savedEntries.length, 1)
+  const [savedImg, savedDoc] = savedEntries[0].items
+  assert.equal(savedImg.status, 'error', 'FailedSendBar must never store stale uploading status')
+  assert.equal(savedImg.stagedId, null)
+  assert.equal(savedDoc.status, 'ready', 'FailedSendBar must preserve already-settled ready attachment')
+  assert.equal(savedDoc.stagedId, 'file-ready-1')
+
+  // Clicking "Restore to input" re-triggers upload ONLY for the unstaged image, not the already-staged file.
+  const restoreBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Restore failed message to input')[0]
+  assert.ok(restoreBtn, 'FailedSendBar should render Restore button')
+  restoreBtn.props.onClick()
+  tree = inst.render()
+  await tick()
+  tree = inst.render()
+  assert.equal(imgAttempts, 2, 'restoreFailedSend must re-trigger upload for unstaged attachment')
+  assert.equal(fileAttempts, 1, 'restoreFailedSend must NOT re-upload an already-ready staged attachment')
+  const restoredThumb = all(tree, n => n.props?.className === 'dsb-attach-thumb')[0]
+  assert.equal(restoredThumb.props['data-status'], 'uploading')
+
+  resolveRestoredUpload()
+  await tick()
+  await tick()
+  tree = inst.render()
+  assert.equal(all(tree, n => n.props?.className === 'dsb-attach-thumb')[0].props['data-status'], 'ready')
+  clearFailedSends()
 })

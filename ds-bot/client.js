@@ -31641,8 +31641,8 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
       ...options.images?.length ? { images: options.images } : {},
       ...options.files?.length ? { files: options.files } : {}
     })),
-    stageImage: (mediaType, data, name) => call2("stage-image", { mediaType, data, ...name ? { name } : {} }),
-    stageFile: (name, data, mediaType) => call2("stage-file", { name, data, ...mediaType ? { mediaType } : {} }),
+    stageImage: (mediaType, data, name, signal) => call2("stage-image", { mediaType, data, ...name ? { name } : {} }, signal),
+    stageFile: (name, data, mediaType, signal) => call2("stage-file", { name, data, ...mediaType ? { mediaType } : {} }, signal),
     stopChat: (botId) => after(call2("stop-chat", { botId })),
     answerQuestion: (sessionId, questionId, answer) => after(call2("answer-question", { sessionId: partFor(sessionId), questionId, answer })),
     dismissQuestion: (sessionId) => after(call2("dismiss-question", { sessionId })),
