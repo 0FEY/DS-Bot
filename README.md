@@ -106,9 +106,11 @@ Members mentioned together run in parallel, report progress, and share a group m
 
 #### Group and private chat context
 
-Each Bot has a separate conversation in each group, apart from its own chat with you. If the same Bots work in Project A and Project B, messages and handoffs inside either group stay in that group's conversation; the other group doesn't automatically receive them.
+Each Bot has a separate conversation in each group, apart from its own chat with you. If the same Bots work in Project A and Project B, each group's messages and in-group handoffs are recorded in that group's own history.
 
-A private note sent outside a group (`note_bot`) goes to the recipient's current one-to-one chat context, not to a project or a separate chat for each pair of Bots. It doesn't start a turn or ask for a reply. If the same Bot sends notes about both projects, the recipient can see both in its own chat context without either note appearing in the group histories. Private task assignments made outside a group can also run in the recipient's own chat; they aren't routed by project.
+A private note (`note_bot`) goes to the recipient's own chat context rather than being posted to a group. Notes about both projects can land in that same chat; they're not separated by project or by sender. A note doesn't wake the recipient or require a reply. A Bot can't send one directly from a group conversation, but a background task started in a group can. Private task assignments made outside a group can also run in the recipient's own chat; they aren't routed by project.
+
+Separate group histories don't mean fully separate context. A Bot's first turn in a new group conversation includes a brief from its own chat. If a recent private note about Project A is in that brief, the Bot can see it in Project B without the note appearing in Project B's group history.
 
 To keep project context and decisions together, ask your Bots to post updates and assign work in the relevant group. You can `@` a member there to bring them in.
 
