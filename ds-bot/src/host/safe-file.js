@@ -137,9 +137,13 @@ const verifyOpenedChain = async (root, target, handle, before, { pinned = [], ke
   }
   await verifyRealChain(after)
   if (kernelPath) {
-    const canonicalRoot = await realpath(resolve(root)).catch(() => undefined)
+    const rootEntry = pinned[0]
+    const canonicalRoot = rootEntry === undefined
+      ? undefined
+      : await readlink(`/proc/self/fd/${rootEntry.handle.fd}`).catch(() => undefined)
     const openedPath = await readlink(`/proc/self/fd/${handle.fd}`).catch(() => undefined)
-    if (canonicalRoot === undefined || openedPath === undefined || openedPath === canonicalRoot
+    if (canonicalRoot === undefined || canonicalRoot.endsWith(' (deleted)')
+      || openedPath === undefined || openedPath === canonicalRoot
       || openedPath.endsWith(' (deleted)') || !within(openedPath, canonicalRoot)) throw outside()
   }
   return info
