@@ -2333,6 +2333,25 @@ test('the OpenCode picker keeps workspace models from the live catalog', async (
   assert.deepEqual(projectModel.reasoning.efforts.map(effort => effort.id), ['low', 'high', 'max'])
 })
 
+test('OpenCode does not reuse unselected model thinking levels in another workspace', async (t) => {
+  const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const adapter = makeAdapter({ cwdFor: async id => id === 's1' ? first : second, acpArgs: ['--opencode-thoughts', `--opencode-workspace=${second}`] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(first, { recursive: true, force: true })
+    rmSync(second, { recursive: true, force: true })
+  })
+  const provider = 'local-opencode'
+  await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider })))
+  const firstModel = await adapter.resolveModel(provider, 'fake-large')
+  assert.deepEqual(firstModel.reasoning?.efforts.map(effort => effort.id), ['low', 'high', 'max'])
+
+  await collect(adapter.stream(options('s2', [user('m2', 'Hello')], { provider })))
+  const secondModel = await adapter.resolveModel(provider, 'fake-large')
+  assert.deepEqual(secondModel.reasoning?.efforts.map(effort => effort.id), ['low', 'medium', 'high', 'max'])
+})
+
 test('OpenCode probes an uninspected model after the catalog probe times out', async (t) => {
   const adapter = makeAdapter({ acpArgs: ['--opencode-thoughts', '--opencode-probe-timeout'] })
   t.after(() => adapter.dispose())

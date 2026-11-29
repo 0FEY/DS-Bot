@@ -392,7 +392,7 @@ export class AcpEngine {
             // Notices carry the config but no model variants, so the catalog is
             // parsed from what the CLI has listed so far, not this update alone:
             // parsing it bare would drop the per-model thinking tiers (#2145).
-            const discovered = this.modelsFromListing({ configOptions: update.configOptions, models: { availableModels: this.listed.models } })
+            const discovered = this.modelsFromListing({ configOptions: update.configOptions, models: { availableModels: this.listed.models } }, session.cwd)
             if (discovered.length > 0) session.push({ type: 'models', models: discovered })
           }
         }
@@ -949,13 +949,13 @@ export class AcpEngine {
     return this.modelsFromListing({
       configOptions: session?.configOptions ?? this.listed.configOptions,
       models: availableModels.length > 0 ? { availableModels } : undefined,
-    })
+    }, session?.cwd)
   }
 
-  modelsFromListing(reply) {
+  modelsFromListing(reply, workspace) {
     return modelsFromProbe(reply, {
       modelScopedThoughtLevels: this.engine.modelScopedThoughtLevels,
-      modelThoughtOptions: reply?.modelThoughtOptions ?? this.catalog.modelThoughtOptions,
+      modelThoughtOptions: reply?.modelThoughtOptions ?? (this.hasProbedThoughtOptions(workspace) ? this.catalog.modelThoughtOptions : undefined),
     })
   }
 
@@ -1029,7 +1029,7 @@ export class AcpEngine {
   // Models (and per-model thinking levels) the agent advertises on a probe session.
   async listModels({ cwd, mcp, workspace, target }) {
     const epoch = this.catalogEpoch()
-    const fresherModels = () => this.modelsFromListing({ configOptions: this.listed.configOptions, models: { availableModels: this.listed.models } })
+    const fresherModels = () => this.modelsFromListing({ configOptions: this.listed.configOptions, models: { availableModels: this.listed.models } }, workspace)
     if (this.engine.cwdPerProcess) {
       const live = this.activeWorker()
       if (live !== undefined) {

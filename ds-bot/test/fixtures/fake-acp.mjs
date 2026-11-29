@@ -144,7 +144,12 @@ const opencodeConfigOptions = session => [
     { value: 'fake-large', name: 'Fake Large' },
     ...(session.workspace ? [{ value: 'project/model', name: 'Project Model' }] : []),
   ] },
-  ...(['fake-large', 'project/model'].includes(session.model) ? [{ id: 'effort', category: 'thought_level', currentValue: 'low', options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }, { value: 'max', name: 'Max' }] }] : []),
+  ...(['fake-large', 'project/model'].includes(session.model) ? [{ id: 'effort', category: 'thought_level', currentValue: 'low', options: [
+    { value: 'low', name: 'Low' },
+    ...(session.workspace && session.model === 'fake-large' ? [{ value: 'medium', name: 'Medium' }] : []),
+    { value: 'high', name: 'High' },
+    { value: 'max', name: 'Max' },
+  ] }] : []),
   modeOption(session.mode),
 ]
 // The CLI switches itself to its most permissive mode and says so.
