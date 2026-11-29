@@ -275,6 +275,11 @@ test('pruning a task moved from the first Bot chat archives the old Session, not
   const [task] = bot.tasks
   assert.equal(task.sessionId, firstChat)
   assert.notEqual(newChat, firstChat)
+  assert.equal(task.forkedPrefixSessionId, firstChat)
+  assert.equal(env.rt.taskOwners.get(firstChat)?.preservePrefix, true)
+  assert.equal(bot.cacheAffinitySessionId, newChat)
+  assert.equal(bot.cacheAffinityId, firstChat)
+  assert.equal(env.rt.cacheAffinityOf(newChat), firstChat)
   bot.tasks.push(...settledTasks(50))
 
   assert.equal((await env.callApi('bot-stop-task', { botId: bot.id, taskId: task.id })).ok, true)
@@ -368,7 +373,11 @@ test('a host with an unusable write lock keeps reports and pending archives for 
     patch.mock.restore()
     syncBuiltinESMExports()
   }
-  t.after(env.stop)
+  let reopened
+  t.after(async () => {
+    await reopened?.ctx.dispose()
+    await env.stop()
+  })
   const dir = join(env.home, 'task-reports')
   mkdirSync(dir)
   for (const task of team.bots.a.tasks) writeFileSync(join(dir, task.reportFile), 'Task report')
@@ -383,8 +392,7 @@ test('a host with an unusable write lock keeps reports and pending archives for 
   assert.equal(existsSync(join(dir, 'old-task-1.txt')), true)
 
   await env.ctx.dispose()
-  const reopened = await startEnv({ existingHome: env.home })
-  t.after(reopened.stop)
+  reopened = await startEnv({ existingHome: env.home })
   await reopened.rt.reconcileTasksAfterRestart()
   assert.deepEqual(reopened.archivedSessions.map(({ sid }) => sid), ['old-session-0', 'old-session-1'])
   assert.deepEqual(JSON.parse(readFileSync(reopened.rt.statePath, 'utf8')).retiredTasks, [])
@@ -552,6 +560,10 @@ test('task_start forks foreground chat, delivers via rt.deliver, and settles com
   const task = bot.tasks[0]
   assert.equal(task.status, 'running')
   assert.equal(env.rt.taskOwners.get(task.sessionId)?.taskId, task.id)
+  assert.equal(env.rt.taskOwners.get(task.sessionId)?.preservePrefix, true)
+  assert.equal(task.forkedPrefixSessionId, task.sessionId)
+  assert.equal(task.cacheAffinityId, 'dm-a')
+  assert.equal(env.rt.cacheAffinityOf(task.sessionId), 'dm-a')
   assert.equal(env.rt.chatOwners.get(task.sessionId), 'a')
   assert.equal(env.deliveries.length, 1)
   assert.equal(env.deliveries[0].role, 'task')
@@ -566,6 +578,7 @@ test('task_start forks foreground chat, delivers via rt.deliver, and settles com
   assert.equal(task.status, 'completed')
   assert.equal(env.rt.taskOwners.has(task.sessionId), false, 'settled task must leave taskOwners')
   assert.equal(env.rt.chatOwners.has(task.sessionId), false, 'settled task must leave chatOwners')
+  assert.equal(env.rt.cacheAffinityOf(task.sessionId), undefined, 'settled task must leave cacheAffinityRoots')
   assert.equal(env.rt.pastOwners.get(task.sessionId)?.botId, 'a')
   assert.equal(ownChatSessions(bot).includes(task.sessionId), false, 'settled task must leave ownChatSessions')
 
@@ -679,9 +692,12 @@ test('turn/end state machine ignores disposed, switched/blocked, HANDOFF_ACK, ru
   assert.equal(task.status, 'waiting_work')
   assert.equal(env.deliveries.filter(d => d.role === 'task-report').length, 0)
 
-  // 6. Once outgoing work closes, the final turn completes and reports once.
+  // 6. Once outgoing work closes, the final turn consumes the wake and completes once.
   env.rt.closeWork('w-out-1', 'Helper', 'looks good')
+  await waitFor(() => (env.agentMap.get(newSid)?.followups?.length ?? 0) >= 1)
+  const wakeMsg = env.agentMap.get(newSid).followups.at(-1)
   await env.emit(newSid, 'turn/start', { turn: 4 })
+  await env.emit(newSid, 'user/message', { turn: 4, content: wakeMsg.content, source: wakeMsg.source })
   await env.emit(newSid, 'assistant/message', { turn: 4, message: { role: 'assistant', content: [{ type: 'text', text: 'Final verified answer.' }] } })
   await env.emit(newSid, 'turn/end', { turn: 4, reason: { kind: 'completed' } })
   await waitFor(() => task.status === 'completed' && env.deliveries.some(d => d.role === 'task-report'))
@@ -771,8 +787,11 @@ test('handoff tree holds parent work until background task settles and wakes for
   const report = env.deliveries.find(d => d.role === 'task-report')
   assert.equal(report.work, 'w-parent', 'task report must carry parentWork to wake the Bot on the original handoff')
   assert.equal(report.replyTo, task.workId, 'task report must carry replyTo=task.workId so turns.js calls takenWork')
-  assert.equal(env.rt.state.works['w-parent'].results.length, 1)
-  assert.match(env.rt.state.works['w-parent'].results[0].text, /PR is solid\./)
+  const parentCalls = env.rt.coordDb.listCalls({ parentWorkId: 'w-parent' })
+  assert.equal(parentCalls.length, 1)
+  assert.equal(parentCalls[0].status, 'done')
+  assert.match(parentCalls[0].resultSummary, /PR is solid\./)
+  assert.match(env.rt.answerText('w-parent', '', 'Helper'), /PR is solid\./)
 
   // When the foreground turn reads the task-report message, takenWork clears the wait on w-parent.
   await env.emit('dm-b', 'user/message', {
@@ -1256,24 +1275,26 @@ test('spawnBotHandoffTask never forks busy foreground session, passes delegation
   assert.equal(task.startSeq, 0)
   assert.deepEqual(task.inheritedSegments, [{ sessionId: 'dm-b-p1', endedAt: 50 }], 'bot-handoff must not leak live foreground user chat into inheritedSegments')
 
-  const delivered = env.deliveries.find(d => d.sessionId === task.sessionId && d.role === 'request')
+  const taskAgent = env.agentMap.get(task.sessionId)
+  const delivered = taskAgent.followups.find(m => m.source?.role === 'request')
   assert.ok(delivered !== undefined)
-  assert.match(delivered.text, /Run isolated contract check/)
-  assert.doesNotMatch(delivered.text, /Private foreground user chat/)
+  const deliveredText = delivered.content.map(b => b.text ?? '').join('\n')
+  assert.match(deliveredText, /Run isolated contract check/)
+  assert.doesNotMatch(deliveredText, /Private foreground user chat/)
 
   // Verify the lightweight bot-handoff task settles and returns its answer to Chief cleanly.
   await env.emit(task.sessionId, 'turn/start', { turn: 1 })
   await env.emit(task.sessionId, 'user/message', {
-    content: [{ type: 'text', text: delivered.text }],
-    source: { kind: SOURCE_KIND, role: 'request', exchangeId: task.exchangeId, senderSessionId: 'a', senderName: 'Chief' },
+    content: delivered.content,
+    source: delivered.source,
   })
   await env.emit(task.sessionId, 'assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Contract check passed.' }] } })
   await env.emit(task.sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await waitFor(() => task.status === 'completed' && env.deliveries.some(d => d.toId === 'a' && d.role === 'reply'))
+  await waitFor(() => task.status === 'completed' && dmA.followups.some(m => m.source?.role === 'reply' && m.source?.replyTo === task.exchangeId))
 
-  const reply = env.deliveries.find(d => d.toId === 'a' && d.role === 'reply' && d.replyTo === task.exchangeId)
+  const reply = dmA.followups.find(m => m.source?.role === 'reply' && m.source?.replyTo === task.exchangeId)
   assert.ok(reply !== undefined)
-  assert.match(reply.text, /Contract check passed\./)
+  assert.match(reply.content.map(b => b.text ?? '').join('\n'), /Contract check passed\./)
 })
 
 test('task_start forks compact parents, skips fork above TASK_FORK_MAX_EVENTS with fallback summary + parent read_own_chat recall, while fg-handoff keeps forking', async (t) => {
@@ -1817,4 +1838,265 @@ test('handoffForeground handoffCutSeq edge cases: Turn 1 without turn/end cuts a
   dmE.session.seq = null
   const taskNullSeq = await envE.rt.startTask('dm-a', { title: 'Null seq task', brief: 'Check coercion' }, execOf(dmE), { taskForkMaxEvents: 0 })
   assert.deepEqual(taskNullSeq.inheritedSegments, [{ sessionId: 'dm-a', throughSeq: 1 }], 'null session.seq must fall back to snapshotEvents instead of coercing to 0 (-1)')
+})
+
+test('settled fg-handoff tasks archive their old foreground Session without losing task metadata (#2374)', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const bot = env.rt.botOf('a')
+
+  // Three successive foreground handoffs: completed, stopped-while-running (archived after idle), and failed.
+  const firstSid = env.rt.chatOf(bot.id)
+  const firstAgent = env.agentMap.get(firstSid)
+  firstAgent.status = 'running'
+  env.rt.state.closedCards[firstSid] = { card1: 'answered' }
+  await env.emit(firstSid, 'turn/start', { turn: 1 })
+  const secondSid = await env.rt.handoffForeground(bot, firstSid, [])
+  const task1 = bot.tasks.find(item => item.sessionId === firstSid)
+  assert.equal(task1?.origin, 'fg-handoff')
+  assert.equal(env.archivedSessions.length, 0, 'active fg-handoff session must not archive before settling')
+
+  // Complete task 1 while idle -> archives firstSid immediately while keeping task1 + metadata in bot.tasks[].
+  firstAgent.session.events.push({ type: 'assistant/message', seq: 1, time: 10, data: { message: { role: 'assistant', content: [{ type: 'text', text: 'First handoff done.' }] } } })
+  firstAgent.status = 'idle'
+  await env.emit(firstSid, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await waitFor(() => task1.status === 'completed' && env.archivedSessions.some(item => item.sid === firstSid))
+  assert.deepEqual(env.archivedSessions.map(item => item.sid), [firstSid])
+  assert.equal(env.archivedSessions[0].opts, undefined, 'fg-handoff archival must let DSH enforce session-activity checks without stopActivity')
+  assert.equal(bot.tasks.some(item => item.id === task1.id), true, 'settled fg-handoff task stays in bot.tasks[]')
+  assert.deepEqual(env.rt.state.closedCards[firstSid], { card1: 'answered' }, 'settled fg-handoff archival preserves task metadata until pruning')
+
+  // Second handoff: stopped while still running -> defers until idle, then archives once.
+  const secondAgent = env.agentMap.get(secondSid)
+  secondAgent.status = 'running'
+  await env.emit(secondSid, 'turn/start', { turn: 1 })
+  for (const msg of secondAgent.followups.splice(0)) {
+    await env.emit(secondSid, 'user/message', { source: msg.source, content: msg.content })
+  }
+  const thirdSid = await env.rt.handoffForeground(bot, secondSid, [])
+  const task2 = bot.tasks.find(item => item.sessionId === secondSid)
+  assert.equal((await env.callApi('bot-stop-task', { botId: bot.id, taskId: task2.id })).ok, true)
+  assert.equal(env.archivedSessions.some(item => item.sid === secondSid), false, 'running stopped fg-handoff must wait until idle before archiving')
+  await env.emit(secondSid, 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: secondAgent.cancelled[0] } })
+  secondAgent.status = 'idle'
+  env.ctx.emit('agent/status', { agent: secondAgent, status: 'idle' })
+  await waitFor(() => env.archivedSessions.some(item => item.sid === secondSid))
+  assert.deepEqual(env.archivedSessions.map(item => item.sid), [firstSid, secondSid])
+
+  // Third handoff: fails while a transient archive error occurs -> retries and archives, leaving latest foreground unarchived.
+  const thirdAgent = env.agentMap.get(thirdSid)
+  thirdAgent.status = 'running'
+  await env.emit(thirdSid, 'turn/start', { turn: 1 })
+  for (const msg of thirdAgent.followups.splice(0)) {
+    await env.emit(thirdSid, 'user/message', { source: msg.source, content: msg.content })
+  }
+  const fourthSid = await env.rt.handoffForeground(bot, thirdSid, [])
+  const task3 = bot.tasks.find(item => item.sessionId === thirdSid)
+  const origArchive = env.ctx.workspaceRegistry.archiveSession
+  let failedOnce = false
+  env.ctx.workspaceRegistry.archiveSession = async (id, opts) => {
+    if (id === thirdSid && !failedOnce) {
+      failedOnce = true
+      throw new Error('Temporary archive error')
+    }
+    return origArchive(id, opts)
+  }
+  thirdAgent.status = 'idle'
+  await env.emit(thirdSid, 'turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'boom' } } })
+  await waitFor(() => task3.status === 'failed' && env.archivedSessions.some(item => item.sid === thirdSid), 5000)
+  assert.equal(failedOnce, true)
+  assert.deepEqual(env.archivedSessions.map(item => item.sid), [firstSid, secondSid, thirdSid])
+  assert.equal(env.rt.chatOf(bot.id), fourthSid)
+  assert.equal(env.archivedSessions.some(item => item.sid === fourthSid), false, 'current foreground session stays unarchived')
+
+  // Later pruning past MAX_SETTLED_TASKS still migrates schedules and cleans metadata without archiving firstSid a second time.
+  const movedOnPrune = []
+  const origMoveSchedules = env.rt.moveSchedules
+  env.rt.moveSchedules = async (fromId, toId) => {
+    movedOnPrune.push({ fromId, toId })
+    return origMoveSchedules?.(fromId, toId)
+  }
+  bot.tasks.push(...settledTasks(50))
+  const trigger = await env.rt.startTask(fourthSid, { title: 'Trigger prune', brief: 'Prune old task' }, execOf(env.agentMap.get(fourthSid)))
+  assert.equal((await env.callApi('bot-stop-task', { botId: bot.id, taskId: trigger.id })).ok, true)
+  await waitFor(() => !bot.tasks.some(item => item.id === task1.id))
+  assert.equal(movedOnPrune.some(item => item.fromId === firstSid && item.toId === fourthSid), true, 'pruning an already-archived fg-handoff session still migrates any schedules')
+  assert.equal(env.archivedSessions.filter(item => item.sid === firstSid).length, 1, 'already-archived fg-handoff session is not archived twice on prune')
+  assert.equal(env.rt.state.closedCards[firstSid], undefined, 'pruning still cleans up closedCards of an already-archived fg-handoff session')
+})
+
+test('fg-handoff that settles while another handoff is in flight archives once the handoff completes (#2374)', async (t) => {
+  let releaseSecondFork
+  let forkCount = 0
+  const env = await startEnv({
+    forkImpl: async (_opts, next) => {
+      forkCount += 1
+      if (forkCount === 2) {
+        await new Promise((resolve) => { releaseSecondFork = resolve })
+      }
+      return next()
+    },
+  })
+  t.after(env.stop)
+  const bot = env.rt.botOf('a')
+  const firstSid = env.rt.chatOf(bot.id)
+  const firstAgent = env.agentMap.get(firstSid)
+  firstAgent.status = 'running'
+  await env.emit(firstSid, 'turn/start', { turn: 1 })
+  const secondSid = await env.rt.handoffForeground(bot, firstSid, [])
+  const task1 = bot.tasks.find(item => item.sessionId === firstSid)
+
+  // Start second handoff and pause it mid-fork so handoffing.has(bot.id) is true.
+  const secondAgent = env.agentMap.get(secondSid)
+  secondAgent.status = 'running'
+  await env.emit(secondSid, 'turn/start', { turn: 1 })
+  const secondHandoff = env.rt.handoffForeground(bot, secondSid, [])
+  await waitFor(() => typeof releaseSecondFork === 'function')
+
+  // Settle task 1 while handoff 2 is in flight -> archival must defer.
+  firstAgent.status = 'idle'
+  await env.emit(firstSid, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await waitFor(() => task1.status === 'completed')
+  assert.equal(env.archivedSessions.some(item => item.sid === firstSid), false, 'archival defers while another handoff is in flight')
+
+  // Release handoff 2 -> task 1's old session archives automatically once handoff 2 finishes.
+  releaseSecondFork()
+  await secondHandoff
+  await waitFor(() => env.archivedSessions.some(item => item.sid === firstSid))
+  assert.deepEqual(env.archivedSessions.map(item => item.sid), [firstSid])
+})
+
+test('stopping an idle fg-handoff task with a running shell job archives once the job is killed (#2374)', async (t) => {
+  let jobAlive = true
+  const killed = []
+  const env = await startEnv({
+    services: {
+      jobs: {
+        list: sid => (jobAlive && sid === 'dm-a' ? [{ id: 'job-1', status: 'running' }] : []),
+        kill: (jobId, sid, reason) => {
+          killed.push({ jobId, sid, reason })
+          jobAlive = false
+        },
+      },
+    },
+  })
+  t.after(env.stop)
+  const bot = env.rt.botOf('a')
+  const firstSid = env.rt.chatOf(bot.id)
+  const firstAgent = env.agentMap.get(firstSid)
+  firstAgent.status = 'running'
+  await env.emit(firstSid, 'turn/start', { turn: 1 })
+  await env.rt.handoffForeground(bot, firstSid, [])
+  const task1 = bot.tasks.find(item => item.sessionId === firstSid)
+  // Agent finishes its turn and goes idle while its background shell job is still running.
+  firstAgent.status = 'idle'
+  env.rt.live.delete(firstSid)
+
+  assert.equal((await env.callApi('bot-stop-task', { botId: bot.id, taskId: task1.id })).ok, true)
+  assert.equal(killed.length, 1)
+  await waitFor(() => env.archivedSessions.some(item => item.sid === firstSid))
+  assert.deepEqual(env.archivedSessions.map(item => item.sid), [firstSid])
+})
+
+test('rejected foreground handoff save under a held lock never archives the Session still listed as foreground in state.json (#2374)', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const bot = env.rt.botOf('a')
+  const firstSid = env.rt.chatOf(bot.id)
+  const firstAgent = env.agentMap.get(firstSid)
+  firstAgent.status = 'running'
+  await env.emit(firstSid, 'turn/start', { turn: 1 })
+  assert.equal(env.rt.teamWriteAccess(), 'locked')
+
+  // Simulate EACCES on state.json writes while the team lock stays held.
+  const origSave = env.rt.save
+  let failSave = true
+  env.rt.save = async (opts) => {
+    if (failSave) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+    return origSave(opts)
+  }
+
+  const opId = 'op-rejected-save-2374'
+  await assert.rejects(
+    () => env.rt.moveForegroundToBackground({ botId: bot.id, operationId: opId }),
+    /EACCES/,
+  )
+  const onDiskBefore = JSON.parse(readFileSync(env.rt.statePath, 'utf8'))
+  assert.equal(onDiskBefore.bots.a.sessionId, firstSid, 'state.json still lists dm-a as foreground after rejected save')
+  assert.equal(env.rt.teamWriteAccess(), 'locked', 'team lock remains held')
+
+  // Stopping the in-memory task also fails to save; when the old agent becomes idle, dm-a must NOT archive.
+  const task1 = bot.tasks.find(item => item.sessionId === firstSid)
+  assert.ok(task1 !== undefined)
+  await assert.rejects(
+    () => env.rt.stopTask(bot.id, task1.id),
+    /EACCES/,
+  )
+  await env.emit(firstSid, 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: firstAgent.cancelled[0] } })
+  firstAgent.status = 'idle'
+  env.ctx.emit('agent/status', { agent: firstAgent, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(env.archivedSessions.some(item => item.sid === firstSid), false, 'unsaved handoff must not archive dm-a while state.json still lists it as foreground')
+
+  // Even if state.json becomes writable again, dm-a stays unarchived until the handoff itself is durably saved.
+  failSave = false
+  env.ctx.emit('agent/status', { agent: firstAgent, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(env.archivedSessions.some(item => item.sid === firstSid), false, 'dm-a stays unarchived until the rejected handoff is saved durably')
+
+  // Retrying the same operationId finishes saving the handoff durably -> now dm-a archives cleanly.
+  const retried = await env.rt.moveForegroundToBackground({ botId: bot.id, operationId: opId })
+  assert.equal(retried.moved, true)
+  const onDiskAfter = JSON.parse(readFileSync(env.rt.statePath, 'utf8'))
+  assert.equal(onDiskAfter.bots.a.sessionId, retried.sessionId, 'state.json now durably lists the new foreground session')
+  await waitFor(() => env.archivedSessions.some(item => item.sid === firstSid))
+  assert.deepEqual(env.archivedSessions.map(item => item.sid), [firstSid])
+})
+
+test('automatic foreground handoff recovered by journal replay clears unsaved guard and archives old Session once settled (#2374)', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const bot = env.rt.botOf('a')
+  const firstSid = env.rt.chatOf(bot.id)
+  const firstAgent = env.agentMap.get(firstSid)
+  firstAgent.status = 'running'
+  await env.emit(firstSid, 'turn/start', { turn: 1 })
+
+  const origSave = env.rt.save
+  let failSave = true
+  env.rt.save = async (opts) => {
+    if (failSave && bot.sessionId !== firstSid) {
+      throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+    }
+    return origSave(opts)
+  }
+
+  // Automatic handoff (no operationId) with one held input rejects on save and defers input to replay journal.
+  await assert.rejects(
+    () => env.rt.handoffForeground(bot, firstSid, [{
+      msg: { id: 'held-auto-2374', content: [{ type: 'text', text: 'follow-up after rejected auto handoff' }], source: { kind: 'user', rpcId: 'rpc-auto-2374' } },
+      target: 'next-turn',
+    }]),
+    /EACCES/,
+  )
+  const onDiskBefore = JSON.parse(readFileSync(env.rt.statePath, 'utf8'))
+  assert.equal(onDiskBefore.bots.a.sessionId, firstSid, 'state.json still lists dm-a before replay saves')
+  assert.equal(env.archivedSessions.length, 0)
+
+  // Allow writes and let scheduled journal replay save the new foreground and deliver the held input.
+  failSave = false
+  await waitFor(() => {
+    const disk = JSON.parse(readFileSync(env.rt.statePath, 'utf8'))
+    return disk.bots.a.sessionId !== firstSid && (env.rt.state.pendingHandoffInputs?.length ?? 0) === 0
+  }, 3000)
+
+  // Stop and settle the old background task -> dm-a must now archive cleanly.
+  const task1 = bot.tasks.find(item => item.sessionId === firstSid)
+  assert.ok(task1 !== undefined)
+  assert.equal((await env.callApi('bot-stop-task', { botId: bot.id, taskId: task1.id })).ok, true)
+  await env.emit(firstSid, 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: firstAgent.cancelled[0] } })
+  firstAgent.status = 'idle'
+  env.ctx.emit('agent/status', { agent: firstAgent, status: 'idle' })
+  await waitFor(() => env.archivedSessions.some(item => item.sid === firstSid))
+  assert.deepEqual(env.archivedSessions.map(item => item.sid), [firstSid])
 })

@@ -21,6 +21,7 @@ import {
   ensureProfileDir,
   isLocalAgentRoute,
   isValidProfileId,
+  MODES,
   profileRoute,
   signInFor,
   signedInFor,
@@ -35,7 +36,13 @@ import { findEngineExecutable, findExecutable, probeEnv, probeSignIn, probeVersi
 const SIGNED_IN_TTL_MS = 60_000
 const SIGNED_IN_RETRY_MS = 20_000
 const VERSION_FAIL_TTL_MS = 30_000
+// DSH's harness-level schedule tools the loopback MCP may carry; DS Bot's own
+// guards (this_session target, no background-task scheduling) still apply when
+// the bridged call executes.
+const BRIDGED_SCHEDULE_TOOLS = ['schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit']
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
+const FORBIDDEN_WINDOW_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const safeWindowKey = value => typeof value === 'string' && value !== '' && !FORBIDDEN_WINDOW_KEYS.has(value)
 
 export function parseCliSemver(raw) {
   if (typeof raw !== 'string') return undefined
@@ -66,8 +73,38 @@ export function presetOf(rt, sessionId) {
   const room = rt.roomOf(rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId)
   // Approval review is DS Bot's own policy, not a sandbox preset: the Session
   // runs on workspace-write while the review policy does the asking.
-  const permission = room?.permission ?? bot?.permission ?? rt.permissionCatalog?.()?.defaultPreset ?? 'workspace-write'
+  const permission = room?.permission ?? bot?.permission
+    // A Session with no Bot whose preset cannot be read runs read-only: the
+    // profile default may grant more than the Session's own settings allow.
+    ?? (bot === undefined && room === undefined ? ownPresetOf(rt, sessionId) ?? 'read-only' : undefined)
+    ?? rt.permissionCatalog?.()?.defaultPreset ?? 'workspace-write'
   return permission === 'review' ? 'workspace-write' : permission
+}
+
+// A Session with no Bot that runs read-only, by its own preset or that fallback,
+// holds it only if the CLI takes the mode, so its turns need the mode.
+function requiredPresetOf(rt, sessionId) {
+  const bot = rt.botOf(rt.selfOf(sessionId))
+  const room = rt.roomOf(rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId)
+  return bot === undefined && room === undefined && presetOf(rt, sessionId) === 'read-only' ? 'read-only' : undefined
+}
+
+// A Session with no Bot keeps the preset the user picked on it in DSH, read as
+// the sandbox it writes through. Full access that still asks (Auto review)
+// runs on the workspace sandbox, so the CLI's prompts reach DSH's approval.
+function ownPresetOf(rt, sessionId) {
+  const service = rt.ctx?.get?.('permissionPresets')
+  const session = rt.ctx?.get?.('agents')?.get?.(sessionId)?.session
+  if (service === undefined || session === undefined) return undefined
+  let spec
+  try {
+    spec = service.resolve(service.current(session))
+  } catch {
+    // A custom knob mix resolves to no preset: presetOf then runs read-only.
+    return undefined
+  }
+  if (MODES[spec?.sandbox] === undefined) return undefined
+  return spec.sandbox === 'danger-full-access' && spec.approval !== 'never' ? 'workspace-write' : spec.sandbox
 }
 
 const spawnEngine = (kind, route, spec) => (kind === 'acp' ? new AcpEngine(route, spec, { findExecutable })
@@ -76,15 +113,24 @@ const spawnEngine = (kind, route, spec) => (kind === 'acp' ? new AcpEngine(route
 
 export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersion: checkVersion = probeVersion, now = Date.now } = {}) {
   const { ctx, state } = rt
+  const ownOf = (object, key) => (typeof rt.own === 'function'
+    ? rt.own(object, key)
+    : (object != null && Object.hasOwn(object, key) ? object[key] : undefined))
   // state.localAgents is replaced by the state load after install; read it
   // each time instead of holding the pre-load object.
   const store = () => {
-    const live = state.localAgents ??= { custom: [], profiles: [], retiredProfiles: [], sessions: {} }
+    const live = state.localAgents ??= { custom: [], profiles: [], retiredProfiles: [], sessions: {}, windows: {} }
     live.custom ??= []
     live.profiles ??= []
     live.retiredProfiles ??= []
     live.sessions ??= {}
+    if (!live.windows || typeof live.windows !== 'object' || Array.isArray(live.windows)) live.windows = {}
     return live
+  }
+  const dropPersistedWindows = (route) => {
+    if (!safeWindowKey(route)) return
+    const windows = store().windows
+    if (Object.hasOwn(windows, route)) delete windows[route]
   }
 
   const customAgents = () => store().custom
@@ -287,6 +333,25 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       void rt.save().catch(() => {})
     },
     recordUsage: entry => rt.recordUsage?.(entry),
+    savedWindow: (route, model) => {
+      if (!safeWindowKey(route) || !safeWindowKey(model)) return undefined
+      const byRoute = ownOf(store().windows, route)
+      if (!byRoute || typeof byRoute !== 'object' || Array.isArray(byRoute)) return undefined
+      return ownOf(byRoute, model)
+    },
+    saveWindow: (route, model, size) => {
+      if (!safeWindowKey(route) || !safeWindowKey(model)) return
+      const windows = store().windows
+      let byRoute = ownOf(windows, route)
+      if (!byRoute || typeof byRoute !== 'object' || Array.isArray(byRoute)) {
+        byRoute = Object.create(null)
+        windows[route] = byRoute
+      }
+      if (ownOf(byRoute, model) === size) return
+      byRoute[model] = size
+      rt.contextRuntime?.clearWindowCache?.()
+      void rt.save().catch(() => {})
+    },
     // A change that rides along with the next save: the CLI reports its context on
     // every model call.
     patchRecord: (sessionId, patch) => {
@@ -294,6 +359,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       if (record !== undefined) Object.assign(record, patch)
     },
     presetFor: sessionId => presetOf(rt, sessionId),
+    requiredPresetFor: sessionId => requiredPresetOf(rt, sessionId),
     freshMemoryView: sessionId => rt.freshMemoryView?.(sessionId),
     onCompaction: (sessionId, info) => {
       rt.contextRuntime?.bumpEpoch(sessionId, info?.reason ?? 'cli-compaction')
@@ -313,11 +379,15 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     },
     probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-probe-')),
     toolsFor: (options, sessionId = options?.sessionId) => {
-      // Only DS Bot's own team tools cross the bridge; the CLI keeps its own.
+      // DS Bot's own team tools cross the bridge; the CLI keeps its own. DSH's
+      // schedule tools ride along too: they are not team tools (they belong to the
+      // harness preset), but without them the CLI finds no scheduling tool in the
+      // MCP catalog at all and falls back on its own native scheduler — invisible
+      // to the user's team — exactly what the bridge instructions forbid.
       // Read live scoped schemas from the active Agent when available so
       // `notifications/tools/list_changed` immediately serves fresh tools/list
       // without waiting for the next adapter.stream() turn.
-      const names = new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action'])
+      const names = new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action', ...BRIDGED_SCHEDULE_TOOLS])
       const liveAgent = sessionId === undefined ? undefined : ctx.get?.('agents')?.get?.(sessionId)
       const schemas = liveAgent !== undefined && typeof ctx.tools?.schemas === 'function'
         ? ctx.tools.schemas(liveAgent)
@@ -364,10 +434,15 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     prevSecretsChanged?.()
     if (!disposed) void adapter.secretsChanged?.().catch(() => {})
   }
+  const offAdopted = rt.onAdopted?.(() => {
+    adapter.dropWindows()
+    rt.contextRuntime?.clearWindowCache?.()
+  })
   // The callback returns the disposer: running adapter.dispose() inside the
   // setup would leave the adapter disposed from the moment it installs.
   ctx.effect(() => async () => {
     disposed = true
+    offAdopted?.()
     for (const entry of found.values()) {
       entry.versionAbort?.abort()
       entry.signInAbort?.abort()
@@ -401,11 +476,54 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     return bot !== undefined && localAgentOf(bot) !== undefined
   }
 
+  // Honest execution boundaries for the coordination scheduler (`dsh-adapter.js`):
+  // local CLIs own their internal tool loop, cannot be mid-turn forked to background,
+  // serialize per CLI session, and require exclusive workspace access unless isolated.
+  const localAgentCapability = (botOrId) => {
+    const bot = typeof botOrId === 'string'
+      ? (rt.botOf?.(botOrId) ?? rt.botOf?.(rt.selfOf?.(botOrId)))
+      : botOrId
+    const ref = localAgentOf(bot)
+    if (ref === undefined) {
+      return {
+        isLocalAgent: false,
+        route: null,
+        engineKind: null,
+        executionKind: 'dsh',
+        supportsD1D4: true,
+        supportsSteer: true,
+        serialPerSession: false,
+        allowForkHandoff: true,
+        exclusiveWorkspace: false,
+        cwdPerProcess: false,
+      }
+    }
+    const route = splitRef(ref)?.provider ?? null
+    const baseRoute = route ? splitProfileRoute(route).baseRoute : null
+    const spec = baseRoute ? engineSpecOf(baseRoute, customAgents()) : undefined
+    const engineKind = spec?.kind ?? null
+    // Codex (`turn/steer`) and Claude Code (`stream-json` stdin) accept mid-turn steer;
+    // ACP engines process one prompt at a time and queue follow-ups as the next turn.
+    const supportsSteer = engineKind === 'codex' || engineKind === 'claude'
+    return {
+      isLocalAgent: true,
+      route,
+      engineKind,
+      executionKind: 'local_cli',
+      supportsD1D4: false,
+      supportsSteer,
+      serialPerSession: true,
+      allowForkHandoff: false,
+      exclusiveWorkspace: true,
+      cwdPerProcess: spec?.cwdPerProcess === true,
+    }
+  }
+
   // ---------------------------------------------------------------------------
-  // approve_agent_action: served only to abot sessions; the CLI's permission
-  // prompts arrive through it as an ordinary approval card. It stays off
-  // rt.teamTools (the catalog every Bot gets) and joins the scope only for a
-  // local-agent Bot.
+  // approve_agent_action: the CLI's permission prompts arrive through it as an
+  // ordinary approval card. It stays off rt.teamTools (the catalog every Bot
+  // gets): it joins a local-agent Bot's scope, and is global below for every
+  // other Session on a local route.
 
   rt.localAgentTools = [defineTool({
     name: 'approve_agent_action',
@@ -437,6 +555,16 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       return JSON.stringify({ decision: outcome === 'allowed-once' ? 'allow' : 'deny' })
     },
   })]
+
+  // Any Session can pick a local route, but a Bot's scope is the only one
+  // tools.js gives approve_agent_action. Every other Session gets it globally
+  // on the steps that run on a local route, so its CLI's prompts are asked.
+  const tools = ctx.get?.('tools')
+  if (typeof tools?.register === 'function') {
+    ctx.effect(() => tools.register(rt.localAgentTools[0], {
+      when: ({ agent, modelSelection }) => isLocalAgentRoute(modelSelection?.provider) && rt.isBotSession?.(agent?.session?.id) !== true,
+    }), 'ds-bot: local agent approvals')
+  }
 
   // ---------------------------------------------------------------------------
   // The Settings page's endpoints.
@@ -546,15 +674,27 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
         const entry = store().custom.find(agent => agent.id === body.id)
         if (entry === undefined) throw new Error('Unknown agent')
         const clean = validateCustom({ name: body.name ?? entry.name, command: body.command ?? entry.command, args: body.args ?? entry.args })
+        const route = customRoute(entry.id)
+        const launchChanged = clean.command !== entry.command || JSON.stringify(clean.args) !== JSON.stringify(entry.args)
         Object.assign(entry, clean)
-        adapter.dropModelCache(customRoute(entry.id))
+        adapter.dropModelCache(route)
+        if (launchChanged) {
+          dropPersistedWindows(route)
+          adapter.dropWindows(route)
+          rt.contextRuntime?.clearWindowCache?.()
+        }
         await rt.save()
-        return { ...entry, route: customRoute(entry.id) }
+        return { ...entry, route }
       }
       case 'local-agent-remove': {
         const at = store().custom.findIndex(agent => agent.id === body.id)
         if (at === -1) throw new Error('Unknown agent')
-        store().custom.splice(at, 1)
+        const [removed] = store().custom.splice(at, 1)
+        const route = customRoute(removed.id)
+        dropPersistedWindows(route)
+        adapter.dropModelCache(route)
+        adapter.dropWindows(route)
+        rt.contextRuntime?.clearWindowCache?.()
         applyRoutes()
         await rt.save()
         return customView()
@@ -606,6 +746,9 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
         if (clean.env !== undefined && Object.keys(clean.env).length > 0) entry.env = clean.env
         else delete entry.env
         if (configChanged) {
+          dropPersistedWindows(route)
+          adapter.dropWindows(route)
+          rt.contextRuntime?.clearWindowCache?.()
           await adapter.closeRoute(route, 'the local agent configuration changed', { code: 'LOCAL_AGENT_EXIT' })
           if (dirChanged) clearRouteSessions(route)
           clearProfileProbe(route)
@@ -622,6 +765,9 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
         store().profiles.splice(index, 1)
         const retired = store().retiredProfiles
         if (!retired.includes(route)) retired.push(route)
+        dropPersistedWindows(route)
+        adapter.dropWindows(route)
+        rt.contextRuntime?.clearWindowCache?.()
         clearProfileProbe(route)
         await adapter.closeRoute(route, 'the local agent profile was removed', { code: 'LOCAL_AGENT_MISSING' })
         clearRouteSessions(route)
@@ -684,6 +830,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
 
   Object.assign(rt, {
     isLocalAgentRoute, isLocalAgentRef, engineOf, engineOfBot, localAgentOf, isLocalAgentSession,
+    localAgentCapability,
     localAgentRoutes: allRoutes, localAgentsEndpoint, localAgentModels,
     isLocalAgentAvailable: route => registeredRoutes.has(route),
     localAgentSupportsFork,

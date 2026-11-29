@@ -64,24 +64,40 @@ export const SPRING_LEAD = springEasing(784, 48.2)
 export const SPRING_TRAIL = springEasing(289, 29.2)
 // Critically damped layout glide (ω≈31.6, ζ=1) for sidebar row reordering.
 export const SPRING_GLIDE = springEasing(1000, 63)
-// A highlight that follows the keyboard and pointer down a list keeps up on stiffer
-// edges (ω=30 and ω=20).
-export const QUICK_EDGES = { lead: springEasing(900, 51), trail: springEasing(400, 34) }
+// Critically damped pane slide (ω=28, ζ=1, zero overshoot) for bounded edge surfaces
+// like the left sidebar and conversation margins (#2412).
+export const SPRING_SLIDE = springEasing(784, 56)
+// A highlight that follows the keyboard and pointer down a list shares SPRING_SLIDE
+// (ω=28, ζ=1): critically damped so equal-height rows glide without stretching or
+// layout height writes, and paced so multi-row moves stay under one row per 60Hz frame
+// without stroboscopic gaps.
+export const QUICK_EDGES = { lead: SPRING_SLIDE, trail: SPRING_SLIDE }
 
 export const spring = (curve, ...properties) => properties.map(property => `${property} ${curve.duration}ms ${curve.easing}`).join(',')
 
 // Springs stepped once per frame. A new target keeps the current velocity, so a thumb
-// that is sent somewhere else mid-move turns smoothly instead of starting over. Each
+// or pane sent somewhere else mid-move turns smoothly instead of starting over. Each
 // frame covers the whole time since the last one, like a CSS transition, so a busy
-// page delays the thumb instead of slowing it down.
-function liveSprings(apply) {
+// page delays the move instead of slowing it down.
+export function liveSprings(apply) {
   const values = new Map()
   const current = {}
   let frame = 0
   let last = 0
+  let fresh = false
+  const cancel = () => {
+    if (frame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame)
+    frame = 0
+    fresh = false
+  }
   const step = (now) => {
-    const dt = Math.min(0.5, Math.max(0.001, (now - last) / 1000))
-    last = now
+    const stamp = Number.isFinite(now) ? now : performance.now()
+    const elapsed = (stamp - last) / 1000
+    // Chromium's rAF timestamp is the VSync start time, which can predate the input
+    // event's performance.now(); avoid stalling the first frame at 1ms when starting from rest.
+    const dt = Math.min(0.5, fresh && elapsed < 0.004 ? 1 / 60 : Math.max(0.001, elapsed))
+    fresh = false
+    last = stamp
     const steps = Math.ceil(dt * 240)
     const h = dt / steps
     let moving = false
@@ -93,8 +109,8 @@ function liveSprings(apply) {
       if (Math.abs(value.x - value.to) < 0.05 && Math.abs(value.v) < 1) { value.x = value.to; value.v = 0 } else moving = true
       current[key] = value.x
     }
-    apply(current)
     frame = moving ? requestAnimationFrame(step) : 0
+    apply(current, moving)
   }
   return {
     target: () => {
@@ -103,18 +119,30 @@ function liveSprings(apply) {
       for (const [key, value] of values) out[key] = value.to
       return out
     },
+    current: () => (values.size ? { ...current } : null),
+    isRunning: () => frame !== 0,
+    seed(initial) {
+      cancel()
+      for (const [key, x] of Object.entries(initial)) {
+        const value = values.get(key)
+        if (value) { value.x = x; value.v = 0; value.to = x }
+        else values.set(key, { x, v: 0, to: x, k: 0, c: 0 })
+        current[key] = x
+      }
+    },
     set(targets, curves, jump) {
+      const immediate = jump || typeof requestAnimationFrame !== 'function'
       for (const [key, to] of Object.entries(targets)) {
         const value = values.get(key)
         const { stiffness: k, damping: c } = curves[key]
-        if (!value || jump) { values.set(key, { x: to, v: 0, to, k, c }); current[key] = to }
+        if (!value || immediate) { values.set(key, { x: to, v: 0, to, k, c }); current[key] = to }
         else Object.assign(value, { to, k, c })
       }
-      if (jump) { cancelAnimationFrame(frame); frame = 0; apply(current); return }
-      if (!frame) { last = performance.now(); frame = requestAnimationFrame(step) }
+      if (immediate) { cancel(); apply(current, false); return }
+      if (!frame) { fresh = true; last = performance.now(); frame = requestAnimationFrame(step) }
     },
-    reset: () => { values.clear(); for (const key of Object.keys(current)) delete current[key]; cancelAnimationFrame(frame); frame = 0 },
-    stop: () => { cancelAnimationFrame(frame); frame = 0 },
+    reset: () => { values.clear(); for (const key of Object.keys(current)) delete current[key]; cancel() },
+    stop: cancel,
   }
 }
 
@@ -133,20 +161,33 @@ export function useGlide(key, { axis = 'x', selector = CHOSEN, lead = SPRING_LEA
   const thumb = useRef(null)
   const own = useRef(null)
   if (own.current === null) {
+    // Round to 0.01px so IEEE-754 noise (e.g. 36.00000000000003) does not trigger
+    // redundant width/height layout writes while an equal-size thumb glides.
+    const px = value => `${Math.round(Math.max(0, value) * 100) / 100}px`
     own.current = {
-      key: undefined, syncKey: undefined, axis, node: null, observer: null,
+      key: undefined, syncKey: undefined, axis, node: null, observer: null, thumbNode: null, lastW: '', lastH: '',
       springs: liveSprings((values) => {
         const knob = thumb.current
         if (!knob) return
-        const currentAxis = own.current.axis
+        const state = own.current
+        if (state.thumbNode !== knob) { state.thumbNode = knob; state.lastW = ''; state.lastH = '' }
+        const currentAxis = state.axis
         if (currentAxis === 'both') {
           knob.style.transform = `translate3d(${values.x0}px,${values.y0}px,0)`
-          knob.style.width = `${Math.max(0, values.x1 - values.x0)}px`
-          knob.style.height = `${Math.max(0, values.y1 - values.y0)}px`
+          const width = px(values.x1 - values.x0)
+          const height = px(values.y1 - values.y0)
+          if (width !== state.lastW) { state.lastW = width; knob.style.width = width }
+          if (height !== state.lastH) { state.lastH = height; knob.style.height = height }
           return
         }
         knob.style.transform = currentAxis === 'x' ? `translateX(${values.start}px)` : `translateY(${values.start}px)`
-        knob.style[currentAxis === 'x' ? 'width' : 'height'] = `${Math.max(0, values.end - values.start)}px`
+        const size = px(values.end - values.start)
+        if (currentAxis === 'x') {
+          if (size !== state.lastW) { state.lastW = size; knob.style.width = size }
+        } else if (size !== state.lastH) {
+          state.lastH = size
+          knob.style.height = size
+        }
       }),
     }
   }
@@ -161,16 +202,20 @@ export function useGlide(key, { axis = 'x', selector = CHOSEN, lead = SPRING_LEA
     if (!chosen) { knob.dataset.hidden = ''; return }
     const { springs } = own.current
     const before = springs.target()
+    const now = springs.current()
     const hidden = knob.dataset.hidden !== undefined
     if (currentAxis === 'both') {
       const x0 = chosen.offsetLeft
       const x1 = x0 + chosen.offsetWidth
       const y0 = chosen.offsetTop
       const y1 = y0 + chosen.offsetHeight
-      if (jump && !hidden && before?.x0 === x0 && before?.x1 === x1 && before?.y0 === y0 && before?.y1 === y1 && container.dataset.glide !== undefined) return
+      const settled = !springs.isRunning() && now?.x0 === x0 && now?.x1 === x1 && now?.y0 === y0 && now?.y1 === y1
+      if (!hidden && before?.x0 === x0 && before?.x1 === x1 && before?.y0 === y0 && before?.y1 === y1 && container.dataset.glide !== undefined && (springs.isRunning() || settled)) return
       delete knob.dataset.hidden
-      const forwardX = before === null || x0 >= before.x0
-      const forwardY = before === null || y0 >= before.y0
+      const refX = now?.x0 ?? before?.x0
+      const refY = now?.y0 ?? before?.y0
+      const forwardX = refX === undefined || x0 >= refX
+      const forwardY = refY === undefined || y0 >= refY
       springs.set(
         { x0, x1, y0, y1 },
         {
@@ -186,9 +231,11 @@ export function useGlide(key, { axis = 'x', selector = CHOSEN, lead = SPRING_LEA
     }
     const start = currentAxis === 'x' ? chosen.offsetLeft : chosen.offsetTop
     const end = start + (currentAxis === 'x' ? chosen.offsetWidth : chosen.offsetHeight)
-    if (jump && !hidden && before?.start === start && before?.end === end && container.dataset.glide !== undefined) return
+    const settled = !springs.isRunning() && now?.start === start && now?.end === end
+    if (!hidden && before?.start === start && before?.end === end && container.dataset.glide !== undefined && (springs.isRunning() || settled)) return
     delete knob.dataset.hidden
-    const forward = before === null || start >= before.start
+    const refStart = now?.start ?? before?.start
+    const forward = refStart === undefined || start >= refStart
     springs.set({ start, end }, forward ? { start: trail, end: lead } : { start: lead, end: trail }, jump || hidden || before === null || reducedMotion())
     container.dataset.glide = ''
   }
@@ -204,6 +251,8 @@ export function useGlide(key, { axis = 'x', selector = CHOSEN, lead = SPRING_LEA
     state.syncKey = syncKey
     if (axisChanged) {
       state.axis = axis
+      state.lastW = ''
+      state.lastH = ''
       state.springs.reset()
       if (thumb.current) {
         thumb.current.style.transform = ''

@@ -514,3 +514,100 @@ test('maybeSendDaily aborts send if user opts out while awaiting schedule lookup
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('diagnostics warn forwards Error.name to telemetry while preserving schema-valid error codes', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-tel-errname-'))
+  const dsh = join(root, 'dsh')
+  const home = join(dsh, 'bot')
+  mkdirSync(home, { recursive: true })
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dsh
+  const ctx = fakeContext()
+  const sent = []
+  const now = Date.parse('2026-11-28T05:00:00Z')
+  const rt = createRuntime(ctx, {
+    home,
+    github: false,
+    diagnosticsFile: false,
+    telemetryUrl: 'http://127.0.0.1:8787/v1/collect',
+    telemetryNow: () => now,
+    telemetryFetch: async (_url, init) => {
+      sent.push(JSON.parse(init.body))
+      return { ok: true, status: 204 }
+    },
+  })
+  t.after(async () => {
+    await ctx.dispose()
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  await rt.telemetry.update({ noticeAccepted: true, usage: false, errors: true })
+  const err = new TypeError("Cannot read properties of null (reading 'startsWith')")
+  err.code = 'gateway/internal'
+  rt.warn('ds-bot: state check failed: %s', err)
+  await new Promise(resolve => setTimeout(resolve, 30))
+
+  const report = sent.find(item => item.type === 'error')
+  assert.ok(report, 'expected error telemetry report')
+  assert.equal(report.error_name, 'TypeError')
+  assert.equal(report.error_code, 'gateway/internal')
+  const validated = validatePayload(report, now)
+  assert.equal(validated.ok, true, validated.error)
+
+  // API-source internal failures also preserve Error.name even when error.code is omitted.
+  const apiErr = new RangeError('out of bounds')
+  rt.noteFailure({ source: 'api', text: `state: ${apiErr.message}`, errorName: apiErr.name, code: apiErr.name, stack: apiErr.stack })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  const apiReport = sent.find(item => item.type === 'error' && item.error_name === 'RangeError')
+  assert.ok(apiReport, 'expected RangeError telemetry report from api noteFailure')
+  assert.equal(apiReport.error_code, undefined)
+  assert.equal(validatePayload(apiReport, now).ok, true)
+})
+
+test('telemetry reads ctx.get("settings") safely on strict Cordis Context, forwards expectedRevision, and propagates mutate failures', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-strict-ctx-'))
+  const env = makeRt(home)
+  try {
+    // Strict Cordis Context throws if `ctx.settings` is accessed directly without inject.
+    Object.defineProperty(env.rt.ctx, 'settings', {
+      configurable: true,
+      get() { throw new Error('cannot get property "settings" without inject') },
+    })
+    let settingsSvc = undefined
+    env.rt.ctx.get = name => (name === 'settings' ? settingsSvc : undefined)
+
+    // Must not throw when settings service is absent.
+    const s0 = env.rt.telemetry.status()
+    assert.equal(s0.dshSessionLogWritable, true)
+    assert.equal('dshSessionLogMaxBytes' in s0, false, 'non-volatile maxBytes is not exposed')
+
+    // When settings service is present, passes expectedRevision and propagates mutate failure without corrupting state.
+    const mutateCalls = []
+    let failNext = false
+    settingsSvc = {
+      writable: true,
+      describe: () => [{ ns: 'session-log-deepseek', revision: 7, value: { enabled: false }, base: { enabled: false }, user: {} }],
+      mutate: async (ns, ops, expectedRevision) => {
+        mutateCalls.push({ ns, ops, expectedRevision })
+        if (failNext) throw Object.assign(new Error('revision conflict'), { code: 'SETTINGS_CONFLICT' })
+      },
+    }
+    const okStatus = await env.rt.telemetry.update({ dshSessionLog: true })
+    assert.equal(okStatus.dshSessionLog, true)
+    assert.deepEqual(mutateCalls, [{ ns: 'session-log-deepseek', ops: [{ op: 'set', path: ['enabled'], value: true }], expectedRevision: 7 }])
+
+    failNext = true
+    await assert.rejects(() => env.rt.telemetry.update({ dshSessionLog: false }), { code: 'SETTINGS_CONFLICT' })
+    assert.equal(env.rt.telemetry.status().dshSessionLog, true, 'failed DSH mutate leaves local dshSessionLog unchanged')
+
+    // Read-only settings profile refuses dshSessionLog writes instead of reporting success.
+    settingsSvc.writable = false
+    assert.equal(env.rt.telemetry.status().dshSessionLogWritable, false)
+    await assert.rejects(() => env.rt.telemetry.update({ dshSessionLog: false }), { code: 'bot/refused' })
+  } finally {
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})

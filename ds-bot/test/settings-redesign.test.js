@@ -107,6 +107,13 @@ function makeStatefulReact() {
   }
 
   const runEffects = () => {
+    for (const [key, cleanup] of [...activeCleanups.entries()]) {
+      if (!effects.has(key)) {
+        cleanup()
+        activeCleanups.delete(key)
+        prevDeps.delete(key)
+      }
+    }
     for (const [key, { fn, deps }] of effects.entries()) {
       if (!depsChanged(prevDeps.get(key), deps)) continue
       activeCleanups.get(key)?.()
@@ -330,7 +337,8 @@ test('SettingsDialog opens on Overview, lists 10 nav groups, and switches discre
     assert.ok(primaryPicker, 'Primary tile selector appears when multiple Main Bots are selected')
     assert.equal(primaryPicker.props['data-value'], 'chief')
 
-    // Deep-linking `dsh` with `plugins:web-search` routes into `Plugins → Engine plugins` and forwards `subTarget: 'web-search'`.
+    // Deep-linking `dsh` with `plugins:web-search` falls back to `Plugins → Engine plugins` when no dedicated `web-search` slot exists,
+    // and routes directly to `Tools → Web search` when Desktop registers `web-search` + `engine-diagnostics`.
     const slotCalls = []
     const dshStub = {
       sections: [{ id: 'plugins', label: 'Plugins' }],
@@ -343,6 +351,60 @@ test('SettingsDialog opens on Overview, lists 10 nav groups, and switches discre
     const sectionCall = slotCalls.find(c => c.name === 'settings.section')
     assert.equal(sectionCall.opts.only, 'plugins')
     assert.equal(sectionCall.props.subTarget, 'web-search')
+
+    const desktopSlotCalls = []
+    const desktopDshStub = {
+      ownWindow: true,
+      pluginSubTarget: true,
+      sections: [
+        { id: 'account', label: 'Account' },
+        { id: 'web-search', label: 'Web search' },
+        { id: 'plugins', label: 'Plugins' },
+        { id: 'engine-diagnostics', label: 'Engine diagnostics' },
+        { id: 'agent-presets', label: 'Agent presets' },
+      ],
+      items: [],
+      renderSlot: (name, props, opts) => { desktopSlotCalls.push({ name, props, opts }); return null },
+    }
+    const accountTree = renderPage('account', null, { dsh: desktopDshStub })
+    const accountNavLabels = findAll(
+      findAll(accountTree, n => n.type === 'nav' && n.props?.className === 'bt-settings-nav')[0],
+      n => n.props?.className === 'bt-settings-label',
+    ).map(textOf)
+    assert.deepEqual(accountNavLabels.slice(0, 3), ['Overview', 'Account', 'General'])
+    assert.deepEqual(accountNavLabels.slice(-2), ['Agent presets', 'About DS Bot'])
+    assert.equal(textOf(findAll(accountTree, n => n.type === 'h2')[0]), 'Account')
+    const accountCall = desktopSlotCalls.find(c => c.name === 'settings.section' && c.opts.only === 'account')
+    assert.ok(accountCall, 'Account renders its settings.section slot')
+    assert.equal(typeof accountCall.props.openModels, 'function', 'Account passes openModels callback')
+
+    desktopSlotCalls.length = 0
+    const legacyAccountTree = renderPage('dsh', 'account', { dsh: desktopDshStub })
+    assert.equal(textOf(findAll(legacyAccountTree, n => n.type === 'h2')[0]), 'Account')
+    assert.ok(desktopSlotCalls.some(c => c.name === 'settings.section' && c.opts.only === 'account'))
+
+    desktopSlotCalls.length = 0
+    const toolsTree = renderPage('dsh', 'plugins:web-search', { dsh: desktopDshStub })
+    assert.equal(textOf(findAll(toolsTree, n => n.type === 'h2')[0]), 'Tools')
+    assert.deepEqual(
+      findAll(anchorsOf(toolsTree), n => n.type === 'button').map(textOf),
+      ['Computer use', 'Browser', 'Web search', 'Capabilities', 'Secrets'],
+    )
+    assert.ok(desktopSlotCalls.some(c => c.name === 'settings.section' && c.opts.only === 'web-search'))
+
+    desktopSlotCalls.length = 0
+    const diagTree = renderPage('plugins', 'diagnostics:shell', { dsh: desktopDshStub })
+    assert.equal(textOf(findAll(diagTree, n => n.type === 'h2')[0]), 'Plugins')
+    const diagCall = desktopSlotCalls.find(c => c.name === 'settings.section' && c.opts.only === 'engine-diagnostics')
+    assert.ok(diagCall, 'Plugins renders engine-diagnostics slot')
+    assert.equal(diagCall.props.subTarget, 'shell')
+    assert.ok(diagCall.props.openToken > 0, 'diagnostics deep link opens Engine diagnostics')
+
+    desktopSlotCalls.length = 0
+    const legacyDiagTree = renderPage('dsh', 'plugins:agent-loop', { dsh: desktopDshStub })
+    assert.equal(textOf(findAll(legacyDiagTree, n => n.type === 'h2')[0]), 'Plugins')
+    const legacyDiagCall = desktopSlotCalls.find(c => c.name === 'settings.section' && c.opts.only === 'engine-diagnostics')
+    assert.equal(legacyDiagCall?.props?.subTarget, 'agent-loop')
 
     // A drilled-down Bot hides the anchors and leads back to Bots.
     const botDetail = renderPage('bots', 'chief')
@@ -751,7 +813,7 @@ test('SettingsTour replays from step 0 without unmounting, ends when search open
     const fallbackTree = drawStandalone({ mode: 'schedules', nonce: 2 })
     const schedLayer = findAll(fallbackTree, n => n.props?.className === 'bt-tour-layer')[0]
     assert.equal(schedLayer.props['data-tour-step'], 'open-plugins')
-    assert.equal(schedLayer.props['aria-label'], 'Turn on Automation tasks in DSH')
+    assert.equal(schedLayer.props['aria-label'], 'Turn on scheduled tasks')
     assert.equal(findAll(fallbackTree, n => n.props?.className === 'bt-tour-spot').length, 1)
     harness.unmount()
   })
@@ -1233,4 +1295,593 @@ test('search names a model by provider when two share a name, and offers no swit
   assert.deepEqual(titles, ['Switch Bots to DeepSeek Chat · Router…'])
   const local = [{ id: 'l', name: 'L', model: 'local-codex-cli/default' }]
   assert.equal(searchHits('deepseek chat', { roster: { bots: local, rooms: [], models } }).filter(hit => hit.kind === 'action').length, 0)
+})
+
+test('searchHits indexes Engine settings subpages when DSH plugins/models sections exist and respects surfaceMode', async () => {
+  const code = await loadBundle("export { searchHits } from './src/client/settings-palette.js'")
+  const mod = { exports: {} }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, () => makeStatefulReact().React)
+  const { searchHits } = mod.exports
+  const roster = { bots: [], rooms: [], models: [] }
+  const dshBot = {
+    ownWindow: true,
+    pluginSubTarget: true,
+    surfaceMode: 'bot',
+    sections: [
+      { id: 'account', label: 'Account' },
+      { id: 'plugins', label: 'Plugins' },
+      { id: 'agent-presets', label: 'Agent presets' },
+    ],
+  }
+  const extra = dshBot.sections.filter(s => s.id !== 'plugins')
+
+  const loopHits = searchHits('agent loop', { roster, extra, dsh: dshBot })
+  assert.ok(loopHits.some(h => h.page === 'plugins' && h.target === 'dsh:agent-loop'), 'Agent loop indexed in settings search')
+
+  const shellHits = searchHits('shell', { roster, extra, dsh: dshBot })
+  assert.ok(shellHits.some(h => h.page === 'plugins' && h.target === 'dsh:shell'), 'Shell indexed in settings search')
+
+  const webHits = searchHits('web search', { roster, extra, dsh: dshBot })
+  assert.ok(webHits.some(h => h.page === 'plugins' && h.target === 'dsh:web-search'), 'Web search indexed in settings search')
+
+  const engPlugHits = searchHits('engine plugins', { roster, extra, dsh: dshBot })
+  assert.ok(engPlugHits.some(h => h.page === 'plugins' && h.target === 'dsh'), 'Engine plugins indexed in settings search')
+
+  const subBotHits = searchHits('subagents', { roster, extra, dsh: dshBot })
+  assert.equal(subBotHits.some(h => h.target === 'dsh:subagent'), false, 'Subagents hidden in Bot mode search')
+
+  // Native DSH Web surface (no ownWindow / pluginSubTarget) keeps Engine plugins root but omits unsupported detail links.
+  const dshNativeWeb = { sections: dshBot.sections }
+  assert.ok(searchHits('engine plugins', { roster, extra, dsh: dshNativeWeb }).some(h => h.page === 'plugins' && h.target === 'dsh'))
+  assert.equal(searchHits('shell', { roster, extra, dsh: dshNativeWeb }).some(h => h.target === 'dsh:shell'), false)
+  assert.equal(searchHits('agent loop', { roster, extra, dsh: dshNativeWeb }).some(h => h.target === 'dsh:agent-loop'), false)
+
+  const dshAgent = { ...dshBot, surfaceMode: 'agent', sections: [...dshBot.sections, { id: 'models', label: 'Models' }] }
+  const subAgentHits = searchHits('subagents', { roster, extra, dsh: dshAgent })
+  assert.ok(subAgentHits.some(h => h.page === 'plugins' && h.target === 'dsh:subagent'), 'Subagents indexed in Classic Agent mode search')
+
+  // DS Bot edits model providers itself; a search for the old DSH page lands on Providers.
+  const advModelsHits = searchHits('advanced settings', { roster, extra, dsh: dshAgent })
+  assert.equal(advModelsHits.some(h => h.target === 'advanced'), false)
+  assert.ok(advModelsHits.some(h => h.page === 'models' && h.id === 'models'), 'Providers found by the old page name')
+
+  const dshDesktop = {
+    ownWindow: true,
+    pluginSubTarget: true,
+    surfaceMode: 'bot',
+    sections: [
+      { id: 'account', label: 'Account' },
+      { id: 'web-search', label: 'Web search' },
+      { id: 'plugins', label: 'Plugins' },
+      { id: 'engine-diagnostics', label: 'Engine diagnostics' },
+      { id: 'agent-presets', label: 'Agent presets' },
+    ],
+  }
+  const desktopExtra = dshDesktop.sections.filter(s => !['account', 'plugins', 'web-search', 'engine-diagnostics'].includes(s.id))
+
+  const accountDesktopHits = searchHits('account', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.ok(accountDesktopHits.some(h => h.page === 'account' && !h.dshId), 'Account indexed as top-level setting')
+  assert.equal(accountDesktopHits.some(h => h.id === 'dsh:account'), false, 'Account not duplicated under Engine')
+  assert.ok(searchHits('账号', { roster, extra: desktopExtra, dsh: dshDesktop }).some(h => h.page === 'account'), 'Chinese Account keyword hits top-level Account')
+  assert.equal(
+    searchHits('account', { roster, extra: desktopExtra, dsh: dshDesktop, pageAvailable: p => p !== 'account' }).some(h => h.page === 'account'),
+    false,
+    'Account search hit respects pageAvailable("account")',
+  )
+
+  const webDesktopHits = searchHits('web search', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.ok(webDesktopHits.some(h => h.page === 'web-search' && !h.target), 'Web search indexed under Tools')
+  assert.equal(webDesktopHits.some(h => h.target === 'dsh:web-search'), false, 'legacy Engine web-search hit omitted when Tools Web search exists')
+
+  const diagDesktopHits = searchHits('engine diagnostics', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.ok(diagDesktopHits.some(h => h.page === 'plugins' && h.target === 'diagnostics'), 'Engine diagnostics indexed under Plugins')
+
+  const invDesktopHits = searchHits('plugin list', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.ok(invDesktopHits.some(h => h.page === 'plugins' && h.target === 'diagnostics:inventory'), 'Plugin list routes to Engine diagnostics inventory')
+
+  const shellDesktopHits = searchHits('shell', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.ok(shellDesktopHits.some(h => h.page === 'plugins' && h.target === 'diagnostics:shell'), 'Shell routes to Engine diagnostics')
+
+  const loopDesktopHits = searchHits('agent loop', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.ok(loopDesktopHits.some(h => h.page === 'plugins' && h.target === 'diagnostics:agent-loop'), 'Agent loop routes to Engine diagnostics')
+
+  const defModelHits = searchHits('default model', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.equal(defModelHits.some(h => h.id === 'engine:default-model'), false, 'duplicate Engine default-model search entry removed')
+
+  const subDesktopBot = searchHits('subagents', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.equal(subDesktopBot.some(h => h.target === 'diagnostics:subagent'), false, 'Subagents hidden in Bot mode search')
+
+  const subDesktopAgent = searchHits('subagents', { roster, extra: desktopExtra, dsh: { ...dshDesktop, surfaceMode: 'agent' } })
+  assert.ok(subDesktopAgent.some(h => h.page === 'plugins' && h.target === 'diagnostics:subagent'), 'Subagents indexed under diagnostics in Classic Agent mode')
+
+  // Respects pageAvailable('plugins') === false symmetrically with models.
+  assert.equal(
+    searchHits('engine plugins', { roster, extra, dsh: dshBot, pageAvailable: p => p !== 'plugins' }).some(h => h.page === 'plugins'),
+    false,
+    'engine plugin hits respect pageAvailable("plugins")',
+  )
+})
+
+test('PrivacyPage displays Saved confirmation when session log upload succeeds and clears stale Saved on subsequent failure', async () => {
+  const code = await loadBundle("export { PrivacyPage } from './src/client/privacy-page.js'")
+  const harness = makeStatefulReact()
+  const mod = { exports: {} }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, () => harness.React)
+  const { PrivacyPage } = mod.exports
+
+  let current = { usage: false, errors: false, noticeAccepted: true, dshSessionLog: false, dshFeedbackTelemetry: false, anonId: 'a1', anonMonth: '2026-11', recentSent: [] }
+  let failNext = false
+  const errors = []
+  const actions = {
+    telemetryStatus: async () => current,
+    telemetryUpdate: async (patch) => {
+      if (failNext) throw new Error('write failed')
+      current = { ...current, ...patch }
+      return current
+    },
+  }
+  const run = p => Promise.resolve(p).catch(err => { errors.push(err.message) })
+  const Section = ({ title, children }) => harness.React.createElement('section', null, title, ...(children ?? []))
+  const Row = ({ label, children }) => harness.React.createElement('div', null, label, ...(children ?? []))
+  const draw = () => harness.render(harness.React.createElement(PrivacyPage, { actions, run, Section, Row }))
+
+  draw()
+  await new Promise(r => setTimeout(r, 0))
+  let tree = draw()
+  const logSwitch = findAll(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Upload Session Log to DeepSeek API')[0]
+  assert.ok(logSwitch)
+  logSwitch.props.onClick()
+  await new Promise(r => setTimeout(r, 0))
+  tree = draw()
+  assert.ok(findAll(tree, n => n.props?.role === 'status' && textOf(n).includes('Saved')).length === 1, 'shows Saved status after toggling session log upload')
+
+  failNext = true
+  findAll(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Upload Session Log to DeepSeek API')[0].props.onClick()
+  await new Promise(r => setTimeout(r, 0))
+  tree = draw()
+  assert.deepEqual(errors, ['write failed'])
+  assert.equal(findAll(tree, n => n.props?.role === 'status' && textOf(n).includes('Saved')).length, 0, 'clears stale Saved status when next save fails')
+  harness.unmount()
+})
+
+test('SettingsDialog passes dsh?.ownWindow to PluginsPage so plugin fallback without dsh keeps all DSH bundles visible while desktop hides disabled ones', async () => {
+  const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
+  await withGlobals(async () => {
+    const prevApp = globalThis.dsBotApp
+    delete globalThis.dsBotApp
+    try {
+      const pluginsView = {
+        managerAvailable: true,
+        slots: { browser: { active: null, desired: null, status: 'idle', choices: [] } },
+        catalog: { offline: false, sources: [], errors: [] },
+        plugins: [
+          {
+            id: 'dsh:@deepseek-ai/dsh-experimental-inspector-profile',
+            name: 'Developer tools',
+            description: 'Web inspector',
+            category: 'dev',
+            slot: null,
+            kind: 'dsh',
+            installed: true,
+            enabled: false,
+            active: false,
+            status: 'inactive',
+            packageName: '@deepseek-ai/dsh-experimental-inspector-profile',
+          },
+          {
+            id: 'dsh:@deepseek-ai/dsh-experimental-liveshare',
+            name: 'Live share',
+            description: 'Active liveshare',
+            category: 'tools',
+            slot: null,
+            kind: 'dsh',
+            installed: true,
+            enabled: true,
+            active: true,
+            status: 'ready',
+            packageName: '@deepseek-ai/dsh-experimental-liveshare',
+          },
+        ],
+      }
+      const mountDialog = async (dsh) => {
+        const harness = makeStatefulReact()
+        const mod = { exports: {} }
+        new Function('module', 'exports', 'require', code)(mod, mod.exports, () => harness.React)
+        const { SettingsDialog } = mod.exports
+        const actions = {
+          openSettings: () => {},
+          closeSettings: () => {},
+          providers: () => Promise.resolve({ available: true, providers: [], revision: 1 }),
+          folders: () => Promise.resolve({ team: '/work' }),
+          pluginsList: () => Promise.resolve(pluginsView),
+        }
+        const draw = () => harness.render(harness.React.createElement(SettingsDialog, {
+          page: 'plugins', id: null, roster: baseRoster, actions, dsh, useUpdate: sel => sel({}),
+        }))
+        draw()
+        await new Promise(r => setTimeout(r, 0))
+        const tree = draw()
+        const out = textOf(tree)
+        harness.unmount()
+        return out
+      }
+
+      // Plugin fallback (dsh === undefined, no globalThis.dsBotApp): disabled DSH Web bundle stays visible.
+      const fallbackText = await mountDialog(undefined)
+      assert.match(fallbackText, /Developer tools/, 'plugin fallback with dsh=undefined must keep disabled DSH bundles visible')
+      assert.match(fallbackText, /Live share/)
+
+      // Desktop (dsh.ownWindow === true): disabled desktop-unsupported bundle is hidden, enabled one stays visible.
+      const desktopText = await mountDialog({ ownWindow: true, sections: [], renderSlot: () => null })
+      assert.doesNotMatch(desktopText, /Developer tools/, 'desktop hides disabled desktop-unsupported bundles')
+      assert.match(desktopText, /Live share/, 'desktop keeps already-enabled bundles visible')
+    } finally {
+      if (prevApp === undefined) delete globalThis.dsBotApp
+      else globalThis.dsBotApp = prevApp
+    }
+  })
+})
+
+test('readOnly roster disables mutating controls across all Settings pages while preserving navigation and inspection', async () => {
+  const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
+  await withGlobals(async () => {
+    const readOnlyRoster = {
+      ...baseRoster,
+      readOnly: 'locked',
+      bots: [
+        {
+          id: 'chief', name: 'Chief', role: 'Lead', workDir: '/work/chief', extraDirs: ['/extra'],
+          instructions: 'Lead the team', capabilities: ['docs'], computer: { level: 'background', apps: { safari: { name: 'Safari' } } },
+          browserGrants: [{ site: 'example.com', kinds: ['post'], until: Date.now() + 3_600_000 }],
+        },
+        { id: 'writer', name: 'Writer', workDir: '/work/writer' },
+      ],
+      byId: {
+        chief: {
+          id: 'chief', name: 'Chief', role: 'Lead', workDir: '/work/chief', extraDirs: ['/extra'],
+          instructions: 'Lead the team', capabilities: ['docs'], computer: { level: 'background', apps: { safari: { name: 'Safari' } } },
+          browserGrants: [{ site: 'example.com', kinds: ['post'], until: Date.now() + 3_600_000 }],
+        },
+        writer: { id: 'writer', name: 'Writer', workDir: '/work/writer' },
+      },
+      rooms: [{ id: 'r1', name: 'Design', named: true, notice: 'Be kind', members: ['chief', 'writer'], admin: 'chief', mode: 'admin', permission: 'workspace-write', extraDirs: ['/extra'] }],
+      roomsById: { r1: { id: 'r1', name: 'Design', named: true, notice: 'Be kind', members: ['chief', 'writer'], admin: 'chief', mode: 'admin', permission: 'workspace-write', extraDirs: ['/extra'] } },
+      permissions: { defaultPreset: 'workspace-write', options: [{ value: 'read-only', name: 'Read only' }, { value: 'workspace-write', name: 'Workspace' }] },
+      privateArchives: [{ id: 'priv-1', name: 'Vault', workDir: '/work/vault' }],
+      capabilities: [{ name: 'docs', kind: 'mcp', transport: 'stdio', approved: false, description: 'Docs server' }],
+      computer: { enabled: true, macos: true, provider: { state: 'ready' } },
+      connectors: { connectors: [{ id: 'github', name: 'GitHub', category: 'dev', state: 'off', auth: { kind: 'oauth' } }], mail: { accounts: [] } },
+      im: { connections: [{ id: 'tg-1', platform: 'telegram', enabled: true, botId: 'chief', requests: [{ id: 'req-1', name: 'Alice' }], paired: [], chats: {} }], platforms: ['telegram'] },
+      imStatus: { 'tg-1': { state: 'ready' } },
+      phone: { on: true, status: 'online', server: '', phones: [{ id: 'p1', name: 'Pixel', pairedAt: Date.now(), connected: false }], pairing: null },
+      secrets: [{ name: 'GH_TOKEN', scope: 'all', purpose: 'GitHub', createdAt: Date.now() }],
+      secretStore: { mode: 'plaintext' },
+      prefs: {
+        theme: 'custom-1',
+        themes: { 'custom-1': { label: 'My Theme', light: { accent: '#2563eb', bg: '#ffffff', text: '#111111', sidebar: '#f5f5f5', bubble: '#eef2ff', card: '#ffffff', user: '#2563eb', userText: '#ffffff' }, dark: { accent: '#60a5fa', bg: '#111111', text: '#f5f5f5', sidebar: '#181818', bubble: '#1e293b', card: '#1f2937', user: '#2563eb', userText: '#ffffff' } } },
+        defaultBotModel: 'deepseek-official/deepseek-flash',
+        approvalModel: 'deepseek-official/deepseek-flash',
+        appearance: { background: { kind: 'color', color: '#223344', dim: 10, surface: 90 } },
+      },
+    }
+    const mountPage = async (page, id = null) => {
+      const harness = makeStatefulReact()
+      const mod = { exports: {} }
+      new Function('module', 'exports', 'require', code)(mod, mod.exports, dep => (
+        dep === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : dep === 'react-dom' ? { createPortal: el => el } : harness.React
+      ))
+      const { SettingsDialog } = mod.exports
+      const actions = {
+        openSettings: () => {},
+        closeSettings: () => {},
+        openMemory: () => {},
+        openSession: () => {},
+        setPrefs: () => Promise.resolve(),
+        setMain: () => Promise.resolve(),
+        updateBot: () => Promise.resolve(),
+        updateRoom: () => Promise.resolve(),
+        deleteBot: () => Promise.resolve(),
+        deleteRoom: () => Promise.resolve(),
+        duplicateBot: () => Promise.resolve({ id: 'copy' }),
+        setFlags: () => Promise.resolve(),
+        setChatBackground: () => Promise.resolve(),
+        releasePrivate: () => Promise.resolve(),
+        folders: () => Promise.resolve({ team: '/work', data: '/data' }),
+        presets: () => Promise.resolve({ presets: [] }),
+        providers: () => Promise.resolve({
+          available: true,
+          revision: 1,
+          providers: [{ id: 'deepseek', name: 'DeepSeek', key: { configured: false, writable: true }, models: [{ id: 'deepseek-chat', ref: 'deepseek/deepseek-chat' }] }],
+        }),
+        schedules: () => Promise.resolve({
+          available: true,
+          canPause: true,
+          tasks: [{ id: 't1', sessionId: 'chief', botId: 'chief', title: 'Daily', prompt: 'Check', kind: 'daily', time: '09:00', status: 'active', scheduledAt: new Date(Date.now() + 3_600_000).toISOString() }],
+        }),
+        schedulePause: () => Promise.resolve({ available: true, tasks: [] }),
+        scheduleDelete: () => Promise.resolve({ available: true, tasks: [] }),
+        telemetryStatus: () => Promise.resolve({
+          noticeAccepted: true, usage: true, errors: false, dshSessionLog: true, dshFeedbackTelemetry: false,
+          anonId: 'anon-1', anonMonth: '2026-11', envDisabled: false, recentSent: [{ type: 'daily' }],
+        }),
+        telemetryUpdate: () => Promise.resolve(),
+        telemetryResetId: () => Promise.resolve(),
+        telemetryClearLog: () => Promise.resolve(),
+        diagnostics: () => Promise.resolve({}),
+        diagnosticsLog: () => Promise.resolve({ entries: [] }),
+        repoStars: () => Promise.resolve(0),
+      }
+      const draw = () => harness.render(harness.React.createElement(SettingsDialog, {
+        page, id, roster: readOnlyRoster, actions, dsh: { ownWindow: true, sections: [], renderSlot: () => null }, useUpdate: sel => sel({}),
+      }))
+      draw()
+      await new Promise(r => setTimeout(r, 0))
+      const tree = draw()
+      return { tree, unmount: () => harness.unmount() }
+    }
+
+    const mounted = []
+    const open = async (page, id = null) => {
+      const m = await mountPage(page, id)
+      mounted.push(m)
+      return m
+    }
+    try {
+      // Overview: New Bot disabled, missing-key Attention renders read-only Open button instead of inline KeyEditor.
+      const ov = await open('overview')
+      assert.equal(findAll(ov.tree, n => n.type === 'button' && n.props?.className === 'bt-ov-bot bt-ov-new')[0]?.props?.disabled, true, 'Overview New Bot disabled')
+      assert.equal(findAll(ov.tree, n => n.type === 'input' && n.props?.type === 'password').length, 0, 'Overview hides inline KeyEditor in readOnly')
+
+      // General: switches, number inputs, Reset disabled.
+      const gen = await open('general')
+      assert.equal(findAll(gen.tree, n => n.type === 'button' && n.props?.role === 'switch' && n.props?.['aria-label'] === 'Enter sends message')[0]?.props?.disabled, true)
+      assert.equal(findAll(gen.tree, n => n.type === 'button' && textOf(n) === 'Reset')[0]?.props?.disabled, true)
+
+      // Appearance: theme cards, swatches, color/range/file inputs, textarea, switches, Restore all disabled; Export & mode inspection stay enabled.
+      const app = await open('appearance')
+      const appPage = findAll(app.tree, n => n.props?.['data-page'] === 'appearance')[0]
+      for (const input of findAll(appPage, n => n.type === 'input' || n.type === 'textarea')) {
+        assert.equal(input.props?.disabled, true, `Appearance input ${input.props?.['aria-label'] ?? input.props?.type} should be disabled in readOnly`)
+      }
+      for (const sw of findAll(appPage, n => n.type === 'button' && n.props?.role === 'switch')) {
+        assert.equal(sw.props?.disabled, true, `Appearance switch ${sw.props?.['aria-label']} should be disabled in readOnly`)
+      }
+      assert.equal(findAll(appPage, n => n.type === 'button' && textOf(n) === 'New theme')[0]?.props?.disabled, true)
+      assert.equal(findAll(appPage, n => n.type === 'button' && textOf(n) === 'Restore')[0]?.props?.disabled, true)
+      assert.equal(findAll(appPage, n => n.type === 'button' && textOf(n) === 'Derive')[0]?.props?.disabled, true)
+      assert.equal(findAll(appPage, n => n.type === 'button' && textOf(n) === 'Export')[0]?.props?.disabled, undefined, 'Export theme stays enabled in readOnly')
+      assert.equal(findAll(appPage, n => n.type === 'button' && n.props?.className === 'bt-set-row bt-look-more')[0]?.props?.disabled, undefined, 'More settings toggle stays enabled in readOnly')
+
+      // Team (Bots, Groups, Schedules, KeptPrivateSection): New Bot, Create group, New task, Pause/Delete task, Remove protection disabled.
+      const team = await open('bots')
+      assert.equal(findAll(team.tree, n => n.type === 'button' && n.props?.['data-tour'] === 'new-bot')[0]?.props?.disabled, true)
+      assert.equal(findAll(team.tree, n => n.type === 'button' && n.props?.['data-tour'] === 'new-group')[0]?.props?.disabled, true)
+      assert.equal(findAll(team.tree, n => n.type === 'button' && n.props?.['data-tour'] === 'new-task')[0]?.props?.disabled, true)
+      assert.equal(findAll(team.tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Pause task')[0]?.props?.disabled, true)
+      assert.equal(findAll(team.tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Delete task')[0]?.props?.disabled, true)
+      assert.equal(findAll(team.tree, n => n.type === 'button' && textOf(n) === 'Remove protection')[0]?.props?.disabled, true)
+
+      // Bot detail form: avatar, inputs, textarea, switches, menus, capabilities, computer level/revoke, new task, duplicate/delete disabled; Memory stays enabled.
+      const botDetail = await open('bots', 'chief')
+      const botForm = findAll(botDetail.tree, n => n.props?.className === 'bt-bs')[0]
+      for (const input of findAll(botForm, n => n.type === 'input' || n.type === 'textarea')) {
+        assert.equal(input.props?.disabled, true, `Bot form input ${input.props?.['aria-label'] ?? input.props?.type} disabled in readOnly`)
+      }
+      for (const sw of findAll(botForm, n => n.type === 'button' && n.props?.role === 'switch')) {
+        assert.equal(sw.props?.disabled, true, `Bot form switch ${sw.props?.['aria-label']} disabled in readOnly`)
+      }
+      assert.equal(findAll(botForm, n => n.type === 'button' && n.props?.className === 'bt-avatar-trigger')[0]?.props?.disabled, true)
+      assert.equal(findAll(botForm, n => n.type === 'button' && textOf(n).includes('Duplicate'))[0]?.props?.disabled, true)
+      assert.equal(findAll(botForm, n => n.type === 'button' && textOf(n) === 'Revoke')[0]?.props?.disabled, true)
+      assert.equal(findAll(botForm, n => n.type === 'button' && textOf(n).includes('New task'))[0]?.props?.disabled, true)
+      assert.equal(findAll(botForm, n => n.type === 'button' && n.props?.['aria-label']?.includes("Chief's memory"))[0]?.props?.disabled, undefined, 'Memory navigation stays enabled')
+
+      // Group detail form: avatar, inputs, Who answers, folder, permissions, Unset/Make admin, Add member, sidebar switches, Delete group disabled; member chat nav enabled.
+      const groupDetail = await open('groups', 'r1')
+      const groupForm = findAll(groupDetail.tree, n => n.props?.className === 'bt-bs')[0]
+      for (const input of findAll(groupForm, n => n.type === 'input' || n.type === 'textarea')) {
+        assert.equal(input.props?.disabled, true, `Group form input ${input.props?.['aria-label'] ?? input.props?.type} disabled in readOnly`)
+      }
+      for (const sw of findAll(groupForm, n => n.type === 'button' && n.props?.role === 'switch')) {
+        assert.equal(sw.props?.disabled, true, `Group form switch ${sw.props?.['aria-label']} disabled in readOnly`)
+      }
+      assert.equal(findAll(groupForm, n => n.type === 'button' && n.props?.className === 'bt-avatar-trigger')[0]?.props?.disabled, true)
+      assert.equal(findAll(groupForm, n => n.type === 'button' && textOf(n) === 'Unset')[0]?.props?.disabled, true)
+      assert.equal(findAll(groupForm, n => n.type === 'button' && textOf(n) === 'Make admin')[0]?.props?.disabled, true)
+      assert.equal(findAll(groupForm, n => n.type === 'button' && textOf(n).includes('Delete group'))[0]?.props?.disabled, true)
+      assert.equal(findAll(groupForm, n => n.type === 'button' && n.props?.className === 'bt-gs-who')[0]?.props?.disabled, undefined, 'Member chat navigation stays enabled')
+
+      // Connect & Tools pages: mutating controls disabled while search/filter/show stay enabled.
+      const conn = await open('connectors')
+      assert.equal(findAll(conn.tree, n => n.type === 'button' && textOf(n).includes('Custom'))[0]?.props?.disabled, true)
+      assert.equal(findAll(conn.tree, n => n.type === 'button' && textOf(n) === 'Allow')[0]?.props?.disabled, true, 'IM Allow disabled')
+      assert.equal(findAll(conn.tree, n => n.type === 'button' && n.props?.role === 'switch' && n.props?.['aria-label'] === 'Phone access')[0]?.props?.disabled, true)
+
+      const tools = await open('computer')
+      assert.equal(findAll(tools.tree, n => n.type === 'button' && n.props?.role === 'switch' && n.props?.['aria-label'] === 'Let Bots use the computer')[0]?.props?.disabled, true)
+      assert.equal(findAll(tools.tree, n => n.type === 'button' && n.props?.['data-tour'] === 'browser-allow')[0]?.props?.disabled, true)
+      assert.equal(findAll(tools.tree, n => n.type === 'button' && n.props?.['data-tour'] === 'cap-add')[0]?.props?.disabled, true)
+      assert.equal(findAll(tools.tree, n => n.type === 'button' && n.props?.['data-tour'] === 'secret-add')[0]?.props?.disabled, true)
+      assert.equal(findAll(tools.tree, n => n.type === 'button' && textOf(n) === 'Encrypt keys at rest')[0]?.props?.disabled, true)
+
+      // Privacy: switches & Clear disabled; Show inspection stays enabled.
+      const priv = await open('privacy')
+      const privSwitches = findAll(priv.tree, n => n.type === 'button' && n.props?.role === 'switch')
+      assert.ok(privSwitches.length >= 4, 'Privacy switches render')
+      assert.equal(privSwitches.every(s => s.props?.disabled === true), true, 'all Privacy switches disabled in readOnly')
+      assert.equal(findAll(priv.tree, n => n.type === 'button' && textOf(n) === 'Clear')[0]?.props?.disabled, true)
+      assert.equal(findAll(priv.tree, n => n.type === 'button' && textOf(n) === 'Show')[0]?.props?.disabled, false)
+    } finally {
+      for (const m of mounted) m.unmount()
+    }
+  })
+})
+
+test('⌘K Advanced jump stays anchored when ResizeObserver fires past 450 ms and works when parts === null after prior scroll', async () => {
+  const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
+  await withGlobals(async () => {
+    const origRO = globalThis.ResizeObserver
+    const roCallbacks = []
+    globalThis.ResizeObserver = class {
+      constructor(cb) { this.cb = cb; roCallbacks.push(cb) }
+      observe() {}
+      disconnect() { this.disconnected = true }
+    }
+    try {
+      const harness = makeStatefulReact()
+      const mod = { exports: {} }
+      new Function('module', 'exports', 'require', code)(mod, mod.exports, dep => (
+        dep === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : dep === 'react-dom' ? { createPortal: el => el } : harness.React
+      ))
+      const { SettingsDialog } = mod.exports
+
+      let currentPage = 'bots'
+      const scrollCalls = []
+      const makeBox = () => ({
+        scrollTop: 0,
+        clientHeight: 500,
+        scrollHeight: 1800,
+        getBoundingClientRect: () => ({ top: 0 }),
+        querySelector: (sel) => (sel === '[data-tour="advanced"]'
+          ? { getBoundingClientRect: () => ({ top: 640 }) }
+          : sel === '[data-part="general"]'
+            ? { getBoundingClientRect: () => ({ top: 0 }) }
+            : null),
+        querySelectorAll: () => [{ dataset: { part: 'general' }, getBoundingClientRect: () => ({ top: 0 }) }],
+        scrollTo: (opts) => { scrollCalls.push(opts.top) },
+      })
+      const box = makeBox()
+      const actions = {
+        openSettings: (page) => { currentPage = page },
+        closeSettings: () => {},
+        providers: () => Promise.resolve({ available: true, providers: [], revision: 1 }),
+        folders: () => Promise.resolve({ team: '/work' }),
+        schedules: () => Promise.resolve({ available: true, tasks: [] }),
+        setPrefs: () => Promise.resolve(),
+      }
+      const draw = () => {
+        const tree = harness.render(harness.React.createElement(SettingsDialog, {
+          page: currentPage, id: null, roster: baseRoster, actions, dsh: { ownWindow: true, sections: [], renderSlot: () => null }, useUpdate: sel => sel({}),
+        }))
+        const scroller = findAll(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-settings-scroll'))[0]
+        if (scroller?.props?.ref) scroller.props.ref.current = box
+        const dialog = findAll(tree, n => n.props?.className === 'bt-settings')[0]
+        if (dialog?.props?.ref) dialog.props.ref.current = { querySelector: sel => (sel === '.bt-settings-scroll' ? box : null) }
+        return tree
+      }
+
+      // Simulate user scrolling on another page before opening ⌘K.
+      let tree = draw()
+      const scroller = findAll(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-settings-scroll'))[0]
+      scroller.props.onWheel?.()
+
+      // Open search palette, pick Memory (General → Advanced).
+      const searchBtn = findAll(tree, n => n.type === 'button' && n.props?.['data-tour'] === 'search')[0]
+      searchBtn.props.onClick()
+      tree = draw()
+      const paletteInput = findAll(tree, n => n.type === 'input' && n.props?.role === 'combobox')[0]
+      paletteInput.props.onChange({ target: { value: 'Memory' } })
+      tree = draw()
+      const memHit = findAll(tree, n => n.type === 'button' && n.props?.role === 'option' && textOf(n).includes('Memory'))[0]
+      assert.ok(memHit, 'Memory search hit found')
+      memHit.props.onClick()
+      tree = draw()
+      assert.equal(currentPage, 'general')
+
+      // Wait > 500 ms (past the old 450 ms timer race), then fire ResizeObserver as if a sibling expanded.
+      await new Promise(r => setTimeout(r, 520))
+      scrollCalls.length = 0
+      for (const cb of roCallbacks) cb()
+      assert.ok(scrollCalls.length > 0, 'ResizeObserver still re-anchors after 450 ms')
+      assert.ok(scrollCalls.every(top => top > 0), `expected Advanced scroll (>0), never snapping back to 0: ${JSON.stringify(scrollCalls)}`)
+      // Also verify single-part General (parts === null, e.g. when Shortcuts is unavailable) scrolls to Advanced even after prior scroll.
+      currentPage = 'bots'
+      tree = draw()
+      findAll(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-settings-scroll'))[0]?.props?.onWheel?.()
+      const drawSinglePart = () => {
+        const t2 = harness.render(harness.React.createElement(SettingsDialog, {
+          page: currentPage, id: null, roster: baseRoster, actions, dsh: { ownWindow: false, sections: [], renderSlot: () => null }, useUpdate: sel => sel({}),
+        }))
+        const scroller2 = findAll(t2, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-settings-scroll'))[0]
+        if (scroller2?.props?.ref) scroller2.props.ref.current = box
+        const dialog2 = findAll(t2, n => n.props?.className === 'bt-settings')[0]
+        if (dialog2?.props?.ref) dialog2.props.ref.current = { querySelector: sel => (sel === '.bt-settings-scroll' ? box : null) }
+        return t2
+      }
+      scrollCalls.length = 0
+      tree = drawSinglePart()
+      findAll(tree, n => n.type === 'button' && n.props?.['data-tour'] === 'search')[0].props.onClick()
+      tree = drawSinglePart()
+      findAll(tree, n => n.type === 'input' && n.props?.role === 'combobox')[0].props.onChange({ target: { value: 'Memory' } })
+      tree = drawSinglePart()
+      findAll(tree, n => n.type === 'button' && n.props?.role === 'option' && textOf(n).includes('Memory'))[0].props.onClick()
+      tree = drawSinglePart()
+      await new Promise(r => setTimeout(r, 480))
+      assert.ok(scrollCalls.some(top => top > 0), `single-part General should scroll to Advanced after prior scroll: ${JSON.stringify(scrollCalls)}`)
+      harness.unmount()
+    } finally {
+      globalThis.ResizeObserver = origRO
+    }
+  })
+})
+
+test('Overview tiles/links and anchor bar goPart dismiss an active walkthrough tour', async () => {
+  const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, dep => (
+      dep === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : dep === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { SettingsDialog } = mod.exports
+
+    let currentPage = 'overview'
+    let currentId = null
+    const actions = {
+      openSettings: (page, id) => { currentPage = page; currentId = id ?? null },
+      closeSettings: () => {},
+      providers: () => Promise.resolve({ available: true, providers: [], revision: 1 }),
+      folders: () => Promise.resolve({ team: '/work' }),
+      schedules: () => Promise.resolve({ available: true, tasks: [] }),
+      diagnostics: () => Promise.resolve({ entries: [], total: 0, markdown: '' }),
+      telemetryStatus: () => Promise.resolve(null),
+      repoStars: () => Promise.resolve(0),
+      setPrefs: () => Promise.resolve(),
+    }
+    const draw = () => harness.render(harness.React.createElement(SettingsDialog, {
+      page: currentPage, id: currentId, roster: baseRoster, actions, dsh: { ownWindow: true, sections: [], renderSlot: () => null }, useUpdate: sel => sel({}),
+    }))
+
+    // Start tour from About → Settings guide, then return to Overview and click a tile.
+    try {
+      currentPage = 'about'
+      let tree = draw()
+      const startBtn = findAll(tree, n => n.type === 'button' && textOf(n).includes('Start'))[0]
+      assert.ok(startBtn, 'Settings guide Start button renders')
+      startBtn.props.onClick()
+      currentPage = 'overview'
+      tree = draw()
+      const ovLink = findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-ov-link')[0]
+      assert.ok(ovLink, 'Overview team link renders')
+      ovLink.props.onClick()
+      assert.equal(currentPage, 'bots', 'Overview team link navigates to bots')
+      tree = draw()
+      // Tour should be dismissed (no tour card rendered).
+      assert.equal(findAll(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-tour-card')).length, 0, 'Overview navigation dismissed active tour')
+
+      // Start section tour on bots, then click anchor tab `groups` (goPart).
+      const guideBtn = findAll(tree, n => n.type === 'button' && typeof n.props?.className === 'string' && n.props.className.includes('bt-tour-trigger'))[0]
+      assert.ok(guideBtn, 'Guide button renders on bots')
+      guideBtn.props.onClick()
+      tree = draw()
+      const groupsAnchor = findAll(tree, n => n.type === 'button' && n.props?.id === 'bt-anchor-groups')[0]
+      assert.ok(groupsAnchor, 'Groups anchor tab renders')
+      groupsAnchor.props.onClick()
+      assert.equal(currentPage, 'groups')
+      tree = draw()
+      assert.equal(findAll(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-tour-card')).length, 0, 'goPart dismissed active tour')
+    } finally {
+      harness.unmount()
+    }
+  })
 })

@@ -2,30 +2,45 @@
 // engine's `state` endpoint and live feed. The views also read a few Session facts that
 // DSH keeps for them in the plugin; here the window keeps those as well.
 import { useRef, useSyncExternalStore } from 'react'
+import { watchAgentTerminals } from '../../../ds-bot/src/client/agent-terminals.js'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { noticeApprovals } from '../../../ds-bot/src/client/approval-notices.js'
-import { createBotBrowsers, serveBrowserReads } from '../../../ds-bot/src/client/bot-browsers.js'
+import { watchBotCompletions } from '../../../ds-bot/src/client/bot-completions.js'
 import { workPhrase } from '../../../ds-bot/src/client/cells.js'
-import { readSidebar, SIDEBAR_MAX, SIDEBAR_MIN, toggledPref, writeSidebar } from '../../../ds-bot/src/client/frame-layout.js'
-import { language, t } from '../../../ds-bot/src/client/i18n.js'
-import { lookOf, toolState } from '../../../ds-bot/src/client/mark.js'
-import { needsIdleSample } from '../../../ds-bot/src/client/polling.js'
-import { createQuestionDrafts } from '../../../ds-bot/src/client/question-draft.js'
-import { noteLeft, setUnread, sharedMap, toggleReaction } from '../../../ds-bot/src/client/shared-map.js'
-import { createSource, EMPTY_ROSTER, indexRoster } from '../../../ds-bot/src/client/sources.js'
+import { frameLayout } from '../../../ds-bot/src/client/frame-layout.js'
+import { t } from '../../../ds-bot/src/client/i18n.js'
+import { messageJumpTarget } from '../../../ds-bot/src/client/message-jump.js'
 import { requestPreparation } from '../../../ds-bot/src/client/speech.js'
-import { STORAGE, migrateStorage } from '../../../ds-bot/src/client/storage.js'
-import { readMode, writeMode } from '../../../ds-bot/src/client/surface.js'
-import { sectionFoldWrites, teamActions } from '../../../ds-bot/src/client/team-actions.js'
+import { writeMode } from '../../../ds-bot/src/client/surface.js'
+import {
+  createBrowserController,
+  createDraftFiles,
+  createFeedController,
+  createNavigationActions,
+  createSessionStore,
+  createStoreActions,
+  createTeamPull,
+  createTeamStore,
+  createUpdateController,
+  EMPTY_PENDING,
+  pruneRemovedChatDrafts,
+  sectionFoldWrites,
+  startComputerBridge,
+  teamActions,
+} from '../../../ds-bot/src/client/team-core/index.js'
 import { currentPart } from '../../../ds-bot/src/client/text.js'
 import { registry } from '../../../ds-bot/src/client/themes.js'
 import { openFeed } from './api.js'
+import { createDesktopAccountBridge, publishDesktopAccountState, subscribeDesktopAccountState } from './deepseek-account.js'
+
+export { publishDesktopAccountState, subscribeDesktopAccountState }
+import { pruneFailedSends } from './failed-send-bar.js'
+import { slots } from './slots.js'
 
 // Memory news and connector states change without a notice on the feed.
 const CATCH_UP_MS = 15_000
-const READ_AGAIN = new Set(['hello', 'revision', 'live'])
-const NO_WORK = { bots: {}, approvals: [] }
-const EMPTY_PENDING = Object.freeze([])
+const RECONNECT_NOTICE_MS = 2_000
+export const CLASSIC_BROWSER_OWNER = 'classic'
 
 // A selection from a source. The value is kept per snapshot and selector, so React reads
 // one value until the source changes.
@@ -42,67 +57,130 @@ function useSelect(source, selector) {
   return useSyncExternalStore(source.subscribe, read)
 }
 
-function createBus() {
-  const listeners = new Set()
-  return {
-    on(listener) {
-      listeners.add(listener)
-      return () => { listeners.delete(listener) }
-    },
-    emit(event, data) { for (const listener of listeners) listener(event, data) },
-  }
-}
-
 const setChanged = (source, value) => { if (JSON.stringify(source.getSnapshot()) !== JSON.stringify(value)) source.set(value) }
 
 export function createTeam() {
-  migrateStorage()
-  const unreadStore = sharedMap(STORAGE.unread)
-  const reactionStore = sharedMap(STORAGE.reactions)
-  // When each conversation was last left; a visit compares new entries against it.
-  const seenStore = sharedMap(STORAGE.seen)
-  let seenAt = seenStore.read()
-  const roster = createSource(EMPTY_ROSTER)
-  const ui = createSource({ details: null, view: 'details', renaming: false, tab: null, side: null, task: null, rightPanel: null, newChat: null, exchange: null, menu: null, voice: null, palette: null, quote: null, settings: null, releaseNotes: null, memory: null, toast: null, signIn: null, renameAgent: null, unread: unreadStore.read(), reactions: reactionStore.read(), visits: {} })
-  const activity = createSource({})
-  const work = createSource(NO_WORK)
-  const memoryNews = createSource({})
-  const live = createSource({})
-  const cards = createSource({})
-  const heldCards = createSource({})
-  const turnClock = createSource({})
-  const update = createSource({ available: false, phase: 'idle' })
-  const mergeUpdate = (value) => {
-    if (!value || typeof value !== 'object') return
-    update.set(previous => ({ ...previous, ...value, app: previous.app, ownApp: previous.ownApp }))
-  }
-  let wakeUpdate = () => {}
-  let scheduleUpdate = () => {}
-  const computer = createSource({})
-  // Bot browsers need a webview bridge: DSH Desktop's, or the desktop app's of the
-  // same shape. The host serves read_browser only in those two (`browser` in the state).
-  const bridge = (globalThis.dshDesktop?.protocolVersion === 1 ? globalThis.dshDesktop.browser : globalThis.dsBotApp?.browser) ?? null
-  const browsers = bridge ? createBotBrowsers({ bridge, createSource }) : null
-  const browserHolds = browsers?.holds ?? createSource({})
-  const browserPages = browsers?.pages ?? createSource({})
-  const browserTabs = browsers?.tabs ?? createSource({})
-  let sidebarSaved = readSidebar()
-  const layout = createSource({ ...sidebarSaved, wide: sidebarSaved.pref === 'open' })
-  const surface = createSource({ mode: readMode() })
-  // The Session facts: the list (each one's latest entry and change, and which one fills
-  // the main view), the status (running, a reply not yet seen) and what was just sent.
-  const sessions = createSource({ ids: [], byId: {} })
-  const status = createSource(new Map())
-  const sent = createSource({})
-  const shown = createSource(null)
-  const chat = createBus()
+  const store = createTeamStore({ extraUi: { rightPanel: null }, initialViewport: 1280 })
+  const {
+    roster,
+    ui,
+    activity,
+    work,
+    computer,
+    memoryNews,
+    live,
+    cards,
+    heldCards,
+    turnClock,
+    botCompletions,
+    update,
+    surface,
+    layout,
+    questionDrafts,
+    partFor,
+  } = store
+
+  let restartFeed = () => {}
+
   // Remember positions in both modes so switching Bot <-> Classic preserves each side.
   let lastTeamSession = null
   let lastAgentSession = null
+  let terminalNonceSeq = 0
   const agentNewInFlight = new Map()
   let classicSeq = 0
   const sessionHooks = new Map()
-  const streamingReply = new Set()
+  const draftFilesCtrl = createDraftFiles()
+
+  const sessionStore = createSessionStore({
+    store,
+    workPhrase,
+    onNoteLive: (sid, kind, value) => actions.noteLive(sid, kind, value),
+    onShow: (id, snap) => {
+      if (snap.agentOf?.[id] !== undefined) lastAgentSession = id
+      else if (snap.byId?.[id] !== undefined || snap.roomsById?.[id] !== undefined) lastTeamSession = id
+    },
+    onPruneExtra: (keep) => {
+      for (const id of [...sessionHooks.keys()]) if (!keep(id)) sessionHooks.delete(id)
+      draftFilesCtrl.pruneBySessions(keep)
+    },
+  })
+  const {
+    sessions,
+    status,
+    sent,
+    shown,
+    userQuestions,
+    sessionQueues,
+    connection,
+    chat,
+    editRow,
+    setStatus,
+    clearShown,
+    show,
+    mergeSessionQueues,
+    setUserQuestions,
+    followWork,
+    pruneSessions,
+  } = sessionStore
+
+  // Bot browsers need a webview bridge: DSH Desktop's, or the desktop app's of the
+  // same shape. Classic mode shares the same browser view plumbing under a dedicated owner key.
+  const resolveBrowserOwner = (id) => {
+    const snap = roster.getSnapshot()
+    const bot = id ? snap.byId?.[id] : undefined
+    if (bot) return { ownerId: bot.id, detailsId: id, isClassic: false, toggleId: bot.id }
+    if (id === CLASSIC_BROWSER_OWNER || surface.getSnapshot().mode === 'agent') {
+      return { ownerId: CLASSIC_BROWSER_OWNER, detailsId: shown.getSnapshot() || CLASSIC_BROWSER_OWNER, isClassic: true, toggleId: CLASSIC_BROWSER_OWNER }
+    }
+    return null
+  }
+  const browserCtrl = createBrowserController({
+    call,
+    store,
+    resolveOwner: resolveBrowserOwner,
+    extraRetainIds: () => [CLASSIC_BROWSER_OWNER],
+    yieldBrowser: () => true,
+    onClosePanel: () => actions.closePanel(),
+    onTabsEmptied: (botId) => {
+      const snap = roster.getSnapshot()
+      ui.set((state) => {
+        if (!state.details || state.view !== 'browser') return state
+        const subjectBot = snap.byId?.[state.details]
+        if (subjectBot && subjectBot.id !== botId) return state
+        if (!subjectBot && botId !== CLASSIC_BROWSER_OWNER) return state
+        const hasWorkspace = (state.rightPanel?.tabs?.length ?? 0) > 0
+        if (hasWorkspace) return { ...state, view: 'workspace', renaming: false, tab: null }
+        const hasSide = Boolean(subjectBot && state.side && (snap.sideChats?.[subjectBot.id] ?? []).some(entry => entry?.id === state.side))
+        if (hasSide) return { ...state, view: 'side', renaming: false, tab: null }
+        if (subjectBot || snap.roomsById?.[state.details]) return { ...state, view: 'details', renaming: false, tab: null }
+        return { ...state, details: null, view: 'details', renaming: false, tab: null, side: null, task: null, panelYield: false, rightPanel: null }
+      })
+    },
+    reconcileUi: (snapshot, on) => {
+      // A panel open on a deleted subject or unavailable browser falls back cleanly to
+      // workspace (if open), details (if subject still exists), or closes completely.
+      ui.set((state) => {
+        if (!state.details) return state
+        const hasBot = Boolean(snapshot.byId[state.details])
+        const hasRoom = Boolean(snapshot.roomsById?.[state.details])
+        const hasWorkspace = (state.rightPanel?.tabs?.length ?? 0) > 0
+        const isClassicBrowser = !hasBot && !hasRoom && surface.getSnapshot().mode === 'agent'
+        if (state.view === 'browser') {
+          if (on && (hasBot || isClassicBrowser)) return state
+          if (hasWorkspace) return { ...state, view: 'workspace' }
+          if (hasBot || hasRoom) return { ...state, view: 'details' }
+          return { ...state, details: null, view: 'details', renaming: false, tab: null, side: null, task: null, panelYield: false, rightPanel: null }
+        }
+        if (!hasBot && !hasRoom && !hasWorkspace) {
+          return { ...state, details: null, view: 'details', renaming: false, tab: null, side: null, task: null, panelYield: false, rightPanel: null }
+        }
+        return state
+      })
+    },
+  })
+  const { hasBrowser, browserHolds, browserPages, browserTabs } = browserCtrl
+
+  const updateCtrl = createUpdateController({ call, update })
 
   const isAgentSessionId = id => Boolean(id && roster.getSnapshot().agentOf?.[id] !== undefined)
   const latestAgentSession = (agentId) => {
@@ -146,182 +224,81 @@ export function createTeam() {
     } catch { /* host without classic metadata leaves existing rows intact */ }
   }
 
-  const editRow = (id, edit) => sessions.set((list) => {
-    const row = list.byId[id] ?? { id }
-    return { ids: list.ids.includes(id) ? list.ids : [...list.ids, id], byId: { ...list.byId, [id]: edit(row) } }
-  })
-  const setStatus = (id, patch) => status.set((map) => {
-    const entry = map.get(id) ?? {}
-    if (Object.entries(patch).every(([key, value]) => (entry[key] ?? false) === value)) return map
-    return new Map(map).set(id, { ...entry, ...patch })
-  })
-  const clearShown = () => {
-    const before = shown.getSnapshot()
-    if (before === null) return
-    shown.set(null)
-    editRow(before, row => ({ ...row, retainedBy: { mainView: 0 } }))
-  }
-  const show = (id) => {
-    if (!id) return
-    const snap = roster.getSnapshot()
-    if (snap.agentOf?.[id] !== undefined) lastAgentSession = id
-    else if (snap.byId?.[id] !== undefined || snap.roomsById?.[id] !== undefined) lastTeamSession = id
-    if (shown.getSnapshot() === id) return
-    const before = shown.getSnapshot()
-    shown.set(id)
-    if (before) editRow(before, row => ({ ...row, retainedBy: { mainView: 0 } }))
-    editRow(id, row => ({ ...row, retainedBy: { mainView: 1 } }))
-    setStatus(id, { completionUnread: false })
-  }
-
-  let newsKey
-  const noteNews = (next) => {
-    const key = JSON.stringify(next)
-    if (key === newsKey) return
-    const opening = newsKey === undefined
-    newsKey = key
-    memoryNews.set(state => Object.fromEntries(Object.entries(next).map(([id, entry]) => [id,
-      state[id]?.at === entry.at ? state[id] : { ...entry, seen: opening ? 0 : Date.now() }])))
-  }
-  const seenKey = id => roster.getSnapshot().byId?.[id]?.id ?? id
-  const leaveVisits = (ids) => {
-    seenAt = seenStore.update(seen => noteLeft(seen, ids.map(seenKey), Date.now()), seenAt)
-  }
-  const writeUnread = (id, value) => {
-    const unread = unreadStore.update(marks => setUnread(marks, id, value), ui.getSnapshot().unread)
-    ui.set(state => (JSON.stringify(state.unread) === JSON.stringify(unread) ? state : { ...state, unread }))
-  }
-
-  const pruneSessions = (indexed) => {
-    const activeShown = shown.getSnapshot()
-    const keep = id => id === activeShown || indexed.byId[id] !== undefined || indexed.roomsById[id] !== undefined || indexed.agentOf?.[id] !== undefined
-    sessions.set((list) => {
-      if (list.ids.every(keep)) return list
-      const ids = list.ids.filter(keep)
-      const byId = {}
-      for (const id of ids) byId[id] = list.byId[id]
-      return { ids, byId }
-    })
-    status.set((map) => {
-      let dirty = false
-      for (const id of map.keys()) { if (!keep(id)) { dirty = true; break } }
-      if (!dirty) return map
-      const next = new Map()
-      for (const [id, entry] of map) if (keep(id)) next.set(id, entry)
-      return next
-    })
-    sent.set((state) => {
-      const keys = Object.keys(state)
-      if (keys.every(keep)) return state
-      const next = {}
-      for (const id of keys) if (keep(id)) next[id] = state[id]
-      return next
-    })
-    for (const id of [...sessionHooks.keys()]) if (!keep(id)) sessionHooks.delete(id)
-    for (const id of [...streamingReply]) {
-      if (!keep(id)) {
-        streamingReply.delete(id)
-        actions.noteLive(id, 'reply', null)
-      }
-    }
-  }
-
-  // Reads can overlap (the feed and a finished action); an older answer never wins.
-  let pulls = 0
-  let applied = 0
   const foldWrites = sectionFoldWrites()
-  let liveKey
-  const pull = async () => {
-    const order = ++pulls
-    const known = roster.getSnapshot()
-    const value = await call('state', { since: known.revision, models: known.modelsKey ?? '', live: liveKey, locale: language() })
-    if (order < applied) return
-    applied = order
-    if (value.liveKey !== undefined) liveKey = value.liveKey
-    if (value.activity !== undefined) setChanged(activity, value.activity)
-    if (value.work !== undefined) setChanged(work, value.work)
-    if (value.computerLive !== undefined) setChanged(computer, value.computerLive)
-    if (value.browserHolds !== undefined) setChanged(browserHolds, value.browserHolds)
-    if (value.memoryNews !== undefined) noteNews(value.memoryNews)
-    const current = roster.getSnapshot()
-    const changed = {}
-    if (value.readOnly !== undefined && (value.readOnly ?? null) !== (current.readOnly ?? null)) changed.readOnly = value.readOnly
-    if (value.connectors !== undefined && JSON.stringify(value.connectors) !== JSON.stringify(current.connectors ?? [])) changed.connectors = value.connectors
-    if (value.capabilityStatuses !== undefined && JSON.stringify(value.capabilityStatuses) !== JSON.stringify(current.capabilityStatuses ?? {})) changed.capabilityStatuses = value.capabilityStatuses
-    if (value.learning !== undefined && JSON.stringify(value.learning) !== JSON.stringify(current.learning ?? {})) changed.learning = value.learning
-    // What waits for the user across the team (ds-bot/src/host/inbox.js).
-    if (value.inbox !== undefined && JSON.stringify(value.inbox) !== JSON.stringify(current.inbox ?? null)) changed.inbox = value.inbox
-    if (value.learningSettled !== undefined && JSON.stringify(value.learningSettled) !== JSON.stringify(current.learningSettled ?? {})) changed.learningSettled = value.learningSettled
-    if (value.btwCards !== undefined && JSON.stringify(value.btwCards) !== JSON.stringify(current.btwCards ?? {})) changed.btwCards = value.btwCards
-    if (value.sideChats !== undefined && JSON.stringify(value.sideChats) !== JSON.stringify(current.sideChats ?? {})) changed.sideChats = value.sideChats
-    if (value.phone !== undefined && JSON.stringify(value.phone) !== JSON.stringify(current.phone ?? null)) changed.phone = value.phone
-    if (value.api !== undefined && JSON.stringify(value.api) !== JSON.stringify(current.api ?? null)) changed.api = value.api
-    if (value.apiVia !== undefined && JSON.stringify(value.apiVia) !== JSON.stringify(current.apiVia ?? {})) changed.apiVia = value.apiVia
-    if (value.imStatus !== undefined && JSON.stringify(value.imStatus) !== JSON.stringify(current.imStatus ?? {})) changed.imStatus = value.imStatus
-    if (value.imVia !== undefined && JSON.stringify(value.imVia) !== JSON.stringify(current.imVia ?? {})) changed.imVia = value.imVia
-    if (value.secrets !== undefined && JSON.stringify(value.secrets) !== JSON.stringify(current.secrets ?? [])) changed.secrets = value.secrets
-    if (value.secretStore !== undefined && JSON.stringify(value.secretStore) !== JSON.stringify(current.secretStore ?? {})) changed.secretStore = value.secretStore
-    if (value.memoryReviews !== undefined && JSON.stringify(value.memoryReviews) !== JSON.stringify(current.memoryReviews ?? {})) changed.memoryReviews = value.memoryReviews
-    if (value.plugins !== undefined && JSON.stringify(value.plugins) !== JSON.stringify(current.plugins ?? null)) changed.plugins = value.plugins
-    if (value.speech !== undefined && Boolean(value.speech) !== Boolean(current.speech)) changed.speech = Boolean(value.speech)
-    if (value.telemetryPrompt !== undefined && Boolean(value.telemetryPrompt) !== Boolean(current.telemetryPrompt)) changed.telemetryPrompt = Boolean(value.telemetryPrompt)
-    if (value.releaseNotes !== undefined && JSON.stringify(value.releaseNotes) !== JSON.stringify(current.releaseNotes ?? null)) changed.releaseNotes = value.releaseNotes
-    if (value.unchanged || (value.revision === current.revision && value.modelsKey === current.modelsKey)) {
-      if (Object.keys(changed).length > 0 && current.ready) roster.set({ ...current, ...changed })
-      return
-    }
-    // In a window with no visit record yet, everything already there counts as seen.
-    if (Object.keys(seenAt).length === 0) leaveVisits([...value.bots, ...value.rooms].map(entry => entry.id))
-    const indexed = indexRoster({ ...value, sections: foldWrites.reconcile(value.sections, value.revision) })
-    if (current.ready) {
-      const gone = [
-        ...Object.keys(current.byId ?? {}).filter(id => indexed.byId[id] === undefined),
-        ...Object.keys(current.roomsById ?? {}).filter(id => indexed.roomsById[id] === undefined),
-      ]
-      if (gone.length > 0) questionDrafts.pruneChats(gone)
-    }
-    roster.set(indexed)
-    if ((indexed.agents ?? []).some(agent => (agent.sessions?.length ?? 0) > 0)) {
-      void refreshClassicSessions()
-    }
-    // Follow a Bot or group chat onto its new segment when context rolls over or moves to background.
-    const open = shown.getSnapshot()
-    if (open) {
-      const target = indexed.byId[open] ?? indexed.roomsById[open]
-      const nextPart = target ? currentPart(target) : open
-      if (nextPart && nextPart !== open) show(nextPart)
-    } else if (surface.getSnapshot().mode === 'agent') {
-      const firstAgent = (indexed.agents ?? [])[0]
-      const latest = firstAgent ? (latestAgentSession(firstAgent.id) ?? firstAgent.sessions?.[0]) : undefined
-      if (latest) show(latest)
-    }
-    pruneSessions(indexed)
-  }
+  const { pull, reset: resetPull } = createTeamPull({
+    call,
+    store,
+    foldWrites,
+    onLiveValue: (value) => {
+      if (value.userQuestions !== undefined) setUserQuestions(value.userQuestions)
+      if (value.sessionQueues !== undefined) mergeSessionQueues(value.sessionQueues)
+      if (value.browserHolds !== undefined) setChanged(browserHolds, value.browserHolds)
+    },
+    onChatsRemoved: (gone) => {
+      pruneRemovedChatDrafts(gone, questionDrafts)
+    },
+    onHydrated: (indexed) => {
+      if ((indexed.agents ?? []).some(agent => (agent.sessions?.length ?? 0) > 0)) {
+        void refreshClassicSessions()
+      }
+      // Follow a Bot or group chat onto its new segment when context rolls over or moves to background.
+      // On first load in Bot mode, land on the Main Bot in the same tick as `roster.set` so the
+      // team window paints the chat immediately instead of sitting 400 ms on a blank main area.
+      const open = shown.getSnapshot()
+      if (open) {
+        const target = indexed.byId[open] ?? indexed.roomsById[open]
+        const nextPart = target ? currentPart(target) : open
+        if (nextPart && nextPart !== open) show(nextPart)
+      } else if (surface.getSnapshot().mode === 'agent') {
+        const firstAgent = (indexed.agents ?? [])[0]
+        const latest = firstAgent ? (latestAgentSession(firstAgent.id) ?? firstAgent.sessions?.[0]) : undefined
+        if (latest) show(latest)
+      } else {
+        const target = indexed.mainBotId ?? indexed.bots?.[0]?.id
+        if (target) show(partFor(target))
+      }
+      pruneSessions(indexed)
+    },
+  })
   const after = promise => promise.then(async (value) => { await pull().catch(() => {}); return value })
-  const partFor = (id) => {
-    const snap = roster.getSnapshot()
-    const bot = snap.byId[id]
-    if (bot) return currentPart(bot)
-    const room = snap.roomsById[id]
-    return room ? currentPart(room) : id
+
+  const panelFolded = (view) => {
+    const state = ui.getSnapshot()
+    const rawViewport = typeof window === 'undefined' ? 1280 : window.innerWidth
+    const isNarrow = rawViewport <= 768
+    const lay = layout.getSnapshot()
+    const effectiveSideW = isNarrow
+      ? Math.min(lay.width, Math.max(264, Math.round(rawViewport * 0.84)))
+      : Math.min(lay.width, Math.max(264, rawViewport - 420))
+    const viewport = isNarrow ? Math.min(rawViewport, 680) : rawViewport
+    const pref = isNarrow ? (state.leftDrawer ? 'open' : 'hidden') : lay.pref
+    return frameLayout({
+      viewport,
+      sidebarWidth: effectiveSideW,
+      pref,
+      drawer: state.leftDrawer === true,
+      panel: { view: view ?? state.view, yielded: state.panelYield === true },
+    }).panel === 'folded'
   }
 
-  // Per-session turn facts (`{ turns: Map<turn, { turn, start, end? }>, openTurn }`) fed by
-  // `SessionTranscript` so `BtwDock`, `BtwTurnTail`, `LearningDock`, and `LearningTurnTail`
-  // place cards on closed turns and hold open-turn cards in the dock.
-  const EMPTY_TURN_FACTS = Object.freeze({ turns: undefined, openTurn: undefined })
-  const turnFactsBySession = new Map()
-  const turnWatchers = new Map()
-  const notifyTurnWatchers = (sessionId) => {
-    const set = turnWatchers.get(sessionId)
-    if (!set) return
-    for (const listener of Array.from(set)) {
-      try { listener() } catch { /* listener failure */ }
-    }
-  }
-
-  const questionDrafts = createQuestionDrafts()
-  const baseActions = teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, questionDrafts, foldWrites })
+  const accountBridge = createDesktopAccountBridge({
+    call,
+    after,
+    work,
+    refreshModels: () => pull().catch(() => {}),
+  })
+  const nav = createNavigationActions({
+    call,
+    after,
+    pull,
+    store,
+    onRetry: target => actions.openSession(target),
+    onRecovered: target => actions.openSession(target),
+    onMissingAfterRecover: () => ui.set(state => (state.pendingOpen === null ? state : { ...state, pendingOpen: null })),
+    onLand: target => show(target),
+    reportError: (error, where) => actions.reportError?.(error, where),
+  })
+  const baseActions = teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites })
   const speechCall = (endpoint, payload, signal) => call(endpoint, payload, signal).then(
     value => ({ ok: true, value }),
     error => ({ ok: false, error: { code: error?.code ?? 'speech/error', message: error?.message ?? String(error) } }),
@@ -333,39 +310,120 @@ export function createTeam() {
     cancelPreparation: providerId => speechCall('speech-cancel', { providerId }),
     transcribe: (request, signal) => speechCall('speech-transcribe', request ?? {}, signal),
   }
-  const clearShortcuts = () => ui.set(state => (state.shortcuts ? { ...state, shortcuts: false } : state))
 
   // Unified right sidebar workspace state: coexists with Bot/Group details, browser, side
   // chats, and tasks inside one shared `BotPanel` strip.
-  const EMPTY_RIGHT_PANEL = { tabs: [], tab: 'files', file: null, fileSessionId: null, fileRoot: null, changes: null, terminalNonce: 0 }
-  const STALE_WORKSPACE_TABS = new Set(['preview', 'changes'])
+  const EMPTY_RIGHT_PANEL = { tabs: [], tab: 'files', previews: {}, file: null, fileLine: null, fileSessionId: null, fileRoot: null, fileFallback: null, revealDir: null, revealNonce: 0, changes: null, terminalNonce: 0 }
+  const isPreviewTabId = id => id === 'preview' || (typeof id === 'string' && id.startsWith('preview:'))
+  const normalizePreviewPosix = (raw) => {
+    if (typeof raw !== 'string' || raw === '') return ''
+    const isUnc = raw.startsWith('\\\\') || raw.startsWith('//')
+    let s = raw.replace(/\\/g, '/')
+    let prefix = ''
+    if (isUnc) {
+      prefix = '//'
+      s = s.replace(/^\/+/, '')
+    } else if (/^[A-Za-z]:\//.test(s)) {
+      prefix = `${s[0].toLowerCase()}:/`
+      s = s.slice(3)
+    } else if (s.startsWith('/')) {
+      prefix = '/'
+      s = s.slice(1)
+    }
+    const out = []
+    for (const part of s.split('/')) {
+      if (part === '' || part === '.') continue
+      if (part === '..') {
+        if (out.length > 0 && out.at(-1) !== '..') out.pop()
+        else if (!prefix) out.push('..')
+      } else {
+        out.push(part)
+      }
+    }
+    return prefix + out.join('/')
+  }
+  const canonicalPreviewPath = (target, root = null) => {
+    const normTarget = normalizePreviewPosix(target)
+    if (!normTarget) return ''
+    if (normTarget.startsWith('/') || /^[a-z]:\//.test(normTarget)) return normTarget
+    const normRoot = normalizePreviewPosix(root)
+    if (!normRoot) return normTarget
+    return normalizePreviewPosix(`${normRoot}/${normTarget}`)
+  }
+  const previewTabIdFor = (path, sessionId, root) => {
+    const canon = canonicalPreviewPath(path, root)
+    if (canon.startsWith('/') || /^[a-z]:\//.test(canon)) return `preview:${canon}`
+    return `preview:${sessionId ?? ''}:${root ?? ''}:${canon || path}`
+  }
+  const syncActivePreviewFields = (panel) => {
+    const activePreview = isPreviewTabId(panel.tab) ? (panel.previews?.[panel.tab] ?? null) : null
+    if (activePreview) {
+      return {
+        ...panel,
+        file: activePreview.path,
+        fileLine: activePreview.line ?? null,
+        fileSessionId: activePreview.sessionId ?? null,
+        fileRoot: activePreview.root ?? null,
+        fileFallback: activePreview.fallback ?? null,
+      }
+    }
+    const firstPreviewId = panel.tabs.find(id => isPreviewTabId(id) && panel.previews?.[id])
+    const fallbackPreview = firstPreviewId ? panel.previews[firstPreviewId] : null
+    return {
+      ...panel,
+      file: fallbackPreview?.path ?? null,
+      fileLine: fallbackPreview?.line ?? null,
+      fileSessionId: fallbackPreview?.sessionId ?? null,
+      fileRoot: fallbackPreview?.root ?? null,
+      fileFallback: fallbackPreview?.fallback ?? null,
+    }
+  }
   const normalizeRightPanel = (prev) => {
-    if (!prev || typeof prev !== 'object') return { ...EMPTY_RIGHT_PANEL, tabs: [] }
+    if (!prev || typeof prev !== 'object') return { ...EMPTY_RIGHT_PANEL, tabs: [], previews: {} }
     const tabs = Array.isArray(prev.tabs)
       ? prev.tabs.filter(id => typeof id === 'string' && id !== '')
       : (typeof prev.tab === 'string' && prev.tab !== '' ? [prev.tab] : [])
-    return { ...EMPTY_RIGHT_PANEL, ...prev, tabs }
+    const previews = prev.previews && typeof prev.previews === 'object' ? { ...prev.previews } : {}
+    if (tabs.includes('preview') && prev.file && !previews.preview) {
+      previews.preview = {
+        id: 'preview',
+        path: prev.file,
+        line: prev.fileLine ?? null,
+        sessionId: prev.fileSessionId ?? null,
+        root: prev.fileRoot ?? null,
+        fallback: prev.fileFallback ?? null,
+      }
+    }
+    return { ...EMPTY_RIGHT_PANEL, ...prev, tabs, previews }
   }
   const pruneStaleWorkspace = (prev) => {
     if (!prev) return null
     const normalized = normalizeRightPanel(prev)
-    const keptTabs = normalized.tabs.filter(id => !STALE_WORKSPACE_TABS.has(id))
+    const keptTabs = normalized.tabs.filter(id => !isPreviewTabId(id) && id !== 'changes')
     if (keptTabs.length === 0) return null
     const nextTab = keptTabs.includes(normalized.tab) ? normalized.tab : keptTabs[keptTabs.length - 1]
+    const hadPreviews = Object.keys(normalized.previews).length > 0
     const changed = keptTabs.length !== normalized.tabs.length
       || nextTab !== prev.tab
+      || hadPreviews
       || prev.file !== null
+      || prev.fileLine !== null
       || prev.fileSessionId !== null
       || prev.fileRoot !== null
+      || prev.revealDir !== null
       || prev.changes !== null
     if (!changed) return prev
     return {
       ...normalized,
       tabs: keptTabs,
       tab: nextTab,
+      previews: {},
       file: null,
+      fileLine: null,
       fileSessionId: null,
       fileRoot: null,
+      fileFallback: null,
+      revealDir: null,
       changes: null,
     }
   }
@@ -393,6 +451,13 @@ export function createTeam() {
 
   const actions = {
     ...baseActions,
+    ...createStoreActions({ store }),
+    ...nav.actions,
+    ...updateCtrl.actions,
+    ...browserCtrl.actions,
+    draftFiles: draftFilesCtrl.draftFiles,
+    restoreDraftFiles: draftFilesCtrl.restoreDraftFiles,
+    releaseDraftFiles: draftFilesCtrl.releaseDraftFiles,
     closePanel: () => {
       baseActions.closePanel()
       ui.set(state => (state.rightPanel !== null || state.panelYield ? { ...state, rightPanel: null, panelYield: false } : state))
@@ -408,15 +473,28 @@ export function createTeam() {
       baseActions.toggleDetails(id, force)
       ui.set(state => (state.details === null && (state.rightPanel !== null || state.panelYield) ? { ...state, rightPanel: null, panelYield: false } : state))
     },
-    openSettings: (...args) => { clearShortcuts(); return baseActions.openSettings(...args) },
-    openPalette: (...args) => { clearShortcuts(); return baseActions.openPalette(...args) },
-    openGroupSearch: (...args) => { clearShortcuts(); return baseActions.openGroupSearch?.(...args) },
-    openNewChat: (...args) => { clearShortcuts(); return baseActions.openNewChat(...args) },
-    learningAnswer: (id, approve) => after(call('learning-answer', { id, approve })),
+    selectPanel: (id) => {
+      if (typeof id !== 'string' || id === '') return
+      if (id === 'files' || id === 'terminal' || id === 'preview' || id === 'changes') {
+        openWorkspaceTab(id)
+        return
+      }
+      if (
+        id === 'overview' || id === 'general' || id === 'shortcuts' || id === 'appearance'
+        || id === 'models' || id === 'local-agents' || id === 'bot-models' || id === 'deepseek-services'
+        || id === 'bots' || id === 'groups' || id === 'schedules'
+        || id === 'connectors' || id === 'im' || id === 'phone' || id === 'api'
+        || id === 'computer' || id === 'browser' || id === 'capabilities' || id === 'secrets'
+        || id === 'plugins' || id === 'usage' || id === 'about' || id === 'privacy' || id === 'feedback'
+      ) {
+        actions.openSettings(id)
+        return
+      }
+      actions.openSettings('overview')
+    },
     // The full-pane overlays sit above the conversation, so opening one dismisses them.
     // Switching conversations also clears any preview/diff belonging to the previous workspace.
     isAgentSession: id => isAgentSessionId(id),
-    surfaceMode: () => surface.getSnapshot().mode,
     setSurface: async (mode) => {
       const nextMode = mode === 'agent' ? 'agent' : 'bot'
       const prevShown = shown.getSnapshot()
@@ -475,11 +553,12 @@ export function createTeam() {
         : (snap.mainBotId ?? snap.bots?.[0]?.id)
       if (targetTeam) actions.openSession(targetTeam)
     },
-    openSession: (id) => {
+    openSession: (id, message) => {
       if (isAgentSessionId(id)) {
         actions.openAgentSession(id)
         return
       }
+      nav.bumpNavSeq()
       if (surface.getSnapshot().mode === 'agent') {
         writeMode('bot')
         surface.set({ mode: 'bot' })
@@ -487,15 +566,18 @@ export function createTeam() {
       lastTeamSession = id
       const next = partFor(id)
       const switched = next !== shown.getSnapshot()
+      const fromInbox = ui.getSnapshot().inbox === true
       show(next)
       ui.set((state) => {
-        const dropOverlay = Boolean(state.newChat || state.exchange || state.menu || state.palette || state.shortcuts || state.inbox)
+        const messageJump = next === id ? messageJumpTarget(id, message) : null
+        const dropOverlay = Boolean(state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.shortcuts || state.inbox || state.inboxTarget || state.pendingOpen)
         const rp = switched ? pruneStaleWorkspace(state.rightPanel) : state.rightPanel
         const foldWorkspace = switched && state.view === 'workspace' && rp === null
-        if (!dropOverlay && rp === state.rightPanel && !foldWorkspace) return state
+        if (!dropOverlay && rp === state.rightPanel && !foldWorkspace && !messageJump && !state.messageJump) return state
         return {
           ...state,
-          ...(dropOverlay ? { newChat: null, exchange: null, menu: null, palette: null, shortcuts: false, inbox: false } : {}),
+          messageJump,
+          ...(dropOverlay ? { newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, shortcuts: false, inbox: false, inboxTarget: fromInbox ? next : null, pendingOpen: null } : {}),
           ...(foldWorkspace ? { view: 'details' } : {}),
           rightPanel: rp,
         }
@@ -503,16 +585,33 @@ export function createTeam() {
     },
     openAgentSession: (sessionId) => {
       if (!sessionId) return
+      nav.bumpNavSeq()
       const switched = sessionId !== shown.getSnapshot()
+      const fromInbox = ui.getSnapshot().inbox === true
       lastAgentSession = sessionId
+      const hasClassicBrowser = Boolean(
+        roster.getSnapshot().browser === true
+        && hasBrowser
+        && (browserTabs.getSnapshot()[CLASSIC_BROWSER_OWNER]?.ids?.length ?? 0) > 0,
+      )
       show(sessionId)
       ui.set((state) => {
         const rp = switched ? pruneStaleWorkspace(state.rightPanel) : state.rightPanel
-        const keepPanel = Boolean(state.details && rp !== null && rp.tabs.length > 0)
+        const hasWorkspace = rp !== null && rp.tabs.length > 0
+        const keepBrowser = Boolean(state.details && state.view === 'browser' && hasClassicBrowser)
+        const keepWorkspace = Boolean(state.details && hasWorkspace)
+        const keepPanel = keepBrowser || keepWorkspace
         return {
           ...state,
           ...(keepPanel
-            ? { details: sessionId, view: 'workspace', renaming: false, tab: null, side: null, task: null }
+            ? {
+                details: sessionId,
+                view: keepBrowser ? 'browser' : 'workspace',
+                renaming: false,
+                tab: null,
+                side: null,
+                task: null,
+              }
             : { details: null, view: 'details', renaming: false, tab: null, side: null, task: null, panelYield: false }),
           newChat: null,
           exchange: null,
@@ -521,7 +620,9 @@ export function createTeam() {
           groupSearch: null,
           shortcuts: false,
           inbox: false,
-          rightPanel: keepPanel ? rp : null,
+          inboxTarget: fromInbox ? sessionId : null,
+          pendingOpen: null,
+          rightPanel: keepWorkspace ? rp : null,
         }
       })
     },
@@ -565,6 +666,8 @@ export function createTeam() {
     },
     archiveAgentSession: async (agentId, sessionId) => {
       await after(call('agent-archive', { agentId, sessionId }))
+      pruneRemovedChatDrafts([sessionId], questionDrafts)
+      pruneFailedSends([sessionId])
       if (lastAgentSession === sessionId) lastAgentSession = null
       if (shown.getSnapshot() === sessionId) {
         const snap = roster.getSnapshot()
@@ -582,11 +685,13 @@ export function createTeam() {
       editRow(sessionId, row => ({ ...row, title: clean, displayTitle: clean, blank: false }))
       void refreshClassicSessions()
     },
-    beginAgentRename: sessionId => ui.set(state => ({ ...state, renameAgent: sessionId })),
-    endAgentRename: () => ui.set(state => (state.renameAgent ? { ...state, renameAgent: null } : state)),
     removeAgent: async (agentId) => {
       const owned = roster.getSnapshot().agentsById?.[agentId]?.sessions ?? []
       const result = await after(call('remove-agent', { agentId }))
+      if (owned.length > 0) {
+        pruneRemovedChatDrafts(owned, questionDrafts)
+        pruneFailedSends(owned)
+      }
       if (owned.includes(lastAgentSession)) lastAgentSession = null
       const currentShown = shown.getSnapshot()
       if (currentShown !== null && owned.includes(currentShown)) {
@@ -598,6 +703,33 @@ export function createTeam() {
       return result
     },
     stopAgent: (agentId, sessionId) => after(call('stop-agent', sessionId ? { agentId, sessionId } : { agentId })),
+    sessionControls: sessionId => call('session-controls', { sessionId }),
+    selectSessionModel: (sessionId, ref, effort) => after(call('session-model', {
+      sessionId,
+      ...(ref !== undefined ? { ref } : {}),
+      ...(effort !== undefined ? { effort } : {}),
+    })),
+    setSessionPermission: (sessionId, preset) => after(call('session-permission', { sessionId, preset })),
+    sessionCommands: (sessionId, options) => call('session-commands', {
+      sessionId,
+      ...(options?.wake ? { wake: true } : {}),
+    }),
+    runSessionCommand: (sessionId, line, extra) => after(call('session-command-run', {
+      sessionId,
+      line,
+      ...(extra?.images?.length ? { images: extra.images } : {}),
+      ...(extra?.files?.length ? { files: extra.files } : {}),
+    })),
+    sessionSkills: sessionId => call('session-skills', { sessionId }),
+    sessionFiles: (sessionId, query = '') => call('session-files', { sessionId, query }),
+    answerUserQuestion: (sessionId, requestId, answers) => after(call('session-question-answer', { sessionId, requestId, answers })),
+    dismissUserQuestion: (sessionId, requestId) => after(call('session-question-dismiss', { sessionId, requestId })),
+    updateSessionQueue: (sessionId, itemId, action) => after(call('session-queue-update', { sessionId, itemId, action })),
+    steerSessionQueue: (sessionId, itemIds) => after(call('session-queue-update', {
+      sessionId,
+      ...(Array.isArray(itemIds) && itemIds.length > 0 ? { itemIds } : {}),
+      action: { kind: 'steer-all' },
+    })),
     createClassicSession: (options = {}) => {
       const snap = roster.getSnapshot()
       if (snap.readOnly) return undefined
@@ -621,75 +753,89 @@ export function createTeam() {
       await pull().catch(() => {})
       await refreshClassicSessions()
     },
-    landOn: id => show(partFor(id)),
-    setSidebarPref: (pref) => {
-      const next = pref === 'rail' || pref === 'hidden' ? pref : 'open'
-      const nextShown = next === 'hidden' ? sidebarSaved.shown : next
-      if (sidebarSaved.pref === next && sidebarSaved.shown === nextShown) return
-      sidebarSaved = { ...sidebarSaved, pref: next, shown: nextShown }
-      writeSidebar(sidebarSaved)
-      layout.set({ ...sidebarSaved, wide: next === 'open' })
+    steerQueued: async (sessionId) => {
+      if (!sessionId) return
+      const rows = sessionQueues.getSnapshot()[sessionId] ?? []
+      const ids = rows
+        .filter(row => typeof row?.id === 'string' && row.id !== '' && row?.source?.kind === 'user')
+        .map(row => row.id)
+      if (ids.length === 0) return
+      try {
+        if (roster.getSnapshot().byId?.[sessionId] !== undefined && typeof actions.steerQueueBatch === 'function') {
+          try {
+            const result = await actions.steerQueueBatch(sessionId, ids)
+            if (result?.fallback !== true) return
+          } catch (error) {
+            if (error?.code !== 'bot/not-found') throw error
+          }
+        }
+        await actions.steerSessionQueue(sessionId, ids)
+      } catch {
+        actions.reportError?.(new Error(t('Couldn’t steer the queued messages. Try again.')), 'steer-queue')
+      }
     },
-    setSidebarWidth: (width) => {
-      if (!Number.isFinite(width)) return
-      const clamped = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, Math.round(width)))
-      if (sidebarSaved.width === clamped) return
-      sidebarSaved = { ...sidebarSaved, width: clamped }
-      writeSidebar(sidebarSaved)
-      layout.set(state => (state.width === clamped ? state : { ...sidebarSaved, wide: state.pref === 'open' }))
-    },
-    toggleLeftHidden: () => {
-      ui.set(state => (state.leftDrawer ? { ...state, leftDrawer: false } : state))
-      actions.setSidebarPref(toggledPref(layout.getSnapshot().pref, sidebarSaved.shown))
-    },
-    setLeftDrawer: on => ui.set(state => (state.leftDrawer === Boolean(on) ? state : { ...state, leftDrawer: Boolean(on) })),
-    setPanelYield: on => ui.set(state => (state.panelYield === Boolean(on) ? state : { ...state, panelYield: Boolean(on) })),
+    holdSettingsLook: () => () => {},
+    watchAgentTerminals: sessionId => watchAgentTerminals(slots, sessionId, error => actions.reportError?.(error, 'right-sidebar')),
+    signInEntry: () => accountBridge.signInEntry(),
+    canSignIn: () => accountBridge.canSignIn(),
+    accountT: () => accountBridge.accountT(),
     toggleSidebar: () => actions.toggleLeftHidden(),
     setSidebarWide: next => actions.setSidebarPref(next ? 'open' : 'hidden'),
     openShortcuts: () => ui.set(state => ({ ...state, shortcuts: true, menu: null, palette: null, groupSearch: null })),
     closeShortcuts: () => ui.set(state => (state.shortcuts ? { ...state, shortcuts: false } : state)),
-    markUnread: id => writeUnread(id, true),
-    clearUnread: id => writeUnread(id, false),
-    beginVisit: (id) => {
-      // A conversation a Bot started, never opened here, is unread from its start.
-      const made = roster.getSnapshot().byId[id] ?? roster.getSnapshot().roomsById[id]
-      const seen = seenAt[seenKey(id)] ?? (made?.createdBy && Number.isFinite(made.createdAt) ? made.createdAt : null)
-      ui.set(state => ({ ...state, visits: { ...state.visits, [id]: { seen, entered: Date.now() } } }))
-    },
-    endVisit: (id) => {
-      leaveVisits([id])
-      ui.set((state) => {
-        if (!(id in (state.visits ?? {}))) return state
-        const visits = { ...state.visits }
-        delete visits[id]
-        return { ...state, visits }
-      })
-    },
-    toggleReaction: (key, index, emoji) => {
-      const reactions = reactionStore.update(saved => toggleReaction(saved, key, index, emoji), ui.getSnapshot().reactions)
-      ui.set(state => ({ ...state, reactions }))
-    },
-    // The window has no DSH status bar, so the Bot's details show its figures.
-    runStats: botId => call('run-stats', { botId }),
-    // Nor DSH's settings: model providers and their keys have a Models page here, and a
-    // first model choice takes a missing API key itself.
-    providers: () => call('providers'),
-    setProviderKey: (provider, value) => after(call('provider-key', { provider, value })),
-    addProvider: body => after(call('provider-add', body)),
-    providerModels: body => call('provider-models', body),
-    removeProvider: provider => after(call('provider-remove', { provider })),
-    openModels: () => actions.openSettings('models'),
     hasRightSidebar: () => true,
     canOpenFiles: () => true,
     canOpenTerminal: () => !roster.getSnapshot().readOnly,
     openFiles: () => openWorkspaceTab('files'),
+    revealFolder: (input) => {
+      const raw = typeof input === 'string' ? input : (typeof input?.path === 'string' ? input.path : '')
+      const target = raw.replace(/[\\/]+$/, '')
+      const revealSessionId = typeof input?.sessionId === 'string' && input.sessionId !== '' ? input.sessionId : null
+      openWorkspaceTab('files', prev => ({
+        ...prev,
+        revealDir: target,
+        revealNonce: (prev?.revealNonce ?? 0) + 1,
+      }), revealSessionId)
+    },
     openFile: (path) => {
       const target = typeof path === 'string' ? path : (typeof path?.path === 'string' ? path.path : '')
       if (target === '') return
       const fileSessionId = typeof path?.sessionId === 'string' && path.sessionId !== '' ? path.sessionId : null
+      const isDir = path?.isDir === true || (/[\\/]$/.test(target) && target !== '/' && !/^[A-Za-z]:[\\/]$/.test(target))
+      if (isDir) {
+        actions.revealFolder({ path: target, sessionId: fileSessionId })
+        return
+      }
       const fileRoot = typeof path?.root === 'string' && path.root !== '' ? path.root : null
+      const fileLine = Number.isInteger(path?.line) && path.line > 0 ? path.line : null
       const fileFallback = typeof path?.onUnavailable === 'function' ? path.onUnavailable : null
-      openWorkspaceTab('preview', prev => ({ ...prev, file: target, fileSessionId, fileRoot, fileFallback }), fileSessionId)
+      const currentPanel = ui.getSnapshot().rightPanel
+      const existingEntries = Object.values(currentPanel?.previews ?? {})
+      const inferredRoot = fileRoot ?? existingEntries.find(e => typeof e?.root === 'string' && e.root !== '')?.root ?? null
+      const targetCanon = canonicalPreviewPath(target, inferredRoot)
+      const matchedExisting = existingEntries.find((entry) => {
+        if (!entry) return false
+        const entryCanon = canonicalPreviewPath(entry.path, entry.root ?? inferredRoot)
+        return entryCanon !== '' && entryCanon === targetCanon
+      })
+      const tabId = matchedExisting?.id ?? previewTabIdFor(target, fileSessionId, inferredRoot)
+      openWorkspaceTab(tabId, (prev) => {
+        const prevEntry = prev.previews?.[tabId] ?? null
+        const nextLineNonce = fileLine !== null ? ((prevEntry?.lineNonce ?? 0) + 1) : (prevEntry?.lineNonce ?? 0)
+        const nextPreviews = {
+          ...prev.previews,
+          [tabId]: {
+            id: tabId,
+            path: prevEntry?.root && !fileRoot ? prevEntry.path : target,
+            line: fileLine ?? prevEntry?.line ?? null,
+            lineNonce: nextLineNonce,
+            sessionId: fileSessionId ?? prevEntry?.sessionId ?? null,
+            root: fileRoot ?? prevEntry?.root ?? null,
+            fallback: fileFallback ?? prevEntry?.fallback ?? null,
+          },
+        }
+        return syncActivePreviewFields({ ...prev, previews: nextPreviews })
+      }, fileSessionId)
     },
     openChanges: async (changes) => {
       if (!changes || typeof changes !== 'object' || typeof changes.sessionId !== 'string' || !Number.isInteger(changes.seq)) return
@@ -698,25 +844,50 @@ export function createTeam() {
       if (!available) { actions.notice?.(t('These changes are no longer available')); return }
       openWorkspaceTab('changes', prev => ({ ...prev, changes }), changes.sessionId)
     },
-    newTerminal: () => openWorkspaceTab('terminal', prev => ({ ...prev, terminalNonce: (prev?.terminalNonce ?? 0) + 1 })),
-    setRightPanelTab: (tabId) => openWorkspaceTab(tabId),
+    newTerminal: () => openWorkspaceTab('terminal', prev => ({ ...prev, terminalNonce: ++terminalNonceSeq })),
+    consumeTerminalNonce: (nonce) => {
+      if (!nonce) return
+      ui.set((state) => {
+        if (!state.rightPanel || state.rightPanel.terminalNonce !== nonce) return state
+        return { ...state, rightPanel: { ...state.rightPanel, terminalNonce: 0 } }
+      })
+    },
+    setRightPanelTab: (tabId) => openWorkspaceTab(tabId, (prev) => {
+      if (tabId === 'preview' && !prev.previews?.preview) {
+        const firstPreviewId = prev.tabs.find(id => isPreviewTabId(id) && prev.previews?.[id])
+        if (firstPreviewId) {
+          return syncActivePreviewFields({
+            ...prev,
+            tabs: prev.tabs.filter(id => id !== 'preview'),
+            tab: firstPreviewId,
+          })
+        }
+      }
+      return syncActivePreviewFields(prev)
+    }),
     closeWorkspaceTab: (tabId) => {
       if (typeof tabId !== 'string' || tabId === '') return
       const snap = roster.getSnapshot()
       ui.set((state) => {
         if (!state.rightPanel) return state
         const prev = normalizeRightPanel(state.rightPanel)
-        const remaining = prev.tabs.filter(id => id !== tabId)
+        const targetId = tabId === 'preview' && !prev.tabs.includes('preview')
+          ? (isPreviewTabId(prev.tab) ? prev.tab : prev.tabs.find(id => isPreviewTabId(id)) ?? tabId)
+          : tabId
+        const remaining = prev.tabs.filter(id => id !== targetId)
+        const nextPreviews = { ...prev.previews }
+        if (isPreviewTabId(targetId)) delete nextPreviews[targetId]
         if (remaining.length > 0) {
           return {
             ...state,
-            rightPanel: {
+            rightPanel: syncActivePreviewFields({
               ...prev,
               tabs: remaining,
-              tab: prev.tab === tabId ? remaining[remaining.length - 1] : prev.tab,
-              ...(tabId === 'preview' ? { file: null, fileSessionId: null, fileRoot: null, fileFallback: null } : {}),
-              ...(tabId === 'changes' ? { changes: null } : {}),
-            },
+              tab: prev.tab === targetId ? remaining[remaining.length - 1] : prev.tab,
+              previews: nextPreviews,
+              ...(targetId === 'changes' ? { changes: null } : {}),
+              ...(targetId === 'terminal' ? { terminalNonce: 0 } : {}),
+            }),
           }
         }
         if (state.view !== 'workspace') return { ...state, rightPanel: null }
@@ -725,19 +896,33 @@ export function createTeam() {
         const room = subjectId ? snap.roomsById?.[subjectId] : undefined
         if (bot || room) {
           const hasSide = Boolean(bot && state.side && (snap.sideChats?.[bot.id] ?? []).some(chat => chat?.id === state.side))
-          const hasBrowser = Boolean(
+          const hasBotBrowser = Boolean(
             bot
             && snap.browser === true
-            && browsers
-            && (browsers.tabs.getSnapshot()[bot.id]?.ids?.length ?? 0) > 0,
+            && hasBrowser
+            && (browserTabs.getSnapshot()[bot.id]?.ids?.length ?? 0) > 0,
           )
           return {
             ...state,
             rightPanel: null,
-            view: hasSide ? 'side' : hasBrowser ? 'browser' : 'details',
+            view: hasSide ? 'side' : hasBotBrowser ? 'browser' : 'details',
             ...(hasSide ? {} : { side: null }),
             renaming: false,
             tab: null,
+          }
+        }
+        if (surface.getSnapshot().mode === 'agent'
+          && snap.browser === true
+          && hasBrowser
+          && (browserTabs.getSnapshot()[CLASSIC_BROWSER_OWNER]?.ids?.length ?? 0) > 0) {
+          return {
+            ...state,
+            rightPanel: null,
+            view: 'browser',
+            renaming: false,
+            tab: null,
+            side: null,
+            task: null,
           }
         }
         return {
@@ -766,183 +951,20 @@ export function createTeam() {
     voiceSetup: (providerId) => (roster.getSnapshot().speech === true && providerId !== undefined
       ? { prepare: () => requestPreparation(speechClient, providerId) }
       : null),
-    noteTurnFacts: (sessionId, facts) => {
-      if (!sessionId) return
-      if (!facts) {
-        if (!turnFactsBySession.has(sessionId)) return
-        turnFactsBySession.delete(sessionId)
-      } else {
-        turnFactsBySession.set(sessionId, facts)
-      }
-      notifyTurnWatchers(sessionId)
-    },
-    turnFacts: sessionId => turnFactsBySession.get(sessionId) ?? EMPTY_TURN_FACTS,
-    watchTurns: (sessionId, listener) => {
-      if (!sessionId || typeof listener !== 'function') return () => {}
-      let set = turnWatchers.get(sessionId)
-      if (!set) { set = new Set(); turnWatchers.set(sessionId, set) }
-      set.add(listener)
-      return () => {
-        set.delete(listener)
-        if (set.size === 0) turnWatchers.delete(sessionId)
-      }
-    },
-    noteSent: (sessionId) => {
-      sent.set(state => ({ ...state, [sessionId]: [...(state[sessionId] ?? EMPTY_PENDING), { placement: 'direct', time: Date.now() }] }))
-    },
-    checkUpdate: async () => {
-      const value = await call('update-check', { fresh: true })
-      mergeUpdate(value)
-      scheduleUpdate(value)
-    },
-    installUpdate: async () => {
-      const value = await call('update-install')
-      mergeUpdate(value)
-      wakeUpdate()
-    },
-    installDshUpdate: async () => {
-      const dsh = await call('dsh-update-install')
-      update.set(previous => ({ ...previous, dsh }))
-      wakeUpdate()
-    },
-    checkOwnApp: async () => { await globalThis.dsBotApp?.updates?.check?.() },
-    installOwnApp: async () => { await globalThis.dsBotApp?.updates?.install?.() },
-    openOwnApp: async () => { await globalThis.dsBotApp?.updates?.open?.() },
-    downloadOwnApp: async () => { await globalThis.dsBotApp?.updates?.download?.() },
-    setOwnAppAutoUpdate: async (enabled) => { await globalThis.dsBotApp?.updates?.setAutoUpdate?.(enabled === true) },
-  }
-
-  // Without the Desktop bridge these stay undefined, and no browser control renders.
-  if (browsers) {
-    Object.assign(actions, {
-      // The globe / `+ -> Browser` trigger: the Bot's active tab in the browser view, or a new tab.
-      openBrowser: (id) => {
-        const bot = roster.getSnapshot().byId[id]
-        if (!bot) return
-        browsers.ensureTabs(bot.id)
-        if (browsers.tabs.getSnapshot()[bot.id]?.active == null) browsers.openTab(bot.id)
-        ui.set(state => ({ ...state, inbox: false, details: id, view: 'browser', renaming: false, tab: null, panelYield: true }))
-      },
-      toggleBrowser: (id) => {
-        const snap = roster.getSnapshot()
-        if (snap.browser === false) return
-        const bot = snap.byId?.[id]
-        if (!bot) return
-        const state = ui.getSnapshot()
-        const detailsBotId = state.details ? (snap.byId?.[state.details]?.id ?? state.details) : null
-        if (state.details && state.view === 'browser' && detailsBotId === bot.id) {
-          actions.closePanel()
-          return
-        }
-        actions.openBrowser(bot.id)
-      },
-      // `+` on the strip or the drawer's new-tab card: a blank tab in the browser view.
-      browserNewTab: (id) => {
-        const bot = roster.getSnapshot().byId[id]
-        if (!bot) return null
-        browsers.ensureTabs(bot.id)
-        const tabId = browsers.openTab(bot.id)
-        ui.set(state => ({ ...state, inbox: false, details: id, view: 'browser', renaming: false, tab: null, panelYield: true }))
-        return tabId
-      },
-      // A drawer card: its tab active, the panel on the browser view.
-      browserPick: (id, tabId) => {
-        const bot = roster.getSnapshot().byId[id]
-        if (!bot) return
-        browsers.activate(bot.id, tabId)
-        ui.set(state => ({ ...state, inbox: false, details: id, view: 'browser', renaming: false, tab: null, panelYield: true }))
-      },
-      browserEnsure: botId => browsers.ensureTabs(botId),
-      browserCloseTab: async (botId, tabId) => {
-        await browsers.closeTab(botId, tabId)
-        const remaining = browsers.tabs.getSnapshot()[botId]
-        if (remaining && remaining.ids.length > 0) return
-        const snap = roster.getSnapshot()
-        ui.set((state) => {
-          if (!state.details || state.view !== 'browser') return state
-          const subjectBot = snap.byId?.[state.details]
-          if (subjectBot && subjectBot.id !== botId) return state
-          const hasWorkspace = (state.rightPanel?.tabs?.length ?? 0) > 0
-          if (hasWorkspace) return { ...state, view: 'workspace', renaming: false, tab: null }
-          const hasSide = Boolean(subjectBot && state.side && (snap.sideChats?.[subjectBot.id] ?? []).some(chat => chat?.id === state.side))
-          if (hasSide) return { ...state, view: 'side', renaming: false, tab: null }
-          return { ...state, view: 'details', renaming: false, tab: null }
-        })
-      },
-      browserActivate: (botId, tabId) => browsers.activate(botId, tabId),
-      browserShow: (tabId, box) => browsers.show(tabId, box),
-      browserNavigate: (tabId, input) => browsers.navigate(tabId, input),
-      browserCommand: (tabId, name) => browsers.command(tabId, name),
-      browserFocus: tabId => browsers.focus(tabId),
-      browserTakeover: bridge.views ? async (botId) => {
-        const result = await call('browser-takeover', { botId })
-        await bridge.views.hold(botId, true)
-        return result
-      } : undefined,
-      browserStop: bridge.views ? async (botId) => {
-        const result = await call('browser-stop', { botId })
-        await bridge.views.hold(botId, true)
-        return result
-      } : undefined,
-      // `answer` is a handoff card's { callId, outcome }; the panel's Give back sends none.
-      browserGiveBack: bridge.views ? async (botId, answer = {}) => {
-        const result = await call('browser-give-back', { botId, ...answer })
-        await bridge.views.hold(botId, false)
-        return result
-      } : undefined,
-      // Cookie imports, only where the bridge offers them (the desktop app): an installed
-      // browser profile, a file, or pasted cookies/cURL is previewed, then applied into
-      // the Bot's storage key.
-      browserImport: typeof bridge.importSources === 'function' ? {
-        sources: () => bridge.importSources(),
-        probe: typeof bridge.importProbe === 'function' ? source => bridge.importProbe(source) : null,
-        pick: () => bridge.importPick(),
-        paste: typeof bridge.importPaste === 'function' ? (text, defaultUrl) => bridge.importPaste(text, defaultUrl) : null,
-        launch: typeof bridge.importLaunch === 'function' ? source => bridge.importLaunch(source) : null,
-        openPermission: typeof bridge.importOpenPermission === 'function' ? () => bridge.importOpenPermission() : null,
-        live: (source, close, requestId) => bridge.importLive(source, close, requestId),
-        apply: (botId, pending, options) => bridge.importApply(
-          Array.isArray(botId) ? botId.map(id => `bot:${id}`) : `bot:${botId}`,
-          pending,
-          options,
-        ),
-        cancel: pending => bridge.importCancel(pending),
-      } : null,
-    })
+    noteTurnFacts: (sessionId, facts) => sessionStore.noteTurnFacts(sessionId, facts),
+    closingReply: (sessionId, turn) => sessionStore.closingReply(sessionId, turn),
+    turnFacts: sessionId => sessionStore.turnFacts(sessionId),
+    watchTurns: (sessionId, listener) => sessionStore.watchTurns(sessionId, listener),
+    noteSent: (sessionId, meta) => sessionStore.noteSent(sessionId, meta),
+    noteReplyArrival: (sessionId, delta) => sessionStore.noteReplyArrival(sessionId, delta),
+    reconnectFeed: () => { restartFeed() },
   }
 
   // Running and the tool at work come with the team's state; the plugin reads them from
   // DSH's Session status and its own tool cells.
-  const followWork = () => {
-    const snap = work.getSnapshot()
-    const bots = snap.bots ?? {}
-    const rooms = snap.rooms ?? {}
-    const agentsWork = snap.agents ?? {}
-    const r = roster.getSnapshot()
-    for (const bot of r.bots) {
-      const part = currentPart(bot)
-      const doing = bots[bot.id]?.roomId === undefined ? bots[bot.id] : undefined
-      setStatus(part, { running: doing !== undefined })
-      actions.noteLive(part, 'tool', doing?.tool ? { label: workPhrase(doing), state: toolState(doing.tool) } : null)
-    }
-    const activeRooms = new Set(snap.activeRooms ?? [])
-    for (const room of r.rooms ?? []) {
-      const part = currentPart(room)
-      const busy = activeRooms.has(room.id) || (rooms[room.id]?.length ?? 0) > 0
-      setStatus(part, { running: busy })
-    }
-    const turns = snap.turns ?? {}
-    for (const agent of r.agents ?? []) {
-      const anyRunning = Object.keys(turns).some(sid => (agent.sessions ?? []).includes(sid))
-      for (const sid of agent.sessions ?? []) {
-        const running = turns[sid] !== undefined || (!anyRunning && agentsWork[agent.id] !== undefined && sid === shown.getSnapshot())
-        setStatus(sid, { running })
-      }
-    }
-  }
   roster.subscribe(followWork)
   work.subscribe(followWork)
-  const isCovered = snap => snap.inbox === true || Boolean(snap.newChat)
+  const isCovered = snap => snap.inbox === true || Boolean(snap.newChat) || snap.chatCovered === true
   let wasCovered = isCovered(ui.getSnapshot())
   ui.subscribe(() => {
     const covered = isCovered(ui.getSnapshot())
@@ -952,53 +974,6 @@ export function createTeam() {
     }
     wasCovered = covered
   })
-
-  const onFeed = (event, data) => {
-    if (event === 'hello') {
-      for (const sessionId of streamingReply) actions.noteLive(sessionId, 'reply', null)
-      streamingReply.clear()
-    }
-    if (event === 'message' && data?.sessionId && data.item) {
-      const { sessionId, item } = data
-      const text = item.kind === 'bot' || item.kind === 'user' ? item.text : ''
-      editRow(sessionId, row => ({
-        ...row,
-        updatedAt: Math.max(row.updatedAt ?? 0, item.time ?? 0),
-        // The sidebar's preview line; turn -1 is never a hidden exchange turn.
-        projectionValues: text ? { turnOutline: [{ turn: -1, [item.kind === 'bot' ? 'response' : 'prompt']: text }] } : row.projectionValues,
-      }))
-      if (item.kind === 'bot') {
-        if (streamingReply.delete(sessionId)) actions.noteLive(sessionId, 'reply', null)
-        if (shown.getSnapshot() !== sessionId || isCovered(ui.getSnapshot())) setStatus(sessionId, { completionUnread: true })
-      }
-      if (item.kind === 'user') sent.set(state => (state[sessionId]?.length ? { ...state, [sessionId]: state[sessionId].slice(1) } : state))
-    }
-    if (event === 'notice' && data?.kind === 'group' && data.roomId) {
-      const room = roster.getSnapshot().roomsById?.[data.roomId]
-      const roomSession = room ? currentPart(room) : data.roomId
-      if (shown.getSnapshot() !== roomSession || isCovered(ui.getSnapshot())) setStatus(roomSession, { completionUnread: true })
-      if (data.text) {
-        editRow(roomSession, row => ({
-          ...row,
-          updatedAt: Math.max(row.updatedAt ?? 0, data.time ?? 0),
-          projectionValues: { turnOutline: [{ turn: -1, response: data.text }] },
-        }))
-      }
-    }
-    // While a reply streams in, it stands in for the activity row; notify only on transitions.
-    if (event === 'stream' && data?.sessionId) {
-      const streaming = data.phase === undefined && Boolean(data.text)
-      if (streaming) {
-        if (!streamingReply.has(data.sessionId)) {
-          streamingReply.add(data.sessionId)
-          actions.noteLive(data.sessionId, 'reply', { text: true })
-        }
-      } else if (streamingReply.delete(data.sessionId)) {
-        actions.noteLive(data.sessionId, 'reply', null)
-      }
-    }
-    chat.emit(event, data)
-  }
 
   const start = () => {
     let stopped = false
@@ -1010,6 +985,16 @@ export function createTeam() {
         if (!roster.getSnapshot().ready) actions.reportError(error, 'state')
       })
     }
+    const feed = createFeedController({
+      store,
+      sessionStore,
+      openFeed,
+      read,
+      onNoteLive: (sid, kind, value) => actions.noteLive(sid, kind, value),
+      isCovered,
+      reconnectNoticeMs: RECONNECT_NOTICE_MS,
+    })
+    restartFeed = () => feed.restart()
     const startTimer = () => {
       if (timer !== undefined || stopped) return
       timer = setInterval(read, CATCH_UP_MS)
@@ -1022,229 +1007,56 @@ export function createTeam() {
     const onVisibility = () => {
       if (stopped) return
       if (document.hidden) stopTimer()
-      else { read(); startTimer() }
+      else {
+        read()
+        startTimer()
+      }
     }
     read()
-    let updateTimer
-    const nextUpdateDelay = value => (value?.phase === 'installing' || value?.dsh?.phase === 'installing' ? 2000 : 60 * 60_000)
-    const armUpdate = (value) => {
-      clearTimeout(updateTimer)
-      if (!stopped) updateTimer = setTimeout(() => { void pollUpdate() }, nextUpdateDelay(value))
-    }
-    const pollUpdate = async () => {
-      clearTimeout(updateTimer)
-      if (stopped) return
-      const value = await call('update-check', { fresh: false }).catch(() => null)
-      if (stopped) return
-      mergeUpdate(value)
-      armUpdate(value)
-    }
-    wakeUpdate = () => { void pollUpdate() }
-    scheduleUpdate = armUpdate
-    void pollUpdate()
-    let unsubscribeOwnApp = null
-    const ownAppUpdates = globalThis.dsBotApp?.updates ?? null
-    if (ownAppUpdates?.state && ownAppUpdates.subscribe) {
-      const takeOwnApp = (ownApp) => {
-        if (!stopped && ownApp) update.set(previous => ({ ...previous, ownApp }))
-      }
-      void Promise.resolve(ownAppUpdates.state()).then(takeOwnApp, () => {})
-      unsubscribeOwnApp = ownAppUpdates.subscribe(takeOwnApp)
-    }
-    const closeFeed = openFeed((event, data) => {
-      if (READ_AGAIN.has(event)) read()
-      onFeed(event, data)
+    const stopUpdates = updateCtrl.start()
+    const stopAccountExternal = accountBridge.subscribeExternal()
+    void accountBridge.refresh()
+    const stopBotCompletions = watchBotCompletions({
+      roster,
+      sessions,
+      statuses: status,
+      unread: botCompletions,
+      ui,
+      onReconcile: sessionStore.onOutlineReconcile,
     })
+    const stopFeed = feed.start()
     const stopApprovalNotices = noticeApprovals({
       work,
       roster,
       shownSession: () => shown.getSnapshot(),
       openSession: actions.openSession,
     })
-    let stopBrowsers = null
-    if (browsers) {
-      let stopReads = null
-      const syncBrowsers = () => {
-        if (stopped) return
-        const snapshot = roster.getSnapshot()
-        if (!snapshot.ready) return
-        const on = snapshot.browser === true
-        if (on && !stopReads) stopReads = serveBrowserReads({ browsers, post: call })
-        if (!on && stopReads) { stopReads(); stopReads = null }
-        // A Bot deleted here or in another window takes its guests and saved tabs along.
-        void browsers.retain(snapshot.bots.map(bot => bot.id)).catch(() => {})
-        // A panel open on a deleted subject or unavailable browser falls back cleanly to
-        // workspace (if open), details (if subject still exists), or closes completely.
-        ui.set((state) => {
-          if (!state.details) return state
-          const hasBot = Boolean(snapshot.byId[state.details])
-          const hasRoom = Boolean(snapshot.roomsById?.[state.details])
-          const hasWorkspace = (state.rightPanel?.tabs?.length ?? 0) > 0
-          if (state.view === 'browser') {
-            if (on && hasBot) return state
-            if (hasWorkspace) return { ...state, view: 'workspace' }
-            if (hasBot || hasRoom) return { ...state, view: 'details' }
-            return { ...state, details: null, view: 'details', renaming: false, tab: null, side: null, task: null, panelYield: false, rightPanel: null }
-          }
-          if (!hasBot && !hasRoom && !hasWorkspace) {
-            return { ...state, details: null, view: 'details', renaming: false, tab: null, side: null, task: null, panelYield: false, rightPanel: null }
-          }
-          return state
-        })
-      }
-      syncBrowsers()
-      const offBrowserRoster = roster.subscribe(syncBrowsers)
-      stopBrowsers = () => {
-        offBrowserRoster()
-        stopReads?.()
-        stopReads = null
-        browsers.dispose()
-      }
-    }
-    // Computer use desktop bridge: floating indicator + tray rows, cursor long-poll,
-    // OS idle-time sampling for foreground gate, and tray/indicator stop actions.
-    const cleanups = []
-    const appComputer = globalThis.dsBotApp
-    if (typeof appComputer?.computer === 'function') {
-      const nameOf = id => roster.getSnapshot().byId[id]?.name ?? 'a Bot'
-      const syncComputer = () => {
-        if (stopped) return
-        const live = computer.getSnapshot()
-        const look = id => lookOf(roster.getSnapshot().byId[id])
-        const rows = (live.leases ?? []).map(entry => ({
-          botId: entry.botId,
-          name: nameOf(entry.botId),
-          app: entry.kind === 'foreground' ? t('In the foreground') : entry.appName,
-          label: entry.kind === 'foreground' ? t('{name} · foreground', { name: nameOf(entry.botId) }) : `${nameOf(entry.botId)} · ${entry.appName}`,
-          color: look(entry.botId).color,
-          avatar: look(entry.botId).image,
-        }))
-        for (const [botId, entry] of Object.entries(live.bots ?? {})) {
-          if (entry.waitingFor === 'user-idle') rows.push({ botId, waiting: true, name: nameOf(botId), app: t('waits for the computer'), label: t('{name} waits for the computer', { name: nameOf(botId) }), color: look(botId).color, avatar: look(botId).image })
-        }
-        appComputer.computer({
-          rows,
-          labels: { stop: t('Stop'), stopAll: t('Stop all'), letGo: t('Let it continue') },
-        })
-      }
-      syncComputer()
-      cleanups.push(computer.subscribe(syncComputer))
-      cleanups.push(roster.subscribe(() => {
-        const live = computer.getSnapshot()
-        if ((live.leases?.length ?? 0) > 0 || Object.values(live.bots ?? {}).some(entry => entry?.waitingFor === 'user-idle')) {
-          syncComputer()
-        }
-      }))
-    }
-    if (typeof appComputer?.computerCursor === 'function') {
-      let pollAbort = null
-      let wakeEnabled = null
-      let cancelPause = null
-      const abortPoll = () => {
-        if (pollAbort) { const ctrl = pollAbort; pollAbort = null; ctrl.abort() }
-      }
-      const waitEnabled = () => new Promise((resolve) => {
-        if (stopped || roster.getSnapshot().computer?.enabled === true) { resolve(); return }
-        wakeEnabled = resolve
-      })
-      const pause = ms => new Promise((resolve) => {
-        if (stopped) { resolve(); return }
-        const delay = setTimeout(() => {
-          if (cancelPause === cancel) cancelPause = null
-          resolve()
-        }, ms)
-        const cancel = () => {
-          clearTimeout(delay)
-          if (cancelPause === cancel) cancelPause = null
-          resolve()
-        }
-        cancelPause = cancel
-      })
-      const notifyEnabled = () => {
-        if (wakeEnabled) { const fn = wakeEnabled; wakeEnabled = null; fn() }
-      }
-      const offCursorRoster = roster.subscribe(() => {
-        if (roster.getSnapshot().computer?.enabled === true) notifyEnabled()
-        else abortPoll()
-      })
-      const runCursor = async () => {
-        let after = 0
-        while (!stopped) {
-          if (roster.getSnapshot().computer?.enabled !== true) { await waitEnabled(); continue }
-          const ctrl = new AbortController()
-          pollAbort = ctrl
-          try {
-            const reply = await call('computer-cursor-wait', { after }, ctrl.signal)
-            if (pollAbort === ctrl) pollAbort = null
-            if (stopped || ctrl.signal.aborted) continue
-            for (const event of reply?.events ?? []) {
-              if (Number.isFinite(event.seq) && event.seq > after) after = event.seq
-              if (Number.isFinite(event.t) && Number.isFinite(reply?.now) && reply.now - event.t > 3000) continue
-              const botLook = lookOf(roster.getSnapshot().byId[event.botId])
-              appComputer.computerCursor({ ...event, color: botLook.color, avatar: botLook.image })
-            }
-          } catch {
-            if (pollAbort === ctrl) pollAbort = null
-            if (!stopped && roster.getSnapshot().computer?.enabled === true) await pause(2000)
-          }
-        }
-      }
-      void runCursor()
-      cleanups.push(() => { abortPoll(); offCursorRoster(); notifyEnabled(); cancelPause?.() })
-    }
-    if (typeof appComputer?.idleSeconds === 'function') {
-      let idleTimer = 0
-      const pushIdle = () => {
-        if (stopped) return
-        const current = roster.getSnapshot()
-        if (current.computer?.enabled !== true) return
-        if (!needsIdleSample(computer.getSnapshot(), current.computer)) return
-        void Promise.resolve(appComputer.idleSeconds()).then((idle) => {
-          if (!stopped && Number.isFinite(idle)) call('computer-user-active', { idleSeconds: idle }).catch(() => {})
-        }).catch(() => {})
-      }
-      const syncIdle = () => {
-        const enabled = roster.getSnapshot().computer?.enabled === true
-        if (enabled && !idleTimer) idleTimer = setInterval(pushIdle, 2000)
-        else if (!enabled && idleTimer) { clearInterval(idleTimer); idleTimer = 0 }
-      }
-      syncIdle()
-      const offIdleRoster = roster.subscribe(syncIdle)
-      cleanups.push(() => { offIdleRoster(); if (idleTimer) clearInterval(idleTimer) })
-    }
-    if (typeof appComputer?.onComputerAction === 'function') {
-      const offAction = appComputer.onComputerAction(({ kind, botId }) => {
-        if (kind === 'stop') void actions.computerStop(botId)
-        else if (kind === 'stopall') void actions.computerStop(null, true)
-        else if (kind === 'letgo') void actions.computerAllowForeground(botId)
-      })
-      if (typeof offAction === 'function') cleanups.push(offAction)
-    }
-    cleanups.push(roster.subscribe(() => { questionDrafts.reconcileRoster(roster.getSnapshot()) }))
-    if (typeof window?.addEventListener === 'function') {
-      const onStorage = (event) => {
-        if (event.key === null || event.key === STORAGE.rescuedDrafts) questionDrafts.syncFromStorage()
-      }
-      window.addEventListener('storage', onStorage)
-      cleanups.push(() => window.removeEventListener('storage', onStorage))
-    }
+    const stopBrowsers = browserCtrl.start()
+    const cleanups = [
+      startComputerBridge({
+        call,
+        store,
+        onStop: (botId, all) => actions.computerStop(botId, all),
+        onAllowForeground: botId => actions.computerAllowForeground(botId),
+      }),
+      roster.subscribe(() => { questionDrafts.reconcileRoster(roster.getSnapshot()) }),
+      store.attachWindowListeners(globalThis.window),
+    ]
     if (typeof document === 'undefined' || !document.hidden) startTimer()
     if (typeof document?.addEventListener === 'function') document.addEventListener('visibilitychange', onVisibility)
-    const onPageHide = () => leaveVisits(Object.keys(ui.getSnapshot().visits ?? {}))
-    window.addEventListener('pagehide', onPageHide)
     return () => {
       stopped = true
-      clearTimeout(updateTimer)
-      wakeUpdate = () => {}
-      scheduleUpdate = () => {}
-      unsubscribeOwnApp?.()
-      closeFeed()
+      stopUpdates()
+      restartFeed = () => {}
+      stopAccountExternal()
+      stopBotCompletions()
+      resetPull()
+      stopFeed()
       stopApprovalNotices()
-      stopBrowsers?.()
+      stopBrowsers()
       for (const cleanup of cleanups) cleanup()
       stopTimer()
       if (typeof document?.removeEventListener === 'function') document.removeEventListener('visibilitychange', onVisibility)
-      window.removeEventListener('pagehide', onPageHide)
     }
   }
 
@@ -1254,6 +1066,8 @@ export function createTeam() {
     useUi: use(ui),
     useActivity: use(activity),
     useWork: use(work),
+    useUserQuestions: use(userQuestions),
+    useSessionQueues: use(sessionQueues),
     useMemoryNews: use(memoryNews),
     useLive: use(live),
     useCards: use(cards),
@@ -1261,11 +1075,13 @@ export function createTeam() {
     useRescuedDrafts: use(questionDrafts.rescued),
     useTurnClock: use(turnClock),
     useUpdate: use(update),
+    useConnection: use(connection),
     useRegistry: use(registry),
     useComputer: use(computer),
     useBrowserHolds: use(browserHolds),
     useBrowserPages: use(browserPages),
     useBrowserTabs: use(browserTabs),
+    useBotCompletions: use(botCompletions),
     useSessions: use(sessions),
     useSessionStatus: use(status),
     useSessionRetainInfo: (id, selector) => useSelect(sessions, list => selector(list.byId[id])),
@@ -1298,6 +1114,7 @@ export function createTeam() {
     shown: () => shown.getSnapshot(),
     surface: () => surface.getSnapshot(),
     status: () => status.getSnapshot(),
+    connection: () => connection.getSnapshot(),
   }
   return { actions, hooks, snapshots, sessionHook, chat, start }
 }
