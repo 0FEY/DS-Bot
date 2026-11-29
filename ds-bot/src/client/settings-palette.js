@@ -64,7 +64,8 @@ const ENGINE_PLUGIN_SEARCH_ENTRIES = [
 
 // Technical engine diagnostics folded under Settings → Plugins → Advanced → Engine diagnostics.
 const ENGINE_DIAGNOSTICS_SEARCH_ENTRIES = [
-  { id: 'engine:diagnostics', label: 'Engine diagnostics', page: 'plugins', target: 'diagnostics', icon: 'plugins', keywords: 'engine diagnostics advanced shell agent loop 引擎诊断 高级 诊断 参数' },
+  { id: 'engine:diagnostics', label: 'Engine diagnostics', page: 'plugins', target: 'diagnostics', icon: 'plugins', keywords: 'engine diagnostics advanced shell agent loop inventory plugin list session global 引擎诊断 高级 诊断 参数 插件列表 全局插件 会话插件' },
+  { id: 'engine:plugin-inventory', label: 'Plugin list', page: 'plugins', target: 'diagnostics:inventory', icon: 'plugins', keywords: 'plugin list inventory session global preset module entry id runtime 插件列表 清单 会话插件 全局插件 预设 模块' },
   { id: 'engine:shell', label: 'Shell', page: 'plugins', target: 'diagnostics:shell', icon: 'local-agents', keywords: 'shell bash powershell sandbox timeout spill output cwd working directory 命令执行 终端 沙箱 超时' },
   { id: 'engine:agent-loop', label: 'Agent loop', page: 'plugins', target: 'diagnostics:agent-loop', icon: 'models', keywords: 'agent loop max parallel tool calls turns 智能体 运行 循环 并行 工具调用' },
   { id: 'engine:subagent', label: 'Subagents', page: 'plugins', target: 'diagnostics:subagent', icon: 'bot-models', surfaceMode: 'agent', keywords: 'subagents subagent max depth active models 子代理 子智能体 深度' },

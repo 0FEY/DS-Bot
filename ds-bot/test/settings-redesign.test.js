@@ -1344,6 +1344,9 @@ test('searchHits indexes Engine settings subpages when DSH plugins/models sectio
   const diagDesktopHits = searchHits('engine diagnostics', { roster, extra: desktopExtra, dsh: dshDesktop })
   assert.ok(diagDesktopHits.some(h => h.page === 'plugins' && h.target === 'diagnostics'), 'Engine diagnostics indexed under Plugins')
 
+  const invDesktopHits = searchHits('plugin list', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.ok(invDesktopHits.some(h => h.page === 'plugins' && h.target === 'diagnostics:inventory'), 'Plugin list routes to Engine diagnostics inventory')
+
   const shellDesktopHits = searchHits('shell', { roster, extra: desktopExtra, dsh: dshDesktop })
   assert.ok(shellDesktopHits.some(h => h.page === 'plugins' && h.target === 'diagnostics:shell'), 'Shell routes to Engine diagnostics')
 
