@@ -20,8 +20,6 @@ export const REPORT_ENTRIES = 20
 export const DS_BOT_REPO = 'Fei-Craft/DS-Bot'
 export const ISSUES_URL = `https://github.com/${DS_BOT_REPO}/issues/new`
 
-const quote = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-
 // Shapes of credentials that are not saved keys: provider keys, bearer tokens, and
 // token or key parameters in addresses (the Web login address carries one).
 const CREDENTIALS = [
@@ -34,21 +32,114 @@ const CREDENTIALS = [
   // JSON web tokens: three base64url parts, the first always starting eyJ.
   [/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, '[hidden]'],
   [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=*-]{8,}/gi, '$1 [hidden]'],
-  [/([?&#](?:token|access_token|api_key|apikey|key|secret|password)=)[^&\s"']+/gi, '$1[hidden]'],
+  [/([?&#](?:token|access_token|api_key|apikey|key|secret|auth|password)=)[^&\s"']+/gi, '$1[hidden]'],
   [/(["']?(?:api[_-]?key|authorization|x-api-key|password|secret)["']?\s*[:=]\s*["']?)[^\s"',}]{6,}/gi, '$1[hidden]'],
 ]
 
-export function cleanText(text, { redact = value => value, home = homedir(), maxLength = TEXT_MAX } = {}) {
+const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const replaceNamed = (text, named) => {
+  if (named.length === 0) return text
+  const labels = new Map(named)
+  const pattern = new RegExp(named.map(([value]) => escapeRegExp(value)).join('|'), 'g')
+  return text.replace(pattern, match => labels.get(match))
+}
+
+const URL_USERINFO = /\b([a-z][a-z0-9+.-]{1,30}:\/\/)[^\s/@]+@/gi
+const PATH_BREAK = (char) => char === undefined || /[\s"'`()<>\[\]{}]/.test(char)
+const redactAbsolutePaths = (text) => {
+  let out = ''
+  let copied = 0
+  let i = 0
+  while (i < text.length) {
+    const before = i === 0 ? undefined : text[i - 1]
+    const bounded = i === 0 || /[\s"'`(\[=]/.test(before)
+    let start = -1
+    if (bounded && text.startsWith('file:///', i)) start = i
+    else if (bounded && text[i] === '/') start = i
+    else if (bounded && /[A-Za-z]/.test(text[i]) && text[i + 1] === ':' && (text[i + 2] === '/' || text[i + 2] === '\\')) start = i
+    if (start !== -1) {
+      let end = start + 1
+      while (end < text.length && !PATH_BREAK(text[end])) end += 1
+      if (end > start + 1) {
+        out += text.slice(copied, start) + '[path]'
+        copied = end
+        i = end
+        continue
+      }
+    }
+    i += 1
+  }
+  return copied === 0 ? text : out + text.slice(copied)
+}
+
+
+const cleanRoot = (value) => {
+  if (typeof value !== 'string') return ''
+  let root = value.trim()
+  if (root === '') return ''
+  if (root !== '/' && !/^[A-Za-z]:[\\/]?$/.test(root)) root = root.replace(/[\\/]+$/, '')
+  return root === '/' || /^[A-Za-z]:$/.test(root) ? '' : root
+}
+
+const pathSpellings = (root) => {
+  const spellings = new Set([root])
+  const slashes = root.replace(/\\/g, '/')
+  if (slashes !== root) spellings.add(slashes)
+  const doubled = root.replace(/\\/g, '\\\\')
+  if (doubled !== root) spellings.add(doubled)
+  return [...spellings].sort((a, b) => b.length - a.length)
+}
+
+const pathEnd = (text, index) => index === text.length || /[\s"'`()\[\]{},;]/.test(text[index]) || text[index] === '/' || text[index] === '\\'
+const replacePathSpelling = (text, needle, label) => {
+  let out = ''
+  let at = 0
+  while (at <= text.length - needle.length) {
+    const pos = text.indexOf(needle, at)
+    if (pos === -1) break
+    const end = pos + needle.length
+    if (!pathEnd(text, end)) {
+      out += text.slice(at, end)
+      at = end
+      continue
+    }
+    out += text.slice(at, pos) + label
+    at = end
+  }
+  return at === 0 ? text : out + text.slice(at)
+}
+
+const replacePathRoot = (text, root, label) => {
+  let out = text
+  for (const spelling of pathSpellings(root)) {
+    if (spelling.length > 1) out = replacePathSpelling(out, spelling, label)
+  }
+  return out
+}
+
+export function cleanText(text, { redact = value => value, home = homedir(), maxLength = TEXT_MAX, paths = [], replacements = [] } = {}) {
   let out = redactSecretsForLog(redact(String(text ?? '')))
   for (const [pattern, replacement] of CREDENTIALS) out = out.replace(pattern, replacement)
-  if (home && home.length > 1) {
-    out = out.replace(new RegExp(quote(home), 'g'), '~')
-    // JSON and Windows paths spell the same folder with doubled or forward slashes.
-    const slashes = home.replace(/\\/g, '/')
-    if (slashes !== home) out = out.replace(new RegExp(quote(slashes), 'g'), '~')
-    const doubled = home.replace(/\\/g, '\\\\')
-    if (doubled !== home) out = out.replace(new RegExp(quote(doubled), 'g'), '~')
+  out = out.replace(URL_USERINFO, '$1[hidden]@')
+  const named = [...replacements]
+    .map(item => Array.isArray(item) ? item : [item?.value, item?.label])
+    .filter(([value, label]) => typeof value === 'string' && value !== '' && typeof label === 'string' && label !== '')
+    .sort((a, b) => b[0].length - a[0].length)
+  out = replaceNamed(out, named)
+  const roots = []
+  const addRoot = (value, label) => {
+    const root = cleanRoot(value)
+    if (root !== '') roots.push([root, label])
   }
+  addRoot(home, '~')
+  for (const item of paths) {
+    if (typeof item === 'string') addRoot(item, '[path]')
+    else if (Array.isArray(item)) addRoot(item[0], item[1] ?? '[path]')
+    else if (item && typeof item === 'object') addRoot(item.path, item.label ?? '[path]')
+  }
+  roots.sort((a, b) => b[0].length - a[0].length)
+  for (const [root, label] of roots) out = replacePathRoot(out, root, label)
+  out = redactAbsolutePaths(out)
   return Number.isFinite(maxLength) && out.length > maxLength ? `${out.slice(0, maxLength)}…` : out
 }
 
@@ -113,6 +204,17 @@ export const dshVersion = () => {
   return undefined
 }
 
+const KNOWN_MODEL_PROVIDERS = new Set([
+  'deepseek', 'deepseek-official', 'deepseek-account', 'openai', 'anthropic', 'google',
+  'openrouter', 'xai', 'mistral', 'groq', 'ollama', 'lmstudio', 'chatgpt',
+  'azure', 'bedrock', 'vertex', 'claude-code', 'codex', 'gemini', 'antigravity',
+  'opencode', 'cursor', 'devin', 'qoder',
+])
+const diagnosticModel = (ref) => {
+  const provider = String(ref ?? '').split('/')[0].trim().toLowerCase()
+  return KNOWN_MODEL_PROVIDERS.has(provider) || provider.startsWith('deepseek') ? ref : 'custom/[hidden]'
+}
+
 export function install(rt) {
   const { ctx, home, config } = rt
   const logPath = join(home, 'logs', 'diagnostics.jsonl')
@@ -129,7 +231,71 @@ export function install(rt) {
     return writing
   }, 'ds-bot: diagnostics log')
 
-  const clean = text => cleanText(text, { redact: rt.redactSecrets })
+  const privateReplacements = () => {
+    const pairs = []
+    const seen = new Set()
+    const add = (value, label) => {
+      if (typeof value !== 'string' || value === '' || seen.has(value)) return
+      seen.add(value)
+      pairs.push([value, label])
+    }
+    const bots = Object.values(rt.state?.bots ?? {})
+    const privateIds = new Set()
+    for (const bot of bots) {
+      if (bot?.private === true || (typeof bot?.id === 'string' && rt.isPrivate?.(bot.id) === true)) privateIds.add(bot.id)
+    }
+    for (const bot of bots) {
+      if (!privateIds.has(bot?.id)) continue
+      add(bot.name, '[private Bot]')
+    }
+    for (const archive of rt.state?.privateArchives ?? []) {
+      add(archive?.name, '[private Bot]')
+    }
+    for (const room of Object.values(rt.state?.rooms ?? {})) {
+      const members = Array.isArray(room?.members) ? room.members : []
+      if (!members.some(id => privateIds.has(id) || rt.isPrivate?.(id) === true)) continue
+      add(room.name, '[private group]')
+    }
+    return pairs.sort((a, b) => b[0].length - a[0].length)
+  }
+
+  const sensitivePaths = () => {
+    const paths = []
+    const add = (value, label) => { if (typeof value === 'string' && value.trim() !== '') paths.push([value, label]) }
+    const call = fn => { try { return fn() } catch { return undefined } }
+    add(process.env.DSH_HOME, '[dsh-home]')
+    add(rt.dshHome, '[dsh-home]')
+    add(home, '[bot-home]')
+    add(process.cwd(), '[cwd]')
+    add(fileURLToPath(new URL('../..', import.meta.url)), '[plugin]')
+    add(call(() => rt.teamFolder?.()), '[workspace]')
+    add(call(() => rt.defaultTeamFolder?.()), '[workspace]')
+    add(rt.config?.workspace, '[workspace]')
+    add(process.env.DS_BOT_WORKSPACE, '[workspace]')
+    add(call(() => ctx.get?.('profileContext')?.dir), '[dsh-profile]')
+    for (const bot of Object.values(rt.state?.bots ?? {})) {
+      add(bot?.workDir, '[bot workspace]')
+      for (const dir of bot?.extraDirs ?? []) add(dir, '[extra folder]')
+      for (const task of [...(bot?.tasks ?? []), ...(bot?.retiredTasks ?? [])]) add(task?.workDir, '[bot workspace]')
+      for (const part of bot?.openParts ?? []) {
+        add(part?.workDir, '[bot workspace]')
+        for (const segment of part?.segments ?? []) add(segment?.workDir, '[bot workspace]')
+      }
+      for (const segment of bot?.segments ?? []) add(segment?.workDir, '[bot workspace]')
+    }
+    for (const room of Object.values(rt.state?.rooms ?? {})) {
+      add(room?.workDir, '[group workspace]')
+      for (const dir of Object.values(room?.memberDirs ?? {})) add(dir, '[bot workspace]')
+    }
+    for (const archive of rt.state?.privateArchives ?? []) add(archive?.archivePath, '[private archive]')
+    return paths
+  }
+
+  const clean = text => cleanText(text, {
+    redact: rt.redactSecrets,
+    replacements: privateReplacements(),
+    paths: sensitivePaths(),
+  })
 
   // Entries from earlier runs, read once; new ones are kept apart until then.
   const earlier = toFile
@@ -213,7 +379,7 @@ export function install(rt) {
 
   const facts = () => {
     const bots = Object.values(rt.state.bots)
-    const models = [...new Set(bots.map(bot => bot.model ?? bot.appliedModel).filter(Boolean))]
+    const models = [...new Set(bots.map(bot => bot.model ?? bot.appliedModel).filter(Boolean).map(diagnosticModel))]
     const count = (n, one, many) => `${n} ${n === 1 ? one : many}`
     const groups = Object.keys(rt.state.rooms).length
     return {

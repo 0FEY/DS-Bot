@@ -32,6 +32,9 @@ const SHELL_ENV_TOOLS = new Set(['bash', 'pwsh', 'terminal_open', 'terminal_send
 
 export const envName = name => `${ENV_PREFIX}${name}`
 export const envFileName = name => `${ENV_FILE_PREFIX}${name}`
+const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+export const secretKeyReferenced = (command, key) => typeof command === 'string' && command !== ''
+  && new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(key)}(?![A-Za-z0-9_])`).test(command)
 export const canUse = (secret, botId) => secret !== undefined && botId !== undefined
   && (secret.scope === 'all' || (Array.isArray(secret.scope) && secret.scope.includes(botId)))
 
@@ -1491,7 +1494,7 @@ export function install(rt) {
     return llm.stream({ ...options, messages: fresh, ...(system !== undefined ? { system } : {}) })
   })
 
-  function resolveEnv(botForSession, declaredKeys, command = '') {
+  function resolveEnv(botForSession, declaredKeys, command = '', { referencedOnly = false } = {}) {
     if (rt.hasLoaded?.() === false) void rt.load()
     if (loaded === null || loadedReadOnly || rt.readOnly() !== undefined || blocked !== undefined) {
       if (loaded === null || fileStamp() !== seenStamp || (loadedReadOnly && rt.readOnly() === undefined && rt.hasLoaded?.() !== false)) {
@@ -1514,6 +1517,7 @@ export function install(rt) {
       if (typeof secretVal !== 'string') continue
       const key = mode === 'file' ? envFileName(secret.name) : envName(secret.name)
       if (declaredKeys !== undefined && !declaredKeys.has(key)) continue
+      if (referencedOnly && !secretKeyReferenced(command, key)) continue
       if (mode === 'file') {
         try {
           values[key] = secretRefs.ensureShellFileSync(botId, secret.name, secretVal)
@@ -1524,7 +1528,7 @@ export function install(rt) {
       } else {
         values[key] = secretVal
       }
-      if (command.includes(key)) {
+      if (secretKeyReferenced(command, key)) {
         secret.lastUsedAt = Date.now()
         used = true
       }
@@ -1561,7 +1565,7 @@ export function install(rt) {
           name: 'ds-bot-secrets',
           variables,
           resolve: execution => resolveEnv(() => resolveBotId(execution), declaredKeys,
-            typeof execution.arguments?.command === 'string' ? execution.arguments.command : ''),
+            typeof execution.arguments?.command === 'string' ? execution.arguments.command : '', { referencedOnly: true }),
         })
       } catch (error) {
         declared = ''

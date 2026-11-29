@@ -297,6 +297,8 @@ export function install(rt) {
   let pingInFlight = false
   let startTimer = null
   let periodicTimer = null
+  let consentEpoch = 0
+  const inFlight = new Set()
 
   const hasTestOverride = typeof config.telemetryFetch === 'function' || typeof config.telemetryUrl === 'string'
   const envReason = () => {
@@ -612,19 +614,30 @@ export function install(rt) {
     }
   }
 
+  const payloadConsented = payload => (payload?.type === 'error' ? data.errors : data.usage)
+  const cancelInFlight = () => {
+    consentEpoch += 1
+    for (const active of inFlight) active.controller.abort()
+  }
+
   const sendPayload = async (payload) => {
-    if (isDisabled() || typeof fetchFn !== 'function' || stopped) return false
+    const epoch = consentEpoch
+    const allowed = () => consentEpoch === epoch && !stopped && !isDisabled() && isNoticeCurrent() && payloadConsented(payload)
+    if (!allowed() || typeof fetchFn !== 'function') return false
     const controller = new AbortController()
+    const active = { controller }
+    inFlight.add(active)
     const timer = setTimeout(() => controller.abort(), SEND_TIMEOUT_MS)
     timer.unref?.()
     try {
+      if (!allowed()) return false
       const response = await fetchFn(endpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
         signal: controller.signal,
       })
-      if (!response?.ok) return false
+      if (!response?.ok || !allowed()) return false
       data.recentSent.push({ sentAt: new Date(nowFn()).toISOString(), payload })
       if (data.recentSent.length > RECENT_MAX) data.recentSent = data.recentSent.slice(-RECENT_MAX)
       await persist()
@@ -632,6 +645,7 @@ export function install(rt) {
     } catch {
       return false
     } finally {
+      inFlight.delete(active)
       clearTimeout(timer)
     }
   }
@@ -643,16 +657,17 @@ export function install(rt) {
     rotateIfNeeded(now)
     const day = utcDay(now)
     if (data.lastPingDay === day) return false
+    const epoch = consentEpoch
     pingInFlight = true
     try {
       const payload = await buildDailyPayload(now)
-      if (stopped || isDisabled() || rt.readOnly?.() !== undefined || !isNoticeCurrent() || !data.usage) return false
+      if (consentEpoch !== epoch || stopped || isDisabled() || rt.readOnly?.() !== undefined || !isNoticeCurrent() || !data.usage) return false
       const ok = await sendPayload(payload)
-      if (ok) {
+      if (ok && consentEpoch === epoch && !stopped && !isDisabled() && isNoticeCurrent() && data.usage) {
         data.lastPingDay = day
         await persist()
       }
-      return ok
+      return ok && data.lastPingDay === day
     } finally {
       pingInFlight = false
     }
@@ -702,9 +717,10 @@ export function install(rt) {
       fingerprint: fp,
       count: 1,
     }
+    const epoch = consentEpoch
     const ok = await sendPayload(payload)
-    if (!ok) delete counts[fp]
-    else await persist()
+    if (!ok && consentEpoch === epoch && !stopped && !isDisabled() && isNoticeCurrent() && data.errors) delete counts[fp]
+    else if (ok) await persist()
     return ok
   }
 
@@ -762,6 +778,10 @@ export function install(rt) {
   const update = async (patch = {}) => {
     const wasCurrent = isNoticeCurrent()
     const wasUsage = data.usage
+    const wasErrors = data.errors
+    if ((patch.noticeAccepted === false && wasCurrent) || (patch.usage === false && wasUsage) || (patch.errors === false && wasErrors)) {
+      cancelInFlight()
+    }
     const sessionLogOps = []
     let nextDshSessionLog = data.dshSessionLog
     if (patch.resetDshSessionLog === true) {
@@ -790,6 +810,8 @@ export function install(rt) {
     if (typeof patch.dshFeedbackTelemetry === 'boolean') {
       data.dshFeedbackTelemetry = patch.dshFeedbackTelemetry
     }
+    if ((wasCurrent && !isNoticeCurrent()) || (wasUsage && !data.usage) || (wasErrors && !data.errors)) cancelInFlight()
+    if (isDisabled() && inFlight.size > 0) cancelInFlight()
     await persist()
     if (isNoticeCurrent() && data.usage && (!wasCurrent || !wasUsage)) {
       void maybeSendDaily()
@@ -821,6 +843,7 @@ export function install(rt) {
 
   ctx.effect?.(() => () => {
     stopped = true
+    cancelInFlight()
     if (startTimer !== null) clearTimeout(startTimer)
     if (periodicTimer !== null) clearInterval(periodicTimer)
     return saving

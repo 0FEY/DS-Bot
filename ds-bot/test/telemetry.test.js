@@ -435,6 +435,88 @@ test('DSH safeguards fail closed on offline/disk-resumed subagents, openParts, a
   }
 })
 
+test('opting out aborts an in-flight error send, records nothing, and never retries that send', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-abort-error-'))
+  let started
+  let finish
+  let signal
+  let calls = 0
+  const fetching = new Promise(resolve => { started = resolve })
+  const response = new Promise(resolve => { finish = resolve })
+  const env = makeRt(home, {
+    config: {
+      telemetryFetch: (_url, init) => {
+        calls += 1
+        signal = init.signal
+        started()
+        return response
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: true })
+    const args = { source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns', stack: 'at f (/x/ds-bot/src/host/turns.js:10:2)' }
+    const sending = env.rt.telemetry.noteError(args)
+    await fetching
+    assert.equal(signal.aborted, false)
+
+    const updating = env.rt.telemetry.update({ errors: false })
+    assert.equal(signal.aborted, true)
+    finish({ ok: true, status: 204 })
+    assert.equal(await sending, false)
+    await updating
+    assert.equal(env.rt.telemetry.status().recentSent.length, 0)
+
+    // Re-enabling error reports must not retry the cancelled one-shot fingerprint.
+    await env.rt.telemetry.update({ errors: true })
+    assert.equal(await env.rt.telemetry.noteError(args), false)
+    assert.equal(calls, 1)
+  } finally {
+    finish({ ok: false, status: 500 })
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('opting out aborts an in-flight daily fetch before recentSent or lastPingDay can be recorded', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-abort-daily-'))
+  let started
+  let finish
+  let signal
+  const fetching = new Promise(resolve => { started = resolve })
+  const response = new Promise(resolve => { finish = resolve })
+  const env = makeRt(home, {
+    config: {
+      telemetryFetch: (_url, init) => {
+        signal = init.signal
+        started()
+        return response
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+    await fetching
+    assert.equal(signal.aborted, false)
+
+    await env.rt.telemetry.update({ usage: false })
+    assert.equal(signal.aborted, true)
+    finish({ ok: true, status: 204 })
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    const status = env.rt.telemetry.status()
+    assert.equal(status.lastPingDay, null)
+    assert.equal(status.recentSent.length, 0)
+    const onDisk = JSON.parse(readFileSync(join(home, 'telemetry.json'), 'utf8'))
+    assert.equal(onDisk.lastPingDay, null)
+    assert.deepEqual(onDisk.recentSent, [])
+  } finally {
+    finish({ ok: false, status: 500 })
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('real createRuntime wires every host view into a schema-valid daily payload and enforces noticeVersion', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'dsb-tel-real-'))
   const dsh = join(root, 'dsh')

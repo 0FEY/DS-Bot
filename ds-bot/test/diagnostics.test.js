@@ -33,6 +33,17 @@ test('cleanText hides standalone credentials it was never given', () => {
   assert.equal(out, '[hidden] [hidden] [hidden] [hidden] [hidden] [hidden]')
 })
 
+test('cleanText hides URL userinfo, auth query values, and absolute paths outside home', () => {
+  const out = cleanText('GET https://user:pass@example.com/a?auth=abc123&key=xyz789 /opt/private/x file:///var/secret C:\\Users\\Me\\secret', { home: '' })
+  assert.equal(out.includes('user:pass'), false)
+  assert.equal(out.includes('abc123'), false)
+  assert.equal(out.includes('xyz789'), false)
+  assert.equal(out.includes('/opt/private'), false)
+  assert.equal(out.includes('/var/secret'), false)
+  assert.equal(out.includes('C:\\Users\\Me'), false)
+  assert.match(out, /https:\/\/\[hidden\]@example\.com\/a\?auth=\[hidden\]&key=\[hidden\]/)
+})
+
 // `stop()` runs the cleanups, as the plugin's stop does.
 function host(home, extra = {}) {
   const warnings = []
@@ -90,6 +101,39 @@ test('warnings are kept, cleaned, written to the log, and read back after a rest
   assert.deepEqual(await again.diagnostics.entries(), [])
   assert.deepEqual(await host(home).diagnostics.entries(), [])
   quiet.mock.restore()
+})
+
+test('reports hide private Bot and group names, custom provider ids, and workspace paths', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-private-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  t.mock.method(console, 'error', () => {})
+  const rt = host(home, {
+    config: { workspace: '/team/confidential-workspace' },
+    state: {
+      bots: {
+        a: { id: 'a', name: 'Chief', model: 'deepseek/deepseek-chat' },
+        priv: { id: 'priv', name: 'PrivateDiary', private: true, model: 'my-corp-gateway/internal-model', workDir: '/private/diary-work' },
+      },
+      mainBotIds: ['a'],
+      rooms: {
+        r1: { id: 'r1', name: 'Secret Council', members: ['a', 'priv'] },
+      },
+    },
+  })
+  rt.noteFailure({
+    source: 'turn',
+    text: 'PrivateDiary failed in Secret Council at /private/diary-work/x and /team/confidential-workspace/y with https://user:pass@example.com/?auth=abc123',
+    bot: 'PrivateDiary',
+    where: 'group "Secret Council"',
+  })
+  const report = await rt.diagnostics.report()
+  for (const hidden of ['PrivateDiary', 'Secret Council', 'my-corp-gateway', 'internal-model', '/private/diary-work', '/team/confidential-workspace', 'user:pass', 'abc123']) {
+    assert.equal(report.markdown.includes(hidden), false, hidden)
+  }
+  assert.match(report.markdown, /\[private Bot\]/)
+  assert.match(report.markdown, /\[private group\]/)
+  assert.match(report.markdown, /\| Models \| deepseek\/deepseek-chat, custom\/\[hidden\] \|/)
+  await rt.stop()
 })
 
 test('warnings send only cleaned text to the logger and stderr', (t) => {

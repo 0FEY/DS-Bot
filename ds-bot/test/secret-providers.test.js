@@ -323,7 +323,11 @@ test('readSecretsSync stays synchronous with mixed vault + external entries, and
     const response = await route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))
     return response.json()
   }
-  const env = (agentId) => contributors.filter(entry => entry.live).at(-1)?.resolve({ agent: { id: agentId, session: { header: { id: agentId } } }, arguments: {} }) ?? {}
+  const env = (agentId) => {
+    const entry = contributors.filter(item => item.live).at(-1)
+    const command = Object.keys(entry?.variables ?? {}).map(key => `$${key}`).join(' ')
+    return entry?.resolve({ agent: { id: agentId, session: { header: { id: agentId } } }, arguments: { command } }) ?? {}
+  }
 
   // Synchronous startup: VAULT_KEY is immediately available, OP_TOKEN did NOT spawn `op` on boot!
   assert.deepEqual(env('b2'), { DSH_SECRET_VAULT_KEY: vaultVal })
@@ -766,7 +770,11 @@ test('deleting or rebinding one external alias key keeps sibling alias cache and
   const call = async (endpoint, payload) => (await route.fetch(new Request('http://localhost/api/bot', {
     method: 'POST', body: JSON.stringify({ endpoint, payload }),
   }))).json()
-  const env = (agentId) => contributors.filter(entry => entry.live).at(-1)?.resolve({ agent: { id: agentId, session: { header: { id: agentId } } }, arguments: {} }) ?? {}
+  const env = (agentId) => {
+    const entry = contributors.filter(item => item.live).at(-1)
+    const command = Object.keys(entry?.variables ?? {}).map(key => `$${key}`).join(' ')
+    return entry?.resolve({ agent: { id: agentId, session: { header: { id: agentId } } }, arguments: { command } }) ?? {}
+  }
 
   // Resolve both aliases once (1 op call) and materialize both Shell File Mode files for b2.
   await rt.resolveExternalForBot('b2')
