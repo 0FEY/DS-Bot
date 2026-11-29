@@ -30,7 +30,7 @@ const bundle = await build({
   stdin: {
     contents: `
       export { AssistantCell, Bubbles, ChatRows, EarlierParts, GroupMessage, TriggerCell, ToolCell, claimLines } from './src/client/cells.js'
-      export { botReactionIdentity, postReactionIdentity, migrateReactionKeys, readReactionsFor, assistantStepContextKey } from './src/client/reaction-key.js'
+      export { botReactionIdentity, postReactionIdentity, firstPendingLegacyKey, migrateReactionKeys, readReactionsFor, assistantStepContextKey } from './src/client/reaction-key.js'
       export { toggleReaction } from './src/client/shared-map.js'
       export { conversationContextKey } from './dev/harness/node_modules/@deepseek-ai/dsh-client-ui-conversation/src/client/contract/conversation.ts'
       export { assistantDefinition } from './dev/harness/node_modules/@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/assistant.ts'
@@ -153,6 +153,7 @@ const {
   ToolCell,
   botReactionIdentity,
   postReactionIdentity,
+  firstPendingLegacyKey,
   migrateReactionKeys,
   toggleReaction,
   assistantStepContextKey,
@@ -530,6 +531,89 @@ test('P1-1 regression: pre-upgrade combined-stack reactions distribute across sp
   assert.deepEqual(plain(toggleUi.reactions), {
     'b1-part1:msg:17': { 0: ['👍'] },
   }, 'toggling msg 2 before migration must preserve msg 1 reactions on its canonical key and remove legacy key')
+})
+
+test('P1-1 regression: split-run migration retains unmatched legacy buckets past a settled view and stops polling', () => {
+  // Legacy 3-bubble stack `{ 0, 1, 2 }` under `b1-part1:1010`, where archived history inserts a settled view
+  // between msg B (seq 32) and msg C (seq 45) so ChatRows only collects prefix indices `0..1` into the split run.
+  const bot = { id: 'b1', name: 'Chief', sessionId: 'b1-part2', parts: ['b1-part1'] }
+  const roster = { bots: [bot], byId: { b1: bot, 'b1-part1': bot, 'b1-part2': bot }, roomsById: {}, exchangeTurns: {}, prefs: {} }
+  const segments = [
+    { seq: 17, time: 1010, offset: 0, count: 1 },
+    { seq: 32, time: 1020, offset: 1, count: 1 },
+  ]
+  const idA = botReactionIdentity({
+    partSessionId: 'b1-part1',
+    sessionId: 'b1-part2',
+    roster,
+    seq: 17,
+    time: 1010,
+    legacyRun: { time: 1010, offset: 0, count: 1, segments },
+  })
+  const idB = botReactionIdentity({
+    partSessionId: 'b1-part1',
+    sessionId: 'b1-part2',
+    roster,
+    seq: 32,
+    time: 1020,
+    legacyRun: { time: 1010, offset: 1, count: 1, segments },
+  })
+
+  const initial = { 'b1-part1:1010': { 0: ['👍'], 1: ['🔥'], 2: ['🎉'] } }
+  assert.equal(firstPendingLegacyKey(initial, idA.key, idA.legacy), 'b1-part1:1010')
+  assert.equal(firstPendingLegacyKey(initial, idB.key, idB.legacy), 'b1-part1:1010')
+
+  const migrated = migrateReactionKeys(initial, idA.key, idA.legacy)
+  assert.deepEqual(plain(migrated), {
+    'b1-part1:msg:17': { 0: ['👍'] },
+    'b1-part1:msg:32': { 0: ['🔥'] },
+    'b1-part1:1010': { 2: ['🎉'] },
+  }, 'indices 0..1 must migrate to canonical keys while unmatched index 2 stays under the legacy key')
+
+  // Once only unmatched index 2 remains, neither split row considers the legacy key pending and migration is a no-op.
+  assert.equal(firstPendingLegacyKey(migrated, idA.key, idA.legacy), null)
+  assert.equal(firstPendingLegacyKey(migrated, idB.key, idB.legacy), null)
+  assert.equal(migrateReactionKeys(migrated, idA.key, idA.legacy), migrated)
+  assert.equal(migrateReactionKeys(migrated, idB.key, idB.legacy), migrated)
+
+  // End-to-end ChatRows check: a settled view splits msg C out of the run; migrateReactions runs once and never loops.
+  const uiState = { reactions: { 'b1-part1:1010': { 0: ['👍'], 1: ['🔥'], 2: ['🎉'] } } }
+  let migrateCalls = 0
+  const actions = {
+    openSession() {},
+    quote() {},
+    toggleReaction() {},
+    migrateReactions: (key, legacyKeys) => {
+      migrateCalls += 1
+      uiState.reactions = migrateReactionKeys(uiState.reactions, key, legacyKeys)
+    },
+  }
+  const items = [
+    { kind: 'bot', sessionId: 'b1-part1', seq: 17, turn: 1, step: 1, time: 1010, text: 'Message A' },
+    { kind: 'bot', sessionId: 'b1-part1', seq: 32, turn: 1, step: 2, time: 1020, text: 'Message B' },
+    { kind: 'view', id: 'v1', card: { title: 'Settled view', body: 'done' }, settled: true, time: 1025 },
+    { kind: 'bot', sessionId: 'b1-part1', seq: 45, turn: 1, step: 3, time: 1030, text: 'Message C' },
+  ]
+  const inst = mount(ChatRows, {
+    items,
+    sessionId: 'b1-part2',
+    roster,
+    actions,
+    useUi: select => select(uiState),
+  })
+  inst.render()
+  assert.deepEqual(plain(uiState.reactions), {
+    'b1-part1:msg:17': { 0: ['👍'] },
+    'b1-part1:msg:32': { 0: ['🔥'] },
+    'b1-part1:1010': { 2: ['🎉'] },
+  })
+  const callsAfterFirst = migrateCalls
+  const snapshotAfter = uiState.reactions
+  const secondTree = inst.render()
+  assert.equal(migrateCalls, callsAfterFirst, 'retained unmatched legacy bucket must not trigger repeat migrations')
+  assert.equal(uiState.reactions, snapshotAfter)
+  assert.match(textOf(secondTree), /👍/)
+  assert.match(textOf(secondTree), /🔥/)
 })
 
 test('P1-1: legacy reactions from 2+ rollovers ago recover via bot.parts chain and migrate idempotently', () => {

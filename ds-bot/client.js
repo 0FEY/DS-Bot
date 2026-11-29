@@ -25217,8 +25217,6 @@ function firstPendingLegacyKey(reactions, canonicalKey, legacyKeys2) {
     if (!isSplitLegacyEntry(legacy)) continue;
     const lk = legacy.key;
     if (!lk || lk === canonicalKey || !Object.hasOwn(reactions, lk)) continue;
-    const selfTarget = legacy.targets.find((target) => target?.key === lk);
-    if (!selfTarget) return lk;
     const entry = reactions[lk];
     if (!entry || typeof entry !== "object") continue;
     for (const [rawIdx, list] of Object.entries(entry)) {
@@ -25286,8 +25284,8 @@ function migrateReactionKeys(reactions, canonicalKey, legacyKeys2) {
       const sourceMap2 = next ?? reactions;
       if (!Object.hasOwn(sourceMap2, legacy)) continue;
       const entry2 = sourceMap2[legacy];
-      const map2 = ensureNext();
-      delete map2[legacy];
+      const map = ensureNext();
+      delete map[legacy];
       if (entry2 && typeof entry2 === "object") {
         for (const [idx, list] of Object.entries(entry2)) {
           if (Array.isArray(list) && list.length > 0) mergeInto(canonicalKey, idx, list);
@@ -25301,36 +25299,23 @@ function migrateReactionKeys(reactions, canonicalKey, legacyKeys2) {
     const sourceMap = next ?? reactions;
     if (!Object.hasOwn(sourceMap, lk)) continue;
     const entry = sourceMap[lk];
-    const selfTarget = legacy.targets.find((target) => target?.key === lk);
-    if (selfTarget) {
-      if (!entry || typeof entry !== "object") continue;
-      let movedAny = false;
-      let remaining = null;
-      for (const [rawIdx, list] of Object.entries(entry)) {
-        if (!Array.isArray(list) || list.length === 0 || !NON_NEG_INT_KEY.test(rawIdx)) continue;
-        const owner = splitOwnerFor(legacy.targets, Number(rawIdx));
-        if (!owner || owner.key === lk) continue;
-        if (remaining === null) remaining = cloneReactionEntry(entry);
-        delete remaining[rawIdx];
-        mergeInto(owner.key, String(Number(rawIdx) - owner.offset), list);
-        movedAny = true;
-      }
-      if (movedAny) {
-        const map2 = ensureNext();
-        if (Object.keys(remaining).length > 0) map2[lk] = remaining;
-        else delete map2[lk];
-      }
-      continue;
-    }
-    const map = ensureNext();
-    delete map[lk];
     if (!entry || typeof entry !== "object") continue;
+    let movedAny = false;
+    let remaining = null;
     for (const [rawIdx, list] of Object.entries(entry)) {
       if (!Array.isArray(list) || list.length === 0 || !NON_NEG_INT_KEY.test(rawIdx)) continue;
       const idx = Number(rawIdx);
       const owner = splitOwnerFor(legacy.targets, idx);
-      if (!owner) continue;
+      if (!owner || owner.key === lk) continue;
+      if (remaining === null) remaining = cloneReactionEntry(entry);
+      delete remaining[rawIdx];
       mergeInto(owner.key, String(idx - owner.offset), list);
+      movedAny = true;
+    }
+    if (movedAny) {
+      const map = ensureNext();
+      if (Object.keys(remaining).length > 0) map[lk] = remaining;
+      else delete map[lk];
     }
   }
   return next ?? reactions;
