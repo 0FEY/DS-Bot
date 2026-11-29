@@ -250,8 +250,11 @@ export function install(rt) {
     const claim = conflict?.claim
     const ownerBot = claim?.botId ? rt.botOf(claim.botId) : undefined
     const hidden = ownerBot?.private === true && ownerBot.id !== viewerBotId
-    const ownerName = hidden ? 'another Bot' : (ownerBot?.name ?? claim?.botId ?? 'another Bot')
-    const ref = hidden ? '' : (claim?.workRef ? ` (work #${claim.workRef})` : (claim?.workId ? ` (work ${claim.workId})` : ''))
+    if (hidden) {
+      return 'Not sent: this task is already claimed by another Bot. Do not start duplicate work on the same task.'
+    }
+    const ownerName = ownerBot?.name ?? claim?.botId ?? 'another Bot'
+    const ref = claim?.workRef ? ` (work #${claim.workRef})` : (claim?.workId ? ` (work ${claim.workId})` : '')
     return `Not sent: task claim "${conflict?.claimKey ?? claim?.claimKey}" is already held by ${ownerName}${ref}. Do not start duplicate work on the same task.`
   }
 
