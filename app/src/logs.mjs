@@ -1,7 +1,7 @@
 // main.log: the main process's console output and the Host's, in the app's own userData
 // (%APPDATA%\DS Bot\logs on Windows), redacted before it is written and kept to three
 // files of 2 MB (docs/plans/2026-10-26-windows-onboarding.md §3).
-import { closeSync, fstatSync, mkdirSync, openSync, readSync, renameSync, writeSync } from 'node:fs'
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeSync } from 'node:fs'
 import { mkdir, open, rename } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -11,6 +11,7 @@ export const LOG_FILES = 3
 export const LOG_BUFFER_LIMIT = 2 * 1024 * 1024
 const FLUSH_INTERVAL_MS = 30
 const FLUSH_HIGH_WATER = 64 * 1024
+const ASYNC_WRITE_CHUNK = 64 * 1024
 // A line without its end (a progress line redrawn with \r) is written once it gets this long.
 const PARTIAL_MAX = 8 * 1024
 const TAIL_BLOCK = 16 * 1024
@@ -120,32 +121,62 @@ async function withTransientRetries(operation, aborted) {
   }
 }
 
-function writeAllSync(fd, text) {
-  if (text === '') return 0
+function writeAllSync(fd, buffer) {
+  if (buffer.length === 0) return 0
   // writeSync may take only part of a buffer; the rest of the batch must still reach the file.
-  const buffer = Buffer.from(text)
   for (let done = 0; done < buffer.length;) {
-    const wrote = withTransientSyncRetries(() => writeSync(fd, buffer, done, buffer.length - done))
-    if (wrote <= 0) throw new Error('log write made no progress')
+    let wrote
+    try {
+      wrote = withTransientSyncRetries(() => writeSync(fd, buffer, done, buffer.length - done))
+    } catch (error) {
+      error.logBytesWritten = done
+      throw error
+    }
+    if (wrote <= 0) {
+      const error = new Error('log write made no progress')
+      error.logBytesWritten = done
+      throw error
+    }
     done += wrote
   }
   return buffer.length
 }
 
-async function writeAllAsync(fh, inFlight, aborted) {
-  const { buffer } = inFlight
+function batchBuffer(parts) {
+  if (parts.length === 1) return typeof parts[0] === 'string' ? Buffer.from(parts[0]) : parts[0]
+  return Buffer.concat(parts.map(part => typeof part === 'string' ? Buffer.from(part) : part))
+}
+
+async function writeAllAsync(fh, inFlight, abandoned) {
   let written = 0
-  while (inFlight.done < buffer.length) {
-    if (aborted()) return written
-    const { bytesWritten } = await withTransientRetries(
-      () => fh.write(buffer, inFlight.done, buffer.length - inFlight.done),
-      aborted,
-    )
+  while (inFlight.done < inFlight.buffer.length) {
+    if (abandoned()) return written
+    // Mark the exact chunk as submitted before libuv receives it: while this write is
+    // unresolved, sync flush must never write those bytes a second time.
+    const end = Math.min(inFlight.done + ASYNC_WRITE_CHUNK, inFlight.buffer.length)
+    inFlight.submittedEnd = end
+    inFlight.writingNow = true
+    let result
+    try {
+      result = await fh.write(inFlight.buffer, inFlight.done, end - inFlight.done)
+    } finally {
+      inFlight.writingNow = false
+    }
+    const { bytesWritten } = result
     if (bytesWritten <= 0) throw new Error('log write made no progress')
     inFlight.done += bytesWritten
     written += bytesWritten
   }
   return written
+}
+
+function persistedPrefixLength(disk, inFlight) {
+  const start = inFlight.startSize ?? Math.max(0, disk.length - inFlight.buffer.length)
+  if (start >= disk.length) return 0
+  const length = Math.min(inFlight.buffer.length, disk.length - start)
+  let matched = 0
+  while (matched < length && disk[start + matched] === inFlight.buffer[matched]) matched += 1
+  return matched
 }
 
 /** The last `count` lines of a text. */
@@ -210,6 +241,10 @@ export class LogFile {
   #droppedLines = 0
   #timer
   #timerImmediate = false
+  #retryTimer
+  #retryWait = null
+  #retryResolve
+  #retryDelayMs = 25
   #flushing = null
   #inFlight = null
   #syncEpoch = 0
@@ -279,13 +314,9 @@ export class LogFile {
     this.#syncEpoch += 1
     if (this.#broken) {
       this.#clearBuffer()
-      this.#maybeRemoveExitHook()
       return
     }
-    if (!this.#hasPending()) {
-      this.#maybeRemoveExitHook()
-      return
-    }
+    if (!this.#hasPending()) return
     let fd
     try {
       withTransientSyncRetries(() => mkdirSync(this.#dir, { recursive: true }))
@@ -293,7 +324,9 @@ export class LogFile {
       let size = withTransientSyncRetries(() => fstatSync(fd)).size
       let canRotate = this.#flushing === null
       size += this.#writeInFlightSync(fd)
-      while (this.#hasPending()) {
+      // An unresolved async write keeps ownership of its batch. Queued entries behind it
+      // can still be made durable here; the async completion owns the submitted batch.
+      while (this.#head < this.#queue.length || this.#droppedLines > 0) {
         const batch = this.#takeBatch(size, canRotate)
         if (batch.rotateFirst) {
           closeSync(fd)
@@ -305,16 +338,26 @@ export class LogFile {
           size = withTransientSyncRetries(() => fstatSync(fd)).size
           continue
         }
-        size += writeAllSync(fd, batch.text)
+        try {
+          size += writeAllSync(fd, batch.buffer)
+        } catch (error) {
+          if (transientLogError(error)) this.#requeueFrontBuffer(batch.buffer.subarray(error.logBytesWritten ?? 0))
+          throw error
+        }
       }
-    } catch {
-      // A log that cannot be written must not stop the app.
-      this.#fail()
+      if (!this.#hasPending()) {
+        this.#clearRetryTimer()
+        this.#retryDelayMs = 25
+      }
+    } catch (error) {
+      // A transient lock is retried in the background; only permanent filesystem
+      // errors disable logging. Either way the app itself must continue.
+      if (transientLogError(error)) this.#scheduleRetry()
+      else this.#fail()
     } finally {
       if (fd !== undefined) {
         try { closeSync(fd) } catch { /* ignore */ }
       }
-      this.#maybeRemoveExitHook()
     }
   }
 
@@ -328,6 +371,10 @@ export class LogFile {
         continue
       }
       if (this.#broken || this.#closed || !this.#hasPending()) break
+      if (this.#retryWait !== null) {
+        await this.#retryWait
+        continue
+      }
       this.#startAsyncFlush()
       await this.#flushing
     }
@@ -335,15 +382,19 @@ export class LogFile {
 
   /** The last `count` lines across the files, oldest first, redacted. */
   tail(count) {
-    this.flush()
+    this.#flushPartials()
     if (count <= 0) return []
+    if (this.#inFlight?.writingNow === true && !this.#exiting) return this.#tailDuringWrite(count)
+    this.flushSync()
     const chunks = []
     let total = 0
-    for (const name of logNames()) {
+    for (const [index, name] of logNames().entries()) {
       let content
       try {
         content = readTail(join(this.#dir, name), count - total)
       } catch {
+        // Rotation first moves main.log aside; for a moment only the older files exist.
+        if (index === 0) continue
         break
       }
       const lines = tailLines(content, count - total)
@@ -356,11 +407,44 @@ export class LogFile {
     return chunks.reverse().flat().slice(-count).map(this.#redact)
   }
 
+  #tailDuringWrite(count) {
+    let disk = Buffer.alloc(0)
+    try { disk = readFileSync(this.#file) } catch { /* rotation or a missing log reads as empty */ }
+    const parts = [disk]
+    const inFlight = this.#inFlight
+    if (inFlight !== null) {
+      const persisted = persistedPrefixLength(disk, inFlight)
+      parts.push(inFlight.buffer.subarray(persisted))
+    }
+    parts.push(Buffer.from(this.#pendingQueueText()))
+    const lines = tailLines(Buffer.concat(parts).toString('utf8'), count)
+    if (lines.length >= count) return lines.map(this.#redact)
+
+    const chunks = []
+    let total = lines.length
+    for (const name of logNames().slice(1)) {
+      let content
+      try {
+        content = readTail(join(this.#dir, name), count - total)
+      } catch {
+        break
+      }
+      const older = tailLines(content, count - total)
+      if (older.length > 0) {
+        chunks.push(older)
+        total += older.length
+      }
+      if (total >= count) break
+    }
+    return [...chunks.reverse().flat(), ...lines].slice(-count).map(this.#redact)
+  }
+
   close() {
     if (this.#closed) return
     this.flush()
     this.#closed = true
     this.#clearTimer()
+    this.#clearRetryTimer()
     this.#removeExitHook()
     this.#syncEpoch += 1
   }
@@ -372,6 +456,32 @@ export class LogFile {
   #writeInFlightSync(fd) {
     const inFlight = this.#inFlight
     if (inFlight === null) return 0
+    if (inFlight.writingNow === true && !this.#exiting) {
+      // Bytes in [done, submittedEnd) may already be in the kernel or even on disk.
+      // Only the unsubmitted suffix is synchronous-owned here; once written it is cut
+      // out of the async batch so the completion cannot write it a second time.
+      const end = Math.max(inFlight.done, inFlight.submittedEnd)
+      if (end >= inFlight.buffer.length) return 0
+      const suffix = inFlight.buffer.subarray(end)
+      let written = 0
+      try {
+        written = writeAllSync(fd, suffix)
+      } catch (error) {
+        inFlight.buffer = inFlight.buffer.subarray(0, end)
+        this.#requeueFrontBuffer(suffix.subarray(error.logBytesWritten ?? 0))
+        throw error
+      }
+      inFlight.buffer = inFlight.buffer.subarray(0, end)
+      return written
+    }
+    if (inFlight.writingNow === true) {
+      // At process exit the async completion may never run. Use the bytes visible at
+      // the batch's offset as the best available evidence before the emergency drain.
+      try {
+        const disk = readFileSync(this.#file)
+        inFlight.done = Math.max(inFlight.done, persistedPrefixLength(disk, inFlight))
+      } catch { /* missing or unreadable log: drain what is confirmed below */ }
+    }
     let written = 0
     while (inFlight.done < inFlight.buffer.length) {
       const wrote = withTransientSyncRetries(() => writeSync(fd, inFlight.buffer, inFlight.done, inFlight.buffer.length - inFlight.done))
@@ -434,6 +544,30 @@ export class LogFile {
     }
   }
 
+  #requeueFrontBuffer(buffer) {
+    if (buffer.length === 0) return
+    const item = { buffer: Buffer.from(buffer), bytes: buffer.length }
+    if (this.#head > 0) {
+      this.#head -= 1
+      this.#queue[this.#head] = item
+    } else {
+      this.#queue.unshift(item)
+    }
+    this.#queuedBytes += item.bytes
+  }
+
+  #pendingQueueText() {
+    const parts = []
+    if (this.#droppedLines > 0) {
+      parts.push(`${this.#now().toISOString()} [logs] ... dropped ${String(this.#droppedLines)} log line(s) (buffer limit reached)\n`)
+    }
+    for (let index = this.#head; index < this.#queue.length; index += 1) {
+      const item = this.#queue[index]
+      parts.push(item.buffer === undefined ? item.text : item.buffer.toString('utf8'))
+    }
+    return parts.join('')
+  }
+
   #takeBatch(currentSize, canRotate) {
     const parts = []
     let bytes = 0
@@ -441,7 +575,7 @@ export class LogFile {
       const marker = `${this.#now().toISOString()} [logs] ... dropped ${String(this.#droppedLines)} log line(s) (buffer limit reached)\n`
       const markerBytes = Buffer.byteLength(marker)
       if (canRotate && shouldRotate(currentSize, markerBytes, this.#limit)) {
-        return { rotateFirst: true, text: '', bytes: 0 }
+        return { rotateFirst: true, buffer: Buffer.alloc(0), bytes: 0 }
       }
       this.#droppedLines = 0
       parts.push(marker)
@@ -450,21 +584,21 @@ export class LogFile {
     while (this.#head < this.#queue.length) {
       const item = this.#queue[this.#head]
       if (canRotate && shouldRotate(currentSize + bytes, item.bytes, this.#limit)) {
-        if (parts.length === 0) return { rotateFirst: true, text: '', bytes: 0 }
+        if (parts.length === 0) return { rotateFirst: true, buffer: Buffer.alloc(0), bytes: 0 }
         break
       }
       this.#queue[this.#head] = undefined
       this.#head += 1
       this.#queuedBytes -= item.bytes
-      parts.push(item.text)
+      parts.push(item.buffer ?? item.text)
       bytes += item.bytes
     }
     this.#compactQueue()
-    return { rotateFirst: false, text: parts.length === 1 ? parts[0] : parts.join(''), bytes }
+    return { rotateFirst: false, buffer: batchBuffer(parts), bytes }
   }
 
   #scheduleFlush() {
-    if (this.#exiting || this.#flushing !== null || this.#closed || this.#broken || !this.#hasPending()) return
+    if (this.#exiting || this.#flushing !== null || this.#retryWait !== null || this.#closed || this.#broken || !this.#hasPending()) return
     const urgent = this.#queuedBytes >= FLUSH_HIGH_WATER || this.#droppedLines > 0
     if (this.#timer !== undefined) {
       if (!urgent || this.#timerImmediate) return
@@ -497,8 +631,35 @@ export class LogFile {
     this.#timerImmediate = false
   }
 
+  #scheduleRetry() {
+    if (this.#retryWait !== null || this.#exiting || this.#closed || this.#broken || !this.#hasPending()) return
+    const delay = this.#retryDelayMs
+    this.#retryDelayMs = Math.min(5000, this.#retryDelayMs * 2)
+    this.#retryWait = new Promise((resolve) => {
+      this.#retryResolve = resolve
+      this.#retryTimer = setTimeout(() => {
+        this.#retryTimer = undefined
+        this.#retryWait = null
+        this.#retryResolve = undefined
+        resolve()
+        this.#startAsyncFlush()
+      }, delay)
+      this.#retryTimer.unref?.()
+    })
+  }
+
+  #clearRetryTimer() {
+    if (this.#retryTimer !== undefined) clearTimeout(this.#retryTimer)
+    this.#retryTimer = undefined
+    const resolve = this.#retryResolve
+    this.#retryWait = null
+    this.#retryResolve = undefined
+    resolve?.()
+  }
+
   #startAsyncFlush() {
     if (this.#flushing !== null || this.#broken || this.#closed || !this.#hasPending()) return
+    this.#clearRetryTimer()
     this.#clearTimer()
     this.#flushing = this.#runAsyncFlush()
   }
@@ -518,8 +679,8 @@ export class LogFile {
       while (this.#hasPending() && !aborted()) {
         if (this.#inFlight !== null) {
           const inFlight = this.#inFlight
-          size += await writeAllAsync(fh, inFlight, aborted)
-          if (inFlight.done === inFlight.buffer.length) this.#inFlight = null
+          size += await writeAllAsync(fh, inFlight, () => this.#broken)
+          if (inFlight.done === inFlight.buffer.length && this.#inFlight === inFlight) this.#inFlight = null
           continue
         }
         const batch = this.#takeBatch(size, canRotate)
@@ -537,24 +698,23 @@ export class LogFile {
           size = (await withTransientRetries(() => fh.stat(), aborted)).size
           continue
         }
-        const inFlight = { buffer: Buffer.from(batch.text), done: 0 }
+        const inFlight = { buffer: batch.buffer, done: 0, submittedEnd: 0, writingNow: false, startSize: size }
         this.#inFlight = inFlight
-        size += await writeAllAsync(fh, inFlight, aborted)
-        if (inFlight.done === inFlight.buffer.length) this.#inFlight = null
+        size += await writeAllAsync(fh, inFlight, () => this.#broken)
+        if (inFlight.done === inFlight.buffer.length && this.#inFlight === inFlight) this.#inFlight = null
       }
-    } catch {
-      // A log that cannot be written must not stop the app.
-      if (!aborted()) this.#fail()
+    } catch (error) {
+      // Transient lock and resource errors keep their bounded queue and are retried
+      // with backoff; permanent filesystem errors are the only ones that disable logging.
+      if (transientLogError(error)) this.#scheduleRetry()
+      else if (!aborted()) this.#fail()
     } finally {
       if (fh !== undefined) {
         try { await fh.close() } catch { /* ignore */ }
       }
+      if (!this.#hasPending()) this.#retryDelayMs = 25
       this.#flushing = null
-      if (!this.#closed && !this.#broken && this.#hasPending()) {
-        this.#scheduleFlush()
-      } else {
-        this.#maybeRemoveExitHook()
-      }
+      if (!this.#closed && !this.#broken && this.#hasPending()) this.#scheduleFlush()
     }
   }
 
@@ -570,10 +730,6 @@ export class LogFile {
     process.off('exit', this.#onExit)
   }
 
-  #maybeRemoveExitHook() {
-    if (this.#flushing === null && !this.#hasPending() && this.#rests.size === 0) this.#removeExitHook()
-  }
-
   #clearBuffer() {
     this.#queue = []
     this.#head = 0
@@ -586,8 +742,8 @@ export class LogFile {
   #fail() {
     this.#broken = true
     this.#clearTimer()
+    this.#clearRetryTimer()
     this.#clearBuffer()
-    this.#removeExitHook()
   }
 }
 

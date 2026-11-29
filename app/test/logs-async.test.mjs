@@ -264,16 +264,15 @@ test('flushSync() during a paused async rotation does not overwrite main.1.log o
   assert.equal(readFileSync(join(dir, 'main.2.log'), 'utf8'), 'rotated-one\n')
 })
 
-test('flushSync() resumes a partially written async batch exactly once and keeps the exit hook', async (t) => {
+test('flushSync() and tail() never duplicate bytes already written by an in-flight async write', async (t) => {
   const dir = folder(t)
   const realOpen = fsp.open
   const baseline = process.listenerCount('exit')
   let writeCalls = 0
-  let secondWriteEntered
-  let releaseSecondWrite
-  let preempted = false
-  const secondWriteStarted = new Promise(resolve => { secondWriteEntered = resolve })
-  const secondWriteGate = new Promise(resolve => { releaseSecondWrite = resolve })
+  let firstWriteEntered
+  let releaseFirstWrite
+  const firstWriteStarted = new Promise(resolve => { firstWriteEntered = resolve })
+  const firstWriteGate = new Promise(resolve => { releaseFirstWrite = resolve })
 
   const openSpy = t.mock.method(fsp, 'open', async (...args) => {
     const fh = await realOpen(...args)
@@ -281,15 +280,12 @@ test('flushSync() resumes a partially written async batch exactly once and keeps
     fh.write = async (buffer, offset, length) => {
       writeCalls += 1
       if (writeCalls === 1) {
-        return realWrite(buffer, offset, Math.min(length, 11))
-      }
-      if (writeCalls === 2) {
-        secondWriteEntered()
-        await secondWriteGate
-        if (preempted) {
-          // This write is still before submission; sync preemption canceled its disk side.
-          return { bytesWritten: length, buffer }
-        }
+        // Persist only a prefix before the promise is paused: those bytes are already
+        // on disk even though JavaScript has not received the write completion yet.
+        const first = await realWrite(buffer, offset, Math.min(length, 10))
+        firstWriteEntered()
+        await firstWriteGate
+        return { bytesWritten: first.bytesWritten, buffer }
       }
       return realWrite(buffer, offset, length)
     }
@@ -297,26 +293,29 @@ test('flushSync() resumes a partially written async batch exactly once and keeps
   })
   syncBuiltinESMExports()
   t.after(() => {
-    releaseSecondWrite?.()
+    releaseFirstWrite?.()
     openSpy.mock.restore()
     syncBuiltinESMExports()
   })
 
   const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
   t.after(() => { log.close() })
-  log.write('main', 'partial-write-survives-sync-preemption\n')
+  const expected = '2026-10-28T08:00:00.000Z [main] in-flight-write-exactly-once'
+  log.write('main', 'in-flight-write-exactly-once\n')
   assert.equal(process.listenerCount('exit'), baseline + 1)
-  await secondWriteStarted
+  await firstWriteStarted
 
-  preempted = true
+  assert.deepEqual(log.tail(1), [expected])
   log.flushSync()
-  assert.equal(process.listenerCount('exit'), baseline + 1, 'exit hook must stay while async flush is in flight')
-  releaseSecondWrite()
+  releaseFirstWrite()
   await log.flushAsync()
-  assert.equal(process.listenerCount('exit'), baseline)
 
-  const lines = readFileSync(join(dir, 'main.log'), 'utf8').trim().split('\n')
-  assert.deepEqual(lines, ['2026-10-28T08:00:00.000Z [main] partial-write-survives-sync-preemption'])
+  const text = readFileSync(join(dir, 'main.log'), 'utf8')
+  assert.equal(text, `${expected}\n`)
+  assert.equal(text.match(/2026-10-28T08:00:00\.000Z/gu)?.length, 1, 'timestamp prefix must not be duplicated or torn')
+  assert.equal(process.listenerCount('exit'), baseline + 1, 'exit hook stays for the lifetime of an open log')
+  log.close()
+  assert.equal(process.listenerCount('exit'), baseline)
 })
 
 test('transient open errors retry without breaking logging; permanent errors still break immediately', async (t) => {
@@ -372,6 +371,39 @@ test('transient open errors retry without breaking logging; permanent errors sti
   broken.close()
 })
 
+test('six consecutive transient write locks back off and later writes recover without breaking logging', async (t) => {
+  const dir = folder(t)
+  const realOpen = fsp.open
+  let writeCalls = 0
+  const openSpy = t.mock.method(fsp, 'open', async (...args) => {
+    const fh = await realOpen(...args)
+    const realWrite = fh.write.bind(fh)
+    fh.write = async (...writeArgs) => {
+      writeCalls += 1
+      if (writeCalls <= 6) throw Object.assign(new Error('resource busy'), { code: 'EBUSY' })
+      return realWrite(...writeArgs)
+    }
+    return fh
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    openSpy.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const log = new LogFile({ dir, now: at, flushIntervalMs: 5000 })
+  t.after(() => { log.close() })
+  log.write('main', 'survives-long-lock\n')
+  await log.flushAsync()
+  assert.equal(writeCalls, 7)
+
+  log.write('main', 'after-lock-recovery\n')
+  await log.flushAsync()
+  const text = readFileSync(join(dir, 'main.log'), 'utf8')
+  assert.match(text, /\[main\] survives-long-lock\n/)
+  assert.match(text, /\[main\] after-lock-recovery\n/)
+})
+
 test('no process exit listener leaks across repeated open/write/close and tail cycles', async (t) => {
   const dir = folder(t)
   const baseline = process.listenerCount('exit')
@@ -390,13 +422,14 @@ test('no process exit listener leaks across repeated open/write/close and tail c
   }
   assert.equal(process.listenerCount('exit'), baseline)
 
-  // Async drain without close also releases the exit listener once buffer is empty.
+  // Async drain does not release the exit listener; only close() does.
   const draining = new LogFile({ dir, now: at, flushIntervalMs: 10 })
   draining.write('main', 'drains cleanly\n')
   assert.equal(process.listenerCount('exit'), baseline + 1)
   await draining.flushAsync()
-  assert.equal(process.listenerCount('exit'), baseline)
+  assert.equal(process.listenerCount('exit'), baseline + 1)
   draining.close()
+  assert.equal(process.listenerCount('exit'), baseline)
 })
 
 test('process exit flushes unflushed lines synchronously and unref timer does not keep Node alive', (t) => {
@@ -442,6 +475,27 @@ test('writes from a later process exit listener flush synchronously', (t) => {
   assert.match(text, /\[engine\] late-exit-partial\n/)
 })
 
+test('a line written from process exit after a fully drained async flush still reaches disk', (t) => {
+  const dir = folder(t)
+  const script = `
+    import { LogFile } from ${JSON.stringify(logsModulePath)};
+    const log = new LogFile({ dir: ${JSON.stringify(dir)}, flushIntervalMs: 60000 });
+    log.write('main', 'drained-before-exit\\n');
+    await log.flushAsync();
+    process.on('exit', () => {
+      log.write('main', 'written-after-drain-at-exit\\n');
+    });
+  `
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    timeout: 5000,
+  })
+  assert.equal(res.status, 0, res.stderr)
+  const text = readFileSync(join(dir, 'main.log'), 'utf8')
+  assert.match(text, /\[main\] drained-before-exit\n/)
+  assert.match(text, /\[main\] written-after-drain-at-exit\n/)
+})
+
 test('async flush failure fails safely without unhandled rejections or leaked listeners', async (t) => {
   const dir = folder(t)
   const blocked = join(dir, 'file')
@@ -459,6 +513,7 @@ test('async flush failure fails safely without unhandled rejections or leaked li
 
   assert.deepEqual(rejections, [])
   assert.equal(existsSync(join(blocked, 'logs')), false)
+  log.close()
   assert.equal(process.listenerCount('exit'), baseline)
 })
 
