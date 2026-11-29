@@ -17,6 +17,12 @@ const ACCOUNT_RECORD = 'deepseek-account-platform/default'
 const TRANSIENT_LLM_CODES = new Set(['TRANSPORT', 'TIMEOUT', 'MALFORMED_RESPONSE'])
 const MALFORMED_RETRIES = 2
 const SCHEDULED_REQUEST_RETRIES = 2
+const GROUP_OVERLOAD_RETRIES = 3
+const GROUP_OVERLOAD_BACKOFF = { initialDelayMs: 10_000, maxDelayMs: 120_000, jitterRatio: 0.2 }
+const GROUP_OVERLOAD_CODES = new Set(['SERVER', 'RATE_LIMIT', 'TRANSPORT', 'TIMEOUT'])
+// pi-ai maps provider overload messages without an HTTP 5xx status to PI_AI_ERROR (#2555).
+// Match only the provider error message, never tool output or conversation transcript.
+const PI_AI_OVERLOADED = /\boverloaded\b|\bat capacity\b|service unavailable|temporarily unavailable|\b52[49]\b|\b503\b/i
 // Fatal or deterministic failures that must never spin under `retryPolicy.mode === 'always'`.
 const NON_RETRYABLE_ALWAYS_CODES = new Set([
   'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL',
@@ -43,7 +49,41 @@ const GEMINI_MALFORMED = new Set([
 
 function failureCode(failure) {
   const code = failure?.code
-  return code === 'PI_AI_ERROR' && GEMINI_MALFORMED.has(failure?.message) ? 'MALFORMED_RESPONSE' : code
+  if (code === 'PI_AI_ERROR' && GEMINI_MALFORMED.has(failure?.message)) return 'MALFORMED_RESPONSE'
+  if (code === 'PI_AI_ERROR' && typeof failure?.message === 'string' && PI_AI_OVERLOADED.test(failure.message)) return 'SERVER'
+  return code
+}
+
+function streamHasOutput(stream) {
+  if (!Array.isArray(stream)) return false
+  for (const record of stream) {
+    if (record?.type === 'text-chunks' && Array.isArray(record.texts) && record.texts.some(text => text !== '')) return true
+    if (record?.type === 'tool-call-chunks') return true
+    if (record?.type === 'chunk') {
+      const chunk = record.chunk
+      if (chunk?.type === 'tool-call-delta') return true
+      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') return true
+      if (chunk?.type === 'block-start' && chunk.blockType === 'tool-call') return true
+      if (chunk?.type === 'block-end' && (chunk.block?.type === 'tool-call' || (chunk.block?.type === 'text' && typeof chunk.block.text === 'string' && chunk.block.text !== ''))) return true
+    }
+  }
+  return false
+}
+
+// DSH commits an `assistant/attempt` event immediately before dispatching
+// `agent/request-error`; inspect that failed attempt so overload retries never
+// duplicate partial assistant output or tool calls.
+function lastAttemptProducedOutput(agent, turn, step) {
+  if (typeof agent?.session?.snapshotEvents !== 'function') return false
+  const events = agent.session.snapshotEvents()
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i]
+    if (event?.type === 'turn/start' || event?.type === 'step/start') break
+    if (event?.type === 'assistant/attempt' && event.data?.turn === turn && event.data?.step === step) {
+      return streamHasOutput(event.data.stream)
+    }
+  }
+  return false
 }
 
 // dsh-llm-retry already spends the policy's budget on a failure under its own code.
@@ -150,8 +190,17 @@ export function install(rt) {
 
   const malformedRetries = new WeakMap()
   const alwaysRetries = new WeakMap()
+  const groupRetries = new WeakMap()
   const singleToolRetries = new WeakMap()
   const scheduledTurns = new WeakMap()
+  const stepBudget = (map, agent, turn, step) => {
+    let retries = map.get(agent)
+    if (retries?.turn !== turn || retries?.step !== step) {
+      retries = { turn, step, count: 0 }
+      map.set(agent, retries)
+    }
+    return retries
+  }
   ctx.on?.('agent/pre-step', async ({ agent, step, signal }, next) => {
     const decision = await next()
     if (step === 1 && signal !== undefined && rt.chatOwners?.has(agent.id) && !rt.taskOwners?.has(agent.id)
@@ -187,35 +236,57 @@ export function install(rt) {
     // while handling `MALFORMED_RESPONSE` directly below so its independent cap and
     // `singleToolRetries` hint always stay active.
     let decided
+    const totalRetries = stepBudget(alwaysRetries, agent, turn, step)
     if (!signal?.aborted && rt.isBotSession(agent.id) && policy?.mode === 'always') {
       if (NON_RETRYABLE_ALWAYS_CODES.has(code)) return undefined
       if (code === 'MALFORMED_RESPONSE') {
         decided = undefined
       } else {
-        let retries = alwaysRetries.get(agent)
-        if (retries?.turn !== turn || retries?.step !== step) {
-          retries = { turn, step, count: 0 }
-          alwaysRetries.set(agent, retries)
-        }
-        if (retries.count >= ALWAYS_RETRY_MAX) {
-          rt.warn(`Stopping retry loop for ${agent.id} after ${retries.count} attempts (turn ${turn}, step ${step}, code ${code ?? 'UNKNOWN'})`)
+        if (totalRetries.count >= ALWAYS_RETRY_MAX) {
+          rt.warn(`Stopping retry loop for ${agent.id} after ${totalRetries.count} attempts (turn ${turn}, step ${step}, code ${code ?? 'UNKNOWN'})`)
           return undefined
         }
-        retries.count += 1
+        totalRetries.count += 1
         decided = await next()
       }
     } else {
       decided = await next()
+      if (decided?.kind === 'retry' && rt.isBotSession(agent.id)) totalRetries.count += 1
     }
     // Let the provider retry first. Resume only the failed request, not the entire
     // occurrence: earlier steps may already have run tools with side effects.
     const scheduled = signal === undefined ? undefined : scheduledTurns.get(signal)
     if (scheduled !== undefined && decided === undefined && !signal.aborted && policy?.mode !== 'always'
-      && (code === 'TRANSPORT' || code === 'SERVER') && scheduled.retries < SCHEDULED_REQUEST_RETRIES) {
+      && (code === 'TRANSPORT' || code === 'SERVER') && scheduled.retries < SCHEDULED_REQUEST_RETRIES
+      && totalRetries.count < ALWAYS_RETRY_MAX) {
       const delay = retryDelayMs(policy, failure, scheduled.retries + 1, rt.config?.llmRetryBackoff, Math.random)
       if (delay === undefined) return undefined
       scheduled.retries += 1
+      totalRetries.count += 1
       return await waitRetryDelay(delay, AbortSignal.any([signal, lifetime.signal])) ? { kind: 'retry' } : undefined
+    }
+    // Group turns retry transient provider overload with longer bounded waits (10s -> 120s)
+    // after DSH's own short normal-mode retry budget runs out (#2555). Skip local-agent
+    // routes, disabled retry policies, and any failed attempt that already emitted output
+    // or tool calls so nothing is duplicated.
+    if (decided === undefined && signal !== undefined && !signal.aborted
+      && rt.groupOwners?.has(agent.id) && !rt.isLocalAgentRoute?.(payload.provider)
+      && policy?.mode === 'normal' && (policy.maxRetries ?? 1) > 0
+      && GROUP_OVERLOAD_CODES.has(code) && totalRetries.count < ALWAYS_RETRY_MAX
+      && !lastAttemptProducedOutput(agent, turn, step)) {
+      const retries = stepBudget(groupRetries, agent, turn, step)
+      if (retries.count < GROUP_OVERLOAD_RETRIES) {
+        const delay = retryDelayMs(policy, failure, retries.count + 1, rt.config?.llmRetryBackoff ?? GROUP_OVERLOAD_BACKOFF, Math.random)
+        if (delay === undefined) return undefined
+        retries.count += 1
+        totalRetries.count += 1
+        rt.touchRoomTurn?.(agent.id)
+        rt.warn?.(`Retrying overloaded group request for ${agent.id} (turn ${turn}, step ${step}, code ${code}, retry ${retries.count}/${GROUP_OVERLOAD_RETRIES}, wait ${Math.round(delay)}ms)`)
+        const waited = await waitRetryDelay(delay, AbortSignal.any([signal, lifetime.signal]))
+        if (!waited) return undefined
+        rt.touchRoomTurn?.(agent.id)
+        return { kind: 'retry' }
+      }
     }
     if (code !== 'MALFORMED_RESPONSE' || signal?.aborted || !rt.isBotSession(agent.id)) return decided
     // A retry policy may name MALFORMED_RESPONSE (DSH 0.2.2-rc.5 offers it as a choice), so

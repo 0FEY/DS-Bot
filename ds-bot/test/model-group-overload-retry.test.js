@@ -1,0 +1,266 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { Context } from '@deepseek-ai/cordis'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createUserMessage, LlmAdapter, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import * as llmRetry from '@deepseek-ai/dsh-llm-retry'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { ALWAYS_RETRY_MAX } from '../src/host/constants.js'
+import { install as installModels } from '../src/host/models.js'
+
+const fastBackoff = { initialDelayMs: 1, maxDelayMs: 4, jitterRatio: 0 }
+
+async function runGroupTurn(t, {
+  code = 'SERVER',
+  message = 'Provider overloaded',
+  providerRetryAfterMs,
+  failures = 2,
+  policyConfig = { mode: 'normal', maxRetries: 1, backoff: fastBackoff },
+  group = true,
+  localRoute = false,
+  emitOutputBeforeError = false,
+  emitToolCallBeforeError = false,
+  backoff = fastBackoff,
+  stopAtAttempt,
+  providerId = 'mock',
+} = {}) {
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx)
+  const policy = policyConfig.mode === 'off' ? policyConfig : resolveRetryPolicy(policyConfig, providerId)
+  let attempts = 0
+  const warnings = []
+  let touched = 0
+  class MockAdapter extends LlmAdapter {
+    providerRetryPolicy = () => policy
+    async resolveModel(provider, id) {
+      return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100000 } }
+    }
+    async *stream() {
+      if (++attempts <= failures) {
+        if (emitOutputBeforeError) {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: 'Partial answer before error' }
+        }
+        if (emitToolCallBeforeError) {
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield { type: 'tool-call-delta', index: 0, id: 'call_1', name: 'bash', argumentsDelta: '{"command":"ls"}' }
+        }
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: {
+              code,
+              message,
+              ...(providerRetryAfterMs === undefined ? {} : { providerRetryAfterMs }),
+            },
+          },
+        }
+        return
+      }
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'Group reply recovered' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Group reply recovered' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  ctx.llm.registerAdapter([providerId], new MockAdapter())
+  await ctx.plugin(llmRetry).await()
+  const sessionId = SessionId('group-overload-test')
+  installModels({
+    ctx,
+    state: { bots: {} },
+    chatOwners: new Map(),
+    groupOwners: group ? new Map([[sessionId, { roomId: 'room-1', botId: 'bot-1' }]]) : new Map(),
+    isBotSession: () => true,
+    isLocalAgentRoute: p => localRoute && p === providerId,
+    touchRoomTurn: () => { touched += 1 },
+    warn: (...args) => warnings.push(args.join(' ')),
+    config: backoff === null ? {} : { llmRetryBackoff: backoff },
+  })
+  const harness = await mountAgentLoopTestHarness(ctx)
+  const agent = await harness.create(sessionId, { provider: providerId, model: 'mock' })
+  if (stopAtAttempt !== undefined) {
+    ctx.on('agent/request-error', (_, next) => {
+      if (attempts === stopAtAttempt) setImmediate(() => agent.cancel({ kind: 'user' }))
+      return next()
+    }, { prepend: true })
+  }
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Please answer in group' }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+  const events = agent.session.snapshotEvents()
+  return {
+    attempts,
+    events,
+    warnings,
+    touched,
+    ends: events.filter(event => event.type === 'turn/end').map(event => event.data.reason.kind),
+  }
+}
+
+for (const message of [
+  'The servers are currently overloaded, please try again later.',
+  'Selected model is at capacity. Please try a different model.',
+  '503 Service Unavailable',
+  'Upstream temporarily unavailable',
+  'Cloudflare 524 timeout',
+  'Anthropic returned 529 overloaded_error',
+]) {
+  test(`group turn classifies PI_AI_ERROR "${message}" as SERVER and retries to recovery`, async (t) => {
+    // DSH llm-retry does NOT retry PI_AI_ERROR; ds-bot group overload retry handles it.
+    const { attempts, ends, touched } = await runGroupTurn(t, {
+      code: 'PI_AI_ERROR',
+      message,
+      failures: 2,
+    })
+    assert.deepEqual(ends, ['completed'])
+    assert.equal(attempts, 3)
+    assert.ok(touched >= 2)
+  })
+}
+
+test('group turn does not retry non-overload PI_AI_ERROR', async (t) => {
+  const { attempts, ends } = await runGroupTurn(t, {
+    code: 'PI_AI_ERROR',
+    message: 'Invalid parameter: temperature out of range',
+    failures: 2,
+  })
+  assert.deepEqual(ends, ['error'])
+  assert.equal(attempts, 1)
+})
+
+test('group turn retries SERVER up to 3 extra times after DSH normal policy exhausts, then fails cleanly', async (t) => {
+  // policy maxRetries=1 -> 2 attempts by DSH (1 initial + 1 retry), then 3 group retries = 5 total attempts.
+  const { attempts, ends } = await runGroupTurn(t, {
+    code: 'SERVER',
+    failures: 10,
+  })
+  assert.deepEqual(ends, ['error'])
+  assert.equal(attempts, 5)
+})
+
+test('group turn retries RATE_LIMIT and recovers', async (t) => {
+  const { attempts, ends } = await runGroupTurn(t, {
+    code: 'RATE_LIMIT',
+    message: 'Too many requests',
+    failures: 3,
+  })
+  assert.deepEqual(ends, ['completed'])
+  assert.equal(attempts, 4)
+})
+
+test('group turn does not retry when failed request already produced partial text or tool calls', async (t) => {
+  const textPartial = await runGroupTurn(t, {
+    code: 'PI_AI_ERROR',
+    message: 'servers are currently overloaded',
+    failures: 2,
+    emitOutputBeforeError: true,
+  })
+  assert.deepEqual(textPartial.ends, ['error'])
+  assert.equal(textPartial.attempts, 1)
+
+  const toolPartial = await runGroupTurn(t, {
+    code: 'PI_AI_ERROR',
+    message: 'servers are currently overloaded',
+    failures: 2,
+    emitToolCallBeforeError: true,
+  })
+  assert.deepEqual(toolPartial.ends, ['error'])
+  assert.equal(toolPartial.attempts, 1)
+})
+
+test('group turn retry honors Retry-After up to 120s and cancels immediately on abort', async (t) => {
+  // With default group backoff (10s..120s), a 45s Retry-After is honored and aborted promptly on cancel.
+  const start = Date.now()
+  const { attempts, ends, warnings } = await runGroupTurn(t, {
+    code: 'PI_AI_ERROR',
+    message: 'servers are currently overloaded',
+    providerRetryAfterMs: 45_000,
+    failures: 5,
+    backoff: null,
+    stopAtAttempt: 1,
+  })
+  assert.deepEqual(ends, ['aborted'])
+  assert.equal(attempts, 1)
+  assert.ok(warnings.some(line => /wait 45000ms/.test(line)), warnings.join('\n'))
+  assert.ok(Date.now() - start < 2000, 'abort must interrupt the 45s Retry-After wait promptly')
+
+  // Retry-After exceeding 120s under normal mode is not waited on.
+  const tooLong = await runGroupTurn(t, {
+    code: 'PI_AI_ERROR',
+    message: 'servers are currently overloaded',
+    providerRetryAfterMs: 180_000,
+    failures: 2,
+    backoff: null,
+  })
+  assert.deepEqual(tooLong.ends, ['error'])
+  assert.equal(tooLong.attempts, 1)
+})
+
+test('group overload retries count toward ALWAYS_RETRY_MAX per step', async () => {
+  const listeners = new Map()
+  const warnings = []
+  installModels({
+    ctx: {
+      on: (name, fn) => listeners.set(name, fn),
+      llm: { providerRetryPolicy: () => resolveRetryPolicy({ mode: 'normal', maxRetries: 1, backoff: fastBackoff }, 'mock') },
+    },
+    state: { bots: {} },
+    groupOwners: new Map([['g1', { roomId: 'r1', botId: 'b1' }]]),
+    isBotSession: () => true,
+    config: { llmRetryBackoff: fastBackoff },
+    warn: (...args) => warnings.push(args.join(' ')),
+  })
+  const run = listeners.get('agent/request-error')
+  const agent = { id: 'g1', session: { snapshotEvents: () => [] } }
+  const signal = new AbortController().signal
+  const policy = resolveRetryPolicy({ mode: 'normal', maxRetries: ALWAYS_RETRY_MAX - 1, backoff: fastBackoff }, 'mock')
+
+  // Simulate ALWAYS_RETRY_MAX - 1 retries already granted by DSH downstream on the same step.
+  for (let i = 0; i < ALWAYS_RETRY_MAX - 1; i += 1) {
+    assert.deepEqual(
+      await run({ agent, turn: 1, step: 1, provider: 'mock', failure: { code: 'SERVER', message: 'overloaded' }, retryPolicy: policy, signal }, async () => ({ kind: 'retry' })),
+      { kind: 'retry' },
+    )
+  }
+  // Only 1 budget slot remains before ALWAYS_RETRY_MAX (10) is hit.
+  assert.deepEqual(
+    await run({ agent, turn: 1, step: 1, provider: 'mock', failure: { code: 'SERVER', message: 'overloaded' }, retryPolicy: policy, signal }, async () => undefined),
+    { kind: 'retry' },
+  )
+  assert.equal(
+    await run({ agent, turn: 1, step: 1, provider: 'mock', failure: { code: 'SERVER', message: 'overloaded' }, retryPolicy: policy, signal }, async () => undefined),
+    undefined,
+  )
+})
+
+test('local-agent routes, retryPolicy mode=off, and non-group user turns do not get group overload retries', async (t) => {
+  const local = await runGroupTurn(t, {
+    code: 'SERVER',
+    message: 'overloaded',
+    failures: 2,
+    localRoute: true,
+    policyConfig: { mode: 'normal', maxRetries: 0, backoff: fastBackoff },
+  })
+  assert.deepEqual(local.ends, ['error'])
+  assert.equal(local.attempts, 1)
+
+  const off = await runGroupTurn(t, {
+    code: 'SERVER',
+    message: 'overloaded',
+    failures: 2,
+    policyConfig: { mode: 'off' },
+  })
+  assert.deepEqual(off.ends, ['error'])
+  assert.equal(off.attempts, 1)
+
+  const nonGroup = await runGroupTurn(t, {
+    code: 'PI_AI_ERROR',
+    message: 'servers are currently overloaded',
+    failures: 2,
+    group: false,
+  })
+  assert.deepEqual(nonGroup.ends, ['error'])
+  assert.equal(nonGroup.attempts, 1)
+})

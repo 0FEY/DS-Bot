@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
-import { cleanVersion, install, newer, sourceOf } from '../src/host/update.js'
+import { cleanVersion, IN_PLACE_IDLE_TIMEOUT_MS, install, newer, sourceOf } from '../src/host/update.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const flush = async () => { for (let index = 0; index < 14; index += 1) await Promise.resolve() }
@@ -40,12 +40,13 @@ test('startup update checks wait 90 seconds, but manual checks run immediately',
 })
 
 // The update module alone, on a stub plugin manager and a scripted fetch.
-function start({ source, registries, answers = {}, result = { application: 'restart-required' }, remove = { application: 'applied' }, enable = { application: 'applied', changed: true }, config = {}, profileDir, home }) {
+function start({ source, registries, answers = {}, result = { application: 'restart-required' }, remove = { application: 'applied' }, enable = { application: 'applied', changed: true }, config = {}, profileDir, profile, loader, runPluginCommand, home }) {
   const fetched = []
   const installs = []
   const removes = []
   const enables = []
   const warnings = []
+  let dispose
   globalThis.fetch = async (url) => {
     fetched.push(url)
     const answer = answers[url]
@@ -60,14 +61,19 @@ function start({ source, registries, answers = {}, result = { application: 'rest
     removeBundle: async (name) => { removes.push(name); return typeof remove === 'function' ? remove() : remove },
     setBundleEnabled: async (name, on) => { enables.push([name, on]); return typeof enable === 'function' ? enable() : enable },
   }
+  const profileContext = profile ?? (profileDir ? { dir: profileDir } : undefined)
   const rt = {
-    ctx: { get: name => (name === 'pluginManager' ? pluginManager : name === 'profileContext' && profileDir ? { dir: profileDir } : undefined), effect() {} },
+    ctx: {
+      get: name => (name === 'pluginManager' ? pluginManager : name === 'profileContext' ? profileContext : name === 'loader' ? loader : undefined),
+      effect: execute => { dispose = execute() },
+    },
     config,
     home,
+    ...(runPluginCommand ? { runPluginCommand } : {}),
     warn: (...args) => warnings.push(args),
   }
   install(rt)
-  return { rt, fetched, installs, removes, enables, warnings }
+  return { rt, fetched, installs, removes, enables, warnings, dispose: () => dispose?.() }
 }
 
 test('versions compare in semver order and lose their v and build metadata', () => {
@@ -270,10 +276,21 @@ test('a failed install reports why and can be tried again', async () => {
 })
 
 // Under HMR the manager refuses a spec the profile already depends on with
-// 'already-installed'; the update then removes the bundle and installs it again,
-// leaving a note at <home>/update.json for the start that reloads the new copy.
+// 'already-installed'; the update upgrades in place through DSH's profile package
+// operation without ever calling removeBundle, and leaves a clean note at
+// <home>/update.json for the next DSH start (#2574).
 const NOTE = `${PKG.name}@9.0.0`
 const newHome = () => mkdtempSync(join(tmpdir(), 'ds-bot-update-home-'))
+const newProfile = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-update-profile-'))
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({
+    name: 'dsh-profile',
+    dependencies: { [PKG.name]: `^${PKG.version}` },
+    dsh: { profile: { bundles: [PKG.name] } },
+  }, null, 2))
+  writeFileSync(join(dir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
+  return dir
+}
 const noteIn = home => JSON.parse(readFileSync(join(home, 'update.json'), 'utf8'))
 
 test('a plain refusal or success needs no removal and writes no note', async () => {
@@ -295,163 +312,227 @@ test('a plain refusal or success needs no removal and writes no note', async () 
   rmSync(home, { recursive: true, force: true, maxRetries: 5 })
 })
 
-test('an already-installed refusal removes the bundle, reinstalls and leaves a note', async () => {
+test('an already-installed refusal upgrades in place without removing the bundle and leaves a note', async () => {
   const home = newHome()
-  const calls = []
+  const profileDir = newProfile()
+  const runs = []
   const { rt, installs, removes } = start({
     source: `${PKG.name}@^${PKG.version}`,
     config: { updateRegistry: 'https://registry.example' },
     answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
-    result: (count) => {
-      calls.push(`install${count}`)
-      return count === 1 ? { error: { code: 'already-installed' } } : { application: 'applied', version: '9.0.0' }
+    result: { error: { code: 'already-installed' } },
+    profile: {
+      name: 'desktop',
+      dir: profileDir,
+      installAnchor: join(profileDir, 'anchor.json'),
+      cwd: profileDir,
+      packageManager: { command: '/bundled/pnpm', args: ['--bundled'], env: { FOO: 'bar' } },
     },
-    remove: { application: 'applied' },
+    runPluginCommand: async (context, args, options) => {
+      runs.push({ context, args, options })
+      return { exitCode: 0, output: '', truncated: false, logPath: '' }
+    },
     home,
   })
   await rt.updateCheck()
   rt.updateStart()
-  await flush()
-  assert.deepEqual(calls, ['install1', 'install2'])
-  assert.deepEqual(installs, [[NOTE, { registry: 'https://registry.example/' }], [NOTE, { registry: 'https://registry.example/' }]])
-  assert.deepEqual(removes, [PKG.name])
-  // The note was written before the removal — and still carries no error on success.
+  await settle(rt)
+  assert.deepEqual(installs, [[NOTE, { registry: 'https://registry.example/' }]])
+  assert.deepEqual(removes, [])
+  assert.equal(runs.length, 1)
+  assert.deepEqual(runs[0].args, ['add', NOTE, '--save-exact', '--registry=https://registry.example/'])
+  assert.equal(runs[0].context.profile, 'desktop')
+  assert.equal(runs[0].context.dir, profileDir)
+  assert.equal(runs[0].options.command, '/bundled/pnpm')
+  assert.deepEqual(runs[0].options.args, ['--bundled'])
+  assert.deepEqual(runs[0].options.expected, { name: PKG.name, version: '9.0.0' })
+  assert.equal(runs[0].options.idleTimeoutMs, IN_PLACE_IDLE_TIMEOUT_MS)
+  assert.ok(runs[0].options.idleTimeoutMs > 600_000)
   const note = noteIn(home)
   assert.equal(note.from, PKG.version)
   assert.equal(note.to, '9.0.0')
   assert.equal(note.spec, NOTE)
   assert.equal(typeof note.startedAt, 'string')
   assert.equal(note.error, undefined)
+  const view = await rt.updateCheck()
+  assert.equal(view.phase, 'installed')
+  assert.equal(view.installed, '9.0.0')
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('a failed or timed-out in-place upgrade rolls back profile files and leaves the old version intact', async () => {
+  const home = newHome()
+  const profileDir = newProfile()
+  const manifestPath = join(profileDir, 'package.json')
+  const lockPath = join(profileDir, 'pnpm-lock.yaml')
+  const beforeManifest = readFileSync(manifestPath, 'utf8')
+  const beforeLock = readFileSync(lockPath, 'utf8')
+  const { rt, removes } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateRegistry: 'https://registry.example' },
+    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+    result: { error: { code: 'already-installed' } },
+    profileDir,
+    runPluginCommand: async () => {
+      // Simulate partial manifest/lockfile writes before pnpm fails.
+      writeFileSync(manifestPath, JSON.stringify({ name: 'dsh-profile', dependencies: { [PKG.name]: '9.0.0' }, dsh: { profile: { bundles: [] } } }))
+      writeFileSync(lockPath, 'corrupted-lockfile\n')
+      return { exitCode: 1, timedOut: true, output: 'dsh: pnpm printed nothing and was terminated', truncated: false, logPath: '' }
+    },
+    home,
+  })
+  await rt.updateCheck()
+  rt.updateStart()
+  await settle(rt)
+  assert.deepEqual(removes, [])
+  assert.equal(readFileSync(manifestPath, 'utf8'), beforeManifest)
+  assert.equal(readFileSync(lockPath, 'utf8'), beforeLock)
+  assert.equal(existsSync(join(home, 'update.json')), false)
+  const view = await rt.updateCheck()
+  assert.equal(view.phase, 'failed')
+  assert.match(view.error, /terminated/)
+  assert.equal(view.available, true)
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('an in-place upgrade aborted on host shutdown/restart cancels cleanly and preserves the old version', async () => {
+  const home = newHome()
+  const profileDir = newProfile()
+  const manifestPath = join(profileDir, 'package.json')
+  const beforeManifest = readFileSync(manifestPath, 'utf8')
+  let capturedSignal
+  let releaseRun
+  const { rt, removes, dispose } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateRegistry: 'https://registry.example' },
+    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+    result: { error: { code: 'already-installed' } },
+    profileDir,
+    runPluginCommand: async (_context, _args, options) => {
+      capturedSignal = options.signal
+      writeFileSync(manifestPath, JSON.stringify({ name: 'dsh-profile', dependencies: { [PKG.name]: '9.0.0' }, dsh: { profile: { bundles: [PKG.name] } } }))
+      await new Promise((resolve) => {
+        releaseRun = resolve
+        options.signal.addEventListener('abort', resolve, { once: true })
+      })
+      return { exitCode: 1, output: 'cancelled', truncated: false, logPath: '' }
+    },
+    home,
+  })
+  await rt.updateCheck()
+  rt.updateStart()
+  await flush()
+  assert.equal(capturedSignal.aborted, false)
+  // Simulate DSH Desktop restart/unload mid-download.
+  dispose()
+  assert.equal(capturedSignal.aborted, true)
+  releaseRun?.()
+  await settle(rt)
+  assert.deepEqual(removes, [])
+  assert.equal(readFileSync(manifestPath, 'utf8'), beforeManifest)
+  assert.equal(existsSync(join(home, 'update.json')), false)
+  const view = await rt.updateCheck()
+  assert.equal(view.phase, 'failed')
+  assert.match(view.error, /cancelled/)
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('an incompatible in-place upgrade surfaces incompatible-version and keeps the old version', async () => {
+  const home = newHome()
+  const profileDir = newProfile()
+  const { rt, removes } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateRegistry: 'https://registry.example' },
+    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+    result: { error: { code: 'already-installed' } },
+    profileDir,
+    runPluginCommand: async () => ({
+      exitCode: 1,
+      output: 'needs a newer DSH',
+      incompatible: [{ name: PKG.name, version: '9.0.0', runtimeVersion: '0.2.2-rc.5', requirements: { 'engines.dsh': '>=0.3.0' } }],
+      truncated: false,
+      logPath: '',
+    }),
+    home,
+  })
+  await rt.updateCheck()
+  rt.updateStart()
+  await settle(rt)
+  assert.deepEqual(removes, [])
+  const view = await rt.updateCheck()
+  assert.equal(view.phase, 'failed')
+  assert.match(view.error, /incompatible-version/)
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('an already-installed refusal with a loader-backed runProfilePnpm runs under DSH file lock', async () => {
+  const home = newHome()
+  const profileDir = newProfile()
+  const events = []
+  const { rt, removes } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateRegistry: 'https://registry.example' },
+    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+    result: { error: { code: 'already-installed' } },
+    profile: { name: 'desktop', dir: profileDir, installAnchor: join(profileDir, 'anchor.json'), cwd: profileDir },
+    loader: {
+      import: async (specifier) => {
+        if (specifier === '@deepseek-ai/dsh-plugin-manager/operations') {
+          return {
+            runProfilePnpm: async (context, args, options) => {
+              events.push(['runProfilePnpm', context.dir, args, options.expected])
+              return { exitCode: 0, output: '', truncated: false, logPath: '' }
+            },
+          }
+        }
+        if (specifier === '@deepseek-ai/dsh-atomic-write') {
+          return {
+            withFileLock: async (target, fn) => {
+              events.push(['lock', target])
+              return fn()
+            },
+          }
+        }
+        throw new Error(`unexpected import ${specifier}`)
+      },
+      unwrapExports: mod => mod,
+    },
+    home,
+  })
+  await rt.updateCheck()
+  rt.updateStart()
+  await settle(rt)
+  assert.deepEqual(removes, [])
+  assert.equal(events.length, 2)
+  assert.deepEqual(events[0], ['lock', join(profileDir, 'package.json')])
+  assert.deepEqual(events[1], ['runProfilePnpm', profileDir, ['add', NOTE, '--save-exact', '--registry=https://registry.example/'], { name: PKG.name, version: '9.0.0' }])
   assert.equal((await rt.updateCheck()).phase, 'installed')
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
   rmSync(home, { recursive: true, force: true, maxRetries: 5 })
 })
 
-test('a failed removal fails the update without a second install', async () => {
+test('when already-installed has no profileContext for in-place update, it fails safely without removing DS Bot', async () => {
   const home = newHome()
-  const { rt, installs, removes, enables } = start({
+  const { rt, removes, installs } = start({
     source: `${PKG.name}@^${PKG.version}`,
     config: { updateRegistry: 'https://registry.example' },
     answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
-    result: count => (count === 1 ? { error: { code: 'already-installed' } } : { application: 'applied', version: '9.0.0' }),
-    remove: { error: { code: 'bundle-in-use' } },
+    result: { error: { code: 'already-installed' } },
     home,
   })
   await rt.updateCheck()
   rt.updateStart()
-  await flush()
+  await settle(rt)
   assert.equal(installs.length, 1)
-  assert.deepEqual(removes, [PKG.name])
+  assert.deepEqual(removes, [])
   const view = await rt.updateCheck()
   assert.equal(view.phase, 'failed')
-  assert.equal(view.error, 'bundle-in-use')
-  assert.deepEqual(enables, [])
+  assert.match(view.error, /In-place update is unavailable/)
   assert.equal(existsSync(join(home, 'update.json')), false)
-  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
-})
-
-test('a removal that fails after it took the bundle out of the profile selects it again', async () => {
-  const home = newHome()
-  const { rt, installs, removes, enables } = start({
-    source: `${PKG.name}@^${PKG.version}`,
-    config: { updateRegistry: 'https://registry.example' },
-    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
-    result: count => (count === 1 ? { error: { code: 'already-installed' } } : { application: 'applied', version: '9.0.0' }),
-    remove: { changed: true, error: { code: 'operation-error', diagnostic: 'pnpm: remove failed' } },
-    home,
-  })
-  await rt.updateCheck()
-  rt.updateStart()
-  await settle(rt)
-  assert.deepEqual(removes, [PKG.name])
-  assert.deepEqual(enables, [[PKG.name, true]])
-  assert.equal(installs.length, 1)
-  const view = await rt.updateCheck()
-  assert.equal(view.phase, 'failed')
-  assert.equal(view.error, 'pnpm: remove failed')
-  assert.equal(noteIn(home).error, `pnpm: remove failed; ${PKG.name} was enabled again`)
-  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
-})
-
-test('when selecting the bundle again fails too, the old version is installed again', async () => {
-  const home = newHome()
-  const { rt, installs, enables } = start({
-    source: `${PKG.name}@^${PKG.version}`,
-    config: { updateRegistry: 'https://registry.example' },
-    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
-    result: count => (count === 1 ? { error: { code: 'already-installed' } } : { application: 'applied', version: PKG.version }),
-    remove: { changed: true, error: { code: 'bundle-in-use' } },
-    enable: { application: 'failed', error: { code: 'unknown-plugin' } },
-    home,
-  })
-  await rt.updateCheck()
-  rt.updateStart()
-  await settle(rt)
-  assert.equal(enables.length, 1)
-  assert.equal(installs.length, 2)
-  assert.equal(installs[1][0], `${PKG.name}@${PKG.version}`)
-  assert.equal(noteIn(home).error, `bundle-in-use; ${PKG.name}@${PKG.version} was reinstalled`)
-  assert.equal((await rt.updateCheck()).phase, 'failed')
-  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
-})
-
-test('a removal that throws ran nothing, so nothing is undone', async () => {
-  const home = newHome()
-  const { rt, installs, enables } = start({
-    source: `${PKG.name}@^${PKG.version}`,
-    config: { updateRegistry: 'https://registry.example' },
-    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
-    result: count => (count === 1 ? { error: { code: 'already-installed' } } : { application: 'applied', version: '9.0.0' }),
-    remove: () => { throw new Error('lock timeout') },
-    home,
-  })
-  await rt.updateCheck()
-  rt.updateStart()
-  await settle(rt)
-  assert.deepEqual(enables, [])
-  assert.equal(installs.length, 1)
-  const view = await rt.updateCheck()
-  assert.equal(view.phase, 'failed')
-  assert.equal(view.error, 'lock timeout')
-  assert.equal(existsSync(join(home, 'update.json')), false)
-  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
-})
-
-test('a failed reinstall writes its reason into the note', async () => {
-  const home = newHome()
-  const { rt } = start({
-    source: `${PKG.name}@^${PKG.version}`,
-    config: { updateRegistry: 'https://registry.example' },
-    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
-    result: count => (count === 1 ? { error: { code: 'already-installed' } } : { error: { code: 'operation-error', diagnostic: 'pnpm: tarball 500' } }),
-    home,
-  })
-  await rt.updateCheck()
-  rt.updateStart()
-  await flush()
-  assert.equal((await rt.updateCheck()).phase, 'failed')
-  const note = noteIn(home)
-  assert.equal(note.to, '9.0.0')
-  assert.equal(note.error, 'pnpm: tarball 500')
-  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
-})
-
-test('a reinstall refused by an application state also puts the old version back', async () => {
-  const home = newHome()
-  const { rt, installs } = start({
-    source: `${PKG.name}@^${PKG.version}`,
-    config: { updateRegistry: 'https://registry.example' },
-    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
-    result: count => (count === 1 ? { error: { code: 'already-installed' } } : count === 2 ? { application: 'failed' } : { application: 'applied', version: PKG.version }),
-    home,
-  })
-  await rt.updateCheck()
-  rt.updateStart()
-  await flush()
-  assert.equal(installs.length, 3)
-  assert.equal(installs[2][0], `${PKG.name}@${PKG.version}`)
-  const note = noteIn(home)
-  assert.equal(note.error, `install failed; ${PKG.name}@${PKG.version} was reinstalled`)
-  assert.equal((await rt.updateCheck()).phase, 'failed')
   rmSync(home, { recursive: true, force: true, maxRetries: 5 })
 })
 
@@ -511,5 +592,40 @@ test('a note that cannot be read is warned about and deleted', async () => {
   assert.equal(rt.updateView().phase, 'idle')
   assert.equal(warnings.length, 1)
   assert.equal(existsSync(join(home, 'update.json')), false)
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('issue #2574 regression: already-installed never removes the plugin before installing when cancelled or failed', async () => {
+  const home = newHome()
+  const profileDir = mkdtempSync(join(tmpdir(), 'ds-bot-profile-2574-'))
+  const manifestPath = join(profileDir, 'package.json')
+  const initialManifest = JSON.stringify({
+    name: 'dsh-profile',
+    dependencies: { [PKG.name]: `^${PKG.version}` },
+    dsh: { profile: { bundles: [PKG.name] } },
+  }, null, 2)
+  writeFileSync(manifestPath, initialManifest)
+  const { rt, removes } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateRegistry: 'https://registry.example' },
+    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+    result: count => (count === 1 ? { error: { code: 'already-installed' } } : { application: 'cancelled' }),
+    remove: () => {
+      // Simulate DSH Desktop removeBundle wiping ds-bot from manifest and returning package-moved.
+      writeFileSync(manifestPath, JSON.stringify({ name: 'dsh-profile', dependencies: {}, dsh: { profile: { bundles: [] } } }))
+      return { application: 'restart-required', restartReason: 'package-moved', changed: true }
+    },
+    profileDir,
+    home,
+  })
+  await rt.updateCheck()
+  rt.updateStart()
+  await settle(rt)
+  // ds-bot must NEVER be removed before the replacement is installed!
+  assert.deepEqual(removes, [])
+  const after = JSON.parse(readFileSync(manifestPath, 'utf8'))
+  assert.equal(after.dependencies[PKG.name], `^${PKG.version}`)
+  assert.deepEqual(after.dsh.profile.bundles, [PKG.name])
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
   rmSync(home, { recursive: true, force: true, maxRetries: 5 })
 })
