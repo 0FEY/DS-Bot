@@ -12,3 +12,10 @@ export function unmarkPrefixReusableCompaction(options) {
 export function isPrefixReusableCompaction(options) {
   return options !== null && typeof options === 'object' && prefixReusableCompactions.has(options)
 }
+
+export function carryPrefixReusableCompaction(from, to) {
+  if (isPrefixReusableCompaction(from) && to !== null && typeof to === 'object') {
+    prefixReusableCompactions.add(to)
+  }
+  return to
+}

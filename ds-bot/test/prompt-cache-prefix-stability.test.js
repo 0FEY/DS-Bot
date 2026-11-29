@@ -550,3 +550,62 @@ test('built-in pack scope stays frozen during a turn but refreshes after create_
   assert.notEqual(rt.toolScopeForTurn('b'), frozen, 'the next turn recomputes the scope snapshot')
   assert.equal(rt.toolScopeForTurn('b').hasRooms, true)
 })
+
+test('prefix-reusable compaction mark survives earlier llm/stream cloning hooks (builtin-packs) on real LlmRuntime', async (t) => {
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx)
+
+  const observed = []
+  class CaptureAdapter extends LlmAdapter {
+    async *stream(options) {
+      observed.push({ sessionId: options.sessionId, tools: (options.tools ?? []).map(tool => tool.name) })
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'ok' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  ctx.llm.registerAdapter(['mock'], new CaptureAdapter())
+
+  const rt = {
+    ctx,
+    state: { bots: { b: { id: 'b', name: 'Bot', packs: [] } }, rooms: {} },
+    selfOf: id => id,
+    botOf: id => (id === 'b' ? { id: 'b', name: 'Bot', packs: [] } : undefined),
+    isMain: () => false,
+    isBotSession: () => true,
+    roomsOf: () => [],
+    groupOwners: new Map(),
+    taskOwners: new Map(),
+    hasLoadedPacks: () => false,
+    cacheAffinityOf: id => (id === 'b' ? 'root-session' : undefined),
+    ownRequest: () => false,
+  }
+  installBuiltinPacks(rt)
+  installChatGPT(rt, { env: {}, request: async () => ({ state: 'unsupported' }), ipc: { on() {}, off() {} } })
+
+  const tools = [{ name: 'create_bot' }, { name: 'read_file' }]
+  const messages = [createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })]
+
+  for await (const chunk of ctx.llm.stream(Object.freeze({ provider: 'mock', model: 'm1', sessionId: 'b', tools, messages }))) void chunk
+  const compaction = markPrefixReusableCompaction({
+    provider: 'mock',
+    model: 'm1',
+    sessionId: 'b',
+    purpose: 'compaction',
+    tools,
+    messages,
+  })
+  for await (const chunk of ctx.llm.stream(Object.freeze(compaction))) void chunk
+
+  assert.equal(observed.length, 2)
+  assert.deepEqual(observed[0].tools, ['read_file'])
+  assert.deepEqual(observed[1].tools, ['read_file'])
+  assert.equal(observed[0].sessionId, stableCacheKey('session', 'root-session'))
+  assert.equal(
+    observed[1].sessionId,
+    observed[0].sessionId,
+    'full-prefix compaction cloned by builtin-packs must preserve its h:session: cache key instead of degrading to h:compact:',
+  )
+})

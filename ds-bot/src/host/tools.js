@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { readAvatar } from './avatar.js'
+import { carryPrefixReusableCompaction } from './cache-prefix.js'
 import {
   CATALOG_PACK_TOOLS,
   COLORS,
@@ -2406,7 +2407,7 @@ export function install(rt) {
       changed = true
       return { ...tool, parameters: entry.plain }
     })
-    return changed ? ctx.llm.stream({ ...options, tools }) : next()
+    return changed ? ctx.llm.stream(carryPrefixReusableCompaction(options, { ...options, tools })) : next()
   })
 
   let goals = null
