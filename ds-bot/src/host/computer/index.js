@@ -115,17 +115,18 @@ const parsePlainJsonObject = (text) => {
 export function normalizeCuaArguments(raw) {
   if (typeof raw !== 'string') return raw
   const parsed = parsePlainJsonObject(raw)
-  if (parsed === undefined || typeof parsed.params !== 'string') return raw
+  if (parsed === undefined || !Object.hasOwn(parsed, 'params') || typeof parsed.params !== 'string') return raw
   const params = parsePlainJsonObject(parsed.params)
   if (params === undefined) return raw
   return JSON.stringify({ ...parsed, params })
 }
 
 // The batch executor parses only the outer arguments JSON. Pre-execute is the last
-// point before defineTool's schema validation, so repair the nested params object
-// there too; malformed and non-object strings stay untouched and fail validation.
+// point before `tool.execute` runs the provider's Zod `requestSchema.parse(args)`,
+// so repair the nested params object there too; malformed and non-object strings
+// stay untouched and fail validation.
 const normalizeCuaExecutionArguments = (exec) => {
-  if (exec?.name !== 'cua' || !isPlainObject(exec.arguments) || typeof exec.arguments.params !== 'string') return
+  if (exec?.name !== 'cua' || !isPlainObject(exec.arguments) || !Object.hasOwn(exec.arguments, 'params') || typeof exec.arguments.params !== 'string') return
   const params = parsePlainJsonObject(exec.arguments.params)
   if (params !== undefined) exec.arguments = { ...exec.arguments, params }
 }
@@ -1042,9 +1043,7 @@ export function install(rt) {
 
   // ---- The guard ----
   ctx.on('tools/pre-execute', async function computerGate(exec, next) {
-    normalizeCuaExecutionArguments(exec)
-    const call = classify(exec.name, exec.arguments)
-    if (call === undefined) return next()
+    if (!isComputerTool(exec.name)) return next()
     await rt.load()
     const sessionId = exec.agent?.id
     if (!isBotAt(sessionId) && !mountedByUs) return next()
@@ -1055,6 +1054,8 @@ export function install(rt) {
     }
     if (providerStatus.state === 'occupied') return { kind: 'deny', reason: 'Another Computer Use plugin is in use, so Bots cannot use the computer. The user can see this in Settings → Computer use.' }
     const level = levelOf(bot)
+    normalizeCuaExecutionArguments(exec)
+    const call = classify(exec.name, exec.arguments)
     if (!levelAllows(level, call.kind)) {
       return { kind: 'deny', reason: `${bot.name} is set to "${LEVEL_LABEL[level]}" for computer use, so it cannot run ${call.method} (${call.kind}). The user can change this in the Bot's Control card or in Settings → Computer use.` }
     }
