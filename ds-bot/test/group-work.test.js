@@ -6503,3 +6503,36 @@ test('a retry loop that keeps failing tells the room once', async (t) => {
   assert.equal(rt.roomOf('r1').log.filter(line => line.reason === 'unsaved').length, 1,
     'a refusal loop does not flood the room with notices')
 })
+
+// #2066 review (klarkxy at 56ec50ef4) + Chief: this port introduced a rejection path dev
+// never had (`lateRoomReply` used to write through a synchronous `say`). Its call sites in
+// `turns.js:1771` / `:1778` are `void rt.lateRoomReply?.(...)` with no `.catch`, and Node
+// ends the process on an unhandled rejection — a refused write would take the host down.
+// The host's own call shape is what must absorb the rejection, so that is what this pins.
+test('the host absorbs a rejected late reply instead of dying on it', async (t) => {
+  const host = await start(t)
+  const room = rt.roomOf('r1')
+  // A member answering a group call reaches the same `turns.js` line the host runs.
+  const opened = rt.openRoomCall(room, 'a', [rt.botOf('b')])
+  const child = opened.children[0].work
+  const rejections = []
+  const onRejection = (reason) => { rejections.push(reason) }
+  process.on('unhandledRejection', onRejection)
+  const realReply = rt.lateRoomReply
+  try {
+    rt.lateRoomReply = async () => { throw new Error('the book refused the line') }
+    host.emit('ga', 'turn/start', { turn: 1 })
+    host.emit('ga', 'user/message', {
+      content: [{ type: 'text', text: 'your turn' }],
+      source: { kind: 'bot', role: 'room', roomId: 'r1', askedBy: 'b', workId: child.workId, exchangeId: 'ex-late-rejects', senderSessionId: 'r1' },
+    })
+    host.emit('ga', 'assistant/message', { message: { content: [{ type: 'text', text: '结果已出。' }] } })
+    host.emit('ga', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await new Promise(resolve => setTimeout(resolve, 120))
+  } finally {
+    rt.lateRoomReply = realReply
+    process.off('unhandledRejection', onRejection)
+  }
+  const leaked = rejections.filter(error => String(error?.message ?? error).includes('the book refused the line'))
+  assert.deepEqual(leaked, [], 'a rejected late reply is absorbed at the host call site')
+})
