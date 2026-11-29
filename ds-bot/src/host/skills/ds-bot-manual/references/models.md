@@ -6,11 +6,11 @@ Each Bot's profile is its own saved configuration, not a separate DSH installati
 
 ## Steps
 
-1. The user opens **Settings → Models → Providers** to configure provider access.
+1. The user opens **Settings → Models → Providers** and then one provider to set its API key, endpoint, models (add, order, context window, max output, image input, reasoning levels) and retry policy. **Add a provider** adds a known provider or a **Custom API** endpoint.
 2. Open **Settings → Bots**, select the Bot, then **Model** to choose its model and supported thinking level.
 3. Use **Settings → Bot models** to review model choices across the team. **Settings → Usage** shows usage information.
 
-In the standalone desktop app, the user can open **OpenAI** (or select it under **Add a provider → Known provider**) and choose **Sign in with ChatGPT** to use their ChatGPT plan without an OpenAI API key. This requires OS-backed secure storage. If prompted, choose **Enable plan usage**, then select a model from **ChatGPT (plan)** for the Bot. The user can refresh models or sign out from that provider row.
+In the standalone desktop app, the user can open **OpenAI** (or select it under **Add a provider**) and choose **Sign in with ChatGPT** to use their ChatGPT plan without an OpenAI API key. This requires OS-backed secure storage. If prompted, choose **Enable plan usage**, then select a model from **ChatGPT (plan)** for the Bot. The user can refresh models or sign out on that provider's page.
 
 Call `list_bot_models` for exact provider/model refs and supported thinking levels for models in use. Call `list_bots` to see the current assignment. Use `update_bot` with model or effort only for the user's requested choice. An empty effort returns to the model's default. Every Bot can change itself; a Main Bot can change another Bot.
 
@@ -21,7 +21,7 @@ For `create_bot`, if the user has not named a model, leave model out. The host c
 - A model ref must exist in the current catalog. Do not guess provider names.
 - Missing credentials are not fixed by repeating the same request. Ask the user to configure the provider securely.
 - Thinking levels differ by model. Do not send an unsupported effort value.
-- Changing models does not give a text-only model image support. Explain when a screenshot or scanned document needs an image-capable model.
+- Changing models does not give a text-only model image support. Explain when a screenshot or scanned document needs an image-capable model. If the model does take images, the user can turn on **Images** for it on its provider's page.
 - Local agents use the CLI's own model access and tool behavior. Check **Local agents**, not just the shared model list.
 
-Sources: README.md (Bot, Local agents); src/host/tools.js (list_bot_models, create_bot, update_bot); src/client/settings.js, bot-models-page.js, bot-settings.js; docs/plans/2026-11-13-bot-models.md.
+Sources: README.md (Bot, Local agents); src/host/tools.js (list_bot_models, create_bot, update_bot); src/client/settings.js, providers-page.js, model-editor.js, bot-models-page.js, bot-settings.js; docs/plans/2026-11-13-bot-models.md.
