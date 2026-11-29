@@ -1373,6 +1373,7 @@ export const ZH = {
   'Created group': '已创建群聊',
   "Couldn't create the group": '没能创建群聊',
   'Updated group': '已更新群聊',
+  "Couldn't update the Bot": '没能更新 Bot',
   "Couldn't update the group": '没能更新群聊',
   'Deleted group': '已删除群聊',
   "Couldn't delete the group": '没能删除群聊',

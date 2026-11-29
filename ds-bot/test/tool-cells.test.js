@@ -282,7 +282,7 @@ const BRANCHES = [
   ['message_bot', { args: { to: 'Writer' } }, /Messaged.*Writer/],
   ['stop_bot', { args: { bot: 'Writer' } }, /Stopped.*Writer/],
   ['create_bot', { args: { name: 'Writer' } }, /Created.*Writer/],
-  ['update_bot', { args: { name: 'Writer' } }, /Updated.*Writer/],
+  ['update_bot', { args: { name: 'Writer' }, content: 'Updated Writer.' }, /Updated.*Writer/],
   ['group_relay', { content: { replies: [{ botId: 'writer', text: 'Relay reply.' }] } }, /Writer.*Relay reply\./],
   ['create_group', { content: 'Created group "Ops" with Writer.' }, /Created group.*Ops/],
   ['update_group', { content: 'Updated "Ops".' }, /Updated group.*Ops/],
@@ -308,6 +308,17 @@ test('every call ToolCell draws shows the same nested in a PTC program as on its
     assert.equal(nested, native, `${name} under run_code`)
     const deep = shown(program([call('run_code', 'program:ptc:1', { subCalls: [call(name, 'program:ptc:1:ptc:1', options)] })]), { roster: rosterFor('program:ptc:1:ptc:1') })
     assert.equal(deep, native, `${name} two programs deep`)
+  }
+})
+
+test('a rejected model and effort update shows the refusal instead of an Updated event', () => {
+  const content = 'Could not update the Bot: Model local-opencode/opencode-go/deepseek-v4.1-flash has no thinking levels'
+  const options = { args: { bot: 'Writer', model: 'local-opencode/opencode-go/deepseek-v4.1-flash', effort: 'high' }, content }
+  for (const node of [call('update_bot', 'direct', options), program([call('update_bot', 'program:ptc:1', options)])]) {
+    const rendered = expand(ToolCell(props(node)))
+    assert.doesNotMatch(text(rendered), /Updated/)
+    const refusal = find(rendered, entry => entry.props?.title === content)
+    assert.equal(text(refusal), "Couldn't update the Bot")
   }
 })
 

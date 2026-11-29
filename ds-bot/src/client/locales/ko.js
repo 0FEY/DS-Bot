@@ -1309,6 +1309,7 @@ export const KO = {
   'Created group': '그룹 채팅 생성됨',
   "Couldn't create the group": '그룹 채팅을 만들지 못했습니다',
   'Updated group': '그룹 채팅 업데이트됨',
+  "Couldn't update the Bot": 'Bot을 업데이트하지 못했습니다',
   "Couldn't update the group": '그룹 채팅을 업데이트하지 못했습니다',
   'Deleted group': '그룹 채팅 삭제됨',
   "Couldn't delete the group": '그룹 채팅을 삭제하지 못했습니다',

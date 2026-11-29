@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
@@ -15,6 +16,8 @@ import { createRuntime } from '../index.js'
 import { HANDOFF_ACK, REPLY_KIND, SOURCE_KIND } from '../src/host/constants.js'
 import { FORWARDED_UNKNOWN_SOURCE_KIND } from '../src/host/context-messages.js'
 import { isReplacementToolResult } from '../src/host/context-pack.js'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
+import { CodexEngine } from '../src/host/local-agents/codex.js'
 import { install as installParts } from '../src/host/parts.js'
 import { output } from '../src/host/tools.js'
 import { fakeContext } from './fake-ctx.js'
@@ -43,8 +46,13 @@ async function bootRealDshBot(t, {
   onNote,
   toolExecute,
   config = {},
+  localCodex = false,
 } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-ctx-switch-'))
+  const workspace = localCodex ? realpathSync(mkdtempSync(join(tmpdir(), 'dsb-ctx-workspace-'))) : home
+  const [provider, model] = localCodex ? ['local-codex-cli', 'default'] : ['mock', 'm']
+  const agentOptions = localCodex ? { provider, model }
+    : { provider, model, maxTokens: defaultMaxTokens, reasoningEffort: 'high', temperature: 0.3 }
   const root = new Context()
   await mountAgentLoopTestDependencies(root)
   await root.plugin(TokenMeter)
@@ -130,6 +138,19 @@ async function bootRealDshBot(t, {
   }
 
   root.llm.registerAdapter(['mock'], new RealContractAdapter())
+  if (localCodex) {
+    const fixture = fileURLToPath(new URL('./fixtures/fake-codex.mjs', import.meta.url))
+    const register = root.llm.registerAdapter.bind(root.llm)
+    t.mock.method(root.llm, 'registerAdapter', (routes, adapter) => {
+      if (adapter instanceof LocalAgentAdapter) {
+        const spawn = adapter.deps.spawnEngine
+        adapter.deps.spawnEngine = (kind, route, spec) => kind === 'codex'
+          ? new CodexEngine(route, { ...spec, command: process.execPath, args: [fixture, '--folder-handoff', '--record', join(home, 'codex.jsonl')] }, { findExecutable: path => path })
+          : spawn(kind, route, spec)
+      }
+      return register(routes, adapter)
+    })
+  }
   await mountAgentLoopTestHarness(root)
   const { agents, tools } = await new Promise(resolve => root.inject(['agents', 'tools'], resolve))
   tools.register(defineTool({
@@ -144,11 +165,11 @@ async function bootRealDshBot(t, {
   root.provide('workspaceRegistry', {
     archiveSession: async id => { archived.push(String(id)) },
     unarchiveSession: async () => {},
-    resolveByPath: async () => ({ id: 'ws-1', path: home }),
-    create: async () => ({ id: 'ws-1', path: home }),
-    get: () => ({ id: 'ws-1', path: home }),
-    list: () => [{ id: 'ws-1', path: home }],
-    listAll: async () => [{ id: 'ws-1', path: home }],
+    resolveByPath: async path => (!localCodex || path === workspace ? { id: 'ws-1', path: workspace } : undefined),
+    create: async () => ({ id: 'ws-1', path: workspace }),
+    get: () => ({ id: 'ws-1', path: workspace }),
+    list: () => [{ id: 'ws-1', path: workspace }],
+    listAll: async () => [{ id: 'ws-1', path: workspace }],
   })
   root.provide('connection', { fetch: { register: () => () => {} } })
   root.provide('sessionController', {
@@ -166,8 +187,8 @@ async function bootRealDshBot(t, {
       const id = `part-${++partCounter}`
       const created = await agents.create({
         sessionId: id,
-        agentOptions: { provider: 'mock', model: 'm', maxTokens: defaultMaxTokens, reasoningEffort: 'high', temperature: 0.3 },
-        meta: { cwd: cwd ?? home },
+        agentOptions,
+        meta: { cwd: cwd ?? workspace },
       })
       return { sessionId: id, agent: created.agent }
     },
@@ -179,7 +200,7 @@ async function bootRealDshBot(t, {
     workspaceId: 'ws-1',
     mainBotIds: ['m1'],
     revision: 1,
-    bots: { m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief', instructions: '', createdAt: 1, model: 'mock/m' } },
+    bots: { m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief', instructions: '', createdAt: 1, model: `${provider}/${model}` } },
     rooms: {},
     exchanges: [],
     exchangeTurns: {},
@@ -190,12 +211,13 @@ async function bootRealDshBot(t, {
   await rt.load()
   const { agent } = await agents.create({
     sessionId: 'm1',
-    agentOptions: { provider: 'mock', model: 'm', maxTokens: defaultMaxTokens, reasoningEffort: 'high', temperature: 0.3 },
-    meta: { cwd: home },
+    agentOptions,
+    meta: { cwd: workspace },
   })
   t.after(async () => {
     await root.fiber.dispose()
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+    if (workspace !== home) rmSync(workspace, { recursive: true, force: true, maxRetries: 5 })
   })
 
   const runTurn = async (text, targetAgent = agent) => {
@@ -208,8 +230,30 @@ async function bootRealDshBot(t, {
     await done
   }
 
-  return { root, rt, agent, agents, calls, archived, runTurn, home }
+  return { root, rt, agent, agents, calls, archived, runTurn, home, workspace }
 }
+
+test('Codex update_bot saves a handoff note after interrupting its own suspended turn', { timeout: 15_000 }, async (t) => {
+  const { rt, runTurn, home, workspace, agents, archived } = await bootRealDshBot(t, { localCodex: true, withPruner: false })
+  const folder = join(workspace, 'project-alpha')
+  mkdirSync(folder)
+  await runTurn(`move-work-dir ${folder}`)
+  assert.equal(rt.botOf('m1').workDir, folder)
+  assert.ok(await waitFor(() => archived.includes('m1')), 'old part was not archived')
+  const bot = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).bots.m1
+  const segment = bot.segments.find(part => part.sessionId === 'm1')
+  assert.equal(segment.fallback, undefined)
+  assert.equal(segment.hasNote, true)
+  assert.equal(agents.get(bot.sessionId).session.header.cwd, folder)
+  const requests = readFileSync(join(home, 'codex.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  const move = requests.findIndex(entry => entry.method === 'turn/start' && entry.params.input.some(item => item.text?.includes('move-work-dir')))
+  assert.ok(move >= 0, 'the folder-change prompt never reached Codex')
+  const { threadId } = requests[move].params
+  const interrupt = requests.findIndex(entry => entry.method === 'turn/interrupt' && entry.params.threadId === threadId)
+  const note = requests.findIndex(entry => entry.method === 'turn/start' && entry.params.threadId === threadId
+    && entry.params.input.some(item => item.text?.includes('You are now writing a handoff note to yourself.')))
+  assert.ok(move < interrupt && interrupt < note, 'the interrupted Codex thread writes its own note')
+})
 
 // -----------------------------------------------------------------------------
 // P0-1A: Async idle switch race must not kill an already-running turn mid-flight
