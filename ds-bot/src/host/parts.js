@@ -398,20 +398,69 @@ export function install(rt) {
   const FOLDER_RETRY_MS = 300_000
   const PAUSE_NOTE = 'DS Bot paused your turn for a context check. Go on with it now from where you stopped.'
 
+  // Fallback token estimator when `tokenMeter` is absent or throws: counts text,
+  // reasoning, serialized tool-call args, tool-result payloads, and an image
+  // token heuristic so tool/image-heavy conversations never look artificially tiny.
+  const IMAGE_FALLBACK_TOKENS = 1_600
+  const fallbackMessageTokens = (message) => {
+    const content = message?.content
+    if (typeof content === 'string') return estimateTokens(content)
+    if (!Array.isArray(content)) return 0
+    let tokens = 0
+    for (const block of content) {
+      if (block === null || typeof block !== 'object') continue
+      if (block.type === 'text') {
+        if (typeof block.text === 'string' && block.text !== '') tokens += estimateTokens(block.text)
+      } else if (block.type === 'reasoning') {
+        const text = typeof block.text === 'string' ? block.text : typeof block.thinking === 'string' ? block.thinking : ''
+        if (text !== '') tokens += estimateTokens(text)
+      } else if (block.type === 'tool-call' || block.type === 'tool_use') {
+        const name = typeof block.name === 'string' ? block.name : ''
+        const rawArgs = block.arguments ?? block.input
+        let serialized = ''
+        if (typeof rawArgs === 'string') {
+          serialized = rawArgs
+        } else if (rawArgs !== undefined) {
+          try { serialized = JSON.stringify(rawArgs) ?? '' } catch {}
+        }
+        tokens += estimateTokens(name) + estimateTokens(serialized) + 8
+      } else if (block.type === 'tool-result') {
+        const inner = typeof block.content === 'string' ? block.content : textOf(block.content)
+        if (inner !== '') tokens += estimateTokens(inner)
+        if (Array.isArray(block.content)) {
+          for (const sub of block.content) {
+            if (sub?.type === 'image') tokens += IMAGE_FALLBACK_TOKENS
+          }
+        }
+      } else if (block.type === 'image') {
+        tokens += IMAGE_FALLBACK_TOKENS
+      }
+    }
+    return tokens
+  }
+
   // A broken provider adapter must not crash every turn; estimate from the
   // derived messages instead, with one warning.
   let measureWarned = false
   const measureOf = (session) => {
-    try {
-      return ctx.get('tokenMeter')?.measure(session)
-    } catch (error) {
-      if (!measureWarned) {
-        measureWarned = true
-        rt.warn('ds-bot: token measure failed; context sizes are estimated: %s', error)
+    const meter = ctx.get?.('tokenMeter')
+    if (typeof meter?.measure === 'function') {
+      try {
+        const measured = meter.measure(session)
+        if (measured !== undefined) return measured
+      } catch (error) {
+        if (!measureWarned) {
+          measureWarned = true
+          rt.warn('ds-bot: token measure failed; context sizes are estimated: %s', error)
+        }
       }
     }
     try {
-      return { totalTokens: estimateTokens(session.deriveMessages().map(message => textOf(message.content)).join('\n')) }
+      const messages = session?.deriveMessages?.()
+      if (!Array.isArray(messages)) return undefined
+      let totalTokens = 0
+      for (const message of messages) totalTokens += fallbackMessageTokens(message)
+      return { totalTokens }
     } catch {
       return undefined
     }
@@ -458,8 +507,8 @@ export function install(rt) {
       resume: activeTurn,
       overflow: true,
     })
-    const meter = ctx.get('tokenMeter')
-    const size = message => meter?.estimateMessage(message) ?? estimateTokens(textOf(message.content))
+    const meter = ctx.get?.('tokenMeter')
+    const size = message => meter?.estimateMessage?.(message) ?? fallbackMessageTokens(message)
     const measured = measureOf(session)
     // Images in the replaced history must use the same route pricing as the total.
     const history = measured?.nodes === undefined
@@ -521,14 +570,18 @@ export function install(rt) {
     const ref = bot === undefined ? undefined : await Promise.resolve(rt.desiredModel?.(bot)).catch(() => undefined)
     const target = splitRef(ref)
     if (target !== undefined) {
+      const ceiling = contextRuntime.learnedCeilingOf?.(target.provider, target.model)
+      const clamp = value => (ceiling !== undefined ? Math.min(value, ceiling) : value)
       const current = session?.requestHeader?.()?.config
       if (current?.provider === target.provider && current?.model === target.model && localPart(session)) {
         const reported = rt.localAgentContext?.(session.id)?.size
-        if (Number.isInteger(reported) && reported > 0) return reported
+        if (Number.isInteger(reported) && reported > 0) return clamp(reported)
       }
       const info = await ctx.llm?.resolveModelInfo?.(target.provider, target.model).catch(() => undefined)
       const declared = info?.context?.contextWindow
-      if (Number.isInteger(declared) && declared > 0) return declared
+      if (Number.isInteger(declared) && declared > 0) return clamp(declared)
+      if (ceiling !== undefined) return ceiling
+      if (Number.isInteger(config.contextWindow) && config.contextWindow > 0) return config.contextWindow
     }
     return Number.isInteger(fallbackWindow) && fallbackWindow > 0 ? fallbackWindow : undefined
   }
@@ -556,6 +609,32 @@ export function install(rt) {
     return bytes
   }
 
+  // Reserves room for the resident memory snapshot(s) injected on Part N+1 turn 1
+  // (`ds-bot-own-memory` / `ds-bot-group-memory`), which are not `role: 'system'`
+  // messages and would otherwise cause Part N+1 to overshoot on its first turn.
+  const RESIDENT_MEMORY_SOURCES = new Set(['ds-bot-own-memory', 'ds-bot-group-memory'])
+  const RESIDENT_MEMORY_RESERVE_RATIO = 0.02
+  function residentMemoryBytes(session, targetWindowTokens) {
+    const reported = typeof rt.memorySnapshotBytes === 'function' ? rt.memorySnapshotBytes(session?.id) : undefined
+    if (typeof reported === 'number' && Number.isFinite(reported) && reported >= 0) {
+      return Math.floor(reported)
+    }
+    let measured = 0
+    try {
+      const derived = session?.deriveMessages?.()
+      if (Array.isArray(derived)) {
+        const latestByKind = new Map()
+        for (const message of derived) {
+          const kind = message?.source?.kind
+          if (RESIDENT_MEMORY_SOURCES.has(kind)) latestByKind.set(kind, message)
+        }
+        if (latestByKind.size > 0) measured = measureMessagesBytes([...latestByKind.values()])
+      }
+    } catch {}
+    const conservativeReserve = Math.floor(targetWindowTokens * DEFAULT_BYTES_PER_TOKEN * RESIDENT_MEMORY_RESERVE_RATIO)
+    return Math.max(measured, conservativeReserve)
+  }
+
   // Enforces the exact UTF-8 byte budget on a deterministic handoff payload while
   // strictly preserving the active turn's initiating input and carried attachments.
   function applyHandoffBudget(carried, { session, targetWindowTokens, noteBody = '', carry = [], held = [], maxHistoryTokens, pinCurrentTurn = true } = {}) {
@@ -577,7 +656,7 @@ export function install(rt) {
     // Only pending (`carry` + `held`) messages forward their original content blocks;
     // historical lines are carried as a single text block without image payloads.
     const attachmentCount = countMessageAttachments(pending)
-    const nativeUsedBytes = utf8Bytes(noteBody) + sessionNativeBytes(session) + 1024
+    const nativeUsedBytes = utf8Bytes(noteBody) + sessionNativeBytes(session) + residentMemoryBytes(session, targetWindowTokens) + 1024
     const maxHistoryBytes = maxHistoryTokens !== undefined
       ? Math.floor(maxHistoryTokens * DEFAULT_BYTES_PER_TOKEN) : undefined
     const computed = computeHandoffBudget({
@@ -1029,8 +1108,12 @@ export function install(rt) {
     const effort = efforts.length === 0 ? undefined
       : efforts.some(entry => entry.id === 'off') ? 'off' : efforts.at(0)?.id
     const limit = route.maxTokens ?? info?.defaultMaxTokens ?? NOTE_RETRY_MAX_TOKENS
-    const window = Number.isInteger(info?.context?.contextWindow) && info.context.contextWindow > 0
+    const declared = Number.isInteger(info?.context?.contextWindow) && info.context.contextWindow > 0
       ? info.context.contextWindow : undefined
+    const ceiling = contextRuntime.learnedCeilingOf?.(route.provider, route.model)
+    const window = declared !== undefined
+      ? (ceiling !== undefined ? Math.min(declared, ceiling) : declared)
+      : ceiling
     return { effort, limit, window }
   }
 
@@ -1334,6 +1417,12 @@ export function install(rt) {
         ;({ text, finish, usage } = await request(prompt, attempt, { withoutTools, lowerEffort, compactInput }))
       } catch (error) {
         const sizeFailure = isSizeError(error)
+        if (sizeFailure && route?.provider && route?.model) {
+          contextRuntime.learnWindowCeiling?.(route, {
+            message: error?.message,
+            lastInputTokens: !compactInput ? tokensOf(session) : undefined,
+          })
+        }
         const shapeFailure = !sizeFailure && !withoutTools && isPrefixShapeError(error)
         if (attempt < NOTE_ATTEMPTS && canCompact && !compactInput && !signal?.aborted && (sizeFailure || shapeFailure)) {
           compactInput = true
@@ -1537,16 +1626,19 @@ export function install(rt) {
         shownMore = true
         text = checkpoint(summary, kept, shownMore, recent, tools)
       }
-      if (forSwitch) {
-        while (summary.length > 0 && cost(text) > budget) {
-          summary = summary.slice(0, Math.floor(summary.length * 0.75)).trimEnd()
-          text = checkpoint(summary, [], true)
+      while (summary.length > 0 && cost(text) > budget) {
+        let cut = Math.floor(summary.length * 0.75)
+        if (cut > 0) {
+          const code = summary.charCodeAt(cut - 1)
+          if (code >= 0xD800 && code <= 0xDBFF) cut -= 1
         }
-        if (cost(text) > budget) {
-          const minimal = 'Earlier context: read_own_chat.'
-          const marked = `[Checkpoint ${checkpointCount(input.messages) + 1}] ${minimal}`
-          text = cost(marked) <= budget ? marked : minimal
-        }
+        summary = summary.slice(0, cut).trimEnd()
+        text = checkpoint(summary, [], true)
+      }
+      if (cost(text) > budget) {
+        const minimal = 'Earlier context: read_own_chat.'
+        const marked = `[Checkpoint ${checkpointCount(input.messages) + 1}] ${minimal}`
+        text = cost(marked) <= budget ? marked : minimal
       }
     }
     return {
@@ -1690,6 +1782,12 @@ export function install(rt) {
         throw new Error('the checkpoint was empty')
       } catch (error) {
         let failure = error
+        if (isSizeError(failure) && one?.provider && one?.model) {
+          contextRuntime.learnWindowCeiling?.(one, {
+            message: failure?.message,
+            lastInputTokens: !compacted ? tokensOf(session) : undefined,
+          })
+        }
         if (!signal?.aborted && isSizeError(failure) && (!compacted || (forSwitch && index > 0))) {
           try {
             const res = forSwitch && index > 0
@@ -1773,9 +1871,59 @@ export function install(rt) {
       reasons.push('running-subagents')
       hasLiveActivity = true
     }
+    if (rt.waitsForApproval?.(id) === true) {
+      reasons.push('pending-approval')
+      hasLiveActivity = true
+    }
     if ((typeof rt.own === 'function' ? rt.own(state.questions, id) : state.questions?.[id]) !== undefined) reasons.push('pending-question')
     if ((typeof rt.own === 'function' ? rt.own(state.views, id) : state.views?.[id]) !== undefined) reasons.push('pending-view')
     const place = placeOf(id)
+    const taskEntry = rt.taskBySession?.(id)?.task
+    if (taskEntry?.status === 'waiting_approval') {
+      if (!reasons.includes('pending-approval')) reasons.push('pending-approval')
+      hasLiveActivity = true
+    } else if (taskEntry?.status === 'waiting_work') {
+      reasons.push('waiting-work')
+      hasLiveActivity = true
+    }
+    const existingDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (existingDb && !existingDb.isClosed?.()) {
+      try {
+        const works = []
+        const seenWorkIds = new Set()
+        const addWork = (work) => {
+          if (work && !seenWorkIds.has(work.workId) && work.status !== 'done' && work.status !== 'failed' && work.status !== 'stopped') {
+            seenWorkIds.add(work.workId)
+            works.push(work)
+          }
+        }
+        if (typeof existingDb.getWorkBySessionId === 'function') addWork(existingDb.getWorkBySessionId(id))
+        if (place?.botId !== undefined && place?.roomId === undefined && rt.chatOf?.(place.botId) === id && typeof existingDb.getForegroundWork === 'function') {
+          addWork(existingDb.getForegroundWork(place.botId))
+        }
+        if (typeof existingDb.listWaits === 'function') {
+          for (const work of works) {
+            const openRequired = existingDb.listWaits({ workId: work.workId, status: 'open', limit: 20 })
+              .filter(wait => wait && wait.required !== false)
+            if (openRequired.length > 0) {
+              if (!reasons.includes('waiting-work')) reasons.push('waiting-work')
+              hasLiveActivity = true
+              break
+            }
+          }
+        }
+        if (!reasons.includes('waiting-work') && works.some(work => work.status === 'waiting')) {
+          reasons.push('waiting-work')
+          hasLiveActivity = true
+        }
+        if (!reasons.includes('need-input') && works.some(work => work.state === 'need_input' || work.meta?.legacyState === 'need_input')) {
+          reasons.push('need-input')
+          hasLiveActivity = true
+        }
+      } catch {
+        // Ignore transient coordDb read errors during context check.
+      }
+    }
     const room = place?.roomId === undefined ? undefined : rt.roomOf(place.roomId)
     if (room?.goal?.status === 'active' || room?.goal?.status === 'drafting') reasons.push('active-goal')
     return { reasons, hasLiveActivity }
@@ -1862,8 +2010,8 @@ export function install(rt) {
       const pruned = pruner.pruneContent(original.content)
       if (pruned === null) continue
       count += 1
-      const before = meter?.estimateMessage?.(original) ?? estimateTokens(textOf(original.content))
-      const after = meter?.estimateMessage?.({ ...original, content: pruned }) ?? estimateTokens(textOf(pruned))
+      const before = meter?.estimateMessage?.(original) ?? fallbackMessageTokens(original)
+      const after = meter?.estimateMessage?.({ ...original, content: pruned }) ?? fallbackMessageTokens({ ...original, content: pruned })
       saved += Math.max(0, before - after)
     }
     return { count, saved }
@@ -1890,7 +2038,7 @@ export function install(rt) {
       session.append('compaction/prune', {
         shadowedRange: { start: seq, end: seq },
         shadowedSeqs: [seq],
-        shadowedTokenCount: meter?.estimateMessage?.(original) ?? estimateTokens(textOf(original.content)),
+        shadowedTokenCount: meter?.estimateMessage?.(original) ?? fallbackMessageTokens(original),
       })
       const replacement = session.append('tool/result', { ...event.data, message }, {
         surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
@@ -2055,6 +2203,7 @@ export function install(rt) {
     rt.renewMemory(sessionId)
     const after = tokensOf(agent.session) ?? before
     partBase.set(agent.id, after)
+    deferredPrune.delete(agent.id)
     if (inTurn && after < target && after >= lines.check) midTurnCondensed.add(agent.id)
     else midTurnCondensed.delete(agent.id)
     ctx.logger.info('ds-bot: %s condensed from %d to %d tokens (check line %d, hard line %d)', agent.id, before ?? -1, after ?? -1, lines.check, lines.hard)
@@ -2282,6 +2431,9 @@ export function install(rt) {
   // Parts whose mid-turn condensation succeeded below hard but stayed at or above check;
   // checkContext ignores the C/4 growth gate once when the turn finishes.
   const midTurnCondensed = new Set()
+  // Parts whose idle checkContext deferred tool-result pruning to the next open turn's
+  // agent/pre-step (avoiding closed-turn JSONL corruption while still reclaiming at check).
+  const deferredPrune = new Set()
   // Parts the steward is deciding about at the end of a turn.
   const checking = new Set()
   // Per part on a local agent CLI: the compactions already looked at (persisted in
@@ -3778,8 +3930,24 @@ export function install(rt) {
     // step in between its model calls: a part on one is checked when its turn ends.
     if (localPart(agent.session)) return next()
     const lines = await contextLines(agent.session).catch(() => undefined)
-    const tokens = tokensOf(agent.session)
+    let tokens = tokensOf(agent.session)
     if (fresh === undefined && tokens !== undefined && tokens > 0) lowerPartBase(agent.id, tokens)
+    if (deferredPrune.has(agent.id)) {
+      if (lines !== undefined && tokens !== undefined && tokens < lines.check) {
+        deferredPrune.delete(agent.id)
+      } else if (!readOnly() && lines !== undefined && tokens !== undefined && tokens >= lines.check) {
+        deferredPrune.delete(agent.id)
+        const deferred = await pruneToolResults(agent, { inTurn: true, target: lines.check })
+        if (deferred.pruned > 0) {
+          const afterDeferred = tokensOf(agent.session)
+          if (afterDeferred !== undefined) {
+            tokens = afterDeferred
+            if (afterDeferred < lines.check) partBase.set(agent.id, afterDeferred)
+            else lowerPartBase(agent.id, afterDeferred)
+          }
+        }
+      }
+    }
     const effectiveRatio = typeof config.checkRatio === 'number' && config.checkRatio > 0 && config.checkRatio < 1 ? config.checkRatio : DEFAULT_CHECK_RATIO
     const capIsBinding = Number.isInteger(config.checkTokens) && config.checkTokens > 0 && lines !== undefined
       && lines.check === config.checkTokens
@@ -4031,6 +4199,15 @@ export function install(rt) {
     await rt.load()
     const { agent } = payload
     if (!rt.isBotSession(agent.id) || switches.has(agent.id) || readOnly() || !await overflowed(agent, payload.failure)) return next()
+    if (isSizeError(payload.failure)) {
+      const route = agent.session?.requestHeader?.()?.config
+      if (route?.provider && route?.model) {
+        contextRuntime.learnWindowCeiling?.(route, {
+          message: payload.failure?.message,
+          lastInputTokens: tokensOf(agent.session),
+        })
+      }
+    }
     if ((autoSwitchChains.get(agent.id)?.resumeSwitches ?? 0) >= AUTO_SWITCH_RESUME_LIMIT) {
       autoSwitchChains.delete(agent.id)
       rt.warn('ds-bot: pausing %s after %d consecutive overflow auto-switches', agent.id, AUTO_SWITCH_RESUME_LIMIT)
@@ -4081,7 +4258,10 @@ export function install(rt) {
     }
     lowerPartBase(agent.id, tokens)
     if (lines === undefined || tokens === undefined || tokens < lines.check) {
-      if (tokens !== undefined && lines !== undefined && tokens < lines.check) midTurnCondensed.delete(agent.id)
+      if (tokens !== undefined && lines !== undefined && tokens < lines.check) {
+        midTurnCondensed.delete(agent.id)
+        deferredPrune.delete(agent.id)
+      }
       return
     }
     const forceRecheck = midTurnCondensed.has(agent.id)
@@ -4103,11 +4283,13 @@ export function install(rt) {
       if (prunableOnly) {
         // Pruning alone may land below the line, but its replacement records may only be
         // written inside an open turn (see turnIsOpen): leave the history alone here and let
-        // a later turn's pre-step reclaim it once that turn grows past the mid-turn soft
-        // line. Still no LLM pass for a size pruning covers.
+        // the next turn's pre-step reclaim it inside the now-open turn once tokens >= lines.check.
+        // Still no LLM pass for a size pruning covers.
+        deferredPrune.add(agent.id)
         ctx.logger.info('ds-bot: deferring tool-result pruning for %s to its next turn (%d tokens at the check line %d)', agent.id, tokens, lines.check)
         return
       }
+      deferredPrune.delete(agent.id)
       if (!await tryMaintenanceIdle(agent)) return
       if (!isAgentIdle(agent)) return
       midTurnCondensed.delete(agent.id)
@@ -4125,10 +4307,11 @@ export function install(rt) {
       }
       if (switches.has(agent.id) || !isAgentIdle(agent)) return
       const effectiveHard = (tokensOf(agent.session) ?? tokens) >= lines.hard || outcome.overflow
-      // Do not archive a part with running shell jobs or subagents below the hard line;
-      // archiveSession({ stopActivity: true }) would kill them.
-      if (!effectiveHard && activeWorkSignals(agent).hasLiveActivity) {
-        ctx.logger.info('ds-bot: deferring part switch for %s while background jobs or subagents are active', agent.id)
+      // Do not archive a part with active jobs, subagents, pending approvals, or open
+      // required waits below the hard line; archiveSession({ stopActivity: true }) would disrupt them.
+      const liveSignals = activeWorkSignals(agent)
+      if (!effectiveHard && liveSignals.hasLiveActivity) {
+        ctx.logger.info('ds-bot: deferring part switch for %s while live activity is active (%s)', agent.id, liveSignals.reasons.join(', '))
         return
       }
       if (!await canMakeRoom(agent)) {
@@ -4185,8 +4368,9 @@ export function install(rt) {
       }
       if (switches.has(agent.id) || !isAgentIdle(agent)) return
       const effectiveHard = (sizeOf(agent.session) ?? tokens ?? 0) >= lines.hard
-      if (!effectiveHard && activeWorkSignals(agent).hasLiveActivity) {
-        ctx.logger.info('ds-bot: deferring local part switch for %s while background jobs or subagents are active', agent.id)
+      const liveSignals = activeWorkSignals(agent)
+      if (!effectiveHard && liveSignals.hasLiveActivity) {
+        ctx.logger.info('ds-bot: deferring local part switch for %s while live activity is active (%s)', agent.id, liveSignals.reasons.join(', '))
         return
       }
       if (!await canMakeRoom(agent)) {
@@ -5118,6 +5302,7 @@ export function install(rt) {
     noteFailures.delete(sessionId)
     roomRetry.delete(sessionId)
     midTurnCondensed.delete(sessionId)
+    deferredPrune.delete(sessionId)
     folderRetry.delete(sessionId)
     engineRetry.delete(sessionId)
     clearTimeout(engineWakes.get(sessionId))

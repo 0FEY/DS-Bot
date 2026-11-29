@@ -5,12 +5,42 @@
 // Both model-backed (DSH LLM) parts and local CLI (ACP / Codex / Claude) parts
 // are read and managed through this module so parts.js, memory.js, groups.js,
 // channel.js, tools.js, and local-agents/ share one source of truth.
-import { linesFor } from './steward.js'
+import { DEFAULT_WINDOW, linesFor } from './steward.js'
 import { splitRef } from './text.js'
 import { engineOf, isLocalAgentRoute } from './local-agents/engines.js'
 
 const PREFIX_WARN_RATIO = 0.4
 const DEFAULT_CACHE_MS = 0
+const MIN_LEARNED_WINDOW = 1_024
+
+const parsePositiveTokens = (raw) => {
+  const value = Number(String(raw ?? '').replace(/,/g, ''))
+  return Number.isInteger(value) && value >= MIN_LEARNED_WINDOW ? value : undefined
+}
+
+// Extracts an explicit maximum context-window token limit reported by an LLM
+// provider inside an overflow error message (OpenAI, Anthropic, Gemini, vLLM,
+// Ollama, OpenRouter, DeepSeek, etc.). Avoids matching HTTP status codes or the
+// oversized input token count.
+export function parseContextWindowLimit(message) {
+  const text = String(message ?? '')
+  if (text === '') return undefined
+  const patterns = [
+    /(?:max(?:imum)?\s+)?context\s+(?:length|window|size)\s*(?:limit)?\s*(?:is|of|:|=|\()\s*([\d,]+)/i,
+    /\btokens?\s*>\s*([\d,]+)\s*(?:max(?:imum)?|limit|tokens?)/i,
+    /maximum\s+(?:number\s+of\s+)?(?:input\s+|prompt\s+|context\s+)?tokens?\s*(?:allowed|supported|permitted)?\s*(?:is|of|:|=|\()\s*([\d,]+)/i,
+    /(?:context|input|prompt|token)\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)/i,
+    /\blimit\s+(?:is|of)\s*([\d,]+)\s*tokens?\b/i,
+  ]
+  for (const pattern of patterns) {
+    const match = pattern.exec(text)
+    if (match !== null) {
+      const parsed = parsePositiveTokens(match[1])
+      if (parsed !== undefined) return parsed
+    }
+  }
+  return undefined
+}
 
 export function capabilitiesForKind(kind) {
   const normalized = kind === 'codex' || kind === 'claude' || kind === 'acp' ? kind : 'model'
@@ -48,7 +78,50 @@ export function install(rt) {
   }
 
   const windowCache = new Map()
+  const learnedCeilings = new Map()
   const prefixWarned = new Set()
+
+  const modelRouteKey = (provider, model) => (
+    typeof provider === 'string' && provider !== '' && typeof model === 'string' && model !== ''
+      ? `${provider}/${model}`
+      : undefined
+  )
+
+  function learnedCeilingOf(provider, model) {
+    const key = modelRouteKey(provider, model)
+    return key === undefined ? undefined : learnedCeilings.get(key)?.window
+  }
+
+  // Learns or tightens a per-`provider/model` runtime ceiling after a real
+  // CONTEXT_WINDOW_EXCEEDED / 413 overflow: prefers an explicit limit reported
+  // in the error message, else lowers to 90% of `lastInputTokens`.
+  function learnWindowCeiling(route, { message, lastInputTokens } = {}) {
+    const key = modelRouteKey(route?.provider, route?.model)
+    if (key === undefined) return undefined
+    const parsed = parseContextWindowLimit(message)
+    const estimated = Number.isFinite(lastInputTokens) && lastInputTokens > 0
+      ? Math.max(MIN_LEARNED_WINDOW, Math.floor(lastInputTokens * 0.9))
+      : undefined
+    const candidate = parsed ?? estimated
+    if (candidate === undefined) return undefined
+    const previous = learnedCeilings.get(key)?.window
+    const next = previous !== undefined ? Math.min(previous, candidate) : candidate
+    learnedCeilings.set(key, {
+      window: next,
+      source: parsed !== undefined ? 'learned-limit' : 'learned-overflow',
+      at: Date.now(),
+    })
+    return next
+  }
+
+  function clearLearnedCeiling(provider, model) {
+    if (provider === undefined && model === undefined) {
+      learnedCeilings.clear()
+      return
+    }
+    const key = modelRouteKey(provider, model)
+    if (key !== undefined) learnedCeilings.delete(key)
+  }
 
   const sessionIdOf = (target) => {
     if (typeof target === 'string') return target || undefined
@@ -152,35 +225,50 @@ export function install(rt) {
   }
 
   // Canonical window resolution across parts.js, memory.js, and channel.js.
-  // Explicitly distinguishes CLI-reported windows, model-declared windows, and
-  // unknown windows (source: 'default'), without ever letting a stale local
-  // CLI context override a served API model route.
+  // Explicitly distinguishes CLI-reported windows, model-declared windows,
+  // learned overflow ceilings, explicit config overrides, and unknown windows
+  // (source: 'default'), without ever letting a stale local CLI context
+  // override a served API model route.
   async function resolveWindow(target, { route: explicitRoute, info: explicitInfo, cacheMs = DEFAULT_CACHE_MS } = {}) {
     const sid = sessionIdOf(target)
     const route = await resolveRoute(target, explicitRoute)
     if (!route?.provider || !route?.model) return undefined
+    const applyLearned = (resolved) => {
+      const ceiling = learnedCeilingOf(route.provider, route.model)
+      if (ceiling !== undefined && (resolved.window === undefined || ceiling < resolved.window)) {
+        return { ...resolved, window: ceiling, source: 'learned' }
+      }
+      return resolved
+    }
+    const configuredWindow = Number.isInteger(config.contextWindow) && config.contextWindow > 0 ? config.contextWindow : undefined
     const local = isLocalProvider(route.provider)
     if (local) {
       const localContext = sid === undefined ? undefined : rt.localAgentContext?.(sid)
       const reported = Number.isFinite(localContext?.size) && localContext.size > 0 ? localContext.size : undefined
       if (reported !== undefined) {
-        return { window: reported, reserve: 0, source: 'cli-reported', reported: true, localContext }
+        return applyLearned({ window: reported, reserve: 0, source: 'cli-reported', reported: true, localContext })
       }
       const info = explicitInfo ?? await resolveModelInfoCached(route.provider, route.model, { cacheMs })
       const declared = info?.context?.contextWindow
       if (Number.isInteger(declared) && declared > 0) {
-        return { window: declared, reserve: 0, source: 'model-declared', reported: false, localContext }
+        return applyLearned({ window: declared, reserve: 0, source: 'model-declared', reported: false, localContext })
       }
-      return { window: undefined, reserve: 0, source: 'default', reported: false, localContext }
+      if (configuredWindow !== undefined) {
+        return applyLearned({ window: configuredWindow, reserve: 0, source: 'config', reported: false, localContext })
+      }
+      return applyLearned({ window: DEFAULT_WINDOW, reserve: 0, source: 'default', reported: false, localContext })
     }
     const info = explicitInfo ?? await resolveModelInfoCached(route.provider, route.model, { cacheMs })
     const declared = info?.context?.contextWindow
     const reserve = route.maxTokens ?? info?.defaultMaxTokens
     const validReserve = Number.isInteger(reserve) && reserve > 0 ? reserve : 0
     if (Number.isInteger(declared) && declared > 0) {
-      return { window: declared, reserve: validReserve, source: 'model-declared', reported: false }
+      return applyLearned({ window: declared, reserve: validReserve, source: 'model-declared', reported: false })
     }
-    return { window: undefined, reserve: validReserve, source: 'default', reported: false }
+    if (configuredWindow !== undefined) {
+      return applyLearned({ window: configuredWindow, reserve: validReserve, source: 'config', reported: false })
+    }
+    return applyLearned({ window: DEFAULT_WINDOW, reserve: validReserve, source: 'default', reported: false })
   }
 
   async function linesForSession(session, { route, info, checkRatio = config.checkRatio, checkTokens = config.checkTokens, cacheMs = DEFAULT_CACHE_MS } = {}) {
@@ -355,6 +443,9 @@ export function install(rt) {
     isLocal,
     resolveWindow,
     linesForSession,
+    learnedCeilingOf,
+    learnWindowCeiling,
+    clearLearnedCeiling,
     measure,
     checkPrefixShare,
     epochOf,

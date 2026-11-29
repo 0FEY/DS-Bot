@@ -1,0 +1,391 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { Context } from '@deepseek-ai/cordis'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
+import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import { createRuntime } from '../index.js'
+import { openCoordinationDb } from '../src/host/coordination-db.js'
+import { install as installParts } from '../src/host/parts.js'
+import { fakeContext } from './fake-ctx.js'
+
+async function waitFor(predicate, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return true
+    await new Promise(resolve => setTimeout(resolve, 15))
+  }
+  return predicate()
+}
+
+// -----------------------------------------------------------------------------
+// Fix 4: activeWorkSignals protects pending approvals & open required coordDb waits
+// -----------------------------------------------------------------------------
+
+function buildActiveSignalsHost({ tokens = 38_000, waitsForApproval = () => false, coordDb = null, taskStatus } = {}) {
+  let stewardCalls = 0
+  let switchesStarted = 0
+  let condenseCalls = 0
+  const ctx = fakeContext({
+    services: {
+      tokenMeter: { measure: () => ({ totalTokens: tokens }) },
+      compaction: {
+        compactIfNeeded: async () => null,
+        // Simulate compaction unavailable/returning null so checkContext would fall through to switch
+        // unless activeWorkSignals.hasLiveActivity blocks archiving below lines.hard.
+        compactNow: async () => { condenseCalls += 1; return null },
+        compactRegion: async () => null,
+        summarize: async () => ({ summary: [] }),
+      },
+    },
+  })
+  ctx.sessions = { flush: async () => {} }
+  ctx.workspaceRegistry = { archiveSession: async () => {} }
+  const VALID_NOTE = ['Goals', 'Constraints and preferences', 'Progress', 'Decisions', 'Facts to keep', 'Open threads', 'Next step', 'Where to look']
+    .map(name => `## ${name}\n- ok`)
+    .join('\n\n')
+  ctx.llm = {
+    resolveModelInfo: async () => ({ context: { contextWindow: 50_000 }, defaultMaxTokens: 4_000 }),
+    stream: (req) => {
+      const isSteward = req?.system?.includes('context steward') === true
+      if (isSteward) stewardCalls += 1
+      const text = isSteward ? JSON.stringify({ action: 'switch', reason: 'done' }) : VALID_NOTE
+      return (async function* () {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+
+  const bot = {
+    id: 'b1', name: 'Chief', sessionId: 's1', model: 'mock/m', segments: [],
+    ...(taskStatus !== undefined ? { tasks: [{ id: 't1', sessionId: 's1', status: taskStatus }] } : {}),
+  }
+  const session = {
+    id: 's1', seq: 2, header: { cwd: '/tmp/team' },
+    requestHeader: () => ({ config: { provider: 'mock', model: 'm' } }),
+    deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'run task' }], source: { kind: 'user' } }],
+    toolHistory: () => [],
+  }
+  const agent = {
+    id: 's1', status: 'idle', session,
+    whenIdle: async () => {},
+    runMaintenance: async fn => fn(AbortSignal.timeout(5_000)),
+    inbox: { nextStep: [], nextTurn: [] },
+    followup: () => {},
+    send: async () => {},
+  }
+  const rt = {
+    ctx, home: '/unused', config: { checkRatio: 0.7 }, // usable=46k, check=32.2k, hard=43.7k
+    state: { bots: { b1: bot }, rooms: {}, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
+    warn: () => {}, load: async () => {}, save: async () => {}, readOnly: () => undefined,
+    tagUsage: messages => messages,
+    botOf: id => rt.state.bots[id], roomOf: () => undefined, selfOf: () => 'b1',
+    chatOf: () => bot.sessionId, sessionOfRoom: () => undefined,
+    isBotSession: id => id === 's1' || id === 's2', isLocalAgentRef: () => false, isLocalAgentRoute: () => false,
+    chatOwners: new Map([['s1', 'b1']]), groupOwners: new Map(), pastOwners: new Map(), roomOwners: new Map(),
+    live: new Map(), liveOf: () => ({}), teamTools: [], groupSessionsOf: () => [], unreadOf: () => [],
+    waitsForApproval,
+    existingCoordDb: () => coordDb,
+    taskBySession: taskStatus !== undefined ? () => ({ bot, task: bot.tasks[0] }) : undefined,
+    eventsBackwards: async function* (_sid, _sig, _pages, scan) {
+      yield { type: 'user/message', seq: 1, time: 1, data: { content: [{ type: 'text', text: 'run task' }], source: { kind: 'user' } } }
+      if (scan) scan.complete = true
+    },
+    resolveAgent: async () => agent,
+    createSession: async () => { switchesStarted += 1; return 's2' },
+    desiredModel: async () => 'mock/m', desiredEffort: async () => undefined,
+    selectSessionModel: async () => {}, applyPermission: async () => {}, ensureCapabilities: async () => {},
+    renewMemory: () => {}, moveSchedules: async () => {}, deliver: async () => {},
+    teamFolder: () => '/tmp/team', workDirOf: () => '/tmp/team', isFolder: async () => true,
+    roomProgress: new Map(),
+  }
+  installParts(rt)
+  for (const listener of ctx.listeners.get('agent/created') ?? []) listener({ agent })
+  const triggerIdle = async () => {
+    for (const listener of ctx.listeners.get('agent/status') ?? []) listener({ agent, status: 'idle' })
+    await new Promise(resolve => setTimeout(resolve, 60))
+  }
+  return {
+    rt,
+    triggerIdle,
+    counts: () => ({ stewardCalls, condenseCalls, switchesStarted }),
+  }
+}
+
+test('activeWorkSignals protects pending approvals below lines.hard from steward switch and archiving', async () => {
+  // Between check (32.2k) and hard (43.7k) with pending approval: must short-circuit to compact (0 steward calls) AND never switch.
+  const waiting = buildActiveSignalsHost({ tokens: 38_000, waitsForApproval: id => id === 's1' })
+  await waiting.triggerIdle()
+  assert.equal(waiting.counts().stewardCalls, 0, 'pending approval must short-circuit steward to compact')
+  assert.equal(waiting.counts().switchesStarted, 0, 'pending approval must block part switch/archive below lines.hard')
+
+  // Above lines.hard (44,500 >= 43,700): emergency switch is still allowed so the part cannot wedge.
+  const hard = buildActiveSignalsHost({ tokens: 44_500, waitsForApproval: id => id === 's1' })
+  await hard.triggerIdle()
+  assert.equal(hard.counts().switchesStarted, 1, 'above lines.hard emergency switch must still proceed')
+})
+
+test('activeWorkSignals protects open required coordDb waits (call/ask/need_input) and resumes switching once resolved', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-active-coord-'))
+  const db = openCoordinationDb({ path: join(dir, 'coordination.sqlite') })
+  t.after(() => {
+    db.close()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  db.ensureForegroundWork({ botId: 'b1', sessionId: 's1' })
+  const child = db.createWork({
+    workId: 'w-child-1',
+    botId: 'b2',
+    kind: 'task',
+    logicalAddress: 'task:b2:1',
+    parentWorkId: 'fg:b1',
+    title: 'Sub work',
+    originKind: 'bot_call',
+  })
+  const { wait } = db.addWait({
+    workId: 'fg:b1',
+    kind: 'call',
+    targetId: `call:${child.workId}`,
+    targetWorkId: child.workId,
+    required: true,
+  })
+
+  const host = buildActiveSignalsHost({ tokens: 38_000, coordDb: db })
+  await host.triggerIdle()
+  assert.equal(host.counts().stewardCalls, 0, 'open required coordDb wait must short-circuit steward')
+  assert.equal(host.counts().switchesStarted, 0, 'open required coordDb wait must block part switch below lines.hard')
+
+  // Also verify ask (need_input) wait blocks switching.
+  db.resolveWait({ waitId: wait.waitId, outcome: 'done' })
+  const askWait = db.addWait({
+    workId: 'fg:b1',
+    kind: 'ask',
+    targetId: `ask:${child.workId}`,
+    targetWorkId: child.workId,
+    required: true,
+  })
+  await host.triggerIdle()
+  assert.equal(host.counts().switchesStarted, 0, 'open required ask/need_input wait must block part switch below lines.hard')
+
+  // Once all required waits resolve, the part is free to switch!
+  db.resolveWait({ waitId: askWait.wait.waitId, outcome: 'answered' })
+  await host.triggerIdle()
+  assert.equal(host.counts().stewardCalls, 1, 'after waits resolve, steward is consulted normally')
+  assert.equal(host.counts().switchesStarted, 1, 'after waits resolve, idle switch proceeds')
+})
+
+// -----------------------------------------------------------------------------
+// Fix 5a: writeCheckpoint shrinks oversized summary unconditionally (not only forSwitch)
+// -----------------------------------------------------------------------------
+
+test('writeCheckpoint shrinks an oversized model summary during normal steward compaction instead of failing DSH size check', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-ckpt-shrink-'))
+  const root = new Context()
+  await mountAgentLoopTestDependencies(root)
+  await root.plugin(TokenMeter)
+  await root.plugin(BasicCompactionEngine)
+
+  const warnings = []
+  let checkpointCalls = 0
+  let turnNum = 0
+  class VerboseCheckpointAdapter extends LlmAdapter {
+    providerInfo() { return { id: 'mock', name: 'mock' } }
+    async listModels() { return [{ id: 'm', name: 'm', inputModalities: ['text'] }] }
+    async resolveModel(provider, id) {
+      return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 20_000 }, defaultMaxTokens: 2_000 }
+    }
+    async *stream(req) {
+      if (req.purpose === 'compaction') {
+        const sys = req.system ?? ''
+        const isSteward = sys.includes('context steward')
+        if (!isSteward) checkpointCalls += 1
+        // Deliberately emit a summary MUCH larger than the shadowed history (~40k chars / ~10k tokens)!
+        const text = isSteward
+          ? JSON.stringify({ action: 'compact', reason: 'still working' })
+          : `VERBOSE_SUMMARY_ITEM_${'details '.repeat(5_000)}`
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      turnNum += 1
+      const reply = `ANSWER_${turnNum}_${'x'.repeat(6_000)}`
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: reply }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
+      // Turn 1 stays below check (9k); Turn 2 crosses check while the shadowed region (~3k tokens)
+      // is much smaller than the verbose ~10k-token summary emitted by the model.
+      yield { type: 'usage', usage: { inputTokens: turnNum === 1 ? 2_000 : 10_000, outputTokens: 1_500 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+
+  root.llm.registerAdapter(['mock'], new VerboseCheckpointAdapter())
+  await mountAgentLoopTestHarness(root)
+  const { agents } = await new Promise(resolve => root.inject(['agents'], resolve))
+  root.provide('sessionTitle', { setTitle: async () => {}, rename: async () => {} })
+  root.provide('workspaceRegistry', {
+    archiveSession: async () => {},
+    unarchiveSession: async () => {},
+    resolveByPath: async () => ({ id: 'ws-1', path: home }),
+    create: async () => ({ id: 'ws-1', path: home }),
+    get: () => ({ id: 'ws-1', path: home }),
+    list: () => [{ id: 'ws-1', path: home }],
+    listAll: async () => [{ id: 'ws-1', path: home }],
+  })
+  root.provide('connection', { fetch: { register: () => () => {} } })
+  root.provide('sessionController', {
+    resolveAgent: async id => ({ agent: agents.get(id) }),
+    selectModel: async () => {},
+    page: async () => ({ records: [], hasMore: false }),
+    create: async () => ({ sessionId: 'part-should-not-open' }),
+  })
+  await new Promise(resolve => root.inject(['sessionTitle', 'workspaceRegistry', 'connection', 'sessionController'], resolve))
+
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1, workspaceId: 'ws-1', mainBotIds: ['m1'], revision: 1,
+    bots: { m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief', instructions: '', createdAt: 1, model: 'mock/m' } },
+    rooms: {}, exchanges: [], exchangeTurns: {}, questions: {},
+  }))
+
+  const rt = createRuntime(root, { home, checkRatio: 0.5, scheduleAttachWaitMs: 0 })
+  const origWarn = rt.warn
+  rt.warn = (...args) => { warnings.push(args.map(String).join(' ')); return origWarn?.(...args) }
+  await rt.load()
+  const { agent } = await agents.create({
+    sessionId: 'm1',
+    agentOptions: { provider: 'mock', model: 'm', maxTokens: 2_000 },
+    meta: { cwd: home },
+  })
+  t.after(async () => {
+    await root.fiber.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const runTurn = async (text) => {
+    const done = new Promise((resolve) => {
+      const off = root.on('agent/status', ({ agent: a, status }) => {
+        if (a.id === agent.id && status === 'idle') { off(); resolve() }
+      })
+    })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+    await done
+  }
+
+  await runTurn(`Question 1 ${'q'.repeat(6_000)}`)
+  await runTurn(`Question 2 ${'q'.repeat(2_000)}`)
+  assert.equal(await waitFor(() => checkpointCalls >= 1), true, 'steward triggered normal checkpoint compaction')
+  assert.equal(
+    await waitFor(() => agent.session.snapshotEvents().some(ev => ev.type === 'compaction/summary')),
+    true,
+    'normal steward compaction must commit the shrunk checkpoint in-place',
+  )
+
+  // Must commit checkpoint cleanly without DSH rejecting `"summary is not smaller than the shadowed content"`.
+  assert.equal(
+    warnings.some(w => w.includes('not smaller than the shadowed content')),
+    false,
+    `normal compaction must shrink verbose summary instead of failing DSH size check: ${warnings.join(' | ')}`,
+  )
+  assert.equal(rt.chatOf('m1'), 'm1', 'must stay on m1 instead of failing over to a part switch')
+})
+
+// -----------------------------------------------------------------------------
+// Fix 5b: applyHandoffBudget reserves resident memory snapshot bytes
+// -----------------------------------------------------------------------------
+
+test('applyHandoffBudget accounts for resident memory snapshot bytes (reported or derived) so Part N+1 does not overshoot on turn 1', async () => {
+  const runSwitch = async ({ memorySnapshotBytes, derivedMemoryBytes = 0 }) => {
+    const followed = []
+    const historyEvents = [
+      { type: 'user/message', seq: 1, time: 1, data: { content: [{ type: 'text', text: `OLDER_HISTORY_${'H'.repeat(1_200)}` }], source: { kind: 'user' } } },
+      { type: 'assistant/message', seq: 2, time: 2, data: { message: { content: [{ type: 'text', text: `OLDER_REPLY_${'R'.repeat(1_200)}` }] } } },
+      { type: 'user/message', seq: 3, time: 3, data: { content: [{ type: 'text', text: 'LATEST_MUST_STAY' }], source: { kind: 'user' } } },
+    ]
+    const ctx = fakeContext({ services: { tokenMeter: { measure: () => ({ totalTokens: 50_000 }) } } })
+    ctx.logger = { warn: () => {}, info: () => {} }
+    ctx.sessions = { flush: async () => {} }
+    ctx.workspaceRegistry = { archiveSession: async () => {} }
+    ctx.llm = { resolveModelInfo: async () => ({ context: { contextWindow: 4_000 } }) }
+
+    const bot = { id: 'b1', name: 'Kai', sessionId: 's1', model: 'small-provider/tiny', appliedModel: 'big-provider/large', segments: [] }
+    const derived = derivedMemoryBytes > 0
+      ? [{ role: 'user', content: [{ type: 'text', text: 'M'.repeat(derivedMemoryBytes) }], source: { kind: 'ds-bot-own-memory', form: 'snapshot' } }]
+      : []
+    const session = {
+      id: 's1', header: { cwd: '/tmp/team' },
+      requestHeader: () => ({ config: { provider: 'big-provider', model: 'large' } }),
+      deriveMessages: () => derived,
+      toolHistory: () => [],
+    }
+    const agent = {
+      id: 's1', session, status: 'idle',
+      whenIdle: async () => {},
+      runMaintenance: async job => job(AbortSignal.timeout(5_000)),
+      inbox: { nextStep: [], nextTurn: [] },
+      followup: message => followed.push(message),
+      send: async () => {},
+    }
+    const fresh = {
+      id: 's2',
+      session: { id: 's2', header: { cwd: '/tmp/team' }, requestHeader: () => ({ config: {} }), deriveMessages: () => [], toolHistory: () => [] },
+      status: 'idle',
+      whenIdle: async () => {},
+      runMaintenance: async job => job(AbortSignal.timeout(5_000)),
+      inbox: { nextStep: [], nextTurn: [] },
+      followup: message => followed.push(message),
+      send: async () => {},
+    }
+    const rt = {
+      ctx, home: '/unused', config: {},
+      state: { bots: { b1: bot }, rooms: {}, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
+      warn: () => {}, load: async () => {}, save: async () => {}, readOnly: () => undefined,
+      botOf: id => rt.state.bots[id], roomOf: () => undefined, selfOf: () => 'b1',
+      chatOf: () => 's1', sessionOfRoom: () => undefined,
+      isBotSession: id => ['s1', 's2'].includes(id), isLocalAgentRef: () => false, isLocalAgentRoute: () => false,
+      engineOf: ref => (String(ref).startsWith('small-provider/') ? 'small-engine' : 'big-engine'),
+      engineOfBot: subject => (String(subject?.model).startsWith('small-provider/') ? 'small-engine' : 'big-engine'),
+      engineNameOf: ref => ref,
+      chatOwners: new Map([['s1', 'b1']]), groupOwners: new Map(), pastOwners: new Map(), roomOwners: new Map(),
+      teamTools: [], live: new Map(), groupSessionsOf: () => [], unreadOf: () => [],
+      ...(memorySnapshotBytes !== undefined ? { memorySnapshotBytes } : {}),
+      eventsBackwards: async function* () {
+        for (const event of [...historyEvents].reverse()) yield event
+      },
+      resolveAgent: async id => (id === 's2' ? fresh : agent),
+      createSession: async () => 's2',
+      desiredModel: async subject => subject.model, desiredEffort: async () => undefined,
+      selectSessionModel: async () => {}, applyPermission: async () => {}, ensureCapabilities: async () => {},
+      renewMemory: () => {}, moveSchedules: async () => {}, deliver: async () => {},
+      teamFolder: () => '/tmp/team', workDirOf: () => '/tmp/team', isFolder: async () => true,
+      roomProgress: new Map(),
+    }
+    installParts(rt)
+    await rt.followEngine('b1')
+    assert.equal(await waitFor(() => bot.sessionId === 's2'), true)
+    return followed.map(m => m.content.map(b => b.text).join('')).join('\n')
+  }
+
+  // Baseline (0 resident memory bytes): older history fits cleanly inside 4,000-token window.
+  const light = await runSwitch({ memorySnapshotBytes: () => 0 })
+  assert.ok(light.includes('OLDER_HISTORY_'), 'without heavy memory snapshot, older history fits')
+
+  // Explicit rt.memorySnapshotBytes(session.id) returning 6,000 bytes tightens availableBytes so older history trims.
+  const viaHook = await runSwitch({ memorySnapshotBytes: () => 6_000 })
+  assert.equal(viaHook.includes('OLDER_HISTORY_'), false, 'rt.memorySnapshotBytes must reduce availableBytes to leave room for memory snapshot')
+  assert.ok(viaHook.includes('LATEST_MUST_STAY'), 'latest message stays verbatim')
+
+  // Derived resident memory message (ds-bot-own-memory) without rt.memorySnapshotBytes also tightens availableBytes.
+  const viaDerived = await runSwitch({ derivedMemoryBytes: 6_000 })
+  assert.equal(viaDerived.includes('OLDER_HISTORY_'), false, 'derived ds-bot-own-memory snapshot must reduce availableBytes')
+  assert.ok(viaDerived.includes('LATEST_MUST_STAY'), 'latest message stays verbatim')
+})

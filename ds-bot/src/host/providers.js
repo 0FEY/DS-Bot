@@ -16,8 +16,8 @@ const LISTABLE_PROTOCOLS = new Set([...PROTOCOLS, 'google-generative-ai'])
 // DeepSeek's Messages endpoint when neither the profile nor $DEEPSEEK_BASE_URL names one.
 const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/anthropic'
 // What an empty capacity field is worth on each adapter family, shown beside the field.
-const PI_AI_DEFAULTS = { contextWindow: 1000000, maxTokens: 128000, input: ['text'] }
-const DEEPSEEK_DEFAULTS = { contextWindow: 1000000, maxTokens: 256000, input: ['text'] }
+export const PI_AI_DEFAULTS = { contextWindow: 128000, maxTokens: 16384, input: ['text'] }
+export const DEEPSEEK_DEFAULTS = { contextWindow: 128000, maxTokens: 16384, input: ['text'] }
 const MAX_MODELS = 500
 // pi-ai guesses compatibility from the endpoint hostname and treats any unrecognized
 // gateway as OpenAI's own server (sending the `developer` role, `store: false`, and
