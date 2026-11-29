@@ -441,8 +441,16 @@ const replacePathSpelling = (text, needle, label) => {
     if (pos === -1) break
     const end = pos + needle.length
     const nextChar = text[end]
-    const isFileUri = pos >= 7 && text.slice(pos - 7, pos).toLowerCase() === 'file://'
-    if (!isFileUri && (nextChar === '?' || nextChar === '#')) {
+    const isDirectFileUri = pos >= 7 && text.slice(pos - 7, pos).toLowerCase() === 'file://'
+    if (!isDirectFileUri && !candidateBoundary(text, pos)) {
+      // Do not rewrite path segments inside URIs with authorities (such as
+      // `file://example.test/workspace?ok=1` or `https://example.test/workspace?ok=1`);
+      // `redactFileUris` handles `file://` URIs cleanly while preserving safe query params.
+      out += text.slice(at, end)
+      at = end
+      continue
+    }
+    if (!isDirectFileUri && (nextChar === '?' || nextChar === '#')) {
       // A plain filesystem path with `?` or `#` after a known root (e.g.
       // `/workspace?private-note#draft`) is a single filename token, not a URI
       // query: consume the whole token so no suffix leaks even on single-segment roots.
