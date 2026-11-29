@@ -81,8 +81,12 @@ const redactQueryCredentials = (text) => {
       if (ch === '(') {
         parenDepth += 1
       } else if (ch === ')') {
-        if (parenDepth === 0) break
-        parenDepth -= 1
+        if (parenDepth === 0) {
+          const after = text[valueEnd + 1]
+          if (after === undefined || /[\s"'`<>{}]/.test(after)) break
+        } else {
+          parenDepth -= 1
+        }
       }
       valueEnd += 1
     }
@@ -319,14 +323,16 @@ const redactFileUris = (text, pathLabels = new Set()) => {
       const [pathRaw, uriSuffix] = splitPathSuffix(raw)
       const rest = pathRaw.slice(7)
       const hostSlash = rest.indexOf('/')
-      const hasPath = rest.startsWith('/') ? rest.length > 1 : hostSlash > 0 && hostSlash < rest.length - 1
       // Only a known or caller-configured redaction label at the URI's first segment
       // (`file://[workspace]/x`, `file://[home-base]/x`) is already maximally redacted.
-      // Bracketed IPv6 hosts like `file://[::1]/Users/Shared/secret.txt` are real
-      // authorities and MUST be collapsed into `file://[path]`.
+      // Bracketed IPv6 hosts like `file://[::1]/Users/Shared/secret.txt` (or
+      // `file://[::1][workspace]` after a known root absorbed the leading slash) are
+      // real authorities and MUST be collapsed into `file://[path]`.
       const firstSeg = hostSlash === -1 ? rest : rest.slice(0, hostSlash)
       const rootedInPlaceholder = pathLabels.has(firstSeg)
         || /^\[(?:private Bot|private group|bot workspace|group workspace|extra folder|private archive|dsh-home|bot-home|dsh-profile|workspace|plugin|cwd|path|hidden|secret:[^\]\r\n]+|redacted:[^\]\r\n]+)\]$/.test(firstSeg)
+      const ipv6WithAbsorbedRoot = !rootedInPlaceholder && rest.startsWith('[') && rest.includes('][')
+      const hasPath = rest.startsWith('/') ? rest.length > 1 : (hostSlash > 0 && hostSlash < rest.length - 1) || ipv6WithAbsorbedRoot
       if (hasPath && !rootedInPlaceholder) {
         const suffix = nodeModulesSuffix(pathRaw)
         out += text.slice(copied, i) + 'file://[path]' + suffix + uriSuffix + trailing
@@ -434,6 +440,17 @@ const replacePathSpelling = (text, needle, label) => {
     const pos = haystack.indexOf(sought, at)
     if (pos === -1) break
     const end = pos + needle.length
+    const nextChar = text[end]
+    const isFileUri = pos >= 7 && text.slice(pos - 7, pos).toLowerCase() === 'file://'
+    if (!isFileUri && (nextChar === '?' || nextChar === '#')) {
+      // A plain filesystem path with `?` or `#` after a known root (e.g.
+      // `/workspace?private-note#draft`) is a single filename token, not a URI
+      // query: consume the whole token so no suffix leaks even on single-segment roots.
+      const token = scanPathToken(text, pos)
+      out += text.slice(at, pos) + '[path]' + token.trailing
+      at = token.end
+      continue
+    }
     if (!pathEnd(text, pos, end)) {
       out += text.slice(at, end)
       at = end

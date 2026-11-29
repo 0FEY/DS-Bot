@@ -949,24 +949,30 @@ test('a browser error is noted once, repeats are counted, and clear empties the 
 })
 
 test('cleanText redacts query credentials with balanced parens, IPv6 file URIs, known-root ?/# filenames, and URL-encoded short private names', () => {
-  // Balanced parens inside query values stay part of the credential; outer wrapping `)` stays outside.
+  // Balanced and unbalanced parens inside query values stay part of the credential; outer wrapping `)` stays outside.
   assert.equal(
-    cleanText('GET https://example.test/?token=demo(fake-tail)&v=1 (https://example.test/?token=abc)'),
-    'GET https://example.test/?token=[hidden]&v=1 (https://example.test/?token=[hidden])',
+    cleanText('GET https://example.test/?token=demo(fake-tail)&v=1 and ?token=demo)fake-tail&v=1 (https://example.test/?token=abc)'),
+    'GET https://example.test/?token=[hidden]&v=1 and ?token=[hidden]&v=1 (https://example.test/?token=[hidden])',
   )
 
-  // IPv6 authority `[::1]` is NOT a redaction placeholder: the local file path MUST be redacted.
+  // IPv6 authority `[::1]` is NOT a redaction placeholder: the local file path MUST be redacted,
+  // including when the path after `[::1]` equals a known root.
   assert.equal(
     cleanText('open file://[::1]/Users/Shared/secret.txt'),
     'open file://[path]',
   )
+  assert.equal(
+    cleanText('open file://[::1]/Users/Shared/work', { paths: [['/Users/Shared/work', '[workspace]']] }),
+    'open file://[path]',
+  )
 
-  // Known root matching must not terminate at `?` or `#` on plain paths and leak the filename suffix.
-  const knownRootOut = cleanText('read /Users/Shared/work?secret#file', {
-    paths: [['/Users/Shared/work', '[workspace]']],
+  // Known root matching must not terminate at `?` or `#` on plain paths and leak the filename suffix,
+  // even for single-segment roots like `/workspace`.
+  const knownRootOut = cleanText('read /Users/Shared/work?secret#file and /workspace?private-note#draft', {
+    paths: [['/Users/Shared/work', '[workspace]'], ['/workspace', '[workspace]']],
   })
-  assert.equal(knownRootOut, 'read [path]')
-  assert.doesNotMatch(knownRootOut, /secret|file/)
+  assert.equal(knownRootOut, 'read [path] and [path]')
+  assert.doesNotMatch(knownRootOut, /secret|file|private-note|draft/)
 
   // URL-encoded short private Bot name in a route segment is redacted even on non-private logs.
   const encodedRoute = cleanText('GET /bots/%E7%A7%98/messages and GET /bots/%e7%a7%98/status', {
