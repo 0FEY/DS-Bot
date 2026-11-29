@@ -866,4 +866,30 @@ describe('watchUpdates', () => {
     await updates.latest()
     assert.deepEqual(updates.state(), { phase: 'current', autoUpdate: true })
   })
+
+  test('prepareQuit vetoes autoInstallOnAppQuit when shouldInstallOnQuit returns false, but leaves normal quit and explicit install alone', async (t) => {
+    let allowQuitInstall = true
+    const updater = new FakeUpdater()
+    const log = quietLog()
+    const updates = watchUpdates({
+      updater,
+      beforeInstall: async () => {},
+      log,
+      shouldInstallOnQuit: () => allowQuitInstall,
+    })
+    t.after(updates.stop)
+
+    assert.equal(updater.autoInstallOnAppQuit, true)
+    updates.prepareQuit()
+    assert.equal(updater.autoInstallOnAppQuit, true, 'normal quit keeps autoInstallOnAppQuit armed')
+
+    allowQuitInstall = false
+    updates.prepareQuit()
+    assert.equal(updater.autoInstallOnAppQuit, false, 'session-end or relaunch disarms autoInstallOnAppQuit')
+    assert.ok(log.lines.some(line => line.includes('skipped install-on-quit')))
+
+    // Explicit user-triggered install still works regardless of autoInstallOnAppQuit.
+    await updates.install()
+    assert.deepEqual(updater.installs, [[true, true]])
+  })
 })

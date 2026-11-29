@@ -13,7 +13,8 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { crc32 } from 'node:zlib'
 import { hostExecutable } from '../src/host-process.mjs'
-import { mockKeychainArgs } from '../src/legacy.mjs'
+import { APP_ID, mockKeychainArgs } from '../src/legacy.mjs'
+import { deriveMachOUuid, formatUuid, readMachOUuids } from './macho-uuid.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const [given, shotFile] = process.argv.slice(2)
@@ -62,6 +63,18 @@ if (!existsSync(executable)) {
   if (missing.length > 0) {
     console.error(`check-packed: FAILED: missing from ${resources}:\n  ${missing.join('\n  ')}`)
     process.exit(1)
+  }
+  if (process.platform === 'darwin') {
+    const binaryId = `Contents/MacOS/${basename(executable)}`
+    const slices = readMachOUuids(readFileSync(executable))
+    for (const slice of slices) {
+      const expected = formatUuid(deriveMachOUuid({ appId: APP_ID, binaryId, cpuType: slice.cpuType, cpuSubType: slice.cpuSubType }))
+      if (slice.uuidString !== expected) {
+        console.error(`check-packed: FAILED: ${binaryId} LC_UUID is ${slice.uuidString}, expected ${expected}`)
+        process.exit(1)
+      }
+    }
+    console.log(`check-packed: macOS LC_UUID verified (${slices.map(s => s.uuidString).join(', ')})`)
   }
 }
 
