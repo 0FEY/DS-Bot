@@ -460,8 +460,26 @@ export function resolveMcpPresetCommand(mcp, {
   // Child-env layering: the computed PATH first, the runner's own env over it (an
   // explicit runner PATH wins on identical spelling; the sanitizePluginEnv allowlist
   // downstream keeps PATH either way).
-  const withChildEnv = (result) => ({ ...result, env: { ...childEnv, ...result.env } })
-  const probeEnv = { ...env, [childPath.key]: childPath.value }
+  // Windows treats env names case-insensitively and Node applies them in sorted-key
+  // order, so `PATH` would shadow `Path` when both exist. Merging case-insensitively —
+  // the runner's own env winning — keeps exactly one PATH spelling in the child config.
+  const withChildEnv = (result) => {
+    const merged = { ...childEnv }
+    for (const [key, value] of Object.entries(result.env ?? {})) {
+      if (key.toUpperCase() === 'PATH') {
+        for (const existing of Object.keys(merged)) {
+          if (existing.toUpperCase() === 'PATH') delete merged[existing]
+        }
+      }
+      merged[key] = value
+    }
+    return { ...result, env: merged }
+  }
+  const probeEnv = { ...env }
+  for (const key of Object.keys(probeEnv)) {
+    if (key.toUpperCase() === 'PATH' && key !== childPath.key) delete probeEnv[key]
+  }
+  probeEnv[childPath.key] = childPath.value
   const probeWithPath = (bin) => probe(bin, { env: probeEnv, platform })
   if (mcp.command) return withChildEnv({ command: mcp.command, args: [...(mcp.args ?? [])] })
   const pkg = mcp.packageSpec
@@ -469,7 +487,7 @@ export function resolveMcpPresetCommand(mcp, {
   const extra = [...(mcp.args ?? [])]
   // The cache key must include the effective child PATH: a runner choice made against
   // one PATH is invalid the moment another PATH would resolve differently.
-  const cacheKey = `${childPath.value}|${pnpmPath ?? ''}|${packageManager ? JSON.stringify(packageManager) : ''}`
+  const cacheKey = `${platform}|${childPath.value}|${pnpmPath ?? ''}|${packageManager ? JSON.stringify(packageManager) : ''}`
   if (probe === hasExecutable && cachedRunner !== null && cachedRunnerKey === cacheKey) {
     return withChildEnv(cachedRunner(pkg, extra))
   }
@@ -802,7 +820,8 @@ async function fetchJsonWithGuard(rawUrl, { fetchImpl = globalThis.fetch, dnsLoo
   throw new Error('Could not fetch plugin registry.')
 }
 
-export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, dnsLookup = lookup, env = process.env, allowHttp = false, now = Date.now } = {}) {
+export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, dnsLookup = lookup, env = process.env, allowHttp = false, now = Date.now, writable = true } = {}) {
+  const isWritable = typeof writable === 'function' ? writable : () => writable !== false
   let memoryCache = null
   const inFlightLoads = new Map()
   const inFlightForcedLoads = new Map()
@@ -835,6 +854,13 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
   // and the temp file is cleaned up whatever happens so a failed write never leaves debris.
   async function writeDiskCache(payload) {
     if (!cachePath) return
+    // Read-only windows share the team's data directory: the cache belongs to the
+    // writable window, so they never write it (mirroring the kill-list store contract).
+    if (!isWritable()) return
+    // A bundled-only offline snapshot must never overwrite a good persisted remote
+    // catalog: the offline entries are a strict subset of what a healthy cache holds,
+    // and the surviving cache is what offline restarts hydrate from.
+    if (payload?.offline === true) return
     const temp = `${cachePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
     try {
       await mkdir(dirname(cachePath), { recursive: true })

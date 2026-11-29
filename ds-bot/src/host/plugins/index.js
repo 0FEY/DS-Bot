@@ -161,9 +161,9 @@ function extractSecretRefs(map, prefix) {
 
 export function install(rt) {
   const { ctx, state } = rt
-  // Warm the login-shell PATH probe (issue #2406) in the background so the first
-  // stdio MCP mount does not pay its latency; resolution paths still await it.
-  void refreshUserPathDirs().catch(() => {})
+  // No eager login-shell probe here (review round 1): warming it at install() would
+  // spawn two child shells on every startup even when no stdio MCP plugin exists.
+  // The probe is deferred to the first stdio MCP config resolution, which awaits it.
   const pluginStore = () => {
     if (!state.plugins || typeof state.plugins !== 'object' || Array.isArray(state.plugins)) {
       state.plugins = { slots: {}, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} }
@@ -184,6 +184,10 @@ export function install(rt) {
     fetchImpl: rt.config.pluginFetch ?? globalThis.fetch,
     dnsLookup: rt.config.pluginDnsLookup,
     allowHttp: rt.config.allowHttpPluginRegistry === true,
+    // Read-only windows share the team's data directory: the catalog cache belongs
+    // to the writable window, so they never write it (same contract as the kill list).
+    // Lazy because read-only state is assigned after plugin-module creation.
+    writable: () => rt.readOnly?.() === undefined,
   })
 
   // Kill-list circuit breaker: local, offline-first cache fed by the kill lists
@@ -352,10 +356,14 @@ export function install(rt) {
   // PATH probe must have settled — its entries feed the augmented child PATH, which
   // is part of the mount config hash. Resolving before it settles would hash a
   // half-built PATH and remount every MCP plugin a second time once it lands.
-  // The probe is one-shot, never throws, and is warm in practice because install()
-  // fires it in the background at startup.
+  // The probe is one-shot and never throws. It runs only for stdio plugins — a
+  // streamable-http transport never spawns a shell, so it must not pay for (or be
+  // delayed by) shell probes either (review round 1).
   async function resolveMcpRuntimeConfigReady(pluginId, mcp) {
-    await refreshUserPathDirs().catch(() => {})
+    if (mcp?.transport !== 'streamable-http') {
+      const probe = typeof rt.config.mcpLoginShellProbe === 'function' ? rt.config.mcpLoginShellProbe : undefined
+      await refreshUserPathDirs(probe ? { probe } : {}).catch(() => {})
+    }
     return resolveMcpRuntimeConfig(pluginId, mcp)
   }
 

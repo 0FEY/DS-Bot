@@ -26,13 +26,41 @@
 // Everything here is additive: the parent PATH order leads, extras are deduplicated
 // and appended, never replacing what the parent already has. Secret-bearing env is
 // irrelevant — only PATH composition happens in this module.
+//
+// Probe hygiene contract (review round 1): every child process spawned here runs
+// with a `sanitizePluginEnv`-scrubbed environment — never `discover.js`'s agent-CLI
+// `cleanEnv()`, which would inject agent-specific search dirs into PATH and leak
+// credential-shaped variables (`AWS_*`, `GITHUB_TOKEN`, `NPM_TOKEN`, `SSH_AUTH_SOCK`,
+// `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) into whatever the user's login shell executes.
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, dirname, join } from 'node:path'
+import { basename, delimiter, dirname, join } from 'node:path'
 import { runProbeCommand } from '../local-agents/discover.js'
+import { sanitizePluginEnv } from './env.js'
 
 const LOGIN_PROBE_TIMEOUT_MS = 5_000
 const MAX_EXTRA_DIRS = 128
+
+// Unique sentinels bracketing the PATH output: login shells may echo profile noise,
+// greetings, or command echoes onto stdout (broken `echo` in ~/.zshrc, fish greeting,
+// keychain output). Only the slice between the LAST start marker and its matching
+// end marker is trusted; everything else is discarded.
+export const LOGIN_PATH_START = '__DSB_PATH_START__'
+export const LOGIN_PATH_END = '__DSB_PATH_END__'
+
+// The probe command intentionally never interpolates `$PATH` in POSIX shells:
+// fish expands list variables element-wise without separators (`printf %s "$PATH"`
+// concatenates entries into garbage), so a uniform external-printer approach keeps
+// every shell honest. fish gets its own `(string join : -- $PATH)` form because
+// `/usr/bin/printenv` does not understand fish syntax and POSIX shells lack
+// fish's `string` builtin. The trailing `echo` guarantees a newline before the end
+// marker even when the printer omits one (GNU coreutils `printenv PATH` behavior).
+function loginPathCommand(shell) {
+  if (typeof shell === 'string' && basename(shell) === 'fish') {
+    return `echo ${LOGIN_PATH_START}; string join : -- $PATH; echo; echo ${LOGIN_PATH_END}`
+  }
+  return `echo ${LOGIN_PATH_START}; /usr/bin/printenv PATH; echo; echo ${LOGIN_PATH_END}`
+}
 
 // Well-known install folders checked with existsSync, mirroring the user-facing
 // subset of the local-agent search list (agent-CLI-specific folders deliberately excluded).
@@ -68,20 +96,87 @@ function nodeRuntimeDir({ execPath = process.execPath, platform = process.platfo
   return names.some(name => exists(join(dir, name))) ? dir : null
 }
 
-// `$SHELL -l -c 'printf %s "$PATH"'` output, split into clean directory entries.
-// Exported for tests; the split is delimiter-aware because POSIX shells speak `:`.
+// Extract the trusted PATH slice out of raw probe stdout: the content between the
+// LAST start sentinel and the first end sentinel that follows it. Profile noise
+// before the last start marker (including any spurious earlier marker a profile
+// happens to echo) is discarded; output without the bracket pair yields null and
+// contributes no directories at all — a partial parse of noisy output is worse
+// than none because garbage lines can concatenate into phantom directories.
+export function extractLoginPathSlice(raw) {
+  const text = String(raw ?? '')
+  const start = text.lastIndexOf(LOGIN_PATH_START)
+  if (start === -1) return null
+  const rest = text.slice(start + LOGIN_PATH_START.length)
+  const end = rest.indexOf(LOGIN_PATH_END)
+  if (end === -1) return null
+  return rest.slice(0, end)
+}
+
+// Login-shell probe output, split into clean directory entries. Input must be the
+// sentinel-bracketed raw stdout of the probe command; entries containing control
+// characters (`\r`, `\n`, `\0`) are rejected because a real directory never carries
+// them and their presence means noise leaked inside the bracket. Exported for tests;
+// the split is delimiter-aware because POSIX shells speak `:`.
 export function parseLoginPathOutput(text, { delim = delimiter, max = MAX_EXTRA_DIRS } = {}) {
+  const slice = extractLoginPathSlice(text)
+  if (slice === null) return []
   return [...new Set(
-    String(text ?? '')
+    slice
       .split(delim)
       .map(entry => entry.trim())
-      .filter(entry => entry.startsWith('/') || /^[A-Za-z]:[\\/]/.test(entry)),
+      .filter(entry => (entry.startsWith('/') || /^[A-Za-z]:[\\/]/.test(entry))
+        && !entry.includes('\r') && !entry.includes('\n') && !entry.includes('\0')),
   )].slice(0, max)
 }
 
-async function defaultProbe(file, args) {
-  const result = await runProbeCommand(file, args, { timeoutMs: LOGIN_PROBE_TIMEOUT_MS })
+// The environment every probe child spawned from this module runs with: the plugin
+// env contract's allowlist applied to the parent process env. This never inherits
+// `discover.js`'s agent-CLI environment — its PATH would inject agent search dirs
+// and its copy of the parent env would carry credential-shaped variables into the
+// user's login shell startup and npm. `pathOverride` replaces any inherited PATH
+// spelling case-insensitively so the child sees exactly one composed PATH.
+export function pluginProbeEnv({ baseEnv = process.env, pathOverride } = {}) {
+  const env = sanitizePluginEnv(baseEnv)
+  if (typeof pathOverride === 'string') {
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === 'PATH') delete env[key]
+    }
+    env.PATH = pathOverride
+  }
+  return env
+}
+
+async function defaultProbe(file, args, { env } = {}) {
+  const result = await runProbeCommand(file, args, {
+    timeoutMs: LOGIN_PROBE_TIMEOUT_MS,
+    env: env ?? pluginProbeEnv(),
+  })
   return result.ok ? result.stdout : undefined
+}
+
+// Last non-empty line of a probe's stdout: `npm prefix -g` prints exactly one line,
+// but a noisy npmrc script or shell wrapper can prepend junk.
+function lastMeaningfulLine(raw) {
+  const lines = String(raw ?? '').split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  return lines.at(-1)
+}
+
+// True when `npm` exists in one of the candidate PATH directories. Existence-only
+// (not X_OK): npm resolution is best-effort and the actual spawn reports its own
+// failure — the check exists so no useless child process is spawned when npm is
+// clearly absent, and so a prefix probe never runs against an uncomposed PATH.
+function npmExistsOnPath(pathValue, { platform, exists }) {
+  const sep = platform === 'win32' ? ';' : ':'
+  const names = platform === 'win32' ? ['npm.cmd', 'npm.exe', 'npm'] : ['npm']
+  for (const dir of String(pathValue ?? '').split(sep)) {
+    if (!dir) continue
+    for (const name of names) {
+      try {
+        if (exists(join(dir, name))) return true
+      } catch { /* skip unreadable entries */ }
+    }
+  }
+  return false
 }
 
 // Module-level frozen result of the one-time login-shell probe. Frozen forever once
@@ -95,45 +190,89 @@ let probeInflight = null
  * Resolve the login shell's PATH entries once per process. The probe never throws:
  * a hung or missing shell yields an empty list, and the well-known fallbacks still
  * cover Homebrew and version managers. Pass `probe` in tests to bypass the real
- * shell; a custom probe is neither cached nor shared.
+ * shell; a custom probe is neither cached nor shared. The probe runs strictly in
+ * sequence: login shell first, then `npm prefix -g` against the candidate PATH
+ * composed from the login result plus the parent PATH — never concurrently with a
+ * PATH that does not yet know where npm lives.
  */
-export async function refreshUserPathDirs({ probe, shell = process.env.SHELL || '/bin/sh' } = {}) {
+export async function refreshUserPathDirs({
+  probe,
+  shell = process.env.SHELL || '/bin/sh',
+  env = process.env,
+  platform = process.platform,
+  exists = existsSync,
+  execPath = process.execPath,
+  home = homedir(),
+} = {}) {
   if (typeof probe === 'function') {
     const out = []
-    const loginOut = await probe(shell, ['-l', '-c', 'printf %s "$PATH"']).catch(() => undefined)
-    if (typeof loginOut === 'string') out.push(...parseLoginPathOutput(loginOut))
-    const prefix = await probe('npm', ['prefix', '-g']).catch(() => undefined)
-    if (typeof prefix === 'string' && prefix.trim()) {
-      const npmBin = join(prefix.trim(), 'bin')
-      if (!out.includes(npmBin)) out.push(npmBin)
+    const loginOut = await probe(shell, ['-l', '-c', loginPathCommand(shell)]).catch(() => undefined)
+    const loginDirs = typeof loginOut === 'string' ? parseLoginPathOutput(loginOut) : []
+    if (loginDirs.length > 0) out.push(...loginDirs)
+    const parentKey = pathKeyOf(env)
+    const parentPath = typeof env?.[parentKey] === 'string' ? env[parentKey] : ''
+    const runtimeDir = nodeRuntimeDir({ execPath, platform, exists })
+    const candidate = buildChildPath(parentPath, {
+      extraDirs: [
+        ...loginDirs,
+        ...(runtimeDir !== null ? [runtimeDir] : []),
+        ...wellKnownDirs({ home, platform, env, exists }),
+      ],
+      delim: platform === 'win32' ? ';' : ':',
+    })
+    if (npmExistsOnPath(candidate, { platform, exists })) {
+      const prefix = await probe('npm', ['prefix', '-g'], { env: pluginProbeEnv({ baseEnv: env, pathOverride: candidate }) }).catch(() => undefined)
+      const line = typeof prefix === 'string' ? lastMeaningfulLine(prefix) : undefined
+      if (line) {
+        const npmBin = platform === 'win32' ? line : join(line, 'bin')
+        if (!out.includes(npmBin)) out.push(npmBin)
+      }
     }
     return [...new Set(out)]
   }
   if (frozenLoginDirs !== null) return frozenLoginDirs
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     frozenLoginDirs = []
     return frozenLoginDirs
   }
   probeInflight ??= (async () => {
-    // The two probes are independent: the login shell knows nvm/fnm/asdf/mise,
-    // npm knows its own global prefix even when the shell init never exported it.
-    const [loginOut, prefix] = await Promise.all([
-      defaultProbe(shell, ['-l', '-c', 'printf %s "$PATH"']),
-      // `npm bin -g` is gone since npm 9; the prefix holds the bin folder.
-      defaultProbe('npm', ['prefix', '-g']),
-    ])
+    const baseEnv = pluginProbeEnv()
     const out = []
+    // Step 1: the login shell knows nvm/fnm/asdf/mise. Bracketed output parsing
+    // discards profile noise, and fish gets a list-aware command.
+    const loginOut = await defaultProbe(shell, ['-l', '-c', loginPathCommand(shell)], { env: baseEnv })
+    const loginDirs = []
     if (typeof loginOut === 'string') {
-      // Entries that do not exist are useless for resolution and drop out here —
-      // including the single concatenated garbage line a fish login shell produces
-      // for `printf %s "$PATH"` (fish expands the list without a separator).
       for (const dir of parseLoginPathOutput(loginOut)) {
-        if (existsSync(dir)) out.push(dir)
+        if (existsSync(dir)) {
+          loginDirs.push(dir)
+          out.push(dir)
+        }
       }
     }
-    if (typeof prefix === 'string' && prefix.trim()) {
-      const npmBin = join(prefix.trim(), 'bin')
-      if (!out.includes(npmBin) && existsSync(npmBin)) out.push(npmBin)
+    // Step 2: only after the login result is in, compose the candidate PATH
+    // (parent + login entries + runtime/well-known dirs) and probe npm's global
+    // prefix against THAT — the sparse launchd PATH alone rarely carries npm.
+    const parentKey = pathKeyOf(process.env)
+    const parentPath = typeof process.env?.[parentKey] === 'string' ? process.env[parentKey] : ''
+    const runtimeDir = nodeRuntimeDir()
+    const candidate = buildChildPath(parentPath, {
+      extraDirs: [
+        ...loginDirs,
+        ...(runtimeDir !== null ? [runtimeDir] : []),
+        ...wellKnownDirs(),
+      ],
+      delim: ':',
+    })
+    if (npmExistsOnPath(candidate, { platform, exists: existsSync })) {
+      const prefix = await defaultProbe('npm', ['prefix', '-g'], {
+        env: pluginProbeEnv({ pathOverride: candidate }),
+      })
+      const line = typeof prefix === 'string' ? lastMeaningfulLine(prefix) : undefined
+      if (line) {
+        const npmBin = join(line, 'bin')
+        if (!out.includes(npmBin) && existsSync(npmBin)) out.push(npmBin)
+      }
     }
     frozenLoginDirs = [...new Set(out)]
     return frozenLoginDirs
@@ -190,13 +329,15 @@ export function pathKeyOf(env) {
  * The explicit PATH entry for a plugin child's env config, given the base env the
  * host would otherwise pass. Returns `{ key, value }` — `key` preserves the parent
  * spelling (`Path` on Windows) so the merged child env carries exactly one PATH.
+ * The default extra dirs and the separator both follow the TARGET platform, so a
+ * win32 child path is always `;`-joined even when computed from a POSIX host test.
  */
 export function childPathEntry(env = process.env, {
-  extraDirs = userPathDirs({ env }),
+  extraDirs = userPathDirs({ env, platform }),
   platform = process.platform,
 } = {}) {
   const isWin = platform === 'win32'
-  const delim = isWin ? ';' : delimiter
+  const delim = isWin ? ';' : ':'
   const key = pathKeyOf(env)
   const parentValue = env && typeof env === 'object' && typeof env[key] === 'string' ? env[key] : ''
   return { key, value: buildChildPath(parentValue, { extraDirs, delim }) }
