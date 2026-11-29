@@ -238,20 +238,24 @@ export function install(rt) {
     return rest.trim()
   }
 
-  const formatAdmissionConflict = (conflict, fallbackTargetName) => {
+  const formatAdmissionConflict = (conflict, fallbackTargetName, viewerBotId) => {
     if (conflict?.kind === 'duplicate_goal') {
       const work = conflict.existingWork
-      const ownerName = rt.botOf(work?.botId)?.name ?? fallbackTargetName ?? work?.botId ?? 'another Bot'
-      const ref = work?.workRef ? `work #${work.workRef}` : (work?.workId ? `work ${work.workId}` : 'active work')
-      return `Not sent: ${ownerName} is already executing this task (${ref}). Wait for it to finish or cancel it before delegating again.`
+      const ownerBot = work?.botId ? rt.botOf(work.botId) : undefined
+      const hidden = ownerBot?.private === true && ownerBot.id !== viewerBotId
+      const ownerName = hidden ? 'another Bot' : (ownerBot?.name ?? fallbackTargetName ?? work?.botId ?? 'another Bot')
+      const ref = hidden ? '' : (work?.workRef ? ` (work #${work.workRef})` : (work?.workId ? ` (work ${work.workId})` : ' (active work)'))
+      return `Not sent: ${ownerName} is already executing this task${ref}. Wait for it to finish or cancel it before delegating again.`
     }
     const claim = conflict?.claim
-    const ownerName = rt.botOf(claim?.botId)?.name ?? claim?.botId ?? 'another Bot'
-    const ref = claim?.workRef ? ` (work #${claim.workRef})` : (claim?.workId ? ` (work ${claim.workId})` : '')
+    const ownerBot = claim?.botId ? rt.botOf(claim.botId) : undefined
+    const hidden = ownerBot?.private === true && ownerBot.id !== viewerBotId
+    const ownerName = hidden ? 'another Bot' : (ownerBot?.name ?? claim?.botId ?? 'another Bot')
+    const ref = hidden ? '' : (claim?.workRef ? ` (work #${claim.workRef})` : (claim?.workId ? ` (work ${claim.workId})` : ''))
     return `Not sent: task claim "${conflict?.claimKey ?? claim?.claimKey}" is already held by ${ownerName}${ref}. Do not start duplicate work on the same task.`
   }
 
-  const formatAdmissionError = (error, fallbackTargetName) => {
+  const formatAdmissionError = (error, fallbackTargetName, viewerBotId) => {
     if (error?.code === 'coordination/duplicate_goal') {
       return formatAdmissionConflict({
         kind: 'duplicate_goal',
@@ -260,7 +264,7 @@ export function install(rt) {
           workRef: error.details?.existingWorkRef,
           workId: error.details?.existingWorkId,
         },
-      }, fallbackTargetName)
+      }, fallbackTargetName, viewerBotId)
     }
     if (error?.code === 'coordination/claim_conflict') {
       return formatAdmissionConflict({
@@ -272,7 +276,7 @@ export function install(rt) {
           workRef: error.details?.ownerWorkRef,
           workId: error.details?.ownerWorkId,
         },
-      }, fallbackTargetName)
+      }, fallbackTargetName, viewerBotId)
     }
     return undefined
   }
@@ -286,7 +290,7 @@ export function install(rt) {
     const cleanGoal = stripLeadingTargetMentions(message, everyone)
     if (writableCoordDb() && cleanGoal !== '') {
       const conflict = rt.coordDb.findAdmissionConflict?.({ botId: target.id, goal: cleanGoal, parentWorkId })
-      if (conflict !== undefined) refuse(formatAdmissionConflict(conflict, target.name))
+      if (conflict !== undefined) refuse(formatAdmissionConflict(conflict, target.name, sender.id))
     }
     const alreadyCalls = mentionSpans(message, everyone).some(span => !span.all && span.bot?.id === target.id)
     const posted = await rt.postToRoom(room, sender, alreadyCalls ? message : `${call} ${message}`, {
@@ -302,7 +306,7 @@ export function install(rt) {
       route: { ...roomRequest([target.id]), expectsResult: true, ...(follows ? { follows } : {}) },
     })
     if (posted?.duplicate === true) {
-      refuse(formatAdmissionError(posted.error, target.name) ?? `Not sent: ${target.name} is already executing this task.`)
+      refuse(formatAdmissionError(posted.error, target.name, sender.id) ?? `Not sent: ${target.name} is already executing this task.`)
     }
     if (posted?.paused === true) {
       return `Paused in "${room.name}": no progress detected on this chain. The call to ${target.name} waits until the user continues or writes in the group.`
@@ -549,7 +553,7 @@ export function install(rt) {
           if (request !== undefined) request.unsent = true
           refuse(`Not sent: privacy boundary prevents delegating this work to ${target.name}.`)
         }
-        const admissionMsg = formatAdmissionError(error, target.name)
+        const admissionMsg = formatAdmissionError(error, target.name, sender.id)
         if (admissionMsg !== undefined) {
           if (request !== undefined) request.unsent = true
           refuse(admissionMsg)
@@ -1009,7 +1013,7 @@ export function install(rt) {
         ...(typeof args.note === 'string' && args.note.trim() !== '' ? { note: args.note.trim() } : {}),
       })
       if (res.conflict) {
-        refuse(formatAdmissionConflict({ kind: 'claim_conflict', claimKey: res.claim.claimKey, claim: res.claim }))
+        refuse(formatAdmissionConflict({ kind: 'claim_conflict', claimKey: res.claim.claimKey, claim: res.claim }, undefined, sender.id))
       }
       if (res.alreadyHeld) {
         return `Task claim "${res.claim.claimKey}" is already held by this work.`
@@ -1690,7 +1694,7 @@ export function install(rt) {
       if (cleanPostGoal !== '' && writableCoordDb()) {
         for (const botId of named) {
           const conflict = rt.coordDb.findAdmissionConflict?.({ botId, goal: cleanPostGoal, parentWorkId })
-          if (conflict !== undefined) refuse(formatAdmissionConflict(conflict, rt.botOf(botId)?.name))
+          if (conflict !== undefined) refuse(formatAdmissionConflict(conflict, rt.botOf(botId)?.name, sender.id))
         }
       }
 
@@ -1725,7 +1729,7 @@ export function install(rt) {
       }
       if (posted?.duplicate === true) {
         if (reportId !== undefined) rt.dropRoomReport?.(reportId)
-        refuse(formatAdmissionError(posted.error, posted.target?.name) ?? 'Not sent: this task is already being executed.')
+        refuse(formatAdmissionError(posted.error, posted.target?.name, sender.id) ?? 'Not sent: this task is already being executed.')
       }
       if (member && named.length === 0) return `Posted in "${room.name}", where the user and its members read it. Nobody answers it: your post only calls the members you name with @Name.`
       if (notice) return `Posted in "${room.name}" as a notice. Nobody answers it.`
