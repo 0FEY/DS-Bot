@@ -33,6 +33,7 @@ import {
 } from './constants.js'
 import { searchGroupBook } from './group-search.js'
 import { parseBook } from './ledger.js'
+import { serviceOf } from './services.js'
 import {
   addressedMembers,
   classifyBotGroupSpeech,
@@ -3912,9 +3913,20 @@ export function install(rt) {
     const subRunning = sessionId !== undefined && rt.hasSubagents?.(sessionId) === true
     const taskRunning = rt.hasRoomTasks?.(roomId, botId) === true
     const hasOpenWork = listActiveRoomWorks(roomId, { botId }).length > 0
-    if (room === undefined || member === undefined || (!turnRunning && !subRunning && !taskRunning && !hasOpenWork)) return false
+    const runningJobs = sessionId !== undefined ? (rt.runningJobs?.(sessionId) ?? []) : []
+    const jobsRunning = runningJobs.length > 0
+    const approvalsPending = sessionId !== undefined && rt.waitsForApproval?.(sessionId) === true
+    if (room === undefined || member === undefined || (!turnRunning && !subRunning && !taskRunning && !hasOpenWork && !jobsRunning && !approvalsPending)) return false
     clearPresented(room.id, botId)
-    if (sessionId !== undefined) await rt.stopSubagents?.(sessionId)
+    if (sessionId !== undefined) {
+      rt.cancelApprovals?.(sessionId)
+      rt.cancelApprovalReviews?.({ botId, roomId: room.id })
+      const jobs = serviceOf(ctx, 'jobs')
+      for (const job of runningJobs) {
+        try { await jobs?.kill?.(job.id, sessionId, 'stopped in group') } catch { /* already ended */ }
+      }
+      await rt.stopSubagents?.(sessionId)
+    }
     if (taskRunning) await rt.stopMemberRoomTasks?.(roomId, botId, 'stopped in group')
     if (turnRunning && sessionId !== undefined) {
       const agent = await rt.resolveAgent(sessionId)

@@ -5340,3 +5340,27 @@ test('startup settleRoomBatches recovers completed cold delivery and keeps paren
     await settle(() => r() !== undefined)
   }
 })
+
+test('stopMemberWork and stopRoomWork kill running background shell jobs and cancel pending approvals', async (t) => {
+  const killed = []
+  let jobs = [{ id: 'bg-job-1', status: 'running' }]
+  const fakeJobs = {
+    list: (sessionId) => (sessionId === 'gb' ? jobs : []),
+    kill: async (jobId, owner, reason) => {
+      killed.push({ jobId, owner, reason })
+      jobs = jobs.map(j => (j.id === jobId ? { ...j, status: 'killed' } : j))
+    },
+  }
+  const host = await start(t, { mode: 'open' }, { jobs: fakeJobs })
+
+  const stoppedSingle = await rt.stopMemberWork('r1', 'b')
+  assert.equal(stoppedSingle, true)
+  assert.deepEqual(killed, [{ jobId: 'bg-job-1', owner: 'gb', reason: 'stopped in group' }])
+
+  jobs = [{ id: 'bg-job-2', status: 'running' }]
+  rt.live.set('gb', { turn: 1 })
+  const stoppedRoom = await host.call('stop-room-work', { roomId: 'r1' })
+  assert.equal(stoppedRoom.ok, true)
+  assert.equal(stoppedRoom.value, true)
+  assert.equal(killed.some(k => k.jobId === 'bg-job-2' && k.owner === 'gb'), true)
+})
