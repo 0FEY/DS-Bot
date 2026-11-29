@@ -151,6 +151,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.engines = new Map()   // route -> engine driver
     this.live = new Map()      // sessionId -> live session
     this.modelCache = new Map()
+    this.modelCatalogCwds = new Map()
     this.nextModelEpoch = 0
     this.globalModelEpoch = 0
     this.modelEpochs = new Map() // route -> monotonic epoch for modelCache writes
@@ -209,11 +210,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     return next
   }
 
-  recordDiscoveredModels(route, models, { epoch } = {}) {
+  recordDiscoveredModels(route, models, { epoch, cwd } = {}) {
     const current = this.modelEpochOf(route)
     if (epoch !== undefined && epoch !== current) return false
+    const scoped = this.specOf(route)?.modelScopedThoughtLevels
+    const sameWorkspace = cwd === undefined || cwd === this.modelCatalogCwds.get(route)
+    if (scoped && cwd !== undefined) this.modelCatalogCwds.set(route, cwd)
     // An OpenCode session only knows its own levels; its update cannot replace a catalog probe.
-    if (epoch === undefined && !(this.probes.has(route) && this.specOf(route)?.modelScopedThoughtLevels)) {
+    if (epoch === undefined && !(scoped && sameWorkspace && this.probes.has(route))) {
       this.bumpModelEpoch(route)
       this.probes.delete(route)
     }
@@ -236,12 +240,13 @@ export class LocalAgentAdapter extends LlmAdapter {
   async probeModels(route) {
     const spec = this.specOf(route)
     if (spec === undefined) return []
-    if (this.modelCache.has(route) && (!spec.modelScopedThoughtLevels || this.engines.get(route)?.hasProbedThoughtOptions())) return this.listModels(route)
+    const workspace = this.modelCatalogCwds.get(route)
+    if (this.modelCache.has(route) && (!spec.modelScopedThoughtLevels || this.engines.get(route)?.hasProbedThoughtOptions(workspace))) return this.listModels(route)
     const epoch = this.modelEpochOf(route)
     let entry = this.probes.get(route)
     if (entry === undefined || entry.epoch !== epoch) {
       entry = { epoch, promise: undefined }
-      entry.promise = this.askModels(route, epoch).finally(() => {
+      entry.promise = this.askModels(route, epoch, workspace).finally(() => {
         if (this.probes.get(route) === entry) this.probes.delete(route)
       })
       this.probes.set(route, entry)
@@ -254,18 +259,18 @@ export class LocalAgentAdapter extends LlmAdapter {
     return this.listModels(route)
   }
 
-  async askModels(route, epoch = this.modelEpochOf(route)) {
+  async askModels(route, epoch = this.modelEpochOf(route), workspace) {
     const engine = this.engine(route)
     const token = { route, engine, epoch }
-    const cwd = this.deps.probeCwd()
+    const cwd = workspace ?? this.deps.probeCwd()
     this.activeProbes.add(token)
     try {
-      const models = await engine.listModels({ cwd, mcp: undefined })
+      const models = await engine.listModels({ cwd, mcp: undefined, workspace })
       this.recordDiscoveredModels(route, models, { epoch })
     } catch { /* the menu still has the CLI's default */ } finally {
       this.activeProbes.delete(token)
       if (!this.engineInUse(engine, token)) await engine.close?.({ forceKillAfterMs: PROBE_FORCE_KILL_AFTER_MS }).catch(() => {})
-      await cleanupProbeDir(cwd)
+      if (workspace === undefined) await cleanupProbeDir(cwd)
     }
   }
 
@@ -273,11 +278,13 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (route === undefined) {
       this.globalModelEpoch = ++this.nextModelEpoch
       this.modelCache.clear()
+      this.modelCatalogCwds.clear()
       this.probes.clear()
       for (const engine of this.engines.values()) engine.invalidateListed?.()
     } else {
       this.bumpModelEpoch(route)
       this.modelCache.delete(route)
+      this.modelCatalogCwds.delete(route)
       this.probes.delete(route)
       this.engines.get(route)?.invalidateListed?.()
     }
@@ -569,7 +576,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // except where it reported during the compaction itself (Codex).
   observe(live, event) {
     if (event?.type === 'models') {
-      if (Array.isArray(event.models) && event.models.length > 0) this.recordDiscoveredModels(live.route, event.models)
+      if (Array.isArray(event.models) && event.models.length > 0) this.recordDiscoveredModels(live.route, event.models, { cwd: live.cwd })
       return
     }
     if (event?.type === 'effort') {
@@ -1132,7 +1139,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.effort = live.engineSession.effort
       }
       const discovered = live.engine.discoveredModels?.(live.engineSession)
-      if (Array.isArray(discovered) && discovered.length > 0) this.recordDiscoveredModels(live.route, discovered)
+      if (Array.isArray(discovered) && discovered.length > 0) this.recordDiscoveredModels(live.route, discovered, { cwd: live.cwd })
       live.started = true
       // The session's events feed this Session's queue: a call from any engine
       // kind reaches drain() through live.next().

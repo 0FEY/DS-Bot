@@ -59,6 +59,7 @@ const emitConfigUpdate = process.argv.includes('--emit-config-update')
 // fake-small having no xhigh, like grok-4.5.
 const grokThoughts = process.argv.includes('--grok-thoughts')
 const opencodeThoughts = process.argv.includes('--opencode-thoughts')
+const opencodeWorkspace = process.argv.find(arg => arg.startsWith('--opencode-workspace='))?.slice('--opencode-workspace='.length)
 // Marks each emitted config_option_update so a test can wait for it exactly.
 const noticeFile = process.argv.find(arg => arg.startsWith('--notice-file='))?.slice('--notice-file='.length)
 const modelResetsThought = process.argv.includes('--model-resets-thought')
@@ -136,8 +137,8 @@ const fail = (id, message) => send({ jsonrpc: '2.0', id, error: { code: -32601, 
 const update = (sessionId, update) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } })
 const modeOption = mode => ({ id: 'mode', category: 'mode', name: 'Mode', currentValue: mode, options: MODES.map(value => ({ value, name: value })) })
 const opencodeConfigOptions = session => [
-  { id: 'model', category: 'model', currentValue: session.model ?? 'fake-small', options: [{ value: 'fake-small', name: 'Fake Small' }, { value: 'fake-large', name: 'Fake Large' }] },
-  ...(session.model === 'fake-large' ? [{ id: 'effort', category: 'thought_level', currentValue: 'low', options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }, { value: 'max', name: 'Max' }] }] : []),
+  { id: 'model', category: 'model', currentValue: session.model ?? 'fake-small', options: [{ value: 'fake-small', name: 'Fake Small' }, { value: 'fake-large', name: 'Fake Large' }, ...(session.workspace ? [{ value: 'project/model', name: 'Project Model' }] : [])] },
+  ...(['fake-large', 'project/model'].includes(session.model) ? [{ id: 'effort', category: 'thought_level', currentValue: 'low', options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }, { value: 'max', name: 'Max' }] }] : []),
   modeOption(session.mode),
 ]
 // The CLI switches itself to its most permissive mode and says so.
@@ -460,6 +461,7 @@ process.stdin.on('data', (chunk) => {
         }
         const defaultThought = String(params.cwd ?? '').includes('low-ws') ? 'low' : 'medium'
         const session = { id: `acp-${++nextId}`, mcp: undefined, mode: MODES[0], thoughtLevel: defaultThought, ...(legacyModels ? { model: 'legacy-std' } : {}), ...(agyCatalog ? { model: 'fake-large' } : {}) }
+        if (opencodeWorkspace !== undefined && params.cwd === opencodeWorkspace) session.workspace = true
         if (server !== undefined) {
           session.mcp = server.command !== undefined
             ? { command: server.command, args: server.args ?? [], env: server.env }
@@ -535,7 +537,8 @@ process.stdin.on('data', (chunk) => {
           fail(id, 'Method not found')
           break
         }
-        if (params.configId === 'model' && (legacyModels || !(agyCatalog ? agyModelIds : ['fake-large', 'fake-small']).includes(params.value))) fail(id, `unknown model ${params.value}`)
+        if (params.configId === 'model' && (legacyModels || !(agyCatalog ? agyModelIds : ['fake-large', 'fake-small']).includes(params.value))
+          && !(opencodeThoughts && sessions.get(params.sessionId)?.workspace && params.value === 'project/model')) fail(id, `unknown model ${params.value}`)
         else if (params.configId === 'mode' && !MODES.includes(params.value)) { refusedModes++; fail(id, 'Invalid params') }
         else if (params.configId === 'thought_level' && !['low', 'medium', 'high', 'xhigh'].includes(params.value)) fail(id, `unknown thought_level ${params.value}`)
         else {

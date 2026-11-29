@@ -908,7 +908,10 @@ export class AcpEngine {
     // listing is additive either way and losing it would re-degrade notices.
     const preRefresh = epoch !== undefined && epoch.invalidate !== this.catalog.invalidateEpoch
     if (preRefresh) return this.listed
-    if (reply?.modelThoughtOptions !== undefined) this.catalog.modelThoughtOptions = reply.modelThoughtOptions
+    if (reply?.modelThoughtOptions !== undefined) {
+      this.catalog.modelThoughtOptions = reply.modelThoughtOptions
+      this.catalog.modelThoughtWorkspace = reply.modelThoughtWorkspace
+    }
     const stale = epoch !== undefined && epoch.write !== this.catalog.writeEpoch
     const configOptions = !stale && Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 ? reply.configOptions : undefined
     if (configOptionsOf(configOptions ?? [], 'model') !== undefined) this.hasModelConfig = true
@@ -956,8 +959,8 @@ export class AcpEngine {
     })
   }
 
-  hasProbedThoughtOptions() {
-    return this.catalog.modelThoughtOptions !== undefined
+  hasProbedThoughtOptions(workspace) {
+    return this.catalog.modelThoughtOptions !== undefined && this.catalog.modelThoughtWorkspace === workspace
   }
 
   async probeThoughtOptions(peer, reply) {
@@ -1022,7 +1025,7 @@ export class AcpEngine {
   }
 
   // Models (and per-model thinking levels) the agent advertises on a probe session.
-  async listModels({ cwd, mcp }) {
+  async listModels({ cwd, mcp, workspace }) {
     const epoch = this.catalogEpoch()
     const fresherModels = () => this.modelsFromListing({ configOptions: this.listed.configOptions, models: { availableModels: this.listed.models } })
     if (this.engine.cwdPerProcess) {
@@ -1090,6 +1093,7 @@ export class AcpEngine {
     this.probeWorkers.add(temp)
     try {
       const probe = await temp.probeOnOwnPeer({ cwd, mcp, probe: true })
+      probe.modelThoughtWorkspace = workspace
       const stale = !this.catalogEpochMatches(epoch)
       this.remember(probe, { epoch })
       if (!stale) {

@@ -2318,6 +2318,21 @@ test('an OpenCode live catalog still probes levels for unselected models', async
   assert.equal(engine.sessions.size, 1)
 })
 
+test('the OpenCode picker keeps workspace models from the live catalog', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const adapter = makeAdapter({ cwdFor: async () => cwd, acpArgs: ['--opencode-thoughts', `--opencode-workspace=${cwd}`] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true })
+  })
+  const provider = 'local-opencode'
+  await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider })))
+  assert.ok((await adapter.listModels(provider)).some(model => model.id === 'project/model'))
+  const projectModel = (await adapter.probeModels(provider)).find(model => model.id === 'project/model')
+  assert.ok(projectModel, 'the picker must not replace the workspace catalog with the global catalog')
+  assert.deepEqual(projectModel.reasoning.efforts.map(effort => effort.id), ['low', 'high', 'max'])
+})
+
 test('the loopback bridge carries the DSH schedule tools alongside the team tools', async (t) => {
   const ctx = fakeContext()
   // A custom agent holds its route whether or not a CLI is on this machine, so the
