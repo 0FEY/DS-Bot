@@ -225,6 +225,34 @@ test('a private Bot has a folder that no other folder is in or around', async (t
   assert.equal(state().bots.b.workDir, project)
 })
 
+test('create_bot checks folder privacy before asking OpenCode for models', async (t) => {
+  const { rt, diary, project, tool, run, stop } = await start({ services: { approval: fakeApproval() } })
+  t.after(stop)
+  const probed = []
+  const catalog = rt.catalog
+  let catalogReads = 0
+  rt.catalog = (...args) => { catalogReads += 1; return catalog(...args) }
+  rt.isLocalAgentAvailable = () => true
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    probed.push(cwd)
+    return Promise.resolve([{ id: cwd === diary ? 'private-project/model' : 'open-project/model' }])
+  }
+  const details = { name: 'New Bot', role: 'R', instructions: '', work_dir: diary }
+  const args = { ...details, model: 'local-opencode/unavailable' }
+  assert.deepEqual(await run('create_bot', args, 'a'), { ran: true })
+
+  const denied = await tool('create_bot', args, 'a')
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model/)
+  assert.deepEqual(probed, [])
+  assert.match(await tool('create_bot', details, 'a'), CLOSED)
+  assert.equal(catalogReads, 0)
+
+  const allowed = await tool('create_bot', { ...args, work_dir: project }, 'a')
+  assert.match(allowed, /local-opencode\/open-project\/model/)
+  assert.deepEqual(probed, [project])
+})
+
 test('a member\'s folder pick in a group counts as that member\'s folder for a private Bot', async (t) => {
   const { rt, picked, diary, run, state, stop } = await start({ privateBot: false, memberPick: true })
   t.after(stop)

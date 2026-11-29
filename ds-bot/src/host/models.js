@@ -466,7 +466,8 @@ export function install(rt) {
       if (probed) dropCatalog()
       return ref
     }
-    throw new Error(`Model ${ref} is not available. Available models: ${served.map(entry => `${provider}/${entry.id}`).join(', ') || 'none'}`)
+    const available = scoped === undefined ? '' : ` Available models: ${served.map(entry => `${provider}/${entry.id}`).join(', ') || 'none'}`
+    throw new Error(`Model ${ref} is not available.${available}`)
   }
 
   // A full `provider/model` ref, or a model id or name that only one provider serves.
