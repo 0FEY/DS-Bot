@@ -16,6 +16,8 @@ const MCP_SERVER = 'dsbot'
 const AUTH_ERROR = /not signed in|not logged in|login required|unauthorized|authentication/i
 const TIMEOUT_ERROR = /timed out|timeout/i
 const CANCEL_ACK_TIMEOUT_MS = 3_000
+const MODEL_EFFORT_PROBE_REQUEST_MS = 5_000
+const MODEL_EFFORT_PROBE_BUDGET_MS = 20_000
 const BUNDLED_MCP_STDIO = join(dirname(fileURLToPath(import.meta.url)), 'mcp-stdio.js')
 
 const extractedBridges = new Map()
@@ -924,6 +926,8 @@ export class AcpEngine {
       if (configOptions !== undefined) this.listed.configOptions = configOptions
       if (modes !== undefined) this.listed.modes = modes
       if (models !== undefined) this.listed.models = unionById(this.listed.models, models)
+      const effortEvidence = liveModelEffortEvidence(configOptions)
+      if (effortEvidence !== undefined) this.listed.models = upsertModelEffortEvidence(this.listed.models, effortEvidence)
     }
     return this.listed
   }
@@ -950,11 +954,56 @@ export class AcpEngine {
     const peer = await this.ensure({ probe })
     const listing = this.probeModelsListing()
     const reply = await this.newSession(peer, { cwd, mcp })
+    let evidence = reply
     if (reply?.sessionId !== undefined) {
+      evidence = await this.probeModelEffortEvidence(peer, reply).catch(() => reply)
       this.commands.delete(reply.sessionId)
       if (this.caps.close) await peer.request('session/close', { sessionId: reply.sessionId }, { timeout: 15_000 }).catch(() => {})
     }
-    return mergeModelEvidence(reply, await listing)
+    return mergeModelEvidence(evidence, await listing)
+  }
+
+  // Some ACP agents expose `thought_level` only after the session leaves a
+  // non-reasoning default model (OpenCode). A cold probe cannot use that default
+  // snapshot as evidence for every model, so it walks the model select once on
+  // its temporary session and records what each target actually offers.
+  async probeModelEffortEvidence(peer, reply) {
+    const configOptions = reply?.configOptions ?? []
+    const modelOption = configOptionsOf(configOptions, 'model')
+    const thought = configOptionsOf(configOptions, 'thought_level')
+    if (hasModelSpecificEffortEvidence(reply, thought)) return reply
+    const candidates = []
+    const seen = new Set()
+    for (const entry of modelOption?.options ?? []) {
+      const id = optionValueOf(entry)
+      if (id === '' || seen.has(id)) continue
+      seen.add(id)
+      candidates.push({ id, name: optionNameOf(entry) })
+    }
+    if (candidates.length === 0 || reply?.sessionId === undefined) return reply
+
+    const evidence = []
+    const deadline = Date.now() + MODEL_EFFORT_PROBE_BUDGET_MS
+    for (const candidate of candidates) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      let options
+      try {
+        const switched = await peer.request('session/set_config_option', {
+          sessionId: reply.sessionId,
+          configId: modelOption?.id ?? 'model',
+          value: candidate.id,
+        }, { timeout: Math.min(MODEL_EFFORT_PROBE_REQUEST_MS, remaining) })
+        const switchedOptions = switched?.configOptions ?? []
+        const switchedModel = configOptionsOf(switchedOptions, 'model')
+        if (scalarValueOf(switchedModel?.currentValue) !== candidate.id) continue
+        options = configOptionsOf(switchedOptions, 'thought_level')?.options ?? []
+      } catch {
+        continue
+      }
+      evidence.push({ modelId: candidate.id, name: candidate.name, efforts: effortEvidenceOf(options) })
+    }
+    return evidence.length > 0 ? withModelEffortEvidence(reply, evidence) : reply
   }
 
   // Some CLIs advertise their catalog in two places at once: the ACP session reply
@@ -1080,14 +1129,94 @@ function acpPrompt(blocks) {
 const tierSuffixOf = (id, vocabulary) => vocabulary.find(token => id.endsWith(`-${token}`))
 
 const catalogEntryId = entry => String(entry?.modelId ?? entry?.id ?? entry?.value ?? entry?.name ?? '')
+const optionValueOf = entry => String(typeof entry === 'string' ? entry : entry?.id ?? entry?.value ?? entry?.name ?? '')
+const optionNameOf = entry => String(typeof entry === 'string' ? entry : entry?.name ?? entry?.label ?? optionValueOf(entry))
+const scalarValueOf = value => typeof value === 'string' ? value : String(value ?? '')
+
+function effortEvidenceOf(options = []) {
+  return options.map((entry) => {
+    const id = optionValueOf(entry).trim()
+    const name = optionNameOf(entry).trim()
+    return {
+      id,
+      name: name || id,
+      ...(typeof entry === 'object' && entry?.description ? { description: String(entry.description) } : {}),
+    }
+  }).filter(entry => entry.id !== '')
+}
+
+function upsertModelEffortEvidence(availableModels, { modelId, name, efforts }) {
+  const entries = [...availableModels]
+  const index = entries.findIndex(entry => catalogEntryId(entry) === modelId)
+  if (index === -1) {
+    entries.push({ modelId, name: name ?? modelId, _meta: { reasoningEfforts: efforts } })
+    return entries
+  }
+  const entry = entries[index]
+  entries[index] = { ...entry, _meta: { ...entry?._meta, reasoningEfforts: efforts } }
+  return entries
+}
+
+function withModelEffortEvidence(reply, evidence) {
+  let availableModels = [...(reply?.models?.availableModels ?? [])]
+  for (const item of evidence) availableModels = upsertModelEffortEvidence(availableModels, item)
+  return { ...reply, models: { ...reply?.models, availableModels } }
+}
+
+function hasModelSpecificEffortEvidence(reply, thought) {
+  const available = reply?.models?.availableModels ?? []
+  if (available.some(entry => Array.isArray(entry?._meta?.reasoningEfforts))) return true
+  const vocabulary = [...new Set([...EFFORT_ORDER, ...effortEvidenceOf(thought?.options ?? []).map(entry => entry.id)])]
+  const groups = new Map()
+  for (const entry of available) {
+    const id = catalogEntryId(entry)
+    const tier = tierSuffixOf(id, vocabulary)
+    if (tier === undefined || id.length <= tier.length + 1) continue
+    const baseId = id.slice(0, -(tier.length + 1))
+    const tiers = groups.get(baseId) ?? new Set()
+    tiers.add(tier)
+    groups.set(baseId, tiers)
+  }
+  return [...groups.values()].some(tiers => tiers.size >= 2)
+}
+
+function liveModelEffortEvidence(configOptions) {
+  const model = configOptionsOf(configOptions ?? [], 'model')
+  const thought = configOptionsOf(configOptions ?? [], 'thought_level')
+  const modelId = scalarValueOf(model?.currentValue).trim()
+  const efforts = effortEvidenceOf(thought?.options ?? [])
+  if (modelId === '' || efforts.length === 0) return undefined
+  const own = (model?.options ?? []).find(entry => optionValueOf(entry) === modelId)
+  return { modelId, name: optionNameOf(own ?? modelId), efforts }
+}
+
+function mergeCatalogEntry(previous, next) {
+  const nextMeta = next?._meta
+  if (!Object.prototype.hasOwnProperty.call(nextMeta ?? {}, 'reasoningEfforts')) return previous
+  return {
+    ...next,
+    ...previous,
+    _meta: {
+      ...nextMeta,
+      ...previous?._meta,
+      reasoningEfforts: nextMeta.reasoningEfforts,
+    },
+  }
+}
+
 function unionById(previous = [], next = []) {
-  const seen = new Set()
+  const indexes = new Map()
   const out = []
   for (const entry of [...previous, ...next]) {
     const id = catalogEntryId(entry)
-    if (id === '' || seen.has(id)) continue
-    seen.add(id)
-    out.push(entry)
+    if (id === '') continue
+    const index = indexes.get(id)
+    if (index === undefined) {
+      indexes.set(id, out.length)
+      out.push(entry)
+    } else {
+      out[index] = mergeCatalogEntry(out[index], entry)
+    }
   }
   return out
 }
