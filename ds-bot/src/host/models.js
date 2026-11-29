@@ -589,8 +589,12 @@ export function install(rt) {
     return cwd === undefined || cwd === fallback.cwd ? fallback : { cwd }
   }
 
-  async function botSessionRoute(bot, ref, sessionId, fallback) {
+  async function botSessionRoute(bot, ref, sessionId, fallback, destination) {
     const modelScope = await sessionModelScope(sessionId, fallback, ref)
+    if (destination !== undefined && modelScope.cwd !== destination.cwd) {
+      const models = workspaceModels(ref, modelScope)
+      if (models !== undefined && !(await models).some(entry => entry.id === splitRef(ref).model)) return undefined
+    }
     const effort = await desiredEffort(bot, ref, modelScope)
     return { route: { ...splitRef(ref), ...(effort === undefined ? {} : { reasoningEffort: effort }) }, modelScope }
   }
@@ -691,7 +695,7 @@ export function install(rt) {
   // model picker can move the Session without telling this plugin. `forceSessions` does
   // the same for the named Sessions only, which is how a retry touches nothing else
   // (#2002 review).
-  async function applyModel(bot, { force = false, forceSessions, syncGroups = true, modelScope = { cwd: bot.workDir } } = {}) {
+  async function applyModel(bot, { force = false, forceSessions, syncGroups = true, modelScope = { cwd: bot.workDir }, movingFolder = false } = {}) {
     if (llm() === undefined || readOnly()) return undefined
     const ref = await desiredModel(bot)
     if (ref === undefined) {
@@ -699,8 +703,9 @@ export function install(rt) {
       return ref
     }
     const currentChat = rt.chatOf?.(bot.id) ?? bot.sessionId ?? bot.id
-    const foreground = await botSessionRoute(bot, ref, currentChat, modelScope)
-    const effort = foreground.route.reasoningEffort
+    const destination = movingFolder ? modelScope : undefined
+    const foreground = await botSessionRoute(bot, ref, currentChat, modelScope, destination)
+    const effort = foreground?.route.reasoningEffort
     if (llm() === undefined || readOnly()) return
     const ownChanged = force || bot.appliedModel !== ref || (bot.appliedEffort ?? undefined) !== effort
     const own = ownChatSessions(bot)
@@ -724,7 +729,7 @@ export function install(rt) {
     // but the other parts are still written before the failure is reported: stopping at
     // the first one would leave the later parts unapplied with nothing recorded to retry
     // them once another pass has advanced the Bot's record (#2002 review).
-    let currentMissed = false
+    let currentMissed = foreground === undefined
     let healedCurrent = false
     let failure
     const mayHeal = (force || forceSessions !== undefined) && (
@@ -752,7 +757,7 @@ export function install(rt) {
       // takes the model as usual (#1929).
       if (bot.sessionMissing === sessionId || goneParts.has(sessionId)) {
         sessionRetry.delete(sessionId)
-        if (sessionId === currentChat && owesWrite(sessionId, foreground.route)) currentMissed = true
+        if (sessionId === currentChat && foreground !== undefined && owesWrite(sessionId, foreground.route)) currentMissed = true
         continue
       }
       const sessionForced = forced(sessionId)
@@ -761,8 +766,8 @@ export function install(rt) {
         const roomId = rt.taskOwners?.get(sessionId)?.roomId ?? task?.roomId
         const fallback = task?.workDir !== undefined ? { cwd: task.workDir ?? undefined }
           : roomId === undefined ? modelScope : { cwd: rt.workDirOf?.({ botId: bot.id, roomId }) }
-        const picked = sessionId === currentChat ? foreground : await botSessionRoute(bot, ref, sessionId, fallback)
-        if (!owesWrite(sessionId, picked.route)) continue
+        const picked = sessionId === currentChat ? foreground : await botSessionRoute(bot, ref, sessionId, fallback, destination)
+        if (picked === undefined || !owesWrite(sessionId, picked.route)) continue
         await selectSessionModel(sessionId, picked.route, { force: sessionForced, modelScope: picked.modelScope })
         if (llm() === undefined || readOnly()) return
         settleSessionRetry(sessionId, sessionForced)
@@ -796,7 +801,8 @@ export function install(rt) {
       try {
         const owner = rt.groupOwners?.get(sessionId)
         const fallback = owner === undefined ? modelScope : { cwd: rt.workDirOf?.(owner) }
-        const picked = await botSessionRoute(bot, ref, sessionId, fallback)
+        const picked = await botSessionRoute(bot, ref, sessionId, fallback, destination)
+        if (picked === undefined) continue
         const applied = sessionSelections.get(sessionId)
         if (!sessionForced && applied !== undefined && sameSelection(applied, picked.route)) { settleSessionRetry(sessionId, false); continue }
         await selectSessionModel(sessionId, picked.route, { force: sessionForced, modelScope: picked.modelScope })

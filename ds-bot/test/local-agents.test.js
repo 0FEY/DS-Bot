@@ -2409,6 +2409,60 @@ test('updateBot validates OpenCode thinking levels in the Bot’s own workspace'
   assert.equal(await rt.desiredEffort(b, model), 'medium')
 })
 
+test('updateBot can move to a folder and select its workspace-only OpenCode model', async (t) => {
+  const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const provider = 'local-opencode'
+  const bot = { id: 'a', sessionId: 'a', name: 'First', workDir: first, model: `${provider}/fake-large` }
+  const adapter = makeAdapter({ cwdFor: async () => first, acpArgs: ['--opencode-thoughts', `--opencode-workspace=${second}`] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(first, { recursive: true, force: true })
+    rmSync(second, { recursive: true, force: true })
+  })
+  await collect(adapter.stream(options('a', [user('m1', 'Hello')], { provider, model: 'fake-large' })))
+  const applied = []
+  const handoffs = []
+  const saves = []
+  const rt = {
+    ctx: {
+      llm: { listModels: route => adapter.listModels(route) },
+      sessionController: {
+        async selectModel({ sessionId, provider, model, reasoningEffort }) {
+          assert.ok((await adapter.listModels(provider)).some(entry => entry.id === model), `${model} is missing from the Session workspace`)
+          applied.push({ sessionId, model, reasoningEffort })
+        },
+      },
+    },
+    state: { bots: { a: bot } },
+    botOf: () => bot,
+    isLocalAgentRef: ref => ref?.startsWith(`${provider}/`) === true,
+    localAgentWorkspaceModels: (route, id, cwd) => adapter.modelsInWorkspace(route, id, cwd),
+    localAgentSessionCwd: (id, route) => adapter.sessionCwd(id, route),
+    withLocalAgentWorkspaceModels: (...args) => adapter.withWorkspaceModels(...args),
+    onLocalAgent: () => true,
+    checkPrivacyChange: async () => {},
+    cleanWorkDir: async dir => dir,
+    chatOf: id => id,
+    groupSessionsOf: () => [],
+    save: async () => { saves.push({ ...bot }) },
+    followFolder: async owner => { handoffs.push(owner) },
+  }
+  modelsInstall(rt)
+  rosterInstall(rt)
+  const model = `${provider}/project/model`
+  await assert.rejects(rt.updateBot(bot.id, { workDir: second, model, effort: 'medium' }), /Thinking level medium is not available/)
+  assert.equal(bot.workDir, first)
+  assert.equal(bot.model, `${provider}/fake-large`)
+  assert.deepEqual(saves, [])
+  await rt.updateBot(bot.id, { workDir: second, model, effort: 'high' })
+  assert.equal(saves[0].workDir, second)
+  assert.equal(saves[0].model, model)
+  assert.equal(saves[0].effort, 'high')
+  assert.deepEqual(applied, [])
+  assert.deepEqual(handoffs, [{ botId: bot.id }])
+})
+
 test('OpenCode retries a model probe discarded after a workspace race', async (t) => {
   const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
   const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))

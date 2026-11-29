@@ -713,10 +713,11 @@ export function install(rt) {
     // unchanged too.
     const moving = patch.workDir !== undefined
     const workDir = moving ? await rt.cleanWorkDir(patch.workDir ?? '') : undefined
+    const moved = moving && workDir !== bot.workDir
     const extraDirs = patch.extraDirs === undefined ? undefined : await rt.cleanExtraDirs(patch.extraDirs ?? [])
     const flag = patch.private === undefined ? undefined : patch.private === true
     await rt.checkPrivacyChange(bot, { flag, moving, workDir, extraDirs })
-    const folderScope = { cwd: moving ? workDir : bot.workDir }
+    const folderScope = { cwd: moving ? workDir ?? rt.teamFolder?.() : bot.workDir }
     const modelScope = moving ? folderScope
       : await rt.sessionModelScope?.(rt.chatOf(id), folderScope, patch.model || bot.model || bot.appliedModel) ?? folderScope
     const modelRef = patch.model === undefined ? undefined
@@ -818,7 +819,6 @@ export function install(rt) {
       if (nextSecId === null || nextSecId === undefined) delete bot.sectionId
       else bot.sectionId = nextSecId
     }
-    const moved = moving && workDir !== bot.workDir
     if (moving) {
       if (workDir === undefined) delete bot.workDir
       else bot.workDir = workDir
@@ -846,7 +846,9 @@ export function install(rt) {
       void rt.deliver({ toId: bot.id, text: notes.join('\n'), role: 'update' })
         .catch(error => rt.warn('ds-bot: profile update for %s not delivered: %s', bot.name, error?.message ?? error))
     }
-    if (modelChanged) await rt.applyModel(bot, { force: true, modelScope })
+    // A workspace-only model belongs on the new part, not on a Session that
+    // cannot run it in its old workspace.
+    if (modelChanged) await rt.applyModel(bot, { force: true, modelScope, movingFolder: moved })
     if (engineChanged) void rt.followEngine(bot.id)
     if (moved) void rt.followFolder({ botId: bot.id })
     // A new model lifted what blocked the Bot; a new thinking level alone fixes nothing.
