@@ -9,7 +9,7 @@
 // readers that draw a conversation can stay synchronous. Writes go out in order, one
 // queue per book. A window that only reads the team follows the file another host
 // writes: it reads a book again when the file has grown.
-import { closeSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { appendFile, link, mkdir, open as openFile, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
@@ -55,12 +55,24 @@ function createExclusiveSync(target, text) {
     } catch (error) {
       if (error?.code === 'EEXIST') return false
       if (!LINK_UNSUPPORTED.has(error?.code)) throw error
+      // On filesystems without hardlink support, serialize via an exclusive lock
+      // file and publish the already-written temp atomically via rename so readers
+      // never observe an empty or half-written target.
+      const lock = `${target}.import.lock`
+      let locked = false
       try {
-        writeFileSync(target, text, { encoding: 'utf8', flag: 'wx' })
+        writeFileSync(lock, '', { flag: 'wx' })
+        locked = true
+        if (existsSync(target)) return false
+        renameSync(temp, target)
         return true
       } catch (wxError) {
         if (wxError?.code === 'EEXIST') return false
         throw wxError
+      } finally {
+        if (locked) {
+          try { unlinkSync(lock) } catch {}
+        }
       }
     }
   } finally {
@@ -80,12 +92,25 @@ async function createExclusiveAsync(target, text, check = () => {}) {
       if (error?.code === 'EEXIST') return false
       if (!LINK_UNSUPPORTED.has(error?.code)) throw error
       check()
+      const lock = `${target}.import.lock`
+      let locked = false
       try {
-        await writeFile(target, text, { encoding: 'utf8', flag: 'wx' })
+        await writeFile(lock, '', { flag: 'wx' })
+        locked = true
+        check()
+        try {
+          await stat(target)
+          return false
+        } catch (statError) {
+          if (statError?.code !== 'ENOENT') throw statError
+        }
+        await replaceFile(temp, target)
         return true
       } catch (wxError) {
         if (wxError?.code === 'EEXIST') return false
         throw wxError
+      } finally {
+        if (locked) await unlink(lock).catch(() => {})
       }
     }
   } finally {

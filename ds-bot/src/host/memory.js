@@ -1829,6 +1829,7 @@ export function install(rt) {
     }
     return memoryRulesSection(bot)
   }
+  const renewGen = new Map()
   async function sectionForAsync(sessionId) {
     if (sessionId === undefined) return ''
     const bot = rt.botOf(rt.selfOf(sessionId))
@@ -1838,15 +1839,18 @@ export function install(rt) {
     const kept = frozen.get(sessionId)
     if (kept !== undefined && (kept.includes(OWN_HEADING) || kept.includes(GROUP_HEADING)) && holds(kept)) return kept
     const path = snapshotPath(sessionId)
+    const genBefore = renewGen.get(sessionId) ?? 0
     // Coordinate with `snapshotOps` / `activeSnapshotWrites` so a re-activated session
     // reusing an old `.md` waits for any in-flight `pruneSnapshotsAsync` op on its sid
     // (or prevents a queued prune from unlinking it mid-read) and falls back cleanly if
     // the file was already unlinked.
     return await withSnapshotWrite(sessionId, async () => {
+      if ((renewGen.get(sessionId) ?? 0) !== genBefore) return memoryRulesSection(bot)
       const cached = frozen.get(sessionId)
       if (cached !== undefined && (cached.includes(OWN_HEADING) || cached.includes(GROUP_HEADING)) && holds(cached)) return cached
       if (await existsAsync(path)) {
         const snap = await sectionReadAsync(path)
+        if ((renewGen.get(sessionId) ?? 0) !== genBefore) return memoryRulesSection(bot)
         if (snap.text !== '' && (snap.text.includes(OWN_HEADING) || snap.text.includes(GROUP_HEADING)) && holds(snap.text)) {
           if (snap.failed === undefined) frozen.set(sessionId, snap.text)
           return snap.text
@@ -1858,6 +1862,7 @@ export function install(rt) {
   // The Session's next render freezes the memory as it is then.
   function renewMemory(sessionId) {
     if (sessionId === undefined) return
+    renewGen.set(sessionId, (renewGen.get(sessionId) ?? 0) + 1)
     frozen.delete(sessionId)
     ownSnapshots.delete(sessionId)
     seenTimes.delete(sessionId)
