@@ -18,6 +18,7 @@ import {
 import { within } from './folders.js'
 import { missingFileRefs } from './claims.js'
 import { absoluteLinks } from './links.js'
+import { splitProfileRoute } from './local-agents/engines.js'
 import { NAME_MAX } from './requests.js'
 import { roomNote, roomRequest, waitsOnMember } from './room-message.js'
 import { unquote } from './text.js'
@@ -1728,10 +1729,16 @@ export function install(rt) {
     preserveTaskPrefix: rt.taskOwners?.get(id)?.preservePrefix === true,
     hasPacks: (rt.botOf(rt.selfOf(id))?.packs?.length ?? 0) > 0 || rt.hasLoadedPacks?.(id) === true,
   }
+  // Codex caches tools/list and does not listen for the MCP list_changed notification.
+  const mainGroupToolsAvailable = (id, scope) => {
+    if (scope.hasRooms) return true
+    const route = rt.engineOfBot?.(rt.botOf(rt.selfOf(id)))
+    return (splitProfileRoute(route)?.baseRoute ?? route) === 'local-codex-cli'
+  }
   const scopeKeyOf = (id) => {
     const s = scopeOf(id)
     const hideTaskTools = s.isTask && !s.preserveTaskPrefix
-    return `${s.main ? 1 : 0}:${s.hasRooms ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}`
+    return `${s.main ? 1 : 0}:${s.main && mainGroupToolsAvailable(id, s) ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}`
   }
 
   const hiddenTeamToolsFor = (id) => {
@@ -1744,7 +1751,7 @@ export function install(rt) {
       if (!s.inRoom) {
         for (const name of GROUP_ONLY_TOOLS) hidden.add(name)
       }
-    } else if (!s.hasRooms) {
+    } else if (!mainGroupToolsAvailable(id, s)) {
       for (const name of GROUP_ONLY_TOOLS) hidden.add(name)
       hidden.add('delete_group')
     }
