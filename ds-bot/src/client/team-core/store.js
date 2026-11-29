@@ -3,6 +3,7 @@
 // state, and cross-window unread/reaction/visit storage sync.
 import { readSidebar, SIDEBAR_MAX, SIDEBAR_MIN, toggledPref, writeSidebar } from '../frame-layout.js'
 import { createQuestionDrafts } from '../question-draft.js'
+import { migrateReactionKeys } from '../reaction-key.js'
 import { noteLeft, setUnread, sharedMap, toggleReaction } from '../shared-map.js'
 import { migrateStorage, STORAGE } from '../storage.js'
 import { readMode } from '../surface.js'
@@ -12,7 +13,7 @@ const NO_WORK = { bots: {}, approvals: [] }
 
 const CACHED_PREF_KEYS = [
   'theme', 'accent', 'motion', 'layout', 'effects',
-  'width', 'flatWidth', 'thinking', 'defaultBotModel', 'enterToSend',
+  'width', 'flatWidth', 'thinking', 'defaultBotModel', 'enterToSend', 'runningEnter',
 ]
 
 export function readSavedPrefs(storage = globalThis.localStorage) {
@@ -153,9 +154,15 @@ export function createTeamStore({
     })
   }
 
-  const toggleReactionEntry = (key, index, emoji) => {
-    const reactions = reactionStore.update(saved => toggleReaction(saved, key, index, emoji), ui.getSnapshot().reactions)
+  const toggleReactionEntry = (key, index, emoji, legacyKeys) => {
+    const reactions = reactionStore.update(saved => toggleReaction(migrateReactionKeys(saved, key, legacyKeys), key, index, emoji), ui.getSnapshot().reactions)
     ui.set(state => ({ ...state, reactions }))
+  }
+
+  const migrateReactionsEntry = (key, legacyKeys) => {
+    const current = ui.getSnapshot().reactions
+    const reactions = reactionStore.update(saved => migrateReactionKeys(saved, key, legacyKeys), current)
+    if (reactions !== current) ui.set(state => ({ ...state, reactions }))
   }
 
   const setSidebarPref = (pref) => {
@@ -248,6 +255,7 @@ export function createTeamStore({
     beginVisit,
     endVisit,
     toggleReaction: toggleReactionEntry,
+    migrateReactions: migrateReactionsEntry,
     setSidebarPref,
     setSidebarWidth,
     toggleLeftHidden,

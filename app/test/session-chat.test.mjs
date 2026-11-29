@@ -15,8 +15,8 @@ const utilValues = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-valu
 const deepViewReact = fileURLToPath(import.meta.resolve('deep-view/react'))
 const stubs = {
   'cells.js': `
-    export const Bubbles = ({ texts, streaming, msgKey, sessionId, turn, messageId }) => ({ type: 'bubbles', props: {
-      texts, streaming, msgKey, children: texts,
+    export const Bubbles = ({ texts, streaming, msgKey, legacyMsgKeys, sessionId, turn, messageId }) => ({ type: 'bubbles', props: {
+      texts, streaming, msgKey, legacyMsgKeys, children: texts,
       'data-bt-message-session': sessionId, 'data-bt-message-turn': turn, 'data-bt-message-role': 'response', 'data-bt-message-id': messageId,
     } })
     export const ThinkingRow = ({ text, live, ms, viewKey }) => ({ type: 'thinking', props: { text, live, ms, viewKey, children: [text] } })
@@ -1211,9 +1211,10 @@ test('Chat DM renders real recorded session, show_view via WidgetCell, legacy re
     assert.doesNotMatch(rendered, /list_bots/)
     // Once snapshot landed with `hasMore: false` and `bot.parts` has 1 earlier segment, EarlierParts mounts.
     assert.equal(all(tree, n => n.type === 'earlier-parts').length, 1, 'EarlierParts must mount when bot.parts.length === 1')
-    // Legacy saved reaction key `${sessionId}:${time}` is preserved on Turn 1's Bubbles.
+    // Canonical key `${sessionId}:msg:${seq}` is emitted alongside legacy `${sessionId}:${time}` for idempotent migration.
     const bubbles = all(tree, n => n.type === 'bubbles')
-    assert.equal(bubbles[0].props.msgKey, 'session-main:1795239010163')
+    assert.equal(bubbles[0].props.msgKey, 'session-main:msg:17')
+    assert.ok(bubbles[0].props.legacyMsgKeys.includes('session-main:1795239010163'))
     // Turn timestamps were synced from `log.events` (`turn/start` & `turn/end`).
     assert.ok(turnTimes.some(([, turn, key]) => turn === 1 && key === 'first'))
     assert.ok(turnTimes.some(([, turn, key]) => turn === 2 && key === 'end'))

@@ -641,6 +641,7 @@ test('SettingsPalette failure in SettingsDialog is caught locally without unmoun
               export const PhonePage = ok('phone')
               export const PluginsPage = ok('plugins')
               export const PrivacyPage = ok('privacy')
+              export const ProviderPage = ok('provider')
               export const ProvidersPage = ok('providers')
               export const SchedulesPage = ok('schedules')
               export const SecretsPage = ok('secrets')

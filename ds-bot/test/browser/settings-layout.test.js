@@ -529,13 +529,11 @@ test('narrow Bot/group/task/IM settings cards stack inputs and pickers instead o
       </section>
       <section class="bt-set-section">
         <div class="bt-set-card" data-card="provider-summary">
-          <div class="bt-secret-item bt-provider">
-            <button type="button" class="bt-set-row bt-secret-summary" id="row-provider-summary">
-              <span style="flex:none;width:32px;height:32px;display:inline-block"></span>
-              <span class="bt-set-copy"><span class="bt-secret-title">DeepSeek OpenAI</span><span class="bt-set-hint">deepseek.com</span></span>
-              <span class="bt-set-control"><span class="bt-provider-state">Key set outside DS Bot</span><span class="bt-chevron">▾</span></span>
-            </button>
-          </div>
+          <button type="button" class="bt-set-row bt-pv-row" id="row-provider-summary">
+            <span class="bt-pv-logo" data-size="32">D</span>
+            <span class="bt-set-copy"><span class="bt-pv-row-title">DeepSeek OpenAI</span><span class="bt-set-hint">2 models</span></span>
+            <span class="bt-set-control"><span class="bt-pv-state" data-state="outside" title="Key set outside DS Bot"><span class="bt-pv-state-text">Key set outside DS Bot</span></span><span class="bt-pv-chevron">›</span></span>
+          </button>
         </div>
       </section>
       <div class="bt-create-inline">
