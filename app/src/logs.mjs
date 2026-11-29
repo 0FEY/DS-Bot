@@ -308,15 +308,18 @@ export class LogFile {
     this.flushSync()
   }
 
-  /** Synchronously drains buffered entries to disk; used for close, tail and exit safety. */
+  /** Synchronously drains buffered entries when no unresolved async OS write owns them. */
   flushSync() {
     this.#clearTimer()
-    this.#syncEpoch += 1
     if (this.#broken) {
       this.#clearBuffer()
       return
     }
     if (!this.#hasPending()) return
+    // An unresolved OS write owns everything after it. Writing even one later byte here
+    // can pass a short write in the kernel and tear that line irreversibly.
+    if (!this.#inFlightSyncReady()) return
+    this.#syncEpoch += 1
     let fd
     try {
       withTransientSyncRetries(() => mkdirSync(this.#dir, { recursive: true }))
@@ -324,8 +327,7 @@ export class LogFile {
       let size = withTransientSyncRetries(() => fstatSync(fd)).size
       let canRotate = this.#flushing === null
       size += this.#writeInFlightSync(fd)
-      // An unresolved async write keeps ownership of its batch. Queued entries behind it
-      // can still be made durable here; the async completion owns the submitted batch.
+      if (this.#inFlight !== null) return
       while (this.#head < this.#queue.length || this.#droppedLines > 0) {
         const batch = this.#takeBatch(size, canRotate)
         if (batch.rotateFirst) {
@@ -370,7 +372,7 @@ export class LogFile {
         await this.#flushing
         continue
       }
-      if (this.#broken || this.#closed || !this.#hasPending()) break
+      if (this.#broken || !this.#hasPending()) break
       if (this.#retryWait !== null) {
         await this.#retryWait
         continue
@@ -388,14 +390,13 @@ export class LogFile {
     this.flushSync()
     const chunks = []
     let total = 0
-    for (const [index, name] of logNames().entries()) {
+    for (const name of logNames()) {
       let content
       try {
         content = readTail(join(this.#dir, name), count - total)
       } catch {
-        // Rotation first moves main.log aside; for a moment only the older files exist.
-        if (index === 0) continue
-        break
+        // Rotation moves one slot at a time; any slot can be missing for a moment.
+        continue
       }
       const lines = tailLines(content, count - total)
       if (lines.length > 0) {
@@ -427,7 +428,7 @@ export class LogFile {
       try {
         content = readTail(join(this.#dir, name), count - total)
       } catch {
-        break
+        continue
       }
       const older = tailLines(content, count - total)
       if (older.length > 0) {
@@ -441,47 +442,37 @@ export class LogFile {
 
   close() {
     if (this.#closed) return
-    this.flush()
+    this.#flushPartials()
     this.#closed = true
+    this.flushSync()
     this.#clearTimer()
     this.#clearRetryTimer()
     this.#removeExitHook()
-    this.#syncEpoch += 1
   }
 
   #hasPending() {
     return this.#inFlight !== null || this.#head < this.#queue.length || this.#droppedLines > 0
   }
 
+  #inFlightSyncReady() {
+    const inFlight = this.#inFlight
+    if (inFlight?.writingNow !== true) return true
+    if (!this.#exiting && !this.#closed) return false
+    let disk
+    try {
+      disk = readFileSync(this.#file)
+    } catch {
+      return false
+    }
+    const submittedEnd = Math.min(Math.max(inFlight.done, inFlight.submittedEnd), inFlight.buffer.length)
+    if (persistedPrefixLength(disk, inFlight) < submittedEnd) return false
+    inFlight.done = Math.max(inFlight.done, submittedEnd)
+    return true
+  }
+
   #writeInFlightSync(fd) {
     const inFlight = this.#inFlight
     if (inFlight === null) return 0
-    if (inFlight.writingNow === true && !this.#exiting) {
-      // Bytes in [done, submittedEnd) may already be in the kernel or even on disk.
-      // Only the unsubmitted suffix is synchronous-owned here; once written it is cut
-      // out of the async batch so the completion cannot write it a second time.
-      const end = Math.max(inFlight.done, inFlight.submittedEnd)
-      if (end >= inFlight.buffer.length) return 0
-      const suffix = inFlight.buffer.subarray(end)
-      let written = 0
-      try {
-        written = writeAllSync(fd, suffix)
-      } catch (error) {
-        inFlight.buffer = inFlight.buffer.subarray(0, end)
-        this.#requeueFrontBuffer(suffix.subarray(error.logBytesWritten ?? 0))
-        throw error
-      }
-      inFlight.buffer = inFlight.buffer.subarray(0, end)
-      return written
-    }
-    if (inFlight.writingNow === true) {
-      // At process exit the async completion may never run. Use the bytes visible at
-      // the batch's offset as the best available evidence before the emergency drain.
-      try {
-        const disk = readFileSync(this.#file)
-        inFlight.done = Math.max(inFlight.done, persistedPrefixLength(disk, inFlight))
-      } catch { /* missing or unreadable log: drain what is confirmed below */ }
-    }
     let written = 0
     while (inFlight.done < inFlight.buffer.length) {
       const wrote = withTransientSyncRetries(() => writeSync(fd, inFlight.buffer, inFlight.done, inFlight.buffer.length - inFlight.done))
@@ -494,7 +485,7 @@ export class LogFile {
   }
 
   #aborted(epoch) {
-    return this.#syncEpoch !== epoch || this.#closed || this.#broken
+    return this.#syncEpoch !== epoch || this.#broken
   }
 
   #flushPartials() {
@@ -679,7 +670,7 @@ export class LogFile {
       while (this.#hasPending() && !aborted()) {
         if (this.#inFlight !== null) {
           const inFlight = this.#inFlight
-          size += await writeAllAsync(fh, inFlight, () => this.#broken)
+          size += await writeAllAsync(fh, inFlight, aborted)
           if (inFlight.done === inFlight.buffer.length && this.#inFlight === inFlight) this.#inFlight = null
           continue
         }
@@ -700,7 +691,7 @@ export class LogFile {
         }
         const inFlight = { buffer: batch.buffer, done: 0, submittedEnd: 0, writingNow: false, startSize: size }
         this.#inFlight = inFlight
-        size += await writeAllAsync(fh, inFlight, () => this.#broken)
+        size += await writeAllAsync(fh, inFlight, aborted)
         if (inFlight.done === inFlight.buffer.length && this.#inFlight === inFlight) this.#inFlight = null
       }
     } catch (error) {

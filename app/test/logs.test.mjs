@@ -22,9 +22,9 @@ function wholeFileTail(dir, count) {
   if (count <= 0) return []
   const chunks = []
   let total = 0
-  for (const [index, name] of ['main.log', 'main.1.log', 'main.2.log'].entries()) {
+  for (const name of ['main.log', 'main.1.log', 'main.2.log']) {
     let text
-    try { text = readFileSync(join(dir, name), 'utf8') } catch { if (index === 0) continue; break }
+    try { text = readFileSync(join(dir, name), 'utf8') } catch { continue }
     const lines = text.split(/\r?\n/u)
     if (lines.at(-1) === '') lines.pop()
     const tail = lines.slice(-(count - total))
@@ -107,6 +107,13 @@ test('the log rotates by size and its tail reads across the files', (t) => {
 test('the tail continues into rotations while main.log is missing mid-rename', (t) => {
   const dir = folder(t)
   writeFileSync(join(dir, 'main.1.log'), 'middle\nnewest\n')
+  writeFileSync(join(dir, 'main.2.log'), 'oldest\n')
+  assert.deepEqual(new LogFile({ dir, now: at }).tail(3), ['oldest', 'middle', 'newest'])
+})
+
+test('the tail continues past a missing rotation slot', (t) => {
+  const dir = folder(t)
+  writeFileSync(join(dir, 'main.log'), 'middle\nnewest\n')
   writeFileSync(join(dir, 'main.2.log'), 'oldest\n')
   assert.deepEqual(new LogFile({ dir, now: at }).tail(3), ['oldest', 'middle', 'newest'])
 })

@@ -556,3 +556,106 @@ test('async flush handles short writes and locked rotation gracefully without lo
   }
 })
 
+
+test('flushSync() during a short async write does not jump ahead of the incomplete line', async (t) => {
+  const dir = folder(t)
+  const realOpen = fsp.open
+  let writeCalls = 0
+  let firstWriteEntered
+  let releaseFirstWrite
+  const firstWriteStarted = new Promise(resolve => { firstWriteEntered = resolve })
+  const firstWriteGate = new Promise(resolve => { releaseFirstWrite = resolve })
+
+  const openSpy = t.mock.method(fsp, 'open', async (...args) => {
+    const fh = await realOpen(...args)
+    const realWrite = fh.write.bind(fh)
+    fh.write = async (buffer, offset, length) => {
+      writeCalls += 1
+      if (writeCalls === 1) {
+        const first = await realWrite(buffer, offset, Math.min(length, 10))
+        firstWriteEntered()
+        await firstWriteGate
+        return { bytesWritten: first.bytesWritten, buffer }
+      }
+      return realWrite(buffer, offset, length)
+    }
+    return fh
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    releaseFirstWrite?.()
+    openSpy.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
+  t.after(() => { log.close() })
+  const firstLine = '2026-10-28T08:00:00.000Z [main] short-write-first-line'
+  const secondLine = '2026-10-28T08:00:00.000Z [main] short-write-second-line'
+  log.write('main', 'short-write-first-line\n')
+  await firstWriteStarted
+
+  log.write('main', 'short-write-second-line\n')
+  assert.deepEqual(log.tail(2), [firstLine, secondLine])
+  log.flushSync()
+  releaseFirstWrite()
+  await log.flushAsync()
+
+  assert.equal(readFileSync(join(dir, 'main.log'), 'utf8'), `${firstLine}\n${secondLine}\n`)
+  assert.ok(writeCalls >= 3, 'the short write must be resumed before the later line')
+})
+
+test('flushSync() during a multi-chunk async write does not write later chunks ahead of it', async (t) => {
+  const dir = folder(t)
+  const realOpen = fsp.open
+  let writeCalls = 0
+  let firstWriteEntered
+  let releaseFirstWrite
+  const firstWriteStarted = new Promise(resolve => { firstWriteEntered = resolve })
+  const firstWriteGate = new Promise(resolve => { releaseFirstWrite = resolve })
+
+  const openSpy = t.mock.method(fsp, 'open', async (...args) => {
+    const fh = await realOpen(...args)
+    const realWrite = fh.write.bind(fh)
+    fh.write = async (buffer, offset, length) => {
+      writeCalls += 1
+      if (writeCalls === 1) {
+        const first = await realWrite(buffer, offset, Math.min(length, 10))
+        firstWriteEntered()
+        await firstWriteGate
+        return { bytesWritten: first.bytesWritten, buffer }
+      }
+      return realWrite(buffer, offset, length)
+    }
+    return fh
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    releaseFirstWrite?.()
+    openSpy.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const count = 1800
+  const bodies = Array.from({ length: count }, (_, index) =>
+    `multi-seq=${String(index).padStart(5, '0')} payload=${'x'.repeat(70)}`)
+  const expected = bodies.map(body => `2026-10-28T08:00:00.000Z [main] ${body}`)
+  const afterLine = '2026-10-28T08:00:00.000Z [main] multi-after-flush-sync'
+  const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
+  t.after(() => { log.close() })
+
+  for (const body of bodies) log.write('main', `${body}\n`)
+  await firstWriteStarted
+  assert.ok(writeCalls === 1, 'the large batch must be inside its first async chunk')
+
+  log.write('main', 'multi-after-flush-sync\n')
+  assert.deepEqual(log.tail(2), [expected.at(-1), afterLine])
+  log.flushSync()
+  releaseFirstWrite()
+  await log.flushAsync()
+
+  const lines = readFileSync(join(dir, 'main.log'), 'utf8').trim().split('\n')
+  assert.equal(lines.length, count + 1)
+  assert.deepEqual(lines.slice(0, count), expected)
+  assert.equal(lines.at(-1), afterLine)
+})
