@@ -47,10 +47,23 @@ function typed(node) {
     else delete out.type
   }
   // Property names and enum/default payloads are data, not schema keywords.
-  for (const key of ['properties', 'patternProperties']) {
-    if (out[key] !== undefined) out[key] = Object.fromEntries(Object.entries(out[key]).map(([name, schema]) => [name, typed(schema)]))
+  for (const key of ['properties', 'patternProperties', 'dependentSchemas']) {
+    if (out[key] !== null && typeof out[key] === 'object' && !Array.isArray(out[key])) {
+      out[key] = Object.fromEntries(Object.entries(out[key]).map(([name, schema]) => [name, typed(schema)]))
+    }
   }
-  for (const key of ['items', 'prefixItems', 'additionalItems', 'additionalProperties', 'contains', 'not', 'if', 'then', 'else']) {
+  // Draft-07 `dependencies` values are either property-name arrays (data) or sub-schemas.
+  if (out.dependencies !== null && typeof out.dependencies === 'object' && !Array.isArray(out.dependencies)) {
+    out.dependencies = Object.fromEntries(Object.entries(out.dependencies).map(([name, value]) => [
+      name,
+      value !== null && typeof value === 'object' && !Array.isArray(value) ? typed(value) : value,
+    ]))
+  }
+  for (const key of [
+    'items', 'prefixItems', 'additionalItems', 'additionalProperties',
+    'unevaluatedProperties', 'unevaluatedItems', 'propertyNames', 'contentSchema',
+    'contains', 'not', 'if', 'then', 'else',
+  ]) {
     if (out[key] !== undefined) out[key] = Array.isArray(out[key]) ? out[key].map(typed) : typed(out[key])
   }
   if (out.type === undefined) {

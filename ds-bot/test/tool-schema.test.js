@@ -177,6 +177,26 @@ test('type unions nested in items, prefixItems, additionalProperties and beyond 
       gated: { if: { type: ['null', 'string'] }, then: { type: ['null', 'integer'] }, else: { type: ['null', 'number'] } },
       denied: { not: { type: ['null', 'string'] } },
       pattern: { type: 'object', patternProperties: { '^x': { type: ['null', 'string'] } } },
+      dependent: {
+        type: 'object',
+        dependentSchemas: {
+          x: {
+            properties: {
+              y: { type: ['null', 'string'] },
+              z: { oneOf: [{ type: 'null' }, { type: ['null', 'integer'] }] },
+              ref: { $ref: '#/$defs/x', const: 'drop' },
+            },
+          },
+        },
+        dependencies: {
+          a: ['b'],
+          c: { properties: { d: { type: ['null', 'boolean'] } } },
+        },
+        unevaluatedProperties: { type: ['null', 'string'] },
+        propertyNames: { type: ['null', 'string'] },
+      },
+      arrExtra: { type: 'array', unevaluatedItems: { type: ['null', 'number'] } },
+      encoded: { type: 'string', contentSchema: { type: ['null', 'object'], properties: { k: { type: ['null', 'string'] } } } },
     },
   }
   const plain = plainToolSchema(input)
@@ -192,6 +212,18 @@ test('type unions nested in items, prefixItems, additionalProperties and beyond 
   assert.equal(plain.properties.gated.else.type, 'number')
   assert.equal(plain.properties.denied.not.type, 'string')
   assert.equal(plain.properties.pattern.patternProperties['^x'].type, 'string')
+  assert.equal(plain.properties.dependent.dependentSchemas.x.type, 'object')
+  assert.equal(plain.properties.dependent.dependentSchemas.x.properties.y.type, 'string')
+  assert.equal(plain.properties.dependent.dependentSchemas.x.properties.z.type, 'integer')
+  assert.deepEqual(plain.properties.dependent.dependentSchemas.x.properties.ref, {})
+  assert.deepEqual(plain.properties.dependent.dependencies.a, ['b'])
+  assert.equal(plain.properties.dependent.dependencies.c.type, 'object')
+  assert.equal(plain.properties.dependent.dependencies.c.properties.d.type, 'boolean')
+  assert.equal(plain.properties.dependent.unevaluatedProperties.type, 'string')
+  assert.equal(plain.properties.dependent.propertyNames.type, 'string')
+  assert.equal(plain.properties.arrExtra.unevaluatedItems.type, 'number')
+  assert.equal(plain.properties.encoded.contentSchema.type, 'object')
+  assert.equal(plain.properties.encoded.contentSchema.properties.k.type, 'string')
   assert.deepEqual(arrayTypes(plain), [])
 })
 

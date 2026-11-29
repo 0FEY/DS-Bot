@@ -44,7 +44,18 @@ test('tools/list over HTTP carries no array type union anywhere in the inputSche
       type: { type: ['null', 'string'], description: 'a parameter literally called type' },
       const: { type: ['null', 'string'] },
       oneOf: { type: ['null', 'string'] },
+      encoded: { type: 'string', contentSchema: { type: ['null', 'object'], properties: { k: { type: ['null', 'string'] } } } },
     },
+    dependentSchemas: {
+      text: {
+        properties: {
+          extra: { oneOf: [{ type: 'null' }, { type: ['null', 'string'] }] },
+          legacy: { $ref: '#/$defs/x', const: 'v' },
+        },
+      },
+    },
+    unevaluatedProperties: { type: ['null', 'string'] },
+    propertyNames: { type: ['null', 'string'] },
     required: ['text', 'type'],
   }
   const tools = [{ name: 'probe_tool', description: 'd', parameters }]
@@ -67,6 +78,13 @@ test('tools/list over HTTP carries no array type union anywhere in the inputSche
     assert.equal(schema.properties.tuple.items.type, 'number')
     assert.equal(schema.properties.map.additionalProperties.type, 'string')
     assert.equal(schema.properties.union.type, 'integer')
+    assert.equal(schema.properties.encoded.contentSchema.type, 'object')
+    assert.equal(schema.properties.encoded.contentSchema.properties.k.type, 'string')
+    assert.equal(schema.dependentSchemas.text.type, 'object')
+    assert.equal(schema.dependentSchemas.text.properties.extra.type, 'string')
+    assert.deepEqual(schema.dependentSchemas.text.properties.legacy, {})
+    assert.equal(schema.unevaluatedProperties.type, 'string')
+    assert.equal(schema.propertyNames.type, 'string')
 
     // Null leaves a scalar enum once the type is one string; data values stay data.
     assert.deepEqual(schema.properties.text.enum, ['a', 'b'])
