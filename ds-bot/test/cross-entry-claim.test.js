@@ -116,10 +116,14 @@ async function boot(home, seed) {
   return { ctx, rt, agents, agentOf, emit, tool, stop }
 }
 
-test('normalizeGoalKey and claim key helpers handle whitespace, case, and external refs cleanly', () => {
+test('normalizeGoalKey and claim key helpers preserve case and repo scope while normalizing whitespace', () => {
   assert.equal(
     normalizeGoalKey('  Clean up   stale flags\r\nfor  #2551 '),
-    normalizeGoalKey('clean up stale flags for #2551'),
+    normalizeGoalKey('Clean up stale flags for #2551'),
+  )
+  assert.notEqual(
+    normalizeGoalKey('Inspect ./Config.json'),
+    normalizeGoalKey('Inspect ./config.json'),
   )
   assert.equal(normalizeGoalKey('   '), undefined)
 
@@ -147,10 +151,11 @@ test('same task arriving via private delegate_work, group @mention, and heartbea
   const { rt, agents, tool, stop } = await boot(home, team({ group: true }))
   t.after(async () => { await stop(); cleanup(home) })
 
-  // 1. Entry point 1: Private delegate_work from Chief -> Dev.
+  // 1. Entry point 1: Private delegate_work from Chief -> Dev with explicit claim_key.
   const first = await tool('delegate_work', {
     to: 'Dev',
     goal: 'Clean up stale feature flags for #2551',
+    claim_key: 'Fei-Craft/DS-Bot#2551',
     request_id: 'priv-1',
   }, 'a')
   assert.match(first, /^Delegated work #W1 to Dev/)
@@ -160,37 +165,38 @@ test('same task arriving via private delegate_work, group @mention, and heartbea
   await assert.rejects(
     tool('delegate_work', {
       to: 'Dev',
-      goal: '  clean up stale feature flags   for #2551 ',
+      goal: '  Clean up stale feature flags   for #2551 ',
       request_id: 'grp-1',
     }, 'gc'),
     /Not sent: Dev is already executing this task \(work #W1\)/,
   )
 
-  // 2b. Entry point 2b: Group post_to_group @Dev with different wording referencing #2551.
+  // 2b. Entry point 2b: Group post_to_group @Dev with different wording claiming the same issue.
   await assert.rejects(
     tool('post_to_group', {
       group: 'Eng',
       message: '@Dev please pick up https://github.com/Fei-Craft/DS-Bot/issues/2551',
+      claim_key: 'https://github.com/Fei-Craft/DS-Bot/issues/2551',
     }, 'c'),
-    /Not sent: task claim "gh:2551" is already held by Dev \(work #W1\)/,
+    /Not sent: task claim "gh:fei-craft\/ds-bot#2551" is already held by Dev \(work #W1\)/,
   )
 
-  // 3. Entry point 3: Scheduled self-check from another session/entry point tries to claim gh:2551.
+  // 3. Entry point 3: Scheduled self-check from another session/entry point tries to claim #2551.
   await assert.rejects(
     tool('claim_task', { key: 'gh:2551', note: 'hourly heartbeat pickup' }, 'gb'),
-    /Not sent: task claim "gh:2551" is already held by Dev \(work #W1\)/,
+    /Not sent: task claim "gh:fei-craft\/ds-bot#2551" is already held by Dev \(work #W1\)/,
   )
   await assert.rejects(
-    tool('claim_task', { key: 'gh:2551', note: 'ops heartbeat pickup' }, 'c'),
-    /Not sent: task claim "gh:2551" is already held by Dev \(work #W1\)/,
+    tool('claim_task', { key: 'Fei-Craft/DS-Bot#2551', note: 'ops heartbeat pickup' }, 'c'),
+    /Not sent: task claim "gh:fei-craft\/ds-bot#2551" is already held by Dev \(work #W1\)/,
   )
   // Calling claim_task from inside W1's own executing session is idempotent (no duplicate).
-  const selfClaim = await tool('claim_task', { key: 'gh:2551' }, 'b')
+  const selfClaim = await tool('claim_task', { key: 'Fei-Craft/DS-Bot#2551' }, 'b')
   assert.match(selfClaim, /already held by this work/)
 
   // list_claims shows the active claim with owner and work ref.
   const listed = await tool('list_claims', {}, 'c')
-  assert.match(listed, /gh:2551: Dev #W1 \[auto\]/)
+  assert.match(listed, /gh:fei-craft\/ds-bot#2551: Dev #W1 \[auto\]/)
 
   // Only one active non-foreground work exists on Dev across the whole ledger.
   const activeDevWorks = rt.coordDb.listWorks({ botId: 'b', activeOnly: true })
@@ -205,10 +211,11 @@ test('group @mention admitted first blocks subsequent private delegate_work and 
   const { rt, agents, tool, stop } = await boot(home, team({ group: true }))
   t.after(async () => { await stop(); cleanup(home) })
 
-  // 1. Group @Dev delegation admitted first.
+  // 1. Group @Dev delegation admitted first with explicit claim_key.
   const grp = await tool('delegate_work', {
     to: 'Dev',
     goal: 'Clean up stale feature flags for #2551',
+    claim_key: 'gh:2551',
   }, 'gc')
   assert.match(grp, /Called Dev in "Eng"/)
 
@@ -216,7 +223,7 @@ test('group @mention admitted first blocks subsequent private delegate_work and 
   await assert.rejects(
     tool('delegate_work', {
       to: 'Dev',
-      goal: 'clean up stale feature flags for #2551',
+      goal: '  Clean up stale feature flags for #2551  ',
     }, 'a'),
     /Not sent: Dev is already executing this task/,
   )
@@ -233,17 +240,23 @@ test('group @mention admitted first blocks subsequent private delegate_work and 
   assert.equal(activeDevWorks.length, 1)
 })
 
-test('whitespace and case drift deduplicate across callers, and settling releases the goal for future work', async (t) => {
+test('whitespace drift deduplicates across callers, case-sensitive paths stay distinct, and settling releases the goal', async (t) => {
   const home = tempHome()
   const { rt, agents, emit, tool, stop } = await boot(home, team({ group: false }))
   t.after(async () => { await stop(); cleanup(home) })
 
-  await tool('delegate_work', { to: 'Dev', goal: '  Audit  Legacy   Routes\nnow  ' }, 'a')
+  await tool('delegate_work', { to: 'Dev', goal: '  Audit  ./Config.json\nnow  ' }, 'a')
   await assert.rejects(
-    tool('delegate_work', { to: 'Dev', goal: 'audit legacy routes now' }, 'c'),
+    tool('delegate_work', { to: 'Dev', goal: 'Audit ./Config.json now' }, 'c'),
     /Not sent: Dev is already executing this task \(work #W1\)/,
   )
-  assert.equal(agents.get('b').calls.length, 1)
+  // Different case (./config.json vs ./Config.json) is NOT falsely merged.
+  const lower = await tool('delegate_work', { to: 'Dev', goal: 'Audit ./config.json now' }, 'c')
+  assert.match(lower, /^Delegated work #W2 to Dev/)
+  assert.equal(
+    rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).filter(w => w.kind !== 'foreground').length,
+    2,
+  )
 
   // Complete W1 on Dev.
   const firstMsg = agents.get('b').calls[0][1]
@@ -252,57 +265,68 @@ test('whitespace and case drift deduplicate across callers, and settling release
   emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'Audit finished.' }] } })
   emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
 
-  // Once settled, delegating the same goal again succeeds as a new work (#W2).
-  const second = await tool('delegate_work', { to: 'Dev', goal: 'audit legacy routes now' }, 'c')
-  assert.match(second, /^Delegated work #W2 to Dev/)
-  const activeDevWorks = rt.coordDb.listWorks({ botId: 'b', activeOnly: true })
-    .filter(w => w.kind !== 'foreground')
-  assert.equal(activeDevWorks.length, 1)
-  assert.equal(activeDevWorks[0].workRef, 'W2')
+  // Once settled, delegating the same goal again succeeds as a new work (#W3).
+  const second = await tool('delegate_work', { to: 'Dev', goal: 'Audit ./Config.json now' }, 'c')
+  assert.match(second, /^Delegated work #W3 to Dev/)
 })
 
-test('different wording referencing the same external issue blocks duplicate delegation even to another Bot', async (t) => {
+test('explicit claim_key blocks duplicate delegation across Bots while contextual issue refs stay parallel', async (t) => {
   const home = tempHome()
-  const { agents, tool, stop } = await boot(home, team({ group: false }))
+  const { rt, tool, stop } = await boot(home, team({ group: false }))
   t.after(async () => { await stop(); cleanup(home) })
 
+  // Separate frontend/backend tasks citing the same issue as context (without claim_key) run in parallel.
+  const fe = await tool('delegate_work', { to: 'Dev', goal: 'Implement frontend for Fei-Craft/DS-Bot#7723' }, 'a')
+  const be = await tool('delegate_work', { to: 'Ops', goal: 'Implement backend for Fei-Craft/DS-Bot#7723' }, 'a')
+  assert.match(fe, /^Delegated work #W1 to Dev/)
+  assert.match(be, /^Delegated work #W2 to Ops/)
+
+  // Explicit claim_key locks the repo-qualified issue team-wide.
   await tool('delegate_work', {
     to: 'Dev',
     goal: 'Investigate regression in https://github.com/Fei-Craft/DS-Bot/issues/1234',
+    claim_key: 'https://github.com/Fei-Craft/DS-Bot/issues/1234',
   }, 'a')
 
-  // Different wording + different target Bot (Ops) still blocked by repo-qualified claim held by Dev.
+  // Different wording + different target Bot (Ops) claiming the same repo-qualified issue is blocked.
   await assert.rejects(
     tool('delegate_work', {
       to: 'Ops',
       goal: 'Patch Fei-Craft/DS-Bot#1234 immediately',
+      claim_key: 'Fei-Craft/DS-Bot#1234',
     }, 'a'),
-    /Not sent: task claim "gh:fei-craft\/ds-bot#1234" is already held by Dev \(work #W1\)/,
+    /Not sent: task claim "gh:fei-craft\/ds-bot#1234" is already held by Dev \(work #W3\)/,
   )
   // Unqualified #1234 shorthand also conflicts with the active qualified claim.
   await assert.rejects(
     tool('delegate_work', {
       to: 'Ops',
       goal: 'Patch #1234 immediately',
+      claim_key: '#1234',
     }, 'a'),
-    /Not sent: task claim "gh:fei-craft\/ds-bot#1234" is already held by Dev \(work #W1\)/,
+    /Not sent: task claim "gh:fei-craft\/ds-bot#1234" is already held by Dev \(work #W3\)/,
   )
-  assert.equal(agents.get('c')?.calls.length ?? 0, 0)
 
   // Unrelated repository with the same issue number is NOT blocked.
   const otherRepo = await tool('delegate_work', {
     to: 'Ops',
     goal: 'Patch other-org/other-repo#1234 immediately',
+    claim_key: 'other-org/other-repo#1234',
   }, 'a')
-  assert.match(otherRepo, /^Delegated work #W2 to Ops/)
+  assert.match(otherRepo, /^Delegated work #W4 to Ops/)
 
-  // Cancelling #W1 auto-releases gh:fei-craft/ds-bot#1234 so Ops can take it over.
-  await tool('cancel_work', { target: 'W1', reason: 'reassigning to Ops' }, 'a')
+  // Cancelling #W3 auto-releases gh:fei-craft/ds-bot#1234 so Ops can take it over.
+  await tool('cancel_work', { target: 'W3', reason: 'reassigning to Ops' }, 'a')
   const reassigned = await tool('delegate_work', {
     to: 'Ops',
     goal: 'Patch Fei-Craft/DS-Bot#1234 immediately',
+    claim_key: 'Fei-Craft/DS-Bot#1234',
   }, 'a')
-  assert.match(reassigned, /^Delegated work #W3 to Ops/)
+  assert.match(reassigned, /^Delegated work #W5 to Ops/)
+  assert.equal(
+    rt.coordDb.listWorks({ botId: 'c', activeOnly: true }).filter(w => w.kind !== 'foreground').length,
+    3,
+  )
 })
 
 test('parallel distinct sub-batches and short numbered items are NOT falsely deduplicated', async (t) => {
@@ -345,11 +369,15 @@ test('explicit claim_task / release_claim / list_claims enforce first-write-wins
     /Cannot release claim "queue:cleanup-42": it is held by Dev/,
   )
 
-  // Private Bot's claim is hidden from non-private Bots in list_claims.
+  // Private Bot's claim is hidden from non-private Bots in list_claims AND conflict refusals.
   await tool('claim_task', { key: 'secret:audit-99' }, 'p')
   const opsList = await tool('list_claims', {}, 'c')
   assert.match(opsList, /queue:cleanup-42: Dev/)
   assert.doesNotMatch(opsList, /secret:audit-99/)
+  await assert.rejects(
+    tool('claim_task', { key: 'secret:audit-99' }, 'c'),
+    (err) => /already held by another Bot/.test(err.message) && !/Vault/.test(err.message),
+  )
   const privateList = await tool('list_claims', {}, 'p')
   assert.match(privateList, /secret:audit-99: Vault/)
 
@@ -358,6 +386,76 @@ test('explicit claim_task / release_claim / list_claims enforce first-write-wins
   assert.match(released, /Released task claim "queue:cleanup-42"/)
   const opsClaim = await tool('claim_task', { key: 'queue:cleanup-42' }, 'c')
   assert.match(opsClaim, /Claimed "queue:cleanup-42" for Ops/)
+})
+
+test('external post_to_group reserves invite work, resolveAgent failure strands no claim, duplicate refusal preserves request_id, and deleting a Bot releases its claims', async (t) => {
+  const home = tempHome()
+  const cfg = team({ group: true })
+  // Make Chief (a) an external caller outside room r1 so post_to_group enters the invite path.
+  cfg.rooms.r1.members = ['b', 'c']
+  cfg.rooms.r1.admin = 'b'
+  delete cfg.rooms.r1.sessions.a
+  const { ctx, rt, tool, stop } = await boot(home, cfg)
+  t.after(async () => { await stop(); cleanup(home) })
+
+  // 0. If room resolveAgent fails transiently, no room work or claim is stranded, and retry succeeds.
+  const origResolve = ctx.sessionController.resolveAgent
+  let failOnce = true
+  ctx.sessionController.resolveAgent = async (sessionId) => {
+    if (failOnce) {
+      failOnce = false
+      throw new Error('room agent temporarily unavailable')
+    }
+    return origResolve(sessionId)
+  }
+  const failedPost = await tool('post_to_group', {
+    group: 'Eng',
+    message: '@Dev audit external invite path for #2551',
+    claim_key: 'Fei-Craft/DS-Bot#2551',
+    report_back: false,
+  }, 'a')
+  assert.match(failedPost, /Could not post in "Eng"/)
+  assert.equal(rt.coordDb.listWorks({ botId: 'b', kind: 'room_work', activeOnly: true }).length, 0)
+  assert.equal(rt.coordDb.getClaim('Fei-Craft/DS-Bot#2551'), undefined)
+
+  // 1. Retry after resolveAgent recovers succeeds and reserves invite work for Dev.
+  const posted = await tool('post_to_group', {
+    group: 'Eng',
+    message: '@Dev audit external invite path for #2551',
+    claim_key: 'Fei-Craft/DS-Bot#2551',
+    report_back: false,
+  }, 'a')
+  assert.match(posted, /Posted in "Eng"/)
+
+  // 2. Duplicate delegate_work from another Bot (Ops) with request_id fails without poisoning request_id as uncertain.
+  await assert.rejects(
+    tool('delegate_work', {
+      to: 'Dev',
+      goal: 'audit external invite path for #2551',
+      request_id: 'req-dup-retry-1',
+    }, 'c'),
+    /Not sent:/,
+  )
+
+  // Once the invite work settles, the SAME request_id can be reused cleanly.
+  const inviteWork = rt.coordDb.listWorks({ botId: 'b', kind: 'room_work' }).find(w => w.status === 'queued')
+  assert.ok(inviteWork, 'expected queued room_invite work in SQLite')
+  rt.coordDb.settleWork({ workId: inviteWork.workId, outcome: 'done', summary: 'done' })
+
+  const retried = await tool('delegate_work', {
+    to: 'Dev',
+    goal: 'audit external invite path for #2551',
+    request_id: 'req-dup-retry-1',
+  }, 'c')
+  assert.match(retried, /^Delegated work #W/)
+
+  // 3. Deleting a Bot releases its unbound foreground manual claims.
+  await tool('claim_task', { key: 'queue:ops-only-77' }, 'c')
+  assert.equal(rt.coordDb.getClaim('queue:ops-only-77')?.botId, 'c')
+  await rt.deleteBot('c')
+  assert.equal(rt.coordDb.getClaim('queue:ops-only-77'), undefined)
+  const reclaimed = await tool('claim_task', { key: 'queue:ops-only-77' }, 'b')
+  assert.match(reclaimed, /Claimed "queue:ops-only-77" for Dev/)
 })
 
 test('schema migration v3 -> v4 preserves existing works and enables goal_key dedup and task_claims', (t) => {
@@ -438,6 +536,7 @@ test('schema migration v3 -> v4 preserves existing works and enables goal_key de
     kind: 'task',
     status: 'running',
     goal: 'Fix #2551 after migration',
+    claimKeys: ['gh:2551'],
   })
   assert.equal(created.work.goalKey, normalizeGoalKey('Fix #2551 after migration'))
   assert.equal(db.getClaim('gh:2551')?.workId, 'w_new')
@@ -449,7 +548,7 @@ test('schema migration v3 -> v4 preserves existing works and enables goal_key de
       botId: 'b',
       kind: 'task',
       status: 'running',
-      goal: '  fix   #2551 after migration  ',
+      goal: '  Fix   #2551 after migration  ',
     }),
     error => error?.code === 'coordination/duplicate_goal',
   )

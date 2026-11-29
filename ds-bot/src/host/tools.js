@@ -281,15 +281,15 @@ export function install(rt) {
     return undefined
   }
 
-  const callInGroup = async (room, sender, target, message, follows, { worked = false, callerExchangeId, callerId, parentBatchKey, parentWorkId, returnAddress } = {}) => {
+  const callInGroup = async (room, sender, target, message, follows, { worked = false, callerExchangeId, callerId, parentBatchKey, parentWorkId, returnAddress, claimKeys } = {}) => {
     if (waitsOnMember(rt.coordDb ?? state.roomBatches, room.id, sender.id, target.id, { callerWorkId: parentWorkId })) {
       refuse(`Not sent: ${target.name} is already waiting for your result. Write the result or blocking question in your reply, or use ask_back.`)
     }
     const call = `@${target.name}`
     const everyone = room.members.map(rt.botOf).filter(Boolean)
     const cleanGoal = stripLeadingTargetMentions(message, everyone)
-    if (writableCoordDb() && cleanGoal !== '') {
-      const conflict = rt.coordDb.findAdmissionConflict?.({ botId: target.id, goal: cleanGoal, parentWorkId })
+    if (writableCoordDb() && (cleanGoal !== '' || (claimKeys?.length ?? 0) > 0)) {
+      const conflict = rt.coordDb.findAdmissionConflict?.({ botId: target.id, goal: cleanGoal, ...(claimKeys?.length ? { claimKeys } : {}), parentWorkId })
       if (conflict !== undefined) refuse(formatAdmissionConflict(conflict, target.name, sender.id))
     }
     const alreadyCalls = mentionSpans(message, everyone).some(span => !span.all && span.bot?.id === target.id)
@@ -297,6 +297,7 @@ export function install(rt) {
       progress: true,
       explicitDelegate: true,
       ...(cleanGoal ? { taskGoal: cleanGoal } : {}),
+      ...(claimKeys?.length ? { claimKeys } : {}),
       ...(worked ? { worked: true } : {}),
       ...(callerExchangeId ? { callerExchangeId } : {}),
       ...(callerId ? { callerId } : {}),
@@ -439,7 +440,7 @@ export function install(rt) {
   }
 
   // Dispatches a delegated work request in a single atomic SQLite transaction + `rt.kickScheduler()`.
-  async function dispatchDelegation({ sender, target, text, fromSessionId, fromPart, parentWorkId, imOrigin, follows, toUser = false, when = 'now', request }) {
+  async function dispatchDelegation({ sender, target, text, fromSessionId, fromPart, parentWorkId, imOrigin, follows, toUser = false, when = 'now', request, claimKeys }) {
     const status = rt.statusOf(target.id)
     const long = await rt.attachLong(text, `Work from ${sender.name}.txt`)
     if (long === undefined) {
@@ -514,6 +515,7 @@ export function install(rt) {
           returnAddr: senderReturn,
           title: text,
           goal: text,
+          ...(claimKeys?.length ? { claimKeys } : {}),
           imOrigin,
           ...(willSpawnPeerTask ? {} : { sessionId: targetChat }),
           priority: when === 'queue' ? 'background' : 'interactive',
@@ -726,6 +728,10 @@ export function install(rt) {
         type: 'string',
         description: `Your own name for this request, up to ${NAME_MAX} characters, so a repeat with the same goal is not sent twice. A request_id names one request: with other content it is refused.`,
       },
+      claim_key: {
+        type: 'string',
+        description: 'Optional external task key to lock team-wide while this work is active (for example "owner/repo#1234" or a GitHub issue URL). Only pass this when claiming exclusive ownership of the whole task, not for contextual references.',
+      },
     },
     output,
     async execute(args, exec) {
@@ -795,6 +801,7 @@ export function install(rt) {
         const parentBatchKey = rt.activeRoomBatchKey?.(exec.agent?.id, trigger)
         const parentWorkId = activeWorks[0]
         const retAddr = rt.returnAddress?.({ sessionId: exec.agent?.id, botId: sender.id, roomId: room.id, workId: parentWorkId })
+        const claimKey = typeof args.claim_key === 'string' && args.claim_key.trim() !== '' ? args.claim_key.trim() : undefined
         const send = async () => {
           const receipt = await callInGroup(room, sender, target, text.trim(), followUp, {
             worked: callerWorked,
@@ -803,6 +810,7 @@ export function install(rt) {
             ...(parentBatchKey ? { parentBatchKey } : {}),
             ...(parentWorkId ? { parentWorkId } : {}),
             ...(retAddr ? { returnAddress: retAddr } : {}),
+            ...(claimKey ? { claimKeys: [claimKey] } : {}),
           })
           rt.markExplicitRoomCall?.(trigger?.exchangeId, target.id)
           return receipt
@@ -814,6 +822,7 @@ export function install(rt) {
       if (postedIn !== undefined) refuse(`Not sent: you called ${target.name} in "${postedIn}" in this turn, and it works on that there. Send each task one way only; to add to it, post in that group.`)
       const works = worksOf(exec)
       if (rt.upstreamOf(works).has(target.id)) return upstreamRefusal(exec, sender, target, text.trim(), { reply_to: deliverTo, when })
+      const claimKey = typeof args.claim_key === 'string' && args.claim_key.trim() !== '' ? args.claim_key.trim() : undefined
       const send = async () => {
         const toUser = deliverTo === 'user'
         const parentWorkId = toUser ? undefined : (works[0] ?? rt.resolveWorkForSession?.(exec.agent?.id)?.workId)
@@ -831,6 +840,7 @@ export function install(rt) {
           toUser,
           when,
           request,
+          ...(claimKey ? { claimKeys: [claimKey] } : {}),
         })
       }
       return request === undefined ? await send() : answer(await rt.admitRequest(request, send))
@@ -1646,6 +1656,7 @@ export function install(rt) {
       message: { type: 'string', required: true, description: 'What to say; write "@Name" to choose who answers, and a name without "@" to only mention a member' },
       intent: { type: 'string', enum: ['notice', 'request'], description: 'A notice is visible but never calls members, even if the body contains @names. A request invites answers. Without named members, explicitly use request to open a discussion.' },
       report_back: { type: 'boolean', description: 'Send the group\'s final replies back to you as a new message once its work finishes (default true when your post calls members; set false for a one-way notice)' },
+      claim_key: { type: 'string', description: 'Optional external task key to lock team-wide while this group request is active (for example "owner/repo#1234" or a GitHub issue URL).' },
     },
     output,
     async execute(args, exec) {
@@ -1691,9 +1702,11 @@ export function install(rt) {
       const claims = missingFiles.length > 0 ? { missingFiles } : undefined
       const roomMembers = room.members.map(rt.botOf).filter(Boolean)
       const cleanPostGoal = !notice && named.length > 0 ? stripLeadingTargetMentions(text, roomMembers) : ''
-      if (cleanPostGoal !== '' && writableCoordDb()) {
+      const postClaimKey = typeof args.claim_key === 'string' && args.claim_key.trim() !== '' ? args.claim_key.trim() : undefined
+      const postClaimKeys = postClaimKey ? [postClaimKey] : undefined
+      if ((cleanPostGoal !== '' || postClaimKeys !== undefined) && writableCoordDb()) {
         for (const botId of named) {
-          const conflict = rt.coordDb.findAdmissionConflict?.({ botId, goal: cleanPostGoal, parentWorkId })
+          const conflict = rt.coordDb.findAdmissionConflict?.({ botId, goal: cleanPostGoal, ...(postClaimKeys ? { claimKeys: postClaimKeys } : {}), parentWorkId })
           if (conflict !== undefined) refuse(formatAdmissionConflict(conflict, rt.botOf(botId)?.name, sender.id))
         }
       }
@@ -1704,6 +1717,7 @@ export function install(rt) {
           mentions,
           externalPost: true,
           ...(cleanPostGoal ? { taskGoal: cleanPostGoal } : {}),
+          ...(postClaimKeys ? { claimKeys: postClaimKeys } : {}),
           ...(notice ? { route: roomNote(), quiet: true } : named.length > 0 ? { route: roomRequest(named) } : {}),
           ...(claims ? { claims } : {}),
           ...(callerOrigin ? { callerOrigin } : {}),

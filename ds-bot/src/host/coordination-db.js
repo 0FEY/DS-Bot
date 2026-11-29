@@ -125,7 +125,7 @@ const GH_UNQUALIFIED_KEY_RE = /^gh:(\d+)$/
 
 export function normalizeGoalKey(goal) {
   if (typeof goal !== 'string') return undefined
-  const normalized = goal.replace(/\r\n?/g, '\n').trim().replace(/\s+/g, ' ').toLowerCase()
+  const normalized = goal.replace(/\r\n?/g, '\n').trim().replace(/\s+/g, ' ')
   if (normalized === '') return undefined
   return createHash('sha256').update(normalized).digest('hex')
 }
@@ -1110,16 +1110,14 @@ export function openCoordinationDb({
     return ancestors
   }
 
-  function resolveClaimKeysInput(goal, claimKeys) {
-    if (Array.isArray(claimKeys)) {
-      const unique = new Set()
-      for (const raw of claimKeys) {
-        const key = normalizeClaimKey(raw)
-        if (key !== undefined) unique.add(key)
-      }
-      return [...unique]
+  function resolveClaimKeysInput(claimKeys) {
+    if (!Array.isArray(claimKeys) || claimKeys.length === 0) return []
+    const unique = new Set()
+    for (const raw of claimKeys) {
+      const key = normalizeClaimKey(raw)
+      if (key !== undefined) unique.add(key)
     }
-    return typeof goal === 'string' ? extractClaimKeys(goal) : []
+    return [...unique]
   }
 
   function isLiveClaimRow(row) {
@@ -1166,7 +1164,7 @@ export function openCoordinationDb({
         return { kind: 'duplicate_goal', goalKey: effectiveGoalKey, existingWork: mapWork(dup) }
       }
     }
-    const keys = resolveClaimKeysInput(goal, claimKeys)
+    const keys = resolveClaimKeysInput(claimKeys)
     if (keys.length > 0) {
       const ancestors = ancestorsOf(parentWorkId)
       for (const key of keys) {
@@ -1219,7 +1217,7 @@ export function openCoordinationDb({
     const effectiveGoalKey = typeof goalKey === 'string' && goalKey.trim() !== ''
       ? goalKey.trim()
       : normalizeGoalKey(goal)
-    const effectiveClaimKeys = resolveClaimKeysInput(goal, claimKeys)
+    const effectiveClaimKeys = resolveClaimKeysInput(claimKeys)
 
     if (privacyScoped && resolvedVisibility === 'room') {
       throw new CoordinationError('coordination/privacy_escalation', 'Privacy-scoped work cannot be created with room visibility')

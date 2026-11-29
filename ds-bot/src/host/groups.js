@@ -962,7 +962,7 @@ export function install(rt) {
     return rest.trim()
   }
 
-  const openRoomInviteWork = (room, callees, { goal } = {}) => {
+  const openRoomInviteWork = (room, callees, { goal, claimKeys } = {}) => {
     const handle = writableDb()
     const cleanGoal = typeof goal === 'string' && goal.trim() !== '' ? goal.trim() : undefined
     if (handle === null || callees.length === 0 || cleanGoal === undefined) return undefined
@@ -987,6 +987,7 @@ export function install(rt) {
             privacyScoped: isPrivateBot(peer),
             sessionId: peerSession,
             goal: cleanGoal,
+            ...(Array.isArray(claimKeys) && claimKeys.length > 0 ? { claimKeys } : {}),
             meta: { role: 'room_invite', roomId: room.id },
           })
         } catch (error) {
@@ -1005,7 +1006,7 @@ export function install(rt) {
     })
   }
 
-  const openRoomCall = (room, callerBotId, callees, { parentWorkId, callerExchangeId, follows, returnAddress, goal } = {}) => {
+  const openRoomCall = (room, callerBotId, callees, { parentWorkId, callerExchangeId, follows, returnAddress, goal, claimKeys } = {}) => {
     const handle = writableDb()
     if (handle === null || !callerBotId || callees.length === 0) return undefined
     const callerBot = rt.botOf(callerBotId)
@@ -1072,6 +1073,7 @@ export function install(rt) {
             parentWorkId: parentWork.workId,
             roomId: room.id,
             ...(cleanGoal ? { goal: cleanGoal } : {}),
+            ...(Array.isArray(claimKeys) && claimKeys.length > 0 ? { claimKeys } : {}),
             originKind: 'group',
             visibility: isPrivateBot(peer) ? 'private' : 'room',
             privacyScoped: isPrivateBot(peer),
@@ -3741,8 +3743,9 @@ export function install(rt) {
               follows: postExtra.route?.follows,
               returnAddress: postExtra.returnAddress,
               goal: callGoal,
+              claimKeys: postExtra.claimKeys,
             })
-          : openRoomInviteWork(room, callTargets, { goal: callGoal })
+          : openRoomInviteWork(room, callTargets, { goal: callGoal, claimKeys: postExtra.claimKeys })
         if (opened?.cycle === true) return { cycle: true }
         if (opened?.duplicate === true) return { duplicate: true, error: opened.error, target: opened.target }
         if (opened?.children?.length > 0) {
