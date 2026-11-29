@@ -23990,6 +23990,7 @@ var DSML_EDGE_TOP = /^(?:[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?:\r?\n|$))+
 var DSML_EDGE_END = /(?:\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*)+$/i;
 var DSML_TAG_LINE = /\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?=\r?\n)/gi;
 var DSML_TAG_INLINE = /[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*/gi;
+var stripLongNote = (text) => text.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\n/, "");
 var stripToolCallTags = (text) => {
   const value = String(text ?? "");
   if (!DSML_CLOSING_TAG.test(value)) return value;
@@ -50055,7 +50056,6 @@ ${opened.marker}`,
     code: blockCode(body, opened.line, opened.marker)
   };
 }
-var stripLongNote = (text) => text.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\n/, "");
 function useFold(text, { limit = FOLD_AT, whole: whole2, live = false, markdown = true } = {}) {
   const [open, setOpen] = (0, import_react35.useState)(false);
   const [read, setRead] = (0, import_react35.useState)();
@@ -52243,6 +52243,10 @@ function stableFallbackBot(row, id, name, color) {
   }
   return cached;
 }
+async function readPostText(actions, file) {
+  const value = await actions.fileText(file);
+  return typeof value?.text === "string" ? { ...value, text: stripToolCallTags(value.text) } : value;
+}
 function stableWhole(row, actions) {
   if (!row.file) return void 0;
   let cached = wholeLoaderCache.get(row);
@@ -52251,7 +52255,7 @@ function stableWhole(row, actions) {
       file: row.file,
       length: row.length,
       actions,
-      value: { length: row.length, load: () => actions.fileText(row.file) }
+      value: { length: row.length, load: () => readPostText(actions, row.file) }
     };
     wholeLoaderCache.set(row, cached);
   }
@@ -52606,7 +52610,7 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
           messageId: postMessageId,
           changes: source.changes,
           mentionRefs: roster.sessionMentions?.[sessionId]?.[data.seq]?.post,
-          whole: file ? { length: source.length, load: () => actions.fileText(file) } : void 0
+          whole: file ? { length: source.length, load: () => readPostText(actions, file) } : void 0
         });
       }
       if (source.role === "report") {

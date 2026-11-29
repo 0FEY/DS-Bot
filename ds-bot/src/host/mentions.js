@@ -1,5 +1,5 @@
 import { captureMentionRefs, sliceMentionRefs } from '../shared/mentions.js'
-import { stripToolCallTags } from '../shared/assistant-text.js'
+import { stripLongNote, stripToolCallTags } from '../shared/assistant-text.js'
 import { SOURCE_KIND } from './constants.js'
 
 const bookOf = sessionId => `mentions-${sessionId}`
@@ -40,16 +40,21 @@ export function install(rt) {
     }
     const blocks = textBlocks(event.data.content)
     const text = blocks.join('\n')
-    if (!text.includes('@')) return
     if (post) {
+      const { source } = event.data
+      const preview = blocks.map(stripToolCallTags).join('\n').replace(POST_HEADER, '')
+      const shown = source.length === undefined ? preview : stripLongNote(preview)
+      if (source.postMentionRefs === undefined && !shown.includes('@')) return
+      const refs = source.postMentionRefs ?? captureMentionRefs(shown, bots)
       ledger.append(bookOf(sessionId), {
         seq: event.seq,
-        trimmed: captureMentionRefs(stripToolCallTags(text.trim().replace(POST_HEADER, '')), bots),
-        post: captureMentionRefs(blocks.map(stripToolCallTags).join('\n').replace(POST_HEADER, ''), bots),
+        trimmed: refs,
+        post: refs,
       })
       rt.publishFeed?.('live', {})
       return
     }
+    if (!text.includes('@')) return
     const lines = captureMentionRefs(text, bots)
     const offset = text.length - text.trimStart().length
     ledger.append(bookOf(sessionId), {

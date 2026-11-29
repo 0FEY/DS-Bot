@@ -942,6 +942,24 @@ test('a long post still calls a member named in its opening', async (t) => {
   assert.deepEqual(host.agentOf('gb').calls, [])
 })
 
+test('a long post keeps Bot links in its preview and full attachment after a rename', async (t) => {
+  const store = fakeAttachments()
+  const host = await start(t, {}, { attachments: store })
+  const opening = '@Tester check the beginning. '
+  const message = `${opening}${filler(LONG_HEAD)} @Writer check the end. ${filler(MESSAGE_INLINE_MAX)}`
+  await host.tool('post_to_group', { group: 'Ops', message, intent: 'notice' }, 'a')
+  const post = host.takePost()
+  host.emit('r1', 'user/message', { content: post.content, source: post.source })
+  const preview = postBody(post).split('\n').slice(1).join('\n')
+  const { whole } = fileOf(store, post)
+  assert.equal((await host.call('update-bot', { id: 'c', name: 'Reviewer' })).ok, true)
+  assert.equal((await host.call('update-bot', { id: 'b', name: 'Editor' })).ok, true)
+  const { bots, sessionMentions } = (await host.call('state', {})).value
+  const [record] = Object.values(sessionMentions.r1)
+  assert.match(linkMentions(preview, bots, 'a', undefined, record.post), /^\[Reviewer\]\(https:\/\/bots\.local\/c\)/)
+  assert.match(linkMentions(whole, bots, 'a', undefined, record.post), /\[Editor\]\(https:\/\/bots\.local\/b\) check the end/)
+})
+
 test('an ordinary member\'s long post calls the member it names past the preview', async (t) => {
   const store = fakeAttachments()
   const host = await start(t, {}, { attachments: store })

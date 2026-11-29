@@ -107,7 +107,7 @@ export function foldView(text, limit = FOLD_AT, markdown = true) {
 
 // The line a long message that went as a file starts with (the host's attachLong) is
 // for the model; the chat shows "Show all" instead.
-export const stripLongNote = text => text.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\n/, '')
+export { stripLongNote } from '../shared/assistant-text.js'
 
 // `shown`: the text to show now; `control`: what goes under it (null for a short text).
 // `whole`, when `text` is only the start of the message: its `length`, and `load()`,

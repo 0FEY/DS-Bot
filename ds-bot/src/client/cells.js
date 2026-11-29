@@ -1023,6 +1023,11 @@ function stableFallbackBot(row, id, name, color) {
   return cached
 }
 
+async function readPostText(actions, file) {
+  const value = await actions.fileText(file)
+  return typeof value?.text === 'string' ? { ...value, text: stripToolCallTags(value.text) } : value
+}
+
 function stableWhole(row, actions) {
   if (!row.file) return undefined
   let cached = wholeLoaderCache.get(row)
@@ -1031,7 +1036,7 @@ function stableWhole(row, actions) {
       file: row.file,
       length: row.length,
       actions,
-      value: { length: row.length, load: () => actions.fileText(row.file) },
+      value: { length: row.length, load: () => readPostText(actions, row.file) },
     }
     wholeLoaderCache.set(row, cached)
   }
@@ -1407,7 +1412,7 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
           claims: source.claims, anchorSessionId: sessionId, turn, messageId: postMessageId,
           changes: source.changes,
           mentionRefs: roster.sessionMentions?.[sessionId]?.[data.seq]?.post,
-          whole: file ? { length: source.length, load: () => actions.fileText(file) } : undefined,
+          whole: file ? { length: source.length, load: () => readPostText(actions, file) } : undefined,
         })
       }
       if (source.role === 'report') {
