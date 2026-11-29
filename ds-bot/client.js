@@ -44312,8 +44312,9 @@ var modelMenuLabel = (bot) => t("Model for {name}", { name: bot.name });
 function ModelMenu(props) {
   return props.inline ? (0, import_react22.createElement)(InlineModelMenu, props) : (0, import_react22.createElement)(PopupModelMenu, props);
 }
-function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact: compact2 = false, disabled = false, align = "right", onPick, onPickEffort, withEfforts = true, fallbackModel }) {
+function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact: compact2 = false, disabled = false, align = "right", onPick, onPickEffort, withEfforts = true, fallbackModel, portalRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(wide ? 260 : 240, align);
+  const portal = shownPlace && (portalRef ? portalRef.current : document.body);
   const picker = useModelPicker({ bot, roster, actions, run: run2, onPick, onPickEffort, withEfforts, fallbackModel });
   const { manage, hasEfforts } = picker;
   const hasModels = picker.models.length > 0;
@@ -44344,7 +44345,7 @@ function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact
     import_react22.Fragment,
     null,
     modelTrigger(picker, { wide, compact: compact2, disabled, button, isOpen, onClick: toggle }),
-    shownPlace ? (0, import_react_dom2.createPortal)((0, import_react22.createElement)(
+    portal ? (0, import_react_dom2.createPortal)((0, import_react22.createElement)(
       "div",
       { ref: menu, className: `bt-menu bt-model-menu${shownPlace.bottom !== void 0 ? " bt-menu-up" : ""}`, "data-wide": wide || void 0, role: "menu", "aria-label": modelMenuLabel(bot), style: shownPlace, "data-leaving": leaving || void 0 },
       modelSearch(picker, menu),
@@ -44356,7 +44357,7 @@ function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact
         hasEfforts && manage ? (0, import_react22.createElement)("div", { className: "bt-menu-sep", role: "separator" }) : null,
         manage ? manageButton(manage, close) : null
       ) : null
-    ), document.body) : null
+    ), portal) : null
   );
 }
 function InlineModelMenu({ bot, roster, actions, run: run2, wide = false, onPick, onPickEffort, withEfforts = true }) {
@@ -44785,8 +44786,9 @@ function presetRow(row, current2, pick2) {
     (0, import_react23.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, row.id === current2 ? (0, import_react23.createElement)(CheckIcon) : null)
   );
 }
-function AgentPresetMenu({ value, presets = null, error = "", onRefresh, onPick, wide = false, disabled = false }) {
+function AgentPresetMenu({ value, presets = null, error = "", onRefresh, onPick, wide = false, disabled = false, portalRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu();
+  const portal = shownPlace && (portalRef ? portalRef.current : document.body);
   const state = presetState(value, presets);
   const rows2 = presetRows(value, presets);
   const current2 = state.id;
@@ -44848,8 +44850,7 @@ function AgentPresetMenu({ value, presets = null, error = "", onRefresh, onPick,
       ),
       (0, import_react23.createElement)(Caret)
     ),
-    // The menu lives in the document, so it is not cut off by the panel it opens from.
-    shownPlace ? (0, import_react_dom3.createPortal)(node, document.body) : null
+    portal ? (0, import_react_dom3.createPortal)(node, portal) : null
   );
 }
 var AGENT_PRESET_CSS = `
@@ -62215,6 +62216,8 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   const [busy, setBusy] = (0, import_react58.useState)(false);
   const [error, setError] = (0, import_react58.useState)("");
   const fileRef = (0, import_react58.useRef)(null);
+  const dialogRef = (0, import_react58.useRef)(null);
+  const portalRef = inline ? void 0 : dialogRef;
   const localAgents = useLocalAgents(mode === "local");
   const [reading, readModels] = useAgentModels(actions);
   const local = mode === "local";
@@ -62340,7 +62343,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
       "div",
       { className: "bt-field" },
       (0, import_react58.createElement)("span", { className: "bt-field-label" }, t("Model"), local && reading ? (0, import_react58.createElement)(ReadingModels) : null),
-      (0, import_react58.createElement)(ModelMenu, { bot: { id: "new-bot", name: finalName, model: chosen || void 0, effort: chosenEffort }, roster, actions, wide: true, onPick: (ref) => {
+      (0, import_react58.createElement)(ModelMenu, { bot: { id: "new-bot", name: finalName, model: chosen || void 0, effort: chosenEffort }, roster, actions, wide: true, portalRef, onPick: (ref) => {
         if (local) {
           if (ref !== agentModel) {
             setAgentModel(ref);
@@ -62359,7 +62362,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
       "div",
       { className: "bt-field" },
       (0, import_react58.createElement)("span", { className: "bt-field-label" }, t("Agent preset")),
-      (0, import_react58.createElement)(AgentPresetMenu, { value: agentPreset, presets, error: presetError, onPick: setAgentPreset, onRefresh: refreshPresets, wide: true }),
+      (0, import_react58.createElement)(AgentPresetMenu, { value: agentPreset, presets, error: presetError, onPick: setAgentPreset, onRefresh: refreshPresets, wide: true, portalRef }),
       (0, import_react58.createElement)("span", { className: presetError ? "bt-note bt-danger" : "bt-note" }, presetError ? t("The preset list could not be loaded.") : agentPreset ? t("The Bot runs on the {name} agent preset.", { name: presetState(agentPreset, presets).name }) : t("The Bot runs on the default agent preset."))
     ) : null,
     error ? (0, import_react58.createElement)("div", { className: "bt-error", role: "alert", style: { padding: 0 } }, error) : null,
@@ -62373,7 +62376,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   if (inline) return (0, import_react58.createElement)("div", { className: "bt-create-inline", role: "group", "aria-label": t("Create Bot") }, card);
   return (0, import_react58.createElement)(
     "div",
-    { className: "bt-create", role: "dialog", "aria-modal": true, "aria-label": t("Create Bot") },
+    { ref: dialogRef, className: "bt-create", role: "dialog", "aria-modal": true, "aria-label": t("Create Bot") },
     (0, import_react58.createElement)(
       "div",
       { className: "bt-create-head" },
