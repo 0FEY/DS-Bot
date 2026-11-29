@@ -493,6 +493,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const idleCloseMs = this.deps.idleCloseMs ?? IDLE_CLOSE_MS
     const activeToolCloseMs = Math.max(idleCloseMs, this.deps.activeToolCloseMs ?? ACTIVE_TOOL_CLOSE_MS)
     let quietMs = 0
+    let toolWasRunning = false
     const arm = (ms) => {
       live.idle = setTimeout(() => {
         if (live.dead) return
@@ -501,11 +502,18 @@ export class LocalAgentAdapter extends LlmAdapter {
           live.scheduleIdle()
           return
         }
-        if (live.state === 'running' && quietMs < activeToolCloseMs && live.engine.toolRunning?.(live.engineSession) === true) {
-          arm(activeToolCloseMs - quietMs)
+        const running = live.state === 'running'
+        const toolRunning = running && live.engine.toolRunning?.(live.engineSession) === true
+        if (toolRunning && quietMs < activeToolCloseMs) {
+          toolWasRunning = true
+          arm(Math.min(idleCloseMs, activeToolCloseMs - quietMs))
           return
         }
-        const error = live.state === 'running'
+        if (running && !toolRunning && toolWasRunning) {
+          live.scheduleIdle()
+          return
+        }
+        const error = running
           ? new LlmError(`${live.spec.name} stalled: no activity before the local-agent idle timeout.`, 'LOCAL_AGENT_EXIT')
           : undefined
         void this.closeLive(live, { idle: true, error })
@@ -515,6 +523,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.scheduleIdle = () => {
       clearTimeout(live.idle)
       quietMs = 0
+      toolWasRunning = false
       if (live.dead || !(idleCloseMs > 0)) return
       arm(idleCloseMs)
     }
