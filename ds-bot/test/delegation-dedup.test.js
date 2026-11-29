@@ -1056,3 +1056,183 @@ test('#2359: rows a completed previous turn already consumed never match as curr
     (error) => error.code === 'coordination/duplicate_goal',
   )
 })
+
+test('#2359: a queued foreground work after a completed batch carries NO in-flight rows — the consumed rows never duplicate-reject', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const dmA = env.agentMap.get('dm-a')
+  await makeHelperBusy(env)
+
+  // Turn 1 runs a batch to completion and yields to idle.
+  const fg = env.rt.ensureForegroundWorkForBot('b')
+  env.rt.coordDb.receiveMessage({
+    workId: fg.workId,
+    kind: 'request',
+    dedupKey: 'done-batch-1',
+    senderAddress: 'foreground:a',
+    senderBotId: 'a',
+    bodyPreview: 'Reset the checkout and restart the service',
+    payload: { role: 'request', text: 'Reset the checkout and restart the service', source: { senderName: 'Chief' } },
+    wake: true,
+  })
+  const first = env.rt.coordDb.claimReady({ workId: fg.workId, owner: 'test' })
+  assert.ok(first?.work !== undefined)
+  env.rt.coordDb.markDelivered(fg.workId, 1)
+  env.rt.coordDb.ackInbox(fg.workId, 1, { claimToken: first.claimToken })
+  env.rt.coordDb.yieldWork({ workId: fg.workId, claimToken: first.claimToken, nextStatus: 'idle' })
+
+  // New input arrives and the work queues for its next turn — NOT yet claimed. There is no
+  // active execution batch at all: only the unread row is pending, and rows the finished
+  // batch consumed belong to history. Before the fix the timestamp filter fell apart on an
+  // unclaimed work (`claimed_at` is NULL), sweeping the consumed row into the scan.
+  env.rt.coordDb.receiveMessage({
+    workId: fg.workId,
+    kind: 'request',
+    dedupKey: 'queued-batch-1',
+    senderAddress: 'foreground:a',
+    senderBotId: 'a',
+    bodyPreview: 'Write the weekly summary',
+    payload: { role: 'request', text: 'Write the weekly summary', source: { senderName: 'Chief' } },
+    wake: true,
+  })
+  assert.equal(env.rt.coordDb.getWork(fg.workId).status, 'queued')
+
+  const admitted = await env.tool('delegate_work').execute({ to: 'Helper', goal: 'Reset the checkout and restart the service' }, execOf(dmA))
+  assert.match(admitted, /Delegated/, 'a queued work must not duplicate-reject on rows a finished batch consumed')
+  assert.equal((env.rt.botOf('b').tasks ?? []).length, 1, 'the fresh delegation is admitted')
+
+  // The genuinely pending unread row of the queued work DOES still dedup.
+  await assert.rejects(
+    () => env.tool('delegate_work').execute({ to: 'Helper', goal: 'Write the weekly summary' }, execOf(dmA)),
+    (error) => error.code === 'coordination/duplicate_goal',
+  )
+})
+
+test('#2359: consumed prior rows never match a running work regardless of timing — the batch bounds are structural', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const dmA = env.agentMap.get('dm-a')
+  await makeHelperBusy(env)
+
+  // Same scenario as the previous-turn test but WITHOUT any artificial clock separation:
+  // ack and the next claim may share a millisecond and the outcome must not change, because
+  // batch membership is decided by the frozen sequence watermark, never by timestamps.
+  const fg = env.rt.ensureForegroundWorkForBot('b')
+  env.rt.coordDb.receiveMessage({
+    workId: fg.workId,
+    kind: 'request',
+    dedupKey: 'tight-batch-1',
+    senderAddress: 'foreground:a',
+    senderBotId: 'a',
+    bodyPreview: 'Reset the checkout and restart the service',
+    payload: { role: 'request', text: 'Reset the checkout and restart the service', source: { senderName: 'Chief' } },
+    wake: true,
+  })
+  const first = env.rt.coordDb.claimReady({ workId: fg.workId, owner: 'test' })
+  assert.ok(first?.work !== undefined)
+  env.rt.coordDb.markDelivered(fg.workId, 1)
+  env.rt.coordDb.ackInbox(fg.workId, 1, { claimToken: first.claimToken })
+  env.rt.coordDb.yieldWork({ workId: fg.workId, claimToken: first.claimToken, nextStatus: 'idle' })
+  // No sleep: the very next operations may land in the same millisecond as the ack.
+
+  env.rt.coordDb.receiveMessage({
+    workId: fg.workId,
+    kind: 'request',
+    dedupKey: 'tight-batch-2',
+    senderAddress: 'foreground:a',
+    senderBotId: 'a',
+    bodyPreview: 'Write the weekly summary',
+    payload: { role: 'request', text: 'Write the weekly summary', source: { senderName: 'Chief' } },
+    wake: true,
+  })
+  const second = env.rt.coordDb.claimReady({ workId: fg.workId, owner: 'test' })
+  assert.ok(second?.work !== undefined)
+  env.rt.coordDb.markDelivered(fg.workId, 2)
+  env.rt.coordDb.ackInbox(fg.workId, 2, { claimToken: second.claimToken })
+  const running = env.rt.coordDb.getWork(fg.workId)
+  assert.equal(running.status, 'running')
+  assert.equal(running.claimedFromSeq, 1, 'the frozen watermark partitions the finished batch out of the current one')
+
+  const admitted = await env.tool('delegate_work').execute({ to: 'Helper', goal: 'Reset the checkout and restart the service' }, execOf(dmA))
+  assert.match(admitted, /Delegated/, 'the prior batch row must never misclassify as in-flight, even same-millisecond')
+
+  // The CURRENT batch rows still dedup — including the row delivered at exactly the watermark.
+  await assert.rejects(
+    () => env.tool('delegate_work').execute({ to: 'Helper', goal: 'Write the weekly summary' }, execOf(dmA)),
+    (error) => error.code === 'coordination/duplicate_goal',
+  )
+})
+
+test('claimed_from_seq freezes the consumed watermark exactly — a controlled-clock ack and claim in the same millisecond', async (t) => {
+  const { openCoordinationDb } = await import('../src/host/coordination-db.js')
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-claimseq-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  // The clock NEVER advances: every ack and every claim share one millisecond, the exact
+  // interleaving the timestamp heuristic could not survive.
+  let tick = 1000
+  const db = openCoordinationDb({ home, now: () => tick })
+  t.after(() => { try { db.close() } catch {} })
+
+  const created = db.createWork({
+    workId: 'w-clock',
+    botId: 'b',
+    kind: 'foreground',
+    logicalAddress: 'foreground:b',
+    status: 'idle',
+    priority: 'foreground',
+    meta: {},
+  })
+  assert.ok(created.work !== undefined)
+  db.receiveMessage({
+    workId: 'w-clock',
+    kind: 'request',
+    dedupKey: 'clock-1',
+    senderAddress: 'foreground:a',
+    senderBotId: 'a',
+    bodyPreview: 'first task',
+    payload: { text: 'first task' },
+    wake: true,
+  })
+  const first = db.claimReady({ workId: 'w-clock', owner: 'test' })
+  assert.ok(first?.work !== undefined)
+  assert.equal(first.work.claimedFromSeq, 0, 'the first claim starts before anything was consumed')
+  db.markDelivered('w-clock', 1)
+  db.ackInbox('w-clock', 1, { claimToken: first.claimToken })
+  db.yieldWork({ workId: 'w-clock', claimToken: first.claimToken, nextStatus: 'idle' })
+
+  db.receiveMessage({
+    workId: 'w-clock',
+    kind: 'request',
+    dedupKey: 'clock-2',
+    senderAddress: 'foreground:a',
+    senderBotId: 'a',
+    bodyPreview: 'second task',
+    payload: { text: 'second task' },
+    wake: true,
+  })
+  const second = db.claimReady({ workId: 'w-clock', owner: 'test' })
+  assert.ok(second?.work !== undefined)
+  assert.equal(second.work.claimedFromSeq, 1, 'the second claim freezes the watermark exactly at the consumed row')
+  assert.equal(second.work.claimedInboxSeq, 2, 'the batch covers exactly the rows the claim was dispatched on')
+  // The exact batch of the second claim is therefore (1, 2]: the first task's row can never
+  // be misclassified as in-flight however the ack/claim timestamps interleave.
+  assert.equal(second.work.claimedAt, first.work.claimedAt, 'the clock never advanced — same-millisecond ack and claim')
+
+  // A mid-turn delivery extends the batch tail beyond the claim watermark.
+  db.receiveMessage({
+    workId: 'w-clock',
+    kind: 'revise',
+    dedupKey: 'clock-3',
+    senderAddress: 'foreground:a',
+    senderBotId: 'a',
+    bodyPreview: 'addition',
+    payload: { text: 'addition' },
+    wake: true,
+  })
+  db.ackInbox('w-clock', 3, { claimToken: second.claimToken })
+  const third = db.getWork('w-clock')
+  assert.equal(third.claimedFromSeq, 1, 'the frozen start never moves during the claim')
+  assert.equal(third.claimedInboxSeq, 2, 'the claim watermark stays where the batch was dispatched')
+  assert.equal(third.lastDeliveredSeq, 3, 'the mid-turn delivery extends the batch tail exactly')
+  tick += 0 // keep the clock fixed; structure, not time, must carry the truth
+})

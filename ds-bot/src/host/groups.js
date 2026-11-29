@@ -1200,23 +1200,38 @@ export function install(rt) {
       if (typeof botId !== 'string' || botId === '') continue
       const entry = { roomId, botId, posterId, text, round }
       const list = activeInvites.get(botId) ?? []
-      if (!list.some(item => item.roomId === roomId && item.text === text && item.consumedAt === undefined)) {
+      // The dedup key is the (round, room, text) triple: two mentions of the same words in
+      // DIFFERENT rounds are two separate executions (each arms its own turn), so an entry
+      // of a newer round must never be folded into an older round's entry — otherwise the
+      // older round's end-of-round cleanup would erase the newer execution's visibility.
+      if (!list.some(item => item.roomId === roomId && item.text === text && item.round === round && item.consumedAt === undefined)) {
         list.push(entry)
         activeInvites.set(botId, list)
       }
     }
   }
-  const consumeInvitesOf = (roomId, botId) => {
-    const list = activeInvites.get(botId)
-    if (list === undefined) return
+  // Snapshots the member's unconsumed invites in a room: the input one turn is about to
+  // take up. Anything arriving after the snapshot belongs to the NEXT turn, so consumption
+  // must be limited to exactly this snapshot — a blanket consume-at-turn-end would retire
+  // invites the running turn never saw.
+  const inviteSnapshot = (roomId, botId) => new Set(
+    (activeInvites.get(botId) ?? []).filter(entry => entry.roomId === roomId && entry.consumedAt === undefined),
+  )
+  const consumeInvites = (entries) => {
+    if (entries === undefined || entries.size === 0) return
     const ts = Date.now()
-    for (const entry of list) {
-      if (entry.roomId === roomId && entry.consumedAt === undefined) entry.consumedAt = ts
+    for (const entry of entries) {
+      if (entry.consumedAt === undefined) entry.consumedAt = ts
     }
   }
   const dropRoundInvites = (round) => {
+    // Retire ONLY entries that belong to this exact round object. A round ends only after
+    // every turn it armed has finished, so both consumed and unconsumed entries of THIS
+    // round are dead either way — while entries of any other round (registered for a round
+    // that started or posts that arrived during this round's execution) are keyed by their
+    // own round object and are never touched here.
     for (const [botId, list] of activeInvites) {
-      const kept = list.filter(entry => entry.round !== round || entry.consumedAt !== undefined)
+      const kept = list.filter(entry => entry.round !== round)
       if (kept.length !== list.length) {
         if (kept.length === 0) activeInvites.delete(botId)
         else activeInvites.set(botId, kept)
@@ -1250,7 +1265,12 @@ export function install(rt) {
       if (post.logged !== undefined || isStoppedRelay(post)) return false
       if (post.botId === botId) return false
       if (post.kickoff === true || post.goal !== undefined) return false
-      if (post.progress === true || post.late === true || post.quiet === true) return false
+      // Genuine non-delegation progress/status notices never carry an assignment, so they
+      // are skipped — but an explicit group delegation (`delegate_work` in a group) IS the
+      // assignment: `callInGroup` posts it with `progress: true` because the posting Bot is
+      // mid-turn, and skipping it here left the queued delegation invisible to admission
+      // dedup, so a repeat cold-round delegation escaped the duplicate receipt.
+      if ((post.progress === true && post.explicitDelegate !== true) || post.late === true || post.quiet === true) return false
       if (post.failed !== undefined || post.resumed === true || post.stopped === true || post.done === true) return false
       if (post.resumedPause === true) return false
       if ((post.dedupDuplicateIds ?? []).includes(botId)) return false
@@ -1433,15 +1453,62 @@ export function install(rt) {
     if (set === undefined) pendingQueuedChildRelays.set(parentWorkId, set = new Set())
     set.add(exchangeId)
   }
+  // Works whose END-OF-TURN evaluation already ran and decided to park: only then may a
+  // relay resolution release the work, because the final reply is already written and no
+  // further delegations can come out of that turn. A caller work is `waiting` from the
+  // moment it is created, so its status alone cannot tell a parked finished turn from one
+  // still executing. Bounded FIFO: an entry evicted before its relay resolves falls back
+  // to the pre-fix behavior, never to a wrong release — every release re-checks live state.
+  const turnEndParkedCallers = new Set()
+  const noteTurnEndParked = (workId) => {
+    if (typeof workId !== 'string' || workId === '') return
+    turnEndParkedCallers.delete(workId)
+    turnEndParkedCallers.add(workId)
+    if (turnEndParkedCallers.size > 500) turnEndParkedCallers.delete(turnEndParkedCallers.values().next().value)
+  }
   const clearPendingChildRelay = (parentWorkId, exchangeId) => {
     if (!parentWorkId) return
     const set = pendingQueuedChildRelays.get(parentWorkId)
     if (set === undefined) return
-    if (exchangeId === undefined) pendingQueuedChildRelays.delete(parentWorkId)
-    else {
-      set.delete(exchangeId)
-      if (set.size === 0) pendingQueuedChildRelays.delete(parentWorkId)
+    if (exchangeId === undefined) {
+      pendingQueuedChildRelays.delete(parentWorkId)
+      releaseOrphanedCallerWork(parentWorkId)
+      return
     }
+    set.delete(exchangeId)
+    if (set.size === 0) {
+      pendingQueuedChildRelays.delete(parentWorkId)
+      // A cold-round relay resolving to NOTHING (every target deduplicated: no child work,
+      // no wait, no result) must not leave the parent parked on an obligation that never
+      // existed — re-evaluate right here, because the end-of-turn evaluation that parked it
+      // only re-runs on events that will never come for a childless caller.
+      releaseOrphanedCallerWork(parentWorkId)
+    }
+  }
+  // Releases a caller work whose delegating turn has ENDED (it was parked by its
+  // end-of-turn evaluation) and which nothing keeps open anymore: no open child calls or
+  // waits, no other queued child relays. Without obligations a passive collector must not
+  // outlive its turn — it settles cleanly instead of stranding in `waiting` forever.
+  // Mid-turn parents are never touched: their own end-of-turn evaluation re-reads the
+  // state and decides correctly when the turn actually finishes.
+  function releaseOrphanedCallerWork(parentWorkId) {
+    if (!turnEndParkedCallers.has(parentWorkId)) return
+    const handle = writableDb()
+    if (handle === null) return
+    const work = handle.getWork(parentWorkId)
+    if (work === undefined || (!isCallerWork(work) && !isCallWork(work)) || work.status !== 'waiting') return
+    turnEndParkedCallers.delete(parentWorkId)
+    if (openChildWaitsOf(parentWorkId).length > 0 || handle.listWaits({ workId: parentWorkId, status: 'open' }).length > 0) return
+    if ((pendingQueuedChildRelays.get(parentWorkId)?.size ?? 0) > 0) return
+    const room = rt.roomOf(work.roomId)
+    if (room === undefined) return
+    const member = rt.botOf(work.botId)
+    if (unreadChildResultsOf(parentWorkId).length > 0) {
+      void resumeParentWithUnreadResults(room, member, work).catch(error => rt.warn('ds-bot: resuming a released group parent failed: %s', error))
+      return
+    }
+    void settleRoomCallWork(room, parentWorkId, 'done', { member })
+      .catch(error => rt.warn('ds-bot: settling an orphaned group caller failed: %s', error))
   }
   // Bounded dedup set of delivered top-level `roomResult` parentWorkIds so replaying a queued
   // result relay after the batch closed cannot wake its caller a second time.
@@ -2639,16 +2706,18 @@ export function install(rt) {
     existingChildren,
     goalText,
     inviteText,
+    invitePosterId,
     dedupExcludeExchangeId,
   } = {}) {
     if (callees.length === 0) return { ok: true }
-    // A genuine user invite (no delegating Bot, no result, no resume) wakes its members
-    // without any work row: register the input it carries so admission dedup sees the
-    // execution starting here (`scanGroupInvites`). Bot-authored invites register at
-    // admission instead — their posts carry `dedupAdmitted`, and a cold post waits in the
-    // queue long before any round exists.
+    // An invite (no explicit delegation call, no result, no resume) wakes its members
+    // without any work row: register the input it carries when the round arms the slots,
+    // so admission dedup sees the execution starting here (`scanGroupInvites`) however the
+    // invite arrived — a user post, or a Bot-authored mention dequeued from a cold or warm
+    // round. `invitePosterId` keeps the strict privacy filter honest: a private Bot's
+    // invite matches only for the poster that caused it.
     if (by === undefined && !resultOnly && resumeWorkId === undefined && typeof inviteText === 'string' && inviteText.trim() !== '') {
-      registerInvites(round.roomId, callees.map(peer => peer.id), { posterId: undefined, text: inviteText, round })
+      registerInvites(round.roomId, callees.map(peer => peer.id), { posterId: invitePosterId, text: inviteText, round })
     }
     const room = rt.roomOf(round.roomId)
     let childWorkByBot = existingChildren
@@ -2975,6 +3044,10 @@ export function install(rt) {
       const claims = body !== '' && completedSession ? claimsOf(completedSession, body, worked, (slot.explicitCalls?.size ?? 0) > 0) : undefined
       posted.push(postInRound(room, member, body, Date.now() - startedAt, claims, changes, route, presented))
     }
+    // Snapshot the invites THIS turn is taking up before it starts: exactly these entries
+    // retire when the turn ends. Invites posted during the turn arm the next turn, which
+    // has not consumed them yet, so they must keep their visibility until then.
+    const turnInvites = inviteSnapshot(room.id, member.id)
     const reply = await roomTurn(
       room, member, session.id, { text, images: prompt.images, files: prompt.files, meta: prompt.meta }, slot.note ?? 'your turn', signal, round, slot, said,
       line => publish(line, undefined, undefined, { interim: true }),
@@ -2983,9 +3056,8 @@ export function install(rt) {
       () => consumeParentResults(slot.workId, consumedResultSeq, consumedFinished),
     )
     // The turn took up every input queued for it: the invites it consumed no longer count
-    // as pending executions. Invites posted DURING the turn keep their entries — they arm
-    // the next turn, which has not consumed them yet.
-    consumeInvitesOf(room.id, member.id)
+    // as pending executions.
+    consumeInvites(turnInvites)
     if (reply?.left === true) {
       clearPresented(room.id, member.id)
       if (slot.exchangeId !== undefined) explicitCallsByExchange.delete(slot.exchangeId)
@@ -3076,6 +3148,10 @@ export function install(rt) {
           const alreadyQueuedResume = round.slots.some(s => s !== slot && s.id === member.id && s.status === 'waiting' && s.workId === slot.workId && s.resumedUpstream === true)
           const unreadResults = (pendingChildren || alreadyQueuedResume) ? [] : unreadChildResultsOf(slot.workId)
           if (pendingChildren || alreadyQueuedResume) {
+            // The delegating turn has ENDED and the work is parked on its pending
+            // obligations: only now may a relay that resolves to nothing release it —
+            // see `releaseOrphanedCallerWork`.
+            noteTurnEndParked(slot.workId)
             handle.parkWaiting?.(slot.workId)
           } else if (unreadResults.length > 0) {
             await resumeParentWithUnreadResults(room, member, persisted, { round, signal, unreadResults })
@@ -3179,7 +3255,13 @@ export function install(rt) {
     const speakers = admissionDuplicateIds === undefined
       ? opened.speakers
       : opened.speakers.filter(peer => !admissionDuplicateIds.has(peer.id))
-    if (speakers.length === 0) return admissionDuplicateIds !== undefined && admissionDuplicateIds.size > 0 ? 'duplicate' : false
+    if (speakers.length === 0) {
+      // Even with zero surviving speakers the relay resolved — clear its marker so a parent
+      // parked on it re-evaluates instead of stranding (every target deduplicated: no child
+      // work, no wait, no result will ever come from this relay).
+      if (kind === 'call') clearPendingChildRelay(extra.parentWorkId ?? extra.parentBatchKey, extra.exchangeId)
+      return admissionDuplicateIds !== undefined && admissionDuplicateIds.size > 0 ? 'duplicate' : false
+    }
     if (kind === 'result') {
       const resultWorkId = extra.parentWorkId ?? extra.batch ?? extra.route?.callId ?? extra.route?.batch
       const resultWork = resultWorkId ? db()?.getWork(resultWorkId) : undefined
@@ -3210,6 +3292,9 @@ export function install(rt) {
         goalText: text,
         dedupExcludeExchangeId: extra.exchangeId,
       })
+      // The relay resolved — after `callIn`'s transaction committed any real children, so
+      // the orphan re-check can never beat child creation. Idempotent with the cold path.
+      clearPendingChildRelay(extra.parentWorkId ?? extra.parentBatchKey, extra.exchangeId)
       if (result.cycle) return 'cycle'
       if (result.duplicate === true) return 'duplicate'
       // Only actually-admitted peers get report tracking, goal accounting and scoped-report
@@ -3236,8 +3321,9 @@ export function install(rt) {
       return deduped.duplicates.length > 0 ? 'duplicate' : true
     }
     // `by` is undefined for an invite even though a Bot posted it: no `openRoomCall` work
-    // opens, so the invite registers its input for reverse-direction dedup instead.
-    callIn(round, admittedSpeakers, `${sender.name} invited you to reply`, undefined, { ordered, inviteText: text })
+    // opens, so the invite registers its input for reverse-direction dedup instead — with
+    // the poster's identity, so a private Bot's invite matches only for the poster.
+    callIn(round, admittedSpeakers, `${sender.name} invited you to reply`, undefined, { ordered, inviteText: text, invitePosterId: sender.id })
     if (rt.isAdminOf(room, sender.id)) for (const peer of admittedSpeakers) rt.goalTaskWorking?.(room.id, peer.id)
     expandScopedReports(room.id, sender.id, admittedSpeakers)
     if (extra.reportBack) trackScopedReport(room, sender, extra, admittedSpeakers.map(peer => peer.id))
@@ -3535,6 +3621,12 @@ export function install(rt) {
         ? opened.speakers
         : opened.speakers.filter(peer => !admissionDuplicateIds.has(peer.id))
       let admittedSpeakersForPost
+      // The queued-relay marker clears whether or not any speaker survived: a post whose
+      // every target was deduplicated (at admission or in `openRoomCall` below) opens NO
+      // child work, and the parent must not keep waiting on a relay that resolved to
+      // nothing. Clearing happens AFTER `callIn` — its transaction registers real children
+      // first — so the orphan re-check never beats the child creation.
+      const relayParentId = kind === 'call' && poster !== undefined ? (post.parentWorkId ?? post.parentBatchKey) : undefined
       if (speakers.length > 0) {
         const postNote = post.kickoff ? 'the group was just created'
           : post.goal === 'draft' ? 'the user wants to set a goal for this group'
@@ -3570,7 +3662,7 @@ export function install(rt) {
             goalText: post.text,
             dedupExcludeExchangeId: post.exchangeId,
           })
-          clearPendingChildRelay(callParentId, post.exchangeId)
+          if (relayParentId !== undefined) clearPendingChildRelay(relayParentId, post.exchangeId)
           // Only actually-admitted peers count for goal accounting and scoped reports:
           // a duplicate peer's execution lives elsewhere and was never scheduled here.
           const duplicateIds = new Set((callResult?.duplicates ?? []).map(item => item.peer?.id).filter(Boolean))
@@ -3582,7 +3674,11 @@ export function install(rt) {
           // `callPost` does — a post that queued for a cold round carries its admission-time
           // outcome (`dedupAdmitted`), so its speakers are already final and nothing merges twice.
           const deduped = dedupeInviteSpeakers(room, poster.id, speakers, post.text ?? '', { excludeExchangeId: post.exchangeId })
-          callIn(round, deduped.speakers, postNote ?? 'new message in the group', undefined, { ordered })
+          // The speakers this invite arms execute the post's task with no work row of their
+          // own: register the invite's input (text + poster) so private-DM admission dedup
+          // sees the execution while it runs — Bot-authored cold-round posts dequeue exactly
+          // here, and without registration a repeat private delegation re-ran the task.
+          callIn(round, deduped.speakers, postNote ?? 'new message in the group', undefined, { ordered, inviteText: post.text ?? '', invitePosterId: poster.id })
           if (rt.isAdminOf(room, poster.id)) {
             for (const member of deduped.speakers) rt.goalTaskWorking?.(room.id, member.id)
           }
@@ -3598,6 +3694,7 @@ export function install(rt) {
           if (poster !== undefined) expandScopedReports(room.id, poster.id, speakers)
         }
       }
+      if (relayParentId !== undefined && speakers.length === 0) clearPendingChildRelay(relayParentId, post.exchangeId)
       if (post.reportBack && poster !== undefined) {
         if (multiPost) trackScopedReport(room, poster, post, (admittedSpeakersForPost ?? speakers).map(member => member.id), afterSeq)
         else trackRoundReport(room, post, afterSeq)
@@ -4076,6 +4173,7 @@ export function install(rt) {
         }
         const stillHasChildren = hasPendingChildWork(workId) || handle.listWaits({ workId, status: 'open' }).length > 0
         if (stillHasChildren) {
+          noteTurnEndParked(workId)
           handle.parkWaiting(workId)
           return
         }
@@ -4112,6 +4210,7 @@ export function install(rt) {
           })
         }
         if (pendingNow) {
+          noteTurnEndParked(workId)
           handle?.parkWaiting?.(workId)
           await rt.save()
           // Only recover if a child settled during `rt.save()` without an already-claimed

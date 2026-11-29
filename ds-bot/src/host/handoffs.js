@@ -671,16 +671,24 @@ export function install(rt) {
   }
 
   // The rows the active execution was dispatched on (delivered or consumed, still driving
-  // the running turn). The batch is bounded EXACTLY: everything up to the claim/delivery
-  // watermark, except rows an earlier turn already consumed — their read stamp predates the
-  // current claim, because a batch is acked (read) after its claim and every later claim
-  // posts after that. Reads paginate to the watermark with no fixed window: a capped
-  // lookback both truncates a large in-flight batch (its first rows never matched) and
-  // sweeps completed previous turns into the scan as false current duplicates.
+  // the running turn). Batch membership is an exact SEQUENCE range, never a timestamp
+  // inference: `(claimed_from_seq, max(claimed_inbox_seq, last_delivered_seq)]`.
+  // `claimed_from_seq` freezes the contiguous consumed watermark at claim time — every
+  // request/revise row an earlier turn consumed has `seq <=` it, because foreground batches
+  // are acked cumulatively in order — so rows of a completed earlier batch can NEVER be
+  // misclassified as in-flight, not even when an ack and the next claim land in the same
+  // millisecond, and a `queued` (unclaimed) work has no active batch at all: only its
+  // unread rows are pending. Timestamps play no role: `read_at` is not monotonic across
+  // claims (one millisecond can hold an ack and the next claim) and `claimed_at` is NULL on
+  // an unclaimed work, so either inference collapses exactly in the cases that matter.
+  // Rows claimed before the `claimed_from_seq` column existed (NULL) skip this scan —
+  // strictly narrower than the old timestamp guess, and transient until the next claim.
   const inflightRequestsOf = (db, work) => {
+    if (work.status !== 'running') return []
+    const fromSeq = work.claimedFromSeq
+    if (!Number.isInteger(fromSeq)) return []
     const upto = Math.max(work.claimedInboxSeq ?? 0, work.lastDeliveredSeq ?? 0)
-    if (upto <= 0) return []
-    const claimedAt = work.claimedAt ?? 0
+    if (upto <= fromSeq) return []
     const rows = []
     let afterSeq = 0
     while (true) {
@@ -690,9 +698,8 @@ export function install(rt) {
       for (const msg of page) {
         if (msg.seq <= afterSeq) continue
         maxSeq = Math.max(maxSeq, msg.seq)
-        if (msg.seq > upto) continue
+        if (msg.seq <= fromSeq || msg.seq > upto) continue
         if (msg.kind !== 'request' && msg.kind !== 'revise') continue
-        if (msg.readAt !== null && msg.readAt !== undefined && claimedAt > 0 && msg.readAt < claimedAt) continue
         rows.push(msg)
       }
       if (maxSeq >= upto || page.length < 500) break
@@ -757,10 +764,11 @@ export function install(rt) {
       const callerSees = callerSeesWork(work, room, callerBotId)
       if (work.kind === 'foreground') {
         const candidates = inboxRequestsOf(db, work.workId)
-        if (work.status === 'running' || work.status === 'queued') {
-          for (const msg of inflightRequestsOf(db, work)) {
-            if (!candidates.some(row => row.seq === msg.seq)) candidates.push(msg)
-          }
+        // `inflightRequestsOf` self-gates on `status === 'running'` and exact sequence
+        // bounds: a `queued` work contributes nothing here — its pending input is the
+        // unread rows above, never rows an earlier batch already consumed.
+        for (const msg of inflightRequestsOf(db, work)) {
+          if (!candidates.some(row => row.seq === msg.seq)) candidates.push(msg)
         }
         const fgMetaKeys = Array.isArray(work.meta?.claimKeys) ? work.meta.claimKeys : []
         if (goalKey !== undefined && typeof work.meta?.goalKey === 'string' && work.meta.goalKey === goalKey) {
