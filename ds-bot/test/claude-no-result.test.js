@@ -271,7 +271,6 @@ test('claude: late result within grace window preserves real success and error, 
   })
   const fixture = join(dir, 'fake-claude-late.mjs')
   writeFileSync(fixture, `
-import { spawn } from 'node:child_process'
 import { writeSync } from 'node:fs'
 const send = (m) => writeSync(1, JSON.stringify(m) + '\\n')
 let buf = ''
@@ -304,19 +303,13 @@ process.stdin.on('data', (chunk) => {
         process.exit(0)
       }, 150)
     } else if (text.includes('exit-before-drain-success') || text.includes('exit-before-drain-error')) {
-      // Spawn a helper that inherits stdout, writes the closing result AFTER this process exits 0, then closes stdout.
-      // Flush stdout via callback before exiting so Windows overlapped pipes deliver the line before process exit.
+      // Write the closing result synchronously and exit 0 immediately; the test pauses child.stdout
+      // until after the 'exit' event fires so exit deterministically precedes stdout drain on all OSes.
       const payload = text.includes('exit-before-drain-error')
-        ? JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 'claude-late-' + process.pid, result: 'late drain failure' })
-        : JSON.stringify({ type: 'result', subtype: 'success', session_id: 'claude-late-' + process.pid, result: 'ok', usage: { input_tokens: 77, output_tokens: 11 } })
-      const helper = spawn(process.execPath, ['-e', 'setTimeout(() => { process.stdout.write(process.env.CLAUDE_LATE_PAYLOAD + String.fromCharCode(10), () => process.exit(0)) }, 60)'], {
-        stdio: ['ignore', 1, 'ignore'],
-        env: { ...process.env, CLAUDE_LATE_PAYLOAD: payload },
-      })
-      helper.once('spawn', () => {
-        helper.unref()
-        process.exit(0)
-      })
+        ? { type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 'claude-late-' + process.pid, result: 'late drain failure' }
+        : { type: 'result', subtype: 'success', session_id: 'claude-late-' + process.pid, result: 'ok', usage: { input_tokens: 77, output_tokens: 11 } }
+      send(payload)
+      process.exit(0)
     }
   }
 })
@@ -347,8 +340,24 @@ process.stdin.on('data', (chunk) => {
 
   const drainEvents = async (sessionId, promptText) => {
     const session = await engine.open(sessionId, { cwd: dir, mode: 'default', model: 'claude-sonnet' })
+    let sawExitBeforeDrain = false
+    const exited = new Promise((resolve) => {
+      session.child.once('exit', () => {
+        // Runs right after ClaudeEngine's own 'exit' listener and before Node flushes paused stdio.
+        sawExitBeforeDrain = session.dead === true && session.events.length === 0
+        resolve()
+      })
+    })
     const closed = new Promise(resolve => session.child.once('close', resolve))
+    // Hold stdout paused until the child process has exited so exit precedes stdout drain on every platform.
+    session.child.stdout.pause()
     await engine.prompt(session, [{ type: 'text', text: promptText }])
+    await Promise.race([
+      exited,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('child did not exit in time')), 5_000)),
+    ])
+    assert.equal(sawExitBeforeDrain, true, 'exit must mark session dead before stdout drains any events')
+    session.child.stdout.resume()
     await Promise.race([
       closed,
       new Promise((_, reject) => setTimeout(() => reject(new Error('child did not close in time')), 5_000)),
