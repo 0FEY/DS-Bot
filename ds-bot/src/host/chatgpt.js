@@ -95,24 +95,12 @@ export function install(rt, { env = process.env, request = appChatGPTRequest, ip
   const isCacheAffinityRewritten = options => options !== null && typeof options === 'object' && affinityOriginal.has(options)
   const originalSessionId = options => (options !== null && typeof options === 'object' ? affinityOriginal.get(options) : undefined)
   // Cordis waterfall listeners cannot pass a replacement request to `next()`, while
-  // dsh-agent-loop freezes the request it built. The runtime's final adapter boundary
-  // is the one exact place where the prepared dispatch and the request object meet;
-  // substitute only that boundary's argument so a frozen request still uses its one
-  // already-prepared call instead of entering `llm.stream()` a second time.
-  const dispatchPatch = Symbol.for('ds-bot.cache-affinity-dispatch')
-  const dispatchSubstitutions = runtime => {
-    if (runtime === null || typeof runtime !== 'object' || typeof runtime.adapterStream !== 'function') return undefined
-    const existing = runtime[dispatchPatch]
-    if (existing?.patched === runtime.adapterStream) return existing.substitutions
-    const original = existing?.original ?? runtime.adapterStream
-    const substitutions = new WeakMap()
-    const patched = function (options, prepared) {
-      return original.call(this, substitutions.get(options) ?? options, prepared)
-    }
-    Object.defineProperty(runtime, dispatchPatch, { value: { original, substitutions, patched } })
-    Object.defineProperty(runtime, 'adapterStream', { value: patched, writable: true, configurable: true })
-    return substitutions
-  }
+  // dsh-agent-loop freezes the request it built. A frozen request therefore re-enters
+  // `llm/stream` through DSH's official public re-entry pattern, exactly like the tool
+  // scoping, image, built-in pack, and secrets hooks: the rewritten copy is already
+  // registered in `affinityOriginal`, so this listener passes it straight through while
+  // every earlier DS Bot hook skips on `isCacheAffinityRewritten`, and `usage` (the
+  // last listener) still journals the real child session via `originalSessionId`.
   rt.ctx.on?.('llm/stream', function cacheAffinitySession(options, next) {
     if (affinityOriginal.has(options)) return next()
     if (typeof options.sessionId !== 'string' || options.sessionId === '') return next()
@@ -139,8 +127,7 @@ export function install(rt, { env = process.env, request = appChatGPTRequest, ip
     }
     const rewritten = Object.freeze({ ...options, sessionId: cacheSessionId })
     affinityOriginal.set(rewritten, options.sessionId)
-    dispatchSubstitutions(this)?.set(options, rewritten)
-    return next()
+    return rt.ctx.llm.stream(rewritten)
   })
   Object.assign(rt, { chatgpt, chatgptSignIn, chatgptModels, isCacheAffinityRewritten, originalSessionId,
     chatgptCancel: () => call('chatgpt:cancel'),

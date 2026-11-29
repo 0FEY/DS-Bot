@@ -101,17 +101,25 @@ test('cache affinity isolates titles, inherits aside only for explicit prefix-pr
   assert.equal(rt.originalSessionId(rewritten[0]), 'longchild')
 })
 
-test('stable cache keys cannot collide across tuple shape, colons, or raw and hashed forms', () => {
+test('stable cache keys are always one-way digests that never leak a raw session id', () => {
   assert.notEqual(stableCacheKey('approval', 'a:b', 'c'), stableCacheKey('approval', 'a', 'b:c'))
   assert.notEqual(stableCacheKey('title', 'x'), stableCacheKey('compact', 'x'))
   const longPart = `session-${'z'.repeat(120)}`
   const hashed = stableCacheKey('title', longPart)
   assert.ok(hashed.startsWith('h:title:'))
   assert.ok(hashed.length <= 64)
-  for (const candidate of ['title', 'short', 'title:short', hashed.slice(2, 20)]) {
-    const raw = stableCacheKey('title', candidate)
-    assert.ok(raw.startsWith('r:'), 'short keys stay in the explicitly tagged raw form')
-    assert.notEqual(raw, hashed, 'no raw key can reproduce a hashed output')
+  for (const candidate of ['short', 'title:short', 'sess-live-1', hashed.slice(2, 20)]) {
+    const key = stableCacheKey('title', candidate)
+    assert.ok(key.startsWith('h:title:'), 'every key, however short, stays a one-way digest')
+    assert.ok(!key.includes(candidate), 'no raw part ever appears verbatim in a cache key')
+    assert.notEqual(key, hashed)
+  }
+  const uuid = 'session-5f2a1b9c-3d4e-4a5b-8c6d-7e8f9a0b1c2d'
+  for (const namespace of ['title', 'session', 'compact']) {
+    const key = stableCacheKey(namespace, uuid)
+    assert.match(key, /^h:[\x21-\x7E]{1,62}$/, 'cache keys fit the pi-ai prompt_cache_key clamp')
+    assert.ok(!key.includes(uuid), 'a realistic session-<UUID> never leaks into the outbound key')
+    assert.ok(!key.includes('5f2a1b9c'), 'no recognizable slice of the id leaks either')
   }
   assert.notEqual(stableCacheKey('approval', 'owner', 'call'), stableCacheKey('approval', 'owner:call'))
 })
@@ -125,17 +133,12 @@ function deepFreeze(value) {
   return value
 }
 
-test('a prepared session-title dispatch rewrites its cache key without preparing twice', async t => {
+test('a frozen session-title request re-enters the official llm/stream path with its cache key rewritten', async t => {
   const llmContext = new Context()
   await llmContext.plugin(LlmRuntime)
   t.after(() => llmContext.fiber.dispose())
-  let prepares = 0
   const delivered = []
   class TitleAdapter extends LlmAdapter {
-    async prepareCall(provider, model, signal) {
-      prepares += 1
-      return super.prepareCall(provider, model, signal)
-    }
     async *stream(options) {
       delivered.push(options)
       yield { type: 'finish', reason: { kind: 'stop' } }
@@ -158,10 +161,16 @@ test('a prepared session-title dispatch rewrites its cache key without preparing
     purpose: 'session-title',
   }))) void chunk
 
-  assert.equal(prepares, 1, 'cache rewriting must stay inside the prepared dispatch')
-  assert.equal(delivered.length, 1)
+  assert.equal(delivered.length, 1, 'the rewritten request reaches the adapter exactly once')
   assert.equal(delivered[0].sessionId, stableCacheKey('title', 'title-owner'))
   assert.equal(rt.originalSessionId(delivered[0]), 'title-owner')
+
+  // The rewrite only uses DSH's public re-entry pattern: the shared runtime keeps
+  // its private adapter boundary completely untouched, with nothing to leak or unload.
+  const patchSymbol = Symbol.for('ds-bot.cache-affinity-dispatch')
+  assert.equal(Object.getOwnPropertySymbols(llmContext.llm).includes(patchSymbol), false, 'no dispatch patch symbol is ever installed')
+  assert.equal(Object.prototype.hasOwnProperty.call(llmContext.llm, 'adapterStream'), false, 'adapterStream is never monkey-patched')
+  assert.equal(patchSymbol in llmContext.llm, false)
 })
 
 test('real Agent Loop frozen main chat and prefix-preserving compaction share one cache key', async t => {
@@ -183,7 +192,7 @@ test('real Agent Loop frozen main chat and prefix-preserving compaction share on
       yield { type: 'finish', reason: { kind: 'stop' } }
     }
   }
-  ctx.llm.registerAdapter(['mock'], new LoopAdapter())
+  ctx.llm.registerAdapter(['mock', 'other'], new LoopAdapter())
   const frozenAtEntry = []
   ctx.on('llm/stream', (options, next) => { frozenAtEntry.push(Object.isFrozen(options)); return next() })
   const rt = {
@@ -202,12 +211,16 @@ test('real Agent Loop frozen main chat and prefix-preserving compaction share on
   await idle
 
   const expected = stableCacheKey('session', 'cache-parent')
-  assert.equal(prepares, 1, 'the real loop request stays on its single prepared call')
+  // The frozen loop request re-enters the public stream path instead of reusing its
+  // prepared dispatch, so the adapter is prepared once per pass rather than once.
+  assert.equal(prepares, 2, 'the re-entered official stream path prepares its own dispatch')
   assert.equal(frozenAtEntry[0], true, 'the real Agent Loop request enters llm/stream deep-frozen')
   assert.equal(delivered.length, 1)
   assert.equal(delivered[0].sessionId, expected)
   assert.ok(Object.isFrozen(delivered[0]), 'the adapter receives an immutable rewritten request')
   assert.equal(rt.originalSessionId(delivered[0]), 'cache-child')
+  assert.ok(!delivered[0].sessionId.includes('cache-child'), 'the real child session id never leaks into the outbound key')
+  assert.ok(!delivered[0].sessionId.includes('cache-parent'), 'the affinity root id never leaks into the outbound key either')
 
   const compaction = markPrefixReusableCompaction({
     provider: 'mock', model: 'default', sessionId: 'cache-child', purpose: 'compaction',
@@ -217,6 +230,57 @@ test('real Agent Loop frozen main chat and prefix-preserving compaction share on
   for await (const chunk of ctx.llm.stream(compaction)) void chunk
   assert.equal(delivered.length, 2)
   assert.equal(delivered[1].sessionId, expected, 'main chat and prefix-preserving compaction share the exact cache key')
+
+  // A mid-prefix (unmarked) compaction and a compaction issued on another route must
+  // never reuse the warm main-chat cache key: only a compaction that provably keeps
+  // the exact same-route byte prefix is allowed onto it, and a forged marker never
+  // survives the copy it would need to reach the wire.
+  const midPrefix = {
+    provider: 'mock', model: 'default', sessionId: 'cache-child', purpose: 'compaction',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'compact differently' }] }],
+    toolHistory: { additions: [], removals: [] },
+  }
+  for await (const chunk of ctx.llm.stream(midPrefix)) void chunk
+  assert.equal(delivered.at(-1).sessionId, stableCacheKey('compact', 'cache-child'), 'mid-prefix compaction uses the isolated compact namespace')
+  assert.notEqual(delivered.at(-1).sessionId, expected)
+
+  const crossRoute = markPrefixReusableCompaction({
+    provider: 'other', model: 'default', sessionId: 'cache-child', purpose: 'compaction',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'compact on another route' }] }],
+    toolHistory: { additions: [], removals: [] },
+  })
+  for await (const chunk of ctx.llm.stream(crossRoute)) void chunk
+  assert.equal(delivered.at(-1).sessionId, stableCacheKey('session', 'cache-parent'), 'a verbatim same-object re-entry can replay its original rewrite')
+  const crossCopied = {
+    provider: 'other', model: 'default', sessionId: 'cache-child', purpose: 'compaction',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'compact on another route' }] }],
+    toolHistory: { additions: [], removals: [] },
+  }
+  markPrefixReusableCompaction(crossCopied)
+  const spread = { ...crossCopied, messages: [...crossCopied.messages] }
+  for await (const chunk of ctx.llm.stream(spread)) void chunk
+  assert.notEqual(delivered.at(-1).sessionId, expected, 'cross-route compaction never rides the same-route cache key')
+  assert.equal(delivered.at(-1).sessionId, stableCacheKey('compact', 'cache-child'), 'a copied request loses its prefix marker and is isolated')
+
+  // The frozen title request isolates into the title namespace, and its key is a
+  // one-way digest even for a realistic session-<UUID>.
+  const uuidSession = 'session-5f2a1b9c-3d4e-4a5b-8c6d-7e8f9a0b1c2d'
+  const title = deepFreeze({
+    provider: 'mock', model: 'default', sessionId: uuidSession, purpose: 'session-title',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'title' }] }],
+  })
+  for await (const chunk of ctx.llm.stream(title)) void chunk
+  const titleKey = delivered.at(-1).sessionId
+  assert.ok(titleKey.startsWith('h:title:'), 'titles live in the isolated title namespace')
+  assert.notEqual(titleKey, expected)
+  assert.ok(!titleKey.includes(uuidSession), 'the session UUID never appears in the outbound title key')
+  assert.ok(!titleKey.includes('5f2a1b9c'), 'not even a recognizable slice of the UUID leaks')
+
+  // The shared runtime is never monkey-patched: removing every listener DS Bot added
+  // leaves the exact runtime DSH shipped, with no dispatch substitution left behind.
+  const patchSymbol = Symbol.for('ds-bot.cache-affinity-dispatch')
+  assert.equal(patchSymbol in ctx.llm, false, 'no dispatch patch symbol is ever installed on the shared runtime')
+  assert.equal(Object.prototype.hasOwnProperty.call(ctx.llm, 'adapterStream'), false, 'adapterStream keeps its prototype implementation')
 })
 
 test('/btw on a forked child inherits the clamped parent affinity key while usage stays on the child', async t => {
@@ -419,7 +483,7 @@ test('approval inspections are append-only on a stable isolated key with real us
   assert.equal(delta.evidence[0].kind, 'inspect_project')
   assert.equal(first.sessionId, second.sessionId, 'every inspection round shares one stable cache key')
   assert.ok(first.sessionId.length <= 64)
-  assert.ok(first.sessionId.startsWith('r:["approval"'), 'approval review cache keys use an isolated namespace')
+  assert.ok(first.sessionId.startsWith('h:approval:'), 'approval review cache keys use an isolated, one-way namespace')
   assert.notEqual(first.sessionId, 'b', 'approval review must not collide with the owner chat session')
   assert.equal(tags.length, 2)
   assert.deepEqual(tags.map(entry => entry.tag), [

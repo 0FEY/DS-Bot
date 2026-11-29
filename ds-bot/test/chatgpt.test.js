@@ -314,13 +314,14 @@ test('ChatGPT models expose selectable reasoning efforts through real DSH pi-ai 
   const used = catalog.find(entry => entry.ref === 'openai-chatgpt/gpt-5.5')
   assert.deepEqual(used.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'xhigh'])
 
+  const MAIN_SESSION = 'session-c0ffee00-1234-4abc-8def-567890abcdef'
   const runTurn = async (model, reasoningEffort, extra = {}) => {
     const chunks = []
     for await (const chunk of ctx.llm.stream({
       provider: 'openai-chatgpt',
       model,
       system: 'Be brief.',
-      sessionId: 'sess-chatgpt-cache-1',
+      sessionId: MAIN_SESSION,
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
       messages: [dshLlm.createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })],
       ...extra,
@@ -339,9 +340,13 @@ test('ChatGPT models expose selectable reasoning efforts through real DSH pi-ai 
   assert.deepEqual(requests.at(-1).body.include, ['reasoning.encrypted_content'])
   assert.equal(requests.at(-1).body.instructions, undefined)
   assert.equal(requests.at(-1).body.input[0].role, 'developer')
-  assert.equal(requests.at(-1).body.prompt_cache_key, stableCacheKey('session', 'sess-chatgpt-cache-1'))
-  assert.equal(requests.at(-1).headers['session-id'], stableCacheKey('session', 'sess-chatgpt-cache-1'))
-  assert.equal(requests.at(-1).headers['x-client-request-id'], stableCacheKey('session', 'sess-chatgpt-cache-1'))
+  const mainKey = stableCacheKey('session', MAIN_SESSION)
+  assert.match(mainKey, /^h:session:/, 'every cache key is a one-way digest, never a raw id')
+  assert.equal(requests.at(-1).body.prompt_cache_key, mainKey)
+  assert.equal(requests.at(-1).headers['session-id'], mainKey)
+  assert.equal(requests.at(-1).headers['x-client-request-id'], mainKey)
+  assert.ok(!mainKey.includes(MAIN_SESSION), 'a realistic session-<UUID> never leaks into the outbound cache key')
+  assert.ok(!mainKey.includes('c0ffee00'), 'not even a recognizable slice of the UUID leaks')
 
   // Explicit 'xhigh' sends reasoning.effort + reasoning.encrypted_content through the relay.
   await runTurn('gpt-6.2-sol', 'xhigh')
@@ -405,16 +410,17 @@ test('ChatGPT models expose selectable reasoning efforts through real DSH pi-ai 
 
   // Forked sessions mapped to a parent cache affinity root route onto the parent's
   // prompt_cache_key and affinity headers while auxiliary/own requests stay isolated.
-  const affinityMap = new Map([['sess-fork-child', 'sess-chatgpt-cache-1']])
+  const affinityMap = new Map([['sess-fork-child', MAIN_SESSION]])
   rt.cacheAffinityOf = id => affinityMap.get(id)
   rt.ownRequest = opts => opts?.messages?.[0]?.source?.kind === 'memory-own'
   rt.isLocalAgentRoute = provider => provider === 'local-codex'
 
   await runTurn('gpt-6.2-sol', undefined, { sessionId: 'sess-fork-child', tools: [toolDef], messages: [userMsg] })
   const forkReq = requests.at(-1)
-  assert.equal(forkReq.body.prompt_cache_key, stableCacheKey('session', 'sess-chatgpt-cache-1'))
-  assert.equal(forkReq.headers['session-id'], stableCacheKey('session', 'sess-chatgpt-cache-1'))
-  assert.equal(forkReq.headers['x-client-request-id'], stableCacheKey('session', 'sess-chatgpt-cache-1'))
+  assert.equal(forkReq.body.prompt_cache_key, mainKey)
+  assert.equal(forkReq.headers['session-id'], mainKey)
+  assert.equal(forkReq.headers['x-client-request-id'], mainKey)
+  assert.ok(!forkReq.body.prompt_cache_key.includes('sess-fork-child'), 'the forked child id never leaks into the outbound cache key')
   assert.deepEqual(forkReq.body.tools, step1Req.body.tools)
   assert.deepEqual(forkReq.body.input, step1Req.body.input)
 
