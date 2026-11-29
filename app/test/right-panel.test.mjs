@@ -648,6 +648,44 @@ test('Unified right sidebar coexists across Details, Side chat, Files, Preview, 
     assert.equal(snap.details, 'b1')
     assert.equal(snap.view, 'details')
 
+    team.actions.openFile('src/app.js')
+    team.actions.closeWorkspaceTab(appPreviewId)
+    snap = probe.render().props
+    assert.equal(snap.details, 'b1', 'closing a preview opened from Details restores Details')
+    assert.equal(snap.view, 'details')
+    assert.equal(snap.rightPanel, null)
+
+    team.actions.openFiles()
+    team.actions.openFile('src/app.js')
+    team.actions.closeWorkspaceTab(appPreviewId)
+    snap = probe.render().props
+    assert.equal(snap.view, 'workspace')
+    assert.deepEqual(plain(snap.rightPanel.tabs), ['files'])
+    assert.equal(snap.rightPanel.tab, 'files')
+
+    team.actions.closePanel()
+    team.actions.openFile('src/app.js')
+    snap = probe.render().props
+    assert.equal(snap.details, 'b1')
+    assert.equal(snap.view, 'workspace')
+    assert.deepEqual(plain(snap.rightPanel.tabs), [appPreviewId])
+    team.actions.closeWorkspaceTab(appPreviewId)
+    assert.equal(probe.render().props.details, null, 'closing the only preview restores the collapsed panel')
+    assert.equal(probe.render().props.rightPanel, null)
+    assert.equal(team.snapshots.ui().panelYield, false)
+    assert.equal(team.snapshots.shown(), 'b1')
+
+    team.actions.openFile('src/app.js')
+    team.actions.openFile('README.md')
+    const readmePreviewId = probe.render().props.rightPanel.tab
+    team.actions.closeWorkspaceTab(readmePreviewId)
+    snap = probe.render().props
+    assert.equal(snap.view, 'workspace')
+    assert.equal(snap.rightPanel.tab, appPreviewId)
+    assert.deepEqual(plain(snap.rightPanel.tabs), [appPreviewId])
+    team.actions.closeWorkspaceTab(appPreviewId)
+    assert.equal(probe.render().props.details, null)
+
     // Toggle closes unified panel when viewing workspace, and opens Files otherwise.
     team.actions.toggleRightPanel()
     assert.equal(probe.render().props.view, 'workspace')

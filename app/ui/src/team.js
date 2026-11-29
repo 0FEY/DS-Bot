@@ -434,7 +434,10 @@ export function createTeam() {
     ui.set((state) => {
       const prev = normalizeRightPanel(state.rightPanel)
       const nextTabs = prev.tabs.includes(tabId) ? prev.tabs : [...prev.tabs, tabId]
-      const base = { ...prev, tabs: nextTabs, tab: tabId }
+      const openedFromCollapsed = prev.tabs.length === 0
+        ? state.details === null && isPreviewTabId(tabId)
+        : prev.openedFromCollapsed
+      const base = { ...prev, tabs: nextTabs, tab: tabId, openedFromCollapsed }
       const nextPanel = typeof updateFn === 'function' ? updateFn(base) : base
       const details = state.details ?? fallbackId
       return {
@@ -894,7 +897,7 @@ export function createTeam() {
         const subjectId = state.details
         const bot = subjectId ? snap.byId?.[subjectId] : undefined
         const room = subjectId ? snap.roomsById?.[subjectId] : undefined
-        if (bot || room) {
+        if (!prev.openedFromCollapsed && (bot || room)) {
           const hasSide = Boolean(bot && state.side && (snap.sideChats?.[bot.id] ?? []).some(chat => chat?.id === state.side))
           const hasBotBrowser = Boolean(
             bot
@@ -911,7 +914,7 @@ export function createTeam() {
             tab: null,
           }
         }
-        if (surface.getSnapshot().mode === 'agent'
+        if (!prev.openedFromCollapsed && surface.getSnapshot().mode === 'agent'
           && snap.browser === true
           && hasBrowser
           && (browserTabs.getSnapshot()[CLASSIC_BROWSER_OWNER]?.ids?.length ?? 0) > 0) {
