@@ -1,5 +1,5 @@
 // Lazy-loaded Engine settings pages for the desktop app's own interface:
-// Account, Plugins (with in-page built-in plugin settings), Agent presets,
+// Account, Web search, Plugins, Engine diagnostics, Agent presets,
 // and Archived sessions.
 import { createElement as h, Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -17,7 +17,6 @@ import {
   CodeIcon,
   CopyIcon,
   FolderIcon,
-  GlobeIcon,
   LayersIcon,
   PaletteIcon,
   PlusIcon,
@@ -58,7 +57,6 @@ export const safePluginIconUri = (value) => (typeof value === 'string' && SAFE_P
 // Known DSH engine namespaces grouped in a readable order.
 const ENGINE_NAMESPACE_META = {
   'agent-loop': { titleKey: 'Agent loop', order: 10 },
-  'agent-default-model': { titleKey: 'Default model', order: 12 },
   'web-search-deepseek': { titleKey: 'Web search', order: 20 },
   'web-deepseek-api': { titleKey: 'Web search API', order: 21 },
   web: { titleKey: 'Web', order: 22 },
@@ -69,13 +67,21 @@ const ENGINE_NAMESPACE_META = {
 }
 
 // Namespaces handled by dedicated settings sections rather than the generic schema editor.
+// `agent-default-model` is already owned by Settings → General / Models and is not duplicated under Engine diagnostics.
 const DEDICATED_NAMESPACES = new Set([
+  'agent-default-model',
   'agent-preset-registry',
   'session-log-deepseek',
   'ds-bot',
   'ui-settings',
   'ui-chat',
+  'web',
+  'web-deepseek-api',
+  'web-search-deepseek',
 ])
+
+const WEB_SEARCH_NAMESPACES = ['web-search-deepseek', 'web-deepseek-api', 'web']
+const CREDENTIAL_REF_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
 
 // DS Bot bans DSH subagent/delegation tools (see ds-bot/src/host/tools.js); never surface their config or bundles.
 const BANNED_NAMESPACES = new Set([
@@ -113,12 +119,6 @@ const EXPERIMENTAL_BUNDLES = new Set([
 
 const BUILTIN_CONFIG_GROUPS = [
   {
-    id: 'web-search',
-    titleKey: 'Web search',
-    icon: GlobeIcon,
-    namespaces: ['web-search-deepseek', 'web-deepseek-api', 'web'],
-  },
-  {
     id: 'shell',
     titleKey: 'Shell',
     icon: TerminalIcon,
@@ -129,12 +129,6 @@ const BUILTIN_CONFIG_GROUPS = [
     titleKey: 'Agent loop',
     icon: SlidersIcon,
     namespaces: ['agent-loop'],
-  },
-  {
-    id: 'default-model',
-    titleKey: 'Default model',
-    icon: SlidersIcon,
-    namespaces: ['agent-default-model'],
   },
 ]
 
@@ -1194,6 +1188,7 @@ function CredentialRefRow({ refName, readOnly = false, fallbackField = null, fal
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const mounted = useRef(true)
+  const describeSeq = useRef(0)
 
   useEffect(() => {
     mounted.current = true
@@ -1202,9 +1197,10 @@ function CredentialRefRow({ refName, readOnly = false, fallbackField = null, fal
 
   const describe = useCallback(async () => {
     if (!refName) return
+    const seq = ++describeSeq.current
     try {
       const res = await call('engine-credentials-describe', { refs: [refName] })
-      if (!mounted.current) return
+      if (!mounted.current || seq !== describeSeq.current) return
       if (res?.available !== true) {
         setState({ status: 'unavailable', available: false, configured: false, writable: true, source: '', managedBy: '' })
         return
@@ -1220,7 +1216,7 @@ function CredentialRefRow({ refName, readOnly = false, fallbackField = null, fal
         managedBy,
       })
     } catch (failure) {
-      if (!mounted.current) return
+      if (!mounted.current || seq !== describeSeq.current) return
       const msg = String(failure?.message ?? failure ?? '')
       if (/managed by model settings|Settings → Models/i.test(msg)) {
         setState({ status: 'ready', available: true, configured: false, writable: false, source: '', managedBy: 'models' })
@@ -1230,7 +1226,11 @@ function CredentialRefRow({ refName, readOnly = false, fallbackField = null, fal
     }
   }, [refName])
 
-  useEffect(() => { void describe() }, [describe])
+  useEffect(() => {
+    setDraft('')
+    setErr('')
+    void describe()
+  }, [describe])
 
   if (state.status !== 'ready') {
     if (!fallbackField) return null
@@ -1375,20 +1375,24 @@ function WebSearchDetailForm({ entries, disabled, readOnly = false, writable = t
   const baseLegacyApiVersion = readPath(legacyEntry?.descriptor?.base, ['apiVersion']) ?? ''
   const storedLegacyMaxTokens = legacyEntry?.descriptor?.value?.maxTokens
   const baseLegacyMaxTokens = readPath(legacyEntry?.descriptor?.base, ['maxTokens']) ?? 4096
-  const legacyApiKeyRef = (typeof legacyEntry?.descriptor?.value?.apiKeyEnv === 'string' && legacyEntry.descriptor.value.apiKeyEnv.trim() !== '')
-    ? legacyEntry.descriptor.value.apiKeyEnv.trim()
+  const storedLegacyApiKeyEnv = typeof legacyEntry?.descriptor?.value?.apiKeyEnv === 'string'
+    ? legacyEntry.descriptor.value.apiKeyEnv
+    : ''
+  const baseLegacyApiKeyEnv = (typeof readPath(legacyEntry?.descriptor?.base, ['apiKeyEnv']) === 'string' && readPath(legacyEntry?.descriptor?.base, ['apiKeyEnv']).trim() !== '')
+    ? readPath(legacyEntry?.descriptor?.base, ['apiKeyEnv']).trim()
     : 'DEEPSEEK_API_KEY'
+  const storedLegacyApiKeyRef = storedLegacyApiKeyEnv.trim() || baseLegacyApiKeyEnv
 
-  const searchOverrideFields = [
-    ...(typeof apiEntry?.descriptor?.value?.searchBaseURL === 'string' && apiEntry.descriptor.value.searchBaseURL.trim() !== '' ? ['searchBaseURL'] : []),
-    ...(typeof apiEntry?.descriptor?.value?.searchApiKeyEnv === 'string' && apiEntry.descriptor.value.searchApiKeyEnv.trim() !== '' ? ['searchApiKeyEnv'] : []),
-  ]
-  const fetchOverrideFields = [
-    ...(typeof apiEntry?.descriptor?.value?.fetchBaseURL === 'string' && apiEntry.descriptor.value.fetchBaseURL.trim() !== '' ? ['fetchBaseURL'] : []),
-    ...(typeof apiEntry?.descriptor?.value?.fetchApiKeyEnv === 'string' && apiEntry.descriptor.value.fetchApiKeyEnv.trim() !== '' ? ['fetchApiKeyEnv'] : []),
-  ]
-  const hasCustomSearchEndpoint = searchOverrideFields.length > 0
-  const hasCustomFetchEndpoint = fetchOverrideFields.length > 0
+  const configuredSearchApiKeyEnv = typeof apiEntry?.descriptor?.value?.searchApiKeyEnv === 'string'
+    ? apiEntry.descriptor.value.searchApiKeyEnv.trim()
+    : ''
+  const configuredFetchApiKeyEnv = typeof apiEntry?.descriptor?.value?.fetchApiKeyEnv === 'string'
+    ? apiEntry.descriptor.value.fetchApiKeyEnv.trim()
+    : ''
+  const hasCustomSearchEndpoint = (typeof apiEntry?.descriptor?.value?.searchBaseURL === 'string' && apiEntry.descriptor.value.searchBaseURL.trim() !== '')
+    || configuredSearchApiKeyEnv !== ''
+  const hasCustomFetchEndpoint = (typeof apiEntry?.descriptor?.value?.fetchBaseURL === 'string' && apiEntry.descriptor.value.fetchBaseURL.trim() !== '')
+    || configuredFetchApiKeyEnv !== ''
 
   const [overrides, setOverrides] = useState({})
   const [resetFlags, setResetFlags] = useState({})
@@ -1463,6 +1467,9 @@ function WebSearchDetailForm({ entries, disabled, readOnly = false, writable = t
   const legacyMaxTokensText = resetFlags['web-search-deepseek:maxTokens']
     ? String(baseLegacyMaxTokens)
     : hasOv('web-search-deepseek:maxTokens') ? overrides['web-search-deepseek:maxTokens'] : fieldInputString(storedLegacyMaxTokens ?? baseLegacyMaxTokens)
+  const legacyApiKeyEnvText = resetFlags['web-search-deepseek:apiKeyEnv']
+    ? baseLegacyApiKeyEnv
+    : hasOv('web-search-deepseek:apiKeyEnv') ? overrides['web-search-deepseek:apiKeyEnv'] : storedLegacyApiKeyRef
 
   const resetDraft = useCallback(() => {
     setOverrides({})
@@ -1497,8 +1504,12 @@ function WebSearchDetailForm({ entries, disabled, readOnly = false, writable = t
   const searchRpsCheck = showSearchApiFields && hasSearchRpsField ? validateNumberText(searchRpsText, { min: 1, integer: true }) : { ok: true, empty: true }
   const maxUsesCheck = showLegacyFields ? validateNumberText(maxUsesText, { min: 1, integer: true }) : { ok: true, empty: true }
   const legacyMaxTokensCheck = showLegacyFields && hasLegacyMaxTokensField ? validateNumberText(legacyMaxTokensText, { min: 1, integer: true }) : { ok: true, empty: true }
+  const legacyApiKeyEnvTrimmed = String(legacyApiKeyEnvText ?? '').trim()
+  const legacyApiKeyEnvCheck = !showLegacyFields || legacyApiKeyEnvTrimmed === '' || CREDENTIAL_REF_RE.test(legacyApiKeyEnvTrimmed)
+    ? { ok: true }
+    : { ok: false, error: t('Enter letters, numbers, and underscores only') }
 
-  const invalid = !countCheck.ok || !searchRpsCheck.ok || !maxUsesCheck.ok || !legacyMaxTokensCheck.ok
+  const invalid = !countCheck.ok || !searchRpsCheck.ok || !maxUsesCheck.ok || !legacyMaxTokensCheck.ok || !legacyApiKeyEnvCheck.ok
 
   // Build ordered mutations: provider config namespaces first, then `web` selection last.
   // Track exact field keys per namespace so saving visible fields never discards unsaved edits
@@ -1570,9 +1581,10 @@ function WebSearchDetailForm({ entries, disabled, readOnly = false, writable = t
 
   if (legacyEntry && showLegacyFields) {
     const ops = []
-    const keys = ['web-search-deepseek:maxUses', 'web-search-deepseek:baseURL']
+    const keys = ['web-search-deepseek:maxUses', 'web-search-deepseek:baseURL', 'web-search-deepseek:apiKeyEnv']
     visibleKeys.add('web-search-deepseek:maxUses')
     visibleKeys.add('web-search-deepseek:baseURL')
+    visibleKeys.add('web-search-deepseek:apiKeyEnv')
     if (resetFlags['web-search-deepseek:maxUses']) {
       if (hasPath(legacyEntry.descriptor.user, ['maxUses']) || storedMaxUses !== baseMaxUses) {
         ops.push({ op: 'unset', path: ['maxUses'] })
@@ -1587,6 +1599,18 @@ function WebSearchDetailForm({ entries, disabled, readOnly = false, writable = t
       }
     } else if (baseUrlText !== storedBaseUrl) {
       ops.push(baseUrlText.trim() === '' ? { op: 'unset', path: ['baseURL'] } : { op: 'set', path: ['baseURL'], value: baseUrlText.trim() })
+    }
+    if (resetFlags['web-search-deepseek:apiKeyEnv']) {
+      if (hasPath(legacyEntry.descriptor.user, ['apiKeyEnv']) || (storedLegacyApiKeyEnv !== '' && storedLegacyApiKeyEnv !== baseLegacyApiKeyEnv)) {
+        ops.push({ op: 'unset', path: ['apiKeyEnv'] })
+      }
+    } else if (legacyApiKeyEnvCheck.ok) {
+      const effectiveNext = legacyApiKeyEnvTrimmed || baseLegacyApiKeyEnv
+      if (effectiveNext !== storedLegacyApiKeyRef) {
+        ops.push(effectiveNext === baseLegacyApiKeyEnv
+          ? { op: 'unset', path: ['apiKeyEnv'] }
+          : { op: 'set', path: ['apiKeyEnv'], value: effectiveNext })
+      }
     }
     if (hasLegacyModelField) {
       keys.push('web-search-deepseek:model')
@@ -1699,6 +1723,7 @@ function WebSearchDetailForm({ entries, disabled, readOnly = false, writable = t
   if (showLegacyFields && legacyEntry) {
     pushResettable('web-search-deepseek:maxUses', hasPath(legacyEntry.descriptor.user, ['maxUses']), maxUsesText !== String(baseMaxUses))
     pushResettable('web-search-deepseek:baseURL', hasPath(legacyEntry.descriptor.user, ['baseURL']), baseUrlText !== String(baseBaseUrl))
+    pushResettable('web-search-deepseek:apiKeyEnv', hasPath(legacyEntry.descriptor.user, ['apiKeyEnv']), legacyApiKeyEnvText !== baseLegacyApiKeyEnv)
     if (hasLegacyModelField) pushResettable('web-search-deepseek:model', hasPath(legacyEntry.descriptor.user, ['model']), legacyModelText !== String(baseLegacyModel))
     if (hasLegacyApiVersionField) pushResettable('web-search-deepseek:apiVersion', hasPath(legacyEntry.descriptor.user, ['apiVersion']), legacyApiVersionText !== String(baseLegacyApiVersion))
     if (hasLegacyMaxTokensField) pushResettable('web-search-deepseek:maxTokens', hasPath(legacyEntry.descriptor.user, ['maxTokens']), legacyMaxTokensText !== String(baseLegacyMaxTokens))
@@ -1715,6 +1740,9 @@ function WebSearchDetailForm({ entries, disabled, readOnly = false, writable = t
   }
 
   const legacySecretField = legacyEntry?.fields?.find(f => f.kind === 'secret') ?? null
+  const searchApiKeyRef = configuredSearchApiKeyEnv || (searchBilling === 'api-key' ? 'DEEPSEEK_API_KEY' : '')
+  const fetchApiKeyRef = configuredFetchApiKeyEnv || (fetchBilling === 'api-key' ? 'DEEPSEEK_API_KEY' : '')
+  const hasUnsavedLegacyApiKeyEnv = (legacyApiKeyEnvTrimmed || baseLegacyApiKeyEnv) !== storedLegacyApiKeyRef
   const billingChoices = billingOptions()
   const resetBtnFor = (key, overridden, differs) => (
     !resetFlags[key] && (overridden || differs)
@@ -1790,7 +1818,7 @@ function WebSearchDetailForm({ entries, disabled, readOnly = false, writable = t
           h(EngineRow, { label: t('Search billing') },
             h('div', { className: 'dsb-engine-inline' },
               hasCustomSearchEndpoint
-                ? h('span', { className: 'dsb-engine-override-tag' }, t('Overridden by {fields}', { fields: searchOverrideFields.join(', ') }))
+                ? h('span', { className: 'dsb-engine-override-tag' }, t('Custom endpoint'))
                 : resetBtnFor('web-deepseek-api:searchBilling', hasPath(apiEntry.descriptor.user, ['searchBilling']), searchBilling !== baseSearchBilling),
               h(SelectMenu, {
                 'aria-label': t('Search billing'),
@@ -1798,7 +1826,12 @@ function WebSearchDetailForm({ entries, disabled, readOnly = false, writable = t
                 disabled: disabled || saving || hasCustomSearchEndpoint,
                 options: billingChoices,
                 onChange: next => setField('web-deepseek-api:searchBilling', next),
-              }))))) : null,
+              })))),
+        searchApiKeyRef ? h(CredentialRefRow, {
+          key: `search:${searchApiKeyRef}`,
+          refName: searchApiKeyRef,
+          readOnly: disabled || saving,
+        }) : null) : null,
       showLegacyFields ? h(Fragment, null,
         h('div', { className: 'dsb-engine-field-wrap' },
           h(EngineRow, { label: t('Max searches per request') },
@@ -1868,9 +1901,26 @@ function WebSearchDetailForm({ entries, disabled, readOnly = false, writable = t
                 onChange: event => setField('web-search-deepseek:maxTokens', event.target.value),
               }))),
           !legacyMaxTokensCheck.ok ? h('div', { className: 'dsb-engine-field-err', role: 'alert' }, legacyMaxTokensCheck.error) : null) : null,
+        h('div', { className: 'dsb-engine-field-wrap' },
+          h(EngineRow, { label: t('Credential name') },
+            h('div', { className: 'dsb-engine-inline' },
+              resetBtnFor('web-search-deepseek:apiKeyEnv', hasPath(legacyEntry.descriptor.user, ['apiKeyEnv']), legacyApiKeyEnvText !== baseLegacyApiKeyEnv),
+              h('input', {
+                className: 'bt-input dsb-engine-text',
+                type: 'text',
+                autoComplete: 'off',
+                spellCheck: false,
+                disabled: disabled || saving,
+                'aria-label': t('Credential name'),
+                'aria-invalid': !legacyApiKeyEnvCheck.ok ? true : undefined,
+                value: legacyApiKeyEnvText,
+                onChange: event => setField('web-search-deepseek:apiKeyEnv', event.target.value),
+              }))),
+          !legacyApiKeyEnvCheck.ok ? h('div', { className: 'dsb-engine-field-err', role: 'alert' }, legacyApiKeyEnvCheck.error) : null),
         h(CredentialRefRow, {
-          refName: legacyApiKeyRef,
-          readOnly: disabled || saving,
+          key: `legacy:${storedLegacyApiKeyRef}`,
+          refName: storedLegacyApiKeyRef,
+          readOnly: disabled || saving || hasUnsavedLegacyApiKeyEnv,
           fallbackField: legacySecretField,
           fallbackDisabled: disabled || saving,
           onFallbackMutate: op => onSecretMutate(legacyEntry.descriptor, op),
@@ -1885,19 +1935,25 @@ function WebSearchDetailForm({ entries, disabled, readOnly = false, writable = t
             options: fetchOptions,
             onChange: next => setField('web:fetchProvider', next),
           }))) : null,
-      showFetchApiFields ? h('div', { className: 'dsb-engine-field-wrap' },
-        h(EngineRow, { label: t('Fetch billing') },
-          h('div', { className: 'dsb-engine-inline' },
-            hasCustomFetchEndpoint
-              ? h('span', { className: 'dsb-engine-override-tag' }, t('Overridden by {fields}', { fields: fetchOverrideFields.join(', ') }))
-              : resetBtnFor('web-deepseek-api:fetchBilling', hasPath(apiEntry.descriptor.user, ['fetchBilling']), fetchBilling !== baseFetchBilling),
-            h(SelectMenu, {
-              'aria-label': t('Fetch billing'),
-              value: fetchBilling,
-              disabled: disabled || saving || hasCustomFetchEndpoint,
-              options: billingChoices,
-              onChange: next => setField('web-deepseek-api:fetchBilling', next),
-            })))) : null) : null,
+      showFetchApiFields ? h(Fragment, null,
+        h('div', { className: 'dsb-engine-field-wrap' },
+          h(EngineRow, { label: t('Fetch billing') },
+            h('div', { className: 'dsb-engine-inline' },
+              hasCustomFetchEndpoint
+                ? h('span', { className: 'dsb-engine-override-tag' }, t('Custom endpoint'))
+                : resetBtnFor('web-deepseek-api:fetchBilling', hasPath(apiEntry.descriptor.user, ['fetchBilling']), fetchBilling !== baseFetchBilling),
+              h(SelectMenu, {
+                'aria-label': t('Fetch billing'),
+                value: fetchBilling,
+                disabled: disabled || saving || hasCustomFetchEndpoint,
+                options: billingChoices,
+                onChange: next => setField('web-deepseek-api:fetchBilling', next),
+              })))),
+        fetchApiKeyRef ? h(CredentialRefRow, {
+          key: `fetch:${fetchApiKeyRef}`,
+          refName: fetchApiKeyRef,
+          readOnly: disabled || saving,
+        }) : null) : null) : null,
     h(EngineFormBar, {
       dirty,
       invalid,
@@ -1908,212 +1964,6 @@ function WebSearchDetailForm({ entries, disabled, readOnly = false, writable = t
       onResetAll: handleResetAll,
       onSave: () => { void handleSave() },
       onDiscard: () => { resetDraft(); setSaved(false) },
-    }))
-}
-
-function AgentDefaultModelDetailForm({ entry, disabled, readOnly = false, writable = true, onSaveNamespaces }) {
-  const descriptor = entry?.descriptor
-  const storedProvider = typeof descriptor?.value?.provider === 'string' ? descriptor.value.provider : ''
-  const baseProvider = typeof descriptor?.base?.provider === 'string' ? descriptor.base.provider : ''
-  const storedModel = typeof descriptor?.value?.model === 'string' ? descriptor.value.model : ''
-  const baseModel = typeof descriptor?.base?.model === 'string' ? descriptor.base.model : ''
-  const storedEffort = typeof descriptor?.value?.reasoningEffort === 'string' ? descriptor.value.reasoningEffort : ''
-  const baseEffort = typeof descriptor?.base?.reasoningEffort === 'string' ? descriptor.base.reasoningEffort : ''
-
-  const [catalog, setCatalog] = useState({ loaded: false, groups: [] })
-  const [overrides, setOverrides] = useState({})
-  const [resets, setResets] = useState({})
-  const [saving, setSaving] = useState(false)
-  const [saved, setSaved] = useState(false)
-  const savedTimer = useRef(0)
-
-  useEffect(() => () => clearTimeout(savedTimer.current), [])
-  useEffect(() => {
-    let alive = true
-    void call('engine-model-catalog').then((res) => {
-      if (alive) setCatalog({ loaded: true, groups: Array.isArray(res?.groups) ? res.groups : [] })
-    }).catch(() => {
-      if (alive) setCatalog({ loaded: true, groups: [] })
-    })
-    return () => { alive = false }
-  }, [])
-
-  const hasOv = k => Object.prototype.hasOwnProperty.call(overrides, k)
-  const setField = (k, v) => {
-    setSaved(false)
-    setOverrides(prev => ({ ...prev, [k]: v }))
-    setResets(prev => { if (!prev[k]) return prev; const n = { ...prev }; delete n[k]; return n })
-  }
-  const stageReset = (k) => {
-    setSaved(false)
-    setOverrides(prev => { if (!Object.prototype.hasOwnProperty.call(prev, k)) return prev; const n = { ...prev }; delete n[k]; return n })
-    setResets(prev => ({ ...prev, [k]: true }))
-    if (k === 'provider') {
-      const baseGroup = (Array.isArray(catalog?.groups) ? catalog.groups : []).find(g => g.id === baseProvider)
-      const curModel = resets.model ? baseModel : (hasOv('model') ? overrides.model : storedModel)
-      if (baseGroup?.models?.length > 0) {
-        if (!baseGroup.models.some(m => m.id === curModel)) {
-          if (baseModel && baseGroup.models.some(m => m.id === baseModel)) {
-            setOverrides(prev => { if (!Object.prototype.hasOwnProperty.call(prev, 'model')) return prev; const n = { ...prev }; delete n.model; return n })
-            setResets(prev => ({ ...prev, model: true }))
-          } else {
-            setField('model', baseGroup.models[0].id)
-          }
-        }
-      } else if (baseModel && curModel !== baseModel) {
-        setOverrides(prev => { if (!Object.prototype.hasOwnProperty.call(prev, 'model')) return prev; const n = { ...prev }; delete n.model; return n })
-        setResets(prev => ({ ...prev, model: true }))
-      }
-    }
-  }
-
-  const provider = resets.provider ? baseProvider : (hasOv('provider') ? overrides.provider : storedProvider)
-  const model = resets.model ? baseModel : (hasOv('model') ? overrides.model : storedModel)
-  const effort = resets.reasoningEffort ? baseEffort : (hasOv('reasoningEffort') ? overrides.reasoningEffort : storedEffort)
-
-  const providerOptions = useMemo(() => {
-    const groups = Array.isArray(catalog?.groups) ? catalog.groups : []
-    const opts = groups.map(g => ({ value: g.id, label: g.name || g.id }))
-    if (provider && !opts.some(o => o.value === provider)) opts.push({ value: provider, label: provider })
-    return opts
-  }, [catalog?.groups, provider])
-
-  const modelOptions = useMemo(() => {
-    const groups = Array.isArray(catalog?.groups) ? catalog.groups : []
-    const group = groups.find(g => g.id === provider)
-    const opts = (group?.models ?? []).map(m => ({ value: m.id, label: m.name || m.id }))
-    if (model && !opts.some(o => o.value === model)) opts.push({ value: model, label: model })
-    return opts
-  }, [catalog?.groups, provider, model])
-
-  const ops = []
-  if (descriptor) {
-    if (resets.provider) {
-      if (hasPath(descriptor.user, ['provider']) || storedProvider !== baseProvider) ops.push({ op: 'unset', path: ['provider'] })
-    } else if (provider.trim() !== storedProvider) {
-      if (provider.trim() !== '') ops.push({ op: 'set', path: ['provider'], value: provider.trim() })
-    }
-    if (resets.model) {
-      if (hasPath(descriptor.user, ['model']) || storedModel !== baseModel) ops.push({ op: 'unset', path: ['model'] })
-    } else if (model.trim() !== storedModel) {
-      if (model.trim() !== '') ops.push({ op: 'set', path: ['model'], value: model.trim() })
-    }
-    if (resets.reasoningEffort) {
-      if (hasPath(descriptor.user, ['reasoningEffort']) || storedEffort !== baseEffort) ops.push({ op: 'unset', path: ['reasoningEffort'] })
-    } else if (effort.trim() !== storedEffort) {
-      ops.push(effort.trim() === '' ? { op: 'unset', path: ['reasoningEffort'] } : { op: 'set', path: ['reasoningEffort'], value: effort.trim() })
-    }
-  }
-  const invalid = provider.trim() === '' || model.trim() === ''
-  const dirty = ops.length > 0
-
-  const resettable = [
-    ['provider', hasPath(descriptor?.user, ['provider']) || provider !== baseProvider],
-    ['model', hasPath(descriptor?.user, ['model']) || model !== baseModel],
-    ['reasoningEffort', hasPath(descriptor?.user, ['reasoningEffort']) || effort !== baseEffort],
-  ].filter(([k, diff]) => !resets[k] && diff).map(([k]) => k)
-
-  const handleSave = async () => {
-    if (!descriptor || !dirty || invalid || saving || disabled || ops.length === 0) return
-    setSaving(true)
-    setSaved(false)
-    try {
-      const res = await onSaveNamespaces([{ descriptor, ops }])
-      if (res === true || res?.ok === true) {
-        setOverrides({})
-        setResets({})
-        setSaved(true)
-        clearTimeout(savedTimer.current)
-        savedTimer.current = setTimeout(() => setSaved(false), 2200)
-      }
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  return h(Fragment, null,
-    h(ReadOnlyBanner, { readOnly, writable }),
-    h(EngineSection, {},
-      h('div', { className: 'dsb-engine-field-wrap' },
-        h(EngineRow, { label: t('Provider') },
-          h('div', { className: 'dsb-engine-inline' },
-            resettable.includes('provider')
-              ? h('button', { type: 'button', className: 'bt-mini', disabled: disabled || saving, onClick: () => stageReset('provider') }, t('Reset'))
-              : null,
-            providerOptions.length > 0
-              ? h(SelectMenu, {
-                'aria-label': t('Provider'),
-                value: provider,
-                disabled: disabled || saving,
-                options: providerOptions,
-                onChange: (next) => {
-                  setField('provider', next)
-                  const group = catalog.groups.find(g => g.id === next)
-                  if (group?.models?.length > 0 && !group.models.some(m => m.id === model)) {
-                    setField('model', group.models[0].id)
-                  }
-                },
-              })
-              : h('input', {
-                className: 'bt-input dsb-engine-text',
-                type: 'text',
-                disabled: disabled || saving,
-                'aria-label': t('Provider'),
-                value: provider,
-                onChange: event => setField('provider', event.target.value),
-              })))),
-      h('div', { className: 'dsb-engine-field-wrap' },
-        h(EngineRow, { label: t('Model') },
-          h('div', { className: 'dsb-engine-inline' },
-            resettable.includes('model')
-              ? h('button', { type: 'button', className: 'bt-mini', disabled: disabled || saving, onClick: () => stageReset('model') }, t('Reset'))
-              : null,
-            modelOptions.length > 0
-              ? h(SelectMenu, {
-                'aria-label': t('Model'),
-                value: model,
-                disabled: disabled || saving,
-                options: modelOptions,
-                onChange: next => setField('model', next),
-              })
-              : h('input', {
-                className: 'bt-input dsb-engine-text',
-                type: 'text',
-                disabled: disabled || saving,
-                'aria-label': t('Model'),
-                value: model,
-                onChange: event => setField('model', event.target.value),
-              })))),
-      h('div', { className: 'dsb-engine-field-wrap' },
-        h(EngineRow, { label: t('Reasoning effort') },
-          h('div', { className: 'dsb-engine-inline' },
-            resettable.includes('reasoningEffort')
-              ? h('button', { type: 'button', className: 'bt-mini', disabled: disabled || saving, onClick: () => stageReset('reasoningEffort') }, t('Reset'))
-              : null,
-            h('input', {
-              className: 'bt-input dsb-engine-text',
-              type: 'text',
-              disabled: disabled || saving,
-              'aria-label': t('Reasoning effort'),
-              value: effort,
-              onChange: event => setField('reasoningEffort', event.target.value),
-            }))))),
-    h(EngineFormBar, {
-      dirty,
-      invalid,
-      saving,
-      saved,
-      disabled,
-      canResetAll: resettable.length > 0,
-      onResetAll: () => {
-        setSaved(false)
-        setOverrides({})
-        const next = {}
-        for (const k of resettable) next[k] = true
-        setResets(next)
-      },
-      onSave: () => { void handleSave() },
-      onDiscard: () => { setOverrides({}); setResets({}); setSaved(false) },
     }))
 }
 
@@ -2141,7 +1991,7 @@ function sameRouteLists(a, b) {
   return true
 }
 
-function SubagentDetailForm({ entries, disabled, onSaveNamespaces }) {
+function SubagentDetailForm({ entries, disabled, readOnly = false, writable = true, onSaveNamespaces }) {
   const byNs = useMemo(() => new Map(entries.map(e => [e.descriptor.ns, e])), [entries])
   const limitsEntry = byNs.get('subagent')
   const modelEntry = byNs.get('subagent-model-selection-settings')
@@ -2341,6 +2191,7 @@ function SubagentDetailForm({ entries, disabled, onSaveNamespaces }) {
   }
 
   return h(Fragment, null,
+    h(ReadOnlyBanner, { readOnly, writable }),
     limitsEntry ? h(EngineSection, { title: t('Limits') },
       h('div', { className: 'dsb-engine-field-wrap' },
         h(EngineRow, { label: t('Max depth') },
@@ -2847,6 +2698,298 @@ function PluginInventorySection({ activeLang }) {
                 : h('div', { className: 'dsb-inv-empty' }, searching ? t('No matching plugins.') : t('No plugins are available.'))) : null) : null))
 }
 
+function buildDiagnosticConfigItems(settingsData, surfaceMode = 'bot') {
+  const activeGroups = configGroupsForSurface(surfaceMode)
+  const namespaces = (settingsData?.namespaces ?? []).filter(entry =>
+    entry && !DEDICATED_NAMESPACES.has(entry.ns) && !isBannedNamespace(entry.ns, surfaceMode))
+  const byNs = new Map(namespaces.map(entry => [entry.ns, entry]))
+  const usedNs = new Set()
+  const items = []
+
+  for (const group of activeGroups) {
+    const entries = []
+    for (const ns of group.namespaces) {
+      const descriptor = byNs.get(ns)
+      if (!descriptor) continue
+      usedNs.add(ns)
+      const fields = extractSchemaFields(descriptor.schema, descriptor.value, descriptor.secrets, descriptor.ns)
+      if (fields.length > 0 || group.id === 'subagent') {
+        entries.push({ descriptor, fields })
+      }
+    }
+    if (entries.length > 0) {
+      items.push({ id: group.id, title: t(group.titleKey), icon: group.icon, entries })
+    }
+  }
+
+  const extra = namespaces
+    .filter(entry => !usedNs.has(entry.ns) && entry.autoGenerate !== false)
+    .map(descriptor => ({
+      descriptor,
+      fields: extractSchemaFields(descriptor.schema, descriptor.value, descriptor.secrets, descriptor.ns),
+    }))
+    .filter(entry => entry.fields.length > 0)
+    .sort((a, b) => a.descriptor.ns.localeCompare(b.descriptor.ns))
+
+  for (const entry of extra) {
+    items.push({
+      id: entry.descriptor.ns,
+      title: namespaceTitle(entry.descriptor.ns),
+      icon: CodeIcon,
+      entries: [entry],
+    })
+  }
+  return items
+}
+
+function useEngineSettingsState({ active = true, readOnly = false } = {}) {
+  const [settingsData, setSettingsData] = useState(() => settingsCache)
+  const [loading, setLoading] = useState(() => Boolean(active && !settingsCache))
+  const [busyKey, setBusyKey] = useState('')
+  const [error, setError] = useState('')
+  const mounted = useRef(true)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
+  const load = useCallback(async () => {
+    if (!settingsCache) setLoading(true)
+    setError('')
+    try {
+      const res = await call('engine-settings-list')
+      settingsCache = res
+      if (mounted.current) setSettingsData(res)
+    } catch (failure) {
+      if (mounted.current) setError(hostText(failure?.message ?? String(failure)))
+    } finally {
+      if (mounted.current) setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (active) void load()
+  }, [active, load])
+
+  const mutateField = async (descriptor, op) => {
+    if (busyKey || readOnly || !settingsData?.writable) return
+    const key = `cfg:${descriptor.ns}:${op.path.join('.')}`
+    setBusyKey(key)
+    setError('')
+    try {
+      const updated = await call('engine-settings-mutate', {
+        ns: descriptor.ns,
+        ops: [op],
+        expectedRevision: descriptor.revision,
+      })
+      if (settingsCache) {
+        settingsCache = {
+          ...settingsCache,
+          namespaces: settingsCache.namespaces.map(entry => (entry.ns === updated.ns ? updated : entry)),
+        }
+      }
+      if (mounted.current) {
+        setSettingsData(prev => (prev ? {
+          ...prev,
+          namespaces: prev.namespaces.map(entry => (entry.ns === updated.ns ? updated : entry)),
+        } : prev))
+      }
+    } catch (failure) {
+      if (mounted.current) setError(hostText(failure?.message ?? String(failure)))
+      if (failure?.code === 'bot/stale') await load()
+    } finally {
+      if (mounted.current) setBusyKey('')
+    }
+  }
+
+  const saveNamespaces = async (batch) => {
+    if (busyKey || readOnly || !settingsData?.writable || !Array.isArray(batch) || batch.length === 0) return { ok: false, saved: [] }
+    setBusyKey('cfg:batch')
+    setError('')
+    const saved = []
+    try {
+      for (const { descriptor, ops } of batch) {
+        if (!Array.isArray(ops) || ops.length === 0) continue
+        const updated = await call('engine-settings-mutate', {
+          ns: descriptor.ns,
+          ops,
+          expectedRevision: descriptor.revision,
+        })
+        saved.push(descriptor.ns)
+        if (settingsCache) {
+          settingsCache = {
+            ...settingsCache,
+            namespaces: settingsCache.namespaces.map(entry => (entry.ns === updated.ns ? updated : entry)),
+          }
+        }
+        if (mounted.current) {
+          setSettingsData(prev => (prev ? {
+            ...prev,
+            namespaces: prev.namespaces.map(entry => (entry.ns === updated.ns ? updated : entry)),
+          } : prev))
+        }
+      }
+      return { ok: true, saved }
+    } catch (failure) {
+      if (mounted.current) setError(hostText(failure?.message ?? String(failure)))
+      if (failure?.code === 'bot/stale') await load()
+      return { ok: false, saved }
+    } finally {
+      if (mounted.current) setBusyKey('')
+    }
+  }
+
+  const openConfigFile = async () => {
+    if (busyKey || !settingsData?.documentPath) return
+    setBusyKey('cfg:open-file')
+    setError('')
+    try {
+      await call('engine-settings-open-file')
+    } catch (failure) {
+      if (mounted.current) setError(hostText(failure?.message ?? String(failure)))
+    } finally {
+      if (mounted.current) setBusyKey('')
+    }
+  }
+
+  return { settingsData, loading, busyKey, error, load, mutateField, saveNamespaces, openConfigFile }
+}
+
+export function WebSearchSettingsPage({ readOnly = false }) {
+  const { settingsData, loading, busyKey, error, mutateField, saveNamespaces } = useEngineSettingsState({ active: true, readOnly })
+  const activeLang = language()
+
+  const entries = useMemo(() => {
+    void activeLang
+    const byNs = new Map((settingsData?.namespaces ?? []).filter(Boolean).map(entry => [entry.ns, entry]))
+    const out = []
+    for (const ns of WEB_SEARCH_NAMESPACES) {
+      const descriptor = byNs.get(ns)
+      if (!descriptor) continue
+      const fields = extractSchemaFields(descriptor.schema, descriptor.value, descriptor.secrets, descriptor.ns)
+      out.push({ descriptor, fields })
+    }
+    return out
+  }, [settingsData, activeLang])
+
+  if (loading && !settingsData) {
+    return h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
+  }
+
+  const cfgDisabled = Boolean(busyKey) || readOnly || !settingsData?.writable
+
+  return h('div', { className: 'dsb-engine-page', 'data-engine-section': 'web-search' },
+    h(StatusAlert, { error }),
+    entries.length === 0
+      ? h('div', { className: 'dsb-engine-empty' }, t('No engine configuration options available.'))
+      : h(WebSearchDetailForm, {
+        key: 'web-search',
+        entries,
+        disabled: cfgDisabled,
+        readOnly,
+        writable: Boolean(settingsData?.writable),
+        onSaveNamespaces: saveNamespaces,
+        onSecretMutate: (descriptor, op) => { void mutateField(descriptor, op) },
+      }))
+}
+
+export function EngineDiagnosticsSection({ readOnly = false, subTarget = null, openToken = 0, surfaceMode = 'bot', extraContent = null, summaryItems = null }) {
+  const [open, setOpen] = useState(() => Boolean(openToken || subTarget))
+  const [expandedId, setExpandedId] = useState(() => (subTarget === 'inventory' ? '' : normalizeDetailTarget(subTarget, surfaceMode)))
+  const prevNav = useRef({ openToken, subTarget })
+  const activeLang = language()
+
+  useEffect(() => {
+    if (prevNav.current.openToken !== openToken || prevNav.current.subTarget !== subTarget) {
+      prevNav.current = { openToken, subTarget }
+      if (openToken || subTarget) {
+        setOpen(true)
+        if (subTarget && subTarget !== 'inventory') {
+          const target = normalizeDetailTarget(subTarget, surfaceMode)
+          if (target) setExpandedId(target)
+        }
+      }
+    } else if (expandedId && isBannedNamespace(expandedId, surfaceMode)) {
+      setExpandedId('')
+    }
+  }, [openToken, subTarget, surfaceMode, expandedId])
+
+  const { settingsData, loading, busyKey, error, mutateField, saveNamespaces, openConfigFile } = useEngineSettingsState({ active: open, readOnly })
+
+  const configItems = useMemo(() => {
+    void activeLang
+    return buildDiagnosticConfigItems(settingsData, surfaceMode)
+  }, [settingsData, activeLang, surfaceMode])
+
+  const collapsedSummary = (Array.isArray(summaryItems) && summaryItems.length > 0
+    ? summaryItems
+    : [t('Shell'), t('Agent loop'), t('Plugin list')]).join(' · ')
+  const cfgDisabled = Boolean(busyKey) || readOnly || !settingsData?.writable
+
+  return h('section', { className: 'bt-set-section dsb-diag-section', 'data-engine-diagnostics': '' },
+    h('h3', null, t('Advanced')),
+    h('div', { className: 'bt-set-card' },
+      h('button', {
+        type: 'button',
+        className: 'bt-set-row bt-set-collapse',
+        'aria-expanded': open,
+        'data-engine-diagnostics-toggle': '',
+        onClick: () => setOpen(cur => !cur),
+      },
+      h('span', { className: 'bt-set-copy' },
+        h('span', { className: 'bt-set-collapse-title' }, t('Engine diagnostics')),
+        !open ? h('span', { className: 'bt-set-hint' }, collapsedSummary) : null),
+      h('span', { className: 'bt-chevron bt-collapse-chevron', 'data-open': open || undefined }, h(ChevronDownIcon))),
+      open ? h('div', { className: 'dsb-diag-body' },
+        h(StatusAlert, { error }),
+        loading && !settingsData
+          ? h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
+          : configItems.map((item) => {
+            const isExpanded = expandedId === item.id
+            return h('div', { key: item.id, className: 'dsb-diag-item', 'data-diagnostic-item': item.id },
+              h('button', {
+                type: 'button',
+                className: 'dsb-plug-row dsb-diag-item-head',
+                'data-builtin-config': item.id,
+                'aria-expanded': isExpanded,
+                onClick: () => setExpandedId(cur => (cur === item.id ? '' : item.id)),
+              },
+              h(PluginIconBox, { fallback: h(item.icon) }),
+              h('div', { className: 'dsb-plug-copy' },
+                h('div', { className: 'dsb-plug-title-row' },
+                  h('span', { className: 'dsb-plug-name' }, item.title))),
+              h('span', { className: 'bt-chevron bt-collapse-chevron', 'data-open': isExpanded || undefined }, h(ChevronDownIcon))),
+              isExpanded ? h('div', { className: 'dsb-diag-item-body' },
+                item.id === 'subagent' && surfaceMode === 'agent'
+                  ? h(SubagentDetailForm, {
+                    entries: item.entries,
+                    disabled: cfgDisabled,
+                    readOnly,
+                    writable: Boolean(settingsData?.writable),
+                    onSaveNamespaces: saveNamespaces,
+                  })
+                  : h(StagedSchemaGroupForm, {
+                    key: item.id,
+                    groupKey: item.id,
+                    entries: item.entries,
+                    detailTitle: item.title,
+                    disabled: cfgDisabled,
+                    readOnly,
+                    writable: Boolean(settingsData?.writable),
+                    canOpenConfigFile: Boolean(settingsData?.documentPath),
+                    configFilePath: settingsData?.documentPath || '',
+                    openingConfigFile: busyKey === 'cfg:open-file',
+                    onOpenConfigFile: () => { void openConfigFile() },
+                    onSaveNamespaces: saveNamespaces,
+                    onSecretMutate: (descriptor, op) => { void mutateField(descriptor, op) },
+                  })) : null)
+          }),
+        h('div', { className: 'dsb-diag-inventory', 'data-diagnostic-item': 'inventory' },
+          h(PluginInventorySection, { activeLang })),
+        extraContent) : null))
+}
+
 export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump = 0, surfaceMode = 'bot', runtime = pluginRuntime }) {
   const uiPlugins = usePlugins(runtime)
   const [data, setData] = useState(() => pluginsCache)
@@ -3122,47 +3265,7 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
 
   const configItems = useMemo(() => {
     void activeLang
-    const activeGroups = configGroupsForSurface(surfaceMode)
-    const namespaces = (settingsData?.namespaces ?? []).filter(entry =>
-      entry && !DEDICATED_NAMESPACES.has(entry.ns) && !isBannedNamespace(entry.ns, surfaceMode))
-    const byNs = new Map(namespaces.map(entry => [entry.ns, entry]))
-    const usedNs = new Set()
-    const items = []
-
-    for (const group of activeGroups) {
-      const entries = []
-      for (const ns of group.namespaces) {
-        const descriptor = byNs.get(ns)
-        if (!descriptor) continue
-        usedNs.add(ns)
-        const fields = extractSchemaFields(descriptor.schema, descriptor.value, descriptor.secrets, descriptor.ns)
-        if (fields.length > 0 || group.id === 'subagent' || group.id === 'web-search' || group.id === 'default-model') {
-          entries.push({ descriptor, fields })
-        }
-      }
-      if (entries.length > 0) {
-        items.push({ id: group.id, title: t(group.titleKey), icon: group.icon, entries })
-      }
-    }
-
-    const extra = namespaces
-      .filter(entry => !usedNs.has(entry.ns) && entry.autoGenerate !== false)
-      .map(descriptor => ({
-        descriptor,
-        fields: extractSchemaFields(descriptor.schema, descriptor.value, descriptor.secrets, descriptor.ns),
-      }))
-      .filter(entry => entry.fields.length > 0)
-      .sort((a, b) => a.descriptor.ns.localeCompare(b.descriptor.ns))
-
-    for (const entry of extra) {
-      items.push({
-        id: entry.descriptor.ns,
-        title: namespaceTitle(entry.descriptor.ns),
-        icon: CodeIcon,
-        entries: [entry],
-      })
-    }
-    return items
+    return buildDiagnosticConfigItems(settingsData, surfaceMode)
   }, [settingsData, activeLang, surfaceMode])
 
   const { installedBundles, primaryOptional, moreOptional } = useMemo(() => {
@@ -3242,46 +3345,29 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
         ? h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
         : !activeItem || activeItem.entries.length === 0
           ? h('div', { className: 'dsb-engine-empty' }, t('No engine configuration options available.'))
-          : detailId === 'web-search'
-            ? h(WebSearchDetailForm, {
-              key: 'web-search',
+          : detailId === 'subagent' && surfaceMode === 'agent'
+            ? h(SubagentDetailForm, {
               entries: activeItem.entries,
               disabled: cfgDisabled,
               readOnly,
               writable: Boolean(settingsData?.writable),
               onSaveNamespaces: saveNamespaces,
-              onSecretMutate: (descriptor, op) => { void mutateField(descriptor, op) },
             })
-            : detailId === 'default-model'
-              ? h(AgentDefaultModelDetailForm, {
-                key: 'default-model',
-                entry: activeItem.entries[0],
-                disabled: cfgDisabled,
-                readOnly,
-                writable: Boolean(settingsData?.writable),
-                onSaveNamespaces: saveNamespaces,
-              })
-              : detailId === 'subagent' && surfaceMode === 'agent'
-                ? h(SubagentDetailForm, {
-                  entries: activeItem.entries,
-                  disabled: cfgDisabled,
-                  onSaveNamespaces: saveNamespaces,
-                })
-                : h(StagedSchemaGroupForm, {
-                  key: detailId,
-                  groupKey: detailId,
-                  entries: activeItem.entries,
-                  detailTitle,
-                  disabled: cfgDisabled,
-                  readOnly,
-                  writable: Boolean(settingsData?.writable),
-                  canOpenConfigFile: Boolean(settingsData?.documentPath),
-                  configFilePath: settingsData?.documentPath || '',
-                  openingConfigFile: busyKey === 'cfg:open-file',
-                  onOpenConfigFile: () => { void openConfigFile() },
-                  onSaveNamespaces: saveNamespaces,
-                  onSecretMutate: (descriptor, op) => { void mutateField(descriptor, op) },
-                }))
+            : h(StagedSchemaGroupForm, {
+              key: detailId,
+              groupKey: detailId,
+              entries: activeItem.entries,
+              detailTitle,
+              disabled: cfgDisabled,
+              readOnly,
+              writable: Boolean(settingsData?.writable),
+              canOpenConfigFile: Boolean(settingsData?.documentPath),
+              configFilePath: settingsData?.documentPath || '',
+              openingConfigFile: busyKey === 'cfg:open-file',
+              onOpenConfigFile: () => { void openConfigFile() },
+              onSaveNamespaces: saveNamespaces,
+              onSecretMutate: (descriptor, op) => { void mutateField(descriptor, op) },
+            }))
   }
 
   if (data && data.available === false && configItems.length === 0 && windowPluginRows.length === 0) {
@@ -3519,20 +3605,6 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
     installedBundles.length > 0
       ? installedBundles.map(bundle => renderBundleRow(bundle, { showExperimentalBadge: true }))
       : (!installOpen ? h('div', { className: 'dsb-engine-empty' }, t('No engine plugins installed.')) : null)) : null,
-    configItems.length > 0 ? h(EngineSection, { title: t('Built-in plugin settings') },
-      configItems.map(item => h('button', {
-        key: item.id,
-        type: 'button',
-        className: 'dsb-plug-row',
-        'data-builtin-config': item.id,
-        onClick: () => setDetailId(item.id),
-      },
-      h(PluginIconBox, { fallback: h(item.icon) }),
-      h('div', { className: 'dsb-plug-copy' },
-        h('div', { className: 'dsb-plug-title-row' },
-          h('span', { className: 'dsb-plug-name' }, item.title))),
-      h('span', { className: 'dsb-plug-chev', 'aria-hidden': true }, h(ChevronRightIcon))))) : null,
-    h(PluginInventorySection, { activeLang }),
     visibleOptional.length > 0 ? h(EngineSection, { title: t('Experimental plugins') },
       visibleOptional.map(bundle => renderBundleRow(bundle, { showExperimentalBadge: false })),
       hasMoreToggle ? h('button', {

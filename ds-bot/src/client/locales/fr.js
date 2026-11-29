@@ -2976,6 +2976,10 @@ export const FR = {
   "{count} more matches in other presets:": "{count} autres correspondances dans d'autres préréglages :",
   "Choose the agent preset to inspect": "Choisissez le préréglage d'agent à inspecter",
   "Managed in Models": "Géré dans Modèles",
+  "Engine diagnostics": "Diagnostics du moteur",
+  "Credential name": "Nom de l’identifiant",
+  "Custom endpoint": "Point de terminaison personnalisé",
+  "Enter letters, numbers, and underscores only": "Utilisez uniquement des lettres, des chiffres et des underscores",
 }
 
 export const HOST_ERRORS_FR = [

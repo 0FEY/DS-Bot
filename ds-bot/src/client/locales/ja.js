@@ -2976,6 +2976,10 @@ export const JA = {
   "{count} more matches in other presets:": "他のプリセットにさらに {count} 件一致：",
   "Choose the agent preset to inspect": "確認するエージェントプリセットを選択",
   "Managed in Models": "モデル設定で管理",
+  "Engine diagnostics": "エンジン診断",
+  "Credential name": "認証情報名",
+  "Custom endpoint": "カスタムエンドポイント",
+  "Enter letters, numbers, and underscores only": "英数字とアンダースコアのみ入力してください",
 }
 
 export const HOST_ERRORS_JA = [

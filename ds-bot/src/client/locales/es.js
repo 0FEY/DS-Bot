@@ -3010,6 +3010,10 @@ export const ES = {
   "{count} more matches in other presets:": "{count} coincidencias más en otros ajustes preestablecidos:",
   "Choose the agent preset to inspect": "Elige el ajuste preestablecido de agente para inspeccionar",
   "Managed in Models": "Gestionado en Modelos",
+  "Engine diagnostics": "Diagnóstico del motor",
+  "Credential name": "Nombre de credencial",
+  "Custom endpoint": "Endpoint personalizado",
+  "Enter letters, numbers, and underscores only": "Usa solo letras, números y guiones bajos",
 }
 
 export const HOST_ERRORS_ES = [

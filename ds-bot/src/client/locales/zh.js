@@ -3126,5 +3126,9 @@ const HOST_ZH = {
   "{count} more matches in other presets:": "其他预设中还有 {count} 个匹配：",
   "Choose the agent preset to inspect": "选择要查看的 Agent 预设",
   "Managed in Models": "在模型设置中管理",
+  "Engine diagnostics": "引擎诊断",
+  "Credential name": "凭据名称",
+  "Custom endpoint": "自定义端点",
+  "Enter letters, numbers, and underscores only": "只能输入字母、数字和下划线",
 }
 Object.assign(ZH, HOST_ZH)

@@ -3010,6 +3010,10 @@ export const KO = {
   "{count} more matches in other presets:": "다른 프리셋에 {count}개 더 일치:",
   "Choose the agent preset to inspect": "확인할 Agent 프리셋 선택",
   "Managed in Models": "모델 설정에서 관리됨",
+  "Engine diagnostics": "엔진 진단",
+  "Credential name": "자격 증명 이름",
+  "Custom endpoint": "사용자 지정 엔드포인트",
+  "Enter letters, numbers, and underscores only": "영문자, 숫자, 밑줄만 입력하세요",
 }
 
 export const HOST_ERRORS_KO = [
