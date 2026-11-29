@@ -24,6 +24,7 @@ const textOnly = process.argv.includes('--text-only')
 const holdCompact = process.argv.includes('--hold-compact')
 const failResume = process.argv.includes('--fail-resume')
 const failStart = process.argv.includes('--fail-start')
+const folderHandoff = process.argv.includes('--folder-handoff')
 const recordAt = process.argv.indexOf('--record')
 const recordPath = recordAt === -1 ? undefined : process.argv[recordAt + 1]
 const record = (method, params) => {
@@ -69,6 +70,29 @@ async function elicitTurn(thread, turnId, text) {
 }
 
 function runTurn(thread, turnId, text, effort, images = []) {
+  if (folderHandoff) {
+    const finish = (text) => {
+      if (thread.turn !== turnId) return
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'handoff', type: 'agentMessage', text } })
+      thread.turn = undefined
+      notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    }
+    if (text.startsWith('You are now writing a handoff note to yourself.')) {
+      finish([...text.matchAll(/^## (.+)$/gm)].map(([, name]) => `## ${name}\n- Work continues in the new folder.`).join('\n\n'))
+      return
+    }
+    const folder = text.match(/move-work-dir ([^\r\n]+)/)?.[1]
+    const server = thread?.params?.config?.mcp_servers?.dsbot
+    if (folder !== undefined && server !== undefined) {
+      void fetch(server.url, {
+        method: 'POST',
+        headers: { ...server.http_headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'update_bot', arguments: { work_dir: folder } } }),
+        signal: AbortSignal.timeout(5000),
+      }).then(response => response.text()).catch(error => finish(error.message))
+      return
+    }
+  }
   if (text.includes('list-team-tools')) {
     const finish = text => {
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'i1', type: 'agentMessage', text } })
@@ -234,6 +258,7 @@ process.stdin.on('data', (chunk) => {
         if (badImage !== undefined) { replyError(id, 'Invalid image input: missing url or fileId'); break }
         const images = input.filter(item => item.type === 'image').map(item => ({ type: item.type, url: item.url }))
         const thread = threads.get(params.threadId)
+        if (folderHandoff && thread?.turn !== undefined) { replyError(id, 'previous turn is still active'); break }
         const turnId = `turn-${++nextId}`
         if (thread !== undefined) thread.turn = turnId
         reply(id, { turn: { id: turnId } })
@@ -249,7 +274,18 @@ process.stdin.on('data', (chunk) => {
         setImmediate(() => compactTurn(thread))
         break
       }
-      case 'turn/interrupt': reply(id, {}); break
+      case 'turn/interrupt': {
+        reply(id, {})
+        if (!folderHandoff) break
+        record('turn/interrupt', params)
+        const thread = threads.get(params.threadId)
+        if (thread?.turn !== params.turnId) break
+        setTimeout(() => {
+          thread.turn = undefined
+          notice('turn/completed', { threadId: thread.id, turn: { id: params.turnId, status: 'interrupted' } })
+        }, 50)
+        break
+      }
       case 'turn/steer': {
         // Codex's schema requires the turn being steered; a steer after that turn
         // ended is refused, which is what the adapter must recover from.

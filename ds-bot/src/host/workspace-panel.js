@@ -1784,4 +1784,6 @@ export function install(rt) {
   rt.resolveWorkspaceTarget = resolveWorkspaceTarget
   rt.terminalEndpoint = terminalEndpoint
   rt.terminalDispose = terminalDispose
+  rt.resolveWorkspaceRoot = resolveWorkspaceRoot
+  rt.isProtectedData = isProtectedData
 }

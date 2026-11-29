@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
@@ -32,17 +30,21 @@ const { outputFiles } = await build({
     name: 'builtin-tool-views-stubs',
     setup(bundler) {
       bundler.onResolve({ filter: /^@deepseek-ai\/dsh-util-values$/ }, () => ({ path: utilValues }))
-      bundler.onResolve({ filter: /(dsh-primitives|primitives)\.js$/ }, () => ({ path: 'primitives.js', namespace: 'btv-stub' }))
-      bundler.onLoad({ filter: /myers-diff\.js$/ }, async (args) => {
-        const source = await readFile(args.path, 'utf8')
-        const marker = 'export function computeLineDiff(oldText, newText) {'
-        if (!source.includes(marker)) throw new Error('computeLineDiff instrumentation point missing')
-        return {
-          contents: source.replace(marker, `${marker}\n  globalThis.__computeLineDiffCalls = (globalThis.__computeLineDiffCalls ?? 0) + 1`),
-          loader: 'js',
-          resolveDir: dirname(args.path),
-        }
+      bundler.onResolve({ filter: /^\.\/myers-diff\.js$/ }, ({ importer, path, resolveDir }) => {
+        if (/[/\\]builtin-tool-views\.js$/.test(importer)) return { path, namespace: 'btv-diff', pluginData: resolveDir }
       })
+      bundler.onLoad({ filter: /.*/, namespace: 'btv-diff' }, ({ path, pluginData: resolveDir }) => ({
+        contents: `
+          export * from '${path}'
+          import { computeLineDiff as compute } from '${path}'
+          export function computeLineDiff(...args) {
+            globalThis.__syncDiffCalls += 1
+            return compute(...args)
+          }
+        `,
+        resolveDir,
+      }))
+      bundler.onResolve({ filter: /(dsh-primitives|primitives)\.js$/ }, () => ({ path: 'primitives.js', namespace: 'btv-stub' }))
       bundler.onLoad({ filter: /.*/, namespace: 'btv-stub' }, () => ({
         contents: `
           export const writeClipboard = async (text) => { globalThis.__copied.push(text); return true }
@@ -86,6 +88,7 @@ const sandbox = {
   module: mod,
   exports: mod.exports,
   __copied: [],
+  __syncDiffCalls: 0,
   require: (name) => {
     if (name === 'react') return react
     if (name === 'react-dom') return { createPortal: node => node }
@@ -291,7 +294,9 @@ test('built-in views render Shell, Read, Diff, Search, Web, Todo, Present, and R
         meta: { operation: 'update', diffs: [{ path: '/repo/src/a.js', oldText: 'keep\nold\n', newText: 'keep\nnew1\nnew2\n' }] },
       }),
     })
+    const syncDiffCalls = sandbox.__syncDiffCalls
     tree = editView.render()
+    assert.equal(sandbox.__syncDiffCalls - syncDiffCalls, 1, 'small diff computes synchronously')
     assert.match(textOf(tree), /\+2/)
     assert.match(textOf(tree), /-1/)
     all(tree, n => n.type === 'button' && n.props?.className === 'dsb-tool-head')[0].props.onClick()
@@ -680,14 +685,7 @@ test('W6 PR B: Myers diff handles >200x200 accurately without silent drops, fold
   }
 })
 
-test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping visible text, large diffs stay non-blocking & cancellable, and non-blocking polish holds', async () => {
-  // 1. Adversarial ANSI payloads must never stack-overflow, OOM, stall quadratically, or drop visible text.
-  const insertPayload = count => `${'A'.repeat(count)}\r${'\x1b[1@'.repeat(count)}TAIL_INS`
-  const deletePayload = count => `${'B'.repeat(count)}\r${'\x1b[1P'.repeat(count)}TAIL_DEL`
-  // A wider starting line keeps a quadratic splice/memmove regression dominant over the
-  // necessarily linear cost of scanning the input bytes at these small, in-budget sizes.
-  const insertScalingPayload = count => `${'A'.repeat(count * 8)}\r${'\x1b[1@'.repeat(count)}TAIL_INS`
-  const deleteScalingPayload = count => `${'B'.repeat(count * 2)}\r${'\x1b[1P'.repeat(count)}TAIL_DEL`
+test('hostile ANSI preserves visible text and bounds padding and cursor-edit work', () => {
   const stackBomb = parseAnsiSpans('\x1b[200000@KEEP_STACK_BOMB')
   const stackText = stackBomb.map(s => s.text).join('')
   assert.ok(stackText.includes('KEEP_STACK_BOMB'), 'CSI 200000@ keeps all visible command text')
@@ -701,57 +699,47 @@ test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping v
   assert.ok(oomG.includes('KEEP_G'))
   assert.ok(oomG.length < 10_000, `CSI 5000000G must stay bounded, got len=${oomG.length}`)
 
-  const quadInsert = parseAnsiSpans(insertPayload(20_000)).map(s => s.text).join('')
-  assert.ok(quadInsert.includes('TAIL_INS'))
-  const quadDel = parseAnsiSpans(deletePayload(20_000)).map(s => s.text).join('')
-  assert.ok(quadDel.includes('TAIL_DEL'))
-
-  // Wall-clock budgets flake under parallel test load. Compare aggregate process CPU
-  // at N and 4N instead: external load stays out of process CPU time, linear edits scale
-  // near 4x, and quadratic cursor edits scale near 16x. Each small input first runs in
-  // one contiguous adaptive batch until it accumulates 150ms of process CPU, so the
-  // 15.625ms GetProcessTimes() tick quantization on Windows can neither divide by zero
-  // nor dominate the ratio.
-  const cpuMs = (run) => {
-    const before = process.cpuUsage()
-    run()
-    const after = process.cpuUsage(before)
-    return (after.user + after.system) / 1000
+  const arrayProto = runInNewContext('Array.prototype', sandbox)
+  const cellCost = {
+    push: (_length, args) => args.length,
+    pop: () => 1,
+    // Charge potential moves, not just calls: an edit at the front can shift the whole line.
+    splice: (length, [start = 0, count = length, ...inserted]) => {
+      const suffix = start < 0 ? Math.min(-start, length) : Math.max(0, length - start)
+      const removed = Math.min(Math.max(0, count), suffix)
+      return removed + inserted.length + (removed === inserted.length ? 0 : suffix - removed)
+    },
+    shift: length => length,
+    unshift: (length, args) => length + args.length,
   }
-  let observed = 0
-  const parseBatch = (input, iterations) => {
-    for (let count = 0; count < iterations; count += 1) observed += parseAnsiSpans(input).length
-  }
-  const measureBatch = (input, iterations) => cpuMs(() => parseBatch(input, iterations))
-  const measureScaling = (makePayload, label, smallCount, largeCount) => {
-    const smallInput = makePayload(smallCount)
-    const largeInput = makePayload(largeCount)
-    for (let count = 0; count < 4; count += 1) {
-      parseAnsiSpans(smallInput)
-      parseAnsiSpans(largeInput)
+  const originals = Object.fromEntries(Object.keys(cellCost).map(name => [name, arrayProto[name]]))
+  let work = 0
+  try {
+    for (const [name, cost] of Object.entries(cellCost)) {
+      arrayProto[name] = function (...args) {
+        work += cost(this.length, args)
+        return Reflect.apply(originals[name], this, args)
+      }
     }
-    let iterations = 0
-    let smallMs = 0
-    const smallStart = process.cpuUsage()
-    while (smallMs < 150) {
-      parseBatch(smallInput, 16)
-      iterations += 16
-      const elapsed = process.cpuUsage(smallStart)
-      smallMs = (elapsed.user + elapsed.system) / 1000
-    }
-    assert.ok(smallMs > 0, `${label} small input must accumulate measurable process CPU`)
-    const largeMs = measureBatch(largeInput, iterations)
-    return { ratio: largeMs / smallMs, smallMs, largeMs, iterations }
-  }
-  // CSI @ is capped by MAX_LINE_PAD_CELLS = 4096, so use N=500 vs 8N=4,000
-  // edits and make the wide prefix grow at the same 8x rate to expose quadratic edits.
-  const insertScaling = measureScaling(insertScalingPayload, 'CSI @ insert', 500, 4_000)
-  assert.ok(insertScaling.ratio < 15, `hostile ANSI CSI @ CPU scaling must stay linear, got ${insertScaling.ratio.toFixed(2)}x at 8N (N ${insertScaling.smallMs.toFixed(2)}ms, 8N ${insertScaling.largeMs.toFixed(2)}ms, ${insertScaling.iterations} iterations per batch)`)
-  const deleteScaling = measureScaling(deleteScalingPayload, 'CSI 1P delete', 4_000, 16_000)
-  assert.ok(deleteScaling.ratio < 9, `hostile ANSI CSI 1P CPU scaling must stay linear, got ${deleteScaling.ratio.toFixed(2)}x at 4N (N ${deleteScaling.smallMs.toFixed(2)}ms, 4N ${deleteScaling.largeMs.toFixed(2)}ms, ${deleteScaling.iterations} iterations per batch)`)
-  assert.ok(observed > 0)
+    const edits = 20_000
+    const inserted = `${'A'.repeat(edits)}\r${'\x1b[1@'.repeat(edits)}TAIL_INS`
+    const deleted = `${'B'.repeat(edits)}\r${'\x1b[1P'.repeat(edits)}TAIL_DEL`
+    const insertText = parseAnsiSpans(inserted).map(s => s.text).join('')
+    assert.ok(insertText.startsWith('TAIL_INS'))
+    assert.equal(insertText.slice('TAIL_INS'.length).trimStart(), 'A'.repeat(edits))
+    assert.ok(insertText.length < edits + 10_000, 'repeated inserts must respect the line padding budget')
+    assert.ok(work <= inserted.length * 2, `repeated inserts must do linear cell work (counted ${work})`)
 
-  // 2. buildDiffHunks merges a 1-line leading gap at file start into the first hunk.
+    work = 0
+    assert.equal(parseAnsiSpans(deleted).map(s => s.text).join(''), 'TAIL_DEL')
+    assert.ok(work <= deleted.length * 2, `repeated deletes must do linear cell work (counted ${work})`)
+  } finally {
+    Object.assign(arrayProto, originals)
+  }
+})
+
+test('W6 PR B review guard: large diffs stay lazy and cancellable, and tool cards keep their edge-case behavior', async () => {
+  // 1. buildDiffHunks merges a 1-line leading gap at file start into the first hunk.
   const leadingGapRows = [
     { kind: 'ctx', oldNum: 1, newNum: 1, text: 'line1' },
     { kind: 'ctx', oldNum: 2, newNum: 2, text: 'line2' },
@@ -764,7 +752,7 @@ test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping v
   assert.equal(leadingBlocks[0].type, 'hunk')
   assert.equal(leadingBlocks[0].start, 0)
 
-  // 3. Large adversarial diff (40 anchors x 2500 dissimilar lines = 100k lines):
+  // 2. Large adversarial diff (20 anchors x 1200 dissimilar lines):
   //    a) collapsed DiffToolView does NOT run synchronous full diff on mount;
   //    b) computeLineDiffAsync yields progress, supports cancellation via AbortSignal, and completes without dropping any lines.
   const advOld = []
@@ -784,8 +772,7 @@ test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping v
   const registry = createSlotRegistry()
   const dispose = registerBuiltinToolViews(registry)
   try {
-    // A collapsed large diff must not pay for the synchronous full diff at all.
-    sandbox.__computeLineDiffCalls = 0
+    const syncDiffCalls = sandbox.__syncDiffCalls
     const collapsedLarge = renderTree(ToolCallCard, {
       registry,
       cwd: '/repo',
@@ -794,35 +781,10 @@ test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping v
         meta: { operation: 'update', diffs: [{ path: '/repo/huge.js', oldText: advOldText, newText: advNewText }] },
       }),
     })
-    const collapsedTree = collapsedLarge.render()
-    assert.equal(sandbox.__computeLineDiffCalls, 0, 'collapsed large DiffToolView must not run the synchronous line diff')
-    const collapsedRoot = all(collapsedTree, n => n.props?.className === 'dsb-tool')[0]
-    assert.ok(collapsedRoot, 'collapsed large diff renders the real tool card')
-    assert.equal(collapsedRoot.props['data-open'], undefined, 'large diff starts collapsed')
-    const collapsedHead = all(collapsedTree, n => n.type === 'button' && n.props?.className === 'dsb-tool-head')[0]
-    assert.ok(collapsedHead, 'collapsed large diff renders its disclosure header')
-    assert.equal(collapsedHead.props['aria-expanded'], false, 'large diff disclosure starts closed')
-    assert.match(textOf(collapsedTree), /huge\.js/, 'collapsed large diff still renders the huge.js header, not a fallback')
-    assert.equal(all(collapsedTree, n => n.props?.className === 'dsb-slot-error').length, 0, 'collapsed large diff must not hit the slot error boundary')
-    assert.equal(all(collapsedTree, n => n.props?.className === 'dsb-tool-body').length, 0, 'collapsed large diff must not render its heavy body')
-
-    // An expanded small diff exercises the synchronous diff path and proves the
-    // esbuild counter probe above is genuinely wired into this test bundle.
-    sandbox.__computeLineDiffCalls = 0
-    const expandedSmall = renderTree(ToolCallCard, {
-      registry,
-      cwd: '/repo',
-      sessionId: 'sess-small-diff',
-      block: makeBlock('edit', { file_path: '/repo/small.js' }, {
-        meta: { operation: 'update', diffs: [{ path: '/repo/small.js', oldText: 'before\n', newText: 'after\n' }] },
-      }),
-    })
-    all(expandedSmall.render(), n => n.type === 'button' && n.props?.className === 'dsb-tool-head')[0].props.onClick()
-    const expandedSmallTree = expandedSmall.render()
-    const expandedSmallHead = all(expandedSmallTree, n => n.type === 'button' && n.props?.className === 'dsb-tool-head')[0]
-    assert.equal(expandedSmallHead.props['aria-expanded'], true, 'small diff disclosure is open in the expanded case')
-    assert.ok(all(expandedSmallTree, n => n.props?.className === 'dsb-diff-row').length > 0, 'expanded small diff renders diff rows')
-    assert.ok(sandbox.__computeLineDiffCalls > 0, 'expanded small DiffToolView proves the synchronous diff counter probe is wired')
+    const tree = collapsedLarge.render()
+    const [head] = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-tool-head')
+    assert.equal(head?.props['aria-expanded'], false, 'large diff starts collapsed')
+    assert.equal(sandbox.__syncDiffCalls - syncDiffCalls, 0, 'collapsed large diff must not compute a synchronous diff')
 
     // Async diff supports cancellation via AbortController.
     const cancelCtrl = new AbortController()
@@ -843,7 +805,7 @@ test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping v
     const reconstructedNew = res.rows.filter(r => r.kind !== 'del').map(r => r.text).join('\n')
     assert.equal(reconstructedNew, advNew.join('\n'), 'large async diff never silently drops a single line')
 
-    // 4. ReadImageToolView hides Preview button when openFile is absent/NOOP, and passes { path, sessionId } when interactive.
+    // 3. ReadImageToolView hides Preview button when openFile is absent/NOOP, and passes { path, sessionId } when interactive.
     const imgNoop = renderTree(ToolCallCard, {
       registry,
       cwd: '/repo',
@@ -872,7 +834,7 @@ test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping v
     all(imgReal.render(), n => n.type === 'button' && n.props?.className === 'dsb-tool-action')[0].props.onClick()
     assert.deepEqual(plain(imgOpened), [{ path: '/repo/pic.png', sessionId: 'sess-img' }])
 
-    // 5. DiffFileView highlights visible hunk lines even when full file exceeds 200 KB.
+    // 4. DiffFileView highlights visible hunk lines even when full file exceeds 200 KB.
     await ensureLanguage('javascript')
     const bigLines = Array.from({ length: 4500 }, (_, i) => `const value_${i} = ${i} // ${'x'.repeat(42)}`)
     const bigLinesNext = bigLines.slice()

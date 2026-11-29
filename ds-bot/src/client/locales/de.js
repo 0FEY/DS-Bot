@@ -1,6 +1,13 @@
 // German (de) localization for DS Bot client and DSH settings namespaces.
 
 export const DE = {
+  'Enter while running': 'Enter während der Ausführung',
+  'Queue': 'Warteschlange',
+  'Steer': 'Eingreifen',
+  'Open a side chat': 'Nebenchat öffnen',
+  'Uploading…': 'Wird hochgeladen…',
+  'Upload failed': 'Upload fehlgeschlagen',
+  'Retry upload': 'Upload wiederholen',
   'Could not copy the message': 'Nachricht konnte nicht kopiert werden',
   'Reconnecting…': 'Verbindung wird wiederhergestellt…',
   'Reconnect': 'Neu verbinden',
@@ -1302,6 +1309,7 @@ export const DE = {
   'Created group': 'Gruppenchat erstellt',
   "Couldn't create the group": 'Gruppenchat konnte nicht erstellt werden',
   'Updated group': 'Gruppenchat aktualisiert',
+  "Couldn't update the Bot": 'Bot konnte nicht aktualisiert werden',
   "Couldn't update the group": 'Gruppenchat konnte nicht aktualisiert werden',
   'Deleted group': 'Gruppenchat gelöscht',
   "Couldn't delete the group": 'Gruppenchat konnte nicht gelöscht werden',

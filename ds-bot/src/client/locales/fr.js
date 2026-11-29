@@ -1,6 +1,13 @@
 // French (fr) localization for DS Bot client and DSH settings namespaces.
 
 export const FR = {
+  'Enter while running': 'Entrée en cours d’exécution',
+  'Queue': 'File d’attente',
+  'Steer': 'Intervenir',
+  'Open a side chat': 'Ouvrir une discussion annexe',
+  'Uploading…': 'Envoi…',
+  'Upload failed': 'Échec de l’envoi',
+  'Retry upload': 'Réessayer l’envoi',
   'Could not copy the message': 'Impossible de copier le message',
   'Reconnecting…': 'Reconnexion…',
   'Reconnect': 'Reconnecter',
@@ -1290,6 +1297,7 @@ export const FR = {
   "Created group": "Groupe créé",
   "Couldn't create the group": "Impossible de créer le groupe",
   "Updated group": "Groupe mis à jour",
+  "Couldn't update the Bot": "Impossible de mettre à jour le Bot",
   "Couldn't update the group": "Impossible de mettre à jour le groupe",
   "Deleted group": "Groupe supprimé",
   "Couldn't delete the group": "Impossible de supprimer le groupe",
