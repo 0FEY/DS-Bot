@@ -1246,26 +1246,50 @@ export function install(rt) {
   // outlived the round's view of it (the 15s work grace expired, the turn was busy, or the
   // relay yielded): the execution of the invited input is still underway, so consuming the
   // entries here would open the exact duplicate window the tracker exists to close. They
-  // are consumed when the real turn end reaches `lateRoomReply` / `lateRoomFailure`, or
-  // when the round closes without any such turn outstanding.
-  /** @type {Map<string, {sessionId?:string, entries:Set<object>}>} exchangeId -> invites pending true turn end */
+  // are keyed strictly by THIS turn's `exchangeId` (never by sessionId, so an older busy
+  // turn ending cannot prematurely consume a newly steered/deferred invite!) and retire
+  // when that exact exchange ends (`lateRoomReply` / `lateRoomFailure` / `finishLateRoomExchange`).
+  // `endedLateRoomExchanges` records exchanges whose terminal notification landed before
+  // `await roomTurn(...)` resumed (e.g. grace timer resolving `{ working: true }` right
+  // before `turn/end` aborts), so `deferInvitesForLateTurn` consumes them immediately
+  // instead of stranding a zombie invite.
+  /** @type {Map<string, Set<object>>} exchangeId -> invites pending true turn end */
   const pendingLateTurnInvites = new Map()
-  const deferInvitesForLateTurn = (exchangeId, entries, sessionId) => {
+  /** @type {Set<string>} bounded set of room exchanges already terminated before deferral */
+  const endedLateRoomExchanges = new Set()
+  const rememberEndedLateRoomExchange = (exchangeId) => {
+    endedLateRoomExchanges.add(exchangeId)
+    if (endedLateRoomExchanges.size > 500) endedLateRoomExchanges.delete(endedLateRoomExchanges.values().next().value)
+  }
+  const deferInvitesForLateTurn = (exchangeId, entries) => {
     if (typeof exchangeId !== 'string' || exchangeId === '' || entries === undefined || entries.size === 0) return
-    pendingLateTurnInvites.set(exchangeId, { sessionId, entries })
+    if (endedLateRoomExchanges.delete(exchangeId)) {
+      consumeInvites(entries)
+      return
+    }
+    pendingLateTurnInvites.set(exchangeId, entries)
     if (pendingLateTurnInvites.size > 500) pendingLateTurnInvites.delete(pendingLateTurnInvites.keys().next().value)
   }
   const consumeLateTurnInvites = (exchangeId) => {
-    const pending = pendingLateTurnInvites.get(exchangeId)
-    if (pending === undefined) return
+    const entries = pendingLateTurnInvites.get(exchangeId)
+    if (entries === undefined) return
     pendingLateTurnInvites.delete(exchangeId)
-    consumeInvites(pending.entries)
+    consumeInvites(entries)
   }
+  const finishLateRoomExchange = (exchangeId) => {
+    if (typeof exchangeId !== 'string' || exchangeId === '') return
+    if (pendingLateTurnInvites.has(exchangeId)) {
+      consumeLateTurnInvites(exchangeId)
+    } else {
+      rememberEndedLateRoomExchange(exchangeId)
+    }
+  }
+  rt.finishLateRoomExchange = finishLateRoomExchange
   // Entries handed to a turn that is still executing must survive their round's close —
   // dropping them there would retire a live execution's visibility while it still runs.
   const inviteProtectedFromRoundClose = (entry) => {
-    for (const pending of pendingLateTurnInvites.values()) {
-      if (pending.entries.has(entry)) return true
+    for (const entries of pendingLateTurnInvites.values()) {
+      if (entries.has(entry)) return true
     }
     return false
   }
@@ -3148,7 +3172,7 @@ export function install(rt) {
     // rest of the turn, so they defer to the true turn end (`lateRoomReply` /
     // `lateRoomFailure`, keyed by this exchange) instead.
     if (reply?.working === true) {
-      deferInvitesForLateTurn(slot.exchangeId, turnInvites, session.id)
+      deferInvitesForLateTurn(slot.exchangeId, turnInvites)
     } else {
       consumeInvites(turnInvites)
     }
@@ -3431,30 +3455,36 @@ export function install(rt) {
     // noted BEFORE the `await` below, so even the wait for a still-starting round (and the
     // save inside this function) never opens a visibility gap.
     noteDequeuedPosts(running, room.id, posts)
-    const round = running.starting ? await running.ready : running
-    if (round === undefined) {
-      const current = runningRound(room.id)
-      if (current !== undefined) {
-        // Hand the lane to the round the recursion re-notes it under: no leaked entries
-        // under the dead starter key, no visibility gap in between.
-        rekeyDequeuedPosts(running, current)
-        return joinRound(room, current, posts, agent)
+    let round
+    try {
+      round = running.starting ? await running.ready : running
+      if (round === undefined) {
+        const current = runningRound(room.id)
+        if (current !== undefined) {
+          // Hand the lane to the round the recursion re-notes it under: no leaked entries
+          // under the dead starter key, no visibility gap in between.
+          rekeyDequeuedPosts(running, current)
+          return joinRound(room, current, posts, agent)
+        }
+        sweepDequeuedPosts(running)
+        if (finalizing.has(room.id)) laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
+        else startRound(room, posts, agent ?? await rt.resolveAgent(rt.sessionOfRoom(room)))
+        return
       }
+      if (round.closed || round.abort?.signal.aborted) {
+        // Back into a scanned queue: release the dequeue-time lane first so the transfer is
+        // never double-counted or invisible.
+        sweepDequeuedPosts(running)
+        laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
+        return
+      }
+      // The lane moves onto the round that owns the posts now; the sweep in this round's
+      // finalization retires whatever the loop below never durably decided.
+      rekeyDequeuedPosts(running, round)
+    } catch (error) {
       sweepDequeuedPosts(running)
-      if (finalizing.has(room.id)) laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
-      else startRound(room, posts, agent ?? await rt.resolveAgent(rt.sessionOfRoom(room)))
-      return
+      throw error
     }
-    if (round.closed || round.abort?.signal.aborted) {
-      // Back into a scanned queue: release the dequeue-time lane first so the transfer is
-      // never double-counted or invisible.
-      sweepDequeuedPosts(running)
-      laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
-      return
-    }
-    // The lane moves onto the round that owns the posts now; the sweep in this round's
-    // finalization retires whatever the loop below never durably decided.
-    rekeyDequeuedPosts(running, round)
     try {
     const members = room.members.map(rt.botOf).filter(Boolean)
     for (const post of posts) {
@@ -3570,22 +3600,6 @@ export function install(rt) {
     }
     if (files.size > 0) presented.set(key, [...files.values()])
   })
-  // Terminal backstop for deferred invite consumption: `lateRoomReply` / `lateRoomFailure`
-  // cover the normal turn ends, but an ABORTED turn reaches neither. A Session runs one
-  // turn at a time, so any `turn/end` of a session with deferred entries IS the end of the
-  // turn that snapshotted them — consume them here no matter which path the end took,
-  // rather than leaving a live execution's visibility stranded (or blocking re-admission
-  // forever) when the turn never reports back. Both consumers are idempotent: entries are
-  // already marked consumed and the map entry is gone for whichever arrives second.
-  ctx.on('session/event', (session, event) => {
-    if (event?.type !== 'turn/end') return
-    const owner = rt.groupOwners.get(session?.id)
-    if (owner === undefined) return
-    for (const [exchangeId, pending] of [...pendingLateTurnInvites]) {
-      if (pending.sessionId !== session.id) continue
-      consumeLateTurnInvites(exchangeId)
-    }
-  })
   const clearPresented = (roomId, botId) => {
     if (typeof roomId !== 'string' || roomId === '') return
     if (botId !== undefined) {
@@ -3626,6 +3640,9 @@ export function install(rt) {
     const run = runRoundFrom(room, queued, agent, key, controller.signal, holder)
       .catch(error => rt.warn('ds-bot: group round in %s failed: %s', room.name, error))
       .finally(() => {
+        // Always release the holder's dequeued-posts lane even if opening steps (e.g.
+        // imagesForGroup or the initial `rt.save()`) reject before `runRound`'s try/finally.
+        sweepDequeuedPosts(holder)
         holder.settle(undefined)
         if (rt.roomProgress.get(key) === holder) {
           rt.roomProgress.delete(key)
@@ -4477,7 +4494,7 @@ export function install(rt) {
     } finally {
       // The true end of a turn that outlived its round's view (work grace / busy steering):
       // the invites it snapshotted retire exactly now, never before.
-      if (info?.exchangeId !== undefined) consumeLateTurnInvites(info.exchangeId)
+      if (info?.exchangeId !== undefined) finishLateRoomExchange(info.exchangeId)
       if (!keepExplicit && info?.exchangeId !== undefined) explicitCallsByExchange.delete(info.exchangeId)
       leaveLate(room.id)
       void settleRoomReports(room.id).catch(error => rt.warn('ds-bot: settling reports in %s failed: %s', room.name, error))
@@ -4787,7 +4804,7 @@ export function install(rt) {
       }
       await rt.save()
     } finally {
-      if (info?.exchangeId !== undefined) consumeLateTurnInvites(info.exchangeId)
+      if (info?.exchangeId !== undefined) finishLateRoomExchange(info.exchangeId)
       if (info?.exchangeId !== undefined) explicitCallsByExchange.delete(info.exchangeId)
       leaveLate(room.id)
       void settleRoomReports(room.id).catch(error => rt.warn('ds-bot: settling reports in %s failed: %s', room.name, error))

@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import { afterRound, loopTurn } from './relay-rows.js'
 import { createRuntime } from '../index.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
-import { LONG_HEAD, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS } from '../src/host/constants.js'
+import { LONG_HEAD, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS, SOURCE_KIND } from '../src/host/constants.js'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { promisesWork } from '../src/host/turns.js'
 
@@ -5954,4 +5954,97 @@ test('#2551: an all-deduplicated relay clearing during the parent late-reply sav
   assert.ok(after === undefined || ['done', 'failed', 'stopped'].includes(after.status)
     || rt.coordDb.listWaits({ workId: writerWork.workId, status: 'open' }).length > 0,
   `the parent work settles cleanly (status: ${after?.status})`)
+})
+
+test('#2551: a busy-delivered invite survives the older turn ending and retires only when its own handed-back turn ends', async (t) => {
+  const host = await start(t)
+  // Turn 1 on Writer's group session is ALREADY running an unrelated task.
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'user/message', {
+    source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'r1', exchangeId: 'old-turn-1' },
+    content: [{ type: 'text', text: 'earlier unrelated task' }],
+  })
+
+  // User posts a group invite for Writer while Writer is busy: roomTurn steers/queues
+  // it onto gb and resolves `{ working: true }`, deferring its invite under the NEW
+  // exchangeId (NOT `old-turn-1`).
+  const round = host.round('c1', host.say('@Writer 整理这份周报'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const inviteCall = host.agentOf('gb').calls[0]
+  const inviteExchangeId = inviteCall.source.exchangeId
+  assert.ok(inviteExchangeId && inviteExchangeId !== 'old-turn-1')
+  await settle(() => round() !== undefined)
+
+  // Turn 1 (`old-turn-1`) sees the steered invite mid-turn (`joined`) and ends: turns.js
+  // hands back `inviteExchangeId` for Turn 2 (`gb.calls.length === 2`). Ending Turn 1
+  // MUST NOT consume the invite bound to `inviteExchangeId`!
+  host.emit('gb', 'user/message', { source: inviteCall.source, content: inviteCall.content })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settle(() => host.agentOf('gb').calls.length === 2)
+
+  // Turn 2 is now executing `inviteExchangeId`: a duplicate private delegation MUST be
+  // rejected as already executing in the group.
+  const handbackCall = host.agentOf('gb').calls[1]
+  assert.equal(handbackCall.source.exchangeId, inviteExchangeId)
+  host.emit('gb', 'turn/start', { turn: 2 })
+  host.emit('gb', 'user/message', { source: handbackCall.source, content: handbackCall.content })
+
+  await assert.rejects(
+    host.tool('delegate_work', { to: 'Writer', goal: '整理这份周报' }, 'a'),
+    (error) => {
+      assert.equal(error.code, 'coordination/duplicate_goal', `old turn ending must not retire the invite while Turn 2 is still executing it: ${error.message}`)
+      return true
+    },
+  )
+
+  // Once Turn 2 actually finishes (`info.exchangeId === inviteExchangeId`), the invite
+  // retires and a fresh private delegation is admitted normally.
+  host.emit('gb', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  const afterTurn2 = await host.tool('delegate_work', { to: 'Writer', goal: '整理这份周报' }, 'a')
+  assert.match(afterTurn2, /Delegated/, 'once Turn 2 completes, the invite retires cleanly')
+})
+
+test('#2551: a turn abort racing the work-grace timer never strands a zombie invite', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = await start(t)
+
+  const round = host.round('c1', host.say('@Writer 跑一下构建检查'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'tool/call', { callId: 'w-grace-abort', name: 'pwsh', arguments: '{}' })
+
+  // Tick grace timer (synchronously resolves roomTurn with `{ working: true }` and deletes
+  // the roomWaiter), then IMMEDIATELY abort the turn synchronously in the SAME tick —
+  // BEFORE `memberTurn`'s microtask resumes to call `deferInvitesForLateTurn`.
+  t.mock.timers.tick(ROOM_WORK_GRACE_MS)
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
+  await settle(() => round() !== undefined)
+
+  // The aborted turn's exchange was already recorded as ended, so `deferInvitesForLateTurn`
+  // consumed the invite immediately: re-dispatching the task privately MUST succeed.
+  const redelivery = await host.tool('delegate_work', { to: 'Writer', goal: '跑一下构建检查' }, 'a')
+  assert.match(redelivery, /Delegated/, 'an aborted grace-expired invite must never block re-admission forever')
+})
+
+test('#2551: opening rt.save() rejection sweeps inflightDequeuedPosts so later delegations are not falsely deduped', async (t) => {
+  const host = await start(t)
+  const originalSave = rt.save
+  let failNext = true
+  rt.save = async (...args) => {
+    if (failNext) {
+      failNext = false
+      throw new Error('injected opening save failure')
+    }
+    return originalSave(...args)
+  }
+  t.after(() => { rt.save = originalSave })
+
+  const failedRound = host.round('c1', host.say('@Writer 清理缓存'))
+  await settle(() => failedRound() !== undefined)
+  assert.equal(host.agentOf('gb').calls.length, 0, 'the failed round never dispatched to Writer')
+
+  // Because `startRound`'s finally swept `inflightDequeuedPosts(holder)`, a subsequent
+  // private delegation for the same task is admitted instead of falsely deduped.
+  const next = await host.tool('delegate_work', { to: 'Writer', goal: '清理缓存' }, 'a')
+  assert.match(next, /Delegated/, 'a failed opening save must sweep dequeued posts so later delegations are not falsely deduped')
 })
