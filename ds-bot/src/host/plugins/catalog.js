@@ -3,10 +3,12 @@
 import { isIP } from 'node:net'
 import { lookup } from 'node:dns/promises'
 import { request as httpsRequest } from 'node:https'
+import { randomUUID } from 'node:crypto'
 import { accessSync, constants, statSync } from 'node:fs'
-import { mkdir, readFile } from 'node:fs/promises'
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname, posix, win32 } from 'node:path'
 import { replaceFile } from '../files.js'
+import { childPathEntry, userPathDirs } from './user-path.js'
 import { BUNDLED_PLUGIN_CATALOG, defaultRegistryUrl } from './registry-url.js'
 import { PLUGIN_CATEGORIES } from './sdk.js'
 import { normalizeExecutionWithImplied } from './tiers.js'
@@ -434,37 +436,60 @@ export function parsePackageManagerEnv(raw) {
 /**
  * Resolve how to launch an npm-packaged MCP preset (e.g. `@playwright/mcp@latest`),
  * preferring `npx`, then desktop-bundled pnpm (`DS_BOT_PACKAGE_MANAGER`), then `DS_BOT_PNPM` / `pnpm` on PATH.
+ *
+ * Issue #2406: a macOS Dock launch hands the host a sparse launchd PATH, so probing
+ * and the returned child env both run against the user's reconstructed PATH
+ * (login-shell entries, the running Node's bin dir, Homebrew/version-manager folders —
+ * see `./user-path.js`). Every runner shape, including an explicit custom `command`,
+ * carries that augmented PATH in its `env`: the npm packages npx/pnpm download are
+ * `#!/usr/bin/env node` shims, and `env` resolves `node` in the CHILD's PATH — without
+ * it the wrapper dies with `exec: node: not found`. An explicit PATH in the package
+ * manager's own env still wins over the computed one; the plugin manifest's declared
+ * env wins over everything downstream in `sanitizePluginEnv`.
  */
 export function resolveMcpPresetCommand(mcp, {
   probe = hasExecutable,
   pnpmPath = process.env.DS_BOT_PNPM,
   packageManager = parsePackageManagerEnv(process.env.DS_BOT_PACKAGE_MANAGER),
+  env = process.env,
+  platform = process.platform,
+  extraPathDirs = userPathDirs({ env, platform }),
 } = {}) {
-  if (mcp.command) return { command: mcp.command, args: [...(mcp.args ?? [])] }
+  const childPath = childPathEntry(env, { extraDirs: extraPathDirs, platform })
+  const childEnv = { [childPath.key]: childPath.value }
+  // Child-env layering: the computed PATH first, the runner's own env over it (an
+  // explicit runner PATH wins on identical spelling; the sanitizePluginEnv allowlist
+  // downstream keeps PATH either way).
+  const withChildEnv = (result) => ({ ...result, env: { ...childEnv, ...result.env } })
+  const probeEnv = { ...env, [childPath.key]: childPath.value }
+  const probeWithPath = (bin) => probe(bin, { env: probeEnv, platform })
+  if (mcp.command) return withChildEnv({ command: mcp.command, args: [...(mcp.args ?? [])] })
   const pkg = mcp.packageSpec
   if (!pkg) throw new Error('MCP plugin has neither command nor packageSpec.')
   const extra = [...(mcp.args ?? [])]
-  const cacheKey = `${pnpmPath ?? ''}|${packageManager ? JSON.stringify(packageManager) : ''}`
+  // The cache key must include the effective child PATH: a runner choice made against
+  // one PATH is invalid the moment another PATH would resolve differently.
+  const cacheKey = `${childPath.value}|${pnpmPath ?? ''}|${packageManager ? JSON.stringify(packageManager) : ''}`
   if (probe === hasExecutable && cachedRunner !== null && cachedRunnerKey === cacheKey) {
-    return cachedRunner(pkg, extra)
+    return withChildEnv(cachedRunner(pkg, extra))
   }
-  const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx'
-  const pnpmBin = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
+  const npxBin = platform === 'win32' ? 'npx.cmd' : 'npx'
+  const pnpmBin = platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
   let runner
-  if (probe(npxBin)) {
+  if (probeWithPath(npxBin)) {
     runner = (spec, args) => ({ command: npxBin, args: ['-y', spec, ...args] })
-  } else if (packageManager?.command && probe(packageManager.command)) {
+  } else if (packageManager?.command && probeWithPath(packageManager.command)) {
     const pmArgs = [...(packageManager.args ?? [])]
-    const pmEnv = { ...(packageManager.env ?? {}) }
+    const pmEnv = { ...packageManager.env }
     const hasPmEnv = Object.keys(pmEnv).length > 0
     runner = (spec, args) => ({
       command: packageManager.command,
       args: [...pmArgs, 'dlx', spec, ...args],
       ...(hasPmEnv ? { env: { ...pmEnv } } : {}),
     })
-  } else if (pnpmPath && probe(pnpmPath)) {
+  } else if (pnpmPath && probeWithPath(pnpmPath)) {
     runner = (spec, args) => ({ command: pnpmPath, args: ['dlx', spec, ...args] })
-  } else if (probe(pnpmBin)) {
+  } else if (probeWithPath(pnpmBin)) {
     runner = (spec, args) => ({ command: pnpmBin, args: ['dlx', spec, ...args] })
   } else {
     throw new Error('Neither npx nor pnpm is available on PATH to run this MCP plugin.')
@@ -473,7 +498,7 @@ export function resolveMcpPresetCommand(mcp, {
     cachedRunnerKey = cacheKey
     cachedRunner = runner
   }
-  return runner(pkg, extra)
+  return withChildEnv(runner(pkg, extra))
 }
 
 /**
@@ -805,12 +830,20 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
     return null
   }
 
+  // Atomic write through a unique sibling temp file: `replaceFile` moves a real
+  // temp path over the destination (it takes `(temp, path)`, not `(path, content)`),
+  // and the temp file is cleaned up whatever happens so a failed write never leaves debris.
   async function writeDiskCache(payload) {
     if (!cachePath) return
+    const temp = `${cachePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
     try {
       await mkdir(dirname(cachePath), { recursive: true })
-      await replaceFile(cachePath, JSON.stringify(payload, null, 2))
-    } catch { /* cache write is best-effort */ }
+      await writeFile(temp, JSON.stringify(payload, null, 2), 'utf8')
+      await replaceFile(temp, cachePath)
+    } catch {
+      await unlink(temp).catch(() => {})
+      // cache write is best-effort
+    }
   }
 
   function bundledEntries() {

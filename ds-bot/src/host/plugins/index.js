@@ -19,6 +19,7 @@ import {
 import { hashPluginTree, localPluginDirOf } from './content-hash.js'
 import { consentFingerprint, evaluateConsent } from './consent.js'
 import { envNullificationOverlay, sanitizePluginEnv } from './env.js'
+import { refreshUserPathDirs } from './user-path.js'
 import { createKillListStore } from './kill-list.js'
 import { normalizeExecutionWithImplied, tryNormalizeExecution } from './tiers.js'
 import { defaultRegistryUrl } from './registry-url.js'
@@ -160,6 +161,9 @@ function extractSecretRefs(map, prefix) {
 
 export function install(rt) {
   const { ctx, state } = rt
+  // Warm the login-shell PATH probe (issue #2406) in the background so the first
+  // stdio MCP mount does not pay its latency; resolution paths still await it.
+  void refreshUserPathDirs().catch(() => {})
   const pluginStore = () => {
     if (!state.plugins || typeof state.plugins !== 'object' || Array.isArray(state.plugins)) {
       state.plugins = { slots: {}, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} }
@@ -344,6 +348,17 @@ export function install(rt) {
     }
   }
 
+  // Issue #2406: before any stdio MCP launch config is computed, the login-shell
+  // PATH probe must have settled — its entries feed the augmented child PATH, which
+  // is part of the mount config hash. Resolving before it settles would hash a
+  // half-built PATH and remount every MCP plugin a second time once it lands.
+  // The probe is one-shot, never throws, and is warm in practice because install()
+  // fires it in the background at startup.
+  async function resolveMcpRuntimeConfigReady(pluginId, mcp) {
+    await refreshUserPathDirs().catch(() => {})
+    return resolveMcpRuntimeConfig(pluginId, mcp)
+  }
+
   function resolveMcpRuntimeConfig(pluginId, mcp) {
     const serverName = mcpServerNameOf(pluginId)
     const secretOf = name => rt.secretValue?.(name)
@@ -510,7 +525,7 @@ export function install(rt) {
     await rt.loadSecrets?.()
     const mcpPlugin = await loadMcpPlugin()
     const rawMcp = entry.install?.mcp ?? entry.mcp
-    const config = resolveMcpRuntimeConfig(entry.id, rawMcp)
+    const config = await resolveMcpRuntimeConfigReady(entry.id, rawMcp)
     const configHash = fingerprint(config)
     if (stopped || isReadOnly()) return null
     const fiber = ctx.plugin(mcpPlugin, config)
@@ -996,7 +1011,7 @@ function unverifiableMessage(hashError, { action = 'run' } = {}) {
     if (entry?.kind === 'mcp') {
       try {
         await rt.loadSecrets?.()
-        const configHash = fingerprint(resolveMcpRuntimeConfig(entry.id, entry.install?.mcp ?? entry.mcp))
+        const configHash = fingerprint(await resolveMcpRuntimeConfigReady(entry.id, entry.install?.mcp ?? entry.mcp))
         return { kind: 'mcp', entry, configHash }
       } catch {
         return { kind: 'mcp', entry, configHash: null }
@@ -1330,7 +1345,7 @@ function unverifiableMessage(hashError, { action = 'run' } = {}) {
         if (existing) {
           try {
             await rt.loadSecrets?.()
-            const nextHash = fingerprint(resolveMcpRuntimeConfig(entry.id, entry.install?.mcp ?? entry.mcp))
+            const nextHash = fingerprint(await resolveMcpRuntimeConfigReady(entry.id, entry.install?.mcp ?? entry.mcp))
             needRemount = nextHash !== existing.configHash
           } catch {
             needRemount = true
