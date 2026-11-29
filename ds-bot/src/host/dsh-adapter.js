@@ -1479,6 +1479,15 @@ export function install(rt) {
       if (active) {
         const exact = exactTurnDeliveryEvidence(sessionId, event, active.deliveryKey)
         if (!exact) {
+          if (event.hadUserMessage !== true) {
+            // This turn never committed any user/message and carries zero exact delivery evidence,
+            // so it provably never carried the active work's input. A pre-commit terminal event means
+            // the turn this claim was waiting on is definitively over: release the claim immediately.
+            // Otherwise the stale claim would both corrupt `recordActiveTurn` on later turns and grant
+            // `abortWorkExecution` false cancellation authority over a NEW unrelated turn on this session.
+            if (activeClaims.get(sessionId) === active) activeClaims.delete(sessionId)
+            if (activeWorkClaims.get(active.workId) === sessionId) activeWorkClaims.delete(active.workId)
+          }
           if (event.type === 'turn/failed' && event.hadUserMessage !== true && event.verifiedDeliveryKey === undefined) {
             // A pre-commit failure carries no user/message evidence yet. Prove ownership from D2
             // before attributing it; an unrelated user turn on the same session must never settle this work.
@@ -1491,7 +1500,11 @@ export function install(rt) {
                 if (!disposed) rt.warn?.('ds-bot: delivery ownership check for work %s failed: %s', activeSnapshot.workId, error?.message ?? error)
                 return
               }
-              if (disposed || activeClaims.get(sessionId) !== activeSnapshot) return
+              // The live claim was already released above: session claims are strictly 1:1, so the entry
+              // can only still be `activeSnapshot` (legacy replay) or `undefined` (released). Anything
+              // else means another work now owns this session and settlement must not proceed.
+              const currentClaim = activeClaims.get(sessionId)
+              if (disposed || (currentClaim !== activeSnapshot && currentClaim !== undefined)) return
               const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
               if (isStopped(latestDb)) return
               if (!activeClaimOwnsWork(latestDb, activeSnapshot)) {
@@ -1504,6 +1517,7 @@ export function install(rt) {
                 notifyTurnLifecycle({
                   ...event,
                   verifiedDeliveryKey: activeSnapshot.deliveryKey,
+                  verifiedWorkId: activeSnapshot.workId,
                   toolCount: event.toolCount ?? status.toolCalls,
                 })
               }
@@ -1526,10 +1540,15 @@ export function install(rt) {
         }
       }
       if (!active) {
-        const infoWorkId = event.info?.coordWorkId !== undefined ? rt.workOf?.(event.info) : undefined
+        const infoWorkId = event.info?.coordWorkId !== undefined
+          ? rt.workOf?.(event.info)
+          : (typeof event.verifiedWorkId === 'string' ? event.verifiedWorkId : undefined)
         const dbWork = infoWorkId !== undefined ? coordDb.getWork(infoWorkId) : undefined
+        // D2-verified ownership re-entry (`verifiedWorkId`) is proof by construction, so it
+        // bypasses the heuristic kind/origin exclusions that only guard weakly-inferred works.
+        const verified = typeof event.verifiedWorkId === 'string' && event.verifiedWorkId === infoWorkId
         if (dbWork && dbWork.kind !== 'foreground' && dbWork.kind !== 'room_work'
-          && !(dbWork.kind === 'task' && dbWork.originKind !== 'bot')
+          && (verified || !(dbWork.kind === 'task' && dbWork.originKind !== 'bot'))
           && !['done', 'failed', 'stopped'].includes(dbWork.status)
           && exactTurnDeliveryEvidence(sessionId, event, dbWork.activeDeliveryKey)) {
           // Turn carrying the exact active delivery key completed after a restart/reload before
@@ -1954,7 +1973,19 @@ export function install(rt) {
             activeClaims.set(sessionId, memoryClaim)
             activeWorkClaims.set(workId, sessionId)
           }
-          claimSnapshot = ownsExecutionOnSession ? { memoryClaim } : undefined
+          claimSnapshot = ownsExecutionOnSession && memoryClaim !== undefined
+            ? {
+                memoryClaim,
+                activeTurn: existing.activeTurn,
+                // Cancellation authority requires proof the input was actually committed
+                // (`turn/user-message` evidence). An integer `active_turn` alone only proves a turn
+                // STARTED — it may have terminated before committing the input or may be a stray
+                // `turn/start` recorded from an unrelated user turn, in which case there is nothing
+                // of this work's to cancel and a later unrelated turn must never be hit.
+                committedInput: Number.isInteger(existing.activeTurn)
+                  && turnClaimsDeliveryKey(sessionId, existing.activeTurn, memoryClaim.deliveryKey),
+              }
+            : undefined
           settledResult = coordDb.stopWork(workId, { reason, by, cascadeChildren })
           for (const childWorkId of settledResult.stoppedChildren ?? []) clearTransientRetryTimer(childWorkId)
           if (settledResult.settled) emitWorkSettled({ outcome: 'stopped', ...settledResult })
@@ -1969,35 +2000,52 @@ export function install(rt) {
         if (ownsExecutionOnSession) await rt.stopSubagents?.(sessionId).catch(() => {})
         const agent = ctx.get?.('agents')?.get?.(sessionId) ?? await rt.resolveAgent?.(sessionId).catch(() => undefined)
         if (agent) {
-          // `stopSubagents` yields the event loop; only the exact surviving claim still names this turn.
-          const stillOwnsExecutionOnSession = workId === undefined || legacyDirectCancel
-            || (ownsExecutionOnSession && claimSnapshot?.memoryClaim !== undefined && activeClaims.get(sessionId) === claimSnapshot.memoryClaim)
+          // `stopSubagents` yields the event loop; only the exact surviving claim on the exact same
+          // turn (with committed input) still names this work's execution. Anything else — the claim
+          // was released by its terminal event, a different turn started, or the input was never
+          // committed — means there is no owned turn to cancel and the inbox sweep alone suffices.
+          let stillOwnsExecutionOnSession = workId === undefined || legacyDirectCancel
+          if (!stillOwnsExecutionOnSession
+            && ownsExecutionOnSession
+            && claimSnapshot?.memoryClaim !== undefined
+            && claimSnapshot.committedInput === true
+            && activeClaims.get(sessionId) === claimSnapshot.memoryClaim) {
+            let latestActiveTurn = claimSnapshot.activeTurn
+            try { latestActiveTurn = coordDb?.getWork?.(workId)?.activeTurn ?? latestActiveTurn } catch {}
+            stillOwnsExecutionOnSession = Number.isInteger(claimSnapshot.activeTurn)
+              && latestActiveTurn === claimSnapshot.activeTurn
+              && turnClaimsDeliveryKey(sessionId, claimSnapshot.activeTurn, claimSnapshot.memoryClaim.deliveryKey)
+          }
           if (stillOwnsExecutionOnSession && agent.status === 'running') {
             try { agent.cancel?.({ kind: 'hook', reason: 'ds-bot/stopped' }) } catch {}
           }
-          for (const msg of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
-            if (workId && (msg?.source?.coordWorkId === workId || msg?.source?.exchangeId === workId)) {
-              agent.inbox?.remove?.(msg.id)
+          try {
+            for (const msg of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
+              if (workId && (msg?.source?.coordWorkId === workId || msg?.source?.exchangeId === workId)) {
+                try { agent.inbox?.remove?.(msg.id) } catch {}
+              }
             }
-          }
+          } catch {}
         }
       }
     } finally {
+      // Neither an inbox sweep error nor any other failure above may strand the claim or stall the
+      // scheduler: release them in `finally` so queued works behind this one always keep flowing.
       if (workId) {
+        try {
+          const currentMappedSession = activeWorkClaims.get(workId)
+          if (currentMappedSession) {
+            activeWorkClaims.delete(workId)
+            if (activeClaims.get(currentMappedSession)?.workId === workId) activeClaims.delete(currentMappedSession)
+          }
+        } catch {}
         const holds = (stoppingWorkIds.get(workId) ?? 1) - 1
         if (holds > 0) stoppingWorkIds.set(workId, holds)
         else stoppingWorkIds.delete(workId)
       }
+      queueMicrotask(() => void kickScheduler())
     }
 
-    if (workId) {
-      const currentMappedSession = activeWorkClaims.get(workId)
-      if (currentMappedSession) {
-        activeWorkClaims.delete(workId)
-        if (activeClaims.get(currentMappedSession)?.workId === workId) activeClaims.delete(currentMappedSession)
-      }
-    }
-    queueMicrotask(() => void kickScheduler())
     return { stopped: Boolean(settledResult?.settled || sessionId), work: settledResult?.work }
   }
 

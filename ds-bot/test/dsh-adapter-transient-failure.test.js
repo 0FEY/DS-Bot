@@ -699,6 +699,112 @@ describe('dsh-adapter transient turn failure retry', () => {
     }
   })
 
+  it('pre-commit failure then abort must never cancel a new native turn on the same session', async () => {
+    const { agent, ctx, rt } = makeHarness()
+    try {
+      const work = createDelegatedWork(rt)
+      await rt.kickScheduler({ workId: work.workId })
+      assert.equal(agent.followups.length, 1)
+
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 1 })
+      const sent = agent.followups[0]
+      const failure = { code: 'TRANSPORT', message: 'connection reset before commit' }
+      agent.session.snapshotEvents = () => [
+        { seq: 1, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [{ id: 'm1', source: sent.msg.source }] } },
+        { seq: 2, type: 'turn/start', data: { turn: 1 } },
+        { seq: 3, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'claimed' } },
+        { seq: 4, type: 'turn/end', data: { reason: { kind: 'error', error: failure } } },
+      ]
+      rt.notifyTurnLifecycle({
+        type: 'turn/failed', sessionId: 'sess-child', turn: 1, reasonKind: 'error', failure, text: '', hadUserMessage: false,
+      })
+
+      // A native (non-coordDb) user turn B starts on the same session before the abort runs.
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 2 })
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-child', turn: 2, source: { kind: 'user' } })
+      agent.status = 'running'
+
+      await rt.abortWorkExecution(work.workId, { reason: 'Stopped by test' })
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'stopped')
+      assert.equal(agent.cancelled.length, 0, 'native turn B must never be cancelled by a stale pre-commit claim')
+
+      agent.status = 'idle'
+      rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-child', turn: 2, reasonKind: 'completed', text: 'user done' })
+    } finally {
+      ctx.dispose()
+    }
+  })
+
+  it('pre-commit abort releases the claim so a later abort never cancels a new native turn', async () => {
+    const { agent, ctx, rt } = makeHarness()
+    try {
+      const work = createDelegatedWork(rt)
+      await rt.kickScheduler({ workId: work.workId })
+      assert.equal(agent.followups.length, 1)
+
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 1 })
+      rt.notifyTurnLifecycle({
+        type: 'turn/aborted', sessionId: 'sess-child', turn: 1, reasonKind: 'aborted', text: '', hadUserMessage: false,
+      })
+
+      // A native user turn B starts on the same session; the stale pre-commit claim must be gone.
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 2 })
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-child', turn: 2, source: { kind: 'user' } })
+      agent.status = 'running'
+
+      await rt.abortWorkExecution(work.workId, { reason: 'Stopped by test' })
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'stopped')
+      assert.equal(agent.cancelled.length, 0, 'pre-commit aborted claim must release before it can hit native turn B')
+    } finally {
+      ctx.dispose()
+    }
+  })
+
+  it('committed mid-turn abort still cancels the running turn', async () => {
+    const { agent, ctx, rt } = makeHarness()
+    try {
+      const work = createDelegatedWork(rt)
+      await rt.kickScheduler({ workId: work.workId })
+      assert.equal(agent.followups.length, 1)
+
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 1 })
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-child', turn: 1, source: agent.followups[0].msg.source })
+      agent.status = 'running'
+
+      await rt.abortWorkExecution(work.workId, { reason: 'Stopped by test' })
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'stopped')
+      assert.equal(agent.cancelled.length, 1, 'a proven committed turn must still be cancelled')
+    } finally {
+      ctx.dispose()
+    }
+  })
+
+  it('inbox.remove failure still releases the claim and keeps queued works flowing', async () => {
+    const { agent, ctx, rt } = makeHarness()
+    try {
+      const work = createDelegatedWork(rt, { text: 'First work' })
+      const queued = createDelegatedWork(rt, { text: 'Queued peer work' })
+      await rt.kickScheduler({ workId: work.workId })
+      assert.equal(agent.followups.length, 1)
+
+      // The original input is still parked in the live inbox: abort sweeps it.
+      agent.inbox.nextTurn.push({ id: 'parked-1', source: agent.followups[0].msg.source })
+      agent.inbox.remove = () => { throw new Error('injected inbox remove failure') }
+
+      const outcome = await rt.abortWorkExecution(work.workId, { reason: 'Stopped by test' })
+      assert.equal(outcome.stopped, true)
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'stopped')
+
+      // Despite the inbox sweep throwing, the claim must be released and the scheduler must wake,
+      // so the queued peer work still dispatches instead of stalling forever.
+      await waitUntil(() => agent.followups.length === 2)
+      assert.match(agent.followups[1].msg.content[0].text, /Queued peer work/)
+      assert.equal(rt.coordDb.getWork(queued.workId).status, 'running')
+    } finally {
+      ctx.dispose()
+    }
+  })
+
   it('direct stopWork during retry backoff clears the armed timer', async () => {
     const { agent, ctx, rt } = makeHarness()
     try {
