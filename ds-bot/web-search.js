@@ -535,13 +535,54 @@ export function resolveConfig(config = {}) {
   }
 }
 
-const MODEL_ERROR_CODE = /(?:model.*(?:notfound|invalid|unsupported|doesnotexist)|(?:notfound|invalid|unsupported|doesnotexist).*model)/
-const compactCode = value => str(value)?.toLowerCase().replace(/[^a-z0-9]/g, '')
-const modelErrorIn = (detail, codes) => {
-  const coded = codes.find(code => MODEL_ERROR_CODE.test(compactCode(code) ?? ''))
-  if (coded !== undefined) return coded
+const MODEL_ERROR_MARK = /(?:notfound|invalid|unsupported|doesnotexist|unknown|nosuch)/
+const MODEL_ROUTE_BEFORE = /\b(?:endpoints?|routes?|paths?|urls?|methods?)\b[\s\S]{0,80}?\bfor\s+(?:this\s+)?model\b/i
+const MODEL_PREDICATE = /\b(?:not\s+found|does\s+not\s+exist|not\s+supported|unsupported|invalid|unknown)\b/
+const ROUTE_WORD = /\b(?:endpoints?|routes?|paths?|urls?|methods?)\b/
+const EXPLICIT_MODELS_ERROR = /(?:^|[^a-z0-9_/-])models\/[^\s,;]+?\s+(?:(?:is|was)\s+(?:not\s+found|not\s+supported)|does\s+not\s+exist)\b/i
+const MODEL_DETAIL_ERRORS = [
+  /(?<!\/)\bmodel\b\s+(?:\S+\s+){0,3}was\s+not\s+found\b/i,
+  /(?<!\/)\bmodel\b\s+(?:\S+\s+){0,3}is\s+(?:not\s+(?:found|supported)|unknown|invalid|unsupported)\b/i,
+  /(?<!\/)\bmodel\b\s+(?:\S+\s+){0,3}(?:does\s+not\s+exist|not\s+found|not\s+supported|unsupported|invalid|unknown)\b/i,
+  /\b(?:invalid|unknown|unsupported)\s+model\b/i,
+  /\bno\s+such\s+model\b/i,
+  /\bmodel[_-]not[_-]found\b/i,
+]
+
+const codeText = (value) => {
+  const text = str(value)
+  if (text === undefined) return undefined
+  const clean = plain(text)
+  return clean !== '' && clean.length <= 64 ? clean : undefined
+}
+const compactCode = (value) => {
+  const clean = codeText(value)
+  return clean?.toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+const routeWordBeforePredicate = (detail) => {
+  const lower = detail.toLowerCase()
+  for (const match of lower.matchAll(/(?<![\w/])model(?!\w)/g)) {
+    const after = lower.slice(match.index + 5, match.index + 130)
+    const predicate = MODEL_PREDICATE.exec(after)
+    if (predicate !== null && ROUTE_WORD.test(after.slice(0, predicate.index))) return true
+  }
+  return false
+}
+const detailSaysModelError = (detail) => {
+  if (MODEL_ROUTE_BEFORE.test(detail) || routeWordBeforePredicate(detail)) return false
+  return EXPLICIT_MODELS_ERROR.test(detail) || MODEL_DETAIL_ERRORS.some(pattern => pattern.test(detail))
+}
+const modelErrorIn = (detail, codes, param) => {
+  const coded = codes.find((code) => {
+    const compact = compactCode(code)
+    return compact !== undefined && compact.includes('model') && MODEL_ERROR_MARK.test(compact)
+  })
+  if (coded !== undefined) return clip(plain(coded), 64)
   if (detail === undefined) return undefined
-  return /\bmodel\b[^\n]{0,160}\b(?:not found|does not exist|not supported|unsupported|invalid)\b|\b(?:invalid|unknown|unsupported)\s+model\b|\bmodel_not_found\b/i.test(detail)
+  const compactCodes = codes.map(compactCode).filter(value => value !== undefined)
+  const modelNamed = compactCode(param) === 'model' || /(?<!\/)\bmodel\s*:\s*\S/i.test(detail)
+  const missingOrInvalid = compactCodes.some(code => code.includes('notfound') || code.includes('invalidrequest'))
+  return detailSaysModelError(detail) || (modelNamed && missingOrInvalid)
     ? 'model error'
     : undefined
 }
@@ -550,11 +591,13 @@ const readHttpError = (text) => {
   try {
     const parsed = JSON.parse(text)
     const error = isRecord(parsed?.error) ? parsed.error : {}
-    const detail = str(typeof parsed?.error === 'string' ? parsed.error : error.message ?? parsed?.message ?? parsed?.msg)
-    const codes = [error.code, error.type, parsed?.code, parsed?.type].map(str).filter(value => value !== undefined)
+    const detailObject = isRecord(parsed?.detail) ? parsed.detail : {}
+    const detail = str(typeof parsed?.error === 'string' ? parsed.error : error.message ?? parsed?.message ?? parsed?.msg ?? (typeof parsed?.detail === 'string' ? parsed.detail : detailObject.message))
+    const cleanDetail = detail === undefined ? undefined : clip(plain(detail), 500)
+    const codes = [error.code, error.type, error.status, parsed?.code, parsed?.type, parsed?.status].map(str).filter(value => value !== undefined)
     return {
-      detail,
-      modelError: modelErrorIn(detail, codes),
+      detail: cleanDetail,
+      modelError: modelErrorIn(cleanDetail, codes, error.param ?? parsed?.param),
     }
   } catch { return {} }
 }
@@ -661,7 +704,7 @@ export function createAutoSearchProvider(deps, config = {}) {
       const { status } = response
       const { detail, modelError } = readHttpError(text)
       const reason = `HTTP ${status}${detail ? `: ${clip(detail, 200)}` : ''}`
-      if ((status === 404 || status === 405) && modelError !== undefined) {
+      if ((status === 404 || status === 405) && candidate.model !== undefined && modelError !== undefined) {
         return { reason: `search tool request rejected (${modelError}, ${reason})`, skip: 'rejected' }
       }
       return { reason, skip: STATUS_OUTCOMES[status] }
@@ -780,9 +823,10 @@ export function createAutoSearchProvider(deps, config = {}) {
       if (options.fallback) {
         const fallback = await runFallback(request, signal)
         if (fallback.result !== undefined) {
+          const nativeReason = plain(native.reason)
           const provenance = {
             fallback: true,
-            fallbackReason: native.reason,
+            fallbackReason: clip(nativeReason, 120),
             backend: {
               type: 'keyless-scrape',
               engine: fallback.result.id,
@@ -792,10 +836,10 @@ export function createAutoSearchProvider(deps, config = {}) {
             },
           }
           // The model-facing web_search schema keeps only content, sources, and truncated;
-          // the parseable content line carries the same provenance through that projection.
+          // the parseable content line carries compact provenance through that projection.
           return {
             ...provenance,
-            content: `Search backend: keyless fallback, parsed from the public ${fallback.result.engine.name} results page at ${fallback.result.at} (no API key, no charge; less reliable than an API search). Native search was not used: ${native.reason}.\nSearch backend metadata: ${JSON.stringify(provenance)}`,
+            content: `Search backend: keyless fallback, parsed from the public ${fallback.result.engine.name} results page at ${fallback.result.at} (no API key, no charge; less reliable than an API search). Native search was not used: ${nativeReason}.\nSearch backend metadata: ${JSON.stringify(provenance)}`,
             sources: fallback.result.sources,
             truncated: false,
           }
