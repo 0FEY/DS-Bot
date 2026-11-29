@@ -23,6 +23,51 @@ import {
 
 const TERMINAL_STATUSES = new Set(['done', 'failed', 'stopped'])
 
+// --- Admission dedup (#2551): goal-level keys and external-reference claim keys.
+// The key is the explicit delegation goal, never the display title: titles are labels
+// distinct jobs can share, while the goal is the assignment itself.
+// Normalization is verbatim-after-whitespace/case by design: deliberately rewording a
+// task bypasses goal dedup, because fuzzy matching would produce false positives against
+// legitimately distinct tasks. The reworded case is covered by claim keys (#issue refs).
+export function normalizeGoalKey(text) {
+  if (typeof text !== 'string') return undefined
+  const normalized = text.replace(/\s+/g, ' ').trim().toLowerCase()
+  if (normalized === '') return undefined
+  // Keys are equality tokens, not the goal itself: long goals hash down so work meta
+  // never duplicates a multi-KB delegation body verbatim.
+  return normalized.length > 300 ? `sha256:${createHash('sha256').update(normalized).digest('hex')}` : normalized
+}
+
+// Well-known external references a delegation names: `#1234`-style issue/PR tokens and
+// `org/repo#1234` qualified tokens, lowercased. URLs like `github.com/x/y/issues/1234`
+// reduce to the same `x/y#1234` key so one task reads as one claim however it is written.
+export function extractClaimKeys(text) {
+  if (typeof text !== 'string' || text === '') return []
+  const keys = new Set()
+  for (const match of text.matchAll(/github\.com\/([\w.-]+\/[\w.-]+)\/(?:issues|pull)s?\/(\d+)/gi)) {
+    keys.add(`${match[1].toLowerCase()}#${match[2]}`)
+  }
+  for (const match of text.matchAll(/(?<![\w/])((?:[\w.-]+\/[\w.-]+)?#\d{1,7})(?!\d)/g)) {
+    keys.add(match[1].toLowerCase())
+  }
+  return [...keys]
+}
+
+// A leading `@Name` (or several) is an addressing envelope, not part of the assignment:
+// the same batch reaching a Bot through a private delegate_work and a group @mention must
+// key identically (#2551 incident: same task admitted three times).
+export const stripLeadingMentions = text => String(text ?? '').replace(/^(?:@[\p{L}\p{N}_.-]+[,:]?\s+)+/u, '')
+
+// Two claim-key sets overlap in scope when one is a subset of (or equal to) the other.
+// Disjoint sibling keys (#101 vs #102) never overlap: sub-batches of one epic parallelize,
+// while one broad claim (#100 epic) and a narrower one inside it (#100) do collide.
+export const claimScopesOverlap = (a, b) => {
+  if (a.length === 0 || b.length === 0) return false
+  const small = a.length <= b.length ? a : b
+  const large = small === a ? b : a
+  return small.every(key => large.includes(key))
+}
+
 const minutes = (since) => {
   const count = Math.floor((Date.now() - since) / 60_000)
   return count < 1 ? 'for less than a minute' : `for ${count} min`
@@ -400,9 +445,56 @@ export function install(rt) {
     return bots
   }
 
+  // Admission dedup scan (#2551/#2359), called INSIDE the admission transaction so it is
+  // atomic with the write it guards: a delegation for `(botId, goalKey/claimKeys)` collides
+  // with any active work of the same Bot carrying the same goal key, or any active work
+  // team-wide whose claim keys overlap by subset. Claims are first-write-wins: they are
+  // seeded into the work's meta at admission and auto-release when that work settles, so
+  // completed/cancelled work never blocks re-assignment.
+  function scanDuplicateAdmission(db, { calleeBotId, goalKey, claimKeys = [], excludeWorkId } = {}) {
+    const keys = [...new Set(claimKeys.filter(key => typeof key === 'string' && key !== ''))]
+    if (goalKey === undefined && keys.length === 0) return { collision: undefined }
+    for (const work of db.listWorks({ activeOnly: true, limit: 5000 })) {
+      if (work.workId === excludeWorkId || work.kind === 'foreground') continue
+      const wGoal = typeof work.meta?.goalKey === 'string' ? work.meta.goalKey : undefined
+      const wKeys = Array.isArray(work.meta?.claimKeys) ? work.meta.claimKeys.filter(key => typeof key === 'string' && key !== '') : []
+      if (goalKey !== undefined && wGoal !== undefined && wGoal === goalKey && work.botId === calleeBotId) {
+        return { collision: { work, via: 'goal' } }
+      }
+      if (wKeys.length > 0 && claimScopesOverlap(keys, wKeys)) {
+        return { collision: { work, via: 'claim', overlap: wKeys.filter(key => keys.includes(key)) } }
+      }
+    }
+    return { collision: undefined }
+  }
+
+  const duplicateRefusal = ({ collision, calleeBotId, merged, goalKey }) => {
+    const existing = collision?.work
+    const ref = existing?.workRef !== undefined ? ` #${existing.workRef}` : ''
+    const executorName = nameOf(existing?.botId ?? collision?.ownerBotId) ?? collision?.ownerBotId ?? 'another Bot'
+    const targetName = nameOf(calleeBotId) ?? calleeBotId ?? 'the target Bot'
+    const message = collision?.via === 'goal'
+      ? `Not sent: ${targetName} is already executing this exact task as work${ref}, so it was not started a second time (a second execution would duplicate its side effects).`
+      : `Not sent: ${executorName} already claimed ${(collision?.overlap ?? []).join(', ')}${existing !== undefined ? ` in work${ref}` : ''} — this task overlaps with it, so it was not started a second time (a second execution would duplicate its side effects).`
+    const tail = merged
+      ? ' What you sent was added as a revision to that work: the running execution reads it when it finishes its current step, so nothing is lost and nothing runs twice.'
+      : ' Nothing was delivered anywhere. If this really is a separate task, cancel the existing work first or rephrase the goal so it does not name the same references.'
+    return new CoordinationError('coordination/duplicate_goal', `${message}${tail}`, {
+      existingWorkId: existing?.workId,
+      existingWorkRef: existing?.workRef,
+      executorBotId: existing?.botId ?? collision?.ownerBotId,
+      via: collision?.via,
+      merged,
+      goalKey,
+    })
+  }
+
   // Creates a tracked delegation (`childWork + call + wait(kind='call') + initial inbox(request)`)
   // in a single atomic SQLite transaction, enforcing wait-graph cycle detection (both work-level
-  // and Bot-level) and privacy boundaries.
+  // and Bot-level) and privacy boundaries. Admission dedup (#2551/#2359) refuses a second active
+  // work for the same `(callee, goal)` or overlapping claim keys BEFORE any child work exists:
+  // the caller's content is merged as a revision into the existing execution (never re-executed,
+  // never lost) for same-Bot duplicates, and the refusal names the existing executor.
   function createCall({
     workId,
     callId,
@@ -431,14 +523,55 @@ export function install(rt) {
     const cleanOrigin = normalizeImOrigin(imOrigin)
     const privacyScoped = Boolean(callerBot?.private === true || calleeBot?.private === true)
     const effectiveScope = visibleScope ?? (privacyScoped ? 'private' : (roomId ? 'room' : 'direct'))
+    const goalKey = normalizeGoalKey(stripLeadingMentions(String(title ?? '')))
+    const claimKeys = extractClaimKeys(String(title ?? ''))
 
-    return rt.coordDb.transaction(() => {
+    const outcome = rt.coordDb.transaction(() => {
       const parent = (parentWorkId ? rt.coordDb.getWork(parentWorkId) : undefined)
         ?? ensureForegroundWorkForBot(callerBotId)
       if (parent === undefined) {
         throw new CoordinationError('coordination/not_found', `Parent work for caller ${callerBotId} not found`)
       }
 
+      const id = workId ?? `w_${randomUUID()}`
+      // Content-level dedup: refuse a second executor for the same task. The initial
+      // message becomes a revision of the existing work so the input is merged into the
+      // single execution instead of spawning a parallel one (#2359: a notice turned into
+      // a fresh background session re-ran the same side-effecting commands).
+      const scan = scanDuplicateAdmission(rt.coordDb, { calleeBotId, goalKey, claimKeys, excludeWorkId: id })
+      if (scan.collision !== undefined) {
+        let merged = false
+        if (scan.collision.work !== undefined && scan.collision.work.botId === calleeBotId && initialMessage !== undefined) {
+          const initPayload = initialMessage.payload ?? {}
+          const initText = typeof initPayload.text === 'string' ? initPayload.text : (initialMessage.bodyPreview ?? '')
+          if (initText !== '') {
+            const existingRef = scan.collision.work.workRef
+            const senderName = callerBot?.name ?? 'a teammate'
+            const received = rt.coordDb.receiveMessage({
+              workId: scan.collision.work.workId,
+              kind: 'revise',
+              dedupKey: initialMessage.dedupKey !== undefined ? `revise:${initialMessage.dedupKey}` : `revise:call:${id}`,
+              senderAddress: initialMessage.senderAddress ?? parent.logicalAddress ?? foregroundAddress(callerBotId),
+              senderBotId: initialMessage.senderBotId ?? callerBotId,
+              bodyRef: initialMessage.bodyRef,
+              bodyPreview: initialMessage.bodyPreview,
+              payload: {
+                ...initPayload,
+                role: 'revise',
+                renderedText: `[Update from ${senderName} to work${existingRef !== undefined ? ` #${existingRef}` : ''} already in progress · added information, not a new task · do not restart; continue your current execution with this in mind]\n${initText}`,
+                source: {
+                  senderName,
+                  ...(initPayload.source ?? {}),
+                  mergedInto: scan.collision.work.workId,
+                  ...(existingRef !== undefined ? { workRef: existingRef } : {}),
+                },
+              },
+            })
+            merged = received?.accepted === true
+          }
+        }
+        return { duplicate: { collision: scan.collision, merged } }
+      }
       // Bot-level cycle guard: refuse delegating back to a Bot already waiting on this work chain.
       const waitingBots = upstreamOf([parent.workId])
       if (waitingBots.has(calleeBotId)) {
@@ -449,7 +582,6 @@ export function install(rt) {
         )
       }
 
-      const id = workId ?? `w_${randomUUID()}`
       const cId = callId ?? `c_${id}`
       const ref = assignRef && roomId === undefined ? nextWorkRef() : undefined
       const effectiveReturn = returnAddr ?? parent.logicalAddress ?? foregroundAddress(callerBotId)
@@ -481,6 +613,8 @@ export function install(rt) {
           ...(meta ?? {}),
           callerBotId,
           returnAddress: effectiveReturn,
+          ...(goalKey !== undefined ? { goalKey } : {}),
+          ...(claimKeys.length > 0 ? { claimKeys } : {}),
         },
       })
 
@@ -529,6 +663,10 @@ export function install(rt) {
         returnAddress: effectiveReturn,
       }
     })
+    if (outcome?.duplicate !== undefined) {
+      throw duplicateRefusal({ collision: outcome.duplicate.collision, calleeBotId, merged: outcome.duplicate.merged, goalKey })
+    }
+    return outcome
   }
 
   // Compatibility wrapper for callers that still invoke `rt.openWork(id, opts)`.
@@ -1460,6 +1598,7 @@ export function install(rt) {
     workOf,
     openCall: createCall,
     createCall,
+    scanDuplicateAdmission,
     openWork,
     setWorkTargetSession,
     closeWork,

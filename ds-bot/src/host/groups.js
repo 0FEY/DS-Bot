@@ -32,6 +32,7 @@ import {
   isWorkTool,
 } from './constants.js'
 import { searchGroupBook } from './group-search.js'
+import { extractClaimKeys, normalizeGoalKey, stripLeadingMentions } from './handoffs.js'
 import { parseBook } from './ledger.js'
 import {
   addressedMembers,
@@ -933,11 +934,59 @@ export function install(rt) {
     return false
   }
 
-  const openRoomCall = (room, callerBotId, callees, { parentWorkId, callerExchangeId, follows, returnAddress } = {}) => {
+  const openRoomCall = (room, callerBotId, callees, { parentWorkId, callerExchangeId, follows, returnAddress, goalText } = {}) => {
     const handle = writableDb()
     if (handle === null || !callerBotId || callees.length === 0) return undefined
     const callerBot = rt.botOf(callerBotId)
+    // Admission dedup keys for the call as a whole (#2551): the mention envelope is
+    // addressing, not the assignment, so the same batch keys identically across private
+    // `delegate_work` and group `@mention` entry points.
+    const goalKey = normalizeGoalKey(stripLeadingMentions(String(goalText ?? '')))
+    const claimKeys = extractClaimKeys(String(goalText ?? ''))
     return handle.transaction(() => {
+      // Dedup FIRST, before any caller barrier or child work is created: a callee already
+      // executing this exact task must not be scheduled again, and no orphaned caller work
+      // may be left behind when every callee is a duplicate.
+      const duplicates = []
+      const admitted = []
+      if (typeof rt.scanDuplicateAdmission === 'function') {
+        for (const peer of callees) {
+          const scan = rt.scanDuplicateAdmission(handle, { calleeBotId: peer.id, goalKey, claimKeys })
+          if (scan.collision !== undefined) {
+            const existing = scan.collision.work
+            if (existing !== undefined && existing.botId === peer.id && existing.roomId !== room.id && typeof goalText === 'string' && goalText.trim() !== '') {
+              // Merge the mention text as a revision of the existing execution: it is
+              // already working on exactly this, so the input joins that single execution
+              // instead of spawning a parallel one (#2359). For a duplicate inside the
+              // same room the mention is already in the room log the callee reads, so no
+              // revision is needed (and one would only churn the room orchestration).
+              try {
+                handle.receiveMessage({
+                  workId: existing.workId,
+                  kind: 'revise',
+                  dedupKey: `room-revise:${randomUUID()}`,
+                  senderBotId: callerBotId,
+                  bodyPreview: String(goalText).replace(/\s+/g, ' ').trim().slice(0, 400),
+                  payload: {
+                    role: 'revise',
+                    text: stripLeadingMentions(String(goalText)).trim(),
+                    renderedText: `[Update from ${callerBot?.name ?? 'a teammate'} in "${room.name}" to work already in progress · added information, not a new task · do not restart; continue your current execution with this in mind]\n${stripLeadingMentions(String(goalText)).trim()}`,
+                    source: { senderName: callerBot?.name ?? 'teammate', roomId: room.id, mergedInto: existing.workId },
+                  },
+                })
+              } catch { /* best-effort merge; the duplicate is still skipped */ }
+            }
+            duplicates.push({ peer, existing, collision: scan.collision })
+            continue
+          }
+          admitted.push({ peer })
+        }
+      } else {
+        for (const peer of callees) admitted.push({ peer })
+      }
+      if (admitted.length === 0) {
+        return { cycle: false, duplicate: true, duplicates, parentWork: undefined, children: [] }
+      }
       const chainWork = ensureRoomChainWork(handle, room, callerBotId)
       let parentWork = parentWorkId ? getRoomWork(parentWorkId) : undefined
       if (parentWork === undefined) {
@@ -979,7 +1028,7 @@ export function install(rt) {
       }
       const rootWorkId = parentWork.rootWorkId ?? chainWork.workId
       const children = []
-      for (const peer of callees) {
+      for (const { peer } of admitted) {
         if (waitsOnMember(handle, room.id, callerBotId, peer.id, { callerWorkId: parentWork.workId })) {
           return { cycle: true, target: peer, parentWork }
         }
@@ -1004,6 +1053,8 @@ export function install(rt) {
             callerBotId,
             calleeBotId: peer.id,
             parentWorkId: parentWork.workId,
+            ...(goalKey !== undefined ? { goalKey } : {}),
+            ...(claimKeys.length > 0 ? { claimKeys } : {}),
             ...(follows ? { follows } : {}),
           },
         }).work
@@ -1025,7 +1076,7 @@ export function install(rt) {
         })
         children.push({ peer, work: childWork, call: callRes.call })
       }
-      return { cycle: false, parentWork, children }
+      return { cycle: false, parentWork, children, duplicates }
     })
   }
 
@@ -2358,23 +2409,36 @@ export function install(rt) {
     resumeWorkId,
     resumeBy,
     existingChildren,
+    goalText,
   } = {}) {
     if (callees.length === 0) return { ok: true }
     const room = rt.roomOf(round.roomId)
     let childWorkByBot = existingChildren
+    let duplicates = []
     if (by !== undefined && !resultOnly && resumeWorkId === undefined && childWorkByBot === undefined && room !== undefined) {
-      const opened = openRoomCall(room, by, callees, { parentWorkId, callerExchangeId, follows, returnAddress })
+      const opened = openRoomCall(room, by, callees, { parentWorkId, callerExchangeId, follows, returnAddress, goalText })
       if (opened?.cycle === true) {
         return { cycle: true, target: opened.target }
+      }
+      duplicates = opened?.duplicates ?? []
+      if (opened?.duplicate === true) {
+        return { ok: true, duplicate: true, duplicates }
       }
       if (opened?.children) {
         childWorkByBot = new Map(opened.children.map(item => [item.peer.id, item.work.workId]))
       }
     }
+    // A callee already executing this exact task is never scheduled again (#2551):
+    // its input was merged into the existing execution as a revision inside `openRoomCall`.
+    const duplicateIds = new Set(duplicates.map(item => item.peer?.id).filter(Boolean))
+    const speakers = childWorkByBot !== undefined && duplicateIds.size > 0
+      ? callees.filter(peer => !duplicateIds.has(peer.id))
+      : callees
+    if (speakers.length === 0) return { ok: true, duplicate: true, duplicates }
     round.batches = (round.batches ?? 0) + 1
     const effectiveBy = resumeWorkId !== undefined ? resumeBy : by
     let last
-    for (const peer of callees) {
+    for (const peer of speakers) {
       const workId = resumeWorkId ?? childWorkByBot?.get(peer.id)
       const waiting = round.slots.findIndex(slot => slot.id === peer.id
         && slot.status === 'waiting'
@@ -2406,7 +2470,7 @@ export function install(rt) {
       }
     }
     round.nudge?.()
-    return { ok: true }
+    return duplicates.length > 0 ? { ok: true, duplicates } : { ok: true }
   }
 
   const startable = (round, slot) => {
@@ -2894,8 +2958,10 @@ export function install(rt) {
         callerExchangeId: extra.callerExchangeId,
         follows: extra.route?.follows,
         returnAddress: extra.returnAddress,
+        goalText: text,
       })
       if (result.cycle) return 'cycle'
+      if (result.duplicate === true) return 'duplicate'
       expandScopedReports(room.id, sender.id, speakers)
       if (rt.isAdminOf(room, sender.id)) for (const peer of speakers) rt.goalTaskWorking?.(room.id, peer.id)
       if (extra.reportBack) trackScopedReport(room, sender, extra, speakers.map(peer => peer.id))
@@ -3565,7 +3631,7 @@ export function install(rt) {
       const callOutcome = callPost(room, running, sender, text, postExtra)
       settleQueuedReportInRound(room, postExtra)
       await rt.save()
-      return callOutcome === 'cycle' ? { cycle: true } : undefined
+      return callOutcome === 'cycle' ? { cycle: true } : callOutcome === 'duplicate' ? { duplicate: true } : undefined
     }
 
     // Pure `visible` (zero-wake) post when no round is running and the room already has an
