@@ -1668,6 +1668,33 @@ export function install(rt) {
   const seenAtIds = new Map()
   /** @type {Map<string, {time: string, ids: Set<string>}>} */
   const groupSeen = new Map()
+  // Per-session-stem serialization for snapshot `.md` / `.seen` disk mutations so
+  // `pruneSnapshotsAsync()` never unlinks a snapshot concurrently being written or activated.
+  /** @type {Map<string, Promise<unknown>>} */
+  const snapshotOps = new Map()
+  /** @type {Map<string, number>} */
+  const activeSnapshotWrites = new Map()
+  const queueSnapshotOp = (stem, run) => {
+    const prev = snapshotOps.get(stem) ?? Promise.resolve()
+    const next = prev.then(run, run)
+    const settled = next.catch(() => {})
+    snapshotOps.set(stem, settled)
+    settled.finally(() => {
+      if (snapshotOps.get(stem) === settled) snapshotOps.delete(stem)
+    })
+    return next
+  }
+  const withSnapshotWrite = async (sessionId, run) => {
+    const stem = safeId(sessionId)
+    activeSnapshotWrites.set(stem, (activeSnapshotWrites.get(stem) ?? 0) + 1)
+    try {
+      return await queueSnapshotOp(stem, run)
+    } finally {
+      const left = (activeSnapshotWrites.get(stem) ?? 1) - 1
+      if (left <= 0) activeSnapshotWrites.delete(stem)
+      else activeSnapshotWrites.set(stem, left)
+    }
+  }
   const RENAME_BUSY = new Set(['EPERM', 'EACCES', 'EBUSY'])
   const SYNC_WAIT = new Int32Array(new SharedArrayBuffer(4))
   function writeFileAtomicSync(path, text) {
@@ -1710,6 +1737,14 @@ export function install(rt) {
     } catch (error) {
       rt.warn('ds-bot: memory place for %s not saved: %s', sessionId, error)
     }
+    const stem = safeId(sessionId)
+    if (snapshotOps.has(stem)) {
+      void withSnapshotWrite(sessionId, async () => {
+        if (rt.readOnly() === undefined && seenTimes.get(sessionId) === time) {
+          await writeText(seenPath(sessionId), time).catch(() => {})
+        }
+      })
+    }
   }
   const markSeenAsync = async (sessionId, time, ids) => {
     const prev = seenTimes.get(sessionId)
@@ -1718,7 +1753,10 @@ export function install(rt) {
     else if (prev !== time) seenAtIds.delete(sessionId)
     if (rt.readOnly() !== undefined) return
     try {
-      await writeText(seenPath(sessionId), time)
+      await withSnapshotWrite(sessionId, async () => {
+        if (rt.readOnly() !== undefined || seenTimes.get(sessionId) !== time) return
+        await writeText(seenPath(sessionId), time)
+      })
     } catch (error) {
       rt.warn('ds-bot: memory place for %s not saved: %s', sessionId, error)
     }
@@ -1804,6 +1842,13 @@ export function install(rt) {
     groupSeen.delete(sessionId)
     try { unlinkSync(snapshotPath(sessionId)) } catch { /* none saved */ }
     try { unlinkSync(seenPath(sessionId)) } catch { /* none saved */ }
+    const stem = safeId(sessionId)
+    if (snapshotOps.has(stem)) {
+      void queueSnapshotOp(stem, async () => {
+        if (!frozen.has(sessionId)) await unlink(snapshotPath(sessionId)).catch(() => {})
+        if (!seenTimes.has(sessionId)) await unlink(seenPath(sessionId)).catch(() => {})
+      })
+    }
   }
   // Removes orphaned snapshot and `.seen` files left behind by settled background
   // tasks, archived segments, removed group members, or deleted Bots/groups.
@@ -1848,7 +1893,8 @@ export function install(rt) {
   function pruneSnapshotMaps(live) {
     for (const map of [frozen, ownSnapshots, seenTimes, seenAtIds, groupSeen]) {
       for (const sid of map.keys()) {
-        if (!live.has(safeId(sid))) map.delete(sid)
+        const stem = safeId(sid)
+        if (!live.has(stem) && !activeSnapshotWrites.has(stem)) map.delete(sid)
       }
     }
   }
@@ -1895,13 +1941,17 @@ export function install(rt) {
     await mapLimited(stale, MEMORY_IO_CONCURRENCY, async (name) => {
       if (rt.readOnly() !== undefined || rt.hasLoaded?.() === false) return
       const stem = name.endsWith('.md') ? name.slice(0, -3) : name.slice(0, -5)
-      // Re-check live sessions right before unlinking so a session/part that became
-      // live during `await readdir` or prior unlinks is never mistakenly deleted.
-      if (collectLiveSnapshotIds().live.has(stem)) return
-      try {
-        await unlink(join(dir, name))
-        removed += 1
-      } catch { /* already gone */ }
+      // Serialize unlink per session stem and re-check active snapshot writes + live
+      // sessions inside the lock so a concurrent activation or snapshot write can never
+      // be unlinked by an in-flight prune.
+      await queueSnapshotOp(stem, async () => {
+        if (rt.readOnly() !== undefined || rt.hasLoaded?.() === false) return
+        if (activeSnapshotWrites.has(stem) || collectLiveSnapshotIds().live.has(stem)) return
+        try {
+          await unlink(join(dir, name))
+          removed += 1
+        } catch { /* already gone */ }
+      })
     })
     if (rt.readOnly() !== undefined || rt.hasLoaded?.() === false) return removed
     pruneSnapshotMaps(liveSnapshotIds())
@@ -1937,7 +1987,17 @@ export function install(rt) {
     const ownFullLegacy = hasLegacySystemEntries ? `${memoryRulesSection(bot)}\n\n${ownBody.text}` : undefined
     if (rt.readOnly() === undefined) {
       try {
-        if (ownFullLegacy !== undefined) writeFileAtomicSync(path, ownFullLegacy)
+        if (ownFullLegacy !== undefined) {
+          writeFileAtomicSync(path, ownFullLegacy)
+          const stem = safeId(sessionId)
+          if (snapshotOps.has(stem)) {
+            void withSnapshotWrite(sessionId, async () => {
+              if (rt.readOnly() === undefined && frozen.get(sessionId) === ownFullLegacy) {
+                await writeText(path, ownFullLegacy).catch(() => {})
+              }
+            })
+          }
+        }
         markSeen(sessionId, cursor.time, cursor.ids)
       } catch (error) {
         rt.warn('ds-bot: memory snapshot for %s not saved: %s', bot.name, error)
@@ -2137,18 +2197,26 @@ export function install(rt) {
       ? historyOf()
       : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
     if (history.some(message => isOwnMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
-    const pending = await pendingChangeAsync()
-    if (pending.pending === true || pending.failed === true) {
-      if (pending.pending === true) void recover().catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
+    // Serialize pending check + journal cursor + snapshot body read through the same
+    // `queued` chain as `publish()` and `recover()`, so an initial snapshot can never
+    // freeze uncommitted MEMORY.md edits while a write's journal/pending state is in flight.
+    const result = await queued(async () => {
+      const pending = await pendingChangeAsync()
+      if (pending.pending === true || pending.failed === true) return { pending }
+      const ownKeys = new Set([scopeKey(ownScope(bot.id)), scopeKey(TEAM)])
+      const cursor = await cursorBeforeReadAsync(ownKeys, await botJournalPathsAsync(bot.id))
+      const own = await ownMemoryBodyAsync(bot)
+      return { cursor, own }
+    })
+    if (result.pending !== undefined) {
+      if (result.pending.pending === true) void recover().catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
       const text = 'Memory is unavailable until its pending change has been recovered. Use bot_recall after recovery.'
       return createUserMessage({
         content: [{ type: 'text', text }],
         source: { kind: OWN_MEMORY_SOURCE, form: 'snapshot', epoch, pending: true, sections: [{ name: OWN_MEMORY_SOURCE, text }] },
       })
     }
-    const ownKeys = new Set([scopeKey(ownScope(bot.id)), scopeKey(TEAM)])
-    const cursor = await cursorBeforeReadAsync(ownKeys, await botJournalPathsAsync(bot.id))
-    const own = await ownMemoryBodyAsync(bot)
+    const { cursor, own } = result
     if (!own.failed) {
       ownSnapshots.set(agent.id, own.text)
       await markSeenAsync(agent.id, cursor.time, cursor.ids)
@@ -2172,13 +2240,18 @@ export function install(rt) {
       ? historyOf()
       : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
     if (history.some(message => isGroupMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
-    const pending = await pendingChangeAsync()
-    if (pending.pending === true || pending.failed === true) {
-      if (pending.pending === true) void recover().catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
+    const result = await queued(async () => {
+      const pending = await pendingChangeAsync()
+      if (pending.pending === true || pending.failed === true) return { pending }
+      const groupCursor = await cursorBeforeReadAsync(new Set([scopeKey(groupScope(roomId))]), [journalPath])
+      const group = await groupSectionAsync(roomId, bot)
+      return { groupCursor, group }
+    })
+    if (result.pending !== undefined) {
+      if (result.pending.pending === true) void recover().catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
       return undefined
     }
-    const groupCursor = await cursorBeforeReadAsync(new Set([scopeKey(groupScope(roomId))]), [journalPath])
-    const group = await groupSectionAsync(roomId, bot)
+    const { groupCursor, group } = result
     if (group.failed) return undefined
     groupSeen.set(agent.id, groupCursor)
     return createUserMessage({

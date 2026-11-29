@@ -368,9 +368,12 @@ export function install(rt) {
             await fh?.close().catch(() => {})
           }
           if (validTail) {
-            touch(book, currentKnown)
-            evict(book)
-            return currentKnown
+            if (disposed || (dropGen.get(book) ?? 0) !== gen) return emptyEntry()
+            if (!writes() && books.get(book) === currentKnown) {
+              touch(book, currentKnown)
+              evict(book)
+              return currentKnown
+            }
           }
         }
       }
@@ -414,36 +417,89 @@ export function install(rt) {
         return raced ?? open(book)
       }
       let records = text === undefined ? [] : parseBook(text)
+      let ranImport = false
+      let importAborted = false
+      let importQueuedBehind = false
       if (text === undefined) {
         const prefix = book.slice(0, book.indexOf('-') + 1)
         const imported = importers.get(prefix)?.(book)
         if (imported !== undefined && imported.length > 0) {
           records = imported
           if (writableNow) {
-            try {
+            ranImport = true
+            const importRun = (writing.get(book) ?? Promise.resolve()).then(async () => {
+              if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedWithEntry(books.get(book))) {
+                importAborted = true
+                return
+              }
+              if (await statOfAsync(book) !== undefined) {
+                importAborted = true
+                return
+              }
+              if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedWithEntry(books.get(book))) {
+                importAborted = true
+                return
+              }
               await mkdir(dir, { recursive: true })
-              if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes()) return books.get(book) ?? { records, bySeq: index(records), size: -1, bytes: 0, ino: 0, dev: 0, readOnly: true, torn: false }
+              if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedWithEntry(books.get(book))) {
+                importAborted = true
+                return
+              }
               const temp = `${pathOf(book)}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
               try {
                 await writeFile(temp, records.map(record => `${JSON.stringify(record)}\n`).join(''), 'utf8')
-                await replaceFile(temp, pathOf(book))
+                if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedWithEntry(books.get(book)) || await statOfAsync(book) !== undefined) {
+                  importAborted = true
+                  await unlink(temp).catch(() => {})
+                  return
+                }
+                if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedWithEntry(books.get(book))) {
+                  importAborted = true
+                  await unlink(temp).catch(() => {})
+                  return
+                }
+                const guard = () => {
+                  if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedWithEntry(books.get(book))) {
+                    const err = new Error('ds-bot: ledger import superseded')
+                    err.code = 'ESUPERSEDED'
+                    throw err
+                  }
+                }
+                await replaceFile(temp, pathOf(book), guard)
               } catch (writeError) {
                 await unlink(temp).catch(() => {})
+                if (writeError?.code === 'ESUPERSEDED') {
+                  importAborted = true
+                  return
+                }
                 throw writeError
               }
               const writtenStat = await statOfAsync(book)
               size = writtenStat?.size ?? -1
               ino = writtenStat?.ino ?? 0
               dev = writtenStat?.dev ?? 0
-            } catch (error) {
+            })
+            const current = importRun.catch((error) => {
               rt.warn('ds-bot: ledger %s could not be started from earlier messages: %s', book, error?.message ?? error)
-            }
+            }).finally(() => {
+              if (writing.get(book) === current) {
+                writing.delete(book)
+                evict()
+              } else {
+                importQueuedBehind = true
+              }
+            })
+            writing.set(book, current)
+            await current
           }
         }
       }
       if (disposed || (dropGen.get(book) ?? 0) !== gen) return emptyEntry()
       const latest = books.get(book)
-      if (racedWithEntry(latest) || writing.get(book) !== startWriting || writes() !== writableNow) {
+      const writeRaced = ranImport
+        ? (importAborted || importQueuedBehind || writing.get(book) !== undefined)
+        : (writing.get(book) !== startWriting)
+      if (racedWithEntry(latest) || writeRaced || writes() !== writableNow) {
         return latest ?? open(book)
       }
       const entry = {

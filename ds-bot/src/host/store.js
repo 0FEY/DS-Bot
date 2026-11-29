@@ -3,7 +3,7 @@
 // or group chat it belongs to.
 import { createHash, randomUUID } from 'node:crypto'
 import { copyFileSync, mkdirSync, readFileSync, statSync } from 'node:fs'
-import { copyFile, mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, open as openFile, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { LEGACY_THEMES, MAX_EXCHANGES, ROOM_MODES, SECTION_COLORS, SECTION_NAME_MAX, TEXT_KEPT } from './constants.js'
 import { replaceFile } from './files.js'
@@ -151,13 +151,13 @@ export function install(rt) {
       if (sid === undefined) return undefined
       if (noteCache.has(sid)) return noteCache.get(sid)
     }
-    if (isNoteMissing(sid)) return undefined
     const pendingOp = noteOps.get(sid)
     if (pendingOp !== undefined) {
       await pendingOp
       if (noteCache.has(sid)) return noteCache.get(sid)
       if (isNoteMissing(sid)) return undefined
     }
+    if (isNoteMissing(sid)) return undefined
     const existing = noteReads.get(sid)
     if (existing !== undefined) return existing
     const epoch = lockEpoch
@@ -242,7 +242,6 @@ export function install(rt) {
   const writeSegmentNote = (sessionId, text) => {
     const sid = sessionIdOf(sessionId)
     if (sid === undefined || typeof text !== 'string' || stopped || readOnly() !== undefined) return Promise.resolve(false)
-    noteMissing.delete(sid)
     const epoch = lockEpoch
     const seq = (noteSeq.get(sid) ?? 0) + 1
     noteSeq.set(sid, seq)
@@ -259,10 +258,11 @@ export function install(rt) {
           return false
         }
         await replaceFile(temp, target)
-        // Guard cache population against a newer queued delete/write or an adopt() reload.
-        if (lockEpoch === epoch && noteSeq.get(sid) === seq) {
+        // Confirmed write replacement: clear any prior tombstone/negative entry unless a
+        // newer write or delete was queued after us; only populate cache in the same epoch.
+        if (noteSeq.get(sid) === seq) {
           noteMissing.delete(sid)
-          noteCache.set(sid, text)
+          if (lockEpoch === epoch) noteCache.set(sid, text)
         }
         return true
       } catch (error) {
@@ -278,11 +278,13 @@ export function install(rt) {
     if (ids.length === 0) return Promise.resolve()
     for (const sid of ids) {
       noteCache.delete(sid)
-      noteMissing.delete(sid)
     }
     if (stopped || readOnly() !== undefined) return Promise.resolve()
     const epoch = lockEpoch
     return Promise.all(ids.map((sid) => {
+      // Set the privacy-safe Infinity tombstone immediately on enqueue so synchronous reads
+      // cannot resurrect the old on-disk note while the async unlink is still in flight.
+      markNoteMissing(sid, true)
       const seq = (noteSeq.get(sid) ?? 0) + 1
       noteSeq.set(sid, seq)
       return queueNoteOp(sid, async () => {
@@ -294,10 +296,10 @@ export function install(rt) {
             warn('ds-bot: segment note for %s not deleted: %s', sid, error)
           }
         })
-        // Re-evict after any earlier in-flight write settled so deleted notes cannot stay cached.
-        // Preserve a privacy-safe indefinite tombstone when unlink fails with a non-ENOENT error
-        // so the leftover disk file cannot resurface on later reads.
-        if (lockEpoch === epoch && noteSeq.get(sid) === seq) {
+        // Only downgrade the Infinity tombstone to a normal short-TTL ENOENT entry after a
+        // confirmed delete (unlink succeeded or ENOENT). On non-ENOENT failure, keep Infinity
+        // so the leftover disk file can never resurface on later reads.
+        if (noteSeq.get(sid) === seq) {
           noteCache.delete(sid)
           markNoteMissing(sid, deleteFailed)
         }
@@ -391,18 +393,17 @@ export function install(rt) {
     adoptListeners.add(listener)
     return () => adoptListeners.delete(listener)
   }
+  const formatStamp = (st) => `${st.mtimeMs}:${st.size}`
   const stamp = () => {
     try {
-      const { mtimeMs, size } = statSync(statePath)
-      return `${mtimeMs}:${size}`
+      return formatStamp(statSync(statePath))
     } catch {
       return ''
     }
   }
   const stampAsync = async () => {
     try {
-      const { mtimeMs, size } = await stat(statePath)
-      return `${mtimeMs}:${size}`
+      return formatStamp(await stat(statePath))
     } catch {
       return ''
     }
@@ -467,42 +468,60 @@ export function install(rt) {
     stuck = 'saved by a newer DS Bot; update DS Bot'
     return undefined
   }
+  // Side-effect-free async snapshot read: reads contents and stat from the SAME opened
+  // file handle so `seen` always pairs with the exact bytes parsed, and callers can
+  // discard stale reads without clobbering module-level `seen` or `stuck`.
   const readFileStateAsync = async () => {
+    let fh
     let contents
+    let nextSeen = ''
     try {
-      contents = await readFile(statePath, 'utf8')
+      fh = await openFile(statePath, 'r')
+      contents = await fh.readFile('utf8')
+      nextSeen = formatStamp(await fh.stat())
     } catch (error) {
-      seen = await stampAsync()
       if (error?.code === 'ENOENT') {
-        stuck = undefined
-        return undefined
+        return { state: undefined, seen: '', stuck: undefined }
       }
-      stuck = error?.code ?? error?.message ?? String(error)
-      warn('ds-bot: unreadable state %s: %s', statePath, error)
-      return undefined
+      nextSeen = await stampAsync()
+      return {
+        state: undefined,
+        seen: nextSeen,
+        stuck: error?.code ?? error?.message ?? String(error),
+        readError: error,
+      }
+    } finally {
+      await fh?.close().catch(() => {})
     }
-    seen = await stampAsync()
     let parsed
     try {
       parsed = JSON.parse(contents)
     } catch (error) {
+      return { state: undefined, seen: nextSeen, stuck: undefined, brokenError: error }
+    }
+    if (parsed?.version === 1) {
+      return { state: parsed, seen: nextSeen, stuck: undefined }
+    }
+    return { state: undefined, seen: nextSeen, stuck: 'saved by a newer DS Bot; update DS Bot' }
+  }
+  const prepareReadStateAsync = async (snapshot) => {
+    if (snapshot.readError !== undefined) {
+      warn('ds-bot: unreadable state %s: %s', statePath, snapshot.readError)
+      return { state: undefined, seen: snapshot.seen, stuck: snapshot.stuck }
+    }
+    if (snapshot.brokenError !== undefined) {
       const backup = `${statePath}.broken-${Date.now()}`
       try {
         await copyFile(statePath, backup)
-        stuck = undefined
-        warn('ds-bot: unreadable state %s: %s; backed up as %s', statePath, error, backup)
+        warn('ds-bot: unreadable state %s: %s; backed up as %s', statePath, snapshot.brokenError, backup)
+        return { state: undefined, seen: snapshot.seen, stuck: undefined }
       } catch (copyError) {
-        stuck = copyError?.code ?? copyError?.message ?? error?.message ?? String(error)
-        warn('ds-bot: unreadable state %s: %s; backup failed: %s', statePath, error, copyError)
+        const nextStuck = copyError?.code ?? copyError?.message ?? snapshot.brokenError?.message ?? String(snapshot.brokenError)
+        warn('ds-bot: unreadable state %s: %s; backup failed: %s', statePath, snapshot.brokenError, copyError)
+        return { state: undefined, seen: snapshot.seen, stuck: nextStuck }
       }
-      return undefined
     }
-    if (parsed?.version === 1) {
-      stuck = undefined
-      return parsed
-    }
-    stuck = 'saved by a newer DS Bot; update DS Bot'
-    return undefined
+    return { state: snapshot.state, seen: snapshot.seen, stuck: snapshot.stuck }
   }
 
   // Fill `state` from the saved file and bring an older team up to date. Returns the
@@ -510,7 +529,9 @@ export function install(rt) {
   const adopt = (parsed) => {
     lockEpoch += 1
     noteCache.clear()
-    noteMissing.clear()
+    for (const [sid, until] of noteMissing) {
+      if (until !== Infinity) noteMissing.delete(sid)
+    }
     noteReads.clear()
     noteWarming = undefined
     noteWarmingEpoch = -1
@@ -1006,7 +1027,10 @@ export function install(rt) {
           warn('ds-bot: %s changed while no host held the team; it is adopted, and this host\'s state is lost because it could not be kept aside: %s', statePath, error)
         }
       }
-      const { foldedOpenParts } = adopt(await readFileStateAsync())
+      const next = await prepareReadStateAsync(await readFileStateAsync())
+      seen = next.seen
+      stuck = next.stuck
+      const { foldedOpenParts } = adopt(next.state)
       notifyStoreSync()
       const storageMigrated = !stopped && stuck === undefined && readOnly() === undefined ? await runStorageMigrations() : false
       return foldedOpenParts || storageMigrated
@@ -1079,11 +1103,21 @@ export function install(rt) {
       notifyStoreSync()
       return
     }
-    if ((stuck !== undefined || holder !== undefined) && await stampAsync() !== seen) {
-      const nextState = await readFileStateAsync()
-      if (adopting === undefined) {
-        adopt(nextState)
-        synced = true
+    if (stuck !== undefined || holder !== undefined) {
+      const epochBefore = lockEpoch
+      const readOnlyBefore = readOnly()
+      const currentStamp = await stampAsync()
+      if (adopting === undefined && !stopped && lockEpoch === epochBefore && readOnly() === readOnlyBefore && currentStamp !== seen) {
+        const snapshot = await readFileStateAsync()
+        if (adopting === undefined && !stopped && lockEpoch === epochBefore && readOnly() === readOnlyBefore) {
+          const next = await prepareReadStateAsync(snapshot)
+          if (adopting === undefined && !stopped && lockEpoch === epochBefore && readOnly() === readOnlyBefore) {
+            seen = next.seen
+            stuck = next.stuck
+            adopt(next.state)
+            synced = true
+          }
+        }
       }
     }
     if (synced) notifyStoreSync()

@@ -207,10 +207,9 @@ export function sqliteLedger(DatabaseSync, path) {
     // briefly, and the timeout must be armed before the WAL pragma can block.
     db.exec(`PRAGMA busy_timeout = ${WAL_BUSY_TIMEOUT_MS}`)
     db.exec('PRAGMA journal_mode = WAL')
-    // Intentional WAL power-loss durability tradeoff: skips per-commit fsync; usage.sqlite is
-    // derived from Session logs, so an unexpected power loss can at most lose the tail of
-    // non-critical metered calls.
-    db.exec('PRAGMA synchronous = NORMAL')
+    // Keep FULL WAL durability for usage.sqlite: metered auxiliary and local-agent
+    // calls (plus deleted Bot names) cannot be fully rebuilt from Session logs.
+    db.exec('PRAGMA synchronous = FULL')
     db.exec(`PRAGMA wal_autocheckpoint = ${WAL_AUTOCHECKPOINT_PAGES}`)
     const version = db.prepare('PRAGMA user_version').get().user_version
     if (version !== LEDGER_VERSION) {

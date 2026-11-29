@@ -10,6 +10,7 @@ import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { install as installChatIndex } from '../src/host/chat-index.js'
 import { install as installLedger, bookFile } from '../src/host/ledger.js'
+import { OWN_MEMORY_SOURCE } from '../src/host/memory-copy.js'
 import { install as installStore, segmentNoteFile } from '../src/host/store.js'
 import { sqliteLedger } from '../src/host/usage.js'
 import { fakeContext } from './fake-ctx.js'
@@ -339,7 +340,29 @@ test('chat-index and usage SQLite configure WAL pragmas, checkpoint cleanly on m
     t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
     const dbPath = join(home, 'usage.sqlite')
     const walPath = `${dbPath}-wal`
-    const ledger = sqliteLedger(DatabaseSync, dbPath)
+    const executedPragmas = []
+    class TrackingDatabaseSync extends DatabaseSync {
+      exec(sql) {
+        if (typeof sql === 'string' && sql.trim().toUpperCase().startsWith('PRAGMA ')) {
+          executedPragmas.push(sql.trim())
+        }
+        return super.exec(sql)
+      }
+    }
+    const ledger = sqliteLedger(TrackingDatabaseSync, dbPath)
+    assert.ok(
+      executedPragmas.includes('PRAGMA journal_mode = WAL'),
+      `expected usage.sqlite WAL pragma, got: ${executedPragmas.join('; ')}`,
+    )
+    assert.ok(
+      executedPragmas.includes('PRAGMA synchronous = FULL'),
+      `expected usage.sqlite PRAGMA synchronous = FULL, got: ${executedPragmas.join('; ')}`,
+    )
+    assert.equal(
+      executedPragmas.includes('PRAGMA synchronous = NORMAL'),
+      false,
+      'usage.sqlite must not use PRAGMA synchronous = NORMAL',
+    )
     const rows = Array.from({ length: 400 }, (_, i) => ({
       key: `u-${i}`,
       session: `s-${i % 4}`,
@@ -666,6 +689,7 @@ test('ledger.openAsync() tail-vs-tail and full-read races against sync open() pr
     })
 
     let expectedSize
+    let asyncEntry
     try {
       const opening = rt.ledger.openAsync(book)
       await atFullRead.promise
@@ -674,17 +698,19 @@ test('ledger.openAsync() tail-vs-tail and full-read races against sync open() pr
       expectedSize = statSync(filePath).size
       assert.deepEqual(rt.ledger.records(book).map(r => r.seq), [1, 2, 3])
       resumeFullRead.resolve()
-      await opening
+      asyncEntry = await opening
     } finally {
       resumeFullRead.resolve()
       restore()
     }
 
-    const finalEntry = rt.ledger.open(book)
-    assert.deepEqual(finalEntry.records.map(r => r.seq), [1, 2, 3])
-    assert.equal(finalEntry.size, expectedSize)
-    assert.equal(finalEntry.bytes, expectedSize)
+    // Assert directly on the value returned by openAsync() (not via a subsequent sync open()).
+    assert.deepEqual(asyncEntry.records.map(r => r.seq), [1, 2, 3])
+    assert.equal(asyncEntry.size, expectedSize)
+    assert.equal(asyncEntry.bytes, expectedSize)
     assert.equal(rt.ledger.cachedBytes(), expectedSize)
+    const finalEntry = rt.ledger.open(book)
+    assert.equal(finalEntry, asyncEntry)
   }
 })
 
@@ -807,7 +833,33 @@ test('store noteMissing negative cache expires for externally created notes whil
     Date.now = realNow
   }
 
-  // 2) Failed non-ENOENT delete keeps a privacy-safe tombstone even after TTL elapses.
+  // 2) Failed non-ENOENT delete keeps a privacy-safe tombstone across TTL, failed writes, and adopt(),
+  //    and enqueuing deleteSegmentNotes() immediately blocks sync reads during async unlink.
+  const inflightPath = join(home, 'segment-notes', segmentNoteFile('seg-inflight-del'))
+  writeFileSync(inflightPath, 'INFLIGHT_DELETED_NOTE')
+  const atDelUnlink = Promise.withResolvers()
+  const resumeDelUnlink = Promise.withResolvers()
+  const restoreDelUnlink = patchFsp('unlink', original => async (path, ...args) => {
+    if (String(path) === inflightPath) {
+      atDelUnlink.resolve()
+      await resumeDelUnlink.promise
+    }
+    return original(path, ...args)
+  })
+  try {
+    const deleting = rt.deleteSegmentNotes(['seg-inflight-del'])
+    await atDelUnlink.promise
+    // File is still on disk while unlink is paused, yet sync read must NOT resurrect it.
+    assert.equal(existsSync(inflightPath), true)
+    assert.equal(rt.readSegmentNote('seg-inflight-del'), undefined)
+    resumeDelUnlink.resolve()
+    await deleting
+  } finally {
+    resumeDelUnlink.resolve()
+    restoreDelUnlink()
+  }
+  assert.equal(existsSync(inflightPath), false)
+
   const lockedPath = join(home, 'segment-notes', segmentNoteFile('seg-locked'))
   writeFileSync(lockedPath, 'SENSITIVE_DELETED_NOTE')
   assert.equal(rt.readSegmentNote('seg-locked'), 'SENSITIVE_DELETED_NOTE')
@@ -830,4 +882,381 @@ test('store noteMissing negative cache expires for externally created notes whil
   } finally {
     Date.now = realNow
   }
+
+  // A failed replacement write must NEVER clear the Infinity tombstone.
+  const restoreFailWrite = patchFsp('writeFile', original => async (path, ...args) => {
+    if (String(path).startsWith(`${lockedPath}.`)) {
+      throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+    }
+    return original(path, ...args)
+  })
+  try {
+    const ok = await rt.writeSegmentNote('seg-locked', 'FAILED_REPLACEMENT')
+    assert.equal(ok, false)
+  } finally {
+    restoreFailWrite()
+  }
+  assert.equal(rt.readSegmentNote('seg-locked'), undefined)
+  assert.equal(await rt.readSegmentNoteAsync('seg-locked'), undefined)
+
+  // Trigger adopt() via external state.json edit + refresh after losing & reclaiming lock:
+  // adopt() must NEVER clear the Infinity privacy tombstone.
+  writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, host: hostname(), token: 'temp-other', since: Date.now() }))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    revision: 2,
+    mainBotIds: ['b1'],
+    whaleStored: true,
+    localRoutesMoved: true,
+    bots: { b1: { id: 'b1', sessionId: 'b1-cur', name: 'Chief', capabilities: [], packs: [] } },
+    rooms: {},
+    prefs: { adoptedCheck: true },
+  }))
+  await rt.refresh()
+  assert.equal(rt.state.prefs.adoptedCheck, true)
+  assert.equal(rt.readSegmentNote('seg-locked'), undefined)
+  assert.equal(await rt.readSegmentNoteAsync('seg-locked'), undefined)
+
+  // Reclaim lock and confirm a successful replacement write DOES clear the tombstone.
+  rmSync(join(home, 'state.lock'), { force: true })
+  await rt.refresh()
+  assert.equal(rt.readOnly(), undefined)
+  assert.equal(await rt.writeSegmentNote('seg-locked', 'CONFIRMED_NEW_NOTE'), true)
+  assert.equal(rt.readSegmentNote('seg-locked'), 'CONFIRMED_NEW_NOTE')
+})
+
+test('P1-1: stale read-only refresh() discarded after lock takeover never overwrites newer state or poisons seen', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-p1-1-ro-takeover-'))
+  const statePath = join(home, 'state.json')
+  const lockPath = join(home, 'state.lock')
+  writeFileSync(statePath, JSON.stringify({ version: 1, revision: 1, prefs: { marker: 'v1' } }))
+  // Another process holds state.lock so this host loads in read-only mode.
+  writeFileSync(lockPath, JSON.stringify({ pid: process.ppid, host: hostname(), token: 'other-owner', since: Date.now() }))
+
+  const disposers = []
+  const rt = {
+    ctx: { effect: fn => { const d = fn(); if (typeof d === 'function') disposers.push(d) } },
+    home,
+    statePath,
+    autoRoomName: () => 'Room',
+    retitleRoom: async () => {},
+    warn: () => {},
+  }
+  t.after(async () => {
+    await Promise.allSettled(disposers.splice(0).map(fn => fn()))
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+  installStore(rt)
+  await rt.load()
+  assert.notEqual(rt.readOnly(), undefined)
+  assert.equal(rt.state.prefs.marker, 'v1')
+
+  // External host writes v2 to disk.
+  writeFileSync(statePath, JSON.stringify({ version: 1, revision: 2, prefs: { marker: 'v2-stale-payload' } }))
+
+  // Pause Refresh A right after it reads v2 from its opened file handle.
+  const atReadV2 = Promise.withResolvers()
+  const resumeV2 = Promise.withResolvers()
+  let intercepted = false
+  const restoreOpen = patchFsp('open', original => async (path, ...args) => {
+    const fh = await original(path, ...args)
+    if (String(path) === statePath && !intercepted) {
+      intercepted = true
+      const origReadFile = fh.readFile.bind(fh)
+      fh.readFile = async (...rfArgs) => {
+        const text = await origReadFile(...rfArgs)
+        atReadV2.resolve()
+        await resumeV2.promise
+        return text
+      }
+    }
+    return fh
+  })
+
+  try {
+    const refreshA = rt.refresh()
+    await atReadV2.promise
+
+    // Other host exits (releases lock) after writing v3; Refresh B takes over lock and loads v3.
+    rmSync(lockPath, { force: true })
+    writeFileSync(statePath, JSON.stringify({ version: 1, revision: 3, prefs: { marker: 'v3-newest-state-after-takeover' } }))
+    await rt.refresh()
+    assert.equal(rt.readOnly(), undefined)
+    assert.equal(rt.state.prefs.marker, 'v3-newest-state-after-takeover')
+
+    // Resume stale Refresh A — it must discard v2 and leave both state and `seen` at v3.
+    resumeV2.resolve()
+    await refreshA
+  } finally {
+    resumeV2.resolve()
+    restoreOpen()
+  }
+
+  assert.equal(rt.readOnly(), undefined)
+  assert.equal(rt.state.prefs.marker, 'v3-newest-state-after-takeover')
+
+  // Next required save must persist v3 + new field cleanly without reverting disk to v2.
+  rt.state.prefs.afterTakeover = 'saved-cleanly'
+  await rt.save({ required: true })
+  const onDisk = JSON.parse(readFileSync(statePath, 'utf8'))
+  assert.equal(onDisk.prefs.marker, 'v3-newest-state-after-takeover')
+  assert.equal(onDisk.prefs.afterTakeover, 'saved-cleanly')
+})
+
+test('P1-2: ledger async import serializes with append()/drop() and tail-read re-verifies drop() after fh.close()', async (t) => {
+  // (a) Async import paused during temp write vs concurrent append().
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-p1-2-import-append-'))
+    const book = 'pair-imp-append'
+    const filePath = join(home, 'ledger', bookFile(book))
+    const rt = { home, readOnly: () => undefined, warn: () => {} }
+    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+    installLedger(rt)
+    rt.ledger.importer('pair-', () => [{ seq: 1, text: 'imported-1' }])
+
+    const atTempWrite = Promise.withResolvers()
+    const resumeTempWrite = Promise.withResolvers()
+    let paused = false
+    const restoreWrite = patchFsp('writeFile', original => async (path, ...args) => {
+      const res = await original(path, ...args)
+      if (String(path).startsWith(`${filePath}.`) && !paused) {
+        paused = true
+        atTempWrite.resolve()
+        await resumeTempWrite.promise
+      }
+      return res
+    })
+
+    let asyncEntry
+    try {
+      const opening = rt.ledger.openAsync(book)
+      await atTempWrite.promise
+      // Concurrent append() opens, appends seq 2, and queues its flush on the same book queue.
+      rt.ledger.append(book, { seq: 2, text: 'live-2' })
+      resumeTempWrite.resolve()
+      asyncEntry = await opening
+      await rt.ledger.flush(book)
+    } finally {
+      resumeTempWrite.resolve()
+      restoreWrite()
+    }
+
+    assert.deepEqual(asyncEntry.records.map(r => r.seq), [1, 2])
+    assert.deepEqual(rt.ledger.records(book).map(r => r.seq), [1, 2])
+    const diskLines = readFileSync(filePath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.deepEqual(diskLines.map(r => r.seq), [1, 2])
+  }
+
+  // (b) Async import paused during temp write vs concurrent drop() must never resurrect dropped book.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-p1-2-import-drop-'))
+    const book = 'pair-imp-drop'
+    const filePath = join(home, 'ledger', bookFile(book))
+    const rt = { home, readOnly: () => undefined, warn: () => {} }
+    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+    installLedger(rt)
+    rt.ledger.importer('pair-', () => [{ seq: 1, text: 'imported-drop' }])
+
+    const atTempWrite = Promise.withResolvers()
+    const resumeTempWrite = Promise.withResolvers()
+    let paused = false
+    const restoreWrite = patchFsp('writeFile', original => async (path, ...args) => {
+      const res = await original(path, ...args)
+      if (String(path).startsWith(`${filePath}.`) && !paused) {
+        paused = true
+        atTempWrite.resolve()
+        await resumeTempWrite.promise
+      }
+      return res
+    })
+
+    let asyncEntry
+    try {
+      const opening = rt.ledger.openAsync(book)
+      await atTempWrite.promise
+      rt.ledger.drop(book)
+      resumeTempWrite.resolve()
+      asyncEntry = await opening
+      await rt.ledger.flush(book)
+    } finally {
+      resumeTempWrite.resolve()
+      restoreWrite()
+    }
+
+    assert.deepEqual(asyncEntry.records, [])
+    assert.equal(existsSync(filePath), false)
+    assert.equal(rt.ledger.cachedBooks(), 0)
+  }
+
+  // (c) Tail read paused inside await fh.close() vs concurrent drop() must never re-insert dropped book.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-p1-2-tail-close-drop-'))
+    mkdirSync(join(home, 'ledger'), { recursive: true })
+    const book = 'group-tail-close-drop'
+    const filePath = join(home, 'ledger', bookFile(book))
+    writeFileSync(filePath, `${JSON.stringify({ seq: 1, text: 'one' })}\n`)
+    const rt = { home, readOnly: () => 'other-host', warn: () => {} }
+    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+    installLedger(rt)
+
+    const initial = rt.ledger.open(book)
+    assert.deepEqual(initial.records.map(r => r.seq), [1])
+    appendFileSync(filePath, `${JSON.stringify({ seq: 2, text: 'two' })}\n`)
+
+    const atClose = Promise.withResolvers()
+    const resumeClose = Promise.withResolvers()
+    let intercepted = false
+    const restoreOpen = patchFsp('open', original => async (path, ...args) => {
+      const fh = await original(path, ...args)
+      if (String(path) === filePath && !intercepted) {
+        intercepted = true
+        const origClose = fh.close.bind(fh)
+        fh.close = async (...closeArgs) => {
+          atClose.resolve()
+          await resumeClose.promise
+          return origClose(...closeArgs)
+        }
+      }
+      return fh
+    })
+
+    let asyncEntry
+    try {
+      const opening = rt.ledger.openAsync(book)
+      await atClose.promise
+      // drop() runs while fh.close() is suspended after validTail was set true.
+      rt.ledger.drop(book)
+      resumeClose.resolve()
+      asyncEntry = await opening
+    } finally {
+      resumeClose.resolve()
+      restoreOpen()
+    }
+
+    assert.deepEqual(asyncEntry.records, [])
+    assert.equal(rt.ledger.cachedBooks(), 0)
+    assert.equal(rt.ledger.cachedBytes(), 0)
+  }
+})
+
+test('P1-3: initial memory snapshot serializes against in-flight pending/EBUSY write and never freezes uncommitted MEMORY.md', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-p1-3-memory-snap-'))
+  seedLargeHome(home, { segmentCount: 0, topicCount: 0, orphanSnapshots: 0, ledgerBooks: 0 })
+  const ctx = fakeContext()
+  t.after(async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const rt = createRuntime(ctx, { home, memoryReview: false })
+  await rt.load()
+
+  const journalPath = join(home, 'memory', 'journal.jsonl')
+  const memoryPath = join(home, 'memory', 'bots', 'b1', 'MEMORY.md')
+  const pendingFile = join(home, 'memory', 'pending.json')
+  const atJournalWrite = Promise.withResolvers()
+  const releaseJournalFail = Promise.withResolvers()
+  let blockedOnce = false
+  const restoreAppend = patchFsp('appendFile', original => async (path, ...args) => {
+    if (String(path) === journalPath && !blockedOnce) {
+      blockedOnce = true
+      atJournalWrite.resolve()
+      await releaseJournalFail.promise
+      throw Object.assign(new Error('journal busy'), { code: 'EBUSY' })
+    }
+    return original(path, ...args)
+  })
+
+  const rememberTool = rt.teamTools.find(tool => tool.name === 'bot_remember')
+  const preStep = ctx.listeners.get('agent/pre-step').find(listener => /memoryUpdate/.test(String(listener)))
+  assert.ok(rememberTool, 'bot_remember tool must exist')
+  assert.ok(preStep, 'memory agent/pre-step listener must exist')
+
+  let stepResult
+  try {
+    // Trigger a memory write that updates MEMORY.md and then stalls on journal.jsonl with EBUSY.
+    const writePromise = rememberTool.execute(
+      { scope: 'own', text: 'UNCOMMITTED_FACT_MUST_NOT_FREEZE' },
+      { agent: { id: 'b1-live' } },
+    ).catch(() => {})
+
+    await atJournalWrite.promise
+    // Confirm MEMORY.md already contains the uncommitted edit and pending.json is present.
+    assert.match(readFileSync(memoryPath, 'utf8'), /UNCOMMITTED_FACT_MUST_NOT_FREEZE/)
+    assert.equal(existsSync(pendingFile), true)
+
+    // Invoke agent/pre-step while the write is mid-publish; it must serialize behind queued()
+    // and observe the pending change instead of freezing the uncommitted MEMORY.md edit.
+    const stepPromise = preStep(
+      { agent: { id: 'b1-live', session: { deriveMessages: () => [] } } },
+      async () => ({ kind: 'continue', messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }] }),
+    )
+
+    releaseJournalFail.resolve()
+    await writePromise
+    stepResult = await stepPromise
+  } finally {
+    releaseJournalFail.resolve()
+    restoreAppend()
+  }
+
+  const ownSnap = stepResult.messages.find(msg => msg?.source?.kind === OWN_MEMORY_SOURCE)
+  assert.ok(ownSnap, 'expected an own-memory snapshot message')
+  assert.equal(ownSnap.source.pending, true, 'snapshot must be marked pending, not committed')
+  const snapText = ownSnap.content.map(part => part.text ?? '').join('\n')
+  assert.doesNotMatch(snapText, /UNCOMMITTED_FACT_MUST_NOT_FREEZE/)
+})
+
+test('P2-1: pruneSnapshotsAsync() serializes per-sid unlink against concurrent snapshot/seen writes', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-p2-1-prune-seen-'))
+  seedLargeHome(home, { segmentCount: 0, topicCount: 0, orphanSnapshots: 0, ledgerBooks: 0 })
+  const snapshotsDir = join(home, 'memory', 'snapshots')
+  const targetSid = 'race-seen-session'
+  const seenFile = join(snapshotsDir, `${targetSid}.seen`)
+
+  const ctx = fakeContext()
+  t.after(async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const rt = createRuntime(ctx, { home, memoryReview: false })
+  await rt.load()
+  // Wait for startup prune to finish before staging our controlled race.
+  await rt.pruneMemorySnapshotsAsync()
+  writeFileSync(seenFile, '2025-01-01T00:00:00.000Z')
+
+  const atUnlink = Promise.withResolvers()
+  const resumeUnlink = Promise.withResolvers()
+  let paused = false
+  const restoreUnlink = patchFsp('unlink', original => async (path, ...args) => {
+    if (String(path) === seenFile && !paused) {
+      paused = true
+      atUnlink.resolve()
+      await resumeUnlink.promise
+    }
+    return original(path, ...args)
+  })
+
+  const preStep = ctx.listeners.get('agent/pre-step').find(listener => /memoryUpdate/.test(String(listener)))
+  try {
+    const pruning = rt.pruneMemorySnapshotsAsync()
+    await atUnlink.promise
+    // Session becomes live and triggers ownSnapshotAsync -> markSeenAsync while prune's unlink is paused.
+    rt.state.bots.b1.tasks = [{ id: 't-seen', sessionId: targetSid, status: 'running' }]
+    rt.save()
+    const stepPromise = preStep(
+      { agent: { id: targetSid, session: { deriveMessages: () => [] } } },
+      async () => ({ kind: 'continue', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }] }),
+    )
+    resumeUnlink.resolve()
+    await Promise.all([pruning, stepPromise])
+  } finally {
+    resumeUnlink.resolve()
+    restoreUnlink()
+  }
+
+  // Because markSeenAsync serialized behind prune's per-stem queue, the fresh `.seen` file survives.
+  assert.equal(existsSync(seenFile), true)
+  assert.notEqual(readFileSync(seenFile, 'utf8').trim(), '2025-01-01T00:00:00.000Z')
 })
