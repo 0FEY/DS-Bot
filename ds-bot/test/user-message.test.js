@@ -143,7 +143,7 @@ test('attachments, references and skills go to the host as it draws them itself'
     attachments: [{ type: 'image', image: { attachment: image } }, { type: 'file', file }],
     extraBlocks: [extra],
   })
-  assert.deepEqual(JSON.parse(JSON.stringify(input.facts)), { sessionLabels: ['Docs'], skillNames: ['pdf'] })
+  assert.deepEqual(JSON.parse(JSON.stringify(input.facts)), { sessionLabels: ['Docs'], skillNames: ['pdf'], botMentionTime: props.node.data.time })
   assert.equal(input.loadImage, props.loadImage)
   assert.equal(input.interactive, true)
   assert.match(words(find(tree, node => node.props?.className === 'bt-urefs')[0]), /Docs/)
@@ -151,18 +151,11 @@ test('attachments, references and skills go to the host as it draws them itself'
 
 test('text blocks join as the host joins them, and no facts are made up', () => {
   fresh()
-  const { props, drawn } = hostProps([{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }])
+  const { props, drawn } = hostProps([{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }], { data: { time: undefined } })
   render(current, props)
   const { input } = drawn[0]
   assert.equal(input.content.text, 'ab')
   assert.deepEqual(JSON.parse(JSON.stringify(input.facts)), {})
-})
-
-test('the DSH user-text rules receive the original message time', () => {
-  fresh()
-  const { props, drawn } = hostProps([{ type: 'text', text: '@Writer hello' }], { data: { time: 1000 } })
-  render(current, props)
-  assert.equal(drawn[0].input.facts.botMentionTime, 1000)
 })
 
 test('the shell keeps the time, the copy of the whole text and the steering mark', () => {
