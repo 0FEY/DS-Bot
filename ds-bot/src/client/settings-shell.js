@@ -295,6 +295,7 @@ export function SettingsShell(props) {
 export function settingsPlace(id) {
   if (id === 'general') return ['general']
   if (id === 'models') return ['models']
+  if (id === 'account') return ['account']
   return ['dsh', id]
 }
 

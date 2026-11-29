@@ -3146,5 +3146,9 @@ const HOST_ZH = {
   "Confirm sign out": "确认退出登录",
   "Could not sign in": "登录失败",
   "Managed in Models": "在模型设置中管理",
+  "Engine diagnostics": "引擎诊断",
+  "Credential name": "凭据名称",
+  "Custom endpoint": "自定义端点",
+  "Enter letters, numbers, and underscores only": "只能输入字母、数字和下划线",
 }
 Object.assign(ZH, HOST_ZH)

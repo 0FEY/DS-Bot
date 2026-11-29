@@ -3197,7 +3197,11 @@ var init_zh = __esm({
       "Signed in to DeepSeek": "已登录 DeepSeek",
       "Confirm sign out": "确认退出登录",
       "Could not sign in": "登录失败",
-      "Managed in Models": "在模型设置中管理"
+      "Managed in Models": "在模型设置中管理",
+      "Engine diagnostics": "引擎诊断",
+      "Credential name": "凭据名称",
+      "Custom endpoint": "自定义端点",
+      "Enter letters, numbers, and underscores only": "只能输入字母、数字和下划线"
     };
     Object.assign(ZH, HOST_ZH);
   }
@@ -6309,7 +6313,11 @@ var init_ja = __esm({
       "Signed in to DeepSeek": "DeepSeek にログイン済み",
       "Confirm sign out": "ログアウトを確認",
       "Could not sign in": "ログインできませんでした",
-      "Managed in Models": "モデル設定で管理"
+      "Managed in Models": "モデル設定で管理",
+      "Engine diagnostics": "エンジン診断",
+      "Credential name": "認証情報名",
+      "Custom endpoint": "カスタムエンドポイント",
+      "Enter letters, numbers, and underscores only": "英数字とアンダースコアのみ入力してください"
     };
     HOST_ERRORS_JA = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "これらの外観設定はこのコンピューターでのみ変更できます: $1"],
@@ -10093,7 +10101,11 @@ var init_ko = __esm({
       "Signed in to DeepSeek": "DeepSeek에 로그인됨",
       "Confirm sign out": "로그아웃 확인",
       "Could not sign in": "로그인할 수 없습니다",
-      "Managed in Models": "모델 설정에서 관리됨"
+      "Managed in Models": "모델 설정에서 관리됨",
+      "Engine diagnostics": "엔진 진단",
+      "Credential name": "자격 증명 이름",
+      "Custom endpoint": "사용자 지정 엔드포인트",
+      "Enter letters, numbers, and underscores only": "영문자, 숫자, 밑줄만 입력하세요"
     };
     HOST_ERRORS_KO = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "이러한 모양 설정은 이 컴퓨터에서만 변경할 수 있습니다: $1"],
@@ -13878,7 +13890,11 @@ var init_es = __esm({
       "Signed in to DeepSeek": "Sesión iniciada en DeepSeek",
       "Confirm sign out": "Confirmar cierre de sesión",
       "Could not sign in": "No se pudo iniciar sesión",
-      "Managed in Models": "Gestionado en Modelos"
+      "Managed in Models": "Gestionado en Modelos",
+      "Engine diagnostics": "Diagnóstico del motor",
+      "Credential name": "Nombre de credencial",
+      "Custom endpoint": "Endpoint personalizado",
+      "Enter letters, numbers, and underscores only": "Usa solo letras, números y guiones bajos"
     };
     HOST_ERRORS_ES = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Estos ajustes de apariencia solo se pueden cambiar en este ordenador: $1"],
@@ -17619,7 +17635,11 @@ var init_fr = __esm({
       "Signed in to DeepSeek": "Connecté à DeepSeek",
       "Confirm sign out": "Confirmer la déconnexion",
       "Could not sign in": "Impossible de se connecter",
-      "Managed in Models": "Géré dans Modèles"
+      "Managed in Models": "Géré dans Modèles",
+      "Engine diagnostics": "Diagnostics du moteur",
+      "Credential name": "Nom de l’identifiant",
+      "Custom endpoint": "Point de terminaison personnalisé",
+      "Enter letters, numbers, and underscores only": "Utilisez uniquement des lettres, des chiffres et des underscores"
     };
     HOST_ERRORS_FR = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Ces réglages d’apparence ne peuvent être modifiés que sur cet ordinateur : $1"],
@@ -21403,7 +21423,11 @@ var init_de = __esm({
       "Signed in to DeepSeek": "Bei DeepSeek angemeldet",
       "Confirm sign out": "Abmelden bestätigen",
       "Could not sign in": "Anmeldung fehlgeschlagen",
-      "Managed in Models": "In Modellen verwaltet"
+      "Managed in Models": "In Modellen verwaltet",
+      "Engine diagnostics": "Engine-Diagnose",
+      "Credential name": "Name der Zugangsdaten",
+      "Custom endpoint": "Benutzerdefinierter Endpunkt",
+      "Enter letters, numbers, and underscores only": "Nur Buchstaben, Ziffern und Unterstriche eingeben"
     };
     HOST_ERRORS_DE = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Diese Darstellungseinstellungen können nur auf diesem Computer geändert werden: $1"],
@@ -61498,7 +61522,7 @@ function InstalledSummary({ plugins, count, onClick }) {
     (0, import_react66.createElement)(ChevronRightIcon)
   );
 }
-function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFilter = null, openEnginePlugins = null, ownWindow = Boolean(globalThis.dsBotApp) }) {
+function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFilter = null, openEnginePlugins = null, engineDiagnostics = null, ownWindow = Boolean(globalThis.dsBotApp) }) {
   const [view, setView] = (0, import_react66.useState)(null);
   const [loading, setLoading] = (0, import_react66.useState)(true);
   const [error, setError] = (0, import_react66.useState)("");
@@ -62012,7 +62036,8 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
         )
       ) : null,
       !showBrowserSection && generalInstalled.length === 0 && visibleDiscover.length === 0 ? (0, import_react66.createElement)("p", { key: "empty", className: "bt-plg-empty" }, t("No matching plugins")) : null
-    ]
+    ],
+    engineDiagnostics
   );
 }
 
@@ -63837,6 +63862,7 @@ function OverviewPage({ roster, actions, run: run2, icons, hasProviders, needsMo
 var import_react73 = require("react");
 var SEARCH_ENTRIES = [
   { id: "overview", label: "Overview", group: "Overview", page: "overview", icon: "overview", keywords: "home status summary 概览 首页 状态" },
+  { id: "account", label: "Account", group: "Account", page: "account", icon: "account", keywords: "account profile login sign in sign out sync billing balance top up api keys deepseek 账户 账号 登录 退出 个人资料 余额 账单 充值" },
   { id: "general", label: "General", group: "General", page: "general", icon: "general", keywords: "basics language workspace 语言 工作区" },
   { id: "default-model", label: "Default model", group: "General", page: "general", icon: "general", keywords: "new bots model 默认模型" },
   { id: "enter-send", label: "Enter sends message", group: "General", page: "general", icon: "general", keywords: "input keyboard enter 回车 发送" },
@@ -63861,9 +63887,10 @@ var SEARCH_ENTRIES = [
   { id: "api", label: "API", group: "Connect", page: "api", icon: "api", keywords: "token port client external agent mcp api 端口 令牌" },
   { id: "computer", label: "Computer use", group: "Tools", page: "computer", icon: "computer", keywords: "screen accessibility mouse keyboard desktop 电脑操控 屏幕 辅助功能" },
   { id: "browser", label: "Browser", group: "Tools", page: "browser", icon: "browser", keywords: "grants site web interactive cookies import login 浏览器 权限 网站 导入 登录" },
+  { id: "web-search", label: "Web search", group: "Tools", page: "web-search", icon: "web-search", keywords: "web search fetch provider billing deepseek search api credential 联网搜索 网页搜索 搜索引擎 抓取 计费 凭据" },
   { id: "capabilities", label: "Capabilities", group: "Tools", page: "capabilities", icon: "capabilities", keywords: "shared mcp skill pack 能力 技能 包" },
   { id: "secrets", label: "Secrets", group: "Tools", page: "secrets", icon: "secrets", keywords: "encrypt passphrase password keys 密钥 加密 口令" },
-  { id: "plugins", label: "Plugins", group: "Plugins", page: "plugins", icon: "plugins", keywords: "plugin extension browser ego playwright mcp registry catalog web search shell bash agent loop 插件 扩展 浏览器 市场 仓库 网页搜索 命令执行 运行" },
+  { id: "plugins", label: "Plugins", group: "Plugins", page: "plugins", icon: "plugins", keywords: "plugin extension browser ego playwright mcp registry catalog diagnostics shell bash agent loop 插件 扩展 浏览器 市场 仓库 诊断 命令执行 运行" },
   { id: "usage", label: "Usage", group: "Usage", page: "usage", icon: "usage", keywords: "tokens cost stats chart 用量 统计 消耗" },
   { id: "about", label: "About DS Bot", group: "About DS Bot", page: "about", icon: "about", keywords: "version update auto-update automatic release github guide walkthrough 关于 版本 更新 自动更新 引导" },
   { id: "privacy", label: "Privacy", group: "About DS Bot", page: "privacy", icon: "privacy", keywords: "telemetry analytics usage crash bug error log dsh session log opt out 隐私 遥测 统计 崩溃 错误 日志 数据 关闭" },
@@ -63876,12 +63903,18 @@ var DSH_KEYWORDS = {
   "archived-sessions": "archived sessions history chats archive restore 归档 会话 历史 聊天 恢复"
 };
 var ENGINE_PLUGIN_SEARCH_ENTRIES = [
-  { id: "engine:plugins", label: "Engine plugins", page: "plugins", target: "dsh", icon: "plugins", keywords: "engine plugins bundles extensions install inventory global session 插件 扩展 安装 引擎插件 插件列表 全局插件 会话插件" },
-  { id: "engine:web-search", label: "Web search", page: "plugins", target: "dsh:web-search", icon: "browser", keywords: "web search fetch provider billing deepseek search api 网页搜索 搜索引擎 抓取 计费" },
-  { id: "engine:shell", label: "Shell", page: "plugins", target: "dsh:shell", icon: "local-agents", keywords: "shell bash powershell sandbox timeout cwd working directory 命令执行 终端 沙箱 超时" },
-  { id: "engine:agent-loop", label: "Agent loop", page: "plugins", target: "dsh:agent-loop", icon: "models", keywords: "agent loop max parallel tool calls turns 智能体 运行 循环 并行 工具调用" },
-  { id: "engine:default-model", label: "Default model", page: "plugins", target: "dsh:default-model", icon: "models", keywords: "agent default model provider reasoning effort 默认模型 提供方 推理强度" },
-  { id: "engine:subagent", label: "Subagents", page: "plugins", target: "dsh:subagent", icon: "bot-models", surfaceMode: "agent", keywords: "subagents subagent max depth active models 子代理 子智能体 深度" }
+  { id: "engine:plugins", label: "Engine plugins", page: "plugins", target: "dsh", icon: "plugins", keywords: "engine plugins bundles extensions install 引擎插件 插件 扩展 安装" },
+  { id: "engine:web-search", label: "Web search", page: "plugins", target: "dsh:web-search", icon: "browser", legacyWebSearch: true, keywords: "web search fetch provider billing deepseek search api 联网搜索 网页搜索 搜索引擎 抓取 计费" },
+  { id: "engine:shell", label: "Shell", page: "plugins", target: "dsh:shell", icon: "local-agents", legacyDiag: true, keywords: "shell bash powershell sandbox timeout cwd working directory 命令执行 终端 沙箱 超时" },
+  { id: "engine:agent-loop", label: "Agent loop", page: "plugins", target: "dsh:agent-loop", icon: "models", legacyDiag: true, keywords: "agent loop max parallel tool calls turns 智能体 运行 循环 并行 工具调用" },
+  { id: "engine:subagent", label: "Subagents", page: "plugins", target: "dsh:subagent", icon: "bot-models", legacyDiag: true, surfaceMode: "agent", keywords: "subagents subagent max depth active models 子代理 子智能体 深度" }
+];
+var ENGINE_DIAGNOSTICS_SEARCH_ENTRIES = [
+  { id: "engine:diagnostics", label: "Engine diagnostics", page: "plugins", target: "diagnostics", icon: "plugins", keywords: "engine diagnostics advanced shell agent loop inventory plugin list session global 引擎诊断 高级 诊断 参数 插件列表 全局插件 会话插件" },
+  { id: "engine:plugin-inventory", label: "Plugin list", page: "plugins", target: "diagnostics:inventory", icon: "plugins", keywords: "plugin list inventory session global preset module entry id runtime 插件列表 清单 会话插件 全局插件 预设 模块" },
+  { id: "engine:shell", label: "Shell", page: "plugins", target: "diagnostics:shell", icon: "local-agents", keywords: "shell bash powershell sandbox timeout spill output cwd working directory 命令执行 终端 沙箱 超时" },
+  { id: "engine:agent-loop", label: "Agent loop", page: "plugins", target: "diagnostics:agent-loop", icon: "models", keywords: "agent loop max parallel tool calls turns 智能体 运行 循环 并行 工具调用" },
+  { id: "engine:subagent", label: "Subagents", page: "plugins", target: "diagnostics:subagent", icon: "bot-models", surfaceMode: "agent", keywords: "subagents subagent max depth active models 子代理 子智能体 深度" }
 ];
 var ENGINE_MODELS_SEARCH_ENTRY = {
   id: "engine:models",
@@ -63923,15 +63956,24 @@ function searchHits(query, { roster, extra = [], dsh = null, pageAvailable = () 
   const dshSections = dsh?.sections ?? [];
   const hasDshPlugins = dshSections.some((row) => row?.id === "plugins");
   const hasDshModels = dshSections.some((row) => row?.id === "models");
+  const hasWebSearch = dshSections.some((row) => row?.id === "web-search");
+  const hasEngineDiagnostics = dshSections.some((row) => row?.id === "engine-diagnostics");
   const supportsPluginSubTarget = Boolean(dsh?.pluginSubTarget || dsh?.ownWindow);
   const surfaceMode = dsh?.surfaceMode ?? "bot";
   const engineEntries = [
-    ...hasDshPlugins && pageAvailable("plugins") ? ENGINE_PLUGIN_SEARCH_ENTRIES.filter((entry) => (entry.target === "dsh" || supportsPluginSubTarget) && (!entry.surfaceMode || entry.surfaceMode === surfaceMode)).map((entry) => ({
+    ...hasDshPlugins && pageAvailable("plugins") ? ENGINE_PLUGIN_SEARCH_ENTRIES.filter((entry) => (entry.target === "dsh" || supportsPluginSubTarget) && (!entry.legacyWebSearch || !hasWebSearch) && (!entry.legacyDiag || !hasEngineDiagnostics) && (!entry.surfaceMode || entry.surfaceMode === surfaceMode)).map((entry) => ({
       ...entry,
       kind: "setting",
       title: t(entry.label),
       meta: t("Engine"),
       haystack: `${entry.label} ${t(entry.label)} dsh engine ${t("Engine")} ${entry.keywords}`.toLowerCase()
+    })) : [],
+    ...hasEngineDiagnostics && pageAvailable("plugins") ? ENGINE_DIAGNOSTICS_SEARCH_ENTRIES.filter((entry) => !entry.surfaceMode || entry.surfaceMode === surfaceMode).map((entry) => ({
+      ...entry,
+      kind: "setting",
+      title: t(entry.label),
+      meta: t("Plugins"),
+      haystack: `${entry.label} ${t(entry.label)} plugins advanced ${t("Plugins")} ${t("Advanced")} ${entry.keywords}`.toLowerCase()
     })) : [],
     ...hasDshModels && pageAvailable("models") ? [{
       ...ENGINE_MODELS_SEARCH_ENTRY,
@@ -65473,6 +65515,7 @@ var import_react76 = require("react");
 var isMac2 = () => typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? navigator.userAgent ?? "");
 var NAV_GROUPS = [
   { id: "overview", label: "Overview", icon: "overview", pages: [["overview", "Overview"]], section: "top" },
+  { id: "account", label: "Account", icon: "account", pages: [["account", "Account"]], section: "main" },
   { id: "general", label: "General", icon: "general", pages: [["general", "General"], ["shortcuts", "Shortcuts"]], section: "main" },
   { id: "appearance", label: "Appearance", icon: "appearance", pages: [["appearance", "Appearance"]], section: "main" },
   {
@@ -65500,7 +65543,7 @@ var NAV_GROUPS = [
     id: "tools",
     label: "Tools",
     icon: "capabilities",
-    pages: [["computer", "Computer use"], ["browser", "Browser"], ["capabilities", "Capabilities"], ["secrets", "Secrets"]],
+    pages: [["computer", "Computer use"], ["browser", "Browser"], ["web-search", "Web search"], ["capabilities", "Capabilities"], ["secrets", "Secrets"]],
     section: "main"
   },
   { id: "plugins", label: "Plugins", icon: "plugins", pages: [["plugins", "Plugins"]], section: "main" },
@@ -65514,7 +65557,8 @@ var NAV_GROUPS = [
   }
 ];
 var GROUP_ALIASES = { team: "bots", connect: "connectors", tools: "computer", guide: "overview" };
-var MERGED_SECTIONS = /* @__PURE__ */ new Set(["general", "models", "plugins"]);
+var MERGED_SECTIONS = /* @__PURE__ */ new Set(["general", "models", "plugins", "web-search", "engine-diagnostics", "account"]);
+var DIAGNOSTIC_TARGETS = /* @__PURE__ */ new Set(["shell", "agent-loop", "subagent", "inventory"]);
 var LOOK_ITEMS = ["appearance", "font-size"];
 var BASIC_ITEMS = ["language", "composer-enter"];
 var PRIVACY_ITEMS = ["session-log-deepseek"];
@@ -65527,7 +65571,7 @@ var dshItem = (dsh, id) => (0, import_react76.createElement)(
   { key: id, className: "bt-dsh-item", "data-item": id },
   dsh.preferences && PREFERENCE_ITEMS.has(id) ? (0, import_react76.createElement)(SettingsPreferences, { id, preferences: dsh.preferences }) : dsh.renderSlot("settings.general.item", {}, { only: id })
 );
-var PAGE_ICONS = { ...SETTINGS_ICONS, overview: OverviewIcon, shortcuts: KeyboardIcon, appearance: PaletteIcon, models: SlidersIcon, "bot-models": LayersIcon, "local-agents": TerminalIcon, connectors: ConnectorIcon, im: SendIcon, phone: PhoneIcon, api: ApiIcon, capabilities: BlocksIcon, "deepseek-services": WaveIcon, browser: GlobeIcon, plugins: PuzzleIcon, computer: MonitorIcon, schedules: ClockIcon, secrets: KeyIcon, privacy: ShieldIcon, feedback: FeedbackIcon, about: InfoIcon };
+var PAGE_ICONS = { ...SETTINGS_ICONS, overview: OverviewIcon, account: PersonIcon, shortcuts: KeyboardIcon, appearance: PaletteIcon, models: SlidersIcon, "bot-models": LayersIcon, "local-agents": TerminalIcon, connectors: ConnectorIcon, im: SendIcon, phone: PhoneIcon, api: ApiIcon, capabilities: BlocksIcon, "deepseek-services": WaveIcon, browser: GlobeIcon, "web-search": SearchIcon, plugins: PuzzleIcon, computer: MonitorIcon, schedules: ClockIcon, secrets: KeyIcon, privacy: ShieldIcon, feedback: FeedbackIcon, about: InfoIcon };
 var MEMORY_SIZES = [
   { scope: "group", label: "Group memory size", size: 12e3 },
   { scope: "bot", label: "Bot memory size", size: 8e3 },
@@ -65987,20 +66031,29 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
   const hasProviders = actions.providers !== void 0;
   const hasServices = actions.deepseekServices !== void 0;
   const hasSurface = typeof actions.setSurface === "function";
+  const hasAccount = hasSection(dsh, "account");
+  const hasWebSearch = hasSection(dsh, "web-search");
+  const hasEngineDiagnostics = hasSection(dsh, "engine-diagnostics");
   const ownWindow = dsh?.ownWindow ?? dsh === void 0;
-  const pageAvailable = (key) => (key !== "models" || actions.providers !== void 0) && (key !== "deepseek-services" || actions.deepseekServices !== void 0) && (key !== "shortcuts" || ownWindow);
+  const pageAvailable = (key) => (key !== "models" || actions.providers !== void 0) && (key !== "deepseek-services" || actions.deepseekServices !== void 0) && (key !== "account" || hasAccount) && (key !== "web-search" || hasWebSearch) && (key !== "shortcuts" || ownWindow);
   const groups = (0, import_react76.useMemo)(() => NAV_GROUPS.map((group) => ({
     ...group,
     pages: group.pages.filter(([key]) => pageAvailable(key))
-  })).filter((group) => group.pages.length > 0), [hasProviders, hasServices, ownWindow]);
+  })).filter((group) => group.pages.length > 0), [hasProviders, hasServices, hasAccount, hasWebSearch, ownWindow]);
   const extra = dshPages(dsh);
   const [rawSectionId, rawSubTarget] = typeof id === "string" && (page === "dsh" || page === "plugins") ? id.split(":", 2) : [id, void 0];
-  const legacyEnginePlugins = page === "dsh" && rawSectionId === "plugins" && hasSection(dsh, "plugins");
-  const resolvedPage = legacyEnginePlugins ? "plugins" : GROUP_ALIASES[page] ?? (page === "models" && !hasProviders ? "bot-models" : page);
-  const [sectionId, subTarget] = legacyEnginePlugins || resolvedPage === "plugins" && rawSectionId === "dsh" ? ["plugins", rawSubTarget] : [rawSectionId, rawSubTarget];
+  const legacyAccount = hasAccount && page === "dsh" && rawSectionId === "account";
+  const legacyWebSearch = hasWebSearch && (page === "dsh" && (rawSectionId === "web-search" || rawSectionId === "plugins" && rawSubTarget === "web-search") || page === "plugins" && rawSectionId === "dsh" && rawSubTarget === "web-search");
+  const directDiag = hasEngineDiagnostics && page === "plugins" && rawSectionId === "diagnostics";
+  const legacyDiag = hasEngineDiagnostics && (page === "plugins" && rawSectionId === "dsh" && DIAGNOSTIC_TARGETS.has(rawSubTarget) || page === "dsh" && rawSectionId === "plugins" && DIAGNOSTIC_TARGETS.has(rawSubTarget));
+  const isDiagRoute = directDiag || legacyDiag;
+  const diagSubTarget = isDiagRoute ? rawSubTarget ?? "" : null;
+  const legacyEnginePlugins = !legacyWebSearch && !legacyDiag && page === "dsh" && rawSectionId === "plugins" && hasSection(dsh, "plugins");
+  const resolvedPage = legacyAccount ? "account" : legacyWebSearch ? "web-search" : legacyEnginePlugins || legacyDiag ? "plugins" : GROUP_ALIASES[page] ?? (page === "models" && !hasProviders ? "bot-models" : page);
+  const [sectionId, subTarget] = legacyEnginePlugins || resolvedPage === "plugins" && rawSectionId === "dsh" && !legacyDiag ? ["plugins", rawSubTarget] : [rawSectionId, rawSubTarget];
   const section = resolvedPage === "dsh" ? extra.find((row) => row.id === sectionId) : void 0;
   const advanced = resolvedPage === "models" && id === "advanced" && hasSection(dsh, "models");
-  const enginePlugins = (legacyEnginePlugins || resolvedPage === "plugins" && rawSectionId === "dsh") && hasSection(dsh, "plugins");
+  const enginePlugins = (legacyEnginePlugins || resolvedPage === "plugins" && rawSectionId === "dsh" && !legacyDiag) && hasSection(dsh, "plugins");
   const validPage = groups.some((group) => group.pages.some(([key]) => key === resolvedPage));
   const shown = section ? "dsh" : validPage ? resolvedPage : "overview";
   const creatingBot = shown === "bots" && id === "new";
@@ -66088,6 +66141,40 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     const top = key === partKeys[0] ? 0 : target.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
     box.scrollTo?.({ top: Math.max(0, top), behavior: smooth && !reducedMotion2() ? "smooth" : "auto" });
   };
+  const diagOpenToken = isDiagRoute ? jump + 1 : 0;
+  (0, import_react76.useEffect)(() => {
+    if (shown !== "plugins" || enginePlugins || !isDiagRoute) return void 0;
+    let stopped = false;
+    const scrollToDiag = () => {
+      if (stopped) return;
+      const box3 = dialogRef.current?.querySelector?.(".bt-settings-scroll");
+      const target = (diagSubTarget ? box3?.querySelector?.(`[data-diagnostic-item="${diagSubTarget}"]`) : null) ?? box3?.querySelector?.("[data-engine-diagnostics]");
+      if (!box3 || !target) return;
+      const top = target.getBoundingClientRect().top - box3.getBoundingClientRect().top + box3.scrollTop - 16;
+      box3.scrollTo?.({ top: Math.max(0, top), behavior: "auto" });
+    };
+    const frame3 = typeof requestAnimationFrame === "function" ? requestAnimationFrame(scrollToDiag) : 0;
+    const later = setTimeout(scrollToDiag, 350);
+    let observer2 = null;
+    let stopObserve = 0;
+    const box = dialogRef.current?.querySelector?.(".bt-settings-scroll");
+    if (box && typeof ResizeObserver === "function") {
+      observer2 = new ResizeObserver(scrollToDiag);
+      if (box.firstElementChild) observer2.observe(box.firstElementChild);
+      else observer2.observe(box);
+      stopObserve = setTimeout(() => {
+        observer2?.disconnect();
+        observer2 = null;
+      }, 2500);
+    }
+    return () => {
+      stopped = true;
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame3);
+      clearTimeout(later);
+      clearTimeout(stopObserve);
+      observer2?.disconnect();
+    };
+  }, [shown, enginePlugins, isDiagRoute, diagSubTarget, diagOpenToken]);
   (0, import_react76.useEffect)(() => {
     if (shown !== "general" || advancedToken === 0 || !pendingAdvancedScroll.current) return void 0;
     userScrolled.current = false;
@@ -66310,7 +66397,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
           Switch,
           Segmented,
           readOnly: Boolean(roster?.readOnly),
-          onOpenWebSearch: hasSection(dsh, "plugins") ? () => actions.openSettings("plugins", "dsh:web-search") : void 0,
+          onOpenWebSearch: hasWebSearch ? () => actions.openSettings("web-search") : hasSection(dsh, "plugins") ? () => actions.openSettings("plugins", "dsh:web-search") : void 0,
           openEnginePlugins: hasSection(dsh, "plugins") ? () => actions.openSettings("plugins", "dsh") : null
         });
       case "bots":
@@ -66331,6 +66418,8 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
         return (0, import_react76.createElement)(ComputerPage, { roster, actions, run: run2, Section: SetSection, Row: SetRow, Switch });
       case "browser":
         return (0, import_react76.createElement)(BrowserPage, { roster, actions, run: run2, Section: SetSection, Row: SetRow });
+      case "web-search":
+        return hasWebSearch ? dsh.renderSlot("settings.section", { close }, { only: "web-search" }) : null;
       case "capabilities":
         return (0, import_react76.createElement)(CapabilitiesPage, { roster, actions, run: run2 });
       case "secrets":
@@ -66408,16 +66497,26 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
           narrow: narrowNav,
           keyMissing
         }) : null,
+        shown === "account" && hasAccount ? (0, import_react76.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, openModels: () => actions.openSettings("models") }, { only: "account" })) : null,
         shown === "general" ? (0, import_react76.createElement)(GeneralPage, { roster, actions, run: run2, dsh, openAdvanced: advancedToken }) : null,
         shown === "appearance" ? (0, import_react76.createElement)(AppearancePage, { roster, actions, run: run2, Section: SetSection, Row: SetRow, Choice: Choice2, Switch, ownWindow: dsh?.ownWindow ?? dsh === void 0, dshRows: lookRows(dsh) }) : null,
-        shown === "plugins" && !enginePlugins ? (0, import_react76.createElement)(PluginsPage, { roster, actions, Section: SetSection, Row: SetRow, initialFilter: id === "browser" ? "browser" : null, ownWindow: dsh?.ownWindow, openEnginePlugins: hasSection(dsh, "plugins") ? () => actions.openSettings("plugins", "dsh") : null }) : null,
+        shown === "plugins" && !enginePlugins ? (0, import_react76.createElement)(PluginsPage, {
+          roster,
+          actions,
+          Section: SetSection,
+          Row: SetRow,
+          initialFilter: id === "browser" ? "browser" : null,
+          ownWindow: dsh?.ownWindow,
+          openEnginePlugins: hasSection(dsh, "plugins") ? () => actions.openSettings("plugins", "dsh") : null,
+          engineDiagnostics: hasEngineDiagnostics ? dsh.renderSlot("settings.section", { close, subTarget: diagSubTarget, openToken: diagOpenToken }, { only: "engine-diagnostics" }) : null
+        }) : null,
         enginePlugins ? (0, import_react76.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, subTarget, jump }, { only: "plugins" })) : null,
         advanced ? (0, import_react76.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close }, { only: "models" })) : null,
         section ? (0, import_react76.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, subTarget, openModels: () => actions.openSettings("models") }, { only: section.id })) : null,
         creatingBot ? (0, import_react76.createElement)("div", { className: "bt-settings-form" }, (0, import_react76.createElement)(CreateBot, { roster, actions, inline: true, onBack: () => actions.openSettings("bots"), onCreated: (created) => actions.openSettings("bots", created.id) })) : null,
         bot ? (0, import_react76.createElement)("div", { className: "bt-settings-form" }, (0, import_react76.createElement)(BotSettingsForm, { key: bot.id, bot, roster, actions, run: run2 })) : null,
         room2 ? (0, import_react76.createElement)("div", { className: "bt-settings-form" }, (0, import_react76.createElement)(GroupSettingsForm, { key: room2.id, room: room2, roster, actions, run: run2 })) : null,
-        !parts && !atHome && !bot && !creatingBot && !room2 && !advanced && !enginePlugins && !section && !["general", "appearance", "plugins", "usage"].includes(shown) ? partPage(shown) : null
+        !parts && !atHome && !bot && !creatingBot && !room2 && !advanced && !enginePlugins && !section && !["account", "general", "appearance", "plugins", "usage"].includes(shown) ? partPage(shown) : null
       )
     );
   };
@@ -68160,6 +68259,7 @@ function SettingsShell(props) {
 function settingsPlace(id) {
   if (id === "general") return ["general"];
   if (id === "models") return ["models"];
+  if (id === "account") return ["account"];
   return ["dsh", id];
 }
 function transitionText(from, to, unknown) {

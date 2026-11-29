@@ -337,7 +337,8 @@ test('SettingsDialog opens on Overview, lists 10 nav groups, and switches discre
     assert.ok(primaryPicker, 'Primary tile selector appears when multiple Main Bots are selected')
     assert.equal(primaryPicker.props['data-value'], 'chief')
 
-    // Deep-linking `dsh` with `plugins:web-search` routes into `Plugins → Engine plugins` and forwards `subTarget: 'web-search'`.
+    // Deep-linking `dsh` with `plugins:web-search` falls back to `Plugins → Engine plugins` when no dedicated `web-search` slot exists,
+    // and routes directly to `Tools → Web search` when Desktop registers `web-search` + `engine-diagnostics`.
     const slotCalls = []
     const dshStub = {
       sections: [{ id: 'plugins', label: 'Plugins' }],
@@ -350,6 +351,60 @@ test('SettingsDialog opens on Overview, lists 10 nav groups, and switches discre
     const sectionCall = slotCalls.find(c => c.name === 'settings.section')
     assert.equal(sectionCall.opts.only, 'plugins')
     assert.equal(sectionCall.props.subTarget, 'web-search')
+
+    const desktopSlotCalls = []
+    const desktopDshStub = {
+      ownWindow: true,
+      pluginSubTarget: true,
+      sections: [
+        { id: 'account', label: 'Account' },
+        { id: 'web-search', label: 'Web search' },
+        { id: 'plugins', label: 'Plugins' },
+        { id: 'engine-diagnostics', label: 'Engine diagnostics' },
+        { id: 'agent-presets', label: 'Agent presets' },
+      ],
+      items: [],
+      renderSlot: (name, props, opts) => { desktopSlotCalls.push({ name, props, opts }); return null },
+    }
+    const accountTree = renderPage('account', null, { dsh: desktopDshStub })
+    const accountNavLabels = findAll(
+      findAll(accountTree, n => n.type === 'nav' && n.props?.className === 'bt-settings-nav')[0],
+      n => n.props?.className === 'bt-settings-label',
+    ).map(textOf)
+    assert.deepEqual(accountNavLabels.slice(0, 3), ['Overview', 'Account', 'General'])
+    assert.deepEqual(accountNavLabels.slice(-2), ['Agent presets', 'About DS Bot'])
+    assert.equal(textOf(findAll(accountTree, n => n.type === 'h2')[0]), 'Account')
+    const accountCall = desktopSlotCalls.find(c => c.name === 'settings.section' && c.opts.only === 'account')
+    assert.ok(accountCall, 'Account renders its settings.section slot')
+    assert.equal(typeof accountCall.props.openModels, 'function', 'Account passes openModels callback')
+
+    desktopSlotCalls.length = 0
+    const legacyAccountTree = renderPage('dsh', 'account', { dsh: desktopDshStub })
+    assert.equal(textOf(findAll(legacyAccountTree, n => n.type === 'h2')[0]), 'Account')
+    assert.ok(desktopSlotCalls.some(c => c.name === 'settings.section' && c.opts.only === 'account'))
+
+    desktopSlotCalls.length = 0
+    const toolsTree = renderPage('dsh', 'plugins:web-search', { dsh: desktopDshStub })
+    assert.equal(textOf(findAll(toolsTree, n => n.type === 'h2')[0]), 'Tools')
+    assert.deepEqual(
+      findAll(anchorsOf(toolsTree), n => n.type === 'button').map(textOf),
+      ['Computer use', 'Browser', 'Web search', 'Capabilities', 'Secrets'],
+    )
+    assert.ok(desktopSlotCalls.some(c => c.name === 'settings.section' && c.opts.only === 'web-search'))
+
+    desktopSlotCalls.length = 0
+    const diagTree = renderPage('plugins', 'diagnostics:shell', { dsh: desktopDshStub })
+    assert.equal(textOf(findAll(diagTree, n => n.type === 'h2')[0]), 'Plugins')
+    const diagCall = desktopSlotCalls.find(c => c.name === 'settings.section' && c.opts.only === 'engine-diagnostics')
+    assert.ok(diagCall, 'Plugins renders engine-diagnostics slot')
+    assert.equal(diagCall.props.subTarget, 'shell')
+    assert.ok(diagCall.props.openToken > 0, 'diagnostics deep link opens Engine diagnostics')
+
+    desktopSlotCalls.length = 0
+    const legacyDiagTree = renderPage('dsh', 'plugins:agent-loop', { dsh: desktopDshStub })
+    assert.equal(textOf(findAll(legacyDiagTree, n => n.type === 'h2')[0]), 'Plugins')
+    const legacyDiagCall = desktopSlotCalls.find(c => c.name === 'settings.section' && c.opts.only === 'engine-diagnostics')
+    assert.equal(legacyDiagCall?.props?.subTarget, 'agent-loop')
 
     // A drilled-down Bot hides the anchors and leads back to Bots.
     const botDetail = renderPage('bots', 'chief')
@@ -1287,6 +1342,55 @@ test('searchHits indexes Engine settings subpages when DSH plugins/models sectio
 
   const advModelsHits = searchHits('advanced settings', { roster, extra, dsh: dshAgent })
   assert.ok(advModelsHits.some(h => h.page === 'models' && h.target === 'advanced'), 'Advanced models indexed when dsh models section exists')
+
+  const dshDesktop = {
+    ownWindow: true,
+    pluginSubTarget: true,
+    surfaceMode: 'bot',
+    sections: [
+      { id: 'account', label: 'Account' },
+      { id: 'web-search', label: 'Web search' },
+      { id: 'plugins', label: 'Plugins' },
+      { id: 'engine-diagnostics', label: 'Engine diagnostics' },
+      { id: 'agent-presets', label: 'Agent presets' },
+    ],
+  }
+  const desktopExtra = dshDesktop.sections.filter(s => !['account', 'plugins', 'web-search', 'engine-diagnostics'].includes(s.id))
+
+  const accountDesktopHits = searchHits('account', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.ok(accountDesktopHits.some(h => h.page === 'account' && !h.dshId), 'Account indexed as top-level setting')
+  assert.equal(accountDesktopHits.some(h => h.id === 'dsh:account'), false, 'Account not duplicated under Engine')
+  assert.ok(searchHits('账号', { roster, extra: desktopExtra, dsh: dshDesktop }).some(h => h.page === 'account'), 'Chinese Account keyword hits top-level Account')
+  assert.equal(
+    searchHits('account', { roster, extra: desktopExtra, dsh: dshDesktop, pageAvailable: p => p !== 'account' }).some(h => h.page === 'account'),
+    false,
+    'Account search hit respects pageAvailable("account")',
+  )
+
+  const webDesktopHits = searchHits('web search', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.ok(webDesktopHits.some(h => h.page === 'web-search' && !h.target), 'Web search indexed under Tools')
+  assert.equal(webDesktopHits.some(h => h.target === 'dsh:web-search'), false, 'legacy Engine web-search hit omitted when Tools Web search exists')
+
+  const diagDesktopHits = searchHits('engine diagnostics', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.ok(diagDesktopHits.some(h => h.page === 'plugins' && h.target === 'diagnostics'), 'Engine diagnostics indexed under Plugins')
+
+  const invDesktopHits = searchHits('plugin list', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.ok(invDesktopHits.some(h => h.page === 'plugins' && h.target === 'diagnostics:inventory'), 'Plugin list routes to Engine diagnostics inventory')
+
+  const shellDesktopHits = searchHits('shell', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.ok(shellDesktopHits.some(h => h.page === 'plugins' && h.target === 'diagnostics:shell'), 'Shell routes to Engine diagnostics')
+
+  const loopDesktopHits = searchHits('agent loop', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.ok(loopDesktopHits.some(h => h.page === 'plugins' && h.target === 'diagnostics:agent-loop'), 'Agent loop routes to Engine diagnostics')
+
+  const defModelHits = searchHits('default model', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.equal(defModelHits.some(h => h.id === 'engine:default-model'), false, 'duplicate Engine default-model search entry removed')
+
+  const subDesktopBot = searchHits('subagents', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.equal(subDesktopBot.some(h => h.target === 'diagnostics:subagent'), false, 'Subagents hidden in Bot mode search')
+
+  const subDesktopAgent = searchHits('subagents', { roster, extra: desktopExtra, dsh: { ...dshDesktop, surfaceMode: 'agent' } })
+  assert.ok(subDesktopAgent.some(h => h.page === 'plugins' && h.target === 'diagnostics:subagent'), 'Subagents indexed under diagnostics in Classic Agent mode')
 
   // Respects pageAvailable('plugins') === false symmetrically with models.
   assert.equal(
