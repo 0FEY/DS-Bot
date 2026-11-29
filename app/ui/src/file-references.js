@@ -343,23 +343,30 @@ const CJK_PUNCT_RE = /[，。、；：！？（）【】《》〈〉「」『』
 const MAX_CUT_TOKEN = 1024
 const URL_SCHEME_CHAR_RE = /[A-Za-z0-9+.-]/
 const URL_END_RE = /[\s"`<>]/
+const SCHEME_RELATIVE_URL_RE = /(^|[\s"'`<>(（「『【《〈])\/\/(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g
 const URL_CLOSERS = { "'": "'", '(': ')', '（': '）', '「': '」', '『': '』', '【': '】', '《': '》', '〈': '〉' }
 
-// Spans of `scheme://…` up to whitespace, `"`, a backtick, `<`/`>`, or the closer of a bracket or quote
-// that opened the URL. Linear: every character is walked at most twice.
+// Spans of `scheme://…` and scheme-relative `//host.tld…` up to whitespace, `"`, a backtick, `<`/`>`, or the
+// closer of a bracket or quote that opened the URL. Linear: every character is walked at most twice.
 function urlSpans(text) {
   const spans = []
+  const extend = (start, end) => {
+    const closer = URL_CLOSERS[text[start - 1]]
+    while (end < text.length && !URL_END_RE.test(text[end]) && text[end] !== closer) end++
+    spans.push([start, end])
+    return end
+  }
   let floor = 0
   for (let i = text.indexOf('://'); i !== -1; i = text.indexOf('://', Math.max(i + 3, floor))) {
     let start = i
     while (start > floor && URL_SCHEME_CHAR_RE.test(text[start - 1])) start--
     while (start < i && !/[A-Za-z]/.test(text[start])) start++
     if (start === i) continue
-    const closer = URL_CLOSERS[text[start - 1]]
-    let end = i + 3
-    while (end < text.length && !URL_END_RE.test(text[end]) && text[end] !== closer) end++
-    spans.push([start, end])
-    floor = end
+    floor = extend(start, i + 3)
+  }
+  for (const m of text.matchAll(SCHEME_RELATIVE_URL_RE)) {
+    const start = m.index + m[1].length
+    if (!spans.some(([from, to]) => start >= from && start < to)) extend(start, start + 2)
   }
   return spans
 }
