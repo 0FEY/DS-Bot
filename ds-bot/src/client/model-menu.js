@@ -68,11 +68,28 @@ function useEfforts(served, ref, actions, version = 0) {
   return served?.reasoning ?? fetched
 }
 
+const EFFORT_RANK = new Map(['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((id, rank) => [id, rank]))
+
+function orderedEfforts(efforts) {
+  if (efforts.length < 2) return efforts
+  const rankOf = effort => EFFORT_RANK.get(String(effort?.id ?? '').trim().toLowerCase())
+  if (!efforts.some(effort => rankOf(effort) !== undefined)) return efforts
+  return efforts
+    .map((effort, index) => ({ effort, index, rank: rankOf(effort) }))
+    .sort((a, b) => {
+      if (a.rank !== undefined && b.rank !== undefined) return a.rank - b.rank || a.index - b.index
+      if (a.rank !== undefined) return -1
+      if (b.rank !== undefined) return 1
+      return a.index - b.index
+    })
+    .map(entry => entry.effort)
+}
+
 // The stops along the thinking-level slider: when the model names its default level,
 // the stops are the levels themselves and the reset action clears back to Default;
 // otherwise Default sits at the first stop.
 export function effortStops(reasoning) {
-  const efforts = reasoning?.efforts ?? []
+  const efforts = orderedEfforts(reasoning?.efforts ?? [])
   if (efforts.length === 0) return []
   const hasDefault = efforts.some(effort => effort.id === reasoning.defaultEffort)
   return hasDefault
@@ -168,8 +185,8 @@ export function EffortBar({ reasoning, current, onPick }) {
   const ratioAt = (clientX) => {
     const rect = track.current?.getBoundingClientRect()
     if (!rect || stops.length <= 1) return 1
-    const span = Math.max(1, rect.width - 22)
-    return Math.max(0, Math.min(1, (clientX - rect.left - 11) / span))
+    const span = Math.max(1, rect.width - 16)
+    return Math.max(0, Math.min(1, (clientX - rect.left - 8) / span))
   }
   const nearestStop = r => stops[Math.round(r * (stops.length - 1))] ?? stops[0]
   const onPointerDown = (event) => {
@@ -335,7 +352,7 @@ export function ModelRows({ roster, current, onPick, query = '', filtering = fal
 export const Caret = () => h('svg', { className: 'bt-model-caret', width: 12, height: 12, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: 'M5.5 8l4.5 4.5L14.5 8' }))
 
 // A menu that opens under its trigger, or above when the window has no room below. A
-// click outside, Escape, or a scroll outside it closes it.
+// click outside, Escape, or scrolling the page or a trigger ancestor closes it.
 export function useAnchoredMenu(minWidth = 240, align = 'right') {
   const [anchor, setAnchor] = useState(null)
   const [place, setPlace] = useState(null)
@@ -354,7 +371,11 @@ export function useAnchoredMenu(minWidth = 240, align = 'right') {
     const onKey = (event) => {
       stepMenuFocus(menu.current, event, button.current)
     }
-    const onScroll = (event) => { if (!menu.current?.contains(event.target)) close() }
+    const onScroll = ({ target }) => {
+      if (target !== document && !(target instanceof Element)) return
+      if (menu.current?.contains(target)) return
+      if (target === document || target === document.scrollingElement || target.contains(button.current)) close()
+    }
     window.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey, true)
     window.addEventListener('scroll', onScroll, true)
@@ -725,9 +746,10 @@ function setupChoices(actions) {
 // plugin's model sign-in entry renders here with the plugin's own operations.
 export function DeepSeekSignIn({ useUi, actions }) {
   const open = useUi(state => state.signIn)
-  const entry = open ? actions.signInEntry?.() : null
+  const [shown, leaving] = useLinger(open, 160)
+  const entry = shown ? actions.signInEntry?.() : null
   if (!entry) return null
-  return h(SignInHost, { key: open, entry, actions })
+  return h(SignInHost, { key: shown, entry, actions, leaving })
 }
 
 function makeSourceHook(source) {
@@ -736,16 +758,21 @@ function makeSourceHook(source) {
   }
 }
 
-function SignInHost({ entry, actions }) {
+function SignInHost({ entry, actions, leaving = false }) {
   const [ops] = useState(() => entry.inject?.() ?? {})
   const close = () => actions.closeSignIn()
   const [hooks] = useState(() => ({ useAccount: makeSourceHook(ops.hooks.account), useTheme: makeSourceHook(ops.hooks.theme) }))
   return h(entry.component, {
     ...ops,
     ...hooks,
+    leaving,
     t: actions.accountT(),
     complete: close,
-    useApiKey: () => { close(); actions.openHarnessOnboarding('deepseek-official') },
+    useApiKey: () => {
+      close()
+      if (typeof actions.openHarnessOnboarding === 'function') actions.openHarnessOnboarding('deepseek-official')
+      else actions.openModels?.()
+    },
   })
 }
 
@@ -794,15 +821,15 @@ export const MODEL_CSS = `
 .bt-collapse[data-open]{grid-template-rows:1fr}
 .bt-collapse:not([data-open]){pointer-events:none}
 .bt-collapse-in{min-height:0;overflow:hidden}
-/* The collapse clips at its box: the extra 3px keeps the slider's focus ring inside it. */
-.bt-model-effort{padding:2px 0 3px}
-.bt-model-effort .bt-effort-bar{padding:4px 12px 5px}
-.bt-effort-bar{display:flex;flex-direction:column;gap:6px;padding:4px 6px 5px}
-.bt-effort-head{display:flex;align-items:center;justify-content:space-between;gap:8px;height:18px;padding:0 2px}
-.bt-effort-label{font-size:11px;line-height:14px;font-weight:500;color:var(--bt-ink-3)}
-.bt-effort-meta{display:inline-flex;align-items:center;gap:5px;min-width:0}
+/* The collapse clips at its box: bottom padding matches the track's negative margin and an inset focus ring stays unclipped while keeping the slider flush with the trigger above. */
+.bt-model-effort{padding:10px 0 6px}
+.bt-model-effort .bt-effort-bar{padding:0}
+.bt-effort-bar{display:flex;flex-direction:column;gap:6px;padding:6px 8px 4px}
+.bt-effort-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:18px}
+.bt-effort-label{font-size:12px;line-height:16px;font-weight:450;color:var(--bt-ink-2)}
+.bt-effort-meta{display:inline-flex;align-items:center;gap:6px;min-width:0}
 .bt-effort-tag{font-size:11px;line-height:14px;color:var(--bt-ink-3)}
-.bt-effort-val{font-size:12px;line-height:16px;font-weight:600;color:var(--bt-accent);white-space:nowrap}
+.bt-effort-val{font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink);white-space:nowrap}
 .bt-effort-bar button.bt-effort-reset{flex:none;position:relative;width:28px;height:28px;min-height:0;margin:-5px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--bt-ink-2);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;animation:bt-check-pop ${SPRING_POP.duration}ms ${SPRING_POP.easing};transition:color .12s ease}
 .bt-effort-bar button.bt-effort-reset::before{content:"";position:absolute;inset:5px;border-radius:50%;background:var(--bt-hover);transition:background-color .12s ease}
 .bt-effort-bar button.bt-effort-reset svg{position:relative;width:11px;height:11px;margin:0}
@@ -811,13 +838,13 @@ export const MODEL_CSS = `
 .bt-effort-bar button.bt-effort-reset:disabled{opacity:.35;cursor:default}
 .bt-effort-bar button.bt-effort-reset:disabled::before{background:none}
 .bt-effort-bar button.bt-effort-reset:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
-.bt-effort-track{position:relative;height:28px;margin:-3px 0;border-radius:999px;cursor:pointer;user-select:none;touch-action:none}
-.bt-effort-track::before{content:"";position:absolute;left:0;right:0;top:3px;bottom:3px;border-radius:999px;background:var(--bt-hover);box-shadow:inset 0 0 0 .5px var(--bt-line)}
-.bt-effort-track:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
-.bt-effort-fill{position:absolute;left:0;top:3px;bottom:3px;width:calc(22px + (100% - 22px) * var(--bt-effort-p,0));border-radius:999px;background:linear-gradient(90deg,color-mix(in srgb,var(--bt-accent) 76%,var(--bt-main)),var(--bt-accent));transition:${spring(SPRING_TAP, 'width')}}
-.bt-effort-dot{position:absolute;top:50%;left:calc(11px + (100% - 22px) * var(--bt-dot-p,0));width:4px;height:4px;margin:-2px 0 0 -2px;border-radius:50%;background:color-mix(in srgb,var(--bt-ink-3) 45%,transparent);pointer-events:none;transition:background-color .12s ease}
-.bt-effort-dot[data-filled]{background:color-mix(in srgb,var(--bt-accent-ink) 65%,transparent)}
-.bt-effort-knob{position:absolute;top:5px;left:calc(11px + (100% - 22px) * var(--bt-effort-p,0) - 9px);width:18px;height:18px;border-radius:50%;background:var(--bt-accent-ink);box-shadow:0 1px 3px rgba(0,0,0,.2),0 0 0 .5px rgba(0,0,0,.06);pointer-events:none;transition:${spring(SPRING_TAP, 'left')},${spring(SPRING_TAP, 'scale')}}
+.bt-effort-track{position:relative;height:28px;margin:-6px 0;border-radius:999px;cursor:pointer;user-select:none;touch-action:none}
+.bt-effort-track::before{content:"";position:absolute;left:0;right:0;top:11px;height:6px;border-radius:999px;background:var(--bt-seg-track);box-shadow:inset 0 0 0 .5px var(--bt-line)}
+.bt-effort-track:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
+.bt-effort-fill{position:absolute;left:0;top:11px;height:6px;width:calc(8px + (100% - 16px) * var(--bt-effort-p,0));border-radius:999px;background:var(--bt-accent);transition:${spring(SPRING_TAP, 'width')}}
+.bt-effort-dot{position:absolute;top:50%;left:calc(8px + (100% - 16px) * var(--bt-dot-p,0));width:4px;height:4px;margin:-2px 0 0 -2px;border-radius:50%;background:var(--bt-line-2);pointer-events:none;transition:background-color .12s ease}
+.bt-effort-dot[data-filled]{background:color-mix(in srgb,var(--bt-accent-ink) 72%,transparent)}
+.bt-effort-knob{position:absolute;top:50%;left:calc(8px + (100% - 16px) * var(--bt-effort-p,0));width:16px;height:16px;margin:-8px 0 0 -8px;border-radius:50%;corner-shape:round;background:var(--bt-card);box-shadow:inset 0 0 0 1.5px var(--bt-accent),0 1px 3px rgba(0,0,0,.16);pointer-events:none;transition:${spring(SPRING_TAP, 'left')},${spring(SPRING_TAP, 'scale')}}
 .bt-effort-track[data-dragging] .bt-effort-fill,.bt-effort-track[data-dragging] .bt-effort-knob{transition:none}
 .bt-effort-track:hover .bt-effort-knob,.bt-effort-track[data-dragging] .bt-effort-knob{scale:1.08}
 .bt-model-group{flex:none;padding:8px 8px 2px;font-size:11px;line-height:14px;font-weight:500;color:var(--bt-ink-3);text-transform:none}
@@ -833,7 +860,7 @@ menus use, with the menu item's hover, focus ring and a caret that points at the
 .bt-model-tick svg{animation:bt-check-pop ${SPRING_POP.duration}ms ${SPRING_POP.easing} 60ms backwards}
 .bt-model-none{padding:8px;font-size:13px;line-height:18px;color:var(--bt-ink-2)}
 /* DSH centers the message column inside its scroll padding, which can sit a few px off this dock's center; the side shadows keep the band over the column's edges. */
-.bt-model-dock{width:100%;max-width:var(--dsh-chat-content-width,748px);margin:0 auto;display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:0 0 10px;box-sizing:border-box;background:var(--bt-main);box-shadow:-12px 0 0 var(--bt-main),12px 0 0 var(--bt-main);animation:bt-model-in ${SPRING_POP.duration}ms ${SPRING_POP.easing} backwards}
+.bt-model-dock{width:100%;max-width:var(--bt-chat-w,748px);margin:0 auto;display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:0 0 10px;box-sizing:border-box;background:var(--bt-main);box-shadow:-12px 0 0 var(--bt-main),12px 0 0 var(--bt-main);animation:bt-model-in ${SPRING_POP.duration}ms ${SPRING_POP.easing} backwards}
 /* The scroll box clips at its padding edge, so 3px of padding keeps the chips' focus rings visible; the negative margins cancel it so the chips stay in place. */
 .bt-model-chips{display:flex;flex-wrap:wrap;gap:6px;box-sizing:border-box;padding:3px;margin:-3px 0 -3px 27px;max-width:min(566px,calc(100% - 27px));max-height:min(246px,calc(36vh + 6px));max-height:min(246px,calc(36dvh + 6px));overflow-y:auto;scrollbar-width:thin}
 .bt-model-choice-group{display:flex;flex-direction:column;gap:6px;width:100%;min-width:0}

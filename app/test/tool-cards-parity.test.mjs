@@ -20,7 +20,7 @@ const { outputFiles } = await build({
       export { buildSessionRows } from './app/ui/src/session-transcript.js'
       export { ToolCallCard } from './app/ui/src/tool-card.js'
       export { createSlotRegistry, TOOL_VIEW_SLOT } from './app/ui/src/slots.js'
-      export { installLocale } from './ds-bot/src/client/i18n.js'
+      export { ensureLocale, installLocale } from './ds-bot/src/client/i18n.js'
       export { PartialArguments } from '@deepseek-ai/dsh-util-values'
     `,
     resolveDir: fileURLToPath(new URL('../..', import.meta.url)),
@@ -449,9 +449,9 @@ test('read_image renders clickable thumbnail, loads full-res on lightbox enlarge
     assert.equal(lightImg.props.src, 'data:image/png;base64,img-42:full')
     assert.deepEqual(calls, [{ id: 'img-42', preview: true }, { id: 'img-42', preview: false }])
 
-    // Preview header button opens file in right panel.
+    // Preview header button opens file in right panel via openFileAt.
     h.all(tree, n => n.type === 'button' && n.props?.className === 'dsb-tool-action')[0].props.onClick()
-    assert.deepEqual(opened, ['/ws/chart.png'])
+    assert.deepEqual(JSON.parse(JSON.stringify(opened)), [{ path: '/ws/chart.png' }])
     inst.unmount()
   } finally {
     dispose()
@@ -823,7 +823,8 @@ test('Subagent card opens child session in viewer, and background job card strea
     prunedInst.unmount()
 
     // 7. JobStopButton localizes host errors via hostText in non-English locales.
-    const { JobStopButton, installLocale } = h.exports
+    const { JobStopButton, ensureLocale, installLocale } = h.exports
+    await ensureLocale('zh')
     const dicts = new Map()
     const disposeLocale = installLocale({
       dicts,

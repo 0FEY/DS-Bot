@@ -1,7 +1,7 @@
 {
   "name": "dsbot",
   "productName": "DS Bot",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": true,
   "description": "DS Bot desktop app: the ds-bot team on its own pinned DeepSeek Harness.",
   "author": "Fei2411",
@@ -74,6 +74,7 @@
     "electron-updater": "6.8.10",
     "js-yaml": "4.3.2",
     "pnpm": "11.7.0",
+    "undici": "8.11.2",
     "ws": "8.18.3",
     "yaml": "2.9.1"
   },

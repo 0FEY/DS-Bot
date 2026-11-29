@@ -11,10 +11,12 @@ import { t } from './i18n.js'
 // Every page, part, and key control, with English and Chinese keywords.
 export const SEARCH_ENTRIES = [
   { id: 'overview', label: 'Overview', group: 'Overview', page: 'overview', icon: 'overview', keywords: 'home status summary 概览 首页 状态' },
+  { id: 'account', label: 'Account', group: 'Account', page: 'account', icon: 'account', keywords: 'account profile login sign in sign out sync billing balance top up api keys deepseek 账户 账号 登录 退出 个人资料 余额 账单 充值' },
   { id: 'general', label: 'General', group: 'General', page: 'general', icon: 'general', keywords: 'basics language workspace 语言 工作区' },
   { id: 'default-model', label: 'Default model', group: 'General', page: 'general', icon: 'general', keywords: 'new bots model 默认模型' },
   { id: 'enter-send', label: 'Enter sends message', group: 'General', page: 'general', icon: 'general', keywords: 'input keyboard enter 回车 发送' },
   { id: 'locations', label: 'Locations', group: 'General', page: 'general', icon: 'general', keywords: 'team workspace data location folder path 目录 位置 文件夹 总工作区 数据位置' },
+  { id: 'network', label: 'Proxy', group: 'General', page: 'general', icon: 'general', requiresDesktopProxy: true, keywords: 'network proxy http https socks socks5 pac system direct custom clash tun 代理 网络 系统代理 直连 自定义' },
   { id: 'memory', label: 'Memory', group: 'General', page: 'general', icon: 'general', expandAdvanced: true, keywords: 'bring up related memory group bot team memory size recall limits 记忆 上限 召回 自动召回' },
   { id: 'background', label: 'Background work', group: 'General', page: 'general', icon: 'general', expandAdvanced: true, keywords: 'background commands after seconds timeout 后台 命令 超时 秒' },
   { id: 'mode', label: 'Classic Agent mode', group: 'General', page: 'general', icon: 'general', requiresSurface: true, keywords: 'bot mode agent mode surface 经典模式 切换' },
@@ -22,7 +24,7 @@ export const SEARCH_ENTRIES = [
   { id: 'appearance', label: 'Appearance', group: 'Appearance', page: 'appearance', icon: 'appearance', keywords: 'theme accent color dark light font size background material mica vibrancy corners density stylesheet css 主题 强调色 颜色 深色 浅色 字体 字号 背景 材质 窗口材质 圆角 密度 样式表' },
   { id: 'layout', label: 'Message layout', group: 'Appearance', page: 'appearance', icon: 'appearance', keywords: 'bubble flat text bubble width text width show thinking 气泡 平铺 宽度 气泡宽度 正文宽度 显示思考过程 思考' },
   { id: 'motion', label: 'Motion', group: 'Appearance', page: 'appearance', icon: 'appearance', keywords: 'interface motion bot animation quiet normal lively full reduced 界面动效 动画 安静 正常 活泼' },
-  { id: 'models', label: 'Providers', group: 'Models', page: 'models', icon: 'models', keywords: 'api key openai anthropic gemini deepseek 模型 服务商 密钥' },
+  { id: 'models', label: 'Providers', group: 'Models', page: 'models', icon: 'models', keywords: 'api key openai anthropic gemini deepseek endpoint custom context window max output reasoning retry advanced settings 模型 服务商 密钥 接口 自定义 上下文 推理 重试 高级设置' },
   { id: 'local-agents', label: 'Local agents', group: 'Models', page: 'local-agents', icon: 'local-agents', keywords: 'cli claude codex antigravity acp 本地 代理' },
   { id: 'bot-models', label: 'Bot models', group: 'Models', page: 'bot-models', icon: 'bot-models', keywords: 'batch switch models 批量 切换 模型' },
   { id: 'deepseek-services', label: 'DeepSeek services', group: 'Models', page: 'deepseek-services', icon: 'deepseek-services', keywords: 'ocr tts asr speech voice dictation document 识图 语音 朗读 听写 文档' },
@@ -35,9 +37,10 @@ export const SEARCH_ENTRIES = [
   { id: 'api', label: 'API', group: 'Connect', page: 'api', icon: 'api', keywords: 'token port client external agent mcp api 端口 令牌' },
   { id: 'computer', label: 'Computer use', group: 'Tools', page: 'computer', icon: 'computer', keywords: 'screen accessibility mouse keyboard desktop 电脑操控 屏幕 辅助功能' },
   { id: 'browser', label: 'Browser', group: 'Tools', page: 'browser', icon: 'browser', keywords: 'grants site web interactive cookies import login 浏览器 权限 网站 导入 登录' },
+  { id: 'web-search', label: 'Web search', group: 'Tools', page: 'web-search', icon: 'web-search', keywords: 'web search fetch provider billing deepseek search api credential 联网搜索 网页搜索 搜索引擎 抓取 计费 凭据' },
   { id: 'capabilities', label: 'Capabilities', group: 'Tools', page: 'capabilities', icon: 'capabilities', keywords: 'shared mcp skill pack 能力 技能 包' },
   { id: 'secrets', label: 'Secrets', group: 'Tools', page: 'secrets', icon: 'secrets', keywords: 'encrypt passphrase password keys 密钥 加密 口令' },
-  { id: 'plugins', label: 'Plugins', group: 'Plugins', page: 'plugins', icon: 'plugins', keywords: 'plugin extension browser ego playwright mcp registry catalog web search shell bash agent loop 插件 扩展 浏览器 市场 仓库 网页搜索 命令执行 运行' },
+  { id: 'plugins', label: 'Plugins', group: 'Plugins', page: 'plugins', icon: 'plugins', keywords: 'plugin extension browser ego playwright mcp registry catalog diagnostics shell bash agent loop 插件 扩展 浏览器 市场 仓库 诊断 命令执行 运行' },
   { id: 'usage', label: 'Usage', group: 'Usage', page: 'usage', icon: 'usage', keywords: 'tokens cost stats chart 用量 统计 消耗' },
   { id: 'about', label: 'About DS Bot', group: 'About DS Bot', page: 'about', icon: 'about', keywords: 'version update auto-update automatic release github guide walkthrough 关于 版本 更新 自动更新 引导' },
   { id: 'privacy', label: 'Privacy', group: 'About DS Bot', page: 'privacy', icon: 'privacy', keywords: 'telemetry analytics usage crash bug error log dsh session log opt out 隐私 遥测 统计 崩溃 错误 日志 数据 关闭' },
@@ -45,11 +48,30 @@ export const SEARCH_ENTRIES = [
 ]
 
 const DSH_KEYWORDS = {
-  account: 'account profile login sign in sync 账户 账号 登录 个人资料',
+  account: 'account profile login sign in sync billing balance top up 账户 账号 登录 个人资料 余额 账单 充值',
   plugins: 'plugins web search shell bash agent loop extension 插件 网页搜索 命令执行 运行 扩展',
-  'agent-presets': 'agent presets persona prompt template 预设 角色 提示词 模板',
-  'archived-sessions': 'archived sessions history chats archive 归档 会话 历史 聊天',
+  'agent-presets': 'agent presets persona prompt template standard ptc minimal creator 预设 角色 提示词 模板 标准 模式',
+  'archived-sessions': 'archived sessions history chats archive restore 归档 会话 历史 聊天 恢复',
 }
+
+// Engine sub-pages hosted under merged DSH sections (`plugins` / `models`), indexed in ⌘K search.
+const ENGINE_PLUGIN_SEARCH_ENTRIES = [
+  { id: 'engine:plugins', label: 'Engine plugins', page: 'plugins', target: 'dsh', icon: 'plugins', keywords: 'engine plugins bundles extensions install 引擎插件 插件 扩展 安装' },
+  { id: 'engine:web-search', label: 'Web search', page: 'plugins', target: 'dsh:web-search', icon: 'browser', legacyWebSearch: true, keywords: 'web search fetch provider billing deepseek search api 联网搜索 网页搜索 搜索引擎 抓取 计费' },
+  { id: 'engine:shell', label: 'Shell', page: 'plugins', target: 'dsh:shell', icon: 'local-agents', legacyDiag: true, keywords: 'shell bash powershell sandbox timeout cwd working directory 命令执行 终端 沙箱 超时' },
+  { id: 'engine:agent-loop', label: 'Agent loop', page: 'plugins', target: 'dsh:agent-loop', icon: 'models', legacyDiag: true, keywords: 'agent loop max parallel tool calls turns 智能体 运行 循环 并行 工具调用' },
+  { id: 'engine:subagent', label: 'Subagents', page: 'plugins', target: 'dsh:subagent', icon: 'bot-models', legacyDiag: true, surfaceMode: 'agent', keywords: 'subagents subagent max depth active models 子代理 子智能体 深度' },
+]
+
+// Technical engine diagnostics folded under Settings → Plugins → Advanced → Engine diagnostics.
+const ENGINE_DIAGNOSTICS_SEARCH_ENTRIES = [
+  { id: 'engine:diagnostics', label: 'Engine diagnostics', page: 'plugins', target: 'diagnostics', icon: 'plugins', keywords: 'engine diagnostics advanced shell agent loop inventory plugin list session global 引擎诊断 高级 诊断 参数 插件列表 全局插件 会话插件' },
+  { id: 'engine:plugin-inventory', label: 'Plugin list', page: 'plugins', target: 'diagnostics:inventory', icon: 'plugins', keywords: 'plugin list inventory session global preset module entry id runtime 插件列表 清单 会话插件 全局插件 预设 模块' },
+  { id: 'engine:shell', label: 'Shell', page: 'plugins', target: 'diagnostics:shell', icon: 'local-agents', keywords: 'shell bash powershell sandbox timeout spill output cwd working directory 命令执行 终端 沙箱 超时' },
+  { id: 'engine:agent-loop', label: 'Agent loop', page: 'plugins', target: 'diagnostics:agent-loop', icon: 'models', keywords: 'agent loop max parallel tool calls turns 智能体 运行 循环 并行 工具调用' },
+  { id: 'engine:subagent', label: 'Subagents', page: 'plugins', target: 'diagnostics:subagent', icon: 'bot-models', surfaceMode: 'agent', keywords: 'subagents subagent max depth active models 子代理 子智能体 深度' },
+]
+
 const QUICK_IDS = ['general', 'appearance', 'models', 'bots', 'plugins', 'connectors', 'usage']
 const matches = (haystack, tokens) => tokens.every(token => haystack.includes(token))
 const scoreSetting = (entry, raw, tokens) => {
@@ -76,12 +98,46 @@ function quickHits({ roster, pageAvailable = () => true, hasSurface = false }) {
 
 // The hits for one query, in the order the list shows them: settings (title hits before
 // keyword-only hits), Bots, group chats, then models with the batch switch beside each one.
-export function searchHits(query, { roster, extra = [], pageAvailable = () => true, hasSurface = false }) {
+export function searchHits(query, { roster, extra = [], dsh = null, pageAvailable = () => true, hasSurface = false }) {
   const raw = query.trim().toLowerCase()
   const tokens = raw.split(/\s+/).filter(Boolean)
   if (tokens.length === 0) return []
+  const dshSections = dsh?.sections ?? []
+  const hasDshPlugins = dshSections.some(row => row?.id === 'plugins')
+  const hasWebSearch = dshSections.some(row => row?.id === 'web-search')
+  const hasEngineDiagnostics = dshSections.some(row => row?.id === 'engine-diagnostics')
+  const supportsPluginSubTarget = Boolean(dsh?.pluginSubTarget || dsh?.ownWindow)
+  const surfaceMode = dsh?.surfaceMode ?? 'bot'
+  const engineEntries = [
+    ...(hasDshPlugins && pageAvailable('plugins')
+      ? ENGINE_PLUGIN_SEARCH_ENTRIES
+        .filter(entry => (entry.target === 'dsh' || supportsPluginSubTarget)
+          && (!entry.legacyWebSearch || !hasWebSearch)
+          && (!entry.legacyDiag || !hasEngineDiagnostics)
+          && (!entry.surfaceMode || entry.surfaceMode === surfaceMode))
+        .map(entry => ({
+          ...entry,
+          kind: 'setting',
+          title: t(entry.label),
+          meta: t('Engine'),
+          haystack: `${entry.label} ${t(entry.label)} dsh engine ${t('Engine')} ${entry.keywords}`.toLowerCase(),
+        }))
+      : []),
+    ...(hasEngineDiagnostics && pageAvailable('plugins')
+      ? ENGINE_DIAGNOSTICS_SEARCH_ENTRIES
+        .filter(entry => !entry.surfaceMode || entry.surfaceMode === surfaceMode)
+        .map(entry => ({
+          ...entry,
+          kind: 'setting',
+          title: t(entry.label),
+          meta: t('Plugins'),
+          haystack: `${entry.label} ${t(entry.label)} plugins advanced ${t('Plugins')} ${t('Advanced')} ${entry.keywords}`.toLowerCase(),
+        }))
+      : []),
+  ]
+  const hasDesktopProxy = Boolean(globalThis.dsBotApp?.proxy)
   const settings = [
-    ...SEARCH_ENTRIES.filter(entry => pageAvailable(entry.page) && (!entry.requiresSurface || hasSurface)).map(entry => ({
+    ...SEARCH_ENTRIES.filter(entry => pageAvailable(entry.page) && (!entry.requiresSurface || hasSurface) && (!entry.requiresDesktopProxy || hasDesktopProxy)).map(entry => ({
       ...entry,
       kind: 'setting',
       title: t(entry.label),
@@ -92,6 +148,7 @@ export function searchHits(query, { roster, extra = [], pageAvailable = () => tr
       id: `dsh:${row.id}`, kind: 'setting', title: row.label, meta: t('Engine'), page: 'dsh', dshId: row.id, dshRow: row,
       haystack: `${row.label} ${row.id} dsh engine ${t('Engine')} ${DSH_KEYWORDS[row.id] ?? ''}`.toLowerCase(),
     })),
+    ...engineEntries,
   ].filter(entry => matches(entry.haystack, tokens))
     .sort((a, b) => scoreSetting(b, raw, tokens) - scoreSetting(a, raw, tokens))
   const bots = (roster.bots ?? []).map(bot => ({
@@ -136,8 +193,8 @@ export function SettingsPalette({ roster, extra, dsh, icons, pageAvailable, hasS
   }, [])
   const empty = query.trim() === ''
   const hits = useMemo(
-    () => (empty ? quickHits({ roster, pageAvailable, hasSurface }) : searchHits(query, { roster, extra, pageAvailable, hasSurface })),
-    [empty, query, roster, extra, hasSurface],
+    () => (empty ? quickHits({ roster, pageAvailable, hasSurface }) : searchHits(query, { roster, extra, dsh, pageAvailable, hasSurface })),
+    [empty, query, roster, extra, dsh, hasSurface],
   )
   useEffect(() => { setIndex(0) }, [query])
   useEffect(() => { inputRef.current?.focus?.({ preventScroll: true }) }, [])

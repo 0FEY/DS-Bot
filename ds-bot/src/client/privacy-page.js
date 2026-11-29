@@ -1,7 +1,7 @@
 // Settings → Privacy & first-run privacy notice card.
 // Exposes clear controls for DS Bot's optional anonymous telemetry, an inspector for
 // recently sent JSON payloads, and DSH upstream log/feedback controls.
-import { createElement as h, useEffect, useState } from 'react'
+import { createElement as h, useEffect, useRef, useState } from 'react'
 import { Switch } from './bot-settings.js'
 import { ShieldIcon } from './icons.js'
 import { t } from './i18n.js'
@@ -10,16 +10,41 @@ import { useEscape } from './overlay-hooks.js'
 
 const linkProps = href => ({ className: 'bt-soft bt-soft-sm bt-about-link', href, target: '_blank', rel: 'noopener noreferrer' })
 
-export function PrivacyPage({ actions, run, Section, Row }) {
+export function PrivacyPage({ actions, run, Section, Row, readOnly = false }) {
   const [state, setState] = useState(null)
   const [showLog, setShowLog] = useState(false)
   const [note, setNote] = useState('')
+  const noteTimer = useRef(0)
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      clearTimeout(noteTimer.current)
+    }
+  }, [])
+  const flashNote = (message) => {
+    clearTimeout(noteTimer.current)
+    setNote(message)
+    if (message) {
+      noteTimer.current = setTimeout(() => { if (mounted.current) setNote('') }, 2200)
+    }
+  }
   const load = () => (typeof actions.telemetryStatus === 'function' ? actions.telemetryStatus() : Promise.resolve(null)).then((next) => { setState(next); return next })
   useEffect(() => { void run(load()) }, [])
 
-  const save = patch => run((typeof actions.telemetryUpdate === 'function' ? actions.telemetryUpdate(patch) : Promise.resolve(state)).then((next) => { setState(next); setNote('') }))
-  const resetId = () => run((typeof actions.telemetryResetId === 'function' ? actions.telemetryResetId() : Promise.resolve(state)).then((next) => { setState(next); setNote(t('Anonymous ID rotated.')) }))
-  const clearLog = () => run((typeof actions.telemetryClearLog === 'function' ? actions.telemetryClearLog() : Promise.resolve(state)).then((next) => { setState(next); setNote(t('Cleared sent telemetry history.')) }))
+  const save = (patch) => {
+    flashNote('')
+    return run((typeof actions.telemetryUpdate === 'function' ? actions.telemetryUpdate(patch) : Promise.resolve(state)).then((next) => { setState(next); flashNote(t('Saved')) }))
+  }
+  const resetId = () => {
+    flashNote('')
+    return run((typeof actions.telemetryResetId === 'function' ? actions.telemetryResetId() : Promise.resolve(state)).then((next) => { setState(next); flashNote(t('Anonymous ID rotated.')) }))
+  }
+  const clearLog = () => {
+    flashNote('')
+    return run((typeof actions.telemetryClearLog === 'function' ? actions.telemetryClearLog() : Promise.resolve(state)).then((next) => { setState(next); flashNote(t('Cleared sent telemetry history.')) }))
+  }
 
   const disabled = state?.envDisabled === true
   const recent = state?.recentSent ?? []
@@ -39,7 +64,7 @@ export function PrivacyPage({ actions, run, Section, Row }) {
       }, h(Switch, {
         label: t('Anonymous usage statistics'),
         on: !disabled && state?.usage === true && state?.noticeAccepted === true,
-        disabled: state === null || disabled,
+        disabled: readOnly || state === null || disabled,
         onChange: usage => save(state?.noticeAccepted === true ? { usage } : { usage, errors: false, noticeAccepted: true }),
       })),
       h(Row, {
@@ -48,32 +73,45 @@ export function PrivacyPage({ actions, run, Section, Row }) {
       }, h(Switch, {
         label: t('Anonymous error reports'),
         on: !disabled && state?.errors === true && state?.noticeAccepted === true,
-        disabled: state === null || disabled,
+        disabled: readOnly || state === null || disabled,
         onChange: errors => save(state?.noticeAccepted === true ? { errors } : { usage: false, errors, noticeAccepted: true }),
       })),
       h(Row, {
         label: t('Anonymous ID'),
         hint: state ? `${state.anonId} · ${t('Rotates monthly on {month}', { month: state.anonMonth })}` : t('Loading…'),
-      }, h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: state === null, onClick: resetId }, t('Reset'))),
+      }, h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly || state === null, onClick: resetId }, t('Reset'))),
       h(Row, {
         label: t('Recently sent data'),
         hint: t('Inspect the exact JSON sent from this computer (last 20 entries).'),
       },
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: state === null, 'aria-expanded': showLog, onClick: () => setShowLog(v => !v) }, showLog ? t('Hide') : t('Show')),
-      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: state === null || recent.length === 0, onClick: clearLog }, t('Clear'))),
+      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly || state === null || recent.length === 0, onClick: clearLog }, t('Clear'))),
       showLog ? h('div', { className: 'bt-set-row bt-fb-preview' }, h('pre', { tabIndex: 0, 'aria-label': t('Recently sent data') }, logText)) : null,
       state?.privacyUrl
         ? h(Row, { label: t('Privacy policy') }, h('a', linkProps(state.privacyUrl), t('Open')))
         : null),
     note ? h('div', { key: 'note', className: 'bt-note bt-fb-note', role: 'status' }, note) : null,
     h(Section, { key: 'dsh', title: t('DeepSeek Harness (Engine)') },
+      state?.dshSessionLogWritable === false
+        ? h('div', { className: 'bt-set-row', role: 'status' },
+          h('span', { className: 'bt-set-hint' }, t('Engine settings are read-only in this profile.')))
+        : null,
       h(Row, {
         label: t('Upload Session Log to DeepSeek API'),
         hint: t('Sends incremental session logs to DeepSeek when using the official DeepSeek API. Private Bots are always excluded.'),
-      }, h(Switch, {
+      },
+      state?.dshSessionLogOverridden === true
+        ? h('button', {
+          type: 'button',
+          className: 'bt-mini',
+          disabled: readOnly || state === null || state?.dshSessionLogWritable === false,
+          onClick: () => save({ resetDshSessionLog: true }),
+        }, t('Reset'))
+        : null,
+      h(Switch, {
         label: t('Upload Session Log to DeepSeek API'),
         on: state?.dshSessionLog === true,
-        disabled: state === null,
+        disabled: readOnly || state === null || state?.dshSessionLogWritable === false,
         onChange: dshSessionLog => save({ dshSessionLog }),
       })),
       h(Row, {
@@ -82,7 +120,7 @@ export function PrivacyPage({ actions, run, Section, Row }) {
       }, h(Switch, {
         label: t('Send feedback sessions to DeepSeek'),
         on: state?.dshFeedbackTelemetry === true,
-        disabled: state === null,
+        disabled: readOnly || state === null,
         onChange: dshFeedbackTelemetry => save({ dshFeedbackTelemetry }),
       }))),
   ]

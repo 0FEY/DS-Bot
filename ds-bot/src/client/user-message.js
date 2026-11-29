@@ -1,4 +1,5 @@
 import { createElement as h, Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import * as ui from './dsh-primitives.js'
 import { fileChunks } from '../shared/file-chunks.js'
 import { presentedFileName } from '../shared/group-replies.js'
@@ -7,10 +8,13 @@ import { mentionSpans } from '../shared/mentions.js'
 import { detectSecrets, maskSecrets, projectSecretsToSlice } from '../shared/secret-mask.js'
 import { call } from './api.js'
 import { BotMark } from './mark.js'
-import { CheckIcon, CopyIcon, EyeIcon, FileIcon, HideIcon } from './icons.js'
+import { CheckIcon, CloseIcon, CopyIcon, EyeIcon, FileIcon, HideIcon, ImageIcon } from './icons.js'
 import { dateLocale, t } from './i18n.js'
+import { lruGet, lruSet } from './memo.js'
 import { noHover } from './motion.js'
+import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { clockLabel, messageClock } from './text.js'
+import { messageAnchor } from './message-jump.js'
 import { useFold } from './fold.js'
 
 const EMPTY_REVEALED_SECRETS = new Set()
@@ -166,6 +170,126 @@ export function BotMention({ node, raw, interactive, sessionId, useRoster, actio
   return interactive
     ? h('button', { type: 'button', className: 'bt-umention', title: `@${bot.name}`, onClick: () => actions.openSession(bot.id) }, mark, node.data.label)
     : h('span', { className: 'bt-umention', 'data-static': '', title: `@${bot.name}` }, mark, node.data.label)
+}
+
+const MAX_EARLIER_IMAGES = 64
+const earlierImageCache = new Map()
+const earlierImageInflight = new Map()
+
+function loadEarlierImage(sessionId, attachmentId, preview = true) {
+  const key = `${sessionId}:${attachmentId}:${preview ? 'p' : 'f'}`
+  if (preview) {
+    const cached = lruGet(earlierImageCache, key)
+    if (cached !== undefined) return Promise.resolve(cached)
+    const inflight = earlierImageInflight.get(key)
+    if (inflight !== undefined) return inflight
+  }
+  const promise = Promise.resolve(call('image', { sessionId, attachmentId, preview }))
+    .then((res) => {
+      if (!res?.mime || !res?.data) return null
+      const url = `data:${res.mime};base64,${res.data}`
+      if (preview) lruSet(earlierImageCache, key, url, MAX_EARLIER_IMAGES)
+      return url
+    })
+    .catch(() => null)
+    .finally(() => { if (preview) earlierImageInflight.delete(key) })
+  if (preview) earlierImageInflight.set(key, promise)
+  return promise
+}
+
+function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, onClose }) {
+  const [fullSrc, setFullSrc] = useState(null)
+  useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX })
+  useEffect(() => {
+    if (!open || !sessionId || !attachmentId) {
+      setFullSrc(null)
+      return undefined
+    }
+    let alive = true
+    void loadEarlierImage(sessionId, attachmentId, false).then((url) => {
+      if (alive && url) setFullSrc(url)
+    })
+    return () => { alive = false }
+  }, [open, sessionId, attachmentId])
+  if (!open || typeof document === 'undefined' || !document.body) return null
+  const shown = fullSrc || previewSrc
+  return createPortal(h('div', {
+    className: 'bt-lightbox',
+    role: 'dialog',
+    'aria-modal': true,
+    'aria-label': alt,
+    onClick: (event) => { if (event.target === event.currentTarget) onClose() },
+  },
+  h('button', {
+    type: 'button',
+    className: 'bt-lightbox-close',
+    'aria-label': t('Close'),
+    title: t('Close'),
+    onClick: onClose,
+  }, h(CloseIcon)),
+  h('figure', { className: 'bt-lightbox-fig' },
+    h('img', { className: 'bt-lightbox-img', src: shown, alt }),
+    alt ? h('figcaption', { className: 'bt-lightbox-cap' }, alt) : null)), document.body)
+}
+
+function EarlierUserImage({ sessionId, attachment }) {
+  const name = attachment?.name || t('Image')
+  const attachmentId = attachment?.attachmentId
+  const cacheKey = sessionId && attachmentId ? `${sessionId}:${attachmentId}:p` : undefined
+  const [src, setSrc] = useState(() => (cacheKey ? lruGet(earlierImageCache, cacheKey) ?? null : null))
+  const [zoomed, setZoomed] = useState(false)
+
+  useEffect(() => {
+    if (!sessionId || !attachmentId) return undefined
+    const cached = lruGet(earlierImageCache, `${sessionId}:${attachmentId}:p`)
+    if (cached !== undefined) { setSrc(cached); return undefined }
+    let alive = true
+    void loadEarlierImage(sessionId, attachmentId, true).then((url) => {
+      if (alive && url) setSrc(url)
+    })
+    return () => { alive = false }
+  }, [sessionId, attachmentId])
+
+  if (!src) {
+    return h('span', { className: 'bt-ufile', title: name },
+      h('span', { className: 'bt-ufile-icon bt-pfile-ico', 'aria-hidden': true }, h(ImageIcon)),
+      h('span', { className: 'bt-ufile-text' }, h('span', { className: 'bt-ufile-name' }, name)))
+  }
+  return h(Fragment, null,
+    h('button', {
+      type: 'button',
+      className: 'bt-uimg-btn',
+      title: name,
+      'aria-label': name,
+      onClick: () => setZoomed(true),
+    }, h('img', { className: 'bt-uimg', src, alt: name, loading: 'lazy' })),
+    h(EarlierImageLightbox, { open: zoomed, previewSrc: src, sessionId, attachmentId, alt: name, onClose: () => setZoomed(false) }))
+}
+
+// Rich attachment cards for earlier-part user messages in plugin mode, matching
+// live user messages and the desktop app's `UserAttachments`.
+export function EarlierUserAttachments({ row, sessionId }) {
+  const imageRefs = Array.isArray(row?.imageRefs) ? row.imageRefs : []
+  const fileRefs = Array.isArray(row?.fileRefs) ? row.fileRefs : []
+  if (imageRefs.length === 0 && fileRefs.length === 0) return null
+  const ownerSessionId = row?.sessionId ?? sessionId
+  return h('div', { className: 'bt-uattach' },
+    imageRefs.map((ref, index) => h(EarlierUserImage, {
+      key: ref?.attachmentId ?? `img:${index}`,
+      sessionId: ownerSessionId,
+      attachment: ref,
+    })),
+    fileRefs.map((file, index) => {
+      const name = file?.name || t('File')
+      const meta = [ui.fileExtension?.(name)?.toUpperCase().slice(0, 8), ui.fileSizeText?.(file?.bytes)].filter(Boolean).join(' · ')
+      return h('span', { key: file?.attachmentId ?? `file:${name}:${index}`, className: 'bt-ufile', title: name },
+        ui.FileTypeIcon
+          ? h(ui.FileTypeIcon, { path: name, className: 'bt-ufile-icon' })
+          : h('span', { className: 'bt-ufile-icon bt-pfile-ico', 'aria-hidden': true }, h(FileIcon)),
+        h('span', { className: 'bt-ufile-text' },
+          h('span', { className: 'bt-ufile-name' }, name),
+          meta ? h('span', { className: 'bt-ufile-meta' }, meta) : null))
+    }))
 }
 
 function Attachments({ attachments, renderMessageImages }) {
@@ -367,7 +491,7 @@ export function UserMessageCell({ node, sessionId, useRoster, actions, renderMes
     setToolsOpen(value => !value)
   }
   const fold = { data, text, shown, folded, control, onClick: tapTools }
-  return h('div', { ref: row, className: 'bt-umsg', 'data-steering': steering || undefined },
+  return h('div', { ref: row, className: 'bt-umsg', 'data-steering': steering || undefined, ...messageAnchor(sessionId, node.location?.turn?.turn ?? data.turn, 'prompt') },
     h('div', { className: 'bt-ustack' },
       prepared === undefined
         ? h(ProjectedContent, { ...fold, fullSecrets, revealedSecrets, onToggleSecret: toggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill })
@@ -379,13 +503,12 @@ export function UserMessageCell({ node, sessionId, useRoster, actions, renderMes
 export const USER_MESSAGE_CSS = `
 .bt-umsg{display:flex;flex-direction:row-reverse;align-items:center;justify-content:flex-start;gap:4px}
 .bt-ustack{min-width:0;max-width:calc(var(--bt-msg-w) * 100%);display:flex;flex-direction:column;align-items:flex-end;gap:8px}
-.bt-ubody{max-width:100%;box-sizing:border-box;background:var(--bt-user);color:var(--bt-user-ink);border-radius:12px;padding:7px 12px;font-size:var(--dsh-content-font-size,14px);line-height:calc(var(--dsh-content-font-size,14px) + 10px);white-space:pre-wrap;word-break:break-word;text-wrap:pretty;text-autospace:normal}
+.bt-ubody{max-width:100%;box-sizing:border-box;background:var(--bt-user);color:var(--bt-user-ink);border-radius:12px;padding:7px 12px;font-size:var(--bt-content-fs,14px);line-height:calc(var(--bt-content-fs,14px) + 10px);white-space:pre-wrap;word-break:break-word;text-wrap:pretty;text-autospace:normal}
 .bt-ubody a{color:inherit}
 /* The host's content stack sits in DS Bot's: the width follows --bt-msg-w (the user's
    message width) through .bt-ustack, not the host's own cap. The fold control goes
    under the stack, at its right edge. */
 .bt-uhost{max-width:100%;min-width:0;display:flex;flex-direction:column;align-items:flex-end}
-.bt-uhost [class*="_userStack"]{max-width:100%}
 .bt-uhost>.bt-fold{color:var(--bt-ink-3)}
 .bt-umention{display:inline-flex;align-items:center;gap:3px;vertical-align:-3px;max-width:100%;padding:0 1px;border:0;background:none;color:inherit;font:inherit;font-weight:600;line-height:inherit;cursor:pointer;border-radius:6px;white-space:nowrap}
 .bt-umention:hover{text-decoration:underline;text-underline-offset:2px}
@@ -398,6 +521,16 @@ export const USER_MESSAGE_CSS = `
 .bt-ufile-text{display:flex;flex-direction:column;min-width:0}
 .bt-ufile-name{font-size:14px;line-height:22px;font-weight:500;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-ufile-meta{font-size:12px;line-height:15px;color:var(--bt-ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bt-uimg-btn{padding:0;border:.5px solid var(--bt-line-2);border-radius:12px;overflow:hidden;background:var(--bt-card);cursor:zoom-in;display:block;max-width:240px;max-height:220px;line-height:0}
+.bt-uimg-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-uimg{display:block;max-width:240px;max-height:220px;width:auto;height:auto;object-fit:cover}
+.bt-lightbox{position:fixed;inset:0;z-index:90;display:grid;place-items:center;padding:24px;background:rgba(0,0,0,.72)}
+.bt-lightbox-close{position:fixed;top:16px;right:16px;width:36px;height:36px;padding:0;border:0;border-radius:50%;display:inline-grid;place-items:center;background:var(--bt-card);color:var(--bt-ink);cursor:pointer;box-shadow:var(--bt-glass-shadow)}
+.bt-lightbox-close:hover{background:var(--bt-hover)}
+.bt-lightbox-close:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-lightbox-fig{margin:0;display:flex;flex-direction:column;align-items:center;gap:10px;max-width:min(92vw,1200px);max-height:90vh}
+.bt-lightbox-img{max-width:min(92vw,1200px);max-height:82vh;border-radius:12px;object-fit:contain;box-shadow:0 12px 36px rgba(0,0,0,.4)}
+.bt-lightbox-cap{padding:4px 12px;border-radius:999px;background:var(--bt-card);color:var(--bt-ink-2);font-size:12px;line-height:16px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;box-shadow:var(--bt-glass-shadow)}
 .bt-pfiles{display:flex;flex-wrap:wrap;gap:8px;max-width:100%}
 .bt-pfiles-row{display:flex;align-items:flex-end;gap:8px;max-width:100%}
 .bt-pfiles-row>.bt-lead{margin-bottom:3px}

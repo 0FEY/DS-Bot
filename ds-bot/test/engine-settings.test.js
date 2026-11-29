@@ -579,3 +579,628 @@ test('engine-web-providers and engine-model-catalog expose registered providers/
   assert.equal(fbRes.value.groups[0].id, 'openai')
   assert.equal(fbRes.value.groups[0].models[0].id, 'gpt-5')
 })
+
+test('engine-settings-list exposes documentPath and engine-settings-open-file opens or initializes the config file locally only', async (t) => {
+  const { mkdtempSync, existsSync, readFileSync, rmSync, statSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-engine-cfg-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const patchFile = join(dir, 'profile', 'cordis.patch.yml')
+
+  const opened = []
+  const settings = {
+    writable: true,
+    documentPath: patchFile,
+    prepareDocument: async () => patchFile,
+    describe: () => [],
+  }
+  const { rt } = makeHarness({ services: { settings } })
+  rt.openConfigFile = async (target) => { opened.push(target) }
+
+  const listed = await rt.channelCall('engine-settings-list', {})
+  assert.equal(listed.ok, true)
+  assert.equal(listed.value.documentPath, patchFile)
+
+  // Missing config file is created with empty YAML sequence when writable, then opened.
+  assert.equal(existsSync(patchFile), false)
+  const openRes = await rt.channelCall('engine-settings-open-file', {})
+  assert.equal(openRes.ok, true)
+  assert.equal(openRes.value.path, patchFile)
+  assert.deepEqual(opened, [patchFile])
+  assert.equal(existsSync(patchFile), true)
+  assert.equal(readFileSync(patchFile, 'utf8'), '[]\n')
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(patchFile).mode & 0o777, 0o600, 'initialized config patch file uses 0o600 permissions like DSH configEditor')
+  }
+
+  // Read-only window refuses opening config file for editing even when the file already exists.
+  const roOpened = []
+  const { rt: roRt } = makeHarness({ readOnly: 'Another dsh holds this team', services: { settings } })
+  roRt.openConfigFile = async (target) => { roOpened.push(target) }
+  const roExisting = await roRt.channelCall('engine-settings-open-file', {})
+  assert.equal(roExisting.ok, false)
+  assert.equal(roExisting.error.code, 'bot/read-only')
+  await assert.rejects(() => roRt.engineEndpoint('settings-open-file', {}), { code: 'bot/read-only' })
+  assert.deepEqual(roOpened, [])
+
+  // Read-only profile (settings.writable === false) also refuses opening an existing config file.
+  const roProfileOpened = []
+  const roProfile = makeHarness({
+    services: { settings: { writable: false, documentPath: patchFile, describe: () => [] } },
+  })
+  roProfile.rt.openConfigFile = async (target) => { roProfileOpened.push(target) }
+  const roProfileRes = await roProfile.rt.channelCall('engine-settings-open-file', {})
+  assert.equal(roProfileRes.ok, false)
+  assert.equal(roProfileRes.error.code, 'bot/refused')
+  assert.deepEqual(roProfileOpened, [])
+
+  // Relative or flag-like config paths are rejected before invoking any OS opener.
+  const badPathOpened = []
+  const badPath = makeHarness({
+    services: { settings: { writable: true, documentPath: '-a/evil.yml', describe: () => [] } },
+  })
+  badPath.rt.openConfigFile = async (target) => { badPathOpened.push(target) }
+  const badPathRes = await badPath.rt.channelCall('engine-settings-open-file', {})
+  assert.equal(badPathRes.ok, false)
+  assert.equal(badPathRes.error.code, 'bot/refused')
+  assert.deepEqual(badPathOpened, [])
+
+  // Phone and remote links refuse opening host config files.
+  assert.equal(remoteAccessError({ deviceId: 'p1', kind: 'phone' }, 'engine-settings-open-file').code, 'bot/refused')
+  assert.equal(remoteAccessError({ deviceId: 'b1', kind: 'browser' }, 'engine-settings-open-file').code, 'bot/refused')
+
+  // Platform-specific edit commands: macOS uses `open -t`, Windows uses `explorer.exe` with an encoded file URI,
+  // and relative/flag-like paths are rejected across platforms.
+  const { buildOpenOsCommand } = await import('../src/host/workspace-panel.js')
+  const macPatchFile = '/tmp/ds-bot-profile/cordis.patch.yml'
+  const macEdit = buildOpenOsCommand(macPatchFile, 'edit', false, 'darwin')
+  assert.equal(macEdit.command, 'open')
+  assert.deepEqual(macEdit.args, ['-t', macPatchFile])
+
+  const winEdit = buildOpenOsCommand('C:\\Users\\a,b=1\\中文\\cordis.patch.yml', 'edit', false, 'win32')
+  assert.equal(winEdit.command, 'explorer.exe')
+  assert.equal(winEdit.allowExit1, true)
+  assert.deepEqual(winEdit.args, ['file:///C:/Users/a%2Cb%3D1/中文/cordis.patch.yml'])
+
+  assert.throws(() => buildOpenOsCommand('-a', 'edit', false, 'darwin'), { code: 'bot/invalid' })
+  assert.throws(() => buildOpenOsCommand('relative\\cordis.patch.yml', 'edit', false, 'win32'), { code: 'bot/invalid' })
+})
+
+test('engine-plugins-list annotates clientSurface and custom cordis.patch.yml plugins, and gates UI dir / version exemption', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { pathToFileURL } = await import('node:url')
+
+  const root = mkdtempSync(join(tmpdir(), 'ds-bot-eng-plugins-'))
+  try {
+    const profileDir = join(root, 'profiles', 'ds-bot')
+    const dshSkinDir = join(root, 'pkg-dsh-skin')
+    const desktopUiDir = join(root, 'pkg-desktop-ui')
+    const customPluginDir = join(root, 'my-custom-plugin')
+    mkdirSync(profileDir, { recursive: true })
+    mkdirSync(dshSkinDir, { recursive: true })
+    mkdirSync(desktopUiDir, { recursive: true })
+    mkdirSync(customPluginDir, { recursive: true })
+
+    writeFileSync(join(dshSkinDir, 'package.json'), JSON.stringify({
+      name: 'my-dsh-skin',
+      dsh: { client: { platform: 'web' } },
+    }))
+    writeFileSync(join(desktopUiDir, 'package.json'), JSON.stringify({
+      name: 'my-desktop-theme',
+      dsBot: { ui: './ui.js' },
+    }))
+    writeFileSync(join(customPluginDir, 'package.json'), JSON.stringify({
+      name: 'my-custom-local',
+      dsh: { client: { platform: 'web' } },
+    }))
+    writeFileSync(join(customPluginDir, 'index.js'), 'export function apply() {}')
+
+    const exemptions = []
+    const pluginManager = {
+      async listBundles() {
+        return [
+          {
+            name: 'ds-bot',
+            official: false,
+            availability: 'installation',
+            enabled: true,
+            installed: true,
+            optional: false,
+            removable: false,
+            updatable: false,
+            rows: [{ rowId: 'bot', entryId: 'entry-bot', moduleName: 'ds-bot' }],
+          },
+          {
+            name: 'my-dsh-skin',
+            official: false,
+            availability: 'profile',
+            enabled: true,
+            installed: true,
+            optional: false,
+            removable: true,
+            updatable: false,
+            rows: [{ rowId: 'skin-row', entryId: 'entry-skin', moduleName: 'my-dsh-skin' }],
+          },
+          {
+            name: 'my-desktop-theme',
+            official: false,
+            availability: 'profile',
+            enabled: true,
+            installed: true,
+            optional: false,
+            removable: true,
+            updatable: false,
+            rows: [],
+          },
+        ]
+      },
+      async listPlugins() {
+        return [
+          { entryId: 'include', moduleName: 'cordis:include', enabled: true, fiberPhase: 'active', readOnlyReason: 'unaddressable' },
+          { entryId: 'entry-bot', patchId: 'bot', moduleName: 'ds-bot', enabled: true, fiberPhase: 'active' },
+          { entryId: 'entry-subpath', patchId: 'web-search', moduleName: 'ds-bot/web-search', enabled: true, fiberPhase: 'active' },
+          { entryId: 'entry-scoped-subpath', patchId: 'scoped-sub', moduleName: '@deepseek-ai/ds-bot/extra', enabled: true, fiberPhase: 'active' },
+          { entryId: 'entry-skin', patchId: 'skin-row', moduleName: 'my-dsh-skin', enabled: true, fiberPhase: 'active' },
+          { entryId: 'include:entry-custom', patchId: 'my-custom', moduleName: pathToFileURL(join(customPluginDir, 'index.js')).href, enabled: true, fiberPhase: 'active' },
+        ]
+      },
+      async setVersionExemption(target, runtimeVersion, enabled, acceptRisk) {
+        exemptions.push({ target, runtimeVersion, enabled, acceptRisk })
+        return { changed: true, application: 'restart-required', restartReason: 'no-hmr', stage: 'enable', target }
+      },
+    }
+
+    const openedDirs = []
+    const { rt } = makeHarness({
+      services: {
+        pluginManager,
+        profileContext: {
+          name: 'ds-bot',
+          home: root,
+          dir: profileDir,
+          patchPath: join(profileDir, 'cordis.patch.yml'),
+          installAnchor: join(root, 'package.json'),
+        },
+      },
+    })
+    rt.resolveBundleDir = (name) => {
+      if (name === 'my-dsh-skin') return dshSkinDir
+      if (name === 'my-desktop-theme') return desktopUiDir
+      return null
+    }
+    rt.openUiPluginsDir = async (dir) => { openedDirs.push(dir) }
+
+    const list = await rt.engineEndpoint('plugins-list', {})
+    assert.equal(list.profileDir, profileDir)
+    assert.equal(list.uiPluginsDir, join(root, 'ui-plugins'))
+    assert.equal(list.bundles.find(b => b.name === 'ds-bot')?.clientSurface, 'host')
+    assert.equal(list.bundles.find(b => b.name === 'my-dsh-skin')?.clientSurface, 'dsh-web-only')
+    assert.equal(list.bundles.find(b => b.name === 'my-desktop-theme')?.clientSurface, 'ds-bot')
+
+    const custom = list.plugins.filter(p => p.custom)
+    assert.equal(custom.length, 1)
+    assert.equal(custom[0].id, 'include:entry-custom')
+    assert.equal(custom[0].clientSurface, 'dsh-web-only')
+    assert.equal(custom[0].sourcePath, join(customPluginDir, 'index.js'))
+
+    // Opening UI plugins folder creates <DSH_HOME>/ui-plugins and delegates to opener.
+    const openRes = await rt.engineEndpoint('plugins-open-ui-dir', {})
+    assert.equal(openRes.ok, true)
+    assert.equal(existsSync(join(root, 'ui-plugins')), true)
+    assert.deepEqual(openedDirs, [join(root, 'ui-plugins')])
+
+    // Version exemption requires explicit acceptRisk: true.
+    await assert.rejects(
+      () => rt.engineEndpoint('plugins-exempt-version', { target: 'old-pkg@1.0.0', runtimeVersion: '0.2.2-rc.5', enabled: true, acceptRisk: false }),
+      { code: 'bot/refused' },
+    )
+    const exemptRes = await rt.engineEndpoint('plugins-exempt-version', {
+      target: 'old-pkg@1.0.0',
+      runtimeVersion: '0.2.2-rc.5',
+      enabled: true,
+      acceptRisk: true,
+    })
+    assert.equal(exemptRes.application, 'restart-required')
+    assert.deepEqual(exemptions, [{ target: 'old-pkg@1.0.0', runtimeVersion: '0.2.2-rc.5', enabled: true, acceptRisk: true }])
+
+    // Read-only host refuses both mutations.
+    const { rt: roRt } = makeHarness({
+      readOnly: 'Another dsh holds this team',
+      services: { pluginManager, profileContext: { home: root, dir: profileDir } },
+    })
+    await assert.rejects(() => roRt.engineEndpoint('plugins-open-ui-dir', {}), { code: 'bot/read-only' })
+    await assert.rejects(() => roRt.engineEndpoint('plugins-exempt-version', { target: 'a@1.0.0', runtimeVersion: '0.2.2-rc.5', enabled: true, acceptRisk: true }), { code: 'bot/read-only' })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('engine-credentials-* endpoints enforce web-search allowlist, profile writability, env-managed refusal, and computer-only/read-only', async () => {
+  const store = new Map()
+  const credentials = {
+    async describe(ref) {
+      const val = store.get(ref)
+      return { configured: Boolean(val), writable: ref !== 'ENV_ONLY_KEY', source: val ? 'file' : (ref === 'ENV_ONLY_KEY' ? 'env' : undefined), preview: 'sk-***' }
+    },
+    async set(ref, value) { store.set(ref, value) },
+    async unset(ref) { store.delete(ref) },
+  }
+  const settings = {
+    writable: true,
+    describe: () => [
+      { ns: 'web-search-deepseek', value: { apiKeyEnv: 'ENV_ONLY_KEY' }, base: { apiKeyEnv: 'DEEPSEEK_API_KEY' } },
+    ],
+  }
+  const { rt } = makeHarness({ services: { credentials, settings } })
+
+  // Describe never leaks raw secret values or preview.
+  const d0 = await rt.engineEndpoint('credentials-describe', { refs: ['DEEPSEEK_API_KEY', 'ENV_ONLY_KEY'] })
+  assert.equal(d0.available, true)
+  assert.deepEqual(d0.views.DEEPSEEK_API_KEY, { configured: false, writable: true })
+  assert.deepEqual(d0.views.ENV_ONLY_KEY, { configured: false, writable: false, source: 'env' })
+  assert.equal(JSON.stringify(d0).includes('sk-'), false)
+
+  // Arbitrary credential refs outside the web-search allowlist are refused on describe, set, and unset.
+  await assert.rejects(() => rt.engineEndpoint('credentials-describe', { refs: ['OPENAI_API_KEY'] }), { code: 'bot/refused' })
+  await assert.rejects(() => rt.engineEndpoint('credentials-set', { ref: 'OPENAI_API_KEY', value: 'sk-hijack' }), { code: 'bot/refused' })
+  await assert.rejects(() => rt.engineEndpoint('credentials-unset', { ref: 'OPENAI_API_KEY' }), { code: 'bot/refused' })
+  assert.equal(store.has('OPENAI_API_KEY'), false)
+
+  // Non-writable (env-managed) ref is refused on set and unset.
+  await assert.rejects(() => rt.engineEndpoint('credentials-set', { ref: 'ENV_ONLY_KEY', value: 'sk-1' }), { code: 'bot/refused' })
+  await assert.rejects(() => rt.engineEndpoint('credentials-unset', { ref: 'ENV_ONLY_KEY' }), { code: 'bot/refused' })
+
+  // Set and unset update stored value without echoing it.
+  const s1 = await rt.engineEndpoint('credentials-set', { ref: 'DEEPSEEK_API_KEY', value: 'sk-test-secret-999' })
+  assert.deepEqual(s1, { ref: 'DEEPSEEK_API_KEY', configured: true, writable: true, source: 'file' })
+  assert.equal(JSON.stringify(s1).includes('sk-test-secret-999'), false)
+  assert.equal(store.get('DEEPSEEK_API_KEY'), 'sk-test-secret-999')
+
+  const u1 = await rt.engineEndpoint('credentials-unset', { ref: 'DEEPSEEK_API_KEY' })
+  assert.deepEqual(u1, { ref: 'DEEPSEEK_API_KEY', configured: false, writable: true })
+  assert.equal(store.has('DEEPSEEK_API_KEY'), false)
+
+  // Reject invalid refs and empty values.
+  await assert.rejects(() => rt.engineEndpoint('credentials-describe', { refs: ['bad ref!'] }), { code: 'bot/invalid' })
+  await assert.rejects(() => rt.engineEndpoint('credentials-set', { ref: 'DEEPSEEK_API_KEY', value: '   ' }), { code: 'bot/invalid' })
+
+  // Read-only profile (settings.writable === false) refuses set/unset while keeping describe working.
+  const { rt: roProfileRt } = makeHarness({
+    services: {
+      credentials,
+      settings: {
+        writable: false,
+        describe: () => [{
+          ns: 'web-search-deepseek',
+          value: {},
+          base: {},
+          schema: { type: 'object', dict: { apiKeyEnv: { type: 'string', meta: { role: 'credential-ref', default: 'DEEPSEEK_API_KEY' } } } },
+        }],
+      },
+    },
+  })
+  const roProfileDesc = await roProfileRt.engineEndpoint('credentials-describe', { refs: ['DEEPSEEK_API_KEY'] })
+  assert.equal(roProfileDesc.available, true)
+  await assert.rejects(() => roProfileRt.engineEndpoint('credentials-set', { ref: 'DEEPSEEK_API_KEY', value: 'sk-1' }), { code: 'bot/refused' })
+  await assert.rejects(() => roProfileRt.engineEndpoint('credentials-unset', { ref: 'DEEPSEEK_API_KEY' }), { code: 'bot/refused' })
+
+  // Remote/phone callers are refused on all engine-credentials-* endpoints.
+  for (const ep of ['engine-credentials-describe', 'engine-credentials-set', 'engine-credentials-unset']) {
+    assert.equal(remoteAccessError({ deviceId: 'p1', kind: 'phone' }, ep)?.code, 'bot/refused')
+    assert.equal(remoteAccessError({ deviceId: 'b1', kind: 'browser' }, ep)?.code, 'bot/refused')
+  }
+
+  // Read-only host allows describe (in READS) and blocks set/unset.
+  const { rt: roRt } = makeHarness({ readOnly: 'Another dsh holds this team', services: { credentials, settings } })
+  const roDesc = await roRt.channelCall('engine-credentials-describe', { refs: ['DEEPSEEK_API_KEY'] })
+  assert.equal(roDesc.ok, true)
+  const roSet = await roRt.channelCall('engine-credentials-set', { ref: 'DEEPSEEK_API_KEY', value: 'sk-1' })
+  assert.equal(roSet.ok, false)
+  assert.equal(roSet.error?.code, 'bot/read-only')
+  const roUnset = await roRt.channelCall('engine-credentials-unset', { ref: 'DEEPSEEK_API_KEY' })
+  assert.equal(roUnset.ok, false)
+  assert.equal(roUnset.error?.code, 'bot/read-only')
+})
+
+test('engine-plugins-inventory reads pluginInventory service or falls back to pluginManager + agentPresets and stays computer-only', async () => {
+  const { rt } = makeHarness({
+    services: {
+      pluginInventory: {
+        async list() {
+          return {
+            entries: [
+              { entryId: 'g1', moduleName: '@deepseek-ai/dsh-web', enabled: true, fiberPhase: 'active', meta: { title: { en: 'Web' } } },
+              { entryId: 'g2', moduleName: '@deepseek-ai/dsh-broken', enabled: true, fiberPhase: 'failed', diagnostic: 'missing dep' },
+            ],
+            agentPresets: [
+              {
+                id: 'standard',
+                name: 'Standard',
+                isDefault: true,
+                rows: [{ entryId: 'p1', moduleName: '@deepseek-ai/dsh-shell', enabled: 'conditional', condition: 'os == mac', fiberPhase: 'loading' }],
+              },
+            ],
+          }
+        },
+      },
+    },
+  })
+
+  const snap = await rt.engineEndpoint('plugins-inventory', {})
+  assert.equal(snap.available, true)
+  assert.equal(snap.entries.length, 2)
+  assert.equal(snap.entries[1].diagnostic, 'missing dep')
+  assert.equal(snap.agentPresets[0].rows[0].enabled, 'conditional')
+  assert.equal(snap.agentPresets[0].rows[0].condition, 'os == mac')
+
+  // Fallback path when pluginInventory service is absent.
+  const { rt: fbRt } = makeHarness({
+    services: {
+      pluginManager: {
+        async listPlugins() {
+          return [{ entryId: 'fb1', moduleName: 'pkg-a', enabled: false, fiberPhase: null }]
+        },
+      },
+      agentPresets: {
+        async compositionInventory() {
+          return [{ id: 'minimal', isDefault: true, rows: [{ entryId: null, moduleName: 'pkg-a', enabled: true, fiberPhase: 'active' }] }]
+        },
+      },
+    },
+  })
+  const fbSnap = await fbRt.engineEndpoint('plugins-inventory', {})
+  assert.equal(fbSnap.available, true)
+  assert.equal(fbSnap.entries[0].entryId, 'fb1')
+  assert.equal(fbSnap.entries[0].enabled, false)
+  assert.equal(fbSnap.agentPresets[0].id, 'minimal')
+
+  // Read-only host allows engine-plugins-inventory (in READS), while remote/phone callers are refused.
+  const { rt: roRt } = makeHarness({
+    readOnly: 'Another dsh holds this team',
+    services: { pluginInventory: { async list() { return { entries: [], agentPresets: [] } } } },
+  })
+  const roRes = await roRt.channelCall('engine-plugins-inventory', {})
+  assert.equal(roRes.ok, true)
+  assert.equal(remoteAccessError({ deviceId: 'p1', kind: 'phone' }, 'engine-plugins-inventory')?.code, 'bot/refused')
+  assert.equal(remoteAccessError({ deviceId: 'b1', kind: 'browser' }, 'engine-plugins-inventory')?.code, 'bot/refused')
+
+  // Strict Cordis-like Context that throws on un-injected property reads must never throw when pluginInventory is absent.
+  const strictServices = {
+    pluginManager: { async listPlugins() { return [{ entryId: 's1', moduleName: 'pkg-strict', enabled: true, fiberPhase: 'active' }] } },
+    agentPresets: { async compositionInventory() { return [{ id: 'standard', isDefault: true, rows: [{ entryId: 'p1', moduleName: 'pkg-strict', enabled: true, fiberState: 2 }] }] } },
+  }
+  const strictCtx = new Proxy({ get: name => strictServices[name] }, {
+    get(target, prop) {
+      if (prop in target) return target[prop]
+      if (typeof prop === 'string' && prop !== 'then' && prop !== 'baseUrl') {
+        throw new Error(`cannot get property "${prop}" without inject`)
+      }
+      return undefined
+    },
+  })
+  const strictRt = { ctx: strictCtx, state: {}, readOnly: false, load: async () => {} }
+  installEngineSettings(strictRt)
+  const strictSnap = await strictRt.engineEndpoint('plugins-inventory', {})
+  assert.equal(strictSnap.available, true)
+  assert.equal(strictSnap.entries[0].entryId, 's1')
+  assert.equal(strictSnap.agentPresets[0].rows[0].fiberPhase, 'active')
+
+  // Runtime throw inside pluginInventory.list() falls back cleanly to pluginManager + agentPresets.
+  const { rt: throwRt } = makeHarness({
+    services: {
+      pluginInventory: { async list() { throw new Error('inventory exploded') } },
+      pluginManager: { async listPlugins() { return [{ entryId: 'rec1', moduleName: 'pkg-recovered', enabled: true, fiberPhase: 'active' }] } },
+      agentPresets: { async compositionInventory() { return [{ id: 'standard', isDefault: true, rows: [] }] } },
+    },
+  })
+  const recSnap = await throwRt.engineEndpoint('plugins-inventory', {})
+  assert.equal(recSnap.available, true)
+  assert.equal(recSnap.entries[0].entryId, 'rec1')
+  assert.equal(recSnap.agentPresets[0].id, 'standard')
+})
+
+test('engine-account-running-tasks inspects deepseekAccount and active workView while staying computer-only and read-only-safe', async () => {
+  let activeTasks = false
+  let throwOnCheck = false
+  const { rt } = makeHarness({
+    services: {
+      deepseekAccount: {
+        async hasRunningAccountTasks() {
+          if (throwOnCheck) throw new Error('check failed')
+          return activeTasks
+        },
+      },
+    },
+  })
+
+  assert.deepEqual(await rt.engineEndpoint('account-running-tasks', {}), { available: true, running: false })
+  activeTasks = true
+  assert.deepEqual(await rt.engineEndpoint('account-running-tasks', {}), { available: true, running: true })
+  activeTasks = false
+  throwOnCheck = true
+  assert.deepEqual(await rt.engineEndpoint('account-running-tasks', {}), { available: true, running: false, unknown: true })
+
+  // Fallback inspects real host work views (workView, roomWorkView, agentWorkView, turnsView) directly.
+  throwOnCheck = false
+  rt.workView = () => ({})
+  rt.roomWorkView = () => ({})
+  rt.agentWorkView = () => ({})
+  rt.turnsView = () => ({})
+  assert.deepEqual(await rt.engineEndpoint('account-running-tasks', {}), { available: true, running: false })
+
+  rt.workView = () => ({ b1: { since: 1000, tool: 'bash' } })
+  assert.deepEqual(await rt.engineEndpoint('account-running-tasks', {}), { available: true, running: true })
+
+  rt.workView = () => ({})
+  rt.roomWorkView = () => ({ r1: [{ botId: 'b1', since: 1000 }] })
+  assert.deepEqual(await rt.engineEndpoint('account-running-tasks', {}), { available: true, running: true })
+
+  rt.roomWorkView = () => ({})
+  rt.agentWorkView = () => ({ a1: { since: 1000 } })
+  assert.deepEqual(await rt.engineEndpoint('account-running-tasks', {}), { available: true, running: true })
+
+  rt.agentWorkView = () => ({})
+  rt.turnsView = () => ({ s1: 1000 })
+  assert.deepEqual(await rt.engineEndpoint('account-running-tasks', {}), { available: true, running: true })
+
+  // Read-only host allows engine-account-running-tasks (in READS), while remote/phone callers are refused.
+  const { rt: roRt } = makeHarness({
+    readOnly: 'Another dsh holds this team',
+    services: { deepseekAccount: { async hasRunningAccountTasks() { return false } } },
+  })
+  const roRes = await roRt.channelCall('engine-account-running-tasks', {})
+  assert.equal(roRes.ok, true)
+  assert.equal(remoteAccessError({ deviceId: 'p1', kind: 'phone' }, 'engine-account-running-tasks')?.code, 'bot/refused')
+  assert.equal(remoteAccessError({ deviceId: 'b1', kind: 'browser' }, 'engine-account-running-tasks')?.code, 'bot/refused')
+})
+
+test('engine-credentials-* blocks second-order settings-mutate bypass onto model/catalog refs while allowing static defaults and non-conflicting custom refs', async () => {
+  const store = new Map([
+    ['DEEPSEEK_API_KEY', 'sk-model-ds'],
+    ['OPENAI_API_KEY', 'sk-model-oa'],
+    ['ANTHROPIC_API_KEY', 'sk-model-an'],
+    ['CUSTOM_LLM_KEY', 'sk-model-custom'],
+  ])
+  const envSources = new Set(['ENV_ONLY_WEB_KEY'])
+  const credentials = {
+    async describe(ref) {
+      if (envSources.has(ref)) return { configured: true, writable: true, source: 'env' }
+      const val = store.get(ref)
+      return { configured: Boolean(val), writable: true, ...(val ? { source: 'file' } : {}) }
+    },
+    async set(ref, value) { store.set(ref, value) },
+    async unset(ref) { store.delete(ref) },
+    async listRecords() {
+      return [{ key: 'llm-pi-ai/custom-gw', kind: 'api-key', ref: 'RECORD_MODEL_KEY' }]
+    },
+  }
+  const descriptors = [
+    {
+      ns: 'web-search-deepseek',
+      revision: 1,
+      value: { apiKeyEnv: 'WEB_SEARCH_DEFAULT_KEY' },
+      base: { apiKeyEnv: 'WEB_SEARCH_DEFAULT_KEY' },
+      schema: { type: 'object', dict: { apiKeyEnv: { type: 'string', meta: { role: 'credential-ref', default: 'WEB_SEARCH_DEFAULT_KEY' } } } },
+    },
+    {
+      ns: 'web-deepseek-api',
+      revision: 1,
+      value: {},
+      base: {},
+      schema: {
+        type: 'object',
+        dict: {
+          searchApiKeyEnv: { type: 'string', meta: { role: 'credential-ref' } },
+          fetchApiKeyEnv: { type: 'string', meta: { role: 'credential-ref' } },
+        },
+      },
+    },
+    {
+      ns: 'llm-deepseek-api-key',
+      revision: 1,
+      value: { apiKeyEnv: 'DEEPSEEK_API_KEY' },
+      base: { apiKeyEnv: 'DEEPSEEK_API_KEY' },
+      schema: { type: 'object', dict: { apiKeyEnv: { type: 'string', meta: { role: 'credential-ref', default: 'DEEPSEEK_API_KEY' } } } },
+    },
+    {
+      ns: 'llm-pi-ai',
+      revision: 1,
+      value: { providers: { 'my-gw': { apiKeyEnv: 'CUSTOM_LLM_KEY' } } },
+      base: { providers: {} },
+      schema: { type: 'object', dict: { providers: { type: 'dict' } } },
+    },
+  ]
+  const settings = {
+    writable: true,
+    describe: () => descriptors.map(d => structuredClone(d)),
+    mutate(ns, ops) {
+      const target = descriptors.find(d => d.ns === ns)
+      assert.ok(target, `missing ns ${ns}`)
+      for (const op of ops) {
+        if (op.op === 'set') target.value[op.path[0]] = op.value
+        else if (op.op === 'unset') delete target.value[op.path[0]]
+      }
+      target.revision += 1
+      return structuredClone(target)
+    },
+  }
+  const llm = {
+    listConfigurableProviders: () => [
+      { provider: 'openai', displayName: 'OpenAI', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'openai'], nativeAuth: { env: ['OPENAI_API_KEY'], oauth: false } },
+      { provider: 'anthropic', displayName: 'Anthropic', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'anthropic'], nativeAuth: { env: ['ANTHROPIC_API_KEY'], oauth: false } },
+      { provider: 'groq', displayName: 'Groq', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'groq'] },
+    ],
+  }
+  const { rt } = makeHarness({ services: { credentials, settings, llm } })
+
+  // 1. Second-order bypass attempts: mutate web-deepseek-api.searchApiKeyEnv to model/catalog refs -> describe/set/unset MUST be refused!
+  for (const targetRef of ['DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GROQ_API_KEY', 'CUSTOM_LLM_KEY', 'RECORD_MODEL_KEY']) {
+    await rt.engineEndpoint('settings-mutate', {
+      ns: 'web-deepseek-api',
+      ops: [{ op: 'set', path: ['searchApiKeyEnv'], value: targetRef }],
+    })
+    await assert.rejects(
+      () => rt.engineEndpoint('credentials-describe', { refs: [targetRef] }),
+      err => err?.code === 'bot/refused' && /Models/i.test(err.message),
+      `describe must refuse second-order mutated model ref ${targetRef}`,
+    )
+    await assert.rejects(
+      () => rt.engineEndpoint('credentials-set', { ref: targetRef, value: 'sk-hijacked' }),
+      err => err?.code === 'bot/refused' && /Models/i.test(err.message),
+      `set must refuse second-order mutated model ref ${targetRef}`,
+    )
+    await assert.rejects(
+      () => rt.engineEndpoint('credentials-unset', { ref: targetRef }),
+      err => err?.code === 'bot/refused' && /Models/i.test(err.message),
+      `unset must refuse second-order mutated model ref ${targetRef}`,
+    )
+  }
+  assert.equal(store.get('DEEPSEEK_API_KEY'), 'sk-model-ds')
+  assert.equal(store.get('OPENAI_API_KEY'), 'sk-model-oa')
+  assert.equal(store.get('ANTHROPIC_API_KEY'), 'sk-model-an')
+  assert.equal(store.get('CUSTOM_LLM_KEY'), 'sk-model-custom')
+
+  // 2. Static schema default that collides with llm-deepseek-api-key (real DSH web-search-deepseek default = DEEPSEEK_API_KEY):
+  //    describe shows read-only managedBy: 'models' status, while set/unset are strictly refused!
+  descriptors[0].base.apiKeyEnv = 'DEEPSEEK_API_KEY'
+  descriptors[0].value.apiKeyEnv = 'DEEPSEEK_API_KEY'
+  descriptors[0].schema.dict.apiKeyEnv.meta.default = 'DEEPSEEK_API_KEY'
+  const sharedDesc = await rt.engineEndpoint('credentials-describe', { refs: ['DEEPSEEK_API_KEY'] })
+  assert.deepEqual(sharedDesc.views.DEEPSEEK_API_KEY, { configured: true, writable: false, source: 'file', managedBy: 'models' })
+  await assert.rejects(() => rt.engineEndpoint('credentials-set', { ref: 'DEEPSEEK_API_KEY', value: 'sk-overwrite' }), err => err?.code === 'bot/refused' && /Models/i.test(err.message))
+  await assert.rejects(() => rt.engineEndpoint('credentials-unset', { ref: 'DEEPSEEK_API_KEY' }), err => err?.code === 'bot/refused' && /Models/i.test(err.message))
+  assert.equal(store.get('DEEPSEEK_API_KEY'), 'sk-model-ds')
+
+  // 3. Static schema default NOT referenced by any model provider IS writable.
+  descriptors[0].base.apiKeyEnv = 'WEB_SEARCH_DEFAULT_KEY'
+  descriptors[0].value.apiKeyEnv = 'WEB_SEARCH_DEFAULT_KEY'
+  descriptors[0].schema.dict.apiKeyEnv.meta.default = 'WEB_SEARCH_DEFAULT_KEY'
+  const defSet = await rt.engineEndpoint('credentials-set', { ref: 'WEB_SEARCH_DEFAULT_KEY', value: 'sk-web-default' })
+  assert.equal(defSet.configured, true)
+  assert.equal(store.get('WEB_SEARCH_DEFAULT_KEY'), 'sk-web-default')
+  await rt.engineEndpoint('credentials-unset', { ref: 'WEB_SEARCH_DEFAULT_KEY' })
+  assert.equal(store.has('WEB_SEARCH_DEFAULT_KEY'), false)
+
+  // 4. Non-conflicting custom ref configured in web-deepseek-api.searchApiKeyEnv IS allowed for describe/set/unset.
+  await rt.engineEndpoint('settings-mutate', {
+    ns: 'web-deepseek-api',
+    ops: [{ op: 'set', path: ['searchApiKeyEnv'], value: 'MY_CUSTOM_SEARCH_KEY' }],
+  })
+  const customDesc = await rt.engineEndpoint('credentials-describe', { refs: ['MY_CUSTOM_SEARCH_KEY'] })
+  assert.equal(customDesc.views.MY_CUSTOM_SEARCH_KEY.configured, false)
+  const customSet = await rt.engineEndpoint('credentials-set', { ref: 'MY_CUSTOM_SEARCH_KEY', value: 'sk-web-custom' })
+  assert.equal(customSet.configured, true)
+  assert.equal(store.get('MY_CUSTOM_SEARCH_KEY'), 'sk-web-custom')
+  await rt.engineEndpoint('credentials-unset', { ref: 'MY_CUSTOM_SEARCH_KEY' })
+  assert.equal(store.has('MY_CUSTOM_SEARCH_KEY'), false)
+
+  // 5. Env-sourced credential where local provider still reports writable: true -> unset MUST be refused uniformly on host.
+  await rt.engineEndpoint('settings-mutate', {
+    ns: 'web-deepseek-api',
+    ops: [{ op: 'set', path: ['searchApiKeyEnv'], value: 'ENV_ONLY_WEB_KEY' }],
+  })
+  await assert.rejects(() => rt.engineEndpoint('credentials-unset', { ref: 'ENV_ONLY_WEB_KEY' }), { code: 'bot/refused' })
+})

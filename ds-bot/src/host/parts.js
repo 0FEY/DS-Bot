@@ -20,7 +20,7 @@ import { openTurnAt } from './btw.js'
 import { AUTO_SWITCH_RESUME_LIMIT, HANDOFF_ACK, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isSilentTurnText, LOCAL_AGENT_SESSION_LOST_LIMIT, REPLY_KIND, SOURCE_KIND } from './constants.js'
 import { BLOCKING_CODES, PAUSED_CODES } from './turns.js'
 import { DEFAULT_BYTES_PER_TOKEN, computeHandoffBudget, countMessageAttachments, fitHandoffHistory, measureMessagesBytes, utf8Bytes } from './handoff-budget.js'
-import { isContextOnlyMessage, isContextOnlySource, isSilentBotSource } from './context-messages.js'
+import { FORWARDED_UNKNOWN_SOURCE_KIND, isContextOnlyMessage, isContextOnlySource, isSilentBotSource } from './context-messages.js'
 import { buildCheckpointPack, extractToolTrail, toolArgSummary as summarizeToolArg } from './context-pack.js'
 import { install as ensureContextRuntime } from './context-runtime.js'
 import { assembleLlmStream } from './models.js'
@@ -171,17 +171,197 @@ export function historyEntry(event, group) {
   return { answer: false, who: ours ? 'bot' : 'user', text: skipped ? '' : text, keepAnswers: !skipped || (ours && source.resume === true) }
 }
 
+// Iterates Markdown lines outside CommonMark fenced code blocks (` ``` ` / `~~~`).
+// Backtick openers reject info strings containing backticks so inline code spans like
+// ```foo``` are never misread as opening fences.
+function forEachOutsideFence(lines, fn) {
+  let fenceChar = ''
+  let fenceLen = 0
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (fenceChar === '') {
+      const open = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line)
+      if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
+        fenceChar = open[1][0]
+        fenceLen = open[1].length
+        continue
+      }
+      fn(line, i)
+    } else {
+      const close = new RegExp(`^ {0,3}${fenceChar === '`' ? '`' : '~'}{${fenceLen},}[ \\t]*$`)
+      if (close.test(line)) {
+        fenceChar = ''
+        fenceLen = 0
+      }
+    }
+  }
+}
+
 // A note with every heading in order but some translated (e.g. "## 目标" for "## Goals")
 // gets the headings as written, so the note is not thrown away over its headings alone.
 // A known heading in another place (repeated or out of order) keeps the note as it is.
 export function canonicalHeadings(note, names) {
   const lines = note.split('\n')
-  const at = lines.flatMap((line, index) => /^##\s+\S/.test(line) ? [index] : [])
+  const at = []
+  forEachOutsideFence(lines, (line, index) => {
+    if (/^##\s+\S/.test(line)) at.push(index)
+  })
   const heading = index => lines[index].replace(/^##\s+/, '').trim()
   if (at.length !== names.length || at.every((index, n) => heading(index) === names[n])) return note
   if (at.some((index, n) => names.includes(heading(index)) && heading(index) !== names[n])) return note
   at.forEach((index, n) => { lines[index] = `## ${names[n]}` })
   return lines.join('\n')
+}
+
+const NOTE_HEADING_ALIASES = new Map([
+  ['goals', 'Goals'],
+  ['goal', 'Goals'],
+  ['目标', 'Goals'],
+  ['用户目标', 'Goals'],
+  ['当前目标', 'Goals'],
+  ['核心目标', 'Goals'],
+  ['constraints and preferences', 'Constraints and preferences'],
+  ['constraints & preferences', 'Constraints and preferences'],
+  ['约束与偏好', 'Constraints and preferences'],
+  ['约束和偏好', 'Constraints and preferences'],
+  ['约束及偏好', 'Constraints and preferences'],
+  ['偏好与约束', 'Constraints and preferences'],
+  ['约束与要求', 'Constraints and preferences'],
+  ['规则与偏好', 'Constraints and preferences'],
+  ['限制与偏好', 'Constraints and preferences'],
+  ['progress', 'Progress'],
+  ['进展', 'Progress'],
+  ['进度', 'Progress'],
+  ['当前进展', 'Progress'],
+  ['工作进展', 'Progress'],
+  ['完成进度', 'Progress'],
+  ['decisions', 'Decisions'],
+  ['decision', 'Decisions'],
+  ['决策', 'Decisions'],
+  ['决定', 'Decisions'],
+  ['已做决策', 'Decisions'],
+  ['关键决策', 'Decisions'],
+  ['决策记录', 'Decisions'],
+  ['facts to keep', 'Facts to keep'],
+  ['key facts', 'Facts to keep'],
+  ['需要保留的事实', 'Facts to keep'],
+  ['保留的事实', 'Facts to keep'],
+  ['关键事实', 'Facts to keep'],
+  ['重要事实', 'Facts to keep'],
+  ['保留事实', 'Facts to keep'],
+  ['事实', 'Facts to keep'],
+  ['事实记录', 'Facts to keep'],
+  ['open threads', 'Open threads'],
+  ['未完事项', 'Open threads'],
+  ['待办事项', 'Open threads'],
+  ['开放事项', 'Open threads'],
+  ['未决事项', 'Open threads'],
+  ['进行中事项', 'Open threads'],
+  ['待跟进事项', 'Open threads'],
+  ['未完成事项', 'Open threads'],
+  ['next step', 'Next step'],
+  ['next steps', 'Next step'],
+  ['下一步', 'Next step'],
+  ['下一步行动', 'Next step'],
+  ['下步行动', 'Next step'],
+  ['下步计划', 'Next step'],
+  ['下一步计划', 'Next step'],
+  ['接下来', 'Next step'],
+  ['where to look', 'Where to look'],
+  ['查找线索', 'Where to look'],
+  ['检索线索', 'Where to look'],
+  ['查阅位置', 'Where to look'],
+  ['参考位置', 'Where to look'],
+  ['去哪找', 'Where to look'],
+  ['查找位置', 'Where to look'],
+  ['定位线索', 'Where to look'],
+])
+
+// Unwrap only when the opening fence on line 1 stays open until the very last line,
+// never when a note starts and ends with two separate code blocks.
+function stripOuterFence(text) {
+  const trimmed = text.trim()
+  const lines = trimmed.split(/\r?\n/)
+  if (lines.length < 3) return trimmed
+  const open = /^(`{3,}|~{3,})(?:markdown|md|text)?[ \t]*$/i.exec(lines[0])
+  if (!open) return trimmed
+  const fenceChar = open[1][0]
+  const fenceLen = open[1].length
+  const closeRe = new RegExp(`^ {0,3}${fenceChar === '`' ? '`' : '~'}{${fenceLen},}[ \\t]*$`)
+  if (!closeRe.test(lines[lines.length - 1])) return trimmed
+  for (let i = 1; i < lines.length - 1; i += 1) {
+    if (closeRe.test(lines[i])) return trimmed
+  }
+  return lines.slice(1, -1).join('\n').trim()
+}
+
+const PURE_CJK_GLOSS = /^[\u4e00-\u9fff\s、与和及的]+$/
+
+function matchNoteHeading(rawHeading, allowed) {
+  const cleanPiece = value => value.trim()
+    .replace(/^\*{1,2}(.+?)\*{1,2}$/, '$1')
+    .replace(/^_{1,2}(.+?)_{1,2}$/, '$1')
+    .replace(/[:：]\s*$/, '')
+    .trim()
+  const cleaned = cleanPiece(
+    cleanPiece(rawHeading)
+      .replace(/^(?:(?:\(?\d{1,2}\)?|[一二三四五六七八])[.、)）]\s*|（\d{1,2}）\s*)/, ''),
+  )
+  if (cleaned === '') return undefined
+  const direct = NOTE_HEADING_ALIASES.get(cleaned.toLowerCase())
+  if (direct !== undefined && allowed.has(direct)) return direct
+  // Parenthetical gloss, e.g. "Goals (目标)" or "**Goals**（目标）".
+  const stripped = cleanPiece(cleaned.replace(/\s*[（(][^()（）]{1,40}[)）]\s*$/, ''))
+  const fromGloss = NOTE_HEADING_ALIASES.get(stripped.toLowerCase())
+  if (fromGloss !== undefined && allowed.has(fromGloss)) return fromGloss
+  // Two-part bilingual heading only, e.g. "决策 / Decisions" or "Goals — 目标与范围".
+  // Reject arbitrary subheadings like "PR #123 — Decisions".
+  const parts = stripped.split(/\s*(?:\/|—|–|--|\|)\s*/).map(cleanPiece).filter(Boolean)
+  if (parts.length === 2) {
+    const first = NOTE_HEADING_ALIASES.get(parts[0].toLowerCase())
+    const second = NOTE_HEADING_ALIASES.get(parts[1].toLowerCase())
+    if (first !== undefined && first === second && allowed.has(first)) return first
+    if (first !== undefined && allowed.has(first) && PURE_CJK_GLOSS.test(parts[1])) return first
+    if (second !== undefined && allowed.has(second) && PURE_CJK_GLOSS.test(parts[0])) return second
+  }
+  return undefined
+}
+
+// Normalizes real-world model heading drift (outer code fence, numbered/bold/bilingual/Chinese
+// headings) to the canonical English `## <Name>` form before falling back to positional mapping.
+export function normalizeNoteHeadings(raw, names) {
+  const unwrapped = stripOuterFence(String(raw ?? ''))
+  if (unwrapped === '') return ''
+  const allowed = new Set(names)
+  const lowerToCanonical = new Map(names.map(name => [name.toLowerCase(), name]))
+  const lines = unwrapped.split('\n')
+  const seen = new Set()
+  // Pre-seed with column-0 canonical headings outside code fences (matching missingSections)
+  // so subheadings earlier in an already-valid note are never hijacked, while indented
+  // headings (1-3 spaces) still normalize cleanly to column 0.
+  forEachOutsideFence(lines, (line) => {
+    const match = /^#{1,4}\s*([^#\n]+?)\s*:?\s*$/.exec(line)
+    if (!match) return
+    const canonical = lowerToCanonical.get(match[1].trim().toLowerCase())
+    if (canonical !== undefined) seen.add(canonical)
+  })
+  if (seen.size === allowed.size) return unwrapped
+  let changed = false
+  forEachOutsideFence(lines, (line, i) => {
+    const headingMatch = /^ {0,3}#{1,4}\s+(.+?)\s*#*$/.exec(line)
+      ?? /^ {0,3}\*\*([^*\n]{2,80})\*\*\s*[:：]?\s*$/.exec(line)
+    if (!headingMatch) return
+    const canonical = matchNoteHeading(headingMatch[1], allowed)
+    if (canonical === undefined || seen.has(canonical)) return
+    seen.add(canonical)
+    const next = `## ${canonical}`
+    if (lines[i] !== next) {
+      lines[i] = next
+      changed = true
+    }
+  })
+  const normalized = changed ? lines.join('\n') : unwrapped
+  return canonicalHeadings(normalized, names)
 }
 
 export function install(rt) {
@@ -831,8 +1011,13 @@ export function install(rt) {
   const CHECKPOINT_RETRY_SHORTER = 'Your last checkpoint summary was cut off at the output limit. Write it again, much shorter (at most about 500 words): keep thinking minimal, skip prose, use terse bullets only, and keep exact identifiers, decisions, and remaining work.'
   const CHECKPOINT_PARTIAL_MIN = 200
   const noteRetryMissing = missing => `Your last note lacked these headings, so it was not used: ${missing.map(name => `"## ${name}"`).join(', ')}. Write the whole note again with every heading exactly as given, in English.`
-  const missingSections = note => NOTE_SECTIONS.map(([name]) => name)
-    .filter(name => !new RegExp(`^#{1,4}\\s*${escapeRegExp(name)}\\s*:?\\s*$`, 'mi').test(note))
+  const missingSections = (note) => {
+    const outside = []
+    forEachOutsideFence(String(note ?? '').split('\n'), line => outside.push(line))
+    const text = outside.join('\n')
+    return NOTE_SECTIONS.map(([name]) => name)
+      .filter(name => !new RegExp(`^#{1,4}\\s*${escapeRegExp(name)}\\s*:?\\s*$`, 'mi').test(text))
+  }
 
   // What a note may spend on reasoning and on output. Thinking counts against the same
   // output budget, so ask for the least the model offers — 'off' when it has one, else
@@ -863,6 +1048,25 @@ export function install(rt) {
       const status = current?.status ?? current?.failure?.status
       const message = String(current?.message ?? current?.failure?.message ?? current ?? '')
       if (code === OVERFLOW || status === 413 || TOO_LARGE.test(message) || isContextWindowExceededError(message)) return true
+      current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
+    }
+    return false
+  }
+
+  const PREFIX_SHAPE_CODES = new Set(['INVALID_REQUEST', 'BAD_REQUEST', 'INVALID_REPLAY_STATE'])
+  const AMBIGUOUS_400_CODES = new Set(['', 'UNKNOWN', 'PI_AI_ERROR'])
+  const isPrefixShapeError = (error) => {
+    const seen = new Set()
+    let current = error
+    for (let depth = 0; current !== undefined && current !== null && depth < 8; depth += 1) {
+      if (typeof current === 'object') {
+        if (seen.has(current)) break
+        seen.add(current)
+      }
+      const code = current?.code ?? current?.failure?.code
+      const status = current?.status ?? current?.failure?.status
+      if (PREFIX_SHAPE_CODES.has(code)) return true
+      if (status === 400 && (code === undefined || AMBIGUOUS_400_CODES.has(code))) return true
       current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
     }
     return false
@@ -1129,18 +1333,29 @@ export function install(rt) {
       try {
         ;({ text, finish, usage } = await request(prompt, attempt, { withoutTools, lowerEffort, compactInput }))
       } catch (error) {
-        if (attempt < NOTE_ATTEMPTS && canCompact && !compactInput && !signal?.aborted && isSizeError(error)) {
+        const sizeFailure = isSizeError(error)
+        const shapeFailure = !sizeFailure && !withoutTools && isPrefixShapeError(error)
+        if (attempt < NOTE_ATTEMPTS && canCompact && !compactInput && !signal?.aborted && (sizeFailure || shapeFailure)) {
           compactInput = true
           withoutTools = true
           lowerEffort = true
-          problem = 'the conversation was too large for a full-prefix note'
-          retry = NOTE_RETRY_SHORTER
-          rt.warn('ds-bot: handoff note attempt %d of %d for %s on %s/%s overflowed input window; retrying with compacted history: %s', attempt, NOTE_ATTEMPTS, session.id, route.provider, route.model, error?.message ?? error)
+          problem = sizeFailure
+            ? 'the conversation was too large for a full-prefix note'
+            : 'the provider rejected the full-prefix note request'
+          retry = sizeFailure
+            ? NOTE_RETRY_SHORTER
+            : 'Output the handoff note as plain Markdown text only, without calling any tools.'
+          rt.warn(
+            sizeFailure
+              ? 'ds-bot: handoff note attempt %d of %d for %s on %s/%s overflowed input window; retrying with compacted history: %s'
+              : 'ds-bot: handoff note attempt %d of %d for %s on %s/%s rejected full-prefix request; retrying with compacted tool-free history: %s',
+            attempt, NOTE_ATTEMPTS, session.id, route.provider, route.model, error?.message ?? error,
+          )
           continue
         }
         throw error
       }
-      const note = missingSections(text).length > 0 ? canonicalHeadings(text, NOTE_SECTIONS.map(([name]) => name)) : text
+      const note = normalizeNoteHeadings(text, NOTE_SECTIONS.map(([name]) => name))
       const missing = missingSections(note)
       if (finish === 'max-tokens') {
         if (isUsablePartialNote(note, missing)) {
@@ -1157,7 +1372,9 @@ export function install(rt) {
         retry = 'Output the handoff note as plain Markdown text only, without calling any tools.'
       } else if (note === '') {
         problem = 'it was empty'
-        retry = undefined
+        withoutTools = true
+        lowerEffort = true
+        retry = 'Your last response was empty. Output the handoff note as plain Markdown text only, without calling any tools.'
       } else if (missing.length > 0) {
         if (isUsablePartialNote(note, missing)) {
           bestPartial = recordBest(bestPartial, { note, attempts: attempt, finish, usage, missing, score: NOTE_SECTIONS.length - missing.length })
@@ -1588,6 +1805,24 @@ export function install(rt) {
 
   const prunerOf = agent => ctx.get?.('agentPresets')?.serviceFor?.(agent, 'toolResultPruner') ?? ctx.get?.('toolResultPruner')
 
+  // Whether the Session currently has an open turn. The Session-format reader rejects a
+  // tool/result replacement recorded outside one ("tool/result is outside an open turn"),
+  // and that rejection makes the whole log unloadable with no way to heal it — so pruning
+  // may only write its replacement events while a turn is open. Fail closed: when the
+  // agents registry cannot answer, treat the turn as closed and prune nothing.
+  const turnIsOpen = session => {
+    if (session === undefined) return false
+    const agents = ctx.get?.('agents')
+    if (typeof agents?.turnBoundaryOf !== 'function') return false
+    let boundary
+    try {
+      boundary = agents.turnBoundaryOf(session)
+    } catch {
+      return false
+    }
+    return boundary?.openTurnStartSeq !== null && boundary?.openTurnStartSeq !== undefined
+  }
+
   // Sequence boundary of the active turn's start so mid-turn pruning protects every
   // tool output produced in this turn — including ones before a mid-turn steer or
   // runtime-context user/message. Falls back to the last waking user/message only
@@ -1695,6 +1930,11 @@ export function install(rt) {
     const pruner = prunerOf(agent)
     if (typeof pruner?.pruneSession !== 'function') return { pruned: 0 }
     const run = async () => {
+      // A replacement recorded outside an open turn corrupts the whole log (see
+      // turnIsOpen): an idle pass defers instead, and a later turn's pre-step reclaims it
+      // once that turn grows past the mid-turn soft line. This guard covers the
+      // closed-turn path only; `inTurn` callers already run inside one.
+      if (!inTurn && !turnIsOpen(agent.session)) return { pruned: 0, deferred: true }
       const before = tokensOf(agent.session)
       let count = 0
       let charsRemoved = 0
@@ -2190,6 +2430,25 @@ export function install(rt) {
     return { seenTransferIds, seenExchangeIds }
   }
 
+  const isPlainSource = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+  const hasValidV4SourceKind = source => isPlainSource(source)
+    && typeof source.kind === 'string'
+    && source.kind.trim() !== ''
+    && source.kind !== 'plugin'
+  const forwardedSourceOf = (message, key) => {
+    const raw = message?.source
+    // DSH v4 rejects user/message events without a producer-owned source.kind (#2009),
+    // including blank strings and the retired 'plugin' wrapper. Fall back to a non-user,
+    // context-only DS Bot kind so unknown/sourceless messages stay non-waking and are
+    // never escalated into human user prompts.
+    const base = hasValidV4SourceKind(raw)
+      ? raw
+      : { ...(isPlainSource(raw) ? raw : {}), kind: FORWARDED_UNKNOWN_SOURCE_KIND }
+    return key !== undefined && base.transferId === undefined
+      ? { ...base, transferId: key }
+      : base
+  }
+
   // Input for an earlier part goes on in the current one: a browser may still show the
   // old part, and a turn stopped for a switch hands on what it claimed.
   async function forward(owner, messages, target = currentOf(owner)) {
@@ -2216,10 +2475,8 @@ export function install(rt) {
         flushNeeded = true
         continue
       }
-      const source = message.source
-        ? { ...message.source, ...(key !== undefined && message.source.transferId === undefined ? { transferId: key } : {}) }
-        : (key !== undefined ? { transferId: key } : undefined)
-      const copy = createUserMessage({ content: message.content, ...(source ? { source } : {}) })
+      const source = forwardedSourceOf(message, key)
+      const copy = createUserMessage({ content: message.content, source })
       if (isSilentRelay(message)) {
         if (rt.injectSilent ? rt.injectSilent(target, copy, agent) : (agent.inject(copy), true)) flushNeeded = true
       } else if (isWakingSource(message.source)) {
@@ -3839,21 +4096,19 @@ export function install(rt) {
       // prefix cache intact so writeNote / writeCheckpoint run on the hot KV prefix.
       const pruner = prunerOf(agent)
       const dry = pruner === undefined ? { count: 0, saved: 0 } : estimatePrunableSavings(agent.session, pruner)
-      const shouldPruneFirst = pruner !== undefined && (dry === undefined || (dry.count > 0 && tokens - dry.saved < lines.check))
-      if (shouldPruneFirst) {
-        const pruned = await pruneToolResults(agent, { inTurn: false })
-        if (pruned.busy === true) return
-        if (pruned.pruned > 0) {
-          const afterPrune = tokensOf(agent.session)
-          if (afterPrune !== undefined && afterPrune < lines.check) {
-            midTurnCondensed.delete(agent.id)
-            partBase.set(agent.id, afterPrune)
-            return
-          }
-        }
-      } else if (!await tryMaintenanceIdle(agent)) {
+      // Defer only when the dry run positively says pruning alone would land below the line:
+      // an unknown saving is not that promise, and treating it as one would skip every idle
+      // maintenance pass for a part this check cannot measure.
+      const prunableOnly = pruner !== undefined && dry !== undefined && dry.count > 0 && tokens - dry.saved < lines.check
+      if (prunableOnly) {
+        // Pruning alone may land below the line, but its replacement records may only be
+        // written inside an open turn (see turnIsOpen): leave the history alone here and let
+        // a later turn's pre-step reclaim it once that turn grows past the mid-turn soft
+        // line. Still no LLM pass for a size pruning covers.
+        ctx.logger.info('ds-bot: deferring tool-result pruning for %s to its next turn (%d tokens at the check line %d)', agent.id, tokens, lines.check)
         return
       }
+      if (!await tryMaintenanceIdle(agent)) return
       if (!isAgentIdle(agent)) return
       midTurnCondensed.delete(agent.id)
       if (engineOf(agent) === undefined && !await canMakeRoom(agent)) {
@@ -4023,7 +4278,7 @@ export function install(rt) {
   // in the part's history. When nothing is left to do, that turn's reply is a fixed
   // line instead of a model call.
   ctx.on('llm/stream', (options, next) => {
-    if (options.sessionId === undefined || options.purpose !== undefined || rt.ownRequest(options)) return next()
+    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || options.purpose !== undefined || rt.ownRequest(options)) return next()
     const messages = options.messages ?? []
     const since = messages.findLastIndex(message => message.role === 'assistant' || message.role === 'tool') + 1
     const opened = messages.slice(since).filter(message => message.role === 'user' && isWakingSource(message.source))
@@ -4094,8 +4349,11 @@ export function install(rt) {
         const isLiveBotTurn = !sawTurnBoundary && liveBotTriggered
           && (live.turn === undefined || eventTurn === undefined || eventTurn === live.turn)
         if (options.taskView !== true && (turnKind === 'bot' || isLiveBotTurn) && isSilentTurnText(textOf(content))) continue
+        const step = typeof event.data?.step === 'number' && Number.isInteger(event.data.step) ? event.data.step : undefined
         for (const block of content) {
-          if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') stamp(event, { kind: 'bot', text: block.text, time: event.time })
+          if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
+            stamp(event, { kind: 'bot', text: block.text, time: event.time, ...(step !== undefined ? { step } : {}) })
+          }
         }
         continue
       }
@@ -4164,14 +4422,29 @@ export function install(rt) {
         const replies = range === undefined
           ? (preview === undefined ? null : rt.groupRelayReplies(partId, preview)) ?? parseReplies(text).replies
           : room === undefined ? [] : rt.groupRows(room.id, range.from, range.to, range.anchor)
-        for (const { reply, texts, files, time, duration, claims, changes } of stackReplies(replies)) {
+        const callId = typeof message?.toolCallId === 'string' && message.toolCallId !== '' ? message.toolCallId : undefined
+        for (const { reply, index, texts, files, time, duration, claims, changes } of stackReplies(replies)) {
           // Reply rows take the reply's own time, and no seq: several rows share
           // the result event's seq, which the chat keys a post's anchor by.
           const item = { time: time ?? reply.time ?? event.time }
           if (turn !== undefined) item.turn = turn
           if (reply.kind === 'user') items.push({ kind: 'user', text: reply.text, ...(reply.via ? { via: reply.via } : {}), ...item })
-          else if (reply.kind === undefined) items.push({ kind: 'post', botId: reply.botId ?? null, name: reply.name ?? null, texts, ...(files.length > 0 ? { presented: files } : {}), ...(claims === undefined ? {} : { claims }), ...(changes === undefined ? {} : { changes }), ...item, ...(duration === undefined ? {} : { duration }) })
-          else items.push({ kind: 'relay', reply, ...item })
+          else if (reply.kind === undefined) {
+            const messageId = Number.isInteger(reply.roomSeq) ? `line:${reply.roomSeq}` : undefined
+            items.push({
+              kind: 'post',
+              botId: reply.botId ?? null,
+              name: reply.name ?? null,
+              texts,
+              ...(files.length > 0 ? { presented: files } : {}),
+              ...(claims === undefined ? {} : { claims }),
+              ...(changes === undefined ? {} : { changes }),
+              ...(messageId !== undefined ? { messageId } : {}),
+              ...(callId !== undefined ? { callId, relayIndex: index } : {}),
+              ...item,
+              ...(duration === undefined ? {} : { duration }),
+            })
+          } else items.push({ kind: 'relay', reply, ...item })
         }
         continue
       }
@@ -4190,9 +4463,11 @@ export function install(rt) {
         const content = Array.isArray(event.data.content) ? event.data.content : []
         const imageRefs = content.filter(block => block?.type === 'image' && block.attachment !== undefined)
           .map(block => ({ attachmentId: block.attachment.attachmentId, mime: block.attachment.mediaType ?? block.attachment.mime ?? block.attachment.mimeType, name: block.attachment.name }))
+        const fileRefs = content.filter(block => block?.type === 'file' && block.attachment !== undefined)
+          .map(block => ({ attachmentId: block.attachment.attachmentId, name: block.attachment.name, bytes: block.attachment.bytes }))
         const images = content.filter(block => block?.type === 'image').length
         const via = viaOf(source)
-        stamp(event, { kind: 'user', text: textOf(content), ...(images > 0 ? { images } : {}), ...(imageRefs.length > 0 ? { imageRefs } : {}), ...(via ? { via } : {}), time: event.time })
+        stamp(event, { kind: 'user', text: textOf(content), ...(images > 0 ? { images } : {}), ...(imageRefs.length > 0 ? { imageRefs } : {}), ...(fileRefs.length > 0 ? { fileRefs } : {}), ...(via ? { via } : {}), time: event.time })
       } else if (source?.kind === REPLY_KIND) {
         const text = textOf(event.data.content)
         const reply = readReply(text)
@@ -4210,6 +4485,7 @@ export function install(rt) {
           kind: 'post',
           botId: source.senderSessionId ?? null,
           name: source.senderName ?? null,
+          ...(typeof source.exchangeId === 'string' && source.exchangeId !== '' ? { messageId: `post:${source.exchangeId}` } : {}),
           ...(source.claims === undefined ? {} : { claims: source.claims }),
           ...(source.changes === undefined ? {} : { changes: source.changes }),
           text: textOf(content).replace(/^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, ''),
@@ -4302,7 +4578,9 @@ export function install(rt) {
       }
     } else if (index < parts.length - 1) {
       for (const item of items) {
-        if (item.sessionId === undefined && (item.kind === 'bot' || item.kind === 'post')) item.sessionId = part.sessionId
+        if (item.sessionId === undefined && (item.kind === 'bot' || item.kind === 'post' || (item.kind === 'user' && (item.imageRefs !== undefined || item.fileRefs !== undefined)))) {
+          item.sessionId = part.sessionId
+        }
       }
     }
     const more = !hitFloor && page.hasMore && events.length > 0
@@ -4686,8 +4964,17 @@ export function install(rt) {
     }
     // Register session ownership BEFORE any native CLI fork writes `state.localAgents.sessions[sessionId]`
     // so a concurrent `pruneLocalAgentSessions(liveRaw)` pass can never delete the new record.
+    // A DSH-forked task inherits the parent's prompt prefix and cache affinity root so
+    // step 1 hits the parent's warm KV cache instead of invalidating tools/system prompt.
+    const cacheRoot = dshForked ? (rt.cacheAffinityOf?.(fromSessionId) ?? fromSessionId) : undefined
     rt.chatOwners.set(sessionId, bot.id)
-    rt.taskOwners.set(sessionId, { botId: bot.id, taskId: task.id, ...(room ? { roomId: room.id } : {}) })
+    rt.taskOwners.set(sessionId, {
+      botId: bot.id,
+      taskId: task.id,
+      ...(room ? { roomId: room.id } : {}),
+      ...(dshForked ? { preservePrefix: true } : {}),
+    })
+    if (dshForked && cacheRoot !== undefined) rt.setCacheAffinity?.(sessionId, cacheRoot)
     if (fork !== false && isLocal && dir === defaultDir && typeof rt.forkLocalAgentSession === 'function') {
       const parsed = splitRef(picked?.ref ?? bot.model ?? bot.appliedModel)
       const canForkCli = capabilities.canFork === true
@@ -4707,6 +4994,7 @@ export function install(rt) {
       if (rt.botOf(bot.id) !== bot || (room !== undefined && (rt.roomOf(room.id) !== room || !room.members.includes(bot.id)))) {
         rt.chatOwners.delete(sessionId)
         rt.taskOwners.delete(sessionId)
+        rt.forgetCacheAffinity?.(sessionId)
         rt.forgetLocalAgentSession?.(sessionId)
         await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true })
           .catch(error => rt.warn('ds-bot: unused task part of %s not archived: %s', bot.name, error))
@@ -4740,6 +5028,7 @@ export function install(rt) {
       sessionId,
       segments: [],
       startSeq,
+      ...(dshForked ? { forkedPrefixSessionId: sessionId, ...(cacheRoot !== undefined ? { cacheAffinityId: cacheRoot } : {}) } : {}),
       ...(workDir !== undefined ? { workDir } : {}),
     }
     ;(bot.tasks ??= []).push(stored)
@@ -4795,7 +5084,8 @@ export function install(rt) {
         await selectRoute({ name: bot.name }, sessionId, now)
       }
     }
-    return { sessionId, forked, syncRoute }
+    const cacheAffinityId = forked ? (rt.cacheAffinityOf?.(fromSessionId) ?? fromSessionId) : undefined
+    return { sessionId, forked, syncRoute, ...(cacheAffinityId !== undefined ? { cacheAffinityId } : {}) }
   }
 
   // Read-only transcript paging for one background task across its own segments,
@@ -4840,6 +5130,7 @@ export function install(rt) {
   const forgetSessionParts = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
     contextRuntime.forget(sessionId)
+    rt.forgetCacheAffinity?.(sessionId)
     rt.forgetLocalAgentSession?.(sessionId)
     rt.forgetChatIndexSession?.(sessionId)
     condensedUnmeasured.delete(sessionId)
@@ -4941,6 +5232,8 @@ export function install(rt) {
         return { sessionId: rt.chatOf(bot.id), recovered: false }
       }
       bot.sessionId = freshId
+      delete bot.cacheAffinitySessionId
+      delete bot.cacheAffinityId
       finishPresetClear(bot, lostId, presetAtCreation !== undefined ? freshId : undefined)
       if (bot.sessionMissing === lostId) delete bot.sessionMissing
       if (bot.failures?.[lostId] !== undefined) {
@@ -4972,6 +5265,11 @@ export function install(rt) {
       // never strands persisted silent notes under an unowned `freshId`.
       await rt.save({ required: true })
       try {
+        const existingDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+        if (existingDb && !existingDb.readonly && !existingDb.isClosed?.()) {
+          const fg = existingDb.getForegroundWork(bot.id)
+          if (fg !== undefined) existingDb.rebindSession(fg.workId, freshId)
+        }
         await rt.moveSilentNotes?.(lostId, freshId, { awaitFlush: true, rethrow: true })
         await rt.moveSchedules?.(lostId, freshId, { resolveTarget: () => rt.chatOf(bot.id) })
         delete state.switching[lostId]

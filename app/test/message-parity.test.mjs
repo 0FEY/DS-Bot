@@ -4,21 +4,29 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
-import { DICTIONARY, installLocale, t } from '../../ds-bot/src/client/i18n.js'
+import { DICTIONARY, installLocale, loadAllLocales, t } from '../../ds-bot/src/client/i18n.js'
 import { installMiniDom } from './mini-dom.mjs'
 
 const entryCode = `
   export {
     MarkdownText,
+    markdownUrlTransform,
     projectUserText,
     FileTypeIcon,
     JsonBlock,
   } from './ui/src/primitives.js'
   export { ensureLanguage, isLanguageLoaded, highlightSync } from './ui/src/code-highlight.js'
-  export { ensureKatex, normalizeMathDelimiters, escapeCurrencyDollars } from './ui/src/math-render.js'
+  export { ensureKatex, normalizeMathDelimiters, escapeCurrencyDollars, serializeMathCopySelection } from './ui/src/math-render.js'
+  export { fromMarkdown as dshFromMarkdown } from 'mdast-util-from-markdown'
+  export { gfmFromMarkdown as dshGfmFromMarkdown } from 'mdast-util-gfm'
+  export { mathFromMarkdown as dshMathFromMarkdown } from 'mdast-util-math'
+  export { gfm as dshGfm } from 'micromark-extension-gfm'
+  export { math as dshMath } from 'micromark-extension-math'
+  export { cjkFriendlyStrong as dshCjkFriendlyStrong } from '@deepseek-ai/dsh-client-ui-primitives/src/markdown/cjkFriendlyStrong.ts'
   export { parseFileTarget, parseLocalFileHref, isInlineCodeFilePath, extractUserFileRefs, matchFileMention } from './ui/src/file-references.js'
   export { UserMessageText, tokenizeUserText, copyableUserText } from './ui/src/user-text.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
+  export { buildSessionRows } from './ui/src/session-transcript.js'
   export { feedbackErrorMessage } from './ui/src/classic-feedback.js'
   export { FilePreview } from './ui/src/file-preview.js'
   export { WorkspacePaneBody, normalizeRevealPath } from './ui/src/right-panel.js'
@@ -105,6 +113,7 @@ const sandbox = {
   Node,
   Event,
   TextEncoder,
+  AbortController,
   URL,
   Blob,
   setTimeout,
@@ -123,6 +132,7 @@ runInNewContext(outputFiles[0].text, sandbox)
 
 const {
   MarkdownText,
+  markdownUrlTransform,
   projectUserText,
   FileTypeIcon,
   JsonBlock,
@@ -130,6 +140,13 @@ const {
   ensureKatex,
   normalizeMathDelimiters,
   escapeCurrencyDollars,
+  serializeMathCopySelection,
+  dshFromMarkdown,
+  dshGfmFromMarkdown,
+  dshMathFromMarkdown,
+  dshGfm,
+  dshMath,
+  dshCjkFriendlyStrong,
   parseFileTarget,
   parseLocalFileHref,
   isInlineCodeFilePath,
@@ -138,6 +155,7 @@ const {
   UserMessageText,
   copyableUserText,
   SessionTranscript,
+  buildSessionRows,
   feedbackErrorMessage,
   FilePreview,
   WorkspacePaneBody,
@@ -507,6 +525,110 @@ test('file and folder references parse cleanly with no false positives and open 
   }
 })
 
+test('desktop Bot replies load local Markdown images through the session-scoped endpoint', async () => {
+  const paths = ['sample.png', '/repo/sample.png', 'file:///repo/sample%20image.png', '../outside.png', 'C:%5Cwork%5Cplot.png', '%5C%5Cserver%5Cshare%5Cplot.png']
+  const bytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII='
+  const requests = []
+  const previousCall = sandbox.__testCall
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint !== 'markdown-image') return {}
+    requests.push(plain(body))
+    if (body.path === '../outside.png') throw new Error('Image outside workspace')
+    return { mime: 'image/png', bytes }
+  }
+  const text = [
+    ...paths.map((path, i) => `![Local ${i}](${path})`),
+    '![Remote](https://example.com/sample.png)',
+    '![Network](//example.com/sample.png)',
+    '![Data](data:image/png;base64,AAAA)',
+    '![Blocked](javascript:alert(1))',
+    '[![Linked](https://example.com/linked.png)](https://example.com/page)',
+  ].join('\n\n')
+  const log = {
+    header: { cwd: '/repo' },
+    events: [
+      { seq: 1, time: 1000, type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text }] } } },
+    ],
+    writing: null,
+  }
+  const bot = { id: 'b1', name: 'Chief' }
+  const roster = { bots: [bot], byId: { b1: bot }, rooms: [], roomsById: {}, prefs: {} }
+  const view = mountDom(React.createElement(SessionTranscript, {
+    log, sessionId: 's1', bot, roster, actions: { openFile() {} },
+  }))
+  try {
+    await flush()
+    assert.deepEqual(requests, paths.map(path => ({ sessionId: 's1', path })))
+    const sources = Object.fromEntries(Array.from(view.host.querySelectorAll('img'))
+      .map(img => [img.getAttribute('alt'), img.getAttribute('src')]))
+    assert.deepEqual(sources, {
+      'Local 0': `data:image/png;base64,${bytes}`,
+      'Local 1': `data:image/png;base64,${bytes}`,
+      'Local 2': `data:image/png;base64,${bytes}`,
+      'Local 3': null,
+      'Local 4': `data:image/png;base64,${bytes}`,
+      'Local 5': `data:image/png;base64,${bytes}`,
+      Remote: 'https://example.com/sample.png',
+      Network: '//example.com/sample.png',
+      Data: null,
+      Blocked: null,
+      Linked: 'https://example.com/linked.png',
+    })
+    // Loaded reply images open the shared lightbox on click; images inside links stay plain.
+    const imgByAlt = alt => Array.from(view.host.querySelectorAll('img')).find(img => img.getAttribute('alt') === alt)
+    for (const alt of ['Local 0', 'Remote']) {
+      assert.equal(imgByAlt(alt).parentNode.getAttribute('class'), 'dsb-md-img-btn', `${alt} is wrapped in a zoom button`)
+    }
+    assert.equal(imgByAlt('Local 3').parentNode.getAttribute('class'), null, 'an image that failed to load is not zoomable')
+    assert.equal(imgByAlt('Linked').parentNode.tagName, 'A', 'an image inside a link keeps the link click')
+    // A remote image that fails to load is no longer zoomable.
+    await React.act(async () => { imgByAlt('Remote').dispatchEvent(new Event('error')) })
+    assert.equal(imgByAlt('Remote').parentNode.getAttribute('class'), null, 'a remote image that failed to load is not zoomable')
+    assert.equal(document.querySelector('.dsb-lightbox'), null)
+    await React.act(async () => { clickEl(imgByAlt('Local 0').parentNode) })
+    const box = document.querySelector('.dsb-lightbox')
+    assert.ok(box, 'clicking a reply image opens the lightbox')
+    assert.equal(box.querySelector('.dsb-lightbox-img')?.getAttribute('src'), `data:image/png;base64,${bytes}`)
+    await React.act(async () => { clickEl(box.querySelector('.dsb-lightbox-close')) })
+    assert.equal(document.querySelector('.dsb-lightbox'), null, 'the close button dismisses the lightbox')
+  } finally {
+    view.unmount()
+    sandbox.__testCall = previousCall
+  }
+})
+
+test('desktop Bot replies in earlier parts resolve Markdown images in the original session', async () => {
+  const requests = []
+  const previousCall = sandbox.__testCall
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint !== 'markdown-image') return {}
+    requests.push(plain(body))
+    return { mime: 'image/png', bytes: 'AAAA' }
+  }
+  const sessionId = 'current-part'
+  const partSessionId = 'earlier-part'
+  const bot = { id: 'b1', name: 'Chief', sessionId, parts: [partSessionId] }
+  const roster = { bots: [bot], byId: { b1: bot, [sessionId]: bot }, rooms: [], roomsById: {}, prefs: {} }
+  const log = { header: { cwd: '/repo' }, events: [], writing: null }
+  const view = mountDom(React.createElement(SessionTranscript, {
+    log, sessionId, bot, roster,
+    actions: {
+      earlier: async () => ({
+        items: [{ kind: 'bot', text: '![Earlier](sample.png)', time: 1000, sessionId: partSessionId }],
+        partIndex: 0, cursor: null,
+      }),
+    },
+  }))
+  try {
+    await flush()
+    assert.deepEqual(requests, [{ sessionId: partSessionId, path: 'sample.png' }])
+    assert.equal(view.host.querySelector('img')?.getAttribute('src'), 'data:image/png;base64,AAAA')
+  } finally {
+    view.unmount()
+    sandbox.__testCall = previousCall
+  }
+})
+
 test('Classic session renders reply feedback (submit, dialog, retract) and never renders it in Bot chats', async () => {
   const rpcCalls = []
   const notices = []
@@ -669,6 +791,30 @@ test('Classic session renders reply feedback (submit, dialog, retract) and never
     assert.equal(notices.length, 0, 'Successful feedback retraction must not trigger error-styled actions.notice')
   } finally {
     classicView.unmount()
+  }
+})
+
+test('escaped currency in a reply does not close an inline math span', async () => {
+  await ensureKatex()
+  const view = mountDom(React.createElement(MarkdownText, {
+    text: String.raw`currency $5 and $10, escaped \$20
+
+Prices are $5 and \$ 20.
+
+Price range: $5-\$ 10. Difference: $20-5$.
+
+Price: $5,\$ 10. Difference: $20-5$.`,
+  }))
+  try {
+    await flush()
+    assert.equal(view.host.querySelector('p')?.textContent, 'currency $5 and $10, escaped $20')
+    assert.match(view.host.textContent, /Prices are \$5 and \$ 20\./)
+    assert.match(view.host.textContent, /Price range: \$5-\$ 10\. Difference: /)
+    assert.match(view.host.textContent, /Price: \$5,\$ 10\. Difference: /)
+    const math = Array.from(view.host.querySelectorAll('.dsb-math-inline'))
+    assert.deepEqual(math.map(el => el.getAttribute('data-tex')), ['20-5', '20-5'])
+  } finally {
+    view.unmount()
   }
 })
 
@@ -884,7 +1030,8 @@ test('WorkspacePaneBody reveals folders in FileTree (including when workspace-re
   }
 })
 
-test('every t() key in app/ui/src exists across all supported locales and previously hardcoded English translates', () => {
+test('every t() key in app/ui/src exists across all supported locales and previously hardcoded English translates', async () => {
+  await loadAllLocales()
   const dir = new URL('../ui/src/', import.meta.url)
   const locales = ['zh', 'zh-TW', 'ja', 'ko', 'es', 'fr', 'de']
   const missing = []
@@ -930,5 +1077,423 @@ test('every t() key in app/ui/src exists across all supported locales and previo
     assert.equal(t('Large'), '大文件')
   } finally {
     off()
+  }
+})
+
+test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, single-tilde disabled, and math/table copy serialization', async () => {
+  await ensureKatex()
+
+  // 1. Desktop CJK strong matches upstream DSH `cjkFriendlyStrong` (close-side punctuation rule),
+  //    single-tilde is disabled while double-tilde stays, and non-prose contexts suffer zero leaks.
+  const collectStrongText = (mdast) => {
+    const out = []
+    const plain = n => (n.value ?? (Array.isArray(n.children) ? n.children.map(plain).join('') : ''))
+    const walk = (n) => {
+      if (!n || typeof n !== 'object') return
+      if (n.type === 'strong') { out.push(plain(n)); return }
+      if (Array.isArray(n.children)) n.children.forEach(walk)
+    }
+    walk(mdast)
+    return out
+  }
+  const paritySamples = [
+    '**“重要”**内容',
+    '前缀 **“重要”**内容',
+    '中文**重要！**后续',
+    '中文**步骤（一）**说明',
+    '前缀 **「含`code`标题」**后续',
+    '这是**“重要”**内容',
+    '\\*\\*重要！\\*\\*后续',
+    '[x](https://example.com "中文**重要！**后续")',
+    '[x](<https://example.com/中文**重要！**后续>)',
+    'visit www.这是**「y」**.com',
+    '![中文**重要！**后续](https://example.com/a.png)',
+    '<div>中文**重要！**后续</div>',
+    '行内公式 $中文**+1$ 结束',
+    '用户\u200A窄空格\uE000\uE001私用区⚠️表情与中文**重点！**后续',
+  ]
+  for (const sample of paritySamples) {
+    const upstreamAst = dshFromMarkdown(sample, {
+      extensions: [dshGfm({ singleTilde: false }), dshCjkFriendlyStrong(), dshMath()],
+      mdastExtensions: [dshGfmFromMarkdown(), dshMathFromMarkdown()],
+    })
+    const expectedStrongs = collectStrongText(upstreamAst)
+    const sampleView = mountDom(React.createElement(MarkdownText, {
+      text: sample,
+      labels: { code: { copyLabel: 'Copy', copiedLabel: 'Copied' } },
+    }))
+    try {
+      const actualStrongs = Array.from(sampleView.host.querySelectorAll('strong')).map(el => el.textContent)
+      assert.deepEqual(actualStrongs, expectedStrongs, `desktop must match upstream DSH cjkFriendlyStrong for: ${sample}`)
+    } finally {
+      sampleView.unmount()
+    }
+  }
+
+  const md = [
+    '前缀 **“重要”**内容，还有中文**重点！**后续和前缀 **「含`code`标题」**后续，以及这是**“字面”**内容和\\*\\*重要！\\*\\*后续。',
+    '',
+    '耗时约~100ms到~200ms，而~~已删除~~保留删除线。',
+    '',
+    '链接 [x](https://example.com "中文**重点！**后续") 与 [y](<https://example.com/这是**「y」**>) 与 visit www.这是**「y」**.com 与 ![这是**「y」**](https://example.com/pic.png)。',
+    '',
+    '<div>这是**「y」**内容</div>',
+    '',
+    '原文保留：\u200A窄空格、\uE000\uE001私用区、⚠️❤️1️⃣变体选择符。',
+    '',
+    '行内公式 $E = mc^2$ 与块级公式：',
+    '',
+    '$$',
+    'a^2 + b^2 = c^2',
+    '$$',
+    '',
+    '```js',
+    'const x = 1',
+    '```',
+    '',
+    '| A | B |',
+    '| --- | --- |',
+    '| $x$ | $y$ |',
+    '| 1 | 2 |',
+  ].join('\n')
+
+  const view = mountDom(React.createElement(MarkdownText, {
+    text: md,
+    labels: { code: { copyLabel: 'Copy', copiedLabel: 'Copied' } },
+  }))
+  try {
+    await flush()
+    const strongs = Array.from(view.host.querySelectorAll('strong')).map(el => el.textContent)
+    assert.deepEqual(strongs, ['“重要”', '重点！', '「含code标题」'])
+    assert.ok(view.host.textContent.includes('这是**“字面”**内容'), 'opening-side-only CJK strong stays literal to match DSH plugin')
+    assert.ok(view.host.textContent.includes('**重要！**后续'), 'escaped asterisks stay literal')
+    const dels = Array.from(view.host.querySelectorAll('del')).map(el => el.textContent)
+    assert.deepEqual(dels, ['已删除'], 'single ~ never triggers strikethrough while ~~ still works')
+    assert.ok(view.host.textContent.includes('~100ms到~200ms'))
+    // Non-prose link title / angle-bracket href / GFM autolink / image alt / user special chars stay intact.
+    const anchors = Array.from(view.host.querySelectorAll('a'))
+    assert.equal(anchors[0]?.getAttribute('title'), '中文**重点！**后续')
+    assert.equal(/%EE%80|%E2%80%8A/i.test(anchors[1]?.getAttribute('href') ?? ''), false)
+    const autolink = anchors.find(a => (a.getAttribute('href') ?? '').includes('www.'))
+    assert.ok(autolink?.getAttribute('href')?.endsWith('.com'), `GFM autolink intact: ${autolink?.getAttribute('href')}`)
+    assert.equal(view.host.querySelector('img')?.getAttribute('alt'), '这是**「y」**')
+    assert.ok(view.host.textContent.includes('\u200A窄空格、\uE000\uE001私用区、⚠️❤️1️⃣变体选择符'))
+
+    // 2. Copy selection restores `$...$` and `$$...$$` for math nodes, returns null for plain text.
+    const mdRoot = view.host.querySelector('.md_markdown')
+    const inlineMath = mdRoot.querySelector('[data-math-inline]')
+    const blockMath = mdRoot.querySelector('[data-math-display]')
+    assert.ok(inlineMath && blockMath)
+
+    // Selection inside a single inline math node.
+    const insideSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({ commonAncestorContainer: inlineMath, startContainer: inlineMath, endContainer: inlineMath }),
+    }
+    assert.equal(serializeMathCopySelection(insideSel, mdRoot), '$E = mc^2$')
+
+    // Selection inside a display math node.
+    const blockSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({ commonAncestorContainer: blockMath, startContainer: blockMath, endContainer: blockMath }),
+    }
+    assert.equal(serializeMathCopySelection(blockSel, mdRoot), '$$a^2 + b^2 = c^2$$')
+
+    // Selection spanning prose + inline math via cloned fragment.
+    const mixedFrag = document.createElement('div')
+    mixedFrag.appendChild(document.createTextNode('Formula: '))
+    const clonedInline = document.createElement('span')
+    clonedInline.setAttribute('data-math-inline', '')
+    clonedInline.setAttribute('data-tex', 'E = mc^2')
+    clonedInline.textContent = 'rendered'
+    mixedFrag.appendChild(clonedInline)
+    mixedFrag.appendChild(document.createTextNode(' end'))
+    const mixedSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: mdRoot,
+        startContainer: mdRoot,
+        endContainer: mdRoot,
+        cloneContents: () => mixedFrag,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(mixedSel, mdRoot), 'Formula: $E = mc^2$ end')
+
+    // Plain-text selection without any math leaves native copy untouched.
+    const plainFrag = document.createElement('div')
+    plainFrag.appendChild(document.createTextNode('Just plain prose'))
+    const plainSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: mdRoot,
+        startContainer: mdRoot,
+        endContainer: mdRoot,
+        cloneContents: () => plainFrag,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(plainSel, mdRoot), null)
+
+    // 3. Real rendered GFM table (`<thead>` + `<tbody>`) keeps newlines between header and body rows.
+    const renderedTable = mdRoot.querySelector('table')
+    assert.ok(renderedTable && renderedTable.querySelector('thead') && renderedTable.querySelector('tbody'))
+    const tableSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: mdRoot,
+        startContainer: mdRoot,
+        endContainer: mdRoot,
+        cloneContents: () => renderedTable,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(tableSel, mdRoot), 'A\tB\n$x$\t$y$\n1\t2')
+
+    // Partial selection inside `<table>` whose `cloneContents()` returns direct `[<thead>, <tbody>]`
+    // in a DocumentFragment (no outer `<table>` wrapper), plus `<tfoot>`.
+    const cloneDom = (node) => {
+      if (node.nodeType === 3) return document.createTextNode(node.nodeValue)
+      const el = document.createElement(node.localName)
+      for (const [k, v] of node._attrs) el.setAttribute(k, v)
+      for (const child of node.childNodes) el.appendChild(cloneDom(child))
+      return el
+    }
+    const partialTableFrag = document.createDocumentFragment()
+    partialTableFrag.appendChild(cloneDom(renderedTable.querySelector('thead')))
+    partialTableFrag.appendChild(cloneDom(renderedTable.querySelector('tbody')))
+    const tfoot = document.createElement('tfoot')
+    const footRow = document.createElement('tr')
+    const ft1 = document.createElement('td'); ft1.textContent = 'Sum'
+    const ft2 = document.createElement('td')
+    const footMath = document.createElement('span')
+    footMath.setAttribute('data-math-inline', '')
+    footMath.setAttribute('data-tex', 'x+y')
+    footMath.textContent = 'x+y'
+    ft2.appendChild(footMath)
+    footRow.appendChild(ft1); footRow.appendChild(ft2)
+    tfoot.appendChild(footRow)
+    partialTableFrag.appendChild(tfoot)
+    const partialTableSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: renderedTable,
+        startContainer: renderedTable,
+        endContainer: renderedTable,
+        cloneContents: () => partialTableFrag,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(partialTableSel, mdRoot), 'A\tB\n$x$\t$y$\n1\t2\nSum\t$x+y$')
+
+    // Selection across a single `<tr>` (DocumentFragment with direct `<td>` children) separates cells with \t.
+    const singleRowFrag = document.createDocumentFragment()
+    const firstBodyRow = renderedTable.querySelector('tbody').querySelectorAll('tr')[0]
+    const bodyCells = firstBodyRow.querySelectorAll('td')
+    singleRowFrag.appendChild(cloneDom(bodyCells[0]))
+    singleRowFrag.appendChild(cloneDom(bodyCells[1]))
+    const singleRowSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: firstBodyRow,
+        startContainer: bodyCells[0],
+        endContainer: bodyCells[1],
+        cloneContents: () => singleRowFrag,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(singleRowSel, mdRoot), '$x$\t$y$')
+
+    // Empty `<thead>` followed by multiple `<tbody>` groups keeps one newline per row and no leading blank line.
+    const multiBodyTable = document.createElement('table')
+    multiBodyTable.appendChild(document.createElement('thead'))
+    const tbody1 = document.createElement('tbody')
+    tbody1.appendChild(cloneDom(firstBodyRow))
+    const tbody2 = document.createElement('tbody')
+    const secondBodyRow = renderedTable.querySelector('tbody').querySelectorAll('tr')[1]
+    tbody2.appendChild(cloneDom(secondBodyRow))
+    multiBodyTable.appendChild(tbody1)
+    multiBodyTable.appendChild(tbody2)
+    const multiBodySel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: mdRoot,
+        startContainer: mdRoot,
+        endContainer: mdRoot,
+        cloneContents: () => multiBodyTable,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(multiBodySel, mdRoot), '$x$\t$y$\n1\t2')
+
+    // Selection across real rendered prose + code block toolbar + GFM table skips chrome and keeps row newlines.
+    const fullSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: mdRoot,
+        startContainer: mdRoot,
+        endContainer: mdRoot,
+        cloneContents: () => mdRoot,
+      }),
+    }
+    const fullOut = serializeMathCopySelection(fullSel, mdRoot)
+    assert.equal(fullOut.includes('jsCopy'), false, `copy must skip code toolbar chrome, got: ${JSON.stringify(fullOut)}`)
+    assert.equal(fullOut.includes('Copy'), false, `copy must skip buttons, got: ${JSON.stringify(fullOut)}`)
+    assert.ok(fullOut.includes('const x = 1'), 'code content is preserved')
+    assert.ok(fullOut.includes('$E = mc^2$'), 'inline math restored')
+    assert.ok(fullOut.includes('$$a^2 + b^2 = c^2$$'), 'display math restored')
+    assert.ok(fullOut.includes('A\tB\n$x$\t$y$\n1\t2'), `table rows across thead/tbody must keep newlines, got: ${JSON.stringify(fullOut)}`)
+  } finally {
+    view.unmount()
+  }
+})
+
+test('W6 assistant image blocks and cumulative turn thinking duration work across multi-step and paginated turns', async () => {
+  const tinyPngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0s0AAAAASUVORK5CYII='
+  const imageRpcCalls = []
+  const thinkingRpcCalls = []
+  sandbox.__testCall = async (ep, body) => {
+    if (ep === 'image') {
+      imageRpcCalls.push(body)
+      return { mime: 'image/png', data: tinyPngB64 }
+    }
+    if (ep === 'thinking') {
+      thinkingRpcCalls.push(body)
+      return { ms: 9000 }
+    }
+    if (ep === 'engine-feedback-list') return { available: false, items: [] }
+    return {}
+  }
+
+  // 1. Multi-step turn accumulates reasoningMs across committed steps and feeds priorReasoningMs to live writing.
+  const multiStepLog = {
+    header: { cwd: '/repo' },
+    events: [
+      { seq: 1, time: 1000, type: 'turn/start', data: { turn: 1 } },
+      {
+        seq: 2, time: 3000, type: 'assistant/message',
+        data: {
+          turn: 1, step: 1,
+          message: { content: [{ type: 'reasoning', text: 'Step 1 thought' }] },
+          stream: [{ type: 'reasoning-chunks', time0: 1000, dt: [1000, 1000], texts: ['a', 'b'] }],
+        },
+      },
+      {
+        seq: 3, time: 7000, type: 'assistant/message',
+        data: {
+          turn: 1, step: 2,
+          message: {
+            content: [
+              { type: 'reasoning', text: 'Step 2 thought\n\n**Final** check' },
+              { type: 'text', text: 'Here is the generated image:' },
+              { type: 'image', attachment: { attachmentId: 'att-asst-1', name: 'chart.png' } },
+            ],
+          },
+          stream: [{ type: 'reasoning-chunks', time0: 4000, dt: [1500, 1500], texts: ['c', 'd'] }],
+        },
+      },
+      // Image-only assistant reply (no text block).
+      {
+        seq: 4, time: 8000, type: 'assistant/message',
+        data: {
+          turn: 1, step: 3,
+          message: { content: [{ type: 'image', attachment: { attachmentId: 'att-asst-2', name: 'only.png' } }] },
+        },
+      },
+    ],
+    writing: null,
+  }
+  const rows = buildSessionRows(multiStepLog, { sessionId: 'b1' })
+  const asstRows = rows.filter(r => r.kind === 'assistant')
+  assert.equal(asstRows.length, 3)
+  assert.equal(asstRows[0].turnReasoningMs, 5000, 'turn cumulative reasoning sums step 1 (2000ms) + step 2 (3000ms)')
+  assert.equal(asstRows[1].turnReasoningMs, 5000)
+  assert.equal(asstRows[1].images.length, 1)
+  assert.equal(asstRows[1].images[0].attachment.attachmentId, 'att-asst-1')
+  assert.equal(asstRows[2].texts.length, 0)
+  assert.equal(asstRows[2].images.length, 1, 'image-only assistant message is preserved')
+
+  const roster = { bots: [{ id: 'b1', name: 'Chief', sessions: ['b1'] }], byId: { b1: { id: 'b1', name: 'Chief' } }, rooms: [], roomsById: {}, prefs: { thinking: true } }
+  const actions = { openSession() {}, openFile() {}, revealFolder() {}, notice() {}, toggleReaction() {} }
+  const view = mountDom(React.createElement(SessionTranscript, {
+    log: multiStepLog,
+    sessionId: 'b1',
+    bot: roster.byId.b1,
+    roster,
+    actions,
+    classic: false,
+  }))
+  try {
+    await flush(40)
+    assert.deepEqual(imageRpcCalls.map(c => c.attachmentId), ['att-asst-1', 'att-asst-2'])
+    const asstImgContainers = Array.from(view.host.querySelectorAll('.dsb-asst-images'))
+    const asstImgs = asstImgContainers.flatMap(el => Array.from(el.querySelectorAll('img')))
+    assert.equal(asstImgs.length, 2, 'both assistant images render in Bot mode')
+    const thinkTimes = Array.from(view.host.querySelectorAll('.bt-think-time')).map(el => el.textContent)
+    assert.ok(thinkTimes.some(txt => txt.includes('5s')), `expected cumulative 5s thinking time, got ${thinkTimes.join(', ')}`)
+    const previews = Array.from(view.host.querySelectorAll('.bt-think-preview')).map(el => el.textContent)
+    assert.ok(previews.includes('Final check'), `collapsed thinking preview shows latest paragraph first line, got ${previews.join(', ')}`)
+  } finally {
+    view.unmount()
+  }
+
+  // 2. Paginated multi-step turn missing its start deduplicates and caches `thinking` RPC across rows and remounts.
+  const slicedLog = {
+    header: { cwd: '/repo' },
+    events: [
+      {
+        seq: 20, time: 9000, type: 'assistant/message',
+        data: {
+          turn: 3, step: 2,
+          message: { content: [{ type: 'reasoning', text: 'Middle step' }] },
+          stream: [{ type: 'reasoning-chunks', time0: 8000, dt: [1000], texts: ['x'] }],
+        },
+      },
+      {
+        seq: 21, time: 11000, type: 'assistant/message',
+        data: {
+          turn: 3, step: 3,
+          message: { content: [{ type: 'reasoning', text: 'Later step' }, { type: 'text', text: 'Done' }] },
+          stream: [{ type: 'reasoning-chunks', time0: 10000, dt: [1000], texts: ['y'] }],
+        },
+      },
+    ],
+    writing: null,
+  }
+  const slicedView = mountDom(React.createElement(SessionTranscript, {
+    log: slicedLog,
+    sessionId: 'b1',
+    bot: roster.byId.b1,
+    roster,
+    actions,
+    classic: false,
+  }))
+  try {
+    await flush(40)
+    assert.equal(thinkingRpcCalls.length, 1, 'multiple rows in the same paginated turn share 1 thinking RPC')
+    assert.deepEqual(plain(thinkingRpcCalls[0]), { sessionId: 'b1', turn: 3 })
+    const slicedTimes = Array.from(slicedView.host.querySelectorAll('.bt-think-time')).map(el => el.textContent)
+    assert.ok(slicedTimes.some(txt => txt.includes('9s')), `primary thinking row shows cumulative 9s, got ${slicedTimes.join(', ')}`)
+    assert.equal(slicedTimes.filter(txt => txt.includes('9s')).length, 1, 'cumulative turn total is shown once on primary/final reasoning row, not duplicated on every step')
+  } finally {
+    slicedView.unmount()
+  }
+  // Remounting same session/turn reuses cached thinking duration with zero extra RPCs.
+  const remountedView = mountDom(React.createElement(SessionTranscript, {
+    log: slicedLog,
+    sessionId: 'b1',
+    bot: roster.byId.b1,
+    roster,
+    actions,
+    classic: false,
+  }))
+  try {
+    await flush(40)
+    assert.equal(thinkingRpcCalls.length, 1, 'remounting same paginated turn hits shared LRU cache')
+  } finally {
+    remountedView.unmount()
   }
 })

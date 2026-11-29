@@ -7,12 +7,15 @@
 // (phone.js, remote.js), and terminal output rides local SSE only (`publishLocalFeed`).
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { watch as fsWatch } from 'node:fs'
-import { copyFile, mkdtemp, open, readdir, realpath, rm, stat } from 'node:fs/promises'
+import { watch as fsWatch, constants as fsConstants } from 'node:fs'
+import { access, copyFile, mkdtemp, open, readdir, readFile, realpath, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, posix as posixPath, relative, resolve, sep, win32 as win32Path } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
+import { pathToFileURL } from 'node:url'
 import { within } from './folders.js'
+import { createWorkspaceSearcher } from './workspace-search.js'
+import { isInjectedGitConfigEnvKey } from './git-config-env.js'
 import { parseXlsxBuffer } from './xlsx-preview.js'
 
 const MAX_LIST_ENTRIES = 500
@@ -111,14 +114,164 @@ function hasNullByte(bytes) {
   return probe.includes(0)
 }
 
-function defaultShell() {
-  if (process.platform === 'win32') {
-    const comspec = process.env.ComSpec?.trim()
+const POSIX_LOGIN_SHELLS = new Set(['zsh', 'bash', 'fish', 'ksh', 'tcsh', 'csh'])
+const TERMINAL_TITLE_MAX_CHARS = 64
+
+function defaultShell(platform = process.platform, env = process.env) {
+  if (platform === 'win32') {
+    const comspec = (env.ComSpec || env.COMSPEC || '').trim()
     return [comspec || 'powershell.exe']
   }
-  const sh = process.env.SHELL?.trim()
+  const sh = env.SHELL?.trim()
   if (sh && isAbsolute(sh)) return [sh, '-l']
   return ['/bin/sh']
+}
+
+function posixShellName(shellPath) {
+  const base = basename(shellPath).toLowerCase()
+  if (base === 'pwsh') return 'PowerShell'
+  return basename(shellPath) || shellPath
+}
+
+function posixShellArgv(shellPath) {
+  const base = basename(shellPath).toLowerCase()
+  return POSIX_LOGIN_SHELLS.has(base) ? [shellPath, '-l'] : [shellPath]
+}
+
+/**
+ * Lists locally available shells on macOS, Linux, and Windows without spawning subprocesses.
+ * Always marks the system default shell (`isDefault: true`) and orders it first.
+ */
+export async function detectAvailableShells({
+  platform = process.platform,
+  env = process.env,
+  accessFn = access,
+  statFn = null,
+  readFileFn = readFile,
+} = {}) {
+  const effectiveStatFn = typeof statFn === 'function'
+    ? statFn
+    : (accessFn === access ? stat : async () => ({ isFile: () => true }))
+  const defArgv = defaultShell(platform, env)
+  const defPath = defArgv[0]
+
+  if (platform === 'win32') {
+    const sysRoot = env.SystemRoot?.trim() || env.windir?.trim() || 'C:\\Windows'
+    const pf = env.ProgramFiles?.trim() || 'C:\\Program Files'
+    const pf86 = env['ProgramFiles(x86)']?.trim() || 'C:\\Program Files (x86)'
+    const localApp = env.LOCALAPPDATA?.trim() || ''
+    const comspec = (env.ComSpec || env.COMSPEC || '').trim() || `${sysRoot}\\System32\\cmd.exe`
+    const candidates = [
+      { id: 'pwsh', name: 'PowerShell 7', paths: [`${pf}\\PowerShell\\7\\pwsh.exe`, `${pf86}\\PowerShell\\7\\pwsh.exe`], argv: p => [p] },
+      { id: 'powershell', name: 'Windows PowerShell', paths: [`${sysRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`], argv: p => [p] },
+      { id: 'cmd', name: 'Command Prompt', paths: [comspec, `${sysRoot}\\System32\\cmd.exe`], argv: p => [p] },
+      {
+        id: 'git-bash',
+        name: 'Git Bash',
+        paths: [
+          `${pf}\\Git\\bin\\bash.exe`,
+          `${pf86}\\Git\\bin\\bash.exe`,
+          ...(localApp ? [`${localApp}\\Programs\\Git\\bin\\bash.exe`] : []),
+        ],
+        argv: p => [p, '--login', '-i'],
+      },
+      // Omit wsl.exe: stock Windows ships the launcher even with no Linux distro installed,
+      // and shell detection stays subprocess-free so it cannot verify a launchable default distro.
+    ]
+    const seenPaths = new Set()
+    const shells = []
+    for (const group of candidates) {
+      for (const candidate of group.paths) {
+        if (!candidate) continue
+        const key = candidate.toLowerCase()
+        if (seenPaths.has(key)) continue
+        try {
+          await accessFn(candidate, fsConstants.F_OK)
+          const info = await effectiveStatFn(candidate)
+          if (!info?.isFile?.()) continue
+          seenPaths.add(key)
+          shells.push({
+            id: group.id,
+            name: group.name,
+            path: candidate,
+            argv: group.argv(candidate),
+            isDefault: key === defPath.toLowerCase() || (defPath.toLowerCase() === 'powershell.exe' && group.id === 'powershell'),
+          })
+          break
+        } catch { /* not installed */ }
+      }
+    }
+    if (shells.length === 0) {
+      shells.push({ id: 'default', name: basename(defPath) || 'Shell', path: defPath, argv: defArgv, isDefault: true })
+    } else if (!shells.some(s => s.isDefault)) {
+      shells[0].isDefault = true
+    }
+    shells.sort((a, b) => (a.isDefault === b.isDefault ? 0 : a.isDefault ? -1 : 1))
+    return { defaultId: shells.find(s => s.isDefault)?.id ?? shells[0].id, shells }
+  }
+
+  const candidatePaths = []
+  const seen = new Set()
+  const addPath = (raw) => {
+    const p = typeof raw === 'string' ? raw.trim() : ''
+    if (!p || !p.startsWith('/') || seen.has(p)) return
+    seen.add(p)
+    candidatePaths.push(p)
+  }
+
+  if (env.SHELL) addPath(env.SHELL)
+  try {
+    const etcShells = await readFileFn('/etc/shells', 'utf8')
+    for (const line of String(etcShells).split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed || trimmed.startsWith('#')) continue
+      addPath(trimmed)
+    }
+  } catch { /* /etc/shells may be unreadable in minimal containers */ }
+  for (const fallback of [
+    '/bin/zsh', '/usr/bin/zsh', '/opt/homebrew/bin/zsh', '/usr/local/bin/zsh',
+    '/bin/bash', '/usr/bin/bash', '/opt/homebrew/bin/bash', '/usr/local/bin/bash',
+    '/opt/homebrew/bin/fish', '/usr/local/bin/fish', '/usr/bin/fish',
+    '/opt/homebrew/bin/pwsh', '/usr/local/bin/pwsh', '/usr/bin/pwsh',
+    '/bin/sh',
+  ]) {
+    addPath(fallback)
+  }
+
+  const checks = await Promise.all(candidatePaths.map(async (p) => {
+    try {
+      await accessFn(p, fsConstants.X_OK)
+      const info = await effectiveStatFn(p)
+      if (!info?.isFile?.()) return null
+      return p
+    } catch {
+      return null
+    }
+  }))
+  const found = checks.filter(Boolean)
+  const nameCounts = new Map()
+  for (const p of found) {
+    const base = posixShellName(p)
+    nameCounts.set(base, (nameCounts.get(base) ?? 0) + 1)
+  }
+  const shells = found.map((p) => {
+    const base = posixShellName(p)
+    const isDefault = p === defPath
+    return {
+      id: p,
+      name: (nameCounts.get(base) ?? 0) > 1 ? `${base} (${dirname(p)})` : base,
+      path: p,
+      argv: isDefault ? defArgv : posixShellArgv(p),
+      isDefault,
+    }
+  })
+  if (shells.length === 0) {
+    shells.push({ id: defPath, name: posixShellName(defPath), path: defPath, argv: defArgv, isDefault: true })
+  } else if (!shells.some(s => s.isDefault)) {
+    shells[0].isDefault = true
+  }
+  shells.sort((a, b) => (a.isDefault === b.isDefault ? 0 : a.isDefault ? -1 : 1))
+  return { defaultId: shells.find(s => s.isDefault)?.id ?? shells[0].id, shells }
 }
 
 // Explicit env layer for `ctx.subprocess.spawnTerminal`: lets DSH's `scrubbedParentEnv()`
@@ -127,7 +280,7 @@ function defaultShell() {
 function ptyEnvOverrides() {
   const overrides = { COLORTERM: 'truecolor' }
   for (const key of Object.keys(process.env)) {
-    if (STRIPPED_ENV_RE.test(key)) overrides[key] = undefined
+    if (STRIPPED_ENV_RE.test(key) || isInjectedGitConfigEnvKey(key)) overrides[key] = undefined
   }
   return overrides
 }
@@ -137,7 +290,7 @@ function fallbackTerminalEnv() {
   const out = {}
   for (const [key, value] of Object.entries(process.env)) {
     if (typeof value !== 'string') continue
-    if (SENSITIVE_ENV_RE.test(key) || STRIPPED_ENV_RE.test(key)) continue
+    if (SENSITIVE_ENV_RE.test(key) || STRIPPED_ENV_RE.test(key) || isInjectedGitConfigEnvKey(key)) continue
     out[key] = value
   }
   out.TERM = 'xterm-256color'
@@ -153,18 +306,32 @@ function clampDim(value, fallback, min, max) {
 
 let activeOfficeConversions = 0
 
+/**
+ * Classifies LibreOffice / Office-to-PDF conversion failures into actionable categories.
+ * @returns {'busy' | 'timeout' | 'encrypted' | 'missing-font' | 'unavailable'}
+ */
+export function classifyOfficeError(error) {
+  const code = String(error?.code ?? '').toLowerCase()
+  const msg = String(error?.message ?? error ?? '').toLowerCase()
+  if (code === 'office/busy' || /\bbusy\b|too many concurrent|queue full/.test(msg)) return 'busy'
+  if (code === 'etimedout' || code === 'timeout' || code === 'office/timeout' || /timed?\s*out|deadline exceeded/.test(msg)) return 'timeout'
+  if (code === 'office/encrypted' || /password|encrypt|drm|decrypt/.test(msg)) return 'encrypted'
+  if (code === 'office/missing-font' || /missing font|fontconfig|no font|font.*not found|typeface/.test(msg)) return 'missing-font'
+  return 'unavailable'
+}
+
 async function convertOfficeToPdf(inputRealPath, ext, signal) {
   if (signal?.aborted) throw Object.assign(new Error('Conversion cancelled'), { code: 'bot/aborted' })
   if (activeOfficeConversions >= MAX_OFFICE_CONVERSIONS) {
-    return { status: 'unavailable', error: 'Office preview is busy' }
+    return { status: 'unavailable', reason: 'busy', error: 'Office preview is busy' }
   }
   let kit
   try {
     kit = await import('@deepseek-ai/libreoffice-kit')
   } catch {
-    return { status: 'unavailable' }
+    return { status: 'unavailable', reason: 'unavailable' }
   }
-  if (typeof kit?.createConverter !== 'function') return { status: 'unavailable' }
+  if (typeof kit?.createConverter !== 'function') return { status: 'unavailable', reason: 'unavailable' }
   activeOfficeConversions += 1
   let workDir = null
   let converter = null
@@ -199,7 +366,7 @@ function scrubbedOpenEnv(extra = {}) {
   const out = {}
   for (const [key, value] of Object.entries(process.env)) {
     if (typeof value !== 'string') continue
-    if (SENSITIVE_ENV_RE.test(key) || STRIPPED_ENV_RE.test(key)) continue
+    if (SENSITIVE_ENV_RE.test(key) || STRIPPED_ENV_RE.test(key) || isInjectedGitConfigEnvKey(key)) continue
     out[key] = value
   }
   for (const [key, value] of Object.entries(extra)) {
@@ -222,16 +389,42 @@ const WIN_OPEN_COMMAND = [
   "try { if ([string]::IsNullOrEmpty($p) -or -not (Test-Path -LiteralPath $p)) { [Console]::Error.WriteLine('Cannot find path: ' + $p); exit 1 }; Invoke-Item -LiteralPath $p -ErrorAction Stop; if (-not $?) { [Console]::Error.WriteLine('Failed to open path: ' + $p); exit 1 } } catch { $m = $null; if ($_.Exception -and $_.Exception.ErrorRecord -and $_.Exception.ErrorRecord.Exception) { $m = $_.Exception.ErrorRecord.Exception.Message } elseif ($_.Exception) { $m = $_.Exception.Message }; if ([string]::IsNullOrWhiteSpace($m)) { $m = $_.ToString() }; if ([string]::IsNullOrWhiteSpace($m)) { $m = 'Failed to open path: ' + $p }; [Console]::Error.WriteLine($m); exit 1 }",
 ].join('; ')
 
+// Encode a Windows path as a file URI Explorer accepts verbatim: keep non-ASCII characters
+// literal (Explorer rejects percent-encoded non-ASCII in file URIs) and escape `,` and `=`,
+// which Explorer otherwise splits on its own command line.
+function windowsExplorerFileUri(windowsPath) {
+  const href = pathToFileURL(windowsPath, { windows: true }).href
+  return href
+    .replace(/(?:%[89A-F][0-9A-F])+/gi, escaped => decodeURIComponent(escaped))
+    .replaceAll(',', '%2C')
+    .replaceAll('=', '%3D')
+}
+
 export function buildOpenOsCommand(target, action, isDirectory, platform = process.platform) {
+  const validAbsolute = typeof target === 'string' && target.trim() !== ''
+    && (platform === 'win32' ? win32Path.isAbsolute(target) : posixPath.isAbsolute(target))
+  if (!validAbsolute) {
+    throw Object.assign(new Error('Target path must be absolute'), { code: 'bot/invalid' })
+  }
   if (platform === 'darwin') {
     return {
       command: 'open',
-      args: action === 'reveal' ? ['-R', target] : [target],
+      args: action === 'reveal' ? ['-R', target] : action === 'edit' ? ['-t', target] : [target],
       options: { detached: true, stdio: ['ignore', 'ignore', 'pipe'], shell: false, env: scrubbedOpenEnv() },
       waitForExit: true,
     }
   }
   if (platform === 'win32') {
+    if (action === 'edit') {
+      // Hand an encoded file URI to Explorer so Windows uses shell default-application
+      // resolution and displays the "Open with" chooser when `.yml` has no association.
+      return {
+        command: 'explorer.exe',
+        args: [windowsExplorerFileUri(target)],
+        options: { detached: true, stdio: ['ignore', 'ignore', 'pipe'], shell: false, env: scrubbedOpenEnv() },
+        allowExit1: true,
+      }
+    }
     if (action === 'reveal') {
       if (isDirectory) {
         return {
@@ -446,6 +639,7 @@ export function install(rt) {
       orphanWatchTimer = setTimeout(() => {
         orphanWatchTimer = null
         if (typeof rt.localFeedClientCount === 'function' && rt.localFeedClientCount() > 0) return
+        if (rootWatches.size > 0) rt.invalidateFeedReplay?.()
         void closeAllWatches()
       }, graceMs)
       orphanWatchTimer.unref?.()
@@ -470,6 +664,7 @@ export function install(rt) {
     }
     return false
   }
+  const searcher = createWorkspaceSearcher({ withinRoot, isProtectedData })
 
   const resolveWorkspaceRoot = async (sessionId) => {
     await rt.load()
@@ -920,6 +1115,7 @@ export function install(rt) {
   async function workspaceEndpoint(name, body = {}, signal) {
     if (name === 'changes') return changesDetail(body, signal)
     if (name === 'unwatch') return unwatchWorkspace(body)
+    if (name === 'search' && body.cancel === true) return searcher.cancel(body.searchId)
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
     let realRoot
     try {
@@ -978,6 +1174,19 @@ export function install(rt) {
         entries: items,
         truncated,
       }
+    }
+
+    if (name === 'search') {
+      return await searcher.search({
+        realRoot,
+        query: typeof body.query === 'string' ? body.query : '',
+        includeHidden: body.includeHidden === true,
+        respectGitignore: body.respectGitignore !== false,
+        searchId: typeof body.searchId === 'string' ? body.searchId : '',
+        batchMs: body.batchMs,
+        maxDepth: body.maxDepth,
+        signal,
+      })
     }
 
     if (name === 'watch') {
@@ -1052,7 +1261,8 @@ export function install(rt) {
           }
         }
         try {
-          const converted = await convertOfficeToPdf(target, ext, signal)
+          const convertFn = typeof rt.convertOfficeToPdf === 'function' ? rt.convertOfficeToPdf : convertOfficeToPdf
+          const converted = await convertFn(target, ext, signal)
           if (converted.status === 'ok') {
             return {
               kind: 'pdf',
@@ -1067,10 +1277,12 @@ export function install(rt) {
           if (converted.status === 'too-large') {
             return { kind: 'too-large', convertedFrom: ext, name: fileName, path: relPath, size: converted.size, maxBytes: converted.maxBytes }
           }
-          return { kind: 'office-unavailable', ext, name: fileName, path: relPath, size: info.size, ...(converted.error ? { error: converted.error } : {}) }
+          const reason = converted.reason ?? classifyOfficeError(converted.error)
+          return { kind: 'office-unavailable', ext, name: fileName, path: relPath, size: info.size, reason, ...(converted.error ? { error: converted.error } : {}) }
         } catch (error) {
           if (error?.code === 'bot/aborted') throw error
-          return { kind: 'office-unavailable', ext, name: fileName, path: relPath, size: info.size, error: error?.message ?? String(error) }
+          const reason = classifyOfficeError(error)
+          return { kind: 'office-unavailable', ext, name: fileName, path: relPath, size: info.size, reason, error: error?.message ?? String(error) }
         }
       }
 
@@ -1106,6 +1318,55 @@ export function install(rt) {
 
     throw notFound(`Unknown endpoint workspace-${name}`)
   }
+
+  // Main-process-only canonical path resolver for desktop "Open in app" and native drag-out.
+  // Reuses `resolveWorkspaceRoot` (`sessionFolder` / `working_directory` moves / task & group dirs)
+  // + `resolveSafeTarget` + `isProtectedData` so the Host remains the single source of truth.
+  // Never registered on `/api/bot` (`channel.js`), phone links, remote relays, or HTTP API tokens.
+  async function resolveWorkspaceTarget(body = {}) {
+    if (disposed) throw refused('Host is shutting down')
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
+    const realRoot = await resolveWorkspaceRoot(sessionId)
+    if (typeof body.expectedRoot === 'string' && body.expectedRoot !== '') {
+      const expected = await rt.real(body.expectedRoot)
+      const sameRoot = process.platform === 'win32'
+        ? expected.toLowerCase() === realRoot.toLowerCase()
+        : expected === realRoot
+      if (!sameRoot) {
+        throw Object.assign(new Error('Workspace folder changed'), { code: 'bot/stale' })
+      }
+    }
+    const rawPath = typeof body.path === 'string' ? body.path : ''
+    const target = await resolveSafeTarget(realRoot, rawPath)
+    const info = await stat(target)
+    const isDirectory = info.isDirectory()
+    if (!isDirectory && !info.isFile()) throw invalid('Path is neither a file nor a folder')
+    let dir
+    if (typeof body.dirPath === 'string' && body.dirPath !== '') {
+      const dirTarget = await resolveSafeTarget(realRoot, body.dirPath)
+      const dirInfo = await stat(dirTarget)
+      if (!dirInfo.isDirectory()) throw invalid('Directory path is not a folder')
+      dir = dirTarget
+    } else {
+      dir = isDirectory ? target : dirname(target)
+    }
+    return { root: realRoot, target, dir, isDirectory }
+  }
+
+  // Private Electron main <-> Host parent-child Node IPC channel (`DS_BOT_APP=1`).
+  // Unreachable from renderer pages, `/api/bot`, phone links, remote relays, or API tokens.
+  const hostIpc = rt.hostIpc ?? (process.env.DS_BOT_APP === '1' && typeof process.send === 'function' ? process : null)
+  const onHostIpc = (message) => {
+    if (message?.type !== 'ds-bot:workspace-resolve-target' || typeof message.id !== 'string' || message.id === '') return
+    const reply = (payload) => {
+      try { hostIpc?.send?.({ type: 'ds-bot:workspace-resolve-target-response', id: message.id, ...payload }) } catch { /* IPC closed */ }
+    }
+    void resolveWorkspaceTarget(message).then(
+      result => reply({ result }),
+      error => reply({ error: { message: error?.message ?? String(error), code: error?.code ?? 'bot/refused' } }),
+    )
+  }
+  hostIpc?.on?.('message', onHostIpc)
 
   async function changesDetail(body = {}, signal) {
     const service = ctx.get?.('workspaceChanges')
@@ -1171,13 +1432,15 @@ export function install(rt) {
 
   const readScrollback = (term, after = 0) => {
     if (!Number.isSafeInteger(after) || after < 0) throw invalid('after must be a non-negative whole number')
-    const truncated = after + 1 < term.startSeq
-    const from = Math.max(after, term.startSeq - 1)
+    const effectiveAfter = Math.max(after, term.clearedAt ?? 0)
+    const truncated = effectiveAfter + 1 < term.startSeq
+    const from = Math.max(effectiveAfter, term.startSeq - 1)
     const parts = term.parts.filter(part => part.seq > from).map(part => ({ seq: part.seq, text: part.text }))
     return {
       id: term.id,
       start: term.startSeq,
       end: term.endSeq,
+      clearedAt: term.clearedAt ?? 0,
       truncated,
       parts,
       chunk: parts.map(part => part.text).join(''),
@@ -1191,16 +1454,19 @@ export function install(rt) {
       id: term.id,
       cwd: term.cwd,
       title: term.title,
+      customTitle: term.customTitle === true,
+      ...(term.shell ? { shell: term.shell } : {}),
       pty: term.pty,
       exited: term.exited,
       exitCode: term.exitCode,
       start: term.startSeq,
       end: term.endSeq,
+      clearedAt: term.clearedAt ?? 0,
     }
     if (positions === undefined) return { ...base, snapshot: term.buffer }
     const after = Object.hasOwn(positions, term.id) ? positions[term.id] : undefined
     const { chunk, ...catchup } = readScrollback(term, after ?? 0)
-    return { ...base, ...catchup, cwd: term.cwd, title: term.title, pty: term.pty }
+    return { ...base, ...catchup, cwd: term.cwd, title: term.title, customTitle: term.customTitle === true, ...(term.shell ? { shell: term.shell } : {}), pty: term.pty }
   }
 
   async function openTerminal(body = {}, signal) {
@@ -1219,7 +1485,18 @@ export function install(rt) {
       if (signal?.aborted) throw Object.assign(new Error('Terminal launch cancelled'), { code: 'bot/aborted' })
       const cols = clampDim(body.cols, 80, 20, 400)
       const rows = clampDim(body.rows, 24, 6, 120)
-      const argv = defaultShell()
+      let argv = defaultShell()
+      let shellName
+      if (typeof body.shell === 'string' && body.shell.trim() !== '') {
+        const wanted = body.shell.trim()
+        const detected = await detectAvailableShells(rt.shellDetectOptions)
+        if (disposed) throw refused('Host is shutting down')
+        if (signal?.aborted) throw Object.assign(new Error('Terminal launch cancelled'), { code: 'bot/aborted' })
+        const matched = detected.shells.find(s => s.id === wanted || s.path === wanted)
+        if (!matched) throw invalid(`Unknown or unavailable shell: ${wanted}`)
+        argv = matched.argv
+        shellName = matched.name
+      }
       const id = `term-${randomUUID().slice(0, 8)}`
       const title = basename(cwd) || cwd
 
@@ -1294,6 +1571,8 @@ export function install(rt) {
           id,
           cwd,
           title,
+          customTitle: false,
+          shell: shellName,
           pty: true,
           exited: false,
           closed: false,
@@ -1302,6 +1581,14 @@ export function install(rt) {
           parts: [],
           startSeq: 1,
           endSeq: 0,
+          clearedAt: 0,
+          clearScrollback: () => {
+            clearBatch()
+            record.buffer = ''
+            record.parts = []
+            record.startSeq = record.endSeq + 1
+            record.clearedAt = record.endSeq
+          },
           write: data => handle.write(data),
           resize: (c, r) => handle.resize(c, r),
           terminate: async () => {
@@ -1344,6 +1631,8 @@ export function install(rt) {
           id,
           cwd,
           title,
+          customTitle: false,
+          shell: shellName,
           pty: false,
           exited: false,
           closed: false,
@@ -1352,6 +1641,14 @@ export function install(rt) {
           parts: [],
           startSeq: 1,
           endSeq: 0,
+          clearedAt: 0,
+          clearScrollback: () => {
+            clearBatch()
+            record.buffer = ''
+            record.parts = []
+            record.startSeq = record.endSeq + 1
+            record.clearedAt = record.endSeq
+          },
           write: async (data) => {
             if (record.exited || record.closed) return
             // Non-PTY fallback has no foreground job group, so Ctrl+C cannot interrupt a
@@ -1403,7 +1700,7 @@ export function install(rt) {
         })
       }
 
-      return { id, cwd, title, cols, rows, pty: record.pty }
+      return { id, cwd, title, customTitle: false, ...(shellName ? { shell: shellName } : {}), cols, rows, pty: record.pty }
     } finally {
       reservedSlots = Math.max(0, reservedSlots - 1)
       inFlightSpawns.delete(spawnDone)
@@ -1412,6 +1709,9 @@ export function install(rt) {
   }
 
   async function terminalEndpoint(name, body = {}, signal) {
+    if (name === 'shells') {
+      return detectAvailableShells(rt.shellDetectOptions)
+    }
     if (name === 'list') {
       const positions = body.positions !== null && typeof body.positions === 'object' && !Array.isArray(body.positions) ? body.positions : undefined
       if (positions !== undefined) {
@@ -1427,6 +1727,19 @@ export function install(rt) {
     if (term === undefined) throw notFound('Unknown terminal')
     if (name === 'read') {
       return readScrollback(term, body.after ?? 0)
+    }
+    if (name === 'clear') {
+      term.clearScrollback()
+      return { ok: true, id: term.id, start: term.startSeq, end: term.endSeq, clearedAt: term.clearedAt }
+    }
+    if (name === 'rename') {
+      if (typeof body.title !== 'string') throw invalid('Terminal title must be a string')
+      // eslint-disable-next-line no-control-regex
+      const clean = body.title.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, TERMINAL_TITLE_MAX_CHARS)
+      if (clean === '') throw invalid('Terminal title cannot be empty')
+      term.title = clean
+      term.customTitle = true
+      return { ok: true, id: term.id, title: term.title, customTitle: true }
     }
     if (name === 'input') {
       if (typeof body.data !== 'string') throw invalid('Input data must be a string')
@@ -1448,6 +1761,8 @@ export function install(rt) {
 
   async function terminalDispose() {
     disposed = true
+    searcher.dispose()
+    hostIpc?.off?.('message', onHostIpc)
     offLocalClients?.()
     await closeAllWatches()
     const pending = [...inFlightSpawns]
@@ -1466,6 +1781,9 @@ export function install(rt) {
   }
 
   rt.workspaceEndpoint = workspaceEndpoint
+  rt.resolveWorkspaceTarget = resolveWorkspaceTarget
   rt.terminalEndpoint = terminalEndpoint
   rt.terminalDispose = terminalDispose
+  rt.resolveWorkspaceRoot = resolveWorkspaceRoot
+  rt.isProtectedData = isProtectedData
 }

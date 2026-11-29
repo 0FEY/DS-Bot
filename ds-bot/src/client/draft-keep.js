@@ -111,6 +111,20 @@ export function flushDrafts(storage = globalThis.localStorage) {
 }
 
 /**
+ * Read the saved draft text for `chatId` through the in-memory draft cache (including any
+ * debounced dirty writes not yet flushed to `localStorage`), while merging newer writes
+ * from other tabs.
+ * @param {string} chatId
+ * @param {Storage} [storage]
+ * @returns {string}
+ */
+export function readDraftText(chatId, storage = globalThis.localStorage) {
+  if (typeof chatId !== 'string' || chatId === '') return ''
+  const entry = entryFor(storage, { sync: true }).texts[chatId]
+  return textEntry(entry) ? entry.text : ''
+}
+
+/**
  * The chat a Session belongs to, with the part its composer is current on.
  * @param {{ byId?: object, roomsById?: object, agentOf?: object, agents?: readonly { sessions?: readonly string[] }[] }} roster
  * @param {string} sessionId
@@ -138,6 +152,18 @@ export function chatOfSession(roster, sessionId) {
 export function keepDraftFiles({ chatId, part, files }) {
   if (files.length === 0) keptFiles.delete(chatId)
   else keptFiles.set(chatId, { part, files: [...files] })
+}
+
+/**
+ * Whether any chat in this window currently holds unsent in-memory attachments
+ * (files, images, or long pasted text folded into files) that a full reload would discard.
+ * @returns {boolean}
+ */
+export function hasKeptDraftFiles() {
+  for (const entry of keptFiles.values()) {
+    if (Array.isArray(entry?.files) && entry.files.length > 0) return true
+  }
+  return false
 }
 
 /**

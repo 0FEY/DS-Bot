@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
@@ -10,7 +11,8 @@ import { test } from 'node:test'
 import { deflateRawSync } from 'node:zlib'
 import { install as installFeed } from '../src/host/feed.js'
 import { install as installFolders } from '../src/host/folders.js'
-import { buildOpenOsCommand, install as installWorkspacePanel, openOsPath } from '../src/host/workspace-panel.js'
+import { buildOpenOsCommand, classifyOfficeError, detectAvailableShells, install as installWorkspacePanel, openOsPath } from '../src/host/workspace-panel.js'
+import { isGitignored, parseGitignore } from '../src/host/workspace-search.js'
 import { parseXlsxBuffer } from '../src/host/xlsx-preview.js'
 
 function createRuntime(rootDir, { dshHome, workspaceChanges, subprocess, bots, liveSessions, chatOwners, extraRt } = {}) {
@@ -1096,7 +1098,7 @@ test('parseXlsxBuffer handles hostile and edge-case OOXML workbooks safely via s
     'xl/workbook.xml': `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="JP" sheetId="1" r:id="rId1"/></sheets></workbook>`,
     'xl/_rels/workbook.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="./worksheets/sheet1.xml"/></Relationships>`,
     'xl/sharedStrings.xml': `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Tokyo</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh></si></sst>`,
-    'xl/worksheets/sheet1.xml': `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+    'xl/worksheets/sheet1.xml': `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData>
       <row r="1"><c r="A1" t="s"><v>0</v></c></row>
       <row r="2" ht="20"/>
       <row r="3"><c r="A3" t="inlineStr"><is><t>After self-closing row</t><rPh sb="0" eb="1"><t>PHONETIC</t></rPh></is></c><c r="Z1000" s="1"/></row>
@@ -1139,7 +1141,7 @@ test('parseXlsxBuffer handles hostile and edge-case OOXML workbooks safely via s
     'xl/workbook.xml': `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Big" sheetId="1" r:id="rId1"/></sheets></workbook>`,
     'xl/_rels/workbook.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
     'xl/sharedStrings.xml': `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>${bigStr}</t></si></sst>`,
-    'xl/worksheets/sheet1.xml': `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${bombCells.join('')}</sheetData></worksheet>`,
+    'xl/worksheets/sheet1.xml': `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData>${bombCells.join('')}</sheetData></worksheet>`,
   })
   const repeatParsed = await parseXlsxBuffer(repeatXlsx)
   assert.equal(repeatParsed.truncatedText, true, 'repeated shared strings must hit workbook text cap')
@@ -1214,4 +1216,597 @@ test('parseXlsxBuffer handles hostile and edge-case OOXML workbooks safely via s
   assert.equal(altParsed.sheets[0].rows[0][0].v, 'Alt Prefix OK')
   assert.equal(altParsed.sheets[1].name, 'Strict')
   assert.equal(altParsed.sheets[1].rows[0][0].v, 'Strict NS OK')
+})
+
+test('workspace-search respects root and nested .gitignore, searches unexpanded subtrees without artificial caps, batches cleanly, and supports cancel & incomplete flags', async (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), 'dsb-wp-search-'))
+  const outsideDir = mkdtempSync(join(tmpdir(), 'dsb-wp-search-out-'))
+  const dshHome = mkdtempSync(join(tmpdir(), 'dsb-wp-search-dsh-'))
+  t.after(() => {
+    rmSync(workDir, { recursive: true, force: true })
+    rmSync(outsideDir, { recursive: true, force: true })
+    rmSync(dshHome, { recursive: true, force: true })
+  })
+
+  // Unit check for parseGitignore / isGitignored semantics.
+  const rules = parseGitignore('# comment\n*.log\n!keep.log\ndist/\n/root-only.txt\nsrc/**/tmp/\n')
+  assert.equal(isGitignored(rules, 'app.log', false), true)
+  assert.equal(isGitignored(rules, 'keep.log', false), false)
+  assert.equal(isGitignored(rules, 'dist', true), true)
+  assert.equal(isGitignored(rules, 'dist/bundle.js', false), true)
+  assert.equal(isGitignored(rules, 'root-only.txt', false), true)
+  assert.equal(isGitignored(rules, 'sub/root-only.txt', false), false)
+  assert.equal(isGitignored(rules, 'src/a/tmp', true), true)
+
+  // Real workspace tree with nested .gitignore, dotfiles, ignored dirs, and escaping symlink.
+  mkdirSync(join(workDir, 'src', 'deep', 'nested'), { recursive: true })
+  mkdirSync(join(workDir, 'dist'), { recursive: true })
+  mkdirSync(join(workDir, 'sub'), { recursive: true })
+  mkdirSync(join(workDir, '.git'), { recursive: true })
+  writeFileSync(join(workDir, '.gitignore'), '*.log\n!important.log\ndist/\n')
+  writeFileSync(join(workDir, 'sub', '.gitignore'), 'secret-*.txt\n')
+  writeFileSync(join(workDir, 'src', 'deep', 'nested', 'needle-target.js'), 'export const found = true\n')
+  writeFileSync(join(workDir, 'debug.log'), 'ignored log\n')
+  writeFileSync(join(workDir, 'important.log'), 'negated log\n')
+  writeFileSync(join(workDir, 'dist', 'needle-ignored.js'), 'ignored build output\n')
+  writeFileSync(join(workDir, 'sub', 'secret-needle.txt'), 'ignored by nested gitignore\n')
+  writeFileSync(join(workDir, 'sub', 'public-needle.txt'), 'visible\n')
+  writeFileSync(join(workDir, '.hidden-needle'), 'dotfile\n')
+  writeFileSync(join(workDir, '.git', 'needle-git'), 'git internal\n')
+  writeFileSync(join(outsideDir, 'outside-needle.txt'), 'outside\n')
+  try {
+    symlinkSync(join(outsideDir, 'outside-needle.txt'), join(workDir, 'escape-needle.txt'))
+  } catch { /* Windows without symlink privilege */ }
+
+  const { rt } = createRuntime(workDir, { dshHome })
+  t.after(() => rt.terminalDispose())
+
+  const res = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: 'needle' })
+  assert.equal(res.done, true)
+  assert.equal(res.incomplete, false)
+  const paths = res.entries.map(e => e.path)
+  assert.ok(paths.includes('src/deep/nested/needle-target.js'), 'finds files in unexpanded nested directories')
+  assert.ok(paths.includes('sub/public-needle.txt'), 'finds non-ignored file in subfolder with nested .gitignore')
+  assert.equal(paths.includes('dist/needle-ignored.js'), false, 'respects root .gitignore directory rule')
+  assert.equal(paths.includes('sub/secret-needle.txt'), false, 'respects nested .gitignore rule')
+  assert.equal(paths.includes('.hidden-needle'), false, 'skips dotfiles when includeHidden is false')
+  assert.equal(paths.includes('.git/needle-git'), false, 'always skips .git')
+  assert.equal(paths.includes('escape-needle.txt'), false, 'enforces workspace containment on symlinks')
+
+  // Negation rule in .gitignore keeps important.log while ignoring debug.log.
+  const logRes = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: '.log' })
+  assert.deepEqual(logRes.entries.map(e => e.path), ['important.log'])
+
+  // includeHidden: true surfaces dotfiles (still excluding .git).
+  const hiddenRes = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: 'needle', includeHidden: true })
+  assert.ok(hiddenRes.entries.some(e => e.path === '.hidden-needle'))
+  assert.equal(hiddenRes.entries.some(e => e.path === '.git/needle-git'), false)
+
+  // Depth limit marks results as incomplete with reason 'depth'.
+  const shallow = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: 'needle', maxDepth: 1 })
+  assert.equal(shallow.done, true)
+  assert.equal(shallow.incomplete, true)
+  assert.ok(shallow.incompleteReasons.includes('depth'))
+
+  // No artificial result count cap: > 600 matching files are all returned across batches.
+  const bulkDir = join(workDir, 'bulk')
+  mkdirSync(bulkDir, { recursive: true })
+  for (let i = 0; i < 620; i += 1) {
+    writeFileSync(join(bulkDir, `item-${String(i).padStart(4, '0')}.txt`), 'x')
+  }
+  const allFound = []
+  let searchId = ''
+  for (let guard = 0; guard < 100; guard += 1) {
+    const page = await rt.workspaceEndpoint('search', searchId ? { sessionId: 'b1', searchId, batchMs: 10 } : { sessionId: 'b1', query: 'item-', batchMs: 10 })
+    allFound.push(...page.entries)
+    if (page.done) break
+    searchId = page.searchId
+  }
+  assert.equal(allFound.length, 620, 'returns all 620 matching files with no artificial count cap')
+
+  // AbortSignal cancellation marks incomplete + cancelled cleanly.
+  const ac = new AbortController()
+  ac.abort()
+  const aborted = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: 'item-' }, ac.signal)
+  assert.equal(aborted.done, true)
+  assert.equal(aborted.cancelled, true)
+  assert.equal(aborted.incomplete, true)
+  assert.ok(aborted.incompleteReasons.includes('cancelled'))
+})
+
+test('workspace-search refuses symlinked .gitignore outside workspace root and avoids ReDoS on pathological patterns', async (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), 'dsb-wp-search-sec-'))
+  const outsideDir = mkdtempSync(join(tmpdir(), 'dsb-wp-search-sec-out-'))
+  const dshHome = mkdtempSync(join(tmpdir(), 'dsb-wp-search-sec-dsh-'))
+  t.after(() => {
+    rmSync(workDir, { recursive: true, force: true })
+    rmSync(outsideDir, { recursive: true, force: true })
+    rmSync(dshHome, { recursive: true, force: true })
+  })
+
+  // 1. Pathological ReDoS glob pattern (`a*a*a*...b`) completes in linear time without backtracking blowup.
+  const evilPattern = `${'a*'.repeat(30)}b`
+  const evilRules = parseGitignore(`${evilPattern}\n[z-a]safe.txt\n[a-c]?.log\n[!0-9].tmp\n`)
+  const nonMatching = 'a'.repeat(120)
+  const matching = `${'a'.repeat(30)}b`
+  const t0 = performance.now()
+  assert.equal(isGitignored(evilRules, nonMatching, false), false)
+  assert.equal(isGitignored(evilRules, `dir/${nonMatching}`, false), false)
+  assert.equal(isGitignored(evilRules, matching, false), true)
+  assert.equal(isGitignored(evilRules, `dir/${matching}`, false), true)
+  const elapsedMs = performance.now() - t0
+  assert.ok(elapsedMs < 100, `pathological .gitignore pattern must finish in <100ms (took ${elapsedMs.toFixed(1)}ms)`)
+  assert.equal(isGitignored(evilRules, 'ax.log', false), true)
+  assert.equal(isGitignored(evilRules, 'dx.log', false), false)
+  assert.equal(isGitignored(evilRules, 'x.tmp', false), true)
+  assert.equal(isGitignored(evilRules, '5.tmp', false), false)
+
+  // 2. Symlinked .gitignore pointing outside workspace root must NOT be read.
+  mkdirSync(join(workDir, 'sub'), { recursive: true })
+  writeFileSync(join(outsideDir, 'outside.gitignore'), 'visible-target.txt\n')
+  writeFileSync(join(workDir, 'sub', 'visible-target.txt'), 'must still be found')
+  let symlinkCreated = false
+  try {
+    symlinkSync(join(outsideDir, 'outside.gitignore'), join(workDir, 'sub', '.gitignore'))
+    symlinkCreated = true
+  } catch { /* Windows without symlink privilege */ }
+
+  const { rt } = createRuntime(workDir, { dshHome })
+  t.after(() => rt.terminalDispose())
+  const res = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: 'visible-target' })
+  if (symlinkCreated) {
+    assert.deepEqual(
+      res.entries.map(e => e.path),
+      ['sub/visible-target.txt'],
+      'symlinked .gitignore pointing outside workspace root must be ignored',
+    )
+  }
+})
+
+test('isGitignored and workspace-search match git check-ignore across negated directory and nested rule sets', async (t) => {
+  const { execFileSync } = await import('node:child_process')
+  let hasGit = true
+  try {
+    execFileSync('git', ['--version'], { stdio: 'ignore' })
+  } catch {
+    hasGit = false
+  }
+
+  const cases = [
+    {
+      name: 'negated dir with trailing slash must not un-ignore descendant files',
+      gitignore: '*.log\n!logs/\n',
+      files: ['logs/debug.log', 'logs/keep.txt', 'root.log', 'src/app.js'],
+      expectedIgnored: { 'logs/debug.log': true, 'logs/keep.txt': false, 'root.log': true, 'src/app.js': false },
+    },
+    {
+      name: 'reversed character class [z-a] matches git wildmatch behavior',
+      gitignore: 'a[z-a]b.txt\nc[!z-a]d.txt\n',
+      files: ['azb.txt', 'aab.txt', 'amb.txt', 'czd.txt', 'cad.txt', 'cmd.txt'],
+      expectedIgnored: { 'azb.txt': true, 'aab.txt': false, 'amb.txt': false, 'czd.txt': false, 'cad.txt': true, 'cmd.txt': true },
+    },
+    {
+      name: 'negated dir without trailing slash must not un-ignore descendant files',
+      gitignore: '*.log\n!logs\n',
+      files: ['logs/debug.log', 'logs/keep.txt', 'root.log'],
+      expectedIgnored: { 'logs/debug.log': true, 'logs/keep.txt': false, 'root.log': true },
+    },
+    {
+      name: 'wildcard child ignore + negated subdir + file ignore inside subdir',
+      gitignore: 'logs/*\n!logs/keep/\n*.log\n',
+      files: ['logs/drop.txt', 'logs/keep/info.txt', 'logs/keep/debug.log'],
+      expectedIgnored: { 'logs/drop.txt': true, 'logs/keep/info.txt': false, 'logs/keep/debug.log': true },
+    },
+    {
+      name: 'cannot re-include file inside excluded directory',
+      gitignore: 'build/\n!build/keep.txt\n',
+      files: ['build/keep.txt', 'build/out.js', 'src/main.js'],
+      expectedIgnored: { 'build/keep.txt': true, 'build/out.js': true, 'src/main.js': false },
+    },
+    {
+      name: 'allowlist pattern with * + !*/ + !*.js',
+      gitignore: '*\n!*/\n!*.js\n',
+      files: ['src/app.js', 'src/readme.txt', 'nested/deep/util.js', 'nested/deep/note.md'],
+      expectedIgnored: { 'src/app.js': false, 'src/readme.txt': true, 'nested/deep/util.js': false, 'nested/deep/note.md': true },
+    },
+    {
+      name: 'globstar subdir ignore with file negation',
+      gitignore: 'dist/**\n!dist/keep.txt\n',
+      files: ['dist/keep.txt', 'dist/bundle.js', 'dist/sub/chunk.js'],
+      expectedIgnored: { 'dist/keep.txt': false, 'dist/bundle.js': true, 'dist/sub/chunk.js': true },
+    },
+  ]
+
+  for (const tc of cases) {
+    const repo = mkdtempSync(join(tmpdir(), 'dsb-wp-gitignore-'))
+    const dshHome = mkdtempSync(join(tmpdir(), 'dsb-wp-gitignore-dsh-'))
+    t.after(() => {
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(dshHome, { recursive: true, force: true })
+    })
+    writeFileSync(join(repo, '.gitignore'), tc.gitignore)
+    for (const rel of tc.files) {
+      const full = join(repo, rel)
+      mkdirSync(join(full, '..'), { recursive: true })
+      writeFileSync(full, 'content\n')
+    }
+    const rules = parseGitignore(tc.gitignore, '')
+    if (hasGit) {
+      execFileSync('git', ['init', '-q'], { cwd: repo })
+    }
+    for (const rel of tc.files) {
+      const ours = isGitignored(rules, rel, false)
+      assert.equal(ours, tc.expectedIgnored[rel], `${tc.name}: isGitignored(${rel})`)
+      if (hasGit) {
+        let gitIgnored = false
+        try {
+          execFileSync('git', ['check-ignore', '-q', '--no-index', rel], { cwd: repo, stdio: 'ignore' })
+          gitIgnored = true
+        } catch (err) {
+          assert.equal(err.status, 1, `git check-ignore unexpected exit status for ${rel}`)
+          gitIgnored = false
+        }
+        assert.equal(ours, gitIgnored, `${tc.name}: must match git check-ignore for ${rel}`)
+      }
+    }
+
+    // Also verify end-to-end workspace-search matches the exact non-ignored file set.
+    const { rt } = createRuntime(repo, { dshHome })
+    t.after(() => rt.terminalDispose())
+    const expectedVisible = tc.files.filter(f => !tc.expectedIgnored[f]).sort()
+    const res = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: '.' })
+    const foundFiles = res.entries.filter(e => e.kind === 'file').map(e => e.path).sort()
+    assert.deepEqual(foundFiles, expectedVisible, `${tc.name}: workspace-search must match non-ignored files`)
+  }
+})
+
+test('workspace-search time-slices inside a single wide directory without skipping or duplicating entries', async (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), 'dsb-wp-wide-'))
+  const dshHome = mkdtempSync(join(tmpdir(), 'dsb-wp-wide-dsh-'))
+  t.after(() => {
+    rmSync(workDir, { recursive: true, force: true })
+    rmSync(dshHome, { recursive: true, force: true })
+  })
+
+  const total = 1500
+  for (let i = 0; i < total; i += 1) {
+    writeFileSync(join(workDir, `wide-${String(i).padStart(4, '0')}.txt`), 'x')
+  }
+
+  const { rt } = createRuntime(workDir, { dshHome })
+  t.after(() => rt.terminalDispose())
+
+  const seen = []
+  let batches = 0
+  let searchId = ''
+  for (let guard = 0; guard < 200; guard += 1) {
+    const page = await rt.workspaceEndpoint(
+      'search',
+      searchId ? { sessionId: 'b1', searchId, batchMs: 10 } : { sessionId: 'b1', query: 'wide-', batchMs: 10 },
+    )
+    batches += 1
+    seen.push(...page.entries.map(e => e.path))
+    if (page.done) break
+    assert.ok(page.searchId, 'non-final batch must return a searchId cursor')
+    searchId = page.searchId
+  }
+
+  assert.equal(seen.length, total, 'must return all 1500 wide-directory matches across batches')
+  assert.equal(new Set(seen).size, total, 'must not duplicate entries when resuming inside a wide directory')
+  assert.ok(batches >= 2, `wide directory with ${total} entries should slice across >=2 batches at batchMs=10 (got ${batches})`)
+})
+
+test('terminal-clear, terminal-rename, terminal-shells, and shell selection validation', async (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), 'dsb-wp-term-ext-'))
+  const dshHome = mkdtempSync(join(tmpdir(), 'dsb-wp-term-ext-dsh-'))
+  t.after(() => {
+    rmSync(workDir, { recursive: true, force: true })
+    rmSync(dshHome, { recursive: true, force: true })
+  })
+
+  // 1. detectAvailableShells on POSIX (darwin/linux) reads /etc/shells, marks $SHELL default, and sorts default first.
+  const posixExisting = new Set(['/bin/zsh', '/bin/bash', '/opt/homebrew/bin/fish', '/bin/sh'])
+  const posix = await detectAvailableShells({
+    platform: 'darwin',
+    env: { SHELL: '/bin/zsh' },
+    readFileFn: async () => '# comment\n/bin/sh\n/bin/bash\n/bin/zsh\n/opt/homebrew/bin/fish\n',
+    accessFn: async (p) => { if (!posixExisting.has(p)) throw new Error('ENOENT') },
+  })
+  assert.equal(posix.defaultId, '/bin/zsh')
+  assert.equal(posix.shells[0].path, '/bin/zsh')
+  assert.equal(posix.shells[0].isDefault, true)
+  assert.deepEqual(posix.shells[0].argv, ['/bin/zsh', '-l'])
+  assert.ok(posix.shells.some(s => s.path === '/opt/homebrew/bin/fish' && s.name === 'fish'))
+  assert.ok(posix.shells.some(s => s.path === '/bin/sh' && s.argv.length === 1))
+
+  // 2. detectAvailableShells on Windows detects pwsh, powershell, cmd, git-bash, omits unverified wsl.exe, and honors ComSpec default.
+  const winExisting = new Set([
+    'c:\\program files\\powershell\\7\\pwsh.exe',
+    'c:\\windows\\system32\\windowspowershell\\v1.0\\powershell.exe',
+    'c:\\windows\\system32\\cmd.exe',
+    'c:\\program files\\git\\bin\\bash.exe',
+    'c:\\windows\\system32\\wsl.exe',
+  ])
+  const win = await detectAvailableShells({
+    platform: 'win32',
+    env: {
+      SystemRoot: 'C:\\Windows',
+      ProgramFiles: 'C:\\Program Files',
+      ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+    },
+    accessFn: async (p) => { if (!winExisting.has(p.toLowerCase())) throw new Error('ENOENT') },
+  })
+  assert.equal(win.defaultId, 'cmd')
+  assert.equal(win.shells[0].id, 'cmd')
+  assert.equal(win.shells[0].isDefault, true)
+  assert.ok(win.shells.some(s => s.id === 'pwsh' && s.name === 'PowerShell 7'))
+  assert.ok(win.shells.some(s => s.id === 'git-bash' && s.argv.includes('--login')))
+  assert.equal(win.shells.some(s => s.id === 'wsl' || /wsl\.exe/i.test(s.path)), false, 'must not advertise wsl.exe from launcher presence alone')
+
+  // 3. terminal-open shell selection, terminal-clear scrollback reset, and terminal-rename.
+  const spawnedSpecs = []
+  const output = new PassThrough()
+  const subprocess = {
+    spawnTerminal: async (spec) => {
+      spawnedSpecs.push(spec)
+      return {
+        pid: 4242,
+        output,
+        done: new Promise(() => {}),
+        write: async () => {},
+        resize: async () => {},
+        terminate: async () => {},
+      }
+    },
+  }
+  const { rt } = createRuntime(workDir, {
+    dshHome,
+    subprocess,
+    extraRt: {
+      shellDetectOptions: {
+        platform: 'darwin',
+        env: { SHELL: '/bin/zsh' },
+        readFileFn: async () => '/bin/zsh\n/bin/bash\n',
+        accessFn: async (p) => { if (p !== '/bin/zsh' && p !== '/bin/bash') throw new Error('ENOENT') },
+      },
+    },
+  })
+
+  const listedShells = await rt.terminalEndpoint('shells')
+  assert.equal(listedShells.defaultId, '/bin/zsh')
+  assert.equal(listedShells.shells.length, 2)
+
+  // Unknown shell must be rejected (no arbitrary binary launch).
+  await assert.rejects(() => rt.terminalEndpoint('open', { sessionId: 'b1', shell: '/usr/bin/evil' }), { code: 'bot/invalid' })
+
+  const opened = await rt.terminalEndpoint('open', { sessionId: 'b1', cols: 110, rows: 34, shell: '/bin/bash' })
+  assert.deepEqual(spawnedSpecs[0].argv, ['/bin/bash', '-l'])
+  assert.equal(opened.shell, 'bash')
+  assert.equal(opened.customTitle, false)
+
+  // Emit output, then clear server scrollback -> fresh reconnect must NOT get old output or false truncation.
+  output.write('secret-before-clear\r\n')
+  await new Promise(resolve => setTimeout(resolve, 40))
+  const beforeClear = await rt.terminalEndpoint('read', { id: opened.id, after: 0 })
+  assert.match(beforeClear.chunk, /secret-before-clear/)
+
+  const cleared = await rt.terminalEndpoint('clear', { id: opened.id })
+  assert.equal(cleared.ok, true)
+  assert.equal(cleared.start, cleared.end + 1)
+
+  const afterClearFresh = await rt.terminalEndpoint('read', { id: opened.id, after: 0 })
+  assert.equal(afterClearFresh.chunk, '')
+  assert.equal(afterClearFresh.parts.length, 0)
+  assert.equal(afterClearFresh.truncated, false, 'intentional clear must not report truncated scrollback')
+
+  const listAfterClear = await rt.terminalEndpoint('list')
+  assert.equal(listAfterClear[0].snapshot, '')
+
+  // Output arriving after clear still streams cleanly with zero old output, and a fresh reopen
+  // (`terminal-list` with empty positions) returns clearedAt + contiguous post-clear parts without truncation.
+  output.write('fresh-after-clear\r\n')
+  await new Promise(resolve => setTimeout(resolve, 40))
+  const postClearRead = await rt.terminalEndpoint('read', { id: opened.id, after: 0 })
+  assert.equal(postClearRead.truncated, false)
+  assert.equal(postClearRead.clearedAt, cleared.end)
+  assert.equal(postClearRead.chunk, 'fresh-after-clear\r\n')
+
+  const reopenedList = await rt.terminalEndpoint('list', { positions: {} })
+  assert.equal(reopenedList[0].clearedAt, cleared.end)
+  assert.equal(reopenedList[0].start, cleared.end + 1)
+  assert.equal(reopenedList[0].end, cleared.end + 1)
+  assert.equal(reopenedList[0].truncated, false)
+  assert.deepEqual(reopenedList[0].parts, [{ seq: cleared.end + 1, text: 'fresh-after-clear\r\n' }])
+
+  // Rename terminal tab and verify validation + persistence in terminal-list.
+  await assert.rejects(() => rt.terminalEndpoint('rename', { id: opened.id, title: '   ' }), { code: 'bot/invalid' })
+  const renamed = await rt.terminalEndpoint('rename', { id: opened.id, title: '  API Server\x07  ' })
+  assert.equal(renamed.title, 'API Server')
+  assert.equal(renamed.customTitle, true)
+  const listedRenamed = await rt.terminalEndpoint('list', { positions: {} })
+  assert.equal(listedRenamed[0].title, 'API Server')
+  assert.equal(listedRenamed[0].customTitle, true)
+
+  await rt.terminalDispose()
+
+  // 4. detectAvailableShells rejects directory paths (stat().isFile() === false) and honors uppercase COMSPEC on Windows.
+  const dirShells = await detectAvailableShells({
+    platform: 'darwin',
+    env: { SHELL: '/tmp/not-a-shell-dir' },
+    readFileFn: async () => '/tmp/not-a-shell-dir\n/bin/zsh\n',
+    accessFn: async (p) => { if (p !== '/tmp/not-a-shell-dir' && p !== '/bin/zsh') throw new Error('ENOENT') },
+    statFn: async (p) => ({ isFile: () => p !== '/tmp/not-a-shell-dir' }),
+  })
+  assert.equal(dirShells.shells.some(s => s.path === '/tmp/not-a-shell-dir'), false, 'directory SHELL candidate must be rejected')
+  assert.deepEqual(dirShells.shells.map(s => s.path), ['/bin/zsh'])
+
+  const winUpper = await detectAvailableShells({
+    platform: 'win32',
+    env: { SystemRoot: 'C:\\Windows', COMSPEC: 'C:\\Windows\\System32\\cmd.exe' },
+    accessFn: async (p) => { if (p.toLowerCase() !== 'c:\\windows\\system32\\cmd.exe') throw new Error('ENOENT') },
+    statFn: async () => ({ isFile: () => true }),
+  })
+  assert.equal(winUpper.defaultId, 'cmd', 'uppercase COMSPEC must be recognized on Windows')
+})
+
+test('parseXlsxBuffer reports formula and unsupported-feature hints and classifyOfficeError categorizes Office conversion failures', async (t) => {
+  // 1. Workbook with formulas, conditionalFormatting, charts, pivotTables, and macros.
+  const richZip = buildZip({
+    'xl/workbook.xml': `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Summary" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+    'xl/_rels/workbook.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+    'xl/charts/chart1.xml': '<chartSpace/>',
+    'xl/pivotTables/pivotTable1.xml': '<pivotTableDefinition/>',
+    'xl/vbaProject.bin': 'macro-bytes',
+    'xl/worksheets/sheet1.xml': `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <sheetData>
+        <row r="1">
+          <c r="A1"><v>10</v></c>
+          <c r="B1"><f>A1*2</f><v>20</v></c>
+        </row>
+      </sheetData>
+      <conditionalFormatting sqref="A1:B1"><cfRule type="cellIs" priority="1"/></conditionalFormatting>
+      <drawing r:id="rId2"/>
+    </worksheet>`,
+  })
+  const parsed = await parseXlsxBuffer(richZip)
+  assert.equal(parsed.sheets[0].formulaCount, 1)
+  assert.equal(parsed.hints.hasFormulas, true)
+  assert.equal(parsed.hints.formulaCount, 1)
+  assert.ok(parsed.hints.unsupported.includes('charts'))
+  assert.ok(parsed.hints.unsupported.includes('conditionalFormatting'))
+  assert.ok(parsed.hints.unsupported.includes('pivotTables'))
+  assert.ok(parsed.hints.unsupported.includes('macros'))
+  assert.ok(parsed.hints.unsupported.includes('drawings'))
+
+  // 2. Office conversion failure classification.
+  assert.equal(classifyOfficeError(new Error('LibreOffice render timed out after 45000ms')), 'timeout')
+  assert.equal(classifyOfficeError(Object.assign(new Error('too slow'), { code: 'ETIMEDOUT' })), 'timeout')
+  assert.equal(classifyOfficeError(new Error('Office preview is busy')), 'busy')
+  assert.equal(classifyOfficeError(new Error('Document is password protected / encrypted')), 'encrypted')
+  assert.equal(classifyOfficeError(new Error('DRM decryption failed')), 'encrypted')
+  assert.equal(classifyOfficeError(new Error('Document is write-protected')), 'unavailable', 'bare protected must not misclassify as encrypted')
+  assert.equal(classifyOfficeError(new Error('LibreOffice macro protection warning')), 'unavailable', 'macro protection must not misclassify as encrypted')
+  assert.equal(classifyOfficeError(new Error('Unexpected cipher suite mismatch')), 'unavailable', 'bare cipher must not misclassify as encrypted')
+  assert.equal(classifyOfficeError(new Error('Fontconfig error: missing font Noto Sans')), 'missing-font')
+  assert.equal(classifyOfficeError(new Error('Unexpected exit code 1')), 'unavailable')
+
+  // 3. workspace-read surfaces categorized `reason` on office-unavailable responses.
+  const workDir = mkdtempSync(join(tmpdir(), 'dsb-wp-office-'))
+  const dshHome = mkdtempSync(join(tmpdir(), 'dsb-wp-office-dsh-'))
+  t.after(() => {
+    rmSync(workDir, { recursive: true, force: true })
+    rmSync(dshHome, { recursive: true, force: true })
+  })
+  writeFileSync(join(workDir, 'locked.docx'), 'fake-docx')
+  const { rt } = createRuntime(workDir, {
+    dshHome,
+    extraRt: {
+      convertOfficeToPdf: async () => { throw new Error('Document is encrypted and requires a password') },
+    },
+  })
+  const res = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'locked.docx' })
+  assert.equal(res.kind, 'office-unavailable')
+  assert.equal(res.reason, 'encrypted')
+
+  // 4. Out-of-bounds formulas (beyond maxRows/maxCols) still report hints.hasFormulas and formulaCount.
+  const oobZip = buildZip({
+    'xl/workbook.xml': `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Big" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+    'xl/_rels/workbook.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+    'xl/worksheets/sheet1.xml': `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <sheetData>
+        <row r="1"><c r="A1"><v>1</v></c></row>
+        <row r="15"><c r="A15"><f>SUM(A1:A14)</f><v>100</v></c></row>
+      </sheetData>
+    </worksheet>`,
+  })
+  const oobParsed = await parseXlsxBuffer(oobZip, { maxRows: 5, maxCols: 5 })
+  assert.equal(oobParsed.hints.hasFormulas, true, 'formula outside maxRows must still set hints.hasFormulas')
+  assert.equal(oobParsed.hints.formulaCount, 1, 'formula outside maxRows must still be counted')
+})
+
+test('host-only ds-bot:workspace-resolve-target IPC honors moved session folders, rejects escapes/protected data, and is never exposed on workspaceEndpoint', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'dsb-wp-resolve-'))
+  const workDir = join(base, 'workspace')
+  const movedDir = join(base, 'moved-session-dir')
+  const outsideDir = join(base, 'outside')
+  const dshHome = join(base, 'dsh-home')
+  mkdirSync(join(workDir, 'sub'), { recursive: true })
+  mkdirSync(movedDir, { recursive: true })
+  mkdirSync(outsideDir, { recursive: true })
+  mkdirSync(join(dshHome, 'bot'), { recursive: true })
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+
+  writeFileSync(join(workDir, 'sub', 'note.md'), '# hello')
+  writeFileSync(join(movedDir, 'moved.txt'), 'moved')
+  writeFileSync(join(outsideDir, 'secret.txt'), 'secret')
+  writeFileSync(join(dshHome, 'bot', 'state.json'), '{}')
+  let hasSymlink = false
+  try {
+    symlinkSync(join(outsideDir, 'secret.txt'), join(workDir, 'escape-link'))
+    symlinkSync(join(dshHome, 'bot', 'state.json'), join(workDir, 'data-link'))
+    hasSymlink = true
+  } catch { /* Windows without symlink privilege */ }
+
+  const ipc = new EventEmitter()
+  const replies = []
+  ipc.send = (msg) => { replies.push(msg) }
+
+  const movedSession = { id: 'sess-moved', header: { cwd: movedDir } }
+  const { rt } = createRuntime(workDir, {
+    dshHome,
+    extraRt: {
+      hostIpc: ipc,
+      sessionFolder: session => (session?.id === 'sess-moved' ? movedDir : workDir),
+    },
+  })
+  rt.ctx.sessions = new Map([['sess-moved', movedSession]])
+
+  const ask = async (payload) => {
+    const id = `req-${replies.length + 1}`
+    const before = replies.length
+    ipc.emit('message', { type: 'ds-bot:workspace-resolve-target', id, ...payload })
+    for (let i = 0; i < 40 && replies.length === before; i += 1) {
+      await new Promise(r => setTimeout(r, 5))
+    }
+    return replies.find(m => m?.type === 'ds-bot:workspace-resolve-target-response' && m.id === id)
+  }
+
+  // 1. Valid workspace file resolves to canonical realpath and containing directory.
+  const okFile = await ask({ sessionId: 'b1', path: 'sub/note.md' })
+  assert.ok(okFile?.result, 'valid workspace file resolves')
+  assert.equal(okFile.result.isDirectory, false)
+  assert.ok(okFile.result.target.endsWith(join('sub', 'note.md')))
+  assert.ok(okFile.result.dir.endsWith('sub'))
+
+  // 2. Session whose working_directory moved resolves files in the moved folder.
+  const okMoved = await ask({ sessionId: 'sess-moved', path: 'moved.txt' })
+  assert.ok(okMoved?.result, 'moved session folder file resolves via host sessionFolder')
+  assert.ok(okMoved.result.target.endsWith('moved.txt'))
+  assert.equal(okMoved.result.isDirectory, false)
+
+  // 3. Outside path, outside dirPath, protected data dir, and symlink escapes are rejected.
+  const badOutside = await ask({ sessionId: 'b1', path: join(outsideDir, 'secret.txt') })
+  assert.match(badOutside?.error?.message ?? '', /outside the active workspace/i)
+
+  const badDir = await ask({ sessionId: 'b1', path: 'sub/note.md', dirPath: outsideDir })
+  assert.match(badDir?.error?.message ?? '', /outside the active workspace/i)
+
+  const badData = await ask({ sessionId: 'b1', path: join(dshHome, 'bot', 'state.json') })
+  assert.match(badData?.error?.message ?? '', /outside the active workspace/i)
+
+  if (hasSymlink) {
+    const badEsc = await ask({ sessionId: 'b1', path: 'escape-link' })
+    assert.match(badEsc?.error?.message ?? '', /outside the active workspace/i)
+    const badDataLink = await ask({ sessionId: 'b1', path: 'data-link' })
+    assert.match(badDataLink?.error?.message ?? '', /outside the active workspace/i)
+  }
+
+  // 4. Endpoint is strictly main-process IPC only: never exposed on workspaceEndpoint (/api/bot / phone / remote / API).
+  await assert.rejects(
+    () => rt.workspaceEndpoint('resolve-target', { sessionId: 'b1', path: 'sub/note.md' }),
+    /Unknown endpoint workspace-resolve-target/i,
+  )
+
+  await rt.terminalDispose()
+  assert.equal(ipc.listenerCount('message'), 0, 'host IPC listener cleans up on dispose')
 })

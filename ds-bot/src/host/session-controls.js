@@ -6,11 +6,152 @@
 // mode, headless hosts, or when no window is connected, it passes requests through
 // untouched so DSH's own providers and `NO_PROVIDER` semantics remain unchanged.
 import { randomUUID } from 'node:crypto'
+import { readdir, realpath } from 'node:fs/promises'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { serviceOf } from './services.js'
 import { splitRef } from './text.js'
 import { windowError } from './session-follow.js'
 
 const SESSION_ID = /^[\w-]{1,128}$/
+const LIST_FILES_SKIP_DIRS = new Set(['.git', 'node_modules', '.next', 'dist', 'build', '.cache', '__pycache__'])
+const LIST_FILES_MAX_RESULTS = 200
+const LIST_FILES_MAX_WALKED = 4000
+const LIST_FILES_BATCH_SIZE = 16
+
+function withinRootDir(target, root) {
+  const rel = relative(root, target)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+async function defaultProtectedCheck(rt, target) {
+  if (typeof rt.isProtectedData === 'function') return await rt.isProtectedData(target)
+  if (typeof rt.inData === 'function') return await rt.inData(target)
+  return false
+}
+
+async function passiveSessionCwd(ctx, sessionId, signal) {
+  if (typeof ctx.sessionController?.list === 'function') {
+    try {
+      const listed = await ctx.sessionController.list({}, signal)
+      const items = Array.isArray(listed?.items) ? listed.items : (Array.isArray(listed) ? listed : [])
+      for (const item of items) {
+        const id = item?.sessionId ?? item?.id
+        if (id === sessionId && typeof item?.cwd === 'string' && item.cwd.trim() !== '') {
+          return item.cwd
+        }
+      }
+      return undefined
+    } catch { /* fall back to persistence list */ }
+  }
+  const persistence = ctx.get?.('sessionPersistence')
+  if (typeof persistence?.list === 'function') {
+    try {
+      const snaps = await persistence.list({ signal })
+      for (const snap of snaps ?? []) {
+        if (snap?.header?.id === sessionId && typeof snap?.header?.cwd === 'string' && snap.header.cwd.trim() !== '') {
+          return snap.header.cwd
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  return undefined
+}
+
+async function resolveClassicSessionRoot(rt, ctx, sessionId, liveAgent, signal) {
+  const live = ctx.sessions?.get?.(sessionId) ?? liveAgent?.session
+  let raw = live !== undefined ? (rt.sessionFolder?.(live) ?? (typeof live.cwd === 'string' ? live.cwd : undefined)) : undefined
+  if (raw === undefined) {
+    raw = await passiveSessionCwd(ctx, sessionId, signal)
+  }
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    // Never fall back to the team workspace for a cold Classic session whose
+    // workspace could not be recovered passively; live sessions fall back to
+    // resolveSafeSessionRoot only as a protected-data filter bound.
+    return liveAgent !== undefined ? await resolveSafeSessionRoot(rt, ctx, sessionId) : null
+  }
+  const realRoot = typeof rt.real === 'function' ? await rt.real(raw) : await realpath(raw)
+  if (await defaultProtectedCheck(rt, realRoot)) return null
+  if (typeof rt.isFolder === 'function' && !(await rt.isFolder(realRoot))) return null
+  return realRoot
+}
+
+async function resolveSafeSessionRoot(rt, ctx, sessionId) {
+  if (typeof rt.resolveWorkspaceRoot === 'function') {
+    return await rt.resolveWorkspaceRoot(sessionId)
+  }
+  const live = ctx.sessions?.get?.(sessionId)
+  const raw = (live !== undefined ? rt.sessionFolder?.(live) : undefined)
+    ?? (rt.roomOf?.(sessionId) ? (rt.workDirOf?.({ roomId: rt.roomOf(sessionId).id }) ?? rt.teamFolder?.()) : undefined)
+    ?? (rt.botOf?.(sessionId) ? (rt.workDirOf?.({ botId: rt.botOf(sessionId).id }) ?? rt.teamFolder?.()) : undefined)
+    ?? rt.teamFolder?.()
+    ?? (typeof rt.defaultTeamFolder === 'function' ? resolve(rt.defaultTeamFolder()) : undefined)
+  if (!raw) return null
+  const realRoot = typeof rt.real === 'function' ? await rt.real(raw) : await realpath(raw)
+  if (await defaultProtectedCheck(rt, realRoot)) return null
+  return realRoot
+}
+
+async function listSafeWorkspaceFiles(rt, realRoot, query, signal) {
+  const needle = query.trim().toLowerCase().replaceAll('\\', '/')
+  const wantDot = needle.startsWith('.') || needle.includes('/.')
+  const matches = []
+  const visitedDirs = new Set([realRoot])
+  const queue = [{ dir: realRoot, relPrefix: '' }]
+  let walked = 0
+
+  while (queue.length > 0 && walked < LIST_FILES_MAX_WALKED && matches.length < LIST_FILES_MAX_RESULTS) {
+    if (signal?.aborted) break
+    const { dir, relPrefix } = queue.shift()
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (let offset = 0; offset < entries.length; offset += LIST_FILES_BATCH_SIZE) {
+      if (signal?.aborted || walked >= LIST_FILES_MAX_WALKED || matches.length >= LIST_FILES_MAX_RESULTS) break
+      const batch = entries.slice(offset, offset + LIST_FILES_BATCH_SIZE)
+      const resolvedBatch = await Promise.all(batch.map(async (entry) => {
+        const name = entry.name
+        if (!wantDot && name.startsWith('.')) return null
+        if (entry.isDirectory() && LIST_FILES_SKIP_DIRS.has(name)) return null
+        const full = join(dir, name)
+        let realEntry
+        try {
+          realEntry = await realpath(full)
+        } catch {
+          return null
+        }
+        if (!withinRootDir(realEntry, realRoot)) return null
+        if (await defaultProtectedCheck(rt, realEntry)) return null
+        const rel = relPrefix ? `${relPrefix}/${name}` : name
+        const isDir = entry.isDirectory()
+        const isFile = entry.isFile()
+        if (!isDir && !isFile && !entry.isSymbolicLink()) return null
+        if (entry.isSymbolicLink()) {
+          // Skip directory symlinks to prevent cycles and cross-tree leaks.
+          if (visitedDirs.has(realEntry)) return null
+        }
+        return { rel, isDir, realEntry }
+      }))
+      for (const item of resolvedBatch) {
+        if (!item) continue
+        walked += 1
+        const relLower = item.rel.toLowerCase()
+        if (needle === '' || relLower.includes(needle)) {
+          matches.push({ path: item.rel, kind: item.isDir ? 'directory' : 'file' })
+          if (matches.length >= LIST_FILES_MAX_RESULTS) break
+        }
+        if (item.isDir && !visitedDirs.has(item.realEntry)) {
+          visitedDirs.add(item.realEntry)
+          queue.push({ dir: item.realEntry, relPrefix: item.rel })
+        }
+      }
+    }
+  }
+  return matches
+}
 const OWN_QUEUE_KINDS = new Set(['user', 'schedule', 'user-question-reply'])
 const CONTROL_EVENTS = new Set([
   'agent/inbox/spliced',
@@ -630,8 +771,9 @@ export function install(rt) {
     const permService = serviceOf(ctx, 'permissionPresets')
     if (permService === undefined) throw refused('Permissions are not available on this host')
     // Validate preset name against DSH's registry before touching the session.
+    let spec
     try {
-      permService.resolve(preset)
+      spec = permService.resolve(preset)
     } catch (error) {
       throw invalid(error?.message || `Unknown permission preset "${preset}"`)
     }
@@ -645,6 +787,9 @@ export function install(rt) {
     } else {
       permService.set(agent.session, preset)
     }
+    // A local agent CLI took its permission mode when it opened: a tighter preset
+    // restarts it now; full access waits for the next turn to reopen it.
+    if (!(spec?.sandbox === 'danger-full-access' && spec?.approval === 'never')) await rt.closeLocalAgentSession?.(sessionId, 'the permission mode changed')
     notify()
     return await readControls(sessionId, signal)
   }
@@ -707,7 +852,7 @@ export function install(rt) {
   async function listSkills(body, signal) {
     await rt.load()
     const sessionId = requireSessionId(body?.sessionId)
-    if (!isOwnedClassic(sessionId)) return { skills: [] }
+    if (!isOwnedSession(sessionId)) return { skills: [] }
     const catalog = serviceOf(ctx, 'sessionSkillCatalog')
     if (typeof catalog?.list !== 'function') return { skills: [] }
     try {
@@ -721,23 +866,51 @@ export function install(rt) {
   async function listFiles(body, signal) {
     await rt.load()
     const sessionId = requireSessionId(body?.sessionId)
-    if (!isOwnedClassic(sessionId)) return { files: [] }
-    const refs = serviceOf(ctx, 'fileReferences')
-    if (typeof refs?.list !== 'function') return { files: [] }
-    const liveAgent = serviceOf(ctx, 'agents')?.get?.(sessionId)
-    if (liveAgent === undefined && rt.readOnly?.() !== undefined) return { files: [] }
+    if (!isOwnedSession(sessionId)) return { files: [] }
     const query = typeof body?.query === 'string' ? body.query.slice(0, 500) : ''
+    const effectiveSignal = signal ?? AbortSignal.timeout(10_000)
+
+    // For live Classic Agent sessions, keep DSH's fileReferences service while filtering
+    // protected DS Bot/DSH data roots and symlink escapes; never wake cold sessions on `@`.
+    const classic = isOwnedClassic(sessionId)
+    const liveAgent = classic ? serviceOf(ctx, 'agents')?.get?.(sessionId) : undefined
+    const refs = liveAgent !== undefined ? serviceOf(ctx, 'fileReferences') : undefined
+    let realRoot = null
     try {
-      const agent = liveAgent ?? await rt.resolveAgent(sessionId)
-      const list = await refs.list(agent, query, signal ?? AbortSignal.timeout(10_000))
-      return {
-        files: Array.isArray(list)
-          ? list.map(entry => ({
-            path: String(entry.path ?? ''),
-            kind: entry.kind === 'directory' ? 'directory' : 'file',
-          })).filter(entry => entry.path !== '')
-          : [],
+      realRoot = classic
+        ? await resolveClassicSessionRoot(rt, ctx, sessionId, liveAgent, effectiveSignal)
+        : await resolveSafeSessionRoot(rt, ctx, sessionId)
+    } catch {
+      realRoot = null
+    }
+
+    if (liveAgent !== undefined && typeof refs?.list === 'function') {
+      try {
+        const list = await refs.list(liveAgent, query, effectiveSignal)
+        if (!Array.isArray(list)) return { files: [] }
+        const out = []
+        for (const entry of list) {
+          const rawPath = String(entry?.path ?? '')
+          if (rawPath === '' || rawPath.includes('\0')) continue
+          if (realRoot !== null) {
+            const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(realRoot, rawPath)
+            let realEntry
+            try { realEntry = await realpath(candidate) } catch { continue }
+            if (!withinRootDir(realEntry, realRoot)) continue
+            if (await defaultProtectedCheck(rt, realEntry)) continue
+          }
+          out.push({ path: rawPath.split(sep).join('/'), kind: entry.kind === 'directory' ? 'directory' : 'file' })
+        }
+        return { files: out }
+      } catch {
+        return { files: [] }
       }
+    }
+
+    if (realRoot === null) return { files: [] }
+    try {
+      const files = await listSafeWorkspaceFiles(rt, realRoot, query, effectiveSignal)
+      return { files }
     } catch {
       return { files: [] }
     }
