@@ -456,6 +456,15 @@ export function install(rt) {
 
     if (writableCoordDb() && typeof rt.kickScheduler === 'function') {
       if (toUser) {
+        const conflict = rt.coordDb.findAdmissionConflict?.({
+          botId: target.id,
+          goal: text,
+          ...(claimKeys?.length ? { claimKeys } : {}),
+        })
+        if (conflict !== undefined) {
+          if (request !== undefined) request.unsent = true
+          refuse(formatAdmissionConflict(conflict, target.name, sender.id))
+        }
         const fgTarget = rt.ensureForegroundWorkForBot?.(target.id)
         if (fgTarget === undefined) refuse(`Unknown Bot ${target.name}.`)
         rt.coordDb.receiveMessage({
