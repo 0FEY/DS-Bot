@@ -49,7 +49,7 @@ async function bootRealDshBot(t, {
   localCodex = false,
 } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-ctx-switch-'))
-  const workspace = localCodex ? realpathSync(mkdtempSync(join(tmpdir(), 'dsb-ctx-workspace-'))) : home
+  const workspace = localCodex ? realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-ctx-workspace-'))) : home
   const [provider, model] = localCodex ? ['local-codex-cli', 'default'] : ['mock', 'm']
   const agentOptions = localCodex ? { provider, model }
     : { provider, model, maxTokens: defaultMaxTokens, reasoningEffort: 'high', temperature: 0.3 }
