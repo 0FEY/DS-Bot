@@ -2357,8 +2357,8 @@ test('updateBot validates OpenCode thinking levels in the Bot’s own workspace'
   const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
   const provider = 'local-opencode'
   const model = `${provider}/fake-large`
-  const a = { id: 'a', name: 'First', workDir: first, model }
-  const b = { id: 'b', name: 'Second', workDir: second, model }
+  const a = { id: 'a', sessionId: 'a', name: 'First', workDir: first, model }
+  const b = { id: 'b', sessionId: 'b', name: 'Second', workDir: second, model }
   const bots = { a, b }
   const adapter = makeAdapter({ cwdFor: async id => bots[id].workDir, acpArgs: ['--opencode-thoughts', `--opencode-workspace=${second}`] })
   t.after(async () => {
@@ -2370,27 +2370,42 @@ test('updateBot validates OpenCode thinking levels in the Bot’s own workspace'
   await collect(adapter.stream(options('b', [user('m2', 'Hello')], { provider })))
   const last = await adapter.resolveModel(provider, 'fake-large')
   assert.ok(last.reasoning?.efforts.some(effort => effort.id === 'medium'))
+  const selected = []
   const rt = {
-    ctx: { llm: {
-      listModels: route => adapter.listModels(route),
-      resolveModelInfo: (route, id) => adapter.resolveModel(route, id),
-    } },
+    ctx: {
+      llm: {
+        listModels: route => adapter.listModels(route),
+        resolveModelInfo: (route, id) => adapter.resolveModel(route, id),
+      },
+      sessionController: {
+        async selectModel({ sessionId, provider, model, reasoningEffort }) {
+          assert.ok((await adapter.listModels(provider)).some(entry => entry.id === model))
+          const info = await adapter.resolveModel(provider, model)
+          assert.ok(info.reasoning?.efforts.some(effort => effort.id === reasoningEffort))
+          selected.push({ sessionId, reasoningEffort })
+        },
+      },
+    },
     state: { bots },
     botOf: id => bots[id],
     isLocalAgentRef: ref => ref?.startsWith(`${provider}/`) === true,
     localAgentWorkspaceModels: (route, id, cwd) => adapter.modelsInWorkspace(route, id, cwd),
+    withLocalAgentWorkspaceModels: (...args) => adapter.withWorkspaceModels(...args),
     onLocalAgent: () => true,
     checkPrivacyChange: async () => {},
     chatOf: id => id,
+    groupSessionsOf: () => [],
     save: async () => {},
   }
   modelsInstall(rt)
   rosterInstall(rt)
-  rt.applyModel = async () => {}
   await assert.rejects(rt.updateBot(a.id, { effort: 'medium' }), /Thinking level medium is not available/)
   assert.equal(a.effort, undefined)
+  const { engine, engineSession } = adapter.live.get('a')
+  adapter.recordDiscoveredModels(provider, engine.discoveredModels(engineSession), { cwd: first })
   await rt.updateBot(b.id, { model, effort: 'medium' })
   assert.equal(b.effort, 'medium')
+  assert.deepEqual(selected, [{ sessionId: 'b', reasoningEffort: 'medium' }])
   assert.equal(await rt.desiredEffort(b, model), 'medium')
 })
 

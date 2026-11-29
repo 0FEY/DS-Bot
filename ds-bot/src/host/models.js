@@ -500,7 +500,7 @@ export function install(rt) {
   // The thinking level a Bot asked for, when the model it runs on serves it; else the
   // model's own default applies. A level the model does not have is ignored, never
   // sent: an explicit effort a provider does not know is a hard refusal there.
-  async function desiredEffort(bot, ref, scope = { cwd: bot.workDir ?? rt.teamFolder?.() }) {
+  async function desiredEffort(bot, ref, scope = { cwd: bot.workDir }) {
     if (bot.effort === undefined || ref === undefined) return undefined
     const reasoning = await reasoningOf(ref, scope)
     return reasoning?.efforts?.some(effort => effort.id === bot.effort) ? bot.effort : undefined
@@ -579,7 +579,7 @@ export function install(rt) {
     }
   }
 
-  function selectSessionModel(sessionId, { provider, model, reasoningEffort }, { force = false } = {}) {
+  function selectSessionModel(sessionId, { provider, model, reasoningEffort }, { force = false, modelScope } = {}) {
     if (readOnly()) return Promise.resolve()
     const run = selecting.then(async () => {
       if (llm() === undefined || readOnly()) return
@@ -597,10 +597,13 @@ export function install(rt) {
       const defaults = ctx.get?.('agentDefaultModel')
       const before = defaults?.currentSelection?.()
       selectedSessions.add(sessionId)
-      const result = await ctx.sessionController.selectModel({
+      const select = () => ctx.sessionController.selectModel({
         sessionId, provider, model,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
       })
+      // DSH validates the model and level again inside selectModel.
+      const scoped = workspaceModels(`${provider}/${model}`, modelScope)
+      const result = await (scoped === undefined ? select() : rt.withLocalAgentWorkspaceModels(provider, scoped, select))
       const saved = result?.selected ?? route
       state.sessionModelSelections ??= {}
       state.sessionModelSelections[sessionId] = { requested: { ...route }, resolved: { ...saved } }
@@ -668,7 +671,7 @@ export function install(rt) {
   // model picker can move the Session without telling this plugin. `forceSessions` does
   // the same for the named Sessions only, which is how a retry touches nothing else
   // (#2002 review).
-  async function applyModel(bot, { force = false, forceSessions, syncGroups = true, modelScope } = {}) {
+  async function applyModel(bot, { force = false, forceSessions, syncGroups = true, modelScope = { cwd: bot.workDir } } = {}) {
     if (llm() === undefined || readOnly()) return undefined
     const ref = await desiredModel(bot)
     if (ref === undefined) {
@@ -736,7 +739,7 @@ export function install(rt) {
         }
         const sessionForced = forced(sessionId)
         try {
-          await selectSessionModel(sessionId, route, { force: sessionForced })
+          await selectSessionModel(sessionId, route, { force: sessionForced, modelScope })
           if (llm() === undefined || readOnly()) return
           settleSessionRetry(sessionId, sessionForced)
         } catch (error) {
@@ -770,7 +773,7 @@ export function install(rt) {
       const applied = sessionSelections.get(sessionId)
       if (!sessionForced && applied !== undefined && sameSelection(applied, route)) { settleSessionRetry(sessionId, false); continue }
       try {
-        await selectSessionModel(sessionId, route, { force: sessionForced })
+        await selectSessionModel(sessionId, route, { force: sessionForced, modelScope })
         if (llm() === undefined || readOnly()) return
         settleSessionRetry(sessionId, sessionForced)
       } catch (error) {

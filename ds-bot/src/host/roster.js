@@ -695,7 +695,7 @@ export function install(rt) {
     const extraDirs = patch.extraDirs === undefined ? undefined : await rt.cleanExtraDirs(patch.extraDirs ?? [])
     const flag = patch.private === undefined ? undefined : patch.private === true
     await rt.checkPrivacyChange(bot, { flag, moving, workDir, extraDirs })
-    const modelScope = { cwd: (moving ? workDir : bot.workDir) ?? rt.teamFolder?.() }
+    const modelScope = { cwd: moving ? workDir : bot.workDir }
     const modelRef = patch.model === undefined ? undefined
       : patch.model === null || patch.model === '' ? null
       : await rt.resolveModel(patch.model, modelScope)

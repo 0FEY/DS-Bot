@@ -3,6 +3,7 @@
 // API: the loop, Sessions, tools and approvals are the ordinary ones; this
 // adapter turns each request into a prompt for the CLI session the Session is
 // mapped to, and the CLI's output back into stream chunks.
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -152,6 +153,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.live = new Map()      // sessionId -> live session
     this.modelCache = new Map()
     this.modelCatalogCwds = new Map()
+    this.workspaceModelScope = new AsyncLocalStorage()
     this.nextModelEpoch = 0
     this.globalModelEpoch = 0
     this.modelEpochs = new Map() // route -> monotonic epoch for modelCache writes
@@ -194,6 +196,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (spec === undefined) return []
     const supportsImage = spec.kind !== 'acp' || this.engines.get(route)?.supportsImages?.() !== false
     const inputModalities = supportsImage ? ['text', 'image'] : ['text']
+    const scoped = this.workspaceModelScope.getStore()
+    if (scoped?.route === route) return (await scoped.models).map(entry => ({ ...entry, provider: route, inputModalities }))
     const listed = [{ provider: route, id: 'default', name: 'CLI default' }, ...(this.modelCache.get(route) ?? [])]
     const used = (this.deps.usedModels?.(route) ?? []).filter(id => !listed.some(model => model.id === id))
     return [...listed, ...used.map(id => ({ provider: route, id, name: id }))]
@@ -279,6 +283,10 @@ export class LocalAgentAdapter extends LlmAdapter {
     return this.askModels(route, this.modelEpochOf(route), cwd, model, { readOnly: true })
   }
 
+  withWorkspaceModels(route, models, run) {
+    return this.workspaceModelScope.run({ route, models }, run)
+  }
+
   async askModels(route, epoch = this.modelEpochOf(route), workspace, target, { readOnly = false } = {}) {
     const engine = this.engine(route)
     const token = { route, engine, epoch }
@@ -346,7 +354,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     // A named model whose levels are not known yet gets the probe it needs first;
     // 'default' stays lazy (no CLI starts just for a model-card look). A CLI that is
     // not there fails the probe silently and the entry stays level-less, as before.
-    if (model !== 'default' && listed?.reasoning === undefined && (!this.modelCache.has(route) || spec?.modelScopedThoughtLevels)) {
+    if (this.workspaceModelScope.getStore()?.route !== route && model !== 'default' && listed?.reasoning === undefined
+      && (!this.modelCache.has(route) || spec?.modelScopedThoughtLevels)) {
       await this.probeModels(route, model).catch(() => [])
       listed = (await this.listModels(route).catch(() => [])).find(entry => entry.id === model)
     }
