@@ -74,10 +74,12 @@ export function errorLineOf(block, isError) {
   return [block?.error?.code, block?.error?.reason].filter(Boolean).join(' · ')
 }
 
-export function MiniCopy({ text }) {
+export function MiniCopy({ text, getText }) {
   const [copied, setCopied] = useState(false)
   const copy = () => {
-    void writeClipboard(text).then((ok) => {
+    const value = typeof getText === 'function' ? getText() : text
+    if (typeof value !== 'string' || value === '') return
+    void writeClipboard(value).then((ok) => {
       if (!ok) return
       setCopied(true)
       setTimeout(() => setCopied(false), 1000)
