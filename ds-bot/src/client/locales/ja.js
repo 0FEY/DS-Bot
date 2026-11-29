@@ -1,6 +1,7 @@
 // Japanese (ja) localization for DS Bot client and DSH settings namespaces.
 
 export const JA = {
+  'Could not copy the message': 'メッセージをコピーできませんでした',
   'Reconnecting…': '再接続中…',
   'Reconnect': '再接続',
   'Waiting to confirm…': '確認待ち…',

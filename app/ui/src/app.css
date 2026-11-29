@@ -152,6 +152,8 @@ body[data-bt-room] [data-bt-composer]:has(.dsb-send:disabled):not([data-running]
 .md_markdown blockquote{margin:0;padding-left:10px;border-left:2px solid var(--bt-line-2);color:var(--bt-ink-2)}
 .md_markdown hr{border:0;border-top:1px solid var(--bt-line-2)}
 .md_markdown img{max-width:100%}
+.dsb-md-img-btn{padding:0;margin:0;border:0;background:none;font:inherit;color:inherit;cursor:zoom-in;display:inline-block;max-width:100%;line-height:0;border-radius:4px;vertical-align:bottom}
+.dsb-md-img-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .md_markdown code{font-family:var(--bt-mono);font-size:.9em}
 .md_markdown :not(pre)>code{padding:1px 5px;border-radius:6px;background:color-mix(in srgb,var(--bt-ink) 6%,transparent)}
 .md_markdown table{border-collapse:collapse;display:block;max-width:100%;overflow-x:auto}

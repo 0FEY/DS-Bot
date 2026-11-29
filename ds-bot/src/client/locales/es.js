@@ -1,6 +1,7 @@
 // Spanish (es) localization for DS Bot client and DSH settings namespaces.
 
 export const ES = {
+  'Could not copy the message': 'No se pudo copiar el mensaje',
   'Reconnecting…': 'Reconectando…',
   'Reconnect': 'Reconectar',
   'Waiting to confirm…': 'Esperando confirmación…',
