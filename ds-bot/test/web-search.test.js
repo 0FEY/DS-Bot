@@ -436,6 +436,79 @@ test('a gateway model_not_found on a search tool probe gets the shorter rejectio
   assert.match(retried.content, /Search backend: native search/)
 })
 
+async function loopbackGateway(t, messageAnswer) {
+  const seen = []
+  const server = createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => { body += chunk })
+    req.on('end', () => {
+      seen.push({ url: req.url, body: JSON.parse(body) })
+      const send = (status, payload) => {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(payload))
+      }
+      if (req.url === '/responses') send(200, { output: [{ type: 'reasoning' }, { type: 'message' }] })
+      else if (req.url === '/v1/messages') {
+        const answer = typeof messageAnswer === 'function' ? messageAnswer() : messageAnswer
+        send(answer.status, answer.body)
+      } else send(404, { error: { message: 'Not Found' } })
+    })
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  t.after(() => new Promise(done => server.close(done)))
+  return { seen, baseURL: `http://127.0.0.1:${server.address().port}` }
+}
+
+const gatewayRoute = baseURL => ({ provider: 'gateway', model: 'gateway-model', api: 'openai-completions', baseURL, apiKeyEnv: 'GATEWAY_KEY' })
+const messageProbes = seen => seen.filter(request => request.url === '/v1/messages')
+
+test('a loopback gateway model error on a tool probe is not cached as endpoint absence', async (t) => {
+  const errors = [
+    { type: 'error', error: { type: 'not_found_error', code: 'model_not_found', message: 'The requested model was not found.' } },
+    { type: 'error', error: { type: 'not_found_error', message: 'The requested model was not found.' } },
+    { error: { type: 'invalid_request_error', message: 'Invalid model: gateway-model' } },
+  ]
+  for (const error of errors) {
+    const gateway = await loopbackGateway(t, { status: 404, body: error })
+    let clock = 0
+    const { provider } = harness({
+      route: gatewayRoute(gateway.baseURL), keys: { GATEWAY_KEY: 'k' }, now: () => clock,
+      fetch: (url, init) => fetch(url, init),
+    })
+    const first = await provider.search({ query: 'q' })
+    assert.match(first.content, /keyless fallback/)
+    assert.equal(messageProbes(gateway.seen).length, 1)
+    assert.deepEqual(messageProbes(gateway.seen)[0].body.tools, [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }])
+
+    clock = 29 * MINUTE
+    await provider.search({ query: 'q' })
+    assert.equal(messageProbes(gateway.seen).length, 1)
+
+    clock = 30 * MINUTE
+    await provider.search({ query: 'q' })
+    assert.equal(messageProbes(gateway.seen).length, 2)
+  }
+})
+
+test('a loopback plain 404 on a tool probe stays endpoint absence for a day', async (t) => {
+  const gateway = await loopbackGateway(t, { status: 404, body: { error: { message: 'Not Found' } } })
+  let clock = 0
+  const { provider } = harness({
+    route: gatewayRoute(gateway.baseURL), keys: { GATEWAY_KEY: 'k' }, now: () => clock,
+    fetch: (url, init) => fetch(url, init),
+  })
+  await provider.search({ query: 'q' })
+  assert.equal(messageProbes(gateway.seen).length, 1)
+
+  clock = 30 * MINUTE
+  await provider.search({ query: 'q' })
+  assert.equal(messageProbes(gateway.seen).length, 1)
+
+  clock = 24 * HOUR
+  await provider.search({ query: 'q' })
+  assert.equal(messageProbes(gateway.seen).length, 2)
+})
+
 test('server errors, rate limits, timeouts, and cut-off answers are not remembered', async () => {
   for (const answer of [() => json({}, 503), () => json({}, 429), () => json({ content: [{ type: 'thinking', thinking: '…' }], stop_reason: 'max_tokens' })]) {
     const { provider, calls } = harness({ route: { ...ACME, api: 'anthropic-messages' }, keys: { ACME_KEY: 'k' }, fetch: answer })
@@ -509,6 +582,30 @@ test('the fallback walks engines in order and reports each failure', async () =>
   const result = await provider.search({ query: 'deepseek harness' })
   assert.deepEqual(calls.webFetch, ['https://www.bing.com/search?q=deepseek%20harness', 'https://html.duckduckgo.com/html/?q=deepseek%20harness'])
   assert.equal(result.sources.length, 2)
+})
+
+test('a keyless fallback result carries structured provenance in fields and in the schema-safe content marker', async () => {
+  const { provider } = harness({ route: undefined })
+  const result = await provider.search({ query: 'deepseek harness' })
+  const line = result.content.split('\n').find(part => part.startsWith('Search backend metadata: '))
+  assert.ok(line, result.content)
+  const metadata = JSON.parse(line.slice('Search backend metadata: '.length))
+  const expected = {
+    fallback: true,
+    fallbackReason: 'no conversation model route is known for this search',
+    backend: {
+      type: 'keyless-scrape',
+      engine: 'bing',
+      engineName: 'Bing',
+      host: 'www.bing.com',
+      relevance: 'unverified',
+    },
+  }
+  assert.deepEqual(metadata, expected)
+  assert.equal(result.fallback, true)
+  assert.equal(result.fallbackReason, expected.fallbackReason)
+  assert.deepEqual(result.backend, expected.backend)
+  assert.match(result.content, /public Bing results page at www\.bing\.com/)
 })
 
 test('when every path fails the error forbids guessing', async () => {

@@ -535,12 +535,26 @@ export function resolveConfig(config = {}) {
   }
 }
 
+const MODEL_ERROR_CODE = /(?:model.*(?:notfound|invalid|unsupported|doesnotexist)|(?:notfound|invalid|unsupported|doesnotexist).*model)/
+const compactCode = value => str(value)?.toLowerCase().replace(/[^a-z0-9]/g, '')
+const modelErrorIn = (detail, codes) => {
+  const coded = codes.find(code => MODEL_ERROR_CODE.test(compactCode(code) ?? ''))
+  if (coded !== undefined) return coded
+  if (detail === undefined) return undefined
+  return /\bmodel\b[^\n]{0,160}\b(?:not found|does not exist|not supported|unsupported|invalid)\b|\b(?:invalid|unknown|unsupported)\s+model\b|\bmodel_not_found\b/i.test(detail)
+    ? 'model error'
+    : undefined
+}
+
 const readHttpError = (text) => {
   try {
     const parsed = JSON.parse(text)
+    const error = isRecord(parsed?.error) ? parsed.error : {}
+    const detail = str(typeof parsed?.error === 'string' ? parsed.error : error.message ?? parsed?.message ?? parsed?.msg)
+    const codes = [error.code, error.type, parsed?.code, parsed?.type].map(str).filter(value => value !== undefined)
     return {
-      detail: str(typeof parsed?.error === 'string' ? parsed.error : parsed?.error?.message ?? parsed?.message ?? parsed?.msg),
-      code: parsed?.error?.code,
+      detail,
+      modelError: modelErrorIn(detail, codes),
     }
   } catch { return {} }
 }
@@ -645,10 +659,10 @@ export function createAutoSearchProvider(deps, config = {}) {
     }
     if (!response.ok) {
       const { status } = response
-      const { detail, code } = readHttpError(text)
+      const { detail, modelError } = readHttpError(text)
       const reason = `HTTP ${status}${detail ? `: ${clip(detail, 200)}` : ''}`
-      if ((status === 404 || status === 405) && Array.isArray(call.body?.tools) && call.body.tools.length > 0 && code === 'model_not_found') {
-        return { reason: `search tool request rejected (model_not_found, ${reason})`, skip: 'rejected' }
+      if ((status === 404 || status === 405) && modelError !== undefined) {
+        return { reason: `search tool request rejected (${modelError}, ${reason})`, skip: 'rejected' }
       }
       return { reason, skip: STATUS_OUTCOMES[status] }
     }
@@ -749,8 +763,8 @@ export function createAutoSearchProvider(deps, config = {}) {
       if (fetched.page.statusCode !== 200) { attempts.push(`${at}: HTTP ${fetched.page.statusCode}`); continue }
       const parsed = engine.parse(fetched.page.body?.content ?? '')
       if (parsed.error !== undefined) { attempts.push(`${at}: ${parsed.error}`); continue }
-      if (parsed.sources.length === 0) { empty ??= { engine, at }; attempts.push(`${at}: no results`); continue }
-      return { result: { engine, at, sources: parsed.sources } }
+      if (parsed.sources.length === 0) { empty ??= { id, engine, at }; attempts.push(`${at}: no results`); continue }
+      return { result: { id, engine, at, sources: parsed.sources } }
     }
     return empty === undefined ? { attempts } : { result: { ...empty, sources: [] } }
   }
@@ -766,8 +780,22 @@ export function createAutoSearchProvider(deps, config = {}) {
       if (options.fallback) {
         const fallback = await runFallback(request, signal)
         if (fallback.result !== undefined) {
+          const provenance = {
+            fallback: true,
+            fallbackReason: native.reason,
+            backend: {
+              type: 'keyless-scrape',
+              engine: fallback.result.id,
+              engineName: fallback.result.engine.name,
+              host: fallback.result.at,
+              relevance: 'unverified',
+            },
+          }
+          // The model-facing web_search schema keeps only content, sources, and truncated;
+          // the parseable content line carries the same provenance through that projection.
           return {
-            content: `Search backend: keyless fallback, parsed from the public ${fallback.result.engine.name} results page at ${fallback.result.at} (no API key, no charge; less reliable than an API search). Native search was not used: ${native.reason}.`,
+            ...provenance,
+            content: `Search backend: keyless fallback, parsed from the public ${fallback.result.engine.name} results page at ${fallback.result.at} (no API key, no charge; less reliable than an API search). Native search was not used: ${native.reason}.\nSearch backend metadata: ${JSON.stringify(provenance)}`,
             sources: fallback.result.sources,
             truncated: false,
           }
