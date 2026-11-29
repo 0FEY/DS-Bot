@@ -1,0 +1,437 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { test } from 'node:test'
+import { createRuntime } from '../index.js'
+import {
+  extractClaimKeys,
+  normalizeClaimKey,
+  normalizeGoalKey,
+  openCoordinationDb,
+  SCHEMA_VERSION,
+} from '../src/host/coordination-db.js'
+import { fakeContext } from './fake-ctx.js'
+
+const tempHome = () => mkdtempSync(join(tmpdir(), 'ds-bot-cross-entry-'))
+const cleanup = (dir) => { try { rmSync(dir, { recursive: true, force: true }) } catch {} }
+
+function team({ group = true, includePrivate = false } = {}) {
+  const bots = {
+    a: { id: 'a', name: 'Chief', role: 'Lead', sessionId: 'a', createdAt: 1 },
+    b: { id: 'b', name: 'Dev', role: 'Engineer', sessionId: 'b', createdAt: 2 },
+    c: { id: 'c', name: 'Ops', role: 'Ops', sessionId: 'c', createdAt: 3 },
+  }
+  if (includePrivate) {
+    bots.p = { id: 'p', name: 'Vault', role: 'Private', sessionId: 'p', private: true, createdAt: 4 }
+  }
+  return {
+    version: 1,
+    mainBotIds: ['a'],
+    bots,
+    rooms: group
+      ? {
+          r1: {
+            id: 'r1',
+            name: 'Eng',
+            members: ['a', 'b', 'c'],
+            mode: 'admin',
+            admin: 'a',
+            named: true,
+            sessions: { a: 'ga', b: 'gb', c: 'gc' },
+          },
+        }
+      : {},
+    agents: {},
+    exchanges: [],
+    exchangeTurns: {},
+    works: {},
+    questions: {},
+    prefs: {},
+    revision: 0,
+  }
+}
+
+async function boot(home, seed) {
+  if (seed !== undefined) writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
+  const ctx = fakeContext()
+  const agents = new Map()
+  const agentOf = (sessionId) => {
+    if (!agents.has(sessionId)) {
+      const calls = []
+      agents.set(sessionId, {
+        session: { id: sessionId, requestHeader: () => undefined },
+        id: sessionId,
+        calls,
+        status: 'idle',
+        followup(message) { calls.push(['followup', message]) },
+        steer(message) { calls.push(['steer', message]) },
+        inject(message) { calls.push(['inject', message]) },
+        cancel(cause) { calls.push(['cancel', cause]) },
+        async whenIdle() {},
+        async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
+        inbox: {
+          nextStep: [],
+          nextTurn: [],
+          remove(id) {
+            for (const list of [this.nextStep, this.nextTurn]) {
+              const at = list.findIndex(message => message.id === id)
+              if (at !== -1) return list.splice(at, 1).length === 1
+            }
+            return false
+          },
+        },
+      })
+    }
+    return agents.get(sessionId)
+  }
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: {
+      get: () => undefined,
+      resolveByPath: async () => undefined,
+      create: async path => ({ id: 'w1', path }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async () => ({ sessionId: 's1' }),
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+      selectModel: async () => {},
+      page: async () => ({ records: [], hasMore: false }),
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  const rt = createRuntime(ctx, { home })
+  let seq = 0
+  const emit = (id, type, data) => {
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener({ id }, { type, seq: ++seq, data })
+    }
+  }
+  const tool = (name, args, sessionId) => rt.teamTools.find(d => d.name === name).execute(args, { agent: { id: sessionId } })
+  const stop = async () => { await ctx.dispose() }
+  await tool('list_bots', {}, 'a')
+  return { ctx, rt, agents, agentOf, emit, tool, stop }
+}
+
+test('normalizeGoalKey and claim key helpers handle whitespace, case, and external refs cleanly', () => {
+  assert.equal(
+    normalizeGoalKey('  Clean up   stale flags\r\nfor  #2551 '),
+    normalizeGoalKey('clean up stale flags for #2551'),
+  )
+  assert.equal(normalizeGoalKey('   '), undefined)
+
+  assert.equal(normalizeClaimKey('#2551'), 'gh:2551')
+  assert.equal(normalizeClaimKey('gh:2551'), 'gh:2551')
+  assert.equal(normalizeClaimKey('Fei-Craft/DS-Bot#2551'), 'gh:2551')
+  assert.equal(normalizeClaimKey('https://github.com/Fei-Craft/DS-Bot/issues/2551'), 'gh:2551')
+  assert.equal(normalizeClaimKey('https://github.com/Fei-Craft/DS-Bot/pull/2551/'), 'gh:2551')
+  assert.equal(normalizeClaimKey('  Queue:Item-42  '), 'queue:item-42')
+
+  assert.deepEqual(
+    extractClaimKeys('Fix #2551 and see https://github.com/Fei-Craft/DS-Bot/issues/2551 plus Fei-Craft/DS-Bot#1234'),
+    ['gh:2551', 'gh:1234'],
+  )
+  // Single-digit #1/#2 labels, work refs (#W1), and line anchors (#L3) are not GitHub issue refs.
+  assert.deepEqual(extractClaimKeys('Check item #1, #2, work #W1, and notes.md#L3'), [])
+})
+
+test('same task arriving via private delegate_work, group @mention, and heartbeat self-check is admitted once (#2551)', async (t) => {
+  const home = tempHome()
+  const { rt, agents, tool, stop } = await boot(home, team({ group: true }))
+  t.after(async () => { await stop(); cleanup(home) })
+
+  // 1. Entry point 1: Private delegate_work from Chief -> Dev.
+  const first = await tool('delegate_work', {
+    to: 'Dev',
+    goal: 'Clean up stale feature flags for #2551',
+    request_id: 'priv-1',
+  }, 'a')
+  assert.match(first, /^Delegated work #W1 to Dev/)
+  assert.equal(agents.get('b').calls.length, 1)
+
+  // 2. Entry point 2a: Group delegate_work from Ops -> Dev with the same goal (different caller & no shared request_id).
+  await assert.rejects(
+    tool('delegate_work', {
+      to: 'Dev',
+      goal: '  clean up stale feature flags   for #2551 ',
+      request_id: 'grp-1',
+    }, 'gc'),
+    /Not sent: Dev is already executing this task \(work #W1\)/,
+  )
+
+  // 2b. Entry point 2b: Group post_to_group @Dev with different wording referencing #2551.
+  await assert.rejects(
+    tool('post_to_group', {
+      group: 'Eng',
+      message: '@Dev please pick up https://github.com/Fei-Craft/DS-Bot/issues/2551',
+    }, 'c'),
+    /Not sent: task claim "gh:2551" is already held by Dev \(work #W1\)/,
+  )
+
+  // 3. Entry point 3: Scheduled self-check from another session/entry point tries to claim gh:2551.
+  await assert.rejects(
+    tool('claim_task', { key: 'gh:2551', note: 'hourly heartbeat pickup' }, 'gb'),
+    /Not sent: task claim "gh:2551" is already held by Dev \(work #W1\)/,
+  )
+  await assert.rejects(
+    tool('claim_task', { key: 'gh:2551', note: 'ops heartbeat pickup' }, 'c'),
+    /Not sent: task claim "gh:2551" is already held by Dev \(work #W1\)/,
+  )
+  // Calling claim_task from inside W1's own executing session is idempotent (no duplicate).
+  const selfClaim = await tool('claim_task', { key: 'gh:2551' }, 'b')
+  assert.match(selfClaim, /already held by this work/)
+
+  // list_claims shows the active claim with owner and work ref.
+  const listed = await tool('list_claims', {}, 'c')
+  assert.match(listed, /gh:2551: Dev #W1 \[auto\]/)
+
+  // Only one active non-foreground work exists on Dev across the whole ledger.
+  const activeDevWorks = rt.coordDb.listWorks({ botId: 'b', activeOnly: true })
+    .filter(w => w.kind !== 'foreground')
+  assert.equal(activeDevWorks.length, 1)
+  assert.equal(activeDevWorks[0].workRef, 'W1')
+  assert.equal(agents.get('gb')?.calls.length ?? 0, 0)
+})
+
+test('group @mention admitted first blocks subsequent private delegate_work and foreground heartbeat claim_task', async (t) => {
+  const home = tempHome()
+  const { rt, agents, tool, stop } = await boot(home, team({ group: true }))
+  t.after(async () => { await stop(); cleanup(home) })
+
+  // 1. Group @Dev delegation admitted first.
+  const grp = await tool('delegate_work', {
+    to: 'Dev',
+    goal: 'Clean up stale feature flags for #2551',
+  }, 'gc')
+  assert.match(grp, /Called Dev in "Eng"/)
+
+  // 2. Private delegate_work from Chief -> Dev with same goal is refused.
+  await assert.rejects(
+    tool('delegate_work', {
+      to: 'Dev',
+      goal: 'clean up stale feature flags for #2551',
+    }, 'a'),
+    /Not sent: Dev is already executing this task/,
+  )
+  assert.equal(agents.get('b')?.calls.length ?? 0, 0)
+
+  // 3. Dev's foreground scheduled self-check calling claim_task for gh:2551 is refused.
+  await assert.rejects(
+    tool('claim_task', { key: 'gh:2551', note: 'hourly self-check' }, 'b'),
+    /Not sent: task claim "gh:2551" is already held by Dev/,
+  )
+
+  const activeDevWorks = rt.coordDb.listWorks({ botId: 'b', activeOnly: true })
+    .filter(w => w.kind !== 'foreground')
+  assert.equal(activeDevWorks.length, 1)
+})
+
+test('whitespace and case drift deduplicate across callers, and settling releases the goal for future work', async (t) => {
+  const home = tempHome()
+  const { rt, agents, emit, tool, stop } = await boot(home, team({ group: false }))
+  t.after(async () => { await stop(); cleanup(home) })
+
+  await tool('delegate_work', { to: 'Dev', goal: '  Audit  Legacy   Routes\nnow  ' }, 'a')
+  await assert.rejects(
+    tool('delegate_work', { to: 'Dev', goal: 'audit legacy routes now' }, 'c'),
+    /Not sent: Dev is already executing this task \(work #W1\)/,
+  )
+  assert.equal(agents.get('b').calls.length, 1)
+
+  // Complete W1 on Dev.
+  const firstMsg = agents.get('b').calls[0][1]
+  emit('b', 'turn/start', { turn: 1 })
+  emit('b', 'user/message', { content: firstMsg.content, source: firstMsg.source })
+  emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'Audit finished.' }] } })
+  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  // Once settled, delegating the same goal again succeeds as a new work (#W2).
+  const second = await tool('delegate_work', { to: 'Dev', goal: 'audit legacy routes now' }, 'c')
+  assert.match(second, /^Delegated work #W2 to Dev/)
+  const activeDevWorks = rt.coordDb.listWorks({ botId: 'b', activeOnly: true })
+    .filter(w => w.kind !== 'foreground')
+  assert.equal(activeDevWorks.length, 1)
+  assert.equal(activeDevWorks[0].workRef, 'W2')
+})
+
+test('different wording referencing the same external issue blocks duplicate delegation even to another Bot', async (t) => {
+  const home = tempHome()
+  const { agents, tool, stop } = await boot(home, team({ group: false }))
+  t.after(async () => { await stop(); cleanup(home) })
+
+  await tool('delegate_work', {
+    to: 'Dev',
+    goal: 'Investigate regression in https://github.com/Fei-Craft/DS-Bot/issues/1234',
+  }, 'a')
+
+  // Different wording + different target Bot (Ops) still blocked by gh:1234 claim held by Dev.
+  await assert.rejects(
+    tool('delegate_work', {
+      to: 'Ops',
+      goal: 'Patch Fei-Craft/DS-Bot#1234 immediately',
+    }, 'a'),
+    /Not sent: task claim "gh:1234" is already held by Dev \(work #W1\)/,
+  )
+  assert.equal(agents.get('c')?.calls.length ?? 0, 0)
+
+  // Cancelling #W1 auto-releases gh:1234 so Ops can take it over.
+  await tool('cancel_work', { target: 'W1', reason: 'reassigning to Ops' }, 'a')
+  const reassigned = await tool('delegate_work', {
+    to: 'Ops',
+    goal: 'Patch Fei-Craft/DS-Bot#1234 immediately',
+  }, 'a')
+  assert.match(reassigned, /^Delegated work #W2 to Ops/)
+})
+
+test('parallel distinct sub-batches and short numbered items are NOT falsely deduplicated', async (t) => {
+  const home = tempHome()
+  const { rt, tool, stop } = await boot(home, team({ group: false }))
+  t.after(async () => { await stop(); cleanup(home) })
+
+  const b1 = await tool('delegate_work', { to: 'Dev', goal: 'Batch 1: refactor auth middleware (item #1)' }, 'a')
+  const b2 = await tool('delegate_work', { to: 'Dev', goal: 'Batch 2: refactor billing middleware (item #2)' }, 'a')
+  assert.match(b1, /^Delegated work #W1 to Dev/)
+  assert.match(b2, /^Delegated work #W2 to Dev/)
+
+  const activeDevWorks = rt.coordDb.listWorks({ botId: 'b', activeOnly: true })
+    .filter(w => w.kind !== 'foreground')
+  assert.equal(activeDevWorks.length, 2)
+})
+
+test('explicit claim_task / release_claim / list_claims enforce first-write-wins, ownership, and privacy', async (t) => {
+  const home = tempHome()
+  const { tool, stop } = await boot(home, team({ group: false, includePrivate: true }))
+  t.after(async () => { await stop(); cleanup(home) })
+
+  // Dev heartbeat claims a queue item explicitly.
+  const claimed = await tool('claim_task', { key: 'queue:cleanup-42', note: 'nightly sweep' }, 'b')
+  assert.match(claimed, /Claimed "queue:cleanup-42" for Dev/)
+
+  // Second concurrent claim from Ops or Dev's own foreground fails (first-write-wins).
+  await assert.rejects(
+    tool('claim_task', { key: 'queue:cleanup-42' }, 'c'),
+    /Not sent: task claim "queue:cleanup-42" is already held by Dev/,
+  )
+  await assert.rejects(
+    tool('claim_task', { key: 'queue:cleanup-42' }, 'b'),
+    /Not sent: task claim "queue:cleanup-42" is already held by Dev/,
+  )
+
+  // Non-owner non-Main Bot (Ops) cannot release Dev's claim.
+  await assert.rejects(
+    tool('release_claim', { key: 'queue:cleanup-42' }, 'c'),
+    /Cannot release claim "queue:cleanup-42": it is held by Dev/,
+  )
+
+  // Private Bot's claim is hidden from non-private Bots in list_claims.
+  await tool('claim_task', { key: 'secret:audit-99' }, 'p')
+  const opsList = await tool('list_claims', {}, 'c')
+  assert.match(opsList, /queue:cleanup-42: Dev/)
+  assert.doesNotMatch(opsList, /secret:audit-99/)
+  const privateList = await tool('list_claims', {}, 'p')
+  assert.match(privateList, /secret:audit-99: Vault/)
+
+  // Owner releases claim, then Ops can acquire it.
+  const released = await tool('release_claim', { key: 'queue:cleanup-42' }, 'b')
+  assert.match(released, /Released task claim "queue:cleanup-42"/)
+  const opsClaim = await tool('claim_task', { key: 'queue:cleanup-42' }, 'c')
+  assert.match(opsClaim, /Claimed "queue:cleanup-42" for Ops/)
+})
+
+test('schema migration v3 -> v4 preserves existing works and enables goal_key dedup and task_claims', (t) => {
+  const home = tempHome()
+  t.after(() => cleanup(home))
+  const dbPath = join(home, 'coordination.sqlite')
+
+  // Seed a v3 database without goal_key or task_claims.
+  const legacy = new DatabaseSync(dbPath)
+  legacy.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE works (
+      work_id TEXT PRIMARY KEY,
+      work_ref TEXT UNIQUE,
+      bot_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      logical_address TEXT NOT NULL,
+      status TEXT NOT NULL,
+      priority TEXT NOT NULL DEFAULT 'background',
+      revision INTEGER NOT NULL DEFAULT 1,
+      root_work_id TEXT NOT NULL,
+      parent_work_id TEXT,
+      room_id TEXT,
+      title TEXT,
+      origin_kind TEXT,
+      im_origin_json TEXT,
+      api_run_id TEXT UNIQUE,
+      api_idempotency_key TEXT UNIQUE,
+      api_meta_json TEXT,
+      visibility TEXT NOT NULL DEFAULT 'direct',
+      privacy_scoped INTEGER NOT NULL DEFAULT 0,
+      session_id TEXT,
+      execution_kind TEXT NOT NULL DEFAULT 'dsh',
+      workspace_dir TEXT,
+      workspace_mode TEXT NOT NULL DEFAULT 'write',
+      claim_token TEXT,
+      claim_owner TEXT,
+      claimed_at INTEGER,
+      active_delivery_key TEXT,
+      active_turn INTEGER,
+      stagnation_count INTEGER NOT NULL DEFAULT 0,
+      last_progress_sig TEXT,
+      result_summary TEXT,
+      result_ref TEXT,
+      error_json TEXT,
+      meta_json TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      finished_at INTEGER
+    );
+    INSERT INTO works (
+      work_id, work_ref, bot_id, kind, logical_address, status, priority, revision,
+      root_work_id, title, visibility, privacy_scoped, execution_kind, workspace_mode,
+      stagnation_count, created_at, updated_at
+    ) VALUES (
+      'w_legacy', 'W1', 'b', 'task', 'task:w_legacy', 'running', 'interactive', 1,
+      'w_legacy', 'legacy task', 'direct', 0, 'dsh', 'write', 0, 1000, 1000
+    );
+    PRAGMA user_version = 3;
+  `)
+  legacy.close()
+
+  const db = openCoordinationDb({ path: dbPath })
+  t.after(() => db.close())
+
+  assert.equal(db.schemaVersion(), SCHEMA_VERSION)
+  assert.equal(SCHEMA_VERSION, 4)
+
+  const existing = db.getWork('w_legacy')
+  assert.equal(existing?.workId, 'w_legacy')
+  assert.equal(existing?.goalKey, null)
+
+  // New goal_key dedup & task_claims work immediately on the migrated DB.
+  const created = db.createWork({
+    workId: 'w_new',
+    workRef: 'W2',
+    botId: 'b',
+    kind: 'task',
+    status: 'running',
+    goal: 'Fix #2551 after migration',
+  })
+  assert.equal(created.work.goalKey, normalizeGoalKey('Fix #2551 after migration'))
+  assert.equal(db.getClaim('gh:2551')?.workId, 'w_new')
+
+  assert.throws(
+    () => db.createWork({
+      workId: 'w_dup',
+      workRef: 'W3',
+      botId: 'b',
+      kind: 'task',
+      status: 'running',
+      goal: '  fix   #2551 after migration  ',
+    }),
+    error => error?.code === 'coordination/duplicate_goal',
+  )
+})

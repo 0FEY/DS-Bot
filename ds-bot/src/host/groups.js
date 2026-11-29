@@ -933,10 +933,40 @@ export function install(rt) {
     return false
   }
 
-  const openRoomCall = (room, callerBotId, callees, { parentWorkId, callerExchangeId, follows, returnAddress } = {}) => {
+  const stripLeadingMentions = (text, members) => {
+    if (typeof text !== 'string') return ''
+    let rest = text.trim()
+    const names = (members ?? [])
+      .map(m => m?.name)
+      .filter(n => typeof n === 'string' && n !== '')
+      .sort((a, b) => b.length - a.length)
+    let changed = true
+    while (changed && rest !== '') {
+      changed = false
+      for (const name of names) {
+        const prefix = `@${name}`
+        if (rest.toLowerCase().startsWith(prefix.toLowerCase())) {
+          const next = rest.slice(prefix.length)
+          if (next === '' || /^[\s,:;，：；]/.test(next)) {
+            rest = next.replace(/^[\s,:;，：；]+/, '')
+            changed = true
+            break
+          }
+        }
+      }
+      if (!changed && /^@all(?=$|[\s,:;，：；])/i.test(rest)) {
+        rest = rest.replace(/^@all[\s,:;，：；]*/i, '')
+        changed = true
+      }
+    }
+    return rest.trim()
+  }
+
+  const openRoomCall = (room, callerBotId, callees, { parentWorkId, callerExchangeId, follows, returnAddress, goal } = {}) => {
     const handle = writableDb()
     if (handle === null || !callerBotId || callees.length === 0) return undefined
     const callerBot = rt.botOf(callerBotId)
+    const cleanGoal = typeof goal === 'string' && goal.trim() !== '' ? goal.trim() : undefined
     return handle.transaction(() => {
       const chainWork = ensureRoomChainWork(handle, room, callerBotId)
       let parentWork = parentWorkId ? getRoomWork(parentWorkId) : undefined
@@ -953,6 +983,7 @@ export function install(rt) {
           && (callerExchangeId === undefined || w.meta?.callerExchangeId === callerExchangeId))
         parentWork = existingCallers[0]
       }
+      const createdParentNow = parentWork === undefined
       if (parentWork === undefined) {
         const callerId = `rw_caller_${randomUUID()}`
         parentWork = handle.createWork({
@@ -979,34 +1010,45 @@ export function install(rt) {
       }
       const rootWorkId = parentWork.rootWorkId ?? chainWork.workId
       const children = []
+      const duplicates = []
       for (const peer of callees) {
         if (waitsOnMember(handle, room.id, callerBotId, peer.id, { callerWorkId: parentWork.workId })) {
           return { cycle: true, target: peer, parentWork }
         }
         const childId = `rw_call_${randomUUID()}`
-        const childWork = handle.createWork({
-          workId: childId,
-          botId: peer.id,
-          kind: 'room_work',
-          logicalAddress: `room:${room.id}:${peer.id}`,
-          status: 'running',
-          priority: 'background',
-          rootWorkId,
-          parentWorkId: parentWork.workId,
-          roomId: room.id,
-          originKind: 'group',
-          visibility: isPrivateBot(peer) ? 'private' : 'room',
-          privacyScoped: isPrivateBot(peer),
-          sessionId: room.sessions?.[peer.id],
-          meta: {
-            kind: CALL_WORK_KIND,
-            roomId: room.id,
-            callerBotId,
-            calleeBotId: peer.id,
+        let childWork
+        try {
+          childWork = handle.createWork({
+            workId: childId,
+            botId: peer.id,
+            kind: 'room_work',
+            logicalAddress: `room:${room.id}:${peer.id}`,
+            status: 'running',
+            priority: 'background',
+            rootWorkId,
             parentWorkId: parentWork.workId,
-            ...(follows ? { follows } : {}),
-          },
-        }).work
+            roomId: room.id,
+            ...(cleanGoal ? { goal: cleanGoal } : {}),
+            originKind: 'group',
+            visibility: isPrivateBot(peer) ? 'private' : 'room',
+            privacyScoped: isPrivateBot(peer),
+            sessionId: room.sessions?.[peer.id],
+            meta: {
+              kind: CALL_WORK_KIND,
+              roomId: room.id,
+              callerBotId,
+              calleeBotId: peer.id,
+              parentWorkId: parentWork.workId,
+              ...(follows ? { follows } : {}),
+            },
+          }).work
+        } catch (error) {
+          if (error?.code === 'coordination/duplicate_goal' || error?.code === 'coordination/claim_conflict') {
+            duplicates.push({ peer, error })
+            continue
+          }
+          throw error
+        }
         const callRes = handle.createCall({
           callId: `rc_${randomUUID()}`,
           parentWorkId: parentWork.workId,
@@ -1025,7 +1067,13 @@ export function install(rt) {
         })
         children.push({ peer, work: childWork, call: callRes.call })
       }
-      return { cycle: false, parentWork, children }
+      if (children.length === 0 && duplicates.length > 0) {
+        if (createdParentNow) {
+          handle.stopWork(parentWork.workId, { reason: 'duplicate_goal', notifyParents: false })
+        }
+        return { duplicate: true, target: duplicates[0].peer, error: duplicates[0].error, duplicates, parentWork }
+      }
+      return { cycle: false, duplicate: false, parentWork, children, duplicates }
     })
   }
 
@@ -2358,23 +2406,32 @@ export function install(rt) {
     resumeWorkId,
     resumeBy,
     existingChildren,
+    goal,
   } = {}) {
     if (callees.length === 0) return { ok: true }
     const room = rt.roomOf(round.roomId)
     let childWorkByBot = existingChildren
+    let effectiveCallees = callees
     if (by !== undefined && !resultOnly && resumeWorkId === undefined && childWorkByBot === undefined && room !== undefined) {
-      const opened = openRoomCall(room, by, callees, { parentWorkId, callerExchangeId, follows, returnAddress })
+      const opened = openRoomCall(room, by, callees, { parentWorkId, callerExchangeId, follows, returnAddress, goal })
       if (opened?.cycle === true) {
         return { cycle: true, target: opened.target }
       }
+      if (opened?.duplicate === true) {
+        return { duplicate: true, target: opened.target, error: opened.error }
+      }
       if (opened?.children) {
         childWorkByBot = new Map(opened.children.map(item => [item.peer.id, item.work.workId]))
+        if (opened.duplicates?.length > 0) {
+          const admittedIds = new Set(opened.children.map(item => item.peer.id))
+          effectiveCallees = callees.filter(peer => admittedIds.has(peer.id))
+        }
       }
     }
     round.batches = (round.batches ?? 0) + 1
     const effectiveBy = resumeWorkId !== undefined ? resumeBy : by
     let last
-    for (const peer of callees) {
+    for (const peer of effectiveCallees) {
       const workId = resumeWorkId ?? childWorkByBot?.get(peer.id)
       const waiting = round.slots.findIndex(slot => slot.id === peer.id
         && slot.status === 'waiting'
@@ -2888,14 +2945,24 @@ export function install(rt) {
       return true
     }
     if (kind === 'call') {
+      const members = room.members.map(rt.botOf).filter(Boolean)
+      const callGoal = typeof extra.taskGoal === 'string' && extra.taskGoal.trim() !== ''
+        ? extra.taskGoal.trim()
+        : stripLeadingMentions(text, members)
+      const preopened = extra.preopenedChildren && typeof extra.preopenedChildren === 'object'
+        ? new Map(Object.entries(extra.preopenedChildren))
+        : undefined
       const result = callIn(round, speakers, `${sender.name} delegated a task to you`, sender.id, {
         ordered,
         parentWorkId: extra.parentWorkId ?? extra.parentBatchKey,
         callerExchangeId: extra.callerExchangeId,
         follows: extra.route?.follows,
         returnAddress: extra.returnAddress,
+        ...(callGoal ? { goal: callGoal } : {}),
+        ...(preopened ? { existingChildren: preopened } : {}),
       })
       if (result.cycle) return 'cycle'
+      if (result.duplicate) return { duplicate: true, error: result.error, target: result.target }
       expandScopedReports(room.id, sender.id, speakers)
       if (rt.isAdminOf(room, sender.id)) for (const peer of speakers) rt.goalTaskWorking?.(room.id, peer.id)
       if (extra.reportBack) trackScopedReport(room, sender, extra, speakers.map(peer => peer.id))
@@ -3218,16 +3285,27 @@ export function install(rt) {
           }
         } else if (kind === 'call' && poster !== undefined) {
           const callParentId = post.parentWorkId ?? post.parentBatchKey
-          callIn(round, speakers, postNote ?? `${poster.name} delegated a task to you`, poster.id, {
+          const members = room.members.map(rt.botOf).filter(Boolean)
+          const callGoal = typeof post.taskGoal === 'string' && post.taskGoal.trim() !== ''
+            ? post.taskGoal.trim()
+            : stripLeadingMentions(post.text, members)
+          const preopened = post.preopenedChildren && typeof post.preopenedChildren === 'object'
+            ? new Map(Object.entries(post.preopenedChildren))
+            : undefined
+          const callOutcome = callIn(round, speakers, postNote ?? `${poster.name} delegated a task to you`, poster.id, {
             ordered,
             parentWorkId: callParentId,
             callerExchangeId: post.callerExchangeId,
             follows: post.route?.follows,
             returnAddress: post.returnAddress,
+            ...(callGoal ? { goal: callGoal } : {}),
+            ...(preopened ? { existingChildren: preopened } : {}),
           })
           clearPendingChildRelay(callParentId, post.exchangeId)
-          if (rt.isAdminOf(room, poster.id)) for (const member of speakers) rt.goalTaskWorking?.(room.id, member.id)
-          expandScopedReports(room.id, poster.id, speakers)
+          if (callOutcome?.duplicate !== true) {
+            if (rt.isAdminOf(room, poster.id)) for (const member of speakers) rt.goalTaskWorking?.(room.id, member.id)
+            expandScopedReports(room.id, poster.id, speakers)
+          }
         } else {
           callIn(round, speakers, postNote ?? 'new message in the group', undefined, { ordered })
           if (poster !== undefined && rt.isAdminOf(room, poster.id)) {
@@ -3565,7 +3643,11 @@ export function install(rt) {
       const callOutcome = callPost(room, running, sender, text, postExtra)
       settleQueuedReportInRound(room, postExtra)
       await rt.save()
-      return callOutcome === 'cycle' ? { cycle: true } : undefined
+      return callOutcome === 'cycle'
+        ? { cycle: true }
+        : callOutcome && typeof callOutcome === 'object' && callOutcome.duplicate === true
+          ? callOutcome
+          : undefined
     }
 
     // Pure `visible` (zero-wake) post when no round is running and the room already has an
@@ -3585,6 +3667,30 @@ export function install(rt) {
       })
       await rt.save()
       return undefined
+    }
+
+    let preopenedWorkIds = []
+    if (!noticeOnly && isCallRoute(postExtra.route) && openingCall(room, { ...postExtra, botId: sender.id, name: sender.name, text }).kind === 'call') {
+      const members = room.members.map(rt.botOf).filter(Boolean)
+      const callTargets = addressedMembers(postExtra.route, members, sender.id)
+      const callGoal = typeof postExtra.taskGoal === 'string' && postExtra.taskGoal.trim() !== ''
+        ? postExtra.taskGoal.trim()
+        : stripLeadingMentions(text, members)
+      if (callTargets.length > 0 && callGoal !== '') {
+        const opened = openRoomCall(room, sender.id, callTargets, {
+          parentWorkId: postExtra.parentWorkId ?? postExtra.parentBatchKey,
+          callerExchangeId: postExtra.callerExchangeId,
+          follows: postExtra.route?.follows,
+          returnAddress: postExtra.returnAddress,
+          goal: callGoal,
+        })
+        if (opened?.cycle === true) return { cycle: true }
+        if (opened?.duplicate === true) return { duplicate: true, error: opened.error, target: opened.target }
+        if (opened?.children?.length > 0) {
+          postExtra.preopenedChildren = Object.fromEntries(opened.children.map(item => [item.peer.id, item.work.workId]))
+          preopenedWorkIds = opened.children.map(item => item.work.workId)
+        }
+      }
     }
 
     const agent = await rt.resolveAgent(rt.sessionOfRoom(room))
@@ -3627,6 +3733,12 @@ export function install(rt) {
         }
       }
       if (withdrawn) {
+        const dbHandle = writableDb()
+        if (dbHandle !== null && preopenedWorkIds.length > 0) {
+          for (const wid of preopenedWorkIds) {
+            try { dbHandle.stopWork(wid, { reason: 'post_withdrawn', notifyParents: false }) } catch {}
+          }
+        }
         if (tracksChildParent) clearPendingChildRelay(postExtra.parentWorkId, exchangeId)
         if (tracksRelay) roomRelayTaken(room.id, exchangeId)
         if (postExtra.reportId !== undefined) dropRoomReport(postExtra.reportId)

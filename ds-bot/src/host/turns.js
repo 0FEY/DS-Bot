@@ -1391,6 +1391,8 @@ export function install(rt) {
             ...(source.batch ? { batch: source.batch } : {}),
             ...(source.batchEnd ? { batchEnd: true } : {}),
             ...(source.explicitDelegate ? { explicitDelegate: true } : {}),
+            ...(source.taskGoal ? { taskGoal: source.taskGoal } : {}),
+            ...(source.preopenedChildren ? { preopenedChildren: source.preopenedChildren } : {}),
             ...(source.callerExchangeId ? { callerExchangeId: source.callerExchangeId } : {}),
             ...(source.callerId ? { callerId: source.callerId } : {}),
             ...(source.parentBatchKey ? { parentBatchKey: source.parentBatchKey } : {}),

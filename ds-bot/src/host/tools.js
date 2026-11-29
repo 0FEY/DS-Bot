@@ -209,16 +209,90 @@ export function install(rt) {
     return `Not sent: ${target.name} is not in "${room.name}", and work for this group stays in it. Ask the user to add ${target.name} to the group${add}.`
   }
 
+  const stripLeadingTargetMentions = (text, members) => {
+    if (typeof text !== 'string') return ''
+    let rest = text.trim()
+    const names = (members ?? [])
+      .map(m => m?.name)
+      .filter(n => typeof n === 'string' && n !== '')
+      .sort((a, b) => b.length - a.length)
+    let changed = true
+    while (changed && rest !== '') {
+      changed = false
+      for (const name of names) {
+        const prefix = `@${name}`
+        if (rest.toLowerCase().startsWith(prefix.toLowerCase())) {
+          const next = rest.slice(prefix.length)
+          if (next === '' || /^[\s,:;，：；]/.test(next)) {
+            rest = next.replace(/^[\s,:;，：；]+/, '')
+            changed = true
+            break
+          }
+        }
+      }
+      if (!changed && /^@all(?=$|[\s,:;，：；])/i.test(rest)) {
+        rest = rest.replace(/^@all[\s,:;，：；]*/i, '')
+        changed = true
+      }
+    }
+    return rest.trim()
+  }
+
+  const formatAdmissionConflict = (conflict, fallbackTargetName) => {
+    if (conflict?.kind === 'duplicate_goal') {
+      const work = conflict.existingWork
+      const ownerName = rt.botOf(work?.botId)?.name ?? fallbackTargetName ?? work?.botId ?? 'another Bot'
+      const ref = work?.workRef ? `work #${work.workRef}` : (work?.workId ? `work ${work.workId}` : 'active work')
+      return `Not sent: ${ownerName} is already executing this task (${ref}). Wait for it to finish or cancel it before delegating again.`
+    }
+    const claim = conflict?.claim
+    const ownerName = rt.botOf(claim?.botId)?.name ?? claim?.botId ?? 'another Bot'
+    const ref = claim?.workRef ? ` (work #${claim.workRef})` : (claim?.workId ? ` (work ${claim.workId})` : '')
+    return `Not sent: task claim "${conflict?.claimKey ?? claim?.claimKey}" is already held by ${ownerName}${ref}. Do not start duplicate work on the same task.`
+  }
+
+  const formatAdmissionError = (error, fallbackTargetName) => {
+    if (error?.code === 'coordination/duplicate_goal') {
+      return formatAdmissionConflict({
+        kind: 'duplicate_goal',
+        existingWork: {
+          botId: error.details?.existingBotId,
+          workRef: error.details?.existingWorkRef,
+          workId: error.details?.existingWorkId,
+        },
+      }, fallbackTargetName)
+    }
+    if (error?.code === 'coordination/claim_conflict') {
+      return formatAdmissionConflict({
+        kind: 'claim_conflict',
+        claimKey: error.details?.claimKey,
+        claim: {
+          claimKey: error.details?.claimKey,
+          botId: error.details?.ownerBotId,
+          workRef: error.details?.ownerWorkRef,
+          workId: error.details?.ownerWorkId,
+        },
+      }, fallbackTargetName)
+    }
+    return undefined
+  }
+
   const callInGroup = async (room, sender, target, message, follows, { worked = false, callerExchangeId, callerId, parentBatchKey, parentWorkId, returnAddress } = {}) => {
     if (waitsOnMember(rt.coordDb ?? state.roomBatches, room.id, sender.id, target.id, { callerWorkId: parentWorkId })) {
       refuse(`Not sent: ${target.name} is already waiting for your result. Write the result or blocking question in your reply, or use ask_back.`)
     }
     const call = `@${target.name}`
     const everyone = room.members.map(rt.botOf).filter(Boolean)
+    const cleanGoal = stripLeadingTargetMentions(message, everyone)
+    if (writableCoordDb() && cleanGoal !== '') {
+      const conflict = rt.coordDb.findAdmissionConflict?.({ botId: target.id, goal: cleanGoal, parentWorkId })
+      if (conflict !== undefined) refuse(formatAdmissionConflict(conflict, target.name))
+    }
     const alreadyCalls = mentionSpans(message, everyone).some(span => !span.all && span.bot?.id === target.id)
     const posted = await rt.postToRoom(room, sender, alreadyCalls ? message : `${call} ${message}`, {
       progress: true,
       explicitDelegate: true,
+      ...(cleanGoal ? { taskGoal: cleanGoal } : {}),
       ...(worked ? { worked: true } : {}),
       ...(callerExchangeId ? { callerExchangeId } : {}),
       ...(callerId ? { callerId } : {}),
@@ -227,6 +301,9 @@ export function install(rt) {
       ...(returnAddress ? { returnAddress } : {}),
       route: { ...roomRequest([target.id]), expectsResult: true, ...(follows ? { follows } : {}) },
     })
+    if (posted?.duplicate === true) {
+      refuse(formatAdmissionError(posted.error, target.name) ?? `Not sent: ${target.name} is already executing this task.`)
+    }
     if (posted?.paused === true) {
       return `Paused in "${room.name}": no progress detected on this chain. The call to ${target.name} waits until the user continues or writes in the group.`
     }
@@ -432,6 +509,7 @@ export function install(rt) {
           calleeBotId: target.id,
           returnAddr: senderReturn,
           title: text,
+          goal: text,
           imOrigin,
           ...(willSpawnPeerTask ? {} : { sessionId: targetChat }),
           priority: when === 'queue' ? 'background' : 'interactive',
@@ -470,6 +548,11 @@ export function install(rt) {
         if (error?.code === 'coordination/privacy_escalation') {
           if (request !== undefined) request.unsent = true
           refuse(`Not sent: privacy boundary prevents delegating this work to ${target.name}.`)
+        }
+        const admissionMsg = formatAdmissionError(error, target.name)
+        if (admissionMsg !== undefined) {
+          if (request !== undefined) request.unsent = true
+          refuse(admissionMsg)
         }
         throw error
       }
@@ -898,6 +981,105 @@ export function install(rt) {
       }
       const ref = resolved.work.ref ? `#${resolved.work.ref}` : resolved.id
       return `Answered ${worker.name} on work ${ref}; it will resume and return the result when done. Reply [PASS] if nothing needs to be told to the user.`
+    },
+  }))
+
+  rt.teamTools.push(defineTool({
+    name: 'claim_task',
+    description: 'Atomically claim a task or external reference (e.g. "gh:2551", "#2551", or a queue item id) in the team coordination ledger before starting work on it. First-write-wins across private chats, group chats, and scheduled self-checks.',
+    parameters: {
+      key: { type: 'string', required: true, description: 'Task or external reference key to claim (e.g. "gh:2551", "#2551", or a queue item id)' },
+      note: { type: 'string', description: 'Optional brief note describing what you are doing for this claim' },
+    },
+    output,
+    async execute(args, exec) {
+      await rt.load()
+      const sender = callerBot(exec)
+      if (sender === undefined) return 'Only Bots on the team can use claim_task.'
+      if (!writableCoordDb()) refuse('Cannot claim task: this window cannot write to the coordination ledger.')
+      const rawKey = String(args.key ?? '').trim()
+      if (rawKey === '') return 'Specify a non-empty task key to claim.'
+      const activeWork = rt.resolveWorkForSession?.(exec.agent?.id, { ensureForeground: false })
+      const boundWork = activeWork !== undefined && activeWork.kind !== 'foreground' ? activeWork : undefined
+      const res = rt.coordDb.claimTask({
+        key: rawKey,
+        botId: sender.id,
+        ...(boundWork ? { workId: boundWork.workId, workRef: boundWork.workRef } : {}),
+        source: 'manual',
+        ...(typeof args.note === 'string' && args.note.trim() !== '' ? { note: args.note.trim() } : {}),
+      })
+      if (res.conflict) {
+        refuse(formatAdmissionConflict({ kind: 'claim_conflict', claimKey: res.claim.claimKey, claim: res.claim }))
+      }
+      if (res.alreadyHeld) {
+        return `Task claim "${res.claim.claimKey}" is already held by this work.`
+      }
+      const ref = res.claim.workRef ? ` (work #${res.claim.workRef})` : ''
+      return `Claimed "${res.claim.claimKey}" for ${sender.name}${ref}. Call release_claim when done${res.claim.workId ? ' (or it will auto-release when this work finishes)' : ''}.`
+    },
+  }))
+
+  rt.teamTools.push(defineTool({
+    name: 'release_claim',
+    description: 'Release an active task claim previously acquired with claim_task (or an automatic claim on a finished/abandoned item).',
+    parameters: {
+      key: { type: 'string', required: true, description: 'Task claim key to release (e.g. "gh:2551" or "#2551")' },
+    },
+    output,
+    async execute(args, exec) {
+      await rt.load()
+      const sender = callerBot(exec)
+      if (sender === undefined) return 'Only Bots on the team can use release_claim.'
+      if (!writableCoordDb()) refuse('Cannot release claim: this window cannot write to the coordination ledger.')
+      const rawKey = String(args.key ?? '').trim()
+      if (rawKey === '') return 'Specify the task claim key to release.'
+      const existing = rt.coordDb.getClaim?.(rawKey)
+      if (existing !== undefined && existing.botId !== sender.id && rt.botOf(existing.botId)?.private === true) {
+        refuse(`Cannot release claim "${existing.claimKey}": it belongs to another Bot.`)
+      }
+      const res = rt.coordDb.releaseClaim({
+        key: rawKey,
+        botId: sender.id,
+        force: rt.isMain(sender.id),
+      })
+      if (!res.released) {
+        if (res.reason === 'not_found') return `No active task claim for "${rawKey}".`
+        const ownerName = rt.botOf(res.claim?.botId)?.name ?? res.claim?.botId ?? 'another Bot'
+        refuse(`Cannot release claim "${res.claim?.claimKey ?? rawKey}": it is held by ${ownerName}.`)
+      }
+      return `Released task claim "${res.claim.claimKey}".`
+    },
+  }))
+
+  rt.teamTools.push(defineTool({
+    name: 'list_claims',
+    description: 'List active cross-entry task claims held in the team coordination ledger before picking up or delegating work.',
+    parameters: {
+      bot: { type: 'string', description: 'Optional exact Bot name from list_bots to filter claims by owner' },
+    },
+    output,
+    async execute(args, exec) {
+      await rt.load()
+      const sender = callerBot(exec)
+      if (sender === undefined) return 'Only Bots on the team can use list_claims.'
+      const db = rt.existingCoordDb?.() ?? (hasCoordDb() ? rt.coordDb : null)
+      if (!db || db.isClosed?.()) return 'No active task claims.'
+      let filterBotId
+      if (typeof args.bot === 'string' && args.bot.trim() !== '') {
+        const target = rt.findBot(args.bot.trim())
+        if (target === undefined) return `No Bot named ${args.bot.trim()}.`
+        if (target.private === true && target.id !== sender.id) return 'No active task claims.'
+        filterBotId = target.id
+      }
+      const claims = (db.listClaims?.(filterBotId ? { botId: filterBotId } : {}) ?? [])
+        .filter(claim => claim.botId === sender.id || rt.botOf(claim.botId)?.private !== true)
+      if (claims.length === 0) return 'No active task claims.'
+      return claims.map((claim) => {
+        const owner = rt.botOf(claim.botId)?.name ?? claim.botId
+        const ref = claim.workRef ? ` #${claim.workRef}` : (claim.workId ? ` (${claim.workId})` : '')
+        const note = claim.note ? ` — ${claim.note}` : ''
+        return `- ${claim.claimKey}: ${owner}${ref} [${claim.source}]${note}`
+      }).join('\n')
     },
   }))
 
@@ -1503,11 +1685,21 @@ export function install(rt) {
       const imOrigin = reportBack ? callerOrigin : undefined
       const missingFiles = folder === undefined ? [] : missingFileRefs(text, folder)
       const claims = missingFiles.length > 0 ? { missingFiles } : undefined
+      const roomMembers = room.members.map(rt.botOf).filter(Boolean)
+      const cleanPostGoal = !notice && named.length > 0 ? stripLeadingTargetMentions(text, roomMembers) : ''
+      if (cleanPostGoal !== '' && writableCoordDb()) {
+        for (const botId of named) {
+          const conflict = rt.coordDb.findAdmissionConflict?.({ botId, goal: cleanPostGoal, parentWorkId })
+          if (conflict !== undefined) refuse(formatAdmissionConflict(conflict, rt.botOf(botId)?.name))
+        }
+      }
 
+      let posted
       try {
-        await rt.postToRoom(room, sender, long.text, {
+        posted = await rt.postToRoom(room, sender, long.text, {
           mentions,
           externalPost: true,
+          ...(cleanPostGoal ? { taskGoal: cleanPostGoal } : {}),
           ...(notice ? { route: roomNote(), quiet: true } : named.length > 0 ? { route: roomRequest(named) } : {}),
           ...(claims ? { claims } : {}),
           ...(callerOrigin ? { callerOrigin } : {}),
@@ -1530,6 +1722,10 @@ export function install(rt) {
           rt.dropRoomReport?.(reportId)
         }
         return `Could not post in "${room.name}": ${failure.message}`
+      }
+      if (posted?.duplicate === true) {
+        if (reportId !== undefined) rt.dropRoomReport?.(reportId)
+        refuse(formatAdmissionError(posted.error, posted.target?.name) ?? 'Not sent: this task is already being executed.')
       }
       if (member && named.length === 0) return `Posted in "${room.name}", where the user and its members read it. Nobody answers it: your post only calls the members you name with @Name.`
       if (notice) return `Posted in "${room.name}" as a notice. Nobody answers it.`

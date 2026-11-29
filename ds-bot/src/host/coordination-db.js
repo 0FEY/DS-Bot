@@ -10,7 +10,7 @@ import { constants as fsConstants, copyFileSync, existsSync, mkdirSync, realpath
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-export const SCHEMA_VERSION = 3
+export const SCHEMA_VERSION = 4
 
 const IS_WINDOWS = process.platform === 'win32'
 const CRITICAL_CORRUPT_SUFFIXES = ['', '-wal', '-journal']
@@ -115,6 +115,75 @@ export function computeProgressSignature({
   return createHash('sha256').update(payload).digest('hex')
 }
 
+const CLAIM_KEY_MAX = 128
+const GH_URL_RE = /https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/(\d+)/gi
+const GH_REPO_REF_RE = /\b[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#(\d+)\b/g
+const GH_HASH_REF_RE = /(?:^|[^A-Za-z0-9_/#])#(\d{2,7})\b/g
+const GH_EXPLICIT_REF_RE = /\bgh:(\d{1,7})\b/gi
+
+export function normalizeGoalKey(goal) {
+  if (typeof goal !== 'string') return undefined
+  const normalized = goal.replace(/\r\n?/g, '\n').trim().replace(/\s+/g, ' ').toLowerCase()
+  if (normalized === '') return undefined
+  return createHash('sha256').update(normalized).digest('hex')
+}
+
+export function normalizeClaimKey(raw) {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (trimmed === '') return undefined
+  const urlMatch = /^https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/(\d+)\/?$/i.exec(trimmed)
+  if (urlMatch) {
+    const num = Number(urlMatch[1])
+    if (Number.isSafeInteger(num) && num > 0) return `gh:${num}`
+  }
+  const repoMatch = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#(\d+)$/.exec(trimmed)
+  if (repoMatch) {
+    const num = Number(repoMatch[1])
+    if (Number.isSafeInteger(num) && num > 0) return `gh:${num}`
+  }
+  const hashMatch = /^#(\d+)$/.exec(trimmed)
+  if (hashMatch) {
+    const num = Number(hashMatch[1])
+    if (Number.isSafeInteger(num) && num > 0) return `gh:${num}`
+  }
+  const ghMatch = /^gh:(\d+)$/i.exec(trimmed)
+  if (ghMatch) {
+    const num = Number(ghMatch[1])
+    if (Number.isSafeInteger(num) && num > 0) return `gh:${num}`
+  }
+  const normalized = trimmed.replace(/\s+/g, ' ').toLowerCase()
+  return normalized.length > CLAIM_KEY_MAX ? normalized.slice(0, CLAIM_KEY_MAX) : normalized
+}
+
+export function extractClaimKeys(text) {
+  if (typeof text !== 'string' || text.trim() === '') return []
+  const found = new Set()
+  for (const re of [GH_URL_RE, GH_REPO_REF_RE, GH_HASH_REF_RE, GH_EXPLICIT_REF_RE]) {
+    re.lastIndex = 0
+    let match
+    while ((match = re.exec(text)) !== null) {
+      const num = Number(match[1])
+      if (Number.isSafeInteger(num) && num > 0) found.add(`gh:${num}`)
+    }
+  }
+  return [...found]
+}
+
+function mapTaskClaim(row) {
+  if (!row) return undefined
+  return {
+    claimKey: row.claim_key,
+    botId: row.bot_id,
+    workId: row.work_id,
+    workRef: row.work_ref,
+    source: row.source,
+    note: row.note,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
 function mapWork(row) {
   if (!row) return undefined
   return {
@@ -130,6 +199,7 @@ function mapWork(row) {
     parentWorkId: row.parent_work_id,
     roomId: row.room_id,
     title: row.title,
+    goalKey: row.goal_key ?? null,
     originKind: row.origin_kind,
     imOrigin: fromJson(row.im_origin_json),
     apiRunId: row.api_run_id,
@@ -260,6 +330,7 @@ CREATE TABLE IF NOT EXISTS works (
   parent_work_id TEXT,
   room_id TEXT,
   title TEXT,
+  goal_key TEXT,
   origin_kind TEXT,
   im_origin_json TEXT,
   api_run_id TEXT UNIQUE,
@@ -299,6 +370,9 @@ CREATE TABLE IF NOT EXISTS works (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_works_bot_foreground
   ON works (bot_id)
   WHERE kind = 'foreground' AND status NOT IN ('done', 'failed', 'stopped');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_works_bot_active_goal
+  ON works (bot_id, goal_key)
+  WHERE goal_key IS NOT NULL AND status NOT IN ('done', 'failed', 'stopped');
 CREATE INDEX IF NOT EXISTS idx_works_bot_status ON works (bot_id, status);
 CREATE INDEX IF NOT EXISTS idx_works_room_status ON works (room_id, status) WHERE room_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_works_session ON works (session_id) WHERE session_id IS NOT NULL;
@@ -407,6 +481,20 @@ CREATE TABLE IF NOT EXISTS ready (
 
 CREATE INDEX IF NOT EXISTS idx_ready_dispatch ON ready (priority_rank ASC, enqueued_at ASC, work_id ASC);
 CREATE INDEX IF NOT EXISTS idx_ready_bot_dispatch ON ready (bot_id, priority_rank ASC, enqueued_at ASC, work_id ASC);
+
+CREATE TABLE IF NOT EXISTS task_claims (
+  claim_key TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL,
+  work_id TEXT REFERENCES works(work_id),
+  work_ref TEXT,
+  source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'auto')),
+  note TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_claims_bot ON task_claims (bot_id);
+CREATE INDEX IF NOT EXISTS idx_task_claims_work ON task_claims (work_id) WHERE work_id IS NOT NULL;
 `
 
 export function openCoordinationDb({
@@ -630,6 +718,14 @@ export function openCoordinationDb({
               // Clean single-track upgrade from prior sidecar coordination tables (`user_version = 2`).
               conn.exec(LEGACY_V2_TABLES_SQL)
             }
+            if (version === 3) {
+              // Additive v3 -> v4 upgrade: add works.goal_key before SCHEMA_SQL creates
+              // idx_works_bot_active_goal and task_claims, preserving all existing rows.
+              const cols = conn.prepare('PRAGMA table_info(works)').all()
+              if (!cols.some(col => col.name === 'goal_key')) {
+                conn.exec('ALTER TABLE works ADD COLUMN goal_key TEXT')
+              }
+            }
             conn.exec(SCHEMA_SQL)
             conn.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
             conn.exec('COMMIT')
@@ -692,6 +788,19 @@ export function openCoordinationDb({
     getForegroundWork: db.prepare(
       "SELECT * FROM works WHERE bot_id = ? AND kind = 'foreground' AND status NOT IN ('done', 'failed', 'stopped') LIMIT 1",
     ),
+    getActiveWorkByBotGoal: db.prepare(
+      "SELECT * FROM works WHERE bot_id = ? AND goal_key = ? AND status NOT IN ('done', 'failed', 'stopped') LIMIT 1",
+    ),
+    getTaskClaim: db.prepare('SELECT * FROM task_claims WHERE claim_key = ?'),
+    insertTaskClaim: db.prepare(`
+      INSERT INTO task_claims (claim_key, bot_id, work_id, work_ref, source, note, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `),
+    deleteTaskClaim: db.prepare('DELETE FROM task_claims WHERE claim_key = ?'),
+    deleteTaskClaimsByWork: db.prepare('DELETE FROM task_claims WHERE work_id = ?'),
+    listTaskClaims: db.prepare('SELECT * FROM task_claims ORDER BY created_at ASC LIMIT ?'),
+    listTaskClaimsByBot: db.prepare('SELECT * FROM task_claims WHERE bot_id = ? ORDER BY created_at ASC LIMIT ?'),
+    listTaskClaimsByWork: db.prepare('SELECT * FROM task_claims WHERE work_id = ? ORDER BY created_at ASC LIMIT ?'),
     getWorkBySession: db.prepare(
       "SELECT * FROM works WHERE session_id = ? ORDER BY CASE WHEN status NOT IN ('done', 'failed', 'stopped') THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
     ),
@@ -704,11 +813,11 @@ export function openCoordinationDb({
     insertWork: db.prepare(`
       INSERT INTO works (
         work_id, work_ref, bot_id, kind, logical_address, status, priority, revision,
-        root_work_id, parent_work_id, room_id, title, origin_kind, im_origin_json,
+        root_work_id, parent_work_id, room_id, title, goal_key, origin_kind, im_origin_json,
         api_run_id, api_idempotency_key, api_meta_json, visibility, privacy_scoped,
         session_id, execution_kind, workspace_dir, workspace_mode,
         meta_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
     rebindSession: db.prepare(`
       UPDATE works
@@ -952,6 +1061,7 @@ export function openCoordinationDb({
         null,
         null,
         null,
+        null,
         'foreground',
         null,
         null,
@@ -971,6 +1081,62 @@ export function openCoordinationDb({
     })
   }
 
+  function ancestorsOf(workId) {
+    const ancestors = new Set()
+    let cursor = workId
+    for (let depth = 0; depth < 32 && typeof cursor === 'string' && cursor !== ''; depth += 1) {
+      if (ancestors.has(cursor)) break
+      ancestors.add(cursor)
+      const row = stmt.getWork.get(cursor)
+      if (!row || !row.parent_work_id) break
+      cursor = row.parent_work_id
+    }
+    return ancestors
+  }
+
+  function resolveClaimKeysInput(goal, claimKeys) {
+    if (Array.isArray(claimKeys)) {
+      const unique = new Set()
+      for (const raw of claimKeys) {
+        const key = normalizeClaimKey(raw)
+        if (key !== undefined) unique.add(key)
+      }
+      return [...unique]
+    }
+    return typeof goal === 'string' ? extractClaimKeys(goal) : []
+  }
+
+  function isLiveClaimRow(row) {
+    if (!row) return false
+    if (!row.work_id) return true
+    const bound = stmt.getWork.get(row.work_id)
+    return bound !== undefined && !TERMINAL_WORK_STATUSES.has(bound.status)
+  }
+
+  function findAdmissionConflict({ botId, goal, goalKey, claimKeys, parentWorkId } = {}) {
+    ensureOpen()
+    const effectiveGoalKey = typeof goalKey === 'string' && goalKey.trim() !== ''
+      ? goalKey.trim()
+      : normalizeGoalKey(goal)
+    if (typeof botId === 'string' && botId !== '' && effectiveGoalKey !== undefined) {
+      const dup = stmt.getActiveWorkByBotGoal.get(botId, effectiveGoalKey)
+      if (dup) {
+        return { kind: 'duplicate_goal', goalKey: effectiveGoalKey, existingWork: mapWork(dup) }
+      }
+    }
+    const keys = resolveClaimKeysInput(goal, claimKeys)
+    if (keys.length > 0) {
+      const ancestors = ancestorsOf(parentWorkId)
+      for (const key of keys) {
+        const existing = stmt.getTaskClaim.get(key)
+        if (!existing || !isLiveClaimRow(existing)) continue
+        if (existing.work_id !== null && ancestors.has(existing.work_id)) continue
+        return { kind: 'claim_conflict', claimKey: key, claim: mapTaskClaim(existing) }
+      }
+    }
+    return undefined
+  }
+
   function createWork({
     workId,
     workRef,
@@ -983,6 +1149,9 @@ export function openCoordinationDb({
     parentWorkId,
     roomId,
     title,
+    goal,
+    goalKey,
+    claimKeys,
     originKind,
     imOrigin,
     apiRunId,
@@ -1005,6 +1174,10 @@ export function openCoordinationDb({
     oneOf(resolvedPriority, PRIORITIES, 'priority')
     const resolvedVisibility = visibility ?? (privacyScoped ? 'private' : (roomId ? 'room' : 'direct'))
     oneOf(resolvedVisibility, VISIBILITIES, 'visibility')
+    const effectiveGoalKey = typeof goalKey === 'string' && goalKey.trim() !== ''
+      ? goalKey.trim()
+      : normalizeGoalKey(goal)
+    const effectiveClaimKeys = resolveClaimKeysInput(goal, claimKeys)
 
     if (privacyScoped && resolvedVisibility === 'room') {
       throw new CoordinationError('coordination/privacy_escalation', 'Privacy-scoped work cannot be created with room visibility')
@@ -1029,6 +1202,57 @@ export function openCoordinationDb({
       const id = workId ?? `w_${idGenerator()}`
       const existingById = stmt.getWork.get(id)
       if (existingById) return { work: mapWork(existingById), created: false, deduplicated: true }
+
+      if (effectiveGoalKey !== undefined && !TERMINAL_WORK_STATUSES.has(status)) {
+        const existingByGoal = stmt.getActiveWorkByBotGoal.get(botId, effectiveGoalKey)
+        if (existingByGoal) {
+          throw new CoordinationError(
+            'coordination/duplicate_goal',
+            `Bot ${botId} already has an active work (${existingByGoal.work_ref ?? existingByGoal.work_id}) for this goal`,
+            {
+              existingWorkId: existingByGoal.work_id,
+              existingWorkRef: existingByGoal.work_ref,
+              existingBotId: existingByGoal.bot_id,
+              existingStatus: existingByGoal.status,
+              existingRoomId: existingByGoal.room_id,
+              goalKey: effectiveGoalKey,
+            },
+          )
+        }
+      }
+
+      const claimsToInsert = []
+      if (effectiveClaimKeys.length > 0 && !TERMINAL_WORK_STATUSES.has(status)) {
+        const ancestors = ancestorsOf(parentWorkId)
+        for (const key of effectiveClaimKeys) {
+          const existing = stmt.getTaskClaim.get(key)
+          if (existing) {
+            if (!isLiveClaimRow(existing)) {
+              stmt.deleteTaskClaim.run(key)
+              claimsToInsert.push(key)
+              continue
+            }
+            if (existing.work_id !== null && ancestors.has(existing.work_id)) {
+              // Parent -> child delegation in the same causal chain keeps the claim on the ancestor.
+              continue
+            }
+            throw new CoordinationError(
+              'coordination/claim_conflict',
+              `Task claim ${key} is already held by ${existing.bot_id}${existing.work_ref ? ` (${existing.work_ref})` : ''}`,
+              {
+                claimKey: key,
+                ownerBotId: existing.bot_id,
+                ownerWorkId: existing.work_id,
+                ownerWorkRef: existing.work_ref,
+                source: existing.source,
+                note: existing.note,
+                claimedAt: existing.created_at,
+              },
+            )
+          }
+          claimsToInsert.push(key)
+        }
+      }
 
       let effectiveRoot = rootWorkId ?? id
       if (parentWorkId && !rootWorkId) {
@@ -1061,6 +1285,7 @@ export function openCoordinationDb({
         toSql(parentWorkId),
         toSql(roomId),
         toSql(title),
+        toSql(effectiveGoalKey),
         toSql(originKind),
         toJson(imOrigin),
         toSql(apiRunId),
@@ -1076,6 +1301,9 @@ export function openCoordinationDb({
         ts,
         ts,
       )
+      for (const key of claimsToInsert) {
+        stmt.insertTaskClaim.run(key, botId, id, toSql(workRef), 'auto', toSql(title), ts, ts)
+      }
       const createdRow = stmt.getWork.get(id)
       if (status === 'queued') {
         enqueueReadyInternal(createdRow, resolvedPriority, 'created', ts)
@@ -2342,6 +2570,7 @@ export function openCoordinationDb({
       `).run(outcome, toSql(summary), toSql(resultRef), toJson(error), ts, ts, workId)
       stmt.deleteReady.run(workId)
       stmt.cancelWorkOpenWaits.run(ts, ts, workId)
+      stmt.deleteTaskClaimsByWork.run(workId)
 
       // Unblock any live work waiting on an `ask` directed at this now-terminal work.
       const incomingAsks = stmt.openIncomingAsksForTarget.all(workId)
@@ -3376,6 +3605,84 @@ export function openCoordinationDb({
     const ready = peekReady({ botId, limit: 1000 })
     return { works, calls, waits, ready }
   }
+  function claimTask({ key, botId, workId, workRef, source = 'manual', note } = {}) {
+    const canonicalKey = normalizeClaimKey(key)
+    if (canonicalKey === undefined) {
+      throw new CoordinationError('coordination/invalid_argument', 'Claim key must be a non-empty string')
+    }
+    nonEmptyString(botId, 'botId')
+    oneOf(source, ['manual', 'auto'], 'source')
+    return transaction(() => {
+      const existing = stmt.getTaskClaim.get(canonicalKey)
+      if (existing) {
+        if (!isLiveClaimRow(existing)) {
+          stmt.deleteTaskClaim.run(canonicalKey)
+        } else if (workId && existing.work_id === workId && existing.bot_id === botId) {
+          return { claimed: true, alreadyHeld: true, conflict: false, claim: mapTaskClaim(existing) }
+        } else {
+          return { claimed: false, alreadyHeld: false, conflict: true, claim: mapTaskClaim(existing) }
+        }
+      }
+      const ts = now()
+      let resolvedRef = workRef
+      if (workId && !resolvedRef) {
+        resolvedRef = stmt.getWork.get(workId)?.work_ref ?? undefined
+      }
+      stmt.insertTaskClaim.run(
+        canonicalKey,
+        botId,
+        toSql(workId),
+        toSql(resolvedRef),
+        source,
+        toSql(typeof note === 'string' && note.trim() !== '' ? note.trim().slice(0, 240) : undefined),
+        ts,
+        ts,
+      )
+      return { claimed: true, alreadyHeld: false, conflict: false, claim: mapTaskClaim(stmt.getTaskClaim.get(canonicalKey)) }
+    })
+  }
+
+  function releaseClaim({ key, botId, workId, force = false } = {}) {
+    const canonicalKey = normalizeClaimKey(key)
+    if (canonicalKey === undefined) {
+      throw new CoordinationError('coordination/invalid_argument', 'Claim key must be a non-empty string')
+    }
+    return transaction(() => {
+      const existing = stmt.getTaskClaim.get(canonicalKey)
+      if (!existing) return { released: false, reason: 'not_found' }
+      if (!isLiveClaimRow(existing)) {
+        stmt.deleteTaskClaim.run(canonicalKey)
+        return { released: true, stale: true, claim: mapTaskClaim(existing) }
+      }
+      if (!force && botId && existing.bot_id !== botId) {
+        return { released: false, reason: 'not_owner', claim: mapTaskClaim(existing) }
+      }
+      if (!force && workId && existing.work_id && existing.work_id !== workId) {
+        return { released: false, reason: 'different_work', claim: mapTaskClaim(existing) }
+      }
+      stmt.deleteTaskClaim.run(canonicalKey)
+      return { released: true, claim: mapTaskClaim(existing) }
+    })
+  }
+
+  function getClaim(key) {
+    ensureOpen()
+    const canonicalKey = normalizeClaimKey(key)
+    if (canonicalKey === undefined) return undefined
+    const row = stmt.getTaskClaim.get(canonicalKey)
+    return isLiveClaimRow(row) ? mapTaskClaim(row) : undefined
+  }
+
+  function listClaims({ botId, workId, limit = 200 } = {}) {
+    ensureOpen()
+    const rows = workId !== undefined
+      ? stmt.listTaskClaimsByWork.all(workId, limit)
+      : botId !== undefined
+        ? stmt.listTaskClaimsByBot.all(botId, limit)
+        : stmt.listTaskClaims.all(limit)
+    return rows.filter(isLiveClaimRow).map(mapTaskClaim)
+  }
+
   function schemaVersion() {
     ensureOpen()
     return db.prepare('PRAGMA user_version').get()?.user_version ?? 0
@@ -3394,7 +3701,12 @@ export function openCoordinationDb({
     transaction,
     close,
     ensureForegroundWork,
+    findAdmissionConflict,
     createWork,
+    claimTask,
+    releaseClaim,
+    getClaim,
+    listClaims,
     rebindSession,
     updateApiMeta,
     receiveMessage,

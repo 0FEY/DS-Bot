@@ -414,6 +414,9 @@ export function install(rt) {
     roomId,
     explicitPublish = false,
     title,
+    goal,
+    goalKey,
+    claimKeys,
     imOrigin,
     priority = 'interactive',
     workspaceDir,
@@ -449,6 +452,45 @@ export function install(rt) {
         )
       }
 
+      const admissionConflict = rt.coordDb.findAdmissionConflict?.({
+        botId: calleeBotId,
+        goal,
+        goalKey,
+        claimKeys,
+        parentWorkId: parent.workId,
+      })
+      if (admissionConflict?.kind === 'duplicate_goal') {
+        const dup = admissionConflict.existingWork
+        throw new CoordinationError(
+          'coordination/duplicate_goal',
+          `Bot ${calleeBotId} already has an active work (${dup.workRef ?? dup.workId}) for this goal`,
+          {
+            existingWorkId: dup.workId,
+            existingWorkRef: dup.workRef,
+            existingBotId: dup.botId,
+            existingStatus: dup.status,
+            existingRoomId: dup.roomId,
+            goalKey: admissionConflict.goalKey,
+          },
+        )
+      }
+      if (admissionConflict?.kind === 'claim_conflict') {
+        const claim = admissionConflict.claim
+        throw new CoordinationError(
+          'coordination/claim_conflict',
+          `Task claim ${claim.claimKey} is already held by ${claim.botId}${claim.workRef ? ` (${claim.workRef})` : ''}`,
+          {
+            claimKey: claim.claimKey,
+            ownerBotId: claim.botId,
+            ownerWorkId: claim.workId,
+            ownerWorkRef: claim.workRef,
+            source: claim.source,
+            note: claim.note,
+            claimedAt: claim.createdAt,
+          },
+        )
+      }
+
       const id = workId ?? `w_${randomUUID()}`
       const cId = callId ?? `c_${id}`
       const ref = assignRef && roomId === undefined ? nextWorkRef() : undefined
@@ -469,6 +511,9 @@ export function install(rt) {
         parentWorkId: parent.workId,
         ...(roomId ? { roomId } : {}),
         ...(typeof title === 'string' && title.trim() !== '' ? { title: headOf(title.trim().replace(/\s+/g, ' '), 80) } : {}),
+        ...(typeof goal === 'string' && goal.trim() !== '' ? { goal } : {}),
+        ...(typeof goalKey === 'string' && goalKey.trim() !== '' ? { goalKey } : {}),
+        ...(Array.isArray(claimKeys) ? { claimKeys } : {}),
         originKind: roomId ? 'group' : 'bot',
         ...(cleanOrigin ? { imOrigin: cleanOrigin } : {}),
         visibility: childPrivacy ? 'private' : effectiveScope,
