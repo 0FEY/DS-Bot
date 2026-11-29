@@ -166,6 +166,13 @@ test('HTML previews skip unknown charset declarations before the first supported
   assert.deepEqual(await preview({ name: 'UTF-8.html', seq: 1 }, utf8), { kind: 'html', content: '<p>Café</p>' })
 })
 
+test('HTML previews honor all WHATWG UTF-8 labels before later declarations', async () => {
+  for (const label of ['unicode-1-1-utf-8', 'unicode11utf8', 'unicode20utf8', 'utf-8', 'utf8', 'x-unicode20utf8']) {
+    const html = `<meta charset="${label}"><meta charset="windows-1252"><p>Café</p>`
+    assert.deepEqual(await preview({ name: 'UTF-8.html', seq: 1 }, html), { kind: 'html', content: '<p>Café</p>' }, label)
+  }
+})
+
 test('HTML previews reject deeply nested trees, honor legacy Content-Type charset, and surface host errors', async () => {
   const deep = '<div>'.repeat(105) + 'x' + '</div>'.repeat(105)
   await assert.rejects(preview({ name: 'deep.html', seq: 1 }, deep), (err: unknown) => err instanceof PreviewError && err.kind === 'unreadable')

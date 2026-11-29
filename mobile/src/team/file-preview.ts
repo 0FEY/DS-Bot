@@ -45,6 +45,7 @@ const escapeText = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '
 const KEEP = new Set('address article aside b blockquote br caption code dd del details div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header hr i kbd li main mark ol p pre s samp section small strong sub summary sup table tbody td th thead tfoot tr u ul'.split(' '))
 const SKIP = new Set('head script style template iframe object embed svg math noscript'.split(' '))
 const WINDOWS_1252 = '€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ'
+const UTF8_LABELS = new Set(['unicode-1-1-utf-8', 'unicode11utf8', 'unicode20utf8', 'utf-8', 'utf8', 'x-unicode20utf8'])
 
 function decodeText(bytes: Uint8Array, html: boolean) {
   const littleEndian = bytes[0] === 0xff && bytes[1] === 0xfe
@@ -69,9 +70,9 @@ function decodeText(bytes: Uint8Array, html: boolean) {
       if (label === undefined && meta.attribs['http-equiv']?.trim().toLowerCase() === 'content-type') {
         label = /charset\s*=\s*["']?([^"';\s]+)/i.exec(meta.attribs.content ?? '')?.[1]
       }
-      const charset = label?.trim().toLowerCase()
-      if (charset === 'utf-8' || charset === 'utf8') break
-      if (charset && /^(?:windows-1252|cp1252|iso-8859-1|latin-?1)$/.test(charset)) {
+      const charset = label?.trim().toLowerCase() ?? ''
+      if (UTF8_LABELS.has(charset)) break
+      if (/^(?:windows-1252|cp1252|iso-8859-1|latin-?1)$/.test(charset)) {
         return strFromU8(bytes, true).replace(/[\u0080-\u009f]/g, char => WINDOWS_1252[char.charCodeAt(0) - 0x80])
       }
     }
