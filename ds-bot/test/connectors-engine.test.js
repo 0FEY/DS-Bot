@@ -366,6 +366,204 @@ test('refresh is single-flight, rotates the refresh token, and invalid_grant mea
   assert.equal(rt.state.connectorRequests.m1.at(-1).name, 'Notion', 'the card names the service, not its id')
 })
 
+test('disconnecting during an OAuth refresh blocks the stale credential write-back', async (t) => {
+  const home = teamHome({ connectors: { notion: { oauth: { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 's' }, client: { via: 'dcr', clientId: 'dcr-1' } } } })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-1', scope: [] })
+
+  let tokenRequested
+  let answerToken
+  const requested = new Promise(resolve => { tokenRequested = resolve })
+  const answer = new Promise(resolve => { answerToken = resolve })
+  const real = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    url = String(url?.url ?? url)
+    if (url.includes('oauth-authorization-server')) return json(AS)
+    if (url === 'https://as.test/token') {
+      tokenRequested()
+      return answer
+    }
+    throw new Error(`unfaked ${url}`)
+  }
+  t.after(() => { globalThis.fetch = real })
+
+  const refreshing = rt.connectorsInternals.refreshConnector('notion')
+  await requested
+  await rt.connectorEndpoint('connector-disconnect', { id: 'notion' })
+  answerToken(json({ access_token: 'AT-STALE', refresh_token: 'RT-STALE', token_type: 'Bearer' }))
+  assert.equal(await refreshing, false, 'the refresh is stale once the connection epoch changed')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), undefined, 'the stale access token is never resurrected')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), undefined, 'disconnect kept the rotated refresh token out too')
+  assert.equal(rt.state.connectors.notion, undefined)
+})
+
+test('a refresh starting in the disconnect gap (new epoch, old credentials) can never write back rotated tokens', async (t) => {
+  // The disconnect's eager epoch advance lands before the credential deletion
+  // runs its asynchronous work. A refresh starting inside that gap reads the
+  // post-bump epoch together with the not-yet-deleted refresh token — without a
+  // terminal epoch advance after the deletion, its write-back would pass the
+  // staleness check and resurrect the dropped credentials.
+  const home = teamHome({ connectors: { notion: { oauth: { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 's' }, client: { via: 'dcr', clientId: 'dcr-1' } } } })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-1', scope: [] })
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_TOKEN', value: 'AT-1', scope: [] })
+
+  // Isolate the race this test is about. While notion sits in `mounts`, the
+  // secret deletion itself fires secretsChanged → sync → unmount, whose eager
+  // epoch advance would invalidate the gap-read refresh for an unrelated reason
+  // and mask the hole. A connector whose mount bookkeeping is already gone has
+  // no such rescue: only the disconnect's own epoch handling can stop the
+  // write-back. Wait for the start-up mount attempt to settle first, or the
+  // deletion below races it.
+  const settleStart = Date.now()
+  while (!rt.connectorsInternals.mounts.has('notion') && Date.now() - settleStart < 5000) await new Promise(resolve => setTimeout(resolve, 10))
+  rt.connectorsInternals.mounts.delete('notion')
+
+  // Gate the first secret deletion: the disconnect is then provably inside its
+  // credential mutation (eager epoch already advanced, nothing deleted yet).
+  const realEndpoint = rt.secretEndpoint
+  let deletionReached
+  let openGate
+  const atDeletion = new Promise(resolve => { deletionReached = resolve })
+  const gate = new Promise(resolve => { openGate = resolve })
+  rt.secretEndpoint = async (action, body) => {
+    if (action === 'secret-delete' && body?.name === 'CONNECTOR_NOTION_TOKEN') {
+      deletionReached()
+      await gate
+    }
+    return realEndpoint(action, body)
+  }
+  t.after(() => { rt.secretEndpoint = realEndpoint })
+
+  let tokenRequested
+  let answerToken
+  const requested = new Promise(resolve => { tokenRequested = resolve })
+  const answer = new Promise(resolve => { answerToken = resolve })
+  const real = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    url = String(url?.url ?? url)
+    if (url.includes('oauth-authorization-server')) return json(AS)
+    if (url === 'https://as.test/token') {
+      tokenRequested()
+      return answer
+    }
+    throw new Error(`unfaked ${url}`)
+  }
+  t.after(() => { globalThis.fetch = real })
+
+  const disconnecting = rt.connectorEndpoint('connector-disconnect', { id: 'notion' })
+  await atDeletion
+  assert.notEqual(rt.secretValue('CONNECTOR_NOTION_REFRESH'), undefined, 'the deletion is gated: the refresh token still reads as present')
+  // The refresh starts now — after the eager epoch advance, before the
+  // credentials are gone — so it pairs the new epoch with the old credentials.
+  const refreshing = rt.connectorsInternals.refreshConnector('notion')
+  await requested
+  assert.notEqual(rt.secretValue('CONNECTOR_NOTION_REFRESH'), undefined, 'the refresh read its token before the deletion proceeded')
+  // The token answer arrives while the deletion finishes: the refresh passes
+  // its in-flight epoch check (the epoch it captured IS the current one — the
+  // gap is exactly that nothing advanced it since), and its write-back queues
+  // behind the deletion mutation. Only a terminal epoch advance inside the
+  // deletion itself can still stop that write-back.
+  openGate()
+  answerToken(json({ access_token: 'AT-STALE', refresh_token: 'RT-STALE', token_type: 'Bearer' }))
+  await disconnecting
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), undefined, 'the disconnect deleted the credentials')
+
+  assert.equal(await refreshing, false, 'the gap-read refresh is stale: its epoch predates the post-deletion epoch')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), undefined, 'the rotated access token is never resurrected')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), undefined, 'the rotated refresh token is never resurrected')
+  assert.equal(rt.state.connectors.notion, undefined)
+})
+
+test('a state persistence failure after writing new tokens still advances the terminal epoch: the queued stale refresh is rejected', async (t) => {
+  // The token paste writes the new credential first and persists the connector
+  // row second. When the persistence throws, the mutation aborts — but the
+  // terminal epoch advance is exactly what invalidates a refresh that started
+  // in the gap (post-eager-bump epoch paired with the pre-mutation credentials)
+  // and queued its write-back behind the mutation. Skipping the advance lets
+  // that write-back pass the staleness check and overwrite the fresh token.
+  const home = teamHome({ connectors: { notion: { oauth: { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 's' }, client: { via: 'dcr', clientId: 'dcr-1' } } } })
+  const ctx = fakeContext()
+  // A working plugin loader keeps the post-paste re-mount on the success path:
+  // a failed mount would bump the epoch in its own cleanup and hide the race.
+  const plugin = { name: 'mcp', apply() {} }
+  ctx.get = name => name === 'loader' ? { import: async () => ({ default: plugin }), unwrapExports: e => e.default } : undefined
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-1', scope: [] })
+
+  // Gate the paste mutation's credential write: the paste is then provably
+  // inside its mutation (eager epoch already advanced, new token not yet
+  // written) while the refresh starts.
+  const realEndpoint = rt.secretEndpoint
+  let writeReached
+  let openWrite
+  const atWrite = new Promise(resolve => { writeReached = resolve })
+  const writeGate = new Promise(resolve => { openWrite = resolve })
+  rt.secretEndpoint = async (action, body) => {
+    if (action === 'secret-set' && body?.name === 'CONNECTOR_NOTION_TOKEN') {
+      writeReached()
+      await writeGate
+    }
+    return realEndpoint(action, body)
+  }
+  t.after(() => { rt.secretEndpoint = realEndpoint })
+
+  // The state save fails the first time — the paste's own persistence.
+  const realSave = rt.save
+  let failSave = true
+  rt.save = async (...args) => {
+    if (failSave) throw new Error('disk full')
+    return realSave(...args)
+  }
+  t.after(() => { rt.save = realSave })
+
+  let tokenRequested
+  let answerToken
+  const requested = new Promise(resolve => { tokenRequested = resolve })
+  const answer = new Promise(resolve => { answerToken = resolve })
+  const real = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    url = String(url?.url ?? url)
+    if (url.includes('oauth-authorization-server')) return json(AS)
+    if (url === 'https://as.test/token') {
+      tokenRequested()
+      return answer
+    }
+    return notFound()
+  }
+  t.after(() => { globalThis.fetch = real })
+
+  const pasting = rt.connectorEndpoint('connector-connect', { id: 'notion', token: 'AT-2' })
+  pasting.catch(() => {})
+  await atWrite
+  // The refresh starts now — after the paste's eager epoch advance, before the
+  // new token is written — so it pairs the post-bump epoch with the old
+  // credentials, the gap the terminal advance exists for.
+  const refreshing = rt.connectorsInternals.refreshConnector('notion')
+  await requested
+  answerToken(json({ access_token: 'AT-STALE', refresh_token: 'RT-STALE', token_type: 'Bearer' }))
+  // Let the refresh pass its in-flight epoch check (its captured epoch IS the
+  // current one — the paste's terminal advance has not landed yet) and queue
+  // its write-back behind the paste's mutation.
+  await new Promise(resolve => setImmediate(resolve))
+  openWrite()
+  await assert.rejects(pasting, /disk full/, 'the paste fails in its state persistence, after the new token was written')
+  failSave = false
+
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), 'AT-2', 'the written token is never rolled back')
+  assert.equal(await refreshing, false, 'the gap-read refresh is stale: the terminal epoch advance landed even though the persistence threw')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), 'AT-2', 'the stale rotation never overwrites the token the user just pasted')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), 'RT-1', 'the old refresh token is never overwritten either')
+})
+
 test('refresh uses the client that signed in: cimd, catalog, and legacy inference', async (t) => {
   const seen = []
   let asMeta = AS

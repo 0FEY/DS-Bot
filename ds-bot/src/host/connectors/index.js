@@ -58,6 +58,8 @@ export function install(rt) {
   const statuses = new Map()
   const pendings = new Map()
   const refreshes = new Map()
+  const connectionEpochs = new Map()
+  const connectorMutations = new Map()
   const gateways = { gw: null }
   const pluginP = { p: null }
 
@@ -203,16 +205,48 @@ export function install(rt) {
     return JSON.stringify(config)
   }
 
-  const unmount = async (id) => {
-    const mount = mounts.get(id)
-    mounts.delete(id)
-    if (mount?.fiber !== undefined) await Promise.resolve().then(() => mount.fiber.dispose()).catch(() => {})
+  const epochOf = id => connectionEpochs.get(id) ?? 0
+  const bumpEpoch = (id) => {
+    const next = epochOf(id) + 1
+    connectionEpochs.set(id, next)
+    return next
+  }
+
+  // Credential write-back and connection teardown are one serialized mutation
+  // per connector. A refresh can otherwise interleave its three async writes
+  // with disconnect's deletes and resurrect credentials after the row is gone.
+  const mutateConnector = (id, task) => {
+    const previous = connectorMutations.get(id) ?? Promise.resolve()
+    const current = previous.catch(() => {}).then(task)
+    connectorMutations.set(id, current)
+    const cleanup = () => { if (connectorMutations.get(id) === current) connectorMutations.delete(id) }
+    current.then(cleanup, cleanup)
+    return current
+  }
+
+  const unmount = (id, { invalidate = true } = {}) => {
+    // The epoch is eager: a refresh writing under the old connection must lose
+    // at once, even while teardown itself waits its turn in the mutation queue.
+    if (invalidate) bumpEpoch(id)
+    return mutateConnector(id, async () => {
+      const mount = mounts.get(id)
+      mounts.delete(id)
+      if (mount?.fiber !== undefined) await Promise.resolve().then(() => mount.fiber.dispose()).catch(() => {})
+      // The gateway's per-connector session state (handshake replay, dead-session
+      // chains, backoff) belongs to the mount: a re-mounted client opens its own
+      // fresh session and stale state must never rewrite it. This also cancels any
+      // session rebuild still in flight for this connector.
+      gateways.gw?.forget(id)
+    })
   }
 
   async function mountOne(id) {
     const fp = await fingerprint(id)
     if (mounts.get(id)?.fp === fp) return
-    await unmount(id)
+    // The first mount's internal clean-up is a no-op, not a connection boundary:
+    // treating it as one would discard every refresh started before start-up
+    // reconciliation finished.
+    await unmount(id, { invalidate: mounts.has(id) })
     statuses.set(id, { state: 'connecting' })
     try {
       const plugin = await loadMcpPlugin()
@@ -315,13 +349,30 @@ export function install(rt) {
 
   // --- OAuth sign-in ----------------------------------------------------
 
-  const finishTokens = async (id, entry, tokens) => {
-    await writeSecret(tokenSecretOf(id), tokens.access_token, `${entry.name} connector`)
-    if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
-      await writeSecret(refreshSecretOf(id), tokens.refresh_token, `${entry.name} connector`).catch(() => {})
-    }
-    const account = await readAccount(id, entry, tokens.access_token).catch(() => undefined)
-    await saveState(id, { account, connectedAt: Date.now(), tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined })
+  const finishTokens = (id, entry, tokens) => {
+    // A completed sign-in is a new connection generation: any refresh whose
+    // network half started under the old one must lose before its write-back.
+    bumpEpoch(id)
+    return mutateConnector(id, async () => {
+      try {
+        await writeSecret(tokenSecretOf(id), tokens.access_token, `${entry.name} connector`)
+        if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
+          await writeSecret(refreshSecretOf(id), tokens.refresh_token, `${entry.name} connector`).catch(() => {})
+        }
+        const account = await readAccount(id, entry, tokens.access_token).catch(() => undefined)
+        await saveState(id, { account, connectedAt: Date.now(), tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined })
+      } finally {
+        // The terminal epoch advance is what makes the eager advance sufficient:
+        // a refresh may have started in the gap between them and paired the eager
+        // epoch with pre-mutation credentials. Only this second advance makes its
+        // captured epoch strictly older than the post-mutation epoch, so its
+        // write-back is discarded instead of overwriting the fresh connection.
+        // It must land even when the writes or the state persistence above throw:
+        // the terminal advance is exactly what stops the queued stale refresh
+        // whose overwrite is the one thing a failed mutation cannot roll back.
+        bumpEpoch(id)
+      }
+    })
   }
 
   async function readAccount(id, entry, token) {
@@ -477,9 +528,7 @@ export function install(rt) {
         const step = await oauth.devicePoll(clientId, current.device, { endpoints: rt.config.github?.endpoints })
         if (step.state === 'done') {
           await endPending(id)
-          await writeSecret(GITHUB_SECRET, step.token, 'GitHub connector')
-          const account = await readAccount(id, entry, step.token).catch(() => undefined)
-          await saveState(id, { account, connectedAt: Date.now() })
+          await finishTokens(id, entry, { access_token: step.token })
           await sync(true)
           return
         }
@@ -548,6 +597,9 @@ export function install(rt) {
         return false
       }
       try {
+        // A disconnect/unmount while the token request is in flight must make
+        // the whole refresh stale before any rotated credential is written back.
+        const epoch = epochOf(id)
         const discovery = await oauth.rediscover(saved.oauth)
         // Refresh with the client that signed in: catalog → the current catalog id,
         // CIMD → the published document id, DCR/manual → the stored id (+ secret).
@@ -567,19 +619,50 @@ export function install(rt) {
         const secret = rt.secretValue(clientSecretOf(id))
         const client = { client_id: clientId, ...(secret !== undefined ? { client_secret: secret } : {}) }
         const tokens = await oauth.refreshTokens(discovery, client, refresh, { scope: saved.oauth.scope })
-        const purpose = `${entryFor(id)?.name ?? id} connector`
-        await writeSecret(tokenSecretOf(id), tokens.access_token, purpose)
-        if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '' && tokens.refresh_token !== refresh) {
-          // Rotation: the old refresh token stays if this write fails.
-          await writeSecret(refreshSecretOf(id), tokens.refresh_token, purpose).catch(() => {})
+        if (epochOf(id) !== epoch) {
+          rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was in flight', id)
+          return false
         }
-        await saveState(id, {
-          client: { ...saved.client, via: clientVia, clientId },
-          tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined,
+        const purpose = `${entryFor(id)?.name ?? id} connector`
+        const written = []
+        const previousValues = new Map()
+        const writeRotated = async (name, value) => {
+          if (!previousValues.has(name)) previousValues.set(name, rt.secretValue(name))
+          await writeSecret(name, value, purpose)
+        }
+        const revertWritten = async () => {
+          for (const [name, value] of [...written].reverse()) {
+            if (rt.secretValue(name) !== value) continue
+            const previous = previousValues.get(name)
+            if (previous === undefined) await rt.secretEndpoint('secret-delete', { name }).catch(() => {})
+            else await writeSecret(name, previous, purpose).catch(() => {})
+          }
+        }
+        const stale = async () => {
+          if (epochOf(id) === epoch) return false
+          await revertWritten()
+          rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was being written', id)
+          return true
+        }
+        return mutateConnector(id, async () => {
+          if (await stale()) return false
+          await writeRotated(tokenSecretOf(id), tokens.access_token)
+          written.push([tokenSecretOf(id), tokens.access_token])
+          if (await stale()) return false
+          if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '' && tokens.refresh_token !== refresh) {
+            // Rotation: the old refresh token stays if this write fails.
+            await writeRotated(refreshSecretOf(id), tokens.refresh_token).catch(() => {})
+            if (rt.secretValue(refreshSecretOf(id)) === tokens.refresh_token) written.push([refreshSecretOf(id), tokens.refresh_token])
+          }
+          if (await stale()) return false
+          await saveState(id, {
+            client: { ...saved.client, via: clientVia, clientId },
+            tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined,
+          })
+          statuses.delete(id)
+          rt.warn('ds-bot: connector %s token refresh succeeded (client: %s)', id, path)
+          return true
         })
-        statuses.delete(id)
-        rt.warn('ds-bot: connector %s token refresh succeeded (client: %s)', id, path)
-        return true
       } catch (error) {
         if (oauth.invalidGrant(error)) statuses.set(id, { state: 'needs-sign-in', error: 'Sign in again' })
         else statuses.set(id, { state: 'error', error: reason(error) })
@@ -902,8 +985,19 @@ export function install(rt) {
         let account
         if (entry.id === 'github') account = (await signIn(rawToken, { api: options.api })).login
         else if (entry.whoami !== undefined) account = await readAccount(entry.id, entry, rawToken)
-        await writeSecret(tokenSecretOf(entry.id), rawToken, `${entry.name} connector`)
-        await saveState(entry.id, { account, ...(entry.id === 'github' ? { login: account } : {}), connectedAt: Date.now() })
+        bumpEpoch(entry.id)
+        await mutateConnector(entry.id, async () => {
+          try {
+            await writeSecret(tokenSecretOf(entry.id), rawToken, `${entry.name} connector`)
+            await saveState(entry.id, { account, ...(entry.id === 'github' ? { login: account } : {}), connectedAt: Date.now() })
+          } finally {
+            // The terminal advance belongs to the mutation, not to its success:
+            // a state persistence failure after the token was written must still
+            // move the epoch, or a refresh queued behind it overwrites the token
+            // the user just pasted with the rotation of the old credential.
+            bumpEpoch(entry.id)
+          }
+        })
         await sync()
         return connectorsView()
       }
@@ -913,13 +1007,27 @@ export function install(rt) {
     },
     async 'connector-disconnect'(body) {
       const entry = known(body.id)
-      await endPending(entry.id)
-      await dropSecrets(entry.id)
-      if (state.connectors?.[entry.id] !== undefined) {
-        delete state.connectors[entry.id]
-        await rt.save()
-      }
-      gateways.gw?.forget(entry.id)
+      bumpEpoch(entry.id)
+      await mutateConnector(entry.id, async () => {
+        try {
+          await endPending(entry.id)
+          await dropSecrets(entry.id)
+          if (state.connectors?.[entry.id] !== undefined) {
+            delete state.connectors[entry.id]
+            await rt.save()
+          }
+          gateways.gw?.forget(entry.id)
+        } finally {
+          // A refresh that started in the gap since the eager advance paired the
+          // new epoch with the credentials this mutation just deleted. The epoch
+          // must move again after the deletion, or its write-back passes the
+          // staleness check and resurrects the dropped credentials. That holds
+          // even when the state save above throws: a half-done deletion still
+          // dropped secrets, and the terminal advance is the only thing that
+          // keeps the queued stale write-back from overwriting what survived.
+          bumpEpoch(entry.id)
+        }
+      })
       await sync()
       return connectorsView()
     },
