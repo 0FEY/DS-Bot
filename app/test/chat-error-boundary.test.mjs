@@ -310,4 +310,122 @@ test('app.js, main.js, chat.js, and composer-area.js wire ErrorBoundaries across
   assert.match(chatSrc, /h\(ChatErrorBoundary,\s*\{\s*name:\s*'transcript'/, 'chat.js wraps Transcript in ChatErrorBoundary')
   assert.match(chatSrc, /h\(ChatErrorBoundary,\s*\{\s*name:\s*'composer'/, 'chat.js wraps ComposerArea in ChatErrorBoundary')
   assert.match(composerSrc, /h\(CardErrorBoundary,/, 'composer-area.js wraps interactive docks in CardErrorBoundary')
+  assert.match(composerSrc, /dock\('queue',\s*h\(MemoDesktopQueueDock,/, 'composer-area.js wraps MemoDesktopQueueDock in dock("queue", ...)')
+
+  const cssSrc = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  const cardErrorRule = cssSrc.match(/^\.dsb-card-error\{[^}]*\}/m)?.[0] ?? ''
+  assert.match(cardErrorRule, /pointer-events:\s*auto/, '.dsb-card-error must set pointer-events: auto so Retry stays clickable inside .dsb-head')
+})
+
+test('CardErrorBoundary resets retryCount after clean recovery so a second independent crash still offers Retry without double-remounting', async () => {
+  const { CardErrorBoundary } = await import('../ui/src/error-boundary.js')
+  installMiniDom()
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+  const origErr = console.error
+  console.error = () => {}
+
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    let shouldThrow = true
+    let mounts = 0
+    function RecoverableDock({ tick }) {
+      React.useEffect(() => {
+        mounts += 1
+      }, [])
+      if (shouldThrow) throw new Error(`transient dock error ${tick}`)
+      return React.createElement('div', { className: 'dock-ok' }, `Dock healthy ${tick}`)
+    }
+
+    // 1. First crash shows Retry.
+    await React.act(async () => {
+      root.render(React.createElement(CardErrorBoundary, { name: 'dock:question', resetKey: 's1' },
+        React.createElement(RecoverableDock, { tick: 1 })))
+    })
+    const firstBtn = container.querySelector('.dsb-card-error')?.querySelector('button')
+    assert.equal(firstBtn?.textContent, 'Retry')
+
+    // 2. Retry succeeds -> child mounts once and retryCount resets cleanly without remounting child again.
+    shouldThrow = false
+    await React.act(async () => { clickEl(firstBtn) })
+    assert.equal(container.querySelector('.dsb-card-error'), null)
+    assert.equal(container.querySelector('.dock-ok')?.textContent, 'Dock healthy 1')
+    assert.equal(mounts, 1, 'resetting retryCount after recovery must not remount the recovered child')
+
+    // 3. Later independent crash on the SAME resetKey must still offer Retry (not Reload window).
+    shouldThrow = true
+    await React.act(async () => {
+      root.render(React.createElement(CardErrorBoundary, { name: 'dock:question', resetKey: 's1' },
+        React.createElement(RecoverableDock, { tick: 2 })))
+    })
+    const secondBtn = container.querySelector('.dsb-card-error')?.querySelector('button')
+    assert.equal(secondBtn?.textContent, 'Retry', 'second independent crash after clean recovery must still offer Retry')
+
+    // 4. If Retry immediately fails again, escalate to Reload window.
+    await React.act(async () => { clickEl(secondBtn) })
+    const reloadBtn = container.querySelector('.dsb-card-error')?.querySelector('button')
+    assert.equal(reloadBtn?.textContent, 'Reload window', 'persistent failure on Retry must escalate to Reload window')
+  } finally {
+    await React.act(async () => { root.unmount() })
+    container.remove()
+    console.error = origErr
+  }
+})
+
+test('ComposerArea isolates a crashing MemoDesktopQueueDock in dock:queue without taking down the Composer', async () => {
+  installMiniDom()
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const { ComposerArea } = await loadBundledUi(`
+    export { ComposerArea } from './app/ui/src/composer-area.js'
+  `)
+
+  const origErr = console.error
+  console.error = () => {}
+
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    const emptyRoster = { bots: [], byId: {}, rooms: [], roomsById: {}, prefs: {}, ready: true }
+    const hooks = {
+      useRoster: sel => sel(emptyRoster),
+      useSessionStatus: sel => sel(new Map()),
+      useSessions: sel => sel({ ids: [], byId: {} }),
+      useUi: sel => sel({}),
+      // Malformed file block (`attachment: null`) crashes QueueDockPresenter/QueueFile while Composer stays healthy.
+      useSessionQueues: sel => sel({
+        's-q': [{ id: 'q1', source: { kind: 'user' }, content: [{ type: 'file', attachment: null }] }],
+      }),
+    }
+    await React.act(async () => {
+      root.render(React.createElement(ComposerArea, {
+        activeSessionId: 's-q',
+        botId: 'b1',
+        isRoom: false,
+        isClassic: false,
+        name: 'Chief',
+        locked: false,
+        waitingForModel: false,
+        readOnly: false,
+        viewingSubagent: false,
+        dmWriting: false,
+        pendingQueue: [],
+        onSend: async () => {},
+        onStop: async () => {},
+        actions: { speech: () => ({}) },
+        hooks,
+      }))
+    })
+    const queueErr = [...container.querySelectorAll('.dsb-card-error')]
+      .find(el => el.getAttribute('data-boundary') === 'dock:queue')
+    assert.ok(queueErr, 'crashing MemoDesktopQueueDock must render isolated dock:queue fallback')
+    assert.ok(container.querySelector('.dsb-composer'), 'Composer must stay mounted when queue dock crashes')
+    assert.ok(container.querySelector('textarea'), 'Composer textarea must stay interactive when queue dock crashes')
+  } finally {
+    await React.act(async () => { root.unmount() })
+    container.remove()
+    console.error = origErr
+  }
 })

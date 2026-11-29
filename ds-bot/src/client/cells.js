@@ -652,7 +652,8 @@ export function GroupMessage({ bot, text, texts = [text], files = [], openFile, 
   // its public chat keeps going in a new Session, while its room id stays the same.
   const quoteSession = sessionId ?? room?.sessionId ?? room?.id
   const visibleTexts = (Array.isArray(texts) ? texts : []).filter(entry => entry !== '' && entry !== undefined)
-  const fileList = presentedFiles(files)
+  const safeFiles = Array.isArray(files) ? files.filter(file => file !== null && typeof file === 'object') : []
+  const fileList = presentedFiles(safeFiles).filter(file => file !== null && typeof file === 'object')
   const filesOnly = visibleTexts.length === 0 && fileList.length > 0
   const fileCards = fileList.length > 0 ? h(PresentedFiles, { files: fileList, openFile, actions }) : null
   return h('div', { ref, className: 'bt-group-msg', 'data-bot-id': safeBot.id, ...messageAnchor(anchorSessionId, turn, 'response', messageId) },
@@ -1135,11 +1136,11 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
           claimedKeys: claimedPostKeys,
         })
         : null
-      return h(MemoGroupMessage, {
+      return cardBoundary('post', h(MemoGroupMessage, {
         key, bot: poster, text: row.file ? stripLongNote(row.text) : row.text, texts: row.texts, files: row.presented ?? row.files, openFile, room: roster?.roomsById?.[sessionId], sessionId, roster, actions,
         msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, time: row.time, duration: row.duration, claims: row.claims, changes: row.changes, useUi: hasUi ? useUi : undefined,
         whole: stableWhole(row, actions), locale, anchorSessionId: row.sessionId, turn: row.turn, messageId: row.messageId,
-      })
+      }))
     }
     case 'relay': {
       // A round notice from a group_relay result on an earlier part, the row the

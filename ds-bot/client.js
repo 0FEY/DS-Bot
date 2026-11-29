@@ -51953,7 +51953,8 @@ function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile,
   const took = Number.isFinite(duration) && duration >= 1e3 ? elapsedLabel(duration) : void 0;
   const quoteSession = sessionId ?? room2?.sessionId ?? room2?.id;
   const visibleTexts = (Array.isArray(texts2) ? texts2 : []).filter((entry) => entry !== "" && entry !== void 0);
-  const fileList = presentedFiles(files);
+  const safeFiles = Array.isArray(files) ? files.filter((file) => file !== null && typeof file === "object") : [];
+  const fileList = presentedFiles(safeFiles).filter((file) => file !== null && typeof file === "object");
   const filesOnly = visibleTexts.length === 0 && fileList.length > 0;
   const fileCards = fileList.length > 0 ? (0, import_react40.createElement)(PresentedFiles, { files: fileList, openFile, actions }) : null;
   return (0, import_react40.createElement)(
@@ -52418,7 +52419,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
         time: row.time,
         claimedKeys: claimedPostKeys
       }) : null;
-      return (0, import_react40.createElement)(MemoGroupMessage, {
+      return cardBoundary("post", (0, import_react40.createElement)(MemoGroupMessage, {
         key,
         bot: poster,
         text: row.file ? stripLongNote(row.text) : row.text,
@@ -52441,7 +52442,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
         anchorSessionId: row.sessionId,
         turn: row.turn,
         messageId: row.messageId
-      });
+      }));
     }
     case "relay": {
       const reply = row.reply;

@@ -337,3 +337,59 @@ test('ChatRows isolates a throwing card row while sibling message rows keep rend
     actions: {},
   })))
 })
+
+test('GroupMessage filters null/non-object files safely and ChatRows isolates throwing group post rows', () => {
+  const { react, render } = createRuntime()
+  const { ChatRows, GroupMessage, clearClientErrors } = loadModule(react)
+  clearClientErrors()
+
+  const roster = {
+    bots: [{ id: 'b1', name: 'Chief', color: 'blue' }],
+    byId: { b1: { id: 'b1', name: 'Chief', color: 'blue' } },
+    rooms: [{ id: 'g1', name: 'Group', members: ['b1'] }],
+    roomsById: { g1: { id: 'g1', name: 'Group', members: ['b1'] } },
+    prefs: {},
+    exchangeTurns: {},
+  }
+
+  // GroupMessage with null / non-object entries in `files` must not throw.
+  const safePost = render(react.createElement(GroupMessage, {
+    bot: roster.byId.b1,
+    text: 'Shared files',
+    files: [null, undefined, 'not-an-object', { path: 'docs/report.md' }],
+    room: roster.roomsById.g1,
+    sessionId: 'g1',
+    roster,
+    actions: {},
+  }))
+  assert.match(textOf(safePost), /Shared files/)
+  assert.match(textOf(safePost), /report\.md/)
+
+  assert.doesNotThrow(() => render(react.createElement(GroupMessage, {
+    bot: roster.byId.b1,
+    text: 'Null-only files',
+    files: [null],
+    room: roster.roomsById.g1,
+    sessionId: 'g1',
+    roster,
+    actions: {},
+  })))
+
+  // Poisoned `claims` getter throws inside GroupMessage; ChatRows must isolate only that `post` row.
+  const brokenClaims = {}
+  Object.defineProperty(brokenClaims, 'missingFiles', {
+    get() { throw new Error('corrupted post claims') },
+    enumerable: true,
+  })
+  const items = [
+    { kind: 'post', botId: 'b1', text: 'Healthy null-file post', files: [null], time: 1000 },
+    { kind: 'post', botId: 'b1', text: 'Crashing post', claims: brokenClaims, time: 2000 },
+    { kind: 'post', botId: 'b1', text: 'Healthy post after crash', time: 3000 },
+  ]
+  const tree = render(react.createElement(ChatRows, { items, sessionId: 'g1', roster, actions: {} }))
+  const fallbacks = collect(tree, isCardErrorRoot)
+  assert.equal(fallbacks.length, 1, 'only the throwing group post degrades to a card error fallback')
+  assert.equal(fallbacks[0].props['data-boundary'], 'post')
+  assert.match(textOf(tree), /Healthy null-file post/)
+  assert.match(textOf(tree), /Healthy post after crash/)
+})

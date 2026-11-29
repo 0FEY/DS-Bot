@@ -1723,7 +1723,7 @@ export const ComposerArea = memo(function ComposerArea({
     !isRoom && !viewingSubagent ? dock('classic-question', h(MemoClassicQuestionDock, { sessionId: activeSessionId, useUserQuestions, useRoster: hooks.useRoster, useConnection: hooks.useConnection, actions, readOnly })) : null,
     !isRoom && !viewingSubagent && typeof actions.turnFacts === 'function' && typeof actions.watchTurns === 'function' ? dock('btw', h(MemoBtwDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions })) : null,
     !isRoom && !viewingSubagent && typeof actions.turnFacts === 'function' && typeof actions.watchTurns === 'function' ? dock('learning', h(MemoLearningDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions })) : null,
-    !viewingSubagent ? h(MemoDesktopQueueDock, {
+    !viewingSubagent ? dock('queue', h(MemoDesktopQueueDock, {
       sessionId: activeSessionId,
       running,
       readOnly,
@@ -1732,7 +1732,7 @@ export const ComposerArea = memo(function ComposerArea({
       actions,
       classic: isClassic,
       onWithdraw,
-    }) : null,
+    })) : null,
     viewingSubagent
       ? h(MemoSubagentReadOnlyBar, { onBack: popSubagent })
       : h(Composer, {

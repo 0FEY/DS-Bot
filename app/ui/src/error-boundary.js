@@ -15,6 +15,7 @@ export class ChatErrorBoundary extends Component {
       failed: false,
       resetKey: props?.resetKey,
       retryCount: 0,
+      remountNonce: 0,
       reloadNotice: null,
     }
   }
@@ -30,6 +31,15 @@ export class ChatErrorBoundary extends Component {
       resetKey: props?.resetKey,
       retryCount: 0,
       reloadNotice: null,
+    }
+  }
+
+  componentDidUpdate() {
+    // Once a recovered child commits cleanly, clear the per-incident retry counter while
+    // keeping `remountNonce` unchanged so a later independent crash still offers in-place Retry
+    // without remounting the healthy child.
+    if (!this.state.failed && (this.state.retryCount ?? 0) > 0) {
+      this.setState({ retryCount: 0 })
     }
   }
 
@@ -59,6 +69,7 @@ export class ChatErrorBoundary extends Component {
     this.setState(prev => ({
       failed: false,
       retryCount: (prev?.retryCount ?? 0) + 1,
+      remountNonce: (prev?.remountNonce ?? 0) + 1,
       reloadNotice: null,
     }))
   }
@@ -75,8 +86,8 @@ export class ChatErrorBoundary extends Component {
 
   render() {
     if (!this.state.failed) {
-      return this.state.retryCount > 0
-        ? h(Fragment, { key: this.state.retryCount }, this.props.children)
+      return (this.state.remountNonce ?? 0) > 0
+        ? h(Fragment, { key: this.state.remountNonce }, this.props.children)
         : this.props.children
     }
     const variant = this.props?.variant ?? 'pane'
