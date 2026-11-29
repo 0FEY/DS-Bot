@@ -44314,7 +44314,6 @@ function ModelMenu(props) {
 }
 function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact: compact2 = false, disabled = false, align = "right", onPick, onPickEffort, withEfforts = true, fallbackModel, portalRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(wide ? 260 : 240, align);
-  const portal = shownPlace && (portalRef ? portalRef.current : document.body);
   const picker = useModelPicker({ bot, roster, actions, run: run2, onPick, onPickEffort, withEfforts, fallbackModel });
   const { manage, hasEfforts } = picker;
   const hasModels = picker.models.length > 0;
@@ -44345,7 +44344,7 @@ function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact
     import_react22.Fragment,
     null,
     modelTrigger(picker, { wide, compact: compact2, disabled, button, isOpen, onClick: toggle }),
-    portal ? (0, import_react_dom2.createPortal)((0, import_react22.createElement)(
+    shownPlace ? (0, import_react_dom2.createPortal)((0, import_react22.createElement)(
       "div",
       { ref: menu, className: `bt-menu bt-model-menu${shownPlace.bottom !== void 0 ? " bt-menu-up" : ""}`, "data-wide": wide || void 0, role: "menu", "aria-label": modelMenuLabel(bot), style: shownPlace, "data-leaving": leaving || void 0 },
       modelSearch(picker, menu),
@@ -44357,7 +44356,7 @@ function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact
         hasEfforts && manage ? (0, import_react22.createElement)("div", { className: "bt-menu-sep", role: "separator" }) : null,
         manage ? manageButton(manage, close) : null
       ) : null
-    ), portal) : null
+    ), portalRef?.current ?? document.body) : null
   );
 }
 function InlineModelMenu({ bot, roster, actions, run: run2, wide = false, onPick, onPickEffort, withEfforts = true }) {
@@ -44788,7 +44787,6 @@ function presetRow(row, current2, pick2) {
 }
 function AgentPresetMenu({ value, presets = null, error = "", onRefresh, onPick, wide = false, disabled = false, portalRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu();
-  const portal = shownPlace && (portalRef ? portalRef.current : document.body);
   const state = presetState(value, presets);
   const rows2 = presetRows(value, presets);
   const current2 = state.id;
@@ -44850,7 +44848,7 @@ function AgentPresetMenu({ value, presets = null, error = "", onRefresh, onPick,
       ),
       (0, import_react23.createElement)(Caret)
     ),
-    portal ? (0, import_react_dom3.createPortal)(node, portal) : null
+    shownPlace ? (0, import_react_dom3.createPortal)(node, portalRef?.current ?? document.body) : null
   );
 }
 var AGENT_PRESET_CSS = `

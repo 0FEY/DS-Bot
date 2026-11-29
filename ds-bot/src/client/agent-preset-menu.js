@@ -46,7 +46,6 @@ function presetRow(row, current, pick) {
 // no longer serves stays visible as missing, and the default clears it.
 export function AgentPresetMenu({ value, presets = null, error = '', onRefresh, onPick, wide = false, disabled = false, portalRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu()
-  const portal = shownPlace && (portalRef ? portalRef.current : document.body)
   const state = presetState(value, presets)
   const rows = presetRows(value, presets)
   const current = state.id
@@ -82,7 +81,7 @@ export function AgentPresetMenu({ value, presets = null, error = '', onRefresh, 
       h('span', { className: 'bt-model-name' }, state.name),
       state.id === null ? null : h('span', { className: 'bt-model-provider' }, state.description ?? state.id)),
     h(Caret)),
-    portal ? createPortal(node, portal) : null)
+    shownPlace ? createPortal(node, portalRef?.current ?? document.body) : null)
 }
 
 export const AGENT_PRESET_CSS = `
