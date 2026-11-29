@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
 import { PROBE_FORCE_KILL_AFTER_MS, cleanEnv, findEngineExecutable, launchOf, probeEnv, runProbeCommand, spawnAgent, terminateChild } from './discover.js'
-import { acpMode } from './engines.js'
+import { EFFORT_ORDER, acpMode, isMetaToolCall, sortEfforts } from './engines.js'
 
 const CLIENT = { name: 'ds-bot', version: '1' }
 // DS Bot's loopback MCP server, which carries the Bot's team tools.
@@ -34,8 +34,7 @@ export function stdioBridgePath(source = BUNDLED_MCP_STDIO) {
   return target
 }
 
-const EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
-const EFFORT_NAMES = { off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' }
+const EFFORT_NAMES = { off: 'Off', none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' }
 const TOOL_CALL_CACHE_MAX = 100
 const REPORTED_TOOL_CALLS_MAX = 1_000
 
@@ -45,6 +44,8 @@ const REPORTED_TOOL_CALLS_MAX = 1_000
 // {type:'done',reason,usage?} | {type:'error',error} | {type:'usage',usage} |
 // {type:'context',used?,size?} (how full the CLI's own context is) |
 // {type:'compaction',status:'started'|'completed'|'failed'}
+const modeRefused = (name, preset) => Object.assign(new Error(`${name} did not switch to a ${preset} mode, so the turn did not start. Pick a permission preset for this Session.`), { code: 'LOCAL_AGENT_MODE' })
+
 export class AcpEngine {
   constructor(route, engine, { findExecutable, defaultEfforts = new Map(), sessionEfforts, cancelAckTimeoutMs = CANCEL_ACK_TIMEOUT_MS, onListedUpdate, catalog } = {}) {
     this.route = route
@@ -264,6 +265,7 @@ export class AcpEngine {
     }
     const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId)
     if (session === undefined) return
+    this.noteMode(session, method, params?.update)
     if (session.promptTurn?.cancelled) return
     // Devin CLI 3000.12 reports its compaction this way, not as compaction_update.
     if (method === '_cognition.ai/compaction') {
@@ -293,6 +295,12 @@ export class AcpEngine {
         const call = mergeCall(known, update)
         const alreadyFailed = id !== undefined && (known?.status === 'failed' || session.failedToolCalls.has(id))
         const terminal = update.status === 'completed' || update.status === 'failed'
+        if (id !== undefined && session.promptTurn !== undefined) {
+          if (terminal) {
+            session.promptTurn.openToolCalls.delete(id)
+            session.promptTurn.closedToolCalls.add(id)
+          } else if (!session.promptTurn.closedToolCalls.has(id)) session.promptTurn.openToolCalls.add(id)
+        }
         if (id !== undefined) {
           if (terminal) {
             session.toolCalls.delete(id)
@@ -323,19 +331,32 @@ export class AcpEngine {
             session.reportedToolCalls.delete(session.reportedToolCalls.values().next().value)
           }
         }
+        // The CLI's own discovery plumbing (search_tool/use_tool and friends) is
+        // noise in the user's chat: demoted to a transient status unless it fails,
+        // which stays an activity line as a diagnostic.
+        const meta = !team && isMetaToolCall(call)
         if (!reported) {
           if (update.status === 'failed' && !alreadyFailed) {
             markReported()
             session.push({ type: 'activity', text: `▸ ${described} — failed`, failed: true, ...(team ? { team: true } : {}) })
           } else if (id === undefined || !isAnonymousMcpPlaceholder(call)) {
             markReported()
-            session.push({ type: 'activity', text: `▸ ${described}`, ...(team ? { team: true } : {}) })
+            // A demoted meta call gets a generic transient: its described line still
+            // names the query and target, which is exactly the leak this demotion
+            // exists to hide. Failures above keep the real line as the diagnostic.
+            session.push({ type: meta ? 'status' : 'activity', text: meta ? 'Working…' : `▸ ${described}`, ...(team ? { team: true } : {}) })
           }
         } else if (update.status === 'failed' && !alreadyFailed) {
           session.push({ type: 'activity', text: `▸ ${described} — failed`, failed: true, ...(team ? { team: true } : {}) })
         } else if (update.status !== 'completed' && known !== undefined && described !== describeCall(known)) {
-          session.push({ type: 'status', text: described, ...(team ? { team: true } : {}) })
+          // A follow-up update can complete the call's input (the query arrives
+          // with the second in_progress, not the first). A meta call's refresh
+          // stays generic for the same reason its first line is.
+          session.push({ type: 'status', text: meta ? 'Working…' : described, ...(team ? { team: true } : {}) })
         }
+        // The CLI can resume thinking without another activity event; once the
+        // last tracked call ends, the live indicator must stop naming that call.
+        if (terminal && known !== undefined && session.toolCalls.size === 0) session.push({ type: 'idle' })
         break
       }
       case 'plan':
@@ -555,7 +576,15 @@ export class AcpEngine {
       session.models = listed.models
       // The preset maps to a mode only once the agent has listed its own.
       const mode = acpMode(preset, session.modes, this.engine.modes)
-      if (mode !== undefined) await this.setOption(session, 'mode', mode).catch(() => {})
+      session.modeId = configOptionsOf(reply?.configOptions ?? [], 'mode')?.currentValue ?? reply?.modes?.currentModeId
+      const applied = mode !== undefined && await this.setOption(session, 'mode', mode, { strict: true }).then(() => session.modeId === mode, () => false)
+      session.requiredPreset = openArgs.requiredPreset
+      // A required mode the agent does not take fails the turn: its own mode may
+      // allow more than the Session does.
+      if (openArgs.requiredPreset?.() !== undefined && !applied) {
+        if (this.caps.close) await peer.request('session/close', { sessionId: session.acpSessionId }, { timeout: 15_000 }).catch(() => {})
+        throw modeRefused(this.engine.name, preset)
+      }
       // A model the agent does not take fails the turn: going on would answer with a
       // model the user did not pick.
       const modelKey = model !== undefined && model !== 'default' ? model : ''
@@ -588,18 +617,23 @@ export class AcpEngine {
     }
   }
 
-  async setOption(session, category, value) {
+  async setOption(session, category, value, { strict = false } = {}) {
     const worker = this.workerOf(session)
-    if (worker !== undefined && worker !== this) return worker.setOption(session, category, value)
+    if (worker !== undefined && worker !== this) return worker.setOption(session, category, value, { strict })
     const peer = await this.ensure()
+    // A bare acknowledgement counts only if no mode notice came since this request went out.
+    const onReplySince = (notices = session.modeNotices ?? 0) => (result, error) => {
+      if (error === undefined) this.modeFromReply(session, result, category === 'mode' && (session.modeNotices ?? 0) === notices ? value : undefined)
+    }
+    const onReply = onReplySince()
     const option = configOptionsOf(session.configOptions ?? [], category)
     if (category === 'model' && option === undefined && !this.hasModelConfig && (session.models?.length ?? 0) > 0) {
-      await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000 })
+      await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000, onReply })
       return
     }
     try {
       const configId = option?.id ?? category
-      const reply = await peer.request('session/set_config_option', { sessionId: session.acpSessionId, configId, value }, { timeout: 15_000 })
+      const reply = await peer.request('session/set_config_option', { sessionId: session.acpSessionId, configId, value }, { timeout: 15_000, onReply })
       if (Array.isArray(reply?.configOptions)) {
         session.configOptions = reply.configOptions
         this.remember(reply)
@@ -608,11 +642,52 @@ export class AcpEngine {
     } catch (error) {
       // Agents from before configOptions take model or mode via the legacy request.
       if (category === 'model' && option === undefined && !this.hasModelConfig) {
-        await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000 })
+        await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000, onReply })
         return
       }
       if (category !== 'mode') throw error
-      await peer.request('session/set_mode', { sessionId: session.acpSessionId, modeId: value }, { timeout: 15_000 }).catch(() => {})
+      await peer.request('session/set_mode', { sessionId: session.acpSessionId, modeId: value }, { timeout: 15_000, onReply: onReplySince() }).catch((modeError) => { if (strict) throw modeError })
+    }
+  }
+
+  // The CLI may switch its own mode mid-session: a Session that requires one gets it
+  // back before every prompt; the send site checks it held.
+  async holdMode(session) {
+    for (let attempt = 0; attempt < 2 && !this.modeHeld(session); attempt++) {
+      const mode = acpMode(session.requiredPreset(), session.modes, this.engine.modes)
+      if (mode === undefined) break
+      await this.setOption(session, 'mode', mode, { strict: true }).catch(() => {})
+    }
+  }
+
+  modeHeld(session) {
+    const required = session.requiredPreset?.()
+    return required === undefined || (session.modeId !== undefined && acpMode(required, [session.modeId], this.engine.modes) !== undefined)
+  }
+
+  // Replies and notices set the mode in the order they arrive. A reply that names
+  // the mode is newest; a bare acknowledgement counts only when no notice came
+  // since the switch was asked for.
+  modeFromReply(session, result, asked) {
+    const reported = configOptionsOf(Array.isArray(result?.configOptions) ? result.configOptions : [], 'mode')?.currentValue
+    if (reported !== undefined || asked !== undefined) this.setModeId(session, reported ?? asked)
+  }
+
+  // Mode notices count even after a cancel: the next prompt checks what they report.
+  noteMode(session, method, update) {
+    if (method !== 'session/update') return
+    const option = update?.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions) ? configOptionsOf(update.configOptions, 'mode') : undefined
+    if (option === undefined && update?.sessionUpdate !== 'current_mode_update') return
+    session.modeNotices = (session.modeNotices ?? 0) + 1
+    this.setModeId(session, option === undefined ? update.currentModeId : option.currentValue)
+  }
+
+  setModeId(session, modeId) {
+    session.modeId = modeId
+    // A CLI that leaves a required mode mid-turn has the turn stopped, not run on.
+    if (session.running && session.promptTurn?.cancelled !== true && session.promptTurn?.replied !== true && !this.modeHeld(session)) {
+      session.push({ type: 'error', error: modeRefused(this.engine.name, session.requiredPreset()) })
+      this.cancel(session)
     }
   }
 
@@ -669,7 +744,10 @@ export class AcpEngine {
         session.push({ type: 'effort', defaultEffort: session.defaultEffort, effort: undefined })
       }
     }
+    await this.holdMode(session)
     signal?.throwIfAborted()
+    // Checked here, with nothing awaited before the send: the mode is the one it goes out in.
+    if (!this.modeHeld(session)) throw modeRefused(this.engine.name, session.requiredPreset())
     const turn = session.promptTurn = {
       cancelled: false,
       controller: new AbortController(),
@@ -677,11 +755,13 @@ export class AcpEngine {
       steps: 0,
       lastUsed: undefined,
       sawStepWork: false,
+      openToolCalls: new Set(),
+      closedToolCalls: new Set(),
     }
     const onAbort = () => { turn.cancelled = true }
     signal?.addEventListener('abort', onAbort, { once: true })
     session.running = true
-    const reply = session.pendingPrompt = peer.request('session/prompt', { sessionId: session.acpSessionId, prompt: acpPrompt(blocks) }, { signal: turn.controller.signal, timeout: 0 })
+    const reply = session.pendingPrompt = peer.request('session/prompt', { sessionId: session.acpSessionId, prompt: acpPrompt(blocks) }, { signal: turn.controller.signal, timeout: 0, onReply: () => { turn.replied = true } })
     reply.then(
       (result) => {
         if (turn.cancelled) return
@@ -705,6 +785,12 @@ export class AcpEngine {
 
   canSteer(session) {
     return session.running === true
+  }
+
+  // A tool call of the running prompt has started and not yet completed or failed.
+  toolRunning(session) {
+    const turn = session?.promptTurn
+    return session?.running === true && turn !== undefined && !turn.cancelled && turn.openToolCalls.size > 0
   }
 
   // The agent's own compaction, through the command it lists for it. False when it
@@ -1085,12 +1171,37 @@ export function modelsFromProbe(probe) {
   const configIds = new Set(configBases.map(base => base.id))
   const variantMode = configBases.some(base => groups.has(base.id))
   if (!variantMode) {
-    // No evidence this CLI publishes one id per level: every model serves the
-    // thinking levels the config lists, like before variant-aware parsing.
+    // No evidence this CLI publishes one id per level. A model's own level list
+    // wins over the session-wide one — Grok's availableModels carry
+    // `_meta.reasoningEfforts` (descending, and per model: grok-4.5 has no xhigh),
+    // which the shared option cannot say. An explicit empty list is evidence the
+    // model has no levels; only a missing list may use the shared option. Whatever
+    // the source, the list is normalized weak-to-strong: the CLI's own order is
+    // never trusted.
+    const ownLevelsOf = (model) => {
+      const own = entries.find(entry => entry.id === model.id)?.entry?._meta?.reasoningEfforts
+      if (!Array.isArray(own)) return undefined
+      const efforts = sortEfforts(own.map((entry) => {
+        const raw = typeof entry === 'string' ? entry : (entry?.id ?? entry?.value ?? entry?.name)
+        const id = String(raw ?? '').trim()
+        const label = typeof entry === 'string' ? id : String(entry?.name ?? entry?.label ?? raw ?? '').trim()
+        return {
+          id,
+          name: label || id,
+          ...(typeof entry === 'object' && entry?.description ? { description: String(entry.description) } : {}),
+        }
+      }).filter(entry => entry.id !== ''))
+      return efforts.length > 0 ? efforts : null
+    }
+    const shared = sortEfforts(thoughtOptions)
     const baseModels = configBases.length > 0
       ? configBases
       : entries.map(({ entry, id }) => ({ id, name: String(entry.name ?? id) }))
-    return baseModels.map(model => (thoughtOptions.length > 0 ? { ...model, reasoning: { efforts: thoughtOptions } } : model))
+    return baseModels.map((model) => {
+      const own = ownLevelsOf(model)
+      const efforts = own === undefined ? (shared.length > 0 ? shared : undefined) : own ?? undefined
+      return efforts === undefined ? model : { ...model, reasoning: { efforts } }
+    })
   }
 
   const consumed = new Set()

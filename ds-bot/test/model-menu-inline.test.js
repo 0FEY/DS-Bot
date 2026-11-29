@@ -66,7 +66,12 @@ function mount(Component, firstProps) {
 
 const listeners = []
 const resizeObservers = []
+class Element {
+  constructor(parent) { this.parent = parent }
+  contains(node) { return node === this || Boolean(node?.parent && this.contains(node.parent)) }
+}
 const sandbox = {
+  Element,
   ResizeObserver: class {
     constructor(update) { this.update = update; resizeObservers.push(this) }
     observe(element) { this.element = element }
@@ -405,6 +410,49 @@ test('a menu that is not inline stays a popup with no slider under its trigger',
   assert.equal(nodes(popup.tree, node => node.props.className === 'bt-model-trigger').length, 1)
 })
 
+test('background and menu scrolls preserve the popup search; trigger ancestor and page scrolls close it', (t) => {
+  const model = { ref: 'official/flash', provider: 'official', name: 'DeepSeek Flash' }
+  const { type, props } = ModelMenu({ bot: { id: 'new-bot', name: 'New Bot' }, roster: { models: [model] }, actions: {} })
+  const popup = mount(type, props)
+  const form = new Element()
+  const trigger = () => popup.tree.children[0]
+  const menu = () => nodes(popup.tree, node => node.props.role === 'menu')[0]
+  const search = () => nodes(menu(), node => node.props.type === 'search')[0]
+  const open = () => {
+    trigger().props.onClick()
+    assert.equal(trigger().props['aria-expanded'], true)
+  }
+  const scroll = target => listeners.findLast(entry => entry.name === 'scroll' && entry.capture === true).fn({ target })
+  sandbox.document.scrollingElement = new Element()
+  t.after(() => {
+    popup.unmount()
+    sandbox.document.activeElement = null
+    delete sandbox.document.scrollingElement
+  })
+
+  trigger().props.ref.current = Object.assign(new Element(form), {
+    getBoundingClientRect: () => ({ top: 60, bottom: 92, right: 300, width: 160 }),
+  })
+  open()
+  const portal = new Element()
+  menu().props.ref.current = portal
+  const field = new Element(portal)
+  sandbox.document.activeElement = field
+  search().props.onChange({ target: { value: 'flash' } })
+  for (const target of [new Element(), new Element(portal), sandbox.window]) {
+    scroll(target)
+    assert.equal(trigger().props['aria-expanded'], true)
+    assert.equal(search().props.value, 'flash')
+    assert.equal(sandbox.document.activeElement, field)
+  }
+
+  for (const target of [form, sandbox.document, sandbox.document.scrollingElement]) {
+    scroll(target)
+    assert.equal(trigger().props['aria-expanded'], false)
+    if (target !== sandbox.document.scrollingElement) open()
+  }
+})
+
 test('the popup can open before models load, then focus a model row from search', () => {
   listeners.length = 0
   let refreshed = 0
@@ -436,6 +484,9 @@ test('the popup can open before models load, then focus a model row from search'
 test('wide select triggers fill stacked drawer and form fields while keeping settings controls capped', () => {
   assert.match(MODEL_CSS, /\.bt-model-trigger\[data-wide\]\{[^}]*max-width:min\(340px,100%\)/)
   assert.match(MODEL_CSS, /:is\(\.bt-drawer-model,\.bt-field\)\s+\.bt-model-trigger\[data-wide\]\{width:100%;max-width:100%\}/)
+  assert.match(MODEL_CSS, /\.bt-model-effort\{padding:10px 0 6px\}/)
+  assert.match(MODEL_CSS, /\.bt-model-effort \.bt-effort-bar\{padding:0\}/)
+  assert.match(MODEL_CSS, /\.bt-effort-track:focus-visible\{outline:2px solid var\(--bt-accent\);outline-offset:-2px\}/)
 })
 
 test('reopening the model picker clears stale effortCache entries (empty and non-empty) and requeries efforts', async () => {
