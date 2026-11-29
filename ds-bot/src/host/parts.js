@@ -20,7 +20,7 @@ import { openTurnAt } from './btw.js'
 import { AUTO_SWITCH_RESUME_LIMIT, HANDOFF_ACK, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isSilentTurnText, LOCAL_AGENT_SESSION_LOST_LIMIT, REPLY_KIND, SOURCE_KIND } from './constants.js'
 import { BLOCKING_CODES, PAUSED_CODES } from './turns.js'
 import { DEFAULT_BYTES_PER_TOKEN, computeHandoffBudget, countMessageAttachments, fitHandoffHistory, measureMessagesBytes, utf8Bytes } from './handoff-budget.js'
-import { isContextOnlyMessage, isContextOnlySource, isSilentBotSource } from './context-messages.js'
+import { FORWARDED_UNKNOWN_SOURCE_KIND, isContextOnlyMessage, isContextOnlySource, isSilentBotSource } from './context-messages.js'
 import { buildCheckpointPack, extractToolTrail, toolArgSummary as summarizeToolArg } from './context-pack.js'
 import { install as ensureContextRuntime } from './context-runtime.js'
 import { assembleLlmStream } from './models.js'
@@ -1805,6 +1805,24 @@ export function install(rt) {
 
   const prunerOf = agent => ctx.get?.('agentPresets')?.serviceFor?.(agent, 'toolResultPruner') ?? ctx.get?.('toolResultPruner')
 
+  // Whether the Session currently has an open turn. The Session-format reader rejects a
+  // tool/result replacement recorded outside one ("tool/result is outside an open turn"),
+  // and that rejection makes the whole log unloadable with no way to heal it — so pruning
+  // may only write its replacement events while a turn is open. Fail closed: when the
+  // agents registry cannot answer, treat the turn as closed and prune nothing.
+  const turnIsOpen = session => {
+    if (session === undefined) return false
+    const agents = ctx.get?.('agents')
+    if (typeof agents?.turnBoundaryOf !== 'function') return false
+    let boundary
+    try {
+      boundary = agents.turnBoundaryOf(session)
+    } catch {
+      return false
+    }
+    return boundary?.openTurnStartSeq !== null && boundary?.openTurnStartSeq !== undefined
+  }
+
   // Sequence boundary of the active turn's start so mid-turn pruning protects every
   // tool output produced in this turn — including ones before a mid-turn steer or
   // runtime-context user/message. Falls back to the last waking user/message only
@@ -1912,6 +1930,11 @@ export function install(rt) {
     const pruner = prunerOf(agent)
     if (typeof pruner?.pruneSession !== 'function') return { pruned: 0 }
     const run = async () => {
+      // A replacement recorded outside an open turn corrupts the whole log (see
+      // turnIsOpen): an idle pass defers instead, and a later turn's pre-step reclaims it
+      // once that turn grows past the mid-turn soft line. This guard covers the
+      // closed-turn path only; `inTurn` callers already run inside one.
+      if (!inTurn && !turnIsOpen(agent.session)) return { pruned: 0, deferred: true }
       const before = tokensOf(agent.session)
       let count = 0
       let charsRemoved = 0
@@ -2407,6 +2430,25 @@ export function install(rt) {
     return { seenTransferIds, seenExchangeIds }
   }
 
+  const isPlainSource = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+  const hasValidV4SourceKind = source => isPlainSource(source)
+    && typeof source.kind === 'string'
+    && source.kind.trim() !== ''
+    && source.kind !== 'plugin'
+  const forwardedSourceOf = (message, key) => {
+    const raw = message?.source
+    // DSH v4 rejects user/message events without a producer-owned source.kind (#2009),
+    // including blank strings and the retired 'plugin' wrapper. Fall back to a non-user,
+    // context-only DS Bot kind so unknown/sourceless messages stay non-waking and are
+    // never escalated into human user prompts.
+    const base = hasValidV4SourceKind(raw)
+      ? raw
+      : { ...(isPlainSource(raw) ? raw : {}), kind: FORWARDED_UNKNOWN_SOURCE_KIND }
+    return key !== undefined && base.transferId === undefined
+      ? { ...base, transferId: key }
+      : base
+  }
+
   // Input for an earlier part goes on in the current one: a browser may still show the
   // old part, and a turn stopped for a switch hands on what it claimed.
   async function forward(owner, messages, target = currentOf(owner)) {
@@ -2433,10 +2475,8 @@ export function install(rt) {
         flushNeeded = true
         continue
       }
-      const source = message.source
-        ? { ...message.source, ...(key !== undefined && message.source.transferId === undefined ? { transferId: key } : {}) }
-        : (key !== undefined ? { transferId: key } : undefined)
-      const copy = createUserMessage({ content: message.content, ...(source ? { source } : {}) })
+      const source = forwardedSourceOf(message, key)
+      const copy = createUserMessage({ content: message.content, source })
       if (isSilentRelay(message)) {
         if (rt.injectSilent ? rt.injectSilent(target, copy, agent) : (agent.inject(copy), true)) flushNeeded = true
       } else if (isWakingSource(message.source)) {
@@ -4056,21 +4096,19 @@ export function install(rt) {
       // prefix cache intact so writeNote / writeCheckpoint run on the hot KV prefix.
       const pruner = prunerOf(agent)
       const dry = pruner === undefined ? { count: 0, saved: 0 } : estimatePrunableSavings(agent.session, pruner)
-      const shouldPruneFirst = pruner !== undefined && (dry === undefined || (dry.count > 0 && tokens - dry.saved < lines.check))
-      if (shouldPruneFirst) {
-        const pruned = await pruneToolResults(agent, { inTurn: false })
-        if (pruned.busy === true) return
-        if (pruned.pruned > 0) {
-          const afterPrune = tokensOf(agent.session)
-          if (afterPrune !== undefined && afterPrune < lines.check) {
-            midTurnCondensed.delete(agent.id)
-            partBase.set(agent.id, afterPrune)
-            return
-          }
-        }
-      } else if (!await tryMaintenanceIdle(agent)) {
+      // Defer only when the dry run positively says pruning alone would land below the line:
+      // an unknown saving is not that promise, and treating it as one would skip every idle
+      // maintenance pass for a part this check cannot measure.
+      const prunableOnly = pruner !== undefined && dry !== undefined && dry.count > 0 && tokens - dry.saved < lines.check
+      if (prunableOnly) {
+        // Pruning alone may land below the line, but its replacement records may only be
+        // written inside an open turn (see turnIsOpen): leave the history alone here and let
+        // a later turn's pre-step reclaim it once that turn grows past the mid-turn soft
+        // line. Still no LLM pass for a size pruning covers.
+        ctx.logger.info('ds-bot: deferring tool-result pruning for %s to its next turn (%d tokens at the check line %d)', agent.id, tokens, lines.check)
         return
       }
+      if (!await tryMaintenanceIdle(agent)) return
       if (!isAgentIdle(agent)) return
       midTurnCondensed.delete(agent.id)
       if (engineOf(agent) === undefined && !await canMakeRoom(agent)) {
