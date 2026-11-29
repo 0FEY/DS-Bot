@@ -1,7 +1,7 @@
 // The first-run import: a copy of the Bot team in the user's own DSH home. It only reads there.
 import { execFileSync } from 'node:child_process'
 import { homedir, hostname } from 'node:os'
-import { basename, dirname, join, relative, resolve } from 'node:path'
+import { join, relative, resolve, win32 } from 'node:path'
 import { parseSessionFormatLogFilename } from '@deepseek-ai/dsh-session-format'
 import { sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
 import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
@@ -11,7 +11,7 @@ import { copyTree, disk, within } from './copy-tree.mjs'
 
 export { within }
 
-const { closeSync, existsSync, openSync, readdirSync, readFileSync, statSync } = disk
+const { existsSync, readdirSync, readFileSync, statSync } = disk
 const { chmod, cp, lstat, mkdir, readdir, readFile, rename, rm, writeFile } = disk.promises
 
 // The rows of a profile patch that hold model settings: DeepSeek's API and account, other
@@ -87,10 +87,12 @@ function modelProfiles(from) {
  * (`pidStart`) is still in use when the pid is alive and the identity matches — the heartbeat only
  * stopped because the process cannot run (heavy load, a machine just woken), and the import must
  * not copy a team its owner still writes. An identity that does not match means the pid was reused
- * after the holder died, and the lock is free. A lock without an identity (written before they
- * existed) keeps the old rule: stale means gone.
+ * after the holder died, and the lock is free. And an identity that cannot be read at all — a machine
+ * so loaded that ps or PowerShell times out, restricted permissions — is no evidence of death either,
+ * so the team counts as in use: a truly dead holder fails the pid check itself, which frees the lock
+ * at once. A lock without an identity (written before they existed) keeps the old rule: stale means gone.
  */
-export function teamInUse(from, { host = hostname(), now = Date.now(), isAlive = pidAlive, platform = process.platform, processStart = processStartDefault, guardAlive } = {}) {
+export function teamInUse(from, { host = hostname(), now = Date.now(), isAlive = pidAlive, platform = process.platform, processStart = processStartDefault } = {}) {
   const path = join(from, 'bot', 'state.lock')
   const lock = statSync(path, { throwIfNoEntry: false })
   if (lock === undefined) return false
@@ -124,15 +126,12 @@ export function teamInUse(from, { host = hostname(), now = Date.now(), isAlive =
   }
   if (typeof holder.pidStart === 'string' && holder.pidStart !== '') {
     if (!isAlive(holder.pid)) return false
+    // A match is the stalled holder, still writing; a mismatch is a reused pid, and the lock
+    // is free. An identity that cannot be read at all is no evidence of death, so the import
+    // keeps its hands off a team whose pid is alive — once the holder truly dies, the pid
+    // check above frees the lock without deadlock.
     const start = startOf(holder.pid)
-    if (start !== undefined) return start === holder.pidStart
-  }
-  // Windows holders keep a guard file open instead of recording pidStart. This probe only
-  // reads: it must never delete the file, so an import cannot disarm the lock it checks.
-  if (typeof holder.guard === 'string' && guardNamePattern(basename(path)).test(holder.guard)) {
-    const probe = guardAlive ?? (platform === 'win32' ? peekGuardFile : () => undefined)
-    if (!isAlive(holder.pid)) return false
-    if (probe(join(dirname(path), holder.guard)) === true) return true
+    return start === undefined || start === holder.pidStart
   }
   return false
 }
@@ -156,7 +155,31 @@ export function psLstart(output) {
   return trimmed === '' ? undefined : trimmed
 }
 
-function processStartDefault(platform, pid) {
+// `(Get-Process -Id <pid>).StartTime.ToFileTimeUtc()` is the kernel start time in 100ns ticks
+// since 1601 UTC: timezone- and locale-free, stable for the life of one process. Same as in
+// ds-bot's src/host/home-lock.js.
+function powershellFileTime(pid) {
+  const command = `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`
+  const options = { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
+  const shell = process.env.SystemRoot
+    ? win32.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    : 'powershell.exe'
+  const candidates = shell === 'powershell.exe' ? [shell] : [shell, 'powershell.exe']
+  for (const candidate of candidates) {
+    try {
+      const trimmed = execFileSync(candidate, ['-NoProfile', '-NonInteractive', '-Command', command], options).trim()
+      return /^\d+$/.test(trimmed) ? trimmed : undefined
+    } catch (error) {
+      if (error?.code !== 'ENOENT' || candidate === 'powershell.exe') return undefined
+    }
+  }
+  return undefined
+}
+
+// The pid must be a plain integer: it ends up in a file path and a shell command line. Same
+// as in ds-bot's src/host/home-lock.js.
+export function processStartDefault(platform, pid) {
+  if (!Number.isSafeInteger(pid) || pid < 0) return undefined
   try {
     if (platform === 'linux' || platform === 'android') {
       return procStatStart(readFileSync(`/proc/${pid}/stat`, 'utf8'), pid)
@@ -164,33 +187,17 @@ function processStartDefault(platform, pid) {
     if (platform === 'darwin') {
       const output = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
         encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'],
-        env: { ...process.env, LC_ALL: 'C' },
+        // LC_ALL pins the date format, but not the timezone: a machine that changes its timezone
+        // (or lives through a DST jump) would print a different string for the very same process.
+        env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' },
       })
       return psLstart(output)
     }
+    if (platform === 'win32') {
+      const start = powershellFileTime(pid)
+      return start === undefined ? undefined : `win:${start}`
+    }
   } catch {}
-  return undefined
-}
-
-// A guard file name is always `<lock basename>.<uuid>.alive` in the lock's own directory;
-// anything else in a corrupt lock is not a guard. Same as in ds-bot's src/host/home-lock.js.
-const guardNamePattern = (lockBase) => new RegExp(
-  `^${lockBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.alive$`,
-)
-
-// The read-only counterpart of home-lock.js's guard probe: a file a live process holds open
-// resists being opened for writing on Windows, so EPERM/EBUSY/EACCES means the holder's kernel
-// handle is still there. Anything else — gone, or openable — says nothing the heartbeat would
-// not, and the import keeps the old rule. It never unlinks.
-function peekGuardFile(path) {
-  let fd
-  try {
-    fd = openSync(path, 'r+')
-  } catch (error) {
-    if (error?.code === 'EBUSY' || error?.code === 'EPERM' || error?.code === 'EACCES') return true
-    return undefined
-  }
-  try { closeSync(fd) } catch {}
   return undefined
 }
 

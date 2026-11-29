@@ -12,7 +12,7 @@ import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
 import { load } from 'js-yaml'
 import { parse } from 'yaml'
 import { disk } from '../src/copy-tree.mjs'
-import { copySessions, findTeam, importTeam, procStatStart, psLstart, restoreSessions, sessionDirs, sessionIdsOf, teamInUse, teamSizes, userDshHome } from '../src/import.mjs'
+import { copySessions, findTeam, importTeam, processStartDefault, procStatStart, psLstart, restoreSessions, sessionDirs, sessionIdsOf, teamInUse, teamSizes, userDshHome } from '../src/import.mjs'
 
 const write = (path, text) => {
   mkdirSync(dirname(path), { recursive: true })
@@ -886,7 +886,9 @@ describe('finding the team', () => {
     const reused = { ...same, processStart: () => 'start-of-the-reuser' }
     assert.equal(teamInUse(from, reused), false, 'the pid now belongs to another process')
     const opaque = { ...same, processStart: () => undefined }
-    assert.equal(teamInUse(from, opaque), false, 'no identity to be read keeps the old rule')
+    assert.equal(teamInUse(from, opaque), true, 'an identity that cannot be read is no evidence of death while the pid is alive')
+    const opaqueDead = { ...same, isAlive: () => false, processStart: () => undefined }
+    assert.equal(teamInUse(from, opaqueDead), false, 'the lock still frees at once once the pid truly dies')
     const dead = { ...same, isAlive: () => false }
     assert.equal(teamInUse(from, dead), false, 'a dead pid is gone whatever the identity')
     const elsewhere = { ...same, host: 'other-machine' }
@@ -895,25 +897,26 @@ describe('finding the team', () => {
     assert.equal(teamInUse(from, { ...same, now: statSync(lock).mtimeMs + 59_000 }), true, 'a fresh lock is in use as before')
   })
 
-  test('a guard the kernel still holds keeps a stale Windows lock in use, and the probe never deletes it', () => {
-    const lock = join(from, 'bot', 'state.lock')
-    const uuid = '12345678-1234-1234-1234-123456789abc'
-    const guard = `state.lock.${uuid}.alive`
-    write(lock, JSON.stringify({ pid: 4242, host: 'here', guard }))
-    const guardFile = join(from, 'bot', guard)
-    write(guardFile, '')
-    const at = statSync(lock).mtimeMs
-    const held = { host: 'here', now: at + 120_000, isAlive: () => true, platform: 'win32', guardAlive: () => true }
-    assert.equal(teamInUse(from, held), true, 'a held guard means a stalled but alive holder')
-    assert.equal(existsSync(guardFile), true, 'the probe is read-only')
-    const gone = { ...held, guardAlive: () => undefined }
-    assert.equal(teamInUse(from, gone), false, 'no sign of life keeps the old rule')
-    const hostile = { ...held }
-    write(lock, JSON.stringify({ pid: 4242, host: 'here', guard: '../../etc/passwd' }))
-    const probed = []
-    assert.equal(teamInUse(from, { ...hostile, guardAlive: (file) => { probed.push(file); return true } }), false)
-    assert.deepEqual(probed, [], 'a guard that is not the lock exact companion is never probed')
-    rmSync(guardFile, { force: true })
+  // A process identity must not depend on the machine's timezone: a user crossing timezones,
+  // or a DST jump, would otherwise print a different string for the very same process, and a
+  // live holder would be misread as a reused pid. Only macOS' ps output is timezone-shaped at
+  // all, but the rule is checked on every platform.
+  test('a process identity reads the same whatever timezone the machine is in', (t) => {
+    const saved = process.env.TZ
+    const identity = (zone) => {
+      if (zone === undefined) delete process.env.TZ
+      else process.env.TZ = zone
+      return processStartDefault(process.platform, process.pid)
+    }
+    t.after(() => {
+      if (saved === undefined) delete process.env.TZ
+      else process.env.TZ = saved
+    })
+    const baseline = identity('UTC')
+    assert.equal(typeof baseline, 'string')
+    assert.equal(identity('America/Los_Angeles'), baseline)
+    assert.equal(identity('Asia/Shanghai'), baseline)
+    assert.equal(identity(undefined), baseline)
   })
 
   test('procStatStart and psLstart read process identities as the host lock does', () => {

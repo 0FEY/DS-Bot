@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import fs from 'node:fs'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { homeLock, procStatStart, psLstart } from '../src/host/home-lock.js'
+import { homeLock, processStartDefault, procStatStart, psLstart } from '../src/host/home-lock.js'
 import { fakeContext } from './fake-ctx.js'
 
 const tempHome = (t) => {
@@ -208,8 +208,6 @@ test('a claimed lock records the kernel identity of its process', (t) => {
   assert.equal(lock.claim(), undefined)
   const written = JSON.parse(readFileSync(path, 'utf8'))
   assert.equal(written.pidStart, 'start-of-202')
-  assert.equal(written.guard, undefined, 'no guard file off Windows')
-  assert.equal(readdirSync(home).some(name => name.endsWith('.alive')), false)
 })
 
 test('a stalled same-host holder keeps its lock when the process identity matches', (t) => {
@@ -237,17 +235,19 @@ test('a same-host lock whose pid was reused is taken over when the identity diff
   assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 202)
 })
 
-test('a stale same-host lock falls back to the heartbeat rule when no identity can be read', (t) => {
+test('a stale same-host lock whose identity cannot be read keeps its live pid safe', (t) => {
   const path = join(tempHome(t), 'state.lock')
   writeFileSync(path, JSON.stringify({ pid: 101, host: hostname(), token: 'opaque', pidStart: 'start-of-101' }))
   const old = new Date(Date.now() - 120_000)
   utimesSync(path, old, old)
-  // The pid is alive but nothing answers its identity (a dead-or-dying pid, a platform
-  // without /proc or ps): the lock keeps the old rule instead of deadlocking.
+  // The pid is alive but nothing answers its identity — a machine so loaded that ps or
+  // PowerShell times out, restricted permissions. An unreadable identity is no evidence
+  // of death, so the probe stays conservative and never takes the lock from a live pid;
+  // once the pid truly dies, the aliveness check frees the lock without deadlock.
   const probe = homeLock(path, { pid: 202, isAlive: () => true, processStart: () => undefined })
   t.after(() => probe.release())
-  assert.equal(probe.claim(), undefined)
-  assert.equal(probe.owns(), true)
+  assert.equal(probe.claim()?.token, 'opaque')
+  assert.equal(probe.owns(), false)
 })
 
 test('the holder identity is probed only for stale locks, never on the fresh path', (t) => {
@@ -258,79 +258,6 @@ test('the holder identity is probed only for stale locks, never on the fresh pat
   t.after(() => probe.release())
   assert.equal(probe.claim().token, 'fresh')
   assert.deepEqual(probes.filter(target => target === 101), [], 'a fresh heartbeat must not pay for a process probe')
-})
-
-test('on Windows a holder keeps a guard file open and takes it away on release', (t) => {
-  const home = tempHome(t)
-  const path = join(home, 'state.lock')
-  const lock = homeLock(path, { pid: 202, platform: 'win32' })
-  t.after(() => lock.release())
-  assert.equal(lock.claim(), undefined)
-  const written = JSON.parse(readFileSync(path, 'utf8'))
-  assert.match(written.guard ?? '', /^state\.lock\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.alive$/)
-  assert.equal(written.pidStart, undefined, 'Windows has no /proc or ps identity')
-  assert.equal(existsSync(join(home, written.guard)), true)
-  lock.release()
-  assert.equal(existsSync(join(home, written.guard)), false, 'release closes and removes the guard')
-  assert.equal(readdirSync(home).some(name => name.endsWith('.alive')), false)
-})
-
-test('on Windows a guard the kernel still holds refuses the takeover, a released one allows it', (t) => {
-  const uuid = '12345678-1234-1234-1234-123456789abc'
-  for (const [verdict, taken] of [[true, false], [false, true]]) {
-    const home = tempHome(t)
-    const path = join(home, 'state.lock')
-    writeFileSync(path, JSON.stringify({ pid: 101, host: hostname(), token: 'stalled', guard: `state.lock.${uuid}.alive` }))
-    const old = new Date(Date.now() - 120_000)
-    utimesSync(path, old, old)
-    const probed = []
-    const probe = homeLock(path, {
-      pid: 202, platform: 'win32', isAlive: () => true,
-      guardAlive: (file) => { probed.push(file); return verdict },
-    })
-    t.after(() => probe.release())
-    const result = probe.claim()
-    assert.deepEqual(probed, [join(home, `state.lock.${uuid}.alive`)])
-    if (taken) {
-      assert.equal(result, undefined, 'the guard is gone, so the holder is dead')
-      assert.equal(probe.owns(), true)
-    } else {
-      assert.equal(result?.token, 'stalled', 'a held guard means a stalled but alive holder')
-      assert.equal(probe.owns(), false)
-    }
-    probe.release()
-  }
-})
-
-test('a guard name that is not the lock exact companion is never probed', (t) => {
-  const uuid = '12345678-1234-1234-1234-123456789abc'
-  for (const guard of [
-    '../../etc/passwd',
-    `..state.lock.${uuid}.alive`,
-    `state.lock.${uuid}.alive/extra`,
-    `state.lock.${uuid}.ALIVE`,
-    `state.lock.${uuid.slice(1)}.alive`,
-    `state.lock.${uuid}.alive `,
-    `other.lock.${uuid}.alive`,
-    `STATE.LOCK.${uuid}.alive`,
-    `state.lock.${uuid.toUpperCase()}.alive`,
-    `state.lock.${uuid}.alive\\evil`,
-  ]) {
-    const home = tempHome(t)
-    const path = join(home, 'state.lock')
-    writeFileSync(path, JSON.stringify({ pid: 101, host: hostname(), token: 'hostile', guard }))
-    const old = new Date(Date.now() - 120_000)
-    utimesSync(path, old, old)
-    const probed = []
-    const probe = homeLock(path, {
-      pid: 202, platform: 'win32', isAlive: () => true,
-      guardAlive: (file) => { probed.push(file); return true },
-    })
-    t.after(() => probe.release())
-    assert.equal(probe.claim(), undefined, `the hostile guard ${JSON.stringify(guard)} falls back to takeover`)
-    assert.deepEqual(probed, [], `the guard ${JSON.stringify(guard)} must never reach the probe`)
-    probe.release()
-  }
 })
 
 test('procStatStart reads the start time around any command in parentheses', () => {
@@ -354,6 +281,28 @@ test('psLstart keeps the start time of a live process and drops an empty answer'
   assert.equal(psLstart('   '), undefined)
 })
 
+// A process identity must not depend on the machine's timezone: a user crossing timezones,
+// or a DST jump, would otherwise print a different string for the very same process, and a
+// live holder would be misread as a reused pid. Only macOS' ps output is timezone-shaped at
+// all, but the rule is checked on every platform.
+test('a process identity reads the same whatever timezone the machine is in', (t) => {
+  const saved = process.env.TZ
+  const identity = (zone) => {
+    if (zone === undefined) delete process.env.TZ
+    else process.env.TZ = zone
+    return processStartDefault(process.platform, process.pid)
+  }
+  t.after(() => {
+    if (saved === undefined) delete process.env.TZ
+    else process.env.TZ = saved
+  })
+  const baseline = identity('UTC')
+  assert.equal(typeof baseline, 'string')
+  assert.equal(identity('America/Los_Angeles'), baseline)
+  assert.equal(identity('Asia/Shanghai'), baseline)
+  assert.equal(identity(undefined), baseline)
+})
+
 // A quit can end the process without the plugin's cleanup (a shutdown timeout, a
 // handler that calls exit). The lock must still go with this process — and only
 // while the file is still this host's.
@@ -365,12 +314,23 @@ const runChild = code => new Promise((resolve, reject) => {
   })
 })
 
+// The child claim and the stale-lock probe each pay one process-identity fork; on Windows
+// that fork is a cold-starting PowerShell, so the wait budget must cover it.
+function awaitOutput(child, stderr, ms = 30_000) {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error(`the child produced no output within ${ms}ms: ${stderr()}`)), ms)
+    child.stdout.once('data', () => { clearTimeout(timeout); resolve() })
+    child.once('exit', () => { clearTimeout(timeout); reject(new Error(`the child exited before claiming: ${stderr()}`)) })
+  })
+}
+
 // #2549: a real child process takes the lock, then stops its event loop the way heavy load or
 // a sleeping machine does, and the lock's mtime is set back two minutes. A second homeLock must
 // refuse the takeover — the child is alive, only stalled — and once the child is killed, the same
-// second homeLock must take over immediately, without waiting out the stale window. Windows has
-// no /proc or ps identity, so there the refusal rests on the guard file.
-test('a live but stalled holder keeps the lock against a real probe, and its death frees it', { skip: process.platform === 'win32' }, async (t) => {
+// second homeLock must take over immediately, without waiting out the stale window. On Windows
+// the refusal rests on the kernel start time PowerShell reports; the pid of the killed child is
+// not going to be reused by the very machine the probe runs on during the test.
+test('a live but stalled holder keeps the lock against a real probe, and its death frees it', async (t) => {
   const path = join(tempHome(t), 'state.lock')
   const child = spawn(process.execPath, ['--input-type=module', '-e', `
     import { homeLock } from ${JSON.stringify(lockModule)}
@@ -384,10 +344,7 @@ test('a live but stalled holder keeps the lock against a real probe, and its dea
   t.after(() => { child.kill('SIGKILL') })
   let stderr = ''
   child.stderr.on('data', chunk => { stderr += chunk })
-  await new Promise((resolve, reject) => {
-    child.stdout.once('data', resolve)
-    child.once('exit', () => reject(new Error(`the child exited before claiming: ${stderr}`)))
-  })
+  await awaitOutput(child, () => stderr)
   const written = JSON.parse(readFileSync(path, 'utf8'))
   assert.equal(written.pid, child.pid)
   assert.equal(typeof written.pidStart, 'string', 'the real claim records the process identity')
@@ -410,7 +367,8 @@ test('a live but stalled holder keeps the lock against a real probe, and its dea
   assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, process.pid)
 })
 
-// Same takeover half on its own, so Windows keeps coverage of the path it can support.
+// The takeover half on its own: a pid that dies before the probe even looks must free the
+// lock without waiting out the stale window.
 test('a killed holder frees the lock at once, without waiting out the stale window', async (t) => {
   const path = join(tempHome(t), 'state.lock')
   const child = spawn(process.execPath, ['--input-type=module', '-e', `
@@ -421,10 +379,9 @@ test('a killed holder frees the lock at once, without waiting out the stale wind
     setInterval(() => {}, 1000)
   `], { stdio: ['ignore', 'pipe', 'pipe'] })
   t.after(() => { child.kill('SIGKILL') })
-  await new Promise((resolve, reject) => {
-    child.stdout.once('data', resolve)
-    child.once('exit', () => reject(new Error('the child exited before claiming')))
-  })
+  let stderr = ''
+  child.stderr.on('data', chunk => { stderr += chunk })
+  await awaitOutput(child, () => stderr)
   const old = new Date(Date.now() - 120_000)
   utimesSync(path, old, old)
   child.kill('SIGKILL')
