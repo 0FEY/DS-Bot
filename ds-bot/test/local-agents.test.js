@@ -1095,6 +1095,25 @@ test('claude stream-json: thinking, activity line, usage', async (t) => {
   assert.ok(out.usage.inputTokens === 10)
 })
 
+for (const hasResult of [false, true]) {
+  test(`claude watchdog: silence ${hasResult ? 'after a tool result uses the idle timeout' : 'with a pending tool uses the tool timeout'}`, async (t) => {
+    const adapter = makeAdapter({ idleCloseMs: 500, activeToolCloseMs: 3_000 })
+    t.after(() => adapter.dispose())
+    const text = hasResult ? 'stall-claude-tool after-result' : 'stall-claude-tool'
+    const stream = adapter.stream(options('s1', [user('m1', text)], { provider: 'local-claude-code' }))
+    let toolStarted
+    await assert.rejects(async () => {
+      for await (const chunk of stream) {
+        if (chunk.type === 'reasoning-delta' && chunk.text.includes('▸ Bash')) toolStarted = performance.now()
+      }
+    }, { code: 'LOCAL_AGENT_EXIT', message: /stalled/ })
+    assert.notEqual(toolStarted, undefined, 'Claude reported the tool before stalling')
+    const elapsed = performance.now() - toolStarted
+    if (hasResult) assert.ok(elapsed < 2_000, `closed ${Math.round(elapsed)} ms after tool activity`)
+    else assert.ok(elapsed >= 2_900, `closed ${Math.round(elapsed)} ms after tool activity`)
+  })
+}
+
 test('a write to a CLI that has exited does not throw out of DS Bot', async () => {
   const unheard = []
   const hear = error => unheard.push(error)
