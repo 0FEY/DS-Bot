@@ -253,11 +253,13 @@ export class LogFile {
   #syncEpoch = 0
   #exitHooked = false
   #exiting = false
+  #skipExitSyncFlush = false
   #closed = false
   #broken = false
   #onExit = () => {
     this.#exiting = true
     this.#exitHooked = false
+    if (this.#skipExitSyncFlush) return
     this.flush()
   }
 
@@ -722,8 +724,18 @@ export class LogFile {
     }
   }
 
+  /**
+   * Disarms the synchronous process `exit` flush fallback, used when a bounded
+   * graceful-quit drain already timed out on a stalled disk so process exit
+   * cannot block on synchronous disk I/O.
+   */
+  abandonSyncFlushOnExit() {
+    this.#skipExitSyncFlush = true
+    this.#removeExitHook()
+  }
+
   #ensureExitHook() {
-    if (this.#exiting || this.#exitHooked || this.#closed || this.#broken) return
+    if (this.#exiting || this.#exitHooked || this.#closed || this.#broken || this.#skipExitSyncFlush) return
     this.#exitHooked = true
     process.once('exit', this.#onExit)
   }
@@ -756,18 +768,27 @@ export class LogFile {
  * stopped disk must not keep the app alive; the second quit is allowed through unchanged.
  */
 export function flushOnWillQuit(app, log, { timeoutMs = QUIT_FLUSH_WAIT_MS } = {}) {
-  let draining = false
-  let settled = false
+  /** @type {'idle' | 'draining' | 'settled' | 'timed-out'} */
+  let state = 'idle'
   app.on('will-quit', (event) => {
-    if (draining) {
-      if (settled) log.flush()
+    if (state === 'draining') {
+      // Hold any duplicate quit arriving while the bounded async flush is still in flight.
+      event?.preventDefault?.()
+      return
+    }
+    if (state === 'settled') {
+      log.flush()
+      return
+    }
+    if (state === 'timed-out') {
+      // The bounded quit budget already expired on a stalled disk; skip synchronous fallback.
       return
     }
     if (typeof event?.preventDefault !== 'function') {
       log.flush()
       return
     }
-    draining = true
+    state = 'draining'
     event.preventDefault()
     let timer
     const timeout = new Promise((resolve) => {
@@ -777,7 +798,12 @@ export function flushOnWillQuit(app, log, { timeoutMs = QUIT_FLUSH_WAIT_MS } = {
     const flushing = log.flushAsync({ partials: true }).then(() => true, () => true)
     void Promise.race([flushing, timeout]).then((done) => {
       clearTimeout(timer)
-      settled = done
+      if (done) {
+        state = 'settled'
+      } else {
+        state = 'timed-out'
+        log.abandonSyncFlushOnExit?.()
+      }
       app.quit()
     })
   })

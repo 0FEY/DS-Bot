@@ -873,3 +873,120 @@ test('close() during a short write terminates instead of busy-spinning when EBUS
   assert.ok(writeCalls <= 10, 'the retry budget must stay bounded')
   assert.equal(readFileSync(join(dir, 'main.log'), 'utf8').length, 10)
 })
+
+test('flushOnWillQuit holds duplicate will-quit events until an in-flight short write finishes draining', async (t) => {
+  const dir = folder(t)
+  const realOpen = fsp.open
+  let writeCalls = 0
+  let firstWriteEntered
+  let releaseFirstWrite
+  const firstWriteStarted = new Promise(resolve => { firstWriteEntered = resolve })
+  const firstWriteGate = new Promise(resolve => { releaseFirstWrite = resolve })
+
+  const openSpy = t.mock.method(fsp, 'open', async (...args) => {
+    const fh = await realOpen(...args)
+    const realWrite = fh.write.bind(fh)
+    fh.write = async (buffer, offset, length) => {
+      writeCalls += 1
+      if (writeCalls === 1) {
+        const first = await realWrite(buffer, offset, Math.min(length, 10))
+        firstWriteEntered()
+        await firstWriteGate
+        return { bytesWritten: first.bytesWritten, buffer }
+      }
+      return realWrite(buffer, offset, length)
+    }
+    return fh
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    releaseFirstWrite?.()
+    openSpy.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
+  t.after(() => { log.close() })
+  const app = new EventEmitter()
+  let allowedExits = 0
+  let finish
+  const finished = new Promise(resolve => { finish = resolve })
+  app.quit = () => {
+    let prevented = false
+    app.emit('will-quit', { preventDefault: () => { prevented = true } })
+    if (!prevented) {
+      allowedExits += 1
+      finish()
+    }
+  }
+  flushOnWillQuit(app, log, { timeoutMs: 2000 })
+
+  const expected = '2026-10-28T08:00:00.000Z [main] duplicate-quit-waits-for-drain'
+  log.write('main', 'duplicate-quit-waits-for-drain\n')
+  await firstWriteStarted
+
+  // First quit starts draining; a duplicate quit while draining must ALSO be prevented.
+  app.quit()
+  app.quit()
+  assert.equal(allowedExits, 0, 'duplicate will-quit must not bypass an active drain')
+
+  releaseFirstWrite()
+  await within(finished, 2000, 'controlled quit after duplicate will-quit')
+  assert.equal(allowedExits, 1)
+  assert.equal(readFileSync(join(dir, 'main.log'), 'utf8'), `${expected}\n`)
+})
+
+test('flushOnWillQuit timeout disarms process exit sync flush so stalled disks cannot block exit', async (t) => {
+  const dir = folder(t)
+  const realOpen = fsp.open
+  let firstWriteEntered
+  let releaseFirstWrite
+  const firstWriteStarted = new Promise(resolve => { firstWriteEntered = resolve })
+  const firstWriteGate = new Promise(resolve => { releaseFirstWrite = resolve })
+
+  const openSpy = t.mock.method(fsp, 'open', async (...args) => {
+    const fh = await realOpen(...args)
+    const realWrite = fh.write.bind(fh)
+    fh.write = async (buffer, offset, length) => {
+      const first = await realWrite(buffer, offset, Math.min(length, 10))
+      firstWriteEntered()
+      await firstWriteGate
+      return { bytesWritten: first.bytesWritten, buffer }
+    }
+    return fh
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    releaseFirstWrite?.()
+    openSpy.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const baselineExitListeners = process.listenerCount('exit')
+  const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
+  t.after(() => { log.close() })
+  const app = new EventEmitter()
+  let finish
+  const finished = new Promise(resolve => { finish = resolve })
+  app.quit = () => {
+    let prevented = false
+    app.emit('will-quit', { preventDefault: () => { prevented = true } })
+    if (!prevented) finish()
+  }
+  flushOnWillQuit(app, log, { timeoutMs: 25 })
+
+  log.write('main', 'stalled-disk-no-sync-fallback\n')
+  await firstWriteStarted
+  assert.equal(process.listenerCount('exit'), baselineExitListeners + 1)
+
+  app.quit()
+  await within(finished, 1000, 'timed-out quit')
+  assert.equal(process.listenerCount('exit'), baselineExitListeners, 'exit sync flush hook must be removed on timeout')
+
+  // Writing again during shutdown after timeout must not re-arm the exit sync flush hook.
+  log.write('main', 'late-write-after-timeout\n')
+  assert.equal(process.listenerCount('exit'), baselineExitListeners, 'exit sync flush hook must stay disarmed after timeout')
+
+  releaseFirstWrite()
+  await log.flushAsync()
+})
