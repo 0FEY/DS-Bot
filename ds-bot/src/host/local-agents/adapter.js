@@ -153,6 +153,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.live = new Map()      // sessionId -> live session
     this.modelCache = new Map()
     this.modelCatalogCwds = new Map()
+    this.workspaceModelProbes = new Map()
     this.workspaceModelScope = new AsyncLocalStorage()
     this.nextModelEpoch = 0
     this.globalModelEpoch = 0
@@ -276,18 +277,29 @@ export class LocalAgentAdapter extends LlmAdapter {
   modelsInWorkspace(route, model, cwd) {
     if (!this.specOf(route)?.modelScopedThoughtLevels) return undefined
     if (model === 'default') return Promise.resolve([{ id: 'default' }])
+    let probes = this.workspaceModelProbes.get(route)
+    if (probes === undefined) this.workspaceModelProbes.set(route, probes = new Map())
+    const key = `${cwd}\u0000${model}`
+    if (probes.has(key)) return probes.get(key)
     if (cwd === this.modelCatalogCwds.get(route) && this.engines.get(route)?.hasProbedThoughtOptions(cwd, [model])) {
       const cached = this.modelCache.get(route)
       if (cached?.some(entry => entry.id === model)) return Promise.resolve(cached)
     }
-    return this.askModels(route, this.modelEpochOf(route), cwd, model, { readOnly: true })
+    let complete = false
+    const pending = this.askModels(route, this.modelEpochOf(route), cwd, model, {
+      publishWorkspaceModels: options => { complete = options?.has(model) === true },
+    }).finally(() => {
+      if (!complete) probes.delete(key)
+    })
+    probes.set(key, pending)
+    return pending
   }
 
   withWorkspaceModels(route, models, run) {
     return this.workspaceModelScope.run({ route, models }, run)
   }
 
-  async askModels(route, epoch = this.modelEpochOf(route), workspace, target, { readOnly = false } = {}) {
+  async askModels(route, epoch = this.modelEpochOf(route), workspace, target, { publishWorkspaceModels } = {}) {
     const engine = this.engine(route)
     const token = { route, engine, epoch }
     const cwd = workspace ?? this.deps.probeCwd()
@@ -295,8 +307,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     try {
       const publishModels = models => this.recordDiscoveredModels(route, models, { epoch })
       const scoped = this.specOf(route)?.modelScopedThoughtLevels
-      const models = await engine.listModels({ cwd, mcp: undefined, workspace, target, publishModels: scoped && !readOnly ? publishModels : undefined, readOnly })
-      if (!scoped && !readOnly) publishModels(models)
+      const models = await engine.listModels({ cwd, mcp: undefined, workspace, target, publishModels: scoped ? publishModels : undefined, publishWorkspaceModels })
+      if (!scoped) publishModels(models)
       return models
     } catch {
       return []
@@ -312,12 +324,14 @@ export class LocalAgentAdapter extends LlmAdapter {
       this.globalModelEpoch = ++this.nextModelEpoch
       this.modelCache.clear()
       this.modelCatalogCwds.clear()
+      this.workspaceModelProbes.clear()
       this.probes.clear()
       for (const engine of this.engines.values()) engine.invalidateListed?.()
     } else {
       this.bumpModelEpoch(route)
       this.modelCache.delete(route)
       this.modelCatalogCwds.delete(route)
+      this.workspaceModelProbes.delete(route)
       this.probes.delete(route)
       this.engines.get(route)?.invalidateListed?.()
     }
@@ -347,14 +361,19 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   async resolveModel(route, model) {
     const spec = this.specOf(route)
-    let listed = (await this.listModels(route).catch(() => [])).find(entry => entry.id === model)
+    const explicitlyScoped = this.workspaceModelScope.getStore()?.route === route
+    const session = !explicitlyScoped && model !== 'default' && spec?.modelScopedThoughtLevels
+      ? this.deps.rt?.ctx?.get?.('agents')?.currentInitiator?.()?.session : undefined
+    const workspaceModels = session === undefined ? undefined : this.modelsInWorkspace(route, model,
+      this.live.get(session.id)?.cwd ?? session.header?.cwd ?? await this.deps.cwdFor(session.id))
+    let listed = (await (workspaceModels ?? this.listModels(route)).catch(() => [])).find(entry => entry.id === model)
     // DSH validates the requested reasoning effort on every turn against what this
     // answers, but 'default' and used-but-unprobed entries carry no levels — after a
     // restart, before any probe ran, a Bot's saved effort then reads as unsupported.
     // A named model whose levels are not known yet gets the probe it needs first;
     // 'default' stays lazy (no CLI starts just for a model-card look). A CLI that is
     // not there fails the probe silently and the entry stays level-less, as before.
-    if (this.workspaceModelScope.getStore()?.route !== route && model !== 'default' && listed?.reasoning === undefined
+    if (!explicitlyScoped && workspaceModels === undefined && model !== 'default' && listed?.reasoning === undefined
       && (!this.modelCache.has(route) || spec?.modelScopedThoughtLevels)) {
       await this.probeModels(route, model).catch(() => [])
       listed = (await this.listModels(route).catch(() => [])).find(entry => entry.id === model)

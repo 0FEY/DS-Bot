@@ -1027,7 +1027,7 @@ export class AcpEngine {
   }
 
   // Models (and per-model thinking levels) the agent advertises on a probe session.
-  async listModels({ cwd, mcp, workspace, target, publishModels, readOnly }) {
+  async listModels({ cwd, mcp, workspace, target, publishModels, publishWorkspaceModels }) {
     const epoch = this.catalogEpoch()
     const fresherModels = modelThoughtOptions => this.modelsFromListing({ configOptions: this.listed.configOptions, models: { availableModels: this.listed.models }, modelThoughtOptions }, workspace)
     if (this.engine.cwdPerProcess) {
@@ -1096,7 +1096,11 @@ export class AcpEngine {
     try {
       const previousThoughtOptions = this.hasProbedThoughtOptions(workspace) ? this.catalog.modelThoughtOptions : undefined
       const probe = await temp.probeOnOwnPeer({ cwd, mcp, probe: true, target, previousThoughtOptions })
-      if (readOnly) return this.modelsFromListing(probe)
+      if (publishWorkspaceModels !== undefined) {
+        const models = this.modelsFromListing(probe)
+        publishWorkspaceModels(probe.modelThoughtOptions)
+        return models
+      }
       probe.modelThoughtWorkspace = workspace
       const stale = !this.catalogEpochMatches(epoch)
       const fresher = stale ? fresherModels(probe.modelThoughtOptions) : []
