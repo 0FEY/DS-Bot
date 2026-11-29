@@ -1,9 +1,10 @@
 name: Cut Release
 
 # One-click release preparation (and optional automated publish) via workflow_dispatch.
-# - Default (auto_publish: false): checks Milestone zero-open (in stable mode), bumps versions
-#   and lockfiles, updates README badges and CHANGELOG.md skeleton, rebuilds release-notes-generated.js
-#   and client.js, runs verification tests + leak scan, and opens the `release: vX.Y.Z` PR to main.
+# - Default (auto_publish: false): checks Milestone zero-open (in stable mode) or release-blocker/P0
+#   zero-open (in daily mode), bumps versions and lockfiles, updates README badges and CHANGELOG.md
+#   skeleton, rebuilds release-notes-generated.js and client.js, runs verification tests + leak scan,
+#   and opens the `release: vX.Y.Z` PR to main.
 # - Optional (auto_publish: true): requires repository secret RELEASE_BOT_TOKEN so PRs and Releases
 #   actually trigger downstream workflows (fail-fast when missing), waits for required checks,
 #   merges the release PR to main, publishes the GitHub Release WITHOUT Latest (so release.yml
@@ -17,12 +18,13 @@ on:
         required: true
         type: string
       mode:
-        description: Release mode (stable enforces Milestone 0 open items; hotfix uses fast-lane)
+        description: Release mode (stable enforces Milestone 0 open items; daily blocks only on release-blocker/P0; hotfix uses fast-lane)
         required: true
         default: stable
         type: choice
         options:
           - stable
+          - daily
           - hotfix
       auto_publish:
         description: Auto-merge PR after checks pass, create Release (not Latest), and open main->dev PR
@@ -130,6 +132,8 @@ jobs:
           fi
           if [ "$MODE" = "hotfix" ]; then
             args+=(--hotfix)
+          elif [ "$MODE" = "daily" ]; then
+            args+=(--daily-train)
           fi
           status=0
           node scripts/check-release-milestone.mjs "${args[@]}" > "$RUNNER_TEMP/milestone-check.json" || status=$?
@@ -137,8 +141,14 @@ jobs:
             const fs = require("node:fs");
             const out = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
             if (out.message) console.log(out.message);
-            const nums = (out.resolvedPendingMain || []).map(i => i.number).filter(n => Number.isSafeInteger(n) && n > 0);
-            fs.writeFileSync(process.argv[2], nums.join(" "));
+            const nums = new Set();
+            for (const item of (out.resolvedPendingMain || [])) {
+              if (Number.isSafeInteger(item?.number) && item.number > 0) nums.add(item.number);
+            }
+            for (const n of (out.gitClosingIssues || [])) {
+              if (Number.isSafeInteger(n) && n > 0) nums.add(n);
+            }
+            fs.writeFileSync(process.argv[2], [...nums].sort((a, b) => a - b).join(" "));
           ' "$RUNNER_TEMP/milestone-check.json" "$RUNNER_TEMP/resolved-issues.txt"
           resolved_issues="$(cat "$RUNNER_TEMP/resolved-issues.txt")"
           echo "resolved_issues=$resolved_issues" >> "$GITHUB_OUTPUT"
@@ -272,6 +282,8 @@ jobs:
               ds-bot/client.js ds-bot/src/shared/release-notes-generated.js
             if [ "$MODE" = "hotfix" ]; then
               git commit -m "release: $TARGET_TAG" -m "$(printf 'Hotfix-Release: true\nHotfix-Source: %s\nHotfix-Source-Sha: %s' "$GITHUB_REF_NAME" "$BASE_SHA")"
+            elif [ "$MODE" = "daily" ]; then
+              git commit -m "release: $TARGET_TAG" -m "Daily-Release-Train: true"
             else
               git commit -m "release: $TARGET_TAG"
             fi
@@ -288,9 +300,9 @@ jobs:
           if [ -n "$existing" ]; then
             pr_num="$existing"
             echo "Reusing existing release PR #$pr_num"
-            # Idempotently refresh the <!-- auto-fixes --> block on existing stable release PRs
+            # Idempotently refresh the <!-- auto-fixes --> block on existing stable/daily release PRs
             # without touching maintainer-authored text.
-            if [ "$MODE" = "stable" ] && [ -n "$RESOLVED_ISSUES" ]; then
+            if [ "$MODE" != "hotfix" ] && [ -n "$RESOLVED_ISSUES" ]; then
               gh pr view "$pr_num" --json body --jq .body > "$RUNNER_TEMP/existing-pr-body.md"
               RESOLVED_ISSUES="$RESOLVED_ISSUES" node -e '
                 const fs = require("node:fs");
@@ -312,6 +324,18 @@ jobs:
               echo "- \`CHANGELOG.md\` and \`ds-bot/src/shared/release-notes-generated.js\` updated and verified."
               if [ "$MODE" = "hotfix" ]; then
                 echo "- Mode: **hotfix** (fast-lane CI enabled via \`release/hotfix\` label; release commit carries \`Hotfix-Release: true\` so manual GitHub Releases also preserve hotfix exemption, or include \`<!-- hotfix -->\` in the Release notes)."
+              elif [ "$MODE" = "daily" ]; then
+                echo "- Mode: **daily** (daily release train; verified 0 open \`release-blocker\` / target \`P0\` issues)."
+                echo ""
+                echo "<!-- daily-train -->"
+                if [ -n "$RESOLVED_ISSUES" ]; then
+                  echo ""
+                  echo "<!-- auto-fixes -->"
+                  for issue_num in $RESOLVED_ISSUES; do
+                    echo "Fixes #$issue_num"
+                  done
+                  echo "<!-- /auto-fixes -->"
+                fi
               else
                 echo "- Mode: **stable** (Milestone \`$TARGET_TAG\` verified at 0 blocking open items)."
                 if [ -n "$RESOLVED_ISSUES" ]; then
@@ -329,7 +353,7 @@ jobs:
             if [ "$MODE" = "hotfix" ]; then
               create_args+=(--label "release/hotfix")
             fi
-            if gh api "repos/$GITHUB_REPOSITORY/milestones?state=all&per_page=100" --jq '.[].title' | grep -qx "$TARGET_TAG"; then
+            if [ "$MODE" = "stable" ] && gh api "repos/$GITHUB_REPOSITORY/milestones?state=all&per_page=100" --jq '.[].title' | grep -qx "$TARGET_TAG"; then
               create_args+=(--milestone "$TARGET_TAG")
             fi
             pr_url="$(gh "${create_args[@]}")"
@@ -388,6 +412,8 @@ jobs:
             }
             if (process.env.MODE === "hotfix") {
               body = `<!-- hotfix -->\n\n${body}`;
+            } else if (process.env.MODE === "daily") {
+              body = `<!-- daily-train -->\n\n${body}`;
             }
             fs.writeFileSync(`${process.env.RUNNER_TEMP}/release-notes.md`, `${body}\n`);
           '

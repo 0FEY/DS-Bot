@@ -494,6 +494,122 @@ describe('release milestone gate', () => {
     assert.equal(cliOk.status, 0, cliOk.stderr)
     assert.match(cliOk.stdout, /passed/u)
   })
+
+  it('supports daily release train mode: allows open non-blocker milestone items, blocks on release-blocker/P0, and exempts fixes in dev', async () => {
+    // Pure unit checks for dailyTrain mode
+    const noMilestonePass = evaluateReleaseMilestone({
+      targetVersion: 'v0.4.9',
+      milestones: [],
+      openItems: [],
+      releaseBlockerItems: [],
+      dailyTrain: true,
+    })
+    assert.equal(noMilestonePass.ok, true)
+    assert.equal(noMilestonePass.reason, 'daily-train-clean')
+
+    const nonBlockerMilestonePass = evaluateReleaseMilestone({
+      targetVersion: 'v0.4.3',
+      milestones: [{ number: 4, title: 'v0.4.3', state: 'open', open_issues: 2 }],
+      openItems: [
+        { number: 2432, title: 'Feature tracking', state: 'open', labels: [{ name: 'enhancement' }] },
+        { number: 2501, title: 'Draft PR', state: 'open', pull_request: {}, labels: [{ name: 'P2' }] },
+      ],
+      releaseBlockerItems: [],
+      dailyTrain: true,
+    })
+    assert.equal(nonBlockerMilestonePass.ok, true)
+    assert.equal(nonBlockerMilestonePass.reason, 'daily-train-clean')
+
+    const p0AndBlockerFail = evaluateReleaseMilestone({
+      targetVersion: 'v0.4.3',
+      milestones: [{ number: 4, title: 'v0.4.3', state: 'open', open_issues: 2 }],
+      openItems: [
+        { number: 2432, title: 'Feature tracking', state: 'open', labels: [{ name: 'enhancement' }] },
+        { number: 2600, title: 'Crash on launch', state: 'open', labels: [{ name: 'P0' }] },
+      ],
+      releaseBlockerItems: [
+        { number: 2601, title: 'Data loss on save', state: 'open', labels: [{ name: 'release-blocker' }] },
+      ],
+      dailyTrain: true,
+    })
+    assert.equal(p0AndBlockerFail.ok, false)
+    assert.equal(p0AndBlockerFail.reason, 'release-blockers-remaining')
+    assert.deepEqual(p0AndBlockerFail.blockingItems.map(i => i.number), [2600, 2601])
+
+    const resolvedBlockerPass = evaluateReleaseMilestone({
+      targetVersion: 'v0.4.3',
+      milestones: [{ number: 4, title: 'v0.4.3', state: 'open', open_issues: 1 }],
+      openItems: [
+        { number: 2600, title: 'Crash on launch', state: 'open', labels: [{ name: 'P0' }] },
+      ],
+      releaseBlockerItems: [
+        { number: 2601, title: 'Data loss on save', state: 'open', labels: [{ name: 'release-blocker' }] },
+      ],
+      resolvedIssueNumbers: [2600, 2601],
+      dailyTrain: true,
+    })
+    assert.equal(resolvedBlockerPass.ok, true)
+    assert.deepEqual(resolvedBlockerPass.resolvedPendingMain.map(i => i.number), [2600, 2601])
+
+    // HTTP + CLI integration check with mock GitHub API
+    let blockerList = [{ number: 3001, title: 'Critical blocker', state: 'open', labels: [{ name: 'release-blocker' }] }]
+    const server = createServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1')
+      res.setHeader('content-type', 'application/json')
+      if (url.pathname === '/repos/acme/daily/milestones') {
+        res.end(JSON.stringify([{ number: 4, title: 'v0.4.3', state: 'open', open_issues: 1 }]))
+        return
+      }
+      if (url.pathname === '/repos/acme/daily/issues' && url.searchParams.get('milestone') === '4') {
+        res.end(JSON.stringify([{ number: 2432, title: 'Non-blocker feature', state: 'open', labels: [{ name: 'enhancement' }] }]))
+        return
+      }
+      if (url.pathname === '/repos/acme/daily/issues' && url.searchParams.get('labels') === 'release-blocker') {
+        res.end(JSON.stringify(blockerList))
+        return
+      }
+      res.statusCode = 404
+      res.end(JSON.stringify({ message: 'Not Found' }))
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    const apiBase = `http://127.0.0.1:${String(port)}`
+    try {
+      const blocked = await runReleaseMilestoneCheck({
+        version: 'v0.4.3',
+        repo: 'acme/daily',
+        apiBase,
+        dailyTrain: true,
+      })
+      assert.equal(blocked.ok, false)
+      assert.equal(blocked.reason, 'release-blockers-remaining')
+      assert.deepEqual(blocked.blockingItems.map(i => i.number), [3001])
+
+      blockerList = []
+      const cliPass = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [
+          MILESTONE_SCRIPT,
+          '--version', 'v0.4.3',
+          '--repo', 'acme/daily',
+          '--api-base', apiBase,
+          '--daily-train',
+          '--json',
+        ], { cwd: PLUGIN_ROOT, stdio: ['ignore', 'pipe', 'pipe'] })
+        let stdout = ''
+        let stderr = ''
+        child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8') })
+        child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8') })
+        child.once('error', reject)
+        child.once('close', (status) => { resolve({ status, stdout, stderr }) })
+      })
+      assert.equal(cliPass.status, 0, cliPass.stderr)
+      const parsed = JSON.parse(cliPass.stdout)
+      assert.equal(parsed.ok, true)
+      assert.equal(parsed.reason, 'daily-train-clean')
+    } finally {
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
 })
 
 describe('Windows test shard runner', () => {

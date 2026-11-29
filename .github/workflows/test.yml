@@ -420,6 +420,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_DAILY: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'release/daily') }}
           IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           set -euo pipefail
@@ -429,8 +431,16 @@ jobs:
             args+=(--ignore-pr "$PR_NUMBER")
           fi
           # Fork PRs may receive a restricted token; gracefully skip only on 401/403.
+          # Only same-repository PRs may opt into daily-train blocker-only gating.
           if [ "$IS_FORK" = "true" ]; then
             args+=(--allow-missing-token)
+          else
+            pr_commits_msg="$(git log --format=%B origin/main..HEAD 2>/dev/null || true)"
+            if [ "$PR_DAILY" = "true" ] \
+              || grep -Fq '<!-- daily-train -->' <<< "$PR_BODY" \
+              || grep -qE '^Daily-Release-Train:\s*true$' <<< "$pr_commits_msg"; then
+              args+=(--daily-train)
+            fi
           fi
           node scripts/check-release-milestone.mjs "${args[@]}"
 

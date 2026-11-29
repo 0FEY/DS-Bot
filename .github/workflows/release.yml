@@ -117,6 +117,9 @@ jobs:
           elif grep -Fq '<!-- hotfix -->' <<< "$RELEASE_BODY" \
             || grep -qE '(^Hotfix-Release:\s*true$|Merge pull request #[0-9]+ from [^/]+/(hotfix/|fix/hot-))' <<< "$release_commits_msg"; then
             args+=(--hotfix)
+          elif grep -Fq '<!-- daily-train -->' <<< "$RELEASE_BODY" \
+            || grep -qE '^Daily-Release-Train:\s*true$' <<< "$release_commits_msg"; then
+            args+=(--daily-train)
           fi
           node ../scripts/check-release-milestone.mjs "${args[@]}"
       - name: Decide Android APK build scope

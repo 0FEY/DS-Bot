@@ -371,7 +371,7 @@ describe('CI workflow separation and path classification', () => {
     // supports fix/hot-*, fetches tags --force, avoids self-lock via --ignore-pr, idempotently writes <!-- auto-fixes --> Fixes #N, polls checks before --watch.
     const cutInputs = cutReleaseWf.on.workflow_dispatch.inputs
     assert.equal(cutInputs.version.required, true)
-    assert.deepEqual(cutInputs.mode.options, ['stable', 'hotfix'])
+    assert.deepEqual(cutInputs.mode.options, ['stable', 'daily', 'hotfix'])
     assert.equal(cutInputs.auto_publish.default, false)
     for (const step of cutReleaseWf.jobs['cut-release'].steps) {
       if (typeof step.run === 'string') {
@@ -389,10 +389,22 @@ describe('CI workflow separation and path classification', () => {
     assert.match(cutAllRuns, /Hotfix-Source-Sha:/u)
     assert.doesNotMatch(cutAllRuns, /git push[^\n]*--force/u, 'cut-release.yml must reuse existing release branch and never force-push')
     assert.match(cutAllRuns, /<!-- auto-fixes -->/u)
+    assert.match(cutAllRuns, /<!-- daily-train -->/u)
+    assert.match(cutAllRuns, /Daily-Release-Train: true/u)
+    assert.match(cutAllRuns, /--daily-train/u)
     assert.match(cutAllRuns, /Hotfix-Release: true/u)
     assert.match(cutAllRuns, /scripts\/check-release-milestone\.mjs/u)
     assert.match(cutAllRuns, /--latest=false/u)
     assert.match(cutAllRuns, /chore\/merge-main-/u)
+
+    // test.yml and release.yml recognize daily release train markers and pass --daily-train safely.
+    assert.match(milestoneRun, /--daily-train/u)
+    assert.match(milestoneRun, /Daily-Release-Train:/u)
+    const releaseWf = loadWorkflow('release.yml')
+    const releaseValidateRuns = (releaseWf.jobs.validate.steps || []).map((s) => s.run || '').join('\n')
+    assert.match(releaseValidateRuns, /<!-- daily-train -->/u)
+    assert.match(releaseValidateRuns, /Daily-Release-Train:/u)
+    assert.match(releaseValidateRuns, /--daily-train/u)
   })
 
   it('covers every ds-bot file statically imported by mobile/src across test.yml, release.yml, and nightly-release.yml while excluding generated release-notes metadata from Android APK rebuilds', () => {

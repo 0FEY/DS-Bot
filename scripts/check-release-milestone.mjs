@@ -6,7 +6,7 @@
 //   1. Release milestone gate (default):
 //      node scripts/check-release-milestone.mjs --version v0.4.2 [--repo Fei-Craft/DS-Bot]
 //        [--ignore-pr <num>] [--base-ref origin/main] [--head-ref origin/dev]
-//        [--allow-open] [--hotfix] [--allow-missing-token] [--json]
+//        [--allow-open] [--hotfix] [--daily-train] [--allow-missing-token] [--json]
 //   2. PR merge guard (--mode pr-guard):
 //      node scripts/check-release-milestone.mjs --mode pr-guard --pr <num> --current-version 0.4.1
 //        [--repo Fei-Craft/DS-Bot] [--allow-missing-token] [--json]
@@ -17,6 +17,16 @@ import { fileURLToPath } from 'node:url'
 export const DEFAULT_REPO = 'Fei-Craft/DS-Bot'
 export const DEFAULT_API_BASE = 'https://api.github.com'
 export const PRODUCT_OK_LABEL = 'needs-product-ok'
+export const RELEASE_BLOCKER_LABEL = 'release-blocker'
+export const P0_LABEL = 'p0'
+
+function itemHasLabel(item, targetLower) {
+  const labels = Array.isArray(item?.labels) ? item.labels : []
+  return labels.some((l) => {
+    const name = typeof l === 'string' ? l : String(l?.name ?? '')
+    return name.trim().toLowerCase() === targetLower
+  })
+}
 
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u
 const CLOSING_KEYWORD_RE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:\s*|\s+)(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d+)\b/giu
@@ -159,10 +169,12 @@ export function evaluateReleaseMilestone({
   targetVersion,
   milestones = [],
   openItems = null,
+  releaseBlockerItems = null,
   ignorePrNumber = null,
   resolvedIssueNumbers = [],
   allowOpen = false,
   hotfix = false,
+  dailyTrain = false,
   skipPrerelease = true,
 }) {
   const parsed = parseSemver(targetVersion)
@@ -206,6 +218,100 @@ export function evaluateReleaseMilestone({
     }
   }
 
+  const ignoreNum = Number.isSafeInteger(ignorePrNumber) && ignorePrNumber > 0 ? ignorePrNumber : null
+  const resolvedSet = new Set(
+    [...(resolvedIssueNumbers || [])].map(Number).filter(n => Number.isSafeInteger(n) && n > 0),
+  )
+
+  const formatList = (list) => list.map(item => (
+    item.number > 0
+      ? `  - [${item.type}] #${String(item.number)} ${item.title}${item.url ? ` (${item.url})` : ''}`
+      : `  - ${item.title}`
+  )).join('\n')
+
+  if (dailyTrain) {
+    const blockingByNumber = new Map()
+    const resolvedByNumber = new Map()
+
+    const inspectCandidate = (item, requireBlockerLabel) => {
+      if (!item || item.state === 'closed') return
+      const num = Number(item.number)
+      if (!Number.isSafeInteger(num) || num <= 0) return
+      const isPr = Boolean(item.pull_request)
+      if (ignoreNum !== null && num === ignoreNum && isPr) return
+
+      const entry = {
+        number: num,
+        title: String(item.title || '').trim(),
+        type: isPr ? 'PR' : 'Issue',
+        url: String(item.html_url || ''),
+      }
+
+      if (!isPr && resolvedSet.has(num)) {
+        resolvedByNumber.set(num, entry)
+        return
+      }
+
+      const isBlocker = !requireBlockerLabel
+        || itemHasLabel(item, RELEASE_BLOCKER_LABEL)
+        || itemHasLabel(item, P0_LABEL)
+      if (isBlocker) {
+        blockingByNumber.set(num, entry)
+      }
+    }
+
+    if (Array.isArray(releaseBlockerItems)) {
+      for (const item of releaseBlockerItems) inspectCandidate(item, false)
+    }
+    if (Array.isArray(openItems)) {
+      for (const item of openItems) inspectCandidate(item, true)
+    }
+
+    const blockingItems = [...blockingByNumber.values()].sort((a, b) => a.number - b.number)
+    const resolvedPendingMain = [...resolvedByNumber.values()].sort((a, b) => a.number - b.number)
+
+    if (blockingItems.length > 0) {
+      const detail = `\n${formatList(blockingItems)}`
+      const resolvedNote = resolvedPendingMain.length > 0
+        ? `\nAlready fixed in release branch (pending auto-close on merge to main):\n${formatList(resolvedPendingMain)}`
+        : ''
+      if (allowOpen) {
+        return {
+          ok: true,
+          skipped: false,
+          allowedOpen: true,
+          reason: 'release-blockers-allowed',
+          message: `Warning (--allow-open): Daily release train ${parsed.tag} has ${String(blockingItems.length)} blocking issue/PR(s):${detail}${resolvedNote}`,
+          blockingItems,
+          resolvedPendingMain,
+          milestone,
+        }
+      }
+      return {
+        ok: false,
+        skipped: false,
+        reason: 'release-blockers-remaining',
+        message: `Daily release train ${parsed.tag} is blocked by ${String(blockingItems.length)} open release-blocker/P0 item(s):${detail}${resolvedNote}`,
+        blockingItems,
+        resolvedPendingMain,
+        milestone,
+      }
+    }
+
+    const resolvedSuffix = resolvedPendingMain.length > 0
+      ? `\nResolved in release branch (will auto-close on merge to main):\n${formatList(resolvedPendingMain)}`
+      : ''
+    return {
+      ok: true,
+      skipped: false,
+      reason: 'daily-train-clean',
+      message: `Daily release train ${parsed.tag} passed (0 release-blocker/P0 items, ${String(resolvedPendingMain.length)} fixed pending merge to main).${resolvedSuffix}`,
+      blockingItems: [],
+      resolvedPendingMain,
+      milestone,
+    }
+  }
+
   if (milestone === null) {
     if (allowOpen) {
       return {
@@ -231,10 +337,6 @@ export function evaluateReleaseMilestone({
   }
 
   const reportedOpenCount = Number(milestone.open_issues ?? 0)
-  const ignoreNum = Number.isSafeInteger(ignorePrNumber) && ignorePrNumber > 0 ? ignorePrNumber : null
-  const resolvedSet = new Set(
-    [...(resolvedIssueNumbers || [])].map(Number).filter(n => Number.isSafeInteger(n) && n > 0),
-  )
 
   let blockingItems = []
   const resolvedPendingMain = []
@@ -277,12 +379,6 @@ export function evaluateReleaseMilestone({
   const accountedExemptions = ignoredSelfPrCount + resolvedPendingMain.length
   const expectedMinBlocking = Math.max(0, reportedOpenCount - accountedExemptions)
   const effectiveCount = Math.max(blockingItems.length, expectedMinBlocking)
-
-  const formatList = (list) => list.map(item => (
-    item.number > 0
-      ? `  - [${item.type}] #${String(item.number)} ${item.title}${item.url ? ` (${item.url})` : ''}`
-      : `  - ${item.title}`
-  )).join('\n')
 
   if (effectiveCount > 0) {
     const detail = blockingItems.length > 0 ? `\n${formatList(blockingItems)}` : ''
@@ -545,6 +641,7 @@ export async function runReleaseMilestoneCheck({
   resolvedIssueNumbers = null,
   allowOpen = false,
   hotfix = false,
+  dailyTrain = false,
   allowMissingToken = false,
   fetchImpl = globalThis.fetch,
 }) {
@@ -554,15 +651,19 @@ export async function runReleaseMilestoneCheck({
       targetVersion: version,
       milestones: [],
       openItems: [],
+      releaseBlockerItems: [],
       ignorePrNumber,
       allowOpen,
       hotfix,
+      dailyTrain,
     })
   }
 
   const base = apiBase.replace(/\/+$/u, '')
   let milestones
   let openItems = []
+  let releaseBlockerItems = []
+  let gitClosingIssues = []
   const resolvedSet = new Set(
     [...(resolvedIssueNumbers || [])].map(Number).filter(n => Number.isSafeInteger(n) && n > 0),
   )
@@ -573,20 +674,50 @@ export async function runReleaseMilestoneCheck({
       { token, fetchImpl },
     )
 
+    if (headRef) {
+      const fromGit = collectClosingIssuesFromGit({ baseRef, headRef, repo, cwd })
+      gitClosingIssues = [...fromGit].sort((a, b) => a - b)
+      for (const num of fromGit) resolvedSet.add(num)
+    }
+
     const milestone = findMilestoneForVersion(milestones, parsed.tag)
     if (milestone !== null && Number(milestone.open_issues ?? 0) > 0 && !hotfix) {
       openItems = await paginateGitHub(
         `${base}/repos/${repo}/issues?milestone=${String(milestone.number)}&state=open&per_page=100`,
         { token, fetchImpl },
       )
+    }
 
-      const openNonPrIssues = openItems.filter(item => item && item.state !== 'closed' && !item.pull_request)
-      if (openNonPrIssues.length > 0 && headRef) {
-        const fromGit = collectClosingIssuesFromGit({ baseRef, headRef, repo, cwd })
-        for (const num of fromGit) resolvedSet.add(num)
+    if (dailyTrain && !hotfix) {
+      releaseBlockerItems = await paginateGitHub(
+        `${base}/repos/${repo}/issues?state=open&labels=${encodeURIComponent(RELEASE_BLOCKER_LABEL)}&per_page=100`,
+        { token, fetchImpl },
+      )
+    }
 
+    if (!hotfix && headRef) {
+      const candidateIssues = new Map()
+      if (dailyTrain) {
+        for (const item of releaseBlockerItems) {
+          if (item && item.state !== 'closed' && !item.pull_request) candidateIssues.set(Number(item.number), item)
+        }
+        for (const item of openItems) {
+          if (
+            item && item.state !== 'closed' && !item.pull_request
+            && (itemHasLabel(item, RELEASE_BLOCKER_LABEL) || itemHasLabel(item, P0_LABEL))
+          ) {
+            candidateIssues.set(Number(item.number), item)
+          }
+        }
+      } else {
+        for (const item of openItems) {
+          if (item && item.state !== 'closed' && !item.pull_request) candidateIssues.set(Number(item.number), item)
+        }
+      }
+
+      if (candidateIssues.size > 0) {
         const hasLocalHead = spawnSync('git', ['rev-parse', '--verify', `${headRef}^{commit}`], { cwd, encoding: 'utf8' }).status === 0
-        for (const issue of openNonPrIssues) {
+        for (const issue of candidateIssues.values()) {
           const num = Number(issue.number)
           if (resolvedSet.has(num)) continue
           const fixedInDev = await isIssueFixedInDevViaTimeline({
@@ -614,21 +745,27 @@ export async function runReleaseMilestoneCheck({
         message: `Skipping milestone API check due to restricted/missing token (${err.message}).`,
         blockingItems: [],
         resolvedPendingMain: [],
+        gitClosingIssues,
         milestone: null,
       }
     }
     throw err
   }
 
-  return evaluateReleaseMilestone({
-    targetVersion: version,
-    milestones,
-    openItems,
-    ignorePrNumber,
-    resolvedIssueNumbers: [...resolvedSet],
-    allowOpen,
-    hotfix,
-  })
+  return {
+    ...evaluateReleaseMilestone({
+      targetVersion: version,
+      milestones,
+      openItems,
+      releaseBlockerItems,
+      ignorePrNumber,
+      resolvedIssueNumbers: [...resolvedSet],
+      allowOpen,
+      hotfix,
+      dailyTrain,
+    }),
+    gitClosingIssues,
+  }
 }
 
 export async function runPrMergeGuard({
@@ -685,6 +822,7 @@ export function parseCliArgs(argv, env = process.env) {
     headRef: '',
     allowOpen: false,
     hotfix: false,
+    dailyTrain: false,
     allowMissingToken: false,
     json: false,
     apiBase: env.GITHUB_API_URL || DEFAULT_API_BASE,
@@ -702,6 +840,7 @@ export function parseCliArgs(argv, env = process.env) {
     else if (arg === '--api-base') opts.apiBase = argv[++i] ?? DEFAULT_API_BASE
     else if (arg === '--allow-open') opts.allowOpen = true
     else if (arg === '--hotfix') opts.hotfix = true
+    else if (arg === '--daily-train') opts.dailyTrain = true
     else if (arg === '--allow-missing-token') opts.allowMissingToken = true
     else if (arg === '--json') opts.json = true
     else throw new Error(`Unknown argument: ${arg}`)
@@ -749,6 +888,7 @@ async function main(argv) {
         headRef: opts.headRef,
         allowOpen: opts.allowOpen,
         hotfix: opts.hotfix,
+        dailyTrain: opts.dailyTrain,
         allowMissingToken: opts.allowMissingToken,
       })
     } else {
