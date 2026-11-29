@@ -2,7 +2,7 @@
 // back to it, and a window that is gone for good is built anew and talks to the Host that
 // runs. The Electron parts are test doubles: no display, no DSH, no data of the user.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { before, test } from 'node:test'
 import { paths, state } from './helpers/fake-electron.mjs'
@@ -112,9 +112,15 @@ test('open-in-app and start-drag delegate containment to the Host IPC even after
 
     // 3. When workspace is an ancestor of `userData` (e.g. `$HOME`), files outside `userData` MUST be allowed,
     //    while files inside `userData` and directory targets enclosing `userData` MUST still be rejected.
-    const ancestorRoot = paths.root // parent of `paths.userData`
+    // The Host replies with canonical (realpath) targets, so the fixture must too: on macOS the
+    // temp folder lives under the `/var` -> `/private/var` symlink.
+    const ancestorRoot = realpathSync(paths.root) // parent of `paths.userData`
+    const realUserData = realpathSync(paths.userData)
     const siblingFile = join(ancestorRoot, 'home-note.txt')
-    const insideUserData = join(paths.userData, 'locations.json')
+    const insideUserData = join(realUserData, 'locations.json')
+    // An app id that is never installed: the guard must reject before app lookup, and a broken
+    // guard then fails with "not installed" instead of launching a real app on the test machine.
+    const neverInstalled = 'ds-bot-test-never-installed'
     hostState.onSend = (msg, reply) => {
       if (msg?.type !== 'ds-bot:workspace-resolve-target') return
       if (msg.path === 'home-note.txt') {
@@ -129,7 +135,7 @@ test('open-in-app and start-drag delegate containment to the Host IPC even after
         reply({
           type: 'ds-bot:workspace-resolve-target-response',
           id: msg.id,
-          result: { root: ancestorRoot, target: insideUserData, dir: paths.userData, isDirectory: false },
+          result: { root: ancestorRoot, target: insideUserData, dir: realUserData, isDirectory: false },
         })
         return
       }
@@ -147,11 +153,11 @@ test('open-in-app and start-drag delegate containment to the Host IPC even after
     assert.equal(win.webContents.drags[0].file, siblingFile)
 
     await assert.rejects(
-      () => state.ipc.get('ds-bot:open-in-app-open')(event, anyAppId, { sessionId: 'b1', path: 'inside-ud' }),
+      () => state.ipc.get('ds-bot:open-in-app-open')(event, neverInstalled, { sessionId: 'b1', path: 'inside-ud' }),
       /protected data/i,
     )
     await assert.rejects(
-      () => state.ipc.get('ds-bot:open-in-app-open')(event, anyAppId, { sessionId: 'b1', path: '' }),
+      () => state.ipc.get('ds-bot:open-in-app-open')(event, neverInstalled, { sessionId: 'b1', path: '' }),
       /protected data/i,
     )
   } finally {
