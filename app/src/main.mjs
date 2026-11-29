@@ -25,7 +25,7 @@ import { canonicalExecPath } from './canonical-path.mjs'
 import { disk } from './copy-tree.mjs'
 import { configureIdentity } from './legacy.mjs'
 import { hostPort } from './host-port.mjs'
-import { captureStdio, LogFile } from './logs.mjs'
+import { captureStdio, flushOnWillQuit, LogFile } from './logs.mjs'
 import { locationsFile, readSavedLocations } from './locations.mjs'
 import { Pickers } from './picker-host.mjs'
 import { currentRootOf, driveOf, formatBytes, freeSpace, isEmptyTree, pickFrom, placeOf, rootOf, runningLow } from './place.mjs'
@@ -324,7 +324,7 @@ if (canonical !== undefined) {
 } else {
   logs = new LogFile({ dir: join(app.getPath('userData'), 'logs') })
   rawOutput = captureStdio(logs)
-  app.once('will-quit', () => { logs.flush() })
+  flushOnWillQuit(app, logs)
   console.log(`DS Bot ${app.getVersion()} (${process.platform} ${process.arch}), Electron ${process.versions.electron}`)
   const bannerAt = Date.now()
   startWindow = new StartWindow({

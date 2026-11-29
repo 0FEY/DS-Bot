@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import fs, { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
@@ -7,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
-import { LOG_BUFFER_LIMIT, LogFile, logNames, redactor } from '../src/logs.mjs'
+import { flushOnWillQuit, LOG_BUFFER_LIMIT, LogFile, logNames, redactor } from '../src/logs.mjs'
 
 const folder = (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'ds-bot-logs-async-'))
@@ -16,6 +17,17 @@ const folder = (t) => {
 }
 const at = () => new Date('2026-10-28T08:00:00.000Z')
 const logsModulePath = fileURLToPath(new URL('../src/logs.mjs', import.meta.url))
+const within = async (promise, ms, label) => {
+  let timer
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} did not settle`)), ms) }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 test('normal write() performs zero synchronous fs calls on the calling tick and flushes asynchronously', async (t) => {
   const dir = folder(t)
@@ -327,7 +339,7 @@ test('transient open errors retry without breaking logging; permanent errors sti
     transientCalls += 1
     if (transientFailures < 2) {
       transientFailures += 1
-      throw Object.assign(new Error('resource busy'), { code: 'EBUSY' })
+      throw Object.assign(new Error('resource busy'), { code: transientFailures === 1 ? 'EBUSY' : 'EAGAIN' })
     }
     return realOpen(...args)
   })
@@ -658,4 +670,206 @@ test('flushSync() during a multi-chunk async write does not write later chunks a
   assert.equal(lines.length, count + 1)
   assert.deepEqual(lines.slice(0, count), expected)
   assert.equal(lines.at(-1), afterLine)
+})
+
+test('controlled quit waits for an in-flight short write and then quits exactly once more', async (t) => {
+  const dir = folder(t)
+  const realOpen = fsp.open
+  let writeCalls = 0
+  let firstWriteEntered
+  let releaseFirstWrite
+  const firstWriteStarted = new Promise(resolve => { firstWriteEntered = resolve })
+  const firstWriteGate = new Promise(resolve => { releaseFirstWrite = resolve })
+
+  const openSpy = t.mock.method(fsp, 'open', async (...args) => {
+    const fh = await realOpen(...args)
+    const realWrite = fh.write.bind(fh)
+    fh.write = async (buffer, offset, length) => {
+      writeCalls += 1
+      if (writeCalls === 1) {
+        const first = await realWrite(buffer, offset, Math.min(length, 10))
+        firstWriteEntered()
+        await firstWriteGate
+        return { bytesWritten: first.bytesWritten, buffer }
+      }
+      return realWrite(buffer, offset, length)
+    }
+    return fh
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    releaseFirstWrite?.()
+    openSpy.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
+  t.after(() => { log.close() })
+  const app = new EventEmitter()
+  let quits = 0
+  let finish
+  const finished = new Promise(resolve => { finish = resolve })
+  app.quit = () => {
+    quits += 1
+    let prevented = false
+    app.emit('will-quit', { preventDefault: () => { prevented = true } })
+    if (!prevented) finish()
+  }
+  flushOnWillQuit(app, log, { timeoutMs: 1000 })
+
+  const expected = '2026-10-28T08:00:00.000Z [main] controlled-quit-short-write'
+  log.write('main', 'controlled-quit-short-write\n')
+  await firstWriteStarted
+  assert.equal(readFileSync(join(dir, 'main.log'), 'utf8'), expected.slice(0, 10))
+
+  app.quit()
+  assert.equal(quits, 1)
+  releaseFirstWrite()
+  await within(finished, 1000, 'controlled quit')
+  assert.equal(quits, 2, 'the re-entrant quit must pass through instead of preventing itself again')
+  assert.equal(readFileSync(join(dir, 'main.log'), 'utf8'), `${expected}\n`)
+  assert.ok(writeCalls >= 2, 'the remainder of the short write must be written asynchronously')
+})
+
+test('controlled quit is bounded when an in-flight write never completes', async (t) => {
+  const dir = folder(t)
+  const realOpen = fsp.open
+  let firstWriteEntered
+  let releaseFirstWrite
+  const firstWriteStarted = new Promise(resolve => { firstWriteEntered = resolve })
+  const firstWriteGate = new Promise(resolve => { releaseFirstWrite = resolve })
+
+  const openSpy = t.mock.method(fsp, 'open', async (...args) => {
+    const fh = await realOpen(...args)
+    const realWrite = fh.write.bind(fh)
+    let writeCalls = 0
+    fh.write = async (buffer, offset, length) => {
+      writeCalls += 1
+      if (writeCalls === 1) {
+        const first = await realWrite(buffer, offset, Math.min(length, 10))
+        firstWriteEntered()
+        await firstWriteGate
+        return { bytesWritten: first.bytesWritten, buffer }
+      }
+      return realWrite(buffer, offset, length)
+    }
+    return fh
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    releaseFirstWrite?.()
+    openSpy.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
+  t.after(() => { log.close() })
+  const app = new EventEmitter()
+  let quits = 0
+  let finish
+  const finished = new Promise(resolve => { finish = resolve })
+  app.quit = () => {
+    quits += 1
+    let prevented = false
+    app.emit('will-quit', { preventDefault: () => { prevented = true } })
+    if (!prevented) finish()
+  }
+  flushOnWillQuit(app, log, { timeoutMs: 25 })
+
+  log.write('main', 'quit-outlives-stalled-write\n')
+  await firstWriteStarted
+  app.quit()
+  await within(finished, 1000, 'bounded controlled quit')
+  assert.equal(quits, 2)
+  releaseFirstWrite()
+  await log.flushAsync()
+})
+
+test('close() during a short write resumes the drain when transient EBUSY clears', async (t) => {
+  const dir = folder(t)
+  const realOpen = fsp.open
+  let writeCalls = 0
+  let firstWriteEntered
+  let releaseFirstWrite
+  const firstWriteStarted = new Promise(resolve => { firstWriteEntered = resolve })
+  const firstWriteGate = new Promise(resolve => { releaseFirstWrite = resolve })
+
+  const openSpy = t.mock.method(fsp, 'open', async (...args) => {
+    const fh = await realOpen(...args)
+    const realWrite = fh.write.bind(fh)
+    fh.write = async (buffer, offset, length) => {
+      writeCalls += 1
+      if (writeCalls === 1) {
+        const first = await realWrite(buffer, offset, Math.min(length, 10))
+        firstWriteEntered()
+        await firstWriteGate
+        return { bytesWritten: first.bytesWritten, buffer }
+      }
+      if (writeCalls === 2) throw Object.assign(new Error('resource busy'), { code: 'EBUSY' })
+      return realWrite(buffer, offset, length)
+    }
+    return fh
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    releaseFirstWrite?.()
+    openSpy.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
+  const expected = '2026-10-28T08:00:00.000Z [main] close-ebusy-recovers'
+  log.write('main', 'close-ebusy-recovers\n')
+  await firstWriteStarted
+  log.close()
+  const drained = log.flushAsync()
+  releaseFirstWrite()
+  await within(drained, 2000, 'closed log drain')
+
+  assert.ok(writeCalls >= 3, 'the failed continuation must be retried after close')
+  assert.equal(readFileSync(join(dir, 'main.log'), 'utf8'), `${expected}\n`)
+})
+
+test('close() during a short write terminates instead of busy-spinning when EBUSY persists', async (t) => {
+  const dir = folder(t)
+  const realOpen = fsp.open
+  let writeCalls = 0
+  let firstWriteEntered
+  let releaseFirstWrite
+  const firstWriteStarted = new Promise(resolve => { firstWriteEntered = resolve })
+  const firstWriteGate = new Promise(resolve => { releaseFirstWrite = resolve })
+
+  const openSpy = t.mock.method(fsp, 'open', async (...args) => {
+    const fh = await realOpen(...args)
+    const realWrite = fh.write.bind(fh)
+    fh.write = async (buffer, offset, length) => {
+      writeCalls += 1
+      if (writeCalls === 1) {
+        const first = await realWrite(buffer, offset, Math.min(length, 10))
+        firstWriteEntered()
+        await firstWriteGate
+        return { bytesWritten: first.bytesWritten, buffer }
+      }
+      throw Object.assign(new Error('resource busy'), { code: 'EBUSY' })
+    }
+    return fh
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    releaseFirstWrite?.()
+    openSpy.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
+  log.write('main', 'close-ebusy-terminal\n')
+  await firstWriteStarted
+  log.close()
+  const drained = log.flushAsync()
+  releaseFirstWrite()
+  await within(drained, 2500, 'terminally locked closed log drain')
+
+  assert.ok(writeCalls > 1, 'the lock must be retried before the drain gives up')
+  assert.ok(writeCalls <= 10, 'the retry budget must stay bounded')
+  assert.equal(readFileSync(join(dir, 'main.log'), 'utf8').length, 10)
 })

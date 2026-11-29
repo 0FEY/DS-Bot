@@ -15,6 +15,8 @@ const ASYNC_WRITE_CHUNK = 64 * 1024
 // A line without its end (a progress line redrawn with \r) is written once it gets this long.
 const PARTIAL_MAX = 8 * 1024
 const TAIL_BLOCK = 16 * 1024
+const QUIT_FLUSH_WAIT_MS = 2_000
+const CLOSED_DRAIN_RETRIES = 5
 
 /** main.log, then main.1.log and main.2.log, newest first. */
 export const logNames = (count = LOG_FILES) => Array.from({ length: count }, (_, index) => (index === 0 ? 'main.log' : `main.${String(index)}.log`))
@@ -88,7 +90,7 @@ async function rotateAsync(dir, count = LOG_FILES, aborted = () => false) {
   }
 }
 
-const TRANSIENT_LOG_ERRORS = new Set(['EBUSY', 'EACCES', 'EPERM', 'EMFILE', 'ENFILE'])
+const TRANSIENT_LOG_ERRORS = new Set(['EBUSY', 'EAGAIN', 'EACCES', 'EPERM', 'EMFILE', 'ENFILE'])
 const transientLogError = error => TRANSIENT_LOG_ERRORS.has(error?.code)
 const retryDelay = failures => Math.min(160, 5 * (2 ** (failures - 1)))
 const retryWait = new Int32Array(new SharedArrayBuffer(4))
@@ -245,6 +247,7 @@ export class LogFile {
   #retryWait = null
   #retryResolve
   #retryDelayMs = 25
+  #closedDrainFailures = 0
   #flushing = null
   #inFlight = null
   #syncEpoch = 0
@@ -623,7 +626,14 @@ export class LogFile {
   }
 
   #scheduleRetry() {
-    if (this.#retryWait !== null || this.#exiting || this.#closed || this.#broken || !this.#hasPending()) return
+    if (this.#retryWait !== null || this.#exiting || this.#broken || !this.#hasPending()) return
+    if (this.#closed) {
+      if (this.#closedDrainFailures >= CLOSED_DRAIN_RETRIES) {
+        this.#fail()
+        return
+      }
+      this.#closedDrainFailures += 1
+    }
     const delay = this.#retryDelayMs
     this.#retryDelayMs = Math.min(5000, this.#retryDelayMs * 2)
     this.#retryWait = new Promise((resolve) => {
@@ -649,7 +659,7 @@ export class LogFile {
   }
 
   #startAsyncFlush() {
-    if (this.#flushing !== null || this.#broken || this.#closed || !this.#hasPending()) return
+    if (this.#flushing !== null || this.#broken || !this.#hasPending()) return
     this.#clearRetryTimer()
     this.#clearTimer()
     this.#flushing = this.#runAsyncFlush()
@@ -703,7 +713,10 @@ export class LogFile {
       if (fh !== undefined) {
         try { await fh.close() } catch { /* ignore */ }
       }
-      if (!this.#hasPending()) this.#retryDelayMs = 25
+      if (!this.#hasPending()) {
+        this.#retryDelayMs = 25
+        this.#closedDrainFailures = 0
+      }
       this.#flushing = null
       if (!this.#closed && !this.#broken && this.#hasPending()) this.#scheduleFlush()
     }
@@ -736,6 +749,38 @@ export class LogFile {
     this.#clearRetryTimer()
     this.#clearBuffer()
   }
+}
+
+/**
+ * Holds a controlled quit once for asynchronous log writes. The wait is bounded because a
+ * stopped disk must not keep the app alive; the second quit is allowed through unchanged.
+ */
+export function flushOnWillQuit(app, log, { timeoutMs = QUIT_FLUSH_WAIT_MS } = {}) {
+  let draining = false
+  let settled = false
+  app.on('will-quit', (event) => {
+    if (draining) {
+      if (settled) log.flush()
+      return
+    }
+    if (typeof event?.preventDefault !== 'function') {
+      log.flush()
+      return
+    }
+    draining = true
+    event.preventDefault()
+    let timer
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs)
+      timer.unref?.()
+    })
+    const flushing = log.flushAsync({ partials: true }).then(() => true, () => true)
+    void Promise.race([flushing, timeout]).then((done) => {
+      clearTimeout(timer)
+      settled = done
+      app.quit()
+    })
+  })
 }
 
 /**
