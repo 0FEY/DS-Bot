@@ -723,6 +723,28 @@ test('Unified right sidebar coexists across Details, Side chat, Files, Preview, 
     assert.equal(snap.view, 'details')
     assert.equal(snap.rightPanel, null)
 
+    team.actions.closePanel()
+    team.actions.openFile('src/app.js')
+    team.actions.setPanelView('details')
+    team.actions.openFile('README.md')
+    team.actions.closeWorkspaceTab(appPreviewId)
+    assert.equal(probe.render().props.rightPanel.tab, readmePreviewId)
+    team.actions.closeWorkspaceTab(readmePreviewId)
+    snap = probe.render().props
+    assert.equal(snap.details, 'b1', 'a preview opened from Details does not inherit collapse from an older preview')
+    assert.equal(snap.view, 'details')
+    assert.equal(snap.rightPanel, null)
+
+    team.actions.closePanel()
+    team.actions.openFile('src/app.js')
+    team.actions.setPanelView('details')
+    team.actions.openFile('README.md')
+    team.actions.closeWorkspaceTab(readmePreviewId)
+    assert.equal(probe.render().props.rightPanel.tab, appPreviewId)
+    team.actions.closeWorkspaceTab(appPreviewId)
+    assert.equal(probe.render().props.details, null, 'the preview opened from collapsed still restores collapse when closed last')
+    assert.equal(probe.render().props.rightPanel, null)
+
     // Toggle closes unified panel when viewing workspace, and opens Files otherwise.
     team.actions.toggleRightPanel()
     assert.equal(probe.render().props.view, 'workspace')

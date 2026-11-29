@@ -434,13 +434,14 @@ export function createTeam() {
     const fallbackId = shown.getSnapshot() ?? fallbackSubject ?? snap.mainBotId ?? snap.bots?.[0]?.id ?? null
     ui.set((state) => {
       const prev = normalizeRightPanel(state.rightPanel)
-      const nextTabs = prev.tabs.includes(tabId) ? prev.tabs : [...prev.tabs, tabId]
+      const isNewTab = !prev.tabs.includes(tabId)
+      const nextTabs = isNewTab ? [...prev.tabs, tabId] : prev.tabs
       const base = { ...prev, tabs: nextTabs, tab: tabId }
       const nextPanel = typeof updateFn === 'function' ? updateFn(base) : base
-      const fromCollapsed = prev.collapsedPreviewTabs.length > 0 || (prev.tabs.length === 0 && state.details === null)
-      const collapsedPreviewTabs = fromCollapsed
-        ? nextPanel.tabs.filter(id => prev.collapsedPreviewTabs.includes(id) || (id === tabId && isPreviewTabId(id)))
-        : prev.collapsedPreviewTabs
+      const fromCollapsed = (state.details === null && prev.tabs.length === 0)
+        || (state.view === 'workspace' && prev.collapsedPreviewTabs.includes(prev.tab))
+      const inheritsCollapse = isNewTab && isPreviewTabId(tabId) && fromCollapsed
+      const collapsedPreviewTabs = nextPanel.tabs.filter(id => prev.collapsedPreviewTabs.includes(id) || (inheritsCollapse && id === tabId))
       const details = state.details ?? fallbackId
       return {
         ...state,
