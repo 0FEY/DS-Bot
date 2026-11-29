@@ -358,7 +358,9 @@ class ClaudeSession {
         break
       case 'stream_event': {
         if (event.parent_tool_use_id != null) break
+        const wasRetrying = this.retryingApi
         this.retryingApi = false
+        if (wasRetrying && !this.engine.toolRunning(this)) this.emit({ type: 'idle' })
         this.turnSawStreamEvent = true
         const inner = event.event
         switch (inner?.type) {
@@ -401,6 +403,7 @@ class ClaudeSession {
         // Each response carries its usage, and what it read plus what it wrote is
         // what the context holds now. A subagent's (parent_tool_use_id) is its own.
         const usage = event.message?.usage
+        const wasRetrying = topLevel && this.retryingApi
         if (topLevel) {
           this.retryingApi = false
           this.cancelResultTimer()
@@ -433,7 +436,10 @@ class ClaudeSession {
             this.emit({ type: meta ? 'status' : 'activity', text: meta ? 'Working…' : `▸ ${claudeActivity(block)}`, ...(team ? { team: true } : {}) })
           }
         }
-        if (topLevel) this.noteAssistantBlocks(event.message?.content)
+        if (topLevel) {
+          this.noteAssistantBlocks(event.message?.content)
+          if (wasRetrying && !this.engine.toolRunning(this)) this.emit({ type: 'idle' })
+        }
         break
       }
       case 'user': {
@@ -454,7 +460,7 @@ class ClaudeSession {
         }
         // Once the last open tool completes, restore the normal idle window and
         // clear any stale tool indicator (same as AcpEngine on terminal tool_call_update).
-        if (sawToolResult && hadOpenTool && this.pendingToolUses.size === 0 && !this.awaitingToolResult) {
+        if (sawToolResult && hadOpenTool && !this.engine.toolRunning(this)) {
           this.emit({ type: 'idle' })
         }
         break

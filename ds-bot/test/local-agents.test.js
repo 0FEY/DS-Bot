@@ -404,6 +404,22 @@ test('claude: long tool_use that completes after idleCloseMs finishes cleanly (#
   assert.match(outcome.text, /done after long tool/)
 })
 
+test('claude: late tool_result resets idle timer via idle event so model reply finishes cleanly (#2556)', async (t) => {
+  const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 2_500 })
+  t.after(() => adapter.dispose())
+  // tool_result arrives at 300ms (near idleCloseMs=400ms) and reply lands at 550ms
+  // (250ms after tool_result, past the initial 400ms deadline): without the {type:'idle'}
+  // reset on tool_result, the original 400ms watchdog would prematurely kill the turn.
+  const nearOut = await collect(adapter.stream(options('s-claude-tool-near-idle', [user('m1', 'tool-result-near-idle-then-finish')], { provider: 'local-claude-code' })))
+  assert.equal(nearOut.finish?.kind, 'stop')
+  assert.match(nearOut.text, /done after idle reset/)
+
+  // tool_result arrives past idleCloseMs (550ms) and reply lands 200ms later (750ms).
+  const pastOut = await collect(adapter.stream(options('s-claude-tool-past-idle', [user('m1', 'tool-result-past-idle-then-finish')], { provider: 'local-claude-code' })))
+  assert.equal(pastOut.finish?.kind, 'stop')
+  assert.match(pastOut.text, /done after late tool_result/)
+})
+
 test('claude: silence after tool_result closes at idleCloseMs instead of activeToolCloseMs (#2556)', async (t) => {
   const adapter = makeAdapter({ idleCloseMs: 400, activeToolCloseMs: 3_000 })
   t.after(() => adapter.dispose())
@@ -432,6 +448,24 @@ test('claude: system/api_retry gets bounded activeToolCloseMs grace and clears o
   const clearedOut = await collect(adapter.stream(options('s-claude-retry-clear', [user('m1', 'api-retry-then-hang-after-stream')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
   assert.ok(Date.now() - clearedStart < 1_400, `closed after ${Date.now() - clearedStart} ms`)
   assert.equal(clearedOut.error?.code, 'LOCAL_AGENT_EXIT')
+})
+
+test('claude: clearing api_retry after idleCloseMs resets extended watchdog back to idleCloseMs (#2556)', async (t) => {
+  const adapter = makeAdapter({ idleCloseMs: 300, activeToolCloseMs: 3_000 })
+  t.after(() => adapter.dispose())
+  const started = Date.now()
+  // api_retry stays active past idleCloseMs (300ms) so watchdog extends to 3000ms;
+  // at 500ms, stream_event(message_start) clears retryingApi and then hangs with no
+  // assistant text. Emitting {type:'idle'} must reset the watchdog back to ~300ms
+  // after clear (~800ms total), NOT leave it at activeToolCloseMs (3000ms).
+  const pending = collect(adapter.stream(options('s-claude-retry-late-clear', [user('m1', 'api-retry-clear-after-idle-then-hang')], { provider: 'local-claude-code' }))).catch(error => ({ error }))
+  await delay(400)
+  assert.equal(adapter.live.has('s-claude-retry-late-clear'), true, 'api_retry must survive past idleCloseMs before clearing')
+  const outcome = await pending
+  const elapsed = Date.now() - started
+  assert.ok(elapsed >= 750 && elapsed < 1_800, `expected stall ~idleCloseMs after 500ms clear, closed after ${elapsed} ms`)
+  assert.equal(outcome.error?.code, 'LOCAL_AGENT_EXIT')
+  assert.match(outcome.error.message, /stalled/)
 })
 
 test('claude: result with subtype success and is_error true fails the turn instead of completing (#2555)', async (t) => {
@@ -1158,6 +1192,153 @@ test('codex app-server: active GET /mcp SSE listener receives list_changed witho
   assert.equal(adapter.live.get('s1').engine.child, firstChild)
   sseAbort.abort()
   await reader.cancel().catch(() => {})
+})
+
+test('codex app-server: SSE disconnect before tools/list still recycles on next non-SSE turn, while fetched tools/list does not (#2565)', async (t) => {
+  const records = {}
+  const makeTool = name => ({ name, description: name, parameters: { type: 'object', properties: {} } })
+  let tools = [makeTool('create_group')]
+  const adapter = makeAdapter({
+    records,
+    codexArgs: ['--cache-mcp-tools'],
+    toolsFor: () => tools,
+  })
+  t.after(() => adapter.dispose())
+
+  const t1 = await collect(adapter.stream(options('s1', [user('m1', 'cached-team-tools')], { provider: 'local-codex-cli' })))
+  assert.equal(t1.text, 'create_group')
+  const live1 = adapter.live.get('s1')
+  const firstChild = live1.engine.child
+  const threadId = records.s1.cliSessionId
+
+  // Open an SSE stream, push notifications/tools/list_changed, then disconnect BEFORE
+  // the client calls tools/list. servedToolSig must stay stale so the next non-SSE turn recycles.
+  const sse1Abort = new AbortController()
+  t.after(() => sse1Abort.abort())
+  const sse1Res = await fetch(live1.mcp.url, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${live1.mcp.token}`, Accept: 'text/event-stream' },
+    signal: sse1Abort.signal,
+  })
+  const reader1 = sse1Res.body.getReader()
+  const decoder = new TextDecoder()
+  assert.equal(live1.mcp.streams.size, 1)
+
+  tools = [makeTool('create_group'), makeTool('update_group')]
+  adapter.notifyToolsChanged('s1')
+  const chunk1 = await reader1.read()
+  assert.match(decoder.decode(chunk1.value), /notifications\/tools\/list_changed/)
+
+  sse1Abort.abort()
+  await reader1.cancel().catch(() => {})
+  for (let i = 0; live1.mcp.streams.size > 0 && i < 100; i += 1) await delay(10)
+  assert.equal(live1.mcp.streams.size, 0)
+
+  const t2 = await collect(adapter.stream(options('s1', [user('m1', 'cached-team-tools'), user('m2', 'cached-team-tools')], { provider: 'local-codex-cli' })))
+  assert.equal(t2.text, 'create_group, update_group')
+  assert.equal(records.s1.cliSessionId, threadId)
+  const live2 = adapter.live.get('s1')
+  const secondChild = live2.engine.child
+  assert.notEqual(secondChild, firstChild, 'dropping SSE before tools/list must still trigger recycle on next non-SSE turn')
+
+  // Now open SSE, notify, actually fetch tools/list, then close SSE: the next turn
+  // sees servedToolSig === currentSig and must NOT spuriously recycle.
+  const sse2Abort = new AbortController()
+  t.after(() => sse2Abort.abort())
+  const sse2Res = await fetch(live2.mcp.url, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${live2.mcp.token}`, Accept: 'text/event-stream' },
+    signal: sse2Abort.signal,
+  })
+  const reader2 = sse2Res.body.getReader()
+  assert.equal(live2.mcp.streams.size, 1)
+
+  tools = [makeTool('create_group'), makeTool('update_group'), makeTool('delete_group')]
+  adapter.notifyToolsChanged('s1')
+  const chunk2 = await reader2.read()
+  assert.match(decoder.decode(chunk2.value), /notifications\/tools\/list_changed/)
+
+  const listRes = await fetch(live2.mcp.url, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${live2.mcp.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/list', params: {} }),
+  }).then(r => r.json())
+  assert.deepEqual(listRes.result.tools.map(tool => tool.name), ['create_group', 'update_group', 'delete_group'])
+
+  sse2Abort.abort()
+  await reader2.cancel().catch(() => {})
+  for (let i = 0; live2.mcp.streams.size > 0 && i < 100; i += 1) await delay(10)
+  assert.equal(live2.mcp.streams.size, 0)
+
+  await collect(adapter.stream(options('s1', [user('m1', 'cached-team-tools'), user('m2', 'cached-team-tools'), user('m3', 'cached-team-tools')], { provider: 'local-codex-cli' })))
+  assert.equal(adapter.live.get('s1').engine.child, secondChild, 'once tools/list ran, closing SSE must not spuriously recycle')
+})
+
+test('codex app-server: permission downgrade during mid-recycle closeLive spawns replacement with tightened read-only policy (#2565)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-codex-perm-race-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const recordPath = join(dir, 'rpc.jsonl')
+  const records = {}
+  const makeTool = name => ({ name, description: name, parameters: { type: 'object', properties: {} } })
+  let preset = 'danger-full-access'
+  let tools = [makeTool('create_group')]
+  const adapter = makeAdapter({
+    records,
+    preset: () => preset,
+    codexArgs: ['--cache-mcp-tools', '--record', recordPath],
+    toolsFor: () => tools,
+  })
+  t.after(() => adapter.dispose())
+
+  // Turn 1: open idle Codex bridge under danger-full-access.
+  const t1 = await collect(adapter.stream(options('s1', [user('m1', 'cached-team-tools')], { provider: 'local-codex-cli' })))
+  assert.equal(t1.text, 'create_group')
+  const live1 = adapter.live.get('s1')
+  const firstChild = live1.engine.child
+  const threadId = records.s1.cliSessionId
+
+  // Pause live1.engine.close() so closeLive(live1) deletes live1 from adapter.live
+  // and suspends mid-recycle.
+  const origClose = live1.engine.close.bind(live1.engine)
+  const closeEntered = Promise.withResolvers()
+  const releaseClose = Promise.withResolvers()
+  live1.engine.close = async (...args) => {
+    closeEntered.resolve()
+    await releaseClose.promise
+    return origClose(...args)
+  }
+
+  // Trigger an idle tool-refresh recycle on Turn 2 while preset is still danger-full-access.
+  tools = [makeTool('create_group'), makeTool('update_group')]
+  const turn2Pending = collect(adapter.stream(options('s1', [user('m1', 'cached-team-tools'), user('m2', 'cached-team-tools')], { provider: 'local-codex-cli' })))
+
+  await closeEntered.promise
+  assert.equal(adapter.live.has('s1'), false, 'old live bridge is already removed from adapter.live mid-recycle')
+
+  // Tighten permissions mid-recycle and invoke closeSession as the host permission handler does.
+  preset = 'read-only'
+  const closeSessionPending = adapter.closeSession('s1', 'the permission mode changed')
+
+  releaseClose.resolve()
+  const [, t2] = await Promise.all([closeSessionPending, turn2Pending])
+  assert.equal(t2.finish?.kind, 'stop')
+  assert.equal(t2.text, 'create_group, update_group')
+  assert.equal(records.s1.cliSessionId, threadId)
+
+  const live2 = adapter.live.get('s1')
+  assert.notEqual(live2.engine.child, firstChild)
+  assert.equal(live2.preset, 'read-only')
+
+  const calls = readFileSync(recordPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  const starts = calls.filter(c => c.method === 'thread/start')
+  const resumes = calls.filter(c => c.method === 'thread/resume')
+  assert.equal(starts.length, 1)
+  assert.equal(starts[0].params.sandbox, 'danger-full-access')
+  assert.equal(starts[0].params.approvalPolicy, 'never')
+  assert.equal(resumes.length, 1)
+  assert.equal(resumes[0].params.threadId, threadId)
+  assert.equal(resumes[0].params.sandbox, 'read-only', 'replacement Codex process must launch with tightened read-only sandbox, never stale danger-full-access')
+  assert.equal(resumes[0].params.approvalPolicy, 'on-request', 'replacement Codex process must launch with on-request approvalPolicy, never stale never')
 })
 
 // #1144: Codex 0.166 reads ThreadStartParams at the top level and the MCP servers from

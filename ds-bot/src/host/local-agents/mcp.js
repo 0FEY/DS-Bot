@@ -30,11 +30,12 @@ export function flattenSchema(node) {
 export class LoopbackMcp {
   // onCall(name, args) -> Promise<{text, isError}> runs while the adapter waits
   // for the DSH result; it resolves when the tool call settles.
-  constructor(tools, onCall, { onToolsListed } = {}) {
+  constructor(tools, onCall, { onToolsListed, onStreamsEmpty } = {}) {
     this.token = randomBytes(32).toString('hex')
     this.tools = tools
     this.onCall = onCall
     this.onToolsListed = onToolsListed
+    this.onStreamsEmpty = onStreamsEmpty
     this.calls = new Map()
     this.streams = new Set()
     this.server = createServer((request, response) => void this.serve(request, response).catch(() => {
@@ -101,6 +102,7 @@ export class LoopbackMcp {
         closed = true
         clearInterval(timer)
         this.streams.delete(stream)
+        if (this.streams.size === 0) this.onStreamsEmpty?.()
         try { response.end() } catch {}
       },
     }

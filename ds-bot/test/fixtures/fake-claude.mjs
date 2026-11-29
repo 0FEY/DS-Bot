@@ -68,6 +68,28 @@ process.stdin.on('data', (chunk) => {
       }, 700)
       continue
     }
+    if (text.includes('tool-result-near-idle-then-finish')) {
+      send({ type: 'assistant', parent_tool_use_id: null, message: { id: 'm-tool-near', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'echo near' } }], stop_reason: 'tool_use' } })
+      setTimeout(() => {
+        send({ type: 'user', parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'near-done' }] } })
+      }, 300)
+      setTimeout(() => {
+        send({ type: 'assistant', parent_tool_use_id: null, message: { id: 'm-tool-near-2', content: [{ type: 'text', text: 'done after idle reset' }], stop_reason: 'end_turn' } })
+        send({ type: 'result', subtype: 'success', is_error: false, session_id: sessionId, result: 'done after idle reset', usage: { input_tokens: 10, output_tokens: 5 } })
+      }, 550)
+      continue
+    }
+    if (text.includes('tool-result-past-idle-then-finish')) {
+      send({ type: 'assistant', parent_tool_use_id: null, message: { id: 'm-tool-past', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'echo past' } }], stop_reason: 'tool_use' } })
+      setTimeout(() => {
+        send({ type: 'user', parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'past-done' }] } })
+      }, 550)
+      setTimeout(() => {
+        send({ type: 'assistant', parent_tool_use_id: null, message: { id: 'm-tool-past-2', content: [{ type: 'text', text: 'done after late tool_result' }], stop_reason: 'end_turn' } })
+        send({ type: 'result', subtype: 'success', is_error: false, session_id: sessionId, result: 'done after late tool_result', usage: { input_tokens: 10, output_tokens: 5 } })
+      }, 750)
+      continue
+    }
     if (text.includes('hang-api-retry')) {
       let attempt = 1
       send({ type: 'system', subtype: 'api_retry', attempt })
@@ -84,6 +106,13 @@ process.stdin.on('data', (chunk) => {
         send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start', message: { id: 'm-retry-cleared', usage: { input_tokens: 5, output_tokens: 1 } } } })
         send({ type: 'assistant', parent_tool_use_id: null, message: { id: 'm-retry-cleared', content: [{ type: 'text', text: 'partial' }], stop_reason: null } })
       }, 40)
+      continue
+    }
+    if (text.includes('api-retry-clear-after-idle-then-hang')) {
+      send({ type: 'system', subtype: 'api_retry', attempt: 1 })
+      setTimeout(() => {
+        send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start', message: { id: 'm-retry-late-clear' } } })
+      }, 500)
       continue
     }
     if (text.includes('result-success-is-error')) {

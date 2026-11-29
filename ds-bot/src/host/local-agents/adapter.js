@@ -155,6 +155,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.globalModelEpoch = 0
     this.modelEpochs = new Map() // route -> monotonic epoch for modelCache writes
     this.closingRoutes = new Map() // route -> in-flight closeRoute promise
+    this.closingSessions = new Map() // sessionId -> in-flight closeLive promise
     this.windows = new Map()   // route\0model -> the window the CLI reported for it
     this.probes = new Map()    // route -> { epoch, promise }
     this.activeProbes = new Set() // active askModels runs, so superseding probes stay protected
@@ -366,6 +367,11 @@ export class LocalAgentAdapter extends LlmAdapter {
   async liveFor(options, preset, { checkTools = false } = {}) {
     const sessionId = String(options.sessionId)
     const route = options.provider
+    const resolvePreset = typeof preset === 'function'
+      ? preset
+      : preset !== undefined
+        ? () => preset
+        : () => this.deps.presetFor?.(sessionId)
     let spec = this.specOf(route)
     if (spec === undefined) {
       const existing = this.live.get(sessionId)
@@ -379,6 +385,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     const closing = this.closingRoutes.get(route)
     if (closing !== undefined) {
       await closing.catch(() => {})
+      options.signal?.throwIfAborted()
+    }
+    const closingSession = this.closingSessions.get(sessionId)
+    if (closingSession !== undefined) {
+      await closingSession.catch(() => {})
       options.signal?.throwIfAborted()
     }
     spec = this.specOf(route)
@@ -417,11 +428,12 @@ export class LocalAgentAdapter extends LlmAdapter {
         && live.cliSessionId !== undefined
         && live.mcp !== undefined
         && (live.mcp.streams?.size ?? 0) === 0
-        && live.toolNamesSig !== undefined
+        && live.servedToolSig !== undefined
       const needsToolRefresh = canRecycleForTools
-        && toolSignature(this.deps.toolsFor?.(options, sessionId)) !== live.toolNamesSig
+        && toolSignature(this.deps.toolsFor?.(options, sessionId)) !== live.servedToolSig
+      const currentPreset = resolvePreset()
       if (isDeepStrictEqual(live.secrets, resolveSecrets()) && isDeepStrictEqual(live.spec?.env ?? {}, spec.env ?? {})) {
-        if ((live.model === options.model && live.preset === preset && !needsToolRefresh) || live.state !== 'idle') return live
+        if ((live.model === options.model && live.preset === currentPreset && !needsToolRefresh) || live.state !== 'idle') return live
         if (Array.isArray(live.pendingContext) && live.pendingContext.length > 0) {
           carriedContext = live.pendingContext.map(entry => ({ ...entry }))
         }
@@ -446,11 +458,17 @@ export class LocalAgentAdapter extends LlmAdapter {
       await closingBeforeSpawn.catch(() => {})
       options.signal?.throwIfAborted()
     }
+    const closingSessionBeforeSpawn = this.closingSessions.get(sessionId)
+    if (closingSessionBeforeSpawn !== undefined) {
+      await closingSessionBeforeSpawn.catch(() => {})
+      options.signal?.throwIfAborted()
+    }
     spec = this.specOf(route)
     if (spec === undefined) throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
     if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
     const record = this.deps.record(sessionId)
     const secrets = resolveSecrets()
+    const effectivePreset = resolvePreset()
     // Codex warm-resumes a loaded thread with its old MCP address (#2110), and all
     // threads in one app-server share its process environment. Each live Session
     // gets its own app-server, with its authorized secrets merged into spec.env.
@@ -495,7 +513,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       idle: undefined,
       cwd: record?.cwd,
       model: options.model,
-      preset,
+      preset: effectivePreset,
       forkFrom: record?.forkFrom === true,
       forkFallbackContext: typeof record?.forkFallbackContext === 'string' && record.forkFallbackContext !== '' ? record.forkFallbackContext : undefined,
       // What the CLI reported of its own context ({used, size, stale}) and how often
@@ -684,7 +702,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.closeFailure = { type: 'error', error }
       void this.stopTurn(live, error.message)
     }
-    this.live.delete(live.sessionId)
+    if (this.live.get(live.sessionId) === live) this.live.delete(live.sessionId)
     live.engine.forget?.(live.sessionId)
     if (error !== undefined && Object.hasOwn(live, 'handedBefore')) this.rollbackUnread(live, live.sessionId)
     live.mcp?.close()
@@ -696,7 +714,19 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     for (const waiter of live.waiters.splice(0)) waiter(live.closeFailure ?? { type: 'done', reason: 'stop' })
     const stillUsed = this.engineInUse(live.engine)
-    if (!stillUsed) await live.engine.close?.().catch(() => {})
+    if (!stillUsed) {
+      const prev = this.closingSessions.get(live.sessionId)
+      const closing = (async () => {
+        await live.engine.close?.().catch(() => {})
+        if (prev !== undefined) await prev.catch(() => {})
+      })()
+      this.closingSessions.set(live.sessionId, closing)
+      try {
+        await closing
+      } finally {
+        if (this.closingSessions.get(live.sessionId) === closing) this.closingSessions.delete(live.sessionId)
+      }
+    }
   }
 
   // Only driver permission callbacks populate this evidence; MCP/model arguments cannot.
@@ -745,10 +775,15 @@ export class LocalAgentAdapter extends LlmAdapter {
   // The Session left this CLI: its part moved on. Its process leaves; the CLI session
   // and its record stay, so opening that part again resumes it.
   async closeSession(sessionId, reason = 'the conversation moved on') {
-    const live = this.live.get(String(sessionId))
-    if (live === undefined) return
-    this.stopTurn(live, reason)
-    await this.closeLive(live, { idle: true })
+    const key = String(sessionId)
+    const live = this.live.get(key)
+    if (live !== undefined) {
+      this.stopTurn(live, reason)
+      await this.closeLive(live, { idle: true })
+      return
+    }
+    const closing = this.closingSessions.get(key)
+    if (closing !== undefined) await closing.catch(() => {})
   }
 
   isForkUnsupported(route) {
@@ -901,11 +936,13 @@ export class LocalAgentAdapter extends LlmAdapter {
     for (const live of targets) {
       if (live.mcp === undefined) continue
       const sig = toolSignature(live.tools?.())
-      if (live.toolNamesSig === sig) continue
-      // Only advance the delivered signature when an open GET /mcp SSE stream
-      // actually received the notice; non-SSE clients (such as codex app-server)
-      // keep the stale signature so liveFor() recycles on the next idle turn (#2565).
-      if (live.mcp.notifyToolsChanged() > 0) live.toolNamesSig = sig
+      if (live.servedToolSig === sig) continue
+      if ((live.mcp.streams?.size ?? 0) > 0 && live.notifiedToolSig === sig) continue
+      // Track SSE notifications separately from `servedToolSig` (which updates only
+      // when `tools/list` actually runs): if an SSE client disconnects before
+      // fetching `tools/list`, the next idle non-SSE turn still detects
+      // `servedToolSig !== currentSig` and recycles cleanly (#2565).
+      if (live.mcp.notifyToolsChanged() > 0) live.notifiedToolSig = sig
     }
   }
 
@@ -916,14 +953,17 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.tools = tools
     const sig = toolSignature(tools?.())
     if (live.mcp !== undefined) {
-      if (live.toolNamesSig !== undefined && live.toolNamesSig !== sig) {
-        if (live.mcp.notifyToolsChanged() > 0) live.toolNamesSig = sig
-      } else if (live.toolNamesSig === undefined) {
-        live.toolNamesSig = sig
+      if (live.servedToolSig !== undefined && live.servedToolSig !== sig) {
+        if (!((live.mcp.streams?.size ?? 0) > 0 && live.notifiedToolSig === sig)) {
+          if (live.mcp.notifyToolsChanged() > 0) live.notifiedToolSig = sig
+        }
+      } else if (live.servedToolSig === undefined) {
+        live.servedToolSig = sig
       }
       return live.mcp
     }
-    live.toolNamesSig = sig
+    live.servedToolSig = sig
+    live.notifiedToolSig = undefined
     const mcp = new LoopbackMcp(() => live.tools(), ({ name, arguments: args, callId }) => {
       const dshCallId = `dsbot-${callId}`
       return new Promise((resolve) => {
@@ -931,7 +971,14 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.push({ type: 'call', name, args, dshCallId })
       })
     }, {
-      onToolsListed: (listed) => { live.toolNamesSig = toolSignature(listed) },
+      onToolsListed: (listed) => {
+        const listedSig = toolSignature(listed)
+        live.servedToolSig = listedSig
+        live.notifiedToolSig = listedSig
+      },
+      onStreamsEmpty: () => {
+        live.notifiedToolSig = undefined
+      },
     })
     await mcp.listen()
     live.mcp = mcp
@@ -960,8 +1007,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const sessionId = options.sessionId
     if (sessionId === undefined) throw new LlmError('a local agent request needs a session', 'INVALID_REQUEST')
-    const preset = this.deps.presetFor(sessionId)
-    const live = await this.liveFor(options, preset, { checkTools: true })
+    const live = await this.liveFor(options, undefined, { checkTools: true })
 
     // What the request carries past the last handed message. When the marker is
     // gone the CLI session is stale or new: it gets a replay instead of a delta.
@@ -1036,7 +1082,6 @@ export class LocalAgentAdapter extends LlmAdapter {
     const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
 
-    const mode = cliMode(live.spec.kind, preset)
     if (live.engineSession === undefined && live.forkFrom === true && (live.engine.forkSupported === false || this.isForkUnsupported(live.route))) {
       // Another task already discovered this CLI rejects `--fork-session`:
       // convert this staged deferred fork directly to a fresh session with its
@@ -1086,43 +1131,65 @@ export class LocalAgentAdapter extends LlmAdapter {
     let resumeDropped = false
     if (live.engineSession === undefined) {
       const isForkOpen = live.forkFrom === true && priorCliId !== undefined
-      const openArgs = {
-        cwd,
-        mcp,
-        resumeId: priorCliId,
-        forkSession: isForkOpen,
-        resumeOnly: switchOnResumeLost && priorCliId !== undefined && !isForkOpen,
-        mode,
-        preset,
-        requiredPreset: () => this.deps.requiredPresetFor?.(sessionId),
-        review: this.deps.reviewFor?.(sessionId) === true,
-        model: options.model,
-        defaultEffort: live.defaultEffort,
-        effort: live.effort,
-        // Codex carries the team instructions as developer config on a new
-        // thread (including when thread/resume falls back to thread/start, where
-        // the callback refreshes memory before thread/start sends startup config;
-        // thread/resume itself ignores `instructions`); Claude gets them
-        // appended at spawn; ACP reads them in the first prompt below.
-        instructions: live.spec.kind === 'codex'
-          ? () => {
-              if (!freshCli) refreshMemory()
-              return instructions
-            }
-          : undefined,
-        system: live.spec.kind === 'claude' ? instructions : undefined,
-      }
-      live.engineSession = await live.engine.open(sessionId, openArgs)
-        .catch(async error => {
-          if (live.spec.kind === 'codex' || error?.code === 'LOCAL_AGENT_SESSION_LOST') await this.closeLive(live)
-          throw toLlmError(error, live)
-        })
-      if (live.dead) {
+      for (let attempt = 0; ; attempt += 1) {
+        if (live.dead) {
+          throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed before opening.`, 'LOCAL_AGENT_EXIT'), live)
+        }
+        // Re-read effective permissions right before opening so a downgrade
+        // during recycle, ensureMcp, or cwdFor never launches with stale policy.
+        const effectivePreset = this.deps.presetFor(sessionId)
+        const effectiveReview = this.deps.reviewFor?.(sessionId) === true
+        live.preset = effectivePreset
+        const openArgs = {
+          cwd,
+          mcp,
+          resumeId: priorCliId,
+          forkSession: isForkOpen,
+          resumeOnly: switchOnResumeLost && priorCliId !== undefined && !isForkOpen,
+          mode: cliMode(live.spec.kind, effectivePreset),
+          preset: effectivePreset,
+          requiredPreset: () => this.deps.requiredPresetFor?.(sessionId),
+          review: effectiveReview,
+          model: options.model,
+          defaultEffort: live.defaultEffort,
+          effort: live.effort,
+          // Codex carries the team instructions as developer config on a new
+          // thread (including when thread/resume falls back to thread/start, where
+          // the callback refreshes memory before thread/start sends startup config;
+          // thread/resume itself ignores `instructions`); Claude gets them
+          // appended at spawn; ACP reads them in the first prompt below.
+          instructions: live.spec.kind === 'codex'
+            ? () => {
+                if (!freshCli) refreshMemory()
+                return instructions
+              }
+            : undefined,
+          system: live.spec.kind === 'claude' ? instructions : undefined,
+        }
+        live.engineSession = await live.engine.open(sessionId, openArgs)
+          .catch(async error => {
+            if (live.spec.kind === 'codex' || error?.code === 'LOCAL_AGENT_SESSION_LOST') await this.closeLive(live)
+            throw toLlmError(error, live)
+          })
+        if (live.dead) {
+          const openedSession = live.engineSession
+          live.engineSession = undefined
+          await live.engine.closeSession?.(openedSession).catch(() => {})
+          live.engine.forget?.(sessionId)
+          throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
+        }
+        const latestPreset = this.deps.presetFor(sessionId)
+        const latestReview = this.deps.reviewFor?.(sessionId) === true
+        if (latestPreset === effectivePreset && latestReview === effectiveReview) break
         const openedSession = live.engineSession
         live.engineSession = undefined
         await live.engine.closeSession?.(openedSession).catch(() => {})
         live.engine.forget?.(sessionId)
-        throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
+        if (live.spec.kind === 'codex') await live.engine.close?.().catch(() => {})
+        if (attempt >= 2) {
+          await this.closeLive(live, { idle: true }).catch(() => {})
+          throw new LlmError(`${live.spec.name} permission mode changed repeatedly while opening.`, 'LOCAL_AGENT_EXIT')
+        }
       }
       // A resumed CLI reports its id only with `system/init`: keep the saved one
       // in the meantime, or a resume that fails would erase it. When DS Bot owns
@@ -1745,11 +1812,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     const record = live === undefined ? this.deps.record(sessionId) : undefined
     if (live === undefined && record?.cliSessionId === undefined) throw new LlmError('this conversation has no session of its local agent yet', 'LOCAL_AGENT_ERROR')
     if (live?.spec.kind === 'codex' && live.state === 'idle' && live.pending.size === 0) {
-      live = await this.liveFor({ sessionId, provider: live.route, model: live.model, signal }, this.deps.presetFor(sessionId))
+      live = await this.liveFor({ sessionId, provider: live.route, model: live.model, signal })
     }
     let opened = false
     if (live === undefined || live.engineSession === undefined || live.engineSession.dead === true) {
-      live ??= await this.liveFor({ sessionId, provider: record.route, model: record.model, signal }, this.deps.presetFor(sessionId))
+      live ??= await this.liveFor({ sessionId, provider: record.route, model: record.model, signal })
       opened = true
       try {
         await this.openFor(live, sessionId)
@@ -1786,14 +1853,16 @@ export class LocalAgentAdapter extends LlmAdapter {
   async openFor(live, sessionId) {
     const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
+    const effectivePreset = this.deps.presetFor(sessionId)
+    live.preset = effectivePreset
     const priorCliId = live.cliSessionId
     live.engineSession = await live.engine.open(sessionId, {
       cwd,
       mcp: undefined,
       resumeId: priorCliId,
       resumeOnly: priorCliId !== undefined,
-      mode: cliMode(live.spec.kind, live.preset),
-      preset: live.preset,
+      mode: cliMode(live.spec.kind, effectivePreset),
+      preset: effectivePreset,
       requiredPreset: () => this.deps.requiredPresetFor?.(sessionId),
       review: this.deps.reviewFor?.(sessionId) === true,
       model: live.model,
