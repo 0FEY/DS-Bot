@@ -395,6 +395,9 @@ export function install(rt) {
       if (typeof legacyId !== 'string' || legacyId === '') continue
       const isTerminal = id => ['done', 'failed', 'stopped'].includes(coordDb.getWork(id)?.status)
       if (isTerminal(work.workId)) {
+        // Only a `done` work can have delivered a legacy reply; cancelled (`stopped`) or
+        // `failed` delegations must never falsely mark an unsent reply as delivered.
+        if (work.status !== 'done') continue
         let record
         try {
           record = rt.undeliveredReplyOf(work.botId, undefined, legacyId)
@@ -403,6 +406,20 @@ export function install(rt) {
           continue
         }
         if (record === undefined) continue
+        const expectedText = typeof record.text === 'string' ? record.text : ''
+        // Require positive evidence that THIS exact reply actually landed in the caller's
+        // inbox (`kind === 'result'`, `outcome === 'done'`, matching call & text) before
+        // reconciling the missing ledger `delivered` mark.
+        const matchingCalls = coordDb.listCalls({ childWorkId: work.workId, limit: null })
+          .filter(call => call.status === 'done' && (record.to === undefined || call.callerBotId === record.to))
+        const deliveredInInbox = matchingCalls.some((call) => {
+          const rows = coordDb.listInbox(call.parentWorkId, { limit: null })
+          return rows.some(msg => msg.kind === 'result'
+            && msg.callId === call.callId
+            && msg.payload?.outcome === 'done'
+            && (msg.bodyPreview ?? '') === expectedText)
+        })
+        if (!deliveredInInbox) continue
         try {
           await rt.markReplyDelivered?.(record.from, record.to, legacyId)
         } catch (error) {

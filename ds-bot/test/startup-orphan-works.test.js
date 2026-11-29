@@ -1312,16 +1312,16 @@ test('a caller-repair failure rolls the whole empty-shell drop back atomically i
   }
 })
 
-test('an open user_question beyond the first 20 closed waits protects a work from the empty-shell sweep', async (t) => {
+test('an open user_question beyond the first 20 open call waits protects a work from the empty-shell sweep', async (t) => {
   const home = tempHome('ds-bot-shell-wait-window-')
 
   seedCoord(home, (db) => {
     db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'dm-a' })
     db.ensureForegroundWork({ botId: 'b', workId: 'fg:b', logicalAddress: 'foreground:b', sessionId: 'dm-b' })
-    // The work is bare EXCEPT for one open user_question — but that question sits behind
-    // 20 already-cancelled waits. Any scan limited to the first rows sees only `call`-like
-    // bookkeeping and the question beyond the cutoff, misjudging live engagement as a bare
-    // shell: the work would be dropped and the user's question cancelled silently.
+    // The work is bare EXCEPT for one open user_question — sitting behind 20 OPEN `call`
+    // waits (all pointing to bare empty child shells). Any scan limited to the first 20 open
+    // waits sees only `call` bookkeeping and misses the 21st open user_question, misjudging
+    // live engagement as a bare shell and silently cancelling the user's question.
     db.createWork({
       workId: 'ex-question-shell', botId: 'b', kind: 'task', logicalAddress: 'task:ex-question-shell',
       status: 'waiting', parentWorkId: 'fg:a', sessionId: 'dm-b',
@@ -1332,9 +1332,15 @@ test('an open user_question beyond the first 20 closed waits protects a work fro
     })
     db.parkWaiting('ex-question-shell')
     for (let i = 0; i < 20; i += 1) {
-      const waitId = `wt_closed_${i}`
-      db.addWait({ waitId, workId: 'ex-question-shell', kind: 'user_question', targetId: `question:closed-${i}` })
-      db.resolveWait({ waitId, status: 'cancelled', resolution: { reason: 'superseded' }, wake: false })
+      const childId = `ex-empty-sub-${i}`
+      db.createWork({
+        workId: childId, botId: 'c', kind: 'task', logicalAddress: `task:${childId}`,
+        status: 'waiting', parentWorkId: 'ex-question-shell', sessionId: 'dm-c',
+      })
+      db.createCall({
+        callId: `c_empty_sub_${i}`, parentWorkId: 'ex-question-shell', childWorkId: childId,
+        callerBotId: 'b', calleeBotId: 'c', returnAddress: 'task:ex-question-shell',
+      })
     }
     db.addWait({
       waitId: 'wt_live_question',
@@ -1452,4 +1458,36 @@ test('a legacy long reply replays its file attachments intact instead of droppin
   for await (const chunk of attachments.readFileStream(file)) readBack += decoder.decode(chunk, { stream: true })
   readBack += decoder.decode()
   assert.equal(readBack, wholeBody, 'the attachment holds the complete long reply')
+})
+
+test('a cancelled legacy delegation with an unsent ledger reply is never falsely marked delivered on restart', async (t) => {
+  const home = tempHome('ds-bot-cancelled-ledger-')
+  const ledger = join(home, 'ledger')
+  mkdirSync(ledger)
+  const pairFile = join(ledger, 'pair-b-c.jsonl')
+  writeFileSync(pairFile, JSON.stringify({ id: 'reply-unsent', from: 'b', to: 'c', role: 'reply', replyTo: 'ex-cancelled', text: 'Never sent to caller.' }) + '\n')
+
+  seedCoord(home, (db) => {
+    db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'dm-a' })
+    db.ensureForegroundWork({ botId: 'b', workId: 'fg:b', logicalAddress: 'foreground:b', sessionId: 'dm-b' })
+    db.ensureForegroundWork({ botId: 'c', workId: 'fg:c', logicalAddress: 'foreground:c', sessionId: 'dm-c' })
+    db.createWork({
+      workId: 'handoff:ex-cancelled', botId: 'b', kind: 'task', logicalAddress: 'task:ex-cancelled',
+      status: 'waiting', parentWorkId: 'fg:c', sessionId: 'dm-b',
+      meta: { migratedFrom: 'state.works', legacyWorkId: 'ex-cancelled' },
+    })
+    db.createCall({
+      callId: 'c_ex-cancelled', parentWorkId: 'fg:c', childWorkId: 'handoff:ex-cancelled',
+      callerBotId: 'c', calleeBotId: 'b', returnAddress: 'foreground:c',
+    })
+    db.settleWork({ workId: 'handoff:ex-cancelled', outcome: 'stopped', force: true, notifyParents: false })
+  })
+
+  const host = startHost(t, { home, team: seedTeam() })
+  await host.rt.adoptLiveWork()
+  await realDelay(150)
+
+  const lines = readFileSync(pairFile, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.equal(lines.some(entry => entry.role === 'delivered' && entry.replyTo === 'ex-cancelled'), false, 'cancelled delegation must never receive a false delivered mark')
+  assert.ok(host.rt.undeliveredReplyOf('b', 'c', 'ex-cancelled') !== undefined, 'unsent ledger reply stays unconfirmed')
 })
