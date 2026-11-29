@@ -2041,7 +2041,7 @@ export function install(rt) {
         handle.stopWork(work.workId, { reason: 'Group or member no longer exists' })
         continue
       }
-      if (isCallWork(work)) {
+      if (isCallWork(work) || isInviteWork(work)) {
         if (!room.members.includes(work.botId)) {
           await settleRoomCallWork(room, work.workId, 'stopped', { member, allowPaused: true })
           continue
@@ -2453,13 +2453,14 @@ export function install(rt) {
     resumeBy,
     existingChildren,
     goal,
+    claimKeys,
   } = {}) {
     if (callees.length === 0) return { ok: true }
     const room = rt.roomOf(round.roomId)
     let childWorkByBot = existingChildren
     let effectiveCallees = callees
     if (by !== undefined && !resultOnly && resumeWorkId === undefined && childWorkByBot === undefined && room !== undefined) {
-      const opened = openRoomCall(room, by, callees, { parentWorkId, callerExchangeId, follows, returnAddress, goal })
+      const opened = openRoomCall(room, by, callees, { parentWorkId, callerExchangeId, follows, returnAddress, goal, claimKeys })
       if (opened?.cycle === true) {
         return { cycle: true, target: opened.target }
       }
@@ -3005,6 +3006,7 @@ export function install(rt) {
         follows: extra.route?.follows,
         returnAddress: extra.returnAddress,
         ...(callGoal ? { goal: callGoal } : {}),
+        ...(Array.isArray(extra.claimKeys) && extra.claimKeys.length > 0 ? { claimKeys: extra.claimKeys } : {}),
         ...(preopened ? { existingChildren: preopened } : {}),
       })
       if (result.cycle) return 'cycle'
@@ -3015,16 +3017,34 @@ export function install(rt) {
       return true
     }
     // `invite`
-    const preopened = extra.preopenedChildren && typeof extra.preopenedChildren === 'object'
+    let preopened = extra.preopenedChildren && typeof extra.preopenedChildren === 'object'
       ? new Map(Object.entries(extra.preopenedChildren))
       : undefined
-    callIn(round, speakers, `${sender.name} invited you to reply`, undefined, {
+    let inviteSpeakers = speakers
+    if (preopened === undefined) {
+      const members = room.members.map(rt.botOf).filter(Boolean)
+      const inviteGoal = typeof extra.taskGoal === 'string' && extra.taskGoal.trim() !== ''
+        ? extra.taskGoal.trim()
+        : stripLeadingMentions(text, members)
+      if (inviteGoal !== '') {
+        const opened = openRoomInviteWork(room, speakers, { goal: inviteGoal, claimKeys: extra.claimKeys })
+        if (opened?.duplicate === true) return { duplicate: true, error: opened.error, target: opened.target }
+        if (opened?.children?.length > 0) {
+          preopened = new Map(opened.children.map(item => [item.peer.id, item.work.workId]))
+          if (opened.duplicates?.length > 0) {
+            const admittedIds = new Set(opened.children.map(item => item.peer.id))
+            inviteSpeakers = speakers.filter(peer => admittedIds.has(peer.id))
+          }
+        }
+      }
+    }
+    callIn(round, inviteSpeakers, `${sender.name} invited you to reply`, undefined, {
       ordered,
       ...(preopened ? { existingChildren: preopened } : {}),
     })
-    if (rt.isAdminOf(room, sender.id)) for (const peer of speakers) rt.goalTaskWorking?.(room.id, peer.id)
-    expandScopedReports(room.id, sender.id, speakers)
-    if (extra.reportBack) trackScopedReport(room, sender, extra, speakers.map(peer => peer.id))
+    if (rt.isAdminOf(room, sender.id)) for (const peer of inviteSpeakers) rt.goalTaskWorking?.(room.id, peer.id)
+    expandScopedReports(room.id, sender.id, inviteSpeakers)
+    if (extra.reportBack) trackScopedReport(room, sender, extra, inviteSpeakers.map(peer => peer.id))
     return true
   }
 
@@ -3681,7 +3701,43 @@ export function install(rt) {
         : round.nudge !== undefined && !round.closed && !round.abort?.signal.aborted))
     const openingBotPost = postExtra.late !== true && postExtra.progress !== true && !noticeOnly
 
+    const reserveRoomPost = () => {
+      if (noticeOnly || !isCallRoute(postExtra.route)) return { ok: true, preopenedWorkIds: [] }
+      const members = room.members.map(rt.botOf).filter(Boolean)
+      const callTargets = addressedMembers(postExtra.route, members, sender.id)
+      const callGoal = typeof postExtra.taskGoal === 'string' && postExtra.taskGoal.trim() !== ''
+        ? postExtra.taskGoal.trim()
+        : stripLeadingMentions(text, members)
+      if (callTargets.length === 0 || callGoal === '') return { ok: true, preopenedWorkIds: [] }
+      const callKind = openingCall(room, { ...postExtra, botId: sender.id, name: sender.name, text }).kind
+      const opened = callKind === 'call'
+        ? openRoomCall(room, sender.id, callTargets, {
+            parentWorkId: postExtra.parentWorkId ?? postExtra.parentBatchKey,
+            callerExchangeId: postExtra.callerExchangeId,
+            follows: postExtra.route?.follows,
+            returnAddress: postExtra.returnAddress,
+            goal: callGoal,
+            claimKeys: postExtra.claimKeys,
+          })
+        : openRoomInviteWork(room, callTargets, { goal: callGoal, claimKeys: postExtra.claimKeys })
+      if (opened?.cycle === true) return { outcome: { cycle: true } }
+      if (opened?.duplicate === true) return { outcome: { duplicate: true, error: opened.error, target: opened.target } }
+      const workIds = []
+      if (opened?.children?.length > 0) {
+        postExtra.preopenedChildren = Object.fromEntries(opened.children.map(item => [item.peer.id, item.work.workId]))
+        workIds.push(...opened.children.map(item => item.work.workId))
+        if (opened.duplicates?.length > 0) {
+          const admittedIds = opened.children.map(item => item.peer.id)
+          if (Array.isArray(postExtra.route?.to)) postExtra.route = { ...postExtra.route, to: admittedIds }
+          if (Array.isArray(postExtra.mentions?.ids)) postExtra.mentions = { ...postExtra.mentions, ids: admittedIds }
+        }
+      }
+      return { ok: true, preopenedWorkIds: workIds }
+    }
+
     if (running !== undefined) {
+      const reserved = reserveRoomPost()
+      if (reserved.outcome !== undefined) return reserved.outcome
       if (openingBotPost) rt.taintRoomImOrigin?.(room.id, postOrigin)
       const { tainted } = openingBotPost
         ? applyIncomingOrigin(room, postOrigin, { excludeReportId: postExtra.reportId, wasWorking: true })
@@ -3728,38 +3784,9 @@ export function install(rt) {
     }
 
     const agent = await rt.resolveAgent(rt.sessionOfRoom(room))
-    let preopenedWorkIds = []
-    if (!noticeOnly && isCallRoute(postExtra.route)) {
-      const members = room.members.map(rt.botOf).filter(Boolean)
-      const callTargets = addressedMembers(postExtra.route, members, sender.id)
-      const callGoal = typeof postExtra.taskGoal === 'string' && postExtra.taskGoal.trim() !== ''
-        ? postExtra.taskGoal.trim()
-        : stripLeadingMentions(text, members)
-      if (callTargets.length > 0 && callGoal !== '') {
-        const callKind = openingCall(room, { ...postExtra, botId: sender.id, name: sender.name, text }).kind
-        const opened = callKind === 'call'
-          ? openRoomCall(room, sender.id, callTargets, {
-              parentWorkId: postExtra.parentWorkId ?? postExtra.parentBatchKey,
-              callerExchangeId: postExtra.callerExchangeId,
-              follows: postExtra.route?.follows,
-              returnAddress: postExtra.returnAddress,
-              goal: callGoal,
-              claimKeys: postExtra.claimKeys,
-            })
-          : openRoomInviteWork(room, callTargets, { goal: callGoal, claimKeys: postExtra.claimKeys })
-        if (opened?.cycle === true) return { cycle: true }
-        if (opened?.duplicate === true) return { duplicate: true, error: opened.error, target: opened.target }
-        if (opened?.children?.length > 0) {
-          postExtra.preopenedChildren = Object.fromEntries(opened.children.map(item => [item.peer.id, item.work.workId]))
-          preopenedWorkIds = opened.children.map(item => item.work.workId)
-          if (opened.duplicates?.length > 0) {
-            const admittedIds = opened.children.map(item => item.peer.id)
-            if (Array.isArray(postExtra.route?.to)) postExtra.route = { ...postExtra.route, to: admittedIds }
-            if (Array.isArray(postExtra.mentions?.ids)) postExtra.mentions = { ...postExtra.mentions, ids: admittedIds }
-          }
-        }
-      }
-    }
+    const reserved = reserveRoomPost()
+    if (reserved.outcome !== undefined) return reserved.outcome
+    const preopenedWorkIds = reserved.preopenedWorkIds
 
     const exchangeId = randomUUID()
     let tracksRelay = false

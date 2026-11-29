@@ -467,6 +467,103 @@ test('external post_to_group reserves invite work, resolveAgent failure strands 
   assert.match(reclaimed, /Claimed "queue:ops-only-77" for Dev/)
 })
 
+test('active-room post_to_group reserves claim, orphaned room_invite releases claim on restart, and deliver_to="user" acquires and releases its claim', async (t) => {
+  const home = tempHome()
+  const cfg = team({ group: true })
+  cfg.rooms.r1.members = ['b', 'c']
+  cfg.rooms.r1.admin = 'b'
+  delete cfg.rooms.r1.sessions.a
+  const { rt, tool, stop, agentOf, emit } = await boot(home, cfg)
+  t.after(async () => { await stop(); cleanup(home) })
+
+  // 1. post_to_group into an ALREADY ACTIVE room reserves room_invite work and claim_key.
+  const activeRound = {
+    roomId: 'r1',
+    closed: false,
+    starting: false,
+    abort: new AbortController(),
+    slots: [],
+    failed: [],
+    batches: 0,
+    nudge: () => {},
+  }
+  rt.roomProgress.set('active-round-1', activeRound)
+  try {
+    const activePost = await tool('post_to_group', {
+      group: 'Eng',
+      message: '@Dev fix active room task #8801',
+      claim_key: 'Fei-Craft/DS-Bot#8801',
+      report_back: false,
+    }, 'a')
+    assert.match(activePost, /Posted in "Eng"/)
+    assert.equal(rt.coordDb.getClaim('gh:fei-craft/ds-bot#8801')?.botId, 'b')
+
+    await assert.rejects(
+      tool('delegate_work', {
+        to: 'Ops',
+        goal: 'also fix #8801',
+        claim_key: 'Fei-Craft/DS-Bot#8801',
+      }, 'a'),
+      /already held by Dev/i,
+    )
+  } finally {
+    rt.roomProgress.delete('active-round-1')
+  }
+
+  // 2. Orphaned room_invite work releases its claim during startup reconciliation (`settleRoomBatches`).
+  const orphanInvite = rt.coordDb.listWorks({ botId: 'b', kind: 'room_work' }).find(w => w.meta?.role === 'room_invite' && w.status === 'queued')
+  assert.ok(orphanInvite, 'expected queued room_invite work from active-room post_to_group')
+  await rt.settleRoomBatches()
+  assert.equal(rt.coordDb.getWork(orphanInvite.workId)?.status, 'stopped')
+  assert.equal(rt.coordDb.getClaim('gh:fei-craft/ds-bot#8801'), undefined)
+
+  // 3. deliver_to="user" acquires its claim_key atomically and releases it when the foreground turn finishes.
+  const userDelegation = await tool('delegate_work', {
+    to: 'Dev',
+    goal: 'deliver user report for #8803',
+    deliver_to: 'user',
+    claim_key: 'Fei-Craft/DS-Bot#8803',
+  }, 'c')
+  assert.match(userDelegation, /Delegated to Dev/)
+  assert.equal(rt.coordDb.getClaim('gh:fei-craft/ds-bot#8803')?.botId, 'b')
+
+  // Duplicate delegation (both private and deliver_to="user") is refused while active.
+  await assert.rejects(
+    tool('delegate_work', {
+      to: 'Ops',
+      goal: 'duplicate report for #8803',
+      claim_key: 'Fei-Craft/DS-Bot#8803',
+    }, 'a'),
+    /already held by Dev/i,
+  )
+  await assert.rejects(
+    tool('delegate_work', {
+      to: 'Dev',
+      goal: 'deliver user report for #8803',
+      deliver_to: 'user',
+    }, 'c'),
+    /already executing this task/i,
+  )
+
+  // Complete Dev's foreground turn and verify the claim and tracking work are released.
+  const devAgent = agentOf('b')
+  assert.ok(devAgent && devAgent.calls.length > 0, 'expected foreground delivery to Dev')
+  const userMsg = devAgent.calls[0][1]
+  emit('b', 'turn/start', { turn: 1 })
+  emit('b', 'user/message', { content: userMsg.content, source: userMsg.source })
+  emit('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'Report delivered to the user.' }] } })
+  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(rt.coordDb.getClaim('gh:fei-craft/ds-bot#8803'), undefined)
+
+  const afterRelease = await tool('delegate_work', {
+    to: 'Ops',
+    goal: 'follow-up report for #8803',
+    claim_key: 'Fei-Craft/DS-Bot#8803',
+  }, 'a')
+  assert.match(afterRelease, /^Delegated work #W/)
+})
+
 test('schema migration v3 -> v4 preserves existing works and enables goal_key dedup and task_claims', (t) => {
   const home = tempHome()
   t.after(() => cleanup(home))

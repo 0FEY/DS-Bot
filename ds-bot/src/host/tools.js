@@ -456,45 +456,67 @@ export function install(rt) {
 
     if (writableCoordDb() && typeof rt.kickScheduler === 'function') {
       if (toUser) {
-        const conflict = rt.coordDb.findAdmissionConflict?.({
-          botId: target.id,
-          goal: text,
-          ...(claimKeys?.length ? { claimKeys } : {}),
-        })
-        if (conflict !== undefined) {
-          if (request !== undefined) request.unsent = true
-          refuse(formatAdmissionConflict(conflict, target.name, sender.id))
-        }
         const fgTarget = rt.ensureForegroundWorkForBot?.(target.id)
         if (fgTarget === undefined) refuse(`Unknown Bot ${target.name}.`)
-        rt.coordDb.receiveMessage({
-          workId: fgTarget.workId,
-          kind: 'request',
-          dedupKey: request?.dedupKey ?? `delegate_user:${exchangeId}`,
-          senderAddress: senderReturn,
-          senderBotId: sender.id,
-          bodyPreview: oneLine(text, 400),
-          payload: {
-            role: 'request',
-            audience: 'user',
-            fromId: sender.id,
-            fromName: sender.name,
-            toId: target.id,
-            text: long.text,
-            renderedText: `[Work from ${sender.name} · the user sees your reply here]\n${long.text}`,
-            source: {
-              senderName: sender.name,
+        const trackingWorkId = `user_call:${exchangeId}`
+        try {
+          rt.coordDb.createWork({
+            workId: trackingWorkId,
+            botId: target.id,
+            kind: 'task',
+            logicalAddress: `user-call:${target.id}:${exchangeId}`,
+            status: 'waiting',
+            priority: 'foreground',
+            originKind: 'bot',
+            visibility: target.private === true ? 'private' : 'direct',
+            privacyScoped: target.private === true,
+            sessionId: rt.chatOf(target.id),
+            goal: text,
+            ...(claimKeys?.length ? { claimKeys } : {}),
+            meta: { role: 'user_delegation', fgWorkId: fgTarget.workId, exchangeId, callerBotId: sender.id },
+          })
+        } catch (err) {
+          const admissionMsg = formatAdmissionError(err, target.name, sender.id)
+          if (admissionMsg !== undefined) {
+            if (request !== undefined) request.unsent = true
+            refuse(admissionMsg)
+          }
+          throw err
+        }
+        try {
+          rt.coordDb.receiveMessage({
+            workId: fgTarget.workId,
+            kind: 'request',
+            dedupKey: request?.dedupKey ?? `delegate_user:${exchangeId}`,
+            senderAddress: senderReturn,
+            senderBotId: sender.id,
+            bodyPreview: oneLine(text, 400),
+            payload: {
+              role: 'request',
               audience: 'user',
+              fromId: sender.id,
+              fromName: sender.name,
+              toId: target.id,
+              text: long.text,
+              renderedText: `[Work from ${sender.name} · the user sees your reply here]\n${long.text}`,
+              source: {
+                senderName: sender.name,
+                audience: 'user',
+                ...(follows ? { follows } : {}),
+              },
+              ...(long.files?.length ? { files: long.files } : {}),
+              ...(long.length !== undefined ? { length: long.length } : {}),
               ...(follows ? { follows } : {}),
+              exchangeId,
+              trackingWorkId,
             },
-            ...(long.files?.length ? { files: long.files } : {}),
-            ...(long.length !== undefined ? { length: long.length } : {}),
-            ...(follows ? { follows } : {}),
-            exchangeId,
-          },
-          priority: 'foreground',
-          wake: true,
-        })
+            priority: 'foreground',
+            wake: true,
+          })
+        } catch (err) {
+          try { rt.coordDb.stopWork(trackingWorkId, { reason: 'user_delegation_enqueue_failed', notifyParents: false }) } catch {}
+          throw err
+        }
         rt.recordPairExchange?.({
           id: exchangeId,
           from: sender.id,

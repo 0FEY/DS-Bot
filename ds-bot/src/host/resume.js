@@ -347,6 +347,23 @@ export function install(rt) {
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.settleRoomBatches?.()
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      // Reconcile orphaned `deliver_to: "user"` reservation works whose foreground inbox
+      // no longer holds an unread message referencing them and whose foreground chat is idle.
+      try {
+        const waitingDirect = coordDb.listWorks({ kind: 'task', statuses: ['waiting'], limit: 500 })
+        for (const w of waitingDirect) {
+          if (w.meta?.role !== 'user_delegation') continue
+          const fgWorkId = w.meta.fgWorkId
+          const fgWork = fgWorkId ? coordDb.getWork(fgWorkId) : undefined
+          const hasPendingMsg = fgWork !== undefined
+            && coordDb.listInbox(fgWork.workId, { unreadOnly: true }).some(m => m.payload?.trackingWorkId === w.workId)
+          const fgLive = fgWork?.sessionId && rt.live?.get(fgWork.sessionId)?.turn !== undefined
+          if (!hasPendingMsg && !fgLive) {
+            coordDb.stopWork(w.workId, { reason: 'Orphaned user-directed delegation after restart', notifyParents: false })
+          }
+        }
+      } catch { /* best-effort */ }
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.reconcileApiRuns?.()
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.kickScheduler?.()

@@ -796,6 +796,9 @@ export function install(rt) {
     const explicitSessionId = work.kind === 'foreground'
       ? unreadMessages.find(m => typeof m.payload?.sessionId === 'string' && m.payload.sessionId !== '')?.payload?.sessionId
       : undefined
+    const trackingWorkIds = work.kind === 'foreground'
+      ? unreadMessages.map(m => m.payload?.trackingWorkId).filter(id => typeof id === 'string' && id !== '')
+      : []
     const sessionId = explicitSessionId ?? rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
     if (!sessionId) {
       if (work.kind !== 'foreground') {
@@ -808,6 +811,9 @@ export function install(rt) {
         if (res.settled) emitWorkSettled({ outcome: 'failed', ...res })
       } else {
         coordDb.yieldWork({ workId: work.workId, claimToken, nextStatus: 'idle', expectedRevision: claimedRevision, expectedInboxSeq: claimedInboxSeq })
+        for (const tid of trackingWorkIds) {
+          try { coordDb.settleWork({ workId: tid, outcome: 'failed', force: true }) } catch {}
+        }
       }
       return 'settled'
     }
@@ -849,6 +855,7 @@ export function install(rt) {
       deliveryKey,
       throughSeq,
       logicalAddress: work.logicalAddress,
+      ...(trackingWorkIds.length > 0 ? { trackingWorkIds } : {}),
     }
     activeClaims.set(sessionId, claimRecord)
     activeWorkClaims.set(work.workId, sessionId)
@@ -1005,6 +1012,12 @@ export function install(rt) {
         activeWorkClaims.set(work.workId, sessionId)
       } else {
         coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: status })
+        if (trackingWorkIds.length > 0) {
+          const trackOutcome = status.status === 'failed' ? 'failed' : status.status === 'completed' ? 'done' : 'stopped'
+          for (const tid of trackingWorkIds) {
+            try { coordDb.settleWork({ workId: tid, outcome: trackOutcome, force: true }) } catch {}
+          }
+        }
       }
       return 'reconciled'
     }
@@ -1277,6 +1290,12 @@ export function install(rt) {
           expectedInboxSeq: active.claimedInboxSeq,
           ackThroughSeq: active.throughSeq,
         })
+        if (!isYielded && Array.isArray(active.trackingWorkIds) && active.trackingWorkIds.length > 0) {
+          const trackOutcome = event.type === 'turn/failed' ? 'failed' : event.type === 'turn/aborted' ? 'stopped' : 'done'
+          for (const tid of active.trackingWorkIds) {
+            try { coordDb.settleWork({ workId: tid, outcome: trackOutcome, force: true }) } catch {}
+          }
+        }
       } else if (event.type === 'turn/failed') {
         const failure = event.failure ?? { code: 'turn/failed', message: 'Turn failed' }
         const res = coordDb.settleWork({
