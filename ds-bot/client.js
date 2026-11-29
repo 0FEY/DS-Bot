@@ -1436,6 +1436,7 @@ var init_zh = __esm({
       "Created group": "已创建群聊",
       "Couldn't create the group": "没能创建群聊",
       "Updated group": "已更新群聊",
+      "Couldn't update the Bot": "没能更新 Bot",
       "Couldn't update the group": "没能更新群聊",
       "Deleted group": "已删除群聊",
       "Couldn't delete the group": "没能删除群聊",
@@ -4762,6 +4763,7 @@ var init_ja = __esm({
       "Created group": "グループを作成しました",
       "Couldn't create the group": "グループを作成できませんでした",
       "Updated group": "グループを更新しました",
+      "Couldn't update the Bot": "Bot を更新できませんでした",
       "Couldn't update the group": "グループを更新できませんでした",
       "Deleted group": "グループを削除しました",
       "Couldn't delete the group": "グループを削除できませんでした",
@@ -8682,6 +8684,7 @@ var init_ko = __esm({
       "Created group": "그룹 채팅 생성됨",
       "Couldn't create the group": "그룹 채팅을 만들지 못했습니다",
       "Updated group": "그룹 채팅 업데이트됨",
+      "Couldn't update the Bot": "Bot을 업데이트하지 못했습니다",
       "Couldn't update the group": "그룹 채팅을 업데이트하지 못했습니다",
       "Deleted group": "그룹 채팅 삭제됨",
       "Couldn't delete the group": "그룹 채팅을 삭제하지 못했습니다",
@@ -12617,6 +12620,7 @@ var init_es = __esm({
       "Created group": "Grupo creado",
       "Couldn't create the group": "No se pudo crear el grupo",
       "Updated group": "Grupo actualizado",
+      "Couldn't update the Bot": "No se pudo actualizar el Bot",
       "Couldn't update the group": "No se pudo actualizar el grupo",
       "Deleted group": "Grupo eliminado",
       "Couldn't delete the group": "No se pudo eliminar el grupo",
@@ -16522,6 +16526,7 @@ var init_fr = __esm({
       "Created group": "Groupe créé",
       "Couldn't create the group": "Impossible de créer le groupe",
       "Updated group": "Groupe mis à jour",
+      "Couldn't update the Bot": "Impossible de mettre à jour le Bot",
       "Couldn't update the group": "Impossible de mettre à jour le groupe",
       "Deleted group": "Groupe supprimé",
       "Couldn't delete the group": "Impossible de supprimer le groupe",
@@ -20442,6 +20447,7 @@ var init_de = __esm({
       "Created group": "Gruppenchat erstellt",
       "Couldn't create the group": "Gruppenchat konnte nicht erstellt werden",
       "Updated group": "Gruppenchat aktualisiert",
+      "Couldn't update the Bot": "Bot konnte nicht aktualisiert werden",
       "Couldn't update the group": "Gruppenchat konnte nicht aktualisiert werden",
       "Deleted group": "Gruppenchat gelöscht",
       "Couldn't delete the group": "Gruppenchat konnte nicht gelöscht werden",
@@ -53151,8 +53157,13 @@ function renderCall(call2, { sessionId, roster, actions, useRoster, useUi, useWo
       return (0, import_react39.createElement)(EventLine, { prefix: t("Created"), bots: [created], onOpen: (bot) => actions.openSession(bot.id) });
     }
     case "update_bot": {
+      if (!done) return (0, import_react39.createElement)(CellEmpty);
+      const result = contentText(call2.content);
+      if (call2.isError || !result.startsWith("Updated ")) {
+        return (0, import_react39.createElement)("div", { className: "bt-event", title: result }, t("Couldn't update the Bot"));
+      }
       const target = findBot(arg("name")) ?? findBot(arg("bot")) ?? (arg("bot") ? void 0 : self);
-      return done && target ? (0, import_react39.createElement)(EventLine, { prefix: t("Updated"), bots: [target], onOpen: (bot) => actions.openSession(bot.id) }) : (0, import_react39.createElement)(CellEmpty);
+      return target ? (0, import_react39.createElement)(EventLine, { prefix: t("Updated"), bots: [target], onOpen: (bot) => actions.openSession(bot.id) }) : (0, import_react39.createElement)(CellEmpty);
     }
     case "group_relay":
       return (0, import_react39.createElement)(GroupReplies, { sessionId, callId: call2.callId, done, content: call2.content, roster, actions, useRoster, useUi, useWork, openFile });
