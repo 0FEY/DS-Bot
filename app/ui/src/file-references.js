@@ -400,6 +400,7 @@ function scanFileRefs(text, { allowAt = false } = {}) {
   let next = 0
   let relative = null
   let resumedAt = -1
+  let uncutUntil = -1
   const insideUrl = index => {
     spans ??= urlSpans(text)
     while (next < spans.length && spans[next][1] <= index) next++
@@ -416,8 +417,11 @@ function scanFileRefs(text, { allowAt = false } = {}) {
     if (!isTokenBoundaryBefore(text, start)) continue
     if (m[1] !== undefined) {
       if (!allowAt) {
-        // Right after a cut, dev's longer token had eaten the `@`, so it still chipped the quoted path.
-        if (start === resumedAt) USER_PATH_SCAN_RE.lastIndex = start + 1
+        // Right after a cut, dev's longer token had eaten the `@` and scanned inside the quotes uncut.
+        if (start === resumedAt) {
+          USER_PATH_SCAN_RE.lastIndex = start + 1
+          uncutUntil = start + raw.length
+        }
         continue
       }
       const target = parseFileTarget(m[1])
@@ -427,7 +431,7 @@ function scanFileRefs(text, { allowAt = false } = {}) {
     }
     if (raw.startsWith('@') && !allowAt) continue
     const cut = raw.search(CJK_PUNCT_RE)
-    if (cut > 0 && raw.length <= MAX_CUT_TOKEN && !insideUrl(start) && !insideUrl(start + cut)) {
+    if (cut > 0 && raw.length <= MAX_CUT_TOKEN && start >= uncutUntil && !insideUrl(start) && !insideUrl(start + cut)) {
       raw = raw.slice(0, cut)
       USER_PATH_SCAN_RE.lastIndex = start + cut
       resumedAt = start + cut + 1
