@@ -9,6 +9,8 @@ import { fakeAttachments, fakeContext } from './fake-ctx.js'
 import { LONG_HEAD, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS } from '../src/host/constants.js'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { promisesWork } from '../src/host/turns.js'
+import { botMentionRule } from '../src/client/user-text-rule.js'
+import { linkMentions } from '../src/client/text.js'
 
 let rt
 
@@ -128,6 +130,31 @@ async function start(t, room, services, extraRooms, bots, llm, top, files = {}) 
   await tool('list_bots', {}, 'a')
   return { home, ctx, agentOf, emit, emitScoped, tool, call, begin, finish, round, say, takePost, selected }
 }
+
+test('group history keeps a mention linked to the same Bot after its name is reused', async (t) => {
+  const host = await start(t)
+  const text = '@Writer please check this.'
+  const round = host.round('mention-rename', host.say(text))
+  await until(() => host.agentOf('gb').calls.length === 1)
+  const sentAt = rt.roomOf('r1').log.find(line => line.text === text).time
+  host.begin('gb')
+  host.finish('gb', 'Checked.')
+  await until(() => round() !== undefined)
+  const match = (bots, time) => botMentionRule(bots).match(text, 0, {
+    read: key => key === 'botMentionTime' ? time : undefined,
+  })?.data
+  const bots = async () => (await host.call('state', {})).value.bots
+  assert.equal(match(await bots(), sentAt)?.botId, 'b')
+  assert.equal((await host.call('update-bot', { id: 'b', name: 'Editor' })).ok, true)
+  assert.deepEqual(match(await bots(), sentAt), { botId: 'b', label: 'Editor' })
+  assert.equal((await host.call('update-bot', { id: 'c', name: 'Writer' })).ok, true)
+  const current = await bots()
+  assert.deepEqual(match(current, sentAt), { botId: 'b', label: 'Editor' })
+  assert.deepEqual(match(current, Date.now()), { botId: 'c', label: 'Writer' })
+  assert.equal(linkMentions(text, current, 'a', sentAt), '[Editor](https://bots.local/b) please check this.')
+  const saved = JSON.parse(readFileSync(join(host.home, 'state.json'), 'utf8'))
+  assert.deepEqual(match(Object.values(saved.bots), sentAt), { botId: 'b', label: 'Editor' })
+})
 
 // The save before a group post runs on a real timer/threadpool turn; waiting with
 // setImmediate starves it, and mocked setTimeout must not freeze polling.

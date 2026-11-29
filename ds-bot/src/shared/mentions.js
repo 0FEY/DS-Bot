@@ -70,3 +70,16 @@ export function mentionSpans(text, bots, { references = [] } = {}) {
   }
   return spans
 }
+
+// Resolve historical spelling against the Bot that held it when the message
+// was written. The span still carries that Bot's stable id and current profile.
+export function historicalMentionSpans(text, bots, time, options) {
+  if (!Number.isFinite(time)) return mentionSpans(text, bots, options)
+  const names = []
+  for (const bot of bots) {
+    if (!bot || (Number.isFinite(bot.createdAt) && bot.createdAt > time)) continue
+    const prior = bot.mentionNames?.find(entry => time < entry.until)
+    names.push(prior ? { name: prior.name, bot } : { name: bot.name, bot })
+  }
+  return mentionSpans(text, names, options).map(span => (span.bot ? { ...span, bot: span.bot.bot, renamed: span.bot.name !== span.bot.bot.name } : span))
+}

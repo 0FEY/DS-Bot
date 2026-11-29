@@ -80,6 +80,7 @@ const sameBubbles = (a, b) => sameStringList(a.texts, b.texts)
   && a.fold === b.fold
   && a.whole === b.whole
   && a.time === b.time
+  && a.mentionTime === b.mentionTime
   && a.textInteractionSource === b.textInteractionSource
   && a.roster?.bots === b.roster?.bots
   && a.roster?.byId?.[a.selfId]?.name === b.roster?.byId?.[b.selfId]?.name
@@ -89,7 +90,7 @@ const sameBubbles = (a, b) => sameStringList(a.texts, b.texts)
 // `fold`: past what a bubble folds (fold.js); `whole`: the last text is only the start
 // of its message (see useFold). `time` marks the bubbles' message below them; a caller
 // whose own head already shows one (the flat speaker line, the group name row) leaves it unset.
-export const Bubbles = memo(function Bubbles({ texts, roster, selfId, actions, streaming, sessionId, anchorSessionId, anchor = true, turn, messageId, msgKey, legacyMsgKeys, useUi, lead, mentions, lang, fold = FOLD_AT, whole, time, textInteractionSource }) {
+export const Bubbles = memo(function Bubbles({ texts, roster, selfId, actions, streaming, sessionId, anchorSessionId, anchor = true, turn, messageId, msgKey, legacyMsgKeys, useUi, lead, mentions, lang, fold = FOLD_AT, whole, time, mentionTime = time, textInteractionSource }) {
   const onClick = (event) => {
     const target = mentionTarget(event)
     if (target === null) return
@@ -115,7 +116,7 @@ export const Bubbles = memo(function Bubbles({ texts, roster, selfId, actions, s
       const first = index === 0
       const last = index === cleaned.length - 1
       return h(Bubble, {
-        key: index, text, index, first, last, roster, selfId, actions, sessionId, msgKey, legacyMsgKeys, mentions, fold, textInteractionSource, lang,
+        key: index, text, index, first, last, roster, selfId, actions, sessionId, msgKey, legacyMsgKeys, mentions, fold, textInteractionSource, lang, mentionTime,
         picked: msgKey ? reactions?.[index] ?? EMPTY_PICKED : EMPTY_PICKED,
         live: streaming && last,
         lead: lead && last ? lead : null,
@@ -168,6 +169,7 @@ const sameBubble = (a, b) => a.text === b.text
   && a.msgKey === b.msgKey
   && sameLegacyList(a.legacyMsgKeys, b.legacyMsgKeys)
   && a.mentions === b.mentions
+  && a.mentionTime === b.mentionTime
   && a.fold === b.fold
   && sameStringList(a.picked, b.picked)
   && a.live === b.live
@@ -179,14 +181,14 @@ const sameBubble = (a, b) => a.text === b.text
 
 // `lang` is compared in `sameBubble` to invalidate memoization on language switches;
 // `mdLabels()` is already content-addressed per language so Bubble reads it directly.
-const Bubble = memo(function Bubble({ text, index, first = true, last = true, roster, selfId, actions, sessionId, msgKey, legacyMsgKeys, mentions, fold, picked, live, lead, whole, textInteractionSource }) {
+const Bubble = memo(function Bubble({ text, index, first = true, last = true, roster, selfId, actions, sessionId, msgKey, legacyMsgKeys, mentions, fold, picked, live, lead, whole, mentionTime, textInteractionSource }) {
   const { shown, folded, control, code, codeHead } = useFold(text, { limit: fold, whole, live })
   const key = msgKey ? `${msgKey}:${index}` : undefined
   // `mdLabels()` is already content-addressed per language; reading it directly avoids
   // freezing labels at mount time for callers that do not pass `lang`, while `sameBubble`
   // still invalidates memoization when `lang` changes.
   const labels = mdLabels()
-  const linked = useMemo(() => (shown === '' ? '' : linkMentions(normalizeFileLinks(shown), roster.bots, selfId)), [shown, roster.bots, selfId])
+  const linked = useMemo(() => (shown === '' ? '' : linkMentions(normalizeFileLinks(shown), roster.bots, selfId, mentionTime)), [shown, roster.bots, selfId, mentionTime])
   const openFile = useMemo(() => (typeof actions?.openFile === 'function'
     ? target => actions.openFile(typeof target === 'string'
       ? { path: target, sessionId }
@@ -549,6 +551,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
         mentions,
         fold: FOLD_HUGE,
         time: speaker === undefined ? data.time : undefined,
+        mentionTime: data.time,
         textInteractionSource,
       })
     })() : null)
@@ -661,7 +664,7 @@ export function GroupMessage({ bot, text, texts = [text], files = [], openFile, 
     filesOnly
       ? (flat ? fileCards : h('div', { className: 'bt-pfiles-row' }, lead, fileCards))
       : h(Fragment, null,
-        h(Bubbles, { texts: visibleTexts, roster, selfId: bot.id, actions, sessionId: quoteSession, anchor: anchorSessionId === undefined, msgKey, legacyMsgKeys, useUi, lead: flat ? null : lead, whole, textInteractionSource: true }),
+        h(Bubbles, { texts: visibleTexts, roster, selfId: bot.id, actions, sessionId: quoteSession, anchor: anchorSessionId === undefined, msgKey, legacyMsgKeys, useUi, lead: flat ? null : lead, whole, mentionTime: time, textInteractionSource: true }),
         fileCards),
     changes === undefined ? null : h(ChangesCard, { changes, actions }),
     claimLines(claims).map(line => h('div', { key: line.kind + line.text, className: `bt-claim bt-claim-${line.kind}`, role: 'status', title: line.detail ?? undefined }, line.text)))
@@ -826,6 +829,7 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
         customRender({
           text: shown,
           fullText,
+          time: row.time,
           sessionId,
           roster,
           actions,
@@ -1101,6 +1105,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
         legacyMsgKeys: reactionId?.legacy,
         useUi: hasUi ? useUi : undefined,
         fold: FOLD_HUGE,
+        mentionTime: row.time,
         textInteractionSource: true,
         locale,
       })

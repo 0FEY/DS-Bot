@@ -691,6 +691,7 @@ const UserRow = memo(function UserRow({ row, sessionId, parent, mode, ancestors,
   const body = h(UserMessageText, {
     text: shown,
     fullText: row.text ?? '',
+    time: row.time,
     bots,
     revealedSecrets,
     onToggleSecret: toggleSecret,
@@ -1532,9 +1533,10 @@ export function SessionTranscript({
     () => (Array.isArray(roster?.bots) ? mentionableBots(roster, sessionId) : []),
     [roster, sessionId],
   )
-  const renderEarlierUserText = useCallback(({ text, fullText, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
+  const renderEarlierUserText = useCallback(({ text, fullText, time, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
     text,
     fullText,
+    time,
     bots: earlierMentionBots,
     revealedSecrets,
     onToggleSecret,

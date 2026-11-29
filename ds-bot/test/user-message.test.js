@@ -158,6 +158,13 @@ test('text blocks join as the host joins them, and no facts are made up', () => 
   assert.deepEqual(JSON.parse(JSON.stringify(input.facts)), {})
 })
 
+test('the DSH user-text rules receive the original message time', () => {
+  fresh()
+  const { props, drawn } = hostProps([{ type: 'text', text: '@Writer hello' }], { data: { time: 1000 } })
+  render(current, props)
+  assert.equal(drawn[0].input.facts.botMentionTime, 1000)
+})
+
 test('the shell keeps the time, the copy of the whole text and the steering mark', () => {
   fresh()
   const text = lines(60)

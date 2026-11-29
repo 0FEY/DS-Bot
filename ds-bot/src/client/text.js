@@ -1,20 +1,21 @@
 // -------------------------------------------------------------------------
 // Text helpers
 import { dateLocale, t } from './i18n.js'
-import { mentionSpans } from '../shared/mentions.js'
+import { historicalMentionSpans } from '../shared/mentions.js'
 
 export const MENTION_ORIGIN = 'https://bots.local/'
 
 // The Bots a text calls, by the rule the group host reads (shared/mentions.js). The
 // speaker's own name takes part so that it is never read as a shorter name inside it
 // ("@新 Bot" in "@新 Bot 2"); it then stays plain text.
-export function linkMentions(text, bots, selfId) {
+export function linkMentions(text, bots, selfId, time) {
   if (!text || !text.includes('@')) return text
   let out = ''
   let cursor = 0
-  for (const span of mentionSpans(text, bots)) {
+  for (const span of historicalMentionSpans(text, bots, time)) {
     if (!span.bot || span.bot.id === selfId) continue
-    out += `${text.slice(cursor, span.start)}[${text.slice(span.start + 1, span.end).replace(/[[\]\\]/g, '\\$&')}](${MENTION_ORIGIN}${span.bot.id})`
+    const label = span.renamed ? span.bot.name : text.slice(span.start + 1, span.end)
+    out += `${text.slice(cursor, span.start)}[${label.replace(/[[\]\\]/g, '\\$&')}](${MENTION_ORIGIN}${span.bot.id})`
     cursor = span.end
   }
   return cursor === 0 ? text : out + text.slice(cursor)

@@ -19,7 +19,7 @@ const URL_HOST_TAIL_RE = /^@[^\s"'`<>()[\]{}]+/
  * When `fullText` is provided (e.g. for folded messages), secret detection runs on `fullText`
  * and projects onto `text`, preventing fold cuts from unmasking credentials or changing keys.
  */
-export function tokenizeUserText(text, { bots = [], detectFiles = true, fullText = null } = {}) {
+export function tokenizeUserText(text, { bots = [], detectFiles = true, fullText = null, time } = {}) {
   if (typeof text !== 'string' || text === '') return []
   const secrets = typeof fullText === 'string' && fullText !== text
     ? projectSecretsToSlice(fullText, text)
@@ -38,7 +38,7 @@ export function tokenizeUserText(text, { bots = [], detectFiles = true, fullText
         if (rest === '') return
       }
     }
-    const mentionParts = bots.length > 0 ? userTextParts(rest, bots) : [{ text: rest }]
+    const mentionParts = bots.length > 0 ? userTextParts(rest, bots, undefined, time) : [{ text: rest }]
     for (const part of mentionParts) {
       if (part.bot) {
         segments.push({ kind: 'mention', bot: part.bot, label: part.label })
@@ -121,6 +121,7 @@ function SecretSpan({ span, revealed, interactive, onToggle }) {
 export function UserMessageText({
   text,
   fullText = null,
+  time,
   bots = [],
   revealedSecrets = null,
   onToggleSecret,
@@ -131,8 +132,8 @@ export function UserMessageText({
 }) {
   const canOpenFiles = interactive && (typeof onOpenFile === 'function' || typeof onRevealFolder === 'function')
   const segments = useMemo(
-    () => tokenizeUserText(text ?? '', { bots, detectFiles: canOpenFiles, fullText }),
-    [text, fullText, bots, canOpenFiles],
+    () => tokenizeUserText(text ?? '', { bots, detectFiles: canOpenFiles, fullText, time }),
+    [text, fullText, bots, canOpenFiles, time],
   )
   return segments.map((seg, index) => {
     if (seg.kind === 'secret') {

@@ -4,7 +4,7 @@ import * as ui from './dsh-primitives.js'
 import { fileChunks } from '../shared/file-chunks.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { imPlatform } from '../shared/im-platforms.js'
-import { mentionSpans } from '../shared/mentions.js'
+import { historicalMentionSpans } from '../shared/mentions.js'
 import { detectSecrets, maskSecrets, projectSecretsToSlice } from '../shared/secret-mask.js'
 import { call } from './api.js'
 import { BotMark } from './mark.js'
@@ -76,7 +76,7 @@ export function contentParts(content) {
 
 // The contents as DSH's own user row prepares them for its content factory: its text
 // joins the blocks with nothing between them, and the facts feed its text rules.
-export function hostContent(content, { referenceLabels, skillNames } = {}) {
+export function hostContent(content, { referenceLabels, skillNames, time } = {}) {
   const texts = []
   const attachments = []
   const extraBlocks = []
@@ -90,7 +90,11 @@ export function hostContent(content, { referenceLabels, skillNames } = {}) {
     text: texts.join(''),
     attachments,
     extraBlocks,
-    facts: { ...(referenceLabels === undefined ? {} : { sessionLabels: referenceLabels }), ...(skillNames === undefined ? {} : { skillNames }) },
+    facts: {
+      ...(referenceLabels === undefined ? {} : { sessionLabels: referenceLabels }),
+      ...(skillNames === undefined ? {} : { skillNames }),
+      ...(Number.isFinite(time) ? { botMentionTime: time } : {}),
+    },
   }
 }
 
@@ -102,39 +106,39 @@ export function mentionableBots(roster, sessionId) {
 }
 
 // Runs of plain text and Bot mentions, in order.
-export function userTextParts(text, bots, referenceLabels = []) {
+export function userTextParts(text, bots, referenceLabels = [], time) {
   const parts = []
   let cursor = 0
-  for (const span of mentionSpans(text, bots, { references: referenceLabels })) {
+  for (const span of historicalMentionSpans(text, bots, time, { references: referenceLabels })) {
     if (!span.bot) continue
     if (span.start > cursor) parts.push({ text: text.slice(cursor, span.start) })
-    parts.push({ bot: span.bot, label: text.slice(span.start + 1, span.end) })
+    parts.push({ bot: span.bot, label: span.renamed ? span.bot.name : text.slice(span.start + 1, span.end) })
     cursor = span.end
   }
   if (cursor < text.length) parts.push({ text: text.slice(cursor) })
   return parts
 }
 
-function renderProjectedSegment(text, keyPrefix, bots, referenceLabels, skillNames, references, actions) {
-  return userTextParts(text, bots, referenceLabels).map((part, index) => (part.bot
+function renderProjectedSegment(text, keyPrefix, bots, referenceLabels, skillNames, references, actions, time) {
+  return userTextParts(text, bots, referenceLabels, time).map((part, index) => (part.bot
     ? h('button', { key: `${keyPrefix}:${index}`, type: 'button', className: 'bt-umention', title: `@${part.bot.name}`, onClick: () => actions.openSession(part.bot.id) },
       h(BotMark, { bot: part.bot, size: 16 }), part.label)
     : h(Fragment, { key: `${keyPrefix}:${index}` }, ui.projectUserText(part.text, referenceLabels, skillNames, 'skill', references))))
 }
 
-function UserText({ text, fullText, fullSecrets, revealedSecrets, onToggleSecret, bots, referenceLabels, skillNames, references, actions }) {
+function UserText({ text, fullText, fullSecrets, revealedSecrets, onToggleSecret, bots, referenceLabels, skillNames, references, actions, time }) {
   const secretSpans = fullSecrets && fullSecrets.length > 0
     ? projectSecretsToSlice(fullText ?? text, text, fullSecrets)
     : []
   if (secretSpans.length === 0) {
-    return renderProjectedSegment(text, 'p', bots, referenceLabels, skillNames, references, actions)
+    return renderProjectedSegment(text, 'p', bots, referenceLabels, skillNames, references, actions, time)
   }
   const nodes = []
   let cursor = 0
   for (let i = 0; i < secretSpans.length; i += 1) {
     const span = secretSpans[i]
     if (span.start > cursor) {
-      nodes.push(...renderProjectedSegment(text.slice(cursor, span.start), `t${i}`, bots, referenceLabels, skillNames, references, actions))
+      nodes.push(...renderProjectedSegment(text.slice(cursor, span.start), `t${i}`, bots, referenceLabels, skillNames, references, actions, time))
     }
     const isOpen = Boolean(revealedSecrets?.has(span.key))
     const label = isOpen ? t('Hide secret') : t('Reveal secret')
@@ -155,7 +159,7 @@ function UserText({ text, fullText, fullSecrets, revealedSecrets, onToggleSecret
     cursor = span.end
   }
   if (cursor < text.length) {
-    nodes.push(...renderProjectedSegment(text.slice(cursor), 'end', bots, referenceLabels, skillNames, references, actions))
+    nodes.push(...renderProjectedSegment(text.slice(cursor), 'end', bots, referenceLabels, skillNames, references, actions, time))
   }
   return nodes
 }
@@ -394,6 +398,7 @@ function ProjectedContent({ data, text, shown, folded, control, fullSecrets, rev
   const references = openFile && openSkill ? { openFile, openSkill } : undefined
   const body = h(UserText, {
     text: shown,
+    time: data.time,
     fullText: text,
     fullSecrets,
     revealedSecrets,

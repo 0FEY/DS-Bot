@@ -373,6 +373,31 @@ test('folded user messages, URL credentials, group chats, and earlier parts neve
     pluginGroupView.unmount()
   }
 
+  const renamedGroupView = mountDom(React.createElement(ChatRows, {
+    items: [{ kind: 'user', text: '@Chief inspect this', time: 1000 }],
+    sessionId: 'r1',
+    roster,
+    actions,
+    renderUserText: ({ text, time }) => React.createElement(UserMessageText, {
+      text,
+      time,
+      bots: [
+        { id: 'b1', name: 'Editor', mentionNames: [{ name: 'Chief', until: 2000 }] },
+        { id: 'b2', name: 'Chief', createdAt: 3000 },
+      ],
+      onOpenBot: id => groupBots.push(id),
+    }),
+  }))
+  try {
+    const mentionBtn = renamedGroupView.host.querySelector('.bt-umention')
+    assert.equal(mentionBtn?.getAttribute('title'), '@Editor')
+    assert.equal(mentionBtn?.lastChild?.textContent, 'Editor')
+    await React.act(async () => { clickEl(mentionBtn) })
+    assert.deepEqual(plain(groupBots.splice(0)), ['b1'])
+  } finally {
+    renamedGroupView.unmount()
+  }
+
   const ownGroupView = mountDom(React.createElement(ChatRows, {
     items: [{ kind: 'user', text: `@Chief inspect @README.md:42 with ${sk}`, time: 1000 }],
     sessionId: 'r1',
