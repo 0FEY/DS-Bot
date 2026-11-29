@@ -11,7 +11,7 @@ import { install as installSessionControls } from '../src/host/session-controls.
 import { install as installWorkspacePanel } from '../src/host/workspace-panel.js'
 import { flushDrafts, keepDraft, readDraftText } from '../src/client/draft-keep.js'
 
-function createControlsRuntime(rootDir, { dshHome, bots, rooms, agents, liveAgents, fileReferences, resolveAgentSpy } = {}) {
+function createControlsRuntime(rootDir, { dshHome, bots, rooms, agents, liveAgents, fileReferences, sessionController, sessionPersistence, resolveAgentSpy } = {}) {
   const botMap = bots ?? { b1: { id: 'b1', name: 'Chief', sessionId: 'b1' } }
   const roomMap = rooms ?? { r1: { id: 'r1', name: 'Launch', sessionId: 'r1', members: ['b1'] } }
   const agentMap = agents ?? {}
@@ -20,8 +20,10 @@ function createControlsRuntime(rootDir, { dshHome, bots, rooms, agents, liveAgen
   const services = new Map()
   services.set('agents', { get: id => liveAgents?.get(id) })
   if (fileReferences) services.set('fileReferences', fileReferences)
+  if (sessionPersistence) services.set('sessionPersistence', sessionPersistence)
   const ctx = {
     get: name => services.get(name),
+    ...(sessionController ? { sessionController } : {}),
     workspaceRegistry: {
       get: id => (id === 'ws-1' ? { id: 'ws-1', path: rootDir, title: 'Team' } : undefined),
       list: () => [{ id: 'ws-1', path: rootDir, title: 'Team' }],
@@ -124,6 +126,34 @@ test('W6 PR C: sessionFiles never wakes cold Bot/group sessions, excludes protec
   })
   const classicRes = await classicRt.sessionControlsEndpoint('files', { sessionId: classicSessionId, query: '' })
   assert.deepEqual(classicRes.files, [{ path: 'src/app.js', kind: 'file' }])
+  assert.deepEqual(wakeCalls, [])
+
+  // 4. Cold Classic session in a separate project workspace lists that project's files
+  // passively (without waking the agent), and never falls back to the team workspace
+  // when no passive cwd is available.
+  const projectDir = mkdtempSync(join(tmpdir(), 'dsb-sf-proj-'))
+  t.after(() => rmSync(projectDir, { recursive: true, force: true }))
+  writeFileSync(join(projectDir, 'PROJECT_ONLY.md'), '# Project\n')
+
+  const coldWithCwd = 'classic-cold-proj'
+  const coldNoCwd = 'classic-cold-unknown'
+  const { rt: coldRt } = createControlsRuntime(parentDir, {
+    dshHome,
+    agents: { a1: { id: 'a1', sessions: [coldWithCwd, coldNoCwd] } },
+    sessionController: {
+      list: async () => ({
+        items: [
+          { sessionId: coldWithCwd, cwd: projectDir },
+          { sessionId: coldNoCwd },
+        ],
+      }),
+    },
+    resolveAgentSpy: id => wakeCalls.push(id),
+  })
+  const coldProjRes = await coldRt.sessionControlsEndpoint('files', { sessionId: coldWithCwd, query: '' })
+  assert.deepEqual(coldProjRes.files, [{ path: 'PROJECT_ONLY.md', kind: 'file' }])
+  const coldUnknownRes = await coldRt.sessionControlsEndpoint('files', { sessionId: coldNoCwd, query: '' })
+  assert.deepEqual(coldUnknownRes.files, [], 'cold Classic session without recoverable cwd must not leak team workspace files')
   assert.deepEqual(wakeCalls, [])
 })
 

@@ -29,6 +29,52 @@ async function defaultProtectedCheck(rt, target) {
   return false
 }
 
+async function passiveSessionCwd(ctx, sessionId, signal) {
+  if (typeof ctx.sessionController?.list === 'function') {
+    try {
+      const listed = await ctx.sessionController.list({}, signal)
+      const items = Array.isArray(listed?.items) ? listed.items : (Array.isArray(listed) ? listed : [])
+      for (const item of items) {
+        const id = item?.sessionId ?? item?.id
+        if (id === sessionId && typeof item?.cwd === 'string' && item.cwd.trim() !== '') {
+          return item.cwd
+        }
+      }
+      return undefined
+    } catch { /* fall back to persistence list */ }
+  }
+  const persistence = ctx.get?.('sessionPersistence')
+  if (typeof persistence?.list === 'function') {
+    try {
+      const snaps = await persistence.list({ signal })
+      for (const snap of snaps ?? []) {
+        if (snap?.header?.id === sessionId && typeof snap?.header?.cwd === 'string' && snap.header.cwd.trim() !== '') {
+          return snap.header.cwd
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  return undefined
+}
+
+async function resolveClassicSessionRoot(rt, ctx, sessionId, liveAgent, signal) {
+  const live = ctx.sessions?.get?.(sessionId) ?? liveAgent?.session
+  let raw = live !== undefined ? (rt.sessionFolder?.(live) ?? (typeof live.cwd === 'string' ? live.cwd : undefined)) : undefined
+  if (raw === undefined) {
+    raw = await passiveSessionCwd(ctx, sessionId, signal)
+  }
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    // Never fall back to the team workspace for a cold Classic session whose
+    // workspace could not be recovered passively; live sessions fall back to
+    // resolveSafeSessionRoot only as a protected-data filter bound.
+    return liveAgent !== undefined ? await resolveSafeSessionRoot(rt, ctx, sessionId) : null
+  }
+  const realRoot = typeof rt.real === 'function' ? await rt.real(raw) : await realpath(raw)
+  if (await defaultProtectedCheck(rt, realRoot)) return null
+  if (typeof rt.isFolder === 'function' && !(await rt.isFolder(realRoot))) return null
+  return realRoot
+}
+
 async function resolveSafeSessionRoot(rt, ctx, sessionId) {
   if (typeof rt.resolveWorkspaceRoot === 'function') {
     return await rt.resolveWorkspaceRoot(sessionId)
@@ -826,11 +872,14 @@ export function install(rt) {
 
     // For live Classic Agent sessions, keep DSH's fileReferences service while filtering
     // protected DS Bot/DSH data roots and symlink escapes; never wake cold sessions on `@`.
-    const liveAgent = isOwnedClassic(sessionId) ? serviceOf(ctx, 'agents')?.get?.(sessionId) : undefined
+    const classic = isOwnedClassic(sessionId)
+    const liveAgent = classic ? serviceOf(ctx, 'agents')?.get?.(sessionId) : undefined
     const refs = liveAgent !== undefined ? serviceOf(ctx, 'fileReferences') : undefined
     let realRoot = null
     try {
-      realRoot = await resolveSafeSessionRoot(rt, ctx, sessionId)
+      realRoot = classic
+        ? await resolveClassicSessionRoot(rt, ctx, sessionId, liveAgent, effectiveSignal)
+        : await resolveSafeSessionRoot(rt, ctx, sessionId)
     } catch {
       realRoot = null
     }
