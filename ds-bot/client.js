@@ -82354,7 +82354,7 @@ function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }) {
 var DSH_PASTE_CSS = `[data-composer-card] [data-bt-paste]{display:none!important}`;
 
 // src/client/approval-notices.js
-function noticeApprovals({ work, roster, shownSession, openSession, since = Date.now() }) {
+function noticeApprovals({ work, roster, shownSession, chatCovered = () => false, openSession, since = Date.now() }) {
   if (typeof window !== "undefined" && typeof window.dsBotApp?.notify === "function") return () => {
   };
   const told = /* @__PURE__ */ new Set();
@@ -82369,7 +82369,7 @@ function noticeApprovals({ work, roster, shownSession, openSession, since = Date
       told.add(entry.id);
       if ((entry.at ?? 0) < since) continue;
       const place = entry.roomId ?? entry.sessionId;
-      if (document.visibilityState === "visible" && shownSession() === place) continue;
+      if (document.visibilityState === "visible" && document.hasFocus() && shownSession() === place && !chatCovered()) continue;
       const { byId, roomsById } = roster.getSnapshot();
       const room2 = entry.roomId ? roomsById[entry.roomId] : void 0;
       const name = entry.botId ? byId[entry.botId]?.name ?? t("A Bot") : "DSH Agent";
@@ -83586,7 +83586,15 @@ function apply(ctx) {
     work,
     roster,
     shownSession: shownSessionId,
-    openSession: (id) => actions.openSession(id)
+    chatCovered: () => {
+      const { settings, inbox, newChat } = ui.getSnapshot();
+      return Boolean(settings || inbox || newChat || ctx.layout.panelInfo?.getSnapshot().activePanelId);
+    },
+    openSession: (id) => {
+      actions.closeSettings();
+      if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null);
+      actions.openSession(id);
+    }
   }), "ds-bot: approval notifications");
   const assistantFace = (sessionId) => {
     const binding = ctx.sessions.binding(sessionId);
