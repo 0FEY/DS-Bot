@@ -1110,7 +1110,7 @@ export function install(rt) {
     const limit = route.maxTokens ?? info?.defaultMaxTokens ?? NOTE_RETRY_MAX_TOKENS
     const declared = Number.isInteger(info?.context?.contextWindow) && info.context.contextWindow > 0
       ? info.context.contextWindow : undefined
-    const ceiling = contextRuntime.learnedCeilingOf?.(route.provider, route.model)
+    const ceiling = contextRuntime.learnedCeilingOf?.(route.provider, route.model, { route, declared })
     const window = declared !== undefined
       ? (ceiling !== undefined ? Math.min(declared, ceiling) : declared)
       : ceiling
@@ -1419,7 +1419,9 @@ export function install(rt) {
         const sizeFailure = isSizeError(error)
         if (sizeFailure && route?.provider && route?.model) {
           contextRuntime.learnWindowCeiling?.(route, {
-            message: error?.message,
+            error,
+            code: error?.code ?? error?.failure?.code,
+            message: error?.message ?? error?.failure?.message,
             lastInputTokens: !compactInput ? tokensOf(session) : undefined,
           })
         }
@@ -1784,7 +1786,9 @@ export function install(rt) {
         let failure = error
         if (isSizeError(failure) && one?.provider && one?.model) {
           contextRuntime.learnWindowCeiling?.(one, {
-            message: failure?.message,
+            error: failure,
+            code: failure?.code ?? failure?.failure?.code,
+            message: failure?.message ?? failure?.failure?.message,
             lastInputTokens: !compacted ? tokensOf(session) : undefined,
           })
         }
@@ -4203,6 +4207,8 @@ export function install(rt) {
       const route = agent.session?.requestHeader?.()?.config
       if (route?.provider && route?.model) {
         contextRuntime.learnWindowCeiling?.(route, {
+          error: payload.failure,
+          code: payload.failure?.code,
           message: payload.failure?.message,
           lastInputTokens: tokensOf(agent.session),
         })

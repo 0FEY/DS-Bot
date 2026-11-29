@@ -522,6 +522,8 @@ export function install(rt) {
     await settings.mutate(PI_AI, [{ op: 'set', path: entry?.settingsPath ?? ['providers', provider], value: profile }], map.get(PI_AI)?.revision)
     if (key !== undefined) await credentials.set(ref, key)
     rt.dropCatalog()
+    rt.contextRuntime?.clearWindowCache?.()
+    rt.contextRuntime?.clearLearnedCeiling?.(provider)
     return providersView()
   }
 
@@ -861,6 +863,10 @@ export function install(rt) {
       if (newKey !== undefined) await credentials.set(newKey.ref, newKey.value)
     } finally {
       if (ops.length > 0 || dropRef !== undefined || newKey !== undefined) rt.dropCatalog()
+      if (ops.length > 0) {
+        rt.contextRuntime?.clearWindowCache?.()
+        rt.contextRuntime?.clearLearnedCeiling?.(provider)
+      }
     }
     return providerDetail(provider)
   }
@@ -923,6 +929,8 @@ export function install(rt) {
     if (new Set(models.map(model => model.id)).size !== models.length) throw invalid('Two models have the same id')
     await settings.mutate(PI_AI, [{ op: 'set', path: [...entry.settingsPath, 'models'], value: models }], section?.revision)
     rt.dropCatalog()
+    rt.contextRuntime?.clearWindowCache?.()
+    rt.contextRuntime?.clearLearnedCeiling?.(provider)
     return providersView()
   }
 
@@ -944,6 +952,8 @@ export function install(rt) {
       if (info.configured && info.writable) await credentials.unset(ref)
     }
     rt.dropCatalog()
+    rt.contextRuntime?.clearWindowCache?.()
+    rt.contextRuntime?.clearLearnedCeiling?.(provider)
     return providersView()
   }
 

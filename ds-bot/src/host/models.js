@@ -292,6 +292,8 @@ export function install(rt) {
   }
   ctx.on?.('llm/adapters-updated', async () => {
     dropCatalog()
+    rt.contextRuntime?.clearWindowCache?.()
+    rt.contextRuntime?.clearLearnedCeiling?.()
     syncedKey = undefined
     await forgetChangedRefusals()
     syncAfterAdapters()
@@ -308,7 +310,13 @@ export function install(rt) {
     if (String(key) !== ACCOUNT_RECORD) return
     if (await inPlace(credentials => credentials.describeRecord(key))) rt.unblockBots?.({ signedIn: true })
   })
-  ctx.on?.('settings/document-updated', dropCatalog)
+  ctx.on?.('settings/document-updated', (ns) => {
+    dropCatalog()
+    if (ns === undefined || ns === 'llm-pi-ai' || ns === 'llm-deepseek' || String(ns).startsWith('llm-')) {
+      rt.contextRuntime?.clearWindowCache?.()
+      rt.contextRuntime?.clearLearnedCeiling?.()
+    }
+  })
 
   // Whether a credential is there after a change. One that cannot be read counts as
   // there, so a fix is not missed.

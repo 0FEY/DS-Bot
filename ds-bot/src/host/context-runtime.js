@@ -5,6 +5,7 @@
 // Both model-backed (DSH LLM) parts and local CLI (ACP / Codex / Claude) parts
 // are read and managed through this module so parts.js, memory.js, groups.js,
 // channel.js, tools.js, and local-agents/ share one source of truth.
+import { isContextWindowExceededError } from '@deepseek-ai/dsh-llm'
 import { DEFAULT_WINDOW, linesFor } from './steward.js'
 import { splitRef } from './text.js'
 import { engineOf, isLocalAgentRoute } from './local-agents/engines.js'
@@ -13,31 +14,99 @@ const PREFIX_WARN_RATIO = 0.4
 const DEFAULT_CACHE_MS = 0
 const MIN_LEARNED_WINDOW = 1_024
 
+const RATE_UNIT_AFTER = /^\s*(?:tokens?\s+)?(?:per\s+(?:minute|second|hour|day|month)|\/\s*(?:min|minute|sec|second|s|m|h|hr|hour|day)\b|\b(?:tpm|rpm|tpd|rpd)\b)/i
+const RATE_LIMIT_TEXT = /\b(?:rate[\s_-]*limit|tpm|rpm|tpd|rpd|quota)\b/i
+const OUTPUT_LIMIT_TEXT = /\b(?:output|completion|max[_\s-]?output|max[_\s-]?completion|max_tokens)\b/i
+const PROMPT_TOKEN_OVERFLOW = /\b(?:prompt|input)\s+(?:is\s+)?too\s+long\b|\btoo\s+many\s+(?:input|prompt|context)\s+tokens\b|\b(?:context|prompt|input)\s+token\s+limit\s+exceeded\b/i
+const NON_CONTEXT_OVERFLOW = /\b(?:rate[\s_-]*limit|tokens?\s+per\s+(?:minute|second|hour|day)|tpm|rpm|tpd|rpd|quota|output\s+tokens?\s+limit|completion\s+tokens?\s+limit)\b/i
+
+const CONTEXT_WINDOW_LIMIT_PATTERNS = [
+  { regex: /(?:max(?:imum)?\s+)?context\s+(?:length|window|size)\s*(?:limit)?\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: true },
+  { regex: /\btokens?\s*>\s*([\d,]+)\s*(?:max(?:imum)?|limit|tokens?)/gi, contextAnchored: false },
+  { regex: /maximum\s+(?:number\s+of\s+)?(?:input\s+|prompt\s+|context\s+)?tokens?\s*(?:allowed|supported|permitted)?\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: false },
+  { regex: /\bcontext(?:\s+tokens?)?\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: true },
+  { regex: /\b(?:input|prompt|token)\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: false },
+  { regex: /\b(?:context|prompt|input|window)\b[^.\n;]{0,40}\blimit\s*(?:is|of|:|=)\s*([\d,]+)\s*tokens?\b/gi, contextAnchored: false },
+]
+
 const parsePositiveTokens = (raw) => {
   const value = Number(String(raw ?? '').replace(/,/g, ''))
   return Number.isInteger(value) && value >= MIN_LEARNED_WINDOW ? value : undefined
 }
 
+const clausePrefixBefore = (text, index) => {
+  const start = Math.max(0, index - 40)
+  const raw = text.slice(start, index)
+  const breakAt = Math.max(raw.lastIndexOf('.'), raw.lastIndexOf(';'), raw.lastIndexOf('\n'))
+  return breakAt >= 0 ? raw.slice(breakAt + 1) : raw
+}
+
 // Extracts an explicit maximum context-window token limit reported by an LLM
 // provider inside an overflow error message (OpenAI, Anthropic, Gemini, vLLM,
-// Ollama, OpenRouter, DeepSeek, etc.). Avoids matching HTTP status codes or the
-// oversized input token count.
+// Ollama, OpenRouter, DeepSeek, etc.). Avoids matching HTTP status codes,
+// oversized input token counts, output/completion limits, and rate/TPM limits.
 export function parseContextWindowLimit(message) {
   const text = String(message ?? '')
   if (text === '') return undefined
-  const patterns = [
-    /(?:max(?:imum)?\s+)?context\s+(?:length|window|size)\s*(?:limit)?\s*(?:is|of|:|=|\()\s*([\d,]+)/i,
-    /\btokens?\s*>\s*([\d,]+)\s*(?:max(?:imum)?|limit|tokens?)/i,
-    /maximum\s+(?:number\s+of\s+)?(?:input\s+|prompt\s+|context\s+)?tokens?\s*(?:allowed|supported|permitted)?\s*(?:is|of|:|=|\()\s*([\d,]+)/i,
-    /(?:context|input|prompt|token)\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)/i,
-    /\blimit\s+(?:is|of)\s*([\d,]+)\s*tokens?\b/i,
-  ]
-  for (const pattern of patterns) {
-    const match = pattern.exec(text)
-    if (match !== null) {
+  for (const { regex, contextAnchored } of CONTEXT_WINDOW_LIMIT_PATTERNS) {
+    regex.lastIndex = 0
+    for (const match of text.matchAll(regex)) {
       const parsed = parsePositiveTokens(match[1])
-      if (parsed !== undefined) return parsed
+      if (parsed === undefined) continue
+      const after = text.slice(match.index + match[0].length)
+      if (RATE_UNIT_AFTER.test(after)) continue
+      const span = `${clausePrefixBefore(text, match.index)}${match[0]}`
+      if (RATE_LIMIT_TEXT.test(span)) continue
+      if (!contextAnchored && OUTPUT_LIMIT_TEXT.test(span)) continue
+      return parsed
     }
+  }
+  return undefined
+}
+
+// Distinguishes genuine token/context-window overflow evidence from HTTP
+// byte-size payload rejections (bare 413, payload/entity/body too large) and
+// unrelated rate-limit or output-token errors.
+export function isTokenContextOverflow(errorOrFailure) {
+  if (errorOrFailure === undefined || errorOrFailure === null) return false
+  if (typeof errorOrFailure === 'string') {
+    if (errorOrFailure === '' || NON_CONTEXT_OVERFLOW.test(errorOrFailure)) return false
+    return isContextWindowExceededError(errorOrFailure) || PROMPT_TOKEN_OVERFLOW.test(errorOrFailure)
+  }
+  const seen = new Set()
+  let current = errorOrFailure
+  for (let depth = 0; current !== undefined && current !== null && depth < 8; depth += 1) {
+    if (typeof current === 'object') {
+      if (seen.has(current)) break
+      seen.add(current)
+    }
+    const code = current?.code ?? current?.failure?.code
+    if (code === 'CONTEXT_WINDOW_EXCEEDED') return true
+    const message = String(current?.message ?? current?.failure?.message ?? (typeof current === 'string' ? current : ''))
+    if (message !== '' && !NON_CONTEXT_OVERFLOW.test(message) && (isContextWindowExceededError(message) || PROMPT_TOKEN_OVERFLOW.test(message))) {
+      return true
+    }
+    current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
+  }
+  return false
+}
+
+function parseContextWindowLimitFromError(errorOrFailure, fallbackMessage) {
+  const direct = parseContextWindowLimit(fallbackMessage)
+  if (direct !== undefined) return direct
+  if (errorOrFailure === undefined || errorOrFailure === null) return undefined
+  if (typeof errorOrFailure === 'string') return parseContextWindowLimit(errorOrFailure)
+  const seen = new Set()
+  let current = errorOrFailure
+  for (let depth = 0; current !== undefined && current !== null && depth < 8; depth += 1) {
+    if (typeof current === 'object') {
+      if (seen.has(current)) break
+      seen.add(current)
+    }
+    const message = current?.message ?? current?.failure?.message ?? (typeof current === 'string' ? current : undefined)
+    const parsed = parseContextWindowLimit(message)
+    if (parsed !== undefined) return parsed
+    current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
   }
   return undefined
 }
@@ -79,6 +148,7 @@ export function install(rt) {
 
   const windowCache = new Map()
   const learnedCeilings = new Map()
+  const lastDeclared = new Map()
   const prefixWarned = new Set()
 
   const modelRouteKey = (provider, model) => (
@@ -87,29 +157,93 @@ export function install(rt) {
       : undefined
   )
 
-  function learnedCeilingOf(provider, model) {
-    const key = modelRouteKey(provider, model)
-    return key === undefined ? undefined : learnedCeilings.get(key)?.window
+  const providerFingerprint = (provider, model, route) => {
+    const parts = []
+    if (typeof route?.baseURL === 'string' && route.baseURL !== '') parts.push(`route:${route.baseURL}`)
+    if (typeof ctx?.get === 'function') {
+      try {
+        const settings = ctx.get('settings')
+        const described = typeof settings?.describe === 'function' ? settings.describe({ redactSecrets: true }) : undefined
+        if (Array.isArray(described)) {
+          const piAi = described.find(section => section?.ns === 'llm-pi-ai')?.value?.providers?.[provider]
+          if (piAi && typeof piAi === 'object') {
+            const entry = Array.isArray(piAi.models) ? piAi.models.find(m => (typeof m === 'string' ? m : m?.id) === model) : undefined
+            const override = piAi.modelOverrides && typeof piAi.modelOverrides === 'object' ? piAi.modelOverrides[model] : undefined
+            parts.push(`pi-ai:${JSON.stringify({
+              baseURL: piAi.baseURL ?? null,
+              api: piAi.api ?? null,
+              defaultContextWindow: piAi.defaultContextWindow ?? null,
+              entry: entry ?? null,
+              override: override ?? null,
+            })}`)
+          }
+          if (provider === 'deepseek' || provider === 'deepseek-official') {
+            const ds = described.find(section => section?.ns === 'llm-deepseek')?.value
+            if (ds && typeof ds === 'object') {
+              const entry = Array.isArray(ds.models) ? ds.models.find(m => (typeof m === 'string' ? m : m?.id) === model) : undefined
+              parts.push(`deepseek:${JSON.stringify({
+                baseURL: ds.baseURL ?? null,
+                defaultContextWindow: ds.defaultContextWindow ?? null,
+                entry: entry ?? null,
+              })}`)
+            }
+          }
+        }
+      } catch {}
+    }
+    return parts.join('|')
   }
 
-  // Learns or tightens a per-`provider/model` runtime ceiling after a real
-  // CONTEXT_WINDOW_EXCEEDED / 413 overflow: prefers an explicit limit reported
-  // in the error message, else lowers to 90% of `lastInputTokens`.
-  function learnWindowCeiling(route, { message, lastInputTokens } = {}) {
+  function learnedCeilingOf(provider, model, { route, declared } = {}) {
+    const key = modelRouteKey(provider, model)
+    if (key === undefined) return undefined
+    const entry = learnedCeilings.get(key)
+    if (entry === undefined) return undefined
+    const fingerprint = providerFingerprint(provider, model, route)
+    if (entry.fingerprint !== fingerprint) {
+      learnedCeilings.delete(key)
+      return undefined
+    }
+    if (declared !== undefined) {
+      if (entry.declared === undefined) {
+        entry.declared = declared
+      } else if (entry.declared !== declared) {
+        learnedCeilings.delete(key)
+        return undefined
+      }
+    }
+    return entry.window
+  }
+
+  // Learns or tightens a per-`provider/model` runtime ceiling after genuine
+  // token/context-window overflow: prefers an explicit context limit parsed
+  // from the error message (even on HTTP 413), and only falls back to 90% of
+  // `lastInputTokens` when the failure carries genuine token-context overflow
+  // evidence (never for bare HTTP 413 / byte-size payload rejections).
+  function learnWindowCeiling(route, { error, code, message, lastInputTokens } = {}) {
     const key = modelRouteKey(route?.provider, route?.model)
     if (key === undefined) return undefined
-    const parsed = parseContextWindowLimit(message)
-    const estimated = Number.isFinite(lastInputTokens) && lastInputTokens > 0
+    const parsed = parseContextWindowLimitFromError(error, message)
+    const genuineOverflow = parsed !== undefined
+      || isTokenContextOverflow(error)
+      || isTokenContextOverflow({ code, message })
+    if (!genuineOverflow) return undefined
+    const estimated = parsed === undefined && Number.isFinite(lastInputTokens) && lastInputTokens > 0
       ? Math.max(MIN_LEARNED_WINDOW, Math.floor(lastInputTokens * 0.9))
       : undefined
     const candidate = parsed ?? estimated
     if (candidate === undefined) return undefined
-    const previous = learnedCeilings.get(key)?.window
+    const fingerprint = providerFingerprint(route.provider, route.model, route)
+    const declared = lastDeclared.get(key)
+    const existing = learnedCeilings.get(key)
+    const previous = existing !== undefined && existing.fingerprint === fingerprint ? existing.window : undefined
     const next = previous !== undefined ? Math.min(previous, candidate) : candidate
     learnedCeilings.set(key, {
       window: next,
       source: parsed !== undefined ? 'learned-limit' : 'learned-overflow',
       at: Date.now(),
+      fingerprint,
+      declared,
     })
     return next
   }
@@ -117,10 +251,24 @@ export function install(rt) {
   function clearLearnedCeiling(provider, model) {
     if (provider === undefined && model === undefined) {
       learnedCeilings.clear()
+      lastDeclared.clear()
+      return
+    }
+    if (typeof provider === 'string' && provider !== '' && model === undefined) {
+      const prefix = `${provider}/`
+      for (const key of learnedCeilings.keys()) {
+        if (key.startsWith(prefix)) learnedCeilings.delete(key)
+      }
+      for (const key of lastDeclared.keys()) {
+        if (key.startsWith(prefix)) lastDeclared.delete(key)
+      }
       return
     }
     const key = modelRouteKey(provider, model)
-    if (key !== undefined) learnedCeilings.delete(key)
+    if (key !== undefined) {
+      learnedCeilings.delete(key)
+      lastDeclared.delete(key)
+    }
   }
 
   const sessionIdOf = (target) => {
@@ -233,8 +381,10 @@ export function install(rt) {
     const sid = sessionIdOf(target)
     const route = await resolveRoute(target, explicitRoute)
     if (!route?.provider || !route?.model) return undefined
-    const applyLearned = (resolved) => {
-      const ceiling = learnedCeilingOf(route.provider, route.model)
+    const key = modelRouteKey(route.provider, route.model)
+    const applyLearned = (resolved, observedDeclared) => {
+      if (key !== undefined && observedDeclared !== undefined) lastDeclared.set(key, observedDeclared)
+      const ceiling = learnedCeilingOf(route.provider, route.model, { route, declared: observedDeclared })
       if (ceiling !== undefined && (resolved.window === undefined || ceiling < resolved.window)) {
         return { ...resolved, window: ceiling, source: 'learned' }
       }
@@ -250,25 +400,27 @@ export function install(rt) {
       }
       const info = explicitInfo ?? await resolveModelInfoCached(route.provider, route.model, { cacheMs })
       const declared = info?.context?.contextWindow
-      if (Number.isInteger(declared) && declared > 0) {
-        return applyLearned({ window: declared, reserve: 0, source: 'model-declared', reported: false, localContext })
+      const validDeclared = Number.isInteger(declared) && declared > 0 ? declared : null
+      if (validDeclared !== null) {
+        return applyLearned({ window: validDeclared, reserve: 0, source: 'model-declared', reported: false, localContext }, validDeclared)
       }
       if (configuredWindow !== undefined) {
-        return applyLearned({ window: configuredWindow, reserve: 0, source: 'config', reported: false, localContext })
+        return applyLearned({ window: configuredWindow, reserve: 0, source: 'config', reported: false, localContext }, validDeclared)
       }
-      return applyLearned({ window: DEFAULT_WINDOW, reserve: 0, source: 'default', reported: false, localContext })
+      return applyLearned({ window: DEFAULT_WINDOW, reserve: 0, source: 'default', reported: false, localContext }, validDeclared)
     }
     const info = explicitInfo ?? await resolveModelInfoCached(route.provider, route.model, { cacheMs })
     const declared = info?.context?.contextWindow
+    const validDeclared = Number.isInteger(declared) && declared > 0 ? declared : null
     const reserve = route.maxTokens ?? info?.defaultMaxTokens
     const validReserve = Number.isInteger(reserve) && reserve > 0 ? reserve : 0
-    if (Number.isInteger(declared) && declared > 0) {
-      return applyLearned({ window: declared, reserve: validReserve, source: 'model-declared', reported: false })
+    if (validDeclared !== null) {
+      return applyLearned({ window: validDeclared, reserve: validReserve, source: 'model-declared', reported: false }, validDeclared)
     }
     if (configuredWindow !== undefined) {
-      return applyLearned({ window: configuredWindow, reserve: validReserve, source: 'config', reported: false })
+      return applyLearned({ window: configuredWindow, reserve: validReserve, source: 'config', reported: false }, validDeclared)
     }
-    return applyLearned({ window: DEFAULT_WINDOW, reserve: validReserve, source: 'default', reported: false })
+    return applyLearned({ window: DEFAULT_WINDOW, reserve: validReserve, source: 'default', reported: false }, validDeclared)
   }
 
   async function linesForSession(session, { route, info, checkRatio = config.checkRatio, checkTokens = config.checkTokens, cacheMs = DEFAULT_CACHE_MS } = {}) {
