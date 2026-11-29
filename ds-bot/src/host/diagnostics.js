@@ -32,39 +32,85 @@ const CREDENTIALS = [
   // JSON web tokens: three base64url parts, the first always starting eyJ.
   [/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, '[hidden]'],
   [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=*-]{8,}/gi, '$1 [hidden]'],
-  [/([?&#](?:token|access_token|api_key|apikey|key|secret|auth|password)=)[^&\s"']+/gi, '$1[hidden]'],
+  [/([?&#](?:token|access_token|refresh_token|id_token|session_token|api_key|apikey|api-key|key|secret|client_secret|auth|password|x-api-key|sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential|jwt)=)[^&\s"']+/gi, '$1[hidden]'],
   [/(["']?(?:api[_-]?key|authorization|x-api-key|password|secret)["']?\s*[:=]\s*["']?)[^\s"',}]{6,}/gi, '$1[hidden]'],
 ]
 
 const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const EMITTED_LABEL = /\[(?:private Bot|private group|bot workspace|group workspace|extra folder|private archive|dsh-home|bot-home|dsh-profile|workspace|plugin|cwd|path|hidden)\]/.source
+const ASCII_WORD = /^[A-Za-z0-9_]+$/
 const replaceNamed = (text, named) => {
   if (named.length === 0) return text
   const labels = new Map(named)
-  const pattern = new RegExp(named.map(([value]) => escapeRegExp(value)).join('|'), 'g')
-  return text.replace(pattern, match => labels.get(match))
+  const alternatives = [EMITTED_LABEL]
+  for (const [value] of named) {
+    if (ASCII_WORD.test(value)) {
+      // One or two ASCII letters are ordinary prose far too often; structured fields
+      // still redact them exactly. Longer ASCII names need word boundaries.
+      if (value.length <= 2) continue
+      alternatives.push(`(?<![A-Za-z0-9_])${escapeRegExp(value)}(?![A-Za-z0-9_])`)
+    } else if ([...value].length >= 2) {
+      alternatives.push(escapeRegExp(value))
+    }
+  }
+  if (alternatives.length === 1) return text
+  const pattern = new RegExp(alternatives.join('|'), 'g')
+  return text.replace(pattern, match => labels.get(match) ?? match)
 }
 
-const URL_USERINFO = /\b([a-z][a-z0-9+.-]{1,30}:\/\/)[^\s/@]+@/gi
-const PATH_BREAK = (char) => char === undefined || /[\s"'`()<>\[\]{}]/.test(char)
+const URL_USERINFO = /\b([a-z][a-z0-9+.-]{1,30}:\/\/)[^\s/@?#]+@/gi
+const PATH_BREAK = (char) => char === undefined || /[\s"'`()<>\]{}[]/.test(char)
+const POSIX_PATH_ROOT = /^\/(?:Users|home|var|tmp|opt|etc|Volumes|mnt|media|srv|private|root|data|workspace|Applications)(?:\/|$)/
+const API_ROUTE = /^\/(?:api(?:\/|$)|v\d+(?:\/|$))/
+const HTTP_VERB_BEFORE = /\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+$/
+const trimPathToken = (token) => {
+  let end = token.length
+  while (end > 0 && /[.,;!?]/.test(token[end - 1])) end -= 1
+  if (end > 0 && token[end - 1] === ':' && !/:\d+(?::\d+)?$/.test(token.slice(0, end))) end -= 1
+  return [token.slice(0, end), token.slice(end)]
+}
+const nodeModulesSuffix = (token) => {
+  const index = token.replace(/\\/g, '/').indexOf('/node_modules/@deepseek-ai/')
+  return index > 0 ? token.slice(index) : ''
+}
+const redactablePosix = (token, prefix) => {
+  if (POSIX_PATH_ROOT.test(token)) return true
+  if (API_ROUTE.test(token) || HTTP_VERB_BEFORE.test(prefix)) return false
+  return token.split('/').filter(Boolean).length >= 2
+}
 const redactAbsolutePaths = (text) => {
   let out = ''
   let copied = 0
   let i = 0
   while (i < text.length) {
     const before = i === 0 ? undefined : text[i - 1]
-    const bounded = i === 0 || /[\s"'`(\[=]/.test(before)
-    let start = -1
-    if (bounded && text.startsWith('file:///', i)) start = i
-    else if (bounded && text[i] === '/') start = i
-    else if (bounded && /[A-Za-z]/.test(text[i]) && text[i + 1] === ':' && (text[i + 2] === '/' || text[i + 2] === '\\')) start = i
-    if (start !== -1) {
-      let end = start + 1
+    let bounded = i === 0 || /[\s"'`([=:,;]/.test(before)
+    // A scheme colon in https:// (or another URI) is not a path boundary.
+    if (bounded && before === ':' && text.startsWith('//', i) && /[A-Za-z][A-Za-z0-9+.-]*:$/.test(text.slice(0, i))) bounded = false
+    let kind
+    if (bounded && text.startsWith('file:///', i)) kind = 'file'
+    else if (bounded && text[i] === '/') kind = 'posix'
+    else if (bounded && text.startsWith('\\\\', i)) kind = 'unc'
+    else if (bounded && /[A-Za-z]/.test(text[i]) && text[i + 1] === ':' && (text[i + 2] === '/' || text[i + 2] === '\\')) kind = 'windows'
+    if (kind !== undefined) {
+      let end = i + 1
       while (end < text.length && !PATH_BREAK(text[end])) end += 1
-      if (end > start + 1) {
-        out += text.slice(copied, start) + '[path]'
-        copied = end
-        i = end
-        continue
+      const [raw, trailing] = trimPathToken(text.slice(i, end))
+      if (raw.length > 1) {
+        const posixPart = kind === 'file' ? raw.slice('file://'.length) : raw
+        const redact = kind === 'windows'
+          || (kind === 'unc' && /^\\\\[^\\/\s]+\\[^\\/\s]+/.test(raw))
+          || ((kind === 'posix' || kind === 'file') && redactablePosix(posixPart, text.slice(0, i)))
+        if (redact) {
+          const suffix = nodeModulesSuffix(raw)
+          const scrubbedLength = raw.length - suffix.length
+          if (scrubbedLength > 1) {
+            out += text.slice(copied, i) + '[path]' + suffix + trailing
+            copied = end
+            i = end
+            continue
+          }
+        }
       }
     }
     i += 1
@@ -87,15 +133,25 @@ const pathSpellings = (root) => {
   if (slashes !== root) spellings.add(slashes)
   const doubled = root.replace(/\\/g, '\\\\')
   if (doubled !== root) spellings.add(doubled)
+  for (const spelling of [root, slashes, doubled]) {
+    try {
+      const encoded = encodeURI(spelling)
+      if (encoded !== spelling) spellings.add(encoded)
+    } catch {}
+  }
   return [...spellings].sort((a, b) => b.length - a.length)
 }
 
-const pathEnd = (text, index) => index === text.length || /[\s"'`()\[\]{},;]/.test(text[index]) || text[index] === '/' || text[index] === '\\'
+const pathEnd = (text, index) => index === text.length || /[\s"'`()\]{},;:.?#<>|[]/.test(text[index]) || text[index] === '/' || text[index] === '\\'
+const windowsPath = value => /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
 const replacePathSpelling = (text, needle, label) => {
+  const foldCase = windowsPath(needle) || process.platform !== 'linux'
+  const haystack = foldCase ? text.toLowerCase() : text
+  const sought = foldCase ? needle.toLowerCase() : needle
   let out = ''
   let at = 0
   while (at <= text.length - needle.length) {
-    const pos = text.indexOf(needle, at)
+    const pos = haystack.indexOf(sought, at)
     if (pos === -1) break
     const end = pos + needle.length
     if (!pathEnd(text, end)) {
@@ -212,7 +268,7 @@ const KNOWN_MODEL_PROVIDERS = new Set([
 ])
 const diagnosticModel = (ref) => {
   const provider = String(ref ?? '').split('/')[0].trim().toLowerCase()
-  return KNOWN_MODEL_PROVIDERS.has(provider) || provider.startsWith('deepseek') ? ref : 'custom/[hidden]'
+  return KNOWN_MODEL_PROVIDERS.has(provider) ? ref : 'custom/[hidden]'
 }
 
 export function install(rt) {
@@ -231,7 +287,49 @@ export function install(rt) {
     return writing
   }, 'ds-bot: diagnostics log')
 
+  const privateInfo = () => {
+    const bots = Object.values(rt.state?.bots ?? {})
+    const botIds = new Set()
+    const botNames = new Set()
+    const rooms = new Map()
+    const sessionIds = new Set()
+    const addSession = (value) => { if (typeof value === 'string' && value !== '') sessionIds.add(value) }
+    const addOwnedSessions = (owner) => {
+      addSession(owner?.id)
+      addSession(owner?.sessionId)
+      try { addSession(rt.chatOf?.(owner?.id)) } catch {}
+      for (const item of [...(owner?.segments ?? []), ...(owner?.tasks ?? []), ...(owner?.retiredTasks ?? [])]) addSession(item?.sessionId)
+      for (const part of owner?.openParts ?? []) {
+        addSession(part?.sessionId)
+        for (const segment of part?.segments ?? []) addSession(segment?.sessionId)
+      }
+    }
+    for (const bot of bots) {
+      if (bot?.private !== true && !(typeof bot?.id === 'string' && rt.isPrivate?.(bot.id) === true)) continue
+      if (typeof bot.id === 'string') botIds.add(bot.id)
+      if (typeof bot.name === 'string') botNames.add(bot.name)
+      addOwnedSessions(bot)
+    }
+    for (const archive of rt.state?.privateArchives ?? []) {
+      if (typeof archive?.id === 'string') {
+        botIds.add(archive.id)
+        sessionIds.add(archive.id)
+      }
+      if (typeof archive?.name === 'string') botNames.add(archive.name)
+      for (const sessionId of archive?.sessionIds ?? []) addSession(sessionId)
+    }
+    for (const room of Object.values(rt.state?.rooms ?? {})) {
+      const members = Array.isArray(room?.members) ? room.members : []
+      const privateRoom = members.some(id => botIds.has(id) || rt.isPrivate?.(id) === true)
+        || (typeof room?.id === 'string' && rt.isPrivate?.(room.id) === true)
+      if (!privateRoom) continue
+      if (room !== null && typeof room === 'object') rooms.set(room.id, room)
+    }
+    return { botIds, botNames, rooms, sessionIds }
+  }
+
   const privateReplacements = () => {
+    const info = privateInfo()
     const pairs = []
     const seen = new Set()
     const add = (value, label) => {
@@ -239,22 +337,19 @@ export function install(rt) {
       seen.add(value)
       pairs.push([value, label])
     }
-    const bots = Object.values(rt.state?.bots ?? {})
-    const privateIds = new Set()
-    for (const bot of bots) {
-      if (bot?.private === true || (typeof bot?.id === 'string' && rt.isPrivate?.(bot.id) === true)) privateIds.add(bot.id)
-    }
-    for (const bot of bots) {
-      if (!privateIds.has(bot?.id)) continue
+    const addId = (value, label) => { if (typeof value === 'string' && value.length >= 4) add(value, label) }
+    for (const bot of Object.values(rt.state?.bots ?? {})) {
+      if (!info.botIds.has(bot?.id)) continue
       add(bot.name, '[private Bot]')
+      addId(bot.id, '[private Bot]')
     }
     for (const archive of rt.state?.privateArchives ?? []) {
       add(archive?.name, '[private Bot]')
+      addId(archive?.id, '[private archive]')
     }
-    for (const room of Object.values(rt.state?.rooms ?? {})) {
-      const members = Array.isArray(room?.members) ? room.members : []
-      if (!members.some(id => privateIds.has(id) || rt.isPrivate?.(id) === true)) continue
+    for (const room of info.rooms.values()) {
       add(room.name, '[private group]')
+      addId(room.id, '[private group]')
     }
     return pairs.sort((a, b) => b[0].length - a[0].length)
   }
@@ -296,6 +391,54 @@ export function install(rt) {
     replacements: privateReplacements(),
     paths: sensitivePaths(),
   })
+  const cleanTechnical = text => cleanText(text, {
+    redact: rt.redactSecrets,
+    replacements: [],
+    paths: sensitivePaths(),
+  })
+
+  const privateBotRef = (info, value) => typeof value === 'string' && value !== ''
+    && (info.botIds.has(value) || info.botNames.has(value) || rt.isPrivate?.(value) === true)
+  const privateSession = (info, value) => {
+    if (typeof value !== 'string' || value === '') return false
+    if (info.sessionIds.has(value)) return true
+    try {
+      if (privateBotRef(info, rt.selfOf?.(value))) return true
+    } catch {}
+    return false
+  }
+  const cleanWhere = (value, info) => {
+    let out = clean(value)
+    for (const room of info.rooms.values()) {
+      for (const term of [room.id, room.name]) {
+        if (typeof term !== 'string' || term === '') continue
+        if (out === term) return '[private group]'
+        out = out.replaceAll(`"${term}"`, '"[private group]"')
+      }
+    }
+    return out
+  }
+  const sanitizeEntry = (entry) => {
+    const info = privateInfo()
+    const out = {
+      ...entry,
+      text: clean(entry.text),
+      ...(entry.stack ? { stack: clean(entry.stack) } : {}),
+    }
+    for (const key of ['code', 'status', 'requestId']) {
+      if (typeof out[key] === 'string') out[key] = cleanTechnical(out[key])
+    }
+    const sessionIsPrivate = privateSession(info, entry.sessionId)
+    const botIdIsPrivate = privateBotRef(info, entry.botId)
+    const botIsPrivate = privateBotRef(info, entry.bot) || botIdIsPrivate || sessionIsPrivate
+    if (typeof out.bot === 'string') out.bot = botIsPrivate ? '[private Bot]' : clean(out.bot)
+    if (typeof out.where === 'string') out.where = cleanWhere(out.where, info)
+    if (botIsPrivate || sessionIsPrivate) delete out.sessionId
+    else if (typeof out.sessionId === 'string') out.sessionId = cleanTechnical(out.sessionId)
+    if (botIsPrivate || botIdIsPrivate) delete out.botId
+    else if (typeof out.botId === 'string') out.botId = cleanTechnical(out.botId)
+    return out
+  }
 
   // Entries from earlier runs, read once; new ones are kept apart until then.
   const earlier = toFile
@@ -328,14 +471,18 @@ export function install(rt) {
   const note = ({ level = 'error', source = 'host', text, stack, errorName, ...fields }) => {
     const entry = { time: Date.now(), level, source, text: clean(text) }
     for (const [key, value] of Object.entries(fields)) {
-      if (value !== undefined && value !== null && value !== '') entry[key] = typeof value === 'string' ? clean(value) : value
+      if (value !== undefined && value !== null && value !== '') {
+        const structured = key === 'code' || key === 'status' || key === 'requestId' || key === 'bot' || key === 'where' || key === 'sessionId' || key === 'botId'
+        entry[key] = typeof value === 'string' ? (structured ? cleanTechnical(value) : clean(value)) : value
+      }
     }
     // Frames only: the first line repeats the message, which is already the text.
     const frames = typeof stack === 'string' ? stack.split('\n').filter(line => /^\s+at /.test(line)).slice(0, STACK_LINES).map(line => line.trim()) : []
     if (frames.length > 0) entry.stack = clean(frames.join('\n'))
-    fresh.push(entry)
+    const stored = sanitizeEntry(entry)
+    fresh.push(stored)
     if (fresh.length > KEEP) fresh = fresh.slice(-KEEP)
-    append(entry)
+    append(stored)
     if (level === 'error' || (level === 'warn' && typeof stack === 'string' && stack !== '')) {
       const errName = errorName ?? /^([A-Za-z][A-Za-z0-9_]*Error)\b/.exec(String(text ?? ''))?.[1]
       void rt.telemetry?.noteError({
@@ -349,7 +496,7 @@ export function install(rt) {
         sessionId: fields.sessionId,
       })
     }
-    return entry
+    return stored
   }
 
   const warn = (template, ...args) => {
@@ -370,11 +517,7 @@ export function install(rt) {
 
   const entries = async () => {
     const old = (await earlier).filter(entry => entry.time > cleared)
-    return [...old, ...fresh].slice(-KEEP).map(entry => ({
-      ...entry,
-      text: clean(entry.text),
-      ...(entry.stack ? { stack: clean(entry.stack) } : {}),
-    }))
+    return [...old, ...fresh].slice(-KEEP).map(sanitizeEntry)
   }
 
   const facts = () => {

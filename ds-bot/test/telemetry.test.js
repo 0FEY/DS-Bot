@@ -15,7 +15,7 @@ function makeRt(home, opts = {}) {
   const disposers = []
   const ctx = {
     sessions: { get: id => opts.sessions?.get(id) },
-    get: name => (name === 'profileContext' ? { name: 'ds-bot' } : undefined),
+    get: name => (name === 'profileContext' ? { name: 'ds-bot' } : name === 'settings' ? opts.settings : undefined),
     on(event, fn) {
       if (!listeners.has(event)) listeners.set(event, [])
       listeners.get(event).push(fn)
@@ -512,6 +512,153 @@ test('opting out aborts an in-flight daily fetch before recentSent or lastPingDa
     assert.deepEqual(onDisk.recentSent, [])
   } finally {
     finish({ ok: false, status: 500 })
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('usage opt-out aborts only the daily channel and does not burn an in-flight error fingerprint', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-channels-'))
+  const deferred = () => {
+    let resolve
+    const promise = new Promise(done => { resolve = done })
+    return { promise, resolve }
+  }
+  const dailyStarted = deferred()
+  const errorStarted = deferred()
+  const dailyResponse = deferred()
+  const errorCalls = []
+  let dailySignal
+  const env = makeRt(home, {
+    config: {
+      telemetryFetch: (_url, init) => {
+        const payload = JSON.parse(init.body)
+        if (payload.type === 'error') {
+          const response = deferred()
+          errorCalls.push({ signal: init.signal, response })
+          if (errorCalls.length === 1) errorStarted.resolve()
+          return response.promise
+        }
+        dailySignal = init.signal
+        dailyStarted.resolve()
+        return dailyResponse.promise
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: true })
+    await dailyStarted.promise
+    const args = { source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns', stack: 'at f (/x/ds-bot/src/host/turns.js:10:2)' }
+    const sending = env.rt.telemetry.noteError(args)
+    await errorStarted.promise
+    assert.equal(dailySignal.aborted, false)
+    assert.equal(errorCalls[0].signal.aborted, false)
+
+    const updating = env.rt.telemetry.update({ usage: false })
+    assert.equal(dailySignal.aborted, true)
+    assert.equal(errorCalls[0].signal.aborted, false, 'usage opt-out must not abort error telemetry')
+    errorCalls[0].response.resolve({ ok: false, status: 500 })
+    assert.equal(await sending, false)
+    await updating
+
+    // Because the error epoch was not touched, the transient failure rolls the
+    // fingerprint back and the same error may be sent again while errors stay on.
+    const retry = env.rt.telemetry.noteError(args)
+    assert.equal(errorCalls.length, 2)
+    errorCalls[1].response.resolve({ ok: true, status: 204 })
+    assert.equal(await retry, true)
+  } finally {
+    dailyResponse.resolve({ ok: false, status: 500 })
+    for (const call of errorCalls) call.response.resolve({ ok: false, status: 500 })
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('error opt-out aborts only error sends and leaves an in-flight daily ping alive', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-errors-off-'))
+  const deferred = () => {
+    let resolve
+    const promise = new Promise(done => { resolve = done })
+    return { promise, resolve }
+  }
+  const dailyStarted = deferred()
+  const errorStarted = deferred()
+  const dailyResponse = deferred()
+  const errorResponse = deferred()
+  let dailySignal
+  let errorSignal
+  const env = makeRt(home, {
+    config: {
+      telemetryFetch: (_url, init) => {
+        const payload = JSON.parse(init.body)
+        if (payload.type === 'error') {
+          errorSignal = init.signal
+          errorStarted.resolve()
+          return errorResponse.promise
+        }
+        dailySignal = init.signal
+        dailyStarted.resolve()
+        return dailyResponse.promise
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: true })
+    await dailyStarted.promise
+    const sending = env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns' })
+    await errorStarted.promise
+
+    const updating = env.rt.telemetry.update({ errors: false })
+    assert.equal(errorSignal.aborted, true)
+    assert.equal(dailySignal.aborted, false, 'error opt-out must not abort daily telemetry')
+    errorResponse.resolve({ ok: true, status: 204 })
+    dailyResponse.resolve({ ok: true, status: 204 })
+    assert.equal(await sending, false)
+    await updating
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(env.rt.telemetry.status().lastPingDay, '2026-11-25')
+    assert.equal(env.rt.telemetry.status().recentSent.some(item => item.payload.type === 'daily'), true)
+    assert.equal(env.rt.telemetry.status().recentSent.some(item => item.payload.type === 'error'), false)
+  } finally {
+    dailyResponse.resolve({ ok: false, status: 500 })
+    errorResponse.resolve({ ok: false, status: 500 })
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a channel stays pending-revoked while DSH session-log sync is awaited', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-revoke-window-'))
+  let releaseMutate
+  let mutateStarted
+  const started = new Promise(resolve => { mutateStarted = resolve })
+  const gate = new Promise(resolve => { releaseMutate = resolve })
+  const env = makeRt(home, {
+    settings: {
+      writable: true,
+      describe: () => [],
+      mutate: async () => {
+        mutateStarted()
+        await gate
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: true })
+    const updating = env.rt.telemetry.update({ errors: false, dshSessionLog: false })
+    await started
+    const before = env.sent.length
+    assert.equal(await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns' }), false)
+    assert.equal(env.sent.length, before, 'no new error fetch may start during the revocation window')
+    releaseMutate()
+    await updating
+
+    await env.rt.telemetry.update({ errors: true })
+    assert.equal(await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns' }), true)
+    assert.equal(env.sent.filter(payload => payload.type === 'error').length, 1)
+  } finally {
+    releaseMutate()
     await env.dispose()
     rmSync(home, { recursive: true, force: true })
   }

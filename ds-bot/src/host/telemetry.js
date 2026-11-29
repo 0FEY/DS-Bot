@@ -297,8 +297,10 @@ export function install(rt) {
   let pingInFlight = false
   let startTimer = null
   let periodicTimer = null
-  let consentEpoch = 0
+  let usageEpoch = 0
+  let errorsEpoch = 0
   const inFlight = new Set()
+  const pendingRevocations = { daily: 0, error: 0 }
 
   const hasTestOverride = typeof config.telemetryFetch === 'function' || typeof config.telemetryUrl === 'string'
   const envReason = () => {
@@ -615,17 +617,31 @@ export function install(rt) {
   }
 
   const payloadConsented = payload => (payload?.type === 'error' ? data.errors : data.usage)
-  const cancelInFlight = () => {
-    consentEpoch += 1
-    for (const active of inFlight) active.controller.abort()
+  const payloadType = payload => (payload?.type === 'error' ? 'error' : 'daily')
+  const epochFor = type => (type === 'error' ? errorsEpoch : usageEpoch)
+  const cancelInFlight = (type) => {
+    if (type === undefined || type === 'daily') usageEpoch += 1
+    if (type === undefined || type === 'error') errorsEpoch += 1
+    for (const active of inFlight) {
+      if (type === undefined || active.type === type) active.controller.abort()
+    }
+  }
+  const beginRevocation = (type) => {
+    pendingRevocations[type] += 1
+    cancelInFlight(type)
+  }
+  const endRevocation = (type) => {
+    pendingRevocations[type] = Math.max(0, pendingRevocations[type] - 1)
   }
 
   const sendPayload = async (payload) => {
-    const epoch = consentEpoch
-    const allowed = () => consentEpoch === epoch && !stopped && !isDisabled() && isNoticeCurrent() && payloadConsented(payload)
+    const type = payloadType(payload)
+    const epoch = epochFor(type)
+    const allowed = () => epochFor(type) === epoch && pendingRevocations[type] === 0
+      && !stopped && !isDisabled() && isNoticeCurrent() && payloadConsented(payload)
     if (!allowed() || typeof fetchFn !== 'function') return false
     const controller = new AbortController()
-    const active = { controller }
+    const active = { controller, type }
     inFlight.add(active)
     const timer = setTimeout(() => controller.abort(), SEND_TIMEOUT_MS)
     timer.unref?.()
@@ -652,18 +668,18 @@ export function install(rt) {
 
   const maybeSendDaily = async () => {
     if (pingInFlight || stopped || isDisabled() || rt.readOnly?.() !== undefined) return false
-    if (!isNoticeCurrent() || !data.usage) return false
+    if (!isNoticeCurrent() || !data.usage || pendingRevocations.daily > 0) return false
     const now = nowFn()
     rotateIfNeeded(now)
     const day = utcDay(now)
     if (data.lastPingDay === day) return false
-    const epoch = consentEpoch
+    const epoch = usageEpoch
     pingInFlight = true
     try {
       const payload = await buildDailyPayload(now)
-      if (consentEpoch !== epoch || stopped || isDisabled() || rt.readOnly?.() !== undefined || !isNoticeCurrent() || !data.usage) return false
+      if (usageEpoch !== epoch || pendingRevocations.daily > 0 || stopped || isDisabled() || rt.readOnly?.() !== undefined || !isNoticeCurrent() || !data.usage) return false
       const ok = await sendPayload(payload)
-      if (ok && consentEpoch === epoch && !stopped && !isDisabled() && isNoticeCurrent() && data.usage) {
+      if (ok && usageEpoch === epoch && !stopped && !isDisabled() && isNoticeCurrent() && data.usage) {
         data.lastPingDay = day
         await persist()
       }
@@ -675,7 +691,7 @@ export function install(rt) {
 
   const noteError = async ({ source = 'host', errorName, code, where, stack, bot, botId, sessionId } = {}) => {
     if (stopped || isDisabled() || rt.readOnly?.() !== undefined) return false
-    if (!isNoticeCurrent() || !data.errors) return false
+    if (!isNoticeCurrent() || !data.errors || pendingRevocations.error > 0) return false
     if (isPrivateBotRef(botId) || isPrivateBotRef(bot)) return false
     if (sessionId && isPrivateSession(sessionId)) return false
 
@@ -717,9 +733,9 @@ export function install(rt) {
       fingerprint: fp,
       count: 1,
     }
-    const epoch = consentEpoch
+    const epoch = errorsEpoch
     const ok = await sendPayload(payload)
-    if (!ok && consentEpoch === epoch && !stopped && !isDisabled() && isNoticeCurrent() && data.errors) delete counts[fp]
+    if (!ok && errorsEpoch === epoch && !stopped && !isDisabled() && isNoticeCurrent() && data.errors) delete counts[fp]
     else if (ok) await persist()
     return ok
   }
@@ -779,44 +795,52 @@ export function install(rt) {
     const wasCurrent = isNoticeCurrent()
     const wasUsage = data.usage
     const wasErrors = data.errors
-    if ((patch.noticeAccepted === false && wasCurrent) || (patch.usage === false && wasUsage) || (patch.errors === false && wasErrors)) {
-      cancelInFlight()
-    }
-    const sessionLogOps = []
-    let nextDshSessionLog = data.dshSessionLog
-    if (patch.resetDshSessionLog === true) {
-      nextDshSessionLog = false
-      sessionLogOps.push({ op: 'set', path: ['enabled'], value: false })
-    } else if (typeof patch.dshSessionLog === 'boolean') {
-      nextDshSessionLog = patch.dshSessionLog
-      sessionLogOps.push({ op: 'set', path: ['enabled'], value: nextDshSessionLog })
-    }
-    if (sessionLogOps.length > 0) {
-      await syncDshSessionLog(sessionLogOps)
-    }
-    if (typeof patch.noticeAccepted === 'boolean') {
-      data.noticeAccepted = patch.noticeAccepted
-      data.noticeVersion = NOTICE_VERSION
-      // On first-time consent, each switch requires explicit opt-in; never silently
-      // enable usage statistics when the user only toggles error reports.
-      if (!wasCurrent && patch.noticeAccepted === true) {
-        if (typeof patch.usage !== 'boolean') data.usage = false
-        if (typeof patch.errors !== 'boolean') data.errors = false
+    const revokeAll = patch.noticeAccepted === false && wasCurrent
+    const revokeUsage = revokeAll || (patch.usage === false && wasUsage)
+    const revokeErrors = revokeAll || (patch.errors === false && wasErrors)
+    if (revokeUsage) beginRevocation('daily')
+    if (revokeErrors) beginRevocation('error')
+    try {
+      const sessionLogOps = []
+      let nextDshSessionLog = data.dshSessionLog
+      if (patch.resetDshSessionLog === true) {
+        nextDshSessionLog = false
+        sessionLogOps.push({ op: 'set', path: ['enabled'], value: false })
+      } else if (typeof patch.dshSessionLog === 'boolean') {
+        nextDshSessionLog = patch.dshSessionLog
+        sessionLogOps.push({ op: 'set', path: ['enabled'], value: nextDshSessionLog })
       }
+      if (sessionLogOps.length > 0) {
+        await syncDshSessionLog(sessionLogOps)
+      }
+      if (typeof patch.noticeAccepted === 'boolean') {
+        data.noticeAccepted = patch.noticeAccepted
+        data.noticeVersion = NOTICE_VERSION
+        // On first-time consent, each switch requires explicit opt-in; never silently
+        // enable usage statistics when the user only toggles error reports.
+        if (!wasCurrent && patch.noticeAccepted === true) {
+          if (typeof patch.usage !== 'boolean') data.usage = false
+          if (typeof patch.errors !== 'boolean') data.errors = false
+        }
+      }
+      if (typeof patch.usage === 'boolean') data.usage = patch.usage
+      if (typeof patch.errors === 'boolean') data.errors = patch.errors
+      if (sessionLogOps.length > 0) data.dshSessionLog = nextDshSessionLog
+      if (typeof patch.dshFeedbackTelemetry === 'boolean') {
+        data.dshFeedbackTelemetry = patch.dshFeedbackTelemetry
+      }
+      if ((wasCurrent && !isNoticeCurrent()) || (wasUsage && !data.usage)) cancelInFlight('daily')
+      if ((wasCurrent && !isNoticeCurrent()) || (wasErrors && !data.errors)) cancelInFlight('error')
+      if (isDisabled() && inFlight.size > 0) cancelInFlight()
+      await persist()
+      if (isNoticeCurrent() && data.usage && pendingRevocations.daily === 0 && (!wasCurrent || !wasUsage)) {
+        void maybeSendDaily()
+      }
+      return status()
+    } finally {
+      if (revokeUsage) endRevocation('daily')
+      if (revokeErrors) endRevocation('error')
     }
-    if (typeof patch.usage === 'boolean') data.usage = patch.usage
-    if (typeof patch.errors === 'boolean') data.errors = patch.errors
-    if (sessionLogOps.length > 0) data.dshSessionLog = nextDshSessionLog
-    if (typeof patch.dshFeedbackTelemetry === 'boolean') {
-      data.dshFeedbackTelemetry = patch.dshFeedbackTelemetry
-    }
-    if ((wasCurrent && !isNoticeCurrent()) || (wasUsage && !data.usage) || (wasErrors && !data.errors)) cancelInFlight()
-    if (isDisabled() && inFlight.size > 0) cancelInFlight()
-    await persist()
-    if (isNoticeCurrent() && data.usage && (!wasCurrent || !wasUsage)) {
-      void maybeSendDaily()
-    }
-    return status()
   }
 
   const resetId = async () => {

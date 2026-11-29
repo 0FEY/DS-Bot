@@ -10,7 +10,7 @@ import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import { createRuntime } from '../index.js'
 import { install as installDiagnostics } from '../src/host/diagnostics.js'
 import { inject as hostInject, name as hostName } from '../src/host/entry.js'
-import { canUse, encodeUrlComponent, install as installSecrets, normalizeName, redactDeep, redactor, SECRET_NAME } from '../src/host/secrets.js'
+import { canUse, encodeUrlComponent, install as installSecrets, normalizeName, redactDeep, redactor, SECRET_NAME, secretKeyReferenced } from '../src/host/secrets.js'
 import { install as installStore } from '../src/host/store.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -23,6 +23,16 @@ test('names are normalized, then checked', () => {
   assert.equal(normalizeName('$env:DSH_SECRET_X1'), 'X1')
   assert.ok(SECRET_NAME.test('GITHUB_TOKEN'))
   for (const bad of ['', '1ABC', '_X', 'A'.repeat(65), 'A B', 'Ä']) assert.ok(!SECRET_NAME.test(bad), bad)
+})
+
+test('secret variable references stay case-sensitive by default and fold for PowerShell or Windows', () => {
+  const key = 'DSH_SECRET_API_KEY'
+  assert.equal(secretKeyReferenced('echo $DSH_SECRET_API_KEY', key), true)
+  assert.equal(secretKeyReferenced('echo $env:dsh_secret_api_key', key), false)
+  assert.equal(secretKeyReferenced('echo $env:dsh_secret_api_key', key, { caseInsensitive: true }), true)
+  assert.equal(secretKeyReferenced('echo %dsh_secret_api_key%', key, { caseInsensitive: true }), true)
+  assert.equal(secretKeyReferenced('echo %dsh_secret_api_key%', key), false)
+  assert.equal(secretKeyReferenced('echo xDSH_SECRET_API_KEY', key, { caseInsensitive: true }), false)
 })
 
 test('scope is every Bot or a list', () => {

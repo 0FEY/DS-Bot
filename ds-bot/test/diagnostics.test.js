@@ -136,6 +136,106 @@ test('reports hide private Bot and group names, custom provider ids, and workspa
   await rt.stop()
 })
 
+test('cleanText preserves routes, commands and safe URLs while scrubbing real paths and secret query keys', () => {
+  const out = cleanText([
+    'POST /api/bot GET /v1/collect /compact cmd /c',
+    'https://api.example.com?email=alice@example.com#alice@example.com',
+    '/opt/private/x /foo/bar /api/internal /v2/items',
+    'at run (/Users/Shared/repo/node_modules/@deepseek-ai/dsh-llm/src/a.js:12:3)',
+    'https://x.test/cb?refresh_token=abc123&id_token=def456&session_token=ghi789&client_secret=jkl012&api-key=mno345&x-api-key=pqr678&sig=stu901&signature=vwx234&x-amz-signature=yza567&x-amz-security-token=bcd890&x-amz-credential=efg123&jwt=hij456',
+  ].join('\n'), { home: '' })
+  assert.match(out, /POST \/api\/bot/)
+  assert.match(out, /GET \/v1\/collect/)
+  assert.match(out, /\/compact cmd \/c/)
+  assert.match(out, /https:\/\/api\.example\.com\?email=alice@example\.com#alice@example\.com/)
+  assert.equal(out.includes('/opt/private'), false)
+  assert.equal(out.includes('/foo/bar'), false)
+  assert.match(out, /\/api\/internal/)
+  assert.match(out, /\/v2\/items/)
+  assert.match(out, /\[path\]\/node_modules\/@deepseek-ai\/dsh-llm\/src\/a\.js:12:3/)
+  for (const leaked of ['abc123', 'def456', 'ghi789', 'jkl012', 'mno345', 'pqr678', 'stu901', 'vwx234', 'yza567', 'bcd890', 'efg123', 'hij456']) {
+    assert.equal(out.includes(leaked), false, leaked)
+  }
+})
+
+test('path scrubbing handles Windows case, trailing line colons, encoded file URLs, and UNC paths', () => {
+  const win = cleanText('c:\\users\\me\\secret\\file:12:3', { home: '', paths: [['C:\\Users\\Me\\Secret\\file', '[win-file]']] })
+  assert.equal(win, '[win-file]:12:3')
+  const encoded = cleanText('open file:///Users/Shared/A%20B/x', { home: '', paths: [['/Users/Shared/A B', '[home-base]']] })
+  assert.equal(encoded, 'open file://[home-base]/x')
+  assert.equal(cleanText('copy \\\\server\\share\\secret\\x', { home: '' }), 'copy [path]')
+})
+
+test('entries re-clean private names structurally, drop private ids, and never nest labels', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-re-clean-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  t.mock.method(console, 'error', () => {})
+  const rt = host(home, {
+    state: {
+      bots: {
+        pub: { id: 'pub', name: 'Chief', model: 'deepseek/deepseek-chat' },
+        priv: { id: 'priv', name: 'a', private: true, sessionId: 'session-private', model: 'deepseek-mycorp/internal-v1' },
+      },
+      mainBotIds: ['pub'],
+      rooms: {
+        'room-private': { id: 'room-private', name: 'g', members: ['pub', 'priv'] },
+      },
+      privateArchives: [{ id: 'archive-private', name: 'Bot', sessionIds: ['archive-session-private'] }],
+    },
+    selfOf: id => (id === 'session-private' || id === 'priv' ? 'priv' : undefined),
+  })
+  rt.noteFailure({
+    source: 'turn',
+    text: 'priv failed in room-private with archive-private',
+    code: 'a',
+    requestId: 'a',
+    bot: 'a',
+    where: 'group "g"',
+    sessionId: 'session-private',
+    botId: 'priv',
+  })
+  const [entry] = await rt.diagnostics.entries()
+  assert.equal(entry.bot, '[private Bot]')
+  assert.equal(entry.where, 'group "[private group]"')
+  assert.equal(entry.sessionId, undefined)
+  assert.equal(entry.botId, undefined)
+  assert.equal(entry.code, 'a')
+  assert.equal(entry.requestId, 'a')
+  assert.doesNotMatch(entry.text, /\bpriv\b/)
+  assert.equal(entry.text.includes('room-private'), false)
+  assert.equal(entry.text.includes('archive-private'), false)
+
+  const report = await rt.diagnostics.report()
+  assert.match(report.markdown, /custom\/\[hidden\]/)
+  assert.equal(report.markdown.includes('deepseek-mycorp'), false)
+  assert.equal(report.markdown.includes('internal-v1'), false)
+  assert.doesNotMatch(report.markdown, /\[private \[private/)
+  await rt.stop()
+})
+
+test('a private Bot named Bot or a does not recursively nest labels or corrupt prose', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-nesting-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  t.mock.method(console, 'error', () => {})
+  const rt = host(home, {
+    state: {
+      bots: {
+        pub: { id: 'pub', name: 'Chief' },
+        priv: { id: 'priv', name: 'Bot', private: true, sessionId: 'private-session' },
+      },
+      mainBotIds: ['pub'],
+      rooms: {},
+    },
+  })
+  rt.noteFailure({ text: 'Bot failed. Botnet and aBot stay public words.', bot: 'Bot', sessionId: 'private-session' })
+  const [entry] = await rt.diagnostics.entries()
+  assert.equal(entry.text, '[private Bot] failed. Botnet and aBot stay public words.')
+  assert.equal(entry.bot, '[private Bot]')
+  assert.doesNotMatch(entry.text, /\[private \[private/)
+  assert.equal(entry.sessionId, undefined)
+  await rt.stop()
+})
+
 test('warnings send only cleaned text to the logger and stderr', (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-'))
   t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
