@@ -411,22 +411,37 @@ export function install(rt) {
   // the user, so only a local MCP this Bot added, nobody approved and no other Bot or pack
   // uses goes: no one is left to ask for it, and approving it would start a server for no one.
   // Anything a pack lists stays.
-  const dropOrphanCapabilities = (bot) => {
-    const items = library()
+  const dropOrphanCapabilities = (bot) => serializeMutation(async () => {
+    await rt.load()
+    const items = ensureLibrary()
     const packed = name => Object.values(items).some(item => item.kind === 'pack' && (item.items ?? []).includes(name))
-    const droppedSecrets = []
+    const dropped = []
     for (const name of new Set([...(bot.capabilities ?? []), ...(bot.packs ?? [])])) {
       const item = own(items, name)
       if (item === undefined || item.kind !== 'mcp' || item.transport !== 'stdio' || item.approved === true) continue
       if (item.createdBy !== bot.id || usedByOthers(name, bot.id) || packed(name)) continue
-      delete items[item.name]
-      for (const owned of item.ownedSecrets ?? []) droppedSecrets.push(owned)
+      dropped.push(item)
     }
+    if (dropped.length === 0) return undefined
+    // Detection and deletion share this mutation queue with attach/detach: an
+    // attach already writing commits first and then counts as another user, or
+    // the orphan delete commits first and the later attach revalidates and fails.
+    await commitMutation({
+      apply: () => {
+        const lib = ensureLibrary()
+        for (const item of dropped) if (lib[item.name] === item) delete lib[item.name]
+      },
+      rollback: () => {
+        const lib = ensureLibrary()
+        for (const item of dropped) if (own(lib, item.name) === undefined) lib[item.name] = item
+      },
+    })
+    const droppedSecrets = dropped.flatMap(item => item.ownedSecrets ?? [])
     if (droppedSecrets.length === 0) return undefined
     return Promise.allSettled(
       droppedSecrets.map(name => rt.secretEndpoint('secret-delete', { name }).catch(() => {})),
     )
-  }
+  })
   // Validation, existence/permission checks, mutation, and persistence all run inside
   // the same serialized critical section so concurrent delete + attach can never leave
   // a dangling attachment in state.json (#2576).

@@ -1134,3 +1134,238 @@ test('#2553 P1-5 real DSH PtcExecutor root: local-agent bridge discovers and exe
     })
   }
 })
+
+// ---------------------------------------------------------------------------
+// Review round 2b — Bot deletion orphan cleanup, PTC approval structure, prefix masks
+// ---------------------------------------------------------------------------
+
+test('#2576 R2b Bot deletion orphan cleanup serializes behind an in-flight attach', async t => {
+  const env = setup()
+  t.after(env.stop)
+  const { rt } = env
+  await rt.load()
+  await rt.capabilitySave({ name: 'orphan', kind: 'mcp', transport: 'stdio', command: 'node', args: [], env: {} }, { botId: 'worker' })
+  await rt.changeCapabilityAttachment('attach', { name: 'orphan', bot: 'worker' }, 'chief')
+  assert.deepEqual(rt.state.bots.worker.capabilities, ['orphan'])
+
+  const statePath = join(env.home, 'state.json')
+  const atAttachWrite = Promise.withResolvers()
+  const releaseAttachWrite = Promise.withResolvers()
+  let gated = false
+  const restore = patchFsp('writeFile', original => async (path, ...args) => {
+    if (!gated && String(path).startsWith(`${statePath}.`)) {
+      gated = true
+      atAttachWrite.resolve()
+      await releaseAttachWrite.promise
+    }
+    return original(path, ...args)
+  })
+  t.after(() => {
+    releaseAttachWrite.resolve()
+    restore()
+  })
+
+  // The attach enters its required write first. Bot deletion reaches orphan
+  // cleanup while that write is still in flight; the cleanup must queue behind
+  // the attach instead of deleting the capability out from under it.
+  const attaching = rt.changeCapabilityAttachment('attach', { name: 'orphan', bot: 'chief' }, 'chief')
+  await atAttachWrite.promise
+  const cleanupReached = Promise.withResolvers()
+  const realDeleteSegmentNotes = rt.deleteSegmentNotes
+  rt.deleteSegmentNotes = (ids) => {
+    cleanupReached.resolve()
+    return realDeleteSegmentNotes(ids)
+  }
+  env.ctx.workspaceRegistry = { archiveSession: async () => {} }
+  const deleting = rt.deleteBot('worker')
+  await cleanupReached.promise
+  releaseAttachWrite.resolve()
+
+  const [attachResult, deleteResult] = await Promise.allSettled([attaching, deleting])
+  assert.equal(attachResult.status, 'fulfilled', `attach failed: ${attachResult.reason?.message}`)
+  assert.equal(deleteResult.status, 'fulfilled', `delete failed: ${deleteResult.reason?.message}`)
+  assert.deepEqual(rt.state.bots.chief.capabilities, ['orphan'], 'chief keeps the committed attach')
+  assert.equal(rt.state.bots.worker, undefined, 'worker is deleted')
+  assert.notEqual(rt.state.capabilities.items.orphan, undefined, 'a capability another Bot now uses is not orphaned')
+  const saved = stateFile(env.home)
+  assert.deepEqual(saved.bots.chief.capabilities, ['orphan'], 'disk keeps the committed attach')
+  assert.notEqual(saved.capabilities.items.orphan, undefined, 'disk has no dangling capability reference')
+})
+
+test('#2553 R2b transient enumeration failure preserves existing plugin-prefix restrictions', async t => {
+  let enumerable = true
+  const tools = {
+    register: () => () => {},
+    restrict: () => () => {},
+    guard: () => () => {},
+    getAll: () => {
+      if (!enumerable) throw new Error('transient enumeration failure')
+      return [
+        { name: 'plugx_alpha', description: 'plugin tool', parameters: {} },
+        { name: 'ordinary', description: 'ordinary tool', parameters: {} },
+      ]
+    },
+  }
+  const env = setup({ tools })
+  t.after(env.stop)
+  const { rt } = env
+  await rt.load()
+  const agent = env.agentOf('chief')
+  const rules = { prefixes: ['plugx_'], exact: [], scopedDenied: new Set(), protectedTools: new Set() }
+  rt.pluginDeniedRules = () => rules
+
+  rt.hideBotUnusedTools(agent)
+  const masked = () => env.record.restrictions.filter(entry => entry.deny.includes('plugx_alpha'))
+  assert.equal(masked().length, 1, 'the prefix restriction initially applies')
+  assert.equal(masked()[0].lifted, false)
+
+  enumerable = false
+  rt.reapplyToolMasks()
+  assert.equal(masked()[0].lifted, false, 'a transient enumeration failure does not lift the live prefix restriction')
+
+  rules.prefixes = []
+  rt.reapplyToolMasks()
+  assert.equal(masked()[0].lifted, true, 'a restriction whose rule really cleared still lifts without enumeration')
+})
+
+test('#2576 R2b real PtcExecutor partial sandbox output still allows Allow once through the structured channel', async t => {
+  const [{ mountAgentLoopTestDependencies, provideWorkingDirectoryFixture }, { PtcRuntime }] = await Promise.all([
+    import('@deepseek-ai/dsh-agent-loop-testkit'),
+    import('@deepseek-ai/dsh-ptc-runtime'),
+  ])
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+  const fakeAcp = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url))
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+
+  class PartialSandboxPtcRuntime extends PtcRuntime {
+    language = 'typescript'
+    isolation = 'test'
+    get programFormat() { return 'function-body' }
+    resolve(request) { return { ...request, cwd: process.cwd(), timeoutMs: 120_000 } }
+    async run(spec) {
+      const logs = []
+      const bindings = spec.bindings.find(binding => binding.global === 'tools').functions
+      try {
+        const value = await new AsyncFunction('tools', 'console', spec.program)(bindings, { log: value => logs.push(String(value)) })
+        return {
+          logs,
+          ...(value === undefined ? {} : { value }),
+          sandbox: { mode: 'workspace-write', denied: false, enforcement: 'partial' },
+        }
+      } catch (error) {
+        return { logs, error: { kind: 'exception', message: error.message }, sandbox: { mode: 'workspace-write', denied: false, enforcement: 'partial' } }
+      }
+    }
+  }
+  await ctx.plugin(PartialSandboxPtcRuntime)
+  await mountAgentLoopTestDependencies(ctx, { tools: { mode: 'ptc' } })
+  await provideWorkingDirectoryFixture(ctx)
+  ctx.provide('approval', { request: async () => 'allowed-once' })
+
+  const events = []
+  const agent = {
+    id: 'ptc-approval',
+    session: {
+      id: 'ptc-approval',
+      header: { cwd: process.cwd() },
+      append(type, data) { const event = { seq: events.length, type, data }; events.push(event); return event },
+    },
+  }
+  const agentScope = createScope(ctx, agent)
+  agent.ctx = agentScope.ctx
+  t.after(() => agentScope.dispose())
+
+  const registeredAdapters = []
+  const localCtx = fakeContext()
+  const bridgeGet = name => (name === 'agents' ? { get: id => (id === 'ptc-approval' ? agent : undefined), list: () => [agent] } : ctx.get(name))
+  localCtx.get = name => (name === 'llm' ? localCtx.llm : bridgeGet(name))
+  localCtx.reflect = { get: name => localCtx.get(name) }
+  localCtx.tools = ctx.tools
+  localCtx.llm = {
+    listProviders: () => [],
+    registerAdapter: (routes, adapter) => {
+      registeredAdapters.push({ routes, adapter })
+      const handle = () => {}
+      handle.replace = () => {}
+      return handle
+    },
+  }
+  const localRt = {
+    ctx: localCtx,
+    state: { bots: {}, localAgents: { custom: [{ id: 'fake', name: 'Fake ACP', command: process.execPath, args: [fakeAcp] }], sessions: {} } },
+    teamTools: [],
+    warn() {},
+    save: async () => {},
+  }
+  installLocalAgents(localRt)
+  t.after(() => localCtx.dispose())
+  const adapter = registeredAdapters[0]?.adapter
+  assert.ok(adapter, 'local-agent adapter registered')
+  adapter.deps.presetFor = () => 'workspace-write'
+  adapter.deps.requiredPresetFor = () => undefined
+  adapter.deps.cwdFor = async () => process.cwd()
+  adapter.deps.probeCwd = () => process.cwd()
+  adapter.deps.findExecutable = path => path
+
+  // Register the production approval tool in this Bot scope; the registration
+  // condition itself is not under test here, the PTC result contract is.
+  await agent.ctx.plugin({
+    inject: ['tools'],
+    apply(scopedCtx) { scopedCtx.tools.register(localRt.localAgentTools[0]) },
+  })
+  const assembled = await ctx.systemPrompt.assemble({ scope: agent })
+  assert.deepEqual(assembled.tools.map(tool => tool.name), ['run_code'], 'real PtcExecutor exposes only run_code')
+
+  const collect = async (stream) => {
+    const out = { text: '', calls: [], finish: undefined }
+    for await (const chunk of stream) {
+      if (chunk.type === 'text-delta') out.text += chunk.text
+      else if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') out.calls.push(chunk.block)
+      else if (chunk.type === 'finish') out.finish = chunk.reason
+    }
+    return out
+  }
+  const userMsg = { id: 'm1', role: 'user', content: [{ type: 'text', text: 'ask-permission' }], source: { kind: 'user' } }
+  const first = await collect(adapter.stream({
+    provider: 'local-acp-fake',
+    model: 'default',
+    sessionId: 'ptc-approval',
+    messages: [userMsg],
+    tools: assembled.tools,
+    signal: AbortSignal.timeout(30_000),
+  }))
+  assert.equal(first.finish?.kind, 'tool-calls', 'CLI permission prompt suspends as a tool call')
+  assert.equal(first.calls[0]?.name, 'run_code', 'approval bridge is wrapped for the PTC root')
+
+  const batch = await ctx.tools.execute({
+    calls: first.calls,
+    agent,
+    log: { turn: 1, step: 1 },
+    signal: AbortSignal.timeout(30_000),
+  })
+  const result = batch.results[0]?.result
+  assert.equal(result?.isError, false, `approval run_code failed: ${JSON.stringify(result)}`)
+  const resultText = result.content.map(block => block.text ?? '').join('\n')
+  assert.match(resultText, /File sandbox enforcement is partial on this host\./, 'the contract exercises the partial-sandbox suffix')
+  assert.throws(() => JSON.parse(resultText), SyntaxError, 'the rendered display text is intentionally not whole-text JSON')
+
+  const toolResultMsg = {
+    id: 'm2',
+    role: 'tool',
+    toolCallId: first.calls[0].id,
+    content: [{ type: 'text', text: resultText }],
+    isError: result.isError,
+    source: { kind: 'tool', callId: first.calls[0].id },
+  }
+  const second = await collect(adapter.stream({
+    provider: 'local-acp-fake',
+    model: 'default',
+    sessionId: 'ptc-approval',
+    messages: [userMsg, toolResultMsg],
+    tools: assembled.tools,
+    signal: AbortSignal.timeout(30_000),
+  }))
+  assert.equal(second.finish?.kind, 'stop', 'CLI turn completes after the approval result')
+  assert.match(second.text, /allowed via allow-once/, `Allow once must reach the CLI as allow, got: ${second.text}`)
+})

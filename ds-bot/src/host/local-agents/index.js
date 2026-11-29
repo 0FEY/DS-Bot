@@ -568,8 +568,12 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
         ? rt.requestActionApproval(request, evidence)
         : approval.request(request))
       // The adapter decides the CLI's option from this structured result;
-      // only an explicit {"decision":"allow"} counts.
-      return JSON.stringify({ decision: outcome === 'allowed-once' ? 'allow' : 'deny' })
+      // only an explicit {"decision":"allow"} counts. Report it in-process too:
+      // under PTC the text DSH hands back is run_code's rendered output, not
+      // this value, so parsing display text would turn an allow into a denial.
+      const decision = outcome === 'allowed-once' ? 'allow' : 'deny'
+      adapter.recordApprovalDecision(exec.agent?.session?.id, exec.rootCallId ?? exec.callId, decision)
+      return JSON.stringify({ decision })
     },
   })]
 

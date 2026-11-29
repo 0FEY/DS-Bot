@@ -2264,6 +2264,14 @@ export function install(rt) {
             if (name.startsWith(prefix)) deny.add(name)
           }
         }
+      } else {
+        // A transient enumeration failure cannot expand a prefix, but it also
+        // must not lift the prefix denials already in force: their names still
+        // match the current rules, so keep them until enumeration recovers.
+        for (const name of held.pluginDenied ?? []) {
+          if (protectedTools.has(name) || held.added?.has(name)) continue
+          if (prefixes.some(prefix => prefix && name.startsWith(prefix))) deny.add(name)
+        }
       }
       const before = held.pluginDenied ?? new Set()
       if (deny.size === before.size && [...deny].every(name => before.has(name))) return

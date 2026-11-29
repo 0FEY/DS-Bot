@@ -159,6 +159,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.probes = new Map()    // route -> { epoch, promise }
     this.activeProbes = new Set() // active askModels runs, so superseding probes stay protected
     this.sideRequests = new Set()
+    this.approvalDecisions = new Map() // sessionId -> Map(callId -> structured approval decision)
     this.forkUnsupportedRoutes = new Set()
     this.syncingSecrets = false
     this.disposed = false
@@ -667,6 +668,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       void this.stopTurn(live, error.message)
     }
     this.live.delete(live.sessionId)
+    this.approvalDecisions.delete(String(live.sessionId))
     live.engine.forget?.(live.sessionId)
     if (error !== undefined && Object.hasOwn(live, 'handedBefore')) this.rollbackUnread(live, live.sessionId)
     live.mcp?.close()
@@ -686,6 +688,25 @@ export class LocalAgentAdapter extends LlmAdapter {
     const live = this.live.get(String(sessionId))
     if (!live || live.dead || !live.engineSession || live.engineSession.dead) return undefined
     return live.pending.get(callId)?.approvalEvidence
+  }
+
+  // The approval tool reports its outcome through this in-process channel too:
+  // under PTC the model-facing run_code text is a rendering (and may carry
+  // sandbox hints), never the structured value the decision belongs to.
+  recordApprovalDecision(sessionId, callId, decision) {
+    if (sessionId === undefined || callId === undefined || decision !== 'allow') return
+    const sid = String(sessionId)
+    let byCall = this.approvalDecisions.get(sid)
+    if (byCall === undefined) this.approvalDecisions.set(sid, byCall = new Map())
+    byCall.set(String(callId), decision)
+  }
+
+  consumeApprovalDecision(sessionId, callId) {
+    const byCall = this.approvalDecisions.get(String(sessionId))
+    const decision = byCall?.get(String(callId))
+    if (decision !== undefined) byCall.delete(String(callId))
+    if (byCall?.size === 0) this.approvalDecisions.delete(String(sessionId))
+    return decision
   }
 
   // The turn under way ends: the CLI stops, and a call it waits on gets an answer.
@@ -1649,7 +1670,8 @@ export class LocalAgentAdapter extends LlmAdapter {
             // A refusal is null when the CLI lists no reject option; only undefined defers to the answer.
             resolve: (result) => {
               const refusal = presetAnswer(this.deps.presetFor(live.sessionId) === 'read-only' ? 'read-only' : undefined, event)
-              event.reply(refusal !== undefined ? refusal : pickAllowOption(event.options, result))
+              const decision = this.consumeApprovalDecision(live.sessionId, event.id)
+              event.reply(refusal !== undefined ? refusal : pickAllowOption(event.options, result, decision))
             },
           })
           for (const chunk of emitCalls([call])) yield chunk
@@ -1993,10 +2015,12 @@ export class LocalAgentAdapter extends LlmAdapter {
 // The result DSH gives approve_agent_action decides the agent's option: only
 // the structured {"decision":"allow"} the tool returns on approval counts;
 // free text, a parse failure, an error or a denial rejects the action.
-function pickAllowOption(options, result) {
+function pickAllowOption(options, result, structuredDecision) {
   if (result.isError === true) return null
-  let decision
-  try { decision = JSON.parse(result.text ?? '')?.decision } catch { decision = undefined }
+  let decision = structuredDecision
+  if (decision === undefined) {
+    try { decision = JSON.parse(result.text ?? '')?.decision } catch { decision = undefined }
+  }
   if (decision !== 'allow') return null
   return (options ?? []).find(entry => entry.kind === 'allow_once')?.optionId ?? null
 }
