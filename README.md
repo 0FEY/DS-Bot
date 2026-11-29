@@ -104,6 +104,14 @@ Members mentioned together run in parallel, report progress, and share a group m
 
 ![Group chat: the admin, Chief, hands the work to Writer and Coder](docs/images/group.png)
 
+#### Group and private chat context
+
+Each Bot has a separate conversation in each group, apart from its own chat with you. If the same Bots work in Project A and Project B, messages and handoffs inside either group stay in that group's conversation; the other group doesn't automatically receive them.
+
+A private note sent outside a group (`note_bot`) goes to the recipient's current one-to-one chat context, not to a project or a separate chat for each pair of Bots. It doesn't start a turn or ask for a reply. If the same Bot sends notes about both projects, the recipient can see both in its own chat context without either note appearing in the group histories. Private task assignments made outside a group can also run in the recipient's own chat; they aren't routed by project.
+
+To keep project context and decisions together, ask your Bots to post updates and assign work in the relevant group. You can `@` a member there to bring them in.
+
 ### Private bot
 
 Turn on **Private** in a bot's settings and assign it a separate working folder for sensitive work. Other bots cannot read its folder, memory or chat history, and sending messages out or writing outside its folder requires your approval. Even after deletion, its records and folder stay protected until you release them in Settings.
