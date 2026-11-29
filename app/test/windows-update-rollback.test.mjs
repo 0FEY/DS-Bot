@@ -60,7 +60,7 @@ test('a silent Windows update acquires exclusive locks and prepares a size-verif
   assert.match(body, /!insertmacro dsbArmRecovery\s+\$\{If\} \$dsbRecoveryArmed != "1"\s+Goto rollbackBackupFailed/)
 })
 
-test('a failed backup or recovery registration ABORTS a silent update BEFORE uninstallOldVersion runs (R2 P0)', () => {
+test('a failed backup, unreadable registered old install, or recovery registration ABORTS a silent update BEFORE uninstallOldVersion runs (R2 P0 & P1-1)', () => {
   const initBody = macro('customInit')
   const failBlock = initBody.slice(initBody.indexOf('rollbackBackupFailed:'))
   assert.match(failBlock, /!insertmacro dsbSafeRemoveDir "\$\{DSB_ROLLBACK_STAGING\}"/)
@@ -68,16 +68,36 @@ test('a failed backup or recovery registration ABORTS a silent update BEFORE uni
   assert.match(failBlock, /Delete "\$PLUGINSDIR\\\$\{DSB_TEMP_MARKER\}"/)
   assert.match(failBlock, /\$\{If\} \$\{Silent\}[\s\S]*?Call dsbReleaseInstallerLock\s+SetErrorLevel 1\s+Abort\s+\$\{EndIf\}/)
 
-  // dsbArmRecovery must check IfErrors on WriteRegStr for RunOnce as well as core reg/script writes.
+  // R2 final P0: if no pre-existing rollback exists and old file sizes read as 0 (locked/unreadable),
+  // a registered or on-disk old install must still abort via rollbackBackupFailed BEFORE uninstallOldVersion.
+  assert.match(
+    initBody,
+    /\$\{Else\}[\s\S]*?ReadRegStr \$R3 HKCU "\$\{UNINSTALL_REGISTRY_KEY\}" "UninstallString"[\s\S]*?ReadRegStr \$R3 HKCU "\$\{INSTALL_REGISTRY_KEY\}" "InstallLocation"[\s\S]*?\$\{FileExists\} "\$INSTDIR\\\$\{APP_EXECUTABLE_FILENAME\}"[\s\S]*?\$\{OrIf\} \$\{FileExists\} "\$INSTDIR\\\$\{DSB_LEGACY_EXECUTABLE\}"[\s\S]*?\$\{OrIf\} \$\{FileExists\} "\$INSTDIR\\resources\\app\.asar"[\s\S]*?\$\{If\} \$R2 == "1"\s+Goto rollbackBackupFailed\s+\$\{EndIf\}\s+\$\{EndIf\}/,
+  )
+
+  // R2 final P1-1: dsbArmRecovery must detect prior valid armed recovery, write recover.ps1 atomically via
+  // recover.ps1.tmp + MoveFileExW, check IfErrors on RunOnce write, and NEVER delete a pre-existing valid
+  // recovery path when retry re-arming fails.
+  assert.ok(include.includes('!define DSB_RECOVERY_SCRIPT_TMP "${DSB_UPDATER_DIR}\\recover.ps1.tmp"'))
   const armBody = macro('dsbArmRecovery')
-  assert.match(armBody, /StrCpy \$dsbRecoveryArmed "0"/)
+  assert.match(armBody, /StrCpy \$dsbRecoveryArmed "0"\s+StrCpy \$dsbHadPriorRecovery "0"/)
+  assert.match(
+    armBody,
+    /ReadRegStr \$R6 HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}"\s+\$\{If\} \$R6 != ""\s+\$\{AndIf\} \$\{FileExists\} "\$\{DSB_RECOVERY_SCRIPT\}"[\s\S]*?ReadRegStr \$R6 HKCU "\$\{DSB_RECOVERY_REG_KEY\}" "Completed"\s+\$\{If\} \$R6 == "0"[\s\S]*?StrCpy \$dsbHadPriorRecovery "1"/,
+  )
+  assert.match(armBody, /FileOpen \$R9 "\$\{DSB_RECOVERY_SCRIPT_TMP\}" w/)
+  assert.doesNotMatch(armBody, /FileOpen\s+\$R9\s+"\$\{DSB_RECOVERY_SCRIPT\}"/)
+  assert.match(
+    armBody,
+    /Push "\$\{DSB_RECOVERY_SCRIPT_TMP\}"\s+Call dsbGetFileSize\s+Pop \$R6\s+\$\{If\} \$R6 != 0[\s\S]*?System::Call 'kernel32::MoveFileExW\(w R6, w R7, i 0x9\) i \.R9'\s+\$\{If\} \$R9 != ""\s+\$\{AndIf\} \$R9 != "0"\s+\$\{AndIf\} \$\{FileExists\} "\$\{DSB_RECOVERY_SCRIPT\}"/,
+  )
   assert.match(
     armBody,
     /ClearErrors\s+WriteRegStr HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}" 'powershell\.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "\$\{DSB_RECOVERY_SCRIPT\}"'\s+\$\{IfNot\} \$\{Errors\}\s+StrCpy \$dsbRecoveryArmed "1"/,
   )
   assert.match(
     armBody,
-    /\$\{If\} \$dsbRecoveryArmed != "1"\s+DeleteRegValue HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}"\s+DeleteRegKey HKCU "\$\{DSB_RECOVERY_REG_KEY\}"\s+Delete "\$\{DSB_RECOVERY_SCRIPT\}"/,
+    /\$\{If\} \$dsbRecoveryArmed != "1"\s+Delete "\$\{DSB_RECOVERY_SCRIPT_TMP\}"\s+\$\{If\} \$dsbHadPriorRecovery != "1"\s+DeleteRegValue HKCU "\$\{DSB_RUNONCE_KEY\}" "\$\{DSB_RUNONCE_VALUE\}"\s+DeleteRegKey HKCU "\$\{DSB_RECOVERY_REG_KEY\}"\s+Delete "\$\{DSB_RECOVERY_SCRIPT\}"\s+\$\{EndIf\}\s+\$\{EndIf\}/,
   )
 })
 
@@ -165,14 +185,19 @@ test('installer.nsh uses reparse-point-safe recursive deletion, aborts on repars
   assert.match(removeFn, /IntOp \$R2 \$R1 & 0x400/)
   assert.match(removeFn, /IntOp \$R2 \$R1 & 0x400[\s\S]*?\$\{If\} \$R2 != 0[\s\S]*?RMDir "\$R0"[\s\S]*?Delete "\$R0"/)
 
-  // R2 P1-3: dsbSafeClearDir must reject reparse-point roots and non-empty directories after clear.
+  // R2 P1-3 & final P1-2: dsbSafeClearDir must reject reparse-point roots, non-empty directories,
+  // and unreadable/access-denied directories where FindFirst fails without enumerating ".".
   const clearFn = nsisFunction('dsbSafeClearDir')
   assert.match(clearFn, /StrCpy \$R6 "0"/)
   assert.match(clearFn, /kernel32::GetFileAttributesW\(w R0\) i \.R1 \?e/)
   assert.match(clearFn, /IntOp \$R2 \$R1 & 0x400/)
   assert.match(clearFn, /\$\{If\} \$R2 == 0\s+\$\{AndIf\} \$R5 != 0/)
-  // Must re-enumerate after clearing and return "0" if any child remains.
-  assert.match(clearFn, /StrCpy \$R6 "1"\s+ClearErrors\s+FindFirst \$R3 \$R4 "\$R0\\\*"[\s\S]*?StrCpy \$R6 "0"\s+\$\{ExitDo\}/)
+  assert.doesNotMatch(clearFn, /StrCpy \$R6 "1"\s+ClearErrors\s+FindFirst/, 'must never optimistically assume empty before FindFirst succeeds')
+  // Must require FindFirst without error + enumerating "." + zero remaining children before returning "1".
+  assert.match(
+    clearFn,
+    /StrCpy \$R5 "0"\s+StrCpy \$R2 "0"\s+ClearErrors\s+FindFirst \$R3 \$R4 "\$R0\\\*"\s+\$\{IfNot\} \$\{Errors\}\s+\$\{AndIf\} \$R3 != ""\s+\$\{DoWhile\} \$R4 != ""\s+\$\{If\} \$R4 == "\."\s+StrCpy \$R5 "1"\s+\$\{ElseIf\} \$R4 != "\.\."\s+StrCpy \$R2 "1"\s+\$\{ExitDo\}\s+\$\{EndIf\}\s+FindNext \$R3 \$R4\s+\$\{Loop\}\s+FindClose \$R3\s+\$\{EndIf\}\s+\$\{If\} \$R5 == "1"\s+\$\{AndIf\} \$R2 == "0"\s+StrCpy \$R6 "1"\s+\$\{EndIf\}/,
+  )
   assert.match(clearFn, /StrCpy \$R0 \$R6[\s\S]*?Exch \$R0/)
 
   // Top-level ns*.tmp must be checked for reparse point attribute BEFORE inspecting markers inside it,

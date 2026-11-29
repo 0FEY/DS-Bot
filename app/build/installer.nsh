@@ -8,6 +8,7 @@
 !define DSB_ROLLBACK "${DSB_UPDATER_DIR}\rollback"
 !define DSB_ROLLBACK_STAGING "${DSB_UPDATER_DIR}\rollback-staging"
 !define DSB_RECOVERY_SCRIPT "${DSB_UPDATER_DIR}\recover.ps1"
+!define DSB_RECOVERY_SCRIPT_TMP "${DSB_UPDATER_DIR}\recover.ps1.tmp"
 !define DSB_INSTALLER_LOCK "${DSB_UPDATER_DIR}\installer.lock"
 !define DSB_INSTALL_MANIFEST "resources\dsb-install-manifest.txt"
 !define DSB_RECOVERY_REG_KEY "Software\DSBot\UpdateRecovery"
@@ -36,6 +37,7 @@
 ; required registry entries, recover.ps1, and RunOnce registration succeed.
 !macro dsbArmRecovery
   StrCpy $dsbRecoveryArmed "0"
+  StrCpy $dsbHadPriorRecovery "0"
   Push "${DSB_ROLLBACK}\resources\app.asar"
   Call dsbGetFileSize
   Pop $R6
@@ -48,6 +50,27 @@
     Call dsbGetFileSize
     Pop $R6
     ${If} $R6 != 0
+      ; Detect whether a prior valid armed recovery already exists before re-arming,
+      ; so a failed retry never destroys an intact recovery path.
+      ClearErrors
+      ReadRegStr $R6 HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"
+      ${If} $R6 != ""
+      ${AndIf} ${FileExists} "${DSB_RECOVERY_SCRIPT}"
+        ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "Completed"
+        ${If} $R6 == "0"
+          ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "InstallDir"
+          ${If} $R6 != ""
+            ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "RollbackDir"
+            ${If} $R6 != ""
+              ReadRegStr $R6 HKCU "${DSB_RECOVERY_REG_KEY}" "Executable"
+              ${If} $R6 != ""
+                StrCpy $dsbHadPriorRecovery "1"
+              ${EndIf}
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+
       ClearErrors
       CreateDirectory "${DSB_UPDATER_DIR}"
       ; Explicitly mark the update incomplete; customInstall writes Completed=1
@@ -99,7 +122,9 @@
         ${EndIf}
 
         ClearErrors
-        FileOpen $R9 "${DSB_RECOVERY_SCRIPT}" w
+        Delete "${DSB_RECOVERY_SCRIPT_TMP}"
+        ClearErrors
+        FileOpen $R9 "${DSB_RECOVERY_SCRIPT_TMP}" w
         ${IfNot} ${Errors}
           FileWrite $R9 `$$ErrorActionPreference = 'Stop'$\r$\n`
           FileWrite $R9 `$$regPath = 'HKCU:\${DSB_RECOVERY_REG_KEY}'$\r$\n`
@@ -222,18 +247,33 @@
           FileClose $R9
         ${EndIf}
         ${IfNot} ${Errors}
-        ${AndIf} ${FileExists} "${DSB_RECOVERY_SCRIPT}"
-          ClearErrors
-          WriteRegStr HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}" 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${DSB_RECOVERY_SCRIPT}"'
-          ${IfNot} ${Errors}
-            StrCpy $dsbRecoveryArmed "1"
+          Push "${DSB_RECOVERY_SCRIPT_TMP}"
+          Call dsbGetFileSize
+          Pop $R6
+          ${If} $R6 != 0
+            StrCpy $R6 "${DSB_RECOVERY_SCRIPT_TMP}"
+            StrCpy $R7 "${DSB_RECOVERY_SCRIPT}"
+            StrCpy $R9 "0"
+            System::Call 'kernel32::MoveFileExW(w R6, w R7, i 0x9) i .R9'
+            ${If} $R9 != ""
+            ${AndIf} $R9 != "0"
+            ${AndIf} ${FileExists} "${DSB_RECOVERY_SCRIPT}"
+              ClearErrors
+              WriteRegStr HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}" 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${DSB_RECOVERY_SCRIPT}"'
+              ${IfNot} ${Errors}
+                StrCpy $dsbRecoveryArmed "1"
+              ${EndIf}
+            ${EndIf}
           ${EndIf}
         ${EndIf}
       ${EndIf}
       ${If} $dsbRecoveryArmed != "1"
-        DeleteRegValue HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"
-        DeleteRegKey HKCU "${DSB_RECOVERY_REG_KEY}"
-        Delete "${DSB_RECOVERY_SCRIPT}"
+        Delete "${DSB_RECOVERY_SCRIPT_TMP}"
+        ${If} $dsbHadPriorRecovery != "1"
+          DeleteRegValue HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"
+          DeleteRegKey HKCU "${DSB_RECOVERY_REG_KEY}"
+          Delete "${DSB_RECOVERY_SCRIPT}"
+        ${EndIf}
       ${EndIf}
       ClearErrors
     ${EndIf}
@@ -309,6 +349,7 @@
   StrCpy $dsbInstallerLockHandle "0"
   StrCpy $dsbPluginsLockHandle "0"
   StrCpy $dsbRecoveryArmed "0"
+  StrCpy $dsbHadPriorRecovery "0"
   StrCpy $dsbRollbackPreexisted "0"
   StrCpy $R0 "${DSB_INSTALLER_LOCK}"
   System::Call 'kernel32::CreateFileW(w R0, i 0x40000000, i 0, p 0, i 2, i 0x04000080, p 0) p .r0'
@@ -386,6 +427,41 @@
       ClearErrors
       Rename "${DSB_ROLLBACK_STAGING}" "${DSB_ROLLBACK}"
       IfErrors rollbackBackupFailed
+    ${Else}
+      ; No pre-existing verified rollback exists and old install files could not
+      ; be read (e.g. locked/unreadable). If a registered or on-disk old install
+      ; exists, abort BEFORE uninstallOldVersion runs unprotected.
+      StrCpy $R2 "0"
+      ClearErrors
+      ReadRegStr $R3 HKCU "${UNINSTALL_REGISTRY_KEY}" "UninstallString"
+      ${If} $R3 != ""
+        StrCpy $R2 "1"
+      ${EndIf}
+      ${If} $R2 == "0"
+        ClearErrors
+        ReadRegStr $R3 HKCU "${UNINSTALL_REGISTRY_KEY}" "QuietUninstallString"
+        ${If} $R3 != ""
+          StrCpy $R2 "1"
+        ${EndIf}
+      ${EndIf}
+      ${If} $R2 == "0"
+        ClearErrors
+        ReadRegStr $R3 HKCU "${INSTALL_REGISTRY_KEY}" "InstallLocation"
+        ${If} $R3 != ""
+          StrCpy $R2 "1"
+        ${EndIf}
+      ${EndIf}
+      ${If} $R2 == "0"
+        ${If} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+        ${OrIf} ${FileExists} "$INSTDIR\${DSB_LEGACY_EXECUTABLE}"
+        ${OrIf} ${FileExists} "$INSTDIR\resources\app.asar"
+          StrCpy $R2 "1"
+        ${EndIf}
+      ${EndIf}
+      ClearErrors
+      ${If} $R2 == "1"
+        Goto rollbackBackupFailed
+      ${EndIf}
     ${EndIf}
 
     ${If} $R9 == "1"
@@ -452,6 +528,7 @@
     DeleteRegValue HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"
     DeleteRegKey HKCU "${DSB_RECOVERY_REG_KEY}"
     Delete "${DSB_RECOVERY_SCRIPT}"
+    Delete "${DSB_RECOVERY_SCRIPT_TMP}"
     !insertmacro dsbCleanupStaleTempDirs
     Call dsbReleaseInstallerLock
     ClearErrors
@@ -480,6 +557,7 @@
     Var /GLOBAL dsbInstallerLockHandle
     Var /GLOBAL dsbPluginsLockHandle
     Var /GLOBAL dsbRecoveryArmed
+    Var /GLOBAL dsbHadPriorRecovery
     Var /GLOBAL dsbRollbackPreexisted
 
     ; Return file byte size on the stack, or 0 if missing, empty, or unreadable.
@@ -718,33 +796,44 @@
         ${AndIf} $R5 != 0
           ClearErrors
           FindFirst $R3 $R4 "$R0\*"
-          ${DoWhile} $R4 != ""
-            ${If} $R4 != "."
-            ${AndIf} $R4 != ".."
-              StrCpy $R5 "$R0\$R4"
-              Push $R5
-              Call dsbSafeRemoveDir
-            ${EndIf}
-            FindNext $R3 $R4
-          ${Loop}
-          ${If} $R3 != ""
+          ${IfNot} ${Errors}
+          ${AndIf} $R3 != ""
+            ${DoWhile} $R4 != ""
+              ${If} $R4 != "."
+              ${AndIf} $R4 != ".."
+                StrCpy $R5 "$R0\$R4"
+                Push $R5
+                Call dsbSafeRemoveDir
+              ${EndIf}
+              FindNext $R3 $R4
+            ${Loop}
             FindClose $R3
           ${EndIf}
 
-          ; Confirm zero remaining entries before reporting success.
-          StrCpy $R6 "1"
+          ; Confirm the directory is readable and has zero remaining entries.
+          ; On any readable Windows directory, FindFirst "$R0\*" succeeds without
+          ; error and yields "." before finishing. If FindFirst fails immediately
+          ; (e.g. ERROR_ACCESS_DENIED) or never enumerates ".", report failure ("0").
+          StrCpy $R5 "0"
+          StrCpy $R2 "0"
           ClearErrors
           FindFirst $R3 $R4 "$R0\*"
-          ${DoWhile} $R4 != ""
-            ${If} $R4 != "."
-            ${AndIf} $R4 != ".."
-              StrCpy $R6 "0"
-              ${ExitDo}
-            ${EndIf}
-            FindNext $R3 $R4
-          ${Loop}
-          ${If} $R3 != ""
+          ${IfNot} ${Errors}
+          ${AndIf} $R3 != ""
+            ${DoWhile} $R4 != ""
+              ${If} $R4 == "."
+                StrCpy $R5 "1"
+              ${ElseIf} $R4 != ".."
+                StrCpy $R2 "1"
+                ${ExitDo}
+              ${EndIf}
+              FindNext $R3 $R4
+            ${Loop}
             FindClose $R3
+          ${EndIf}
+          ${If} $R5 == "1"
+          ${AndIf} $R2 == "0"
+            StrCpy $R6 "1"
           ${EndIf}
         ${EndIf}
       ${EndIf}
@@ -954,6 +1043,7 @@
                           DeleteRegValue HKCU "${DSB_RUNONCE_KEY}" "${DSB_RUNONCE_VALUE}"
                           DeleteRegKey HKCU "${DSB_RECOVERY_REG_KEY}"
                           Delete "${DSB_RECOVERY_SCRIPT}"
+                          Delete "${DSB_RECOVERY_SCRIPT_TMP}"
                         ${EndIf}
                       ${EndIf}
                     ${EndIf}
