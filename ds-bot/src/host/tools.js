@@ -383,34 +383,51 @@ export function install(rt) {
       if (toUser) {
         const fgTarget = rt.ensureForegroundWorkForBot?.(target.id)
         if (fgTarget === undefined) refuse(`Unknown Bot ${target.name}.`)
-        rt.coordDb.receiveMessage({
-          workId: fgTarget.workId,
-          kind: 'request',
-          dedupKey: request?.dedupKey ?? `delegate_user:${exchangeId}`,
-          senderAddress: senderReturn,
-          senderBotId: sender.id,
-          bodyPreview: oneLine(text, 400),
-          payload: {
-            role: 'request',
+        const userPayload = {
+          role: 'request',
+          audience: 'user',
+          fromId: sender.id,
+          fromName: sender.name,
+          toId: target.id,
+          text: long.text,
+          renderedText: `[Work from ${sender.name} · the user sees your reply here]\n${long.text}`,
+          source: {
+            senderName: sender.name,
             audience: 'user',
-            fromId: sender.id,
-            fromName: sender.name,
-            toId: target.id,
-            text: long.text,
-            renderedText: `[Work from ${sender.name} · the user sees your reply here]\n${long.text}`,
-            source: {
-              senderName: sender.name,
-              audience: 'user',
-              ...(follows ? { follows } : {}),
-            },
-            ...(long.files?.length ? { files: long.files } : {}),
-            ...(long.length !== undefined ? { length: long.length } : {}),
             ...(follows ? { follows } : {}),
-            exchangeId,
           },
-          priority: 'foreground',
-          wake: true,
-        })
+          ...(long.files?.length ? { files: long.files } : {}),
+          ...(long.length !== undefined ? { length: long.length } : {}),
+          ...(follows ? { follows } : {}),
+          exchangeId,
+        }
+        if (typeof rt.admitUserDelegation === 'function') {
+          rt.admitUserDelegation({
+            callerBotId: sender.id,
+            calleeBotId: target.id,
+            title: text,
+            dedupKey: request?.dedupKey ?? `delegate_user:${exchangeId}`,
+            senderAddress: senderReturn,
+            senderBotId: sender.id,
+            senderName: sender.name,
+            text: long.text,
+            bodyPreview: oneLine(text, 400),
+            payload: userPayload,
+            fgWorkId: fgTarget.workId,
+          })
+        } else {
+          rt.coordDb.receiveMessage({
+            workId: fgTarget.workId,
+            kind: 'request',
+            dedupKey: request?.dedupKey ?? `delegate_user:${exchangeId}`,
+            senderAddress: senderReturn,
+            senderBotId: sender.id,
+            bodyPreview: oneLine(text, 400),
+            payload: userPayload,
+            priority: 'foreground',
+            wake: true,
+          })
+        }
         rt.recordPairExchange?.({
           id: exchangeId,
           from: sender.id,
@@ -1536,7 +1553,7 @@ export function install(rt) {
           } : {}),
           ...(member ? { member: true } : {}),
           ...(sub ? { sub } : {}),
-          ...(long.length ? { length: long.length } : {}),
+          ...(long.length ? { length: long.length, fullText: text } : {}),
         }, long.files)
       } catch (failure) {
         if (failure?.delivered !== true && reportId !== undefined) {

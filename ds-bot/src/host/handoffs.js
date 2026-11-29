@@ -178,6 +178,11 @@ export function mergeDuplicateRevision(db, {
   if (body === '') return { merged: false, skipped: 'empty' }
   const tag = existing.workRef !== undefined && existing.workRef !== null ? ` #${existing.workRef}` : ''
   const where = typeof roomName === 'string' && roomName !== '' ? ` in "${roomName}"` : ''
+  // Preserve a no-wake reservation while a brand-new `task` work is still idle
+  // awaiting its background session binding (`tools.js` `willSpawnPeerTask`): appending
+  // the revision with `wake: false` keeps it durable without waking the fallback
+  // foreground session before binding finishes and enqueues everything together.
+  const preserveNoWake = existing.kind === 'task' && existing.status === 'idle'
   let received
   try {
     received = db.receiveMessage({
@@ -187,6 +192,7 @@ export function mergeDuplicateRevision(db, {
       senderAddress,
       senderBotId: senderBotId ?? callerBotId,
       bodyPreview: headOf(body.replace(/\s+/g, ' '), 400),
+      ...(preserveNoWake ? { wake: false } : {}),
       payload: {
         ...(extraPayload ?? {}),
         role: 'revise',
@@ -947,7 +953,15 @@ export function install(rt) {
                 ...(initPayload.length !== undefined ? { length: initPayload.length } : {}),
               },
             })
-        return { duplicate: { collision: scan.collision, merged: merge.merged === true, mergeSkipped: merge.skipped, mergedWorkId: merge.merged === true ? scan.collision.work.workId : undefined } }
+        return {
+          duplicate: {
+            collision: scan.collision,
+            merged: merge.merged === true,
+            mergeSkipped: merge.skipped,
+            mergedWorkId: merge.merged === true ? scan.collision.work.workId : undefined,
+            shouldKick: merge.merged === true && !(scan.collision.work?.kind === 'task' && scan.collision.work?.status === 'idle'),
+          },
+        }
       }
       // Bot-level cycle guard: refuse delegating back to a Bot already waiting on this work chain.
       const waitingBots = upstreamOf([parent.workId])
@@ -1044,7 +1058,7 @@ export function install(rt) {
       // The transaction has committed, so a merged revision is durable: wake the callee's
       // scheduler so an idle/queued/waiting work actually picks the revision up promptly
       // instead of waiting for the next unrelated tick.
-      if (outcome.duplicate.merged === true && outcome.duplicate.mergedWorkId !== undefined) {
+      if (outcome.duplicate.shouldKick === true && outcome.duplicate.mergedWorkId !== undefined) {
         void rt.kickScheduler?.({ botId: calleeBotId, workId: outcome.duplicate.mergedWorkId })?.catch?.(() => {})
       }
       throw duplicateRefusal({
@@ -2040,6 +2054,82 @@ export function install(rt) {
     keepResultFile: keepResult,
     waitForResultPrunes,
     readResultFile,
+    // Atomically check admission dedup for `deliver_to: 'user'` delegations before
+    // enqueuing into the recipient's foreground chat so a user-chat handoff cannot
+    // spawn a parallel duplicate execution when the callee already has the same task.
+    admitUserDelegation({
+      callerBotId,
+      calleeBotId,
+      title,
+      dedupKey,
+      senderAddress,
+      senderBotId,
+      senderName,
+      text,
+      payload,
+      bodyPreview,
+      fgWorkId,
+    }) {
+      if (!writableCoordDb()) {
+        throw new CoordinationError('coordination/readonly', 'Coordination database is not writable')
+      }
+      const roster = Object.values(state.bots ?? {})
+      const goalKey = normalizeGoalKey(stripLeadingMentions(String(title ?? ''), roster))
+      const claimKeys = extractClaimKeys(String(title ?? ''))
+      const outcome = rt.coordDb.transaction(() => {
+        const scan = scanDuplicateAdmission(rt.coordDb, { calleeBotId, goalKey, claimKeys, callerBotId })
+        if (scan.collision !== undefined) {
+          const merge = mergeDuplicateRevision(rt.coordDb, {
+            existing: scan.collision.work,
+            callerBotId,
+            text: stripLeadingMentions(String(text ?? ''), roster).trim(),
+            dedupKey: dedupKey !== undefined ? `revise:${dedupKey}` : undefined,
+            senderAddress,
+            senderBotId: senderBotId ?? callerBotId,
+            senderName,
+            extraPayload: {
+              source: payload?.source ?? {},
+              ...(Array.isArray(payload?.files) && payload.files.length > 0 ? { files: payload.files } : {}),
+              ...(payload?.length !== undefined ? { length: payload.length } : {}),
+            },
+          })
+          return {
+            duplicate: {
+              collision: scan.collision,
+              merged: merge.merged === true,
+              mergeSkipped: merge.skipped,
+              mergedWorkId: merge.merged === true ? scan.collision.work.workId : undefined,
+              shouldKick: merge.merged === true && !(scan.collision.work?.kind === 'task' && scan.collision.work?.status === 'idle'),
+            },
+          }
+        }
+        rt.coordDb.receiveMessage({
+          workId: fgWorkId,
+          kind: 'request',
+          dedupKey,
+          senderAddress,
+          senderBotId,
+          bodyPreview,
+          payload,
+          priority: 'foreground',
+          wake: true,
+        })
+        return { admitted: true }
+      })
+      if (outcome?.duplicate !== undefined) {
+        if (outcome.duplicate.shouldKick === true && outcome.duplicate.mergedWorkId !== undefined) {
+          void rt.kickScheduler?.({ botId: calleeBotId, workId: outcome.duplicate.mergedWorkId })?.catch?.(() => {})
+        }
+        throw duplicateRefusal({
+          collision: outcome.duplicate.collision,
+          calleeBotId,
+          merged: outcome.duplicate.merged,
+          goalKey,
+          mergeSkipped: outcome.duplicate.mergeSkipped,
+        })
+      }
+      return outcome
+    },
     ...(typeof rt.recordPairExchange === 'function' ? {} : { recordPairExchange }),
   })
 }

@@ -1393,6 +1393,7 @@ export function install(rt) {
             ...(source.explicitDelegate ? { explicitDelegate: true } : {}),
             ...(source.dedupAdmitted === true ? { dedupAdmitted: true } : {}),
             ...(Array.isArray(source.dedupDuplicateIds) ? { dedupDuplicateIds: [...source.dedupDuplicateIds] } : {}),
+            ...(typeof source.fullText === 'string' && source.fullText !== '' ? { fullText: source.fullText } : {}),
             ...(source.callerExchangeId ? { callerExchangeId: source.callerExchangeId } : {}),
             ...(source.callerId ? { callerId: source.callerId } : {}),
             ...(source.parentBatchKey ? { parentBatchKey: source.parentBatchKey } : {}),

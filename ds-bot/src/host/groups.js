@@ -1123,7 +1123,7 @@ export function install(rt) {
   // execution under exactly the rules of `openRoomCall` (never into a group `room_work`,
   // never into a paused work, never across caller/room boundaries, nothing merged for a
   // duplicate inside the same room where the post already stands in the room log).
-  const dedupeInviteSpeakers = (room, callerBotId, speakers, goalText, { priorDuplicates, excludeExchangeId } = {}) => {
+  const dedupeInviteSpeakers = (room, callerBotId, speakers, goalText, { priorDuplicates, excludeExchangeId, fullText, files } = {}) => {
     // A post already deduped at admission (a queued cold-round post) never scans or merges
     // again: the admission-time outcome is the single point of decision, so the input is
     // merged exactly once and the same speakers stay excluded however long the post waits.
@@ -1138,8 +1138,9 @@ export function install(rt) {
     }
     const callerBot = rt.botOf(callerBotId)
     const roster = Object.values(rt.state?.bots ?? {})
-    const goalKey = normalizeGoalKey(stripLeadingMentions(String(goalText ?? ''), roster))
-    const claimKeys = extractClaimKeys(String(goalText ?? ''))
+    const keySource = typeof fullText === 'string' && fullText.trim() !== '' ? fullText : String(goalText ?? '')
+    const goalKey = normalizeGoalKey(stripLeadingMentions(keySource, roster))
+    const claimKeys = extractClaimKeys(keySource)
     if (goalKey === undefined && claimKeys.length === 0) return { speakers, duplicates: [] }
     const outcome = handle.transaction(() => {
       const duplicates = []
@@ -1167,10 +1168,13 @@ export function install(rt) {
           senderAddress: `room:${room.id}:${callerBotId}`,
           senderBotId: callerBotId,
           senderName: callerBot?.name ?? 'teammate',
+          ...(Array.isArray(files) && files.length > 0 ? { extraPayload: { files } } : {}),
         })
         dup.merged = merge.merged === true
         dup.mergeSkipped = merge.skipped
-        if (merge.merged === true) kickTargets.push({ botId: dup.peer.id, workId: existing.workId })
+        if (merge.merged === true && !(existing.kind === 'task' && existing.status === 'idle')) {
+          kickTargets.push({ botId: dup.peer.id, workId: existing.workId })
+        }
       }
       return { admitted, duplicates, kickTargets }
     })
@@ -1396,7 +1400,7 @@ export function install(rt) {
         // The post being deduped right now is never evidence against itself: admission
         // passes its exchange identity so the scan only sees OTHER executions.
         if (excludeExchangeId !== undefined && post.exchangeId === excludeExchangeId) continue
-        const text = String(post.text ?? '')
+        const text = String(post.fullText ?? post.text ?? '')
         if (text.trim() === '') continue
         if (postInvitesBot(room, post)) push(roomId, post.botId, text)
       }
@@ -1422,7 +1426,9 @@ export function install(rt) {
           if (excludeExchangeId !== undefined && src?.exchangeId === excludeExchangeId) continue
           if (src?.kind === SOURCE_KIND && src.role === 'post') {
             if ((src.dedupDuplicateIds ?? []).includes(botId)) continue
-            const raw = textOf(msg.content).replace(/^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '')
+            const raw = typeof src.fullText === 'string' && src.fullText.trim() !== ''
+              ? src.fullText
+              : textOf(msg.content).replace(/^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '')
             if (raw.trim() === '') continue
             if (postInvitesBot(room, { ...src, botId: src.senderSessionId, text: raw })) push(room.id, src.senderSessionId, raw)
           } else if (src?.kind === 'user') {
@@ -1568,12 +1574,12 @@ export function install(rt) {
   // moment it is created, so its status alone cannot tell a parked finished turn from one
   // still executing. Bounded FIFO: an entry evicted before its relay resolves falls back
   // to the pre-fix behavior, never to a wrong release — every release re-checks live state.
-  const turnEndParkedCallers = new Set()
-  const noteTurnEndParked = (workId) => {
+  const turnEndParkedCallers = new Map()
+  const noteTurnEndParked = (workId, detail = {}) => {
     if (typeof workId !== 'string' || workId === '') return
     turnEndParkedCallers.delete(workId)
-    turnEndParkedCallers.add(workId)
-    if (turnEndParkedCallers.size > 500) turnEndParkedCallers.delete(turnEndParkedCallers.values().next().value)
+    turnEndParkedCallers.set(workId, detail)
+    if (turnEndParkedCallers.size > 500) turnEndParkedCallers.delete(turnEndParkedCallers.keys().next().value)
   }
   const clearPendingChildRelay = (parentWorkId, exchangeId) => {
     if (!parentWorkId) return
@@ -1606,6 +1612,7 @@ export function install(rt) {
     if (handle === null) return
     const work = handle.getWork(parentWorkId)
     if (work === undefined || (!isCallerWork(work) && !isCallWork(work)) || work.status !== 'waiting') return
+    const parked = turnEndParkedCallers.get(parentWorkId) ?? {}
     turnEndParkedCallers.delete(parentWorkId)
     if (openChildWaitsOf(parentWorkId).length > 0 || handle.listWaits({ workId: parentWorkId, status: 'open' }).length > 0) return
     if ((pendingQueuedChildRelays.get(parentWorkId)?.size ?? 0) > 0) return
@@ -1616,7 +1623,13 @@ export function install(rt) {
       void resumeParentWithUnreadResults(room, member, work).catch(error => rt.warn('ds-bot: resuming a released group parent failed: %s', error))
       return
     }
-    void settleRoomCallWork(room, parentWorkId, 'done', { member })
+    void settleRoomCallWork(room, parentWorkId, parked.outcome ?? 'done', {
+      member,
+      ...(typeof parked.text === 'string' && parked.text !== '' ? { text: parked.text } : {}),
+      ...(typeof parked.seq === 'number' ? { seq: parked.seq } : {}),
+      ...(parked.worked === true ? { worked: true } : {}),
+      ...(parked.error !== undefined ? { error: parked.error } : {}),
+    })
       .catch(error => rt.warn('ds-bot: settling an orphaned group caller failed: %s', error))
   }
   // Bounded dedup set of delivered top-level `roomResult` parentWorkIds so replaying a queued
@@ -3269,7 +3282,13 @@ export function install(rt) {
             // The delegating turn has ENDED and the work is parked on its pending
             // obligations: only now may a relay that resolves to nothing release it —
             // see `releaseOrphanedCallerWork`.
-            noteTurnEndParked(slot.workId)
+            noteTurnEndParked(slot.workId, {
+              outcome: slot.status === 'posted' ? 'done' : slot.status === 'failed' ? 'failed' : 'stopped',
+              text: final ?? '',
+              seq: posted.at(-1),
+              worked,
+              ...(reply?.failure ? { error: reply.failure } : {}),
+            })
             handle.parkWaiting?.(slot.workId)
           } else if (unreadResults.length > 0) {
             await resumeParentWithUnreadResults(room, member, persisted, { round, signal, unreadResults })
@@ -3433,7 +3452,7 @@ export function install(rt) {
     // single outcome instead of scanning and merging again.
     const deduped = admissionDuplicateIds !== undefined
       ? { speakers, duplicates: [] }
-      : dedupeInviteSpeakers(room, sender.id, speakers, text, { excludeExchangeId: extra.exchangeId })
+      : dedupeInviteSpeakers(room, sender.id, speakers, text, { excludeExchangeId: extra.exchangeId, fullText: extra.fullText, files: extra.files })
     const admittedSpeakers = deduped.speakers
     if (admittedSpeakers.length === 0) {
       return deduped.duplicates.length > 0 ? 'duplicate' : true
@@ -3852,7 +3871,7 @@ export function install(rt) {
           // A Bot-authored invite inside a round: dedupe before anyone is woken, exactly as
           // `callPost` does — a post that queued for a cold round carries its admission-time
           // outcome (`dedupAdmitted`), so its speakers are already final and nothing merges twice.
-          const deduped = dedupeInviteSpeakers(room, poster.id, speakers, post.text ?? '', { excludeExchangeId: post.exchangeId })
+          const deduped = dedupeInviteSpeakers(room, poster.id, speakers, post.text ?? '', { excludeExchangeId: post.exchangeId, fullText: post.fullText, files: post.files })
           // The speakers this invite arms execute the post's task with no work row of their
           // own: register the invite's input (text + poster) so private-DM admission dedup
           // sees the execution while it runs — Bot-authored cold-round posts dequeue exactly
@@ -4255,7 +4274,7 @@ export function install(rt) {
     if (!noticeOnly) {
       const opening = openingCall(room, { ...postExtra, botId: sender.id, name: sender.name, text })
       if ((opening.kind === 'call' || opening.kind === 'invite') && opening.speakers.length > 0) {
-        const deduped = dedupeInviteSpeakers(room, sender.id, opening.speakers, text, { excludeExchangeId: exchangeId })
+        const deduped = dedupeInviteSpeakers(room, sender.id, opening.speakers, text, { excludeExchangeId: exchangeId, fullText: postExtra.fullText, files })
         if (deduped.duplicates.length > 0) {
           postExtra.dedupAdmitted = true
           postExtra.dedupDuplicateIds = deduped.duplicates.map(item => item.peer?.id).filter(Boolean)
@@ -4273,7 +4292,7 @@ export function install(rt) {
     if (postExtra.reportBack === true) {
       registerQueuedReport(room, sender, postExtra, { imOrigin, tainted: imOrigin !== undefined && originUpdate.tainted })
     }
-    const tracksChildParent = typeof postExtra.parentWorkId === 'string' && postExtra.parentWorkId !== '' && isCallRoute(postExtra.route)
+    const tracksChildParent = !coldDuplicate && typeof postExtra.parentWorkId === 'string' && postExtra.parentWorkId !== '' && isCallRoute(postExtra.route)
     if (tracksChildParent) notePendingChildRelay(postExtra.parentWorkId, exchangeId)
     if (tracksRelay) noteRoomRelayQueued(room.id, exchangeId, postExtra.reportId)
     let enqueued = false
@@ -4349,9 +4368,11 @@ export function install(rt) {
       const hasChildrenAtEntry = hasPendingChildWork(workId)
         || (workId !== undefined && (handle?.listWaits({ workId, status: 'open' }).length ?? 0) > 0)
       if (hasBg || hasChildrenAtEntry) {
+        let progressSeq
         if (!isPass(text) || hasFiles) {
-          await postToRoom(room, member, isPass(text) ? '' : text, { progress: true, quiet: true, route: roomVisible(), ...delivered })
-            .catch(error => rt.warn('ds-bot: background progress from %s failed: %s', member.name, error))
+          const postedProgress = await postToRoom(room, member, isPass(text) ? '' : text, { progress: true, quiet: true, route: roomVisible(), ...delivered })
+            .catch(error => { rt.warn('ds-bot: background progress from %s failed: %s', member.name, error); return undefined })
+          progressSeq = typeof postedProgress?.seq === 'number' ? postedProgress.seq : room.seq
         }
         if (hasBg || workId === undefined || handle === null) return
         // Re-read SQLite AFTER `await postToRoom` (no TOCTOU): a fast child may have closed its wait
@@ -4362,7 +4383,12 @@ export function install(rt) {
         }
         const stillHasChildren = hasPendingChildWork(workId) || handle.listWaits({ workId, status: 'open' }).length > 0
         if (stillHasChildren) {
-          noteTurnEndParked(workId)
+          noteTurnEndParked(workId, {
+            outcome: (!isPass(text) || hasFiles) ? 'done' : 'stopped',
+            text: isPass(text) ? '' : text,
+            ...(progressSeq !== undefined ? { seq: progressSeq } : {}),
+            worked: toolCount > 0,
+          })
           handle.parkWaiting(workId)
           return
         }
@@ -4371,18 +4397,10 @@ export function install(rt) {
           await resumeParentWithUnreadResults(room, member, latestAfterProgress, { unreadResults: unreadAfterProgress })
           return
         }
-        // Every child obligation resolved during the progress post — including a relay
-        // whose every target was deduplicated, which cleared its pending-relay marker while
-        // the parent's late reply awaited `rt.save()` before it was ever registered in
-        // `turnEndParkedCallers`. This turn HAS ended and nothing keeps the work open, so
-        // it must settle here exactly as the end-of-turn path below would: returning early
-        // strands the parent in `running` forever. `settleRoomCallWork` re-checks open
-        // waits and unread results internally, so a child or result landing mid-await still
-        // parks/resumes instead of settling wrong. The reply text already stands in the
-        // room log as the progress post above, so the settle only carries it as summary.
         await settleRoomCallWork(room, workId, (!isPass(text) || hasFiles) ? 'done' : 'stopped', {
           member,
           text: isPass(text) ? '' : text,
+          ...(progressSeq !== undefined ? { seq: progressSeq } : {}),
           worked: toolCount > 0,
         })
         return
@@ -4402,6 +4420,7 @@ export function install(rt) {
         && (hasPendingChildWork(workId) || (handle?.listWaits({ workId, status: 'open' }).length ?? 0) > 0)
       const unreadNow = (workId !== undefined && !pendingNow) ? unreadChildResultsOf(workId) : []
       if (work !== undefined && (pendingNow || unreadNow.length > 0)) {
+        let parkedSeq
         if (!isPass(text) || hasFiles) {
           say(room, {
             who: member.name,
@@ -4412,9 +4431,15 @@ export function install(rt) {
             ...(claims === undefined ? {} : { claims }),
             ...(changes === undefined ? {} : { changes }),
           })
+          parkedSeq = room.seq
         }
         if (pendingNow) {
-          noteTurnEndParked(workId)
+          noteTurnEndParked(workId, {
+            outcome: (!isPass(text) || hasFiles) ? 'done' : 'stopped',
+            text: isPass(text) ? '' : text,
+            ...(parkedSeq !== undefined ? { seq: parkedSeq } : {}),
+            worked: toolCount > 0,
+          })
           handle?.parkWaiting?.(workId)
           await rt.save()
           // Only recover if a child settled during `rt.save()` without an already-claimed
