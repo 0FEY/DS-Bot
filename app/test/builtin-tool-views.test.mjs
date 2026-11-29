@@ -686,8 +686,8 @@ test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping v
   const deletePayload = count => `${'B'.repeat(count)}\r${'\x1b[1P'.repeat(count)}TAIL_DEL`
   // A wider starting line keeps a quadratic splice/memmove regression dominant over the
   // necessarily linear cost of scanning the input bytes at these small, in-budget sizes.
-  const insertScalingPayload = count => `${'A'.repeat(count * 4)}\r${'\x1b[1@'.repeat(count)}TAIL_INS`
-  const deleteScalingPayload = count => `${'B'.repeat(count * 4)}\r${'\x1b[1P'.repeat(count)}TAIL_DEL`
+  const insertScalingPayload = count => `${'A'.repeat(count * 8)}\r${'\x1b[1@'.repeat(count)}TAIL_INS`
+  const deleteScalingPayload = count => `${'B'.repeat(count * 2)}\r${'\x1b[1P'.repeat(count)}TAIL_DEL`
   const stackBomb = parseAnsiSpans('\x1b[200000@KEEP_STACK_BOMB')
   const stackText = stackBomb.map(s => s.text).join('')
   assert.ok(stackText.includes('KEEP_STACK_BOMB'), 'CSI 200000@ keeps all visible command text')
@@ -723,10 +723,9 @@ test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping v
     for (let count = 0; count < iterations; count += 1) observed += parseAnsiSpans(input).length
   }
   const measureBatch = (input, iterations) => cpuMs(() => parseBatch(input, iterations))
-  const measureScaling = (makePayload, label) => {
-    // Keep CSI @ inside the per-line MAX_LINE_PAD_CELLS = 4096 budget: 4N is 4,000 cells.
-    const smallInput = makePayload(1_000)
-    const largeInput = makePayload(4_000)
+  const measureScaling = (makePayload, label, smallCount, largeCount) => {
+    const smallInput = makePayload(smallCount)
+    const largeInput = makePayload(largeCount)
     for (let count = 0; count < 4; count += 1) {
       parseAnsiSpans(smallInput)
       parseAnsiSpans(largeInput)
@@ -744,9 +743,11 @@ test('W6 PR B review guard: hostile ANSI stays bounded/linear without dropping v
     const largeMs = measureBatch(largeInput, iterations)
     return { ratio: largeMs / smallMs, smallMs, largeMs, iterations }
   }
-  const insertScaling = measureScaling(insertScalingPayload, 'CSI @ insert')
-  assert.ok(insertScaling.ratio < 9, `hostile ANSI CSI @ CPU scaling must stay linear, got ${insertScaling.ratio.toFixed(2)}x at 4N (N ${insertScaling.smallMs.toFixed(2)}ms, 4N ${insertScaling.largeMs.toFixed(2)}ms, ${insertScaling.iterations} iterations per batch)`)
-  const deleteScaling = measureScaling(deleteScalingPayload, 'CSI 1P delete')
+  // CSI @ is capped by MAX_LINE_PAD_CELLS = 4096, so use N=500 vs 8N=4,000
+  // edits and make the wide prefix grow at the same 8x rate to expose quadratic edits.
+  const insertScaling = measureScaling(insertScalingPayload, 'CSI @ insert', 500, 4_000)
+  assert.ok(insertScaling.ratio < 15, `hostile ANSI CSI @ CPU scaling must stay linear, got ${insertScaling.ratio.toFixed(2)}x at 8N (N ${insertScaling.smallMs.toFixed(2)}ms, 8N ${insertScaling.largeMs.toFixed(2)}ms, ${insertScaling.iterations} iterations per batch)`)
+  const deleteScaling = measureScaling(deleteScalingPayload, 'CSI 1P delete', 4_000, 16_000)
   assert.ok(deleteScaling.ratio < 9, `hostile ANSI CSI 1P CPU scaling must stay linear, got ${deleteScaling.ratio.toFixed(2)}x at 4N (N ${deleteScaling.smallMs.toFixed(2)}ms, 4N ${deleteScaling.largeMs.toFixed(2)}ms, ${deleteScaling.iterations} iterations per batch)`)
   assert.ok(observed > 0)
 
