@@ -414,6 +414,7 @@ export function openCoordinationDb({
   home,
   readonly = false,
   busyTimeoutMs = 5000,
+  journalMode,
   now = Date.now,
   idGenerator = randomUUID,
   onWarn,
@@ -422,6 +423,11 @@ export function openCoordinationDb({
   if (!dbPath) {
     throw new CoordinationError('coordination/invalid_argument', 'openCoordinationDb requires path or home')
   }
+  const targetJournalMode = journalMode === 'DELETE'
+    ? 'DELETE'
+    : journalMode === 'WAL'
+      ? 'WAL'
+      : (IS_WINDOWS ? 'DELETE' : 'WAL')
   const inMemory = dbPath === ':memory:'
   if (!readonly && !inMemory) {
     mkdirSync(dirname(dbPath), { recursive: true })
@@ -604,9 +610,9 @@ export function openCoordinationDb({
         }
       } else {
         if (!inMemory) {
-          // On Windows, DELETE rollback journal avoids lingering NTFS WAL/SHM locks
-          // while preserving full atomic crash-safe transactions.
-          conn.exec(IS_WINDOWS ? 'PRAGMA journal_mode = DELETE' : 'PRAGMA journal_mode = WAL')
+          if (targetJournalMode === 'WAL') {
+            conn.exec('PRAGMA journal_mode = WAL')
+          }
           conn.exec('PRAGMA synchronous = FULL')
         }
         const version = conn.prepare('PRAGMA user_version').get()?.user_version ?? 0
@@ -631,6 +637,13 @@ export function openCoordinationDb({
             try { conn.exec('ROLLBACK') } catch {}
             throw error
           }
+        }
+        if (!inMemory && targetJournalMode === 'DELETE') {
+          // On Windows, DELETE rollback journal avoids lingering NTFS WAL/SHM locks
+          // while preserving full atomic crash-safe transactions. Switch only after
+          // schema init/migration succeeds so a corrupt WAL-mode DB keeps its `-wal`
+          // sidecar intact for pre-close backup before any reset.
+          conn.exec('PRAGMA journal_mode = DELETE')
         }
       }
       return conn
@@ -2727,6 +2740,7 @@ export function openCoordinationDb({
     inflight: legacyInflight,
     apiRuns: legacyApiRuns,
     includeSettledTasks = false,
+    hasDeliveredReply,
   } = {}) {
     return transaction(() => {
       const imported = { works: 0, calls: 0, inbox: 0, waits: 0, ready: 0 }
@@ -2843,11 +2857,18 @@ export function openCoordinationDb({
 
       const legacyWorks = legacyState?.works && typeof legacyState.works === 'object' ? legacyState.works : {}
       const legacyWorkEntries = Object.entries(legacyWorks).filter(([, w]) => w && typeof w === 'object')
+      const exchangeShellFields = new Set(['id', 'from', 'to', 'at', 'state', 'open', 'results', 'worked', 'rounds'])
 
       const hasLegacyInflightTurns = legacyInflight?.turns && typeof legacyInflight.turns === 'object'
         && Object.keys(legacyInflight.turns).length > 0
 
       for (const [id, lw] of legacyWorkEntries) {
+        // Older message_bot delegations have the same shape until a reply is delivered.
+        if (lw.from && lw.to && (lw.state ?? 'open') === 'open'
+          && (lw.open ?? []).length === 0 && (lw.results ?? []).length === 0
+          && (lw.worked ?? false) === false && (lw.rounds ?? 0) === 0
+          && Object.keys(lw).every(key => exchangeShellFields.has(key))
+          && (!Object.hasOwn(bots, lw.to) || hasDeliveredReply?.(lw.to, lw.from, id) === true)) continue
         const ownerBot = lw.to ?? lw.from
         if (!ownerBot) continue
         if (lw.toTaskId && taskToWorkId.has(lw.toTaskId)) {

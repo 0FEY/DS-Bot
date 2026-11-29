@@ -19,6 +19,7 @@ import { BotMark, RoomAvatar } from '../../../ds-bot/src/client/mark.js'
 import { noHover } from '../../../ds-bot/src/client/motion.js'
 import { ReplyGuide } from '../../../ds-bot/src/client/reading.js'
 import { addPage, applyFrame, emptyLog, pageBefore, writingBlocks } from '../../../ds-bot/src/client/session-log.js'
+import { messageAnchor, sessionEventMessageId } from '../../../ds-bot/src/client/message-jump.js'
 import { clockLabel, messageClock, normalizeFileLinks } from '../../../ds-bot/src/client/text.js'
 import { layoutOf, thinkingShown } from '../../../ds-bot/src/client/themes.js'
 import { FailureCell, failureText } from '../../../ds-bot/src/client/turn-error.js'
@@ -29,6 +30,7 @@ import { ComputerToolView, isComputerToolName } from './browser-computer-tool-vi
 import { ClassicFeedbackActions, ClassicFeedbackDialog, useSessionFeedback } from './classic-feedback.js'
 import { ImageLightbox } from './image-lightbox.js'
 import { getAppLocale } from './locale.js'
+import { MarkdownImageSession } from './markdown-image.js'
 import { buildSessionRowParts, extractTurnFacts } from './session-transcript.js'
 import { CHAT_NODE_SLOT, SlotOutlet, slots as defaultSlots } from './slots.js'
 import { resolveSubagentCatalog } from './subagent-job-tool-views.js'
@@ -51,11 +53,13 @@ function useUiLanguage() {
   }, [])
   return useSyncExternalStore(subscribe, snapshot, snapshot)
 }
+import { buildImageUrl, computeImageCacheBudgetBytes, createImageCache, decodeBase64ToBytes, previewImageCache } from './image-cache.js'
 import { GenericToolCard, ToolCallCard } from './tool-card.js'
+
+export { computeImageCacheBudgetBytes, createImageCache, decodeBase64ToBytes }
 
 const PAGE_SIZE = 40
 const SEPARATOR_GAP_MS = 30 * 60 * 1000
-const IMAGE_CACHE_MAX = 120
 const EMPTY_OBJ = {}
 const EMPTY_WORK = { bots: {}, approvals: [] }
 const NO_UI_HOOK = () => false
@@ -63,28 +67,16 @@ const NO_OBJECT_HOOK = selector => selector(EMPTY_OBJ)
 const NO_WORK_HOOK = selector => selector(EMPTY_WORK)
 const NO_HELD_CARDS_HOOK = () => undefined
 
-const imageCache = new Map()
+const imageCache = previewImageCache
 const imageInflight = new Map()
 
-function rememberImage(key, value) {
-  imageCache.delete(key)
-  imageCache.set(key, value)
-  while (imageCache.size > IMAGE_CACHE_MAX) {
-    const oldest = imageCache.keys().next().value
-    if (oldest === undefined) break
-    imageCache.delete(oldest)
-  }
-}
-
-function loadAttachmentImage(sessionId, attachmentId, { parent, mode, ancestors, preview = true } = {}) {
+export function loadAttachmentImage(sessionId, attachmentId, { parent, mode, ancestors, preview = true } = {}) {
   const ancKey = Array.isArray(ancestors) && ancestors.length > 0 ? ancestors.map(a => a.sessionId).join('>') : ''
   const key = `${sessionId}:${parent ?? ''}:${mode ?? ''}:${ancKey}:${attachmentId}:${preview ? 'p' : 'f'}`
-  if (imageCache.has(key)) {
-    const cached = imageCache.get(key)
-    rememberImage(key, cached)
-    return Promise.resolve(cached)
+  if (preview && imageCache.has(key)) {
+    return Promise.resolve(imageCache.get(key))
   }
-  const existing = imageInflight.get(key)
+  const existing = preview ? imageInflight.get(key) : null
   if (existing) return existing
   const params = {
     sessionId,
@@ -96,13 +88,16 @@ function loadAttachmentImage(sessionId, attachmentId, { parent, mode, ancestors,
   }
   const promise = Promise.resolve(call('image', params))
     .then((res) => {
-      const src = res?.mime && res?.data ? `data:${res.mime};base64,${res.data}` : null
-      if (src) rememberImage(key, src)
-      return src
+      if (!res?.mime || !res?.data) return null
+      // Full-size images (`preview: false`) use a dedicated blob URL owned and revoked by
+      // `ImageLightbox` on close/unmount; compact previews stay in the byte-budgeted LRU cache.
+      const built = buildImageUrl(res.mime, res.data, { blob: !preview })
+      if (!preview) return built.url
+      return imageCache.set(key, built)
     })
     .catch(() => null)
-    .finally(() => { imageInflight.delete(key) })
-  imageInflight.set(key, promise)
+    .finally(() => { if (preview) imageInflight.delete(key) })
+  if (preview) imageInflight.set(key, promise)
   return promise
 }
 
@@ -166,6 +161,8 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
   }))
   const logRef = useRef(emptyLog())
   const followRef = useRef(null)
+  const flushFramesRef = useRef(null)
+  const reopenFollowRef = useRef(null)
   const genRef = useRef(0)
   const gapGenRef = useRef(0)
   const pagingRef = useRef(false)
@@ -188,6 +185,8 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
     readOnlyUpdatedAtRef.current = readOnlyUpdatedAt
     const fresh = emptyLog()
     logRef.current = fresh
+    flushFramesRef.current = null
+    reopenFollowRef.current = null
     setState({ log: fresh, thinkingAt: {}, loading: enabled, paging: false, failed: false, pageFailed: false, terminalError: null, historyReloaded: false, quietSeq: -1, reloadEpoch: 0 })
     if (!enabled || !sessionId) return undefined
 
@@ -195,6 +194,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
       const isCurrent = () => genRef.current === myGen && gapGenRef.current === myGapGen
       const fallbackToOpening = () => {
         if (!isCurrent()) return
+        flushFramesRef.current?.()
         const cur = logRef.current
         const kept = cur.events.filter(ev => ev.seq >= openingFirstSeq)
         const replaced = { ...cur, events: kept, hasMore: snapshotHasMore, revision: cur.revision + 1 }
@@ -241,6 +241,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
       }
       if (!isCurrent()) return
       if (bridged) {
+        flushFramesRef.current?.()
         const cur = logRef.current
         const gapEvents = pages.flat().filter(ev => ev.seq > prevLastSeq && ev.seq < openingFirstSeq)
         for (const userEv of collectUserEvents(gapEvents)) {
@@ -260,15 +261,55 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
       }
     }
 
-    const handle = openFollowRef.current({
-      sessionId,
-      ...(parent ? { parent } : {}),
-      ...(mode ? { mode } : {}),
-      max: PAGE_SIZE,
-      after: () => (resyncRef.current ? undefined : logRef.current.cursor),
-    }, (event, data) => {
-      if (genRef.current !== myGen) return
-      if (event === 'frame') {
+    // Buffer high-frequency `assistant-stream` frames and commit state at most once per
+    // animation frame in the foreground. While hidden/minimized/occluded (when Chromium
+    // suspends rAF), a low-frequency fallback timer keeps buffering bounded and lossless,
+    // and returning to visible flushes immediately. Authoritative `snapshot` frames and
+    // any reopen/end clear stale buffered stream frames so old chunks can never drop a
+    // fresh snapshot or leak across reconnects.
+    const BACKGROUND_FLUSH_MS = 250
+    const pendingFrames = []
+    let rafId = null
+    let timerId = null
+    let microScheduled = false
+    const cancelScheduled = () => {
+      if (rafId !== null) {
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
+        rafId = null
+      }
+      if (timerId !== null) {
+        clearTimeout(timerId)
+        timerId = null
+      }
+      microScheduled = false
+    }
+    const clearPending = () => {
+      cancelScheduled()
+      pendingFrames.length = 0
+    }
+    const reopenFollow = () => {
+      clearPending()
+      followRef.current?.reopen()
+    }
+    reopenFollowRef.current = reopenFollow
+    const flushFrames = () => {
+      cancelScheduled()
+      if (genRef.current !== myGen || pendingFrames.length === 0) {
+        pendingFrames.length = 0
+        return
+      }
+      const rawBatch = pendingFrames.splice(0, pendingFrames.length)
+      // An authoritative snapshot carries the full cursor and active stream state, so drop
+      // any older buffered frames preceding the latest snapshot in the same batch.
+      let startIndex = 0
+      for (let i = rawBatch.length - 1; i >= 0; i -= 1) {
+        if (rawBatch[i]?.type === 'snapshot') { startIndex = i; break }
+      }
+      const batch = startIndex > 0 ? rawBatch.slice(startIndex) : rawBatch
+      let anySnapshot = false
+      let anyReloaded = false
+      let needReopen = false
+      for (const data of batch) {
         if (data?.type === 'snapshot') gapGenRef.current += 1
         const resyncing = data?.type === 'snapshot' && resyncRef.current
         let next
@@ -308,6 +349,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
         // Notify new user messages so optimistic pending bubbles clear one-for-one without
         // matching historical duplicates or dropping messages on a gap-reopen frame.
         if (data?.type === 'snapshot') {
+          anySnapshot = true
           const initial = !openedRef.current
           openedRef.current = true
           const users = collectUserEvents(data.records?.map(record => record.event))
@@ -324,29 +366,97 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
             onUserRef.current?.(summary.text, data.event.time, false, summary)
           }
         }
-        const now = Date.now()
-        const isSnapshot = data?.type === 'snapshot'
-        const nextCursor = Number.isFinite(next.log.cursor) ? next.log.cursor : -1
-        setState(current => ({
-          ...current,
-          log: next.log,
-          thinkingAt: reasoningStartFrom(next.log, current.thinkingAt, now),
-          loading: false,
-          failed: false,
-          terminalError: null,
-          historyReloaded: current.historyReloaded || reloaded,
-          reloadEpoch: reloaded ? current.reloadEpoch + 1 : current.reloadEpoch,
-          quietSeq: reloaded ? Math.max(0, nextCursor) : (isSnapshot ? Math.max(current.quietSeq, nextCursor) : current.quietSeq),
-        }))
-        if (next.reopen) followRef.current?.reopen()
+        if (reloaded) anyReloaded = true
+        if (next.reopen) {
+          needReopen = true
+          break
+        }
+      }
+      const committedLog = logRef.current
+      const now = Date.now()
+      const nextCursor = Number.isFinite(committedLog.cursor) ? committedLog.cursor : -1
+      setState(current => ({
+        ...current,
+        log: committedLog,
+        thinkingAt: reasoningStartFrom(committedLog, current.thinkingAt, now),
+        loading: false,
+        failed: false,
+        terminalError: null,
+        historyReloaded: current.historyReloaded || anyReloaded,
+        reloadEpoch: anyReloaded ? current.reloadEpoch + 1 : current.reloadEpoch,
+        quietSeq: anyReloaded ? Math.max(0, nextCursor) : (anySnapshot ? Math.max(current.quietSeq, nextCursor) : current.quietSeq),
+      }))
+      if (needReopen) reopenFollow()
+    }
+    flushFramesRef.current = flushFrames
+    const scheduleFlush = () => {
+      if (rafId !== null || timerId !== null || microScheduled) return
+      const hidden = typeof document !== 'undefined' && document.hidden === true
+      if (hidden) {
+        timerId = setTimeout(() => {
+          timerId = null
+          flushFrames()
+        }, BACKGROUND_FLUSH_MS)
+        return
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(() => {
+          rafId = null
+          flushFrames()
+        })
+        // Fallback timer for occluded windows (e.g. macOS) where rAF is suspended even
+        // while `document.hidden` remains false; cancelled on every foreground rAF tick.
+        timerId = setTimeout(() => {
+          timerId = null
+          flushFrames()
+        }, BACKGROUND_FLUSH_MS)
+      } else {
+        microScheduled = true
+        queueMicrotask(() => {
+          if (microScheduled) flushFrames()
+        })
+      }
+    }
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden && pendingFrames.length > 0) {
+        flushFrames()
+      }
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+
+    const handle = openFollowRef.current({
+      sessionId,
+      ...(parent ? { parent } : {}),
+      ...(mode ? { mode } : {}),
+      max: PAGE_SIZE,
+      after: () => (resyncRef.current ? undefined : logRef.current.cursor),
+    }, (event, data) => {
+      if (genRef.current !== myGen) return
+      if (event === 'frame') {
+        if (data?.type === 'snapshot') {
+          clearPending()
+          pendingFrames.push(data)
+          flushFrames()
+        } else if (data?.type === 'assistant-stream') {
+          pendingFrames.push(data)
+          scheduleFlush()
+        } else {
+          pendingFrames.push(data)
+          flushFrames()
+        }
+      } else if (event === 'end') {
+        clearPending()
       } else if (event === 'error') {
         if (data?.code === 'bot/stale' && !resyncRef.current) {
           // The durable log no longer reaches this window's cursor. Reopen once without
           // `after` and keep any already-loaded earlier pages by paging only the missing gap.
           resyncRef.current = true
-          followRef.current?.reopen()
+          reopenFollow()
           return
         }
+        if (pendingFrames.length > 0) flushFrames()
         const terminal = data?.code === 'bot/not-found'
           || data?.code === 'bot/refused'
           || data?.code === 'bot/invalid'
@@ -359,6 +469,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
           terminalError: terminal ? data : current.terminalError,
         }))
       } else if (event === 'lost') {
+        if (pendingFrames.length > 0) flushFrames()
         setState(current => (openedRef.current ? current : { ...current, failed: true, loading: false }))
       }
     })
@@ -366,6 +477,12 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
     return () => {
       if (genRef.current === myGen) genRef.current += 1
       gapGenRef.current += 1
+      clearPending()
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+      if (flushFramesRef.current === flushFrames) flushFramesRef.current = null
+      if (reopenFollowRef.current === reopenFollow) reopenFollowRef.current = null
       handle.close()
       if (followRef.current === handle) followRef.current = null
     }
@@ -377,7 +494,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
   useEffect(() => {
     if (!enabled || !sessionId || !feed) return undefined
     return feed.on((event, data) => {
-      if (readOnly && (event === 'revision' || (event === 'hello' && data?.resumed !== true))) followRef.current?.reopen()
+      if (readOnly && (event === 'revision' || (event === 'hello' && data?.resumed !== true))) reopenFollowRef.current?.()
     })
   }, [enabled, sessionId, parent, mode, feed, readOnly])
 
@@ -386,7 +503,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
     readOnlyUpdatedAtRef.current = readOnlyUpdatedAt
     if (!enabled || !readOnly || !sessionId) return
     if (Number.isFinite(readOnlyUpdatedAt) && Number.isFinite(prev) && readOnlyUpdatedAt > prev) {
-      followRef.current?.reopen()
+      reopenFollowRef.current?.()
     }
   }, [enabled, readOnly, sessionId, readOnlyUpdatedAt])
 
@@ -406,6 +523,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
         maxMessages: PAGE_SIZE,
       })
       if (genRef.current !== myGen) return
+      flushFramesRef.current?.()
       const next = addPage(logRef.current, page)
       if (next !== logRef.current) {
         for (const userEv of collectUserEvents(page?.records?.map(record => record.event))) {
@@ -426,7 +544,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
 
   const retry = useCallback(() => {
     setState(current => ({ ...current, loading: true, failed: false, terminalError: null }))
-    followRef.current?.reopen()
+    reopenFollowRef.current?.()
   }, [])
 
   return {
@@ -470,22 +588,29 @@ function UserImageThumb({ sessionId, parent, mode, ancestors, attachment }) {
   const attachmentId = attachment?.attachmentId
   const ancKey = Array.isArray(ancestors) && ancestors.length > 0 ? ancestors.map(a => a.sessionId).join('>') : ''
   const cacheKey = `${sessionId}:${parent ?? ''}:${mode ?? ''}:${ancKey}:${attachmentId}:p`
-  const cached = !direct && sessionId && attachmentId ? imageCache.get(cacheKey) ?? null : null
+  const cached = !direct && sessionId && attachmentId ? imageCache.peek(cacheKey) : null
   const [loaded, setLoaded] = useState(cached)
   const [zoomed, setZoomed] = useState(false)
   const src = direct ?? loaded
 
   useEffect(() => {
     if (direct || !sessionId || !attachmentId) return undefined
-    if (imageCache.has(cacheKey)) {
-      setLoaded(imageCache.get(cacheKey))
-      return undefined
-    }
     let alive = true
+    let release = () => {}
+    const bind = (url) => {
+      release()
+      release = imageCache.acquire(cacheKey, url)
+      setLoaded(url)
+    }
+    const hit = imageCache.get(cacheKey)
+    if (hit) {
+      bind(hit)
+      return () => { alive = false; release() }
+    }
     void loadAttachmentImage(sessionId, attachmentId, { parent, mode, ancestors, preview: true }).then((url) => {
-      if (alive && url) setLoaded(url)
+      if (alive && url) bind(url)
     })
-    return () => { alive = false }
+    return () => { alive = false; release() }
   }, [direct, sessionId, parent, mode, ancestors, attachmentId, cacheKey])
 
   if (!src) {
@@ -598,7 +723,7 @@ const UserRow = memo(function UserRow({ row, sessionId, parent, mode, ancestors,
       sentAt ? h('span', { className: 'dsb-dsh-msg-time', title: timeTitle }, sentAt) : null,
       row.text !== '' ? h(CopyTextButton, { text: copyText, className: 'dsb-dsh-act-btn' }) : null) : null)
   }
-  return h('div', { ref: container, className: 'bt-umsg' },
+  return h('div', { ref: container, className: 'bt-umsg', ...messageAnchor(sessionId, row.turn, 'prompt', sessionEventMessageId(row.seq)) },
     h('div', { className: 'bt-ustack' },
       h(UserAttachments, { attachments: row.attachments, sessionId, parent, mode, ancestors }),
       row.text !== '' ? h('div', { className: 'bt-ubody', title: timeTitle, 'data-folded': folded || undefined, 'data-text-interaction-source': '', onClick: tapTools },
@@ -707,6 +832,7 @@ const AssistantRow = memo(function AssistantRow({
         className: 'dsb-dsh-asst',
         'data-bt-flow-kind': 'assistant',
         'data-streaming': row.streaming ? '' : undefined,
+        ...messageAnchor(sessionId, row.turn, 'response', sessionEventMessageId(row.seq)),
       },
       h('div', {
         ref: classicBodyRef,
@@ -747,13 +873,15 @@ const AssistantRow = memo(function AssistantRow({
       textInteractionSource: !row.streaming,
       ...(row.thinkingLive ? { at: liveAt } : { ms: row.reasoningMs }),
     }) : null,
-    hasTexts ? h(Bubbles, {
+    hasTexts ? h(MarkdownImageSession.Provider, { value: sessionId }, h(Bubbles, {
       texts: row.texts,
       roster,
       selfId,
       actions,
       streaming: row.streaming,
       sessionId,
+      turn: row.turn,
+      messageId: sessionEventMessageId(row.seq),
       msgKey,
       mentions: fileMentions,
       useUi,
@@ -761,7 +889,7 @@ const AssistantRow = memo(function AssistantRow({
       fold: FOLD_HUGE,
       time: flat || row.streaming ? undefined : row.time,
       textInteractionSource: !row.streaming,
-    }) : null)
+    })) : null)
 })
 
 const TurnErrorRow = memo(function TurnErrorRow({ row, bot, sessionId, useRoster, useTurnClock, actions }) {
@@ -976,6 +1104,10 @@ const TurnTailRow = memo(function TurnTailRow({ row, sessionId, useRoster, actio
 
 const EMPTY_SPEAKERS = new Set()
 
+function wrapEarlierBotReply(reply, sessionId, key) {
+  return h(MarkdownImageSession.Provider, { value: sessionId, key }, reply)
+}
+
 function renderTranscriptRows({
   rows, initialSpeakers = EMPTY_SPEAKERS, canLoadEarlierParts, firstUnreadKey = null,
   sessionId, bot, roster, actions, toolActions, classic, useUi, useRoster, useTurnClock, useWork, useHeldCards,
@@ -994,7 +1126,7 @@ function renderTranscriptRows({
     if (row.kind === 'part-start') {
       prevTime = undefined
       return [canLoadEarlierParts
-        ? h(EarlierParts, { key: row.key, sessionId, roster, actions, renderUserText: renderEarlierUserText })
+        ? h(EarlierParts, { key: row.key, sessionId, roster, actions, renderUserText: renderEarlierUserText, wrapBotReply: classic ? undefined : wrapEarlierBotReply })
         : h(PartLine, { key: row.key, time: row.time })]
     }
 
@@ -1132,7 +1264,14 @@ export function SessionTranscript({
   // a switch re-renders them in the new language, and a stream chunk never changes it.
   const lang = useUiLanguage()
   const rowParts = useMemo(() => buildSessionRowParts(log, { roster, sessionId }), [log, roster, sessionId])
-  const subagentCatalog = useMemo(() => resolveSubagentCatalog(log), [log])
+  const subagentProjection = log?.projections?.values?.subagentCatalog
+  const subagentCatalog = useMemo(
+    () => resolveSubagentCatalog({
+      events: log?.events,
+      projections: subagentProjection === undefined ? null : { values: { subagentCatalog: subagentProjection } },
+    }),
+    [log?.events, subagentProjection],
+  )
   const loadImage = useCallback(
     (attachmentId, options) => loadAttachmentImage(sessionId, attachmentId, { parent, mode, ancestors, preview: options?.preview ?? true }),
     [sessionId, parent, mode, ancestors],
@@ -1387,7 +1526,7 @@ export function SessionTranscript({
   }) : null
 
   return [
-    ...(showTopEarlierParts ? [h(EarlierParts, { key: `earlier-parts:${sessionId}`, sessionId, roster, actions, renderUserText: renderEarlierUserText })] : []),
+    ...(showTopEarlierParts ? [h(EarlierParts, { key: `earlier-parts:${sessionId}`, sessionId, roster, actions, renderUserText: renderEarlierUserText, wrapBotReply: classic ? undefined : wrapEarlierBotReply })] : []),
     ...projected,
     ...(feedbackDialog ? [feedbackDialog] : []),
   ]
