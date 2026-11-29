@@ -102,6 +102,18 @@ export function install(rt) {
   let stopped = false
 
   const library = () => state.capabilities.items
+  // One mutation at a time: every writer snapshots state, awaits a save and
+  // rolls back on failure, so two mutations racing unserialized would let the
+  // later one snapshot the first one's speculative (uncommitted, possibly
+  // rolled-back) state — or its rollback clobber the first one's committed
+  // change. `rt.save()` serializes the disk write but not the memory mutation
+  // around it (#2576).
+  let mutationQueue = Promise.resolve()
+  const serializeMutation = (operation) => {
+    const run = mutationQueue.then(() => operation())
+    mutationQueue = run.catch(() => {})
+    return run
+  }
   const ensureLibrary = () => {
     state.capabilities ??= { items: {} }
     state.capabilities.items ??= {}
@@ -269,18 +281,22 @@ export function install(rt) {
     }
     return { body: next, createdSecrets }
   }
-  const capabilitySave = async (body, options = {}) => {
+  const capabilitySave = async (body, options = {}) => serializeMutation(async () => {
     await rt.load()
     writeCheck()
     const input = body ?? {}
     // Validate the full capability payload BEFORE consuming any one-time secret-ref handles.
-    const { previous } = buildItemInput(input, options)
+    buildItemInput(input, options)
     const { body: resolvedBody, createdSecrets } = await consumeSecretRefsInBody(input, options)
     const items = ensureLibrary()
     let item
     let nextOwned = []
+    // `previous` is re-read here, inside the serialized section and after the
+    // secret-ref consumption awaited: the snapshot the dry-run validation took
+    // before that await is not the state this write commits against.
+    let previous
     try {
-      ;({ item } = buildItemInput(resolvedBody, options))
+      ;({ item, previous } = buildItemInput(resolvedBody, options))
       const referenced = referencedSecretNames(item)
       const keptOwned = (previous?.ownedSecrets ?? []).filter(secretName => referenced.has(secretName))
       nextOwned = [...new Set([...keptOwned, ...createdSecrets])]
@@ -290,7 +306,9 @@ export function install(rt) {
       // a quiet success is how detach-and-save mutations used to vanish (#2576).
       await rt.save({ required: true })
     } catch (error) {
-      if (item?.name) {
+      // Identity rollback: restore only when the library still holds exactly
+      // this write's item, so a change made after it is never clobbered.
+      if (item?.name && items[item.name] === item) {
         if (previous !== undefined) items[item.name] = previous
         else delete items[item.name]
       }
@@ -305,8 +323,8 @@ export function install(rt) {
       }
     }
     return item
-  }
-  const capabilityDelete = async (name, { botId, ui } = {}) => {
+  })
+  const capabilityDelete = async (name, { botId, ui } = {}) => serializeMutation(async () => {
     await rt.load()
     writeCheck()
     const items = ensureLibrary()
@@ -336,10 +354,20 @@ export function install(rt) {
       for (const [pack, before] of packItems) {
         if (pack.items === packAfter.get(pack)) pack.items = before
       }
+      let packsRestored = false
       for (const [bot, [capabilities, packs]] of botLists) {
         const after = botAfter.get(bot)
         if (bot.capabilities === after?.[0]) bot.capabilities = capabilities
-        if (bot.packs === after?.[1]) bot.packs = packs
+        if (bot.packs === after?.[1]) {
+          bot.packs = packs
+          packsRestored = true
+        }
+      }
+      // The rollback restores catalog attachments the scoped-tool scope reads
+      // (packs decide hasPacks → use_pack/drop_pack visibility): re-sync so the
+      // tools the memory rollback brings back are actually served again.
+      if (packsRestored) {
+        try { rt.syncScopedTools?.() } catch (syncError) { rt.warn('ds-bot: scoped-tool sync after a rolled-back capability delete failed: %s', syncError) }
       }
       throw error
     }
@@ -347,7 +375,7 @@ export function install(rt) {
       await rt.secretEndpoint('secret-delete', { name: owned }).catch(() => {})
     }
     return true
-  }
+  })
   // Called with the Bot being deleted, after it left the team. The shared list belongs to
   // the user, so only a local MCP this Bot added, nobody approved and no other Bot or pack
   // uses goes: no one is left to ask for it, and approving it would start a server for no one.
@@ -380,13 +408,13 @@ export function install(rt) {
     const item = own(ensureLibrary(), String(name ?? ''))
     if (!item) throw new Error(`No capability named ${name}.`)
     const result = await setAttached(target, item.name, endpoint === 'attach', mode)
-    return { bot: target.name, attached: endpoint === 'attach', changed: result.changed, inheritedVia: result.inheritedVia }
+    return { bot: target.name, attached: endpoint === 'attach', changed: result.changed, inheritedVia: result.inheritedVia, inheritedViaCatalog: result.inheritedViaCatalog }
   }
   // Changes one name against the saved list, so two quick changes both land.
   // The save is required and the mutation rolls back when it cannot land: a
   // skipped write used to report success while nothing persisted, leaving the
   // mount in place and state.json frozen (#2576).
-  const setAttached = async (bot, name, attached, mode = 'always') => {
+  const setAttached = async (bot, name, attached, mode = 'always') => serializeMutation(async () => {
     if (!['always', 'catalog'].includes(mode)) throw new Error('Capability mode must be always or catalog.')
     bot.capabilities ??= []
     bot.packs ??= []
@@ -409,24 +437,37 @@ export function install(rt) {
         // Identity rollback: restore only when nothing else changed the lists since,
         // so concurrent attachments made after this one are never clobbered.
         if (bot.capabilities === afterCapabilities) bot.capabilities = beforeCapabilities
-        if (bot.packs === afterPacks) bot.packs = beforePacks
+        let packsRestored = false
+        if (bot.packs === afterPacks) {
+          bot.packs = beforePacks
+          packsRestored = true
+        }
+        // The rollback restores catalog attachments the scoped-tool scope reads
+        // (packs decide hasPacks → use_pack/drop_pack visibility): re-sync so
+        // the tools the memory rollback brings back are actually served again.
+        if (packsRestored) {
+          try { rt.syncScopedTools?.() } catch (syncError) { rt.warn('ds-bot: scoped-tool sync after a rolled-back capability change failed: %s', syncError) }
+        }
         throw error
       }
     }
     // Packs still attached to this Bot whose items include the detached name:
-    // the capability stays mounted through them, which the caller must disclose
+    // the capability stays mounted through the always-on ones, or stays
+    // available through the catalog-only ones — the caller must disclose both
     // instead of reporting a clean detach (#2576).
-    const inheritedVia = attached ? [] : [...new Set([...bot.capabilities, ...bot.packs])].filter(entry => {
+    const inherited = entry => {
       if (entry === name) return false
       const pack = own(library(), entry)
       return pack?.kind === 'pack' && (pack.items ?? []).includes(name)
-    })
+    }
+    const inheritedVia = attached ? [] : [...new Set(bot.capabilities)].filter(inherited)
+    const inheritedViaCatalog = attached ? [] : [...new Set(bot.packs)].filter(inherited)
     if (wasEmpty && bot.capabilities.length > 0) {
       await trackBotAgents(bot)
       void scheduleReconcile()
     }
-    return { capabilities: bot.capabilities, packs: bot.packs, changed, inheritedVia }
-  }
+    return { capabilities: bot.capabilities, packs: bot.packs, changed, inheritedVia, inheritedViaCatalog }
+  })
 
   const statusSet = (botId, itemName, sessionId, status) => {
     statusesCache = undefined
@@ -811,24 +852,31 @@ export function install(rt) {
   async function capabilityEndpoint(endpoint, body = {}) {
     if (endpoint === 'capability-save') return capabilitySave(body, { ui: true })
     if (endpoint === 'capability-delete') return capabilityDelete(body.name, { ui: true })
-    if (endpoint === 'capability-approve') {
+    if (endpoint === 'capability-approve') return serializeMutation(async () => {
       await rt.load()
       writeCheck()
-      const item = own(library(), String(body.name ?? ''))
+      const items = ensureLibrary()
+      const item = own(items, String(body.name ?? ''))
       if (!item || item.kind !== 'mcp' || item.transport !== 'stdio') throw new Error(`No unapproved stdio MCP named ${body.name}.`)
       const beforeApproved = item.approved
       const beforeUpdatedAt = item.updatedAt
       item.approved = true
       item.updatedAt = Date.now()
+      const nextUpdatedAt = item.updatedAt
       try {
         await rt.save({ required: true })
       } catch (error) {
-        item.approved = beforeApproved
-        item.updatedAt = beforeUpdatedAt
+        // Identity rollback: restore only when the library still holds this
+        // item untouched since the write, so a change made after it is never
+        // clobbered.
+        if (own(items, item.name) === item && item.updatedAt === nextUpdatedAt) {
+          item.approved = beforeApproved
+          item.updatedAt = beforeUpdatedAt
+        }
         throw error
       }
       return item
-    }
+    })
     if (endpoint === 'bot-capability') {
       await rt.load()
       writeCheck()

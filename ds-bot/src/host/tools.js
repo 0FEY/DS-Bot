@@ -55,12 +55,28 @@ export function toolSchemasOf(ctx, agent) {
     return undefined
   }
   if (!Array.isArray(entries)) return undefined
-  return entries.map(entry => entry === null || typeof entry !== 'object' ? entry
-    : {
-      name: entry.name,
-      description: entry.description,
-      parameters: entry.parameters,
-      ...(entry.deferLoading === true ? { deferLoading: true } : {}),
+  // A PTC-rooted host serves `run_code` as its whole model-facing list: the
+  // underlying tools never enumerate, so masking and bridging decisions must
+  // treat this as non-enumerable (undefined), not as "the Agent serves exactly
+  // one tool" — or every bridged and blind-denied tool falls away (#2553).
+  if (entries.length === 1 && entries[0] !== null && typeof entries[0] === 'object' && entries[0]?.name === 'run_code') return undefined
+  // Only entries with a string name mean anything to the masking callers, and
+  // the projected schema is detached from the host's live definition: callers
+  // compare and re-register these, so they must not alias or leak a mutable
+  // parameters object another fiber rewrites.
+  return entries
+    .filter(entry => entry !== null && typeof entry === 'object' && typeof entry.name === 'string')
+    .map((entry) => {
+      let parameters = entry.parameters
+      if (parameters !== null && typeof parameters === 'object') {
+        try { parameters = structuredClone(parameters) } catch { parameters = entry.parameters }
+      }
+      return {
+        name: entry.name,
+        description: entry.description,
+        parameters,
+        ...(entry.deferLoading === true ? { deferLoading: true } : {}),
+      }
     })
 }
 const BLOCKING_QUESTION_TOOL = 'ask_user_question'
@@ -2167,17 +2183,25 @@ export function install(rt) {
       if (typeof agent.ctx?.tools?.restrict !== 'function') return
       if (prefixes.length === 0 && exact.length === 0 && (held.pluginLifts?.length ?? 0) === 0 && (held.pluginDenied?.size ?? 0) === 0) return
       const schemas = toolSchemasOf(ctx, agent)
-      if (schemas === undefined) return
-      const served = new Set([...schemas.map(schema => schema.name), ...(held.pluginDenied ?? [])])
+      // Exact-name denials fail closed when the host cannot enumerate (#2553):
+      // they are applied blind (a name nothing serves fails without effect),
+      // and old restrictions are lifted when the rules clear, whether
+      // enumeration works or not. Only prefix expansion is skipped — a prefix
+      // cannot enumerate blind — and prefix masks applied earlier stay in place
+      // until enumeration works again, fail closed.
+      const served = schemas === undefined ? undefined
+        : new Set([...schemas.map(schema => schema.name), ...(held.pluginDenied ?? [])])
       const deny = new Set()
       for (const name of exact) {
-        if (served.has(name) && !held.added?.has(name)) deny.add(name)
+        if ((served === undefined || served.has(name)) && !held.added?.has(name)) deny.add(name)
       }
-      for (const prefix of prefixes) {
-        if (!prefix) continue
-        for (const name of served) {
-          if (deny.has(name) || protectedTools.has(name) || held.added?.has(name)) continue
-          if (name.startsWith(prefix)) deny.add(name)
+      if (served !== undefined) {
+        for (const prefix of prefixes) {
+          if (!prefix) continue
+          for (const name of served) {
+            if (deny.has(name) || protectedTools.has(name) || held.added?.has(name)) continue
+            if (name.startsWith(prefix)) deny.add(name)
+          }
         }
       }
       const before = held.pluginDenied ?? new Set()
@@ -2220,12 +2244,18 @@ export function install(rt) {
     maskingTaskGlobals.add(agent)
     try {
       const schemas = toolSchemasOf(ctx, agent)
-      if (schemas === undefined) return
-      const served = new Set([...schemas.map(schema => schema.name), ...(held.taskGlobalDenied ?? [])])
+      // Exact-name denials fail closed when the host cannot enumerate (#2553):
+      // the known hidden names are denied blind — names the Agent never serves,
+      // or its own scope registrations, fail one at a time without effect — and
+      // old restrictions are lifted when the session stops being a task or the
+      // rules clear, whether enumeration works or not. Prefix masks cannot
+      // expand blind, but these are exact names.
+      const served = schemas === undefined ? undefined
+        : new Set([...schemas.map(schema => schema.name), ...(held.taskGlobalDenied ?? [])])
       const deny = new Set()
       if (isTask) {
         for (const name of TASK_HIDDEN_GLOBAL_TOOLS) {
-          if (served.has(name) && !held.added?.has(name)) deny.add(name)
+          if ((served === undefined || served.has(name)) && !held.added?.has(name)) deny.add(name)
         }
       }
       const before = held.taskGlobalDenied ?? new Set()
@@ -2285,20 +2315,30 @@ export function install(rt) {
       .map(group => (served === undefined ? [...group] : group.filter(name => served.has(name))))
       .filter(group => group.length > 0)
     if (groups.length === 0) return
-    held.restricted = true
+    // The latch sets only after a restriction actually lands: latching before
+    // the loop let a first call whose restrict() all threw (a host mid-scope
+    // swap) mark the Agent masked while nothing was — permanently, since the
+    // latch keeps every later call out. When the enumeration is known, any
+    // denial the filter kept is one the host serves, so the latch holds even if
+    // a register-time hiccup throws; a blind deny latches only once one
+    // restriction applied.
+    let applied = false
     for (const deny of groups) {
       try {
         const lift = agent.ctx.tools.restrict({ deny })
+        applied = true
         if (typeof lift === 'function') held.disposers.push(lift)
       } catch {
         for (const name of deny) {
           try {
             const lift = agent.ctx.tools.restrict({ deny: [name] })
+            applied = true
             if (typeof lift === 'function') held.disposers.push(lift)
           } catch { /* Expected for names in the Agent's own scope. */ }
         }
       }
     }
+    if (served !== undefined || applied) held.restricted = true
   }
 
   const hideBotUnusedTools = (agent) => {
@@ -2342,6 +2382,13 @@ export function install(rt) {
     const botId = rt.selfOf(exec.agent?.id)
     if (botId && rt.isPluginToolBlockedForBot?.(botId, exec.name)) {
       return `Tool "${exec.name}" is disabled for this Bot by the current plugin configuration.`
+    }
+    // Defense in depth for connector switches (#2553): the mask in
+    // maskConnectorTools needs tool enumeration, which a PTC-rooted or
+    // mid-swap host cannot always give — this guard denies execution even when
+    // the schema never left the model's list.
+    if (botId && isConnectorDeniedTool(botId, exec.name)) {
+      return `Tool "${exec.name}" is disabled for this Bot: its connector is switched off in DS Bot settings.`
     }
     if (rt.taskOwners?.has(exec.agent?.id)) {
       if (exec.name === 'browser_handoff') return 'Background tasks cannot hand the browser to the user. Report back to your own chat so it can ask the user to take over.'
@@ -2600,11 +2647,22 @@ export function install(rt) {
             if (result.changed !== true && result.inheritedVia.length > 0) {
               return `Nothing detached: ${args.name} is not directly attached to ${result.bot}, but it stays mounted through ${result.inheritedVia.join(', ')}. Detach ${result.inheritedVia.length === 1 ? `${result.inheritedVia[0]} itself` : 'those packs'} to remove it.`
             }
+            // Catalog-only inheritance means nothing is mounted: use_pack would
+            // load it on demand, so a no-op detach must not call it mounted.
+            if (result.changed !== true && (result.inheritedViaCatalog ?? []).length > 0) {
+              return `${args.name} is not attached to ${result.bot}; it is available through ${result.inheritedViaCatalog.join(', ')} in the catalog when loaded with use_pack. Nothing changed.`
+            }
             if (result.changed !== true) return `${args.name} was not attached to ${result.bot}; nothing changed.`
-            const inherited = result.inheritedVia.length > 0
+            // A pack in the catalog (attached with use_pack-on-demand mode) does
+            // not mount the capability — it only keeps it available; saying
+            // "still mounted" there reads as a failed detach (#2576).
+            const inheritedMounted = result.inheritedVia.length > 0
               ? ` It is still mounted through ${result.inheritedVia.join(', ')}; detach ${result.inheritedVia.length === 1 ? `${result.inheritedVia[0]} itself` : 'those packs'} to remove it fully.`
               : ''
-            return `Detached ${args.name} ${whom}. Changes apply from ${result.bot}'s next message.${inherited}`
+            const inheritedCatalog = (result.inheritedViaCatalog ?? []).length > 0
+              ? ` It stays available through ${result.inheritedViaCatalog.join(', ')} in the catalog when loaded with use_pack.`
+              : ''
+            return `Detached ${args.name} ${whom}. Changes apply from ${result.bot}'s next message.${inheritedMounted}${inheritedCatalog}`
           }
           return `${verb} ${args.name} ${args.bot ? `to ${result.bot}` : 'to yourself'}. Changes apply from ${result.bot}'s next message.${approvals}`
         } catch (error) { return error.message }
