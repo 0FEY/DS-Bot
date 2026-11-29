@@ -731,4 +731,20 @@ describe('createAutoFetchProvider Tier 1 & Tier 2 behavior', () => {
       await new Promise(resolve => server.close(resolve))
     }
   })
+
+  test('extractVisibleText and shouldFallbackToBrowser stay linear-time on pathological unclosed HTML', () => {
+    const inputs = [
+      '<!--'.repeat(25_000),
+      '<'.repeat(100_000),
+      '<script '.repeat(12_500),
+      '<div '.repeat(20_000),
+    ]
+    const t0 = performance.now()
+    for (const html of inputs) {
+      extractVisibleText(html)
+      shouldFallbackToBrowser({ statusCode: 200, body: { kind: 'html', content: html } })
+    }
+    const elapsedMs = performance.now() - t0
+    assert.ok(elapsedMs < 500, `expected linear-time HTML scanning (<500ms), took ${elapsedMs.toFixed(1)}ms`)
+  })
 })

@@ -74,11 +74,11 @@ const CHALLENGE_MARKERS = [
 ]
 
 const SPA_MARKERS = [
-  /<script[^>]+id=["']__NEXT_DATA__["']/i,
+  /<script[^<>]+id=["']__NEXT_DATA__["']/i,
   /\b__NUXT__\b/i,
-  /<div[^>]+id=["'](?:root|app|__next|__nuxt)["']/i,
+  /<div[^<>]+id=["'](?:root|app|__next|__nuxt)["']/i,
   /\bdata-reactroot\b/i,
-  /<noscript[^>]*>[\s\S]{0,400}(?:javascript|js)/i,
+  /<noscript[^<>]*>[\s\S]{0,400}(?:javascript|js)/i,
 ]
 
 // ---------------------------------------------------------------------------
@@ -363,11 +363,18 @@ export function parseCharset(contentType) {
 
 export function sniffHtmlCharset(bytes) {
   const head = new TextDecoder('latin1').decode(bytes.subarray(0, 4096))
-  const direct = /<meta\b[^>]*\bcharset\s*=\s*["']?\s*([a-z0-9._-]+)/i.exec(head)
-  if (direct?.[1]) return direct[1].toLowerCase()
-  const equiv = /<meta\b[^>]*http-equiv\s*=\s*["']?content-type["']?[^>]*content\s*=\s*["'][^"']*charset\s*=\s*([a-z0-9._-]+)/i.exec(head)
-    ?? /<meta\b[^>]*content\s*=\s*["'][^"']*charset\s*=\s*([a-z0-9._-]+)[^"']*["'][^>]*http-equiv\s*=\s*["']?content-type["']?/i.exec(head)
-  return equiv?.[1]?.toLowerCase()
+  let equivCharset
+  for (const match of head.matchAll(/<meta\b[^<>]*>?/gi)) {
+    const tag = match[0]
+    const direct = /\bcharset\s*=\s*["']?\s*([a-z0-9._-]+)/i.exec(tag)
+    if (direct?.[1] && !/\bhttp-equiv\b/i.test(tag)) return direct[1].toLowerCase()
+    if (equivCharset === undefined && /\bhttp-equiv\s*=\s*["']?content-type["']?/i.test(tag)) {
+      const content = /\bcontent\s*=\s*["']([^"']*)["']/i.exec(tag)
+      const cs = content?.[1] ? /\bcharset\s*=\s*([a-z0-9._-]+)/i.exec(content[1]) : null
+      if (cs?.[1]) equivCharset = cs[1].toLowerCase()
+    }
+  }
+  return equivCharset
 }
 
 function isUtf8Label(label) {
@@ -391,12 +398,89 @@ export function decoderForCharset(charset) {
 // ---------------------------------------------------------------------------
 // Visible text & fallback heuristics
 
+const VISIBLE_TEXT_SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'svg'])
+
+function findClosingTag(html, tagName, fromIndex) {
+  const len = tagName.length
+  let pos = fromIndex
+  while (pos < html.length) {
+    pos = html.indexOf('</', pos)
+    if (pos === -1) return -1
+    const end = pos + 2 + len
+    if (end < html.length && html.charCodeAt(end) === 62) {
+      let match = true
+      for (let k = 0; k < len; k += 1) {
+        let code = html.charCodeAt(pos + 2 + k)
+        if (code >= 65 && code <= 90) code += 32
+        if (code !== tagName.charCodeAt(k)) { match = false; break }
+      }
+      if (match) return pos
+    }
+    pos += 2
+  }
+  return -1
+}
+
 export function extractVisibleText(html) {
   if (typeof html !== 'string' || html.length === 0) return ''
-  return html
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<(script|style|noscript|template|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
+  const n = html.length
+  const parts = []
+  let noMoreCommentEnd = false
+  const missingCloseTags = new Set()
+  let i = 0
+
+  while (i < n) {
+    const lt = html.indexOf('<', i)
+    if (lt === -1) {
+      parts.push(html.slice(i))
+      break
+    }
+    if (lt > i) parts.push(html.slice(i, lt))
+
+    if (!noMoreCommentEnd && html.startsWith('<!--', lt)) {
+      const commentEnd = html.indexOf('-->', lt + 4)
+      if (commentEnd !== -1) {
+        parts.push(' ')
+        i = commentEnd + 3
+        continue
+      }
+      noMoreCommentEnd = true
+    }
+
+    const gt = html.indexOf('>', lt + 1)
+    if (gt === -1) {
+      parts.push(html.slice(lt))
+      break
+    }
+    if (gt === lt + 1) {
+      parts.push('<>')
+      i = gt + 1
+      continue
+    }
+
+    let nameEnd = lt + 1
+    while (nameEnd < gt && nameEnd - (lt + 1) <= 9) {
+      const c = html.charCodeAt(nameEnd)
+      const isWord = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95
+      if (!isWord) break
+      nameEnd += 1
+    }
+    const tagName = nameEnd > lt + 1 ? html.slice(lt + 1, nameEnd).toLowerCase() : ''
+    if (tagName && VISIBLE_TEXT_SKIP_TAGS.has(tagName) && html.charCodeAt(gt - 1) !== 47 && !missingCloseTags.has(tagName)) {
+      const closeIdx = findClosingTag(html, tagName, gt + 1)
+      if (closeIdx !== -1) {
+        parts.push(' ')
+        i = closeIdx + 3 + tagName.length
+        continue
+      }
+      missingCloseTags.add(tagName)
+    }
+
+    parts.push(' ')
+    i = gt + 1
+  }
+
+  return parts.join('')
     .replace(/&nbsp;|&#160;/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim()
