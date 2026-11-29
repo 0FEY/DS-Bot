@@ -73,7 +73,7 @@ function dshShellDeclarations() {
 const NEWER_SLOTS = new Set(['settings.section.icon'])
 
 // Settings in Agent mode carries DS Bot's own rules only: the DSH page around it keeps its look.
-const styles = load(await bundle("export { botOwnCss, SHELL_CSS } from './src/client/styles.js'"))
+const styles = load(await bundle("export { botOwnCss, SHELL_CSS } from './src/client/styles.js'\nexport { DSH_SHELL_CSS } from './src/client/styles-dsh.js'"))
 
 test('the seat declares every child slot DSH\'s own settings shell declares, alike', () => {
   // Both sides come from their own realms, so the comparison goes through plain data.
@@ -212,6 +212,7 @@ test('the coordinator runs first-run steps on a blank main view, and a requested
 test('a step\'s openSection lands on DS Bot\'s page for that section', () => {
   assert.deepEqual([...shell.settingsPlace('models')], ['models'])
   assert.deepEqual([...shell.settingsPlace('general')], ['general'])
+  assert.deepEqual([...shell.settingsPlace('account')], ['account'])
   assert.deepEqual([...shell.settingsPlace('plugins')], ['dsh', 'plugins'])
 })
 
@@ -265,14 +266,28 @@ function dialog({ page = 'general', id = null, sections, items = [], actions = {
 }
 const navLabels = tree => walk(walk(tree, node => node.type === 'nav')[0], node => node.type === 'button').map(textOf)
 
-test('one Settings: DS Bot\'s grouped pages, then DSH\'s, then About DS Bot; no Harness settings', () => {
+test('one Settings: DS Bot\'s grouped pages (with Account promoted), then DSH\'s, then About DS Bot; no Harness settings', () => {
   const labels = navLabels(dialog().tree)
   assert.ok(!labels.includes('Harness settings'))
-  assert.deepEqual(labels.slice(-3), ['Account', 'Agent presets', 'About DS Bot'])
+  assert.deepEqual(labels.slice(0, 3), ['Overview', 'Account', 'General'])
+  assert.deepEqual(labels.slice(-2), ['Agent presets', 'About DS Bot'])
+  assert.equal(labels.filter(label => label === 'Account').length, 1)
   assert.equal(labels.filter(label => label === 'General').length, 1)
   assert.equal(labels.filter(label => label === 'Models').length, 1)
   assert.equal(labels.filter(label => label === 'Plugins').length, 1)
   assert.equal(labels[0], 'Overview')
+})
+
+test('Account opens directly from the top-level rail and via legacy dsh/account route', () => {
+  const nav = dialog()
+  walk(nav.tree, node => node.type === 'button' && textOf(node) === 'Account')[0].props.onClick()
+  assert.deepEqual(nav.calls, [['account']])
+  const direct = dialog({ page: 'account' })
+  assert.ok(direct.drawn.some(([name, only]) => name === 'settings.section' && only === 'account'))
+  assert.equal(textOf(walk(direct.tree, node => node.type === 'h2')[0]), 'Account')
+  const legacy = dialog({ page: 'dsh', id: 'account' })
+  assert.ok(legacy.drawn.some(([name, only]) => name === 'settings.section' && only === 'account'))
+  assert.equal(textOf(walk(legacy.tree, node => node.type === 'h2')[0]), 'Account')
 })
 
 test('a DSH page opens in the dialog and draws that section', () => {
@@ -290,15 +305,20 @@ test('a DSH page that left the ledger falls back to Overview', () => {
   assert.ok(!drawn.some(([name]) => name === 'settings.section'))
 })
 
-test('DSH\'s Models page is Models → Advanced settings, with a way back', () => {
-  const page = dialog({ page: 'models', id: 'advanced' })
-  assert.ok(page.drawn.some(([name, only]) => name === 'settings.section' && only === 'models'))
-  const [back] = walk(page.tree, node => node.type === 'button' && node.props['aria-label'] === 'Back to models')
-  back.props.onClick()
-  assert.deepEqual(page.calls, [['models']])
-  const providersOf = tree => walk(tree, node => typeof node.type === 'function' && node.type.name === 'ProvidersPage')[0]
-  assert.equal(typeof providersOf(dialog({ page: 'models' }).tree).props.advanced, 'function')
-  assert.equal(providersOf(dialog({ page: 'models', sections: [] }).tree).props.advanced, null)
+test('a model provider opens one level into Models, with a way back; DS Bot edits it, not DSH\'s page', () => {
+  for (const route of ['provider:relay', 'new:openrouter', 'custom', 'add']) {
+    const page = dialog({ page: 'models', id: route })
+    const [editor] = walk(page.tree, node => typeof node.type === 'function' && node.type.name === 'ProviderPage')
+    assert.equal(editor?.props.route, route)
+    assert.ok(!page.drawn.some(([name, only]) => name === 'settings.section' && only === 'models'))
+    const [back] = walk(page.tree, node => node.type === 'button' && node.props['aria-label'] === 'Back to models')
+    back.props.onClick()
+    assert.deepEqual(page.calls, [['models']])
+  }
+  // The old Advanced settings link lands on the providers list.
+  const legacy = dialog({ page: 'models', id: 'advanced' })
+  assert.ok(walk(legacy.tree, node => typeof node.type === 'function' && node.type.name === 'ProvidersPage').length > 0)
+  assert.ok(!legacy.drawn.some(([name, only]) => name === 'settings.section' && only === 'models'))
 })
 
 test('DSH\'s Plugins page is Plugins → Engine plugins, with a way back', () => {
@@ -459,7 +479,7 @@ test('the installer hands SettingsShell the hold through the seat\'s face', () =
 
 test('settings slot icons take precedence over legacy plugin nav decorators', () => {
   assert.match(styles.SHELL_CSS, /\.bt-settings-item:has\(>\.bt-settings-icon\)::before\{content:none!important\}/)
-  assert.match(styles.SHELL_CSS, /\.bt-settings-icon>\[data-slot="settings\.section\.icon"\]>svg\{display:block!important\}/)
+  assert.match(styles.DSH_SHELL_CSS, /\.bt-settings-icon>\[data-slot="settings\.section\.icon"\]>svg\{display:block!important\}/)
 })
 
 test('the Agent-mode sheet keeps DS Bot\'s own rules and drops the shell overrides', () => {

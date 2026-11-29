@@ -749,6 +749,88 @@ test('mail add explains refused and unsafe logins in plain words', async (t) => 
   assert.equal(rt.mailView().accounts.length, 0)
 })
 
+test('Gmail Add distinguishes reachability from authentication without exporting server text', async (t) => {
+  const home = teamHome()
+  const ctx = fakeContext()
+  const register = ctx.connection.fetch.register
+  let route
+  ctx.connection.fetch.register = entry => {
+    if (entry.path === '/api/bot') route = entry
+    return register(entry)
+  }
+  const address = addressAt('gmail.com')
+  const password = 'private-pass'
+  const raw = `${address} ${password} cookie=private-cookie token=private-token`
+  let failure
+  const rt = createRuntime(ctx, { home, github: false, mail: { connect: async () => { throw failure } } })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+
+  for (const [fields, category, hint] of [
+    [{ code: 'ENETUNREACH' }, 'network', /check.*network.*proxy/i],
+    [{ code: 'SELF_SIGNED_CERT_IN_CHAIN' }, 'tls', /secure connection.*check.*network.*proxy/i],
+    [{ code: 'ESOCKET', originalCode: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' }, 'tls', /secure connection.*check.*network.*proxy/i],
+    [{ code: 'ETIMEOUT' }, 'timeout', /timed out.*check.*network.*proxy/i],
+    [{ code: 'GREETING_TIMEOUT' }, 'timeout', /timed out/i],
+    [{ code: 'EAUTH', responseCode: 534, response: `534-5.7.14 Sign in via your web browser: ${raw}` }, 'signin', /sign in to google in your browser/i],
+    [{ code: 'EAUTH', responseCode: 534, response: '534 5.7.9 Application-specific password required' }, 'auth', /check.*app password/i],
+    [{ code: 'EAUTH', responseCode: 535 }, 'auth', /check.*app password/i],
+    [{ authenticationFailed: true }, 'auth', /check.*app password/i],
+    [{}, 'verification', /try again/i],
+  ]) {
+    failure = Object.assign(new Error(raw), { responseText: raw, ...fields })
+    const response = await route.fetch(new Request('http://localhost/api/bot', {
+      method: 'POST', body: JSON.stringify({ endpoint: 'mail-account-add', payload: { address, password } }),
+    }))
+    const result = await response.json()
+    assert.equal(result.ok, false)
+    assert.equal(result.error.code, `bot/mail-gmail-${category}`)
+    assert.match(result.error.message, hint)
+    assert.doesNotMatch(JSON.stringify(result), /private-/)
+    assert.ok(!JSON.stringify(result).includes(address))
+  }
+  const entries = (await rt.diagnostics.entries()).filter(row => row.text.includes('Gmail Add verification failed'))
+  assert.equal(entries.length, 10)
+  assert.doesNotMatch(JSON.stringify(entries), /private-/)
+  assert.ok(!JSON.stringify(entries).includes(address))
+  assert.deepEqual(rt.mailView().accounts, [])
+  assert.equal(rt.secretValue(mailSecretName(address, 'PASSWORD')), undefined)
+})
+
+test('Gmail Add times out stalled verification and never saves its late result', async (t) => {
+  const home = teamHome()
+  const ctx = fakeContext()
+  const started = Promise.withResolvers()
+  const stalled = Promise.withResolvers()
+  const closed = Promise.withResolvers()
+  let calls = 0
+  const rt = createRuntime(ctx, { home, github: false, mail: { connect: async (_account, { signal }) => {
+    if (++calls > 1) return fakeSession()
+    started.resolve({ signal })
+    return stalled.promise
+  } } })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const address = addressAt('gmail.com')
+  const add = password => rt.connectorEndpoint('mail-account-add', { address, password })
+  const result = add('ORIGINAL').then(() => 'saved', error => error.code)
+  const { signal } = await started.promise
+  t.mock.timers.tick(20_000)
+  try {
+    assert.equal(await Promise.race([result, new Promise(resolve => setImmediate(() => resolve('still pending')))]), 'bot/mail-gmail-timeout')
+    assert.equal(signal.aborted, true)
+    assert.deepEqual(rt.mailView().accounts, [])
+    assert.equal(rt.secretValue(mailSecretName(address, 'PASSWORD')), undefined)
+    assert.equal((await add('RETRY')).accounts.length, 1)
+  } finally {
+    stalled.resolve({ ...fakeSession(), close: async () => { closed.resolve() } })
+    await result
+  }
+  await closed.promise
+  assert.equal(rt.secretValue(mailSecretName(address, 'PASSWORD')), 'RETRY')
+})
+
 test('mail account remove drops the secret and unregisters the tools', async (t) => {
   const home = teamHome()
   const ctx = fakeContext()
@@ -1553,4 +1635,50 @@ test('loading oauth does not load @modelcontextprotocol/client at import time', 
     await import(${JSON.stringify(new URL('../src/host/connectors/oauth.js', import.meta.url).href)})
   `
   await execFileP(process.execPath, ['--input-type=module', '-e', script])
+})
+
+test('connector-set offFor on mail persists in mailView, preserves multiple bots, and survives rule updates', async (t) => {
+  const home = teamHome({
+    bots: {
+      ...TEAM.bots,
+      m2: { id: 'm2', sessionId: 'm2', name: 'Reviewer', role: 'Reviewer', instructions: '', createdAt: 2 },
+    },
+  })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false, mail: { connect: async () => fakeSession() } })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+
+  assert.deepEqual(rt.mailView().offFor, [])
+  assert.deepEqual(rt.connectorsView().mail.offFor, [])
+
+  await rt.connectorEndpoint('mail-account-add', { address: addressAt('163.com'), password: 'APP-PASSWORD' })
+  assert.deepEqual(rt.mailView().offFor, [])
+
+  // Turning off mail for m1 returns updated mail.offFor so client switches stay off.
+  const view1 = await rt.connectorEndpoint('connector-set', { id: 'mail', offFor: ['m1'] })
+  assert.deepEqual(view1.mail.offFor, ['m1'])
+  assert.deepEqual(rt.mailView().offFor, ['m1'])
+  assert.deepEqual(rt.connectorsView().mail.offFor, ['m1'])
+  assert.deepEqual(rt.connectorOffFor('m1'), ['mail_'])
+  assert.deepEqual(rt.connectorOffFor('m2'), [])
+
+  // Turning off mail for m2 preserves m1 instead of overwriting from a missing mailView.offFor.
+  const view2 = await rt.connectorEndpoint('connector-set', { id: 'mail', offFor: [...view1.mail.offFor, 'm2'] })
+  assert.deepEqual(view2.mail.offFor, ['m1', 'm2'])
+  assert.deepEqual(rt.mailView().offFor, ['m1', 'm2'])
+
+  // Tool execution still refuses for off bots.
+  const search = rt.teamTools.find(d => d.name === 'mail_search')
+  assert.match(String(await search.execute({}, { agent: { id: 'm1' } })), /turned off/)
+
+  // Rule updates must not clobber mail.offFor.
+  const afterRule = await rt.connectorEndpoint('mail-rule-set', { mode: 'no-draft', botId: 'm2' })
+  assert.deepEqual(afterRule.offFor, ['m1', 'm2'])
+
+  // Turning m1 back on keeps m2 off.
+  const view3 = await rt.connectorEndpoint('connector-set', { id: 'mail', offFor: view2.mail.offFor.filter(id => id !== 'm1') })
+  assert.deepEqual(view3.mail.offFor, ['m2'])
+  assert.deepEqual(rt.connectorOffFor('m1'), [])
+  assert.deepEqual(rt.connectorOffFor('m2'), ['mail_'])
 })

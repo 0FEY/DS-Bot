@@ -2,6 +2,7 @@
 // only in its settings or by a Main Bot. The team's first Main Bot has none until the
 // user picks one in its chat. The Session keeps the selection durably.
 import { BlockAssembler, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import { ALWAYS_AUX_RETRY_MAX, ALWAYS_RETRY_MAX } from './constants.js'
 import { normalize, splitRef } from './text.js'
 import { serviceOf } from './services.js'
 import { isMissingSessionError, ownChatSessions } from './threads.js'
@@ -15,9 +16,24 @@ const ADAPTERS_SYNC_MS = 100
 const ACCOUNT_RECORD = 'deepseek-account-platform/default'
 const TRANSIENT_LLM_CODES = new Set(['TRANSPORT', 'TIMEOUT', 'MALFORMED_RESPONSE'])
 const MALFORMED_RETRIES = 2
+const SCHEDULED_REQUEST_RETRIES = 2
+// Fatal or deterministic failures that must never spin under `retryPolicy.mode === 'always'`.
+const NON_RETRYABLE_ALWAYS_CODES = new Set([
+  'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL',
+  'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID',
+  'INVALID_REQUEST', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'CONTEXT_WINDOW_EXCEEDED',
+  'NO_ADAPTER', 'UNKNOWN_MODEL', 'HOSTED_ENGINE_ROUTE',
+  'ABORTED', 'CLIENT_UPGRADE_REQUIRED', 'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT',
+  'UNSUPPORTED_OPTION', 'UNSUPPORTED_REASONING_EFFORT', 'INVALID_CONFIG',
+  'NO_CREDENTIAL_STORE', 'INVALID_REPLAY_STATE', 'IMAGE_OFFLOAD_REQUIRED',
+  'LOCAL_AGENT_MISSING', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_QUOTA',
+  'LOCAL_AGENT_EXIT', 'LOCAL_AGENT_ERROR', 'LOCAL_AGENT_SESSION_LOST',
+  'TURN_PAUSED_LOOP', 'TURN_PAUSED_SWITCH_LIMIT',
+])
 // pi-ai's Google adapters end a Gemini stream that stops on a malformed tool call or response
 // with exactly one of these errors, which dsh-llm-pi-ai classifies as PI_AI_ERROR. It is the
-// same transient failure.
+// same transient failure. Up to pi-ai 1.6.0 MALFORMED_RESPONSE throws "Unhandled stop reason";
+// 1.6.1 reports it like the other two.
 const GEMINI_MALFORMED = new Set([
   'Provider stopped with: MALFORMED_FUNCTION_CALL',
   'Provider stopped with: UNEXPECTED_TOOL_CALL',
@@ -80,8 +96,9 @@ function abortedAssembler(failure) {
 
 function canRetryPolicy(policy, code, retry) {
   if (policy?.mode !== 'normal' && policy?.mode !== 'always') return false
+  if (NON_RETRYABLE_ALWAYS_CODES.has(code)) return false
   if (code === 'MALFORMED_RESPONSE') return retry <= (policy.mode === 'normal' ? Math.min(MALFORMED_RETRIES, policy.maxRetries) : MALFORMED_RETRIES)
-  if (policy.mode === 'always') return true
+  if (policy.mode === 'always') return retry <= ALWAYS_AUX_RETRY_MAX
   if (policy.mode !== 'normal') return false
   return Array.isArray(policy.retryableCodes) && policy.retryableCodes.includes(code) && retry <= policy.maxRetries
 }
@@ -129,9 +146,20 @@ export async function assembleLlmStream(ctx, options, { signal, backoff, random 
 
 export function install(rt) {
   const { ctx, state } = rt
+  const lifetime = new AbortController()
 
   const malformedRetries = new WeakMap()
+  const alwaysRetries = new WeakMap()
   const singleToolRetries = new WeakMap()
+  const scheduledTurns = new WeakMap()
+  ctx.on?.('agent/pre-step', async ({ agent, step, signal }, next) => {
+    const decision = await next()
+    if (step === 1 && signal !== undefined && rt.chatOwners?.has(agent.id) && !rt.taskOwners?.has(agent.id)
+      && decision?.kind === 'enter' && decision.messages.some(message => message.source.kind === 'schedule')) {
+      scheduledTurns.set(signal, { retries: 0 })
+    }
+    return decision
+  }, { prepend: true })
   serviceOf(ctx, 'systemPrompt')?.context?.({
     name: 'ds-bot:single-tool-retry',
     order: 0,
@@ -142,25 +170,74 @@ export function install(rt) {
       return 'For this response only, call at most one tool. If you need more than one tool, wait for the result before calling another.'
     },
   })
+  // A retry after malformed tool-call arguments (often parallel calls fused into one) asks for
+  // one tool call, whoever decided the retry.
+  const askOneTool = (agent, signal, failure) => {
+    if (signal !== undefined && failure.code === 'MALFORMED_RESPONSE' && failure.message?.startsWith('Tool call "')) {
+      singleToolRetries.set(signal, agent.id)
+    }
+  }
   ctx.on?.('agent/request-error', async (payload, next) => {
-    const decided = await next()
     const { agent, turn, step, signal, failure } = payload
     const code = failureCode(failure)
-    if (decided !== undefined || code !== 'MALFORMED_RESPONSE' || signal?.aborted || !rt.isBotSession(agent.id)) return decided
+    const policy = payload.retryPolicy ?? retryPolicyOf(ctx, payload.provider)
+    // DSH's `retryPolicy.mode === 'always'` ignores both retryableCodes and maxRetries,
+    // which turns fatal quota/auth errors or persistent provider failures into an endless
+    // loop. Short-circuit fatal codes and cap transient retries per step for Bot sessions,
+    // while handling `MALFORMED_RESPONSE` directly below so its independent cap and
+    // `singleToolRetries` hint always stay active.
+    let decided
+    if (!signal?.aborted && rt.isBotSession(agent.id) && policy?.mode === 'always') {
+      if (NON_RETRYABLE_ALWAYS_CODES.has(code)) return undefined
+      if (code === 'MALFORMED_RESPONSE') {
+        decided = undefined
+      } else {
+        let retries = alwaysRetries.get(agent)
+        if (retries?.turn !== turn || retries?.step !== step) {
+          retries = { turn, step, count: 0 }
+          alwaysRetries.set(agent, retries)
+        }
+        if (retries.count >= ALWAYS_RETRY_MAX) {
+          rt.warn(`Stopping retry loop for ${agent.id} after ${retries.count} attempts (turn ${turn}, step ${step}, code ${code ?? 'UNKNOWN'})`)
+          return undefined
+        }
+        retries.count += 1
+        decided = await next()
+      }
+    } else {
+      decided = await next()
+    }
+    // Let the provider retry first. Resume only the failed request, not the entire
+    // occurrence: earlier steps may already have run tools with side effects.
+    const scheduled = signal === undefined ? undefined : scheduledTurns.get(signal)
+    if (scheduled !== undefined && decided === undefined && !signal.aborted && policy?.mode !== 'always'
+      && (code === 'TRANSPORT' || code === 'SERVER') && scheduled.retries < SCHEDULED_REQUEST_RETRIES) {
+      const delay = retryDelayMs(policy, failure, scheduled.retries + 1, rt.config?.llmRetryBackoff, Math.random)
+      if (delay === undefined) return undefined
+      scheduled.retries += 1
+      return await waitRetryDelay(delay, AbortSignal.any([signal, lifetime.signal])) ? { kind: 'retry' } : undefined
+    }
+    if (code !== 'MALFORMED_RESPONSE' || signal?.aborted || !rt.isBotSession(agent.id)) return decided
+    // A retry policy may name MALFORMED_RESPONSE (DSH 0.2.2-rc.5 offers it as a choice), so
+    // dsh-llm-retry may retry first.
+    if (decided !== undefined) {
+      if (decided.kind === 'retry') askOneTool(agent, signal, failure)
+      return decided
+    }
     let retries = malformedRetries.get(agent)
     if (retries?.turn !== turn || retries?.step !== step) {
       retries = { turn, step, count: 0 }
       malformedRetries.set(agent, retries)
     }
-    const policy = payload.retryPolicy ?? retryPolicyOf(ctx, payload.provider)
-    if (code !== failure.code && dshRetries(policy, failure.code)) return undefined
+    // One retry budget: the DS Bot budget does not follow a DSH budget already spent on this
+    // failure, a Gemini stop's PI_AI_ERROR or a MALFORMED_RESPONSE that a normal policy names.
+    if (code !== failure.code && policy?.mode !== 'always' && dshRetries(policy, failure.code)) return undefined
+    if (code === failure.code && policy?.mode === 'normal' && dshRetries(policy, code)) return undefined
     if (!canRetryPolicy(policy, code, retries.count + 1)) return undefined
     retries.count += 1
     rt.warn(`Retrying malformed model response for ${agent.id} (turn ${turn}, step ${step}, retry ${retries.count}/${MALFORMED_RETRIES})`)
     if (!await waitRetryDelay(250, signal)) return undefined
-    if (signal !== undefined && failure.code === 'MALFORMED_RESPONSE' && failure.message?.startsWith('Tool call "')) {
-      singleToolRetries.set(signal, agent.id)
-    }
+    askOneTool(agent, signal, failure)
     return { kind: 'retry' }
   }, { prepend: true })
 
@@ -196,7 +273,7 @@ export function install(rt) {
   // only with the provider, which also drops the catalog cache.
   const reasoningCache = new Map()
   let syncedKey
-  const dropCatalog = () => { catalogCache = { at: 0, value: [] } }
+  const dropCatalog = () => { catalogCache = { at: 0, value: [] }; reasoningCache.clear() }
   // A key set or a sign-in may be the user's fix for a Bot's failed turn (turns.js); a
   // key removed or a sign-out is not. A provider added or removed changes whether a
   // Session's selection names a real adapter, so the team's models are applied again:
@@ -216,7 +293,6 @@ export function install(rt) {
   ctx.on?.('llm/adapters-updated', async () => {
     dropCatalog()
     syncedKey = undefined
-    reasoningCache.clear()
     await forgetChangedRefusals()
     syncAfterAdapters()
   })
@@ -1020,7 +1096,6 @@ export function install(rt) {
     selectedSessions.delete(id)
   })
 
-  const lifetime = new AbortController()
   ctx.effect?.(() => () => {
     closing = true
     lifetime.abort()

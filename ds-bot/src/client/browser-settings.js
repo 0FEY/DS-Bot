@@ -4,6 +4,7 @@ import { CheckIcon, PlusIcon } from './icons.js'
 import { Segmented, useMorph } from './motion.js'
 import { SelectMenu } from './select-menu.js'
 import { ImportCard, ImportMenu, useCookieImportFlow } from './cookie-import-ui.js'
+import { browserPaneMode } from './browser-plugin-mode.js'
 import { dateLocale, t } from './i18n.js'
 
 const ACTIONS = [['post', 'Post'], ['upload', 'Upload'], ['download', 'Download'], ['delete', 'Delete']]
@@ -30,6 +31,7 @@ function grantKinds(grant) {
 }
 
 export function BrowserPage({ roster, actions, run, Section, Row }) {
+  const readOnly = Boolean(roster?.readOnly)
   const bots = roster.bots ?? []
   const [botId, setBotId] = useState(bots[0]?.id ?? '')
   const [importBotIds, setImportBotIds] = useState(() => (bots[0] ? [bots[0].id] : []))
@@ -81,6 +83,7 @@ export function BrowserPage({ roster, actions, run, Section, Row }) {
     bot, grant, index, expired: expired(grant),
   })))
   const remove = (bot, index) => {
+    if (readOnly) return
     const next = (bot.browserGrants ?? []).filter((grant, position) => position !== index && !expired(grant))
     void run(actions.updateBot(bot.id, { browserGrants: next.length ? next : null }))
   }
@@ -117,19 +120,9 @@ export function BrowserPage({ roster, actions, run, Section, Row }) {
   }
 
   const addBtn = adding || bots.length === 0 ? null
-    : h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'data-tour': 'browser-allow', onClick: () => setAdding(true) }, h(PlusIcon), t('Allow action'))
-  const activeBrowserId = roster.plugins?.slots?.browser?.active ?? 'builtin:readonly'
-  const KNOWN_BROWSER_LABELS = {
-    'builtin:readonly': t('Read-only Browser'),
-    'builtin:refs': t('Playwright (Refs)'),
-    'builtin:script': t('Playwright (Script)'),
-    'builtin:task': t('Playwright (Task)'),
-    'dsh:dsh-ego-browser': 'Ego Lite Browser',
-    'mcp:playwright-mcp': 'Playwright MCP',
-    'mcp:chrome-devtools-mcp': 'Chrome DevTools MCP',
-  }
-  const activeBrowserLabel = KNOWN_BROWSER_LABELS[activeBrowserId]
-    ?? activeBrowserId.replace(/^(builtin|dsh|mcp|provider):/, '')
+    : h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'data-tour': 'browser-allow', disabled: readOnly, onClick: () => { if (!readOnly) setAdding(true) } }, h(PlusIcon), t('Allow action'))
+  const paneMode = browserPaneMode(roster.plugins?.slots?.browser)
+  const activeBrowserLabel = paneMode.isExternal ? `${paneMode.activeLabel} · ${t('External window')}` : paneMode.activeLabel
 
   return h('div', { className: 'bt-browser-settings' },
     h(Section, null,
@@ -155,7 +148,7 @@ export function BrowserPage({ roster, actions, run, Section, Row }) {
             ? h('button', {
               type: 'button',
               className: 'bt-browser-import-targets-btn',
-              disabled: importFlow.busy,
+              disabled: readOnly || importFlow.busy,
               onClick: toggleAllImportBots,
             }, allImportBotsSelected ? t('Clear') : t('Select all'))
             : null),
@@ -168,7 +161,7 @@ export function BrowserPage({ roster, actions, run, Section, Row }) {
               role: 'checkbox',
               className: 'bt-browser-import-chip',
               'aria-checked': checked,
-              disabled: importFlow.busy,
+              disabled: readOnly || importFlow.busy,
               onClick: () => toggleImportBot(bot.id),
             },
             h(BotAvatar, { bot, size: 20, badge: false, live: false }),
@@ -181,7 +174,7 @@ export function BrowserPage({ roster, actions, run, Section, Row }) {
             sources: importFlow.sources,
             lastSourceId: importFlow.lastSourceId,
             loading: importFlow.loadingSources,
-            busy: importFlow.busy || selectedImportBotIds.length === 0,
+            busy: readOnly || importFlow.busy || selectedImportBotIds.length === 0,
             canPaste: Boolean(imports.paste),
             inline: true,
             onFile: importFlow.pickFile,
@@ -190,8 +183,8 @@ export function BrowserPage({ roster, actions, run, Section, Row }) {
           })
           : h(ImportCard, {
             flow: importFlow.flow,
-            busy: importFlow.busy,
-            canApply: selectedImportBotIds.length > 0,
+            busy: readOnly || importFlow.busy,
+            canApply: !readOnly && selectedImportBotIds.length > 0,
             imports,
             inline: true,
             onApply: importFlow.applyImport,
@@ -267,7 +260,7 @@ export function BrowserPage({ roster, actions, run, Section, Row }) {
           h('div', { className: 'bt-browser-grant-kinds' }, grantKinds(grant).map(label => h('span', { key: label, className: 'bt-chip' }, label))),
           h('span', { className: 'bt-set-hint' }, grantTime(grant))),
         h('button', {
-          type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => remove(bot, index),
+          type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly, onClick: () => remove(bot, index),
           'aria-label': t('Remove grant'),
         }, t('Remove grant'))))))
 }
