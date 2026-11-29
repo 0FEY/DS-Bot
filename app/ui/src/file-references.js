@@ -343,7 +343,8 @@ const CJK_PUNCT_RE = /[，。、；：！？（）【】《》〈〉「」『』
 const MAX_CUT_TOKEN = 1024
 const URL_SCHEME_CHAR_RE = /[A-Za-z0-9+.-]/
 const URL_END_RE = /[\s"`<>]/
-const SCHEME_RELATIVE_URL_RE = /(^|[\s"'`<>(（「『【《〈])\/\/(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g
+// `//host.tld` not preceded by a path character, so `a//b.c` inside a real path is not a URL.
+const SCHEME_RELATIVE_URL_RE = /(^|[^A-Za-z0-9._~%/\\:@-])\/\/(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g
 const URL_CLOSERS = { "'": "'", '(': ')', '（': '）', '「': '」', '『': '』', '【': '】', '《': '》', '〈': '〉' }
 
 // Spans of `scheme://…` and scheme-relative `//host.tld…` up to whitespace, `"`, a backtick, `<`/`>`, or the
