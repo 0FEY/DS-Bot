@@ -2352,6 +2352,39 @@ test('OpenCode does not reuse unselected model thinking levels in another worksp
   assert.deepEqual(secondModel.reasoning?.efforts.map(effort => effort.id), ['low', 'medium', 'high', 'max'])
 })
 
+test('OpenCode retries a model probe discarded after a workspace race', async (t) => {
+  const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const adapter = makeAdapter({ cwdFor: async () => first, acpArgs: ['--opencode-thoughts'] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(first, { recursive: true, force: true })
+    rmSync(second, { recursive: true, force: true })
+  })
+  const provider = 'local-opencode'
+  await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider })))
+  const { engine, engineSession } = adapter.live.get('s1')
+  const listed = engine.discoveredModels(engineSession)
+  const add = engine.probeWorkers.add.bind(engine.probeWorkers)
+  let race = true
+  t.mock.method(engine.probeWorkers, 'add', worker => {
+    if (race) {
+      race = false
+      const probe = worker.probeOnOwnPeer.bind(worker)
+      t.mock.method(worker, 'probeOnOwnPeer', async args => {
+        const reply = await probe(args)
+        adapter.recordDiscoveredModels(provider, listed, { cwd: second })
+        adapter.recordDiscoveredModels(provider, listed, { cwd: first })
+        return reply
+      })
+    }
+    return add(worker)
+  })
+  await adapter.resolveModel(provider, 'fake-large')
+  const model = await adapter.resolveModel(provider, 'fake-large')
+  assert.deepEqual(model.reasoning?.efforts.map(effort => effort.id), ['low', 'high', 'max'])
+})
+
 test('OpenCode probes an uninspected model after the catalog probe times out', async (t) => {
   const adapter = makeAdapter({ acpArgs: ['--opencode-thoughts', '--opencode-probe-timeout'] })
   t.after(() => adapter.dispose())

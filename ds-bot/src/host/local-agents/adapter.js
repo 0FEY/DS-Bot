@@ -275,8 +275,10 @@ export class LocalAgentAdapter extends LlmAdapter {
     const cwd = workspace ?? this.deps.probeCwd()
     this.activeProbes.add(token)
     try {
-      const models = await engine.listModels({ cwd, mcp: undefined, workspace, target })
-      this.recordDiscoveredModels(route, models, { epoch })
+      const publishModels = models => this.recordDiscoveredModels(route, models, { epoch })
+      const scoped = this.specOf(route)?.modelScopedThoughtLevels
+      const models = await engine.listModels({ cwd, mcp: undefined, workspace, target, publishModels: scoped ? publishModels : undefined })
+      if (!scoped) publishModels(models)
     } catch { /* the menu still has the CLI's default */ } finally {
       this.activeProbes.delete(token)
       if (!this.engineInUse(engine, token)) await engine.close?.({ forceKillAfterMs: PROBE_FORCE_KILL_AFTER_MS }).catch(() => {})

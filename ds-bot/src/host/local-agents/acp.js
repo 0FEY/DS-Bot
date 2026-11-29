@@ -1027,9 +1027,9 @@ export class AcpEngine {
   }
 
   // Models (and per-model thinking levels) the agent advertises on a probe session.
-  async listModels({ cwd, mcp, workspace, target }) {
+  async listModels({ cwd, mcp, workspace, target, publishModels }) {
     const epoch = this.catalogEpoch()
-    const fresherModels = () => this.modelsFromListing({ configOptions: this.listed.configOptions, models: { availableModels: this.listed.models } }, workspace)
+    const fresherModels = modelThoughtOptions => this.modelsFromListing({ configOptions: this.listed.configOptions, models: { availableModels: this.listed.models }, modelThoughtOptions }, workspace)
     if (this.engine.cwdPerProcess) {
       const live = this.activeWorker()
       if (live !== undefined) {
@@ -1098,13 +1098,13 @@ export class AcpEngine {
       const probe = await temp.probeOnOwnPeer({ cwd, mcp, probe: true, target, previousThoughtOptions })
       probe.modelThoughtWorkspace = workspace
       const stale = !this.catalogEpochMatches(epoch)
-      this.remember(probe, { epoch })
-      if (!stale) {
-        this.caps.image = temp.caps.image
-        return this.modelsFromListing(probe)
+      const fresher = stale ? fresherModels(probe.modelThoughtOptions) : []
+      const models = fresher.length > 0 ? fresher : this.modelsFromListing(probe)
+      if (publishModels?.(models) !== false) {
+        this.remember(probe, { epoch })
+        if (!stale) this.caps.image = temp.caps.image
       }
-      const fresher = fresherModels()
-      return fresher.length > 0 ? fresher : this.modelsFromListing(probe)
+      return models
     } finally {
       this.probeWorkers.delete(temp)
       await temp.close({ forceKillAfterMs: PROBE_FORCE_KILL_AFTER_MS }).catch(() => {})
