@@ -496,7 +496,7 @@ const replacePathRoot = (text, root, label) => {
   return out
 }
 
-export function cleanText(text, { redact = value => value, home = homedir(), maxLength = TEXT_MAX, paths = [], replacements = [], strictNames = false } = {}) {
+export function cleanText(text, { redact = value => value, home = homedir(), maxLength = TEXT_MAX, paths = [], replacements = [], strictNames = false, redactPaths = true } = {}) {
   let out = redactSecretsForLog(redact(String(text ?? '')))
   for (const [pattern, replacement] of CREDENTIALS) out = out.replace(pattern, replacement)
   out = out.replace(URL_USERINFO, '$1[hidden]@')
@@ -520,9 +520,11 @@ export function cleanText(text, { redact = value => value, home = homedir(), max
   // Paths go first: a private name inside a directory must not break exact root
   // matching, and the placeholders produced here are atomic for the name pass below.
   for (const [root, label] of roots) out = replacePathRoot(out, root, label)
-  const pathLabels = new Set(roots.map(([, label]) => label).filter(label => label.startsWith('[') && label.endsWith(']')))
-  out = redactFileUris(out, pathLabels)
-  out = redactAbsolutePaths(out)
+  if (redactPaths) {
+    const pathLabels = new Set(roots.map(([, label]) => label).filter(label => label.startsWith('[') && label.endsWith(']')))
+    out = redactFileUris(out, pathLabels)
+    out = redactAbsolutePaths(out)
+  }
   out = replaceNamed(out, named, { strictNames })
   return Number.isFinite(maxLength) && out.length > maxLength ? `${out.slice(0, maxLength)}…` : out
 }

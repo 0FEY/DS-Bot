@@ -212,7 +212,8 @@ test('P0-3: team empty-topic bypass blocked, change.group restricted to admin/Ma
   await reviewed(call)
   assert.doesNotMatch(read('groups', 'r2', 'MEMORY.md'), /Unauthorized non-admin group write/)
   assert.match(read('groups', 'r1', 'MEMORY.md'), /Authorized admin group write/)
-  assert.ok(warnings.some(line => line.includes('cannot route notes to a group named "Ops"')))
+  // r2 ("Ops") has private Bot b2 as a member, so host diagnostic warnings redact its group name.
+  assert.ok(warnings.some(line => line.includes('cannot route notes to a group named "[private group]"')))
 
   // Defense-in-depth: writeDenied blocks Main Bot writing directly to private Bot b2 even outside privacy.js hook.
   await assert.rejects(

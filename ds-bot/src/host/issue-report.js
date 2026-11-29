@@ -64,8 +64,8 @@ export function install(rt) {
       if (!inOwnChat(sessionId)) return 'Prepare a DS Bot report in your own chat so the user can review it there.'
       await rt.loadSecrets()
       const clean = value => {
-        let text = cleanText(value, { redact: rt.redactSecrets })
-        for (const home of [rt.dshHome, rt.home]) text = cleanText(text, { home })
+        let text = cleanText(value, { redact: rt.redactSecrets, redactPaths: false })
+        for (const home of [rt.dshHome, rt.home]) text = cleanText(text, { home, redactPaths: false })
         return text.replace(WINDOWS_HOME, windowsHomeMarker).replace(UNIX_HOME, homeMarker).replace(/\r\n?/g, '\n').trim()
       }
       const title = clean(args.title).replace(/\s+/g, ' ')
