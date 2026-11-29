@@ -94,9 +94,9 @@ function hostSchedule() {
         tasks.delete(request.id)
         return { id: request.id, deleted: true }
       }
-      const { active, target } = request.patch
+      const { active, target, timing } = request.patch
       const effectiveTarget = target ?? task.target
-      if ((target !== undefined || active === true) && effectiveTarget.kind === 'session' && archived.has(effectiveTarget.sessionId)) {
+      if ((target !== undefined || timing !== undefined || active === true) && effectiveTarget.kind === 'session' && archived.has(effectiveTarget.sessionId)) {
         throw new ScheduleInputError('invalid_rule', `target Session "${effectiveTarget.sessionId}" is archived.`)
       }
       if (active === true) {
@@ -799,11 +799,12 @@ test('on DSH 0.2.2 schedule_edit fields that change nothing are never written, s
     })()
   }
 
-  // 1) A pure no-op rewrite (the exact migration pattern of #2373): same title, same prompt,
-  //    same rrule, same target — must not reach the service at all. (active is deliberately
-  //    left out: active:true is never a no-op, see the regression tests below.)
+  // 1) A pure no-op rewrite (the exact migration pattern of #2373): same title, same prompt
+  //    — must not reach the service at all. Timing and target are deliberately left out:
+  //    they are NEVER no-ops, see the regression tests below. (active is deliberately
+  //    left out too: active:true is never a no-op, see the regression tests below.)
   const before = schedule.edits.length
-  const noop = await run({ id: "own", action: "update", title: "Mine", prompt: "do it", rrule: "DTSTART:20300101T000000Z\nRRULE:FREQ=DAILY", target: "this_session" })
+  const noop = await run({ id: "own", action: "update", title: "Mine", prompt: "do it" })
   assert.equal(noop.isError, false)
   // The cached answer must be the exact ModelTask shape DSH's own edit returns: identity,
   // timing with its localized rendering, target, status and revision — never a tautology.
@@ -939,6 +940,68 @@ test('on DSH 0.2.2 active:true on an already-active task is never a no-op: it re
     'not_future must propagate to the caller',
   )
   assert.equal(schedule.edits.length, before + 2, 'the rejected active:true also reached the real service')
+})
+
+test('on DSH 0.2.2 same-value timing or target updates are never no-ops: they reach DSH and propagate its target validation', async (t) => {
+  const schedule = hostSchedule()
+  const { ctx, home, rt } = setup({ schedule })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  schedule.tasks.set('timed', {
+    record: { id: 'timed', kind: 'rrule', title: 'Mine', prompt: 'do it', scheduledAt: '2030-01-01T00:00:00.000Z', rrule: 'DTSTART:20300101T000000Z\nRRULE:FREQ=DAILY' },
+    target: { kind: 'session', sessionId: 'w2' }, status: 'active', updatedAt: '2026-01-01T00:00:00.000Z',
+  })
+  schedule.tasks.set('archived-target', {
+    record: { id: 'archived-target', kind: 'rrule', title: 'Held', prompt: 'x', scheduledAt: '2030-01-01T00:00:00.000Z', rrule: 'DTSTART:20300101T000000Z\nRRULE:FREQ=DAILY' },
+    target: { kind: 'session', sessionId: 'w2' }, status: 'active', updatedAt: '2026-01-01T00:00:00.000Z',
+  })
+  const run = (args, sessionId = 'w2') => {
+    const exec = { name: 'schedule_edit', arguments: args, agent: { id: sessionId, session: { id: sessionId, header: {} }, ctx: { get: () => undefined } } }
+    return ctx.listeners.get('tools/execute').reduceRight((next, gate) => () => gate(exec, next), async () => {
+      const patch = {
+        ...(exec.arguments.title === undefined ? {} : { title: exec.arguments.title }),
+        ...(exec.arguments.prompt === undefined ? {} : { prompt: exec.arguments.prompt }),
+        ...(exec.arguments.rrule === undefined ? {} : { timing: { kind: 'rrule', rrule: exec.arguments.rrule } }),
+        ...(exec.arguments.target === undefined ? {} : { target: exec.arguments.target === 'this_session' ? { kind: 'session', sessionId } : { kind: exec.arguments.target } }),
+        ...(exec.arguments.active === undefined ? {} : { active: exec.arguments.active }),
+      }
+      const result = await schedule.edit({ id: exec.arguments.id, action: exec.arguments.action, patch })
+      return { isError: false, value: result }
+    })()
+  }
+  const before = schedule.edits.length
+
+  // 1) A same-value rrule echo ALWAYS reaches the real service: DSH re-arms the recurrence
+  //    and validates the target on any explicit timing update, so nothing about it can be
+  //    answered from cache.
+  const echoed = await run({ id: 'timed', action: 'update', rrule: 'DTSTART:20300101T000000Z\nRRULE:FREQ=DAILY' })
+  assert.equal(echoed.isError, false)
+  assert.equal(schedule.edits.length, before + 1, 'a same-value rrule reaches schedule.edit')
+  assert.deepEqual(schedule.edits.at(-1).patch.timing, { kind: 'rrule', rrule: 'DTSTART:20300101T000000Z\nRRULE:FREQ=DAILY' }, 'the timing passes through untouched')
+
+  // 2) A same-value `this_session` target reaches the real service too: DSH re-validates
+  //    the destination on any explicit target update.
+  const sameTarget = await run({ id: 'timed', action: 'update', target: 'this_session' })
+  assert.equal(sameTarget.isError, false)
+  assert.equal(schedule.edits.length, before + 2, 'a same-value this_session target reaches schedule.edit')
+  assert.deepEqual(schedule.edits.at(-1).patch.target, { kind: 'session', sessionId: 'w2' }, 'the resolved target passes through untouched')
+
+  // 3) The validation must actually propagate: once the target Session is archived in DSH,
+  //    even a write that changes NOTHING (the exact same rrule) is rejected as
+  //    target-archived instead of being answered with a cached success.
+  schedule.archived.add('w2')
+  await assert.rejects(
+    () => run({ id: 'archived-target', action: 'update', rrule: 'DTSTART:20300101T000000Z\nRRULE:FREQ=DAILY' }),
+    error => error?.code === 'invalid_rule' || /is archived/i.test(error?.message ?? ''),
+    'DSH’s target-archived rejection must propagate for a same-value timing update',
+  )
+  assert.equal(schedule.edits.length, before + 3, 'the rejected same-value timing update also reached the real service')
+  await assert.rejects(
+    () => run({ id: 'archived-target', action: 'update', target: 'this_session' }),
+    error => error?.code === 'invalid_rule' || /is archived/i.test(error?.message ?? ''),
+    'DSH’s target-archived rejection must propagate for a same-value target update',
+  )
+  assert.equal(schedule.edits.length, before + 4, 'the rejected same-value target update also reached the real service')
 })
 
 test('[SCHEDULE CHANGE] notices for the same task coalesce to the newest one in the pending inbox', async (t) => {

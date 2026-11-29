@@ -640,6 +640,15 @@ export function install(rt) {
     // changes — even when every field it passed already matches the current record.
     if (args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== (entry.updatedAt ?? null)) return next()
 
+    // Explicit timing (`rrule`, and any other timing selector) or `target` fields are NEVER
+    // no-ops, even when their value matches the stored record: DSH validates the target
+    // Session on ANY explicit timing or target update (an archived target session must be
+    // rejected even if nothing about the timing or destination would change), and a timing
+    // re-arm recomputes the next occurrence. Only `title`, `prompt` and the `active:false`
+    // pause of an already-paused task can ever be answered from cache.
+    const TIMING_OR_TARGET_FIELDS = ['rrule', 'at', 'every', 'cron', 'timezone', 'timing', 'target']
+    if (TIMING_OR_TARGET_FIELDS.some(field => args[field] !== undefined)) return next()
+
     // A field counts as "same as stored" only toward the pure no-op decision below. The
     // fields themselves are NEVER rewritten: without `expectedUpdatedAt` the caller's lock
     // is unguarded, so this catalog snapshot can already be stale the moment it is read.
@@ -649,17 +658,6 @@ export function install(rt) {
     const same = (field) => {
       if (field === 'title') return typeof args.title === 'string' && args.title.trim() === entry.title
       if (field === 'prompt') return typeof args.prompt === 'string' && args.prompt.trim() === entry.prompt
-      // Only an exact canonical rrule echo counts as unchanged: RRULE parsing canonicalizes,
-      // so anything uncertain counts as a real change rather than being misjudged.
-      if (field === 'rrule') return typeof args.rrule === 'string' && entry.kind === 'rrule' && args.rrule === entry.rrule
-      if (field === 'target') {
-        // `this_session` resolves to the caller's own Session; `new`/`new_once` always carry
-        // fresh creation settings, so only the resolvable form is ever same-valued.
-        if (args.target !== 'this_session') return false
-        const callerSession = exec.agent?.session?.id ?? exec.agent?.id
-        return typeof callerSession === 'string' && callerSession !== ''
-          && entry.target?.kind === 'session' && entry.target.sessionId === callerSession
-      }
       if (field === 'active') {
         // active:true is NEVER a no-op, even on an already-active task: DSH validates the
         // target and recomputes the next fire time (and answers not_future when a one-time
@@ -669,7 +667,7 @@ export function install(rt) {
       }
       return false
     }
-    const fields = ['title', 'prompt', 'rrule', 'target', 'active'].filter(field => args[field] !== undefined)
+    const fields = ['title', 'prompt', 'active'].filter(field => args[field] !== undefined)
     if (fields.length === 0) return next()
     const anyChanging = fields.some(field => !same(field))
     if (anyChanging) return next()

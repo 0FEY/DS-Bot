@@ -13,7 +13,7 @@ import { after, test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
 import { openCoordinationDb } from '../src/host/coordination-db.js'
-import { fakeContext } from './fake-ctx.js'
+import { fakeAttachments, fakeContext } from './fake-ctx.js'
 
 const tempHomes = []
 after(() => {
@@ -56,7 +56,7 @@ const seedTeam = (over = {}) => ({
   ...over,
 })
 
-function startHost(t, { home: existingHome, team, inflight, agentSetup, logs = new Map() } = {}) {
+function startHost(t, { home: existingHome, team, inflight, agentSetup, attachments, logs = new Map() } = {}) {
   const ownsHome = existingHome === undefined
   const home = existingHome ?? mkdtempSync(join(tmpdir(), 'ds-bot-orphan-works-'))
   if (team !== undefined) writeFileSync(join(home, 'state.json'), JSON.stringify(team))
@@ -127,7 +127,11 @@ function startHost(t, { home: existingHome, team, inflight, agentSetup, logs = n
     sessions: { flush: async () => {} },
   })
   const origGet = ctx.get
-  ctx.get = key => (key === 'agents' ? agents : origGet(key))
+  ctx.get = key => {
+    if (key === 'agents') return agents
+    if (key === 'attachments' && attachments !== undefined) return attachments
+    return origGet(key)
+  }
 
   const rt = createRuntime(ctx, { home })
   let seq = 0
@@ -1239,4 +1243,213 @@ test('top-level child work with D2 completed log wakes waiting_work background t
   assert.equal(taskDeliveries.length, 1, 'waiting_work background task woken with recovered reply')
   assert.match(textOf(taskDeliveries[0][1].content), /Recovered background audit answer\./)
   assert.equal(host2.agentOf('dm-a').calls.length, 0, 'foreground chat is not spammed')
+})
+
+test('a caller-repair failure rolls the whole empty-shell drop back atomically instead of committing a partial settle', async (t) => {
+  const home = tempHome('ds-bot-shell-repair-rollback-')
+
+  seedCoord(home, (db) => {
+    db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'dm-a' })
+    db.ensureForegroundWork({ botId: 'b', workId: 'fg:b', logicalAddress: 'foreground:b', sessionId: 'dm-b' })
+    // A bare shell whose caller genuinely waits on it: the drop's transaction settles the
+    // child AND un-starves the caller atomically, so a repair failure must erase both.
+    db.createWork({
+      workId: 'ex-repair-shell', botId: 'b', kind: 'task', logicalAddress: 'task:ex-repair-shell',
+      status: 'waiting', parentWorkId: 'fg:a', sessionId: 'dm-b',
+    })
+    db.createCall({
+      callId: 'c_ex-repair-shell', parentWorkId: 'fg:a', childWorkId: 'ex-repair-shell',
+      callerBotId: 'a', calleeBotId: 'b', returnAddress: 'foreground:a',
+    })
+    db.parkWaiting('fg:a')
+  })
+
+  const host = startHost(t, { home, team: seedTeam() })
+  // Fault injection: the caller repair itself fails mid-transaction. The repair error must
+  // propagate out of the shell drop so SQLite rolls the settle, the wait close and the
+  // repair back together — committing the child as `stopped` while the caller stays
+  // `waiting` with zero open waits is exactly the permanent deadlock this guards.
+  // (`refreshCoordDb` would replace the handle at adopt time, so it is stubbed for this
+  // host only — the database file and its handle are exactly the same either way.)
+  const realDb = host.rt.coordDb
+  host.rt.refreshCoordDb = () => realDb
+  const realUnstarve = realDb.unstarveWaitingWork.bind(realDb)
+  let injected = 0
+  host.rt.coordDb = new Proxy(realDb, {
+    get(target, prop) {
+      if (prop === 'unstarveWaitingWork') {
+        return (workId, options) => {
+          if (options?.reason === 'empty_shell_dropped') {
+            injected += 1
+            throw Object.assign(new Error('injected repair failure'), { code: 'coordination/injected' })
+          }
+          return realUnstarve(workId, options)
+        }
+      }
+      const value = target[prop]
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  await host.rt.adoptLiveWork()
+  await realDelay(300)
+
+  assert.ok(injected > 0, 'the fault injection fired inside the shell drop')
+  // Nothing committed: the child is not settled, its call and the caller's wait stay open,
+  // and the caller keeps waiting on it — the whole transaction rolled back atomically.
+  const shell = realDb.getWork('ex-repair-shell')
+  assert.ok(shell !== undefined && !['done', 'failed', 'stopped'].includes(shell.status), `a failed caller repair must roll the settle back, got ${shell?.status}`)
+  assert.equal(realDb.getCall('c_ex-repair-shell')?.status, 'open', 'the caller’s call stays open')
+  assert.equal(realDb.listWaits({ workId: 'fg:a', status: 'open' }).length, 1, 'the caller’s wait stays open')
+  // Nothing about the caller or the call half-committed: the only legitimate aftermath is
+  // the startup invariant sweep re-deriving a repair for the still-open chain (it may
+  // requeue the surviving shell so the delegation can finish upstream — the exact behavior
+  // a pre-atomic-drop crash database heals with). What must NEVER happen is the partial
+  // state itself: a `stopped` child beside a `waiting` caller with zero open waits.
+  const callers = realDb.getWork('fg:a')
+  assert.ok(callers !== undefined, 'the caller survives')
+  if (callers.status === 'waiting') {
+    assert.ok(realDb.listWaits({ workId: 'fg:a', status: 'open' }).length > 0, 'a waiting caller always waits on something — never starved by a partial commit')
+  }
+})
+
+test('an open user_question beyond the first 20 closed waits protects a work from the empty-shell sweep', async (t) => {
+  const home = tempHome('ds-bot-shell-wait-window-')
+
+  seedCoord(home, (db) => {
+    db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'dm-a' })
+    db.ensureForegroundWork({ botId: 'b', workId: 'fg:b', logicalAddress: 'foreground:b', sessionId: 'dm-b' })
+    // The work is bare EXCEPT for one open user_question — but that question sits behind
+    // 20 already-cancelled waits. Any scan limited to the first rows sees only `call`-like
+    // bookkeeping and the question beyond the cutoff, misjudging live engagement as a bare
+    // shell: the work would be dropped and the user's question cancelled silently.
+    db.createWork({
+      workId: 'ex-question-shell', botId: 'b', kind: 'task', logicalAddress: 'task:ex-question-shell',
+      status: 'waiting', parentWorkId: 'fg:a', sessionId: 'dm-b',
+    })
+    db.createCall({
+      callId: 'c_ex-question-shell', parentWorkId: 'fg:a', childWorkId: 'ex-question-shell',
+      callerBotId: 'a', calleeBotId: 'b', returnAddress: 'foreground:a',
+    })
+    db.parkWaiting('ex-question-shell')
+    for (let i = 0; i < 20; i += 1) {
+      const waitId = `wt_closed_${i}`
+      db.addWait({ waitId, workId: 'ex-question-shell', kind: 'user_question', targetId: `question:closed-${i}` })
+      db.resolveWait({ waitId, status: 'cancelled', resolution: { reason: 'superseded' }, wake: false })
+    }
+    db.addWait({
+      waitId: 'wt_live_question',
+      workId: 'ex-question-shell',
+      kind: 'user_question',
+      targetId: 'question:live-21',
+      meta: { question: 'Which format should the report use?' },
+    })
+  })
+
+  const host = startHost(t, { home, team: seedTeam() })
+  await host.rt.adoptLiveWork()
+  await realDelay(250)
+
+  const work = host.rt.coordDb.getWork('ex-question-shell')
+  assert.ok(work !== undefined && !['done', 'failed', 'stopped'].includes(work.status), `a work with an open question must survive the sweep, got ${work?.status}`)
+  assert.equal(host.rt.coordDb.listWaits({ workId: 'ex-question-shell', status: 'open' }).some(wait => wait.kind === 'user_question' && wait.targetId === 'question:live-21'), true, 'the open question is never cancelled behind a row cutoff')
+  assert.equal(host.rt.coordDb.getCall('c_ex-question-shell')?.status, 'open', 'the caller’s call stays open')
+})
+
+test('a delivered reply mark missing after a settle-time crash is reconciled on the next boot', async (t) => {
+  const home = tempHome('ds-bot-ledger-reconcile-')
+  const ledger = join(home, 'ledger')
+  mkdirSync(ledger)
+  writeFileSync(join(ledger, 'pair-b-c.jsonl'), JSON.stringify({ id: 'reply-reconcile', from: 'b', to: 'c', role: 'reply', replyTo: 'ex-reconcile', text: 'Reconciled answer from Writer.' }) + '\n')
+
+  const team = seedTeam({
+    works: {
+      'ex-reconcile': { from: 'c', to: 'b', at: 1002, open: [], results: [] },
+    },
+  })
+  // First boot: the migration imports the delegation and the replay settles it as done —
+  // the exact moment the v2 crash window opens (SQLite durable, ledger mark pending).
+  const host1 = startHost(t, { home, team })
+  await host1.rt.adoptLiveWork()
+  assert.equal(host1.rt.coordDb.getWork('handoff:ex-reconcile')?.status, 'done', 'boot 1 replays and settles the delegation')
+  // Consume the delivered turn so boot 2 has nothing left to redeliver: an unconsumed
+  // in-flight delivery legitimately redelivers at-least-once and is NOT re-delivery.
+  await settle(() => host1.agentOf('dm-c').calls.some(([kind]) => kind === 'followup'), 2000, 'boot 1 delivers the replayed reply')
+  const deliveredMsg = host1.agentOf('dm-c').calls.find(([kind]) => kind === 'followup')[1]
+  host1.emit('dm-c', 'turn/start', { turn: 2 })
+  host1.emit('dm-c', 'user/message', { content: deliveredMsg.content, source: deliveredMsg.source })
+  host1.emit('dm-c', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await realDelay(100)
+  await host1.ctx.dispose()
+
+  // The ledger mark DID land on boot 1. Rewriting the book without its delivered record
+  // simulates the crash between the SQLite settle and the ledger flush byte-for-byte.
+  {
+    const bookPath = join(ledger, 'pair-b-c.jsonl')
+    const lines = readFileSync(bookPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.ok(lines.some(record => record.event === 'delivered' && record.id === 'reply-reconcile'), 'boot 1 confirms the replayed reply')
+    writeFileSync(bookPath, lines.filter(record => record.event !== 'delivered').map(line => JSON.stringify(line)).join('\n') + '\n')
+  }
+
+  // Second boot: the migration is long done and the work is already terminal, so the
+  // active-work replay never looks at it again. Without reconciliation the unconfirmed
+  // ledger entry would disagree with reality forever.
+  const host2 = startHost(t, { home, team: seedTeam() })
+  await host2.rt.adoptLiveWork()
+  await realDelay(300)
+
+  const ledgerLines = readFileSync(join(ledger, 'pair-b-c.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.ok(ledgerLines.some(record => record.event === 'delivered' && record.id === 'reply-reconcile'), 'the missing delivered mark is written on the next boot')
+  assert.equal(host2.rt.undeliveredReplyOf?.('b', 'c', 'ex-reconcile'), undefined, 'the reconciled reply reads as delivered')
+  // Reconciliation only confirms bookkeeping: nothing is re-settled or re-delivered.
+  assert.equal(host2.rt.coordDb.getWork('handoff:ex-reconcile')?.status, 'done', 'the already-settled work stays exactly as it was')
+  assert.equal(host2.agentOf('dm-c').calls.length, 0, 'reconciliation never re-delivers the reply')
+  assert.equal(host2.agentOf('dm-b').calls.length, 0)
+})
+
+test('a legacy long reply replays its file attachments intact instead of dropping them', async (t) => {
+  const home = tempHome('ds-bot-ledger-long-replay-')
+  const ledger = join(home, 'ledger')
+  mkdirSync(ledger)
+  const attachments = fakeAttachments()
+  // A long legacy reply: the ledger `text` is only the preview telling the caller to read
+  // the attachment, whose ref sits in `files`. Replaying just the text would deliver a
+  // truncated preview as if it were the whole answer.
+  const wholeBody = `The long answer from Writer.\n${'Detailed analysis. '.repeat(400)}`
+  const file = await attachments.saveFile({ data: new TextEncoder().encode(wholeBody), name: 'Answer from Writer.txt' })
+  const preview = `[A long message: ${wholeBody.length} characters. Its start is below; all of it is in the attached file. Read the file before you act on it.]\n${wholeBody.slice(0, 1000)}…`
+  writeFileSync(join(ledger, 'pair-b-c.jsonl'), JSON.stringify({
+    id: 'reply-long', from: 'b', to: 'c', role: 'reply', replyTo: 'ex-long-replay',
+    text: preview, length: wholeBody.length, files: [file],
+  }) + '\n')
+
+  const team = seedTeam({
+    works: {
+      'ex-long-replay': { from: 'c', to: 'b', at: 1002, open: [], results: [] },
+    },
+  })
+  const host = startHost(t, { home, team, attachments })
+  await host.rt.adoptLiveWork()
+
+  const db = host.rt.coordDb
+  assert.equal(db.getWork('handoff:ex-long-replay')?.status, 'done', 'the undelivered long reply completes its delegation on startup')
+  // The result payload carries the attachments exactly as the live delivery path does.
+  const resultMsg = db.listInbox('fg:c').find(msg => msg.kind === 'result' && msg.bodyPreview?.includes('A long message'))
+  assert.ok(resultMsg !== undefined, 'the reply lands in the caller’s inbox')
+  assert.deepEqual(resultMsg.payload?.files, [file], 'the file attachments ride the result payload intact')
+  assert.equal(resultMsg.payload?.length, wholeBody.length, 'the original length is preserved')
+
+  // The caller wakes and the dispatch message carries the file content blocks — the
+  // attachment survives end to end, not just in bookkeeping.
+  await settle(() => host.agentOf('dm-c').calls.some(([kind]) => kind === 'followup'), 2000, 'the caller must wake for the replayed reply')
+  const replayMsg = host.agentOf('dm-c').calls.find(([kind]) => kind === 'followup')[1]
+  const fileBlocks = (Array.isArray(replayMsg.content) ? replayMsg.content : []).filter(block => block?.type === 'file')
+  assert.deepEqual(fileBlocks.map(block => block.attachment), [file], 'the caller receives the attachment intact')
+  assert.match(textOf(replayMsg.content), /A long message/, 'the preview text is delivered with it')
+
+  // And the file content itself is the WHOLE reply, readable back through the attachment.
+  const decoder = new TextDecoder()
+  let readBack = ''
+  for await (const chunk of attachments.readFileStream(file)) readBack += decoder.decode(chunk, { stream: true })
+  readBack += decoder.decode()
+  assert.equal(readBack, wholeBody, 'the attachment holds the complete long reply')
 })

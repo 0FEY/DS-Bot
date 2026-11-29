@@ -192,7 +192,9 @@ export function install(rt) {
       if (coordDb.listWaits({ targetWorkId: work.workId, kind: 'ask', status: 'open', limit: 1 }).length > 0) return false
       // Every non-call wait of its own (an ask it asked, a question, an approval, a secret)
       // is genuine engagement; call waits are caller-side bookkeeping decided relationally.
-      if (coordDb.listWaits({ workId: work.workId, status: 'open', limit: 20 }).some(wait => wait.kind !== 'call')) return false
+      // The scan is unbounded: a truncated window can leave an open question or approval
+      // beyond the cutoff invisible, dropping live engagement as if it were a bare shell.
+      if (coordDb.listWaits({ workId: work.workId, status: 'open', limit: null }).some(wait => wait.kind !== 'call')) return false
     } catch {
       return false
     }
@@ -331,12 +333,12 @@ export function install(rt) {
   // upstream when it is itself a delegation, or yielded back to `idle` when a foreground
   // work truly has nothing pending. A foreground work must never ghost-dispatch over a
   // shell that carried nothing, and nothing may sit in `waiting` with zero open waits.
+  // The repair must NEVER swallow its own failure: `dropEmptyShell` runs the settle and
+  // this repair in ONE SQLite transaction, so a repair error must propagate and roll the
+  // whole drop back atomically. Swallowing it once committed the child as `stopped` while
+  // its caller stayed `waiting` with zero open waits — a silent permanent deadlock.
   const unstarveCaller = (coordDb, workId) => {
-    try {
-      coordDb.unstarveWaitingWork(workId, { reason: 'empty_shell_dropped' })
-    } catch (error) {
-      rt.warn?.('ds-bot: un-starving caller %s failed: %s', workId, error?.message ?? error)
-    }
+    coordDb.unstarveWaitingWork(workId, { reason: 'empty_shell_dropped' })
   }
 
   // Silently retire one empty shell: the call closes without waking or notifying anyone,
@@ -381,10 +383,33 @@ export function install(rt) {
   const replayUndeliveredLegacyReplies = async (coordDb) => {
     let replayed = 0
     if (typeof rt.undeliveredReplyOf !== 'function') return 0
-    for (const work of coordDb.listWorks({ activeOnly: true, limit: null })) {
+    // The scan covers every migrated work, including terminal ones: a host that settled
+    // the delegation in SQLite and THEN crashed before `markReplyDelivered` wrote its
+    // ledger confirmation leaves the reply unconfirmed forever, since the active-only
+    // scan never looks at already-done works again. Such entries are reconciled here —
+    // the delegation can never produce or re-send anything anymore, so the ledger gets
+    // its missing delivered mark instead of disagreeing with reality on every boot.
+    for (const work of coordDb.listWorks({ limit: null })) {
       if (work.meta?.migratedFrom !== 'state.works') continue
       const legacyId = work.meta?.legacyWorkId
       if (typeof legacyId !== 'string' || legacyId === '') continue
+      const isTerminal = id => ['done', 'failed', 'stopped'].includes(coordDb.getWork(id)?.status)
+      if (isTerminal(work.workId)) {
+        let record
+        try {
+          record = rt.undeliveredReplyOf(work.botId, undefined, legacyId)
+        } catch (error) {
+          rt.warn?.('ds-bot: reading unconfirmed reply for %s failed: %s', work.workId, error?.message ?? error)
+          continue
+        }
+        if (record === undefined) continue
+        try {
+          await rt.markReplyDelivered?.(record.from, record.to, legacyId)
+        } catch (error) {
+          rt.warn?.('ds-bot: reconciling delivered mark of %s failed: %s', work.workId, error?.message ?? error)
+        }
+        continue
+      }
       let replyRecord
       try {
         const caller = coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: null })[0]?.callerBotId
@@ -395,7 +420,15 @@ export function install(rt) {
       }
       if (replyRecord === undefined) continue
       const text = typeof replyRecord.text === 'string' ? replyRecord.text : ''
-      const isTerminal = id => ['done', 'failed', 'stopped'].includes(coordDb.getWork(id)?.status)
+      // A legacy long reply carries its full text as an attachment: the ledger `text` is
+      // only a preview telling the caller to read the file, so dropping `files` here would
+      // deliver a truncated preview as if it were the whole answer. The attachment refs
+      // ride the result's payload into the caller's dispatch exactly as they do on the
+      // live delivery path.
+      const files = Array.isArray(replyRecord.files) ? replyRecord.files : []
+      const resultMeta = files.length > 0
+        ? { files, ...(typeof replyRecord.length === 'number' ? { length: replyRecord.length } : {}) }
+        : undefined
       let settled = false
       try {
         // `closeWork` resolves the legacy id to the migrated coordDb work, keeps a long
@@ -403,7 +436,8 @@ export function install(rt) {
         // caller wakes through the normal required-wait path instead of hanging forever.
         // Whether it fired is read from the work itself, never from its return value (a
         // parentless work settles just the same while returning undefined).
-        rt.closeWork?.(legacyId, rt.botOf?.(work.botId)?.name ?? 'The other Bot', text)
+        rt.closeWork?.(legacyId, rt.botOf?.(work.botId)?.name ?? 'The other Bot', text,
+          resultMeta === undefined ? {} : { resultMeta })
         settled = isTerminal(work.workId)
         if (!settled) {
           const res = coordDb.settleWork({
@@ -411,6 +445,7 @@ export function install(rt) {
             outcome: 'done',
             force: true,
             summary: text,
+            ...(resultMeta === undefined ? {} : { resultMeta }),
           })
           settled = res?.settled === true
         }
@@ -577,7 +612,7 @@ export function install(rt) {
               // The cancelled wait leaves nothing to wait for: requeue the work when real
               // content is already unread in its inbox, or un-starve it from `waiting` so it
               // never deadlocks with zero open required waits.
-              const openReq = coordDb.listWaits({ workId: wait.workId, status: 'open', limit: 20 })
+              const openReq = coordDb.listWaits({ workId: wait.workId, status: 'open', limit: null })
                 .filter(item => item.required)
               if (openReq.length === 0) {
                 const work = coordDb.getWork(wait.workId)

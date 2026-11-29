@@ -834,6 +834,7 @@ export function install(rt) {
       summary: headOf(body, TEXT_KEPT),
       ...(file ? { resultRef: file } : {}),
       ...(extra?.error ? { error: extra.error } : {}),
+      ...(extra?.resultMeta && typeof extra.resultMeta === 'object' ? { resultMeta: extra.resultMeta } : {}),
       ...(extra?.deliverDirect === true ? { notifyParents: false } : {}),
     })
     if (res.settled && file !== undefined) uncommittedStartupResults.delete(file)
