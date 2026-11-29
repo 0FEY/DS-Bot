@@ -835,6 +835,16 @@ export function install(rt) {
     if (typeof patch.noticeAccepted === 'boolean') touch('notice')
     if (typeof patch.usage === 'boolean') touch('usage')
     if (typeof patch.errors === 'boolean') touch('errors')
+    // Withdrawing consent (turning the notice off) invalidates every in-flight
+    // opt-in under that consent, not only the channels this patch mentions. A
+    // stalled pre-withdrawal `errors: true` must never commit after the user has
+    // withdrawn consent and merely re-acknowledged the notice. A pure notice
+    // acknowledgement (`noticeAccepted: true` alone) stays isolated to `notice`,
+    // so it still cannot cancel an in-flight opt-out.
+    if (patch.noticeAccepted === false) {
+      if (intent.usage === undefined) touch('usage')
+      if (intent.errors === undefined) touch('errors')
+    }
     if (patch.resetDshSessionLog === true || typeof patch.dshSessionLog === 'boolean') touch('dshSessionLog')
     if (typeof patch.dshFeedbackTelemetry === 'boolean') touch('dshFeedbackTelemetry')
     const fresh = channel => intent[channel] === undefined || intentSeq[channel] === intent[channel]

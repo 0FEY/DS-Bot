@@ -43,7 +43,11 @@ const QUERY_CREDENTIAL_KEYS = new Set([
   'x-amz-security-token', 'x-amz-credential', 'jwt',
 ])
 const QUERY_KEY_BREAK = /[\s=&?#"'`()<>\]{}[]/
-const QUERY_VALUE_BREAK = /[\s&#"'`()<>\]{}[]/
+// Brackets are not value delimiters: an earlier pass may have replaced part of a
+// credential value with a `[hidden]` or `[secret:...]` placeholder, and stopping at
+// the bracket would leave the rest of the credential tail unredacted. The value ends
+// only at real delimiters (whitespace, `&`, `#`, quotes) or never inside a token.
+const QUERY_VALUE_BREAK = /[\s&#"'`()<>{}]/
 const redactQueryCredentials = (text) => {
   let out = ''
   let copied = 0
@@ -83,7 +87,10 @@ const redactQueryCredentials = (text) => {
 
 const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const ASCII_WORD = /^[A-Za-z0-9_]+$/
-const PATH_BREAK = (char) => char === undefined || /[\s"'`()<>\]{}[]/.test(char)
+// Brackets stay inside a path token: a redaction placeholder such as `[hidden]`
+// inside a quoted or unquoted path must not cut the scan short and exempt the
+// remainder of the path from redaction.
+const PATH_BREAK = (char) => char === undefined || /[\s"'`()<>{}]/.test(char)
 const PLACEHOLDER_RE = /\[(?:private Bot|private group|bot workspace|group workspace|extra folder|private archive|dsh-home|bot-home|dsh-profile|workspace|plugin|cwd|path|hidden|secret:[^\]\r\n]+|redacted:[^\]\r\n]+)\]/g
 const HTTP_ROUTE_RE = /\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[ \t]+\/[^\s"'`()<>\]{}[]+/g
 const API_ROUTE_SPAN_RE = /(?<![A-Za-z0-9_])\/(?:api|v\d+)(?=\/|$|[\s"'`()<>\]{}[])(?:\/[^\s"'`()<>\]{}[]+)?/g
@@ -170,6 +177,10 @@ const structuralRouteToken = (text, start, end) => {
   return false
 }
 
+// A 1–2 character private name matches only where it cannot be prose: a delimited
+// route segment or an @mention. `\p{...}` is a real Unicode property escape because
+// the pattern is compiled with the `u` flag below.
+const contextualName = value => `(?<=[/@])${escapeRegExp(value)}(?!` + '[\\p{L}\\p{N}_])'
 const replaceNamed = (text, named, { strictNames = false } = {}) => {
   if (named.length === 0) return text
   const labels = new Map()
@@ -180,14 +191,26 @@ const replaceNamed = (text, named, { strictNames = false } = {}) => {
     if (ASCII_WORD.test(value)) {
       // One or two ASCII letters are ordinary prose far too often. Private-source
       // entries opt into strict scrubbing, while identifiers are scrubbed at any length.
-      if (value.length <= 2 && !always) continue
+      if (value.length <= 2 && !always) {
+        // One or two ASCII letters are ordinary prose far too often for a blanket
+        // scrub. They are still redacted as a delimited route segment or @mention,
+        // where the `/` or `@` boundary means the match is exactly the private name
+        // and never a substring of an ordinary word.
+        alternatives.push(contextualName(value))
+        continue
+      }
       alternatives.push(`(?<![A-Za-z0-9_])${escapeRegExp(value)}(?![A-Za-z0-9_])`)
     } else if ([...value].length >= 2 || always) {
       alternatives.push(escapeRegExp(value))
+    } else {
+      // A single non-ASCII letter (a one-character private name) is ordinary text
+      // far too often in prose. It is still scrubbed as a delimited route segment
+      // or @mention, where a match cannot be a substring of a longer word.
+      alternatives.push(contextualName(value))
     }
   }
   if (alternatives.length === 0) return text
-  const pattern = new RegExp(alternatives.join('|'), 'g')
+  const pattern = new RegExp(alternatives.join('|'), 'gu')
   const spans = nameProtectedSpans(text)
   let out = ''
   let copied = 0
@@ -271,7 +294,18 @@ const redactFileUris = (text) => {
       const rest = pathRaw.slice(7)
       const hostSlash = rest.indexOf('/')
       const hasPath = rest.startsWith('/') ? rest.length > 1 : hostSlash > 0 && hostSlash < rest.length - 1
-      if (hasPath && !overlapsSpan(spans, i, i + pathRaw.length)) {
+      // A bracketed redaction label that IS the URI's first path segment
+      // (`file://[home-base]/x`) is already a maximally redacted form with a more
+      // precise label: replacing it with file://[path] would only lose that label.
+      // A placeholder deeper in the path must not exempt the URI, so those are
+      // still collapsed into file://[path].
+      let rootedInPlaceholder = false
+      if (rest.startsWith('[')) {
+        const close = rest.indexOf(']')
+        const slash = rest.indexOf('/')
+        rootedInPlaceholder = close > 1 && (slash === -1 || close < slash)
+      }
+      if (hasPath && !rootedInPlaceholder) {
         const suffix = nodeModulesSuffix(pathRaw)
         out += text.slice(copied, i) + 'file://[path]' + suffix + uriSuffix + trailing
         copied = end
@@ -306,11 +340,12 @@ const redactAbsolutePaths = (text) => {
     else if (bounded && /[A-Za-z]/.test(text[i]) && text[i + 1] === ':' && (text[i + 2] === '/' || text[i + 2] === '\\')) kind = 'windows'
     if (kind !== undefined) {
       const { raw, trailing, end } = scanPathToken(text, i)
-      // A query or fragment suffix is already credential-scrubbed upstream. Split it
-      // off so the redacted `[hidden]` span cannot exempt the path itself from
-      // redaction, then reattach it to the placeholder.
-      const [pathRaw, uriSuffix] = splitPathSuffix(raw)
-      if (pathRaw.length > 1 && !overlapsSpan(spans, i, i + pathRaw.length)) {
+      // `?` and `#` are valid filename characters in a plain POSIX or Windows path;
+      // only `file://` URIs carry a query or fragment, and those split in
+      // redactFileUris. The whole token (bracketed redaction placeholders included)
+      // is one path candidate: a placeholder inside it must not exempt the rest.
+      const pathRaw = raw
+      if (pathRaw.length > 1) {
         const redact = kind === 'windows'
           || (kind === 'unc' && /^\\\\[^\\/\s]+\\[^\\/\s]+/.test(pathRaw))
           || (kind === 'posix' && redactablePosix(pathRaw))
@@ -318,7 +353,7 @@ const redactAbsolutePaths = (text) => {
           const suffix = nodeModulesSuffix(pathRaw)
           const scrubbedLength = pathRaw.length - suffix.length
           if (scrubbedLength > 1) {
-            out += text.slice(copied, i) + '[path]' + suffix + uriSuffix + trailing
+            out += text.slice(copied, i) + '[path]' + suffix + trailing
             copied = end
             i = end
             continue
@@ -750,7 +785,15 @@ export function install(rt) {
     for (const key of ['model', 'appliedModel', 'modelRef']) {
       if (typeof out[key] !== 'string') continue
       const model = cleanTechnical(out[key])
-      out[key] = model.includes('/') ? diagnosticModel(model) : (modelFacts.models.has(model) || providerIsCustom ? 'custom/[hidden]' : model)
+      // An entry already attributed to a custom provider never keeps its model
+      // string, even when that string starts with a known provider prefix: an
+      // `openai/internal-v1`-shaped name behind a custom gateway still identifies
+      // the private deployment.
+      if (providerIsCustom) {
+        out[key] = 'custom/[hidden]'
+        continue
+      }
+      out[key] = model.includes('/') ? diagnosticModel(model) : (modelFacts.models.has(model) ? 'custom/[hidden]' : model)
     }
     if (typeof out.bot === 'string') out.bot = botIsPrivate ? '[private Bot]' : cleanBody(out.bot)
     if (typeof out.where === 'string') out.where = cleanWhere(out.where, info, privateSource)

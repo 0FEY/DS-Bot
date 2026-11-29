@@ -278,9 +278,14 @@ test('cleanText handles file URIs, quoted paths, encoded query keys, atomic rout
   assert.equal(fileQuery, 'open file://[path]?token=[hidden] done')
   assert.equal(fileQuery.includes('Shared/project'), false)
   assert.equal(fileQuery.includes('secret'), false)
+  // A plain POSIX path is not a URI: `?` and `#` are valid filename characters, so
+  // the credential scanner may still hide `token=secret` but the path pass must not
+  // split there. The whole token collapses into one [path] — the already-redacted
+  // query span goes with it, which is strictly more private.
   const pathQuery = cleanText('path /Users/Shared/project/doc.md?token=secret end', { home: '' })
-  assert.equal(pathQuery, 'path [path]?token=[hidden] end')
+  assert.equal(pathQuery, 'path [path] end')
   assert.equal(pathQuery.includes('Shared/project'), false)
+  assert.equal(pathQuery.includes('secret'), false)
 
   // A private Bot id or short name inside an HTTP route is scrubbed without
   // destroying the surrounding route structure.
@@ -348,6 +353,125 @@ test('private-source entries scrub archived, group, and short identifiers before
   for (const leaked of ['ps', 'archived session as', ' sp ', ' qs ', ' os ', ' pt ']) {
     assert.equal(report.markdown.includes(leaked), false, leaked)
   }
+  await rt.stop()
+})
+
+test('a query credential embedding an earlier placeholder is hidden to its real end', () => {
+  // The secret masker runs before the query scanner, so a saved secret inside a
+  // query value is already `[secret:...]` when the scanner arrives. A bracket must
+  // not end the value scan: the credential tail after the placeholder is part of
+  // the same token and the ENTIRE value becomes one [hidden].
+  const withSecret = cleanText('https://x/?token=aaSECRETDEMObbccdd&next=ok', {
+    home: '',
+    redact: value => value.replaceAll('SECRETDEMO', '[secret:DEMO]'),
+  })
+  assert.equal(withSecret, 'https://x/?token=[hidden]&next=ok')
+  assert.equal(withSecret.includes('bbccdd'), false)
+  // The same composition with a private name (or any other placeholder-producing
+  // replacement) inside the credential value.
+  const withName = cleanText('https://x/?token=aaPrivateDiarybbccdd&next=ok', {
+    home: '',
+    replacements: [['PrivateDiary', '[private Bot]']],
+  })
+  assert.equal(withName, 'https://x/?token=[hidden]&next=ok')
+  assert.equal(withName.includes('bbccdd'), false)
+})
+
+test('a quoted file URI already containing a placeholder still collapses to file://[path]', () => {
+  // The path segment was redacted by an earlier pass; the URI must not be skipped
+  // over that placeholder, and the already-redacted query suffix stays attached.
+  const out = cleanText('open "file:///Users/Shared/secret/abc12345678/doc.md?token=abc" end', {
+    home: '',
+    replacements: [['abc12345678', '[private Bot]', 'id']],
+  })
+  assert.equal(out, 'open "file://[path]?token=[hidden]" end')
+  assert.equal(out.includes('Shared/secret'), false)
+  assert.equal(out.includes('doc.md'), false)
+})
+
+test('a plain POSIX path keeps ? and # as filename characters inside the redacted token', () => {
+  // POSIX paths are not URIs: `?v=1#draft.txt` is the name of the file, not a
+  // query, and must not leak as a suffix after the [path] label.
+  const out = cleanText('path /Users/Shared/my?secret#file.txt end', { home: '' })
+  assert.equal(out, 'path [path] end')
+  assert.equal(out.includes('my?secret'), false)
+  assert.equal(out.includes('draft'), false)
+  const versioned = cleanText('cat /Users/Shared/dir/report?v=1#draft.txt done', { home: '' })
+  assert.equal(versioned, 'cat [path] done')
+  assert.equal(versioned.includes('report'), false)
+})
+
+test('a one or two character private Bot name is scrubbed in a route segment of any entry', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-short-route-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  t.mock.method(console, 'error', () => {})
+  const rt = host(home, {
+    state: {
+      bots: {
+        pub: { id: 'pub', name: 'Chief', model: 'deepseek-official/deepseek-chat' },
+        priv: { id: 'priv', name: 'Al', private: true, model: 'deepseek-official/deepseek-chat' },
+        priv2: { id: 'priv2', name: '秘', private: true, model: 'deepseek-official/deepseek-chat' },
+      },
+      mainBotIds: ['pub'],
+      rooms: {},
+    },
+  })
+  // A NON-private entry (owned by the public Bot) still leaks the private Bot's
+  // short display name when it appears as a route segment or mention.
+  rt.noteFailure({
+    source: 'api',
+    text: 'GET /bots/Al/messages failed for @Al; plain prose about Al stays, Alone stays, almost stays',
+    bot: 'Chief',
+  })
+  const [entry] = await rt.diagnostics.entries()
+  assert.equal(entry.bot, 'Chief', 'the public owner is not redacted')
+  assert.match(entry.text, /GET \/bots\/\[private Bot\]\/messages/)
+  assert.match(entry.text, /@\[private Bot\]/)
+  assert.match(entry.text, /prose about Al stays/, 'the short name in plain prose is not scrubbed in a non-private entry')
+  assert.match(entry.text, /Alone stays/)
+  assert.match(entry.text, /almost stays/)
+
+  // One non-ASCII character names follow the same rule.
+  rt.noteFailure({
+    source: 'api',
+    text: 'POST /rooms/秘/chat failed for @秘, but 秘 in prose stays',
+    bot: 'Chief',
+  })
+  const [, second] = await rt.diagnostics.entries()
+  assert.match(second.text, /POST \/rooms\/\[private Bot\]\/chat/)
+  assert.match(second.text, /@\[private Bot\]/)
+  assert.match(second.text, /but 秘 in prose stays/)
+  await rt.stop()
+})
+
+test('an entry from a custom provider hides a model that starts with a known provider prefix', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-custom-prefixed-model-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  t.mock.method(console, 'error', () => {})
+  const rt = host(home, {
+    state: {
+      bots: { pub: { id: 'pub', name: 'Chief', model: 'deepseek-official/deepseek-chat' } },
+      mainBotIds: ['pub'],
+      rooms: {},
+    },
+  })
+  // `openai/internal-v1` LOOKS like a known provider's model ref, but the entry is
+  // already attributed to a custom provider: the model string still identifies the
+  // private deployment behind that gateway and must never be exported.
+  rt.noteFailure({
+    source: 'turn',
+    text: 'call failed',
+    bot: 'Chief',
+    provider: 'corp-gateway',
+    model: 'openai/internal-v1',
+    appliedModel: 'anthropic/internal-v2',
+    modelRef: 'google/internal-v3',
+  })
+  const [entry] = await rt.diagnostics.entries()
+  assert.equal(entry.provider, 'custom/[hidden]')
+  assert.equal(entry.model, 'custom/[hidden]')
+  assert.equal(entry.appliedModel, 'custom/[hidden]')
+  assert.equal(entry.modelRef, 'custom/[hidden]')
   await rt.stop()
 })
 

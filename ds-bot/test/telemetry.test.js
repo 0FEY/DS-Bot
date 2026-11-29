@@ -741,6 +741,50 @@ test('a privacy-notice-only ack does not cancel an in-flight error opt-out await
   }
 })
 
+test('consent withdrawal invalidates a stale in-flight opt-in even after a notice-only re-ack', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-withdraw-race-'))
+  let releaseMutate
+  let mutateStarted
+  const started = new Promise(resolve => { mutateStarted = resolve })
+  const gate = new Promise(resolve => { releaseMutate = resolve })
+  const env = makeRt(home, {
+    settings: {
+      writable: true,
+      describe: () => [],
+      mutate: async () => {
+        mutateStarted()
+        await gate
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: false })
+    // A pre-withdrawal error opt-in stalls on the DSH session-log write...
+    const optingIn = env.rt.telemetry.update({ errors: true, dshSessionLog: true })
+    await started
+    // ...the user withdraws consent entirely...
+    await env.rt.telemetry.update({ noticeAccepted: false })
+    // ...and later re-acknowledges ONLY the privacy notice, opting into nothing.
+    await env.rt.telemetry.update({ noticeAccepted: true })
+    releaseMutate()
+    await optingIn
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    // The withdrawal advanced both channel intents, so the stale opt-in must never
+    // commit: error reporting stays off after the bare notice re-acknowledgement.
+    assert.equal(env.rt.telemetry.status().noticeAccepted, true)
+    assert.equal(env.rt.telemetry.status().errors, false)
+    const onDisk = JSON.parse(readFileSync(join(home, 'telemetry.json'), 'utf8'))
+    assert.equal(onDisk.errors, false)
+    assert.equal(await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns' }), false)
+    assert.equal(env.sent.filter(payload => payload.type === 'error').length, 0)
+  } finally {
+    releaseMutate()
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('an error confirmed across UTC midnight claims its emission day, not the next day', async () => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-tel-midnight-'))
   let clock = Date.parse('2026-11-25T23:59:59Z')
