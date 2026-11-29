@@ -1115,14 +1115,15 @@ for (const hasResult of [false, true]) {
 }
 
 test('claude watchdog: a tool result during grace restores the idle timeout', async (t) => {
-  const adapter = makeAdapter({ idleCloseMs: 500, activeToolCloseMs: 3_000 })
+  const idleCloseMs = 500
+  const adapter = makeAdapter({ idleCloseMs, activeToolCloseMs: 3_000 })
   t.after(() => adapter.dispose())
   const stream = adapter.stream(options('s1', [user('m1', 'stall-claude-tool')], { provider: 'local-claude-code' }))
   let toolFinished
   await assert.rejects(async () => {
     for await (const chunk of stream) {
       if (chunk.type !== 'reasoning-delta' || !chunk.text.includes('▸ Bash')) continue
-      await delay(750)
+      await delay(900)
       const { engineSession } = adapter.live.get('s1')
       engineSession.onLine(JSON.stringify({
         type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'done' }] },
@@ -1132,7 +1133,7 @@ test('claude watchdog: a tool result during grace restores the idle timeout', as
   }, { code: 'LOCAL_AGENT_EXIT', message: /stalled/ })
   assert.notEqual(toolFinished, undefined, 'Claude reported the tool result before stalling')
   const elapsed = performance.now() - toolFinished
-  assert.ok(elapsed < 1_250, `closed ${Math.round(elapsed)} ms after the tool result`)
+  assert.ok(elapsed >= idleCloseMs && elapsed < 2 * idleCloseMs + 250, `closed ${Math.round(elapsed)} ms after the tool result`)
 })
 
 test('a write to a CLI that has exited does not throw out of DS Bot', async () => {
