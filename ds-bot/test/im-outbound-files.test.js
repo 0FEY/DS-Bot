@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -177,6 +178,32 @@ test('resolveOutboundFile enforces the byte cap without reading beyond it', asyn
     () => resolveOutboundFile(rt, { sessionId: 's', path: './report.pdf', trustedAuthorId: 'a', maxBytes: 5 }),
     /5-byte limit/,
   )
+})
+
+test('resolveOutboundFile rejects a real FIFO immediately without blocking', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('POSIX mkfifo unavailable')
+    return
+  }
+  const root = fixture(t, 'fifo')
+  const home = join(root, 'home')
+  const workspace = join(root, 'workspace')
+  mkdirSync(workspace, { recursive: true })
+  mkdirSync(home, { recursive: true })
+  const fifo = join(workspace, 'report.pdf')
+  try {
+    execFileSync('mkfifo', [fifo])
+  } catch (error) {
+    t.skip(`mkfifo unavailable: ${error.message}`)
+    return
+  }
+  const rt = makeRt({ home, workspace })
+  const started = Date.now()
+  await assert.rejects(
+    () => resolveOutboundFile(rt, { sessionId: 's', path: './report.pdf', trustedAuthorId: 'a' }),
+    /File not found/,
+  )
+  assert.ok(Date.now() - started < 1000, 'FIFO open blocked the host')
 })
 
 test('resolveOutboundFile rejects an approved extra folder replaced by a symlink', async (t) => {

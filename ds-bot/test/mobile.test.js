@@ -1,5 +1,6 @@
 import { fileChunks } from '../src/shared/file-chunks.js'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1098,6 +1099,30 @@ test('markdown-image rejects an intermediate symlink inside an authorized worksp
   const sessionId = (await call('state', {})).value.bots.find(bot => bot.id === chief).sessionId
   const result = await call('markdown-image', { sessionId, path: './link/plot.png' })
   assert.deepEqual([result.ok, result.error?.code], [false, 'bot/forbidden'])
+})
+
+test('markdown-image rejects a real FIFO immediately without blocking', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('POSIX mkfifo unavailable')
+    return
+  }
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief } = await team(call)
+  const workDir = mkdtempSync(join(tmpdir(), 'ds-bot-md-fifo-'))
+  t.after(() => rmSync(workDir, { recursive: true, force: true }))
+  try {
+    execFileSync('mkfifo', [join(workDir, 'plot.png')])
+  } catch (error) {
+    t.skip(`mkfifo unavailable: ${error.message}`)
+    return
+  }
+  rt.state.bots[chief].workDir = workDir
+  const sessionId = (await call('state', {})).value.bots.find(bot => bot.id === chief).sessionId
+  const started = Date.now()
+  const result = await call('markdown-image', { sessionId, path: './plot.png' })
+  assert.deepEqual([result.ok, result.error?.code], [false, 'bot/not-found'])
+  assert.ok(Date.now() - started < 1000, 'FIFO open blocked the host')
 })
 
 test('markdown-image resolves archived part workspaces, returns rev, allows group author links, and works read-only', async (t) => {
