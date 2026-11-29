@@ -398,6 +398,17 @@ body[data-ds-dark-theme]{
 .hljs-symbol,.hljs-bullet,.hljs-link,.hljs-deletion{color:var(--dsb-hl-symbol)}
 .hljs-addition{background:var(--dsb-hl-add-bg);border-radius:4px}
 .hljs-deletion{background:var(--dsb-hl-del-bg);border-radius:4px}
+
+/* ---------- Assistant reply images ---------- */
+.dsb-asst-images{
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  margin-top:6px;
+}
+.dsb-asst-img-stack{
+  margin-top:4px;
+}
 .hljs-emphasis{font-style:italic}
 .hljs-strong{font-weight:600}
 
