@@ -253,6 +253,31 @@ test('create_bot checks folder privacy before asking OpenCode for models', async
   assert.deepEqual(probed, [project])
 })
 
+for (const available of [true, false]) test('create_bot rejects a folder that becomes private during the OpenCode probe; model available=' + available, async (t) => {
+  const { rt, diary, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
+  t.after(stop)
+  const started = Promise.withResolvers()
+  const probe = Promise.withResolvers()
+  rt.isLocalAgentAvailable = () => true
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    started.resolve(cwd)
+    return probe.promise
+  }
+  const args = { name: 'New Bot', role: 'R', instructions: '', model: 'local-opencode/model', work_dir: diary }
+  const creating = tool('create_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([started.promise, creating]), diary)
+    await rt.updateBot(P, { private: true })
+    assert.equal(state().bots[P].private, true)
+  } finally {
+    probe.resolve([{ id: available ? 'model' : 'private-project/model' }])
+  }
+  const denied = await creating
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model/)
+  assert.ok(!Object.values(state().bots).some(bot => bot.name === args.name))
+})
+
 test('a member\'s folder pick in a group counts as that member\'s folder for a private Bot', async (t) => {
   const { rt, picked, diary, run, state, stop } = await start({ privateBot: false, memberPick: true })
   t.after(stop)

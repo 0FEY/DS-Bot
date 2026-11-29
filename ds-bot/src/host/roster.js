@@ -443,34 +443,44 @@ export function install(rt) {
     // A chosen preset is checked before the Session is made, so an unknown or broken
     // one leaves no half-made Bot behind.
     const presetId = cleanPreset(agentPreset) ?? undefined
-    const dir = workDir === undefined || workDir === null ? undefined : await rt.cleanWorkDir(workDir)
-    const clash = dir === undefined ? undefined : await rt.privateClash(dir)
-    if (clash) throw new Error(`${dir} is in or around the folder of ${clash.name}, a private Bot, so ${cleanName} cannot work there`)
-    const extras = extraDirs === undefined ? [] : await rt.cleanExtraDirs(extraDirs)
-    for (const path of extras) {
-      const found = await rt.privateClash(path)
-      if (found) throw new Error(`${path} is in or around the folder of ${found.name}, a private Bot, so ${cleanName} cannot work there`)
+    async function checkFolders() {
+      const dir = workDir === undefined || workDir === null ? undefined : await rt.cleanWorkDir(workDir)
+      const extras = extraDirs === undefined ? [] : await rt.cleanExtraDirs(extraDirs)
+      for (const path of [...(dir === undefined ? [] : [dir]), ...extras]) {
+        const clash = await rt.privateClash(path)
+        if (clash) throw new Error(`${path} is in or around the folder of ${clash.name}, a private Bot, so ${cleanName} cannot work there`)
+      }
+      return { dir, extras }
+    }
+    const { dir, extras } = await checkFolders()
+    async function recheckFolders() {
+      const checked = await checkFolders()
+      if (checked.dir !== dir || checked.extras.length !== extras.length || extras.some((path, i) => path !== checked.extras[i])) {
+        throw new Error(`The working folders for ${cleanName} changed while creating the Bot. Try again.`)
+      }
     }
     if (!main && (section !== undefined || sectionId !== undefined)) resolveSectionInput({ section, sectionId }, { allowCreate: false })
 
-    if (!model && fallbackModels !== undefined) {
-      const served = new Set((await rt.catalog()).filter(entry => entry.needsKey !== true && rt.isLocalAgentRef?.(entry.ref) !== true).map(entry => entry.ref))
-      model = fallbackModels.find(ref => ref && served.has(ref))
-    }
-    const modelScope = { cwd: dir }
-    // The model is fixed at creation, so a later change of the DSH default leaves it alone.
-    const modelRef = model ? await rt.resolveModel(model, modelScope) : pickModel ? undefined : await rt.defaultBotModel()
-    const cleanAvatarValue = cleanAvatar(avatar, { engine: model ? rt.localAgentBadge?.(modelRef) : undefined })
-    // A thinking level needs a model to resolve against; with none it would be dropped
-    // silently, so the create fails before a Session is made.
-    if (effort && modelRef === undefined) throw new Error('Pick a model before choosing a thinking level')
-    // An explicit level wins; an explicit Default (null) picks the model's own
-    // level; an untouched pick inherits the profile default's level.
-    const effortId = modelRef === undefined ? undefined
-      : effort === null || effort === '' ? undefined
-      : (await rt.resolveEffort(modelRef, effort, modelScope)) ?? await rt.defaultEffort(modelRef, modelScope)
-    const id = await createSession(cleanName, { dir, bot: { model: modelRef }, agentPreset: presetId })
+    let id
     try {
+      if (!model && fallbackModels !== undefined) {
+        const served = new Set((await rt.catalog()).filter(entry => entry.needsKey !== true && rt.isLocalAgentRef?.(entry.ref) !== true).map(entry => entry.ref))
+        model = fallbackModels.find(ref => ref && served.has(ref))
+      }
+      const modelScope = { cwd: dir }
+      // The model is fixed at creation, so a later change of the DSH default leaves it alone.
+      const modelRef = model ? await rt.resolveModel(model, modelScope) : pickModel ? undefined : await rt.defaultBotModel()
+      const cleanAvatarValue = cleanAvatar(avatar, { engine: model ? rt.localAgentBadge?.(modelRef) : undefined })
+      // A thinking level needs a model to resolve against; with none it would be dropped
+      // silently, so the create fails before a Session is made.
+      if (effort && modelRef === undefined) throw new Error('Pick a model before choosing a thinking level')
+      // An explicit level wins; an explicit Default (null) picks the model's own
+      // level; an untouched pick inherits the profile default's level.
+      const effortId = modelRef === undefined ? undefined
+        : effort === null || effort === '' ? undefined
+        : (await rt.resolveEffort(modelRef, effort, modelScope)) ?? await rt.defaultEffort(modelRef, modelScope)
+      id = await createSession(cleanName, { dir, bot: { model: modelRef }, agentPreset: presetId })
+      await recheckFolders()
       const resolvedSecId = !main ? resolveSectionInput({ section, sectionId }) : undefined
       state.bots[id] = {
         id,
@@ -535,6 +545,11 @@ export function install(rt) {
         .catch(error => rt.warn('ds-bot: greeting for %s not sent: %s', cleanName, error))
       return bot
     } catch (error) {
+      if (id === undefined) {
+        // Model errors can include the probed folder's catalog.
+        await recheckFolders()
+        throw error
+      }
       // The Bot's Session was already made: archive it instead of leaving an orphan.
       delete state.bots[id]
       state.mainBotIds = state.mainBotIds.filter(other => other !== id)
