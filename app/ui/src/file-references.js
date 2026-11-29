@@ -343,8 +343,8 @@ const UNQUOTED_PATH_CHARS = '[^\\s"\'`<>，。、；：！？（）【】《》�
 const USER_PATH_SCAN_RE = new RegExp(
   `@"([^"\\r\\n]+)"|@(${UNQUOTED_PATH_CHARS})|([A-Za-z]:[\\\\/]${UNQUOTED_PATH_CHARS})|(\\.\\.?\\/${UNQUOTED_PATH_CHARS})|(\\/${UNQUOTED_PATH_CHARS})|` +
   '([A-Za-z0-9._-]+(?:\\/[A-Za-z0-9._-]+)+\\/?(?::\\d+(?::\\d+)?(?:-\\d+(?::\\d+)?)?|#L\\d+(?:-L?\\d+)?)?)|' +
-  // A URL is consumed whole (up to whitespace) so no path chip starts inside it.
-  '([A-Za-z][A-Za-z0-9+.-]*:\\/\\/[^\\s<>]+)',
+  // A URL is consumed whole (up to whitespace or a quote) so no path chip starts inside it.
+  '([A-Za-z][A-Za-z0-9+.-]*:\\/\\/[^\\s"\'`<>]+)',
   'g',
 )
 
