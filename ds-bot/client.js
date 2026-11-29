@@ -137,6 +137,11 @@ var init_zh = __esm({
       "Approvals": "审批",
       "Approval model": "审批模型",
       "Review for me": "替我审批",
+      "Permissions: {permission}": "权限：{permission}",
+      "Read files only; changes require approval.": "只读文件；任何修改都需审批。",
+      "Edit inside the workspace; wider access asks you.": "可修改工作区内文件；超出范围需你审批。",
+      "Workspace access with model review; uncertain cases ask you.": "工作区内可修改，超出范围由模型先审；不确定时问你。",
+      "Edit files and run commands without asking.": "直接修改文件并运行命令，不再询问。",
       "Follow team default": "跟随团队默认模型",
       "Reviews pending approval requests; uncertain decisions come back to you.": "审核待批准的操作；无法确定时交回给你。",
       "Recent approval reviews": "最近的代审记录",
@@ -2131,6 +2136,14 @@ var init_zh = __esm({
       "SMTP host": "SMTP 服务器",
       "Sign in with Google": "使用 Google 登录",
       "Verifying…": "正在验证…",
+      "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail 在 20 秒内没有响应。请检查你的网络或代理能否访问 Gmail，然后重试。",
+      "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "无法连接 Gmail。请检查网络、防火墙或代理，然后重试。",
+      "Could not open a secure connection to Gmail. Check your network or proxy settings, then try again.": "无法与 Gmail 建立安全连接。请检查网络或代理设置，然后重试。",
+      "Gmail needs a browser sign-in. Sign in to Google in your browser, complete any security checks, then try Add again.": "Gmail 需要在浏览器中登录。请在浏览器中登录 Google 并完成安全验证，然后再点添加。",
+      "Gmail refused the sign-in. Check your app password, then try again.": "Gmail 拒绝了登录。请检查应用专用密码，然后重试。",
+      "Could not verify Gmail. Try again, or copy the diagnostics for support.": "无法验证 Gmail。请重试，或复制诊断信息发给支持人员。",
+      "Checking Gmail. This can take up to 20 seconds.": "正在检查 Gmail，最长可能需要 20 秒。",
+      "Copy diagnostics": "复制诊断信息",
       "Import from other apps": "从其他应用导入",
       "Server address": "服务器地址",
       "Command, e.g. npx -y some-mcp": "命令,例如 npx -y some-mcp",
@@ -2438,6 +2451,17 @@ var init_zh = __esm({
       "Show hidden": "显示隐藏文件",
       "Filter files…": "筛选文件…",
       "Workspace folder is empty": "工作文件夹为空",
+      "Search cancelled — showing partial results": "搜索已取消 — 仅显示部分结果",
+      "Some folders could not be read — results may be incomplete": "部分文件夹无法读取 — 结果可能不完整",
+      "Results may be incomplete": "结果可能不完整",
+      "Updated · Reload": "已更新 · 重新载入",
+      "Auto-refresh": "自动刷新",
+      "Wrap lines": "自动换行",
+      "Zoom": "缩放",
+      "Zoom in": "放大",
+      "Zoom out": "缩小",
+      "Fit to view": "适应视图",
+      "Reset zoom": "重置缩放",
       "No matching files": "没有匹配的文件",
       "Showing first {count} entries": "仅显示前 {count} 项",
       "Changes": "改动",
@@ -3371,6 +3395,11 @@ var init_ja = __esm({
       "Approvals": "承認",
       "Approval model": "承認モデル",
       "Review for me": "代わりに審査",
+      "Permissions: {permission}": "権限：{permission}",
+      "Read files only; changes require approval.": "ファイルの閲覧のみ。変更には承認が必要です。",
+      "Edit inside the workspace; wider access asks you.": "ワークスペース内のみ編集可。範囲外は確認します。",
+      "Workspace access with model review; uncertain cases ask you.": "ワークスペース内で編集し、範囲外はモデルが審査します。迷う場合は確認します。",
+      "Edit files and run commands without asking.": "確認なしでファイルの編集とコマンド実行を行います。",
       "Follow team default": "チームの既定モデルに従う",
       "Reviews pending approval requests; uncertain decisions come back to you.": "承認待ちの操作を審査します。判断が難しい場合は、あなたに確認します。",
       "Recent approval reviews": "最近の承認審査",
@@ -5225,6 +5254,14 @@ var init_ja = __esm({
       "SMTP host": "SMTP サーバー",
       "Sign in with Google": "Google でサインイン",
       "Verifying…": "確認中…",
+      "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail から 20 秒以内に応答がありませんでした。ネットワークまたはプロキシから Gmail に接続できるか確認して、もう一度お試しください。",
+      "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "Gmail に接続できませんでした。ネットワーク、ファイアウォール、またはプロキシを確認して、もう一度お試しください。",
+      "Could not open a secure connection to Gmail. Check your network or proxy settings, then try again.": "Gmail と安全な接続を確立できませんでした。ネットワークまたはプロキシの設定を確認して、もう一度お試しください。",
+      "Gmail needs a browser sign-in. Sign in to Google in your browser, complete any security checks, then try Add again.": "Gmail はブラウザでのサインインを求めています。ブラウザで Google にサインインしてセキュリティ確認を済ませてから、もう一度「追加」を押してください。",
+      "Gmail refused the sign-in. Check your app password, then try again.": "Gmail がサインインを拒否しました。アプリ パスワードを確認して、もう一度お試しください。",
+      "Could not verify Gmail. Try again, or copy the diagnostics for support.": "Gmail を確認できませんでした。もう一度お試しいただくか、診断情報をコピーしてサポートに送ってください。",
+      "Checking Gmail. This can take up to 20 seconds.": "Gmail を確認しています。最大 20 秒かかることがあります。",
+      "Copy diagnostics": "診断情報をコピー",
       "Import from other apps": "他のアプリからインポート",
       "Server address": "サーバーアドレス",
       "Command, e.g. npx -y some-mcp": "コマンド（例: npx -y some-mcp）",
@@ -5807,6 +5844,17 @@ var init_ja = __esm({
       "Show hidden": "隠しファイルを表示",
       "Filter files…": "ファイルを絞り込み…",
       "Workspace folder is empty": "作業フォルダは空です",
+      "Search cancelled — showing partial results": "検索をキャンセルしました — 一部の結果を表示しています",
+      "Some folders could not be read — results may be incomplete": "一部のフォルダを読み取れませんでした — 結果が不完全な可能性があります",
+      "Results may be incomplete": "結果が不完全な可能性があります",
+      "Updated · Reload": "更新済み · 再読み込み",
+      "Auto-refresh": "自動更新",
+      "Wrap lines": "折り返し",
+      "Zoom": "拡大・縮小",
+      "Zoom in": "拡大",
+      "Zoom out": "縮小",
+      "Fit to view": "画面に合わせる",
+      "Reset zoom": "ズームをリセット",
       "No matching files": "一致するファイルがありません",
       "Showing first {count} entries": "先頭 {count} 件を表示",
       "Changes": "変更",
@@ -7057,6 +7105,11 @@ var init_ko = __esm({
       "Approvals": "승인",
       "Approval model": "승인 모델",
       "Review for me": "대신 검토",
+      "Permissions: {permission}": "권한: {permission}",
+      "Read files only; changes require approval.": "파일 읽기만 가능하며 변경 시 승인이 필요합니다.",
+      "Edit inside the workspace; wider access asks you.": "작업 공간 내 편집 가능, 범위 밖 접근은 확인을 요청합니다.",
+      "Workspace access with model review; uncertain cases ask you.": "작업 공간 내 편집 및 모델 검토, 불확실한 경우 확인을 요청합니다.",
+      "Edit files and run commands without asking.": "확인 없이 파일 편집과 명령 실행을 허용합니다.",
       "Follow team default": "팀 기본 모델 사용",
       "Reviews pending approval requests; uncertain decisions come back to you.": "승인 대기 중인 작업을 검토합니다. 판단이 어려우면 사용자에게 확인을 요청합니다.",
       "Recent approval reviews": "최근 승인 검토",
@@ -8953,6 +9006,14 @@ var init_ko = __esm({
       "SMTP host": "SMTP 서버",
       "Sign in with Google": "Google로 로그인",
       "Verifying…": "확인 중…",
+      "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail이 20초 안에 응답하지 않았습니다. 네트워크나 프록시에서 Gmail에 연결할 수 있는지 확인한 뒤 다시 시도하세요.",
+      "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "Gmail에 연결할 수 없습니다. 네트워크, 방화벽 또는 프록시를 확인한 뒤 다시 시도하세요.",
+      "Could not open a secure connection to Gmail. Check your network or proxy settings, then try again.": "Gmail과 보안 연결을 만들 수 없습니다. 네트워크 또는 프록시 설정을 확인한 뒤 다시 시도하세요.",
+      "Gmail needs a browser sign-in. Sign in to Google in your browser, complete any security checks, then try Add again.": "Gmail에 브라우저 로그인이 필요합니다. 브라우저에서 Google에 로그인하고 보안 확인을 마친 뒤 다시 추가하세요.",
+      "Gmail refused the sign-in. Check your app password, then try again.": "Gmail이 로그인을 거부했습니다. 앱 비밀번호를 확인한 뒤 다시 시도하세요.",
+      "Could not verify Gmail. Try again, or copy the diagnostics for support.": "Gmail을 확인할 수 없습니다. 다시 시도하거나 진단 정보를 복사해 지원팀에 보내세요.",
+      "Checking Gmail. This can take up to 20 seconds.": "Gmail을 확인하는 중입니다. 최대 20초가 걸릴 수 있습니다.",
+      "Copy diagnostics": "진단 정보 복사",
       "Import from other apps": "다른 앱에서 가져오기",
       "Server address": "서버 주소",
       "Command, e.g. npx -y some-mcp": "명령어 (예: npx -y some-mcp)",
@@ -9537,6 +9598,17 @@ var init_ko = __esm({
       "Show hidden": "숨김 파일 표시",
       "Filter files…": "파일 필터링…",
       "Workspace folder is empty": "작업 폴더가 비어 있습니다",
+      "Search cancelled — showing partial results": "검색이 취소되었습니다 — 일부 결과만 표시합니다",
+      "Some folders could not be read — results may be incomplete": "일부 폴더를 읽지 못했습니다 — 결과가 불완전할 수 있습니다",
+      "Results may be incomplete": "결과가 불완전할 수 있습니다",
+      "Updated · Reload": "업데이트됨 · 다시 불러오기",
+      "Auto-refresh": "자동 새로고침",
+      "Wrap lines": "줄 바꿈",
+      "Zoom": "확대/축소",
+      "Zoom in": "확대",
+      "Zoom out": "축소",
+      "Fit to view": "화면에 맞추기",
+      "Reset zoom": "확대/축소 재설정",
       "No matching files": "일치하는 파일이 없습니다",
       "Showing first {count} entries": "처음 {count}개 항목 표시",
       "Changes": "변경 사항",
@@ -10788,6 +10860,11 @@ var init_es = __esm({
       "Approvals": "Aprobaciones",
       "Approval model": "Modelo de aprobación",
       "Review for me": "Revisar por mí",
+      "Permissions: {permission}": "Permisos: {permission}",
+      "Read files only; changes require approval.": "Solo lectura; los cambios requieren aprobación.",
+      "Edit inside the workspace; wider access asks you.": "Edita en el espacio de trabajo; fuera te pide confirmación.",
+      "Workspace access with model review; uncertain cases ask you.": "Acceso al espacio de trabajo con revisión del modelo; si hay dudas, te pregunta.",
+      "Edit files and run commands without asking.": "Edita archivos y ejecuta comandos sin preguntar.",
       "Follow team default": "Usar el modelo predeterminado del equipo",
       "Reviews pending approval requests; uncertain decisions come back to you.": "Revisa las solicitudes de aprobación pendientes; si hay dudas, te pide que decidas.",
       "Recent approval reviews": "Revisiones de aprobación recientes",
@@ -12684,6 +12761,14 @@ var init_es = __esm({
       "SMTP host": "Servidor SMTP",
       "Sign in with Google": "Iniciar sesión con Google",
       "Verifying…": "Verificando…",
+      "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail no respondió en 20 segundos. Comprueba que tu red o proxy puede llegar a Gmail y vuelve a intentarlo.",
+      "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "No se pudo conectar con Gmail. Revisa tu red, cortafuegos o proxy y vuelve a intentarlo.",
+      "Could not open a secure connection to Gmail. Check your network or proxy settings, then try again.": "No se pudo abrir una conexión segura con Gmail. Revisa la configuración de red o del proxy y vuelve a intentarlo.",
+      "Gmail needs a browser sign-in. Sign in to Google in your browser, complete any security checks, then try Add again.": "Gmail necesita que inicies sesión en el navegador. Inicia sesión en Google en tu navegador, completa las comprobaciones de seguridad y vuelve a pulsar Añadir.",
+      "Gmail refused the sign-in. Check your app password, then try again.": "Gmail rechazó el inicio de sesión. Revisa tu contraseña de aplicación y vuelve a intentarlo.",
+      "Could not verify Gmail. Try again, or copy the diagnostics for support.": "No se pudo verificar Gmail. Vuelve a intentarlo o copia el diagnóstico para el soporte.",
+      "Checking Gmail. This can take up to 20 seconds.": "Comprobando Gmail. Puede tardar hasta 20 segundos.",
+      "Copy diagnostics": "Copiar diagnóstico",
       "Import from other apps": "Importar desde otras aplicaciones",
       "Server address": "Dirección del servidor",
       "Command, e.g. npx -y some-mcp": "Comando, p. ej., npx -y some-mcp",
@@ -13268,6 +13353,17 @@ var init_es = __esm({
       "Show hidden": "Mostrar ocultos",
       "Filter files…": "Filtrar archivos…",
       "Workspace folder is empty": "La carpeta de trabajo está vacía",
+      "Search cancelled — showing partial results": "Búsqueda cancelada — mostrando resultados parciales",
+      "Some folders could not be read — results may be incomplete": "No se pudieron leer algunas carpetas — los resultados pueden estar incompletos",
+      "Results may be incomplete": "Los resultados pueden estar incompletos",
+      "Updated · Reload": "Actualizado · Recargar",
+      "Auto-refresh": "Actualización automática",
+      "Wrap lines": "Ajustar líneas",
+      "Zoom": "Zoom",
+      "Zoom in": "Acercar",
+      "Zoom out": "Alejar",
+      "Fit to view": "Ajustar a la vista",
+      "Reset zoom": "Restablecer zoom",
       "No matching files": "No hay archivos coincidentes",
       "Showing first {count} entries": "Mostrando las primeras {count} entradas",
       "Changes": "Cambios",
@@ -14519,6 +14615,11 @@ var init_fr = __esm({
       "Approvals": "Approbations",
       "Approval model": "Modèle d’approbation",
       "Review for me": "Examiner pour moi",
+      "Permissions: {permission}": "Autorisations : {permission}",
+      "Read files only; changes require approval.": "Lecture seule ; toute modification demande votre accord.",
+      "Edit inside the workspace; wider access asks you.": "Modifie dans l’espace de travail ; au-delà, demande confirmation.",
+      "Workspace access with model review; uncertain cases ask you.": "Accès à l’espace de travail avec vérification par modèle ; les cas douteux vous sont soumis.",
+      "Edit files and run commands without asking.": "Modifie les fichiers et exécute les commandes sans demander.",
       "Follow team default": "Utiliser le modèle par défaut de l’équipe",
       "Reviews pending approval requests; uncertain decisions come back to you.": "Examine les demandes d’approbation en attente ; en cas de doute, vous demande de décider.",
       "Recent approval reviews": "Examens d’approbation récents",
@@ -16373,6 +16474,14 @@ var init_fr = __esm({
       "SMTP host": "Serveur SMTP",
       "Sign in with Google": "Se connecter avec Google",
       "Verifying…": "Vérification…",
+      "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail n'a pas répondu en 20 secondes. Vérifiez que votre réseau ou proxy peut joindre Gmail, puis réessayez.",
+      "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "Impossible de joindre Gmail. Vérifiez votre réseau, pare-feu ou proxy, puis réessayez.",
+      "Could not open a secure connection to Gmail. Check your network or proxy settings, then try again.": "Impossible d'ouvrir une connexion sécurisée avec Gmail. Vérifiez vos paramètres réseau ou proxy, puis réessayez.",
+      "Gmail needs a browser sign-in. Sign in to Google in your browser, complete any security checks, then try Add again.": "Gmail demande une connexion dans le navigateur. Connectez-vous à Google dans votre navigateur, terminez les vérifications de sécurité, puis réessayez Ajouter.",
+      "Gmail refused the sign-in. Check your app password, then try again.": "Gmail a refusé la connexion. Vérifiez votre mot de passe d'application, puis réessayez.",
+      "Could not verify Gmail. Try again, or copy the diagnostics for support.": "Impossible de vérifier Gmail. Réessayez ou copiez le diagnostic pour l'assistance.",
+      "Checking Gmail. This can take up to 20 seconds.": "Vérification de Gmail. Cela peut prendre jusqu'à 20 secondes.",
+      "Copy diagnostics": "Copier le diagnostic",
       "Import from other apps": "Importer depuis d’autres applications",
       "Server address": "Adresse du serveur",
       "Command, e.g. npx -y some-mcp": "Commande, ex. npx -y some-mcp",
@@ -16955,6 +17064,17 @@ var init_fr = __esm({
       "Show hidden": "Afficher les fichiers cachés",
       "Filter files…": "Filtrer les fichiers…",
       "Workspace folder is empty": "Le dossier de travail est vide",
+      "Search cancelled — showing partial results": "Recherche annulée — affichage des résultats partiels",
+      "Some folders could not be read — results may be incomplete": "Certains dossiers n’ont pas pu être lus — les résultats peuvent être incomplets",
+      "Results may be incomplete": "Les résultats peuvent être incomplets",
+      "Updated · Reload": "Mis à jour · Recharger",
+      "Auto-refresh": "Actualisation auto",
+      "Wrap lines": "Retour à la ligne",
+      "Zoom": "Zoom",
+      "Zoom in": "Zoom avant",
+      "Zoom out": "Zoom arrière",
+      "Fit to view": "Ajuster à la vue",
+      "Reset zoom": "Réinitialiser le zoom",
       "No matching files": "Aucun fichier correspondant",
       "Showing first {count} entries": "Affichage des {count} premières entrées",
       "Changes": "Modifications",
@@ -18205,6 +18325,11 @@ var init_de = __esm({
       "Approvals": "Genehmigungen",
       "Approval model": "Genehmigungsmodell",
       "Review for me": "Für mich prüfen",
+      "Permissions: {permission}": "Berechtigungen: {permission}",
+      "Read files only; changes require approval.": "Nur Lesen; Änderungen erfordern eine Genehmigung.",
+      "Edit inside the workspace; wider access asks you.": "Bearbeitet im Arbeitsbereich; darüber hinaus wird nachgefragt.",
+      "Workspace access with model review; uncertain cases ask you.": "Arbeitsbereich-Zugriff mit Modellprüfung; unsichere Fälle werden nachgefragt.",
+      "Edit files and run commands without asking.": "Bearbeitet Dateien und führt Befehle ohne Rückfrage aus.",
       "Follow team default": "Team-Standardmodell verwenden",
       "Reviews pending approval requests; uncertain decisions come back to you.": "Prüft ausstehende Genehmigungsanfragen; bei Unsicherheit wirst du um eine Entscheidung gebeten.",
       "Recent approval reviews": "Letzte Genehmigungsprüfungen",
@@ -20101,6 +20226,14 @@ var init_de = __esm({
       "SMTP host": "SMTP-Server",
       "Sign in with Google": "Mit Google anmelden",
       "Verifying…": "Wird überprüft…",
+      "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.": "Gmail hat nicht innerhalb von 20 Sekunden geantwortet. Prüfe, ob dein Netzwerk oder Proxy Gmail erreicht, und versuche es erneut.",
+      "Could not reach Gmail. Check your network, firewall, or proxy, then try again.": "Gmail ist nicht erreichbar. Prüfe Netzwerk, Firewall oder Proxy und versuche es erneut.",
+      "Could not open a secure connection to Gmail. Check your network or proxy settings, then try again.": "Es konnte keine sichere Verbindung zu Gmail hergestellt werden. Prüfe deine Netzwerk- oder Proxy-Einstellungen und versuche es erneut.",
+      "Gmail needs a browser sign-in. Sign in to Google in your browser, complete any security checks, then try Add again.": "Gmail verlangt eine Anmeldung im Browser. Melde dich im Browser bei Google an, schließe die Sicherheitsprüfungen ab und tippe dann erneut auf Hinzufügen.",
+      "Gmail refused the sign-in. Check your app password, then try again.": "Gmail hat die Anmeldung abgelehnt. Prüfe dein App-Passwort und versuche es erneut.",
+      "Could not verify Gmail. Try again, or copy the diagnostics for support.": "Gmail konnte nicht überprüft werden. Versuche es erneut oder kopiere die Diagnose für den Support.",
+      "Checking Gmail. This can take up to 20 seconds.": "Gmail wird geprüft. Das kann bis zu 20 Sekunden dauern.",
+      "Copy diagnostics": "Diagnose kopieren",
       "Import from other apps": "Aus anderen Apps importieren",
       "Server address": "Serveradresse",
       "Command, e.g. npx -y some-mcp": "Befehl, z. B. npx -y some-mcp",
@@ -20685,6 +20818,17 @@ var init_de = __esm({
       "Show hidden": "Versteckte anzeigen",
       "Filter files…": "Dateien filtern…",
       "Workspace folder is empty": "Arbeitsordner ist leer",
+      "Search cancelled — showing partial results": "Suche abgebrochen — Teilresultate werden angezeigt",
+      "Some folders could not be read — results may be incomplete": "Einige Ordner konnten nicht gelesen werden — Ergebnisse sind möglicherweise unvollständig",
+      "Results may be incomplete": "Ergebnisse sind möglicherweise unvollständig",
+      "Updated · Reload": "Aktualisiert · Neu laden",
+      "Auto-refresh": "Automatisch aktualisieren",
+      "Wrap lines": "Zeilenumbruch",
+      "Zoom": "Zoom",
+      "Zoom in": "Vergrößern",
+      "Zoom out": "Verkleinern",
+      "Fit to view": "An Ansicht anpassen",
+      "Reset zoom": "Zoom zurücksetzen",
       "No matching files": "Keine passenden Dateien",
       "Showing first {count} entries": "Erste {count} Einträge werden angezeigt",
       "Changes": "Änderungen",
@@ -22164,6 +22308,11 @@ function language() {
   const active = service?.getLocale?.().active;
   return typeof active === "string" ? active : "en";
 }
+function localeKey() {
+  const active = language();
+  const rev = service?.getSnapshot?.()?.revision ?? 0;
+  return `${active}:${rev}:${loadedPacks.size}`;
+}
 var dateLocale = () => DATE_LOCALES[resolveLangKey(language())] ?? "en-US";
 var labels = null;
 function mdLabels() {
@@ -23282,9 +23431,9 @@ function hasOtherTabPartDraft({ chatId, part, text }, storage = globalThis.local
 var contentText2 = (content) => Array.isArray(content) ? content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text).join("") : "";
 var isQuoteLine = (line) => line.startsWith(">");
 function normalizeQuoteText(text) {
-  const normalized = text.replace(/\r\n?/gu, "\n").trim();
-  if (!normalized.includes(">")) return normalized;
-  const lines = normalized.split("\n");
+  const normalized2 = text.replace(/\r\n?/gu, "\n").trim();
+  if (!normalized2.includes(">")) return normalized2;
+  const lines = normalized2.split("\n");
   const out = [];
   let prevKind = null;
   let pendingBlanks = [];
@@ -25029,23 +25178,67 @@ function painted({ appearance, background, pictureUrl: pictureUrl2 = () => void 
   return { shown, paint: shown === void 0 ? void 0 : backgroundPaint(shown, pictureUrl2) };
 }
 var backgroundShown = (options) => painted(options).paint !== void 0;
+function dataUrlToBlob(url, fallbackMime = "") {
+  if (typeof url !== "string" || url.slice(0, 5).toLowerCase() !== "data:") return null;
+  const comma = url.indexOf(",");
+  if (comma === -1) return null;
+  const meta = url.slice(5, comma);
+  const isBase64 = /;base64$/i.test(meta);
+  const mime = (isBase64 ? meta.slice(0, -7) : meta).split(";")[0] || fallbackMime;
+  const payload = url.slice(comma + 1);
+  try {
+    let bytes;
+    if (isBase64) {
+      if (typeof Uint8Array.fromBase64 === "function") {
+        bytes = Uint8Array.fromBase64(payload);
+      } else {
+        const binary2 = atob(payload);
+        bytes = new Uint8Array(binary2.length);
+        for (let i = 0; i < binary2.length; i += 1) bytes[i] = binary2.charCodeAt(i);
+      }
+    } else {
+      bytes = new TextEncoder().encode(decodeURIComponent(payload));
+    }
+    return new Blob([bytes], { type: mime });
+  } catch {
+    return null;
+  }
+}
 var pictures = /* @__PURE__ */ new Map();
 var RETRY_MS = 6e4;
 function pictureUrl(id, call2, loaded) {
   const known = pictures.get(id);
   if (typeof known === "string") return known;
+  if (known instanceof Set) {
+    if (typeof loaded === "function") known.add(loaded);
+    return void 0;
+  }
   if (known === void 0 || typeof known === "number" && Date.now() - known > RETRY_MS) {
-    pictures.set(id, null);
+    const waiters = /* @__PURE__ */ new Set();
+    if (typeof loaded === "function") waiters.add(loaded);
+    pictures.set(id, waiters);
     const failed = () => pictures.set(id, Date.now());
-    void call2("background-picture", { id }).then(async (picture) => {
-      if (picture?.image === void 0) {
+    void call2("background-picture", { id }).then((picture) => {
+      const blob = dataUrlToBlob(picture?.image, picture?.mime);
+      if (blob === null) {
         failed();
         return;
       }
-      const blob = await (await fetch(picture.image)).blob();
-      pictures.set(id, URL.createObjectURL(blob));
-      loaded();
-    }).catch(failed);
+      let objectUrl;
+      try {
+        objectUrl = URL.createObjectURL(blob);
+      } catch {
+        failed();
+        return;
+      }
+      pictures.set(id, objectUrl);
+      for (const notify of waiters) {
+        try {
+          notify();
+        } catch {
+        }
+      }
+    }, failed);
   }
   return void 0;
 }
@@ -25254,6 +25447,55 @@ function writeSkinSurfaceVars(doc, read) {
       }
     }
   };
+}
+
+// src/client/message-jump.js
+var HIGHLIGHT_MS = 1800;
+var HIGHLIGHT_CLASS = "bt-message-jump";
+var messageJumpTarget = (sessionId, target) => Number.isInteger(target?.turn) && !(target.group && target.synthetic && !target.messageId) ? { sessionId, turn: target.turn, snippet: target.snippet, synthetic: target.synthetic === true, role: target.role, ...target.group ? { group: true } : {}, ...target.messageId ? { messageId: target.messageId } : {} } : null;
+var messageAnchor = (sessionId, turn, role, messageId) => sessionId !== void 0 ? { "data-bt-message-session": sessionId, "data-bt-message-turn": Number.isInteger(turn) ? turn : void 0, "data-bt-message-role": role, "data-bt-message-id": messageId } : void 0;
+var sessionEventMessageId = (seq) => Number.isInteger(seq) ? `event:${seq}` : void 0;
+var normalized = (text) => String(text ?? "").replace(/\s+/g, "").toLowerCase();
+function findMessageRow(root, { sessionId, turn, snippet, synthetic, role, group, messageId }, allowFallback = true) {
+  const selector = messageId ? "[data-bt-message-id]" : synthetic ? "[data-bt-message-session]" : `[data-bt-message-turn="${turn}"]`;
+  const rows2 = [...root?.querySelectorAll(selector) ?? []].filter((row) => row.getAttribute("data-bt-message-session") === sessionId);
+  const preferred = role === void 0 ? rows2 : rows2.filter((row) => row.getAttribute("data-bt-message-role") === role);
+  if (messageId) return preferred.find((row) => row.getAttribute("data-bt-message-id") === messageId);
+  if (group) return synthetic ? void 0 : preferred[0];
+  const match = normalized(snippet).replace(/^…/, "");
+  const matches3 = match ? preferred.filter((row) => normalized(row.textContent).includes(match)) : [];
+  if (synthetic) return matches3.length === 1 ? matches3[0] : void 0;
+  return matches3[0] ?? (allowFallback ? preferred[0] ?? rows2[0] : void 0);
+}
+var highlights = /* @__PURE__ */ new WeakMap();
+function highlightMessage(row, onClear) {
+  highlights.get(row)?.();
+  row.scrollIntoView({ block: "center", behavior: "instant" });
+  row.classList.add(HIGHLIGHT_CLASS);
+  const clear = () => {
+    clearTimeout(timer2);
+    row.classList.remove(HIGHLIGHT_CLASS);
+    highlights.delete(row);
+    onClear?.();
+  };
+  const timer2 = setTimeout(clear, HIGHLIGHT_MS);
+  highlights.set(row, clear);
+}
+function jumpToMountedMessage(root, target, currentSession, isCurrent) {
+  const started = Date.now();
+  const find = () => {
+    if (!isCurrent() || Date.now() - started >= 2e3) return;
+    const row = currentSession() === target.sessionId ? findMessageRow(root, target) : void 0;
+    if (row) highlightMessage(row);
+    else setTimeout(find, 50);
+  };
+  setTimeout(find, 0);
+}
+function messageJumpStep({ row, waiting, failed, cursor }, triedCursors) {
+  if (row) return "found";
+  if (waiting) return "wait";
+  if (failed || cursor == null || triedCursors.has(cursor)) return "stop";
+  return "load";
 }
 
 // src/client/css-scale.js
@@ -26282,7 +26524,7 @@ html[data-platform=darwin] .bt-panel [data-window-drag] :is(.bt-ptabs-in,a,butto
 .bt-drawer-model{display:flex;flex-direction:column}
 .bt-drawer-model .bt-note{margin-top:6px}
 .bt-drawer-permission{display:flex;flex-direction:column}
-.bt-seg button.bt-perm-danger,.bt-seg button.bt-perm-danger[aria-pressed=true],.bt-kv span.bt-perm-danger{color:var(--bt-danger)}
+.bt-kv span.bt-perm-danger{color:var(--bt-danger)}
 
 /* Settings dialog: a 212px searchable nav rail beside the page. */
 .bt-settings-layer{position:fixed;inset:var(--bt-chrome-top,0px) 0 0;z-index:60;display:flex;align-items:center;justify-content:center;font-family:var(--bt-font)}
@@ -27376,6 +27618,9 @@ body[data-bt-effects=off] :is(.bt-settings-layer,.bt-mem-layer,.bt-palette-layer
 body[data-bt-effects=off] :is(.bt-spin,.bt-model-spin,.bt-mem-spin,.bt-loading-spin){animation-timing-function:steps(8)!important;transition:none!important}
 `;
 var CONVERSATION_CSS = `
+.bt-message-jump{outline:2px solid var(--bt-accent);outline-offset:2px;border-radius:8px}
+@media(prefers-reduced-motion:no-preference){.bt-message-jump{animation:bt-message-jump-fade 1.8s both}}
+@keyframes bt-message-jump-fade{75%{outline-color:var(--bt-accent)}to{outline-color:transparent}}
 .bt-think{font-size:13px;line-height:18px;color:var(--bt-ink-2);margin:2px 0 4px;max-width:calc(var(--bt-msg-w) * 100%)}
 body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-think summary{cursor:pointer;list-style:none;display:inline-flex;align-items:center;gap:6px}
@@ -39025,8 +39270,10 @@ function useAnchoredMenu(minWidth = 240, align = "right") {
     const onKey = (event) => {
       stepMenuFocus(menu.current, event, button.current);
     };
-    const onScroll = (event) => {
-      if (!menu.current?.contains(event.target)) close();
+    const onScroll = ({ target }) => {
+      if (target !== document && !(target instanceof Element)) return;
+      if (menu.current?.contains(target)) return;
+      if (target === document || target === document.scrollingElement || target.contains(button.current)) close();
     };
     window.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey, true);
@@ -44121,10 +44368,31 @@ var guessProvider = (address) => {
   if (["icloud.com", "me.com", "mac.com"].includes(domain)) return "icloud";
   return "";
 };
+var GMAIL_FAILURES = {
+  "bot/mail-gmail-timeout": "Gmail did not answer within 20 seconds. Check that your network or proxy can reach Gmail, then try again.",
+  "bot/mail-gmail-network": "Could not reach Gmail. Check your network, firewall, or proxy, then try again.",
+  "bot/mail-gmail-tls": "Could not open a secure connection to Gmail. Check your network or proxy settings, then try again.",
+  "bot/mail-gmail-auth": "Gmail refused the sign-in. Check your app password, then try again.",
+  "bot/mail-gmail-signin": "Gmail needs a browser sign-in. Sign in to Google in your browser, complete any security checks, then try Add again.",
+  "bot/mail-gmail-verification": "Could not verify Gmail. Try again, or copy the diagnostics for support."
+};
+function mailDiagnostics(code, provider) {
+  const facts = clientFacts();
+  return [
+    "DS Bot mailbox add diagnostics",
+    `Code: ${code}`,
+    `Provider: ${provider}`,
+    `Surface: ${facts.surface}`,
+    `Language: ${facts.language}`,
+    `User agent: ${facts.userAgent}`,
+    `Time: ${(/* @__PURE__ */ new Date()).toISOString()}`
+  ].join("\n");
+}
 function MailForm({ mail, actions, onClose }) {
   const [fields, setFields] = (0, import_react34.useState)({ address: "", password: "", provider: "", imapHost: "", smtpHost: "" });
   const [busy, setBusy] = (0, import_react34.useState)(false);
   const [error, setError] = (0, import_react34.useState)(null);
+  const [copies, setCopies] = (0, import_react34.useState)(0);
   const busyRef = (0, import_react34.useRef)(false);
   const set = (key, value) => setFields((current2) => ({ ...current2, [key]: value }));
   const chosen = fields.provider || guessProvider(fields.address) || "qq";
@@ -44135,11 +44403,18 @@ function MailForm({ mail, actions, onClose }) {
     busyRef.current = true;
     setBusy(true);
     setError(null);
+    setCopies(0);
     void Promise.resolve().then(task).then(done, (failure) => {
-      setError(failure?.message ?? String(failure));
+      const code = typeof failure?.code === "string" ? failure.code : void 0;
+      setError({ message: failure?.message ?? String(failure), code, provider: chosen });
     }).finally(() => {
       busyRef.current = false;
       setBusy(false);
+    });
+  };
+  const gmailFailure = error && Object.hasOwn(GMAIL_FAILURES, error.code ?? "") ? GMAIL_FAILURES[error.code] : null;
+  const copyDiagnostics = () => {
+    void navigator.clipboard?.writeText(mailDiagnostics(error.code, error.provider)).then(() => setCopies((n) => n + 1), () => {
     });
   };
   const add = () => go(() => actions.mailAccountAdd({ address: fields.address.trim(), password: fields.password, provider: chosen, imapHost: fields.imapHost.trim(), smtpHost: fields.smtpHost.trim() }), onClose);
@@ -44178,7 +44453,18 @@ function MailForm({ mail, actions, onClose }) {
     input("address", t("Email address"), { type: "email" }),
     (0, import_react34.createElement)("label", { className: "bt-q-field bt-secret-field" }, (0, import_react34.createElement)(MaskedInput, { value: fields.password, onChange: (value) => set("password", value), onEnter: add, label: t(guide?.label ?? "Password or app password"), disabled: busy })),
     chosen === "other" ? (0, import_react34.createElement)("div", { className: "bt-provider-pair" }, input("imapHost", t("IMAP host")), input("smtpHost", t("SMTP host"))) : null,
-    error ? (0, import_react34.createElement)("div", { className: "bt-mail-error", role: "alert" }, hostText(error)) : null,
+    busy && chosen === "gmail" ? (0, import_react34.createElement)("div", { className: "bt-set-hint", role: "status" }, t("Checking Gmail. This can take up to 20 seconds.")) : null,
+    error ? (0, import_react34.createElement)("div", { className: "bt-mail-error", role: "alert" }, gmailFailure ? t(gmailFailure) : hostText(error.message)) : null,
+    gmailFailure ? (0, import_react34.createElement)(
+      "div",
+      { className: "bt-mail-links" },
+      (0, import_react34.createElement)("button", { type: "button", className: "bt-connector-link", onClick: copyDiagnostics }, t("Copy diagnostics")),
+      (0, import_react34.createElement)(
+        "span",
+        { className: "bt-connector-copied", role: "status" },
+        copies > 0 ? (0, import_react34.createElement)("span", { key: copies, className: "bt-connector-copied-text" }, (0, import_react34.createElement)(CheckIcon), t("Copied to clipboard")) : null
+      )
+    ) : null,
     (0, import_react34.createElement)(
       "div",
       { className: "bt-secret-row-actions" },
@@ -45838,7 +46124,7 @@ function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageIma
   const fold = { data, text, shown, folded, control, onClick: tapTools };
   return (0, import_react38.createElement)(
     "div",
-    { ref: row, className: "bt-umsg", "data-steering": steering || void 0 },
+    { ref: row, className: "bt-umsg", "data-steering": steering || void 0, ...messageAnchor(sessionId, node.location?.turn?.turn ?? data.turn, "prompt") },
     (0, import_react38.createElement)(
       "div",
       { className: "bt-ustack" },
@@ -45901,8 +46187,8 @@ var ASSISTANT_ROSTER_FIELDS = ["bots", "byId", "roomsById", "exchangeTurns", "pr
 var TRIGGER_ROSTER_FIELDS = ["bots", "byId", "roomsById", "exchangeTurns", "prefs", "closedCards"];
 var TOOL_ROSTER_FIELDS = ["bots", "byId", "rooms", "roomsById", "exchangeTurns", "prefs", "closedCards", "questions", "views", "secrets", "secretRequests", "connectors", "connectorRequests", "mailRequests", "browser", "computer"];
 var sameStringList = (a, b2) => a === b2 || Array.isArray(a) && Array.isArray(b2) && a.length === b2.length && a.every((item, i) => item === b2[i]);
-var sameBubbles = (a, b2) => sameStringList(a.texts, b2.texts) && a.selfId === b2.selfId && a.actions === b2.actions && a.streaming === b2.streaming && a.lang === b2.lang && a.sessionId === b2.sessionId && a.msgKey === b2.msgKey && a.useUi === b2.useUi && a.lead === b2.lead && a.mentions === b2.mentions && a.fold === b2.fold && a.whole === b2.whole && a.time === b2.time && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
-var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, streaming, sessionId, msgKey, useUi, lead, mentions, lang, fold = FOLD_AT, whole: whole2, time, textInteractionSource }) {
+var sameBubbles = (a, b2) => sameStringList(a.texts, b2.texts) && a.selfId === b2.selfId && a.actions === b2.actions && a.streaming === b2.streaming && a.lang === b2.lang && a.sessionId === b2.sessionId && a.anchor === b2.anchor && a.turn === b2.turn && a.messageId === b2.messageId && a.msgKey === b2.msgKey && a.useUi === b2.useUi && a.lead === b2.lead && a.mentions === b2.mentions && a.fold === b2.fold && a.whole === b2.whole && a.time === b2.time && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
+var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, streaming, sessionId, anchor = true, turn, messageId, msgKey, useUi, lead, mentions, lang, fold = FOLD_AT, whole: whole2, time, textInteractionSource }) {
   const onClick = (event) => {
     const target = mentionTarget(event);
     if (target === null) return;
@@ -45915,7 +46201,7 @@ var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, s
   const reactions = useReadUi((state) => msgKey ? state.reactions?.[msgKey] ?? null : null);
   return (0, import_react39.createElement)(
     "div",
-    { className: "bt-astack", "data-lead": lead ? "" : void 0, onClickCapture: onClick },
+    { className: "bt-astack", "data-lead": lead ? "" : void 0, ...anchor ? messageAnchor(sessionId, turn, "response", messageId) : void 0, onClickCapture: onClick },
     cleaned.map((text, index) => {
       const first = index === 0;
       const last = index === cleaned.length - 1;
@@ -46241,7 +46527,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
       // time makes one Elapsed show settled + running.
       ...thinking !== void 0 ? { at: typeof thinking.time === "number" ? thinking.time - (ms ?? 0) : void 0 } : { ms }
     }) : null,
-    texts2.length ? (0, import_react39.createElement)(Bubbles, { texts: texts2, roster, selfId, actions, streaming: running, sessionId, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ""}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === void 0 ? data.time : void 0, textInteractionSource }) : null
+    texts2.length ? (0, import_react39.createElement)(Bubbles, { texts: texts2, roster, selfId, actions, streaming: running, sessionId, turn: data.turn, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ""}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === void 0 ? data.time : void 0, textInteractionSource }) : null
   );
 }
 var activityParts = (line) => line.split("`").map((part, index) => index % 2 === 1 ? (0, import_react39.createElement)("code", { key: index }, part) : part);
@@ -46328,7 +46614,7 @@ function claimLines(claims) {
   for (const path2 of claims.missingFiles ?? []) lines.push({ kind: "file", text: t("File not found: {path}", { path: path2 }) });
   return lines;
 }
-function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile, room: room2, sessionId, roster, actions, msgKey, useUi, whole: whole2, time, duration, claims, changes }) {
+function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile, room: room2, sessionId, roster, actions, msgKey, useUi, whole: whole2, time, duration, claims, changes, anchorSessionId, turn, messageId }) {
   const ref = (0, import_react39.useRef)(null);
   (0, import_react39.useLayoutEffect)(() => {
     const el = ref.current;
@@ -46353,7 +46639,7 @@ function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile,
   const fileCards = fileList.length > 0 ? (0, import_react39.createElement)(PresentedFiles, { files: fileList, openFile, actions }) : null;
   return (0, import_react39.createElement)(
     "div",
-    { ref, className: "bt-group-msg", "data-bot-id": bot.id },
+    { ref, className: "bt-group-msg", "data-bot-id": bot.id, ...messageAnchor(anchorSessionId, turn, "response", messageId) },
     (0, import_react39.createElement)(
       "span",
       { className: "bt-group-name", style: flat ? void 0 : { color: inkText(colorOf(bot)) } },
@@ -46366,7 +46652,7 @@ function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile,
     filesOnly ? flat ? fileCards : (0, import_react39.createElement)("div", { className: "bt-pfiles-row" }, lead, fileCards) : (0, import_react39.createElement)(
       import_react39.Fragment,
       null,
-      (0, import_react39.createElement)(Bubbles, { texts: visibleTexts, roster, selfId: bot.id, actions, sessionId: quoteSession, msgKey, useUi, lead: flat ? null : lead, whole: whole2, textInteractionSource: true }),
+      (0, import_react39.createElement)(Bubbles, { texts: visibleTexts, roster, selfId: bot.id, actions, sessionId: quoteSession, anchor: anchorSessionId === void 0, msgKey, useUi, lead: flat ? null : lead, whole: whole2, textInteractionSource: true }),
       fileCards
     ),
     changes === void 0 ? null : (0, import_react39.createElement)(ChangesCard, { changes, actions }),
@@ -46538,7 +46824,7 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
   const hasMeta = row.via !== void 0 || showTime && Number.isFinite(row.time);
   return (0, import_react39.createElement)(
     "div",
-    { className: "bt-urow" },
+    { className: "bt-urow", ...messageAnchor(row.sessionId, row.turn, "prompt") },
     attachments,
     showBubble ? (0, import_react39.createElement)(
       "div",
@@ -46581,7 +46867,7 @@ function earlierItems(pages, { cursor, loading } = {}) {
   }
   return { items, hasContent: items.some((item) => item.kind !== "divider") };
 }
-function EarlierParts({ sessionId, roster, actions, openFile, renderUserText }) {
+function EarlierParts({ sessionId, roster, actions, openFile, renderUserText, wrapBotReply }) {
   const [view, setView] = (0, import_react39.useState)({ pages: [], cursor: void 0, loading: true, failed: false, startedAt: null });
   const top = (0, import_react39.useRef)(null);
   const busy = (0, import_react39.useRef)(false);
@@ -46637,10 +46923,10 @@ function EarlierParts({ sessionId, roster, actions, openFile, renderUserText }) 
     observer2.observe(node);
     return () => observer2.disconnect();
   }, [view.cursor, view.loading, view.failed]);
-  const removeBtw = (cardId) => setView((current2) => ({
+  const removeBtw = (0, import_react39.useCallback)((cardId) => setView((current2) => ({
     ...current2,
     pages: current2.pages.map((page) => ({ ...page, btw: page.btw.filter((card) => card?.id !== cardId) }))
-  }));
+  })), []);
   const { items, hasContent } = earlierItems(view.pages, view);
   return (0, import_react39.createElement)(
     "div",
@@ -46650,58 +46936,105 @@ function EarlierParts({ sessionId, roster, actions, openFile, renderUserText }) 
       { ref: top, className: "bt-earlier-top" },
       view.loading ? (0, import_react39.createElement)(Shimmer, null, t("Loading earlier messages…")) : view.failed ? (0, import_react39.createElement)("button", { type: "button", className: "bt-soft", onClick: () => load(view.cursor) }, t("Couldn’t load earlier messages · Retry")) : view.cursor ? (0, import_react39.createElement)("button", { type: "button", className: "bt-soft", onClick: () => load(view.cursor) }, t("Load earlier")) : null
     ),
-    (0, import_react39.createElement)(ChatRows, { items, sessionId, roster, actions, openFile, onBtwDelete: removeBtw, renderUserText }),
+    (0, import_react39.createElement)(ChatRows, { items, sessionId, roster, actions, openFile, onBtwDelete: removeBtw, renderUserText, wrapBotReply }),
     hasContent ? (0, import_react39.createElement)(PartLine, { time: view.startedAt }) : null
   );
 }
 var NOOP_UI = () => void 0;
-function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: clock5 = false, openFile, onBtwDelete, renderUserAttachments, renderUserText }) {
-  const selfId = roster.byId[sessionId]?.id;
-  const visit = useUi((state) => state?.visits?.[sessionId]);
-  const rows2 = [];
-  for (const item of items) {
-    const last = rows2.at(-1);
-    if (item.kind === "divider" && last?.kind === "divider") {
-      rows2[rows2.length - 1] = item;
-    } else if (item.kind === "bot" && last?.kind === "bot") {
-      last.texts.push(item.text);
-      last.end = item.time;
-    } else rows2.push(item.kind === "bot" ? { kind: "bot", texts: [item.text], time: item.time, end: item.time } : item);
+function stableChatRowBaseKey(row) {
+  const seg = row.sessionId !== void 0 && row.sessionId !== null ? `${row.sessionId}:` : "";
+  if (row.id !== void 0 && row.id !== null) return `${seg}${row.kind}:id:${row.id}`;
+  switch (row.kind) {
+    case "post":
+      return `${seg}post:${row.seq ?? row.time ?? ""}:${row.botId ?? ""}`;
+    case "view":
+      return `${seg}view:${row.callId ?? row.time ?? ""}`;
+    case "btw":
+      return `${seg}btw:${row.card?.id ?? row.time ?? ""}`;
+    case "divider":
+      return `${seg}divider:${row.time ?? ""}`;
+    case "bot":
+      return `${seg}bot:${row.time ?? ""}`;
+    case "relay":
+      return `${seg}relay:${row.reply?.botId ?? ""}:${row.reply?.kind ?? ""}:${row.time ?? row.reply?.time ?? ""}`;
+    case "event":
+      return `${seg}event:${row.role ?? ""}:${row.botId ?? row.roomId ?? ""}:${row.time ?? ""}`;
+    case "user":
+      return `${seg}user:${row.seq ?? row.time ?? ""}`;
+    default:
+      return `${seg}${row.kind ?? "row"}:${row.seq ?? row.time ?? ""}`;
   }
-  (0, import_react39.useEffect)(() => {
-    if (!clock5 || typeof actions?.noteTurnTime !== "function") return;
-    rows2.forEach((row, index) => {
-      if (row.kind !== "divider" && Number.isFinite(row.time)) {
-        actions.noteTurnTime(sessionId, row.seq ?? `row:${index}`, "first", row.time);
-      }
-    });
-  }, [clock5, sessionId, items, actions]);
-  let before;
-  let newShown = false;
-  return rows2.flatMap((row, index) => {
-    const key = rows2.length - index;
-    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete, renderUserAttachments, renderUserText });
-    if (row.kind === "divider") {
-      before = void 0;
-      return [shown];
-    }
-    const pause = clock5 && Number.isFinite(row.time) && (before === void 0 || row.time - before >= SEPARATOR_GAP_MS);
-    if (Number.isFinite(row.end ?? row.time)) before = row.end ?? row.time;
-    const showNew = clock5 && !newShown && unseenSince(visit, row.time);
-    if (showNew) newShown = true;
-    const out = [];
-    if (showNew) out.push((0, import_react39.createElement)(NewDivider, { key: `${key}:new` }));
-    if (pause) out.push((0, import_react39.createElement)("div", { key: `${key}:clock`, className: "bt-time-sep", role: "separator" }, clockLabel(row.time)));
-    out.push(shown);
-    return out;
-  });
 }
-function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete, renderUserAttachments, renderUserText }) {
+var MemoEarlierUser = memo(EarlierUser, void 0, "EarlierUser");
+var MemoGroupMessage = memo(GroupMessage, void 0, "GroupMessage");
+var MemoPartLine = memo(PartLine, void 0, "PartLine");
+var MemoEventLine = memo(EventLine, void 0, "EventLine");
+var MemoGroupEvent = memo(GroupEvent, void 0, "GroupEvent");
+var MemoBubbles = memo(Bubbles, void 0, "Bubbles");
+var MemoRelayEvent = memo(RelayEvent, void 0, "RelayEvent");
+var fallbackBotCache = /* @__PURE__ */ new WeakMap();
+var wholeLoaderCache = /* @__PURE__ */ new WeakMap();
+var viewArgsCache = /* @__PURE__ */ new WeakMap();
+function stableFallbackBot(row, id, name, color) {
+  let cached = fallbackBotCache.get(row);
+  if (!cached || cached.id !== id || cached.name !== name || cached.color !== color) {
+    cached = { id, name, color };
+    fallbackBotCache.set(row, cached);
+  }
+  return cached;
+}
+function stableWhole(row, actions) {
+  if (!row.file) return void 0;
+  let cached = wholeLoaderCache.get(row);
+  if (!cached || cached.file !== row.file || cached.length !== row.length || cached.actions !== actions) {
+    cached = {
+      file: row.file,
+      length: row.length,
+      actions,
+      value: { length: row.length, load: () => actions.fileText(row.file) }
+    };
+    wholeLoaderCache.set(row, cached);
+  }
+  return cached.value;
+}
+function stableViewArgs(row) {
+  let cached = viewArgsCache.get(row);
+  if (!cached || cached.title !== row.title || cached.view !== row.view) {
+    cached = {
+      title: row.title,
+      view: row.view,
+      value: { text: (name) => name === "title" ? row.title : void 0, value: (name) => name === "view" ? row.view : void 0 }
+    };
+    viewArgsCache.set(row, cached);
+  }
+  return cached.value;
+}
+var eventBotsCache = /* @__PURE__ */ new WeakMap();
+var stableEventBots = (row, other) => {
+  let cached = eventBotsCache.get(row);
+  if (!cached || cached.other !== other) {
+    cached = { other, value: [other] };
+    eventBotsCache.set(row, cached);
+  }
+  return cached.value;
+};
+var eventOpenCache = /* @__PURE__ */ new WeakMap();
+var stableEventOpen = (row, selfId, otherId, actions) => {
+  let cached = eventOpenCache.get(row);
+  if (!cached || cached.selfId !== selfId || cached.otherId !== otherId || cached.actions !== actions) {
+    cached = { selfId, otherId, actions, value: () => {
+      if (selfId && otherId) actions.openExchange(selfId, otherId);
+    } };
+    eventOpenCache.set(row, cached);
+  }
+  return cached.value;
+};
+function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale }) {
   switch (row.kind) {
     case "divider":
-      return (0, import_react39.createElement)(PartLine, { key, time: row.time });
+      return (0, import_react39.createElement)(MemoPartLine, { key, time: row.time, locale });
     case "user":
-      return (0, import_react39.createElement)(EarlierUser, { key, row, sessionId, roster, actions, renderUserAttachments, renderUserText });
+      return (0, import_react39.createElement)(MemoEarlierUser, { key, row, sessionId, roster, actions, renderUserAttachments, renderUserText, locale });
     case "answer":
       return (0, import_react39.createElement)(AnsweredReply, { key, node: { data: row } });
     // A question or view card closed without an answer on it.
@@ -46709,17 +47042,18 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
       return row.view === void 0 ? (0, import_react39.createElement)("div", { key, className: "bt-q-inline" }, (0, import_react39.createElement)(SettledQuestion, { question: row.question, closed: row.closed })) : (0, import_react39.createElement)(ClosedView, { key, title: row.title, view: row.view, closed: row.closed });
     // A display-only view replays from the blueprint the host kept on the call.
     case "view":
-      return (0, import_react39.createElement)(WidgetCell, { key, sessionId, callId: row.callId, args: { text: (name) => name === "title" ? row.title : void 0, value: (name) => name === "view" ? row.view : void 0 }, done: true, isError: false, roster, actions });
+      return (0, import_react39.createElement)(WidgetCell, { key, sessionId, callId: row.callId, args: stableViewArgs(row), done: true, isError: false, roster, actions });
     case "bot": {
-      const bubbles = (0, import_react39.createElement)(Bubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? sessionId : void 0, msgKey: useUi ? `${sessionId}:${row.time}` : void 0, useUi, fold: FOLD_HUGE, textInteractionSource: true });
+      const bubbles = (0, import_react39.createElement)(MemoBubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? sessionId : void 0, msgKey: useUi ? `${sessionId}:${row.time}` : void 0, useUi, fold: FOLD_HUGE, textInteractionSource: true, locale });
       const speaker = layoutOf(roster.prefs) === "flat" ? roster.byId[selfId] : void 0;
-      return speaker ? (0, import_react39.createElement)(import_react39.Fragment, { key }, (0, import_react39.createElement)(SpeakerHead, { bot: speaker, time: row.time }), bubbles) : bubbles;
+      const reply = speaker ? (0, import_react39.createElement)(import_react39.Fragment, { key }, (0, import_react39.createElement)(SpeakerHead, { bot: speaker, time: row.time }), bubbles) : bubbles;
+      return wrapBotReply ? wrapBotReply(reply, row.sessionId, key) : reply;
     }
     case "btw":
       return (0, import_react39.createElement)(BtwCardView, { key, card: row.card, sessionId, actions, onDeleted: onBtwDelete });
     case "post": {
-      const poster = roster.byId[row.botId] ?? { id: row.botId, name: row.name ?? t("a Bot"), color: row.color ?? "gray" };
-      return (0, import_react39.createElement)(GroupMessage, {
+      const poster = roster.byId[row.botId] ?? stableFallbackBot(row, row.botId, row.name ?? t("a Bot"), row.color ?? "gray");
+      return (0, import_react39.createElement)(MemoGroupMessage, {
         key,
         bot: poster,
         text: row.file ? stripLongNote(row.text) : row.text,
@@ -46736,17 +47070,21 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
         claims: row.claims,
         changes: row.changes,
         useUi,
-        whole: row.file ? { length: row.length, load: () => actions.fileText(row.file) } : void 0
+        whole: stableWhole(row, actions),
+        locale,
+        anchorSessionId: row.sessionId,
+        turn: row.turn,
+        messageId: row.messageId
       });
     }
     case "relay": {
       const reply = row.reply;
-      const speaker = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name ?? t("a Bot"), color: reply.color ?? "gray" };
-      return (0, import_react39.createElement)(RelayEvent, { key, reply, bot: speaker, sessionId, actions });
+      const speaker = roster.byId[reply.botId] ?? stableFallbackBot(row, reply.botId, reply.name ?? t("a Bot"), reply.color ?? "gray");
+      return (0, import_react39.createElement)(MemoRelayEvent, { key, reply, bot: speaker, sessionId, actions, locale });
     }
     case "event": {
-      if (row.role === "report") return (0, import_react39.createElement)(GroupEvent, { key, prefix: t("Replies from"), room: roster.roomsById[row.roomId], name: t("a group chat"), roster, actions });
-      const other = roster.byId[row.botId] ?? { id: row.botId, name: row.name ?? t("a Bot"), color: "gray" };
+      if (row.role === "report") return (0, import_react39.createElement)(MemoGroupEvent, { key, prefix: t("Replies from"), room: roster.roomsById[row.roomId], name: t("a group chat"), roster, actions, locale });
+      const other = roster.byId[row.botId] ?? stableFallbackBot(row, row.botId, row.name ?? t("a Bot"), "gray");
       const prefix = {
         stopped: t("Stopped by"),
         cancelled: t("Cancelled by"),
@@ -46755,13 +47093,78 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
         answer: t("Answer from"),
         reply: t("Reply from")
       }[row.role] ?? t("Message from");
-      return (0, import_react39.createElement)(EventLine, { key, prefix, bots: [other], onOpen: () => {
-        if (selfId && other.id) actions.openExchange(selfId, other.id);
-      }, whole: true });
+      return (0, import_react39.createElement)(MemoEventLine, { key, prefix, bots: stableEventBots(row, other), onOpen: stableEventOpen(row, selfId, other.id, actions), whole: true, locale });
     }
     default:
       return null;
   }
+}
+function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: clock5 = false, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply }) {
+  const selfId = roster.byId[sessionId]?.id;
+  const visit = useUi((state) => state?.visits?.[sessionId]);
+  const locale = localeKey();
+  const botRunCacheRef = (0, import_react39.useRef)(/* @__PURE__ */ new Map());
+  const rows2 = (0, import_react39.useMemo)(() => {
+    const prevCache = botRunCacheRef.current;
+    const nextCache = /* @__PURE__ */ new Map();
+    const out = [];
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      const last = out.at(-1);
+      if (item.kind === "divider" && last?.kind === "divider") {
+        out[out.length - 1] = item;
+      } else if (item.kind === "bot") {
+        const texts2 = [item.text];
+        let end = item.time;
+        while (i + 1 < items.length && items[i + 1].kind === "bot" && (items[i + 1].sessionId ?? null) === (item.sessionId ?? null)) {
+          i += 1;
+          texts2.push(items[i].text);
+          end = items[i].time;
+        }
+        const runKey = `${item.sessionId ?? ""}:${item.id ?? ""}:${item.time ?? ""}:${end ?? ""}:${texts2.length}`;
+        const cached = prevCache.get(runKey);
+        const same = cached && cached.texts.length === texts2.length && cached.texts.every((value, idx) => value === texts2[idx]);
+        const merged = same ? cached : { ...item.sessionId !== void 0 ? { sessionId: item.sessionId } : {}, ...item.id !== void 0 ? { id: item.id } : {}, kind: "bot", texts: texts2, time: item.time, end };
+        nextCache.set(runKey, merged);
+        out.push(merged);
+      } else {
+        out.push(item);
+      }
+    }
+    botRunCacheRef.current = nextCache;
+    return out;
+  }, [items]);
+  (0, import_react39.useEffect)(() => {
+    if (!clock5 || typeof actions?.noteTurnTime !== "function") return;
+    rows2.forEach((row, index) => {
+      if (row.kind !== "divider" && Number.isFinite(row.time)) {
+        actions.noteTurnTime(sessionId, row.seq ?? `row:${index}`, "first", row.time);
+      }
+    });
+  }, [clock5, sessionId, rows2, actions]);
+  let before;
+  let newShown = false;
+  const seenKeys = /* @__PURE__ */ new Map();
+  return rows2.flatMap((row) => {
+    const baseKey = stableChatRowBaseKey(row);
+    const count = seenKeys.get(baseKey) ?? 0;
+    seenKeys.set(baseKey, count + 1);
+    const key = count === 0 ? baseKey : `${baseKey}#${count}`;
+    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale });
+    if (row.kind === "divider") {
+      before = void 0;
+      return [shown];
+    }
+    const pause = clock5 && Number.isFinite(row.time) && (before === void 0 || row.time - before >= SEPARATOR_GAP_MS);
+    if (Number.isFinite(row.end ?? row.time)) before = row.end ?? row.time;
+    const showNew = clock5 && !newShown && unseenSince(visit, row.time);
+    if (showNew) newShown = true;
+    const out = [];
+    if (showNew) out.push((0, import_react39.createElement)(NewDivider, { key: `${key}:new` }));
+    if (pause) out.push((0, import_react39.createElement)("div", { key: `${key}:clock`, className: "bt-time-sep", role: "separator" }, clockLabel(row.time)));
+    out.push(shown);
+    return out;
+  });
 }
 function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTurnClock, useUi, actions }) {
   const roster = useRosterPick(useRoster, TRIGGER_ROSTER_FIELDS);
@@ -46818,6 +47221,8 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
           useUi,
           time: data.time,
           claims: source.claims,
+          anchorSessionId: sessionId,
+          turn,
           changes: source.changes,
           whole: file ? { length: source.length, load: () => actions.fileText(file) } : void 0
         });
@@ -50839,7 +51244,10 @@ function TeamSidebar(props) {
   const wideContent = shown !== "rail";
   const updated = useSessions((list) => {
     const stamps = {};
-    for (const id of list.ids) stamps[id] = list.byId[id]?.updatedAt ?? 0;
+    for (const id of list.ids) {
+      const at2 = list.byId[id]?.updatedAt;
+      if (Number.isFinite(at2)) stamps[id] = at2;
+    }
     return JSON.stringify(stamps);
   });
   const order = (0, import_react47.useMemo)(() => {
@@ -51320,13 +51728,14 @@ function TeamSidebar(props) {
     main ? (0, import_react47.createElement)(BotRow, { ...rowProps, bot: main, marked: markedUnread[main.id] === true }) : roster.ready ? null : bootFailed ? (0, import_react47.createElement)(BootFailed, { actions }) : (0, import_react47.createElement)("div", { className: "bt-hint" }, t("Setting up your Main Bot…")),
     (0, import_react47.createElement)("span", { className: "bt-rail-sep", "aria-hidden": true })
   );
-  const foot = wideContent ? (0, import_react47.createElement)("div", { className: "bt-leftcol-foot" }, (0, import_react47.createElement)(AccountLauncher, { seat: false, actions }), (0, import_react47.createElement)(PluginsButton, { actions })) : (0, import_react47.createElement)(
+  const foot = wideContent ? (0, import_react47.createElement)("div", { className: "bt-leftcol-foot" }, (0, import_react47.createElement)(AccountLauncher, { seat: false, actions }), (0, import_react47.createElement)(PluginsButton, { actions }), props.renderFooterActions?.(wideContent)) : (0, import_react47.createElement)(
     "div",
     { className: "bt-leftcol-foot bt-leftcol-foot-rail" },
     (0, import_react47.createElement)(InboxEntry, { roster, open: inboxOpen, rail: true, actions: rowActions }),
     (0, import_react47.createElement)("button", { type: "button", className: "bt-round", "aria-label": t("New…"), title: t("New…"), onClick: () => actions.openNewChat("new") }, (0, import_react47.createElement)(PlusIcon)),
     (0, import_react47.createElement)(AccountLauncher, { seat: false, actions }),
-    (0, import_react47.createElement)(PluginsButton, { actions })
+    (0, import_react47.createElement)(PluginsButton, { actions }),
+    props.renderFooterActions?.(wideContent)
   );
   const content = (0, import_react47.createElement)(
     "div",
@@ -51348,6 +51757,7 @@ function TeamSidebar(props) {
           if (!event.currentTarget.contains(event.relatedTarget)) setDropTarget(null);
         }
       },
+      props.renderPluginRows?.(wideContent),
       wideContent ? main ? (0, import_react47.createElement)(BotRow, { ...rowProps, bot: main, marked: markedUnread[main.id] === true }) : roster.ready ? null : bootFailed ? (0, import_react47.createElement)(BootFailed, { actions }) : (0, import_react47.createElement)("div", { className: "bt-hint" }, t("Setting up your Main Bot…")) : null,
       sections.length > 0 && wideContent ? (0, import_react47.createElement)("div", {
         className: "bt-sec-ungrouped",
@@ -53425,9 +53835,9 @@ function loadShortcutOverrides(storage = typeof localStorage === "undefined" ? n
       if (value === null) {
         if (def.defaultBinding !== null) clean[id] = null;
       } else {
-        const normalized = normalizeBinding(value);
-        if (normalized && validateBinding(normalized, mac).ok && !bindingsEqual(normalized, def.defaultBinding, mac)) {
-          clean[id] = normalized;
+        const normalized2 = normalizeBinding(value);
+        if (normalized2 && validateBinding(normalized2, mac).ok && !bindingsEqual(normalized2, def.defaultBinding, mac)) {
+          clean[id] = normalized2;
         }
       }
     }
@@ -53452,9 +53862,9 @@ function saveShortcutOverrides(overrides, storage = typeof localStorage === "und
       if (value === null) {
         if (def.defaultBinding !== null) clean[id] = null;
       } else {
-        const normalized = normalizeBinding(value);
-        if (normalized && validateBinding(normalized, mac).ok && !bindingsEqual(normalized, def.defaultBinding, mac)) {
-          clean[id] = normalized;
+        const normalized2 = normalizeBinding(value);
+        if (normalized2 && validateBinding(normalized2, mac).ok && !bindingsEqual(normalized2, def.defaultBinding, mac)) {
+          clean[id] = normalized2;
         }
       }
     }
@@ -53503,18 +53913,18 @@ function createShortcutStore({ storage, mac = isMacPlatform() } = {}) {
         commit(nextExplicit);
         return { ok: true };
       }
-      const normalized = normalizeBinding(binding);
-      const check = validateBinding(normalized, mac);
+      const normalized2 = normalizeBinding(binding);
+      const check = validateBinding(normalized2, mac);
       if (!check.ok) return check;
-      const conflict = findConflict(id, normalized, effective, mac);
+      const conflict = findConflict(id, normalized2, effective, mac);
       if (conflict) {
         if (!replaceConflict) return { ok: false, reason: "conflict", conflict };
         nextExplicit[conflict.id] = null;
       }
-      if (bindingsEqual(normalized, def.defaultBinding, mac)) {
+      if (bindingsEqual(normalized2, def.defaultBinding, mac)) {
         delete nextExplicit[id];
       } else {
-        nextExplicit[id] = normalized;
+        nextExplicit[id] = normalized2;
       }
       commit(nextExplicit);
       return { ok: true };
@@ -53602,7 +54012,7 @@ function visibleSidebarTargets(roster, sessionsById = {}, activeId = null, secti
   if (!roster) return [];
   const stamps = {};
   for (const [id, entry] of Object.entries(sessionsById ?? {})) {
-    stamps[id] = entry?.updatedAt ?? 0;
+    if (Number.isFinite(entry?.updatedAt)) stamps[id] = entry.updatedAt;
   }
   const stampOf2 = (item, kind) => {
     if (kind === "agent") {
@@ -56617,17 +57027,58 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
 
 // src/client/permission-picker.js
 var import_react59 = require("react");
-var LABELS2 = { "read-only": "Read only", "workspace-write": "Workspace", "danger-full-access": "Full access", review: "Review for me" };
+var import_react_dom11 = require("react-dom");
+var LABELS2 = {
+  "read-only": "Read only",
+  "workspace-write": "Workspace",
+  "danger-full-access": "Full access",
+  review: "Review for me"
+};
+var DESCRIPTIONS = {
+  "read-only": "Read files only; changes require approval.",
+  "workspace-write": "Edit inside the workspace; wider access asks you.",
+  review: "Workspace access with model review; uncertain cases ask you.",
+  "danger-full-access": "Edit files and run commands without asking."
+};
 var DANGER = /* @__PURE__ */ new Set(["danger-full-access"]);
 var presetDanger = (value) => DANGER.has(value);
 var presetName = (value, catalog) => LABELS2[value] ? t(LABELS2[value]) : catalog?.options?.find((option) => option.value === value)?.name ?? value;
-function PermissionPicker({ catalog, saved, onPick, repick = false }) {
+var presetDescription = (option) => DESCRIPTIONS[option.value] ? t(DESCRIPTIONS[option.value]) : option.description;
+function PresetIcon({ value }) {
+  const props = { width: 15, height: 15, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true };
+  if (value === "read-only") {
+    return (0, import_react59.createElement)(
+      "svg",
+      props,
+      (0, import_react59.createElement)("rect", { x: 4.5, y: 9, width: 11, height: 8, rx: 1.5 }),
+      (0, import_react59.createElement)("path", { d: "M6.75 9V6.75a3.25 3.25 0 0 1 6.5 0V9" })
+    );
+  }
+  const shield = (0, import_react59.createElement)("path", { d: "M10 2.75l6 2.5v4.5c0 3.7-2.55 6.45-6 7.5-3.45-1.05-6-3.8-6-7.5v-4.5z" });
+  if (value === "review") return (0, import_react59.createElement)("svg", props, shield, (0, import_react59.createElement)("path", { d: "M7.4 10.1l1.8 1.8 3.5-3.6" }));
+  if (presetDanger(value)) return (0, import_react59.createElement)("svg", props, shield, (0, import_react59.createElement)("path", { d: "M10 6.75v3.5" }), (0, import_react59.createElement)("path", { d: "M10 13.25h.01" }));
+  return (0, import_react59.createElement)("svg", props, shield);
+}
+function orderedPermissionOptions(options = []) {
+  const safe2 = [];
+  const danger = [];
+  for (const option of options) {
+    if (presetDanger(option.value)) danger.push(option);
+    else safe2.push(option);
+  }
+  return { safe: safe2, danger };
+}
+function PermissionPicker({ catalog, saved, onPick, repick = false, wide = false, disabled = false }) {
+  const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(wide ? 260 : 240);
   const [pending, setPending] = (0, import_react59.useState)(null);
   const flight = (0, import_react59.useRef)({ value: void 0, latest: void 0 });
   (0, import_react59.useEffect)(() => {
     const flying = flight.current.value;
     if (pending === saved && (flying === void 0 || flying === pending)) setPending(null);
   }, [pending, saved]);
+  (0, import_react59.useEffect)(() => {
+    if (disabled && isOpen) close();
+  }, [disabled, isOpen]);
   const send = (value) => {
     flight.current.value = value;
     void Promise.resolve(onPick(value)).then((done) => done !== false, () => false).then((ok) => {
@@ -56642,7 +57093,11 @@ function PermissionPicker({ catalog, saved, onPick, repick = false }) {
     });
   };
   const current2 = pending ?? saved;
+  const currentLabel = presetName(current2, catalog);
+  const currentDanger = presetDanger(current2);
   const pick2 = (value) => {
+    close();
+    button.current?.focus?.({ preventScroll: true });
     if (value === current2 && !repick) return;
     setPending(value);
     if (flight.current.value !== void 0) {
@@ -56651,19 +57106,107 @@ function PermissionPicker({ catalog, saved, onPick, repick = false }) {
     }
     send(value);
   };
+  const toggle = () => {
+    if (disabled) return;
+    if (isOpen) close();
+    else open();
+  };
+  const { safe: safe2, danger } = orderedPermissionOptions(catalog?.options);
+  const renderOption = (option) => {
+    const selected = option.value === current2;
+    const isDanger = presetDanger(option.value);
+    const description = presetDescription(option);
+    return (0, import_react59.createElement)(
+      "button",
+      {
+        key: option.value,
+        type: "button",
+        role: "menuitemradio",
+        "aria-checked": selected,
+        className: "bt-perm-item",
+        "data-value": option.value,
+        "data-danger": isDanger || void 0,
+        title: description ?? option.description,
+        onClick: () => pick2(option.value)
+      },
+      (0, import_react59.createElement)("span", { className: "bt-perm-icon", "aria-hidden": true }, (0, import_react59.createElement)(PresetIcon, { value: option.value })),
+      (0, import_react59.createElement)(
+        "span",
+        { className: "bt-perm-copy" },
+        (0, import_react59.createElement)("span", { className: "bt-perm-name" }, presetName(option.value, catalog)),
+        description ? (0, import_react59.createElement)("span", { className: "bt-perm-desc" }, description) : null
+      ),
+      (0, import_react59.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, selected ? (0, import_react59.createElement)(CheckIcon) : null)
+    );
+  };
+  const portalTarget = typeof document === "undefined" ? null : document.body;
   return (0, import_react59.createElement)(
-    Segmented,
-    { label: t("Permissions"), value: current2, className: "bt-permissions" },
-    catalog.options.map((option) => (0, import_react59.createElement)("button", {
-      key: option.value,
-      type: "button",
-      "aria-pressed": option.value === current2,
-      title: option.description,
-      onClick: () => pick2(option.value),
-      className: presetDanger(option.value) ? "bt-perm-danger" : void 0
-    }, presetName(option.value, catalog)))
+    import_react59.Fragment,
+    null,
+    (0, import_react59.createElement)(
+      "button",
+      {
+        ref: button,
+        type: "button",
+        className: "bt-model-trigger bt-perm-trigger",
+        "data-wide": wide || void 0,
+        "data-danger": currentDanger || void 0,
+        "aria-haspopup": "menu",
+        "aria-expanded": isOpen,
+        "aria-label": t("Permissions: {permission}", { permission: currentLabel }),
+        disabled,
+        onClick: toggle,
+        onKeyDown: (event) => {
+          if (!isOpen && !disabled && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+            event.preventDefault();
+            open();
+          }
+        }
+      },
+      (0, import_react59.createElement)("span", { className: "bt-perm-lead", "aria-hidden": true }, (0, import_react59.createElement)(PresetIcon, { value: current2 })),
+      (0, import_react59.createElement)(
+        "span",
+        { className: "bt-model-copy" },
+        (0, import_react59.createElement)("span", { className: "bt-model-name" }, currentLabel)
+      ),
+      (0, import_react59.createElement)(Caret)
+    ),
+    shownPlace && portalTarget ? (0, import_react_dom11.createPortal)((0, import_react59.createElement)("div", {
+      ref: menu,
+      className: `bt-menu bt-model-menu bt-perm-menu${shownPlace.bottom !== void 0 ? " bt-menu-up" : ""}`,
+      role: "menu",
+      "aria-label": t("Permissions"),
+      style: shownPlace,
+      "data-leaving": leaving || void 0
+    }, (0, import_react59.createElement)(
+      "div",
+      { className: "bt-model-scroll bt-perm-list" },
+      safe2.map(renderOption),
+      safe2.length > 0 && danger.length > 0 ? (0, import_react59.createElement)("div", { className: "bt-menu-sep", role: "separator" }) : null,
+      danger.map(renderOption)
+    )), portalTarget) : null
   );
 }
+var PERMISSION_CSS = `
+.bt-drawer-permission .bt-model-trigger[data-wide]{width:100%;max-width:100%}
+.bt-perm-trigger{gap:8px}
+.bt-perm-lead{flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--bt-ink-2);transition:color .12s ease}
+.bt-perm-trigger:hover .bt-perm-lead,.bt-perm-trigger[aria-expanded=true] .bt-perm-lead{color:var(--bt-ink)}
+.bt-perm-trigger[data-danger]{color:var(--bt-danger);border-color:color-mix(in srgb,var(--bt-danger) 30%,var(--bt-line-2));background:color-mix(in srgb,var(--bt-danger) 7%,var(--bt-hover))}
+.bt-perm-trigger[data-danger]:hover,.bt-perm-trigger[data-danger][aria-expanded=true]{background:color-mix(in srgb,var(--bt-danger) 12%,var(--bt-active))}
+.bt-perm-trigger[data-danger] .bt-perm-lead,.bt-perm-trigger[data-danger]:hover .bt-perm-lead,.bt-perm-trigger[data-danger][aria-expanded=true] .bt-perm-lead{color:var(--bt-danger)}
+.bt-perm-list{padding:6px;gap:2px}
+.bt-menu .bt-perm-item{align-items:flex-start;min-height:40px;padding:7px 8px;gap:8px}
+.bt-perm-icon{flex:none;width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;color:var(--bt-ink-2);transition:color .12s ease}
+.bt-menu .bt-perm-item:hover .bt-perm-icon{color:var(--bt-ink)}
+.bt-menu .bt-perm-item[aria-checked=true] .bt-perm-icon,.bt-menu .bt-perm-item[aria-checked=true] .bt-model-tick{color:var(--bt-accent)}
+.bt-perm-copy{flex:1;display:flex;flex-direction:column;min-width:0;gap:1px}
+.bt-perm-name{font-size:13px;line-height:18px;font-weight:500;color:var(--bt-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-perm-desc{font-size:11px;line-height:15px;color:var(--bt-ink-3);white-space:normal;overflow-wrap:anywhere}
+.bt-menu .bt-perm-item .bt-model-tick{margin-top:1px}
+.bt-menu .bt-perm-item[data-danger] .bt-perm-icon,.bt-menu .bt-perm-item[data-danger] .bt-perm-name,.bt-menu .bt-perm-item[data-danger] .bt-model-tick{color:var(--bt-danger)}
+.bt-menu .bt-perm-item[data-danger]:hover{background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
+`;
 
 // src/client/group-settings.js
 var import_react60 = require("react");
@@ -56691,7 +57234,7 @@ function GroupPermission({ room: room2, catalog, update }) {
     shared2 ? (0, import_react60.createElement)(
       "div",
       { className: "bt-set-row bt-bs-row bt-bs-stack bt-gs-perm bt-veil" },
-      (0, import_react60.createElement)(PermissionPicker, { catalog, saved: room2.permission, onPick: (permission) => update({ permission }) })
+      (0, import_react60.createElement)(PermissionPicker, { catalog, saved: room2.permission, wide: true, onPick: (permission) => update({ permission }) })
     ) : null
   );
 }
@@ -58637,7 +59180,7 @@ var stringToBytes = qrcode.stringToBytes;
 
 // src/client/im-page.js
 var import_react61 = require("react");
-var import_react_dom11 = require("react-dom");
+var import_react_dom12 = require("react-dom");
 var BRAND = { telegram: "telegram", weixin: "wechat", qq: "qq", discord: "discord", slack: "slack" };
 var MONO = { feishu: "飞", dingtalk: "钉", wecom: "企" };
 var GUIDES = {
@@ -58726,7 +59269,7 @@ function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = fa
       (0, import_react61.createElement)("span", { className: "bt-model-name" }, bot?.name ?? room2?.name ?? t("Not bound")),
       (0, import_react61.createElement)(Caret)
     ),
-    shownPlace ? (0, import_react_dom11.createPortal)((0, import_react61.createElement)(
+    shownPlace ? (0, import_react_dom12.createPortal)((0, import_react61.createElement)(
       "div",
       { ref: menu, className: `bt-menu bt-model-menu bt-im-menu${shownPlace.bottom !== void 0 ? " bt-menu-up" : ""}`, role: "menu", "aria-label": label, style: shownPlace, "data-leaving": leaving || void 0 },
       rooms ? (0, import_react61.createElement)("button", { type: "button", role: "menuitemradio", "aria-checked": !bot && !room2, onClick: () => pick2(null) }, (0, import_react61.createElement)("span", { className: "bt-menu-label" }, t("Not bound")), (0, import_react61.createElement)(Tick2, { on: !bot && !room2 })) : null,
@@ -66293,8 +66836,8 @@ function selectReleaseNotes(entry, locale = "en") {
   if (notes === null || typeof notes !== "object") return null;
   const byLower = /* @__PURE__ */ new Map();
   for (const [key, val] of Object.entries(notes)) {
-    const normalized = normalizeNoteValue(val);
-    if (normalized !== null) byLower.set(key.toLowerCase(), { locale: key, ...normalized });
+    const normalized2 = normalizeNoteValue(val);
+    if (normalized2 !== null) byLower.set(key.toLowerCase(), { locale: key, ...normalized2 });
   }
   if (byLower.size === 0) return null;
   const raw = String(locale ?? "en").trim().toLowerCase().replace(/_/gu, "-");
@@ -66953,7 +67496,7 @@ function createSessionStatusSource(ctx) {
 
 // src/client/settings-shell.js
 var import_react80 = require("react");
-var import_react_dom12 = require("react-dom");
+var import_react_dom13 = require("react-dom");
 var SETTINGS_CHILDREN = {
   "settings.launcher": { kind: "single", scope: "root" },
   "settings.trigger": { kind: "single", scope: "root" },
@@ -67233,7 +67776,7 @@ function SettingsShell(props) {
       reset: `${kept.page}:${kept.id ?? ""}`,
       onDismiss: () => actions.closeSettings?.(),
       actions
-    }, (0, import_react_dom12.createPortal)((0, import_react80.createElement)(SettingsDialog, {
+    }, (0, import_react_dom13.createPortal)((0, import_react80.createElement)(SettingsDialog, {
       page: kept.page,
       id: kept.id,
       roster,
@@ -67249,7 +67792,7 @@ function SettingsShell(props) {
       reset: `${rnKept.mode ?? "manual"}:${rnKept.current ?? roster.releaseNotes?.current ?? ""}`,
       onDismiss: () => actions.closeReleaseNotes?.(),
       actions
-    }, (0, import_react_dom12.createPortal)((0, import_react80.createElement)(ReleaseNotesDialog, {
+    }, (0, import_react_dom13.createPortal)((0, import_react80.createElement)(ReleaseNotesDialog, {
       mode: rnKept.mode ?? "manual",
       current: rnKept.current ?? roster.releaseNotes?.current ?? null,
       notesUrl: rnKept.notesUrl ?? updateNotesUrl,
@@ -67690,7 +68233,7 @@ function installFrameWatch(frame3) {
 
 // src/client/header.js
 var import_react81 = require("react");
-var import_react_dom13 = require("react-dom");
+var import_react_dom14 = require("react-dom");
 var GoArrow = () => (0, import_react81.createElement)("svg", { width: 14, height: 14, viewBox: "-12 -12 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react81.createElement)("path", { d: "M-7 0H7M2 -5L7 0L2 5" }));
 var MEMORY_NOTICE_MS = 3200;
 var noNews = (select) => select({});
@@ -68031,7 +68574,7 @@ function NewMessagePills({ sessionId, headRef, useSessions, useUi, useTurnClock 
     const scroller = document.querySelector("[data-bt-scroll]");
     if (scroller) newDividerIn(scroller)?.scrollIntoView({ block: "center", behavior: "smooth" });
   };
-  return (0, import_react_dom13.createPortal)(
+  return (0, import_react_dom14.createPortal)(
     (0, import_react81.createElement)(
       import_react81.Fragment,
       null,
@@ -68262,7 +68805,7 @@ function turnDetector({ loud = 0.12, quiet = 0.06, quietMs = 1200 } = {}) {
 
 // src/client/composer.js
 var import_react82 = require("react");
-var import_react_dom14 = require("react-dom");
+var import_react_dom15 = require("react-dom");
 var speechApi = () => window.SpeechRecognition ?? window.webkitSpeechRecognition;
 var keepComposerFocus = (event) => event.preventDefault();
 var WORD_EDGE = /[\p{L}\p{N}]/u;
@@ -68685,7 +69228,7 @@ function ComposerPlus({ sessionId, inputActions, useInput, useRoster, useWork, a
       onMouseDown: keepComposerFocus,
       onClick: toggle
     }, (0, import_react82.createElement)(PlusIcon)),
-    shown ? (0, import_react_dom14.createPortal)((0, import_react82.createElement)(
+    shown ? (0, import_react_dom15.createPortal)((0, import_react82.createElement)(
       "div",
       {
         ref: menu,
@@ -69844,7 +70387,8 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
     setTimeout(() => actions.closePalette(token), PALETTE_EXIT_MS);
   };
   useEscape(close);
-  const ids = [...roster.bots.map(currentPart), ...roster.rooms.map(currentPart)];
+  const rooms = new Map(roster.rooms.map((room2) => [currentPart(room2), room2]));
+  const ids = [...roster.bots.map(currentPart), ...rooms.keys()];
   const found = useSessions((list) => {
     if (wanted.length < 2) return "[]";
     const hits = [];
@@ -69855,12 +70399,14 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
       for (let index2 = outline2.length - 1; index2 >= 0 && hits.length < 30; index2 -= 1) {
         const entry = outline2[index2];
         if (hidden.includes(entry.turn)) continue;
-        for (const raw of [entry.response, entry.prompt]) {
-          const text = stripHeader(raw ?? "").replace(/\s+/g, " ").trim();
+        for (const role of ["response", "prompt"]) {
+          const text = stripHeader(entry[role] ?? "").replace(/\s+/g, " ").trim();
           const at2 = text.toLowerCase().indexOf(wanted);
           if (at2 < 0) continue;
           const from = Math.max(0, at2 - 24);
-          hits.push([id, entry.turn, (from > 0 ? "…" : "") + text.slice(from, at2 + wanted.length + 60)]);
+          const synthetic = entry._synthetic === true;
+          const messageId = rooms.has(id) ? role === "response" ? entry.messageId : void 0 : synthetic ? sessionEventMessageId(entry[`${role}Seq`]) : void 0;
+          hits.push([id, entry.turn, (from > 0 ? "…" : "") + text.slice(from, at2 + wanted.length + 60), synthetic, role, messageId]);
           break;
         }
       }
@@ -69902,15 +70448,15 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
     run: () => actions.openAgent(agent.id)
   }));
   if (agents.length) sections.push(["DSH Agent", agents]);
-  const messages = JSON.parse(found).map(([id, turn, snippet]) => {
+  const messages = JSON.parse(found).map(([id, turn, snippet, synthetic, role, messageId]) => {
     const bot = roster.byId[id];
-    const room2 = roster.roomsById[id];
+    const room2 = rooms.get(id);
     return {
       key: `${id}:${turn}`,
       title: bot?.name ?? room2?.name ?? t("Bot"),
       subtitle: snippet,
       avatar: bot ? (0, import_react86.createElement)(BotAvatar, { bot, size: 24, badge: false, live: false }) : (0, import_react86.createElement)(RoomAvatar, { room: room2, roster, size: 24 }),
-      run: () => actions.openSession(id)
+      run: () => actions.openSession(id, { turn, snippet, role, ...synthetic ? { synthetic } : {}, ...room2 ? { group: true } : {}, ...messageId ? { messageId } : {} })
     };
   });
   if (messages.length) sections.push([t("Messages"), messages]);
@@ -71989,7 +72535,7 @@ function PermissionRow({ bot, roster, actions, run: run2 }) {
     { className: "bt-drawer-permission" },
     (0, import_react94.createElement)("div", { className: "bt-section-title" }, t("Permissions")),
     // A Bot without its own preset may run on another one set in DSH, so its first pick always applies.
-    (0, import_react94.createElement)(PermissionPicker, { catalog, saved: bot.permission ?? catalog.defaultPreset, repick: bot.permission === void 0, onPick: (permission) => run2(actions.updateBot(bot.id, { permission })) })
+    (0, import_react94.createElement)(PermissionPicker, { catalog, saved: bot.permission ?? catalog.defaultPreset, repick: bot.permission === void 0, wide: true, onPick: (permission) => run2(actions.updateBot(bot.id, { permission })) })
   );
 }
 function RunStats({ bot, part, running, actions }) {
@@ -72465,7 +73011,7 @@ function rectsOverlap(a, b2) {
 
 // src/client/browser-pane.js
 var import_react95 = require("react");
-var import_react_dom15 = require("react-dom");
+var import_react_dom16 = require("react-dom");
 var PANEL_LINGER_MS = 300;
 var WIDTH_KEY = STORAGE.browserWidth;
 var DEFAULT_WIDTH = 520;
@@ -72736,12 +73282,14 @@ function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active
       box.removeEventListener?.("wheel", onWheel);
     };
   }, []);
-  const items = stripMenuKeys({
+  const baseItems = stripMenuKeys({
     canBrowse,
     canSide: Boolean(bot),
     canTerminal: actions.canOpenTerminal?.() === true,
     canFiles: actions.canOpenFiles?.() === true
   }).map((key) => menuItemFor(key, actions, key === "browser" || key === "new-tab" ? browserId : subject));
+  const extraItems = Array.isArray(workspace?.menuItems) ? workspace.menuItems.filter(Boolean) : [];
+  const items = extraItems.length > 0 ? baseItems.length > 0 ? [...baseItems, { sep: true }, ...extraItems] : extraItems : baseItems;
   return (0, import_react95.createElement)(
     "div",
     { className: "bt-ptabs", role: "tablist", "data-window-drag": true, "aria-label": t("Panel tabs") },
@@ -73494,7 +74042,7 @@ function BotPanel({ pane, leaving, room: room2, overlay, roster, actions, useSes
     leaving || overlay ? null : (0, import_react95.createElement)("div", { className: "bt-panel-grip", role: "separator", "aria-orientation": "vertical", "aria-label": t("Resize panel"), onPointerDown: startResize }),
     // Over the whole window while dragging: the cursor stays a resize cursor and the
     // pages underneath (the chat, the guest) see no pointer.
-    dragging ? (0, import_react_dom15.createPortal)((0, import_react95.createElement)("div", { className: "bt-drag-shield", "aria-hidden": true }), document.body) : null,
+    dragging ? (0, import_react_dom16.createPortal)((0, import_react95.createElement)("div", { className: "bt-drag-shield", "aria-hidden": true }), document.body) : null,
     hasStrip ? (0, import_react95.createElement)(PanelStrip, {
       bot,
       roomSubject,
@@ -73911,7 +74459,7 @@ var OPENING_CSS = `
 
 // src/client/overlays.js
 var import_react97 = require("react");
-var import_react_dom16 = require("react-dom");
+var import_react_dom17 = require("react-dom");
 var DIALOG_EXIT_MS2 = 160;
 var MENU_EXIT_MS4 = 120;
 var useDefaultFrame = () => ({ viewport: typeof window === "undefined" ? 0 : window.innerWidth, sidebarWidth: FALLBACK_SIDEBAR_WIDTH, collapsedWidth: 0 });
@@ -74078,7 +74626,7 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
     opening ? (0, import_react97.createElement)(
       OverlayBoundary,
       { name: "opening", reset: opening.id, notify: false },
-      (0, import_react_dom16.createPortal)((0, import_react97.createElement)(OpeningCover, { model: opening, column: layout.column, onNewSession: actions?.recoverOpening, onRetry: actions?.retryOpening }), document.body)
+      (0, import_react_dom17.createPortal)((0, import_react97.createElement)(OpeningCover, { model: opening, column: layout.column, onNewSession: actions?.recoverOpening, onRetry: actions?.retryOpening }), document.body)
     ) : null,
     pane ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "panel",
@@ -74087,43 +74635,43 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
       reset: `${roster.byId[pane.id]?.id ?? roster.roomsById[pane.id]?.id ?? pane.id}:${pane.view}:${pane.tab ?? ""}:${pane.side ?? ""}:${pane.task?.botId ?? ""}:${pane.task?.taskId ?? ""}:${workspace?.active ?? ""}`,
       onDismiss: () => actions.closePanel?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(BotPanel, { pane, leaving: shown === null, room: layout.room, overlay: layout.panel === "overlay", roster, actions, useSessions, useSessionStatus, useActivity, useWork, useComputer, useBrowserTabs, useBrowserPages, useBrowserHolds, workspace }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(BotPanel, { pane, leaving: shown === null, room: layout.room, overlay: layout.panel === "overlay", roster, actions, useSessions, useSessionStatus, useActivity, useWork, useComputer, useBrowserTabs, useBrowserPages, useBrowserHolds, workspace }), document.body)) : null,
     ui.newChat ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "new-chat",
       reset: `${ui.newChat}:${ui.newChatSection ?? ""}`,
       onDismiss: () => (actions.closeNewChat ?? actions.closeOverlay)?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(NewChat, { key: `${ui.newChat}:${ui.newChatSection ?? ""}`, mode: ui.newChat, sectionId: ui.newChatSection ?? null, paneLeft: layout.column, roster, actions }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(NewChat, { key: `${ui.newChat}:${ui.newChatSection ?? ""}`, mode: ui.newChat, sectionId: ui.newChatSection ?? null, paneLeft: layout.column, roster, actions }), document.body)) : null,
     ui.inbox === true && !ui.newChat ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "inbox",
       reset: "inbox",
       onDismiss: () => actions.closeInbox?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(InboxPane, { paneLeft: layout.column, roster, actions, useSessions, useWork, useComputer, useSessionStatus, useBotCompletions, useBrowserHolds, useBrowserTabs, useBrowserPages }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(InboxPane, { paneLeft: layout.column, roster, actions, useSessions, useWork, useComputer, useSessionStatus, useBotCompletions, useBrowserHolds, useBrowserTabs, useBrowserPages }), document.body)) : null,
     ui.palette ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "palette",
       reset: paletteToken,
       onDismiss: () => actions.closePalette?.(paletteToken),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(CommandPalette, { key: ui.palette.token, start: ui.palette.query, token: ui.palette.token, roster, actions, useSessions }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(CommandPalette, { key: ui.palette.token, start: ui.palette.query, token: ui.palette.token, roster, actions, useSessions }), document.body)) : null,
     ui.groupSearch && roster.roomsById[ui.groupSearch.roomId] ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "group-search",
       reset: groupSearchToken,
       onDismiss: () => actions.closeGroupSearch?.(groupSearchToken),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(GroupSearch, { key: ui.groupSearch.token, room: roster.roomsById[ui.groupSearch.roomId], roster, token: ui.groupSearch.token, actions }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(GroupSearch, { key: ui.groupSearch.token, room: roster.roomsById[ui.groupSearch.roomId], roster, token: ui.groupSearch.token, actions }), document.body)) : null,
     ui.exchange ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "exchange",
       reset: Array.isArray(ui.exchange) ? ui.exchange.join(":") : String(ui.exchange),
       onDismiss: () => (actions.closeExchange ?? actions.closeOverlay)?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(ExchangeDialog, { pair: ui.exchange, paneLeft: layout.column, roster, actions, useWork }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(ExchangeDialog, { pair: ui.exchange, paneLeft: layout.column, roster, actions, useWork }), document.body)) : null,
     ui.voice ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "voice",
       reset: ui.voice,
       onDismiss: () => actions.closeVoice?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(VoiceMode, { key: ui.voice, sessionId: ui.voice, paneLeft: layout.column, roster, actions, useSessions, useSessionStatus }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(VoiceMode, { key: ui.voice, sessionId: ui.voice, paneLeft: layout.column, roster, actions, useSessions, useSessionStatus }), document.body)) : null,
     menu ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "menu",
       active: !menuLeaving,
@@ -74131,7 +74679,7 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
       reset: `${menu.kind ?? ""}:${menu.id}:${menu.x}:${menu.y}`,
       onDismiss: () => actions.closeMenu?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(ContextMenu, { key: `${menu.kind ?? ""}:${menu.id}:${menu.x}:${menu.y}`, menu, roster, actions, useWork, leaving: menuLeaving }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(ContextMenu, { key: `${menu.kind ?? ""}:${menu.id}:${menu.x}:${menu.y}`, menu, roster, actions, useWork, leaving: menuLeaving }), document.body)) : null,
     settings ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "settings",
       active: !settingsLeaving,
@@ -74139,7 +74687,7 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
       reset: `${settings.page}:${settings.id ?? ""}`,
       onDismiss: () => actions.closeSettings?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(SettingsDialog, { page: settings.page, id: settings.id, roster, actions, useUpdate, dsh, leaving: settingsLeaving }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(SettingsDialog, { page: settings.page, id: settings.id, roster, actions, useUpdate, dsh, leaving: settingsLeaving }), document.body)) : null,
     owner ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "memory",
       active: !memoryLeaving,
@@ -74147,14 +74695,14 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
       reset: owner.id,
       onDismiss: () => actions.closeMemory?.(),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(MemoryDialog, { key: owner.id, owner, actions, leaving: memoryLeaving }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(MemoryDialog, { key: owner.id, owner, actions, leaving: memoryLeaving }), document.body)) : null,
     noticeOpen ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "telemetry-notice",
       active: !noticeLeaving,
       notify: false,
       onDismiss: () => setNoticeDismissed(true),
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(TelemetryNotice, { actions, leaving: noticeLeaving, onDone: () => setNoticeDismissed(true) }), document.body)) : null,
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(TelemetryNotice, { actions, leaving: noticeLeaving, onDone: () => setNoticeDismissed(true) }), document.body)) : null,
     releaseNotesOpen ? (0, import_react97.createElement)(OverlayBoundary, {
       name: "release-notes",
       active: !releaseNotesLeaving,
@@ -74162,7 +74710,7 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
       reset: `${releaseNotesOpen.mode ?? "manual"}:${releaseNotesOpen.current ?? rnCurrent ?? ""}`,
       onDismiss: closeReleaseNotes,
       actions
-    }, (0, import_react_dom16.createPortal)((0, import_react97.createElement)(ReleaseNotesDialog, {
+    }, (0, import_react_dom17.createPortal)((0, import_react97.createElement)(ReleaseNotesDialog, {
       mode: releaseNotesOpen.mode ?? "manual",
       current: releaseNotesOpen.current ?? rnCurrent,
       notesUrl: releaseNotesOpen.notesUrl ?? updateNotesUrl,
@@ -76561,6 +77109,7 @@ function watchBotCompletions({ roster, sessions, statuses, unread, ui, onReconci
     const statusMap = statuses?.getSnapshot();
     const uiSnap = ui?.getSnapshot?.();
     const inboxOpen = uiSnap?.inbox === true;
+    const covered = inboxOpen || uiSnap?.chatCovered === true;
     const rawTarget = typeof uiSnap?.inboxTarget === "string" && uiSnap.inboxTarget !== "" ? uiSnap.inboxTarget : null;
     if (inboxOpen) {
       lastTarget = null;
@@ -76577,7 +77126,7 @@ function watchBotCompletions({ roster, sessions, statuses, unread, ui, onReconci
       const id = currentPart(bot);
       parts.add(id);
       const row = list.byId[id];
-      const active = (row?.retainedBy?.mainView ?? 0) > 0 && !inboxOpen && (pendingTarget === null || pendingTarget === id);
+      const active = (row?.retainedBy?.mainView ?? 0) > 0 && !covered && (pendingTarget === null || pendingTarget === id);
       const status = statusMap?.get(id);
       const hidden = team.exchangeTurns?.[id] ?? [];
       const outline2 = turnOutlineOf(list, id);
@@ -77271,7 +77820,7 @@ function apply(ctx) {
     // The full-pane overlays sit above the conversation, so opening one must dismiss them
     // or the click appears to do nothing.
     isAgentSession: (id) => isAgentSessionId(id),
-    openSession: (id) => {
+    openSession: (id, message) => {
       if (isAgentSessionId(id)) return actions.openAgentSession(id);
       navSeq += 1;
       const target = partFor(id);
@@ -77279,6 +77828,9 @@ function apply(ctx) {
       ui.set((state) => state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.inbox || state.inboxTarget ? { ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, inbox: false, inboxTarget: fromInbox ? target : null } : state);
       setPlain(false);
       show2(target);
+      const jump = messageJumpTarget(id, message);
+      const nav = navSeq;
+      if (jump && target === id) jumpToMountedMessage(document, jump, mainView, () => nav === navSeq);
     },
     retryOpening: (target) => {
       if (!target) return;
@@ -78042,7 +78594,7 @@ function apply(ctx) {
     [SECRET_CSS + CONNECTOR_CSS + CONNECTORS_PAGE_CSS + PROVIDERS_CSS, "secrets"],
     [LEARNING_CSS, "learning"],
     [AGENT_PRESET_CSS, "agent-presets"],
-    [MODEL_CSS + FOLDER_CSS + BOT_SETTINGS_CSS + BOT_MODELS_CSS + AGENT_CARDS_CSS + GROUP_SETTINGS_CSS + AVATAR_LIBRARY_CSS, "models"],
+    [MODEL_CSS + FOLDER_CSS + PERMISSION_CSS + BOT_SETTINGS_CSS + BOT_MODELS_CSS + AGENT_CARDS_CSS + GROUP_SETTINGS_CSS + AVATAR_LIBRARY_CSS, "models"],
     [USAGE_CSS, "usage"],
     [SCHEDULE_CSS, "schedules"],
     [APPEARANCE_PAGE_CSS, "appearance-page"],
