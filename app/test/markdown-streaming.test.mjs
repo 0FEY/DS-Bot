@@ -900,7 +900,7 @@ test('W6 Markdown additions (CJK punctuation strong, single-tilde off, local ima
   const doc = [
     pad,
     '',
-    '这是**“重要”**内容，还有中文**（说明）**和**「含`code`标题」**以及\\*\\*“转义”\\*\\*。',
+    '前缀 **“重要”**内容，还有中文**重要！**后续、中文**步骤（一）**说明和前缀 **「含`code`标题」**后续，以及这是**“重要”**内容和\\*\\*重要！\\*\\*后续。',
     '',
     '耗时约~100ms到~200ms，而~~已删除~~保留删除线。',
     '',
@@ -927,35 +927,58 @@ test('W6 Markdown additions (CJK punctuation strong, single-tilde off, local ima
   }
 })
 
-test('W6 review guard: U+200A preserved, math untouched, $$ containing fence markers never diverges, and seeded CJK/math/U+200A fuzz stays 100% identical', async () => {
+test('W6 review guard: parser-layer CJK strong has zero leaks, preserves U+200A/PUA/emoji selectors, and 400-doc seeded fuzz stays 100% identical', async () => {
   await ensureKatex()
   const fold = html => html.replace(/>\n</g, '><')
   const pad = 'Introductory prose long enough to cross the 512-byte streaming split threshold cleanly. '.repeat(7).trim()
 
-  // Repro 1: Real U+200A in a later paragraph must survive untouched and never disable CJK strong in earlier blocks.
-  const hairDoc = `${pad}\n\n这是**“重要”**内容，以及𠀀**「增补字」**𠀁。\n\n另一个段落包含\u200A字符。`
-  const hairSettled = mounted()
-  hairSettled.render(h(MarkdownText, { text: hairDoc, streaming: false, labels }))
-  const hairExpected = fold(hairSettled.container.innerHTML)
-  assert.ok(hairSettled.container.textContent.includes('\u200A'), 'user-authored U+200A must be preserved verbatim')
-  assert.deepEqual(Array.from(hairSettled.container.querySelectorAll('strong')).map(el => el.textContent), ['“重要”', '「增补字」'])
-  hairSettled.unmount()
-  const hairStreamed = mounted()
-  try {
-    for (let at = 17; at < hairDoc.length; at += 17) {
-      hairStreamed.render(h(MarkdownText, { text: hairDoc.slice(0, at), streaming: true, labels }))
-    }
-    hairStreamed.render(h(MarkdownText, { text: hairDoc, streaming: false, labels }))
-    assert.equal(fold(hairStreamed.container.innerHTML), hairExpected, 'U+200A doc must match settled DOM byte-for-byte')
-  } finally {
-    hairStreamed.unmount()
-  }
-
-  // Repro 2: Math spans with CJK+`**` never get corrupted, and `$$` containing `~~~` or ``` never breaks later blocks.
-  const mathFenceDoc = [
+  // Repro 1: Real U+200A, user PUA characters, and emoji variation selectors survive untouched
+  // across blocks without disabling CJK strong or breaking streaming === settled parity.
+  const specialDoc = [
     pad,
     '',
-    '行内公式 $中文**+1$ 不应改变。',
+    '前缀 **“重要”**内容，中文**重点！**后续，用户私用区 \uE000\uE001\u200A 与表情 ⚠️❤️1️⃣ 保留。',
+    '',
+    '另一个段落包含\u200A窄空格和这是**“字面不加粗”**内容。',
+  ].join('\n')
+  const specialSettled = mounted()
+  specialSettled.render(h(MarkdownText, { text: specialDoc, streaming: false, labels }))
+  const specialExpected = fold(specialSettled.container.innerHTML)
+  assert.equal((specialSettled.container.textContent.match(/\u200A/g) ?? []).length, 2, 'all user U+200A preserved verbatim')
+  assert.ok(specialSettled.container.textContent.includes('\uE000\uE001\u200A'), 'user PUA sequence preserved verbatim')
+  assert.ok(specialSettled.container.textContent.includes('⚠️❤️1️⃣'), 'emoji variation selectors preserved verbatim')
+  assert.deepEqual(
+    Array.from(specialSettled.container.querySelectorAll('strong')).map(el => el.textContent),
+    ['“重要”', '重点！'],
+  )
+  specialSettled.unmount()
+  const specialStreamed = mounted()
+  try {
+    for (let at = 17; at < specialDoc.length; at += 17) {
+      specialStreamed.render(h(MarkdownText, { text: specialDoc.slice(0, at), streaming: true, labels }))
+    }
+    specialStreamed.render(h(MarkdownText, { text: specialDoc, streaming: false, labels }))
+    assert.equal(fold(specialStreamed.container.innerHTML), specialExpected, 'special-char doc must match settled DOM byte-for-byte')
+  } finally {
+    specialStreamed.unmount()
+  }
+
+  // Repro 2: Non-prose contexts (link title/href, angle-bracket URL, GFM autolink, image alt,
+  // HTML block, inline/fenced code, math) suffer zero mutation and zero injected sentinels.
+  const leakDoc = [
+    pad,
+    '',
+    '[x](https://example.com "这是**「y」**与中文**重点！**后续")',
+    '',
+    '[x](<https://example.com/这是**「y」**/中文**重点！**后续>)',
+    '',
+    'visit www.这是**「y」**.com and https://example.com/中文**重点！**后续',
+    '',
+    '![这是**「y」**](https://example.com/pic.png) 和 ![中文**重点！**后续](https://example.com/pic2.png)',
+    '',
+    '<div>这是**「y」**内容与中文**重点！**后续</div>',
+    '',
+    '行内代码 `中文**重点！**后续` 与行内公式 $中文**+1$ 不应改变。',
     '',
     '$$',
     '中文**+1',
@@ -963,28 +986,43 @@ test('W6 review guard: U+200A preserved, math untouched, $$ containing fence mar
     '```',
     '$$',
     '',
-    '后续段落这是**“正常加粗”**内容。',
+    '```js',
+    'const s = "中文**重点！**后续"',
+    '```',
+    '',
+    '后续段落中文**正常加粗！**内容。',
   ].join('\n')
-  const mfSettled = mounted()
-  mfSettled.render(h(MarkdownText, { text: mathFenceDoc, streaming: false, labels }))
-  const mfExpected = fold(mfSettled.container.innerHTML)
-  const texVals = Array.from(mfSettled.container.querySelectorAll('[data-tex]')).map(el => el.getAttribute('data-tex'))
-  assert.ok(texVals.every(v => !v.includes('\u200A')), `math data-tex must never contain U+200A: ${JSON.stringify(texVals)}`)
-  assert.ok(texVals.some(v => v.includes('中文**+1')), 'math content with ** must stay literal')
-  assert.deepEqual(Array.from(mfSettled.container.querySelectorAll('strong')).map(el => el.textContent), ['“正常加粗”'])
-  mfSettled.unmount()
-  const mfStreamed = mounted()
+  const leakSettled = mounted()
+  leakSettled.render(h(MarkdownText, { text: leakDoc, streaming: false, labels }))
+  const leakExpected = fold(leakSettled.container.innerHTML)
+  assert.equal(/[\uE000-\uF8FF\u200A]/.test(leakExpected), false, 'zero PUA or U+200A characters may leak anywhere in rendered HTML')
+  const anchors = Array.from(leakSettled.container.querySelectorAll('a'))
+  assert.equal(anchors[0]?.getAttribute('title'), '这是**「y」**与中文**重点！**后续', 'link title stays verbatim')
+  assert.equal(/%EE%80|%E2%80%8A/i.test(anchors[1]?.getAttribute('href') ?? ''), false, 'angle-bracket href has zero sentinel encoding')
+  assert.ok(anchors[1]?.getAttribute('href')?.includes('**'), 'angle-bracket href keeps literal asterisks')
+  const autolink = anchors.find(a => (a.getAttribute('href') ?? '').includes('www.'))
+  assert.ok(autolink?.getAttribute('href')?.endsWith('.com'), `GFM autolink must not truncate: ${autolink?.getAttribute('href')}`)
+  const imgs = Array.from(leakSettled.container.querySelectorAll('img'))
+  assert.equal(imgs[0]?.getAttribute('alt'), '这是**「y」**', 'image alt keeps literal asterisks with zero sentinels')
+  assert.equal(imgs[1]?.getAttribute('alt'), '中文重点！后续', 'image alt CJK strong flattens cleanly with zero sentinels')
+  const texVals = Array.from(leakSettled.container.querySelectorAll('[data-tex]')).map(el => el.getAttribute('data-tex'))
+  assert.ok(texVals.every(v => !/[\uE000-\uF8FF\u200A]/.test(v)), `math data-tex must never contain sentinels: ${JSON.stringify(texVals)}`)
+  assert.ok(texVals.some(v => v.includes('中文**+1')), 'math content with ** stays literal')
+  assert.deepEqual(Array.from(leakSettled.container.querySelectorAll('strong')).map(el => el.textContent), ['正常加粗！'])
+  leakSettled.unmount()
+  const leakStreamed = mounted()
   try {
-    for (let at = 19; at < mathFenceDoc.length; at += 19) {
-      mfStreamed.render(h(MarkdownText, { text: mathFenceDoc.slice(0, at), streaming: true, labels }))
+    for (let at = 19; at < leakDoc.length; at += 19) {
+      leakStreamed.render(h(MarkdownText, { text: leakDoc.slice(0, at), streaming: true, labels }))
     }
-    mfStreamed.render(h(MarkdownText, { text: mathFenceDoc, streaming: false, labels }))
-    assert.equal(fold(mfStreamed.container.innerHTML), mfExpected, '$$ with fence markers must match settled DOM byte-for-byte')
+    leakStreamed.render(h(MarkdownText, { text: leakDoc, streaming: false, labels }))
+    assert.equal(fold(leakStreamed.container.innerHTML), leakExpected, 'non-prose/math doc must match settled DOM byte-for-byte')
   } finally {
-    mfStreamed.unmount()
+    leakStreamed.unmount()
   }
 
-  // Seeded differential fuzz guard (400 random docs mixing **, ~, CJK punctuation, U+200A, math, code).
+  // Seeded differential fuzz guard (400 random docs mixing CJK strong, links, autolinks,
+  // image alt, raw HTML, U+200A, PUA, emoji variation selectors, ~, math, and code).
   let seed = 0x2542cafe
   const nextRand = () => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
@@ -992,16 +1030,18 @@ test('W6 review guard: U+200A preserved, math untouched, $$ containing fence mar
   }
   const pick = arr => arr[Math.floor(nextRand() * arr.length)]
   const blocks = [
-    '这是**“重要”**内容，还有**（说明）**与**「含`code`标题」**。',
-    '𠀀**“非BMP”**𠀁和**「开头」**文字，还有末尾**（结束）**。',
-    '用户文本包含\u200A窄空格与**“加粗”**共存。',
+    '前缀 **“重要”**内容，还有中文**重点！**后续与前缀 **「含`code`标题」**后续。',
+    '这是**“字面”**内容，以及**“开头”**文字和中文**（说明）**后。',
+    '用户文本包含\u200A窄空格、\uE000\uE001私用区和 ⚠️ 变体选择符与中文**加粗！**共存。',
     '单波浪号~100ms~到~200ms，而~~真删除~~保留。',
     '行内公式 $中文**+1$ 和 $E = mc^2$ 与价格 $5 和 $10。',
     '$$\n中文**+1\n~~~\n```js\n$$',
-    '```js\nconst s = "这是**“代码”**和\u200A"\n```',
-    '转义星号 \\*\\*“字面”\\*\\* 与混合 **普通粗体** 文本。',
-    '> 引用段落：这是**“引用内加粗”**与\u200A字符。',
-    '- 列表项：这是**（第一项）**内容\n- 第二项：~约50%~ 与 $x+1$',
+    '```js\nconst s = "中文**重点！**后续和\u200A"\n```',
+    '[链接](https://example.com "中文**重点！**后续") 与 visit www.这是**「y」**.com',
+    '![中文**重点！**后续](https://example.com/a.png) 与 <div>中文**重点！**后续</div>',
+    '转义星号 \\*\\*重要！\\*\\*后续 与混合 **普通粗体** 文本。',
+    '> 引用段落：中文**引用内加粗！**后续与\u200A字符。',
+    '- 列表项：前缀 **（第一项）**内容\n- 第二项：~约50%~ 与 $x+1$',
   ]
   for (let i = 0; i < 400; i += 1) {
     const count = 2 + Math.floor(nextRand() * 4)
@@ -1015,6 +1055,12 @@ test('W6 review guard: U+200A preserved, math untouched, $$ containing fence mar
     const hairCountExpected = (full.match(/\u200A/g) ?? []).length
     const hairCountActual = (sView.container.textContent.match(/\u200A/g) ?? []).length
     assert.equal(hairCountActual, hairCountExpected, `fuzz #${i} must preserve exact U+200A count`)
+    const puaCountExpected = (full.match(/\uE000\uE001/g) ?? []).length
+    const puaCountActual = (sView.container.textContent.match(/\uE000\uE001/g) ?? []).length
+    assert.equal(puaCountActual, puaCountExpected, `fuzz #${i} must preserve exact PUA count`)
+    const vsCountExpected = (full.match(/\uFE0F/g) ?? []).length
+    const vsCountActual = (sView.container.textContent.match(/\uFE0F/g) ?? []).length
+    assert.equal(vsCountActual, vsCountExpected, `fuzz #${i} must preserve exact emoji variation selector count`)
     sView.unmount()
 
     const stView = mounted()

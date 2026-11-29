@@ -17,6 +17,12 @@ const entryCode = `
   } from './ui/src/primitives.js'
   export { ensureLanguage, isLanguageLoaded, highlightSync } from './ui/src/code-highlight.js'
   export { ensureKatex, normalizeMathDelimiters, escapeCurrencyDollars, serializeMathCopySelection } from './ui/src/math-render.js'
+  export { fromMarkdown as dshFromMarkdown } from 'mdast-util-from-markdown'
+  export { gfmFromMarkdown as dshGfmFromMarkdown } from 'mdast-util-gfm'
+  export { mathFromMarkdown as dshMathFromMarkdown } from 'mdast-util-math'
+  export { gfm as dshGfm } from 'micromark-extension-gfm'
+  export { math as dshMath } from 'micromark-extension-math'
+  export { cjkFriendlyStrong as dshCjkFriendlyStrong } from '@deepseek-ai/dsh-client-ui-primitives/src/markdown/cjkFriendlyStrong.ts'
   export { parseFileTarget, parseLocalFileHref, isInlineCodeFilePath, extractUserFileRefs, matchFileMention } from './ui/src/file-references.js'
   export { UserMessageText, tokenizeUserText, copyableUserText } from './ui/src/user-text.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
@@ -135,6 +141,12 @@ const {
   normalizeMathDelimiters,
   escapeCurrencyDollars,
   serializeMathCopySelection,
+  dshFromMarkdown,
+  dshGfmFromMarkdown,
+  dshMathFromMarkdown,
+  dshGfm,
+  dshMath,
+  dshCjkFriendlyStrong,
   parseFileTarget,
   parseLocalFileHref,
   isInlineCodeFilePath,
@@ -1049,20 +1061,81 @@ test('every t() key in app/ui/src exists across all supported locales and previo
   }
 })
 
-test('W6 Markdown details: CJK punctuation strong, single-tilde disabled, and math copy restores $...$ / $$...$$', async () => {
+test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, single-tilde disabled, and math/table copy serialization', async () => {
   await ensureKatex()
 
-  // 1. CJK flanking strong emphasis + single-tilde disabled + double-tilde kept.
+  // 1. Desktop CJK strong matches upstream DSH `cjkFriendlyStrong` (close-side punctuation rule),
+  //    single-tilde is disabled while double-tilde stays, and non-prose contexts suffer zero leaks.
+  const collectStrongText = (mdast) => {
+    const out = []
+    const plain = n => (n.value ?? (Array.isArray(n.children) ? n.children.map(plain).join('') : ''))
+    const walk = (n) => {
+      if (!n || typeof n !== 'object') return
+      if (n.type === 'strong') { out.push(plain(n)); return }
+      if (Array.isArray(n.children)) n.children.forEach(walk)
+    }
+    walk(mdast)
+    return out
+  }
+  const paritySamples = [
+    '**“重要”**内容',
+    '前缀 **“重要”**内容',
+    '中文**重要！**后续',
+    '中文**步骤（一）**说明',
+    '前缀 **「含`code`标题」**后续',
+    '这是**“重要”**内容',
+    '\\*\\*重要！\\*\\*后续',
+    '[x](https://example.com "中文**重要！**后续")',
+    '[x](<https://example.com/中文**重要！**后续>)',
+    'visit www.这是**「y」**.com',
+    '![中文**重要！**后续](https://example.com/a.png)',
+    '<div>中文**重要！**后续</div>',
+    '行内公式 $中文**+1$ 结束',
+    '用户\u200A窄空格\uE000\uE001私用区⚠️表情与中文**重点！**后续',
+  ]
+  for (const sample of paritySamples) {
+    const upstreamAst = dshFromMarkdown(sample, {
+      extensions: [dshGfm({ singleTilde: false }), dshCjkFriendlyStrong(), dshMath()],
+      mdastExtensions: [dshGfmFromMarkdown(), dshMathFromMarkdown()],
+    })
+    const expectedStrongs = collectStrongText(upstreamAst)
+    const sampleView = mountDom(React.createElement(MarkdownText, {
+      text: sample,
+      labels: { code: { copyLabel: 'Copy', copiedLabel: 'Copied' } },
+    }))
+    try {
+      const actualStrongs = Array.from(sampleView.host.querySelectorAll('strong')).map(el => el.textContent)
+      assert.deepEqual(actualStrongs, expectedStrongs, `desktop must match upstream DSH cjkFriendlyStrong for: ${sample}`)
+    } finally {
+      sampleView.unmount()
+    }
+  }
+
   const md = [
-    '这是**“重要”**内容，还有中文**（说明）**和**「含`code`标题」**以及\\*\\*“转义”\\*\\*。',
+    '前缀 **“重要”**内容，还有中文**重点！**后续和前缀 **「含`code`标题」**后续，以及这是**“字面”**内容和\\*\\*重要！\\*\\*后续。',
     '',
     '耗时约~100ms到~200ms，而~~已删除~~保留删除线。',
+    '',
+    '链接 [x](https://example.com "中文**重点！**后续") 与 [y](<https://example.com/这是**「y」**>) 与 visit www.这是**「y」**.com 与 ![这是**「y」**](https://example.com/pic.png)。',
+    '',
+    '<div>这是**「y」**内容</div>',
+    '',
+    '原文保留：\u200A窄空格、\uE000\uE001私用区、⚠️❤️1️⃣变体选择符。',
     '',
     '行内公式 $E = mc^2$ 与块级公式：',
     '',
     '$$',
     'a^2 + b^2 = c^2',
     '$$',
+    '',
+    '```js',
+    'const x = 1',
+    '```',
+    '',
+    '| A | B |',
+    '| --- | --- |',
+    '| $x$ | $y$ |',
+    '| 1 | 2 |',
   ].join('\n')
 
   const view = mountDom(React.createElement(MarkdownText, {
@@ -1072,11 +1145,20 @@ test('W6 Markdown details: CJK punctuation strong, single-tilde disabled, and ma
   try {
     await flush()
     const strongs = Array.from(view.host.querySelectorAll('strong')).map(el => el.textContent)
-    assert.deepEqual(strongs, ['“重要”', '（说明）', '「含code标题」'])
-    assert.ok(view.host.textContent.includes('**“转义”**'), 'escaped asterisks stay literal')
+    assert.deepEqual(strongs, ['“重要”', '重点！', '「含code标题」'])
+    assert.ok(view.host.textContent.includes('这是**“字面”**内容'), 'opening-side-only CJK strong stays literal to match DSH plugin')
+    assert.ok(view.host.textContent.includes('**重要！**后续'), 'escaped asterisks stay literal')
     const dels = Array.from(view.host.querySelectorAll('del')).map(el => el.textContent)
     assert.deepEqual(dels, ['已删除'], 'single ~ never triggers strikethrough while ~~ still works')
     assert.ok(view.host.textContent.includes('~100ms到~200ms'))
+    // Non-prose link title / angle-bracket href / GFM autolink / image alt / user special chars stay intact.
+    const anchors = Array.from(view.host.querySelectorAll('a'))
+    assert.equal(anchors[0]?.getAttribute('title'), '中文**重点！**后续')
+    assert.equal(/%EE%80|%E2%80%8A/i.test(anchors[1]?.getAttribute('href') ?? ''), false)
+    const autolink = anchors.find(a => (a.getAttribute('href') ?? '').includes('www.'))
+    assert.ok(autolink?.getAttribute('href')?.endsWith('.com'), `GFM autolink intact: ${autolink?.getAttribute('href')}`)
+    assert.equal(view.host.querySelector('img')?.getAttribute('alt'), '这是**「y」**')
+    assert.ok(view.host.textContent.includes('\u200A窄空格、\uE000\uE001私用区、⚠️❤️1️⃣变体选择符'))
 
     // 2. Copy selection restores `$...$` and `$$...$$` for math nodes, returns null for plain text.
     const mdRoot = view.host.querySelector('.md_markdown')
@@ -1100,7 +1182,7 @@ test('W6 Markdown details: CJK punctuation strong, single-tilde disabled, and ma
     }
     assert.equal(serializeMathCopySelection(blockSel, mdRoot), '$$a^2 + b^2 = c^2$$')
 
-    // Selection spanning prose + inline math + display math via cloned fragment.
+    // Selection spanning prose + inline math via cloned fragment.
     const mixedFrag = document.createElement('div')
     mixedFrag.appendChild(document.createTextNode('Formula: '))
     const clonedInline = document.createElement('span')
@@ -1136,65 +1218,115 @@ test('W6 Markdown details: CJK punctuation strong, single-tilde disabled, and ma
     }
     assert.equal(serializeMathCopySelection(plainSel, mdRoot), null)
 
-    // Selection across math + code block toolbar + Markdown table skips toolbar chrome and separates cells with \t.
-    const richFrag = document.createElement('div')
-    const p = document.createElement('p')
-    p.appendChild(document.createTextNode('Formula '))
-    const m1 = document.createElement('span')
-    m1.setAttribute('data-math-inline', '')
-    m1.setAttribute('data-tex', 'E = mc^2')
-    m1.textContent = 'E=mc2'
-    p.appendChild(m1)
-    richFrag.appendChild(p)
-    const codeWrap = document.createElement('div')
-    codeWrap.className = 'md-code'
-    const bar = document.createElement('div')
-    bar.className = 'md-code-bar'
-    const langSpan = document.createElement('span')
-    langSpan.className = 'md-code-lang'
-    langSpan.textContent = 'js'
-    const copyBtn = document.createElement('button')
-    copyBtn.className = 'md-copy'
-    copyBtn.textContent = 'Copy'
-    bar.appendChild(langSpan)
-    bar.appendChild(copyBtn)
-    const pre = document.createElement('pre')
-    pre.textContent = 'const x = 1'
-    codeWrap.appendChild(bar)
-    codeWrap.appendChild(pre)
-    richFrag.appendChild(codeWrap)
-    const table = document.createElement('table')
-    const tr1 = document.createElement('tr')
-    const th1 = document.createElement('th'); th1.textContent = 'A'
-    const th2 = document.createElement('th'); th2.textContent = 'B'
-    tr1.appendChild(th1); tr1.appendChild(th2)
-    const tr2 = document.createElement('tr')
-    const td1 = document.createElement('td'); td1.textContent = '1'
-    const td2 = document.createElement('td')
-    const m2 = document.createElement('span')
-    m2.setAttribute('data-math-inline', '')
-    m2.setAttribute('data-tex', 'y')
-    m2.textContent = 'y'
-    td2.appendChild(m2)
-    tr2.appendChild(td1); tr2.appendChild(td2)
-    table.appendChild(tr1); table.appendChild(tr2)
-    richFrag.appendChild(table)
-    const richSel = {
+    // 3. Real rendered GFM table (`<thead>` + `<tbody>`) keeps newlines between header and body rows.
+    const renderedTable = mdRoot.querySelector('table')
+    assert.ok(renderedTable && renderedTable.querySelector('thead') && renderedTable.querySelector('tbody'))
+    const tableSel = {
       isCollapsed: false,
       rangeCount: 1,
       getRangeAt: () => ({
         commonAncestorContainer: mdRoot,
         startContainer: mdRoot,
         endContainer: mdRoot,
-        cloneContents: () => richFrag,
+        cloneContents: () => renderedTable,
       }),
     }
-    const richOut = serializeMathCopySelection(richSel, mdRoot)
-    assert.equal(richOut.includes('jsCopy'), false, `copy must skip code toolbar chrome, got: ${JSON.stringify(richOut)}`)
-    assert.equal(richOut.includes('Copy'), false, `copy must skip buttons, got: ${JSON.stringify(richOut)}`)
-    assert.ok(richOut.includes('const x = 1'), 'code content is preserved')
-    assert.ok(richOut.includes('A\tB'), `table header cells must be tab-separated, got: ${JSON.stringify(richOut)}`)
-    assert.ok(richOut.includes('1\t$y$'), `table body cells with math must be tab-separated, got: ${JSON.stringify(richOut)}`)
+    assert.equal(serializeMathCopySelection(tableSel, mdRoot), 'A\tB\n$x$\t$y$\n1\t2')
+
+    // Partial selection inside `<table>` whose `cloneContents()` returns direct `[<thead>, <tbody>]`
+    // in a DocumentFragment (no outer `<table>` wrapper), plus `<tfoot>`.
+    const cloneDom = (node) => {
+      if (node.nodeType === 3) return document.createTextNode(node.nodeValue)
+      const el = document.createElement(node.localName)
+      for (const [k, v] of node._attrs) el.setAttribute(k, v)
+      for (const child of node.childNodes) el.appendChild(cloneDom(child))
+      return el
+    }
+    const partialTableFrag = document.createDocumentFragment()
+    partialTableFrag.appendChild(cloneDom(renderedTable.querySelector('thead')))
+    partialTableFrag.appendChild(cloneDom(renderedTable.querySelector('tbody')))
+    const tfoot = document.createElement('tfoot')
+    const footRow = document.createElement('tr')
+    const ft1 = document.createElement('td'); ft1.textContent = 'Sum'
+    const ft2 = document.createElement('td')
+    const footMath = document.createElement('span')
+    footMath.setAttribute('data-math-inline', '')
+    footMath.setAttribute('data-tex', 'x+y')
+    footMath.textContent = 'x+y'
+    ft2.appendChild(footMath)
+    footRow.appendChild(ft1); footRow.appendChild(ft2)
+    tfoot.appendChild(footRow)
+    partialTableFrag.appendChild(tfoot)
+    const partialTableSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: renderedTable,
+        startContainer: renderedTable,
+        endContainer: renderedTable,
+        cloneContents: () => partialTableFrag,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(partialTableSel, mdRoot), 'A\tB\n$x$\t$y$\n1\t2\nSum\t$x+y$')
+
+    // Selection across a single `<tr>` (DocumentFragment with direct `<td>` children) separates cells with \t.
+    const singleRowFrag = document.createDocumentFragment()
+    const firstBodyRow = renderedTable.querySelector('tbody').querySelectorAll('tr')[0]
+    const bodyCells = firstBodyRow.querySelectorAll('td')
+    singleRowFrag.appendChild(cloneDom(bodyCells[0]))
+    singleRowFrag.appendChild(cloneDom(bodyCells[1]))
+    const singleRowSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: firstBodyRow,
+        startContainer: bodyCells[0],
+        endContainer: bodyCells[1],
+        cloneContents: () => singleRowFrag,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(singleRowSel, mdRoot), '$x$\t$y$')
+
+    // Empty `<thead>` followed by multiple `<tbody>` groups keeps one newline per row and no leading blank line.
+    const multiBodyTable = document.createElement('table')
+    multiBodyTable.appendChild(document.createElement('thead'))
+    const tbody1 = document.createElement('tbody')
+    tbody1.appendChild(cloneDom(firstBodyRow))
+    const tbody2 = document.createElement('tbody')
+    const secondBodyRow = renderedTable.querySelector('tbody').querySelectorAll('tr')[1]
+    tbody2.appendChild(cloneDom(secondBodyRow))
+    multiBodyTable.appendChild(tbody1)
+    multiBodyTable.appendChild(tbody2)
+    const multiBodySel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: mdRoot,
+        startContainer: mdRoot,
+        endContainer: mdRoot,
+        cloneContents: () => multiBodyTable,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(multiBodySel, mdRoot), '$x$\t$y$\n1\t2')
+
+    // Selection across real rendered prose + code block toolbar + GFM table skips chrome and keeps row newlines.
+    const fullSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: mdRoot,
+        startContainer: mdRoot,
+        endContainer: mdRoot,
+        cloneContents: () => mdRoot,
+      }),
+    }
+    const fullOut = serializeMathCopySelection(fullSel, mdRoot)
+    assert.equal(fullOut.includes('jsCopy'), false, `copy must skip code toolbar chrome, got: ${JSON.stringify(fullOut)}`)
+    assert.equal(fullOut.includes('Copy'), false, `copy must skip buttons, got: ${JSON.stringify(fullOut)}`)
+    assert.ok(fullOut.includes('const x = 1'), 'code content is preserved')
+    assert.ok(fullOut.includes('$E = mc^2$'), 'inline math restored')
+    assert.ok(fullOut.includes('$$a^2 + b^2 = c^2$$'), 'display math restored')
+    assert.ok(fullOut.includes('A\tB\n$x$\t$y$\n1\t2'), `table rows across thead/tbody must keep newlines, got: ${JSON.stringify(fullOut)}`)
   } finally {
     view.unmount()
   }

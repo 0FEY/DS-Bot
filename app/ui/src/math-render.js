@@ -3,6 +3,7 @@
 // avoiding currency false positives (`$5 and $10`). KaTeX and its stylesheet load only
 // when a message actually contains math.
 import { createElement as h, memo, useEffect, useMemo, useState } from 'react'
+import { cjkFriendlyStrong } from '@deepseek-ai/dsh-client-ui-primitives/src/markdown/cjkFriendlyStrong.ts'
 
 let katexApi = null
 let katexLoadPromise = null
@@ -180,7 +181,7 @@ function leadingNewlines(text, start) {
  * blockquotes), and inline backtick spans completely untouched, calling
  * `onProseChar(text, i, out, quoteDepth)` for non-code characters.
  */
-function walkMarkdownProse(text, onProseChar, { skipMath = false } = {}) {
+function walkMarkdownProse(text, onProseChar) {
   const out = []
   let i = 0
   let segStart = 0
@@ -191,8 +192,6 @@ function walkMarkdownProse(text, onProseChar, { skipMath = false } = {}) {
   let fenceChar = ''
   let fenceLen = 0
   let fenceQuoteDepth = 0
-  let mathFenceLen = 0
-  let mathFenceQuoteDepth = 0
 
   const flushSeg = (end) => {
     if (end > segStart) out.push(text.slice(segStart, end))
@@ -213,11 +212,6 @@ function walkMarkdownProse(text, onProseChar, { skipMath = false } = {}) {
         fenceQuoteDepth = 0
       }
 
-      if (mathFenceLen > 0 && quoteDepth < mathFenceQuoteDepth) {
-        mathFenceLen = 0
-        mathFenceQuoteDepth = 0
-      }
-
       if (fenceChar !== '') {
         if (col <= 3) {
           const ch = text[firstNonWs]
@@ -229,22 +223,6 @@ function walkMarkdownProse(text, onProseChar, { skipMath = false } = {}) {
               fenceLen = 0
               fenceQuoteDepth = 0
             }
-          }
-        }
-        i = lineEnd
-        lineStart = true
-        prevLineBlank = isBlank
-        prevQuoteDepth = quoteDepth
-        continue
-      }
-
-      if (mathFenceLen > 0) {
-        if (col <= 3 && text[firstNonWs] === '$') {
-          let count = 0
-          while (firstNonWs + count < lineEnd && text[firstNonWs + count] === '$') count += 1
-          if (count >= mathFenceLen && text.slice(firstNonWs + count, lineEnd).trim() === '') {
-            mathFenceLen = 0
-            mathFenceQuoteDepth = 0
           }
         }
         i = lineEnd
@@ -297,16 +275,6 @@ function walkMarkdownProse(text, onProseChar, { skipMath = false } = {}) {
             lineStart = true
             continue
           }
-        } else if (ch === '$') {
-          let count = 0
-          while (firstNonWs + count < lineEnd && text[firstNonWs + count] === '$') count += 1
-          if (count >= 2 && text.slice(firstNonWs + count, lineEnd).trim() === '') {
-            mathFenceLen = count
-            mathFenceQuoteDepth = quoteDepth
-            i = lineEnd
-            lineStart = true
-            continue
-          }
         }
       }
 
@@ -331,28 +299,6 @@ function walkMarkdownProse(text, onProseChar, { skipMath = false } = {}) {
       continue
     }
 
-    // Optionally skip inline `$...$` and inline `$$...$$` math spans using the same
-    // delimiter rules as `escapeCurrencyDollars` / `remark-math`.
-    if (skipMath && ch === '$') {
-      if (text[i + 1] === '$') {
-        const limit = findParagraphEnd(text, i + 2)
-        let j = i + 2
-        let closed = -1
-        while (j + 1 < limit) {
-          if (text[j] === '\\') { j += 2; continue }
-          if (text[j] === '$' && text[j + 1] === '$') { closed = j + 2; break }
-          j += 1
-        }
-        i = closed !== -1 ? closed : i + 2
-        continue
-      }
-      const closer = findNextSingleDollar(text, i + 1, true)
-      if (closer) {
-        i = closer.index + 1
-        continue
-      }
-    }
-
     const beforeLen = out.length
     const next = onProseChar(text, i, out, prevQuoteDepth, flushSeg)
     if (next > i) {
@@ -373,89 +319,15 @@ function walkMarkdownProse(text, onProseChar, { skipMath = false } = {}) {
   return out.join('')
 }
 
-const CJK_LETTER_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
-const CJK_PUNCT_SYM_RE = /[\p{P}\p{S}]/u
-const CJK_STRONG_SPACE = '\u200A'
-const CJK_STRONG_TAG_BASE = '\uE000\uE001'
-const CJK_STRONG_SKIP_NODES = new Set(['code', 'inlineCode', 'math', 'inlineMath', 'html', 'definition', 'yaml', 'toml'])
-
-function codePointBefore(str, index) {
-  if (index <= 0) return ''
-  const lo = str.charCodeAt(index - 1)
-  if (lo >= 0xDC00 && lo <= 0xDFFF && index >= 2) {
-    const hi = str.charCodeAt(index - 2)
-    if (hi >= 0xD800 && hi <= 0xDBFF) return str.slice(index - 2, index)
-  }
-  return str[index - 1]
-}
-
-function codePointAtPos(str, index) {
-  if (index >= str.length) return ''
-  const cp = str.codePointAt(index)
-  return String.fromCodePoint(cp)
-}
-
-function chooseUnusedTag(text) {
-  let tag = CJK_STRONG_TAG_BASE
-  while (text.includes(tag)) tag += '\uE002'
-  return tag
-}
-
 /**
- * Block-local preprocessing for CJK punctuation-flanking `**strong**` (e.g. `这是**“重要”**内容`,
- * `𠀀**「增补字」**𠀁`). Uses a collision-free private-use tag paired with `\u200A` (`Zs` space)
- * so user-authored `\u200A` is never stripped or used as a global short-circuit, and skips
- * code blocks, inline code, flow `$$...$$`, and inline `$...$` math spans.
- * Returns `{ source, tag }` where `tag` is `null` if no marker was injected.
+ * Remark plugin that injects DSH's upstream `cjkFriendlyStrong` micromark syntax
+ * extension via `micromarkExtensions`, keeping desktop CJK strong emphasis identical
+ * to plugin mode (`dsh web`) with zero source-text mutation.
  */
-export function prepareCjkStrong(text) {
-  if (typeof text !== 'string' || !text.includes('**') || !CJK_LETTER_RE.test(text)) {
-    return { source: text ?? '', tag: null }
-  }
-  const tag = chooseUnusedTag(text)
-  const beforeMarker = `${tag}${CJK_STRONG_SPACE}`
-  const afterMarker = `${CJK_STRONG_SPACE}${tag}`
-  let injected = false
-  const source = walkMarkdownProse(text, (src, i, out, _quoteDepth, flushSeg) => {
-    const ch = src[i]
-    if (ch === '\\' && i + 1 < src.length) return i + 2
-    if (ch !== '*') return i
-    let run = 1
-    while (i + run < src.length && src[i + run] === '*') run += 1
-    if (run !== 2 && run !== 3) return i + run
-    const prev = codePointBefore(src, i)
-    const next = codePointAtPos(src, i + run)
-    const needBefore = prev !== '' && next !== '' && CJK_LETTER_RE.test(prev) && CJK_PUNCT_SYM_RE.test(next)
-    const needAfter = prev !== '' && next !== '' && CJK_PUNCT_SYM_RE.test(prev) && CJK_LETTER_RE.test(next)
-    if (!needBefore && !needAfter) return i + run
-    injected = true
-    flushSeg(i)
-    out.push(`${needBefore ? beforeMarker : ''}${src.slice(i, i + run)}${needAfter ? afterMarker : ''}`)
-    return i + run
-  }, { skipMath: true })
-  return { source, tag: injected ? tag : null }
-}
-
-/**
- * Remark plugin paired with `prepareCjkStrong`: removes ONLY the exact `tag + \u200A` /
- * `\u200A + tag` markers injected for the current block, leaving user-authored `\u200A`
- * completely intact.
- */
-export function remarkStripCjkStrongTag(tag) {
-  if (!tag) return () => {}
-  const beforeMarker = `${tag}${CJK_STRONG_SPACE}`
-  const afterMarker = `${CJK_STRONG_SPACE}${tag}`
-  function walk(node) {
-    if (!node || typeof node !== 'object' || CJK_STRONG_SKIP_NODES.has(node.type)) return
-    if (node.type === 'text' && typeof node.value === 'string' && node.value.includes(tag)) {
-      node.value = node.value.replaceAll(beforeMarker, '').replaceAll(afterMarker, '')
-      return
-    }
-    if (Array.isArray(node.children)) {
-      for (const child of node.children) walk(child)
-    }
-  }
-  return tree => { walk(tree) }
+export function remarkCjkFriendlyStrong() {
+  const data = this.data()
+  const micromarkExtensions = data.micromarkExtensions || (data.micromarkExtensions = [])
+  micromarkExtensions.push(cjkFriendlyStrong())
 }
 
 /**
@@ -704,18 +576,22 @@ export function remarkGuardCurrencyMath() {
  * Renders inline or display math with lazy-loaded KaTeX (falls back gracefully to TeX text until loaded).
  */
 export const MathExpression = memo(function MathExpression({ tex, display = false }) {
-  const [, setReady] = useState(() => isKatexLoaded())
-  const loaded = isKatexLoaded()
+  const [ready, setReady] = useState(() => isKatexLoaded())
+  const loaded = ready || isKatexLoaded()
   const html = useMemo(() => (loaded ? renderKatexSync(tex, display) : null), [tex, display, loaded])
 
   useEffect(() => {
-    if (katexApi !== null) return undefined
+    if (loaded) return undefined
+    if (katexApi !== null) {
+      setReady(true)
+      return undefined
+    }
     let alive = true
     void ensureKatex().then((api) => {
       if (alive && api !== null) setReady(true)
     })
     return () => { alive = false }
-  }, [])
+  }, [loaded])
 
   if (html !== null) {
     if (display) {
@@ -739,7 +615,9 @@ export const MathExpression = memo(function MathExpression({ tex, display = fals
     : h('code', { className: 'dsb-math-inline dsb-math-fallback', 'data-math-inline': '', 'data-tex': tex }, tex)
 })
 
-const BLOCK_COPY_TAGS = new Set(['ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'TR', 'UL'])
+const BLOCK_COPY_TAGS = new Set(['ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'CAPTION', 'DD', 'DIV', 'DL', 'DT', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'UL'])
+const TABLE_SECTION_TAGS = new Set(['TABLE', 'THEAD', 'TBODY', 'TFOOT'])
+const TABLE_ROW_OR_SECTION_TAGS = new Set(['THEAD', 'TBODY', 'TFOOT', 'TR'])
 const COPY_SKIP_TAGS = new Set(['BUTTON', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'])
 
 function isCopyIgnoredElement(el) {
@@ -774,43 +652,118 @@ function formatCopiedMath(el) {
   return el.hasAttribute('data-math-display') ? `$$${tex}$$` : `$${tex}$`
 }
 
-function extractPlainText(node, state) {
-  if (!node) return ''
-  if (node.nodeType === 3) return node.nodeValue ?? ''
-  if (node.nodeType !== 1 && node.nodeType !== 11) return ''
-  if (node.nodeType === 1 && typeof node.hasAttribute === 'function' && node.hasAttribute('data-tex')) {
-    if (state) state.touchedMath = true
-    return formatCopiedMath(node)
+function hasTrailingNewline(parts) {
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const chunk = parts[i]
+    if (chunk !== '') return chunk.endsWith('\n')
   }
-  if (node.nodeType === 1 && isCopyIgnoredElement(node)) return ''
-  if (node.nodeType === 1 && node.tagName === 'BR') return '\n'
-  if (node.nodeType === 1 && node.tagName === 'TR') {
-    const cells = []
-    const children = node.childNodes ?? []
-    for (let i = 0; i < children.length; i += 1) {
-      const child = children[i]
-      if (child.nodeType === 1 && (child.tagName === 'TD' || child.tagName === 'TH')) {
-        cells.push(extractPlainText(child, state).replace(/\n+/g, ' '))
-      }
+  return false
+}
+
+function ensureLineBreak(ctx) {
+  if (ctx.parts.length > 0 && !hasTrailingNewline(ctx.parts)) {
+    ctx.parts.push('\n')
+  }
+  ctx.needBreak = false
+}
+
+function appendText(ctx, text) {
+  if (text === '') return
+  if (ctx.needBreak) {
+    if (ctx.parts.length > 0 && !hasTrailingNewline(ctx.parts) && !text.startsWith('\n')) {
+      ctx.parts.push('\n')
     }
-    if (cells.length > 0) return cells.join('\t')
+    ctx.needBreak = false
   }
-  const parts = []
+  ctx.parts.push(text)
+}
+
+function extractTableRowCells(node, state) {
+  const cells = []
   const children = node.childNodes ?? []
   for (let i = 0; i < children.length; i += 1) {
     const child = children[i]
-    const chunk = extractPlainText(child, state)
-    if (chunk === '') continue
-    const isBlock = child.nodeType === 1 && BLOCK_COPY_TAGS.has(child.tagName)
-    if (isBlock && parts.length > 0 && !parts.at(-1).endsWith('\n')) {
-      parts.push('\n')
-    }
-    parts.push(chunk)
-    if (isBlock && i < children.length - 1 && !chunk.endsWith('\n')) {
-      parts.push('\n')
+    if (child.nodeType === 1 && (child.tagName === 'TD' || child.tagName === 'TH')) {
+      cells.push(extractPlainText(child, state).replace(/\n+/g, ' '))
     }
   }
-  return parts.join('')
+  return cells
+}
+
+function fragmentHasTableChildren(node) {
+  const children = node.childNodes ?? []
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i]
+    if (child.nodeType === 1 && TABLE_ROW_OR_SECTION_TAGS.has(child.tagName)) return true
+  }
+  return false
+}
+
+function collectPlainText(node, state, ctx, inTableSection) {
+  if (!node) return
+  if (node.nodeType === 3) {
+    const value = node.nodeValue ?? ''
+    if (value === '') return
+    if (inTableSection && /^[ \t\r\n]+$/.test(value)) return
+    appendText(ctx, value)
+    return
+  }
+  if (node.nodeType !== 1 && node.nodeType !== 11) return
+  if (node.nodeType === 1 && typeof node.hasAttribute === 'function' && node.hasAttribute('data-tex')) {
+    if (state) state.touchedMath = true
+    const formatted = formatCopiedMath(node)
+    if (node.hasAttribute('data-math-display')) {
+      ensureLineBreak(ctx)
+      ctx.parts.push(formatted)
+      ctx.needBreak = true
+    } else {
+      appendText(ctx, formatted)
+    }
+    return
+  }
+  if (node.nodeType === 1 && isCopyIgnoredElement(node)) return
+  if (node.nodeType === 1 && node.tagName === 'BR') {
+    ctx.needBreak = false
+    ctx.parts.push('\n')
+    return
+  }
+  if (node.nodeType === 1 && node.tagName === 'TR') {
+    const cells = extractTableRowCells(node, state)
+    if (cells.length > 0) {
+      ensureLineBreak(ctx)
+      ctx.parts.push(cells.join('\t'))
+      ctx.needBreak = true
+      return
+    }
+  }
+  if (node.nodeType === 11) {
+    const cells = extractTableRowCells(node, state)
+    if (cells.length > 0) {
+      ensureLineBreak(ctx)
+      ctx.parts.push(cells.join('\t'))
+      ctx.needBreak = true
+      return
+    }
+  }
+  const tag = node.nodeType === 1 ? node.tagName : ''
+  const isBlock = tag !== '' && BLOCK_COPY_TAGS.has(tag)
+  const childInTableSection = (tag !== '' && TABLE_SECTION_TAGS.has(tag))
+    || (node.nodeType === 11 && fragmentHasTableChildren(node))
+  const beforeLen = ctx.parts.length
+  if (isBlock) ensureLineBreak(ctx)
+  const children = node.childNodes ?? []
+  for (let i = 0; i < children.length; i += 1) {
+    collectPlainText(children[i], state, ctx, childInTableSection)
+  }
+  if (isBlock && ctx.parts.length > beforeLen) {
+    ctx.needBreak = true
+  }
+}
+
+function extractPlainText(node, state) {
+  const ctx = { parts: [], needBreak: false }
+  collectPlainText(node, state, ctx, false)
+  return ctx.parts.join('')
 }
 
 /**

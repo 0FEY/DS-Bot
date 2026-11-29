@@ -11,7 +11,7 @@ import { renderHighlightedBlock, useHighlightedCode } from './code-highlight.js'
 import { FileRefChip, isInlineCodeFilePath, matchFileMention, parseLocalFileHref, remarkFileReferences } from './file-references.js'
 import { fileSizeText } from './image-cache.js'
 import { MarkdownImage, MarkdownImageSession, isLocalMarkdownImage } from './markdown-image.js'
-import { MathExpression, escapeCurrencyDollars, normalizeMathDelimiters, prepareCjkStrong, remarkGuardCurrencyMath, remarkStripCjkStrongTag, serializeMathCopySelection } from './math-render.js'
+import { MathExpression, escapeCurrencyDollars, normalizeMathDelimiters, remarkCjkFriendlyStrong, remarkGuardCurrencyMath, serializeMathCopySelection } from './math-render.js'
 
 // Official DeepSeek Harness FishLogo geometry (@deepseek-ai/dsh-client-ui-primitives).
 export const FISH_LOGO_VIEWBOX = { width: 23.16, height: 17.04 }
@@ -67,8 +67,8 @@ export const writeClipboard = text => (navigator.clipboard === undefined
   : navigator.clipboard.writeText(text).then(() => true, () => fallbackCopy(text)))
 
 const REMARK_GFM = [remarkGfm, { singleTilde: false }]
-const BASE_PLUGINS = [REMARK_GFM, remarkMath, remarkGuardCurrencyMath]
-const LINKED_PLUGINS = [REMARK_GFM, remarkMath, remarkGuardCurrencyMath, remarkFileReferences]
+const BASE_PLUGINS = [REMARK_GFM, remarkCjkFriendlyStrong, remarkMath, remarkGuardCurrencyMath]
+const LINKED_PLUGINS = [REMARK_GFM, remarkCjkFriendlyStrong, remarkMath, remarkGuardCurrencyMath, remarkFileReferences]
 
 const InPreContext = createContext(false)
 const InLinkContext = createContext(false)
@@ -403,7 +403,7 @@ const withWorkspaceImages = transform => (url, key, node) => (
 const workspaceImageUrlTransform = withWorkspaceImages(defaultSafeUrlTransform)
 const linkedWorkspaceImageUrlTransform = withWorkspaceImages(markdownUrlTransform)
 
-const preprocessMarkdown = text => prepareCjkStrong(escapeCurrencyDollars(normalizeMathDelimiters(text ?? '')))
+const preprocessMarkdown = text => escapeCurrencyDollars(normalizeMathDelimiters(text ?? ''))
 
 // A closed block of a streaming reply. Once the splitter has closed it, later chunks
 // cannot change what it means, so the memo holds for the rest of the stream and the
@@ -412,12 +412,8 @@ const preprocessMarkdown = text => prepareCjkStrong(escapeCurrencyDollars(normal
 // wrapper: the DOM a settled full parse would produce is the same, so nothing jumps
 // when streaming completes.
 const StaticMarkdownBlock = memo(function StaticMarkdownBlock({ text, components, remarkPlugins, urlTransform }) {
-  const prepared = useMemo(() => preprocessMarkdown(text), [text])
-  const plugins = useMemo(
-    () => (prepared.tag ? [...remarkPlugins, [remarkStripCjkStrongTag, prepared.tag]] : remarkPlugins),
-    [remarkPlugins, prepared.tag],
-  )
-  return h(Fragment, null, h(Markdown, { remarkPlugins: plugins, components, urlTransform }, prepared.source))
+  const source = useMemo(() => preprocessMarkdown(text), [text])
+  return h(Fragment, null, h(Markdown, { remarkPlugins, components, urlTransform }, source))
 })
 
 // Short replies cost little enough that splitting them is not worth the extra elements.
@@ -515,21 +511,16 @@ export function MarkdownText({ text, labels, variant, streaming = false, onOpenF
   const split = blocks !== null && blocks.length >= 2
   const tailRaw = split ? blocks.at(-1) : raw
   const tailState = useMemo(() => {
-    const prepared = preprocessMarkdown(tailRaw)
-    const inspected = streaming ? inspectStreamingTail(prepared.source) : { source: prepared.source, unclosedFenceLine: null, unclosedMathLine: null }
-    return { ...inspected, tag: prepared.tag }
+    const processed = preprocessMarkdown(tailRaw)
+    return streaming ? inspectStreamingTail(processed) : { source: processed, unclosedFenceLine: null, unclosedMathLine: null }
   }, [tailRaw, streaming])
-  const tailPlugins = useMemo(
-    () => (tailState.tag ? [...remarkPlugins, [remarkStripCjkStrongTag, tailState.tag]] : remarkPlugins),
-    [remarkPlugins, tailState.tag],
-  )
   const tailKey = split ? blocks.length - 1 : 'tail'
   const tailNode = streaming
     ? h(StreamingTailContext.Provider, { key: tailKey, value: tailState },
-      h(Markdown, { remarkPlugins: tailPlugins, components, urlTransform }, tailState.source))
+      h(Markdown, { remarkPlugins, components, urlTransform }, tailState.source))
     : (split
       ? h(StaticMarkdownBlock, { key: tailKey, text: tailRaw, components, remarkPlugins, urlTransform })
-      : h(Markdown, { remarkPlugins: tailPlugins, components, urlTransform }, tailState.source))
+      : h(Markdown, { remarkPlugins, components, urlTransform }, tailState.source))
 
   return h('div', { className: variant === 'compact' ? 'md_markdown bt-md md-compact' : 'md_markdown bt-md', onCopy },
     split
