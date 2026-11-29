@@ -271,7 +271,7 @@ const call = useMemo(() => async (endpoint: string, payload: unknown = {}): Prom
         { id: 'anthropic', name: 'Anthropic' }, { id: 'google', name: 'Google' }, { id: 'openai-compat', name: 'OpenAI-compatible' },
       ] }
       case 'provider-models': return [{ name: 'DeepSeek v4.1' }, { name: 'DeepSeek Flash' }, { name: 'DeepSeek Reasoner' }]
-      case 'provider-key': case 'provider-add': case 'provider-remove': return { ok: true }
+      case 'provider-key': case 'provider-add': case 'provider-remove': case 'provider-save': return { ok: true }
       // connectors ride in state, not their own endpoint
       case 'connector-connect': case 'connector-disconnect': case 'connector-retry': return { ok: true }
       // capabilities ride in state, not their own endpoint
