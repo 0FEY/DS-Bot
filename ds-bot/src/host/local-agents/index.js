@@ -21,6 +21,7 @@ import {
   ensureProfileDir,
   isLocalAgentRoute,
   isValidProfileId,
+  MODES,
   profileRoute,
   signInFor,
   signedInFor,
@@ -70,8 +71,38 @@ export function presetOf(rt, sessionId) {
   const room = rt.roomOf(rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId)
   // Approval review is DS Bot's own policy, not a sandbox preset: the Session
   // runs on workspace-write while the review policy does the asking.
-  const permission = room?.permission ?? bot?.permission ?? rt.permissionCatalog?.()?.defaultPreset ?? 'workspace-write'
+  const permission = room?.permission ?? bot?.permission
+    // A Session with no Bot whose preset cannot be read runs read-only: the
+    // profile default may grant more than the Session's own settings allow.
+    ?? (bot === undefined && room === undefined ? ownPresetOf(rt, sessionId) ?? 'read-only' : undefined)
+    ?? rt.permissionCatalog?.()?.defaultPreset ?? 'workspace-write'
   return permission === 'review' ? 'workspace-write' : permission
+}
+
+// A Session with no Bot that runs read-only, by its own preset or that fallback,
+// holds it only if the CLI takes the mode, so its turns need the mode.
+function requiredPresetOf(rt, sessionId) {
+  const bot = rt.botOf(rt.selfOf(sessionId))
+  const room = rt.roomOf(rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId)
+  return bot === undefined && room === undefined && presetOf(rt, sessionId) === 'read-only' ? 'read-only' : undefined
+}
+
+// A Session with no Bot keeps the preset the user picked on it in DSH, read as
+// the sandbox it writes through. Full access that still asks (Auto review)
+// runs on the workspace sandbox, so the CLI's prompts reach DSH's approval.
+function ownPresetOf(rt, sessionId) {
+  const service = rt.ctx?.get?.('permissionPresets')
+  const session = rt.ctx?.get?.('agents')?.get?.(sessionId)?.session
+  if (service === undefined || session === undefined) return undefined
+  let spec
+  try {
+    spec = service.resolve(service.current(session))
+  } catch {
+    // A custom knob mix resolves to no preset: presetOf then runs read-only.
+    return undefined
+  }
+  if (MODES[spec?.sandbox] === undefined) return undefined
+  return spec.sandbox === 'danger-full-access' && spec.approval !== 'never' ? 'workspace-write' : spec.sandbox
 }
 
 const spawnEngine = (kind, route, spec) => (kind === 'acp' ? new AcpEngine(route, spec, { findExecutable })
@@ -298,6 +329,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       if (record !== undefined) Object.assign(record, patch)
     },
     presetFor: sessionId => presetOf(rt, sessionId),
+    requiredPresetFor: sessionId => requiredPresetOf(rt, sessionId),
     freshMemoryView: sessionId => rt.freshMemoryView?.(sessionId),
     onCompaction: (sessionId, info) => {
       rt.contextRuntime?.bumpEpoch(sessionId, info?.reason ?? 'cli-compaction')
@@ -409,11 +441,54 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     return bot !== undefined && localAgentOf(bot) !== undefined
   }
 
+  // Honest execution boundaries for the coordination scheduler (`dsh-adapter.js`):
+  // local CLIs own their internal tool loop, cannot be mid-turn forked to background,
+  // serialize per CLI session, and require exclusive workspace access unless isolated.
+  const localAgentCapability = (botOrId) => {
+    const bot = typeof botOrId === 'string'
+      ? (rt.botOf?.(botOrId) ?? rt.botOf?.(rt.selfOf?.(botOrId)))
+      : botOrId
+    const ref = localAgentOf(bot)
+    if (ref === undefined) {
+      return {
+        isLocalAgent: false,
+        route: null,
+        engineKind: null,
+        executionKind: 'dsh',
+        supportsD1D4: true,
+        supportsSteer: true,
+        serialPerSession: false,
+        allowForkHandoff: true,
+        exclusiveWorkspace: false,
+        cwdPerProcess: false,
+      }
+    }
+    const route = splitRef(ref)?.provider ?? null
+    const baseRoute = route ? splitProfileRoute(route).baseRoute : null
+    const spec = baseRoute ? engineSpecOf(baseRoute, customAgents()) : undefined
+    const engineKind = spec?.kind ?? null
+    // Codex (`turn/steer`) and Claude Code (`stream-json` stdin) accept mid-turn steer;
+    // ACP engines process one prompt at a time and queue follow-ups as the next turn.
+    const supportsSteer = engineKind === 'codex' || engineKind === 'claude'
+    return {
+      isLocalAgent: true,
+      route,
+      engineKind,
+      executionKind: 'local_cli',
+      supportsD1D4: false,
+      supportsSteer,
+      serialPerSession: true,
+      allowForkHandoff: false,
+      exclusiveWorkspace: true,
+      cwdPerProcess: spec?.cwdPerProcess === true,
+    }
+  }
+
   // ---------------------------------------------------------------------------
-  // approve_agent_action: served only to abot sessions; the CLI's permission
-  // prompts arrive through it as an ordinary approval card. It stays off
-  // rt.teamTools (the catalog every Bot gets) and joins the scope only for a
-  // local-agent Bot.
+  // approve_agent_action: the CLI's permission prompts arrive through it as an
+  // ordinary approval card. It stays off rt.teamTools (the catalog every Bot
+  // gets): it joins a local-agent Bot's scope, and is global below for every
+  // other Session on a local route.
 
   rt.localAgentTools = [defineTool({
     name: 'approve_agent_action',
@@ -445,6 +520,16 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       return JSON.stringify({ decision: outcome === 'allowed-once' ? 'allow' : 'deny' })
     },
   })]
+
+  // Any Session can pick a local route, but a Bot's scope is the only one
+  // tools.js gives approve_agent_action. Every other Session gets it globally
+  // on the steps that run on a local route, so its CLI's prompts are asked.
+  const tools = ctx.get?.('tools')
+  if (typeof tools?.register === 'function') {
+    ctx.effect(() => tools.register(rt.localAgentTools[0], {
+      when: ({ agent, modelSelection }) => isLocalAgentRoute(modelSelection?.provider) && rt.isBotSession?.(agent?.session?.id) !== true,
+    }), 'ds-bot: local agent approvals')
+  }
 
   // ---------------------------------------------------------------------------
   // The Settings page's endpoints.
@@ -692,6 +777,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
 
   Object.assign(rt, {
     isLocalAgentRoute, isLocalAgentRef, engineOf, engineOfBot, localAgentOf, isLocalAgentSession,
+    localAgentCapability,
     localAgentRoutes: allRoutes, localAgentsEndpoint, localAgentModels,
     isLocalAgentAvailable: route => registeredRoutes.has(route),
     localAgentSupportsFork,
