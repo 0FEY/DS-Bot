@@ -19,6 +19,7 @@ import {
   pruneRemovedChatDrafts,
   seenKeyOf,
   startComputerBridge,
+  teamActions,
 } from '../src/client/team-core/index.js'
 import { sectionFoldWrites } from '../src/client/team-actions.js'
 import { readRescuedForChat } from '../src/client/question-draft.js'
@@ -870,4 +871,52 @@ test('team-core navigation landOn always returns a Promise even on early exit', 
   const fastLand = nav.actions.landOn('bot-a', null)
   assert.equal(typeof fastLand?.then, 'function', 'landOn must return a Promise on direct land')
   await fastLand
+})
+
+test('team-core actions stageImage and stageFile forward optional AbortSignal to call', async () => {
+  const storage = makeStorage()
+  const store = createTeamStore({ storage })
+  const calls = []
+  const actions = teamActions({
+    call: async (endpoint, payload, signal) => {
+      calls.push({ endpoint, payload, signal })
+      return { id: `${endpoint}-1` }
+    },
+    after: p => p,
+    partFor: store.partFor,
+    roster: store.roster,
+    ui: store.ui,
+    live: store.live,
+    cards: store.cards,
+    heldCards: store.heldCards,
+    turnClock: store.turnClock,
+  })
+  const imgController = new AbortController()
+  const fileController = new AbortController()
+
+  assert.deepEqual(
+    await actions.stageImage('image/png', 'AQID', 'shot.png', imgController.signal),
+    { id: 'stage-image-1' },
+  )
+  assert.deepEqual(
+    await actions.stageFile('notes.txt', 'aGk=', 'text/plain', fileController.signal),
+    { id: 'stage-file-1' },
+  )
+  await actions.stageImage('image/jpeg', 'BAUG')
+
+  assert.deepEqual(calls[0], {
+    endpoint: 'stage-image',
+    payload: { mediaType: 'image/png', data: 'AQID', name: 'shot.png' },
+    signal: imgController.signal,
+  })
+  assert.deepEqual(calls[1], {
+    endpoint: 'stage-file',
+    payload: { name: 'notes.txt', data: 'aGk=', mediaType: 'text/plain' },
+    signal: fileController.signal,
+  })
+  assert.deepEqual(calls[2], {
+    endpoint: 'stage-image',
+    payload: { mediaType: 'image/jpeg', data: 'BAUG' },
+    signal: undefined,
+  })
 })

@@ -10,6 +10,7 @@ import {
   EXTRA_COLORS,
   GROUP_ONLY_TOOLS,
   MESSAGE_INLINE_MAX,
+  ROLE_MAX,
   ROOM_MODES,
   SOURCE_KIND,
   TASK_HIDDEN_TEAM_TOOLS,
@@ -18,6 +19,7 @@ import {
 import { within } from './folders.js'
 import { missingFileRefs } from './claims.js'
 import { absoluteLinks } from './links.js'
+import { splitProfileRoute } from './local-agents/engines.js'
 import { NAME_MAX } from './requests.js'
 import { roomNote, roomRequest, waitsOnMember } from './room-message.js'
 import { unquote } from './text.js'
@@ -48,6 +50,12 @@ const MODE_PARAM = {
   type: 'string',
   enum: ROOM_MODES,
   description: '"everyone": every member answers a plain message in turn, admin first. "admin" (the default): a plain message goes to the admin, who calls others with @Name. @mentions always choose who answers.',
+}
+// Roster storage cuts a longer role label, so the tools refuse one rather than save it cut.
+function roleProblem(role) {
+  if (role === undefined || role === null) return undefined
+  const label = String(role).trim()
+  return label.length > ROLE_MAX ? `the role label "${label}" is ${label.length} characters long; a role label is at most ${ROLE_MAX}.` : undefined
 }
 const WORK_DIR_PARAM = { type: 'string', description: 'Full path of the folder to work in, where commands and file tools start. Only when the user asks for it' }
 const EXTRA_DIRS_PARAM = { type: 'array', items: { type: 'string' }, description: 'Full paths of more folders to work in besides the working folder, such as other projects; the file tools change files there without asking again. Replaces the list; an empty list removes them. Only when the user asks for it' }
@@ -1060,7 +1068,7 @@ export function install(rt) {
     description: 'Main Bot only. Create a new Bot on the user\'s team. It appears in the sidebar and greets the user.',
     parameters: {
       name: { type: 'string', required: true, description: 'Short display name, e.g. "Researcher" or "Editor"' },
-      role: { type: 'string', required: true, description: 'Two-to-four character role label shown under the name' },
+      role: { type: 'string', required: true, description: `Short role label shown under the name; at most ${ROLE_MAX} characters` },
       instructions: { type: 'string', required: true, description: 'What this Bot is responsible for and how it should work' },
       brief: { type: 'string', description: 'Why the user wants it, passed to the new Bot as its first context' },
       model: { type: 'string', description: 'Model the Bot runs on, as provider/model or a model id. Only when the user names one; otherwise the team default model from DS Bot settings, or the model you run on.' },
@@ -1073,6 +1081,8 @@ export function install(rt) {
     async execute(args, exec) {
       await rt.load()
       if (!rt.isMain(rt.selfOf(exec.agent?.id))) return 'Only the Main Bot can create Bots. Ask the Main Bot instead.'
+      const badRole = roleProblem(args.role)
+      if (badRole) return `Could not create the Bot: ${badRole}`
       try {
         const avatar = args.avatar ? await readPhoto(args.avatar, exec) : undefined
         const workDir = args.work_dir ? await rt.cleanWorkDir(args.work_dir) : undefined
@@ -1096,7 +1106,7 @@ export function install(rt) {
     parameters: {
       bot: { type: 'string', description: 'Current name of the Bot to change; leave out to change yourself' },
       name: { type: 'string', description: 'New name' },
-      role: { type: 'string', description: 'New role label' },
+      role: { type: 'string', description: `New role label; at most ${ROLE_MAX} characters` },
       instructions: { type: 'string', description: 'Replacement instructions' },
       color: { type: 'string', description: `One of ${[...COLORS, ...EXTRA_COLORS].join(', ')}` },
       avatar: { ...AVATAR_PARAM, description: `${AVATAR_PARAM.description} An empty string removes the photo and shows the Bot's character again.` },
@@ -1115,6 +1125,8 @@ export function install(rt) {
       const bot = args.bot ? rt.findBot(args.bot) : caller
       if (bot === undefined) return `No Bot named ${args.bot}.`
       if (bot.id !== caller.id && !rt.isMain(self)) return 'Only a Main Bot can change another Bot. Leave out bot to change yourself, or ask a Main Bot with delegate_work.'
+      const badRole = roleProblem(args.role)
+      if (badRole) return `Could not update the Bot: ${badRole} Nothing was changed.`
       try {
         const { name: newName, role, instructions, color, model, effort, section } = args
         let image
@@ -1728,10 +1740,16 @@ export function install(rt) {
     preserveTaskPrefix: rt.taskOwners?.get(id)?.preservePrefix === true,
     hasPacks: (rt.botOf(rt.selfOf(id))?.packs?.length ?? 0) > 0 || rt.hasLoadedPacks?.(id) === true,
   }
+  // Codex caches tools/list and does not listen for the MCP list_changed notification.
+  const mainGroupToolsAvailable = (id, scope) => {
+    if (scope.hasRooms) return true
+    const route = rt.engineOfBot?.(rt.botOf(rt.selfOf(id)))
+    return (splitProfileRoute(route)?.baseRoute ?? route) === 'local-codex-cli'
+  }
   const scopeKeyOf = (id) => {
     const s = scopeOf(id)
     const hideTaskTools = s.isTask && !s.preserveTaskPrefix
-    return `${s.main ? 1 : 0}:${s.hasRooms ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}`
+    return `${s.main ? 1 : 0}:${s.main && mainGroupToolsAvailable(id, s) ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}`
   }
 
   const hiddenTeamToolsFor = (id) => {
@@ -1744,7 +1762,7 @@ export function install(rt) {
       if (!s.inRoom) {
         for (const name of GROUP_ONLY_TOOLS) hidden.add(name)
       }
-    } else if (!s.hasRooms) {
+    } else if (!mainGroupToolsAvailable(id, s)) {
       for (const name of GROUP_ONLY_TOOLS) hidden.add(name)
       hidden.add('delete_group')
     }

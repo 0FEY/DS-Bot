@@ -139,7 +139,7 @@ function replyItem(reply, id, extra = {}) {
   if (reply.kind === 'user') return { id, kind: 'user', text: String(reply.text ?? ''), time, ...extra }
   if (reply.kind === undefined) {
     const files = presentedFileRefs(reply.presented)
-    return { id, kind: 'bot', ...who, text: String(reply.text ?? ''), time, ...roomMessageId(reply.roomSeq), ...(Number.isFinite(reply.duration) ? { duration: reply.duration } : {}), ...(reply.changes ? { changes: reply.changes } : {}), ...(files.length > 0 ? { files } : {}), ...extra }
+    return { id, kind: 'bot', ...who, text: String(reply.text ?? ''), time, ...roomMessageId(reply.roomSeq), ...(Number.isFinite(reply.duration) ? { duration: reply.duration } : {}), ...(reply.claims ? { claims: reply.claims } : {}), ...(reply.changes ? { changes: reply.changes } : {}), ...(files.length > 0 ? { files } : {}), ...extra }
   }
   if (!ROUND_EVENTS.has(reply.kind)) return undefined
   return {
@@ -190,6 +190,8 @@ export function roomItems(events, rowsOf = () => [], seedTurn) {
           id: `${seq}`, kind: 'bot', botId: source.senderSessionId ?? null, name: source.senderName ?? null,
           text: textOf(content).replace(POST_HEADER, ''), time: event.time ?? null,
           ...roomMessageId(undefined, source.exchangeId),
+          ...(source.claims ? { claims: source.claims } : {}),
+          ...(source.changes ? { changes: source.changes } : {}),
           ...(file ? { whole: { length: source.length, file } } : {}),
           ...(files.length > 0 ? { files } : {}),
           ...anchor,

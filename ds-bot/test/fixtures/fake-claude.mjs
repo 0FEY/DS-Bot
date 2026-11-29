@@ -44,6 +44,13 @@ process.stdin.on('data', (chunk) => {
     }
     const images = blocks.filter(block => block.type === 'image').map(block => ({ mediaType: block.source.media_type, data: block.source.data }))
     const text = blocks.filter(block => block.type === 'text').map(block => block.text ?? '').join('\n')
+    if (text.includes('stall-claude-tool')) {
+      send({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash' }] } })
+      if (text.includes('after-result')) {
+        send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'done' }] } })
+      }
+      continue
+    }
     if (text.includes('ask-claude-perm')) {
       send({ type: 'control_request', request_id: 'cr-1', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'rm -rf /tmp/test' } } })
       continue
