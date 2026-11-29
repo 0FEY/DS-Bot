@@ -38902,8 +38902,8 @@ body{
 --dv-ink-cyan:var(--bt-ink-cyan);--dv-ink-magenta:var(--bt-ink-magenta)}
 .bt-q-inline .dv-view{margin:0;width:100%;max-width:min(100%,max(calc(var(--bt-msg-w,.8) * 100%),560px));order:0}
 .bt-q-inline .dv-q{margin:0;max-width:min(550px,86%);order:0}
-.bt-q-inline>.dv-view-bare{gap:12px;--dv-q-edge:color-mix(in srgb,var(--dv-ink) 10%,transparent);--dv-q-rule:color-mix(in srgb,var(--dv-ink) 8%,transparent);--dv-q-rule-2:color-mix(in srgb,var(--dv-ink) 5%,transparent);background:var(--dv-card);box-shadow:0 1px 3px rgba(20,20,20,.04),inset 0 0 0 1px var(--dv-q-edge);border-radius:16px;padding:14px 16px;box-sizing:border-box;font-family:var(--bt-font)}
-body[data-ds-dark-theme] .bt-q-inline>.dv-view-bare{--dv-q-edge:rgba(255,255,255,.16);--dv-q-rule:rgba(255,255,255,.12);--dv-q-rule-2:rgba(255,255,255,.08)}
+.bt-q-inline>.dv-view-bare{gap:12px;--dv-q-edge:color-mix(in srgb,var(--dv-ink) 10%,transparent);--dv-q-rule:color-mix(in srgb,var(--dv-ink) 8%,transparent);--dv-q-rule-2:color-mix(in srgb,var(--dv-ink) 5%,transparent);background:var(--dv-card);box-shadow:var(--bt-btn-shadow),inset 0 0 0 1px var(--dv-q-edge);border-radius:16px;padding:14px 16px;box-sizing:border-box;font-family:var(--bt-font)}
+body[data-ds-dark-theme] .bt-q-inline>.dv-view-bare{--dv-q-edge:color-mix(in srgb,var(--dv-ink) 16%,transparent);--dv-q-rule:color-mix(in srgb,var(--dv-ink) 12%,transparent);--dv-q-rule-2:color-mix(in srgb,var(--dv-ink) 8%,transparent)}
 @media (max-width:640px){.bt-q-inline>.dv-view-bare{padding:12px 14px}}
 body[data-bt-layout=flat] .bt-q-inline .dv-view,body[data-bt-layout=flat] .bt-q-inline .bt-view-settled{max-width:calc(var(--bt-flat-w,1) * 100%)}
 .bt-q-expand>.dv-view{padding:0;margin:0;max-width:none;background:none;box-shadow:none;border-radius:0;animation:none}
@@ -39016,24 +39016,25 @@ function MaskedInput({ value, onChange, onEnter, label, autoFocus = false, disab
   if (multiline) return (0, import_react27.createElement)("textarea", { ...common, rows: 1 });
   return (0, import_react27.createElement)("input", { ...common, type: MASK_BY_CSS ? "text" : "password" });
 }
-function ScopeSwitch({ value, onChange, bot }) {
+function ScopeSwitch({ value, onChange, bot, className = "bt-secret-scope-seg" }) {
   const options = [["all", t("All Bots")], ["bot", t("Only {name}", { name: bot.name })]];
   return (0, import_react27.createElement)(
     Segmented,
-    { label: t("Who may use it"), value, className: "bt-secret-scope-seg" },
+    { label: t("Who may use it"), value, className },
     options.map(([id, text]) => (0, import_react27.createElement)("button", {
       key: id,
       type: "button",
       "aria-pressed": value === id,
+      title: text,
       onClick: () => onChange(id)
     }, text))
   );
 }
-function SourceSwitch({ value, onChange }) {
+function SourceSwitch({ value, onChange, className = "bt-secret-scope-seg" }) {
   const options = [["value", t("Direct value")], ["onepassword", t("1Password (op://)")]];
   return (0, import_react27.createElement)(
     Segmented,
-    { label: t("Secret source"), value, className: "bt-secret-scope-seg" },
+    { label: t("Secret source"), value, className },
     options.map(([id, text]) => (0, import_react27.createElement)("button", {
       key: id,
       type: "button",
@@ -39111,6 +39112,37 @@ function SecretCard({ sessionId, bot, request, roster, actions, inline = false }
     filling && value !== "" && !long ? t(" At least {count} characters.", { count: MIN_VALUE }) : ""
   ];
   const submitLabel = busy ? t("Saving…") : isRef ? t("Provide once") : isFile ? t("Save to file") : t("Save");
+  const startReplace = () => {
+    hold();
+    if (secret?.kind === "external") {
+      setSource("onepassword");
+      if (typeof secret.reference === "string" && secret.reference !== "") {
+        setReference((prev) => prev === "" ? secret.reference : prev);
+      }
+    }
+    setReplacing(true);
+  };
+  const footStart = isVault && filling && request.kind === "fill" ? (0, import_react27.createElement)(ScopeSwitch, { value: scope, onChange: (next) => {
+    hold();
+    setScope(next);
+  }, bot, className: "bt-secret-seg-compact bt-secret-scope-compact" }) : request.kind === "allow" && !replacing ? (0, import_react27.createElement)("button", { type: "button", className: "bt-q-btn bt-secret-replace", disabled: busy, onClick: startReplace }, t("Replace value")) : null;
+  const footer = (0, import_react27.createElement)(
+    "div",
+    { className: "bt-q-foot bt-secret-foot" },
+    footStart ? (0, import_react27.createElement)("div", { className: "bt-secret-foot-start" }, footStart) : null,
+    (0, import_react27.createElement)(
+      "div",
+      { className: "bt-secret-foot-actions" },
+      (0, import_react27.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy, onClick: cancel }, t("Cancel")),
+      filling ? (0, import_react27.createElement)("button", { type: "button", className: "bt-q-submit", disabled: !ready || busy, onClick: save }, submitLabel) : (0, import_react27.createElement)("button", { type: "button", className: "bt-q-submit", disabled: busy, onClick: allow }, busy ? t("Allowing…") : t("Allow"))
+    )
+  );
+  const noteNode = (0, import_react27.createElement)(
+    "div",
+    { className: "bt-secret-note", id: noteId },
+    (0, import_react27.createElement)("span", { className: "bt-secret-note-ico", "aria-hidden": true }, (0, import_react27.createElement)(LockIcon)),
+    (0, import_react27.createElement)("span", { className: "bt-secret-note-text" }, ...note)
+  );
   return (0, import_react27.createElement)(
     ActionCard,
     {
@@ -39124,68 +39156,59 @@ function SecretCard({ sessionId, bot, request, roster, actions, inline = false }
       onPointerDownCapture: hold,
       icon: (0, import_react27.createElement)("span", { className: "bt-secret-who" }, (0, import_react27.createElement)(BotMark, { bot, size: 28 }), (0, import_react27.createElement)("span", { className: "bt-secret-lock" }, (0, import_react27.createElement)(LockIcon))),
       title: request.kind === "allow" ? t("Let {bot} use {name}?", { bot: bot.name, name: request.name }) : t("{name} needs a key", { name: bot.name }),
-      detail: [(0, import_react27.createElement)("code", { key: "n", className: "bt-secret-name" }, request.name), request.purpose ? ` · ${request.purpose}` : ""],
+      detail: (0, import_react27.createElement)(
+        "span",
+        { className: "bt-secret-meta" },
+        (0, import_react27.createElement)("code", { className: "bt-secret-name" }, request.name),
+        request.purpose ? (0, import_react27.createElement)("span", { className: "bt-secret-meta-purpose" }, request.purpose) : null
+      ),
       onDismiss: busy ? null : cancel,
       dismissLabel: t("Cancel the request"),
       dismissTitle: t("Cancel"),
-      buttons: [
-        request.kind === "allow" && !replacing ? {
-          key: "replace",
-          label: t("Replace value"),
-          variant: "secondary",
-          disabled: busy,
-          onClick: () => {
-            hold();
-            if (secret?.kind === "external") {
-              setSource("onepassword");
-              if (typeof secret.reference === "string" && secret.reference !== "") {
-                setReference((prev) => prev === "" ? secret.reference : prev);
-              }
-            }
-            setReplacing(true);
-          }
-        } : null,
-        { key: "cancel", label: t("Cancel"), variant: "secondary", disabled: busy, onClick: cancel },
-        filling ? { key: "save", label: submitLabel, variant: "primary", disabled: !ready || busy, onClick: save } : { key: "allow", label: busy ? t("Allowing…") : t("Allow"), variant: "primary", disabled: busy, onClick: allow }
-      ]
+      footer
     },
     request.kind === "allow" ? (0, import_react27.createElement)("div", { className: "bt-secret-saved" }, (0, import_react27.createElement)(KeyIcon), t("Saved for {scope}", { scope: scopeLabel(secret?.scope, roster) })) : null,
     fileWarn,
     filling ? (0, import_react27.createElement)(
       "div",
       { className: "bt-secret-body" },
-      isVault ? (0, import_react27.createElement)(SourceSwitch, { value: source, onChange: (next) => {
-        hold();
-        setSource(next);
-      } }) : null,
-      usingExternal ? (0, import_react27.createElement)("input", {
-        className: "bt-input bt-secret-ref-input",
-        value: reference,
-        disabled: busy,
-        autoFocus: replacing,
-        spellCheck: false,
-        autoComplete: "off",
-        "aria-label": t("1Password reference"),
-        placeholder: "op://vault/item/field",
-        onChange: (event) => {
+      (0, import_react27.createElement)(
+        "div",
+        { className: "bt-secret-input-group" },
+        (0, import_react27.createElement)(
+          "div",
+          { className: "bt-secret-field-bar" },
+          (0, import_react27.createElement)("span", { className: "bt-secret-field-label" }, usingExternal ? t("1Password reference") : t("Value")),
+          isVault ? (0, import_react27.createElement)(SourceSwitch, { value: source, onChange: (next) => {
+            hold();
+            setSource(next);
+          }, className: "bt-secret-seg-compact" }) : null
+        ),
+        usingExternal ? (0, import_react27.createElement)("input", {
+          className: "bt-input bt-secret-ref-input",
+          value: reference,
+          disabled: busy,
+          autoFocus: replacing,
+          spellCheck: false,
+          autoComplete: "off",
+          "aria-label": t("1Password reference"),
+          placeholder: "op://vault/item/field",
+          onChange: (event) => {
+            hold();
+            setReference(event.target.value);
+          },
+          onKeyDown: (event) => {
+            if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229) return;
+            event.preventDefault();
+            save();
+          }
+        }) : (0, import_react27.createElement)("label", { className: "bt-q-field bt-secret-field bt-secret-field-multi" }, (0, import_react27.createElement)(MaskedInput, { value, onChange: (next) => {
           hold();
-          setReference(event.target.value);
-        },
-        onKeyDown: (event) => {
-          if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229) return;
-          event.preventDefault();
-          save();
-        }
-      }) : (0, import_react27.createElement)("label", { className: "bt-q-field bt-secret-field bt-secret-field-multi" }, (0, import_react27.createElement)(MaskedInput, { value, onChange: (next) => {
-        hold();
-        setValue(next);
-      }, onEnter: save, label: t("Value of {name}", { name: request.name }), autoFocus: replacing, multiline: true })),
-      isVault && request.kind === "fill" ? (0, import_react27.createElement)(ScopeSwitch, { value: scope, onChange: (next) => {
-        hold();
-        setScope(next);
-      }, bot }) : null
-    ) : null,
-    (0, import_react27.createElement)("div", { className: "bt-secret-note", id: noteId }, ...note),
+          setValue(next);
+        }, onEnter: save, label: t("Value of {name}", { name: request.name }), autoFocus: replacing, multiline: true })),
+        noteNode
+      )
+    ) : noteNode,
     warn,
     error ? (0, import_react27.createElement)("div", { className: "bt-secret-error", role: "alert" }, error) : null
   );
@@ -39665,22 +39688,43 @@ function SecretsPage({ roster, actions, run: run2, Section: Section2 }) {
   ];
 }
 var SECRET_CSS = `
-.bt-secret-head{align-items:center;gap:10px}
+.bt-secret{gap:12px}
+.bt-secret-head{align-items:center;gap:10px;padding-bottom:10px;border-bottom:1px solid var(--bt-q-rule)}
+.bt-secret-head .bt-q-title{font-size:14px;line-height:20px;font-weight:600}
+.bt-secret-head .bt-q-x{align-self:flex-start}
+.bt-secret-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:2px}
+.bt-secret-meta-purpose{font-size:12px;line-height:16px;color:var(--bt-ink-2);overflow-wrap:anywhere}
 .bt-secret-who{position:relative;flex:none;display:inline-flex}
-.bt-secret-lock{position:absolute;right:-5px;bottom:-4px;width:16px;height:16px;border-radius:50%;corner-shape:round;background:var(--bt-main);color:var(--bt-ink-2);display:inline-flex;align-items:center;justify-content:center;box-shadow:0 0 0 1.5px var(--bt-bubble)}
-.bt-secret-lock svg{width:11px;height:11px}
-.bt-secret-name{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:16px;padding:1px 6px;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink)}
-.bt-secret-body{display:flex;flex-direction:column;gap:8px}
+.bt-secret-lock{position:absolute;right:-4px;bottom:-3px;width:16px;height:16px;border-radius:50%;corner-shape:round;background:var(--bt-card);color:var(--bt-ink-2);display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--bt-line-2);box-shadow:0 0 0 2px var(--bt-card);box-sizing:border-box}
+.bt-secret-lock svg{width:10px;height:10px}
+.bt-secret-name{font-family:var(--bt-mono);font-size:11px;line-height:16px;font-weight:500;padding:1px 6px;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink);letter-spacing:.01em}
+.bt-secret-body{display:flex;flex-direction:column;gap:10px}
+.bt-secret-input-group{display:flex;flex-direction:column;gap:6px}
+.bt-secret-field-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 10px}
+.bt-secret-field-label{font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink-2)}
 .bt-secret-field{align-items:center;min-height:36px}
 .bt-secret-field-multi{padding:7px 11px}
-.bt-secret-body>.bt-secret-field,.bt-secret-add>.bt-secret-field{flex:none}
-.bt-secret-input{flex:1;width:100%;min-width:0;margin:0;padding:0;border:0;outline:none;background:transparent;color:var(--bt-ink);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14px;line-height:20px;letter-spacing:.04em}
+.bt-secret .bt-secret-field,.bt-secret .bt-secret-ref-input{min-height:38px;padding:8px 12px;border:1px solid var(--bt-line-2);border-radius:8px;background:var(--bt-main);box-sizing:border-box;transition:border-color .12s ease,box-shadow .12s ease,background-color .12s ease}
+.bt-secret .bt-secret-field:focus-within,.bt-secret .bt-secret-ref-input:focus{border-color:var(--bt-accent);background:var(--bt-card);box-shadow:0 0 0 2px var(--bt-accent-soft);outline:none}
+.bt-secret-body>.bt-secret-field,.bt-secret-input-group>.bt-secret-field,.bt-secret-add>.bt-secret-field{flex:none}
+.bt-secret-input{flex:1;width:100%;min-width:0;margin:0;padding:0;border:0;outline:none;background:transparent;color:var(--bt-ink);font-family:var(--bt-mono);font-size:14px;line-height:20px;letter-spacing:.04em}
 .bt-secret-input-multi{display:block;min-height:20px;max-height:160px;resize:none;overflow-x:hidden;overflow-y:hidden;white-space:pre-wrap;overflow-wrap:anywhere}
 .bt-secret-input[data-masked]{-webkit-text-security:disc}
 .bt-secret-input[data-masked="blur"]{color:transparent;text-shadow:0 0 7px var(--bt-ink);caret-color:var(--bt-ink)}
 .bt-secret-input::placeholder{color:var(--bt-ink-3);font-family:var(--bt-font);letter-spacing:0;-webkit-text-security:none;text-shadow:none}
 .bt-secret-scope{position:relative;display:inline-grid;grid-template-columns:1fr 1fr;align-self:flex-start;padding:2px;border-radius:999px;background:var(--bt-hover)}
 .bt-secret-scope-seg{align-self:flex-start}
+.bt-secret-seg-compact{padding:2px;border-radius:8px;flex:0 1 auto}
+.bt-secret-seg-compact button{min-height:24px;line-height:24px;padding:0 10px;border-radius:6px;font-size:12px;font-weight:500}
+.bt-secret-seg-compact>.bt-thumb{border-radius:6px}
+.bt-secret-scope-compact button{max-width:160px;overflow:hidden;text-overflow:ellipsis}
+.bt-secret-foot{justify-content:space-between;align-items:center;gap:8px 12px;padding-top:10px;border-top:1px solid var(--bt-q-rule)}
+.bt-secret-foot-start{display:flex;align-items:center;min-width:0;max-width:100%}
+.bt-secret-foot-actions{display:flex;align-items:center;gap:8px;margin-left:auto}
+.bt-secret-foot .bt-q-btn,.bt-secret-foot .bt-q-submit{height:32px;padding:0 14px;font-size:13px}
+.bt-secret-foot .bt-q-submit{padding:0 16px}
+.bt-secret-replace{background:transparent;color:var(--bt-ink-2);padding:0 10px}
+.bt-secret-replace:hover:not(:disabled){background:var(--bt-hover);color:var(--bt-ink)}
 .bt-secret-glide{position:absolute;top:2px;bottom:2px;left:2px;width:calc(50% - 2px);border-radius:999px;background:var(--bt-main);box-shadow:0 1px 3px rgba(20,20,20,.08),inset 0 0 0 .5px color-mix(in srgb,var(--bt-ink) 6%,transparent);transition:${spring(SPRING_SHAPE, "transform")}}
 .bt-secret-glide[data-at="1"]{transform:translateX(100%)}
 .bt-secret-seg{position:relative;z-index:1;height:28px;padding:0 14px;border:0;border-radius:999px;background:none;color:var(--bt-ink-2);font:inherit;font-size:13px;white-space:nowrap;cursor:pointer;transition:color .16s ease}
@@ -39689,9 +39733,13 @@ var SECRET_CSS = `
 .bt-secret-ok{display:flex;align-items:center;gap:4px;margin-top:6px;animation:bt-secret-in .22s cubic-bezier(.22,1,.36,1)}
 .bt-secret-ok svg{width:13px;height:13px;color:var(--bt-green)}
 @keyframes bt-secret-in{from{opacity:0;transform:translateY(-2px)}}
-.bt-secret-saved{display:flex;align-items:center;gap:6px;font-size:13px;line-height:18px;color:var(--bt-ink-2)}
-.bt-secret-note{font-size:12px;line-height:17px;color:var(--bt-ink-3)}
-.bt-secret-note code{font-family:var(--bt-mono);font-size:11px}
+.bt-secret-saved{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;background:var(--bt-hover);font-size:12px;line-height:16px;color:var(--bt-ink-2)}
+.bt-secret-saved svg{flex:none;color:var(--bt-ink)}
+.bt-secret-note{display:flex;align-items:flex-start;gap:6px;font-size:12px;line-height:17px;color:var(--bt-ink-3)}
+.bt-secret-note-ico{flex:none;display:inline-flex;margin-top:2px;opacity:.75}
+.bt-secret-note-ico svg{width:12px;height:12px}
+.bt-secret-note-text{min-width:0;overflow-wrap:anywhere}
+.bt-secret-note code{font-family:var(--bt-mono);font-size:11px;padding:0 4px;border-radius:4px;background:var(--bt-hover);color:var(--bt-ink-2)}
 .bt-secret-warn{display:flex;align-items:center;gap:6px;padding:6px 10px;border-radius:8px;font-size:12px;line-height:16px;color:var(--bt-warn);background:color-mix(in srgb,var(--bt-warn) 14%,transparent)}
 .bt-secret-warn svg{flex:none}
 .bt-secret-error{font-size:12px;line-height:16px;color:var(--bt-danger)}
@@ -39729,10 +39777,11 @@ var SECRET_CSS = `
 .bt-secret-danger{color:var(--bt-danger);display:inline-flex;align-items:center;gap:4px}
 .bt-secret-danger svg{width:13px;height:13px}
 .bt-secret-add .bt-input{height:34px}
-.bt-secret-ref-input{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+.bt-secret-ref-input{font-family:var(--bt-mono);font-size:13px}
 .bt-secret-account-ctrl{display:flex;align-items:center;gap:8px}
 .bt-secret-account-input{width:200px;height:32px;font-size:13px}
 .bt-secret-tag-warn{color:var(--bt-warn);background:color-mix(in srgb,var(--bt-warn) 14%,transparent)}
+@media (max-width:640px){.bt-secret .bt-secret-seg-compact button{min-height:34px;line-height:34px}.bt-secret-foot .bt-q-btn,.bt-secret-foot .bt-q-submit{min-height:36px;height:auto}}
 @media (prefers-reduced-motion:reduce){.bt-secret-glide{transition:none}.bt-secret-check,.bt-secret-done,.bt-secret-ok,.bt-secret-edit{animation:none}}
 `;
 
