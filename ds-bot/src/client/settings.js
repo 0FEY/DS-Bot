@@ -1,6 +1,6 @@
 import { Component, createElement as h, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isMainOf } from './sources.js'
-import { ApiIcon, BlocksIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, CloseIcon, CompassIcon, ConnectorIcon, GlobeIcon, InfoIcon, KeyboardIcon, LayersIcon, MonitorIcon, OverviewIcon, PaletteIcon, PhoneIcon, PlusIcon, PuzzleIcon, SearchIcon, SendIcon, ShieldIcon, SlidersIcon, TerminalIcon, WaveIcon, SETTINGS_ICONS } from './icons.js'
+import { ApiIcon, BlocksIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, CloseIcon, CompassIcon, ConnectorIcon, GlobeIcon, InfoIcon, KeyboardIcon, LayersIcon, MonitorIcon, OverviewIcon, PaletteIcon, PersonIcon, PhoneIcon, PlusIcon, PuzzleIcon, SearchIcon, SendIcon, ShieldIcon, SlidersIcon, TerminalIcon, WaveIcon, SETTINGS_ICONS } from './icons.js'
 import { IconAgentPresetOutlineMedium, IconArchiveOutlineMedium, IconSettingsOutlineMedium, IconUserOutlineMedium } from './dsh-primitives.js'
 import { AdminStar, BotAvatar, RoomAvatar } from './mark.js'
 import { settingsOwnsKeyboard, useEscape } from './overlay-hooks.js'
@@ -58,6 +58,7 @@ const isMac = () => typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(
 // to its group and opens its tab directly.
 const NAV_GROUPS = [
   { id: 'overview', label: 'Overview', icon: 'overview', pages: [['overview', 'Overview']], section: 'top' },
+  { id: 'account', label: 'Account', icon: 'account', pages: [['account', 'Account']], section: 'main' },
   { id: 'general', label: 'General', icon: 'general', pages: [['general', 'General'], ['shortcuts', 'Shortcuts']], section: 'main' },
   { id: 'appearance', label: 'Appearance', icon: 'appearance', pages: [['appearance', 'Appearance']], section: 'main' },
   {
@@ -103,7 +104,7 @@ const NAV_GROUPS = [
 const GROUP_ALIASES = { team: 'bots', connect: 'connectors', tools: 'computer', guide: 'overview' }
 
 // DSH sections DS Bot's own pages already hold.
-const MERGED_SECTIONS = new Set(['general', 'models', 'plugins', 'web-search', 'engine-diagnostics'])
+const MERGED_SECTIONS = new Set(['general', 'models', 'plugins', 'web-search', 'engine-diagnostics', 'account'])
 const DIAGNOSTIC_TARGETS = new Set(['shell', 'agent-loop', 'subagent', 'inventory'])
 // DSH General rows placed in Appearance, Basics, or Privacy; the rest go under Advanced.
 const LOOK_ITEMS = ['appearance', 'font-size']
@@ -115,7 +116,7 @@ export const dshPages = dsh => (dsh?.sections ?? []).filter(row => row.id !== ''
 const hasSection = (dsh, id) => (dsh?.sections ?? []).some(row => row.id === id)
 const dshItem = (dsh, id) => h('div', { key: id, className: 'bt-dsh-item', 'data-item': id },
   dsh.preferences && PREFERENCE_ITEMS.has(id) ? h(SettingsPreferences, { id, preferences: dsh.preferences }) : dsh.renderSlot('settings.general.item', {}, { only: id }))
-const PAGE_ICONS = { ...SETTINGS_ICONS, overview: OverviewIcon, shortcuts: KeyboardIcon, appearance: PaletteIcon, models: SlidersIcon, 'bot-models': LayersIcon, 'local-agents': TerminalIcon, connectors: ConnectorIcon, im: SendIcon, phone: PhoneIcon, api: ApiIcon, capabilities: BlocksIcon, 'deepseek-services': WaveIcon, browser: GlobeIcon, 'web-search': SearchIcon, plugins: PuzzleIcon, computer: MonitorIcon, schedules: ClockIcon, secrets: KeyIcon, privacy: ShieldIcon, feedback: FeedbackIcon, about: InfoIcon }
+const PAGE_ICONS = { ...SETTINGS_ICONS, overview: OverviewIcon, account: PersonIcon, shortcuts: KeyboardIcon, appearance: PaletteIcon, models: SlidersIcon, 'bot-models': LayersIcon, 'local-agents': TerminalIcon, connectors: ConnectorIcon, im: SendIcon, phone: PhoneIcon, api: ApiIcon, capabilities: BlocksIcon, 'deepseek-services': WaveIcon, browser: GlobeIcon, 'web-search': SearchIcon, plugins: PuzzleIcon, computer: MonitorIcon, schedules: ClockIcon, secrets: KeyIcon, privacy: ShieldIcon, feedback: FeedbackIcon, about: InfoIcon }
 
 // What each MEMORY.md holds by default, in characters of entry text.
 const MEMORY_SIZES = [
@@ -614,20 +615,23 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const hasProviders = actions.providers !== undefined
   const hasServices = actions.deepseekServices !== undefined
   const hasSurface = typeof actions.setSurface === 'function'
+  const hasAccount = hasSection(dsh, 'account')
   const hasWebSearch = hasSection(dsh, 'web-search')
   const hasEngineDiagnostics = hasSection(dsh, 'engine-diagnostics')
   const ownWindow = dsh?.ownWindow ?? (dsh === undefined)
   const pageAvailable = key => (key !== 'models' || actions.providers !== undefined)
     && (key !== 'deepseek-services' || actions.deepseekServices !== undefined)
+    && (key !== 'account' || hasAccount)
     && (key !== 'web-search' || hasWebSearch)
     && (key !== 'shortcuts' || ownWindow)
   const groups = useMemo(() => NAV_GROUPS.map(group => ({
     ...group,
     pages: group.pages.filter(([key]) => pageAvailable(key)),
-  })).filter(group => group.pages.length > 0), [hasProviders, hasServices, hasWebSearch, ownWindow])
+  })).filter(group => group.pages.length > 0), [hasProviders, hasServices, hasAccount, hasWebSearch, ownWindow])
 
   const extra = dshPages(dsh)
   const [rawSectionId, rawSubTarget] = typeof id === 'string' && (page === 'dsh' || page === 'plugins') ? id.split(':', 2) : [id, undefined]
+  const legacyAccount = hasAccount && page === 'dsh' && rawSectionId === 'account'
   const legacyWebSearch = hasWebSearch && (
     (page === 'dsh' && (rawSectionId === 'web-search' || (rawSectionId === 'plugins' && rawSubTarget === 'web-search')))
     || (page === 'plugins' && rawSectionId === 'dsh' && rawSubTarget === 'web-search')
@@ -640,11 +644,13 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const isDiagRoute = directDiag || legacyDiag
   const diagSubTarget = isDiagRoute ? (rawSubTarget ?? '') : null
   const legacyEnginePlugins = !legacyWebSearch && !legacyDiag && page === 'dsh' && rawSectionId === 'plugins' && hasSection(dsh, 'plugins')
-  const resolvedPage = legacyWebSearch
-    ? 'web-search'
-    : (legacyEnginePlugins || legacyDiag)
-      ? 'plugins'
-      : (GROUP_ALIASES[page] ?? (page === 'models' && !hasProviders ? 'bot-models' : page))
+  const resolvedPage = legacyAccount
+    ? 'account'
+    : legacyWebSearch
+      ? 'web-search'
+      : (legacyEnginePlugins || legacyDiag)
+        ? 'plugins'
+        : (GROUP_ALIASES[page] ?? (page === 'models' && !hasProviders ? 'bot-models' : page))
   const [sectionId, subTarget] = legacyEnginePlugins || (resolvedPage === 'plugins' && rawSectionId === 'dsh' && !legacyDiag)
     ? ['plugins', rawSubTarget]
     : [rawSectionId, rawSubTarget]
@@ -1063,6 +1069,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
           narrow: narrowNav,
           keyMissing,
         }) : null,
+        shown === 'account' && hasAccount ? h('div', { className: 'bt-dsh-section' }, dsh.renderSlot('settings.section', { close, openModels: () => actions.openSettings('models') }, { only: 'account' })) : null,
         shown === 'general' ? h(GeneralPage, { roster, actions, run, dsh, openAdvanced: advancedToken }) : null,
         shown === 'appearance' ? h(AppearancePage, { roster, actions, run, Section: SetSection, Row: SetRow, Choice, Switch, ownWindow: dsh?.ownWindow ?? (dsh === undefined), dshRows: lookRows(dsh) }) : null,
         shown === 'plugins' && !enginePlugins ? h(PluginsPage, {
@@ -1077,11 +1084,11 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
         }) : null,
         enginePlugins ? h('div', { className: 'bt-dsh-section' }, dsh.renderSlot('settings.section', { close, subTarget, jump }, { only: 'plugins' })) : null,
         advanced ? h('div', { className: 'bt-dsh-section' }, dsh.renderSlot('settings.section', { close }, { only: 'models' })) : null,
-        section ? h('div', { className: 'bt-dsh-section' }, dsh.renderSlot('settings.section', { close, subTarget }, { only: section.id })) : null,
+        section ? h('div', { className: 'bt-dsh-section' }, dsh.renderSlot('settings.section', { close, subTarget, openModels: () => actions.openSettings('models') }, { only: section.id })) : null,
         creatingBot ? h('div', { className: 'bt-settings-form' }, h(CreateBot, { roster, actions, inline: true, onBack: () => actions.openSettings('bots'), onCreated: created => actions.openSettings('bots', created.id) })) : null,
         bot ? h('div', { className: 'bt-settings-form' }, h(BotSettingsForm, { key: bot.id, bot, roster, actions, run })) : null,
         room ? h('div', { className: 'bt-settings-form' }, h(GroupSettingsForm, { key: room.id, room, roster, actions, run })) : null,
-        !parts && !atHome && !bot && !creatingBot && !room && !advanced && !enginePlugins && !section && !['general', 'appearance', 'plugins', 'usage'].includes(shown) ? partPage(shown) : null))
+        !parts && !atHome && !bot && !creatingBot && !room && !advanced && !enginePlugins && !section && !['account', 'general', 'appearance', 'plugins', 'usage'].includes(shown) ? partPage(shown) : null))
   }
 
   return h('div', { className: 'bt-settings-layer', 'data-leaving': leaving || undefined },

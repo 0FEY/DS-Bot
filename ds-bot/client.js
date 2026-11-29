@@ -3222,6 +3222,25 @@ var init_zh = __esm({
       "{name} (failed to load)": "{name}（加载失败）",
       "{count} more matches in other presets:": "其他预设中还有 {count} 个匹配：",
       "Choose the agent preset to inspect": "选择要查看的 Agent 预设",
+      "Copy sign-in link": "复制登录链接",
+      "Link copied": "链接已复制",
+      "More account information": "更多账号信息",
+      "View on Platform": "前往开放平台查看",
+      "Topped-up balance": "充值余额",
+      "Granted balance": "赠金余额",
+      "Manage API keys": "管理 API Key",
+      "Platform API keys": "开放平台 API Key",
+      "Local providers": "本地模型配置",
+      "Starting sign in…": "正在发起登录…",
+      "Continue in your browser": "请在浏览器中继续",
+      "Completing sign in…": "正在完成登录…",
+      "Sign in expired. Try again.": "登录已过期，请重试。",
+      "Account details are not available yet.": "账号资料暂不可用。",
+      "Something went wrong. Please check your network connection and try again.": "操作未完成，可能是网络异常，请检查网络后重试。",
+      "Sign in to view": "登录后查看",
+      "Signed in to DeepSeek": "已登录 DeepSeek",
+      "Confirm sign out": "确认退出登录",
+      "Could not sign in": "登录失败",
       "Managed in Models": "在模型设置中管理",
       "Engine diagnostics": "引擎诊断",
       "Credential name": "凭据名称",
@@ -6369,6 +6388,25 @@ var init_ja = __esm({
       "{name} (failed to load)": "{name}（読み込み失敗）",
       "{count} more matches in other presets:": "他のプリセットにさらに {count} 件一致：",
       "Choose the agent preset to inspect": "確認するエージェントプリセットを選択",
+      "Copy sign-in link": "ログインリンクをコピー",
+      "Link copied": "リンクをコピーしました",
+      "More account information": "アカウント情報の詳細",
+      "View on Platform": "Platform で表示",
+      "Topped-up balance": "チャージ残高",
+      "Granted balance": "付与残高",
+      "Manage API keys": "API キー管理",
+      "Platform API keys": "Platform API キー",
+      "Local providers": "ローカルプロバイダー",
+      "Starting sign in…": "ログインを開始しています…",
+      "Continue in your browser": "ブラウザで続行してください",
+      "Completing sign in…": "ログインを完了しています…",
+      "Sign in expired. Try again.": "ログインの有効期限が切れました。もう一度お試しください。",
+      "Account details are not available yet.": "アカウント情報はまだ利用できません。",
+      "Something went wrong. Please check your network connection and try again.": "問題が発生しました。ネットワーク接続を確認して、もう一度お試しください。",
+      "Sign in to view": "ログインして表示",
+      "Signed in to DeepSeek": "DeepSeek にログイン済み",
+      "Confirm sign out": "ログアウトを確認",
+      "Could not sign in": "ログインできませんでした",
       "Managed in Models": "モデル設定で管理",
       "Engine diagnostics": "エンジン診断",
       "Credential name": "認証情報名",
@@ -10185,6 +10223,25 @@ var init_ko = __esm({
       "{name} (failed to load)": "{name} (로드 실패)",
       "{count} more matches in other presets:": "다른 프리셋에 {count}개 더 일치:",
       "Choose the agent preset to inspect": "확인할 Agent 프리셋 선택",
+      "Copy sign-in link": "로그인 링크 복사",
+      "Link copied": "링크가 복사되었습니다",
+      "More account information": "계정 정보 더 보기",
+      "View on Platform": "플랫폼에서 보기",
+      "Topped-up balance": "충전 잔액",
+      "Granted balance": "보너스 잔액",
+      "Manage API keys": "API 키 관리",
+      "Platform API keys": "플랫폼 API 키",
+      "Local providers": "로컬 제공자",
+      "Starting sign in…": "로그인 시작 중…",
+      "Continue in your browser": "브라우저에서 계속하세요",
+      "Completing sign in…": "로그인 완료 중…",
+      "Sign in expired. Try again.": "로그인이 만료되었습니다. 다시 시도하세요.",
+      "Account details are not available yet.": "계정 정보를 아직 사용할 수 없습니다.",
+      "Something went wrong. Please check your network connection and try again.": "문제가 발생했습니다. 네트워크 연결을 확인하고 다시 시도하세요.",
+      "Sign in to view": "보려면 로그인",
+      "Signed in to DeepSeek": "DeepSeek에 로그인됨",
+      "Confirm sign out": "로그아웃 확인",
+      "Could not sign in": "로그인할 수 없습니다",
       "Managed in Models": "모델 설정에서 관리됨",
       "Engine diagnostics": "엔진 진단",
       "Credential name": "자격 증명 이름",
@@ -14002,6 +14059,25 @@ var init_es = __esm({
       "{name} (failed to load)": "{name} (error al cargar)",
       "{count} more matches in other presets:": "{count} coincidencias más en otros ajustes preestablecidos:",
       "Choose the agent preset to inspect": "Elige el ajuste preestablecido de agente para inspeccionar",
+      "Copy sign-in link": "Copiar enlace de inicio de sesión",
+      "Link copied": "Enlace copiado",
+      "More account information": "Más información de la cuenta",
+      "View on Platform": "Ver en plataforma",
+      "Topped-up balance": "Saldo recargado",
+      "Granted balance": "Saldo concedido",
+      "Manage API keys": "Gestionar claves API",
+      "Platform API keys": "Claves API de la plataforma",
+      "Local providers": "Proveedores locales",
+      "Starting sign in…": "Iniciando sesión…",
+      "Continue in your browser": "Continúa en tu navegador",
+      "Completing sign in…": "Completando inicio de sesión…",
+      "Sign in expired. Try again.": "El inicio de sesión expiró. Inténtalo de nuevo.",
+      "Account details are not available yet.": "Los detalles de la cuenta aún no están disponibles.",
+      "Something went wrong. Please check your network connection and try again.": "Algo salió mal. Comprueba tu conexión de red e inténtalo de nuevo.",
+      "Sign in to view": "Inicia sesión para ver",
+      "Signed in to DeepSeek": "Sesión iniciada en DeepSeek",
+      "Confirm sign out": "Confirmar cierre de sesión",
+      "Could not sign in": "No se pudo iniciar sesión",
       "Managed in Models": "Gestionado en Modelos",
       "Engine diagnostics": "Diagnóstico del motor",
       "Credential name": "Nombre de credencial",
@@ -17775,6 +17851,25 @@ var init_fr = __esm({
       "{name} (failed to load)": "{name} (échec du chargement)",
       "{count} more matches in other presets:": "{count} autres correspondances dans d'autres préréglages :",
       "Choose the agent preset to inspect": "Choisissez le préréglage d'agent à inspecter",
+      "Copy sign-in link": "Copier le lien de connexion",
+      "Link copied": "Lien copié",
+      "More account information": "Plus d'informations sur le compte",
+      "View on Platform": "Afficher sur la plateforme",
+      "Topped-up balance": "Solde rechargé",
+      "Granted balance": "Solde accordé",
+      "Manage API keys": "Gérer les clés API",
+      "Platform API keys": "Clés API de la plateforme",
+      "Local providers": "Fournisseurs locaux",
+      "Starting sign in…": "Début de la connexion…",
+      "Continue in your browser": "Continuez dans votre navigateur",
+      "Completing sign in…": "Finalisation de la connexion…",
+      "Sign in expired. Try again.": "La connexion a expiré. Veuillez réessayer.",
+      "Account details are not available yet.": "Les détails du compte ne sont pas encore disponibles.",
+      "Something went wrong. Please check your network connection and try again.": "Un problème est survenu. Vérifiez votre connexion réseau et réessayez.",
+      "Sign in to view": "Connectez-vous pour voir",
+      "Signed in to DeepSeek": "Connecté à DeepSeek",
+      "Confirm sign out": "Confirmer la déconnexion",
+      "Could not sign in": "Impossible de se connecter",
       "Managed in Models": "Géré dans Modèles",
       "Engine diagnostics": "Diagnostics du moteur",
       "Credential name": "Nom de l’identifiant",
@@ -21591,6 +21686,25 @@ var init_de = __esm({
       "{name} (failed to load)": "{name} (Laden fehlgeschlagen)",
       "{count} more matches in other presets:": "{count} weitere Treffer in anderen Voreinstellungen:",
       "Choose the agent preset to inspect": "Agent-Voreinstellung zum Prüfen auswählen",
+      "Copy sign-in link": "Anmeldelink kopieren",
+      "Link copied": "Link kopiert",
+      "More account information": "Weitere Kontoinformationen",
+      "View on Platform": "Auf der Plattform ansehen",
+      "Topped-up balance": "Aufgeladenes Guthaben",
+      "Granted balance": "Gewährtes Guthaben",
+      "Manage API keys": "API-Schlüssel verwalten",
+      "Platform API keys": "Plattform-API-Schlüssel",
+      "Local providers": "Lokale Anbieter",
+      "Starting sign in…": "Anmeldung wird gestartet…",
+      "Continue in your browser": "Im Browser fortfahren",
+      "Completing sign in…": "Anmeldung wird abgeschlossen…",
+      "Sign in expired. Try again.": "Anmeldung abgelaufen. Versuche es erneut.",
+      "Account details are not available yet.": "Kontodaten sind noch nicht verfügbar.",
+      "Something went wrong. Please check your network connection and try again.": "Etwas ist schiefgelaufen. Prüfe deine Netzwerkverbindung und versuche es erneut.",
+      "Sign in to view": "Zum Anzeigen anmelden",
+      "Signed in to DeepSeek": "Bei DeepSeek angemeldet",
+      "Confirm sign out": "Abmelden bestätigen",
+      "Could not sign in": "Anmeldung fehlgeschlagen",
       "Managed in Models": "In Modellen verwaltet",
       "Engine diagnostics": "Engine-Diagnose",
       "Credential name": "Name der Zugangsdaten",
@@ -67615,6 +67729,7 @@ function OverviewPage({ roster, actions, run: run2, icons, hasProviders, needsMo
 var import_react73 = require("react");
 var SEARCH_ENTRIES = [
   { id: "overview", label: "Overview", group: "Overview", page: "overview", icon: "overview", keywords: "home status summary 概览 首页 状态" },
+  { id: "account", label: "Account", group: "Account", page: "account", icon: "account", keywords: "account profile login sign in sign out sync billing balance top up api keys deepseek 账户 账号 登录 退出 个人资料 余额 账单 充值" },
   { id: "general", label: "General", group: "General", page: "general", icon: "general", keywords: "basics language workspace 语言 工作区" },
   { id: "default-model", label: "Default model", group: "General", page: "general", icon: "general", keywords: "new bots model 默认模型" },
   { id: "enter-send", label: "Enter sends message", group: "General", page: "general", icon: "general", keywords: "input keyboard enter 回车 发送" },
@@ -69269,6 +69384,7 @@ var import_react76 = require("react");
 var isMac2 = () => typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? navigator.userAgent ?? "");
 var NAV_GROUPS = [
   { id: "overview", label: "Overview", icon: "overview", pages: [["overview", "Overview"]], section: "top" },
+  { id: "account", label: "Account", icon: "account", pages: [["account", "Account"]], section: "main" },
   { id: "general", label: "General", icon: "general", pages: [["general", "General"], ["shortcuts", "Shortcuts"]], section: "main" },
   { id: "appearance", label: "Appearance", icon: "appearance", pages: [["appearance", "Appearance"]], section: "main" },
   {
@@ -69310,7 +69426,7 @@ var NAV_GROUPS = [
   }
 ];
 var GROUP_ALIASES = { team: "bots", connect: "connectors", tools: "computer", guide: "overview" };
-var MERGED_SECTIONS = /* @__PURE__ */ new Set(["general", "models", "plugins", "web-search", "engine-diagnostics"]);
+var MERGED_SECTIONS = /* @__PURE__ */ new Set(["general", "models", "plugins", "web-search", "engine-diagnostics", "account"]);
 var DIAGNOSTIC_TARGETS = /* @__PURE__ */ new Set(["shell", "agent-loop", "subagent", "inventory"]);
 var LOOK_ITEMS = ["appearance", "font-size"];
 var BASIC_ITEMS = ["language", "composer-enter"];
@@ -69324,7 +69440,7 @@ var dshItem = (dsh, id) => (0, import_react76.createElement)(
   { key: id, className: "bt-dsh-item", "data-item": id },
   dsh.preferences && PREFERENCE_ITEMS.has(id) ? (0, import_react76.createElement)(SettingsPreferences, { id, preferences: dsh.preferences }) : dsh.renderSlot("settings.general.item", {}, { only: id })
 );
-var PAGE_ICONS = { ...SETTINGS_ICONS, overview: OverviewIcon, shortcuts: KeyboardIcon, appearance: PaletteIcon, models: SlidersIcon, "bot-models": LayersIcon, "local-agents": TerminalIcon, connectors: ConnectorIcon, im: SendIcon, phone: PhoneIcon, api: ApiIcon, capabilities: BlocksIcon, "deepseek-services": WaveIcon, browser: GlobeIcon, "web-search": SearchIcon, plugins: PuzzleIcon, computer: MonitorIcon, schedules: ClockIcon, secrets: KeyIcon, privacy: ShieldIcon, feedback: FeedbackIcon, about: InfoIcon };
+var PAGE_ICONS = { ...SETTINGS_ICONS, overview: OverviewIcon, account: PersonIcon, shortcuts: KeyboardIcon, appearance: PaletteIcon, models: SlidersIcon, "bot-models": LayersIcon, "local-agents": TerminalIcon, connectors: ConnectorIcon, im: SendIcon, phone: PhoneIcon, api: ApiIcon, capabilities: BlocksIcon, "deepseek-services": WaveIcon, browser: GlobeIcon, "web-search": SearchIcon, plugins: PuzzleIcon, computer: MonitorIcon, schedules: ClockIcon, secrets: KeyIcon, privacy: ShieldIcon, feedback: FeedbackIcon, about: InfoIcon };
 var MEMORY_SIZES = [
   { scope: "group", label: "Group memory size", size: 12e3 },
   { scope: "bot", label: "Bot memory size", size: 8e3 },
@@ -69926,23 +70042,25 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
   const hasProviders = actions.providers !== void 0;
   const hasServices = actions.deepseekServices !== void 0;
   const hasSurface = typeof actions.setSurface === "function";
+  const hasAccount = hasSection(dsh, "account");
   const hasWebSearch = hasSection(dsh, "web-search");
   const hasEngineDiagnostics = hasSection(dsh, "engine-diagnostics");
   const ownWindow = dsh?.ownWindow ?? dsh === void 0;
-  const pageAvailable = (key) => (key !== "models" || actions.providers !== void 0) && (key !== "deepseek-services" || actions.deepseekServices !== void 0) && (key !== "web-search" || hasWebSearch) && (key !== "shortcuts" || ownWindow);
+  const pageAvailable = (key) => (key !== "models" || actions.providers !== void 0) && (key !== "deepseek-services" || actions.deepseekServices !== void 0) && (key !== "account" || hasAccount) && (key !== "web-search" || hasWebSearch) && (key !== "shortcuts" || ownWindow);
   const groups = (0, import_react76.useMemo)(() => NAV_GROUPS.map((group) => ({
     ...group,
     pages: group.pages.filter(([key]) => pageAvailable(key))
-  })).filter((group) => group.pages.length > 0), [hasProviders, hasServices, hasWebSearch, ownWindow]);
+  })).filter((group) => group.pages.length > 0), [hasProviders, hasServices, hasAccount, hasWebSearch, ownWindow]);
   const extra = dshPages(dsh);
   const [rawSectionId, rawSubTarget] = typeof id === "string" && (page === "dsh" || page === "plugins") ? id.split(":", 2) : [id, void 0];
+  const legacyAccount = hasAccount && page === "dsh" && rawSectionId === "account";
   const legacyWebSearch = hasWebSearch && (page === "dsh" && (rawSectionId === "web-search" || rawSectionId === "plugins" && rawSubTarget === "web-search") || page === "plugins" && rawSectionId === "dsh" && rawSubTarget === "web-search");
   const directDiag = hasEngineDiagnostics && page === "plugins" && rawSectionId === "diagnostics";
   const legacyDiag = hasEngineDiagnostics && (page === "plugins" && rawSectionId === "dsh" && DIAGNOSTIC_TARGETS.has(rawSubTarget) || page === "dsh" && rawSectionId === "plugins" && DIAGNOSTIC_TARGETS.has(rawSubTarget));
   const isDiagRoute = directDiag || legacyDiag;
   const diagSubTarget = isDiagRoute ? rawSubTarget ?? "" : null;
   const legacyEnginePlugins = !legacyWebSearch && !legacyDiag && page === "dsh" && rawSectionId === "plugins" && hasSection(dsh, "plugins");
-  const resolvedPage = legacyWebSearch ? "web-search" : legacyEnginePlugins || legacyDiag ? "plugins" : GROUP_ALIASES[page] ?? (page === "models" && !hasProviders ? "bot-models" : page);
+  const resolvedPage = legacyAccount ? "account" : legacyWebSearch ? "web-search" : legacyEnginePlugins || legacyDiag ? "plugins" : GROUP_ALIASES[page] ?? (page === "models" && !hasProviders ? "bot-models" : page);
   const [sectionId, subTarget] = legacyEnginePlugins || resolvedPage === "plugins" && rawSectionId === "dsh" && !legacyDiag ? ["plugins", rawSubTarget] : [rawSectionId, rawSubTarget];
   const section = resolvedPage === "dsh" ? extra.find((row) => row.id === sectionId) : void 0;
   const advanced = resolvedPage === "models" && id === "advanced" && hasSection(dsh, "models");
@@ -70390,6 +70508,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
           narrow: narrowNav,
           keyMissing
         }) : null,
+        shown === "account" && hasAccount ? (0, import_react76.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, openModels: () => actions.openSettings("models") }, { only: "account" })) : null,
         shown === "general" ? (0, import_react76.createElement)(GeneralPage, { roster, actions, run: run2, dsh, openAdvanced: advancedToken }) : null,
         shown === "appearance" ? (0, import_react76.createElement)(AppearancePage, { roster, actions, run: run2, Section: SetSection, Row: SetRow, Choice: Choice2, Switch, ownWindow: dsh?.ownWindow ?? dsh === void 0, dshRows: lookRows(dsh) }) : null,
         shown === "plugins" && !enginePlugins ? (0, import_react76.createElement)(PluginsPage, {
@@ -70404,11 +70523,11 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
         }) : null,
         enginePlugins ? (0, import_react76.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, subTarget, jump }, { only: "plugins" })) : null,
         advanced ? (0, import_react76.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close }, { only: "models" })) : null,
-        section ? (0, import_react76.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, subTarget }, { only: section.id })) : null,
+        section ? (0, import_react76.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, subTarget, openModels: () => actions.openSettings("models") }, { only: section.id })) : null,
         creatingBot ? (0, import_react76.createElement)("div", { className: "bt-settings-form" }, (0, import_react76.createElement)(CreateBot, { roster, actions, inline: true, onBack: () => actions.openSettings("bots"), onCreated: (created) => actions.openSettings("bots", created.id) })) : null,
         bot ? (0, import_react76.createElement)("div", { className: "bt-settings-form" }, (0, import_react76.createElement)(BotSettingsForm, { key: bot.id, bot, roster, actions, run: run2 })) : null,
         room2 ? (0, import_react76.createElement)("div", { className: "bt-settings-form" }, (0, import_react76.createElement)(GroupSettingsForm, { key: room2.id, room: room2, roster, actions, run: run2 })) : null,
-        !parts && !atHome && !bot && !creatingBot && !room2 && !advanced && !enginePlugins && !section && !["general", "appearance", "plugins", "usage"].includes(shown) ? partPage(shown) : null
+        !parts && !atHome && !bot && !creatingBot && !room2 && !advanced && !enginePlugins && !section && !["account", "general", "appearance", "plugins", "usage"].includes(shown) ? partPage(shown) : null
       )
     );
   };
@@ -72151,6 +72270,7 @@ function SettingsShell(props) {
 function settingsPlace(id) {
   if (id === "general") return ["general"];
   if (id === "models") return ["models"];
+  if (id === "account") return ["account"];
   return ["dsh", id];
 }
 function transitionText(from, to, unknown) {

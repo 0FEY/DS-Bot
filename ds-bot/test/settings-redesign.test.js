@@ -357,13 +357,33 @@ test('SettingsDialog opens on Overview, lists 10 nav groups, and switches discre
       ownWindow: true,
       pluginSubTarget: true,
       sections: [
+        { id: 'account', label: 'Account' },
         { id: 'web-search', label: 'Web search' },
         { id: 'plugins', label: 'Plugins' },
         { id: 'engine-diagnostics', label: 'Engine diagnostics' },
+        { id: 'agent-presets', label: 'Agent presets' },
       ],
       items: [],
       renderSlot: (name, props, opts) => { desktopSlotCalls.push({ name, props, opts }); return null },
     }
+    const accountTree = renderPage('account', null, { dsh: desktopDshStub })
+    const accountNavLabels = findAll(
+      findAll(accountTree, n => n.type === 'nav' && n.props?.className === 'bt-settings-nav')[0],
+      n => n.props?.className === 'bt-settings-label',
+    ).map(textOf)
+    assert.deepEqual(accountNavLabels.slice(0, 3), ['Overview', 'Account', 'General'])
+    assert.deepEqual(accountNavLabels.slice(-2), ['Agent presets', 'About DS Bot'])
+    assert.equal(textOf(findAll(accountTree, n => n.type === 'h2')[0]), 'Account')
+    const accountCall = desktopSlotCalls.find(c => c.name === 'settings.section' && c.opts.only === 'account')
+    assert.ok(accountCall, 'Account renders its settings.section slot')
+    assert.equal(typeof accountCall.props.openModels, 'function', 'Account passes openModels callback')
+
+    desktopSlotCalls.length = 0
+    const legacyAccountTree = renderPage('dsh', 'account', { dsh: desktopDshStub })
+    assert.equal(textOf(findAll(legacyAccountTree, n => n.type === 'h2')[0]), 'Account')
+    assert.ok(desktopSlotCalls.some(c => c.name === 'settings.section' && c.opts.only === 'account'))
+
+    desktopSlotCalls.length = 0
     const toolsTree = renderPage('dsh', 'plugins:web-search', { dsh: desktopDshStub })
     assert.equal(textOf(findAll(toolsTree, n => n.type === 'h2')[0]), 'Tools')
     assert.deepEqual(
@@ -1335,7 +1355,17 @@ test('searchHits indexes Engine settings subpages when DSH plugins/models sectio
       { id: 'agent-presets', label: 'Agent presets' },
     ],
   }
-  const desktopExtra = dshDesktop.sections.filter(s => !['plugins', 'web-search', 'engine-diagnostics'].includes(s.id))
+  const desktopExtra = dshDesktop.sections.filter(s => !['account', 'plugins', 'web-search', 'engine-diagnostics'].includes(s.id))
+
+  const accountDesktopHits = searchHits('account', { roster, extra: desktopExtra, dsh: dshDesktop })
+  assert.ok(accountDesktopHits.some(h => h.page === 'account' && !h.dshId), 'Account indexed as top-level setting')
+  assert.equal(accountDesktopHits.some(h => h.id === 'dsh:account'), false, 'Account not duplicated under Engine')
+  assert.ok(searchHits('账号', { roster, extra: desktopExtra, dsh: dshDesktop }).some(h => h.page === 'account'), 'Chinese Account keyword hits top-level Account')
+  assert.equal(
+    searchHits('account', { roster, extra: desktopExtra, dsh: dshDesktop, pageAvailable: p => p !== 'account' }).some(h => h.page === 'account'),
+    false,
+    'Account search hit respects pageAvailable("account")',
+  )
 
   const webDesktopHits = searchHits('web search', { roster, extra: desktopExtra, dsh: dshDesktop })
   assert.ok(webDesktopHits.some(h => h.page === 'web-search' && !h.target), 'Web search indexed under Tools')
