@@ -5340,3 +5340,61 @@ test('startup settleRoomBatches recovers completed cold delivery and keeps paren
     await settle(() => r() !== undefined)
   }
 })
+
+test('#2551: post_to_group with @mention of a member already executing the same task privately wakes nobody and merges the input', async (t) => {
+  const host = await start(t)
+  // Private entry point first: Tester delegates the exact task to Writer directly.
+  await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'c')
+  const privateWork = rt.coordDb.listWorks({ botId: 'b', activeOnly: true, limit: 100 })
+    .find(work => work.kind !== 'foreground' && !work.roomId)
+  assert.ok(privateWork !== undefined, 'the private delegation opened a tracked work')
+
+  // While a round is running, the group entry point repeats the same task as an explicit
+  // @mention — before the fix the `invite` route bypassed admission dedup entirely and
+  // woke the same Bot a second time.
+  const first = host.round('c1', host.say('@Tester 盯一下文档进度'))
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  const posted = await host.tool('post_to_group', { group: 'Ops', message: '@Writer 把文档整理好', report_back: false }, 'c')
+  assert.match(posted, /Posted in "Ops"/)
+  await settle(() => true, 2000)
+  assert.equal(host.agentOf('gb').calls.length, 0, 'Writer is never woken for the task it already executes')
+  const roomChildren = rt.coordDb.listWorks({ botId: 'b', roomId: 'r1', activeOnly: true, limit: 100 })
+    .filter(work => work.meta?.kind === 'room_call')
+  assert.equal(roomChildren.length, 0, 'no second room work opened for the duplicate mention')
+  const revise = (rt.coordDb.listInbox(privateWork.workId) ?? []).find(msg => msg.kind === 'revise')
+  assert.ok(revise !== undefined, 'the repeated input merged into the single existing execution as a revision')
+  assert.match(revise.payload?.text ?? '', /把文档整理好/)
+
+  // The round itself finishes cleanly: Tester answers the user and nobody else was called.
+  host.begin('gc')
+  host.finish('gc', '已经在处理了。')
+  await settle(() => first() !== undefined)
+  assert.equal(host.agentOf('gb').calls.length, 0)
+})
+
+test('#2551: a fully duplicate delegate_work in a group honestly says no result returns, never promising one', async (t) => {
+  const host = await start(t)
+  // Writer already executes the exact task from a private delegation.
+  await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'a')
+  const privateWork = rt.coordDb.listWorks({ botId: 'b', activeOnly: true, limit: 100 })
+    .find(work => work.kind !== 'foreground' && !work.roomId)
+  assert.ok(privateWork !== undefined)
+
+  const first = host.round('c1', host.say('@Chief 安排一下文档'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  const sent = await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'ga')
+  assert.match(sent, /already executing this exact task/, 'the answer says the task is already underway')
+  assert.match(sent, /no result returns/, 'the answer never promises a result that cannot come')
+  assert.doesNotMatch(sent, /Its result returns in the group/)
+  await settle(() => true, 2000)
+  assert.equal(host.agentOf('gb').calls.length, 0, 'no group child execution was started')
+  const roomChildren = rt.coordDb.listWorks({ botId: 'b', roomId: 'r1', activeOnly: true, limit: 100 })
+    .filter(work => work.meta?.kind === 'room_call')
+  assert.equal(roomChildren.length, 0)
+  // The input was still merged into the single running execution — same-caller revision.
+  const revise = (rt.coordDb.listInbox(privateWork.workId) ?? []).find(msg => msg.kind === 'revise')
+  assert.ok(revise !== undefined, 'the repeated input merged into the existing execution')
+  host.finish('ga', '[PASS]')
+  await settle(() => first() !== undefined)
+})

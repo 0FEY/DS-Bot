@@ -228,9 +228,19 @@ export function install(rt) {
       route: { ...roomRequest([target.id]), expectsResult: true, ...(follows ? { follows } : {}) },
     })
     if (posted?.paused === true) {
-      return `Paused in "${room.name}": no progress detected on this chain. The call to ${target.name} waits until the user continues or writes in the group.`
+      return { receipt: `Paused in "${room.name}": no progress detected on this chain. The call to ${target.name} waits until the user continues or writes in the group.` }
     }
-    return `Called ${target.name} in "${room.name}". Its result returns in the group. Nothing went to its own chat.`
+    // A fully duplicate post woke nobody: the exact same task is already executing, so no
+    // group child work exists and NO result can ever come back. The reply must say exactly
+    // that — persisting "Its result returns in the group" as the request's `delivered`
+    // receipt would be a promise nothing keeps.
+    if (posted?.duplicate === true) {
+      return {
+        duplicate: true,
+        receipt: `Not sent again: ${target.name} is already executing this exact task, so nothing new started in "${room.name}" and no result returns from it. Your message stands in the group, where its members read it.`,
+      }
+    }
+    return { receipt: `Called ${target.name} in "${room.name}". Its result returns in the group. Nothing went to its own chat.` }
   }
 
   const calledInPosts = new Map()
@@ -709,7 +719,7 @@ export function install(rt) {
         const parentWorkId = activeWorks[0]
         const retAddr = rt.returnAddress?.({ sessionId: exec.agent?.id, botId: sender.id, roomId: room.id, workId: parentWorkId })
         const send = async () => {
-          const receipt = await callInGroup(room, sender, target, text.trim(), followUp, {
+          const outcome = await callInGroup(room, sender, target, text.trim(), followUp, {
             worked: callerWorked,
             callerExchangeId: trigger?.exchangeId,
             callerId: trigger?.askedBy,
@@ -717,8 +727,10 @@ export function install(rt) {
             ...(parentWorkId ? { parentWorkId } : {}),
             ...(retAddr ? { returnAddress: retAddr } : {}),
           })
-          rt.markExplicitRoomCall?.(trigger?.exchangeId, target.id)
-          return receipt
+          // A duplicate woke nobody and opened no call: it is never recorded as an
+          // explicit delegation of this turn.
+          if (outcome?.duplicate !== true) rt.markExplicitRoomCall?.(trigger?.exchangeId, target.id)
+          return outcome?.receipt ?? outcome
         }
         return request === undefined ? await send() : answer(await rt.admitRequest(request, send))
       }

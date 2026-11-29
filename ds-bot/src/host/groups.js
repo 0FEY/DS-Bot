@@ -941,7 +941,8 @@ export function install(rt) {
     // Admission dedup keys for the call as a whole (#2551): the mention envelope is
     // addressing, not the assignment, so the same batch keys identically across private
     // `delegate_work` and group `@mention` entry points.
-    const goalKey = normalizeGoalKey(stripLeadingMentions(String(goalText ?? '')))
+    const roster = Object.values(rt.state?.bots ?? {})
+    const goalKey = normalizeGoalKey(stripLeadingMentions(String(goalText ?? ''), roster))
     const claimKeys = extractClaimKeys(String(goalText ?? ''))
     const outcome = handle.transaction(() => {
       // Dedup FIRST, before any caller barrier or child work is created: a callee already
@@ -997,7 +998,7 @@ export function install(rt) {
             callerBotId,
             roomId: room.id,
             roomName: room.name,
-            text: stripLeadingMentions(String(goalText)).trim(),
+            text: stripLeadingMentions(String(goalText), roster).trim(),
             dedupKey: `room-revise:${randomUUID()}`,
             senderAddress: `room:${room.id}:${callerBotId}`,
             senderBotId: callerBotId,
@@ -1094,7 +1095,7 @@ export function install(rt) {
           callerBotId,
           roomId: room.id,
           roomName: room.name,
-          text: stripLeadingMentions(String(goalText)).trim(),
+          text: stripLeadingMentions(String(goalText), roster).trim(),
           dedupKey: `room-revise:${randomUUID()}`,
           senderAddress: `room:${room.id}:${callerBotId}`,
           senderBotId: callerBotId,
@@ -1112,6 +1113,63 @@ export function install(rt) {
       void rt.kickScheduler?.({ botId: target.botId, workId: target.workId })?.catch?.(() => {})
     }
     return outcome
+  }
+
+  // The same admission dedup for Bot-authored `invite` posts (`post_to_group` with an
+  // explicit `@mention` routes as `invite`, not as a `call`, so it never passed through
+  // `openRoomCall` — and a private delegation plus a group `@Bot` repeat woke the same Bot
+  // twice, #2551): a member already executing this exact task or overlapping claims is
+  // removed from the speakers it would wake, and the input merges into that single existing
+  // execution under exactly the rules of `openRoomCall` (never into a group `room_work`,
+  // never into a paused work, never across caller/room boundaries, nothing merged for a
+  // duplicate inside the same room where the post already stands in the room log).
+  const dedupeInviteSpeakers = (room, callerBotId, speakers, goalText) => {
+    const handle = writableDb()
+    if (handle === null || !callerBotId || speakers.length === 0 || typeof rt.scanDuplicateAdmission !== 'function') {
+      return { speakers, duplicates: [] }
+    }
+    const callerBot = rt.botOf(callerBotId)
+    const roster = Object.values(rt.state?.bots ?? {})
+    const goalKey = normalizeGoalKey(stripLeadingMentions(String(goalText ?? ''), roster))
+    const claimKeys = extractClaimKeys(String(goalText ?? ''))
+    if (goalKey === undefined && claimKeys.length === 0) return { speakers, duplicates: [] }
+    const outcome = handle.transaction(() => {
+      const duplicates = []
+      const admitted = []
+      for (const peer of speakers) {
+        const scan = rt.scanDuplicateAdmission(handle, { calleeBotId: peer.id, goalKey, claimKeys, callerBotId })
+        if (scan.collision !== undefined) {
+          duplicates.push({ peer, existing: scan.collision.work, collision: scan.collision })
+        } else {
+          admitted.push(peer)
+        }
+      }
+      const kickTargets = []
+      for (const dup of duplicates) {
+        const existing = dup.existing
+        if (existing === undefined || existing.roomId === room.id) continue
+        if (typeof goalText !== 'string' || goalText.trim() === '') continue
+        const merge = mergeDuplicateRevision(handle, {
+          existing,
+          callerBotId,
+          roomId: room.id,
+          roomName: room.name,
+          text: stripLeadingMentions(String(goalText), roster).trim(),
+          dedupKey: `room-revise:${randomUUID()}`,
+          senderAddress: `room:${room.id}:${callerBotId}`,
+          senderBotId: callerBotId,
+          senderName: callerBot?.name ?? 'teammate',
+        })
+        dup.merged = merge.merged === true
+        dup.mergeSkipped = merge.skipped
+        if (merge.merged === true) kickTargets.push({ botId: dup.peer.id, workId: existing.workId })
+      }
+      return { admitted, duplicates, kickTargets }
+    })
+    for (const target of outcome?.kickTargets ?? []) {
+      void rt.kickScheduler?.({ botId: target.botId, workId: target.workId })?.catch?.(() => {})
+    }
+    return { speakers: outcome?.admitted ?? speakers, duplicates: outcome?.duplicates ?? [] }
   }
 
   const recordParentResult = (parentWorkId, { botId, name, seq, worked = false }) => {
@@ -3005,12 +3063,22 @@ export function install(rt) {
       if (extra.reportBack) trackScopedReport(room, sender, extra, admittedSpeakers.map(peer => peer.id))
       return true
     }
-    // `invite`
-    callIn(round, speakers, `${sender.name} invited you to reply`, undefined, { ordered })
-    if (rt.isAdminOf(room, sender.id)) for (const peer of speakers) rt.goalTaskWorking?.(room.id, peer.id)
-    expandScopedReports(room.id, sender.id, speakers)
-    if (extra.reportBack) trackScopedReport(room, sender, extra, speakers.map(peer => peer.id))
-    return true
+    // `invite`: a Bot-authored post that names members still asks for their work, so the
+    // same-task admission dedup applies before anyone is woken (#2551: a private delegation
+    // plus a group `@Bot` repeat started the same Bot twice). A member already executing
+    // this exact task is not woken; its input merged into that single execution inside
+    // `dedupeInviteSpeakers`. Duplicates count in neither goal accounting nor scoped-report
+    // expansion, exactly as on the `call` path.
+    const deduped = dedupeInviteSpeakers(room, sender.id, speakers, text)
+    const admittedSpeakers = deduped.speakers
+    if (admittedSpeakers.length === 0) {
+      return deduped.duplicates.length > 0 ? 'duplicate' : true
+    }
+    callIn(round, admittedSpeakers, `${sender.name} invited you to reply`, undefined, { ordered })
+    if (rt.isAdminOf(room, sender.id)) for (const peer of admittedSpeakers) rt.goalTaskWorking?.(room.id, peer.id)
+    expandScopedReports(room.id, sender.id, admittedSpeakers)
+    if (extra.reportBack) trackScopedReport(room, sender, extra, admittedSpeakers.map(peer => peer.id))
+    return deduped.duplicates.length > 0 ? { ok: true, duplicates: deduped.duplicates } : true
   }
 
   async function joinRound(room, running, posts, agent) {
