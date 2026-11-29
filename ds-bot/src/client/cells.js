@@ -29,7 +29,7 @@ import { noHover, useViewport, viewBottom } from './motion.js'
 import { BtwCardView } from './btw.js'
 import { partIndexOf, withBtwRows } from './btw-model.js'
 import { EarlierUserAttachments, PresentedFiles, ViaTag } from './user-message.js'
-import { botReactionIdentity, postReactionIdentity, readReactionsFor } from './reaction-key.js'
+import { botReactionIdentity, firstPendingLegacyKey, postReactionIdentity, readReactionsFor } from './reaction-key.js'
 import { layoutOf, thinkingShown } from './themes.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { lruGet, lruSet, memo, useRosterPick } from './memo.js'
@@ -47,6 +47,20 @@ const TRIGGER_ROSTER_FIELDS = ['bots', 'byId', 'roomsById', 'exchangeTurns', 'pr
 export const TOOL_ROSTER_FIELDS = ['bots', 'byId', 'rooms', 'roomsById', 'exchangeTurns', 'prefs', 'closedCards', 'questions', 'views', 'secrets', 'secretRequests', 'connectors', 'connectorRequests', 'mailRequests', 'browser', 'computer']
 
 const sameStringList = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, i) => item === b[i]))
+const sameLegacyEntry = (a, b) => {
+  if (a === b) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  if (a.key !== b.key || a.offset !== b.offset || a.count !== b.count) return false
+  if (a.targets === b.targets) return true
+  if (!Array.isArray(a.targets) || !Array.isArray(b.targets) || a.targets.length !== b.targets.length) return false
+  return a.targets.every((target, i) => (
+    target.key === b.targets[i].key
+    && target.offset === b.targets[i].offset
+    && target.count === b.targets[i].count
+  ))
+}
+const sameLegacyList = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, i) => sameLegacyEntry(item, b[i])))
+const countBubbleTexts = texts => texts.map(stripToolCallTags).filter(text => text.trim() !== '').length
 
 const sameBubbles = (a, b) => sameStringList(a.texts, b.texts)
   && a.selfId === b.selfId
@@ -59,7 +73,7 @@ const sameBubbles = (a, b) => sameStringList(a.texts, b.texts)
   && a.turn === b.turn
   && a.messageId === b.messageId
   && a.msgKey === b.msgKey
-  && sameStringList(a.legacyMsgKeys, b.legacyMsgKeys)
+  && sameLegacyList(a.legacyMsgKeys, b.legacyMsgKeys)
   && a.useUi === b.useUi
   && a.lead === b.lead
   && a.mentions === b.mentions
@@ -87,10 +101,7 @@ export const Bubbles = memo(function Bubbles({ texts, roster, selfId, actions, s
   const useReadUi = useUi ?? useNullUi
   // Select direct store references / primitives so `useSyncExternalStore` never sees a freshly allocated snapshot.
   const ownReactions = useReadUi(state => (msgKey ? state?.reactions?.[msgKey] ?? null : null))
-  const firstLegacyKey = useReadUi(state => {
-    if (!msgKey || !Array.isArray(legacyMsgKeys) || legacyMsgKeys.length === 0 || !state?.reactions) return null
-    return legacyMsgKeys.find(legacy => legacy && legacy !== msgKey && Object.hasOwn(state.reactions, legacy)) ?? null
-  })
+  const firstLegacyKey = useReadUi(state => (msgKey ? firstPendingLegacyKey(state?.reactions, msgKey, legacyMsgKeys) : null))
   const allReactions = useReadUi(state => (firstLegacyKey ? state?.reactions ?? null : null))
   const reactions = useMemo(
     () => (firstLegacyKey ? readReactionsFor(allReactions, msgKey, legacyMsgKeys) : ownReactions),
@@ -155,7 +166,7 @@ const sameBubble = (a, b) => a.text === b.text
   && a.actions === b.actions
   && a.sessionId === b.sessionId
   && a.msgKey === b.msgKey
-  && sameStringList(a.legacyMsgKeys, b.legacyMsgKeys)
+  && sameLegacyList(a.legacyMsgKeys, b.legacyMsgKeys)
   && a.mentions === b.mentions
   && a.fold === b.fold
   && sameStringList(a.picked, b.picked)
@@ -1044,6 +1055,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
           turn: row.turn,
           step: row.step,
           time: row.time,
+          legacyRun: row.legacyRun,
         })
         : null
       // Keep `sessionId` pointed at the active chat so Reply quotes into the live composer,
@@ -1135,37 +1147,74 @@ export function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, c
         // Collapse consecutive dividers from empty parts into one, keeping the latest start time.
         out[out.length - 1] = item
       } else if (item.kind === 'bot') {
-        const texts = [item.text]
-        let end = item.time
-        // Merge consecutive text blocks only when they belong to the same assistant message
-        // (`same seq`, or legacy fixtures where neither carries `seq`). Distinct `seq`s stay
-        // separate rows so each message keeps its live bubble indices and canonical reaction key.
-        while (
-          i + 1 < items.length
-          && items[i + 1].kind === 'bot'
-          && (items[i + 1].sessionId ?? null) === (item.sessionId ?? null)
-          && (item.seq !== undefined || items[i + 1].seq !== undefined ? items[i + 1].seq === item.seq : true)
-        ) {
-          i += 1
-          texts.push(items[i].text)
-          end = items[i].time
+        // Collect the full consecutive same-part `bot` span (which pre-migration `ChatRows`
+        // rendered as one combined stack under `${sessionId}:${spanStartTime}`), splitting
+        // inside by `seq` so each assistant message keeps its live bubble indices and canonical
+        // reaction key while preserving offset/count metadata to distribute old reactions.
+        const partKey = item.sessionId ?? null
+        const spanStartTime = item.time
+        const splitRuns = []
+        let j = i
+        while (j < items.length && items[j].kind === 'bot' && (items[j].sessionId ?? null) === partKey) {
+          const head = items[j]
+          const texts = [head.text]
+          let end = head.time
+          while (
+            j + 1 < items.length
+            && items[j + 1].kind === 'bot'
+            && (items[j + 1].sessionId ?? null) === partKey
+            && (head.seq !== undefined || items[j + 1].seq !== undefined ? items[j + 1].seq === head.seq : true)
+          ) {
+            j += 1
+            texts.push(items[j].text)
+            end = items[j].time
+          }
+          splitRuns.push({ head, texts, end, bubbleCount: countBubbleTexts(texts) })
+          j += 1
         }
-        const runKey = `${item.sessionId ?? ''}:${item.id ?? ''}:${item.turn ?? ''}:${item.seq ?? ''}:${item.step ?? ''}:${item.time ?? ''}:${end ?? ''}:${texts.length}`
-        const cached = prevCache.get(runKey)
-        const same = cached && cached.texts.length === texts.length && cached.texts.every((value, idx) => value === texts[idx])
-        const merged = same ? cached : {
-          ...(item.sessionId !== undefined ? { sessionId: item.sessionId } : {}),
-          ...(item.id !== undefined ? { id: item.id } : {}),
-          ...(item.turn !== undefined ? { turn: item.turn } : {}),
-          ...(item.seq !== undefined ? { seq: item.seq } : {}),
-          ...(item.step !== undefined ? { step: item.step } : {}),
-          kind: 'bot',
-          texts,
-          time: item.time,
-          end,
+        i = j - 1
+
+        let sharedSegments = null
+        let offsets = null
+        if (splitRuns.length > 1 && Number.isFinite(spanStartTime)) {
+          offsets = []
+          let cursor = 0
+          sharedSegments = splitRuns.map((run) => {
+            const offset = cursor
+            offsets.push(offset)
+            cursor += run.bubbleCount
+            return {
+              ...(run.head.seq !== undefined ? { seq: run.head.seq } : {}),
+              ...(run.head.time !== undefined ? { time: run.head.time } : {}),
+              offset,
+              count: run.bubbleCount,
+            }
+          })
         }
-        nextCache.set(runKey, merged)
-        out.push(merged)
+        const splitSig = sharedSegments
+          ? `|split:${spanStartTime}:${sharedSegments.map(seg => `${seg.seq ?? ''}/${seg.time ?? ''}/${seg.offset}/${seg.count}`).join(',')}`
+          : ''
+
+        for (let r = 0; r < splitRuns.length; r += 1) {
+          const { head, texts, end, bubbleCount } = splitRuns[r]
+          const runKey = `${head.sessionId ?? ''}:${head.id ?? ''}:${head.turn ?? ''}:${head.seq ?? ''}:${head.step ?? ''}:${head.time ?? ''}:${end ?? ''}:${texts.length}${splitSig ? `${splitSig}@${r}` : ''}`
+          const cached = prevCache.get(runKey)
+          const same = cached && cached.texts.length === texts.length && cached.texts.every((value, idx) => value === texts[idx])
+          const merged = same ? cached : {
+            ...(head.sessionId !== undefined ? { sessionId: head.sessionId } : {}),
+            ...(head.id !== undefined ? { id: head.id } : {}),
+            ...(head.turn !== undefined ? { turn: head.turn } : {}),
+            ...(head.seq !== undefined ? { seq: head.seq } : {}),
+            ...(head.step !== undefined ? { step: head.step } : {}),
+            ...(sharedSegments ? { legacyRun: { time: spanStartTime, offset: offsets[r], count: bubbleCount, segments: sharedSegments } } : {}),
+            kind: 'bot',
+            texts,
+            time: head.time,
+            end,
+          }
+          nextCache.set(runKey, merged)
+          out.push(merged)
+        }
       } else {
         out.push(item)
       }

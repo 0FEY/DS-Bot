@@ -24094,6 +24094,7 @@ function laterPartIdsOf(roster, partSessionId, activeSessionId, { room: room2 = 
   if (idx >= 0) return chain.slice(idx + 1);
   return typeof activeSessionId === "string" && activeSessionId !== "" && activeSessionId !== partSessionId ? [activeSessionId] : [];
 }
+var NON_NEG_INT_KEY = /^(?:0|[1-9]\d*)$/;
 function uniqueKeys(canonical, candidates) {
   const legacy = [];
   for (const candidate of candidates) {
@@ -24102,7 +24103,27 @@ function uniqueKeys(canonical, candidates) {
   }
   return legacy.length > 0 ? legacy : void 0;
 }
-function botReactionIdentity({ partSessionId, sessionId, roster, seq, turn, step, time, nodeKey } = {}) {
+function isSplitLegacyEntry(entry) {
+  return Boolean(
+    entry && typeof entry === "object" && typeof entry.key === "string" && entry.key !== "" && Number.isInteger(entry.offset) && entry.offset >= 0 && Number.isInteger(entry.count) && entry.count >= 0 && Array.isArray(entry.targets) && entry.targets.length > 0
+  );
+}
+function splitOwnerFor(targets, idx) {
+  return targets.find(
+    (target) => target?.key && Number.isInteger(target.offset) && target.offset >= 0 && Number.isInteger(target.count) && target.count > 0 && idx >= target.offset && idx < target.offset + target.count
+  );
+}
+function botTimeLegacyKeys({ partSessionId, sessionId, roster, time } = {}) {
+  const owner = typeof partSessionId === "string" && partSessionId !== "" ? partSessionId : typeof sessionId === "string" && sessionId !== "" ? sessionId : void 0;
+  if (owner === void 0 || !Number.isFinite(time)) return [];
+  const out = [`${owner}:${time}`];
+  for (const laterId of laterPartIdsOf(roster, owner, sessionId, { room: false })) {
+    const candidate = `${laterId}:${time}`;
+    if (!out.includes(candidate)) out.push(candidate);
+  }
+  return out;
+}
+function botReactionIdentity({ partSessionId, sessionId, roster, seq, turn, step, time, nodeKey, legacyRun } = {}) {
   const owner = typeof partSessionId === "string" && partSessionId !== "" ? partSessionId : typeof sessionId === "string" && sessionId !== "" ? sessionId : void 0;
   if (owner === void 0) return null;
   const hasSeq = Number.isInteger(seq);
@@ -24110,6 +24131,11 @@ function botReactionIdentity({ partSessionId, sessionId, roster, seq, turn, step
   const hasTime = Number.isFinite(time);
   const key = hasSeq ? `${owner}:msg:${seq}` : hasTime ? `${owner}:${time}` : typeof nodeKey === "string" && nodeKey !== "" ? `${owner}:${turn ?? ""}:${nodeKey}` : void 0;
   if (key === void 0) return null;
+  const hasSplitRun = Boolean(
+    legacyRun && Number.isFinite(legacyRun.time) && Number.isInteger(legacyRun.offset) && legacyRun.offset >= 0 && Number.isInteger(legacyRun.count) && legacyRun.count >= 0 && Array.isArray(legacyRun.segments) && legacyRun.segments.length > 1
+  );
+  const sharedTimeKeys = hasSplitRun ? botTimeLegacyKeys({ partSessionId: owner, sessionId, roster, time: legacyRun.time }) : [];
+  const sharedTimeKeySet = new Set(sharedTimeKeys);
   const candidates = [];
   if (hasSeq && hasTurn) candidates.push(`${owner}:${turn}:${seq}`);
   if (typeof nodeKey === "string" && nodeKey !== "" && turn !== void 0) {
@@ -24120,12 +24146,30 @@ function botReactionIdentity({ partSessionId, sessionId, roster, seq, turn, step
     candidates.push(`${owner}:${turn}:${derivedStepKey}`);
   }
   if (hasTime) {
-    candidates.push(`${owner}:${time}`);
-    for (const laterId of laterPartIdsOf(roster, owner, sessionId, { room: false })) {
-      candidates.push(`${laterId}:${time}`);
+    for (const candidate of botTimeLegacyKeys({ partSessionId: owner, sessionId, roster, time })) {
+      if (!sharedTimeKeySet.has(candidate)) candidates.push(candidate);
     }
   }
-  return { key, legacy: uniqueKeys(key, candidates) };
+  const plainLegacy = uniqueKeys(key, candidates) ?? [];
+  let splitLegacy = [];
+  if (hasSplitRun) {
+    const targets = [];
+    for (const seg of legacyRun.segments) {
+      if (!seg || !Number.isInteger(seg.offset) || seg.offset < 0 || !Number.isInteger(seg.count) || seg.count <= 0) continue;
+      const targetKey = Number.isInteger(seg.seq) ? `${owner}:msg:${seg.seq}` : Number.isFinite(seg.time) ? `${owner}:${seg.time}` : void 0;
+      if (targetKey !== void 0) targets.push({ key: targetKey, offset: seg.offset, count: seg.count });
+    }
+    if (targets.length > 0) {
+      splitLegacy = sharedTimeKeys.filter((sharedKey) => sharedKey && sharedKey !== key && !plainLegacy.includes(sharedKey)).map((sharedKey) => ({
+        key: sharedKey,
+        offset: legacyRun.offset,
+        count: legacyRun.count,
+        targets
+      }));
+    }
+  }
+  const legacy = [...plainLegacy, ...splitLegacy];
+  return { key, legacy: legacy.length > 0 ? legacy : void 0 };
 }
 function postReactionIdentity({ partSessionId, sessionId, roster, seq, callId, index, messageId, time, claimedKeys } = {}) {
   const owner = typeof partSessionId === "string" && partSessionId !== "" ? partSessionId : typeof sessionId === "string" && sessionId !== "" ? sessionId : void 0;
@@ -24156,29 +24200,76 @@ function postReactionIdentity({ partSessionId, sessionId, roster, seq, callId, i
   }
   return { key, legacy: uniqueKeys(key, candidates) };
 }
+function cloneReactionEntry(entry) {
+  const out = {};
+  if (!entry || typeof entry !== "object") return out;
+  for (const [idx, list] of Object.entries(entry)) {
+    if (Array.isArray(list) && list.length > 0) out[idx] = [...list];
+  }
+  return out;
+}
+function mergeBucket(target, index, list) {
+  if (!Array.isArray(list) || list.length === 0) return;
+  const bucket = target[index] ?? (target[index] = []);
+  for (const emoji of list) {
+    if (!bucket.includes(emoji)) bucket.push(emoji);
+  }
+}
+function firstPendingLegacyKey(reactions, canonicalKey, legacyKeys2) {
+  if (!reactions || typeof reactions !== "object" || !canonicalKey || !Array.isArray(legacyKeys2) || legacyKeys2.length === 0) {
+    return null;
+  }
+  for (const legacy of legacyKeys2) {
+    if (typeof legacy === "string") {
+      if (legacy && legacy !== canonicalKey && Object.hasOwn(reactions, legacy)) return legacy;
+      continue;
+    }
+    if (!isSplitLegacyEntry(legacy)) continue;
+    const lk = legacy.key;
+    if (!lk || lk === canonicalKey || !Object.hasOwn(reactions, lk)) continue;
+    const selfTarget = legacy.targets.find((target) => target?.key === lk);
+    if (!selfTarget) return lk;
+    const entry = reactions[lk];
+    if (!entry || typeof entry !== "object") continue;
+    for (const [rawIdx, list] of Object.entries(entry)) {
+      if (!Array.isArray(list) || list.length === 0 || !NON_NEG_INT_KEY.test(rawIdx)) continue;
+      const owner = splitOwnerFor(legacy.targets, Number(rawIdx));
+      if (owner && owner.key !== lk) return lk;
+    }
+  }
+  return null;
+}
 function readReactionsFor(reactions, key, legacyKeys2) {
   if (!reactions || typeof reactions !== "object" || !key) return null;
   const own = reactions[key];
   if (!Array.isArray(legacyKeys2) || legacyKeys2.length === 0) return own ?? null;
   let merged = null;
+  const ensureMerged = () => {
+    if (merged === null) merged = cloneReactionEntry(own);
+    return merged;
+  };
   for (const legacy of legacyKeys2) {
-    if (!legacy || legacy === key || !Object.hasOwn(reactions, legacy)) continue;
-    const entry = reactions[legacy];
-    if (!entry || typeof entry !== "object") continue;
-    if (merged === null) {
-      merged = {};
-      if (own && typeof own === "object") {
-        for (const [idx, list] of Object.entries(own)) {
-          if (Array.isArray(list) && list.length > 0) merged[idx] = [...list];
-        }
+    if (typeof legacy === "string") {
+      if (!legacy || legacy === key || !Object.hasOwn(reactions, legacy)) continue;
+      const entry2 = reactions[legacy];
+      if (!entry2 || typeof entry2 !== "object") continue;
+      for (const [idx, list] of Object.entries(entry2)) {
+        if (Array.isArray(list) && list.length > 0) mergeBucket(ensureMerged(), idx, list);
       }
+      continue;
     }
-    for (const [idx, list] of Object.entries(entry)) {
-      if (!Array.isArray(list) || list.length === 0) continue;
-      const target = merged[idx] ?? (merged[idx] = []);
-      for (const emoji of list) {
-        if (!target.includes(emoji)) target.push(emoji);
-      }
+    if (!isSplitLegacyEntry(legacy)) continue;
+    const lk = legacy.key;
+    if (!lk || lk === key || !Object.hasOwn(reactions, lk)) continue;
+    const entry = reactions[lk];
+    if (!entry || typeof entry !== "object") continue;
+    const start = legacy.offset;
+    const end = start + legacy.count;
+    for (const [rawIdx, list] of Object.entries(entry)) {
+      if (!Array.isArray(list) || list.length === 0 || !NON_NEG_INT_KEY.test(rawIdx)) continue;
+      const idx = Number(rawIdx);
+      if (idx < start || idx >= end) continue;
+      mergeBucket(ensureMerged(), String(idx - start), list);
     }
   }
   return merged ?? own ?? null;
@@ -24187,14 +24278,72 @@ function migrateReactionKeys(reactions, canonicalKey, legacyKeys2) {
   if (!reactions || typeof reactions !== "object" || !canonicalKey || !Array.isArray(legacyKeys2) || legacyKeys2.length === 0) {
     return reactions;
   }
-  const present = legacyKeys2.filter((legacy) => legacy && legacy !== canonicalKey && Object.hasOwn(reactions, legacy));
-  if (present.length === 0) return reactions;
-  const merged = readReactionsFor(reactions, canonicalKey, present);
-  const next = { ...reactions };
-  for (const legacy of present) delete next[legacy];
-  if (merged && Object.keys(merged).length > 0) next[canonicalKey] = merged;
-  else delete next[canonicalKey];
-  return next;
+  let next = null;
+  const ensureNext = () => {
+    if (next === null) next = { ...reactions };
+    return next;
+  };
+  const mergeInto = (targetKey, index, list) => {
+    const map = ensureNext();
+    const base = map[targetKey] && map[targetKey] !== reactions[targetKey] ? map[targetKey] : cloneReactionEntry(map[targetKey]);
+    mergeBucket(base, index, list);
+    if (Object.keys(base).length > 0) map[targetKey] = base;
+    else delete map[targetKey];
+  };
+  for (const legacy of legacyKeys2) {
+    if (typeof legacy === "string") {
+      if (!legacy || legacy === canonicalKey) continue;
+      const sourceMap2 = next ?? reactions;
+      if (!Object.hasOwn(sourceMap2, legacy)) continue;
+      const entry2 = sourceMap2[legacy];
+      const map2 = ensureNext();
+      delete map2[legacy];
+      if (entry2 && typeof entry2 === "object") {
+        for (const [idx, list] of Object.entries(entry2)) {
+          if (Array.isArray(list) && list.length > 0) mergeInto(canonicalKey, idx, list);
+        }
+      }
+      continue;
+    }
+    if (!isSplitLegacyEntry(legacy)) continue;
+    const lk = legacy.key;
+    if (!lk || lk === canonicalKey) continue;
+    const sourceMap = next ?? reactions;
+    if (!Object.hasOwn(sourceMap, lk)) continue;
+    const entry = sourceMap[lk];
+    const selfTarget = legacy.targets.find((target) => target?.key === lk);
+    if (selfTarget) {
+      if (!entry || typeof entry !== "object") continue;
+      let movedAny = false;
+      let remaining = null;
+      for (const [rawIdx, list] of Object.entries(entry)) {
+        if (!Array.isArray(list) || list.length === 0 || !NON_NEG_INT_KEY.test(rawIdx)) continue;
+        const owner = splitOwnerFor(legacy.targets, Number(rawIdx));
+        if (!owner || owner.key === lk) continue;
+        if (remaining === null) remaining = cloneReactionEntry(entry);
+        delete remaining[rawIdx];
+        mergeInto(owner.key, String(Number(rawIdx) - owner.offset), list);
+        movedAny = true;
+      }
+      if (movedAny) {
+        const map2 = ensureNext();
+        if (Object.keys(remaining).length > 0) map2[lk] = remaining;
+        else delete map2[lk];
+      }
+      continue;
+    }
+    const map = ensureNext();
+    delete map[lk];
+    if (!entry || typeof entry !== "object") continue;
+    for (const [rawIdx, list] of Object.entries(entry)) {
+      if (!Array.isArray(list) || list.length === 0 || !NON_NEG_INT_KEY.test(rawIdx)) continue;
+      const idx = Number(rawIdx);
+      const owner = splitOwnerFor(legacy.targets, idx);
+      if (!owner) continue;
+      mergeInto(owner.key, String(idx - owner.offset), list);
+    }
+  }
+  return next ?? reactions;
 }
 
 // src/client/shared-map.js
@@ -49936,7 +50085,17 @@ var ASSISTANT_ROSTER_FIELDS = ["bots", "byId", "roomsById", "exchangeTurns", "pr
 var TRIGGER_ROSTER_FIELDS = ["bots", "byId", "roomsById", "exchangeTurns", "prefs", "closedCards"];
 var TOOL_ROSTER_FIELDS = ["bots", "byId", "rooms", "roomsById", "exchangeTurns", "prefs", "closedCards", "questions", "views", "secrets", "secretRequests", "connectors", "connectorRequests", "mailRequests", "browser", "computer"];
 var sameStringList = (a, b2) => a === b2 || Array.isArray(a) && Array.isArray(b2) && a.length === b2.length && a.every((item, i) => item === b2[i]);
-var sameBubbles = (a, b2) => sameStringList(a.texts, b2.texts) && a.selfId === b2.selfId && a.actions === b2.actions && a.streaming === b2.streaming && a.lang === b2.lang && a.sessionId === b2.sessionId && a.anchorSessionId === b2.anchorSessionId && a.anchor === b2.anchor && a.turn === b2.turn && a.messageId === b2.messageId && a.msgKey === b2.msgKey && sameStringList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.useUi === b2.useUi && a.lead === b2.lead && a.mentions === b2.mentions && a.fold === b2.fold && a.whole === b2.whole && a.time === b2.time && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
+var sameLegacyEntry = (a, b2) => {
+  if (a === b2) return true;
+  if (!a || !b2 || typeof a !== "object" || typeof b2 !== "object") return false;
+  if (a.key !== b2.key || a.offset !== b2.offset || a.count !== b2.count) return false;
+  if (a.targets === b2.targets) return true;
+  if (!Array.isArray(a.targets) || !Array.isArray(b2.targets) || a.targets.length !== b2.targets.length) return false;
+  return a.targets.every((target, i) => target.key === b2.targets[i].key && target.offset === b2.targets[i].offset && target.count === b2.targets[i].count);
+};
+var sameLegacyList = (a, b2) => a === b2 || Array.isArray(a) && Array.isArray(b2) && a.length === b2.length && a.every((item, i) => sameLegacyEntry(item, b2[i]));
+var countBubbleTexts = (texts2) => texts2.map(stripToolCallTags).filter((text) => text.trim() !== "").length;
+var sameBubbles = (a, b2) => sameStringList(a.texts, b2.texts) && a.selfId === b2.selfId && a.actions === b2.actions && a.streaming === b2.streaming && a.lang === b2.lang && a.sessionId === b2.sessionId && a.anchorSessionId === b2.anchorSessionId && a.anchor === b2.anchor && a.turn === b2.turn && a.messageId === b2.messageId && a.msgKey === b2.msgKey && sameLegacyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.useUi === b2.useUi && a.lead === b2.lead && a.mentions === b2.mentions && a.fold === b2.fold && a.whole === b2.whole && a.time === b2.time && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
 var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, streaming, sessionId, anchorSessionId, anchor = true, turn, messageId, msgKey, legacyMsgKeys, useUi, lead, mentions, lang, fold = FOLD_AT, whole: whole2, time, textInteractionSource }) {
   const onClick = (event) => {
     const target = mentionTarget(event);
@@ -49948,10 +50107,7 @@ var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, s
   const cleaned = texts2.map(stripToolCallTags).filter((text) => text.trim() !== "");
   const useReadUi = useUi ?? useNullUi;
   const ownReactions = useReadUi((state) => msgKey ? state?.reactions?.[msgKey] ?? null : null);
-  const firstLegacyKey = useReadUi((state) => {
-    if (!msgKey || !Array.isArray(legacyMsgKeys) || legacyMsgKeys.length === 0 || !state?.reactions) return null;
-    return legacyMsgKeys.find((legacy) => legacy && legacy !== msgKey && Object.hasOwn(state.reactions, legacy)) ?? null;
-  });
+  const firstLegacyKey = useReadUi((state) => msgKey ? firstPendingLegacyKey(state?.reactions, msgKey, legacyMsgKeys) : null);
   const allReactions = useReadUi((state) => firstLegacyKey ? state?.reactions ?? null : null);
   const reactions = (0, import_react39.useMemo)(
     () => firstLegacyKey ? readReactionsFor(allReactions, msgKey, legacyMsgKeys) : ownReactions,
@@ -50017,7 +50173,7 @@ var foldArea = (body, code, codeHead, actions) => code === void 0 ? body : (0, i
   (0, import_react39.createElement)("pre", { className: "bt-fold-pre" }, (0, import_react39.createElement)("code", null, codeHead)),
   (0, import_react39.createElement)(FoldCodeCopy, { code, actions })
 );
-var sameBubble = (a, b2) => a.text === b2.text && a.index === b2.index && a.first === b2.first && a.last === b2.last && a.selfId === b2.selfId && a.lang === b2.lang && a.actions === b2.actions && a.sessionId === b2.sessionId && a.msgKey === b2.msgKey && sameStringList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.mentions === b2.mentions && a.fold === b2.fold && sameStringList(a.picked, b2.picked) && a.live === b2.live && a.lead === b2.lead && a.whole === b2.whole && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
+var sameBubble = (a, b2) => a.text === b2.text && a.index === b2.index && a.first === b2.first && a.last === b2.last && a.selfId === b2.selfId && a.lang === b2.lang && a.actions === b2.actions && a.sessionId === b2.sessionId && a.msgKey === b2.msgKey && sameLegacyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.mentions === b2.mentions && a.fold === b2.fold && sameStringList(a.picked, b2.picked) && a.live === b2.live && a.lead === b2.lead && a.whole === b2.whole && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
 var Bubble = memo(function Bubble2({ text, index, first = true, last = true, roster, selfId, actions, sessionId, msgKey, legacyMsgKeys, mentions, fold, picked, live, lead, whole: whole2, textInteractionSource }) {
   const { shown, folded, control, code, codeHead } = useFold(text, { limit: fold, whole: whole2, live });
   const key = msgKey ? `${msgKey}:${index}` : void 0;
@@ -50897,7 +51053,8 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
         seq: row.seq,
         turn: row.turn,
         step: row.step,
-        time: row.time
+        time: row.time,
+        legacyRun: row.legacyRun
       }) : null;
       const bubbles = (0, import_react39.createElement)(MemoBubbles, {
         key,
@@ -50999,29 +51156,61 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
       if (item.kind === "divider" && last?.kind === "divider") {
         out[out.length - 1] = item;
       } else if (item.kind === "bot") {
-        const texts2 = [item.text];
-        let end = item.time;
-        while (i + 1 < items.length && items[i + 1].kind === "bot" && (items[i + 1].sessionId ?? null) === (item.sessionId ?? null) && (item.seq !== void 0 || items[i + 1].seq !== void 0 ? items[i + 1].seq === item.seq : true)) {
-          i += 1;
-          texts2.push(items[i].text);
-          end = items[i].time;
+        const partKey = item.sessionId ?? null;
+        const spanStartTime = item.time;
+        const splitRuns = [];
+        let j = i;
+        while (j < items.length && items[j].kind === "bot" && (items[j].sessionId ?? null) === partKey) {
+          const head = items[j];
+          const texts2 = [head.text];
+          let end = head.time;
+          while (j + 1 < items.length && items[j + 1].kind === "bot" && (items[j + 1].sessionId ?? null) === partKey && (head.seq !== void 0 || items[j + 1].seq !== void 0 ? items[j + 1].seq === head.seq : true)) {
+            j += 1;
+            texts2.push(items[j].text);
+            end = items[j].time;
+          }
+          splitRuns.push({ head, texts: texts2, end, bubbleCount: countBubbleTexts(texts2) });
+          j += 1;
         }
-        const runKey = `${item.sessionId ?? ""}:${item.id ?? ""}:${item.turn ?? ""}:${item.seq ?? ""}:${item.step ?? ""}:${item.time ?? ""}:${end ?? ""}:${texts2.length}`;
-        const cached = prevCache.get(runKey);
-        const same = cached && cached.texts.length === texts2.length && cached.texts.every((value, idx) => value === texts2[idx]);
-        const merged = same ? cached : {
-          ...item.sessionId !== void 0 ? { sessionId: item.sessionId } : {},
-          ...item.id !== void 0 ? { id: item.id } : {},
-          ...item.turn !== void 0 ? { turn: item.turn } : {},
-          ...item.seq !== void 0 ? { seq: item.seq } : {},
-          ...item.step !== void 0 ? { step: item.step } : {},
-          kind: "bot",
-          texts: texts2,
-          time: item.time,
-          end
-        };
-        nextCache.set(runKey, merged);
-        out.push(merged);
+        i = j - 1;
+        let sharedSegments = null;
+        let offsets = null;
+        if (splitRuns.length > 1 && Number.isFinite(spanStartTime)) {
+          offsets = [];
+          let cursor = 0;
+          sharedSegments = splitRuns.map((run2) => {
+            const offset = cursor;
+            offsets.push(offset);
+            cursor += run2.bubbleCount;
+            return {
+              ...run2.head.seq !== void 0 ? { seq: run2.head.seq } : {},
+              ...run2.head.time !== void 0 ? { time: run2.head.time } : {},
+              offset,
+              count: run2.bubbleCount
+            };
+          });
+        }
+        const splitSig = sharedSegments ? `|split:${spanStartTime}:${sharedSegments.map((seg) => `${seg.seq ?? ""}/${seg.time ?? ""}/${seg.offset}/${seg.count}`).join(",")}` : "";
+        for (let r = 0; r < splitRuns.length; r += 1) {
+          const { head, texts: texts2, end, bubbleCount } = splitRuns[r];
+          const runKey = `${head.sessionId ?? ""}:${head.id ?? ""}:${head.turn ?? ""}:${head.seq ?? ""}:${head.step ?? ""}:${head.time ?? ""}:${end ?? ""}:${texts2.length}${splitSig ? `${splitSig}@${r}` : ""}`;
+          const cached = prevCache.get(runKey);
+          const same = cached && cached.texts.length === texts2.length && cached.texts.every((value, idx) => value === texts2[idx]);
+          const merged = same ? cached : {
+            ...head.sessionId !== void 0 ? { sessionId: head.sessionId } : {},
+            ...head.id !== void 0 ? { id: head.id } : {},
+            ...head.turn !== void 0 ? { turn: head.turn } : {},
+            ...head.seq !== void 0 ? { seq: head.seq } : {},
+            ...head.step !== void 0 ? { step: head.step } : {},
+            ...sharedSegments ? { legacyRun: { time: spanStartTime, offset: offsets[r], count: bubbleCount, segments: sharedSegments } } : {},
+            kind: "bot",
+            texts: texts2,
+            time: head.time,
+            end
+          };
+          nextCache.set(runKey, merged);
+          out.push(merged);
+        }
       } else {
         out.push(item);
       }

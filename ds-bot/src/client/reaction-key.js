@@ -40,6 +40,8 @@ export function laterPartIdsOf(roster, partSessionId, activeSessionId, { room = 
     : []
 }
 
+const NON_NEG_INT_KEY = /^(?:0|[1-9]\d*)$/
+
 function uniqueKeys(canonical, candidates) {
   const legacy = []
   for (const candidate of candidates) {
@@ -49,7 +51,47 @@ function uniqueKeys(canonical, candidates) {
   return legacy.length > 0 ? legacy : undefined
 }
 
-export function botReactionIdentity({ partSessionId, sessionId, roster, seq, turn, step, time, nodeKey } = {}) {
+function isSplitLegacyEntry(entry) {
+  return Boolean(
+    entry
+    && typeof entry === 'object'
+    && typeof entry.key === 'string'
+    && entry.key !== ''
+    && Number.isInteger(entry.offset)
+    && entry.offset >= 0
+    && Number.isInteger(entry.count)
+    && entry.count >= 0
+    && Array.isArray(entry.targets)
+    && entry.targets.length > 0,
+  )
+}
+
+function splitOwnerFor(targets, idx) {
+  return targets.find(
+    target => target?.key
+      && Number.isInteger(target.offset)
+      && target.offset >= 0
+      && Number.isInteger(target.count)
+      && target.count > 0
+      && idx >= target.offset
+      && idx < target.offset + target.count,
+  )
+}
+
+export function botTimeLegacyKeys({ partSessionId, sessionId, roster, time } = {}) {
+  const owner = typeof partSessionId === 'string' && partSessionId !== ''
+    ? partSessionId
+    : (typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined)
+  if (owner === undefined || !Number.isFinite(time)) return []
+  const out = [`${owner}:${time}`]
+  for (const laterId of laterPartIdsOf(roster, owner, sessionId, { room: false })) {
+    const candidate = `${laterId}:${time}`
+    if (!out.includes(candidate)) out.push(candidate)
+  }
+  return out
+}
+
+export function botReactionIdentity({ partSessionId, sessionId, roster, seq, turn, step, time, nodeKey, legacyRun } = {}) {
   const owner = typeof partSessionId === 'string' && partSessionId !== ''
     ? partSessionId
     : (typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined)
@@ -65,6 +107,21 @@ export function botReactionIdentity({ partSessionId, sessionId, roster, seq, tur
       : (typeof nodeKey === 'string' && nodeKey !== '' ? `${owner}:${turn ?? ''}:${nodeKey}` : undefined)
   if (key === undefined) return null
 
+  const hasSplitRun = Boolean(
+    legacyRun
+    && Number.isFinite(legacyRun.time)
+    && Number.isInteger(legacyRun.offset)
+    && legacyRun.offset >= 0
+    && Number.isInteger(legacyRun.count)
+    && legacyRun.count >= 0
+    && Array.isArray(legacyRun.segments)
+    && legacyRun.segments.length > 1,
+  )
+  const sharedTimeKeys = hasSplitRun
+    ? botTimeLegacyKeys({ partSessionId: owner, sessionId, roster, time: legacyRun.time })
+    : []
+  const sharedTimeKeySet = new Set(sharedTimeKeys)
+
   const candidates = []
   // Previous desktop live key (`${partSessionId}:${turn}:${seq}`).
   if (hasSeq && hasTurn) candidates.push(`${owner}:${turn}:${seq}`)
@@ -77,14 +134,39 @@ export function botReactionIdentity({ partSessionId, sessionId, roster, seq, tur
     candidates.push(`${owner}:${turn}:${derivedStepKey}`)
   }
   // Previous `ChatRows` / earlier-part time-based keys across this part and every later rollover.
+  // Keys owned by a split combined run are attached as offset-aware descriptors below instead of
+  // plain unshifted keys so non-first split messages keep their reactions.
   if (hasTime) {
-    candidates.push(`${owner}:${time}`)
-    for (const laterId of laterPartIdsOf(roster, owner, sessionId, { room: false })) {
-      candidates.push(`${laterId}:${time}`)
+    for (const candidate of botTimeLegacyKeys({ partSessionId: owner, sessionId, roster, time })) {
+      if (!sharedTimeKeySet.has(candidate)) candidates.push(candidate)
     }
   }
 
-  return { key, legacy: uniqueKeys(key, candidates) }
+  const plainLegacy = uniqueKeys(key, candidates) ?? []
+  let splitLegacy = []
+  if (hasSplitRun) {
+    const targets = []
+    for (const seg of legacyRun.segments) {
+      if (!seg || !Number.isInteger(seg.offset) || seg.offset < 0 || !Number.isInteger(seg.count) || seg.count <= 0) continue
+      const targetKey = Number.isInteger(seg.seq)
+        ? `${owner}:msg:${seg.seq}`
+        : (Number.isFinite(seg.time) ? `${owner}:${seg.time}` : undefined)
+      if (targetKey !== undefined) targets.push({ key: targetKey, offset: seg.offset, count: seg.count })
+    }
+    if (targets.length > 0) {
+      splitLegacy = sharedTimeKeys
+        .filter(sharedKey => sharedKey && sharedKey !== key && !plainLegacy.includes(sharedKey))
+        .map(sharedKey => ({
+          key: sharedKey,
+          offset: legacyRun.offset,
+          count: legacyRun.count,
+          targets,
+        }))
+    }
+  }
+
+  const legacy = [...plainLegacy, ...splitLegacy]
+  return { key, legacy: legacy.length > 0 ? legacy : undefined }
 }
 
 export function postReactionIdentity({ partSessionId, sessionId, roster, seq, callId, index, messageId, time, claimedKeys } = {}) {
@@ -135,48 +217,164 @@ export function postReactionIdentity({ partSessionId, sessionId, roster, seq, ca
   return { key, legacy: uniqueKeys(key, candidates) }
 }
 
-// Reads bubble reactions for `key`, folding any unmigrated `legacyKeys` without duplicating emojis.
+function cloneReactionEntry(entry) {
+  const out = {}
+  if (!entry || typeof entry !== 'object') return out
+  for (const [idx, list] of Object.entries(entry)) {
+    if (Array.isArray(list) && list.length > 0) out[idx] = [...list]
+  }
+  return out
+}
+
+function mergeBucket(target, index, list) {
+  if (!Array.isArray(list) || list.length === 0) return
+  const bucket = target[index] ?? (target[index] = [])
+  for (const emoji of list) {
+    if (!bucket.includes(emoji)) bucket.push(emoji)
+  }
+}
+
+// Returns the first legacy key name that still needs reading or migration, or `null`.
+// Returns a primitive string so `useSyncExternalStore` selectors stay reference-stable.
+export function firstPendingLegacyKey(reactions, canonicalKey, legacyKeys) {
+  if (!reactions || typeof reactions !== 'object' || !canonicalKey || !Array.isArray(legacyKeys) || legacyKeys.length === 0) {
+    return null
+  }
+  for (const legacy of legacyKeys) {
+    if (typeof legacy === 'string') {
+      if (legacy && legacy !== canonicalKey && Object.hasOwn(reactions, legacy)) return legacy
+      continue
+    }
+    if (!isSplitLegacyEntry(legacy)) continue
+    const lk = legacy.key
+    if (!lk || lk === canonicalKey || !Object.hasOwn(reactions, lk)) continue
+    const selfTarget = legacy.targets.find(target => target?.key === lk)
+    if (!selfTarget) return lk
+    const entry = reactions[lk]
+    if (!entry || typeof entry !== 'object') continue
+    for (const [rawIdx, list] of Object.entries(entry)) {
+      if (!Array.isArray(list) || list.length === 0 || !NON_NEG_INT_KEY.test(rawIdx)) continue
+      const owner = splitOwnerFor(legacy.targets, Number(rawIdx))
+      if (owner && owner.key !== lk) return lk
+    }
+  }
+  return null
+}
+
+// Reads bubble reactions for `key`, folding any unmigrated `legacyKeys` (both plain 1:1 keys
+// and offset-shifted split-run descriptors) without duplicating emojis.
 export function readReactionsFor(reactions, key, legacyKeys) {
   if (!reactions || typeof reactions !== 'object' || !key) return null
   const own = reactions[key]
   if (!Array.isArray(legacyKeys) || legacyKeys.length === 0) return own ?? null
   let merged = null
+  const ensureMerged = () => {
+    if (merged === null) merged = cloneReactionEntry(own)
+    return merged
+  }
   for (const legacy of legacyKeys) {
-    if (!legacy || legacy === key || !Object.hasOwn(reactions, legacy)) continue
-    const entry = reactions[legacy]
-    if (!entry || typeof entry !== 'object') continue
-    if (merged === null) {
-      merged = {}
-      if (own && typeof own === 'object') {
-        for (const [idx, list] of Object.entries(own)) {
-          if (Array.isArray(list) && list.length > 0) merged[idx] = [...list]
-        }
+    if (typeof legacy === 'string') {
+      if (!legacy || legacy === key || !Object.hasOwn(reactions, legacy)) continue
+      const entry = reactions[legacy]
+      if (!entry || typeof entry !== 'object') continue
+      for (const [idx, list] of Object.entries(entry)) {
+        if (Array.isArray(list) && list.length > 0) mergeBucket(ensureMerged(), idx, list)
       }
+      continue
     }
-    for (const [idx, list] of Object.entries(entry)) {
-      if (!Array.isArray(list) || list.length === 0) continue
-      const target = merged[idx] ?? (merged[idx] = [])
-      for (const emoji of list) {
-        if (!target.includes(emoji)) target.push(emoji)
-      }
+    if (!isSplitLegacyEntry(legacy)) continue
+    const lk = legacy.key
+    if (!lk || lk === key || !Object.hasOwn(reactions, lk)) continue
+    const entry = reactions[lk]
+    if (!entry || typeof entry !== 'object') continue
+    const start = legacy.offset
+    const end = start + legacy.count
+    for (const [rawIdx, list] of Object.entries(entry)) {
+      if (!Array.isArray(list) || list.length === 0 || !NON_NEG_INT_KEY.test(rawIdx)) continue
+      const idx = Number(rawIdx)
+      if (idx < start || idx >= end) continue
+      mergeBucket(ensureMerged(), String(idx - start), list)
     }
   }
   return merged ?? own ?? null
 }
 
-// Idempotent migration: folds any present `legacyKeys` into `canonicalKey` and deletes the
-// legacy keys. Returns the exact input reference when nothing changed so `sharedMap.update`
-// skips writing storage.
+// Idempotent migration: folds any present `legacyKeys` into `canonicalKey` (and distributes
+// split combined-run legacy keys across all split targets with adjusted per-message indices)
+// before deleting the legacy keys. Returns the exact input reference when nothing changed so
+// `sharedMap.update` skips writing storage.
 export function migrateReactionKeys(reactions, canonicalKey, legacyKeys) {
   if (!reactions || typeof reactions !== 'object' || !canonicalKey || !Array.isArray(legacyKeys) || legacyKeys.length === 0) {
     return reactions
   }
-  const present = legacyKeys.filter(legacy => legacy && legacy !== canonicalKey && Object.hasOwn(reactions, legacy))
-  if (present.length === 0) return reactions
-  const merged = readReactionsFor(reactions, canonicalKey, present)
-  const next = { ...reactions }
-  for (const legacy of present) delete next[legacy]
-  if (merged && Object.keys(merged).length > 0) next[canonicalKey] = merged
-  else delete next[canonicalKey]
-  return next
+  let next = null
+  const ensureNext = () => {
+    if (next === null) next = { ...reactions }
+    return next
+  }
+  const mergeInto = (targetKey, index, list) => {
+    const map = ensureNext()
+    const base = map[targetKey] && map[targetKey] !== reactions[targetKey]
+      ? map[targetKey]
+      : cloneReactionEntry(map[targetKey])
+    mergeBucket(base, index, list)
+    if (Object.keys(base).length > 0) map[targetKey] = base
+    else delete map[targetKey]
+  }
+
+  for (const legacy of legacyKeys) {
+    if (typeof legacy === 'string') {
+      if (!legacy || legacy === canonicalKey) continue
+      const sourceMap = next ?? reactions
+      if (!Object.hasOwn(sourceMap, legacy)) continue
+      const entry = sourceMap[legacy]
+      const map = ensureNext()
+      delete map[legacy]
+      if (entry && typeof entry === 'object') {
+        for (const [idx, list] of Object.entries(entry)) {
+          if (Array.isArray(list) && list.length > 0) mergeInto(canonicalKey, idx, list)
+        }
+      }
+      continue
+    }
+    if (!isSplitLegacyEntry(legacy)) continue
+    const lk = legacy.key
+    if (!lk || lk === canonicalKey) continue
+    const sourceMap = next ?? reactions
+    if (!Object.hasOwn(sourceMap, lk)) continue
+    const entry = sourceMap[lk]
+    const selfTarget = legacy.targets.find(target => target?.key === lk)
+    if (selfTarget) {
+      if (!entry || typeof entry !== 'object') continue
+      let movedAny = false
+      let remaining = null
+      for (const [rawIdx, list] of Object.entries(entry)) {
+        if (!Array.isArray(list) || list.length === 0 || !NON_NEG_INT_KEY.test(rawIdx)) continue
+        const owner = splitOwnerFor(legacy.targets, Number(rawIdx))
+        if (!owner || owner.key === lk) continue
+        if (remaining === null) remaining = cloneReactionEntry(entry)
+        delete remaining[rawIdx]
+        mergeInto(owner.key, String(Number(rawIdx) - owner.offset), list)
+        movedAny = true
+      }
+      if (movedAny) {
+        const map = ensureNext()
+        if (Object.keys(remaining).length > 0) map[lk] = remaining
+        else delete map[lk]
+      }
+      continue
+    }
+
+    const map = ensureNext()
+    delete map[lk]
+    if (!entry || typeof entry !== 'object') continue
+    for (const [rawIdx, list] of Object.entries(entry)) {
+      if (!Array.isArray(list) || list.length === 0 || !NON_NEG_INT_KEY.test(rawIdx)) continue
+      const idx = Number(rawIdx)
+      const owner = splitOwnerFor(legacy.targets, idx)
+      if (!owner) continue
+      mergeInto(owner.key, String(idx - owner.offset), list)
+    }
+  }
+  return next ?? reactions
 }

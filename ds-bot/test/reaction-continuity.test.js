@@ -404,6 +404,134 @@ test('P1-1: consecutive distinct assistant messages stay separate rows so non-fi
   assert.match(textOf(stacks[1]), /🎉/, 'reaction on non-first consecutive bot message must survive rollover')
 })
 
+test('P1-1 regression: pre-upgrade combined-stack reactions distribute across split consecutive bot messages with adjusted indices', async () => {
+  // Pre-upgrade ChatRows merged consecutive bot messages (seq 17: 2 bubbles, seq 32: 2 bubbles)
+  // into one 4-bubble stack under `${sessionId}:${firstItem.time}` (`b1-part2:1010` after rollover).
+  const multiStepEvents = [
+    { type: 'turn/start', seq: 1, time: 1000, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, time: 1001, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Run check' }] } },
+    {
+      type: 'assistant/message',
+      seq: 17,
+      time: 1010,
+      data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Step 1 part A' }, { type: 'text', text: 'Step 1 part B' }] } },
+    },
+    { type: 'tool/call', seq: 20, time: 1020, data: { turn: 1, step: 1, callId: 't1', name: 'list_bots' } },
+    { type: 'tool/result', seq: 21, time: 1025, data: { turn: 1, step: 1, message: { toolCallId: 't1', content: [{ type: 'text', text: 'ok' }] } } },
+    {
+      type: 'assistant/message',
+      seq: 32,
+      time: 1050,
+      data: { turn: 1, step: 2, message: { content: [{ type: 'text', text: 'Step 2 part A' }, { type: 'text', text: 'Step 2 part B' }] } },
+    },
+  ]
+  const host = makeEarlierPartsHost({
+    segments: [{ sessionId: 'b1-part1', endedAt: 2000 }],
+    currentSessionId: 'b1-part2',
+    eventsByPart: { 'b1-part1': multiStepEvents },
+  })
+  const page = await host.earlierPage('b1-part2')
+  const bot = { id: 'b1', name: 'Chief', sessionId: 'b1-part2', parts: ['b1-part1'] }
+  const roster = { bots: [bot], byId: { b1: bot, 'b1-part1': bot, 'b1-part2': bot }, roomsById: {}, exchangeTurns: {}, prefs: {} }
+
+  // 1) Read-before-migration path (no-op migrateReactions): every split bubble renders its exact legacy reaction.
+  const preMigrateUi = {
+    reactions: {
+      'b1-part2:1010': { 0: ['👍'], 1: ['🔥'], 2: ['🎉'], 3: ['❤️'] },
+    },
+  }
+  const readOnlyInst = mount(ChatRows, {
+    items: page.items,
+    sessionId: 'b1-part2',
+    roster,
+    actions: { openSession() {}, quote() {}, toggleReaction() {}, migrateReactions() {} },
+    useUi: select => select(preMigrateUi),
+  })
+  const readOnlyTree = readOnlyInst.render()
+  const roStacks = all(readOnlyTree, n => n.props?.className === 'bt-astack')
+  assert.equal(roStacks.length, 2)
+  const roMsg1Bubbles = all(roStacks[0], n => n.props?.className === 'bt-msg')
+  const roMsg2Bubbles = all(roStacks[1], n => n.props?.className === 'bt-msg')
+  assert.match(textOf(roMsg1Bubbles[0]), /👍/)
+  assert.match(textOf(roMsg1Bubbles[1]), /🔥/)
+  assert.equal(textOf(roStacks[0]).includes('🎉'), false, 'msg 1 must not display msg 2 legacy reaction')
+  assert.match(textOf(roMsg2Bubbles[0]), /🎉/, 'msg 2 bubble 0 must read flat index 2 before migration')
+  assert.match(textOf(roMsg2Bubbles[1]), /❤️/, 'msg 2 bubble 1 must read flat index 3 before migration')
+
+  // 2) Full migration path: distributes all reactions into per-seq canonical keys with 0-based indices
+  //    BEFORE deleting the legacy key, and leaves subsequent passes idempotent.
+  const uiState = {
+    reactions: {
+      'b1-part2:1010': { 0: ['👍'], 1: ['🔥'], 2: ['🎉'], 3: ['❤️'] },
+    },
+  }
+  const actions = {
+    openSession() {},
+    quote() {},
+    toggleReaction: (key, index, emoji, legacyKeys) => {
+      uiState.reactions = toggleReaction(migrateReactionKeys(uiState.reactions, key, legacyKeys), key, index, emoji)
+    },
+    migrateReactions: (key, legacyKeys) => {
+      uiState.reactions = migrateReactionKeys(uiState.reactions, key, legacyKeys)
+    },
+  }
+  const migInst = mount(ChatRows, {
+    items: page.items,
+    sessionId: 'b1-part2',
+    roster,
+    actions,
+    useUi: select => select(uiState),
+  })
+  migInst.render()
+  assert.deepEqual(plain(uiState.reactions), {
+    'b1-part1:msg:17': { 0: ['👍'], 1: ['🔥'] },
+    'b1-part1:msg:32': { 0: ['🎉'], 1: ['❤️'] },
+  }, 'migration must distribute flattened legacy indices across both split messages and delete the legacy key')
+  assert.equal(Object.hasOwn(uiState.reactions, 'b1-part2:1010'), false)
+
+  // Re-render after migration: reactions still render on the exact right bubbles and storage is untouched.
+  const snapshotAfter = uiState.reactions
+  const afterTree = migInst.render()
+  assert.equal(uiState.reactions, snapshotAfter, 'post-migration render must be an idempotent no-op')
+  const afterStacks = all(afterTree, n => n.props?.className === 'bt-astack')
+  const afterMsg1Bubbles = all(afterStacks[0], n => n.props?.className === 'bt-msg')
+  const afterMsg2Bubbles = all(afterStacks[1], n => n.props?.className === 'bt-msg')
+  assert.match(textOf(afterMsg1Bubbles[0]), /👍/)
+  assert.match(textOf(afterMsg1Bubbles[1]), /🔥/)
+  assert.match(textOf(afterMsg2Bubbles[0]), /🎉/)
+  assert.match(textOf(afterMsg2Bubbles[1]), /❤️/)
+
+  // 3) Toggle-before-migration on msg 2 preserves msg 1's legacy reactions while toggling msg 2 cleanly.
+  const toggleUi = {
+    reactions: {
+      'b1-part1:1010': { 0: ['👍'], 2: ['🎉'] },
+    },
+  }
+  const toggleActions = {
+    openSession() {},
+    quote() {},
+    toggleReaction: (key, index, emoji, legacyKeys) => {
+      toggleUi.reactions = toggleReaction(migrateReactionKeys(toggleUi.reactions, key, legacyKeys), key, index, emoji)
+    },
+    // Intentionally no-op migrateReactions so we test clicking a reaction button before effect migration runs.
+    migrateReactions() {},
+  }
+  const toggleInst = mount(ChatRows, {
+    items: page.items,
+    sessionId: 'b1-part2',
+    roster,
+    actions: toggleActions,
+    useUi: select => select(toggleUi),
+  })
+  const toggleTree = toggleInst.render()
+  const removePartyBtn = all(toggleTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Remove reaction 🎉')[0]
+  assert.ok(removePartyBtn, 'msg 2 legacy reaction button must be rendered before migration')
+  removePartyBtn.props.onClick()
+  assert.deepEqual(plain(toggleUi.reactions), {
+    'b1-part1:msg:17': { 0: ['👍'] },
+  }, 'toggling msg 2 before migration must preserve msg 1 reactions on its canonical key and remove legacy key')
+})
+
 test('P1-1: legacy reactions from 2+ rollovers ago recover via bot.parts chain and migrate idempotently', () => {
   // Bot rolled over 3 times: p0 -> p1 -> p2 -> p3 (current).
   // Reaction on p0's message (seq 17, time 1010) was saved by pre-PR ChatRows while p1 was active (`p1:1010`).

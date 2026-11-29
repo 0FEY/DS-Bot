@@ -44,9 +44,22 @@ export function stripPlanHeading(markdown, heading) {
 // session restores selected options, custom text, current page index, and minimized state.
 const classicQuestionProgress = new Map()
 
+// Scopes stored progress (and React component keys) by `sessionId` + `callId ?? id` so two
+// Classic sessions whose provider reuses short callIds (e.g. `call_0`) never overwrite or
+// prefill each other, while blocking -> continued transitions in the same session keep one key.
+export function questionProgressKey(entry) {
+  const token = entry?.callId !== undefined && entry?.callId !== null && entry?.callId !== ''
+    ? entry.callId
+    : entry?.id
+  if (token === undefined || token === null || token === '') return ''
+  return typeof entry?.sessionId === 'string' && entry.sessionId !== ''
+    ? `${entry.sessionId}:${token}`
+    : String(token)
+}
+
 export function clearClassicQuestionProgress(key) {
   if (key === undefined) classicQuestionProgress.clear()
-  else classicQuestionProgress.delete(key)
+  else classicQuestionProgress.delete(typeof key === 'object' && key !== null ? questionProgressKey(key) : key)
 }
 
 function emptyDraftFor(question) {
@@ -119,8 +132,9 @@ function formatCountdown(ms) {
 function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
   const questions = entry.questions ?? []
   const total = questions.length
-  const stableKey = entry.callId ?? entry.id
+  const stableKey = questionProgressKey(entry)
   const initialProgress = useMemo(() => readStoredProgress(stableKey, questions), [stableKey])
+  const [progressKey, setProgressKey] = useState(stableKey)
   const [index, setIndex] = useState(() => initialProgress.index)
   const [drafts, setDrafts] = useState(() => initialProgress.drafts)
   const [minimized, setMinimized] = useState(() => initialProgress.minimized)
@@ -136,12 +150,13 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
   const titleId = useId()
   const prevKeyRef = useRef(stableKey)
 
-  // Restore saved progress when switching to a genuinely different question (`callId ?? id`),
+  // Restore saved progress when switching to a genuinely different question (`sessionId:callId`),
   // never when a timed question transitions from blocking `<uuid>` to `continued:<callId>`.
   useEffect(() => {
     if (prevKeyRef.current === stableKey) return
     prevKeyRef.current = stableKey
     const restored = readStoredProgress(stableKey, questions)
+    setProgressKey(stableKey)
     setIndex(restored.index)
     setDrafts(restored.drafts)
     setMinimized(restored.minimized)
@@ -157,9 +172,12 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
   }, [index])
 
   // Persist live progress so switching away from this session and coming back keeps answers.
+  // Skip writing when `progressKey !== stableKey` so a reused instance never saves old-session
+  // state under a newly selected session's key before the restored state renders.
   useEffect(() => {
+    if (!stableKey || progressKey !== stableKey) return
     classicQuestionProgress.set(stableKey, { index, drafts, minimized, visited })
-  }, [stableKey, index, drafts, minimized, visited])
+  }, [stableKey, progressKey, index, drafts, minimized, visited])
 
   useEffect(() => {
     if (entry.mode !== 'blocking' || !Number.isFinite(entry.deadlineAt)) {
@@ -187,7 +205,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
     setError('')
     try {
       await actions.answerUserQuestion(entry.sessionId, entry.id, buildAnswerPayload(nextDrafts))
-      classicQuestionProgress.delete(stableKey)
+      if (stableKey) classicQuestionProgress.delete(stableKey)
     } catch (failure) {
       setError(failure?.message ?? t('Couldn’t submit answer'))
       setBusy(false)
@@ -204,7 +222,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
     setError('')
     try {
       await actions.dismissUserQuestion(entry.sessionId, entry.id)
-      classicQuestionProgress.delete(stableKey)
+      if (stableKey) classicQuestionProgress.delete(stableKey)
     } catch (failure) {
       setError(failure?.message ?? t('Couldn’t dismiss question'))
       setBusy(false)
@@ -443,7 +461,7 @@ export function ClassicQuestionDock({ sessionId, useUserQuestions, useRoster, us
   useEffect(() => {
     // Do not wipe in-progress answers on transient disconnects when the feed drops `list` temporarily.
     if (!connected || classicQuestionProgress.size === 0) return
-    const activeKeys = new Set(list.map(item => item?.callId ?? item?.id).filter(Boolean))
+    const activeKeys = new Set(list.map(questionProgressKey).filter(Boolean))
     for (const key of classicQuestionProgress.keys()) {
       if (!activeKeys.has(key)) classicQuestionProgress.delete(key)
     }
@@ -453,7 +471,7 @@ export function ClassicQuestionDock({ sessionId, useUserQuestions, useRoster, us
     [list, sessionId],
   )
   if (!entry) return null
-  return h(ClassicQuestionCard, { key: entry.callId ?? entry.id, entry, enterToSend, readOnly, actions })
+  return h(ClassicQuestionCard, { key: questionProgressKey(entry), entry, enterToSend, readOnly, actions })
 }
 
 function ClassicPlanReviewCard({ entry, enterToSend, readOnly, actions }) {
@@ -463,7 +481,7 @@ function ClassicPlanReviewCard({ entry, enterToSend, readOnly, actions }) {
   const bodyMarkdown = stripPlanHeading(planMarkdown, title)
   const approveLabel = question?.intent?.approve ?? question?.options?.[0]?.label ?? 'Approve'
   const keepLabel = question?.options?.find(opt => opt.label !== approveLabel)?.label ?? 'Keep planning'
-  const stableKey = entry.callId ?? entry.id
+  const stableKey = questionProgressKey(entry)
 
   const [expanded, setExpanded] = useState(false)
   const [askingChanges, setAskingChanges] = useState(false)
@@ -643,5 +661,5 @@ export function ClassicPlanReviewDock({ sessionId, useUserQuestions, useRoster, 
     [list, sessionId],
   )
   if (!entry) return null
-  return h(ClassicPlanReviewCard, { key: entry.callId ?? entry.id, entry, enterToSend, readOnly, actions })
+  return h(ClassicPlanReviewCard, { key: questionProgressKey(entry), entry, enterToSend, readOnly, actions })
 }

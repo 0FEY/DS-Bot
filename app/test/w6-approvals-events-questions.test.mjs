@@ -577,6 +577,162 @@ test('W6 PR D: Classic question card persists progress across chat switches, ren
     'resolved question while connected must prune stored progress back to fresh Q1')
 })
 
+test('W6 PR D regression: Classic question drafts stay isolated across sessions sharing the same callId', async () => {
+  clearClassicQuestionProgress()
+  const submitted = []
+  const dismissed = []
+  const actions = {
+    answerUserQuestion: async (sid, id, answers) => { submitted.push({ sid, id, answers }) },
+    dismissUserQuestion: async (sid, id) => { dismissed.push({ sid, id }) },
+  }
+  const roster = { prefs: {} }
+  const connSnapshot = { status: 'connected', error: null, code: null }
+
+  // Case 1: Two sessions share identical callId (`call_0`) AND identical question ID (`q1`).
+  const entryA = {
+    id: 'req-a',
+    callId: 'call_0',
+    sessionId: 'sess-a',
+    kind: 'question',
+    mode: 'blocking',
+    questions: [{
+      id: 'q1',
+      question: 'Pick target',
+      options: [{ label: 'Alpha (Recommended)' }, { label: 'Beta' }],
+    }],
+  }
+  const entryB = {
+    id: 'req-b',
+    callId: 'call_0',
+    sessionId: 'sess-b',
+    kind: 'question',
+    mode: 'blocking',
+    questions: [{
+      id: 'q1',
+      question: 'Pick target',
+      options: [{ label: 'Alpha (Recommended)' }, { label: 'Beta' }],
+    }],
+  }
+  let qList = [entryA, entryB]
+  const mountDock = sessionId => mount(ClassicQuestionDock, {
+    sessionId,
+    useUserQuestions: s => s(qList),
+    useRoster: s => s(roster),
+    useConnection: s => s(connSnapshot),
+    actions,
+  })
+
+  // Select Beta in sess-a.
+  const dockA = mountDock('sess-a')
+  let treeA = dockA.render()
+  let optsA = all(treeA, n => n.type === 'button' && n.props?.className === 'bt-q-opt')
+  optsA[1].props.onClick()
+  treeA = dockA.render()
+  assert.equal(all(treeA, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[1].props['aria-pressed'], true)
+  dockA.unmount()
+
+  // Open sess-b: must NOT inherit sess-a's Beta selection (stays on default Recommended Alpha).
+  const dockB = mountDock('sess-b')
+  let treeB = dockB.render()
+  let optsB = all(treeB, n => n.type === 'button' && n.props?.className === 'bt-q-opt')
+  assert.equal(optsB[0].props['aria-pressed'], true, 'sess-b must NOT prefill from sess-a draft with same callId')
+  assert.equal(optsB[1].props['aria-pressed'], false)
+  // Type custom answer in sess-b.
+  all(treeB, n => n.type === 'textarea')[0].props.onChange({ target: { value: 'custom-b' } })
+  treeB = dockB.render()
+  assert.equal(all(treeB, n => n.type === 'textarea')[0].props.value, 'custom-b')
+  dockB.unmount()
+
+  // Return to sess-a AND transition blocking -> continued within sess-a: sess-a keeps Beta!
+  qList = [{ ...entryA, id: 'continued:call_0', mode: 'continued' }, entryB]
+  const dockAContinued = mountDock('sess-a')
+  treeA = dockAContinued.render()
+  optsA = all(treeA, n => n.type === 'button' && n.props?.className === 'bt-q-opt')
+  assert.equal(optsA[1].props['aria-pressed'], true, 'sess-a must keep its own draft across session switch and blocking->continued')
+  assert.equal(all(treeA, n => n.type === 'textarea')[0].props.value, '')
+
+  // Submit sess-a and drop it from list -> sess-b's draft MUST survive pruning and submission.
+  all(treeA, n => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await tick()
+  assert.equal(submitted.length, 1)
+  assert.equal(submitted[0].sid, 'sess-a')
+  qList = [entryB]
+  dockAContinued.render()
+  dockAContinued.unmount()
+
+  const dockBAfter = mountDock('sess-b')
+  treeB = dockBAfter.render()
+  assert.equal(all(treeB, n => n.type === 'textarea')[0].props.value, 'custom-b',
+    'submitting and pruning sess-a must NOT erase sess-b draft sharing the same callId')
+  dockBAfter.unmount()
+
+  // Case 2: Differing question IDs with identical callId (`call_0`) and dismissing one session.
+  clearClassicQuestionProgress()
+  const diffA = {
+    id: 'req-da',
+    callId: 'call_0',
+    sessionId: 'sess-da',
+    kind: 'question',
+    mode: 'blocking',
+    questions: [{ id: 'qa', question: 'Q A', options: [{ label: 'One' }, { label: 'Two' }] }],
+  }
+  const diffB = {
+    id: 'req-db',
+    callId: 'call_0',
+    sessionId: 'sess-db',
+    kind: 'question',
+    mode: 'blocking',
+    questions: [{ id: 'qb', question: 'Q B', options: [{ label: 'Red' }, { label: 'Blue' }] }],
+  }
+  qList = [diffA, diffB]
+  const sharedDock = mountDock('sess-da')
+  let tDa = sharedDock.render()
+  all(tDa, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[1].props.onClick()
+  tDa = sharedDock.render()
+  // Switch session on the SAME dock instance (reused card without unmount) -> must not leak or clobber.
+  sharedDock.render({
+    sessionId: 'sess-db',
+    useUserQuestions: s => s(qList),
+    useRoster: s => s(roster),
+    useConnection: s => s(connSnapshot),
+    actions,
+  })
+  let tDb = sharedDock.render({
+    sessionId: 'sess-db',
+    useUserQuestions: s => s(qList),
+    useRoster: s => s(roster),
+    useConnection: s => s(connSnapshot),
+    actions,
+  })
+  all(tDb, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[0].props.onClick()
+  tDb = sharedDock.render({
+    sessionId: 'sess-db',
+    useUserQuestions: s => s(qList),
+    useRoster: s => s(roster),
+    useConnection: s => s(connSnapshot),
+    actions,
+  })
+  assert.equal(all(tDb, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[0].props['aria-pressed'], true)
+
+  // Dismiss sess-da and remove it from list -> sess-db's selection must remain intact.
+  const dismissDockA = mountDock('sess-da')
+  tDa = dismissDockA.render()
+  assert.equal(all(tDa, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[1].props['aria-pressed'], true,
+    'sess-da draft must remain intact after editing sess-db with same callId')
+  const dismissBtn = all(tDa, n => n.type === 'button' && n.props?.['aria-label'] === 'Dismiss question')[0]
+  dismissBtn.props.onClick()
+  await tick()
+  assert.deepEqual(dismissed, [{ sid: 'sess-da', id: 'req-da' }])
+  qList = [diffB]
+  dismissDockA.render()
+  dismissDockA.unmount()
+
+  const verifyDockB = mountDock('sess-db')
+  tDb = verifyDockB.render()
+  assert.equal(all(tDb, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[0].props['aria-pressed'], true,
+    'dismissing sess-da must NOT erase sess-db draft sharing the same callId')
+})
+
 test('W6 PR D: ClassicPlanCard open state updates when status transitions, and Classic slash command ignores stale results after session switch', async () => {
   // 1. ClassicPlanCard auto-updates open state on status transition until user toggles manually.
   const planView = mount(ClassicPlanCard, {
