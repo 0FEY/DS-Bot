@@ -347,6 +347,14 @@ const URL_END_RE = /[\s"`<>]/
 const SCHEME_RELATIVE_URL_RE = /(^|[^A-Za-z0-9._~%/\\:@-])\/\/(?=[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g
 const URL_CLOSERS = { "'": "'", '(': ')', '（': '）', '「': '」', '『': '』', '【': '】', '《': '》', '〈': '〉' }
 
+// True when the word before `index` already holds a slash, as `./项目//config.d` does.
+function continuesPath(text, index) {
+  for (let i = index - 1; i >= 0 && !/[\s"'`<>(（「『【《〈，。、；：！？]/.test(text[i]); i--) {
+    if (text[i] === '/' || text[i] === '\\') return true
+  }
+  return false
+}
+
 // Spans of `scheme://…` and scheme-relative `//host.tld…` up to whitespace, `"`, a backtick, `<`/`>`, or the
 // closer of a bracket or quote that opened the URL. Linear: every character is walked at most twice.
 function urlSpans(text) {
@@ -367,7 +375,7 @@ function urlSpans(text) {
   }
   for (const m of text.matchAll(SCHEME_RELATIVE_URL_RE)) {
     const start = m.index + m[1].length
-    if (!spans.some(([from, to]) => start >= from && start < to)) extend(start, start + 2)
+    if (!continuesPath(text, start) && !spans.some(([from, to]) => start >= from && start < to)) extend(start, start + 2)
   }
   return spans
 }

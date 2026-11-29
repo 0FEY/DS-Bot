@@ -484,6 +484,7 @@ test('file and folder references parse cleanly with no false positives and open 
     ['看，//example.com/a，docs/usage.md', [], []],
     ['请看、//example.com/a，docs/usage.md', [], []],
     ['/tmp//example.com/a，docs/usage.md', ['/tmp//example.com/a', 'docs/usage.md'], ['/tmp//example.com/a', 'docs/usage.md']],
+    ['看 ./项目//config.d/app.yaml，然后重启', ['./项目//config.d/app.yaml'], ['./项目//config.d/app.yaml']],
     ["看 //example.com/team'@file.md，notes", [], []],
     ['看 （https://example.com/a），/tmp/a/b.md', [], []],
     ['/tmp/a.md，https://example.com/a，docs/usage.md', ['/tmp/a.md'], ['/tmp/a.md']],
