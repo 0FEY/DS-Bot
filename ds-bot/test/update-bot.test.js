@@ -147,6 +147,7 @@ test('a role label over 24 characters is refused with its limit, and nothing cha
   const tools = rt.teamTools
   for (const name of ['create_bot', 'update_bot']) {
     assert.match(tools.find(d => d.name === name).parameters.properties.role.description, /at most 24 characters/)
+    assert.doesNotMatch(tools.find(d => d.name === name).parameters.properties.role.description, /two-to-four/i)
   }
   const long = 'Independent Code Reviewer & QA'
   assert.equal(await tool('update_bot', { bot: 'Writer', role: long, instructions: 'Review every PR' }, 'm1'), `Could not update the Bot: the role label "${long}" is 30 characters long; a role label is at most 24. Nothing was changed.`)
