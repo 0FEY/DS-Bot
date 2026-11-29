@@ -3428,8 +3428,9 @@ export function openCoordinationDb({
     const args = [workId, Math.max(0, Math.trunc(afterSeq))]
     if (unreadOnly) where.push('read_at IS NULL')
     if (!includeNotes) where.push("kind <> 'note'")
-    const sql = `SELECT * FROM inbox WHERE ${where.join(' AND ')} ORDER BY seq ASC LIMIT ?`
-    args.push(limit)
+    const bounded = typeof limit === 'number' && Number.isFinite(limit)
+    const sql = `SELECT * FROM inbox WHERE ${where.join(' AND ')} ORDER BY seq ASC${bounded ? ' LIMIT ?' : ''}`
+    if (bounded) args.push(limit)
     return db.prepare(sql).all(...args).map(mapInbox)
   }
   function listWaits({ workId, kind, status, targetId, targetWorkId, limit = 200 } = {}) {

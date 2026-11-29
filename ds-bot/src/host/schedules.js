@@ -572,8 +572,104 @@ export function install(rt) {
   // caller's page (catalog() keeps list()'s order), and the other chats' tasks in that
   // range are dropped. A page whose tasks span more than one Host page comes back
   // short; total still counts all of the caller's tasks, so the next offset goes on.
+  //
+  // `schedule_edit` writes every field it is given, and DSH announces every write to all
+  // involved Sessions. Batch rewrites (the migration pattern of #2373) mostly re-write
+  // what is already stored, so a patch whose every field already matches the record is
+  // answered from cache and never reaches the service at all. Whenever ANY field is a
+  // real change, the complete caller patch goes through untouched: fields are never
+  // stripped against an unguarded catalog snapshot, because a concurrent write in
+  // between would silently drop part of the update while reporting success.
+  //
+  // Both filters share this single `tools/execute` listener so plugin hook registration
+  // order stays identical for downstream listeners (such as secret redaction).
   ctx.on('tools/execute', async function listOwnSchedules(exec, next) {
-    if (exec.name !== 'schedule_list' || service === null || !hostWide(service)) return next()
+    if (service === null || !hostWide(service)) return next()
+    if (exec.name === 'schedule_edit') {
+      // The no-op fast path answers from cache instead of running the tool, so it must never
+      // bypass DSH's own caller authorization: a call without an Agent is `internal_error` in
+      // DSH, and a delegated subagent is refused as `subagent_session`. Both must reach the
+      // real tool unchanged.
+      const agent = exec.agent
+      if (agent === undefined || agent === null) return next()
+      const delegationDepth = Math.max(agent.session?.header?.delegationDepth ?? 0, agent.options?.subagentDepth ?? 0)
+      if (!Number.isSafeInteger(delegationDepth) || delegationDepth < 0 || delegationDepth > 0) return next()
+      const args = exec.arguments
+      if (args?.action !== 'update' || typeof args.id !== 'string' || args.id === '') return next()
+      let entry
+      try {
+        await rt.load()
+        entry = (await service.catalog()).find(task => task.id === args.id)
+      } catch {
+        return next()
+      }
+      if (entry === undefined) return next()
+      // The optimistic lock is part of the write contract: a caller editing against a stale
+      // `updatedAt` must hit the real service so it gets `schedule_conflict` and nothing
+      // changes — even when every field it passed already matches the current record.
+      if (args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== (entry.updatedAt ?? null)) return next()
+
+      // Explicit timing (`rrule`, and any other timing selector) or `target` fields are NEVER
+      // no-ops, even when their value matches the stored record: DSH validates the target
+      // Session on ANY explicit timing or target update (an archived target session must be
+      // rejected even if nothing about the timing or destination would change), and a timing
+      // re-arm recomputes the next occurrence. Only `title`, `prompt` and the `active:false`
+      // pause of an already-paused task can ever be answered from cache.
+      const TIMING_OR_TARGET_FIELDS = ['rrule', 'at', 'every', 'cron', 'timezone', 'timing', 'target']
+      if (TIMING_OR_TARGET_FIELDS.some(field => args[field] !== undefined)) return next()
+
+      // A field counts as "same as stored" only toward the pure no-op decision below. The
+      // fields themselves are NEVER rewritten: without `expectedUpdatedAt` the caller's lock
+      // is unguarded, so this catalog snapshot can already be stale the moment it is read.
+      // Stripping a field whose stored value a concurrent writer changed in between would
+      // silently drop part of the caller's requested patch while reporting success — the
+      // complete caller patch must reach DSH's authoritative atomic update untouched.
+      const same = (field) => {
+        if (field === 'title') return typeof args.title === 'string' && args.title.trim() === entry.title
+        if (field === 'prompt') return typeof args.prompt === 'string' && args.prompt.trim() === entry.prompt
+        if (field === 'active') {
+          // active:true is NEVER a no-op, even on an already-active task: DSH validates the
+          // target and recomputes the next fire time (and answers not_future when a one-time
+          // task has no occurrence left), so it must always reach the real service. Only
+          // active:false on an already-paused task cannot change anything at all.
+          return args.active === false && entry.status === 'paused'
+        }
+        return false
+      }
+      const fields = ['title', 'prompt', 'active'].filter(field => args[field] !== undefined)
+      if (fields.length === 0) return next()
+      const anyChanging = fields.some(field => !same(field))
+      if (anyChanging) return next()
+
+      // Nothing in the patch would change: answer with the task as it stands, in the exact
+      // shape DSH's own edit result takes, so the caller believes the write it asked for.
+      // Any failure to reproduce that shape falls back to the real edit rather than risking
+      // a malformed cached answer.
+      try {
+        const mod = await scheduleFormatters()
+        if (mod === null) return next()
+        const { involvedSessionIds: _involved, createdAt: _created, executionActive: _execution, deliveryFloorEndsAt: _floor, lastDelivery, ...record } = entry
+        return {
+          isError: false,
+          value: {
+            ...record,
+            ...(typeof entry.scheduledAt === 'string'
+              ? { scheduledAtLocal: mod.formatScheduleLocalTime(entry, entry.scheduledAt) }
+              : {}),
+            ...(lastDelivery === undefined ? {} : {
+              lastDelivery: {
+                scheduledAt: lastDelivery.scheduledAt,
+                deliveredAt: lastDelivery.deliveredAt,
+                targetSessionId: lastDelivery.targetSessionId,
+              },
+            }),
+          },
+        }
+      } catch {
+        return next()
+      }
+    }
+    if (exec.name !== 'schedule_list') return next()
     await rt.load()
     const own = rt.isBotSession(exec.agent?.id) ? ownerOf(exec.agent.id) : undefined
     if (own === undefined) return next()
@@ -606,99 +702,6 @@ export function install(rt) {
     if (result.isError || !Array.isArray(result.value?.items)) return result
     const items = result.value.items.filter(mine).slice(0, limit)
     return { ...result, value: { ...result.value, items, shown: items.length, total: positions.length, limit, offset } }
-  })
-
-  // `schedule_edit` writes every field it is given, and DSH announces every write to all
-  // involved Sessions. Batch rewrites (the migration pattern of #2373) mostly re-write
-  // what is already stored, so a patch whose every field already matches the record is
-  // answered from cache and never reaches the service at all. Whenever ANY field is a
-  // real change, the complete caller patch goes through untouched: fields are never
-  // stripped against an unguarded catalog snapshot, because a concurrent write in
-  // between would silently drop part of the update while reporting success.
-  ctx.on('tools/execute', async function skipNoopScheduleEdits(exec, next) {
-    if (exec.name !== 'schedule_edit' || service === null || !hostWide(service)) return next()
-    // The no-op fast path answers from cache instead of running the tool, so it must never
-    // bypass DSH's own caller authorization: a call without an Agent is `internal_error` in
-    // DSH, and a delegated subagent is refused as `subagent_session`. Both must reach the
-    // real tool unchanged.
-    const agent = exec.agent
-    if (agent === undefined || agent === null) return next()
-    const delegationDepth = Math.max(agent.session?.header?.delegationDepth ?? 0, agent.options?.subagentDepth ?? 0)
-    if (!Number.isSafeInteger(delegationDepth) || delegationDepth < 0 || delegationDepth > 0) return next()
-    const args = exec.arguments
-    if (args?.action !== 'update' || typeof args.id !== 'string' || args.id === '') return next()
-    let entry
-    try {
-      await rt.load()
-      entry = (await service.catalog()).find(task => task.id === args.id)
-    } catch {
-      return next()
-    }
-    if (entry === undefined) return next()
-    // The optimistic lock is part of the write contract: a caller editing against a stale
-    // `updatedAt` must hit the real service so it gets `schedule_conflict` and nothing
-    // changes — even when every field it passed already matches the current record.
-    if (args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== (entry.updatedAt ?? null)) return next()
-
-    // Explicit timing (`rrule`, and any other timing selector) or `target` fields are NEVER
-    // no-ops, even when their value matches the stored record: DSH validates the target
-    // Session on ANY explicit timing or target update (an archived target session must be
-    // rejected even if nothing about the timing or destination would change), and a timing
-    // re-arm recomputes the next occurrence. Only `title`, `prompt` and the `active:false`
-    // pause of an already-paused task can ever be answered from cache.
-    const TIMING_OR_TARGET_FIELDS = ['rrule', 'at', 'every', 'cron', 'timezone', 'timing', 'target']
-    if (TIMING_OR_TARGET_FIELDS.some(field => args[field] !== undefined)) return next()
-
-    // A field counts as "same as stored" only toward the pure no-op decision below. The
-    // fields themselves are NEVER rewritten: without `expectedUpdatedAt` the caller's lock
-    // is unguarded, so this catalog snapshot can already be stale the moment it is read.
-    // Stripping a field whose stored value a concurrent writer changed in between would
-    // silently drop part of the caller's requested patch while reporting success — the
-    // complete caller patch must reach DSH's authoritative atomic update untouched.
-    const same = (field) => {
-      if (field === 'title') return typeof args.title === 'string' && args.title.trim() === entry.title
-      if (field === 'prompt') return typeof args.prompt === 'string' && args.prompt.trim() === entry.prompt
-      if (field === 'active') {
-        // active:true is NEVER a no-op, even on an already-active task: DSH validates the
-        // target and recomputes the next fire time (and answers not_future when a one-time
-        // task has no occurrence left), so it must always reach the real service. Only
-        // active:false on an already-paused task cannot change anything at all.
-        return args.active === false && entry.status === 'paused'
-      }
-      return false
-    }
-    const fields = ['title', 'prompt', 'active'].filter(field => args[field] !== undefined)
-    if (fields.length === 0) return next()
-    const anyChanging = fields.some(field => !same(field))
-    if (anyChanging) return next()
-
-    // Nothing in the patch would change: answer with the task as it stands, in the exact
-    // shape DSH's own edit result takes, so the caller believes the write it asked for.
-    // Any failure to reproduce that shape falls back to the real edit rather than risking
-    // a malformed cached answer.
-    try {
-      const mod = await scheduleFormatters()
-      if (mod === null) return next()
-      const { involvedSessionIds: _involved, createdAt: _created, executionActive: _execution, deliveryFloorEndsAt: _floor, lastDelivery, ...record } = entry
-      return {
-        isError: false,
-        value: {
-          ...record,
-          ...(typeof entry.scheduledAt === 'string'
-            ? { scheduledAtLocal: mod.formatScheduleLocalTime(entry, entry.scheduledAt) }
-            : {}),
-          ...(lastDelivery === undefined ? {} : {
-            lastDelivery: {
-              scheduledAt: lastDelivery.scheduledAt,
-              deliveredAt: lastDelivery.deliveredAt,
-              targetSessionId: lastDelivery.targetSessionId,
-            },
-          }),
-        },
-      }
-    } catch {
-      return next()
-    }
   })
 
   // DSH injects one `[SCHEDULE CHANGE]` notice per involved Session per edit, with no
