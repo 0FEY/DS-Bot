@@ -19,6 +19,8 @@ import { ChatBackgroundSection } from './appearance-page.js'
 import { t } from './i18n.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { ApprovalSettings } from './approval-settings.js'
+import { PermissionPicker } from './permission-picker.js'
+import { BotConnectors } from './connectors.js'
 
 const capitalize = word => word[0].toUpperCase() + word.slice(1)
 
@@ -247,6 +249,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
   const duplicate = () => (readOnly ? undefined : run(actions.duplicateBot(bot.id).then(copy => actions.openSession(copy.id))))
   const remove = () => { if (readOnly) return; if (confirming) void run(actions.deleteBot(bot.id)); else setConfirming(true) }
   const modelNote = modelHint(bot, roster)
+  const permissions = roster.permissions
   // DSH settings can change the model list at any time; the hint should match it.
   useEffect(() => { void actions.refreshModels?.() }, [bot.id])
   return h('div', { className: 'bt-bs' },
@@ -273,6 +276,12 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
           value: bot.agentPreset, presets, error: presetError, onRefresh: refreshPresets,
           disabled: readOnly || savingPreset, onPick: savePreset,
         }))) : null,
+    permissions?.options?.length ? h(Card, { title: t('Permissions') },
+      h('div', { className: 'bt-set-row bt-bs-row' },
+        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Permissions'))),
+        // run reports whether the save landed; the picker rolls a failed pick back.
+        h(PermissionPicker, { catalog: permissions, saved: bot.permission ?? permissions.defaultPreset, repick: bot.permission === undefined, disabled: readOnly, onPick: permission => run(actions.updateBot(bot.id, { permission })) }))) : null,
+    h(BotConnectors, { bot, roster, actions, run, Card, disabled: readOnly }),
     h(Card, { title: t('Working folder') },
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Folder'))),
