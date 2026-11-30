@@ -278,6 +278,41 @@ for (const available of [true, false]) test('create_bot rejects a folder that be
   assert.ok(!Object.values(state().bots).some(bot => bot.name === args.name))
 })
 
+for (const available of [true, false]) test('create_bot checks live privacy after resolving paths; model available=' + available, async (t) => {
+  const { rt, diary, project, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
+  t.after(stop)
+  rt.state.bots.locked = { id: 'locked', name: 'Locked', private: true, workDir: project }
+  const resolving = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  let afterProbe = false
+  const realBeyond = rt.realBeyond
+  rt.realBeyond = async path => {
+    if (afterProbe && path === project) {
+      afterProbe = false
+      resolving.resolve(path)
+      await resume.promise
+    }
+    return realBeyond(path)
+  }
+  rt.isLocalAgentAvailable = () => true
+  rt.localAgentWorkspaceModels = async () => {
+    afterProbe = true
+    return [{ id: available ? 'model' : 'private-project/model' }]
+  }
+  const args = { name: 'New Bot', role: 'R', instructions: '', model: 'local-opencode/model', work_dir: diary }
+  const creating = tool('create_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([resolving.promise, creating]), project)
+    await rt.updateBot(P, { private: true })
+  } finally {
+    resume.resolve()
+  }
+  const denied = await creating
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model/)
+  assert.ok(!Object.values(state().bots).some(bot => bot.name === args.name))
+})
+
 for (const result of ['available', 'missing model', 'missing effort']) test('update_bot rejects a destination that becomes private during the OpenCode probe; result=' + result, async (t) => {
   const { rt, diary, run, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
   t.after(stop)
@@ -392,6 +427,45 @@ test('a rejected Bot move leaves its permission and other settings unchanged', a
   assert.equal(state().bots.b.workDir, diary)
   assert.equal(state().bots.b.permission, 'danger-full-access')
   assert.ok(permissions.some(([id, preset]) => id === 'b' && preset === 'danger-full-access'))
+})
+
+test('a rejected permission edit does not supersede a valid permission edit in flight', async (t) => {
+  const { rt, diary, state, stop } = await start({
+    privateBot: false,
+    services: { permissionPresets: {
+      resolve: () => {},
+      catalog: () => ({ defaultPreset: 'workspace-write' }),
+      set: () => {},
+    } },
+  })
+  t.after(stop)
+  const ready = [Promise.withResolvers(), Promise.withResolvers()]
+  const resume = [Promise.withResolvers(), Promise.withResolvers()]
+  const resolveAgent = rt.resolveAgent
+  let attempts = 0
+  rt.resolveAgent = async id => {
+    if (id === 'b' && attempts < ready.length) {
+      const attempt = attempts++
+      ready[attempt].resolve(id)
+      await resume[attempt].promise
+    }
+    return resolveAgent(id)
+  }
+  const valid = rt.updateBot('b', { permission: 'read-only' })
+  try {
+    assert.equal(await Promise.race([ready[0].promise, valid]), 'b')
+    const invalid = rt.updateBot('b', { permission: 'danger-full-access', workDir: diary })
+    const denied = assert.rejects(invalid, CLOSED)
+    assert.equal(await Promise.race([ready[1].promise, invalid]), 'b')
+    await rt.updateBot(P, { private: true })
+    resume[1].resolve()
+    await denied
+  } finally {
+    for (const gate of resume) gate.resolve()
+  }
+  await valid
+  assert.equal(state().bots.b.permission, 'read-only')
+  assert.equal(state().bots.b.workDir, undefined)
 })
 
 test('update_bot rejects a move if the destination becomes private during the rename', async (t) => {

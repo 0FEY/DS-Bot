@@ -443,21 +443,20 @@ export function install(rt) {
     // A chosen preset is checked before the Session is made, so an unknown or broken
     // one leaves no half-made Bot behind.
     const presetId = cleanPreset(agentPreset) ?? undefined
-    async function checkFolders() {
+    async function cleanFolders() {
       const dir = workDir === undefined || workDir === null ? undefined : await rt.cleanWorkDir(workDir)
       const extras = extraDirs === undefined ? [] : await rt.cleanExtraDirs(extraDirs)
-      for (const path of [...(dir === undefined ? [] : [dir]), ...extras]) {
-        const clash = await rt.privateClash(path)
-        if (clash) throw new Error(`${path} is in or around the folder of ${clash.name}, a private Bot, so ${cleanName} cannot work there`)
-      }
       return { dir, extras }
     }
-    const { dir, extras } = await checkFolders()
-    async function recheckFolders() {
-      const checked = await checkFolders()
+    const { dir, extras } = await cleanFolders()
+    const preparePrivacy = () => rt.checkPrivacyChange({ name: cleanName }, { flag: false, moving: true, workDir: dir, extraDirs: extras, defer: true })
+    ;(await preparePrivacy())()
+    async function prepareFolderRecheck() {
+      const checked = await cleanFolders()
       if (checked.dir !== dir || checked.extras.length !== extras.length || extras.some((path, i) => path !== checked.extras[i])) {
         throw new Error(`The working folders for ${cleanName} changed while creating the Bot. Try again.`)
       }
+      return preparePrivacy()
     }
     if (!main && (section !== undefined || sectionId !== undefined)) resolveSectionInput({ section, sectionId }, { allowCreate: false })
 
@@ -467,7 +466,7 @@ export function install(rt) {
         const served = new Set((await rt.catalog()).filter(entry => entry.needsKey !== true && rt.isLocalAgentRef?.(entry.ref) !== true).map(entry => entry.ref))
         model = fallbackModels.find(ref => ref && served.has(ref))
       }
-      const modelScope = { cwd: dir }
+      const modelScope = { cwd: dir, prepareListingCheck: prepareFolderRecheck }
       // The model is fixed at creation, so a later change of the DSH default leaves it alone.
       const modelRef = model ? await rt.resolveModel(model, modelScope) : pickModel ? undefined : await rt.defaultBotModel()
       const cleanAvatarValue = cleanAvatar(avatar, { engine: model ? rt.localAgentBadge?.(modelRef) : undefined })
@@ -480,7 +479,7 @@ export function install(rt) {
         : effort === null || effort === '' ? undefined
         : (await rt.resolveEffort(modelRef, effort, modelScope)) ?? await rt.defaultEffort(modelRef, modelScope)
       id = await createSession(cleanName, { dir, bot: { model: modelRef }, agentPreset: presetId })
-      await recheckFolders()
+      ;(await prepareFolderRecheck())()
       const resolvedSecId = !main ? resolveSectionInput({ section, sectionId }) : undefined
       state.bots[id] = {
         id,
@@ -547,7 +546,7 @@ export function install(rt) {
     } catch (error) {
       if (id === undefined) {
         // Model errors can include the probed folder's catalog.
-        await recheckFolders()
+        ;(await prepareFolderRecheck())()
         throw error
       }
       // The Bot's Session was already made: archive it instead of leaving an orphan.

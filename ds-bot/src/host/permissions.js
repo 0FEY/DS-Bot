@@ -80,8 +80,9 @@ export function install(rt) {
 
   async function setPermission(bot, name, prepareOnly = false) {
     const wanted = checkPreset(name, 'a Bot\'s')
-    const request = requests.get(bot.id) ?? { seq: 0, applied: bot.permission }
-    const mine = ++request.seq
+    const request = requests.get(bot.id) ?? { seq: 0, issued: 0, applied: bot.permission }
+    const mine = ++request.issued
+    if (!prepareOnly) request.seq = mine
     requests.set(bot.id, request)
     // The Bot's own chat may have background parts opened while it was busy: a stricter
     // preset must reach those live Sessions too, or the user would think it applied.
@@ -125,7 +126,7 @@ export function install(rt) {
         ready.set(id, { id, group, write })
       }
       const checkRequest = () => {
-        if (request.seq !== mine) throw new Error('The permission changed while editing the Bot. Try again.')
+        if (request.seq > mine) throw new Error('The permission changed while editing the Bot. Try again.')
       }
       const refresh = async () => {
         checkRequest()
@@ -166,6 +167,7 @@ export function install(rt) {
         cancelReviews()
         bot.permission = wanted
         request.applied = wanted
+        request.seq = mine
         return Promise.all([...current.keys()].map(async id => {
           try {
             await rt.closeLocalAgentSession?.(id, 'the permission mode changed')
