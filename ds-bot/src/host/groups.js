@@ -911,7 +911,7 @@ export function install(rt) {
         role,
         exchangeId,
         recordExchange: false,
-        text: payload.text ?? payload.question,
+        text: payload.text ?? payload.question ?? message.bodyPreview,
         files: payload.files,
         work: workId,
         workRef: payload.workRef,
@@ -2010,6 +2010,9 @@ export function install(rt) {
       ...(error !== undefined ? { error } : {}),
     })
     if (res.alreadyTerminal) return { wokenCount: 0, usedFirstPost: false }
+    if (!disposed && rt.roomOf(room.id) === room && !signal?.aborted && !round?.abort?.signal.aborted) {
+      for (const asker of res.wokenAskers ?? []) await wakeRoomClarification(asker, 'answer')
+    }
     if (!disposed && rt.roomOf(room.id) === room) {
       void rt.goalSettled?.(room).catch(err => rt.warn('ds-bot: goal settle in %s failed: %s', room.name, err))
     }
@@ -4842,7 +4845,12 @@ export function install(rt) {
     if (taskRunning) await rt.stopMemberRoomTasks?.(roomId, botId, 'stopped in group')
     if (turnRunning && sessionId !== undefined) {
       const agent = await rt.resolveAgent(sessionId)
+      const info = rt.live.get(sessionId)?.info
+      if (!wake && info?.role === 'ask_back' && info.coordWorkId !== undefined) {
+        writableDb()?.stopWork(info.coordWorkId, { reason: 'Stopped in group' })
+      }
       agent.cancel({ kind: 'user' })
+      if (wake && info?.role === 'ask_back') await abortRoomClarification(sessionId, info)
     }
     rt.goalTaskReset?.(roomId, botId, 'Stopped by the user')
     rt.blockTasks?.(roomId, botId, { cause: 'stopped' })
@@ -5036,6 +5044,19 @@ export function install(rt) {
     }
   }
   rt.lateRoomFailure = lateRoomFailure
+
+  async function abortRoomClarification(sessionId, info) {
+    const handle = writableDb()
+    if (handle === null || typeof info.askWork !== 'string' || typeof info.coordWorkId !== 'string') return
+    const owner = rt.groupOwners.get(sessionId)
+    const room = rt.roomOf(owner?.roomId)
+    const member = rt.botOf(owner?.botId)
+    if (room === undefined || member === undefined || !room.members.includes(member.id)) return
+    const asking = handle.listWaits({ workId: info.askWork, kind: 'ask', status: 'open' })
+      .some(wait => wait.targetWorkId === info.coordWorkId)
+    if (asking) await settleRoomCallWork(room, info.coordWorkId, 'stopped', { member, allowPaused: true })
+  }
+  rt.abortRoomClarification = abortRoomClarification
 
   async function greetRoom(roomId) {
     const room = rt.roomOf(roomId)

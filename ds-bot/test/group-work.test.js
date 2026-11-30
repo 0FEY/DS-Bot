@@ -355,6 +355,51 @@ for (const fastAnswer of [false, true]) test(`a delegated group member asking ba
   assert.deepEqual([host.agentOf('a').calls, host.agentOf('gc').calls], [[], []])
 })
 
+for (const end of ['failed', 'failed before worker yields', 'stopped', 'aborted', 'timed out', 'stopped with the whole group']) test(`a group worker reacts when its clarification caller is ${end}`, async (t) => {
+  const host = await start(t)
+  host.round('c1', host.say('@Chief verify the docs'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: 'Verify the docs.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  await host.tool('ask_back', { question: 'Which branch should I check?' }, 'gb')
+  const yieldWorker = () => host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded' } })
+  const early = end === 'failed before worker yields'
+  const [pending] = rt.needInputWorksFor('a')
+  if (!early) yieldWorker()
+  if (!early) await settle(() => rt.coordDb.getWork(pending.id)?.status === 'waiting')
+  await settle(() => host.agentOf('ga').inbox.nextTurn.length === 1)
+  const { source: ask } = host.begin('ga')
+  const failure = end.startsWith('failed') || end === 'timed out'
+  const outcome = failure ? 'failed' : 'stopped'
+  if (end === 'stopped') assert.equal(await rt.stopMemberWork('r1', 'a'), true)
+  else if (end === 'stopped with the whole group') {
+    host.agentOf('ga').cancel = reason => host.emit('ga', 'turn/end', { turn: 2, reason: { kind: 'aborted', reason } })
+    assert.equal(await rt.stopRoomWork('r1'), true)
+    assert.equal(rt.coordDb.getWork(ask.work)?.status, 'stopped')
+    assert.equal(rt.coordDb.getWork(ask.askWork)?.status, 'stopped')
+    assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+    return
+  } else host.emit('ga', 'turn/end', {
+    turn: 2,
+    reason: failure
+      ? { kind: 'error', error: { code: end === 'timed out' ? 'TIMEOUT' : 'API_ERROR', message: end } }
+      : { kind: 'aborted', reason: { kind: end === 'stopped' ? 'user' : 'hook' } },
+  })
+  await settle(() => rt.coordDb.getWork(ask.work)?.status === outcome)
+  if (early) {
+    assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+    yieldWorker()
+  }
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('gb')), new RegExp(`Target work .* ended \\(${outcome}\\) before answering\\.`))
+  host.finish('gb', 'I could not verify the branch without clarification.')
+  await settle(() => rt.coordDb.getWork(ask.askWork)?.status === 'done')
+  assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+})
+
 for (const childReply of ['Tests passed.', '[PASS]']) test(`a group worker receives its clarification after its last child ends (${childReply})`, async (t) => {
   const host = await start(t)
   host.round('c1', host.say('@Chief verify the docs'))
