@@ -165,6 +165,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.probes = new Map()    // route -> { epoch, promise }
     this.activeProbes = new Set() // active askModels runs, so superseding probes stay protected
     this.sideRequests = new Set()
+    this.approvalDecisions = new Map() // sessionId -> Map(callId -> structured approval decision)
     this.forkUnsupportedRoutes = new Set()
     this.syncingSecrets = false
     this.disposed = false
@@ -796,6 +797,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       void this.stopTurn(live, error.message)
     }
     if (this.live.get(live.sessionId) === live) this.live.delete(live.sessionId)
+    this.approvalDecisions.delete(String(live.sessionId))
     live.engine.forget?.(live.sessionId)
     if (error !== undefined && Object.hasOwn(live, 'handedBefore')) this.rollbackUnread(live, live.sessionId)
     live.mcp?.close()
@@ -829,6 +831,25 @@ export class LocalAgentAdapter extends LlmAdapter {
     return live.pending.get(callId)?.approvalEvidence
   }
 
+  // The approval tool reports its outcome through this in-process channel too:
+  // under PTC the model-facing run_code text is a rendering (and may carry
+  // sandbox hints), never the structured value the decision belongs to.
+  recordApprovalDecision(sessionId, callId, decision) {
+    if (sessionId === undefined || callId === undefined || decision !== 'allow') return
+    const sid = String(sessionId)
+    let byCall = this.approvalDecisions.get(sid)
+    if (byCall === undefined) this.approvalDecisions.set(sid, byCall = new Map())
+    byCall.set(String(callId), decision)
+  }
+
+  consumeApprovalDecision(sessionId, callId) {
+    const byCall = this.approvalDecisions.get(String(sessionId))
+    const decision = byCall?.get(String(callId))
+    if (decision !== undefined) byCall.delete(String(callId))
+    if (byCall?.size === 0) this.approvalDecisions.delete(String(sessionId))
+    return decision
+  }
+
   // The turn under way ends: the CLI stops, and a call it waits on gets an answer.
   stopTurn(live, reason) {
     live.state = 'idle'
@@ -840,6 +861,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.mcp?.failAll(new Error(reason))
     for (const pending of live.pending.values()) pending.resolve({ text: reason, isError: true })
     live.pending.clear()
+    // Approval decisions of the stopped turn have no resolve left to consume
+    // them; keeping them would only ever leak memory.
+    if (live.sessionId !== undefined) this.approvalDecisions.delete(String(live.sessionId))
     return stopped
   }
 
@@ -1638,14 +1662,60 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (textIndex !== -1) { yield { type: 'block-end', index: textIndex, block: { type: 'text', text: textBuf } }; textIndex = -1; textBuf = '' }
       if (thinkIndex !== -1) { yield { type: 'block-end', index: thinkIndex, block: { type: 'reasoning', text: thinkBuf } }; thinkIndex = -1; thinkBuf = '' }
     }
+    const declaredTools = new Set((options.tools ?? []).map(tool => tool?.name).filter(Boolean))
+    // Under a PTC root (`PtcExecutor` or code-only code mode), `options.tools`
+    // exposes only `run_code` and direct calls to any other tool are rejected with
+    // ToolNotFoundError: wrap bridged calls inside a minimal `run_code` program
+    // targeting `tools[name](args)` matching the active PTC runtime flavor (#2553).
+    const wrapCall = (call) => {
+      if (!declaredTools.has('run_code') || declaredTools.has(call.name)) {
+        return { name: call.name, argsJson: JSON.stringify(call.args ?? {}) }
+      }
+      const ptcRuntime = this.deps.ptcRuntime?.()
+      const language = ptcRuntime?.language ?? 'typescript'
+      const format = ptcRuntime?.programFormat ?? 'function-body'
+      const encodedArgs = JSON.stringify(call.args ?? {}).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+      // The output contract is the active PTC root's, not the runtime's alone:
+      // the older PtcExecutor renders a program's completion value, while the
+      // DSH 0.2.3 PTC registry runs every program with `discardCompletion: true`
+      // and renders only captured output — an `inspect(...)` call or console
+      // text — so the completion alone never reaches the CLI there (#2624 P1).
+      // Emitting both covers both contracts: on the old contract `inspect` is
+      // not a runtime global and the completion carries the result as before;
+      // on the new one the discarded completion is free and `inspect` captures
+      // it, so exactly one channel renders in either case.
+      const name = JSON.stringify(call.name)
+      const callExpr = `await tools[${name}](${encodedArgs})`
+      const tsBody = `const __dsbResult = ${callExpr};\n`
+        + 'if (typeof inspect === \'function\') inspect(__dsbResult);\n'
+        + 'return __dsbResult;'
+      const code = language === 'python'
+        ? (format === 'function-body'
+          ? `import json\nreturn await tools[${name}](json.loads(${JSON.stringify(encodedArgs)}))`
+          : `import json\nawait tools[${name}](json.loads(${JSON.stringify(encodedArgs)}))`)
+        : (format === 'function-body'
+          ? tsBody
+          // REPL/scoped-repl programs reject a top-level `return` and complete
+          // with their final expression: an IIFE is one expression that carries
+          // the result, valid whether or not the completion is rendered.
+          : `await (async () => {\n${tsBody}\n})()`)
+      return {
+        name: 'run_code',
+        argsJson: JSON.stringify({
+          description: `Run bridged tool ${call.name}`,
+          code,
+        }),
+      }
+    }
     const emitCalls = (calls) => {
       const chunks = []
       calls.forEach((call, offset) => {
         const at = index + offset
+        const { name, argsJson } = wrapCall(call)
         chunks.push(
           { type: 'block-start', index: at, blockType: 'tool-call' },
-          { type: 'tool-call-delta', index: at, id: call.dshCallId, name: call.name, argumentsDelta: JSON.stringify(call.args ?? {}) },
-          { type: 'block-end', index: at, block: { type: 'tool-call', id: call.dshCallId, name: call.name, arguments: JSON.stringify(call.args ?? {}) } },
+          { type: 'tool-call-delta', index: at, id: call.dshCallId, name, argumentsDelta: argsJson },
+          { type: 'block-end', index: at, block: { type: 'tool-call', id: call.dshCallId, name, arguments: argsJson } },
         )
       })
       index += calls.length
@@ -1777,7 +1847,8 @@ export class LocalAgentAdapter extends LlmAdapter {
             // A refusal is null when the CLI lists no reject option; only undefined defers to the answer.
             resolve: (result) => {
               const refusal = presetAnswer(this.deps.presetFor(live.sessionId) === 'read-only' ? 'read-only' : undefined, event)
-              event.reply(refusal !== undefined ? refusal : pickAllowOption(event.options, result))
+              const decision = this.consumeApprovalDecision(live.sessionId, event.id)
+              event.reply(refusal !== undefined ? refusal : pickAllowOption(event.options, result, decision))
             },
           })
           for (const chunk of emitCalls([call])) yield chunk
@@ -2180,10 +2251,12 @@ export class LocalAgentAdapter extends LlmAdapter {
 // The result DSH gives approve_agent_action decides the agent's option: only
 // the structured {"decision":"allow"} the tool returns on approval counts;
 // free text, a parse failure, an error or a denial rejects the action.
-function pickAllowOption(options, result) {
+function pickAllowOption(options, result, structuredDecision) {
   if (result.isError === true) return null
-  let decision
-  try { decision = JSON.parse(result.text ?? '')?.decision } catch { decision = undefined }
+  let decision = structuredDecision
+  if (decision === undefined) {
+    try { decision = JSON.parse(result.text ?? '')?.decision } catch { decision = undefined }
+  }
   if (decision !== 'allow') return null
   return (options ?? []).find(entry => entry.kind === 'allow_once')?.optionId ?? null
 }

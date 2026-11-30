@@ -1,33 +1,21 @@
-// Dual-version compatibility helpers for `@deepseek-ai/dsh-tools`.
-// DSH 0.2.2 exposes `ctx.tools.schemas(agent)` and `ctx.tools.executable(name, agent, toolSet)`.
-// DSH 0.2.3 replaces them with composable tool registry roots (`ctx.tools.getAll(agent)` and
-// `exec.definition` on `ToolExecution`). Keeping the fallback in one place lets DS Bot stay
-// pinned on 0.2.2-rc while remaining forward-compatible with 0.2.3-rc.
+// Dual-version compatibility helper for DSH tool execution lookup.
+// DSH 0.2.2 exposes `ctx.tools.executable(name, agent, toolSet)` (and `get()`).
+// DSH 0.2.3 snapshots each model step's tool definitions onto `exec.definition` and
+// intentionally leaves `exec.definition` absent when a live registration replaced the
+// snapshotted tool — callers must NOT fall back to live `ctx.tools.get()` on 0.2.3
+// registries, or a rejected replacement shell would execute before DSH reports UNKNOWN_TOOL.
 
-export function hasToolListApi(tools) {
-  return typeof tools?.schemas === 'function' || typeof tools?.getAll === 'function'
-}
-
-export function listAgentTools(tools, agent) {
-  if (typeof tools?.schemas === 'function') {
-    const list = tools.schemas(agent)
-    return Array.isArray(list) ? list : []
-  }
-  if (typeof tools?.getAll === 'function') {
-    const list = tools.getAll(agent)
-    return Array.isArray(list) ? list : []
-  }
-  return []
-}
-
-export function listAgentToolNames(tools, agent) {
-  return listAgentTools(tools, agent)
-    .map(tool => tool?.name)
-    .filter(name => typeof name === 'string' && name !== '')
+export function isModernToolRegistry(tools) {
+  return (typeof tools?.getAll === 'function' || typeof tools?.registered === 'function')
+    && typeof tools?.schemas !== 'function'
+    && typeof tools?.executable !== 'function'
 }
 
 export function resolveExecutionDefinition(tools, exec) {
-  if (exec?.definition !== undefined) return exec.definition
+  if (exec !== null && typeof exec === 'object' && Object.hasOwn(exec, 'definition')) {
+    return exec.definition
+  }
+  if (isModernToolRegistry(tools)) return undefined
   const name = exec?.name
   if (typeof name !== 'string' || name === '') return undefined
   if (typeof tools?.executable === 'function') return tools.executable(name, exec.agent, exec.toolSet)

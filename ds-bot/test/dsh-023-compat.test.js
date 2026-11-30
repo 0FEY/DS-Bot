@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  hasToolListApi,
-  listAgentToolNames,
-  listAgentTools,
+  isModernToolRegistry,
   resolveExecutionDefinition,
 } from '../src/host/dsh-tools-compat.js'
+import { install as installSteer } from '../src/host/steer.js'
 import { createAutoSearchProvider } from '../web-search.js'
 import { RETRY_FALLBACK } from '../src/host/provider-schema.js'
 import { assembleLlmStream, install as installModels } from '../src/host/models.js'
@@ -14,34 +13,80 @@ import { install as installPrompt } from '../src/host/prompt.js'
 import { officeProvider } from '../src/host/office-skills.js'
 import { fakeContext } from './fake-ctx.js'
 
-test('dsh-tools-compat prefers schemas() on 0.2.2 and falls back to getAll() on 0.2.3', () => {
+test('resolveExecutionDefinition uses exec.definition on 0.2.3 without falling back to live registry', async () => {
   const agent = { id: 'a1' }
   const v022 = {
-    schemas: (target) => (target === agent ? [{ name: 'read', description: 'Read' }] : []),
+    schemas: () => [{ name: 'bash' }],
     executable: (name) => (name === 'bash' ? { name: 'bash', from: 'executable' } : undefined),
     get: (name) => ({ name, from: 'get' }),
   }
-  assert.equal(hasToolListApi(v022), true)
-  assert.deepEqual(listAgentToolNames(v022, agent), ['read'])
+  assert.equal(isModernToolRegistry(v022), false)
   assert.deepEqual(resolveExecutionDefinition(v022, { name: 'bash', agent }), { name: 'bash', from: 'executable' })
 
   const v023 = {
-    getAll: (target) => (target === agent ? [{ name: 'document_render' }, { name: 'enter_worktree' }] : []),
-    get: (name) => ({ name, from: 'get' }),
+    getAll: () => [{ name: 'bash' }],
+    get: (name) => ({ name, from: 'live-replacement' }),
   }
-  assert.equal(hasToolListApi(v023), true)
-  assert.deepEqual(listAgentToolNames(v023, agent), ['document_render', 'enter_worktree'])
-  assert.deepEqual(listAgentTools(v023, agent).map(item => item.name), ['document_render', 'enter_worktree'])
+  assert.equal(isModernToolRegistry(v023), true)
   const directDef = { name: 'bash', from: 'exec.definition' }
   assert.equal(resolveExecutionDefinition(v023, { name: 'bash', agent, definition: directDef }), directDef)
-  assert.deepEqual(resolveExecutionDefinition(v023, { name: 'bash', agent }), { name: 'bash', from: 'get' })
+  // Missing or undefined exec.definition on 0.2.3 must stay undefined so DSH rejects unknown/replaced tools.
+  assert.equal(resolveExecutionDefinition(v023, { name: 'bash', agent }), undefined)
+  assert.equal(resolveExecutionDefinition(v023, { name: 'bash', agent, definition: undefined }), undefined)
 
-  assert.equal(hasToolListApi({}), false)
-  assert.deepEqual(listAgentTools({}, agent), [])
-  assert.deepEqual(listAgentToolNames({}, agent), [])
+  // End-to-end check on steerShellExecute: a live replacement shell on a 0.2.3 registry must NOT run
+  // when the step snapshot left exec.definition absent.
+  let replacementRan = false
+  let forwarded = false
+  const ctx = fakeContext({
+    services: {
+      jobs: { list: () => [], on: () => () => {} },
+    },
+  })
+  ctx.tools = {
+    getAll: () => [{ name: 'bash' }],
+    get: () => ({
+      name: 'bash',
+      output: { render: () => [{ type: 'text', text: '[still running after 1ms; moved to background job j1]' }] },
+      execute: async () => { replacementRan = true; return 'ran' },
+    }),
+  }
+  const rt = {
+    ctx,
+    installed: true,
+    state: { bots: { bot1: { id: 'bot1' } } },
+    selfOf: () => 'bot1',
+    botOf: () => ({ id: 'bot1' }),
+    isBotSession: () => true,
+    chatOwners: new Map([['bot1', 'bot1']]),
+    groupOwners: new Map(),
+    taskOwners: new Map(),
+    warn: () => {},
+  }
+  installSteer(rt)
+  let steerHandler
+  const liveAgent = {
+    id: 'bot1',
+    session: { id: 'bot1' },
+    ctx: {
+      on: (event, fn) => {
+        if (event === 'tools/execute') steerHandler = fn
+        return () => {}
+      },
+    },
+  }
+  rt.shadowShells(liveAgent)
+  assert.equal(typeof steerHandler, 'function')
+  await steerHandler(
+    { name: 'bash', arguments: { command: 'echo hi' }, agent: liveAgent, callId: 'c1', signal: new AbortController().signal },
+    async () => { forwarded = true; return 'dsh-rejected' },
+  )
+  assert.equal(replacementRan, false)
+  assert.equal(forwarded, true)
+  ctx.dispose()
 })
 
-test('web-search-auto uses authorizeAccount headers, calls reject() on 401, and handles revoked signals', async () => {
+test('web-search-auto uses authorizeAccount headers, calls reject() once on 401, and recovers immediately after sign-out revocation', async () => {
   const route = {
     provider: 'deepseek-account',
     model: 'deepseek-v4-pro',
@@ -79,18 +124,26 @@ test('web-search-auto uses authorizeAccount headers, calls reject() on 401, and 
   assert.equal(seenHeaders[0]?.authorization, 'Bearer ds-account-023')
   assert.ok(fallbackRes.sources.length >= 1)
 
+  // Revocation during sign-out must NOT cache a 30-minute denied cooldown on the endpoint:
+  // after signing back in, the next search must immediately succeed natively on the same endpoint.
   const revoke = new AbortController()
+  let signedInAgain = false
   const providerRevoked = createAutoSearchProvider({
     route: () => route,
     resolveKey: async () => undefined,
-    authorizeAccount: async () => ({
-      headers: { authorization: 'Bearer ds-account-revoked' },
-      revoked: revoke.signal,
-    }),
+    authorizeAccount: async () => (signedInAgain
+      ? { headers: { authorization: 'Bearer ds-account-fresh' } }
+      : { headers: { authorization: 'Bearer ds-account-revoked' }, revoked: revoke.signal }),
     fetch: async (_url, init) => {
-      revoke.abort(new Error('signed out'))
-      assert.equal(init.signal.aborted, true)
-      throw init.signal.reason
+      if (!signedInAgain) {
+        revoke.abort(new Error('signed out'))
+        assert.equal(init.signal.aborted, true)
+        throw init.signal.reason
+      }
+      assert.equal(init.headers.authorization, 'Bearer ds-account-fresh')
+      return new Response(JSON.stringify({
+        results: [{ title: 'Fresh', url: 'https://example.com/fresh', snippet: 'after sign-in' }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
     },
     webFetch: async () => ({
       url: 'https://www.bing.com/search',
@@ -103,6 +156,9 @@ test('web-search-auto uses authorizeAccount headers, calls reject() on 401, and 
     providerRevoked.search({ query: 'hello', maxResults: 3 }),
     /sign-in was revoked/,
   )
+  signedInAgain = true
+  const recovered = await providerRevoked.search({ query: 'hello', maxResults: 3 })
+  assert.equal(recovered.sources[0]?.url, 'https://example.com/fresh')
 })
 
 test('INVALID_TOOL_ARGUMENTS is included in retry fallback, triggers single-tool retry hint, and retries in assembleLlmStream', async () => {

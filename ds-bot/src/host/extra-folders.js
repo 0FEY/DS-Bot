@@ -7,7 +7,7 @@
 import { homedir } from 'node:os'
 import { dirname } from 'node:path'
 import { within } from './folders.js'
-import { hasToolListApi, listAgentToolNames } from './dsh-tools-compat.js'
+import { toolSchemasByName, toolSchemasOf } from './tools.js'
 import { unquote } from './text.js'
 import { fileTargetsOf as targetsOf, patchParserAvailable } from './native-targets.js'
 
@@ -104,13 +104,12 @@ export function install(rt) {
   }, { prepend: true })
 
   const hasWorkingDirectoryTool = (agent) => {
-    if (agent === undefined || !hasToolListApi(ctx.tools)) return true
-    try {
-      const names = listAgentToolNames(ctx.tools, agent)
-      return names.length === 0 || names.includes('working_directory')
-    } catch {
-      return true
-    }
+    if (agent === undefined) return true
+    const listed = toolSchemasOf(ctx, agent)
+    if (listed !== undefined) return listed.length === 0 || listed.some(schema => schema.name === 'working_directory')
+    const probed = toolSchemasByName(ctx, agent, ['working_directory'])
+    if (probed !== undefined) return probed.length > 0
+    return true
   }
 
   const sectionFor = (sessionId, agent) => {

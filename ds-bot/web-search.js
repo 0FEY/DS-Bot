@@ -734,7 +734,7 @@ export function createAutoSearchProvider(deps, config = {}) {
       text = await readCappedText(response, MAX_SEARCH_RESPONSE_BYTES)
     } catch (error) {
       if (signal?.aborted) throw aborted(signal)
-      if (credential.revoked?.aborted) return { reason: 'the DeepSeek account sign-in was revoked', skip: 'denied' }
+      if (credential.revoked?.aborted) return { reason: 'the DeepSeek account sign-in was revoked', final: true }
       if (error?.overLimit === true) return { reason: `answered with a body over ${Math.floor(MAX_SEARCH_RESPONSE_BYTES / 1024 / 1024)} MB`, skip: 'ignored' }
       return timeout.signal.aborted ? { reason: `timed out after ${seconds(budget)}`, timedOut: true } : { reason: `request failed: ${reasonOf(error)}` }
     } finally {
