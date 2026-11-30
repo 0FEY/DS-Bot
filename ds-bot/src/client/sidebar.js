@@ -24,6 +24,7 @@ import { frameLayout, dragColumn, RAIL_WIDTH, FALLBACK_SIDEBAR_WIDTH, userSideba
 import { chatRoom, dshCollapsed } from './chat-room.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { InboxEntry, waitLineOf, waitsOf } from './inbox.js'
+import { awayText, minutesLabel, statusFacts, useMinuteNow, waitText } from './bot-status.js'
 
 // Maximum retries to collapse DSH's own sidebar before stopping, so a shell that
 // stays uncollapsed never spins data-bt-collapsing and re-renders forever (#2050).
@@ -43,10 +44,12 @@ const PinMark = () => h('span', { className: 'bt-pin', 'aria-hidden': true }, h(
 
 // The rail shows a row's name only on hover; the wide list does so when the name is
 // cut, which only the laid-out row can tell, so it is measured as the pointer enters.
+// A Bot row keeps its status lines on data-status, for the title to carry them too.
 const nameIfCut = (event) => {
   const row = event.currentTarget
   const name = row.querySelector('.bt-row-title')
-  if (name && name.scrollWidth > name.clientWidth) row.title = name.textContent
+  const status = row.getAttribute('data-status')
+  if (name && name.scrollWidth > name.clientWidth) row.title = status ? `${name.textContent}\n${status}` : name.textContent
   else row.removeAttribute('title')
 }
 
@@ -66,15 +69,13 @@ const useGroupWork = (useWork, pick) => {
   const raw = useReadWork(work => JSON.stringify(pick(work.rooms ?? {})))
   return useMemo(() => JSON.parse(raw), [raw])
 }
-const doingOf = ({ tool, said, note, target, switching }) => ({ tool, said, note, target, switching })
+const doingOf = ({ tool, said, note, target, switching, since }) => ({ tool, said, note, target, switching, since })
 const workLine = (lead, doing, more) => h(Shimmer, null, `${lead} · ${workPhrase(doing)}…${more > 0 ? ` +${more}` : ''}`)
 // The row already names the Bot; its own-chat preview is just what it is doing.
 const doingLine = doing => h(Shimmer, null, `${workPhrase(doing)}…`)
-// The Bots and groups a Bot waits for (handoffs.js), by the names they have now.
-const waitingFor = (roster, waits) => {
-  const names = [...(waits?.bots ?? []).map(id => roster.byId[id]?.name), ...(waits?.rooms ?? []).map(id => roster.roomsById[id]?.name)].filter(Boolean)
-  return names.length === 0 ? '' : t('Waiting for {names}', { names: names.join(t(' and ')) })
-}
+// The text span takes the ellipsis, so a long line never cuts the time after it.
+const previewLine = (className, content, time) => h('span', { className: `${className} bt-row-line` }, h('span', { className: 'bt-row-text' }, content), time ? h('span', { className: 'bt-row-time' }, time) : null)
+const withTime = (text, time) => (time ? `${text} · ${time}` : text)
 
 const sameBotRow = (a, b) => a.bot === b.bot
   && a.wide === b.wide
@@ -113,7 +114,7 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
   const alert = asks.any
   const doing = useActivity(map => map[id])
   // Work in a group runs in a Session of its own, so the Bot's chat stays idle meanwhile.
-  const groups = useGroupWork(useWork, rooms => Object.entries(rooms).flatMap(([roomId, entries]) => entries.filter(entry => entry.botId === id).map(entry => ({ id: roomId, ...doingOf(entry) }))))
+  const groups = useGroupWork(useWork, rooms => Object.entries(rooms).flatMap(([roomId, entries]) => entries.filter(entry => entry.botId === id).map(entry => ({ roomId, ...doingOf(entry) }))))
   const away = !running && groups.length > 0
   // Group approvals live on the group's row and header island, not on the Bot's
   // own DM avatar (#1623). Blocking DM approvals/questions/handoffs override 'working' so
@@ -133,11 +134,25 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
   const deferredWaitLine = waitLineOf(asks.deferred)
   // A Bot running in its own chat previews what it is doing, like a group's row.
   const runningLine = running && !asks.blocking ? doingLine(dmDoing ?? 'working') : null
-  const awayLine = away ? workLine(roster.roomsById[groups[0].id]?.name ?? t('a group chat'), groups[0], groups.length - 1) : null
+  const awayLine = away ? awayText(roster, groups[0], groups.length - 1) : ''
   const useReadWaits = useWork ?? useNullJson
   const waitsRaw = useReadWaits(work => JSON.stringify(work.waiting?.[id] ?? null))
   const waits = useMemo(() => JSON.parse(waitsRaw), [waitsRaw])
-  const waitsFor = state === 'waiting' ? waitingFor(roster, waits) : ''
+  // The hand-off waits show whenever the Bot is idle here and in its groups, whatever
+  // its avatar says: an approval or a reply can mark it while it still waits.
+  const waitFacts = statusFacts(bot, { rooms: groups, waiting: waits }, roster, { running }).filter(fact => fact.kind === 'wait')
+  const waitsFor = waitText(waitFacts.map(fact => fact.name))
+  const waitsAt = Math.min(...waitFacts.map(fact => fact.at ?? Infinity))
+  const now = useMinuteNow()
+  const askTime = minutesLabel((asks.blocking ?? asks.deferred)?.at, now)
+  const awayTime = away ? minutesLabel(groups[0].since, now) : ''
+  const waitsTime = minutesLabel(waitsAt, now)
+  const statusLines = [
+    waitLine || deferredWaitLine ? withTime(waitLine || deferredWaitLine, askTime) : '',
+    runningLine ? `${workPhrase(dmDoing ?? 'working')}…` : '',
+    awayLine ? withTime(awayLine, awayTime) : '',
+    waitsFor ? withTime(waitsFor, waitsTime) : '',
+  ].filter(Boolean)
   if (bot.hidden && !active && !main) return null
   const onContextMenu = (event) => {
     event.preventDefault()
@@ -149,7 +164,7 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
   if (tile && wide) {
     return h('div', { className: 'bt-tile-wrap' }, h('button', {
       type: 'button', className: 'bt-tile', 'aria-label': label, 'aria-current': active ? 'page' : undefined,
-      'data-bot-id': id, title: waitLine || deferredWaitLine || preview || bot.name, onClick: () => actions.openSession(id), onContextMenu,
+      'data-bot-id': id, title: [bot.name, ...(statusLines.length > 0 ? statusLines : [preview])].filter(Boolean).join('\n'), onClick: () => actions.openSession(id), onContextMenu,
     },
     h(BotAvatar, { bot, size: 60, state, main: true }),
     alert && !active && state !== 'alert' ? h('span', { className: 'bt-dot bt-dot-wait', 'aria-hidden': true }) : null,
@@ -159,7 +174,8 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
   }
   return h('button', {
     type: 'button', className: 'bt-row', 'aria-label': label, 'aria-current': active ? 'page' : undefined,
-    'data-bot-id': id, title: wide ? undefined : bot.name,
+    'data-bot-id': id, title: wide ? undefined : [bot.name, ...statusLines].join('\n'),
+    'data-status': wide && statusLines.length > 0 ? statusLines.join('\n') : undefined,
     draggable: wide && !tile && onDragStart ? true : undefined,
     onDragStart: wide && !tile && onDragStart ? event => onDragStart(event, id) : undefined,
     onMouseEnter: wide ? nameIfCut : undefined, onClick: () => actions.openSession(id), onContextMenu,
@@ -168,11 +184,11 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
   pinned && !wide ? h(PinMark) : null,
   wide ? h('span', { className: 'bt-row-body' },
     h('span', { className: 'bt-row-name' }, h('span', { className: 'bt-row-title' }, bot.name), bot.engine ? h(AgentBadge, { engine: bot.engine }) : null, pinned ? h(PinMark) : null, h(SidebarTaskPill, { active: taskCounts.active, waitingApproval: taskCounts.waitingApproval, onClick: openTasks })),
-    waitLine ? h('span', { className: 'bt-row-preview bt-row-preview-wait' }, waitLine)
+    waitLine ? previewLine('bt-row-preview bt-row-preview-wait', waitLine, askTime)
       : runningLine ? h('span', { className: 'bt-row-preview' }, runningLine)
-        : awayLine ? h('span', { className: 'bt-row-preview' }, awayLine)
-          : deferredWaitLine ? h('span', { className: 'bt-row-preview bt-row-preview-wait' }, deferredWaitLine)
-            : waitsFor ? h('span', { className: 'bt-row-preview' }, waitsFor)
+        : awayLine ? previewLine('bt-row-preview', h(Shimmer, null, awayLine), awayTime)
+          : deferredWaitLine ? previewLine('bt-row-preview bt-row-preview-wait', deferredWaitLine, askTime)
+            : waitsFor ? previewLine('bt-row-preview', waitsFor, waitsTime)
               : preview ? h('span', { className: 'bt-row-preview' }, preview) : null) : null,
   wide && alert && !active ? h('span', { className: 'bt-unread bt-unread-wait', 'aria-hidden': true })
     : wide && unread && !active ? h('span', { className: 'bt-unread', 'aria-hidden': true })

@@ -36,8 +36,10 @@ const { TeamSidebar, HeaderPill, DetailsDrawer, waitsOf, waitLineOf } = module.e
 // What waits for the user, as the host's inbox lists it (src/host/inbox.js; its items'
 // shape is pinned by test/inbox.test.js against the state each module writes).
 const GROUPS = { learning: 'suggest', blocked: 'fix', model: 'fix', paused: 'fix', 'room-paused': 'fix' }
+// Items wait from now, so a row shows no duration unless a test asks for one.
+const START = Date.now()
 const waiting = (...entries) => {
-  const items = entries.map(([kind, ref, place], index) => ({ id: `${kind}:${ref}`, kind, group: GROUPS[kind] ?? 'decide', ref, at: index + 1, ...place }))
+  const items = entries.map(([kind, ref, place], index) => ({ id: `${kind}:${ref}`, kind, group: GROUPS[kind] ?? 'decide', ref, at: START + index + 1, ...place }))
   const counts = { decide: 0, fix: 0, suggest: 0 }
   for (const item of items) counts[item.group] += 1
   return { inbox: { count: items.length, counts, items } }
@@ -641,7 +643,7 @@ test('browser_handoff and computer_handoff holds surface alert state on BotRow a
   // Priority: earlier blocking question in the inbox takes precedence over a later handoff.
   const questionAndHandoff = renderSidebar({
     bots: [ops],
-    rosterExtra: waiting(['question', 'q1', { botId: 'ops', at: 1 }], ['handoff', 'bh-1', { botId: 'ops', surface: 'browser', at: 2 }]),
+    rosterExtra: waiting(['question', 'q1', { botId: 'ops', at: START + 1 }], ['handoff', 'bh-1', { botId: 'ops', surface: 'browser', at: START + 2 }]),
   })
   const [qhRow] = walk(questionAndHandoff, node => node.props?.['data-bot-id'] === 'ops')
   assert.equal(textOf(walk(qhRow, node => classes(node).includes('bt-row-preview-wait'))[0]), 'Waiting for your answer')
@@ -778,4 +780,61 @@ test('HeaderPill and DetailsDrawer surface alert mark state on browser and compu
     assert.ok(markStates(headerTree).includes(expectedRunning), `HeaderPill ${label}: ${JSON.stringify(markStates(headerTree))}`)
     assert.ok(markStates(drawerTree).includes(expectedRunning), `DetailsDrawer ${label}: ${JSON.stringify(markStates(drawerTree))}`)
   }
+})
+
+test('an idle Bot row says whom it waits for to hand back, whatever its avatar state, with how long', () => {
+  const lead = { id: 'lead', name: 'Lead', createdAt: 1 }
+  const coder = { id: 'coder', name: 'Coder', createdAt: 2 }
+  const room = { id: 'r1', name: 'Launch', members: ['lead'], createdAt: 3 }
+  const waitingFor = { lead: { bots: ['coder'], rooms: ['r1'], for: [], waits: [{ id: 'w1', to: 'coder', name: 'Coder', at: START - 5.5 * 60_000 }, { id: 'w2', room: 'r1', name: 'Launch' }] } }
+  const rowOf = (extra) => {
+    const tree = renderSidebar({ bots: [lead, coder], rooms: [room], ...extra })
+    return walk(tree, node => node.props?.['data-bot-id'] === 'lead' && classes(node).includes('bt-row'))[0]
+  }
+  const lineOf = row => walk(row, node => classes(node).includes('bt-row-preview'))[0]
+
+  // No 'waiting' activity: the avatar stays idle, the line still shows.
+  const idle = rowOf({ work: { waiting: waitingFor, rooms: {}, approvals: [] } })
+  const line = lineOf(idle)
+  assert.equal(textOf(walk(line, node => classes(node).includes('bt-row-text'))), 'Waiting for Coder and Launch to hand back')
+  const [time] = walk(line, node => classes(node).includes('bt-row-time'))
+  assert.match(textOf(time), /^5m$/)
+  assert.match(idle.props['aria-label'], /Waiting for Coder and Launch to hand back/)
+  assert.equal(idle.props['data-status'], 'Waiting for Coder and Launch to hand back · 5m')
+
+  // Waits without their own time show no duration.
+  const untimed = rowOf({ work: { waiting: { lead: { ...waitingFor.lead, waits: waitingFor.lead.waits.map(({ at, ...wait }) => wait) } }, rooms: {}, approvals: [] } })
+  assert.equal(walk(lineOf(untimed), node => classes(node).includes('bt-row-time')).length, 0)
+
+  // Running in its own chat, or at work in a group, the wait line steps aside.
+  const running = rowOf({ work: { waiting: waitingFor, rooms: {}, approvals: [] }, statusMap: new Map([['lead', { running: true }]]), activity: { lead: 'working' } })
+  assert.doesNotMatch(textOf(lineOf(running)), /hand back/)
+  const away = rowOf({ work: { waiting: waitingFor, rooms: { r1: [{ botId: 'lead', tool: 'bash', since: START - 2.5 * 60_000 }] }, approvals: [] } })
+  assert.match(textOf(walk(lineOf(away), node => classes(node).includes('bt-row-text'))), /^Launch · .+…$/)
+  assert.equal(textOf(walk(lineOf(away), node => classes(node).includes('bt-row-time'))), '2m')
+})
+
+test('an approval line keeps its duration apart from the cut text, and the rail title carries every status line', () => {
+  const lead = { id: 'lead', name: 'Lead', createdAt: 1 }
+  const coder = { id: 'coder', name: 'Coder', createdAt: 2 }
+  const rosterExtra = waiting(['question', 'q1', { botId: 'lead', at: START - 65.5 * 60_000 }])
+  const work = { waiting: { lead: { bots: ['coder'], rooms: [], for: [], waits: [{ id: 'w1', to: 'coder', name: 'Coder' }] } }, rooms: {}, approvals: [] }
+  const [row] = walk(renderSidebar({ bots: [lead, coder], rosterExtra, work }), node => node.props?.['data-bot-id'] === 'lead' && classes(node).includes('bt-row'))
+  const [line] = walk(row, node => classes(node).includes('bt-row-preview-wait'))
+  assert.equal(textOf(walk(line, node => classes(node).includes('bt-row-text'))), 'Waiting for your answer')
+  assert.equal(textOf(walk(line, node => classes(node).includes('bt-row-time'))), '1h 5m')
+
+  const [rail] = walk(renderSidebar({ bots: [lead, coder], rosterExtra, work, wide: false }), node => node.props?.['data-bot-id'] === 'lead' && classes(node).includes('bt-row'))
+  assert.equal(rail.props.title, 'Lead\nWaiting for your answer · 1h 5m\nWaiting for Coder to hand back')
+
+  // A cut name on the wide list shows the name and the same status lines.
+  const status = row.props['data-status']
+  const fake = {
+    title: '', removed: false,
+    getAttribute: name => (name === 'data-status' ? status : null),
+    querySelector: () => ({ textContent: 'Lead', scrollWidth: 200, clientWidth: 80 }),
+    removeAttribute() { this.removed = true },
+  }
+  row.props.onMouseEnter({ currentTarget: fake })
+  assert.equal(fake.title, 'Lead\nWaiting for your answer · 1h 5m\nWaiting for Coder to hand back')
 })
