@@ -3802,6 +3802,16 @@ export function install(rt) {
   ctx.on('agent/pre-step', async (payload, next) => {
     await rt.load()
     const { agent } = payload
+    // A raw user-authored prompt must never be consumed by a background task: the
+    // bot-tasks consumption guard (#2231) captures or parks it first and strips it
+    // from the step's messages, so nothing below can forward, park, or carry it as
+    // ordinary step input. Runs here because this prepended hook is the outermost
+    // pre-step middleware.
+    if (rt.guardTaskInputPreStep !== undefined
+      && Array.isArray(payload.messages) && payload.messages.length > 0) {
+      const guard = await rt.guardTaskInputPreStep(payload)
+      if (guard === 'reject') return { kind: 'reject' }
+    }
     if (payload.step === 1 && rt.consumeEmptyTaskWake?.(agent.id) && (payload.messages?.length ?? 0) === 0) {
       return { kind: 'reject' }
     }
