@@ -154,7 +154,8 @@ export class ChatErrorBoundary extends Component {
 }
 
 /**
- * Compact per-card / per-dock ErrorBoundary that isolates a single failing card
+ * Card-styled per-card / per-dock ErrorBoundary that isolates a single failing card
+ * (such as `show_view`, `ask_user`, or tool cards) as a native DS Bot card with Retry
  * without interrupting surrounding messages, sibling cards, or the composer.
  */
 export class CardErrorBoundary extends ChatErrorBoundary {
@@ -165,12 +166,13 @@ export class CardErrorBoundary extends ChatErrorBoundary {
     const needsReload = (this.state.retryCount ?? 0) >= 1
     const message = this.state.reloadNotice ?? this.props?.message ?? t('This view could not be shown.')
     return h('div', {
-      className: 'dsb-card-error',
+      className: 'dsb-card-error dsb-card-error-card',
       role: 'alert',
       'data-boundary': this.props?.name || 'card',
     },
-    h('span', { className: 'dsb-card-error-dot', 'aria-hidden': true }),
-    h('span', { className: 'dsb-card-error-text' }, message),
+    h('div', { className: 'dsb-card-error-head' },
+      h('span', { className: 'dsb-card-error-dot', 'aria-hidden': true }),
+      h('span', { className: 'dsb-card-error-text' }, message)),
     h('div', { className: 'dsb-card-error-actions' },
       needsReload
         ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: this.reload }, t('Reload window'))

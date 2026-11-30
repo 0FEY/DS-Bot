@@ -14,14 +14,15 @@ export function renderCardErrorFallback({ key, name = 'card', message, onRetry }
   },
   h('div', { className: 'bt-fail-head bt-card-error-head' },
     h('span', { className: 'bt-fail-dot', 'aria-hidden': true }),
-    h('span', { className: 'bt-fail-text' }, message || t('This view could not be shown.')),
-    typeof onRetry === 'function'
-      ? h('button', {
+    h('span', { className: 'bt-fail-text' }, message || t('This view could not be shown.'))),
+  typeof onRetry === 'function'
+    ? h('div', { className: 'bt-fail-actions' },
+      h('button', {
         type: 'button',
         className: 'bt-soft bt-soft-sm bt-card-error-retry',
         onClick: onRetry,
-      }, t('Retry'))
-      : null))
+      }, t('Retry')))
+    : null)
 }
 
 export function reportCardError(name, error, actions, componentStack = '') {

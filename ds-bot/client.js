@@ -51466,13 +51466,17 @@ function renderCardErrorFallback({ key, name = "card", message, onRetry } = {}) 
       "div",
       { className: "bt-fail-head bt-card-error-head" },
       (0, import_react40.createElement)("span", { className: "bt-fail-dot", "aria-hidden": true }),
-      (0, import_react40.createElement)("span", { className: "bt-fail-text" }, message || t("This view could not be shown.")),
-      typeof onRetry === "function" ? (0, import_react40.createElement)("button", {
+      (0, import_react40.createElement)("span", { className: "bt-fail-text" }, message || t("This view could not be shown."))
+    ),
+    typeof onRetry === "function" ? (0, import_react40.createElement)(
+      "div",
+      { className: "bt-fail-actions" },
+      (0, import_react40.createElement)("button", {
         type: "button",
         className: "bt-soft bt-soft-sm bt-card-error-retry",
         onClick: onRetry
-      }, t("Retry")) : null
-    )
+      }, t("Retry"))
+    ) : null
   );
 }
 function reportCardError(name, error, actions, componentStack = "") {
