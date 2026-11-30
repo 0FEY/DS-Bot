@@ -1692,7 +1692,8 @@ export function install(rt) {
     const handle = writableDb()
     if (handle === null) return
     const work = handle.getWork(parentWorkId)
-    if (work === undefined || (!isCallerWork(work) && !isCallWork(work)) || work.status !== 'waiting') return
+    if (work === undefined || (!isCallerWork(work) && !isCallWork(work))) return
+    if (work.status !== 'waiting' && !(work.status === 'queued' && roomClarification(parentWorkId, 'answer') !== undefined)) return
     const parked = turnEndParkedCallers.get(parentWorkId) ?? {}
     turnEndParkedCallers.delete(parentWorkId)
     if (openChildWaitsOf(parentWorkId).length > 0 || handle.listWaits({ workId: parentWorkId, status: 'open' }).length > 0) return
@@ -2009,22 +2010,26 @@ export function install(rt) {
       }
       return { wokenCount: 0, usedFirstPost: false }
     }
-    if (stopped || !parentWorkId || (!parentWoken && !parentSatisfiedWhileRunning)) {
+    if (stopped || !parentWorkId) {
       return { wokenCount: 0, usedFirstPost: false }
     }
 
     const parentWork = handle.getWork(parentWorkId)
     if (!parentWork || TERMINAL_STATUSES.has(parentWork.status)) return { wokenCount: 0, usedFirstPost: false }
     const caller = rt.botOf(parentWork.botId ?? callerBotId)
+    // A synthesis wake acknowledges the result prefix, which can include the unread answer.
+    const answer = roomClarification(parentWorkId, 'answer')
+    if (answer !== undefined && caller !== undefined && room.members.includes(caller.id)) {
+      const ready = parentWork.status !== 'running' && !isHeldRoomStatus(parentWork.status)
+        && !hasPendingChildWork(parentWorkId)
+        && !handle.listWaits({ workId: parentWorkId, status: 'open' }).some(wait => wait.required)
+      if (ready) await wakeRoomClarification(parentWorkId, 'answer', answer)
+      return { wokenCount: ready ? 1 : 0, usedFirstPost: false }
+    }
+    if (!parentWoken && !parentSatisfiedWhileRunning) return { wokenCount: 0, usedFirstPost: false }
     const wake = wakeSnapshotOfParent(parentWorkId)
     const inRound = round !== undefined && !round.closed
     const isNestedUpstream = isCallWork(parentWork)
-
-    // A synthesis wake acknowledges the result prefix, which can include the unread answer.
-    if (caller !== undefined && room.members.includes(caller.id) && roomClarification(parentWorkId, 'answer') !== undefined) {
-      if (parentWoken) await wakeRoomClarification(parentWorkId, 'answer')
-      return { wokenCount: parentWoken ? 1 : 0, usedFirstPost: false }
-    }
 
     // Fast child finished while its nested parent is STILL running Turn 1:
     // - Inside an active round, queue the resumed Turn 2 slot right away (held by `startable` until Turn 1 finishes).
@@ -2521,13 +2526,14 @@ export function install(rt) {
         const liveBusy = (memberSession !== undefined && (rt.live.get(memberSession)?.turn !== undefined || rt.hasSubagents?.(memberSession) === true || rt.waitsForApproval?.(memberSession) === true))
           || rt.hasRoomTasks?.(room.id, work.botId) === true
         if (liveBusy || adoptedRoomMonitors.has(work.workId) || wokenThisPass.has(work.workId)) continue
+        const answer = roomClarification(work.workId, 'answer')
         const unreadBeforeProbe = unreadChildResultsOf(work.workId)
-        if (openChildWaitsOf(work.workId).length === 0 && unreadBeforeProbe.length > 0) {
+        if (answer === undefined && openChildWaitsOf(work.workId).length === 0 && unreadBeforeProbe.length > 0) {
           wokenThisPass.add(work.workId)
           await resumeParentWithUnreadResults(room, member, work, { unreadResults: unreadBeforeProbe })
           continue
         }
-        if (activeInRoom(room, work.botId)) continue
+        if (answer === undefined && activeInRoom(room, work.botId)) continue
         const sessionId = memberSession
         const query = work.activeDeliveryKey
           ? { idempotencyKey: work.activeDeliveryKey }
@@ -2559,6 +2565,11 @@ export function install(rt) {
         // key/turn because it is waiting on its children or ready to run its synthesis turn.
         if (openChildWaitsOf(work.workId).length > 0) {
           if (work.status === 'running') handle.parkWaiting(work.workId)
+          continue
+        }
+        if (answer !== undefined) {
+          wokenThisPass.add(work.workId)
+          await resumeRoomClarificationAnswer(work.workId)
           continue
         }
         const unreadResults = unreadChildResultsOf(work.workId)
