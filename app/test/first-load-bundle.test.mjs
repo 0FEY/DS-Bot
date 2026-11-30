@@ -31,6 +31,7 @@ function ensureFreshDist() {
       join(appDir, 'ui/index.html'),
       join(appDir, 'ui/src'),
       join(repoDir, 'ds-bot/src/client'),
+      join(repoDir, 'ds-bot/src/shared'),
     ]
     stale = inputs.some(input => existsSync(input) && newestMtimeMs(input) > builtAt)
   }
@@ -66,9 +67,10 @@ test('desktop first-load eager bundle excludes non-English locales, xterm, and o
   }
 
   // Verify the eager JS source text itself does not inline non-English locale dictionaries or xterm.
+  // Use full UI translation prompts rather than short product terms that can also appear in release notes.
   let eagerCode = ''
   for (const file of eagerJs) eagerCode += readFileSync(join(distDir, file), 'utf8')
-  assert.doesNotMatch(eagerCode, /自动审批/, 'zh dictionary must not be inlined in eager JS')
+  assert.doesNotMatch(eagerCode, /切换到自动审批？/, 'zh dictionary must not be inlined in eager JS')
   assert.doesNotMatch(eagerCode, /自動審批/, 'zh-TW dictionary must not be inlined in eager JS')
   assert.doesNotMatch(eagerCode, /自動レビュー|自動承認/, 'ja dictionary must not be inlined in eager JS')
   assert.doesNotMatch(eagerCode, /자동 검토/, 'ko dictionary must not be inlined in eager JS')
@@ -82,4 +84,6 @@ test('desktop first-load eager bundle excludes non-English locales, xterm, and o
   for (const prefix of ['zh-', 'ja-', 'ko-', 'es-', 'fr-', 'de-', 'vendor-xterm-', 'workspace-terminal-', 'settings-', 'usage-page-', 'providers-page-', 'plugins-page-']) {
     assert.ok(allAssets.some(name => name.startsWith(prefix) && name.endsWith('.js')), `expected lazy chunk starting with ${prefix}`)
   }
+  const zhChunk = allAssets.find(name => name.startsWith('zh-') && !name.startsWith('zh-tw-') && name.endsWith('.js'))
+  assert.match(readFileSync(join(distDir, 'assets', zhChunk), 'utf8'), /切换到自动审批？/, 'zh canary must exist in lazy zh chunk')
 })
