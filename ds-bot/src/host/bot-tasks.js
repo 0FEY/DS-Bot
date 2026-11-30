@@ -31,6 +31,7 @@ const MAX_SETTLED_TASKS = 50
 const MAX_REPLACED_IDS = 1000
 const PEER_BUSY_WAIT_MS = 5000
 const TASK_FORK_MAX_RATIO = 0.6
+const INTERRUPTED_TASK_NOTE = 'DeepSeek Harness restarted while this background task was waiting on an in-memory background command or pending step, so it did not finish. Tell the user or start a new task if needed.'
 
 const oneLine = (text, max) => String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
 // Keep only session anchors for read_own_chat history lookups; omit multi-KB segment.note
@@ -880,7 +881,7 @@ export function install(rt) {
     })
   }
 
-  const lastReplyOf = (session, workDir) => {
+  const lastReplyOf = (session, workDir, { includeCutoff = false } = {}) => {
     const all = session?.snapshotEvents?.() ?? []
     const inherited = Number.isInteger(session?.inheritedEventCount) && session.inheritedEventCount > 0 ? session.inheritedEventCount : 0
     const events = inherited > 0 ? all.slice(inherited) : all
@@ -893,7 +894,9 @@ export function install(rt) {
       const text = textOf(event.data?.message?.content ?? []).trim()
       if (text !== '') replies.push(folder ? absoluteLinks(text, folder) : text)
     }
-    return replies.join('\n\n').trim()
+    const reply = replies.join('\n\n').trim()
+    const end = includeCutoff ? slice.findLast(event => event.type === 'turn/end') : undefined
+    return end?.data?.reason?.kind === 'max-tokens' ? cutOffText(reply) : reply
   }
 
   const statusOf = (task) => {
@@ -994,7 +997,7 @@ export function install(rt) {
             body = `This background task failed: ${task.error ?? 'unknown error'}.${fullText ? `\n\nLast output:\n${fullText.slice(0, REPORT_MAX)}` : ''}`
           } else if (outcome === 'interrupted') {
             note = `"${task.title}" (${task.id}) interrupted by restart`
-            body = 'DeepSeek Harness restarted while this background task was waiting on an in-memory background command or pending step, so it did not finish. Tell the user or start a new task if needed.'
+            body = INTERRUPTED_TASK_NOTE
           } else {
             note = `"${task.title}" (${task.id}) stopped`
             body = task.error ? `Stopped: ${task.error}` : 'This background task was stopped.'
@@ -4029,14 +4032,20 @@ export function install(rt) {
       const task = scope === undefined ? undefined : findTask(scope.bot, ref, scope.roomId)
       if (task === undefined) return 'No such task of yours. See task_list.'
       const settled = !isActiveTask(task)
-      const header = `${task.id} · ${task.title} · ${statusOf(task)}`
+      const status = statusOf(task)
+      const header = `${task.id} · ${task.title} · ${status}`
       const saved = readReportFile(task.reportFile)
       let report = saved
       if (report === undefined) {
         const agent = ctx.get('agents')?.get(task.sessionId) ?? await rt.resolveAgent(task.sessionId).catch(() => undefined)
-        if (agent !== undefined) report = lastReplyOf(agent.session, task.workDir) || undefined
+        if (agent !== undefined) report = lastReplyOf(agent.session, task.workDir, { includeCutoff: status === 'completed' }) || undefined
       }
       if (settled && (report !== undefined || !task.summary)) await consumeTaskReport(task, exec.agent)
+      const diagnostic = status === 'failed' ? `Error: ${task.error ?? 'unknown error'}`
+        : status === 'interrupted' ? INTERRUPTED_TASK_NOTE
+        : status === 'stopped' ? (task.error ? `Stopped: ${task.error}` : 'This background task was stopped.')
+        : undefined
+      if (diagnostic !== undefined) return [header, diagnostic, report || task.summary].filter(Boolean).join('\n\n')
       if (report !== undefined) return `${header}\n\n${report}`
       if (task.summary) return `${header}\n\n${task.summary}`
       if (task.error) return `${header}\n\nError: ${task.error}`
