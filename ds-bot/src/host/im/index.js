@@ -2550,19 +2550,39 @@ export function install(rt) {
     while (launchOrigins.size > LAUNCH_ORIGINS_MAX) launchOrigins.delete(launchOrigins.keys().next().value)
   }
   const forgetLaunchOrigin = (kind, id) => launchOrigins.delete(`${kind}:${id}`)
-  const ownsNotice = (sessionId, message) => {
-    if (rt.groupOwners.has(sessionId)) return false
-    const work = turnWork.get(sessionId)
+  // The job or child a settlement notice names: `tool-jobs` notices lead with
+  // `background job <jobId>` (the truncated fallback carries no id), subagent
+  // notices name the child as their sender.
+  const noticeIdentity = (message) => {
     const source = message?.source
-    let launch
     if (source?.kind === 'tool-jobs') {
       const text = message.content?.[0]?.text
-      const jobId = typeof text === 'string' ? /^background job (\S+)(?=\s|$)/.exec(text)?.[1] : undefined
-      launch = work?.jobs.get(jobId)
-    } else if (source?.kind === 'subagent-settled') {
-      launch = work?.children.get(source.senderSessionId)
+      const id = typeof text === 'string' ? /^background job (\S+)(?=\s|$)/.exec(text)?.[1] : undefined
+      return { kind: 'job', id }
     }
+    if (source?.kind === 'subagent-settled') return { kind: 'child', id: source.senderSessionId }
+    return { kind: undefined, id: undefined }
+  }
+  const ownsNotice = (sessionId, message) => {
+    if (rt.groupOwners.has(sessionId)) return false
+    const { kind, id } = noticeIdentity(message)
+    const launch = kind === 'job' ? turnWork.get(sessionId)?.jobs.get(id)
+      : kind === 'child' ? turnWork.get(sessionId)?.children.get(id)
+        : undefined
     return sameImOrigin(launch, origins.get(sessionId)) && originOf(sessionId) !== undefined
+  }
+  // Every settlement notice is one-shot: the first one that names a launch consumes
+  // its same-turn ownership whether the turn can claim it or not. A continuable
+  // subagent resumed afterwards — by any chat or by non-IM input, which the parent
+  // Session never records — must never inherit the first launch's chat for the work
+  // that resume gave it, and nothing may migrate a spent launch past turn/end.
+  const consumeNoticeLaunch = (sessionId, message) => {
+    const { kind, id } = noticeIdentity(message)
+    if (id === undefined) return
+    const work = turnWork.get(sessionId)
+    if (work === undefined) return
+    if (kind === 'job') work.jobs.delete(id)
+    else if (kind === 'child') work.children.delete(id)
   }
   // Shared saved-origin restoration for background task reports and IM dispatch returns
   // (`reply` / `report`). Never lets an async return retroactively claim a turn that began
@@ -2625,16 +2645,7 @@ export function install(rt) {
   // inside this turn, and a later settlement is a different notice with no
   // recorded launch basis, which must fail closed.
   const restoreLateNoticeOrigin = (sessionId, message) => {
-    const source = message?.source
-    let kind, id
-    if (source?.kind === 'tool-jobs') {
-      const text = message.content?.[0]?.text
-      id = typeof text === 'string' ? /^background job (\S+)(?=\s|$)/.exec(text)?.[1] : undefined
-      kind = 'job'
-    } else if (source?.kind === 'subagent-settled') {
-      id = source.senderSessionId
-      kind = 'child'
-    }
+    const { kind, id } = noticeIdentity(message)
     if (id === undefined) return false
     const key = `${kind}:${id}`
     const record = launchOrigins.get(key)
@@ -2720,8 +2731,10 @@ export function install(rt) {
     }
     // A job whose owner or the whole service is being torn down never reports a
     // completion notice (`deliverSettlement` skips `teardown` settlements), so its
-    // carried launch record is dead weight the moment it settles.
+    // launch record is dead weight the moment it settles — whether it is still a
+    // same-turn fact waiting to migrate or already a carried cross-turn one.
     if (event.type === 'job/settled' && event.data?.cause === 'teardown' && typeof event.data.jobId === 'string') {
+      turnWork.get(session.id)?.jobs.delete(event.data.jobId)
       forgetLaunchOrigin('job', event.data.jobId)
     }
     // Catalog entries are emitted on child creation, not when an existing child resumes.
@@ -2760,7 +2773,9 @@ export function install(rt) {
         }
         if (typeof rpcId === 'string' && rpcId.startsWith('api:') && !origins.has(session.id)) apiOrigins.add(session.id)
         if (source?.kind === 'tool-jobs' || source?.kind === 'subagent-settled') {
-          if (!ownsNotice(session.id, event.data) && !restoreLateNoticeOrigin(session.id, event.data)) {
+          const owned = ownsNotice(session.id, event.data)
+          consumeNoticeLaunch(session.id, event.data)
+          if (!owned && !restoreLateNoticeOrigin(session.id, event.data)) {
             dropOrigin(session.id)
             const member = rt.groupOwners.get(session.id)
             if (member !== undefined) {
@@ -2842,7 +2857,10 @@ export function install(rt) {
       // non-IM input. Entries are only carried while the turn's final live origin
       // still names the same chat they captured; a reset-and-reclaimed turn (or a
       // foreground handed off to a background task, which clears the live origin
-      // mid-turn) keeps nothing.
+      // mid-turn) keeps nothing. Work whose settlement notice already arrived —
+      // consumed when the notice was handled — is no longer here to migrate, so a
+      // continuable subagent resumed by another chat or by non-IM input can never
+      // settle a second time into the first launch's chat.
       const done = turnWork.get(session.id)
       const finalOrigin = origins.get(session.id)
       if (done !== undefined && !mixed.has(session.id) && !nonImTurn.has(session.id) && finalOrigin !== undefined) {

@@ -598,6 +598,94 @@ test('reply origin: #2033 rebinding the chat after the launch stops the late del
   assert.deepEqual(s.fake.sent, [], 'a chat now pointing elsewhere gets no late result')
 })
 
+// SECURITY REGRESSION (cross-context leak): a continuable subagent that settles
+// inside its launching IM turn consumes its launch fact with that notice. If any
+// later input — Web/Desktop or another IM chat — resumes it, its second settlement
+// notice must fail closed instead of leaking the resumed work into the first chat.
+for (const resume of ['web', 'chat-b']) {
+  test(`reply origin: #2033 a subagent resumed by ${resume === 'web' ? 'non-IM input' : 'another IM chat'} after settling in-turn never leaks its second settlement`, async (t) => {
+    const s = await start()
+    t.after(s.stop)
+    const { one } = await pairedConn(s)
+    one.paired.push({ id: 'u2', name: 'U2', at: 1 })
+    await s.rt.save()
+
+    await dm(s, 'u1', 'Delegate a review')
+    s.imTurn('a')
+    s.emitEvent('a', 'subagent/catalog', { version: 3, childId: 'sub-resumed', mode: 'continuable', childCreatedAt: 1, label: 'Review', name: 'review-1' })
+    s.emitEvent('a', 'user/message', childNotice('sub-resumed', 'Background subagent review-1 finished and will do no further work unless you send it more.'))
+    reply(s, 'The review is done')
+    endTurn(s, 1)
+    await s.flush()
+    assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'The review is done']],
+      'the first settlement inside the IM turn is delivered to its chat')
+
+    // The resume carries no catalog event, so nothing re-arms the launch: the second
+    // settlement notice must fail closed wherever it lands.
+    if (resume === 'web') {
+      s.emitEvent('a', 'turn/start', { turn: 2 })
+      s.emitEvent('a', 'user/message', { source: { kind: 'web' }, content: [{ type: 'text', text: 'private follow-up for the reviewer' }] })
+      endTurn(s, 2)
+      noticeTurn(s, childNotice('sub-resumed', 'resumed private findings'), 3, { text: 'resumed private findings' })
+    } else {
+      await dm(s, 'u2', 'follow up with the reviewer')
+      s.imTurn('a')
+      endTurn(s, 2)
+      noticeTurn(s, childNotice('sub-resumed', 'resumed private findings'), 3, { text: 'resumed private findings' })
+    }
+    await s.flush()
+    assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'The review is done']],
+      'the second settlement must not reach the first launch chat (or any chat)')
+  })
+}
+
+// The same consumption applies to jobs: a settlement notice delivered inside its
+// launching turn spends the one-shot ownership, so nothing migrates at turn/end
+// and even a replayed duplicate in a later clean turn fails closed.
+test('reply origin: #2033 a job settled inside its IM turn leaves nothing to migrate or replay', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedConn(s)
+  await dm(s, 'u1', 'Run a background job')
+  s.imTurn('a')
+  s.emitEvent('a', 'job/registered', { jobId: 'bash-in-turn', owner: 'a' })
+  const notice = jobNotice('bash-in-turn')
+  s.emitEvent('a', 'user/message', notice)
+  reply(s, 'Job done')
+  endTurn(s, 1)
+  await s.flush()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'Job done']])
+
+  s.emitEvent('a', 'turn/start', { turn: 2 })
+  s.emitEvent('a', 'user/message', notice)
+  reply(s, 'replayed settlement')
+  endTurn(s, 2)
+  await s.flush()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'Job done']],
+    'a replayed notice for an already-consumed job must fail closed')
+})
+
+// A job torn down before its launching turn ends never reports a notice at all,
+// so its same-turn launch fact must die with the teardown instead of migrating.
+test('reply origin: #2033 a same-turn teardown settlement leaves no launch record to migrate', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedConn(s)
+  await dm(s, 'u1', 'Start a background job')
+  s.imTurn('a')
+  s.emitEvent('a', 'job/registered', { jobId: 'bash-torn-early', owner: 'a' })
+  s.emitEvent('a', 'job/settled', { jobId: 'bash-torn-early', owner: 'a', kind: 'bash', label: 'Calculate', startedAt: 1, finishedAt: 2, status: 'failed', cause: 'teardown', producerReported: false })
+  reply(s, 'Started')
+  endTurn(s, 1)
+  await s.flush()
+  assert.deepEqual(s.fake.sent.map(entry => entry.text), ['Started'])
+
+  noticeTurn(s, jobNotice('bash-torn-early'), 2)
+  await s.flush()
+  assert.deepEqual(s.fake.sent.map(entry => entry.text), ['Started'],
+    'a job torn down inside its turn must not migrate a launch origin')
+})
+
 // A settlement the jobs pipeline would never report (teardown) drops its carried
 // record at once, so even a synthetic late notice cannot revive it.
 test('reply origin: #2033 a teardown settlement consumes the carried launch record', async (t) => {
