@@ -5163,11 +5163,21 @@ export function install(rt) {
     }
   }
 
-  const forgetSessionParts = (sessionId) => {
+  const PERMANENT_RETIRE_REASONS = new Set(['part-switched', 'task-archived', 'task-pruned'])
+  const forgetSessionParts = (sessionId, { reason } = {}) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
     contextRuntime.forget(sessionId)
     rt.forgetCacheAffinity?.(sessionId)
-    rt.forgetLocalAgentSession?.(sessionId)
+    // Only permanent Bot/task retirements or full Agent disposal delete the persisted CLI
+    // thread binding; restorable archives (e.g. Classic chats or deleted Bots) close the
+    // live CLI process without dropping the saved thread binding so restore keeps continuity.
+    let cliClose
+    if (reason === undefined || PERMANENT_RETIRE_REASONS.has(reason)) {
+      cliClose = rt.closeLocalAgentSession?.(sessionId, 'session forgotten')
+      rt.forgetLocalAgentSession?.(sessionId)
+    } else {
+      cliClose = rt.closeLocalAgentSession?.(sessionId, 'session archived')
+    }
     rt.forgetChatIndexSession?.(sessionId)
     condensedUnmeasured.delete(sessionId)
     cutOffs.delete(sessionId)
@@ -5182,12 +5192,13 @@ export function install(rt) {
     clearTimeout(engineWakes.get(sessionId))
     engineWakes.delete(sessionId)
     autoSwitchChains.delete(sessionId)
+    return cliClose
   }
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id
     if (id !== undefined && !rt.isBotSession?.(id) && rt.roomOf?.(id) === undefined) forgetSessionParts(id)
   })
-  rt.onSessionReleased?.(forgetSessionParts)
+  rt.onSessionReleased?.((sessionId, info) => forgetSessionParts(sessionId, info))
 
   // User-initiated recovery escape hatch for continuous unrecoverable context overflow
   // when automatic part switching cannot make room (L6): starts a clean bare part

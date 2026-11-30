@@ -711,3 +711,46 @@ test('part switch releases the old Session only after archiveSession succeeds an
   assert.deepEqual(ok.state().closedCards.b, { 'c-1': { ok: true } })
   assert.deepEqual(ok.state().exchangeTurns.b, [1])
 })
+
+test('archiving a Classic chat closes its live CLI handle without deleting the saved CLI thread binding', async (t) => {
+  const host = await start({
+    services: cutOffServices,
+    state: { ...TEAM },
+  })
+  t.after(host.stop)
+
+  const closed = []
+  const forgotten = []
+  let finishClose
+  const closeGate = new Promise(resolve => { finishClose = resolve })
+  rt.closeLocalAgentSession = async (sessionId, reason) => {
+    closed.push({ sessionId, reason })
+    if (sessionId === 'classic-cli') await closeGate
+  }
+  rt.forgetLocalAgentSession = (sessionId) => {
+    forgotten.push(sessionId)
+    return true
+  }
+
+  // 1. Restorable archive of a Classic chat closes the CLI process (tracked in release barrier)
+  //    without calling forgetLocalAgentSession so CLI thread continuity survives restore.
+  host.ctx.emit('workspace/session-archived', { sessionId: 'classic-cli' })
+  assert.deepEqual(closed, [{ sessionId: 'classic-cli', reason: 'session archived' }])
+  assert.deepEqual(forgotten, [], 'archiving a Classic chat must not delete its saved CLI thread binding')
+
+  let unarchiveSettled = false
+  const unarchiveListeners = host.ctx.listeners.get('workspace/session-unarchiving') ?? []
+  const pUnarchive = Promise.all(unarchiveListeners.map(fn => fn({ sessionId: 'classic-cli' }))).then(() => {
+    unarchiveSettled = true
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(unarchiveSettled, false, 'workspace/session-unarchiving must wait for closeLocalAgentSession to finish')
+  finishClose()
+  await pUnarchive
+  assert.equal(unarchiveSettled, true)
+
+  // 2. Permanent retirement (part-switched / task-archived) deletes the binding as well.
+  rt.releaseSession('retired-part', { reason: 'part-switched' })
+  await rt.awaitSessionRelease('retired-part')
+  assert.deepEqual(forgotten, ['retired-part'])
+})

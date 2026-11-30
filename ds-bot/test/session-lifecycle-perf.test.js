@@ -566,6 +566,15 @@ test('bot-code-mode disposes native fallback fiber when an archived Agent is rel
   assert.equal(fallbackExecutorDisposed, true, 'fallback executor must be disposed on archive release')
   assert.equal(fallbackFiberDisposed, true, 'fallback fiber must be disposed on archive release')
   assert.equal(executors.has(fakeAgent), false)
+
+  // Restore the deleted Bot's chat in Classic mode (still the same live Agent, not a Bot session):
+  // `workspace/session-unarchiving` must restore a working native executor so tools can execute again.
+  root.provide('agents', {
+    get: id => (id === 'cm-old' ? fakeAgent : undefined),
+    list: () => [fakeAgent],
+  })
+  await root.parallel('workspace/session-unarchiving', { sessionId: 'cm-old' })
+  assert.equal(toolsService.selectExecutor(fakeAgent), fakeFallbackExec, 'restored non-Bot live Agent must regain native executor on unarchive')
 })
 
 test('session-lifecycle tracks async teardown barrier and drains it during workspace/session-unarchiving', async (t) => {
