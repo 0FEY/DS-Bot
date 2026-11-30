@@ -566,54 +566,106 @@ export function UsagePage({ roster, actions, focusId }) {
   const [picking, setPicking] = useState(false)
   const [by, setBy] = useState('bot')
   const [editingColors, setEditingColors] = useState(false)
-  const [draftColors, setDraftColors] = useState(null)
-  const colorSaveTimers = useRef(new Map())
+  const [colorRev, setColorRev] = useState(0)
+  const colorPending = useRef({ reset: false, patch: new Map() })
+  const colorInFlight = useRef(null)
+  const colorConfirmed = useRef(null)
+  const colorTimer = useRef(null)
+  const unmounted = useRef(false)
+  const actionsRef = useRef(actions)
+  actionsRef.current = actions
   const tabs = useRef(null)
   const focus = focusOf(focusId)
   const readOnly = Boolean(roster?.readOnly)
   const canEditColors = !readOnly && typeof actions?.setPrefs === 'function'
-  useEscape(() => setEditingColors(false), editingColors, { priority: ESCAPE_PRIORITY.MENU })
+  const showColorEditor = editingColors && canEditColors
+  useEscape(() => setEditingColors(false), showColorEditor, { priority: ESCAPE_PRIORITY.MENU })
   useEffect(() => {
     setEditingColors(false)
   }, [focusId])
-  useEffect(() => () => {
-    for (const timer of colorSaveTimers.current.values()) clearTimeout(timer)
-    colorSaveTimers.current.clear()
-  }, [])
   const savedModelColors = roster?.prefs?.usageModelColors
+  const prevSavedColors = useRef(savedModelColors)
+  if (prevSavedColors.current !== savedModelColors) {
+    prevSavedColors.current = savedModelColors
+    colorConfirmed.current = null
+  }
+  const hasPendingColors = () => colorPending.current.reset || colorPending.current.patch.size > 0
+  const flushModelColors = () => {
+    if (colorTimer.current) {
+      clearTimeout(colorTimer.current)
+      colorTimer.current = null
+    }
+    if (colorInFlight.current || !hasPendingColors()) return
+    const setPrefsFn = actionsRef.current?.setPrefs
+    if (typeof setPrefsFn !== 'function') return
+    const job = { reset: colorPending.current.reset, patch: new Map(colorPending.current.patch) }
+    colorPending.current = { reset: false, patch: new Map() }
+    colorInFlight.current = job
+    const run = async () => {
+      if (job.reset) await setPrefsFn({ usageModelColors: null })
+      if (job.patch.size > 0) await setPrefsFn({ usageModelColors: Object.fromEntries(job.patch) })
+    }
+    void run().then(() => {
+      const prev = colorConfirmed.current ?? { reset: false, patch: new Map() }
+      const next = job.reset ? { reset: true, patch: new Map() } : { reset: prev.reset, patch: new Map(prev.patch) }
+      for (const [k, v] of job.patch) next.patch.set(k, v)
+      colorConfirmed.current = next
+    }, (failure) => {
+      if (!unmounted.current) setError(failure?.message ?? String(failure))
+    }).finally(() => {
+      colorInFlight.current = null
+      if (!unmounted.current) setColorRev(n => n + 1)
+      if (!colorTimer.current && hasPendingColors()) flushModelColors()
+    })
+  }
+  useEffect(() => {
+    unmounted.current = false
+    return () => {
+      unmounted.current = true
+      if (colorTimer.current || hasPendingColors()) flushModelColors()
+    }
+  }, [])
   const modelColors = useMemo(() => {
-    const out = { ...(savedModelColors ?? {}) }
-    if (draftColors) {
-      for (const [key, value] of Object.entries(draftColors)) {
-        if (value === null) delete out[key]
-        else out[key] = value
+    const out = Object.create(null)
+    if (savedModelColors && typeof savedModelColors === 'object' && !Array.isArray(savedModelColors)) {
+      for (const [k, v] of Object.entries(savedModelColors)) out[k] = v
+    }
+    const apply = (overlay) => {
+      if (!overlay) return
+      if (overlay.reset) {
+        for (const k of Object.keys(out)) delete out[k]
+      }
+      for (const [k, v] of overlay.patch) {
+        if (v === null) delete out[k]
+        else out[k] = v
       }
     }
+    apply(colorConfirmed.current)
+    apply(colorInFlight.current)
+    apply(colorPending.current)
     return out
-  }, [savedModelColors, draftColors])
-  useEffect(() => {
-    setDraftColors(null)
-  }, [savedModelColors])
+  }, [savedModelColors, colorRev])
   const setModelColor = (modelKey, color, { debounce = false } = {}) => {
     if (!canEditColors) return
     const next = color || null
-    setDraftColors(prev => ({ ...(prev ?? {}), [modelKey]: next }))
-    const prevTimer = colorSaveTimers.current.get(modelKey)
-    if (prevTimer) clearTimeout(prevTimer)
-    const commit = () => {
-      colorSaveTimers.current.delete(modelKey)
-      void Promise.resolve(actions.setPrefs({ usageModelColors: { [modelKey]: next } })).catch(() => {})
+    colorPending.current.patch.set(modelKey, next)
+    setColorRev(n => n + 1)
+    if (colorTimer.current) {
+      clearTimeout(colorTimer.current)
+      colorTimer.current = null
     }
-    if (debounce) colorSaveTimers.current.set(modelKey, setTimeout(commit, 160))
-    else commit()
+    if (debounce) colorTimer.current = setTimeout(flushModelColors, 160)
+    else flushModelColors()
   }
   const resetModelColors = () => {
     if (!canEditColors) return
-    for (const timer of colorSaveTimers.current.values()) clearTimeout(timer)
-    colorSaveTimers.current.clear()
-    const cleared = Object.fromEntries(Object.keys(modelColors).map(key => [key, null]))
-    setDraftColors(cleared)
-    void Promise.resolve(actions.setPrefs({ usageModelColors: null })).catch(() => {})
+    if (colorTimer.current) {
+      clearTimeout(colorTimer.current)
+      colorTimer.current = null
+    }
+    colorPending.current = { reset: true, patch: new Map() }
+    setColorRev(n => n + 1)
+    flushModelColors()
   }
   useEffect(() => {
     let stopped = false
@@ -777,8 +829,8 @@ export function UsagePage({ roster, actions, focusId }) {
   const modelRow = ([at, sum], index) => h(Row, {
     key: `m${at}`, kind: 'model', glyph: models[at].glyph(32), name: models[at].name, sub: models[at].sub, sum, whole, index,
     fill: face ? soften(face.paint, 0.8) : fillOf.get(`m${at}`) ?? soften(models[at].paint),
-    onClick: editingColors ? undefined : () => pick({ kind: 'model', key: view.models[at].key }),
-    extra: editingColors ? h(ModelColorSwatches, {
+    onClick: showColorEditor ? undefined : () => pick({ kind: 'model', key: view.models[at].key }),
+    extra: showColorEditor ? h(ModelColorSwatches, {
       value: models[at].custom,
       defaultInk: models[at].defaultInk,
       onPick: (color, opts) => setModelColor(view.models[at].key, color, opts),
@@ -786,7 +838,7 @@ export function UsagePage({ roster, actions, focusId }) {
   })
   const hasCustomModelColors = Object.keys(modelColors).length > 0
   const modelCardAside = count => (canEditColors && count > 0 ? h('div', { className: 'bt-us-card-tools' },
-    editingColors && hasCustomModelColors
+    showColorEditor && hasCustomModelColors
       ? h('button', { type: 'button', className: 'bt-us-card-reset', onClick: resetModelColors }, t('Reset'))
       : null,
     h('button', {
@@ -794,7 +846,7 @@ export function UsagePage({ roster, actions, focusId }) {
       className: 'bt-us-card-btn',
       title: t('Model colors'),
       'aria-label': t('Model colors'),
-      'aria-pressed': editingColors,
+      'aria-pressed': showColorEditor,
       onClick: () => setEditingColors(open => !open),
     }, h(PaletteIcon))) : null)
   const nothing = h('div', { className: 'bt-us-none' }, t('Nothing in this range.'))

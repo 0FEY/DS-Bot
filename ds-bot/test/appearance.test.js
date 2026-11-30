@@ -197,6 +197,10 @@ test('usageModelColors persists known inks and hex overrides, rejects invalid en
   // Single-key clear and full reset.
   assert.equal((await call('set-prefs', { usageModelColors: { 'custom/gpt-5': null } })).ok, true)
   assert.deepEqual((await call('state', {})).value.prefs.usageModelColors, { 'deepseek/deepseek-chat': 'rose' })
+  // Entry-count cap blocks unbounded payloads.
+  const oversized = Object.fromEntries(Array.from({ length: 501 }, (_, i) => [`m/model-${i}`, 'rose']))
+  assert.equal((await call('set-prefs', { usageModelColors: oversized })).ok, false)
+  assert.deepEqual((await call('state', {})).value.prefs.usageModelColors, { 'deepseek/deepseek-chat': 'rose' })
   assert.equal((await call('set-prefs', { usageModelColors: null })).ok, true)
   assert.equal((await call('state', {})).value.prefs.usageModelColors, undefined)
 })

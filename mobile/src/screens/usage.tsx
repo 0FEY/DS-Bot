@@ -236,8 +236,9 @@ export function TeamUsage({ navigation }: any) {
   const modelSeries: Series[] = (view?.models ?? []).map((model, id) => {
     const name = model.name || model.model || t('Unknown model')
     const logoId = matchProviderId({ provider: model.provider, providerName: model.providerName, model: model.model, name, prefer: 'model' })
-    const custom = team?.prefs?.usageModelColors?.[model.key]
-    const color = custom && /^#[0-9a-f]{6}$/i.test(custom) ? custom : inkColor(custom ?? MODEL_INKS[id % MODEL_INKS.length], dark)
+    const savedColors = team?.prefs?.usageModelColors
+    const custom = savedColors && Object.hasOwn(savedColors, model.key) ? savedColors[model.key] : undefined
+    const color = inkColor(custom, dark, MODEL_INKS[id % MODEL_INKS.length])
     return {
       id,
       name,

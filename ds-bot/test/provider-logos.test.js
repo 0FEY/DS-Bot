@@ -28,10 +28,17 @@ test('every registered provider logo resolves to a valid SVG or data-URI image s
       assert.equal(xml.includes('currentColor'), false, `currentColor should resolve to ink in ${id}`)
     } else if (spec.kind === 'image') {
       assert.match(spec.src, /^data:image\/png;base64,/, `expected png data URI for ${id}`)
+      if (spec.darkSrc !== undefined) {
+        assert.match(spec.darkSrc, /^data:image\/png;base64,/, `expected dark png data URI for ${id}`)
+      }
     } else {
       assert.fail(`unexpected spec kind ${spec.kind} for ${id}`)
     }
   }
+  // Prototype properties must never resolve as logo specs.
+  assert.equal(providerLogoSpec('toString'), null)
+  assert.equal(providerLogoSpec('constructor'), null)
+  assert.equal(providerLogoSpec('__proto__'), null)
 })
 
 test('matchProviderId distinguishes provider-first (Providers page) vs model-first (Usage page)', () => {
@@ -83,6 +90,12 @@ test('matchProviderId distinguishes provider-first (Providers page) vs model-fir
   assert.equal(matchProviderId({ provider: 'my-relay', model: 'gemini2.5-pro', prefer: 'model' }), 'google')
   assert.equal(matchProviderId({ provider: 'my-relay', model: 'x-ai/grok3', prefer: 'model' }), 'xai')
   assert.equal(matchProviderId({ provider: 'my-relay', model: 'glm4.5-flash', prefer: 'model' }), 'zhipu')
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'yi-34b-chat', prefer: 'model' }), 'yi')
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'o3', name: 'o3 high', prefer: 'model' }), 'openai')
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'command-r7b-12-2024', prefer: 'model' }), 'cohere')
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'kimi_k2', prefer: 'model' }), 'kimi')
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'llama_3_70b', prefer: 'model' }), 'meta')
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'metadata-v1', prefer: 'model' }), null)
   assert.equal(matchProviderId({ provider: 'my-local-lab', model: 'tiny-custom-7b', prefer: 'model' }), null)
 })
 
@@ -145,13 +158,18 @@ test('UsagePage renders model-family logos on neutral tiles and preserves monogr
       ['2026-11-29 11', 0, 2, 0, 1000, 0, 0, 200, 1],
     ],
   }
+  // Serialize overlapping edits + Reset and flush debounced custom hex on unmount.
+  const inflight = []
   const savedCalls = []
   const actions = {
     usage: async () => view,
     openSettings: () => {},
-    setPrefs: async (patch) => { savedCalls.push(patch); return patch },
+    setPrefs: (patch) => {
+      savedCalls.push(patch)
+      return new Promise(resolve => inflight.push(() => resolve(patch)))
+    },
   }
-  const roster = { byId: { b1: { id: 'b1', name: 'Helper', color: 'deepseek' } }, roomsById: {}, prefs: {} }
+  let roster = { byId: { b1: { id: 'b1', name: 'Helper', color: 'deepseek' } }, roomsById: {}, prefs: {} }
 
   const draw = () => harness.render(harness.React.createElement(mod.exports.UsagePage, { roster, actions }))
   draw()
@@ -173,7 +191,7 @@ test('UsagePage renders model-family logos on neutral tiles and preserves monogr
   assert.equal(badges[2].props['data-provider'], undefined)
   assert.match(badges[2].props.style.background, /color-mix/)
 
-  // Palette button on Models card opens per-model swatches and persists via setPrefs.
+  // Palette button on Models card opens per-model swatches and serializes saves.
   const paletteBtn = collectNodes(tree, n => n.type === 'button' && n.props?.className === 'bt-us-card-btn')[0]
   assert.ok(paletteBtn, 'expected palette toggle button in Models card header')
   paletteBtn.props.onClick()
@@ -186,13 +204,38 @@ test('UsagePage renders model-family logos on neutral tiles and preserves monogr
   roseSwatch.props.onClick()
   tree = draw()
 
-  assert.deepEqual(savedCalls.at(-1), {
+  // First save is in flight; clicking Reset queues behind it instead of racing.
+  assert.equal(savedCalls.length, 1)
+  assert.deepEqual(savedCalls[0], {
     usageModelColors: { 'openrouter/anthropic/claude-sonnet-4-5': 'rose' },
   })
   const resetBtn = collectNodes(tree, n => n.type === 'button' && n.props?.className === 'bt-us-card-reset')[0]
   assert.ok(resetBtn, 'expected Reset button once a custom model color is chosen')
   resetBtn.props.onClick()
-  assert.deepEqual(savedCalls.at(-1), { usageModelColors: null })
+  assert.equal(savedCalls.length, 1, 'Reset waits for in-flight save before sending')
 
+  // Unrelated roster refresh while in-flight must not wipe pending Reset or cause duplicate sends.
+  roster = { ...roster, prefs: { usageModelColors: { 'openrouter/anthropic/claude-sonnet-4-5': 'rose' } } }
+  tree = draw()
+  assert.equal(collectNodes(tree, n => n.type === 'button' && n.props?.className === 'bt-us-card-reset').length, 0)
+
+  // Resolve in-flight save -> queued Reset flushes immediately.
+  inflight.shift()()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(savedCalls.length, 2)
+  assert.deepEqual(savedCalls[1], { usageModelColors: null })
+  inflight.shift()()
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  // Debounced custom hex input flushes on unmount instead of being dropped.
+  tree = draw()
+  const colorInput = collectNodes(tree, n => n.type === 'input' && n.props?.type === 'color')[0]
+  assert.ok(colorInput)
+  colorInput.props.onChange({ target: { value: '#12ab34' } })
+  assert.equal(savedCalls.length, 2, 'debounced change waits 160ms before sending')
   harness.unmount()
+  assert.equal(savedCalls.length, 3, 'unmount flushes pending debounced color change')
+  assert.deepEqual(savedCalls[2], {
+    usageModelColors: { 'openrouter/anthropic/claude-sonnet-4-5': '#12ab34' },
+  })
 })

@@ -67574,26 +67574,26 @@ var PRIVACY_CSS = `
 
 // src/client/provider-logo-data.js
 var MODEL_MATCHERS = [
-  ["deepseek", /\bdeepseek\b|deep[\s_-]?seek/i],
-  ["anthropic", /\banthropic\b|\bclaude|\b(?:sonnet|opus|haiku)[-_.\s]?\d/i],
-  ["openai", /\bopenai\b|\bchatgpt\b|\bcodex\b|(^|[/:\s_-])(gpt|o1|o3|o4)([-\d.]|$)/i],
-  ["google", /\bgoogle\b|\bgemini|\bvertex\b|\bgemma/i],
-  ["xai", /\bxai\b|\bx[.-]ai\b|\bgrok(?:\d|\b)|\bspacexai\b/i],
-  ["qwen", /(^|[/:\s_-])(?:qwen|qwq|qvq)|\bdashscope\b|\balibaba\b|\baliyun\b|\bbailian\b|\btongyi\b|阿里云|百炼|通义/i],
-  ["kimi", /\bmoonshot(?:ai)?\b|\bkimi(?:\d|\b)|月之暗面/i],
-  ["zhipu", /\bzhipu\b|\bbigmodel\b|\bchatglm|\bglm\b|(^|[/:\s_-])glm[-\d.]|\bz\.ai\b|\bzai\b|智谱/i],
-  ["minimax", /\bminimax|(^|[/:\s_-])abab\d/i],
-  ["mistral", /\b(?:mistral|codestral|mixtral|pixtral|devstral|magistral|ministral)/i],
-  ["meta", /\bmeta\b|\bllama(?:\d|\b)/i],
-  ["doubao", /\bdoubao|豆包/i],
-  ["seed", /\bbytedance\b|(?<![a-z])seed[-_\s]?\d/i],
-  ["xiaomi", /\bxiaomi\b|\bmimo(?:\d|\b)|小米/i],
-  ["stepfun", /\bstepfun\b|阶跃|(^|[/:\s_-])step-[\d.]/i],
-  ["hunyuan", /\bhunyuan|混元/i],
-  ["yi", /\b01[\s_-]?ai\b|\blingyi\b|零一万物|(^|[/:_\s-])yi-(?:\d|large|medium|spark|lightning|vision|coder|vl)\b/i],
-  ["cohere", /\bcohere\b|\bcommand[-\s]?[ra]\b/i],
-  ["devin", /\bdevin\b|\bcognition\b|(^|[/:\s_-])swe-[\d.]/i],
-  ["cursor", /\bcursor\b|(^|[/:\s_-])composer-[\d.]/i]
+  ["deepseek", /(?<![a-z0-9])deepseek|deep[\s_-]?seek/i],
+  ["anthropic", /(?<![a-z0-9])(?:anthropic|claude|(?:sonnet|opus|haiku)[-_.\s]?\d)/i],
+  ["openai", /(?<![a-z0-9])(?:openai|chatgpt|codex)(?![a-z0-9])|(^|[/:\s_-])(gpt|o1|o3|o4)([-\d.\s/:]|$)/i],
+  ["google", /(?<![a-z0-9])(?:google|gemini|vertex|gemma)/i],
+  ["xai", /(?<![a-z0-9])(?:xai|x[.-]ai|grok(?:\d|(?![a-z]))|spacexai)/i],
+  ["qwen", /(^|[/:\s_-])(?:qwen|qwq|qvq)|(?<![a-z0-9])(?:dashscope|alibaba|aliyun|bailian|tongyi)(?![a-z0-9])|阿里云|百炼|通义/i],
+  ["kimi", /(?<![a-z0-9])(?:moonshot(?:ai)?|kimi(?:\d|(?![a-z])))|月之暗面/i],
+  ["zhipu", /(?<![a-z0-9])(?:zhipu|bigmodel|chatglm|z\.ai|zai(?![a-z0-9]))|(^|[/:\s_-])glm([-\d.\s/:]|$)|智谱/i],
+  ["minimax", /(?<![a-z0-9])minimax|(^|[/:\s_-])abab\d/i],
+  ["mistral", /(?<![a-z0-9])(?:mistral|codestral|mixtral|pixtral|devstral|magistral|ministral)/i],
+  ["meta", /(?<![a-z0-9])(?:meta(?![a-z0-9])|llama(?:\d|(?![a-z])))/i],
+  ["doubao", /(?<![a-z0-9])doubao|豆包/i],
+  ["seed", /(?<![a-z0-9])bytedance|(?<![a-z])seed[-_\s]?\d/i],
+  ["xiaomi", /(?<![a-z0-9])(?:xiaomi|mimo(?:\d|(?![a-z])))|小米/i],
+  ["stepfun", /(?<![a-z0-9])stepfun|阶跃|(^|[/:\s_-])step-[\d.]/i],
+  ["hunyuan", /(?<![a-z0-9])hunyuan|混元/i],
+  ["yi", /(?<![a-z0-9])(?:01[\s_-]?ai|lingyi)|零一万物|(^|[/:_\s-])yi-(?:\d|(?:large|medium|spark|lightning|vision|coder|vl)\b)/i],
+  ["cohere", /(?<![a-z0-9])cohere(?![a-z0-9])|(?<![a-z0-9])command[-\s]?[ra](?:\d|(?![a-z]))/i],
+  ["devin", /(?<![a-z0-9])(?:devin|cognition)(?![a-z0-9])|(^|[/:\s_-])swe-[\d.]/i],
+  ["cursor", /(?<![a-z0-9])cursor(?![a-z0-9])|(^|[/:\s_-])composer-[\d.]/i]
 ];
 var PLATFORM_MATCHERS = [
   ["azure", /\bazure\b/i],
@@ -68966,8 +68966,8 @@ var RAW_MARKS = {
 };
 var PROVIDER_LOGO_IDS = Object.freeze(Object.keys(RAW_MARKS));
 function providerLogoSpec(id) {
+  if (typeof id !== "string" || !Object.hasOwn(RAW_MARKS, id)) return null;
   const entry = RAW_MARKS[id];
-  if (!entry) return null;
   if (entry.kind === "agent-path") {
     const d = AGENT_LOGOS[entry.agent]?.d;
     if (!d) return null;
@@ -68992,7 +68992,7 @@ var XML_ATTR = {
   strokeWidth: "stroke-width",
   strokeMiterlimit: "stroke-miterlimit"
 };
-var escapeXml = (value) => String(value).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+var escapeXml = (value) => String(value).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/'/g, "&#39;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 function nodeToXml(node, ink, prefix) {
   const [tag, attrs, ...kids] = node;
   let attrStr = "";
@@ -73106,56 +73106,106 @@ function UsagePage({ roster, actions, focusId }) {
   const [picking, setPicking] = (0, import_react78.useState)(false);
   const [by, setBy] = (0, import_react78.useState)("bot");
   const [editingColors, setEditingColors] = (0, import_react78.useState)(false);
-  const [draftColors, setDraftColors] = (0, import_react78.useState)(null);
-  const colorSaveTimers = (0, import_react78.useRef)(/* @__PURE__ */ new Map());
+  const [colorRev, setColorRev] = (0, import_react78.useState)(0);
+  const colorPending = (0, import_react78.useRef)({ reset: false, patch: /* @__PURE__ */ new Map() });
+  const colorInFlight = (0, import_react78.useRef)(null);
+  const colorConfirmed = (0, import_react78.useRef)(null);
+  const colorTimer = (0, import_react78.useRef)(null);
+  const unmounted = (0, import_react78.useRef)(false);
+  const actionsRef = (0, import_react78.useRef)(actions);
+  actionsRef.current = actions;
   const tabs = (0, import_react78.useRef)(null);
   const focus = focusOf(focusId);
   const readOnly = Boolean(roster?.readOnly);
   const canEditColors = !readOnly && typeof actions?.setPrefs === "function";
-  useEscape(() => setEditingColors(false), editingColors, { priority: ESCAPE_PRIORITY.MENU });
+  const showColorEditor = editingColors && canEditColors;
+  useEscape(() => setEditingColors(false), showColorEditor, { priority: ESCAPE_PRIORITY.MENU });
   (0, import_react78.useEffect)(() => {
     setEditingColors(false);
   }, [focusId]);
-  (0, import_react78.useEffect)(() => () => {
-    for (const timer2 of colorSaveTimers.current.values()) clearTimeout(timer2);
-    colorSaveTimers.current.clear();
-  }, []);
   const savedModelColors = roster?.prefs?.usageModelColors;
-  const modelColors = (0, import_react78.useMemo)(() => {
-    const out = { ...savedModelColors ?? {} };
-    if (draftColors) {
-      for (const [key, value] of Object.entries(draftColors)) {
-        if (value === null) delete out[key];
-        else out[key] = value;
-      }
+  const prevSavedColors = (0, import_react78.useRef)(savedModelColors);
+  if (prevSavedColors.current !== savedModelColors) {
+    prevSavedColors.current = savedModelColors;
+    colorConfirmed.current = null;
+  }
+  const hasPendingColors = () => colorPending.current.reset || colorPending.current.patch.size > 0;
+  const flushModelColors = () => {
+    if (colorTimer.current) {
+      clearTimeout(colorTimer.current);
+      colorTimer.current = null;
     }
-    return out;
-  }, [savedModelColors, draftColors]);
+    if (colorInFlight.current || !hasPendingColors()) return;
+    const setPrefsFn = actionsRef.current?.setPrefs;
+    if (typeof setPrefsFn !== "function") return;
+    const job = { reset: colorPending.current.reset, patch: new Map(colorPending.current.patch) };
+    colorPending.current = { reset: false, patch: /* @__PURE__ */ new Map() };
+    colorInFlight.current = job;
+    const run2 = async () => {
+      if (job.reset) await setPrefsFn({ usageModelColors: null });
+      if (job.patch.size > 0) await setPrefsFn({ usageModelColors: Object.fromEntries(job.patch) });
+    };
+    void run2().then(() => {
+      const prev = colorConfirmed.current ?? { reset: false, patch: /* @__PURE__ */ new Map() };
+      const next = job.reset ? { reset: true, patch: /* @__PURE__ */ new Map() } : { reset: prev.reset, patch: new Map(prev.patch) };
+      for (const [k, v] of job.patch) next.patch.set(k, v);
+      colorConfirmed.current = next;
+    }, (failure) => {
+      if (!unmounted.current) setError(failure?.message ?? String(failure));
+    }).finally(() => {
+      colorInFlight.current = null;
+      if (!unmounted.current) setColorRev((n) => n + 1);
+      if (!colorTimer.current && hasPendingColors()) flushModelColors();
+    });
+  };
   (0, import_react78.useEffect)(() => {
-    setDraftColors(null);
-  }, [savedModelColors]);
+    unmounted.current = false;
+    return () => {
+      unmounted.current = true;
+      if (colorTimer.current || hasPendingColors()) flushModelColors();
+    };
+  }, []);
+  const modelColors = (0, import_react78.useMemo)(() => {
+    const out = /* @__PURE__ */ Object.create(null);
+    if (savedModelColors && typeof savedModelColors === "object" && !Array.isArray(savedModelColors)) {
+      for (const [k, v] of Object.entries(savedModelColors)) out[k] = v;
+    }
+    const apply2 = (overlay) => {
+      if (!overlay) return;
+      if (overlay.reset) {
+        for (const k of Object.keys(out)) delete out[k];
+      }
+      for (const [k, v] of overlay.patch) {
+        if (v === null) delete out[k];
+        else out[k] = v;
+      }
+    };
+    apply2(colorConfirmed.current);
+    apply2(colorInFlight.current);
+    apply2(colorPending.current);
+    return out;
+  }, [savedModelColors, colorRev]);
   const setModelColor = (modelKey, color, { debounce = false } = {}) => {
     if (!canEditColors) return;
     const next = color || null;
-    setDraftColors((prev) => ({ ...prev ?? {}, [modelKey]: next }));
-    const prevTimer = colorSaveTimers.current.get(modelKey);
-    if (prevTimer) clearTimeout(prevTimer);
-    const commit = () => {
-      colorSaveTimers.current.delete(modelKey);
-      void Promise.resolve(actions.setPrefs({ usageModelColors: { [modelKey]: next } })).catch(() => {
-      });
-    };
-    if (debounce) colorSaveTimers.current.set(modelKey, setTimeout(commit, 160));
-    else commit();
+    colorPending.current.patch.set(modelKey, next);
+    setColorRev((n) => n + 1);
+    if (colorTimer.current) {
+      clearTimeout(colorTimer.current);
+      colorTimer.current = null;
+    }
+    if (debounce) colorTimer.current = setTimeout(flushModelColors, 160);
+    else flushModelColors();
   };
   const resetModelColors = () => {
     if (!canEditColors) return;
-    for (const timer2 of colorSaveTimers.current.values()) clearTimeout(timer2);
-    colorSaveTimers.current.clear();
-    const cleared = Object.fromEntries(Object.keys(modelColors).map((key) => [key, null]));
-    setDraftColors(cleared);
-    void Promise.resolve(actions.setPrefs({ usageModelColors: null })).catch(() => {
-    });
+    if (colorTimer.current) {
+      clearTimeout(colorTimer.current);
+      colorTimer.current = null;
+    }
+    colorPending.current = { reset: true, patch: /* @__PURE__ */ new Map() };
+    setColorRev((n) => n + 1);
+    flushModelColors();
   };
   (0, import_react78.useEffect)(() => {
     let stopped = false;
@@ -73323,8 +73373,8 @@ function UsagePage({ roster, actions, focusId }) {
     whole: whole2,
     index,
     fill: face ? soften(face.paint, 0.8) : fillOf.get(`m${at2}`) ?? soften(models2[at2].paint),
-    onClick: editingColors ? void 0 : () => pick2({ kind: "model", key: view.models[at2].key }),
-    extra: editingColors ? (0, import_react78.createElement)(ModelColorSwatches, {
+    onClick: showColorEditor ? void 0 : () => pick2({ kind: "model", key: view.models[at2].key }),
+    extra: showColorEditor ? (0, import_react78.createElement)(ModelColorSwatches, {
       value: models2[at2].custom,
       defaultInk: models2[at2].defaultInk,
       onPick: (color, opts) => setModelColor(view.models[at2].key, color, opts)
@@ -73334,13 +73384,13 @@ function UsagePage({ roster, actions, focusId }) {
   const modelCardAside = (count) => canEditColors && count > 0 ? (0, import_react78.createElement)(
     "div",
     { className: "bt-us-card-tools" },
-    editingColors && hasCustomModelColors ? (0, import_react78.createElement)("button", { type: "button", className: "bt-us-card-reset", onClick: resetModelColors }, t("Reset")) : null,
+    showColorEditor && hasCustomModelColors ? (0, import_react78.createElement)("button", { type: "button", className: "bt-us-card-reset", onClick: resetModelColors }, t("Reset")) : null,
     (0, import_react78.createElement)("button", {
       type: "button",
       className: "bt-us-card-btn",
       title: t("Model colors"),
       "aria-label": t("Model colors"),
-      "aria-pressed": editingColors,
+      "aria-pressed": showColorEditor,
       onClick: () => setEditingColors((open) => !open)
     }, (0, import_react78.createElement)(PaletteIcon))
   ) : null;

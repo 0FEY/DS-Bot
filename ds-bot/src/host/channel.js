@@ -8,7 +8,7 @@ import { handoffReply, questionReply, viewReply } from './parts.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 import { validateViewAnswer } from 'deep-view/core'
 import { validateOnePasswordConfig } from './secret-providers/onepassword.js'
-import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, ROUTE } from './constants.js'
+import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS, ROUTE } from './constants.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
 
@@ -607,7 +607,15 @@ export function install(rt) {
         delete state.prefs.usageModelColors
       } else if (typeof body.usageModelColors === 'object' && !Array.isArray(body.usageModelColors)) {
         const allowedInks = new Set([...COLORS, ...EXTRA_COLORS])
-        const next = Object.assign(Object.create(null), state.prefs.usageModelColors ?? {})
+        const existing = state.prefs.usageModelColors && typeof state.prefs.usageModelColors === 'object' && !Array.isArray(state.prefs.usageModelColors)
+          ? state.prefs.usageModelColors
+          : null
+        const next = Object.create(null)
+        if (existing) {
+          for (const [k, v] of Object.entries(existing)) {
+            if (k && k.length <= 256 && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') next[k] = v
+          }
+        }
         for (const [key, value] of Object.entries(body.usageModelColors)) {
           if (!key || key.length > 256 || key === '__proto__' || key === 'constructor' || key === 'prototype') {
             throw invalid('Invalid model color key')
@@ -621,6 +629,9 @@ export function install(rt) {
           }
         }
         const entries = Object.entries(next)
+        if (entries.length > MAX_USAGE_MODEL_COLORS) {
+          throw invalid(`At most ${MAX_USAGE_MODEL_COLORS} custom model colors can be saved`)
+        }
         if (entries.length === 0) delete state.prefs.usageModelColors
         else state.prefs.usageModelColors = Object.fromEntries(entries)
       } else {

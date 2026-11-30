@@ -6,26 +6,26 @@ import { AGENT_LOGOS } from './agent-logos.js'
 // Model-family matchers: matched first in model-centric views (Usage) so models
 // served through aggregators or local agents display the underlying model's own mark.
 const MODEL_MATCHERS = [
-  ['deepseek', /\bdeepseek\b|deep[\s_-]?seek/i],
-  ['anthropic', /\banthropic\b|\bclaude|\b(?:sonnet|opus|haiku)[-_.\s]?\d/i],
-  ['openai', /\bopenai\b|\bchatgpt\b|\bcodex\b|(^|[/:\s_-])(gpt|o1|o3|o4)([-\d.]|$)/i],
-  ['google', /\bgoogle\b|\bgemini|\bvertex\b|\bgemma/i],
-  ['xai', /\bxai\b|\bx[.-]ai\b|\bgrok(?:\d|\b)|\bspacexai\b/i],
-  ['qwen', /(^|[/:\s_-])(?:qwen|qwq|qvq)|\bdashscope\b|\balibaba\b|\baliyun\b|\bbailian\b|\btongyi\b|阿里云|百炼|通义/i],
-  ['kimi', /\bmoonshot(?:ai)?\b|\bkimi(?:\d|\b)|月之暗面/i],
-  ['zhipu', /\bzhipu\b|\bbigmodel\b|\bchatglm|\bglm\b|(^|[/:\s_-])glm[-\d.]|\bz\.ai\b|\bzai\b|智谱/i],
-  ['minimax', /\bminimax|(^|[/:\s_-])abab\d/i],
-  ['mistral', /\b(?:mistral|codestral|mixtral|pixtral|devstral|magistral|ministral)/i],
-  ['meta', /\bmeta\b|\bllama(?:\d|\b)/i],
-  ['doubao', /\bdoubao|豆包/i],
-  ['seed', /\bbytedance\b|(?<![a-z])seed[-_\s]?\d/i],
-  ['xiaomi', /\bxiaomi\b|\bmimo(?:\d|\b)|小米/i],
-  ['stepfun', /\bstepfun\b|阶跃|(^|[/:\s_-])step-[\d.]/i],
-  ['hunyuan', /\bhunyuan|混元/i],
-  ['yi', /\b01[\s_-]?ai\b|\blingyi\b|零一万物|(^|[/:_\s-])yi-(?:\d|large|medium|spark|lightning|vision|coder|vl)\b/i],
-  ['cohere', /\bcohere\b|\bcommand[-\s]?[ra]\b/i],
-  ['devin', /\bdevin\b|\bcognition\b|(^|[/:\s_-])swe-[\d.]/i],
-  ['cursor', /\bcursor\b|(^|[/:\s_-])composer-[\d.]/i],
+  ['deepseek', /(?<![a-z0-9])deepseek|deep[\s_-]?seek/i],
+  ['anthropic', /(?<![a-z0-9])(?:anthropic|claude|(?:sonnet|opus|haiku)[-_.\s]?\d)/i],
+  ['openai', /(?<![a-z0-9])(?:openai|chatgpt|codex)(?![a-z0-9])|(^|[/:\s_-])(gpt|o1|o3|o4)([-\d.\s/:]|$)/i],
+  ['google', /(?<![a-z0-9])(?:google|gemini|vertex|gemma)/i],
+  ['xai', /(?<![a-z0-9])(?:xai|x[.-]ai|grok(?:\d|(?![a-z]))|spacexai)/i],
+  ['qwen', /(^|[/:\s_-])(?:qwen|qwq|qvq)|(?<![a-z0-9])(?:dashscope|alibaba|aliyun|bailian|tongyi)(?![a-z0-9])|阿里云|百炼|通义/i],
+  ['kimi', /(?<![a-z0-9])(?:moonshot(?:ai)?|kimi(?:\d|(?![a-z])))|月之暗面/i],
+  ['zhipu', /(?<![a-z0-9])(?:zhipu|bigmodel|chatglm|z\.ai|zai(?![a-z0-9]))|(^|[/:\s_-])glm([-\d.\s/:]|$)|智谱/i],
+  ['minimax', /(?<![a-z0-9])minimax|(^|[/:\s_-])abab\d/i],
+  ['mistral', /(?<![a-z0-9])(?:mistral|codestral|mixtral|pixtral|devstral|magistral|ministral)/i],
+  ['meta', /(?<![a-z0-9])(?:meta(?![a-z0-9])|llama(?:\d|(?![a-z])))/i],
+  ['doubao', /(?<![a-z0-9])doubao|豆包/i],
+  ['seed', /(?<![a-z0-9])bytedance|(?<![a-z])seed[-_\s]?\d/i],
+  ['xiaomi', /(?<![a-z0-9])(?:xiaomi|mimo(?:\d|(?![a-z])))|小米/i],
+  ['stepfun', /(?<![a-z0-9])stepfun|阶跃|(^|[/:\s_-])step-[\d.]/i],
+  ['hunyuan', /(?<![a-z0-9])hunyuan|混元/i],
+  ['yi', /(?<![a-z0-9])(?:01[\s_-]?ai|lingyi)|零一万物|(^|[/:_\s-])yi-(?:\d|(?:large|medium|spark|lightning|vision|coder|vl)\b)/i],
+  ['cohere', /(?<![a-z0-9])cohere(?![a-z0-9])|(?<![a-z0-9])command[-\s]?[ra](?:\d|(?![a-z]))/i],
+  ['devin', /(?<![a-z0-9])(?:devin|cognition)(?![a-z0-9])|(^|[/:\s_-])swe-[\d.]/i],
+  ['cursor', /(?<![a-z0-9])cursor(?![a-z0-9])|(^|[/:\s_-])composer-[\d.]/i],
 ]
 
 // Platform, aggregator, and local-agent matchers: matched first in provider lists
@@ -1426,8 +1426,8 @@ export const PROVIDER_LOGO_IDS = Object.freeze(Object.keys(RAW_MARKS))
  * @returns {ProviderLogoSpec | null}
  */
 export function providerLogoSpec(id) {
+  if (typeof id !== 'string' || !Object.hasOwn(RAW_MARKS, id)) return null
   const entry = RAW_MARKS[id]
-  if (!entry) return null
   if (entry.kind === 'agent-path') {
     const d = AGENT_LOGOS[entry.agent]?.d
     if (!d) return null
@@ -1451,7 +1451,7 @@ const XML_ATTR = {
   strokeMiterlimit: 'stroke-miterlimit',
 }
 
-const escapeXml = value => String(value).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')
+const escapeXml = value => String(value).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
 function nodeToXml(node, ink, prefix) {
   const [tag, attrs, ...kids] = node
