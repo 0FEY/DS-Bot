@@ -184,6 +184,19 @@ test('every DICTIONARY.zh key exists in all other supported locales', () => {
   assert.deepEqual(missing, [])
 })
 
+test('the group task board heading has its own key, apart from the drawer Tasks tab', async () => {
+  await loadAllLocales()
+  const client = new URL('../src/client/', import.meta.url)
+  assert.match(readFileSync(new URL('task-board.js', client), 'utf8'), /bt-section-title' \}, t\('Task board'\)/)
+  assert.match(readFileSync(new URL('details-drawer.js', client), 'utf8'), /tasks: 'Tasks'/)
+  assert.equal(DICTIONARY.zh['Task board'], '任务板')
+  assert.equal(DICTIONARY.zh.Tasks, '任务')
+  assert.equal(DICTIONARY['zh-TW']['Task board'], '任務板')
+  for (const loc of ['zh', 'zh-TW', 'ja', 'ko', 'es', 'fr', 'de']) {
+    assert.notEqual(DICTIONARY[loc]['Task board'], DICTIONARY[loc].Tasks, loc)
+  }
+})
+
 test('copy follows the DSH language across all locales and stays English without a locale service', () => {
   assert.equal(t('Message {name}', { name: 'Chief' }), 'Message Chief')
   assert.equal(language(), 'en')

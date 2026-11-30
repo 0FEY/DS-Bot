@@ -1569,6 +1569,7 @@ export const DE = {
   'Answering…': 'Antwortet…',
   Cancelled: 'Abgebrochen',
   Tasks: 'Aufgaben',
+  'Task board': 'Aufgabenboard',
   'In progress': 'In Arbeit',
   'Awaiting review': 'Wartet auf Prüfung',
   Blocked: 'Blockiert',

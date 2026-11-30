@@ -1569,6 +1569,7 @@ export const ES = {
   'Answering…': 'Respondiendo…',
   Cancelled: 'Cancelado',
   Tasks: 'Tareas',
+  'Task board': 'Tablero de tareas',
   'In progress': 'En curso',
   'Awaiting review': 'Pendiente de revisión',
   Blocked: 'Bloqueada',

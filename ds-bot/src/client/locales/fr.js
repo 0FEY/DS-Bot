@@ -1543,6 +1543,7 @@ export const FR = {
   "Answering…": "Réponse en cours…",
   "Cancelled": "Annulé",
   "Tasks": "Tâches",
+  "Task board": "Tableau des tâches",
   "In progress": "En cours",
   "Awaiting review": "En attente de relecture",
   "Blocked": "Bloquée",
