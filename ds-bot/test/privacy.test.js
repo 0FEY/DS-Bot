@@ -225,6 +225,37 @@ test('a private Bot has a folder that no other folder is in or around', async (t
   assert.equal(state().bots.b.workDir, project)
 })
 
+for (const field of ['workDir', 'extraDirs']) test(`updateRoom rejects ${field} that becomes private during path resolution`, async t => {
+  const { rt, diary, project, state, stop } = await start({ privateBot: false })
+  t.after(stop)
+  rt.state.bots.locked = { id: 'locked', name: 'Locked', private: true, workDir: project }
+  const resolving = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const realBeyond = rt.realBeyond
+  let paused = false
+  rt.realBeyond = async path => {
+    if (path === project && !paused) {
+      paused = true
+      resolving.resolve(path)
+      await resume.promise
+    }
+    return realBeyond(path)
+  }
+  const before = structuredClone(rt.roomOf('r1'))
+  const updating = rt.updateRoom('r1', { [field]: field === 'workDir' ? diary : [diary], notice: 'Do not save' })
+  const denied = assert.rejects(updating, CLOSED)
+  try {
+    assert.equal(await Promise.race([resolving.promise, updating]), project)
+    await rt.updateBot(P, { private: true })
+    assert.equal(state().bots[P].private, true)
+  } finally {
+    resume.resolve()
+  }
+  await denied
+  assert.deepEqual(rt.roomOf('r1'), before)
+  assert.deepEqual(state().rooms.r1, before)
+})
+
 test('create_bot checks folder privacy before asking OpenCode for models', async (t) => {
   const { rt, diary, project, tool, run, stop } = await start({ services: { approval: fakeApproval() } })
   t.after(stop)
