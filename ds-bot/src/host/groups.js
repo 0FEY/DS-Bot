@@ -5031,15 +5031,20 @@ export function install(rt) {
     : `${info?.exchangeId ?? ''}:${rt.live?.get(sessionId)?.turn ?? ''}`
   const withoutRetryEchoes = (parts, echoes, keyOf) => echoes === undefined ? parts
     : parts.filter(part => {
-      if (!echoes.replaying) return true
+      if (echoes.next?.length === 0) return true
       const key = keyOf(part)
-      const index = echoes.next === undefined ? echoes.lines.indexOf(key) : echoes.next
-      if (index === -1 || echoes.lines[index] !== key) {
-        echoes.replaying = false
-        return true
+      const next = []
+      if (echoes.next === undefined) {
+        for (const [index, line] of echoes.lines.entries()) {
+          if (line === key) next.push(index + 1)
+        }
+      } else {
+        for (const index of echoes.next) {
+          if (echoes.lines[index] === key) next.push(index + 1)
+        }
       }
-      echoes.next = index + 1
-      return false
+      echoes.next = next
+      return next.length === 0
     })
   rt.withoutLocalRoomRetryEchoes = (sessionId, info, parts) => {
     if (info?.retried !== true) return parts
@@ -5079,7 +5084,7 @@ export function install(rt) {
       : withoutRetryEchoes(parts, info?.retried === true ? entry.retryEchoes : undefined, part => part)
     if (lines.length === 0) return
     if (local && info?.retried !== true) {
-      const echoes = entry.retryEchoes ??= { lines: [], replaying: true }
+      const echoes = entry.retryEchoes ??= { lines: [] }
       echoes.lines.push(...lines)
     }
     entry.lastLine = lines.at(-1)

@@ -266,9 +266,11 @@ function runTurn(thread, turnId, text, effort, images = []) {
     if (text.includes('with-progress')) {
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'opening', type: 'agentMessage', text: 'I found the build logs.' } })
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-1', type: 'reasoning', content: ['The build log is the best place to look.'] } })
-      const copies = text.includes('with-progress-twice') ? 2 : 1
-      for (let index = 0; index < copies; index += 1) {
-        notice('item/completed', { threadId: thread.id, turnId, item: { id: `progress-${index}`, type: 'agentMessage', text: 'Reading the log headers.' } })
+      const lines = ['Reading the log headers.']
+      if (text.includes('with-progress-suffix')) lines.push('Checking the build number.', 'Reading the log headers.', 'The logs show a port conflict.')
+      else if (text.includes('with-progress-twice')) lines.push('Reading the log headers.')
+      for (const [index, line] of lines.entries()) {
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: `progress-${index}`, type: 'agentMessage', text: line } })
         notice('item/completed', { threadId: thread.id, turnId, item: { id: `thought-${index + 2}`, type: 'reasoning', content: ['The log headers should show the error.'] } })
       }
     }
