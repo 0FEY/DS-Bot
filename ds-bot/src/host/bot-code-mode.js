@@ -8,7 +8,6 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
   const scopes = new Map()
   const disposedAgents = new WeakSet()
   const releasedAgents = new WeakSet()
-  const executorRemovedAgents = new WeakSet()
   const fallbackKeys = new Map()
   const fallbacks = fallbackMap()
 
@@ -94,7 +93,6 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
     const key = scopeOf(agent.ctx)
     if (key === undefined) throw new Error('DS Bot code-mode requires an Agent registration scope')
     releasedAgents.delete(agent)
-    executorRemovedAgents.delete(agent)
     clearFallback(key, true)
     const scope = createScope(scopeCtx, key)
     const filterTools = tools => {
@@ -130,29 +128,26 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
     const targetAgent = agent ?? held?.agent ?? trackedFallback?.agent
     if (targetAgent !== undefined) releasedAgents.add(targetAgent)
     const tasks = []
-    let removedExecutor = false
     if (held !== undefined && (agent === undefined || held.agent === agent)) {
-      removedExecutor = true
       tasks.push(releaseEntry(id, held, { restore: false }))
     }
     const key = held?.key ?? trackedFallback?.key ?? (targetAgent?.ctx === undefined ? undefined : scopeOf(targetAgent.ctx))
     // Archived Agents stay alive in DSH without firing `agent/disposed`, so actively dispose
     // any mounted native fallback fiber instead of dropping its only disposer.
     if (key !== undefined) {
-      if (fallbacks.has(key)) removedExecutor = true
       const fallbackTask = clearFallback(key, true, id)
       if (fallbackTask !== undefined) tasks.push(fallbackTask)
     }
-    if (removedExecutor && targetAgent !== undefined) executorRemovedAgents.add(targetAgent)
     return tasks.length > 0 ? Promise.all(tasks).then(() => {}) : undefined
   })
   const offUnarchiving = rt.onSessionUnarchiving?.(async (id, { agent } = {}) => {
     const targetAgent = agent ?? scopeCtx.get?.('agents')?.get?.(id) ?? scopeCtx.agents?.get?.(id)
     if (targetAgent === undefined) return
     releasedAgents.delete(targetAgent)
-    const neededRestore = executorRemovedAgents.has(targetAgent)
-    executorRemovedAgents.delete(targetAgent)
-    if (!neededRestore || disposedAgents.has(targetAgent) || rt.isBotSession?.(id)) return
+    if (disposedAgents.has(targetAgent) || rt.isBotSession?.(id)) return
+    // Idempotent even across plugin hot-reloads: `restoreNative` returns immediately when
+    // `tools.selectExecutor(key)` already resolves, and remounts a native fallback when
+    // an earlier code-mode scope teardown left the live Agent's executor slot fail-closed.
     const key = targetAgent.ctx === undefined ? undefined : scopeOf(targetAgent.ctx)
     if (key !== undefined) await restoreNative(id, targetAgent, key)
   })
@@ -160,7 +155,6 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
     if (agent !== undefined) {
       disposedAgents.add(agent)
       releasedAgents.delete(agent)
-      executorRemovedAgents.delete(agent)
     }
     const id = agent?.session?.id
     if (id !== undefined) {

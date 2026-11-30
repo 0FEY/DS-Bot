@@ -568,13 +568,28 @@ test('bot-code-mode disposes native fallback fiber when an archived Agent is rel
   assert.equal(executors.has(fakeAgent), false)
 
   // Restore the deleted Bot's chat in Classic mode (still the same live Agent, not a Bot session):
-  // `workspace/session-unarchiving` must restore a working native executor so tools can execute again.
+  // `workspace/session-unarchiving` must restore a working native executor so tools can execute again,
+  // even after a fresh plugin re-install (hot-reload) that has no prior WeakSet state for `fakeAgent`.
   root.provide('agents', {
     get: id => (id === 'cm-old' ? fakeAgent : undefined),
     list: () => [fakeAgent],
   })
   await root.parallel('workspace/session-unarchiving', { sessionId: 'cm-old' })
   assert.equal(toolsService.selectExecutor(fakeAgent), fakeFallbackExec, 'restored non-Bot live Agent must regain native executor on unarchive')
+
+  // Simulate archive -> hot-reload (new installBotCodeMode instance) -> unarchive.
+  root.emit('workspace/session-archived', { sessionId: 'cm-old' })
+  await rt.awaitSessionRelease('cm-old')
+  assert.equal(executors.has(fakeAgent), false)
+  const reloadedScope = root.plugin({
+    name: 'reloaded-code-mode-host',
+    apply(c) {
+      installBotCodeMode(rt, { ctx: c, plugin: fakePlugin, config: {} })
+    },
+  })
+  t.after(() => reloadedScope.dispose())
+  await root.parallel('workspace/session-unarchiving', { sessionId: 'cm-old' })
+  assert.equal(toolsService.selectExecutor(fakeAgent), fakeFallbackExec, 'reloaded code-mode instance still restores native executor on unarchive')
 })
 
 test('session-lifecycle tracks async teardown barrier and drains it during workspace/session-unarchiving', async (t) => {

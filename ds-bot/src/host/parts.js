@@ -5164,19 +5164,19 @@ export function install(rt) {
   }
 
   const PERMANENT_RETIRE_REASONS = new Set(['part-switched', 'task-archived', 'task-pruned'])
-  const forgetSessionParts = (sessionId, { reason } = {}) => {
+  const forgetSessionParts = (sessionId, { keepLocalAgentBinding = false } = {}) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
     contextRuntime.forget(sessionId)
     rt.forgetCacheAffinity?.(sessionId)
     // Only permanent Bot/task retirements or full Agent disposal delete the persisted CLI
-    // thread binding; restorable archives (e.g. Classic chats or deleted Bots) close the
-    // live CLI process without dropping the saved thread binding so restore keeps continuity.
+    // thread binding; restorable archives (e.g. Classic chats or deleted non-private Bots/rooms)
+    // close the live CLI process without dropping the saved binding so restore keeps continuity.
     let cliClose
-    if (reason === undefined || PERMANENT_RETIRE_REASONS.has(reason)) {
+    if (keepLocalAgentBinding) {
+      cliClose = rt.closeLocalAgentSession?.(sessionId, 'session archived')
+    } else {
       cliClose = rt.closeLocalAgentSession?.(sessionId, 'session forgotten')
       rt.forgetLocalAgentSession?.(sessionId)
-    } else {
-      cliClose = rt.closeLocalAgentSession?.(sessionId, 'session archived')
     }
     rt.forgetChatIndexSession?.(sessionId)
     condensedUnmeasured.delete(sessionId)
@@ -5198,7 +5198,9 @@ export function install(rt) {
     const id = agent?.id
     if (id !== undefined && !rt.isBotSession?.(id) && rt.roomOf?.(id) === undefined) forgetSessionParts(id)
   })
-  rt.onSessionReleased?.((sessionId, info) => forgetSessionParts(sessionId, info))
+  rt.onSessionReleased?.((sessionId, { reason } = {}) => forgetSessionParts(sessionId, {
+    keepLocalAgentBinding: !PERMANENT_RETIRE_REASONS.has(reason),
+  }))
 
   // User-initiated recovery escape hatch for continuous unrecoverable context overflow
   // when automatic part switching cannot make room (L6): starts a clean bare part

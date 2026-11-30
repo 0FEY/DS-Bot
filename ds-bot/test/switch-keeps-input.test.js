@@ -754,3 +754,84 @@ test('archiving a Classic chat closes its live CLI handle without deleting the s
   await rt.awaitSessionRelease('retired-part')
   assert.deepEqual(forgotten, ['retired-part'])
 })
+
+test('CLI thread bindings survive archive, deleteBot, deleteRoom, and background pruneLocalAgentSessions until restored', async (t) => {
+  const archivedIds = []
+  const host = await start({
+    services: cutOffServices,
+    state: {
+      ...TEAM,
+      bots: {
+        b: { id: 'b', name: 'Chief', role: 'Boss', sessionId: 'b', createdAt: 1, segments: [] },
+        pub: { id: 'pub', name: 'Writer', role: 'Write', sessionId: 'pub', createdAt: 2, segments: [] },
+        priv: { id: 'priv', name: 'Secret', role: 'Private', sessionId: 'priv', private: true, createdAt: 3, segments: [] },
+      },
+      rooms: {
+        r1: { id: 'r1', name: 'Ops', sessionId: 'r1', members: ['b', 'pub'], sessions: { b: 'r1-b', pub: 'r1-pub' }, segments: {}, createdAt: 4 },
+      },
+      agents: {
+        a1: { id: 'a1', name: 'Classic', sessions: ['active-classic', 'classic-arch'], createdAt: 5 },
+      },
+      mainBotIds: ['b'],
+      localAgents: {
+        sessions: {
+          b: { route: 'local-codex', threadId: 'thr-b' },
+          pub: { route: 'local-codex', threadId: 'thr-pub' },
+          priv: { route: 'local-codex', threadId: 'thr-priv' },
+          r1: { route: 'local-codex', threadId: 'thr-r1' },
+          'classic-arch': { route: 'local-codex', threadId: 'thr-classic-arch' },
+          'active-classic': { route: 'local-codex', threadId: 'thr-active-classic' },
+          'orphan-gone': { route: 'local-codex', threadId: 'thr-orphan' },
+        },
+      },
+    },
+  })
+  t.after(host.stop)
+  Object.defineProperty(host.ctx.workspaceRegistry, 'archivedSessionIds', {
+    get: () => archivedIds,
+    configurable: true,
+  })
+  host.ctx.workspaceRegistry.archiveSession = async (id) => {
+    if (!archivedIds.includes(id)) archivedIds.push(id)
+    host.ctx.emit('workspace/session-archived', { sessionId: id })
+  }
+  host.ctx.workspaceRegistry.unarchiveSession = async (id) => {
+    const listeners = host.ctx.listeners.get('workspace/session-unarchiving') ?? []
+    for (const fn of listeners) await fn({ sessionId: id })
+    const idx = archivedIds.indexOf(id)
+    if (idx >= 0) archivedIds.splice(idx, 1)
+  }
+
+  // 1. Archive a Classic chat via the real archiveAgentSession flow, delete a non-private Bot,
+  //    delete a private Bot, and delete a group room.
+  await rt.archiveAgentSession('a1', 'classic-arch')
+  await rt.deleteRoom('r1')
+  await rt.deleteBot('pub')
+  await rt.deleteBot('priv')
+
+  // Immediately after delete/archive (which already ran archiveBotMemory/archiveRoomMemory -> pruneSnapshots):
+  // private Bot & orphan-gone bindings are gone, while restorable chats survived!
+  assert.equal(host.state().localAgents.sessions.priv, undefined, 'private deleted Bot must drop its CLI binding')
+  assert.equal(host.state().localAgents.sessions['orphan-gone'], undefined, 'orphan binding was pruned by background cleanup')
+  assert.deepEqual(host.state().localAgents.sessions.pub, { route: 'local-codex', threadId: 'thr-pub' })
+  assert.deepEqual(host.state().localAgents.sessions.r1, { route: 'local-codex', threadId: 'thr-r1' })
+  assert.deepEqual(host.state().localAgents.sessions['classic-arch'], { route: 'local-codex', threadId: 'thr-classic-arch' })
+
+  // 2. Run explicit background pruneLocalAgentSessions with a newly orphaned entry alongside restorable archives.
+  rt.state.localAgents.sessions['orphan-after'] = { route: 'local-codex', threadId: 'thr-orphan-after' }
+  const pruned = rt.pruneLocalAgentSessions(new Set(['b']))
+  assert.equal(pruned, 1, 'only orphan-after should be pruned')
+  assert.equal(host.state().localAgents.sessions['orphan-after'], undefined)
+  assert.deepEqual(host.state().localAgents.sessions.b, { route: 'local-codex', threadId: 'thr-b' })
+  assert.deepEqual(host.state().localAgents.sessions['active-classic'], { route: 'local-codex', threadId: 'thr-active-classic' })
+  assert.deepEqual(host.state().localAgents.sessions['classic-arch'], { route: 'local-codex', threadId: 'thr-classic-arch' })
+  assert.deepEqual(host.state().localAgents.sessions.pub, { route: 'local-codex', threadId: 'thr-pub' })
+  assert.deepEqual(host.state().localAgents.sessions.r1, { route: 'local-codex', threadId: 'thr-r1' })
+
+  // 3. Restore each archived session via Classic restore endpoint and confirm CLI thread bindings remain intact.
+  for (const [sid, threadId] of [['classic-arch', 'thr-classic-arch'], ['pub', 'thr-pub'], ['r1', 'thr-r1']]) {
+    const res = await rt.engineEndpoint('archived-unarchive', { sessionId: sid, adopt: true })
+    assert.equal(res.restored, true)
+    assert.deepEqual(host.state().localAgents.sessions[sid], { route: 'local-codex', threadId })
+  }
+})
