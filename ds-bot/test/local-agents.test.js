@@ -136,6 +136,74 @@ test('a first turn replays the conversation, a later one sends only the delta', 
   assert.equal(records.s1.handedId, 'm2')
 })
 
+test('ACP prompts omit the DSH skill catalog and runtime context on replay and deltas', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-cli-prompt-'))
+  const recordPath = join(dir, 'record.jsonl')
+  const adapter = makeAdapter({ acpArgs: ['--record', recordPath], cwdFor: async () => dir })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const context = (id, kind, text) => ({ ...user(id, text), source: { kind, form: 'snapshot' } })
+  const privateContext = suffix => [
+    context(`skill-${suffix}`, 'skill-catalog', `<available_skills>Call the DSH skill tool ${'skills '.repeat(400)}</available_skills>`),
+    context(`runtime-${suffix}`, 'runtime-context', 'Current DSH file policy: workspace-write.'),
+  ]
+  const send = messages => collect(adapter.stream(options('s1', messages)))
+  const [firstCatalog, firstRuntime] = privateContext('first')
+  const firstMessages = [
+    system('sys', 'Bot identity and team rules'),
+    firstCatalog,
+    user('m1', 'first user request'),
+    firstRuntime,
+  ]
+  await send(firstMessages)
+  await send([
+    ...firstMessages,
+    ...privateContext('next'),
+    context('time', 'ds-bot-time-context', 'Current local time: noon'),
+    context('update', 'ds-bot-memory-update', 'Remember the release checklist'),
+    user('m2', 'follow-up user request'),
+  ])
+  const prompts = readFileSync(recordPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    .filter(entry => entry.method === 'session/prompt')
+    .map(entry => entry.params.prompt.map(block => block.text).join('\n'))
+  assert.equal(prompts.length, 2)
+  const [replay, delta] = prompts
+  assert.match(replay, /Bot identity and team rules/)
+  assert.match(replay, /first user request/)
+  assert.match(delta, /Current local time: noon/)
+  assert.match(delta, /Remember the release checklist/)
+  assert.match(delta, /follow-up user request/)
+  assert.deepEqual(prompts.map(prompt => prompt.match(/available_skills|Current DSH file policy/g) ?? []), [[], []])
+
+  const digest = await collect(adapter.stream(options('s1', firstMessages, { purpose: 'compaction' })))
+  assert.match(digest.text, /first user request/)
+  assert.doesNotMatch(digest.text, /available_skills|Current DSH file policy/)
+})
+
+test('ACP resumes from an older cursor without sending staged DSH-only context', async (t) => {
+  const records = {
+    s1: {
+      cliSessionId: 'old-acp-session',
+      handedId: 'runtime',
+      pendingContext: [
+        { id: 'runtime', kind: 'runtime-context', key: 'runtime-context', text: 'staged DSH runtime' },
+        { id: 'catalog', kind: 'skill-catalog', key: 'skill-catalog', text: 'staged DSH catalog' },
+        { id: 'memory', kind: 'ds-bot-memory-update', text: 'DS Bot memory' },
+      ],
+    },
+  }
+  const adapter = makeAdapter({ records })
+  t.after(() => adapter.dispose())
+  const out = await collect(adapter.stream(options('s1', [
+    user('m1', 'already delivered'),
+    { ...user('runtime', 'old DSH runtime'), source: { kind: 'runtime-context' } },
+    user('m2', 'new input'),
+  ])))
+  assert.match(out.text, /^ok: DS Bot memory\s+new input$/)
+})
+
 test('each DS Bot Session maps to its own CLI session', async (t) => {
   const records = {}
   const adapter = makeAdapter({ records })
@@ -2159,7 +2227,7 @@ test('codex app-server: a late notice for an earlier turn keeps the running turn
   assert.equal(steer.params.expectedTurnId, second, 'the next input steers the running turn')
 })
 
-test('codex app-server: the approval answer rides along with runtime context in the new turn', async (t) => {
+test('codex app-server: the approval answer rides along with Bot context in the new turn', async (t) => {
   const recordPath = join(mkdtempSync(join(tmpdir(), 'dsb-settled-')), 'record.jsonl')
   const adapter = makeAdapter({ codexArgs: ['--record', recordPath] })
   t.after(() => adapter.dispose())
@@ -2167,9 +2235,9 @@ test('codex app-server: the approval answer rides along with runtime context in 
   const first = await collect(adapter.stream(options('s1', messages, { provider: 'local-codex-cli' })))
   const call = first.calls.find(entry => entry.name === 'approve_agent_action')
   assert.ok(call, 'the approval came as a card')
-  // The CLI's turn is over. The answer arrives in the same call as runtime context, which
+  // The CLI's turn is over. The answer arrives in the same call as Bot context, which
   // used to become the whole prompt and leave the decision behind.
-  const context = { id: 'c1', role: 'user', content: [{ type: 'text', text: 'workspace note: the folder is /team' }], source: { kind: 'runtime-context' } }
+  const context = { id: 'c1', role: 'user', content: [{ type: 'text', text: 'workspace note: the folder is /team' }], source: { kind: 'ds-bot-memory-update' } }
   await collect(adapter.stream(options('s1', [...messages, toolResult('t1', call.id, '{"decision":"allow"}', false), context], { provider: 'local-codex-cli' })))
   const lines = readFileSync(recordPath, 'utf8').trim().split('\n').filter(line => line !== '').map(line => JSON.parse(line))
   const starts = lines.filter(entry => entry.method === 'turn/start')
