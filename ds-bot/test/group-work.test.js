@@ -3462,7 +3462,7 @@ test('after a restart a batch whose finished member was renamed still wakes the 
   assert.deepEqual(activeRoomWorks('r1'), [])
 })
 
-async function recoverQueuedDelegation(t) {
+async function seedQueuedDelegation(t) {
   let host
   host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
   const room = rt.roomOf('r1')
@@ -3489,9 +3489,14 @@ async function recoverQueuedDelegation(t) {
       idempotencyKey: deliveryKey,
     },
   })
+  return { host, workId: childB.workId, deliveryKey }
+}
+
+async function recoverQueuedDelegation(t) {
+  const seeded = await seedQueuedDelegation(t)
   await rt.settleRoomBatches()
-  await settle(() => gbAgent.calls.length === 1)
-  return { host, workId: childB.workId }
+  await settle(() => seeded.host.agentOf('gb').calls.length === 1)
+  return seeded
 }
 
 // A member whose work a restart left queued in DSH inbox is adopted rather than dropped,
@@ -3520,6 +3525,42 @@ for (const end of ['yielded', 'early answer before completion']) test(`a worker 
   assert.match(text(host.begin('gb')), /Check the setup guide\./)
   host.finish('gb', 'The setup guide is correct.')
   await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+})
+
+for (const phase of ['delivery lookup', 'agent hydration']) test(`startup does not wake a queued delegation stopped during ${phase}`, async (t) => {
+  const { host, workId, deliveryKey } = await seedQueuedDelegation(t)
+  const { promise: entered, resolve: enter } = Promise.withResolvers()
+  const { promise: gate, resolve: release } = Promise.withResolvers()
+  const queryDeliveryStatus = rt.queryDeliveryStatus
+  rt.queryDeliveryStatus = async (sid, query, opts) => {
+    const delivery = await queryDeliveryStatus(sid, query, opts)
+    if (phase === 'delivery lookup' && sid === 'gb' && query.idempotencyKey === deliveryKey) {
+      assert.equal(delivery.status, 'queued')
+      enter()
+      await gate
+    }
+    return delivery
+  }
+  const resolveAgent = rt.resolveAgent
+  rt.resolveAgent = async (sid, ...args) => {
+    if (phase === 'agent hydration' && sid === 'gb') {
+      enter()
+      await gate
+    }
+    return resolveAgent(sid, ...args)
+  }
+
+  const recovery = rt.settleRoomBatches()
+  try {
+    await Promise.race([entered, recovery.then(() => assert.fail('recovery did not reach the race window'))])
+    assert.equal(await rt.stopRoomWork('r1'), true)
+    assert.equal(rt.coordDb.getWork(workId).status, 'stopped')
+    assert.equal(host.agentOf('gb').inbox.nextTurn.length, 1, 'the stopped delivery is still parked')
+  } finally {
+    release()
+    await recovery
+  }
+  assert.equal(host.agentOf('gb').calls.length, 0, 'recovery must not wake a stopped delegation')
 })
 
 // Stop all while a round finishes: what waited on it does not start once it is done.

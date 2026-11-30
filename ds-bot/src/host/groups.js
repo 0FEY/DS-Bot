@@ -2240,12 +2240,17 @@ export function install(rt) {
     }
   }
 
+  function currentRoomDelivery(handle, work) {
+    const latest = handle.getWork(work.workId)
+    return !disposed && latest && !TERMINAL_STATUSES.has(latest.status) && !isHeldRoomStatus(latest.status)
+      && latest.activeDeliveryKey === work.activeDeliveryKey
+      && (work.activeDeliveryKey || latest.activeTurn === work.activeTurn)
+  }
+
   async function applyRoomDeliveryStatus(room, member, work, sessionId, deliveryStatus, wokenThisPass) {
     const handle = writableDb()
     if (handle === null) return true
-    const latest = handle.getWork(work.workId)
-    if (!latest || TERMINAL_STATUSES.has(latest.status) || isHeldRoomStatus(latest.status)) return true
-    if (latest.activeDeliveryKey !== work.activeDeliveryKey) return true
+    if (!currentRoomDelivery(handle, work)) return true
     const status = deliveryStatus?.status
     // Adopt queued or running work first. Only a non-live turn can be replaced by its saved answer.
     if (status === 'queued' || status === 'running') return false
@@ -2473,12 +2478,14 @@ export function install(rt) {
 
   async function adoptGroupRoomDelivery(room, member, work, sessionId, query, deliveryStatus) {
     const handle = writableDb()
-    if (handle === null) return
+    if (handle === null || !currentRoomDelivery(handle, work)) return
     let agent
     try {
       await rt.ensureCapabilities?.(sessionId)
+      if (!currentRoomDelivery(handle, work)) return
       agent = await rt.resolveAgent(sessionId)
     } catch (error) {
+      if (!currentRoomDelivery(handle, work)) return
       rt.warn?.('ds-bot: adopting group room work %s on %s failed: %s', work.workId, sessionId, error?.message ?? error)
       handle.pauseWork(work.workId, {
         status: 'needs_verification',
@@ -2487,6 +2494,7 @@ export function install(rt) {
       })
       return
     }
+    if (!currentRoomDelivery(handle, work)) return
 
     if (deliveryStatus?.status === 'queued') {
       const key = work.activeDeliveryKey
@@ -2503,6 +2511,7 @@ export function install(rt) {
       try {
         rechecked = await rt.queryDeliveryStatus(sessionId, query)
       } catch (error) {
+        if (!currentRoomDelivery(handle, work)) return
         handle.pauseWork(work.workId, {
           status: 'needs_verification',
           reason: 'delivery_status_unreadable',
@@ -2510,7 +2519,7 @@ export function install(rt) {
         })
         return
       }
-      if (await applyRoomDeliveryStatus(room, member, work, sessionId, rechecked)) return
+      if (await applyRoomDeliveryStatus(room, member, work, sessionId, rechecked) || !currentRoomDelivery(handle, work)) return
       if (rechecked?.status === 'running' && agent.status === 'running') {
         watchAdoptedRoomTurn(room, member, work, sessionId, key, rechecked.turn)
         return
@@ -2533,6 +2542,7 @@ export function install(rt) {
       try {
         rechecked = await rt.queryDeliveryStatus(sessionId, query, { liveStatus: 'idle' })
       } catch (error) {
+        if (!currentRoomDelivery(handle, work)) return
         handle.pauseWork(work.workId, {
           status: 'needs_verification',
           reason: 'delivery_status_unreadable',
@@ -2540,7 +2550,7 @@ export function install(rt) {
         })
         return
       }
-      if (await applyRoomDeliveryStatus(room, member, work, sessionId, rechecked)) return
+      if (await applyRoomDeliveryStatus(room, member, work, sessionId, rechecked) || !currentRoomDelivery(handle, work)) return
       handle.pauseWork(work.workId, {
         status: 'needs_verification',
         reason: 'interrupted_turn',
@@ -2605,6 +2615,7 @@ export function install(rt) {
           try {
             deliveryStatus = await rt.queryDeliveryStatus(sessionId, query)
           } catch (error) {
+            if (!currentRoomDelivery(handle, work)) continue
             rt.warn?.('ds-bot: room work %s cold delivery status unreadable: %s', work.workId, error?.message ?? error)
             handle.pauseWork(work.workId, {
               status: 'needs_verification',
@@ -2616,6 +2627,7 @@ export function install(rt) {
             })
             continue
           }
+          if (!currentRoomDelivery(handle, work)) continue
           if (deliveryStatus?.status === 'queued' || deliveryStatus?.status === 'running') {
             await adoptGroupRoomDelivery(room, member, work, sessionId, query, deliveryStatus)
             continue
