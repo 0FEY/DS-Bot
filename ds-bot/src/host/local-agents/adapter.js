@@ -52,6 +52,8 @@ const ACTIVE_TOOL_CLOSE_MS = 60 * 60_000
 // Brief coalescing window to batch parallel MCP tools/call requests from one CLI step.
 const CALL_BATCH_WINDOW_MS = 8
 const MEMORY_CONTEXT_KINDS = new Set([OWN_MEMORY_SOURCE, GROUP_MEMORY_SOURCE, MEMORY_UPDATE_SOURCE, MEMORY_RECALL_SOURCE])
+const isDshOnlyContext = kind => kind === 'skill-catalog' || kind === 'runtime-context'
+const keepCliMessage = message => !isDshOnlyContext(message.source?.kind)
 const toolSignature = tools => (tools ?? []).map(tool => tool.name).sort().join('\0')
 // A local CLI may have already performed actions before its request fails.
 const LOCAL_RETRY_POLICY = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'local-agent')
@@ -130,7 +132,7 @@ function titleChunk(text) {
 
 // A compaction request neither: a deterministic digest of the newest messages.
 function digestChunks(messages) {
-  const text = buildCompactDigest(messages)
+  const text = buildCompactDigest(messages?.filter(keepCliMessage))
   return [
     { type: 'block-start', index: 0, blockType: 'text' },
     { type: 'text-delta', index: 0, text },
@@ -561,7 +563,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     const engine = spec.kind === 'codex'
       ? this.deps.spawnEngine(spec.kind, route, Object.keys(secrets).length === 0 ? spec : { ...spec, env: { ...spec.env, ...secrets } })
       : this.engine(route)
-    const pendingContext = Array.isArray(record?.pendingContext) ? record.pendingContext.map(entry => ({ ...entry })) : []
+    const pendingContext = Array.isArray(record?.pendingContext)
+      ? record.pendingContext.filter(entry => !isDshOnlyContext(entry.kind ?? entry.key)).map(entry => ({ ...entry }))
+      : []
     if (carriedContext !== undefined) {
       const seenIds = new Set(pendingContext.map(entry => entry.id).filter(Boolean))
       for (const entry of carriedContext) {
@@ -1134,7 +1138,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     const handed = queuedDelivery?.id ?? live.handed
     const at = handed === undefined ? -1 : messages.findIndex(message => message.id === handed)
     const fresh = at === -1
-    const delta = fresh ? [] : messages.slice(at + 1)
+    // The persisted handoff cursor can point at a filtered message from an older host.
+    const delta = fresh ? [] : messages.slice(at + 1).filter(keepCliMessage)
 
     // Results of the calls the last step emitted answer the suspended CLI calls.
     // A user message never resolves an approve_agent_action pending: only that
@@ -1157,7 +1162,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       const text = textOf(message.content) || (message.isError ? 'the call failed' : '')
       settled.push({ name: orphaned.name, text, isError: message.isError === true })
     }
-    // Runtime/time context snapshots, memory context messages, and silent Bot notices
+    // Time snapshots, memory context messages, and silent Bot notices
     // are context, not input: keep the latest snapshot per source, fold them into the
     // next real prompt or settled continuation, never start a standalone CLI turn on
     // their own, and never hijack an open ask_user / bridged MCP call.
@@ -1361,7 +1366,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       contextText = flushedContext.map(entry => entry.text).join('\n')
     }
     let promptBlocks = needsReplay
-      ? await renderReplay(messages, system, resolveImage, {
+      ? await renderReplay(messages.filter(keepCliMessage), system, resolveImage, {
           preserve: remaining,
           freshMemory,
           memoryNote: appliedMemory.note,
