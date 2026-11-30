@@ -565,9 +565,11 @@ test('killed plugins refuse activation with explicit reason and fall back safely
   const ctx2 = fakeContext({ services: { loader: fakeLoader } })
   ctx2.plugin = () => ({ async await() {}, async dispose() {} })
   const home2 = mkdtempSync(join(tmpdir(), 'ds-bot-killrun-'))
+  let ctx3
   t.after(async () => {
+    await ctx3?.dispose()
     await ctx2.dispose()
-    rmSync(home2, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(home2, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
   let route2
   const register2 = ctx2.connection.fetch.register
@@ -608,13 +610,12 @@ test('killed plugins refuse activation with explicit reason and fall back safely
   // kill list alone is enough, no network involved.
   await ctx2.dispose()
   let mountedAfterRestart = false
-  const ctx3 = fakeContext({ services: { loader: fakeLoader } })
+  ctx3 = fakeContext({ services: { loader: fakeLoader } })
   ctx3.plugin = () => ({ async await() {}, async dispose() {} })
   const rt3 = createRuntime(ctx3, {
     home: home2,
     pluginFetch: async () => { throw new Error('offline') },
   })
-  t.after(() => ctx3.dispose())
   await rt3.load()
   rt3.plugins.registerNative(defineBotPlugin({
     id: 'ext:killable',
