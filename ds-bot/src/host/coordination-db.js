@@ -10,7 +10,7 @@ import { constants as fsConstants, copyFileSync, existsSync, mkdirSync, realpath
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-export const SCHEMA_VERSION = 3
+export const SCHEMA_VERSION = 4
 
 const IS_WINDOWS = process.platform === 'win32'
 const CRITICAL_CORRUPT_SUFFIXES = ['', '-wal', '-journal']
@@ -151,6 +151,7 @@ function mapWork(row) {
     claimedAt: row.claimed_at,
     claimedRevision: row.claimed_revision,
     claimedInboxSeq: row.claimed_inbox_seq,
+    claimedFromSeq: row.claimed_from_seq,
     progressSignature: row.progress_signature,
     stagnationKey: row.stagnation_key,
     stagnationCount: row.stagnation_count,
@@ -281,6 +282,7 @@ CREATE TABLE IF NOT EXISTS works (
   claimed_at INTEGER,
   claimed_revision INTEGER,
   claimed_inbox_seq INTEGER,
+  claimed_from_seq INTEGER,
   progress_signature TEXT,
   stagnation_key TEXT,
   stagnation_count INTEGER NOT NULL DEFAULT 0,
@@ -631,6 +633,14 @@ export function openCoordinationDb({
               conn.exec(LEGACY_V2_TABLES_SQL)
             }
             conn.exec(SCHEMA_SQL)
+            // v3 -> v4: `CREATE TABLE IF NOT EXISTS` leaves pre-existing tables untouched,
+            // so additive columns are applied explicitly for databases created before v4.
+            if (version < 4) {
+              const worksColumns = new Set(conn.prepare('PRAGMA table_info(works)').all().map(col => col.name))
+              if (!worksColumns.has('claimed_from_seq')) {
+                conn.exec('ALTER TABLE works ADD COLUMN claimed_from_seq INTEGER')
+              }
+            }
             conn.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
             conn.exec('COMMIT')
           } catch (error) {
@@ -1636,6 +1646,11 @@ export function openCoordinationDb({
         const unreadRows = stmt.unreadInbox.all(work.work_id)
 
         stmt.deleteReady.run(work.work_id)
+        // `claimed_from_seq` freezes the contiguous consumed watermark at claim time:
+        // it partitions the inbox EXACTLY — every request/revise row with `seq <=` it was
+        // consumed by an earlier turn's batch, so batch membership never has to be inferred
+        // from `read_at` timestamps (which collide within one millisecond and are absent on
+        // an unclaimed work). NULL on rows claimed before this column existed.
         db.prepare(`
           UPDATE works
           SET status = 'running',
@@ -1644,10 +1659,11 @@ export function openCoordinationDb({
               claimed_at = ?,
               claimed_revision = revision,
               claimed_inbox_seq = ?,
+              claimed_from_seq = ?,
               started_at = COALESCE(started_at, ?),
               updated_at = ?
           WHERE work_id = ?
-        `).run(claimToken, toSql(owner), ts, maxSeq, ts, ts, work.work_id)
+        `).run(claimToken, toSql(owner), ts, maxSeq, work.last_consumed_seq ?? 0, ts, ts, work.work_id)
 
         const unread = unreadRows.map(mapInbox)
         return {
