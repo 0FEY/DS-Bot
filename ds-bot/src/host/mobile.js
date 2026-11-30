@@ -8,10 +8,11 @@ import { readFileSync } from 'node:fs'
 import { open, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { extname, isAbsolute, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { openTurnAt } from './btw.js'
 import { HANDOFF_ACK, HISTORY_TIMEOUT_MS, isSilentTurnText, SOURCE_KIND } from './constants.js'
-import { expandHome, within } from './folders.js'
+import { within } from './folders.js'
+import { cleanLocalTarget } from './local-targets.js'
+import { approvedRealDirectory, readFileWithinRoot, rootedAccessPath } from './safe-file.js'
 import { extractLocalMarkdownImages } from './im/outbound-images.js'
 import { PREVIEW_EDGE, previewImage } from './preview.js'
 import { addressOf } from './session-follow.js'
@@ -991,21 +992,16 @@ export function install(rt) {
     const sessionId = String(body.sessionId ?? '')
     const raw = typeof body.path === 'string' ? body.path.trim() : ''
     if (raw === '') throw Object.assign(new Error('No image named'), { code: 'bot/invalid' })
-    const noHash = raw.split('#')[0].split('?')[0]
-    let decoded = noHash
-    try { decoded = decodeURIComponent(noHash) } catch { /* keep raw if malformed % */ }
-    if (/^[a-z][a-z0-9+.-]*:/i.test(decoded) && !/^[a-z]:[\\/]/i.test(decoded) && !/^file:\/\//i.test(decoded)) {
-      throw Object.assign(new Error('Unsupported image scheme'), { code: 'bot/invalid' })
+    let cleanPath
+    try {
+      cleanPath = cleanLocalTarget(raw, {
+        empty: 'No image named',
+        unsupported: 'Unsupported image scheme',
+        invalidFileUrl: 'Invalid image URL',
+      })
+    } catch (error) {
+      throw Object.assign(error, { code: 'bot/invalid' })
     }
-    let cleanPath = decoded
-    if (/^file:\/\//i.test(noHash)) {
-      try {
-        cleanPath = fileURLToPath(noHash)
-      } catch {
-        throw Object.assign(new Error('Invalid image URL'), { code: 'bot/invalid' })
-      }
-    }
-    cleanPath = expandHome(cleanPath)
     const groupOwner = rt.groupOwners?.get(sessionId)
     const pastOwner = rt.pastOwners.get(sessionId)
     const room = rt.roomOf(sessionId) ?? rt.roomOf(groupOwner?.roomId ?? pastOwner?.roomId)
@@ -1028,9 +1024,12 @@ export function install(rt) {
     const baseDir = rt.sessionFolder?.(agent?.session) ?? rt.workDirOf?.({ botId, roomId: room?.id }) ?? rt.teamFolder?.() ?? rt.defaultTeamFolder?.()
     if (!baseDir) throw Object.assign(new Error('Workspace unavailable'), { code: 'bot/not-found' })
     const realBase = await (rt.realBeyond?.(baseDir) ?? rt.real(baseDir))
-    const candidate = resolve(realBase, cleanPath)
+    const baseOpenPath = await rootedAccessPath(cleanPath, baseDir, realBase)
+    let openPath = baseOpenPath
+    let authorizedRoot = realBase
+    const candidate = baseOpenPath ?? resolve(realBase, cleanPath)
     let realPath = await (rt.realBeyond?.(candidate) ?? rt.real(candidate))
-    let allowed = within(realPath, realBase)
+    let allowed = baseOpenPath !== undefined && within(baseOpenPath, realBase) && within(realPath, realBase)
     // When a group member has its own working folder distinct from the group's
     // session folder, check the validated author's folder first for relative paths
     // so a same-named file in the team workspace never shadows the author's image.
@@ -1039,10 +1038,14 @@ export function install(rt) {
       if (authorDir) {
         const realAuthorBase = await (rt.realBeyond?.(authorDir) ?? rt.real(authorDir))
         if (realAuthorBase !== realBase) {
-          const authorCandidate = resolve(realAuthorBase, cleanPath)
+          const authorOpenPath = await rootedAccessPath(cleanPath, authorDir, realAuthorBase)
+          const authorCandidate = authorOpenPath ?? resolve(realAuthorBase, cleanPath)
           const realAuthorPath = await (rt.realBeyond?.(authorCandidate) ?? rt.real(authorCandidate))
-          if (within(realAuthorPath, realAuthorBase) && await stat(realAuthorPath).then(info => info.isFile(), () => false)) {
+          if (authorOpenPath !== undefined && within(authorOpenPath, realAuthorBase) && within(realAuthorPath, realAuthorBase)
+            && await stat(realAuthorPath).then(info => info.isFile(), () => false)) {
             realPath = realAuthorPath
+            openPath = authorOpenPath
+            authorizedRoot = realAuthorBase
             allowed = true
           }
         }
@@ -1060,23 +1063,57 @@ export function install(rt) {
         ] : []),
       ].filter(Boolean)
       for (const dir of new Set(workDirs)) {
-        if (within(realPath, await rt.real(dir))) { allowed = true; break }
+        const realDir = await rt.real(dir)
+        const rooted = await rootedAccessPath(cleanPath, dir, realDir)
+        if (rooted !== undefined && within(rooted, realDir) && within(realPath, realDir)) {
+          openPath = rooted
+          authorizedRoot = realDir
+          allowed = true
+          break
+        }
       }
       if (!allowed) {
-        const containsImage = dir => within(realPath, resolve(dir))
+        const approvedImageRoot = async (dirs) => {
+          for (const dir of dirs ?? []) {
+            const approved = await approvedRealDirectory(dir)
+            const rooted = approved === undefined ? undefined : await rootedAccessPath(cleanPath, approved, approved)
+            if (rooted !== undefined && within(rooted, approved) && within(realPath, approved)) return { approved, rooted }
+          }
+          return undefined
+        }
         const extraRoomId = roomId ?? groupOwner?.roomId ?? pastOwner?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId
-        allowed = rt.extraDirsOf({ botId: extraRoomId === undefined ? botId : undefined, roomId: extraRoomId }).some(containsImage)
+        const roomGrant = await approvedImageRoot(rt.extraDirsOf({ botId: extraRoomId === undefined ? botId : undefined, roomId: extraRoomId }))
+        if (roomGrant !== undefined) {
+          openPath = roomGrant.rooted
+          authorizedRoot = roomGrant.approved
+          allowed = true
+        }
         const extraAuthorId = botId ?? requestedAuthorId
         // Owning a room Session does not prove the Bot linked a particular image.
-        if (!allowed && extraRoomId !== undefined && typeof extraAuthorId === 'string'
-          && rt.extraDirsOf({ botId: extraAuthorId, roomId: extraRoomId }).some(containsImage)) {
-          allowed = trustedAuthorId === extraAuthorId
-            || await roomHasImageReply(extraRoomId, targetSessionId, extraAuthorId, raw, botId !== undefined)
+        const authorGrant = allowed === true || extraRoomId === undefined || typeof extraAuthorId !== 'string'
+          ? undefined
+          : await approvedImageRoot(rt.extraDirsOf({ botId: extraAuthorId, roomId: extraRoomId }))
+        if (authorGrant !== undefined && (trustedAuthorId === extraAuthorId
+          || await roomHasImageReply(extraRoomId, targetSessionId, extraAuthorId, raw, botId !== undefined))) {
+          openPath = authorGrant.rooted
+          authorizedRoot = authorGrant.approved
+          allowed = true
         }
       }
       if (!allowed && allowAgentArtifacts && rt.engineOfBot(rt.botOf(authorId ?? botId)) === 'local-antigravity') {
-        const userHome = await rt.real(homedir())
-        allowed = ['antigravity-cli', 'antigravity'].some(dir => within(realPath, resolve(userHome, '.gemini', dir, 'brain')))
+        const rawUserHome = resolve(homedir())
+        const realUserHome = await rt.real(homedir())
+        for (const dir of ['antigravity-cli', 'antigravity']) {
+          const artifactRoot = resolve(rawUserHome, '.gemini', dir, 'brain')
+          const realArtifactRoot = resolve(realUserHome, '.gemini', dir, 'brain')
+          const rooted = await rootedAccessPath(cleanPath, artifactRoot, realArtifactRoot)
+          if (rooted !== undefined && within(rooted, realArtifactRoot) && within(realPath, realArtifactRoot)) {
+            openPath = rooted
+            authorizedRoot = realArtifactRoot
+            allowed = true
+            break
+          }
+        }
       }
       if (!allowed) {
         const partIds = new Set([
@@ -1089,19 +1126,56 @@ export function install(rt) {
         for (const partSessionId of partIds) {
           const partAgent = await rt.resolveAgent(partSessionId).catch(() => undefined)
           const partDir = rt.sessionFolder?.(partAgent?.session)
-          if (partDir && within(realPath, await rt.real(partDir))) { allowed = true; break }
+          if (partDir) {
+            const realPartDir = await rt.real(partDir)
+            const rooted = await rootedAccessPath(cleanPath, partDir, realPartDir)
+            if (rooted !== undefined && within(rooted, realPartDir) && within(realPath, realPartDir)) {
+              openPath = rooted
+              authorizedRoot = realPartDir
+              allowed = true
+              break
+            }
+          }
         }
       }
     }
-    if (!allowed || await rt.inData?.(realPath)) {
+    // Same private-Bot and sensitive-directory fences as outbound-files.js: a
+    // shared workspace can still hold a nested folder of a private Bot, and its
+    // images must not reach other readers. In a group chat the image is read on
+    // behalf of every reader, not of its author, so no Bot is `self` there.
+    const self = room !== undefined ? undefined : authorId ?? botId
+    const privateOwnerOf = typeof rt.privateOwnerOf === 'function'
+      ? async (target, base) => rt.privateOwnerOf(target, { self, base })
+      : async () => undefined
+    const privateOwner = (await privateOwnerOf(realPath, realBase))
+      ?? (openPath !== undefined && openPath !== realPath ? await privateOwnerOf(openPath, realBase) : undefined)
+    const realOf = async path => (rt.realBeyond?.(path) ?? rt.real(path))
+    const home = await realOf(homedir()).catch(() => resolve(homedir()))
+    const team = rt.teamFolder?.()
+    const realTeam = team === undefined ? undefined : await realOf(team)
+    const hitsSensitive = async (dir) => {
+      const realDir = await realOf(dir)
+      const workspaceException = realTeam !== undefined && within(realPath, realTeam) && realTeam !== realDir && within(realTeam, realDir)
+      return [resolve(dir), realDir].some(candidate => within(realPath, candidate) && !workspaceException)
+    }
+    let sensitive = false
+    for (const dir of [resolve(home, '.dsh'), resolve(home, '.ds-bot')]) {
+      if (await hitsSensitive(dir)) { sensitive = true; break }
+    }
+    if (!allowed || authorizedRoot === undefined || openPath === undefined || privateOwner !== undefined || sensitive || await rt.inData?.(realPath)) {
       throw Object.assign(new Error('Image outside workspace'), { code: 'bot/forbidden' })
     }
     const mime = MARKDOWN_IMAGE_MIMES.get(extname(realPath).toLowerCase())
     if (mime === undefined) throw Object.assign(new Error('Unsupported image format'), { code: 'bot/invalid' })
-    const info = await stat(realPath).catch(() => undefined)
-    if (info?.isFile() !== true) throw Object.assign(new Error('Image not found'), { code: 'bot/not-found' })
-    if (info.size > MARKDOWN_IMAGE_MAX) throw Object.assign(new Error('Image too large'), { code: 'bot/refused' })
-    const bytes = await readFile(realPath)
+    let bytes
+    try {
+      bytes = await readFileWithinRoot(authorizedRoot, openPath, MARKDOWN_IMAGE_MAX)
+    } catch (error) {
+      if (error?.safeFileReason === 'too-large') throw Object.assign(new Error('Image too large'), { code: 'bot/refused' })
+      if (error?.safeFileReason === 'outside') throw Object.assign(new Error('Image outside workspace'), { code: 'bot/forbidden' })
+      if (error?.safeFileReason === 'changed') throw Object.assign(new Error('Image changed while reading'), { code: 'bot/refused' })
+      throw Object.assign(new Error('Image not found'), { code: 'bot/not-found' })
+    }
     const rev = `${bytes.length}:${createHash('sha256').update(bytes).digest('hex').slice(0, 16)}`
     if (typeof body.knownRev === 'string' && body.knownRev === rev) {
       return { mime, unchanged: true, size: bytes.length, rev }

@@ -28,8 +28,8 @@
 /* Frameless non-fullscreen windows (main window and start window): keep a caption-height strip
    along the top draggable while a modal card or picker is up, and keep the card below it and
    non-draggable so buttons and inputs always take clicks. */
-:is(html[data-windows-titlebar],html[data-frame=band]):not([data-fullscreen]) .dsb-card-layer{--dsb-card-top:var(--dsh-windows-titlebar-height,40px);padding-top:var(--dsb-card-top)}
-:is(html[data-windows-titlebar],html[data-frame=band]):not([data-fullscreen]) .dsb-card-layer::before{content:"";position:absolute;inset:0 0 auto;height:var(--dsb-card-top,40px);z-index:1;-webkit-app-region:drag;app-region:drag}
+:is(html[data-windows-titlebar],html[data-frame=band]):not([data-fullscreen]) .dsb-card-layer{--dsb-card-top:var(--bt-titlebar-h,52px);padding-top:var(--dsb-card-top)}
+:is(html[data-windows-titlebar],html[data-frame=band]):not([data-fullscreen]) .dsb-card-layer::before{content:"";position:absolute;inset:0 0 auto;height:var(--dsb-card-top,52px);z-index:1;-webkit-app-region:drag;app-region:drag}
 :is(html[data-windows-titlebar],html[data-frame=band]):not([data-fullscreen]) .dsb-card-layer[data-leaving]::before{-webkit-app-region:initial;app-region:initial}
 @media (prefers-color-scheme:dark){.dsb-card-layer{background:rgba(0,0,0,.5)}}
 .dsb-card-layer[data-open]{opacity:1;transition:opacity .22s ease-out}

@@ -24,6 +24,7 @@ const textOnly = process.argv.includes('--text-only')
 const holdCompact = process.argv.includes('--hold-compact')
 const failResume = process.argv.includes('--fail-resume')
 const failStart = process.argv.includes('--fail-start')
+const cacheMcpTools = process.argv.includes('--cache-mcp-tools')
 const folderHandoff = process.argv.includes('--folder-handoff')
 const recordAt = process.argv.indexOf('--record')
 const recordPath = recordAt === -1 ? undefined : process.argv[recordAt + 1]
@@ -69,6 +70,38 @@ async function elicitTurn(thread, turnId, text) {
   notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
 }
 
+// Mirrors real codex-cli 0.171.0: POST /mcp initialize -> notifications/initialized
+// -> tools/list once per loaded thread, with 0 GET /mcp SSE streams opened.
+async function fetchMcpToolsOnce(params) {
+  const server = params?.config?.mcp_servers?.dsbot
+  if (server === undefined) return []
+  const headers = { ...server.http_headers, 'content-type': 'application/json' }
+  const post = (body) => fetch(server.url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(5_000),
+  })
+  await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fake-codex', version: '1' } } })
+  await post({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })
+  const listed = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }).then(r => r.json())
+  return (listed.result?.tools ?? []).map(tool => tool.name)
+}
+
+async function callMcpTool(params, name, args = {}) {
+  const server = params?.config?.mcp_servers?.dsbot
+  const response = await fetch(server.url, {
+    method: 'POST',
+    headers: { ...server.http_headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name, arguments: args } }),
+    signal: AbortSignal.timeout(5_000),
+  })
+  const raw = await response.text()
+  const lines = raw.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)))
+  const replyMsg = lines.find(item => item.id === 3)
+  return replyMsg?.result?.content?.map(block => block.text ?? '').join('') ?? ''
+}
+
 function runTurn(thread, turnId, text, effort, images = []) {
   if (folderHandoff) {
     const finish = (text) => {
@@ -92,6 +125,32 @@ function runTurn(thread, turnId, text, effort, images = []) {
       }).then(response => response.text()).catch(error => finish(error.message))
       return
     }
+  }
+  if (text.includes('cached-team-tools')) {
+    const finish = out => {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'i1', type: 'agentMessage', text: out } })
+      thread.turn = undefined
+      notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    }
+    void Promise.resolve(thread.cachedTools ?? []).then(
+      names => finish(names.join(', ')),
+      () => finish('MCP transport error'),
+    )
+    return
+  }
+  const callMatch = text.match(/call-team-tool (\S+)/)
+  if (callMatch !== null) {
+    const toolName = callMatch[1]
+    const finish = out => {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'i1', type: 'agentMessage', text: out } })
+      thread.turn = undefined
+      notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    }
+    void Promise.resolve(thread.cachedTools ?? []).then(async (names) => {
+      const result = await callMcpTool(thread.params, toolName, {})
+      finish(`called:${toolName}:${result}; tools:${names.join(', ')}`)
+    }).catch(() => finish('MCP transport error'))
+    return
   }
   if (text.includes('list-team-tools')) {
     const finish = text => {
@@ -234,6 +293,7 @@ process.stdin.on('data', (chunk) => {
         const extra = unknownField(params, THREAD_START)
         if (extra !== undefined) { replyError(id, extra); break }
         const thread = { id: randomUUID(), params }
+        if (cacheMcpTools) thread.cachedTools = fetchMcpToolsOnce(params).catch(() => [])
         threads.set(thread.id, thread)
         reply(id, { thread: { id: thread.id } })
         break
@@ -243,9 +303,11 @@ process.stdin.on('data', (chunk) => {
         if (failResume) { replyError(id, 'thread not found'); break }
         const extra = unknownField(params, THREAD_RESUME)
         if (extra !== undefined) { replyError(id, extra); break }
-        const thread = threads.get(params.threadId) ?? { id: params.threadId }
+        const existing = threads.get(params.threadId)
+        const thread = existing ?? { id: params.threadId }
         // A warm resume uses the loaded thread's existing configuration (#2110).
         thread.params ??= params
+        if (cacheMcpTools && existing === undefined) thread.cachedTools = fetchMcpToolsOnce(params).catch(() => [])
         threads.set(thread.id, thread)
         reply(id, { thread: { id: params.threadId } })
         break
