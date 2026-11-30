@@ -3,12 +3,15 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { afterRound, loopTurn } from './relay-rows.js'
 import { createRuntime } from '../index.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 import { LONG_HEAD, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS, SOURCE_KIND } from '../src/host/constants.js'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { promisesWork } from '../src/host/turns.js'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
+import { CodexEngine } from '../src/host/local-agents/codex.js'
 import { botMentionRule } from '../src/client/user-text-rule.js'
 import { linkMentions } from '../src/client/text.js'
 
@@ -1659,6 +1662,79 @@ test('a member whose every message went out while it worked counts as posted, no
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await settle(() => result() !== undefined)
   assert.deepEqual([result().passed, result().replies.map(reply => reply.text)], [[], ['我看一下。']])
+})
+
+test('Codex group turns show progress during a single CLI step and do not repeat it at completion', async (t) => {
+  const provider = 'local-codex-cli'
+  const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
+  const cwd = mkdtempSync(join(tmpdir(), 'ds-bot-codex-group-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const adapter = new LocalAgentAdapter({
+    rt,
+    cwdFor: async () => cwd,
+    presetFor: () => 'workspace-write',
+    record: () => undefined,
+    saveRecord: () => {},
+    toolsFor: () => [],
+    spawnEngine: (_kind, route, spec) => new CodexEngine(route, {
+      ...spec, command: process.execPath, args: [fileURLToPath(new URL('./fixtures/fake-codex.mjs', import.meta.url))],
+    }, { findExecutable: path => path }),
+  })
+  t.after(() => adapter.dispose())
+  const result = host.round('codex-progress', host.say('@Writer group-progress'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const message = host.begin('gb')
+  const content = []
+  let firstProgress
+  for await (const chunk of adapter.stream({ provider, model: 'default', sessionId: 'gb', messages: [{ ...message, role: 'user' }] })) {
+    if (chunk.type === 'block-end') content[chunk.index] = chunk.block
+    if (chunk.type === 'reasoning-delta' && chunk.text.includes('echo step-1')) {
+      firstProgress = (await progress(host)).replies.map(reply => reply.text)
+    }
+  }
+  host.emit('gb', 'assistant/message', { message: { content } })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settle(() => result() !== undefined)
+  assert.deepEqual(firstProgress ?? [], ['Starting step 1.'])
+  assert.deepEqual(writerText(host), ['Starting step 1.', 'Starting step 2.\n\nStarting step 3.\n\nAll steps completed.'])
+})
+
+test('distinct assistant text blocks in one group reply remain separate paragraphs', async (t) => {
+  const host = await start(t)
+  const result = host.round('paragraphs', host.say('@Writer summarize it'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'assistant/message', { message: { content: [
+    { type: 'text', text: 'First paragraph.' },
+    { type: 'reasoning', text: 'Thinking' },
+    { type: 'text', text: 'Second paragraph.' },
+  ] } })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settle(() => result() !== undefined)
+  assert.deepEqual(writerText(host), ['First paragraph.\n\nSecond paragraph.'])
+})
+
+test('a group reply that outlives the work grace records its duration', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = await start(t)
+  const result = host.round('late-duration', host.say('@Writer run the build'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'tool/call', { callId: 'build', name: 'pwsh', arguments: '{}' })
+  t.mock.timers.tick(ROOM_WORK_GRACE_MS)
+  await settle(() => result() !== undefined)
+  assert.deepEqual(kinds(result()), [['working', 'Writer']])
+  host.emit('gb', 'tool/result', { callId: 'build' })
+  host.finish('gb', 'The build passed.')
+  await settle(() => host.agentOf('r1').calls.length === 1)
+  const post = host.takePost()
+  assert.equal(post.source.late, true)
+  const relay = host.round('late-duration-relay', post)
+  await settle(() => relay() !== undefined)
+  await rt.ledger.flush()
+  const row = rt.ledger.records('group-r1').find(record => record.text === 'The build passed.')
+  assert.equal(typeof row?.duration, 'number')
+  assert.ok(row.duration > 0)
 })
 
 test('a member\'s messages carry how long its turn ran', async (t) => {

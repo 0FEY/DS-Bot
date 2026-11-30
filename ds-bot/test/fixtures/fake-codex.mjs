@@ -223,6 +223,17 @@ function runTurn(thread, turnId, text, effort, images = []) {
     notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
     return
   }
+  if (text.includes('group-progress')) {
+    for (let step = 1; step <= 3; step += 1) {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: `text-${step}`, type: 'agentMessage', text: `Starting step ${step}.` } })
+      notice('item/started', { threadId: thread.id, turnId, item: { id: `command-${step}`, type: 'commandExecution', command: `echo step-${step}` } })
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: `command-${step}`, type: 'commandExecution', exitCode: 0 } })
+    }
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'final', type: 'agentMessage', text: 'All steps completed.' } })
+    thread.turn = undefined
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    return
+  }
   if (!textOnly) {
     notice('item/started', { threadId: thread.id, turnId, item: { id: 'i1', type: 'commandExecution', command: 'ls' } })
     notice('item/completed', { threadId: thread.id, turnId, item: { id: 'i1', type: 'commandExecution', exitCode: 0 } })

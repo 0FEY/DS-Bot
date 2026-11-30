@@ -581,6 +581,16 @@ export function install(rt) {
       showCall(id, entry)
     }
     if (rt.groupOwners.has(id)) rt.touchRoomTurn?.(id)
+    if (event.type === 'text-block') {
+      const text = event.text.trim()
+      if (text !== '' && text !== HANDOFF_ACK && canShowSteps(id, entry)) {
+        const progress = entry.localProgress ??= new Map()
+        progress.set(event.index, event.text)
+        entry.texts.push(absoluteLinks(text, event.cwd))
+        showSteps(id, entry, entry.texts.length)
+      }
+      return
+    }
     if (event.type !== 'activity' && event.type !== 'status') return
     const text = String(event.text ?? '').replace(/^\s*▸\s*/, '').trim()
     if (event.team === true) return
@@ -627,9 +637,11 @@ export function install(rt) {
       || (rt.workOf?.(info) !== undefined && rt.ownsWork?.(botId, rt.workOf(info)) === true))
   const speaksInGroup = (id, info) => rt.groupOwners.has(id) && !(info !== undefined && expectsReply(info))
 
+  const canShowSteps = (id, { info, suppressedSubagent }) => !suppressedSubagent && speaksInGroup(id, info)
+    && !(info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))
   const showSteps = (id, entry, upTo) => {
+    if (!canShowSteps(id, entry)) return
     const info = entry.info
-    if (entry.suppressedSubagent || !speaksInGroup(id, info) || (info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))) return
     for (; entry.shown < upTo; entry.shown += 1) {
       const text = stripWrittenCalls(entry.texts[entry.shown])
       if (text !== '') void rt.roomStepText?.(id, info, text, entry.shown === 0)?.catch(error => rt.warn('ds-bot: step text from %s not posted: %s', id, error))
@@ -1204,6 +1216,7 @@ export function install(rt) {
         entry.since = event.time ?? Date.now()
         entry.texts = []
         entry.shown = 0
+        entry.localProgress = undefined
         entry.step = undefined
         entry.info = undefined
         entry.toolCount = 0
@@ -1364,6 +1377,7 @@ export function install(rt) {
             ...(source.fromTaskId ? { fromTaskId: source.fromTaskId } : {}),
             ...(source.claims === undefined ? {} : { claims: source.claims }),
             ...(source.changes === undefined ? {} : { changes: source.changes }),
+            ...(source.duration === undefined ? {} : { duration: source.duration }),
             ...(source.member ? { member: true } : {}),
             ...(source.mentions ? { mentions: source.mentions } : {}),
             ...(source.route ? { route: source.route } : {}),
@@ -1525,7 +1539,14 @@ export function install(rt) {
         break
       case 'assistant/message': {
         const content = event.data?.message?.content
-        const text = textOf(content)
+        const progress = entry.localProgress
+        entry.localProgress = undefined
+        const text = (Array.isArray(content) ? content : [])
+          .filter((block, index) => block?.type === 'text' && typeof block.text === 'string'
+            && block.text.trim() !== '' && progress?.get(index) !== block.text)
+          .map(block => block.text)
+          .join('\n\n')
+          .trim()
         const called = Array.isArray(content) && content.some(block => block?.type === 'tool-call')
         const messageUsage = event.data?.usage ?? usageChunk(event.data?.stream)
         if (messageUsage !== undefined) entry.usage = messageUsage
@@ -1571,6 +1592,7 @@ export function install(rt) {
         entry.info = undefined
         entry.texts = []
         entry.shown = 0
+        entry.localProgress = undefined
         entry.step = undefined
         entry.toolCount = 0
         entry.workToolCount = 0
@@ -1773,6 +1795,7 @@ export function install(rt) {
           })
         }
 
+        const duration = since === undefined ? undefined : Date.now() - since
         // Route live room waiters / non-coordDb legacy exchanges (never double-deliver coordWorkId turns).
         if (!retry && info?.role === 'room') {
           const waiter = roomWaiters.get(info.exchangeId)
@@ -1787,7 +1810,7 @@ export function install(rt) {
           } else if (!stopped && reason?.kind !== 'aborted') {
             rt.finishLateRoomExchange?.(info.exchangeId)
             if (failure !== undefined) void rt.lateRoomFailure?.(id, info, failure)
-            else void rt.lateRoomReply?.(id, info, groupReply(), { shown, toolCount: workToolCount, turn })
+            else void rt.lateRoomReply?.(id, info, groupReply(), { shown, toolCount: workToolCount, turn, duration })
           } else {
             rt.finishLateRoomExchange?.(info.exchangeId)
             rt.clearGroupPresented?.(id)
@@ -1795,7 +1818,7 @@ export function install(rt) {
         } else if (!retry && speaksInGroup(id, info)) {
           const inRound = failure !== undefined && info === undefined && rt.failRoomTurn?.(id, failure) === true
           if (failure !== undefined) { if (!inRound) void rt.lateRoomFailure?.(id, info ?? {}, failure) }
-          else if (reason?.kind !== 'aborted') void rt.lateRoomReply?.(id, info ?? {}, groupReply(), { shown, toolCount: workToolCount, turn })
+          else if (reason?.kind !== 'aborted') void rt.lateRoomReply?.(id, info ?? {}, groupReply(), { shown, toolCount: workToolCount, turn, duration })
           else rt.clearGroupPresented?.(id)
         } else if (!retry && info !== undefined && info.coordWorkId === undefined) {
           finish(info, replyText())
