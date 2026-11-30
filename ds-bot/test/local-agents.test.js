@@ -2413,6 +2413,32 @@ test('OpenCode does not reuse unselected model thinking levels in another worksp
   assert.deepEqual(secondModel.reasoning?.efforts.map(effort => effort.id), ['low', 'medium', 'high', 'max'])
 })
 
+test('OpenCode CLI-default workspace listings refresh after a live catalog update', async (t) => {
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  const provider = 'local-opencode'
+  const first = join(tmpdir(), 'first')
+  const other = join(tmpdir(), 'other')
+  const options = { discoverDefault: true }
+  const before = [{ id: 'first/old-model' }]
+  const after = [{ id: 'first/new-model' }]
+  const unchanged = [{ id: 'other/model' }]
+  let current = before
+  const probe = t.mock.method(adapter, 'askModels', async (_route, _epoch, cwd, _target, { publishWorkspaceModels }) => {
+    const entries = cwd === first ? current : unchanged
+    publishWorkspaceModels(new Map([[entries[0].id, []]]))
+    return entries
+  })
+
+  assert.deepEqual(await adapter.modelsInWorkspace(provider, 'default', first, options), before)
+  assert.deepEqual(await adapter.modelsInWorkspace(provider, 'default', other, options), unchanged)
+  current = after
+  adapter.recordDiscoveredModels(provider, after, { cwd: first, liveModel: after[0].id })
+  assert.deepEqual(await adapter.modelsInWorkspace(provider, 'default', first, options), after)
+  assert.deepEqual(await adapter.modelsInWorkspace(provider, 'default', other, options), unchanged)
+  assert.equal(probe.mock.callCount(), 3)
+})
+
 test('a reopened OpenCode Session refreshes probed levels only in its workspace', async (t) => {
   const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
   const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))

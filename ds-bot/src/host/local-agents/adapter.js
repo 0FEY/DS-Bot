@@ -239,6 +239,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         ...(model.reasoning ? { reasoning: { ...model.reasoning, efforts: sortEfforts(model.reasoning.efforts ?? []) } } : {}),
       }))
     this.modelCache.set(route, listed)
+    if (scoped && cwd !== undefined && epoch === undefined) this.workspaceModelProbes.get(route)?.delete(`${cwd}\u0000default`)
     // Only the selected model's live options are authoritative; other entries
     // may still be filled in from a probe.
     if (scoped && cwd !== undefined && liveModel !== undefined && listed.some(entry => entry.id === liveModel)) {
