@@ -62,6 +62,7 @@ test('detectInstalledApps detects macOS bundles/CLI, Windows programs/JetBrains/
   )
   const wtSpec = buildLaunchSpec(winApps.find(a => a.id === 'windows-terminal'), 'C:\\repo\\src\\a.js', { platform: 'win32', isDirectory: false })
   assert.equal(wtSpec.args[0], '-d')
+  assert.equal(wtSpec.args[1], 'C:\\repo\\src')
   assert.equal(wtSpec.options.shell, false)
 
   // 3. Linux
@@ -81,17 +82,28 @@ test('OpenInAppStore remembers per-directory default apps across reloads and ope
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const file = join(dir, 'open-in-app-defaults.json')
 
-  const store1 = new OpenInAppStore(file)
+  const store1 = new OpenInAppStore(file, { platform: 'darwin' })
   assert.equal(store1.getDefault('/work/alpha'), null)
   store1.setDefault('/work/alpha/', 'cursor')
   store1.setDefault('/work/beta', 'zed')
+  store1.setDefault('/', 'finder')
   assert.equal(store1.getDefault('/work/alpha'), 'cursor')
   assert.equal(store1.getDefault('/work/beta'), 'zed')
+  assert.equal(store1.getDefault('/'), 'finder')
 
   // Reload from disk in a new store instance.
-  const store2 = new OpenInAppStore(file)
+  const store2 = new OpenInAppStore(file, { platform: 'darwin' })
   assert.equal(store2.getDefault('/work/alpha'), 'cursor')
   assert.equal(store2.getDefault('/work/beta'), 'zed')
+  assert.equal(store2.getDefault('/'), 'finder')
+
+  // Windows platform key normalization preserves drive root and folds case across OSes.
+  const winFile = join(dir, 'open-in-app-win.json')
+  const winStore = new OpenInAppStore(winFile, { platform: 'win32' })
+  winStore.setDefault('C:\\Work\\Alpha\\', 'vscode')
+  winStore.setDefault('C:\\', 'explorer')
+  assert.equal(winStore.getDefault('c:\\work\\alpha'), 'vscode')
+  assert.equal(winStore.getDefault('c:\\'), 'explorer')
 
   // openInExternalApp strips secret env keys and spawns shell-free.
   let captured = null
@@ -104,7 +116,7 @@ test('OpenInAppStore remembers per-directory default apps across reloads and ope
   }
   await openInExternalApp(
     { id: 'vscode', name: 'VS Code', category: 'editor', kind: 'mac-bundle', target: '/Applications/Visual Studio Code.app' },
-    dir,
+    '/work/alpha',
     {
       platform: 'darwin',
       env: {
@@ -126,6 +138,16 @@ test('OpenInAppStore remembers per-directory default apps across reloads and ope
     assert.equal(Object.hasOwn(captured.options.env, leaked), false, `must scrub ${leaked}`)
   }
   assert.equal(readdirSync(dir).some(f => f.endsWith('.tmp')), false, 'atomic store write leaves no leftover .tmp files')
+})
+
+test('OpenInAppStore treats Windows path casing and separators equivalently', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-oia-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'open-in-app-defaults.json')
+  const store = new OpenInAppStore(file, { platform: 'win32' })
+
+  store.setDefault('C:\\Work\\Repo\\', 'cursor')
+  assert.equal(new OpenInAppStore(file, { platform: 'win32' }).getDefault('c:/work/repo'), 'cursor')
 })
 
 test('Windows detection resolves bin/*.cmd to native .exe and never spawns .cmd with shell:false', async () => {

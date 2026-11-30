@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { readAvatar } from './avatar.js'
+import { carryPrefixReusableCompaction } from './cache-prefix.js'
 import {
   CATALOG_PACK_TOOLS,
   COLORS,
@@ -237,9 +238,19 @@ export function install(rt) {
       route: { ...roomRequest([target.id]), expectsResult: true, ...(follows ? { follows } : {}) },
     })
     if (posted?.paused === true) {
-      return `Paused in "${room.name}": no progress detected on this chain. The call to ${target.name} waits until the user continues or writes in the group.`
+      return { receipt: `Paused in "${room.name}": no progress detected on this chain. The call to ${target.name} waits until the user continues or writes in the group.` }
     }
-    return `Called ${target.name} in "${room.name}". Its result returns in the group. Nothing went to its own chat.`
+    // A fully duplicate post woke nobody: the exact same task is already executing, so no
+    // group child work exists and NO result can ever come back. The reply must say exactly
+    // that — persisting "Its result returns in the group" as the request's `delivered`
+    // receipt would be a promise nothing keeps.
+    if (posted?.duplicate === true) {
+      return {
+        duplicate: true,
+        receipt: `Not sent again: ${target.name} is already executing this exact task, so nothing new started in "${room.name}" and no result returns from it. Your message stands in the group, where its members read it.`,
+      }
+    }
+    return { receipt: `Called ${target.name} in "${room.name}". Its result returns in the group. Nothing went to its own chat.` }
   }
 
   const calledInPosts = new Map()
@@ -382,34 +393,51 @@ export function install(rt) {
       if (toUser) {
         const fgTarget = rt.ensureForegroundWorkForBot?.(target.id)
         if (fgTarget === undefined) refuse(`Unknown Bot ${target.name}.`)
-        rt.coordDb.receiveMessage({
-          workId: fgTarget.workId,
-          kind: 'request',
-          dedupKey: request?.dedupKey ?? `delegate_user:${exchangeId}`,
-          senderAddress: senderReturn,
-          senderBotId: sender.id,
-          bodyPreview: oneLine(text, 400),
-          payload: {
-            role: 'request',
+        const userPayload = {
+          role: 'request',
+          audience: 'user',
+          fromId: sender.id,
+          fromName: sender.name,
+          toId: target.id,
+          text: long.text,
+          renderedText: `[Work from ${sender.name} · the user sees your reply here]\n${long.text}`,
+          source: {
+            senderName: sender.name,
             audience: 'user',
-            fromId: sender.id,
-            fromName: sender.name,
-            toId: target.id,
-            text: long.text,
-            renderedText: `[Work from ${sender.name} · the user sees your reply here]\n${long.text}`,
-            source: {
-              senderName: sender.name,
-              audience: 'user',
-              ...(follows ? { follows } : {}),
-            },
-            ...(long.files?.length ? { files: long.files } : {}),
-            ...(long.length !== undefined ? { length: long.length } : {}),
             ...(follows ? { follows } : {}),
-            exchangeId,
           },
-          priority: 'foreground',
-          wake: true,
-        })
+          ...(long.files?.length ? { files: long.files } : {}),
+          ...(long.length !== undefined ? { length: long.length } : {}),
+          ...(follows ? { follows } : {}),
+          exchangeId,
+        }
+        if (typeof rt.admitUserDelegation === 'function') {
+          rt.admitUserDelegation({
+            callerBotId: sender.id,
+            calleeBotId: target.id,
+            title: text,
+            dedupKey: request?.dedupKey ?? `delegate_user:${exchangeId}`,
+            senderAddress: senderReturn,
+            senderBotId: sender.id,
+            senderName: sender.name,
+            text: long.text,
+            bodyPreview: oneLine(text, 400),
+            payload: userPayload,
+            fgWorkId: fgTarget.workId,
+          })
+        } else {
+          rt.coordDb.receiveMessage({
+            workId: fgTarget.workId,
+            kind: 'request',
+            dedupKey: request?.dedupKey ?? `delegate_user:${exchangeId}`,
+            senderAddress: senderReturn,
+            senderBotId: sender.id,
+            bodyPreview: oneLine(text, 400),
+            payload: userPayload,
+            priority: 'foreground',
+            wake: true,
+          })
+        }
         rt.recordPairExchange?.({
           id: exchangeId,
           from: sender.id,
@@ -718,7 +746,7 @@ export function install(rt) {
         const parentWorkId = activeWorks[0]
         const retAddr = rt.returnAddress?.({ sessionId: exec.agent?.id, botId: sender.id, roomId: room.id, workId: parentWorkId })
         const send = async () => {
-          const receipt = await callInGroup(room, sender, target, text.trim(), followUp, {
+          const outcome = await callInGroup(room, sender, target, text.trim(), followUp, {
             worked: callerWorked,
             callerExchangeId: trigger?.exchangeId,
             callerId: trigger?.askedBy,
@@ -726,8 +754,10 @@ export function install(rt) {
             ...(parentWorkId ? { parentWorkId } : {}),
             ...(retAddr ? { returnAddress: retAddr } : {}),
           })
-          rt.markExplicitRoomCall?.(trigger?.exchangeId, target.id)
-          return receipt
+          // A duplicate woke nobody and opened no call: it is never recorded as an
+          // explicit delegation of this turn.
+          if (outcome?.duplicate !== true) rt.markExplicitRoomCall?.(trigger?.exchangeId, target.id)
+          return outcome?.receipt ?? outcome
         }
         return request === undefined ? await send() : answer(await rt.admitRequest(request, send))
       }
@@ -1069,7 +1099,7 @@ export function install(rt) {
     description: 'Main Bot only. Create a new Bot on the user\'s team. It appears in the sidebar and greets the user.',
     parameters: {
       name: { type: 'string', required: true, description: 'Short display name, e.g. "Researcher" or "Editor"' },
-      role: { type: 'string', required: true, description: `Two-to-four character role label shown under the name; at most ${ROLE_MAX} characters` },
+      role: { type: 'string', required: true, description: `Short role label shown under the name; at most ${ROLE_MAX} characters` },
       instructions: { type: 'string', required: true, description: 'What this Bot is responsible for and how it should work' },
       brief: { type: 'string', description: 'Why the user wants it, passed to the new Bot as its first context' },
       model: { type: 'string', description: 'Model the Bot runs on, as provider/model or a model id. Only when the user names one; otherwise the team default model from DS Bot settings, or the model you run on.' },
@@ -1520,8 +1550,9 @@ export function install(rt) {
       const missingFiles = folder === undefined ? [] : missingFileRefs(text, folder)
       const claims = missingFiles.length > 0 ? { missingFiles } : undefined
 
+      let posted
       try {
-        await rt.postToRoom(room, sender, long.text, {
+        posted = await rt.postToRoom(room, sender, long.text, {
           mentions,
           externalPost: true,
           ...(notice ? { route: roomNote(), quiet: true } : named.length > 0 ? { route: roomRequest(named) } : {}),
@@ -1539,7 +1570,7 @@ export function install(rt) {
           } : {}),
           ...(member ? { member: true } : {}),
           ...(sub ? { sub } : {}),
-          ...(long.length ? { length: long.length } : {}),
+          ...(long.length ? { length: long.length, fullText: text } : {}),
           ...(postMentionRefs === undefined ? {} : { postMentionRefs }),
           ...(wholePostMentionRefs === undefined ? {} : { wholePostMentionRefs }),
         }, long.files)
@@ -1548,6 +1579,12 @@ export function install(rt) {
           rt.dropRoomReport?.(reportId)
         }
         return `Could not post in "${room.name}": ${failure.message}`
+      }
+      // A fully duplicate post woke nobody: the exact same task is already executing, so no
+      // result can ever come back from it. The receipt says exactly that — it is what a
+      // request replay shows later, so it must never carry the false promise of an outcome.
+      if (posted?.duplicate === true) {
+        return `Posted in "${room.name}", where the user and its members read it. Nobody answers it again: this exact task is already underway, so your post woke nobody and no result returns from it.`
       }
       if (member && named.length === 0) return `Posted in "${room.name}", where the user and its members read it. Nobody answers it: your post only calls the members you name with @Name.`
       if (notice) return `Posted in "${room.name}" as a notice. Nobody answers it.`
@@ -2430,7 +2467,7 @@ export function install(rt) {
       changed = true
       return { ...tool, parameters: entry.plain }
     })
-    return changed ? ctx.llm.stream({ ...options, tools }) : next()
+    return changed ? ctx.llm.stream(carryPrefixReusableCompaction(options, { ...options, tools })) : next()
   })
 
   let goals = null

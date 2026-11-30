@@ -3105,6 +3105,7 @@ var init_zh = __esm({
       "This file cannot be read here": "这个文件在这里读不了",
       "That wait is no longer open": "这个等待已经结束了",
       "Nothing to send": "没有要发送的内容",
+      "This question is no longer open": "这个提问已经关闭了",
       "This view is no longer open": "这个视图已经关闭了",
       "This is not a photo DS Bot can send": "这不是 DS Bot 能发送的照片",
       "A photo did not arrive. Send it again.": "有张照片没传到，请重新发送。",
@@ -5540,6 +5541,7 @@ var init_ja = __esm({
       "This file cannot be read here": "このファイルはここでは読み取れません",
       "That wait is no longer open": "その待機はすでに終了しています",
       "Nothing to send": "送信する内容がありません",
+      "This question is no longer open": "この質問はすでに閉じられています",
       "This view is no longer open": "このビューはすでに閉じられています",
       "This is not a photo DS Bot can send": "これは DS Bot が送信できる画像ではありません",
       "A photo did not arrive. Send it again.": "画像が届きませんでした。もう一度送信してください。",
@@ -9474,6 +9476,7 @@ var init_ko = __esm({
       "This file cannot be read here": "이 파일은 여기에서 읽을 수 없습니다",
       "That wait is no longer open": "해당 대기가 이미 종료되었습니다",
       "Nothing to send": "보낼 내용이 없습니다",
+      "This question is no longer open": "이 질문은 이미 닫혔습니다",
       "This view is no longer open": "이 보기는 이미 닫혔습니다",
       "This is not a photo DS Bot can send": "DS Bot이 보낼 수 있는 사진이 아닙니다",
       "A photo did not arrive. Send it again.": "사진이 도착하지 않았습니다. 다시 보내 주세요.",
@@ -13410,6 +13413,7 @@ var init_es = __esm({
       "This file cannot be read here": "Este archivo no se puede leer aquí",
       "That wait is no longer open": "Esa espera ya no está abierta",
       "Nothing to send": "Nada que enviar",
+      "This question is no longer open": "Esta pregunta ya no está abierta",
       "This view is no longer open": "Esta vista ya no está abierta",
       "This is not a photo DS Bot can send": "Esta no es una foto que DS Bot pueda enviar",
       "A photo did not arrive. Send it again.": "No llegó una foto. Envíala de nuevo.",
@@ -17303,6 +17307,7 @@ var init_fr = __esm({
       "This file cannot be read here": "Ce fichier ne peut pas être lu ici",
       "That wait is no longer open": "Cette attente est terminée",
       "Nothing to send": "Rien à envoyer",
+      "This question is no longer open": "Cette question n’est plus ouverte",
       "This view is no longer open": "Cette vue n’est plus ouverte",
       "This is not a photo DS Bot can send": "Ce n’est pas une photo que DS Bot peut envoyer",
       "A photo did not arrive. Send it again.": "Une photo n’est pas arrivée. Envoyez-la de nouveau.",
@@ -21237,6 +21242,7 @@ var init_de = __esm({
       "This file cannot be read here": "Diese Datei kann hier nicht gelesen werden",
       "That wait is no longer open": "Dieses Warten ist nicht mehr aktiv",
       "Nothing to send": "Nichts zu senden",
+      "This question is no longer open": "Diese Frage ist nicht mehr offen",
       "This view is no longer open": "Diese Ansicht ist nicht mehr geöffnet",
       "This is not a photo DS Bot can send": "Dies ist kein Foto, das DS Bot senden kann",
       "A photo did not arrive. Send it again.": "Ein Foto ist nicht angekommen. Sende es erneut.",
@@ -41270,10 +41276,11 @@ function PendingQuestion({ sessionId, question, actions, inline, enterToSend = t
     void Promise.resolve().then(make).then(() => {
       if (outcome) actions?.finishQuestionSettle?.("ask_user", question.id, true);
       if (settle) setAnswered(question.id);
-    }, () => {
+    }, (failure) => {
       if (outcome) actions?.finishQuestionSettle?.("ask_user", question.id, false);
       onFail?.();
       setAnswered(null);
+      actions?.reportError?.(failure, "question");
     }).finally(() => {
       busyRef.current = false;
       setBusy(false);
@@ -42717,9 +42724,10 @@ function PendingView({ sessionId, view, actions, inline, bare: bare2 = false }) 
     setBusy(true);
     void Promise.resolve().then(make).then(() => {
       if (settle) setAnswered(view.id);
-    }, () => {
+    }, (failure) => {
       onFail?.();
       setAnswered(null);
+      actions?.reportError?.(failure, "view");
     }).finally(() => {
       busyRef.current = false;
       setBusy(false);
@@ -73382,6 +73390,36 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
 
 // src/shared/release-notes-generated.js
 var RELEASE_NOTES = [
+  {
+    "version": "0.4.3",
+    "date": "2026-11-29",
+    "notes": {
+      "zh": {
+        "items": [
+          "全新设置与模型管理：按服务商独立编辑模型全字段、上下文窗口预设、排序与重试策略；新增顶层账号页、统一联网搜索设置、默认折叠的引擎诊断与插件清单，以及只读窗口保护",
+          "右侧工作区全面升级：支持文件树全文搜索、多标签预览、超大代码文件虚拟化浏览、终端多 Shell 选择/重命名/清空回滚与自动跟随字号、一键用本机编辑器打开与原生拖出文件",
+          "对话与输入框体验对齐：支持附件即选即传与进度重试、运行态回车排队/插话切换、流式 Markdown 线性化与公式复制还原 LaTeX、代码高亮与折叠差异卡片、图片灯箱以及跨换段表情回应延续",
+          "启动与长会话性能优化：修复 macOS 升级后启动白屏与浮窗隐藏 Dock 图标，首屏加载体积近乎减半，支持推送游标续接，显著提升超长会话滚动与流式重绘性能",
+          "系统代理与风险自动审批：新增桌面端系统代理（HTTP/SOCKS/PAC）与绕过规则配置，升级风险驱动自动审批 V2 并增强敏感凭证脱敏",
+          "手机端与本地 CLI 增强：Android 支持应用内预览 Markdown、HTML 与 Word（.docx）文件；新增 Grok CLI 思考强度与本地 CLI 上下文统计",
+          "修复大量稳定性问题：涵盖 Windows 静默更新回滚备份与右侧栏布局、Claude/ACP 回合挂起、飞书/Gmail 连接诊断、定时任务重试与隐私拦截边界"
+        ],
+        "intro": "全新设置与模型管理、全面升级的右侧工作区、对话与输入框体验对齐，并大幅优化启动、流式渲染与长会话性能。"
+      },
+      "en": {
+        "items": [
+          "Redesigned Settings & Models: edit every model field, context-window presets, ordering, and retry policy per provider; added a top-level Account page, unified Web search settings, collapsed Engine diagnostics & runtime plugin list, and read-only window guards",
+          "Upgraded Workspace Right Panel: workspace search, multi-tab file preview, virtualized large code viewing, terminal shell picker/rename/scrollback clear/font-size sync, Open in App, native drag-out, and Excel/Office hints",
+          "Conversation & Composer Parity: eager attachment upload with progress and retry, configurable Enter-while-running (Queue/Steer), linearized streaming Markdown with LaTeX copy restore, highlighted Myers hunk diffs, image lightbox, and rollover-safe reactions",
+          "Startup & Long-Session Performance: fixed macOS post-upgrade blank launch and Dock icon hiding, nearly halved initial bundle size, added resumable feed cursors, and sped up long-session scrolling and streaming rendering",
+          "System Proxy & Risk-Based Auto-Approval: added HTTP/SOCKS/PAC proxy settings with bypass rules, plus Risk-Based Auto-Approval V2 with stronger credential redaction",
+          "Mobile & Local CLI Upgrades: Android in-app preview for Markdown, HTML, and Word (.docx) files; Grok CLI thinking effort and persisted local CLI context-window stats",
+          "Stability & Bug Fixes: fixes for Windows silent-update recovery and right-panel layout, Claude/ACP turn hangs, Feishu/Gmail diagnostics, scheduled turn retries, and privacy guard boundaries"
+        ],
+        "intro": "Redesigned Settings and Models, an upgraded Workspace Right Panel, full conversation and composer parity, plus major startup and long-session performance gains."
+      }
+    }
+  },
   {
     "version": "0.4.2",
     "date": "2026-11-28",
