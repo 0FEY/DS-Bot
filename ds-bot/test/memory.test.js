@@ -5,6 +5,7 @@ import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { format } from 'node:util'
+import { stableCacheKey } from '../src/host/cache-key.js'
 import { createRuntime } from '../index.js'
 import {
   MEMORY_LIMITS, addLink, cleanEntry, cleanTopic, formatEntry, insertEntry, looksLikeKey,
@@ -1494,7 +1495,7 @@ test('when a turn ends, the memory review keeps what the user said, through the 
   ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
   await reviewed(call)
   assert.equal(requests.length, 1)
-  assert.equal(requests[0].sessionId, 'mem-review:b2')
+  assert.equal(requests[0].sessionId, stableCacheKey('mem-review:b2'))
   assert.match(requests[0].system, /^You keep the long-term memory of one Bot/)
   assert.doesNotMatch(requests[0].system, /"team": true/)
   assert.equal(requests[0].messages[0].content[0].text, [
@@ -2993,7 +2994,7 @@ test('a memory summary names a dedicated memory cache session on both of its tri
   const view = (await call('memory-view', { botId: 'b2' })).value
   assert.equal(view.error, null)
   assert.equal(view.summary?.text, 'You like tea.')
-  assert.deepEqual(requests.map(request => [request.sessionId, request.maxTokens, request.purpose]), [['mem-panel:b2', 16384, undefined], ['mem-panel:b2', 32768, undefined]])
+  assert.deepEqual(requests.map(request => [request.sessionId, request.maxTokens, request.purpose]), [[stableCacheKey('mem-panel:b2'), 16384, undefined], [stableCacheKey('mem-panel:b2'), 32768, undefined]])
 })
 
 test('a memory panel question names a dedicated memory cache session', async (t) => {
@@ -3002,7 +3003,7 @@ test('a memory panel question names a dedicated memory cache session', async (t)
   const answer = await call('memory-ask', { botId: 'b2', text: 'What do you remember?' })
   assert.equal(answer.ok, true)
   assert.equal(answer.value.reply, 'You have no entries yet.')
-  assert.equal(requests[0].sessionId, 'mem-panel:b2')
+  assert.equal(requests[0].sessionId, stableCacheKey('mem-panel:b2'))
 })
 
 test('a memory review of a Bot chat names a dedicated memory cache session and saves its changes', async (t) => {
@@ -3015,7 +3016,7 @@ test('a memory review of a Bot chat names a dedicated memory cache session and s
   ctx.emit('agent/status', { agent: { id: 'b2', session: idleSession }, status: 'idle' })
   await reviewed(call)
   assert.equal(requests.length, 1)
-  assert.equal(requests[0].sessionId, 'mem-review:b2')
+  assert.equal(requests[0].sessionId, stableCacheKey('mem-review:b2'))
   assert.match(read('bots', 'b2', 'MEMORY.md'), /The user wants this remembered/)
 })
 
@@ -3042,7 +3043,7 @@ test('a memory call isolates its cache session across chat parts while billing u
   t.after(() => stop())
   const answer = await call('memory-ask', { botId: 'b2', text: 'Which part?' })
   assert.equal(answer.ok, true)
-  assert.equal(requests[0].sessionId, 'mem-panel:b2')
+  assert.equal(requests[0].sessionId, stableCacheKey('mem-panel:b2'))
   const meter = ctx.listeners.get('llm/stream').find(listener => /tags\.get/.test(String(listener)))
   for await (const chunk of meter(requests[0], async function* () { yield { type: 'usage', usage: { inputTokens: 30, outputTokens: 5 } } })) assert.equal(chunk.type, 'usage')
   const usage = (await call('usage', { timeZone: 'UTC' })).value

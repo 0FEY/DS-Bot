@@ -1588,6 +1588,21 @@ export function install(rt) {
         return { status: 'error', error }
       }
     }
+    // Prefer point observation (`observeSession`) over `readSession`: DSH's `readSession`
+    // runs a full persistence corpus `list()` preflight before reading one Session.
+    if (typeof query?.observeSession === 'function') {
+      let obs
+      try {
+        obs = await query.observeSession(sessionId, { projectionMode: 'none', signal })
+        const events = Array.isArray(obs?.events) ? [...obs.events] : []
+        return preferLiveIfNewer({ status: 'ok', events })
+      } catch (error) {
+        if (isMissingSessionError(error) || isNotFoundSessionError(error)) return preferLiveIfNewer({ status: 'not_found', events: [] })
+        return { status: 'error', error }
+      } finally {
+        try { obs?.[Symbol.dispose]?.() } catch {}
+      }
+    }
     if (typeof query?.readSession === 'function') {
       try {
         const seen = await query.readSession(sessionId)
