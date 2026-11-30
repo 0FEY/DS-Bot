@@ -2319,6 +2319,7 @@ export const DE = {
   'Speech recognition': 'Spracherkennung',
   'Dictation provider': 'Diktatanbieter',
   'Use DeepSeek for dictation': 'DeepSeek für das Diktat verwenden',
+  'Stop using DeepSeek': 'DeepSeek nicht mehr verwenden',
   'In use': 'In Verwendung',
   'Stopped by the security kill list': 'Von der Sicherheits-Kill-Liste gestoppt',
   'Approval needed': 'Genehmigung erforderlich',

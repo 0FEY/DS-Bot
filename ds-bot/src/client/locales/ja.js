@@ -2285,6 +2285,7 @@ export const JA = {
   "Speech recognition": "音声認識",
   "Dictation provider": "音声入力プロバイダー",
   "Use DeepSeek for dictation": "音声入力に DeepSeek を使う",
+  "Stop using DeepSeek": "DeepSeek の使用を停止",
   "In use": "使用中",
   "Stopped by the security kill list": "セキュリティキルリストによって停止されました",
   "Approval needed": "再承認が必要",
