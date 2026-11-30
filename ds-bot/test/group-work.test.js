@@ -577,6 +577,63 @@ for (const queued of [false, true]) test(`startup delivers a saved group questio
   await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
 })
 
+for (const [outcome, end] of [['completed'], ['yielded'], ['running', 'completed'], ['running', 'yielded']]) test(
+  `startup delivers an early saved answer when the original turn is ${outcome}${end ? ` then ${end}` : ''}`, async (t) => {
+  let host
+  host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
+  const room = rt.roomOf('r1')
+  const { workId } = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const key = 'original-delegation'
+  rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
+  const worker = host.agentOf('gb')
+  worker.session.snapshotEvents = () => []
+  const { targetWorkId, message } = rt.askBackWork(workId, 'Which guide should I check?')
+  await rt.wakeRoomClarification(targetWorkId, 'ask', message)
+  host.begin('ga')
+  await host.tool('answer_work', { work_id: workId, answer: 'Check the setup guide.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  assert.equal(rt.coordDb.getWork(workId).status, 'running')
+  assert.equal(worker.inbox.nextTurn.length, 0, 'a live worker must not receive a second turn yet')
+
+  worker.status = outcome === 'running' ? 'running' : 'idle'
+  const queryDeliveryStatus = rt.queryDeliveryStatus
+  rt.queryDeliveryStatus = async (sid, query, opts) => sid === 'gb' && query.idempotencyKey === key
+    ? { status: outcome === 'yielded' ? 'completed' : outcome, turn: 1, consumed: true, yielded: outcome === 'yielded' }
+    : queryDeliveryStatus(sid, query, opts)
+  await rt.settleRoomBatches()
+  if (outcome === 'running') {
+    assert.equal(worker.inbox.nextTurn.length, 0, 'startup must adopt, not interrupt, a running turn')
+    worker.status = 'idle'
+    host.emit('gb', 'turn/end', { turn: 1, reason: end === 'yielded' ? { kind: 'yielded', reason: 'waiting_ask_back' } : { kind: end } })
+    await settle(() => worker.inbox.nextTurn.length === 1)
+  }
+  assert.equal(worker.inbox.nextTurn.length, 1, 'the saved answer must be queued once')
+  assert.equal(rt.coordDb.getWork(workId).status, 'running')
+  assert.match(text(host.begin('gb')), /Check the setup guide\./)
+  host.finish('gb', 'The setup guide is correct.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+})
+
+test('startup does not replay a completed group clarification answer missing its inbox acknowledgement', async (t) => {
+  const host = await start(t)
+  const room = rt.roomOf('r1')
+  const { workId } = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  rt.askBackWork(workId, 'Which guide should I check?')
+  rt.answerWork(workId, 'Check the setup guide.', { senderBotId: 'a' })
+  const answer = rt.coordDb.listInbox(workId, { unreadOnly: true }).find(message => message.kind === 'answer')
+  const key = `room-clarification:${workId}:${answer.seq}`
+  rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
+  const queryDeliveryStatus = rt.queryDeliveryStatus
+  rt.queryDeliveryStatus = async (sid, query, opts) => sid === 'gb' && query.idempotencyKey === key
+    ? { status: 'completed', consumed: true, turn: 2, assistantText: 'The setup guide is correct.' }
+    : queryDeliveryStatus(sid, query, opts)
+
+  await rt.settleRoomBatches()
+  assert.equal(host.agentOf('gb').calls.length, 0)
+  assert.equal(rt.coordDb.getWork(workId).status, 'done')
+  assert.ok(!rt.coordDb.listInbox(workId, { unreadOnly: true }).some(message => message.kind === 'answer'))
+})
+
 test('replaying a queued group result after the batch closed cannot wake its caller again', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const host = await start(t)
