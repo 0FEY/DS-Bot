@@ -1341,6 +1341,11 @@ var init_zh = __esm({
       "Searching online": "上网搜索",
       "Reading a page": "阅读网页",
       "Running shell commands": "运行命令",
+      "Running subagent": "运行子代理",
+      "Running subagent · {role}": "运行子代理 · {role}",
+      "Waiting on subagent": "等待子代理",
+      "Waiting on subagent · {role}": "等待子代理 · {role}",
+      "Waiting on {count} subagents": "等待 {count} 个子代理",
       "Opening a file": "打开文件",
       "Looking through files": "查找文件",
       "Writing changes": "写入修改",
@@ -4672,6 +4677,11 @@ var init_ja = __esm({
       "Searching online": "Web を検索中",
       "Reading a page": "ページを読み取り中",
       "Running shell commands": "コマンドを実行中",
+      "Running subagent": "サブエージェントを実行中",
+      "Running subagent · {role}": "サブエージェントを実行中 · {role}",
+      "Waiting on subagent": "サブエージェントを待機中",
+      "Waiting on subagent · {role}": "サブエージェントを待機中 · {role}",
+      "Waiting on {count} subagents": "{count} 件のサブエージェントを待機中",
       "Opening a file": "ファイルを開いています",
       "Looking through files": "ファイルを検索中",
       "Writing changes": "変更を書き込み中",
@@ -8595,6 +8605,11 @@ var init_ko = __esm({
       "Searching online": "웹 검색 중",
       "Reading a page": "웹페이지 읽는 중",
       "Running shell commands": "셸 명령어 실행 중",
+      "Running subagent": "서브에이전트 실행 중",
+      "Running subagent · {role}": "서브에이전트 실행 중 · {role}",
+      "Waiting on subagent": "서브에이전트 대기 중",
+      "Waiting on subagent · {role}": "서브에이전트 대기 중 · {role}",
+      "Waiting on {count} subagents": "서브에이전트 {count}개 대기 중",
       "Opening a file": "파일 여는 중",
       "Looking through files": "파일 찾는 중",
       "Writing changes": "변경사항 작성 중",
@@ -12534,6 +12549,11 @@ var init_es = __esm({
       "Searching online": "Buscando en línea",
       "Reading a page": "Leyendo una página",
       "Running shell commands": "Ejecutando comandos de terminal",
+      "Running subagent": "Ejecutando subagente",
+      "Running subagent · {role}": "Ejecutando subagente · {role}",
+      "Waiting on subagent": "Esperando al subagente",
+      "Waiting on subagent · {role}": "Esperando al subagente · {role}",
+      "Waiting on {count} subagents": "Esperando a {count} subagentes",
       "Opening a file": "Abriendo un archivo",
       "Looking through files": "Buscando en archivos",
       "Writing changes": "Escribiendo cambios",
@@ -16444,6 +16464,11 @@ var init_fr = __esm({
       "Searching online": "Recherche en ligne",
       "Reading a page": "Lecture d’une page",
       "Running shell commands": "Exécution de commandes shell",
+      "Running subagent": "Exécution du sous-agent",
+      "Running subagent · {role}": "Exécution du sous-agent · {role}",
+      "Waiting on subagent": "En attente du sous-agent",
+      "Waiting on subagent · {role}": "En attente du sous-agent · {role}",
+      "Waiting on {count} subagents": "En attente de {count} sous-agents",
       "Opening a file": "Ouverture d’un fichier",
       "Looking through files": "Parcours des fichiers",
       "Writing changes": "Écriture des modifications",
@@ -20367,6 +20392,11 @@ var init_de = __esm({
       "Searching online": "Sucht im Web",
       "Reading a page": "Liest eine Webseite",
       "Running shell commands": "Führt Befehle aus",
+      "Running subagent": "Subagent wird ausgeführt",
+      "Running subagent · {role}": "Subagent wird ausgeführt · {role}",
+      "Waiting on subagent": "Wartet auf Subagent",
+      "Waiting on subagent · {role}": "Wartet auf Subagent · {role}",
+      "Waiting on {count} subagents": "Wartet auf {count} Subagenten",
       "Opening a file": "Öffnet eine Datei",
       "Looking through files": "Durchsucht Dateien",
       "Writing changes": "Schreibt Änderungen",
@@ -51871,7 +51901,9 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
   const liveActivity = groupPart === "response" || !running ? void 0 : stepLiveActivity(data);
   const thinking = groupPart === "response" || !shown ? void 0 : thinkingStep(members);
   const ms = useThinkingMs({ sessionId, turn: data.turn, settledSteps: members.filter((step) => step.status !== "running").length, skip: hidden || reasoning === "" });
-  useLiveNote(actions, sessionId, `text:${node.key ?? data.seq}`, !hidden && running && texts2.length > 0 ? { text: true } : null);
+  const hasSubagent = running && data.blocks.some((block) => block.kind === "reasoning" && String(block.text ?? "").includes("▸ Subagent"));
+  const textLen = hasSubagent ? texts2.reduce((sum, text) => sum + text.length, 0) : 0;
+  useLiveNote(actions, sessionId, `text:${node.key ?? data.seq}`, !hidden && running && texts2.length > 0 ? hasSubagent ? { text: true, len: textLen } : { text: true } : null);
   useLiveNote(actions, sessionId, `agent:${node.key ?? data.seq}`, !hidden && liveActivity !== void 0 ? localActivityNote(liveActivity) : null);
   if (hidden) return (0, import_react40.createElement)(CellEmpty);
   const relays = relayPart(data, groupPart) ? relaysBefore(contexts, steps, data) : [];
@@ -52986,6 +53018,18 @@ function localActivityNote(raw, fallbackTool) {
   if (line === "") return fallbackTool ? { label: null, state: fallbackTool === "read" ? "searching" : "working" } : null;
   const head = line.split(/[\s:()[\]]+/)[0] ?? "";
   if (metaToolTextName(line) !== void 0) return { label: null, state: "working" };
+  const waitMany = /^waiting on (\d+) subagents\b/i.exec(line);
+  if (waitMany) return { label: t("Waiting on {count} subagents", { count: Number(waitMany[1]) }), state: "waiting", waiting: true };
+  const waitOne = /^waiting on subagent(?:\s*[·:]\s*(.+))?$/i.exec(line);
+  if (waitOne) {
+    const role = waitOne[1]?.trim();
+    return { label: role ? t("Waiting on subagent · {role}", { role }) : t("Waiting on subagent"), state: "waiting", waiting: true };
+  }
+  if (/^(?:subagent|invoke_subagent|subagent_fork|spawn_(?:sub)?agent|swarm)\b/i.test(head) || /^(?:run\s+)?invoke_subagent\b/i.test(line)) {
+    const roleMatch = /^subagent\s*\((.+?)\)(?:\s*:|$)/i.exec(line);
+    const role = roleMatch?.[1]?.split("·")[0]?.trim();
+    return { label: role ? t("Running subagent · {role}", { role }) : t("Running subagent"), state: "working" };
+  }
   if (/^(?:web_?search|search_?web)$/i.test(head)) return { label: t("Searching online"), state: "searching" };
   if (/^(?:fetch|web_?fetch|browse|browser)$/i.test(head)) return { label: t("Reading a page"), state: "searching" };
   if (/^(?:run|shell|bash|pwsh|powershell|exec|command|terminal)$/i.test(head)) return { label: t("Running shell commands"), state: "working" };
@@ -53006,11 +53050,24 @@ function workPhrase(doing) {
 }
 function useLiveNote(actions, sessionId, id, entry) {
   const key = entry ? JSON.stringify(entry) : "";
+  const active = (0, import_react40.useRef)(false);
   (0, import_react40.useEffect)(() => {
-    if (!key) return void 0;
+    if (!key) {
+      if (active.current) {
+        active.current = false;
+        actions.noteLive(sessionId, id, null);
+      }
+      return;
+    }
+    active.current = true;
     actions.noteLive(sessionId, id, JSON.parse(key));
-    return () => actions.noteLive(sessionId, id, null);
   }, [sessionId, id, key]);
+  (0, import_react40.useEffect)(() => () => {
+    if (active.current) {
+      active.current = false;
+      actions.noteLive(sessionId, id, null);
+    }
+  }, [sessionId, id]);
 }
 function helperFailureReason(reply) {
   let why;
@@ -54363,11 +54420,12 @@ body[data-ds-dark-theme] .bt-btask-btn.is-danger:hover:not(:disabled){background
 var import_react42 = require("react");
 var import_react_dom9 = require("react-dom");
 var PHRASE_HOLD_MS = 800;
+var STREAM_PAUSE_MS = 3e3;
 var drawPhrase = (pool) => t(pool[Math.min(pool.length - 1, Math.floor(Math.random() * pool.length))]);
 var rowVisible = ({ running, streaming, tools, relaying, bot, room: room2 }) => running && (!streaming || tools.length > 0) && !relaying && (bot !== void 0 || room2 !== void 0);
-function pickActivity({ tools, localNote, localAt = 0, streaming = false }) {
+function pickActivity({ tools, localNote, localAt = 0, streaming = false, streamPaused = false }) {
   const chatTool = tools.at(-1);
-  const hostTool = localNote && (!streaming || tools.length > 0) ? { ...localNote, at: localAt, source: "local" } : void 0;
+  const hostTool = localNote && (!streaming || tools.length > 0 || localNote.waiting === true && streamPaused) ? { ...localNote, at: localAt, source: "local" } : void 0;
   if (hostTool && (!chatTool || hostTool.at > (chatTool.at ?? 0))) return hostTool;
   return chatTool ? { ...chatTool, source: "tool" } : void 0;
 }
@@ -54575,10 +54633,21 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
   const bgApprovalsKey = useWork?.((work) => bot !== void 0 ? JSON.stringify((work.approvals ?? []).filter((entry) => entry.roomId === void 0 && entry.botId === bot.id && entry.taskId !== void 0 && entry.answerable !== false)) : "") ?? "";
   const bgApprovals = (0, import_react42.useMemo)(() => bgApprovalsKey ? JSON.parse(bgApprovalsKey) : [], [bgApprovalsKey]);
   const entries2 = (0, import_react42.useMemo)(() => Object.values(JSON.parse(liveKey)), [liveKey]);
-  const streaming = entries2.some((entry) => entry.text);
+  const textEntries = entries2.filter((entry) => entry.text);
+  const streaming = textEntries.length > 0;
+  const textProgressKey = textEntries.map((entry) => `${entry.at ?? 0}:${entry.len ?? 0}`).join("|");
+  const waitingLocal = localNote?.waiting === true;
+  const [pausedKey, setPausedKey] = (0, import_react42.useState)(null);
+  const waitKey = running && streaming && waitingLocal ? `${sessionId}:${textProgressKey}` : null;
+  const streamPaused = waitKey !== null && pausedKey === waitKey;
+  (0, import_react42.useEffect)(() => {
+    if (waitKey === null) return void 0;
+    const timer2 = setTimeout(() => setPausedKey(waitKey), STREAM_PAUSE_MS);
+    return () => clearTimeout(timer2);
+  }, [waitKey]);
   const tools = entries2.filter((entry) => !entry.text).sort((a, b2) => a.at - b2.at);
   const relaying = tools.some((entry) => entry.relay);
-  const selected = pickActivity({ tools, localNote, localAt: localSeen.current.at, streaming });
+  const selected = pickActivity({ tools, localNote, localAt: localSeen.current.at, streaming, streamPaused });
   const fgVisible = rowVisible({ running, streaming, tools: selected ? [selected] : [], relaying, bot, room: room2 });
   const bgTask = !away && bot !== void 0 && !running && moveAt === 0 ? backgroundActivity(bot, bgApprovals) : null;
   const visible = moveAt !== 0 || fgVisible || bgTask !== null;

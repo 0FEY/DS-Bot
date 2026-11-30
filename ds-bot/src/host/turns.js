@@ -576,7 +576,7 @@ export function install(rt) {
       }
       return
     }
-    if (event.type === 'thought' && entry.localDoing !== undefined) {
+    if (event.type === 'thought' && entry.localDoing !== undefined && entry.localDoing.waiting !== true) {
       entry.localDoing = undefined
       showCall(id, entry)
     }
@@ -587,7 +587,7 @@ export function install(rt) {
     if (event.team !== false && localTeamCall(text)) return
     const doing = localActivityOf(text)
     if (doing === undefined) return
-    entry.localDoing = doing
+    entry.localDoing = event.waiting === true ? { ...doing, waiting: true } : doing
     showCall(id, entry)
     if (event.type === 'activity' && event.failed !== true) {
       entry.toolCount = (entry.toolCount ?? 0) + 1
