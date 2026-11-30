@@ -126,6 +126,7 @@ function usage() {
     '  event                   Submit an external event to /v1/events',
     '  health                  Check local API server health',
     '  doctor [--fix]          Diagnose or repair stale DSH package pins',
+    '  repair-session <log> <output>   Write a repaired copy of an offline v4 session log',
     '',
     'Global options:',
     '  --endpoint <url>        Override base URL (default: auto-discover api-endpoint.json)',
@@ -269,6 +270,21 @@ export async function main(argv) {
   if (command === 'doctor') {
     const result = spawnSync(process.execPath, [DOCTOR_BIN, 'doctor', ...rest], { stdio: 'inherit' })
     return result.status ?? 1
+  }
+  if (command === 'repair-session') {
+    if (rest.length !== 2) {
+      console.error('Usage: ds-bot repair-session <session.v4.jsonl.zstd> <new-output-file>')
+      return 2
+    }
+    try {
+      const { repairSession } = await import('./repair-session.mjs')
+      const blocks = repairSession(...rest)
+      console.log(blocks === 0 ? 'Session already loads. No file written.' : `Repaired ${blocks} out-of-turn block(s). Original log unchanged.`)
+      return 0
+    } catch (error) {
+      console.error(`Session repair refused: ${error.message}`)
+      return 1
+    }
   }
 
   const { flags, positional } = parseFlags(rest)
