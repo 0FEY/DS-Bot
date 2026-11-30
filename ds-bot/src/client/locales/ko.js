@@ -3200,6 +3200,7 @@ export const HOST_ERRORS_KO = [
   [/^This plugin changed since it was approved \(capabilities, execution tier, executable entry, content, or placement\)\. It needs explicit approval before it can run again\.$/, '이 플러그인은 승인 후 변경되었습니다(기능, 실행 계층, 실행 진입점, 콘텐츠 또는 위치). 명시적 승인 전까지 다시 실행할 수 없습니다.'],
   [/^Plugin files cannot be verified \((.+)\)\. It cannot run until its directory is safe to read\..*$/, '플러그인 파일을 검증할 수 없습니다($1). 디렉터리를 안전하게 읽을 수 있을 때까지 실행할 수 없습니다. 문제가 지속되면 제거 후 다시 설치하세요.'],
   [/^Plugin files cannot be verified \((.+)\)\. It cannot be approved until its directory is safe to read\..*$/, '플러그인 파일을 검증할 수 없습니다($1). 디렉터리를 안전하게 읽을 수 있을 때까지 승인할 수 없습니다. 문제가 지속되면 제거 후 다시 설치하세요.'],
+  [/^Plugin files exceed the content hash limit \((.+)\)\. Its files were not hashed; approve it in Settings → Plugins to run anyway, or remove and reinstall the plugin\.$/, '플러그인 파일이 콘텐츠 해시 한도를 초과했습니다($1). 파일 해시가 계산되지 않았습니다. 그대로 실행하려면 설정 → 플러그인에서 승인하거나 플러그인을 제거 후 다시 설치하세요.'],
   [/^Could not reach the mail server at (.+)\. Check the server address\.$/, '메일 서버 $1에 연결할 수 없습니다. 서버 주소를 확인하세요.'],
   [/^Model (.+) is not available\. Available: (.*)$/, '모델 $1을(를) 사용할 수 없습니다. 사용 가능: $2'],
   [/^The API key for (.+) is set outside DS Bot and cannot be changed here$/, '$1의 API 키는 DS Bot 외부에서 설정되어 여기서 변경할 수 없습니다'],
