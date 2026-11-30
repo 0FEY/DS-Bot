@@ -3111,3 +3111,109 @@ test('alias-only provider: revocation refuses canonical oversized approval and k
   assert.equal(bundles.get('alias-revoked-pkg').enabled, false, 'backing bundle must remain disabled after refused approval')
   assert.notEqual(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:alias-revoked')
 })
+
+test('provider:-prefixed native id enforces alias-only provider:provider: revocation during approval and reconciliation', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-double-provider-revoke-'))
+  writeFileSync(join(dir, 'index.js'), 'export default {}\n')
+  writeFileSync(join(dir, 'bundle.bin'), '')
+  truncateSync(join(dir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['double-provider-pkg', { name: 'double-provider-pkg', version: '1.0.0', source: `link:${dir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: [{ id: 'provider:provider:ext:prefixed-revoked', reason: 'prefixed alias revocation' }],
+        },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'provider:ext:prefixed-revoked',
+    name: 'Prefixed Native Browser',
+    slot: 'browser',
+    packageName: 'double-provider-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  rt.state.plugins.slots.browser = 'provider:provider:ext:prefixed-revoked'
+  await rt.save()
+  await call('plugins-catalog-refresh', {})
+  await rt.plugins.reconcileAll()
+
+  assert.equal(bundles.get('double-provider-pkg').enabled, false)
+  const approved = await call('plugins-consent', { id: 'provider:ext:prefixed-revoked' })
+  assert.equal(approved.ok, false, 'canonical approval must refuse when provider:provider: slot alias is revoked')
+  assert.match(approved.error.message, /prefixed alias revocation/i)
+  assert.equal(bundles.get('double-provider-pkg').enabled, false)
+})
+
+test('dsh:-prefixed native id is not conflated with an unrelated package of the same name', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-dsh-prefixed-native-'))
+  writeFileSync(join(dir, 'index.js'), 'export default {}\n')
+  writeFileSync(join(dir, 'bundle.bin'), '')
+  truncateSync(join(dir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['own-native-pkg', { name: 'own-native-pkg', version: '1.0.0', source: `link:${dir}`, availability: 'profile', installed: true, enabled: false, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [{
+          id: 'tools:unrelated-revoked',
+          name: 'Unrelated Package',
+          kind: 'dsh',
+          install: { packageName: 'unrelated-pkg', spec: 'unrelated-pkg@1.0.0' },
+        }],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: [{ id: 'tools:unrelated-revoked', reason: 'unrelated package revoked' }],
+        },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'dsh:unrelated-pkg',
+    name: 'DSH-Prefixed Native Plugin',
+    packageName: 'own-native-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await call('plugins-catalog-refresh', {})
+  await rt.plugins.reconcileAll()
+
+  const approved = await call('plugins-consent', { id: 'dsh:unrelated-pkg' })
+  assert.equal(approved.ok, true, 'revocation on unrelated package must not block dsh:-prefixed native id backed by a different package')
+  assert.equal(bundles.get('own-native-pkg').enabled, true, 'own backing bundle must enable after approval')
+})

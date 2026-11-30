@@ -766,40 +766,44 @@ export function install(rt) {
   // target id, its resolved canonical native id, all native ids backed by the same
   // shared package (since enabling the bundle loads the package for all of them),
   // and the underlying `dsh:<package>` id so a kill can name any spelling.
-  // Expand a set of kill-list seed ids to the full alias/canonical/package identity
-  // set without ever crossing into a distinct exact-registered `provider:`-prefixed id.
-  function expandKillIds(seedIds) {
+  // Expand kill-list ids using registered native descriptors and explicit package
+  // ownership rather than inferring package membership from `dsh:` string prefixes.
+  function expandKillIds(seedIds, { packageName = null } = {}) {
     const out = []
     const add = (id) => {
       if (typeof id === 'string' && id && !out.includes(id)) out.push(id)
     }
-    for (const id of seedIds) add(id)
-    for (let i = 0; i < out.length; i++) {
-      const id = out[i]
-      if (id.startsWith('dsh:')) {
-        const pkg = id.slice('dsh:'.length)
-        if (pkg) {
-          for (const nativeId of nativeIdsForPackage(pkg)) add(nativeId)
-          for (const key of consentKeysForBundle(pkg, catalogManager.peek().entries)) add(key)
-        }
-      } else if (!nativePlugins.has(id) && id.startsWith('provider:')) {
+    const addNativeAndAlias = (nativeId) => {
+      add(nativeId)
+      const alias = `provider:${nativeId}`
+      if (!nativePlugins.has(alias)) add(alias)
+    }
+    const addPackage = (pkg) => {
+      if (typeof pkg !== 'string' || !pkg) return
+      add(`dsh:${pkg}`)
+      for (const nativeId of nativeIdsForPackage(pkg)) addNativeAndAlias(nativeId)
+      for (const key of consentKeysForBundle(pkg, catalogManager.peek().entries)) add(key)
+    }
+    for (const id of seedIds) {
+      if (typeof id !== 'string' || !id) continue
+      add(id)
+      if (nativePlugins.has(id)) {
+        addNativeAndAlias(id)
+      } else if (id.startsWith('provider:')) {
         const canonical = id.slice('provider:'.length)
-        if (canonical && nativePlugins.has(canonical)) add(canonical)
-      } else if (nativePlugins.has(id) && !id.startsWith('provider:')) {
-        const alias = `provider:${id}`
-        if (!nativePlugins.has(alias)) add(alias)
+        if (canonical && nativePlugins.has(canonical)) addNativeAndAlias(canonical)
       }
     }
+    if (packageName) addPackage(packageName)
     return out
   }
 
   function killHitForInputs(targetId, inputs) {
     if (!inputs || inputs.kind === 'builtin') return null
-    const ids = expandKillIds([
-      targetId,
-      inputs.nativeId ?? null,
-      inputs.packageName ? `dsh:${inputs.packageName}` : null,
-    ])
+    const ids = expandKillIds(
+      [targetId, inputs.nativeId ?? null],
+      { packageName: inputs.packageName ?? null },
+    )
     for (const id of ids) {
       const hit = killListStore.evaluate({ id, version: inputs.version ?? null, contentHash: inputs.contentHash ?? null })
       if (hit) return hit
@@ -813,7 +817,7 @@ export function install(rt) {
   // installing: the package name of a registry-form spec, a pinned exact version, an
   // already-installed bundle's version, and content hashes only post-install (the
   // post-mutation reconcile evaluates the full gate and closes whatever this cannot see).
-  async function assertNotKilled({ ids = [], version = null, contentHash = null } = {}) {
+  async function assertNotKilled({ ids = [], packageName = null, version = null, contentHash = null } = {}) {
     // Kill documents carried by the catalog apply before the evaluation — mutation
     // paths are exactly where a fresh kill must bite first. The catalog load is
     // failure-tolerant by contract (offline resolves with cached or bundled state,
@@ -822,7 +826,7 @@ export function install(rt) {
     const snapshot = await catalogManager.load({ sources: pluginStore().sources }).catch(() => null)
     if (snapshot) await applyCatalogKillLists(snapshot)
     else await applyCatalogKillLists(catalogManager.peek())
-    for (const id of expandKillIds(ids)) {
+    for (const id of expandKillIds(ids, { packageName })) {
       const hit = killListStore.evaluate({ id, version, contentHash })
       if (hit) {
         // A newly discovered revocation must also stop any already-running plugin
@@ -2417,7 +2421,8 @@ function oversizedConsentMessage(hashError) {
         // never execute because a user re-picked its slot — changing what it is
         // requires the explicit approval path, never a silent slot flip.
         await assertNotKilled({
-          ids: [id, ...consentKeysForBundle(nextDshPkg, catalogManager.peek().entries)],
+          ids: [id],
+          packageName: nextDshPkg,
           version: bundle.version ?? null,
         })
         const spec = securitySpecForTarget(id, { slot: cleanSlot }) ?? { activationKind: 'dsh', entry: catalogEntry, bundle, slot: cleanSlot }
@@ -2530,10 +2535,10 @@ function oversizedConsentMessage(hashError) {
     const specPin = analyzePackageSpecPin(installSpec)
     await assertNotKilled({
       ids: [
-        ...(specName ? [`dsh:${specName}`] : []),
         ...(existingEntry?.id ? [existingEntry.id] : []),
         ...(id && !existingEntry ? [id] : []),
       ],
+      packageName: specName ?? null,
       version: specPin.pinned,
     })
 
@@ -2699,7 +2704,7 @@ function oversizedConsentMessage(hashError) {
       // The full activation gate rules before enablement starts the bundle's code —
       // a drifted (consent-required), unverifiable, or unresolvable bundle must never
       // execute because its switch flipped; the explicit approval path is the only way back.
-      await assertNotKilled({ ids: [targetId, `dsh:${pkgName}`], version: bundle?.version ?? null })
+      await assertNotKilled({ ids: [targetId], packageName: pkgName, version: bundle?.version ?? null })
       if (!bundle) {
         throw Object.assign(new Error(`Plugin "${pkgName}" is not installed or cannot be verified.`), { code: 'bot/refused' })
       }
@@ -2814,7 +2819,7 @@ function oversizedConsentMessage(hashError) {
     if (!targetVersion) throw Object.assign(new Error('No compatible newer version available.'), { code: 'bot/refused' })
 
     // The kill list rules on a concrete target version before anything is touched.
-    await assertNotKilled({ ids: [`dsh:${bundle.name}`, ...(entry?.id ? [entry.id] : [])], version: targetVersion })
+    await assertNotKilled({ ids: entry?.id ? [entry.id] : [], packageName: bundle.name, version: targetVersion })
 
     // DSH's update reinstalls the target WITH THE BUNDLE'S CURRENT SELECTION and — in
     // an HMR profile — activates the new bytes inside that operation, before this
