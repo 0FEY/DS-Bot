@@ -544,7 +544,9 @@ test('a worker can ask a second question in its recovered group clarification tu
   await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
 })
 
-for (const queued of [false, true]) test(`startup delivers a saved group question ${queued ? 'parked in' : 'that never reached'} the caller inbox`, async (t) => {
+for (const [queued, outcome] of [false, true].flatMap(queued =>
+  ['aborted', 'completed', 'yielded', 'running'].map(outcome => [queued, outcome]))) test(
+  `startup delivers a saved group question ${queued ? 'parked in' : 'that never reached'} the caller inbox (${outcome})`, async (t) => {
   let host
   host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
   const room = rt.roomOf('r1')
@@ -559,8 +561,10 @@ for (const queued of [false, true]) test(`startup delivers a saved group questio
     host.agentOf('ga').calls.length = 0
   }
   const queryDeliveryStatus = rt.queryDeliveryStatus
+  const worker = host.agentOf('gb')
+  worker.status = outcome === 'running' ? 'running' : 'idle'
   rt.queryDeliveryStatus = async (sid, query, opts) => sid === 'gb' && query.idempotencyKey === key
-    ? { status: 'aborted', consumed: true, turn: 1, interruptedTools: ['ask_back'] }
+    ? { status: outcome === 'yielded' ? 'completed' : outcome, consumed: true, turn: 1, yielded: outcome === 'yielded', interruptedTools: ['ask_back'] }
     : queryDeliveryStatus(sid, query, opts)
 
   await rt.settleRoomBatches()
@@ -571,6 +575,11 @@ for (const queued of [false, true]) test(`startup delivers a saved group questio
   assert.match(text(host.begin('ga')), /Which guide should I check\?/)
   await host.tool('answer_work', { work_id: workId, answer: 'Check the setup guide.' }, 'ga')
   host.finish('ga', '[PASS]')
+  if (outcome === 'running') {
+    assert.equal(worker.inbox.nextTurn.length, 0, 'the saved answer must not preempt the running turn')
+    worker.status = 'idle'
+    host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded', reason: 'waiting_ask_back' } })
+  }
   await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
   assert.match(text(host.begin('gb')), /Check the setup guide\./)
   host.finish('gb', 'The setup guide is correct.')
@@ -3494,15 +3503,19 @@ test('after a restart a member whose pick-up is still queued keeps its batch wai
   assert.equal(host.agentOf('r1').calls.length, 0, 'the caller is not woken before the member answers')
 })
 
-test('a worker can ask back during an adopted original group delegation', async (t) => {
+for (const end of ['yielded', 'early answer before completion']) test(`a worker can ask back during an adopted original group delegation (${end})`, async (t) => {
   const { host, workId } = await recoverQueuedDelegation(t)
   host.begin('gb')
   assert.match(await host.tool('ask_back', { question: 'Which docs should I check?' }, 'gb'), /Your turn is paused/)
   await settle(() => host.agentOf('ga').inbox.nextTurn.length === 1)
   assert.match(text(host.begin('ga')), /Which docs should I check\?/)
-  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded' } })
+  if (end === 'yielded') host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded' } })
   await host.tool('answer_work', { work_id: workId, answer: 'Check the setup guide.' }, 'ga')
   host.finish('ga', '[PASS]')
+  if (end !== 'yielded') {
+    assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+    host.finish('gb', 'I have gathered the guides.')
+  }
   await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
   assert.match(text(host.begin('gb')), /Check the setup guide\./)
   host.finish('gb', 'The setup guide is correct.')
