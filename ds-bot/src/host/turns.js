@@ -1800,7 +1800,7 @@ export function install(rt) {
             .catch(error => rt.warn('ds-bot: a late reply in %s was lost: %s', id, error))
           else {
             rt.clearGroupPresented?.(id)
-            if (info?.role === 'ask_back' && info.coordWorkId !== undefined) {
+            if (reason?.reason?.kind !== 'disposed' && info?.role === 'ask_back' && info.coordWorkId !== undefined) {
               void rt.abortRoomClarification?.(id, info).catch(error => rt.warn('ds-bot: settling aborted group clarification failed: %s', error))
             }
           }

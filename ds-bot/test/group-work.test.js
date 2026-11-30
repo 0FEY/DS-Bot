@@ -356,7 +356,7 @@ for (const fastAnswer of [false, true]) test(`a delegated group member asking ba
   assert.deepEqual([host.agentOf('a').calls, host.agentOf('gc').calls], [[], []])
 })
 
-for (const end of ['failed', 'failed before worker yields', 'stopped', 'aborted', 'timed out', 'stopped with the whole group']) test(`a group worker reacts when its clarification caller is ${end}`, async (t) => {
+for (const end of ['failed', 'failed before worker yields', 'stopped', 'aborted', 'timed out', 'stopped with the whole group', 'interrupted by shutdown']) test(`a group worker reacts when its clarification caller is ${end}`, async (t) => {
   const host = await start(t)
   host.round('c1', host.say('@Chief verify the docs'))
   await settle(() => host.agentOf('ga').calls.length === 1)
@@ -387,8 +387,21 @@ for (const end of ['failed', 'failed before worker yields', 'stopped', 'aborted'
     turn: 2,
     reason: failure
       ? { kind: 'error', error: { code: end === 'timed out' ? 'TIMEOUT' : 'API_ERROR', message: end } }
-      : { kind: 'aborted', reason: { kind: end === 'stopped' ? 'user' : 'hook' } },
+      : { kind: 'aborted', reason: { kind: end === 'interrupted by shutdown' ? 'disposed' : 'hook' } },
   })
+  if (end === 'interrupted by shutdown') {
+    assert.equal(rt.coordDb.listWaits({ workId: ask.askWork, kind: 'ask', status: 'open' }).length, 1, 'shutdown must not cancel the ask')
+    await rt.settleRoomBatches()
+    assert.equal(rt.coordDb.listWaits({ workId: ask.askWork, kind: 'ask', status: 'open' }).length, 1)
+    assert.equal(rt.coordDb.getWork(ask.askWork)?.status, 'waiting')
+    assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+    await host.tool('answer_work', { work_id: ask.askWork, answer: 'Check dev.' }, 'ga')
+    await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+    assert.match(text(host.begin('gb')), /Check dev\./)
+    host.finish('gb', 'The docs on dev are correct.')
+    await settle(() => rt.coordDb.getWork(ask.askWork)?.status === 'done')
+    return
+  }
   await settle(() => rt.coordDb.getWork(ask.work)?.status === outcome)
   if (early) {
     assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
