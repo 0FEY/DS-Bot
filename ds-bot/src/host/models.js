@@ -629,21 +629,39 @@ export function install(rt) {
   // undetectable without a DSH freshness witness.
   const LISTING_TTL_MS = 15_000
   let listing
+  let listingInFlight
+  let listingEpoch = 0
+  let witnessesPruned = false
   async function listedSessions({ fresh = false } = {}) {
     if (!fresh && listing !== undefined && Date.now() - listing.at < LISTING_TTL_MS) return listing.records
+    if (!fresh && listingInFlight !== undefined) return listingInFlight
     const query = serviceOf(ctx, 'sessionQuery')
     if (query?.listSessions === undefined) return undefined
-    const records = new Map()
-    for (const record of await query.listSessions()) records.set(record.header.id, record)
-    let pruned = false
-    for (const id of Object.keys(state.sessionModelSelections ?? {})) {
-      if (records.has(id)) continue
-      delete state.sessionModelSelections[id]
-      pruned = true
+    const epoch = fresh ? (listingEpoch += 1) : listingEpoch
+    if (fresh) listingInFlight = undefined
+    const job = (async () => {
+      const records = new Map()
+      for (const record of await query.listSessions()) records.set(record.header.id, record)
+      let pruned = false
+      for (const id of Object.keys(state.sessionModelSelections ?? {})) {
+        if (records.has(id)) continue
+        delete state.sessionModelSelections[id]
+        pruned = true
+      }
+      witnessesPruned = true
+      if (pruned && !readOnly()) await rt.save()
+      if (listingEpoch === epoch) listing = { at: Date.now(), records }
+      return records
+    })()
+    if (!fresh) {
+      let guarded
+      guarded = job.finally(() => {
+        if (listingInFlight === guarded) listingInFlight = undefined
+      })
+      listingInFlight = guarded
+      return guarded
     }
-    if (pruned && !readOnly()) await rt.save()
-    listing = { at: Date.now(), records }
-    return records
+    return job
   }
 
   // The selection a stored Session runs on, or undefined when this start can only learn
@@ -652,6 +670,7 @@ export function install(rt) {
   async function recordedSelection(sessionId) {
     try {
       if (selectedSessions.has(sessionId)) return undefined
+      if (ctx.sessions?.get?.(sessionId) !== undefined || serviceOf(ctx, 'agents')?.get?.(sessionId) !== undefined) return undefined
       const cache = serviceOf(ctx, 'sessionProjectionCache')
       if (cache?.cachedSnapshot === undefined) return undefined
       const record = (await listedSessions())?.get(sessionId)
@@ -700,13 +719,19 @@ export function install(rt) {
       if (llm() === undefined || readOnly()) return
       const route = { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
       if (!force) {
-        const recorded = await recordedSelection(sessionId)
         const witnessed = state.sessionModelSelections?.[sessionId]
         const requested = witnessed?.requested ?? witnessed
         const resolved = witnessed?.resolved ?? witnessed
-        if (recorded !== undefined && requested !== undefined && sameSelection(requested, route) && (sameSelection(recorded, resolved) || sameSelection(recorded, route))) {
-          sessionSelections.set(sessionId, route)
-          return { selected: route }
+        if (requested !== undefined && sameSelection(requested, route)) {
+          const recorded = await recordedSelection(sessionId)
+          if (recorded !== undefined && (sameSelection(recorded, resolved) || sameSelection(recorded, route))) {
+            sessionSelections.set(sessionId, route)
+            return { selected: route }
+          }
+        } else if (!witnessesPruned && Object.keys(state.sessionModelSelections ?? {}).length > 0) {
+          // Prune stale durable witnesses once per host lifetime without repeating full
+          // persistence listings on every subsequent model switch or fresh Session.
+          await listedSessions().catch(() => undefined)
         }
       }
       const defaults = ctx.get?.('agentDefaultModel')
@@ -1219,7 +1244,7 @@ export function install(rt) {
     if (bot !== undefined) await applyModel(bot, { force: true })
   }
 
-  const forgetSessionModel = (sessionId) => {
+  const forgetSessionModelRuntime = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
     stepOutput.delete(sessionId)
     sessionSelections.delete(sessionId)
@@ -1228,6 +1253,10 @@ export function install(rt) {
     roomRetry.delete(sessionId)
     missingRoomSessions.delete(sessionId)
     goneParts.delete(sessionId)
+  }
+  const forgetSessionModel = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    forgetSessionModelRuntime(sessionId)
     if (state.sessionModelSelections !== undefined) delete state.sessionModelSelections[sessionId]
   }
   ctx.on?.('agent/disposed', ({ agent }) => {
@@ -1237,6 +1266,7 @@ export function install(rt) {
     sessionSelections.delete(id)
     selectedSessions.delete(id)
   })
+  rt.onSessionReleased?.(forgetSessionModelRuntime)
 
   ctx.effect?.(() => () => {
     closing = true
@@ -1246,6 +1276,9 @@ export function install(rt) {
       adaptersSyncTimer = undefined
     }
     stepOutput.clear()
+    listingEpoch += 1
+    listing = undefined
+    listingInFlight = undefined
     reasoningCache.clear()
     sessionSelections.clear()
     selectedSessions.clear()

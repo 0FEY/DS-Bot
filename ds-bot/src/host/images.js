@@ -305,6 +305,11 @@ export function install(rt) {
     const id = agent?.session?.id ?? agent?.id
     if (typeof id === 'string') sessionsWithImages.delete(id)
   })
+  rt.onSessionReleased?.((id, { agent } = {}) => {
+    const session = agent?.session ?? ctx.get?.('sessions')?.get?.(id)
+    if (session) checkedSessions.delete(session)
+    sessionsWithImages.delete(id)
+  })
 
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle' || !agent?.session || !rt.isBotSession(agent.id) || rt.readOnly() !== undefined) return
