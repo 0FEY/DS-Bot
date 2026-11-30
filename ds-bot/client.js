@@ -34834,6 +34834,9 @@ html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=windows] .bt-
    and its top row (.bt-ptabs / .bt-drawer-top / .bt-subhead) carries the drag region. */
 html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-panel{--bt-caption-band:0px;padding-top:0}
 html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-panel::before{display:none}
+/* A narrow macOS overlay panel spans the full window (left: 0), so its top row
+   clears the top-left traffic lights horizontally while staying in the 52px band. */
+html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-panel[data-overlay]>.bt-ptabs,html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-panel[data-overlay]>.bt-panel-view>:is(.bt-drawer-top,.bt-subhead){padding-left:calc(var(--bt-caption-start,76px) + 12px)}
 /* Full-window modal layers and opening covers sit directly under body, which frameless hosts
    mark no-drag so popovers keep clicks. Chromium inherits -webkit-app-region and collects
    regions in layout-tree order rather than z-index, so layers with a full-bleed scrim/backdrop
