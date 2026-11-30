@@ -59,10 +59,10 @@ export function palette(dark: boolean, themeId?: string, accent?: string): Palet
 
 // A Bot's color, resolved the way names and marks do on the desktop: a named ink has
 // a light and a dark value, a #rrggbb color is used as is.
-export function inkColor(color: string | undefined, dark: boolean): string {
-  if (color !== undefined && inks[color] !== undefined) return inks[color][dark ? 1 : 0]
+export function inkColor(color: string | undefined, dark: boolean, fallback = 'gray'): string {
+  if (color !== undefined && Object.hasOwn(inks, color)) return inks[color][dark ? 1 : 0]
   if (color !== undefined && /^#[0-9a-f]{6}$/i.test(color)) return color
-  return inks.gray[dark ? 1 : 0]
+  return (Object.hasOwn(inks, fallback) ? inks[fallback] : inks.gray)[dark ? 1 : 0]
 }
 
 // The 9.1 springs as Reanimated configs: stiffness = w^2, damping = 2*zeta*w, mass 1.
