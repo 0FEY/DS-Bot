@@ -1149,6 +1149,92 @@ test('Overview fixes a missing API key in place, marks the Bots it stops, and su
   })
 })
 
+test('Overview lists a Bot the model stopped once, and the Bots list shows engine, privacy, fix and model from the roster', async () => {
+  const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { SettingsDialog } = mod.exports
+    const bots = [
+      { id: 'chief', name: 'Chief', model: 'deepseek/deepseek-chat' },
+      { id: 'writer', name: 'Writer', model: 'anthropic/claude-sonnet', blocked: { code: 'auth', status: 401, at: 1 } },
+      { id: 'coder', name: 'Coder', model: 'deepseek/deepseek-chat', engine: 'local-codex-cli', private: true, blocked: { code: 'quota', at: 2 } },
+    ]
+    const roster = {
+      ...baseRoster,
+      bots,
+      byId: Object.fromEntries(bots.map(bot => [bot.id, bot])),
+      models: [
+        { ref: 'deepseek/deepseek-chat', name: 'DeepSeek Chat', provider: 'deepseek', providerName: 'DeepSeek', served: true },
+        { ref: 'anthropic/claude-sonnet', name: 'Claude Sonnet', provider: 'anthropic', providerName: 'Anthropic', needsKey: true },
+      ],
+    }
+    const calls = []
+    const actions = {
+      openSettings() {},
+      closeSettings() { calls.push(['closeSettings']) },
+      openSession(id) { calls.push(['openSession', id]) },
+      setPrefs: () => Promise.resolve(),
+      providers: () => Promise.resolve({
+        available: true, revision: 1, addable: [],
+        providers: [
+          { id: 'deepseek', name: 'DeepSeek', key: { configured: true, writable: true }, models: [{ ref: 'deepseek/deepseek-chat', name: 'DeepSeek Chat' }] },
+          { id: 'anthropic', name: 'Anthropic', key: { configured: false, writable: true }, models: [{ ref: 'anthropic/claude-sonnet', name: 'Claude Sonnet' }] },
+        ],
+      }),
+      schedules: () => Promise.resolve({ available: true, tasks: [] }),
+    }
+    const draw = (page, extra = actions) => harness.render(harness.React.createElement(SettingsDialog, { page, id: null, roster, actions: extra, useUpdate: sel => sel({}) }))
+    draw('overview')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    draw('overview')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const tree = draw('overview')
+
+    // Writer lacks a key and is blocked: the key row names it, so it gets no row of its own.
+    const alerts = findAll(tree, n => n.props?.className === 'bt-ov-alert')
+    assert.equal(alerts.length, 2)
+    assert.match(textOf(alerts[0]), /Anthropic needs an API key/)
+    assert.match(textOf(alerts[0]), /Used by Writer/)
+    const titles = alerts.map(alert => textOf(findAll(alert, n => n.props?.className === 'bt-ov-alert-title')[0]))
+    assert.deepEqual(titles, ['Anthropic needs an API key', 'Coder'])
+    assert.equal(textOf(findAll(alerts[1], n => n.props?.className === 'bt-ov-alert-meta')[0]), 'The model failed (quota)')
+    const open = findAll(alerts[1], n => n.type === 'button' && textOf(n) === 'Open chat')[0]
+    open.props.onClick()
+    assert.deepEqual(calls, [['closeSettings'], ['openSession', 'coder']])
+
+    // Without a way to open a chat the row still shows, with no button.
+    harness.unmount()
+    const noOpen = { ...actions, openSession: undefined }
+    draw('overview', noOpen)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    draw('overview', noOpen)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const bare = findAll(draw('overview', noOpen), n => n.props?.className === 'bt-ov-alert')
+    assert.equal(bare.length, 2)
+    assert.equal(findAll(bare[1], n => n.type === 'button').length, 0)
+
+    harness.unmount()
+    const list = draw('bots')
+    const rows = findAll(list, n => n.type === 'button' && n.props?.className === 'bt-set-row')
+    const rowOf = name => rows.find(row => textOf(findAll(row, n => n.props?.className === 'bt-row-title')[0]) === name)
+    const tagsOf = row => findAll(row, n => n.props?.className === 'bt-tag').map(textOf)
+    const coder = rowOf('Coder')
+    assert.equal(findAll(coder, n => n.props?.className === 'bt-agent-badge').length, 1)
+    assert.deepEqual(tagsOf(coder), ['Private', 'Needs fix'])
+    assert.equal(findAll(coder, n => n.props?.['data-tone'] === 'warn').length, 1)
+    assert.equal(textOf(findAll(coder, n => n.props?.className === 'bt-set-hint bt-set-model')[0]), 'DeepSeek Chat')
+    const chief = rowOf('Chief')
+    assert.equal(findAll(chief, n => n.props?.className === 'bt-agent-badge').length, 0)
+    assert.deepEqual(tagsOf(chief), ['Main Bot'])
+    assert.deepEqual(tagsOf(rowOf('Writer')), ['Needs fix'])
+    harness.unmount()
+  })
+})
+
 test('General Locations shows Data location from folders() fallback when dsBotApp is absent', async () => {
   const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
   await withGlobals(async () => {

@@ -2767,6 +2767,8 @@ export const ZH = {
   "Handed you its browser": "把浏览器交给了你",
   "The model failed ({code} {status})": "模型出错（{code} {status}）",
   "The model failed ({code})": "模型出错（{code}）",
+  "Needs fix": "需要修复",
+  "Open chat": "打开对话",
   "Choose a model to start": "选好模型才能开始",
   "Hand-off to {name} paused": "交给 {name} 的活已暂停",
   "Hand-off paused": "派活已暂停",
