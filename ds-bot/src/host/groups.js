@@ -971,6 +971,7 @@ export function install(rt) {
       const children = []
       const duplicates = []
       const claimGroupId = Array.isArray(claimKeys) && claimKeys.length > 0 && callees.length > 1 ? `cg_${randomUUID()}` : undefined
+      const claimGroupKeys = claimGroupId ? claimKeys : undefined
       let claimKeysAttached = false
       for (const peer of callees) {
         const peerSession = room.sessions?.[peer.id]
@@ -992,7 +993,7 @@ export function install(rt) {
             sessionId: peerSession,
             goal: cleanGoal,
             ...(peerClaimKeys ? { claimKeys: peerClaimKeys } : {}),
-            meta: { role: 'room_invite', roomId: room.id, ...(claimGroupId ? { claimGroupId } : {}) },
+            meta: { role: 'room_invite', roomId: room.id, ...(claimGroupId ? { claimGroupId, claimGroupKeys } : {}) },
           }).work
         } catch (error) {
           if (error?.code === 'coordination/duplicate_goal' || error?.code === 'coordination/claim_conflict') {
@@ -1061,6 +1062,7 @@ export function install(rt) {
       const children = []
       const duplicates = []
       const claimGroupId = Array.isArray(claimKeys) && claimKeys.length > 0 && callees.length > 1 ? `cg_${randomUUID()}` : undefined
+      const claimGroupKeys = claimGroupId ? claimKeys : undefined
       let claimKeysAttached = false
       for (const peer of callees) {
         if (waitsOnMember(handle, room.id, callerBotId, peer.id, { callerWorkId: parentWork.workId })) {
@@ -1092,7 +1094,7 @@ export function install(rt) {
               callerBotId,
               calleeBotId: peer.id,
               parentWorkId: parentWork.workId,
-              ...(claimGroupId ? { claimGroupId } : {}),
+              ...(claimGroupId ? { claimGroupId, claimGroupKeys } : {}),
               ...(follows ? { follows } : {}),
             },
           }).work
@@ -3041,14 +3043,29 @@ export function install(rt) {
       const callGoal = typeof extra.taskGoal === 'string' && extra.taskGoal.trim() !== ''
         ? extra.taskGoal.trim()
         : stripLeadingMentions(text, members)
-      let preopened = extra.preopenedChildren && typeof extra.preopenedChildren === 'object'
-        ? new Map(Object.entries(extra.preopenedChildren).filter(([, wid]) => {
-            const w = getRoomWork(wid)
-            return w !== undefined && !TERMINAL_STATUSES.has(w.status)
-          }))
-        : undefined
-      if (preopened?.size === 0) preopened = undefined
-      const result = callIn(round, speakers, `${sender.name} delegated a task to you`, sender.id, {
+      const preopenedEntries = extra.preopenedChildren && typeof extra.preopenedChildren === 'object'
+        ? Object.entries(extra.preopenedChildren)
+        : []
+      const stoppedPreopenedBots = new Set()
+      let preopened
+      if (preopenedEntries.length > 0) {
+        preopened = new Map()
+        const handle = existingDb()
+        for (const [botId, wid] of preopenedEntries) {
+          const w = handle && !handle.isClosed?.() ? handle.getWork(wid) : undefined
+          if (w !== undefined && TERMINAL_STATUSES.has(w.status)) {
+            stoppedPreopenedBots.add(botId)
+          } else if (w !== undefined) {
+            preopened.set(botId, wid)
+          }
+        }
+        if (preopened.size === 0) preopened = undefined
+      }
+      const liveCallSpeakers = stoppedPreopenedBots.size > 0
+        ? speakers.filter(peer => !stoppedPreopenedBots.has(peer.id))
+        : speakers
+      if (liveCallSpeakers.length === 0) return true
+      const result = callIn(round, liveCallSpeakers, `${sender.name} delegated a task to you`, sender.id, {
         ordered,
         parentWorkId: extra.parentWorkId ?? extra.parentBatchKey,
         callerExchangeId: extra.callerExchangeId,
@@ -3066,17 +3083,31 @@ export function install(rt) {
       return true
     }
     // `invite`
-    let preopened = extra.preopenedChildren && typeof extra.preopenedChildren === 'object'
-      ? new Map(Object.entries(extra.preopenedChildren).filter(([, wid]) => {
-          const w = getRoomWork(wid)
-          return w !== undefined && !TERMINAL_STATUSES.has(w.status)
-        }))
-      : undefined
-    if (preopened?.size === 0) preopened = undefined
-    let inviteSpeakers = speakers
-    const missingInviteSpeakers = preopened
-      ? speakers.filter(peer => !preopened.has(peer.id))
+    const preopenedEntries = extra.preopenedChildren && typeof extra.preopenedChildren === 'object'
+      ? Object.entries(extra.preopenedChildren)
+      : []
+    const stoppedPreopenedBots = new Set()
+    let preopened
+    if (preopenedEntries.length > 0) {
+      preopened = new Map()
+      const handle = existingDb()
+      for (const [botId, wid] of preopenedEntries) {
+        const w = handle && !handle.isClosed?.() ? handle.getWork(wid) : undefined
+        if (w !== undefined && TERMINAL_STATUSES.has(w.status)) {
+          stoppedPreopenedBots.add(botId)
+        } else if (w !== undefined) {
+          preopened.set(botId, wid)
+        }
+      }
+      if (preopened.size === 0) preopened = undefined
+    }
+    let inviteSpeakers = stoppedPreopenedBots.size > 0
+      ? speakers.filter(peer => !stoppedPreopenedBots.has(peer.id))
       : speakers
+    if (inviteSpeakers.length === 0) return true
+    const missingInviteSpeakers = preopened
+      ? inviteSpeakers.filter(peer => !preopened.has(peer.id))
+      : inviteSpeakers
     if (missingInviteSpeakers.length > 0) {
       const members = room.members.map(rt.botOf).filter(Boolean)
       const inviteGoal = typeof extra.taskGoal === 'string' && extra.taskGoal.trim() !== ''
@@ -3091,7 +3122,7 @@ export function install(rt) {
         }
         if (opened?.duplicates?.length > 0) {
           const rejectedIds = new Set(opened.duplicates.map(d => d.peer.id))
-          inviteSpeakers = speakers.filter(peer => !rejectedIds.has(peer.id))
+          inviteSpeakers = inviteSpeakers.filter(peer => !rejectedIds.has(peer.id))
         }
       }
     }
@@ -3418,14 +3449,32 @@ export function install(rt) {
           const callGoal = typeof post.taskGoal === 'string' && post.taskGoal.trim() !== ''
             ? post.taskGoal.trim()
             : stripLeadingMentions(post.text, members)
-          let preopened = post.preopenedChildren && typeof post.preopenedChildren === 'object'
-            ? new Map(Object.entries(post.preopenedChildren).filter(([, wid]) => {
-                const w = getRoomWork(wid)
-                return w !== undefined && !TERMINAL_STATUSES.has(w.status)
-              }))
-            : undefined
-          if (preopened?.size === 0) preopened = undefined
-          const callOutcome = callIn(round, speakers, postNote ?? `${poster.name} delegated a task to you`, poster.id, {
+          const preopenedEntries = post.preopenedChildren && typeof post.preopenedChildren === 'object'
+            ? Object.entries(post.preopenedChildren)
+            : []
+          const stoppedPreopenedBots = new Set()
+          let preopened
+          if (preopenedEntries.length > 0) {
+            preopened = new Map()
+            const handle = existingDb()
+            for (const [botId, wid] of preopenedEntries) {
+              const w = handle && !handle.isClosed?.() ? handle.getWork(wid) : undefined
+              if (w !== undefined && TERMINAL_STATUSES.has(w.status)) {
+                stoppedPreopenedBots.add(botId)
+              } else if (w !== undefined) {
+                preopened.set(botId, wid)
+              }
+            }
+            if (preopened.size === 0) preopened = undefined
+          }
+          const liveCallSpeakers = stoppedPreopenedBots.size > 0
+            ? speakers.filter(peer => !stoppedPreopenedBots.has(peer.id))
+            : speakers
+          if (liveCallSpeakers.length === 0) {
+            clearPendingChildRelay(callParentId, post.exchangeId)
+            continue
+          }
+          const callOutcome = callIn(round, liveCallSpeakers, postNote ?? `${poster.name} delegated a task to you`, poster.id, {
             ordered,
             parentWorkId: callParentId,
             callerExchangeId: post.callerExchangeId,
@@ -3437,22 +3486,36 @@ export function install(rt) {
           })
           clearPendingChildRelay(callParentId, post.exchangeId)
           if (callOutcome?.duplicate !== true) {
-            if (rt.isAdminOf(room, poster.id)) for (const member of speakers) rt.goalTaskWorking?.(room.id, member.id)
-            expandScopedReports(room.id, poster.id, speakers)
+            if (rt.isAdminOf(room, poster.id)) for (const member of liveCallSpeakers) rt.goalTaskWorking?.(room.id, member.id)
+            expandScopedReports(room.id, poster.id, liveCallSpeakers)
           }
         } else {
-          let preopened = post.preopenedChildren && typeof post.preopenedChildren === 'object'
-            ? new Map(Object.entries(post.preopenedChildren).filter(([, wid]) => {
-                const w = getRoomWork(wid)
-                return w !== undefined && !TERMINAL_STATUSES.has(w.status)
-              }))
-            : undefined
-          if (preopened?.size === 0) preopened = undefined
-          let inviteSpeakers = speakers
-          const missingInviteSpeakers = preopened
-            ? speakers.filter(peer => !preopened.has(peer.id))
+          const preopenedEntries = post.preopenedChildren && typeof post.preopenedChildren === 'object'
+            ? Object.entries(post.preopenedChildren)
+            : []
+          const stoppedPreopenedBots = new Set()
+          let preopened
+          if (preopenedEntries.length > 0) {
+            preopened = new Map()
+            const handle = existingDb()
+            for (const [botId, wid] of preopenedEntries) {
+              const w = handle && !handle.isClosed?.() ? handle.getWork(wid) : undefined
+              if (w !== undefined && TERMINAL_STATUSES.has(w.status)) {
+                stoppedPreopenedBots.add(botId)
+              } else if (w !== undefined) {
+                preopened.set(botId, wid)
+              }
+            }
+            if (preopened.size === 0) preopened = undefined
+          }
+          let inviteSpeakers = stoppedPreopenedBots.size > 0
+            ? speakers.filter(peer => !stoppedPreopenedBots.has(peer.id))
             : speakers
-          if (missingInviteSpeakers.length > 0 && (post.preopenedChildren !== undefined || (Array.isArray(post.claimKeys) && post.claimKeys.length > 0))) {
+          if (inviteSpeakers.length === 0) continue
+          const missingInviteSpeakers = preopened
+            ? inviteSpeakers.filter(peer => !preopened.has(peer.id))
+            : inviteSpeakers
+          if (missingInviteSpeakers.length > 0 && Array.isArray(post.claimKeys) && post.claimKeys.length > 0) {
             const members = room.members.map(rt.botOf).filter(Boolean)
             const inviteGoal = typeof post.taskGoal === 'string' && post.taskGoal.trim() !== ''
               ? post.taskGoal.trim()
@@ -3465,7 +3528,7 @@ export function install(rt) {
               }
               if (opened?.duplicates?.length > 0) {
                 const rejectedIds = new Set(opened.duplicates.map(d => d.peer.id))
-                inviteSpeakers = speakers.filter(peer => !rejectedIds.has(peer.id))
+                inviteSpeakers = inviteSpeakers.filter(peer => !rejectedIds.has(peer.id))
               }
             }
           }

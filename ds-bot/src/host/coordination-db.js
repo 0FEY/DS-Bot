@@ -813,10 +813,10 @@ export function openCoordinationDb({
     `),
     deleteTaskClaim: db.prepare('DELETE FROM task_claims WHERE claim_key = ?'),
     deleteTaskClaimsByWork: db.prepare('DELETE FROM task_claims WHERE work_id = ?'),
-    handoffTaskClaimsByWork: db.prepare(`
+    handoffTaskClaimByWorkAndKey: db.prepare(`
       UPDATE task_claims
       SET work_id = ?, bot_id = ?, work_ref = ?, updated_at = ?
-      WHERE work_id = ?
+      WHERE work_id = ? AND claim_key = ?
     `),
     listActiveRoomWorksInRoom: db.prepare(`
       SELECT * FROM works
@@ -2616,19 +2616,21 @@ export function openCoordinationDb({
       `).run(outcome, toSql(summary), toSql(resultRef), toJson(error), ts, ts, workId)
       stmt.deleteReady.run(workId)
       stmt.cancelWorkOpenWaits.run(ts, ts, workId)
-      const claimGroupId = work.meta_json ? fromJson(work.meta_json)?.claimGroupId : undefined
-      let handedOffClaim = false
-      if (typeof claimGroupId === 'string' && claimGroupId !== '' && work.room_id) {
+      const workMeta = work.meta_json ? fromJson(work.meta_json) : undefined
+      const claimGroupId = workMeta?.claimGroupId
+      const claimGroupKeys = Array.isArray(workMeta?.claimGroupKeys)
+        ? workMeta.claimGroupKeys.map(normalizeClaimKey).filter(Boolean)
+        : []
+      if (typeof claimGroupId === 'string' && claimGroupId !== '' && claimGroupKeys.length > 0 && work.room_id) {
         const siblings = stmt.listActiveRoomWorksInRoom.all(work.room_id, workId)
         const nextSibling = siblings.find(s => fromJson(s.meta_json)?.claimGroupId === claimGroupId)
         if (nextSibling) {
-          stmt.handoffTaskClaimsByWork.run(nextSibling.work_id, nextSibling.bot_id, nextSibling.work_ref ?? null, ts, workId)
-          handedOffClaim = true
+          for (const key of claimGroupKeys) {
+            stmt.handoffTaskClaimByWorkAndKey.run(nextSibling.work_id, nextSibling.bot_id, nextSibling.work_ref ?? null, ts, workId, key)
+          }
         }
       }
-      if (!handedOffClaim) {
-        stmt.deleteTaskClaimsByWork.run(workId)
-      }
+      stmt.deleteTaskClaimsByWork.run(workId)
 
       // Unblock any live work waiting on an `ask` directed at this now-terminal work.
       const incomingAsks = stmt.openIncomingAsksForTarget.all(workId)

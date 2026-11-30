@@ -591,19 +591,15 @@ test('queued room relays survive settleRoomBatches with claims intact, multi-rec
   assert.ok(extClaimAfter, 'queued external invite claim must survive settleRoomBatches')
   assert.equal(extClaimAfter.botId, 'b')
 
-  // Defense-in-depth: even if the preopened work was stopped before replay, turns.js forwards claimKeys
-  // and onRoomRelayPost re-opens fresh room_invite work with the claim.
-  rt.coordDb.stopWork(extClaimAfter.workId, { reason: 'simulate stopped preopened work' })
+  // Stopped/cancelled preopened relays must NOT reopen fresh work when group_relay runs later.
+  rt.coordDb.stopWork(extClaimAfter.workId, { reason: 'cancelled before delivery' })
   assert.equal(rt.coordDb.getClaim('gh:fei-craft/ds-bot#9901'), undefined)
   roomAgent.inbox.nextTurn.length = 0
   emit('r1', 'user/message', { content: extCall.content, source: extCall.source })
   assert.deepEqual(rt.roomInbox.get('r1')?.at(-1)?.claimKeys, ['Fei-Craft/DS-Bot#9901'])
   const relayPromise = tool('group_relay', { roundId: 'round-replay-9901' }, 'r1')
   await new Promise(resolve => setTimeout(resolve, 25))
-  const extClaimRestored = rt.coordDb.getClaim('gh:fei-craft/ds-bot#9901')
-  assert.ok(extClaimRestored, 'replaying queued external invite must restore its claim')
-  assert.equal(extClaimRestored.botId, 'b')
-  rt.coordDb.settleWork({ workId: extClaimRestored.workId, outcome: 'done', force: true })
+  assert.equal(rt.coordDb.getClaim('gh:fei-craft/ds-bot#9901'), undefined, 'cancelled preopened invite must not reopen')
   rt.stopRoomRound?.('r1')
   await relayPromise.catch(() => {})
 
@@ -638,8 +634,15 @@ test('queued room relays survive settleRoomBatches with claims intact, multi-rec
   assert.ok(devWorkId && opsWorkId, 'both named recipients must be admitted')
   assert.equal(rt.coordDb.getClaim('gh:fei-craft/ds-bot#9903')?.botId, 'b')
 
-  // First recipient finishes while second is still active -> claim hands off to Ops.
+  // Unrelated manual claim bound to Dev's work must be released when Dev settles,
+  // NOT handed off to Ops along with the shared multi-recipient claim.
+  rt.coordDb.claimTask({ key: 'Fei-Craft/DS-Bot#9909', botId: 'b', workId: devWorkId, source: 'manual' })
+  assert.equal(rt.coordDb.getClaim('gh:fei-craft/ds-bot#9909')?.workId, devWorkId)
+
+  // First recipient finishes while second is still active -> shared claim hands off to Ops,
+  // while Dev's unrelated manual claim is released.
   rt.coordDb.settleWork({ workId: devWorkId, outcome: 'done', force: true })
+  assert.equal(rt.coordDb.getClaim('gh:fei-craft/ds-bot#9909'), undefined, 'unrelated claim must not hand off to sibling')
   const handedOff = rt.coordDb.getClaim('gh:fei-craft/ds-bot#9903')
   assert.ok(handedOff, 'claim must stay held while second recipient is still active')
   assert.equal(handedOff.botId, 'c')
