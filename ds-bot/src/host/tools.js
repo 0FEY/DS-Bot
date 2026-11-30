@@ -1279,8 +1279,10 @@ export function install(rt) {
       }
       const models = catalog.flatMap(entry => {
         if (!rt.isLocalAgentRef(entry.ref)) return [entry]
+        if (scopedModels.has(entry.ref)) return []
+        const installedDefault = entry.id === 'default' && rt.isMain(self) && rt.isLocalAgentInstalled(entry.provider)
         // A local route without workspace discovery can still cache models from a live Session.
-        if (!unscopedRoutes.has(entry.provider) || (entry.id !== 'default' && !visibleRefs.has(entry.ref))) return []
+        if (!installedDefault && (!unscopedRoutes.has(entry.provider) || (entry.id !== 'default' && !visibleRefs.has(entry.ref)))) return []
         return [{ ...entry, name: entry.id === 'default' ? 'CLI default' : entry.id, reasoning: undefined }]
       })
       models.push(...scopedModels.values())

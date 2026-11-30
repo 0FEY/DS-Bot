@@ -626,6 +626,29 @@ test('list_bot_models never falls back to workspace models from the route-wide c
   assert.equal(probed, true)
 })
 
+test('list_bot_models shows Main the static defaults of installed CLIs without accessible Bots on those routes', async (t) => {
+  const { rt, ctx, tool, stop } = await start()
+  t.after(stop)
+  const routes = ['local-opencode', 'local-claude-code']
+  rt.botOf(P).model = 'local-opencode/diary/model'
+  ctx.llm.listProviders = () => [...routes, 'local-codex-cli'].map(id => ({ id }))
+  ctx.llm.listModels = async (provider) => provider === routes[0]
+    ? [{ id: 'default' }, { id: 'diary/model' }] : [{ id: 'default' }]
+  const probed = []
+  rt.isLocalAgentAvailable = () => true
+  rt.isLocalAgentInstalled = route => routes.includes(route)
+  rt.localAgentWorkspaceModels = (route) => {
+    probed.push(route)
+    return Promise.resolve([])
+  }
+
+  const result = await tool('list_bot_models', {}, 'a')
+  assert.match(result, /^- local-opencode\/default \(CLI default\)/m)
+  assert.match(result, /^- local-claude-code\/default \(CLI default\)/m)
+  assert.doesNotMatch(result, /diary\/model|local-codex-cli/)
+  assert.deepEqual(probed, [])
+})
+
 test('list_bot_models discovers named choices and keeps the CLI default in accessible OpenCode workspaces', async (t) => {
   const { rt, ctx, project, tool, stop } = await start()
   t.after(stop)
