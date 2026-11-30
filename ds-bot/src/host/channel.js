@@ -8,7 +8,7 @@ import { handoffReply, questionReply, viewReply } from './parts.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 import { validateViewAnswer } from 'deep-view/core'
 import { validateOnePasswordConfig } from './secret-providers/onepassword.js'
-import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, ROUTE } from './constants.js'
+import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS, ROUTE } from './constants.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
 
@@ -601,6 +601,42 @@ export function install(rt) {
       const sizes = Object.entries(body.memoryLimits ?? {}).filter(([scope, size]) => MEMORY_LIMIT_SCOPES.has(scope) && Number.isInteger(size) && size >= MEMORY_LIMIT_MIN && size <= MEMORY_LIMIT_MAX)
       if (sizes.length === 0) delete state.prefs.memoryLimits
       else state.prefs.memoryLimits = { ...state.prefs.memoryLimits, ...Object.fromEntries(sizes) }
+    }
+    if (body.usageModelColors !== undefined) {
+      if (body.usageModelColors === null) {
+        delete state.prefs.usageModelColors
+      } else if (typeof body.usageModelColors === 'object' && !Array.isArray(body.usageModelColors)) {
+        const allowedInks = new Set([...COLORS, ...EXTRA_COLORS])
+        const existing = state.prefs.usageModelColors && typeof state.prefs.usageModelColors === 'object' && !Array.isArray(state.prefs.usageModelColors)
+          ? state.prefs.usageModelColors
+          : null
+        const next = Object.create(null)
+        if (existing) {
+          for (const [k, v] of Object.entries(existing)) {
+            if (k && k.length <= 256 && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') next[k] = v
+          }
+        }
+        for (const [key, value] of Object.entries(body.usageModelColors)) {
+          if (!key || key.length > 256 || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+            throw invalid('Invalid model color key')
+          }
+          if (value === null || value === '') {
+            delete next[key]
+          } else if (typeof value === 'string' && (allowedInks.has(value) || /^#[0-9a-f]{6}$/i.test(value))) {
+            next[key] = value
+          } else {
+            throw invalid('Model color must be a known ink or #rrggbb color')
+          }
+        }
+        const entries = Object.entries(next)
+        if (entries.length > MAX_USAGE_MODEL_COLORS) {
+          throw invalid(`At most ${MAX_USAGE_MODEL_COLORS} custom model colors can be saved`)
+        }
+        if (entries.length === 0) delete state.prefs.usageModelColors
+        else state.prefs.usageModelColors = Object.fromEntries(entries)
+      } else {
+        throw invalid('Model colors must be an object')
+      }
     }
     let secretShellModeChanged = false
     let secretProvidersChanged = false
