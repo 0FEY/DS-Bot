@@ -2638,6 +2638,8 @@ export function install(rt) {
     const hidden = new Set([...HIDDEN_TOOLS, ...hiddenSessionTools(id)])
     const localCli = rt.contextRuntime?.isLocal?.(agent?.session ?? id) === true
     const bridged = localCli ? new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action']) : undefined
+    const scopedTools = scoped.get(id)?.added
+    const hasBridgedTool = name => bridged?.has(name) && !hidden.has(name) && scopedTools?.has(name) === true
     const dropTool = tool => hidden.has(tool?.name)
     const dropSection = (section) => {
       const name = section?.name
@@ -2648,7 +2650,7 @@ export function install(rt) {
       }
       // Plugins can contribute tool instructions outside the tool: namespace.
       // Local CLIs need only DS Bot context and prose for bridged tools.
-      return localCli && !LOCAL_CLI_SECTIONS.has(name)
+      return localCli && !LOCAL_CLI_SECTIONS.has(name) && !rt.isBridgedPluginPromptSection?.(name, hasBridgedTool)
     }
     const filterTools = Array.isArray(assembled.tools) && assembled.tools.some(dropTool)
     const filterSections = Array.isArray(assembled.sections) && assembled.sections.some(dropSection)

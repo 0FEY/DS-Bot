@@ -406,6 +406,16 @@ export function install(rt) {
     }
   }
 
+  function isBridgedPluginPromptSection(name, hasTool) {
+    if (typeof name !== 'string' || !name.startsWith(BROWSER_PROMPT_PREFIX)) return false
+    const key = name.slice(BROWSER_PROMPT_PREFIX.length)
+    const mount = activeMounts.get(`slot:${key}`) ?? activeMounts.get(`plugin:${key}`)
+    for (const tool of mount?.ownedTools ?? []) {
+      if (hasTool(tool)) return true
+    }
+    return false
+  }
+
   // Shared host builder used by both async `mountNativeDescriptor` and sync `mountBuiltinSlotSync`.
   function createPluginHost(descriptor, slotOverride = null) {
     const ownedTools = new Set()
@@ -3128,6 +3138,7 @@ function unverifiableMessage(hashError, { action = 'run' } = {}) {
   rt.pluginEndpoint = pluginEndpoint
   rt.pluginsSummary = summaryView
   rt.pluginDeniedRules = pluginDeniedRules
+  rt.isBridgedPluginPromptSection = isBridgedPluginPromptSection
   rt.isPluginToolBlockedForBot = isPluginToolBlockedForBot
   rt.reconcilePlugins = reconcileAll
   rt.onPluginsStoreSync = onPluginsStoreSync
