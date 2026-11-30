@@ -321,6 +321,564 @@ test('delegate_work from a group to one of its members calls it there, as "@Name
   assert.deepEqual([host.agentOf('b').calls, host.agentOf('gc').calls], [[], []])
 })
 
+for (const fastAnswer of [false, true]) test(`a delegated group member asking back wakes the caller without another user message (${fastAnswer ? 'answer before yield' : 'answer after yield'})`, async (t) => {
+  const host = await start(t)
+  host.round('c1', host.say('Please verify the docs.'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: 'Verify the docs.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  assert.match(await host.tool('ask_back', { question: 'Which branch should I check?' }, 'gb'), /Your turn is paused/)
+  const [pending] = rt.needInputWorksFor('a')
+  assert.equal(pending.work.state, 'need_input')
+  const yieldWorker = () => host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded' } })
+  if (!fastAnswer) {
+    yieldWorker()
+    await settle(() => rt.coordDb.getWork(pending.id)?.status === 'waiting')
+  }
+
+  await settle(() => host.agentOf('ga').inbox.nextTurn.length === 1)
+  const ask = host.begin('ga')
+  assert.match(text(ask), /Writer asks before continuing.*\nWhich branch should I check\?/s)
+  assert.equal(ask.source.askWork, pending.id)
+  await host.tool('answer_work', { answer: 'Check dev.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  if (fastAnswer) {
+    assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+    yieldWorker()
+  }
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('gb')), /Check dev\./)
+  host.finish('gb', 'The docs on dev are correct.')
+  await settle(() => rt.coordDb.getWork(pending.id)?.status === 'done')
+  assert.deepEqual([host.agentOf('a').calls, host.agentOf('gc').calls], [[], []])
+})
+
+for (const path of ['question', 'replayed question', 'second question', 'answer', 'resolved question']) test(
+  `group clarification does not enqueue after its work or wait closes during delivery (${path})`, async (t) => {
+  let host
+  host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
+  const { workId } = rt.openRoomCall(rt.roomOf('r1'), 'a', [rt.botOf('b')]).children[0].work
+  let ask = rt.askBackWork(workId, 'Which branch should I check?')
+  rt.coordDb.parkWaiting(workId)
+  if (path === 'replayed question') {
+    await rt.wakeRoomClarification(ask.targetWorkId, 'ask', ask.message)
+    const caller = host.agentOf('ga')
+    const [first] = caller.inbox.nextTurn
+    caller.inbox.remove(first.id)
+    caller.session.snapshotEvents = () => [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { source: first.source } },
+    ]
+  }
+  if (path === 'second question') {
+    await rt.wakeRoomClarification(ask.targetWorkId, 'ask', ask.message)
+    host.begin('ga')
+    await host.tool('answer_work', { work_id: workId, answer: 'Check dev.' }, 'ga')
+    host.finish('ga', '[PASS]')
+    host.begin('gb')
+    ask = rt.askBackWork(workId, 'Which guide should I check?')
+    rt.coordDb.parkWaiting(workId)
+  }
+
+  const sid = path === 'answer' ? 'gb' : 'ga'
+  const receiver = host.agentOf(sid)
+  const { promise: entered, resolve: enter } = Promise.withResolvers()
+  const { promise: gate, resolve: release } = Promise.withResolvers()
+  const deliver = rt.deliver
+  const ensureCapabilities = rt.ensureCapabilities
+  let dispatching = false
+  rt.deliver = async options => {
+    if (options.sessionId === sid && options.role === (path === 'answer' ? 'answer' : 'ask_back')) dispatching = true
+    return deliver(options)
+  }
+  rt.ensureCapabilities = async (sessionId, ...args) => {
+    if (dispatching && sessionId === sid) {
+      dispatching = false
+      enter()
+      await gate
+    }
+    return ensureCapabilities(sessionId, ...args)
+  }
+
+  const delivery = path === 'answer' ? host.tool('answer_work', { work_id: workId, answer: 'Check dev.' }, 'ga')
+    : path === 'replayed question' ? rt.settleRoomBatches()
+      : rt.wakeRoomClarification(ask.targetWorkId, 'ask', ask.message)
+  try {
+    await Promise.race([entered, delivery.then(() => assert.fail('delivery did not reach the race window'))])
+    if (path === 'resolved question') {
+      assert.equal(rt.answerWork(workId, 'Check dev.').error, undefined)
+      assert.notEqual(rt.coordDb.getWork(workId).status, 'stopped')
+    } else {
+      assert.equal(await rt.stopRoomWork('r1'), true)
+      assert.equal(rt.coordDb.getWork(workId).status, 'stopped')
+      assert.equal(rt.coordDb.getWork(ask.targetWorkId).status, 'stopped')
+    }
+    assert.equal(rt.coordDb.listWaits({ workId, kind: 'ask', status: 'open' }).length, 0)
+  } finally {
+    release()
+    await delivery
+  }
+  assert.equal(receiver.inbox.nextTurn.length, 0, 'do not enqueue a clarification after its work or wait closes')
+})
+
+for (const end of ['failed', 'failed before worker yields', 'stopped', 'aborted', 'timed out', 'stopped with the whole group', 'interrupted by shutdown']) test(`a group worker reacts when its clarification caller is ${end}`, async (t) => {
+  const host = await start(t)
+  host.round('c1', host.say('@Chief verify the docs'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: 'Verify the docs.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  await host.tool('ask_back', { question: 'Which branch should I check?' }, 'gb')
+  const yieldWorker = () => host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded' } })
+  const early = end === 'failed before worker yields'
+  const [pending] = rt.needInputWorksFor('a')
+  if (!early) yieldWorker()
+  if (!early) await settle(() => rt.coordDb.getWork(pending.id)?.status === 'waiting')
+  await settle(() => host.agentOf('ga').inbox.nextTurn.length === 1)
+  const { source: ask } = host.begin('ga')
+  const failure = end.startsWith('failed') || end === 'timed out'
+  const outcome = failure ? 'failed' : 'stopped'
+  if (end === 'stopped') assert.equal(await rt.stopMemberWork('r1', 'a'), true)
+  else if (end === 'stopped with the whole group') {
+    host.agentOf('ga').cancel = reason => host.emit('ga', 'turn/end', { turn: 2, reason: { kind: 'aborted', reason } })
+    assert.equal(await rt.stopRoomWork('r1'), true)
+    assert.equal(rt.coordDb.getWork(ask.work)?.status, 'stopped')
+    assert.equal(rt.coordDb.getWork(ask.askWork)?.status, 'stopped')
+    assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+    return
+  } else host.emit('ga', 'turn/end', {
+    turn: 2,
+    reason: failure
+      ? { kind: 'error', error: { code: end === 'timed out' ? 'TIMEOUT' : 'API_ERROR', message: end } }
+      : { kind: 'aborted', reason: { kind: end === 'interrupted by shutdown' ? 'disposed' : 'hook' } },
+  })
+  if (end === 'interrupted by shutdown') {
+    assert.equal(rt.coordDb.listWaits({ workId: ask.askWork, kind: 'ask', status: 'open' }).length, 1, 'shutdown must not cancel the ask')
+    await rt.settleRoomBatches()
+    assert.equal(rt.coordDb.listWaits({ workId: ask.askWork, kind: 'ask', status: 'open' }).length, 1)
+    assert.equal(rt.coordDb.getWork(ask.askWork)?.status, 'waiting')
+    assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+    await host.tool('answer_work', { work_id: ask.askWork, answer: 'Check dev.' }, 'ga')
+    await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+    assert.match(text(host.begin('gb')), /Check dev\./)
+    host.finish('gb', 'The docs on dev are correct.')
+    await settle(() => rt.coordDb.getWork(ask.askWork)?.status === 'done')
+    return
+  }
+  await settle(() => rt.coordDb.getWork(ask.work)?.status === outcome)
+  if (early) {
+    assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+    yieldWorker()
+  }
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('gb')), new RegExp(`Target work .* ended \\(${outcome}\\) before answering\\.`))
+  host.finish('gb', 'I could not verify the branch without clarification.')
+  await settle(() => rt.coordDb.getWork(ask.askWork)?.status === 'done')
+  assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+})
+
+for (const childReply of ['Tests passed.', '[PASS]']) test(`a group worker receives its clarification after its last child ends (${childReply})`, async (t) => {
+  const host = await start(t)
+  host.round('c1', host.say('@Chief verify the docs'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: 'Verify the docs.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  await host.tool('delegate_work', { to: 'Tester', goal: 'Run the tests.' }, 'gb')
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  host.begin('gc')
+  await host.tool('ask_back', { question: 'Which branch should I check?' }, 'gb')
+  const [{ id: workId }] = rt.needInputWorksFor('a')
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded' } })
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'waiting')
+  await settle(() => host.agentOf('ga').inbox.nextTurn.length === 1)
+  host.begin('ga')
+  await host.tool('answer_work', { answer: 'Check dev.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+  assert.ok(rt.coordDb.listInbox(workId, { unreadOnly: true }).some(message => message.kind === 'answer'))
+
+  host.finish('gc', childReply)
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1
+    || ['done', 'stopped', 'failed'].includes(rt.coordDb.getWork(workId)?.status))
+  assert.equal(host.agentOf('gb').inbox.nextTurn.length, 1, 'the child ending must wake the worker')
+  assert.match(text(host.begin('gb')), /Check dev\./)
+  host.finish('gb', 'The docs on dev are correct.')
+  if (childReply !== '[PASS]') {
+    await settle(() => host.agentOf('gb').calls.length === 3 || host.agentOf('r1').calls.length > 0)
+    if (host.agentOf('gb').calls.length === 2) host.round('c2', host.takePost())
+    await settle(() => host.agentOf('gb').calls.length === 3)
+    assert.match(text(host.begin('gb')), /Tests passed\./)
+    host.finish('gb', 'The docs and tests on dev are confirmed.')
+  }
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+})
+
+test('a late group worker posts progress and files before resuming with a clarification', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = await start(t)
+  const first = host.round('c1', host.say('@Chief verify the docs'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: 'Verify the docs.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
+  t.mock.timers.tick(ROOM_WORK_GRACE_MS)
+  await settle(() => first() !== undefined)
+  host.emit('gb', 'tool/result', { callId: 'k1' })
+  const file = { path: '/work/draft.md', description: 'Draft review' }
+  host.emit('gb', 'deliverables/presented', { turn: 1, files: [file] })
+  await host.tool('ask_back', { question: 'Which branch should I check?' }, 'gb')
+  const [{ id: workId }] = rt.needInputWorksFor('a')
+  await settle(() => host.agentOf('ga').inbox.nextTurn.length === 1)
+  host.begin('ga')
+  await host.tool('answer_work', { answer: 'Check dev.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+
+  const progress = 'I drafted the review.'
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: progress }] } })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded' } })
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  const progressRows = () => rt.ledger.records('group-r1').filter(line => line.botId === 'b' && line.text === progress)
+  assert.equal(progressRows().length, 1, 'progress must be posted before the worker resumes')
+  assert.deepEqual(progressRows()[0].presented.map(({ path, description }) => ({ path, description })), [file])
+  assert.match(text(host.begin('gb')), /Check dev\./)
+  host.finish('gb', 'Reviewed the docs on dev.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+  assert.equal(progressRows().length, 1)
+})
+
+test('a queued clarification wakes its worker when a late child relay finishes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = await start(t)
+  const first = host.round('c1', host.say('@Chief verify the docs'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: 'Verify the docs.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
+  t.mock.timers.tick(ROOM_WORK_GRACE_MS)
+  await settle(() => first() !== undefined)
+  host.emit('gb', 'tool/result', { callId: 'k1' })
+  await host.tool('delegate_work', { to: 'Tester', goal: 'Run the tests.' }, 'gb')
+  await settle(() => host.agentOf('r1').calls.length === 1)
+  const childRelay = host.takePost()
+  await host.tool('ask_back', { question: 'Which branch should I check?' }, 'gb')
+  const [{ id: workId }] = rt.needInputWorksFor('a')
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded' } })
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'waiting')
+  assert.deepEqual(rt.coordDb.listWaits({ workId, kind: 'call', status: 'open' }), [])
+
+  await settle(() => host.agentOf('ga').inbox.nextTurn.length === 1)
+  host.begin('ga')
+  const claimReady = rt.coordDb.claimReady
+  t.mock.method(rt.coordDb, 'claimReady', options => claimReady({
+    ...options,
+    ...(options.respectWorkspaceLock ? { excludeWorkIds: new Set([...options.excludeWorkIds, workId]) } : {}),
+  }))
+  await host.tool('answer_work', { answer: 'Check dev.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  assert.equal(rt.coordDb.getWork(workId)?.status, 'queued')
+  assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+
+  const childRound = host.round('c2', childRelay)
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  host.begin('gc')
+  assert.equal(rt.coordDb.getWork(workId)?.status, 'queued', 'parent must still be queued before the child settles')
+  host.finish('gc', '[PASS]')
+  await settle(() => childRound() !== undefined)
+  assert.equal(host.agentOf('gb').inbox.nextTurn.length, 1, 'settling the last child must wake the already-queued parent')
+  assert.match(text(host.begin('gb')), /Check dev\./)
+  host.finish('gb', 'The docs on dev are correct.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+})
+
+async function recoverGroupClarification(t, { childResult = false } = {}) {
+  let host
+  host = await start(t, { log: [{ seq: 1, who: 'Tester', botId: 'c', text: 'Fact-check done.' }], seq: 1 },
+    { agents: { get: id => host?.agentOf(id) } })
+  const room = rt.roomOf('r1')
+  const worker = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const workId = worker.workId
+  const child = childResult ? rt.openRoomCall(room, 'b', [rt.botOf('c')], { parentWorkId: workId }).children[0].work : undefined
+  rt.askBackWork(workId, 'Which branch should I check?')
+  rt.answerWork(workId, 'Check dev.', { senderBotId: 'a' })
+  const answer = rt.coordDb.listInbox(workId, { unreadOnly: true }).find(message => message.kind === 'answer')
+  if (child !== undefined) {
+    rt.coordDb.updateApiMeta(workId, () => ({
+      done: ['Tester'],
+      doneIds: ['c'],
+      results: [{ name: 'Tester', botId: 'c', seq: 1 }],
+    }))
+    rt.coordDb.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'Fact-check done.', resultRef: 'G1' })
+  }
+  const key = `room-clarification:${workId}:${answer.seq}`
+  rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
+  host.agentOf('gb').session.snapshotEvents = () => []
+  host.agentOf('gb').inbox.nextTurn.push({
+    id: 'parked-answer',
+    content: [{ type: 'text', text: answer.payload.renderedText }],
+    source: { kind: SOURCE_KIND, role: 'answer', roomId: room.id, work: workId, coordWorkId: workId, coordExactSeq: answer.seq, exchangeId: key, idempotencyKey: key },
+  })
+
+  await rt.settleRoomBatches()
+  assert.equal(host.agentOf('gb').calls.length, 1, 'reconciliation must wake the parked delivery')
+  assert.equal(host.agentOf('gb').inbox.nextTurn.length, 1, 'the answer must not be enqueued twice')
+  assert.match(text(host.begin('gb')), /Check dev\./)
+  return { host, workId }
+}
+
+test('startup adopts a queued group clarification before synthesizing unread child results', async (t) => {
+  const { workId } = await recoverGroupClarification(t, { childResult: true })
+  assert.deepEqual(rt.coordDb.listInbox(workId, { unreadOnly: true }).map(message => message.kind), ['result'])
+})
+
+test('a recovered group clarification turn publishes the files it presents', async (t) => {
+  const { host, workId } = await recoverGroupClarification(t)
+  const file = { path: '/work/review.md', description: 'Final review' }
+  host.emit('gb', 'deliverables/presented', { turn: 1, files: [file] })
+  host.finish('gb', 'The review is ready.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+  const rows = rt.ledger.records('group-r1').filter(line => line.botId === 'b' && line.text === 'The review is ready.')
+  assert.equal(rows.length, 1)
+  assert.deepEqual(rows[0].presented?.map(({ path, description }) => ({ path, description })), [file])
+})
+
+test('a worker can ask a second question in its recovered group clarification turn', async (t) => {
+  const { host, workId } = await recoverGroupClarification(t)
+  assert.match(await host.tool('ask_back', { question: 'Should I check the links too?' }, 'gb'), /Your turn is paused/)
+  await settle(() => host.agentOf('ga').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('ga')), /Should I check the links too\?/)
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded' } })
+  await settle(() => rt.coordDb.getWork(workId)?.status !== 'running')
+  await host.tool('answer_work', { work_id: workId, answer: 'Yes, check the links too.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('gb')), /Yes, check the links too\./)
+  host.finish('gb', 'The docs and links are correct.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+})
+
+for (const end of ['disposed', 'interrupted', 'completed']) test(`startup checks a consumed pending group question when its caller is ${end}`, async (t) => {
+  let host
+  host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
+  const room = rt.roomOf('r1')
+  const { workId } = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const { targetWorkId, message } = rt.askBackWork(workId, 'Which guide should I check?')
+  rt.coordDb.parkWaiting(workId)
+  const caller = host.agentOf('ga')
+  const events = []
+  caller.session.snapshotEvents = () => events
+  const recordAttempt = (turn, source, reason) => {
+    events.push(
+      { seq: events.length + 1, type: 'turn/start', data: { turn } },
+      { seq: events.length + 2, type: 'user/message', data: { source } },
+    )
+    if (reason !== undefined) events.push({ seq: events.length + 1, type: 'turn/end', data: { turn, reason } })
+  }
+  await rt.wakeRoomClarification(targetWorkId, 'ask', message)
+  const first = host.begin('ga')
+  rt.coordDb.ackInboxSeq(targetWorkId, message.seq)
+  assert.equal(rt.coordDb.listInbox(targetWorkId, { unreadOnly: true }).length, 0)
+  const reason = { kind: 'aborted', reason: { kind: 'disposed' } }
+  recordAttempt(1, first.source, end === 'disposed' ? reason : end === 'completed' ? { kind: end } : undefined)
+  host.emit('ga', 'turn/end', { turn: 1, reason })
+  assert.equal((await rt.queryDeliveryStatus('ga', { idempotencyKey: first.source.exchangeId })).status,
+    end === 'completed' ? 'completed' : 'aborted')
+  await rt.settleRoomBatches()
+  if (end === 'completed') {
+    assert.equal(caller.inbox.nextTurn.length, 0, 'a completed caller can still answer without a replay')
+    return
+  }
+  assert.equal(caller.inbox.nextTurn.length, 1, 'reconciliation must requeue a consumed question interrupted by shutdown')
+  await rt.settleRoomBatches()
+  assert.equal(caller.inbox.nextTurn.length, 1, 'the parked replay must not be queued twice')
+  const second = host.begin('ga')
+  assert.notEqual(second.source.exchangeId, first.source.exchangeId)
+  assert.match(text(second), /Which guide should I check\?/)
+  recordAttempt(2, second.source, reason)
+  host.emit('ga', 'turn/end', { turn: 2, reason })
+  await rt.settleRoomBatches()
+  assert.equal(caller.inbox.nextTurn.length, 1, 'a second shutdown must not strand the question')
+  const third = host.begin('ga')
+  assert.notEqual(third.source.exchangeId, second.source.exchangeId)
+  await host.tool('answer_work', { work_id: workId, answer: 'Check the setup guide.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('gb')), /Check the setup guide\./)
+  host.finish('gb', 'The setup guide is correct.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+  await rt.settleRoomBatches()
+  assert.equal(caller.inbox.nextTurn.length, 0, 'an answered question must not be replayed')
+})
+
+for (const state of ['claimed', 'aborted', 'queued without inbox', 'queued then running']) test(
+  `startup checks an unconsumed group question that is ${state}`, async (t) => {
+  let host
+  host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
+  const { workId } = rt.openRoomCall(rt.roomOf('r1'), 'a', [rt.botOf('b')]).children[0].work
+  const { targetWorkId, message } = rt.askBackWork(workId, 'Which guide should I check?')
+  rt.coordDb.parkWaiting(workId)
+  const caller = host.agentOf('ga')
+  await rt.wakeRoomClarification(targetWorkId, 'ask', message)
+  const [first] = caller.inbox.nextTurn
+  caller.inbox.remove(first.id)
+  const events = [
+    { seq: 1, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [first] } },
+  ]
+  if (state === 'aborted') events.push(
+    { seq: 2, type: 'turn/start', data: { turn: 1 } },
+    { seq: 3, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+  )
+  caller.session.snapshotEvents = () => events
+  const queryDeliveryStatus = rt.queryDeliveryStatus
+  const observed = []
+  rt.queryDeliveryStatus = async (sid, query, opts) => {
+    if (sid !== 'ga' || query.idempotencyKey !== first.source.exchangeId) return queryDeliveryStatus(sid, query, opts)
+    if (state === 'queued then running' && observed.length === 1) {
+      events.push(
+        { seq: 2, type: 'turn/start', data: { turn: 1 } },
+        { seq: 3, type: 'user/message', data: { source: first.source } },
+      )
+      caller.status = 'running'
+    }
+    const delivery = state === 'claimed' ? { status: 'claimed', consumed: false } : await queryDeliveryStatus(sid, query, opts)
+    observed.push([delivery.status, delivery.consumed])
+    return delivery
+  }
+
+  await rt.settleRoomBatches()
+  assert.deepEqual(observed[0], [state.startsWith('queued') ? 'queued' : state, false])
+  if (state === 'queued then running') {
+    assert.deepEqual(observed[1], ['running', true], 'reconciliation must recheck a missing queued question after hydration')
+    assert.equal(caller.inbox.nextTurn.length, 0, 'do not replay a question already in a live turn')
+    return
+  }
+  assert.equal(caller.inbox.nextTurn.length, 1, 'reconciliation must requeue a lost question')
+  if (state === 'queued without inbox') assert.deepEqual(observed[1], ['queued', false])
+  assert.notEqual(caller.inbox.nextTurn[0].source.exchangeId, first.source.exchangeId)
+  await rt.settleRoomBatches()
+  assert.equal(caller.inbox.nextTurn.length, 1, 'the replacement must not be queued twice')
+  assert.match(text(host.begin('ga')), /Which guide should I check\?/)
+  await host.tool('answer_work', { work_id: workId, answer: 'Check the setup guide.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('gb')), /Check the setup guide\./)
+  host.finish('gb', 'The setup guide is correct.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+})
+
+for (const [queued, outcome] of [false, true].flatMap(queued =>
+  ['aborted', 'completed', 'yielded', 'running'].map(outcome => [queued, outcome]))) test(
+  `startup delivers a saved group question ${queued ? 'parked in' : 'that never reached'} the caller inbox (${outcome})`, async (t) => {
+  let host
+  host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
+  const room = rt.roomOf('r1')
+  const { workId } = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const key = 'interrupted-ask-back'
+  rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
+  const { targetWorkId, message } = rt.askBackWork(workId, 'Which guide should I check?')
+  host.agentOf('ga').session.snapshotEvents = () => []
+  if (queued) {
+    await rt.wakeRoomClarification(targetWorkId, 'ask', message)
+    assert.equal(host.agentOf('ga').inbox.nextTurn.length, 1)
+    host.agentOf('ga').calls.length = 0
+  }
+  const queryDeliveryStatus = rt.queryDeliveryStatus
+  const worker = host.agentOf('gb')
+  worker.status = outcome === 'running' ? 'running' : 'idle'
+  rt.queryDeliveryStatus = async (sid, query, opts) => sid === 'gb' && query.idempotencyKey === key
+    ? { status: outcome === 'yielded' ? 'completed' : outcome, consumed: true, turn: 1, yielded: outcome === 'yielded', interruptedTools: ['ask_back'] }
+    : queryDeliveryStatus(sid, query, opts)
+
+  await rt.settleRoomBatches()
+  assert.equal(host.agentOf('ga').inbox.nextTurn.length, 1, 'reconciliation must deliver the persisted question')
+  assert.equal(host.agentOf('ga').calls.length, 1, 'reconciliation must wake the caller')
+  await rt.settleRoomBatches()
+  assert.equal(host.agentOf('ga').inbox.nextTurn.length, 1, 'the queued question must not be delivered twice')
+  assert.match(text(host.begin('ga')), /Which guide should I check\?/)
+  await host.tool('answer_work', { work_id: workId, answer: 'Check the setup guide.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  if (outcome === 'running') {
+    assert.equal(worker.inbox.nextTurn.length, 0, 'the saved answer must not preempt the running turn')
+    worker.status = 'idle'
+    host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded', reason: 'waiting_ask_back' } })
+  }
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('gb')), /Check the setup guide\./)
+  host.finish('gb', 'The setup guide is correct.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+})
+
+for (const [outcome, end] of [['completed'], ['yielded'], ['running', 'completed'], ['running', 'yielded']]) test(
+  `startup delivers an early saved answer when the original turn is ${outcome}${end ? ` then ${end}` : ''}`, async (t) => {
+  let host
+  host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
+  const room = rt.roomOf('r1')
+  const { workId } = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const key = 'original-delegation'
+  rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
+  const worker = host.agentOf('gb')
+  worker.session.snapshotEvents = () => []
+  const { targetWorkId, message } = rt.askBackWork(workId, 'Which guide should I check?')
+  await rt.wakeRoomClarification(targetWorkId, 'ask', message)
+  host.begin('ga')
+  await host.tool('answer_work', { work_id: workId, answer: 'Check the setup guide.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  assert.equal(rt.coordDb.getWork(workId).status, 'running')
+  assert.equal(worker.inbox.nextTurn.length, 0, 'a live worker must not receive a second turn yet')
+
+  worker.status = outcome === 'running' ? 'running' : 'idle'
+  const queryDeliveryStatus = rt.queryDeliveryStatus
+  rt.queryDeliveryStatus = async (sid, query, opts) => sid === 'gb' && query.idempotencyKey === key
+    ? { status: outcome === 'yielded' ? 'completed' : outcome, turn: 1, consumed: true, yielded: outcome === 'yielded' }
+    : queryDeliveryStatus(sid, query, opts)
+  await rt.settleRoomBatches()
+  if (outcome === 'running') {
+    assert.equal(worker.inbox.nextTurn.length, 0, 'startup must adopt, not interrupt, a running turn')
+    worker.status = 'idle'
+    host.emit('gb', 'turn/end', { turn: 1, reason: end === 'yielded' ? { kind: 'yielded', reason: 'waiting_ask_back' } : { kind: end } })
+    await settle(() => worker.inbox.nextTurn.length === 1)
+  }
+  assert.equal(worker.inbox.nextTurn.length, 1, 'the saved answer must be queued once')
+  assert.equal(rt.coordDb.getWork(workId).status, 'running')
+  assert.match(text(host.begin('gb')), /Check the setup guide\./)
+  host.finish('gb', 'The setup guide is correct.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+})
+
+test('startup does not replay a completed group clarification answer missing its inbox acknowledgement', async (t) => {
+  const host = await start(t)
+  const room = rt.roomOf('r1')
+  const { workId } = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  rt.askBackWork(workId, 'Which guide should I check?')
+  rt.answerWork(workId, 'Check the setup guide.', { senderBotId: 'a' })
+  const answer = rt.coordDb.listInbox(workId, { unreadOnly: true }).find(message => message.kind === 'answer')
+  const key = `room-clarification:${workId}:${answer.seq}`
+  rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
+  const queryDeliveryStatus = rt.queryDeliveryStatus
+  rt.queryDeliveryStatus = async (sid, query, opts) => sid === 'gb' && query.idempotencyKey === key
+    ? { status: 'completed', consumed: true, turn: 2, assistantText: 'The setup guide is correct.' }
+    : queryDeliveryStatus(sid, query, opts)
+
+  await rt.settleRoomBatches()
+  assert.equal(host.agentOf('gb').calls.length, 0)
+  assert.equal(rt.coordDb.getWork(workId).status, 'done')
+  assert.ok(!rt.coordDb.listInbox(workId, { unreadOnly: true }).some(message => message.kind === 'answer'))
+})
+
 test('replaying a queued group result after the batch closed cannot wake its caller again', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const host = await start(t)
@@ -3140,9 +3698,7 @@ test('after a restart a batch whose finished member was renamed still wakes the 
   assert.deepEqual(activeRoomWorks('r1'), [])
 })
 
-// A member whose work a restart left queued in DSH inbox is adopted rather than dropped,
-// so the call work keeps waiting for it without waking the caller early.
-test('after a restart a member whose pick-up is still queued keeps its batch waiting', async (t) => {
+async function seedQueuedDelegation(t) {
   let host
   host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
   const room = rt.roomOf('r1')
@@ -3169,11 +3725,78 @@ test('after a restart a member whose pick-up is still queued keeps its batch wai
       idempotencyKey: deliveryKey,
     },
   })
+  return { host, workId: childB.workId, deliveryKey }
+}
+
+async function recoverQueuedDelegation(t) {
+  const seeded = await seedQueuedDelegation(t)
   await rt.settleRoomBatches()
-  await settle(() => gbAgent.calls.length === 1)
+  await settle(() => seeded.host.agentOf('gb').calls.length === 1)
+  return seeded
+}
+
+// A member whose work a restart left queued in DSH inbox is adopted rather than dropped,
+// so the call work keeps waiting for it without waking the caller early.
+test('after a restart a member whose pick-up is still queued keeps its batch waiting', async (t) => {
+  const { host } = await recoverQueuedDelegation(t)
   for (let i = 0; i < 20; i += 1) await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(activeCallWorks('r1').map(w => w.botId), ['b'])
   assert.equal(host.agentOf('r1').calls.length, 0, 'the caller is not woken before the member answers')
+})
+
+for (const end of ['yielded', 'early answer before completion']) test(`a worker can ask back during an adopted original group delegation (${end})`, async (t) => {
+  const { host, workId } = await recoverQueuedDelegation(t)
+  host.begin('gb')
+  assert.match(await host.tool('ask_back', { question: 'Which docs should I check?' }, 'gb'), /Your turn is paused/)
+  await settle(() => host.agentOf('ga').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('ga')), /Which docs should I check\?/)
+  if (end === 'yielded') host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded' } })
+  await host.tool('answer_work', { work_id: workId, answer: 'Check the setup guide.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  if (end !== 'yielded') {
+    assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+    host.finish('gb', 'I have gathered the guides.')
+  }
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('gb')), /Check the setup guide\./)
+  host.finish('gb', 'The setup guide is correct.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+})
+
+for (const phase of ['delivery lookup', 'agent hydration']) test(`startup does not wake a queued delegation stopped during ${phase}`, async (t) => {
+  const { host, workId, deliveryKey } = await seedQueuedDelegation(t)
+  const { promise: entered, resolve: enter } = Promise.withResolvers()
+  const { promise: gate, resolve: release } = Promise.withResolvers()
+  const queryDeliveryStatus = rt.queryDeliveryStatus
+  rt.queryDeliveryStatus = async (sid, query, opts) => {
+    const delivery = await queryDeliveryStatus(sid, query, opts)
+    if (phase === 'delivery lookup' && sid === 'gb' && query.idempotencyKey === deliveryKey) {
+      assert.equal(delivery.status, 'queued')
+      enter()
+      await gate
+    }
+    return delivery
+  }
+  const resolveAgent = rt.resolveAgent
+  rt.resolveAgent = async (sid, ...args) => {
+    if (phase === 'agent hydration' && sid === 'gb') {
+      enter()
+      await gate
+    }
+    return resolveAgent(sid, ...args)
+  }
+
+  const recovery = rt.settleRoomBatches()
+  try {
+    await Promise.race([entered, recovery.then(() => assert.fail('recovery did not reach the race window'))])
+    assert.equal(await rt.stopRoomWork('r1'), true)
+    assert.equal(rt.coordDb.getWork(workId).status, 'stopped')
+    assert.equal(host.agentOf('gb').inbox.nextTurn.length, 1, 'the stopped delivery is still parked')
+  } finally {
+    release()
+    await recovery
+  }
+  assert.equal(host.agentOf('gb').calls.length, 0, 'recovery must not wake a stopped delegation')
 })
 
 // Stop all while a round finishes: what waited on it does not start once it is done.

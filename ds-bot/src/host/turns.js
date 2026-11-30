@@ -1798,7 +1798,12 @@ export function install(rt) {
           if (failure !== undefined) { if (!inRound) void rt.lateRoomFailure?.(id, info ?? {}, failure) }
           else if (reason?.kind !== 'aborted') void Promise.resolve(rt.lateRoomReply?.(id, info ?? {}, groupReply(), { shown, toolCount: workToolCount, turn }))
             .catch(error => rt.warn('ds-bot: a late reply in %s was lost: %s', id, error))
-          else rt.clearGroupPresented?.(id)
+          else {
+            rt.clearGroupPresented?.(id)
+            if (reason?.reason?.kind !== 'disposed' && info?.role === 'ask_back' && info.coordWorkId !== undefined) {
+              void rt.abortRoomClarification?.(id, info).catch(error => rt.warn('ds-bot: settling aborted group clarification failed: %s', error))
+            }
+          }
         } else if (!retry && info !== undefined && info.coordWorkId === undefined) {
           finish(info, replyText())
         }

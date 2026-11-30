@@ -930,6 +930,125 @@ export function install(rt) {
   const isCallerWork = work => work?.meta?.kind === CALLER_WORK_KIND
     || (work?.meta?.migratedFrom === 'state.roomBatches' && (work.parentWorkId === null || work.parentWorkId === undefined))
 
+  const roomClarification = (workId, kind) => writableDb()?.listInbox(workId, { unreadOnly: true, includeNotes: false, limit: Infinity })
+    .find(message => message.kind === kind)
+  const roomClarificationKey = (workId, seq) => `room-clarification:${workId}:${seq}`
+
+  async function wakeRoomClarification(workId, kind, message, { recover = false } = {}) {
+    const handle = writableDb()
+    const work = workId === undefined ? undefined : handle?.getWork(workId)
+    if (work?.originKind !== 'group' || (!isCallWork(work) && !isCallerWork(work))) return false
+    const room = rt.roomOf(work.roomId)
+    const member = rt.botOf(work.botId)
+    if (room === undefined || member === undefined || !room.members.includes(member.id)
+      || TERMINAL_STATUSES.has(work.status) || isHeldRoomStatus(work.status)) return true
+    if (kind === 'answer' && work.status === 'running') return true
+    message ??= roomClarification(workId, kind)
+    if (message === undefined) return true
+    const { payload, seq } = message
+    const role = kind === 'ask' ? 'ask_back' : 'answer'
+    const key = roomClarificationKey(workId, seq)
+    const restartPrefix = `${key}:restart:`
+    const restartKey = kind === 'ask' && message.dshIdempotencyKey?.startsWith(restartPrefix) ? message.dshIdempotencyKey : undefined
+    const activeRoom = () => !disposed && rt.roomOf(room.id) === room && room.members.includes(member.id)
+    const activeWork = () => {
+      if (!activeRoom()) return undefined
+      const current = handle.getWork(workId)
+      if (current && !TERMINAL_STATUSES.has(current.status) && !isHeldRoomStatus(current.status)) return current
+    }
+    const openAsk = () => {
+      if (recover) {
+        const asker = handle.getWork(payload.askWork)
+        if (!asker || TERMINAL_STATUSES.has(asker.status) || isHeldRoomStatus(asker.status)) return false
+      }
+      const waits = handle.listWaits({ workId: payload.askWork, targetWorkId: workId, kind: 'ask', status: 'open' })
+      return waits.some(wait => wait.waitId === message.waitId)
+    }
+    let exchangeId = restartKey ?? key
+    let answerAttempt
+    try {
+      const session = await groupSessionFor(room, member)
+      if (session === undefined) return true
+      let queuedAgent
+      let queued
+      let retryAsk = false
+      if (recover) {
+        const query = { idempotencyKey: exchangeId }
+        let delivery = await rt.queryDeliveryStatus(session.id, query)
+        if (delivery?.status === 'queued' || delivery?.status === 'claimed') {
+          queuedAgent = await rt.resolveAgent(session.id)
+          queued = findParkedRoomDelivery(queuedAgent, exchangeId)
+          if (queued === undefined) {
+            delivery = await rt.queryDeliveryStatus(session.id, query, { liveStatus: queuedAgent.status })
+            if (delivery?.status === 'queued') queued = findParkedRoomDelivery(queuedAgent, exchangeId)
+          }
+        }
+        const lostQueue = delivery?.status === 'queued' && queued === undefined
+        const lostClaim = delivery?.status === 'claimed' && queuedAgent?.status !== 'running'
+        const interrupted = delivery?.status === 'aborted'
+          && (delivery.consumed !== true || delivery.cancelCause === 'disposed'
+            || delivery.cancelCause === 'interrupted' || delivery.turnEndKind === 'interrupted')
+        retryAsk = kind === 'ask' && (lostQueue || lostClaim || interrupted)
+        if (queued === undefined && !retryAsk
+          && (delivery?.status !== 'not_found' || (message.readAt != null && restartKey === undefined))) return true
+        if (lostQueue && retryAsk) rt.warn('ds-bot: queued group question %s missing from Session inbox', exchangeId)
+      }
+      const latest = activeWork()
+      if (latest === undefined) return true
+      if (kind === 'ask') {
+        if (!openAsk()) return true
+        if (retryAsk) {
+          exchangeId = restartPrefix + randomUUID()
+          if (!handle.replaceInboxDeliveryKey(workId, seq, message.dshIdempotencyKey, exchangeId)) return true
+        }
+        if (queued !== undefined) {
+          // Questions are keyed per inbox row; the caller's active key may belong to its own delegation.
+          await wakeParkedRoomDelivery(queuedAgent, exchangeId, queued)
+          return true
+        }
+      } else {
+        if (latest.status === 'running' || hasPendingChildWork(workId)
+          || handle.listWaits({ workId, status: 'open' }).some(wait => wait.required)) return true
+        answerAttempt = handle.recordDirectDeliveryAttempt({ workId, idempotencyKey: exchangeId, sessionId: session.id })
+        // Empty child results do not warrant a synthesis turn after the answer.
+        if (wakeSnapshotOfParent(workId) === undefined) {
+          for (const result of unreadChildResultsOf(workId)) handle.ackInboxSeq(workId, result.seq)
+        }
+      }
+      await rt.deliver({
+        fromId: message.senderBotId,
+        toId: member.id,
+        sessionId: session.id,
+        roomId: room.id,
+        role,
+        exchangeId,
+        recordExchange: false,
+        text: payload.text ?? payload.question ?? message.bodyPreview,
+        files: payload.files,
+        work: workId,
+        workRef: payload.workRef,
+        askWork: payload.askWork,
+        coordWorkId: workId,
+        coordExactSeq: seq,
+        shouldEnqueue: kind === 'ask'
+          ? () => activeWork() !== undefined && openAsk()
+          : () => activeRoom() && Boolean(currentRoomDelivery(handle, answerAttempt)),
+      })
+    } catch (error) {
+      if (answerAttempt && !error?.delivered && activeRoom() && currentRoomDelivery(handle, answerAttempt)) handle.parkWaiting(workId)
+      rt.warn('ds-bot: group clarification for %s failed: %s', member.name, error)
+    }
+    return true
+  }
+  rt.wakeRoomClarification = wakeRoomClarification
+
+  function resumeRoomClarificationAnswer(workId) {
+    const answer = roomClarification(workId, 'answer')
+    if (answer === undefined) return undefined
+    writableDb().parkWaiting(workId)
+    return wakeRoomClarification(workId, 'answer', answer)
+  }
+
   // Stable chain anchor per room so consecutive Bot-to-Bot delegation rounds between user
   // messages share one `root_work_id` for stagnation tracking (never enters `ready`/`running`).
   const ensureRoomChainWork = (handle, room, fallbackBotId) => {
@@ -1703,7 +1822,8 @@ export function install(rt) {
     const handle = writableDb()
     if (handle === null) return
     const work = handle.getWork(parentWorkId)
-    if (work === undefined || (!isCallerWork(work) && !isCallWork(work)) || work.status !== 'waiting') return
+    if (work === undefined || (!isCallerWork(work) && !isCallWork(work))) return
+    if (work.status !== 'waiting' && !(work.status === 'queued' && roomClarification(parentWorkId, 'answer') !== undefined)) return
     const parked = turnEndParkedCallers.get(parentWorkId) ?? {}
     turnEndParkedCallers.delete(parentWorkId)
     if (openChildWaitsOf(parentWorkId).length > 0 || handle.listWaits({ workId: parentWorkId, status: 'open' }).length > 0) return
@@ -1711,6 +1831,11 @@ export function install(rt) {
     const room = rt.roomOf(work.roomId)
     if (room === undefined) return
     const member = rt.botOf(work.botId)
+    const answer = resumeRoomClarificationAnswer(parentWorkId)
+    if (answer !== undefined) {
+      void answer
+      return
+    }
     if (unreadChildResultsOf(parentWorkId).length > 0) {
       void resumeParentWithUnreadResults(room, member, work).catch(error => rt.warn('ds-bot: resuming a released group parent failed: %s', error))
       return
@@ -1863,6 +1988,11 @@ export function install(rt) {
     }
     if (openChildWaitsOf(latest.workId).length > 0 || handle.listWaits({ workId: latest.workId, status: 'open' }).length > 0) {
       return false
+    }
+    const answer = roomClarification(latest.workId, 'answer')
+    if (answer !== undefined) {
+      await wakeRoomClarification(latest.workId, 'answer', answer)
+      return true
     }
     const unreadResults = unreadChildResultsOf(latest.workId)
     if (unreadResults.length === 0) return false
@@ -2022,6 +2152,9 @@ export function install(rt) {
       ...(error !== undefined ? { error } : {}),
     })
     if (res.alreadyTerminal) return { wokenCount: 0, usedFirstPost: false }
+    if (!disposed && rt.roomOf(room.id) === room && !signal?.aborted && !round?.abort?.signal.aborted) {
+      for (const asker of res.wokenAskers ?? []) await wakeRoomClarification(asker, 'answer')
+    }
     if (!disposed && rt.roomOf(room.id) === room) {
       void rt.goalSettled?.(room).catch(err => rt.warn('ds-bot: goal settle in %s failed: %s', room.name, err))
     }
@@ -2037,13 +2170,23 @@ export function install(rt) {
       }
       return { wokenCount: 0, usedFirstPost: false }
     }
-    if (stopped || !parentWorkId || (!parentWoken && !parentSatisfiedWhileRunning)) {
+    if (stopped || !parentWorkId) {
       return { wokenCount: 0, usedFirstPost: false }
     }
 
     const parentWork = handle.getWork(parentWorkId)
     if (!parentWork || TERMINAL_STATUSES.has(parentWork.status)) return { wokenCount: 0, usedFirstPost: false }
     const caller = rt.botOf(parentWork.botId ?? callerBotId)
+    // A synthesis wake acknowledges the result prefix, which can include the unread answer.
+    const answer = roomClarification(parentWorkId, 'answer')
+    if (answer !== undefined && caller !== undefined && room.members.includes(caller.id)) {
+      const ready = parentWork.status !== 'running' && !isHeldRoomStatus(parentWork.status)
+        && !hasPendingChildWork(parentWorkId)
+        && !handle.listWaits({ workId: parentWorkId, status: 'open' }).some(wait => wait.required)
+      if (ready) await wakeRoomClarification(parentWorkId, 'answer', answer)
+      return { wokenCount: ready ? 1 : 0, usedFirstPost: false }
+    }
+    if (!parentWoken && !parentSatisfiedWhileRunning) return { wokenCount: 0, usedFirstPost: false }
     const wake = wakeSnapshotOfParent(parentWorkId)
     const inRound = round !== undefined && !round.closed
     const isNestedUpstream = isCallWork(parentWork)
@@ -2207,17 +2350,73 @@ export function install(rt) {
     source && typeof source === 'object' && key
     && (source.idempotencyKey === key || source.rpcId === key || source.exchangeId === key),
   )
+
+  function findParkedRoomDelivery(agent, key) {
+    const nextStep = agent.inbox?.nextStep?.find(message => matchesKey(message.source, key))
+    if (nextStep !== undefined) return { parked: nextStep, target: 'next-step' }
+    const nextTurn = agent.inbox?.nextTurn?.find(message => matchesKey(message.source, key))
+    if (nextTurn !== undefined) return { parked: nextTurn, target: 'next-turn' }
+    return undefined
+  }
+
+  async function wakeParkedRoomDelivery(agent, key, { parked, target }) {
+    const msg = createUserMessage({ content: parked.content, source: parked.source })
+    const caps = rt.dshCapabilities?.(agent)
+    if (caps?.idempotency && typeof agent.send === 'function') {
+      agent.send(msg, target, true, { idempotencyKey: key })
+    } else {
+      agent.inbox?.remove?.(parked.id)
+      if (target === 'next-step' && typeof agent.steer === 'function') agent.steer(msg)
+      else agent.followup(msg)
+    }
+    await ctx.sessions?.flush?.(agent.session)
+  }
+
   const assistantTextOf = (content) => {
     if (typeof content === 'string') return content
     if (!Array.isArray(content)) return ''
     return content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('')
   }
 
+  function pendingRoomClarification(handle, workId) {
+    return {
+      asking: handle.listWaits({ workId, kind: 'ask', status: 'open', limit: 1 }).length > 0,
+      answer: roomClarification(workId, 'answer'),
+    }
+  }
+
+  function currentRoomDelivery(handle, work) {
+    const latest = handle.getWork(work.workId)
+    return !disposed && latest && !TERMINAL_STATUSES.has(latest.status) && !isHeldRoomStatus(latest.status)
+      && latest.activeDeliveryKey === work.activeDeliveryKey
+      && (work.activeDeliveryKey || latest.activeTurn === work.activeTurn)
+  }
+
   async function applyRoomDeliveryStatus(room, member, work, sessionId, deliveryStatus, wokenThisPass) {
     const handle = writableDb()
     if (handle === null) return true
-    const latest = handle.getWork(work.workId)
-    if (!latest || TERMINAL_STATUSES.has(latest.status) || isHeldRoomStatus(latest.status)) return true
+    if (!currentRoomDelivery(handle, work)) return true
+    const status = deliveryStatus?.status
+    // Adopt queued or running work first. Only a non-live turn can be replaced by its saved answer.
+    if (status === 'queued' || status === 'running') return false
+    const canResume = status === undefined || status === 'not_found' || status === 'completed'
+      || status === 'yielded' || (status === 'aborted' && deliveryStatus.consumed === true)
+    if (canResume) {
+      const { asking, answer } = pendingRoomClarification(handle, work.workId)
+      const consumedAnswer = answer !== undefined && deliveryStatus?.consumed === true
+        && work.activeDeliveryKey === roomClarificationKey(work.workId, answer.seq)
+      if (consumedAnswer) handle.ackInboxSeq(work.workId, answer.seq)
+      if (asking || (answer !== undefined && !consumedAnswer)) {
+        const progress = stripOwnName(member.name, String(deliveryStatus?.assistantText ?? '').trim())
+        if (progress && !isPass(progress)) say(room, { who: member.name, botId: member.id, text: progress, route: roomVisible() })
+        if (asking) handle.parkWaiting(work.workId)
+        else {
+          wokenThisPass?.add(work.workId)
+          await resumeRoomClarificationAnswer(work.workId)
+        }
+        return true
+      }
+    }
     const hasOpenWaits = handle.listWaits({ workId: work.workId, status: 'open' }).length > 0
     if (deliveryStatus?.status === 'yielded' || deliveryStatus?.yielded === true
       || (deliveryStatus?.status === 'completed' && hasOpenWaits)) {
@@ -2304,6 +2503,7 @@ export function install(rt) {
     let lastText = ''
     let worked = false
     let settled = false
+    let handledByLiveTurn = false
 
     const cleanup = () => {
       const off = adoptedRoomMonitors.get(work.workId)
@@ -2324,10 +2524,13 @@ export function install(rt) {
         return
       }
       if (event.type === 'user/message') {
-        if (matchedTurn === undefined && deliveryKey && matchesKey(event.data?.source, deliveryKey)) {
+        const source = event.data?.source
+        if ((matchedTurn === undefined || matchedTurn === openTurn) && matchesKey(source, deliveryKey)) {
           matchedTurn = openTurn
           lastText = ''
           worked = false
+          handledByLiveTurn = source.kind === SOURCE_KIND && source.role === 'answer'
+            && source.coordWorkId === work.workId && Number.isInteger(source.coordExactSeq)
           if (Number.isInteger(matchedTurn)) {
             try { writableDb()?.recordActiveTurn?.(work.workId, matchedTurn) } catch { /* best-effort */ }
           }
@@ -2348,11 +2551,14 @@ export function install(rt) {
         settled = true
         cleanup()
         const reason = event.data?.reason
+        // A clarification consumed after adoption has a live turn; let lateRoomReply own completion.
+        if (handledByLiveTurn && (reason?.kind === 'completed' || reason?.kind === 'yielded')) return
         const handle = writableDb()
         if (handle === null) return
         const latest = handle.getWork(work.workId)
         if (!latest || TERMINAL_STATUSES.has(latest.status) || isHeldRoomStatus(latest.status)) return
         if (reason?.kind === 'yielded' || rt.wasFallbackYielded?.(sessionId, matchedTurn)) {
+          if (reason?.reason === 'waiting_ask_back' || rt.live.get(sessionId)?.lastAskedBackWork === work.workId) return
           handle.pauseWork(work.workId, {
             status: 'needs_verification',
             reason: 'yielded_after_restart',
@@ -2417,12 +2623,14 @@ export function install(rt) {
 
   async function adoptGroupRoomDelivery(room, member, work, sessionId, query, deliveryStatus) {
     const handle = writableDb()
-    if (handle === null) return
+    if (handle === null || !currentRoomDelivery(handle, work)) return
     let agent
     try {
       await rt.ensureCapabilities?.(sessionId)
+      if (!currentRoomDelivery(handle, work)) return
       agent = await rt.resolveAgent(sessionId)
     } catch (error) {
+      if (!currentRoomDelivery(handle, work)) return
       rt.warn?.('ds-bot: adopting group room work %s on %s failed: %s', work.workId, sessionId, error?.message ?? error)
       handle.pauseWork(work.workId, {
         status: 'needs_verification',
@@ -2431,27 +2639,16 @@ export function install(rt) {
       })
       return
     }
+    if (!currentRoomDelivery(handle, work)) return
 
     if (deliveryStatus?.status === 'queued') {
       const key = work.activeDeliveryKey
-      const nextStepHit = (agent.inbox?.nextStep ?? []).find(m => matchesKey(m?.source, key))
-      const nextTurnHit = nextStepHit ? undefined : (agent.inbox?.nextTurn ?? []).find(m => matchesKey(m?.source, key))
-      const parked = nextStepHit ?? nextTurnHit
-      const target = nextStepHit ? 'next-step' : 'next-turn'
-      if (parked !== undefined) {
+      const queued = findParkedRoomDelivery(agent, key)
+      if (queued !== undefined) {
         // Attach the group-owned observer BEFORE waking the parked message so its `turn/end`
         // settles strictly through `settleRoomCallWork` (never generic `dsh-adapter` `activeClaims`).
         watchAdoptedRoomTurn(room, member, work, sessionId, key, undefined)
-        const msg = createUserMessage({ content: parked.content, source: parked.source })
-        const caps = rt.dshCapabilities?.(agent)
-        if (caps?.idempotency && typeof agent.send === 'function') {
-          agent.send(msg, target, true, { idempotencyKey: key })
-        } else {
-          agent.inbox?.remove?.(parked.id)
-          if (target === 'next-step' && typeof agent.steer === 'function') agent.steer(msg)
-          else agent.followup(msg)
-        }
-        await ctx.sessions?.flush?.(agent.session)
+        await wakeParkedRoomDelivery(agent, key, queued)
         return
       }
       // Message left inbox between cold D2 check and hydration: re-query D2 and apply group rules.
@@ -2459,6 +2656,7 @@ export function install(rt) {
       try {
         rechecked = await rt.queryDeliveryStatus(sessionId, query)
       } catch (error) {
+        if (!currentRoomDelivery(handle, work)) return
         handle.pauseWork(work.workId, {
           status: 'needs_verification',
           reason: 'delivery_status_unreadable',
@@ -2466,7 +2664,7 @@ export function install(rt) {
         })
         return
       }
-      if (await applyRoomDeliveryStatus(room, member, work, sessionId, rechecked)) return
+      if (await applyRoomDeliveryStatus(room, member, work, sessionId, rechecked) || !currentRoomDelivery(handle, work)) return
       if (rechecked?.status === 'running' && agent.status === 'running') {
         watchAdoptedRoomTurn(room, member, work, sessionId, key, rechecked.turn)
         return
@@ -2489,6 +2687,7 @@ export function install(rt) {
       try {
         rechecked = await rt.queryDeliveryStatus(sessionId, query, { liveStatus: 'idle' })
       } catch (error) {
+        if (!currentRoomDelivery(handle, work)) return
         handle.pauseWork(work.workId, {
           status: 'needs_verification',
           reason: 'delivery_status_unreadable',
@@ -2496,7 +2695,7 @@ export function install(rt) {
         })
         return
       }
-      if (await applyRoomDeliveryStatus(room, member, work, sessionId, rechecked)) return
+      if (await applyRoomDeliveryStatus(room, member, work, sessionId, rechecked) || !currentRoomDelivery(handle, work)) return
       handle.pauseWork(work.workId, {
         status: 'needs_verification',
         reason: 'interrupted_turn',
@@ -2543,22 +2742,25 @@ export function install(rt) {
         const liveBusy = (memberSession !== undefined && (rt.live.get(memberSession)?.turn !== undefined || rt.hasSubagents?.(memberSession) === true || rt.waitsForApproval?.(memberSession) === true))
           || rt.hasRoomTasks?.(room.id, work.botId) === true
         if (liveBusy || adoptedRoomMonitors.has(work.workId) || wokenThisPass.has(work.workId)) continue
+        const { asking, answer } = pendingRoomClarification(handle, work.workId)
+        const clarifying = asking || answer !== undefined
         const unreadBeforeProbe = unreadChildResultsOf(work.workId)
-        if (openChildWaitsOf(work.workId).length === 0 && unreadBeforeProbe.length > 0) {
+        if (!clarifying && openChildWaitsOf(work.workId).length === 0 && unreadBeforeProbe.length > 0) {
           wokenThisPass.add(work.workId)
           await resumeParentWithUnreadResults(room, member, work, { unreadResults: unreadBeforeProbe })
           continue
         }
-        if (activeInRoom(room, work.botId)) continue
+        if (!clarifying && activeInRoom(room, work.botId)) continue
         const sessionId = memberSession
         const query = work.activeDeliveryKey
           ? { idempotencyKey: work.activeDeliveryKey }
           : (Number.isInteger(work.activeTurn) ? { turn: work.activeTurn } : undefined)
+        let deliveryStatus
         if (sessionId && query && typeof rt.queryDeliveryStatus === 'function') {
-          let deliveryStatus
           try {
             deliveryStatus = await rt.queryDeliveryStatus(sessionId, query)
           } catch (error) {
+            if (!currentRoomDelivery(handle, work)) continue
             rt.warn?.('ds-bot: room work %s cold delivery status unreadable: %s', work.workId, error?.message ?? error)
             handle.pauseWork(work.workId, {
               status: 'needs_verification',
@@ -2570,12 +2772,13 @@ export function install(rt) {
             })
             continue
           }
-          if (await applyRoomDeliveryStatus(room, member, work, sessionId, deliveryStatus, wokenThisPass)) continue
+          if (!currentRoomDelivery(handle, work)) continue
           if (deliveryStatus?.status === 'queued' || deliveryStatus?.status === 'running') {
             await adoptGroupRoomDelivery(room, member, work, sessionId, query, deliveryStatus)
             continue
           }
         }
+        if (await applyRoomDeliveryStatus(room, member, work, sessionId, deliveryStatus, wokenThisPass)) continue
         // A nested `room_call` work that parked in `waiting` after delegating child work
         // (or already received unread child results before/during restart) has no active delivery
         // key/turn because it is waiting on its children or ready to run its synthesis turn.
@@ -2592,6 +2795,18 @@ export function install(rt) {
         await settleRoomCallWork(room, work.workId, 'stopped', { member })
       } else if (isCallerWork(work) && openChildWaitsOf(work.workId).length === 0) {
         handle.stopWork(work.workId, { reason: 'Orphaned caller room work after restart' })
+      }
+    }
+    const activeIds = new Set(active.map(work => work.workId))
+    const askWaitsByCaller = new Map()
+    for (const wait of handle.listWaits({ kind: 'ask', status: 'open', limit: Infinity })) {
+      if (!activeIds.has(wait.targetWorkId)) continue
+      if (!askWaitsByCaller.has(wait.targetWorkId)) askWaitsByCaller.set(wait.targetWorkId, new Set())
+      askWaitsByCaller.get(wait.targetWorkId).add(wait.waitId)
+    }
+    for (const [workId, waits] of askWaitsByCaller) {
+      for (const message of handle.listInbox(workId, { includeNotes: false, limit: Infinity })) {
+        if (message.kind === 'ask' && waits.has(message.waitId)) await wakeRoomClarification(workId, 'ask', message, { recover: true })
       }
     }
   }
@@ -3399,9 +3614,12 @@ export function install(rt) {
         const persisted = handle?.getWork(slot.workId)
         if (persisted && !isHeldRoomStatus(persisted.status) && !TERMINAL_STATUSES.has(persisted.status)) {
           const pendingChildren = hasPendingChildWork(slot.workId) || handle.listWaits({ workId: slot.workId, status: 'open' }).length > 0
+          const answer = pendingChildren ? undefined : resumeRoomClarificationAnswer(slot.workId)
           const alreadyQueuedResume = round.slots.some(s => s !== slot && s.id === member.id && s.status === 'waiting' && s.workId === slot.workId && s.resumedUpstream === true)
           const unreadResults = (pendingChildren || alreadyQueuedResume) ? [] : unreadChildResultsOf(slot.workId)
-          if (pendingChildren || alreadyQueuedResume) {
+          if (answer !== undefined) {
+            await answer
+          } else if (pendingChildren || alreadyQueuedResume) {
             // The delegating turn has ENDED and the work is parked on its pending
             // obligations: only now may a relay that resolves to nothing release it —
             // see `releaseOrphanedCallerWork`.
@@ -4812,6 +5030,11 @@ export function install(rt) {
           handle.parkWaiting(workId)
           return
         }
+        const answer = resumeRoomClarificationAnswer(workId)
+        if (answer !== undefined) {
+          await answer
+          return
+        }
         const unreadAfterProgress = unreadChildResultsOf(workId)
         if (unreadAfterProgress.length > 0) {
           await resumeParentWithUnreadResults(room, member, latestAfterProgress, { unreadResults: unreadAfterProgress })
@@ -4839,7 +5062,8 @@ export function install(rt) {
       const pendingNow = workId !== undefined
         && (hasPendingChildWork(workId) || (handle?.listWaits({ workId, status: 'open' }).length ?? 0) > 0)
       const unreadNow = (workId !== undefined && !pendingNow) ? unreadChildResultsOf(workId) : []
-      if (work !== undefined && (pendingNow || unreadNow.length > 0)) {
+      const answer = work !== undefined && !pendingNow ? roomClarification(workId, 'answer') : undefined
+      if (work !== undefined && (pendingNow || unreadNow.length > 0 || answer !== undefined)) {
         let parkedSeq
         if (!isPass(text) || hasFiles) {
           // Draw only once the book kept the line; a refusal tells the room and stops the turn.
@@ -4894,7 +5118,9 @@ export function install(rt) {
           drawLine(room, record)
           parkedSeq = record.seq
         }
-        if (pendingNow) {
+        if (answer !== undefined) {
+          await resumeRoomClarificationAnswer(workId)
+        } else if (pendingNow) {
           noteTurnEndParked(workId, {
             outcome: (!isPass(text) || hasFiles) ? 'done' : 'stopped',
             text: isPass(text) ? '' : text,
@@ -5103,7 +5329,12 @@ export function install(rt) {
     if (taskRunning) await rt.stopMemberRoomTasks?.(roomId, botId, 'stopped in group')
     if (turnRunning && sessionId !== undefined) {
       const agent = await rt.resolveAgent(sessionId)
+      const info = rt.live.get(sessionId)?.info
+      if (!wake && info?.role === 'ask_back' && info.coordWorkId !== undefined) {
+        writableDb()?.stopWork(info.coordWorkId, { reason: 'Stopped in group' })
+      }
       agent.cancel({ kind: 'user' })
+      if (wake && info?.role === 'ask_back') await abortRoomClarification(sessionId, info)
     }
     rt.goalTaskReset?.(roomId, botId, 'Stopped by the user')
     rt.blockTasks?.(roomId, botId, { cause: 'stopped' })
@@ -5297,6 +5528,19 @@ export function install(rt) {
     }
   }
   rt.lateRoomFailure = lateRoomFailure
+
+  async function abortRoomClarification(sessionId, info) {
+    const handle = writableDb()
+    if (handle === null || typeof info.askWork !== 'string' || typeof info.coordWorkId !== 'string') return
+    const owner = rt.groupOwners.get(sessionId)
+    const room = rt.roomOf(owner?.roomId)
+    const member = rt.botOf(owner?.botId)
+    if (room === undefined || member === undefined || !room.members.includes(member.id)) return
+    const asking = handle.listWaits({ workId: info.askWork, kind: 'ask', status: 'open' })
+      .some(wait => wait.targetWorkId === info.coordWorkId)
+    if (asking) await settleRoomCallWork(room, info.coordWorkId, 'stopped', { member, allowPaused: true })
+  }
+  rt.abortRoomClarification = abortRoomClarification
 
   async function greetRoom(roomId) {
     const room = rt.roomOf(roomId)

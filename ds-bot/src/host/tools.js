@@ -972,7 +972,7 @@ export function install(rt) {
         files: long.files,
         work: resolved.id,
       })
-      if (typeof rt.kickScheduler === 'function') {
+      if (!(await rt.wakeRoomClarification?.(outcome?.targetWorkId, 'ask', outcome?.message)) && typeof rt.kickScheduler === 'function') {
         await rt.kickScheduler({ botId: caller.id, workId: outcome.targetWorkId })
       }
       yieldTurn(exec, 'waiting_ask_back')
@@ -1050,7 +1050,7 @@ export function install(rt) {
         files: long.files,
         work: resolved.id,
       })
-      if (typeof rt.kickScheduler === 'function') {
+      if (!(await rt.wakeRoomClarification?.(resolved.id, 'answer')) && typeof rt.kickScheduler === 'function') {
         await rt.kickScheduler({ botId: worker.id, workId: resolved.id })
       }
       const ref = resolved.work.ref ? `#${resolved.work.ref}` : resolved.id
