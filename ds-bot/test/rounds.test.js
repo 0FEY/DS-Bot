@@ -1946,7 +1946,7 @@ test('in-round pass-with-files reports admin goal tasks and late [PASS] with @me
   assert.deepEqual(posts[0].message.source.presented, [{ path: '/work/final.pdf', sessionId: second.sessionId, seq: 51, index: 0 }])
 })
 
-test('a visible line the book cannot keep is not drawn in the rows', async (t) => {
+test('a visible line the book cannot keep is not drawn in the rows', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
   const { call, sent, rt, stop } = start()
   t.after(stop)
   const room = await team(call, sent)

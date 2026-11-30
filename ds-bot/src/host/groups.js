@@ -4679,7 +4679,18 @@ export function install(rt) {
                 // to resume while an open wait exists, so the arms cannot both fire.
                 const pendingAfter = hasPendingChildWork(workId)
                   || (handle?.listWaits({ workId, status: 'open' }).length ?? 0) > 0
-                if (pendingAfter) handle?.parkWaiting?.(workId)
+                if (pendingAfter) {
+                  // Same order as the success path: record that this turn ended before parking,
+                  // so `releaseOrphanedCallerWork` is allowed to release the parent once a queued
+                  // relay resolves empty. Without the note it returns at its first line and the
+                  // parent waits forever. The refused line has no seq, so none is passed.
+                  noteTurnEndParked(workId, {
+                    outcome: (!isPass(text) || hasFiles) ? 'done' : 'stopped',
+                    text: isPass(text) ? '' : text,
+                    worked: toolCount > 0,
+                  })
+                  handle?.parkWaiting?.(workId)
+                }
                 await rt.save()
                 // It re-reads the work and its unread results itself, so the state read before
                 // the refused write is never what decides this.
