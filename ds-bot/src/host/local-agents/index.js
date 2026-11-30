@@ -640,9 +640,9 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
 
   // One CLI's models: the first look starts that CLI, later ones read what it said.
   const localAgentModels = route => (registeredRoutes.has(route) ? adapter.probeModels(route) : Promise.resolve([]))
-  const localAgentWorkspaceModels = (route, model, cwd) => {
+  const localAgentWorkspaceModels = (route, model, cwd, options) => {
     if (!registeredRoutes.has(route) || !adapter.specOf(route)?.modelScopedThoughtLevels) return undefined
-    return adapter.modelsInWorkspace(route, model, cwd ?? rt.teamFolder?.() ?? tmpdir())
+    return adapter.modelsInWorkspace(route, model, cwd ?? rt.teamFolder?.() ?? tmpdir(), options)
   }
 
   async function localAgentsEndpoint(endpoint, body) {

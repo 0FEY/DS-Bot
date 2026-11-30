@@ -325,7 +325,7 @@ export function install(rt) {
     const route = splitRef(ref)
     if (route === undefined) return undefined
     scope.models ??= new Map()
-    if (!scope.models.has(ref)) scope.models.set(ref, rt.localAgentWorkspaceModels(route.provider, route.model, scope.cwd))
+    if (!scope.models.has(ref)) scope.models.set(ref, rt.localAgentWorkspaceModels(route.provider, route.model, scope.cwd, { discoverDefault: scope.discoverDefault }))
     return scope.models.get(ref)
   }
   rt.workspaceModels = workspaceModels

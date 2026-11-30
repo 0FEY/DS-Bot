@@ -1246,7 +1246,7 @@ export function install(rt) {
       // If the same model has different thinking levels in two folders, use the caller's first.
       const scopes = Object.values(state.bots).filter(canSee).sort((a, b) => Number(b.id === self) - Number(a.id === self))
         .flatMap(bot => [...new Set(refsOf(bot))].filter(ref => rt.isLocalAgentRef(ref))
-          .map(ref => ({ bot, ref, cwd: cwdOf(bot), provider: splitRef(ref).provider })))
+          .map(ref => ({ bot, ref, cwd: cwdOf(bot), provider: splitRef(ref).provider, discoverDefault: true })))
       const probes = await Promise.all(scopes.map(async (scope) => {
         try { return await rt.workspaceModels(scope.ref, scope) } catch { return [] }
       }))
@@ -1263,7 +1263,8 @@ export function install(rt) {
           continue
         }
         const route = catalog.find(entry => entry.provider === provider)
-        for (const entry of entries) {
+        const choices = entries.length > 0 && !entries.some(entry => entry.id === 'default') ? [{ id: 'default' }, ...entries] : entries
+        for (const entry of choices) {
           const modelRef = `${provider}/${entry.id}`
           if (scopedModels.has(modelRef)) continue
           scopedModels.set(modelRef, {

@@ -287,9 +287,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     return probes
   }
 
-  modelsInWorkspace(route, model, cwd) {
+  modelsInWorkspace(route, model, cwd, { discoverDefault = false } = {}) {
     if (!this.specOf(route)?.modelScopedThoughtLevels) return undefined
-    if (model === 'default') return Promise.resolve([{ id: 'default' }])
+    if (model === 'default' && !discoverDefault) return Promise.resolve([{ id: 'default' }])
     const probes = this.workspaceProbesFor(route)
     const key = `${cwd}\u0000${model}`
     if (probes.has(key)) return probes.get(key)
@@ -299,7 +299,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     let complete = false
     const pending = this.askModels(route, this.modelEpochOf(route), cwd, model, {
-      publishWorkspaceModels: options => { complete = options?.has(model) === true },
+      publishWorkspaceModels: options => { complete = model === 'default' ? options?.size > 0 : options?.has(model) === true },
     }).then(models => {
       const latest = probes.get(key)
       return latest !== undefined && latest !== pending ? latest : models

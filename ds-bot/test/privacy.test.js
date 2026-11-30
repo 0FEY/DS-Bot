@@ -626,6 +626,29 @@ test('list_bot_models never falls back to workspace models from the route-wide c
   assert.equal(probed, true)
 })
 
+test('list_bot_models discovers named choices and keeps the CLI default in accessible OpenCode workspaces', async (t) => {
+  const { rt, ctx, project, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-opencode'
+  const writer = rt.botOf('b')
+  writer.workDir = project
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'default' }, { id: 'diary/model' }]
+  rt.isLocalAgentAvailable = () => true
+  rt.localAgentWorkspaceModels = async (_route, model, cwd, { discoverDefault } = {}) => {
+    assert.equal(cwd, project)
+    return model === 'default' && !discoverDefault ? [{ id: 'default' }] : [{ id: 'project/model' }]
+  }
+
+  for (const model of ['project/model', 'default']) {
+    writer.model = `${route}/${model}`
+    const result = await tool('list_bot_models', {}, 'a')
+    assert.match(result, /^- local-opencode\/default \(CLI default\)/m)
+    assert.match(result, /^- local-opencode\/project\/model/m)
+    assert.doesNotMatch(result, /diary\/model/)
+  }
+})
+
 test('list_bot_models does not trust live discoveries from a route without workspace probing', async (t) => {
   const { rt, ctx, tool, stop } = await start()
   t.after(stop)
