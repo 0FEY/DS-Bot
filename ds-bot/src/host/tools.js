@@ -122,13 +122,19 @@ export function toolSchemasOf(ctx, agent) {
   return projected
 }
 
-// Probe a finite set of tool names through `tools.get(name, agent)` when bulk
-// enumeration is unavailable (e.g. a PTC-rooted host whose bulk list exposes
-// only `run_code`), preserving per-Agent scoping and restrictions (#2553).
+// Probe a finite set of tool names when bulk enumeration is unavailable (e.g. a
+// PTC-rooted host whose bulk list exposes only `run_code`), preserving per-Agent
+// scoping and restrictions (#2553). DSH 0.2.3 renamed the registration lookup:
+// `tools.get(name, scope)` reads only the entries of the scope's selected root
+// (a PTC root: only `run_code`), while the scope's registrations — the program
+// bindings a PTC root's programs call, inherited scheduling tools included —
+// resolve through `registered(name, scope)` (#2624 P1). Up to 0.2.2, `get` is
+// itself the registration lookup, so it stays the fallback.
 export function toolSchemasByName(ctx, agent, names) {
-  const get = typeof ctx?.tools?.get === 'function' ? name => ctx.tools.get(name, agent)
-    : typeof agent?.ctx?.tools?.get === 'function' ? name => agent.ctx.tools.get(name, agent)
+  const lookup = (tools) => typeof tools?.registered === 'function' ? name => tools.registered(name, agent)
+    : typeof tools?.get === 'function' ? name => tools.get(name, agent)
       : undefined
+  const get = lookup(ctx?.tools) ?? lookup(agent?.ctx?.tools)
   if (get === undefined) return undefined
   const projected = []
   for (const name of names ?? []) {
@@ -2264,20 +2270,30 @@ export function install(rt) {
       // offers no enumeration (DSH 0.2.3 renamed schemas() to getAll(), and a PTC-rooted
       // host may refuse the read) cannot be prefix-masked, but must never crash (#2553).
       const schemas = toolSchemasOf(ctx, agent)
-      if (schemas === undefined) return
       // The enumeration omits tools our current mask already hid. Keep those names
       // while computing the next mask, or the next tools/change would lift it.
-      const served = new Set([...schemas.map(schema => schema.name), ...(held.connectorDenied ?? [])])
+      const served = schemas === undefined ? undefined
+        : new Set([...schemas.map(schema => schema.name), ...(held.connectorDenied ?? [])])
       // One restrict() per connector: one per tool would take the scope once for each.
       // A tool two prefixes match is denied once, by the first prefix that names it.
       const deny = new Set()
       const groups = []
-      for (const prefix of prefixes) {
-        if (!prefix) continue
-        const names = [...served].filter(name => !deny.has(name) && !held.added?.has(name) && name.startsWith(prefix))
-        if (names.length === 0) continue
-        groups.push(names)
-        for (const name of names) deny.add(name)
+      if (served !== undefined) {
+        for (const prefix of prefixes) {
+          if (!prefix) continue
+          const names = [...served].filter(name => !deny.has(name) && !held.added?.has(name) && name.startsWith(prefix))
+          if (names.length === 0) continue
+          groups.push(names)
+          for (const name of names) deny.add(name)
+        }
+      } else if (prefixes.length > 0) {
+        // A transient enumeration failure cannot expand a prefix, but it also must
+        // not lift the connector denials already in force: their names still match
+        // the off connectors, so keep them until enumeration recovers, fail closed.
+        const kept = [...(held.connectorDenied ?? [])].filter(name =>
+          !held.added?.has(name) && prefixes.some(prefix => prefix && name.startsWith(prefix)))
+        if (kept.length > 0) groups.push(kept)
+        for (const name of kept) deny.add(name)
       }
       const before = held.connectorDenied ?? new Set()
       if (deny.size === before.size && [...deny].every(name => before.has(name))) return

@@ -17,13 +17,14 @@ import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import repl from 'node:repl'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createRuntime } from '../index.js'
-import { toolSchemasOf } from '../src/host/tools.js'
+import { toolSchemasByName, toolSchemasOf } from '../src/host/tools.js'
 import { install as installLocalAgents } from '../src/host/local-agents/index.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
@@ -937,15 +938,29 @@ test('#2553 P1-5 real DSH PtcExecutor root: local-agent bridge discovers and exe
         async run(spec) {
           const logs = []
           const bindings = spec.bindings.find(binding => binding.global === 'tools').functions
+          const console_ = { log: value => logs.push(String(value)) }
           try {
-            // Mirror real DSH PtcProgramFormat contract: repl rejects top-level `return`.
-            const body = format === 'function-body'
-              ? spec.program
-              : (() => {
-                if (/^\s*return\b/m.test(spec.program)) throw new SyntaxError('Illegal return statement in repl mode')
-                return `return (${spec.program})`
-              })()
-            const value = await new AsyncFunction('tools', 'console', body)(bindings, { log: value => logs.push(String(value)) })
+            let value
+            if (format === 'function-body') {
+              value = await new AsyncFunction('tools', 'console', spec.program)(bindings, console_)
+            } else {
+              // Mirror the real node-runtime REPL contract faithfully: a bare
+              // top-level `return` is a parse error, a `return` nested inside a
+              // function is legal, and the final expression is the completion.
+              const replServer = repl.start({ prompt: '', terminal: false, useGlobal: false })
+              try {
+                replServer.context.tools = bindings
+                replServer.context.console = console_
+                value = await new Promise(resolve => replServer.eval(`${spec.program}\n`, replServer.context, 'ptc-repl', (error, result) => {
+                  if (error) resolve({ error })
+                  else resolve({ result })
+                }))
+                if (value.error !== undefined) throw value.error
+                value = value.result
+              } finally {
+                replServer.close()
+              }
+            }
             return { logs, ...(value === undefined ? {} : { value }) }
           } catch (error) {
             return { logs, error: { kind: 'exception', message: error.message } }
@@ -1368,4 +1383,306 @@ test('#2576 R2b real PtcExecutor partial sandbox output still allows Allow once 
   }))
   assert.equal(second.finish?.kind, 'stop', 'CLI turn completes after the approval result')
   assert.match(second.text, /allowed via allow-once/, `Allow once must reach the CLI as allow, got: ${second.text}`)
+})
+
+// ---------------------------------------------------------------------------
+// PR #2624 Devin P1 — DSH 0.2.3-alpha.3 PTC registry output contract and
+// binding discovery through `registered(name, scope)`
+// ---------------------------------------------------------------------------
+
+test('#2553 toolSchemasByName resolves registrations through registered() on DSH 0.2.3, preferring it over the root-entry get()', () => {
+  // DSH 0.2.3-alpha.3 semantics: tools.get(name, scope) resolves only entries of
+  // the scope's selected root (a PTC root: only run_code); the scope's
+  // registrations — the program bindings — resolve through registered(name, scope).
+  const scheduleDef = { name: 'schedule_list', description: 'List scheduled tasks', parameters: { type: 'object' } }
+  const tools = {
+    get: name => (name === 'run_code' ? { name: 'run_code', description: 'PTC', parameters: {} } : undefined),
+    registered: name => (name === 'schedule_list' ? scheduleDef : undefined),
+  }
+  const schemas = toolSchemasByName({ tools }, { id: 'a' }, new Set(['schedule_list', 'run_code_x']))
+  assert.deepEqual(schemas?.map(schema => schema.name), ['schedule_list'], 'registered() resolves a binding the root get() cannot see')
+  assert.equal(schemas[0].description, 'List scheduled tasks')
+
+  // Without registered() (DSH up to 0.2.2), get() is itself the registration lookup.
+  const legacy = toolSchemasByName({ tools: { get: name => (name === 'schedule_list' ? scheduleDef : undefined) } }, { id: 'a' }, ['schedule_list'])
+  assert.deepEqual(legacy?.map(schema => schema.name), ['schedule_list'], 'legacy get() lookup still resolves registrations')
+})
+
+test('#2553 toolSchemasByName keeps scope restrictions through registered(): a denied inherited tool reads as absent', () => {
+  const tools = {
+    // registered() applies the scope chain: the Bot's restriction on the
+    // inherited scheduling tool hides it exactly as on native roots.
+    registered: (name, scope) => (scope?.denied?.has(name) ? undefined : ({ name, description: name, parameters: {} })),
+  }
+  const schemas = toolSchemasByName({ tools }, { id: 'a', denied: new Set(['schedule_list']) }, new Set(['schedule_list', 'message_bot']))
+  assert.deepEqual(schemas?.map(schema => schema.name), ['message_bot'], 'a restricted inherited binding is not offered to the bridge')
+})
+
+test('#2553 P1a DSH 0.2.3-alpha.3 PTC output contract: discardCompletion discards return values, inspect() carries the bridge result', async t => {
+  const [{ mountAgentLoopTestDependencies, provideWorkingDirectoryFixture }, { PtcRuntime }] = await Promise.all([
+    import('@deepseek-ai/dsh-agent-loop-testkit'),
+    import('@deepseek-ai/dsh-ptc-runtime'),
+  ])
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+  const fakeAcp = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url))
+
+  for (const format of ['function-body', 'repl']) {
+    await t.test(`alpha.3 contract on ${format}`, async t => {
+      const ctx = new Context()
+      t.after(() => ctx.fiber.dispose())
+      // Runtime honoring the alpha.3 contract: an `inspect` output global, a
+      // completion value that resolve() may discard, and captured output.
+      class Alpha3PtcRuntime extends PtcRuntime {
+        language = 'typescript'
+        isolation = 'test'
+        get programFormat() { return format }
+        resolve(request) { return { ...request, cwd: process.cwd(), timeoutMs: 120_000 } }
+        async run(spec) {
+          const output = []
+          const inspect = (...values) => {
+            output.push({ type: 'text', text: values.map(value => (typeof value === 'string' ? value : JSON.stringify(value))).join(' ') + '\n' })
+          }
+          const console_ = { log: (...values) => output.push({ type: 'text', text: values.map(String).join(' ') + '\n' }) }
+          const bindings = spec.bindings.find(binding => binding.global === 'tools').functions
+          try {
+            let value
+            if (format === 'function-body') {
+              value = await new AsyncFunction('tools', 'console', 'inspect', spec.program)(bindings, console_, inspect)
+            } else {
+              const replServer = repl.start({ prompt: '', terminal: false, useGlobal: false })
+              try {
+                replServer.context.tools = bindings
+                replServer.context.console = console_
+                replServer.context.inspect = inspect
+                value = await new Promise(resolve => replServer.eval(`${spec.program}\n`, replServer.context, 'ptc-repl', (error, result) => resolve(error ? { error } : { result })))
+                if (value.error !== undefined) throw value.error
+                value = value.result
+              } finally {
+                replServer.close()
+              }
+            }
+            // Both output vocabularies: the rc.5 PtcExecutor reads `logs` and
+            // the completion `value`; the alpha.3 PtcToolRegistry reads `output`
+            // and discards the completion.
+            return {
+              logs: output.filter(block => block.type === 'text').map(block => block.text),
+              output,
+              // discardCompletion drops the completion exactly as the alpha.3
+              // PtcToolRegistry requests it: no value field at all.
+              ...(spec.discardCompletion === true || value === undefined ? {} : { value }),
+            }
+          } catch (error) {
+            return { logs: [], output, error: { kind: 'exception', message: error.message } }
+          }
+        }
+      }
+      await ctx.plugin(Alpha3PtcRuntime)
+      await mountAgentLoopTestDependencies(ctx, { tools: { mode: 'ptc' } })
+      await provideWorkingDirectoryFixture(ctx)
+
+      const events = []
+      const agent = {
+        id: 'ptc-alpha3',
+        session: {
+          id: 'ptc-alpha3',
+          header: { cwd: process.cwd() },
+          append(type, data) { const event = { seq: events.length, type, data }; events.push(event); return event },
+        },
+      }
+      const agentScope = createScope(ctx, agent)
+      agent.ctx = agentScope.ctx
+      t.after(() => agentScope.dispose())
+
+      const receivedCalls = []
+      const messageBotDef = defineTool({
+        name: 'message_bot',
+        description: 'Message another Bot',
+        parameters: { bot: { type: 'string' }, text: { type: 'string' } },
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+        execute: async (args) => {
+          receivedCalls.push(args)
+          return `Kai replied to ${args.bot ?? 'team'}: ${args.text ?? ''}`
+        },
+      })
+      ctx.tools.register(defineTool({
+        name: 'bash',
+        description: 'Run shell',
+        parameters: { command: { type: 'string' } },
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+        execute: async () => 'bash-output',
+      }))
+      await agent.ctx.plugin({
+        inject: ['tools'],
+        apply(scopedCtx) {
+          scopedCtx.tools.register(messageBotDef)
+        },
+      })
+
+      const assembled = await ctx.systemPrompt.assemble({ scope: agent })
+      assert.deepEqual(assembled.tools.map(tool => tool.name), ['run_code'], 'real PtcExecutor exposes only run_code to stream')
+
+      const registeredAdapters = []
+      const localCtx = fakeContext()
+      localCtx.get = name => (name === 'llm' ? localCtx.llm : (name === 'agents' ? { get: id => (id === 'ptc-alpha3' ? agent : undefined), list: () => [agent] } : ctx.get(name)))
+      localCtx.reflect = { get: name => localCtx.get(name) }
+      localCtx.tools = ctx.tools
+      localCtx.llm = {
+        listProviders: () => [],
+        registerAdapter: (routes, adapter) => {
+          registeredAdapters.push({ routes, adapter })
+          const handle = () => {}
+          handle.replace = () => {}
+          return handle
+        },
+      }
+      const localRt = {
+        ctx: localCtx,
+        state: { bots: {}, localAgents: { custom: [{ id: 'fake', name: 'Fake ACP', command: process.execPath, args: [fakeAcp] }], sessions: {} } },
+        teamTools: [messageBotDef],
+        warn() {},
+        save: async () => {},
+      }
+      installLocalAgents(localRt)
+      t.after(() => localCtx.dispose())
+      const installedAdapter = registeredAdapters[0]?.adapter
+      assert.ok(installedAdapter, 'local-agent adapter registered')
+
+      const cwd = mkdtempSync(join(tmpdir(), 'dsb-ptc-alpha3-'))
+      t.after(() => rmSync(cwd, { recursive: true, force: true }))
+      const records = {}
+      const adapter = new LocalAgentAdapter({
+        rt: { warn: () => {} },
+        customAgents: () => [{ id: 'fake', name: 'Fake ACP', command: process.execPath, args: [] }],
+        findExecutable: path => path,
+        spawnEngine: (_kind, route, spec) => new AcpEngine(route, { ...spec, command: process.execPath, args: [fakeAcp] }, { findExecutable: path => path }),
+        record: id => records[id],
+        saveRecord: (id, rec) => { records[id] = rec },
+        presetFor: () => 'workspace-write',
+        cwdFor: async () => cwd,
+        probeCwd: () => cwd,
+        ptcRuntime: () => ctx.get('ptcRuntime'),
+        toolsFor: (opts, sid) => installedAdapter.deps.toolsFor(opts, sid),
+      })
+      t.after(() => adapter.dispose())
+
+      const collect = async (stream) => {
+        const out = { text: '', calls: [], finish: undefined }
+        for await (const chunk of stream) {
+          if (chunk.type === 'text-delta') out.text += chunk.text
+          else if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') out.calls.push(chunk.block)
+          else if (chunk.type === 'finish') out.finish = chunk.reason
+        }
+        return out
+      }
+      const userMsg = { id: 'm1', role: 'user', content: [{ type: 'text', text: 'please call-tool now' }], source: { kind: 'user' } }
+      const first = await collect(adapter.stream({
+        provider: 'local-acp-fake',
+        model: 'default',
+        sessionId: 'ptc-alpha3',
+        messages: [userMsg],
+        tools: assembled.tools,
+        signal: AbortSignal.timeout(30_000),
+      }))
+      assert.equal(first.finish?.kind, 'tool-calls', 'CLI tool call suspends the turn')
+      assert.equal(first.calls[0]?.name, 'run_code', 'bridged tool call is wrapped in run_code')
+      const emittedCode = JSON.parse(first.calls[0].arguments).code
+      assert.match(emittedCode, /inspect/, 'the bridge inspects the tool result so a discardCompletion root captures it')
+
+      // Execute the emitted program under the alpha.3 contract: the registry
+      // resolves the program with discardCompletion — the completion is dropped
+      // and only inspect()/console output renders into the model-facing result,
+      // exactly the renderRunOutput() path of @deepseek-ai/dsh-tool-registry-ptc.
+      const batch = await ctx.tools.execute({
+        calls: first.calls,
+        agent,
+        log: { turn: 1, step: 1 },
+        signal: AbortSignal.timeout(30_000),
+      })
+      const result = batch.results[0]?.result
+      assert.equal(result?.isError, false, `alpha.3-contract PTC run failed: ${JSON.stringify(result)}`)
+      assert.equal(receivedCalls.length, 1, 'bound message_bot ran once')
+
+      // rc.5 PtcExecutor composes logs + completion; the alpha.3 registry composes
+      // captured output only. Either way the tool result must reach the CLI. To
+      // prove the inspect channel — not the completion — carries it, the runtime
+      // additionally verifies the completion was discarded under discardCompletion
+      // when run directly below.
+      const resultText = result.content.map(block => block.text ?? '').join('\n')
+      const toolResultMsg = {
+        id: 'm2',
+        role: 'tool',
+        toolCallId: first.calls[0].id,
+        content: [{ type: 'text', text: resultText }],
+        isError: result.isError,
+        source: { kind: 'tool', callId: first.calls[0].id },
+      }
+      const second = await collect(adapter.stream({
+        provider: 'local-acp-fake',
+        model: 'default',
+        sessionId: 'ptc-alpha3',
+        messages: [userMsg, toolResultMsg],
+        tools: assembled.tools,
+        signal: AbortSignal.timeout(30_000),
+      }))
+      assert.equal(second.finish?.kind, 'stop', 'CLI turn completes after the alpha.3-contract tool result')
+      assert.match(second.text, /tool said: Kai replied to/, `CLI received the inspected result, got: ${second.text}`)
+
+      // Direct proof of the alpha.3 output contract itself: running the exact
+      // emitted program with discardCompletion drops the completion value while
+      // inspect() output carries the tool's answer.
+      const runtime = ctx.get('ptcRuntime')
+      const directBindings = {
+        global: 'tools',
+        functions: {
+          message_bot: async (args) => `Kai replied to ${args.bot ?? 'team'}: ${args.text ?? ''}`,
+        },
+      }
+      const direct = await runtime.run(runtime.resolve({
+        program: emittedCode,
+        discardCompletion: true,
+        bindings: [directBindings],
+        signal: new AbortController().signal,
+      }))
+      assert.equal(direct.error, undefined, `direct alpha.3 run failed: ${JSON.stringify(direct.error)}`)
+      assert.equal(direct.value, undefined, 'discardCompletion drops the program completion value')
+      const captured = direct.output.filter(block => block.type === 'text').map(block => block.text).join('')
+      assert.match(captured, /Kai replied to/, 'inspect() output carries the bridged tool result under discardCompletion')
+    })
+  }
+})
+
+test('#2553 P1b DSH 0.2.3-alpha.3 root: inherited scheduling tools enter the local-agent bridge catalog through registered()', async t => {
+  const env = setup({
+    tools: {
+      register: () => () => {},
+      restrict: () => () => {},
+      guard: () => () => {},
+      // alpha.3 PTC root: bulk enumeration serves only the program entry.
+      getAll: () => [{ name: 'run_code', description: 'PTC transport', parameters: {} }],
+      // alpha.3 semantics: get() resolves root entries only — never bindings.
+      get: name => (name === 'run_code' ? { name: 'run_code', description: 'PTC transport', parameters: {} } : undefined),
+    },
+  })
+  t.after(env.stop)
+  await env.rt.load()
+  const agent = env.agentOf('chief')
+  // The Bot's scope inherits the host's scheduling registrations; registered()
+  // resolves them as the scope sees them, restrictions applied.
+  const inherited = new Map([
+    ['schedule_list', { name: 'schedule_list', description: 'List scheduled tasks', parameters: { type: 'object' } }],
+    ['schedule_create', { name: 'schedule_create', description: 'Create a scheduled task', parameters: { type: 'object' } }],
+    ['message_bot', { name: 'message_bot', description: 'Message a Bot', parameters: { type: 'object' } }],
+  ])
+  agent.ctx.tools = {
+    ...agent.ctx.tools,
+    getAll: () => [{ name: 'run_code', description: 'PTC transport', parameters: {} }],
+    get: name => (name === 'run_code' ? { name: 'run_code', parameters: {} } : undefined),
+    registered: name => inherited.get(name),
+  }
+  const schemas = toolSchemasByName(agent.ctx, agent, new Set(['schedule_list', 'message_bot', 'approve_agent_action']))
+  assert.deepEqual(
+    schemas?.map(schema => schema.name).sort(),
+    ['message_bot', 'schedule_list'],
+    'an inherited scheduling tool the root cannot enumerate is discovered as a program binding',
+  )
 })

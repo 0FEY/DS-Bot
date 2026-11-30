@@ -861,6 +861,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.mcp?.failAll(new Error(reason))
     for (const pending of live.pending.values()) pending.resolve({ text: reason, isError: true })
     live.pending.clear()
+    // Approval decisions of the stopped turn have no resolve left to consume
+    // them; keeping them would only ever leak memory.
+    if (live.sessionId !== undefined) this.approvalDecisions.delete(String(live.sessionId))
     return stopped
   }
 
@@ -1672,13 +1675,30 @@ export class LocalAgentAdapter extends LlmAdapter {
       const language = ptcRuntime?.language ?? 'typescript'
       const format = ptcRuntime?.programFormat ?? 'function-body'
       const encodedArgs = JSON.stringify(call.args ?? {}).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+      // The output contract is the active PTC root's, not the runtime's alone:
+      // the older PtcExecutor renders a program's completion value, while the
+      // DSH 0.2.3 PTC registry runs every program with `discardCompletion: true`
+      // and renders only captured output — an `inspect(...)` call or console
+      // text — so the completion alone never reaches the CLI there (#2624 P1).
+      // Emitting both covers both contracts: on the old contract `inspect` is
+      // not a runtime global and the completion carries the result as before;
+      // on the new one the discarded completion is free and `inspect` captures
+      // it, so exactly one channel renders in either case.
+      const name = JSON.stringify(call.name)
+      const callExpr = `await tools[${name}](${encodedArgs})`
+      const tsBody = `const __dsbResult = ${callExpr};\n`
+        + 'if (typeof inspect === \'function\') inspect(__dsbResult);\n'
+        + 'return __dsbResult;'
       const code = language === 'python'
         ? (format === 'function-body'
-          ? `import json\nreturn await tools[${JSON.stringify(call.name)}](json.loads(${JSON.stringify(encodedArgs)}))`
-          : `import json\nawait tools[${JSON.stringify(call.name)}](json.loads(${JSON.stringify(encodedArgs)}))`)
+          ? `import json\nreturn await tools[${name}](json.loads(${JSON.stringify(encodedArgs)}))`
+          : `import json\nawait tools[${name}](json.loads(${JSON.stringify(encodedArgs)}))`)
         : (format === 'function-body'
-          ? `return await tools[${JSON.stringify(call.name)}](${encodedArgs})`
-          : `await tools[${JSON.stringify(call.name)}](${encodedArgs})`)
+          ? tsBody
+          // REPL/scoped-repl programs reject a top-level `return` and complete
+          // with their final expression: an IIFE is one expression that carries
+          // the result, valid whether or not the completion is rendered.
+          : `await (async () => {\n${tsBody}\n})()`)
       return {
         name: 'run_code',
         argsJson: JSON.stringify({
