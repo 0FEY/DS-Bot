@@ -15,6 +15,7 @@ import { buildCompactDigest, buildReplayPack } from '../context-pack.js'
 import { truncateUtf8Bytes, utf8Bytes } from '../handoff-budget.js'
 import { GROUP_MEMORY_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, OWN_HEADING, OWN_MEMORY_SOURCE } from '../memory-copy.js'
 import { textOf } from '../text.js'
+import { normalizeFailureCode } from '../overload.js'
 import { engineOf, cliMode, localTeamCall, signInFor, sortEfforts } from './engines.js'
 import { PROBE_FORCE_KILL_AFTER_MS } from './discover.js'
 import { LoopbackMcp } from './mcp.js'
@@ -2446,9 +2447,14 @@ function toLlmError(error, live) {
             : overflow ? 'CONTEXT_WINDOW_EXCEEDED'
               : /exited|spawn|ENOENT/i.test(text) ? 'LOCAL_AGENT_EXIT'
                 : nonEmptyString(error?.code) ? error.code : 'LOCAL_AGENT_ERROR')
-  const hint = code === 'LOCAL_AGENT_SIGNIN' ? ` Sign in with: ${signInFor(live?.spec, live?.engine?.bin) ?? `${live?.spec?.command ?? 'the CLI'} login`}.` : ''
-  const rpcCode = code === 'LOCAL_AGENT_ERROR' && typeof error?.code === 'number' ? ` (JSON-RPC ${error.code})` : ''
-  return new LlmError(`${text}${rpcCode}${hint}`, code, status === undefined ? {} : { status })
+  // A capacity overload the CLI reported as a generic failure is transient, like
+  // the adapter's own mid-turn LOCAL_AGENT_BUSY: normalize it at the source so the
+  // written turn/end never reads as a blocking LOCAL_AGENT_ERROR (#2555).
+  const normalized = code === 'LOCAL_AGENT_ERROR'
+    ? normalizeFailureCode({ code, message: text, ...(status === undefined ? {} : { status }), error: error?.data?.error ?? error?.error }) : code
+  const hint = normalized === 'LOCAL_AGENT_SIGNIN' ? ` Sign in with: ${signInFor(live?.spec, live?.engine?.bin) ?? `${live?.spec?.command ?? 'the CLI'} login`}.` : ''
+  const rpcCode = normalized === 'LOCAL_AGENT_ERROR' && typeof error?.code === 'number' ? ` (JSON-RPC ${error.code})` : ''
+  return new LlmError(`${text}${rpcCode}${hint}`, normalized, status === undefined ? {} : { status })
 }
 
 function repairCode(code) {

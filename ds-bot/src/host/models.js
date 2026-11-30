@@ -7,6 +7,7 @@ import { normalize, splitRef } from './text.js'
 import { serviceOf } from './services.js'
 import { isPrefixReusableCompaction, markPrefixReusableCompaction } from './cache-prefix.js'
 import { isMissingSessionError, ownChatSessions, taskOfSession } from './threads.js'
+import { isOverloadFailure } from './turns.js'
 
 const CATALOG_TTL_MS = 10_000
 const ROUTE_WAIT_MS = 30_000
@@ -18,6 +19,9 @@ const ACCOUNT_RECORD = 'deepseek-account-platform/default'
 const TRANSIENT_LLM_CODES = new Set(['TRANSPORT', 'TIMEOUT', 'MALFORMED_RESPONSE'])
 const MALFORMED_RETRIES = 2
 const SCHEDULED_REQUEST_RETRIES = 2
+const GROUP_OVERLOAD_RETRIES = 3
+const GROUP_OVERLOAD_BACKOFF = { initialDelayMs: 10_000, maxDelayMs: 120_000, jitterRatio: 0.2 }
+const GROUP_OVERLOAD_CODES = new Set(['SERVER', 'RATE_LIMIT', 'TRANSPORT', 'TIMEOUT'])
 // Fatal or deterministic failures that must never spin under `retryPolicy.mode === 'always'`.
 const NON_RETRYABLE_ALWAYS_CODES = new Set([
   'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL',
@@ -44,7 +48,18 @@ const GEMINI_MALFORMED = new Set([
 
 function failureCode(failure) {
   const code = failure?.code
-  return code === 'PI_AI_ERROR' && GEMINI_MALFORMED.has(failure?.message) ? 'MALFORMED_RESPONSE' : code
+  if (code === 'PI_AI_ERROR' && GEMINI_MALFORMED.has(failure?.message)) return 'MALFORMED_RESPONSE'
+  if (code === 'PI_AI_ERROR' && isOverloadFailure(failure)) return 'SERVER'
+  return code
+}
+
+function chunkHasOutput(chunk) {
+  if (chunk == null || typeof chunk !== 'object') return false
+  if (chunk.type === 'tool-call-delta') return true
+  if (chunk.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') return true
+  if (chunk.type === 'block-start' && chunk.blockType === 'tool-call') return true
+  if (chunk.type === 'block-end' && (chunk.block?.type === 'tool-call' || (chunk.block?.type === 'text' && typeof chunk.block.text === 'string' && chunk.block.text !== ''))) return true
+  return false
 }
 
 // dsh-llm-retry already spends the policy's budget on a failure under its own code.
@@ -152,9 +167,28 @@ export function install(rt) {
 
   const malformedRetries = new WeakMap()
   const alwaysRetries = new WeakMap()
+  const groupRetries = new WeakMap()
   const singleToolRetries = new WeakMap()
   const scheduledTurns = new WeakMap()
+  // O(1) tracker of whether any streaming attempt in the current step per sessionId
+  // emitted visible text or tool-call chunks, avoiding deprecated O(N) `snapshotEvents()`
+  // scans. Never reset on `agent/assistant-stream` `start` for the same (turn, step), so
+  // DSH's internal short retry cannot wipe partial output recorded on an earlier attempt.
+  const stepOutput = new Map()
+  const stepProducedOutput = (agent, turn, step) => {
+    const entry = agent?.id === undefined ? undefined : stepOutput.get(agent.id)
+    return entry !== undefined && entry.turn === turn && entry.step === step && entry.hasOutput === true
+  }
+  const stepBudget = (map, agent, turn, step) => {
+    let retries = map.get(agent)
+    if (retries?.turn !== turn || retries?.step !== step) {
+      retries = { turn, step, count: 0 }
+      map.set(agent, retries)
+    }
+    return retries
+  }
   ctx.on?.('agent/pre-step', async ({ agent, step, signal }, next) => {
+    if (agent?.id !== undefined) stepOutput.delete(agent.id)
     const decision = await next()
     if (step === 1 && signal !== undefined && rt.chatOwners?.has(agent.id) && !rt.taskOwners?.has(agent.id)
       && decision?.kind === 'enter' && decision.messages.some(message => message.source.kind === 'schedule')) {
@@ -162,6 +196,26 @@ export function install(rt) {
     }
     return decision
   }, { prepend: true })
+  ctx.on?.('agent/assistant-stream', ({ agent, frame } = {}) => {
+    const id = agent?.id
+    if (id === undefined || frame === undefined) return
+    if (frame.type === 'start') {
+      const current = stepOutput.get(id)
+      if (current === undefined || current.turn !== frame.turn || current.step !== frame.step) {
+        stepOutput.set(id, { turn: frame.turn, step: frame.step, hasOutput: false })
+      }
+      return
+    }
+    if (frame.type === 'chunk') {
+      if (!chunkHasOutput(frame.chunk)) return
+      const current = stepOutput.get(id)
+      if (current !== undefined) current.hasOutput = true
+      else stepOutput.set(id, { turn: frame.turn, step: frame.step, hasOutput: true })
+    }
+  })
+  ctx.on?.('session/event', (session, event) => {
+    if (event?.type === 'turn/end' && session?.id !== undefined) stepOutput.delete(session.id)
+  })
   serviceOf(ctx, 'systemPrompt')?.context?.({
     name: 'ds-bot:single-tool-retry',
     order: 0,
@@ -183,41 +237,79 @@ export function install(rt) {
     const { agent, turn, step, signal, failure } = payload
     const code = failureCode(failure)
     const policy = payload.retryPolicy ?? retryPolicyOf(ctx, payload.provider)
+    const hadOutputBeforeNext = stepProducedOutput(agent, turn, step)
     // DSH's `retryPolicy.mode === 'always'` ignores both retryableCodes and maxRetries,
     // which turns fatal quota/auth errors or persistent provider failures into an endless
     // loop. Short-circuit fatal codes and cap transient retries per step for Bot sessions,
     // while handling `MALFORMED_RESPONSE` directly below so its independent cap and
     // `singleToolRetries` hint always stay active.
     let decided
+    const totalRetries = stepBudget(alwaysRetries, agent, turn, step)
     if (!signal?.aborted && rt.isBotSession(agent.id) && policy?.mode === 'always') {
       if (NON_RETRYABLE_ALWAYS_CODES.has(code)) return undefined
       if (code === 'MALFORMED_RESPONSE') {
         decided = undefined
       } else {
-        let retries = alwaysRetries.get(agent)
-        if (retries?.turn !== turn || retries?.step !== step) {
-          retries = { turn, step, count: 0 }
-          alwaysRetries.set(agent, retries)
-        }
-        if (retries.count >= ALWAYS_RETRY_MAX) {
-          rt.warn(`Stopping retry loop for ${agent.id} after ${retries.count} attempts (turn ${turn}, step ${step}, code ${code ?? 'UNKNOWN'})`)
+        if (totalRetries.count >= ALWAYS_RETRY_MAX) {
+          rt.warn(`Stopping retry loop for ${agent.id} after ${totalRetries.count} attempts (turn ${turn}, step ${step}, code ${code ?? 'UNKNOWN'})`)
           return undefined
         }
-        retries.count += 1
+        totalRetries.count += 1
         decided = await next()
       }
     } else {
       decided = await next()
+      if (decided?.kind === 'retry' && rt.isBotSession(agent.id)) totalRetries.count += 1
     }
     // Let the provider retry first. Resume only the failed request, not the entire
     // occurrence: earlier steps may already have run tools with side effects.
     const scheduled = signal === undefined ? undefined : scheduledTurns.get(signal)
     if (scheduled !== undefined && decided === undefined && !signal.aborted && policy?.mode !== 'always'
-      && (code === 'TRANSPORT' || code === 'SERVER') && scheduled.retries < SCHEDULED_REQUEST_RETRIES) {
+      && (code === 'TRANSPORT' || code === 'SERVER') && scheduled.retries < SCHEDULED_REQUEST_RETRIES
+      && totalRetries.count < ALWAYS_RETRY_MAX) {
       const delay = retryDelayMs(policy, failure, scheduled.retries + 1, rt.config?.llmRetryBackoff, Math.random)
       if (delay === undefined) return undefined
       scheduled.retries += 1
+      totalRetries.count += 1
       return await waitRetryDelay(delay, AbortSignal.any([signal, lifetime.signal])) ? { kind: 'retry' } : undefined
+    }
+    // Group turns retry transient provider overload with longer bounded waits (10s -> 120s)
+    // after DSH's own short normal-mode retry budget runs out (#2555). Skip local-agent
+    // routes, disabled retry policies, and any step that already emitted output or tool
+    // calls on any attempt so nothing is duplicated.
+    if (decided === undefined && signal !== undefined && !signal.aborted
+      && rt.groupOwners?.has(agent.id) && !rt.isLocalAgentRoute?.(payload.provider)
+      && policy?.mode === 'normal' && (policy.maxRetries ?? 1) > 0
+      && GROUP_OVERLOAD_CODES.has(code) && totalRetries.count < ALWAYS_RETRY_MAX
+      // A user who unchecks the normalized code (pi-ai overload maps to SERVER, so
+      // unchecking SERVER rules it out too) excludes it from DSH's own short retry;
+      // the group fallback must not treat that exclusion as budget exhaustion.
+      && (!Array.isArray(policy.retryableCodes) || policy.retryableCodes.includes(code))
+      && !hadOutputBeforeNext && !stepProducedOutput(agent, turn, step)) {
+      const retries = stepBudget(groupRetries, agent, turn, step)
+      if (retries.count < GROUP_OVERLOAD_RETRIES) {
+        // The retry count is bounded, so a user's small llmRetryBackoff pacing stays
+        // honored; but its small maxDelayMs must not cap the Retry-After window —
+        // providerAfter > maxDelayMs makes retryDelayMs return undefined and the group
+        // overload retry would be silently skipped. The window is the long backstop
+        // this fallback exists for, so it never shrinks below GROUP_OVERLOAD_BACKOFF's.
+        const hostBackoff = rt.config?.llmRetryBackoff
+        const backoff = hostBackoff === undefined ? GROUP_OVERLOAD_BACKOFF : {
+          ...GROUP_OVERLOAD_BACKOFF,
+          ...hostBackoff,
+          maxDelayMs: Math.max(hostBackoff.maxDelayMs ?? 0, GROUP_OVERLOAD_BACKOFF.maxDelayMs),
+        }
+        const delay = retryDelayMs(policy, failure, retries.count + 1, backoff, Math.random)
+        if (delay === undefined) return undefined
+        retries.count += 1
+        totalRetries.count += 1
+        rt.touchRoomTurn?.(agent.id)
+        rt.warn?.(`Retrying overloaded group request for ${agent.id} (turn ${turn}, step ${step}, code ${code}, retry ${retries.count}/${GROUP_OVERLOAD_RETRIES}, wait ${Math.round(delay)}ms)`)
+        const waited = await waitRetryDelay(delay, AbortSignal.any([signal, lifetime.signal]))
+        if (!waited) return undefined
+        rt.touchRoomTurn?.(agent.id)
+        return { kind: 'retry' }
+      }
     }
     if (code !== 'MALFORMED_RESPONSE' || signal?.aborted || !rt.isBotSession(agent.id)) return decided
     // A retry policy may name MALFORMED_RESPONSE (DSH 0.2.2-rc.5 offers it as a choice), so
@@ -1169,6 +1261,7 @@ export function install(rt) {
 
   const forgetSessionModelRuntime = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
+    stepOutput.delete(sessionId)
     sessionSelections.delete(sessionId)
     selectedSessions.delete(sessionId)
     sessionRetry.delete(sessionId)
@@ -1184,6 +1277,7 @@ export function install(rt) {
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id
     if (id === undefined) return
+    stepOutput.delete(id)
     sessionSelections.delete(id)
     selectedSessions.delete(id)
   })
@@ -1196,6 +1290,7 @@ export function install(rt) {
       clearTimeout(adaptersSyncTimer)
       adaptersSyncTimer = undefined
     }
+    stepOutput.clear()
     listingEpoch += 1
     listing = undefined
     listingInFlight = undefined
