@@ -499,7 +499,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       }
     }
     const route = splitRef(ref)?.provider ?? null
-    const baseRoute = route ? splitProfileRoute(route).baseRoute : null
+    const baseRoute = splitProfileRoute(route)?.baseRoute ?? route
     const spec = baseRoute ? engineSpecOf(baseRoute, customAgents()) : undefined
     const engineKind = spec?.kind ?? null
     // Codex (`turn/steer`) and Claude Code (`stream-json` stdin) accept mid-turn steer;

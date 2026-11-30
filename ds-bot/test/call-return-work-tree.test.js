@@ -432,6 +432,25 @@ test('F1 (real ReactLoopAgent): user steer during <5s zero-tool hidden peer-Bot 
   )
 })
 
+for (const [model, engineKind] of [
+  ['local-codex-cli/default', 'codex'],
+  ['local-antigravity/default', 'acp'],
+  ['local-codex-cli@work/default', 'codex'],
+]) {
+  test(`delegate_work delivers to a Bot on ${model}`, async (t) => {
+    const team = makeTeam()
+    team.bots.b.model = model
+    const { rt, agents, tool } = await startHost(t, { team })
+
+    await tool('delegate_work', { to: 'Writer', goal: 'Review the outline' }, 'dm-a')
+
+    await settle(() => agents.get('dm-b').calls.some(([, message]) =>
+      message?.source?.role === 'request' && textOf(message.content).includes('Review the outline'),
+    ))
+    assert.equal(rt.localAgentCapability('b').engineKind, engineKind)
+  })
+}
+
 test('F1 (non-movable runtime): user next-step steer during hidden peer-Bot turn demotes to next-turn and steer.js refuses STEER_CUT', async (t) => {
   const { rt, agents, emit, tool } = await startHost(t, {
     team: makeTeam({
