@@ -73,6 +73,8 @@ const isPrivateBot = bot => bot?.private === true || bot?.privacy === true
 const roomChainWorkId = roomId => `rw_chain:${roomId}`
 
 const SHOWN_ONLY = new Set(['working', 'approval'])
+// Kind rows that stay visible after a refused write (a notice carries its own kind).
+const KIND_RESIDUE = new Set(['done', 'stopped', 'cut', 'resumed', 'lookup'])
 const memberLine = record => record !== undefined && !SHOWN_ONLY.has(record.kind)
 
 const unseenWindow = (room, memberId) => {
@@ -133,6 +135,9 @@ const transcript = (lines, textOfLine = line => line.text) => lines.map(line => 
 // Models often echo the transcript format ("Name: …") despite the instruction.
 export const stripOwnName = (name, text) => text.replace(new RegExp(`^\\s*\\**${escapeRegExp(name)}\\**\\s*[:：]\\s*`), '').trim()
 export const isPass = text => text === '' || /^\s*[[【(（]\s*pass\s*[\]】)）]|^\s*pass\s*[.。!！]?\s*$/i.test(text)
+// The write a drawn line queued is remembered per book AND seq: `room.seq` counts from 1 in
+// every room, so a bare seq would make two rooms share one entry in this host-wide table.
+export const lineWriteKeyOf = (roomId, seq) => `group-${roomId}:${seq}`
 
 // Who "@" names in order, using the same span rules as the chat bubbles.
 export const mentionsIn = (text, members, references = []) => {
@@ -577,7 +582,17 @@ export function install(rt) {
   // so `room.seq` advances monotonically. `host/mobile.js` relies on `room.seq` to invalidate
   // `room-chat` incremental fast-path tips whenever a visible row lands (including zero-wake
   // posts, notices, and `rt.logRoom` cards).
-  const say = (room, line, references) => {
+  // Invariant: room.seq only ever moves here, once per line; drawLine never numbers.
+  // The write each drawn seq queued, so a caller can name it instead of guessing from the
+  // book's tail. Dropped as soon as its outcome is known.
+  const lineWrites = new Map()
+  // `room.seq` starts at 1 in every room, so a key of the seq alone would collide across rooms.
+  // Exported so a test can pin the key space without pretending to drive the whole round.
+  const lineWriteKey = (room, seq) => lineWriteKeyOf(room.id, seq)
+  // Read-only observation point for tests: it only reads the keys already in the table, never
+  // takes part in a write, and scopes itself to one room through the `bookOf` prefix above.
+  rt.lineWriteKeysOf = roomId => [...lineWrites.keys()].filter(key => String(key).startsWith(`${bookOf(roomId)}:`))
+  const appendLine = (room, line, references) => {
     ensureRoomLog(room)
     room.seq += 1
     const record = { ...line, seq: room.seq, time: line.time ?? Date.now() }
@@ -591,6 +606,23 @@ export function install(rt) {
         ?? captureMentionRefs(text, bots, { references: labels })
     }
     rt.ledger.append(bookOf(room.id), record)
+    // The write this record queued is the last one of the book right now: `append` returned
+    // after pushing it, and nothing else can have appended to this book in between (no await).
+    // A caller that must undo its result when the line never lands takes this, never the tail
+    // it would read later, which by then may belong to an unrelated line. Kept beside the
+    // record so nothing about the write reaches the book itself.
+    const write = rt.ledger.written?.(bookOf(room.id))
+    if (write !== undefined) {
+      // Keyed by book AND seq: room.seq counts from 1 in every room, so a bare seq would let
+      // two rooms overwrite each other's entry in this host-wide map.
+      const key = lineWriteKey(room, record.seq)
+      lineWrites.set(key, write)
+      if (lineWrites.size > ROOM_LOG_MAX) lineWrites.delete(lineWrites.keys().next().value)
+      void write.then(() => lineWrites.delete(key), () => lineWrites.delete(key))
+    }
+    return record
+  }
+  const drawLine = (room, record) => {
     rt.roomLineAdded?.(room, record)
     if (!memberLine(record)) return record
     room.log = [...room.log, cutLine(record)].slice(-ROOM_LOG_MAX)
@@ -598,6 +630,38 @@ export function install(rt) {
       try { listener(room, record) } catch (error) { rt.warn('ds-bot: room line listener failed: %s', error) }
     }
     return record
+  }
+  const unsavedNotice = error => `The last line may not have been saved: ${error?.message ?? error}`
+  // Whether the room was already told this exact thing by the line just before. Only the
+  // trailing line counts: a notice anywhere in the window means a failure that has since been
+  // recovered from, and a new one after it must be told again.
+  const toldUnsaved = (room, text) => {
+    const tail = room.log.at(-1)
+    return tail !== undefined && tail.kind === 'notice' && tail.reason === 'unsaved' && tail.text === text
+  }
+  // One way to tell the room a line it wrote did not reach the book, so every path dedupes
+  // the same way and none of them can flood the room on a retry loop.
+  const sayUnsaved = (room, error) => {
+    const text = unsavedNotice(error)
+    if (toldUnsaved(room, text)) return
+    try {
+      say(room, { who: 'DS Bot', kind: 'notice', reason: 'unsaved', text })
+    } catch {}
+  }
+  // A line the book did not keep calls nobody: the caller hears the rejection (and closes its
+  // batch), the room hears a warning of its own. This one draws synchronously; a refusal leaves
+  // the line in `room.log` (members' prompts read it) while `rowsView` keeps it out of the rows
+  // a client fetches. Only the gated paths await `written` before drawing.
+  const say = (room, line, references) => {
+    const record = appendLine(room, line, references)
+    // `written` is part of the ledger contract; only a partial test facade can lack it.
+    if (record.reason !== 'unsaved') {
+      rt.ledger.written?.(bookOf(room.id)).catch((error) => {
+        rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+        sayUnsaved(room, error)
+      })
+    }
+    return drawLine(room, record)
   }
 
   function rowOf(record) {
@@ -627,6 +691,8 @@ export function install(rt) {
       case 'admin-passed': return { kind: 'admin-passed', ...who, time }
       case 'paused': return { kind: 'paused', idle: record.idle, ...(record.cause !== undefined ? { cause: record.cause } : {}), ...who, name: bot?.name ?? record.from, count: record.count ?? record.limit, limit: record.limit, names: record.names, time }
       case 'folder': return { kind: 'folder', text: noticeText(record), time }
+      // A line the book refused is said in the room; the history draws it as plain text.
+      case 'unsaved': return { kind: 'folder', text: noticeText(record), time }
       case 'goal': {
         const { who: _who, kind: _kind, reason: _reason, seq: _seq, time: _time, about: _about, ...fields } = record
         return { kind: 'goal', ...fields, time }
@@ -643,7 +709,19 @@ export function install(rt) {
       const nextFrom = rt.ledger.nextAnchor(bookOf(roomId), from, anchor)
       if (nextFrom !== undefined) end = nextFrom - 1
     }
-    const rows = rt.ledger.range(bookOf(roomId), from, end).filter(record => record.session !== true).map(rowOf).filter(Boolean)
+    const booked = rt.ledger.range(bookOf(roomId), from, end).filter(record => record.session !== true)
+    const known = new Set(booked.map(record => record.seq).filter(Number.isInteger))
+    // A line the book refused stays only in room.log; the window must still see the ones the
+    // chat itself shows (the unsaved notice and the kind rows). A refused text line never is
+    // one of them, so the tail merge is a named set, not "whatever the book does not have".
+    const refused = (room?.log ?? []).filter(line => Number.isInteger(line.seq)
+      && (from === undefined || line.seq >= from)
+      && (end === undefined || line.seq <= end)
+      && !known.has(line.seq)
+      // A session row is the group Session's own copy of a line, never a row for the client.
+      && line.session !== true
+      && (line.kind === 'notice' || KIND_RESIDUE.has(line.kind)))
+    const rows = [...booked, ...refused].sort((a, b) => a.seq - b.seq).map(rowOf).filter(Boolean)
     return { rows, open: end === undefined }
   }
   const groupRows = (roomId, from, to, anchor) => rowsView(roomId, from, to, anchor).rows
@@ -1901,11 +1979,38 @@ export function install(rt) {
     const parentWorkId = work.parentWorkId ?? work.meta?.parentWorkId
     const callerBotId = work.meta?.callerBotId
     if (outcome === 'done' && parentWorkId) {
+      // Optimistic, like the book itself: the result is recorded here (same order as dev8),
+      // and a write that never lands rolls it back below. Nothing here awaits, so settling a
+      // child stays synchronous and the parent never misses an unread result.
+      // Known limit: a wake that already carried this entry cannot be recalled; the rollback
+      // only promises the stored state holds no seq the book refused.
       recordParentResult(parentWorkId, {
         botId: member?.id ?? work.botId,
         name: member?.name ?? rt.botOf(work.botId)?.name,
         seq,
         worked,
+      })
+      const target = seq
+      const store = handle
+      // The write to watch is the one THIS result's line queued, named when it was appended.
+      // `written(book)` is the tail, which by now may be an unrelated line: hanging the undo
+      // there would roll back a target nobody recorded and never undo the one that was lost.
+      // No write handle (no line of its own, or a partial facade) means nothing to undo.
+      const watched = Number.isInteger(target) ? lineWrites.get(lineWriteKey(room, target)) : undefined
+      void watched?.catch((error) => {
+        rt.warn('ds-bot: rolling back a result whose line was not saved in %s: %s', room.name, error?.message ?? error)
+        try {
+          // Withdrawing a phantom entry is correcting a false record, not changing a state:
+          // a terminal work is trustworthy only while it holds no result the book never kept.
+          const kept = store.getWork(parentWorkId)
+          if (!kept) return
+          store.updateApiMeta(parentWorkId, (prev) => {
+            const results = Array.isArray(prev?.results) ? prev.results : []
+            return { ...prev, results: results.filter(item => item.seq !== target) }
+          })
+        } catch (rollbackError) {
+          rt.warn('ds-bot: rolling back %s failed: %s', parentWorkId, rollbackError?.message ?? rollbackError)
+        }
       })
     }
     const res = handle.settleWork({
@@ -2629,6 +2734,10 @@ export function install(rt) {
     return lines
   }
 
+  // A member's line inside an open round. Number and draw are both synchronous here (callers
+  // read `postedSeq` straight away), because this is the member-prompt path: the line must be
+  // in `room.log` for the next member's prompt even if the book later refuses it. Only the
+  // three gated paths below wait for the write before drawing.
   const postInRound = (room, member, text, duration, claims, changes, route = roomVisible(), files = []) => {
     say(room, { who: member.name, botId: member.id, text, route, ...(duration === undefined ? {} : { duration }), ...(claims === undefined ? {} : { claims }), ...(changes === undefined ? {} : { changes }), ...(files.length > 0 ? { presented: files } : {}) })
     saveSoon()
@@ -3333,6 +3442,26 @@ export function install(rt) {
   const roundRuns = new Map()
   rt.roomRounds = roomId => [...(roundRuns.get(roomId) ?? [])]
   const runningRound = roomId => [...rt.roomProgress.values()].find(round => round.roomId === roomId)
+  // A post whose line landed after its round closed waits here for the next round, which
+  // opens right away when nothing else is running. The line is already on the book, so the
+  // post carries `logged` and the relay says it without numbering it again.
+  const holdForNextRound = async (room, posts) => {
+    laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
+    const open = [...rt.roomProgress.values()].find(other => other.roomId === room.id
+      && other.closed !== true && other.abort?.signal.aborted !== true)
+    if (open !== undefined) return
+    // Resolve the agent before taking the queue: a post that lands while the lookup runs
+    // would otherwise see an empty queue and open a second round of its own.
+    const resolved = await rt.resolveAgent(rt.sessionOfRoom(room)).catch(() => undefined)
+    if (resolved === undefined) return
+    const later = laterPosts.get(room.id) ?? []
+    if (later.length === 0 || finalizing.has(room.id)) return
+    const claimed = [...rt.roomProgress.values()].some(other => other.roomId === room.id
+      && other.closed !== true && other.abort?.signal.aborted !== true)
+    if (claimed) return
+    laterPosts.delete(room.id)
+    startRound(room, later, resolved)
+  }
   const stoppedFinishing = new Set()
   rt.stopRoomRound = (roomId) => {
     const round = runningRound(roomId)
@@ -4029,14 +4158,24 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'read_own_chat',
-    description: 'Read or search your own chat with the user (or your own earlier parts in a group when `group` is passed), across all its parts, including earlier parts that left your working context. Each line starts with its anchor, such as [part 2 #1234 · 10-08 14:22]; long messages are cut. Pass the anchor as `around` to read that message in full, `part` for the closing handoff note of an earlier part, or `call_id` to recall the full saved output of an earlier tool call. In a group chat the group sees that you looked, so share only what the group needs.',
+    description: 'Explore your own saved history archive (private chat parts, your own background tasks via `task`, or your own earlier parts in a joined group via `group`), including earlier parts and condensed messages. Supports: `view: "overview"` (catalog of all parts, counts, handoff notes, background tasks, and groups), `query` (full-text search across messages and/or tool calls via `scope`), `view: "tools"` or `tool`/`file`/`only_errors` (search past tool calls, file history, and errors to find `call_id`s), `view: "browse"` or `before_seq`/`after_seq` (sequential pagination through any part, optionally with `include_tools: true`), `around` + `offset` (read around an anchor and paginate past long messages), `part` alone (closing handoff note of that part), and `call_id` + `offset` (full saved output of any tool call). In a group chat, looking outside that group is visible to the group, so share only what the group needs.',
     parameters: {
-      query: { type: 'string', description: 'Words to look for in every part, separated by spaces. A message must have all of them; when none has, those with the most are shown. Omit for the latest messages' },
-      around: { type: 'string', description: 'An anchor from an earlier result, such as "part 2 #1234": shows that message in full and the messages just before and after it' },
-      part: { type: 'integer', description: 'Number of an earlier part: shows the handoff note you wrote when it ended' },
-      call_id: { type: 'string', description: 'Recall the full saved output of an earlier tool call by its call_id (e.g. from Recent tool activity or after tool-output pruning)' },
-      offset: { type: 'integer', description: 'Optional character offset when recalling a long tool output via call_id' },
+      view: { type: 'string', enum: ['overview', 'browse', 'tools'], description: '"overview": catalog of parts (counts, notes), background tasks, and groups; "browse": paginate sequentially through a part; "tools": search or list past tool calls and outputs' },
+      query: { type: 'string', description: 'Words to look for, separated by spaces. Matches all words first, then best partial matches. Omit to read latest messages or list filtered tool calls' },
+      scope: { type: 'string', enum: ['messages', 'tools', 'all'], description: 'What `query` searches: "messages" (default), "tools" (tool names, args, file paths, and outputs), or "all" (both)' },
+      around: { type: 'string', description: 'An anchor from an earlier result, such as "part 2 #1234": shows that message in full and nearby messages; also pins `call_id` pagination' },
+      part: { type: 'integer', description: 'Part number: alone shows that part\'s closing handoff note; combined with `query`, `view`, `before_seq`/`after_seq`, `tool`, `file`, or `only_errors` restricts the query to that part' },
+      before_seq: { type: 'integer', description: 'Paginate backwards through a part: read messages before this seq (oldest first)' },
+      after_seq: { type: 'integer', description: 'Paginate forwards through a part: read messages after this seq (oldest first); pass -1 to start from the beginning of a part' },
+      limit: { type: 'integer', description: 'Maximum results to return for search, browse, or tool queries (1–50, default 20)' },
+      include_tools: { type: 'boolean', description: 'With `view: "browse"` (or `before_seq`/`after_seq`), interleave compact tool call markers (with call_id) in chronological order' },
+      tool: { type: 'string', description: 'Filter past tool calls by tool name (case-insensitive substring, e.g. "bash", "edit")' },
+      file: { type: 'string', description: 'Filter past tool calls by file path or filename (e.g. "parts.js" or "src/host/"); with `scope: "all"` also searches messages' },
+      only_errors: { type: 'boolean', description: 'When true, list or search only failed tool calls and their error snippets' },
+      call_id: { type: 'string', description: 'Recall the full saved output of an earlier tool call by its call_id (e.g. from tool search, browse, Recent tool activity, or after pruning)' },
+      offset: { type: 'integer', description: 'Character offset for reading long messages via `around` or long tool outputs via `call_id`' },
       group: { type: 'string', description: 'Optional group id or name you belong to: query your own conversation parts in that group instead of your private chat' },
+      task: { type: 'string', description: 'Optional id of one of your own background tasks (from `view: "overview"` or `task_list`): query that task\'s conversation and tool history' },
     },
     output,
     async execute(args, exec) {
@@ -4048,10 +4187,22 @@ export function install(rt) {
       if (botId === undefined) return 'Only Bots on the team can use read_own_chat.'
       const member = rt.botOf(botId)
       const room = rt.roomOf(owner?.roomId ?? taskOwner?.roomId)
-      const query = String(args.query ?? '').trim().slice(0, 80)
+      const view = typeof args.view === 'string' ? args.view.trim().toLowerCase() : ''
+      const scope = typeof args.scope === 'string' ? args.scope.trim().toLowerCase() : ''
+      const query = String(args.query ?? '').trim().slice(0, 160)
       const around = String(args.around ?? '').trim().slice(0, 40)
       const callId = String(args.call_id ?? '').trim().slice(0, 120)
+      const toolFilter = String(args.tool ?? '').trim().slice(0, 80)
+      const fileFilter = String(args.file ?? '').trim().slice(0, 160)
+      const onlyErrors = args.only_errors === true
+      const includeTools = args.include_tools === true
+      const beforeSeq = Number.isInteger(args.before_seq) ? args.before_seq : undefined
+      const afterSeq = Number.isInteger(args.after_seq) ? args.after_seq : undefined
+      const limit = Number.isInteger(args.limit) && args.limit > 0 ? Math.min(50, args.limit) : undefined
+      const offset = Number.isInteger(args.offset) && args.offset > 0 ? args.offset : 0
       const groupRef = args.group !== undefined && args.group !== null ? String(args.group).trim() : ''
+      const taskRef = args.task !== undefined && args.task !== null ? String(args.task).trim() : ''
+
       let targetRoom
       if (groupRef !== '') {
         const picked = rt.pickRoom(groupRef, botId)
@@ -4061,57 +4212,219 @@ export function install(rt) {
         }
         targetRoom = picked.room
       }
-      const targetRoomId = targetRoom?.id
-      const scopeLabel = targetRoom !== undefined ? `Your parts in group "${targetRoom.name}"` : 'Your own chat'
-      const askingSession = targetRoomId !== undefined
-        ? (owner?.roomId === targetRoomId ? id : undefined)
-        : (taskOwner?.roomId !== undefined ? rt.chatOf(botId) : id)
-      const parts = targetRoomId !== undefined
-        ? rt.partsOf(botId, targetRoomId)
-        : rt.partsOfThread(botId, askingSession)
+      let targetTask
+      if (taskRef !== '') {
+        targetTask = (member?.tasks ?? []).find(item => item?.id === taskRef)
+        if (targetTask === undefined) {
+          return `You have no background task "${taskRef}". Call read_own_chat with view "overview" to list your tasks.`
+        }
+        if (targetTask.roomId !== undefined) {
+          const taskRoom = rt.roomOf(targetTask.roomId)
+          if (taskRoom === undefined || !taskRoom.members.includes(botId)) {
+            return `You are no longer a member of the group for task "${taskRef}".`
+          }
+          if (targetRoom !== undefined && targetRoom.id !== taskRoom.id) {
+            return `Task "${taskRef}" belongs to group "${taskRoom.name}", not "${targetRoom.name}".`
+          }
+        } else if (targetRoom !== undefined) {
+          return `Task "${taskRef}" is a private background task, not in group "${targetRoom.name}".`
+        }
+      }
+
+      const targetRoomId = targetTask === undefined ? targetRoom?.id : undefined
+      const targetTaskId = targetTask?.id
+      const scopeLabel = targetTask !== undefined
+        ? `Background task "${targetTask.title || targetTask.id}" (${targetTask.id})`
+        : targetRoom !== undefined
+          ? `Your parts in group "${targetRoom.name}"`
+          : 'Your own chat'
+      const askingSession = targetTaskId !== undefined
+        ? (id === targetTask.sessionId ? id : undefined)
+        : targetRoomId !== undefined
+          ? (owner?.roomId === targetRoomId ? id : undefined)
+          : (taskOwner?.roomId !== undefined ? rt.chatOf(botId) : id)
+      const parts = targetTaskId !== undefined
+        ? (rt.partsOfTask?.(botId, targetTaskId) ?? [])
+        : targetRoomId !== undefined
+          ? rt.partsOf(botId, targetRoomId)
+          : rt.partsOfThread(botId, askingSession)
       const number = Number.isInteger(args.part) ? args.part : undefined
-      if (room !== undefined && member !== undefined && targetRoomId !== room.id) {
-        const text = callId !== '' ? `call ${callId}` : query !== '' ? query : around !== '' ? `around ${around}` : number !== undefined ? `part ${number}` : ''
+      const lookupRoomId = targetTask?.roomId ?? targetRoomId
+      if (room !== undefined && member !== undefined && lookupRoomId !== room.id) {
+        const text = callId !== '' ? `call ${callId}`
+          : view !== '' ? view
+            : query !== '' ? query
+              : around !== '' ? `around ${around}`
+                : toolFilter !== '' ? `tool ${toolFilter}`
+                  : fileFilter !== '' ? `file ${fileFilter}`
+                    : onlyErrors ? 'errors'
+                      : targetTaskId !== undefined ? `task ${targetTaskId}`
+                        : number !== undefined ? `part ${number}` : ''
         say(room, { who: member.name, botId: member.id, kind: 'lookup', text })
         saveSoon()
       }
-      const partsNote = parts.length > 1 ? `\n\n${scopeLabel} has ${parts.length} parts: ${rt.partIndex(parts)}. Call read_own_chat with part N for the note that closed an earlier part, or with words to search all parts.` : ''
+      const warnSuffix = (failedParts) => (Array.isArray(failedParts) && failedParts.length > 0
+        ? `\n(Warning: ${failedParts.length === 1 ? `part ${failedParts[0]}` : `parts ${failedParts.join(', ')}`} could not be read right now, so results from ${failedParts.length === 1 ? 'that part' : 'those parts'} may be incomplete.)`
+        : '')
+      const partsNote = parts.length > 1 ? `\n\n${scopeLabel} has ${parts.length} parts: ${rt.partIndex(parts)}. Call read_own_chat with part N for the note that closed an earlier part, view "overview" for counts and tasks, or words/filters to search all parts.` : ''
+      const scopeOpts = { askingId: askingSession, roomId: targetRoomId, taskId: targetTaskId }
+      const extraHint = [
+        targetRoomId !== undefined ? `, group: ${JSON.stringify(targetRoom.name)}` : '',
+        targetTaskId !== undefined ? `, task: ${JSON.stringify(targetTaskId)}` : '',
+      ].join('')
+
+      // 1) Recall full saved tool output by call_id.
       if (callId !== '') {
-        const offset = Number.isInteger(args.offset) && args.offset > 0 ? args.offset : 0
-        const recalled = await rt.recallToolOutput?.(botId, callId, { askingId: askingSession, roomId: targetRoomId, around, offset })
-        if (!recalled?.found) return `No saved tool output with call_id "${callId}" was found in ${scopeLabel.toLowerCase()}.${partsNote}`
+        const recalled = await rt.recallToolOutput?.(botId, callId, { ...scopeOpts, around, offset })
+        const warn = warnSuffix(recalled?.failedParts)
+        if (!recalled?.found) return `No saved tool output with call_id "${callId}" was found in ${scopeLabel.toLowerCase()}.${warn}${partsNote}`
         const status = recalled.ok ? 'ok' : 'error'
-        return `Tool output [${parts.length > 1 ? `part ${recalled.partNumber} ` : ''}#${recalled.seq} · ${rt.clock(recalled.time)}] ${recalled.name} (${recalled.callId}, ${status}):\n${recalled.text}${partsNote}`
+        const argNote = recalled.args ? ` · ${recalled.args}` : ''
+        return `Tool output [${parts.length > 1 ? `part ${recalled.partNumber} ` : ''}#${recalled.seq} · ${rt.clock(recalled.time)}] ${recalled.name} (${recalled.callId}, ${status})${argNote}:\n${recalled.text}${warn}${partsNote}`
       }
+
+      // 2) Structured catalog overview of parts, tasks, and joined groups.
+      if (view === 'overview') {
+        const summary = await rt.overviewOwnChat(botId, scopeOpts)
+        const lines = [`${scopeLabel} overview (${summary.parts.length} ${summary.parts.length === 1 ? 'part' : 'parts'}):`]
+        for (const p of summary.parts) {
+          const span = `${rt.clock(p.startedAt)} – ${p.endedAt === undefined ? 'now' : rt.clock(p.endedAt)}`
+          const counts = p.messages === null
+            ? 'unindexed'
+            : `${p.messages} msg, ${p.tools} tool${p.tools === 1 ? '' : 's'}${p.errors > 0 ? ` (${p.errors} err)` : ''}`
+          const note = p.endedAt === undefined ? 'open' : p.hasNote ? `note: ${p.notePreview}` : 'no note'
+          const unread = p.unreadable ? ' [unreadable right now]' : ''
+          lines.push(`- part ${p.number} (${span}) · ${counts} · ${note}${unread}`)
+        }
+        if (summary.tasks.length > 0) {
+          lines.push('', `Background tasks (${summary.tasks.length}; pass task: "<id>" to inspect):`)
+          for (const item of summary.tasks) {
+            const span = `${rt.clock(item.startedAt)} – ${item.endedAt === undefined ? item.status : rt.clock(item.endedAt)}`
+            lines.push(`- task "${item.id}" · ${item.title} (${item.status}, ${span}, ${item.parts} ${item.parts === 1 ? 'part' : 'parts'})`)
+          }
+        }
+        if (summary.groups.length > 0) {
+          lines.push('', `Groups you belong to (${summary.groups.length}; pass group: "<name>" to inspect your own parts there):`)
+          for (const g of summary.groups) {
+            lines.push(`- "${g.name}" (${g.parts} ${g.parts === 1 ? 'part' : 'parts'})`)
+          }
+        }
+        lines.push('', 'Tip: pass part N for a closing handoff note, view "browse" (with part / before_seq / after_seq / include_tools) to read sequentially, or view "tools" / scope "all" (with query / tool / file / only_errors) to search tool history.')
+        return `${lines.join('\n')}${warnSuffix(summary.failedParts)}`
+      }
+
+      // 3) Sequential browsing / pagination through a part.
+      if (view === 'browse' || (query === '' && around === '' && (beforeSeq !== undefined || afterSeq !== undefined))) {
+        const browsed = await rt.browseOwnChat(botId, { ...scopeOpts, partNumber: number, beforeSeq, afterSeq, limit, includeTools })
+        const warn = warnSuffix(browsed.failedParts)
+        if (browsed.error) return `${browsed.error}${warn}${partsNote}`
+        if (browsed.lines.length === 0) {
+          return `No messages in ${scopeLabel.toLowerCase()} part ${browsed.part?.number ?? number ?? parts.length} for that range.${warn}${partsNote}`
+        }
+        const nav = []
+        const partNum = browsed.part.number
+        if (browsed.hasEarlier && browsed.firstSeq !== undefined) {
+          nav.push(`part: ${partNum}, before_seq: ${browsed.firstSeq}`)
+        } else if (partNum > 1) {
+          nav.push(`view: "browse", part: ${partNum - 1} (earlier part)`)
+        }
+        if (browsed.hasLater && browsed.lastSeq !== undefined) {
+          nav.push(`part: ${partNum}, after_seq: ${browsed.lastSeq}`)
+        } else if (partNum < browsed.totalParts) {
+          nav.push(`part: ${partNum + 1}, after_seq: -1 (next part)`)
+        }
+        const footer = nav.length > 0 ? `\n(Next page: pass ${nav.join(' or ')}${includeTools ? ', include_tools: true' : ''}${extraHint})` : ''
+        return `${scopeLabel}, part ${partNum} (${browsed.lines.length} entries, oldest first):\n${browsed.lines.join('\n')}${footer}${warn}${partsNote}`
+      }
+
+      // 4) Around an anchor (or paginated continuation of a long message via offset).
       if (query === '' && around !== '') {
-        const found = await rt.aroundOwnChat(botId, around, askingSession, { roomId: targetRoomId })
-        if (found.error) return `${found.error}${partsNote}`
-        if (found.lines.length === 0) return `Nothing was said around ${around}.${partsNote}`
-        const heading = found.exact ? `around ${around}` : `with no message at ${around}; the nearest ones`
-        return `${scopeLabel} ${heading} (oldest first):\n${found.lines.join('\n')}${partsNote}`
+        const found = await rt.aroundOwnChat(botId, around, askingSession, { roomId: targetRoomId, taskId: targetTaskId, offset })
+        const warn = warnSuffix(found.failedParts)
+        if (found.error) return `${found.error}${warn}${partsNote}`
+        if (found.lines.length === 0) return `Nothing was said around ${around}.${warn}${partsNote}`
+        const heading = found.continued ? `continued from ${around}` : found.exact ? `around ${around}` : `with no message at ${around}; the nearest ones`
+        return `${scopeLabel} ${heading} (oldest first):\n${found.lines.join('\n')}${warn}${partsNote}`
       }
+
+      // 5) Tool search / file history / failure inspection, or combined messages + tools search.
+      const hasToolFilters = toolFilter !== '' || fileFilter !== '' || onlyErrors
+      const wantToolsOnly = view === 'tools' || scope === 'tools' || (scope !== 'all' && hasToolFilters && (toolFilter !== '' || onlyErrors || query === ''))
+      const wantCombined = scope === 'all' || (scope !== 'messages' && fileFilter !== '' && query !== '')
+      if (wantToolsOnly) {
+        const res = await rt.searchToolsOwnChat(botId, {
+          ...scopeOpts, query, tool: toolFilter, file: fileFilter, onlyErrors, partNumber: number, limit,
+        })
+        const warn = warnSuffix(res.failedParts)
+        if (res.error) return `${res.error}${warn}${partsNote}`
+        if (res.lines.length === 0) {
+          const desc = [query ? `"${query}"` : '', toolFilter ? `tool "${toolFilter}"` : '', fileFilter ? `file "${fileFilter}"` : '', onlyErrors ? 'errors' : ''].filter(Boolean).join(', ')
+          return `No tool calls in ${scopeLabel.toLowerCase()} matched${desc ? ` (${desc})` : ''}.${warn}${partsNote}`
+        }
+        const heading = query !== '' && !res.every ? 'tool calls (best partial matches, oldest first)' : 'tool calls (oldest first)'
+        return `${scopeLabel}, ${heading}:\n${res.lines.join('\n')}\n(Pass call_id and around to read full output, or around alone for surrounding messages.)${warn}${partsNote}`
+      }
+      if (wantCombined) {
+        const effectiveQuery = query !== '' ? query : fileFilter
+        const [msgRes, toolRes] = await Promise.all([
+          effectiveQuery !== '' ? rt.searchOwnChat(botId, effectiveQuery, { ...scopeOpts, partNumber: number, limit }) : Promise.resolve({ lines: [], every: true, failedParts: [] }),
+          rt.searchToolsOwnChat(botId, { ...scopeOpts, query, tool: toolFilter, file: fileFilter, onlyErrors, partNumber: number, limit }),
+        ])
+        const warn = warnSuffix([...new Set([...(msgRes.failedParts ?? []), ...(toolRes.failedParts ?? [])])])
+        if (msgRes.error || toolRes.error) return `${msgRes.error ?? toolRes.error}${warn}${partsNote}`
+        const desc = [effectiveQuery ? `"${effectiveQuery}"` : '', toolFilter ? `tool "${toolFilter}"` : '', onlyErrors ? 'errors' : ''].filter(Boolean).join(', ')
+        if (msgRes.lines.length === 0 && toolRes.lines.length === 0) {
+          return `Nothing in ${scopeLabel.toLowerCase()} matched${desc ? ` ${desc}` : ''}.${warn}${partsNote}`
+        }
+        const sections = []
+        if (msgRes.lines.length > 0) sections.push(`Messages (${msgRes.every ? 'exact' : 'partial'}, oldest first):\n${msgRes.lines.join('\n')}`)
+        if (toolRes.lines.length > 0) sections.push(`Tool calls (oldest first; pass call_id for full output):\n${toolRes.lines.join('\n')}`)
+        return `${scopeLabel}, combined search${desc ? ` for ${desc}` : ''}:\n\n${sections.join('\n\n')}${warn}${partsNote}`
+      }
+
+      // 6) Standalone `part` reads that part's closing handoff note (unchanged behavior).
       if (query === '' && number !== undefined) {
         const part = parts[number - 1]
         if (part === undefined) return `${scopeLabel} has no part ${number}.${partsNote}`
         if (part.endedAt === undefined) {
           return part.sessionId === id
             ? `Part ${number} is the current one; it is in your context.${partsNote}`
-            : `Part ${number} is still open and has no closing handoff note yet. Search it with query, or omit query for its latest messages.${partsNote}`
+            : `Part ${number} is still open and has no closing handoff note yet. Search it with query, browse it with view "browse", or omit query for its latest messages.${partsNote}`
         }
         const note = rt.noteText(part)
         if (note === undefined && Number.isInteger(part.throughSeq)) {
-          return `Part ${number} of ${scopeLabel.toLowerCase()} (${rt.clock(part.startedAt)} – ${rt.clock(part.endedAt)}) has no closing handoff note. Search it with query, or omit query for its latest messages.${partsNote}`
+          return `Part ${number} of ${scopeLabel.toLowerCase()} (${rt.clock(part.startedAt)} – ${rt.clock(part.endedAt)}) has no closing handoff note. Search it with query, browse it with view "browse", or omit query for its latest messages.${partsNote}`
         }
-        return `Part ${number} of ${scopeLabel.toLowerCase()} (${rt.clock(part.startedAt)} – ${rt.clock(part.endedAt)}). The handoff note that closed it:\n${note ?? '(none: the part ended on a context overflow)'}${partsNote}`
+        const fallbackNote = targetTask !== undefined && part.number === parts.length && part.fallback === undefined
+          ? '(none: this background task finished without a handoff note)'
+          : '(none: the part ended on a context overflow)'
+        return `Part ${number} of ${scopeLabel.toLowerCase()} (${rt.clock(part.startedAt)} – ${rt.clock(part.endedAt)}). The handoff note that closed it:\n${note ?? fallbackNote}${partsNote}`
       }
+
+      // 7) Empty query: latest messages across the scope.
       if (query === '') {
-        const lines = await rt.latestOwnChat(botId, { askingId: askingSession, roomId: targetRoomId })
-        return lines.length === 0 ? `${scopeLabel} is empty.${partsNote}` : `${scopeLabel} (oldest first):\n${lines.join('\n')}${partsNote}`
+        const failedParts = []
+        const lines = await rt.latestOwnChat(botId, { ...scopeOpts, ...(limit !== undefined ? { limit } : {}), failedParts })
+        const warn = warnSuffix(failedParts)
+        return lines.length === 0 ? `${scopeLabel} is empty.${warn}${partsNote}` : `${scopeLabel} (oldest first):\n${lines.join('\n')}${warn}${partsNote}`
       }
-      const { lines, every } = await rt.searchOwnChat(botId, query, { askingId: askingSession, roomId: targetRoomId })
-      if (lines.length === 0) return `Nothing in ${scopeLabel.toLowerCase()} mentions "${query}".${partsNote}`
+
+      // 8) Default message search (with optional part restriction and tool-hit hint on miss).
+      const { lines, every, error: partError, failedParts } = await rt.searchOwnChat(botId, query, { ...scopeOpts, partNumber: number, ...(limit !== undefined ? { limit } : {}) })
+      const warn = warnSuffix(failedParts)
+      if (partError) return `${partError}${warn}${partsNote}`
+      if (lines.length === 0) {
+        let toolHint = ''
+        if (scope !== 'messages') {
+          const toolHits = await rt.searchToolsOwnChat(botId, { ...scopeOpts, query, partNumber: number, limit: 3 }).catch(() => ({ lines: [] }))
+          if (toolHits.lines.length > 0) {
+            toolHint = `\n(${toolHits.lines.length} matching tool call${toolHits.lines.length === 1 ? '' : 's'} found; pass scope: "tools" or view: "tools" to search tool history.)\n${toolHits.lines.join('\n')}`
+          }
+        }
+        return `Nothing in ${scopeLabel.toLowerCase()} mentions "${query}".${toolHint}${warn}${partsNote}`
+      }
       const heading = every ? `messages mentioning "${query}"` : `no message has all of "${query}"; messages with the most of these words`
-      return `${scopeLabel}, ${heading} (oldest first):\n${lines.join('\n')}${partsNote}`
+      return `${scopeLabel}, ${heading} (oldest first):\n${lines.join('\n')}${warn}${partsNote}`
     },
   }))
 
@@ -4250,11 +4563,78 @@ export function install(rt) {
         loggedSeq = say(room, { who: sender.name, botId: sender.id, kind, text: '', ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }) })?.seq
       } else {
         const line = [text, ...files.map(fileLine)].filter(Boolean).join('\n')
-        loggedSeq = say(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) })?.seq
+        // The round must not go on as if the book had the line: draw only once it landed.
+        // `record.seq` is the number this line took; it is the seq the caller reports, and it
+        // is known even when the write later fails (which throws and reports nothing).
+        const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) })
+        try {
+          await rt.ledger.written?.(bookOf(room.id))
+        } catch (error) {
+          // The receipt was queued before this write; a line the book did not keep has no
+          // delivery to report, so its receipt goes with it.
+          if (postExtra.reportId !== undefined) dropRoomReport(postExtra.reportId)
+          rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+          sayUnsaved(room, error)
+          throw error
+        }
+        drawLine(room, record)
+        loggedSeq = record.seq
+        // The round can close while that write is awaited. `running` is the snapshot found
+        // above, so a round that closed meanwhile still reads as open here: ask the live map.
+        const live = runningRound(room.id)
+        // A stop and a natural close are not the same ending. A stopped round was ended on
+        // purpose: the line is drawn and goes no further, because opening the next round here
+        // would restart what the user just stopped.
+        const aborted = running.abort?.signal.aborted === true || live?.abort?.signal.aborted === true
+        if (!noticeOnly && aborted) {
+          try {
+            await rt.save()
+          } catch (error) {
+            // The line is on the book either way, so a failure to keep this state is not a
+            // reason to post it again.
+            const failure = error && typeof error === 'object' ? error : new Error(String(error))
+            failure.delivered = true
+            throw failure
+          }
+          // The round was stopped, so this post opens none. It also reports no seq: the
+          // contract is that a returned seq names a delivery the caller may rely on, and this
+          // line reached no round to be delivered by.
+          return undefined
+        }
+        if (!noticeOnly && (running.closed || live === undefined || live !== running || live.closed === true)) {
+          // A post that would join a round that has ended belongs to the next one, which calls
+          // its members at the line: one already closed cannot.
+          await holdForNextRound(room, [{
+            ...postExtra,
+            botId: sender.id,
+            name: sender.name,
+            text,
+            ...(files.length > 0 ? { files } : {}),
+            logged: record.seq,
+          }])
+          try {
+            await rt.save()
+          } catch (error) {
+            // The line is on the book either way, so a failure to keep this state is not a
+            // reason to post it again.
+            const failure = error && typeof error === 'object' ? error : new Error(String(error))
+            failure.delivered = true
+            throw failure
+          }
+          return undefined
+        }
       }
       const callOutcome = callPost(room, running, sender, text, postExtra)
       settleQueuedReportInRound(room, postExtra)
-      await rt.save()
+      try {
+        await rt.save()
+      } catch (error) {
+        // The members have the line by now, so a caller that reads this as "nothing landed"
+        // would post it a second time.
+        const failure = error && typeof error === 'object' ? error : new Error(String(error))
+        failure.delivered = true
+        throw failure
+      }
       const outcome = {
         ...(callOutcome === 'cycle' ? { cycle: true } : callOutcome === 'duplicate' ? { duplicate: true } : {}),
         ...(typeof loggedSeq === 'number' ? { seq: loggedSeq } : {}),
@@ -4267,7 +4647,9 @@ export function install(rt) {
     const hasAnchor = rt.ledger.records(bookOf(room.id)).some(record => record.event === 'anchor')
     if (hasAnchor && isVisibleRoute(postExtra.route) && postExtra.reportBack !== true && postExtra.late !== true && !noticeOnly && postExtra.done !== true && postExtra.stopped !== true && postExtra.failed === undefined) {
       const line = [text, ...files.map(fileLine)].filter(Boolean).join('\n')
-      const record = say(room, {
+      // Nobody waits on this path, so the line is drawn only once the book has it; a refusal
+      // tells the room and stays out of the rows (see rowsView).
+      const record = appendLine(room, {
         who: sender.name,
         botId: sender.id,
         text: line,
@@ -4277,7 +4659,24 @@ export function install(rt) {
         ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }),
         ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }),
       })
-      await rt.save()
+      try {
+        // `written` is part of the ledger contract; only a partial test facade can lack it.
+        await rt.ledger.written?.(bookOf(room.id))
+      } catch (error) {
+        rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+        sayUnsaved(room, error)
+        return undefined
+      }
+      drawLine(room, record)
+      try {
+        await rt.save()
+      } catch (error) {
+        // The line is on the book and in the room, so a caller that reads this as "nothing
+        // landed" would post it a second time.
+        const failure = error && typeof error === 'object' ? error : new Error(String(error))
+        failure.delivered = true
+        throw failure
+      }
       return typeof record?.seq === 'number' ? { seq: record.seq } : undefined
     }
 
@@ -4444,7 +4843,8 @@ export function install(rt) {
       if (work !== undefined && (pendingNow || unreadNow.length > 0)) {
         let parkedSeq
         if (!isPass(text) || hasFiles) {
-          say(room, {
+          // Draw only once the book kept the line; a refusal tells the room and stops the turn.
+          const record = appendLine(room, {
             who: member.name,
             botId: member.id,
             text: isPass(text) ? '' : text,
@@ -4453,7 +4853,47 @@ export function install(rt) {
             ...(claims === undefined ? {} : { claims }),
             ...(changes === undefined ? {} : { changes }),
           })
-          parkedSeq = room.seq
+          try {
+            await rt.ledger.written?.(bookOf(room.id))
+          } catch (error) {
+            // The line is not on the book, but the turn is over either way: whatever this reply
+            // was going to advance must still happen, or a work is left with no one to wake it.
+            // The state is read again here because the refused write is an await: a child may
+            // have settled, or a wait closed, while this reply was in flight.
+            try {
+              const afterFailure = handle?.getWork(workId)
+              if (afterFailure !== undefined && !TERMINAL_STATUSES.has(afterFailure.status) && !isHeldRoomStatus(afterFailure.status)) {
+                // One of the two ways forward, never both: if something is still pending the
+                // work parks, and `resumeParentWithUnreadResults` re-reads the work and refuses
+                // to resume while an open wait exists, so the arms cannot both fire.
+                const pendingAfter = hasPendingChildWork(workId)
+                  || (handle?.listWaits({ workId, status: 'open' }).length ?? 0) > 0
+                if (pendingAfter) {
+                  // Same order as the success path: record that this turn ended before parking,
+                  // so `releaseOrphanedCallerWork` is allowed to release the parent once a queued
+                  // relay resolves empty. Without the note it returns at its first line and the
+                  // parent waits forever. The refused line has no seq, so none is passed.
+                  noteTurnEndParked(workId, {
+                    outcome: (!isPass(text) || hasFiles) ? 'done' : 'stopped',
+                    text: isPass(text) ? '' : text,
+                    worked: toolCount > 0,
+                  })
+                  handle?.parkWaiting?.(workId)
+                }
+                await rt.save()
+                // It re-reads the work and its unread results itself, so the state read before
+                // the refused write is never what decides this.
+                if (!pendingAfter) await resumeParentWithUnreadResults(room, member, afterFailure)
+              }
+            } catch (stateError) {
+              rt.warn('ds-bot: advancing %s after a refused line in %s failed: %s', workId, room.name, stateError?.message ?? stateError)
+            }
+            rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+            sayUnsaved(room, error)
+            throw error
+          }
+          drawLine(room, record)
+          parkedSeq = record.seq
         }
         if (pendingNow) {
           noteTurnEndParked(workId, {

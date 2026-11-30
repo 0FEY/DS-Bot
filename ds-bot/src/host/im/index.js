@@ -724,6 +724,8 @@ export function install(rt) {
     } catch { /* best-effort */ }
     return undefined
   }
+  const taskReportImOrigin = (taskId, sourceOrigin) => coordImOriginOfTask(taskId)
+    ?? rt.taskById?.(taskId)?.task?.imOrigin ?? normalizeCoordImOrigin(sourceOrigin)
   const coordImOriginOfCall = (replyTo, coordCallId) => {
     const db = readableCoordDb()
     if (!db) return undefined
@@ -2719,10 +2721,7 @@ export function install(rt) {
           // so deferred redelivery and post-restart recovery never lose the IM chat claim.
           // For group tasks, `onRoomLine` reads `originOf(room.sessionId)`, so restore onto
           // the group's own Session without clobbering an unrelated live group origin.
-          const coordSaved = coordImOriginOfTask(source.taskId)
-          const saved = coordSaved !== undefined
-            ? coordSaved
-            : (rt.taskById?.(source.taskId)?.task?.imOrigin ?? normalizeCoordImOrigin(imOrigin))
+          const saved = taskReportImOrigin(source.taskId, imOrigin)
           const roomId = typeof source.roomId === 'string' && source.roomId !== '' ? source.roomId : undefined
           restoreSavedOrigin(session.id, saved, { roomId, requireBinding: false, dropWhenUnsaved: false })
         } else if (isDispatchReturn) {
@@ -2956,5 +2955,7 @@ export function install(rt) {
     return [id, { state: status.state, ...(status.error !== undefined ? { error: status.error } : {}), at: status.at }]
   }))
 
-  Object.assign(rt, { imView, imStatusView, imViaView, imEndpoint, imWhenIdle, holdImOrigin, peekImOrigin, dropImOrigin, captureImOrigin, coordWorkImOrigin, clearImOrigin, clearRoomWebRound, taintRoomImOrigin, classifyRoomUserSource })
+  Object.assign(rt, { imView, imStatusView, imViaView, imEndpoint, imWhenIdle, holdImOrigin, peekImOrigin, dropImOrigin, captureImOrigin, coordWorkImOrigin, clearImOrigin, clearRoomWebRound, taintRoomImOrigin, classifyRoomUserSource,
+    taskReportHasImOrigin: taskId => taskReportImOrigin(taskId)?.connId !== undefined,
+  })
 }

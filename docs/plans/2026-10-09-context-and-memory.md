@@ -71,9 +71,9 @@ Bot 是长期的：用户和一个 Bot 聊几周、几个月，上下文一定�
 
 ### `read_own_chat`
 
-- 搜索 Bot 私聊的**所有段**（传 `group` 时可查 Bot 自己在指定群里的所有段），包括已经压缩掉的消息。用 SQLite FTS5，BM25 排序；trigram 分词，中文不用切词，两个字以下的词用 LIKE。
-- 索引从 Session 日志派生：读的时候补齐，段结束后封存；删掉索引文件只会重建。没有 SQLite 时退回到直接扫日志。
-- `around` 传锚点，看那条消息的全文和前后几条；`part` 看某段结束时写的交接笔记；`call_id` 按工具调用 ID 回查被裁剪或归档的完整工具输出（经密钥脱敏）。
+- 把本 Bot 授权范围内的全部历史（私聊所有段、自己的后台任务 `task`、所在群里的自己的段 `group`）作为结构化只读证据库按需探索，包括已经压缩掉的消息与被裁剪的工具输出。用 SQLite FTS5，BM25 排序；trigram 分词，中文不用切词，两个字以下的词用 LIKE。
+- 索引（`chat-index.sqlite` v6）从 Session 日志派生，含对话表（`messages`/`lines`）与工具行为表（`tool_outputs`/`tool_lines`，索引工具名、脱敏参数、归一化文件路径、成败状态与完整输出）：读的时候补齐，段结束后封存；删掉索引文件只会重建。没有 SQLite 时退回到直接扫日志；某旧段读取失败时在工具输出里显式提示，不再静默跳过。
+- 支持多形态组合查询：`view: "overview"` 看全量段/后台任务/群目录及统计；`query` + `scope`（`messages`/`tools`/`all`）与 `part`/`tool`/`file`/`only_errors` 联合检索对话、文件操作历史和失败工具调用；`view: "browse"`（`before_seq`/`after_seq`/`include_tools`）按时间顺序翻页；`around` + `offset` 展开锚点并分页续读超长消息；`part` 单独调用看交接笔记；`call_id` + `offset` 召回任意历史工具完整输出（经密钥脱敏）。
 
 ### 记忆
 
@@ -145,6 +145,7 @@ Bot 是长期的：用户和一个 Bot 聊几周、几个月，上下文一定�
 
 ## 变更
 
+- 2026-11-30：升级 `read_own_chat` 与 `chat-index.sqlite`（v6，#2717）：新增 `tool_lines` FTS5 工具调用/参数/文件路径/报错索引，补齐 `view: "overview"` 目录（含后台任务与所在群）、`view: "browse"` 按段翻页（可选穿插工具轨迹）、`view: "tools"`/`scope: "all"` 多维工具与文件/错误过滤、`around` + `offset` 超长消息续读、`task` 查询自有后台任务以及不可读段显式告警。
 - 2026-11-25：上下文管理统一收口（`ContextRuntime`、`context-pack.js`、`context-messages.js`）：移除预判线 380,000 token 默认硬上限；常驻记忆改为段首快照消息以跨会话共享前缀缓存；群提示样板改为按 `epoch` 一次快照 + 变更增量；补齐连续溢出可见恢复按钮、`read_own_chat` 工具结果 `call_id` 回查与群段查询、普通换段未携带图片提示及后台任务按窗口占用比例分叉。
 - 2026-11-22：合并 #2042 后标出手动新会话入口已移除，保留系统自动换段，对照 dev 代码校正。
 
