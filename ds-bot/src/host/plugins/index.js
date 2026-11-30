@@ -580,11 +580,18 @@ export function install(rt) {
   }
 
 
+  const canonicalSlotTarget = (id) => (
+    typeof id === 'string' && id.startsWith('provider:') && nativePlugins.has(id.slice('provider:'.length))
+      ? id.slice('provider:'.length)
+      : id
+  )
+
   // Resolve the slot currently assigned to `targetId` in persisted state, if any.
   const slotOfTarget = (targetId) => {
     const slots = pluginStore().slots ?? {}
+    const canonical = canonicalSlotTarget(targetId)
     for (const [slotName, assigned] of Object.entries(slots)) {
-      if (assigned === targetId) return slotName
+      if (assigned === targetId || (canonical && canonicalSlotTarget(assigned) === canonical)) return slotName
     }
     return null
   }
@@ -746,6 +753,9 @@ export function install(rt) {
       if (!ids.includes(`dsh:${inputs.packageName}`)) ids.push(`dsh:${inputs.packageName}`)
       for (const nativeId of nativeIdsForPackage(inputs.packageName)) {
         if (!ids.includes(nativeId)) ids.push(nativeId)
+      }
+      for (const key of consentKeysForBundle(inputs.packageName, catalogManager.peek().entries)) {
+        if (!ids.includes(key)) ids.push(key)
       }
     }
     for (const id of ids) {
@@ -1583,22 +1593,35 @@ function oversizedConsentMessage(hashError) {
       if (!bundle?.name || isSystemBundle(bundle, catalogEntries)) continue
       if (!isBundleAvailable(bundle)) continue
       const keys = consentKeysForBundle(bundle.name, catalogEntries)
-      // If any consent key for this bundle already holds an explicit oversized approval,
-      // hash the full tree so we verify every file/symlink, enforce hash-only kill-list
-      // rules, and detect byte drift anywhere in the tree.
-      const allowOversized = keys.some(k => Boolean(own(store.consent, k)?.allowOversized))
+      // Resolve each key first and drop any key whose activation target points at a
+      // different installed bundle (e.g. a catalog entry whose primary package and
+      // fallback alias are both installed: the catalog entry resolves to the primary,
+      // so its approval/allowOversized must never apply to the alias bundle).
+      const resolvedSpecs = []
+      for (const key of keys) {
+        const prevBlockedSlot = runtimeStatus.get(`plugin:${key}`)?.slot ?? null
+        const spec = securitySpecForTarget(key, prevBlockedSlot ? { slot: prevBlockedSlot } : {})
+        if (!spec || spec.activationKind === 'builtin') continue
+        const specPkg = spec.activationKind === 'provider'
+          ? (spec.descriptor?.packageName ?? null)
+          : (spec.bundle?.name ?? spec.entry?.install?.packageName ?? spec.entry?.packageName ?? null)
+        if (specPkg && specPkg !== bundle.name) continue
+        resolvedSpecs.push({ key, spec })
+      }
+      // If any consent key resolving to THIS bundle already holds an explicit oversized
+      // approval, hash the full tree so we verify every file/symlink, enforce hash-only
+      // kill-list rules, and detect byte drift anywhere in the tree.
+      const allowOversized = resolvedSpecs.some(({ key }) => Boolean(own(store.consent, key)?.allowOversized))
       // Each consent key is evaluated with the inputs ITS activation path computes —
       // slot and replaces differ per entry, and the fingerprint must match what the
       // gate recorded under that key. Hash cost is bounded: keys of one package share
       // one tree and user-installed bundles are few.
       const evaluations = []
-      for (const key of keys) {
-        const prevBlockedSlot = runtimeStatus.get(`plugin:${key}`)?.slot ?? null
-        const spec = securitySpecForTarget(key, prevBlockedSlot ? { slot: prevBlockedSlot } : {})
-        if (!spec || spec.activationKind === 'builtin') continue
+      for (const { key, spec } of resolvedSpecs) {
         try {
           const inputs = await targetSecurityInputs(key, spec, { allowOversized })
           if (!inputs || inputs.kind === 'builtin' || inputs.kind === 'invalid') continue
+          if (inputs.packageName && inputs.packageName !== bundle.name) continue
           evaluations.push({ key, inputs })
         } catch { /* an unresolvable target contributes no consent coverage */ }
       }
@@ -2345,7 +2368,10 @@ function oversizedConsentMessage(hashError) {
         // the kill list first, then consent. A drifted or unverifiable bundle must
         // never execute because a user re-picked its slot — changing what it is
         // requires the explicit approval path, never a silent slot flip.
-        await assertNotKilled({ ids: [id, ...nativeIdsForPackage(nextDshPkg), `dsh:${nextDshPkg}`], version: bundle.version ?? null })
+        await assertNotKilled({
+          ids: [id, ...consentKeysForBundle(nextDshPkg, catalogManager.peek().entries)],
+          version: bundle.version ?? null,
+        })
         const spec = securitySpecForTarget(id, { slot: cleanSlot }) ?? { activationKind: 'dsh', entry: catalogEntry, bundle, slot: cleanSlot }
         const gate = await activationSecurityCheck(id, spec)
         if (gate?.blocked) {
@@ -3062,9 +3088,11 @@ function oversizedConsentMessage(hashError) {
     // consent without prematurely executing or switching to the bundle.
     const effectiveSlot = intendedSlot ?? inputs.slot ?? null
     const canonicalTarget = directNativeId ?? targetId
+    const desired = effectiveSlot ? desiredSlotTarget(effectiveSlot) : null
     const shouldEnableBundle = !effectiveSlot
-      || desiredSlotTarget(effectiveSlot) === targetId
-      || desiredSlotTarget(effectiveSlot) === canonicalTarget
+      || desired === targetId
+      || desired === canonicalTarget
+      || (desired && canonicalSlotTarget(desired) === canonicalTarget)
     if (inputs.packageName && !shouldEnableBundle) {
       enforcementDisabled.delete(inputs.packageName)
     }

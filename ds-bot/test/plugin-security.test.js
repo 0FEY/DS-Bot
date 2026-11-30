@@ -2673,3 +2673,178 @@ test('approving a native plugin via provider: alias enforces kill-list rules tar
   await rt.plugins.reconcileAll()
   assert.equal(bundles.get('alias-kill-pkg').enabled, false, 'bundle reconciliation must disable bundle killed by canonical native id')
 })
+
+test('primary oversized catalog approval does not re-enable an installed fallback alias bundle', async (t) => {
+  const primaryDir = mkdtempSync(join(tmpdir(), 'ds-bot-primary-pkg-'))
+  const aliasDir = mkdtempSync(join(tmpdir(), 'ds-bot-alias-pkg-'))
+  writeFileSync(join(primaryDir, 'index.js'), 'export const pkg = "primary"\n')
+  writeFileSync(join(primaryDir, 'bundle.bin'), '')
+  truncateSync(join(primaryDir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  writeFileSync(join(aliasDir, 'index.js'), 'export const pkg = "alias"\n')
+  writeFileSync(join(aliasDir, 'bundle.bin'), '')
+  truncateSync(join(aliasDir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => {
+    rmSync(primaryDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(aliasDir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const bundles = new Map([
+    ['primary-pkg', { name: 'primary-pkg', version: '1.0.0', source: `link:${primaryDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+    ['alias-pkg', { name: 'alias-pkg', version: '1.0.0', source: `link:${aliasDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          {
+            id: 'tools:dual-pkg',
+            name: 'Dual Pkg Tool',
+            kind: 'dsh',
+            install: { packageName: 'primary-pkg', aliases: ['alias-pkg'], spec: `link:${primaryDir}` },
+          },
+        ],
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('primary-pkg').enabled, false)
+  assert.equal(bundles.get('alias-pkg').enabled, false)
+
+  const approved = await call('plugins-consent', { id: 'tools:dual-pkg' })
+  assert.equal(approved.ok, true)
+  assert.equal(bundles.get('primary-pkg').enabled, true, 'primary package should be enabled after approval')
+  assert.equal(bundles.get('alias-pkg').enabled, false, 'unapproved fallback alias package must stay disabled')
+
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('primary-pkg').enabled, true)
+  assert.equal(bundles.get('alias-pkg').enabled, false, 'reconciliation must not reuse primary approval to enable alias bundle')
+})
+
+test('standalone native slot enable checks revocations filed under the package catalog id before setBundleEnabled', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-slot-cat-kill-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const ok = true\n')
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  let enableCalls = 0
+  const bundles = new Map([
+    ['slot-cat-pkg', { name: 'slot-cat-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: false, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      if (enabled) enableCalls++
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'browser:slot-cat', name: 'Slot Cat Browser', kind: 'dsh', slot: 'browser', install: { packageName: 'slot-cat-pkg', spec: `link:${pkgDir}` } },
+        ],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: [{ id: 'browser:slot-cat', reason: 'revoked by catalog id' }],
+        },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:slot-native',
+    name: 'Slot Native',
+    slot: 'browser',
+    packageName: 'slot-cat-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await rt.plugins.reconcileAll()
+
+  const switched = await call('plugins-slot-set', { slot: 'browser', id: 'ext:slot-native' })
+  assert.equal(switched.ok, false, 'selecting standalone native slot provider must refuse when package catalog id is killed')
+  assert.match(switched.error.message, /kill list/i)
+  assert.equal(enableCalls, 0, 'setBundleEnabled(true) must never be called for a catalog-killed bundle')
+  assert.equal(bundles.get('slot-cat-pkg').enabled, false)
+})
+
+test('provider: alias slot assignment recovers its approved oversized bundle when a revocation lifts', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-provider-slot-recover-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const ok = true\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  let killEntries = []
+  let issuedAt = new Date().toISOString()
+  const bundles = new Map([
+    ['provider-slot-pkg', { name: 'provider-slot-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [],
+        killList: { schemaVersion: 1, issuedAt, entries: killEntries },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:alias-browser',
+    name: 'Alias Browser',
+    slot: 'browser',
+    packageName: 'provider-slot-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  // Persist the slot assignment under the `provider:` alias spelling.
+  rt.state.plugins.slots.browser = 'provider:ext:alias-browser'
+  await rt.save()
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('provider-slot-pkg').enabled, false)
+
+  const approved = await call('plugins-consent', { id: 'provider:ext:alias-browser' })
+  assert.equal(approved.ok, true)
+  assert.equal(bundles.get('provider-slot-pkg').enabled, true)
+
+  // Revoke the provider so enforcement disables the bundle.
+  killEntries = [{ id: 'ext:alias-browser', reason: 'temporary revocation' }]
+  issuedAt = new Date(Date.now() + 1000).toISOString()
+  await call('plugins-catalog-refresh', {})
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('provider-slot-pkg').enabled, false)
+
+  // Lift the revocation: alignment recovery should recognize `provider:ext:alias-browser`
+  // as matching `ext:alias-browser` and re-enable the approved bundle.
+  killEntries = []
+  issuedAt = new Date(Date.now() + 2000).toISOString()
+  await call('plugins-catalog-refresh', {})
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('provider-slot-pkg').enabled, true, 'lifted revocation must recover bundle assigned via provider: alias slot')
+})
