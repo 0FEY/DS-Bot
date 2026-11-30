@@ -1060,13 +1060,14 @@ test('DSH 0.2.3 forward-compat tool cards: document_*, list_agents capacity, ent
         kind: 'tool',
         phase: 'result',
         block: h.makeBlock('exit_worktree', {}, {
-          content: [{ type: 'text', text: '{"repositoryRoot":"/ws"}' }],
+          content: [{ type: 'text', text: '{"path":"/ws/.worktrees/feat-x","repositoryRoot":"/ws"}' }],
         }),
       },
       cwd: '/ws',
     })
     const exitTxt = h.textOf(exitInst.render())
     assert.match(exitTxt, /Exit worktree/)
+    assert.match(exitTxt, /\.worktrees\/feat-x/)
     exitInst.unmount()
   } finally {
     dispose()

@@ -742,11 +742,14 @@ export function createAutoSearchProvider(deps, config = {}) {
     }
     if (!response.ok) {
       const { status } = response
-      if (status === 401 && typeof credential.reject === 'function') {
-        await Promise.resolve(credential.reject()).catch(() => undefined)
-      }
       const { detail, modelError } = readHttpError(text)
       const reason = `HTTP ${status}${detail ? `: ${clip(detail, 200)}` : ''}`
+      if (status === 401 && typeof credential.reject === 'function') {
+        await Promise.resolve(credential.reject()).catch(() => undefined)
+        // Credential rejection invalidates the grant rather than the endpoint itself,
+        // so do not cache a 30-minute denied cooldown that would block search after re-sign-in.
+        return { reason }
+      }
       if ((status === 404 || status === 405) && candidate.model !== undefined && modelError !== undefined) {
         return { reason: `search tool request rejected (${modelError}, ${reason})`, skip: 'rejected' }
       }

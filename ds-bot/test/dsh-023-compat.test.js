@@ -23,33 +23,45 @@ test('resolveExecutionDefinition uses exec.definition on 0.2.3 without falling b
   assert.equal(isModernToolRegistry(v022), false)
   assert.deepEqual(resolveExecutionDefinition(v022, { name: 'bash', agent }), { name: 'bash', from: 'executable' })
 
+  const directDef = { name: 'bash', from: 'exec.definition' }
   const v023 = {
-    getAll: () => [{ name: 'bash' }],
-    get: (name) => ({ name, from: 'live-replacement' }),
+    getAll: () => [directDef],
+    get: (name) => (name === 'bash' ? directDef : undefined),
   }
   assert.equal(isModernToolRegistry(v023), true)
-  const directDef = { name: 'bash', from: 'exec.definition' }
   assert.equal(resolveExecutionDefinition(v023, { name: 'bash', agent, definition: directDef }), directDef)
   // Missing or undefined exec.definition on 0.2.3 must stay undefined so DSH rejects unknown/replaced tools.
   assert.equal(resolveExecutionDefinition(v023, { name: 'bash', agent }), undefined)
   assert.equal(resolveExecutionDefinition(v023, { name: 'bash', agent, definition: undefined }), undefined)
+  // Stale exec.definition after replacement or unload must also return undefined.
+  const staleDef = { name: 'bash', from: 'stale-before-reload' }
+  assert.equal(resolveExecutionDefinition(v023, { name: 'bash', agent, definition: staleDef }), undefined)
+  const throwing023 = { getAll: () => [], get: () => { throw new Error('TOOL_REGISTRY_UNAVAILABLE') } }
+  assert.equal(resolveExecutionDefinition(throwing023, { name: 'bash', agent, definition: directDef }), undefined)
 
-  // End-to-end check on steerShellExecute: a live replacement shell on a 0.2.3 registry must NOT run
-  // when the step snapshot left exec.definition absent.
+  // End-to-end check on steerShellExecute: neither an absent exec.definition nor a stale
+  // exec.definition replaced in the live 0.2.3 registry may execute before DSH's dispatch check.
   let replacementRan = false
-  let forwarded = false
+  let staleRan = false
+  let forwarded = 0
   const ctx = fakeContext({
     services: {
       jobs: { list: () => [], on: () => () => {} },
     },
   })
+  const liveReplacement = {
+    name: 'bash',
+    output: { render: () => [{ type: 'text', text: '[still running after 1ms; moved to background job j1]' }] },
+    execute: async () => { replacementRan = true; return 'ran' },
+  }
+  const staleCaptured = {
+    name: 'bash',
+    output: { render: () => [{ type: 'text', text: '[still running after 1ms; moved to background job j2]' }] },
+    execute: async () => { staleRan = true; return 'ran-stale' },
+  }
   ctx.tools = {
-    getAll: () => [{ name: 'bash' }],
-    get: () => ({
-      name: 'bash',
-      output: { render: () => [{ type: 'text', text: '[still running after 1ms; moved to background job j1]' }] },
-      execute: async () => { replacementRan = true; return 'ran' },
-    }),
+    getAll: () => [liveReplacement],
+    get: () => liveReplacement,
   }
   const rt = {
     ctx,
@@ -79,14 +91,19 @@ test('resolveExecutionDefinition uses exec.definition on 0.2.3 without falling b
   assert.equal(typeof steerHandler, 'function')
   await steerHandler(
     { name: 'bash', arguments: { command: 'echo hi' }, agent: liveAgent, callId: 'c1', signal: new AbortController().signal },
-    async () => { forwarded = true; return 'dsh-rejected' },
+    async () => { forwarded += 1; return 'dsh-rejected' },
+  )
+  await steerHandler(
+    { name: 'bash', arguments: { command: 'echo hi' }, agent: liveAgent, callId: 'c2', definition: staleCaptured, signal: new AbortController().signal },
+    async () => { forwarded += 1; return 'dsh-rejected-stale' },
   )
   assert.equal(replacementRan, false)
-  assert.equal(forwarded, true)
+  assert.equal(staleRan, false)
+  assert.equal(forwarded, 2)
   ctx.dispose()
 })
 
-test('web-search-auto uses authorizeAccount headers, calls reject() once on 401, and recovers immediately after sign-out revocation', async () => {
+test('web-search-auto uses authorizeAccount headers, calls reject() once on 401 without blacklisting re-sign-in, and recovers after revocation', async () => {
   const route = {
     provider: 'deepseek-account',
     model: 'deepseek-v4-pro',
@@ -97,18 +114,29 @@ test('web-search-auto uses authorizeAccount headers, calls reject() once on 401,
   }
   const seenHeaders = []
   let rejected = 0
-  let authValid = true
+  let tokenState = 'expired'
   const provider401 = createAutoSearchProvider({
     route: () => route,
     resolveKey: async () => undefined,
-    authorizeAccount: async () => (authValid
-      ? {
-        headers: { authorization: 'Bearer ds-account-023' },
-        reject: async () => { rejected += 1; authValid = false },
+    authorizeAccount: async () => {
+      if (tokenState === 'expired') {
+        return {
+          headers: { authorization: 'Bearer ds-account-expired' },
+          reject: async () => { rejected += 1; tokenState = 'signed-out' },
+        }
       }
-      : undefined),
+      if (tokenState === 'fresh') {
+        return { headers: { authorization: 'Bearer ds-account-fresh-after-401' } }
+      }
+      return undefined
+    },
     fetch: async (_url, init) => {
       seenHeaders.push(init.headers)
+      if (init.headers.authorization === 'Bearer ds-account-fresh-after-401') {
+        return new Response(JSON.stringify({
+          results: [{ title: 'Re-signed', url: 'https://example.com/resigned', snippet: 'ok' }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
       return new Response(JSON.stringify({ error: { message: 'expired' } }), { status: 401 })
     },
     webFetch: async () => ({
@@ -121,8 +149,14 @@ test('web-search-auto uses authorizeAccount headers, calls reject() once on 401,
   const fallbackRes = await provider401.search({ query: 'hello', maxResults: 3 })
   assert.equal(rejected, 1)
   assert.equal(seenHeaders.length, 1)
-  assert.equal(seenHeaders[0]?.authorization, 'Bearer ds-account-023')
+  assert.equal(seenHeaders[0]?.authorization, 'Bearer ds-account-expired')
   assert.ok(fallbackRes.sources.length >= 1)
+
+  // After signing back in, the same native endpoint must work immediately without a 30-minute cooldown.
+  tokenState = 'fresh'
+  const afterResign = await provider401.search({ query: 'hello', maxResults: 3 })
+  assert.equal(seenHeaders.length, 2)
+  assert.equal(afterResign.sources[0]?.url, 'https://example.com/resigned')
 
   // Revocation during sign-out must NOT cache a 30-minute denied cooldown on the endpoint:
   // after signing back in, the next search must immediately succeed natively on the same endpoint.
