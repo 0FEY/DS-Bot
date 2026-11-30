@@ -698,6 +698,65 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     ctx.dispose()
   })
 
+  it('startup queues continuations for interrupted chats and tasks without replaying stopped turns or uncertain tools', async () => {
+    const disposed = { kind: 'aborted', reason: { kind: 'disposed' } }
+    const userTurn = (reason, steps = []) => [
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'user/message', data: { source: { kind: 'user' } } },
+      ...steps,
+      ...(reason === undefined ? [] : [{ type: 'turn/end', data: { turn: 1, reason } }]),
+    ]
+    const history = new Map([
+      ['chat', userTurn(undefined)],
+      ['stopped', userTurn({ kind: 'aborted', reason: { kind: 'user' } })],
+      ['uncertain', userTurn(disposed, [{ type: 'tool/call', data: { callId: 'write', name: 'write_file' } }])],
+      ['task', [
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'user/message', data: { source: { kind: SOURCE_KIND, idempotencyKey: 'task-open' } } },
+        { type: 'turn/end', data: { turn: 1, reason: disposed } },
+      ]],
+    ])
+    const ctx = makeFakeCtx({ sessionEvents: history })
+    ctx.sessionController.page = async () => ({ records: [], hasMore: false })
+    const bots = Object.fromEntries(['chat', 'stopped', 'uncertain'].map(id => [id, { id, sessionId: id }]))
+    const rt = {
+      ctx,
+      home: makeHome(),
+      state: { bots, rooms: {} },
+      load: async () => {},
+      readOnly: () => undefined,
+      chatOf: id => bots[id]?.sessionId,
+      async *eventsBackwards(id) { yield* [...history.get(id)].reverse() },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+    installResume(rt)
+    rt.kickScheduler = async () => {}
+    const db = rt.coordDb
+    for (const botId of Object.keys(bots)) {
+      db.ensureForegroundWork({ botId, sessionId: botId })
+      db.noteForegroundTurn(botId, botId, 1)
+    }
+    const { work: task } = db.createWork({ kind: 'task', botId: 'chat', sessionId: 'task' })
+    db.recordDirectDeliveryAttempt({ workId: task.workId, sessionId: 'task', idempotencyKey: 'task-open' })
+
+    await rt.adoptLiveWork()
+    await rt.adoptLiveWork()
+
+    for (const work of [db.getForegroundWork('chat'), db.getWork(task.workId)]) {
+      assert.equal(work.status, 'queued')
+      const inbox = db.listInbox(work.workId, { unreadOnly: true })
+      assert.equal(inbox.length, 1)
+      assert.equal(inbox[0].payload.role, 'resume')
+      assert.match(inbox[0].payload.text, /last turn stopped before it finished/)
+    }
+    for (const id of ['stopped', 'uncertain']) {
+      assert.equal(db.getForegroundWork(id).status, 'idle')
+    }
+    assert.equal(db.getForegroundWork('chat').meta?.directTurn, undefined)
+    ctx.dispose()
+  })
+
   it('B2a adoptLiveWork wakes parked queued delivery without duplicating and settles on turn/ended (native & fallback)', async () => {
     // 1. Native D2 mode (`agent.send` with `idempotencyKey`)
     {
