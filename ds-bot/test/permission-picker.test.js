@@ -252,3 +252,12 @@ test('repick still lets the shown preset be picked again', async () => {
   picker.requests[0].resolve(true)
   await picker.flush()
 })
+
+test('a settled pick whose saved value never updates rolls back instead of staying stuck', async () => {
+  const picker = mountPicker({ catalog: { options: OPTIONS }, saved: 'workspace-write' })
+  picker.press('danger-full-access')
+  assert.equal(picker.pressed(), 'danger-full-access')
+  picker.requests[0].resolve(undefined)
+  await picker.flush()
+  assert.equal(picker.pressed(), 'workspace-write')
+})

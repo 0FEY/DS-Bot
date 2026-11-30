@@ -158,3 +158,54 @@ test('a role label over 24 characters is refused with its limit, and nothing cha
   assert.equal(await tool('update_bot', { bot: 'Writer', role: `  ${'x'.repeat(24)}  ` }, 'm1'), 'Updated Writer.')
   assert.equal(state().bots.b2.role, 'x'.repeat(24))
 })
+
+test('updating Bot permission to danger-full-access applies to chat, tasks, groups and reports live sessionPermission', async (t) => {
+  const team = JSON.parse(JSON.stringify(TEAM))
+  team.bots.b3.tasks = [{ id: 't1', sessionId: 'b3-task', status: 'running', segments: [] }]
+  const { ctx, call, state, stop } = start(team)
+  t.after(stop)
+  const sessionPresets = new Map([['b3', 'workspace-write'], ['b3-task', 'workspace-write'], ['g3', 'workspace-write']])
+  const flushed = []
+  const agents = new Map([
+    ['b3', { id: 'b3', status: 'idle', session: { id: 'b3', seq: 1, header: {} }, followup: () => {} }],
+    ['b3-task', { id: 'b3-task', status: 'running', session: { id: 'b3-task', seq: 1, header: {} }, followup: () => {} }],
+    ['g3', { id: 'g3', status: 'idle', session: { id: 'g3', seq: 1, header: {} }, followup: () => {} }],
+  ])
+  ctx.agents = agents
+  ctx.sessions.flush = async (session) => { flushed.push(session.id) }
+  ctx.sessionController.resolveAgent = async sessionId => ({ agent: agents.get(sessionId) ?? { id: sessionId, status: 'idle', session: { id: sessionId, seq: 1, header: {} }, followup: () => {} } })
+  const permService = {
+    catalog: () => ({
+      defaultPreset: 'danger-full-access',
+      options: [{ value: 'read-only' }, { value: 'workspace-write' }, { value: 'danger-full-access' }],
+    }),
+    resolve: name => {
+      if (!['read-only', 'workspace-write', 'danger-full-access'].includes(name)) throw new Error(`unknown preset "${name}"`)
+      return { sandbox: name, approval: name === 'danger-full-access' ? 'never' : 'ask' }
+    },
+    current: session => sessionPresets.get(session.id),
+    set: (session, name) => { sessionPresets.set(session.id, name) },
+  }
+  const origGet = ctx.get
+  ctx.get = name => (name === 'permissionPresets' ? permService : name === 'agents' ? agents : origGet?.(name))
+
+  const beforeState = await call('state', {})
+  assert.equal(beforeState.ok, true)
+  const beforeBot = beforeState.value.bots.find(entry => entry.id === 'b3')
+  assert.equal(beforeBot.permission, undefined)
+  assert.equal(beforeBot.sessionPermission, 'workspace-write')
+
+  flushed.length = 0
+  const updated = await call('update-bot', { id: 'b3', permission: 'danger-full-access' })
+  assert.equal(updated.ok, true)
+  assert.equal(state().bots.b3.permission, 'danger-full-access')
+  assert.equal(sessionPresets.get('b3'), 'danger-full-access')
+  assert.equal(sessionPresets.get('b3-task'), 'danger-full-access')
+  assert.equal(sessionPresets.get('g3'), 'danger-full-access')
+  assert.deepEqual(flushed.sort(), ['b3', 'b3-task', 'g3'])
+
+  const rejected = await call('update-bot', { id: 'b3', permission: 'auto' })
+  assert.equal(rejected.ok, false)
+  assert.match(rejected.error.message, /one Session only/)
+  assert.equal(state().bots.b3.permission, 'danger-full-access')
+})

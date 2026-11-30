@@ -19,6 +19,7 @@ import { ChatBackgroundSection } from './appearance-page.js'
 import { t } from './i18n.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { ApprovalSettings } from './approval-settings.js'
+import { PermissionPicker } from './permission-picker.js'
 
 const capitalize = word => word[0].toUpperCase() + word.slice(1)
 
@@ -234,7 +235,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
   const inGroup = (roster.rooms ?? []).some(room => room.members?.includes(bot.id))
   const privateHint = t('Other Bots cannot read its folder, memory or chats, and you approve what it shares with them.')
   const privacyHint = bot.private === true ? privateHint : isMainBot ? t('A Main Bot cannot be private.') : inGroup ? t('Leave its group chats before making it private.') : !bot.workDir ? t('Choose a working folder of its own first.') : bot.extraDirs?.length ? t('Remove its extra folders first.') : privateHint
-  const save = patch => (readOnly ? undefined : run(actions.updateBot(bot.id, patch)))
+  const save = patch => (readOnly ? false : run(actions.updateBot(bot.id, patch)))
   // The Agent preset saves on its own, and the picker waits for it: two preset
   // saves in a row could land out of order.
   const savePreset = (id) => {
@@ -279,6 +280,17 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
         h(FolderMenu, { value: bot.workDir, actions, run, disabled: readOnly, onPick: workDir => save({ workDir }) })),
       // A private Bot works in its own folder only; a local agent keeps its own file permissions.
       bot.private === true || bot.engine !== undefined ? null : h(ExtraFolders, { value: bot.extraDirs, actions, run, disabled: readOnly, onSave: extraDirs => save({ extraDirs }) })),
+    roster.permissions?.options?.length ? h(Card, { title: t('Permissions') },
+      h('div', { className: 'bt-set-row bt-bs-row' },
+        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Permissions'))),
+        h(PermissionPicker, {
+          key: bot.id,
+          catalog: roster.permissions,
+          saved: bot.permission ?? bot.sessionPermission ?? roster.permissions.defaultPreset,
+          repick: bot.permission === undefined,
+          disabled: readOnly,
+          onPick: permission => save({ permission }),
+        }))) : null,
     h(ApprovalSettings, { target: bot, roster, Card }),
     h(Card, { title: t('Privacy') },
       h(SwitchRow, {

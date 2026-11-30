@@ -34,7 +34,7 @@ function GroupPermission({ room, catalog, update, disabled = false }) {
       onChange: on => update({ permission: on ? catalog.defaultPreset ?? catalog.options[0].value : null }),
     }),
     shared ? h('div', { className: 'bt-set-row bt-bs-row bt-bs-stack bt-gs-perm bt-veil' },
-      h(PermissionPicker, { catalog, saved: room.permission, wide: true, disabled, onPick: permission => update({ permission }) })) : null)
+      h(PermissionPicker, { key: room.id, catalog, saved: room.permission, wide: true, disabled, onPick: permission => update({ permission }) })) : null)
 }
 
 // A group's shared to-do list, shown in its details: every member sees the same items,
@@ -84,7 +84,7 @@ export function GroupSettingsForm({ room, roster, actions, run, onDeleted }) {
   const admin = roster.byId[room.admin]
   const mode = shownMode(room, roster)
   const modeHint = ROOM_MODES.find(([id]) => id === mode)?.[2] ?? ''
-  const update = patch => (readOnly ? undefined : run(actions.updateRoom(room.id, patch)))
+  const update = patch => (readOnly ? false : run(actions.updateRoom(room.id, patch)))
   const openBot = (id) => { actions.closeSettings(); actions.openSession(id) }
   const remove = () => {
     if (readOnly) return

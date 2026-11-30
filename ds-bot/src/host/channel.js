@@ -134,9 +134,9 @@ export function install(rt) {
   }
   const ok = value => ({ ok: true, value })
   const fail = (message, code = 'bot/error', details = {}) => ({ ok: false, error: { code, message, details } })
-  // Models come from DSH, not state.json, so a provider added on the Models pages of Settings
-  // changes the view without a new revision.
-  const modelsKey = () => `${rt.cachedCatalog().map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${rt.cachedDefault() ?? ''}`
+  // Models and the default permission preset come from DSH, not state.json, so a change
+  // in DSH settings updates the view without a new team revision.
+  const modelsKey = () => `${rt.cachedCatalog().map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${rt.cachedDefault() ?? ''}|${rt.permissionCatalog?.()?.defaultPreset ?? ''}`
   const publicCards = cards => Object.fromEntries(Object.entries(cards ?? {}).map(([sessionId, { imOrigin, ...card }]) => [sessionId, card]))
 
   // Secondary (read-only) windows read coordination.sqlite directly in readonly mode
@@ -320,8 +320,10 @@ export function install(rt) {
     bots: Object.values(state.bots).map(({ segments, kickoff, agentPresetDefault, agentPresetDefaultPending, tasks: _rawTasks, ...bot }) => {
       const partId = rt.chatOf(bot.id)
       const botTasks = readOnlyTasksForBot(state.bots[bot.id])
+      const sessionPermission = bot.permission === undefined ? rt.sessionPermissionOf?.(partId) : undefined
       return {
         ...bot, sessionId: partId, parts: (segments ?? []).map(segment => segment.sessionId),
+        ...(sessionPermission !== undefined ? { sessionPermission } : {}),
         ...(botTasks.length > 0 ? { tasks: botTasks } : {}),
         ...(kickoff ? { waiting: true } : {}),
         // `engine` is the Bot's local-agent route, present only on abots.

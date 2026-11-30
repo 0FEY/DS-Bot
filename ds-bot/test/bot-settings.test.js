@@ -243,3 +243,41 @@ test('CharacterGrid stays a flat 20-button grid for legacy and aliased Bot shape
   const afterUnregister = walk(CharacterGrid({ look: { shape: 'ring', color: 'blue' }, onShape() {}, onColor() {} })).filter(node => node.props?.className === 'bt-shape')
   assert.equal(afterUnregister.length, 20)
 })
+
+test('BotSettingsForm includes Permissions picker showing live sessionPermission and saving updates', () => {
+  const writes = []
+  const actions = { updateBot: (id, patch) => { writes.push([id, patch]); return true } }
+  const permissions = {
+    defaultPreset: 'danger-full-access',
+    options: [
+      { value: 'read-only', name: 'Read only' },
+      { value: 'workspace-write', name: 'Workspace' },
+      { value: 'danger-full-access', name: 'Full access' },
+    ],
+  }
+  const roster = { mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false, permissions }
+  const nodes = walk(BotSettingsForm({
+    bot: { ...bot, sessionPermission: 'workspace-write' },
+    roster,
+    actions,
+    run: value => value,
+  }))
+  const picker = nodes.find(node => typeof node.type === 'function' && node.type.name === 'PermissionPicker')
+  assert.ok(picker, 'BotSettingsForm mounts PermissionPicker when permissions catalog is available')
+  assert.equal(picker.props.saved, 'workspace-write', 'shows actual live sessionPermission when bot.permission is unset')
+  assert.equal(picker.props.repick, true)
+  assert.equal(picker.props.disabled, false)
+  assert.equal(picker.props.onPick('danger-full-access'), true)
+  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['b', { permission: 'danger-full-access' }]])
+
+  const roNodes = walk(BotSettingsForm({
+    bot: { ...bot, permission: 'workspace-write' },
+    roster: { ...roster, readOnly: 'Read-only window' },
+    actions,
+    run: value => value,
+  }))
+  const roPicker = roNodes.find(node => typeof node.type === 'function' && node.type.name === 'PermissionPicker')
+  assert.equal(roPicker.props.disabled, true)
+  assert.equal(roPicker.props.onPick('danger-full-access'), false)
+  assert.equal(writes.length, 1)
+})

@@ -27,14 +27,20 @@ export function install(rt) {
 
   const roomOfSession = sessionId => rt.roomOf(rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId)
   const stagedSessions = new WeakMap()
+  const flushSession = (session) => {
+    if (session === undefined || typeof ctx.sessions?.flush !== 'function') return Promise.resolve()
+    return Promise.resolve(ctx.sessions.flush(session)).catch(() => {})
+  }
 
   // `name` may be a function: it is read once the agent resolves, so a change asked
   // for while the resolve ran wins over the one still being applied.
   async function preparePreset(sessionId, name, restartCli) {
     const agent = await rt.resolveAgent(sessionId)
     if (restartCli && (typeof name === 'function' ? name() : name)) await rt.closeLocalAgentSession?.(sessionId, 'the permission mode changed')
-    return (wanted = typeof name === 'function' ? name() : name, clearPolicy = true) =>
+    const write = (wanted = typeof name === 'function' ? name() : name, clearPolicy = true) =>
       writePreset(agent, sessionId, wanted, clearPolicy)
+    write.session = agent.session
+    return write
   }
 
   function writePreset(agent, sessionId, wanted, clearPolicy) {
@@ -50,7 +56,10 @@ export function install(rt) {
   }
 
   async function setPreset(sessionId, name, restartCli = false) {
-    return (await preparePreset(sessionId, name, restartCli))()
+    const write = await preparePreset(sessionId, name, restartCli)
+    const applied = write()
+    if (applied) await flushSession(write.session)
+    return applied
   }
 
   // Sets the preset on one of the Bot's Sessions: its group's there, else its own; a Bot
@@ -172,13 +181,16 @@ export function install(rt) {
         bot.permission = wanted
         request.applied = wanted
         request.seq = mine
-        return Promise.all([...current.keys()].map(async id => {
-          try {
-            await rt.closeLocalAgentSession?.(id, 'the permission mode changed')
-          } catch (error) {
-            rt.warn('ds-bot: local Session for %s not restarted: %s', bot.name, error)
-          }
-        }))
+        return Promise.all([
+          ...applied.map(({ write }) => flushSession(write.session)),
+          ...[...current.keys()].map(async id => {
+            try {
+              await rt.closeLocalAgentSession?.(id, 'the permission mode changed')
+            } catch (error) {
+              rt.warn('ds-bot: local Session for %s not restarted: %s', bot.name, error)
+            }
+          }),
+        ])
       }
       const dispose = () => {
         if (--starting.edits === 0) stagedSessions.delete(bot)
@@ -290,6 +302,81 @@ export function install(rt) {
     return true
   }
 
+  function directOwnerOf(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return undefined
+    const group = rt.groupOwners?.get?.(sessionId)
+    const task = rt.taskOwners?.get?.(sessionId)
+    const botId = group?.botId ?? task?.botId ?? rt.chatOwners?.get?.(sessionId)
+    const bot = botId === undefined ? undefined : rt.botOf?.(botId)
+    if (bot === undefined) return undefined
+    return { id: sessionId, bot, room: rt.roomOf?.(group?.roomId ?? task?.roomId) }
+  }
+
+  // Reconciles a directly owned Bot/task/group Session if its live DSH preset or
+  // sandbox/approval knobs drifted from `room.permission ?? bot.permission` (e.g.
+  // after a transient apply failure, cold reload, or un-flushed crash). Delegated
+  // subagent children are excluded so narrower child sandboxes are never widened.
+  function syncSessionPermission(agent) {
+    const session = agent?.session
+    const sessionId = session?.id ?? agent?.id
+    if (session === undefined || typeof sessionId !== 'string') return false
+    const owner = directOwnerOf(sessionId)
+    if (owner === undefined) return false
+    const wanted = owner.room?.permission ?? owner.bot.permission
+    if (!wanted || wanted === 'review') return false
+    const service = presets()
+    if (service === undefined) return false
+    let spec
+    try {
+      spec = service.resolve(wanted)
+    } catch {
+      return false
+    }
+    let currentPreset
+    if (typeof service.current === 'function') {
+      try { currentPreset = service.current(session) } catch { currentPreset = undefined }
+    }
+    let currentSandbox
+    const sandboxPolicy = ctx.get?.('sandboxPolicy')
+    if (typeof sandboxPolicy?.resolve === 'function') {
+      try { currentSandbox = sandboxPolicy.resolve({ session })?.mode } catch { currentSandbox = undefined }
+    }
+    let currentApproval
+    const approval = ctx.get?.('approval')
+    if (typeof approval?.effectivePolicy === 'function') {
+      try { currentApproval = approval.effectivePolicy(session) } catch { currentApproval = undefined }
+    } else if (typeof approval?.overrideOf === 'function') {
+      try { currentApproval = approval.overrideOf(session) } catch { currentApproval = undefined }
+    }
+    const drifted = (currentPreset !== undefined && currentPreset !== wanted)
+      || (spec?.sandbox !== undefined && currentSandbox !== undefined && currentSandbox !== spec.sandbox)
+      || (spec?.approval !== undefined && currentApproval !== undefined && currentApproval !== spec.approval)
+    if (!drifted) return false
+    try {
+      writePreset(agent, sessionId, wanted, true)
+      void flushSession(session)
+      return true
+    } catch (error) {
+      rt.warn('ds-bot: permission sync for %s failed: %s', owner.bot.name ?? sessionId, error)
+      return false
+    }
+  }
+
+  // Reads the effective DSH preset of an already-loaded Session without waking cold Agents.
+  function sessionPermissionOf(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return undefined
+    const service = presets()
+    if (service === undefined || typeof service.current !== 'function') return undefined
+    const session = ctx.get?.('agents')?.get?.(sessionId)?.session ?? ctx.sessions?.get?.(sessionId)
+    if (session === undefined) return undefined
+    try {
+      const value = service.current(session)
+      return typeof value === 'string' && value !== '' && value !== 'custom' ? value : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   async function applyReviewPolicy(agent) {
     const approval = ctx.get?.('approval')
     if (!approval || !rt.state) return
@@ -332,7 +419,15 @@ export function install(rt) {
       delete saved[sessionId]
     }
   }
+  ctx.on?.('agent/created', ({ agent } = {}) => {
+    if (agent !== undefined) syncSessionPermission(agent)
+  })
+  ctx.on?.('agent/pre-step', async (payload, next) => {
+    if (payload?.agent !== undefined) syncSessionPermission(payload.agent)
+    return next()
+  }, { prepend: true })
   ctx.on?.('tools/pre-execute', async (exec, next) => {
+    if (exec?.agent !== undefined) syncSessionPermission(exec.agent)
     await applyReviewPolicy(exec.agent)
     return next()
   }, { prepend: true })
@@ -340,5 +435,5 @@ export function install(rt) {
   const forgetBotPermissions = botId => requests.delete(botId)
 
   const prepareBotPermission = (bot, name) => setPermission(bot, name, true)
-  Object.assign(rt, { permissionCatalog, applyPermission, setPermission, prepareBotPermission, cleanRoomPermission, setRoomPermission, forgetBotPermissions, applyReviewPolicy })
+  Object.assign(rt, { permissionCatalog, applyPermission, setPermission, prepareBotPermission, cleanRoomPermission, setRoomPermission, forgetBotPermissions, applyReviewPolicy, syncSessionPermission, sessionPermissionOf })
 }

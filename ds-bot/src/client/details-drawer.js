@@ -33,10 +33,19 @@ const EMPTY_TABS = { ids: [], active: null }
 function PermissionRow({ bot, roster, actions, run }) {
   const catalog = roster.permissions
   if (!catalog?.options?.length) return null
+  const readOnly = Boolean(roster?.readOnly)
   return h('div', { className: 'bt-drawer-permission' },
     h('div', { className: 'bt-section-title' }, t('Permissions')),
     // A Bot without its own preset may run on another one set in DSH, so its first pick always applies.
-    h(PermissionPicker, { catalog, saved: bot.permission ?? catalog.defaultPreset, repick: bot.permission === undefined, wide: true, onPick: permission => run(actions.updateBot(bot.id, { permission })) }))
+    h(PermissionPicker, {
+      key: bot.id,
+      catalog,
+      saved: bot.permission ?? bot.sessionPermission ?? catalog.defaultPreset,
+      repick: bot.permission === undefined,
+      wide: true,
+      disabled: readOnly,
+      onPick: permission => (readOnly ? false : run(actions.updateBot(bot.id, { permission }))),
+    }))
 }
 
 // The current part's turns, speed, cache hits and context, refreshed when a turn starts or ends.

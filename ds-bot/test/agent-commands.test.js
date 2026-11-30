@@ -31,7 +31,7 @@ function world({ config = {} } = {}) {
       const rawInput = at === -1 ? '' : line.slice(at)
       const definition = effective(agent.session.id).get(name)
       if (definition === undefined) return undefined
-      return { result: await definition.handler({ rawInput }) }
+      return { result: await definition.handler({ agent, rawInput }) }
     },
   }
   // The child context a plugin mounted under an agent's context gets. The shield reads
@@ -224,4 +224,93 @@ test('unloading the plugin lifts commands from agents that stay alive', async ()
   assert.equal(w.service.find(a, 'plan').description, 'global plan')
   for (const saved of w.rt.saved) saved()
   assert.equal((await w.service.execute(a, '/plan')).result.kind, 'success')
+})
+
+test('/permission in a Bot chat routes through updateBot instead of rebounding', async () => {
+  const w = world()
+  const updates = []
+  const bot = { id: 'a', name: 'Ada', permission: undefined }
+  w.rt.state = { bots: { a: bot }, rooms: {} }
+  w.rt.botOf = id => (id === 'a' ? bot : undefined)
+  w.rt.chatOf = id => id
+  w.rt.permissionCatalog = () => ({
+    defaultPreset: 'workspace-write',
+    options: [{ value: 'read-only' }, { value: 'workspace-write' }, { value: 'danger-full-access' }],
+  })
+  w.rt.updateBot = async (id, patch) => {
+    if (patch.permission === 'auto') throw new Error('Auto review applies to one Session only and cannot be a Bot\'s permission')
+    updates.push([id, patch])
+    bot.permission = patch.permission
+    return bot
+  }
+  install(w.rt)
+  w.rt.chatOwners.set('a', 'a')
+  w.registerGlobal('permission')
+  w.registerGlobal('plan')
+  const a = w.agent('a')
+  w.emit('agent/created', { agent: a })
+
+  assert.equal(w.service.find(a, 'permission').description, 'Switch this Bot’s permission preset')
+  assert.match(w.service.find(a, 'plan').description, /Not available/)
+
+  const query = await w.service.execute(a, '/permission')
+  assert.equal(query.result.kind, 'success')
+  assert.match(query.result.text, /workspace-write/)
+
+  const switched = await w.service.execute(a, '/permission danger-full-access')
+  assert.equal(switched.result.kind, 'success')
+  assert.equal(switched.result.text, 'preset danger-full-access')
+  assert.equal(bot.permission, 'danger-full-access')
+  assert.deepEqual(updates, [['a', { permission: 'danger-full-access' }]])
+  assert.equal(w.runs(), 0, 'DSH raw /permission handler did not run directly')
+
+  const rejected = await w.service.execute(a, '/permission auto')
+  assert.equal(rejected.result.kind, 'error')
+  assert.match(rejected.result.text, /one Session only/)
+  assert.equal(bot.permission, 'danger-full-access')
+
+  w.rt.readOnly = () => 'This window is read-only'
+  const readOnly = await w.service.execute(a, '/permission read-only')
+  assert.equal(readOnly.result.kind, 'error')
+  assert.match(readOnly.result.text, /read-only/)
+  assert.equal(bot.permission, 'danger-full-access')
+})
+
+test('/permission in a group chat updates room permission and blocks overridden group tasks cleanly', async () => {
+  const w = world()
+  const roomUpdates = []
+  const relayWrites = []
+  const bot = { id: 'b1', name: 'Ada' }
+  const room = { id: 'r1', name: 'Ops', permission: undefined }
+  w.rt.state = { bots: { b1: bot }, rooms: { r1: room } }
+  w.rt.botOf = id => (id === 'b1' ? bot : undefined)
+  w.rt.rooms.set('r1', room)
+  w.rt.taskOwners = new Map([['t1', { botId: 'b1', roomId: 'r1', taskId: 'task-1' }]])
+  w.rt.chatOwners.set('t1', 'b1')
+  w.rt.setPermission = async () => {}
+  w.rt.updateRoom = async (id, patch) => {
+    roomUpdates.push([id, patch])
+    room.permission = patch.permission
+    return { room }
+  }
+  const origGet = w.ctx.get
+  w.ctx.get = name => (name === 'permissionPresets'
+    ? { set: (session, preset) => relayWrites.push([session.id, preset]) }
+    : origGet(name))
+  install(w.rt)
+  w.registerGlobal('permission')
+  const roomAgent = w.agent('r1')
+  const taskAgent = w.agent('t1')
+  w.emit('agent/created', { agent: roomAgent })
+  w.emit('agent/created', { agent: taskAgent })
+
+  const groupResult = await w.service.execute(roomAgent, '/permission danger-full-access')
+  assert.equal(groupResult.result.kind, 'success')
+  assert.equal(room.permission, 'danger-full-access')
+  assert.deepEqual(roomUpdates, [['r1', { permission: 'danger-full-access' }]])
+  assert.deepEqual(relayWrites, [['r1', 'danger-full-access']])
+
+  const taskResult = await w.service.execute(taskAgent, '/permission read-only')
+  assert.equal(taskResult.result.kind, 'error')
+  assert.match(taskResult.result.text, /Group "Ops" enforces "danger-full-access"/)
 })

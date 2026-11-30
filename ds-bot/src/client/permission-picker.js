@@ -57,6 +57,11 @@ export function PermissionPicker({ catalog, saved, onPick, repick = false, wide 
   // (newer ones overwrite it), so a request that settles cannot clear or reorder a
   // pick made after it; two saves never land out of order on the server.
   const flight = useRef({ value: undefined, latest: undefined })
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   useEffect(() => {
     const flying = flight.current.value
     if (pending === saved && (flying === undefined || flying === pending)) setPending(null)
@@ -65,11 +70,12 @@ export function PermissionPicker({ catalog, saved, onPick, repick = false, wide 
   const send = (value) => {
     flight.current.value = value
     void Promise.resolve(onPick(value)).then(done => done !== false, () => false).then((ok) => {
+      if (!mounted.current) return
       const wanted = flight.current.latest
       flight.current.latest = undefined
       if (wanted !== undefined && !(wanted === value && ok)) { send(wanted); return }
       flight.current.value = undefined
-      if (!ok) setPending(null)
+      setPending(null)
     })
   }
   const current = pending ?? saved

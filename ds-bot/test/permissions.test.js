@@ -247,3 +247,74 @@ test('a stricter preset reaches active background tasks too', async () => {
   assert.equal(bot.permission, 'workspace-write')
   assert.deepEqual(writes, ['b1-chat=workspace-write', 'b1-task=workspace-write', 'b1-group=workspace-write'])
 })
+
+test('permission updates flush modified sessions and syncSessionPermission heals drifted sessions', async () => {
+  const flushed = []
+  const sessionPresets = new Map([
+    ['b1-chat', 'workspace-write'],
+    ['b1-task', 'workspace-write'],
+    ['b1-group', 'workspace-write'],
+    ['sub-child', 'read-only'],
+  ])
+  const listeners = new Map()
+  const agents = new Map([
+    ['b1-chat', { id: 'b1-chat', session: { id: 'b1-chat', header: {} } }],
+    ['b1-task', { id: 'b1-task', session: { id: 'b1-task', header: {} } }],
+    ['b1-group', { id: 'b1-group', session: { id: 'b1-group', header: {} } }],
+    ['sub-child', { id: 'sub-child', session: { id: 'sub-child', header: { parentSession: 'b1-chat', origin: 'subagent' } } }],
+  ])
+  const service = {
+    catalog: () => ({ options: [{ value: 'read-only' }, { value: 'workspace-write' }, { value: 'danger-full-access' }], defaultOptions: [], defaultPreset: 'workspace-write' }),
+    resolve: name => ({ sandbox: name, approval: name === 'danger-full-access' ? 'never' : 'ask' }),
+    current: session => sessionPresets.get(session.id),
+    set: (session, name) => { sessionPresets.set(session.id, name) },
+  }
+  const bot = { id: 'b1', name: 'Ada', permission: 'danger-full-access', tasks: [{ id: 't1', sessionId: 'b1-task', status: 'running' }] }
+  const room = { id: 'r1', name: 'Ops', sessions: { b1: 'b1-group' } }
+  const ctx = {
+    get: name => (name === 'permissionPresets' ? service : name === 'agents' ? agents : undefined),
+    sessions: { flush: async session => { flushed.push(session.id) } },
+    on: (event, fn) => { listeners.set(event, [...(listeners.get(event) ?? []), fn]) },
+  }
+  const rt = {
+    ctx,
+    chatOf: () => 'b1-chat',
+    groupSessionsOf: () => ['b1-group'],
+    chatOwners: new Map([['b1-chat', 'b1'], ['b1-task', 'b1']]),
+    taskOwners: new Map([['b1-task', { botId: 'b1', taskId: 't1' }]]),
+    groupOwners: new Map([['b1-group', { botId: 'b1', roomId: 'r1' }]]),
+    roomOf: id => (id === 'r1' ? room : undefined),
+    botOf: id => (id === 'b1' ? bot : undefined),
+    resolveAgent: async id => agents.get(id),
+    warn() {},
+  }
+  install(rt)
+
+  // Reads the live session's actual preset without waking cold sessions.
+  assert.equal(rt.sessionPermissionOf('b1-chat'), 'workspace-write')
+  assert.equal(rt.sessionPermissionOf('cold-session'), undefined)
+
+  // agent/created reconciles a session that woke with stale workspace-write.
+  for (const fn of listeners.get('agent/created') ?? []) fn({ agent: agents.get('b1-chat') })
+  assert.equal(sessionPresets.get('b1-chat'), 'danger-full-access')
+
+  // agent/pre-step reconciles a drifted background task session before the model runs.
+  for (const fn of listeners.get('agent/pre-step') ?? []) await fn({ agent: agents.get('b1-task') }, async () => ({ kind: 'enter', messages: [] }))
+  assert.equal(sessionPresets.get('b1-task'), 'danger-full-access')
+
+  // tools/pre-execute reconciles a drifted group session before any tool executes.
+  for (const fn of listeners.get('tools/pre-execute') ?? []) await fn({ agent: agents.get('b1-group') }, async () => 'ok')
+  assert.equal(sessionPresets.get('b1-group'), 'danger-full-access')
+
+  // Delegated subagent children are never widened by parent sync.
+  for (const fn of listeners.get('tools/pre-execute') ?? []) await fn({ agent: agents.get('sub-child') }, async () => 'ok')
+  assert.equal(sessionPresets.get('sub-child'), 'read-only')
+
+  // Staged prepareBotPermission flushes every applied session on commit.
+  flushed.length = 0
+  const staged = await rt.prepareBotPermission(bot, 'read-only')
+  await staged.refresh()
+  await staged.apply()
+  staged.dispose()
+  assert.deepEqual(flushed.sort(), ['b1-chat', 'b1-group', 'b1-task'])
+})

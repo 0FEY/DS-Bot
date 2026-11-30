@@ -42,6 +42,83 @@ export function install(rt) {
   const rowCopy = sessionId => isGroup(sessionId)
     ? 'Not available in a group chat — use the group’s own controls'
     : 'Not available in a Bot chat — use the Bot’s own controls'
+  const canBridgePermission = () => typeof rt.updateBot === 'function' || typeof rt.setPermission === 'function'
+  const resolvePermissionTarget = (sessionId) => {
+    const room = rt.roomOf?.(sessionId)
+      ?? Object.values(rt.state?.rooms ?? {}).find(entry => rt.sessionOfRoom?.(entry) === sessionId)
+    if (room !== undefined) return { kind: 'room', room }
+    const taskOwner = rt.taskOwners?.get?.(sessionId)
+    const groupOwner = rt.groupOwners?.get?.(sessionId)
+    const ownerRoomId = taskOwner?.roomId ?? groupOwner?.roomId
+    if (ownerRoomId !== undefined) {
+      const ownerRoom = rt.roomOf?.(ownerRoomId)
+      if (ownerRoom?.permission !== undefined) return { kind: 'room-override', room: ownerRoom }
+    }
+    const botId = taskOwner?.botId ?? groupOwner?.botId ?? rt.chatOwners?.get?.(sessionId) ?? rt.selfOf?.(sessionId)
+      ?? Object.values(rt.state?.bots ?? {}).find(entry => rt.chatOf?.(entry.id) === sessionId)?.id
+    const bot = botId === undefined ? undefined : (rt.botOf?.(botId) ?? rt.state?.bots?.[botId])
+    if (bot !== undefined) return { kind: 'bot', bot }
+    return undefined
+  }
+  // Bridges DSH's `/permission` command (and native permission chip) in Bot and group
+  // chats into DS Bot's own Bot/group permission update so the choice persists to
+  // state.json and propagates across active chats, tasks, groups, and future parts
+  // instead of silently rebounding.
+  const handlePermissionCommand = async (sessionId, agent, rawInput) => {
+    const target = resolvePermissionTarget(sessionId)
+    if (target === undefined) return { kind: 'error', text: refusal(sessionId, 'permission') }
+    const name = String(rawInput ?? '').trim()
+    const catalog = rt.permissionCatalog?.()
+    if (name === '') {
+      const names = (catalog?.options ?? []).map(option => option.value)
+      const sessionPreset = () => {
+        if (agent?.session === undefined) return rt.sessionPermissionOf?.(sessionId)
+        try { return ctx.get?.('permissionPresets')?.current?.(agent.session) } catch { return undefined }
+      }
+      const current = target.kind === 'bot'
+        ? (target.bot.permission ?? sessionPreset() ?? catalog?.defaultPreset ?? 'unknown')
+        : target.kind === 'room-override'
+          ? target.room.permission
+          : (target.room.permission ?? 'per-member')
+      return { kind: 'success', text: `current preset ${current}${names.length > 0 ? ` (available: ${names.join(', ')})` : ''}` }
+    }
+    const readOnly = rt.readOnly?.()
+    if (readOnly !== undefined) return { kind: 'error', text: readOnly }
+    if (target.kind === 'room-override') {
+      return {
+        kind: 'error',
+        text: `Group "${target.room.name}" enforces "${target.room.permission}". Change the group's permission in group settings instead.`,
+      }
+    }
+    try {
+      if (target.kind === 'bot') {
+        if (typeof rt.updateBot === 'function') await rt.updateBot(target.bot.id, { permission: name })
+        else {
+          await rt.setPermission(target.bot, name)
+          await rt.save?.()
+        }
+        return { kind: 'success', text: `preset ${name}` }
+      }
+      if (typeof rt.updateRoom === 'function') await rt.updateRoom(target.room.id, { permission: name })
+      else if (typeof rt.setRoomPermission === 'function') {
+        await rt.setRoomPermission(target.room, name)
+        await rt.save?.()
+      } else {
+        return { kind: 'error', text: refusal(sessionId, 'permission') }
+      }
+      // Keep the group's own relay Session projection aligned so DSH's chip reflects the pick.
+      const presets = ctx.get?.('permissionPresets')
+      if (agent?.session !== undefined && presets !== undefined && name !== 'review') {
+        try {
+          presets.set(agent.session, name)
+          await ctx.sessions?.flush?.(agent.session)?.catch?.(() => {})
+        } catch { /* relay Session does not run tools */ }
+      }
+      return { kind: 'success', text: `preset ${name}` }
+    } catch (error) {
+      return { kind: 'error', text: error?.message ?? String(error) }
+    }
+  }
   // Session id → the shield mounted under that Session's agent.
   const shields = new Map()
   // Our own registrations notify `commands/change` too; skip the echo while applying.
@@ -62,17 +139,23 @@ export function install(rt) {
     // Lift first: `list(agent)` is the merged view, so only after our shadows are gone
     // does it answer what the host currently serves this agent.
     const definitions = commands.list(shield.agent)
+    const bridgePermission = canBridgePermission()
     for (const definition of definitions) {
       try {
+        const isPermission = definition.name === 'permission' && bridgePermission
         // Keep the host descriptor's identity and input hint: the client uses them to
         // claim a typed line with arguments and to keep the row's first-party face.
         // Dropping them would leave `/name args` as a plain prompt.
         const lift = commands.register({
           name: definition.name,
-          description: rowCopy(shield.sessionId),
+          description: isPermission
+            ? (isGroup(shield.sessionId) ? 'Switch this group’s permission preset' : 'Switch this Bot’s permission preset')
+            : rowCopy(shield.sessionId),
           ...(definition.definitionId === undefined ? {} : { definitionId: definition.definitionId }),
           ...(definition.input === undefined ? {} : { input: definition.input }),
-          handler: () => ({ kind: 'error', text: refusal(shield.sessionId, definition.name) }),
+          handler: isPermission
+            ? ({ agent, rawInput }) => handlePermissionCommand(shield.sessionId, agent, rawInput)
+            : () => ({ kind: 'error', text: refusal(shield.sessionId, definition.name) }),
         })
         if (typeof lift === 'function') shield.lifts.push(lift)
       } catch (error) {
