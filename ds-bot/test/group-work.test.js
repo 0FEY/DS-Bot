@@ -543,7 +543,7 @@ test('replies a post waits for are work handed on: the answer to the Bot that as
   assert.equal(waiting.activity.a, 'waiting')
   assert.deepEqual([waiting.work.waiting.a.bots, waiting.work.waiting.a.rooms, waiting.work.waiting.a.for], [[], ['r1'], ['c']])
   // The menu gives up the wait by its group's name.
-  assert.deepEqual(waiting.work.waiting.a.waits.map(item => [item.room, item.name, typeof item.id]), [['r1', 'Ops', 'string']])
+  assert.deepEqual(waiting.work.waiting.a.waits.map(item => [item.room, item.name, typeof item.id, typeof item.at]), [['r1', 'Ops', 'string', 'number']])
   const done = host.round('c1', host.takePost())
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
