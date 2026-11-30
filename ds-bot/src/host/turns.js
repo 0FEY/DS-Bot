@@ -1566,7 +1566,6 @@ export function install(rt) {
         }
         entry.lastText = fullText
         entry.lastTextBlock = texts.findLast(Boolean)
-        entry.lastReplyText = text
         entry.lastRoomParts = roomParts
         entry.lastCalled = called
         entry.step = called && text !== HANDOFF_ACK ? stripWrittenCalls(text) || undefined : undefined
@@ -1589,7 +1588,7 @@ export function install(rt) {
         const texts = entry.texts.slice(entry.shown)
         const wroteText = entry.texts.length > 0
         const shown = entry.shown > 0 || (info?.retried === true && promisedOpenings.delete(info.exchangeId))
-        const { lastText, lastTextBlock, lastReplyText, lastRoomParts, lastCalled } = entry
+        const { lastText, lastTextBlock, lastRoomParts, lastCalled } = entry
         const localRoom = entry.local === true && speaksInGroup(id, info)
         const usage = entry.usage
         const toolCount = entry.toolCount ?? 0
@@ -1629,7 +1628,6 @@ export function install(rt) {
         entry.calls = undefined
         entry.lastText = undefined
         entry.lastTextBlock = undefined
-        entry.lastReplyText = undefined
         entry.lastRoomParts = undefined
         entry.lastCalled = undefined
         entry.usage = undefined
@@ -1708,9 +1706,7 @@ export function install(rt) {
           }
         }
         if (owner !== undefined && info?.role === 'kickoff') rt.clearSentKickoff?.(owner)
-        const cleanClosing = !isSilentTurnText(lastReplyText) && !writesToolCall(lastReplyText)
-        const wroteCall = failure === undefined && reason?.kind === 'completed' && lastCalled !== true
-          && !cleanClosing && writesToolCall(lastText)
+        const wroteCall = failure === undefined && reason?.kind === 'completed' && lastCalled !== true && writesToolCall(lastText)
         const promisedOnly = !wroteCall && failure === undefined && reason?.kind === 'completed'
           && toolCount === 0 && lastCalled !== true && info?.role === 'room' && !info.resultRef
           && promisesWork(lastText) && !rt.callsRoomMember?.(id, info, lastText)
@@ -1726,14 +1722,10 @@ export function install(rt) {
               void rt.settleRoomReports?.(rt.groupOwners.get(id).roomId).catch(err => rt.warn('ds-bot: group report settle in %s failed: %s', id, err))
             }
           }
-          if (promisedOnly || held !== '') {
-            const pending = promisedOnly ? stripWrittenCalls(lastReplyText ?? '') : ''
-            const opening = carryRoomSteps ? lastRoomParts ?? []
-              : [rt.withRoomSteps?.(id, held, pending, { keepBatch: true }) ?? (pending || held)].filter(Boolean)
-            if (promisedOnly && (shown || opening.length > 0)) rememberStopped(promisedOpenings, info.exchangeId)
-            if (opening.length > 0) void rt.roomStepText?.(id, info, opening, !shown, { local: carryRoomSteps })?.catch(() => {})
-          }
           if (promisedOnly) {
+            const opening = carryRoomSteps ? lastRoomParts ?? [] : [stripWrittenCalls(lastText ?? '')].filter(Boolean)
+            if ((carryRoomSteps && shown) || opening.length > 0) rememberStopped(promisedOpenings, info.exchangeId)
+            if (opening.length > 0) void rt.roomStepText?.(id, info, opening, !shown, { local: carryRoomSteps })?.catch(() => {})
             roomWaiters.get(info.exchangeId)?.touch()
             void retryPromisedWork(id, info).catch(error => onRetryFailed('ds-bot: asking %s to run its promised work failed: %s', error))
           } else {

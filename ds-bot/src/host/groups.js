@@ -5102,7 +5102,7 @@ export function install(rt) {
     entry.last = Date.now()
     return entry.lines.splice(0).join('\n\n')
   }
-  rt.withRoomSteps = (sessionId, lines, reply, { keepBatch = false, local = false, info, lastTextBlock } = {}) => {
+  rt.withRoomSteps = (sessionId, lines, reply, { local = false, info, lastTextBlock } = {}) => {
     const entry = held.get(sessionId)
     const replay = local && info?.retried === true && entry?.key === stepKey(sessionId, info, true) ? entry.retryEchoes : undefined
     if (reply === '' && replay?.next?.length > 0 && replay.last !== entry.lastLine && lastTextBlock !== undefined) {
@@ -5114,7 +5114,7 @@ export function install(rt) {
     if (entry !== undefined) {
       entry.lastLine = undefined
       entry.posted = undefined
-      if (!keepBatch && entry.timer === undefined && entry.lines.length === 0) held.delete(sessionId)
+      if (entry.timer === undefined && entry.lines.length === 0) held.delete(sessionId)
     }
     if (lines === '') return repeated ? '' : reply
     if (isPass(reply) || repeated) return lines

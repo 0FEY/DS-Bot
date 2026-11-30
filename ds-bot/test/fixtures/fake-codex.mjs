@@ -257,7 +257,7 @@ function runTurn(thread, turnId, text, effort, images = []) {
     notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-1', type: 'reasoning', content: ['The build log is the best place to look.'] } })
     notice('item/completed', { threadId: thread.id, turnId, item: { id: 'written', type: 'agentMessage', text: 'Reading the log headers. <tool_call><function=read></function></tool_call>' } })
     notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-2', type: 'reasoning', content: ['The header explains the failure.'] } })
-    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: 'The logs show a port conflict.' } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: 'I checked the latest log.' } })
     thread.turn = undefined
     notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
     return

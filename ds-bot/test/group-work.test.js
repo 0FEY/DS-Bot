@@ -1733,7 +1733,7 @@ test('a Codex group turn retries a promise that was already shown before reasoni
   assert.deepEqual(writerText(host), ["I'll check the logs.", 'The logs show a port conflict.'])
 })
 
-test('a Codex group reply delivers buffered progress and a clean closing after a written call in progress', async (t) => {
+test('a Codex written-call retry keeps buffered progress but holds back the unverified closing answer', async (t) => {
   const provider = codexProvider
   const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
   const adapter = codexGroupAdapter(t)
@@ -1749,8 +1749,11 @@ test('a Codex group reply delivers buffered progress and a clean closing after a
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
 
   await settle(() => host.agentOf('gb').calls.length === 2 || result() !== undefined)
-  assert.equal(host.agentOf('gb').calls.length, 1, 'a tag in progress should not retry a clean reply')
-  assert.deepEqual(writerText(host), ['I found the build logs.', 'Reading the log headers.\n\nThe logs show a port conflict.'])
+  assert.equal(host.agentOf('gb').calls.length, 2, 'a closing answer does not execute a written call')
+  assert.match(text(host.begin('gb')), /wrote a tool call as plain text/)
+  host.finish('gb', 'The logs show a port conflict.')
+  await settle(() => result() !== undefined)
+  assert.deepEqual(writerText(host).join('\n\n'), 'I found the build logs.\n\nReading the log headers.\n\nThe logs show a port conflict.')
 })
 
 for (const priorCommand of [false, true]) test(priorCommand
@@ -1799,7 +1802,8 @@ for (const tool of [undefined, 'read']) {
           const update = `Checking the logs.${written === undefined ? '' : ` <tool_call><function=${written}></function></tool_call>`}`
           const content = [{ type: 'text', text: update }, { type: 'reasoning', text: 'Check the results.' }]
           if (progress) rt.noteLocalAgentEvent('gb', { type: 'text-block', index: 0, text: update })
-          if (ending !== 'reasoning') content.push({ type: 'text', text: ending === 'pass' ? '[PASS]' : 'The logs show a port conflict.' })
+          const closing = 'I checked the latest log.'
+          if (ending !== 'reasoning') content.push({ type: 'text', text: ending === 'pass' ? '[PASS]' : closing })
           host.emit('gb', 'assistant/message', { message: { content } })
           host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
 
@@ -1809,12 +1813,45 @@ for (const tool of [undefined, 'read']) {
             assert.match(text(host.begin('gb')), /wrote a tool call as plain text/)
             host.finish('gb', 'The logs show a port conflict.')
             await settle(() => result() !== undefined)
+            assert.ok(writerText(host).includes('The logs show a port conflict.'))
+            assert.ok(writerText(host).every(line => !line.includes(closing)))
           }
-          // Keep a clean closing answer when only an earlier progress block contained the written call.
-          assert.equal(retried, written !== undefined && !(progress && ending === 'answer'))
+          assert.equal(retried, written !== undefined)
         })
       }
     }
+  }
+}
+
+for (const buffered of [false, true]) {
+  for (const repeated of [false, true]) {
+    test(`Native retry progress: buffered=${buffered}, repeated=${repeated}`, async (t) => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 100000 })
+      const host = await start(t)
+      const result = host.round('native-retry-progress', host.say('@Writer check the logs'))
+      await settle(() => host.agentOf('gb').calls.length === 1)
+      host.begin('gb')
+      const first = 'I found the build logs.'
+      const update = 'Reading the log headers.'
+      step(host, 'gb', first, 'read-1', 'read')
+      host.emit('gb', 'tool/result', { callId: 'read-1' })
+      if (buffered) {
+        step(host, 'gb', update, 'read-2', 'read')
+        host.emit('gb', 'tool/result', { callId: 'read-2' })
+      }
+      assert.deepEqual((await progress(host)).replies.map(reply => reply.text), [first])
+      host.finish('gb', '<tool_call><function=read></function></tool_call>')
+      await settle(() => host.agentOf('gb').calls.length === 2)
+      assert.match(text(host.begin('gb')), /wrote a tool call as plain text/)
+      if (repeated) {
+        step(host, 'gb', update, 'read-3', 'read')
+        host.emit('gb', 'tool/result', { callId: 'read-3' })
+      }
+      const closing = 'The logs show a port conflict.'
+      host.finish('gb', closing)
+      await settle(() => result() !== undefined)
+      assert.deepEqual(writerText(host), repeated ? [first, update, closing] : [first, closing])
+    })
   }
 }
 
