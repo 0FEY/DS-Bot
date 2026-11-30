@@ -25,7 +25,8 @@ import { NAME_MAX } from './requests.js'
 import { roomNote, roomRequest, waitsOnMember } from './room-message.js'
 import { unquote } from './text.js'
 import { foregroundAddress, ownChatSessions } from './threads.js'
-import { mentionSpans } from '../shared/mentions.js'
+import { captureMentionRefs, mentionSpans } from '../shared/mentions.js'
+import { stripToolCallTags } from '../shared/assistant-text.js'
 import { plainToolSchema } from './tool-schema.js'
 import { viewCardText } from './parts.js'
 import { checkShownView, showViewDescription, showViewParameters } from 'deep-view/core'
@@ -1531,6 +1532,9 @@ export function install(rt) {
         return 'Nobody would answer: your post only calls the members you name. Write "@Name" for each member who should answer, or post with report_back: false.'
       }
       const reportBack = !notice && !(member && named.length === 0) && args.report_back !== false
+      const mentionBots = text.length > MESSAGE_INLINE_MAX ? Object.values(rt.state.bots) : undefined
+      const postMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(stripToolCallTags(text), mentionBots)
+      const wholePostMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(text, mentionBots)
       const long = await rt.attachLong(text, `Post from ${sender.name}.txt`)
       if (long === undefined) return tooLong(text)
 
@@ -1567,6 +1571,8 @@ export function install(rt) {
           ...(member ? { member: true } : {}),
           ...(sub ? { sub } : {}),
           ...(long.length ? { length: long.length, fullText: text } : {}),
+          ...(postMentionRefs === undefined ? {} : { postMentionRefs }),
+          ...(wholePostMentionRefs === undefined ? {} : { wholePostMentionRefs }),
         }, long.files)
       } catch (failure) {
         if (failure?.delivered !== true && reportId !== undefined) {

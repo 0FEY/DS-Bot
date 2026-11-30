@@ -9,6 +9,8 @@ import { fakeAttachments, fakeContext } from './fake-ctx.js'
 import { LONG_HEAD, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS, SOURCE_KIND } from '../src/host/constants.js'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { promisesWork } from '../src/host/turns.js'
+import { botMentionRule } from '../src/client/user-text-rule.js'
+import { linkMentions } from '../src/client/text.js'
 
 let rt
 
@@ -128,6 +130,99 @@ async function start(t, room, services, extraRooms, bots, llm, top, files = {}) 
   await tool('list_bots', {}, 'a')
   return { home, ctx, agentOf, emit, emitScoped, tool, call, begin, finish, round, say, takePost, selected }
 }
+
+test('group history keeps a mention linked to the same Bot after its name is reused', async (t) => {
+  const host = await start(t)
+  const text = '@Writer please check this.'
+  const round = host.round('mention-rename', host.say(text))
+  await until(() => host.agentOf('gb').calls.length === 1)
+  const sentAt = rt.roomOf('r1').log.find(line => line.text === text).time
+  host.begin('gb')
+  host.finish('gb', 'Checked.')
+  await until(() => round() !== undefined)
+  const match = (bots, time) => botMentionRule(bots).match(text, 0, {
+    read: key => key === 'botMentionTime' ? time : undefined,
+  })?.data
+  const bots = async () => (await host.call('state', {})).value.bots
+  assert.equal(match(await bots(), sentAt)?.botId, 'b')
+  assert.equal((await host.call('update-bot', { id: 'b', name: 'Editor' })).ok, true)
+  assert.deepEqual(match(await bots(), sentAt), { botId: 'b', label: 'Editor' })
+  assert.equal((await host.call('update-bot', { id: 'c', name: 'Writer' })).ok, true)
+  const current = await bots()
+  assert.deepEqual(match(current, sentAt), { botId: 'b', label: 'Editor' })
+  assert.deepEqual(match(current, Date.now()), { botId: 'c', label: 'Writer' })
+  assert.equal(linkMentions(text, current, 'a', sentAt), '[Editor](https://bots.local/b) please check this.')
+  const saved = JSON.parse(readFileSync(join(host.home, 'state.json'), 'utf8'))
+  assert.deepEqual(match(Object.values(saved.bots), sentAt), { botId: 'b', label: 'Editor' })
+})
+
+test('a group mention keeps its Bot when a rename shares its timestamp', async (t) => {
+  const host = await start(t)
+  const text = '@Writer please check this.'
+  host.emit('a', 'user/message', host.say(text))
+  const round = host.round('same-time-rename', host.say(text))
+  await until(() => host.agentOf('gb').calls.length === 1)
+  const line = rt.roomOf('r1').log.find(item => item.text === text)
+  host.begin('gb')
+  host.finish('gb', 'Checked.')
+  await until(() => round() !== undefined)
+  const now = t.mock.method(Date, 'now', () => line.time)
+  try {
+    assert.equal((await host.call('update-bot', { id: 'b', name: 'Editor' })).ok, true)
+  } finally {
+    now.mock.restore()
+  }
+  const bots = (await host.call('state', {})).value.bots
+  const match = botMentionRule(bots).match(text, 0, {
+    read: key => key === 'botMentionTime' ? line.time : key === 'botMentionRefs' ? line.mentionRefs : undefined,
+  })
+  assert.deepEqual(match?.data, { botId: 'b', label: 'Editor' })
+  assert.deepEqual(line.mentionRefs, [{ start: 0, end: 7, botId: 'b' }])
+  await rt.ledger.flush()
+  const groupRecord = readFileSync(join(host.home, 'ledger', 'group-r1.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).find(record => record.seq === line.seq)
+  assert.deepEqual(groupRecord?.mentionRefs, line.mentionRefs)
+  const [recorded] = await mentionPage(host, 'r1')
+  assert.deepEqual(recorded.joined, line.mentionRefs)
+  const [direct] = await mentionPage(host, 'a')
+  assert.deepEqual(botMentionRule(bots).match(text, 0, {
+    read: key => key === 'botMentionTime' ? line.time : key === 'botMentionRefs' ? direct.joined : undefined,
+  })?.data, { botId: 'b', label: 'Editor' })
+  const [event] = readFileSync(join(host.home, 'ledger', 'mentions-r1.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
+  assert.deepEqual(event.trimmed, line.mentionRefs)
+})
+
+async function mentionPage(host, sessionId) {
+  const seqs = rt.ledger.records(`mentions-${sessionId}`).map(({ seq }) => seq)
+  return Object.values((await host.call('session-mentions', { sessionId, seqs })).value)
+}
+
+test('roster polls do not read mention history and transcript lookups return only requested messages', async (t) => {
+  const host = await start(t)
+  const refs = [{ start: 0, end: 7, botId: 'b' }]
+  for (let part = 0; part < 34; part += 1) {
+    rt.pastOwners.set(`part-${part}`, { botId: 'a' })
+    rt.ledger.append(`mentions-part-${part}`, { seq: 1, lines: refs })
+  }
+  for (let seq = 1; seq <= 10000; seq += 1) {
+    rt.ledger.append('mentions-a', { seq: seq + 100, lines: refs })
+  }
+  await rt.ledger.flush()
+  const read = t.mock.method(rt.ledger, 'records')
+  const open = t.mock.method(rt.ledger, 'record')
+  for (let poll = 0; poll < 2; poll += 1) {
+    assert.equal(Object.hasOwn((await host.call('state', {})).value, 'sessionMentions'), false)
+  }
+  assert.equal(read.mock.callCount(), 0)
+  assert.equal(open.mock.callCount(), 0)
+  assert.deepEqual((await host.call('session-mentions', { sessionId: 'a', seqs: [101, 10100] })).value,
+    { 101: { lines: refs }, 10100: { lines: refs } })
+  assert.equal((await host.call('session-mentions', { sessionId: 'a', seqs: Array.from({ length: 65 }, (_, i) => i) })).error.code, 'bot/invalid')
+  assert.equal(read.mock.callCount(), 0)
+  assert.equal(open.mock.callCount(), 2)
+  const notify = t.mock.method(rt, 'publishFeed')
+  host.emit('a', 'assistant/message', { message: { content: [{ type: 'text', text: '@Writer' }] } })
+  assert.equal(notify.mock.calls.some(({ arguments: args }) => args[0] === 'live' && Object.keys(args[1] ?? {}).length === 0), false)
+})
 
 // The save before a group post runs on a real timer/threadpool turn; waiting with
 // setImmediate starves it, and mocked setTimeout must not freeze polling.
@@ -877,6 +972,24 @@ test('a long post still calls a member named in its opening', async (t) => {
   host.finish('gc', '看过了。')
   await settle(() => round() !== undefined)
   assert.deepEqual(host.agentOf('gb').calls, [])
+})
+
+test('a long post keeps Bot links in its preview and full attachment after a rename', async (t) => {
+  const store = fakeAttachments()
+  const host = await start(t, {}, { attachments: store })
+  const opening = '@Tester check the beginning. '
+  const message = `${opening}\n\`\`\`xml\n</DSML invoke>\n\`\`\`\n${filler(LONG_HEAD)} @Writer check the end. ${filler(MESSAGE_INLINE_MAX)}`
+  await host.tool('post_to_group', { group: 'Ops', message, intent: 'notice' }, 'a')
+  const post = host.takePost()
+  host.emit('r1', 'user/message', { content: post.content, source: post.source })
+  const preview = postBody(post).split('\n').slice(1).join('\n')
+  const { whole } = fileOf(store, post)
+  assert.equal((await host.call('update-bot', { id: 'c', name: 'Reviewer' })).ok, true)
+  assert.equal((await host.call('update-bot', { id: 'b', name: 'Editor' })).ok, true)
+  const { bots } = (await host.call('state', {})).value
+  const [record] = await mentionPage(host, 'r1')
+  assert.match(linkMentions(preview, bots, 'a', undefined, record.post), /^\[Reviewer\]\(https:\/\/bots\.local\/c\)/)
+  assert.match(linkMentions(whole, bots, 'a', undefined, record.wholePost), /\[Editor\]\(https:\/\/bots\.local\/b\) check the end/)
 })
 
 test('an ordinary member\'s long post calls the member it names past the preview', async (t) => {
