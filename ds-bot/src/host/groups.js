@@ -4531,12 +4531,8 @@ export function install(rt) {
       const pendingNow = workId !== undefined
         && (hasPendingChildWork(workId) || (handle?.listWaits({ workId, status: 'open' }).length ?? 0) > 0)
       const unreadNow = (workId !== undefined && !pendingNow) ? unreadChildResultsOf(workId) : []
-      const answer = work !== undefined && !pendingNow ? resumeRoomClarificationAnswer(workId) : undefined
-      if (answer !== undefined) {
-        await answer
-        return
-      }
-      if (work !== undefined && (pendingNow || unreadNow.length > 0)) {
+      const answer = work !== undefined && !pendingNow ? roomClarification(workId, 'answer') : undefined
+      if (work !== undefined && (pendingNow || unreadNow.length > 0 || answer !== undefined)) {
         let parkedSeq
         if (!isPass(text) || hasFiles) {
           say(room, {
@@ -4550,7 +4546,9 @@ export function install(rt) {
           })
           parkedSeq = room.seq
         }
-        if (pendingNow) {
+        if (answer !== undefined) {
+          await resumeRoomClarificationAnswer(workId)
+        } else if (pendingNow) {
           noteTurnEndParked(workId, {
             outcome: (!isPass(text) || hasFiles) ? 'done' : 'stopped',
             text: isPass(text) ? '' : text,

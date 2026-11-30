@@ -394,6 +394,43 @@ for (const childReply of ['Tests passed.', '[PASS]']) test(`a group worker recei
   await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
 })
 
+test('a late group worker posts progress and files before resuming with a clarification', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = await start(t)
+  const first = host.round('c1', host.say('@Chief verify the docs'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: 'Verify the docs.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
+  t.mock.timers.tick(ROOM_WORK_GRACE_MS)
+  await settle(() => first() !== undefined)
+  host.emit('gb', 'tool/result', { callId: 'k1' })
+  const file = { path: '/work/draft.md', description: 'Draft review' }
+  host.emit('gb', 'deliverables/presented', { turn: 1, files: [file] })
+  await host.tool('ask_back', { question: 'Which branch should I check?' }, 'gb')
+  const [{ id: workId }] = rt.needInputWorksFor('a')
+  await settle(() => host.agentOf('ga').inbox.nextTurn.length === 1)
+  host.begin('ga')
+  await host.tool('answer_work', { answer: 'Check dev.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+
+  const progress = 'I drafted the review.'
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: progress }] } })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded' } })
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  const progressRows = () => rt.ledger.records('group-r1').filter(line => line.botId === 'b' && line.text === progress)
+  assert.equal(progressRows().length, 1, 'progress must be posted before the worker resumes')
+  assert.deepEqual(progressRows()[0].presented.map(({ path, description }) => ({ path, description })), [file])
+  assert.match(text(host.begin('gb')), /Check dev\./)
+  host.finish('gb', 'Reviewed the docs on dev.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+  assert.equal(progressRows().length, 1)
+})
+
 test('replaying a queued group result after the batch closed cannot wake its caller again', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const host = await start(t)
