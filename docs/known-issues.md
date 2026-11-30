@@ -7,7 +7,7 @@ English | [中文](known-issues.zh.md)
 If the session fails with `tool/result is outside an open turn`, an older version may have pruned a tool result after closing its turn ([#2649](https://github.com/Fei-Craft/DS-Bot/issues/2649)). To recover the history:
 
 1. Quit DS Bot and any DSH instances using the same data folder.
-2. With Node.js 24 or later, run this command outside the plugin directory:
+2. Create a new empty folder outside any DSH installation or npm project, and open a terminal in that folder. With Node.js 24 or later, run the command below there so npm does not reuse a locally installed `ds-bot`:
 
    ```sh
    npm exec --legacy-peer-deps --package=ds-bot \

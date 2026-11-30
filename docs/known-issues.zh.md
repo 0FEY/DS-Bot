@@ -7,7 +7,7 @@
 如果报错 `tool/result is outside an open turn`，可能是旧版本在回合结束后裁剪了工具结果（[#2649](https://github.com/Fei-Craft/DS-Bot/issues/2649)）。可以按以下步骤恢复历史：
 
 1. 退出 DS Bot 以及使用同一数据目录的所有 DSH 实例。
-2. 使用 Node.js 24 或更新版本，在插件目录之外运行以下命令：
+2. 在任何 DSH 安装目录或 npm 项目之外新建一个空文件夹，并在该文件夹中打开终端。使用 Node.js 24 或更新版本运行以下命令，以免 npm 复用本地已安装的 `ds-bot`：
 
    ```sh
    npm exec --legacy-peer-deps --package=ds-bot \
