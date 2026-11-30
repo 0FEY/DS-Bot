@@ -478,23 +478,25 @@ test('a queued clarification wakes its worker when a late child relay finishes',
   await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
 })
 
-test('startup adopts a queued group clarification before synthesizing unread child results', async (t) => {
+async function recoverGroupClarification(t, { childResult = false } = {}) {
   let host
   host = await start(t, { log: [{ seq: 1, who: 'Tester', botId: 'c', text: 'Fact-check done.' }], seq: 1 },
     { agents: { get: id => host?.agentOf(id) } })
   const room = rt.roomOf('r1')
   const worker = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
   const workId = worker.workId
-  const child = rt.openRoomCall(room, 'b', [rt.botOf('c')], { parentWorkId: workId }).children[0].work
+  const child = childResult ? rt.openRoomCall(room, 'b', [rt.botOf('c')], { parentWorkId: workId }).children[0].work : undefined
   rt.askBackWork(workId, 'Which branch should I check?')
   rt.answerWork(workId, 'Check dev.', { senderBotId: 'a' })
   const answer = rt.coordDb.listInbox(workId, { unreadOnly: true }).find(message => message.kind === 'answer')
-  rt.coordDb.updateApiMeta(workId, () => ({
-    done: ['Tester'],
-    doneIds: ['c'],
-    results: [{ name: 'Tester', botId: 'c', seq: 1 }],
-  }))
-  rt.coordDb.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'Fact-check done.', resultRef: 'G1' })
+  if (child !== undefined) {
+    rt.coordDb.updateApiMeta(workId, () => ({
+      done: ['Tester'],
+      doneIds: ['c'],
+      results: [{ name: 'Tester', botId: 'c', seq: 1 }],
+    }))
+    rt.coordDb.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'Fact-check done.', resultRef: 'G1' })
+  }
   const key = `room-clarification:${workId}:${answer.seq}`
   rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
   host.agentOf('gb').session.snapshotEvents = () => []
@@ -508,7 +510,23 @@ test('startup adopts a queued group clarification before synthesizing unread chi
   assert.equal(host.agentOf('gb').calls.length, 1, 'reconciliation must wake the parked delivery')
   assert.equal(host.agentOf('gb').inbox.nextTurn.length, 1, 'the answer must not be enqueued twice')
   assert.match(text(host.begin('gb')), /Check dev\./)
+  return { host, workId }
+}
+
+test('startup adopts a queued group clarification before synthesizing unread child results', async (t) => {
+  const { workId } = await recoverGroupClarification(t, { childResult: true })
   assert.deepEqual(rt.coordDb.listInbox(workId, { unreadOnly: true }).map(message => message.kind), ['result'])
+})
+
+test('a recovered group clarification turn publishes the files it presents', async (t) => {
+  const { host, workId } = await recoverGroupClarification(t)
+  const file = { path: '/work/review.md', description: 'Final review' }
+  host.emit('gb', 'deliverables/presented', { turn: 1, files: [file] })
+  host.finish('gb', 'The review is ready.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+  const rows = rt.ledger.records('group-r1').filter(line => line.botId === 'b' && line.text === 'The review is ready.')
+  assert.equal(rows.length, 1)
+  assert.deepEqual(rows[0].presented?.map(({ path, description }) => ({ path, description })), [file])
 })
 
 test('replaying a queued group result after the batch closed cannot wake its caller again', async (t) => {

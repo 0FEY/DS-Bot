@@ -2287,6 +2287,7 @@ export function install(rt) {
     let lastText = ''
     let worked = false
     let settled = false
+    let handledByLiveTurn = false
 
     const cleanup = () => {
       const off = adoptedRoomMonitors.get(work.workId)
@@ -2307,10 +2308,13 @@ export function install(rt) {
         return
       }
       if (event.type === 'user/message') {
-        if (matchedTurn === undefined && deliveryKey && matchesKey(event.data?.source, deliveryKey)) {
+        const source = event.data?.source
+        if ((matchedTurn === undefined || matchedTurn === openTurn) && matchesKey(source, deliveryKey)) {
           matchedTurn = openTurn
           lastText = ''
           worked = false
+          handledByLiveTurn = source.kind === SOURCE_KIND && source.role === 'answer'
+            && source.coordWorkId === work.workId && Number.isInteger(source.coordExactSeq)
           if (Number.isInteger(matchedTurn)) {
             try { writableDb()?.recordActiveTurn?.(work.workId, matchedTurn) } catch { /* best-effort */ }
           }
@@ -2331,6 +2335,8 @@ export function install(rt) {
         settled = true
         cleanup()
         const reason = event.data?.reason
+        // A clarification consumed after adoption has a live turn; let lateRoomReply own completion.
+        if (handledByLiveTurn && (reason?.kind === 'completed' || reason?.kind === 'yielded')) return
         const handle = writableDb()
         if (handle === null) return
         const latest = handle.getWork(work.workId)
