@@ -602,6 +602,31 @@ export function install(rt) {
       if (sizes.length === 0) delete state.prefs.memoryLimits
       else state.prefs.memoryLimits = { ...state.prefs.memoryLimits, ...Object.fromEntries(sizes) }
     }
+    if (body.usageModelColors !== undefined) {
+      if (body.usageModelColors === null) {
+        delete state.prefs.usageModelColors
+      } else if (typeof body.usageModelColors === 'object' && !Array.isArray(body.usageModelColors)) {
+        const allowedInks = new Set([...COLORS, ...EXTRA_COLORS])
+        const next = Object.assign(Object.create(null), state.prefs.usageModelColors ?? {})
+        for (const [key, value] of Object.entries(body.usageModelColors)) {
+          if (!key || key.length > 256 || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+            throw invalid('Invalid model color key')
+          }
+          if (value === null || value === '') {
+            delete next[key]
+          } else if (typeof value === 'string' && (allowedInks.has(value) || /^#[0-9a-f]{6}$/i.test(value))) {
+            next[key] = value
+          } else {
+            throw invalid('Model color must be a known ink or #rrggbb color')
+          }
+        }
+        const entries = Object.entries(next)
+        if (entries.length === 0) delete state.prefs.usageModelColors
+        else state.prefs.usageModelColors = Object.fromEntries(entries)
+      } else {
+        throw invalid('Model colors must be an object')
+      }
+    }
     let secretShellModeChanged = false
     let secretProvidersChanged = false
     if (body.secretShellMode !== undefined) {

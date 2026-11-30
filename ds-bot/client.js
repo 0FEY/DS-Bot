@@ -1730,6 +1730,8 @@ var init_zh = __esm({
       "Unknown model": "未知模型",
       "More Bots": "其余 Bot",
       "More models": "其余模型",
+      "Model colors": "模型颜色",
+      "Custom color": "自定义颜色",
       "Reading your chats…": "正在读取聊天记录…",
       "No usage yet.": "还没有用量。",
       "Token usage shows up here after a model is called.": "调用模型之后，这里会显示 Token 用量。",
@@ -5048,6 +5050,8 @@ var init_ja = __esm({
       "Unknown model": "不明なモデル",
       "More Bots": "その他の Bot",
       "More models": "その他のモデル",
+      "Model colors": "モデルの色",
+      "Custom color": "カスタムカラー",
       "Reading your chats…": "チャット履歴を読み込み中…",
       "No usage yet.": "まだ使用量がありません。",
       "Token usage shows up here after a model is called.": "モデルが呼び出されると、ここにトークン使用量が表示されます。",
@@ -8977,6 +8981,8 @@ var init_ko = __esm({
       "Unknown model": "알 수 없는 모델",
       "More Bots": "기타 Bot",
       "More models": "기타 모델",
+      "Model colors": "모델 색상",
+      "Custom color": "사용자 지정 색상",
       "Reading your chats…": "대화 기록 읽는 중…",
       "No usage yet.": "아직 사용량이 없습니다.",
       "Token usage shows up here after a model is called.": "모델을 호출하면 여기에 토큰 사용량이 표시됩니다.",
@@ -12914,6 +12920,8 @@ var init_es = __esm({
       "Unknown model": "Modelo desconocido",
       "More Bots": "Más Bots",
       "More models": "Más modelos",
+      "Model colors": "Colores de modelos",
+      "Custom color": "Color personalizado",
       "Reading your chats…": "Leyendo tus chats…",
       "No usage yet.": "Aún no hay uso.",
       "Token usage shows up here after a model is called.": "El uso de tokens aparece aquí después de llamar a un modelo.",
@@ -16814,6 +16822,8 @@ var init_fr = __esm({
       "Unknown model": "Modèle inconnu",
       "More Bots": "Autres Bots",
       "More models": "Autres modèles",
+      "Model colors": "Couleurs des modèles",
+      "Custom color": "Couleur personnalisée",
       "Reading your chats…": "Lecture de vos discussions…",
       "No usage yet.": "Aucune utilisation pour le moment.",
       "Token usage shows up here after a model is called.": "La consommation de jetons s’affiche ici après l’appel d’un modèle.",
@@ -20743,6 +20753,8 @@ var init_de = __esm({
       "Unknown model": "Unbekanntes Modell",
       "More Bots": "Weitere Bots",
       "More models": "Weitere Modelle",
+      "Model colors": "Modellfarben",
+      "Custom color": "Eigene Farbe",
       "Reading your chats…": "Chatverläufe werden gelesen…",
       "No usage yet.": "Noch keine Nutzung.",
       "Token usage shows up here after a model is called.": "Die Token-Nutzung wird hier angezeigt, sobald ein Modell aufgerufen wurde.",
@@ -67563,21 +67575,21 @@ var PRIVACY_CSS = `
 // src/client/provider-logo-data.js
 var MODEL_MATCHERS = [
   ["deepseek", /\bdeepseek\b|deep[\s_-]?seek/i],
-  ["anthropic", /\banthropic\b|\bclaude\b/i],
+  ["anthropic", /\banthropic\b|\bclaude|\b(?:sonnet|opus|haiku)[-_.\s]?\d/i],
   ["openai", /\bopenai\b|\bchatgpt\b|\bcodex\b|(^|[/:\s_-])(gpt|o1|o3|o4)([-\d.]|$)/i],
-  ["google", /\bgoogle\b|\bgemini\b|\bvertex\b|\bgemma\b/i],
-  ["xai", /\bxai\b|\bx\.ai\b|\bgrok\b|\bspacexai\b/i],
-  ["qwen", /\bqwen\b|\bdashscope\b|\balibaba\b|\baliyun\b|\bbailian\b|\btongyi\b|阿里云|百炼|通义/i],
-  ["kimi", /\bmoonshot(?:ai)?\b|\bkimi\b|月之暗面/i],
-  ["zhipu", /\bzhipu\b|\bbigmodel\b|\bchatglm\b|\bglm\b|(^|[/:\s_-])glm[-\d.]|\bz\.ai\b|\bzai\b|智谱/i],
-  ["minimax", /\bminimax\b|(^|[/:\s_-])abab\d/i],
-  ["mistral", /\bmistral\b|\bcodestral\b|\bmixtral\b|\bpixtral\b|\bdevstral\b|\bmagistral\b|\bministral\b/i],
-  ["meta", /\bmeta\b|\bllama\b/i],
-  ["doubao", /\bdoubao\b|豆包/i],
+  ["google", /\bgoogle\b|\bgemini|\bvertex\b|\bgemma/i],
+  ["xai", /\bxai\b|\bx[.-]ai\b|\bgrok(?:\d|\b)|\bspacexai\b/i],
+  ["qwen", /(^|[/:\s_-])(?:qwen|qwq|qvq)|\bdashscope\b|\balibaba\b|\baliyun\b|\bbailian\b|\btongyi\b|阿里云|百炼|通义/i],
+  ["kimi", /\bmoonshot(?:ai)?\b|\bkimi(?:\d|\b)|月之暗面/i],
+  ["zhipu", /\bzhipu\b|\bbigmodel\b|\bchatglm|\bglm\b|(^|[/:\s_-])glm[-\d.]|\bz\.ai\b|\bzai\b|智谱/i],
+  ["minimax", /\bminimax|(^|[/:\s_-])abab\d/i],
+  ["mistral", /\b(?:mistral|codestral|mixtral|pixtral|devstral|magistral|ministral)/i],
+  ["meta", /\bmeta\b|\bllama(?:\d|\b)/i],
+  ["doubao", /\bdoubao|豆包/i],
   ["seed", /\bbytedance\b|(?<![a-z])seed[-_\s]?\d/i],
-  ["xiaomi", /\bxiaomi\b|\bmimo\b|小米/i],
+  ["xiaomi", /\bxiaomi\b|\bmimo(?:\d|\b)|小米/i],
   ["stepfun", /\bstepfun\b|阶跃|(^|[/:\s_-])step-[\d.]/i],
-  ["hunyuan", /\bhunyuan\b|混元/i],
+  ["hunyuan", /\bhunyuan|混元/i],
   ["yi", /\b01[\s_-]?ai\b|\blingyi\b|零一万物|(^|[/:_\s-])yi-(?:\d|large|medium|spark|lightning|vision|coder|vl)\b/i],
   ["cohere", /\bcohere\b|\bcommand[-\s]?[ra]\b/i],
   ["devin", /\bdevin\b|\bcognition\b|(^|[/:\s_-])swe-[\d.]/i],
@@ -69030,24 +69042,23 @@ function renderMark(id, size) {
   const spec = providerLogoSpec(id);
   if (!spec) return null;
   if (spec.kind === "image") {
-    const imgStyle = spec.rounded ? { borderRadius: Math.max(3, Math.round(size * 0.22)) } : void 0;
+    const roundedClass = spec.rounded ? " bt-pv-logo-rounded" : "";
     if (spec.darkSrc) {
       return (0, import_react69.createElement)(
         "span",
         { className: "bt-pv-logo-dual", style: { width: size, height: size }, "aria-hidden": true },
-        (0, import_react69.createElement)("img", { src: spec.src, width: size, height: size, alt: "", className: "bt-pv-logo-img bt-pv-only-light", style: imgStyle }),
-        (0, import_react69.createElement)("img", { src: spec.darkSrc, width: size, height: size, alt: "", className: "bt-pv-logo-img bt-pv-only-dark", style: imgStyle })
+        (0, import_react69.createElement)("img", { src: spec.src, width: size, height: size, alt: "", className: `bt-pv-logo-img bt-pv-only-light${roundedClass}` }),
+        (0, import_react69.createElement)("img", { src: spec.darkSrc, width: size, height: size, alt: "", className: `bt-pv-logo-img bt-pv-only-dark${roundedClass}` })
       );
     }
-    const className = spec.invertDark ? "bt-pv-logo-img bt-pv-invert-dark" : "bt-pv-logo-img";
+    const className = `bt-pv-logo-img${spec.invertDark ? " bt-pv-invert-dark" : ""}${roundedClass}`;
     return (0, import_react69.createElement)("img", {
       src: spec.src,
       width: size,
       height: size,
       alt: "",
       className,
-      "aria-hidden": true,
-      style: imgStyle
+      "aria-hidden": true
     });
   }
   const prefix = hasDefs(spec.nodes) ? `bt-pl-${++defSeq}-` : "";
@@ -69064,6 +69075,7 @@ function ProviderLogo({ provider, providerName: providerName2, model, name, pref
 }
 var PROVIDER_LOGO_CSS = `
 .bt-pv-logo-img{display:block;object-fit:contain;flex:none}
+.bt-pv-logo-rounded{border-radius:4px}
 .bt-pv-logo-dual{display:inline-flex;align-items:center;justify-content:center;flex:none}
 .bt-pv-only-dark{display:none}
 body[data-ds-dark-theme] .bt-pv-only-light{display:none}
@@ -72736,15 +72748,52 @@ function Chart({ range, columns: columns2, series, tipSeries, by, onBy, onPick }
     ) : null
   );
 }
-function Row3({ kind, glyph, name, sub: sub2, sum, whole: whole2, fill: fill2, index, onClick }) {
+var capitalize3 = (name) => name.slice(0, 1).toUpperCase() + name.slice(1);
+function ModelColorSwatches({ value, defaultInk, onPick }) {
+  const customHex = isHex(value) ? value : null;
+  const pickerHex = customHex ?? (INKS[value]?.[0] ?? INKS[defaultInk]?.[0] ?? INKS.deepseek[0]);
+  return (0, import_react78.createElement)(
+    "div",
+    { className: "bt-us-swatches", role: "group", "aria-label": t("Model colors") },
+    (0, import_react78.createElement)("button", {
+      type: "button",
+      className: "bt-swatch bt-swatch-default bt-us-swatch",
+      title: t("Default"),
+      "aria-label": t("Default"),
+      "aria-pressed": !value,
+      onClick: () => onPick(null)
+    }),
+    MODEL_INKS.map((ink) => (0, import_react78.createElement)("button", {
+      key: ink,
+      type: "button",
+      className: "bt-swatch bt-us-swatch",
+      title: t(capitalize3(ink)),
+      "aria-label": t(capitalize3(ink)),
+      "aria-pressed": value === ink,
+      style: { background: `var(--bt-ink-${ink})` },
+      onClick: () => onPick(ink)
+    })),
+    (0, import_react78.createElement)(
+      "label",
+      { className: "bt-swatch bt-swatch-custom bt-us-swatch", title: t("Custom color"), "data-on": Boolean(customHex) },
+      (0, import_react78.createElement)("input", {
+        type: "color",
+        value: pickerHex,
+        "aria-label": t("Custom color"),
+        onChange: (event) => onPick(event.target.value, { debounce: true })
+      })
+    )
+  );
+}
+function Row3({ kind, glyph, name, sub: sub2, sum, whole: whole2, fill: fill2, index, onClick, extra }) {
   const width = whole2 > 0 ? Math.max(sum.total > 0 ? 2 : 0, sum.total / whole2 * 100) : 0;
   return (0, import_react78.createElement)(
     onClick ? "button" : "div",
     {
-      className: "bt-us-row",
+      className: extra ? "bt-us-row bt-us-row-edit" : "bt-us-row",
       "data-kind": kind,
       style: { "--i": index },
-      title: t("{tokens} tokens · {calls} calls", { tokens: full(sum.total), calls: full(sum.calls) }),
+      title: extra ? void 0 : t("{tokens} tokens · {calls} calls", { tokens: full(sum.total), calls: full(sum.calls) }),
       ...onClick ? { type: "button", onClick } : {}
     },
     glyph ? (0, import_react78.createElement)("span", { className: "bt-us-row-glyph" }, glyph) : null,
@@ -72757,16 +72806,22 @@ function Row3({ kind, glyph, name, sub: sub2, sum, whole: whole2, fill: fill2, i
         (0, import_react78.createElement)("span", { className: "bt-us-row-name" }, name),
         sub2 ? (0, import_react78.createElement)("span", { className: "bt-us-row-sub" }, sub2) : null
       ),
-      (0, import_react78.createElement)("span", { className: "bt-us-track" }, (0, import_react78.createElement)("span", { style: { width: `${width}%`, background: fill2 } }))
+      (0, import_react78.createElement)("span", { className: "bt-us-track" }, (0, import_react78.createElement)("span", { style: { width: `${width}%`, background: fill2 } })),
+      extra ?? null
     ),
     (0, import_react78.createElement)("span", { className: "bt-us-row-num" }, (0, import_react78.createElement)("b", null, compact(sum.total)), (0, import_react78.createElement)("small", null, `${percent2(sum.total, whole2)}%`))
   );
 }
-function ListCard({ title, count, index, children }) {
+function ListCard({ title, count, aside, index, children }) {
   return (0, import_react78.createElement)(
     "section",
     { className: "bt-us-card", style: { "--i": index } },
-    (0, import_react78.createElement)("div", { className: "bt-us-card-head" }, (0, import_react78.createElement)("h3", null, title, count === void 0 ? null : (0, import_react78.createElement)("span", null, count))),
+    (0, import_react78.createElement)(
+      "div",
+      { className: "bt-us-card-head" },
+      (0, import_react78.createElement)("h3", null, title, count === void 0 ? null : (0, import_react78.createElement)("span", null, count)),
+      aside ?? null
+    ),
     (0, import_react78.createElement)("div", { className: "bt-us-rows" }, children)
   );
 }
@@ -73050,8 +73105,58 @@ function UsagePage({ roster, actions, focusId }) {
   const [span, setSpan] = (0, import_react78.useState)(null);
   const [picking, setPicking] = (0, import_react78.useState)(false);
   const [by, setBy] = (0, import_react78.useState)("bot");
+  const [editingColors, setEditingColors] = (0, import_react78.useState)(false);
+  const [draftColors, setDraftColors] = (0, import_react78.useState)(null);
+  const colorSaveTimers = (0, import_react78.useRef)(/* @__PURE__ */ new Map());
   const tabs = (0, import_react78.useRef)(null);
   const focus = focusOf(focusId);
+  const readOnly = Boolean(roster?.readOnly);
+  const canEditColors = !readOnly && typeof actions?.setPrefs === "function";
+  useEscape(() => setEditingColors(false), editingColors, { priority: ESCAPE_PRIORITY.MENU });
+  (0, import_react78.useEffect)(() => {
+    setEditingColors(false);
+  }, [focusId]);
+  (0, import_react78.useEffect)(() => () => {
+    for (const timer2 of colorSaveTimers.current.values()) clearTimeout(timer2);
+    colorSaveTimers.current.clear();
+  }, []);
+  const savedModelColors = roster?.prefs?.usageModelColors;
+  const modelColors = (0, import_react78.useMemo)(() => {
+    const out = { ...savedModelColors ?? {} };
+    if (draftColors) {
+      for (const [key, value] of Object.entries(draftColors)) {
+        if (value === null) delete out[key];
+        else out[key] = value;
+      }
+    }
+    return out;
+  }, [savedModelColors, draftColors]);
+  (0, import_react78.useEffect)(() => {
+    setDraftColors(null);
+  }, [savedModelColors]);
+  const setModelColor = (modelKey, color, { debounce = false } = {}) => {
+    if (!canEditColors) return;
+    const next = color || null;
+    setDraftColors((prev) => ({ ...prev ?? {}, [modelKey]: next }));
+    const prevTimer = colorSaveTimers.current.get(modelKey);
+    if (prevTimer) clearTimeout(prevTimer);
+    const commit = () => {
+      colorSaveTimers.current.delete(modelKey);
+      void Promise.resolve(actions.setPrefs({ usageModelColors: { [modelKey]: next } })).catch(() => {
+      });
+    };
+    if (debounce) colorSaveTimers.current.set(modelKey, setTimeout(commit, 160));
+    else commit();
+  };
+  const resetModelColors = () => {
+    if (!canEditColors) return;
+    for (const timer2 of colorSaveTimers.current.values()) clearTimeout(timer2);
+    colorSaveTimers.current.clear();
+    const cleared = Object.fromEntries(Object.keys(modelColors).map((key) => [key, null]));
+    setDraftColors(cleared);
+    void Promise.resolve(actions.setPrefs({ usageModelColors: null })).catch(() => {
+    });
+  };
   (0, import_react78.useEffect)(() => {
     let stopped = false;
     let timer2;
@@ -73092,14 +73197,19 @@ function UsagePage({ roster, actions, focusId }) {
     const faces2 = view.owners.map((owner) => ownerFace(owner, roster));
     const lifetime = /* @__PURE__ */ new Map();
     for (const row of view.rows) lifetime.set(row[MODEL], (lifetime.get(row[MODEL]) ?? 0) + tokensOf(row));
-    const modelPaint = new Map([...lifetime].sort((a, b2) => b2[1] - a[1]).map(([model], rank) => [model, `var(--bt-ink-${MODEL_INKS[rank % MODEL_INKS.length]})`]));
+    const autoInk = new Map([...lifetime].sort((a, b2) => b2[1] - a[1]).map(([model], rank) => [model, MODEL_INKS[rank % MODEL_INKS.length]]));
     const models3 = view.models.map((model, at2) => {
       const name = model.name || model.model || t("Unknown model");
-      const paint = modelPaint.get(at2) ?? "var(--bt-us-rest)";
+      const defaultInk = autoInk.get(at2) ?? MODEL_INKS[at2 % MODEL_INKS.length];
+      const custom = modelColors[model.key];
+      const paint = isHex(custom) ? custom : custom && Object.hasOwn(INKS, custom) ? `var(--bt-ink-${custom})` : autoInk.has(at2) ? `var(--bt-ink-${defaultInk})` : "var(--bt-us-rest)";
       return {
         kind: "model",
+        key: model.key,
         name,
         sub: model.providerName ?? model.provider,
+        defaultInk,
+        custom: custom && (isHex(custom) || Object.hasOwn(INKS, custom)) ? custom : null,
         paint,
         glyph: (size) => (0, import_react78.createElement)(ModelGlyph, { name, model: model.model, provider: model.provider, providerName: model.providerName, paint, size })
       };
@@ -73149,7 +73259,7 @@ function UsagePage({ roster, actions, focusId }) {
       return { key: bucket.key, tick: tickOf(range, bucket), title: titleOf2(range, bucket), total: bucket.sum.total, parts, tip };
     });
     return { faces: faces2, models: models3, ownerAt: ownerAt2, modelAt: modelAt2, face: face2, keep, all: all2, part: part2, series: series2, tipSeries: tipSeries2, fillOf: fillOf2, columns: columns3, ranked: ranked2, isBot: isBot2, activeDays: activeDays2, oldest: oldest2 };
-  }, [view, rangeId, span, by, focusId, roster]);
+  }, [view, rangeId, span, by, focusId, roster, modelColors]);
   const root = (0, import_react78.useRef)(null);
   (0, import_react78.useEffect)(() => {
     root.current?.closest(".bt-settings-scroll")?.scrollTo?.({ top: 0 });
@@ -73213,8 +73323,27 @@ function UsagePage({ roster, actions, focusId }) {
     whole: whole2,
     index,
     fill: face ? soften(face.paint, 0.8) : fillOf.get(`m${at2}`) ?? soften(models2[at2].paint),
-    onClick: () => pick2({ kind: "model", key: view.models[at2].key })
+    onClick: editingColors ? void 0 : () => pick2({ kind: "model", key: view.models[at2].key }),
+    extra: editingColors ? (0, import_react78.createElement)(ModelColorSwatches, {
+      value: models2[at2].custom,
+      defaultInk: models2[at2].defaultInk,
+      onPick: (color, opts) => setModelColor(view.models[at2].key, color, opts)
+    }) : null
   });
+  const hasCustomModelColors = Object.keys(modelColors).length > 0;
+  const modelCardAside = (count) => canEditColors && count > 0 ? (0, import_react78.createElement)(
+    "div",
+    { className: "bt-us-card-tools" },
+    editingColors && hasCustomModelColors ? (0, import_react78.createElement)("button", { type: "button", className: "bt-us-card-reset", onClick: resetModelColors }, t("Reset")) : null,
+    (0, import_react78.createElement)("button", {
+      type: "button",
+      className: "bt-us-card-btn",
+      title: t("Model colors"),
+      "aria-label": t("Model colors"),
+      "aria-pressed": editingColors,
+      onClick: () => setEditingColors((open) => !open)
+    }, (0, import_react78.createElement)(PaletteIcon))
+  ) : null;
   const nothing = (0, import_react78.createElement)("div", { className: "bt-us-none" }, t("Nothing in this range."));
   let body;
   if (face) {
@@ -73263,7 +73392,7 @@ function UsagePage({ roster, actions, focusId }) {
             bots.length > 0 && rest.length > 0 ? (0, import_react78.createElement)("div", { className: "bt-us-split", role: "separator" }) : null,
             rest.map((entry, index) => ownerRow(entry, bots.length + index))
           ),
-          (0, import_react78.createElement)(ListCard, { title: t("Models"), count: usedModels.length, index: 3 }, usedModels.length > 0 ? usedModels.map(modelRow) : nothing)
+          (0, import_react78.createElement)(ListCard, { title: t("Models"), count: usedModels.length, aside: modelCardAside(usedModels.length), index: 3 }, usedModels.length > 0 ? usedModels.map(modelRow) : nothing)
         ),
         (0, import_react78.createElement)(Heat, { key: "heat", view, ownerAt: -1, modelAt: -1, paint: "var(--bt-accent)", index: 4 })
       )
@@ -73348,6 +73477,17 @@ var USAGE_CSS = `${PROVIDER_LOGO_CSS}
 .bt-us-card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:32px}
 .bt-us-card-head h3{display:flex;align-items:baseline;gap:8px;min-width:0;margin:0;font-size:13px;line-height:18px;font-weight:600}
 .bt-us-card-head h3 span,.bt-us-head-note{font-size:12px;font-weight:400;color:var(--bt-ink-3)}
+.bt-us-card-tools{display:inline-flex;align-items:center;gap:4px;flex:none}
+.bt-us-card-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:none;color:var(--bt-ink-3);cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.bt-us-card-btn:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-us-card-btn[aria-pressed=true]{background:color-mix(in srgb,var(--bt-accent) 14%,transparent);color:var(--bt-accent)}
+.bt-us-card-btn:focus-visible,.bt-us-card-reset:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-us-card-reset{height:24px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--bt-ink-3);font:inherit;font-size:12px;line-height:24px;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.bt-us-card-reset:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-us-row-edit{align-items:flex-start}
+.bt-us-row-edit .bt-us-row-glyph,.bt-us-row-edit .bt-us-row-num{margin-top:2px}
+.bt-us-swatches{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding-top:4px;animation:bt-us-fade .18s ease}
+.bt-us-swatch{width:18px;height:18px}
 .bt-us-chart-body{display:flex;flex-direction:column;gap:8px;padding-top:6px}
 .bt-us-plot{position:relative;height:200px;margin-left:40px}
 .bt-us-grid{position:absolute;left:0;right:0;border-top:1px dashed var(--bt-line-2);pointer-events:none}

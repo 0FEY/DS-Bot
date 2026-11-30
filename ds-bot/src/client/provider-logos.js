@@ -34,13 +34,13 @@ function renderMark(id, size) {
   const spec = providerLogoSpec(id)
   if (!spec) return null
   if (spec.kind === 'image') {
-    const imgStyle = spec.rounded ? { borderRadius: Math.max(3, Math.round(size * 0.22)) } : undefined
+    const roundedClass = spec.rounded ? ' bt-pv-logo-rounded' : ''
     if (spec.darkSrc) {
       return h('span', { className: 'bt-pv-logo-dual', style: { width: size, height: size }, 'aria-hidden': true },
-        h('img', { src: spec.src, width: size, height: size, alt: '', className: 'bt-pv-logo-img bt-pv-only-light', style: imgStyle }),
-        h('img', { src: spec.darkSrc, width: size, height: size, alt: '', className: 'bt-pv-logo-img bt-pv-only-dark', style: imgStyle }))
+        h('img', { src: spec.src, width: size, height: size, alt: '', className: `bt-pv-logo-img bt-pv-only-light${roundedClass}` }),
+        h('img', { src: spec.darkSrc, width: size, height: size, alt: '', className: `bt-pv-logo-img bt-pv-only-dark${roundedClass}` }))
     }
-    const className = spec.invertDark ? 'bt-pv-logo-img bt-pv-invert-dark' : 'bt-pv-logo-img'
+    const className = `bt-pv-logo-img${spec.invertDark ? ' bt-pv-invert-dark' : ''}${roundedClass}`
     return h('img', {
       src: spec.src,
       width: size,
@@ -48,7 +48,6 @@ function renderMark(id, size) {
       alt: '',
       className,
       'aria-hidden': true,
-      style: imgStyle,
     })
   }
   const prefix = hasDefs(spec.nodes) ? `bt-pl-${++defSeq}-` : ''
@@ -70,6 +69,7 @@ export function ProviderLogo({ provider, providerName, model, name, prefer = 'pr
 
 export const PROVIDER_LOGO_CSS = `
 .bt-pv-logo-img{display:block;object-fit:contain;flex:none}
+.bt-pv-logo-rounded{border-radius:4px}
 .bt-pv-logo-dual{display:inline-flex;align-items:center;justify-content:center;flex:none}
 .bt-pv-only-dark{display:none}
 body[data-ds-dark-theme] .bt-pv-only-light{display:none}

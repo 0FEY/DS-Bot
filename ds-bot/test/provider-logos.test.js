@@ -73,6 +73,16 @@ test('matchProviderId distinguishes provider-first (Providers page) vs model-fir
   assert.equal(matchProviderId({ provider: 'custom', model: 'step-3.5-flash', prefer: 'model' }), 'stepfun')
   assert.equal(matchProviderId({ provider: 'custom', model: 'mimo-v2-flash', prefer: 'model' }), 'xiaomi')
   assert.equal(matchProviderId({ provider: 'custom', model: 'yi-lightning', prefer: 'model' }), 'yi')
+  // Custom API relays with unhyphenated versioned model ids.
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'qwen3-coder', prefer: 'model' }), 'qwen')
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'qwen2.5-72b-instruct', prefer: 'model' }), 'qwen')
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'qwq-32b', prefer: 'model' }), 'qwen')
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'llama3.3-70b', prefer: 'model' }), 'meta')
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'claude3.5-sonnet', prefer: 'model' }), 'anthropic')
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'opus-4.6', prefer: 'model' }), 'anthropic')
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'gemini2.5-pro', prefer: 'model' }), 'google')
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'x-ai/grok3', prefer: 'model' }), 'xai')
+  assert.equal(matchProviderId({ provider: 'my-relay', model: 'glm4.5-flash', prefer: 'model' }), 'zhipu')
   assert.equal(matchProviderId({ provider: 'my-local-lab', model: 'tiny-custom-7b', prefer: 'model' }), null)
 })
 
@@ -135,13 +145,18 @@ test('UsagePage renders model-family logos on neutral tiles and preserves monogr
       ['2026-11-29 11', 0, 2, 0, 1000, 0, 0, 200, 1],
     ],
   }
-  const actions = { usage: async () => view, openSettings: () => {} }
-  const roster = { byId: { b1: { id: 'b1', name: 'Helper', color: 'deepseek' } }, roomsById: {} }
+  const savedCalls = []
+  const actions = {
+    usage: async () => view,
+    openSettings: () => {},
+    setPrefs: async (patch) => { savedCalls.push(patch); return patch },
+  }
+  const roster = { byId: { b1: { id: 'b1', name: 'Helper', color: 'deepseek' } }, roomsById: {}, prefs: {} }
 
   const draw = () => harness.render(harness.React.createElement(mod.exports.UsagePage, { roster, actions }))
   draw()
   await new Promise(resolve => setTimeout(resolve, 0))
-  const tree = draw()
+  let tree = draw()
 
   const badges = collectNodes(tree, n => n.props?.className === 'bt-us-model')
   assert.equal(badges.length, 3)
@@ -157,6 +172,27 @@ test('UsagePage renders model-family logos on neutral tiles and preserves monogr
   // Unknown custom lab/model -> no data-provider, tinted monogram fallback.
   assert.equal(badges[2].props['data-provider'], undefined)
   assert.match(badges[2].props.style.background, /color-mix/)
+
+  // Palette button on Models card opens per-model swatches and persists via setPrefs.
+  const paletteBtn = collectNodes(tree, n => n.type === 'button' && n.props?.className === 'bt-us-card-btn')[0]
+  assert.ok(paletteBtn, 'expected palette toggle button in Models card header')
+  paletteBtn.props.onClick()
+  tree = draw()
+
+  const swatchGroups = collectNodes(tree, n => n.props?.className === 'bt-us-swatches')
+  assert.equal(swatchGroups.length, 3, 'expected inline swatch strip for each model row')
+  const roseSwatch = collectNodes(swatchGroups[0], n => n.type === 'button' && n.props?.style?.background === 'var(--bt-ink-rose)')[0]
+  assert.ok(roseSwatch)
+  roseSwatch.props.onClick()
+  tree = draw()
+
+  assert.deepEqual(savedCalls.at(-1), {
+    usageModelColors: { 'openrouter/anthropic/claude-sonnet-4-5': 'rose' },
+  })
+  const resetBtn = collectNodes(tree, n => n.type === 'button' && n.props?.className === 'bt-us-card-reset')[0]
+  assert.ok(resetBtn, 'expected Reset button once a custom model color is chosen')
+  resetBtn.props.onClick()
+  assert.deepEqual(savedCalls.at(-1), { usageModelColors: null })
 
   harness.unmount()
 })

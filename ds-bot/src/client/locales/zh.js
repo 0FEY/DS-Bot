@@ -1674,6 +1674,8 @@ export const ZH = {
   'Unknown model': '未知模型',
   'More Bots': '其余 Bot',
   'More models': '其余模型',
+  'Model colors': '模型颜色',
+  'Custom color': '自定义颜色',
   'Reading your chats…': '正在读取聊天记录…',
   'No usage yet.': '还没有用量。',
   'Token usage shows up here after a model is called.': '调用模型之后，这里会显示 Token 用量。',
