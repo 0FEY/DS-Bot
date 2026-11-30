@@ -3363,9 +3363,7 @@ test('after a restart a batch whose finished member was renamed still wakes the 
   assert.deepEqual(activeRoomWorks('r1'), [])
 })
 
-// A member whose work a restart left queued in DSH inbox is adopted rather than dropped,
-// so the call work keeps waiting for it without waking the caller early.
-test('after a restart a member whose pick-up is still queued keeps its batch waiting', async (t) => {
+async function recoverQueuedDelegation(t) {
   let host
   host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
   const room = rt.roomOf('r1')
@@ -3394,9 +3392,31 @@ test('after a restart a member whose pick-up is still queued keeps its batch wai
   })
   await rt.settleRoomBatches()
   await settle(() => gbAgent.calls.length === 1)
+  return { host, workId: childB.workId }
+}
+
+// A member whose work a restart left queued in DSH inbox is adopted rather than dropped,
+// so the call work keeps waiting for it without waking the caller early.
+test('after a restart a member whose pick-up is still queued keeps its batch waiting', async (t) => {
+  const { host } = await recoverQueuedDelegation(t)
   for (let i = 0; i < 20; i += 1) await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(activeCallWorks('r1').map(w => w.botId), ['b'])
   assert.equal(host.agentOf('r1').calls.length, 0, 'the caller is not woken before the member answers')
+})
+
+test('a worker can ask back during an adopted original group delegation', async (t) => {
+  const { host, workId } = await recoverQueuedDelegation(t)
+  host.begin('gb')
+  assert.match(await host.tool('ask_back', { question: 'Which docs should I check?' }, 'gb'), /Your turn is paused/)
+  await settle(() => host.agentOf('ga').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('ga')), /Which docs should I check\?/)
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded' } })
+  await host.tool('answer_work', { work_id: workId, answer: 'Check the setup guide.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('gb')), /Check the setup guide\./)
+  host.finish('gb', 'The setup guide is correct.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
 })
 
 // Stop all while a round finishes: what waited on it does not start once it is done.

@@ -2342,6 +2342,7 @@ export function install(rt) {
         const latest = handle.getWork(work.workId)
         if (!latest || TERMINAL_STATUSES.has(latest.status) || isHeldRoomStatus(latest.status)) return
         if (reason?.kind === 'yielded' || rt.wasFallbackYielded?.(sessionId, matchedTurn)) {
+          if (reason?.reason === 'waiting_ask_back' || rt.live.get(sessionId)?.lastAskedBackWork === work.workId) return
           handle.pauseWork(work.workId, {
             status: 'needs_verification',
             reason: 'yielded_after_restart',
