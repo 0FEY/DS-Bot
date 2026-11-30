@@ -649,7 +649,9 @@ export function install(rt) {
     } catch {}
   }
   // A line the book did not keep calls nobody: the caller hears the rejection (and closes its
-  // batch), the room hears a warning of its own. A line the book refused is never drawn.
+  // batch), the room hears a warning of its own. This one draws synchronously; a refusal leaves
+  // the line in `room.log` (members' prompts read it) while `rowsView` keeps it out of the rows
+  // a client fetches. Only the gated paths await `written` before drawing.
   const say = (room, line, references) => {
     const record = appendLine(room, line, references)
     // `written` is part of the ledger contract; only a partial test facade can lack it.
@@ -2732,8 +2734,10 @@ export function install(rt) {
     return lines
   }
 
-  // A member's line inside an open round. The number is taken synchronously (callers read
-  // `postedSeq` straight away), but the line is drawn only once the book kept it.
+  // A member's line inside an open round. Number and draw are both synchronous here (callers
+  // read `postedSeq` straight away), because this is the member-prompt path: the line must be
+  // in `room.log` for the next member's prompt even if the book later refuses it. Only the
+  // three gated paths below wait for the write before drawing.
   const postInRound = (room, member, text, duration, claims, changes, route = roomVisible(), files = []) => {
     say(room, { who: member.name, botId: member.id, text, route, ...(duration === undefined ? {} : { duration }), ...(claims === undefined ? {} : { claims }), ...(changes === undefined ? {} : { changes }), ...(files.length > 0 ? { presented: files } : {}) })
     saveSoon()
