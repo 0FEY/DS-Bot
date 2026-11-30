@@ -1773,7 +1773,12 @@ export class LocalAgentAdapter extends LlmAdapter {
             // how the chat tells it from the thought around it.
             const text = event.type === 'activity' ? `${thinkBuf === '' || thinkBuf.endsWith('\n') ? '' : '\n'}${event.text}\n` : event.text
             if (thinkIndex === -1) {
-              if (textIndex !== -1) { yield { type: 'block-end', index: textIndex, block: { type: 'text', text: textBuf } }; textIndex = -1; textBuf = '' }
+              if (textIndex !== -1) {
+                report({ type: 'text-block', index: textIndex, text: textBuf, cwd: live.cwd })
+                yield { type: 'block-end', index: textIndex, block: { type: 'text', text: textBuf } }
+                textIndex = -1
+                textBuf = ''
+              }
               yield { type: 'block-start', index: index++, blockType: 'reasoning' }
               thinkIndex = index - 1
             }

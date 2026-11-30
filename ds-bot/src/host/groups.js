@@ -296,7 +296,7 @@ export function extractGroupSessionLines(events, botNameOf = () => undefined) {
         const presented = presentedFiles(source.presented)
         const botId = source.senderSessionId
         const who = source.senderName ?? botNameOf(botId) ?? 'Bot'
-        lines.push({ who, ...(botId ? { botId } : {}), text, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...time })
+        lines.push({ who, ...(botId ? { botId } : {}), text, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(source.duration === undefined ? {} : { duration: source.duration }), ...time })
       }
       continue
     }
@@ -3898,7 +3898,7 @@ export function install(rt) {
           say(room, { who: sender.name, botId: sender.id, kind: post.done ? 'done' : post.stopped ? 'stopped' : post.again ? 'cut' : 'resumed', text: '', ...(post.changes === undefined ? {} : { changes: post.changes }) })
         } else {
           const presented = presentedFiles(post.presented)
-          say(room, { who: sender.name, botId: sender.id, text, exchangeId: post.exchangeId, ...(post.route ? { route: post.route } : {}), ...(post.files === undefined ? {} : { files: post.files }), ...(presented.length > 0 ? { presented } : {}), ...(post.claims === undefined ? {} : { claims: post.claims }), ...(post.changes === undefined ? {} : { changes: post.changes }), session: true, ...(post.late !== true && post.progress !== true ? { openingPost: true } : {}) })
+          say(room, { who: sender.name, botId: sender.id, text, exchangeId: post.exchangeId, ...(post.route ? { route: post.route } : {}), ...(post.files === undefined ? {} : { files: post.files }), ...(presented.length > 0 ? { presented } : {}), ...(post.claims === undefined ? {} : { claims: post.claims }), ...(post.changes === undefined ? {} : { changes: post.changes }), ...(post.duration === undefined ? {} : { duration: post.duration }), session: true, ...(post.late !== true && post.progress !== true ? { openingPost: true } : {}) })
         }
         callPost(room, round, sender, post.text ?? '', post)
         settleQueuedReportInRound(room, post)
@@ -4079,6 +4079,7 @@ export function install(rt) {
         ...(post.via === undefined ? {} : { via: post.via }),
         ...(post.claims === undefined ? {} : { claims: post.claims }),
         ...(post.changes === undefined ? {} : { changes: post.changes }),
+        ...(post.duration === undefined ? {} : { duration: post.duration }),
         ...(post.goal === 'draft' ? {} : { session: true }),
         ...(post.botId !== undefined && post.late !== true && post.progress !== true ? { openingPost: true } : {}),
       }, post.references)
@@ -4783,7 +4784,7 @@ export function install(rt) {
         // The round must not go on as if the book had the line: draw only once it landed.
         // `record.seq` is the number this line took; it is the seq the caller reports, and it
         // is known even when the write later fails (which throws and reports nothing).
-        const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) })
+        const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) })
         try {
           await rt.ledger.written?.(bookOf(room.id))
         } catch (error) {
@@ -4979,7 +4980,7 @@ export function install(rt) {
   }
   rt.postToRoom = postToRoom
 
-  async function lateRoomReply(sessionId, info, reply, { shown = false, toolCount = 0, turn } = {}) {
+  async function lateRoomReply(sessionId, info, reply, { shown = false, toolCount = 0, turn, duration } = {}) {
     const owner = rt.groupOwners.get(sessionId)
     const room = rt.roomOf(owner?.roomId ?? info.roomId)
     const member = rt.botOf(owner?.botId)
@@ -5156,6 +5157,7 @@ export function install(rt) {
             ...(hasFiles ? { presented: files } : {}),
             ...(claims === undefined ? {} : { claims }),
             ...(changes === undefined ? {} : { changes }),
+            ...(duration === undefined ? {} : { duration }),
           })
           postedSeq = line.seq
         } else if (changes !== undefined) {
@@ -5193,6 +5195,7 @@ export function install(rt) {
           ...delivered,
           ...(claims === undefined ? {} : { claims }),
           ...(changes === undefined ? {} : { changes }),
+          ...(duration === undefined ? {} : { duration }),
         })
       } else if (changes !== undefined) {
         await postToRoom(room, member, '', {
@@ -5249,7 +5252,36 @@ export function install(rt) {
     for (const entry of held.values()) clearTimeout(entry.timer)
     held.clear()
   }, 'ds-bot: group step lines')
-  const stepKey = (sessionId, info) => `${info?.exchangeId ?? ''}:${rt.live?.get(sessionId)?.turn ?? ''}`
+  const stepKey = (sessionId, info, local) => local && info?.exchangeId !== undefined
+    ? `local:${info.exchangeId}`
+    : `${info?.exchangeId ?? ''}:${rt.live?.get(sessionId)?.turn ?? ''}`
+  const withoutRetryEchoes = (parts, echoes, keyOf) => echoes === undefined ? parts
+    : parts.filter(part => {
+      if (echoes.next?.length === 0) return true
+      const key = keyOf(part)
+      if (isPass(key)) return true
+      const next = []
+      if (echoes.next === undefined) {
+        for (const [index, line] of echoes.lines.entries()) {
+          if (line === key) next.push(index + 1)
+        }
+      } else {
+        for (const index of echoes.next) {
+          if (echoes.lines[index] === key) next.push(index + 1)
+        }
+      }
+      echoes.next = next
+      if (next.length > 0) echoes.last = key
+      return next.length === 0
+    })
+  rt.withoutLocalRoomRetryEchoes = (sessionId, info, parts) => {
+    if (info?.retried !== true) return parts
+    const member = memberIn(sessionId, info)?.member
+    if (member === undefined) return parts
+    const entry = held.get(sessionId)
+    const echoes = entry?.key === stepKey(sessionId, info, true) ? entry.retryEchoes : undefined
+    return withoutRetryEchoes(parts, echoes, part => stripOwnName(member.name, part))
+  }
   const flushSteps = (sessionId) => {
     const entry = held.get(sessionId)
     if (entry === undefined) return undefined
@@ -5261,24 +5293,30 @@ export function install(rt) {
     entry.posted = text
     return postStep(sessionId, entry.info, text)
   }
-  rt.roomStepText = async (sessionId, info, raw, first) => {
+  rt.roomStepText = async (sessionId, info, raw, first, { local = false } = {}) => {
     const { room, member } = memberIn(sessionId, info) ?? {}
     if (room === undefined) return
-    const text = stripOwnName(member.name, raw)
-    if (isPass(text)) return
+    const parts = (Array.isArray(raw) ? raw : [raw]).map(part => stripOwnName(member.name, part)).filter(text => !isPass(text))
+    if (parts.length === 0) return
     const entry = held.get(sessionId) ?? { last: 0, lines: [] }
     held.set(sessionId, entry)
-    const key = stepKey(sessionId, info)
+    const key = stepKey(sessionId, info, local)
     if (entry.key !== key) {
       entry.key = key
       entry.lastLine = undefined
       entry.posted = undefined
+      entry.retryEchoes = undefined
     }
     entry.info = info
-    const line = text.trim()
-    if (line === entry.lastLine) return
-    entry.lastLine = line
-    entry.lines.push(text)
+    const lines = !local ? parts.filter(part => part !== entry.lastLine)
+      : withoutRetryEchoes(parts, info?.retried === true ? entry.retryEchoes : undefined, part => part)
+    if (lines.length === 0) return
+    if (local && info?.retried !== true) {
+      const echoes = entry.retryEchoes ??= { lines: [] }
+      echoes.lines.push(...lines)
+    }
+    entry.lastLine = lines.at(-1)
+    entry.lines.push(...lines)
     if ((first && info?.role === 'room') || Date.now() - entry.last >= ROOM_STEP_GAP_MS) return flushSteps(sessionId)
     entry.timer ??= setTimeout(() => void flushSteps(sessionId)?.catch(error => rt.warn('ds-bot: step lines from %s not posted: %s', member.name, error)), entry.last + ROOM_STEP_GAP_MS - Date.now())
   }
@@ -5290,10 +5328,15 @@ export function install(rt) {
     entry.last = Date.now()
     return entry.lines.splice(0).join('\n\n')
   }
-  rt.withRoomSteps = (sessionId, lines, reply) => {
+  rt.withRoomSteps = (sessionId, lines, reply, { local = false, info, lastTextBlock } = {}) => {
     const entry = held.get(sessionId)
+    const replay = local && info?.retried === true && entry?.key === stepKey(sessionId, info, true) ? entry.retryEchoes : undefined
+    if (reply === '' && replay?.next?.length > 0 && replay.last !== entry.lastLine && lastTextBlock !== undefined) {
+      const member = memberIn(sessionId, info)?.member
+      if (member !== undefined && !isPass(stripOwnName(member.name, lastTextBlock))) reply = replay.last
+    }
     const text = typeof reply === 'string' ? reply : ''
-    const repeated = text !== '' && (text === entry?.lastLine || (lines === '' && text === entry?.posted))
+    const repeated = !local && text !== '' && (text === entry?.lastLine || (lines === '' && text === entry?.posted))
     if (entry !== undefined) {
       entry.lastLine = undefined
       entry.posted = undefined
