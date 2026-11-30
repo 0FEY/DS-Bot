@@ -223,6 +223,13 @@ function runTurn(thread, turnId, text, effort, images = []) {
     notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
     return
   }
+  if (text.includes('group-promise')) {
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'promise', type: 'agentMessage', text: "I'll check the logs." } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought', type: 'reasoning', content: ['Which log would show the error?'] } })
+    thread.turn = undefined
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    return
+  }
   if (text.includes('group-progress')) {
     for (let step = 1; step <= 3; step += 1) {
       notice('item/completed', { threadId: thread.id, turnId, item: { id: `text-${step}`, type: 'agentMessage', text: `Starting step ${step}.` } })

@@ -1540,23 +1540,23 @@ export function install(rt) {
         }
         break
       case 'assistant/message': {
-        const content = event.data?.message?.content
+        const content = event.data?.message?.content ?? []
+        const blocks = Array.isArray(content) ? content : []
         const progress = entry.localProgress
         entry.localProgress = undefined
-        const text = (Array.isArray(content) ? content : [])
-          .filter((block, index) => block?.type === 'text' && typeof block.text === 'string'
-            && block.text.trim() !== '' && progress?.get(index) !== block.text)
-          .map(block => block.text)
-          .join('\n\n')
-          .trim()
-        const called = Array.isArray(content) && content.some(block => block?.type === 'tool-call')
+        const texts = blocks.map(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '' ? block.text : '')
+        const fullText = texts.filter(Boolean).join('\n\n').trim()
+        const text = progress === undefined ? fullText
+          : texts.filter((part, index) => part !== '' && progress.get(index) !== part).join('\n\n').trim()
+        const called = blocks.some(block => block?.type === 'tool-call')
         const messageUsage = event.data?.usage ?? usageChunk(event.data?.stream)
         if (messageUsage !== undefined) entry.usage = messageUsage
         if (text !== '' && text !== HANDOFF_ACK) {
           entry.texts.push(absoluteLinks(text, rt.sessionFolder?.(session)))
           if (entry.turn !== undefined) showSteps(id, entry, called ? entry.texts.length : entry.texts.length - 1)
         }
-        entry.lastText = text
+        entry.lastText = fullText
+        entry.lastReplyText = text
         entry.lastCalled = called
         entry.step = called && text !== HANDOFF_ACK ? stripWrittenCalls(text) || undefined : undefined
         break
@@ -1578,7 +1578,7 @@ export function install(rt) {
         const texts = entry.texts.slice(entry.shown)
         const wroteText = entry.texts.length > 0
         const shown = entry.shown > 0 || (info?.retried === true && promisedOpenings.delete(info.exchangeId))
-        const { lastText, lastCalled } = entry
+        const { lastText, lastReplyText, lastCalled } = entry
         const usage = entry.usage
         const toolCount = entry.toolCount ?? 0
         const workToolCount = entry.workToolCount ?? 0
@@ -1615,6 +1615,7 @@ export function install(rt) {
         entry.localDoing = undefined
         entry.calls = undefined
         entry.lastText = undefined
+        entry.lastReplyText = undefined
         entry.lastCalled = undefined
         entry.usage = undefined
         if (steerCut || suppressedSubagent) {
@@ -1708,11 +1709,9 @@ export function install(rt) {
             }
           }
           if (promisedOnly) {
-            const opening = stripWrittenCalls(lastText ?? '')
-            if (opening !== '') {
-              rememberStopped(promisedOpenings, info.exchangeId)
-              void rt.roomStepText?.(id, info, opening, !shown)?.catch(() => {})
-            }
+            const opening = [held, stripWrittenCalls(lastReplyText ?? '')].filter(Boolean).join('\n\n')
+            if (shown || opening !== '') rememberStopped(promisedOpenings, info.exchangeId)
+            if (opening !== '') void rt.roomStepText?.(id, info, opening, !shown)?.catch(() => {})
             roomWaiters.get(info.exchangeId)?.touch()
             void retryPromisedWork(id, info).catch(error => onRetryFailed('ds-bot: asking %s to run its promised work failed: %s', error))
           } else {

@@ -1664,9 +1664,9 @@ test('a member whose every message went out while it worked counts as posted, no
   assert.deepEqual([result().passed, result().replies.map(reply => reply.text)], [[], ['我看一下。']])
 })
 
-test('Codex group turns show progress during a single CLI step and do not repeat it at completion', async (t) => {
-  const provider = 'local-codex-cli'
-  const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
+const codexProvider = 'local-codex-cli'
+
+function codexGroupAdapter(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'ds-bot-codex-group-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const adapter = new LocalAgentAdapter({
@@ -1681,6 +1681,13 @@ test('Codex group turns show progress during a single CLI step and do not repeat
     }, { findExecutable: path => path }),
   })
   t.after(() => adapter.dispose())
+  return adapter
+}
+
+test('Codex group turns show progress during a single CLI step and do not repeat it at completion', async (t) => {
+  const provider = codexProvider
+  const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
+  const adapter = codexGroupAdapter(t)
   const result = host.round('codex-progress', host.say('@Writer group-progress'))
   await settle(() => host.agentOf('gb').calls.length === 1)
   const message = host.begin('gb')
@@ -1697,6 +1704,32 @@ test('Codex group turns show progress during a single CLI step and do not repeat
   await settle(() => result() !== undefined)
   assert.deepEqual(firstProgress ?? [], ['Starting step 1.'])
   assert.deepEqual(writerText(host), ['Starting step 1.', 'Starting step 2.\n\nStarting step 3.\n\nAll steps completed.'])
+})
+
+test('a Codex group turn retries a promise that was already shown before reasoning', async (t) => {
+  const provider = codexProvider
+  const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
+  const adapter = codexGroupAdapter(t)
+  const result = host.round('codex-promise', host.say('@Writer group-promise'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const message = host.begin('gb')
+  const content = []
+  for await (const chunk of adapter.stream({ provider, model: 'default', sessionId: 'gb', messages: [{ ...message, role: 'user' }] })) {
+    if (chunk.type === 'block-end') content[chunk.index] = chunk.block
+  }
+  assert.deepEqual((await progress(host)).replies.map(reply => reply.text), ["I'll check the logs."])
+  host.emit('gb', 'assistant/message', { message: { content } })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  await settle(() => host.agentOf('gb').calls.length === 2 || result() !== undefined)
+  assert.equal(host.agentOf('gb').calls.length, 2, 'the turn should retry rather than settle')
+  const retry = host.begin('gb')
+  assert.equal(retry.source.exchangeId, message.source.exchangeId)
+  assert.equal(retry.source.retried, true)
+  assert.match(text(retry), /stopped before calling any tool/)
+  host.finish('gb', 'The logs show a port conflict.')
+  await settle(() => result() !== undefined)
+  assert.deepEqual(writerText(host), ["I'll check the logs.", 'The logs show a port conflict.'])
 })
 
 test('distinct assistant text blocks in one group reply remain separate paragraphs', async (t) => {
