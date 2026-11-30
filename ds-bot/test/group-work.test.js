@@ -1845,6 +1845,12 @@ for (const { title, marker, updates, twice = false } of [
     updates: ['Reading the log headers.'],
     twice: true,
   },
+  {
+    title: 'a Codex retry delivers a previously posted conclusion after a new correction',
+    marker: 'group-repeat-progress-corrected',
+    updates: ['Correction: the headers may be stale.', 'Reading the log headers.'],
+    twice: true,
+  },
 ]) test(title, async (t) => {
   const provider = codexProvider
   const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })

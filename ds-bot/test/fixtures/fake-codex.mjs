@@ -298,7 +298,7 @@ function runTurn(thread, turnId, text, effort, images = []) {
         notice('item/completed', { threadId: thread.id, turnId, item: { id: 'repeat-2', type: 'agentMessage', text: 'Reading the log headers.' } })
         notice('item/completed', { threadId: thread.id, turnId, item: { id: 'read-again', type: 'reasoning', content: ['Check again.'] } })
       }
-      const recheck = text.includes('group-repeat-progress-recheck')
+      const recheck = text.includes('group-repeat-progress-recheck') || text.includes('group-repeat-progress-corrected')
       if (recheck) {
         notice('item/completed', { threadId: thread.id, turnId, item: { id: 'correction', type: 'agentMessage', text: 'Correction: the headers may be stale.' } })
         notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-2', type: 'reasoning', content: ['Check again.'] } })
