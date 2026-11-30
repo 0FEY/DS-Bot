@@ -156,6 +156,7 @@ const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'subagent_codex', 'subage
 const HIDDEN_TOOL_GROUPS = [[BLOCKING_QUESTION_TOOL, ...GOAL_TOOLS], DELEGATION_TOOLS]
 const HIDDEN_TOOLS = HIDDEN_TOOL_GROUPS.flat()
 const HIDDEN_SECTIONS = new Set([...HIDDEN_TOOLS.map(name => `tool:${name}`), 'tool:goal', 'team:policy'])
+const LOCAL_CLI_SECTIONS = new Set(['bot-team-rules', 'bot-identity', 'bot-memory', 'feature-packs'])
 const GOAL_REFUSAL = 'Bot chats do not run /goal. To give a group a goal, use Set a goal in its + menu.'
 const SCHEDULE_TARGET_TOOLS = ['schedule_create', 'schedule_edit']
 const TASK_HIDDEN_GLOBAL_TOOLS = ['browser_handoff', ...SCHEDULE_TARGET_TOOLS]
@@ -2637,18 +2638,19 @@ export function install(rt) {
     const hidden = new Set([...HIDDEN_TOOLS, ...hiddenSessionTools(id)])
     const localCli = rt.contextRuntime?.isLocal?.(agent?.session ?? id) === true
     const bridged = localCli ? new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action']) : undefined
+    const scopedTools = scoped.get(id)?.added
+    const hasBridgedTool = name => bridged?.has(name) && !hidden.has(name) && scopedTools?.has(name) === true
     const dropTool = tool => hidden.has(tool?.name)
     const dropSection = (section) => {
       const name = section?.name
       if (HIDDEN_SECTIONS.has(name)) return true
       if (typeof name === 'string' && name.startsWith('tool:')) {
         const toolName = name.slice(5)
-        if (hidden.has(toolName)) return true
-        // Local agent CLIs use their own file/shell/search tools and only receive
-        // DS Bot's bridged team tools over MCP; strip DSH's built-in tool prose.
-        if (bridged !== undefined && !bridged.has(toolName)) return true
+        return hidden.has(toolName) || (bridged !== undefined && !bridged.has(toolName))
       }
-      return false
+      // Plugins can contribute tool instructions outside the tool: namespace.
+      // Local CLIs need only DS Bot context and prose for bridged tools.
+      return localCli && !LOCAL_CLI_SECTIONS.has(name) && !rt.isBridgedPluginPromptSection?.(name, hasBridgedTool)
     }
     const filterTools = Array.isArray(assembled.tools) && assembled.tools.some(dropTool)
     const filterSections = Array.isArray(assembled.sections) && assembled.sections.some(dropSection)
