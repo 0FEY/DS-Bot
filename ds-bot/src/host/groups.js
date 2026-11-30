@@ -4389,6 +4389,7 @@ export function install(rt) {
           throw error
         }
         drawLine(room, record)
+        loggedSeq = record.seq
         // The round can close while that write is awaited. `running` is the snapshot found
         // above, so a round that closed meanwhile still reads as open here: ask the live map.
         const live = runningRound(room.id)
