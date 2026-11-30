@@ -529,6 +529,21 @@ test('a recovered group clarification turn publishes the files it presents', asy
   assert.deepEqual(rows[0].presented?.map(({ path, description }) => ({ path, description })), [file])
 })
 
+test('a worker can ask a second question in its recovered group clarification turn', async (t) => {
+  const { host, workId } = await recoverGroupClarification(t)
+  assert.match(await host.tool('ask_back', { question: 'Should I check the links too?' }, 'gb'), /Your turn is paused/)
+  await settle(() => host.agentOf('ga').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('ga')), /Should I check the links too\?/)
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded' } })
+  await settle(() => rt.coordDb.getWork(workId)?.status !== 'running')
+  await host.tool('answer_work', { work_id: workId, answer: 'Yes, check the links too.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('gb')), /Yes, check the links too\./)
+  host.finish('gb', 'The docs and links are correct.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+})
+
 test('replaying a queued group result after the batch closed cannot wake its caller again', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const host = await start(t)
