@@ -25979,6 +25979,7 @@ var LIVE_ROSTER_FIELDS = [
   { key: "memoryReviews", mode: "json", fallback: {} },
   { key: "plugins", mode: "json", fallback: null },
   { key: "inbox", mode: "json", fallback: null },
+  { key: "botTails", mode: "json", fallback: {} },
   { key: "speech", mode: "boolean", fallback: false },
   { key: "telemetryPrompt", mode: "boolean", fallback: false },
   { key: "releaseNotes", mode: "json", fallback: null }
@@ -37424,7 +37425,10 @@ function orderedTeamEntries(roster, updatedAtOf) {
     ...(roster.agents ?? []).map((item) => ({ kind: "agent", item }))
   ];
   return orderConversations(entries2, ({ kind, item }) => {
-    if (kind !== "agent") return updatedAtOf(currentPart(item));
+    if (kind !== "agent") {
+      const savedAt = kind === "bot" ? roster.botTails?.[item.id]?.lastAt : item.lastAt;
+      return Math.max(activityTime(updatedAtOf(currentPart(item))), activityTime(savedAt));
+    }
     const ids = Array.isArray(item.sessions) ? item.sessions : [];
     return ids.reduce((latest, id) => Math.max(latest, activityTime(updatedAtOf(id))), 0);
   });
@@ -56300,11 +56304,12 @@ var waitingFor = (roster, waits) => {
   const names = [...(waits?.bots ?? []).map((id) => roster.byId[id]?.name), ...(waits?.rooms ?? []).map((id) => roster.roomsById[id]?.name)].filter(Boolean);
   return names.length === 0 ? "" : t("Waiting for {names}", { names: names.join(t(" and ")) });
 };
-var sameBotRow = (a, b2) => a.bot === b2.bot && a.wide === b2.wide && a.marked === b2.marked && a.actions === b2.actions && a.onDragStart === b2.onDragStart && a.useSessions === b2.useSessions && a.useBotCompletions === b2.useBotCompletions && a.useSessionStatus === b2.useSessionStatus && a.useSessionRetainInfo === b2.useSessionRetainInfo && a.useActivity === b2.useActivity && a.useWork === b2.useWork && a.roster.mainBotId === b2.roster.mainBotId && a.roster.mainBotIds === b2.roster.mainBotIds && a.roster.byId === b2.roster.byId && a.roster.roomsById === b2.roster.roomsById && a.roster.exchangeTurns === b2.roster.exchangeTurns && a.roster.inbox === b2.roster.inbox;
+var sameBotRow = (a, b2) => a.bot === b2.bot && a.wide === b2.wide && a.marked === b2.marked && a.actions === b2.actions && a.onDragStart === b2.onDragStart && a.useSessions === b2.useSessions && a.useBotCompletions === b2.useBotCompletions && a.useSessionStatus === b2.useSessionStatus && a.useSessionRetainInfo === b2.useSessionRetainInfo && a.useActivity === b2.useActivity && a.useWork === b2.useWork && a.roster.mainBotId === b2.roster.mainBotId && a.roster.mainBotIds === b2.roster.mainBotIds && a.roster.byId === b2.roster.byId && a.roster.roomsById === b2.roster.roomsById && a.roster.exchangeTurns === b2.roster.exchangeTurns && a.roster.botTails?.[a.bot.id]?.preview === b2.roster.botTails?.[b2.bot.id]?.preview && a.roster.inbox === b2.roster.inbox;
 var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCompletions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, wide, marked: marked2, onDragStart }) {
   const id = bot.id;
   const part = currentPart(bot);
-  const preview = useSessions((list) => previewOf(list, part, roster.exchangeTurns[part]));
+  const livePreview = useSessions((list) => previewOf(list, part, roster.exchangeTurns[part]));
+  const preview = livePreview || roster.botTails?.[id]?.preview;
   const completionUnread = useBotCompletions((unread2) => unread2[part] === true);
   const running = useSessionStatus((map) => map.get(part)?.running === true);
   const active = useSessionRetainInfo(part, (info) => (info?.retainedBy?.mainView ?? 0) > 0);
