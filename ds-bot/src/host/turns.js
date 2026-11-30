@@ -583,11 +583,15 @@ export function install(rt) {
     if (rt.groupOwners.has(id)) rt.touchRoomTurn?.(id)
     if (event.type === 'text-block') {
       const text = event.text.trim()
-      if (text !== '' && text !== HANDOFF_ACK && canShowSteps(id, entry)) {
-        const progress = entry.localProgress ??= new Map()
-        progress.set(event.index, event.text)
-        entry.texts.push(absoluteLinks(text, event.cwd))
+      if (text !== '' && text !== HANDOFF_ACK && speaksInGroup(id, entry.info)) {
+        const position = entry.texts.push(absoluteLinks(text, event.cwd)) - 1
         showSteps(id, entry, entry.texts.length)
+        if (entry.shown > position) {
+          const progress = entry.localProgress ??= new Map()
+          progress.set(event.index, event.text)
+        } else {
+          entry.texts.pop()
+        }
       }
       return
     }
@@ -637,11 +641,9 @@ export function install(rt) {
       || (rt.workOf?.(info) !== undefined && rt.ownsWork?.(botId, rt.workOf(info)) === true))
   const speaksInGroup = (id, info) => rt.groupOwners.has(id) && !(info !== undefined && expectsReply(info))
 
-  const canShowSteps = (id, { info, suppressedSubagent }) => !suppressedSubagent && speaksInGroup(id, info)
-    && !(info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))
   const showSteps = (id, entry, upTo) => {
-    if (!canShowSteps(id, entry)) return
     const info = entry.info
+    if (entry.suppressedSubagent || !speaksInGroup(id, info) || (info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))) return
     for (; entry.shown < upTo; entry.shown += 1) {
       const text = stripWrittenCalls(entry.texts[entry.shown])
       if (text !== '') void rt.roomStepText?.(id, info, text, entry.shown === 0)?.catch(error => rt.warn('ds-bot: step text from %s not posted: %s', id, error))
