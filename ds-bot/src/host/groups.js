@@ -873,9 +873,11 @@ export function install(rt) {
     try {
       const session = await groupSessionFor(room, member)
       if (session === undefined) return true
+      let queuedAgent
       if (recover) {
         const delivery = await rt.queryDeliveryStatus(session.id, { idempotencyKey: exchangeId })
-        if (delivery?.status !== 'not_found') return true
+        if (delivery?.status === 'queued') queuedAgent = await rt.resolveAgent(session.id)
+        else if (delivery?.status !== 'not_found') return true
       }
       const latest = handle.getWork(workId)
       if (latest === undefined || TERMINAL_STATUSES.has(latest.status) || isHeldRoomStatus(latest.status)) return true
@@ -884,6 +886,12 @@ export function install(rt) {
         if (recover && (!asker || TERMINAL_STATUSES.has(asker.status) || isHeldRoomStatus(asker.status))) return true
         const waits = handle.listWaits({ workId: payload.askWork, kind: 'ask', status: 'open' })
         if (!waits.some(wait => wait.waitId === message.waitId)) return true
+        if (queuedAgent !== undefined) {
+          // Questions are keyed per inbox row; the caller's active key may belong to its own delegation.
+          const queued = findParkedRoomDelivery(queuedAgent, exchangeId)
+          if (queued !== undefined) await wakeParkedRoomDelivery(queuedAgent, exchangeId, queued)
+          return true
+        }
       } else {
         if (latest.status === 'running' || hasPendingChildWork(workId)
           || handle.listWaits({ workId, status: 'open' }).some(wait => wait.required)) return true
@@ -2196,6 +2204,28 @@ export function install(rt) {
     source && typeof source === 'object' && key
     && (source.idempotencyKey === key || source.rpcId === key || source.exchangeId === key),
   )
+
+  function findParkedRoomDelivery(agent, key) {
+    const nextStep = agent.inbox?.nextStep?.find(message => matchesKey(message.source, key))
+    if (nextStep !== undefined) return { parked: nextStep, target: 'next-step' }
+    const nextTurn = agent.inbox?.nextTurn?.find(message => matchesKey(message.source, key))
+    if (nextTurn !== undefined) return { parked: nextTurn, target: 'next-turn' }
+    return undefined
+  }
+
+  async function wakeParkedRoomDelivery(agent, key, { parked, target }) {
+    const msg = createUserMessage({ content: parked.content, source: parked.source })
+    const caps = rt.dshCapabilities?.(agent)
+    if (caps?.idempotency && typeof agent.send === 'function') {
+      agent.send(msg, target, true, { idempotencyKey: key })
+    } else {
+      agent.inbox?.remove?.(parked.id)
+      if (target === 'next-step' && typeof agent.steer === 'function') agent.steer(msg)
+      else agent.followup(msg)
+    }
+    await ctx.sessions?.flush?.(agent.session)
+  }
+
   const assistantTextOf = (content) => {
     if (typeof content === 'string') return content
     if (!Array.isArray(content)) return ''
@@ -2440,24 +2470,12 @@ export function install(rt) {
 
     if (deliveryStatus?.status === 'queued') {
       const key = work.activeDeliveryKey
-      const nextStepHit = (agent.inbox?.nextStep ?? []).find(m => matchesKey(m?.source, key))
-      const nextTurnHit = nextStepHit ? undefined : (agent.inbox?.nextTurn ?? []).find(m => matchesKey(m?.source, key))
-      const parked = nextStepHit ?? nextTurnHit
-      const target = nextStepHit ? 'next-step' : 'next-turn'
-      if (parked !== undefined) {
+      const queued = findParkedRoomDelivery(agent, key)
+      if (queued !== undefined) {
         // Attach the group-owned observer BEFORE waking the parked message so its `turn/end`
         // settles strictly through `settleRoomCallWork` (never generic `dsh-adapter` `activeClaims`).
         watchAdoptedRoomTurn(room, member, work, sessionId, key, undefined)
-        const msg = createUserMessage({ content: parked.content, source: parked.source })
-        const caps = rt.dshCapabilities?.(agent)
-        if (caps?.idempotency && typeof agent.send === 'function') {
-          agent.send(msg, target, true, { idempotencyKey: key })
-        } else {
-          agent.inbox?.remove?.(parked.id)
-          if (target === 'next-step' && typeof agent.steer === 'function') agent.steer(msg)
-          else agent.followup(msg)
-        }
-        await ctx.sessions?.flush?.(agent.session)
+        await wakeParkedRoomDelivery(agent, key, queued)
         return
       }
       // Message left inbox between cold D2 check and hydration: re-query D2 and apply group rules.

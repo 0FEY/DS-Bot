@@ -544,15 +544,20 @@ test('a worker can ask a second question in its recovered group clarification tu
   await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
 })
 
-test('startup delivers a saved group question that never reached the caller inbox', async (t) => {
+for (const queued of [false, true]) test(`startup delivers a saved group question ${queued ? 'parked in' : 'that never reached'} the caller inbox`, async (t) => {
   let host
   host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
   const room = rt.roomOf('r1')
   const { workId } = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
   const key = 'interrupted-ask-back'
   rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
-  rt.askBackWork(workId, 'Which guide should I check?')
+  const { targetWorkId, message } = rt.askBackWork(workId, 'Which guide should I check?')
   host.agentOf('ga').session.snapshotEvents = () => []
+  if (queued) {
+    await rt.wakeRoomClarification(targetWorkId, 'ask', message)
+    assert.equal(host.agentOf('ga').inbox.nextTurn.length, 1)
+    host.agentOf('ga').calls.length = 0
+  }
   const queryDeliveryStatus = rt.queryDeliveryStatus
   rt.queryDeliveryStatus = async (sid, query, opts) => sid === 'gb' && query.idempotencyKey === key
     ? { status: 'aborted', consumed: true, turn: 1, interruptedTools: ['ask_back'] }
@@ -560,6 +565,7 @@ test('startup delivers a saved group question that never reached the caller inbo
 
   await rt.settleRoomBatches()
   assert.equal(host.agentOf('ga').inbox.nextTurn.length, 1, 'reconciliation must deliver the persisted question')
+  assert.equal(host.agentOf('ga').calls.length, 1, 'reconciliation must wake the caller')
   await rt.settleRoomBatches()
   assert.equal(host.agentOf('ga').inbox.nextTurn.length, 1, 'the queued question must not be delivered twice')
   assert.match(text(host.begin('ga')), /Which guide should I check\?/)
