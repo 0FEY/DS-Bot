@@ -1694,7 +1694,8 @@ export function install(rt) {
           }
         }
         if (owner !== undefined && info?.role === 'kickoff') rt.clearSentKickoff?.(owner)
-        const wroteCall = failure === undefined && reason?.kind === 'completed' && lastCalled !== true && writesToolCall(lastReplyText)
+        const wroteCall = failure === undefined && reason?.kind === 'completed' && lastCalled !== true
+          && (writesToolCall(lastReplyText) || (lastReplyText === '' && toolCount === 0 && writesToolCall(lastText)))
         const promisedOnly = !wroteCall && failure === undefined && reason?.kind === 'completed'
           && toolCount === 0 && lastCalled !== true && info?.role === 'room' && !info.resultRef
           && promisesWork(lastText) && !rt.callsRoomMember?.(id, info, lastText)
