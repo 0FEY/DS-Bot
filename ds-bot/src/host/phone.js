@@ -134,10 +134,11 @@ const invalid = message => Object.assign(new Error(message), { code: 'bot/invali
 export function remoteState(state, { browser = false } = {}) {
   if (!state || typeof state !== 'object') return state
   let next = state
-  if (Object.hasOwn(next, 'userQuestions') || Object.hasOwn(next, 'sessionQueues')) {
+  if (Object.hasOwn(next, 'userQuestions') || Object.hasOwn(next, 'sessionQueues') || Object.hasOwn(next, 'cloudAuth')) {
     next = { ...next }
     delete next.userQuestions
     delete next.sessionQueues
+    delete next.cloudAuth
   }
   if (next.phone && Object.hasOwn(next.phone, 'pairing')) {
     const phone = { ...next.phone }
@@ -440,6 +441,8 @@ export function install(rt) {
       url: serverUrl(),
       identity: identity(),
       accessToken: data.accessToken,
+      getAccountToken: (opts) => rt.cloudAuthToken?.(opts),
+      onAuthError: () => { rt.publishLive?.() },
       name: hostname(),
       admits: (deviceId, key) => registry.admits(deviceId, key),
       authorize: (deviceId, key, hello) => registry.authorize(deviceId, key, hello),
@@ -450,21 +453,38 @@ export function install(rt) {
         readyCount = count
         reconcileFeed()
       },
+      onStatus: () => { rt.publishLive?.() },
     })
     linkServer = serverUrl()
     link.start()
     reconcileFeed()
   }
 
+  rt.phoneOnCloudAuthChanged = () => {
+    if (link === null) return
+    const signedIn = rt.cloudAuthView?.()?.signedIn === true
+    if (signedIn) {
+      link.reconnectNow()
+      return
+    }
+    // After sign-out, drop the current socket and re-establish so auth-required
+    // relays immediately stop forwarding under the old session.
+    void stop()?.then(() => reconcile(), () => reconcile())
+  }
+
   rt.phoneView = () => {
     reconcile()
     if (pairing !== null && !registry.pairingOpen()) pairing = null
     const connected = new Set(link?.connectedDevices() ?? [])
+    const authError = link?.authError
+    const authRequired = authError === 'ACCOUNT_AUTH_REQUIRED' || authError === 'ACCOUNT_AUTH_INVALID'
     const reason = blocked ?? link?.error
     return {
       server: serverUrl(),
       on: data.on === true,
       status: link?.status ?? 'off',
+      ...(authRequired ? { authRequired: true } : {}),
+      ...(authError ? { authError } : {}),
       ...(reason === undefined ? {} : { error: reason }),
       phones: registry.list().map(({ deviceId, name, pairedAt, kind, push }) => ({
         id: deviceId,

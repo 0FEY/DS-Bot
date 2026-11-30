@@ -29,6 +29,7 @@ import {
   BotSettingsForm,
   BrowserPage,
   CapabilitiesPage,
+  CloudAccountPage,
   ComputerPage,
   ConnectorsPage,
   CreateBot,
@@ -627,18 +628,20 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const hasServices = actions.deepseekServices !== undefined
   const hasSurface = typeof actions.setSurface === 'function'
   const hasAccount = hasSection(dsh, 'account')
+  const hasCloudAccount = typeof actions.cloudAuthStatus === 'function'
+  const hasAnyAccount = hasAccount || hasCloudAccount
   const hasWebSearch = hasSection(dsh, 'web-search')
   const hasEngineDiagnostics = hasSection(dsh, 'engine-diagnostics')
   const ownWindow = dsh?.ownWindow ?? (dsh === undefined)
   const pageAvailable = key => (key !== 'models' || actions.providers !== undefined)
     && (key !== 'deepseek-services' || actions.deepseekServices !== undefined)
-    && (key !== 'account' || hasAccount)
+    && (key !== 'account' || hasAnyAccount)
     && (key !== 'web-search' || hasWebSearch)
     && (key !== 'shortcuts' || ownWindow)
   const groups = useMemo(() => NAV_GROUPS.map(group => ({
     ...group,
     pages: group.pages.filter(([key]) => pageAvailable(key)),
-  })).filter(group => group.pages.length > 0), [hasProviders, hasServices, hasAccount, hasWebSearch, ownWindow])
+  })).filter(group => group.pages.length > 0), [hasProviders, hasServices, hasAnyAccount, hasWebSearch, ownWindow])
 
   const extra = dshPages(dsh)
   const [rawSectionId, rawSubTarget] = typeof id === 'string' && (page === 'dsh' || page === 'plugins') ? id.split(':', 2) : [id, undefined]
@@ -1080,6 +1083,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
           narrow: narrowNav,
           keyMissing,
         }) : null,
+        shown === 'account' && hasCloudAccount ? h(CloudAccountPage, { roster, actions, Section: SetSection, Row: SetRow }) : null,
         shown === 'account' && hasAccount ? h('div', { className: 'bt-dsh-section' }, dsh.renderSlot('settings.section', { close, openModels: () => actions.openSettings('models') }, { only: 'account' })) : null,
         shown === 'general' ? h(GeneralPage, { roster, actions, run, dsh, openAdvanced: advancedToken }) : null,
         shown === 'appearance' ? h(AppearancePage, { roster, actions, run, Section: SetSection, Row: SetRow, Choice, Switch, ownWindow: dsh?.ownWindow ?? (dsh === undefined), dshRows: lookRows(dsh) }) : null,

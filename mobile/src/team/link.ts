@@ -475,6 +475,9 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
 export function errorText(error: unknown): string {
   const code = (error as { code?: unknown })?.code
   if (rejected(error)) return t('The computer did not accept this phone. Show a new QR code on the computer and scan it again.')
+  if (code === 'ACCOUNT_AUTH_REQUIRED') return t('Sign in with your DS Bot cloud account to use this Relay Server.')
+  if (code === 'ACCOUNT_AUTH_EXPIRED') return t('Your DS Bot cloud session expired. Sign in again.')
+  if (code === 'ACCOUNT_AUTH_INVALID') return t('Your DS Bot cloud session is no longer valid. Sign in again.')
   if (code === 'HOST_OFFLINE') return t('The computer is not connected to the Server. Check that DS Bot is open and phone access is on.')
   if (code === 'SERVER_UNREACHABLE') return t('Could not reach the Server. Check the network. If the computer\'s Server address changed, pair again under Computers.')
   return t(error instanceof Error ? error.message : String(error))

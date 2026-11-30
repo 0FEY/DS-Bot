@@ -416,6 +416,7 @@ export function install(rt) {
     connectors: rt.connectorsView(),
     capabilityStatuses: rt.capabilityStatusesView(),
     phone: rt.phoneView(),
+    cloudAuth: rt.cloudAuthView?.() ?? null,
     api: rt.apiView?.() ?? null,
     imStatus: rt.imStatusView?.() ?? {},
     imVia: rt.imViaView?.() ?? {},
@@ -1190,6 +1191,11 @@ export function install(rt) {
         case 'phone-pair-cancel':
         case 'phone-remove':
           return ok(await rt.phoneEndpoint(endpoint, body))
+        case 'cloud-auth-status':
+        case 'cloud-auth-start':
+        case 'cloud-auth-cancel':
+        case 'cloud-auth-signout':
+          return ok(await rt.cloudAuthEndpoint(endpoint, body))
         case 'api-set':
         case 'api-token-create':
         case 'api-token-update':

@@ -1048,6 +1048,19 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-phone-pair-copy{display:flex;flex-direction:column;gap:8px;font-size:14px;line-height:20px}
 .bt-phone-pair-actions{display:flex;flex-wrap:wrap;gap:8px}
 @media(max-width:700px){.bt-phone-pair{flex-direction:column;align-items:flex-start}}
+.bt-cloud-account{display:flex;flex-direction:column;gap:20px;margin-bottom:20px}
+.bt-cloud-profile{justify-content:space-between;gap:12px}
+.bt-cloud-identity{display:flex;align-items:center;gap:12px;min-width:0}
+.bt-cloud-avatar{width:36px;height:36px;border-radius:50%;corner-shape:round;object-fit:cover;flex:none;background:var(--bt-hover)}
+.bt-cloud-avatar-fallback{display:inline-flex;align-items:center;justify-content:center;font-size:14px;font-weight:600;color:var(--bt-ink)}
+.bt-cloud-meta{display:flex;flex-direction:column;gap:4px;min-width:0}
+.bt-cloud-name{font-size:14px;font-weight:500;color:var(--bt-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-cloud-sub{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.bt-cloud-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.bt-cloud-provider-btn{display:inline-flex;align-items:center;gap:6px}
+.bt-cloud-icon{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px}
+.bt-cloud-icon svg{width:15px;height:15px}
+.bt-cloud-error{padding:0 12px 12px}
 .bt-api{display:flex;flex-direction:column;gap:16px}
 .bt-api-bind{gap:10px;align-items:flex-end}
 .bt-api-bind-fields{display:flex;flex:1;gap:10px;min-width:0}

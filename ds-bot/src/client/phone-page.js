@@ -5,6 +5,7 @@ import { dateLocale, t } from './i18n.js'
 import { browserPairingUrl } from './phone-browser.js'
 
 const OFF = { server: '', on: false, status: 'off', phones: [], pairing: null }
+const OFFICIAL_RELAY = 'wss://relay.dsbot.app/v1/link'
 // The quiet zone around a QR code is part of the code: scanners need it to find the edges.
 const QUIET = 4
 
@@ -50,6 +51,10 @@ const APP_DOWNLOAD = 'https://github.com/Fei-Craft/DS-Bot/releases/latest'
 export function PhonePage({ roster, actions, Section, Row }) {
   const readOnly = Boolean(roster?.readOnly)
   const phone = roster.phone ?? OFF
+  const cloudAuth = roster.cloudAuth ?? null
+  const cloudSignedIn = Boolean(cloudAuth?.signedIn && cloudAuth?.user)
+  const isOfficialServer = !phone.server || phone.server === OFFICIAL_RELAY
+  const showCloudRow = Boolean(actions.openSettings) && (cloudSignedIn || phone.authRequired || isOfficialServer)
   const [server, setServer] = useState(phone.server)
   const [editingServer, setEditingServer] = useState(false)
   const [wantPair, setWantPair] = useState(false)
@@ -130,6 +135,18 @@ export function PhonePage({ roster, actions, Section, Row }) {
   }
   return h('div', { className: 'bt-phone' },
     h(Section, { title: t('Connection') },
+      showCloudRow ? h(Row, {
+        label: t('DS Bot Cloud'),
+        hint: cloudSignedIn
+          ? (cloudAuth.user.displayName || cloudAuth.user.email || t('Signed in'))
+          : (phone.authRequired ? t('Sign in required for this Relay Server') : t('Not signed in')),
+        className: !cloudSignedIn && phone.authRequired ? 'bt-phone-warn' : '',
+      },
+      h('button', {
+        type: 'button',
+        className: !cloudSignedIn && phone.authRequired ? 'bt-send bt-soft-sm' : 'bt-soft bt-soft-sm',
+        onClick: () => actions.openSettings('account'),
+      }, cloudSignedIn ? t('Manage') : t('Sign in'))) : null,
       h(Row, { label: t('Phone access'), hint: statusText(phone), className: phone.error || phone.status === 'offline' ? 'bt-phone-warn' : '' },
         h(Switch, {
           on: phone.on,

@@ -35,6 +35,10 @@ export interface HostLinkOptions {
   url: string
   identity: DeviceIdentity
   accessToken: string
+  /** Optional cloud account JWT (or async provider) for auth-enabled Relay Servers. */
+  accountToken?: string
+  getAccountToken?: (options?: { forceRefresh?: boolean }) => string | undefined | Promise<string | undefined>
+  onAuthError?: (code: string, message: string) => void
   name?: string
   /** Whether a device may start a handshake. */
   admits(deviceId: string, identityKey: string): boolean
@@ -99,6 +103,8 @@ export class HostLink {
   private endAttempt?: () => void
   private currentStatus: HostLinkStatus = 'stopped'
   private lastError?: string
+  private lastAuthError?: string
+  private forceRefreshNext = false
   private readonly statusWaiters = new Set<() => void>()
 
   constructor(options: HostLinkOptions) {
@@ -112,6 +118,16 @@ export class HostLink {
 
   /** Why the last connect attempt failed, kept for surfaces that show 'offline'. */
   get error(): string | undefined { return this.lastError }
+
+  /** Set when the Server rejected the cloud account token (e.g. ACCOUNT_AUTH_REQUIRED). */
+  get authError(): string | undefined { return this.lastAuthError }
+
+  /** Wakes the reconnect loop immediately, e.g. right after the user signs in. */
+  reconnectNow(): void {
+    this.lastAuthError = undefined
+    this.forceRefreshNext = false
+    if (this.currentStatus === 'offline') this.wake?.()
+  }
 
   start(): void {
     if (this.running) return
@@ -194,16 +210,23 @@ export class HostLink {
       if (!this.running) break
       this.setStatus('offline')
       if (reachedServer) delay = min
+      // Immediate retry once on ACCOUNT_AUTH_EXPIRED after triggering a forced refresh;
+      // back off to max when sign-in is required so we do not hammer the Relay.
+      const waitMs = this.forceRefreshNext
+        ? min
+        : (this.lastAuthError === 'ACCOUNT_AUTH_REQUIRED' || this.lastAuthError === 'ACCOUNT_AUTH_INVALID')
+          ? max
+          : delay
       await new Promise<void>(resolve => {
         const done = (): void => {
           clearTimeout(timer)
           if (this.wake === done) this.wake = undefined
           resolve()
         }
-        const timer = setTimeout(done, delay * (0.8 + Math.random() * 0.4))
+        const timer = setTimeout(done, waitMs * (0.8 + Math.random() * 0.4))
         this.wake = done
       })
-      delay = Math.min(delay * 2, max)
+      delay = this.forceRefreshNext ? min : Math.min(delay * 2, max)
     }
     this.setStatus('stopped')
   }
@@ -220,14 +243,32 @@ export class HostLink {
         if (Date.now() - lastHeard > SERVER_SILENCE_MS) socket.close()
       }, 15_000)
       socket.onopen = () => {
-        this.sendControl('hello', {
-          role: 'host',
-          deviceId: this.options.identity.deviceId,
-          identityKey: this.options.identity.publicKey,
-          accessToken: this.options.accessToken,
-          protocols: [PROTOCOL_VERSION],
-          capabilities: [RELAY_CAPABILITY],
-        } satisfies HelloPayload)
+        const forceRefresh = this.forceRefreshNext
+        this.forceRefreshNext = false
+        const sendHello = (accountToken: string | undefined) => {
+          if (this.socket !== socket || socket.readyState !== 1) return
+          try {
+            this.sendControl('hello', {
+              role: 'host',
+              deviceId: this.options.identity.deviceId,
+              identityKey: this.options.identity.publicKey,
+              accessToken: this.options.accessToken,
+              ...(accountToken ? { accountToken } : {}),
+              protocols: [PROTOCOL_VERSION],
+              capabilities: [RELAY_CAPABILITY],
+            } satisfies HelloPayload)
+          } catch (error) {
+            this.lastError = error instanceof Error ? error.message : String(error)
+            socket.close()
+          }
+        }
+        if (this.options.getAccountToken !== undefined) {
+          void Promise.resolve(this.options.getAccountToken({ forceRefresh }))
+            .then(token => sendHello(token || this.options.accountToken))
+            .catch(() => sendHello(this.options.accountToken))
+        } else {
+          sendHello(this.options.accountToken)
+        }
       }
       socket.onmessage = event => {
         lastHeard = Date.now()
@@ -238,10 +279,30 @@ export class HostLink {
             this.acceptHello(frame.payload as Partial<HelloAckPayload>)
             accepted = true
             this.lastError = undefined
+            this.lastAuthError = undefined
+            this.forceRefreshNext = false
             this.setStatus('online')
             return
           }
-          if (!accepted) throw new Error('The Server did not answer hello first.')
+          if (!accepted) {
+            if (frame.type === 'error') {
+              const payload = frame.payload as { code?: unknown; message?: unknown }
+              const code = typeof payload.code === 'string' ? payload.code : 'AUTH_INVALID'
+              const message = typeof payload.message === 'string' && payload.message !== '' ? payload.message : code
+              if (code === 'ACCOUNT_AUTH_EXPIRED') {
+                this.forceRefreshNext = true
+                this.lastAuthError = code
+                this.lastError = message
+                this.options.onAuthError?.(code, message)
+              } else if (code === 'ACCOUNT_AUTH_REQUIRED' || code === 'ACCOUNT_AUTH_INVALID') {
+                this.lastAuthError = code
+                this.lastError = message
+                this.options.onAuthError?.(code, message)
+              }
+              throw new Error(message)
+            }
+            throw new Error('The Server did not answer hello first.')
+          }
           this.handleFrame(frame)
         } catch (error) {
           this.lastError = error instanceof Error ? error.message : String(error)

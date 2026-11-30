@@ -3,6 +3,7 @@ import { StatusBar } from 'expo-status-bar'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ActivityIndicator, AppState, Linking, Platform, Text, useColorScheme, View } from 'react-native'
 import { takePairingFragment } from './src/team/pair-fragment.ts'
+import { completeCloudSignIn, parseMobileAuthCallbackUrl, takeWebAuthCallbackParams } from './src/team/cloud-auth.ts'
 import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import { DefaultTheme, NavigationContainer, type NavigationState } from '@react-navigation/native'
 import { setLang } from './src/ui/i18n.ts'
@@ -137,6 +138,15 @@ function Boot({ lang }: { lang?: string }) {
         if (active) { setOffer(url); setAdding(true) }
         return true
       }
+      const authCb = parseMobileAuthCallbackUrl(url)
+      if (authCb !== null) {
+        const finished = await completeCloudSignIn(authCb, { isWeb: false })
+        if (active && finished.pendingOffer) {
+          setOffer(finished.pendingOffer)
+          setAdding(true)
+        }
+        return true
+      }
       const target = parseOpenChatUrl(url)
       if (target === null) return false
       if (!DEMO && target.hostId) {
@@ -159,6 +169,15 @@ function Boot({ lang }: { lang?: string }) {
     }
 
     if (Platform.OS === 'web') {
+      const webAuthCb = takeWebAuthCallbackParams(window.location, window.history)
+      if (webAuthCb !== null) {
+        void completeCloudSignIn(webAuthCb, { isWeb: true }).then((finished) => {
+          if (active && finished.pendingOffer) {
+            setOffer(finished.pendingOffer)
+            setAdding(true)
+          }
+        })
+      }
       const uri = takePairingFragment(window.location, window.history)
       if (uri !== undefined) { setOffer(uri); setAdding(true) }
     }

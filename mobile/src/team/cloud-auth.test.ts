@@ -1,0 +1,159 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
+import { test } from 'node:test'
+import { generateSigningJwk } from '../../../cloud-auth/src/crypto.js'
+import { handleRequest as handleCloudAuth } from '../../../cloud-auth/src/index.js'
+import {
+  createCloudAuthClient,
+  isAccountAuthError,
+  parseMobileAuthCallbackUrl,
+  relayAuthInfoUrl,
+  takeWebAuthCallbackParams,
+} from './cloud-auth-core.ts'
+
+const SCHEMA = readFileSync(new URL('../../../cloud-auth/schema.sql', import.meta.url), 'utf8')
+const ISSUER = 'https://auth.dsbot.app'
+
+function createMemoryD1() {
+  const sqlite = new DatabaseSync(':memory:')
+  sqlite.exec('PRAGMA foreign_keys = ON;')
+  sqlite.exec(SCHEMA)
+  return {
+    prepare(sql: string) {
+      const stmt = sqlite.prepare(sql)
+      return {
+        bind(...args: unknown[]) {
+          return {
+            async run() {
+              const info = stmt.run(...(args as never[]))
+              return { success: true, meta: { changes: Number(info.changes ?? 0) } }
+            },
+            async first() { return stmt.get(...(args as never[])) ?? null },
+            async all() { return { results: stmt.all(...(args as never[])) } },
+          }
+        },
+      }
+    },
+    close() { sqlite.close() },
+  }
+}
+
+function memoryStore() {
+  const bag = new Map<string, string>()
+  return {
+    bag,
+    async getItemAsync(key: string) { return bag.get(key) ?? null },
+    async setItemAsync(key: string, value: string) { bag.set(key, value) },
+    async deleteItemAsync(key: string) { bag.delete(key) },
+  }
+}
+
+test('relayAuthInfoUrl derives /v1/auth-info from ws/wss relay addresses', () => {
+  assert.equal(relayAuthInfoUrl('wss://relay.dsbot.app/v1/link'), 'https://relay.dsbot.app/v1/auth-info')
+  assert.equal(relayAuthInfoUrl('ws://127.0.0.1:8787/v1/link'), 'http://127.0.0.1:8787/v1/auth-info')
+  assert.equal(relayAuthInfoUrl('wss://example.com/prefix/v1/link'), 'https://example.com/prefix/v1/auth-info')
+  assert.equal(relayAuthInfoUrl('https://not-ws.example'), null)
+})
+
+test('takeWebAuthCallbackParams strips code/state from URL and parseMobileAuthCallbackUrl validates deep link', () => {
+  let replaced = ''
+  const parsed = takeWebAuthCallbackParams(
+    { pathname: '/web/', search: '?code=abc&state=xyz&keep=1', hash: '#pair=foo' },
+    { replaceState: (_d, _u, url) => { replaced = url } },
+  )
+  assert.deepEqual(parsed, { code: 'abc', error: undefined, state: 'xyz' })
+  assert.equal(replaced, '/web/?keep=1#pair=foo')
+
+  assert.deepEqual(
+    parseMobileAuthCallbackUrl('dsbot://auth/callback?code=c1&state=s1'),
+    { code: 'c1', error: undefined, state: 's1' },
+  )
+  assert.equal(parseMobileAuthCallbackUrl('https://evil.example/callback?code=c1&state=s1'), null)
+  assert.equal(isAccountAuthError({ code: 'ACCOUNT_AUTH_REQUIRED' }), true)
+  assert.equal(isAccountAuthError({ code: 'HOST_OFFLINE' }), false)
+})
+
+test('web and mobile cloud auth client completes PKCE sign-in, preserves pendingOffer, refreshes single-flight, and signs out', async () => {
+  const db = createMemoryD1()
+  const jwk = await generateSigningJwk()
+  const env = {
+    DB: db,
+    AUTH_ISSUER: ISSUER,
+    AUTH_AUDIENCE: 'dsbot-cloud',
+    AUTH_JWT_PRIVATE_JWK: JSON.stringify(jwk),
+    ALLOWED_WEB_ORIGINS: 'https://relay.dsbot.app',
+    GITHUB_CLIENT_ID: 'gh-cid',
+    GITHUB_CLIENT_SECRET: 'gh-sec',
+  }
+  const upstreamFetch: typeof fetch = async (url) => {
+    const key = String(url)
+    if (key === 'https://github.com/login/oauth/access_token') {
+      return new Response(JSON.stringify({ access_token: 'gh-tok' }), { status: 200 })
+    }
+    if (key === 'https://api.github.com/user') {
+      return new Response(JSON.stringify({ id: 77, login: 'mobiledev', name: 'Mobile Dev' }), { status: 200 })
+    }
+    if (key === 'https://api.github.com/user/emails') {
+      return new Response(JSON.stringify([{ email: 'dev@example.com', primary: true, verified: true }]), { status: 200 })
+    }
+    return new Response(null, { status: 404 })
+  }
+  const workerFetch: typeof fetch = async (input, init) => {
+    const req = input instanceof Request ? input : new Request(String(input), init)
+    return handleCloudAuth(req, env, { fetchFn: upstreamFetch })
+  }
+
+  const store = memoryStore()
+  const sessionBag = new Map<string, string>()
+  const client = createCloudAuthClient({
+    store,
+    getSessionStorage: () => ({
+      getItem: k => sessionBag.get(k) ?? null,
+      setItem: (k, v) => { sessionBag.set(k, v) },
+      removeItem: k => { sessionBag.delete(k) },
+    }),
+    fetchFn: workerFetch,
+  })
+
+  try {
+    const startUrl = await client.beginCloudSignIn({
+      provider: 'github',
+      issuer: ISSUER,
+      isWeb: true,
+      webRedirectUri: 'https://relay.dsbot.app/web/',
+      pendingOffer: 'dsbot://pair?server=wss%3A%2F%2Frelay.dsbot.app%2Fv1%2Flink&device=browser',
+    })
+    const startRes = await workerFetch(startUrl)
+    assert.equal(startRes.status, 302)
+    const ghState = new URL(startRes.headers.get('location')!).searchParams.get('state')!
+
+    const cbRes = await workerFetch(`${ISSUER}/oauth/github/callback?code=ghcode&state=${encodeURIComponent(ghState)}`)
+    assert.equal(cbRes.status, 302)
+    const webBack = new URL(cbRes.headers.get('location')!)
+    const cb = takeWebAuthCallbackParams(
+      { pathname: webBack.pathname, search: webBack.search, hash: '' },
+      { replaceState: () => {} },
+    )
+    assert.ok(cb)
+
+    const completed = await client.completeCloudSignIn(cb, { isWeb: true })
+    assert.equal(completed.ok, true)
+    if (!completed.ok) return
+    assert.equal(completed.session.user?.displayName, 'Mobile Dev')
+    assert.equal(completed.pendingOffer, 'dsbot://pair?server=wss%3A%2F%2Frelay.dsbot.app%2Fv1%2Flink&device=browser')
+
+    // Concurrent forceRefresh calls share a single in-flight refresh so token rotation never triggers false replay revocation
+    const [t1, t2] = await Promise.all([
+      client.getCloudAccessToken({ forceRefresh: true }),
+      client.getCloudAccessToken({ forceRefresh: true }),
+    ])
+    assert.ok(t1)
+    assert.equal(t1, t2)
+
+    await client.signOutCloudAuth()
+    assert.equal(await client.loadCloudSession(), null)
+  } finally {
+    db.close()
+  }
+})

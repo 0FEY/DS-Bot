@@ -1,0 +1,382 @@
+import { randomToken } from '../../../link/src/index.ts'
+
+export const DEFAULT_CLOUD_AUTH_ISSUER = 'https://auth.dsbot.app'
+export const MOBILE_AUTH_REDIRECT_URI = 'dsbot://auth/callback'
+export const CLOUD_AUTH_PROVIDERS = ['google', 'github', 'zhihu'] as const
+export type CloudAuthProviderId = typeof CLOUD_AUTH_PROVIDERS[number]
+
+export interface CloudAuthUser {
+  id: string
+  displayName?: string | null
+  avatarUrl?: string | null
+  email?: string | null
+  providers?: string[]
+}
+
+export interface StoredCloudSession {
+  issuer: string
+  refreshToken: string
+  user: CloudAuthUser | null
+  updatedAt: number
+}
+
+export interface RelayAuthInfo {
+  authMode: 'off' | 'optional' | 'required'
+  authIssuer?: string
+}
+
+export interface KeyValueStore {
+  getItemAsync(key: string): Promise<string | null>
+  setItemAsync(key: string, value: string): Promise<void>
+  deleteItemAsync(key: string): Promise<void>
+}
+
+interface PendingAuthFlow {
+  provider: CloudAuthProviderId
+  issuer: string
+  state: string
+  codeVerifier: string
+  redirectUri: string
+  pendingOffer?: string | null
+  createdAt: number
+}
+
+const SESSION_KEY = 'dsbot.cloudAuth'
+const PENDING_KEY = 'dsbot.cloudAuthPending'
+const TOKEN_REFRESH_MARGIN_MS = 60_000
+const PENDING_TTL_MS = 10 * 60_000
+
+export function relayAuthInfoUrl(relayWsUrl: string): string | null {
+  try {
+    const parsed = new URL(relayWsUrl)
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return null
+    parsed.protocol = parsed.protocol === 'wss:' ? 'https:' : 'http:'
+    parsed.pathname = parsed.pathname.replace(/\/v1\/link\/?$/, '') + '/v1/auth-info'
+    parsed.search = ''
+    parsed.hash = ''
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
+function toBase64Url(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64url')
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i])
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
+export async function pkceChallengeS256(verifier: string, digestSha256?: (data: Uint8Array) => Promise<Uint8Array>): Promise<string> {
+  const data = new TextEncoder().encode(verifier)
+  if (digestSha256) return toBase64Url(await digestSha256(data))
+  if (typeof globalThis.crypto?.subtle?.digest === 'function') {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', data)
+    return toBase64Url(new Uint8Array(digest))
+  }
+  throw new Error('SHA-256 digest is not available')
+}
+
+export function takeWebAuthCallbackParams(
+  locationLike: { pathname: string; search: string; hash: string },
+  historyLike: { replaceState: (data: unknown, unused: string, url: string) => void },
+): { code?: string; error?: string; state: string } | null {
+  const params = new URLSearchParams(locationLike.search)
+  const state = params.get('state')
+  const code = params.get('code') ?? undefined
+  const error = params.get('error') ?? undefined
+  if (!state || (!code && !error)) return null
+  params.delete('code')
+  params.delete('state')
+  params.delete('error')
+  const rest = params.toString()
+  historyLike.replaceState(null, '', `${locationLike.pathname}${rest ? `?${rest}` : ''}${locationLike.hash}`)
+  return { code, error, state }
+}
+
+export function parseMobileAuthCallbackUrl(rawUrl: string): { code?: string; error?: string; state: string } | null {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'dsbot:' || parsed.host !== 'auth' || parsed.pathname !== '/callback') return null
+    const state = parsed.searchParams.get('state')
+    const code = parsed.searchParams.get('code') ?? undefined
+    const error = parsed.searchParams.get('error') ?? undefined
+    if (!state || (!code && !error)) return null
+    return { code, error, state }
+  } catch {
+    return null
+  }
+}
+
+export function isAccountAuthError(error: unknown): boolean {
+  const code = (error as { code?: unknown })?.code
+  return code === 'ACCOUNT_AUTH_REQUIRED' || code === 'ACCOUNT_AUTH_EXPIRED' || code === 'ACCOUNT_AUTH_INVALID'
+}
+
+export function createCloudAuthClient(deps: {
+  store: KeyValueStore
+  getSessionStorage?: () => { getItem(k: string): string | null; setItem(k: string, v: string): void; removeItem(k: string): void } | null
+  digestSha256?: (data: Uint8Array) => Promise<Uint8Array>
+  fetchFn?: typeof fetch
+  now?: () => number
+}) {
+  const listeners = new Set<() => void>()
+  const authInfoCache = new Map<string, { at: number; info: RelayAuthInfo }>()
+  let cachedAccess: { issuer: string; token: string; expiresAt: number } | null = null
+  let refreshInFlight: Promise<string | undefined> | null = null
+  const now = deps.now ?? (() => Date.now())
+  const defaultFetch = deps.fetchFn ?? fetch
+
+  const notify = () => {
+    for (const listener of [...listeners]) listener()
+  }
+
+  const onCloudAuthChange = (listener: () => void) => {
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  }
+
+  const fetchRelayAuthInfo = async (relayWsUrl: string, fetchFn: typeof fetch = defaultFetch): Promise<RelayAuthInfo> => {
+    const url = relayAuthInfoUrl(relayWsUrl)
+    if (!url) return { authMode: 'off' }
+    const cached = authInfoCache.get(url)
+    if (cached && now() - cached.at < 30_000) return cached.info
+    try {
+      const res = await fetchFn(url, { headers: { accept: 'application/json' } })
+      if (!res.ok) return { authMode: 'off' }
+      const json = await res.json() as Partial<RelayAuthInfo>
+      const mode = json.authMode === 'required' || json.authMode === 'optional' ? json.authMode : 'off'
+      const info: RelayAuthInfo = {
+        authMode: mode,
+        ...(typeof json.authIssuer === 'string' && json.authIssuer !== '' ? { authIssuer: json.authIssuer.replace(/\/+$/, '') } : {}),
+      }
+      authInfoCache.set(url, { at: now(), info })
+      return info
+    } catch {
+      return { authMode: 'off' }
+    }
+  }
+
+  const loadCloudSession = async (): Promise<StoredCloudSession | null> => {
+    try {
+      const raw = await deps.store.getItemAsync(SESSION_KEY)
+      if (!raw) return null
+      const parsed = JSON.parse(raw) as Partial<StoredCloudSession>
+      if (typeof parsed?.issuer !== 'string' || typeof parsed.refreshToken !== 'string' || parsed.refreshToken === '') return null
+      return {
+        issuer: parsed.issuer.replace(/\/+$/, ''),
+        refreshToken: parsed.refreshToken,
+        user: parsed.user ?? null,
+        updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : now(),
+      }
+    } catch {
+      return null
+    }
+  }
+
+  const saveCloudSession = async (session: StoredCloudSession): Promise<void> => {
+    await deps.store.setItemAsync(SESSION_KEY, JSON.stringify(session))
+    notify()
+  }
+
+  const clearCloudSession = async (): Promise<void> => {
+    cachedAccess = null
+    await deps.store.deleteItemAsync(SESSION_KEY).catch(() => {})
+    notify()
+  }
+
+  const savePending = async (flow: PendingAuthFlow, isWeb: boolean): Promise<void> => {
+    const serialized = JSON.stringify(flow)
+    const webStore = isWeb ? deps.getSessionStorage?.() ?? null : null
+    if (webStore) { webStore.setItem(PENDING_KEY, serialized); return }
+    await deps.store.setItemAsync(PENDING_KEY, serialized)
+  }
+
+  const loadPending = async (isWeb: boolean): Promise<PendingAuthFlow | null> => {
+    try {
+      const webStore = isWeb ? deps.getSessionStorage?.() ?? null : null
+      const raw = webStore ? webStore.getItem(PENDING_KEY) : await deps.store.getItemAsync(PENDING_KEY)
+      if (!raw) return null
+      const parsed = JSON.parse(raw) as Partial<PendingAuthFlow>
+      if (typeof parsed?.state !== 'string' || typeof parsed.codeVerifier !== 'string' || typeof parsed.issuer !== 'string' || typeof parsed.redirectUri !== 'string') {
+        return null
+      }
+      return parsed as PendingAuthFlow
+    } catch {
+      return null
+    }
+  }
+
+  const clearPending = async (isWeb: boolean): Promise<void> => {
+    const webStore = isWeb ? deps.getSessionStorage?.() ?? null : null
+    if (webStore) { webStore.removeItem(PENDING_KEY); return }
+    await deps.store.deleteItemAsync(PENDING_KEY).catch(() => {})
+  }
+
+  const beginCloudSignIn = async (options: {
+    provider: CloudAuthProviderId
+    issuer?: string
+    isWeb: boolean
+    webRedirectUri?: string
+    pendingOffer?: string | null
+  }): Promise<string> => {
+    const issuer = (options.issuer || DEFAULT_CLOUD_AUTH_ISSUER).replace(/\/+$/, '')
+    const state = randomToken(24)
+    const codeVerifier = randomToken(48)
+    const codeChallenge = await pkceChallengeS256(codeVerifier, deps.digestSha256)
+    const redirectUri = options.isWeb
+      ? (options.webRedirectUri || 'https://relay.dsbot.app/web/')
+      : MOBILE_AUTH_REDIRECT_URI
+
+    await savePending({
+      provider: options.provider,
+      issuer,
+      state,
+      codeVerifier,
+      redirectUri,
+      pendingOffer: options.pendingOffer ?? null,
+      createdAt: now(),
+    }, options.isWeb)
+
+    const url = new URL(`${issuer}/v1/oauth/${options.provider}/start`)
+    url.searchParams.set('client_type', options.isWeb ? 'web' : 'mobile')
+    url.searchParams.set('redirect_uri', redirectUri)
+    url.searchParams.set('code_challenge', codeChallenge)
+    url.searchParams.set('code_challenge_method', 'S256')
+    url.searchParams.set('client_state', state)
+    return url.toString()
+  }
+
+  const completeCloudSignIn = async (
+    callback: { code?: string; error?: string; state: string },
+    options: { isWeb: boolean; fetchFn?: typeof fetch },
+  ): Promise<{ ok: true; session: StoredCloudSession; pendingOffer: string | null } | { ok: false; error: string; pendingOffer: string | null }> => {
+    const fetchFn = options.fetchFn ?? defaultFetch
+    const pending = await loadPending(options.isWeb)
+    await clearPending(options.isWeb)
+    const pendingOffer = pending?.pendingOffer ?? null
+    if (!pending || now() - pending.createdAt > PENDING_TTL_MS || pending.state !== callback.state) {
+      return { ok: false, error: 'Sign-in could not be verified. Please try again.', pendingOffer }
+    }
+    if (callback.error) {
+      return {
+        ok: false,
+        error: callback.error === 'access_denied' ? 'Sign-in was cancelled.' : 'Sign-in failed. Please try again.',
+        pendingOffer,
+      }
+    }
+    if (!callback.code) {
+      return { ok: false, error: 'Missing authorization code.', pendingOffer }
+    }
+
+    const res = await fetchFn(`${pending.issuer}/v1/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({
+        grant_type: 'authorization_code',
+        code: callback.code,
+        redirect_uri: pending.redirectUri,
+        code_verifier: pending.codeVerifier,
+        device_label: options.isWeb ? 'Web remote' : 'Mobile app',
+      }),
+    })
+    const json = await res.json().catch(() => null) as {
+      access_token?: string
+      refresh_token?: string
+      expires_in?: number
+      user?: CloudAuthUser
+    } | null
+    if (!res.ok || typeof json?.access_token !== 'string' || typeof json?.refresh_token !== 'string') {
+      return { ok: false, error: 'Could not finish signing in. Please try again.', pendingOffer }
+    }
+
+    const ttlSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 900
+    cachedAccess = {
+      issuer: pending.issuer,
+      token: json.access_token,
+      expiresAt: now() + ttlSec * 1000,
+    }
+    const session: StoredCloudSession = {
+      issuer: pending.issuer,
+      refreshToken: json.refresh_token,
+      user: json.user ?? null,
+      updatedAt: now(),
+    }
+    await saveCloudSession(session)
+    return { ok: true, session, pendingOffer }
+  }
+
+  const getCloudAccessToken = async (
+    options: { issuer?: string; forceRefresh?: boolean; fetchFn?: typeof fetch } = {},
+  ): Promise<string | undefined> => {
+    const fetchFn = options.fetchFn ?? defaultFetch
+    const session = await loadCloudSession()
+    if (!session) return undefined
+    const expectedIssuer = options.issuer?.replace(/\/+$/, '')
+    if (expectedIssuer && session.issuer !== expectedIssuer) return undefined
+
+    if (!options.forceRefresh && cachedAccess && cachedAccess.issuer === session.issuer && now() + TOKEN_REFRESH_MARGIN_MS < cachedAccess.expiresAt) {
+      return cachedAccess.token
+    }
+    if (refreshInFlight !== null) return refreshInFlight
+
+    refreshInFlight = (async () => {
+      const res = await fetchFn(`${session.issuer}/v1/token`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: session.refreshToken }),
+      })
+      const json = await res.json().catch(() => null) as {
+        access_token?: string
+        refresh_token?: string
+        expires_in?: number
+        user?: CloudAuthUser
+      } | null
+      if (!res.ok) {
+        if (res.status === 400 || res.status === 401) await clearCloudSession()
+        return undefined
+      }
+      if (typeof json?.access_token !== 'string' || typeof json?.refresh_token !== 'string') return undefined
+      const ttlSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 900
+      cachedAccess = {
+        issuer: session.issuer,
+        token: json.access_token,
+        expiresAt: now() + ttlSec * 1000,
+      }
+      await saveCloudSession({
+        issuer: session.issuer,
+        refreshToken: json.refresh_token,
+        user: json.user ?? session.user,
+        updatedAt: now(),
+      })
+      return json.access_token
+    })()
+      .catch(() => undefined)
+      .finally(() => { refreshInFlight = null })
+
+    return refreshInFlight
+  }
+
+  const signOutCloudAuth = async (fetchFn: typeof fetch = defaultFetch): Promise<void> => {
+    const session = await loadCloudSession()
+    await clearCloudSession()
+    if (session) {
+      await fetchFn(`${session.issuer}/v1/logout`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ refresh_token: session.refreshToken }),
+      }).catch(() => {})
+    }
+  }
+
+  return {
+    onCloudAuthChange,
+    fetchRelayAuthInfo,
+    loadCloudSession,
+    clearCloudSession,
+    beginCloudSignIn,
+    completeCloudSignIn,
+    getCloudAccessToken,
+    signOutCloudAuth,
+  }
+}

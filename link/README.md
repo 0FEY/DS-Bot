@@ -36,3 +36,8 @@ Settings, all optional:
 | `DSBOT_LINK_MAX_NEW_DEVICES_PER_HOUR` | `20` | New devices one address may register in an hour |
 | `DSBOT_LINK_MAX_MB_PER_HOUR` | `512` | MiB one address may send in an hour |
 | `DSBOT_LINK_DEVICE_TTL_DAYS` | none | Forget devices not seen for this many days |
+| `DSBOT_LINK_AUTH_MODE` | `off` | Cloud account auth gate: `off` (anonymous, default for self-hosting), `optional` (accept valid JWT or anonymous), or `required` |
+| `DSBOT_LINK_AUTH_ISSUER` | none | Expected JWT `iss` (e.g. `https://auth.dsbot.app`); also advertised via `GET /v1/auth-info` and allowed in `/web/` CSP `connect-src` |
+| `DSBOT_LINK_AUTH_AUDIENCE` | `dsbot-cloud` | Expected JWT `aud` claim |
+| `DSBOT_LINK_AUTH_JWKS_URL` | `<issuer>/.well-known/jwks.json` | Override JWKS endpoint for Ed25519 signature verification |
+| `DSBOT_LINK_AUTH_PUBLIC_KEY` | none | Optional static Ed25519 public key (JWK JSON, JWKS JSON, or PEM) |
