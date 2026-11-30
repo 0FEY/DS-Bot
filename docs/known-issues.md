@@ -7,7 +7,19 @@ English | [中文](known-issues.zh.md)
 If the session fails with `tool/result is outside an open turn`, an older version may have pruned a tool result after closing its turn ([#2649](https://github.com/Fei-Craft/DS-Bot/issues/2649)). To recover the history:
 
 1. Quit DS Bot and any DSH instances using the same data folder.
-2. With Node.js 24 or later, run `npm exec --legacy-peer-deps --package=ds-bot -- ds-bot repair-session "/path/to/session.v4.jsonl.zstd" "/path/to/repaired.zstd"`. The flag stops npm from trying to install the plugin's DSH peers, which are not needed for offline repair. Use the raw log path reported in the error and a new output path. The command validates the repaired copy without modifying the original. It refuses ordinary out-of-turn results and other damage it cannot repair safely.
+2. With Node.js 24 or later, run this command outside the plugin directory:
+
+   ```sh
+   npm exec --legacy-peer-deps --package=ds-bot \
+     --package=@deepseek-ai/cordis@4.1.0 \
+     --package=@deepseek-ai/dsh-error@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-scope@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session-format-catalog@0.2.2-rc.5 \
+     -- ds-bot repair-session "/path/to/session.v4.jsonl.zstd" "/path/to/repaired.zstd"
+   ```
+
+   This installs the listed DSH libraries only for offline repair, without changing your installed plugin or DSH. Use the raw log path reported in the error and a new output path. The command validates the repaired copy without modifying the original. It refuses ordinary out-of-turn results and other damage it cannot repair safely.
 3. Keep the original somewhere outside the session store as a backup. Put the repaired copy at the original path, with the original filename. If the session has a cached projection, move its JSON file in `storages/session_projcache/sessions/` aside as well so DSH rebuilds it. Then restart DS Bot.
 
 ## "@Name" shows as a file in a message that is not sent yet
