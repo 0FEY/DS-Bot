@@ -2965,18 +2965,19 @@ function oversizedConsentMessage(hashError) {
       ...(inputs.packageName ? consentKeysForBundle(inputs.packageName, catalogManager.peek().entries) : []),
     ]
     if (inputs.packageName) {
-      // A DSH bundle's non-slot native extensions are folded under the catalog/bundle
-      // entry in the Plugins UI, so approving that entry also records consent for
-      // its own non-slot native descriptors (whose reconciliation keys by desc.id).
-      for (const desc of nativePlugins.values()) {
-        if (desc.packageName !== inputs.packageName || desc.slot || desc.id === targetId) continue
-        const nativeInputs = await targetSecurityInputs(desc.id, { activationKind: 'provider', descriptor: desc })
-        if (!nativeInputs || nativeInputs.kind !== 'provider') continue
-        if (killHitForInputs(desc.id, nativeInputs)) continue
-        const nativeFp = consentFingerprintForInputs(nativeInputs)
-        if (!nativeFp) continue
-        store.consent[desc.id] = { fingerprint: nativeFp, grantedAt }
-        clearedKeys.push(desc.id)
+      // `buildPluginsView` folds only `findNativeForPackage(pkgName)` under the
+      // catalog/bundle entry; any additional native descriptors render as separate
+      // cards with their own Approve CTA and must keep independent consent.
+      const nativeBacking = findNativeForPackage(inputs.packageName)
+      if (nativeBacking && !nativeBacking.slot && nativeBacking.id !== targetId) {
+        const nativeInputs = await targetSecurityInputs(nativeBacking.id, { activationKind: 'provider', descriptor: nativeBacking })
+        if (nativeInputs && nativeInputs.kind === 'provider' && !killHitForInputs(nativeBacking.id, nativeInputs)) {
+          const nativeFp = consentFingerprintForInputs(nativeInputs)
+          if (nativeFp) {
+            store.consent[nativeBacking.id] = { fingerprint: nativeFp, grantedAt }
+            clearedKeys.push(nativeBacking.id)
+          }
+        }
       }
     }
     lastSyncSignature = fingerprint(store)
