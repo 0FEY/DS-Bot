@@ -67,6 +67,8 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on agent/pre-step',
     'effect ds-bot: dsh adapter',
     'on agent/pre-step (prepend)',
+    'on agent/assistant-stream',
+    'on session/event',
     'on agent/request-error (prepend)',
     'on llm/adapters-updated',
     'on credentials/reference-updated',
