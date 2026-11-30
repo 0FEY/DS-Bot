@@ -2023,6 +2023,7 @@ export function install(rt) {
     const id = agent?.id
     if (id !== undefined && !rt.isBotSession?.(id) && rt.roomOf?.(id) === undefined) forgetSessionTurn(id)
   })
+  rt.onSessionReleased?.(forgetSessionTurn)
 
   const callSeq = (sessionId, callId) => live.get(sessionId)?.calls?.get(callId)?.seq
 

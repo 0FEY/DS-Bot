@@ -759,6 +759,10 @@ export function installReview(rt, memory) {
       activeSessions.delete(id)
       turnOwners.delete(id)
     })
+    rt.onSessionReleased?.((id) => {
+      activeSessions.delete(id)
+      turnOwners.delete(id)
+    })
     // Catch up any current chats, recently switched segments with prior cursors, or
     // active groups that hold unreviewed lines after a restart or aborted debounce.
     async function catchUp() {
