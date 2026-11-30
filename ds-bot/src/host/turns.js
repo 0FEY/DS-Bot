@@ -1468,6 +1468,9 @@ export function install(rt) {
             ...(source.batch ? { batch: source.batch } : {}),
             ...(source.batchEnd ? { batchEnd: true } : {}),
             ...(source.explicitDelegate ? { explicitDelegate: true } : {}),
+            ...(source.dedupAdmitted === true ? { dedupAdmitted: true } : {}),
+            ...(Array.isArray(source.dedupDuplicateIds) ? { dedupDuplicateIds: [...source.dedupDuplicateIds] } : {}),
+            ...(typeof source.fullText === 'string' && source.fullText !== '' ? { fullText: source.fullText } : {}),
             ...(source.callerExchangeId ? { callerExchangeId: source.callerExchangeId } : {}),
             ...(source.callerId ? { callerId: source.callerId } : {}),
             ...(source.parentBatchKey ? { parentBatchKey: source.parentBatchKey } : {}),
@@ -1868,9 +1871,11 @@ export function install(rt) {
               waiter.resolve(reason?.kind === 'aborted' ? null : state.questions[id] !== undefined || state.views[id] !== undefined ? { answer: true, text: groupReply() } : groupReply())
             }
           } else if (!stopped && reason?.kind !== 'aborted') {
+            rt.finishLateRoomExchange?.(info.exchangeId)
             if (failure !== undefined) void rt.lateRoomFailure?.(id, info, failure)
             else void rt.lateRoomReply?.(id, info, groupReply(), { shown, toolCount: workToolCount, turn })
           } else {
+            rt.finishLateRoomExchange?.(info.exchangeId)
             rt.clearGroupPresented?.(id)
           }
         } else if (!retry && speaksInGroup(id, info)) {
@@ -1930,6 +1935,7 @@ export function install(rt) {
             const waiter = roomWaiters.get(request.info.exchangeId)
             roomWaiters.delete(request.info.exchangeId)
             waiter?.resolve(null)
+            rt.finishLateRoomExchange?.(request.info.exchangeId)
             continue
           }
           if (request.info.role !== 'room' && rt.closedWorkOf?.(request.info.exchangeId)?.status === 'cancelled') continue
@@ -1962,7 +1968,10 @@ export function install(rt) {
               if (failure !== undefined) {
                 roomWaiters.delete(request.info.exchangeId)
                 if (waiter !== undefined) waiter.fail(failure)
-                else void rt.lateRoomFailure?.(id, request.info, failure)
+                else {
+                  rt.finishLateRoomExchange?.(request.info.exchangeId)
+                  void rt.lateRoomFailure?.(id, request.info, failure)
+                }
                 continue
               }
               if (waiter !== undefined) {
@@ -1970,7 +1979,10 @@ export function install(rt) {
                 waiter.resolve(null)
                 continue
               }
-              if (reason?.reason?.kind === 'disposed') continue
+              if (reason?.reason?.kind === 'disposed') {
+                rt.finishLateRoomExchange?.(request.info.exchangeId)
+                continue
+              }
             } else {
               answer(request.info, '')
               continue
@@ -1979,8 +1991,12 @@ export function install(rt) {
           if (request.info.role === 'room' && request.info.roomId !== undefined && !roomWaiters.has(request.info.exchangeId)) {
             if (request.info.askedBy !== undefined) {
               const scope = roomScopeOf(request.info)
-              if (liveWaiterScopes.has(scope) || latestWaiterlessScope.get(scope) !== request.info.exchangeId) continue
+              if (liveWaiterScopes.has(scope) || latestWaiterlessScope.get(scope) !== request.info.exchangeId) {
+                rt.finishLateRoomExchange?.(request.info.exchangeId)
+                continue
+              }
             } else if (liveWaiterRooms.has(request.info.roomId) || latestWaiterlessRoom.get(request.info.roomId) !== request.info.exchangeId) {
+              rt.finishLateRoomExchange?.(request.info.exchangeId)
               continue
             }
           }
@@ -2000,7 +2016,10 @@ export function install(rt) {
             ...(request.info.coordWorkId ? { coordWorkId: request.info.coordWorkId } : {}),
             ...(Number.isInteger(request.info.coordThroughSeq) ? { coordThroughSeq: request.info.coordThroughSeq } : {}),
             deferred: true,
-          })).catch(error => rt.warn('ds-bot: deferred request delivery failed: %s', error))
+          })).catch((error) => {
+            if (request.info.role === 'room' && error?.delivered !== true) rt.finishLateRoomExchange?.(request.info.exchangeId)
+            rt.warn('ds-bot: deferred request delivery failed: %s', error)
+          })
         }
 
         if (!echoed && !retry) rt.dropRoomStepEcho?.(id)

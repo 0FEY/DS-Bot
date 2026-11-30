@@ -499,6 +499,44 @@ test('startup drains all async effects with zero op spawns when no connector or 
   assert.equal(rt.secretValue('OP_A'), vA, 'secret-set on OP_B must not wipe cached OP_A')
 })
 
+test('Bot connector retry resolves an external credential after its cache is cleared', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-op-connector-'))
+  const tokenName = 'CONNECTOR_NOTION_TOKEN'
+  const reference = 'op://Prod/Notion/token'
+  const value = fresh()
+  const fakeOp = createFakeOpBinary(home, { values: { [reference]: value } })
+  const mcpPlugin = { name: 'mcp-client', apply() {} }
+  const ctx = fakeContext({ services: { loader: { import: async () => mcpPlugin } } })
+  ctx.plugin = () => ({ await: async () => {}, dispose: () => {} })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1, mainBotIds: ['m1'], revision: 1,
+    bots: { m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Main', instructions: '', createdAt: 1 } },
+    rooms: {}, exchanges: [], exchangeTurns: {}, questions: {},
+    connectors: { notion: { connectedAt: 1 } },
+  }))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({
+    version: 1,
+    secrets: [{ name: tokenName, kind: 'external', providerId: 'onepassword', reference, scope: 'all', createdAt: 1, updatedAt: 1 }],
+  }))
+  const rt = createRuntime(ctx, {
+    home, github: false, diagnosticsFile: false,
+    secretProviders: { onepassword: { bin: fakeOp.bin, binArgs: fakeOp.binArgs, tempDir: home } },
+  })
+  await rt.load()
+  await rt.connectorEndpoint('connector-retry', { id: 'notion' })
+  const priorMount = rt.connectorsInternals.mounts.get('notion')
+  assert.ok(priorMount?.fiber)
+  assert.equal(rt.secretValue(tokenName), value)
+  await rt.secretEndpoint('secret-refresh-external', {})
+  assert.equal(rt.secretValue(tokenName), undefined)
+
+  const retry = rt.teamTools.find(tool => tool.name === 'retry_connector')
+  assert.equal(await retry.execute({ id: 'notion' }, { agent: { id: 'm1' } }), 'Notion reconnected.')
+  assert.notEqual(rt.connectorsInternals.mounts.get('notion'), priorMount)
+  assert.equal(rt.connectorsInternals.upstreamOf('notion')?.headers.Authorization, `Bearer ${value}`)
+})
+
 test('SecretResolver isolates per-caller AbortSignal from shared single-flight batches', async () => {
   let batchStarts = 0
   let batchAborted = false

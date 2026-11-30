@@ -111,6 +111,20 @@ export function flushDrafts(storage = globalThis.localStorage) {
 }
 
 /**
+ * Read the saved draft text for `chatId` through the in-memory draft cache (including any
+ * debounced dirty writes not yet flushed to `localStorage`), while merging newer writes
+ * from other tabs.
+ * @param {string} chatId
+ * @param {Storage} [storage]
+ * @returns {string}
+ */
+export function readDraftText(chatId, storage = globalThis.localStorage) {
+  if (typeof chatId !== 'string' || chatId === '') return ''
+  const entry = entryFor(storage, { sync: true }).texts[chatId]
+  return textEntry(entry) ? entry.text : ''
+}
+
+/**
  * The chat a Session belongs to, with the part its composer is current on.
  * @param {{ byId?: object, roomsById?: object, agentOf?: object, agents?: readonly { sessions?: readonly string[] }[] }} roster
  * @param {string} sessionId

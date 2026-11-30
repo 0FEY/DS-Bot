@@ -4,12 +4,14 @@ import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { readAvatar } from './avatar.js'
+import { carryPrefixReusableCompaction } from './cache-prefix.js'
 import {
   CATALOG_PACK_TOOLS,
   COLORS,
   EXTRA_COLORS,
   GROUP_ONLY_TOOLS,
   MESSAGE_INLINE_MAX,
+  ROLE_MAX,
   ROOM_MODES,
   SOURCE_KIND,
   TASK_HIDDEN_TEAM_TOOLS,
@@ -18,11 +20,13 @@ import {
 import { within } from './folders.js'
 import { missingFileRefs } from './claims.js'
 import { absoluteLinks } from './links.js'
+import { splitProfileRoute } from './local-agents/engines.js'
 import { NAME_MAX } from './requests.js'
 import { roomNote, roomRequest, waitsOnMember } from './room-message.js'
 import { unquote } from './text.js'
 import { foregroundAddress, ownChatSessions } from './threads.js'
-import { mentionSpans } from '../shared/mentions.js'
+import { captureMentionRefs, mentionSpans } from '../shared/mentions.js'
+import { stripToolCallTags } from '../shared/assistant-text.js'
 import { plainToolSchema } from './tool-schema.js'
 import { viewCardText } from './parts.js'
 import { checkShownView, showViewDescription, showViewParameters } from 'deep-view/core'
@@ -48,6 +52,12 @@ const MODE_PARAM = {
   type: 'string',
   enum: ROOM_MODES,
   description: '"everyone": every member answers a plain message in turn, admin first. "admin" (the default): a plain message goes to the admin, who calls others with @Name. @mentions always choose who answers.',
+}
+// Roster storage cuts a longer role label, so the tools refuse one rather than save it cut.
+function roleProblem(role) {
+  if (role === undefined || role === null) return undefined
+  const label = String(role).trim()
+  return label.length > ROLE_MAX ? `the role label "${label}" is ${label.length} characters long; a role label is at most ${ROLE_MAX}.` : undefined
 }
 const WORK_DIR_PARAM = { type: 'string', description: 'Full path of the folder to work in, where commands and file tools start. Only when the user asks for it' }
 const EXTRA_DIRS_PARAM = { type: 'array', items: { type: 'string' }, description: 'Full paths of more folders to work in besides the working folder, such as other projects; the file tools change files there without asking again. Replaces the list; an empty list removes them. Only when the user asks for it' }
@@ -228,9 +238,19 @@ export function install(rt) {
       route: { ...roomRequest([target.id]), expectsResult: true, ...(follows ? { follows } : {}) },
     })
     if (posted?.paused === true) {
-      return `Paused in "${room.name}": no progress detected on this chain. The call to ${target.name} waits until the user continues or writes in the group.`
+      return { receipt: `Paused in "${room.name}": no progress detected on this chain. The call to ${target.name} waits until the user continues or writes in the group.` }
     }
-    return `Called ${target.name} in "${room.name}". Its result returns in the group. Nothing went to its own chat.`
+    // A fully duplicate post woke nobody: the exact same task is already executing, so no
+    // group child work exists and NO result can ever come back. The reply must say exactly
+    // that — persisting "Its result returns in the group" as the request's `delivered`
+    // receipt would be a promise nothing keeps.
+    if (posted?.duplicate === true) {
+      return {
+        duplicate: true,
+        receipt: `Not sent again: ${target.name} is already executing this exact task, so nothing new started in "${room.name}" and no result returns from it. Your message stands in the group, where its members read it.`,
+      }
+    }
+    return { receipt: `Called ${target.name} in "${room.name}". Its result returns in the group. Nothing went to its own chat.` }
   }
 
   const calledInPosts = new Map()
@@ -373,34 +393,51 @@ export function install(rt) {
       if (toUser) {
         const fgTarget = rt.ensureForegroundWorkForBot?.(target.id)
         if (fgTarget === undefined) refuse(`Unknown Bot ${target.name}.`)
-        rt.coordDb.receiveMessage({
-          workId: fgTarget.workId,
-          kind: 'request',
-          dedupKey: request?.dedupKey ?? `delegate_user:${exchangeId}`,
-          senderAddress: senderReturn,
-          senderBotId: sender.id,
-          bodyPreview: oneLine(text, 400),
-          payload: {
-            role: 'request',
+        const userPayload = {
+          role: 'request',
+          audience: 'user',
+          fromId: sender.id,
+          fromName: sender.name,
+          toId: target.id,
+          text: long.text,
+          renderedText: `[Work from ${sender.name} · the user sees your reply here]\n${long.text}`,
+          source: {
+            senderName: sender.name,
             audience: 'user',
-            fromId: sender.id,
-            fromName: sender.name,
-            toId: target.id,
-            text: long.text,
-            renderedText: `[Work from ${sender.name} · the user sees your reply here]\n${long.text}`,
-            source: {
-              senderName: sender.name,
-              audience: 'user',
-              ...(follows ? { follows } : {}),
-            },
-            ...(long.files?.length ? { files: long.files } : {}),
-            ...(long.length !== undefined ? { length: long.length } : {}),
             ...(follows ? { follows } : {}),
-            exchangeId,
           },
-          priority: 'foreground',
-          wake: true,
-        })
+          ...(long.files?.length ? { files: long.files } : {}),
+          ...(long.length !== undefined ? { length: long.length } : {}),
+          ...(follows ? { follows } : {}),
+          exchangeId,
+        }
+        if (typeof rt.admitUserDelegation === 'function') {
+          rt.admitUserDelegation({
+            callerBotId: sender.id,
+            calleeBotId: target.id,
+            title: text,
+            dedupKey: request?.dedupKey ?? `delegate_user:${exchangeId}`,
+            senderAddress: senderReturn,
+            senderBotId: sender.id,
+            senderName: sender.name,
+            text: long.text,
+            bodyPreview: oneLine(text, 400),
+            payload: userPayload,
+            fgWorkId: fgTarget.workId,
+          })
+        } else {
+          rt.coordDb.receiveMessage({
+            workId: fgTarget.workId,
+            kind: 'request',
+            dedupKey: request?.dedupKey ?? `delegate_user:${exchangeId}`,
+            senderAddress: senderReturn,
+            senderBotId: sender.id,
+            bodyPreview: oneLine(text, 400),
+            payload: userPayload,
+            priority: 'foreground',
+            wake: true,
+          })
+        }
         rt.recordPairExchange?.({
           id: exchangeId,
           from: sender.id,
@@ -709,7 +746,7 @@ export function install(rt) {
         const parentWorkId = activeWorks[0]
         const retAddr = rt.returnAddress?.({ sessionId: exec.agent?.id, botId: sender.id, roomId: room.id, workId: parentWorkId })
         const send = async () => {
-          const receipt = await callInGroup(room, sender, target, text.trim(), followUp, {
+          const outcome = await callInGroup(room, sender, target, text.trim(), followUp, {
             worked: callerWorked,
             callerExchangeId: trigger?.exchangeId,
             callerId: trigger?.askedBy,
@@ -717,8 +754,10 @@ export function install(rt) {
             ...(parentWorkId ? { parentWorkId } : {}),
             ...(retAddr ? { returnAddress: retAddr } : {}),
           })
-          rt.markExplicitRoomCall?.(trigger?.exchangeId, target.id)
-          return receipt
+          // A duplicate woke nobody and opened no call: it is never recorded as an
+          // explicit delegation of this turn.
+          if (outcome?.duplicate !== true) rt.markExplicitRoomCall?.(trigger?.exchangeId, target.id)
+          return outcome?.receipt ?? outcome
         }
         return request === undefined ? await send() : answer(await rt.admitRequest(request, send))
       }
@@ -1060,7 +1099,7 @@ export function install(rt) {
     description: 'Main Bot only. Create a new Bot on the user\'s team. It appears in the sidebar and greets the user.',
     parameters: {
       name: { type: 'string', required: true, description: 'Short display name, e.g. "Researcher" or "Editor"' },
-      role: { type: 'string', required: true, description: 'Two-to-four character role label shown under the name' },
+      role: { type: 'string', required: true, description: `Short role label shown under the name; at most ${ROLE_MAX} characters` },
       instructions: { type: 'string', required: true, description: 'What this Bot is responsible for and how it should work' },
       brief: { type: 'string', description: 'Why the user wants it, passed to the new Bot as its first context' },
       model: { type: 'string', description: 'Model the Bot runs on, as provider/model or a model id. Only when the user names one; otherwise the team default model from DS Bot settings, or the model you run on.' },
@@ -1073,6 +1112,8 @@ export function install(rt) {
     async execute(args, exec) {
       await rt.load()
       if (!rt.isMain(rt.selfOf(exec.agent?.id))) return 'Only the Main Bot can create Bots. Ask the Main Bot instead.'
+      const badRole = roleProblem(args.role)
+      if (badRole) return `Could not create the Bot: ${badRole}`
       try {
         const avatar = args.avatar ? await readPhoto(args.avatar, exec) : undefined
         const workDir = args.work_dir ? await rt.cleanWorkDir(args.work_dir) : undefined
@@ -1096,7 +1137,7 @@ export function install(rt) {
     parameters: {
       bot: { type: 'string', description: 'Current name of the Bot to change; leave out to change yourself' },
       name: { type: 'string', description: 'New name' },
-      role: { type: 'string', description: 'New role label' },
+      role: { type: 'string', description: `New role label; at most ${ROLE_MAX} characters` },
       instructions: { type: 'string', description: 'Replacement instructions' },
       color: { type: 'string', description: `One of ${[...COLORS, ...EXTRA_COLORS].join(', ')}` },
       avatar: { ...AVATAR_PARAM, description: `${AVATAR_PARAM.description} An empty string removes the photo and shows the Bot's character again.` },
@@ -1115,6 +1156,8 @@ export function install(rt) {
       const bot = args.bot ? rt.findBot(args.bot) : caller
       if (bot === undefined) return `No Bot named ${args.bot}.`
       if (bot.id !== caller.id && !rt.isMain(self)) return 'Only a Main Bot can change another Bot. Leave out bot to change yourself, or ask a Main Bot with delegate_work.'
+      const badRole = roleProblem(args.role)
+      if (badRole) return `Could not update the Bot: ${badRole} Nothing was changed.`
       try {
         const { name: newName, role, instructions, color, model, effort, section } = args
         let image
@@ -1489,6 +1532,9 @@ export function install(rt) {
         return 'Nobody would answer: your post only calls the members you name. Write "@Name" for each member who should answer, or post with report_back: false.'
       }
       const reportBack = !notice && !(member && named.length === 0) && args.report_back !== false
+      const mentionBots = text.length > MESSAGE_INLINE_MAX ? Object.values(rt.state.bots) : undefined
+      const postMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(stripToolCallTags(text), mentionBots)
+      const wholePostMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(text, mentionBots)
       const long = await rt.attachLong(text, `Post from ${sender.name}.txt`)
       if (long === undefined) return tooLong(text)
 
@@ -1504,8 +1550,9 @@ export function install(rt) {
       const missingFiles = folder === undefined ? [] : missingFileRefs(text, folder)
       const claims = missingFiles.length > 0 ? { missingFiles } : undefined
 
+      let posted
       try {
-        await rt.postToRoom(room, sender, long.text, {
+        posted = await rt.postToRoom(room, sender, long.text, {
           mentions,
           externalPost: true,
           ...(notice ? { route: roomNote(), quiet: true } : named.length > 0 ? { route: roomRequest(named) } : {}),
@@ -1523,13 +1570,21 @@ export function install(rt) {
           } : {}),
           ...(member ? { member: true } : {}),
           ...(sub ? { sub } : {}),
-          ...(long.length ? { length: long.length } : {}),
+          ...(long.length ? { length: long.length, fullText: text } : {}),
+          ...(postMentionRefs === undefined ? {} : { postMentionRefs }),
+          ...(wholePostMentionRefs === undefined ? {} : { wholePostMentionRefs }),
         }, long.files)
       } catch (failure) {
         if (failure?.delivered !== true && reportId !== undefined) {
           rt.dropRoomReport?.(reportId)
         }
         return `Could not post in "${room.name}": ${failure.message}`
+      }
+      // A fully duplicate post woke nobody: the exact same task is already executing, so no
+      // result can ever come back from it. The receipt says exactly that — it is what a
+      // request replay shows later, so it must never carry the false promise of an outcome.
+      if (posted?.duplicate === true) {
+        return `Posted in "${room.name}", where the user and its members read it. Nobody answers it again: this exact task is already underway, so your post woke nobody and no result returns from it.`
       }
       if (member && named.length === 0) return `Posted in "${room.name}", where the user and its members read it. Nobody answers it: your post only calls the members you name with @Name.`
       if (notice) return `Posted in "${room.name}" as a notice. Nobody answers it.`
@@ -1728,10 +1783,16 @@ export function install(rt) {
     preserveTaskPrefix: rt.taskOwners?.get(id)?.preservePrefix === true,
     hasPacks: (rt.botOf(rt.selfOf(id))?.packs?.length ?? 0) > 0 || rt.hasLoadedPacks?.(id) === true,
   }
+  // Codex caches tools/list and does not listen for the MCP list_changed notification.
+  const mainGroupToolsAvailable = (id, scope) => {
+    if (scope.hasRooms) return true
+    const route = rt.engineOfBot?.(rt.botOf(rt.selfOf(id)))
+    return (splitProfileRoute(route)?.baseRoute ?? route) === 'local-codex-cli'
+  }
   const scopeKeyOf = (id) => {
     const s = scopeOf(id)
     const hideTaskTools = s.isTask && !s.preserveTaskPrefix
-    return `${s.main ? 1 : 0}:${s.hasRooms ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}`
+    return `${s.main ? 1 : 0}:${s.main && mainGroupToolsAvailable(id, s) ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}`
   }
 
   const hiddenTeamToolsFor = (id) => {
@@ -1744,7 +1805,7 @@ export function install(rt) {
       if (!s.inRoom) {
         for (const name of GROUP_ONLY_TOOLS) hidden.add(name)
       }
-    } else if (!s.hasRooms) {
+    } else if (!mainGroupToolsAvailable(id, s)) {
       for (const name of GROUP_ONLY_TOOLS) hidden.add(name)
       hidden.add('delete_group')
     }
@@ -2406,7 +2467,7 @@ export function install(rt) {
       changed = true
       return { ...tool, parameters: entry.plain }
     })
-    return changed ? ctx.llm.stream({ ...options, tools }) : next()
+    return changed ? ctx.llm.stream(carryPrefixReusableCompaction(options, { ...options, tools })) : next()
   })
 
   let goals = null
