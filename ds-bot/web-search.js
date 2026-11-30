@@ -693,7 +693,7 @@ export function createAutoSearchProvider(deps, config = {}) {
               }
               : undefined,
             get rejected() { return rejected },
-            revoked: auth.revoked,
+            revoked: auth.revoked instanceof AbortSignal ? auth.revoked : undefined,
           }
         }
         if (typeof deps.resolveAccountToken !== 'function') {
@@ -718,8 +718,8 @@ export function createAutoSearchProvider(deps, config = {}) {
     const call = candidate.request({ query: request.query, maxResults: request.maxResults })
     const { timeout, timer } = timeoutAfter(budget)
     const signals = [timeout.signal]
-    if (signal !== undefined) signals.push(signal)
-    if (credential.revoked !== undefined) signals.push(credential.revoked)
+    if (signal instanceof AbortSignal) signals.push(signal)
+    if (credential.revoked instanceof AbortSignal) signals.push(credential.revoked)
     let response
     let text
     try {

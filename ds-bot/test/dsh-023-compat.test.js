@@ -38,6 +38,15 @@ test('resolveExecutionDefinition uses exec.definition on 0.2.3 without falling b
   assert.equal(resolveExecutionDefinition(v023, { name: 'bash', agent, definition: staleDef }), undefined)
   const throwing023 = { getAll: () => [], get: () => { throw new Error('TOOL_REGISTRY_UNAVAILABLE') } }
   assert.equal(resolveExecutionDefinition(throwing023, { name: 'bash', agent, definition: directDef }), undefined)
+  // Nested PTC calls (exec.rootCallId !== undefined) validate identity via tools.registered()
+  // because tools.get() only exposes run_code under a PTC root.
+  const ptc023 = {
+    getAll: () => [{ name: 'run_code' }],
+    get: (name) => (name === 'run_code' ? { name: 'run_code' } : undefined),
+    registered: (name) => (name === 'bash' ? directDef : undefined),
+  }
+  assert.equal(resolveExecutionDefinition(ptc023, { name: 'bash', agent, rootCallId: 'rc-1', definition: directDef }), directDef)
+  assert.equal(resolveExecutionDefinition(ptc023, { name: 'bash', agent, rootCallId: 'rc-1', definition: staleDef }), undefined)
 
   // End-to-end check on steerShellExecute: neither an absent exec.definition nor a stale
   // exec.definition replaced in the live 0.2.3 registry may execute before DSH's dispatch check.
@@ -126,7 +135,7 @@ test('web-search-auto uses authorizeAccount headers, calls reject() once on 401 
         }
       }
       if (tokenState === 'fresh') {
-        return { headers: { authorization: 'Bearer mock-fresh' } }
+        return { headers: { authorization: 'Bearer mock-fresh' }, revoked: null }
       }
       return undefined
     },

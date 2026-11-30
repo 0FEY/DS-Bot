@@ -1607,6 +1607,8 @@ export const ES = {
   'Unknown model': 'Modelo desconocido',
   'More Bots': 'Más Bots',
   'More models': 'Más modelos',
+  'Model colors': 'Colores de modelos',
+  'Custom color': 'Color personalizado',
   'Reading your chats…': 'Leyendo tus chats…',
   'No usage yet.': 'Aún no hay uso.',
   'Token usage shows up here after a model is called.': 'El uso de tokens aparece aquí después de llamar a un modelo.',

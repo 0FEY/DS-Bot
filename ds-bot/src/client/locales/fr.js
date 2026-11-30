@@ -1581,6 +1581,8 @@ export const FR = {
   "Unknown model": "Modèle inconnu",
   "More Bots": "Autres Bots",
   "More models": "Autres modèles",
+  "Model colors": "Couleurs des modèles",
+  "Custom color": "Couleur personnalisée",
   "Reading your chats…": "Lecture de vos discussions…",
   "No usage yet.": "Aucune utilisation pour le moment.",
   "Token usage shows up here after a model is called.": "La consommation de jetons s’affiche ici après l’appel d’un modèle.",

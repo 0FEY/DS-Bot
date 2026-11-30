@@ -1,9 +1,11 @@
 // Dual-version compatibility helper for DSH tool execution lookup.
 // DSH 0.2.2 exposes `ctx.tools.executable(name, agent, toolSet)` (and `get()`).
 // DSH 0.2.3 snapshots each model step's tool definitions onto `exec.definition` and
-// revalidates at dispatch start that the live root still offers that exact object.
-// Callers bypassing `next()` must neither fall back to live `ctx.tools.get()` when
-// `exec.definition` is absent nor run a stale `exec.definition` after replacement/unload.
+// revalidates at dispatch start that the live registry still offers that exact object:
+// top-level calls resolve against `ctx.tools.get(name, agent)`, while nested PTC calls
+// (`exec.rootCallId !== undefined`) resolve against `ctx.tools.registered(name, agent)`.
+// Callers bypassing `next()` must neither fall back to live lookups when `exec.definition`
+// is absent nor run a stale `exec.definition` after replacement/unload.
 
 export function isModernToolRegistry(tools) {
   return (typeof tools?.getAll === 'function' || typeof tools?.registered === 'function')
@@ -17,14 +19,21 @@ export function resolveExecutionDefinition(tools, exec) {
     const captured = exec?.definition
     if (captured === undefined) return undefined
     const name = exec?.name
-    if (typeof tools?.get === 'function' && typeof name === 'string' && name !== '') {
-      let live
-      try {
-        live = tools.get(name, exec.agent)
-      } catch {
-        return undefined
+    if (typeof name === 'string' && name !== '') {
+      const lookup = exec.rootCallId !== undefined && typeof tools?.registered === 'function'
+        ? () => tools.registered(name, exec.agent)
+        : typeof tools?.get === 'function'
+          ? () => tools.get(name, exec.agent)
+          : undefined
+      if (lookup !== undefined) {
+        let live
+        try {
+          live = lookup()
+        } catch {
+          return undefined
+        }
+        if (live !== captured) return undefined
       }
-      if (live !== captured) return undefined
     }
     return captured
   }

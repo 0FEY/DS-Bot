@@ -1607,6 +1607,8 @@ export const KO = {
   'Unknown model': '알 수 없는 모델',
   'More Bots': '기타 Bot',
   'More models': '기타 모델',
+  'Model colors': '모델 색상',
+  'Custom color': '사용자 지정 색상',
   'Reading your chats…': '대화 기록 읽는 중…',
   'No usage yet.': '아직 사용량이 없습니다.',
   'Token usage shows up here after a model is called.': '모델을 호출하면 여기에 토큰 사용량이 표시됩니다.',

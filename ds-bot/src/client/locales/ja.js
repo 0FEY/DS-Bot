@@ -1581,6 +1581,8 @@ export const JA = {
   "Unknown model": "不明なモデル",
   "More Bots": "その他の Bot",
   "More models": "その他のモデル",
+  "Model colors": "モデルの色",
+  "Custom color": "カスタムカラー",
   "Reading your chats…": "チャット履歴を読み込み中…",
   "No usage yet.": "まだ使用量がありません。",
   "Token usage shows up here after a model is called.": "モデルが呼び出されると、ここにトークン使用量が表示されます。",
