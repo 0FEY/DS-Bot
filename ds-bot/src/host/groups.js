@@ -950,8 +950,22 @@ export function install(rt) {
     const key = roomClarificationKey(workId, seq)
     const restartPrefix = `${key}:restart:`
     const restartKey = kind === 'ask' && message.dshIdempotencyKey?.startsWith(restartPrefix) ? message.dshIdempotencyKey : undefined
+    const activeRoom = () => !disposed && rt.roomOf(room.id) === room && room.members.includes(member.id)
+    const activeWork = () => {
+      if (!activeRoom()) return undefined
+      const current = handle.getWork(workId)
+      if (current && !TERMINAL_STATUSES.has(current.status) && !isHeldRoomStatus(current.status)) return current
+    }
+    const openAsk = () => {
+      if (recover) {
+        const asker = handle.getWork(payload.askWork)
+        if (!asker || TERMINAL_STATUSES.has(asker.status) || isHeldRoomStatus(asker.status)) return false
+      }
+      const waits = handle.listWaits({ workId: payload.askWork, targetWorkId: workId, kind: 'ask', status: 'open' })
+      return waits.some(wait => wait.waitId === message.waitId)
+    }
     let exchangeId = restartKey ?? key
-    let attemptedAnswer = false
+    let answerAttempt
     try {
       const session = await groupSessionFor(room, member)
       if (session === undefined) return true
@@ -979,13 +993,10 @@ export function install(rt) {
           && (delivery?.status !== 'not_found' || (message.readAt != null && restartKey === undefined))) return true
         if (lostQueue && retryAsk) rt.warn('ds-bot: queued group question %s missing from Session inbox', exchangeId)
       }
-      const latest = handle.getWork(workId)
-      if (latest === undefined || TERMINAL_STATUSES.has(latest.status) || isHeldRoomStatus(latest.status)) return true
+      const latest = activeWork()
+      if (latest === undefined) return true
       if (kind === 'ask') {
-        const asker = handle.getWork(payload.askWork)
-        if (recover && (!asker || TERMINAL_STATUSES.has(asker.status) || isHeldRoomStatus(asker.status))) return true
-        const waits = handle.listWaits({ workId: payload.askWork, kind: 'ask', status: 'open' })
-        if (!waits.some(wait => wait.waitId === message.waitId)) return true
+        if (!openAsk()) return true
         if (retryAsk) {
           exchangeId = restartPrefix + randomUUID()
           if (!handle.replaceInboxDeliveryKey(workId, seq, message.dshIdempotencyKey, exchangeId)) return true
@@ -998,8 +1009,7 @@ export function install(rt) {
       } else {
         if (latest.status === 'running' || hasPendingChildWork(workId)
           || handle.listWaits({ workId, status: 'open' }).some(wait => wait.required)) return true
-        handle.recordDirectDeliveryAttempt({ workId, idempotencyKey: exchangeId, sessionId: session.id })
-        attemptedAnswer = true
+        answerAttempt = handle.recordDirectDeliveryAttempt({ workId, idempotencyKey: exchangeId, sessionId: session.id })
         // Empty child results do not warrant a synthesis turn after the answer.
         if (wakeSnapshotOfParent(workId) === undefined) {
           for (const result of unreadChildResultsOf(workId)) handle.ackInboxSeq(workId, result.seq)
@@ -1020,9 +1030,12 @@ export function install(rt) {
         askWork: payload.askWork,
         coordWorkId: workId,
         coordExactSeq: seq,
+        shouldEnqueue: kind === 'ask'
+          ? () => activeWork() !== undefined && openAsk()
+          : () => activeRoom() && Boolean(currentRoomDelivery(handle, answerAttempt)),
       })
     } catch (error) {
-      if (attemptedAnswer && !error?.delivered) handle.parkWaiting(workId)
+      if (answerAttempt && !error?.delivered && activeRoom() && currentRoomDelivery(handle, answerAttempt)) handle.parkWaiting(workId)
       rt.warn('ds-bot: group clarification for %s failed: %s', member.name, error)
     }
     return true

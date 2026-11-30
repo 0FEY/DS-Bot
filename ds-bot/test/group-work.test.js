@@ -356,6 +356,74 @@ for (const fastAnswer of [false, true]) test(`a delegated group member asking ba
   assert.deepEqual([host.agentOf('a').calls, host.agentOf('gc').calls], [[], []])
 })
 
+for (const path of ['question', 'replayed question', 'second question', 'answer', 'resolved question']) test(
+  `group clarification does not enqueue after its work or wait closes during delivery (${path})`, async (t) => {
+  let host
+  host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
+  const { workId } = rt.openRoomCall(rt.roomOf('r1'), 'a', [rt.botOf('b')]).children[0].work
+  let ask = rt.askBackWork(workId, 'Which branch should I check?')
+  rt.coordDb.parkWaiting(workId)
+  if (path === 'replayed question') {
+    await rt.wakeRoomClarification(ask.targetWorkId, 'ask', ask.message)
+    const caller = host.agentOf('ga')
+    const [first] = caller.inbox.nextTurn
+    caller.inbox.remove(first.id)
+    caller.session.snapshotEvents = () => [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { source: first.source } },
+    ]
+  }
+  if (path === 'second question') {
+    await rt.wakeRoomClarification(ask.targetWorkId, 'ask', ask.message)
+    host.begin('ga')
+    await host.tool('answer_work', { work_id: workId, answer: 'Check dev.' }, 'ga')
+    host.finish('ga', '[PASS]')
+    host.begin('gb')
+    ask = rt.askBackWork(workId, 'Which guide should I check?')
+    rt.coordDb.parkWaiting(workId)
+  }
+
+  const sid = path === 'answer' ? 'gb' : 'ga'
+  const receiver = host.agentOf(sid)
+  const { promise: entered, resolve: enter } = Promise.withResolvers()
+  const { promise: gate, resolve: release } = Promise.withResolvers()
+  const deliver = rt.deliver
+  const ensureCapabilities = rt.ensureCapabilities
+  let dispatching = false
+  rt.deliver = async options => {
+    if (options.sessionId === sid && options.role === (path === 'answer' ? 'answer' : 'ask_back')) dispatching = true
+    return deliver(options)
+  }
+  rt.ensureCapabilities = async (sessionId, ...args) => {
+    if (dispatching && sessionId === sid) {
+      dispatching = false
+      enter()
+      await gate
+    }
+    return ensureCapabilities(sessionId, ...args)
+  }
+
+  const delivery = path === 'answer' ? host.tool('answer_work', { work_id: workId, answer: 'Check dev.' }, 'ga')
+    : path === 'replayed question' ? rt.settleRoomBatches()
+      : rt.wakeRoomClarification(ask.targetWorkId, 'ask', ask.message)
+  try {
+    await Promise.race([entered, delivery.then(() => assert.fail('delivery did not reach the race window'))])
+    if (path === 'resolved question') {
+      assert.equal(rt.answerWork(workId, 'Check dev.').error, undefined)
+      assert.notEqual(rt.coordDb.getWork(workId).status, 'stopped')
+    } else {
+      assert.equal(await rt.stopRoomWork('r1'), true)
+      assert.equal(rt.coordDb.getWork(workId).status, 'stopped')
+      assert.equal(rt.coordDb.getWork(ask.targetWorkId).status, 'stopped')
+    }
+    assert.equal(rt.coordDb.listWaits({ workId, kind: 'ask', status: 'open' }).length, 0)
+  } finally {
+    release()
+    await delivery
+  }
+  assert.equal(receiver.inbox.nextTurn.length, 0, 'do not enqueue a clarification after its work or wait closes')
+})
+
 for (const end of ['failed', 'failed before worker yields', 'stopped', 'aborted', 'timed out', 'stopped with the whole group', 'interrupted by shutdown']) test(`a group worker reacts when its clarification caller is ${end}`, async (t) => {
   const host = await start(t)
   host.round('c1', host.say('@Chief verify the docs'))
