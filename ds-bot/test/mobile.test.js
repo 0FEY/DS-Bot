@@ -1698,6 +1698,38 @@ test('image and file-download pass throughSeq, skip empty seq=0 parts, and roomI
   assert.deepEqual(chat.items[0].fileRefs, [roomFileRef])
 })
 
+test('room-chat preserves the original attachment’s mention offsets on full pages and deltas', async (t) => {
+  const { call, emit, history, stop } = start()
+  t.after(stop)
+  const { chief, writer, room } = await team(call)
+  history[room.id] = [user(1, 'Start here')]
+  const first = (await call('room-chat', { roomId: room.id })).value
+  const file = { attachmentId: 'long-post', name: 'Post.txt' }
+  const post = {
+    seq: 2, time: 100, type: 'user/message', data: {
+      source: {
+        kind: 'bot', role: 'post', senderSessionId: chief, senderName: 'Chief', length: 5000,
+        postMentionRefs: [],
+        wholePostMentionRefs: [{ start: 2048, end: 2055, botId: writer.id }],
+      },
+      content: [
+        { type: 'text', text: '[Group post from Chief]\n[A long message: 5000 characters.]\nOpening…' },
+        { type: 'file', attachment: file },
+      ],
+    },
+  }
+  await emit(room.id, post)
+  history[room.id].push(post)
+  const delta = (await call('room-chat', { roomId: room.id, after: first.tip })).value
+  const snapshot = (await call('room-chat', { roomId: room.id })).value
+  assert.equal(delta.incremental, true)
+  for (const page of [snapshot, delta]) {
+    const item = page.items.find(({ id }) => id === '2')
+    assert.deepEqual(item?.mentionRefs, [])
+    assert.deepEqual(item?.whole, { length: 5000, file, mentionRefs: post.data.source.wholePostMentionRefs })
+  }
+})
+
 test('room-chat emits FileRef-compliant files with name and locator for group presented files and downloads bytes', async (t) => {
   const { call, ctx, history, rt, stop } = start()
   t.after(stop)

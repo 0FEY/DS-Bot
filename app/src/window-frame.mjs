@@ -4,7 +4,7 @@
 // Linux keeps the system title bar.
 
 /** Height of the caption band in device-independent pixels. */
-export const CAPTION_HEIGHT = 40
+export const CAPTION_HEIGHT = 52
 
 /** The traffic lights, 14 px high, centred in the band. */
 export const TRAFFIC_LIGHTS = { x: 16, y: (CAPTION_HEIGHT - 14) / 2 }
