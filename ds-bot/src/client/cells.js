@@ -489,7 +489,11 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   const ms = useThinkingMs({ sessionId, turn: data.turn, settledSteps: members.filter(step => step.status !== 'running').length, skip: hidden || reasoning === '' })
   // A streaming reply stands in for the activity row; an in-flight local-agent
   // action feeds it a quiet status phrase while the transcript stays clean.
-  useLiveNote(actions, sessionId, `text:${node.key ?? data.seq}`, !hidden && running && texts.length > 0 ? { text: true } : null)
+  // Steps that launched a local subagent carry text length so ActivityIndicator
+  // can tell a silent wait after a handoff line apart from active reply streaming.
+  const hasSubagent = running && data.blocks.some(block => block.kind === 'reasoning' && String(block.text ?? '').includes('▸ Subagent'))
+  const textLen = hasSubagent ? texts.reduce((sum, text) => sum + text.length, 0) : 0
+  useLiveNote(actions, sessionId, `text:${node.key ?? data.seq}`, !hidden && running && texts.length > 0 ? (hasSubagent ? { text: true, len: textLen } : { text: true }) : null)
   useLiveNote(actions, sessionId, `agent:${node.key ?? data.seq}`, !hidden && liveActivity !== undefined ? localActivityNote(liveActivity) : null)
   if (hidden) return h(CellEmpty)
   // A relay spliced mid-turn is a 'context' node, hidden from the chat flow on
@@ -1653,6 +1657,19 @@ export function localActivityNote(raw, fallbackTool) {
   if (line === '') return fallbackTool ? { label: null, state: fallbackTool === 'read' ? 'searching' : 'working' } : null
   const head = line.split(/[\s:()[\]]+/)[0] ?? ''
   if (metaToolTextName(line) !== undefined) return { label: null, state: 'working' }
+  const waitMany = /^waiting on (\d+) subagents\b/i.exec(line)
+  if (waitMany) return { label: t('Waiting on {count} subagents', { count: Number(waitMany[1]) }), state: 'waiting', waiting: true }
+  const waitOne = /^waiting on subagent(?:\s*[·:]\s*(.+))?$/i.exec(line)
+  if (waitOne) {
+    const role = waitOne[1]?.trim()
+    return { label: role ? t('Waiting on subagent · {role}', { role }) : t('Waiting on subagent'), state: 'waiting', waiting: true }
+  }
+  if (/^(?:subagent|invoke_subagent|subagent_fork|spawn_(?:sub)?agent|swarm)\b/i.test(head)
+    || /^(?:run\s+)?invoke_subagent\b/i.test(line)) {
+    const roleMatch = /^subagent\s*\((.+?)\)(?:\s*:|$)/i.exec(line)
+    const role = roleMatch?.[1]?.split('·')[0]?.trim()
+    return { label: role ? t('Running subagent · {role}', { role }) : t('Running subagent'), state: 'working' }
+  }
   if (/^(?:web_?search|search_?web)$/i.test(head)) return { label: t('Searching online'), state: 'searching' }
   if (/^(?:fetch|web_?fetch|browse|browser)$/i.test(head)) return { label: t('Reading a page'), state: 'searching' }
   if (/^(?:run|shell|bash|pwsh|powershell|exec|command|terminal)$/i.test(head)) return { label: t('Running shell commands'), state: 'working' }
@@ -1679,11 +1696,18 @@ export function workPhrase(doing) {
 // Transcript rows report what is in flight to the one activity row at the tail.
 function useLiveNote(actions, sessionId, id, entry) {
   const key = entry ? JSON.stringify(entry) : ''
+  const active = useRef(false)
   useEffect(() => {
-    if (!key) return undefined
+    if (!key) {
+      if (active.current) { active.current = false; actions.noteLive(sessionId, id, null) }
+      return
+    }
+    active.current = true
     actions.noteLive(sessionId, id, JSON.parse(key))
-    return () => actions.noteLive(sessionId, id, null)
   }, [sessionId, id, key])
+  useEffect(() => () => {
+    if (active.current) { active.current = false; actions.noteLive(sessionId, id, null) }
+  }, [sessionId, id])
 }
 
 function helperFailureReason(reply) {
