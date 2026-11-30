@@ -1,5 +1,6 @@
 import { useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Pressable, StyleSheet, Text, View, SectionList, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native'
+import { orderConversations } from '../../../ds-bot/src/shared/conversation-order.js'
 import type { Agent, Bot, Room } from '../connection.ts'
 import { useTeam } from '../team/context.tsx'
 import { roomHasPending } from '../nav/pending.ts'
@@ -58,10 +59,9 @@ export function TeamList({ onOpen, query = '', current }: { onOpen: (target: Cha
       ...bots.filter(bot => !mains.has(bot.id) && bot.hidden !== true).map(bot => ({ kind: 'bot' as const, item: bot })),
       ...rooms.filter(room => room.hidden !== true).map(room => ({ kind: 'room' as const, item: room })),
     ]
-    return list
-      .filter(entry => needle === '' || (entry.item.name ?? '').toLowerCase().includes(needle) ||
-        (entry.kind === 'room' && roomTitle(entry.item).toLowerCase().includes(needle)))
-      .sort((a, b) => Number(Boolean(b.item.pinned)) - Number(Boolean(a.item.pinned)) || (b.item.lastAt ?? b.item.createdAt ?? 0) - (a.item.lastAt ?? a.item.createdAt ?? 0))
+    const matches = list.filter(entry => needle === '' || (entry.item.name ?? '').toLowerCase().includes(needle) ||
+      (entry.kind === 'room' && roomTitle(entry.item).toLowerCase().includes(needle)))
+    return orderConversations(matches, entry => entry.item.lastAt)
   }, [bots, team?.rooms, team?.mainBotIds, needle, lang])
 
   const emptyMessage = teamListEmptyMessage(team !== null, needle, mainList.length + agentList.length + entries.length)
