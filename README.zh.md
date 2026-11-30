@@ -4,7 +4,7 @@
 
 [English](README.md) | 中文 · [文档导航](docs/README.md) · [愿景](docs/vision.zh.md) · [已知问题](docs/known-issues.zh.md) · [参与开发](CONTRIBUTING.zh.md)
 
-![版本](https://img.shields.io/badge/版本-v0.4.2-blue) ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.5-4D6BFE) ![许可](https://img.shields.io/badge/许可-Apache_2.0-green)
+![版本](https://img.shields.io/badge/版本-v0.4.3-blue) ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.5-4D6BFE) ![许可](https://img.shields.io/badge/许可-Apache_2.0-green)
 
 DS Bot 是一个基于 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（简称 DSH）的开源项目，提供独立桌面应用和 DSH 插件两种形态。它将 DSH 转化为一支持久化的 Bot 团队，你可以创建、交流并与它们一起工作。
 
@@ -62,7 +62,7 @@ npx @deepseek-ai/dsh@0.2.2-rc.5 web
 - **工具**：电脑操控 · 浏览器 · 能力 · 密钥
 - **用量**与**关于 DS Bot**（含**反馈**）
 
-在独立桌面应用中，可以用 ChatGPT 套餐为 Bot 提供模型，无需 OpenAI API 密钥。在**设置 → 模型 → 服务商**展开 **OpenAI**（或通过**添加服务商 → 常用服务商**选择它），然后选择**使用 ChatGPT 登录**。这需要系统提供的安全存储。如何启用套餐用量并选择模型，见[模型说明](ds-bot/README.md#models)。
+在独立桌面应用中，可以用 ChatGPT 套餐为 Bot 提供模型，无需 OpenAI API 密钥。在**设置 → 模型 → 服务商**打开 **OpenAI**（或在**添加服务商**里选择它），然后选择**使用 ChatGPT 登录**。这需要系统提供的安全存储。如何启用套餐用量并选择模型，见[模型说明](ds-bot/README.md#models)。
 
 > **网页搜索提示**：DS Bot 会把 `auto` 搜索 provider 选为整个 profile 的后端。禁用 `web-search-auto` 时，须同时为该 profile 指定另一个已注册的搜索 provider。详见[网页搜索说明](ds-bot/README.md#web-search)和[恢复步骤](docs/known-issues.zh.md#关掉web-search-auto后所有会话的网页搜索都失败)。
 
@@ -103,6 +103,16 @@ Main Bot 是你的团队总管，拥有创建和修改其他 Bot、管理群聊�
 同一条消息点到的多个成员会并行开工、实时回报进度，共享群记忆、群工作文件夹、群任务面板（`group_task`）和群共享待办（`group_todo`）。做大任务时，群聊可以运行 **Goal**（`/goal`）：管理员先和你对齐完成标准，拆分成阶段派给成员，每段带证据验收后再推进。
 
 ![群聊：管理员 Chief 把活派给写手和程序员](docs/images/group.zh.png)
+
+#### 群聊与私聊的上下文
+
+每个 Bot 在每个群里都有独立的会话，和它与你的私聊分开。即使项目 A 和项目 B 的群里有相同的 Bot，群内消息和派活也分别记在各自的群聊记录里。
+
+私下备注（`note_bot`）进入接收方自己的私聊上下文，不会作为群消息发出。两个项目的备注可能进入同一个私聊，不按项目或发送方分开。备注不会唤醒接收方，也不要求回复。Bot 不能在群会话里直接发这类备注，但从群聊启动的后台任务可以发。群外的私下派活也可能在接收方自己的私聊中处理，不按项目分开。
+
+群聊记录分开，不等于上下文完全隔离。Bot 在群里新建会话后，首轮上下文会带入一小段自己近期的私聊内容。如果其中有项目 A 的私下备注，Bot 在项目 B 的群会话里也能看到它，但它不会出现在项目 B 的群聊记录中。
+
+要让项目上下文和决定留在一起，可以让 Bot 在对应群里更新进展和派活；需要某个成员参与时，你可以在群里 `@` 它。
 
 ### 隐私 Bot
 

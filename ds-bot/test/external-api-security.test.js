@@ -18,13 +18,15 @@ function startHost(home, state) {
     resolveAgent: async sid => ({ agent: { id: sid, session: { id: sid, header: { cwd: home }, snapshotEvents: () => [] }, followup() {}, cancel() {} } }),
     page: async () => ({ records: [], hasMore: false }),
     prompt: async ({ requestId, sessionId, content }) => {
-      const ev = { type: 'user/message', seq: 1, time: Date.now(), data: { content, source: { kind: 'user', rpcId: requestId } } }
-      for (const listener of ctx.listeners.get('session/event') ?? []) listener({ id: sessionId }, ev)
+      const session = { id: sessionId }
+      for (const listener of ctx.listeners.get('session/event') ?? []) {
+        listener(session, { type: 'turn/start', seq: 1, time: Date.now(), data: { turn: 1 } })
+        listener(session, { type: 'user/message', seq: 2, time: Date.now(), data: { content, source: { kind: 'user', rpcId: requestId } } })
+      }
       setTimeout(() => {
         for (const listener of ctx.listeners.get('session/event') ?? []) {
-          listener({ id: sessionId }, { type: 'turn/start', seq: 2, time: Date.now(), data: { turn: 1 } })
-          listener({ id: sessionId }, { type: 'assistant/message', seq: 3, time: Date.now(), data: { message: { content: [{ type: 'text', text: 'SENSITIVE_REPLY_BODY' }] } } })
-          listener({ id: sessionId }, { type: 'turn/end', seq: 4, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+          listener(session, { type: 'assistant/message', seq: 3, time: Date.now(), data: { message: { content: [{ type: 'text', text: 'SENSITIVE_REPLY_BODY' }] } } })
+          listener(session, { type: 'turn/end', seq: 4, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
         }
       }, 10)
     },
@@ -178,6 +180,83 @@ test('default off, auth rejections, query token rejection, DNS rebinding, and ra
   assert.equal((await fetch(`${view.baseUrl}/v1/health`, { headers: { Authorization: `Bearer ${token}` } })).status, 403)
   await rt.apiEndpoint('api-token-revoke', { keyId: meta.keyId })
   assert.equal((await fetch(`${view.baseUrl}/v1/health`, { headers: { Authorization: `Bearer ${token}` } })).status, 401)
+})
+
+test('only an explicitly authorized API manager can edit a private Bot', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-apipriv-'))
+  const { ctx, rt } = startHost(home, {
+    version: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', createdAt: 1 },
+      bp: { id: 'bp', name: 'Vault', private: true, workDir: join(home, 'vault'), createdAt: 2 },
+    },
+    rooms: {}, exchanges: [], exchangeTurns: {}, revision: 1,
+  })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token: publicToken } = await rt.apiEndpoint('api-token-create', {
+    name: 'Public manager', scopes: ['team:manage'], confirmHighRisk: true, targetScope: 'all_public',
+  })
+  const { token: privateToken } = await rt.apiEndpoint('api-token-create', {
+    name: 'Private manager', scopes: ['team:manage'], confirmHighRisk: true,
+    targetScope: 'selected', privateBotIds: ['bp'], confirmPrivate: true,
+  })
+  const patchRole = (token, role) => fetch(`${view.baseUrl}/v1/bots/bp`, {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ role }),
+  })
+  assert.equal((await patchRole(publicToken, 'Denied')).status, 404)
+  assert.equal((await patchRole(privateToken, 'Archivist')).status, 200)
+  assert.equal(rt.botOf('bp').role, 'Archivist')
+  assert.equal(rt.botOf('bp').private, true)
+})
+
+test('a public API manager cannot finish editing a Bot that becomes private', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-apipriv-'))
+  const { ctx, rt } = startHost(home, {
+    version: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', createdAt: 1 },
+      bp: { id: 'bp', name: 'Vault', instructions: 'Original', workDir: join(home, 'vault'), createdAt: 2 },
+    },
+    rooms: {}, exchanges: [], exchangeTurns: {}, revision: 1,
+  })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await rt.apiEndpoint('api-token-create', {
+    name: 'Public manager', scopes: ['team:manage'], confirmHighRisk: true, targetScope: 'all_public',
+  })
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  ctx.sessionTitle = {
+    async rename(session, title) {
+      if (title !== 'Renamed') return
+      started.resolve(session.id)
+      await resume.promise
+    },
+  }
+  const edit = (patch) => fetch(`${view.baseUrl}/v1/bots/bp`, {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+  const updating = edit({ name: 'Renamed', instructions: 'Overwritten' })
+  try {
+    assert.equal(await Promise.race([started.promise, updating]), 'bp')
+    await rt.updateBot('bp', { private: true })
+    assert.equal((await edit({ instructions: 'Denied' })).status, 404)
+  } finally {
+    resume.resolve()
+  }
+  assert.equal((await updating).status, 404)
+  assert.equal(rt.botOf('bp').name, 'Vault')
+  assert.equal(rt.botOf('bp').instructions, 'Original')
+  assert.equal(rt.botOf('bp').private, true)
 })
 
 test('private Bot hard isolation, dynamic privacy flip revocation, and privacy.js protection of api-tokens.json', async (t) => {
@@ -336,7 +415,7 @@ test('API turns do not leak to IM outbound and tag apiVia instead of imVia', asy
   assert.equal(res.status, 200)
   // apiVia records the token name for chat badge rendering; imVia stays empty.
   assert.deepEqual(rt.imViaView(), {})
-  assert.equal(rt.apiViaView().b1?.[1], 'Claude Code')
+  assert.equal(rt.apiViaView().b1?.[2], 'Claude Code')
 })
 
 test('API group runs queue behind existing IM work without clearing its origin', async t => {

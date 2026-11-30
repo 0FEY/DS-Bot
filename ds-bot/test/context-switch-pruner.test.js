@@ -1,17 +1,23 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import { ToolResultPruner } from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { RELEASED_V3_EVENT_TYPES, restoreReleasedV4Artifact } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createRuntime } from '../index.js'
 import { HANDOFF_ACK, REPLY_KIND, SOURCE_KIND } from '../src/host/constants.js'
+import { FORWARDED_UNKNOWN_SOURCE_KIND } from '../src/host/context-messages.js'
+import { isReplacementToolResult } from '../src/host/context-pack.js'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
+import { CodexEngine } from '../src/host/local-agents/codex.js'
 import { install as installParts } from '../src/host/parts.js'
 import { output } from '../src/host/tools.js'
 import { fakeContext } from './fake-ctx.js'
@@ -40,8 +46,13 @@ async function bootRealDshBot(t, {
   onNote,
   toolExecute,
   config = {},
+  localCodex = false,
 } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-ctx-switch-'))
+  const workspace = localCodex ? realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-ctx-workspace-'))) : home
+  const [provider, model] = localCodex ? ['local-codex-cli', 'default'] : ['mock', 'm']
+  const agentOptions = localCodex ? { provider, model }
+    : { provider, model, maxTokens: defaultMaxTokens, reasoningEffort: 'high', temperature: 0.3 }
   const root = new Context()
   await mountAgentLoopTestDependencies(root)
   await root.plugin(TokenMeter)
@@ -127,6 +138,19 @@ async function bootRealDshBot(t, {
   }
 
   root.llm.registerAdapter(['mock'], new RealContractAdapter())
+  if (localCodex) {
+    const fixture = fileURLToPath(new URL('./fixtures/fake-codex.mjs', import.meta.url))
+    const register = root.llm.registerAdapter.bind(root.llm)
+    t.mock.method(root.llm, 'registerAdapter', (routes, adapter) => {
+      if (adapter instanceof LocalAgentAdapter) {
+        const spawn = adapter.deps.spawnEngine
+        adapter.deps.spawnEngine = (kind, route, spec) => kind === 'codex'
+          ? new CodexEngine(route, { ...spec, command: process.execPath, args: [fixture, '--folder-handoff', '--record', join(home, 'codex.jsonl')] }, { findExecutable: path => path })
+          : spawn(kind, route, spec)
+      }
+      return register(routes, adapter)
+    })
+  }
   await mountAgentLoopTestHarness(root)
   const { agents, tools } = await new Promise(resolve => root.inject(['agents', 'tools'], resolve))
   tools.register(defineTool({
@@ -141,11 +165,11 @@ async function bootRealDshBot(t, {
   root.provide('workspaceRegistry', {
     archiveSession: async id => { archived.push(String(id)) },
     unarchiveSession: async () => {},
-    resolveByPath: async () => ({ id: 'ws-1', path: home }),
-    create: async () => ({ id: 'ws-1', path: home }),
-    get: () => ({ id: 'ws-1', path: home }),
-    list: () => [{ id: 'ws-1', path: home }],
-    listAll: async () => [{ id: 'ws-1', path: home }],
+    resolveByPath: async path => (!localCodex || path === workspace ? { id: 'ws-1', path: workspace } : undefined),
+    create: async () => ({ id: 'ws-1', path: workspace }),
+    get: () => ({ id: 'ws-1', path: workspace }),
+    list: () => [{ id: 'ws-1', path: workspace }],
+    listAll: async () => [{ id: 'ws-1', path: workspace }],
   })
   root.provide('connection', { fetch: { register: () => () => {} } })
   root.provide('sessionController', {
@@ -163,8 +187,8 @@ async function bootRealDshBot(t, {
       const id = `part-${++partCounter}`
       const created = await agents.create({
         sessionId: id,
-        agentOptions: { provider: 'mock', model: 'm', maxTokens: defaultMaxTokens, reasoningEffort: 'high', temperature: 0.3 },
-        meta: { cwd: cwd ?? home },
+        agentOptions,
+        meta: { cwd: cwd ?? workspace },
       })
       return { sessionId: id, agent: created.agent }
     },
@@ -176,7 +200,7 @@ async function bootRealDshBot(t, {
     workspaceId: 'ws-1',
     mainBotIds: ['m1'],
     revision: 1,
-    bots: { m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief', instructions: '', createdAt: 1, model: 'mock/m' } },
+    bots: { m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief', instructions: '', createdAt: 1, model: `${provider}/${model}` } },
     rooms: {},
     exchanges: [],
     exchangeTurns: {},
@@ -187,12 +211,13 @@ async function bootRealDshBot(t, {
   await rt.load()
   const { agent } = await agents.create({
     sessionId: 'm1',
-    agentOptions: { provider: 'mock', model: 'm', maxTokens: defaultMaxTokens, reasoningEffort: 'high', temperature: 0.3 },
-    meta: { cwd: home },
+    agentOptions,
+    meta: { cwd: workspace },
   })
   t.after(async () => {
     await root.fiber.dispose()
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+    if (workspace !== home) rmSync(workspace, { recursive: true, force: true, maxRetries: 5 })
   })
 
   const runTurn = async (text, targetAgent = agent) => {
@@ -205,8 +230,30 @@ async function bootRealDshBot(t, {
     await done
   }
 
-  return { root, rt, agent, agents, calls, archived, runTurn, home }
+  return { root, rt, agent, agents, calls, archived, runTurn, home, workspace }
 }
+
+test('Codex update_bot saves a handoff note after interrupting its own suspended turn', { timeout: 15_000 }, async (t) => {
+  const { rt, runTurn, home, workspace, agents, archived } = await bootRealDshBot(t, { localCodex: true, withPruner: false })
+  const folder = join(workspace, 'project-alpha')
+  mkdirSync(folder)
+  await runTurn(`move-work-dir ${folder}`)
+  assert.equal(rt.botOf('m1').workDir, folder)
+  assert.ok(await waitFor(() => archived.includes('m1')), 'old part was not archived')
+  const bot = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).bots.m1
+  const segment = bot.segments.find(part => part.sessionId === 'm1')
+  assert.equal(segment.fallback, undefined)
+  assert.equal(segment.hasNote, true)
+  assert.equal(agents.get(bot.sessionId).session.header.cwd, folder)
+  const requests = readFileSync(join(home, 'codex.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  const move = requests.findIndex(entry => entry.method === 'turn/start' && entry.params.input.some(item => item.text?.includes('move-work-dir')))
+  assert.ok(move >= 0, 'the folder-change prompt never reached Codex')
+  const { threadId } = requests[move].params
+  const interrupt = requests.findIndex(entry => entry.method === 'turn/interrupt' && entry.params.threadId === threadId)
+  const note = requests.findIndex(entry => entry.method === 'turn/start' && entry.params.threadId === threadId
+    && entry.params.input.some(item => item.text?.includes('You are now writing a handoff note to yourself.')))
+  assert.ok(move < interrupt && interrupt < note, 'the interrupted Codex thread writes its own note')
+})
 
 // -----------------------------------------------------------------------------
 // P0-1A: Async idle switch race must not kill an already-running turn mid-flight
@@ -576,9 +623,9 @@ test('P1-1: mid-turn condense recovers via trimmed transcript on size error, and
 // P1-4: Model-free toolResultPruner reclaims oversized tool outputs past lines.check
 //       and lines.hard with ZERO LLM compaction/steward calls
 // -----------------------------------------------------------------------------
-test('P1-4: real DSH ToolResultPruner reclaims oversized tool outputs past check line with zero LLM calls and intact dialogue', async (t) => {
+test('P1-4: an idle check defers tool-result pruning to the next turn instead of writing outside one', async (t) => {
   const hugeToolOutput = 'LOG_LINE_0123456789 '.repeat(5_000) // ~100,000 chars (~25k tokens)
-  const { agent, calls, runTurn, rt } = await bootRealDshBot(t, {
+  const { root, agent, calls, runTurn, rt } = await bootRealDshBot(t, {
     contextWindow: 50_000,
     defaultMaxTokens: 4_000,
     checkRatio: 0.4, // usable=46,000, check=18,400
@@ -589,24 +636,100 @@ test('P1-4: real DSH ToolResultPruner reclaims oversized tool outputs past check
       return { text: 'DIALOGUE_INTACT: Analyzed huge.log successfully.', usage: { inputTokens: 27_000, outputTokens: 100 } }
     },
   })
+  const logs = captureInfo(root)
 
   await runTurn('Check huge.log')
-  // Wait for idle checkContext to run toolResultPruner.
-  assert.equal(await waitFor(() => agent.session.snapshotEvents().some(ev => ev.type === 'compaction/prune')), true, 'real ToolResultPruner must append compaction/prune event')
+  // The idle check must see a prunable size and say that it defers it, not prune it.
+  assert.equal(await waitFor(() => logs.some(line => line.includes('deferring tool-result pruning'))), true, 'idle check must report the deferral')
   await new Promise(resolve => setTimeout(resolve, 100))
 
-  // Zero steward LLM calls, zero checkpoint LLM calls, zero part switches!
-  assert.equal(calls.filter(c => c.kind === 'steward').length, 0, 'pruning below check line must skip steward LLM call')
-  assert.equal(calls.filter(c => c.kind === 'checkpoint').length, 0, 'pruning below check line must skip checkpoint LLM call')
-  assert.equal(calls.filter(c => c.kind === 'note').length, 0, 'pruning below check line must skip part switch')
+  assert.equal(agent.session.snapshotEvents().some(ev => ev.type === 'compaction/prune'), false, 'an idle check must not record a prune outside a turn')
+  assert.equal(calls.filter(c => c.kind === 'steward').length, 0, 'a deferral must not spend a steward LLM call')
+  assert.equal(calls.filter(c => c.kind === 'checkpoint').length, 0, 'a deferral must not spend a checkpoint LLM call')
+  assert.equal(calls.filter(c => c.kind === 'note').length, 0, 'a deferral must not switch the part')
   assert.equal(rt.chatOf('m1'), 'm1')
 
-  // Verify surface still has full user/assistant dialogue AND pruned tool output marker.
+  // The history is untouched: the tool output is still whole and the dialogue is there.
   const derived = agent.session.deriveMessages()
   const allText = derived.map(m => (m.content ?? []).map(b => b.text ?? '').join('\n')).join('\n')
-  assert.match(allText, /\[\.\.\. tool result middle pruned \.\.\.\]/)
+  assert.doesNotMatch(allText, /\[\.\.\. tool result middle pruned \.\.\.\]/)
   assert.match(allText, /DIALOGUE_INTACT: Analyzed huge\.log successfully\./)
   assert.match(allText, /Check huge\.log/)
+})
+
+// The Session-format reader rejects a tool/result replacement recorded outside an open
+// turn, and that rejection makes the whole log unloadable with no way to heal it. The
+// idle check used to write exactly that; these two tests load the log through the shipped
+// v4 reader and then prove the deferred prune still lands inside the next turn.
+const loadThroughV4Reader = agent => restoreReleasedV4Artifact({
+  header: { version: 4, id: agent.session.id, createdAt: 1, isSeeded: false, delegationDepth: 0 },
+  inheritedEventCount: 0,
+  events: agent.session.snapshotEvents(),
+}, RELEASED_V3_EVENT_TYPES)
+
+// Records the runtime's own info lines (the idle check reports its deferral there); the
+// wrapped method keeps its `this` so the logger service still works.
+const captureInfo = root => {
+  const logs = []
+  const origInfo = root.logger.info
+  root.logger.info = function (...args) { logs.push(args.map(String).join(' ')); return origInfo.apply(this, args) }
+  return logs
+}
+
+test('P1-4: a Session whose idle check ran still loads through the DSH v4 reader', async (t) => {
+  const hugeToolOutput = 'LOG_LINE_0123456789 '.repeat(5_000)
+  const { root, agent, runTurn } = await bootRealDshBot(t, {
+    contextWindow: 50_000,
+    defaultMaxTokens: 4_000,
+    checkRatio: 0.4,
+    withPruner: true,
+    toolExecute: async () => hugeToolOutput,
+    onTurn: (step) => {
+      if (step === 1) return { toolCall: { id: 'tc-load-1', name: 'inspect_file', args: { path: 'huge.log' } }, usage: { inputTokens: 1_500, outputTokens: 100 } }
+      return { text: 'LOADED_OK', usage: { inputTokens: 27_000, outputTokens: 100 } }
+    },
+  })
+  const logs = captureInfo(root)
+
+  await runTurn('Check huge.log')
+  // Wait for the idle check to act: on the fixed tree it defers, on the unfixed one it prunes.
+  assert.equal(await waitFor(() => logs.some(line => line.includes('deferring tool-result pruning')) || agent.session.snapshotEvents().some(ev => ev.type === 'compaction/prune')), true, 'the idle check must run')
+  await new Promise(resolve => setTimeout(resolve, 100))
+
+  assert.doesNotThrow(() => loadThroughV4Reader(agent), 'the log an idle check touched must still load in DSH')
+})
+
+test('P1-4: the prune deferred by an idle check lands inside the next turn and the log still loads', async (t) => {
+  const first = 'LOG_LINE_0123456789 '.repeat(5_000)
+  const second = 'SECOND_CHUNK_9876543210 '.repeat(4_000)
+  const { root, agent, runTurn } = await bootRealDshBot(t, {
+    contextWindow: 50_000,
+    defaultMaxTokens: 4_000,
+    checkRatio: 0.4, // hard=43,700, so the second tool output pushes the part past it
+    withPruner: true,
+    toolExecute: async ({ path }) => (path === 'second.log' ? second : first),
+    onTurn: (step) => {
+      if (step === 1) return { toolCall: { id: 'tc-reclaim-1', name: 'inspect_file', args: { path: 'huge.log' } }, usage: { inputTokens: 1_500, outputTokens: 100 } }
+      if (step === 2) return { text: 'FIRST_DONE', usage: { inputTokens: 27_000, outputTokens: 100 } }
+      if (step === 3) return { toolCall: { id: 'tc-reclaim-2', name: 'inspect_file', args: { path: 'second.log' } }, usage: { inputTokens: 27_000, outputTokens: 100 } }
+      return { text: 'SECOND_DONE', usage: { inputTokens: 30_000, outputTokens: 100 } }
+    },
+  })
+  const logs = captureInfo(root)
+
+  await runTurn('Check huge.log')
+  assert.equal(await waitFor(() => logs.some(line => line.includes('deferring tool-result pruning'))), true, 'first turn must leave the prune deferred')
+  assert.equal(agent.session.snapshotEvents().some(ev => ev.type === 'compaction/prune'), false, 'nothing may be pruned while the turn is closed')
+
+  await runTurn('Check second.log')
+  assert.equal(await waitFor(() => agent.session.snapshotEvents().some(ev => ev.type === 'compaction/prune')), true, 'the next turn must reclaim the deferred prune inside the turn')
+  // Any prune would satisfy the line above; this names the row that was deferred, so a
+  // prune that only takes the second turn's own output cannot stand in for the reclaim.
+  const events = agent.session.snapshotEvents()
+  const deferred = events.find(ev => ev.type === 'tool/result' && ev.data?.message?.toolCallId === 'tc-reclaim-1')
+  assert.ok(deferred, 'the first turn must record the oversized tool result')
+  assert.equal(events.some(ev => isReplacementToolResult(ev) && (ev.sourceEventSeqs ?? []).includes(deferred.seq)), true, 'the deferred tool result itself must be replaced by the next turn')
+  assert.doesNotThrow(() => loadThroughV4Reader(agent), 'a prune recorded inside a turn must keep the log loadable')
 })
 
 test('P1-4: real DSH ToolResultPruner reclaims oversized tool outputs mid-turn past hard line without triggering LLM compaction', async (t) => {
@@ -884,8 +1007,8 @@ test('F7: bare HANDOFF_ACK never swallows REPLY_KIND, schedule, tool-jobs, subag
     assert.equal(realCalled, true, `bare HANDOFF_ACK must NOT swallow source.kind=${kind}`)
   }
 
-  // Non-waking sources (time-context, silent note, null) paired with a bare handoff still get HANDOFF_ACK without throwing.
-  for (const extraSource of [{ kind: 'time-context' }, { kind: SOURCE_KIND, role: 'note', silent: true }, null]) {
+  // Non-waking sources (time-context, silent note, forwarded-unknown, null) paired with a bare handoff still get HANDOFF_ACK without throwing.
+  for (const extraSource of [{ kind: 'time-context' }, { kind: SOURCE_KIND, role: 'note', silent: true }, { kind: FORWARDED_UNKNOWN_SOURCE_KIND }, null]) {
     let realCalled = false
     const stream = llmStream({
       sessionId: 's-cur',
@@ -897,7 +1020,8 @@ test('F7: bare HANDOFF_ACK never swallows REPLY_KIND, schedule, tool-jobs, subag
     assert.equal(ack, HANDOFF_ACK)
   }
 
-  // 2) Check forward() from pastOwners wakes current part via followup() for all waking kinds.
+  // 2) Check forward() from pastOwners wakes current part via followup() for all waking kinds,
+  // and keeps non-waking / null-source messages non-waking (inject) with a non-user v4 source.kind.
   const preStep = ctx.listeners.get('agent/pre-step').at(-1)
   await preStep({
     agent: { id: 's-old', session: { id: 's-old' } },
@@ -921,7 +1045,7 @@ test('F7: bare HANDOFF_ACK never swallows REPLY_KIND, schedule, tool-jobs, subag
     ['followup', 'subagent-settled'],
     ['followup', 'agent-message'],
     ['inject', 'time-context'],
-    ['inject', null],
+    ['inject', FORWARDED_UNKNOWN_SOURCE_KIND],
   ])
 })
 

@@ -64,6 +64,13 @@ export const ReplyIcon = lineIcon(['M8 5L4 9l4 4', 'M4 9h7.5a4.5 4.5 0 0 1 4.5 4
 export const DotsIcon = lineIcon(['M5 10h.01M10 10h.01M15 10h.01'])
 export const CheckIcon = lineIcon(['M4.5 10.5l3.5 3.5 7.5-8'])
 export const GlobeIcon = lineIcon(['M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14z', 'M3 10h14', 'M10 3c2 2.2 2.9 4.5 2.9 7S12 14.8 10 17c-2-2.2-2.9-4.5-2.9-7S8 5.2 10 3z'])
+// Six dots: a handle that drags a row to a new place.
+export function GripIcon() {
+  return h('svg', { width: 15, height: 15, viewBox: '0 0 20 20', fill: 'currentColor', 'aria-hidden': true },
+    [[7.5, 5], [12.5, 5], [7.5, 10], [12.5, 10], [7.5, 15], [12.5, 15]].map(([cx, cy]) => h('circle', { key: `${cx}-${cy}`, cx, cy, r: 1.25 })))
+}
+// Two arrows chasing round: ask again for what is there now.
+export const RefreshIcon = lineIcon(['M15.5 8.5A5.75 5.75 0 0 0 5 6.6', 'M4.5 3.75v3.5H8', 'M4.5 11.5A5.75 5.75 0 0 0 15 13.4', 'M15.5 16.25v-3.5H12'])
 export const MoveIcon = lineIcon(['M3.5 10h9.5', 'M9.5 6l4 4-4 4', 'M16.5 4.5v11'])
 export const ArrowDownIcon = lineIcon(['M10 4v12', 'M5 11l5 5 5-5'])
 export const DownloadIcon = lineIcon(['M10 3.5v9', 'M6.5 9.5L10 13l3.5-3.5', 'M4 16h12'])
@@ -127,7 +134,6 @@ export const SideIcon = lineIcon(['M4.5 4h11A1.5 1.5 0 0 1 17 5.5v6a1.5 1.5 0 0 
 export const CanvasIcon = lineIcon(['M4 6.5V5a1 1 0 0 1 1-1h1.5', 'M13.5 4H15a1 1 0 0 1 1 1v1.5', 'M16 13.5V15a1 1 0 0 1-1 1h-1.5', 'M6.5 16H5a1 1 0 0 1-1-1v-1.5', 'M7.5 12.5l2-2.5 1.5 1.5 1.5-2.5'])
 export const ReaderIcon = lineIcon(['M10 6.2C8.6 5 6.6 4.6 4 4.8v9.4c2.6-.2 4.6.2 6 1.4', 'M10 6.2c1.4-1.2 3.4-1.6 6-1.4v9.4c-2.6-.2-4.6.2-6 1.4z', 'M10 6.2v9.4'])
 export const SourceIcon = lineIcon(['M7.5 6.5L4 10l3.5 3.5', 'M12.5 6.5L16 10l-3.5 3.5'])
-export const RefreshIcon = lineIcon(['M15.5 10a5.5 5.5 0 1 1-1.6-3.9', 'M15.5 3.5v3.5H12'])
 // The three places a Side App panel can sit: beside the chat, over its right edge, centered.
 export const DockedIcon = lineIcon(['M4 5.5h12a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1z', 'M12 5.5v9'])
 export const DrawerIcon = lineIcon(['M4 5.5h12a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1z', 'M10.5 5.5v9', 'M10.5 5.5h6.5v9h-6.5z'])

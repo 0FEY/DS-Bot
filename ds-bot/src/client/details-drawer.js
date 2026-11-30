@@ -1,7 +1,7 @@
 import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
 import { isMainOf } from './sources.js'
-import { HEADER, currentPart, runStatsOf, stripHeader, usageOf } from './text.js'
-import { PlusIcon, ShareIcon, CloseIcon, ChevronLeftIcon, GearIcon } from './icons.js'
+import { currentPart, runStatsOf, usageOf } from './text.js'
+import { PlusIcon, CloseIcon, ChevronLeftIcon, GearIcon } from './icons.js'
 import { botPendingOf, dmMarkState, lastTurnFailed, latestTurnOf, useBotApprovals, useBotHandoff, BotMark, BotAvatar } from './mark.js'
 import { GlobeIcon, Favicon, PanelMenu, menuItemFor } from './browser-pane.js'
 import { LAYOUT_ICONS, layoutMenuItems, layoutOf } from './side-layout-ui.js'
@@ -24,18 +24,6 @@ import { ComputerView } from './computer.js'
 import { useEscape } from './overlay-hooks.js'
 import { t } from './i18n.js'
 
-function transcriptOf(list, id, name, hiddenTurns = []) {
-  const outline = list.projectionsBySession?.[id]?.values?.turnOutline ?? list.byId[id]?.projectionValues?.turnOutline
-  if (!Array.isArray(outline)) return ''
-  const lines = []
-  for (const entry of outline) {
-    if (hiddenTurns.includes(entry.turn)) continue
-    if (entry.prompt && !HEADER.test(entry.prompt)) lines.push(`**${t('You')}:** ${entry.prompt.trim()}`)
-    if (entry.response) lines.push(`**${name}:** ${stripHeader(entry.response).trim()}`)
-  }
-  return lines.join('\n\n')
-}
-
 const TAB_LABELS = { details: 'Details', tasks: 'Tasks', browser: 'Browser', computer: 'Computer' }
 
 const hostOf = (url) => { try { return new URL(url).hostname.replace(/^www\./, '') } catch { return '' } }
@@ -49,7 +37,7 @@ function PermissionRow({ bot, roster, actions, run }) {
   return h('div', { className: 'bt-drawer-permission' },
     h('div', { className: 'bt-section-title' }, t('Permissions')),
     // A Bot without its own preset may run on another one set in DSH, so its first pick always applies.
-    h(PermissionPicker, { catalog, saved: bot.permission ?? catalog.defaultPreset, repick: bot.permission === undefined, onPick: permission => run(actions.updateBot(bot.id, { permission })) }))
+    h(PermissionPicker, { catalog, saved: bot.permission ?? catalog.defaultPreset, repick: bot.permission === undefined, wide: true, onPick: permission => run(actions.updateBot(bot.id, { permission })) }))
 }
 
 // The current part's turns, speed, cache hits and context, refreshed when a turn starts or ends.
@@ -258,7 +246,6 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
   const cancellingRename = useRef(false)
   const cancelRename = () => { cancellingRename.current = true; setEditing(false) }
   useEscape(cancelRename, editing)
-  const [copied, setCopied] = useState(false)
   const [error, setError] = useState('')
   const bot = owner
   const chatTasks = bot || room ? tasksForChat({ bot, room, roster }) : []
@@ -297,21 +284,10 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
     handoff,
     pending: botPendingOf(roster, bot),
   }) : 'idle'
-  const sessionsRef = useRef(null)
-  useSessions((list) => { sessionsRef.current = list; return null })
   const usage = useSessions(list => usageOf(list, [part, ...(bot?.parts ?? room?.parts ?? [])]))
   const run = promise => Promise.resolve(promise)
     .then(() => { setError(''); return true })
     .catch(failure => { setError(failure?.message ?? String(failure)); return false })
-  const share = () => {
-    const transcript = sessionsRef.current
-      ? transcriptOf(sessionsRef.current, part, bot?.name ?? room?.name ?? t('Bot'), roster.exchangeTurns[part])
-      : ''
-    void navigator.clipboard?.writeText(transcript).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1600)
-    })
-  }
   const errorLine = error ? h('div', { className: 'bt-error', role: 'alert', style: { padding: 0 } }, error) : null
   if ((bot || room) && view === 'settings') {
     return [
@@ -336,7 +312,6 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
     bot || room ? h('button', { type: 'button', className: 'bt-round', 'aria-label': bot ? t('Edit Bot') : t('Group settings'), title: bot ? t('Edit Bot') : t('Group settings'), 'data-info-row': 'settings', onClick: () => setView('settings') }, h(GearIcon)) : null,
     more.length > 0 ? h('span', { 'data-info-row': 'more' }, h(PanelMenu, { items: more, className: 'bt-round', 'aria-label': t('New tab') })) : null,
     bot || room ? h('span', { 'data-info-row': 'layout' }, h(PanelMenu, { items: layoutMenuItems(bot ?? room, next => { void Promise.resolve(actions.setFlags((bot ?? room).id, { sideLayout: next })).catch(error => actions.reportError?.(error, 'side-layout')) }), className: 'bt-round', 'aria-label': t('Side App layout'), icon: LAYOUT_ICONS[layoutOf(bot ?? room)] })) : null,
-    bot || room ? h('button', { type: 'button', className: 'bt-round', 'aria-label': copied ? t('Copied conversation') : t('Share conversation'), title: copied ? t('Copied') : t('Copy conversation as Markdown'), onClick: share }, copied ? h('span', { key: 'copied', className: 'bt-pop-in' }, '✓') : h(ShareIcon)) : null,
     hasStrip ? null : h('button', { type: 'button', className: 'bt-round', 'aria-label': t('Close details'), onClick: close }, h(CloseIcon)))
   if (!bot && !room) {
     return [h(Fragment, { key: 'top' }, top),

@@ -6,6 +6,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join, posix, win32 } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
+import { isInjectedGitConfigEnvKey } from '../git-config-env.js'
 
 // The CLI signs in by itself; an API key or another agent's backend variable in
 // our environment would shadow that or leak, so neither reaches the child.
@@ -38,7 +39,7 @@ function setCaseInsensitiveEnv(env, name, value) {
 
 export function isDroppedEnvKey(key) {
   const upper = String(key ?? '').toUpperCase()
-  return /^GIT_CONFIG_(?:COUNT|PARAMETERS|(?:KEY|VALUE)_\d+)$/.test(upper)
+  return isInjectedGitConfigEnvKey(upper)
     || DROP_EXACT.has(upper)
     || DROP_PREFIX.some(prefix => upper.startsWith(prefix))
 }
@@ -164,6 +165,7 @@ export function runProbeCommand(file, args, {
   maxOutputBytes = MAX_PROBE_OUTPUT_BYTES,
   signal,
   spawnOptions = {},
+  spawnCommand = spawn,
 } = {}) {
   if (signal?.aborted) {
     return Promise.resolve({ ok: false, timedOut: false, aborted: true, overflowed: false, stdout: '', stderr: '', code: null, signal: null, error: new Error('probe aborted') })
@@ -175,7 +177,7 @@ export function runProbeCommand(file, args, {
     const processGroup = process.platform !== 'win32'
     let child
     try {
-      child = spawn(file, args, {
+      child = spawnCommand(file, args, {
         ...spawnOptions,
         env: withProbeEnv(env ?? cleanEnv()),
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -537,6 +539,67 @@ async function probeMacKeychain({ service, services, account }, spawnKeychain, t
   return results.every(result => result === true) ? true : null
 }
 
+function cmdkeyExecutable(env) {
+  const root = envValue(env, 'SystemRoot', 'win32')
+  return root !== '' && win32.isAbsolute(root) ? win32.join(root, 'System32', 'cmdkey.exe') : 'cmdkey.exe'
+}
+
+// `cmdkey /list` outputs only Target/Type/User metadata (never secrets). Each
+// credential is an indented block whose first line carries the target after a
+// localized label (e.g. `Target: LegacyGeneric:target=gemini:antigravity` or
+// `目标: LegacyGeneric:target=gemini:antigravity`, even if the localized prefix
+// came from a non-UTF-8 OEM codepage).
+export function cmdkeyHasTarget(stdout, target) {
+  const wanted = String(target ?? '').trim().toLowerCase()
+  if (wanted === '') return false
+  let prevIndented = false
+  for (const rawLine of String(stdout ?? '').split(/\r?\n/u)) {
+    const trimmed = rawLine.trim()
+    if (trimmed === '') {
+      prevIndented = false
+      continue
+    }
+    const indented = /^[ \t]/u.test(rawLine)
+    const isEntryFirstLine = indented && !prevIndented
+    prevIndented = indented
+    if (!isEntryFirstLine) continue
+    const typed = /(?:^|[\s:：\ufffd])(?:[A-Za-z]+:)?target=(.+)$/u.exec(trimmed)
+    let entryTarget
+    if (typed !== null) {
+      entryTarget = typed[1].trim().toLowerCase()
+    } else {
+      const sep = trimmed.search(/[:：]/u)
+      if (sep === -1) continue
+      entryTarget = trimmed.slice(sep + 1).trim().toLowerCase()
+    }
+    if (entryTarget === wanted) return true
+  }
+  return false
+}
+
+async function probeWinCred({ target, targets }, { env, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline }) {
+  const list = targets ?? (target === undefined ? [] : [target])
+  if (list.length === 0 || signal?.aborted) return null
+  const primary = cmdkeyExecutable(env)
+  const candidates = primary === 'cmdkey.exe' ? [primary] : [primary, 'cmdkey.exe']
+  for (const file of candidates) {
+    const remaining = Math.min(deadline - Date.now(), timeoutMs, KEYCHAIN_TIMEOUT_MS)
+    if (remaining <= 0 || signal?.aborted) return null
+    const result = await runProbeCommand(file, ['/list'], {
+      timeoutMs: remaining,
+      forceKillAfterMs,
+      maxOutputBytes,
+      signal,
+      env: probeEnvWithOverride(env),
+      spawnCommand: spawnWinCred,
+    })
+    if (result.error?.code === 'ENOENT' && file !== 'cmdkey.exe') continue
+    if (!result.ok) return null
+    return list.every(name => cmdkeyHasTarget(result.stdout, name)) ? true : null
+  }
+  return null
+}
+
 // The per-user data folder as CodeBuddy resolves it from the home directory
 // (it ignores XDG_DATA_HOME and LOCALAPPDATA).
 const APP_DATA = { darwin: ['Library', 'Application Support'], win32: ['AppData', 'Local'] }
@@ -666,7 +729,7 @@ function mergeExtraEnv(base, extra) {
   return merged
 }
 
-function probeOne(executable, check, { home, platform, env, extraEnv, isolated, spawnKeychain, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline }) {
+function probeOne(executable, check, { home, platform, env, extraEnv, isolated, spawnKeychain, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline }) {
   if (signal?.aborted) return Promise.resolve(null)
   const isIsolated = hasIsolatedProfileEnv(env, extraEnv, isolated)
   // Isolated profiles must read file-probe roots only from their own `extraEnv`,
@@ -678,6 +741,13 @@ function probeOne(executable, check, { home, platform, env, extraEnv, isolated, 
     // macOS Keychain stores the global default account; never attribute it to an isolated profile.
     if (isIsolated) return Promise.resolve(null)
     return platform === 'darwin' ? probeMacKeychain(check.macKeychain, spawnKeychain, timeoutMs, signal) : Promise.resolve(null)
+  }
+  if (check.winCred !== undefined) {
+    // Windows Credential Manager stores the global default account; never attribute it to an isolated profile.
+    if (isIsolated) return Promise.resolve(null)
+    return platform === 'win32'
+      ? probeWinCred(check.winCred, { env, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
+      : Promise.resolve(null)
   }
   if (check.file !== undefined) {
     const file = resolveSimpleFile(check, home, platform, fileEnv, { isolated: isIsolated })
@@ -714,11 +784,11 @@ function probeOne(executable, check, { home, platform, env, extraEnv, isolated, 
 
 // true, false, or null when the check cannot tell. Only a CLI's status command
 // can say false; a missing credential in one store proves nothing.
-export async function probeSignIn(executable, check, { home = homedir(), platform = process.platform, env = process.env, extraEnv, isolated = false, spawnKeychain = spawn, timeoutMs = SIGN_IN_TIMEOUT_MS, forceKillAfterMs = PROBE_FORCE_KILL_AFTER_MS, maxOutputBytes = MAX_PROBE_OUTPUT_BYTES, signal } = {}) {
+export async function probeSignIn(executable, check, { home = homedir(), platform = process.platform, env = process.env, extraEnv, isolated = false, spawnKeychain = spawn, spawnWinCred = spawn, timeoutMs = SIGN_IN_TIMEOUT_MS, forceKillAfterMs = PROBE_FORCE_KILL_AFTER_MS, maxOutputBytes = MAX_PROBE_OUTPUT_BYTES, signal } = {}) {
   const deadline = Date.now() + timeoutMs
   for (let current = check; current !== undefined; current = current.fallback) {
     if (signal?.aborted) return null
-    const result = await probeOne(executable, current, { home, platform, env, extraEnv, isolated, spawnKeychain, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
+    const result = await probeOne(executable, current, { home, platform, env, extraEnv, isolated, spawnKeychain, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
     if (signal?.aborted) return null
     if (result !== null) return result
   }

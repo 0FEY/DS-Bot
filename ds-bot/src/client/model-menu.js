@@ -68,11 +68,28 @@ function useEfforts(served, ref, actions, version = 0) {
   return served?.reasoning ?? fetched
 }
 
+const EFFORT_RANK = new Map(['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((id, rank) => [id, rank]))
+
+function orderedEfforts(efforts) {
+  if (efforts.length < 2) return efforts
+  const rankOf = effort => EFFORT_RANK.get(String(effort?.id ?? '').trim().toLowerCase())
+  if (!efforts.some(effort => rankOf(effort) !== undefined)) return efforts
+  return efforts
+    .map((effort, index) => ({ effort, index, rank: rankOf(effort) }))
+    .sort((a, b) => {
+      if (a.rank !== undefined && b.rank !== undefined) return a.rank - b.rank || a.index - b.index
+      if (a.rank !== undefined) return -1
+      if (b.rank !== undefined) return 1
+      return a.index - b.index
+    })
+    .map(entry => entry.effort)
+}
+
 // The stops along the thinking-level slider: when the model names its default level,
 // the stops are the levels themselves and the reset action clears back to Default;
 // otherwise Default sits at the first stop.
 export function effortStops(reasoning) {
-  const efforts = reasoning?.efforts ?? []
+  const efforts = orderedEfforts(reasoning?.efforts ?? [])
   if (efforts.length === 0) return []
   const hasDefault = efforts.some(effort => effort.id === reasoning.defaultEffort)
   return hasDefault
@@ -335,7 +352,7 @@ export function ModelRows({ roster, current, onPick, query = '', filtering = fal
 export const Caret = () => h('svg', { className: 'bt-model-caret', width: 12, height: 12, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: 'M5.5 8l4.5 4.5L14.5 8' }))
 
 // A menu that opens under its trigger, or above when the window has no room below. A
-// click outside, Escape, or a scroll outside it closes it.
+// click outside, Escape, or scrolling the page or a trigger ancestor closes it.
 export function useAnchoredMenu(minWidth = 240, align = 'right') {
   const [anchor, setAnchor] = useState(null)
   const [place, setPlace] = useState(null)
@@ -354,7 +371,11 @@ export function useAnchoredMenu(minWidth = 240, align = 'right') {
     const onKey = (event) => {
       stepMenuFocus(menu.current, event, button.current)
     }
-    const onScroll = (event) => { if (!menu.current?.contains(event.target)) close() }
+    const onScroll = ({ target }) => {
+      if (target !== document && !(target instanceof Element)) return
+      if (menu.current?.contains(target)) return
+      if (target === document || target === document.scrollingElement || target.contains(button.current)) close()
+    }
     window.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey, true)
     window.addEventListener('scroll', onScroll, true)
@@ -552,7 +573,7 @@ export function ModelMenu(props) {
 }
 
 // A Thinking section at the foot of the menu lists the levels of the shown model when it has them.
-function PopupModelMenu({ bot, roster, actions, run, wide = false, compact = false, disabled = false, align = 'right', onPick, onPickEffort, withEfforts = true, fallbackModel }) {
+function PopupModelMenu({ bot, roster, actions, run, wide = false, compact = false, disabled = false, align = 'right', onPick, onPickEffort, withEfforts = true, fallbackModel, portalRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(wide ? 260 : 240, align)
   const picker = useModelPicker({ bot, roster, actions, run, onPick, onPickEffort, withEfforts, fallbackModel })
   const { manage, hasEfforts } = picker
@@ -585,7 +606,7 @@ function PopupModelMenu({ bot, roster, actions, run, wide = false, compact = fal
       hasEfforts || manage ? h('div', { className: 'bt-model-foot' },
         hasEfforts ? h(EffortBar, { reasoning: picker.reasoning, current: picker.picked, onPick: picker.chooseEffort }) : null,
         hasEfforts && manage ? h('div', { className: 'bt-menu-sep', role: 'separator' }) : null,
-        manage ? manageButton(manage, close) : null) : null), document.body) : null)
+        manage ? manageButton(manage, close) : null) : null), portalRef?.current ?? document.body) : null)
 }
 
 // The list opens under the trigger and pushes what follows it down; the Thinking slider
@@ -725,9 +746,10 @@ function setupChoices(actions) {
 // plugin's model sign-in entry renders here with the plugin's own operations.
 export function DeepSeekSignIn({ useUi, actions }) {
   const open = useUi(state => state.signIn)
-  const entry = open ? actions.signInEntry?.() : null
+  const [shown, leaving] = useLinger(open, 160)
+  const entry = shown ? actions.signInEntry?.() : null
   if (!entry) return null
-  return h(SignInHost, { key: open, entry, actions })
+  return h(SignInHost, { key: shown, entry, actions, leaving })
 }
 
 function makeSourceHook(source) {
@@ -736,16 +758,21 @@ function makeSourceHook(source) {
   }
 }
 
-function SignInHost({ entry, actions }) {
+function SignInHost({ entry, actions, leaving = false }) {
   const [ops] = useState(() => entry.inject?.() ?? {})
   const close = () => actions.closeSignIn()
   const [hooks] = useState(() => ({ useAccount: makeSourceHook(ops.hooks.account), useTheme: makeSourceHook(ops.hooks.theme) }))
   return h(entry.component, {
     ...ops,
     ...hooks,
+    leaving,
     t: actions.accountT(),
     complete: close,
-    useApiKey: () => { close(); actions.openHarnessOnboarding('deepseek-official') },
+    useApiKey: () => {
+      close()
+      if (typeof actions.openHarnessOnboarding === 'function') actions.openHarnessOnboarding('deepseek-official')
+      else actions.openModels?.()
+    },
   })
 }
 

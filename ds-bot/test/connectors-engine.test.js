@@ -9,6 +9,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
 const execFileP = promisify(execFile)
@@ -492,6 +493,272 @@ test('custom connectors get unique ids that never collide with the catalog', asy
   assert.equal(validateCapabilityName('my-tool'), 'my-tool')
 })
 
+test('an expired remote MCP session remounts only its connector without replaying calls', async (t) => {
+  const plugin = await import('@deepseek-ai/dsh-mcp-client')
+  const home = teamHome()
+  const ctx = fakeContext({ services: { loader: { import: async () => plugin } } })
+  const tools = new Map()
+  const ready = new Map()
+  ctx.plugin = (mounted, config) => {
+    const disposers = []
+    const fiber = { uid: 1 }
+    const child = {
+      root: ctx, fiber, get() {}, logger: ctx.logger, on() {}, inject() {},
+      effect(fn) { disposers.push(fn()) },
+      tools: { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
+    }
+    const startup = mounted.apply(child, mounted.Config(config))
+    ready.set(config.serverName, startup)
+    return {
+      await: () => startup,
+      async dispose() { fiber.uid = null; for (const dispose of disposers.reverse()) await dispose() },
+    }
+  }
+  const sessions = new Map()
+  const calls = []
+  const expired = []
+  let expireSession
+  let discoverCount = 0
+  const upstream = createServer(async (req, res) => {
+    if (req.method !== 'POST') return res.writeHead(405).end()
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    const { id, method } = JSON.parse(raw)
+    const connector = req.url
+    const session = req.headers['mcp-session-id']
+    const send = (result, headers) => res.writeHead(200, { 'content-type': 'application/json', ...headers })
+      .end(JSON.stringify({ jsonrpc: '2.0', id, result }))
+    switch (method) {
+      case 'server/discover':
+        discoverCount++
+        return res.writeHead(404).end()
+      case 'initialize': {
+        assert.equal(session, undefined)
+        const count = (sessions.get(connector) ?? 0) + 1
+        sessions.set(connector, count)
+        return send({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'Mock MCP', version: '1' } },
+          { 'mcp-session-id': `${connector}-${count}` })
+      }
+      case 'notifications/initialized': return res.writeHead(202).end()
+      case 'tools/list':
+        return send({ tools: [{ name: 'probe', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } }] })
+      case 'tools/call':
+        calls.push(session)
+        if (session === expireSession) {
+          if (expired.length === 2) return res.writeHead(404).end('invalid session')
+          expired.push(res)
+          if (expired.length === 2) for (const pending of expired) pending.writeHead(404).end('invalid session')
+          return
+        }
+        return send({ content: [{ type: 'text', text: session }] })
+      default: return res.writeHead(500).end()
+    }
+  })
+  t.after(async () => {
+    await ctx.dispose()
+    upstream.closeAllConnections()
+    await new Promise(resolve => upstream.close(resolve))
+    rmSync(home, { recursive: true, force: true })
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  const rt = createRuntime(ctx, { home, github: false })
+  await rt.load()
+  const url = `http://127.0.0.1:${upstream.address().port}`
+  await rt.connectorEndpoint('connector-add', { name: 'Other', url: url + '/other' })
+  await rt.connectorEndpoint('connector-add', { name: 'Target', url: url + '/target' })
+  const otherMount = rt.connectorsInternals.mounts.get('other')
+  const priorReady = ready.get('target')
+  const probe = (id) => tools.get(`mcp__${id}__probe`).execute({}, { signal: AbortSignal.timeout(2500) })
+  assert.equal((await probe('target')).content[0].text, '/target-1')
+  expireSession = '/target-1'
+  await Promise.all([assert.rejects(probe('target')), assert.rejects(probe('target'))])
+  const deadline = Date.now() + 2500
+  while (ready.get('target') === priorReady && Date.now() < deadline) await delay(10)
+  assert.notEqual(ready.get('target'), priorReady, 'the rejected session should trigger a new mount')
+  await ready.get('target')
+  const gateway = rt.connectorsInternals.gateways.gw
+  const stale = await fetch(gateway.urlFor('target'), {
+    method: 'POST',
+    headers: { ...gateway.headers(), 'content-type': 'application/json', 'mcp-session-id': '/target-1' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'probe' } }),
+  })
+  assert.equal(stale.status, 404)
+  await stale.text()
+  assert.equal((await probe('target')).content[0].text, '/target-2')
+  assert.equal((await probe('other')).content[0].text, '/other-2')
+  assert.equal(rt.connectorsInternals.mounts.get('other'), otherMount)
+  assert.deepEqual([...sessions], [['/other', 2], ['/target', 2]])
+  assert.equal(discoverCount, 4)
+  assert.deepEqual(calls, ['/target-1', '/target-1', '/target-1', '/target-1', '/target-2', '/other-2'])
+})
+
+test('only a Bot with access can retry a connected remote MCP connector', async (t) => {
+  const home = teamHome()
+  const ctx = fakeContext({ services: { loader: { import: async () => ({ name: 'mcp', apply() {} }) } } })
+  const list = mounts(ctx)
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+  await rt.connectorEndpoint('connector-add', { name: 'Other', url: 'https://other.test' })
+  await rt.connectorEndpoint('connector-add', { name: 'Target', url: 'https://target.test', headers: { 'x-test': 'marker' } })
+  const target = list.findLast(m => m.config.serverName === 'target')
+  const other = list.findLast(m => m.config.serverName === 'other')
+  const configBefore = rt.connectorsInternals.upstreamOf('target')
+  const retry = rt.teamTools.find(d => d.name === 'retry_connector')
+  const ask = (id, agentId = 'm1') => retry.execute({ id }, { agent: { id: agentId } })
+  assert.match(await ask('target', 'unknown'), /Only Bots/)
+  assert.match(await ask('github'), /No connector named/)
+  assert.match(await ask('notion'), /needs sign-in/)
+  assert.match(await ask('mail'), /not a remote MCP connector/)
+  const readOnly = rt.readOnly
+  rt.readOnly = () => 'The team is open elsewhere'
+  assert.match(await ask('target'), /open elsewhere/)
+  rt.readOnly = readOnly
+  await rt.connectorEndpoint('connector-set', { id: 'target', offFor: ['m1'] })
+  assert.match(await ask('target'), /turned off for you/)
+  assert.equal(target.disposed, false)
+  await rt.connectorEndpoint('connector-set', { id: 'target', offFor: [] })
+  assert.equal(await ask('target'), 'Target reconnected.')
+  assert.equal(target.disposed, true)
+  assert.equal(other.disposed, false)
+  assert.deepEqual(rt.connectorsInternals.upstreamOf('target'), configBefore)
+})
+
+async function retryBench(t, blockId, { tail = false } = {}) {
+  const home = teamHome()
+  const ctx = fakeContext({ services: { loader: { import: async () => ({ name: 'mcp', apply() {} }) } } })
+  const list = mounts(ctx)
+  const plugin = ctx.plugin
+  const started = Promise.withResolvers()
+  const gate = Promise.withResolvers()
+  let block = false
+  ctx.plugin = (given, config) => {
+    const fiber = plugin(given, config)
+    if (!block || config.serverName !== blockId) return fiber
+    block = false
+    started.resolve()
+    return { ...fiber, await: () => gate.promise }
+  }
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { gate.resolve(); await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+  await rt.connectorEndpoint('connector-add', { name: 'Other', url: 'https://other.test' })
+  await rt.connectorEndpoint('connector-add', { name: 'Target', url: 'https://target.test' })
+  if (tail) await rt.connectorEndpoint('connector-add', { name: 'Tail', url: 'https://tail.test' })
+  const retry = rt.teamTools.find(d => d.name === 'retry_connector')
+  block = true
+  return { rt, ctx, list, started, gate, ask: id => retry.execute({ id }, { agent: { id: 'm1' } }) }
+}
+
+test('a queued Bot retry refuses to restart a connector after access is revoked', async (t) => {
+  const { rt, list, started, gate, ask } = await retryBench(t, 'other')
+  const target = list.findLast(m => m.config.serverName === 'target')
+  const other = ask('other')
+  await started.promise
+  const queued = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  await rt.connectorEndpoint('connector-set', { id: 'target', offFor: ['m1'] })
+  gate.resolve()
+  await other
+  assert.match(await queued, /turned off for you/)
+  assert.equal(target.disposed, false)
+})
+
+test('a Bot retry refuses to restart a connector if its host becomes read-only while loading secrets', async (t) => {
+  const { rt, list, ask } = await retryBench(t, 'other')
+  const target = list.findLast(m => m.config.serverName === 'target')
+  const loading = Promise.withResolvers()
+  const ready = Promise.withResolvers()
+  t.mock.method(rt, 'loadSecrets', () => { loading.resolve(); return ready.promise })
+  const retry = ask('target')
+  await loading.promise
+  t.mock.method(rt, 'readOnly', () => 'The team is open elsewhere')
+  ready.resolve()
+  assert.match(await retry, /open elsewhere/)
+  assert.equal(target.disposed, false)
+})
+
+test('concurrent and rapid Bot retries share one remount of their connector', async (t) => {
+  const { list, started, gate, ask } = await retryBench(t, 'target')
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const first = ask('target')
+  const second = ask('target')
+  await started.promise
+  const replacement = list.findLast(m => m.config.serverName === 'target')
+  const third = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  gate.resolve()
+  assert.deepEqual(await Promise.all([first, second, third]), Array(3).fill('Target reconnected.'))
+  assert.equal(list.filter(m => m.config.serverName === 'target').length, 2)
+  assert.equal(replacement.disposed, false)
+  assert.match(await ask('target'), /just retried/)
+  assert.equal(replacement.disposed, false)
+  t.mock.timers.tick(5001)
+  assert.equal(await ask('target'), 'Target reconnected.')
+  assert.equal(replacement.disposed, true)
+})
+
+test('a queued Bot retry leaves a replacement mount intact', async (t) => {
+  const { rt, list, started, gate, ask } = await retryBench(t, 'other')
+  const count = () => list.filter(m => m.config.serverName === 'target').length
+  const before = count()
+  const refresh = rt.connectorEndpoint('connector-retry', { id: 'other' })
+  await started.promise
+  const queued = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  gate.resolve()
+  await refresh
+  assert.equal(await queued, 'Target reconnected.')
+  assert.equal(count(), before + 1)
+})
+
+test('a fresh Bot retry restarts a failed replacement instead of joining a stale retry', async (t) => {
+  const { rt, ctx, list, started, gate, ask } = await retryBench(t, 'other', { tail: true })
+  const tailStarted = Promise.withResolvers()
+  const tailGate = Promise.withResolvers()
+  t.after(() => tailGate.resolve())
+  const other = ask('other')
+  await started.promise
+  const plugin = ctx.plugin
+  let failTarget = true
+  ctx.plugin = (given, config) => {
+    const fiber = plugin(given, config)
+    if (config.serverName === 'target' && failTarget) {
+      failTarget = false
+      return { ...fiber, async await() { throw new Error('test startup failed once') } }
+    }
+    if (config.serverName === 'tail') {
+      tailStarted.resolve()
+      return { ...fiber, await: () => tailGate.promise }
+    }
+    return fiber
+  }
+  const count = () => list.filter(m => m.config.serverName === 'target').length
+  const before = count()
+  const refresh = rt.connectorEndpoint('connector-retry', { id: 'target' })
+  await new Promise(resolve => setImmediate(resolve))
+  const stale = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  gate.resolve()
+  await tailStarted.promise
+  assert.equal(count(), before + 1)
+  assert.equal(rt.connectorsInternals.statuses.get('target')?.state, 'error')
+  const fresh = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  tailGate.resolve()
+  await Promise.all([other, refresh, stale])
+  assert.equal(await fresh, 'Target reconnected.')
+  assert.equal(count(), before + 2)
+})
+
+test('a failed Bot retry does not report success while the old mount is intact', async (t) => {
+  const { rt, list, ask } = await retryBench(t, 'other')
+  const target = list.findLast(m => m.config.serverName === 'target')
+  t.mock.method(rt, 'loadSecrets', async () => { throw new Error('test secrets failed') })
+  assert.equal(await ask('target'), 'Target did not reconnect.')
+  assert.equal(target.disposed, false)
+})
+
 test('import scan returns env names only and never writes the source files', async (t) => {
   const fakeHome = mkdtempSync(join(tmpdir(), 'dsb-fakehome-'))
   const appData = join(fakeHome, 'AppData', 'Roaming')
@@ -747,6 +1014,88 @@ test('mail add explains refused and unsafe logins in plain words', async (t) => 
   mode = 'refused'
   await assert.rejects(rt.connectorEndpoint('mail-account-add', { address: addressAt('qq.com'), password: 'CODE' }), /^Error: Could not reach the mail server at 127\.0\.0\.1:993\. Check the server address\.$/)
   assert.equal(rt.mailView().accounts.length, 0)
+})
+
+test('Gmail Add distinguishes reachability from authentication without exporting server text', async (t) => {
+  const home = teamHome()
+  const ctx = fakeContext()
+  const register = ctx.connection.fetch.register
+  let route
+  ctx.connection.fetch.register = entry => {
+    if (entry.path === '/api/bot') route = entry
+    return register(entry)
+  }
+  const address = addressAt('gmail.com')
+  const password = 'private-pass'
+  const raw = `${address} ${password} cookie=private-cookie token=private-token`
+  let failure
+  const rt = createRuntime(ctx, { home, github: false, mail: { connect: async () => { throw failure } } })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+
+  for (const [fields, category, hint] of [
+    [{ code: 'ENETUNREACH' }, 'network', /check.*network.*proxy/i],
+    [{ code: 'SELF_SIGNED_CERT_IN_CHAIN' }, 'tls', /secure connection.*check.*network.*proxy/i],
+    [{ code: 'ESOCKET', originalCode: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' }, 'tls', /secure connection.*check.*network.*proxy/i],
+    [{ code: 'ETIMEOUT' }, 'timeout', /timed out.*check.*network.*proxy/i],
+    [{ code: 'GREETING_TIMEOUT' }, 'timeout', /timed out/i],
+    [{ code: 'EAUTH', responseCode: 534, response: `534-5.7.14 Sign in via your web browser: ${raw}` }, 'signin', /sign in to google in your browser/i],
+    [{ code: 'EAUTH', responseCode: 534, response: '534 5.7.9 Application-specific password required' }, 'auth', /check.*app password/i],
+    [{ code: 'EAUTH', responseCode: 535 }, 'auth', /check.*app password/i],
+    [{ authenticationFailed: true }, 'auth', /check.*app password/i],
+    [{}, 'verification', /try again/i],
+  ]) {
+    failure = Object.assign(new Error(raw), { responseText: raw, ...fields })
+    const response = await route.fetch(new Request('http://localhost/api/bot', {
+      method: 'POST', body: JSON.stringify({ endpoint: 'mail-account-add', payload: { address, password } }),
+    }))
+    const result = await response.json()
+    assert.equal(result.ok, false)
+    assert.equal(result.error.code, `bot/mail-gmail-${category}`)
+    assert.match(result.error.message, hint)
+    assert.doesNotMatch(JSON.stringify(result), /private-/)
+    assert.ok(!JSON.stringify(result).includes(address))
+  }
+  const entries = (await rt.diagnostics.entries()).filter(row => row.text.includes('Gmail Add verification failed'))
+  assert.equal(entries.length, 10)
+  assert.doesNotMatch(JSON.stringify(entries), /private-/)
+  assert.ok(!JSON.stringify(entries).includes(address))
+  assert.deepEqual(rt.mailView().accounts, [])
+  assert.equal(rt.secretValue(mailSecretName(address, 'PASSWORD')), undefined)
+})
+
+test('Gmail Add times out stalled verification and never saves its late result', async (t) => {
+  const home = teamHome()
+  const ctx = fakeContext()
+  const started = Promise.withResolvers()
+  const stalled = Promise.withResolvers()
+  const closed = Promise.withResolvers()
+  let calls = 0
+  const rt = createRuntime(ctx, { home, github: false, mail: { connect: async (_account, { signal }) => {
+    if (++calls > 1) return fakeSession()
+    started.resolve({ signal })
+    return stalled.promise
+  } } })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const address = addressAt('gmail.com')
+  const add = password => rt.connectorEndpoint('mail-account-add', { address, password })
+  const result = add('ORIGINAL').then(() => 'saved', error => error.code)
+  const { signal } = await started.promise
+  t.mock.timers.tick(20_000)
+  try {
+    assert.equal(await Promise.race([result, new Promise(resolve => setImmediate(() => resolve('still pending')))]), 'bot/mail-gmail-timeout')
+    assert.equal(signal.aborted, true)
+    assert.deepEqual(rt.mailView().accounts, [])
+    assert.equal(rt.secretValue(mailSecretName(address, 'PASSWORD')), undefined)
+    assert.equal((await add('RETRY')).accounts.length, 1)
+  } finally {
+    stalled.resolve({ ...fakeSession(), close: async () => { closed.resolve() } })
+    await result
+  }
+  await closed.promise
+  assert.equal(rt.secretValue(mailSecretName(address, 'PASSWORD')), 'RETRY')
 })
 
 test('mail account remove drops the secret and unregisters the tools', async (t) => {

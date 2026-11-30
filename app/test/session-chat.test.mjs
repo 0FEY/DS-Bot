@@ -15,7 +15,10 @@ const utilValues = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-valu
 const deepViewReact = fileURLToPath(import.meta.resolve('deep-view/react'))
 const stubs = {
   'cells.js': `
-    export const Bubbles = ({ texts, streaming, msgKey }) => ({ type: 'bubbles', props: { texts, streaming, msgKey, children: texts } })
+    export const Bubbles = ({ texts, streaming, msgKey, legacyMsgKeys, sessionId, turn, messageId }) => ({ type: 'bubbles', props: {
+      texts, streaming, msgKey, legacyMsgKeys, children: texts,
+      'data-bt-message-session': sessionId, 'data-bt-message-turn': turn, 'data-bt-message-role': 'response', 'data-bt-message-id': messageId,
+    } })
     export const ThinkingRow = ({ text, live, ms, viewKey }) => ({ type: 'thinking', props: { text, live, ms, viewKey, children: [text] } })
     export const EarlierParts = ({ sessionId }) => ({ type: 'earlier-parts', props: { sessionId, children: ['earlier-parts:' + sessionId] } })
     export const PartLine = ({ time }) => ({ type: 'part-line', props: { time, children: [] } })
@@ -244,7 +247,7 @@ const sandbox = {
   navigator: { language: 'en' },
   setTimeout: (fn, ms, ...args) => { recordedTimers.push(ms); return setTimeout(fn, ms, ...args) },
   clearTimeout,
-  requestAnimationFrame: () => 0, cancelAnimationFrame() {}, performance: { now: () => 0 },
+  requestAnimationFrame: fn => setImmediate(() => fn(0)), cancelAnimationFrame: id => clearImmediate(id), performance: { now: () => 0 },
   fetch: (...args) => fetchCtrl.fetch(...args),
 }
 runInNewContext(outputFiles[0].text, sandbox)
@@ -305,6 +308,7 @@ const mount = (Component, props) => {
       current = instance
       const out = expand(react.createElement(Component, next), 'root')
       current = undefined
+      instance.tree = out
       for (const run of instance.effects.splice(0)) run()
       return out
     },
@@ -944,6 +948,197 @@ test('openSessionFollow stops reconnecting and surfaces a terminal error when a 
   }
 })
 
+test('message jump pages the active DM until it mounts the hit, exhausts history, stalls, or fails', async () => {
+  const previousCall = sandbox.__testCall
+  const bot = { id: 'b1', name: 'Chief', color: 'blue', parts: [] }
+  const roster = { ready: true, prefs: {}, bots: [bot], byId: { b1: bot }, rooms: [], roomsById: {}, questions: {}, exchangeTurns: {} }
+  const event = (seq, type, data) => ({ type: 'event', event: { seq, type, time: seq, data } })
+  const prompt = event(7, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'Earlier target' }] })
+  const other = seq => event(seq, 'step/end', {})
+  const target = { sessionId: 'b1', turn: 2, snippet: 'Earlier target' }
+  const pages = {
+    found: [{ records: [other(8), other(9)], hasMore: true }, { records: [event(6, 'turn/start', { turn: 2 }), prompt], hasMore: true }],
+    exhausted: [{ records: [other(9)], hasMore: false }],
+    stalled: [{ records: [other(7)], hasMore: true }],
+    failed: [new Error('page failed')],
+  }
+
+  for (const [scenario, replies] of Object.entries(pages)) {
+    fetchCtrl.reset()
+    const calls = []
+    const scrolled = []
+    const highlighted = []
+    const listeners = new Map()
+    let resize
+    let rowTop = 175
+    const column = {}
+    const uiState = { messageJump: target }
+    const row = {
+      textContent: 'Earlier target',
+      getAttribute: () => 'b1',
+      closest: () => column,
+      getBoundingClientRect: () => ({ top: rowTop, height: 50 }),
+      scrollIntoView: options => scrolled.push(options.block),
+      classList: { add: value => highlighted.push(value), remove() {} },
+    }
+    sandbox.ResizeObserver = class {
+      constructor(update) { this.update = update; this.observed = new Set() }
+      observe(node) {
+        this.observed.add(node)
+        if (node === row) resize = this.update
+        if (this.observed.size === 3) assert.deepEqual(this.observed, new Set([column, row, field]))
+      }
+      disconnect() { if (resize === this.update) resize = undefined }
+    }
+    const { addEventListener, removeEventListener } = field
+    Object.assign(field, {
+      ownerDocument: sandbox.document,
+      getBoundingClientRect: () => ({ top: 0 }),
+      addEventListener: (event, listener) => listeners.set(event, listener),
+      removeEventListener: event => listeners.delete(event),
+    })
+    field.querySelectorAll = () => []
+    sandbox.__testCall = async (name, body) => {
+      assert.equal(name, 'session-page')
+      calls.push(body.beforeSeq)
+      const reply = replies[calls.length - 1]
+      if (reply instanceof Error) throw reply
+      if (reply.records.includes(prompt)) field.querySelectorAll = () => [row]
+      return reply
+    }
+    const team = {
+      actions: {
+        canReferenceChat: () => false,
+        speech: () => undefined,
+        finishMessageJump: jump => { assert.equal(jump, target); uiState.messageJump = null },
+      },
+      hooks: {
+        useRoster: select => select(roster),
+        useUi: select => select(uiState),
+        useCards: select => select({}),
+        useTurnClock: select => select({}),
+        useSessionStatus: select => select(new Map()),
+      },
+    }
+    const inst = mount(Chat, { sessionId: 'b1', team })
+    try {
+      inst.render()
+      await tick()
+      fetchCtrl.latest().push('frame', {
+        type: 'snapshot', header: { id: 'b1' }, cursor: 10, hasMore: true, records: [other(10)],
+      })
+      await tick()
+      let tree
+      let mountedHit = false
+      for (let i = 0; i < 7; i += 1) {
+        tree = inst.render()
+        if (scenario === 'found' && !mountedHit && all(tree, node => node.props?.['data-bt-message-turn'] === 2).length > 0) {
+          mountedHit = true
+          assert.equal(uiState.messageJump, target, 'the target remains active during the final page commit')
+          assert.deepEqual(scrolled, [], 'centering waits until after the new history lays out')
+          await tick()
+        }
+        await tick()
+      }
+      assert.deepEqual(calls, scenario === 'found' ? [10, 8] : [10], scenario)
+      assert.equal(uiState.messageJump, null, scenario)
+      assert.deepEqual(scrolled, scenario === 'found' ? ['center'] : [], scenario)
+      assert.deepEqual(highlighted, scenario === 'found' ? ['bt-message-jump'] : [], scenario)
+      if (scenario === 'found') {
+        assert.equal(all(tree, node => node.props?.['data-bt-message-turn'] === 2).length, 1)
+        resize()
+        assert.deepEqual(scrolled, ['center'], 'stable layout does not scroll again')
+        rowTop = 55
+        resize()
+        assert.deepEqual(scrolled, ['center', 'center'], 'recenter after the laid-out rows shrink')
+        assert.deepEqual(highlighted, ['bt-message-jump'], 'do not restart the highlight')
+        listeners.get('wheel')()
+        assert.equal(resize, undefined, 'user scroll input releases the target')
+      } else {
+        assert.equal(resize, undefined, 'do not observe missing hits')
+      }
+    } finally {
+      inst.unmount()
+      sandbox.__testCall = previousCall
+      delete sandbox.ResizeObserver
+      delete field.querySelectorAll
+      delete field.ownerDocument
+      delete field.getBoundingClientRect
+      Object.assign(field, { addEventListener, removeEventListener })
+    }
+  }
+})
+
+test('a synthetic DM jump pages past a mounted duplicate to the intended reply', async () => {
+  const previousCall = sandbox.__testCall
+  const bot = { id: 'b1', name: 'Chief', parts: [] }
+  const roster = { ready: true, prefs: {}, bots: [bot], byId: { b1: bot }, rooms: [], roomsById: {}, questions: {}, exchangeTurns: {} }
+  const reply = seq => ({
+    type: 'event',
+    event: { seq, type: 'assistant/message', time: seq, data: { turn: seq, message: { content: [{ type: 'text', text: 'Done' }] } } },
+  })
+  for (const [messageId, earlier, expected] of [
+    [undefined, reply(9), []],
+    ['event:9', reply(9), [9]],
+    [undefined, { type: 'event', event: { seq: 9, type: 'step/end', time: 9, data: {} } }, [10]],
+    [undefined, new Error('page failed'), []],
+  ]) {
+    fetchCtrl.reset()
+    const target = { sessionId: 'b1', turn: 20, snippet: 'Done', role: 'response', synthetic: true, messageId }
+    const uiState = { messageJump: target }
+    const calls = []
+    const highlighted = []
+    field.querySelectorAll = selector => {
+      const attr = selector.slice(1, -1)
+      return all(inst.tree, node => node.props?.[attr] !== undefined).map(({ props }) => ({
+        textContent: 'Done',
+        getAttribute: name => props[name],
+        scrollIntoView() {},
+        classList: { add: () => highlighted.push(props['data-bt-message-turn']), remove() {} },
+      }))
+    }
+    sandbox.__testCall = async (name, body) => {
+      assert.equal(name, 'session-page')
+      calls.push(body.beforeSeq)
+      if (earlier instanceof Error) throw earlier
+      return { records: [earlier], hasMore: false }
+    }
+    const team = {
+      actions: {
+        canReferenceChat: () => false,
+        speech: () => undefined,
+        finishMessageJump: () => { uiState.messageJump = null },
+      },
+      hooks: {
+        useRoster: select => select(roster),
+        useUi: select => select(uiState),
+        useCards: select => select({}),
+        useTurnClock: select => select({}),
+        useSessionStatus: select => select(new Map()),
+      },
+    }
+    const inst = mount(Chat, { sessionId: 'b1', team })
+    try {
+      inst.render()
+      await tick()
+      fetchCtrl.latest().push('frame', { type: 'snapshot', header: { id: 'b1' }, cursor: 10, hasMore: true, records: [reply(10)] })
+      await tick()
+      for (let i = 0; i < 6 && uiState.messageJump; i += 1) {
+        inst.render()
+        await tick()
+        await tick()
+      }
+      assert.deepEqual(calls, [10])
+      assert.deepEqual(highlighted, expected)
+      assert.equal(uiState.messageJump, null)
+    } finally {
+      inst.unmount()
+      sandbox.__testCall = previousCall
+      delete field.querySelectorAll
+    }
+  }
+})
+
 test('Chat DM renders real recorded session, show_view via WidgetCell, legacy reactions, EarlierParts across rollover, pagination, and pending dedup', async () => {
   fetchCtrl.reset()
   const listeners = new Set()
@@ -1016,9 +1211,10 @@ test('Chat DM renders real recorded session, show_view via WidgetCell, legacy re
     assert.doesNotMatch(rendered, /list_bots/)
     // Once snapshot landed with `hasMore: false` and `bot.parts` has 1 earlier segment, EarlierParts mounts.
     assert.equal(all(tree, n => n.type === 'earlier-parts').length, 1, 'EarlierParts must mount when bot.parts.length === 1')
-    // Legacy saved reaction key `${sessionId}:${time}` is preserved on Turn 1's Bubbles.
+    // Canonical key `${sessionId}:msg:${seq}` is emitted alongside legacy `${sessionId}:${time}` for idempotent migration.
     const bubbles = all(tree, n => n.type === 'bubbles')
-    assert.equal(bubbles[0].props.msgKey, 'session-main:1795239010163')
+    assert.equal(bubbles[0].props.msgKey, 'session-main:msg:17')
+    assert.ok(bubbles[0].props.legacyMsgKeys.includes('session-main:1795239010163'))
     // Turn timestamps were synced from `log.events` (`turn/start` & `turn/end`).
     assert.ok(turnTimes.some(([, turn, key]) => turn === 1 && key === 'first'))
     assert.ok(turnTimes.some(([, turn, key]) => turn === 2 && key === 'end'))
@@ -2176,5 +2372,217 @@ test('W3 gap-fill backfill, historyReloaded full reload, and resume snapshot rep
     sandbox.__testCall = origCall
     inst.unmount()
     fetchCtrl.reset()
+  }
+})
+
+test('useSessionFollow applies authoritative snapshot over buffered gapped assistant-stream frame and clears pending buffer on retry, read-only refresh, and end', () => {
+  const prevRaf = sandbox.requestAnimationFrame
+  const prevCancelRaf = sandbox.cancelAnimationFrame
+  let nextRafId = 1
+  const rafQueue = new Map()
+  sandbox.requestAnimationFrame = (cb) => { const id = nextRafId++; rafQueue.set(id, cb); return id }
+  sandbox.cancelAnimationFrame = (id) => { rafQueue.delete(id) }
+
+  let emitFollow = null
+  let reopens = 0
+  const openFollow = (_opts, onEvent) => {
+    emitFollow = onEvent
+    return { close() {}, reopen() { reopens += 1 } }
+  }
+  const feedListeners = new Set()
+  const feed = { on: fn => { feedListeners.add(fn); return () => feedListeners.delete(fn) } }
+  const emitFeed = (ev, data) => { for (const fn of feedListeners) fn(ev, data) }
+
+  let view
+  const Probe = ({ readOnly = false, updatedAt = 100 }) => {
+    view = useSessionFollow({ sessionId: 'b1', enabled: true, openFollow, feed, readOnly, readOnlyUpdatedAt: updatedAt })
+    return null
+  }
+  const inst = mount(Probe, { readOnly: false, updatedAt: 100 })
+  try {
+    inst.render({ readOnly: false, updatedAt: 100 })
+    // 1. Initial snapshot (cursor: 1, 1 event, streamRevision: 1).
+    emitFollow('frame', {
+      type: 'snapshot',
+      header: { id: 'b1', cwd: '/repo' },
+      cursor: 1,
+      hasMore: false,
+      records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] } } }],
+      assistantStream: { revision: 1 },
+    })
+    inst.render({ readOnly: false, updatedAt: 100 })
+    assert.equal(view.log.cursor, 1)
+    assert.equal(view.log.events.length, 1)
+
+    // 2. Buffer a gapped assistant-stream frame (revision: 99) before rAF fires, then deliver
+    //    a fresh authoritative snapshot (cursor: 5, 2 events). Snapshot MUST win without extra reopen.
+    emitFollow('frame', {
+      type: 'assistant-stream',
+      frame: { type: 'chunk', attemptId: 'old-att', revision: 99, index: 0, time: 150, chunk: { type: 'text-delta', index: 0, text: 'stale' } },
+    })
+    assert.equal(rafQueue.size, 1, 'gapped stream frame scheduled a flush')
+    emitFollow('frame', {
+      type: 'snapshot',
+      header: { id: 'b1', cwd: '/repo' },
+      cursor: 5,
+      hasMore: false,
+      records: [
+        { type: 'event', event: { type: 'user/message', seq: 1, time: 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] } } },
+        { type: 'event', event: { type: 'assistant/message', seq: 5, time: 200, data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'fresh' }] } } } },
+      ],
+      assistantStream: { revision: 5 },
+    })
+    inst.render({ readOnly: false, updatedAt: 100 })
+    assert.equal(view.log.cursor, 5, 'authoritative snapshot must not be dropped behind a buffered gapped stream frame')
+    assert.equal(view.log.events.length, 2)
+    assert.equal(reopens, 0, 'authoritative snapshot must not trigger a spurious reopen')
+    assert.equal(rafQueue.size, 0, 'snapshot cancels scheduled stream flush')
+
+    // 3. retry() must cancel scheduled flush and discard stale buffered assistant-stream frames.
+    emitFollow('frame', {
+      type: 'assistant-stream',
+      frame: { type: 'start', attemptId: 'stale-retry', revision: 6, turn: 2, step: 1, startedAfterSeq: 5 },
+    })
+    assert.equal(rafQueue.size, 1)
+    view.retry()
+    assert.equal(reopens, 1)
+    assert.equal(rafQueue.size, 0, 'retry() must cancel pending rAF')
+    // A subsequent event must not replay the discarded stale-retry stream start.
+    emitFollow('frame', { type: 'event', event: { type: 'turn/start', seq: 6, time: 210, data: { turn: 2 } } })
+    inst.render({ readOnly: false, updatedAt: 100 })
+    assert.equal(view.log.writing, null, 'stale buffered stream frame before retry() must not leak after retry')
+
+    // 4. event === 'end' must cancel scheduled flush and discard stale buffered assistant-stream frames.
+    emitFollow('frame', {
+      type: 'assistant-stream',
+      frame: { type: 'start', attemptId: 'stale-end', revision: 7, turn: 2, step: 1, startedAfterSeq: 6 },
+    })
+    assert.equal(rafQueue.size, 1)
+    emitFollow('end', {})
+    assert.equal(rafQueue.size, 0, 'event: end must cancel pending rAF')
+    emitFollow('frame', { type: 'event', event: { type: 'turn/end', seq: 7, time: 220, data: { turn: 2, reason: { kind: 'done' } } } })
+    inst.render({ readOnly: false, updatedAt: 100 })
+    assert.equal(view.log.writing, null, 'stale buffered stream frame before end must not replay')
+
+    // 5. Read-only feed revision and updatedAt refreshes must cancel pending rAF and discard buffered frames.
+    inst.render({ readOnly: true, updatedAt: 100 })
+    emitFollow('frame', {
+      type: 'assistant-stream',
+      frame: { type: 'start', attemptId: 'stale-ro-1', revision: 8, turn: 3, step: 1, startedAfterSeq: 7 },
+    })
+    assert.equal(rafQueue.size, 1)
+    emitFeed('revision', { revision: 2 })
+    assert.equal(reopens, 2)
+    assert.equal(rafQueue.size, 0, 'read-only feed revision reopen must cancel pending rAF')
+
+    emitFollow('frame', {
+      type: 'assistant-stream',
+      frame: { type: 'start', attemptId: 'stale-ro-2', revision: 9, turn: 3, step: 1, startedAfterSeq: 7 },
+    })
+    assert.equal(rafQueue.size, 1)
+    inst.render({ readOnly: true, updatedAt: 200 })
+    assert.equal(reopens, 3)
+    assert.equal(rafQueue.size, 0, 'read-only updatedAt reopen must cancel pending rAF')
+  } finally {
+    inst.unmount()
+    sandbox.requestAnimationFrame = prevRaf
+    sandbox.cancelAnimationFrame = prevCancelRaf
+  }
+})
+
+test('useSessionFollow flushes buffered stream frames via fallback timer while hidden/occluded and flushes immediately on visibilitychange', () => {
+  const prevRaf = sandbox.requestAnimationFrame
+  const prevCancelRaf = sandbox.cancelAnimationFrame
+  const prevSetTimeout = sandbox.setTimeout
+  const prevClearTimeout = sandbox.clearTimeout
+  const prevDocHidden = sandbox.document.hidden
+  const prevDocAdd = sandbox.document.addEventListener
+  const prevDocRemove = sandbox.document.removeEventListener
+
+  let nextRafId = 1
+  const rafQueue = new Map()
+  // Suspended rAF: callbacks are queued but never fire automatically (hidden/minimized/occluded window).
+  sandbox.requestAnimationFrame = (cb) => { const id = nextRafId++; rafQueue.set(id, cb); return id }
+  sandbox.cancelAnimationFrame = (id) => { rafQueue.delete(id) }
+
+  let nextTimerId = 1
+  const timers = new Map()
+  sandbox.setTimeout = (cb, ms) => { const id = nextTimerId++; timers.set(id, { cb, ms }); return id }
+  sandbox.clearTimeout = (id) => { timers.delete(id) }
+
+  const visListeners = new Set()
+  sandbox.document.hidden = true
+  sandbox.document.addEventListener = (type, fn) => { if (type === 'visibilitychange') visListeners.add(fn) }
+  sandbox.document.removeEventListener = (type, fn) => { if (type === 'visibilitychange') visListeners.delete(fn) }
+
+  let emitFollow = null
+  let reopens = 0
+  const openFollow = (_opts, onEvent) => {
+    emitFollow = onEvent
+    return { close() {}, reopen() { reopens += 1 } }
+  }
+
+  let view
+  const Probe = () => {
+    view = useSessionFollow({ sessionId: 'b1', enabled: true, openFollow })
+    return null
+  }
+  const inst = mount(Probe, {})
+  try {
+    inst.render()
+    emitFollow('frame', {
+      type: 'snapshot',
+      header: { id: 'b1', cwd: '/repo' },
+      cursor: 1,
+      hasMore: false,
+      records: [{ type: 'event', event: { type: 'turn/start', seq: 1, time: 100, data: { turn: 1 } } }],
+      assistantStream: { revision: 0 },
+    })
+    inst.render()
+
+    // 1. While document.hidden === true and rAF is suspended, stream frames schedule a bounded fallback timer.
+    emitFollow('frame', { type: 'assistant-stream', frame: { type: 'start', attemptId: 'bg-1', revision: 1, turn: 1, step: 1, startedAfterSeq: 1 } })
+    emitFollow('frame', { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'bg-1', revision: 2, index: 0, time: 110, chunk: { type: 'block-start', index: 0, blockType: 'text' } } })
+    emitFollow('frame', { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'bg-1', revision: 3, index: 1, time: 111, chunk: { type: 'text-delta', index: 0, text: 'bg-token' } } })
+    assert.equal(timers.size, 1, 'hidden stream must schedule a single bounded fallback timer')
+    assert.equal(rafQueue.size, 0, 'hidden stream should not rely on suspended rAF')
+
+    // Firing the fallback timer commits the buffered frames without rAF ever running.
+    const [[tId, tEntry]] = [...timers.entries()]
+    timers.delete(tId)
+    tEntry.cb()
+    inst.render()
+    assert.ok(view.log.writing, 'fallback timer must commit buffered background stream frames')
+    assert.equal(view.log.streamRevision, 3)
+
+    // 2. When becoming visible, visibilitychange flushes pending frames immediately and cancels the timer.
+    emitFollow('frame', { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'bg-1', revision: 4, index: 2, time: 112, chunk: { type: 'text-delta', index: 0, text: '-resumed' } } })
+    assert.equal(timers.size, 1)
+    sandbox.document.hidden = false
+    for (const fn of visListeners) fn()
+    inst.render()
+    assert.equal(view.log.streamRevision, 4, 'visibilitychange must flush pending stream frames immediately on becoming visible')
+    assert.equal(timers.size, 0, 'visibilitychange flush must cancel pending fallback timer')
+
+    // 3. While document.hidden === false but window is occluded (rAF suspended), fallback timer still
+    //    fires to detect gaps and flush frames, while normal foreground rAF cancels the timer on frame tick.
+    emitFollow('frame', { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'bg-1', revision: 99, index: 99, time: 120, chunk: { type: 'text-delta', index: 0, text: 'gap' } } })
+    assert.equal(rafQueue.size, 1, 'visible window schedules rAF')
+    assert.equal(timers.size, 1, 'visible window also arms fallback timer for macOS occlusion')
+    const [[occId, occEntry]] = [...timers.entries()]
+    timers.delete(occId)
+    occEntry.cb()
+    assert.equal(reopens, 1, 'fallback timer detects stream gap and triggers reopen even when rAF is suspended')
+    assert.equal(rafQueue.size, 0, 'fallback flush cancels suspended rAF')
+  } finally {
+    inst.unmount()
+    sandbox.requestAnimationFrame = prevRaf
+    sandbox.cancelAnimationFrame = prevCancelRaf
+    sandbox.setTimeout = prevSetTimeout
+    sandbox.clearTimeout = prevClearTimeout
+    if (prevDocHidden === undefined) delete sandbox.document.hidden
+    else sandbox.document.hidden = prevDocHidden
+    sandbox.document.addEventListener = prevDocAdd
+    sandbox.document.removeEventListener = prevDocRemove
   }
 })

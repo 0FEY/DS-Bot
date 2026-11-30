@@ -1,8 +1,8 @@
-import { DICTIONARY } from '../../../ds-bot/src/client/i18n.js'
+import { ZH as DESKTOP_ZH } from '../../../ds-bot/src/client/locales/zh.js'
 
 // Phone copy shares the desktop dictionary. Mobile-only strings have their own
 // Chinese entries here; the English source stays the key, as on the desktop.
-const ZH = DICTIONARY.zh as Record<string, string>
+const ZH = DESKTOP_ZH as Record<string, string>
 // Words the desktop uses in another sense (its "New" badge, "Light" motion, the
 // browser's "Back", the "Not parsed" meaning of "Unknown", OAuth "Verified");
 // the phone's own meaning wins for these.
@@ -120,6 +120,7 @@ const MOBILE_ZH: Record<string, string> = {
   'Browser handoff': '浏览器交接', 'View': '查看',
   'Aside': '旁注', 'Delete aside': '删除旁注',
   'This file cannot be read here': '这个文件在这里读不了',
+  'This file is too large to preview': '文件太大，无法预览',
   'Save {name}': '保存 {name}',
   'Saving to the device is not available on this phone': '这台手机还不能保存到本机',
   'Could not save this file': '保存这个文件失败',

@@ -11,6 +11,7 @@ import { createRuntime } from '../index.js'
 import { CATALOG_PACK_TOOLS, GROUP_ONLY_TOOLS, TASK_HIDDEN_TEAM_TOOLS, TEAM_TOOLS } from '../src/host/constants.js'
 import { fakeContext } from './fake-ctx.js'
 import { BUILTIN_PACKS } from '../src/host/builtin-packs.js'
+import { LoopbackMcp } from '../src/host/local-agents/mcp.js'
 
 // tools.js keeps the DSH names a Bot Session never serves in one place; the
 // assemble must add none of them.
@@ -924,6 +925,47 @@ test('reapplying a connector mask keeps tools that the current scope already hid
   assert.equal(host.restricted.some(entry => entry.sessionId === 'a' && entry.deny.includes(name)), false)
 })
 
+test('a POST-only Codex Main Bot can update its first group without refreshing the catalog', async (t) => {
+  const team = structuredClone(TEAM)
+  team.rooms = {}
+  team.bots.a.model = 'local-codex-cli/default'
+  const host = start(team)
+  t.after(host.stop)
+  await host.call('state', {})
+  await host.agentCreated('a')
+
+  const agent = host.agentOf('a')
+  const mcp = new LoopbackMcp(() => host.ctx.tools.schemas(agent), async ({ name, arguments: args, callId }) => {
+    const scoped = host.scoped.find(entry => entry.sessionId === agent.id && entry.name === name)
+    assert.ok(scoped, `${name} is no longer registered for this Session`)
+    return { text: await scoped.tool.execute(args, { agent, name, callId }) }
+  })
+  await mcp.listen()
+  t.after(() => mcp.close())
+  const post = (method, params) => fetch(mcp.url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${mcp.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  })
+  host.emit('a', 'turn/start', { turn: 1 })
+  const listed = await post('tools/list')
+  const catalog = (await listed.json()).result.tools.map(tool => tool.name)
+  const call = async (name, args) => {
+    assert.ok(catalog.includes(name), `${name} is missing from Codex's cached tools/list`)
+    const response = await post('tools/call', { name, arguments: args })
+    const result = JSON.parse((await response.text()).trim().slice('data: '.length)).result
+    assert.equal(result.isError, false)
+    return result.content[0].text
+  }
+  assert.match(await call('create_group', { name: 'Launch', members: ['Writer'] }), /Created group "Launch"/)
+  host.emit('a', 'turn/end', { turn: 1 })
+  host.emit('a', 'turn/start', { turn: 2 })
+  await call('update_group', { group: 'Launch', notice: 'Notice V2' })
+  assert.equal(Object.values(rt.state.rooms)[0].notice, 'Notice V2')
+  for (const name of [...GROUP_ONLY_TOOLS, 'delete_group']) assert.ok(catalog.includes(name), name)
+  host.emit('a', 'turn/end', { turn: 2 })
+})
+
 test('role and context tool pruning adapts across groupless/group, Main/Worker, packs, and task transitions', async (t) => {
   const team = {
     ...structuredClone(TEAM),
@@ -1029,6 +1071,11 @@ test('real DSH ReactLoopAgent: background tasks prune task-blocked tools (team +
   rt.state.bots.b.tasks = [
     { id: 'k_own', title: 'Own task', status: 'running', sessionId: 'b-task', segments: [], startedAt: 2, updatedAt: 2 },
     { id: 'k_grp', title: 'Group task', roomId: 'r-temp', status: 'running', sessionId: 'b-gtask', segments: [], startedAt: 3, updatedAt: 3 },
+    { id: 'k_fork', title: 'Forked task', status: 'running', sessionId: 'b-fork-task', forkedPrefixSessionId: 'b-fork-task', cacheAffinityId: 'b', segments: [], startedAt: 4, updatedAt: 4 },
+    { id: 'k_grp_fork', title: 'Forked group task', roomId: 'r-temp', status: 'running', sessionId: 'b-gfork-task', forkedPrefixSessionId: 'b-gfork-task', cacheAffinityId: 'g-b', segments: [], startedAt: 4, updatedAt: 4 },
+    { id: 'k_handoff', title: 'Handoff task', origin: 'fg-handoff', status: 'running', sessionId: 'b-handoff-task', segments: [], startedAt: 5, updatedAt: 5 },
+    { id: 'k_bot_handoff', title: 'Fresh peer task', origin: 'bot-handoff', status: 'running', sessionId: 'b-peer-task', segments: [], startedAt: 5, updatedAt: 5 },
+    { id: 'k_rotated', title: 'Rotated forked task', status: 'running', sessionId: 'b-fork-seg2', forkedPrefixSessionId: 'b-fork-seg1', cacheAffinityId: 'b', segments: [{ sessionId: 'b-fork-seg1', endedAt: 5 }], startedAt: 6, updatedAt: 6 },
   ]
   await rt.save()
 
@@ -1076,7 +1123,7 @@ test('real DSH ReactLoopAgent: background tasks prune task-blocked tools (team +
   const created = host.ctx.listeners.get('agent/created').find(listener => String(listener).includes('hideBotUnusedTools(agent)'))
 
   // 1) Own-chat background task & group background task on real ReactLoopAgent.
-  for (const sid of ['b-task', 'b-gtask']) {
+  for (const sid of ['b-task', 'b-gtask', 'b-fork-task', 'b-gfork-task', 'b-handoff-task', 'b-peer-task', 'b-fork-seg2']) {
     const agent = await root.agentLoop.create(SessionId(sid), { provider: 'prune-test', model: 'test' })
     await created({ agent })
     agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'run task' }] }))
@@ -1084,13 +1131,42 @@ test('real DSH ReactLoopAgent: background tasks prune task-blocked tools (team +
   }
   const ownTaskTools = seenBySession.get('b-task')[0]
   const grpTaskTools = seenBySession.get('b-gtask')[0]
+  const forkedTaskTools = seenBySession.get('b-fork-task')[0]
+  const forkedGrpTaskTools = seenBySession.get('b-gfork-task')[0]
+  const handoffTaskTools = seenBySession.get('b-handoff-task')[0]
+  const peerTaskTools = seenBySession.get('b-peer-task')[0]
+  const rotatedTaskTools = seenBySession.get('b-fork-seg2')[0]
   for (const blocked of [...TASK_HIDDEN_TEAM_TOOLS, 'schedule_create', 'schedule_edit', 'group_relay', ...CATALOG_PACK_TOOLS]) {
     assert.equal(ownTaskTools.includes(blocked), false, `own-chat task must prune ${blocked}`)
     assert.equal(grpTaskTools.includes(blocked), false, `group task must prune ${blocked}`)
+    assert.equal(peerTaskTools.includes(blocked), false, `fresh non-fork bot-handoff task must prune ${blocked}`)
+    assert.equal(rotatedTaskTools.includes(blocked), false, `rotated segment must prune ${blocked}`)
   }
   assert.equal(ownTaskTools.includes('delegate_work'), true, 'own-chat task keeps delegate_work')
   assert.equal(grpTaskTools.includes('delegate_work'), false, 'group task prunes delegate_work')
   assert.equal(ownTaskTools.includes('read_own_chat'), true, 'own-chat task keeps read_own_chat')
+
+  // Forked and foreground-handoff tasks preserve the parent's tool prefix (no tool-removal KV reset)
+  // while still blocking execution of foreground-only tools via defense-in-depth guards.
+  // A forked group task keeps prepare_ds_bot_issue hidden to match its parent group session prefix.
+  for (const kept of [...TASK_HIDDEN_TEAM_TOOLS, 'schedule_create', 'schedule_edit', 'browser_handoff']) {
+    assert.equal(forkedTaskTools.includes(kept), true, `forked task must preserve ${kept} for KV cache prefix`)
+    assert.equal(handoffTaskTools.includes(kept), true, `fg-handoff task must preserve ${kept} for KV cache prefix`)
+    if (kept === 'prepare_ds_bot_issue') {
+      assert.equal(forkedGrpTaskTools.includes(kept), false, 'forked group task must keep prepare_ds_bot_issue hidden like parent group session')
+    } else {
+      assert.equal(forkedGrpTaskTools.includes(kept), true, `forked group task must preserve ${kept} for KV cache prefix`)
+    }
+  }
+  assert.equal(forkedGrpTaskTools.includes('delegate_work'), true, 'forked group task preserves parent delegate_work schema')
+  assert.equal(rt.cacheAffinityOf('b-fork-task'), 'b')
+  assert.equal(rt.cacheAffinityOf('b-gfork-task'), 'g-b')
+  assert.equal(rt.cacheAffinityOf('b-peer-task'), undefined, 'non-fork bot-handoff task must not inherit cache affinity')
+  assert.equal(rt.cacheAffinityOf('b-fork-seg2'), undefined, 'rotated segment must drop stale cache affinity')
+  const forkSchedGuards = host.ctx.guards.map(fn => fn({ agent: { id: 'b-fork-task' }, name: 'schedule_create', arguments: {} })).filter(Boolean)
+  assert.ok(forkSchedGuards.some(msg => /Background tasks cannot create or change schedules/.test(msg)))
+  const forkBhGuards = host.ctx.guards.map(fn => fn({ agent: { id: 'b-fork-task' }, name: 'browser_handoff', arguments: {} })).filter(Boolean)
+  assert.ok(forkBhGuards.some(msg => /Background tasks cannot hand the browser/.test(msg)))
 
   // Defense-in-depth: guard & execute() refusals remain intact even though schemas are pruned.
   const taskGuards = host.ctx.guards.map(fn => fn({ agent: { id: 'b-task' }, name: 'schedule_create', arguments: {} })).filter(Boolean)

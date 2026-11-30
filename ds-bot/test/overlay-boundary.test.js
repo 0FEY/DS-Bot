@@ -48,6 +48,7 @@ function createRuntime() {
     useLayoutEffect() {},
     useCallback: fn => fn,
     useMemo: fn => fn(),
+    memo: component => component,
     useId: () => 'id',
     useState(initial) {
       const key = `${activeKey}:s:${hookIndex++}`
@@ -134,13 +135,87 @@ function createRuntime() {
 }
 
 const bundleCode = await loadBundle(`
+  export { GroupMessage } from './src/client/cells.js'
+  export { CommandPalette } from './src/client/palette.js'
   export { OverlayBoundary } from './src/client/overlay-boundary.js'
-  export { Overlays } from './src/client/overlays.js'
+  export { coversConversation, Overlays } from './src/client/overlays.js'
   export { SettingsShell } from './src/client/settings-shell.js'
   export { teamActions } from './src/client/team-actions.js'
   export { createSource, EMPTY_ROSTER } from './src/client/sources.js'
   export { clientErrors, clearClientErrors } from './src/client/diagnostics.js'
 `)
+
+test('a group reply exposes one message jump anchor in its owning session', () => {
+  const { react, render } = createRuntime()
+  const { GroupMessage, EMPTY_ROSTER } = loadModule(react)
+  const bot = { id: 'writer', name: 'Writer', color: 'blue' }
+  const tree = render(react.createElement(GroupMessage, {
+    bot, roster: EMPTY_ROSTER, actions: {}, text: 'Older reply',
+    sessionId: 'room-part', anchorSessionId: 'room-part', messageId: 'line:5',
+  }))
+  const matches = collect(tree, node => node.props?.['data-bt-message-session'] === 'room-part')
+  assert.deepEqual(matches.map(node => node.props.className), ['bt-group-msg'])
+  assert.equal(matches[0].props['data-bt-message-id'], 'line:5')
+})
+
+test('command palette opens a message hit with its turn and snippet', () => {
+  const { react, render } = createRuntime()
+  const { CommandPalette, EMPTY_ROSTER } = loadModule(react)
+  const bot = { id: 'bot', sessionId: 'session', name: 'Writer', color: 'blue' }
+  const calls = []
+  const tree = render(react.createElement(CommandPalette, {
+    start: 'launch', token: 1,
+    roster: { ...EMPTY_ROSTER, bots: [bot], byId: { session: bot } },
+    actions: { openSession: (...args) => calls.push(args), closePalette() {} },
+    useSessions: select => select({ byId: { session: { projectionValues: { turnOutline: [{ turn: 6, prompt: 'Prepare the launch', response: 'Prepare the launch' }] } } } }),
+  }))
+  const [input] = collect(tree, node => node.type === 'input')
+  input.props.onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {} })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], 'session')
+  assert.deepEqual({ ...calls[0][1] }, { turn: 6, snippet: 'Prepare the launch', role: 'response' })
+})
+
+test('command palette passes the identity of a formatted group reply through navigation', () => {
+  const { react, render } = createRuntime()
+  const { CommandPalette, EMPTY_ROSTER } = loadModule(react)
+  const room = { id: 'room', sessionId: 'room-part', name: 'Launch', members: [] }
+  const calls = []
+  const tree = render(react.createElement(CommandPalette, {
+    start: 'palette jump', token: 1,
+    roster: { ...EMPTY_ROSTER, rooms: [room], roomsById: { room } },
+    actions: { openSession: (...args) => calls.push(args), closePalette() {} },
+    useSessions: select => select({ byId: { 'room-part': { projectionValues: { turnOutline: [
+      { turn: 3, response: 'Use **palette jump** here', _synthetic: true, messageId: 'line:5' },
+    ] } } } }),
+  }))
+  const [input] = collect(tree, node => node.type === 'input')
+  input.props.onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {} })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], 'room-part')
+  assert.deepEqual({ ...calls[0][1] }, { turn: 3, snippet: 'Use **palette jump** here', role: 'response', synthetic: true, group: true, messageId: 'line:5' })
+})
+
+test('command palette passes the event identity of the matched synthetic DM message', () => {
+  const bot = { id: 'bot', sessionId: 'session', name: 'Writer', color: 'blue' }
+  const calls = []
+  for (const [query, role, messageId] of [['Open', 'prompt', 'event:8'], ['Done', 'response', 'event:9']]) {
+    const { react, render } = createRuntime()
+    const { CommandPalette, EMPTY_ROSTER } = loadModule(react)
+    const tree = render(react.createElement(CommandPalette, {
+      start: query, token: 1,
+      roster: { ...EMPTY_ROSTER, bots: [bot], byId: { session: bot } },
+      actions: { openSession: (...args) => calls.push(args), closePalette() {} },
+      useSessions: select => select({ byId: { session: { projectionValues: { turnOutline: [
+        { turn: 3, _synthetic: true, prompt: 'Open', promptSeq: 8, response: 'Done', responseSeq: 9 },
+      ] } } } }),
+    }))
+    const [input] = collect(tree, node => node.type === 'input')
+    input.props.onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {} })
+    assert.equal(calls.at(-1)[0], 'session')
+    assert.deepEqual({ ...calls.at(-1)[1] }, { turn: 3, snippet: query, role, synthetic: true, messageId })
+  }
+})
 
 function loadModule(react, { consoleError = () => {} } = {}) {
   const mod = { exports: {} }
@@ -311,7 +386,7 @@ test('Overlays wraps every overlay and watcher child in an OverlayBoundary', () 
     memory: 'bot-1',
     leftDrawer: false, panelYield: false,
   }
-  const tree = Overlays({
+  const renderOverlays = () => Overlays({
     useRoster: select => select(roster),
     useUi: select => select(ui),
     useSessions: select => select({ byId: {} }),
@@ -330,7 +405,7 @@ test('Overlays wraps every overlay and watcher child in an OverlayBoundary', () 
     actions: {},
   })
 
-  const children = tree.props.children.filter(Boolean)
+  const children = renderOverlays().props.children.filter(Boolean)
   assert.equal(children.length, 12, 'all 12 overlay slots are mounted in the test fixture')
   for (const child of children) {
     assert.equal(child.type, OverlayBoundary, `expected OverlayBoundary wrapper, got ${child.type?.name ?? String(child.type)}`)
@@ -342,6 +417,26 @@ test('Overlays wraps every overlay and watcher child in an OverlayBoundary', () 
   ])
   const openingBoundary = children.find(child => child.props.name === 'opening')
   assert.equal(openingBoundary.props.children.props.onNewSession, undefined)
+  const panelBoundary = children.find(child => child.props.name === 'panel')
+  assert.equal(panelBoundary.props.children.props.covered, true)
+
+  const inboxModal = () => renderOverlays().props.children
+    .find(child => child?.props.name === 'inbox').props.children.props.modal
+  ui.newChat = null
+  ui.inbox = true
+  assert.equal(inboxModal(), false, 'Settings retains keyboard ownership above Inbox')
+  ui.settings = null
+  assert.equal(inboxModal(), true, 'Inbox is modal when it is not behind Settings')
+})
+
+test('only full-column overlay state covers the conversation', () => {
+  const { react } = createRuntime()
+  const { coversConversation } = loadModule(react)
+  for (const newChat of ['new', 'create', 'group', 'search']) {
+    assert.equal(coversConversation({ newChat, inbox: false }), true)
+  }
+  assert.equal(coversConversation({ newChat: null, inbox: true }), true)
+  assert.equal(coversConversation({ newChat: null, inbox: false, details: 'bot-1', palette: {} }), false)
 })
 
 test('Overlays passes actions.recoverOpening as onNewSession through the opening OverlayBoundary', () => {

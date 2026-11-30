@@ -4,27 +4,18 @@
 // DSH tool call and answers here once the result arrives.
 import { createServer } from 'node:http'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { plainToolSchema } from '../tool-schema.js'
 
 const PROTOCOL_VERSION = '2025-03-26'
 const KEEPALIVE_MS = 20_000
 
 // Several CLIs refuse schemas with unions, refs or const, so every schema is
-// flattened to plain JSON Schema before tools/list.
+// flattened to plain JSON Schema before tools/list — the same normalization the
+// provider side uses, so no array type union survives either way (#2261).
 export function flattenSchema(node) {
   if (node === null || typeof node !== 'object') return node
   if (Array.isArray(node)) return node.map(flattenSchema)
-  const out = {}
-  for (const [key, value] of Object.entries(node)) {
-    if (key === '$ref' || key === '$defs' || key === 'definitions' || key === 'const') continue
-    if (key === 'oneOf' || key === 'anyOf' || key === 'allOf') {
-      const branches = Array.isArray(value) ? value : []
-      const first = branches.find(branch => branch?.type !== 'null')
-      if (first !== undefined) Object.assign(out, flattenSchema(first))
-      continue
-    }
-    out[key] = flattenSchema(value)
-  }
-  return out
+  return plainToolSchema(node)
 }
 
 export class LoopbackMcp {
