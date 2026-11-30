@@ -649,6 +649,33 @@ test('list_bot_models discovers named choices and keeps the CLI default in acces
   }
 })
 
+test('list_bot_models fills in reasoning from another named model probe in the same workspace', async (t) => {
+  const { rt, ctx, diary, project, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-opencode'
+  rt.botOf('a').model = `${route}/first`
+  rt.botOf('a').workDir = project
+  rt.botOf('b').model = `${route}/second`
+  rt.botOf('b').workDir = project
+  rt.botOf(P).model = `${route}/second`
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'default' }]
+  rt.isLocalAgentAvailable = () => true
+  const reasoning = id => ({ efforts: [{ id }] })
+  rt.localAgentWorkspaceModels = async (_route, model, cwd) => [
+    { id: 'first', ...(cwd === project && model === 'first' ? { reasoning: reasoning('first-level') } : {}) },
+    { id: 'second', ...(cwd === diary || model === 'second' ? { reasoning: reasoning(cwd === diary ? 'diary-level' : 'second-level') } : {}) },
+  ]
+
+  const result = await tool('list_bot_models', {}, 'a')
+  assert.match(result, /^- local-opencode\/first.*thinking: first-level/m)
+  assert.match(result, /^- local-opencode\/second.*thinking: second-level/m)
+  assert.doesNotMatch(result, /diary-level/)
+  const own = await tool('list_bot_models', {}, P)
+  assert.doesNotMatch(own.split('\n').find(line => line.startsWith('- local-opencode/first')), /first-level/)
+  assert.match(own, /^- local-opencode\/second.*thinking: diary-level/m)
+})
+
 test('list_bot_models does not trust live discoveries from a route without workspace probing', async (t) => {
   const { rt, ctx, tool, stop } = await start()
   t.after(stop)

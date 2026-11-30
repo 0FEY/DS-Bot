@@ -1266,9 +1266,13 @@ export function install(rt) {
         const choices = entries.length > 0 && !entries.some(entry => entry.id === 'default') ? [{ id: 'default' }, ...entries] : entries
         for (const entry of choices) {
           const modelRef = `${provider}/${entry.id}`
-          if (scopedModels.has(modelRef)) continue
+          const previous = scopedModels.get(modelRef)
+          if (previous !== undefined) {
+            if (previous.cwd === cwd && previous.reasoning === undefined) previous.reasoning = entry.reasoning
+            continue
+          }
           scopedModels.set(modelRef, {
-            ref: modelRef, id: entry.id, name: entry.name ?? (entry.id === 'default' ? 'CLI default' : entry.id), providerName: route?.providerName ?? provider,
+            cwd, ref: modelRef, id: entry.id, name: entry.name ?? (entry.id === 'default' ? 'CLI default' : entry.id), providerName: route?.providerName ?? provider,
             input: entry.inputModalities ?? route?.input, reasoning: entry.reasoning,
           })
         }
