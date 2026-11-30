@@ -26,6 +26,7 @@ const entryCode = `
   export { parseFileTarget, parseLocalFileHref, isInlineCodeFilePath, extractUserFileRefs, matchFileMention } from './ui/src/file-references.js'
   export { UserMessageText, tokenizeUserText, copyableUserText } from './ui/src/user-text.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
+  export { adaptRoomItem } from './ui/src/chat-transcript.js'
   export { buildSessionRows } from './ui/src/session-transcript.js'
   export { feedbackErrorMessage } from './ui/src/classic-feedback.js'
   export { FilePreview } from './ui/src/file-preview.js'
@@ -155,6 +156,7 @@ const {
   UserMessageText,
   copyableUserText,
   SessionTranscript,
+  adaptRoomItem,
   buildSessionRows,
   feedbackErrorMessage,
   FilePreview,
@@ -192,6 +194,35 @@ const reactProps = (el) => {
 }
 const clickEl = el => reactProps(el).onClick?.({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el })
 const submitForm = el => reactProps(el).onSubmit?.({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el })
+
+test('expanding a desktop group post links an attachment-only mention under the Bot’s current name', async () => {
+  const chief = { id: 'chief', name: 'Chief' }
+  const editor = { id: 'writer', name: 'Editor' }
+  const room = { id: 'room', members: [chief.id, editor.id] }
+  const file = { attachmentId: 'long-post', name: 'Post.txt' }
+  const prefix = 'x'.repeat(2048) + '\n'
+  const text = prefix + '@Writer check this'
+  const row = adaptRoomItem({
+    id: '2', kind: 'bot', botId: chief.id, name: chief.name,
+    text: `[A long message: ${text.length} characters.]\n${prefix.slice(0, 1000)}…`,
+    mentionRefs: [],
+    whole: { file, length: text.length, mentionRefs: [{ start: prefix.length, end: prefix.length + 7, botId: editor.id }] },
+  })
+  const view = mountDom(React.createElement(ChatRows, {
+    items: [row], sessionId: room.id,
+    roster: { bots: [chief, editor], byId: { chief, writer: editor }, roomsById: { room }, prefs: {} },
+    actions: { fileText: async () => ({ text, whole: true }) },
+  }))
+  try {
+    assert.equal(view.host.querySelector('[href="https://bots.local/writer"]'), null)
+    const show = findBtn(view.host, el => el.textContent.startsWith('Show all'))
+    assert.ok(show)
+    await React.act(async () => { clickEl(show) })
+    assert.equal(view.host.querySelector('[href="https://bots.local/writer"]')?.textContent, 'Editor')
+  } finally {
+    view.unmount()
+  }
+})
 
 test('primitives exports projectUserText, FileTypeIcon, and JsonBlock to prevent Vite warnings', () => {
   assert.equal(projectUserText, undefined)
@@ -371,6 +402,56 @@ test('folded user messages, URL credentials, group chats, and earlier parts neve
     assert.equal(pluginGroupView.host.querySelectorAll('.bt-fold-pre').length, 0, 'secret-bearing user message never leaks into raw foldArea')
   } finally {
     pluginGroupView.unmount()
+  }
+
+  const renamedGroupView = mountDom(React.createElement(ChatRows, {
+    items: [{ kind: 'user', text: '@Chief inspect this', time: 1000 }],
+    sessionId: 'r1',
+    roster,
+    actions,
+    renderUserText: ({ text, time }) => React.createElement(UserMessageText, {
+      text,
+      time,
+      bots: [
+        { id: 'b1', name: 'Editor', mentionNames: [{ name: 'Chief', until: 2000 }] },
+        { id: 'b2', name: 'Chief', createdAt: 3000 },
+      ],
+      onOpenBot: id => groupBots.push(id),
+    }),
+  }))
+  try {
+    const mentionBtn = renamedGroupView.host.querySelector('.bt-umention')
+    assert.equal(mentionBtn?.getAttribute('title'), '@Editor')
+    assert.equal(mentionBtn?.lastChild?.textContent, 'Editor')
+    await React.act(async () => { clickEl(mentionBtn) })
+    assert.deepEqual(plain(groupBots.splice(0)), ['b1'])
+  } finally {
+    renamedGroupView.unmount()
+  }
+
+  const storedMentionView = mountDom(React.createElement(ChatRows, {
+    items: [{ kind: 'user', text: '@Chief inspect this', time: 1000, mentionRefs: [{ start: 0, end: 6, botId: 'b1' }] }],
+    sessionId: 'r1',
+    roster,
+    actions,
+    renderUserText: ({ text, time, mentionRefs }) => React.createElement(UserMessageText, {
+      text,
+      time,
+      mentionRefs,
+      bots: [
+        { id: 'b1', name: 'Editor', mentionNames: [{ name: 'Chief', until: 1000 }] },
+        { id: 'b2', name: 'Chief', createdAt: 1000 },
+      ],
+      onOpenBot: id => groupBots.push(id),
+    }),
+  }))
+  try {
+    const mention = storedMentionView.host.querySelector('.bt-umention')
+    assert.equal(mention?.getAttribute('title'), '@Editor')
+    await React.act(async () => { clickEl(mention) })
+    assert.deepEqual(plain(groupBots.splice(0)), ['b1'])
+  } finally {
+    storedMentionView.unmount()
   }
 
   const ownGroupView = mountDom(React.createElement(ChatRows, {

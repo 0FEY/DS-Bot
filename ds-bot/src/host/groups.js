@@ -54,7 +54,8 @@ import { GROUP_REF, output } from './tools.js'
 import { failureLine } from './turns.js'
 import { REPLY_ELISION, parseReplies, presentedFiles, relayRange } from '../shared/group-replies.js'
 import { viaIsIm, viaOf } from '../shared/im-platforms.js'
-import { mentionSpans, speakerOf } from '../shared/mentions.js'
+import { captureMentionRefs, mentionSpans, referenceSpans, speakerOf } from '../shared/mentions.js'
+import { stripToolCallTags } from '../shared/assistant-text.js'
 
 const ROOM_LOG_MAX = 60
 const ROOM_FIRST_LOOK = 12
@@ -576,10 +577,19 @@ export function install(rt) {
   // so `room.seq` advances monotonically. `host/mobile.js` relies on `room.seq` to invalidate
   // `room-chat` incremental fast-path tips whenever a visible row lands (including zero-wake
   // posts, notices, and `rt.logRoom` cards).
-  const say = (room, line) => {
+  const say = (room, line, references) => {
     ensureRoomLog(room)
     room.seq += 1
     const record = { ...line, seq: room.seq, time: line.time ?? Date.now() }
+    if (line.kind === undefined && typeof line.text === 'string') {
+      const stored = rt.sessionMentionRefs?.(line.eventSession ?? rt.sessionOfRoom(room), line.eventSeq)
+      const bots = line.botId === undefined ? room.members.map(rt.botOf).filter(Boolean) : Object.values(rt.state.bots)
+      const text = line.botId === undefined ? line.text : stripToolCallTags(line.text)
+      const labels = references?.flatMap(reference => reference.labels)
+      const skips = referenceSpans(text, labels)
+      record.mentionRefs = stored?.filter(ref => !skips.some(span => ref.start < span.end && span.start < ref.end))
+        ?? captureMentionRefs(text, bots, { references: labels })
+    }
     rt.ledger.append(bookOf(room.id), record)
     rt.roomLineAdded?.(room, record)
     if (!memberLine(record)) return record
@@ -596,9 +606,11 @@ export function install(rt) {
     const who = { botId, name: bot?.name ?? (record.kind === 'notice' ? record.names?.[0] : record.who), color: bot?.color }
     const time = record.time
     if (record.kind === undefined) {
-      if (record.botId === undefined) return { kind: 'user', text: record.text, time, ...(record.via ? { via: record.via } : {}) }
+      const mentions = record.mentionRefs === undefined ? {} : { mentionRefs: record.mentionRefs }
+      if (record.botId === undefined) return { kind: 'user', text: record.text, time, ...mentions, ...(record.via ? { via: record.via } : {}) }
       return {
         ...who, text: record.text, time,
+        ...mentions,
         roomSeq: record.seq,
         ...(record.duration === undefined ? {} : { duration: record.duration }),
         ...(record.claims === undefined ? {} : { claims: record.claims }),
@@ -3549,7 +3561,7 @@ export function install(rt) {
       if (post.botId !== undefined) continue
       noteRoomUserOrigin(room, viaIsIm(post.via) ? rt.captureImOrigin?.(rt.sessionOfRoom(room)) : undefined)
       const text = [post.text, ...(post.files ?? []).map(fileLine)].filter(Boolean).join('\n')
-      say(room, { who: 'User', text, ...(post.files === undefined ? {} : { files: post.files }), ...(post.via === undefined ? {} : { via: post.via }), session: true, ...(post.eventSeq !== undefined ? { eventSeq: post.eventSeq } : {}), ...(post.eventSession !== undefined ? { eventSession: post.eventSession } : {}), ...(post.messageId !== undefined ? { messageId: post.messageId } : {}) })
+      say(room, { who: 'User', text, ...(post.files === undefined ? {} : { files: post.files }), ...(post.via === undefined ? {} : { via: post.via }), session: true, ...(post.eventSeq !== undefined ? { eventSeq: post.eventSeq } : {}), ...(post.eventSession !== undefined ? { eventSession: post.eventSession } : {}), ...(post.messageId !== undefined ? { messageId: post.messageId } : {}) }, post.references)
       round.userMessage = true
       rt.goalUserMessage?.(room.id)
       const mentions = mentionsIn(post.text ?? '', members)
@@ -3712,6 +3724,8 @@ export function install(rt) {
         ...(post.botId && post.exchangeId ? { exchangeId: post.exchangeId } : {}),
         ...(post.route ? { route: post.route } : {}),
         text,
+        ...(post.eventSeq === undefined ? {} : { eventSeq: post.eventSeq }),
+        ...(post.eventSession === undefined ? {} : { eventSession: post.eventSession }),
         ...(post.images === undefined ? {} : { images: post.images }),
         ...(post.files === undefined ? {} : { files: post.files }),
         ...(presented.length > 0 ? { presented } : {}),
@@ -3720,7 +3734,7 @@ export function install(rt) {
         ...(post.changes === undefined ? {} : { changes: post.changes }),
         ...(post.goal === 'draft' ? {} : { session: true }),
         ...(post.botId !== undefined && post.late !== true && post.progress !== true ? { openingPost: true } : {}),
-      })
+      }, post.references)
       post._afterSeq = room.seq + 1
     }
     await rt.save()

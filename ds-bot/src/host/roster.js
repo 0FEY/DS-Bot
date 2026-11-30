@@ -798,7 +798,10 @@ export function install(rt) {
       }
       throw error
     }
-    if (nextName !== undefined) bot.name = nextName
+    if (nextName !== undefined) {
+      if (nextName !== bot.name) bot.mentionNames = [...(bot.mentionNames ?? []), { name: bot.name, until: Date.now() }]
+      bot.name = nextName
+    }
     const roleBefore = bot.role
     const instructionsBefore = bot.instructions
     if (patch.role !== undefined) bot.role = String(patch.role).trim().slice(0, ROLE_MAX)
