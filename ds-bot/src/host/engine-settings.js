@@ -258,6 +258,7 @@ export function install(rt) {
   }
   const offSaved = rt.onSaved?.(dropPassiveCache)
   const offReleased = rt.onSessionReleased?.(dropPassiveCache)
+  const offUnarchiving = rt.onSessionUnarchiving?.(dropPassiveCache)
   const safeEffect = (fn, label) => {
     try {
       if (typeof ctx.effect === 'function') ctx.effect(fn, label)
@@ -266,6 +267,7 @@ export function install(rt) {
   safeEffect(() => () => {
     offSaved?.()
     offReleased?.()
+    offUnarchiving?.()
     passiveEpoch += 1
     passiveCache = undefined
     passiveInFlight = undefined

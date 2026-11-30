@@ -19,12 +19,14 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
     if (!dispose) return
     try {
       if (scopeCtx.tools.selectExecutor(key) === entry.executor) {
-        entry.dispose()
-        return
+        return entry.dispose()
       }
     } catch { /* executor already unavailable or replaced */ }
     // Even if another executor replaced ours, still dispose our own fallback fiber.
-    try { void entry.fiber?.dispose?.()?.catch?.(() => {}) } catch {}
+    try {
+      const done = entry.fiber?.dispose?.()
+      return done !== null && done !== undefined && typeof done.then === 'function' ? Promise.resolve(done).catch(() => {}) : undefined
+    } catch {}
   }
 
   // DSH's tools.setExecutor() leaves a disposed scope fail-closed (record.executor = undefined)
@@ -57,7 +59,10 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
             dispose: () => {
               // Dispose the tools.setExecutor() effect synchronously so a same-tick re-scope succeeds.
               disposeExecutor?.()
-              void fiber?.dispose?.().catch?.(() => {})
+              try {
+                const done = fiber?.dispose?.()
+                return done !== null && done !== undefined && typeof done.then === 'function' ? Promise.resolve(done).catch(() => {}) : undefined
+              } catch {}
             },
           })
         },
@@ -122,16 +127,28 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
     const trackedFallback = fallbackKeys.get(id)
     const targetAgent = agent ?? held?.agent ?? trackedFallback?.agent
     if (targetAgent !== undefined) releasedAgents.add(targetAgent)
+    const tasks = []
     if (held !== undefined && (agent === undefined || held.agent === agent)) {
-      void releaseEntry(id, held, { restore: false })
+      tasks.push(releaseEntry(id, held, { restore: false }))
     }
     const key = held?.key ?? trackedFallback?.key ?? (targetAgent?.ctx === undefined ? undefined : scopeOf(targetAgent.ctx))
     // Archived Agents stay alive in DSH without firing `agent/disposed`, so actively dispose
     // any mounted native fallback fiber instead of dropping its only disposer.
-    if (key !== undefined) clearFallback(key, true, id)
+    if (key !== undefined) {
+      const fallbackTask = clearFallback(key, true, id)
+      if (fallbackTask !== undefined) tasks.push(fallbackTask)
+    }
+    return tasks.length > 0 ? Promise.all(tasks).then(() => {}) : undefined
+  })
+  const offUnarchiving = rt.onSessionUnarchiving?.((id, { agent } = {}) => {
+    const targetAgent = agent ?? scopeCtx.get?.('agents')?.get?.(id) ?? scopeCtx.agents?.get?.(id)
+    if (targetAgent !== undefined) releasedAgents.delete(targetAgent)
   })
   scopeCtx.on('agent/disposed', ({ agent }) => {
-    if (agent !== undefined) disposedAgents.add(agent)
+    if (agent !== undefined) {
+      disposedAgents.add(agent)
+      releasedAgents.delete(agent)
+    }
     const id = agent?.session?.id
     if (id !== undefined) {
       const held = scopes.get(id)
@@ -146,6 +163,7 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
   scopeCtx.effect(() => async () => {
     offSaved()
     offReleased?.()
+    offUnarchiving?.()
     fallbackKeys.clear()
     if (rt.scopeCodeMode === scopeCodeMode) rt.scopeCodeMode = undefined
     const entries = [...scopes.entries()]

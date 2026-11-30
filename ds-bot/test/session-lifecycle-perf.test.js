@@ -562,8 +562,198 @@ test('bot-code-mode disposes native fallback fiber when an archived Agent is rel
 
   // Now archive the session WITHOUT agent/disposed: fallback fiber & executor must be disposed!
   root.emit('workspace/session-archived', { sessionId: 'cm-old' })
+  await rt.awaitSessionRelease('cm-old')
   assert.equal(fallbackExecutorDisposed, true, 'fallback executor must be disposed on archive release')
   assert.equal(fallbackFiberDisposed, true, 'fallback fiber must be disposed on archive release')
   assert.equal(executors.has(fakeAgent), false)
+})
+
+test('session-lifecycle tracks async teardown barrier and drains it during workspace/session-unarchiving', async (t) => {
+  const root = new Context()
+  t.after(() => root.fiber.dispose())
+
+  const rt = {
+    ctx: root,
+    chatOwners: new Map(),
+    groupOwners: new Map(),
+    roomOwners: new Map(),
+    agentOf: () => undefined,
+    warn: () => {},
+  }
+  installSessionLifecycle(rt)
+
+  const timeline = []
+  let finishTeardown
+  const teardownGate = new Promise((resolve) => { finishTeardown = resolve })
+
+  rt.onSessionReleased(async (id, { reason }) => {
+    timeline.push(`release-start:${id}:${reason}`)
+    await teardownGate
+    timeline.push(`release-done:${id}`)
+  })
+  rt.onSessionUnarchiving((id) => {
+    timeline.push(`unarchiving:${id}`)
+  })
+
+  // 1. Archive starts async teardown without blocking the write-queue event synchronously.
+  await root.parallel('workspace/session-archived', { sessionId: 'seg-race' })
+  assert.deepEqual(timeline, ['release-start:seg-race:archived'])
+
+  // 2. Unarchiving before teardown completes MUST wait until release finishes, then run unarchiving hooks.
+  let unarchiveSettled = false
+  const unarchivePromise = root.parallel('workspace/session-unarchiving', { sessionId: 'seg-race' }).then(() => {
+    unarchiveSettled = true
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(unarchiveSettled, false, 'workspace/session-unarchiving must wait for in-flight async release teardown')
+
+  finishTeardown()
+  await unarchivePromise
+  assert.equal(unarchiveSettled, true)
+  assert.deepEqual(timeline, [
+    'release-start:seg-race:archived',
+    'release-done:seg-race',
+    'unarchiving:seg-race',
+  ])
+
+  // 3. Manual rt.releaseSession() uses the exact same pending-release barrier.
+  let finishManual
+  const manualGate = new Promise((resolve) => { finishManual = resolve })
+  const offManual = rt.onSessionReleased(async (id) => {
+    if (id !== 'manual-race') return
+    await manualGate
+    timeline.push('manual-done')
+  })
+  assert.equal(rt.releaseSession('manual-race', { reason: 'manual' }), true)
+  let manualUnarchived = false
+  const pManual = root.parallel('workspace/session-unarchiving', { sessionId: 'manual-race' }).then(() => {
+    manualUnarchived = true
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(manualUnarchived, false)
+  finishManual()
+  await pManual
+  assert.equal(manualUnarchived, true)
+  assert.ok(timeline.indexOf('manual-done') < timeline.indexOf('unarchiving:manual-race'))
+  offManual()
+})
+
+test('computer/index.js restores masking on unarchive and allows fresh Agent after agent/disposed without leaking released IDs', async () => {
+  const archivedIds = []
+  let restrictCalls = 0
+  let liftCalls = 0
+  let assembleHooks = 0
+  let currentAgent
+
+  const makeAgent = (tag) => ({
+    id: 'classic-c1',
+    tag,
+    session: { id: 'classic-c1', header: { id: 'classic-c1' } },
+    ctx: {
+      tools: {
+        list: () => [{ name: 'computer_screenshot' }],
+        restrict: () => {
+          restrictCalls += 1
+          return () => { liftCalls += 1 }
+        },
+        register: () => () => {},
+      },
+      on: (event) => {
+        if (event === 'system-prompt/assemble') assembleHooks += 1
+        return () => {}
+      },
+    },
+  })
+
+  const agent1 = makeAgent('first')
+  currentAgent = agent1
+  const ctx = fakeContext({
+    services: {
+      agents: {
+        get: id => (id === 'classic-c1' ? currentAgent : undefined),
+        list: () => (currentAgent ? [currentAgent] : []),
+      },
+      workspaceRegistry: {
+        get archivedSessionIds() { return archivedIds },
+      },
+      computerUse: {
+        providerName: undefined,
+      },
+      loader: {
+        import: async () => ({ name: 'fake-cua-provider', apply() {} }),
+      },
+      tools: {
+        schemas: () => [{ name: 'cua' }],
+      },
+    },
+  })
+  ctx.tools = ctx.get('tools')
+  ctx.plugin = () => ({ await: async () => {}, dispose: async () => {} })
+
+  const rt = {
+    ctx,
+    home: '/tmp/ds-bot-test-computer-unarchive',
+    config: {},
+    teamTools: [],
+    state: {
+      bots: {},
+      rooms: {},
+      agents: {},
+      computer: { enabled: true },
+    },
+    chatOwners: new Map(),
+    groupOwners: new Map(),
+    roomOwners: new Map(),
+    pastOwners: new Map(),
+    taskOwners: new Map(),
+    own: (obj, key) => (obj && Object.hasOwn(obj, key) ? obj[key] : undefined),
+    botOf: () => undefined,
+    roomOf: () => undefined,
+    selfOf: () => undefined,
+    isBotSession: () => false,
+    agentOf: () => undefined,
+    readOnly: () => undefined,
+    load: async () => {},
+    save: async () => {},
+    onSaved: () => () => {},
+    warn: () => {},
+  }
+  installSessionLifecycle(rt)
+  installComputer(rt)
+
+  // Wait for ensureProvider() to mount our provider (`mountedByUs = true`) and run initial refreshComputer().
+  for (let i = 0; i < 10 && restrictCalls === 0; i++) {
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.equal(restrictCalls, 1, 'plain non-team session gets computer-use denied when mountedByUs is true')
+  assert.equal(assembleHooks, 1)
+
+  // 1. Archive -> releases agent1; refreshComputer skips it.
+  archivedIds.push('classic-c1')
+  ctx.emit('workspace/session-archived', { sessionId: 'classic-c1' })
+  assert.ok(liftCalls >= 1)
+  rt.refreshComputer()
+  assert.equal(restrictCalls, 1, 'archived live Agent stays skipped during refreshComputer')
+
+  // 2. Unarchive while agent1 is still live (still NOT a team owner) -> restores masking immediately.
+  const unarchiveListeners = ctx.listeners.get('workspace/session-unarchiving') ?? []
+  for (const fn of unarchiveListeners) await fn({ sessionId: 'classic-c1' })
+  archivedIds.length = 0
+  assert.equal(restrictCalls, 2, 'unarchived live plain Agent restores computer masking immediately')
+  assert.equal(assembleHooks, 2)
+
+  // 3. Archive again, then dispose agent1 and create a brand-new agent2 for the same sessionId
+  //    (still NOT a team owner) -> refreshComputer applies masking to agent2 with no stale released IDs.
+  archivedIds.push('classic-c1')
+  ctx.emit('workspace/session-archived', { sessionId: 'classic-c1' })
+  ctx.emit('agent/disposed', { agent: agent1 })
+  archivedIds.length = 0
+  const agent2 = makeAgent('second')
+  currentAgent = agent2
+  rt.refreshComputer()
+  assert.equal(restrictCalls, 3, 'fresh Agent created after dispose must not be blocked by stale released IDs')
+  assert.equal(assembleHooks, 3)
+
+  await ctx.dispose()
 })
 

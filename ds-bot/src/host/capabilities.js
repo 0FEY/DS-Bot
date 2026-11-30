@@ -517,7 +517,7 @@ export function install(rt) {
     const key = `${name}:${createHash('sha256').update(JSON.stringify(config)).digest('hex')}`
     if (agentMounts.get(name)?.key === key) return
     await drop()
-    if (stopped || agents.get(sessionId)?.deref() !== agent || !desiredFor(agent, botOfSession(sessionId)).has(name)) return
+    if (stopped || agents.get(sessionId)?.deref() !== agent || mounts.get(agent) !== agentMounts || !desiredFor(agent, botOfSession(sessionId)).has(name)) return
     statusSet(bot.id, name, sessionId, { state: 'connecting' })
     const mounted = { key, active: true, registrations: new Set() }
     agentMounts.set(name, mounted)
@@ -541,7 +541,7 @@ export function install(rt) {
           },
         }
         : await loadMcpPlugin()
-      if (stopped || agents.get(sessionId)?.deref() !== agent || agentMounts.get(name) !== mounted) return
+      if (stopped || agents.get(sessionId)?.deref() !== agent || mounts.get(agent) !== agentMounts || agentMounts.get(name) !== mounted) return
       if (!desiredFor(agent, botOfSession(sessionId)).has(name)) {
         await drop()
         return
@@ -556,7 +556,7 @@ export function install(rt) {
       const fiber = item.kind === 'skill' ? mountContext.plugin(plugin) : mountContext.plugin(plugin, config)
       mounted.fiber = fiber
       await fiber.await()
-      if (stopped || agents.get(sessionId)?.deref() !== agent || agentMounts.get(name) !== mounted) return
+      if (stopped || agents.get(sessionId)?.deref() !== agent || mounts.get(agent) !== agentMounts || agentMounts.get(name) !== mounted) return
       statusSet(bot.id, name, sessionId, { state: 'ready' })
     } catch (error) {
       if (agentMounts.get(name) !== mounted) return
@@ -698,6 +698,7 @@ export function install(rt) {
     trackAgent(agent)
     await prepare(agent, sessionId)
   }
+  const effectRegistered = new WeakSet()
   const releaseTrackedSession = (sessionId, agent) => {
     const tracked = agents.get(sessionId)?.deref()
     const target = agent ?? tracked
@@ -708,25 +709,26 @@ export function install(rt) {
       pendingDrops.delete(sessionId)
       frozenCatalogs.delete(sessionId)
     }
-    if (target !== undefined) {
-      for (const mount of mounts.get(target)?.values() ?? []) void disposeMount(mount)
-      mounts.delete(target)
-      chains.delete(target)
-      queued.delete(target)
-    }
+    if (target === undefined) return undefined
+    const agentMounts = mounts.get(target)
+    const pending = [...(agentMounts?.values() ?? [])].map(mount => disposeMount(mount))
+    agentMounts?.clear()
+    mounts.delete(target)
+    chains.delete(target)
+    queued.delete(target)
+    return pending.length > 0 ? Promise.allSettled(pending).then(() => {}) : undefined
   }
   const trackAgent = agent => {
     const sessionId = agent?.session?.id
     if (typeof sessionId !== 'string' || !agent.ctx) return
     if (agents.get(sessionId)?.deref() === agent) return
     agents.set(sessionId, new WeakRef(agent))
-    agent.ctx.effect(() => () => {
-      releaseTrackedSession(sessionId, agent)
-    }, `ds-bot: capabilities ${sessionId}`)
+    if (!effectRegistered.has(agent)) {
+      effectRegistered.add(agent)
+      agent.ctx.effect(() => () => releaseTrackedSession(sessionId, agent), `ds-bot: capabilities ${sessionId}`)
+    }
   }
-  rt.onSessionReleased?.((sessionId, { agent } = {}) => {
-    releaseTrackedSession(sessionId, agent)
-  })
+  const offReleased = rt.onSessionReleased?.((sessionId, { agent } = {}) => releaseTrackedSession(sessionId, agent))
   const liveAgentsService = () => {
     const svc = serviceOf(ctx, 'agents')
     return typeof svc?.get === 'function' ? svc : undefined
@@ -917,6 +919,7 @@ export function install(rt) {
     }).catch(error => rt.warn('ds-bot: capability startup failed: %s', error))
     return async () => {
       stopped = true
+      offReleased?.()
       const live = [...mounts.values()]
       mounts.clear()
       agents.clear()

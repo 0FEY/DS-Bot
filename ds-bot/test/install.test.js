@@ -59,6 +59,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: diagnostics log',
     'effect ds-bot: state lock',
     'on workspace/session-archived',
+    'on workspace/session-unarchiving',
     'effect ds-bot: session lifecycle',
     'effect ds-bot: coordination db',
     'effect ds-bot: ledger',
