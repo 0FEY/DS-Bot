@@ -329,10 +329,13 @@ test('afterPack patches main + Helper executables in place, preserves file mode,
     },
   }
 
+  const modeBefore = statSync(mainExe).mode & 0o777
+  if (process.platform !== 'win32') assert.equal(modeBefore, 0o755, 'fixture executable starts with 0o755 on POSIX')
+
   const firstRun = await afterPack(context, { info: line => logs.push(line) })
   assert.equal(firstRun.length, 5)
   assert.ok(firstRun.every(item => item.changed === true))
-  assert.equal(statSync(mainExe).mode & 0o777, 0o755, 'executable mode must stay intact')
+  assert.equal(statSync(mainExe).mode & 0o777, modeBefore, 'executable mode must stay intact')
 
   // Main and every helper must have unique UUIDs, all different from stock Electron.
   const allUuids = new Set()
