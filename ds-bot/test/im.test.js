@@ -159,6 +159,7 @@ const FIELDS = {
   telegram: { token: 'tok-1234' },
   dingtalk: { clientId: 'cli-1', clientSecret: 'sec-1234' },
   feishu: { domain: 'feishu', appId: 'app-1', appSecret: 'sec-1' },
+  qq: { appId: '1020', appSecret: 'sec-1' },
 }
 const add = (s, fields = FIELDS[s.platform]) => s.rt.imEndpoint('im-add', { platform: s.platform, botId: 'a', fields })
 const dm = (s, senderId, text, extra = {}) => s.fake.handlers.onMessage({
@@ -2306,6 +2307,91 @@ test('reply origin: alternating desktop and Feishu private turns only sends Feis
   await s.rt.imWhenIdle()
   assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'reply 2'], ['dm-u1', 'reply 4']])
   assert.deepEqual(warnings, [])
+})
+
+test('QQ coalesces consecutive bot text blocks and still filters bot-triggered silent blocks (#2488)', async (t) => {
+  const s = await start({ platform: 'qq' })
+  t.after(s.stop)
+  await pairedConn(s)
+  await dm(s, 'u1', 'make a pdf')
+  const requestId = s.prompts.at(-1).requestId
+  s.emitEvent('a', 'turn/start', { turn: 1 })
+  s.emitEvent('a', 'user/message', { source: { kind: 'bot', role: 'continue' }, content: [{ type: 'text', text: 'continue' }] })
+  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'from the chat' }] })
+  s.emitEvent('a', 'assistant/message', {
+    turn: 1,
+    message: {
+      content: [
+        { type: 'text', text: 'Checking the environment' },
+        { type: 'text', text: '[PASS]' },
+        { type: 'text', text: 'Compiling the document' },
+        { type: 'text', text: 'Done: report.pdf' },
+      ],
+    },
+  })
+  await s.rt.imWhenIdle()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [[
+    'dm-u1',
+    'Checking the environment\n\nCompiling the document\n\nDone: report.pdf',
+  ]])
+})
+
+
+test('QQ keeps silent-looking text when the Bot reply is addressed to the user (#2488)', async (t) => {
+  const s = await start({ platform: 'qq' })
+  t.after(s.stop)
+  await pairedConn(s)
+  await dm(s, 'u1', 'status')
+  const requestId = s.prompts.at(-1).requestId
+  s.emitEvent('a', 'turn/start', { turn: 1 })
+  s.emitEvent('a', 'user/message', { source: { kind: 'bot', role: 'request', audience: 'user' }, content: [{ type: 'text', text: 'answer the user' }] })
+  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'status' }] })
+  s.emitEvent('a', 'assistant/message', {
+    turn: 1,
+    message: { content: [{ type: 'text', text: 'Pass' }, { type: 'text', text: '(done)' }] },
+  })
+  await s.rt.imWhenIdle()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'Pass\n\n(done)']])
+})
+
+test('non-QQ platforms keep filtering bot-triggered silent text regardless of the audience hint (#2488)', async (t) => {
+  // The audience relaxation is a QQ-only quota adaptation. On every other
+  // platform a Bot-triggered turn keeps the exact pre-existing behavior: silent
+  // progress text never reaches IM even when the triggering message names the
+  // user as its audience.
+  for (const platform of ['telegram', 'feishu']) {
+    const s = await start({ platform })
+    t.after(s.stop)
+    await pairedConn(s)
+    await dm(s, 'u1', 'status')
+    const requestId = s.prompts.at(-1).requestId
+    s.emitEvent('a', 'turn/start', { turn: 1 })
+    s.emitEvent('a', 'user/message', { source: { kind: 'bot', role: 'request', audience: 'user' }, content: [{ type: 'text', text: 'answer the user' }] })
+    s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'status' }] })
+    s.emitEvent('a', 'assistant/message', {
+      turn: 1,
+      message: { content: [{ type: 'text', text: '[PASS]' }, { type: 'text', text: 'Here is your report' }] },
+    })
+    await s.rt.imWhenIdle()
+    assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'Here is your report']], `${platform} must drop silent text from a bot-triggered turn`)
+    await s.close()
+  }
+
+  // And on QQ the same input keeps the audience-relaxed behavior.
+  const s = await start({ platform: 'qq' })
+  t.after(s.stop)
+  await pairedConn(s)
+  await dm(s, 'u1', 'status')
+  const requestId = s.prompts.at(-1).requestId
+  s.emitEvent('a', 'turn/start', { turn: 1 })
+  s.emitEvent('a', 'user/message', { source: { kind: 'bot', role: 'request', audience: 'user' }, content: [{ type: 'text', text: 'answer the user' }] })
+  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'status' }] })
+  s.emitEvent('a', 'assistant/message', {
+    turn: 1,
+    message: { content: [{ type: 'text', text: '[PASS]' }, { type: 'text', text: 'Here is your report' }] },
+  })
+  await s.rt.imWhenIdle()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', '[PASS]\n\nHere is your report']], 'QQ keeps user-audience text')
 })
 
 test('reply origin: an unregistered Feishu request after a desktop turn is withheld and diagnosed once', async (t) => {
