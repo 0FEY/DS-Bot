@@ -581,10 +581,18 @@ export function install(rt) {
 
 
   const canonicalSlotTarget = (id) => (
-    typeof id === 'string' && id.startsWith('provider:') && nativePlugins.has(id.slice('provider:'.length))
+    typeof id === 'string' && !nativePlugins.has(id) && id.startsWith('provider:') && nativePlugins.has(id.slice('provider:'.length))
       ? id.slice('provider:'.length)
       : id
   )
+
+  function consentRecordForTarget(store, targetId) {
+    const direct = own(store.consent, targetId)
+    if (direct) return direct
+    const canonical = canonicalSlotTarget(targetId)
+    if (canonical && canonical !== targetId) return own(store.consent, canonical)
+    return undefined
+  }
 
   // Resolve the slot currently assigned to `targetId` in persisted state, if any.
   const slotOfTarget = (targetId) => {
@@ -745,7 +753,7 @@ export function install(rt) {
     if (!inputs || inputs.kind === 'builtin') return null
     const ids = [targetId]
     if (inputs.nativeId && !ids.includes(inputs.nativeId)) ids.push(inputs.nativeId)
-    if (targetId.startsWith('provider:')) {
+    if (!nativePlugins.has(targetId) && targetId.startsWith('provider:')) {
       const canonical = targetId.slice('provider:'.length)
       if (canonical && nativePlugins.has(canonical) && !ids.includes(canonical)) ids.push(canonical)
     }
@@ -816,7 +824,7 @@ export function install(rt) {
   async function liveFingerprintOfMount(targetId) {
     const spec = securitySpecForTarget(targetId)
     if (!spec || spec.activationKind === 'builtin') return null
-    const allowOversized = Boolean(own(pluginStore().consent, targetId)?.allowOversized)
+    const allowOversized = Boolean(consentRecordForTarget(pluginStore(), targetId)?.allowOversized)
     const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
     if (!inputs || inputs.kind === 'builtin') return null
     return { inputs, fingerprint: inputs.hashError ? null : consentFingerprint(inputs), hashError: inputs.hashError ?? null }
@@ -842,7 +850,8 @@ function oversizedConsentMessage(hashError) {
   // Returns null for clear-or-exempt activations, otherwise `{ blocked?, inputs, fingerprint?, consentState? }`.
   async function activationSecurityCheck(targetId, spec) {
     const store = pluginStore()
-    const allowOversized = Boolean(own(store.consent, targetId)?.allowOversized)
+    const consentRecord = consentRecordForTarget(store, targetId)
+    const allowOversized = Boolean(consentRecord?.allowOversized)
     const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
     if (!inputs || inputs.kind === 'builtin') return null
     if (inputs.kind === 'invalid') {
@@ -896,7 +905,7 @@ function oversizedConsentMessage(hashError) {
       }
     }
     const fp = consentFingerprint(inputs)
-    const consent = evaluateConsent(own(store.consent, targetId), fp)
+    const consent = evaluateConsent(consentRecord, fp)
     if (consent.state === 'required') {
       return {
         blocked: {

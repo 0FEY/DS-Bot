@@ -2829,22 +2829,92 @@ test('provider: alias slot assignment recovers its approved oversized bundle whe
   await rt.plugins.reconcileAll()
   assert.equal(bundles.get('provider-slot-pkg').enabled, false)
 
-  const approved = await call('plugins-consent', { id: 'provider:ext:alias-browser' })
+  // Approve through the native card's canonical id (as Settings -> Plugins submits it).
+  // Both the backing bundle AND the browser slot mount (saved under `provider:`) must activate.
+  const approved = await call('plugins-consent', { id: 'ext:alias-browser' })
   assert.equal(approved.ok, true)
   assert.equal(bundles.get('provider-slot-pkg').enabled, true)
+  assert.equal(
+    rt.plugins.getActiveMount('slot:browser')?.id,
+    'ext:alias-browser',
+    'approving via canonical native card must mount the provider:-aliased browser slot instead of falling back',
+  )
 
-  // Revoke the provider so enforcement disables the bundle.
+  // Revoke the provider so enforcement disables the bundle and falls back the slot.
   killEntries = [{ id: 'ext:alias-browser', reason: 'temporary revocation' }]
   issuedAt = new Date(Date.now() + 1000).toISOString()
   await call('plugins-catalog-refresh', {})
   await rt.plugins.reconcileAll()
   assert.equal(bundles.get('provider-slot-pkg').enabled, false)
+  assert.notEqual(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:alias-browser')
 
   // Lift the revocation: alignment recovery should recognize `provider:ext:alias-browser`
-  // as matching `ext:alias-browser` and re-enable the approved bundle.
+  // as matching `ext:alias-browser`, re-enable the approved bundle, and re-mount the slot.
   killEntries = []
   issuedAt = new Date(Date.now() + 2000).toISOString()
   await call('plugins-catalog-refresh', {})
   await rt.plugins.reconcileAll()
   assert.equal(bundles.get('provider-slot-pkg').enabled, true, 'lifted revocation must recover bundle assigned via provider: alias slot')
+  assert.equal(
+    rt.plugins.getActiveMount('slot:browser')?.id,
+    'ext:alias-browser',
+    'lifted revocation must re-mount the provider:-aliased browser slot',
+  )
+})
+
+test('exact registered provider:-prefixed native id does not alias a distinct suffix native provider', async (t) => {
+  const exactDir = mkdtempSync(join(tmpdir(), 'ds-bot-exact-prefixed-'))
+  const suffixDir = mkdtempSync(join(tmpdir(), 'ds-bot-suffix-provider-'))
+  writeFileSync(join(exactDir, 'index.js'), 'export const which = "exact"\n')
+  writeFileSync(join(suffixDir, 'index.js'), 'export const which = "suffix"\n')
+  writeFileSync(join(suffixDir, 'bundle.bin'), '')
+  truncateSync(join(suffixDir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => {
+    rmSync(exactDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(suffixDir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const bundles = new Map([
+    ['exact-prefixed-pkg', { name: 'exact-prefixed-pkg', version: '1.0.0', source: `link:${exactDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+    ['suffix-provider-pkg', { name: 'suffix-provider-pkg', version: '1.0.0', source: `link:${suffixDir}`, availability: 'profile', installed: true, enabled: false, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: { pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: [] }), { status: 200 }) },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'provider:ext:exact-slot',
+    name: 'Exact Prefixed Browser',
+    slot: 'browser',
+    packageName: 'exact-prefixed-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:exact-slot',
+    name: 'Unselected Suffix Browser',
+    slot: 'browser',
+    packageName: 'suffix-provider-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  rt.state.plugins.slots.browser = 'provider:ext:exact-slot'
+  await rt.save()
+  await rt.plugins.reconcileAll()
+
+  const approved = await call('plugins-consent', { id: 'ext:exact-slot' })
+  assert.equal(approved.ok, true)
+  assert.equal(
+    bundles.get('suffix-provider-pkg').enabled,
+    false,
+    'approving unselected suffix provider must not enable its bundle when provider:<id> is a distinct registered provider',
+  )
 })
