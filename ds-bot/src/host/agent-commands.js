@@ -159,6 +159,7 @@ export function install(rt) {
 
   ctx.on('agent/created', ({ agent }) => mountReady(agent))
   ctx.on('agent/disposed', ({ agent }) => { unmount(agent?.session?.id) })
+  rt.onSessionReleased?.((sessionId) => { unmount(sessionId) })
   ctx.on('commands/change', resync)
   const offSaved = rt.onSaved?.(() => resyncSaved())
   ctx.effect(() => () => {

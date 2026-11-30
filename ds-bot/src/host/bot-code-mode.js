@@ -7,23 +7,31 @@ const fallbackMap = () => (globalThis[FALLBACKS_KEY] ??= new WeakMap())
 export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config }) {
   const scopes = new Map()
   const disposedAgents = new WeakSet()
+  const releasedAgents = new WeakSet()
+  const fallbackKeys = new Map()
   const fallbacks = fallbackMap()
 
-  const clearFallback = (key, dispose = true) => {
+  const clearFallback = (key, dispose = true, sessionId) => {
+    if (sessionId !== undefined && fallbackKeys.get(sessionId)?.key === key) fallbackKeys.delete(sessionId)
     const entry = fallbacks.get(key)
     if (entry === undefined) return
     fallbacks.delete(key)
     if (!dispose) return
     try {
-      if (scopeCtx.tools.selectExecutor(key) === entry.executor) entry.dispose()
+      if (scopeCtx.tools.selectExecutor(key) === entry.executor) {
+        entry.dispose()
+        return
+      }
     } catch { /* executor already unavailable or replaced */ }
+    // Even if another executor replaced ours, still dispose our own fallback fiber.
+    try { void entry.fiber?.dispose?.()?.catch?.(() => {}) } catch {}
   }
 
   // DSH's tools.setExecutor() leaves a disposed scope fail-closed (record.executor = undefined)
   // rather than falling back to the root executor. Re-mount a native executor on the Agent's own
   // context so live Sessions keep working after losing Bot ownership or after plugin/PTC unload.
   const restoreNative = async (id, agent, key) => {
-    if (agent === undefined || key === undefined || disposedAgents.has(agent)) return
+    if (agent === undefined || key === undefined || disposedAgents.has(agent) || releasedAgents.has(agent)) return
     if (typeof plugin.createFallbackExecutor !== 'function' || typeof agent.ctx?.plugin !== 'function') return
     if (agent.ctx.fiber?.disposed === true) return
     try {
@@ -36,14 +44,16 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
         name: 'ds-bot-code-mode-fallback',
         inject: ['tools'],
         apply(child) {
-          if (scopes.get(id)?.agent === agent || disposedAgents.has(agent)) {
+          if (scopes.get(id)?.agent === agent || disposedAgents.has(agent) || releasedAgents.has(agent)) {
             void fiber?.dispose?.().catch?.(() => {})
             return
           }
           const executor = plugin.createFallbackExecutor(child)
           const disposeExecutor = child.tools.setExecutor(executor)
+          fallbackKeys.set(id, { agent, key })
           fallbacks.set(key, {
             executor,
+            fiber,
             dispose: () => {
               // Dispose the tools.setExecutor() effect synchronously so a same-tick re-scope succeeds.
               disposeExecutor?.()
@@ -77,6 +87,7 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
     if (held !== undefined) void releaseEntry(id, held, { restore: true })
     const key = scopeOf(agent.ctx)
     if (key === undefined) throw new Error('DS Bot code-mode requires an Agent registration scope')
+    releasedAgents.delete(agent)
     clearFallback(key, true)
     const scope = createScope(scopeCtx, key)
     const filterTools = tools => {
@@ -106,6 +117,19 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
     }
   }
   const offSaved = rt.onSaved(sync)
+  const offReleased = rt.onSessionReleased?.((id, { agent } = {}) => {
+    const held = scopes.get(id)
+    const trackedFallback = fallbackKeys.get(id)
+    const targetAgent = agent ?? held?.agent ?? trackedFallback?.agent
+    if (targetAgent !== undefined) releasedAgents.add(targetAgent)
+    if (held !== undefined && (agent === undefined || held.agent === agent)) {
+      void releaseEntry(id, held, { restore: false })
+    }
+    const key = held?.key ?? trackedFallback?.key ?? (targetAgent?.ctx === undefined ? undefined : scopeOf(targetAgent.ctx))
+    // Archived Agents stay alive in DSH without firing `agent/disposed`, so actively dispose
+    // any mounted native fallback fiber instead of dropping its only disposer.
+    if (key !== undefined) clearFallback(key, true, id)
+  })
   scopeCtx.on('agent/disposed', ({ agent }) => {
     if (agent !== undefined) disposedAgents.add(agent)
     const id = agent?.session?.id
@@ -114,12 +138,15 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
       if (held !== undefined && held.agent === agent) {
         void releaseEntry(id, held, { restore: false })
       }
+      if (fallbackKeys.get(id)?.agent === agent) fallbackKeys.delete(id)
     }
     const key = agent?.ctx === undefined ? undefined : scopeOf(agent.ctx)
-    if (key !== undefined) clearFallback(key, false)
+    if (key !== undefined) clearFallback(key, false, id)
   })
   scopeCtx.effect(() => async () => {
     offSaved()
+    offReleased?.()
+    fallbackKeys.clear()
     if (rt.scopeCodeMode === scopeCodeMode) rt.scopeCodeMode = undefined
     const entries = [...scopes.entries()]
     await Promise.all(entries.map(([id, held]) => releaseEntry(id, held, { restore: true })))

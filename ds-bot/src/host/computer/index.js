@@ -351,9 +351,19 @@ export function install(rt) {
       } catch {}
     }
   }
+  const releasedSessions = new Set()
+  const isReleasedArchived = (id) => {
+    if (!releasedSessions.has(id)) return false
+    // A classic Session unarchived and re-adopted back into active ownership resumes normally.
+    if (rt.isBotSession?.(id) || rt.roomOf?.(id) !== undefined || rt.agentOf?.(id) !== undefined) {
+      releasedSessions.delete(id)
+      return false
+    }
+    return true
+  }
   function applyComputer(agent) {
     const id = agent?.session?.id ?? agent?.id
-    if (stopped || disposedAgents.has(agent) || typeof id !== 'string' || agent?.ctx === undefined) return
+    if (stopped || disposedAgents.has(agent) || typeof id !== 'string' || isReleasedArchived(id) || agent?.ctx === undefined) return
     // DS Bot governs Bots, and any Session on the provider it mounted itself. A plain DSH
     // Session on DSH's own Computer Use plugin is not DS Bot's to touch (#1101).
     const want = maskable(agent) ? 'allow' : isBotAt(id) || mountedByUs ? 'deny' : 'leave'
@@ -415,8 +425,12 @@ export function install(rt) {
         for (const agent of service('agents')?.list?.() ?? []) {
           if (disposedAgents.has(agent)) continue
           const id = agent?.session?.id ?? agent?.id
-          if (typeof id === 'string') byId.set(id, agent)
-          else extra.push(agent)
+          if (typeof id === 'string') {
+            if (isReleasedArchived(id)) continue
+            byId.set(id, agent)
+          } else {
+            extra.push(agent)
+          }
         }
         for (const [id, held] of applied) {
           if (held?.agent !== undefined && !disposedAgents.has(held.agent) && !byId.has(id)) {
@@ -451,10 +465,8 @@ export function install(rt) {
       rt.warn('ds-bot: computer-use masking on agent/created failed: %s', error)
     }
   })
-  ctx.on('agent/disposed', ({ agent }) => {
-    runningAgents.delete(agent)
-    if (agent !== undefined && agent !== null) disposedAgents.add(agent)
-    const id = agent?.session?.id ?? agent?.id
+  const forgetSessionComputer = (id, agent) => {
+    if (agent !== undefined && agent !== null) runningAgents.delete(agent)
     sessionApps.delete(id)
     windowTokens.delete(id)
     winGeo.delete(id)
@@ -469,10 +481,19 @@ export function install(rt) {
       }
     }
     const held = applied.get(id)
-    if (held?.agent === agent) {
+    if (held !== undefined && (agent === undefined || held.agent === agent)) {
       applied.delete(id)
       liftHeld(held)
     }
+  }
+  ctx.on('agent/disposed', ({ agent }) => {
+    if (agent !== undefined && agent !== null) disposedAgents.add(agent)
+    const id = agent?.session?.id ?? agent?.id
+    forgetSessionComputer(id, agent)
+  })
+  rt.onSessionReleased?.((id, { agent } = {}) => {
+    if (typeof id === 'string') releasedSessions.add(id)
+    forgetSessionComputer(id, agent)
   })
   ctx.on('tools/change', () => {
     if (stopped || selfToolOpDepth !== 0) return
@@ -1738,6 +1759,7 @@ export function install(rt) {
     clearTimeout(refreshTimer)
     refreshTimer = undefined
     runningAgents.clear()
+    releasedSessions.clear()
     offSaved?.()
     offBotDelete?.()
     leases.dispose()

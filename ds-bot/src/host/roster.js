@@ -1341,6 +1341,7 @@ export function install(rt) {
     // the deleted group; the session-stop that stopActivity runs removes them.
     await ctx.workspaceRegistry.archiveSession(rt.sessionOfRoom(room), { stopActivity: true })
       .catch(error => rt.warn('ds-bot: group chat %s not archived: %s', room.name, error))
+    for (const sid of roomSessions) rt.releaseSession?.(sid, { reason: 'room-deleted' })
     if (failed !== undefined) throw failed
   }
 
@@ -1531,6 +1532,7 @@ export function install(rt) {
       for (const part of parts) {
         await ctx.workspaceRegistry.archiveSession(part, { stopActivity: true })
           .catch(error => rt.warn('ds-bot: Bot %s not archived: %s', bot.name, error))
+        rt.releaseSession?.(part, { reason: 'bot-deleted' })
       }
       if (failed !== undefined) throw failed
     } finally {

@@ -660,3 +660,54 @@ test('a configured small output limit is an ordinary cutoff, including reasoning
   assert.equal(host.state().bots.b.sessionId, 'b')
   assert.deepEqual(host.created, [])
 })
+
+test('part switch releases the old Session only after archiveSession succeeds and keeps durable history', async (t) => {
+  // 1. When archiveSession fails, the old segment is NOT released even though job.moved is true.
+  const failing = await start({
+    services: cutOffServices,
+    state: {
+      ...TEAM,
+      closedCards: { b: { 'c-1': { ok: true } } },
+      exchangeTurns: { b: [1] },
+    },
+  })
+  t.after(failing.stop)
+  const releasedFail = []
+  rt.onSessionReleased((id, info) => releasedFail.push({ id, reason: info.reason }))
+  failing.ctx.workspaceRegistry.archiveSession = async () => { throw new Error('archive unavailable') }
+  const failAgent = failing.agentOf('b')
+  for (const turn of [1, 2]) {
+    cutOff(failing, 'b', turn)
+    failing.ctx.emit('agent/status', { agent: failAgent, status: 'idle' })
+    await settle()
+  }
+  await until(() => failing.state().bots.b.sessionId === 's1')
+  await until(() => failing.warnings.some(msg => msg.includes('earlier part b not archived')))
+  assert.deepEqual(releasedFail, [], 'failed archiveSession must not release the earlier part')
+
+  // 2. When archiveSession succeeds, the old segment IS released while segments/closedCards/exchangeTurns stay intact.
+  const ok = await start({
+    services: cutOffServices,
+    state: {
+      ...TEAM,
+      closedCards: { b: { 'c-1': { ok: true } } },
+      exchangeTurns: { b: [1] },
+    },
+  })
+  t.after(ok.stop)
+  const releasedOk = []
+  rt.onSessionReleased((id, info) => releasedOk.push({ id, reason: info.reason }))
+  const okAgent = ok.agentOf('b')
+  for (const turn of [1, 2]) {
+    cutOff(ok, 'b', turn)
+    ok.ctx.emit('agent/status', { agent: okAgent, status: 'idle' })
+    await settle()
+  }
+  await until(() => ok.state().bots.b.sessionId === 's1')
+  await until(() => ok.archived.length > 0)
+  await settle()
+  assert.deepEqual(releasedOk, [{ id: 'b', reason: 'part-switched' }])
+  assert.equal(ok.state().bots.b.segments[0].sessionId, 'b')
+  assert.deepEqual(ok.state().closedCards.b, { 'c-1': { ok: true } })
+  assert.deepEqual(ok.state().exchangeTurns.b, [1])
+})

@@ -58,6 +58,8 @@ test('apply registers listeners and effects in a fixed order', (t) => {
   assert.deepEqual(ctx.calls, [
     'effect ds-bot: diagnostics log',
     'effect ds-bot: state lock',
+    'on workspace/session-archived',
+    'effect ds-bot: session lifecycle',
     'effect ds-bot: coordination db',
     'effect ds-bot: ledger',
     'on session/event',
@@ -222,6 +224,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'route GET /api/bot/session',
     'effect ds-bot: session follows',
     'effect ds-bot: background jobs',
+    'effect ds-bot: engine-settings passive session cache',
     'on session/event',
     'effect ds-bot: im',
     'effect ds-bot: external API gateway',

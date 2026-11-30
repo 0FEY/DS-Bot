@@ -3083,7 +3083,10 @@ export function install(rt) {
             resolveTarget: () => threadTargetOf(sessionId, owner),
           })
           await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true })
-            .then(() => finishMove?.())
+            .then(() => {
+              finishMove?.()
+              rt.releaseSession?.(sessionId, { reason: 'part-switched' })
+            })
             .catch(error => {
               if (finishMove !== undefined) throw error
               rt.warn('ds-bot: earlier part %s not archived: %s', sessionId, error)
@@ -3302,6 +3305,7 @@ export function install(rt) {
         .then(() => {
           finishMove?.()
           rt.forgetLocalAgentSession?.(agent.id)
+          rt.releaseSession?.(agent.id, { reason: 'part-switched' })
         })
         .catch(error => {
           if (finishMove !== undefined) job.kept = true
@@ -5183,6 +5187,7 @@ export function install(rt) {
     const id = agent?.id
     if (id !== undefined && !rt.isBotSession?.(id) && rt.roomOf?.(id) === undefined) forgetSessionParts(id)
   })
+  rt.onSessionReleased?.(forgetSessionParts)
 
   // User-initiated recovery escape hatch for continuous unrecoverable context overflow
   // when automatic part switching cannot make room (L6): starts a clean bare part

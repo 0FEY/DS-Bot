@@ -698,23 +698,35 @@ export function install(rt) {
     trackAgent(agent)
     await prepare(agent, sessionId)
   }
+  const releaseTrackedSession = (sessionId, agent) => {
+    const tracked = agents.get(sessionId)?.deref()
+    const target = agent ?? tracked
+    if (tracked === undefined || target === tracked) {
+      agents.delete(sessionId)
+      clearSession(sessionId)
+      loaded.delete(sessionId)
+      pendingDrops.delete(sessionId)
+      frozenCatalogs.delete(sessionId)
+    }
+    if (target !== undefined) {
+      for (const mount of mounts.get(target)?.values() ?? []) void disposeMount(mount)
+      mounts.delete(target)
+      chains.delete(target)
+      queued.delete(target)
+    }
+  }
   const trackAgent = agent => {
     const sessionId = agent?.session?.id
     if (typeof sessionId !== 'string' || !agent.ctx) return
     if (agents.get(sessionId)?.deref() === agent) return
     agents.set(sessionId, new WeakRef(agent))
     agent.ctx.effect(() => () => {
-      if (agents.get(sessionId)?.deref() === agent) {
-        agents.delete(sessionId)
-        clearSession(sessionId)
-        loaded.delete(sessionId)
-        pendingDrops.delete(sessionId)
-        frozenCatalogs.delete(sessionId)
-      }
-      for (const mount of mounts.get(agent)?.values() ?? []) void disposeMount(mount)
-      mounts.delete(agent)
+      releaseTrackedSession(sessionId, agent)
     }, `ds-bot: capabilities ${sessionId}`)
   }
+  rt.onSessionReleased?.((sessionId, { agent } = {}) => {
+    releaseTrackedSession(sessionId, agent)
+  })
   const liveAgentsService = () => {
     const svc = serviceOf(ctx, 'agents')
     return typeof svc?.get === 'function' ? svc : undefined
