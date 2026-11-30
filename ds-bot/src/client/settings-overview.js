@@ -88,7 +88,7 @@ function Attention({ roster, actions, run, view, setView, loaded, needsModel, ke
         : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => navigate('models') }, t('Open')))),
     // The fix card lives in the Bot's own chat, which opens behind Settings unless Settings closes first.
     stuck.map(bot => h('div', { key: `blocked:${bot.id}`, className: 'bt-ov-alert' },
-      h(BotAvatar, { bot, size: 32, badge: false, live: false }),
+      h(BotAvatar, { bot, size: 32, main: (roster.mainBotIds ?? []).includes(bot.id), badge: false, live: false }),
       h('span', { className: 'bt-ov-alert-copy' },
         h('span', { className: 'bt-ov-alert-title' }, bot.name),
         h('span', { className: 'bt-ov-alert-meta' }, bot.blocked.status !== undefined

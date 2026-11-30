@@ -70302,7 +70302,7 @@ function Attention({ roster, actions, run: run2, view, setView, loaded, needsMod
     stuck.map((bot) => (0, import_react75.createElement)(
       "div",
       { key: `blocked:${bot.id}`, className: "bt-ov-alert" },
-      (0, import_react75.createElement)(BotAvatar, { bot, size: 32, badge: false, live: false }),
+      (0, import_react75.createElement)(BotAvatar, { bot, size: 32, main: (roster.mainBotIds ?? []).includes(bot.id), badge: false, live: false }),
       (0, import_react75.createElement)(
         "span",
         { className: "bt-ov-alert-copy" },
