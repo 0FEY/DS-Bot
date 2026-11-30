@@ -167,6 +167,11 @@ test('readableMarkdown tracks fence length and character the way CommonMark does
   // Tildes never close backticks.
   const mixed = apps.readableMarkdown(['```', '~~~', '![w](https://evil.example/w.png)', '```'].join('\n'))
   assert.ok(mixed.includes('![w](https://evil.example/w.png)'))
+  // A leading triple-backtick inline span is not an opening fence, so the image after it is sanitized.
+  const inline = apps.readableMarkdown('```npm test``` runs the suite ![x](https://evil.example/x.png)')
+  assert.ok(inline.includes('```npm test```'))
+  assert.equal(inline.includes('evil.example'), false)
+  assert.ok(inline.includes('[Image: x]'))
 })
 
 test('only a Markdown file beside the open one is a link the Reader follows', () => {

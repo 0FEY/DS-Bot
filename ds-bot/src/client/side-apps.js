@@ -179,11 +179,13 @@ export function revisionMessage({ displayPath, section, quote, source, request }
 
 // A fence line as CommonMark reads it: the run may be longer than three, and a line
 // closes the block only when it is the same character, at least as long as the
-// opening run, and carries nothing after the run but whitespace.
+// opening run, and carries nothing after the run but whitespace. A backtick opener
+// whose info string still contains a backtick is an inline code span, not a fence.
 function fenceMark(line) {
-  const open = /^\s{0,3}(`{3,}|~{3,})/.exec(line)
+  const open = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
   if (open === null) return null
-  const bare = new RegExp(`^\\s{0,3}${open[1][0]}{${open[1].length},}\\s*$`).test(line)
+  if (open[1][0] === '`' && open[2].includes('`')) return null
+  const bare = /^\s*$/.test(open[2])
   return { closes: fence => fence.ch === open[1][0] && open[1].length >= fence.len && bare, ch: open[1][0], len: open[1].length }
 }
 

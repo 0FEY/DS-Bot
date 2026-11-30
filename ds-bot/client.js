@@ -24289,9 +24289,10 @@ ${quoted2}${ask ? `
 ${ask}` : ""}`;
 }
 function fenceMark(line) {
-  const open = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+  const open = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
   if (open === null) return null;
-  const bare2 = new RegExp(`^\\s{0,3}${open[1][0]}{${open[1].length},}\\s*$`).test(line);
+  if (open[1][0] === "`" && open[2].includes("`")) return null;
+  const bare2 = /^\s*$/.test(open[2]);
   return { closes: (fence) => fence.ch === open[1][0] && open[1].length >= fence.len && bare2, ch: open[1][0], len: open[1].length };
 }
 function readableMarkdown(text) {
