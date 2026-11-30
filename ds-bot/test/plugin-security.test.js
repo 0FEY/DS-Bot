@@ -2461,17 +2461,12 @@ test('approving a separately listed native plugin does not record consent for th
   assert.equal(rt.plugins.getActiveMount('plugin:ext:second-native'), null)
 
   // Approving the separately listed second native plugin via its `provider:` alias
-  // must never record consent for or mount the first plugin in the same package.
+  // mounts ONLY the second plugin and never records consent for or mounts the first
+  // plugin in the same package.
   const approvedAlias = await call('plugins-consent', { id: 'provider:ext:second-native' })
   assert.equal(approvedAlias.ok, true)
+  assert.ok(rt.plugins.getActiveMount('plugin:ext:second-native'), 'approving sibling native via provider: alias mounts it')
   assert.equal(rt.plugins.getActiveMount('plugin:ext:first-native'), null, 'approving sibling native alias must not mount the first native plugin')
-
-  // Approving the separately listed second native plugin by canonical id mounts ONLY
-  // the second plugin, never recording consent for or mounting the first plugin.
-  const approvedSecond = await call('plugins-consent', { id: 'ext:second-native' })
-  assert.equal(approvedSecond.ok, true)
-  assert.ok(rt.plugins.getActiveMount('plugin:ext:second-native'), 'approved second native plugin mounts')
-  assert.equal(rt.plugins.getActiveMount('plugin:ext:first-native'), null, 'approving sibling native plugin must not mount the first native plugin')
 })
 
 test('failed update rollback never re-enables a restored oversized bundle revoked by kill list', async (t) => {

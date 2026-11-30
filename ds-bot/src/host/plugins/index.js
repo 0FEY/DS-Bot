@@ -2976,9 +2976,21 @@ function oversizedConsentMessage(hashError) {
       targetId,
       ...(inputs.packageName ? consentKeysForBundle(inputs.packageName, catalogManager.peek().entries) : []),
     ]
-    const directNativeTarget = nativePlugins.has(targetId)
-      || (targetId.startsWith('provider:') && nativePlugins.has(targetId.slice('provider:'.length)))
-    if (inputs.packageName && !directNativeTarget) {
+    const directNativeId = nativePlugins.has(targetId)
+      ? targetId
+      : (targetId.startsWith('provider:') && nativePlugins.has(targetId.slice('provider:'.length))
+        ? targetId.slice('provider:'.length)
+        : null)
+    if (directNativeId && directNativeId !== targetId) {
+      // Approving a native plugin via its `provider:` alias records consent under its
+      // own canonical id (which reconciliation checks) without touching siblings.
+      store.consent[directNativeId] = {
+        fingerprint: fp,
+        grantedAt,
+        ...(inputs.oversized ? { allowOversized: true } : {}),
+      }
+      clearedKeys.push(directNativeId)
+    } else if (inputs.packageName && !directNativeId) {
       // `buildPluginsView` folds only `findNativeForPackage(pkgName)` under the
       // catalog/bundle entry; approving a separately listed native plugin (by raw
       // id or `provider:` alias) must never record consent for another native
