@@ -613,9 +613,9 @@ export function TeamSidebar(props) {
   const updated = useSessions(list => {
     const stamps = {}
     for (const id of list.ids) {
-      // A row opened before its first message has no time yet; the Bot keeps its place.
+      // A missing or zero time leaves the conversation in creation-time order.
       const at = list.byId[id]?.updatedAt
-      if (Number.isFinite(at)) stamps[id] = at
+      if (Number.isFinite(at) && at > 0) stamps[id] = at
     }
     return JSON.stringify(stamps)
   })

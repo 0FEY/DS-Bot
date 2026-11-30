@@ -56664,7 +56664,7 @@ function TeamSidebar(props) {
     const stamps = {};
     for (const id of list.ids) {
       const at2 = list.byId[id]?.updatedAt;
-      if (Number.isFinite(at2)) stamps[id] = at2;
+      if (Number.isFinite(at2) && at2 > 0) stamps[id] = at2;
     }
     return JSON.stringify(stamps);
   });
@@ -59366,7 +59366,8 @@ function visibleSidebarTargets(roster, sessionsById = {}, activeId = null, secti
   if (!roster) return [];
   const stamps = {};
   for (const [id, entry] of Object.entries(sessionsById ?? {})) {
-    if (Number.isFinite(entry?.updatedAt)) stamps[id] = entry.updatedAt;
+    const at2 = entry?.updatedAt;
+    if (Number.isFinite(at2) && at2 > 0) stamps[id] = at2;
   }
   const stampOf2 = (item, kind) => {
     if (kind === "agent") {

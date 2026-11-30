@@ -79,7 +79,7 @@ function navigationSidebar(wide, { leftDrawer = false } = {}) {
     if (['BotRow', 'RoomRow', 'AgentRow'].includes(node.type?.name)) rows.push(node)
     walk(node.props?.children)
   }
-  const render = (nextWide = wide) => {
+  const render = (nextWide = wide, sessions = { ids: [], byId: {} }) => {
     wide = nextWide
     renderRefs = refs
     refIndex = 0
@@ -87,7 +87,7 @@ function navigationSidebar(wide, { leftDrawer = false } = {}) {
     const tree = TeamSidebar({
       wide, actions,
       useRoster: pick => pick(roster), useUi: pick => pick({ unread: {}, leftDrawer }), useRegistry: pick => pick({}),
-      useSessions: pick => pick({ ids: [], byId: {} }), useUpdate: () => ({}),
+      useSessions: pick => pick(sessions), useUpdate: () => ({}),
     })
     renderRefs = undefined
     const effects = layoutEffects
@@ -130,6 +130,22 @@ test('a row picked outside the drawer leaves it alone', () => {
   const side = navigationSidebar(false)
   side.rows[0].props.actions.openSession('picked')
   assert.deepEqual(side.calls, [['openSession', 'picked']])
+})
+
+test('a group chat keeps its sidebar position until it gets an activity time', () => {
+  viewport.innerWidth = 1280
+  const { render, rows } = navigationSidebar(true)
+  const order = () => rows.map(({ props }) => (props.bot ?? props.room ?? props.agent).id)
+  const withRoom = (session) => render(true, { ids: ['room'], byId: { room: session } })
+  const opened = { id: 'room', retainedBy: { mainView: 1 } }
+
+  assert.deepEqual(order(), ['agent', 'room', 'writer'])
+  withRoom(opened)
+  assert.deepEqual(order(), ['agent', 'room', 'writer'])
+  withRoom({ ...opened, updatedAt: 0 })
+  assert.deepEqual(order(), ['agent', 'room', 'writer'])
+  withRoom({ ...opened, updatedAt: 4 })
+  assert.deepEqual(order(), ['room', 'agent', 'writer'])
 })
 
 // A Bot working in its own chat previews what it is doing, the way a group row does
