@@ -263,6 +263,12 @@ function runTurn(thread, turnId, text, effort, images = []) {
     return
   }
   if (text.includes('group-written-call-only')) {
+    if (text.includes('with-progress')) {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'opening', type: 'agentMessage', text: 'I found the build logs.' } })
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-1', type: 'reasoning', content: ['The build log is the best place to look.'] } })
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'progress', type: 'agentMessage', text: 'Reading the log headers.' } })
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-2', type: 'reasoning', content: ['The log headers should show the error.'] } })
+    }
     notice('item/completed', { threadId: thread.id, turnId, item: { id: 'written', type: 'agentMessage', text: '<tool_call><function=read></function></tool_call>' } })
     notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought', type: 'reasoning', content: ['I need to read the logs.'] } })
     thread.turn = undefined

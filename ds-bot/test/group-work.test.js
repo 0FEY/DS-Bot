@@ -1778,6 +1778,30 @@ test('a Codex group turn retries a written call followed only by reasoning', asy
   assert.deepEqual(writerText(host), ['The logs show a port conflict.'])
 })
 
+test('a Codex written-call retry preserves buffered group progress', async (t) => {
+  const provider = codexProvider
+  const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
+  const adapter = codexGroupAdapter(t)
+  const result = host.round('codex-written-progress', host.say('@Writer group-written-call-only-with-progress'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const message = host.begin('gb')
+  const content = []
+  for await (const chunk of adapter.stream({ provider, model: 'default', sessionId: 'gb', messages: [{ ...message, role: 'user' }] })) {
+    if (chunk.type === 'block-end') content[chunk.index] = chunk.block
+  }
+  assert.deepEqual((await progress(host)).replies.map(reply => reply.text), ['I found the build logs.'])
+  host.emit('gb', 'assistant/message', { message: { content } })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  await settle(() => host.agentOf('gb').calls.length === 2 || result() !== undefined)
+  assert.equal(host.agentOf('gb').calls.length, 2)
+  const retry = host.begin('gb')
+  assert.match(text(retry), /wrote a tool call as plain text/)
+  host.finish('gb', 'The logs show a port conflict.')
+  await settle(() => result() !== undefined)
+  assert.deepEqual(writerText(host), ['I found the build logs.', 'Reading the log headers.\n\nThe logs show a port conflict.'])
+})
+
 test('distinct assistant text blocks in one group reply remain separate paragraphs', async (t) => {
   const host = await start(t)
   const result = host.round('paragraphs', host.say('@Writer summarize it'))

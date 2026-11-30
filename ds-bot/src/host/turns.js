@@ -1709,11 +1709,13 @@ export function install(rt) {
               void rt.settleRoomReports?.(rt.groupOwners.get(id).roomId).catch(err => rt.warn('ds-bot: group report settle in %s failed: %s', id, err))
             }
           }
-          if (promisedOnly) {
-            const pending = stripWrittenCalls(lastReplyText ?? '')
-            const opening = rt.withRoomSteps?.(id, held, pending, { keepBatch: true }) ?? pending
-            if (shown || opening !== '') rememberStopped(promisedOpenings, info.exchangeId)
+          if (promisedOnly || held !== '') {
+            const pending = promisedOnly ? stripWrittenCalls(lastReplyText ?? '') : ''
+            const opening = rt.withRoomSteps?.(id, held, pending, { keepBatch: true }) ?? (pending || held)
+            if (promisedOnly && (shown || opening !== '')) rememberStopped(promisedOpenings, info.exchangeId)
             if (opening !== '') void rt.roomStepText?.(id, info, opening, !shown)?.catch(() => {})
+          }
+          if (promisedOnly) {
             roomWaiters.get(info.exchangeId)?.touch()
             void retryPromisedWork(id, info).catch(error => onRetryFailed('ds-bot: asking %s to run its promised work failed: %s', error))
           } else {
