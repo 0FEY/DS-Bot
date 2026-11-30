@@ -1092,6 +1092,18 @@ const WorkingDirectoryToolView = makeSimpleToolView({
   summaryOf: (block, cwd) => shortPath(readArgText(block, 'cd', 'path', 'cwd', 'directory'), cwd),
 })
 
+const EnterWorktreeToolView = makeSimpleToolView({
+  icon: FolderIcon,
+  label: 'Enter worktree',
+  summaryOf: block => compact(readArgText(block, 'name', 'branch', 'from') || argSummary(block?.args)),
+})
+
+const ExitWorktreeToolView = makeSimpleToolView({
+  icon: FolderIcon,
+  label: 'Exit worktree',
+  summaryOf: (block, cwd) => shortPath(readArgText(block, 'path', 'repositoryRoot'), cwd),
+})
+
 const BUILTIN_VIEWS = [
   ['bash', ShellToolView],
   ['pwsh', ShellToolView],
@@ -1113,6 +1125,8 @@ const BUILTIN_VIEWS = [
   ['run_code', RunCodeToolView],
   ['skill', SkillToolView],
   ['working_directory', WorkingDirectoryToolView],
+  ['enter_worktree', EnterWorktreeToolView],
+  ['exit_worktree', ExitWorktreeToolView],
   ...OFFICE_TOOL_NAMES.map(name => [name, OfficeToolView]),
   ...BROWSER_TOOL_NAMES.map(name => [name, BrowserToolView]),
   ['cua', ComputerToolView],

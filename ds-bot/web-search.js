@@ -676,6 +676,30 @@ export function createAutoSearchProvider(deps, config = {}) {
 
   async function credentialFor(route, endpoint) {
     if (route.account) {
+      if (typeof deps.authorizeAccount === 'function') {
+        let auth
+        try { auth = await deps.authorizeAccount(endpoint) } catch (error) { return { reason: `the DeepSeek account token could not be read: ${reasonOf(error)}` } }
+        const headers = isRecord(auth?.headers) ? stringRecord(auth.headers) : undefined
+        if (headers !== undefined && Object.keys(headers).length > 0) {
+          let rejected = false
+          return {
+            headers: () => headers,
+            via: 'the DeepSeek account sign-in',
+            reject: typeof auth.reject === 'function'
+              ? async () => {
+                if (rejected) return
+                rejected = true
+                await auth.reject()
+              }
+              : undefined,
+            get rejected() { return rejected },
+            revoked: auth.revoked,
+          }
+        }
+        if (typeof deps.resolveAccountToken !== 'function') {
+          return { reason: 'it is not signed in to a DeepSeek account' }
+        }
+      }
       let token
       try { token = str(await deps.resolveAccountToken?.(endpoint)) } catch (error) { return { reason: `the DeepSeek account token could not be read: ${reasonOf(error)}` } }
       return token === undefined
@@ -693,6 +717,9 @@ export function createAutoSearchProvider(deps, config = {}) {
   async function attempt(candidate, route, credential, request, signal, budget, known) {
     const call = candidate.request({ query: request.query, maxResults: request.maxResults })
     const { timeout, timer } = timeoutAfter(budget)
+    const signals = [timeout.signal]
+    if (signal !== undefined) signals.push(signal)
+    if (credential.revoked !== undefined) signals.push(credential.revoked)
     let response
     let text
     try {
@@ -702,11 +729,12 @@ export function createAutoSearchProvider(deps, config = {}) {
         redirect: 'error',
         headers: { 'content-type': 'application/json', accept: 'application/json', 'user-agent': USER_AGENT, ...route.headers, ...call.headers, ...credential.headers(candidate) },
         body: JSON.stringify(call.body),
-        signal: signal === undefined ? timeout.signal : AbortSignal.any([signal, timeout.signal]),
+        signal: signals.length === 1 ? signals[0] : AbortSignal.any(signals),
       })
       text = await readCappedText(response, MAX_SEARCH_RESPONSE_BYTES)
     } catch (error) {
       if (signal?.aborted) throw aborted(signal)
+      if (credential.revoked?.aborted) return { reason: 'the DeepSeek account sign-in was revoked', skip: 'denied' }
       if (error?.overLimit === true) return { reason: `answered with a body over ${Math.floor(MAX_SEARCH_RESPONSE_BYTES / 1024 / 1024)} MB`, skip: 'ignored' }
       return timeout.signal.aborted ? { reason: `timed out after ${seconds(budget)}`, timedOut: true } : { reason: `request failed: ${reasonOf(error)}` }
     } finally {
@@ -714,6 +742,9 @@ export function createAutoSearchProvider(deps, config = {}) {
     }
     if (!response.ok) {
       const { status } = response
+      if (status === 401 && typeof credential.reject === 'function') {
+        await Promise.resolve(credential.reject()).catch(() => undefined)
+      }
       const { detail, modelError } = readHttpError(text)
       const reason = `HTTP ${status}${detail ? `: ${clip(detail, 200)}` : ''}`
       if ((status === 404 || status === 405) && candidate.model !== undefined && modelError !== undefined) {
@@ -752,6 +783,7 @@ export function createAutoSearchProvider(deps, config = {}) {
         notes.push(`${where}: ${memo.reason}; not retried for ${Math.ceil((memo.until - now()) / MINUTE)} min`)
         continue
       }
+      if (credential?.rejected) credential = undefined
       credential ??= await credentialFor(route, candidate.url)
       if (signal?.aborted) throw aborted(signal)
       if (credential.reason !== undefined) return { reason: `route "${route.provider}" could not search natively: ${credential.reason}` }
@@ -921,7 +953,29 @@ export function apply(ctx, config = {}) {
       // Without the seam the environment is the whole credential plane, as in dsh's own adapters.
       return credentials === undefined ? env(ref) : (await credentials.resolve(ref))?.value
     },
-    resolveAccountToken: endpoint => ctx.get('deepseekAccount')?.resolveToken(endpoint),
+    authorizeAccount: async (endpoint) => {
+      const deepseekAuth = ctx.get('deepseekAuth')
+      if (typeof deepseekAuth?.authorize === 'function') {
+        const auth = await deepseekAuth.authorize({
+          consumer: name,
+          accepts: ['account'],
+          billing: 'account',
+          destination: { url: endpoint },
+        })
+        if (auth !== undefined) return auth
+      }
+      const account = ctx.get('deepseekAccount')
+      if (typeof account?.resolveRequestCredential === 'function') {
+        const cred = await account.resolveRequestCredential(endpoint)
+        if (cred !== undefined) {
+          if (isRecord(cred.headers)) return cred
+          const token = str(cred.token)
+          if (token !== undefined) return { headers: { 'x-dsh-auth-token': token }, reject: cred.reject, revoked: cred.revoked }
+        }
+      }
+      return undefined
+    },
+    resolveAccountToken: endpoint => ctx.get('deepseekAccount')?.resolveToken?.(endpoint),
     fetch: (url, init) => fetch(url, init),
     webFetch: (request, signal) => ctx.web.fetch(request, signal),
   }, config))

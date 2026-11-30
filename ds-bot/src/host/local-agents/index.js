@@ -6,6 +6,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { hasToolListApi, listAgentTools } from '../dsh-tools-compat.js'
 import { serviceOf } from '../services.js'
 import { splitRef } from '../text.js'
 import { output } from '../tools.js'
@@ -389,8 +390,8 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       // without waiting for the next adapter.stream() turn.
       const names = new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action', ...BRIDGED_SCHEDULE_TOOLS])
       const liveAgent = sessionId === undefined ? undefined : ctx.get?.('agents')?.get?.(sessionId)
-      const schemas = liveAgent !== undefined && typeof ctx.tools?.schemas === 'function'
-        ? ctx.tools.schemas(liveAgent)
+      const schemas = liveAgent !== undefined && hasToolListApi(ctx.tools)
+        ? listAgentTools(ctx.tools, liveAgent)
         : (options?.tools ?? [])
       return schemas.filter(tool => names.has(tool.name))
     },

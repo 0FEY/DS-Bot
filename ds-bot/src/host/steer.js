@@ -14,6 +14,7 @@ import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { boundContextSummary, createUserMessage, HarnessError } from '@deepseek-ai/dsh-llm'
 import { TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
 import { BACKGROUND_WAIT_MS, STEER_CUT } from './constants.js'
+import { resolveExecutionDefinition } from './dsh-tools-compat.js'
 
 const SHELL_TOOLS = ['pwsh', 'bash']
 const STEER_GRACE_MS = 1000
@@ -612,9 +613,7 @@ export function install(rt) {
     const callerTimeout = args.timeoutMs
     if (callerTimeout !== undefined && (!Number.isFinite(callerTimeout) || callerTimeout <= 0)) return next()
 
-    const def = typeof ctx.tools?.executable === 'function'
-      ? ctx.tools.executable(name, exec.agent, exec.toolSet)
-      : ctx.tools?.get?.(name, exec.agent, exec.toolSet)
+    const def = resolveExecutionDefinition(ctx.tools, exec)
     if (def === undefined) return next()
     if (!hasPromotedFormat(def)) {
       if (!formatWarned.has(name)) {

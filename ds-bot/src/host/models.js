@@ -15,7 +15,8 @@ const ROUTE_WAIT_MS = 30_000
 const ADAPTERS_SYNC_MS = 100
 // The DeepSeek account's sign-in grant (dsh-deepseek-account-platform).
 const ACCOUNT_RECORD = 'deepseek-account-platform/default'
-const TRANSIENT_LLM_CODES = new Set(['TRANSPORT', 'TIMEOUT', 'MALFORMED_RESPONSE'])
+const MALFORMED_TOOL_CODES = new Set(['MALFORMED_RESPONSE', 'INVALID_TOOL_ARGUMENTS'])
+const TRANSIENT_LLM_CODES = new Set(['TRANSPORT', 'TIMEOUT', ...MALFORMED_TOOL_CODES])
 const MALFORMED_RETRIES = 2
 const SCHEDULED_REQUEST_RETRIES = 2
 // Fatal or deterministic failures that must never spin under `retryPolicy.mode === 'always'`.
@@ -98,7 +99,7 @@ function abortedAssembler(failure) {
 function canRetryPolicy(policy, code, retry) {
   if (policy?.mode !== 'normal' && policy?.mode !== 'always') return false
   if (NON_RETRYABLE_ALWAYS_CODES.has(code)) return false
-  if (code === 'MALFORMED_RESPONSE') return retry <= (policy.mode === 'normal' ? Math.min(MALFORMED_RETRIES, policy.maxRetries) : MALFORMED_RETRIES)
+  if (MALFORMED_TOOL_CODES.has(code)) return retry <= (policy.mode === 'normal' ? Math.min(MALFORMED_RETRIES, policy.maxRetries) : MALFORMED_RETRIES)
   if (policy.mode === 'always') return retry <= ALWAYS_AUX_RETRY_MAX
   if (policy.mode !== 'normal') return false
   return Array.isArray(policy.retryableCodes) && policy.retryableCodes.includes(code) && retry <= policy.maxRetries
@@ -175,7 +176,7 @@ export function install(rt) {
   // A retry after malformed tool-call arguments (often parallel calls fused into one) asks for
   // one tool call, whoever decided the retry.
   const askOneTool = (agent, signal, failure) => {
-    if (signal !== undefined && failure.code === 'MALFORMED_RESPONSE' && failure.message?.startsWith('Tool call "')) {
+    if (signal !== undefined && (failure.code === 'INVALID_TOOL_ARGUMENTS' || (failure.code === 'MALFORMED_RESPONSE' && failure.message?.startsWith('Tool call "')))) {
       singleToolRetries.set(signal, agent.id)
     }
   }
@@ -186,12 +187,12 @@ export function install(rt) {
     // DSH's `retryPolicy.mode === 'always'` ignores both retryableCodes and maxRetries,
     // which turns fatal quota/auth errors or persistent provider failures into an endless
     // loop. Short-circuit fatal codes and cap transient retries per step for Bot sessions,
-    // while handling `MALFORMED_RESPONSE` directly below so its independent cap and
-    // `singleToolRetries` hint always stay active.
+    // while handling `MALFORMED_RESPONSE` / `INVALID_TOOL_ARGUMENTS` directly below so its
+    // independent cap and `singleToolRetries` hint always stay active.
     let decided
     if (!signal?.aborted && rt.isBotSession(agent.id) && policy?.mode === 'always') {
       if (NON_RETRYABLE_ALWAYS_CODES.has(code)) return undefined
-      if (code === 'MALFORMED_RESPONSE') {
+      if (MALFORMED_TOOL_CODES.has(code)) {
         decided = undefined
       } else {
         let retries = alwaysRetries.get(agent)
@@ -219,7 +220,7 @@ export function install(rt) {
       scheduled.retries += 1
       return await waitRetryDelay(delay, AbortSignal.any([signal, lifetime.signal])) ? { kind: 'retry' } : undefined
     }
-    if (code !== 'MALFORMED_RESPONSE' || signal?.aborted || !rt.isBotSession(agent.id)) return decided
+    if (!MALFORMED_TOOL_CODES.has(code) || signal?.aborted || !rt.isBotSession(agent.id)) return decided
     // A retry policy may name MALFORMED_RESPONSE (DSH 0.2.2-rc.5 offers it as a choice), so
     // dsh-llm-retry may retry first.
     if (decided !== undefined) {
