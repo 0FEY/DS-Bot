@@ -5033,6 +5033,7 @@ export function install(rt) {
     : parts.filter(part => {
       if (echoes.next?.length === 0) return true
       const key = keyOf(part)
+      if (isPass(key)) return true
       const next = []
       if (echoes.next === undefined) {
         for (const [index, line] of echoes.lines.entries()) {
@@ -5044,6 +5045,7 @@ export function install(rt) {
         }
       }
       echoes.next = next
+      if (next.length > 0) echoes.last = key
       return next.length === 0
     })
   rt.withoutLocalRoomRetryEchoes = (sessionId, info, parts) => {
@@ -5100,8 +5102,10 @@ export function install(rt) {
     entry.last = Date.now()
     return entry.lines.splice(0).join('\n\n')
   }
-  rt.withRoomSteps = (sessionId, lines, reply, { keepBatch = false, local = false } = {}) => {
+  rt.withRoomSteps = (sessionId, lines, reply, { keepBatch = false, local = false, info } = {}) => {
     const entry = held.get(sessionId)
+    const replay = local && info?.retried === true && entry?.key === stepKey(sessionId, info, true) ? entry.retryEchoes : undefined
+    if (typeof reply === 'string' && isPass(reply) && replay?.next?.length > 0 && replay.last !== entry.lastLine) reply = replay.last
     const text = typeof reply === 'string' ? reply : ''
     const repeated = !local && text !== '' && (text === entry?.lastLine || (lines === '' && text === entry?.posted))
     if (entry !== undefined) {

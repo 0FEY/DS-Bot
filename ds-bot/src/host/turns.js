@@ -1746,7 +1746,7 @@ export function install(rt) {
         let echoed = false
         const groupReply = () => {
           echoed = true
-          return rt.withRoomSteps?.(id, held, replyText(), { local: localRoom }) ?? replyText()
+          return rt.withRoomSteps?.(id, held, replyText(), { local: localRoom, info }) ?? replyText()
         }
         const name = rt.botOf(rt.selfOf(id))?.name ?? 'The other Bot'
         const answer = (source, reply) => {

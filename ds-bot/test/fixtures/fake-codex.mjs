@@ -268,6 +268,7 @@ function runTurn(thread, turnId, text, effort, images = []) {
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-1', type: 'reasoning', content: ['The build log is the best place to look.'] } })
       const lines = ['Reading the log headers.']
       if (text.includes('with-progress-suffix')) lines.push('Checking the build number.', 'Reading the log headers.', 'The logs show a port conflict.')
+      else if (text.includes('with-progress-health')) lines.splice(0, 1, 'Healthy.', 'Correction: unhealthy.', 'Healthy.', 'Correction: unhealthy after recheck.')
       else if (text.includes('with-progress-twice')) lines.push('Reading the log headers.')
       for (const [index, line] of lines.entries()) {
         notice('item/completed', { threadId: thread.id, turnId, item: { id: `progress-${index}`, type: 'agentMessage', text: line } })
@@ -291,8 +292,15 @@ function runTurn(thread, turnId, text, effort, images = []) {
     return
   }
   if (text.includes('group-repeat-progress')) {
-    if (text.includes('group-repeat-progress-final')) {
-      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: 'I found the build logs.' } })
+    if (text.includes('group-repeat-progress-health')) {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'correction', type: 'agentMessage', text: 'Correction: unhealthy.' } })
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought', type: 'reasoning', content: ['Check again.'] } })
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: 'Healthy.' } })
+      if (text.includes('group-repeat-progress-health-live')) {
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: 'last-thought', type: 'reasoning', content: ['Recheck finished.'] } })
+      }
+    } else if (text.includes('group-repeat-progress-final')) {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: 'Reading the log headers.' } })
     } else {
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'repeat', type: 'agentMessage', text: 'Reading the log headers.' } })
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought', type: 'reasoning', content: ['The header explains the failure.'] } })
