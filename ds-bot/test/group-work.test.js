@@ -1802,6 +1802,41 @@ test('a Codex written-call retry preserves buffered group progress', async (t) =
   assert.deepEqual(writerText(host), ['I found the build logs.', 'Reading the log headers.\n\nThe logs show a port conflict.'])
 })
 
+for (const { title, marker, closing } of [
+  { title: 'a live Codex retry does not repost its buffered group progress', marker: 'group-repeat-progress', closing: true },
+  { title: 'a Codex retry closing does not repost previously delivered group progress', marker: 'group-repeat-progress-final', closing: false },
+]) test(title, async (t) => {
+  const provider = codexProvider
+  const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
+  const adapter = codexGroupAdapter(t)
+  const result = host.round('codex-repeat-progress', host.say('@Writer group-written-call-only-with-progress'))
+  const runTurn = async (turn, marker) => {
+    const message = host.begin('gb')
+    const content = []
+    const input = marker === undefined ? message.content : [...message.content, { type: 'text', text: marker }]
+    for await (const chunk of adapter.stream({ provider, model: 'default', sessionId: 'gb', messages: [{ ...message, role: 'user', content: input }] })) {
+      if (chunk.type === 'block-end') content[chunk.index] = chunk.block
+    }
+    host.emit('gb', 'assistant/message', { message: { content } })
+    host.emit('gb', 'turn/end', { turn, reason: { kind: 'completed' } })
+    return message
+  }
+
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const first = await runTurn(1)
+  await settle(() => host.agentOf('gb').calls.length === 2 || result() !== undefined)
+  assert.equal(host.agentOf('gb').calls.length, 2)
+  const retry = await runTurn(2, marker)
+  assert.equal(retry.source.exchangeId, first.source.exchangeId)
+  assert.match(text(retry), /wrote a tool call as plain text/)
+  await settle(() => result() !== undefined)
+  assert.equal(host.agentOf('gb').calls.length, 2)
+  const delivered = writerText(host).join('\n\n')
+  assert.equal(delivered.match(/Reading the log headers\./g)?.length, 1, delivered)
+  if (closing) assert.equal(delivered.match(/The logs show a port conflict\./g)?.length, 1, delivered)
+  else assert.equal(delivered.match(/I found the build logs\./g)?.length, 1, delivered)
+})
+
 test('distinct assistant text blocks in one group reply remain separate paragraphs', async (t) => {
   const host = await start(t)
   const result = host.round('paragraphs', host.say('@Writer summarize it'))

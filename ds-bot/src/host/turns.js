@@ -569,6 +569,7 @@ export function install(rt) {
   const noteLocalAgentEvent = (id, event) => {
     const entry = live.get(id)
     if (entry?.turn === undefined || event === undefined) return
+    entry.local = true
     if (event.type === 'idle') {
       if (entry.localDoing !== undefined) {
         entry.localDoing = undefined
@@ -641,12 +642,14 @@ export function install(rt) {
       || (rt.workOf?.(info) !== undefined && rt.ownsWork?.(botId, rt.workOf(info)) === true))
   const speaksInGroup = (id, info) => rt.groupOwners.has(id) && !(info !== undefined && expectsReply(info))
 
-  const showSteps = (id, entry, upTo) => {
+  const showSteps = (id, entry, upTo, lastParts) => {
     const info = entry.info
     if (entry.suppressedSubagent || !speaksInGroup(id, info) || (info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))) return
     for (; entry.shown < upTo; entry.shown += 1) {
-      const text = stripWrittenCalls(entry.texts[entry.shown])
-      if (text !== '') void rt.roomStepText?.(id, info, text, entry.shown === 0)?.catch(error => rt.warn('ds-bot: step text from %s not posted: %s', id, error))
+      const parts = entry.shown === entry.texts.length - 1 && lastParts !== undefined ? lastParts : [entry.texts[entry.shown]]
+      const text = parts.map(stripWrittenCalls).filter(Boolean)
+      if (text.length > 0) void rt.roomStepText?.(id, info, text, entry.shown === 0, { local: entry.local === true })
+        ?.catch(error => rt.warn('ds-bot: step text from %s not posted: %s', id, error))
     }
   }
 
@@ -1218,6 +1221,7 @@ export function install(rt) {
         entry.since = event.time ?? Date.now()
         entry.texts = []
         entry.shown = 0
+        entry.local = false
         entry.localProgress = undefined
         entry.step = undefined
         entry.info = undefined
@@ -1546,17 +1550,23 @@ export function install(rt) {
         entry.localProgress = undefined
         const texts = blocks.map(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '' ? block.text : '')
         const fullText = texts.filter(Boolean).join('\n\n').trim()
-        const text = progress === undefined ? fullText
-          : texts.filter((part, index) => part !== '' && progress.get(index) !== part).join('\n\n').trim()
+        const parts = texts.filter((part, index) => part !== '' && progress?.get(index) !== part)
+        const text = parts.join('\n\n').trim()
+        const folder = rt.sessionFolder?.(session)
+        const localParts = entry.local === true && speaksInGroup(id, entry.info)
+          ? parts.map(part => absoluteLinks(part, folder)) : undefined
+        const roomParts = localParts === undefined ? undefined : rt.unseenLocalRoomText?.(id, entry.info, localParts) ?? localParts
+        const reply = roomParts === undefined ? absoluteLinks(text, folder) : roomParts.join('\n\n').trim()
         const called = blocks.some(block => block?.type === 'tool-call')
         const messageUsage = event.data?.usage ?? usageChunk(event.data?.stream)
         if (messageUsage !== undefined) entry.usage = messageUsage
-        if (text !== '' && text !== HANDOFF_ACK) {
-          entry.texts.push(absoluteLinks(text, rt.sessionFolder?.(session)))
-          if (entry.turn !== undefined) showSteps(id, entry, called ? entry.texts.length : entry.texts.length - 1)
+        if (reply !== '' && reply !== HANDOFF_ACK) {
+          entry.texts.push(reply)
+          if (entry.turn !== undefined) showSteps(id, entry, called ? entry.texts.length : entry.texts.length - 1, roomParts)
         }
         entry.lastText = fullText
         entry.lastReplyText = text
+        entry.lastRoomParts = roomParts
         entry.lastCalled = called
         entry.step = called && text !== HANDOFF_ACK ? stripWrittenCalls(text) || undefined : undefined
         break
@@ -1578,7 +1588,8 @@ export function install(rt) {
         const texts = entry.texts.slice(entry.shown)
         const wroteText = entry.texts.length > 0
         const shown = entry.shown > 0 || (info?.retried === true && promisedOpenings.delete(info.exchangeId))
-        const { lastText, lastReplyText, lastCalled } = entry
+        const { lastText, lastReplyText, lastRoomParts, lastCalled } = entry
+        const localRoom = entry.local === true && speaksInGroup(id, info)
         const usage = entry.usage
         const toolCount = entry.toolCount ?? 0
         const workToolCount = entry.workToolCount ?? 0
@@ -1594,6 +1605,7 @@ export function install(rt) {
         entry.info = undefined
         entry.texts = []
         entry.shown = 0
+        entry.local = false
         entry.localProgress = undefined
         entry.step = undefined
         entry.toolCount = 0
@@ -1616,6 +1628,7 @@ export function install(rt) {
         entry.calls = undefined
         entry.lastText = undefined
         entry.lastReplyText = undefined
+        entry.lastRoomParts = undefined
         entry.lastCalled = undefined
         entry.usage = undefined
         if (steerCut || suppressedSubagent) {
@@ -1653,7 +1666,6 @@ export function install(rt) {
             }
           }
         }
-        const held = rt.groupOwners.has(id) ? rt.takeRoomSteps?.(id) ?? '' : ''
         if (switched) {
           rt.dropRoomStepEcho?.(id)
           break
@@ -1700,6 +1712,8 @@ export function install(rt) {
           && toolCount === 0 && lastCalled !== true && info?.role === 'room' && !info.resultRef
           && promisesWork(lastText) && !rt.callsRoomMember?.(id, info, lastText)
         const retry = (wroteCall || promisedOnly) && info?.retried !== true && !(info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))
+        const carryRoomSteps = retry && localRoom && info?.exchangeId !== undefined
+        const held = rt.groupOwners.has(id) && !carryRoomSteps ? rt.takeRoomSteps?.(id) ?? '' : ''
         entry.retrying = retry
         if (retry) {
           const onRetryFailed = (label, error) => {
@@ -1711,9 +1725,10 @@ export function install(rt) {
           }
           if (promisedOnly || held !== '') {
             const pending = promisedOnly ? stripWrittenCalls(lastReplyText ?? '') : ''
-            const opening = rt.withRoomSteps?.(id, held, pending, { keepBatch: true }) ?? (pending || held)
-            if (promisedOnly && (shown || opening !== '')) rememberStopped(promisedOpenings, info.exchangeId)
-            if (opening !== '') void rt.roomStepText?.(id, info, opening, !shown)?.catch(() => {})
+            const opening = carryRoomSteps ? lastRoomParts ?? []
+              : [rt.withRoomSteps?.(id, held, pending, { keepBatch: true }) ?? (pending || held)].filter(Boolean)
+            if (promisedOnly && (shown || opening.length > 0)) rememberStopped(promisedOpenings, info.exchangeId)
+            if (opening.length > 0) void rt.roomStepText?.(id, info, opening, !shown, { local: carryRoomSteps })?.catch(() => {})
           }
           if (promisedOnly) {
             roomWaiters.get(info.exchangeId)?.touch()

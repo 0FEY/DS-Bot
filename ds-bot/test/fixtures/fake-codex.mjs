@@ -275,6 +275,18 @@ function runTurn(thread, turnId, text, effort, images = []) {
     notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
     return
   }
+  if (text.includes('group-repeat-progress')) {
+    if (text.includes('group-repeat-progress-final')) {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: 'I found the build logs.' } })
+    } else {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'repeat', type: 'agentMessage', text: 'Reading the log headers.' } })
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought', type: 'reasoning', content: ['The header explains the failure.'] } })
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: 'The logs show a port conflict.' } })
+    }
+    thread.turn = undefined
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    return
+  }
   if (!textOnly) {
     notice('item/started', { threadId: thread.id, turnId, item: { id: 'i1', type: 'commandExecution', command: 'ls' } })
     notice('item/completed', { threadId: thread.id, turnId, item: { id: 'i1', type: 'commandExecution', exitCode: 0 } })

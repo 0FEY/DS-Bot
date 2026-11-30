@@ -4586,7 +4586,22 @@ export function install(rt) {
     for (const entry of held.values()) clearTimeout(entry.timer)
     held.clear()
   }, 'ds-bot: group step lines')
-  const stepKey = (sessionId, info) => `${info?.exchangeId ?? ''}:${rt.live?.get(sessionId)?.turn ?? ''}`
+  const stepKey = (sessionId, info, local) => local && info?.exchangeId !== undefined
+    ? `local:${info.exchangeId}`
+    : `${info?.exchangeId ?? ''}:${rt.live?.get(sessionId)?.turn ?? ''}`
+  const unseenStepText = (parts, seen, keyOf) => parts.filter(part => {
+    const key = keyOf(part)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+  rt.unseenLocalRoomText = (sessionId, info, parts) => {
+    const member = memberIn(sessionId, info)?.member
+    if (member === undefined) return parts
+    const entry = held.get(sessionId)
+    const seen = entry?.key === stepKey(sessionId, info, true) ? entry.seen : undefined
+    return unseenStepText(parts, new Set(seen), part => stripOwnName(member.name, part))
+  }
   const flushSteps = (sessionId) => {
     const entry = held.get(sessionId)
     if (entry === undefined) return undefined
@@ -4598,24 +4613,26 @@ export function install(rt) {
     entry.posted = text
     return postStep(sessionId, entry.info, text)
   }
-  rt.roomStepText = async (sessionId, info, raw, first) => {
+  rt.roomStepText = async (sessionId, info, raw, first, { local = false } = {}) => {
     const { room, member } = memberIn(sessionId, info) ?? {}
     if (room === undefined) return
-    const text = stripOwnName(member.name, raw)
-    if (isPass(text)) return
+    const parts = (Array.isArray(raw) ? raw : [raw]).map(part => stripOwnName(member.name, part)).filter(text => !isPass(text))
+    if (parts.length === 0) return
     const entry = held.get(sessionId) ?? { last: 0, lines: [] }
     held.set(sessionId, entry)
-    const key = stepKey(sessionId, info)
+    const key = stepKey(sessionId, info, local)
     if (entry.key !== key) {
       entry.key = key
       entry.lastLine = undefined
       entry.posted = undefined
+      entry.seen = undefined
     }
     entry.info = info
-    const line = text.trim()
-    if (line === entry.lastLine) return
-    entry.lastLine = line
-    entry.lines.push(text)
+    const lines = local ? unseenStepText(parts, entry.seen ??= new Set(), part => part)
+      : parts.filter(part => part !== entry.lastLine)
+    if (lines.length === 0) return
+    entry.lastLine = lines.at(-1)
+    entry.lines.push(...lines)
     if ((first && info?.role === 'room') || Date.now() - entry.last >= ROOM_STEP_GAP_MS) return flushSteps(sessionId)
     entry.timer ??= setTimeout(() => void flushSteps(sessionId)?.catch(error => rt.warn('ds-bot: step lines from %s not posted: %s', member.name, error)), entry.last + ROOM_STEP_GAP_MS - Date.now())
   }
