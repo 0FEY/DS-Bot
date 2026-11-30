@@ -356,8 +356,8 @@ export function install(rt) {
   // A provider's model list can change in DSH settings without any event, so a picker
   // that is about to be used asks for a `fresh` one. Entries for models a Bot uses
   // also carry their `reasoning`, so the picker can offer thinking levels.
-  async function catalog({ fresh = false } = {}) {
-    if (!fresh && Date.now() - catalogCache.at < CATALOG_TTL_MS && catalogCache.value.length > 0) return answerable(catalogCache.value)
+  async function catalog({ fresh = false, localReasoning = true } = {}) {
+    if (!fresh && localReasoning && Date.now() - catalogCache.at < CATALOG_TTL_MS && catalogCache.value.length > 0) return answerable(catalogCache.value)
     // The host is gone: the last answer stands, and no service is read again.
     const service = llm()
     if (service === undefined) return answerable(catalogCache.value)
@@ -389,11 +389,11 @@ export function install(rt) {
     // a provider listed with its key again lifts what its missing key blocked.
     rt.unblockBots?.({ keyed: new Set(entries.filter(entry => !entry.needsKey).map(entry => entry.provider)) })
     const used = new Set(Object.values(state.bots ?? {}).flatMap(bot => [bot.model, bot.appliedModel].filter(Boolean)))
-    await Promise.all(entries.filter(entry => used.has(entry.ref)).map(async (entry) => {
+    await Promise.all(entries.filter(entry => used.has(entry.ref) && (localReasoning || !isLocal(entry.ref))).map(async (entry) => {
       const reasoning = await reasoningOf(entry.ref)
       if (reasoning !== undefined) entry.reasoning = reasoning
     }))
-    catalogCache = { at: Date.now(), value: entries }
+    if (localReasoning) catalogCache = { at: Date.now(), value: entries }
     return answerable(entries)
   }
 
@@ -1177,6 +1177,7 @@ export function install(rt) {
     // Work that starts while the host runs can ask whether the host is still there.
     hostClosing: () => llm() === undefined,
     catalog, cachedCatalog: () => answerable(catalogCache.value), cachedDefault: () => pickDefault(catalogCache.value),
+    workspaceModels,
     defaultRef, defaultModel, defaultBotModel, defaultEffort, isUsable, resolveModel, desiredModel, reasoningOf, resolveEffort, desiredEffort,
     sessionModelScope, withSessionModelScope, selectSessionModel, applyModel, selectRoomSession, syncRoomSessions, waitForModel, syncModels, retryModel, reapplyModel, routeRefused, dropCatalog, assembleLlm, forgetSessionModel,
   })

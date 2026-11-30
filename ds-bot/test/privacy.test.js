@@ -565,6 +565,108 @@ test('the others only see the name and role of a private Bot', async (t) => {
   assert.match(own, /Diary \(Notes, .*private, you\) — Keep the diary of the user\./)
 })
 
+test('list_bot_models only shows workspace models and thinking levels from accessible Bots', async (t) => {
+  const { rt, ctx, diary, project, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-opencode'
+  const reasoning = id => ({ efforts: [{ id }], defaultEffort: id })
+  rt.botOf('b').model = `${route}/shared`
+  rt.botOf('b').workDir = project
+  rt.botOf(P).model = `${route}/shared`
+  ctx.llm.listProviders = () => [{ id: 'deepseek' }, { id: route }]
+  ctx.llm.listModels = async provider => provider === route ? [{ id: 'shared' }, { id: 'diary/model' }] : [{ id: 'flash' }]
+  let routeReasoningReads = 0
+  ctx.llm.resolveModelInfo = async provider => {
+    if (provider !== route) return {}
+    routeReasoningReads += 1
+    return { reasoning: reasoning('diary-level') }
+  }
+  rt.isLocalAgentAvailable = () => true
+  const probed = []
+  rt.localAgentWorkspaceModels = (provider, _model, cwd) => {
+    if (provider !== route) return undefined
+    probed.push(cwd)
+    return Promise.resolve(cwd === diary
+      ? [{ id: 'shared', reasoning: reasoning('diary-level') }, { id: 'diary/model' }]
+      : [{ id: 'shared', reasoning: reasoning('project-level') }, { id: 'project/model' }])
+  }
+
+  const others = await tool('list_bot_models', {}, 'a')
+  assert.doesNotMatch(others, /diary\/model|diary-level/)
+  assert.match(others, /deepseek\/flash/)
+  assert.match(others, /local-opencode\/project\/model/)
+  assert.match(others, /local-opencode\/shared.*thinking: project-level/)
+  assert.deepEqual(probed, [project])
+
+  const own = await tool('list_bot_models', {}, P)
+  assert.match(own, /local-opencode\/diary\/model/)
+  assert.match(own, /local-opencode\/shared.*thinking: diary-level/)
+  assert.equal(routeReasoningReads, 0)
+})
+
+test('list_bot_models never falls back to workspace models from the route-wide catalog', async (t) => {
+  const { rt, ctx, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-opencode'
+  rt.botOf(P).model = `${route}/diary/model`
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'diary/model' }]
+  rt.isLocalAgentAvailable = () => true
+  let probed = false
+  rt.localAgentWorkspaceModels = async () => {
+    probed = true
+    throw new Error('diary/model')
+  }
+  const empty = /^No models are configured\./
+  assert.match(await tool('list_bot_models', {}, 'a'), empty)
+  assert.equal(probed, false)
+
+  rt.botOf('b').model = `${route}/shared`
+  assert.match(await tool('list_bot_models', {}, 'a'), empty)
+  assert.equal(probed, true)
+})
+
+test('list_bot_models does not trust live discoveries from a route without workspace probing', async (t) => {
+  const { rt, ctx, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-acp-example'
+  rt.botOf('b').model = `${route}/shared`
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'default' }, { id: 'shared', name: 'Diary shared model' }, { id: 'diary/model' }]
+  ctx.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'diary-level' }] } })
+  rt.isLocalAgentAvailable = () => true
+
+  const result = await tool('list_bot_models', {}, 'a')
+  assert.match(result, /local-acp-example\/default/)
+  assert.match(result, /local-acp-example\/shared/)
+  assert.doesNotMatch(result, /diary/i)
+})
+
+test('list_bot_models discards a workspace that becomes private while its catalog is loading', async (t) => {
+  const { rt, ctx, diary, tool, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const route = 'local-opencode'
+  rt.botOf(P).model = `${route}/diary/model`
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'diary/model' }]
+  rt.isLocalAgentAvailable = () => true
+  const entered = Promise.withResolvers()
+  const probe = Promise.withResolvers()
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    entered.resolve(cwd)
+    return probe.promise
+  }
+
+  const listing = tool('list_bot_models', {}, 'a')
+  try {
+    assert.equal(await entered.promise, diary)
+    await rt.updateBot(P, { private: true })
+  } finally {
+    probe.resolve([{ id: 'diary/model' }])
+  }
+  assert.doesNotMatch(await listing, /diary\/model/)
+})
+
 test('other Bots cannot reach a private Bot through the tools between Bots', async (t) => {
   const { run, stop } = await start()
   t.after(stop)
