@@ -369,10 +369,10 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       rt.renewMemory?.(sessionId)
     },
     switchOnResumeLost: sessionId => rt.isBotSession?.(sessionId) === true && rt.readOnly?.() === undefined,
-    cwdFor: async (sessionId) => {
+    cwdFor: async (sessionId, session) => {
       try {
-        const agent = await rt.resolveAgent(sessionId)
-        return agent.session.header?.cwd ?? rt.workDirOf?.({ botId: rt.selfOf(sessionId), roomId: rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId }) ?? rt.teamFolder?.() ?? tmpdir()
+        session ??= (await rt.resolveAgent(sessionId)).session
+        return rt.sessionFolder?.(session) ?? session.header?.cwd ?? rt.teamFolder?.() ?? tmpdir()
       } catch {
         return rt.teamFolder?.() ?? tmpdir()
       }
@@ -640,6 +640,10 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
 
   // One CLI's models: the first look starts that CLI, later ones read what it said.
   const localAgentModels = route => (registeredRoutes.has(route) ? adapter.probeModels(route) : Promise.resolve([]))
+  const localAgentWorkspaceModels = (route, model, cwd, options) => {
+    if (!registeredRoutes.has(route) || !adapter.specOf(route)?.modelScopedThoughtLevels) return undefined
+    return adapter.modelsInWorkspace(route, model, cwd ?? rt.teamFolder?.() ?? tmpdir(), options)
+  }
 
   async function localAgentsEndpoint(endpoint, body) {
     switch (endpoint) {
@@ -831,8 +835,14 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
   Object.assign(rt, {
     isLocalAgentRoute, isLocalAgentRef, engineOf, engineOfBot, localAgentOf, isLocalAgentSession,
     localAgentCapability,
-    localAgentRoutes: allRoutes, localAgentsEndpoint, localAgentModels,
+    localAgentRoutes: allRoutes, localAgentsEndpoint, localAgentModels, localAgentWorkspaceModels,
+    localAgentSessionCwd: (sessionId, route) => adapter.sessionCwd(sessionId, route),
+    withLocalAgentWorkspaceModels: (...args) => adapter.withWorkspaceModels(...args),
     isLocalAgentAvailable: route => registeredRoutes.has(route),
+    isLocalAgentInstalled(route) {
+      const spec = registeredRoutes.has(route) ? adapter.specOf(route) : undefined
+      return spec !== undefined && findEngineExecutable(spec, findExecutable) !== undefined
+    },
     localAgentSupportsFork,
     ensureLocalAgentForkCapability,
     forkLocalAgentSession: (fromSessionId, toSessionId, options) => adapter.forkSession(fromSessionId, toSessionId, options),
@@ -846,7 +856,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     // answer the context steward when the team has no model of its own.
     localAgentContext: sessionId => adapter.contextOf(String(sessionId)),
     localAgentCompact: (sessionId, signal) => adapter.compact(String(sessionId), signal),
-    localAgentNote: (sessionId, text, signal) => adapter.note(String(sessionId), text, signal),
+    localAgentNote: (sessionId, text, signal, options) => adapter.note(String(sessionId), text, signal, options),
     localAgentAsk: (sessionId, request) => adapter.ask(String(sessionId), request),
     notifyLocalAgentToolsChanged: sessionId => adapter.notifyToolsChanged(sessionId),
     localAgentBadge: (ref) => {
