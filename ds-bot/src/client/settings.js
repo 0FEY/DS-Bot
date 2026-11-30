@@ -473,7 +473,7 @@ function BotsPage({ roster, actions, run }) {
           bot.hidden && !isMainOf(roster, bot.id) ? h('span', { className: 'bt-tag' }, t('Hidden')) : null,
           bot.private === true ? h('span', { className: 'bt-tag' }, t('Private')) : null,
           bot.blocked !== undefined ? h('span', { className: 'bt-tag', 'data-tone': 'warn' }, t('Needs fix')) : null),
-        h('span', { className: 'bt-set-hint bt-set-model' }, modelLine(bot, roster)),
+        h('span', { className: 'bt-set-hint bt-set-bot-model' }, modelLine(bot, roster)),
         h('span', { className: 'bt-chevron' }, h(ChevronRightIcon))))),
     h(KeptPrivateSection, { key: 'kept', roster, actions, run, Section: SetSection, Row: SetRow }),
   ]

@@ -35348,7 +35348,8 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-set-proxy-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-top:.5px solid var(--bt-line)}
 .bt-set-hint.bt-danger,.bt-set-note.bt-danger{color:var(--bt-danger)}
 .bt-set-bot{flex:1;display:flex;align-items:center;gap:10px;min-width:0}
-.bt-set-model{flex:0 1 auto;min-width:0;max-width:40%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bt-set-bot-model{flex:0 1 auto;min-width:0;max-width:40%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bt-set-bot .bt-tag{flex:0 1 auto;min-width:0}
 .bt-browser-note{margin:0;padding:12px 16px;color:var(--bt-ink-2);font-size:12px;line-height:18px}
 .bt-browser-grant{display:flex;align-items:center;gap:12px;padding:12px 16px}
 .bt-browser-grant+.bt-browser-grant{border-top:.5px solid var(--bt-line)}
@@ -72665,7 +72666,7 @@ function BotsPage({ roster, actions, run: run2 }) {
           bot.private === true ? (0, import_react79.createElement)("span", { className: "bt-tag" }, t("Private")) : null,
           bot.blocked !== void 0 ? (0, import_react79.createElement)("span", { className: "bt-tag", "data-tone": "warn" }, t("Needs fix")) : null
         ),
-        (0, import_react79.createElement)("span", { className: "bt-set-hint bt-set-model" }, modelLine(bot, roster)),
+        (0, import_react79.createElement)("span", { className: "bt-set-hint bt-set-bot-model" }, modelLine(bot, roster)),
         (0, import_react79.createElement)("span", { className: "bt-chevron" }, (0, import_react79.createElement)(ChevronRightIcon))
       ))
     ),
