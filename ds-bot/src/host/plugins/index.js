@@ -2731,9 +2731,11 @@ function oversizedConsentMessage(hashError) {
           const restored = cachedBundles.get(bundle.name)
           const allowOversized = Boolean(own(pluginStore().consent, targetId)?.allowOversized)
           const inputs = await targetSecurityInputs(targetId, { activationKind: 'dsh', entry, bundle: restored ?? bundle }, { allowOversized })
+          await killListStore.load()
+          const killed = inputs && inputs.kind === 'dsh' && !inputs.hashError ? killHitForInputs(targetId, inputs) : null
           const fp = inputs && inputs.kind === 'dsh' && !inputs.hashError ? consentFingerprint(inputs) : null
           const consentState = fp ? evaluateConsent(own(pluginStore().consent, targetId), fp).state : null
-          if (fp && consentState === 'granted') await pm.setBundleEnabled(bundle.name, true)
+          if (fp && !killed && consentState === 'granted') await pm.setBundleEnabled(bundle.name, true)
         } catch (reenableError) {
           rt.warn?.('ds-bot: could not re-enable restored plugin %s: %s', bundle.name, reenableError?.message ?? reenableError)
         }
@@ -2974,10 +2976,13 @@ function oversizedConsentMessage(hashError) {
       targetId,
       ...(inputs.packageName ? consentKeysForBundle(inputs.packageName, catalogManager.peek().entries) : []),
     ]
-    if (inputs.packageName && !nativePlugins.has(targetId)) {
+    const directNativeTarget = nativePlugins.has(targetId)
+      || (targetId.startsWith('provider:') && nativePlugins.has(targetId.slice('provider:'.length)))
+    if (inputs.packageName && !directNativeTarget) {
       // `buildPluginsView` folds only `findNativeForPackage(pkgName)` under the
-      // catalog/bundle entry; approving a separately listed native plugin must
-      // never record consent for another native descriptor in the same package.
+      // catalog/bundle entry; approving a separately listed native plugin (by raw
+      // id or `provider:` alias) must never record consent for another native
+      // descriptor in the same package.
       const nativeBacking = findNativeForPackage(inputs.packageName)
       if (nativeBacking && !nativeBacking.slot && nativeBacking.id !== targetId) {
         const nativeInputs = await targetSecurityInputs(

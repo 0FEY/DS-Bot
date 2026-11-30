@@ -2460,10 +2460,76 @@ test('approving a separately listed native plugin does not record consent for th
   assert.equal(rt.plugins.getActiveMount('plugin:ext:first-native'), null)
   assert.equal(rt.plugins.getActiveMount('plugin:ext:second-native'), null)
 
-  // Approving the separately listed second native plugin mounts ONLY the second plugin,
-  // never recording consent for or mounting the first plugin in the same package.
+  // Approving the separately listed second native plugin via its `provider:` alias
+  // must never record consent for or mount the first plugin in the same package.
+  const approvedAlias = await call('plugins-consent', { id: 'provider:ext:second-native' })
+  assert.equal(approvedAlias.ok, true)
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:first-native'), null, 'approving sibling native alias must not mount the first native plugin')
+
+  // Approving the separately listed second native plugin by canonical id mounts ONLY
+  // the second plugin, never recording consent for or mounting the first plugin.
   const approvedSecond = await call('plugins-consent', { id: 'ext:second-native' })
   assert.equal(approvedSecond.ok, true)
   assert.ok(rt.plugins.getActiveMount('plugin:ext:second-native'), 'approved second native plugin mounts')
   assert.equal(rt.plugins.getActiveMount('plugin:ext:first-native'), null, 'approving sibling native plugin must not mount the first native plugin')
+})
+
+test('failed update rollback never re-enables a restored oversized bundle revoked by kill list', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-rollback-kill-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const v = 1\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const fullHash = (await hashPluginTree(pkgDir, { maxFiles: Infinity, maxBytes: Infinity })).hash
+  let killEntries = []
+  const bundles = new Map([
+    ['rollback-big-pkg', { name: 'rollback-big-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+    async updateBundle() {
+      return {
+        result: { application: 'failed', error: { code: 'install-failed', diagnostic: 'registry 500' } },
+        restore: { application: 'applied' },
+      }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'tools:rollback-big', name: 'Rollback Big Tool', kind: 'dsh', install: { packageName: 'rollback-big-pkg', spec: `link:${pkgDir}` } },
+        ],
+        ...(killEntries.length > 0 ? {
+          killList: { schemaVersion: 1, issuedAt: new Date().toISOString(), entries: killEntries },
+        } : {}),
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+
+  const approved = await call('plugins-consent', { id: 'tools:rollback-big' })
+  assert.equal(approved.ok, true)
+  assert.equal(bundles.get('rollback-big-pkg').enabled, true)
+
+  // Revoke the approved oversized build by content hash, refresh catalog, then simulate
+  // a failing update while the bundle was enabled (as if kill landed mid-update).
+  killEntries = [{ id: 'dsh:rollback-big-pkg', contentHashes: [fullHash], reason: 'revoked before rollback' }]
+  await call('plugins-catalog-refresh', {})
+  // Simulate the bundle still being marked enabled right before updateBundle runs.
+  bundles.get('rollback-big-pkg').enabled = true
+
+  const updated = await call('plugins-update', { id: 'tools:rollback-big', version: '2.0.0' })
+  assert.equal(updated.ok, false)
+  assert.equal(bundles.get('rollback-big-pkg').enabled, false, 'failed update rollback must not re-enable a kill-listed oversized bundle')
 })
