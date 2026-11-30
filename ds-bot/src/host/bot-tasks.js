@@ -488,6 +488,7 @@ export function install(rt) {
     rt.forgetSessionParts?.(id)
     rt.forgetSessionTurn?.(id)
     rt.forgetSessionModel?.(id)
+    rt.releaseSession?.(id, { reason: 'task-pruned' })
     return rt.deleteSegmentNotes?.([id])
   }
 
@@ -508,7 +509,30 @@ export function install(rt) {
   const archivesOnSettle = task => task?.origin === 'fg-handoff'
     || (task?.origin === 'bot-handoff' && task.forkedPrefixSessionId !== undefined)
 
+  const MAX_ARCHIVED_TASK_FALLBACK = 2000
   const archivedTaskSessions = new Set()
+  const hasRegistryArchiveList = () => {
+    try {
+      const archived = ctx.workspaceRegistry?.archivedSessionIds
+      return archived !== undefined && archived !== null
+    } catch {
+      return false
+    }
+  }
+  const rememberArchivedTaskSession = (id) => {
+    if (typeof id !== 'string' || id === '') return
+    // On hosts exposing `workspaceRegistry.archivedSessionIds`, `sessionAlreadyArchived()`
+    // reads the registry directly, so skip duplicating IDs into the local fallback Set.
+    if (hasRegistryArchiveList()) return
+    // Fallback for older DSH/mock hosts without `archivedSessionIds`: keep bounded so
+    // long-running processes never grow this Set without limit.
+    archivedTaskSessions.delete(id)
+    archivedTaskSessions.add(id)
+    if (archivedTaskSessions.size > MAX_ARCHIVED_TASK_FALLBACK) {
+      const oldest = archivedTaskSessions.values().next().value
+      if (oldest !== undefined) archivedTaskSessions.delete(oldest)
+    }
+  }
   const unsavedHandoffTasks = new Set()
   const sessionAlreadyArchived = (id) => {
     try {
@@ -653,7 +677,7 @@ export function install(rt) {
             }
             if (!sessionAlreadyArchived(id)) {
               await ctx.workspaceRegistry.archiveSession(id)
-              archivedTaskSessions.add(id)
+              rememberArchivedTaskSession(id)
             }
           } catch (error) {
             if (error?.name !== 'WorkspaceUnknownSessionError' || error.sessionId !== id) {
@@ -664,7 +688,7 @@ export function install(rt) {
               }
               continue
             }
-            archivedTaskSessions.add(id)
+            rememberArchivedTaskSession(id)
           }
           if (!current()) return
           if (!hasSessionOwner(id)) await cleanPrunedSession(id)
@@ -708,10 +732,12 @@ export function install(rt) {
               continue
             }
             await ctx.workspaceRegistry.archiveSession(id)
-            archivedTaskSessions.add(id)
+            rememberArchivedTaskSession(id)
+            rt.releaseSession?.(id, { reason: 'task-archived' })
           } catch (error) {
             if (error?.name === 'WorkspaceUnknownSessionError' && error.sessionId === id) {
-              archivedTaskSessions.add(id)
+              rememberArchivedTaskSession(id)
+              rt.releaseSession?.(id, { reason: 'task-archived' })
               continue
             }
             if (error?.code !== 'schedule/pending') {
@@ -3772,6 +3798,7 @@ export function install(rt) {
   ctx.on?.('agent/disposed', ({ agent }) => {
     if (agent?.id !== undefined) forgetTaskSession(agent.id)
   })
+  rt.onSessionReleased?.(forgetTaskSession)
 
   async function handleTurnEnd(bot, task, reason, failure, said) {
     if (!isActiveTask(task) || settling.has(task.id)) return
