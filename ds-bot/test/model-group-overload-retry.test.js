@@ -19,6 +19,7 @@ async function runGroupTurn(t, {
   failures = 2,
   policyConfig = { mode: 'normal', maxRetries: 1, backoff: fastBackoff },
   group = true,
+  scheduled = false,
   localRoute = false,
   emitOutputBeforeError = false,
   emitToolCallBeforeError = false,
@@ -78,7 +79,7 @@ async function runGroupTurn(t, {
   installModels({
     ctx,
     state: { bots: {} },
-    chatOwners: new Map(),
+    chatOwners: scheduled ? new Map([[sessionId, 'bot-1']]) : new Map(),
     groupOwners: group ? new Map([[sessionId, { roomId: 'room-1', botId: 'bot-1' }]]) : new Map(),
     isBotSession: () => true,
     isLocalAgentRoute: p => localRoute && p === providerId,
@@ -101,7 +102,7 @@ async function runGroupTurn(t, {
       return next()
     }, { prepend: true })
   }
-  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Please answer in group' }], source: { kind: 'user' } }))
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Please answer in group' }], source: { kind: scheduled ? 'schedule' : 'user' } }))
   await agent.whenIdle()
   assert.equal(snapshotCalls, 0, 'production models.js retry path must not call deprecated session.snapshotEvents()')
   const events = originalSnapshotEvents()
@@ -332,4 +333,98 @@ test('local-agent routes, retryPolicy mode=off, and non-group user turns do not 
   })
   assert.deepEqual(nonGroup.ends, ['error'])
   assert.equal(nonGroup.attempts, 1)
+})
+
+test('group turn respects policy.retryableCodes exclusions for the normalized overload code', async (t) => {
+  // The user unchecked SERVER and RATE_LIMIT in the retry editor: DSH's own short retry
+  // declines, and the group overload fallback must not treat that exclusion as exhausted
+  // budget — the turn fails on the first attempt.
+  const excludedServer = await runGroupTurn(t, {
+    code: 'SERVER',
+    message: 'Provider overloaded',
+    failures: 3,
+    policyConfig: { mode: 'normal', maxRetries: 1, backoff: fastBackoff, retryableCodes: ['TIMEOUT', 'TRANSPORT'] },
+  })
+  assert.deepEqual(excludedServer.ends, ['error'])
+  assert.equal(excludedServer.attempts, 1)
+
+  // pi-ai capacity overload normalizes to SERVER, so unchecking SERVER rules it out too.
+  const excludedPiAi = await runGroupTurn(t, {
+    code: 'PI_AI_ERROR',
+    message: 'The servers are currently overloaded, please try again later.',
+    failures: 3,
+    policyConfig: { mode: 'normal', maxRetries: 1, backoff: fastBackoff, retryableCodes: ['TIMEOUT', 'TRANSPORT'] },
+  })
+  assert.deepEqual(excludedPiAi.ends, ['error'])
+  assert.equal(excludedPiAi.attempts, 1)
+
+  // SERVER still checked: the group overload fallback retries exactly as before.
+  const includedServer = await runGroupTurn(t, {
+    code: 'SERVER',
+    message: 'Provider overloaded',
+    failures: 2,
+    policyConfig: { mode: 'normal', maxRetries: 1, backoff: fastBackoff, retryableCodes: ['SERVER', 'TIMEOUT'] },
+  })
+  assert.deepEqual(includedServer.ends, ['completed'])
+  assert.equal(includedServer.attempts, 3)
+})
+
+test('group turn honors Retry-After even when the user set a small llmRetryBackoff.maxDelayMs', async (t) => {
+  // fastBackoff.maxDelayMs is 4ms. Without the GROUP_OVERLOAD_BACKOFF window floor, a 45s
+  // Retry-After exceeds it, retryDelayMs returns undefined, and the overload retry is
+  // silently skipped. With the floor the wait is honored (and abortable).
+  const start = Date.now()
+  const { attempts, ends, warnings } = await runGroupTurn(t, {
+    code: 'PI_AI_ERROR',
+    message: 'servers are currently overloaded',
+    providerRetryAfterMs: 45_000,
+    failures: 5,
+    stopAtAttempt: 1,
+  })
+  assert.deepEqual(ends, ['aborted'])
+  assert.equal(attempts, 1)
+  assert.ok(warnings.some(line => /wait 45000ms/.test(line)), `Retry-After must be honored, got: ${warnings.join('\n')}`)
+  assert.ok(Date.now() - start < 2000, 'abort must interrupt the honored Retry-After wait promptly')
+})
+
+test('a scheduled turn does not retry TRANSPORT/SERVER once the failed request already produced output', async (t) => {
+  // A schedule wake on a Bot chat marks the turn in scheduledTurns; TRANSPORT/SERVER then
+  // get their own bounded retry. Once any attempt of the step emitted output or a tool
+  // call, that retry must not fire: the request would be duplicated.
+  const textPartial = await runGroupTurn(t, {
+    code: 'SERVER',
+    message: 'Provider overloaded',
+    failures: 3,
+    scheduled: true,
+    group: false,
+    emitOutputBeforeError: true,
+    policyConfig: { mode: 'normal', maxRetries: 0, backoff: fastBackoff },
+  })
+  assert.deepEqual(textPartial.ends, ['error'])
+  assert.equal(textPartial.attempts, 1)
+
+  const toolPartial = await runGroupTurn(t, {
+    code: 'TRANSPORT',
+    message: 'Connection reset',
+    failures: 3,
+    scheduled: true,
+    group: false,
+    emitToolCallBeforeError: true,
+    policyConfig: { mode: 'normal', maxRetries: 0, backoff: fastBackoff },
+  })
+  assert.deepEqual(toolPartial.ends, ['error'])
+  assert.equal(toolPartial.attempts, 1)
+})
+
+test('a scheduled turn still retries TRANSPORT/SERVER to recovery when nothing was output', async (t) => {
+  const { attempts, ends } = await runGroupTurn(t, {
+    code: 'SERVER',
+    message: 'Provider overloaded',
+    failures: 2,
+    scheduled: true,
+    group: false,
+    policyConfig: { mode: 'normal', maxRetries: 0, backoff: fastBackoff },
+  })
+  assert.deepEqual(ends, ['completed'])
+  assert.equal(attempts, 3)
 })

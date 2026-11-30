@@ -14,6 +14,7 @@ import { presentedFiles } from '../shared/group-replies.js'
 import { localTeamCall } from './local-agents/engines.js'
 import { reminderText } from './schedules.js'
 import { usageChunk } from './usage.js'
+import { isOverloadFailure, normalizeFailureCode } from './overload.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
 // until it is fixed (`bot.blocked`, for the repair card). Temporary overload codes
@@ -29,27 +30,6 @@ const SIGN_IN_CODES = new Set(['ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT',
 
 // A failed turn's `LlmFailure`, kept to what can be shown and logged. Like DSH's own
 // error row, an AUTH failure loses its message: providers may echo part of the key.
-// DSH maps every HTTP 403 to AUTH, but an upstream also uses 403 for a content audit,
-// and the body says which one it is. A rekey cannot fix an audit, so it keeps its own
-// code; the audit body and request id stay for the card and the diagnostics.
-const CONTENT_POLICY = /content[\s_-]?polic|content[\s_-]?violation|content[\s_-]?filter|内容审计|内容安全|风险规则/i
-// Explicit auth/quota/billing signals (including explicit HTTP/status 401/402/403)
-// always take precedence so non-standard provider errors are never misclassified as
-// transient server overload (#2555).
-const NON_OVERLOAD_INDICATOR = /\b(?:insufficient_quota|quota|billing|unauthorized|invalid[_\s-]?api[_\s-]?key|api[_\s-]?key\s+(?:is\s+)?invalid|authentication\s+fail(?:ed|ure)?|payment\s+required|credit\s+balance|out\s+of\s+(?:quota|balance|credits?)|usage\s+limit\s+exceeded)\b|(?:^(?:401|402|403)(?:\s|:|$)|\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:[\s_-]*code)?\s*[:=(]?\s*|(?:error|code|returned)\s*[:=(]?\s*)(?:401|402|403)(?=$|[\s:,)\]]|\.(?:\s|$)))/i
-const NON_OVERLOAD_STATUSES = new Set([401, 402, 403])
-const NON_OVERLOAD_CODES = new Set([
-  'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL',
-  'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID',
-  'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_MISSING',
-  'CONTENT_POLICY', 'CONTENT_REFUSED', 'INVALID_REQUEST', 'INVALID_CONFIG',
-  'CONTEXT_WINDOW_EXCEEDED',
-])
-const OVERLOAD_STATUSES = new Set([503, 529])
-const OVERLOAD_PROVIDER_CODES = new Set(['overloaded_error', 'service_unavailable'])
-// Narrow text matching to explicit capacity/overload phrases, provider error
-// codes, or HTTP/status-prefixed 503/529 (never bare 503 inside paths/ids such as 503/model.json).
-const OVERLOAD_MESSAGE = /\b(?:overloaded_error|service_unavailable|service\s+(?:is\s+)?(?:temporarily\s+)?unavailable|overloaded|at\s+capacity|server(?:s)?\s+(?:is|are)\s+(?:currently\s+)?busy|high\s+demand|temporarily\s+overloaded)\b|(?:^(?:503|529)(?:\s|:|$)|\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:[\s_-]*code)?\s*[:=(]?\s*|(?:error|code|returned)\s*[:=(]?\s*)(?:503|529)(?=$|[\s:,)\]]|\.(?:\s|$)))/i
 const REQUEST_ID = /(?:request[-_ ]?id|x-request-id)["'\s:=]+([A-Za-z0-9._:-]{6,})/i
 
 const requestIdOf = (message) => {
@@ -57,39 +37,9 @@ const requestIdOf = (message) => {
   return found === null ? undefined : found[1].replace(/[.,;:)+]+$/, '')
 }
 
-/**
- * Whether an error/failure represents a temporary provider capacity/overload
- * condition, prioritizing structured HTTP status (503/529) and provider error
- * codes while giving explicit auth/quota/billing indicators precedence.
- */
-export function isOverloadFailure(error) {
-  if (error == null || typeof error !== 'object') return false
-  const rawCode = typeof error.code === 'string' ? error.code : ''
-  const status = typeof error.status === 'number' ? error.status : undefined
-  const raw = typeof error.message === 'string' ? error.message.trim() : ''
-  if (NON_OVERLOAD_CODES.has(rawCode) || (status !== undefined && NON_OVERLOAD_STATUSES.has(status))) return false
-  if (raw !== '' && NON_OVERLOAD_INDICATOR.test(raw)) return false
-  if (rawCode === 'LOCAL_AGENT_BUSY') return true
-  if (status !== undefined && OVERLOAD_STATUSES.has(status)) return true
-  for (const field of [error.providerCode, error.errorCode, error.type]) {
-    if (typeof field === 'string' && OVERLOAD_PROVIDER_CODES.has(field.trim().toLowerCase())) return true
-  }
-  return raw !== '' && OVERLOAD_MESSAGE.test(raw)
-}
-
-/**
- * Normalize a raw failure code across turn and retry paths: 403 content audits
- * become CONTENT_POLICY, pi-ai overload becomes SERVER, and local-agent
- * capacity overload becomes non-blocking LOCAL_AGENT_BUSY.
- */
-export function normalizeFailureCode(error) {
-  const rawCode = typeof error?.code === 'string' && error.code !== '' ? error.code : 'UNKNOWN'
-  const raw = typeof error?.message === 'string' ? error.message.trim() : ''
-  if (rawCode === 'AUTH' && error?.status === 403 && CONTENT_POLICY.test(raw)) return 'CONTENT_POLICY'
-  if (rawCode === 'PI_AI_ERROR' && isOverloadFailure(error)) return 'SERVER'
-  if (rawCode === 'LOCAL_AGENT_ERROR' && isOverloadFailure(error)) return 'LOCAL_AGENT_BUSY'
-  return rawCode
-}
+// Re-exported for the turn pipeline's existing importers (models.js, tests); the
+// implementations live in `overload.js`, which the local-agent adapter uses too.
+export { isOverloadFailure, normalizeFailureCode }
 
 export function turnFailure(error) {
   const raw = typeof error?.message === 'string' ? error.message.trim() : ''

@@ -3,7 +3,7 @@
 // and, when the user asks, reinstall it through DSH's plugin manager. A new version
 // runs from the next DSH start. A linked or local checkout is never offered one.
 import { randomBytes } from 'node:crypto'
-import { existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { existsSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { replaceFile } from './files.js'
@@ -135,14 +135,26 @@ async function loadDshModule(ctx, specifier) {
   }
 }
 
+// An existing manifest/lockfile keeps its own permission mode when overwritten: a
+// shared POSIX profile often carries 0o644, and silently tightening it to 0o600 on
+// every rollback write can break other accounts that share the profile.
+function existingMode(filePath) {
+  try {
+    return existsSync(filePath) ? (statSync(filePath).mode & 0o777) : 0o600
+  } catch {
+    return 0o600
+  }
+}
+
 async function writeFileAtomically(filePath, content, atomic) {
+  const mode = existingMode(filePath)
   if (typeof atomic?.writeFileAtomic === 'function') {
-    await atomic.writeFileAtomic(filePath, content, { mode: 0o600 })
+    await atomic.writeFileAtomic(filePath, content, { mode })
     return
   }
   const temp = `${filePath}.${randomBytes(6).toString('hex')}.tmp`
   try {
-    await writeFile(temp, content, { mode: 0o600, flag: 'wx' })
+    await writeFile(temp, content, { mode, flag: 'wx' })
     await replaceFile(temp, filePath)
   } catch (error) {
     await rm(temp, { force: true }).catch(() => {})
@@ -323,6 +335,9 @@ export function install(rt) {
   // Where the newest version was found, and the spec that installs it.
   let target = null
   let checking = null
+  // The in-flight update/rollback promise: stopping DSH aborts the running pnpm, but
+  // the rollback repair that follows must finish rather than die with the host.
+  let inFlight = null
 
   // A remove-and-install update under hot reload drops this host with its bundle;
   // a note in the data folder carries the result to the start that follows it.
@@ -492,9 +507,13 @@ export function install(rt) {
         chosen.spec,
         ...(chosen.registry ? ['--save-exact', `--registry=${chosen.registry}`] : []),
       ]
+      // The profile's configured package manager wins; without one the plugin
+      // manager's own configured pnpm command beats a bare 'pnpm', which a host that
+      // relies on the configured path does not have on PATH.
+      const managerPnpm = typeof manager()?.pnpmCommand === 'string' && manager().pnpmCommand.trim() !== '' ? manager().pnpmCommand.trim() : undefined
       const baseOptions = {
         execution: 'service',
-        ...(profile.packageManager ?? { command: 'pnpm' }),
+        ...(profile.packageManager ?? { command: managerPnpm ?? 'pnpm' }),
         outputBytes: 16_384,
       }
       const runOptions = {
@@ -516,7 +535,9 @@ export function install(rt) {
         const pkgDir = join(profile.dir, 'node_modules', PKG.name)
         if (existsSync(pkgDir)) {
           try {
-            await rm(pkgDir, { recursive: true, force: true })
+            // Windows file handles from an antivirus or the just-killed pnpm child
+            // release with a delay; plain rm fails the first time they are still held.
+            await rm(pkgDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
           } catch (error) {
             note('ds-bot: rollback could not remove corrupted node_modules/%s before repair: %s', PKG.name, error?.message ?? error)
           }
@@ -631,7 +652,7 @@ export function install(rt) {
       return { application: 'restart-required', version: chosen.version }
     }
 
-    void Promise.resolve(service.installBundle(chosen.spec, options))
+    inFlight = Promise.resolve(service.installBundle(chosen.spec, options))
       .then(async (result) => {
         if (result?.error?.code !== 'already-installed') return result
         return upgradeInPlace()
@@ -646,6 +667,7 @@ export function install(rt) {
         note('ds-bot: update to %s failed: %s', chosen.spec, error?.message ?? error)
         Object.assign(status, { phase: 'failed', error: String(error?.message ?? error).slice(0, 600) })
       })
+      .finally(() => { inFlight = null })
     return view()
   }
 
@@ -653,9 +675,27 @@ export function install(rt) {
     const timer = enabled ? setTimeout(() => { void check() }, STARTUP_DELAY_MS) : null
     // A pending first check never keeps the process alive.
     timer?.unref?.()
-    return () => {
+    return async () => {
       if (timer !== null) clearTimeout(timer)
       lifetime.abort()
+      // Disposal of the host must not kill a rollback mid-repair: the launcher that
+      // exits after disposal would leave node_modules without the plugin. Wait for
+      // the update chain to settle, bounded so a hung repair cannot hang shutdown.
+      const pending = inFlight
+      if (pending !== null) {
+        let timeout
+        try {
+          await Promise.race([
+            pending.catch(() => {}),
+            new Promise((resolve) => {
+              timeout = setTimeout(resolve, ROLLBACK_REPAIR_TIMEOUT_MS + 10_000)
+              timeout.unref?.()
+            }),
+          ])
+        } catch { /* draining never blocks disposal with an error */ } finally {
+          if (timeout !== undefined) clearTimeout(timeout)
+        }
+      }
     }
   }, 'ds-bot: update check')
 

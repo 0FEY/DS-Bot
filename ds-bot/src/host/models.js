@@ -266,7 +266,8 @@ export function install(rt) {
     const scheduled = signal === undefined ? undefined : scheduledTurns.get(signal)
     if (scheduled !== undefined && decided === undefined && !signal.aborted && policy?.mode !== 'always'
       && (code === 'TRANSPORT' || code === 'SERVER') && scheduled.retries < SCHEDULED_REQUEST_RETRIES
-      && totalRetries.count < ALWAYS_RETRY_MAX) {
+      && totalRetries.count < ALWAYS_RETRY_MAX
+      && !hadOutputBeforeNext && !stepProducedOutput(agent, turn, step)) {
       const delay = retryDelayMs(policy, failure, scheduled.retries + 1, rt.config?.llmRetryBackoff, Math.random)
       if (delay === undefined) return undefined
       scheduled.retries += 1
@@ -281,10 +282,25 @@ export function install(rt) {
       && rt.groupOwners?.has(agent.id) && !rt.isLocalAgentRoute?.(payload.provider)
       && policy?.mode === 'normal' && (policy.maxRetries ?? 1) > 0
       && GROUP_OVERLOAD_CODES.has(code) && totalRetries.count < ALWAYS_RETRY_MAX
+      // A user who unchecks the normalized code (pi-ai overload maps to SERVER, so
+      // unchecking SERVER rules it out too) excludes it from DSH's own short retry;
+      // the group fallback must not treat that exclusion as budget exhaustion.
+      && (!Array.isArray(policy.retryableCodes) || policy.retryableCodes.includes(code))
       && !hadOutputBeforeNext && !stepProducedOutput(agent, turn, step)) {
       const retries = stepBudget(groupRetries, agent, turn, step)
       if (retries.count < GROUP_OVERLOAD_RETRIES) {
-        const delay = retryDelayMs(policy, failure, retries.count + 1, rt.config?.llmRetryBackoff ?? GROUP_OVERLOAD_BACKOFF, Math.random)
+        // The retry count is bounded, so a user's small llmRetryBackoff pacing stays
+        // honored; but its small maxDelayMs must not cap the Retry-After window —
+        // providerAfter > maxDelayMs makes retryDelayMs return undefined and the group
+        // overload retry would be silently skipped. The window is the long backstop
+        // this fallback exists for, so it never shrinks below GROUP_OVERLOAD_BACKOFF's.
+        const hostBackoff = rt.config?.llmRetryBackoff
+        const backoff = hostBackoff === undefined ? GROUP_OVERLOAD_BACKOFF : {
+          ...GROUP_OVERLOAD_BACKOFF,
+          ...hostBackoff,
+          maxDelayMs: Math.max(hostBackoff.maxDelayMs ?? 0, GROUP_OVERLOAD_BACKOFF.maxDelayMs),
+        }
+        const delay = retryDelayMs(policy, failure, retries.count + 1, backoff, Math.random)
         if (delay === undefined) return undefined
         retries.count += 1
         totalRetries.count += 1

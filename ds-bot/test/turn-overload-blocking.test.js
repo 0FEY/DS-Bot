@@ -149,3 +149,109 @@ test('a Bot turn ending with LOCAL_AGENT_BUSY or overload LOCAL_AGENT_ERROR does
   })
   assert.equal(bot.blocked?.code, 'LOCAL_AGENT_QUOTA')
 })
+
+test('isOverloadFailure reads nested upstream error bodies (error.error.type / error.error.code)', () => {
+  assert.equal(isOverloadFailure({ code: 'LOCAL_AGENT_ERROR', error: { type: 'overloaded_error' } }), true)
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', error: { type: 'service_unavailable' } }), true)
+  assert.equal(isOverloadFailure({ code: 'LOCAL_AGENT_ERROR', error: { code: 'overloaded_error' } }), true)
+  assert.equal(isOverloadFailure({ code: 'PI_AI_ERROR', error: { code: 'service_unavailable', type: 'other' }, message: 'Upstream failure' }), true)
+  assert.equal(
+    normalizeFailureCode({ code: 'LOCAL_AGENT_ERROR', message: 'Upstream error', error: { type: 'overloaded_error' } }),
+    'LOCAL_AGENT_BUSY',
+  )
+  // A nested non-overload body or explicit quota still takes no overload path.
+  assert.equal(isOverloadFailure({ code: 'LOCAL_AGENT_ERROR', error: { type: 'invalid_request_error' } }), false)
+  assert.equal(isOverloadFailure({ code: 'LOCAL_AGENT_ERROR', message: 'quota exceeded', error: { type: 'overloaded_error' } }), false)
+})
+
+test('wakeFailedTurnInbox normalizes raw codes: capacity LOCAL_AGENT_ERROR wakes queued input, true blocking codes do not (#2555)', async (t) => {
+  const listeners = new Map()
+  const ctx = {
+    fiber: { uid: 1 },
+    logger: { warn() {}, info() {} },
+    on(name, listener) {
+      listeners.set(name, [...(listeners.get(name) ?? []), listener])
+      return () => {}
+    },
+    get: () => undefined,
+    effect() {},
+    emit(name, payload) {
+      for (const listener of listeners.get(name) ?? []) {
+        if (listener.length < 2) listener(payload)
+      }
+    },
+  }
+  const bot = { id: 'b1', sessionId: 's1', name: 'Codex' }
+  const rt = {
+    ctx,
+    config: {},
+    state: { bots: { b1: bot }, rooms: {}, switching: {} },
+    chatOwners: new Map([['s1', 'b1']]),
+    taskOwners: new Map(),
+    groupOwners: new Map(),
+    roomOwners: new Map(),
+    readOnly: () => undefined,
+    isBotSession: id => id === 's1',
+    botOf: id => (id === 'b1' ? bot : undefined),
+    warn: () => {},
+    live: new Map(),
+    contextRuntime: { isLocal: () => false, measure: () => ({}), linesForSession: async () => undefined, lowerPartBase() {} },
+  }
+  const { install } = await import('../src/host/parts.js')
+  install(rt)
+  t.after(() => { ctx.fiber.uid = null })
+
+  const sent = []
+  const inboxMessage = { id: 'm1', content: [{ type: 'text', text: 'queued question' }], source: { kind: 'user' } }
+  let inbox
+  let events
+  const agent = {
+    id: 's1',
+    status: 'idle',
+    inbox,
+    session: {
+      get seq() { return events.length },
+      eventAt: seq => events[seq],
+    },
+    send(message, target, wake) {
+      sent.push({ message, target, wake })
+    },
+  }
+
+  const emitTurnEnd = (error) => {
+    events = [{ type: 'turn/end', data: { reason: { kind: 'error', error } } }]
+    inbox = {
+      nextTurn: [inboxMessage],
+      nextStep: [],
+      prepend() {},
+      remove() { return true },
+    }
+    agent.inbox = inbox
+    ctx.emit('agent/status', { agent, status: 'idle' })
+  }
+  const flush = async () => { for (let i = 0; i < 10; i += 1) await Promise.resolve() }
+
+  // Capacity overload written as raw LOCAL_AGENT_ERROR is normalized to LOCAL_AGENT_BUSY:
+  // the queued inbox message is re-sent with wake enabled, exactly like an explicit busy.
+  emitTurnEnd({ code: 'LOCAL_AGENT_ERROR', message: 'Selected model is at capacity. Please try a different model.' })
+  await flush()
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].message, inboxMessage)
+  assert.equal(sent[0].target, 'next-turn')
+  assert.equal(sent[0].wake, true)
+
+  // An explicit LOCAL_AGENT_BUSY does not block either.
+  emitTurnEnd({ code: 'LOCAL_AGENT_BUSY', message: 'the local agent is in the middle of a turn' })
+  await flush()
+  assert.equal(sent.length, 2)
+
+  // A genuine non-overload LOCAL_AGENT_ERROR keeps blocking: nothing is woken.
+  emitTurnEnd({ code: 'LOCAL_AGENT_ERROR', message: 'Unexpected binary crash' })
+  await flush()
+  assert.equal(sent.length, 2)
+
+  // Real quota (LOCAL_AGENT_QUOTA) keeps blocking too.
+  emitTurnEnd({ code: 'LOCAL_AGENT_QUOTA', message: 'usage limit exceeded' })
+  await flush()
+  assert.equal(sent.length, 2)
+})

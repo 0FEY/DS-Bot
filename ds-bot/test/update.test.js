@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
@@ -9,8 +9,8 @@ const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url),
 const flush = async () => { for (let index = 0; index < 14; index += 1) await Promise.resolve() }
 // Longer chains than `flush` covers: wait until the update leaves 'installing', yielding
 // to I/O callbacks so async atomic rollback writes and repairs always settle.
-const settle = async (rt) => {
-  for (let index = 0; index < 200 && (await rt.updateCheck()).phase === 'installing'; index += 1) {
+const settle = async (rt, tries = 200) => {
+  for (let index = 0; index < tries && (await rt.updateCheck()).phase === 'installing'; index += 1) {
     await new Promise(resolve => setTimeout(resolve, 5))
   }
 }
@@ -45,7 +45,7 @@ test('startup update checks wait 90 seconds, but manual checks run immediately',
 })
 
 // The update module alone, on a stub plugin manager and a scripted fetch.
-function start({ source, registries, answers = {}, result = { application: 'restart-required' }, remove = { application: 'applied' }, enable = { application: 'applied', changed: true }, config = {}, profileDir, profile, loader, runPluginCommand, home }) {
+function start({ source, registries, answers = {}, result = { application: 'restart-required' }, remove = { application: 'applied' }, enable = { application: 'applied', changed: true }, config = {}, profileDir, profile, loader, runPluginCommand, home, pnpmCommand }) {
   const fetched = []
   const installs = []
   const removes = []
@@ -60,6 +60,7 @@ function start({ source, registries, answers = {}, result = { application: 'rest
     return { ok: true, status: 200, json: async () => answer }
   }
   const pluginManager = {
+    ...(typeof pnpmCommand === 'string' ? { pnpmCommand } : {}),
     listBundles: async () => [{ name: 'other', source: 'other@^1.0.0' }, ...(source === undefined ? [] : [{ name: PKG.name, source }])],
     registries: async () => registries ?? { registry: null, fallbackRegistries: ['https://registry.npmmirror.com/'], resolved: 'https://registry.npmjs.org/' },
     installBundle: async (spec, options) => { installs.push([spec, options]); return typeof result === 'function' ? result(installs.length) : result },
@@ -1223,4 +1224,173 @@ test('no-lockfile rollback pins npm alias targets to exact oldVersion and restor
     rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   }
+})
+
+test('a missing profile.packageManager falls back to the plugin manager\'s configured pnpm command', async () => {
+  const home = newHome()
+  const profileDir = newProfile()
+  const runs = []
+  const { rt } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateRegistry: 'https://registry.example' },
+    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+    result: { error: { code: 'already-installed' } },
+    profile: { name: 'desktop', dir: profileDir, installAnchor: join(profileDir, 'anchor.json'), cwd: profileDir },
+    pnpmCommand: '/configured/bin/pnpm',
+    runPluginCommand: async (_context, args, options) => {
+      runs.push({ args, options })
+      return { exitCode: 0, output: '', truncated: false, logPath: '' }
+    },
+    home,
+  })
+  await rt.updateCheck()
+  rt.updateStart()
+  await settle(rt)
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0].options.command, '/configured/bin/pnpm')
+  assert.equal((await rt.updateCheck()).phase, 'installed')
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('disposal waits for the in-flight update rollback to finish instead of killing it mid-repair', async () => {
+  const home = newHome()
+  const profileDir = newProfile()
+  const installedDir = join(profileDir, 'node_modules', PKG.name)
+  const installedManifest = join(installedDir, 'package.json')
+  mkdirSync(installedDir, { recursive: true })
+  writeFileSync(installedManifest, JSON.stringify({ name: PKG.name, version: PKG.version, main: 'index.js' }))
+  writeFileSync(join(installedDir, 'index.js'), 'export default {}\n')
+  const calls = []
+  let releaseAdd
+  let releaseRepair
+  const { rt, dispose } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateRegistry: 'https://registry.example' },
+    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+    result: { error: { code: 'already-installed' } },
+    profileDir,
+    runPluginCommand: async (_context, args, options) => {
+      calls.push(args)
+      if (calls.length === 1) {
+        writeFileSync(installedManifest, JSON.stringify({ name: PKG.name, version: '9.0.0', main: 'index.js' }))
+        options.signal.addEventListener('abort', () => releaseAdd?.(), { once: true })
+        await new Promise((resolve) => { releaseAdd = resolve })
+        return { exitCode: 1, output: 'cancelled', truncated: false, logPath: '' }
+      }
+      // The rollback repair is fresh-signal and never aborts with the host; hold it
+      // until the test releases it, so disposal can be proven to drain it.
+      await new Promise((resolve) => { releaseRepair = resolve })
+      mkdirSync(installedDir, { recursive: true })
+      writeFileSync(installedManifest, JSON.stringify({ name: PKG.name, version: PKG.version, main: 'index.js' }))
+      writeFileSync(join(installedDir, 'index.js'), 'export default {}\n')
+      return { exitCode: 0, output: '', truncated: false, logPath: '' }
+    },
+    home,
+  })
+  await rt.updateCheck()
+  rt.updateStart()
+  await flush()
+  // Simulate DSH stopping while the add is still downloading: dispose aborts the run,
+  // but must then wait for the rollback chain instead of settling at once.
+  const disposing = dispose()
+  let settled = false
+  void Promise.resolve(disposing).then(() => { settled = true })
+  releaseAdd?.()
+  await settle(rt)
+  for (let index = 0; index < 20; index += 1) await new Promise(resolve => setTimeout(resolve, 2))
+  assert.equal(calls.length, 2, 'the rollback repair started')
+  assert.equal(settled, false, 'disposal must wait while the rollback repair runs')
+  releaseRepair?.()
+  await disposing
+  assert.equal(settled, true, 'disposal settles once the rollback finishes')
+  const view = await rt.updateCheck()
+  assert.equal(view.phase, 'failed')
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('rollback restore preserves the existing manifest file mode instead of forcing 0o600', { skip: process.platform === 'win32' }, async () => {
+  const home = newHome()
+  const profileDir = newProfile()
+  const manifestPath = join(profileDir, 'package.json')
+  const lockPath = join(profileDir, 'pnpm-lock.yaml')
+  chmodSync(manifestPath, 0o640)
+  chmodSync(lockPath, 0o640)
+  const beforeManifest = readFileSync(manifestPath, 'utf8')
+  const { rt } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateRegistry: 'https://registry.example' },
+    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+    result: { error: { code: 'already-installed' } },
+    profileDir,
+    runPluginCommand: async () => {
+      // Mutate the manifest the way a partial pnpm run does (rewrite keeps its mode),
+      // then fail so rollback restores it through writeFileAtomically.
+      writeFileSync(manifestPath, JSON.stringify({ name: 'dsh-profile', dependencies: { [PKG.name]: '9.0.0' } }))
+      return { exitCode: 1, output: 'failed mid-install', truncated: false, logPath: '' }
+    },
+    home,
+  })
+  await rt.updateCheck()
+  rt.updateStart()
+  await settle(rt)
+  assert.equal(readFileSync(manifestPath, 'utf8'), beforeManifest)
+  assert.equal((statSync(manifestPath).mode & 0o777).toString(8), '640', 'restored manifest keeps the original mode')
+  assert.equal((statSync(lockPath).mode & 0o777).toString(8), '640', 'restored lockfile keeps the original mode')
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('the real withFileLock path serializes the upgrade around real pnpm child processes', async () => {
+  const home = newHome()
+  const profileDir = newProfile()
+  const fakePnpmScript = join(profileDir, 'fake-pnpm.mjs')
+  const lockLog = join(profileDir, 'lock-log.txt')
+  writeFileSync(fakePnpmScript, `import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+// The real file lock must be held around this child: the lock file is a sibling of package.json.
+appendFileSync(${JSON.stringify(lockLog)}, 'lock-held:' + existsSync(join(process.cwd(), 'package.json.lock')) + '\\n')
+if (process.argv[2] !== 'add') process.exit(1)
+const spec = process.argv[3] ?? ''
+const match = /ds-bot@([\\d.]+)/.exec(spec)
+if (!match) process.exit(1)
+const dir = join(process.cwd(), 'node_modules', 'ds-bot')
+mkdirSync(dir, { recursive: true })
+writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'ds-bot', version: match[1], main: 'index.js', dsh: { bundle: { patch: './cordis.patch.yml' } } }))
+writeFileSync(join(dir, 'cordis.patch.yml'), '[]\\n')
+writeFileSync(join(dir, 'index.js'), 'export default {}\\n')
+process.exit(0)
+`)
+  const fakePnpm = join(profileDir, 'fake-pnpm.sh')
+  writeFileSync(fakePnpm, `#!/bin/sh
+exec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakePnpmScript)} "$@"
+`)
+  chmodSync(fakePnpm, 0o755)
+  // No loader, no custom runner: loadDshModule falls back to direct imports of the real
+  // dsh-plugin-manager operations and dsh-atomic-write, so withFileLock and the pnpm
+  // child-process plumbing run for real against the fake pnpm binary. The configured
+  // pnpmCommand reaches the runner through the plugin-manager fallback.
+  const { rt } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateRegistry: 'https://registry.example' },
+    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+    result: { error: { code: 'already-installed' } },
+    profile: { name: 'desktop', dir: profileDir, installAnchor: join(profileDir, 'anchor.json'), cwd: profileDir },
+    pnpmCommand: fakePnpm,
+    home,
+  })
+  await rt.updateCheck()
+  rt.updateStart()
+  // Real child-process startup takes ~600ms alone, and parallel test files stretch it further.
+  await settle(rt, 2000)
+  const view = await rt.updateCheck()
+  assert.equal(view.phase, 'installed', view.error ?? '')
+  // The fake pnpm ran under the real file lock and wrote the upgraded package; the
+  // lock file itself is released afterwards.
+  assert.equal(JSON.parse(readFileSync(join(profileDir, 'node_modules', PKG.name, 'package.json'), 'utf8')).version, '9.0.0')
+  assert.match(readFileSync(lockLog, 'utf8'), /lock-held:true/, 'the pnpm child runs inside the real withFileLock')
+  assert.equal(existsSync(join(profileDir, 'package.json.lock')), false)
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
 })
