@@ -2461,12 +2461,83 @@ test('approving a separately listed native plugin does not record consent for th
   assert.equal(rt.plugins.getActiveMount('plugin:ext:second-native'), null)
 
   // Approving the separately listed second native plugin via its `provider:` alias
-  // mounts ONLY the second plugin and never records consent for or mounts the first
-  // plugin in the same package.
+  // mounts ONLY the second plugin, enables the backing bundle (and keeps it enabled
+  // across subsequent reconciliation), and never records consent for or mounts the
+  // first plugin in the same package.
   const approvedAlias = await call('plugins-consent', { id: 'provider:ext:second-native' })
   assert.equal(approvedAlias.ok, true)
+  assert.equal(bundles.get('multi-native-pkg').enabled, true, 'backing bundle stays enabled after direct oversized native approval')
   assert.ok(rt.plugins.getActiveMount('plugin:ext:second-native'), 'approving sibling native via provider: alias mounts it')
   assert.equal(rt.plugins.getActiveMount('plugin:ext:first-native'), null, 'approving sibling native alias must not mount the first native plugin')
+
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('multi-native-pkg').enabled, true, 'bundle reconciliation honors direct native oversized approval instead of disabling the bundle')
+  assert.ok(rt.plugins.getActiveMount('plugin:ext:second-native'))
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:first-native'), null)
+})
+
+test('approving a native plugin cannot enable a shared oversized bundle when a sibling native id is revoked', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-revoked-sibling-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const ok = true\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['revoked-sibling-pkg', { name: 'revoked-sibling-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'tools:revoked-sibling', name: 'Revoked Sibling Tool', kind: 'dsh', install: { packageName: 'revoked-sibling-pkg', spec: `link:${pkgDir}` } },
+        ],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: [{ id: 'ext:revoked-first', reason: 'sibling revoked' }],
+        },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:revoked-first',
+    name: 'Revoked First',
+    packageName: 'revoked-sibling-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:healthy-second',
+    name: 'Healthy Second',
+    packageName: 'revoked-sibling-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('revoked-sibling-pkg').enabled, false)
+
+  const directApproved = await call('plugins-consent', { id: 'ext:healthy-second' })
+  assert.equal(directApproved.ok, false, 'direct native approval must refuse when a sibling native id in the shared package is killed')
+  assert.match(directApproved.error.message, /kill list/i)
+  assert.equal(bundles.get('revoked-sibling-pkg').enabled, false)
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:healthy-second'), null)
+
+  const aliasApproved = await call('plugins-consent', { id: 'provider:ext:healthy-second' })
+  assert.equal(aliasApproved.ok, false, 'provider: alias approval must refuse when a sibling native id in the shared package is killed')
+  assert.match(aliasApproved.error.message, /kill list/i)
+  assert.equal(bundles.get('revoked-sibling-pkg').enabled, false)
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:healthy-second'), null)
 })
 
 test('failed update rollback never re-enables a restored oversized bundle revoked by kill list', async (t) => {

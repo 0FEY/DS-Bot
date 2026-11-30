@@ -731,9 +731,9 @@ export function install(rt) {
   }
 
   // Synchronous kill-list evaluation of pre-computed inputs. Matches the activation
-  // target id, its resolved canonical native id (whether addressed directly, via a
-  // `provider:` alias, via a catalog id, or via a `dsh:<package>` id), and the
-  // underlying `dsh:<package>` id so a kill can name any spelling.
+  // target id, its resolved canonical native id, all native ids backed by the same
+  // shared package (since enabling the bundle loads the package for all of them),
+  // and the underlying `dsh:<package>` id so a kill can name any spelling.
   function killHitForInputs(targetId, inputs) {
     if (!inputs || inputs.kind === 'builtin') return null
     const ids = [targetId]
@@ -742,7 +742,12 @@ export function install(rt) {
       const canonical = targetId.slice('provider:'.length)
       if (canonical && nativePlugins.has(canonical) && !ids.includes(canonical)) ids.push(canonical)
     }
-    if (inputs.packageName && !ids.includes(`dsh:${inputs.packageName}`)) ids.push(`dsh:${inputs.packageName}`)
+    if (inputs.packageName) {
+      if (!ids.includes(`dsh:${inputs.packageName}`)) ids.push(`dsh:${inputs.packageName}`)
+      for (const nativeId of nativeIdsForPackage(inputs.packageName)) {
+        if (!ids.includes(nativeId)) ids.push(nativeId)
+      }
+    }
     for (const id of ids) {
       const hit = killListStore.evaluate({ id, version: inputs.version ?? null, contentHash: inputs.contentHash ?? null })
       if (hit) return hit
@@ -1012,6 +1017,15 @@ function oversizedConsentMessage(hashError) {
       if (desc.packageName === packageName) return desc
     }
     return null
+  }
+
+  function nativeIdsForPackage(packageName) {
+    if (!packageName) return []
+    const ids = []
+    for (const desc of nativePlugins.values()) {
+      if (desc.packageName === packageName && !ids.includes(desc.id)) ids.push(desc.id)
+    }
+    return ids
   }
 
   // Resolve what implementation a slot target currently maps to so fast-path reuse only
@@ -1491,6 +1505,9 @@ function oversizedConsentMessage(hashError) {
       const names = [entry.install?.packageName, entry.packageName, ...(entry.install?.aliases ?? [])].filter(Boolean)
       if (names.includes(pkg)) keys.push(entry.id)
     }
+    for (const nativeId of nativeIdsForPackage(pkg)) {
+      if (!keys.includes(nativeId)) keys.push(nativeId)
+    }
     keys.push(`dsh:${pkg}`)
     return keys
   }
@@ -1647,9 +1664,10 @@ function oversizedConsentMessage(hashError) {
       }
 
       // Bytes are consented (or never consented yet). Clear any prior blocked security
-      // status across all keys for this bundle regardless of which code path enabled it,
-      // while leaving unrelated restart or activation errors untouched.
-      clearBlockedStatusForKeys(keys)
+      // status across non-native keys and consented native keys for this bundle, while
+      // leaving unconsented sibling native cards and unrelated restart/activation errors untouched.
+      const keysToClear = keys.filter(k => !nativePlugins.has(k) || states.some(s => s.key === k && s.state === 'granted'))
+      clearBlockedStatusForKeys(keysToClear)
       const bareKey = `dsh:${bundle.name}`
       const bareState = states.find(s => s.key === bareKey)
       if (bareState?.fingerprint && bareState.state === 'baseline' && !states.some(s => s.state === 'granted' || s.state === 'required')) {
@@ -1669,7 +1687,7 @@ function oversizedConsentMessage(hashError) {
             const res = await pm.setBundleEnabled(bundle.name, true)
             if (res?.application === 'applied' || res?.application === 'restart-required' || res?.application === 'overridden') {
               enforcementDisabled.delete(bundle.name)
-              clearBlockedStatusForKeys(keys)
+              clearBlockedStatusForKeys(keysToClear)
             }
             await refreshBundles()
           } catch (error) {
