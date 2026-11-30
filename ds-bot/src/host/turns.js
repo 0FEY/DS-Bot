@@ -1565,6 +1565,7 @@ export function install(rt) {
           if (entry.turn !== undefined) showSteps(id, entry, called ? entry.texts.length : entry.texts.length - 1, roomParts)
         }
         entry.lastText = fullText
+        entry.lastTextBlock = texts.findLast(Boolean)
         entry.lastReplyText = text
         entry.lastRoomParts = roomParts
         entry.lastCalled = called
@@ -1588,7 +1589,7 @@ export function install(rt) {
         const texts = entry.texts.slice(entry.shown)
         const wroteText = entry.texts.length > 0
         const shown = entry.shown > 0 || (info?.retried === true && promisedOpenings.delete(info.exchangeId))
-        const { lastText, lastReplyText, lastRoomParts, lastCalled } = entry
+        const { lastText, lastTextBlock, lastReplyText, lastRoomParts, lastCalled } = entry
         const localRoom = entry.local === true && speaksInGroup(id, info)
         const usage = entry.usage
         const toolCount = entry.toolCount ?? 0
@@ -1627,6 +1628,7 @@ export function install(rt) {
         entry.localDoing = undefined
         entry.calls = undefined
         entry.lastText = undefined
+        entry.lastTextBlock = undefined
         entry.lastReplyText = undefined
         entry.lastRoomParts = undefined
         entry.lastCalled = undefined
@@ -1746,7 +1748,7 @@ export function install(rt) {
         let echoed = false
         const groupReply = () => {
           echoed = true
-          return rt.withRoomSteps?.(id, held, replyText(), { local: localRoom, info }) ?? replyText()
+          return rt.withRoomSteps?.(id, held, replyText(), { local: localRoom, info, lastTextBlock }) ?? replyText()
         }
         const name = rt.botOf(rt.selfOf(id))?.name ?? 'The other Bot'
         const answer = (source, reply) => {

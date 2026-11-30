@@ -5102,10 +5102,13 @@ export function install(rt) {
     entry.last = Date.now()
     return entry.lines.splice(0).join('\n\n')
   }
-  rt.withRoomSteps = (sessionId, lines, reply, { keepBatch = false, local = false, info } = {}) => {
+  rt.withRoomSteps = (sessionId, lines, reply, { keepBatch = false, local = false, info, lastTextBlock } = {}) => {
     const entry = held.get(sessionId)
     const replay = local && info?.retried === true && entry?.key === stepKey(sessionId, info, true) ? entry.retryEchoes : undefined
-    if (typeof reply === 'string' && isPass(reply) && replay?.next?.length > 0 && replay.last !== entry.lastLine) reply = replay.last
+    if (reply === '' && replay?.next?.length > 0 && replay.last !== entry.lastLine && lastTextBlock !== undefined) {
+      const member = memberIn(sessionId, info)?.member
+      if (member !== undefined && !isPass(stripOwnName(member.name, lastTextBlock))) reply = replay.last
+    }
     const text = typeof reply === 'string' ? reply : ''
     const repeated = !local && text !== '' && (text === entry?.lastLine || (lines === '' && text === entry?.posted))
     if (entry !== undefined) {

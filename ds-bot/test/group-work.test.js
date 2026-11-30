@@ -1863,6 +1863,12 @@ for (const { title, marker, updates, twice = false, suffix = false, health = fal
     updates: ['Healthy.'],
     health: true,
   })),
+  {
+    title: 'a Codex retry ending with an explicit pass does not restore replayed progress',
+    marker: 'group-repeat-progress-health-pass',
+    updates: [],
+    health: true,
+  },
 ]) test(title, async (t) => {
   const provider = codexProvider
   const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
@@ -1895,7 +1901,8 @@ for (const { title, marker, updates, twice = false, suffix = false, health = fal
   else if (suffix) prior.push('Checking the build number.', 'Reading the log headers.', 'The logs show a port conflict.')
   else if (twice) prior.push('Reading the log headers.')
   const visible = writerText(host).flatMap(line => line.split('\n\n'))
-  assert.equal(visible.at(-1), content.findLast(block => block?.type === 'text')?.text)
+  const latest = content.findLast(block => block?.type === 'text')?.text
+  if (latest !== '[PASS]') assert.equal(visible.at(-1), latest)
   assert.deepEqual(visible, ['I found the build logs.', ...prior, ...updates])
 })
 

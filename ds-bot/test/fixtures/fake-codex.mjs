@@ -295,7 +295,8 @@ function runTurn(thread, turnId, text, effort, images = []) {
     if (text.includes('group-repeat-progress-health')) {
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'correction', type: 'agentMessage', text: 'Correction: unhealthy.' } })
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought', type: 'reasoning', content: ['Check again.'] } })
-      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: 'Healthy.' } })
+      const closing = text.includes('health-pass') ? '[PASS]' : 'Healthy.'
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: closing } })
       if (text.includes('group-repeat-progress-health-live')) {
         notice('item/completed', { threadId: thread.id, turnId, item: { id: 'last-thought', type: 'reasoning', content: ['Recheck finished.'] } })
       }
