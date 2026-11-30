@@ -218,11 +218,11 @@ async function startHost(t, { team = makeTeam(), forkImpl, pageEvents = {} } = {
   return { rt, ctx, agents, makeAgent, emit, tool, home, workDir }
 }
 
-async function createRealAgentRig(t, { bots, prefs = {}, streamHandler, preStepHook } = {}) {
+async function createRealAgentRig(t, { bots, rooms, prefs = {}, streamHandler, preStepHook } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-real-loop-'))
   const workDir = join(home, 'team')
   mkdirSync(workDir, { recursive: true })
-  const team = makeTeam({ bots, prefs })
+  const team = makeTeam({ bots, rooms, prefs })
   writeFileSync(join(home, 'state.json'), JSON.stringify(team))
 
   const root = new Context()
@@ -257,6 +257,9 @@ async function createRealAgentRig(t, { bots, prefs = {}, streamHandler, preStepH
 
   for (const bot of Object.values(team.bots)) {
     await registerSession(bot.sessionId)
+  }
+  for (const room of Object.values(team.rooms)) {
+    for (const sid of Object.values(room.sessions)) await registerSession(sid)
   }
 
   const ctx = fakeContext({
@@ -762,6 +765,95 @@ test('F3 (real ReactLoopAgent): fast answer_work before ask_back turn/end does N
   assert.equal(replyEvents.length, 1, 'Chief must receive exactly ONE closing reply, never a premature Turn 1 reply')
   assert.match(textOf(replyEvents[0].data.content), /Deployed to staging successfully\./)
 })
+
+async function readSettledGroupTaskReports(t, holdReportDelivery) {
+  const sessionId = 'grp-r1-a'
+  const entered = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const releaseDelivery = Promise.withResolvers()
+  const rig = await createRealAgentRig(t, {
+    rooms: {
+      r1: {
+        id: 'r1', name: 'Task Reports', sessionId: 'room-r1', members: ['a', 'b'], admin: 'a',
+        mode: 'admin', sessions: { a: sessionId }, log: [], seen: {}, seq: 0,
+      },
+    },
+    async *streamHandler(options) {
+      let text = options.messages.some(m => textOf(m.content).includes('Check Alpha')) ? 'ALPHA_OK' : 'BETA_OK'
+      if (options.sessionId === sessionId) {
+        const report = options.messages.some(m => m.source?.role === 'task-report')
+        if (!report) {
+          entered.resolve()
+          await finish.promise
+        }
+        text = report ? '[PASS]' : 'Both checks completed.'
+      }
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  })
+  const parent = rig.agents.get(sessionId)
+  let deliveriesWaiting = 0
+  let deliveriesFinished = 0
+  parent.followup(createUserMessage({ content: textBlock('Run two checks and read both reports.'), source: { kind: 'user' } }))
+  try {
+    let parentEntered = false
+    void entered.promise.then(() => { parentEntered = true })
+    await settle(() => parentEntered && rig.rt.live.get(sessionId)?.turn !== undefined)
+    if (holdReportDelivery) {
+      const ensureCapabilities = rig.rt.ensureCapabilities
+      rig.rt.ensureCapabilities = async (sid, ...args) => {
+        if (sid === sessionId) {
+          deliveriesWaiting++
+          await releaseDelivery.promise
+        }
+        return ensureCapabilities(sid, ...args)
+      }
+      const deliver = rig.rt.deliver
+      rig.rt.deliver = async opts => {
+        try {
+          return await deliver(opts)
+        } finally {
+          if (opts.role === 'task-report') deliveriesFinished++
+        }
+      }
+    }
+    for (const title of ['Check Alpha', 'Check Beta']) {
+      assert.match(await rig.tool('task_start', { title, brief: title }, sessionId), /Started background task/)
+    }
+    const tasks = rig.rt.botOf('a').tasks
+    const queuedReports = () => parent.inbox.nextTurn.filter(message => message.source?.role === 'task-report')
+    if (holdReportDelivery) {
+      await settle(() => deliveriesWaiting === 2, 4000, 'both reports should be waiting to enqueue')
+      assert.equal(queuedReports().length, 0)
+    } else {
+      await settle(() => queuedReports().length === 2, 4000, 'both reports should queue during the parent turn')
+    }
+    assert.deepEqual(tasks.map(task => task.status), ['completed', 'completed'])
+    assert.match(await rig.tool('task_read', { task: tasks[0].id }, sessionId), /ALPHA_OK/)
+    assert.match(await rig.tool('task_read', { task: tasks[1].id }, sessionId), /BETA_OK/)
+    if (holdReportDelivery) {
+      releaseDelivery.resolve()
+      await settle(() => deliveriesFinished === 2, 4000, 'both report deliveries should finish')
+    }
+    assert.deepEqual(rig.rt.unreadOf(sessionId).filter(item => item.role === 'task-report'), [])
+  } finally {
+    releaseDelivery.resolve()
+    finish.resolve()
+    await parent.whenIdle()
+  }
+  const turns = parent.session.snapshotEvents().filter(event => event.type === 'turn/start')
+  assert.equal(turns.length, 1, 'reading both reports must prevent two redundant [PASS] turns')
+  assert.deepEqual(rig.repliesBySession.get(sessionId), ['Both checks completed.'])
+}
+
+test('reading both settled group task reports during the parent turn prevents two extra wakes', t =>
+  readSettledGroupTaskReports(t, false))
+
+test('reading settled group task reports while delivery is in flight prevents a late wake', t =>
+  readSettledGroupTaskReports(t, true))
 
 test('F5: handleTurnEnd does not prematurely settle task_start when inbox follow-up or deferred joined request is pending', async (t) => {
   const { rt, agents, emit, tool } = await startHost(t)

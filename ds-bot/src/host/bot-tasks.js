@@ -78,6 +78,7 @@ export function install(rt) {
   const taskWorkIdOf = task => task?.workId ?? (task?.origin === 'bot-handoff' && task?.exchangeId ? task.exchangeId : (task?.id ? taskAddress(task.id) : undefined))
   const reportsDir = join(rt.home, 'task-reports')
   const settling = new Set()
+  const reportsReadWhileSettling = new Map()
   const delivering = new Set()
   // Message IDs currently being restored to an old foreground Agent (pre-commit failure)
   // or forwarded onto a newly forked foreground Agent, so `interceptForegroundUserMessage`
@@ -1124,6 +1125,7 @@ export function install(rt) {
           ...reportPayload,
           sessionId: targetSession,
           logicalAddress: task.roomId !== undefined ? roomMemberAddress(task.roomId, bot.id) : foregroundAddress(bot.id),
+          shouldEnqueue: () => !reportsReadWhileSettling.get(task.id)?.has(targetSession),
         })
       } catch (error) {
         if (task.roomId !== undefined) {
@@ -1142,6 +1144,7 @@ export function install(rt) {
         rt.forgetSessionTurn?.(sid)
       }
       settling.delete(task.id)
+      reportsReadWhileSettling.delete(task.id)
       if (settled && (hasExcessSettledTasks(bot) || hasUnarchivedSettledHandoff(bot) || retiredTasks().length > 0)) await retireTasks([bot])
     }
   }
@@ -3985,6 +3988,32 @@ export function install(rt) {
     },
   }))
 
+  async function consumeTaskReport(task, agent) {
+    if (agent.status !== 'running') return
+    if (settling.has(task.id)) {
+      let readers = reportsReadWhileSettling.get(task.id)
+      if (readers === undefined) reportsReadWhileSettling.set(task.id, readers = new Set())
+      readers.add(agent.id)
+    }
+
+    const inbox = agent.inbox
+    if (inbox === undefined) return
+    let removed = false
+    for (const message of [...inbox.nextStep, ...inbox.nextTurn]) {
+      const source = message.source
+      if (source?.kind !== SOURCE_KIND || source.role !== 'task-report' || source.taskId !== task.id) continue
+      if (inbox.remove(message.id)) removed = true
+    }
+    if (removed) {
+      rt.forgetDelivery(`task-report:${task.id}`)
+      try {
+        await ctx.sessions.flush(agent.session)
+      } catch (error) {
+        rt.warn('ds-bot: flushing consumed task-report %s failed: %s', task.id, error)
+      }
+    }
+  }
+
   rt.teamTools.push(defineTool({
     name: 'task_read',
     description: 'Read the full report or latest reply of one of your background tasks in this chat.',
@@ -3999,12 +4028,16 @@ export function install(rt) {
       const scope = callerScopeOf(exec)
       const task = scope === undefined ? undefined : findTask(scope.bot, ref, scope.roomId)
       if (task === undefined) return 'No such task of yours. See task_list.'
+      const settled = !isActiveTask(task)
       const header = `${task.id} · ${task.title} · ${statusOf(task)}`
       const saved = readReportFile(task.reportFile)
-      if (saved !== undefined) return `${header}\n\n${saved}`
-      const agent = ctx.get('agents')?.get(task.sessionId) ?? await rt.resolveAgent(task.sessionId).catch(() => undefined)
-      const latest = agent !== undefined ? lastReplyOf(agent.session, task.workDir) : ''
-      if (latest !== '') return `${header}\n\n${latest}`
+      let report = saved
+      if (report === undefined) {
+        const agent = ctx.get('agents')?.get(task.sessionId) ?? await rt.resolveAgent(task.sessionId).catch(() => undefined)
+        if (agent !== undefined) report = lastReplyOf(agent.session, task.workDir) || undefined
+      }
+      if (settled && (report !== undefined || !task.summary)) await consumeTaskReport(task, exec.agent)
+      if (report !== undefined) return `${header}\n\n${report}`
       if (task.summary) return `${header}\n\n${task.summary}`
       if (task.error) return `${header}\n\nError: ${task.error}`
       return `${header}\n\n(No output recorded yet.)`
