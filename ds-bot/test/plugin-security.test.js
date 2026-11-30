@@ -2285,3 +2285,57 @@ test('oversized plugin trees (>2000 files) also allow explicit approval', async 
   assert.equal(approved.ok, true)
   assert.equal(bundles.get('many-files-bundle').enabled, true)
 })
+
+test('approving an oversized catalog bundle also mounts its folded non-slot native plugin', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-native-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const ok = true\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  let mounted = false
+  const bundles = new Map([
+    ['big-native-pkg', { name: 'big-native-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'tools:big-native', name: 'Big Native Tool', kind: 'dsh', install: { packageName: 'big-native-pkg', spec: `link:${pkgDir}` } },
+        ],
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:big-native',
+    name: 'Big Native Extension',
+    packageName: 'big-native-pkg',
+    mount() {
+      mounted = true
+      return { dispose() { mounted = false } }
+    },
+  }))
+  await rt.plugins.reconcileAll()
+
+  assert.equal(bundles.get('big-native-pkg').enabled, false)
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:big-native'), null, 'oversized native extension stays unmounted before approval')
+  assert.equal(mounted, false, 'oversized native extension stays unmounted before approval')
+
+  const approved = await call('plugins-consent', { id: 'tools:big-native' })
+  assert.equal(approved.ok, true)
+  assert.equal(bundles.get('big-native-pkg').enabled, true)
+  assert.ok(rt.plugins.getActiveMount('plugin:ext:big-native'), 'approving the catalog entry mounts its folded native extension')
+  assert.equal(mounted, true, 'approving the catalog entry mounts its folded native extension')
+})

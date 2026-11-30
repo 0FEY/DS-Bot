@@ -2958,13 +2958,30 @@ function oversizedConsentMessage(hashError) {
     }
     const fp = consentFingerprintForInputs(inputs)
     const store = pluginStore()
-    store.consent[targetId] = { fingerprint: fp, grantedAt: new Date().toISOString() }
-    lastSyncSignature = fingerprint(store)
-    await rt.save()
-    clearBlockedStatusForKeys([
+    const grantedAt = new Date().toISOString()
+    store.consent[targetId] = { fingerprint: fp, grantedAt }
+    const clearedKeys = [
       targetId,
       ...(inputs.packageName ? consentKeysForBundle(inputs.packageName, catalogManager.peek().entries) : []),
-    ])
+    ]
+    if (inputs.packageName) {
+      // A DSH bundle's non-slot native extensions are folded under the catalog/bundle
+      // entry in the Plugins UI, so approving that entry also records consent for
+      // its own non-slot native descriptors (whose reconciliation keys by desc.id).
+      for (const desc of nativePlugins.values()) {
+        if (desc.packageName !== inputs.packageName || desc.slot || desc.id === targetId) continue
+        const nativeInputs = await targetSecurityInputs(desc.id, { activationKind: 'provider', descriptor: desc })
+        if (!nativeInputs || nativeInputs.kind !== 'provider') continue
+        if (killHitForInputs(desc.id, nativeInputs)) continue
+        const nativeFp = consentFingerprintForInputs(nativeInputs)
+        if (!nativeFp) continue
+        store.consent[desc.id] = { fingerprint: nativeFp, grantedAt }
+        clearedKeys.push(desc.id)
+      }
+    }
+    lastSyncSignature = fingerprint(store)
+    await rt.save()
+    clearBlockedStatusForKeys(clearedKeys)
     // Approval re-enables what enforcement disabled for general plugins or the currently
     // desired slot target. For an INACTIVE slot plugin (e.g. a switched-out browser
     // plugin approved before clicking Use), approval verifies and stores the placement
