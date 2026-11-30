@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
+import { visibleSidebarTargets } from '../src/client/shortcuts-model.js'
 import { createSource } from '../src/client/sources.js'
 
 // jsdom comes from the harness that test/harness-resolve.mjs found, like the dsh packages.
@@ -62,11 +63,10 @@ const sandbox = {
 runInNewContext(outputFiles[0].text, sandbox)
 const { SHELL_CSS, botOwnCss, DSH_SHELL_CSS, SIDEBAR_CSS, TeamSidebar, PluginsButton, dshCollapsed, installFrameWatch, sidebarTrackWidth, chatRoom } = module.exports
 
-function navigationSidebar(wide, { leftDrawer = false } = {}) {
+function navigationSidebar(wide, { leftDrawer = false, room = { id: 'room', name: 'Team', members: [], createdAt: 2 } } = {}) {
   const calls = []
   const refs = []
   const bot = { id: 'writer', name: 'Writer', createdAt: 1 }
-  const room = { id: 'room', name: 'Team', members: [], createdAt: 2 }
   const agent = { id: 'agent', sessions: ['session'], createdAt: 3 }
   const roster = { bots: [bot], rooms: [room], agents: [agent], byId: { writer: bot }, ready: true }
   const actions = Object.fromEntries(['openSession', 'openAgent', 'openAgentSession', 'newAgentSession'].map(name => [name, id => { calls.push([name, id]); return id }]))
@@ -97,7 +97,7 @@ function navigationSidebar(wide, { leftDrawer = false } = {}) {
     walk(tree)
   }
   render()
-  return { calls, rows, actions, render }
+  return { calls, rows, actions, render, roster }
 }
 
 for (const width of [390, 1023, 1024, 1280]) {
@@ -140,12 +140,25 @@ test('a group chat keeps its sidebar position until it gets an activity time', (
   const opened = { id: 'room', retainedBy: { mainView: 1 } }
 
   assert.deepEqual(order(), ['agent', 'room', 'writer'])
-  withRoom(opened)
-  assert.deepEqual(order(), ['agent', 'room', 'writer'])
-  withRoom({ ...opened, updatedAt: 0 })
-  assert.deepEqual(order(), ['agent', 'room', 'writer'])
+  for (const updatedAt of [undefined, 0, -1, Number.NaN, Infinity]) {
+    withRoom({ ...opened, updatedAt })
+    assert.deepEqual(order(), ['agent', 'room', 'writer'])
+  }
   withRoom({ ...opened, updatedAt: 4 })
   assert.deepEqual(order(), ['room', 'agent', 'writer'])
+})
+
+test('sidebar and shortcuts preserve roster order for ties and put untimed chats last', () => {
+  viewport.innerWidth = 1280
+  const byId = { writer: { updatedAt: 3 }, room: { updatedAt: 0 }, session: { updatedAt: 3 } }
+  for (const createdAt of [undefined, Number.NaN, Infinity]) {
+    const room = { id: 'room', name: 'Team', members: [], createdAt }
+    const { render, rows, roster } = navigationSidebar(true, { room })
+    render(true, { ids: Object.keys(byId), byId })
+    const order = rows.map(({ props }) => (props.bot ?? props.room ?? props.agent).id)
+    assert.deepEqual(order, ['writer', 'agent', 'room'])
+    assert.deepEqual(visibleSidebarTargets(roster, byId).map(item => item.id), order)
+  }
 })
 
 // A Bot working in its own chat previews what it is doing, the way a group row does

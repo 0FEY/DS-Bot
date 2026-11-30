@@ -30135,6 +30135,17 @@ ${text}`, seq });
   };
 }
 
+// src/shared/conversation-order.js
+function activityTime(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+function mergeActivityTime(previous, incoming) {
+  return Math.max(activityTime(previous), activityTime(incoming)) || previous;
+}
+function orderConversations(entries2, activityOf) {
+  return entries2.map((entry) => ({ entry, at: activityTime(activityOf(entry)) || activityTime(entry.item.createdAt) })).sort((a, b2) => Number(Boolean(b2.entry.item.pinned)) - Number(Boolean(a.entry.item.pinned)) || b2.at - a.at).map(({ entry }) => entry);
+}
+
 // src/client/team-core/feed.js
 var DEFAULT_RECONNECT_NOTICE_MS = 2e3;
 function createFeedController({
@@ -30194,7 +30205,7 @@ function createFeedController({
         }
         let effectiveTurn = null;
         editRow(sessionId, (row) => {
-          const updatedAt = Math.max(row.updatedAt ?? 0, item.time ?? 0);
+          const updatedAt = mergeActivityTime(row.updatedAt, item.time);
           const replyPatch = countReply ? { replyCount: (row.replyCount ?? 0) + 1 } : typeof row.replyCount === "number" ? {} : { replyCount: 0 };
           if (!text) return { ...row, updatedAt, ...replyPatch };
           const resolvedTurn = Number.isInteger(item.turn) && item.turn >= 0 ? item.turn : openTurnOf(sessionId);
@@ -30240,7 +30251,7 @@ function createFeedController({
           if (typeof data.messageId === "string") next.outline.find((entry) => entry.turn === next.turn).messageId = data.messageId;
           return {
             ...row,
-            updatedAt: Math.max(row.updatedAt ?? 0, data.time ?? 0),
+            updatedAt: mergeActivityTime(row.updatedAt, data.time),
             replyCount: (row.replyCount ?? 0) + 1,
             projectionValues: { ...row.projectionValues, turnOutline: next.outline }
           };
@@ -37321,6 +37332,20 @@ function installDshAdapter(doc = document, subscribeCovered) {
 
 // src/client/dsh-primitives.js
 var import_dsh_client_ui_primitives = require("@deepseek-ai/dsh-client-ui-primitives");
+
+// src/client/sidebar-order.js
+function orderedTeamEntries(roster, updatedAtOf) {
+  const entries2 = [
+    ...(roster.bots ?? []).filter((bot) => bot.id !== roster.mainBotId).map((item) => ({ kind: "bot", item })),
+    ...(roster.rooms ?? []).map((item) => ({ kind: "room", item })),
+    ...(roster.agents ?? []).map((item) => ({ kind: "agent", item }))
+  ];
+  return orderConversations(entries2, ({ kind, item }) => {
+    if (kind !== "agent") return updatedAtOf(currentPart(item));
+    const ids = Array.isArray(item.sessions) ? item.sessions : [];
+    return ids.reduce((latest, id) => Math.max(latest, activityTime(updatedAtOf(id))), 0);
+  });
+}
 
 // src/client/icons.js
 var import_react4 = require("react");
@@ -56275,7 +56300,7 @@ function AgentRow({ agent, actions, useSessions, useSessionStatus, useUi, wide, 
       id,
       // A blank Session's title is the workspace folder name; show the label instead.
       title: row?.blank === true ? "" : row?.displayTitle ?? row?.title ?? "",
-      at: row?.updatedAt ?? 0,
+      at: activityTime(row?.updatedAt),
       running: row?.running === true,
       active: (row?.retainedBy?.mainView ?? 0) > 0
     };
@@ -56663,20 +56688,14 @@ function TeamSidebar(props) {
   const updated = useSessions((list) => {
     const stamps = {};
     for (const id of list.ids) {
-      const at2 = list.byId[id]?.updatedAt;
-      if (Number.isFinite(at2) && at2 > 0) stamps[id] = at2;
+      const at2 = activityTime(list.byId[id]?.updatedAt);
+      if (at2 > 0) stamps[id] = at2;
     }
     return JSON.stringify(stamps);
   });
   const order = (0, import_react47.useMemo)(() => {
     const stamps = JSON.parse(updated);
-    const entries2 = [
-      ...roster.bots.filter((bot) => bot.id !== roster.mainBotId).map((bot) => ({ kind: "bot", item: bot, at: stamps[currentPart(bot)] ?? bot.createdAt })),
-      ...roster.rooms.map((room2) => ({ kind: "room", item: room2, at: stamps[currentPart(room2)] ?? room2.createdAt })),
-      // The Agent sorts by its most recent Session, falling back to when it was added.
-      ...(roster.agents ?? []).map((agent) => ({ kind: "agent", item: agent, at: Math.max(0, ...agent.sessions.map((id) => stamps[id] ?? 0)) || agent.createdAt }))
-    ];
-    return entries2.sort((a, b2) => Number(Boolean(b2.item.pinned)) - Number(Boolean(a.item.pinned)) || b2.at - a.at);
+    return orderedTeamEntries(roster, (id) => stamps[id]);
   }, [roster, updated]);
   const sections = (0, import_react47.useMemo)(() => {
     const sections2 = roster.sections ?? [];
@@ -59364,30 +59383,13 @@ function matchShortcutEvent(event, {
 }
 function visibleSidebarTargets(roster, sessionsById = {}, activeId = null, sectionFolds) {
   if (!roster) return [];
-  const stamps = {};
-  for (const [id, entry] of Object.entries(sessionsById ?? {})) {
-    const at2 = entry?.updatedAt;
-    if (Number.isFinite(at2) && at2 > 0) stamps[id] = at2;
-  }
-  const stampOf2 = (item, kind) => {
-    if (kind === "agent") {
-      const list = Array.isArray(item.sessions) ? item.sessions : [];
-      return Math.max(0, ...list.map((id) => stamps[id] ?? 0)) || item.createdAt || 0;
-    }
-    const part = currentPart(item);
-    return stamps[part] ?? item.createdAt ?? 0;
-  };
   const isVisible = (item, kind) => {
     if (kind === "agent") return true;
     if (!item.hidden) return true;
     if (kind === "bot" && (roster.mainBotId === item.id || (roster.mainBotIds ?? []).includes(item.id))) return true;
     return activeId === item.id || activeId === currentPart(item);
   };
-  const ordered = [
-    ...(roster.bots ?? []).filter((bot) => bot.id !== roster.mainBotId).map((bot) => ({ kind: "bot", id: bot.id, item: bot, at: stampOf2(bot, "bot") })),
-    ...(roster.rooms ?? []).map((room2) => ({ kind: "room", id: room2.id, item: room2, at: stampOf2(room2, "room") })),
-    ...(roster.agents ?? []).map((agent) => ({ kind: "agent", id: agent.id, item: agent, at: stampOf2(agent, "agent") }))
-  ].filter((entry) => isVisible(entry.item, entry.kind)).sort((a, b2) => Number(Boolean(b2.item.pinned)) - Number(Boolean(a.item.pinned)) || b2.at - a.at);
+  const ordered = orderedTeamEntries(roster, (id) => sessionsById?.[id]?.updatedAt).filter((entry) => isVisible(entry.item, entry.kind));
   const sections = roster.sections ?? [];
   const sectionSet = new Set(sections.map((sec) => sec.id));
   const targets = [];
@@ -59397,14 +59399,14 @@ function visibleSidebarTargets(roster, sessionsById = {}, activeId = null, secti
   }
   for (const entry of ordered) {
     if (!entry.item.sectionId || !sectionSet.has(entry.item.sectionId)) {
-      targets.push({ kind: entry.kind, id: entry.id, name: entry.item.name ?? "DSH Agent" });
+      targets.push({ kind: entry.kind, id: entry.item.id, name: entry.item.name ?? "DSH Agent" });
     }
   }
   for (const section of sections) {
     if (sectionCollapsed(section, sectionFolds)) continue;
     for (const entry of ordered) {
       if (entry.item.sectionId === section.id) {
-        targets.push({ kind: entry.kind, id: entry.id, name: entry.item.name ?? "DSH Agent" });
+        targets.push({ kind: entry.kind, id: entry.item.id, name: entry.item.name ?? "DSH Agent" });
       }
     }
   }
@@ -59417,7 +59419,7 @@ function visibleClassicSessions(roster, sessionsById = {}) {
     id: sid,
     agentId: agent.id,
     order,
-    updatedAt: sessionsById?.[sid]?.updatedAt ?? 0
+    updatedAt: activityTime(sessionsById?.[sid]?.updatedAt)
   })).sort((a, b2) => b2.updatedAt - a.updatedAt || b2.order - a.order);
 }
 
