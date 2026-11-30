@@ -474,6 +474,15 @@ html[data-platform=darwin] .bt-panel [data-window-drag] :is(.bt-ptabs-in,a,butto
 .bt-kv{display:flex;justify-content:space-between;gap:8px;font-size:12px;line-height:20px;color:var(--bt-ink-2)}
 .bt-kv span:last-child{color:var(--bt-ink);font-variant-numeric:tabular-nums}
 .bt-run-stats{display:flex;flex-wrap:wrap;justify-content:center;gap:0 6px;margin-top:-6px;font-size:12px;line-height:18px;color:var(--bt-ink-2);font-variant-numeric:tabular-nums}
+.bt-now{display:flex;flex-direction:column;gap:2px;padding:10px 12px;border:.5px solid var(--bt-glass-rim);border-radius:12px;background:var(--bt-card);box-shadow:var(--bt-card-shadow);font-size:13px;line-height:18px;color:var(--bt-ink)}
+.bt-now-line{display:flex;min-width:0}
+.bt-now-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-now-approval{color:var(--bt-warn);font-weight:500}
+.bt-now-for{color:var(--bt-ink-3)}
+.bt-now-time{flex:none;margin-left:4px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums;font-weight:400}
+.bt-now-name{padding:0;border:0;background:none;font:inherit;color:inherit;font-weight:500;text-decoration:underline;text-decoration-color:var(--bt-line-2);text-underline-offset:2px;cursor:pointer;transition:color .12s ease}
+.bt-now-name:hover{color:var(--bt-accent)}
+.bt-now-name:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px;border-radius:3px}
 .bt-run-sep{color:var(--bt-ink-3)}
 .bt-danger{color:var(--bt-danger)}
 

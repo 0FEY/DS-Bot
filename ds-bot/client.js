@@ -34981,6 +34981,15 @@ html[data-platform=darwin] .bt-panel [data-window-drag] :is(.bt-ptabs-in,a,butto
 .bt-kv{display:flex;justify-content:space-between;gap:8px;font-size:12px;line-height:20px;color:var(--bt-ink-2)}
 .bt-kv span:last-child{color:var(--bt-ink);font-variant-numeric:tabular-nums}
 .bt-run-stats{display:flex;flex-wrap:wrap;justify-content:center;gap:0 6px;margin-top:-6px;font-size:12px;line-height:18px;color:var(--bt-ink-2);font-variant-numeric:tabular-nums}
+.bt-now{display:flex;flex-direction:column;gap:2px;padding:10px 12px;border:.5px solid var(--bt-glass-rim);border-radius:12px;background:var(--bt-card);box-shadow:var(--bt-card-shadow);font-size:13px;line-height:18px;color:var(--bt-ink)}
+.bt-now-line{display:flex;min-width:0}
+.bt-now-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-now-approval{color:var(--bt-warn);font-weight:500}
+.bt-now-for{color:var(--bt-ink-3)}
+.bt-now-time{flex:none;margin-left:4px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums;font-weight:400}
+.bt-now-name{padding:0;border:0;background:none;font:inherit;color:inherit;font-weight:500;text-decoration:underline;text-decoration-color:var(--bt-line-2);text-underline-offset:2px;cursor:pointer;transition:color .12s ease}
+.bt-now-name:hover{color:var(--bt-accent)}
+.bt-now-name:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px;border-radius:3px}
 .bt-run-sep{color:var(--bt-ink-3)}
 .bt-danger{color:var(--bt-danger)}
 
@@ -79929,6 +79938,39 @@ function PermissionRow({ bot, roster, actions, run: run2 }) {
     (0, import_react98.createElement)(PermissionPicker, { catalog, saved: bot.permission ?? catalog.defaultPreset, repick: bot.permission === void 0, wide: true, onPick: (permission) => run2(actions.updateBot(bot.id, { permission })) })
   );
 }
+var NOW_LINES = 3;
+var NAME_SLOT = "";
+var useNoWork = () => "null";
+function WaitLine({ fact, actions }) {
+  const [before, after = ""] = t("Waiting for {names} to hand back", { names: NAME_SLOT }).split(NAME_SLOT);
+  const open = () => fact.botId !== void 0 ? actions.showDetails?.(fact.botId) : actions.openSession?.(fact.roomId);
+  return (0, import_react98.createElement)(import_react98.Fragment, null, before, (0, import_react98.createElement)("button", { type: "button", className: "bt-now-name", onClick: open }, fact.name), after);
+}
+function NowCard({ bot, roster, useWork, running, actions }) {
+  const useReadWork = useWork ?? useNoWork;
+  const raw = useReadWork((work2) => JSON.stringify({
+    rooms: Object.entries(work2?.rooms ?? {}).flatMap(([roomId, entries2]) => entries2.filter((entry) => entry.botId === bot.id).map((entry) => ({ roomId, ...entry }))),
+    waiting: work2?.waiting?.[bot.id] ?? null
+  }));
+  const work = (0, import_react98.useMemo)(() => JSON.parse(raw), [raw]);
+  const now3 = useMinuteNow();
+  const facts2 = statusFacts(bot, work, roster, { running });
+  if (facts2.length === 0) return null;
+  const lines = facts2.filter((fact) => fact.kind !== "for").slice(0, NOW_LINES);
+  const forLine = facts2.find((fact) => fact.kind === "for");
+  const time = (fact) => minutesLabel(fact.at, now3);
+  return (0, import_react98.createElement)(
+    "div",
+    { className: "bt-now" },
+    lines.map((fact, index) => (0, import_react98.createElement)(
+      "div",
+      { key: `${fact.kind}:${fact.botId ?? fact.roomId ?? ""}:${index}`, className: `bt-now-line${fact.kind === "approval" ? " bt-now-approval" : ""}` },
+      (0, import_react98.createElement)("span", { className: "bt-now-text" }, fact.kind === "wait" ? (0, import_react98.createElement)(WaitLine, { fact, actions }) : fact.text),
+      time(fact) ? (0, import_react98.createElement)("span", { className: "bt-now-time" }, time(fact)) : null
+    )),
+    forLine ? (0, import_react98.createElement)("div", { className: "bt-now-line bt-now-for" }, (0, import_react98.createElement)("span", { className: "bt-now-text" }, forLine.text)) : null
+  );
+}
 function RunStats({ bot, part, running, actions }) {
   const scope = `${bot.id}:${part ?? ""}`;
   const [read, setRead] = (0, import_react98.useState)(null);
@@ -80344,6 +80386,7 @@ function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, roster, a
       room2 && activeTab === "details" ? (0, import_react98.createElement)(GroupOverview, { room: room2, roster, actions, usage, useWork, useComputer, openSettings: () => setView("settings") }) : null,
       bot && activeTab === "computer" ? (0, import_react98.createElement)(ComputerView, { bot, actions, hooks: { useComputer } }) : null,
       bot && activeTab === "details" ? [
+        (0, import_react98.createElement)(NowCard, { key: "now", bot, roster, useWork, running, actions }),
         (0, import_react98.createElement)(RunStats, { key: "stats", bot, part, running, actions }),
         (0, import_react98.createElement)(
           "div",

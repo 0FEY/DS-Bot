@@ -838,3 +838,56 @@ test('an approval line keeps its duration apart from the cut text, and the rail 
   row.props.onMouseEnter({ currentTarget: fake })
   assert.equal(fake.title, 'Lead\nWaiting for your answer · 1h 5m\nWaiting for Coder to hand back')
 })
+
+test('the details drawer Now card shows what the Bot waits on, links the names, and stays out of its own chat', () => {
+  const hook = value => select => select(value)
+  const lead = { id: 'lead', name: 'Lead', createdAt: 1 }
+  const coder = { id: 'coder', name: 'Coder', createdAt: 2 }
+  const review = { id: 'review', name: 'Reviewer', createdAt: 3 }
+  const room = { id: 'r1', name: 'Launch', members: ['lead'], createdAt: 4 }
+  const bots = [lead, coder, review]
+  const opened = []
+  const actions = { showDetails: id => opened.push(['details', id]), openSession: id => opened.push(['session', id]) }
+  const drawer = ({ work = { waiting: {}, rooms: {}, approvals: [] }, rosterExtra = {}, running = false } = {}) => {
+    const roster = {
+      bots, rooms: [room], agents: [], byId: Object.fromEntries(bots.map(bot => [bot.id, bot])), roomsById: { r1: room },
+      exchangeTurns: {}, questions: {}, views: {}, learning: {}, ready: true, ...rosterExtra,
+    }
+    const tree = expand(DetailsDrawer({
+      sessionId: 'lead', roster, actions,
+      useSessions: hook({ byId: {}, projectionsBySession: {} }),
+      useSessionStatus: hook(new Map(running ? [['lead', { running: true }]] : [])),
+      useActivity: hook(running ? { lead: 'working' } : {}),
+      useWork: hook(work),
+      useBrowserTabs: hook({}), useBrowserPages: hook({}), useBrowserHolds: hook({}), useComputer: hook({ asks: {}, holds: {} }),
+    }))
+    return walk(tree, node => classes(node).includes('bt-now'))[0]
+  }
+  const linesOf = card => walk(card, node => classes(node).includes('bt-now-line'))
+
+  assert.equal(drawer(), undefined)
+
+  const waits = { bots: ['coder', 'review'], rooms: ['r1'], for: ['review'], waits: [
+    { id: 'w1', to: 'coder', name: 'Coder', at: START - 3.5 * 60_000 },
+    { id: 'w2', room: 'r1', name: 'Launch' },
+    { id: 'w3', to: 'review', name: 'Reviewer' },
+  ] }
+  const card = drawer({ work: { waiting: { lead: waits }, rooms: {}, approvals: [] } })
+  const lines = linesOf(card)
+  assert.deepEqual(lines.map(textOf), ['Waiting for Coder to hand back3m', 'Waiting for Launch to hand back', 'Waiting for Reviewer to hand back', 'For Reviewer'])
+  assert.ok(classes(lines[3]).includes('bt-now-for'))
+  const names = walk(card, node => classes(node).includes('bt-now-name'))
+  assert.deepEqual(names.map(textOf), ['Coder', 'Launch', 'Reviewer'])
+  names[0].props.onClick()
+  names[1].props.onClick()
+  assert.deepEqual(opened, [['details', 'coder'], ['session', 'r1']])
+
+  // An approval comes first and the card keeps to three lines, plus whom it is for.
+  const capped = drawer({ work: { waiting: { lead: waits }, rooms: {}, approvals: [] }, rosterExtra: waiting(['question', 'q1', { botId: 'lead' }]) })
+  assert.deepEqual(linesOf(capped).map(textOf), ['Waiting for your answer', 'Waiting for Coder to hand back3m', 'Waiting for Launch to hand back', 'For Reviewer'])
+
+  // Work in a group shows; work in the Bot's own chat belongs to the activity row.
+  const away = drawer({ work: { waiting: {}, rooms: { r1: [{ botId: 'lead', tool: 'bash' }] }, approvals: [] } })
+  assert.match(textOf(linesOf(away)[0]), /^Launch · .+…$/)
+  assert.equal(drawer({ running: true, work: { waiting: {}, rooms: { r1: [{ botId: 'lead', tool: 'bash' }] }, approvals: [] } }), undefined)
+})

@@ -1,4 +1,4 @@
-import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { isMainOf } from './sources.js'
 import { currentPart, runStatsOf, usageOf } from './text.js'
 import { PlusIcon, CloseIcon, ChevronLeftIcon, GearIcon } from './icons.js'
@@ -21,6 +21,7 @@ import { DetailsTaskList, isActiveTask, taskCountsOf, tasksForChat } from './bot
 import { BotConnectors } from './connectors.js'
 import { ComputerView } from './computer.js'
 import { useEscape } from './overlay-hooks.js'
+import { minutesLabel, statusFacts, useMinuteNow } from './bot-status.js'
 import { t } from './i18n.js'
 
 const TAB_LABELS = { details: 'Details', tasks: 'Tasks', browser: 'Browser', computer: 'Computer' }
@@ -37,6 +38,42 @@ function PermissionRow({ bot, roster, actions, run }) {
     h('div', { className: 'bt-section-title' }, t('Permissions')),
     // A Bot without its own preset may run on another one set in DSH, so its first pick always applies.
     h(PermissionPicker, { catalog, saved: bot.permission ?? catalog.defaultPreset, repick: bot.permission === undefined, wide: true, onPick: permission => run(actions.updateBot(bot.id, { permission })) }))
+}
+
+const NOW_LINES = 3
+const NAME_SLOT = '\u0001'
+const useNoWork = () => 'null'
+
+// The other Bot or group in a wait line is a link to it, wherever the locale puts it.
+function WaitLine({ fact, actions }) {
+  const [before, after = ''] = t('Waiting for {names} to hand back', { names: NAME_SLOT }).split(NAME_SLOT)
+  const open = () => (fact.botId !== undefined ? actions.showDetails?.(fact.botId) : actions.openSession?.(fact.roomId))
+  return h(Fragment, null, before, h('button', { type: 'button', className: 'bt-now-name', onClick: open }, fact.name), after)
+}
+
+/**
+ * What the Bot waits on or does elsewhere right now, read-only: an approval, work in a
+ * group, the hand-offs it waits for and whom that work is for. Its own chat's work is
+ * the activity row's (#465), so it is not repeated here.
+ */
+function NowCard({ bot, roster, useWork, running, actions }) {
+  const useReadWork = useWork ?? useNoWork
+  const raw = useReadWork(work => JSON.stringify({
+    rooms: Object.entries(work?.rooms ?? {}).flatMap(([roomId, entries]) => entries.filter(entry => entry.botId === bot.id).map(entry => ({ roomId, ...entry }))),
+    waiting: work?.waiting?.[bot.id] ?? null,
+  }))
+  const work = useMemo(() => JSON.parse(raw), [raw])
+  const now = useMinuteNow()
+  const facts = statusFacts(bot, work, roster, { running })
+  if (facts.length === 0) return null
+  const lines = facts.filter(fact => fact.kind !== 'for').slice(0, NOW_LINES)
+  const forLine = facts.find(fact => fact.kind === 'for')
+  const time = fact => minutesLabel(fact.at, now)
+  return h('div', { className: 'bt-now' },
+    lines.map((fact, index) => h('div', { key: `${fact.kind}:${fact.botId ?? fact.roomId ?? ''}:${index}`, className: `bt-now-line${fact.kind === 'approval' ? ' bt-now-approval' : ''}` },
+      h('span', { className: 'bt-now-text' }, fact.kind === 'wait' ? h(WaitLine, { fact, actions }) : fact.text),
+      time(fact) ? h('span', { className: 'bt-now-time' }, time(fact)) : null)),
+    forLine ? h('div', { className: 'bt-now-line bt-now-for' }, h('span', { className: 'bt-now-text' }, forLine.text)) : null)
 }
 
 // The current part's turns, speed, cache hits and context, refreshed when a turn starts or ends.
@@ -362,6 +399,7 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
       room && activeTab === 'details' ? h(GroupOverview, { room, roster, actions, usage, useWork, useComputer, openSettings: () => setView('settings') }) : null,
       bot && activeTab === 'computer' ? h(ComputerView, { bot, actions, hooks: { useComputer } }) : null,
       bot && activeTab === 'details' ? [
+        h(NowCard, { key: 'now', bot, roster, useWork, running, actions }),
         h(RunStats, { key: 'stats', bot, part, running, actions }),
         h('div', { key: 'model', className: 'bt-drawer-model' },
           h('div', { className: 'bt-section-title' }, t('Model')),
