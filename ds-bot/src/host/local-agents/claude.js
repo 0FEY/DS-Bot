@@ -674,9 +674,15 @@ class ClaudeSession {
   }
 }
 
-function claudeActivity(block) {
+export function claudeActivity(block) {
   const name = block.name ?? 'tool'
   const input = block.input !== null && typeof block.input === 'object' ? block.input : {}
+  if (/^(?:Agent|Task)$/i.test(name)) {
+    const kind = [input.subagent_type, input.subagentType].find(value => typeof value === 'string' && value.trim() !== '')?.trim().slice(0, 48)
+    const detail = [input.description, input.prompt].find(value => typeof value === 'string' && value.trim() !== '')?.replace(/\s+/g, ' ').trim().slice(0, 120)
+    const head = kind ? `Subagent (${kind})` : 'Subagent'
+    return detail ? `${head}: ${detail}` : head
+  }
   const command = input.command ?? input.cmd
   const detail = typeof command === 'string' && command.trim() !== ''
     ? `\`${command.trim().slice(0, 160)}\``

@@ -322,6 +322,16 @@ export class AcpEngine {
         }
         if (call.status !== 'pending' && !['read', 'search', 'think'].includes(call.kind)) session.cwd = undefined
         const team = ownToolCall(call)
+        const asyncSubagent = !team && isAsyncSubagentCall(call)
+        if (!team && session.promptTurn !== undefined) {
+          if (asyncSubagent) {
+            const subagentKey = id ?? `anon:${session.promptTurn.anonSubagentSeq = (session.promptTurn.anonSubagentSeq ?? 0) + 1}`
+            if (update.status === 'failed') session.promptTurn.asyncSubagents.delete(subagentKey)
+            else session.promptTurn.asyncSubagents.set(subagentKey, subagentLabel(call))
+          } else if (terminal && update.status !== 'failed' && isSubagentClearCall(call)) {
+            session.promptTurn.asyncSubagents.clear()
+          }
+        }
         const described = describeCall(call)
         const reported = id !== undefined && session.reportedToolCalls.has(id)
         const markReported = () => {
@@ -357,7 +367,13 @@ export class AcpEngine {
         }
         // The CLI can resume thinking without another activity event; once the
         // last tracked call ends, the live indicator must stop naming that call.
-        if (terminal && known !== undefined && session.toolCalls.size === 0) session.push({ type: 'idle' })
+        // Only an async subagent launch that just completed transitions to a
+        // waiting status; unrelated later tools return to idle normally.
+        if (terminal && session.toolCalls.size === 0) {
+          const waiting = asyncSubagent && update.status !== 'failed' ? waitingSubagentStatus(session.promptTurn) : undefined
+          if (waiting !== undefined) session.push({ type: 'status', text: waiting, waiting: true })
+          else if (known !== undefined) session.push({ type: 'idle' })
+        }
         break
       }
       case 'plan':
@@ -762,6 +778,7 @@ export class AcpEngine {
       sawStepWork: false,
       openToolCalls: new Set(),
       closedToolCalls: new Set(),
+      asyncSubagents: new Map(),
     }
     const onAbort = () => { turn.cancelled = true }
     signal?.addEventListener('abort', onAbort, { once: true })
@@ -792,10 +809,11 @@ export class AcpEngine {
     return session.running === true
   }
 
-  // A tool call of the running prompt has started and not yet completed or failed.
+  // A tool call (or an async background subagent) of the running prompt is still active.
   toolRunning(session) {
     const turn = session?.promptTurn
-    return session?.running === true && turn !== undefined && !turn.cancelled && turn.openToolCalls.size > 0
+    return session?.running === true && turn !== undefined && !turn.cancelled
+      && (turn.openToolCalls.size > 0 || (turn.asyncSubagents?.size ?? 0) > 0)
   }
 
   // The agent's own compaction, through the command it lists for it. False when it
@@ -1390,8 +1408,80 @@ const callOf = (session, toolCall) => mergeCall(toolCall?.toolCallId === undefin
 const CHANGE_KINDS = new Set(['edit', 'delete', 'move', 'execute'])
 const VERBS = { read: 'Read', edit: 'Edit', delete: 'Delete', move: 'Move', search: 'Search', execute: 'Run', think: 'Think', fetch: 'Fetch' }
 const inputOf = call => (call?.rawInput !== null && typeof call?.rawInput === 'object' ? call.rawInput : {})
+const callInputOf = (call) => {
+  const raw = inputOf(call)
+  if (Object.keys(raw).length > 0) return raw
+  return call?.args !== null && typeof call?.args === 'object' ? call.args : {}
+}
+const toolNameOf = call => String(call?.name ?? call?.toolName ?? call?._meta?.['cognition.ai/toolName'] ?? '').trim()
+const firstText = (...values) => values.find(value => typeof value === 'string' && value.trim() !== '')?.trim()
+const clipText = (text, max = 120) => {
+  const oneLine = String(text ?? '').replace(/\s+/g, ' ').trim()
+  return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine
+}
+const EXPLICIT_SUBAGENT_TOOL = /^(?:invoke_subagent|subagent(?:_fork)?|spawn_(?:sub)?agent)$/i
+const GENERIC_SUBAGENT_TOOL = /^(?:agent|task)$/i
+const ASYNC_SUBAGENT_TOOL = /^invoke_subagent$/i
+const isSwarmSpawn = (name, input) => /^swarm$/i.test(name) && String(input.action ?? '').toLowerCase() === 'add'
+const hasSubagentInput = (input) => firstText(input.Role, input.role, input.TypeName, input.type_name, input.subagent_type, input.subagentType, input.Prompt, input.prompt) !== undefined
+const isSubagentCall = (call) => {
+  if (ownToolCall(call)) return false
+  const name = toolNameOf(call)
+  const input = callInputOf(call)
+  if (EXPLICIT_SUBAGENT_TOOL.test(name)) return true
+  if (GENERIC_SUBAGENT_TOOL.test(name)) return hasSubagentInput(input)
+  if (/^run_workflow$/i.test(name)) return firstText(input.Description, input.description, input.ScriptPath, input.Script) !== undefined
+  return isSwarmSpawn(name, input)
+}
+const isAsyncSubagentCall = (call) => {
+  if (ownToolCall(call)) return false
+  const name = toolNameOf(call)
+  if (ASYNC_SUBAGENT_TOOL.test(name)) return true
+  return isSwarmSpawn(name, callInputOf(call))
+}
+const isSubagentClearCall = (call) => {
+  const name = toolNameOf(call)
+  if (!/^manage_subagents$/i.test(name)) return false
+  return /^kill_?all$/i.test(String(callInputOf(call).Action ?? callInputOf(call).action ?? '').trim())
+}
+const subagentLabel = (call) => {
+  const name = toolNameOf(call)
+  const input = callInputOf(call)
+  const role = firstText(input.Role, input.role, input.name, input.Name)
+  if (role !== undefined) return clipText(role, 48)
+  const kind = firstText(input.TypeName, input.type_name, input.subagent_type, input.subagentType, input.type)
+  if (kind !== undefined) return clipText(kind, 48)
+  if (/^run_workflow$/i.test(name)) {
+    const desc = firstText(input.Description, input.description)
+    return desc !== undefined ? clipText(desc, 48) : 'workflow'
+  }
+  return ''
+}
+const describeSubagentCall = (call) => {
+  const name = toolNameOf(call)
+  const input = callInputOf(call)
+  const role = firstText(input.Role, input.role, input.name, input.Name)
+  const kind = firstText(input.TypeName, input.type_name, input.subagent_type, input.subagentType, input.type)
+  const summary = firstText(input.Description, input.description, input.brief, input.Prompt, input.prompt)
+  if (/^run_workflow$/i.test(name)) {
+    return summary ? `Subagent workflow: ${clipText(summary)}` : 'Subagent workflow'
+  }
+  const tag = role && kind && role.toLowerCase() !== kind.toLowerCase()
+    ? `${clipText(role, 48)} · ${clipText(kind, 32)}`
+    : (role ? clipText(role, 48) : kind ? clipText(kind, 32) : '')
+  const head = tag ? `Subagent (${tag})` : 'Subagent'
+  return summary ? `${head}: ${clipText(summary)}` : head
+}
+const waitingSubagentStatus = (turn) => {
+  const count = turn?.asyncSubagents?.size ?? 0
+  if (count === 0) return undefined
+  if (count > 1) return `Waiting on ${count} subagents`
+  const [label] = turn.asyncSubagents.values()
+  return label ? `Waiting on subagent · ${label}` : 'Waiting on subagent'
+}
 // One line a person can act on: what kind of action, on what.
 export const describeCall = (call) => {
+  if (isSubagentCall(call)) return describeSubagentCall(call)
   const input = inputOf(call)
   const command = input.command ?? input.cmd ?? input.CommandLine
   const target = typeof command === 'string' ? `\`${command.length > 160 ? `${command.slice(0, 157)}…` : command}\``
