@@ -1076,7 +1076,7 @@ export function install(rt) {
         const approvedImageRoot = async (dirs) => {
           for (const dir of dirs ?? []) {
             const approved = await approvedRealDirectory(dir)
-            const rooted = approved === undefined ? undefined : await rootedAccessPath(cleanPath, approved, approved)
+            const rooted = approved === undefined ? undefined : await rootedAccessPath(cleanPath, dir, approved)
             if (rooted !== undefined && within(rooted, approved) && within(realPath, approved)) return { approved, rooted }
           }
           return undefined
@@ -1155,7 +1155,7 @@ export function install(rt) {
     const realTeam = team === undefined ? undefined : await realOf(team)
     const hitsSensitive = async (dir) => {
       const realDir = await realOf(dir)
-      const workspaceException = realTeam !== undefined && within(realPath, realTeam) && realTeam !== realDir && within(realTeam, realDir)
+      const workspaceException = realTeam !== undefined && within(realPath, realTeam) && !within(realDir, realTeam) && within(realTeam, realDir)
       return [resolve(dir), realDir].some(candidate => within(realPath, candidate) && !workspaceException)
     }
     let sensitive = false

@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { open as openFile, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { test } from 'node:test'
-import { approvedRealDirectory, drainFileHandle, openFileWithinRoot, readFileWithinRoot } from '../src/host/safe-file.js'
+import { approvedRealDirectory, drainFileHandle, openFileWithinRoot, readFileWithinRoot, sameRealEntry } from '../src/host/safe-file.js'
 
 const fixture = (t, name) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), `dsb-safe-file-${name}-`)))
@@ -136,10 +136,10 @@ test('approvedRealDirectory and reads tolerate a case-only spelling of a real wo
   // realpath reports the on-disk casing. The entry itself is verified by lstat
   // and inode, so a case-only difference must not be read as an escape.
   const disk = await realpath(workspace)
-  const swapped = workspace.split('/').map((segment) => {
+  const swapped = workspace.split(sep).map((segment) => {
     if (segment !== 'WorkSpace') return segment
     return 'WORKSPACE'
-  }).join('/')
+  }).join(sep)
   const spelledRoot = await realpath(swapped).catch(() => undefined)
   if (spelledRoot !== disk) {
     t.skip('this volume is case-sensitive')
@@ -147,9 +147,11 @@ test('approvedRealDirectory and reads tolerate a case-only spelling of a real wo
   }
 
   const approved = await approvedRealDirectory(swapped)
-  assert.notEqual(approved, undefined)
+  assert.equal(approved, disk)
   const bytes = await readFileWithinRoot(approved, join(approved, 'plot.png'), 1024)
   assert.equal(bytes.toString(), 'png bytes')
+  const viaSwappedRoot = await readFileWithinRoot(swapped, join(swapped, 'plot.png'), 1024)
+  assert.equal(viaSwappedRoot.toString(), 'png bytes')
 
   // On a case-sensitive spelling where the entry truly does not exist the read fails.
   await assert.rejects(
@@ -196,4 +198,121 @@ test('openFileWithinRoot hands back a readable handle for a verified workspace f
   } finally {
     await handle.close()
   }
+})
+
+test('sameRealEntry accepts verified Windows 8.3 short-name aliases and blocks reparse, subst, UNC, and non-8.3 redirects', async () => {
+  const statOf = (ino, { symlink = false } = {}) => ({ dev: 42, ino, isSymbolicLink: () => symlink })
+  const makeWinFs = ({ inodes = new Map(), symlinks = new Set(), junctions = new Set(), realpaths = new Map() } = {}) => ({
+    platform: 'win32',
+    lstat: async (target) => {
+      const key = target.toLowerCase()
+      if (!inodes.has(key)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      return statOf(inodes.get(key), { symlink: symlinks.has(key) })
+    },
+    readlink: async (target) => {
+      const key = target.toLowerCase()
+      if (symlinks.has(key) || junctions.has(key)) return 'C:\\outside'
+      throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' })
+    },
+    realpath: async (target) => {
+      const key = target.toLowerCase()
+      if (!realpaths.has(key)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      return realpaths.get(key)
+    },
+  })
+
+  // 1. Typical Windows 8.3 short-name path (`RUNNER~1` -> `runneradmin`) + mixed casing.
+  const normalWin = makeWinFs({
+    inodes: new Map([
+      ['c:\\work\\runner~1', 101],
+      ['c:\\work\\runneradmin', 101],
+      ['c:\\work\\runner~1\\appdata\\local\\temp\\work\\report~1.pdf', 202],
+      ['c:\\work\\runneradmin\\appdata\\local\\temp\\work\\report-final.pdf', 202],
+    ]),
+    realpaths: new Map([
+      ['c:\\work\\runner~1', 'C:\\Work\\runneradmin'],
+      ['c:\\work\\runner~1\\appdata\\local\\temp\\work\\report~1.pdf', 'C:\\Work\\runneradmin\\AppData\\Local\\Temp\\work\\report-final.pdf'],
+    ]),
+  })
+  assert.equal(
+    await sameRealEntry(
+      'C:\\Work\\RUNNER~1\\AppData\\Local\\Temp\\work\\report.pdf',
+      'C:\\Work\\runneradmin\\AppData\\Local\\Temp\\work\\report.pdf',
+      normalWin,
+    ),
+    true,
+  )
+  assert.equal(
+    await sameRealEntry(
+      'c:\\work\\runner~1\\AppData\\Local\\Temp\\WORK\\REPORT~1.PDF',
+      'C:\\Work\\runneradmin\\AppData\\Local\\Temp\\work\\report-final.pdf',
+      normalWin,
+    ),
+    true,
+  )
+
+  // 2. A Windows junction or symlink whose name mimics an 8.3 short name is rejected.
+  const junctionWin = makeWinFs({
+    inodes: new Map([
+      ['c:\\work\\evil~1', 301],
+      ['c:\\work\\victim', 301],
+    ]),
+    junctions: new Set(['c:\\work\\evil~1']),
+    realpaths: new Map([['c:\\work\\evil~1', 'C:\\Work\\victim']]),
+  })
+  assert.equal(
+    await sameRealEntry('C:\\Work\\EVIL~1\\secret.pdf', 'C:\\Work\\victim\\secret.pdf', junctionWin),
+    false,
+  )
+  const symlinkWin = makeWinFs({
+    inodes: new Map([
+      ['c:\\work\\evil~1', 301],
+      ['c:\\work\\victim', 301],
+    ]),
+    symlinks: new Set(['c:\\work\\evil~1']),
+    realpaths: new Map([['c:\\work\\evil~1', 'C:\\Work\\victim']]),
+  })
+  assert.equal(
+    await sameRealEntry('C:\\Work\\EVIL~1\\secret.pdf', 'C:\\Work\\victim\\secret.pdf', symlinkWin),
+    false,
+  )
+
+  // 3. Different inode, non-8.3 segment swap, subst drive, depth change, and UNC are all rejected.
+  const mismatchedInode = makeWinFs({
+    inodes: new Map([
+      ['c:\\work\\runner~1', 101],
+      ['c:\\work\\runneradmin', 999],
+    ]),
+    realpaths: new Map([['c:\\work\\runner~1', 'C:\\Work\\runneradmin']]),
+  })
+  assert.equal(
+    await sameRealEntry('C:\\Work\\RUNNER~1\\a.pdf', 'C:\\Work\\runneradmin\\a.pdf', mismatchedInode),
+    false,
+  )
+  assert.equal(
+    await sameRealEntry('C:\\Work\\approved-parent\\extra', 'C:\\Work\\outside\\extra', normalWin),
+    false,
+  )
+  assert.equal(
+    await sameRealEntry('Z:\\work\\report.pdf', 'C:\\work\\report.pdf', normalWin),
+    false,
+  )
+  assert.equal(
+    await sameRealEntry('C:\\RUNNER~1\\report.pdf', 'C:\\Work\\runneradmin\\report.pdf', normalWin),
+    false,
+  )
+  assert.equal(
+    await sameRealEntry('\\\\server\\share\\RUNNER~1\\a.pdf', '\\\\server\\share\\runneradmin\\a.pdf', normalWin),
+    false,
+  )
+
+  // 4. POSIX never applies Windows 8.3 short-name tolerance.
+  assert.equal(
+    await sameRealEntry('/tmp/RUNNER~1/a.pdf', '/tmp/runneradmin/a.pdf', { ...normalWin, platform: 'linux' }),
+    false,
+  )
+  assert.equal(
+    await sameRealEntry('/tmp/RUNNER~1/a.pdf', '/tmp/runneradmin/a.pdf', { ...normalWin, platform: 'darwin' }),
+    false,
+  )
 })

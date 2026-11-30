@@ -2,7 +2,7 @@
 // then reads only from the already-open descriptor.
 import { constants } from 'node:fs'
 import { lstat, open, readlink, realpath } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path'
 import { within } from './folders.js'
 
 const makeError = (reason, message) => Object.assign(new Error(message), { safeFileReason: reason })
@@ -41,11 +41,13 @@ export const rootedAccessPath = async (input, root, realRoot = root) => {
   const canonicalRoot = resolve(realRoot)
   const direct = rootedPath(input, root, canonicalRoot)
   if (direct !== undefined || !isAbsolute(String(input ?? ''))) return direct
+  const canonicalDisk = await realpath(canonicalRoot).catch(() => canonicalRoot)
   const absolute = resolve(input)
   const matches = []
   for (let at = absolute; ;) {
     at = resolve(at, '..')
-    if (await realpath(at).catch(() => undefined) === canonicalRoot) matches.push(at)
+    const diskAt = await realpath(at).catch(() => undefined)
+    if (typeof diskAt === 'string' && sameEntrySpelling(diskAt, canonicalDisk)) matches.push(at)
     if (resolve(at, '..') === at) break
   }
   const rootSpelling = matches.at(-1)
@@ -56,18 +58,21 @@ export const rootedAccessPath = async (input, root, realRoot = root) => {
 // keeps its own spelling while lstat accepts any casing of it. Once the entry
 // itself is verified (lstat, not a link, same inode) a difference in letter
 // case alone cannot rename the entry to another file, so it is not an escape.
-const caseInsensitivePlatform = process.platform === 'win32' || process.platform === 'darwin'
-const sameEntrySpelling = (linkSpelling, diskSpelling) => diskSpelling === linkSpelling
-  || (caseInsensitivePlatform && typeof diskSpelling === 'string' && diskSpelling.toLowerCase() === linkSpelling.toLowerCase())
+const sameEntrySpelling = (linkSpelling, diskSpelling, platform = process.platform) => diskSpelling === linkSpelling
+  || ((platform === 'win32' || platform === 'darwin') && typeof diskSpelling === 'string' && diskSpelling.toLowerCase() === linkSpelling.toLowerCase())
 
-// An extra folder is a root only when the configured path itself is the real
-// directory: no symlink leaf and no symlink-containing spelling of it.
-export const approvedRealDirectory = async (dir) => {
-  const resolved = resolve(dir)
-  const info = await lstat(resolved).catch(() => undefined)
-  if (info?.isDirectory() !== true || info.isSymbolicLink() || await windowsReparsePoint(resolved, info)) return undefined
-  const realDir = await realpath(resolved).catch(() => undefined)
-  return typeof realDir === 'string' && sameEntrySpelling(resolved, realDir) ? resolved : undefined
+// Windows NTFS 8.3 short names (e.g. `RUNNER~1`, `PROGRA~1`, `REPORT~1.PDF`)
+// keep a `~<digits>` stem inside at most 8.3 characters with no spaces.
+const WINDOWS_SHORT_NAME = /^[^\s\\/.]{1,8}(?:\.[^\s\\/.]{1,3})?$/
+const WINDOWS_SHORT_TILDE = /~\d+(?:\.[^\s\\/.]{1,3})?$/
+const isWindowsShortName = segment => WINDOWS_SHORT_NAME.test(segment) && WINDOWS_SHORT_TILDE.test(segment)
+
+const splitAbsolute = (value, pathApi) => {
+  const parsed = pathApi.parse(value)
+  if (!parsed.root) return undefined
+  const rest = value.slice(parsed.root.length)
+  const segments = rest === '' ? [] : rest.split(/[\\/]+/).filter(Boolean)
+  return { root: parsed.root, segments }
 }
 
 const sameInode = (a, b) => a.dev === b.dev && a.ino === b.ino
@@ -78,10 +83,67 @@ const closeAll = async (handles) => {
 
 // Node lstat does not expose every Windows reparse-tag kind. readlink catches
 // junctions and other link-like reparse points that isSymbolicLink misses.
-const windowsReparsePoint = async (path, info) => {
-  if (process.platform !== 'win32') return false
+const windowsReparsePoint = async (path, info, { platform = process.platform, readlink: readlinkFn = readlink } = {}) => {
+  if (platform !== 'win32') return false
   if (info.isSymbolicLink()) return true
-  return readlink(path).then(() => true, () => false)
+  return readlinkFn(path).then(() => true, () => false)
+}
+
+// Verifies that `candidate` names the same on-disk entry as `disk = realpath(candidate)`
+// without crossing any symlink, junction, mount point, or subst drive. On Windows,
+// callers such as `os.tmpdir()` and `fs.realpathSync()` can supply 8.3 short-name
+// segments (`RUNNER~1` for `runneradmin`); those are accepted only when every
+// differing segment is a valid 8.3 short name pointing to the same non-reparse inode
+// inside the same parent directory.
+export const sameRealEntry = async (candidate, disk, {
+  platform = process.platform,
+  lstat: lstatFn = lstat,
+  readlink: readlinkFn = readlink,
+  realpath: realpathFn = realpath,
+} = {}) => {
+  if (typeof candidate !== 'string' || typeof disk !== 'string' || candidate === '' || disk === '') return false
+  if (sameEntrySpelling(candidate, disk, platform)) return true
+  if (platform !== 'win32') return false
+  if (WINDOWS_UNC.test(candidate) || WINDOWS_UNC.test(disk)) return false
+  const pathApi = platform === 'win32' ? win32 : posix
+  const candParts = splitAbsolute(candidate, pathApi)
+  const diskParts = splitAbsolute(disk, pathApi)
+  if (candParts === undefined || diskParts === undefined) return false
+  if (candParts.root.toLowerCase() !== diskParts.root.toLowerCase()) return false
+  if (candParts.segments.length !== diskParts.segments.length) return false
+  let candAt = candParts.root
+  let diskAt = diskParts.root
+  let sawShort = false
+  for (let index = 0; index < candParts.segments.length; index += 1) {
+    const candSeg = candParts.segments[index]
+    const diskSeg = diskParts.segments[index]
+    candAt = pathApi.join(candAt, candSeg)
+    diskAt = pathApi.join(diskAt, diskSeg)
+    if (candSeg.toLowerCase() === diskSeg.toLowerCase()) continue
+    if (!isWindowsShortName(candSeg)) return false
+    sawShort = true
+    const candInfo = await lstatFn(candAt).catch(() => undefined)
+    if (candInfo === undefined || candInfo.isSymbolicLink() || await windowsReparsePoint(candAt, candInfo, { platform, readlink: readlinkFn })) {
+      return false
+    }
+    const diskInfo = await lstatFn(diskAt).catch(() => undefined)
+    if (diskInfo === undefined || diskInfo.isSymbolicLink() || !sameInode(candInfo, diskInfo)) return false
+    const resolvedAt = await realpathFn(candAt).catch(() => undefined)
+    if (!sameEntrySpelling(diskAt, resolvedAt ?? '', platform)) return false
+  }
+  return sawShort
+}
+
+// An extra folder is a root only when the configured path itself is the real
+// directory: no symlink leaf and no symlink-containing spelling of it. Returns
+// the canonical on-disk spelling so containment checks against `realpath()`
+// match even when the configured path used case-folding or Windows 8.3 aliases.
+export const approvedRealDirectory = async (dir) => {
+  const resolved = resolve(dir)
+  const info = await lstat(resolved).catch(() => undefined)
+  if (info?.isDirectory() !== true || info.isSymbolicLink() || await windowsReparsePoint(resolved, info)) return undefined
+  const realDir = await realpath(resolved).catch(() => undefined)
+  return typeof realDir === 'string' && await sameRealEntry(resolved, realDir) ? realDir : undefined
 }
 
 const chainFor = async (root, target) => {
@@ -117,7 +179,7 @@ const segmentsFor = (root, target) => relative(resolve(root), resolve(target)).s
 const verifyRealChain = async (chain) => {
   for (const entry of chain) {
     const disk = await realpath(entry.path).catch(() => undefined)
-    if (!sameEntrySpelling(entry.path, disk ?? '')) throw outside()
+    if (!await sameRealEntry(entry.path, disk ?? '')) throw outside()
   }
 }
 
