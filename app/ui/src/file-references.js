@@ -366,25 +366,28 @@ function scanFileRefs(text, { allowAt = false } = {}) {
   const matches = []
   let resumedAt = -1
   let wordFloor = 0
-  let uncutUntil = -1
-  // End of the old token a cut split: tokens inside it that could not be cut themselves were never seen
-  // before, so meeting one resumes the old scan at its end.
+  // End of the old token a cut split. Inside it the old scan saw nothing else, so a token there that cannot
+  // be cut itself, or that would run past the end, hands back to the old scan at exactly that end. A user's
+  // `@"quoted"` ref is the exception: it is chipped whole.
   let splitEnd = -1
+  // Text after `@"` on the same line was scanned inside the quotes whenever the quoted ref did not match
+  // there; it is never cut. `quoteAt` is the last `"` on the line before the scan position.
+  let quoteAt = -1
+  let quoteScan = 0
   USER_PATH_SCAN_RE.lastIndex = 0
   let m
   while ((m = USER_PATH_SCAN_RE.exec(text)) !== null) {
     const start = m.index
     let raw = m[0]
     const boundary = isTokenBoundaryBefore(text, start)
+    const quotedRef = m[1] !== undefined && allowAt && boundary
+    if (start < splitEnd && start + raw.length > splitEnd && !quotedRef) {
+      USER_PATH_SCAN_RE.lastIndex = splitEnd
+      splitEnd = -1
+      continue
+    }
     if (m[1] !== undefined) {
-      if (!allowAt || !boundary) {
-        // Inside a token a cut split, dev had eaten the `@` and scanned inside the quotes uncut.
-        if (start < splitEnd) {
-          USER_PATH_SCAN_RE.lastIndex = start + 1
-          uncutUntil = start + raw.length
-        }
-        continue
-      }
+      if (!quotedRef) continue
       const target = parseFileTarget(m[1])
       if (!target) continue
       matches.push({ start, end: start + raw.length, raw, label: target.display, target })
@@ -400,8 +403,16 @@ function scanFileRefs(text, { allowAt = false } = {}) {
       splitEnd = -1
       continue
     }
-    if (cut > 0 && raw.length <= MAX_CUT_TOKEN && start >= uncutUntil && plain) {
-      if (start >= splitEnd) splitEnd = start + raw.length
+    for (; quoteScan < start; quoteScan++) {
+      const c = text[quoteScan]
+      if (c === '"') quoteAt = quoteScan
+      else if (c === '\n' || c === '\r') quoteAt = -1
+    }
+    const uncut = quoteAt > 0 && text[quoteAt - 1] === '@'
+    if (cut > 0 && raw.length <= MAX_CUT_TOKEN && !uncut && plain) {
+      if (start >= splitEnd) {
+        splitEnd = start + raw.length
+      }
       raw = head
       USER_PATH_SCAN_RE.lastIndex = start + cut
       resumedAt = start + cut + 1
