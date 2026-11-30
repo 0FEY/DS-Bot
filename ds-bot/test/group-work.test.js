@@ -656,6 +656,62 @@ for (const end of ['disposed', 'interrupted', 'completed']) test(`startup checks
   assert.equal(caller.inbox.nextTurn.length, 0, 'an answered question must not be replayed')
 })
 
+for (const state of ['claimed', 'aborted', 'queued without inbox', 'queued then running']) test(
+  `startup checks an unconsumed group question that is ${state}`, async (t) => {
+  let host
+  host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
+  const { workId } = rt.openRoomCall(rt.roomOf('r1'), 'a', [rt.botOf('b')]).children[0].work
+  const { targetWorkId, message } = rt.askBackWork(workId, 'Which guide should I check?')
+  rt.coordDb.parkWaiting(workId)
+  const caller = host.agentOf('ga')
+  await rt.wakeRoomClarification(targetWorkId, 'ask', message)
+  const [first] = caller.inbox.nextTurn
+  caller.inbox.remove(first.id)
+  const events = [
+    { seq: 1, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [first] } },
+  ]
+  if (state === 'aborted') events.push(
+    { seq: 2, type: 'turn/start', data: { turn: 1 } },
+    { seq: 3, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+  )
+  caller.session.snapshotEvents = () => events
+  const queryDeliveryStatus = rt.queryDeliveryStatus
+  const observed = []
+  rt.queryDeliveryStatus = async (sid, query, opts) => {
+    if (sid !== 'ga' || query.idempotencyKey !== first.source.exchangeId) return queryDeliveryStatus(sid, query, opts)
+    if (state === 'queued then running' && observed.length === 1) {
+      events.push(
+        { seq: 2, type: 'turn/start', data: { turn: 1 } },
+        { seq: 3, type: 'user/message', data: { source: first.source } },
+      )
+      caller.status = 'running'
+    }
+    const delivery = state === 'claimed' ? { status: 'claimed', consumed: false } : await queryDeliveryStatus(sid, query, opts)
+    observed.push([delivery.status, delivery.consumed])
+    return delivery
+  }
+
+  await rt.settleRoomBatches()
+  assert.deepEqual(observed[0], [state.startsWith('queued') ? 'queued' : state, false])
+  if (state === 'queued then running') {
+    assert.deepEqual(observed[1], ['running', true], 'reconciliation must recheck a missing queued question after hydration')
+    assert.equal(caller.inbox.nextTurn.length, 0, 'do not replay a question already in a live turn')
+    return
+  }
+  assert.equal(caller.inbox.nextTurn.length, 1, 'reconciliation must requeue a lost question')
+  if (state === 'queued without inbox') assert.deepEqual(observed[1], ['queued', false])
+  assert.notEqual(caller.inbox.nextTurn[0].source.exchangeId, first.source.exchangeId)
+  await rt.settleRoomBatches()
+  assert.equal(caller.inbox.nextTurn.length, 1, 'the replacement must not be queued twice')
+  assert.match(text(host.begin('ga')), /Which guide should I check\?/)
+  await host.tool('answer_work', { work_id: workId, answer: 'Check the setup guide.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('gb')), /Check the setup guide\./)
+  host.finish('gb', 'The setup guide is correct.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+})
+
 for (const [queued, outcome] of [false, true].flatMap(queued =>
   ['aborted', 'completed', 'yielded', 'running'].map(outcome => [queued, outcome]))) test(
   `startup delivers a saved group question ${queued ? 'parked in' : 'that never reached'} the caller inbox (${outcome})`, async (t) => {

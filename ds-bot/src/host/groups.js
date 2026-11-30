@@ -956,13 +956,28 @@ export function install(rt) {
       const session = await groupSessionFor(room, member)
       if (session === undefined) return true
       let queuedAgent
-      let interruptedAsk = false
+      let queued
+      let retryAsk = false
       if (recover) {
-        const delivery = await rt.queryDeliveryStatus(session.id, { idempotencyKey: exchangeId })
-        interruptedAsk = kind === 'ask' && delivery?.status === 'aborted' && delivery.consumed === true
-          && (delivery.cancelCause === 'disposed' || delivery.cancelCause === 'interrupted' || delivery.turnEndKind === 'interrupted')
-        if (delivery?.status === 'queued') queuedAgent = await rt.resolveAgent(session.id)
-        else if (!interruptedAsk && (delivery?.status !== 'not_found' || (message.readAt != null && restartKey === undefined))) return true
+        const query = { idempotencyKey: exchangeId }
+        let delivery = await rt.queryDeliveryStatus(session.id, query)
+        if (delivery?.status === 'queued' || delivery?.status === 'claimed') {
+          queuedAgent = await rt.resolveAgent(session.id)
+          queued = findParkedRoomDelivery(queuedAgent, exchangeId)
+          if (queued === undefined) {
+            delivery = await rt.queryDeliveryStatus(session.id, query, { liveStatus: queuedAgent.status })
+            if (delivery?.status === 'queued') queued = findParkedRoomDelivery(queuedAgent, exchangeId)
+          }
+        }
+        const lostQueue = delivery?.status === 'queued' && queued === undefined
+        const lostClaim = delivery?.status === 'claimed' && queuedAgent?.status !== 'running'
+        const interrupted = delivery?.status === 'aborted'
+          && (delivery.consumed !== true || delivery.cancelCause === 'disposed'
+            || delivery.cancelCause === 'interrupted' || delivery.turnEndKind === 'interrupted')
+        retryAsk = kind === 'ask' && (lostQueue || lostClaim || interrupted)
+        if (queued === undefined && !retryAsk
+          && (delivery?.status !== 'not_found' || (message.readAt != null && restartKey === undefined))) return true
+        if (lostQueue && retryAsk) rt.warn('ds-bot: queued group question %s missing from Session inbox', exchangeId)
       }
       const latest = handle.getWork(workId)
       if (latest === undefined || TERMINAL_STATUSES.has(latest.status) || isHeldRoomStatus(latest.status)) return true
@@ -971,14 +986,13 @@ export function install(rt) {
         if (recover && (!asker || TERMINAL_STATUSES.has(asker.status) || isHeldRoomStatus(asker.status))) return true
         const waits = handle.listWaits({ workId: payload.askWork, kind: 'ask', status: 'open' })
         if (!waits.some(wait => wait.waitId === message.waitId)) return true
-        if (interruptedAsk) {
+        if (retryAsk) {
           exchangeId = restartPrefix + randomUUID()
           if (!handle.replaceInboxDeliveryKey(workId, seq, message.dshIdempotencyKey, exchangeId)) return true
         }
-        if (queuedAgent !== undefined) {
+        if (queued !== undefined) {
           // Questions are keyed per inbox row; the caller's active key may belong to its own delegation.
-          const queued = findParkedRoomDelivery(queuedAgent, exchangeId)
-          if (queued !== undefined) await wakeParkedRoomDelivery(queuedAgent, exchangeId, queued)
+          await wakeParkedRoomDelivery(queuedAgent, exchangeId, queued)
           return true
         }
       } else {
