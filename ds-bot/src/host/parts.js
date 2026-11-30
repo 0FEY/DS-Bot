@@ -20,6 +20,7 @@ import { LlmError, createAssistantMessage, createSystemMessage, createUserMessag
 import { openTurnAt } from './btw.js'
 import { AUTO_SWITCH_RESUME_LIMIT, HANDOFF_ACK, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isSilentTurnText, LOCAL_AGENT_SESSION_LOST_LIMIT, REPLY_KIND, SOURCE_KIND } from './constants.js'
 import { BLOCKING_CODES, PAUSED_CODES } from './turns.js'
+import { normalizeFailureCode } from './overload.js'
 import { DEFAULT_BYTES_PER_TOKEN, computeHandoffBudget, countMessageAttachments, fitHandoffHistory, measureMessagesBytes, utf8Bytes } from './handoff-budget.js'
 import { FORWARDED_UNKNOWN_SOURCE_KIND, isContextOnlyMessage, isContextOnlySource, isSilentBotSource } from './context-messages.js'
 import { buildCheckpointPack, extractToolTrail, toolArgSummary as summarizeToolArg } from './context-pack.js'
@@ -744,6 +745,72 @@ export function install(rt) {
     return parts
   }
 
+  // Assembles all parts belonging to a background task: hydrated `inheritedSegments`
+  // (keeping strict `throughSeq` caps on non-forked parent refs), the task's own earlier
+  // `segments`, and its current `sessionId`, deduplicated in chronological order.
+  function partsOfTaskRecord(bot, task) {
+    // A foreground turn moved into a background task keeps read_own_chat access to the
+    // Bot's earlier parts frozen at handoff time, without shifting on later foreground rollovers.
+    // Hydrate slim inherited refs against `bot.segments` so `note`/`fallback`/`noteFrom`
+    // stay available to `read_own_chat({ part: N })` and overflow `earlierNote`.
+    const bySession = new Map((bot.segments ?? []).filter(seg => seg?.sessionId).map(seg => [seg.sessionId, seg]))
+    const currentId = typeof task.sessionId === 'string' && task.sessionId !== '' ? task.sessionId : undefined
+    const seen = new Set(currentId ? [currentId] : [])
+    const inherited = []
+    for (const seg of Array.isArray(task.inheritedSegments) ? task.inheritedSegments : []) {
+      const sid = typeof seg?.sessionId === 'string' && seg.sessionId !== '' ? seg.sessionId : undefined
+      if (sid === undefined || seen.has(sid)) continue
+      seen.add(sid)
+      if (!bySession.has(sid)) {
+        inherited.push(seg)
+        continue
+      }
+      const base = bySession.get(sid)
+      if (Number.isInteger(seg.throughSeq)) {
+        // Bounded inherited refs (non-forked task_start) stay strictly capped at branch time
+        // and never hydrate a closing handoff note written for post-branch foreground turns.
+        inherited.push({
+          ...seg,
+          ...(seg.endedAt === undefined && base.endedAt !== undefined ? { endedAt: base.endedAt } : {}),
+          throughSeq: seg.throughSeq,
+        })
+      } else {
+        inherited.push({ ...base, ...seg })
+      }
+    }
+    const ownSegments = []
+    for (const seg of Array.isArray(task.segments) ? task.segments : []) {
+      const sid = typeof seg?.sessionId === 'string' && seg.sessionId !== '' ? seg.sessionId : undefined
+      if (sid === undefined || seen.has(sid)) continue
+      seen.add(sid)
+      ownSegments.push(seg)
+    }
+    const segments = [...inherited, ...ownSegments]
+    const result = currentId !== undefined
+      ? partsOf(bot.id, undefined, segments, currentId)
+      : segments.map((segment, index) => ({ ...segment, number: index + 1, startedAt: segments[index - 1]?.endedAt ?? (task.startedAt ?? bot.createdAt) }))
+    const tailSeg = segments.at(-1)
+    if (task.startedAt !== undefined
+      && (tailSeg === undefined
+        || tailSeg.endedAt === undefined
+        || (ownSegments.length === 0 && Number.isInteger(tailSeg.throughSeq)))
+      && currentId !== undefined
+      && result.at(-1)?.sessionId === currentId) {
+      result.at(-1).startedAt = task.startedAt
+    }
+    if (task.endedAt !== undefined && currentId !== undefined && result.at(-1)?.sessionId === currentId) {
+      result.at(-1).endedAt = task.endedAt
+    }
+    return result
+  }
+
+  function partsOfTask(botId, taskId) {
+    const bot = botId === undefined ? undefined : rt.botOf(botId)
+    if (bot === undefined || typeof taskId !== 'string' || taskId === '') return []
+    const task = (bot.tasks ?? []).find(item => item?.id === taskId)
+    return task === undefined ? [] : partsOfTaskRecord(bot, task)
+  }
+
   // The parts of one of a Bot's own chat threads: the caller may be a background part
   // opened while the Bot was busy, and its history is its own thread, not the foreground
   // chat. A Session that is one of a thread's earlier parts reads that thread too. A
@@ -753,41 +820,7 @@ export function install(rt) {
     if (bot === undefined) return []
     const thread = sessionId === undefined ? undefined : threadOfPart(bot, sessionId)
     if (thread === undefined) return partsOf(bot.id)
-    if (thread.thread === 'task') {
-      const task = bot.tasks[thread.index]
-      // A foreground turn moved into a background task keeps read_own_chat access to the
-      // Bot's earlier parts frozen at handoff time, without shifting on later foreground rollovers.
-      // Hydrate slim inherited refs against `bot.segments` so `note`/`fallback`/`noteFrom`
-      // stay available to `read_own_chat({ part: N })` and overflow `earlierNote`.
-      const bySession = new Map((bot.segments ?? []).filter(seg => seg?.sessionId).map(seg => [seg.sessionId, seg]))
-      const inherited = (Array.isArray(task.inheritedSegments) ? task.inheritedSegments : [])
-        .map((seg) => {
-          if (!seg?.sessionId || !bySession.has(seg.sessionId)) return seg
-          const base = bySession.get(seg.sessionId)
-          if (Number.isInteger(seg.throughSeq)) {
-            // Bounded inherited refs (non-forked task_start) stay strictly capped at branch time
-            // and never hydrate a closing handoff note written for post-branch foreground turns.
-            return {
-              ...seg,
-              ...(seg.endedAt === undefined && base.endedAt !== undefined ? { endedAt: base.endedAt } : {}),
-              throughSeq: seg.throughSeq,
-            }
-          }
-          return { ...base, ...seg }
-        })
-      const seen = new Set(inherited.map(seg => seg?.sessionId).filter(Boolean))
-      const ownSegments = (thread.segments ?? []).filter(seg => !seen.has(seg?.sessionId))
-      const segments = [...inherited, ...ownSegments]
-      const result = partsOf(bot.id, undefined, segments, task.sessionId)
-      const tailSeg = segments.at(-1)
-      if (task.startedAt !== undefined
-        && tailSeg !== undefined
-        && (tailSeg.endedAt === undefined || (ownSegments.length === 0 && Number.isInteger(tailSeg.throughSeq)))
-        && result.at(-1)?.sessionId === task.sessionId) {
-        result.at(-1).startedAt = task.startedAt
-      }
-      return result
-    }
+    if (thread.thread === 'task') return partsOfTaskRecord(bot, bot.tasks[thread.index])
     return partsOf(bot.id, undefined, thread.segments, rt.chatOf(bot.id))
   }
 
@@ -3083,7 +3116,10 @@ export function install(rt) {
             resolveTarget: () => threadTargetOf(sessionId, owner),
           })
           await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true })
-            .then(() => finishMove?.())
+            .then(() => {
+              finishMove?.()
+              rt.releaseSession?.(sessionId, { reason: 'part-switched' })
+            })
             .catch(error => {
               if (finishMove !== undefined) throw error
               rt.warn('ds-bot: earlier part %s not archived: %s', sessionId, error)
@@ -3302,6 +3338,7 @@ export function install(rt) {
         .then(() => {
           finishMove?.()
           rt.forgetLocalAgentSession?.(agent.id)
+          rt.releaseSession?.(agent.id, { reason: 'part-switched' })
         })
         .catch(error => {
           if (finishMove !== undefined) job.kept = true
@@ -4244,7 +4281,12 @@ export function install(rt) {
 
   function wakeFailedTurnInbox(agent, end) {
     if (agent.status !== 'idle' || lastTurnEnd(agent) !== end || readOnly() || ctx.fiber?.uid === null) return
-    const failCode = end?.data?.reason?.error?.code ?? end?.data?.reason?.failure?.code
+    // Normalize the stored code before blocking: a local agent's capacity overload can
+    // still reach the event as a raw LOCAL_AGENT_ERROR (older session history, a route
+    // whose own error shape bypasses the adapter's normalization), and it must be as
+    // non-blocking here as the LOCAL_AGENT_BUSY turnFailure already yields (#2555).
+    const failError = end?.data?.reason?.error ?? end?.data?.reason?.failure
+    const failCode = failError === undefined || failError === null ? undefined : normalizeFailureCode(failError)
     if (failCode !== undefined && (BLOCKING_CODES.has(failCode) || PAUSED_CODES.has(failCode) || failCode === 'LOCAL_AGENT_SESSION_LOST' || failCode === 'CONTEXT_WINDOW_EXCEEDED')) return
     const id = agent.id
     if (!rt.isBotSession(id) || switches.has(id) || rt.live.get(id)?.lastSwitched || rt.isHandingOff?.(id)) return
@@ -4552,6 +4594,22 @@ export function install(rt) {
     return items
   }
 
+  async function turnBefore(sessionId, beforeSeq, signal) {
+    while (Number.isInteger(beforeSeq)) {
+      const page = await ctx.sessionController.page({
+        address: { kind: 'session', sessionId },
+        beforeSeq,
+        maxMessages: EARLIER_PAGE,
+      }, signal)
+      const start = page.records.findLast(record => record.event.type === 'turn/start')
+      if (start !== undefined) return start.event.data?.turn
+      const next = page.records[0]?.event?.seq
+      if (!page.hasMore || next >= beforeSeq) return undefined
+      beforeSeq = next
+    }
+    return undefined
+  }
+
   async function partPage(parts, index, cursor, steps = false, options = {}) {
     const part = parts[index]
     const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
@@ -4582,27 +4640,7 @@ export function install(rt) {
       ? rawEvents
       : rawEvents.filter(event => !Number.isInteger(event?.seq) || event.seq >= minSeq)
     const hitFloor = minSeq !== undefined && (rawEvents.length === 0 || (Number.isInteger(rawEvents[0]?.seq) && rawEvents[0].seq <= minSeq))
-    let seedTurn
-    if (agent === undefined) {
-      // Without the live session's projection, rows on a page that does not
-      // hold its own turn/start would lose their turn; walk back for it.
-      let before = events[0]?.seq
-      while (Number.isInteger(before) && seedTurn === undefined) {
-        const back = await ctx.sessionController.page({
-          address: { kind: 'session', sessionId: part.sessionId },
-          beforeSeq: before,
-          maxMessages: EARLIER_PAGE,
-        }, signal)
-        const starts = back.records.map(record => record.event).filter(event => event.type === 'turn/start')
-        if (starts.length > 0) {
-          const last = starts.at(-1).data?.turn
-          if (Number.isInteger(last)) seedTurn = last
-          break
-        }
-        if (!back.hasMore) break
-        before = back.records[0]?.event?.seq
-      }
-    }
+    const seedTurn = agent === undefined ? await turnBefore(part.sessionId, events[0]?.seq, signal) : undefined
     const items = displayItems(part.sessionId, events, agent?.session, seedTurn, options)
     if (options.taskView === true) {
       for (const item of items) {
@@ -4767,6 +4805,7 @@ export function install(rt) {
     // chats almost always find both on page one, and a long tool turn that splits across
     // the 60-event boundary keeps walking until it recovers its turn number.
     try {
+      const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
       let beforeSeq
       let latest
       let lastBotAt
@@ -4776,13 +4815,17 @@ export function install(rt) {
           address: { kind: 'session', sessionId },
           ...(beforeSeq !== undefined ? { beforeSeq } : {}),
           maxMessages: EARLIER_PAGE,
-        }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
+        }, signal)
         const events = page.records.map(record => record.event)
         for (const event of events) {
           latestTurn = maxTurn(latestTurn, positiveTurn(event?.data?.turn))
         }
         if (latest === undefined) {
-          const reversed = [...displayItems(sessionId, events)].reverse()
+          // A cold page can start inside a hidden exchange. Use its turn before showing its text.
+          const seedTurn = page.hasMore && events[0]?.type !== 'turn/start' && (state.exchangeTurns[sessionId]?.length ?? 0) > 0
+            ? await turnBefore(sessionId, events[0]?.seq, signal)
+            : undefined
+          const reversed = displayItems(sessionId, events, undefined, seedTurn).reverse()
           const found = reversed.find(item => PREVIEWABLE.has(item.kind))
           if (found !== undefined) {
             latest = { lastAt: found.time ?? 0, preview: previewText(found) }
@@ -4806,7 +4849,10 @@ export function install(rt) {
         ...(mergedBotAt !== undefined ? { lastBotAt: mergedBotAt } : {}),
         ...(mergedTurn !== undefined ? { latestTurn: mergedTurn } : {}),
       })
-    } catch { tails.set(sessionId, { lastAt: 0, preview: '' }) }
+      if (base.lastAt > 0 || base.preview !== '' || mergedTurn !== undefined) rt.notifyLive?.()
+    } catch {
+      if (tails.get(sessionId) === null) tails.delete(sessionId)
+    }
   }
   rt.chatTail = sessionId => {
     if (!tails.has(sessionId)) { tails.set(sessionId, null); void fillTail(sessionId); return undefined }
@@ -5159,11 +5205,21 @@ export function install(rt) {
     }
   }
 
-  const forgetSessionParts = (sessionId) => {
+  const PERMANENT_RETIRE_REASONS = new Set(['part-switched', 'task-archived', 'task-pruned'])
+  const forgetSessionParts = (sessionId, { keepLocalAgentBinding = false } = {}) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
     contextRuntime.forget(sessionId)
     rt.forgetCacheAffinity?.(sessionId)
-    rt.forgetLocalAgentSession?.(sessionId)
+    // Only permanent Bot/task retirements or full Agent disposal delete the persisted CLI
+    // thread binding; restorable archives (e.g. Classic chats or deleted non-private Bots/rooms)
+    // close the live CLI process without dropping the saved binding so restore keeps continuity.
+    let cliClose
+    if (keepLocalAgentBinding) {
+      cliClose = rt.closeLocalAgentSession?.(sessionId, 'session archived')
+    } else {
+      cliClose = rt.closeLocalAgentSession?.(sessionId, 'session forgotten')
+      rt.forgetLocalAgentSession?.(sessionId)
+    }
     rt.forgetChatIndexSession?.(sessionId)
     condensedUnmeasured.delete(sessionId)
     cutOffs.delete(sessionId)
@@ -5178,11 +5234,15 @@ export function install(rt) {
     clearTimeout(engineWakes.get(sessionId))
     engineWakes.delete(sessionId)
     autoSwitchChains.delete(sessionId)
+    return cliClose
   }
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id
     if (id !== undefined && !rt.isBotSession?.(id) && rt.roomOf?.(id) === undefined) forgetSessionParts(id)
   })
+  rt.onSessionReleased?.((sessionId, { reason } = {}) => forgetSessionParts(sessionId, {
+    keepLocalAgentBinding: !PERMANENT_RETIRE_REASONS.has(reason),
+  }))
 
   // User-initiated recovery escape hatch for continuous unrecoverable context overflow
   // when automatic part switching cannot make room (L6): starts a clean bare part
@@ -5331,5 +5391,5 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverOverflowPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverOverflowPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain })
 }
