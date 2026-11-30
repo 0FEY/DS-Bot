@@ -182,6 +182,38 @@ test('default off, auth rejections, query token rejection, DNS rebinding, and ra
   assert.equal((await fetch(`${view.baseUrl}/v1/health`, { headers: { Authorization: `Bearer ${token}` } })).status, 401)
 })
 
+test('only an explicitly authorized API manager can edit a private Bot', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-apipriv-'))
+  const { ctx, rt } = startHost(home, {
+    version: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', createdAt: 1 },
+      bp: { id: 'bp', name: 'Vault', private: true, workDir: join(home, 'vault'), createdAt: 2 },
+    },
+    rooms: {}, exchanges: [], exchangeTurns: {}, revision: 1,
+  })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token: publicToken } = await rt.apiEndpoint('api-token-create', {
+    name: 'Public manager', scopes: ['team:manage'], confirmHighRisk: true, targetScope: 'all_public',
+  })
+  const { token: privateToken } = await rt.apiEndpoint('api-token-create', {
+    name: 'Private manager', scopes: ['team:manage'], confirmHighRisk: true,
+    targetScope: 'selected', privateBotIds: ['bp'], confirmPrivate: true,
+  })
+  const patchRole = (token, role) => fetch(`${view.baseUrl}/v1/bots/bp`, {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ role }),
+  })
+  assert.equal((await patchRole(publicToken, 'Denied')).status, 404)
+  assert.equal((await patchRole(privateToken, 'Archivist')).status, 200)
+  assert.equal(rt.botOf('bp').role, 'Archivist')
+  assert.equal(rt.botOf('bp').private, true)
+})
+
 test('private Bot hard isolation, dynamic privacy flip revocation, and privacy.js protection of api-tokens.json', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-apipriv-'))
   const privDir = join(home, 'priv-bot')

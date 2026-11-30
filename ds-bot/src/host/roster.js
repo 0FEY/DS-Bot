@@ -686,7 +686,9 @@ export function install(rt) {
   async function updateBot(id, patch, actorId, fromSessionId) {
     const bot = liveBot(id)
     if (bot === undefined) throw new Error('Unknown Bot')
-    const checkAccess = () => rt.checkBotSettingsAccess?.(bot, actorId)
+    const checkAccess = () => {
+      if (actorId !== API_ACTOR) rt.checkBotSettingsAccess?.(bot, actorId)
+    }
     checkAccess()
     if (patch.permission !== undefined && actorId !== undefined) throw new Error('Only the user can change approval and sandbox settings')
     if (patch.autoApprove !== undefined) throw new Error('Choose the review permission mode instead of autoApprove')
