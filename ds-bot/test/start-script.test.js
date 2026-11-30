@@ -48,3 +48,21 @@ test('start.ps1 parses with PowerShell when available', { skip: powershell === u
   ].join('; ')], { env: { ...process.env, START_PS1: scriptPath }, encoding: 'utf8' })
   assert.equal(result.status, 0, result.stderr || result.stdout)
 })
+
+test('start.ps1 installs link dependencies before building the plugin', () => {
+  assert.match(script, /\$linkDir\s*=\s*Join-Path\s+\$repo\s+'link'/)
+  const installLink = script.indexOf('Install-IfChanged $linkDir')
+  const buildPlugin = script.indexOf("Invoke-Npm $plugin @('run', 'build')")
+  assert.notEqual(installLink, -1, 'start.ps1 does not install link dependencies')
+  assert.notEqual(buildPlugin, -1, 'start.ps1 does not build ds-bot')
+  assert.ok(installLink < buildPlugin, 'link dependencies must be installed before building ds-bot')
+})
+
+test('start.ps1 sets Medium integrity level on electron dist before starting the app', () => {
+  assert.match(script, /icacls\.exe[\s\S]*\/setintegritylevel\s+'Medium'\s+\/T/)
+  const ensureIntegrity = script.indexOf('Ensure-MediumIntegrity $electronDist')
+  const startApp = script.indexOf("Invoke-Npm $appDir @('start')")
+  assert.notEqual(ensureIntegrity, -1, 'start.ps1 does not ensure Medium integrity on electron dist')
+  assert.notEqual(startApp, -1, 'start.ps1 does not start the app')
+  assert.ok(ensureIntegrity < startApp, 'Medium integrity must be ensured before starting the app')
+})
