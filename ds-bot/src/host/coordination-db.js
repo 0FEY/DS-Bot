@@ -2750,6 +2750,81 @@ export function openCoordinationDb({
     })
   }
 
+  // Repairs the waiting-with-nothing starvation invariant: a work left in `waiting`
+  // with zero open required waits must never sit there forever. One caller-side path
+  // (dropping an empty shell silently) closes a wait without waking the waiter, so the
+  // waiter is re-derived here exactly as `settleWork`/`resolveWait` do for loud closes:
+  // unread waking inbox content means something arrived it has not seen — requeue it;
+  // a foreground work with nothing unread simply yields back to `idle` (it belongs to
+  // the user's chat and must never dispatch a ghost turn); any other live work is
+  // requeued so it can finish and report instead of deadlocking its own parent.
+  // Works with any open required wait, non-waiting works and terminal works are untouched.
+  // The repair itself, factored out of `unstarveWaitingWork` so the single-work path,
+  // the startup invariant sweep and the atomic silent-shell drop all derive the waiter
+  // the same way inside whatever transaction the caller already opened. Must only be
+  // called with a live write transaction active.
+  function unstarveWaitingWorkInternal(work, { reason, ts }) {
+    if (TERMINAL_WORK_STATUSES.has(work.status)) {
+      return { action: 'untouched', reason: 'work_terminal', work: mapWork(work) }
+    }
+    if (work.status !== 'waiting') {
+      return { action: 'untouched', reason: 'not_waiting', work: mapWork(work) }
+    }
+    // Group-relay-managed works (room batch members, room report trackers) are driven by
+    // the relay watching the room Session, never by a coordDb dispatch turn of their own.
+    // Requeueing one would dispatch a contentless fake turn into the member's Session and
+    // settle the report empty, cutting its caller off while the round is still running —
+    // their reconciler (`settleRoomBatches`) owns their recovery, exactly as the
+    // interrupted-work loop already leaves them to it.
+    if (work.kind === 'room_work' && (work.origin_kind === 'group' || work.origin_kind === 'group_report')) {
+      return { action: 'untouched', reason: 'relay_managed', work: mapWork(work) }
+    }
+    const openRequired = stmt.countOpenRequiredWaits.get(work.work_id).n
+    if (openRequired > 0) {
+      return { action: 'untouched', reason: 'still_waiting', work: mapWork(work) }
+    }
+    const unreadWaking = stmt.hasUnreadWakingAfter.get(work.work_id, 0)
+    if (unreadWaking !== undefined || work.kind !== 'foreground') {
+      db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, work.work_id)
+      const refreshed = stmt.getWork.get(work.work_id)
+      enqueueReadyInternal(refreshed, refreshed.kind === 'foreground' ? 'foreground' : refreshed.priority, reason, ts)
+      return { action: 'requeued', reason: unreadWaking !== undefined ? 'unread_inbox' : 'finish_unstarved', work: mapWork(refreshed) }
+    }
+    db.prepare("UPDATE works SET status = 'idle', updated_at = ? WHERE work_id = ?").run(ts, work.work_id)
+    return { action: 'idled', reason: 'nothing_pending', work: mapWork(stmt.getWork.get(work.work_id)) }
+  }
+
+  function unstarveWaitingWork(workId, { reason = 'waits_closed_silently' } = {}) {
+    nonEmptyString(workId, 'workId')
+    return transaction(() => {
+      const work = stmt.getWork.get(workId)
+      if (!work) throw new CoordinationError('coordination/not_found', `Work ${workId} not found`)
+      return unstarveWaitingWorkInternal(work, { reason, ts: now() })
+    })
+  }
+
+  // Startup invariant sweep: no work may sit in `waiting` with zero open required waits.
+  // A host crash anywhere between a silent wait close and its caller repair leaves exactly
+  // that state behind even when both sides were individually atomic, so boot must re-derive
+  // the repair for every starved waiter it finds instead of trusting that earlier repairs
+  // always committed. One transaction covers the whole sweep, so the database is either
+  // fully healed or untouched.
+  function sweepStarvedWaitingWorks({ reason = 'startup_invariant_sweep' } = {}) {
+    return transaction(() => {
+      const ts = now()
+      const starved = db.prepare(`
+        SELECT w.* FROM works w
+        WHERE w.status = 'waiting'
+          AND NOT EXISTS (SELECT 1 FROM waits WHERE waits.work_id = w.work_id AND waits.status = 'open' AND waits.required = 1)
+      `).all()
+      const results = []
+      for (const work of starved) {
+        results.push({ workId: work.work_id, ...unstarveWaitingWorkInternal(work, { reason, ts }) })
+      }
+      return { swept: starved.length, results }
+    })
+  }
+
   // Idempotent migration of legacy state.json / inflight.json / api-runs.json into SQLite.
   function importLegacyState({
     state: legacyState,
@@ -2918,7 +2993,11 @@ export function openCoordinationDb({
           imOrigin: lw.imOrigin,
           privacyScoped: bot?.private === true || bot?.privacy === true,
           sessionId: resolvedSessionId,
-          meta: { migratedFrom: 'state.works', legacyWorkId: id, legacyState: lw.state ?? 'open', ...(Array.isArray(lw.results) && lw.results.length > 0 ? { legacyResults: lw.results } : {}) },
+          // A v1 work that handed part of itself on (`open` child ids) was mid-delegation,
+          // never bare exchange bookkeeping: the marker survives the migration so restart
+          // recovery can tell it apart from a contentless leaf shell even though v1 never
+          // stored the delegation text itself.
+          meta: { migratedFrom: 'state.works', legacyWorkId: id, legacyState: lw.state ?? 'open', ...(Array.isArray(lw.results) && lw.results.length > 0 ? { legacyResults: lw.results } : {}), ...(Array.isArray(lw.open) && lw.open.length > 0 ? { legacyOpenChildren: lw.open.filter(child => typeof child === 'string' && child !== '') } : {}) },
         })
         trackWork(res)
         if (lw.state === 'paused' && res.created) {
@@ -3334,8 +3413,12 @@ export function openCoordinationDb({
     if (activeOnly) where.push("status NOT IN ('done', 'failed', 'stopped')")
     if (roomId !== undefined) { where.push('room_id = ?'); args.push(roomId) }
     if (rootWorkId !== undefined) { where.push('root_work_id = ?'); args.push(rootWorkId) }
-    const sql = `SELECT * FROM works${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY updated_at DESC, work_id ASC LIMIT ?`
-    args.push(limit)
+    // `limit: null` asks for every matching row: callers classifying chains or repairing
+    // invariants must never silently truncate their view (a truncated window once dropped
+    // real delegation children beyond row 1000).
+    const bounded = typeof limit === 'number' && Number.isFinite(limit)
+    const sql = `SELECT * FROM works${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY updated_at DESC, work_id ASC${bounded ? ' LIMIT ?' : ''}`
+    if (bounded) args.push(limit)
     return db.prepare(sql).all(...args).map(mapWork)
   }
   function getCall(callId) {
@@ -3350,8 +3433,9 @@ export function openCoordinationDb({
     if (childWorkId !== undefined) { where.push('child_work_id = ?'); args.push(childWorkId) }
     if (status !== undefined) { where.push('status = ?'); args.push(status) }
     if (deliveryStatus !== undefined) { where.push('delivery_status = ?'); args.push(deliveryStatus) }
-    const sql = `SELECT * FROM calls${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at ASC LIMIT ?`
-    args.push(limit)
+    const bounded = typeof limit === 'number' && Number.isFinite(limit)
+    const sql = `SELECT * FROM calls${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at ASC${bounded ? ' LIMIT ?' : ''}`
+    if (bounded) args.push(limit)
     return db.prepare(sql).all(...args).map(mapCall)
   }
   function listInbox(workId, { afterSeq = 0, unreadOnly = false, includeNotes = true, limit = 200 } = {}) {
@@ -3360,8 +3444,9 @@ export function openCoordinationDb({
     const args = [workId, Math.max(0, Math.trunc(afterSeq))]
     if (unreadOnly) where.push('read_at IS NULL')
     if (!includeNotes) where.push("kind <> 'note'")
-    const sql = `SELECT * FROM inbox WHERE ${where.join(' AND ')} ORDER BY seq ASC LIMIT ?`
-    args.push(limit)
+    const bounded = typeof limit === 'number' && Number.isFinite(limit)
+    const sql = `SELECT * FROM inbox WHERE ${where.join(' AND ')} ORDER BY seq ASC${bounded ? ' LIMIT ?' : ''}`
+    if (bounded) args.push(limit)
     return db.prepare(sql).all(...args).map(mapInbox)
   }
   function listWaits({ workId, kind, status, targetId, targetWorkId, limit = 200 } = {}) {
@@ -3373,8 +3458,9 @@ export function openCoordinationDb({
     if (status !== undefined) { where.push('status = ?'); args.push(status) }
     if (targetId !== undefined) { where.push('target_id = ?'); args.push(targetId) }
     if (targetWorkId !== undefined) { where.push('target_work_id = ?'); args.push(targetWorkId) }
-    const sql = `SELECT * FROM waits${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at ASC LIMIT ?`
-    args.push(limit)
+    const bounded = typeof limit === 'number' && Number.isFinite(limit)
+    const sql = `SELECT * FROM waits${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at ASC${bounded ? ' LIMIT ?' : ''}`
+    if (bounded) args.push(limit)
     return db.prepare(sql).all(...args).map(mapWait)
   }
   function getSnapshot({ botId, roomId } = {}) {
@@ -3437,6 +3523,8 @@ export function openCoordinationDb({
     recordProgressCheck,
     setCallDeliveryStatus,
     requeueInterruptedWork,
+    unstarveWaitingWork,
+    sweepStarvedWaitingWorks,
     importLegacyState,
     getWork,
     getWorkByRef,

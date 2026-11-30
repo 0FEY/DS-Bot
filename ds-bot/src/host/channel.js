@@ -1743,6 +1743,7 @@ export function install(rt) {
     forgetOwnerPrompt(agent.id, message.source.rpcId)
   })
   ctx.on('agent/disposed', ({ agent }) => ownerPrompts.delete(agent.id))
+  rt.onSessionReleased?.((id) => ownerPrompts.delete(id))
 
   // How a user message reaches a Session: a Bot id, a group chat's id, or an earlier
   // part of either resolves to its current part. `content` is the prompt blocks DSH

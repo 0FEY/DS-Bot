@@ -23,7 +23,7 @@ import { absoluteLinks } from './links.js'
 import { splitProfileRoute } from './local-agents/engines.js'
 import { NAME_MAX } from './requests.js'
 import { roomNote, roomRequest, waitsOnMember } from './room-message.js'
-import { unquote } from './text.js'
+import { splitRef, unquote } from './text.js'
 import { foregroundAddress, ownChatSessions } from './threads.js'
 import { captureMentionRefs, mentionSpans } from '../shared/mentions.js'
 import { stripToolCallTags } from '../shared/assistant-text.js'
@@ -139,8 +139,9 @@ export function install(rt) {
     return { error: `No group chat called "${unquote(ref)}" that you can see. Groups: ${groupNames(self)}.` }
   }
 
+  const canSeeBotDetails = (bot, self) => bot.private !== true || bot.id === self
   const botLine = (bot, self) => {
-    if (bot.private === true && bot.id !== self) return `- ${bot.name} (${[bot.role, 'private Bot, closed to other Bots'].filter(Boolean).join(', ')})`
+    if (!canSeeBotDetails(bot, self)) return `- ${bot.name} (${[bot.role, 'private Bot, closed to other Bots'].filter(Boolean).join(', ')})`
     const model = bot.appliedModel ?? bot.model
     const section = sectionNameOf(bot.sectionId)
     const tags = [bot.role, section ? `section "${section}"` : '', model ? `model ${model}` : '', bot.workDir ? `works in ${bot.workDir}` : '', bot.extraDirs?.length ? `also works in ${bot.extraDirs.join(', ')}` : '', rt.isMain(bot.id) ? 'Main Bot' : '', bot.private === true ? 'private' : '', bot.id === self ? 'you' : ''].filter(Boolean).join(', ')
@@ -1120,10 +1121,8 @@ export function install(rt) {
         const name = String(args.name ?? '').trim()
         await rt.approveFolder(exec, { path: workDir, who: { en: `the new Bot ${name}`, zh: `新 Bot ${name} ` } })
         const creator = callerBot(exec)
-        const served = new Set((await rt.catalog()).filter(entry => entry.needsKey !== true && rt.isLocalAgentRef?.(entry.ref) !== true).map(entry => entry.ref))
-        const fallback = [state.prefs.defaultBotModel, creator?.model].find(ref => ref && served.has(ref))
-        const model = args.model || fallback
-        const bot = await rt.createBot({ name: args.name, role: args.role, instructions: args.instructions, brief: args.brief, avatar: avatar === undefined ? undefined : { image: avatar }, model, workDir, effort: args.effort, section: args.section, createdBy: creator?.id })
+        const fallbackModels = [state.prefs.defaultBotModel, creator?.model]
+        const bot = await rt.createBot({ name: args.name, role: args.role, instructions: args.instructions, brief: args.brief, avatar: avatar === undefined ? undefined : { image: avatar }, model: args.model, fallbackModels, workDir, effort: args.effort, section: args.section, createdBy: creator?.id })
         return `Created ${bot.name}${workDir ? `, working in ${workDir}` : ''}. It is greeting the user now.`
       } catch (error) {
         return `Could not create the Bot: ${error.message}`
@@ -1237,13 +1236,62 @@ export function install(rt) {
     description: 'List the models a Bot can run on, as provider/model refs for create_bot and update_bot. A model in use also lists the thinking levels it serves.',
     parameters: {},
     output,
-    async execute() {
-      const models = await rt.catalog({ fresh: true })
+    async execute(_args, exec) {
+      await rt.load()
+      const catalog = await rt.catalog({ fresh: true, localReasoning: false })
+      let self = rt.selfOf(exec.agent?.id)
+      const canSee = bot => canSeeBotDetails(bot, self)
+      const refsOf = bot => [bot.model, bot.appliedModel].filter(Boolean)
+      const cwdOf = bot => rt.workDirOf({ botId: bot.id }) ?? rt.teamFolder()
+      // If the same model has different thinking levels in two folders, use the caller's first.
+      const scopes = Object.values(state.bots).filter(canSee).sort((a, b) => Number(b.id === self) - Number(a.id === self))
+        .flatMap(bot => [...new Set(refsOf(bot))].filter(ref => rt.isLocalAgentRef(ref))
+          .map(ref => ({ bot, ref, cwd: cwdOf(bot), provider: splitRef(ref).provider, discoverDefault: true })))
+      const probes = await Promise.all(scopes.map(async (scope) => {
+        try { return await rt.workspaceModels(scope.ref, scope) } catch { return [] }
+      }))
+      self = rt.selfOf(exec.agent?.id)
+      const visibleRefs = new Set(Object.values(state.bots).filter(canSee).flatMap(refsOf))
+      const unscopedRoutes = new Set()
+      const scopedModels = new Map()
+      for (const [index, { bot, ref, cwd, provider }] of scopes.entries()) {
+        // A probe can outlive a folder move or the user making its Bot private.
+        if (rt.botOf(bot.id) !== bot || !canSee(bot) || cwdOf(bot) !== cwd || !refsOf(bot).includes(ref)) continue
+        const entries = probes[index]
+        if (entries === undefined) {
+          unscopedRoutes.add(provider)
+          continue
+        }
+        const route = catalog.find(entry => entry.provider === provider)
+        const choices = entries.length > 0 && !entries.some(entry => entry.id === 'default') ? [{ id: 'default' }, ...entries] : entries
+        for (const entry of choices) {
+          const modelRef = `${provider}/${entry.id}`
+          const previous = scopedModels.get(modelRef)
+          if (previous !== undefined) {
+            if (previous.cwd === cwd && previous.reasoning === undefined) previous.reasoning = entry.reasoning
+            continue
+          }
+          scopedModels.set(modelRef, {
+            cwd, ref: modelRef, id: entry.id, name: entry.name ?? (entry.id === 'default' ? 'CLI default' : entry.id), providerName: route?.providerName ?? provider,
+            input: entry.inputModalities ?? route?.input, reasoning: entry.reasoning,
+          })
+        }
+      }
+      const models = catalog.flatMap(entry => {
+        if (!rt.isLocalAgentRef(entry.ref)) return [entry]
+        if (scopedModels.has(entry.ref)) return []
+        const installedDefault = entry.id === 'default' && rt.isMain(self) && rt.isLocalAgentInstalled(entry.provider)
+        // A local route without workspace discovery can still cache models from a live Session.
+        if (!installedDefault && (!unscopedRoutes.has(entry.provider) || (entry.id !== 'default' && !visibleRefs.has(entry.ref)))) return []
+        return [{ ...entry, name: entry.id === 'default' ? 'CLI default' : entry.id, reasoning: undefined }]
+      })
+      models.push(...scopedModels.values())
       if (models.length === 0) return 'No models are configured. Ask the user to add one in Settings → Models.'
       const fallback = rt.defaultRef()
       return models.map((entry) => {
-        const levels = entry.reasoning?.efforts?.map(effort => effort.id) ?? []
-        const thinking = levels.length > 0 ? `, thinking: ${levels.join(', ')}${entry.reasoning.defaultEffort === undefined ? '' : ` (default: ${entry.reasoning.defaultEffort})`}` : ''
+        const reasoning = scopedModels.has(entry.ref) || visibleRefs.has(entry.ref) ? entry.reasoning : undefined
+        const levels = reasoning?.efforts?.map(effort => effort.id) ?? []
+        const thinking = levels.length > 0 ? `, thinking: ${levels.join(', ')}${reasoning.defaultEffort === undefined ? '' : ` (default: ${reasoning.defaultEffort})`}` : ''
         const local = rt.isLocalAgentRef?.(entry.ref) === true ? `, runs on the local agent ${entry.providerName}` : ''
         return `- ${entry.ref}${entry.name !== entry.id ? ` (${entry.name})` : ''}${local}${entry.input?.includes('image') ? ', reads images' : ''}${entry.ref === fallback ? ', default' : ''}${thinking}`
       }).join('\n')
@@ -2507,6 +2555,11 @@ export function install(rt) {
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id
     if (id === undefined) return
+    calledInPosts.delete(id)
+    keptUp.delete(id)
+  })
+  rt.onSessionReleased?.((id) => {
+    unscope(id)
     calledInPosts.delete(id)
     keptUp.delete(id)
   })
