@@ -78,7 +78,7 @@ export function install(rt) {
   const requests = new Map()
   const roomRequests = new WeakMap()
 
-  async function setPermission(bot, name, commit) {
+  async function setPermission(bot, name, prepareOnly = false) {
     const wanted = checkPreset(name, 'a Bot\'s')
     const request = requests.get(bot.id) ?? { seq: 0, applied: bot.permission }
     const mine = ++request.seq
@@ -107,7 +107,7 @@ export function install(rt) {
       const room = roomOfSession(id)
       return !room || (!room.permission && roomRequests.get(room) === groupRequests.get(id))
     }
-    if (commit !== undefined) {
+    if (prepareOnly) {
       const ready = []
       const prepare = async (id, group) => {
         const pick = () => request.seq === mine && (!group || groupFollows(id)) ? wanted : undefined
@@ -118,7 +118,7 @@ export function install(rt) {
       for (const id of groupSessions()) {
         if (groupFollows(id)) await prepare(id, true).catch(warnFail)
       }
-      return commit(() => {
+      return () => {
         if (request.seq !== mine) throw new Error('The permission changed while editing the Bot. Try again.')
         const applied = []
         const fallback = request.applied ?? presets().catalog().defaultPreset
@@ -148,7 +148,7 @@ export function install(rt) {
         cancelReviews()
         bot.permission = wanted
         request.applied = wanted
-      })
+      }
     }
     // The preset is written before its first await: a request still being applied
     // then reads the one asked for last.
@@ -302,5 +302,6 @@ export function install(rt) {
 
   const forgetBotPermissions = botId => requests.delete(botId)
 
-  Object.assign(rt, { permissionCatalog, applyPermission, setPermission, cleanRoomPermission, setRoomPermission, forgetBotPermissions, applyReviewPolicy })
+  const prepareBotPermission = (bot, name) => setPermission(bot, name, true)
+  Object.assign(rt, { permissionCatalog, applyPermission, setPermission, prepareBotPermission, cleanRoomPermission, setRoomPermission, forgetBotPermissions, applyReviewPolicy })
 }

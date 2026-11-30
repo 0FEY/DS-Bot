@@ -784,8 +784,13 @@ export function install(rt) {
     }
     checkName()
     let renamedSession
-    let update
-    async function commit(setPermission) {
+    try {
+      if (nextName !== undefined) {
+        const agent = await rt.resolveAgent(rt.chatOf(id))
+        await ctx.sessionTitle.rename(agent.session, nextName)
+        renamedSession = agent.session
+      }
+      const setPermission = patch.permission === undefined ? undefined : await rt.prepareBotPermission(bot, patch.permission)
       const verifyPrivacy = moving || extraDirs !== undefined || flag !== undefined ? await checkPrivacy(true) : undefined
       if (liveBot(id) !== bot) throw new Error('Unknown Bot')
       checkAccess()
@@ -795,15 +800,6 @@ export function install(rt) {
       }
       verifyPrivacy?.()
       setPermission?.()
-      return writeUpdate()
-    }
-    try {
-      if (nextName !== undefined) {
-        const agent = await rt.resolveAgent(rt.chatOf(id))
-        await ctx.sessionTitle.rename(agent.session, nextName)
-        renamedSession = agent.session
-      }
-      update = patch.permission === undefined ? await commit() : await rt.setPermission(bot, patch.permission, commit)
     } catch (error) {
       if (renamedSession !== undefined && liveBot(id)) {
         try {
@@ -814,80 +810,76 @@ export function install(rt) {
       }
       throw error
     }
-    function writeUpdate() {
-      if (nextName !== undefined) {
-        if (nextName !== bot.name) bot.mentionNames = [...(bot.mentionNames ?? []), { name: bot.name, until: Date.now() }]
-        bot.name = nextName
-      }
-      const roleBefore = bot.role
-      const instructionsBefore = bot.instructions
-      if (patch.role !== undefined) bot.role = String(patch.role).trim().slice(0, ROLE_MAX)
-      if (patch.instructions !== undefined) bot.instructions = String(patch.instructions).trim()
-      let modelChanged = false
-      if (patch.color !== undefined) {
-        if (patch.color === null) delete bot.color
-        else if (isColor(currentColor(patch.color))) bot.color = currentColor(patch.color)
-      }
-      if (patch.avatar !== undefined) {
-        if (avatar) bot.avatar = avatar
-        else delete bot.avatar
-      }
-      if (patch.model !== undefined) {
-        // A failure that blocked the Bot was its old model's (turns.js).
-        if ((modelRef ?? undefined) !== bot.model) delete bot.blocked
-        if (modelRef === null) delete bot.model
-        else bot.model = modelRef
-        modelChanged = true
-      }
-      // Extra folders cannot apply on a local agent, so a move there drops them.
-      if (engineChanged && toLocalAgent) delete bot.extraDirs
-      if (patch.effort !== undefined) {
-        if (effortId === null) delete bot.effort
-        else bot.effort = effortId
-        modelChanged = true
-      }
-      if (browserGrants !== undefined) {
-        if (browserGrants === null) delete bot.browserGrants
-        else bot.browserGrants = browserGrants
-      }
-      if (flag === true) bot.private = true
-      else if (flag === false) delete bot.private
-      if (presetId !== undefined) {
-        if (presetId === null) {
-          delete bot.agentPreset
-          // The default is now the user's own choice, not an old team's silence: a switch
-          // that fails is retried on the next turn instead of leaving the old preset.
-          bot.agentPresetDefault = true
-          if (presetBefore !== undefined) bot.agentPresetDefaultPending = [...new Set([
-            ...ownChatSessions(bot),
-            ...rt.groupSessionsOf(bot.id),
-          ].filter(Boolean))]
-        } else {
-          bot.agentPreset = presetId
-          delete bot.agentPresetDefault
-          delete bot.agentPresetDefaultPending
-        }
-      }
-      if (patch.section !== undefined || patch.sectionId !== undefined) {
-        const nextSecId = id === state.mainBotIds[0] ? null : resolveSectionInput({ section: patch.section, sectionId: patch.sectionId })
-        if (nextSecId === null || nextSecId === undefined) delete bot.sectionId
-        else bot.sectionId = nextSecId
-      }
-      const moved = moving && workDir !== bot.workDir
-      if (moving) {
-        if (workDir === undefined) delete bot.workDir
-        else bot.workDir = workDir
-      }
-      // A Session keeps its folder, so new extra folders hold from the Bot's next step on.
-      if (extraDirs !== undefined) {
-        if (extraDirs.length === 0) delete bot.extraDirs
-        else bot.extraDirs = extraDirs
-      }
-      const renamedRooms = nextName === undefined ? [] : [...updateMemberNames(Object.values(state.rooms).filter(room => room.members.includes(id)))]
-      return { saved: rt.save(), roleBefore, instructionsBefore, modelChanged, moved, renamedRooms }
+    if (nextName !== undefined) {
+      if (nextName !== bot.name) bot.mentionNames = [...(bot.mentionNames ?? []), { name: bot.name, until: Date.now() }]
+      bot.name = nextName
     }
-    const { saved, roleBefore, instructionsBefore, modelChanged, moved, renamedRooms } = update
-    await saved
+    const roleBefore = bot.role
+    const instructionsBefore = bot.instructions
+    if (patch.role !== undefined) bot.role = String(patch.role).trim().slice(0, ROLE_MAX)
+    if (patch.instructions !== undefined) bot.instructions = String(patch.instructions).trim()
+    let modelChanged = false
+    if (patch.color !== undefined) {
+      if (patch.color === null) delete bot.color
+      else if (isColor(currentColor(patch.color))) bot.color = currentColor(patch.color)
+    }
+    if (patch.avatar !== undefined) {
+      if (avatar) bot.avatar = avatar
+      else delete bot.avatar
+    }
+    if (patch.model !== undefined) {
+      // A failure that blocked the Bot was its old model's (turns.js).
+      if ((modelRef ?? undefined) !== bot.model) delete bot.blocked
+      if (modelRef === null) delete bot.model
+      else bot.model = modelRef
+      modelChanged = true
+    }
+    // Extra folders cannot apply on a local agent, so a move there drops them.
+    if (engineChanged && toLocalAgent) delete bot.extraDirs
+    if (patch.effort !== undefined) {
+      if (effortId === null) delete bot.effort
+      else bot.effort = effortId
+      modelChanged = true
+    }
+    if (browserGrants !== undefined) {
+      if (browserGrants === null) delete bot.browserGrants
+      else bot.browserGrants = browserGrants
+    }
+    if (flag === true) bot.private = true
+    else if (flag === false) delete bot.private
+    if (presetId !== undefined) {
+      if (presetId === null) {
+        delete bot.agentPreset
+        // The default is now the user's own choice, not an old team's silence: a switch
+        // that fails is retried on the next turn instead of leaving the old preset.
+        bot.agentPresetDefault = true
+        if (presetBefore !== undefined) bot.agentPresetDefaultPending = [...new Set([
+          ...ownChatSessions(bot),
+          ...rt.groupSessionsOf(bot.id),
+        ].filter(Boolean))]
+      } else {
+        bot.agentPreset = presetId
+        delete bot.agentPresetDefault
+        delete bot.agentPresetDefaultPending
+      }
+    }
+    if (patch.section !== undefined || patch.sectionId !== undefined) {
+      const nextSecId = id === state.mainBotIds[0] ? null : resolveSectionInput({ section: patch.section, sectionId: patch.sectionId })
+      if (nextSecId === null || nextSecId === undefined) delete bot.sectionId
+      else bot.sectionId = nextSecId
+    }
+    const moved = moving && workDir !== bot.workDir
+    if (moving) {
+      if (workDir === undefined) delete bot.workDir
+      else bot.workDir = workDir
+    }
+    // A Session keeps its folder, so new extra folders hold from the Bot's next step on.
+    if (extraDirs !== undefined) {
+      if (extraDirs.length === 0) delete bot.extraDirs
+      else bot.extraDirs = extraDirs
+    }
+    const renamedRooms = nextName === undefined ? [] : [...updateMemberNames(Object.values(state.rooms).filter(room => room.members.includes(id)))]
+    await rt.save()
     for (const room of renamedRooms) await retitleRoom(room)
     // The system prompt reads the live profile every turn, but a Session with
     // several rounds behind it follows the old kickoff's pull until a message
