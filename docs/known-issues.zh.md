@@ -2,6 +2,14 @@
 
 [English](known-issues.md) | 中文
 
+## 从 DS Bot 0.4.1 或 0.4.2 升级后，Bot 会话无法打开
+
+如果报错 `tool/result is outside an open turn`，可能是旧版本在回合结束后裁剪了工具结果（[#2649](https://github.com/Fei-Craft/DS-Bot/issues/2649)）。可以按以下步骤恢复历史：
+
+1. 退出 DS Bot 以及使用同一数据目录的所有 DSH 实例。
+2. 使用 Node.js 24 或更新版本运行 `npx ds-bot repair-session "/path/to/session.v4.jsonl.zstd" "/path/to/repaired.zstd"`。输入报错中给出的日志路径，并指定一个尚不存在的输出文件。命令会验证修复后的副本，不修改原文件。普通的回合外工具结果或其他无法安全修复的损坏会被拒绝。
+3. 把原文件备份到会话存储目录之外。将修复后的副本放回原路径，并使用原文件名。如果 `storages/session_projcache/sessions/` 中有该会话的 JSON 缓存文件，也先将其移走，让 DSH 重建缓存，然后重启 DS Bot。
+
 ## 还没发出的消息里，「@名字」显示成文件
 
 **在哪里：** 你自己的消息还在等待时：刚按下发送的一瞬间，或者 Bot 正忙、消息在排队的时候。
