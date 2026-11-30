@@ -592,7 +592,7 @@ export function install(rt) {
   // Read-only observation point for tests: it only reads the keys already in the table, never
   // takes part in a write, and scopes itself to one room through the `bookOf` prefix above.
   rt.lineWriteKeysOf = roomId => [...lineWrites.keys()].filter(key => String(key).startsWith(`${bookOf(roomId)}:`))
-  const appendLine = (room, line) => {
+  const appendLine = (room, line, references) => {
     ensureRoomLog(room)
     room.seq += 1
     const record = { ...line, seq: room.seq, time: line.time ?? Date.now() }
@@ -650,8 +650,8 @@ export function install(rt) {
   }
   // A line the book did not keep calls nobody: the caller hears the rejection (and closes its
   // batch), the room hears a warning of its own. A line the book refused is never drawn.
-  const say = (room, line) => {
-    const record = appendLine(room, line)
+  const say = (room, line, references) => {
+    const record = appendLine(room, line, references)
     // `written` is part of the ledger contract; only a partial test facade can lack it.
     if (record.reason !== 'unsaved') {
       rt.ledger.written?.(bookOf(room.id)).catch((error) => {
