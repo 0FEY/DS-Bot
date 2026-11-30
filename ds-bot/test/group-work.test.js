@@ -478,6 +478,39 @@ test('a queued clarification wakes its worker when a late child relay finishes',
   await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
 })
 
+test('startup adopts a queued group clarification before synthesizing unread child results', async (t) => {
+  let host
+  host = await start(t, { log: [{ seq: 1, who: 'Tester', botId: 'c', text: 'Fact-check done.' }], seq: 1 },
+    { agents: { get: id => host?.agentOf(id) } })
+  const room = rt.roomOf('r1')
+  const worker = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const workId = worker.workId
+  const child = rt.openRoomCall(room, 'b', [rt.botOf('c')], { parentWorkId: workId }).children[0].work
+  rt.askBackWork(workId, 'Which branch should I check?')
+  rt.answerWork(workId, 'Check dev.', { senderBotId: 'a' })
+  const answer = rt.coordDb.listInbox(workId, { unreadOnly: true }).find(message => message.kind === 'answer')
+  rt.coordDb.updateApiMeta(workId, () => ({
+    done: ['Tester'],
+    doneIds: ['c'],
+    results: [{ name: 'Tester', botId: 'c', seq: 1 }],
+  }))
+  rt.coordDb.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'Fact-check done.', resultRef: 'G1' })
+  const key = `room-clarification:${workId}:${answer.seq}`
+  rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
+  host.agentOf('gb').session.snapshotEvents = () => []
+  host.agentOf('gb').inbox.nextTurn.push({
+    id: 'parked-answer',
+    content: [{ type: 'text', text: answer.payload.renderedText }],
+    source: { kind: SOURCE_KIND, role: 'answer', roomId: room.id, work: workId, coordWorkId: workId, coordExactSeq: answer.seq, exchangeId: key, idempotencyKey: key },
+  })
+
+  await rt.settleRoomBatches()
+  assert.equal(host.agentOf('gb').calls.length, 1, 'reconciliation must wake the parked delivery')
+  assert.equal(host.agentOf('gb').inbox.nextTurn.length, 1, 'the answer must not be enqueued twice')
+  assert.match(text(host.begin('gb')), /Check dev\./)
+  assert.deepEqual(rt.coordDb.listInbox(workId, { unreadOnly: true }).map(message => message.kind), ['result'])
+})
+
 test('replaying a queued group result after the batch closed cannot wake its caller again', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const host = await start(t)
@@ -5610,39 +5643,6 @@ test('startup settleRoomBatches recovers completed cold delivery and keeps paren
     host.finish('ga', 'Chief got recovered summary.')
     await settle(() => r() !== undefined)
   }
-})
-
-test('startup adopts a queued group clarification before synthesizing unread child results', async (t) => {
-  let host
-  host = await start(t, { log: [{ seq: 1, who: 'Tester', botId: 'c', text: 'Fact-check done.' }], seq: 1 },
-    { agents: { get: id => host?.agentOf(id) } })
-  const room = rt.roomOf('r1')
-  const worker = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
-  const workId = worker.workId
-  const child = rt.openRoomCall(room, 'b', [rt.botOf('c')], { parentWorkId: workId }).children[0].work
-  rt.askBackWork(workId, 'Which branch should I check?')
-  rt.answerWork(workId, 'Check dev.', { senderBotId: 'a' })
-  const answer = rt.coordDb.listInbox(workId, { unreadOnly: true }).find(message => message.kind === 'answer')
-  rt.coordDb.updateApiMeta(workId, () => ({
-    done: ['Tester'],
-    doneIds: ['c'],
-    results: [{ name: 'Tester', botId: 'c', seq: 1 }],
-  }))
-  rt.coordDb.settleWork({ workId: child.workId, outcome: 'done', force: true, summary: 'Fact-check done.', resultRef: 'G1' })
-  const key = `room-clarification:${workId}:${answer.seq}`
-  rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
-  host.agentOf('gb').session.snapshotEvents = () => []
-  host.agentOf('gb').inbox.nextTurn.push({
-    id: 'parked-answer',
-    content: [{ type: 'text', text: answer.payload.renderedText }],
-    source: { kind: SOURCE_KIND, role: 'answer', roomId: room.id, work: workId, coordWorkId: workId, coordExactSeq: answer.seq, exchangeId: key, idempotencyKey: key },
-  })
-
-  await rt.settleRoomBatches()
-  assert.equal(host.agentOf('gb').calls.length, 1, 'reconciliation must wake the parked delivery')
-  assert.equal(host.agentOf('gb').inbox.nextTurn.length, 1, 'the answer must not be enqueued twice')
-  assert.match(text(host.begin('gb')), /Check dev\./)
-  assert.deepEqual(rt.coordDb.listInbox(workId, { unreadOnly: true }).map(message => message.kind), ['result'])
 })
 
 test('#2551: post_to_group with @mention of a member already executing the same task privately wakes nobody and merges the input', async (t) => {
