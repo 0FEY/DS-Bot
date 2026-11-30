@@ -29,19 +29,27 @@ export function install(rt) {
 
   // `name` may be a function: it is read once the agent resolves, so a change asked
   // for while the resolve ran wins over the one still being applied.
-  async function setPreset(sessionId, name, restartCli = false) {
+  async function preparePreset(sessionId, name, restartCli) {
     const agent = await rt.resolveAgent(sessionId)
     if (restartCli && (typeof name === 'function' ? name() : name)) await rt.closeLocalAgentSession?.(sessionId, 'the permission mode changed')
-    const wanted = typeof name === 'function' ? name() : name
+    return (wanted = typeof name === 'function' ? name() : name, clearPolicy = true) =>
+      writePreset(agent, sessionId, wanted, clearPolicy)
+  }
+
+  function writePreset(agent, sessionId, wanted, clearPolicy) {
     if (wanted) {
       if (wanted === 'review') {
         if (!reviewAvailable()) throw new Error('Approval review is unavailable in this DeepSeek Harness')
         setSandboxMode(agent.session, 'workspace-write')
         ctx.get('approval').setPolicy(agent, 'ask')
       } else presets().set(agent.session, wanted)
-      if (rt.state?.approvalPolicies) delete rt.state.approvalPolicies[sessionId]
+      if (clearPolicy && rt.state?.approvalPolicies) delete rt.state.approvalPolicies[sessionId]
     }
     return wanted
+  }
+
+  async function setPreset(sessionId, name, restartCli = false) {
+    return (await preparePreset(sessionId, name, restartCli))()
   }
 
   // Sets the preset on one of the Bot's Sessions: its group's there, else its own; a Bot
@@ -70,7 +78,7 @@ export function install(rt) {
   const requests = new Map()
   const roomRequests = new WeakMap()
 
-  async function setPermission(bot, name) {
+  async function setPermission(bot, name, commit) {
     const wanted = checkPreset(name, 'a Bot\'s')
     const request = requests.get(bot.id) ?? { seq: 0, applied: bot.permission }
     const mine = ++request.seq
@@ -88,13 +96,63 @@ export function install(rt) {
     // included: without their entry a stale room request marker reads as newer and
     // the Bot's new preset never reaches that Session.
     const groupRequests = new Map(groupSessions().map(id => [id, roomRequests.get(roomOfSession(id))]))
+    const cancelReviews = () => {
+      rt.cancelApprovalReviews?.({ botId: bot.id })
+      for (const sessionId of rt.groupSessionsOf(bot.id)) {
+        const room = roomOfSession(sessionId)
+        if (room && !room.permission) rt.cancelApprovalReviews?.({ botId: bot.id, roomId: room.id })
+      }
+    }
+    const groupFollows = (id) => {
+      const room = roomOfSession(id)
+      return !room || (!room.permission && roomRequests.get(room) === groupRequests.get(id))
+    }
+    if (commit !== undefined) {
+      const ready = []
+      const prepare = async (id, group) => {
+        const pick = () => request.seq === mine && (!group || groupFollows(id)) ? wanted : undefined
+        ready.push({ id, group, pick, write: await preparePreset(id, pick, true) })
+      }
+      const warnFail = error => rt.warn('ds-bot: permission for %s in a group not applied: %s', bot.name, error)
+      for (const id of own()) await prepare(id, false)
+      for (const id of groupSessions()) {
+        if (groupFollows(id)) await prepare(id, true).catch(warnFail)
+      }
+      return commit(() => {
+        if (request.seq !== mine) throw new Error('The permission changed while editing the Bot. Try again.')
+        const applied = []
+        const fallback = request.applied ?? presets().catalog().defaultPreset
+        try {
+          for (const entry of ready) {
+            if (entry.pick() === undefined) continue
+            applied.push(entry)
+            try {
+              entry.write(wanted, false)
+            } catch (error) {
+              if (!entry.group) throw error
+              warnFail(error)
+              applied.pop()
+            }
+          }
+        } catch (error) {
+          for (const { id, write } of applied) {
+            try {
+              write(roomOfSession(id)?.permission ?? fallback, false)
+            } catch (restoreError) {
+              rt.warn('ds-bot: permission for %s not restored: %s', bot.name, restoreError)
+            }
+          }
+          throw error
+        }
+        for (const { id } of applied) if (rt.state?.approvalPolicies) delete rt.state.approvalPolicies[id]
+        cancelReviews()
+        bot.permission = wanted
+        request.applied = wanted
+      })
+    }
     // The preset is written before its first await: a request still being applied
     // then reads the one asked for last.
-    rt.cancelApprovalReviews?.({ botId: bot.id })
-    for (const sessionId of rt.groupSessionsOf(bot.id)) {
-      const room = roomOfSession(sessionId)
-      if (room && !room.permission) rt.cancelApprovalReviews?.({ botId: bot.id, roomId: room.id })
-    }
+    cancelReviews()
     bot.permission = wanted
     // The preset for one Session is read once its agent resolves: undefined once a
     // newer request exists, so a superseded request writes no more Sessions — every

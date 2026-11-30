@@ -468,6 +468,7 @@ export function install(rt) {
       if (probed) dropCatalog()
       return ref
     }
+    if (scoped !== undefined && scope?.prepareListingCheck) (await scope.prepareListingCheck())()
     const available = scoped === undefined ? '' : ` Available models: ${served.map(entry => `${provider}/${entry.id}`).join(', ') || 'none'}`
     throw new Error(`Model ${ref} is not available.${available}`)
   }
@@ -519,6 +520,7 @@ export function install(rt) {
     const key = normalize(wanted)
     const named = efforts.filter(effort => normalize(effort.id) === key || normalize(effort.name) === key)
     if (named.length === 1) return named[0].id
+    if (isLocal(ref) && scope?.prepareListingCheck) (await scope.prepareListingCheck())()
     throw new Error(`Thinking level ${wanted} is not available for ${ref}. Available: ${efforts.map(effort => effort.name).join(', ')}`)
   }
 

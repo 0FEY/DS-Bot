@@ -1536,27 +1536,13 @@ export function install(rt) {
   // a member's own pick in a group counts as that member's folder — because DSH
   // cannot be told which files of a shared folder to hide.
   // `extraDirs` is the new list of extra folders, or undefined when it stays.
-  async function checkChange(bot, { flag, moving, workDir, extraDirs }) {
-    const memo = new Map()
-    const makes = flag === undefined ? bot.private === true : flag
-    const dir = moving ? workDir : bot.workDir
-    const extras = extraDirs ?? bot.extraDirs ?? []
-    if (!makes) {
-      const asked = [...(moving && dir !== undefined ? [dir] : []), ...(extraDirs ?? [])]
-      for (const path of asked) {
-        const clash = await privateClash(path, { except: bot.id, memo })
-        if (clash) throw new Error(`${path} is in or around the folder of ${clash.name}, a private Bot, so ${bot.name} cannot work there`)
-      }
-      return
-    }
-    if (rt.isMain(bot.id)) throw new Error(`${bot.name} is a Main Bot, so it cannot be private`)
-    if (dir === undefined) throw new Error(`${bot.name} needs a folder of its own to be private`)
-    if (extras.length > 0) throw new Error(`${bot.name} works in extra folders, and a private Bot works in its own folder only. Remove its extra folders first`)
-    if (Object.values(state.rooms).some(room => room.members.includes(bot.id))) throw new Error(`${bot.name} is in a group chat, where every member reads what is said. Remove it from its groups first`)
-    const clash = await privateClash(dir, { except: bot.id, memo })
-    if (clash) throw new Error(`${dir} is in or around the folder of ${clash.name}, a private Bot, so ${bot.name} cannot work there`)
-    const keys = await spellings(dir, memo)
-    const others = [
+  async function checkChange(bot, { flag, moving, workDir, extraDirs, defer = false }) {
+    const makesPrivate = () => flag ?? (bot.private === true)
+    const workFolder = () => moving ? workDir : bot.workDir
+    const askedFolders = () => makesPrivate() ? [workFolder()].filter(Boolean)
+      : [...(moving && workDir !== undefined ? [workDir] : []), ...(extraDirs ?? [])]
+    const protectedFolders = () => protectedBots().filter(other => other.id !== bot.id && other.workDir !== undefined)
+    const otherFolders = () => [
       ['the team workspace', teamFolder()],
       ...Object.values(state.bots).filter(other => other.id !== bot.id).flatMap(other => [other.workDir, ...(other.extraDirs ?? [])].filter(Boolean).map(path => [`the folder of ${other.name}`, path])),
       ...Object.values(state.rooms).flatMap(room => [room.workDir, ...(room.extraDirs ?? [])].filter(Boolean).map(path => [`the folder of "${room.name}"`, path])),
@@ -1564,10 +1550,41 @@ export function install(rt) {
         .filter(([member, dir]) => room.members.includes(member) && dir !== null)
         .map(([member, dir]) => [`the folder of ${rt.botOf(member)?.name ?? 'a member'} in "${room.name}"`, dir])),
     ]
-    for (const [what, path] of others) {
-      const spelled = await spellings(path, memo)
-      if (keys.some(key => spelled.some(other => overlap(key, other)))) throw new Error(`${dir} is in or around ${what}, so ${bot.name} cannot be private there. Give it a folder of its own`)
+    const paths = new Map()
+    for (;;) {
+      const asked = askedFolders()
+      if (asked.length === 0) break
+      const all = [...asked, ...protectedFolders().map(other => other.workDir)]
+      if (makesPrivate()) all.push(...otherFolders().map(([, path]) => path))
+      const pending = [...new Set(all)].filter(path => !paths.has(path))
+      if (pending.length === 0) break
+      await Promise.all(pending.map(async path => paths.set(path, await spellings(path))))
     }
+    function keys(path) {
+      const value = paths.get(path)
+      if (value === undefined) throw new Error('A working folder changed during the privacy check. Try again.')
+      return value
+    }
+    const clashes = (left, right) => keys(left).some(key => keys(right).some(other => overlap(key, other)))
+    function verify() {
+      if (makesPrivate()) {
+        if (rt.isMain(bot.id)) throw new Error(`${bot.name} is a Main Bot, so it cannot be private`)
+        if (workFolder() === undefined) throw new Error(`${bot.name} needs a folder of its own to be private`)
+        if ((extraDirs ?? bot.extraDirs ?? []).length > 0) throw new Error(`${bot.name} works in extra folders, and a private Bot works in its own folder only. Remove its extra folders first`)
+        if (Object.values(state.rooms).some(room => room.members.includes(bot.id))) throw new Error(`${bot.name} is in a group chat, where every member reads what is said. Remove it from its groups first`)
+      }
+      for (const path of askedFolders()) {
+        const clash = protectedFolders().find(other => clashes(path, other.workDir))
+        if (clash) throw new Error(`${path} is in or around the folder of ${clash.name}, a private Bot, so ${bot.name} cannot work there`)
+      }
+      if (!makesPrivate()) return
+      const dir = workFolder()
+      for (const [what, path] of otherFolders()) {
+        if (clashes(dir, path)) throw new Error(`${dir} is in or around ${what}, so ${bot.name} cannot be private there. Give it a folder of its own`)
+      }
+    }
+    if (defer) return verify
+    verify()
   }
 
   const checkNoPrivate = (ids) => {
