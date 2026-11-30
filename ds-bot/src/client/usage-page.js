@@ -6,7 +6,7 @@ import { FishLogo } from './dsh-primitives.js'
 import { CalendarIcon, ChatsIcon, ChevronLeftIcon, ChevronRightIcon } from './icons.js'
 import { reducedMotion, useGlide } from './motion.js'
 import { dateLocale, language, t } from './i18n.js'
-import { ProviderLogo, matchProviderId } from './provider-logos.js'
+import { PROVIDER_LOGO_CSS, ProviderLogo, matchProviderId } from './provider-logos.js'
 import { ownedPopups } from './popup-ownership.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { SelectMenu } from './select-menu.js'
@@ -122,13 +122,16 @@ function useTween(value, rangeKey) {
 
 const glyphBox = (size, icon) => h('span', { className: 'bt-us-glyph', style: { width: size, height: size } }, h(icon))
 function ModelGlyph({ name, model, provider, providerName, paint, size }) {
-  const providerId = matchProviderId({ provider, providerName, model, name })
-  const logo = providerId ? h(ProviderLogo, { provider, providerName, model, name, size: Math.round(size * 0.58) }) : null
+  const providerId = matchProviderId({ provider, providerName, model, name, prefer: 'model' })
+  const logo = providerId ? h(ProviderLogo, { provider, providerName, model, name, prefer: 'model', size: Math.round(size * 0.62) }) : null
+  const style = logo
+    ? { width: size, height: size, background: 'var(--bt-hover)', color: 'var(--bt-ink)', boxShadow: 'inset 0 0 0 .5px var(--bt-line-2)' }
+    : { width: size, height: size, fontSize: Math.round(size * 0.42), background: `color-mix(in srgb, ${paint} 20%, var(--bt-card))`, color: `color-mix(in srgb, ${paint} 72%, var(--bt-ink))` }
   return h('span', {
     className: 'bt-us-model',
     'data-provider': providerId ?? undefined,
     'aria-hidden': true,
-    style: { width: size, height: size, fontSize: Math.round(size * 0.42), background: `color-mix(in srgb, ${paint} 20%, var(--bt-card))`, color: `color-mix(in srgb, ${paint} 72%, var(--bt-ink))` },
+    style,
   }, logo ?? (name.match(/[\p{L}\p{N}]/u)?.[0] ?? '?').toUpperCase())
 }
 
@@ -736,7 +739,7 @@ export function UsagePage({ roster, actions, focusId }) {
     body)
 }
 
-export const USAGE_CSS = `
+export const USAGE_CSS = `${PROVIDER_LOGO_CSS}
 .bt-us{--bt-us-ease:cubic-bezier(.22,1,.36,1);--bt-us-rest:color-mix(in srgb,var(--bt-ink) 30%,var(--bt-card));--bt-us-more:color-mix(in srgb,var(--bt-ink) 16%,var(--bt-card));display:flex;flex-direction:column;gap:14px;padding-bottom:4px}
 .bt-us-top{position:relative;z-index:4;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 /* Scrolls instead of running past the page when the column is narrower than the tabs. */
