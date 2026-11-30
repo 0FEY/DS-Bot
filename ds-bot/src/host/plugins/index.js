@@ -1608,10 +1608,14 @@ function oversizedConsentMessage(hashError) {
         if (specPkg && specPkg !== bundle.name) continue
         resolvedSpecs.push({ key, spec })
       }
+      if (resolvedSpecs.length === 0) {
+        resolvedSpecs.push({ key: `dsh:${bundle.name}`, spec: { activationKind: 'dsh', entry: null, bundle } })
+      }
+      const matchedKeys = resolvedSpecs.map(r => r.key)
       // If any consent key resolving to THIS bundle already holds an explicit oversized
       // approval, hash the full tree so we verify every file/symlink, enforce hash-only
       // kill-list rules, and detect byte drift anywhere in the tree.
-      const allowOversized = resolvedSpecs.some(({ key }) => Boolean(own(store.consent, key)?.allowOversized))
+      const allowOversized = matchedKeys.some(key => Boolean(own(store.consent, key)?.allowOversized))
       // Each consent key is evaluated with the inputs ITS activation path computes —
       // slot and replaces differ per entry, and the fingerprint must match what the
       // gate recorded under that key. Hash cost is bounded: keys of one package share
@@ -1672,8 +1676,8 @@ function oversizedConsentMessage(hashError) {
           }
         }
         // Surface the blocked state on the item the user will look at: the first
-        // consent key, which is the catalog/custom entry when one exists.
-        const displayKey = keys[0] ?? `dsh:${bundle.name}`
+        // consent key that actually resolves to this bundle.
+        const displayKey = matchedKeys[0] ?? `dsh:${bundle.name}`
         const status = unverifiable ? 'unverifiable' : killHit ? 'killed' : 'consent-required'
         const error = unverifiable
           ? unverifiableMessage(unverifiableError)
@@ -1690,9 +1694,9 @@ function oversizedConsentMessage(hashError) {
       // status across non-native keys and consented native keys for this bundle; for
       // unconsented native keys, clear stale `killed`/`unverifiable` (e.g. after a
       // lifted revocation) while leaving `consent-required` untouched.
-      const keysToClear = keys.filter(k => !nativePlugins.has(k) || states.some(s => s.key === k && s.state === 'granted'))
+      const keysToClear = matchedKeys.filter(k => !nativePlugins.has(k) || states.some(s => s.key === k && s.state === 'granted'))
       clearBlockedStatusForKeys(keysToClear)
-      for (const k of keys) {
+      for (const k of matchedKeys) {
         if (!nativePlugins.has(k) || keysToClear.includes(k)) continue
         const cur = runtimeStatus.get(`plugin:${k}`)
         if (cur && (cur.status === 'killed' || cur.status === 'unverifiable')) {
