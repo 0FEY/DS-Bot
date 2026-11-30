@@ -1,16 +1,22 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { constants as zlibConstants, zstdCompressSync } from 'node:zlib'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import { ToolResultPruner } from '@deepseek-ai/dsh-compaction-tool-result-pruner'
+import { LocalJobRegistry } from '@deepseek-ai/dsh-jobs-local'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
-import { RELEASED_V3_EVENT_TYPES, restoreReleasedV4Artifact } from '@deepseek-ai/dsh-session-format-v3-to-v4'
+import { KNOWN_SESSION_EVENT_TYPES } from '@deepseek-ai/dsh-session'
+import { apply as applyJsonlPersistence } from '@deepseek-ai/dsh-session-persistence-jsonl'
+import { RELEASED_V3_EVENT_TYPES, releasedV4SessionFormatCodec, restoreReleasedV4Artifact } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createRuntime } from '../index.js'
 import { HANDOFF_ACK, REPLY_KIND, SOURCE_KIND } from '../src/host/constants.js'
@@ -47,9 +53,10 @@ async function bootRealDshBot(t, {
   toolExecute,
   config = {},
   localCodex = false,
+  resumeFrom,
 } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-ctx-switch-'))
-  const workspace = localCodex ? realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-ctx-workspace-'))) : home
+  const workspace = localCodex ? realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-ctx-workspace-'))) : (resumeFrom?.workspace ?? home)
   const [provider, model] = localCodex ? ['local-codex-cli', 'default'] : ['mock', 'm']
   const agentOptions = localCodex ? { provider, model }
     : { provider, model, maxTokens: defaultMaxTokens, reasoningEffort: 'high', temperature: 0.3 }
@@ -151,6 +158,7 @@ async function bootRealDshBot(t, {
       return register(routes, adapter)
     })
   }
+  if (resumeFrom !== undefined) await applyJsonlPersistence(root, { root: resumeFrom.storageRoot })
   await mountAgentLoopTestHarness(root)
   const { agents, tools } = await new Promise(resolve => root.inject(['agents', 'tools'], resolve))
   tools.register(defineTool({
@@ -209,15 +217,13 @@ async function bootRealDshBot(t, {
 
   const rt = createRuntime(root, { home, checkRatio, scheduleAttachWaitMs: 0, ...config })
   await rt.load()
-  const { agent } = await agents.create({
-    sessionId: 'm1',
-    agentOptions,
-    meta: { cwd: workspace },
-  })
+  const { agent } = resumeFrom === undefined
+    ? await agents.create({ sessionId: 'm1', agentOptions, meta: { cwd: workspace } })
+    : await agents.resume({ resumeSessionId: 'm1', agentOptions })
   t.after(async () => {
     await root.fiber.dispose()
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
-    if (workspace !== home) rmSync(workspace, { recursive: true, force: true, maxRetries: 5 })
+    if (localCodex) rmSync(workspace, { recursive: true, force: true, maxRetries: 5 })
   })
 
   const runTurn = async (text, targetAgent = agent) => {
@@ -661,11 +667,124 @@ test('P1-4: an idle check defers tool-result pruning to the next turn instead of
 // turn, and that rejection makes the whole log unloadable with no way to heal it. The
 // idle check used to write exactly that; these two tests load the log through the shipped
 // v4 reader and then prove the deferred prune still lands inside the next turn.
-const loadThroughV4Reader = agent => restoreReleasedV4Artifact({
+const loadThroughV4Reader = (agent, knownEventTypes = RELEASED_V3_EVENT_TYPES) => restoreReleasedV4Artifact({
   header: { version: 4, id: agent.session.id, createdAt: 1, isSeeded: false, delegationDepth: 0 },
   inheritedEventCount: 0,
   events: agent.session.snapshotEvents(),
-}, RELEASED_V3_EVENT_TYPES)
+}, knownEventTypes)
+
+test('reported cancelled job_output and late settlement keep the real DSH log readable', { timeout: 10_000 }, async (t) => {
+  let jobId
+  const done = Promise.withResolvers()
+  const { root, agent, runTurn } = await bootRealDshBot(t, {
+    onTurn: step => {
+      if (step === 1) return { toolCall: { id: 'tc-start-job', name: 'inspect_file', args: { path: 'input.log' } } }
+      if (step === 3) return { toolCall: { id: 'tc-wait-job', name: 'job_output', args: { job_id: jobId, wait: true } } }
+      return { text: 'turn complete' }
+    },
+    toolExecute() {
+      jobId = root.jobs.start({
+        owner: agent.id, kind: 'bash', label: 'slow work',
+        toolCall: { callId: 'tc-start-job', rootCallId: 'tc-start-job' },
+        run: () => ({ cancel: () => done.resolve({ status: 'killed' }), done: done.promise }),
+      })
+      return jobId
+    },
+  })
+  await root.plugin(LocalJobRegistry)
+  await root.plugin(toolJobs, { completionDelivery: 'wakeup' })
+  await new Promise(resolve => root.inject(['jobs'], resolve))
+  const wait = t.mock.method(root.jobs, 'wait')
+  await runTurn('start work')
+  const pendingRead = runTurn('collect background job output')
+  assert.ok(await waitFor(() => wait.mock.callCount() === 1))
+  agent.cancel({ kind: 'user' })
+  await pendingRead
+  const cancelled = agent.session.snapshotEvents().at(-1)
+  assert.equal(cancelled.type, 'turn/end')
+  assert.equal(cancelled.data.reason.kind, 'aborted')
+  done.resolve({ status: 'completed', result: 'late result' })
+  const wasWoken = await waitFor(() => agent.session.snapshotEvents().some(e => e.seq > cancelled.seq && e.type === 'turn/end'))
+  assert.ok(wasWoken)
+  const events = agent.session.snapshotEvents()
+  assert.equal(events[cancelled.seq + 1].type, 'job/settled')
+  assert.ok(events.some(e => e.seq > cancelled.seq && e.type === 'user/message' && e.data.source.kind === 'tool-jobs'))
+  assert.doesNotThrow(() => loadThroughV4Reader(agent, KNOWN_SESSION_EVENT_TYPES))
+  const result = events.find(e => e.type === 'tool/result' && e.data.message.toolCallId === 'tc-wait-job')
+  assert.ok(result.seq < cancelled.seq)
+  agent.session.append(result.type, result.data, { surfaceOp: 'append', sourceEventSeqs: result.sourceEventSeqs })
+  assert.throws(() => loadThroughV4Reader(agent, KNOWN_SESSION_EVENT_TYPES), /tool\/result does not match an open turn and step/)
+})
+
+test('cold-loading a v4 log retains turns after a legacy idle prune', async (t) => {
+  const { root, agent, home, runTurn } = await bootRealDshBot(t, {
+    prunerConfig: { thresholdChars: 256, headChars: 64, tailChars: 64 },
+    toolExecute: async () => 'large output '.repeat(100),
+    onTurn: step => step === 1
+      ? { toolCall: { id: 'tc-old-prune', name: 'inspect_file', args: { path: 'huge.log' } } }
+      : { text: 'turn complete' },
+  })
+  await runTurn('before legacy prune')
+  assert.ok(loadThroughV4Reader(agent))
+  const prune = root.toolResultPruner.pruneSession(agent.session)
+  assert.equal(prune.pruned.length, 1)
+  await runTurn('later turn to preserve')
+  const priorReplacement = agent.session.eventAt(prune.pruned[0].replacementSeq)
+  const replacement = agent.session.append('tool/result', priorReplacement.data, {
+    surfaceOp: { op: 'replace', startSeq: priorReplacement.seq, endSeq: priorReplacement.seq },
+    sourceEventSeqs: [priorReplacement.seq],
+  })
+  await runTurn('latest turn to preserve')
+  const storageRoot = join(home, 'cold-store')
+  await applyJsonlPersistence(root, { root: storageRoot })
+  const header = { version: 4, id: agent.id, createdAt: 1, cwd: home, isSeeded: false, delegationDepth: 0 }
+  const handle = await root.sessionPersistence.create(header)
+  await handle.flush()
+  await handle.close()
+  const { location } = await root.sessionPersistence.stat(agent.id)
+  const codec = releasedV4SessionFormatCodec
+  const frame = rows => zstdCompressSync(Buffer.from(rows.map(row => JSON.stringify(row) + '\n').join('')), {
+    params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 },
+  })
+  const corrupted = Buffer.concat([
+    frame([codec.encodeHeader(header, 0)]),
+    frame(agent.session.snapshotEvents().map(event => codec.encodeEvent(event))),
+  ])
+  writeFileSync(location.path, corrupted)
+  await assert.rejects(async () => {
+    const cold = await root.sessionPersistence.open(agent.id, 'read')
+    try {
+      await cold.read()
+    } finally {
+      await cold.close()
+    }
+  }, /tool\/result is outside an open turn/)
+
+  const repairedPath = join(home, 'repaired.zstd')
+  const cli = fileURLToPath(new URL('../bin/ds-bot-cli.mjs', import.meta.url))
+  const loader = fileURLToPath(new URL('./harness-resolve.mjs', import.meta.url))
+  const repair = (input, output) => spawnSync(process.execPath, ['--import', loader, cli, 'repair-session', input, output], { encoding: 'utf8' })
+  const result = repair(location.path, repairedPath)
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /Repaired 2 out-of-turn block\(s\)/)
+  assert.deepEqual(readFileSync(location.path), corrupted)
+  renameSync(repairedPath, location.path)
+
+  const resumed = await bootRealDshBot(t, {
+    resumeFrom: { storageRoot, workspace: home },
+    onTurn: () => ({ text: 'Bot woke after repair.' }),
+  })
+  assert.deepEqual(resumed.agent.session.deriveMessages(), agent.session.deriveMessages())
+  const events = resumed.agent.session.snapshotEvents()
+  assert.deepEqual(events.find(e => e.type === 'tool/result' && e.time === replacement.time && e.seq === replacement.seq - 1)?.sourceEventSeqs,
+    [priorReplacement.seq - 1])
+  const valid = repair(location.path, repairedPath)
+  assert.equal(valid.status, 0, valid.stderr)
+  assert.match(valid.stdout, /already loads/)
+  assert.equal(existsSync(repairedPath), false)
+  await resumed.runTurn('wake the repaired Bot')
+  assert.ok(resumed.agent.session.deriveMessages().some(m => m.role === 'assistant' && m.content[0]?.text === 'Bot woke after repair.'))
+})
 
 // Records the runtime's own info lines (the idle check reports its deferral there); the
 // wrapped method keeps its `this` so the logger service still works.
