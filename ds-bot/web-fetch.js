@@ -366,11 +366,14 @@ export function sniffHtmlCharset(bytes) {
   let equivCharset
   for (const match of head.matchAll(/<meta\b[^<>]*>?/gi)) {
     const tag = match[0]
-    const direct = /\bcharset\s*=\s*["']?\s*([a-z0-9._-]+)/i.exec(tag)
-    if (direct?.[1] && !/\bhttp-equiv\b/i.test(tag)) return direct[1].toLowerCase()
+    if (!/\bhttp-equiv\b/i.test(tag) && !/\bcontent\s*=/i.test(tag)) {
+      const direct = /\bcharset\s*=\s*["']?\s*([a-z0-9._-]+)/i.exec(tag)
+      if (direct?.[1]) return direct[1].toLowerCase()
+    }
     if (equivCharset === undefined && /\bhttp-equiv\s*=\s*["']?content-type["']?/i.test(tag)) {
-      const content = /\bcontent\s*=\s*["']([^"']*)["']/i.exec(tag)
-      const cs = content?.[1] ? /\bcharset\s*=\s*([a-z0-9._-]+)/i.exec(content[1]) : null
+      const content = /\bcontent\s*=\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^\s"'>]+))/i.exec(tag)
+      const val = content?.[1] ?? content?.[2] ?? content?.[3]
+      const cs = val ? /\bcharset\s*=\s*["']?\s*([a-z0-9._-]+)/i.exec(val) : null
       if (cs?.[1]) equivCharset = cs[1].toLowerCase()
     }
   }
@@ -400,21 +403,36 @@ export function decoderForCharset(charset) {
 
 const VISIBLE_TEXT_SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'svg'])
 
-function findClosingTag(html, tagName, fromIndex) {
+function isAsciiSpace(c) {
+  return c === 32 || c === 9 || c === 10 || c === 12 || c === 13
+}
+
+function isTagStartChar(c) {
+  return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c === 47 || c === 33 || c === 63
+}
+
+function findClosingTagEnd(html, tagName, fromIndex) {
   const len = tagName.length
   let pos = fromIndex
   while (pos < html.length) {
     pos = html.indexOf('</', pos)
     if (pos === -1) return -1
     const end = pos + 2 + len
-    if (end < html.length && html.charCodeAt(end) === 62) {
-      let match = true
-      for (let k = 0; k < len; k += 1) {
-        let code = html.charCodeAt(pos + 2 + k)
-        if (code >= 65 && code <= 90) code += 32
-        if (code !== tagName.charCodeAt(k)) { match = false; break }
+    if (end < html.length) {
+      const boundary = html.charCodeAt(end)
+      if (boundary === 62 || isAsciiSpace(boundary) || boundary === 47) {
+        let match = true
+        for (let k = 0; k < len; k += 1) {
+          let code = html.charCodeAt(pos + 2 + k)
+          if (code >= 65 && code <= 90) code += 32
+          if (code !== tagName.charCodeAt(k)) { match = false; break }
+        }
+        if (match) {
+          if (boundary === 62) return end + 1
+          const closeGt = html.indexOf('>', end + 1)
+          return closeGt === -1 ? -1 : closeGt + 1
+        }
       }
-      if (match) return pos
     }
     pos += 2
   }
@@ -427,6 +445,7 @@ export function extractVisibleText(html) {
   const parts = []
   let noMoreCommentEnd = false
   const missingCloseTags = new Set()
+  let nextGt = -2
   let i = 0
 
   while (i < n) {
@@ -436,6 +455,11 @@ export function extractVisibleText(html) {
       break
     }
     if (lt > i) parts.push(html.slice(i, lt))
+
+    if (lt + 1 >= n) {
+      parts.push('<')
+      break
+    }
 
     if (!noMoreCommentEnd && html.startsWith('<!--', lt)) {
       const commentEnd = html.indexOf('-->', lt + 4)
@@ -447,30 +471,52 @@ export function extractVisibleText(html) {
       noMoreCommentEnd = true
     }
 
-    const gt = html.indexOf('>', lt + 1)
-    if (gt === -1) {
-      parts.push(html.slice(lt))
-      break
-    }
-    if (gt === lt + 1) {
-      parts.push('<>')
-      i = gt + 1
+    if (!isTagStartChar(html.charCodeAt(lt + 1))) {
+      parts.push('<')
+      i = lt + 1
       continue
     }
 
+    if (nextGt !== -1 && (nextGt === -2 || nextGt <= lt)) {
+      nextGt = html.indexOf('>', lt + 1)
+    }
+    if (nextGt === -1) {
+      parts.push(html.slice(lt))
+      break
+    }
+    const nextLt = html.indexOf('<', lt + 1)
+    if (nextLt !== -1 && nextLt < nextGt) {
+      let quote = 0
+      for (let q = lt + 1; q < nextLt; q += 1) {
+        const ch = html.charCodeAt(q)
+        if (quote === 0) {
+          if (ch === 34 || ch === 39) quote = ch
+        } else if (ch === quote) {
+          quote = 0
+        }
+      }
+      if (quote === 0) {
+        parts.push(html.slice(lt, nextLt))
+        i = nextLt
+        continue
+      }
+    }
+    const gt = nextGt
+
     let nameEnd = lt + 1
-    while (nameEnd < gt && nameEnd - (lt + 1) <= 9) {
+    while (nameEnd < gt) {
       const c = html.charCodeAt(nameEnd)
-      const isWord = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95
-      if (!isWord) break
+      const isNameChar = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 45 || c === 58
+      if (!isNameChar) break
       nameEnd += 1
     }
     const tagName = nameEnd > lt + 1 ? html.slice(lt + 1, nameEnd).toLowerCase() : ''
-    if (tagName && VISIBLE_TEXT_SKIP_TAGS.has(tagName) && html.charCodeAt(gt - 1) !== 47 && !missingCloseTags.has(tagName)) {
-      const closeIdx = findClosingTag(html, tagName, gt + 1)
-      if (closeIdx !== -1) {
+    const isSelfClosingSvg = tagName === 'svg' && html.charCodeAt(gt - 1) === 47
+    if (tagName && VISIBLE_TEXT_SKIP_TAGS.has(tagName) && !isSelfClosingSvg && !missingCloseTags.has(tagName)) {
+      const closeEnd = findClosingTagEnd(html, tagName, gt + 1)
+      if (closeEnd !== -1) {
         parts.push(' ')
-        i = closeIdx + 3 + tagName.length
+        i = closeEnd
         continue
       }
       missingCloseTags.add(tagName)
