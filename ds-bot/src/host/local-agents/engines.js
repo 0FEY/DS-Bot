@@ -77,14 +77,25 @@ const CLIS = {
   'gemini-cli': { name: 'Gemini CLI', kind: 'acp', command: 'gemini', args: ['--acp'], version: ['--version'], signIn: 'gemini', signedIn: { file: ['.gemini', 'oauth_creds.json'] } },
   'antigravity': {
     name: 'Antigravity', kind: 'acp', command: 'agy', args: ['acp'], version: ['--version'], signIn: 'agy acp --login',
-    // macOS stores credentials in Keychain by default; Windows, Linux, and
-    // file-backed setups write ~/.gemini/antigravity-acp/acp_token.json.
+    // Antigravity stores OAuth credentials via go-keyring: macOS Keychain
+    // (`gemini` / `antigravity`) on macOS and Windows Credential Manager
+    // (`gemini:antigravity`) on Windows. When the OS keyring is unavailable or
+    // locked, it falls back to file-backed token storage.
     signedIn: {
       macKeychain: { service: 'gemini', account: 'antigravity' },
       fallback: {
-        platformFile: {
-          default: { path: ['.gemini', 'antigravity-acp', 'acp_token.json'] },
-          stringGroups: [[['refresh_token']]],
+        winCred: { target: 'gemini:antigravity' },
+        fallback: {
+          platformFile: {
+            default: { path: ['.gemini', 'antigravity-cli', 'antigravity-oauth-token'] },
+            stringGroups: [[['refresh_token']], [['token', 'refresh_token']]],
+          },
+          fallback: {
+            platformFile: {
+              default: { path: ['.gemini', 'antigravity-acp', 'acp_token.json'] },
+              stringGroups: [[['refresh_token']], [['token', 'refresh_token']]],
+            },
+          },
         },
       },
     },
