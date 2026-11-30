@@ -275,13 +275,28 @@ function runTurn(thread, turnId, text, effort, images = []) {
     notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
     return
   }
+  if (text.includes('group-health-recheck')) {
+    const updates = ['The deployment is healthy.', 'Correction: the deployment is unhealthy.', 'The deployment is healthy.']
+    for (const [index, text] of updates.entries()) {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: `update-${index}`, type: 'agentMessage', text } })
+      if (index < updates.length - 1) notice('item/completed', { threadId: thread.id, turnId, item: { id: `recheck-${index}`, type: 'reasoning', content: ['Check again.'] } })
+    }
+    thread.turn = undefined
+    notice('turn/completed', { threadId: thread.id, turnId, turn: { id: turnId, status: 'completed' } })
+    return
+  }
   if (text.includes('group-repeat-progress')) {
     if (text.includes('group-repeat-progress-final')) {
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: 'I found the build logs.' } })
     } else {
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'repeat', type: 'agentMessage', text: 'Reading the log headers.' } })
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought', type: 'reasoning', content: ['The header explains the failure.'] } })
-      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: 'The logs show a port conflict.' } })
+      const recheck = text.includes('group-repeat-progress-recheck')
+      if (recheck) {
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: 'correction', type: 'agentMessage', text: 'Correction: the headers may be stale.' } })
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-2', type: 'reasoning', content: ['Check again.'] } })
+      }
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: recheck ? 'Reading the log headers.' : 'The logs show a port conflict.' } })
     }
     thread.turn = undefined
     notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })

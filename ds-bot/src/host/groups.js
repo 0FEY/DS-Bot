@@ -4589,18 +4589,15 @@ export function install(rt) {
   const stepKey = (sessionId, info, local) => local && info?.exchangeId !== undefined
     ? `local:${info.exchangeId}`
     : `${info?.exchangeId ?? ''}:${rt.live?.get(sessionId)?.turn ?? ''}`
-  const unseenStepText = (parts, seen, keyOf) => parts.filter(part => {
-    const key = keyOf(part)
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
-  rt.unseenLocalRoomText = (sessionId, info, parts) => {
+  const withoutRetryEchoes = (parts, echoes, keyOf) => echoes === undefined ? parts
+    : parts.filter(part => !echoes.delete(keyOf(part)))
+  rt.withoutLocalRoomRetryEchoes = (sessionId, info, parts) => {
+    if (info?.retried !== true) return parts
     const member = memberIn(sessionId, info)?.member
     if (member === undefined) return parts
     const entry = held.get(sessionId)
-    const seen = entry?.key === stepKey(sessionId, info, true) ? entry.seen : undefined
-    return unseenStepText(parts, new Set(seen), part => stripOwnName(member.name, part))
+    const echoes = entry?.key === stepKey(sessionId, info, true) ? entry.retryEchoes : undefined
+    return withoutRetryEchoes(parts, echoes, part => stripOwnName(member.name, part))
   }
   const flushSteps = (sessionId) => {
     const entry = held.get(sessionId)
@@ -4625,12 +4622,16 @@ export function install(rt) {
       entry.key = key
       entry.lastLine = undefined
       entry.posted = undefined
-      entry.seen = undefined
+      entry.retryEchoes = undefined
     }
     entry.info = info
-    const lines = local ? unseenStepText(parts, entry.seen ??= new Set(), part => part)
-      : parts.filter(part => part !== entry.lastLine)
+    const lines = !local ? parts.filter(part => part !== entry.lastLine)
+      : withoutRetryEchoes(parts, info?.retried === true ? entry.retryEchoes : undefined, part => part)
     if (lines.length === 0) return
+    if (local && info?.retried !== true) {
+      const echoes = entry.retryEchoes ??= new Set()
+      for (const line of lines) echoes.add(line)
+    }
     entry.lastLine = lines.at(-1)
     entry.lines.push(...lines)
     if ((first && info?.role === 'room') || Date.now() - entry.last >= ROOM_STEP_GAP_MS) return flushSteps(sessionId)
@@ -4644,10 +4645,10 @@ export function install(rt) {
     entry.last = Date.now()
     return entry.lines.splice(0).join('\n\n')
   }
-  rt.withRoomSteps = (sessionId, lines, reply, { keepBatch = false } = {}) => {
+  rt.withRoomSteps = (sessionId, lines, reply, { keepBatch = false, local = false } = {}) => {
     const entry = held.get(sessionId)
     const text = typeof reply === 'string' ? reply : ''
-    const repeated = text !== '' && (text === entry?.lastLine || (lines === '' && text === entry?.posted))
+    const repeated = !local && text !== '' && (text === entry?.lastLine || (lines === '' && text === entry?.posted))
     if (entry !== undefined) {
       entry.lastLine = undefined
       entry.posted = undefined

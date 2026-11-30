@@ -1802,9 +1802,36 @@ test('a Codex written-call retry preserves buffered group progress', async (t) =
   assert.deepEqual(writerText(host), ['I found the build logs.', 'Reading the log headers.\n\nThe logs show a port conflict.'])
 })
 
-for (const { title, marker, closing } of [
-  { title: 'a live Codex retry does not repost its buffered group progress', marker: 'group-repeat-progress', closing: true },
-  { title: 'a Codex retry closing does not repost previously delivered group progress', marker: 'group-repeat-progress-final', closing: false },
+test('a Codex group turn keeps a repeated conclusion after a correction without retrying', async (t) => {
+  const provider = codexProvider
+  const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
+  const adapter = codexGroupAdapter(t)
+  const result = host.round('codex-health-recheck', host.say('@Writer group-health-recheck'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const message = host.begin('gb')
+  const content = []
+  for await (const chunk of adapter.stream({ provider, model: 'default', sessionId: 'gb', messages: [{ ...message, role: 'user' }] })) {
+    if (chunk.type === 'block-end') content[chunk.index] = chunk.block
+  }
+  host.emit('gb', 'assistant/message', { message: { content } })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settle(() => result() !== undefined)
+  assert.equal(host.agentOf('gb').calls.length, 1)
+  assert.deepEqual(writerText(host).flatMap(line => line.split(/\n+/)), [
+    'The deployment is healthy.',
+    'Correction: the deployment is unhealthy.',
+    'The deployment is healthy.',
+  ])
+})
+
+for (const { title, marker, updates } of [
+  { title: 'a live Codex retry does not repost its buffered group progress', marker: 'group-repeat-progress', updates: ['The logs show a port conflict.'] },
+  { title: 'a Codex retry closing does not repost previously delivered group progress', marker: 'group-repeat-progress-final', updates: [] },
+  {
+    title: 'a Codex retry keeps a conclusion that repeats text already emitted within that retry',
+    marker: 'group-repeat-progress-recheck',
+    updates: ['Correction: the headers may be stale.', 'Reading the log headers.'],
+  },
 ]) test(title, async (t) => {
   const provider = codexProvider
   const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
@@ -1831,10 +1858,7 @@ for (const { title, marker, closing } of [
   assert.match(text(retry), /wrote a tool call as plain text/)
   await settle(() => result() !== undefined)
   assert.equal(host.agentOf('gb').calls.length, 2)
-  const delivered = writerText(host).join('\n\n')
-  assert.equal(delivered.match(/Reading the log headers\./g)?.length, 1, delivered)
-  if (closing) assert.equal(delivered.match(/The logs show a port conflict\./g)?.length, 1, delivered)
-  else assert.equal(delivered.match(/I found the build logs\./g)?.length, 1, delivered)
+  assert.deepEqual(writerText(host).flatMap(line => line.split('\n\n')), ['I found the build logs.', 'Reading the log headers.', ...updates])
 })
 
 test('distinct assistant text blocks in one group reply remain separate paragraphs', async (t) => {
@@ -2205,7 +2229,7 @@ test('a member that only promises to start working without calling a tool gets o
   ])
 })
 
-test('a Codex promise retry posts a repeated buffered promise only once', async (t) => {
+test('a Codex promise retry preserves both promises made in its original attempt', async (t) => {
   const provider = codexProvider
   const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
   const adapter = codexGroupAdapter(t)
@@ -2226,7 +2250,7 @@ test('a Codex promise retry posts a repeated buffered promise only once', async 
   assert.match(text(retry), /stopped before calling any tool/)
   host.finish('gb', 'The logs show a port conflict.')
   await settle(() => result() !== undefined)
-  assert.deepEqual(writerText(host).join('\n\n'), "I found the build logs.\n\nI'll check the logs.\n\nThe logs show a port conflict.")
+  assert.deepEqual(writerText(host).join('\n\n'), "I found the build logs.\n\nI'll check the logs.\n\nI'll check the logs.\n\nThe logs show a port conflict.")
 })
 
 // #872: a verb with 过了/完了/完毕/好了 reports done work. A plan of several sentences,

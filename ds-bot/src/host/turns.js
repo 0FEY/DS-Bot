@@ -1555,7 +1555,7 @@ export function install(rt) {
         const folder = rt.sessionFolder?.(session)
         const localParts = entry.local === true && speaksInGroup(id, entry.info)
           ? parts.map(part => absoluteLinks(part, folder)) : undefined
-        const roomParts = localParts === undefined ? undefined : rt.unseenLocalRoomText?.(id, entry.info, localParts) ?? localParts
+        const roomParts = localParts === undefined ? undefined : rt.withoutLocalRoomRetryEchoes?.(id, entry.info, localParts) ?? localParts
         const reply = roomParts === undefined ? absoluteLinks(text, folder) : roomParts.join('\n\n').trim()
         const called = blocks.some(block => block?.type === 'tool-call')
         const messageUsage = event.data?.usage ?? usageChunk(event.data?.stream)
@@ -1746,7 +1746,7 @@ export function install(rt) {
         let echoed = false
         const groupReply = () => {
           echoed = true
-          return rt.withRoomSteps?.(id, held, replyText()) ?? replyText()
+          return rt.withRoomSteps?.(id, held, replyText(), { local: localRoom }) ?? replyText()
         }
         const name = rt.botOf(rt.selfOf(id))?.name ?? 'The other Bot'
         const answer = (source, reply) => {
