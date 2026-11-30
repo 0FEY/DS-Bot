@@ -1211,3 +1211,31 @@ test('group_goal pass clears room progress stagnation so calling the same member
   assert.equal(fresh.paused, false)
   assert.equal(fresh.count, 1)
 })
+
+test('a goal that parks itself tells the Main Bot instead of going quiet', async (t) => {
+  const host = await start(t)
+  await startGoal(host)
+  const first = host.round('c1', host.say('@Chief go'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  host.finish('ga', 'on it')
+  await settle(() => first() !== undefined)
+  // No progress on either check: the goal parks. Nobody else in the room is told that
+  // the stage is now waiting on an admin who may not have seen it.
+  const one = host.round('c2', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 2)
+  host.begin('ga')
+  host.finish('ga', 'waiting')
+  await settle(() => one() !== undefined)
+  const two = host.round('c3', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 3)
+  host.begin('ga')
+  host.finish('ga', 'still waiting')
+  await settle(() => two() !== undefined)
+  assert.equal(goal(host).idle, true, 'the goal parked')
+  // The Main Bot owns the user-facing outcome; a parked goal is exactly the state that
+  // needs a second pair of eyes, so it must be told.
+  await settle(() => host.agentOf('a').calls.some(call => String(call.content?.[0]?.text ?? '').includes('parked') || String(call.content?.[0]?.text ?? '').includes('waiting on')))
+  const told = host.agentOf('a').calls.filter(call => String(call.content?.[0]?.text ?? '').includes('Ship it'))
+  assert.ok(told.length > 0, 'the Main Bot hears that the goal parked')
+})
