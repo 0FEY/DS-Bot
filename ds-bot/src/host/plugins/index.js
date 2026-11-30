@@ -630,6 +630,7 @@ export function install(rt) {
         slot: assignedSlot ?? descriptor.slot ?? entry?.slot ?? null,
         replaces: descriptor.replaces ?? [],
         packageName: descriptor.packageName ?? null,
+        nativeId: descriptor.id,
       }
     }
     if (activationKind === 'dsh') {
@@ -656,6 +657,7 @@ export function install(rt) {
         slot: assignedSlot ?? entry?.slot ?? null,
         replaces: entry?.replaces ?? [],
         packageName,
+        nativeId: findNativeForPackage(packageName)?.id ?? null,
       }
     }
     if (activationKind === 'mcp' && entry) {
@@ -729,16 +731,18 @@ export function install(rt) {
   }
 
   // Synchronous kill-list evaluation of pre-computed inputs. Matches the activation
-  // target id, its canonical native id when addressed via a `provider:` alias, and
-  // the underlying `dsh:<package>` id so a kill can name any spelling.
+  // target id, its resolved canonical native id (whether addressed directly, via a
+  // `provider:` alias, via a catalog id, or via a `dsh:<package>` id), and the
+  // underlying `dsh:<package>` id so a kill can name any spelling.
   function killHitForInputs(targetId, inputs) {
     if (!inputs || inputs.kind === 'builtin') return null
     const ids = [targetId]
+    if (inputs.nativeId && !ids.includes(inputs.nativeId)) ids.push(inputs.nativeId)
     if (targetId.startsWith('provider:')) {
       const canonical = targetId.slice('provider:'.length)
-      if (canonical && nativePlugins.has(canonical)) ids.push(canonical)
+      if (canonical && nativePlugins.has(canonical) && !ids.includes(canonical)) ids.push(canonical)
     }
-    if (inputs.packageName && `dsh:${inputs.packageName}` !== targetId) ids.push(`dsh:${inputs.packageName}`)
+    if (inputs.packageName && !ids.includes(`dsh:${inputs.packageName}`)) ids.push(`dsh:${inputs.packageName}`)
     for (const id of ids) {
       const hit = killListStore.evaluate({ id, version: inputs.version ?? null, contentHash: inputs.contentHash ?? null })
       if (hit) return hit
@@ -1590,10 +1594,7 @@ function oversizedConsentMessage(hashError) {
         key,
         inputs,
         fingerprint: (unverifiableError || oversizedError) ? null : consentFingerprint(inputs),
-        kill: unverifiableError
-          ? null
-          : killListStore.evaluate({ id: key, version: inputs.version ?? null, contentHash: inputs.contentHash ?? null })
-            ?? (inputs.packageName ? killListStore.evaluate({ id: `dsh:${inputs.packageName}`, version: inputs.version ?? null, contentHash: inputs.contentHash ?? null }) : null),
+        kill: unverifiableError ? null : killHitForInputs(key, inputs),
       }))
       const killHit = evaluated.map(e => e.kill).find(Boolean) ?? null
       const states = evaluated.map(({ key, fingerprint: fp }) => ({

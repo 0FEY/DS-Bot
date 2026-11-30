@@ -2578,4 +2578,27 @@ test('approving a native plugin via provider: alias enforces kill-list rules tar
   assert.match(approved.error.message, /kill list/i)
   assert.equal(bundles.get('alias-kill-pkg').enabled, false)
   assert.equal(rt.plugins.getActiveMount('plugin:ext:killed-native'), null)
+
+  // Catalog approval, bare dsh:<package> approval, and plugins-toggle must also enforce
+  // kill-list rules targeting the resolved canonical native id and never enable the bundle.
+  const catalogApproved = await call('plugins-consent', { id: 'tools:alias-kill' })
+  assert.equal(catalogApproved.ok, false, 'catalog approval must enforce kill-list rules for canonical native id')
+  assert.match(catalogApproved.error.message, /kill list/i)
+  assert.equal(bundles.get('alias-kill-pkg').enabled, false)
+
+  const dshApproved = await call('plugins-consent', { id: 'dsh:alias-kill-pkg' })
+  assert.equal(dshApproved.ok, false, 'dsh:<pkg> approval must enforce kill-list rules for canonical native id')
+  assert.match(dshApproved.error.message, /kill list/i)
+  assert.equal(bundles.get('alias-kill-pkg').enabled, false)
+
+  const toggled = await call('plugins-toggle', { id: 'tools:alias-kill', enabled: true })
+  assert.equal(toggled.ok, false, 'plugins-toggle must enforce kill-list rules for canonical native id')
+  assert.match(toggled.error.message, /kill list/i)
+  assert.equal(bundles.get('alias-kill-pkg').enabled, false)
+
+  // Bundle reconciliation must also disable an already-enabled bundle when its folded
+  // canonical native id is on the kill list.
+  bundles.get('alias-kill-pkg').enabled = true
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('alias-kill-pkg').enabled, false, 'bundle reconciliation must disable bundle killed by canonical native id')
 })
