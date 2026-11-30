@@ -682,6 +682,15 @@ test('real DSH ToolsService + SystemPromptService + Cordis provide contract', as
   // Prompt with `{{literal}}` renders cleanly (interpolate: false).
   const notesPrompt = await assembleText(agentA)
   assert.match(notesPrompt, /\{\{literal\}\}/)
+
+  const localHeader = () => ({ config: { provider: 'local-codex-cli', model: 'gpt-5.1-codex' } })
+  agentA.session.requestHeader = localHeader
+  agentB.session.requestHeader = localHeader
+  assert.match(await assembleText(agentA), /Use notes \{\{literal\}\} safely\./)
+  assert.doesNotMatch(await assembleText(agentB), /Use notes \{\{literal\}\} safely\./)
+
+  await rt.plugins.setSlot('browser', 'dsh:acme-dsh-browser')
+  assert.doesNotMatch(await assembleText(agentA), /untrusted data/i)
 })
 
 test('catalog blocks chunked responses > 1MB and prevents third-party sources from hijacking bundled official IDs', async () => {
@@ -929,7 +938,13 @@ test('inactive external DSH browser plugin does not block active built-in browse
 
 test('persisted non-bundled catalog MCP plugin activates on restart without buildPluginsView', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-mcp-restart-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  let ctx1
+  let ctx2
+  t.after(async () => {
+    await ctx2?.dispose()
+    await ctx1?.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
 
   const registryDoc = {
     schemaVersion: 1,
@@ -946,7 +961,7 @@ test('persisted non-bundled catalog MCP plugin activates on restart without buil
   // First boot: add third-party registry, install `mcp:custom-notes`, verify mounted.
   const mountedConfigs1 = []
   const fakeLoader = { async import() { return { apply() {} } } }
-  const ctx1 = fakeContext({ services: { loader: fakeLoader } })
+  ctx1 = fakeContext({ services: { loader: fakeLoader } })
   ctx1.plugin = (_plugin, cfg) => {
     mountedConfigs1.push(cfg)
     return { async await() {}, async dispose() {} }
@@ -967,7 +982,7 @@ test('persisted non-bundled catalog MCP plugin activates on restart without buil
 
   // Second boot (completely offline, never calls `buildPluginsView`): startup reconcile must mount it!
   const mountedConfigs2 = []
-  const ctx2 = fakeContext({ services: { loader: fakeLoader } })
+  ctx2 = fakeContext({ services: { loader: fakeLoader } })
   ctx2.plugin = (_plugin, cfg) => {
     mountedConfigs2.push(cfg)
     return { async await() {}, async dispose() {} }
@@ -976,7 +991,6 @@ test('persisted non-bundled catalog MCP plugin activates on restart without buil
     home,
     pluginFetch: async () => { throw new Error('completely offline') },
   })
-  t.after(() => ctx2.dispose())
   await rt2.load()
   await rt2.reconcilePlugins()
   assert.equal(mountedConfigs2.length, 1)

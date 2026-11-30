@@ -1,5 +1,4 @@
-// The application menu of macOS: the tray's Quit is the one ordinary way out, so the menu
-// has none. Only when the tray is not there does the menu carry one.
+// The application menu of macOS keeps its standard Quit (⌘Q) alongside the tray's Quit.
 import assert from 'node:assert/strict'
 import { before, test } from 'node:test'
 import { app, state } from './helpers/fake-electron.mjs'
@@ -13,18 +12,17 @@ Object.defineProperty(process, 'platform', { value: 'darwin' })
 
 before(async () => { await startApp({ packaged: false }) })
 
-test('the application menu of macOS has no Quit', async () => {
+test('the application menu of macOS keeps standard Quit alongside the tray', async () => {
   await waitFor(() => state.menus.length > 0, 'set the menu')
   await waitFor(() => state.tray !== undefined, 'build the tray')
   const menu = state.menus.at(-1).template
   const items = menu[0].submenu
   assert.equal(menu[0].label, 'DS Bot', 'the menu of the app')
-  assert.equal(items.some(item => item.role === 'quit'), false, 'no Quit of its own')
-  assert.equal(items.some(item => item.accelerator === 'CmdOrCtrl+Q' || item.accelerator === 'Command+Q'), false, 'no shortcut for it')
-  assert.equal(items.some(item => item.label === 'Quit DS Bot'), false, 'no entry for it')
+  assert.deepEqual(items.at(-1), { role: 'quit' }, 'ends with the standard macOS Quit role (⌘Q)')
+  assert.deepEqual(items.at(-2), { type: 'separator' }, 'separated from the hide entries')
   // The menu keeps the rest of macOS: about, services and the hiding of the app.
   const roles = items.map(item => item.role).filter(Boolean)
-  for (const role of ['about', 'services', 'hide', 'hideOthers', 'unhide']) assert.ok(roles.includes(role), `the menu keeps ${role}`)
+  for (const role of ['about', 'services', 'hide', 'hideOthers', 'unhide', 'quit']) assert.ok(roles.includes(role), `the menu keeps ${role}`)
 })
 
 test('the app ends', async () => {
