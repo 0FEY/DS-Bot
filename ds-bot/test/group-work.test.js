@@ -544,6 +544,33 @@ test('a worker can ask a second question in its recovered group clarification tu
   await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
 })
 
+test('startup delivers a saved group question that never reached the caller inbox', async (t) => {
+  let host
+  host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
+  const room = rt.roomOf('r1')
+  const { workId } = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const key = 'interrupted-ask-back'
+  rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
+  rt.askBackWork(workId, 'Which guide should I check?')
+  host.agentOf('ga').session.snapshotEvents = () => []
+  const queryDeliveryStatus = rt.queryDeliveryStatus
+  rt.queryDeliveryStatus = async (sid, query, opts) => sid === 'gb' && query.idempotencyKey === key
+    ? { status: 'aborted', consumed: true, turn: 1, interruptedTools: ['ask_back'] }
+    : queryDeliveryStatus(sid, query, opts)
+
+  await rt.settleRoomBatches()
+  assert.equal(host.agentOf('ga').inbox.nextTurn.length, 1, 'reconciliation must deliver the persisted question')
+  await rt.settleRoomBatches()
+  assert.equal(host.agentOf('ga').inbox.nextTurn.length, 1, 'the queued question must not be delivered twice')
+  assert.match(text(host.begin('ga')), /Which guide should I check\?/)
+  await host.tool('answer_work', { work_id: workId, answer: 'Check the setup guide.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('gb')), /Check the setup guide\./)
+  host.finish('gb', 'The setup guide is correct.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+})
+
 test('replaying a queued group result after the batch closed cannot wake its caller again', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const host = await start(t)

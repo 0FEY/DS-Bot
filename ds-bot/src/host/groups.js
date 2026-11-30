@@ -855,7 +855,7 @@ export function install(rt) {
   const roomClarification = (workId, kind) => writableDb()?.listInbox(workId, { unreadOnly: true, includeNotes: false, limit: Infinity })
     .find(message => message.kind === kind)
 
-  async function wakeRoomClarification(workId, kind, message) {
+  async function wakeRoomClarification(workId, kind, message, { recover = false } = {}) {
     const handle = writableDb()
     const work = workId === undefined ? undefined : handle?.getWork(workId)
     if (work?.originKind !== 'group' || (!isCallWork(work) && !isCallerWork(work))) return false
@@ -873,9 +873,15 @@ export function install(rt) {
     try {
       const session = await groupSessionFor(room, member)
       if (session === undefined) return true
+      if (recover) {
+        const delivery = await rt.queryDeliveryStatus(session.id, { idempotencyKey: exchangeId })
+        if (delivery?.status !== 'not_found') return true
+      }
       const latest = handle.getWork(workId)
       if (latest === undefined || TERMINAL_STATUSES.has(latest.status) || isHeldRoomStatus(latest.status)) return true
       if (kind === 'ask') {
+        const asker = handle.getWork(payload.askWork)
+        if (recover && (!asker || TERMINAL_STATUSES.has(asker.status) || isHeldRoomStatus(asker.status))) return true
         const waits = handle.listWaits({ workId: payload.askWork, kind: 'ask', status: 'open' })
         if (!waits.some(wait => wait.waitId === message.waitId)) return true
       } else {
@@ -896,7 +902,7 @@ export function install(rt) {
         role,
         exchangeId,
         recordExchange: false,
-        text: payload.text,
+        text: payload.text ?? payload.question,
         files: payload.files,
         work: workId,
         workRef: payload.workRef,
@@ -2196,11 +2202,21 @@ export function install(rt) {
     return content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('')
   }
 
+  function parkRoomAsk(handle, workId) {
+    if (handle.listWaits({ workId, kind: 'ask', status: 'open', limit: 1 }).length === 0) return false
+    handle.parkWaiting(workId)
+    return true
+  }
+
   async function applyRoomDeliveryStatus(room, member, work, sessionId, deliveryStatus, wokenThisPass) {
     const handle = writableDb()
     if (handle === null) return true
     const latest = handle.getWork(work.workId)
     if (!latest || TERMINAL_STATUSES.has(latest.status) || isHeldRoomStatus(latest.status)) return true
+    // The committed question is safe to retain even if the ask_back tool was interrupted before enqueue.
+    if ((deliveryStatus?.status === 'completed' || deliveryStatus?.status === 'yielded'
+      || (deliveryStatus?.status === 'aborted' && deliveryStatus.consumed === true))
+      && parkRoomAsk(handle, work.workId)) return true
     const hasOpenWaits = handle.listWaits({ workId: work.workId, status: 'open' }).length > 0
     if (deliveryStatus?.status === 'yielded' || deliveryStatus?.yielded === true
       || (deliveryStatus?.status === 'completed' && hasOpenWaits)) {
@@ -2567,6 +2583,7 @@ export function install(rt) {
             continue
           }
         }
+        if (parkRoomAsk(handle, work.workId)) continue
         // A nested `room_call` work that parked in `waiting` after delegating child work
         // (or already received unread child results before/during restart) has no active delivery
         // key/turn because it is waiting on its children or ready to run its synthesis turn.
@@ -2588,6 +2605,11 @@ export function install(rt) {
         await settleRoomCallWork(room, work.workId, 'stopped', { member })
       } else if (isCallerWork(work) && openChildWaitsOf(work.workId).length === 0) {
         handle.stopWork(work.workId, { reason: 'Orphaned caller room work after restart' })
+      }
+    }
+    for (const { workId } of active) {
+      for (const message of handle.listInbox(workId, { unreadOnly: true, includeNotes: false, limit: Infinity })) {
+        if (message.kind === 'ask') await wakeRoomClarification(workId, 'ask', message, { recover: true })
       }
     }
   }
