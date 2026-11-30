@@ -4590,7 +4590,14 @@ export function install(rt) {
     ? `local:${info.exchangeId}`
     : `${info?.exchangeId ?? ''}:${rt.live?.get(sessionId)?.turn ?? ''}`
   const withoutRetryEchoes = (parts, echoes, keyOf) => echoes === undefined ? parts
-    : parts.filter(part => !echoes.delete(keyOf(part)))
+    : parts.filter(part => {
+      const key = keyOf(part)
+      const count = echoes.get(key)
+      if (count === undefined) return true
+      if (count === 1) echoes.delete(key)
+      else echoes.set(key, count - 1)
+      return false
+    })
   rt.withoutLocalRoomRetryEchoes = (sessionId, info, parts) => {
     if (info?.retried !== true) return parts
     const member = memberIn(sessionId, info)?.member
@@ -4629,8 +4636,8 @@ export function install(rt) {
       : withoutRetryEchoes(parts, info?.retried === true ? entry.retryEchoes : undefined, part => part)
     if (lines.length === 0) return
     if (local && info?.retried !== true) {
-      const echoes = entry.retryEchoes ??= new Set()
-      for (const line of lines) echoes.add(line)
+      const echoes = entry.retryEchoes ??= new Map()
+      for (const line of lines) echoes.set(line, (echoes.get(line) ?? 0) + 1)
     }
     entry.lastLine = lines.at(-1)
     entry.lines.push(...lines)

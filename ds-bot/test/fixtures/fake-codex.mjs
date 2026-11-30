@@ -266,8 +266,11 @@ function runTurn(thread, turnId, text, effort, images = []) {
     if (text.includes('with-progress')) {
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'opening', type: 'agentMessage', text: 'I found the build logs.' } })
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-1', type: 'reasoning', content: ['The build log is the best place to look.'] } })
-      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'progress', type: 'agentMessage', text: 'Reading the log headers.' } })
-      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-2', type: 'reasoning', content: ['The log headers should show the error.'] } })
+      const copies = text.includes('with-progress-twice') ? 2 : 1
+      for (let index = 0; index < copies; index += 1) {
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: `progress-${index}`, type: 'agentMessage', text: 'Reading the log headers.' } })
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: `thought-${index + 2}`, type: 'reasoning', content: ['The log headers should show the error.'] } })
+      }
     }
     notice('item/completed', { threadId: thread.id, turnId, item: { id: 'written', type: 'agentMessage', text: '<tool_call><function=read></function></tool_call>' } })
     notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought', type: 'reasoning', content: ['I need to read the logs.'] } })
@@ -291,12 +294,17 @@ function runTurn(thread, turnId, text, effort, images = []) {
     } else {
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'repeat', type: 'agentMessage', text: 'Reading the log headers.' } })
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought', type: 'reasoning', content: ['The header explains the failure.'] } })
+      if (text.includes('group-repeat-progress-twice')) {
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: 'repeat-2', type: 'agentMessage', text: 'Reading the log headers.' } })
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: 'read-again', type: 'reasoning', content: ['Check again.'] } })
+      }
       const recheck = text.includes('group-repeat-progress-recheck')
       if (recheck) {
         notice('item/completed', { threadId: thread.id, turnId, item: { id: 'correction', type: 'agentMessage', text: 'Correction: the headers may be stale.' } })
         notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-2', type: 'reasoning', content: ['Check again.'] } })
       }
-      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: recheck ? 'Reading the log headers.' : 'The logs show a port conflict.' } })
+      const closing = recheck || text.includes('twice-plus-one') ? 'Reading the log headers.' : 'The logs show a port conflict.'
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: closing } })
     }
     thread.turn = undefined
     notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })

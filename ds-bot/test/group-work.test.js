@@ -1824,7 +1824,7 @@ test('a Codex group turn keeps a repeated conclusion after a correction without 
   ])
 })
 
-for (const { title, marker, updates } of [
+for (const { title, marker, updates, twice = false } of [
   { title: 'a live Codex retry does not repost its buffered group progress', marker: 'group-repeat-progress', updates: ['The logs show a port conflict.'] },
   { title: 'a Codex retry closing does not repost previously delivered group progress', marker: 'group-repeat-progress-final', updates: [] },
   {
@@ -1832,11 +1832,23 @@ for (const { title, marker, updates } of [
     marker: 'group-repeat-progress-recheck',
     updates: ['Correction: the headers may be stale.', 'Reading the log headers.'],
   },
+  {
+    title: 'a Codex retry suppresses both copies of an update replayed from the first attempt',
+    marker: 'group-repeat-progress-twice',
+    updates: ['The logs show a port conflict.'],
+    twice: true,
+  },
+  {
+    title: 'a Codex retry delivers a third copy after suppressing two replays',
+    marker: 'group-repeat-progress-twice-plus-one',
+    updates: ['Reading the log headers.'],
+    twice: true,
+  },
 ]) test(title, async (t) => {
   const provider = codexProvider
   const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
   const adapter = codexGroupAdapter(t)
-  const result = host.round('codex-repeat-progress', host.say('@Writer group-written-call-only-with-progress'))
+  const result = host.round('codex-repeat-progress', host.say(`@Writer group-written-call-only-with-progress${twice ? '-twice' : ''}`))
   const runTurn = async (turn, marker) => {
     const message = host.begin('gb')
     const content = []
@@ -1858,7 +1870,8 @@ for (const { title, marker, updates } of [
   assert.match(text(retry), /wrote a tool call as plain text/)
   await settle(() => result() !== undefined)
   assert.equal(host.agentOf('gb').calls.length, 2)
-  assert.deepEqual(writerText(host).flatMap(line => line.split('\n\n')), ['I found the build logs.', 'Reading the log headers.', ...updates])
+  const prior = twice ? ['Reading the log headers.', 'Reading the log headers.'] : ['Reading the log headers.']
+  assert.deepEqual(writerText(host).flatMap(line => line.split('\n\n')), ['I found the build logs.', ...prior, ...updates])
 })
 
 test('distinct assistant text blocks in one group reply remain separate paragraphs', async (t) => {
