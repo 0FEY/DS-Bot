@@ -3076,11 +3076,6 @@ function oversizedConsentMessage(hashError) {
       grantedAt,
       ...(inputs.oversized ? { allowOversized: true } : {}),
     }
-    if (directNativeId && !nativePlugins.has(`provider:${directNativeId}`)) {
-      // Keep one canonical consent record for a native provider so a stale
-      // `provider:<id>` alias record can never shadow a fresh canonical approval.
-      delete store.consent[`provider:${directNativeId}`]
-    }
     const clearedKeys = [
       targetId,
       ...(directNativeId && directNativeId !== targetId ? [directNativeId] : []),

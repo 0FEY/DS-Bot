@@ -2983,3 +2983,75 @@ test('canonical re-approval after byte drift mounts provider:-aliased slot even 
     'fresh canonical re-approval must mount the provider:-aliased browser slot instead of staying on builtin fallback',
   )
 })
+
+test('approving a native provider never deletes another provider:-prefixed provider consent record while it is unregistered', async (t) => {
+  const exactDir = mkdtempSync(join(tmpdir(), 'ds-bot-unreg-exact-'))
+  const suffixDir = mkdtempSync(join(tmpdir(), 'ds-bot-unreg-suffix-'))
+  writeFileSync(join(exactDir, 'index.js'), 'export const v = 1\n')
+  writeFileSync(join(suffixDir, 'index.js'), 'export const v = 1\n')
+  writeFileSync(join(suffixDir, 'bundle.bin'), '')
+  truncateSync(join(suffixDir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => {
+    rmSync(exactDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(suffixDir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const bundles = new Map([
+    ['unreg-exact-pkg', { name: 'unreg-exact-pkg', version: '1.0.0', source: `link:${exactDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+    ['unreg-suffix-pkg', { name: 'unreg-suffix-pkg', version: '1.0.0', source: `link:${suffixDir}`, availability: 'profile', installed: true, enabled: false, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: { pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: [] }), { status: 200 }) },
+  })
+  t.after(stop)
+  await rt.load()
+
+  // Seed a persisted consent record for a distinct `provider:`-prefixed provider
+  // that is not currently registered (e.g. temporarily unregistered during reload).
+  rt.state.plugins.consent['provider:ext:temp-unreg'] = {
+    fingerprint: '0'.repeat(64),
+    grantedAt: '2026-01-01T00:00:00.000Z',
+  }
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:temp-unreg',
+    name: 'Suffix Provider',
+    packageName: 'unreg-suffix-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await rt.save()
+  await rt.plugins.reconcileAll()
+
+  // Approving `ext:temp-unreg` must NOT delete `provider:ext:temp-unreg`'s consent record.
+  const approved = await call('plugins-consent', { id: 'ext:temp-unreg' })
+  assert.equal(approved.ok, true)
+  assert.ok(
+    rt.state.plugins.consent['provider:ext:temp-unreg'],
+    'approving suffix provider must never delete another provider:-prefixed consent record',
+  )
+
+  // Now register `provider:ext:temp-unreg` with changed bytes; because its prior
+  // consent record was preserved, it must be blocked as consent-required rather than
+  // silently baselining and mounting the changed bytes.
+  writeFileSync(join(exactDir, 'index.js'), 'export const v = 2\n')
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'provider:ext:temp-unreg',
+    name: 'Exact Prefixed Provider',
+    packageName: 'unreg-exact-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await rt.plugins.reconcileAll()
+  assert.equal(
+    rt.plugins.getActiveMount('plugin:provider:ext:temp-unreg'),
+    null,
+    're-registered provider:-prefixed provider with changed bytes must not mount without renewed consent',
+  )
+})
