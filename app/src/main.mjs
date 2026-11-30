@@ -126,7 +126,7 @@ const preferredSystemLanguage = () => pickPreferredLanguageTag(
 let BotBrowserGuests, partitionOf, BotViews, isBotId, probeSource, importFromBrowser, launchBrowserForDebug, listSources, SAFARI_FULL_DISK_ACCESS_URL, safariContainerLibrary, applyCookies, applyImportToTargets, seedOriginsInPartition, CookieImports, parseCookieFile
 let downloadSaver, chooseLocations, defaultPlaces, lang, pickerLabels, pickRoot, programFolder, saveLocations, teamIn, teamsAt, tx, HostProcess
 let copySessions, findTeam, importTeam, restoreSessions, teamInUse, teamSizes, userDshHome, copyData, copyReason, moveProblem, BUNDLES, CHECK_PROFILE, INSTALL_ANCHOR, PROFILE, RETIRED_BUNDLES, ImportFlow
-let watchReleases, watchUpdates, RELEASE_PAGE, createMacUpdater, resolveMacAppBundle, readAutoUpdate, writeAutoUpdate, cleanupWindowsUpdateArtifacts, getDshRuntimeVersion, electronUpdater
+let watchReleases, watchUpdates, RELEASE_PAGE, createMacUpdater, resolveMacAppBundle, readAutoUpdate, writeAutoUpdate, getDshRuntimeVersion, electronUpdater
 
 let mainWindow
 // Settles once the hidden team window exists.
@@ -416,9 +416,6 @@ if (canonical !== undefined) {
     if (stopping) { void (hostStop ?? Promise.resolve()).then(() => { app.quit() }); return }
     void stopHost().then(() => { app.quit() })
   })
-  // Veto auto-install-on-quit if the OS session is shutting down/rebooting or the app is
-  // relaunching, so electron-updater never launches the NSIS silent installer mid-reboot (#2428).
-  app.on('will-quit', () => { updates?.prepareQuit?.() })
   app.whenReady().then(async () => {
     startupStep('whenReady', bannerAt)
     const trayAt = Date.now()
@@ -542,11 +539,11 @@ async function prepare() {
 }
 
 async function loadModules() {
-  const [browser, views, sources, cookies, cookieFiles, downloads, firstRun, hostProcess, imports, flows, moves, profile, updatesModule, macUpdaterModule, updatePrefsModule, updateCleanupModule, boot, updater] = await Promise.all([
+  const [browser, views, sources, cookies, cookieFiles, downloads, firstRun, hostProcess, imports, flows, moves, profile, updatesModule, macUpdaterModule, updatePrefsModule, boot, updater] = await Promise.all([
     import('./bot-browser.mjs'), import('./bot-views.mjs'), import('./browser-sources.mjs'), import('./cookie-import.mjs'),
     import('./cookie-parse.mjs'), import('./downloads.mjs'), import('./first-run.mjs'), import('./host-process.mjs'),
     import('./import.mjs'), import('./import-flow.mjs'), import('./move-data.mjs'), import('./profile.mjs'), import('./updates.mjs'),
-    import('./mac-updater.mjs'), import('./update-prefs.mjs'), import('./update-cleanup.mjs'), import('@deepseek-ai/dsh-app-boot'), import('electron-updater'),
+    import('./mac-updater.mjs'), import('./update-prefs.mjs'), import('@deepseek-ai/dsh-app-boot'), import('electron-updater'),
   ])
   ;({ BotBrowserGuests, partitionOf } = browser)
   ;({ BotViews, isBotId } = views)
@@ -563,7 +560,6 @@ async function loadModules() {
   ;({ watchReleases, watchUpdates, RELEASE_PAGE } = updatesModule)
   ;({ createMacUpdater, resolveMacAppBundle } = macUpdaterModule)
   ;({ readAutoUpdate, writeAutoUpdate } = updatePrefsModule)
-  ;({ cleanupWindowsUpdateArtifacts } = updateCleanupModule)
   ;({ getDshRuntimeVersion } = boot)
   electronUpdater = updater.default
   browserGuests = new BotBrowserGuests({
@@ -1878,15 +1874,11 @@ function startUpdates() {
         if (creds) callback(creds.username, creds.password)
       })
     }
-    if (process.platform === 'win32' && !throwaway) {
-      void cleanupWindowsUpdateArtifacts?.({ log: console })
-    }
     // The update ends the app: the window closes for good, and the Host stops before the
     // installer replaces its files.
     return watchUpdates({
       updater: electronUpdater.autoUpdater, feed, autoUpdate, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
       beforeInstall: () => { shell.beginQuit(); return stopHost() },
-      shouldInstallOnQuit: () => !relaunching && !shell.isSessionEnding(),
     })
   }
   return undefined
@@ -2082,7 +2074,6 @@ function createWindow() {
   })
   // The window hides instead of closing; the shell decides when it really goes.
   shell.watch(win)
-  if (process.platform === 'win32') win.on('session-end', () => { updates?.prepareQuit?.() })
   browserGuests.bind(win)
   // The tabs that outlived the last window join this one.
   botViews.attach(win)

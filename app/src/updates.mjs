@@ -302,18 +302,14 @@ export function watchReleases({ current, arch, fetch = globalThis.fetch, ask, op
  *   feed?: string,
  *   log?: Pick<Console, 'info' | 'error'>,
  *   autoUpdate?: boolean,
- *   shouldInstallOnQuit?: () => boolean,
  * }} options `ask` answers whether to restart now; without it the update waits for the next
  *   quit. `beforeInstall` stops the Host, which runs from the files the installer replaces.
  *   `feed` is a folder URL with a latest.yml, in place of the GitHub releases.
- *   `shouldInstallOnQuit` vetoes auto-install-on-quit (e.g. during OS shutdown/reboot or
- *   relaunch) so a silent installer is never spawned into a dying OS session.
  * @returns {{
  *   stop: () => void,
  *   latest: () => Promise<{ version: string, downloaded: Promise<boolean> } | null>,
  *   install: () => Promise<void>,
  *   download: () => void,
- *   prepareQuit: () => void,
  *   state: () => { phase: string, version?: string, page?: string, percent?: number, received?: number, total?: number, canDownload?: boolean, autoInstall?: boolean, autoUpdate: boolean },
  *   subscribe: (listener: (state: { phase: string, autoUpdate: boolean }) => void) => () => void,
  *   check: () => void,
@@ -324,7 +320,7 @@ export function watchReleases({ current, arch, fetch = globalThis.fetch, ask, op
  *   `check` runs the same check the timer does and does nothing while a check, a download or a
  *   ready install is on.
  */
-export function watchUpdates({ updater, beforeInstall, ask, feed, log = console, autoUpdate = true, shouldInstallOnQuit = () => true }) {
+export function watchUpdates({ updater, beforeInstall, ask, feed, log = console, autoUpdate = true }) {
   let auto = autoUpdate !== false
   let timer = null
   let activeCancel = null
@@ -504,16 +500,9 @@ export function watchUpdates({ updater, beforeInstall, ask, feed, log = console,
     }
     return holder.state()
   }
-  const prepareQuit = () => {
-    if (shouldInstallOnQuit()) return
-    if (updater.autoInstallOnAppQuit !== false) {
-      updater.autoInstallOnAppQuit = false
-      log.info('DS Bot: skipped install-on-quit because the OS session is ending or the app is relaunching')
-    }
-  }
   if (auto) {
     run()
     startTimer()
   }
-  return { stop: stopTimer, latest: () => latest, install, download, prepareQuit, state: holder.state, subscribe: holder.subscribe, check, setAutoUpdate }
+  return { stop: stopTimer, latest: () => latest, install, download, state: holder.state, subscribe: holder.subscribe, check, setAutoUpdate }
 }
