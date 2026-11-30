@@ -813,6 +813,17 @@ export function openCoordinationDb({
     `),
     deleteTaskClaim: db.prepare('DELETE FROM task_claims WHERE claim_key = ?'),
     deleteTaskClaimsByWork: db.prepare('DELETE FROM task_claims WHERE work_id = ?'),
+    handoffTaskClaimsByWork: db.prepare(`
+      UPDATE task_claims
+      SET work_id = ?, bot_id = ?, work_ref = ?, updated_at = ?
+      WHERE work_id = ?
+    `),
+    listActiveRoomWorksInRoom: db.prepare(`
+      SELECT * FROM works
+      WHERE kind = 'room_work' AND room_id = ? AND work_id != ?
+        AND status NOT IN ('done', 'failed', 'stopped')
+      ORDER BY created_at ASC
+    `),
     deleteTaskClaimsByBot: db.prepare('DELETE FROM task_claims WHERE bot_id = ?'),
     listTaskClaims: db.prepare('SELECT * FROM task_claims ORDER BY created_at ASC LIMIT ?'),
     listTaskClaimsByBot: db.prepare('SELECT * FROM task_claims WHERE bot_id = ? ORDER BY created_at ASC LIMIT ?'),
@@ -2605,7 +2616,19 @@ export function openCoordinationDb({
       `).run(outcome, toSql(summary), toSql(resultRef), toJson(error), ts, ts, workId)
       stmt.deleteReady.run(workId)
       stmt.cancelWorkOpenWaits.run(ts, ts, workId)
-      stmt.deleteTaskClaimsByWork.run(workId)
+      const claimGroupId = work.meta_json ? fromJson(work.meta_json)?.claimGroupId : undefined
+      let handedOffClaim = false
+      if (typeof claimGroupId === 'string' && claimGroupId !== '' && work.room_id) {
+        const siblings = stmt.listActiveRoomWorksInRoom.all(work.room_id, workId)
+        const nextSibling = siblings.find(s => fromJson(s.meta_json)?.claimGroupId === claimGroupId)
+        if (nextSibling) {
+          stmt.handoffTaskClaimsByWork.run(nextSibling.work_id, nextSibling.bot_id, nextSibling.work_ref ?? null, ts, workId)
+          handedOffClaim = true
+        }
+      }
+      if (!handedOffClaim) {
+        stmt.deleteTaskClaimsByWork.run(workId)
+      }
 
       // Unblock any live work waiting on an `ask` directed at this now-terminal work.
       const incomingAsks = stmt.openIncomingAsksForTarget.all(workId)

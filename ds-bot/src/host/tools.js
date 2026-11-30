@@ -17,6 +17,7 @@ import {
 } from './constants.js'
 import { within } from './folders.js'
 import { missingFileRefs } from './claims.js'
+import { normalizeClaimKey } from './coordination-db.js'
 import { absoluteLinks } from './links.js'
 import { NAME_MAX } from './requests.js'
 import { roomNote, roomRequest, waitsOnMember } from './room-message.js'
@@ -284,8 +285,9 @@ export function install(rt) {
     return undefined
   }
 
-  const callInGroup = async (room, sender, target, message, follows, { worked = false, callerExchangeId, callerId, parentBatchKey, parentWorkId, returnAddress, claimKeys } = {}) => {
+  const callInGroup = async (room, sender, target, message, follows, { worked = false, callerExchangeId, callerId, parentBatchKey, parentWorkId, returnAddress, claimKeys, request } = {}) => {
     if (waitsOnMember(rt.coordDb ?? state.roomBatches, room.id, sender.id, target.id, { callerWorkId: parentWorkId })) {
+      if (request !== undefined) request.unsent = true
       refuse(`Not sent: ${target.name} is already waiting for your result. Write the result or blocking question in your reply, or use ask_back.`)
     }
     const call = `@${target.name}`
@@ -293,7 +295,10 @@ export function install(rt) {
     const cleanGoal = stripLeadingTargetMentions(message, everyone)
     if (writableCoordDb() && (cleanGoal !== '' || (claimKeys?.length ?? 0) > 0)) {
       const conflict = rt.coordDb.findAdmissionConflict?.({ botId: target.id, goal: cleanGoal, ...(claimKeys?.length ? { claimKeys } : {}), parentWorkId })
-      if (conflict !== undefined) refuse(formatAdmissionConflict(conflict, target.name, sender.id))
+      if (conflict !== undefined) {
+        if (request !== undefined) request.unsent = true
+        refuse(formatAdmissionConflict(conflict, target.name, sender.id))
+      }
     }
     const alreadyCalls = mentionSpans(message, everyone).some(span => !span.all && span.bot?.id === target.id)
     const posted = await rt.postToRoom(room, sender, alreadyCalls ? message : `${call} ${message}`, {
@@ -310,6 +315,7 @@ export function install(rt) {
       route: { ...roomRequest([target.id]), expectsResult: true, ...(follows ? { follows } : {}) },
     })
     if (posted?.duplicate === true) {
+      if (request !== undefined) request.unsent = true
       refuse(formatAdmissionError(posted.error, target.name, sender.id) ?? `Not sent: ${target.name} is already executing this task.`)
     }
     if (posted?.paused === true) {
@@ -790,6 +796,7 @@ export function install(rt) {
       const trigger = rt.live.get(exec.agent?.id)?.info
       const resultRef = trigger?.resultRef ?? (trigger?.role === 'reply' ? trigger.workRef ?? rt.workRefOf?.(trigger.replyTo) ?? trigger.replyTo : undefined)
       const followUp = String(args.follow_up_to ?? '').trim().replace(/^#/, '').toUpperCase()
+      const normalizedClaimKey = normalizeClaimKey(args.claim_key)
       const request = name === '' ? undefined : rt.requestIdentity({
         caller: sender.id,
         context: room === undefined ? 'chat' : `room:${room.id}`,
@@ -800,6 +807,7 @@ export function install(rt) {
           deliver_to: deliverTo,
           when,
           ...(followUp ? { followUp } : {}),
+          ...(normalizedClaimKey ? { claim_key: normalizedClaimKey } : {}),
         },
       })
       const answer = (outcome) => {
@@ -845,6 +853,7 @@ export function install(rt) {
             ...(parentWorkId ? { parentWorkId } : {}),
             ...(retAddr ? { returnAddress: retAddr } : {}),
             ...(claimKey ? { claimKeys: [claimKey] } : {}),
+            ...(request !== undefined ? { request } : {}),
           })
           rt.markExplicitRoomCall?.(trigger?.exchangeId, target.id)
           return receipt

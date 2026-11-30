@@ -1392,6 +1392,7 @@ export function install(rt) {
             ...(source.batchEnd ? { batchEnd: true } : {}),
             ...(source.explicitDelegate ? { explicitDelegate: true } : {}),
             ...(source.taskGoal ? { taskGoal: source.taskGoal } : {}),
+            ...(Array.isArray(source.claimKeys) && source.claimKeys.length > 0 ? { claimKeys: source.claimKeys } : {}),
             ...(source.preopenedChildren ? { preopenedChildren: source.preopenedChildren } : {}),
             ...(source.callerExchangeId ? { callerExchangeId: source.callerExchangeId } : {}),
             ...(source.callerId ? { callerId: source.callerId } : {}),

@@ -970,6 +970,7 @@ export function install(rt) {
     return handle.transaction(() => {
       const children = []
       const duplicates = []
+      const claimGroupId = Array.isArray(claimKeys) && claimKeys.length > 0 && callees.length > 1 ? `cg_${randomUUID()}` : undefined
       let claimKeysAttached = false
       for (const peer of callees) {
         const peerSession = room.sessions?.[peer.id]
@@ -991,7 +992,7 @@ export function install(rt) {
             sessionId: peerSession,
             goal: cleanGoal,
             ...(peerClaimKeys ? { claimKeys: peerClaimKeys } : {}),
-            meta: { role: 'room_invite', roomId: room.id },
+            meta: { role: 'room_invite', roomId: room.id, ...(claimGroupId ? { claimGroupId } : {}) },
           }).work
         } catch (error) {
           if (error?.code === 'coordination/duplicate_goal' || error?.code === 'coordination/claim_conflict') {
@@ -1059,6 +1060,7 @@ export function install(rt) {
       const rootWorkId = parentWork.rootWorkId ?? chainWork.workId
       const children = []
       const duplicates = []
+      const claimGroupId = Array.isArray(claimKeys) && claimKeys.length > 0 && callees.length > 1 ? `cg_${randomUUID()}` : undefined
       let claimKeysAttached = false
       for (const peer of callees) {
         if (waitsOnMember(handle, room.id, callerBotId, peer.id, { callerWorkId: parentWork.workId })) {
@@ -1090,6 +1092,7 @@ export function install(rt) {
               callerBotId,
               calleeBotId: peer.id,
               parentWorkId: parentWork.workId,
+              ...(claimGroupId ? { claimGroupId } : {}),
               ...(follows ? { follows } : {}),
             },
           }).work
@@ -2037,6 +2040,41 @@ export function install(rt) {
       return rank(a) - rank(b)
     })
     const wokenThisPass = new Set()
+    const queuedRoomWorkIds = new Map()
+    const isQueuedInRoomInbox = async (room, workId) => {
+      if (!room || !workId) return false
+      if (!queuedRoomWorkIds.has(room.id)) {
+        const ids = new Set()
+        try {
+          const roomSession = rt.sessionOfRoom?.(room)
+          if (roomSession && typeof rt.resolveAgent === 'function') {
+            const roomAgent = await rt.resolveAgent(roomSession)
+            const queued = [
+              ...(Array.isArray(roomAgent?.inbox?.nextTurn) ? roomAgent.inbox.nextTurn : []),
+              ...(Array.isArray(roomAgent?.inbox?.nextStep) ? roomAgent.inbox.nextStep : []),
+            ]
+            for (const msg of queued) {
+              const pre = msg?.source?.preopenedChildren
+              if (pre && typeof pre === 'object') {
+                for (const wid of Object.values(pre)) {
+                  if (typeof wid === 'string' && wid !== '') ids.add(wid)
+                }
+              }
+            }
+          }
+          for (const post of [...(rt.roomInbox?.get(room.id) ?? []), ...(laterPosts.get(room.id) ?? [])]) {
+            const pre = post?.preopenedChildren
+            if (pre && typeof pre === 'object') {
+              for (const wid of Object.values(pre)) {
+                if (typeof wid === 'string' && wid !== '') ids.add(wid)
+              }
+            }
+          }
+        } catch {}
+        queuedRoomWorkIds.set(room.id, ids)
+      }
+      return queuedRoomWorkIds.get(room.id).has(workId)
+    }
     for (const snapshot of active) {
       const work = handle.getWork(snapshot.workId)
       if (!work || TERMINAL_STATUSES.has(work.status)) continue
@@ -2063,6 +2101,7 @@ export function install(rt) {
           continue
         }
         if (activeInRoom(room, work.botId)) continue
+        if (await isQueuedInRoomInbox(room, work.workId)) continue
         const sessionId = memberSession
         const query = work.activeDeliveryKey
           ? { idempotencyKey: work.activeDeliveryKey }
@@ -3002,9 +3041,13 @@ export function install(rt) {
       const callGoal = typeof extra.taskGoal === 'string' && extra.taskGoal.trim() !== ''
         ? extra.taskGoal.trim()
         : stripLeadingMentions(text, members)
-      const preopened = extra.preopenedChildren && typeof extra.preopenedChildren === 'object'
-        ? new Map(Object.entries(extra.preopenedChildren))
+      let preopened = extra.preopenedChildren && typeof extra.preopenedChildren === 'object'
+        ? new Map(Object.entries(extra.preopenedChildren).filter(([, wid]) => {
+            const w = getRoomWork(wid)
+            return w !== undefined && !TERMINAL_STATUSES.has(w.status)
+          }))
         : undefined
+      if (preopened?.size === 0) preopened = undefined
       const result = callIn(round, speakers, `${sender.name} delegated a task to you`, sender.id, {
         ordered,
         parentWorkId: extra.parentWorkId ?? extra.parentBatchKey,
@@ -3375,9 +3418,13 @@ export function install(rt) {
           const callGoal = typeof post.taskGoal === 'string' && post.taskGoal.trim() !== ''
             ? post.taskGoal.trim()
             : stripLeadingMentions(post.text, members)
-          const preopened = post.preopenedChildren && typeof post.preopenedChildren === 'object'
-            ? new Map(Object.entries(post.preopenedChildren))
+          let preopened = post.preopenedChildren && typeof post.preopenedChildren === 'object'
+            ? new Map(Object.entries(post.preopenedChildren).filter(([, wid]) => {
+                const w = getRoomWork(wid)
+                return w !== undefined && !TERMINAL_STATUSES.has(w.status)
+              }))
             : undefined
+          if (preopened?.size === 0) preopened = undefined
           const callOutcome = callIn(round, speakers, postNote ?? `${poster.name} delegated a task to you`, poster.id, {
             ordered,
             parentWorkId: callParentId,
@@ -3385,6 +3432,7 @@ export function install(rt) {
             follows: post.route?.follows,
             returnAddress: post.returnAddress,
             ...(callGoal ? { goal: callGoal } : {}),
+            ...(Array.isArray(post.claimKeys) && post.claimKeys.length > 0 ? { claimKeys: post.claimKeys } : {}),
             ...(preopened ? { existingChildren: preopened } : {}),
           })
           clearPendingChildRelay(callParentId, post.exchangeId)

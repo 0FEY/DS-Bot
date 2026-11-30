@@ -564,6 +564,152 @@ test('active-room post_to_group reserves claim, orphaned room_invite releases cl
   assert.match(afterRelease, /^Delegated work #W/)
 })
 
+test('queued room relays survive settleRoomBatches with claims intact, multi-recipient claims hand off until last settles, and request_id covers claim_key and group retries', async (t) => {
+  const home = tempHome()
+  const cfg = team({ group: true })
+  cfg.rooms.r1.members = ['b', 'c']
+  cfg.rooms.r1.admin = 'b'
+  delete cfg.rooms.r1.sessions.a
+  const { rt, tool, stop, agentOf, emit } = await boot(home, cfg)
+  t.after(async () => { await stop(); cleanup(home) })
+
+  // 1a. External post_to_group queued in room inbox survives settleRoomBatches with claim intact.
+  const extPosted = await tool('post_to_group', {
+    group: 'Eng',
+    message: '@Dev fix queued external invite #9901',
+    claim_key: 'Fei-Craft/DS-Bot#9901',
+  }, 'a')
+  assert.match(extPosted, /^Posted in "Eng"/)
+  const roomAgent = agentOf('r1')
+  const extCall = roomAgent.calls.at(-1)?.[1]
+  assert.ok(extCall?.source?.preopenedChildren, 'expected preopenedChildren on queued external relay')
+  assert.deepEqual(extCall?.source?.claimKeys, ['Fei-Craft/DS-Bot#9901'])
+  roomAgent.inbox.nextTurn.push(extCall)
+
+  await rt.settleRoomBatches()
+  const extClaimAfter = rt.coordDb.getClaim('gh:fei-craft/ds-bot#9901')
+  assert.ok(extClaimAfter, 'queued external invite claim must survive settleRoomBatches')
+  assert.equal(extClaimAfter.botId, 'b')
+
+  // Defense-in-depth: even if the preopened work was stopped before replay, turns.js forwards claimKeys
+  // and onRoomRelayPost re-opens fresh room_invite work with the claim.
+  rt.coordDb.stopWork(extClaimAfter.workId, { reason: 'simulate stopped preopened work' })
+  assert.equal(rt.coordDb.getClaim('gh:fei-craft/ds-bot#9901'), undefined)
+  roomAgent.inbox.nextTurn.length = 0
+  emit('r1', 'user/message', { content: extCall.content, source: extCall.source })
+  assert.deepEqual(rt.roomInbox.get('r1')?.at(-1)?.claimKeys, ['Fei-Craft/DS-Bot#9901'])
+  const relayPromise = tool('group_relay', { roundId: 'round-replay-9901' }, 'r1')
+  await new Promise(resolve => setTimeout(resolve, 25))
+  const extClaimRestored = rt.coordDb.getClaim('gh:fei-craft/ds-bot#9901')
+  assert.ok(extClaimRestored, 'replaying queued external invite must restore its claim')
+  assert.equal(extClaimRestored.botId, 'b')
+  rt.coordDb.settleWork({ workId: extClaimRestored.workId, outcome: 'done', force: true })
+  rt.stopRoomRound?.('r1')
+  await relayPromise.catch(() => {})
+
+  // 1b. In-group delegate_work queued in room inbox also survives settleRoomBatches with claim intact.
+  const grpPosted = await tool('delegate_work', {
+    to: 'Ops',
+    goal: 'handle queued group delegation #9902',
+    claim_key: 'Fei-Craft/DS-Bot#9902',
+  }, 'gb')
+  assert.match(grpPosted, /Called Ops in "Eng"/)
+  const grpCall = roomAgent.calls.at(-1)?.[1]
+  assert.ok(grpCall?.source?.preopenedChildren, 'expected preopenedChildren on queued group call relay')
+  roomAgent.inbox.nextTurn.push(grpCall)
+
+  await rt.settleRoomBatches()
+  const grpClaimAfter = rt.coordDb.getClaim('gh:fei-craft/ds-bot#9902')
+  assert.ok(grpClaimAfter, 'queued in-group delegation claim must survive settleRoomBatches')
+  assert.equal(grpClaimAfter.botId, 'c')
+  roomAgent.inbox.nextTurn.length = 0
+  rt.coordDb.settleWork({ workId: grpClaimAfter.workId, outcome: 'done', force: true })
+
+  // 2. Multi-recipient post_to_group holds task-wide claim until the LAST recipient settles.
+  const multiPosted = await tool('post_to_group', {
+    group: 'Eng',
+    message: '@Dev @Ops coordinate multi-recipient fix #9903',
+    claim_key: 'Fei-Craft/DS-Bot#9903',
+  }, 'a')
+  assert.match(multiPosted, /^Posted in "Eng"/)
+  const multiCall = roomAgent.calls.at(-1)?.[1]
+  const devWorkId = multiCall?.source?.preopenedChildren?.b
+  const opsWorkId = multiCall?.source?.preopenedChildren?.c
+  assert.ok(devWorkId && opsWorkId, 'both named recipients must be admitted')
+  assert.equal(rt.coordDb.getClaim('gh:fei-craft/ds-bot#9903')?.botId, 'b')
+
+  // First recipient finishes while second is still active -> claim hands off to Ops.
+  rt.coordDb.settleWork({ workId: devWorkId, outcome: 'done', force: true })
+  const handedOff = rt.coordDb.getClaim('gh:fei-craft/ds-bot#9903')
+  assert.ok(handedOff, 'claim must stay held while second recipient is still active')
+  assert.equal(handedOff.botId, 'c')
+  assert.equal(handedOff.workId, opsWorkId)
+  await assert.rejects(
+    tool('claim_task', { key: 'Fei-Craft/DS-Bot#9903' }, 'a'),
+    /already held by Ops/i,
+  )
+
+  // Last recipient finishes -> claim is finally released.
+  rt.coordDb.settleWork({ workId: opsWorkId, outcome: 'done', force: true })
+  assert.equal(rt.coordDb.getClaim('gh:fei-craft/ds-bot#9903'), undefined)
+  const claimedAfterAll = await tool('claim_task', { key: 'Fei-Craft/DS-Bot#9903' }, 'a')
+  assert.match(claimedAfterAll, /Claimed/)
+  await tool('release_claim', { key: 'Fei-Craft/DS-Bot#9903' }, 'a')
+
+  // 3. request_id fingerprint includes claim_key: same key replays, different/missing key conflicts.
+  const reqFirst = await tool('delegate_work', {
+    to: 'Chief',
+    goal: 'verify request fingerprint with claim #9904',
+    claim_key: 'Fei-Craft/DS-Bot#9904',
+    request_id: 'req-claim-9904',
+  }, 'c')
+  assert.match(reqFirst, /^Delegated work #W/)
+  const reqReplay = await tool('delegate_work', {
+    to: 'Chief',
+    goal: 'verify request fingerprint with claim #9904',
+    claim_key: 'Fei-Craft/DS-Bot#9904',
+    request_id: 'req-claim-9904',
+  }, 'c')
+  assert.equal(reqReplay, reqFirst)
+  await assert.rejects(
+    tool('delegate_work', {
+      to: 'Chief',
+      goal: 'verify request fingerprint with claim #9904',
+      claim_key: 'Fei-Craft/DS-Bot#9999',
+      request_id: 'req-claim-9904',
+    }, 'c'),
+    /already used for a different request/i,
+  )
+  await assert.rejects(
+    tool('delegate_work', {
+      to: 'Chief',
+      goal: 'verify request fingerprint with claim #9904',
+      request_id: 'req-claim-9904',
+    }, 'c'),
+    /already used for a different request/i,
+  )
+
+  // 4. Refused group delegate_work marks request.unsent so same request_id can be retried after release.
+  await tool('claim_task', { key: 'Fei-Craft/DS-Bot#9905' }, 'a')
+  await assert.rejects(
+    tool('delegate_work', {
+      to: 'Ops',
+      goal: 'group retry after claim release #9905',
+      claim_key: 'Fei-Craft/DS-Bot#9905',
+      request_id: 'grp-retry-9905',
+    }, 'gb'),
+    /already held by Chief/i,
+  )
+  await tool('release_claim', { key: 'Fei-Craft/DS-Bot#9905' }, 'a')
+  const grpRetryOk = await tool('delegate_work', {
+    to: 'Ops',
+    goal: 'group retry after claim release #9905',
+    claim_key: 'Fei-Craft/DS-Bot#9905',
+    request_id: 'grp-retry-9905',
+  }, 'gb')
+  assert.match(grpRetryOk, /Called Ops in "Eng"/)
+})
+
 test('schema migration v3 -> v4 preserves existing works and enables goal_key dedup and task_claims', (t) => {
   const home = tempHome()
   t.after(() => cleanup(home))
