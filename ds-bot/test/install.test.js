@@ -122,7 +122,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on tools/execute',
     'on approval/request (prepend)',
     'effect ds-bot: extra folders section',
-    'prompt bot-extra-folders 642',
+    'prompt bot-extra-folders 10315',
     'effect ds-bot: resume lifecycle',
     'effect ds-bot: memory recovery',
     'effect ds-bot: memory section',

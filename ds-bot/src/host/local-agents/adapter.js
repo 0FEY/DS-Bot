@@ -58,6 +58,7 @@ const APPROVE_TOOL = 'approve_agent_action'
 // A CLI that answers its compaction command first and condenses after (Devin) says
 // that it started within this long, or it is taken to have condensed without a word.
 const COMPACT_START_MS = 15_000
+const HANDOFF_INTERRUPT_MS = 15_000
 // What a request DS Bot makes of the CLI for itself answers to a tool call it tries.
 const NO_TOOLS = 'Tools are not available for this request. Answer with text only.'
 
@@ -574,6 +575,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const idleCloseMs = this.deps.idleCloseMs ?? IDLE_CLOSE_MS
     const activeToolCloseMs = Math.max(idleCloseMs, this.deps.activeToolCloseMs ?? ACTIVE_TOOL_CLOSE_MS)
     let quietMs = 0
+    let toolWasRunning = false
     const arm = (ms) => {
       live.idle = setTimeout(() => {
         if (live.dead) return
@@ -582,11 +584,18 @@ export class LocalAgentAdapter extends LlmAdapter {
           live.scheduleIdle()
           return
         }
-        if (live.state === 'running' && quietMs < activeToolCloseMs && live.engine.toolRunning?.(live.engineSession) === true) {
-          arm(activeToolCloseMs - quietMs)
+        const running = live.state === 'running'
+        const toolRunning = running && live.engine.toolRunning?.(live.engineSession) === true
+        if (toolRunning && quietMs < activeToolCloseMs) {
+          toolWasRunning = true
+          arm(Math.min(idleCloseMs, activeToolCloseMs - quietMs))
           return
         }
-        const error = live.state === 'running'
+        if (running && !toolRunning && toolWasRunning) {
+          live.scheduleIdle()
+          return
+        }
+        const error = running
           ? new LlmError(`${live.spec.name} stalled: no activity before the local-agent idle timeout.`, 'LOCAL_AGENT_EXIT')
           : undefined
         void this.closeLive(live, { idle: true, error })
@@ -596,6 +605,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.scheduleIdle = () => {
       clearTimeout(live.idle)
       quietMs = 0
+      toolWasRunning = false
       if (live.dead || !(idleCloseMs > 0)) return
       arm(idleCloseMs)
     }
@@ -1782,9 +1792,21 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   // One prompt in a Session's own CLI session, which has the whole conversation in
   // context, answered with text and no tools: the handoff note.
-  async note(sessionId, text, signal) {
+  async note(sessionId, text, signal, { interruptSuspended = false } = {}) {
     let promptDispatched = false
     try {
+      const live = interruptSuspended ? this.live.get(sessionId) : undefined
+      if (live?.spec.kind === 'codex' && live.state === 'suspended') {
+        signal?.throwIfAborted()
+        const turnId = live.turnTag
+        // The host rejected the step that would have answered the bridged call.
+        // Interrupt that turn; the RPC acknowledgement can precede its completion.
+        void this.stopTurn(live, 'the conversation is moving to a new folder')
+        if (turnId !== undefined) {
+          const timeout = AbortSignal.timeout(HANDOFF_INTERRUPT_MS)
+          await this.collect(live, () => this.take(live), signal ? AbortSignal.any([signal, timeout]) : timeout, { turnId })
+        }
+      }
       return await this.maintain(sessionId, signal, async (live) => {
         await this.sendInput(live, text, signal)
         promptDispatched = true
@@ -1895,7 +1917,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // Reads a request's events to its end. Text is the answer; a tool call the CLI
   // tries is refused and a permission it asks for denied. A compaction ends when the
   // CLI says it condensed, which may come after the prompt itself ended.
-  async collect(live, take, signal, { compaction = false } = {}) {
+  async collect(live, take, signal, { compaction = false, turnId } = {}) {
     let text = ''
     let usage
     const add = (more) => {
@@ -1931,6 +1953,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           clearTimeout(timer)
           next.drop()
         }
+        if (turnId !== undefined && event.turnId !== undefined && event.turnId !== turnId) continue
         switch (event.type) {
           case 'text': text += event.text; break
           case 'call': {

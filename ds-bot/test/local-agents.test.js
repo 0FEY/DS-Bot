@@ -402,7 +402,7 @@ test('acp: a stall after approval leaves the queued follow-up for explicit retry
   assert.equal(records.s1.handedId, 'm1')
   // The approved call is still open, so only the longer tool timeout ends the turn.
   t.mock.timers.tick(10 * 60_000)
-  t.mock.timers.tick(50 * 60_000)
+  for (let interval = 0; interval < 5; interval += 1) t.mock.timers.tick(10 * 60_000)
   await stalled
   t.mock.timers.reset()
   const retry = { ...user('m4', 'Answer the last unanswered message.'), source: { kind: 'bot', form: 'relay', role: 'continue' } }
@@ -1094,6 +1094,47 @@ test('claude stream-json: thinking, activity line, usage', async (t) => {
   assert.match(out.thinking, /thought about/)
   assert.match(out.thinking, /▸ Read/)
   assert.ok(out.usage.inputTokens === 10)
+})
+
+for (const hasResult of [false, true]) {
+  test(`claude watchdog: silence ${hasResult ? 'after a tool result uses the idle timeout' : 'with a pending tool uses the tool timeout'}`, async (t) => {
+    const adapter = makeAdapter({ idleCloseMs: 500, activeToolCloseMs: 3_000 })
+    t.after(() => adapter.dispose())
+    const text = hasResult ? 'stall-claude-tool after-result' : 'stall-claude-tool'
+    const stream = adapter.stream(options('s1', [user('m1', text)], { provider: 'local-claude-code' }))
+    let toolStarted
+    await assert.rejects(async () => {
+      for await (const chunk of stream) {
+        if (chunk.type === 'reasoning-delta' && chunk.text.includes('▸ Bash')) toolStarted = performance.now()
+      }
+    }, { code: 'LOCAL_AGENT_EXIT', message: /stalled/ })
+    assert.notEqual(toolStarted, undefined, 'Claude reported the tool before stalling')
+    const elapsed = performance.now() - toolStarted
+    if (hasResult) assert.ok(elapsed < 2_000, `closed ${Math.round(elapsed)} ms after tool activity`)
+    else assert.ok(elapsed >= 2_900, `closed ${Math.round(elapsed)} ms after tool activity`)
+  })
+}
+
+test('claude watchdog: a tool result during grace restores the idle timeout', async (t) => {
+  const idleCloseMs = 500
+  const adapter = makeAdapter({ idleCloseMs, activeToolCloseMs: 3_000 })
+  t.after(() => adapter.dispose())
+  const stream = adapter.stream(options('s1', [user('m1', 'stall-claude-tool')], { provider: 'local-claude-code' }))
+  let toolFinished
+  await assert.rejects(async () => {
+    for await (const chunk of stream) {
+      if (chunk.type !== 'reasoning-delta' || !chunk.text.includes('▸ Bash')) continue
+      await delay(900)
+      const { engineSession } = adapter.live.get('s1')
+      engineSession.onLine(JSON.stringify({
+        type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'done' }] },
+      }))
+      toolFinished = performance.now()
+    }
+  }, { code: 'LOCAL_AGENT_EXIT', message: /stalled/ })
+  assert.notEqual(toolFinished, undefined, 'Claude reported the tool result before stalling')
+  const elapsed = performance.now() - toolFinished
+  assert.ok(elapsed >= idleCloseMs && elapsed < 2 * idleCloseMs + 250, `closed ${Math.round(elapsed)} ms after the tool result`)
 })
 
 test('a write to a CLI that has exited does not throw out of DS Bot', async () => {
