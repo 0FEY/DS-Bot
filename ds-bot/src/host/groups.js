@@ -879,9 +879,14 @@ export function install(rt) {
         const waits = handle.listWaits({ workId: payload.askWork, kind: 'ask', status: 'open' })
         if (!waits.some(wait => wait.waitId === message.waitId)) return true
       } else {
-        if (latest.status === 'running' || handle.listWaits({ workId, status: 'open' }).some(wait => wait.required)) return true
+        if (latest.status === 'running' || hasPendingChildWork(workId)
+          || handle.listWaits({ workId, status: 'open' }).some(wait => wait.required)) return true
         handle.recordDirectDeliveryAttempt({ workId, idempotencyKey: exchangeId, sessionId: session.id })
         attemptedAnswer = true
+        // Empty child results do not warrant a synthesis turn after the answer.
+        if (wakeSnapshotOfParent(workId) === undefined) {
+          for (const result of unreadChildResultsOf(workId)) handle.ackInboxSeq(workId, result.seq)
+        }
       }
       await rt.deliver({
         fromId: message.senderBotId,
@@ -1695,6 +1700,11 @@ export function install(rt) {
     const room = rt.roomOf(work.roomId)
     if (room === undefined) return
     const member = rt.botOf(work.botId)
+    const answer = resumeRoomClarificationAnswer(parentWorkId)
+    if (answer !== undefined) {
+      void answer
+      return
+    }
     if (unreadChildResultsOf(parentWorkId).length > 0) {
       void resumeParentWithUnreadResults(room, member, work).catch(error => rt.warn('ds-bot: resuming a released group parent failed: %s', error))
       return
@@ -1847,6 +1857,11 @@ export function install(rt) {
     }
     if (openChildWaitsOf(latest.workId).length > 0 || handle.listWaits({ workId: latest.workId, status: 'open' }).length > 0) {
       return false
+    }
+    const answer = roomClarification(latest.workId, 'answer')
+    if (answer !== undefined) {
+      await wakeRoomClarification(latest.workId, 'answer', answer)
+      return true
     }
     const unreadResults = unreadChildResultsOf(latest.workId)
     if (unreadResults.length === 0) return false
@@ -2004,6 +2019,12 @@ export function install(rt) {
     const wake = wakeSnapshotOfParent(parentWorkId)
     const inRound = round !== undefined && !round.closed
     const isNestedUpstream = isCallWork(parentWork)
+
+    // A synthesis wake acknowledges the result prefix, which can include the unread answer.
+    if (caller !== undefined && room.members.includes(caller.id) && roomClarification(parentWorkId, 'answer') !== undefined) {
+      if (parentWoken) await wakeRoomClarification(parentWorkId, 'answer')
+      return { wokenCount: parentWoken ? 1 : 0, usedFirstPost: false }
+    }
 
     // Fast child finished while its nested parent is STILL running Turn 1:
     // - Inside an active round, queue the resumed Turn 2 slot right away (held by `startable` until Turn 1 finishes).
