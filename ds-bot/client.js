@@ -75048,7 +75048,113 @@ function settingsPlace(id) {
   if (id === "general") return ["general"];
   if (id === "models") return ["models"];
   if (id === "account") return ["account"];
+  if (id === "web-search") return ["web-search"];
+  if (id === "engine-diagnostics") return ["plugins", "diagnostics"];
   return ["dsh", id];
+}
+var MERGED_SETTINGS_SECTIONS = /* @__PURE__ */ new Set(["general", "models", "plugins", "web-search", "engine-diagnostics", "account"]);
+var DIAGNOSTIC_SUBTARGETS = /* @__PURE__ */ new Set(["shell", "agent-loop", "subagent", "inventory"]);
+function sectionOfRoute(page, id, registered) {
+  const has = (name) => registered === void 0 || registered === null || registered.has(name);
+  if (page !== "dsh" && page !== "plugins") {
+    if (page === "general" || page === "models") return page;
+    if (page === "account" || page === "web-search") return has(page) ? page : void 0;
+    return void 0;
+  }
+  const [sectionId, subTarget] = typeof id === "string" ? id.split(":", 2) : [void 0, void 0];
+  if (sectionId === void 0 || sectionId === "") return void 0;
+  if (has("account") && page === "dsh" && sectionId === "account") return "account";
+  if (has("web-search") && (page === "dsh" && (sectionId === "web-search" || sectionId === "plugins" && subTarget === "web-search") || page === "plugins" && sectionId === "dsh" && subTarget === "web-search")) return "web-search";
+  if (has("engine-diagnostics") && (page === "plugins" && sectionId === "diagnostics" || page === "plugins" && sectionId === "dsh" && DIAGNOSTIC_SUBTARGETS.has(subTarget) || page === "dsh" && sectionId === "plugins" && DIAGNOSTIC_SUBTARGETS.has(subTarget))) return "engine-diagnostics";
+  if (has("plugins") && (page === "dsh" && sectionId === "plugins" || page === "plugins" && sectionId === "dsh")) return "plugins";
+  if (page === "dsh" && !MERGED_SETTINGS_SECTIONS.has(sectionId) && has(sectionId)) return sectionId;
+  return void 0;
+}
+function settingsShellMirror({ actions, ui, sections }) {
+  const listeners3 = /* @__PURE__ */ new Set();
+  let live = true;
+  let staged;
+  let mirror2;
+  const readSettings = () => ui.getSnapshot()?.settings ?? null;
+  const readRegistered = () => {
+    if (typeof sections?.getSnapshot !== "function") return null;
+    return new Set(sections.getSnapshot().map((row) => row.id).filter(Boolean));
+  };
+  const derive = () => {
+    const settings = readSettings();
+    if (settings === null || settings === void 0) {
+      return { open: false, activeId: staged };
+    }
+    return { open: true, activeId: sectionOfRoute(settings.page, settings.id, readRegistered()) };
+  };
+  const recompute = () => {
+    if (!live) return;
+    const settings = readSettings();
+    if (mirror2?.open === true && (settings === null || settings === void 0)) staged = void 0;
+    const next = derive();
+    if (mirror2 !== void 0 && next.open === mirror2.open && next.activeId === mirror2.activeId) return;
+    mirror2 = next;
+    for (const listener of Array.from(listeners3)) {
+      try {
+        listener();
+      } catch {
+      }
+    }
+  };
+  mirror2 = derive();
+  const offUi = typeof ui.subscribe === "function" ? ui.subscribe(recompute) : () => {
+  };
+  const offSections = typeof sections?.subscribe === "function" ? sections.subscribe(recompute) : () => {
+  };
+  const valid = (id) => typeof id === "string" && id !== "";
+  const openPlace = (id) => {
+    actions.openSettings(...settingsPlace(id));
+  };
+  const mirrorActions = {
+    // Already open stays put: DSH's open() only raises the dialog, it never reselects.
+    open: () => {
+      if (!live) return;
+      if (mirror2.open) return;
+      if (valid(staged)) openPlace(staged);
+      else actions.openSettings("overview");
+    },
+    close: () => {
+      if (!live) return;
+      staged = void 0;
+      actions.closeSettings();
+      recompute();
+    },
+    select: (id) => {
+      if (!live || !valid(id)) return;
+      if (mirror2.open) {
+        if (mirror2.activeId !== id) openPlace(id);
+        return;
+      }
+      staged = id;
+      recompute();
+    },
+    openSection: (id) => {
+      if (!live || !valid(id)) return;
+      if (mirror2.open && mirror2.activeId === id) return;
+      openPlace(id);
+    }
+  };
+  return {
+    getSnapshot: () => mirror2,
+    subscribe: (listener) => {
+      listeners3.add(listener);
+      return () => {
+        listeners3.delete(listener);
+      };
+    },
+    actions: mirrorActions,
+    dispose: () => {
+      live = false;
+      offUi();
+      offSections();
+      listeners3.clear();
+    }
+  };
 }
 function transitionText(from, to, unknown) {
   const field = from?.version !== to?.version ? "version" : "commit";
@@ -75235,18 +75341,33 @@ function installSettingsShell(ctx, { face, actions, ui, held }) {
     // declared already, and DS Bot's dialog stays on its own pages.
     // SettingsShell holds the seat itself while it is mounted (`holdSeat`).
     slots.inject("sidebar.settings", () => {
+      const mirror2 = settingsShellMirror({ actions, ui, sections });
       let off;
       try {
-        off = slots.register({ name: "sidebar.settings", inject: shellFace, children: SETTINGS_CHILDREN }, SettingsShell);
+        off = slots.register({
+          name: "sidebar.settings",
+          inject: shellFace,
+          children: SETTINGS_CHILDREN,
+          store: { create: () => mirror2 }
+        }, SettingsShell);
       } catch (error) {
+        mirror2.dispose();
         console.warn("[ds-bot] DSH settings shell is on; DS Bot settings show its own pages only", error);
         return () => {
         };
       }
-      const trigger = slots.inject("settings.trigger", () => slots.register({ name: "settings.trigger" }, TriggerContent));
+      let trigger;
+      try {
+        trigger = slots.inject("settings.trigger", () => slots.register({ name: "settings.trigger" }, TriggerContent));
+      } catch (error) {
+        off();
+        mirror2.dispose();
+        throw error;
+      }
       return () => {
         trigger();
         off();
+        mirror2.dispose();
       };
     })
   ];
