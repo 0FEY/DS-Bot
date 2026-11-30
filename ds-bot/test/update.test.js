@@ -1394,3 +1394,41 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakePnpmScript)} "$@"
   rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
   rmSync(home, { recursive: true, force: true, maxRetries: 5 })
 })
+
+test('disposal does not deadlock on pluginManager.installBundle HMR reconciliation and skips late in-place fallback after disposal', async () => {
+  const home = newHome()
+  const profileDir = newProfile()
+  let releaseInstall
+  let runCalls = 0
+  const { rt, dispose } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateRegistry: 'https://registry.example' },
+    answers: { [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' } },
+    result: async () => new Promise((resolve) => { releaseInstall = resolve }),
+    profileDir,
+    runPluginCommand: async () => {
+      runCalls += 1
+      return { exitCode: 0, output: '', truncated: false, logPath: '' }
+    },
+    home,
+  })
+  await rt.updateCheck()
+  rt.updateStart()
+  await flush()
+  assert.equal(typeof releaseInstall, 'function', 'installBundle is in flight')
+
+  // Simulate DSH HMR stopping the old DS Bot fiber while pluginManager.installBundle awaits
+  // reconciliation: dispose() must settle immediately without waiting on installBundle.
+  const startMs = Date.now()
+  await dispose()
+  assert.ok(Date.now() - startMs < 1000, 'dispose must not deadlock waiting for pluginManager.installBundle')
+
+  // Even if installBundle later returns `already-installed` after disposal, no new
+  // in-place pnpm transaction may start.
+  releaseInstall({ error: { code: 'already-installed' } })
+  await flush()
+  await flush()
+  assert.equal(runCalls, 0, 'late already-installed refusal after disposal must never start upgradeInPlace')
+  rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})

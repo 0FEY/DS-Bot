@@ -652,10 +652,22 @@ export function install(rt) {
       return { application: 'restart-required', version: chosen.version }
     }
 
-    inFlight = Promise.resolve(service.installBundle(chosen.spec, options))
+    Promise.resolve(service.installBundle(chosen.spec, options))
       .then(async (result) => {
         if (result?.error?.code !== 'already-installed') return result
-        return upgradeInPlace()
+        if (lifetime.signal.aborted) {
+          return { application: 'cancelled', error: { code: 'cancelled', diagnostic: 'update cancelled' } }
+        }
+        // Track and drain ONLY the DS Bot-owned in-place transaction (never the initial
+        // `service.installBundle` call, which may itself await fiber disposal during DSH
+        // HMR reconciliation and would otherwise deadlock shutdown until timeout).
+        const run = upgradeInPlace()
+        inFlight = run
+        try {
+          return await run
+        } finally {
+          if (inFlight === run) inFlight = null
+        }
       })
       .then((result) => {
         if (result?.error || !['applied', 'restart-required'].includes(result?.application)) {
@@ -667,7 +679,6 @@ export function install(rt) {
         note('ds-bot: update to %s failed: %s', chosen.spec, error?.message ?? error)
         Object.assign(status, { phase: 'failed', error: String(error?.message ?? error).slice(0, 600) })
       })
-      .finally(() => { inFlight = null })
     return view()
   }
 

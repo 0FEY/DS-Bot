@@ -266,8 +266,7 @@ export function install(rt) {
     const scheduled = signal === undefined ? undefined : scheduledTurns.get(signal)
     if (scheduled !== undefined && decided === undefined && !signal.aborted && policy?.mode !== 'always'
       && (code === 'TRANSPORT' || code === 'SERVER') && scheduled.retries < SCHEDULED_REQUEST_RETRIES
-      && totalRetries.count < ALWAYS_RETRY_MAX
-      && !hadOutputBeforeNext && !stepProducedOutput(agent, turn, step)) {
+      && totalRetries.count < ALWAYS_RETRY_MAX) {
       const delay = retryDelayMs(policy, failure, scheduled.retries + 1, rt.config?.llmRetryBackoff, Math.random)
       if (delay === undefined) return undefined
       scheduled.retries += 1
