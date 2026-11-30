@@ -278,6 +278,39 @@ for (const available of [true, false]) test('create_bot rejects a folder that be
   assert.ok(!Object.values(state().bots).some(bot => bot.name === args.name))
 })
 
+for (const result of ['available', 'missing model', 'missing effort']) test('update_bot rejects a destination that becomes private during the OpenCode probe; result=' + result, async (t) => {
+  const { rt, diary, run, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
+  t.after(stop)
+  const oldModel = 'local-opencode/old'
+  rt.botOf('b').model = oldModel
+  rt.isLocalAgentAvailable = () => true
+  const started = Promise.withResolvers()
+  const probe = Promise.withResolvers()
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    started.resolve(cwd)
+    return probe.promise
+  }
+  const args = { bot: 'Writer', work_dir: diary, ...(result === 'missing effort'
+    ? { effort: 'high' }
+    : { model: 'local-opencode/model' }) }
+  assert.deepEqual(await run('update_bot', args, 'a'), { ran: true })
+  const updating = tool('update_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([started.promise, updating]), diary)
+    await rt.updateBot(P, { private: true })
+    assert.equal(state().bots[P].private, true)
+  } finally {
+    probe.resolve(result === 'missing effort'
+      ? [{ id: 'old', reasoning: { efforts: [{ id: 'low', name: 'Private level' }] } }]
+      : [{ id: result === 'available' ? 'model' : 'private-project/model' }])
+  }
+  const denied = await updating
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model|Private level/)
+  assert.equal(state().bots.b.workDir, undefined)
+  assert.equal(state().bots.b.model, oldModel)
+})
+
 test('a member\'s folder pick in a group counts as that member\'s folder for a private Bot', async (t) => {
   const { rt, picked, diary, run, state, stop } = await start({ privateBot: false, memberPick: true })
   t.after(stop)

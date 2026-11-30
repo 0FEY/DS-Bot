@@ -715,13 +715,23 @@ export function install(rt) {
     const workDir = moving ? await rt.cleanWorkDir(patch.workDir ?? '') : undefined
     const extraDirs = patch.extraDirs === undefined ? undefined : await rt.cleanExtraDirs(patch.extraDirs ?? [])
     const flag = patch.private === undefined ? undefined : patch.private === true
-    await rt.checkPrivacyChange(bot, { flag, moving, workDir, extraDirs })
+    const checkPrivacy = () => rt.checkPrivacyChange(bot, { flag, moving, workDir, extraDirs })
+    await checkPrivacy()
+    async function checkLookup(lookup) {
+      try {
+        return await lookup()
+      } catch (error) {
+        // A failed probe can include models or levels the folder now keeps private.
+        if (moving) await checkPrivacy()
+        throw error
+      }
+    }
     const folderScope = { cwd: moving ? workDir ?? rt.teamFolder?.() : bot.workDir }
     const modelScope = moving ? folderScope
       : await rt.sessionModelScope?.(rt.chatOf(id), folderScope, patch.model || bot.model || bot.appliedModel) ?? folderScope
     const modelRef = patch.model === undefined ? undefined
       : patch.model === null || patch.model === '' ? null
-      : await rt.resolveModel(patch.model, modelScope)
+      : await checkLookup(() => rt.resolveModel(patch.model, modelScope))
     // What a Bot runs on changes only from its settings, after the user confirmed: every
     // conversation of the Bot starts a new part for it. A Bot without a model runs on the
     // one it last ran on, and one that never ran runs on DS Bot's models.
@@ -746,9 +756,10 @@ export function install(rt) {
       if (patch.effort === null || patch.effort === '') effortId = null
       else {
         if (effortRef === undefined) throw new Error('Pick a model before choosing a thinking level')
-        effortId = await rt.resolveEffort(effortRef, patch.effort, modelScope)
+        effortId = await checkLookup(() => rt.resolveEffort(effortRef, patch.effort, modelScope))
       }
     }
+    if (moving || extraDirs !== undefined || flag !== undefined) await checkPrivacy()
     if (!liveBot(id)) throw new Error('Unknown Bot')
     if (patch.name !== undefined) {
       const next = String(patch.name).trim().slice(0, 40)
