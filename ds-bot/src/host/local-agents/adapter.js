@@ -3,6 +3,7 @@
 // API: the loop, Sessions, tools and approvals are the ordinary ones; this
 // adapter turns each request into a prompt for the CLI session the Session is
 // mapped to, and the CLI's output back into stream chunks.
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -152,6 +153,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.engines = new Map()   // route -> engine driver
     this.live = new Map()      // sessionId -> live session
     this.modelCache = new Map()
+    this.modelCatalogCwds = new Map()
+    this.workspaceModelProbes = new Map()
+    this.workspaceModelScope = new AsyncLocalStorage()
     this.nextModelEpoch = 0
     this.globalModelEpoch = 0
     this.modelEpochs = new Map() // route -> monotonic epoch for modelCache writes
@@ -194,6 +198,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (spec === undefined) return []
     const supportsImage = spec.kind !== 'acp' || this.engines.get(route)?.supportsImages?.() !== false
     const inputModalities = supportsImage ? ['text', 'image'] : ['text']
+    const scoped = this.workspaceModelScope.getStore()
+    if (scoped?.route === route) return (await scoped.models).map(entry => ({ ...entry, provider: route, inputModalities }))
     const listed = [{ provider: route, id: 'default', name: 'CLI default' }, ...(this.modelCache.get(route) ?? [])]
     const used = (this.deps.usedModels?.(route) ?? []).filter(id => !listed.some(model => model.id === id))
     return [...listed, ...used.map(id => ({ provider: route, id, name: id }))]
@@ -210,14 +216,18 @@ export class LocalAgentAdapter extends LlmAdapter {
     return next
   }
 
-  recordDiscoveredModels(route, models, { epoch } = {}) {
+  recordDiscoveredModels(route, models, { epoch, cwd, liveModel } = {}) {
     const current = this.modelEpochOf(route)
     if (epoch !== undefined && epoch !== current) return false
-    if (epoch === undefined) {
+    const scoped = this.specOf(route)?.modelScopedThoughtLevels
+    const sameWorkspace = cwd === undefined || cwd === this.modelCatalogCwds.get(route)
+    if (scoped && cwd !== undefined) this.modelCatalogCwds.set(route, cwd)
+    // An OpenCode session only knows its own levels; its update cannot replace a catalog probe.
+    if (epoch === undefined && !(scoped && sameWorkspace && this.probes.has(route))) {
       this.bumpModelEpoch(route)
       this.probes.delete(route)
     }
-    this.modelCache.set(route, (models ?? []).filter(model => model.id !== 'default')
+    const listed = (models ?? []).filter(model => model.id !== 'default')
       .map(model => ({
         provider: route,
         id: model.id,
@@ -227,44 +237,101 @@ export class LocalAgentAdapter extends LlmAdapter {
         // weak-to-strong list, while CLIs report their own order (Grok lists
         // xhigh first). The list is normalized here, once, at the intake.
         ...(model.reasoning ? { reasoning: { ...model.reasoning, efforts: sortEfforts(model.reasoning.efforts ?? []) } } : {}),
-      })))
+      }))
+    this.modelCache.set(route, listed)
+    if (scoped && cwd !== undefined && epoch === undefined) this.workspaceModelProbes.get(route)?.delete(`${cwd}\u0000default`)
+    // Only the selected model's live options are authoritative; other entries
+    // may still be filled in from a probe.
+    if (scoped && cwd !== undefined && liveModel !== undefined && listed.some(entry => entry.id === liveModel)) {
+      this.workspaceProbesFor(route).set(`${cwd}\u0000${liveModel}`, Promise.resolve(listed))
+    }
     return true
   }
 
-  // Asks one CLI what it serves, once. A failure is not kept, so the next look tries
-  // again. The process it took leaves unless a Session runs on it.
-  async probeModels(route) {
-    if (this.modelCache.has(route)) return this.listModels(route)
-    if (this.specOf(route) === undefined) return []
-    const epoch = this.modelEpochOf(route)
-    let entry = this.probes.get(route)
-    if (entry === undefined || entry.epoch !== epoch) {
-      entry = { epoch, promise: undefined }
-      entry.promise = this.askModels(route, epoch).finally(() => {
-        if (this.probes.get(route) === entry) this.probes.delete(route)
-      })
-      this.probes.set(route, entry)
-    }
-    await entry.promise
-    while (this.probes.get(route) !== undefined && this.probes.get(route) !== entry) {
-      entry = this.probes.get(route)
+  // Asks one CLI what it serves. Failed probes can be retried; the process
+  // leaves unless a Session runs on it.
+  async probeModels(route, model) {
+    const spec = this.specOf(route)
+    if (spec === undefined) return []
+    const target = spec.modelScopedThoughtLevels ? model : undefined
+    for (;;) {
+      const workspace = this.modelCatalogCwds.get(route)
+      const cache = this.modelCache.get(route)
+      const epoch = this.modelEpochOf(route)
+      let entry = this.probes.get(route)
+      if (cache !== undefined && entry?.epoch !== epoch) {
+        if (!spec.modelScopedThoughtLevels) return this.listModels(route)
+        const wanted = target === undefined ? cache.map(entry => entry.id) : cache.some(entry => entry.id === target) ? [target] : []
+        if (this.engines.get(route)?.hasProbedThoughtOptions(workspace, wanted)) return this.listModels(route)
+      }
+      if (entry === undefined || entry.epoch !== epoch) {
+        entry = { epoch, target, promise: undefined }
+        entry.promise = this.askModels(route, epoch, workspace, target).finally(() => {
+          if (this.probes.get(route) === entry) this.probes.delete(route)
+        })
+        this.probes.set(route, entry)
+      }
       await entry.promise
+      const attempted = entry.target === target
+      while (this.probes.get(route) !== undefined && this.probes.get(route) !== entry) {
+        entry = this.probes.get(route)
+        await entry.promise
+      }
+      // A catalog probe may have stopped before it reached this model.
+      if (target === undefined || ((attempted || entry.target === target) && this.modelCatalogCwds.get(route) === workspace)) return this.listModels(route)
     }
-    return this.listModels(route)
   }
 
-  async askModels(route, epoch = this.modelEpochOf(route)) {
+  workspaceProbesFor(route) {
+    let probes = this.workspaceModelProbes.get(route)
+    if (probes === undefined) this.workspaceModelProbes.set(route, probes = new Map())
+    return probes
+  }
+
+  modelsInWorkspace(route, model, cwd, { discoverDefault = false } = {}) {
+    if (!this.specOf(route)?.modelScopedThoughtLevels) return undefined
+    if (model === 'default' && !discoverDefault) return Promise.resolve([{ id: 'default' }])
+    const probes = this.workspaceProbesFor(route)
+    const key = `${cwd}\u0000${model}`
+    if (probes.has(key)) return probes.get(key)
+    if (cwd === this.modelCatalogCwds.get(route) && this.engines.get(route)?.hasProbedThoughtOptions(cwd, [model])) {
+      const cached = this.modelCache.get(route)
+      if (cached?.some(entry => entry.id === model)) return Promise.resolve(cached)
+    }
+    let complete = false
+    const pending = this.askModels(route, this.modelEpochOf(route), cwd, model, {
+      publishWorkspaceModels: options => { complete = model === 'default' ? options?.size > 0 : options?.has(model) === true },
+    }).then(models => {
+      const latest = probes.get(key)
+      return latest !== undefined && latest !== pending ? latest : models
+    }).finally(() => {
+      if (!complete && probes.get(key) === pending) probes.delete(key)
+    })
+    probes.set(key, pending)
+    return pending
+  }
+
+  withWorkspaceModels(route, models, run) {
+    return this.workspaceModelScope.run({ route, models }, run)
+  }
+
+  async askModels(route, epoch = this.modelEpochOf(route), workspace, target, { publishWorkspaceModels } = {}) {
     const engine = this.engine(route)
     const token = { route, engine, epoch }
-    const cwd = this.deps.probeCwd()
+    const cwd = workspace ?? this.deps.probeCwd()
     this.activeProbes.add(token)
     try {
-      const models = await engine.listModels({ cwd, mcp: undefined })
-      this.recordDiscoveredModels(route, models, { epoch })
-    } catch { /* the menu still has the CLI's default */ } finally {
+      const publishModels = models => this.recordDiscoveredModels(route, models, { epoch })
+      const scoped = this.specOf(route)?.modelScopedThoughtLevels
+      const models = await engine.listModels({ cwd, mcp: undefined, workspace, target, publishModels: scoped ? publishModels : undefined, publishWorkspaceModels })
+      if (!scoped) publishModels(models)
+      return models
+    } catch {
+      return []
+    } finally {
       this.activeProbes.delete(token)
       if (!this.engineInUse(engine, token)) await engine.close?.({ forceKillAfterMs: PROBE_FORCE_KILL_AFTER_MS }).catch(() => {})
-      await cleanupProbeDir(cwd)
+      if (workspace === undefined) await cleanupProbeDir(cwd)
     }
   }
 
@@ -272,11 +339,15 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (route === undefined) {
       this.globalModelEpoch = ++this.nextModelEpoch
       this.modelCache.clear()
+      this.modelCatalogCwds.clear()
+      this.workspaceModelProbes.clear()
       this.probes.clear()
       for (const engine of this.engines.values()) engine.invalidateListed?.()
     } else {
       this.bumpModelEpoch(route)
       this.modelCache.delete(route)
+      this.modelCatalogCwds.delete(route)
+      this.workspaceModelProbes.delete(route)
       this.probes.delete(route)
       this.engines.get(route)?.invalidateListed?.()
     }
@@ -304,17 +375,29 @@ export class LocalAgentAdapter extends LlmAdapter {
     return saved
   }
 
+  sessionCwd(sessionId, route) {
+    const live = this.live.get(sessionId)
+    if (live?.route === route && live?.cwd !== undefined) return live.cwd
+    return this.deps.record(sessionId)?.cwd
+  }
+
   async resolveModel(route, model) {
     const spec = this.specOf(route)
-    let listed = (await this.listModels(route).catch(() => [])).find(entry => entry.id === model)
+    const explicitlyScoped = this.workspaceModelScope.getStore()?.route === route
+    const session = !explicitlyScoped && model !== 'default' && spec?.modelScopedThoughtLevels
+      ? this.deps.rt?.ctx?.get?.('agents')?.currentInitiator?.()?.session : undefined
+    const workspaceModels = session === undefined ? undefined : this.modelsInWorkspace(route, model,
+      this.sessionCwd(session.id, route) ?? await this.deps.cwdFor(session.id, session))
+    let listed = (await (workspaceModels ?? this.listModels(route)).catch(() => [])).find(entry => entry.id === model)
     // DSH validates the requested reasoning effort on every turn against what this
     // answers, but 'default' and used-but-unprobed entries carry no levels — after a
     // restart, before any probe ran, a Bot's saved effort then reads as unsupported.
     // A named model whose levels are not known yet gets the probe it needs first;
     // 'default' stays lazy (no CLI starts just for a model-card look). A CLI that is
     // not there fails the probe silently and the entry stays level-less, as before.
-    if (model !== 'default' && listed?.reasoning === undefined && !this.modelCache.has(route)) {
-      await this.probeModels(route).catch(() => [])
+    if (!explicitlyScoped && workspaceModels === undefined && model !== 'default' && listed?.reasoning === undefined
+      && (!this.modelCache.has(route) || spec?.modelScopedThoughtLevels)) {
+      await this.probeModels(route, model).catch(() => [])
       listed = (await this.listModels(route).catch(() => [])).find(entry => entry.id === model)
     }
     const supportsImage = spec?.kind !== 'acp' || this.engines.get(route)?.supportsImages?.() !== false
@@ -577,7 +660,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // except where it reported during the compaction itself (Codex).
   observe(live, event) {
     if (event?.type === 'models') {
-      if (Array.isArray(event.models) && event.models.length > 0) this.recordDiscoveredModels(live.route, event.models)
+      if (Array.isArray(event.models) && event.models.length > 0) this.recordDiscoveredModels(live.route, event.models, { cwd: live.cwd, liveModel: event.liveModel })
       return
     }
     if (event?.type === 'effort') {
@@ -1140,7 +1223,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.effort = live.engineSession.effort
       }
       const discovered = live.engine.discoveredModels?.(live.engineSession)
-      if (Array.isArray(discovered) && discovered.length > 0) this.recordDiscoveredModels(live.route, discovered)
+      if (Array.isArray(discovered) && discovered.length > 0) this.recordDiscoveredModels(live.route, discovered, {
+        cwd: live.cwd, liveModel: live.engineSession.liveModel,
+      })
       live.started = true
       // The session's events feed this Session's queue: a call from any engine
       // kind reaches drain() through live.next().

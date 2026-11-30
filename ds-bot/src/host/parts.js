@@ -15,6 +15,7 @@
 // word, and where the rest is. Input that arrives meanwhile waits and moves along.
 // read_own_chat searches every part, the condensed messages included.
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { LlmError, createAssistantMessage, createSystemMessage, createUserMessage, isContextWindowExceededError } from '@deepseek-ai/dsh-llm'
 import { openTurnAt } from './btw.js'
 import { AUTO_SWITCH_RESUME_LIMIT, HANDOFF_ACK, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isSilentTurnText, LOCAL_AGENT_SESSION_LOST_LIMIT, REPLY_KIND, SOURCE_KIND } from './constants.js'
@@ -24,10 +25,12 @@ import { FORWARDED_UNKNOWN_SOURCE_KIND, isContextOnlyMessage, isContextOnlySourc
 import { buildCheckpointPack, extractToolTrail, toolArgSummary as summarizeToolArg } from './context-pack.js'
 import { install as ensureContextRuntime } from './context-runtime.js'
 import { assembleLlmStream } from './models.js'
+import { markPrefixReusableCompaction, unmarkPrefixReusableCompaction } from './cache-prefix.js'
 import { compressedRelayPreview, parseReplies, presentedFileName, presentedFiles, relayRange, stackReplies } from '../shared/group-replies.js'
 import { CHECKPOINT_PROMPT, DEFAULT_CHECK_RATIO, STEWARD_SYSTEM, checkpointCount, checkpointTail, checkpointTailNote, checkpointText, parseDecision, selectRetainedRange, stewardRequest } from './steward.js'
 import { RESUME_DELAY_MS } from './resume.js'
 import { clip, createClock, escapeRegExp, estimateTokens, reminderPrompts, splitRef, textOf } from './text.js'
+import { stripToolCallTags } from '../shared/assistant-text.js'
 import { pageThinkingMs } from './thinking.js'
 import { viaOf } from '../shared/im-platforms.js'
 import { isMissingSessionError, ownChatSessions, pushThreadPart, successorOfMovedPart, threadCurrent, threadCurrentOfPart, threadOf, threadOfPart } from './threads.js'
@@ -1284,7 +1287,13 @@ export function install(rt) {
             purpose: 'compaction',
             signal,
           }
-      const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+      if (keepPrefix) markPrefixReusableCompaction(callOptions)
+      let assembler
+      try {
+        assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+      } finally {
+        if (keepPrefix) unmarkPrefixReusableCompaction(callOptions)
+      }
       const finish = assembler.finish
       if (finish.kind === 'error' || finish.kind === 'aborted') {
         const err = new Error(finish.failure?.message ?? finish.kind)
@@ -1494,9 +1503,12 @@ export function install(rt) {
     const rangeTokens = start >= 0 && end >= start
       ? nodes.slice(start, end + 1).reduce((total, node) => total + node.tokens, 0)
       : undefined
-    const tail = checkpointTail(head, session.deriveMessages())
+    const allMessages = session.deriveMessages()
+    const tail = checkpointTail(head, allMessages)
+    const prefixPreserved = Array.isArray(head) && head.length <= allMessages.length
+      && head.every((message, index) => isDeepStrictEqual(message, allMessages[index]))
     const prompt = tail.length === 0 ? CHECKPOINT_PROMPT : `${CHECKPOINT_PROMPT}\n\n${checkpointTailNote(tail)}`
-    const written = await summaryThrough(session, route, { input, head, tail, prompt, maxTokens, signal })
+    const written = await summaryThrough(session, route, { input, head, tail, prompt, maxTokens, signal, prefixPreserved })
     const place = placeOf(session.id)
     const lines = await contextLines(session).catch(() => undefined)
     const number = place === undefined ? 1
@@ -1590,7 +1602,7 @@ export function install(rt) {
   // left the checkpoint carries the messages without a summary rather than fail - a
   // failure there is what DSH reports as MODEL_SWITCH_COMPACTION_FAILED, and it would
   // leave the Bot on the model the user is trying to leave.
-  async function summaryThrough(session, route, { input, head, tail, prompt, maxTokens, signal }) {
+  async function summaryThrough(session, route, { input, head, tail, prompt, maxTokens, signal, prefixPreserved = false }) {
     const forSwitch = switchRanges.has(session.id)
     const routes = [{ ...route, sameRoute: true }]
     if (forSwitch) {
@@ -1601,7 +1613,7 @@ export function install(rt) {
     }
     const callOnce = async (one, { routeMaxTokens, withoutTools = false, compactInput = false, trimmed = false, shorter = false, lowerEffort = false, plannedEffort } = {}) => {
       const dropTools = withoutTools || compactInput
-      const keepPrefix = one.sameRoute === true && !dropTools && !trimmed && !shorter && !lowerEffort
+      const keepPrefix = prefixPreserved && one.sameRoute === true && !dropTools && !trimmed && !shorter && !lowerEffort
       const retryPrompt = shorter ? `${prompt}\n\n${CHECKPOINT_RETRY_SHORTER}` : prompt
       const effectivePrompt = dropTools ? `${retryPrompt}\n\nOutput only the summary as plain text, without calling any tools.` : retryPrompt
       let callOptions
@@ -1642,7 +1654,13 @@ export function install(rt) {
           signal,
         }
       }
-      const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+      if (keepPrefix) markPrefixReusableCompaction(callOptions)
+      let assembler
+      try {
+        assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+      } finally {
+        if (keepPrefix) unmarkPrefixReusableCompaction(callOptions)
+      }
       const finish = assembler.finish
       if (finish.kind === 'error' || finish.kind === 'aborted') {
         const err = new Error(finish.failure?.message ?? finish.kind)
@@ -3295,13 +3313,19 @@ export function install(rt) {
   // A fresh part runs on its Bot's model. A Bot without a model of its own keeps the
   // earlier part's route. That route is what its last request used, which misses a model
   // the user picked since. A group's own Session has no Bot: see selectRoomSession.
-  async function freshRoute(bot, session) {
-    const ref = await rt.desiredModel(bot)
-    if (ref !== undefined) return { ref, effort: await rt.desiredEffort(bot, ref) }
-    const route = session?.requestHeader?.()?.config
-    return route?.provider && route?.model ? { ref: `${route.provider}/${route.model}`, effort: route.reasoningEffort } : undefined
+  async function freshRoute(bot, session, sessionId, cwd) {
+    const desired = await rt.desiredModel(bot)
+    const inherited = desired === undefined ? session?.requestHeader?.()?.config : undefined
+    const ref = desired ?? (inherited?.provider && inherited?.model ? `${inherited.provider}/${inherited.model}` : undefined)
+    if (ref === undefined) return undefined
+    const fallback = { cwd }
+    const modelScope = await rt.sessionModelScope?.(sessionId, fallback, ref) ?? fallback
+    const effort = desired !== undefined ? await rt.desiredEffort(bot, ref, modelScope)
+      : rt.isLocalAgentRef?.(ref) === true ? await rt.desiredEffort({ effort: inherited.reasoningEffort }, ref, modelScope)
+      : inherited.reasoningEffort
+    return { ref, effort, modelScope }
   }
-  const selectRoute = (named, sessionId, { ref, effort }) => rt.selectSessionModel(sessionId, { ...splitRef(ref), ...(effort === undefined ? {} : { reasoningEffort: effort }) })
+  const selectRoute = (named, sessionId, { ref, effort, modelScope }) => rt.selectSessionModel(sessionId, { ...splitRef(ref), ...(effort === undefined ? {} : { reasoningEffort: effort }) }, { modelScope })
     .then(() => true, (error) => {
       rt.warn('ds-bot: model for the fresh part of %s not applied: %s', named.name, error)
       return false
@@ -3453,7 +3477,7 @@ export function install(rt) {
     // The group's own Session never asks the model, so selectRoomSession picks an
     // image-capable route when available; the earlier part's route may no longer be served (#1310).
     if (bot === undefined) await rt.selectRoomSession(freshId, room)
-    const picked = bot === undefined ? undefined : await freshRoute(bot, session)
+    const picked = bot === undefined ? undefined : await freshRoute(bot, session, freshId, intended)
     if (picked !== undefined && !await selectRoute({ name }, freshId, picked) && job.engine) engineRetry.set(freshId, Date.now() + FOLDER_RETRY_MS)
     if (bot !== undefined) await rt.applyPermission(bot, freshId, effectiveRoom)
       .catch(error => rt.warn('ds-bot: permission for the fresh part of %s not applied: %s', name, error))
@@ -3553,7 +3577,7 @@ export function install(rt) {
     await rt.save()
     // A model the user picked until now went to the earlier part, which was still the
     // Bot's; from here on a change goes to the fresh one.
-    const now = bot === undefined ? undefined : await freshRoute(bot, session)
+    const now = bot === undefined ? undefined : await freshRoute(bot, session, freshId, intended)
     if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) await selectRoute({ name }, freshId, now)
     if (job.failed !== undefined) rescued.set(freshId, job.bare ? 'bare' : 'carried')
     job.moved = true
@@ -4352,10 +4376,11 @@ export function install(rt) {
           && (live.turn === undefined || eventTurn === undefined || eventTurn === live.turn)
         if (options.taskView !== true && (turnKind === 'bot' || isLiveBotTurn) && isSilentTurnText(textOf(content))) continue
         const step = typeof event.data?.step === 'number' && Number.isInteger(event.data.step) ? event.data.step : undefined
-        for (const block of content) {
-          if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
-            stamp(event, { kind: 'bot', text: block.text, time: event.time, ...(step !== undefined ? { step } : {}) })
-          }
+        const refs = rt.assistantMentionRefs?.(partId, event.seq)
+        const texts = content.filter(block => block?.type === 'text' && typeof block.text === 'string')
+          .map(block => stripToolCallTags(block.text)).filter(text => text.trim() !== '')
+        for (const [index, text] of texts.entries()) {
+          stamp(event, { kind: 'bot', text, time: event.time, ...(refs === undefined ? {} : { mentionRefs: refs[index] }), ...(step !== undefined ? { step } : {}) })
         }
         continue
       }
@@ -4425,12 +4450,12 @@ export function install(rt) {
           ? (preview === undefined ? null : rt.groupRelayReplies(partId, preview)) ?? parseReplies(text).replies
           : room === undefined ? [] : rt.groupRows(room.id, range.from, range.to, range.anchor)
         const callId = typeof message?.toolCallId === 'string' && message.toolCallId !== '' ? message.toolCallId : undefined
-        for (const { reply, index, texts, files, time, duration, claims, changes } of stackReplies(replies)) {
+        for (const { reply, index, texts, files, time, duration, claims, changes, mentionRefsByText, mentionTimesByText } of stackReplies(replies)) {
           // Reply rows take the reply's own time, and no seq: several rows share
           // the result event's seq, which the chat keys a post's anchor by.
           const item = { time: time ?? reply.time ?? event.time }
           if (turn !== undefined) item.turn = turn
-          if (reply.kind === 'user') items.push({ kind: 'user', text: reply.text, ...(reply.via ? { via: reply.via } : {}), ...item })
+          if (reply.kind === 'user') items.push({ kind: 'user', text: reply.text, ...(reply.mentionRefs === undefined ? {} : { mentionRefs: reply.mentionRefs }), ...(reply.via ? { via: reply.via } : {}), ...item })
           else if (reply.kind === undefined) {
             const messageId = Number.isInteger(reply.roomSeq) ? `line:${reply.roomSeq}` : undefined
             items.push({
@@ -4438,6 +4463,8 @@ export function install(rt) {
               botId: reply.botId ?? null,
               name: reply.name ?? null,
               texts,
+              ...(mentionTimesByText.length > 1 ? { mentionTimesByText } : {}),
+              ...(mentionRefsByText === undefined ? {} : { mentionRefsByText }),
               ...(files.length > 0 ? { presented: files } : {}),
               ...(claims === undefined ? {} : { claims }),
               ...(changes === undefined ? {} : { changes }),
@@ -4469,7 +4496,8 @@ export function install(rt) {
           .map(block => ({ attachmentId: block.attachment.attachmentId, name: block.attachment.name, bytes: block.attachment.bytes }))
         const images = content.filter(block => block?.type === 'image').length
         const via = viaOf(source)
-        stamp(event, { kind: 'user', text: textOf(content), ...(images > 0 ? { images } : {}), ...(imageRefs.length > 0 ? { imageRefs } : {}), ...(fileRefs.length > 0 ? { fileRefs } : {}), ...(via ? { via } : {}), time: event.time })
+        const mentionRefs = rt.sessionMentionRefs?.(partId, event.seq)
+        stamp(event, { kind: 'user', text: textOf(content), ...(mentionRefs === undefined ? {} : { mentionRefs }), ...(images > 0 ? { images } : {}), ...(imageRefs.length > 0 ? { imageRefs } : {}), ...(fileRefs.length > 0 ? { fileRefs } : {}), ...(via ? { via } : {}), time: event.time })
       } else if (source?.kind === REPLY_KIND) {
         const text = textOf(event.data.content)
         const reply = readReply(text)
@@ -4483,6 +4511,7 @@ export function install(rt) {
         const content = Array.isArray(event.data.content) ? event.data.content : []
         const file = source.length === undefined ? undefined : content.find(block => block?.type === 'file')?.attachment
         const presented = presentedFiles(source.presented)
+        const mentionRefs = rt.sessionMentionRefs?.(partId, event.seq)
         stamp(event, {
           kind: 'post',
           botId: source.senderSessionId ?? null,
@@ -4491,7 +4520,8 @@ export function install(rt) {
           ...(source.claims === undefined ? {} : { claims: source.claims }),
           ...(source.changes === undefined ? {} : { changes: source.changes }),
           text: textOf(content).replace(/^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, ''),
-          ...(file ? { file, length: source.length } : {}),
+          ...(mentionRefs === undefined ? {} : { mentionRefs }),
+          ...(file ? { file, length: source.length, ...(source.wholePostMentionRefs === undefined ? {} : { wholePostMentionRefs: source.wholePostMentionRefs }) } : {}),
           ...(presented.length > 0 ? { presented } : {}),
           time: event.time,
         })
@@ -4955,7 +4985,7 @@ export function install(rt) {
       sessionId = await rt.createSession(`${bot.name} · ${task.title}`, { dir, bot })
     }
     const sourceAgent = ctx.get('agents')?.get(fromSessionId)
-    const picked = await freshRoute(bot, sourceAgent?.session)
+    const picked = await freshRoute(bot, sourceAgent?.session, sessionId, dir)
     if (picked !== undefined) await selectRoute({ name: bot.name }, sessionId, picked)
     await rt.applyPermission(bot, sessionId, room)
       .catch(error => rt.warn('ds-bot: permission for task %s of %s not applied: %s', task.id, bot.name, error))
@@ -5038,7 +5068,7 @@ export function install(rt) {
       noteDefaultPresetPending(bot, sessionId)
     }
     await rt.save()
-    const now = await freshRoute(bot, sourceAgent?.session)
+    const now = await freshRoute(bot, sourceAgent?.session, sessionId, dir)
     if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) {
       await selectRoute({ name: bot.name }, sessionId, now)
     }
@@ -5071,7 +5101,7 @@ export function install(rt) {
     if (sessionId === undefined) {
       sessionId = await rt.createSession(bot.name, { dir, bot })
     }
-    const picked = await freshRoute(bot, sourceAgent?.session)
+    const picked = await freshRoute(bot, sourceAgent?.session, sessionId, dir)
     if (picked !== undefined) await selectRoute({ name: bot.name }, sessionId, picked)
     await rt.applyPermission(bot, sessionId, undefined)
       .catch(error => rt.warn('ds-bot: permission for foreground part of %s not applied: %s', bot.name, error))
@@ -5081,7 +5111,7 @@ export function install(rt) {
       throw Object.assign(new Error('Bot no longer exists'), { code: 'bot/not-found' })
     }
     const syncRoute = async () => {
-      const now = await freshRoute(bot, sourceAgent?.session)
+      const now = await freshRoute(bot, sourceAgent?.session, sessionId, dir)
       if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) {
         await selectRoute({ name: bot.name }, sessionId, now)
       }
@@ -5224,7 +5254,7 @@ export function install(rt) {
       const dir = rt.workDirOf({ botId: bot.id })
       const presetAtCreation = bot.agentPreset
       const freshId = await rt.createSession(bot.name, { dir, bot })
-      const picked = await freshRoute(bot, undefined)
+      const picked = await freshRoute(bot, undefined, freshId, dir)
       if (picked !== undefined) await selectRoute({ name: bot.name }, freshId, picked)
       await rt.applyPermission(bot, freshId, undefined)
         .catch(error => rt.warn('ds-bot: permission for the new part of %s not applied: %s', bot.name, error))
@@ -5284,7 +5314,7 @@ export function install(rt) {
       // registered then, and the sync recorded it as applied; this part was not one of them
       // yet, so the route picked at the top may be the old one. Read it again now that the
       // part is the Bot's, as the switch does.
-      const now = await freshRoute(bot, undefined)
+      const now = await freshRoute(bot, undefined, freshId, dir)
       if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) {
         await selectRoute({ name: bot.name }, freshId, now)
       }

@@ -136,10 +136,11 @@ const roomMessageId = (roomSeq, exchangeId) => Number.isInteger(roomSeq)
 function replyItem(reply, id, extra = {}) {
   const who = { ...(reply.botId ? { botId: reply.botId } : {}), ...(reply.name ? { name: reply.name } : {}), ...(reply.color ? { color: reply.color } : {}) }
   const time = Number.isFinite(reply.time) ? reply.time : null
-  if (reply.kind === 'user') return { id, kind: 'user', text: String(reply.text ?? ''), time, ...extra }
+  const mentions = reply.mentionRefs === undefined ? {} : { mentionRefs: reply.mentionRefs }
+  if (reply.kind === 'user') return { id, kind: 'user', text: String(reply.text ?? ''), time, ...mentions, ...extra }
   if (reply.kind === undefined) {
     const files = presentedFileRefs(reply.presented)
-    return { id, kind: 'bot', ...who, text: String(reply.text ?? ''), time, ...roomMessageId(reply.roomSeq), ...(Number.isFinite(reply.duration) ? { duration: reply.duration } : {}), ...(reply.claims ? { claims: reply.claims } : {}), ...(reply.changes ? { changes: reply.changes } : {}), ...(files.length > 0 ? { files } : {}), ...extra }
+    return { id, kind: 'bot', ...who, text: String(reply.text ?? ''), time, ...mentions, ...roomMessageId(reply.roomSeq), ...(Number.isFinite(reply.duration) ? { duration: reply.duration } : {}), ...(reply.claims ? { claims: reply.claims } : {}), ...(reply.changes ? { changes: reply.changes } : {}), ...(files.length > 0 ? { files } : {}), ...extra }
   }
   if (!ROUND_EVENTS.has(reply.kind)) return undefined
   return {
@@ -154,7 +155,7 @@ function replyItem(reply, id, extra = {}) {
 // user's messages, Bots' posts from outside the group, and one group_relay call per
 // round. A round's result names where its rows are in the group's book of the ledger
 // (`rowsOf` reads them); one from before the ledger lists the replies itself.
-export function roomItems(events, rowsOf = () => [], seedTurn) {
+export function roomItems(events, rowsOf = () => [], seedTurn, mentionRefsOf = () => undefined) {
   const items = []
   const relays = new Map()
   let turn = seedTurn
@@ -166,6 +167,8 @@ export function roomItems(events, rowsOf = () => [], seedTurn) {
     if (event.type === 'user/message') {
       const source = event.data?.source
       const content = Array.isArray(event.data?.content) ? event.data.content : []
+      const mentionRefs = mentionRefsOf(seq)
+      const mentions = mentionRefs === undefined ? {} : { mentionRefs }
       if (source?.kind === 'user') {
         const imageBlocks = content.filter(block => block?.type === 'image' && block.attachment !== undefined)
         const imageRefs = imageBlocks.map(block => ({ attachmentId: block.attachment.attachmentId, mime: mediaOf(block.attachment), name: block.attachment.name }))
@@ -173,6 +176,7 @@ export function roomItems(events, rowsOf = () => [], seedTurn) {
         const fileRefs = fileBlocks.map(block => ({ attachmentId: block.attachment.attachmentId, name: block.attachment.name, bytes: block.attachment.bytes }))
         items.push({
           id: `${seq}`, kind: 'user', text: textOf(content),
+          ...mentions,
           ...(imageBlocks.length > 0 ? { images: imageBlocks.length, imageRefs } : {}),
           ...(fileBlocks.length > 0 ? { fileRefs } : {}),
           time: event.time ?? null,
@@ -189,10 +193,16 @@ export function roomItems(events, rowsOf = () => [], seedTurn) {
         items.push({
           id: `${seq}`, kind: 'bot', botId: source.senderSessionId ?? null, name: source.senderName ?? null,
           text: textOf(content).replace(POST_HEADER, ''), time: event.time ?? null,
+          ...mentions,
           ...roomMessageId(undefined, source.exchangeId),
           ...(source.claims ? { claims: source.claims } : {}),
           ...(source.changes ? { changes: source.changes } : {}),
-          ...(file ? { whole: { length: source.length, file } } : {}),
+          ...(file ? {
+            whole: {
+              length: source.length, file,
+              ...(source.wholePostMentionRefs === undefined ? {} : { mentionRefs: source.wholePostMentionRefs }),
+            },
+          } : {}),
           ...(files.length > 0 ? { files } : {}),
           ...anchor,
         })
@@ -497,7 +507,7 @@ export function install(rt) {
             const { items: deltaItems, open: deltaOpen } = roomItems(newEvents, (range) => {
               if (Number.isInteger(range?.from) && range.from < minNewRoundFrom) minNewRoundFrom = range.from
               return rt.groupRows?.(room.id, range.from, range.to, range.anchor) ?? []
-            }, turnAt(newEvents))
+            }, turnAt(newEvents), seq => rt.sessionMentionRefs?.(part.sessionId, seq))
             stampPartSession(deltaItems)
             const splicedCalls = new Set()
             for (const { callId, at } of deltaOpen.reverse()) {
@@ -534,7 +544,7 @@ export function install(rt) {
       maxMessages: ROOM_PAGE,
     }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
     const events = page.records.map(record => record.event)
-    const { items, open } = roomItems(events, range => rt.groupRows?.(room.id, range.from, range.to, range.anchor) ?? [], turnAt(events))
+    const { items, open } = roomItems(events, range => rt.groupRows?.(room.id, range.from, range.to, range.anchor) ?? [], turnAt(events), seq => rt.sessionMentionRefs?.(part.sessionId, seq))
     stampPartSession(items)
     if (body.steps === true) await rt.applySteps?.(items, events, part.sessionId, { atTip: !Number.isInteger(cursor?.beforeSeq) && index === parts.length - 1 })
     // The newest page shows what the running round has said so far, where its call sits.
