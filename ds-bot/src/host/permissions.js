@@ -108,29 +108,47 @@ export function install(rt) {
       return !room || (!room.permission && roomRequests.get(room) === groupRequests.get(id))
     }
     if (prepareOnly) {
-      const ready = []
+      const ready = new Map()
+      const sessionKinds = () => {
+        const sessions = new Map(own().map(id => [id, false]))
+        for (const id of groupSessions()) if (!sessions.has(id) && groupFollows(id)) sessions.set(id, true)
+        return sessions
+      }
       const prepare = async (id, group) => {
-        const pick = () => request.seq === mine && (!group || groupFollows(id)) ? wanted : undefined
-        ready.push({ id, group, pick, write: await preparePreset(id, pick, true) })
+        let write
+        try {
+          write = await preparePreset(id, wanted)
+        } catch (error) {
+          if (!group) throw error
+          rt.warn('ds-bot: permission for %s in a group not applied: %s', bot.name, error)
+        }
+        ready.set(id, { id, group, write })
       }
-      const warnFail = error => rt.warn('ds-bot: permission for %s in a group not applied: %s', bot.name, error)
-      for (const id of own()) await prepare(id, false)
-      for (const id of groupSessions()) {
-        if (groupFollows(id)) await prepare(id, true).catch(warnFail)
-      }
-      return () => {
+      const checkRequest = () => {
         if (request.seq !== mine) throw new Error('The permission changed while editing the Bot. Try again.')
+      }
+      const refresh = async () => {
+        checkRequest()
+        for (const [id, group] of sessionKinds()) {
+          if (ready.get(id)?.group !== group) await prepare(id, group)
+        }
+      }
+      const apply = () => {
+        checkRequest()
+        const current = sessionKinds()
+        if ([...current].some(([id, group]) => ready.get(id)?.group !== group)) return undefined
         const applied = []
         const fallback = request.applied ?? presets().catalog().defaultPreset
         try {
-          for (const entry of ready) {
-            if (entry.pick() === undefined) continue
+          for (const id of current.keys()) {
+            const entry = ready.get(id)
+            if (entry.write === undefined) continue
             applied.push(entry)
             try {
               entry.write(wanted, false)
             } catch (error) {
               if (!entry.group) throw error
-              warnFail(error)
+              rt.warn('ds-bot: permission for %s in a group not applied: %s', bot.name, error)
               applied.pop()
             }
           }
@@ -148,7 +166,15 @@ export function install(rt) {
         cancelReviews()
         bot.permission = wanted
         request.applied = wanted
+        return Promise.all([...current.keys()].map(async id => {
+          try {
+            await rt.closeLocalAgentSession?.(id, 'the permission mode changed')
+          } catch (error) {
+            rt.warn('ds-bot: local Session for %s not restarted: %s', bot.name, error)
+          }
+        }))
       }
+      return { refresh, apply }
     }
     // The preset is written before its first await: a request still being applied
     // then reads the one asked for last.

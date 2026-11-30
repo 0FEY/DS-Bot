@@ -784,22 +784,26 @@ export function install(rt) {
     }
     checkName()
     let renamedSession
+    let permissionRestarts
     try {
       if (nextName !== undefined) {
         const agent = await rt.resolveAgent(rt.chatOf(id))
         await ctx.sessionTitle.rename(agent.session, nextName)
         renamedSession = agent.session
       }
-      const setPermission = patch.permission === undefined ? undefined : await rt.prepareBotPermission(bot, patch.permission)
-      const verifyPrivacy = moving || extraDirs !== undefined || flag !== undefined ? await checkPrivacy(true) : undefined
-      if (liveBot(id) !== bot) throw new Error('Unknown Bot')
-      checkAccess()
-      checkName()
-      if ((patch.section !== undefined || patch.sectionId !== undefined) && id !== state.mainBotIds[0]) {
-        resolveSectionInput({ section: patch.section, sectionId: patch.sectionId }, { allowCreate: false })
-      }
-      verifyPrivacy?.()
-      setPermission?.()
+      const permission = patch.permission === undefined ? undefined : await rt.prepareBotPermission(bot, patch.permission)
+      do {
+        if (permission !== undefined) await permission.refresh()
+        const verifyPrivacy = moving || extraDirs !== undefined || flag !== undefined ? await checkPrivacy(true) : undefined
+        if (liveBot(id) !== bot) throw new Error('Unknown Bot')
+        checkAccess()
+        checkName()
+        if ((patch.section !== undefined || patch.sectionId !== undefined) && id !== state.mainBotIds[0]) {
+          resolveSectionInput({ section: patch.section, sectionId: patch.sectionId }, { allowCreate: false })
+        }
+        verifyPrivacy?.()
+        permissionRestarts = permission?.apply()
+      } while (permission !== undefined && permissionRestarts === undefined)
     } catch (error) {
       if (renamedSession !== undefined && liveBot(id)) {
         try {
@@ -880,6 +884,7 @@ export function install(rt) {
     }
     const renamedRooms = nextName === undefined ? [] : [...updateMemberNames(Object.values(state.rooms).filter(room => room.members.includes(id)))]
     await rt.save()
+    if (permissionRestarts !== undefined) await permissionRestarts
     for (const room of renamedRooms) await retitleRoom(room)
     // The system prompt reads the live profile every turn, but a Session with
     // several rounds behind it follows the old kickoff's pull until a message

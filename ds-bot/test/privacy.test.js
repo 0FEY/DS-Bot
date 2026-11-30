@@ -350,7 +350,7 @@ for (const available of [true, false]) test('update_bot checks live privacy afte
 
 test('a rejected Bot move leaves its permission and other settings unchanged', async (t) => {
   const permissions = []
-  const { rt, diary, state, stop } = await start({
+  const { rt, ctx, diary, state, stop } = await start({
     privateBot: false,
     services: { permissionPresets: {
       resolve: () => {},
@@ -363,10 +363,15 @@ test('a rejected Bot move leaves its permission and other settings unchanged', a
   const before = structuredClone(rt.botOf('b'))
   const started = Promise.withResolvers()
   const resume = Promise.withResolvers()
-  rt.closeLocalAgentSession = async id => {
-    if (id !== 'b') return
-    started.resolve(id)
-    await resume.promise
+  let renamed = false
+  ctx.sessionTitle.rename = async (_session, name) => { renamed = name === 'Editor' }
+  const resolveAgent = rt.resolveAgent
+  rt.resolveAgent = async id => {
+    if (renamed && id === 'b') {
+      started.resolve(id)
+      await resume.promise
+    }
+    return resolveAgent(id)
   }
   const updating = rt.updateBot('b', {
     workDir: diary, permission: 'danger-full-access', name: 'Editor', role: 'Editor', instructions: 'New instructions',
