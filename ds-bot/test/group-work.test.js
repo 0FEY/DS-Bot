@@ -320,6 +320,41 @@ test('delegate_work from a group to one of its members calls it there, as "@Name
   assert.deepEqual([host.agentOf('b').calls, host.agentOf('gc').calls], [[], []])
 })
 
+for (const fastAnswer of [false, true]) test(`a delegated group member asking back wakes the caller without another user message (${fastAnswer ? 'answer before yield' : 'answer after yield'})`, async (t) => {
+  const host = await start(t)
+  host.round('c1', host.say('Please verify the docs.'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: 'Verify the docs.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  assert.match(await host.tool('ask_back', { question: 'Which branch should I check?' }, 'gb'), /Your turn is paused/)
+  const [pending] = rt.needInputWorksFor('a')
+  assert.equal(pending.work.state, 'need_input')
+  const yieldWorker = () => host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded' } })
+  if (!fastAnswer) {
+    yieldWorker()
+    await settle(() => rt.coordDb.getWork(pending.id)?.status === 'waiting')
+  }
+
+  await settle(() => host.agentOf('ga').inbox.nextTurn.length === 1)
+  const ask = host.begin('ga')
+  assert.match(text(ask), /Writer asks before continuing.*\nWhich branch should I check\?/s)
+  assert.equal(ask.source.askWork, pending.id)
+  await host.tool('answer_work', { answer: 'Check dev.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  if (fastAnswer) {
+    assert.equal(host.agentOf('gb').inbox.nextTurn.length, 0)
+    yieldWorker()
+  }
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('gb')), /Check dev\./)
+  host.finish('gb', 'The docs on dev are correct.')
+  await settle(() => rt.coordDb.getWork(pending.id)?.status === 'done')
+  assert.deepEqual([host.agentOf('a').calls, host.agentOf('gc').calls], [[], []])
+})
+
 test('replaying a queued group result after the batch closed cannot wake its caller again', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const host = await start(t)

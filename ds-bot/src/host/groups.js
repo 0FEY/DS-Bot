@@ -852,6 +852,68 @@ export function install(rt) {
   const isCallerWork = work => work?.meta?.kind === CALLER_WORK_KIND
     || (work?.meta?.migratedFrom === 'state.roomBatches' && (work.parentWorkId === null || work.parentWorkId === undefined))
 
+  const roomClarification = (workId, kind) => writableDb()?.listInbox(workId, { unreadOnly: true, includeNotes: false, limit: Infinity })
+    .find(message => message.kind === kind)
+
+  async function wakeRoomClarification(workId, kind, message) {
+    const handle = writableDb()
+    const work = workId === undefined ? undefined : handle?.getWork(workId)
+    if (work?.originKind !== 'group' || (!isCallWork(work) && !isCallerWork(work))) return false
+    const room = rt.roomOf(work.roomId)
+    const member = rt.botOf(work.botId)
+    if (room === undefined || member === undefined || !room.members.includes(member.id)
+      || TERMINAL_STATUSES.has(work.status) || isHeldRoomStatus(work.status)) return true
+    if (kind === 'answer' && work.status === 'running') return true
+    message ??= roomClarification(workId, kind)
+    if (message === undefined) return true
+    const { payload, seq } = message
+    const role = kind === 'ask' ? 'ask_back' : 'answer'
+    const exchangeId = `room-clarification:${workId}:${seq}`
+    let attemptedAnswer = false
+    try {
+      const session = await groupSessionFor(room, member)
+      if (session === undefined) return true
+      const latest = handle.getWork(workId)
+      if (latest === undefined || TERMINAL_STATUSES.has(latest.status) || isHeldRoomStatus(latest.status)) return true
+      if (kind === 'ask') {
+        const waits = handle.listWaits({ workId: payload.askWork, kind: 'ask', status: 'open' })
+        if (!waits.some(wait => wait.waitId === message.waitId)) return true
+      } else {
+        if (latest.status === 'running' || handle.listWaits({ workId, status: 'open' }).some(wait => wait.required)) return true
+        handle.recordDirectDeliveryAttempt({ workId, idempotencyKey: exchangeId, sessionId: session.id })
+        attemptedAnswer = true
+      }
+      await rt.deliver({
+        fromId: message.senderBotId,
+        toId: member.id,
+        sessionId: session.id,
+        roomId: room.id,
+        role,
+        exchangeId,
+        recordExchange: false,
+        text: payload.text,
+        files: payload.files,
+        work: workId,
+        workRef: payload.workRef,
+        askWork: payload.askWork,
+        coordWorkId: workId,
+        coordExactSeq: seq,
+      })
+    } catch (error) {
+      if (attemptedAnswer && !error?.delivered) handle.parkWaiting(workId)
+      rt.warn('ds-bot: group clarification for %s failed: %s', member.name, error)
+    }
+    return true
+  }
+  rt.wakeRoomClarification = wakeRoomClarification
+
+  function resumeRoomClarificationAnswer(workId) {
+    const answer = roomClarification(workId, 'answer')
+    if (answer === undefined) return undefined
+    writableDb().parkWaiting(workId)
+    return wakeRoomClarification(workId, 'answer', answer)
+  }
+
   // Stable chain anchor per room so consecutive Bot-to-Bot delegation rounds between user
   // messages share one `root_work_id` for stagnation tracking (never enters `ready`/`running`).
   const ensureRoomChainWork = (handle, room, fallbackBotId) => {
@@ -3290,9 +3352,12 @@ export function install(rt) {
         const persisted = handle?.getWork(slot.workId)
         if (persisted && !isHeldRoomStatus(persisted.status) && !TERMINAL_STATUSES.has(persisted.status)) {
           const pendingChildren = hasPendingChildWork(slot.workId) || handle.listWaits({ workId: slot.workId, status: 'open' }).length > 0
+          const answer = pendingChildren ? undefined : resumeRoomClarificationAnswer(slot.workId)
           const alreadyQueuedResume = round.slots.some(s => s !== slot && s.id === member.id && s.status === 'waiting' && s.workId === slot.workId && s.resumedUpstream === true)
           const unreadResults = (pendingChildren || alreadyQueuedResume) ? [] : unreadChildResultsOf(slot.workId)
-          if (pendingChildren || alreadyQueuedResume) {
+          if (answer !== undefined) {
+            await answer
+          } else if (pendingChildren || alreadyQueuedResume) {
             // The delegating turn has ENDED and the work is parked on its pending
             // obligations: only now may a relay that resolves to nothing release it —
             // see `releaseOrphanedCallerWork`.
@@ -4413,6 +4478,11 @@ export function install(rt) {
           handle.parkWaiting(workId)
           return
         }
+        const answer = resumeRoomClarificationAnswer(workId)
+        if (answer !== undefined) {
+          await answer
+          return
+        }
         const unreadAfterProgress = unreadChildResultsOf(workId)
         if (unreadAfterProgress.length > 0) {
           await resumeParentWithUnreadResults(room, member, latestAfterProgress, { unreadResults: unreadAfterProgress })
@@ -4440,6 +4510,11 @@ export function install(rt) {
       const pendingNow = workId !== undefined
         && (hasPendingChildWork(workId) || (handle?.listWaits({ workId, status: 'open' }).length ?? 0) > 0)
       const unreadNow = (workId !== undefined && !pendingNow) ? unreadChildResultsOf(workId) : []
+      const answer = work !== undefined && !pendingNow ? resumeRoomClarificationAnswer(workId) : undefined
+      if (answer !== undefined) {
+        await answer
+        return
+      }
       if (work !== undefined && (pendingNow || unreadNow.length > 0)) {
         let parkedSeq
         if (!isPass(text) || hasFiles) {
