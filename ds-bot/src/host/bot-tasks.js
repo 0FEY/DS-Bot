@@ -3122,6 +3122,7 @@ export function install(rt) {
                 workspaceDir: task.workDir,
                 apiMeta: { taskId: task.id, origin },
               })
+              if (Number.isInteger(runningTurn)) rt.coordDb.recordActiveTurn(movedWorkId, runningTurn)
             }
           })
         } catch (error) {
