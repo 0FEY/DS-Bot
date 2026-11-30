@@ -3710,6 +3710,10 @@ export function install(rt) {
       rt.roomRelayDiscarded?.(src, agent?.id ?? agent?.session?.id)
       return
     }
+    if (src?.kind === SOURCE_KIND && src.role === 'room' && typeof src.exchangeId === 'string' && src.exchangeId !== '' && !rt.isMovingInboxMessage?.(message.id)) {
+      rt.finishLateRoomExchange?.(src.exchangeId)
+      return
+    }
     if (src?.kind !== 'user' || movingHandoffInputs.has(message.id)
       || rt.isMovingInboxMessage?.(message.id) || !Array.isArray(state.pendingHandoffInputs)) return
     const owner = transferOwnerKey(logicalOwnerOf(agent?.id ?? agent?.session?.id))
