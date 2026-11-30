@@ -65,6 +65,8 @@ function matchText(text, lists) {
  * Resolves a canonical logo id from provider/model metadata.
  * - prefer: 'provider' (default) checks provider fields first (Settings -> Providers).
  * - prefer: 'model' checks model family first, then falls back to provider (Usage).
+ * @param {{ provider?: string, providerName?: string, model?: string, name?: string, prefer?: 'provider' | 'model' }} [info]
+ * @returns {string | null}
  */
 export function matchProviderId({ provider, providerName, model, name, prefer = 'provider' } = {}) {
   const providerText = [provider, providerName].filter(Boolean).join(' ')
@@ -1413,9 +1415,15 @@ const RAW_MARKS = {
 export const PROVIDER_LOGO_IDS = Object.freeze(Object.keys(RAW_MARKS))
 
 /**
- * Returns the resolved render specification for a canonical logo id:
- * - { kind: 'svg', viewBox, nodes }
- * - { kind: 'image', src, invertDark, rounded }
+ * @typedef {{ kind: 'svg', viewBox: string, nodes: Array<any> }} SvgLogoSpec
+ * @typedef {{ kind: 'image', src: string, darkSrc?: string, invertDark?: boolean, rounded?: boolean }} ImageLogoSpec
+ * @typedef {SvgLogoSpec | ImageLogoSpec} ProviderLogoSpec
+ */
+
+/**
+ * Returns the resolved render specification for a canonical logo id.
+ * @param {string} id
+ * @returns {ProviderLogoSpec | null}
  */
 export function providerLogoSpec(id) {
   const entry = RAW_MARKS[id]
@@ -1430,7 +1438,7 @@ export function providerLogoSpec(id) {
     if (!src) return null
     return { kind: 'image', src, invertDark: false, rounded: entry.rounded === true }
   }
-  return entry
+  return /** @type {ProviderLogoSpec} */ (entry)
 }
 
 const XML_ATTR = {
@@ -1464,6 +1472,9 @@ function nodeToXml(node, ink, prefix) {
 
 /**
  * Serializes a vector provider mark into standalone SVG XML (for React Native SvgXml).
+ * @param {string} id
+ * @param {{ ink?: string, prefix?: string }} [options]
+ * @returns {string | null}
  */
 export function providerSvgXml(id, { ink = '#141414', prefix = '' } = {}) {
   const spec = providerLogoSpec(id)

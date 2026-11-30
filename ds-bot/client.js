@@ -68966,7 +68966,10 @@ function providerLogoSpec(id) {
     if (!src) return null;
     return { kind: "image", src, invertDark: false, rounded: entry.rounded === true };
   }
-  return entry;
+  return (
+    /** @type {ProviderLogoSpec} */
+    entry
+  );
 }
 var XML_ATTR = {
   fillRule: "fill-rule",
