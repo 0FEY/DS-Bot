@@ -23,9 +23,10 @@ const entryCode = `
   export { gfm as dshGfm } from 'micromark-extension-gfm'
   export { math as dshMath } from 'micromark-extension-math'
   export { cjkFriendlyStrong as dshCjkFriendlyStrong } from '@deepseek-ai/dsh-client-ui-primitives/src/markdown/cjkFriendlyStrong.ts'
-  export { parseFileTarget, parseLocalFileHref, isInlineCodeFilePath, extractUserFileRefs, matchFileMention } from './ui/src/file-references.js'
+  export { parseFileTarget, parseLocalFileHref, isInlineCodeFilePath, extractUserFileRefs, extractProseFileRefs, matchFileMention } from './ui/src/file-references.js'
   export { UserMessageText, tokenizeUserText, copyableUserText } from './ui/src/user-text.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
+  export { adaptRoomItem } from './ui/src/chat-transcript.js'
   export { buildSessionRows } from './ui/src/session-transcript.js'
   export { feedbackErrorMessage } from './ui/src/classic-feedback.js'
   export { FilePreview } from './ui/src/file-preview.js'
@@ -151,10 +152,12 @@ const {
   parseLocalFileHref,
   isInlineCodeFilePath,
   extractUserFileRefs,
+  extractProseFileRefs,
   matchFileMention,
   UserMessageText,
   copyableUserText,
   SessionTranscript,
+  adaptRoomItem,
   buildSessionRows,
   feedbackErrorMessage,
   FilePreview,
@@ -192,6 +195,35 @@ const reactProps = (el) => {
 }
 const clickEl = el => reactProps(el).onClick?.({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el })
 const submitForm = el => reactProps(el).onSubmit?.({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el })
+
+test('expanding a desktop group post links an attachment-only mention under the Bot’s current name', async () => {
+  const chief = { id: 'chief', name: 'Chief' }
+  const editor = { id: 'writer', name: 'Editor' }
+  const room = { id: 'room', members: [chief.id, editor.id] }
+  const file = { attachmentId: 'long-post', name: 'Post.txt' }
+  const prefix = 'x'.repeat(2048) + '\n'
+  const text = prefix + '@Writer check this'
+  const row = adaptRoomItem({
+    id: '2', kind: 'bot', botId: chief.id, name: chief.name,
+    text: `[A long message: ${text.length} characters.]\n${prefix.slice(0, 1000)}…`,
+    mentionRefs: [],
+    whole: { file, length: text.length, mentionRefs: [{ start: prefix.length, end: prefix.length + 7, botId: editor.id }] },
+  })
+  const view = mountDom(React.createElement(ChatRows, {
+    items: [row], sessionId: room.id,
+    roster: { bots: [chief, editor], byId: { chief, writer: editor }, roomsById: { room }, prefs: {} },
+    actions: { fileText: async () => ({ text, whole: true }) },
+  }))
+  try {
+    assert.equal(view.host.querySelector('[href="https://bots.local/writer"]'), null)
+    const show = findBtn(view.host, el => el.textContent.startsWith('Show all'))
+    assert.ok(show)
+    await React.act(async () => { clickEl(show) })
+    assert.equal(view.host.querySelector('[href="https://bots.local/writer"]')?.textContent, 'Editor')
+  } finally {
+    view.unmount()
+  }
+})
 
 test('primitives exports projectUserText, FileTypeIcon, and JsonBlock to prevent Vite warnings', () => {
   assert.equal(projectUserText, undefined)
@@ -373,6 +405,56 @@ test('folded user messages, URL credentials, group chats, and earlier parts neve
     pluginGroupView.unmount()
   }
 
+  const renamedGroupView = mountDom(React.createElement(ChatRows, {
+    items: [{ kind: 'user', text: '@Chief inspect this', time: 1000 }],
+    sessionId: 'r1',
+    roster,
+    actions,
+    renderUserText: ({ text, time }) => React.createElement(UserMessageText, {
+      text,
+      time,
+      bots: [
+        { id: 'b1', name: 'Editor', mentionNames: [{ name: 'Chief', until: 2000 }] },
+        { id: 'b2', name: 'Chief', createdAt: 3000 },
+      ],
+      onOpenBot: id => groupBots.push(id),
+    }),
+  }))
+  try {
+    const mentionBtn = renamedGroupView.host.querySelector('.bt-umention')
+    assert.equal(mentionBtn?.getAttribute('title'), '@Editor')
+    assert.equal(mentionBtn?.lastChild?.textContent, 'Editor')
+    await React.act(async () => { clickEl(mentionBtn) })
+    assert.deepEqual(plain(groupBots.splice(0)), ['b1'])
+  } finally {
+    renamedGroupView.unmount()
+  }
+
+  const storedMentionView = mountDom(React.createElement(ChatRows, {
+    items: [{ kind: 'user', text: '@Chief inspect this', time: 1000, mentionRefs: [{ start: 0, end: 6, botId: 'b1' }] }],
+    sessionId: 'r1',
+    roster,
+    actions,
+    renderUserText: ({ text, time, mentionRefs }) => React.createElement(UserMessageText, {
+      text,
+      time,
+      mentionRefs,
+      bots: [
+        { id: 'b1', name: 'Editor', mentionNames: [{ name: 'Chief', until: 1000 }] },
+        { id: 'b2', name: 'Chief', createdAt: 1000 },
+      ],
+      onOpenBot: id => groupBots.push(id),
+    }),
+  }))
+  try {
+    const mention = storedMentionView.host.querySelector('.bt-umention')
+    assert.equal(mention?.getAttribute('title'), '@Editor')
+    await React.act(async () => { clickEl(mention) })
+    assert.deepEqual(plain(groupBots.splice(0)), ['b1'])
+  } finally {
+    storedMentionView.unmount()
+  }
+
   const ownGroupView = mountDom(React.createElement(ChatRows, {
     items: [{ kind: 'user', text: `@Chief inspect @README.md:42 with ${sk}`, time: 1000 }],
     sessionId: 'r1',
@@ -451,6 +533,79 @@ test('file and folder references parse cleanly with no false positives and open 
     ['src/app.js', 10, false],
     ['./folder', null, true],
   ])
+
+  // Full-width CJK punctuation ends an unquoted path; quoted `@"..."` keeps it.
+  for (const extract of [extractUserFileRefs, extractProseFileRefs]) {
+    for (const [text, path] of [
+      ['请先阅读 /tmp/demo-config.md，再核对端口配置。', '/tmp/demo-config.md'],
+      ['请检查 ./config/app.yaml、再核对端口。', './config/app.yaml'],
+      ['请看 /tmp/demo-config.md；然后重启服务。', '/tmp/demo-config.md'],
+      ['请看 /tmp/demo-config.md（最新版）。', '/tmp/demo-config.md'],
+      ['打开 C:\\repo\\notes.md：第二节', 'C:/repo/notes.md'],
+      ['请先阅读 /tmp/demo-config.md， 再核对端口配置。', '/tmp/demo-config.md'],
+    ]) {
+      assert.deepEqual(plain(extract(text).map(r => r.target.path)), [path], text)
+    }
+  }
+  assert.deepEqual(plain(extractUserFileRefs('看 @docs/spec.md，然后改。').map(r => r.target.path)), ['docs/spec.md'])
+  assert.deepEqual(plain(extractUserFileRefs('请检查 @"/tmp/my，config.md" 文件。').map(r => r.target.path)), ['/tmp/my，config.md'])
+  // URLs keep dev's token boundaries: CJK punctuation or an apostrophe inside or after one never starts a chip mid-URL.
+  for (const [text, userPaths, prosePaths] of [
+    ['看 https://example.com/a，docs/usage.md 也改', [], []],
+    ['见 https://example.com/x，/tmp/a/b.md', [], []],
+    ["看 https://example.com/team'更新/assets，docs/usage.md", [], []],
+    ['看 https://example.com/路径，测试/x，./a.md', [], []],
+    ['看 "https://example.com/a"，@"/tmp/a.md"', ['/tmp/a.md'], []],
+    ["看 'https://example.com/a'，./a.md", ['./a.md'], ['./a.md']],
+    ['见 `https://example.com/a`，/tmp/a.md', ['/tmp/a.md'], ['/tmp/a.md']],
+    ['看（https://example.com/a）。', [], []],
+    ['看 https://example.com/a docs/usage.md', ['docs/usage.md'], ['docs/usage.md']],
+    ["看 https://example.com/team'@file.md，notes", [], []],
+    ['看 //example.com/a，docs/usage.md', [], []],
+    ['看，//example.com/a，docs/usage.md', [], []],
+    ['请看、//example.com/a，docs/usage.md', [], []],
+    // A token holding `//` keeps the old boundaries, like dev.
+    ['/tmp//example.com/a，docs/usage.md', ['/tmp//example.com/a，docs/usage.md'], ['/tmp//example.com/a，docs/usage.md']],
+    ['看 ./项目//config.d/app.yaml，然后重启', ['./项目//config.d/app.yaml，然后重启'], ['./项目//config.d/app.yaml，然后重启']],
+    ['看 api/v1,//example.com/a，docs/usage.md', [], []],
+    ['看 src/a.js,//example.com/a，docs/usage.md', ['src/a.js'], ['src/a.js']],
+    ['看//example.com/a，docs/usage.md', [], []],
+    ['看 src/a.js（//example.com/a，docs/usage.md）', ['src/a.js'], ['src/a.js']],
+    ['看 //localhost/a，docs/usage.md', [], []],
+    ['看 //[::1]/a，docs/usage.md', [], []],
+    ['看 ///example.com/a，docs/usage.md', [], []],
+    ['看 ////example.com/a，docs/usage.md', [], []],
+    ['看 ./x(///example.com/a，docs/usage.md)', ['./x(///example.com/a，docs/usage.md)'], ['./x(///example.com/a，docs/usage.md)']],
+    ['看 //例子.test/a，docs/usage.md', [], []],
+    ['看 ./x(//[::1]/a，docs/usage.md)', ['./x(//[::1]/a，docs/usage.md)'], ['./x(//[::1]/a，docs/usage.md)']],
+    ["[x](https://example.com/(team)'@file.md，notes)", [], []],
+    ["看 [x](https://example.com/a\\)'@file.md，notes)", [], []],
+    ["看 https:/example.com/(a)'@file.md，notes", [], []],
+    ["看 www.example.com/a'@file.md，notes", [], []],
+    ['(/tmp/config.md，然后重启)', ['/tmp/config.md'], ['/tmp/config.md']],
+    ['看 (https://example.com/a，docs/usage.md)', [], []],
+    ['/tmp/a.md、「http:(/」，/health，/tmp/a/b.md', ['/tmp/a.md'], ['/tmp/a.md']],
+    ['看 www.example.com/a，docs/usage.md', ['docs/usage.md'], ['docs/usage.md']],
+    ['看 /tmp/a.md;[x](http:例/《]/;a/b/c.js/)', ['/tmp/a.md;[x](http:例/《]/;a/b/c.js/)'], ['/tmp/a.md;[x](http:例/《]/;a/b/c.js/)']],
+    ['/tmp/x.md，@"/tmp/a.md"', ['/tmp/x.md', '/tmp/a.md'], ['/tmp/x.md', '/tmp/a.md']],
+    ['/tmp/x.md，@"/tmp/a，b.md"', ['/tmp/x.md', '/tmp/a，b.md'], ['/tmp/x.md', '/tmp/a，b.md']],
+    ['/tmp/x.md，然后，@"/tmp/a.md"', ['/tmp/x.md', '/tmp/a.md'], ['/tmp/x.md', '/tmp/a.md']],
+    ['/tmp/c.md、请看@"/tmp/a.md"', ['/tmp/c.md', '/tmp/a.md'], ['/tmp/c.md', '/tmp/a.md']],
+    ['./a，@alice，@"/tmp/a，b.md"', ['./a', '/tmp/a，b.md'], ['./a', '/tmp/a，b.md']],
+    ['./a》@x，@"/tmp/b，c.md"', ['./a', '/tmp/b，c.md'], ['./a', '/tmp/b，c.md']],
+    ['/tmp/a.md，@alice @"/tmp/my dir/c，d.md"', ['/tmp/a.md', '/tmp/my dir/c，d.md'], ['/tmp/a.md']],
+    ['看@"〈@alice\'@"/tmp/a，b.md"', ['/tmp/a，b.md'], ['/tmp/a，b.md']],
+    ["看 //example.com/team'@file.md，notes", [], []],
+    ['看 （https://example.com/a），/tmp/a/b.md', [], []],
+    ['/tmp/a.md，https://example.com/a，docs/usage.md', ['/tmp/a.md'], ['/tmp/a.md']],
+  ]) {
+    assert.deepEqual(plain(extractUserFileRefs(text).map(r => r.target.path)), userPaths, text)
+    assert.deepEqual(plain(extractProseFileRefs(text).map(r => r.target.path)), prosePaths, text)
+  }
+  assert.deepEqual(plain(extractUserFileRefs('看 /tmp/a.md，./b.md').map(r => r.target.path)), ['/tmp/a.md', './b.md'])
+  assert.deepEqual(plain(extractUserFileRefs('调用 /health，/tmp/a/b.md').map(r => r.target.path)), ['/tmp/a/b.md'])
+  assert.deepEqual(plain(extractProseFileRefs('调用 /health，./b.md').map(r => r.target.path)), ['./b.md'])
+  assert.deepEqual(plain(extractUserFileRefs('调用 /health，@"/tmp/my dir/a.md"').map(r => r.target.path)), ['/tmp/my dir/a.md'])
 
   const openedFiles = []
   const revealedFolders = []
