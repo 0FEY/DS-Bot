@@ -728,11 +728,16 @@ export function install(rt) {
     return null
   }
 
-  // Synchronous kill-list evaluation of pre-computed inputs. Matches both the activation
-  // target id and the underlying `dsh:<package>` id so a kill can name either spelling.
+  // Synchronous kill-list evaluation of pre-computed inputs. Matches the activation
+  // target id, its canonical native id when addressed via a `provider:` alias, and
+  // the underlying `dsh:<package>` id so a kill can name any spelling.
   function killHitForInputs(targetId, inputs) {
     if (!inputs || inputs.kind === 'builtin') return null
     const ids = [targetId]
+    if (targetId.startsWith('provider:')) {
+      const canonical = targetId.slice('provider:'.length)
+      if (canonical && nativePlugins.has(canonical)) ids.push(canonical)
+    }
     if (inputs.packageName && `dsh:${inputs.packageName}` !== targetId) ids.push(`dsh:${inputs.packageName}`)
     for (const id of ids) {
       const hit = killListStore.evaluate({ id, version: inputs.version ?? null, contentHash: inputs.contentHash ?? null })

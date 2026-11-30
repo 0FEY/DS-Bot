@@ -2528,3 +2528,54 @@ test('failed update rollback never re-enables a restored oversized bundle revoke
   assert.equal(updated.ok, false)
   assert.equal(bundles.get('rollback-big-pkg').enabled, false, 'failed update rollback must not re-enable a kill-listed oversized bundle')
 })
+
+test('approving a native plugin via provider: alias enforces kill-list rules targeting its canonical native id', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-alias-kill-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const ok = true\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['alias-kill-pkg', { name: 'alias-kill-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'tools:alias-kill', name: 'Alias Kill Tool', kind: 'dsh', install: { packageName: 'alias-kill-pkg', spec: `link:${pkgDir}` } },
+        ],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: [{ id: 'ext:killed-native', reason: 'revoked by canonical native id' }],
+        },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:killed-native',
+    name: 'Killed Native',
+    packageName: 'alias-kill-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await rt.plugins.reconcileAll()
+
+  const approved = await call('plugins-consent', { id: 'provider:ext:killed-native' })
+  assert.equal(approved.ok, false, 'provider: alias approval must enforce kill-list rules for canonical native id')
+  assert.match(approved.error.message, /kill list/i)
+  assert.equal(bundles.get('alias-kill-pkg').enabled, false)
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:killed-native'), null)
+})
