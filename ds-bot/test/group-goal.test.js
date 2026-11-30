@@ -1239,3 +1239,33 @@ test('a goal that parks itself tells the Main Bot instead of going quiet', async
   const told = host.agentOf('a').calls.filter(call => String(call.content?.[0]?.text ?? '').includes('Ship it'))
   assert.ok(told.length > 0, 'the Main Bot hears that the goal parked')
 })
+
+test('a parked goal is reported to the Main Bot exactly once', async (t) => {
+  const host = await start(t)
+  await startGoal(host)
+  const first = host.round('c1', host.say('@Chief go'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  host.finish('ga', 'on it')
+  await settle(() => first() !== undefined)
+  const one = host.round('c2', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 2)
+  host.begin('ga')
+  host.finish('ga', 'waiting')
+  await settle(() => one() !== undefined)
+  const two = host.round('c3', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 3)
+  host.begin('ga')
+  host.finish('ga', 'still waiting')
+  await settle(() => two() !== undefined)
+  assert.equal(goal(host).idle, true)
+  const reported = () => host.agentOf('a').calls.filter(call => String(call.content?.[0]?.text ?? '').includes('is parked, not finished')).length
+  await settle(() => reported() === 1)
+  assert.equal(reported(), 1, 'the park is reported once')
+  // The idle guard is what makes this idempotent: a second drive on a parked goal returns
+  // before it reaches the budget branch again.
+  await host.rt.goalSettled(host.rt.roomOf('r1'))
+  await host.rt.goalSettled(host.rt.roomOf('r1'))
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(reported(), 1, 'driving a parked goal again does not report it twice')
+})
