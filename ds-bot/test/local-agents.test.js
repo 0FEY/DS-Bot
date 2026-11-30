@@ -21,6 +21,7 @@ import { AGENT_BADGES, agentAvatar, badgeOf, isLocalRoute } from '../src/client/
 import { INKS } from '../src/client/inks.js'
 import { install as partsInstall } from '../src/host/parts.js'
 import { install as modelsInstall } from '../src/host/models.js'
+import { install as rosterInstall } from '../src/host/roster.js'
 import { fakeContext } from './fake-ctx.js'
 
 const FIXTURE = name => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url))
@@ -2306,6 +2307,275 @@ test('resolveModel probes a named model before answering, so a saved effort surv
   const plain = await lazy.resolveModel('local-acp-fake', 'default')
   assert.equal(plain.reasoning, undefined)
   assert.equal(lazy.engines.size, 0, 'no CLI starts for the default model card')
+})
+
+test('an OpenCode Bot accepts a cold model and thinking level update without a turn', async (t) => {
+  const adapter = makeAdapter({ acpArgs: ['--opencode-thoughts'] })
+  t.after(() => adapter.dispose())
+  const route = 'local-opencode'
+  const target = `${route}/fake-large`
+  const bot = { id: 'b1', name: 'ProbeBot', model: `${route}/default` }
+  const applied = []
+  const rt = {
+    ctx: { llm: {
+      listModels: provider => adapter.listModels(provider),
+      resolveModelInfo: (provider, model) => adapter.resolveModel(provider, model),
+    } },
+    state: { bots: { b1: bot } },
+    botOf: id => id === bot.id ? bot : undefined,
+    isLocalAgentRef: ref => ref?.startsWith(`${route}/`) === true,
+    localAgentModels: provider => adapter.probeModels(provider),
+    onLocalAgent: () => true,
+    checkPrivacyChange: async () => {},
+    chatOf: () => 's1',
+    save: async () => {},
+  }
+  modelsInstall(rt)
+  rosterInstall(rt)
+  rt.applyModel = async ({ model, effort }) => { applied.push({ model, effort }) }
+
+  await rt.updateBot(bot.id, { model: target, effort: 'high' })
+  assert.deepEqual(applied, [{ model: target, effort: 'high' }])
+  const catalog = await adapter.probeModels(route)
+  assert.deepEqual(catalog.find(entry => entry.id === 'fake-large').reasoning.efforts.map(effort => effort.id), ['low', 'high', 'max'])
+  assert.equal(catalog.find(entry => entry.id === 'fake-small').reasoning, undefined)
+  await assert.rejects(rt.updateBot(bot.id, { model: `${route}/fake-small`, effort: 'high' }), /has no thinking levels/)
+  assert.deepEqual({ model: bot.model, effort: bot.effort }, { model: target, effort: 'high' })
+  assert.equal(adapter.live.size, 0)
+})
+
+test('an OpenCode live catalog still probes levels for unselected models', async (t) => {
+  const adapter = makeAdapter({ acpArgs: ['--opencode-thoughts'] })
+  t.after(() => adapter.dispose())
+  const provider = 'local-opencode'
+  await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider })))
+  const engine = adapter.live.get('s1').engine
+  const peer = engine.peer
+  assert.ok(peer)
+  assert.equal((await adapter.listModels(provider)).find(entry => entry.id === 'fake-large').reasoning, undefined)
+  const model = await adapter.resolveModel(provider, 'fake-large')
+  assert.deepEqual(model.reasoning.efforts.map(effort => effort.id), ['low', 'high', 'max'])
+  assert.equal(engine.peer, peer)
+  assert.equal(engine.sessions.size, 1)
+})
+
+test('the OpenCode picker keeps workspace models from the live catalog', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const adapter = makeAdapter({ cwdFor: async () => cwd, acpArgs: ['--opencode-thoughts', `--opencode-workspace=${cwd}`] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true })
+  })
+  const provider = 'local-opencode'
+  await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider })))
+  assert.ok((await adapter.listModels(provider)).some(model => model.id === 'project/model'))
+  const projectModel = (await adapter.probeModels(provider)).find(model => model.id === 'project/model')
+  assert.ok(projectModel, 'the picker must not replace the workspace catalog with the global catalog')
+  assert.deepEqual(projectModel.reasoning.efforts.map(effort => effort.id), ['low', 'high', 'max'])
+})
+
+test('OpenCode does not reuse unselected model thinking levels in another workspace', async (t) => {
+  const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const adapter = makeAdapter({ cwdFor: async id => id === 's1' ? first : second, acpArgs: ['--opencode-thoughts', `--opencode-workspace=${second}`] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(first, { recursive: true, force: true })
+    rmSync(second, { recursive: true, force: true })
+  })
+  const provider = 'local-opencode'
+  await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider })))
+  const firstModel = await adapter.resolveModel(provider, 'fake-large')
+  assert.deepEqual(firstModel.reasoning?.efforts.map(effort => effort.id), ['low', 'high', 'max'])
+
+  await collect(adapter.stream(options('s2', [user('m2', 'Hello')], { provider })))
+  const secondModel = await adapter.resolveModel(provider, 'fake-large')
+  assert.deepEqual(secondModel.reasoning?.efforts.map(effort => effort.id), ['low', 'medium', 'high', 'max'])
+})
+
+test('a reopened OpenCode Session refreshes probed levels only in its workspace', async (t) => {
+  const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const marker = join(first, 'extra-level')
+  const provider = 'local-opencode'
+  const model = 'fake-large'
+  const adapter = makeAdapter({ cwdFor: async () => first, acpArgs: [
+    '--opencode-thoughts', `--opencode-workspace=${first}`, `--opencode-extra-level-file=${marker}`,
+  ] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(first, { recursive: true, force: true })
+    rmSync(second, { recursive: true, force: true })
+  })
+  const efforts = models => models.find(entry => entry.id === model)?.reasoning?.efforts.map(effort => effort.id)
+  const original = ['low', 'high', 'max']
+  const updated = ['low', 'medium', 'high', 'max']
+  assert.deepEqual(efforts(await adapter.modelsInWorkspace(provider, model, first)), original)
+  assert.deepEqual(efforts(await adapter.modelsInWorkspace(provider, model, second)), original)
+  await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider, model })))
+  await adapter.closeSession('s1')
+  writeFileSync(marker, '')
+  await collect(adapter.stream(options('s1', [user('m2', 'Hello again')], { provider, model })))
+  assert.deepEqual(efforts(await adapter.listModels(provider)), updated)
+  assert.deepEqual(efforts(await adapter.modelsInWorkspace(provider, model, first)), updated)
+  assert.deepEqual(efforts(await adapter.modelsInWorkspace(provider, model, second)), original)
+})
+
+test('updateBot validates OpenCode thinking levels in the Bot’s own workspace', async (t) => {
+  const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const provider = 'local-opencode'
+  const model = `${provider}/fake-large`
+  const a = { id: 'a', sessionId: 'a', name: 'First', workDir: first, model }
+  const b = { id: 'b', sessionId: 'b', name: 'Second', workDir: second, model }
+  const bots = { a, b }
+  const adapter = makeAdapter({ cwdFor: async id => bots[id].workDir, acpArgs: ['--opencode-thoughts', `--opencode-workspace=${second}`] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(first, { recursive: true, force: true })
+    rmSync(second, { recursive: true, force: true })
+  })
+  await collect(adapter.stream(options('a', [user('m1', 'Hello')], { provider })))
+  await collect(adapter.stream(options('b', [user('m2', 'Hello')], { provider })))
+  const last = await adapter.resolveModel(provider, 'fake-large')
+  assert.ok(last.reasoning?.efforts.some(effort => effort.id === 'medium'))
+  const selected = []
+  const rt = {
+    ctx: {
+      llm: {
+        listModels: route => adapter.listModels(route),
+        resolveModelInfo: (route, id) => adapter.resolveModel(route, id),
+      },
+      sessionController: {
+        async selectModel({ sessionId, provider, model, reasoningEffort }) {
+          assert.ok((await adapter.listModels(provider)).some(entry => entry.id === model))
+          const info = await adapter.resolveModel(provider, model)
+          assert.ok(info.reasoning?.efforts.some(effort => effort.id === reasoningEffort))
+          selected.push({ sessionId, reasoningEffort })
+        },
+      },
+    },
+    state: { bots },
+    botOf: id => bots[id],
+    isLocalAgentRef: ref => ref?.startsWith(`${provider}/`) === true,
+    localAgentWorkspaceModels: (route, id, cwd) => adapter.modelsInWorkspace(route, id, cwd),
+    withLocalAgentWorkspaceModels: (...args) => adapter.withWorkspaceModels(...args),
+    onLocalAgent: () => true,
+    checkPrivacyChange: async () => {},
+    chatOf: id => id,
+    groupSessionsOf: () => [],
+    save: async () => {},
+  }
+  modelsInstall(rt)
+  rosterInstall(rt)
+  await assert.rejects(rt.updateBot(a.id, { effort: 'medium' }), /Thinking level medium is not available/)
+  assert.equal(a.effort, undefined)
+  const { engine, engineSession } = adapter.live.get('a')
+  adapter.recordDiscoveredModels(provider, engine.discoveredModels(engineSession), { cwd: first })
+  await rt.updateBot(b.id, { model, effort: 'medium' })
+  assert.equal(b.effort, 'medium')
+  assert.deepEqual(selected, [{ sessionId: 'b', reasoningEffort: 'medium' }])
+  assert.equal(await rt.desiredEffort(b, model), 'medium')
+})
+
+test('updateBot can move to a folder and select its workspace-only OpenCode model', async (t) => {
+  const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const provider = 'local-opencode'
+  const bot = { id: 'a', sessionId: 'a', name: 'First', workDir: first, model: `${provider}/fake-large` }
+  const adapter = makeAdapter({ cwdFor: async () => first, acpArgs: ['--opencode-thoughts', `--opencode-workspace=${second}`] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(first, { recursive: true, force: true })
+    rmSync(second, { recursive: true, force: true })
+  })
+  await collect(adapter.stream(options('a', [user('m1', 'Hello')], { provider, model: 'fake-large' })))
+  const applied = []
+  const handoffs = []
+  const saves = []
+  const rt = {
+    ctx: {
+      llm: { listModels: route => adapter.listModels(route) },
+      sessionController: {
+        async selectModel({ sessionId, provider, model, reasoningEffort }) {
+          assert.ok((await adapter.listModels(provider)).some(entry => entry.id === model), `${model} is missing from the Session workspace`)
+          applied.push({ sessionId, model, reasoningEffort })
+        },
+      },
+    },
+    state: { bots: { a: bot } },
+    botOf: () => bot,
+    isLocalAgentRef: ref => ref?.startsWith(`${provider}/`) === true,
+    localAgentWorkspaceModels: (route, id, cwd) => adapter.modelsInWorkspace(route, id, cwd),
+    localAgentSessionCwd: (id, route) => adapter.sessionCwd(id, route),
+    withLocalAgentWorkspaceModels: (...args) => adapter.withWorkspaceModels(...args),
+    onLocalAgent: () => true,
+    checkPrivacyChange: async () => {},
+    cleanWorkDir: async dir => dir,
+    chatOf: id => id,
+    groupSessionsOf: () => [],
+    save: async () => { saves.push({ ...bot }) },
+    followFolder: async owner => { handoffs.push(owner) },
+  }
+  modelsInstall(rt)
+  rosterInstall(rt)
+  const model = `${provider}/project/model`
+  await assert.rejects(rt.updateBot(bot.id, { workDir: second, model, effort: 'medium' }), /Thinking level medium is not available/)
+  assert.equal(bot.workDir, first)
+  assert.equal(bot.model, `${provider}/fake-large`)
+  assert.deepEqual(saves, [])
+  await rt.updateBot(bot.id, { workDir: second, model, effort: 'high' })
+  assert.equal(saves[0].workDir, second)
+  assert.equal(saves[0].model, model)
+  assert.equal(saves[0].effort, 'high')
+  assert.deepEqual(applied, [])
+  assert.deepEqual(handoffs, [{ botId: bot.id }])
+})
+
+test('OpenCode retries a model probe discarded after a workspace race', async (t) => {
+  const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const adapter = makeAdapter({ cwdFor: async () => first, acpArgs: ['--opencode-thoughts'] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(first, { recursive: true, force: true })
+    rmSync(second, { recursive: true, force: true })
+  })
+  const provider = 'local-opencode'
+  await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider })))
+  const { engine, engineSession } = adapter.live.get('s1')
+  const listed = engine.discoveredModels(engineSession)
+  const add = engine.probeWorkers.add.bind(engine.probeWorkers)
+  let race = true
+  t.mock.method(engine.probeWorkers, 'add', worker => {
+    if (race) {
+      race = false
+      const probe = worker.probeOnOwnPeer.bind(worker)
+      t.mock.method(worker, 'probeOnOwnPeer', async args => {
+        const reply = await probe(args)
+        adapter.recordDiscoveredModels(provider, listed, { cwd: second })
+        adapter.recordDiscoveredModels(provider, listed, { cwd: first })
+        return reply
+      })
+    }
+    return add(worker)
+  })
+  await adapter.resolveModel(provider, 'fake-large')
+  const model = await adapter.resolveModel(provider, 'fake-large')
+  assert.deepEqual(model.reasoning?.efforts.map(effort => effort.id), ['low', 'high', 'max'])
+})
+
+test('OpenCode probes an uninspected model after the catalog probe times out', async (t) => {
+  const adapter = makeAdapter({ acpArgs: ['--opencode-thoughts', '--opencode-probe-timeout'] })
+  t.after(() => adapter.dispose())
+  const provider = 'local-opencode'
+  const catalog = await adapter.probeModels(provider)
+  assert.equal(catalog.find(entry => entry.id === 'fake-large').reasoning, undefined)
+  const model = await adapter.resolveModel(provider, 'fake-large')
+  assert.deepEqual(model.reasoning?.efforts.map(effort => effort.id), ['low', 'high', 'max'])
+  adapter.dropModelCache(provider)
+  const [, concurrent] = await Promise.all([adapter.probeModels(provider), adapter.resolveModel(provider, 'fake-large')])
+  assert.deepEqual(concurrent.reasoning?.efforts.map(effort => effort.id), ['low', 'high', 'max'])
 })
 
 test('the loopback bridge carries the DSH schedule tools alongside the team tools', async (t) => {

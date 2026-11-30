@@ -439,32 +439,47 @@ export function install(rt) {
     return holdName('bot', cleanName, () => buildBot(cleanName, options))
   }
 
-  async function buildBot(cleanName, { role = '', instructions = '', color, brief = '', createdBy, main = false, avatar, model, effort, workDir, agentPreset, extraDirs, copyOf, pickModel = false, section, sectionId }) {
+  async function buildBot(cleanName, { role = '', instructions = '', color, brief = '', createdBy, main = false, avatar, model, effort, workDir, agentPreset, extraDirs, copyOf, pickModel = false, section, sectionId, fallbackModels }) {
     // A chosen preset is checked before the Session is made, so an unknown or broken
     // one leaves no half-made Bot behind.
     const presetId = cleanPreset(agentPreset) ?? undefined
-    // The model is fixed at creation, so a later change of the DSH default leaves it alone.
-    const modelRef = model ? await rt.resolveModel(model) : pickModel ? undefined : await rt.defaultBotModel()
-    const cleanAvatarValue = cleanAvatar(avatar, { engine: model ? rt.localAgentBadge?.(modelRef) : undefined })
-    // A thinking level needs a model to resolve against; with none it would be dropped
-    // silently, so the create fails before a Session is made.
-    if (effort && modelRef === undefined) throw new Error('Pick a model before choosing a thinking level')
-    // An explicit level wins; an explicit Default (null) picks the model's own
-    // level; an untouched pick inherits the profile default's level.
-    const effortId = modelRef === undefined ? undefined
-      : effort === null || effort === '' ? undefined
-      : (await rt.resolveEffort(modelRef, effort)) ?? await rt.defaultEffort(modelRef)
-    const dir = workDir === undefined || workDir === null ? undefined : await rt.cleanWorkDir(workDir)
-    const clash = dir === undefined ? undefined : await rt.privateClash(dir)
-    if (clash) throw new Error(`${dir} is in or around the folder of ${clash.name}, a private Bot, so ${cleanName} cannot work there`)
-    const extras = extraDirs === undefined ? [] : await rt.cleanExtraDirs(extraDirs)
-    for (const path of extras) {
-      const found = await rt.privateClash(path)
-      if (found) throw new Error(`${path} is in or around the folder of ${found.name}, a private Bot, so ${cleanName} cannot work there`)
+    async function cleanFolders() {
+      const dir = workDir === undefined || workDir === null ? undefined : await rt.cleanWorkDir(workDir)
+      const extras = extraDirs === undefined ? [] : await rt.cleanExtraDirs(extraDirs)
+      return { dir, extras }
+    }
+    const { dir, extras } = await cleanFolders()
+    const preparePrivacy = () => rt.checkPrivacyChange({ name: cleanName }, { flag: false, moving: true, workDir: dir, extraDirs: extras, defer: true })
+    ;(await preparePrivacy())()
+    async function prepareFolderRecheck() {
+      const checked = await cleanFolders()
+      if (checked.dir !== dir || checked.extras.length !== extras.length || extras.some((path, i) => path !== checked.extras[i])) {
+        throw new Error(`The working folders for ${cleanName} changed while creating the Bot. Try again.`)
+      }
+      return preparePrivacy()
     }
     if (!main && (section !== undefined || sectionId !== undefined)) resolveSectionInput({ section, sectionId }, { allowCreate: false })
-    const id = await createSession(cleanName, { dir, bot: { model: modelRef }, agentPreset: presetId })
+
+    let id
     try {
+      if (!model && fallbackModels !== undefined) {
+        const served = new Set((await rt.catalog()).filter(entry => entry.needsKey !== true && rt.isLocalAgentRef?.(entry.ref) !== true).map(entry => entry.ref))
+        model = fallbackModels.find(ref => ref && served.has(ref))
+      }
+      const modelScope = { cwd: dir, prepareListingCheck: prepareFolderRecheck }
+      // The model is fixed at creation, so a later change of the DSH default leaves it alone.
+      const modelRef = model ? await rt.resolveModel(model, modelScope) : pickModel ? undefined : await rt.defaultBotModel()
+      const cleanAvatarValue = cleanAvatar(avatar, { engine: model ? rt.localAgentBadge?.(modelRef) : undefined })
+      // A thinking level needs a model to resolve against; with none it would be dropped
+      // silently, so the create fails before a Session is made.
+      if (effort && modelRef === undefined) throw new Error('Pick a model before choosing a thinking level')
+      // An explicit level wins; an explicit Default (null) picks the model's own
+      // level; an untouched pick inherits the profile default's level.
+      const effortId = modelRef === undefined ? undefined
+        : effort === null || effort === '' ? undefined
+        : (await rt.resolveEffort(modelRef, effort, modelScope)) ?? await rt.defaultEffort(modelRef, modelScope)
+      id = await createSession(cleanName, { dir, bot: { model: modelRef }, agentPreset: presetId })
+      ;(await prepareFolderRecheck())()
       const resolvedSecId = !main ? resolveSectionInput({ section, sectionId }) : undefined
       state.bots[id] = {
         id,
@@ -529,6 +544,11 @@ export function install(rt) {
         .catch(error => rt.warn('ds-bot: greeting for %s not sent: %s', cleanName, error))
       return bot
     } catch (error) {
+      if (id === undefined) {
+        // Model errors can include the probed folder's catalog.
+        ;(await prepareFolderRecheck())()
+        throw error
+      }
       // The Bot's Session was already made: archive it instead of leaving an orphan.
       delete state.bots[id]
       state.mainBotIds = state.mainBotIds.filter(other => other !== id)
@@ -662,9 +682,13 @@ export function install(rt) {
     })
   }
 
-  async function updateBot(id, patch, actorId, fromSessionId) {
+  async function updateBot(id, patch, actorId, fromSessionId, assertApiAccess) {
     const bot = liveBot(id)
     if (bot === undefined) throw new Error('Unknown Bot')
+    const checkAccess = () => {
+      if (actorId === API_ACTOR) assertApiAccess()
+      else rt.checkBotSettingsAccess?.(bot, actorId)
+    }
     if (patch.permission !== undefined && actorId !== undefined) throw new Error('Only the user can change approval and sandbox settings')
     if (patch.autoApprove !== undefined) throw new Error('Choose the review permission mode instead of autoApprove')
     if (patch.browserGrants !== undefined && actorId !== undefined) {
@@ -678,6 +702,7 @@ export function install(rt) {
     if (patch.agentPreset !== undefined && actorId !== undefined) {
       throw new Error(`Only the user can choose the agent preset of ${bot.name}`)
     }
+    checkAccess()
     // Checked first, so a pick that is gone or broken leaves everything else unchanged.
     const presetPick = cleanPreset(patch.agentPreset)
     const presetBefore = bot.agentPreset
@@ -694,10 +719,31 @@ export function install(rt) {
     const workDir = moving ? await rt.cleanWorkDir(patch.workDir ?? '') : undefined
     const extraDirs = patch.extraDirs === undefined ? undefined : await rt.cleanExtraDirs(patch.extraDirs ?? [])
     const flag = patch.private === undefined ? undefined : patch.private === true
-    await rt.checkPrivacyChange(bot, { flag, moving, workDir, extraDirs })
+    const checkPrivacy = defer => rt.checkPrivacyChange(bot, { flag, moving, workDir, extraDirs, defer })
+    await checkPrivacy()
+    async function prepareLookupAccess() {
+      const verifyPrivacy = moving ? await checkPrivacy(true) : undefined
+      return () => {
+        verifyPrivacy?.()
+        checkAccess()
+      }
+    }
+    async function checkLookup(lookup) {
+      try {
+        return await lookup()
+      } catch (error) {
+        // A failed probe can include models or levels the folder now keeps private.
+        ;(await prepareLookupAccess())()
+        throw error
+      }
+    }
+    const folderScope = { cwd: moving ? workDir ?? rt.teamFolder?.() : bot.workDir }
+    const modelScope = moving ? folderScope
+      : await rt.sessionModelScope?.(rt.chatOf(id), folderScope, patch.model || bot.model || bot.appliedModel) ?? folderScope
+    const lookupScope = { ...modelScope, prepareListingCheck: prepareLookupAccess }
     const modelRef = patch.model === undefined ? undefined
       : patch.model === null || patch.model === '' ? null
-      : await rt.resolveModel(patch.model)
+      : await checkLookup(() => rt.resolveModel(patch.model, lookupScope))
     // What a Bot runs on changes only from its settings, after the user confirmed: every
     // conversation of the Bot starts a new part for it. A Bot without a model runs on the
     // one it last ran on, and one that never ran runs on DS Bot's models.
@@ -722,23 +768,57 @@ export function install(rt) {
       if (patch.effort === null || patch.effort === '') effortId = null
       else {
         if (effortRef === undefined) throw new Error('Pick a model before choosing a thinking level')
-        effortId = await rt.resolveEffort(effortRef, patch.effort)
+        effortId = await checkLookup(() => rt.resolveEffort(effortRef, patch.effort, lookupScope))
       }
     }
-    if (!liveBot(id)) throw new Error('Unknown Bot')
-    if (patch.name !== undefined) {
-      const next = String(patch.name).trim().slice(0, 40)
-      const clash = rt.findBot(next)
-      const pending = isHeld('bot', next) && normalize(next) !== normalize(bot.name)
-      if (next === '' || (clash && clash.id !== id) || pending) throw new Error(`Name ${next} is not available`)
+    const nextName = patch.name === undefined ? undefined : String(patch.name).trim().slice(0, 40)
+    function checkName() {
+      if (nextName === undefined) return
+      const clash = rt.findBot(nextName)
+      const pending = isHeld('bot', nextName) && normalize(nextName) !== normalize(bot.name)
+      if (nextName === '' || (clash && clash.id !== id) || pending) throw new Error(`Name ${nextName} is not available`)
       // A name saved before the rule stays usable until it changes.
-      const problem = next === bot.name ? undefined : nameProblem(next)
+      const problem = nextName === bot.name ? undefined : nameProblem(nextName)
       if (problem !== undefined) throw new Error(problem)
-      if (next !== bot.name) bot.mentionNames = [...(bot.mentionNames ?? []), { name: bot.name, until: Date.now() }]
-      bot.name = next
-      const agent = await rt.resolveAgent(rt.chatOf(id))
-      await ctx.sessionTitle.rename(agent.session, next)
-      await followMemberNames(Object.values(state.rooms).filter(room => room.members.includes(id)))
+    }
+    checkName()
+    let renamedSession
+    let permission
+    let permissionRestarts
+    try {
+      if (nextName !== undefined) {
+        const agent = await rt.resolveAgent(rt.chatOf(id))
+        await ctx.sessionTitle.rename(agent.session, nextName)
+        renamedSession = agent.session
+      }
+      permission = patch.permission === undefined ? undefined : await rt.prepareBotPermission(bot, patch.permission)
+      do {
+        if (permission !== undefined) await permission.refresh()
+        const verifyPrivacy = moving || extraDirs !== undefined || flag !== undefined ? await checkPrivacy(true) : undefined
+        if (liveBot(id) !== bot) throw new Error('Unknown Bot')
+        checkAccess()
+        checkName()
+        if ((patch.section !== undefined || patch.sectionId !== undefined) && id !== state.mainBotIds[0]) {
+          resolveSectionInput({ section: patch.section, sectionId: patch.sectionId }, { allowCreate: false })
+        }
+        verifyPrivacy?.()
+        permissionRestarts = permission?.apply()
+      } while (permission !== undefined && permissionRestarts === undefined)
+    } catch (error) {
+      if (renamedSession !== undefined && liveBot(id)) {
+        try {
+          await ctx.sessionTitle.rename(renamedSession, bot.name)
+        } catch (restoreError) {
+          rt.warn('ds-bot: title for %s not restored: %s', bot.name, restoreError)
+        }
+      }
+      throw error
+    } finally {
+      permission?.dispose()
+    }
+    if (nextName !== undefined) {
+      if (nextName !== bot.name) bot.mentionNames = [...(bot.mentionNames ?? []), { name: bot.name, until: Date.now() }]
+      bot.name = nextName
     }
     const roleBefore = bot.role
     const instructionsBefore = bot.instructions
@@ -767,7 +847,6 @@ export function install(rt) {
       else bot.effort = effortId
       modelChanged = true
     }
-    if (patch.permission !== undefined) await rt.setPermission(bot, patch.permission)
     if (browserGrants !== undefined) {
       if (browserGrants === null) delete bot.browserGrants
       else bot.browserGrants = browserGrants
@@ -805,7 +884,10 @@ export function install(rt) {
       if (extraDirs.length === 0) delete bot.extraDirs
       else bot.extraDirs = extraDirs
     }
+    const renamedRooms = nextName === undefined ? [] : [...updateMemberNames(Object.values(state.rooms).filter(room => room.members.includes(id)))]
     await rt.save()
+    if (permissionRestarts !== undefined) await permissionRestarts
+    for (const room of renamedRooms) await retitleRoom(room)
     // The system prompt reads the live profile every turn, but a Session with
     // several rounds behind it follows the old kickoff's pull until a message
     // lands; notify the Bot's chat so the next turn honors the new profile.
@@ -823,7 +905,9 @@ export function install(rt) {
       void rt.deliver({ toId: bot.id, text: notes.join('\n'), role: 'update' })
         .catch(error => rt.warn('ds-bot: profile update for %s not delivered: %s', bot.name, error?.message ?? error))
     }
-    if (modelChanged) await rt.applyModel(bot, { force: true })
+    // A workspace-only model belongs on the new part, not on a Session that
+    // cannot run it in its old workspace.
+    if (modelChanged) await rt.applyModel(bot, { force: true, modelScope, movingFolder: moved })
     if (engineChanged) void rt.followEngine(bot.id)
     if (moved) void rt.followFolder({ botId: bot.id })
     // A new model lifted what blocked the Bot; a new thinking level alone fixes nothing.
@@ -962,14 +1046,18 @@ export function install(rt) {
   }
 
   // Groups without a chosen name are named after their members, so they follow renames.
-  async function followMemberNames(rooms = Object.values(state.rooms)) {
+  function* updateMemberNames(rooms) {
     for (const room of rooms) {
       if (room.named) continue
       const next = autoRoomName(room.members)
       if (next === room.name) continue
       room.name = next
-      await retitleRoom(room)
+      yield room
     }
+  }
+
+  async function followMemberNames(rooms) {
+    for (const room of updateMemberNames(rooms)) await retitleRoom(room)
   }
 
   function checkMembers(members) {

@@ -225,6 +225,310 @@ test('a private Bot has a folder that no other folder is in or around', async (t
   assert.equal(state().bots.b.workDir, project)
 })
 
+test('create_bot checks folder privacy before asking OpenCode for models', async (t) => {
+  const { rt, diary, project, tool, run, stop } = await start({ services: { approval: fakeApproval() } })
+  t.after(stop)
+  const probed = []
+  const catalog = rt.catalog
+  let catalogReads = 0
+  rt.catalog = (...args) => { catalogReads += 1; return catalog(...args) }
+  rt.isLocalAgentAvailable = () => true
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    probed.push(cwd)
+    return Promise.resolve([{ id: cwd === diary ? 'private-project/model' : 'open-project/model' }])
+  }
+  const details = { name: 'New Bot', role: 'R', instructions: '', work_dir: diary }
+  const args = { ...details, model: 'local-opencode/unavailable' }
+  assert.deepEqual(await run('create_bot', args, 'a'), { ran: true })
+
+  const denied = await tool('create_bot', args, 'a')
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model/)
+  assert.deepEqual(probed, [])
+  assert.match(await tool('create_bot', details, 'a'), CLOSED)
+  assert.equal(catalogReads, 0)
+
+  const allowed = await tool('create_bot', { ...args, work_dir: project }, 'a')
+  assert.match(allowed, /local-opencode\/open-project\/model/)
+  assert.deepEqual(probed, [project])
+})
+
+for (const available of [true, false]) test('create_bot rejects a folder that becomes private during the OpenCode probe; model available=' + available, async (t) => {
+  const { rt, diary, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
+  t.after(stop)
+  const started = Promise.withResolvers()
+  const probe = Promise.withResolvers()
+  rt.isLocalAgentAvailable = () => true
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    started.resolve(cwd)
+    return probe.promise
+  }
+  const args = { name: 'New Bot', role: 'R', instructions: '', model: 'local-opencode/model', work_dir: diary }
+  const creating = tool('create_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([started.promise, creating]), diary)
+    await rt.updateBot(P, { private: true })
+    assert.equal(state().bots[P].private, true)
+  } finally {
+    probe.resolve([{ id: available ? 'model' : 'private-project/model' }])
+  }
+  const denied = await creating
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model/)
+  assert.ok(!Object.values(state().bots).some(bot => bot.name === args.name))
+})
+
+for (const available of [true, false]) test('create_bot checks live privacy after resolving paths; model available=' + available, async (t) => {
+  const { rt, diary, project, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
+  t.after(stop)
+  rt.state.bots.locked = { id: 'locked', name: 'Locked', private: true, workDir: project }
+  const resolving = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  let afterProbe = false
+  const realBeyond = rt.realBeyond
+  rt.realBeyond = async path => {
+    if (afterProbe && path === project) {
+      afterProbe = false
+      resolving.resolve(path)
+      await resume.promise
+    }
+    return realBeyond(path)
+  }
+  rt.isLocalAgentAvailable = () => true
+  rt.localAgentWorkspaceModels = async () => {
+    afterProbe = true
+    return [{ id: available ? 'model' : 'private-project/model' }]
+  }
+  const args = { name: 'New Bot', role: 'R', instructions: '', model: 'local-opencode/model', work_dir: diary }
+  const creating = tool('create_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([resolving.promise, creating]), project)
+    await rt.updateBot(P, { private: true })
+  } finally {
+    resume.resolve()
+  }
+  const denied = await creating
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model/)
+  assert.ok(!Object.values(state().bots).some(bot => bot.name === args.name))
+})
+
+for (const result of ['available', 'missing model', 'missing effort']) test('update_bot rejects a destination that becomes private during the OpenCode probe; result=' + result, async (t) => {
+  const { rt, diary, run, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
+  t.after(stop)
+  const oldModel = 'local-opencode/old'
+  rt.botOf('b').model = oldModel
+  rt.isLocalAgentAvailable = () => true
+  const started = Promise.withResolvers()
+  const probe = Promise.withResolvers()
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    started.resolve(cwd)
+    return probe.promise
+  }
+  const args = { bot: 'Writer', work_dir: diary, ...(result === 'missing effort'
+    ? { effort: 'high' }
+    : { model: 'local-opencode/model' }) }
+  assert.deepEqual(await run('update_bot', args, 'a'), { ran: true })
+  const updating = tool('update_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([started.promise, updating]), diary)
+    await rt.updateBot(P, { private: true })
+    assert.equal(state().bots[P].private, true)
+  } finally {
+    probe.resolve(result === 'missing effort'
+      ? [{ id: 'old', reasoning: { efforts: [{ id: 'low', name: 'Private level' }] } }]
+      : [{ id: result === 'available' ? 'model' : 'private-project/model' }])
+  }
+  const denied = await updating
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model|Private level/)
+  assert.equal(state().bots.b.workDir, undefined)
+  assert.equal(state().bots.b.model, oldModel)
+})
+
+for (const available of [true, false]) test('update_bot checks live privacy after resolving paths; model available=' + available, async (t) => {
+  const { rt, diary, project, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
+  t.after(stop)
+  rt.state.bots.locked = { id: 'locked', name: 'Locked', private: true, workDir: project }
+  const oldModel = 'local-opencode/old'
+  rt.botOf('b').model = oldModel
+  const resolving = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  let afterProbe = false
+  const realBeyond = rt.realBeyond
+  rt.realBeyond = async path => {
+    if (afterProbe && path === project) {
+      afterProbe = false
+      resolving.resolve(path)
+      await resume.promise
+    }
+    return realBeyond(path)
+  }
+  rt.isLocalAgentAvailable = () => true
+  rt.localAgentWorkspaceModels = async () => {
+    afterProbe = true
+    return [{ id: available ? 'model' : 'private-project/model' }]
+  }
+  const updating = tool('update_bot', { bot: 'Writer', work_dir: diary, model: 'local-opencode/model' }, 'a')
+  try {
+    assert.equal(await Promise.race([resolving.promise, updating]), project)
+    await rt.updateBot(P, { private: true })
+  } finally {
+    resume.resolve()
+  }
+  const denied = await updating
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model/)
+  assert.equal(state().bots.b.workDir, undefined)
+  assert.equal(state().bots.b.model, oldModel)
+})
+
+test('a rejected Bot move leaves its permission and other settings unchanged', async (t) => {
+  const permissions = []
+  const { rt, ctx, diary, state, stop } = await start({
+    privateBot: false,
+    services: { permissionPresets: {
+      resolve: () => {},
+      catalog: () => ({ defaultPreset: 'workspace-write' }),
+      set: (session, preset) => permissions.push([session.id, preset]),
+    } },
+  })
+  t.after(stop)
+  rt.botOf('b').permission = 'workspace-write'
+  const before = structuredClone(rt.botOf('b'))
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  let renamed = false
+  ctx.sessionTitle.rename = async (_session, name) => { renamed = name === 'Editor' }
+  const resolveAgent = rt.resolveAgent
+  rt.resolveAgent = async id => {
+    if (renamed && id === 'b') {
+      started.resolve(id)
+      await resume.promise
+    }
+    return resolveAgent(id)
+  }
+  const updating = rt.updateBot('b', {
+    workDir: diary, permission: 'danger-full-access', name: 'Editor', role: 'Editor', instructions: 'New instructions',
+  })
+  try {
+    assert.equal(await Promise.race([started.promise, updating]), 'b')
+    await rt.updateBot(P, { private: true })
+  } finally {
+    resume.resolve()
+  }
+  await assert.rejects(updating, CLOSED)
+  assert.deepEqual(rt.botOf('b'), before)
+  assert.deepEqual(state().bots.b, before)
+  assert.ok(permissions.every(([, preset]) => preset === 'workspace-write'))
+
+  await rt.updateBot(P, { private: false })
+  await rt.updateBot('b', { workDir: diary, permission: 'danger-full-access' })
+  assert.equal(state().bots.b.workDir, diary)
+  assert.equal(state().bots.b.permission, 'danger-full-access')
+  assert.ok(permissions.some(([id, preset]) => id === 'b' && preset === 'danger-full-access'))
+})
+
+test('a rejected permission edit does not supersede a valid permission edit in flight', async (t) => {
+  const { rt, diary, state, stop } = await start({
+    privateBot: false,
+    services: { permissionPresets: {
+      resolve: () => {},
+      catalog: () => ({ defaultPreset: 'workspace-write' }),
+      set: () => {},
+    } },
+  })
+  t.after(stop)
+  const ready = [Promise.withResolvers(), Promise.withResolvers()]
+  const resume = [Promise.withResolvers(), Promise.withResolvers()]
+  const resolveAgent = rt.resolveAgent
+  let attempts = 0
+  rt.resolveAgent = async id => {
+    if (id === 'b' && attempts < ready.length) {
+      const attempt = attempts++
+      ready[attempt].resolve(id)
+      await resume[attempt].promise
+    }
+    return resolveAgent(id)
+  }
+  const valid = rt.updateBot('b', { permission: 'read-only' })
+  try {
+    assert.equal(await Promise.race([ready[0].promise, valid]), 'b')
+    const invalid = rt.updateBot('b', { permission: 'danger-full-access', workDir: diary })
+    const denied = assert.rejects(invalid, CLOSED)
+    assert.equal(await Promise.race([ready[1].promise, invalid]), 'b')
+    await rt.updateBot(P, { private: true })
+    resume[1].resolve()
+    await denied
+  } finally {
+    for (const gate of resume) gate.resolve()
+  }
+  await valid
+  assert.equal(state().bots.b.permission, 'read-only')
+  assert.equal(state().bots.b.workDir, undefined)
+})
+
+test('update_bot rejects a move if the destination becomes private during the rename', async (t) => {
+  const { rt, ctx, diary, run, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
+  t.after(stop)
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const titles = []
+  ctx.sessionTitle.rename = async (_session, title) => {
+    titles.push(title)
+    if (title === 'Editor') {
+      started.resolve(title)
+      await resume.promise
+    }
+  }
+  const args = { bot: 'Writer', name: 'Editor', work_dir: diary }
+  assert.deepEqual(await run('update_bot', args, 'a'), { ran: true })
+  const updating = tool('update_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([started.promise, updating]), 'Editor')
+    await rt.updateBot(P, { private: true })
+    assert.equal(state().bots[P].private, true)
+  } finally {
+    resume.resolve()
+  }
+  assert.match(await updating, CLOSED)
+  assert.equal(state().bots.b.workDir, undefined)
+  assert.equal(state().bots.b.name, 'Writer')
+  assert.equal(rt.botOf('b').name, 'Writer')
+  assert.deepEqual(titles, ['Editor', 'Writer'])
+})
+
+test('update_bot hides model lookup errors if the target becomes private without a move', async (t) => {
+  const { rt, diary, run, tool, state, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const oldModel = 'local-opencode/old'
+  rt.botOf(P).model = oldModel
+  rt.isLocalAgentAvailable = () => true
+  const started = Promise.withResolvers()
+  const probe = Promise.withResolvers()
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    started.resolve(cwd)
+    return probe.promise
+  }
+  const args = { bot: 'Diary', model: 'local-opencode/unavailable' }
+  assert.deepEqual(await run('update_bot', args, 'a'), { ran: true })
+  const updating = tool('update_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([started.promise, updating]), diary)
+    await rt.updateBot(P, { private: true })
+    assert.equal(state().bots[P].private, true)
+    const denied = await run('update_bot', args, 'a')
+    assert.equal(denied.ran, false)
+    assert.match(denied.error, CLOSED)
+  } finally {
+    probe.resolve([{ id: 'private-project/model' }])
+  }
+  const denied = await updating
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model/)
+  assert.equal(state().bots[P].model, oldModel)
+})
+
 test('a member\'s folder pick in a group counts as that member\'s folder for a private Bot', async (t) => {
   const { rt, picked, diary, run, state, stop } = await start({ privateBot: false, memberPick: true })
   t.after(stop)
