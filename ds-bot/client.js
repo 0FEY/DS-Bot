@@ -34989,7 +34989,7 @@ html[data-platform=darwin] .bt-panel [data-window-drag] :is(.bt-ptabs-in,a,butto
 .bt-now-time{flex:none;margin-left:4px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums;font-weight:400}
 .bt-now-name{padding:0;border:0;background:none;font:inherit;color:inherit;font-weight:500;text-decoration:underline;text-decoration-color:var(--bt-line-2);text-underline-offset:2px;cursor:pointer;transition:color .12s ease}
 .bt-now-name:hover{color:var(--bt-accent)}
-.bt-now-name:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px;border-radius:3px}
+.bt-now-name:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px;border-radius:4px}
 .bt-run-sep{color:var(--bt-ink-3)}
 .bt-danger{color:var(--bt-danger)}
 
