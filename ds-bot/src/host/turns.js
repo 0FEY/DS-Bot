@@ -1709,7 +1709,8 @@ export function install(rt) {
             }
           }
           if (promisedOnly) {
-            const opening = [held, stripWrittenCalls(lastReplyText ?? '')].filter(Boolean).join('\n\n')
+            const pending = stripWrittenCalls(lastReplyText ?? '')
+            const opening = rt.withRoomSteps?.(id, held, pending, { keepBatch: true }) ?? pending
             if (shown || opening !== '') rememberStopped(promisedOpenings, info.exchangeId)
             if (opening !== '') void rt.roomStepText?.(id, info, opening, !shown)?.catch(() => {})
             roomWaiters.get(info.exchangeId)?.touch()

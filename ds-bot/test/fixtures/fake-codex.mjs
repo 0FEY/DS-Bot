@@ -204,6 +204,17 @@ function runTurn(thread, turnId, text, effort, images = []) {
     notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
     return
   }
+  if (text.includes('group-buffered-promise')) {
+    const promise = "I'll check the logs."
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'opening', type: 'agentMessage', text: 'I found the build logs.' } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-1', type: 'reasoning', content: ['The build log is the best place to look.'] } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'promise', type: 'agentMessage', text: promise } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-2', type: 'reasoning', content: ['Which log would show the error?'] } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: promise } })
+    thread.turn = undefined
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    return
+  }
   // What the thread was opened with, for a test that checks the fields.
   // A turn that stays open until a steer lands on it.
   if (text.includes('hold')) return

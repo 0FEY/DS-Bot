@@ -4627,14 +4627,14 @@ export function install(rt) {
     entry.last = Date.now()
     return entry.lines.splice(0).join('\n\n')
   }
-  rt.withRoomSteps = (sessionId, lines, reply) => {
+  rt.withRoomSteps = (sessionId, lines, reply, { keepBatch = false } = {}) => {
     const entry = held.get(sessionId)
     const text = typeof reply === 'string' ? reply : ''
     const repeated = text !== '' && (text === entry?.lastLine || (lines === '' && text === entry?.posted))
     if (entry !== undefined) {
       entry.lastLine = undefined
       entry.posted = undefined
-      if (entry.timer === undefined && entry.lines.length === 0) held.delete(sessionId)
+      if (!keepBatch && entry.timer === undefined && entry.lines.length === 0) held.delete(sessionId)
     }
     if (lines === '') return repeated ? '' : reply
     if (isPass(reply) || repeated) return lines

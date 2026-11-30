@@ -2120,6 +2120,30 @@ test('a member that only promises to start working without calling a tool gets o
   ])
 })
 
+test('a Codex promise retry posts a repeated buffered promise only once', async (t) => {
+  const provider = codexProvider
+  const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
+  const adapter = codexGroupAdapter(t)
+  const result = host.round('codex-buffered-promise', host.say('@Writer group-buffered-promise'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const message = host.begin('gb')
+  const content = []
+  for await (const chunk of adapter.stream({ provider, model: 'default', sessionId: 'gb', messages: [{ ...message, role: 'user' }] })) {
+    if (chunk.type === 'block-end') content[chunk.index] = chunk.block
+  }
+  assert.deepEqual((await progress(host)).replies.map(reply => reply.text), ['I found the build logs.'])
+  host.emit('gb', 'assistant/message', { message: { content } })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  await settle(() => host.agentOf('gb').calls.length === 2 || result() !== undefined)
+  assert.equal(host.agentOf('gb').calls.length, 2)
+  const retry = host.begin('gb')
+  assert.match(text(retry), /stopped before calling any tool/)
+  host.finish('gb', 'The logs show a port conflict.')
+  await settle(() => result() !== undefined)
+  assert.deepEqual(writerText(host).join('\n\n'), "I found the build logs.\n\nI'll check the logs.\n\nThe logs show a port conflict.")
+})
+
 // #872: a verb with 过了/完了/完毕/好了 reports done work. A plan of several sentences,
 // or a target that starts with 过 or 完, is still a promise; a reply that also answers
 // may match, and its member passes on the retry.
