@@ -26,6 +26,7 @@ export function install(rt) {
   }
 
   const roomOfSession = sessionId => rt.roomOf(rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId)
+  const stagedSessions = new WeakMap()
 
   // `name` may be a function: it is read once the agent resolves, so a change asked
   // for while the resolve ran wins over the one still being applied.
@@ -56,6 +57,7 @@ export function install(rt) {
   // without one keeps DSH's default. `room` is for a group Session not indexed yet.
   // Returns the preset it set, or undefined when it set none.
   async function applyPermission(bot, sessionId, room = roomOfSession(sessionId)) {
+    stagedSessions.get(bot)?.sessions.set(sessionId, room)
     const name = () => room?.permission ?? bot.permission
     if (presets() !== undefined && name()) return setPreset(sessionId, name)
     if (rt.state?.approvalPolicies?.[sessionId] !== undefined) await applyReviewPolicy(await rt.resolveAgent(sessionId))
@@ -93,10 +95,6 @@ export function install(rt) {
       ...rt.groupSessionsOf(bot.id),
       ...activeTasksOf(bot).filter(task => task.roomId !== undefined).map(task => task.sessionId),
     ].filter((sessionId, index, list) => sessionId !== undefined && list.indexOf(sessionId) === index)
-    // The snapshot covers every Session groupSessions() applies to, task Sessions
-    // included: without their entry a stale room request marker reads as newer and
-    // the Bot's new preset never reaches that Session.
-    const groupRequests = new Map(groupSessions().map(id => [id, roomRequests.get(roomOfSession(id))]))
     const cancelReviews = () => {
       rt.cancelApprovalReviews?.({ botId: bot.id })
       for (const sessionId of rt.groupSessionsOf(bot.id)) {
@@ -104,15 +102,21 @@ export function install(rt) {
         if (room && !room.permission) rt.cancelApprovalReviews?.({ botId: bot.id, roomId: room.id })
       }
     }
-    const groupFollows = (id) => {
-      const room = roomOfSession(id)
-      return !room || (!room.permission && roomRequests.get(room) === groupRequests.get(id))
-    }
     if (prepareOnly) {
+      // New parts can initialize their preset before their current Session pointer is published.
+      const starting = stagedSessions.get(bot) ?? { edits: 0, sessions: new Map() }
+      stagedSessions.set(bot, starting)
+      starting.edits++
       const ready = new Map()
       const sessionKinds = () => {
         const sessions = new Map(own().map(id => [id, false]))
-        for (const id of groupSessions()) if (!sessions.has(id) && groupFollows(id)) sessions.set(id, true)
+        const groups = new Map(groupSessions().map(id => [id, roomOfSession(id)]))
+        for (const [id, room] of starting.sessions) {
+          if (groups.has(id) || sessions.has(id)) continue
+          if (room === undefined) sessions.set(id, false)
+          else if (rt.roomOf(room.id) === room) groups.set(id, room)
+        }
+        for (const [id, room] of groups) if (!sessions.has(id) && room?.permission === undefined) sessions.set(id, true)
         return sessions
       }
       const prepare = async (id, group) => {
@@ -176,8 +180,13 @@ export function install(rt) {
           }
         }))
       }
-      return { refresh, apply }
+      const dispose = () => {
+        if (--starting.edits === 0) stagedSessions.delete(bot)
+      }
+      return { refresh, apply, dispose }
     }
+    // Only the non-staged edit can write after yielding; preserve newer room requests there.
+    const groupRequests = new Map(groupSessions().map(id => [id, roomRequests.get(roomOfSession(id))]))
     // The preset is written before its first await: a request still being applied
     // then reads the one asked for last.
     cancelReviews()

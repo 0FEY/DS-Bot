@@ -783,6 +783,7 @@ export function install(rt) {
     }
     checkName()
     let renamedSession
+    let permission
     let permissionRestarts
     try {
       if (nextName !== undefined) {
@@ -790,7 +791,7 @@ export function install(rt) {
         await ctx.sessionTitle.rename(agent.session, nextName)
         renamedSession = agent.session
       }
-      const permission = patch.permission === undefined ? undefined : await rt.prepareBotPermission(bot, patch.permission)
+      permission = patch.permission === undefined ? undefined : await rt.prepareBotPermission(bot, patch.permission)
       do {
         if (permission !== undefined) await permission.refresh()
         const verifyPrivacy = moving || extraDirs !== undefined || flag !== undefined ? await checkPrivacy(true) : undefined
@@ -812,6 +813,8 @@ export function install(rt) {
         }
       }
       throw error
+    } finally {
+      permission?.dispose()
     }
     if (nextName !== undefined) {
       if (nextName !== bot.name) bot.mentionNames = [...(bot.mentionNames ?? []), { name: bot.name, until: Date.now() }]
