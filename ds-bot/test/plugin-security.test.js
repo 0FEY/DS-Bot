@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -194,9 +194,9 @@ test('hashPluginTree rejects escaping symlinks and caps file count and bytes', a
   try {
     for (let i = 0; i < 5; i += 1) writeFileSync(join(many, `f${i}.txt`), 'x')
     await assert.rejects(() => hashPluginTree(many, { maxFiles: 3 }), error => error.code === 'too-many-files')
-    // Byte cap stops large trees.
+    // Byte cap stops large trees and reports the active limit in the message.
     writeFileSync(join(many, 'big.bin'), Buffer.alloc(1024))
-    await assert.rejects(() => hashPluginTree(many, { maxBytes: 100 }), error => error.code === 'too-large')
+    await assert.rejects(() => hashPluginTree(many, { maxBytes: 100 }), error => error.code === 'too-large' && error.message.includes('100 byte'))
     assert.equal(CONTENT_HASH_LIMITS.maxFiles, 2000)
     assert.equal(CONTENT_HASH_LIMITS.maxBytes, 50 * 1024 * 1024)
   } finally {
@@ -2166,4 +2166,122 @@ test('catalog refresh detects declared capability drift on standalone package-on
   const item = refreshed.value.plugins.find(p => p.id === 'tools:standalone')
   assert.equal(item.consentRequired, true, 'catalog refresh must recheck package-only DSH bundles when capabilities change')
   assert.equal(bundles.get('standalone-tool').enabled, false)
+})
+
+test('oversized plugin trees (>50MB) require explicit approval instead of dead-ending as unverifiable, and still enforce kill-list and drift', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-bytes-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const ok = true\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  let killEntries = []
+  const bundles = new Map([
+    ['big-bundle', { name: 'big-bundle', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'tools:big', name: 'Big Bundle', kind: 'dsh', install: { packageName: 'big-bundle', spec: `link:${pkgDir}` } },
+        ],
+        ...(killEntries.length > 0 ? {
+          killList: { schemaVersion: 1, issuedAt: new Date().toISOString(), entries: killEntries },
+        } : {}),
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+
+  // Initial reconcile disables the oversized bundle and surfaces consent-required (never dead-end unverifiable).
+  assert.equal(bundles.get('big-bundle').enabled, false, 'oversized bundle must not silently auto-baseline or stay enabled')
+  const before = await call('plugins-list', {})
+  const itemBefore = before.value.plugins.find(p => p.id === 'tools:big')
+  assert.equal(itemBefore.status, 'consent-required')
+  assert.equal(itemBefore.consentRequired, true)
+  assert.match(itemBefore.error, /exceed the content hash limit/i)
+
+  // Toggling on before approval still refuses without enabling.
+  const toggleRefused = await call('plugins-toggle', { id: 'tools:big', enabled: true })
+  assert.equal(toggleRefused.ok, false)
+  assert.equal(bundles.get('big-bundle').enabled, false)
+
+  // Explicit approval records consent, re-enables the bundle, and clears consentRequired.
+  const approved = await call('plugins-consent', { id: 'tools:big' })
+  assert.equal(approved.ok, true, 'oversized bundle must be approvable via plugins-consent')
+  assert.equal(bundles.get('big-bundle').enabled, true, 'approved oversized bundle re-enables')
+  const itemAfter = approved.value.view.plugins.find(p => p.id === 'tools:big')
+  assert.equal(itemAfter.consentRequired, false)
+  assert.notEqual(itemAfter.status, 'unverifiable')
+
+  // Subsequent reconciles keep the approved oversized bundle enabled.
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('big-bundle').enabled, true)
+
+  // Version drift invalidates the oversized approval and requires explicit re-approval.
+  bundles.get('big-bundle').version = '1.1.0'
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('big-bundle').enabled, false, 'version change invalidates oversized approval')
+  const drifted = await call('plugins-list', {})
+  assert.equal(drifted.value.plugins.find(p => p.id === 'tools:big').consentRequired, true)
+
+  // Kill list still takes precedence over oversized approval.
+  killEntries = [{ id: 'dsh:big-bundle', versions: '>=1.1.0', reason: 'revoked oversized build' }]
+  await call('plugins-catalog-refresh', {})
+  const killedApprove = await call('plugins-consent', { id: 'tools:big' })
+  assert.equal(killedApprove.ok, false)
+  assert.match(killedApprove.error.message, /kill list/i)
+  assert.equal(bundles.get('big-bundle').enabled, false)
+})
+
+test('oversized plugin trees (>2000 files) also allow explicit approval', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-files-'))
+  for (let i = 0; i <= CONTENT_HASH_LIMITS.maxFiles; i += 1) {
+    writeFileSync(join(pkgDir, `f${i}.txt`), '')
+  }
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['many-files-bundle', { name: 'many-files-bundle', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: [] }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+
+  assert.equal(bundles.get('many-files-bundle').enabled, false)
+  const listed = await call('plugins-list', {})
+  const item = listed.value.plugins.find(p => p.id === 'dsh:many-files-bundle')
+  assert.equal(item.status, 'consent-required')
+  assert.equal(item.consentRequired, true)
+  assert.match(item.error, /2000 file content hash limit/i)
+
+  const approved = await call('plugins-consent', { id: 'dsh:many-files-bundle' })
+  assert.equal(approved.ok, true)
+  assert.equal(bundles.get('many-files-bundle').enabled, true)
 })

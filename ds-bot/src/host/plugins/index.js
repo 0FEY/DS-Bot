@@ -16,7 +16,7 @@ import {
   validateMcpConfig,
   validateRegistryUrl,
 } from './catalog.js'
-import { hashPluginTree, localPluginDirOf } from './content-hash.js'
+import { hashPluginTree, isOversizedHashError, localPluginDirOf } from './content-hash.js'
 import { consentFingerprint, evaluateConsent } from './consent.js'
 import { envNullificationOverlay, sanitizePluginEnv } from './env.js'
 import { createKillListStore } from './kill-list.js'
@@ -779,6 +779,19 @@ export function install(rt) {
     return /^[a-z0-9._~-][a-z0-9._/-]*$/i.test(name) ? name : null
   }
 
+  function consentFingerprintForInputs(inputs) {
+    if (!inputs) return null
+    if (inputs.hashError) {
+      if (!isOversizedHashError(inputs.hashError)) return null
+      // Oversized trees cannot be byte-hashed within the default cap; bind an
+      // explicit unverified sentinel so consent still tracks version, manifest,
+      // tier, capabilities, entry, and placement, and never collides with a
+      // real SHA-256 hex digest or a null (unresolvable) hash.
+      return consentFingerprint({ ...inputs, contentHash: `unverified:${inputs.hashError.code}` })
+    }
+    return consentFingerprint(inputs)
+  }
+
   // Full re-evaluation of a running mount's consent inputs — including a fresh content
   // hash — so byte drift that does not move the package version (mutated `link:`/dev
   // trees, tampered installs) still breaks the fast path and demands re-approval. Runs
@@ -788,7 +801,8 @@ export function install(rt) {
     if (!spec || spec.activationKind === 'builtin') return null
     const inputs = await targetSecurityInputs(targetId, spec)
     if (!inputs || inputs.kind === 'builtin') return null
-    return { inputs, fingerprint: inputs.hashError ? null : consentFingerprint(inputs), hashError: inputs.hashError ?? null }
+    const unapprovableError = inputs.hashError && !isOversizedHashError(inputs.hashError) ? inputs.hashError : null
+    return { inputs, fingerprint: consentFingerprintForInputs(inputs), hashError: unapprovableError }
   }
 
 // One phrasing for the unverifiable state everywhere it surfaces, so the UI, the
@@ -799,10 +813,15 @@ function unverifiableMessage(hashError, { action = 'run' } = {}) {
   return `Plugin files cannot be verified (${detail}). It cannot ${verb} until its directory is safe to read. Remove and reinstall the plugin if the problem persists.`
 }
 
+function oversizedConsentMessage(hashError) {
+  const detail = hashError?.message ?? String(hashError ?? 'unknown error')
+  return `Plugin files exceed the content hash limit (${detail}). Its files were not hashed; approve it in Settings → Plugins to run anyway, or remove and reinstall the plugin.`
+}
+
   // The activation security gate: a resolved-but-unhashable executable tree first
-  // (fail closed — never bind consent to bytes that cannot be verified), then the kill
-  // list (absolute refusal, circuit breaker), then the consent fingerprint (updated
-  // external plugins never run under stale approval).
+  // (fail closed for symlink escapes / unreadable trees — never bind consent to them),
+  // then the kill list (absolute refusal, circuit breaker), then the consent fingerprint
+  // (updated external plugins and oversized unhashed trees never run without explicit approval).
   // Returns null for clear-or-exempt activations, otherwise `{ blocked?, inputs, fingerprint?, consentState? }`.
   async function activationSecurityCheck(targetId, spec) {
     const inputs = await targetSecurityInputs(targetId, spec)
@@ -816,10 +835,11 @@ function unverifiableMessage(hashError, { action = 'run' } = {}) {
         inputs,
       }
     }
-    if (inputs.hashError) {
-      // The tree was resolved but could not be hashed — symlink escape, read failure,
-      // or a capability overrun. Consent must never bind to unverifiable bytes, so
-      // this refuses activation with a security status instead of falling back.
+    const oversized = isOversizedHashError(inputs.hashError)
+    if (inputs.hashError && !oversized) {
+      // The tree was resolved but could not be hashed — symlink escape or read failure.
+      // Consent must never bind to unverifiable bytes, so this refuses activation with
+      // a security status instead of falling back.
       return {
         blocked: {
           status: 'unverifiable',
@@ -842,9 +862,20 @@ function unverifiableMessage(hashError, { action = 'run' } = {}) {
         kill,
       }
     }
-    const fp = consentFingerprint(inputs)
+    const fp = consentFingerprintForInputs(inputs)
     const store = pluginStore()
     const consent = evaluateConsent(own(store.consent, targetId), fp)
+    if (oversized && consent.state !== 'granted') {
+      return {
+        blocked: {
+          status: 'consent-required',
+          error: oversizedConsentMessage(inputs.hashError),
+        },
+        inputs,
+        fingerprint: fp,
+        consentState: consent.state,
+      }
+    }
     if (consent.state === 'required') {
       return {
         blocked: {
@@ -1545,12 +1576,15 @@ function unverifiableMessage(hashError, { action = 'run' } = {}) {
         } catch { /* an unresolvable target contributes no consent coverage */ }
       }
       if (evaluations.length === 0) continue
-      const hashError = evaluations.map(e => e.inputs.hashError).find(Boolean) ?? null
+      const unverifiableError = evaluations.map(e => e.inputs.hashError).find(err => err && !isOversizedHashError(err)) ?? null
+      const oversizedError = unverifiableError
+        ? null
+        : (evaluations.map(e => e.inputs.hashError).find(err => isOversizedHashError(err)) ?? null)
       const evaluated = evaluations.map(({ key, inputs }) => ({
         key,
         inputs,
-        fingerprint: hashError ? null : consentFingerprint(inputs),
-        kill: hashError
+        fingerprint: unverifiableError ? null : consentFingerprintForInputs(inputs),
+        kill: unverifiableError
           ? null
           : killListStore.evaluate({ id: key, version: inputs.version ?? null, contentHash: inputs.contentHash ?? null })
             ?? (inputs.packageName ? killListStore.evaluate({ id: `dsh:${inputs.packageName}`, version: inputs.version ?? null, contentHash: inputs.contentHash ?? null }) : null),
@@ -1562,8 +1596,9 @@ function unverifiableMessage(hashError, { action = 'run' } = {}) {
         fingerprint: fp,
       }))
       const consented = states.some(s => s.state === 'granted')
-      const unverifiable = Boolean(hashError)
-      const invalid = unverifiable || Boolean(killHit) || (!consented && states.some(s => s.state === 'required'))
+      const unverifiable = Boolean(unverifiableError)
+      const oversizedUnconsented = Boolean(oversizedError) && !consented
+      const invalid = unverifiable || Boolean(killHit) || oversizedUnconsented || (!consented && states.some(s => s.state === 'required'))
 
       if (invalid) {
         if (bundle.enabled) {
@@ -1571,10 +1606,12 @@ function unverifiableMessage(hashError, { action = 'run' } = {}) {
           if (!enforcementWarned.has(bundle.name)) {
             enforcementWarned.add(bundle.name)
             const why = unverifiable
-              ? `its files cannot be verified (${hashError?.message ?? hashError})`
+              ? `its files cannot be verified (${unverifiableError?.message ?? unverifiableError})`
               : killHit
                 ? `the kill list disabled it${killHit.reason ? `: ${killHit.reason}` : ''}`
-                : 'its content changed since it was approved'
+                : oversizedUnconsented
+                  ? `its files exceed the content hash limit (${oversizedError?.message ?? oversizedError})`
+                  : 'its content changed since it was approved'
             rt.warn?.('ds-bot: disabling plugin bundle %s in the profile: %s. It will not run at the next startup; approve it again in Settings → Plugins to re-enable.', bundle.name, why)
           }
           try {
@@ -1592,10 +1629,12 @@ function unverifiableMessage(hashError, { action = 'run' } = {}) {
         const displayKey = keys[0] ?? `dsh:${bundle.name}`
         const status = unverifiable ? 'unverifiable' : killHit ? 'killed' : 'consent-required'
         const error = unverifiable
-          ? unverifiableMessage(hashError)
+          ? unverifiableMessage(unverifiableError)
           : killHit
             ? (killHit.reason ? `Plugin disabled by the kill list: ${killHit.reason}` : 'Plugin disabled by the kill list.')
-            : 'This plugin changed since it was approved (capabilities, execution tier, executable entry, content, or placement). It needs explicit approval before it can run again.'
+            : oversizedUnconsented
+              ? oversizedConsentMessage(oversizedError)
+              : 'This plugin changed since it was approved (capabilities, execution tier, executable entry, content, or placement). It needs explicit approval before it can run again.'
         runtimeStatus.set(`plugin:${displayKey}`, { status, error })
         continue
       }
@@ -2470,7 +2509,9 @@ function unverifiableMessage(hashError, { action = 'run' } = {}) {
           const gateSpec = securitySpecForTarget(activeTargetId, desiredSlot ? { slot: desiredSlot } : {})
             ?? { activationKind: 'dsh', entry: targetEntry, bundle: bundleNow, ...(desiredSlot ? { slot: desiredSlot } : {}) }
           const gate = await activationSecurityCheck(activeTargetId, gateSpec)
-          if (!gate?.blocked) {
+          if (gate?.blocked) {
+            runtimeStatus.set(`plugin:${activeTargetId}`, { status: gate.blocked.status, error: gate.blocked.error })
+          } else {
             const enableRes = await pm.setBundleEnabled(actualPkg, true)
             if (enableRes?.application === 'applied' || enableRes?.application === 'overridden') {
               enabledByUsBundles.add(actualPkg)
@@ -2688,7 +2729,7 @@ function unverifiableMessage(hashError, { action = 'run' } = {}) {
           await refreshBundles()
           const restored = cachedBundles.get(bundle.name)
           const inputs = await targetSecurityInputs(targetId, { activationKind: 'dsh', entry, bundle: restored ?? bundle })
-          const fp = inputs && inputs.kind === 'dsh' && !inputs.hashError ? consentFingerprint(inputs) : null
+          const fp = inputs && inputs.kind === 'dsh' ? consentFingerprintForInputs(inputs) : null
           const consentState = fp ? evaluateConsent(own(pluginStore().consent, targetId), fp).state : null
           if (fp && consentState === 'granted') await pm.setBundleEnabled(bundle.name, true)
         } catch (reenableError) {
@@ -2727,6 +2768,14 @@ function unverifiableMessage(hashError, { action = 'run' } = {}) {
                 pendingRestartPackages.set(bundle.name, { action: 'enable', reason: enableRes.restartReason ?? 'no-hmr' })
               }
             }
+          }
+        } else if (inputs && inputs.kind === 'dsh' && isOversizedHashError(inputs.hashError)) {
+          const kill = killHitForInputs(targetId, inputs)
+          if (!kill) {
+            runtimeStatus.set(`plugin:${targetId}`, {
+              status: 'consent-required',
+              error: oversizedConsentMessage(inputs.hashError),
+            })
           }
         }
       } catch (consentError) {
@@ -2899,16 +2948,15 @@ function unverifiableMessage(hashError, { action = 'run' } = {}) {
         { code: 'bot/refused' },
       )
     }
-    if (inputs.hashError) {
-      // Consent can never be recorded for bytes that cannot be verified: approving
-      // would bind a fingerprint computed without a content hash, which is exactly
-      // the gap fail-closed hashing exists to close.
+    if (inputs.hashError && !isOversizedHashError(inputs.hashError)) {
+      // Consent can never be recorded for escaping symlinks or unreadable trees:
+      // approving would bind a fingerprint over an unsafe or unreadable directory.
       throw Object.assign(
         new Error(unverifiableMessage(inputs.hashError, { action: 'approve' })),
         { code: 'bot/refused' },
       )
     }
-    const fp = consentFingerprint(inputs)
+    const fp = consentFingerprintForInputs(inputs)
     const store = pluginStore()
     store.consent[targetId] = { fingerprint: fp, grantedAt: new Date().toISOString() }
     lastSyncSignature = fingerprint(store)

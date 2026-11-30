@@ -601,6 +601,43 @@ test('PluginsPage shows consent-required with an Approve action, the reason bann
   assert.deepEqual(consentCalls, ['mcp:notes', 'mcp:notes'])
 })
 
+test('PluginsPage shows oversized content-hash consent reason in detail banner with Approve CTA', async () => {
+  const oversizedError = 'Plugin files exceed the content hash limit (Plugin directory exceeds the 52428800 byte content hash limit.). Its files were not hashed; approve it in Settings → Plugins to run anyway, or remove and reinstall the plugin.'
+  const oversizedView = {
+    ...SAMPLE_VIEW,
+    plugins: SAMPLE_VIEW.plugins.map(p => (p.id === 'dsh:dsh-ego-browser'
+      ? {
+        ...p,
+        installed: true,
+        enabled: false,
+        active: false,
+        status: 'consent-required',
+        consentRequired: true,
+        error: oversizedError,
+      }
+      : p)),
+  }
+  const consentCalls = []
+  const { draw } = mountPluginsPage({
+    view: oversizedView,
+    actions: {
+      pluginsConsent: id => { consentCalls.push(id); return Promise.resolve({ view: oversizedView }) },
+    },
+  })
+  draw()
+  await flush()
+  let tree = draw()
+  findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-main' && textOf(n).includes('Ego Lite Browser'))[0].props.onClick()
+  tree = draw()
+  assert.match(textOf(tree), /exceed the content hash limit/i, 'detail banner shows the oversized reason instead of generic drift text')
+  assert.doesNotMatch(textOf(tree), /This plugin changed since it was approved/)
+  const detailApproves = findAll(tree, n => n.type === 'button' && textOf(n) === 'Approve')
+  assert.equal(detailApproves.length, 1)
+  detailApproves[0].props.onClick()
+  await flush()
+  assert.deepEqual(consentCalls, ['dsh:dsh-ego-browser'])
+})
+
 test('PluginsPage shows killed plugins as stopped without enable controls and unverifiable plugins as unverifiable', async () => {
   const killedView = {
     ...SAMPLE_VIEW,
