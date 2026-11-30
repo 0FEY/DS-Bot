@@ -38,15 +38,44 @@ test('resolveExecutionDefinition uses exec.definition on 0.2.3 without falling b
   assert.equal(resolveExecutionDefinition(v023, { name: 'bash', agent, definition: staleDef }), undefined)
   const throwing023 = { getAll: () => [], get: () => { throw new Error('TOOL_REGISTRY_UNAVAILABLE') } }
   assert.equal(resolveExecutionDefinition(throwing023, { name: 'bash', agent, definition: directDef }), undefined)
-  // Nested PTC calls (exec.rootCallId !== undefined) validate identity via tools.registered()
+  // Direct 0.2.3 executions carry both callId and rootCallId (rootCallId = input.rootCallId ?? callId)
+  // with no `parent`; they must validate against the selected root via tools.get(), never tools.registered().
+  const shadowedRoot023 = {
+    getAll: () => [{ name: 'bash', from: 'root-shadow' }],
+    get: () => ({ name: 'bash', from: 'root-shadow' }),
+    registered: (name) => (name === 'bash' ? directDef : undefined),
+  }
+  assert.equal(resolveExecutionDefinition(shadowedRoot023, {
+    name: 'bash',
+    agent,
+    callId: 'c-1',
+    rootCallId: 'c-1',
+    definition: directDef,
+  }), undefined)
+  // Nested PTC calls (exec.parent !== undefined) validate identity via tools.registered()
   // because tools.get() only exposes run_code under a PTC root.
   const ptc023 = {
     getAll: () => [{ name: 'run_code' }],
     get: (name) => (name === 'run_code' ? { name: 'run_code' } : undefined),
     registered: (name) => (name === 'bash' ? directDef : undefined),
   }
-  assert.equal(resolveExecutionDefinition(ptc023, { name: 'bash', agent, rootCallId: 'rc-1', definition: directDef }), directDef)
-  assert.equal(resolveExecutionDefinition(ptc023, { name: 'bash', agent, rootCallId: 'rc-1', definition: staleDef }), undefined)
+  const parentExec = { name: 'run_code', callId: 'rc-1', rootCallId: 'rc-1' }
+  assert.equal(resolveExecutionDefinition(ptc023, {
+    name: 'bash',
+    agent,
+    callId: 'c-2',
+    rootCallId: 'rc-1',
+    parent: parentExec,
+    definition: directDef,
+  }), directDef)
+  assert.equal(resolveExecutionDefinition(ptc023, {
+    name: 'bash',
+    agent,
+    callId: 'c-3',
+    rootCallId: 'rc-1',
+    parent: parentExec,
+    definition: staleDef,
+  }), undefined)
 
   // End-to-end check on steerShellExecute: neither an absent exec.definition nor a stale
   // exec.definition replaced in the live 0.2.3 registry may execute before DSH's dispatch check.
@@ -276,6 +305,10 @@ test('extra-folders omits working_directory prose when 0.2.3 tool registry does 
   const section = ctx.sections.get('bot-extra-folders')
   const textWithout = section.text({ agent: { id: 'bot-1' } })
   assert.doesNotMatch(textWithout, /working_directory/)
+
+  ctx.tools.getAll = () => []
+  const textEmpty = section.text({ agent: { id: 'bot-1' } })
+  assert.doesNotMatch(textEmpty, /working_directory/)
 
   ctx.tools.getAll = () => [{ name: 'read' }, { name: 'working_directory' }]
   const textWith = section.text({ agent: { id: 'bot-1' } })

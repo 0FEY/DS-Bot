@@ -2,8 +2,12 @@
 // DSH 0.2.2 exposes `ctx.tools.executable(name, agent, toolSet)` (and `get()`).
 // DSH 0.2.3 snapshots each model step's tool definitions onto `exec.definition` and
 // revalidates at dispatch start that the live registry still offers that exact object:
-// top-level calls resolve against `ctx.tools.get(name, agent)`, while nested PTC calls
-// (`exec.rootCallId !== undefined`) resolve against `ctx.tools.registered(name, agent)`.
+// top-level calls (`exec.parent === undefined`, even though `rootCallId` is set on every
+// execution) resolve against the selected root via `ctx.tools.get(name, agent)`. Nested
+// PTC calls (`exec.parent !== undefined`) resolve against `ctx.tools.registered(name, agent)`
+// when runtime-visible (note: `registered` is currently a private `ToolsService` helper,
+// not part of the public `ToolRegistry` surface; if absent, falling back to `get()` yields
+// `undefined` and safely defers to `next()`).
 // Callers bypassing `next()` must neither fall back to live lookups when `exec.definition`
 // is absent nor run a stale `exec.definition` after replacement/unload.
 
@@ -20,7 +24,8 @@ export function resolveExecutionDefinition(tools, exec) {
     if (captured === undefined) return undefined
     const name = exec?.name
     if (typeof name === 'string' && name !== '') {
-      const lookup = exec.rootCallId !== undefined && typeof tools?.registered === 'function'
+      const isNested = exec.parent !== undefined
+      const lookup = isNested && typeof tools?.registered === 'function'
         ? () => tools.registered(name, exec.agent)
         : typeof tools?.get === 'function'
           ? () => tools.get(name, exec.agent)

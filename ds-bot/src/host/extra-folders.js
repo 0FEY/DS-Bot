@@ -106,7 +106,7 @@ export function install(rt) {
   const hasWorkingDirectoryTool = (agent) => {
     if (agent === undefined) return true
     const listed = toolSchemasOf(ctx, agent)
-    if (listed !== undefined) return listed.length === 0 || listed.some(schema => schema.name === 'working_directory')
+    if (listed !== undefined) return listed.some(schema => schema.name === 'working_directory')
     const probed = toolSchemasByName(ctx, agent, ['working_directory'])
     if (probed !== undefined) return probed.length > 0
     return true
