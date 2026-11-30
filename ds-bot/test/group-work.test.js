@@ -603,6 +603,59 @@ test('a worker can ask a second question in its recovered group clarification tu
   await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
 })
 
+for (const end of ['disposed', 'interrupted', 'completed']) test(`startup checks a consumed pending group question when its caller is ${end}`, async (t) => {
+  let host
+  host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
+  const room = rt.roomOf('r1')
+  const { workId } = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const { targetWorkId, message } = rt.askBackWork(workId, 'Which guide should I check?')
+  rt.coordDb.parkWaiting(workId)
+  const caller = host.agentOf('ga')
+  const events = []
+  caller.session.snapshotEvents = () => events
+  const recordAttempt = (turn, source, reason) => {
+    events.push(
+      { seq: events.length + 1, type: 'turn/start', data: { turn } },
+      { seq: events.length + 2, type: 'user/message', data: { source } },
+    )
+    if (reason !== undefined) events.push({ seq: events.length + 1, type: 'turn/end', data: { turn, reason } })
+  }
+  await rt.wakeRoomClarification(targetWorkId, 'ask', message)
+  const first = host.begin('ga')
+  rt.coordDb.ackInboxSeq(targetWorkId, message.seq)
+  assert.equal(rt.coordDb.listInbox(targetWorkId, { unreadOnly: true }).length, 0)
+  const reason = { kind: 'aborted', reason: { kind: 'disposed' } }
+  recordAttempt(1, first.source, end === 'disposed' ? reason : end === 'completed' ? { kind: end } : undefined)
+  host.emit('ga', 'turn/end', { turn: 1, reason })
+  assert.equal((await rt.queryDeliveryStatus('ga', { idempotencyKey: first.source.exchangeId })).status,
+    end === 'completed' ? 'completed' : 'aborted')
+  await rt.settleRoomBatches()
+  if (end === 'completed') {
+    assert.equal(caller.inbox.nextTurn.length, 0, 'a completed caller can still answer without a replay')
+    return
+  }
+  assert.equal(caller.inbox.nextTurn.length, 1, 'reconciliation must requeue a consumed question interrupted by shutdown')
+  await rt.settleRoomBatches()
+  assert.equal(caller.inbox.nextTurn.length, 1, 'the parked replay must not be queued twice')
+  const second = host.begin('ga')
+  assert.notEqual(second.source.exchangeId, first.source.exchangeId)
+  assert.match(text(second), /Which guide should I check\?/)
+  recordAttempt(2, second.source, reason)
+  host.emit('ga', 'turn/end', { turn: 2, reason })
+  await rt.settleRoomBatches()
+  assert.equal(caller.inbox.nextTurn.length, 1, 'a second shutdown must not strand the question')
+  const third = host.begin('ga')
+  assert.notEqual(third.source.exchangeId, second.source.exchangeId)
+  await host.tool('answer_work', { work_id: workId, answer: 'Check the setup guide.' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').inbox.nextTurn.length === 1)
+  assert.match(text(host.begin('gb')), /Check the setup guide\./)
+  host.finish('gb', 'The setup guide is correct.')
+  await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+  await rt.settleRoomBatches()
+  assert.equal(caller.inbox.nextTurn.length, 0, 'an answered question must not be replayed')
+})
+
 for (const [queued, outcome] of [false, true].flatMap(queued =>
   ['aborted', 'completed', 'yielded', 'running'].map(outcome => [queued, outcome]))) test(
   `startup delivers a saved group question ${queued ? 'parked in' : 'that never reached'} the caller inbox (${outcome})`, async (t) => {

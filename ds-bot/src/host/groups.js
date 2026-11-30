@@ -947,16 +947,22 @@ export function install(rt) {
     if (message === undefined) return true
     const { payload, seq } = message
     const role = kind === 'ask' ? 'ask_back' : 'answer'
-    const exchangeId = roomClarificationKey(workId, seq)
+    const key = roomClarificationKey(workId, seq)
+    const restartPrefix = `${key}:restart:`
+    const restartKey = kind === 'ask' && message.dshIdempotencyKey?.startsWith(restartPrefix) ? message.dshIdempotencyKey : undefined
+    let exchangeId = restartKey ?? key
     let attemptedAnswer = false
     try {
       const session = await groupSessionFor(room, member)
       if (session === undefined) return true
       let queuedAgent
+      let interruptedAsk = false
       if (recover) {
         const delivery = await rt.queryDeliveryStatus(session.id, { idempotencyKey: exchangeId })
+        interruptedAsk = kind === 'ask' && delivery?.status === 'aborted' && delivery.consumed === true
+          && (delivery.cancelCause === 'disposed' || delivery.cancelCause === 'interrupted' || delivery.turnEndKind === 'interrupted')
         if (delivery?.status === 'queued') queuedAgent = await rt.resolveAgent(session.id)
-        else if (delivery?.status !== 'not_found') return true
+        else if (!interruptedAsk && (delivery?.status !== 'not_found' || (message.readAt != null && restartKey === undefined))) return true
       }
       const latest = handle.getWork(workId)
       if (latest === undefined || TERMINAL_STATUSES.has(latest.status) || isHeldRoomStatus(latest.status)) return true
@@ -965,6 +971,10 @@ export function install(rt) {
         if (recover && (!asker || TERMINAL_STATUSES.has(asker.status) || isHeldRoomStatus(asker.status))) return true
         const waits = handle.listWaits({ workId: payload.askWork, kind: 'ask', status: 'open' })
         if (!waits.some(wait => wait.waitId === message.waitId)) return true
+        if (interruptedAsk) {
+          exchangeId = restartPrefix + randomUUID()
+          if (!handle.replaceInboxDeliveryKey(workId, seq, message.dshIdempotencyKey, exchangeId)) return true
+        }
         if (queuedAgent !== undefined) {
           // Questions are keyed per inbox row; the caller's active key may belong to its own delegation.
           const queued = findParkedRoomDelivery(queuedAgent, exchangeId)
@@ -2760,9 +2770,16 @@ export function install(rt) {
         handle.stopWork(work.workId, { reason: 'Orphaned caller room work after restart' })
       }
     }
-    for (const { workId } of active) {
-      for (const message of handle.listInbox(workId, { unreadOnly: true, includeNotes: false, limit: Infinity })) {
-        if (message.kind === 'ask') await wakeRoomClarification(workId, 'ask', message, { recover: true })
+    const activeIds = new Set(active.map(work => work.workId))
+    const askWaitsByCaller = new Map()
+    for (const wait of handle.listWaits({ kind: 'ask', status: 'open', limit: Infinity })) {
+      if (!activeIds.has(wait.targetWorkId)) continue
+      if (!askWaitsByCaller.has(wait.targetWorkId)) askWaitsByCaller.set(wait.targetWorkId, new Set())
+      askWaitsByCaller.get(wait.targetWorkId).add(wait.waitId)
+    }
+    for (const [workId, waits] of askWaitsByCaller) {
+      for (const message of handle.listInbox(workId, { includeNotes: false, limit: Infinity })) {
+        if (message.kind === 'ask' && waits.has(message.waitId)) await wakeRoomClarification(workId, 'ask', message, { recover: true })
       }
     }
   }

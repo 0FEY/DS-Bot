@@ -3503,6 +3503,13 @@ export function openCoordinationDb({
     if (bounded) args.push(limit)
     return db.prepare(sql).all(...args).map(mapWait)
   }
+  function replaceInboxDeliveryKey(workId, seq, previousKey, idempotencyKey) {
+    ensureOpen()
+    return db.prepare(`
+      UPDATE inbox SET dsh_idempotency_key = ?
+      WHERE work_id = ? AND seq = ? AND dsh_idempotency_key IS ?
+    `).run(idempotencyKey, workId, seq, previousKey ?? null).changes === 1
+  }
   function getSnapshot({ botId, roomId } = {}) {
     ensureOpen()
     const works = listWorks({ botId, roomId, limit: 1000 })
@@ -3579,6 +3586,7 @@ export function openCoordinationDb({
     getCall,
     listCalls,
     listInbox,
+    replaceInboxDeliveryKey,
     listWaits,
     getSnapshot,
   }
