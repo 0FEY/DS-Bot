@@ -9,6 +9,7 @@ import { sendsOnEnter } from './enter-key.js'
 import { relativeShort } from './text.js'
 import { alwaysAllowScopeLabel, cleanApprovalReason } from './approval-helpers.js'
 import { hostText, mdLabels, t } from './i18n.js'
+import { ACTIVE_TASK_STATUSES, isActiveTask } from './task-status.js'
 
 // -------------------------------------------------------------------------
 // Background tasks UI (#783):
@@ -20,9 +21,7 @@ import { hostText, mdLabels, t } from './i18n.js'
 // - Right-panel read-only task viewer (`TaskReaderView`) reusing BotPanel
 // - Details drawer task section (`DetailsTaskList`)
 
-export const ACTIVE_TASK_STATUSES = new Set(['running', 'waiting_work', 'waiting_approval'])
-
-export const isActiveTask = task => task !== undefined && task !== null && ACTIVE_TASK_STATUSES.has(task.status)
+export { ACTIVE_TASK_STATUSES, isActiveTask }
 
 const taskSort = (a, b) => {
   const aRank = a.status === 'waiting_approval' ? 0 : isActiveTask(a) ? 1 : 2

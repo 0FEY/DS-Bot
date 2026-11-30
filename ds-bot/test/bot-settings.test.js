@@ -23,7 +23,7 @@ runInNewContext(outputFiles[0].text, {
   module, exports: module.exports,
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { AvatarEditor, BotSettingsForm, CharacterGrid, InlineText, registerShape } = module.exports
+const { AvatarEditor, BotSettingsForm, CharacterGrid, InlineText, deleteConsequences, registerShape } = module.exports
 
 function walk(node, found = []) {
   if (Array.isArray(node)) { for (const child of node) walk(child, found); return found }
@@ -242,4 +242,17 @@ test('CharacterGrid stays a flat 20-button grid for legacy and aliased Bot shape
   }
   const afterUnregister = walk(CharacterGrid({ look: { shape: 'ring', color: 'blue' }, onShape() {}, onColor() {} })).filter(node => node.props?.className === 'bt-shape')
   assert.equal(afterUnregister.length, 20)
+})
+
+test('deleting a Bot lists the groups it leaves without an admin and the tasks it stops', () => {
+  const rooms = [
+    { id: 'r1', name: 'Research', admin: 'b', members: ['b', 'c'] },
+    { id: 'r2', name: 'Ops', admin: 'b', members: ['c'] },
+    { id: 'r3', name: 'Docs', admin: 'c', members: ['b', 'c'] },
+  ]
+  const tasks = [{ status: 'running' }, { status: 'waiting_approval' }, { status: 'done' }, { status: 'failed' }]
+  assert.equal(JSON.stringify(deleteConsequences({ ...bot, tasks }, { rooms })), JSON.stringify(['Research will have no admin.', '2 background tasks stop.']))
+  assert.equal(JSON.stringify(deleteConsequences({ ...bot, tasks: [{ status: 'waiting_work' }, { status: 'cancelled' }] }, { rooms: [] })), JSON.stringify(['1 background task stops.']))
+  assert.equal(JSON.stringify(deleteConsequences({ ...bot, tasks: [{ status: 'done' }] }, { rooms: rooms.slice(1) })), JSON.stringify([]))
+  assert.equal(JSON.stringify(deleteConsequences(bot, {})), JSON.stringify([]))
 })
