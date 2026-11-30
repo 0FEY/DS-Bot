@@ -325,9 +325,10 @@ export function install(rt) {
     const route = splitRef(ref)
     if (route === undefined) return undefined
     scope.models ??= new Map()
-    if (!scope.models.has(ref)) scope.models.set(ref, rt.localAgentWorkspaceModels(route.provider, route.model, scope.cwd))
+    if (!scope.models.has(ref)) scope.models.set(ref, rt.localAgentWorkspaceModels(route.provider, route.model, scope.cwd, { discoverDefault: scope.discoverDefault }))
     return scope.models.get(ref)
   }
+  rt.workspaceModels = workspaceModels
 
   // The thinking levels a model serves: `{efforts: [{id, name, description?}],
   // defaultEffort?}`, or undefined when it has none or the provider cannot say.
@@ -356,8 +357,8 @@ export function install(rt) {
   // A provider's model list can change in DSH settings without any event, so a picker
   // that is about to be used asks for a `fresh` one. Entries for models a Bot uses
   // also carry their `reasoning`, so the picker can offer thinking levels.
-  async function catalog({ fresh = false } = {}) {
-    if (!fresh && Date.now() - catalogCache.at < CATALOG_TTL_MS && catalogCache.value.length > 0) return answerable(catalogCache.value)
+  async function catalog({ fresh = false, localReasoning = true } = {}) {
+    if (!fresh && localReasoning && Date.now() - catalogCache.at < CATALOG_TTL_MS && catalogCache.value.length > 0) return answerable(catalogCache.value)
     // The host is gone: the last answer stands, and no service is read again.
     const service = llm()
     if (service === undefined) return answerable(catalogCache.value)
@@ -389,11 +390,14 @@ export function install(rt) {
     // a provider listed with its key again lifts what its missing key blocked.
     rt.unblockBots?.({ keyed: new Set(entries.filter(entry => !entry.needsKey).map(entry => entry.provider)) })
     const used = new Set(Object.values(state.bots ?? {}).flatMap(bot => [bot.model, bot.appliedModel].filter(Boolean)))
+    if (!localReasoning) {
+      for (const ref of used) if (isLocal(ref)) used.delete(ref)
+    }
     await Promise.all(entries.filter(entry => used.has(entry.ref)).map(async (entry) => {
       const reasoning = await reasoningOf(entry.ref)
       if (reasoning !== undefined) entry.reasoning = reasoning
     }))
-    catalogCache = { at: Date.now(), value: entries }
+    if (localReasoning) catalogCache = { at: Date.now(), value: entries }
     return answerable(entries)
   }
 

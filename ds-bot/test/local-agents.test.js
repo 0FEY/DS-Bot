@@ -2374,6 +2374,26 @@ test('the OpenCode picker keeps workspace models from the live catalog', async (
   assert.deepEqual(projectModel.reasoning.efforts.map(effort => effort.id), ['low', 'high', 'max'])
 })
 
+test('OpenCode can list workspace models while using CLI default', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const other = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const adapter = makeAdapter({ cwdFor: async () => cwd, acpArgs: ['--opencode-thoughts', `--opencode-workspace=${cwd}`] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true })
+    rmSync(other, { recursive: true, force: true })
+  })
+  const provider = 'local-opencode'
+  await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider })))
+  assert.ok((await adapter.listModels(provider)).some(model => model.id === 'project/model'))
+  assert.deepEqual(await adapter.modelsInWorkspace(provider, 'default', cwd), [{ id: 'default' }])
+  const listing = await adapter.modelsInWorkspace(provider, 'default', cwd, { discoverDefault: true })
+  assert.ok(listing.some(model => model.id === 'project/model'), 'include models advertised by the caller\'s workspace')
+  const otherListing = await adapter.modelsInWorkspace(provider, 'default', other, { discoverDefault: true })
+  assert.ok(otherListing.some(model => model.id === 'fake-small'))
+  assert.ok(!otherListing.some(model => model.id === 'project/model'), 'do not inherit another workspace\'s models')
+})
+
 test('OpenCode does not reuse unselected model thinking levels in another workspace', async (t) => {
   const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
   const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
@@ -2391,6 +2411,32 @@ test('OpenCode does not reuse unselected model thinking levels in another worksp
   await collect(adapter.stream(options('s2', [user('m2', 'Hello')], { provider })))
   const secondModel = await adapter.resolveModel(provider, 'fake-large')
   assert.deepEqual(secondModel.reasoning?.efforts.map(effort => effort.id), ['low', 'medium', 'high', 'max'])
+})
+
+test('OpenCode CLI-default workspace listings refresh after a live catalog update', async (t) => {
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  const provider = 'local-opencode'
+  const first = join(tmpdir(), 'first')
+  const other = join(tmpdir(), 'other')
+  const options = { discoverDefault: true }
+  const before = [{ id: 'first/old-model' }]
+  const after = [{ id: 'first/new-model' }]
+  const unchanged = [{ id: 'other/model' }]
+  let current = before
+  const probe = t.mock.method(adapter, 'askModels', async (_route, _epoch, cwd, _target, { publishWorkspaceModels }) => {
+    const entries = cwd === first ? current : unchanged
+    publishWorkspaceModels(new Map([[entries[0].id, []]]))
+    return entries
+  })
+
+  assert.deepEqual(await adapter.modelsInWorkspace(provider, 'default', first, options), before)
+  assert.deepEqual(await adapter.modelsInWorkspace(provider, 'default', other, options), unchanged)
+  current = after
+  adapter.recordDiscoveredModels(provider, after, { cwd: first, liveModel: after[0].id })
+  assert.deepEqual(await adapter.modelsInWorkspace(provider, 'default', first, options), after)
+  assert.deepEqual(await adapter.modelsInWorkspace(provider, 'default', other, options), unchanged)
+  assert.equal(probe.mock.callCount(), 3)
 })
 
 test('a reopened OpenCode Session refreshes probed levels only in its workspace', async (t) => {

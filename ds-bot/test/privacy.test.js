@@ -596,6 +596,181 @@ test('the others only see the name and role of a private Bot', async (t) => {
   assert.match(own, /Diary \(Notes, .*private, you\) — Keep the diary of the user\./)
 })
 
+test('list_bot_models only shows workspace models and thinking levels from accessible Bots', async (t) => {
+  const { rt, ctx, diary, project, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-opencode'
+  const reasoning = id => ({ efforts: [{ id }], defaultEffort: id })
+  rt.botOf('b').model = `${route}/shared`
+  rt.botOf('b').workDir = project
+  rt.botOf(P).model = `${route}/shared`
+  ctx.llm.listProviders = () => [{ id: 'deepseek' }, { id: route }]
+  ctx.llm.listModels = async provider => provider === route ? [{ id: 'shared' }, { id: 'diary/model' }] : [{ id: 'flash' }]
+  let routeReasoningReads = 0
+  ctx.llm.resolveModelInfo = async provider => {
+    if (provider !== route) return {}
+    routeReasoningReads += 1
+    return { reasoning: reasoning('diary-level') }
+  }
+  rt.isLocalAgentAvailable = () => true
+  const probed = []
+  rt.localAgentWorkspaceModels = (provider, _model, cwd) => {
+    if (provider !== route) return undefined
+    probed.push(cwd)
+    return Promise.resolve(cwd === diary
+      ? [{ id: 'shared', reasoning: reasoning('diary-level') }, { id: 'diary/model' }]
+      : [{ id: 'shared', reasoning: reasoning('project-level') }, { id: 'project/model' }])
+  }
+
+  const others = await tool('list_bot_models', {}, 'a')
+  assert.doesNotMatch(others, /diary\/model|diary-level/)
+  assert.match(others, /deepseek\/flash/)
+  assert.match(others, /local-opencode\/project\/model/)
+  assert.match(others, /local-opencode\/shared.*thinking: project-level/)
+  assert.deepEqual(probed, [project])
+
+  const own = await tool('list_bot_models', {}, P)
+  assert.match(own, /local-opencode\/diary\/model/)
+  assert.match(own, /local-opencode\/shared.*thinking: diary-level/)
+  assert.equal(routeReasoningReads, 0)
+})
+
+test('list_bot_models never falls back to workspace models from the route-wide catalog', async (t) => {
+  const { rt, ctx, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-opencode'
+  rt.botOf(P).model = `${route}/diary/model`
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'diary/model' }]
+  rt.isLocalAgentAvailable = () => true
+  let probed = false
+  rt.localAgentWorkspaceModels = async () => {
+    probed = true
+    throw new Error('diary/model')
+  }
+  const empty = /^No models are configured\./
+  assert.match(await tool('list_bot_models', {}, 'a'), empty)
+  assert.equal(probed, false)
+
+  rt.botOf('b').model = `${route}/shared`
+  assert.match(await tool('list_bot_models', {}, 'a'), empty)
+  assert.equal(probed, true)
+})
+
+test('list_bot_models shows Main the static defaults of installed CLIs without accessible Bots on those routes', async (t) => {
+  const { rt, ctx, tool, stop } = await start()
+  t.after(stop)
+  const routes = ['local-opencode', 'local-claude-code']
+  rt.botOf(P).model = 'local-opencode/diary/model'
+  ctx.llm.listProviders = () => [...routes, 'local-codex-cli'].map(id => ({ id }))
+  ctx.llm.listModels = async (provider) => provider === routes[0]
+    ? [{ id: 'default' }, { id: 'diary/model' }] : [{ id: 'default' }]
+  const probed = []
+  rt.isLocalAgentAvailable = () => true
+  rt.isLocalAgentInstalled = route => routes.includes(route)
+  rt.localAgentWorkspaceModels = (route) => {
+    probed.push(route)
+    return Promise.resolve([])
+  }
+
+  const result = await tool('list_bot_models', {}, 'a')
+  assert.match(result, /^- local-opencode\/default \(CLI default\)/m)
+  assert.match(result, /^- local-claude-code\/default \(CLI default\)/m)
+  assert.doesNotMatch(result, /diary\/model|local-codex-cli/)
+  assert.deepEqual(probed, [])
+})
+
+test('list_bot_models discovers named choices and keeps the CLI default in accessible OpenCode workspaces', async (t) => {
+  const { rt, ctx, project, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-opencode'
+  const writer = rt.botOf('b')
+  writer.workDir = project
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'default' }, { id: 'diary/model' }]
+  rt.isLocalAgentAvailable = () => true
+  rt.localAgentWorkspaceModels = async (_route, model, cwd, { discoverDefault } = {}) => {
+    assert.equal(cwd, project)
+    return model === 'default' && !discoverDefault ? [{ id: 'default' }] : [{ id: 'project/model' }]
+  }
+
+  for (const model of ['project/model', 'default']) {
+    writer.model = `${route}/${model}`
+    const result = await tool('list_bot_models', {}, 'a')
+    assert.match(result, /^- local-opencode\/default \(CLI default\)/m)
+    assert.match(result, /^- local-opencode\/project\/model/m)
+    assert.doesNotMatch(result, /diary\/model/)
+  }
+})
+
+test('list_bot_models fills in reasoning from another named model probe in the same workspace', async (t) => {
+  const { rt, ctx, diary, project, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-opencode'
+  rt.botOf('a').model = `${route}/first`
+  rt.botOf('a').workDir = project
+  rt.botOf('b').model = `${route}/second`
+  rt.botOf('b').workDir = project
+  rt.botOf(P).model = `${route}/second`
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'default' }]
+  rt.isLocalAgentAvailable = () => true
+  const reasoning = id => ({ efforts: [{ id }] })
+  rt.localAgentWorkspaceModels = async (_route, model, cwd) => [
+    { id: 'first', ...(cwd === project && model === 'first' ? { reasoning: reasoning('first-level') } : {}) },
+    { id: 'second', ...(cwd === diary || model === 'second' ? { reasoning: reasoning(cwd === diary ? 'diary-level' : 'second-level') } : {}) },
+  ]
+
+  const result = await tool('list_bot_models', {}, 'a')
+  assert.match(result, /^- local-opencode\/first.*thinking: first-level/m)
+  assert.match(result, /^- local-opencode\/second.*thinking: second-level/m)
+  assert.doesNotMatch(result, /diary-level/)
+  const own = await tool('list_bot_models', {}, P)
+  assert.doesNotMatch(own.split('\n').find(line => line.startsWith('- local-opencode/first')), /first-level/)
+  assert.match(own, /^- local-opencode\/second.*thinking: diary-level/m)
+})
+
+test('list_bot_models does not trust live discoveries from a route without workspace probing', async (t) => {
+  const { rt, ctx, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-acp-example'
+  rt.botOf('b').model = `${route}/shared`
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'default' }, { id: 'shared', name: 'Diary shared model' }, { id: 'diary/model' }]
+  ctx.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'diary-level' }] } })
+  rt.isLocalAgentAvailable = () => true
+
+  const result = await tool('list_bot_models', {}, 'a')
+  assert.match(result, /local-acp-example\/default/)
+  assert.match(result, /local-acp-example\/shared/)
+  assert.doesNotMatch(result, /diary/i)
+})
+
+test('list_bot_models discards a workspace that becomes private while its catalog is loading', async (t) => {
+  const { rt, ctx, diary, tool, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const route = 'local-opencode'
+  rt.botOf(P).model = `${route}/diary/model`
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'diary/model' }]
+  rt.isLocalAgentAvailable = () => true
+  const entered = Promise.withResolvers()
+  const probe = Promise.withResolvers()
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    entered.resolve(cwd)
+    return probe.promise
+  }
+
+  const listing = tool('list_bot_models', {}, 'a')
+  try {
+    assert.equal(await entered.promise, diary)
+    await rt.updateBot(P, { private: true })
+  } finally {
+    probe.resolve([{ id: 'diary/model' }])
+  }
+  assert.doesNotMatch(await listing, /diary\/model/)
+})
+
 test('other Bots cannot reach a private Bot through the tools between Bots', async (t) => {
   const { run, stop } = await start()
   t.after(stop)
