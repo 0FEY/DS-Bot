@@ -3989,7 +3989,7 @@ export function install(rt) {
   }))
 
   async function consumeTaskReport(task, agent) {
-    if (agent.status !== 'running') return
+    if (agent.status !== 'running' || rt.taskReportHasImOrigin?.(task.id)) return
     if (settling.has(task.id)) {
       let readers = reportsReadWhileSettling.get(task.id)
       if (readers === undefined) reportsReadWhileSettling.set(task.id, readers = new Set())
