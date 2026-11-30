@@ -1664,10 +1664,18 @@ function oversizedConsentMessage(hashError) {
       }
 
       // Bytes are consented (or never consented yet). Clear any prior blocked security
-      // status across non-native keys and consented native keys for this bundle, while
-      // leaving unconsented sibling native cards and unrelated restart/activation errors untouched.
+      // status across non-native keys and consented native keys for this bundle; for
+      // unconsented native keys, clear stale `killed`/`unverifiable` (e.g. after a
+      // lifted revocation) while leaving `consent-required` untouched.
       const keysToClear = keys.filter(k => !nativePlugins.has(k) || states.some(s => s.key === k && s.state === 'granted'))
       clearBlockedStatusForKeys(keysToClear)
+      for (const k of keys) {
+        if (!nativePlugins.has(k) || keysToClear.includes(k)) continue
+        const cur = runtimeStatus.get(`plugin:${k}`)
+        if (cur && (cur.status === 'killed' || cur.status === 'unverifiable')) {
+          runtimeStatus.delete(`plugin:${k}`)
+        }
+      }
       const bareKey = `dsh:${bundle.name}`
       const bareState = states.find(s => s.key === bareKey)
       if (bareState?.fingerprint && bareState.state === 'baseline' && !states.some(s => s.state === 'granted' || s.state === 'required')) {
@@ -1677,7 +1685,7 @@ function oversizedConsentMessage(hashError) {
       // bytes are covered by a valid approval again — and never for a slot-bound bundle
       // the user has since switched away from.
       if (consented && enforcementDisabled.has(bundle.name) && bundle.enabled === false) {
-        const slotBoundKeys = keys.filter(k => Boolean(findKnownEntry(k, catalogEntries)?.slot || slotOfTarget(k)))
+        const slotBoundKeys = keys.filter(k => Boolean(findKnownEntry(k, catalogEntries)?.slot || nativePlugins.get(k)?.slot || slotOfTarget(k)))
         const slotAllowsAutoEnable = slotBoundKeys.length === 0
           || slotBoundKeys.some(k => slotOfTarget(k) !== null)
         if (!slotAllowsAutoEnable) {
@@ -3043,7 +3051,11 @@ function oversizedConsentMessage(hashError) {
     // desired slot target. For an INACTIVE slot plugin (e.g. a switched-out browser
     // plugin approved before clicking Use), approval verifies and stores the placement
     // consent without prematurely executing or switching to the bundle.
-    const shouldEnableBundle = !intendedSlot || desiredSlotTarget(intendedSlot) === targetId
+    const effectiveSlot = intendedSlot ?? inputs.slot ?? null
+    const canonicalTarget = directNativeId ?? targetId
+    const shouldEnableBundle = !effectiveSlot
+      || desiredSlotTarget(effectiveSlot) === targetId
+      || desiredSlotTarget(effectiveSlot) === canonicalTarget
     if (inputs.packageName && !shouldEnableBundle) {
       enforcementDisabled.delete(inputs.packageName)
     }
