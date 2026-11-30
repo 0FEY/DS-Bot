@@ -851,6 +851,7 @@ export const KO = {
   Label: '라벨',
   'Add a label': '라벨 추가',
   'Optional. Shown under the name.': '선택사항. 이름 아래에 표시됩니다.',
+  'What does it do?': '무엇을 하나요?',
   'Research, admin…': '리서치, 관리…',
   'What this Bot does': '이 Bot의 역할',
   "Its job on the team. Part of the Bot's system prompt.": '팀에서의 역할입니다. Bot의 시스템 프롬프트에 포함됩니다.',

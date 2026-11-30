@@ -851,6 +851,7 @@ export const DE = {
   Label: 'Kurzbeschreibung',
   'Add a label': 'Kurzbeschreibung hinzufügen',
   'Optional. Shown under the name.': 'Optional. Wird unter dem Namen angezeigt.',
+  'What does it do?': 'Was macht er?',
   'Research, admin…': 'Recherche, Organisation…',
   'What this Bot does': 'Aufgabe dieses Bots',
   "Its job on the team. Part of the Bot's system prompt.": 'Seine Rolle im Team. Wird Teil des System-Prompts des Bots.',

@@ -834,6 +834,7 @@ export const JA = {
   "Label": "ラベル",
   "Add a label": "ラベルを追加",
   "Optional. Shown under the name.": "任意。名前の下に表示されます。",
+  "What does it do?": "何を担当しますか？",
   "Research, admin…": "リサーチ、管理…",
   "What this Bot does": "この Bot の役割",
   "Its job on the team. Part of the Bot's system prompt.": "チーム内での役割です。Bot のシステムプロンプトに組み込まれます。",

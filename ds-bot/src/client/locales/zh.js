@@ -740,6 +740,7 @@ export const ZH = {
   Label: '标签',
   'Add a label': '添加标签',
   'Optional. Shown under the name.': '可选，显示在名字下方。',
+  'What does it do?': '它负责什么？',
   'Research, admin…': '研究、行政…',
   'What this Bot does': '这个 Bot 做什么',
   "Its job on the team. Part of the Bot's system prompt.": '它在团队里的分工，会写进 Bot 的系统提示词。',

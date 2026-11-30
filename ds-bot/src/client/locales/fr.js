@@ -834,6 +834,7 @@ export const FR = {
   "Label": "Étiquette",
   "Add a label": "Ajouter une étiquette",
   "Optional. Shown under the name.": "Facultatif. Affiché sous le nom.",
+  "What does it do?": "Que fait-il ?",
   "Research, admin…": "Recherche, administration…",
   "What this Bot does": "Rôle de ce Bot",
   "Its job on the team. Part of the Bot's system prompt.": "Son rôle dans l’équipe. Fait partie de l’invite système du Bot.",

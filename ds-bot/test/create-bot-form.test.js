@@ -228,3 +228,40 @@ test('inline Settings subpage does not autoFocus Name below the avatar picker', 
   render({ models: MODELS }, { inline: false })
   assert.equal(collect(n => n.type === 'input' && n.props['aria-label'] === 'Name')[0].props.autoFocus, true)
 })
+
+test('the Settings form asks what the Bot does behind a closed toggle and sends it on Create', async () => {
+  const created = []
+  render({ models: MODELS }, { inline: true })
+  props.actions = { createBot: async payload => { created.push(payload); return { id: 'new' } } }
+  rerender()
+  const toggle = () => button('What does it do?')
+  const field = label => collect(n => (n.type === 'input' || n.type === 'textarea') && n.props['aria-label'] === label)[0]
+  assert.equal(toggle().props['aria-expanded'], false)
+  assert.equal(field('Label'), undefined)
+  assert.equal(field('Instructions'), undefined)
+  toggle().props.onClick()
+  assert.equal(toggle().props['aria-expanded'], true)
+  assert.equal(field('Label').props.maxLength, 24)
+  field('Label').props.onChange({ target: { value: ' Research ' } })
+  field('Instructions').props.onChange({ target: { value: 'Find sources.' } })
+  // Enter in the instructions writes a new line; it does not create.
+  assert.equal(field('Instructions').props.onKeyDown, undefined)
+  field('Label').props.onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {} })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(created.length, 1)
+  assert.equal(created[0].role, 'Research')
+  assert.equal(created[0].instructions, 'Find sources.')
+})
+
+test('the New chat form has no label or instructions and sends none', async () => {
+  const created = []
+  render({ models: MODELS })
+  props.actions = { createBot: async payload => { created.push(payload); return { id: 'new' } } }
+  rerender()
+  assert.equal(button('What does it do?'), undefined)
+  button('Create').props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(created.length, 1)
+  assert.equal('role' in created[0], false)
+  assert.equal('instructions' in created[0], false)
+})

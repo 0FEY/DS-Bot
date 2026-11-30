@@ -851,6 +851,7 @@ export const ES = {
   Label: 'Etiqueta',
   'Add a label': 'Añadir etiqueta',
   'Optional. Shown under the name.': 'Opcional. Se muestra debajo del nombre.',
+  'What does it do?': '¿Qué hace?',
   'Research, admin…': 'Investigación, administración…',
   'What this Bot does': 'Qué hace este Bot',
   "Its job on the team. Part of the Bot's system prompt.": 'Su función en el equipo. Forma parte del prompt de sistema del Bot.',
