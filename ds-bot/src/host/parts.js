@@ -4552,6 +4552,22 @@ export function install(rt) {
     return items
   }
 
+  async function turnBefore(sessionId, beforeSeq, signal) {
+    while (Number.isInteger(beforeSeq)) {
+      const page = await ctx.sessionController.page({
+        address: { kind: 'session', sessionId },
+        beforeSeq,
+        maxMessages: EARLIER_PAGE,
+      }, signal)
+      const start = page.records.findLast(record => record.event.type === 'turn/start')
+      if (start !== undefined) return start.event.data?.turn
+      const next = page.records[0]?.event?.seq
+      if (!page.hasMore || next >= beforeSeq) return undefined
+      beforeSeq = next
+    }
+    return undefined
+  }
+
   async function partPage(parts, index, cursor, steps = false, options = {}) {
     const part = parts[index]
     const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
@@ -4582,27 +4598,7 @@ export function install(rt) {
       ? rawEvents
       : rawEvents.filter(event => !Number.isInteger(event?.seq) || event.seq >= minSeq)
     const hitFloor = minSeq !== undefined && (rawEvents.length === 0 || (Number.isInteger(rawEvents[0]?.seq) && rawEvents[0].seq <= minSeq))
-    let seedTurn
-    if (agent === undefined) {
-      // Without the live session's projection, rows on a page that does not
-      // hold its own turn/start would lose their turn; walk back for it.
-      let before = events[0]?.seq
-      while (Number.isInteger(before) && seedTurn === undefined) {
-        const back = await ctx.sessionController.page({
-          address: { kind: 'session', sessionId: part.sessionId },
-          beforeSeq: before,
-          maxMessages: EARLIER_PAGE,
-        }, signal)
-        const starts = back.records.map(record => record.event).filter(event => event.type === 'turn/start')
-        if (starts.length > 0) {
-          const last = starts.at(-1).data?.turn
-          if (Number.isInteger(last)) seedTurn = last
-          break
-        }
-        if (!back.hasMore) break
-        before = back.records[0]?.event?.seq
-      }
-    }
+    const seedTurn = agent === undefined ? await turnBefore(part.sessionId, events[0]?.seq, signal) : undefined
     const items = displayItems(part.sessionId, events, agent?.session, seedTurn, options)
     if (options.taskView === true) {
       for (const item of items) {
@@ -4767,6 +4763,7 @@ export function install(rt) {
     // chats almost always find both on page one, and a long tool turn that splits across
     // the 60-event boundary keeps walking until it recovers its turn number.
     try {
+      const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
       let beforeSeq
       let latest
       let lastBotAt
@@ -4776,13 +4773,17 @@ export function install(rt) {
           address: { kind: 'session', sessionId },
           ...(beforeSeq !== undefined ? { beforeSeq } : {}),
           maxMessages: EARLIER_PAGE,
-        }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
+        }, signal)
         const events = page.records.map(record => record.event)
         for (const event of events) {
           latestTurn = maxTurn(latestTurn, positiveTurn(event?.data?.turn))
         }
         if (latest === undefined) {
-          const reversed = [...displayItems(sessionId, events)].reverse()
+          // A cold page can start inside a hidden exchange. Use its turn before showing its text.
+          const seedTurn = page.hasMore && events[0]?.type !== 'turn/start' && (state.exchangeTurns[sessionId]?.length ?? 0) > 0
+            ? await turnBefore(sessionId, events[0]?.seq, signal)
+            : undefined
+          const reversed = displayItems(sessionId, events, undefined, seedTurn).reverse()
           const found = reversed.find(item => PREVIEWABLE.has(item.kind))
           if (found !== undefined) {
             latest = { lastAt: found.time ?? 0, preview: previewText(found) }
@@ -4806,7 +4807,10 @@ export function install(rt) {
         ...(mergedBotAt !== undefined ? { lastBotAt: mergedBotAt } : {}),
         ...(mergedTurn !== undefined ? { latestTurn: mergedTurn } : {}),
       })
-    } catch { tails.set(sessionId, { lastAt: 0, preview: '' }) }
+      if (base.lastAt > 0 || base.preview !== '' || mergedTurn !== undefined) rt.notifyLive?.()
+    } catch {
+      if (tails.get(sessionId) === null) tails.delete(sessionId)
+    }
   }
   rt.chatTail = sessionId => {
     if (!tails.has(sessionId)) { tails.set(sessionId, null); void fillTail(sessionId); return undefined }
