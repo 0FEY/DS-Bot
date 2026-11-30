@@ -34,6 +34,10 @@ const FAILED_IMAGE_BYTES_MAX = 20 * 1024 * 1024
 const REQUESTS_MAX = 1_000
 const RESUMED_ORIGINS_MAX = 200
 const WITHHELD_ORIGINS_MAX = 500
+// Live background jobs and subagents whose launch turn carried an IM chat (#2033).
+// One settlement can arrive after that turn ended; the record is one-shot, so dead
+// entries are only ever lost memory — keep the store small.
+const LAUNCH_ORIGINS_MAX = 200
 const TAINTED_COORD_WORKS_MAX = 500
 const IM_VIA_SEQS_MAX = 500
 const NUMBERS = /^\s*\d+(\s+\d+)*\s*$/
@@ -2531,6 +2535,21 @@ export function install(rt) {
   const imVia = new Map()
   // Live-only launch facts: replayed/persisted work must not inherit a new turn's chat.
   const turnWork = new Map()
+  // Live-only IM launch chat of a background job (`job:<jobId>`) or a subagent
+  // (`child:<childId>`), carried past the end of the turn that started it so a
+  // settlement notice arriving in a later turn can still find its originating chat.
+  // A record is consumed by the first notice that names it — including one the turn
+  // cannot claim — so a resumed continuable subagent never inherits its first
+  // launch's chat for work a later, possibly non-IM, turn gave it. Records survive
+  // neither a restart (notices are live-only) nor the owner session's death, and a
+  // suppressed or never-sent notice leaves one bounded dead entry at worst.
+  const launchOrigins = new Map()
+  const noteLaunchOrigin = (key, sessionId, origin) => {
+    launchOrigins.delete(key)
+    launchOrigins.set(key, { sessionId, origin, at: Date.now() })
+    while (launchOrigins.size > LAUNCH_ORIGINS_MAX) launchOrigins.delete(launchOrigins.keys().next().value)
+  }
+  const forgetLaunchOrigin = (kind, id) => launchOrigins.delete(`${kind}:${id}`)
   const ownsNotice = (sessionId, message) => {
     if (rt.groupOwners.has(sessionId)) return false
     const work = turnWork.get(sessionId)
@@ -2592,6 +2611,39 @@ export function install(rt) {
       return
     }
     claimOrigin(sessionId, saved.connId, saved.chatKey, saved.senderId, saved.binding)
+  }
+  // The reply of a turn that a late background job or subagent settlement notice
+  // joins must reach the chat whose IM turn launched that work. `turnWork` is gone
+  // once the launching turn ended, so `ownsNotice` cannot see these; the carried
+  // launch record re-arms the turn for the originating chat through the exact
+  // checks `restoreSavedOrigin` applies to task reports and dispatch returns:
+  // a live paired connection, the binding the chat asked, a turn that did not
+  // begin with non-IM input, and no conflicting live IM claim. Anything else —
+  // a non-IM turn, another chat's turn, a mixed round, a rebound or unpaired
+  // chat — drops the origin so neither chat leaks into the other. The one-shot
+  // record is consumed whatever the outcome: the notice it explains is already
+  // inside this turn, and a later settlement is a different notice with no
+  // recorded launch basis, which must fail closed.
+  const restoreLateNoticeOrigin = (sessionId, message) => {
+    const source = message?.source
+    let kind, id
+    if (source?.kind === 'tool-jobs') {
+      const text = message.content?.[0]?.text
+      id = typeof text === 'string' ? /^background job (\S+)(?=\s|$)/.exec(text)?.[1] : undefined
+      kind = 'job'
+    } else if (source?.kind === 'subagent-settled') {
+      id = source.senderSessionId
+      kind = 'child'
+    }
+    if (id === undefined) return false
+    const key = `${kind}:${id}`
+    const record = launchOrigins.get(key)
+    launchOrigins.delete(key)
+    if (record === undefined || record.sessionId !== sessionId || rt.groupOwners.has(sessionId)) return false
+    const roomId = rt.roomOf(sessionId)?.id
+    restoreSavedOrigin(sessionId, record.origin, { roomId, requireBinding: true, dropWhenUnsaved: true })
+    const live = origins.get(sessionId)
+    return live !== undefined && sameImChat(live, record.origin) && originOf(sessionId) !== undefined
   }
   const admitImRpc = (sessionId, rpcId, savedRequest, eventSeq) => {
     const platform = rpcId.split(':', 2)[1]
@@ -2666,8 +2718,16 @@ export function install(rt) {
       const origin = captureImOrigin(session.id)
       if (origin !== undefined) turnWork.get(session.id)?.jobs.set(event.data.jobId, origin)
     }
+    // A job whose owner or the whole service is being torn down never reports a
+    // completion notice (`deliverSettlement` skips `teardown` settlements), so its
+    // carried launch record is dead weight the moment it settles.
+    if (event.type === 'job/settled' && event.data?.cause === 'teardown' && typeof event.data.jobId === 'string') {
+      forgetLaunchOrigin('job', event.data.jobId)
+    }
     // Catalog entries are emitted on child creation, not when an existing child resumes.
-    if (event.type === 'subagent/catalog' && event.data?.version === 0
+    // Every catalog version carries the child id and mode; the version only adds fields
+    // (v3 names), so any complete one-shot or continuable entry records the launch.
+    if (event.type === 'subagent/catalog' && Number.isInteger(event.data?.version) && event.data.version >= 0
       && ['one-shot', 'continuable'].includes(event.data.mode) && typeof event.data.childId === 'string') {
       const origin = captureImOrigin(session.id)
       if (origin !== undefined) turnWork.get(session.id)?.children.set(event.data.childId, origin)
@@ -2700,7 +2760,7 @@ export function install(rt) {
         }
         if (typeof rpcId === 'string' && rpcId.startsWith('api:') && !origins.has(session.id)) apiOrigins.add(session.id)
         if (source?.kind === 'tool-jobs' || source?.kind === 'subagent-settled') {
-          if (!ownsNotice(session.id, event.data)) {
+          if (!ownsNotice(session.id, event.data) && !restoreLateNoticeOrigin(session.id, event.data)) {
             dropOrigin(session.id)
             const member = rt.groupOwners.get(session.id)
             if (member !== undefined) {
@@ -2774,6 +2834,25 @@ export function install(rt) {
       }
     }
     if (event.type === 'turn/end') {
+      // A background job or subagent started in a clean IM turn outlives it: carry
+      // its launch origin past this turn's end so a settlement notice arriving in a
+      // later turn can still reach the originating chat (#2033). A turn whose origin
+      // was dropped or mixed migrates nothing — results of mixed work must fail
+      // closed rather than inherit the chat — and neither does one that began with
+      // non-IM input. Entries are only carried while the turn's final live origin
+      // still names the same chat they captured; a reset-and-reclaimed turn (or a
+      // foreground handed off to a background task, which clears the live origin
+      // mid-turn) keeps nothing.
+      const done = turnWork.get(session.id)
+      const finalOrigin = origins.get(session.id)
+      if (done !== undefined && !mixed.has(session.id) && !nonImTurn.has(session.id) && finalOrigin !== undefined) {
+        for (const [jobId, origin] of done.jobs) {
+          if (sameImChat(origin, finalOrigin)) noteLaunchOrigin(`job:${jobId}`, session.id, origin)
+        }
+        for (const [childId, origin] of done.children) {
+          if (sameImChat(origin, finalOrigin)) noteLaunchOrigin(`child:${childId}`, session.id, origin)
+        }
+      }
       turnWork.delete(session.id)
       nonImTurn.delete(session.id)
       // A group's own Session ends its relay turn at once while its members keep
@@ -2895,6 +2974,16 @@ export function install(rt) {
 
   rt.onSaved(() => {
     if (stopped) return
+    // A notice can only ever arrive on the exact Session that launched the work,
+    // so once no live Bot, task, group or member owns that Session any longer —
+    // the Bot was deleted or the part was archived — the record is dead weight.
+    // (Live jobs die with their owner agent on a part switch, so no notice can
+    // follow a Session that left the live set.)
+    for (const [key, record] of launchOrigins) {
+      if (!rt.chatOwners.has(record.sessionId) && !rt.roomOwners.has(record.sessionId) && !rt.groupOwners.has(record.sessionId)) {
+        launchOrigins.delete(key)
+      }
+    }
     void trackOutbound(diffCards().then(settleGone).catch(() => {}))
     void trackOutbound(sync().catch(() => {}))
   })
@@ -2925,6 +3014,7 @@ export function install(rt) {
       stopped = true
       clearInterval(interval)
       resumedOrigins.clear()
+      launchOrigins.clear()
       taintedCoordWorks.clear()
       return Promise.all([...runners.keys()].map(stop)).then(async () => {
         await drainOutboundBounded()
