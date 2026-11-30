@@ -1549,7 +1549,7 @@ export function install(rt) {
         const progress = entry.localProgress
         entry.localProgress = undefined
         const texts = blocks.map(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '' ? block.text : '')
-        const fullText = texts.filter(Boolean).join('\n\n').trim()
+        const fullText = textOf(blocks)
         const parts = texts.filter((part, index) => part !== '' && progress?.get(index) !== part)
         const text = parts.join('\n\n').trim()
         const folder = rt.sessionFolder?.(session)
@@ -1708,8 +1708,9 @@ export function install(rt) {
           }
         }
         if (owner !== undefined && info?.role === 'kickoff') rt.clearSentKickoff?.(owner)
+        const cleanClosing = !isSilentTurnText(lastReplyText) && !writesToolCall(lastReplyText)
         const wroteCall = failure === undefined && reason?.kind === 'completed' && lastCalled !== true
-          && (writesToolCall(lastReplyText) || (lastReplyText === '' && toolCount === 0 && writesToolCall(lastText)))
+          && !cleanClosing && writesToolCall(lastText)
         const promisedOnly = !wroteCall && failure === undefined && reason?.kind === 'completed'
           && toolCount === 0 && lastCalled !== true && info?.role === 'room' && !info.resultRef
           && promisesWork(lastText) && !rt.callsRoomMember?.(id, info, lastText)

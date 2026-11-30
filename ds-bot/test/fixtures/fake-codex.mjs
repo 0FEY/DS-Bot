@@ -263,6 +263,10 @@ function runTurn(thread, turnId, text, effort, images = []) {
     return
   }
   if (text.includes('group-written-call-only')) {
+    if (text.includes('after-command')) {
+      notice('item/started', { threadId: thread.id, turnId, item: { id: 'command', type: 'commandExecution', command: 'ls' } })
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'command', type: 'commandExecution', exitCode: 0 } })
+    }
     if (text.includes('with-progress')) {
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'opening', type: 'agentMessage', text: 'I found the build logs.' } })
       notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-1', type: 'reasoning', content: ['The build log is the best place to look.'] } })
