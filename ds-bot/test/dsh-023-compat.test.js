@@ -121,18 +121,18 @@ test('web-search-auto uses authorizeAccount headers, calls reject() once on 401 
     authorizeAccount: async () => {
       if (tokenState === 'expired') {
         return {
-          headers: { authorization: 'Bearer ds-account-expired' },
+          headers: { authorization: 'Bearer mock-expired' },
           reject: async () => { rejected += 1; tokenState = 'signed-out' },
         }
       }
       if (tokenState === 'fresh') {
-        return { headers: { authorization: 'Bearer ds-account-fresh-after-401' } }
+        return { headers: { authorization: 'Bearer mock-fresh' } }
       }
       return undefined
     },
     fetch: async (_url, init) => {
       seenHeaders.push(init.headers)
-      if (init.headers.authorization === 'Bearer ds-account-fresh-after-401') {
+      if (init.headers.authorization === 'Bearer mock-fresh') {
         return new Response(JSON.stringify({
           results: [{ title: 'Re-signed', url: 'https://example.com/resigned', snippet: 'ok' }],
         }), { status: 200, headers: { 'content-type': 'application/json' } })
@@ -149,7 +149,7 @@ test('web-search-auto uses authorizeAccount headers, calls reject() once on 401 
   const fallbackRes = await provider401.search({ query: 'hello', maxResults: 3 })
   assert.equal(rejected, 1)
   assert.equal(seenHeaders.length, 1)
-  assert.equal(seenHeaders[0]?.authorization, 'Bearer ds-account-expired')
+  assert.equal(seenHeaders[0]?.authorization, 'Bearer mock-expired')
   assert.ok(fallbackRes.sources.length >= 1)
 
   // After signing back in, the same native endpoint must work immediately without a 30-minute cooldown.
