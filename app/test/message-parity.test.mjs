@@ -23,7 +23,7 @@ const entryCode = `
   export { gfm as dshGfm } from 'micromark-extension-gfm'
   export { math as dshMath } from 'micromark-extension-math'
   export { cjkFriendlyStrong as dshCjkFriendlyStrong } from '@deepseek-ai/dsh-client-ui-primitives/src/markdown/cjkFriendlyStrong.ts'
-  export { parseFileTarget, parseLocalFileHref, isInlineCodeFilePath, extractUserFileRefs, matchFileMention } from './ui/src/file-references.js'
+  export { parseFileTarget, parseLocalFileHref, isInlineCodeFilePath, extractUserFileRefs, extractProseFileRefs, matchFileMention } from './ui/src/file-references.js'
   export { UserMessageText, tokenizeUserText, copyableUserText } from './ui/src/user-text.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
   export { adaptRoomItem } from './ui/src/chat-transcript.js'
@@ -152,6 +152,7 @@ const {
   parseLocalFileHref,
   isInlineCodeFilePath,
   extractUserFileRefs,
+  extractProseFileRefs,
   matchFileMention,
   UserMessageText,
   copyableUserText,
@@ -532,6 +533,79 @@ test('file and folder references parse cleanly with no false positives and open 
     ['src/app.js', 10, false],
     ['./folder', null, true],
   ])
+
+  // Full-width CJK punctuation ends an unquoted path; quoted `@"..."` keeps it.
+  for (const extract of [extractUserFileRefs, extractProseFileRefs]) {
+    for (const [text, path] of [
+      ['请先阅读 /tmp/demo-config.md，再核对端口配置。', '/tmp/demo-config.md'],
+      ['请检查 ./config/app.yaml、再核对端口。', './config/app.yaml'],
+      ['请看 /tmp/demo-config.md；然后重启服务。', '/tmp/demo-config.md'],
+      ['请看 /tmp/demo-config.md（最新版）。', '/tmp/demo-config.md'],
+      ['打开 C:\\repo\\notes.md：第二节', 'C:/repo/notes.md'],
+      ['请先阅读 /tmp/demo-config.md， 再核对端口配置。', '/tmp/demo-config.md'],
+    ]) {
+      assert.deepEqual(plain(extract(text).map(r => r.target.path)), [path], text)
+    }
+  }
+  assert.deepEqual(plain(extractUserFileRefs('看 @docs/spec.md，然后改。').map(r => r.target.path)), ['docs/spec.md'])
+  assert.deepEqual(plain(extractUserFileRefs('请检查 @"/tmp/my，config.md" 文件。').map(r => r.target.path)), ['/tmp/my，config.md'])
+  // URLs keep dev's token boundaries: CJK punctuation or an apostrophe inside or after one never starts a chip mid-URL.
+  for (const [text, userPaths, prosePaths] of [
+    ['看 https://example.com/a，docs/usage.md 也改', [], []],
+    ['见 https://example.com/x，/tmp/a/b.md', [], []],
+    ["看 https://example.com/team'更新/assets，docs/usage.md", [], []],
+    ['看 https://example.com/路径，测试/x，./a.md', [], []],
+    ['看 "https://example.com/a"，@"/tmp/a.md"', ['/tmp/a.md'], []],
+    ["看 'https://example.com/a'，./a.md", ['./a.md'], ['./a.md']],
+    ['见 `https://example.com/a`，/tmp/a.md', ['/tmp/a.md'], ['/tmp/a.md']],
+    ['看（https://example.com/a）。', [], []],
+    ['看 https://example.com/a docs/usage.md', ['docs/usage.md'], ['docs/usage.md']],
+    ["看 https://example.com/team'@file.md，notes", [], []],
+    ['看 //example.com/a，docs/usage.md', [], []],
+    ['看，//example.com/a，docs/usage.md', [], []],
+    ['请看、//example.com/a，docs/usage.md', [], []],
+    // A token holding `//` keeps the old boundaries, like dev.
+    ['/tmp//example.com/a，docs/usage.md', ['/tmp//example.com/a，docs/usage.md'], ['/tmp//example.com/a，docs/usage.md']],
+    ['看 ./项目//config.d/app.yaml，然后重启', ['./项目//config.d/app.yaml，然后重启'], ['./项目//config.d/app.yaml，然后重启']],
+    ['看 api/v1,//example.com/a，docs/usage.md', [], []],
+    ['看 src/a.js,//example.com/a，docs/usage.md', ['src/a.js'], ['src/a.js']],
+    ['看//example.com/a，docs/usage.md', [], []],
+    ['看 src/a.js（//example.com/a，docs/usage.md）', ['src/a.js'], ['src/a.js']],
+    ['看 //localhost/a，docs/usage.md', [], []],
+    ['看 //[::1]/a，docs/usage.md', [], []],
+    ['看 ///example.com/a，docs/usage.md', [], []],
+    ['看 ////example.com/a，docs/usage.md', [], []],
+    ['看 ./x(///example.com/a，docs/usage.md)', ['./x(///example.com/a，docs/usage.md)'], ['./x(///example.com/a，docs/usage.md)']],
+    ['看 //例子.test/a，docs/usage.md', [], []],
+    ['看 ./x(//[::1]/a，docs/usage.md)', ['./x(//[::1]/a，docs/usage.md)'], ['./x(//[::1]/a，docs/usage.md)']],
+    ["[x](https://example.com/(team)'@file.md，notes)", [], []],
+    ["看 [x](https://example.com/a\\)'@file.md，notes)", [], []],
+    ["看 https:/example.com/(a)'@file.md，notes", [], []],
+    ["看 www.example.com/a'@file.md，notes", [], []],
+    ['(/tmp/config.md，然后重启)', ['/tmp/config.md'], ['/tmp/config.md']],
+    ['看 (https://example.com/a，docs/usage.md)', [], []],
+    ['/tmp/a.md、「http:(/」，/health，/tmp/a/b.md', ['/tmp/a.md'], ['/tmp/a.md']],
+    ['看 www.example.com/a，docs/usage.md', ['docs/usage.md'], ['docs/usage.md']],
+    ['看 /tmp/a.md;[x](http:例/《]/;a/b/c.js/)', ['/tmp/a.md;[x](http:例/《]/;a/b/c.js/)'], ['/tmp/a.md;[x](http:例/《]/;a/b/c.js/)']],
+    ['/tmp/x.md，@"/tmp/a.md"', ['/tmp/x.md', '/tmp/a.md'], ['/tmp/x.md', '/tmp/a.md']],
+    ['/tmp/x.md，@"/tmp/a，b.md"', ['/tmp/x.md', '/tmp/a，b.md'], ['/tmp/x.md', '/tmp/a，b.md']],
+    ['/tmp/x.md，然后，@"/tmp/a.md"', ['/tmp/x.md', '/tmp/a.md'], ['/tmp/x.md', '/tmp/a.md']],
+    ['/tmp/c.md、请看@"/tmp/a.md"', ['/tmp/c.md', '/tmp/a.md'], ['/tmp/c.md', '/tmp/a.md']],
+    ['./a，@alice，@"/tmp/a，b.md"', ['./a', '/tmp/a，b.md'], ['./a', '/tmp/a，b.md']],
+    ['./a》@x，@"/tmp/b，c.md"', ['./a', '/tmp/b，c.md'], ['./a', '/tmp/b，c.md']],
+    ['/tmp/a.md，@alice @"/tmp/my dir/c，d.md"', ['/tmp/a.md', '/tmp/my dir/c，d.md'], ['/tmp/a.md']],
+    ['看@"〈@alice\'@"/tmp/a，b.md"', ['/tmp/a，b.md'], ['/tmp/a，b.md']],
+    ["看 //example.com/team'@file.md，notes", [], []],
+    ['看 （https://example.com/a），/tmp/a/b.md', [], []],
+    ['/tmp/a.md，https://example.com/a，docs/usage.md', ['/tmp/a.md'], ['/tmp/a.md']],
+  ]) {
+    assert.deepEqual(plain(extractUserFileRefs(text).map(r => r.target.path)), userPaths, text)
+    assert.deepEqual(plain(extractProseFileRefs(text).map(r => r.target.path)), prosePaths, text)
+  }
+  assert.deepEqual(plain(extractUserFileRefs('看 /tmp/a.md，./b.md').map(r => r.target.path)), ['/tmp/a.md', './b.md'])
+  assert.deepEqual(plain(extractUserFileRefs('调用 /health，/tmp/a/b.md').map(r => r.target.path)), ['/tmp/a/b.md'])
+  assert.deepEqual(plain(extractProseFileRefs('调用 /health，./b.md').map(r => r.target.path)), ['./b.md'])
+  assert.deepEqual(plain(extractUserFileRefs('调用 /health，@"/tmp/my dir/a.md"').map(r => r.target.path)), ['/tmp/my dir/a.md'])
 
   const openedFiles = []
   const revealedFolders = []
