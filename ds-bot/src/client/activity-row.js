@@ -14,6 +14,10 @@ import { hostText, t } from './i18n.js'
 // reply streams, and holds each phrase long enough to read.
 
 const PHRASE_HOLD_MS = 800
+// When a local CLI emits a brief handoff line ("Waiting for subagent...") and
+// then pauses silently while waiting on background work, resurface the waiting
+// activity row once text streaming goes quiet for this long.
+const STREAM_PAUSE_MS = 3_000
 const drawPhrase = pool => t(pool[Math.min(pool.length - 1, Math.floor(Math.random() * pool.length))])
 export { reducedMotion }
 
@@ -25,10 +29,11 @@ export const rowVisible = ({ running, streaming, tools, relaying, bot, room }) =
 // Pick the newest in-flight activity across chat live-notes and host work status,
 // so visibility, steer freshness, and copy all agree on the same entry. Host work
 // stays set through final text streaming (turns.js clears it on turn/end), so it
-// only competes while no reply text is streaming or a chat tool is already active.
-export function pickActivity({ tools, localNote, localAt = 0, streaming = false }) {
+// only competes while no reply text is streaming, a chat tool is already active,
+// or reply streaming has paused while waiting on an async local subagent.
+export function pickActivity({ tools, localNote, localAt = 0, streaming = false, streamPaused = false }) {
   const chatTool = tools.at(-1)
-  const hostTool = localNote && (!streaming || tools.length > 0)
+  const hostTool = localNote && (!streaming || tools.length > 0 || (localNote.waiting === true && streamPaused))
     ? { ...localNote, at: localAt, source: 'local' }
     : undefined
   if (hostTool && (!chatTool || hostTool.at > (chatTool.at ?? 0))) return hostTool
@@ -263,11 +268,22 @@ export function ActivityIndicator({ sessionId, away = false, useRoster, useSessi
     : '')) ?? ''
   const bgApprovals = useMemo(() => (bgApprovalsKey ? JSON.parse(bgApprovalsKey) : []), [bgApprovalsKey])
   const entries = useMemo(() => Object.values(JSON.parse(liveKey)), [liveKey])
-  const streaming = entries.some(entry => entry.text)
+  const textEntries = entries.filter(entry => entry.text)
+  const streaming = textEntries.length > 0
+  const textProgressKey = textEntries.map(entry => `${entry.at ?? 0}:${entry.len ?? 0}`).join('|')
+  const waitingLocal = localNote?.waiting === true
+  const [pausedKey, setPausedKey] = useState(null)
+  const waitKey = running && streaming && waitingLocal ? `${sessionId}:${textProgressKey}` : null
+  const streamPaused = waitKey !== null && pausedKey === waitKey
+  useEffect(() => {
+    if (waitKey === null) return undefined
+    const timer = setTimeout(() => setPausedKey(waitKey), STREAM_PAUSE_MS)
+    return () => clearTimeout(timer)
+  }, [waitKey])
   const tools = entries.filter(entry => !entry.text).sort((a, b) => a.at - b.at)
   // Group chats show who is typing on their own while members speak.
   const relaying = tools.some(entry => entry.relay)
-  const selected = pickActivity({ tools, localNote, localAt: localSeen.current.at, streaming })
+  const selected = pickActivity({ tools, localNote, localAt: localSeen.current.at, streaming, streamPaused })
   const fgVisible = rowVisible({ running, streaming, tools: selected ? [selected] : [], relaying, bot, room })
   const bgTask = !away && bot !== undefined && !running && moveAt === 0 ? backgroundActivity(bot, bgApprovals) : null
   const visible = moveAt !== 0 || fgVisible || bgTask !== null
