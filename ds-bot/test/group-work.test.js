@@ -5341,26 +5341,122 @@ test('startup settleRoomBatches recovers completed cold delivery and keeps paren
   }
 })
 
-test('stopMemberWork and stopRoomWork kill running background shell jobs and cancel pending approvals', async (t) => {
+test('stopMemberWork and stopRoomWork kill running background shell jobs, isolate sessions, tolerate kill errors, and suppress late tool-jobs wakeups', async (t) => {
   const killed = []
-  let jobs = [{ id: 'bg-job-1', status: 'running' }]
+  let jobsByOwner = {
+    gb: [
+      { id: 'bg-job-err', status: 'running' },
+      { id: 'bg-job-1', status: 'running' },
+    ],
+    b: [{ id: 'dm-job-1', status: 'running' }],
+  }
   const fakeJobs = {
-    list: (sessionId) => (sessionId === 'gb' ? jobs : []),
-    kill: async (jobId, owner, reason) => {
+    list: (sessionId) => jobsByOwner[sessionId] ?? [],
+    kill: (jobId, owner, reason) => {
       killed.push({ jobId, owner, reason })
-      jobs = jobs.map(j => (j.id === jobId ? { ...j, status: 'killed' } : j))
+      if (jobId === 'bg-job-err') throw new Error('unknown job bg-job-err')
+      const list = jobsByOwner[owner] ?? []
+      const target = list.find(j => j.id === jobId)
+      if (!target || target.status !== 'running') return 'already-finished'
+      jobsByOwner[owner] = list.map(j => (j.id === jobId ? { ...j, status: 'stopping' } : j))
+      return 'requested'
     },
   }
   const host = await start(t, { mode: 'open' }, { jobs: fakeJobs })
 
+  // Enqueue pre-existing tool-jobs notices in gb's inbox before stopping.
+  const gbAgent = host.agentOf('gb')
+  gbAgent.inbox.nextStep.push({ id: 'queued-tj-1', source: { kind: 'tool-jobs', form: 'notice' } })
+  gbAgent.inbox.nextTurn.push({ id: 'queued-tj-2', source: { kind: 'tool-jobs', form: 'notice' } })
+
   const stoppedSingle = await rt.stopMemberWork('r1', 'b')
   assert.equal(stoppedSingle, true)
-  assert.deepEqual(killed, [{ jobId: 'bg-job-1', owner: 'gb', reason: 'stopped in group' }])
+  // Both group jobs attempted despite bg-job-err throwing; DM job untouched.
+  assert.equal(killed.some(k => k.jobId === 'bg-job-err' && k.owner === 'gb'), true)
+  assert.equal(killed.some(k => k.jobId === 'bg-job-1' && k.owner === 'gb' && k.reason === 'stopped in group'), true)
+  assert.equal(killed.some(k => k.owner === 'b'), false)
+  assert.equal(jobsByOwner.b[0].status, 'running')
+  assert.equal(gbAgent.inbox.nextStep.length, 0)
+  assert.equal(gbAgent.inbox.nextTurn.length, 0)
 
-  jobs = [{ id: 'bg-job-2', status: 'running' }]
+  // Late tool-jobs settlement arriving via inbox/spliced after stop is removed immediately.
+  const lateMsg = { id: 'late-tj-3', source: { kind: 'tool-jobs', form: 'notice' } }
+  gbAgent.inbox.nextTurn.push(lateMsg)
+  host.emit('gb', 'agent/inbox/spliced', { target: 'next-turn', inserted: [lateMsg] })
+  await settle(() => gbAgent.inbox.nextTurn.length === 0)
+
+  // Late tool-jobs turn that raced into user/message is cancelled and suppressed (no lateRoomReply).
+  const postsBefore = rt.roomOf('r1').log.length
+  const cancelsBefore = gbAgent.cancelled.length
+  host.emit('gb', 'turn/start', { turn: 77 })
+  host.emit('gb', 'user/message', { source: { kind: 'tool-jobs', form: 'notice' }, content: [{ type: 'text', text: '[job bg-job-1 killed]' }] })
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: 'Should never post to room' }] } })
+  host.emit('gb', 'turn/end', { turn: 77, reason: { kind: 'completed' } })
+  await settle(() => gbAgent.cancelled.length > cancelsBefore)
+  assert.equal(rt.roomOf('r1').log.length, postsBefore)
+
+  // stopRoomWork also stops newly running group jobs.
+  jobsByOwner.gb = [{ id: 'bg-job-2', status: 'running' }]
   rt.live.set('gb', { turn: 1 })
   const stoppedRoom = await host.call('stop-room-work', { roomId: 'r1' })
   assert.equal(stoppedRoom.ok, true)
   assert.equal(stoppedRoom.value, true)
   assert.equal(killed.some(k => k.jobId === 'bg-job-2' && k.owner === 'gb'), true)
+})
+
+test('stopMemberWork cancels pending approvals (including subagent lineage), stops subagent jobs, and does not supersede co-room task reviews', async (t) => {
+  const killed = []
+  let jobsByOwner = {
+    'sub-child-1': [{ id: 'sub-job-1', status: 'running' }],
+  }
+  const subAgent = {
+    id: 'sub-child-1',
+    session: { id: 'sub-child-1', header: { parentSession: 'gb', origin: 'subagent' } },
+    cancelled: [],
+    cancel(reason) { this.cancelled.push(reason) },
+  }
+  const fakeAgents = new Map([['sub-child-1', subAgent]])
+  const fakeJobs = {
+    list: (sessionId) => jobsByOwner[sessionId] ?? [],
+    kill: (jobId, owner, reason) => {
+      killed.push({ jobId, owner, reason })
+      jobsByOwner[owner] = (jobsByOwner[owner] ?? []).map(j => (j.id === jobId ? { ...j, status: 'killed' } : j))
+      return 'requested'
+    },
+  }
+  const host = await start(t, { mode: 'open' }, {
+    jobs: fakeJobs,
+    agents: { list: () => [...fakeAgents.values()], get: id => fakeAgents.get(id) },
+  })
+  assert.ok(host)
+
+  const cancelledSessions = []
+  const origCancelApprovals = rt.cancelApprovals
+  let reviewCancelCalled = false
+  const origCancelReviews = rt.cancelApprovalReviews
+  rt.cancelApprovals = (sid) => { cancelledSessions.push(sid); origCancelApprovals?.(sid) }
+  rt.cancelApprovalReviews = (...args) => { reviewCancelCalled = true; return origCancelReviews?.(...args) }
+
+  // Parent turn is idle, only descendant subagent + subagent job are active.
+  const stoppedSub = await rt.stopMemberWork('r1', 'b')
+  assert.equal(stoppedSub, true)
+  assert.equal(subAgent.cancelled.length, 1)
+  assert.equal(killed.some(k => k.jobId === 'sub-job-1' && k.owner === 'sub-child-1'), true)
+  assert.equal(cancelledSessions.includes('sub-child-1'), true)
+  assert.equal(cancelledSessions.includes('gb'), true)
+  assert.equal(reviewCancelCalled, false)
+
+  // Approval-only stop (no active turn, no jobs, no subagents): waitsForApproval must trigger stop.
+  fakeAgents.delete('sub-child-1')
+  jobsByOwner = {}
+  const origWaits = rt.waitsForApproval
+  let pendingApproval = true
+  rt.waitsForApproval = (sid) => (sid === 'gb' ? pendingApproval : origWaits?.(sid) === true)
+  rt.cancelApprovals = (sid) => {
+    if (sid === 'gb') pendingApproval = false
+    origCancelApprovals?.(sid)
+  }
+  const stoppedApprovalOnly = await rt.stopMemberWork('r1', 'b')
+  assert.equal(stoppedApprovalOnly, true)
+  assert.equal(pendingApproval, false)
 })

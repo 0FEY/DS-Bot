@@ -282,6 +282,9 @@ export function install(rt) {
   // late settlement notices from these stopped children must not wake the parent (#701).
   const stoppedSubagents = new Set()
   const stoppedSubagentParents = new Set()
+  // Sessions whose background tool jobs were stopped by the user; late `tool-jobs`
+  // settlement notices must be removed/suppressed until the member receives new work.
+  const stoppedToolJobSessions = new Set()
   // Exchanges whose promise-only opening the group already got before the retry: the
   // retried turn counts it as shown, so a [PASS] there still hands the result back.
   const promisedOpenings = new Set()
@@ -362,27 +365,92 @@ export function install(rt) {
     return { since: active.since, tool: 'subagent', ...(active.label ? { note: active.label.slice(0, 120) } : {}) }
   }
 
-  async function stopSubagents(sessionId) {
-    const map = subagentsByParent.get(sessionId)
-    const childIds = [...(map?.keys() ?? [])]
-    for (const agent of ctx.get?.('agents')?.list?.() ?? []) {
-      const header = agent?.session?.header
-      // A fork names its parent too, but it is the user's own Session, not work to stop.
-      if (header?.parentSession === sessionId && header.origin === 'subagent' && typeof agent.id === 'string' && !childIds.includes(agent.id)) {
-        childIds.push(agent.id)
+  const isExpectedJobEndError = (error) => {
+    const code = typeof error?.code === 'string' ? error.code : ''
+    const msg = typeof error?.message === 'string' ? error.message : String(error ?? '')
+    return code === 'ENOENT' || /unknown job|not found|already|finished|ended|exited/i.test(msg)
+  }
+
+  const suppressToolJobs = (sessionId) => {
+    if (typeof sessionId === 'string' && sessionId !== '') stoppedToolJobSessions.add(sessionId)
+  }
+
+  async function clearQueuedToolJobNotices(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+    for (const message of [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]) {
+      if (message?.source?.kind === 'tool-jobs') {
+        agent.inbox.remove(message.id)
       }
     }
+  }
+
+  async function stopSessionJobs(sessionId, reason = 'stopped') {
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    suppressToolJobs(sessionId)
+    const jobs = ctx.get?.('jobs')
+    const active = rt.runningJobs?.(sessionId) ?? []
+    let killedAny = false
+    for (const job of active) {
+      try {
+        const res = await jobs?.kill?.(job.id, sessionId, reason)
+        if (res !== 'already-finished') killedAny = true
+      } catch (error) {
+        if (!isExpectedJobEndError(error)) {
+          rt.warn('ds-bot: stopping background job %s for %s failed: %s', job.id, sessionId, error)
+        }
+      }
+    }
+    await clearQueuedToolJobNotices(sessionId)
+    return killedAny || active.length > 0
+  }
+
+  const descendantSubagentIds = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return []
+    const found = []
+    const seen = new Set([sessionId])
+    const queue = [sessionId]
+    const listedAgents = ctx.get?.('agents')?.list?.() ?? []
+    while (queue.length > 0) {
+      const parentId = queue.shift()
+      for (const childId of subagentsByParent.get(parentId)?.keys() ?? []) {
+        if (typeof childId === 'string' && childId !== '' && !seen.has(childId)) {
+          seen.add(childId)
+          found.push(childId)
+          queue.push(childId)
+        }
+      }
+      for (const agent of listedAgents) {
+        const header = agent?.session?.header
+        // A fork names its parent too, but it is the user's own Session, not work to stop.
+        if (header?.parentSession === parentId && header.origin === 'subagent' && typeof agent.id === 'string' && !seen.has(agent.id)) {
+          seen.add(agent.id)
+          found.push(agent.id)
+          queue.push(agent.id)
+        }
+      }
+    }
+    return found
+  }
+
+  async function stopSubagents(sessionId) {
+    const childIds = descendantSubagentIds(sessionId)
     if (childIds.length === 0) return false
     subagentsByParent.delete(sessionId)
     stoppedSubagentParents.add(sessionId)
     for (const childId of childIds) {
+      const parentId = subagentParent.get(childId) ?? sessionId
+      subagentsByParent.delete(childId)
       subagentParent.delete(childId)
       rememberStopped(stoppedSubagents, childId)
-      try { await ctx.get?.('subagents')?.interrupt?.(childId, { kind: 'user', parentSessionId: sessionId }) } catch {}
+      suppressToolJobs(childId)
+      try { await ctx.get?.('subagents')?.interrupt?.(childId, { kind: 'user', parentSessionId: parentId }) } catch {}
       const childAgent = ctx.get?.('agents')?.get?.(childId)
       if (childAgent !== undefined) {
         try { childAgent.cancel?.({ kind: 'user' }) } catch {}
       }
+      await stopSessionJobs(childId, 'stopped in group')
+      rt.cancelApprovals?.(childId)
     }
     const parent = await rt.resolveAgent(sessionId).catch(() => undefined)
     for (const message of [...(parent?.inbox?.nextStep ?? []), ...(parent?.inbox?.nextTurn ?? [])]) {
@@ -629,7 +697,7 @@ export function install(rt) {
 
   const showSteps = (id, entry, upTo) => {
     const info = entry.info
-    if (entry.suppressedSubagent || !speaksInGroup(id, info) || (info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))) return
+    if (entry.suppressedSubagent || entry.suppressedToolJobs || !speaksInGroup(id, info) || (info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))) return
     for (; entry.shown < upTo; entry.shown += 1) {
       const text = stripWrittenCalls(entry.texts[entry.shown])
       if (text !== '') void rt.roomStepText?.(id, info, text, entry.shown === 0)?.catch(error => rt.warn('ds-bot: step text from %s not posted: %s', id, error))
@@ -658,6 +726,7 @@ export function install(rt) {
       }
       live.delete(id)
       stoppedSubagentParents.delete(id)
+      stoppedToolJobSessions.delete(id)
       setActivity(id, undefined)
     }
     // Stop all non-terminal SQLite works owned by this deleted Bot so parent callers wake immediately.
@@ -1212,6 +1281,7 @@ export function install(rt) {
         entry.localDoing = undefined
         entry.usage = undefined
         entry.suppressedSubagent = false
+        entry.suppressedToolJobs = false
         entry.switched = false
         entry.lastSwitched = false
         entry.askedBackWork = undefined
@@ -1319,8 +1389,15 @@ export function install(rt) {
             endedSubagentLabels.delete(childId)
             if (stopReason !== undefined && rt.groupOwners.has(id)) noteSubagentFailure(id, childId, { stopReason, helper: label })
           }
+        } else if (source?.kind === 'tool-jobs') {
+          if (stoppedToolJobSessions.has(id)) {
+            entry.suppressedToolJobs = true
+            void rt.resolveAgent(id).then(agent => agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })).catch(() => {})
+            break
+          }
         } else if (source?.kind === 'user' || source?.kind === SOURCE_KIND) {
           stoppedSubagentParents.delete(id)
+          stoppedToolJobSessions.delete(id)
         }
         const extractRelayPayload = (content) => {
           const blocks = Array.isArray(content) ? content : []
@@ -1515,6 +1592,13 @@ export function install(rt) {
             }
           }
         }
+        if (stoppedToolJobSessions.has(id)) {
+          for (const inserted of event.data?.inserted ?? []) {
+            if (inserted?.source?.kind === 'tool-jobs') {
+              void rt.resolveAgent(id).then(agent => agent?.inbox?.remove(inserted.id)).catch(() => {})
+            }
+          }
+        }
         if (event.data?.target === 'next-step' && entry.turn !== undefined
           && (event.data.inserted ?? []).some(message => message?.source?.kind === 'user')) {
           entry.steeredAt = event.time ?? Date.now()
@@ -1558,6 +1642,7 @@ export function install(rt) {
         const workToolCount = entry.workToolCount ?? 0
         const uiToolCount = entry.uiToolCount ?? 0
         const suppressedSubagent = entry.suppressedSubagent === true
+        const suppressedToolJobs = entry.suppressedToolJobs === true
         const hadUserMessage = entry.hadUserMessage === true
         const switched = entry.switched === true
         const overflowFailure = entry.overflowFailure === true
@@ -1573,6 +1658,7 @@ export function install(rt) {
         entry.workToolCount = 0
         entry.uiToolCount = 0
         entry.suppressedSubagent = false
+        entry.suppressedToolJobs = false
         entry.hadUserMessage = false
         entry.switched = false
         entry.overflowFailure = false
@@ -1590,10 +1676,10 @@ export function install(rt) {
         entry.lastText = undefined
         entry.lastCalled = undefined
         entry.usage = undefined
-        if (steerCut || suppressedSubagent) {
+        if (steerCut || suppressedSubagent || suppressedToolJobs) {
           rt.dropRoomStepEcho?.(id)
           rt.clearGroupPresented?.(id)
-          if (suppressedSubagent && !steerCut && rt.groupOwners.has(id)) {
+          if ((suppressedSubagent || suppressedToolJobs) && !steerCut && rt.groupOwners.has(id)) {
             void rt.settleRoomReports?.(rt.groupOwners.get(id).roomId).catch(error => rt.warn('ds-bot: group report settle in %s failed: %s', id, error))
           }
           break
@@ -1998,6 +2084,7 @@ export function install(rt) {
     if (entry !== undefined && entry.turn === undefined && entry.carry === undefined && entry.pending === undefined) live.delete(sessionId)
     latestTurns.delete(sessionId)
     stoppedSubagentParents.delete(sessionId)
+    stoppedToolJobSessions.delete(sessionId)
     clearRunawayGuard(sessionId)
   }
   ctx.on?.('agent/disposed', ({ agent }) => {
@@ -2007,5 +2094,5 @@ export function install(rt) {
 
   const callSeq = (sessionId, callId) => live.get(sessionId)?.calls?.get(callId)?.seq
 
-  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, stopSubagents, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
+  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, descendantSubagentIds, stopSubagents, suppressToolJobs, stopSessionJobs, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
 }

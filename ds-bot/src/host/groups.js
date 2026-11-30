@@ -33,7 +33,6 @@ import {
 } from './constants.js'
 import { searchGroupBook } from './group-search.js'
 import { parseBook } from './ledger.js'
-import { serviceOf } from './services.js'
 import {
   addressedMembers,
   classifyBotGroupSpeech,
@@ -3909,28 +3908,40 @@ export function install(rt) {
     const room = rt.roomOf(roomId)
     const member = rt.botOf(botId)
     const sessionId = rt.own(room?.sessions, botId)
+    const childIds = sessionId !== undefined ? (rt.descendantSubagentIds?.(sessionId) ?? []) : []
     const turnRunning = sessionId !== undefined && rt.live.get(sessionId)?.turn !== undefined
-    const subRunning = sessionId !== undefined && rt.hasSubagents?.(sessionId) === true
+    const subRunning = sessionId !== undefined && (rt.hasSubagents?.(sessionId) === true || childIds.length > 0)
     const taskRunning = rt.hasRoomTasks?.(roomId, botId) === true
     const hasOpenWork = listActiveRoomWorks(roomId, { botId }).length > 0
-    const runningJobs = sessionId !== undefined ? (rt.runningJobs?.(sessionId) ?? []) : []
-    const jobsRunning = runningJobs.length > 0
-    const approvalsPending = sessionId !== undefined && rt.waitsForApproval?.(sessionId) === true
+    const jobsRunning = sessionId !== undefined && (
+      (rt.runningJobs?.(sessionId)?.length ?? 0) > 0
+      || childIds.some(childId => (rt.runningJobs?.(childId)?.length ?? 0) > 0)
+    )
+    const approvalsPending = sessionId !== undefined && (
+      rt.waitsForApproval?.(sessionId) === true
+      || childIds.some(childId => rt.waitsForApproval?.(childId) === true)
+    )
     if (room === undefined || member === undefined || (!turnRunning && !subRunning && !taskRunning && !hasOpenWork && !jobsRunning && !approvalsPending)) return false
     clearPresented(room.id, botId)
     if (sessionId !== undefined) {
-      rt.cancelApprovals?.(sessionId)
-      rt.cancelApprovalReviews?.({ botId, roomId: room.id })
-      const jobs = serviceOf(ctx, 'jobs')
-      for (const job of runningJobs) {
-        try { await jobs?.kill?.(job.id, sessionId, 'stopped in group') } catch { /* already ended */ }
+      // 1. Suppress late tool-jobs settlement wakeups and stop active parent/subagent
+      //    turns first so no running turn can spawn new jobs or approvals mid-cleanup.
+      rt.suppressToolJobs?.(sessionId)
+      if (turnRunning) {
+        const agent = await rt.resolveAgent(sessionId)
+        agent.cancel({ kind: 'user' })
       }
       await rt.stopSubagents?.(sessionId)
+      // 2. Kill running background shell jobs, clean queued `tool-jobs` inbox notices,
+      //    and cancel pending approvals for the member's session lineage.
+      await rt.stopSessionJobs?.(sessionId, 'stopped in group')
+      rt.cancelApprovals?.(sessionId)
     }
     if (taskRunning) await rt.stopMemberRoomTasks?.(roomId, botId, 'stopped in group')
-    if (turnRunning && sessionId !== undefined) {
-      const agent = await rt.resolveAgent(sessionId)
-      agent.cancel({ kind: 'user' })
+    if (sessionId !== undefined) {
+      // 3. Final sweep for any job/approval/tool-jobs notice that raced in across awaits.
+      await rt.stopSessionJobs?.(sessionId, 'stopped in group')
+      rt.cancelApprovals?.(sessionId)
     }
     rt.goalTaskReset?.(roomId, botId, 'Stopped by the user')
     rt.blockTasks?.(roomId, botId, { cause: 'stopped' })
