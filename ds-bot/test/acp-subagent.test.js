@@ -224,27 +224,52 @@ test('failed launches, anonymous missing-id launches, and cancelled turns keep a
   assert.equal(events.some(event => event.type === 'status' && event.waiting === true), false)
   assert.deepEqual(events.at(-1), { type: 'idle' })
 
-  // Missing toolCallId launches get distinct monotonic keys (no collision).
+  // Missing-toolCallId launches are skipped from asyncSubagents tracking so multi-frame
+  // in_progress/completed/failed updates never double-count or leave undeletable entries.
   engine.onNotice('session/update', {
     sessionId: 'acp-s1',
     update: {
       sessionUpdate: 'tool_call',
       name: 'invoke_subagent',
-      status: 'completed',
-      rawInput: { Role: 'First', TypeName: 'research', Prompt: 'A' },
+      status: 'in_progress',
+      rawInput: { Role: 'Anon', TypeName: 'research', Prompt: 'A' },
     },
   })
   engine.onNotice('session/update', {
     sessionId: 'acp-s1',
     update: {
-      sessionUpdate: 'tool_call',
+      sessionUpdate: 'tool_call_update',
       name: 'invoke_subagent',
       status: 'completed',
-      rawInput: { Role: 'Second', TypeName: 'research', Prompt: 'B' },
+      rawInput: { Role: 'Anon', TypeName: 'research', Prompt: 'A' },
     },
   })
-  assert.equal(session.promptTurn.asyncSubagents.size, 2)
-  assert.deepEqual(events.at(-1), { type: 'status', text: 'Waiting on 2 subagents', waiting: true })
+  assert.equal(session.promptTurn.asyncSubagents.size, 0)
+  assert.equal(engine.toolRunning(session), false)
+
+  // Empty rawInput on a follow-up completed update preserves the Role label captured earlier.
+  engine.onNotice('session/update', {
+    sessionId: 'acp-s1',
+    update: {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call_keep_role',
+      name: 'invoke_subagent',
+      status: 'in_progress',
+      rawInput: { Role: 'Code Reviewer', TypeName: 'research', Prompt: 'Inspect diff' },
+    },
+  })
+  engine.onNotice('session/update', {
+    sessionId: 'acp-s1',
+    update: {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call_keep_role',
+      name: 'invoke_subagent',
+      status: 'completed',
+      rawInput: {},
+    },
+  })
+  assert.equal(session.promptTurn.asyncSubagents.get('call_keep_role'), 'Code Reviewer')
+  assert.deepEqual(events.at(-1), { type: 'status', text: 'Waiting on subagent · Code Reviewer', waiting: true })
 
   // Cancelling the prompt immediately drops toolRunning.
   session.promptTurn.cancelled = true

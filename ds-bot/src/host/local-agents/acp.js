@@ -324,10 +324,13 @@ export class AcpEngine {
         const team = ownToolCall(call)
         const asyncSubagent = !team && isAsyncSubagentCall(call)
         if (!team && session.promptTurn !== undefined) {
-          if (asyncSubagent) {
-            const subagentKey = id ?? `anon:${session.promptTurn.anonSubagentSeq = (session.promptTurn.anonSubagentSeq ?? 0) + 1}`
-            if (update.status === 'failed') session.promptTurn.asyncSubagents.delete(subagentKey)
-            else session.promptTurn.asyncSubagents.set(subagentKey, subagentLabel(call))
+          if (asyncSubagent && id !== undefined) {
+            if (update.status === 'failed') {
+              session.promptTurn.asyncSubagents.delete(id)
+            } else {
+              const label = subagentLabel(call) || session.promptTurn.asyncSubagents.get(id) || ''
+              session.promptTurn.asyncSubagents.set(id, label)
+            }
           } else if (terminal && update.status !== 'failed' && isSubagentClearCall(call)) {
             session.promptTurn.asyncSubagents.clear()
           }
