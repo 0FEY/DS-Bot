@@ -790,7 +790,7 @@ export function install(rt) {
       if (liveBot(id) !== bot) throw new Error('Unknown Bot')
       checkAccess()
       checkName()
-      if (id !== state.mainBotIds[0] && (patch.section !== undefined || patch.sectionId !== undefined)) {
+      if ((patch.section !== undefined || patch.sectionId !== undefined) && id !== state.mainBotIds[0]) {
         resolveSectionInput({ section: patch.section, sectionId: patch.sectionId }, { allowCreate: false })
       }
       verifyPrivacy?.()
