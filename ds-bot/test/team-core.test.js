@@ -192,6 +192,35 @@ test('team-core session store and feed controller deduplicate replays and manage
   }
 })
 
+test('feed messages and group notices advance activity only with valid event times', () => {
+  const store = createTeamStore({ storage: makeStorage() })
+  const sessionStore = createSessionStore({ store })
+  let onFeed
+  const feed = createFeedController({ store, sessionStore, openFeed: cb => { onFeed = cb; return () => {} } })
+  const stop = feed.start()
+  try {
+    const emit = {
+      bot: time => onFeed('message', { sessionId: 'bot', item: { kind: 'bot', text: 'Reply', time } }),
+      room: time => onFeed('notice', { roomId: 'room', kind: 'group', text: 'Reply', time }),
+    }
+    for (const [id, send] of Object.entries(emit)) {
+      const updatedAt = () => sessionStore.sessions.getSnapshot().byId[id]?.updatedAt
+      for (const time of [undefined, 0, -1, Number.NaN, Infinity]) {
+        send(time)
+        assert.equal(updatedAt(), undefined)
+      }
+      sessionStore.editRow(id, row => ({ ...row, updatedAt: Number.NaN }))
+      send(300)
+      assert.equal(updatedAt(), 300)
+      send(Number.NaN)
+      send(100)
+      assert.equal(updatedAt(), 300)
+    }
+  } finally {
+    stop()
+  }
+})
+
 test('team-core drafts manage draft files, failed-send reload guard, and removed chat pruning', () => {
   clearFailedSends()
   const pool = createDraftFiles()

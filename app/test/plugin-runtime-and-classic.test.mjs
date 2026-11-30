@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
+import { visibleClassicSessions } from '../../ds-bot/src/client/shortcuts-model.js'
 
 const stubs = {
   'cells.js': 'export const workPhrase = () => ""\n',
@@ -761,6 +762,23 @@ test('matchProviderId auto-matches major model providers from provider name or m
   assert.equal(dsSvg.props.width, 18)
   assert.equal(dsSvg.props.height, 18)
   assert.equal(dsSvg.props.viewBox, '-0.5 -3.56 24.16 24.16')
+})
+
+test('ClassicSidebar and its shortcuts agree on the order of untimed sessions', () => {
+  const { mod } = loadMod()
+  const ids = ['older', 'invalid', 'newer', 'empty', 'negative', 'tie']
+  const roster = { agents: [{ id: 'a1', sessions: ids }] }
+  const byId = {
+    older: { updatedAt: 10 }, invalid: { updatedAt: Number.NaN }, newer: { updatedAt: 30 },
+    negative: { updatedAt: -1 }, tie: { updatedAt: 30 },
+  }
+  const sidebar = renderTree(mod.ClassicSidebar, {
+    wide: true, actions: {}, useRoster: pick => pick(roster), useSessions: pick => pick({ ids, byId }),
+    useSessionStatus: pick => pick(new Map()), useUi: pick => pick({}),
+  })
+  const rows = findAll(sidebar, n => n.props?.role === 'listitem').map(n => n.props['data-session-id'])
+  assert.deepEqual(rows, ['tie', 'newer', 'older', 'negative', 'empty', 'invalid'])
+  assert.deepEqual(visibleClassicSessions(roster, byId).map(entry => entry.id), rows)
 })
 
 test('ClassicSidebar exposes full-width + New session + hover Rename/Archive; ClassicHeader stays quiet on blank sessions and offers menu on named ones', () => {
