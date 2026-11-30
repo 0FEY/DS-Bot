@@ -1688,6 +1688,7 @@ function oversizedConsentMessage(hashError) {
         const slotBoundKeys = keys.filter(k => Boolean(findKnownEntry(k, catalogEntries)?.slot || nativePlugins.get(k)?.slot || slotOfTarget(k)))
         const slotAllowsAutoEnable = slotBoundKeys.length === 0
           || slotBoundKeys.some(k => slotOfTarget(k) !== null)
+          || states.some(s => s.state === 'granted' && !slotBoundKeys.includes(s.key))
         if (!slotAllowsAutoEnable) {
           enforcementDisabled.delete(bundle.name)
         } else {
@@ -2327,16 +2328,22 @@ function oversizedConsentMessage(hashError) {
     const previousMount = activeMounts.get(`slot:${cleanSlot}`)
     const catalogEntry = findKnownEntry(id)
     if (catalogEntry && !findCustomEntry(id)) savePluginSnapshot(store, catalogEntry)
+    const nativeDescriptor = nativePlugins.get(id)
+      ?? (id.startsWith('provider:') ? nativePlugins.get(id.slice('provider:'.length)) : null)
     let nextDshPkg = null
-    if ((id.startsWith('dsh:') || catalogEntry?.kind === 'dsh') && pluginManager()) {
-      const bundle = catalogEntry ? resolveDshBundleForEntry(catalogEntry) : cachedBundles.get(id.slice('dsh:'.length))
-      nextDshPkg = bundle?.name ?? catalogEntry?.install?.packageName ?? catalogEntry?.packageName ?? id.slice('dsh:'.length)
+    if ((id.startsWith('dsh:') || catalogEntry?.kind === 'dsh' || nativeDescriptor?.packageName) && pluginManager()) {
+      const bundle = catalogEntry
+        ? resolveDshBundleForEntry(catalogEntry)
+        : (nativeDescriptor?.packageName
+          ? cachedBundles.get(nativeDescriptor.packageName)
+          : cachedBundles.get(id.slice('dsh:'.length)))
+      nextDshPkg = bundle?.name ?? catalogEntry?.install?.packageName ?? catalogEntry?.packageName ?? nativeDescriptor?.packageName ?? id.slice('dsh:'.length)
       if (bundle && !bundle.enabled && typeof pluginManager().setBundleEnabled === 'function') {
         // The full activation gate rules before enablement starts the bundle's code:
         // the kill list first, then consent. A drifted or unverifiable bundle must
         // never execute because a user re-picked its slot — changing what it is
         // requires the explicit approval path, never a silent slot flip.
-        await assertNotKilled({ ids: [id, `dsh:${nextDshPkg}`], version: bundle.version ?? null })
+        await assertNotKilled({ ids: [id, ...nativeIdsForPackage(nextDshPkg), `dsh:${nextDshPkg}`], version: bundle.version ?? null })
         const spec = securitySpecForTarget(id, { slot: cleanSlot }) ?? { activationKind: 'dsh', entry: catalogEntry, bundle, slot: cleanSlot }
         const gate = await activationSecurityCheck(id, spec)
         if (gate?.blocked) {
