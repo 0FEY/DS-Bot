@@ -355,6 +355,7 @@ test('dictation turned off by the host is Off even while still selected, and off
   assert.equal(textOf(tree).includes('In use'), false)
   assert.equal(byText(tree, 'Stop using DeepSeek'), undefined)
   assert.ok(byText(tree, 'Use DeepSeek for dictation'))
+  assert.equal(tree.some(node => node.props?.['data-state'] === 'off' && textOf(node) === 'Off'), true)
   assert.equal(tree.some(node => node.props?.['data-state'] === 'missing'), false)
 })
 

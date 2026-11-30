@@ -69993,6 +69993,7 @@ function ServicesForm({
         (0, import_react74.createElement)(
           "div",
           { className: "bt-svc-actions" },
+          asrOff ? (0, import_react74.createElement)(Pill, { state: "off", text: t("Off") }) : null,
           asrView.state === "missing" ? (0, import_react74.createElement)(Pill, { state: "missing", text: asrView.text }) : null,
           asrButton,
           stopButton,

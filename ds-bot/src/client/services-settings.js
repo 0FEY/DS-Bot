@@ -145,6 +145,7 @@ export function ServicesForm({ status, selection, busy, saved, asrBusy, speechAv
         })) : null,
       h(Row, { label: t('Speech recognition'), hint: asrHint },
         h('div', { className: 'bt-svc-actions' },
+          asrOff ? h(Pill, { state: 'off', text: t('Off') }) : null,
           asrView.state === 'missing' ? h(Pill, { state: 'missing', text: asrView.text }) : null,
           asrButton,
           stopButton,
