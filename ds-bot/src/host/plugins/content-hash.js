@@ -100,6 +100,7 @@ export async function hashPluginTree(dir, { maxFiles = CONTENT_HASH_LIMITS.maxFi
   const hash = createHash('sha256')
   const remaining = { bytes: maxBytes, limit: maxBytes }
   let files = 0
+  let totalBytes = 0
 
   // Directory names whose contents are excluded from the hash (see module header).
   const SKIP_DIR_CONTENTS = new Set(['node_modules', '.git'])
@@ -160,6 +161,7 @@ export async function hashPluginTree(dir, { maxFiles = CONTENT_HASH_LIMITS.maxFi
           throw new ContentHashError('too-many-files', `Plugin directory exceeds the ${maxFiles} file content hash limit.`)
         }
         const { digest, bytes } = await hashFileDigest(full, remaining)
+        totalBytes += bytes
         updateField(hash, 'file')
         updateField(hash, rel)
         updateField(hash, String(bytes))
@@ -177,7 +179,7 @@ export async function hashPluginTree(dir, { maxFiles = CONTENT_HASH_LIMITS.maxFi
   }
 
   await walk(rootReal)
-  return { hash: hash.digest('hex'), files, bytes: maxBytes - remaining.bytes }
+  return { hash: hash.digest('hex'), files, bytes: totalBytes }
 }
 
 /**

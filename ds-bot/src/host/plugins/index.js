@@ -16,7 +16,7 @@ import {
   validateMcpConfig,
   validateRegistryUrl,
 } from './catalog.js'
-import { hashPluginTree, isOversizedHashError, localPluginDirOf } from './content-hash.js'
+import { CONTENT_HASH_LIMITS, hashPluginTree, isOversizedHashError, localPluginDirOf } from './content-hash.js'
 import { consentFingerprint, evaluateConsent } from './consent.js'
 import { envNullificationOverlay, sanitizePluginEnv } from './env.js'
 import { createKillListStore } from './kill-list.js'
@@ -332,15 +332,17 @@ export function install(rt) {
   // directory is not an error: the fingerprint then binds version + manifest only, and
   // the documentation says so. A directory that resolved but failed to hash IS a
   // security failure and is returned for the caller to fail closed on.
-  async function contentHashForPackage(packageName, spec) {
+  async function contentHashForPackage(packageName, spec, { allowOversized = false } = {}) {
     const installedDir = await installedBundleDirOf(packageName)
     const dir = installedDir ?? localPluginDirOf(spec)
-    if (!dir) return { contentHash: null, hashError: null }
+    if (!dir) return { contentHash: null, hashError: null, oversized: false }
     try {
-      const { hash } = await hashPluginTree(dir)
-      return { contentHash: hash, hashError: null }
+      const limits = allowOversized ? { maxFiles: Infinity, maxBytes: Infinity } : undefined
+      const { hash, files, bytes } = await hashPluginTree(dir, limits)
+      const oversized = files > CONTENT_HASH_LIMITS.maxFiles || bytes > CONTENT_HASH_LIMITS.maxBytes
+      return { contentHash: hash, hashError: null, oversized }
     } catch (error) {
-      return { contentHash: null, hashError: error }
+      return { contentHash: null, hashError: error, oversized: false }
     }
   }
 
@@ -602,7 +604,7 @@ export function install(rt) {
   // in-process), `dsh` (package-only bundle), or `mcp` (MCP wrapper). Secret values are
   // never inputs — the stored manifest text with `$DSH_SECRET_*` references verbatim is
   // both stable across restarts and free of secret material.
-  async function targetSecurityInputs(targetId, { activationKind, descriptor, entry, bundle, slot } = {}) {
+  async function targetSecurityInputs(targetId, { activationKind, descriptor, entry, bundle, slot } = {}, { allowOversized = false } = {}) {
     if (activationKind === 'builtin') return { kind: 'builtin' }
     const assignedSlot = slot ?? slotOfTarget(targetId)
     if (activationKind === 'provider' && descriptor) {
@@ -615,7 +617,7 @@ export function install(rt) {
         ? (resolveDshBundleForEntry({ kind: 'dsh', install: { packageName: descriptor.packageName } }) ?? cachedBundles.get(descriptor.packageName) ?? bundle ?? null)
         : null
       const spec = backing?.source ?? entry?.install?.spec ?? null
-      const { contentHash, hashError } = await contentHashForPackage(descriptor.packageName ?? null, spec)
+      const { contentHash, hashError, oversized } = await contentHashForPackage(descriptor.packageName ?? null, spec, { allowOversized })
       return {
         kind: 'provider',
         execution: tier.execution,
@@ -624,6 +626,7 @@ export function install(rt) {
         version: backing?.version ?? descriptor.version ?? null,
         contentHash,
         hashError,
+        oversized,
         slot: assignedSlot ?? descriptor.slot ?? entry?.slot ?? null,
         replaces: descriptor.replaces ?? [],
         packageName: descriptor.packageName ?? null,
@@ -637,9 +640,10 @@ export function install(rt) {
       const packageName = bundle?.name ?? entry?.install?.packageName ?? entry?.packageName ?? targetId.replace(/^dsh:/, '')
       // The exact installed version is executable truth for registry/git installs; the
       // installed tree hash binds the bytes underneath it. Hashing happens only at the
-      // activation boundary (never per view render) and stays inside its caps.
+      // activation boundary (never per view render) and stays inside its caps unless
+      // the user has explicitly opted into hashing an oversized tree via approval.
       const spec = bundle?.source ?? entry?.install?.spec ?? null
-      const { contentHash, hashError } = await contentHashForPackage(packageName, spec)
+      const { contentHash, hashError, oversized } = await contentHashForPackage(packageName, spec, { allowOversized })
       return {
         kind: 'dsh',
         execution: tier.execution,
@@ -648,6 +652,7 @@ export function install(rt) {
         version: bundle?.version ?? null,
         contentHash,
         hashError,
+        oversized,
         slot: assignedSlot ?? entry?.slot ?? null,
         replaces: entry?.replaces ?? [],
         packageName,
@@ -779,30 +784,18 @@ export function install(rt) {
     return /^[a-z0-9._~-][a-z0-9._/-]*$/i.test(name) ? name : null
   }
 
-  function consentFingerprintForInputs(inputs) {
-    if (!inputs) return null
-    if (inputs.hashError) {
-      if (!isOversizedHashError(inputs.hashError)) return null
-      // Oversized trees cannot be byte-hashed within the default cap; bind an
-      // explicit unverified sentinel so consent still tracks version, manifest,
-      // tier, capabilities, entry, and placement, and never collides with a
-      // real SHA-256 hex digest or a null (unresolvable) hash.
-      return consentFingerprint({ ...inputs, contentHash: `unverified:${inputs.hashError.code}` })
-    }
-    return consentFingerprint(inputs)
-  }
-
   // Full re-evaluation of a running mount's consent inputs — including a fresh content
   // hash — so byte drift that does not move the package version (mutated `link:`/dev
   // trees, tampered installs) still breaks the fast path and demands re-approval. Runs
-  // per reconcile, not per view render; hashing stays inside the tree caps.
+  // per reconcile, not per view render; hashing stays inside the default caps unless
+  // this target already holds an explicit oversized approval.
   async function liveFingerprintOfMount(targetId) {
     const spec = securitySpecForTarget(targetId)
     if (!spec || spec.activationKind === 'builtin') return null
-    const inputs = await targetSecurityInputs(targetId, spec)
+    const allowOversized = Boolean(own(pluginStore().consent, targetId)?.allowOversized)
+    const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
     if (!inputs || inputs.kind === 'builtin') return null
-    const unapprovableError = inputs.hashError && !isOversizedHashError(inputs.hashError) ? inputs.hashError : null
-    return { inputs, fingerprint: consentFingerprintForInputs(inputs), hashError: unapprovableError }
+    return { inputs, fingerprint: inputs.hashError ? null : consentFingerprint(inputs), hashError: inputs.hashError ?? null }
   }
 
 // One phrasing for the unverifiable state everywhere it surfaces, so the UI, the
@@ -824,7 +817,9 @@ function oversizedConsentMessage(hashError) {
   // (updated external plugins and oversized unhashed trees never run without explicit approval).
   // Returns null for clear-or-exempt activations, otherwise `{ blocked?, inputs, fingerprint?, consentState? }`.
   async function activationSecurityCheck(targetId, spec) {
-    const inputs = await targetSecurityInputs(targetId, spec)
+    const store = pluginStore()
+    const allowOversized = Boolean(own(store.consent, targetId)?.allowOversized)
+    const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
     if (!inputs || inputs.kind === 'builtin') return null
     if (inputs.kind === 'invalid') {
       return {
@@ -862,20 +857,22 @@ function oversizedConsentMessage(hashError) {
         kill,
       }
     }
-    const fp = consentFingerprintForInputs(inputs)
-    const store = pluginStore()
-    const consent = evaluateConsent(own(store.consent, targetId), fp)
-    if (oversized && consent.state !== 'granted') {
+    if (oversized) {
+      // Exceeded the default automatic hash cap and has not been explicitly approved
+      // as oversized yet. Require explicit user approval, which performs a full
+      // unbounded hash (verifying every file/symlink and checking hash kill-list rules).
       return {
         blocked: {
           status: 'consent-required',
           error: oversizedConsentMessage(inputs.hashError),
         },
         inputs,
-        fingerprint: fp,
-        consentState: consent.state,
+        fingerprint: null,
+        consentState: 'required',
       }
     }
+    const fp = consentFingerprint(inputs)
+    const consent = evaluateConsent(own(store.consent, targetId), fp)
     if (consent.state === 'required') {
       return {
         blocked: {
@@ -1560,6 +1557,10 @@ function oversizedConsentMessage(hashError) {
       if (!bundle?.name || isSystemBundle(bundle, catalogEntries)) continue
       if (!isBundleAvailable(bundle)) continue
       const keys = consentKeysForBundle(bundle.name, catalogEntries)
+      // If any consent key for this bundle already holds an explicit oversized approval,
+      // hash the full tree so we verify every file/symlink, enforce hash-only kill-list
+      // rules, and detect byte drift anywhere in the tree.
+      const allowOversized = keys.some(k => Boolean(own(store.consent, k)?.allowOversized))
       // Each consent key is evaluated with the inputs ITS activation path computes —
       // slot and replaces differ per entry, and the fingerprint must match what the
       // gate recorded under that key. Hash cost is bounded: keys of one package share
@@ -1570,7 +1571,7 @@ function oversizedConsentMessage(hashError) {
         const spec = securitySpecForTarget(key, prevBlockedSlot ? { slot: prevBlockedSlot } : {})
         if (!spec || spec.activationKind === 'builtin') continue
         try {
-          const inputs = await targetSecurityInputs(key, spec)
+          const inputs = await targetSecurityInputs(key, spec, { allowOversized })
           if (!inputs || inputs.kind === 'builtin' || inputs.kind === 'invalid') continue
           evaluations.push({ key, inputs })
         } catch { /* an unresolvable target contributes no consent coverage */ }
@@ -1583,7 +1584,7 @@ function oversizedConsentMessage(hashError) {
       const evaluated = evaluations.map(({ key, inputs }) => ({
         key,
         inputs,
-        fingerprint: unverifiableError ? null : consentFingerprintForInputs(inputs),
+        fingerprint: (unverifiableError || oversizedError) ? null : consentFingerprint(inputs),
         kill: unverifiableError
           ? null
           : killListStore.evaluate({ id: key, version: inputs.version ?? null, contentHash: inputs.contentHash ?? null })
@@ -2728,8 +2729,9 @@ function oversizedConsentMessage(hashError) {
         try {
           await refreshBundles()
           const restored = cachedBundles.get(bundle.name)
-          const inputs = await targetSecurityInputs(targetId, { activationKind: 'dsh', entry, bundle: restored ?? bundle })
-          const fp = inputs && inputs.kind === 'dsh' ? consentFingerprintForInputs(inputs) : null
+          const allowOversized = Boolean(own(pluginStore().consent, targetId)?.allowOversized)
+          const inputs = await targetSecurityInputs(targetId, { activationKind: 'dsh', entry, bundle: restored ?? bundle }, { allowOversized })
+          const fp = inputs && inputs.kind === 'dsh' && !inputs.hashError ? consentFingerprint(inputs) : null
           const consentState = fp ? evaluateConsent(own(pluginStore().consent, targetId), fp).state : null
           if (fp && consentState === 'granted') await pm.setBundleEnabled(bundle.name, true)
         } catch (reenableError) {
@@ -2931,12 +2933,24 @@ function oversizedConsentMessage(hashError) {
       // Built-in plugins are trusted by default; consent is a no-op rather than an error.
       return { granted: true, fingerprint: null, view: await buildPluginsView() }
     }
-    const inputs = await targetSecurityInputs(targetId, spec)
+    // Explicit approval opts into a full unbounded content hash so oversized trees
+    // are completely walked (catching any escaping symlink or unreadable file past
+    // the default cap) and produce a real SHA-256 digest for hash-only kill-list
+    // rules and byte-level drift detection.
+    const inputs = await targetSecurityInputs(targetId, spec, { allowOversized: true })
     if (!inputs || inputs.kind === 'builtin') {
       throw Object.assign(new Error(`Plugin "${targetId}" is not installed or loaded.`), { code: 'bot/not-found' })
     }
     if (inputs.kind === 'invalid') {
       throw Object.assign(new Error(inputs.error ?? 'Plugin manifest declares an impossible execution tier.'), { code: 'bot/refused' })
+    }
+    if (inputs.hashError) {
+      // Consent can never be recorded for escaping symlinks or unreadable trees:
+      // approving would bind a fingerprint over an unsafe or unreadable directory.
+      throw Object.assign(
+        new Error(unverifiableMessage(inputs.hashError, { action: 'approve' })),
+        { code: 'bot/refused' },
+      )
     }
     const kill = killHitForInputs(targetId, inputs)
     if (kill) {
@@ -2948,35 +2962,36 @@ function oversizedConsentMessage(hashError) {
         { code: 'bot/refused' },
       )
     }
-    if (inputs.hashError && !isOversizedHashError(inputs.hashError)) {
-      // Consent can never be recorded for escaping symlinks or unreadable trees:
-      // approving would bind a fingerprint over an unsafe or unreadable directory.
-      throw Object.assign(
-        new Error(unverifiableMessage(inputs.hashError, { action: 'approve' })),
-        { code: 'bot/refused' },
-      )
-    }
-    const fp = consentFingerprintForInputs(inputs)
+    const fp = consentFingerprint(inputs)
     const store = pluginStore()
     const grantedAt = new Date().toISOString()
-    store.consent[targetId] = { fingerprint: fp, grantedAt }
+    store.consent[targetId] = {
+      fingerprint: fp,
+      grantedAt,
+      ...(inputs.oversized ? { allowOversized: true } : {}),
+    }
     const clearedKeys = [
       targetId,
       ...(inputs.packageName ? consentKeysForBundle(inputs.packageName, catalogManager.peek().entries) : []),
     ]
-    if (inputs.packageName) {
+    if (inputs.packageName && !nativePlugins.has(targetId)) {
       // `buildPluginsView` folds only `findNativeForPackage(pkgName)` under the
-      // catalog/bundle entry; any additional native descriptors render as separate
-      // cards with their own Approve CTA and must keep independent consent.
+      // catalog/bundle entry; approving a separately listed native plugin must
+      // never record consent for another native descriptor in the same package.
       const nativeBacking = findNativeForPackage(inputs.packageName)
       if (nativeBacking && !nativeBacking.slot && nativeBacking.id !== targetId) {
-        const nativeInputs = await targetSecurityInputs(nativeBacking.id, { activationKind: 'provider', descriptor: nativeBacking })
-        if (nativeInputs && nativeInputs.kind === 'provider' && !killHitForInputs(nativeBacking.id, nativeInputs)) {
-          const nativeFp = consentFingerprintForInputs(nativeInputs)
-          if (nativeFp) {
-            store.consent[nativeBacking.id] = { fingerprint: nativeFp, grantedAt }
-            clearedKeys.push(nativeBacking.id)
+        const nativeInputs = await targetSecurityInputs(
+          nativeBacking.id,
+          { activationKind: 'provider', descriptor: nativeBacking },
+          { allowOversized: true },
+        )
+        if (nativeInputs && nativeInputs.kind === 'provider' && !nativeInputs.hashError && !killHitForInputs(nativeBacking.id, nativeInputs)) {
+          store.consent[nativeBacking.id] = {
+            fingerprint: consentFingerprint(nativeInputs),
+            grantedAt,
+            ...(nativeInputs.oversized ? { allowOversized: true } : {}),
           }
+          clearedKeys.push(nativeBacking.id)
         }
       }
     }

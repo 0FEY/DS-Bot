@@ -2339,3 +2339,131 @@ test('approving an oversized catalog bundle also mounts its folded non-slot nati
   assert.ok(rt.plugins.getActiveMount('plugin:ext:big-native'), 'approving the catalog entry mounts its folded native extension')
   assert.equal(mounted, true, 'approving the catalog entry mounts its folded native extension')
 })
+
+test('oversized approval walks the full tree: rejects escaping symlinks past the cap, enforces hash-only kill-list rules, and detects byte drift', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-fullhash-'))
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  writeFileSync(join(pkgDir, 'zzz-tail.js'), 'export const rev = 1\n')
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  // Compute the true full SHA-256 of the oversized tree before adding any escape.
+  const fullBefore = await hashPluginTree(pkgDir, { maxFiles: Infinity, maxBytes: Infinity })
+  assert.ok(fullBefore.bytes > CONTENT_HASH_LIMITS.maxBytes)
+
+  let killEntries = []
+  const bundles = new Map([
+    ['fullhash-pkg', { name: 'fullhash-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'tools:fullhash', name: 'Full Hash Tool', kind: 'dsh', install: { packageName: 'fullhash-pkg', spec: `link:${pkgDir}` } },
+        ],
+        ...(killEntries.length > 0 ? {
+          killList: { schemaVersion: 1, issuedAt: new Date().toISOString(), entries: killEntries },
+        } : {}),
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('fullhash-pkg').enabled, false)
+
+  // 1. Escaping symlink placed lexicographically AFTER the >50MB file: the default cap
+  //    stops before seeing it, so explicit approval must walk past the cap and refuse.
+  const escapeLink = join(pkgDir, 'zzz-escape')
+  symlinkSync(tmpdir(), escapeLink)
+  const escapedApprove = await call('plugins-consent', { id: 'tools:fullhash' })
+  assert.equal(escapedApprove.ok, false, 'oversized approval must refuse escaping symlinks past the cap')
+  assert.match(escapedApprove.error.message, /escapes|cannot be verified/i)
+  assert.equal(bundles.get('fullhash-pkg').enabled, false)
+  rmSync(escapeLink)
+
+  // 2. Hash-only kill-list rule matching the full SHA-256 of the oversized tree must block approval.
+  killEntries = [{ id: 'dsh:fullhash-pkg', contentHashes: [fullBefore.hash], reason: 'hash-revoked oversized build' }]
+  await call('plugins-catalog-refresh', {})
+  const hashKilledApprove = await call('plugins-consent', { id: 'tools:fullhash' })
+  assert.equal(hashKilledApprove.ok, false, 'hash-only kill-list entry must block oversized approval')
+  assert.match(hashKilledApprove.error.message, /kill list/i)
+  assert.equal(bundles.get('fullhash-pkg').enabled, false)
+
+  // 3. Once a new safe tree no longer matches the revoked hash, approval succeeds and enables it.
+  writeFileSync(join(pkgDir, 'zzz-tail.js'), 'export const rev = 2\n')
+  const approved = await call('plugins-consent', { id: 'tools:fullhash' })
+  assert.equal(approved.ok, true)
+  assert.equal(bundles.get('fullhash-pkg').enabled, true)
+
+  // 4. Byte drift past the 50MB file invalidates the oversized approval on reconcile.
+  writeFileSync(join(pkgDir, 'zzz-tail.js'), 'export const rev = 3\n')
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('fullhash-pkg').enabled, false, 'byte drift past the 50MB mark invalidates oversized consent')
+})
+
+test('approving a separately listed native plugin does not record consent for the first plugin in the same package', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-sibling-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const ok = true\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['multi-native-pkg', { name: 'multi-native-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'tools:multi-native', name: 'Multi Native Tool', kind: 'dsh', install: { packageName: 'multi-native-pkg', spec: `link:${pkgDir}` } },
+        ],
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:first-native',
+    name: 'First Native',
+    packageName: 'multi-native-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:second-native',
+    name: 'Second Native',
+    packageName: 'multi-native-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await rt.plugins.reconcileAll()
+
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:first-native'), null)
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:second-native'), null)
+
+  // Approving the separately listed second native plugin mounts ONLY the second plugin,
+  // never recording consent for or mounting the first plugin in the same package.
+  const approvedSecond = await call('plugins-consent', { id: 'ext:second-native' })
+  assert.equal(approvedSecond.ok, true)
+  assert.ok(rt.plugins.getActiveMount('plugin:ext:second-native'), 'approved second native plugin mounts')
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:first-native'), null, 'approving sibling native plugin must not mount the first native plugin')
+})
