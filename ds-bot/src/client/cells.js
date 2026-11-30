@@ -912,7 +912,7 @@ export function earlierItems(pages, { cursor, loading } = {}) {
 // The earlier parts of a Bot's own chat, above its current part as one conversation.
 // Pages load from the host as the user scrolls up; a thin line marks where each
 // part begins, the last one where the current part begins.
-export function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserAttachments, renderUserText, wrapBotReply }) {
+export function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply }) {
   const [view, setView] = useState({ pages: [], cursor: undefined, loading: true, failed: false, startedAt: null })
   const top = useRef(null)
   const busy = useRef(false)
@@ -928,7 +928,7 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, rend
     const partIndex = partIndexOf(owner, sessionId, cursor)
     busy.current = true
     setView(current => ({ ...current, loading: true, failed: false }))
-    actions.earlier(sessionId, cursor).then((page) => {
+    actions.earlier(sessionId, cursor, typeof renderDeliverables === 'function').then((page) => {
       if (mine !== generation.current) return
       busy.current = false
       // The chat's scroller does not anchor content prepended above the viewport,
@@ -980,7 +980,7 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, rend
       view.loading ? h(Shimmer, null, t('Loading earlier messages…'))
         : view.failed ? h('button', { type: 'button', className: 'bt-soft', onClick: () => load(view.cursor) }, t('Couldn’t load earlier messages · Retry'))
           : view.cursor ? h('button', { type: 'button', className: 'bt-soft', onClick: () => load(view.cursor) }, t('Load earlier')) : null),
-    h(ChatRows, { items, sessionId, roster, actions, useUi, openFile, onBtwDelete: removeBtw, renderUserAttachments, renderUserText, wrapBotReply }),
+    h(ChatRows, { items, sessionId, roster, actions, useUi, openFile, onBtwDelete: removeBtw, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply }),
     hasContent ? h(PartLine, { time: view.startedAt }) : null)
 }
 
@@ -1079,8 +1079,9 @@ const stableEventOpen = (row, selfId, otherId, actions) => {
 // `useUi` gives a block its reactions and its Reply tool.
 // Each row component is individually memoized with stable keys and stable props so
 // appending a new group message (or prepending an earlier page) skips unchanged rows.
-function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, claimedPostKeys, showSpeaker = true, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale }) {
+function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, claimedPostKeys, showSpeaker = true, openFile, onBtwDelete, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply, locale }) {
   switch (row.kind) {
+    case 'deliverables': return h(Fragment, { key }, renderDeliverables?.(row))
     case 'divider': return h(MemoPartLine, { key, time: row.time, locale })
     case 'user': return h(MemoEarlierUser, { key, row, sessionId, roster, actions, renderUserAttachments, renderUserText, locale })
     case 'answer': return h(AnsweredReply, { key, node: { data: row } })
@@ -1180,7 +1181,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
   }
 }
 
-export function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock = false, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply }) {
+export function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock = false, openFile, onBtwDelete, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply }) {
   const selfId = roster.byId[sessionId]?.id
   const hasUi = typeof useUi === 'function' && useUi !== NOOP_UI
   const visit = useUi(state => state?.visits?.[sessionId])
@@ -1310,7 +1311,7 @@ export function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, c
     if (row.kind === 'divider') {
       before = undefined
       prevBotRun = null
-      return [chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, claimedPostKeys, showSpeaker: true, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale })]
+      return [chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, claimedPostKeys, showSpeaker: true, openFile, onBtwDelete, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply, locale })]
     }
     const pause = clock && Number.isFinite(row.time) && (before === undefined || row.time - before >= SEPARATOR_GAP_MS)
     if (Number.isFinite(row.end ?? row.time)) before = row.end ?? row.time
@@ -1320,7 +1321,7 @@ export function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, c
       || (row.sessionId ?? null) !== prevBotRun.sessionId
       || (row.turn !== undefined && prevBotRun.turn !== undefined && row.turn !== prevBotRun.turn)
     prevBotRun = row.kind === 'bot' ? { sessionId: row.sessionId ?? null, turn: row.turn } : null
-    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, claimedPostKeys, showSpeaker, openFile, onBtwDelete, renderUserAttachments, renderUserText, wrapBotReply, locale })
+    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, claimedPostKeys, showSpeaker, openFile, onBtwDelete, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply, locale })
     const showNew = clock && !newShown && unseenSince(visit, row.time)
     if (showNew) newShown = true
     const out = []
