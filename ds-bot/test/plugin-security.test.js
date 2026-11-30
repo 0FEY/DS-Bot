@@ -3055,3 +3055,59 @@ test('approving a native provider never deletes another provider:-prefixed provi
     're-registered provider:-prefixed provider with changed bytes must not mount without renewed consent',
   )
 })
+
+test('alias-only provider: revocation refuses canonical oversized approval and keeps backing bundle disabled', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-alias-only-revoke-'))
+  writeFileSync(join(dir, 'index.js'), 'export default {}\n')
+  writeFileSync(join(dir, 'bundle.bin'), '')
+  truncateSync(join(dir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['alias-revoked-pkg', { name: 'alias-revoked-pkg', version: '1.0.0', source: `link:${dir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: [{ id: 'provider:ext:alias-revoked', reason: 'alias-only revocation' }],
+        },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:alias-revoked',
+    name: 'Alias Revoked Browser',
+    slot: 'browser',
+    packageName: 'alias-revoked-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  rt.state.plugins.slots.browser = 'provider:ext:alias-revoked'
+  await rt.save()
+  await call('plugins-catalog-refresh', {})
+  await rt.plugins.reconcileAll()
+
+  assert.equal(bundles.get('alias-revoked-pkg').enabled, false, 'reconciliation must disable bundle for alias-only revocation')
+  assert.notEqual(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:alias-revoked')
+
+  const approved = await call('plugins-consent', { id: 'ext:alias-revoked' })
+  assert.equal(approved.ok, false, 'canonical card approval must refuse when provider: alias is revoked')
+  assert.match(approved.error.message, /alias-only revocation/i)
+  assert.equal(bundles.get('alias-revoked-pkg').enabled, false, 'backing bundle must remain disabled after refused approval')
+  assert.notEqual(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:alias-revoked')
+})

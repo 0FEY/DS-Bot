@@ -766,23 +766,40 @@ export function install(rt) {
   // target id, its resolved canonical native id, all native ids backed by the same
   // shared package (since enabling the bundle loads the package for all of them),
   // and the underlying `dsh:<package>` id so a kill can name any spelling.
+  // Expand a set of kill-list seed ids to the full alias/canonical/package identity
+  // set without ever crossing into a distinct exact-registered `provider:`-prefixed id.
+  function expandKillIds(seedIds) {
+    const out = []
+    const add = (id) => {
+      if (typeof id === 'string' && id && !out.includes(id)) out.push(id)
+    }
+    for (const id of seedIds) add(id)
+    for (let i = 0; i < out.length; i++) {
+      const id = out[i]
+      if (id.startsWith('dsh:')) {
+        const pkg = id.slice('dsh:'.length)
+        if (pkg) {
+          for (const nativeId of nativeIdsForPackage(pkg)) add(nativeId)
+          for (const key of consentKeysForBundle(pkg, catalogManager.peek().entries)) add(key)
+        }
+      } else if (!nativePlugins.has(id) && id.startsWith('provider:')) {
+        const canonical = id.slice('provider:'.length)
+        if (canonical && nativePlugins.has(canonical)) add(canonical)
+      } else if (nativePlugins.has(id) && !id.startsWith('provider:')) {
+        const alias = `provider:${id}`
+        if (!nativePlugins.has(alias)) add(alias)
+      }
+    }
+    return out
+  }
+
   function killHitForInputs(targetId, inputs) {
     if (!inputs || inputs.kind === 'builtin') return null
-    const ids = [targetId]
-    if (inputs.nativeId && !ids.includes(inputs.nativeId)) ids.push(inputs.nativeId)
-    if (!nativePlugins.has(targetId) && targetId.startsWith('provider:')) {
-      const canonical = targetId.slice('provider:'.length)
-      if (canonical && nativePlugins.has(canonical) && !ids.includes(canonical)) ids.push(canonical)
-    }
-    if (inputs.packageName) {
-      if (!ids.includes(`dsh:${inputs.packageName}`)) ids.push(`dsh:${inputs.packageName}`)
-      for (const nativeId of nativeIdsForPackage(inputs.packageName)) {
-        if (!ids.includes(nativeId)) ids.push(nativeId)
-      }
-      for (const key of consentKeysForBundle(inputs.packageName, catalogManager.peek().entries)) {
-        if (!ids.includes(key)) ids.push(key)
-      }
-    }
+    const ids = expandKillIds([
+      targetId,
+      inputs.nativeId ?? null,
+      inputs.packageName ? `dsh:${inputs.packageName}` : null,
+    ])
     for (const id of ids) {
       const hit = killListStore.evaluate({ id, version: inputs.version ?? null, contentHash: inputs.contentHash ?? null })
       if (hit) return hit
@@ -805,7 +822,7 @@ export function install(rt) {
     const snapshot = await catalogManager.load({ sources: pluginStore().sources }).catch(() => null)
     if (snapshot) await applyCatalogKillLists(snapshot)
     else await applyCatalogKillLists(catalogManager.peek())
-    for (const id of ids.filter(Boolean)) {
+    for (const id of expandKillIds(ids)) {
       const hit = killListStore.evaluate({ id, version, contentHash })
       if (hit) {
         // A newly discovered revocation must also stop any already-running plugin
