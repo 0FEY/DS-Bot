@@ -20,7 +20,6 @@ import { t } from './i18n.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { ApprovalSettings } from './approval-settings.js'
 import { PermissionPicker } from './permission-picker.js'
-import { BotConnectors } from './connectors.js'
 
 const capitalize = word => word[0].toUpperCase() + word.slice(1)
 
@@ -216,8 +215,9 @@ function MemoryCard({ bot, actions }) {
 
 // A Bot's settings as grouped cards: who it is (avatar, name, label), what it runs on
 // (model), what it does (instructions), its memory and tasks, its Main Bot role, its
-// sidebar place, and copies.
-export function BotSettingsForm({ bot, roster, actions, run }) {
+// sidebar place, and copies. The caller passes `Connectors` (BotConnectors): connectors.js
+// imports this file.
+export function BotSettingsForm({ bot, roster, actions, run, Connectors }) {
   const readOnly = Boolean(roster?.readOnly)
   const [editing, setEditing] = useState(false)
   const [editorShown, editorLeaving] = useLinger(editing && !readOnly, 120)
@@ -281,7 +281,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Permissions'))),
         // run reports whether the save landed; the picker rolls a failed pick back.
         h(PermissionPicker, { catalog: permissions, saved: bot.permission ?? permissions.defaultPreset, repick: bot.permission === undefined, disabled: readOnly, onPick: permission => run(actions.updateBot(bot.id, { permission })) }))) : null,
-    h(BotConnectors, { bot, roster, actions, run, Card, disabled: readOnly }),
+    Connectors ? h(Connectors, { bot, roster, actions, run, Card, disabled: readOnly }) : null,
     h(Card, { title: t('Working folder') },
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Folder'))),

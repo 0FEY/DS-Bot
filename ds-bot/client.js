@@ -48691,7 +48691,7 @@ function MemoryCard({ bot, actions }) {
     )
   );
 }
-function BotSettingsForm({ bot, roster, actions, run: run2 }) {
+function BotSettingsForm({ bot, roster, actions, run: run2, Connectors }) {
   const readOnly = Boolean(roster?.readOnly);
   const [editing, setEditing] = (0, import_react33.useState)(false);
   const [editorShown, editorLeaving] = useLinger(editing && !readOnly, 120);
@@ -48799,7 +48799,7 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
         (0, import_react33.createElement)(PermissionPicker, { catalog: permissions, saved: bot.permission ?? permissions.defaultPreset, repick: bot.permission === void 0, disabled: readOnly, onPick: (permission) => run2(actions.updateBot(bot.id, { permission })) })
       )
     ) : null,
-    (0, import_react33.createElement)(BotConnectors, { bot, roster, actions, run: run2, Card: Card2, disabled: readOnly }),
+    Connectors ? (0, import_react33.createElement)(Connectors, { bot, roster, actions, run: run2, Card: Card2, disabled: readOnly }) : null,
     (0, import_react33.createElement)(
       Card2,
       { title: t("Working folder") },
@@ -73289,7 +73289,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
         section ? (0, import_react79.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, subTarget, openModels: () => actions.openSettings("models") }, { only: section.id })) : null,
         creatingBot ? (0, import_react79.createElement)("div", { className: "bt-settings-form" }, (0, import_react79.createElement)(CreateBot, { roster, actions, inline: true, onBack: () => actions.openSettings("bots"), onCreated: (created) => actions.openSettings("bots", created.id) })) : null,
         providerRoute ? (0, import_react79.createElement)(ProviderPage, { key: providerRoute, route: providerRoute, actions, roster }) : null,
-        bot ? (0, import_react79.createElement)("div", { className: "bt-settings-form" }, (0, import_react79.createElement)(BotSettingsForm, { key: bot.id, bot, roster, actions, run: run2 })) : null,
+        bot ? (0, import_react79.createElement)("div", { className: "bt-settings-form" }, (0, import_react79.createElement)(BotSettingsForm, { key: bot.id, bot, roster, actions, run: run2, Connectors: BotConnectors })) : null,
         room2 ? (0, import_react79.createElement)("div", { className: "bt-settings-form" }, (0, import_react79.createElement)(GroupSettingsForm, { key: room2.id, room: room2, roster, actions, run: run2 })) : null,
         !parts && !atHome && !bot && !creatingBot && !room2 && !enginePlugins && !providerRoute && !section && !["account", "general", "appearance", "plugins", "usage"].includes(shown) ? partPage(shown) : null
       )
@@ -80189,7 +80189,7 @@ function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, roster, a
         "div",
         { key: "set-body", className: "bt-drawer-body bt-set-body", "data-move": move },
         errorLine,
-        bot ? (0, import_react97.createElement)(BotSettingsForm, { bot, roster, actions, run: run2 }) : (0, import_react97.createElement)(GroupSettingsForm, { room: room2, roster, actions, run: run2, onDeleted: close })
+        bot ? (0, import_react97.createElement)(BotSettingsForm, { bot, roster, actions, run: run2, Connectors: BotConnectors }) : (0, import_react97.createElement)(GroupSettingsForm, { room: room2, roster, actions, run: run2, onDeleted: close })
       )
     ];
   }
