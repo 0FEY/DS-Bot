@@ -7,6 +7,7 @@ import { afterRound, loopTurn } from './relay-rows.js'
 import { createRuntime } from '../index.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 import { LONG_HEAD, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS, SOURCE_KIND } from '../src/host/constants.js'
+import { lineWriteKeyOf } from '../src/host/groups.js'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { promisesWork } from '../src/host/turns.js'
 import { botMentionRule } from '../src/client/user-text-rule.js'
@@ -6266,4 +6267,421 @@ test('#2551: repeated long Bot-authored group invite without claim refs matches 
   host.begin('gb')
   host.finish('gb', '发布说明已整理完成')
   await settle(() => round() !== undefined)
+})
+
+test('a result the book did not keep is rolled back from the parent work', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = await start(t)
+  let recordSeq = null
+  let recordWorkId = null
+  const realMeta = rt.coordDb.updateApiMeta
+  rt.coordDb.updateApiMeta = (workId, patch) => {
+    const before = (rt.coordDb.getWork(workId)?.apiMeta?.results ?? []).map(item => item.seq)
+    const out = realMeta.call(rt.coordDb, workId, patch)
+    const after = (rt.coordDb.getWork(workId)?.apiMeta?.results ?? []).map(item => item.seq)
+    const added = after.find(seq => !before.includes(seq))
+    if (added !== undefined && recordSeq === null) { recordSeq = added; recordWorkId = workId }
+    return out
+  }
+  // Whether the parent work still holds the result this test recorded. The rollback is a
+  // promise continuation, so "settle once" does not cover it under load.
+  const rolledBack = () => recordSeq !== null && recordWorkId !== null
+    && (rt.coordDb.getWork(recordWorkId)?.apiMeta?.results ?? []).every(item => item.seq !== recordSeq)
+  try {
+    const first = host.round('c1', host.say('@Chief 安排一下文档'))
+    await settle(() => host.agentOf('ga').calls.length === 1)
+    host.begin('ga')
+    await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'ga')
+    host.finish('ga', '[PASS]')
+    await settle(() => host.agentOf('gb').calls.length === 1)
+    host.begin('gb')
+    host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
+    t.mock.timers.tick(ROOM_WORK_GRACE_MS - 1)
+    await settle(() => true)
+    t.mock.timers.tick(1)
+    await settle(() => first() !== undefined)
+    host.emit('gb', 'tool/result', { callId: 'k1' })
+    // The book refuses the line the member just posted.
+    const realWritten = rt.ledger.written
+    rt.ledger.written = () => Promise.reject(new Error('book refused'))
+    try {
+      host.finish('gb', '整理好了，在 docs/ 下。')
+      await settle(() => host.agentOf('r1').calls.length === 1)
+      t.mock.timers.tick(50)
+      // The rollback hangs off the rejected write, so it runs on a later turn than the
+      // settle that recorded the result. Wait for the state it must reach, not for one turn.
+      await settle(() => rolledBack())
+    } finally {
+      rt.ledger.written = realWritten
+    }
+  } finally {
+    rt.coordDb.updateApiMeta = realMeta
+  }
+  assert.notEqual(recordSeq, null, 'the parent work recorded that line first')
+  const kept = rt.coordDb.getWork(recordWorkId).apiMeta.results.filter(item => item.seq === recordSeq)
+  assert.equal(kept.length, 0, 'a result the book did not keep is rolled back from the parent work')
+})
+
+// #2066 review (klarkxy at 56ec50ef4): a post whose line the book refused left its
+// room_report receipt `queued` in coordination.sqlite, and the parent work kept an open
+// wait(kind='call') for a delivery that never lands.
+test('a refused line in a running round drops its queued report', async (t) => {
+  const host = await start(t)
+  const room = rt.roomOf('r1')
+  const realWritten = rt.ledger.written
+  const writer = rt.botOf('b')
+  let refusal
+  // A round must be running: `running !== undefined` gates the path under test.
+  const first = host.round('c1', host.say('@Chief 安排一下文档'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const running = [...rt.roomProgress.values()].find(round => round.roomId === 'r1' && round.nudge !== undefined)
+  assert.ok(running, 'a round is running while the post lands')
+  host.begin('gb')
+  const reportId = 'rep-refused-a'
+  const parent = rt.openRoomCall(room, 'b', [rt.botOf('c')])
+  try {
+    rt.ledger.written = () => Promise.reject(new Error('book refused'))
+    await rt.postToRoom(room, writer, '这条写不进去', {
+      reportBack: true,
+      reportId,
+      route: { kind: 'call', to: ['c'] },
+      parentWorkId: parent.parentWork.workId,
+    }).catch((error) => { refusal = error })
+  } finally {
+    rt.ledger.written = realWritten
+  }
+  assert.ok(refusal instanceof Error, 'the caller of a refused post hears the refusal')
+  const receipt = rt.coordDb.getWork(`room-report:${reportId}`)
+  assert.ok(receipt === undefined || ['done', 'failed', 'stopped'].includes(receipt.status),
+    'a refused line leaves no queued room_report receipt behind')
+  // The receipt itself is what a caller waits on: once it is settled, nothing is left
+  // waiting for a delivery that will never happen.
+  const openWaits = rt.coordDb.listWaits({ status: 'open' })
+    .filter(wait => wait.targetWorkId === `room-report:${reportId}`)
+  assert.equal(openWaits.length, 0, 'a refused line leaves no open call wait for its delivery')
+  rt.stopRoomRound?.('r1')
+  await settle(() => first() !== undefined).catch(() => {})
+})
+
+// #2066 review (klarkxy at 56ec50ef4): a save that fails after the line landed and called
+// its members left no `delivered` mark, so the caller read it as "nothing landed" and could
+// post the same line a second time.
+test('a save that fails after a running-round post landed is marked delivered', async (t) => {
+  const host = await start(t)
+  const room = rt.roomOf('r1')
+  const writer = rt.botOf('b')
+  const first = host.round('c1', host.say('@Chief 安排一下文档'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  assert.ok([...rt.roomProgress.values()].some(round => round.roomId === 'r1' && round.nudge !== undefined),
+    'a round is running while the post lands')
+  host.begin('gb')
+  const realSave = rt.save
+  let failure
+  rt.save = async () => { throw new Error('state could not be written') }
+  try {
+    await rt.postToRoom(room, writer, '这条已送达但状态没写进去', { route: { kind: 'call', to: ['c'] } })
+      .catch((error) => { failure = error })
+  } finally {
+    rt.save = realSave
+  }
+  assert.ok(failure instanceof Error, 'the caller hears the failed save')
+  assert.equal(failure.delivered, true, 'a post the members already have is marked delivered')
+  // The line itself landed: the room must not read it as a post that vanished.
+  assert.ok(rt.roomOf('r1').log.some(line => line.text === '这条已送达但状态没写进去'),
+    'the line the book kept is drawn even though the save failed')
+  rt.stopRoomRound?.('r1')
+  await settle(() => first() !== undefined).catch(() => {})
+})
+
+// #2066 review (klarkxy at 56ec50ef4): the rollback hooked `written(book)`, which is the
+// last write of the whole book, not the one this result queued. A child that passes with no
+// line of its own (`seq` undefined) hung its rollback on whatever write came before, so a
+// refusal there rolled back a target that was never recorded — and the entry that should
+// have been withdrawn stayed in the parent work.
+
+// #2066 review (klarkxy at 56ec50ef4): the rollback took `written(book)` — the tail of the
+// book — not the write this result's line queued. A settle carrying the seq it just posted
+// therefore watched whatever line was written next: a refusal there withdrew a target nobody
+// recorded, and the entry whose own line was lost was never withdrawn.
+test('a rollback watches the write of its own line, not the book tail', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = await start(t)
+  const realWritten = rt.ledger.written
+  let recordSeq = null
+  let recordWorkId = null
+  const realMeta = rt.coordDb.updateApiMeta
+  rt.coordDb.updateApiMeta = (workId, patch) => {
+    const before = (rt.coordDb.getWork(workId)?.apiMeta?.results ?? []).map(item => item.seq)
+    const out = realMeta.call(rt.coordDb, workId, patch)
+    const after = (rt.coordDb.getWork(workId)?.apiMeta?.results ?? []).map(item => item.seq)
+    const added = after.find(seq => !before.includes(seq))
+    if (added !== undefined && recordSeq === null) { recordSeq = added; recordWorkId = workId }
+    return out
+  }
+  // Whether the parent work still holds the result this test recorded. The rollback is a
+  // promise continuation, so "settle once" does not cover it under load.
+  const rolledBack = () => recordSeq !== null && recordWorkId !== null
+    && (rt.coordDb.getWork(recordWorkId)?.apiMeta?.results ?? []).every(item => item.seq !== recordSeq)
+  try {
+    const first = host.round('c1', host.say('@Chief 安排一下文档'))
+    await settle(() => host.agentOf('ga').calls.length === 1)
+    host.begin('ga')
+    await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'ga')
+    host.finish('ga', '[PASS]')
+    await settle(() => host.agentOf('gb').calls.length === 1)
+    host.begin('gb')
+    host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
+    t.mock.timers.tick(ROOM_WORK_GRACE_MS - 1)
+    await settle(() => true)
+    t.mock.timers.tick(1)
+    await settle(() => first() !== undefined)
+    host.emit('gb', 'tool/result', { callId: 'k1' })
+    // The member's own line lands, then a later unrelated line's write fails. Only the line
+    // that carries the result is what the rollback must watch.
+    let refusedOnce = false
+    rt.ledger.written = () => {
+      if (refusedOnce) return Promise.resolve()
+      refusedOnce = true
+      const pending = Promise.reject(new Error('book refused'))
+      pending.catch(() => {})
+      return pending
+    }
+    try {
+      host.finish('gb', '整理好了，在 docs/ 下。')
+      await settle(() => host.agentOf('r1').calls.length === 1)
+      t.mock.timers.tick(50)
+      // Same as above: the undo runs on a turn after the settle, so wait for its effect.
+      await settle(() => rolledBack())
+    } finally {
+      rt.ledger.written = realWritten
+    }
+  } finally {
+    rt.coordDb.updateApiMeta = realMeta
+  }
+  assert.notEqual(recordSeq, null, 'the parent work recorded that line first')
+  const kept = rt.coordDb.getWork(recordWorkId)?.apiMeta?.results?.filter(item => item.seq === recordSeq) ?? []
+  assert.equal(kept.length, 0, 'the result whose own line was refused is withdrawn')
+})
+
+// #2066 review (klarkxy at 56ec50ef4): the refusal notice was deduped against the last
+// unsaved notice anywhere in the 60-line window, so a failure after a recovered one with the
+// same message was swallowed. Only the trailing line says "the room already heard this".
+test('a refusal after a recovered one is told again', async (t) => {
+  await start(t)
+  const room = rt.roomOf('r1')
+  const realWritten = rt.ledger.written
+  const refused = () => { const pending = Promise.reject(new Error('book refused')); pending.catch(() => {}); return pending }
+  try {
+    rt.ledger.written = refused
+    rt.logRoom(room, { who: 'User', text: '第一条' })
+    await settle(() => rt.roomOf('r1').log.filter(line => line.reason === 'unsaved').length === 1)
+    // The book recovers and a line lands, so the notice is no longer the trailing line.
+    rt.ledger.written = () => Promise.resolve()
+    rt.logRoom(room, { who: 'User', text: '恢复了' })
+    await settle(() => rt.roomOf('r1').log.some(line => line.text === '恢复了'))
+    // Same message again: this failure is new and the room must hear about it.
+    rt.ledger.written = refused
+    rt.logRoom(room, { who: 'User', text: '第三条' })
+    await settle(() => rt.roomOf('r1').log.filter(line => line.reason === 'unsaved').length === 2, 4000)
+  } finally {
+    rt.ledger.written = realWritten
+  }
+  assert.equal(rt.roomOf('r1').log.filter(line => line.reason === 'unsaved').length, 2,
+    'a refusal after a recovered one is told again')
+})
+
+test('a retry loop that keeps failing tells the room once', async (t) => {
+  await start(t)
+  const room = rt.roomOf('r1')
+  const realWritten = rt.ledger.written
+  const refused = () => { const pending = Promise.reject(new Error('book refused')); pending.catch(() => {}); return pending }
+  rt.ledger.written = refused
+  try {
+    for (let i = 0; i < 5; i += 1) rt.logRoom(room, { who: 'User', text: `重试 ${i}` })
+    await settle(() => rt.roomOf('r1').log.some(line => line.reason === 'unsaved'), 4000)
+    await new Promise(resolve => setTimeout(resolve, 100))
+  } finally {
+    rt.ledger.written = realWritten
+  }
+  assert.equal(rt.roomOf('r1').log.filter(line => line.reason === 'unsaved').length, 1,
+    'a refusal loop does not flood the room with notices')
+})
+
+// #2066 review (klarkxy at 56ec50ef4) + Chief: this port introduced a rejection path dev
+// never had (`lateRoomReply` used to write through a synchronous `say`). Its call sites in
+// `turns.js:1771` / `:1778` are `void rt.lateRoomReply?.(...)` with no `.catch`, and Node
+// ends the process on an unhandled rejection — a refused write would take the host down.
+// The host's own call shape is what must absorb the rejection, so that is what this pins.
+test('the host absorbs a rejected late reply instead of dying on it', async (t) => {
+  const host = await start(t)
+  const room = rt.roomOf('r1')
+  // A member answering a group call reaches the same `turns.js` line the host runs.
+  const opened = rt.openRoomCall(room, 'a', [rt.botOf('b')])
+  const child = opened.children[0].work
+  const rejections = []
+  const onRejection = (reason) => { rejections.push(reason) }
+  process.on('unhandledRejection', onRejection)
+  const realReply = rt.lateRoomReply
+  try {
+    rt.lateRoomReply = async () => { throw new Error('the book refused the line') }
+    host.emit('ga', 'turn/start', { turn: 1 })
+    host.emit('ga', 'user/message', {
+      content: [{ type: 'text', text: 'your turn' }],
+      source: { kind: 'bot', role: 'room', roomId: 'r1', askedBy: 'b', workId: child.workId, exchangeId: 'ex-late-rejects', senderSessionId: 'r1' },
+    })
+    host.emit('ga', 'assistant/message', { message: { content: [{ type: 'text', text: '结果已出。' }] } })
+    host.emit('ga', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await new Promise(resolve => setTimeout(resolve, 120))
+  } finally {
+    rt.lateRoomReply = realReply
+    process.off('unhandledRejection', onRejection)
+  }
+  const leaked = rejections.filter(error => String(error?.message ?? error).includes('the book refused the line'))
+  assert.deepEqual(leaked, [], 'a rejected late reply is absorbed at the host call site')
+})
+
+// #2066 review (klarkxy 6104935203 / Fei2411-Pi 7262396033): the last reply of a round is
+// refused by the book while earlier children already have unread results waiting for the
+// parent to synthesise them. The catch parked the work only when `pendingNow` was true and
+// then threw, so the `unreadNow` arm below it never ran and the parent stayed `running`
+// with nothing left to wake it.
+test('a refused last reply still hands unread child results to its parent', async (t) => {
+  await start(t)
+  const room = rt.roomOf('r1')
+  // Writer calls Tester. Tester's result lands unread on Writer's work and its wait closes,
+  // so the reply that follows is the one that has to synthesise it.
+  const writerCallsTester = rt.openRoomCall(room, 'b', [rt.botOf('c')]).children[0].work
+  const openWait = rt.coordDb.listWaits({ kind: 'call', status: 'open' })
+    .find(wait => wait.targetWorkId === writerCallsTester.workId)
+  assert.ok(openWait, 'the call into Tester is still open')
+  const writerWork = openWait.workId
+  rt.coordDb.receiveMessage({
+    workId: writerWork,
+    kind: 'result',
+    senderBotId: 'c',
+    bodyPreview: 'TESTER-DONE: 测试全过。',
+    payload: { outcome: 'done' },
+    dedupKey: 'k-tester-done',
+  })
+  rt.coordDb.resolveWait({ waitId: openWait.waitId, status: 'resolved', resolution: { outcome: 'done' } })
+  const unread = rt.coordDb.listInbox(writerWork, { unreadOnly: true, includeNotes: false })
+    .filter(msg => msg.kind === 'result')
+  assert.ok(unread.length > 0, 'the parent has an unread child result to synthesise')
+  assert.equal(rt.coordDb.listWaits({ workId: writerWork, status: 'open' }).length, 0,
+    'nothing is still waiting, so the reply is the last hand-off')
+
+  const realWritten = rt.ledger.written
+  let refusal
+  try {
+    rt.ledger.written = () => { const p = Promise.reject(new Error('book refused')); p.catch(() => {}); return p }
+    await rt.lateRoomReply('gb', { roomId: 'r1', workId: writerWork, exchangeId: 'ex-last-refused' }, 'WRITER-DONE：最后一棒结果。', { toolCount: 1 })
+      .catch((error) => { refusal = error })
+    await new Promise(resolve => setTimeout(resolve, 250))
+  } finally {
+    rt.ledger.written = realWritten
+  }
+  assert.ok(refusal instanceof Error, 'the caller still hears the refusal')
+  const parent = rt.coordDb.getWork(writerWork)
+  assert.notEqual(parent?.status, 'running',
+    'a parent with unread child results is not left running when its last reply was refused')
+  const stillUnread = rt.coordDb.listInbox(writerWork, { unreadOnly: true, includeNotes: false })
+  assert.equal(stillUnread.length, 0, 'the unread child result was handed to the parent, not stranded')
+})
+
+
+// #2066 review (klarkxy 6104935203 / Fei2411-Pi 7262396033): `lineWrites` is one map for the
+// whole host, but `room.seq` counts from 1 in every room. Keyed by the seq alone, two rooms
+// that both write their first line share one entry: whichever wrote last owns the write the
+// other room's rollback will watch, so one room's refusal withdraws a result the other room's
+// kept line produced.
+test('the write of a line is keyed per room, not per bare seq', async (t) => {
+  const host = await start(
+    t,
+    {},
+    undefined,
+    { r2: { id: 'r2', name: 'Docs', members: ['a', 'b', 'c'], mode: 'admin', admin: 'a', named: true, sessions: { a: 'ga2', b: 'gb2', c: 'gc2' }, log: [], seq: 0, seen: {} } },
+  )
+  const roomA = rt.roomOf('r1')
+  const roomB = rt.roomOf('r2')
+  const realWritten = rt.ledger.written
+  rt.ledger.written = () => Promise.resolve()
+  try {
+    rt.logRoom(roomA, { who: 'Tester', botId: 'c', text: '房间 A 的一行' })
+    rt.logRoom(roomB, { who: 'Tester', botId: 'c', text: '房间 B 的一行' })
+    assert.equal(rt.roomOf('r1').seq, 1, 'room A numbered its line 1')
+    assert.equal(rt.roomOf('r2').seq, 1, 'room B numbered its line 1 too')
+  } finally {
+    rt.ledger.written = realWritten
+  }
+  // Both rooms wrote their first line. Their entries must be different: with a bare seq they
+  // are the same key, and one room's refusal then drives the other room's rollback.
+  assert.notEqual(lineWriteKeyOf(roomA.id, 1), lineWriteKeyOf(roomB.id, 1),
+    'two rooms at seq 1 must be two entries, not one shared key')
+  assert.equal(lineWriteKeyOf(roomA.id, 1), lineWriteKeyOf(roomA.id, 1),
+    'the same room and seq is one entry')
+  assert.notEqual(lineWriteKeyOf(roomA.id, 1), lineWriteKeyOf(roomA.id, 2),
+    'two lines of one room are two entries')
+  void host
+})
+
+// #2066 review (klarkxy 6104935203 / Fei2411-Pi 7262396033): `lineWrites` is host-wide and
+// `room.seq` starts at 1 in every room, so the write a line is watched through must be keyed
+// by the room as well as the number. Keyed by the bare number, the reply of one room watches
+// the write another room queued: that room's refusal fires this room's rollback and withdraws
+// a result whose own line the book kept.
+//
+// This pins the key space the table is written with. Asserting lineWriteKeyOf alone would only
+// pin the key function, not the fact that `appendLine` files the write under it. The lookup
+// side is covered by the rollback regressions earlier in this file: they drive a seq-bearing
+// settle, and with only `lineWrites.get` reverted to the bare seq they withdraw a result they
+// must keep (`1 !== 0`). Between them the two sides are pinned; neither test covers both.
+test('a line is watched through its own room write, not another room line', async (t) => {
+  const host = await start(
+    t,
+    {},
+    undefined,
+    { r2: { id: 'r2', name: 'Docs', members: ['a', 'b', 'c'], mode: 'admin', admin: 'a', named: true, sessions: { a: 'ga2', b: 'gb2', c: 'gc2' }, log: [], seq: 0, seen: {} } },
+  )
+  const roomA = rt.roomOf('r1')
+  const roomB = rt.roomOf('r2')
+  // Both rooms append their first line, so both number it 1. A's write stays in flight while B's
+  // lands, which is the state the rollback later reads.
+  const realWritten = rt.ledger.written
+  let releaseA
+  const gateA = new Promise((resolve) => { releaseA = resolve })
+  let aHeld = false
+  rt.ledger.written = (book) => {
+    if (String(book).includes('r1') && !aHeld) {
+      aHeld = true
+      return gateA
+    }
+    return Promise.resolve()
+  }
+  try {
+    rt.logRoom(roomA, { who: 'Tester', botId: 'c', text: '房间 A 的一行' })
+    await settle(() => aHeld)
+    rt.logRoom(roomB, { who: 'Tester', botId: 'c', text: '房间 B 的一行' })
+    assert.equal(rt.roomOf('r1').seq, 1, 'room A numbered its line 1')
+    assert.equal(rt.roomOf('r2').seq, 1, 'room B numbered its line 1 too')
+    // Both rooms have a live entry at the same number. Each must be kept under its own room.
+    const keysA = rt.lineWriteKeysOf('r1')
+    const keysB = rt.lineWriteKeysOf('r2')
+    assert.equal(keysA.length, 1, 'room A watches its own line')
+    assert.equal(keysB.length, 1, 'room B watches its own line')
+    assert.notDeepEqual(keysA, keysB, 'two rooms at the same number are two entries, not one')
+    releaseA()
+    await new Promise(resolve => setTimeout(resolve, 50))
+  } finally {
+    try { releaseA() } catch {}
+    rt.ledger.written = realWritten
+  }
+  void host
 })
