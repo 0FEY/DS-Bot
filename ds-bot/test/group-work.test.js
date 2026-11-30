@@ -6283,6 +6283,10 @@ test('a result the book did not keep is rolled back from the parent work', async
     if (added !== undefined && recordSeq === null) { recordSeq = added; recordWorkId = workId }
     return out
   }
+  // Whether the parent work still holds the result this test recorded. The rollback is a
+  // promise continuation, so "settle once" does not cover it under load.
+  const rolledBack = () => recordSeq !== null && recordWorkId !== null
+    && (rt.coordDb.getWork(recordWorkId)?.apiMeta?.results ?? []).every(item => item.seq !== recordSeq)
   try {
     const first = host.round('c1', host.say('@Chief 安排一下文档'))
     await settle(() => host.agentOf('ga').calls.length === 1)
@@ -6304,8 +6308,9 @@ test('a result the book did not keep is rolled back from the parent work', async
       host.finish('gb', '整理好了，在 docs/ 下。')
       await settle(() => host.agentOf('r1').calls.length === 1)
       t.mock.timers.tick(50)
-      await settle(() => true)
-      rt.ledger.written = realWritten
+      // The rollback hangs off the rejected write, so it runs on a later turn than the
+      // settle that recorded the result. Wait for the state it must reach, not for one turn.
+      await settle(() => rolledBack())
     } finally {
       rt.ledger.written = realWritten
     }
@@ -6421,6 +6426,10 @@ test('a rollback watches the write of its own line, not the book tail', async (t
     if (added !== undefined && recordSeq === null) { recordSeq = added; recordWorkId = workId }
     return out
   }
+  // Whether the parent work still holds the result this test recorded. The rollback is a
+  // promise continuation, so "settle once" does not cover it under load.
+  const rolledBack = () => recordSeq !== null && recordWorkId !== null
+    && (rt.coordDb.getWork(recordWorkId)?.apiMeta?.results ?? []).every(item => item.seq !== recordSeq)
   try {
     const first = host.round('c1', host.say('@Chief 安排一下文档'))
     await settle(() => host.agentOf('ga').calls.length === 1)
@@ -6449,7 +6458,8 @@ test('a rollback watches the write of its own line, not the book tail', async (t
       host.finish('gb', '整理好了，在 docs/ 下。')
       await settle(() => host.agentOf('r1').calls.length === 1)
       t.mock.timers.tick(50)
-      await settle(() => true)
+      // Same as above: the undo runs on a turn after the settle, so wait for its effect.
+      await settle(() => rolledBack())
     } finally {
       rt.ledger.written = realWritten
     }
