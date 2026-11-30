@@ -2918,3 +2918,68 @@ test('exact registered provider:-prefixed native id does not alias a distinct su
     'approving unselected suffix provider must not enable its bundle when provider:<id> is a distinct registered provider',
   )
 })
+
+test('canonical re-approval after byte drift mounts provider:-aliased slot even when an older provider: alias consent existed', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-stale-alias-consent-'))
+  writeFileSync(join(dir, 'index.js'), 'export const v = 1\n')
+  writeFileSync(join(dir, 'bundle.bin'), '')
+  truncateSync(join(dir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['stale-alias-pkg', { name: 'stale-alias-pkg', version: '1.0.0', source: `link:${dir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: { pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: [] }), { status: 200 }) },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:stale-alias-browser',
+    name: 'Stale Alias Browser',
+    slot: 'browser',
+    packageName: 'stale-alias-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  rt.state.plugins.slots.browser = 'provider:ext:stale-alias-browser'
+  await rt.save()
+  await rt.plugins.reconcileAll()
+
+  // First approve via the `provider:` alias spelling, and also seed a legacy
+  // persisted `provider:` consent record (as older stores could have on disk).
+  const firstApproval = await call('plugins-consent', { id: 'provider:ext:stale-alias-browser' })
+  assert.equal(firstApproval.ok, true)
+  assert.equal(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:stale-alias-browser')
+  rt.state.plugins.consent['provider:ext:stale-alias-browser'] = {
+    fingerprint: rt.state.plugins.consent['ext:stale-alias-browser'].fingerprint,
+    grantedAt: '2026-01-01T00:00:00.000Z',
+    allowOversized: true,
+  }
+  await rt.save()
+
+  // Mutate plugin bytes so the previous approval is invalidated and slot falls back.
+  writeFileSync(join(dir, 'index.js'), 'export const v = 2\n')
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('stale-alias-pkg').enabled, false)
+  assert.notEqual(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:stale-alias-browser')
+
+  // Re-approve through the canonical native card: the fresh canonical approval must
+  // win over the stale `provider:` alias record and mount the browser slot.
+  const secondApproval = await call('plugins-consent', { id: 'ext:stale-alias-browser' })
+  assert.equal(secondApproval.ok, true)
+  assert.equal(bundles.get('stale-alias-pkg').enabled, true)
+  assert.equal(
+    rt.plugins.getActiveMount('slot:browser')?.id,
+    'ext:stale-alias-browser',
+    'fresh canonical re-approval must mount the provider:-aliased browser slot instead of staying on builtin fallback',
+  )
+})

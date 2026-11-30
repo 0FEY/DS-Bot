@@ -586,12 +586,29 @@ export function install(rt) {
       : id
   )
 
-  function consentRecordForTarget(store, targetId) {
+  function consentRecordsForTarget(store, targetId) {
+    const records = []
     const direct = own(store.consent, targetId)
-    if (direct) return direct
+    if (direct) records.push(direct)
     const canonical = canonicalSlotTarget(targetId)
-    if (canonical && canonical !== targetId) return own(store.consent, canonical)
-    return undefined
+    if (canonical && canonical !== targetId) {
+      const canonRec = own(store.consent, canonical)
+      if (canonRec) records.push(canonRec)
+    }
+    return records
+  }
+
+  function evaluateTargetConsent(records, fp) {
+    if (records.length === 0) return evaluateConsent(undefined, fp)
+    if (records.length === 1) return evaluateConsent(records[0], fp)
+    const sorted = [...records].sort((a, b) => String(b.grantedAt ?? '').localeCompare(String(a.grantedAt ?? '')))
+    const freshestTs = sorted[0].grantedAt ?? ''
+    const freshest = sorted.filter(r => (r.grantedAt ?? '') === freshestTs)
+    for (const rec of freshest) {
+      const res = evaluateConsent(rec, fp)
+      if (res.state === 'granted') return res
+    }
+    return evaluateConsent(freshest[0], fp)
   }
 
   // Resolve the slot currently assigned to `targetId` in persisted state, if any.
@@ -824,7 +841,7 @@ export function install(rt) {
   async function liveFingerprintOfMount(targetId) {
     const spec = securitySpecForTarget(targetId)
     if (!spec || spec.activationKind === 'builtin') return null
-    const allowOversized = Boolean(consentRecordForTarget(pluginStore(), targetId)?.allowOversized)
+    const allowOversized = consentRecordsForTarget(pluginStore(), targetId).some(r => Boolean(r?.allowOversized))
     const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
     if (!inputs || inputs.kind === 'builtin') return null
     return { inputs, fingerprint: inputs.hashError ? null : consentFingerprint(inputs), hashError: inputs.hashError ?? null }
@@ -850,8 +867,8 @@ function oversizedConsentMessage(hashError) {
   // Returns null for clear-or-exempt activations, otherwise `{ blocked?, inputs, fingerprint?, consentState? }`.
   async function activationSecurityCheck(targetId, spec) {
     const store = pluginStore()
-    const consentRecord = consentRecordForTarget(store, targetId)
-    const allowOversized = Boolean(consentRecord?.allowOversized)
+    const consentRecords = consentRecordsForTarget(store, targetId)
+    const allowOversized = consentRecords.some(r => Boolean(r?.allowOversized))
     const inputs = await targetSecurityInputs(targetId, spec, { allowOversized })
     if (!inputs || inputs.kind === 'builtin') return null
     if (inputs.kind === 'invalid') {
@@ -905,7 +922,7 @@ function oversizedConsentMessage(hashError) {
       }
     }
     const fp = consentFingerprint(inputs)
-    const consent = evaluateConsent(consentRecord, fp)
+    const consent = evaluateTargetConsent(consentRecords, fp)
     if (consent.state === 'required') {
       return {
         blocked: {
@@ -926,8 +943,9 @@ function oversizedConsentMessage(hashError) {
   function recordConsentBaseline(targetId, fingerprintHex, consentState) {
     if (!fingerprintHex || consentState !== 'baseline') return
     const store = pluginStore()
-    if (own(store.consent, targetId)) return
-    store.consent[targetId] = { fingerprint: fingerprintHex, grantedAt: new Date().toISOString() }
+    const consentKey = canonicalSlotTarget(targetId)
+    if (own(store.consent, consentKey)) return
+    store.consent[consentKey] = { fingerprint: fingerprintHex, grantedAt: new Date().toISOString() }
     // Baseline recording mutates the store outside user mutations; keep the sync
     // signature accurate so this never re-triggers reconciliation in a loop.
     lastSyncSignature = fingerprint(store)
@@ -3047,30 +3065,28 @@ function oversizedConsentMessage(hashError) {
     const fp = consentFingerprint(inputs)
     const store = pluginStore()
     const grantedAt = new Date().toISOString()
-    store.consent[targetId] = {
-      fingerprint: fp,
-      grantedAt,
-      ...(inputs.oversized ? { allowOversized: true } : {}),
-    }
-    const clearedKeys = [
-      targetId,
-      ...(inputs.packageName ? consentKeysForBundle(inputs.packageName, catalogManager.peek().entries) : []),
-    ]
     const directNativeId = nativePlugins.has(targetId)
       ? targetId
       : (targetId.startsWith('provider:') && nativePlugins.has(targetId.slice('provider:'.length))
         ? targetId.slice('provider:'.length)
         : null)
-    if (directNativeId && directNativeId !== targetId) {
-      // Approving a native plugin via its `provider:` alias records consent under its
-      // own canonical id (which reconciliation checks) without touching siblings.
-      store.consent[directNativeId] = {
-        fingerprint: fp,
-        grantedAt,
-        ...(inputs.oversized ? { allowOversized: true } : {}),
-      }
-      clearedKeys.push(directNativeId)
-    } else if (inputs.packageName && !directNativeId) {
+    const consentKey = directNativeId ?? targetId
+    store.consent[consentKey] = {
+      fingerprint: fp,
+      grantedAt,
+      ...(inputs.oversized ? { allowOversized: true } : {}),
+    }
+    if (directNativeId && !nativePlugins.has(`provider:${directNativeId}`)) {
+      // Keep one canonical consent record for a native provider so a stale
+      // `provider:<id>` alias record can never shadow a fresh canonical approval.
+      delete store.consent[`provider:${directNativeId}`]
+    }
+    const clearedKeys = [
+      targetId,
+      ...(directNativeId && directNativeId !== targetId ? [directNativeId] : []),
+      ...(inputs.packageName ? consentKeysForBundle(inputs.packageName, catalogManager.peek().entries) : []),
+    ]
+    if (inputs.packageName && !directNativeId) {
       // `buildPluginsView` folds only `findNativeForPackage(pkgName)` under the
       // catalog/bundle entry; approving a separately listed native plugin (by raw
       // id or `provider:` alias) must never record consent for another native
