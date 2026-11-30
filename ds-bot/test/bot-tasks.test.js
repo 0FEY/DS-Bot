@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { HANDOFF_ACK, SOURCE_KIND, TASK_FORK_MAX_EVENTS } from '../src/host/constants.js'
+import { presetOf } from '../src/host/local-agents/index.js'
 import { ownChatSessions, pushThreadPart, threadCurrentOfPart } from '../src/host/threads.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -1996,6 +1997,56 @@ test('stopping an idle fg-handoff task with a running shell job archives once th
   assert.equal(killed.length, 1)
   await waitFor(() => env.archivedSessions.some(item => item.sid === firstSid))
   assert.deepEqual(env.archivedSessions.map(item => item.sid), [firstSid])
+})
+
+test('a CLI can only reopen with the reduced preset when a Bot permission change closes it', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const { rt } = env
+  const bot = rt.botOf('a')
+  bot.permission = 'full-access'
+  const reopened = []
+  rt.closeLocalAgentSession = async id => { reopened.push(presetOf(rt, id)) }
+
+  await rt.updateBot(bot.id, { permission: 'read-only' })
+  assert.deepEqual(reopened, ['read-only'])
+})
+
+test('a foreground handoff finishing during a permission edit receives the new preset', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const { rt, agentMap, presetApplies } = env
+  const bot = rt.botOf('a')
+  bot.permission = 'read-only'
+  const firstSid = rt.chatOf(bot.id)
+  agentMap.get(firstSid).status = 'running'
+  await env.emit(firstSid, 'turn/start', { turn: 1 })
+  const preparing = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const resolveAgent = rt.resolveAgent
+  let held = false
+  rt.resolveAgent = async id => {
+    if (id === firstSid && !held) {
+      held = true
+      preparing.resolve(id)
+      await resume.promise
+    }
+    return resolveAgent(id)
+  }
+
+  const edit = rt.updateBot(bot.id, { permission: 'workspace-write' })
+  let newSid
+  try {
+    assert.equal(await Promise.race([preparing.promise, edit]), firstSid)
+    await rt.handoffForeground(bot, firstSid, [])
+    newSid = rt.chatOf(bot.id)
+    assert.notEqual(newSid, firstSid)
+  } finally {
+    resume.resolve()
+  }
+  await edit
+  assert.equal(bot.permission, 'workspace-write')
+  assert.equal(presetApplies.findLast(entry => entry.sessionId === newSid)?.preset, 'workspace-write')
 })
 
 test('rejected foreground handoff save under a held lock never archives the Session still listed as foreground in state.json (#2374)', async (t) => {

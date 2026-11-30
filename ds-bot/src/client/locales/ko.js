@@ -1,6 +1,13 @@
 // Korean (ko) localization for DS Bot client and DSH settings namespaces.
 
 export const KO = {
+  'Enter while running': '실행 중 Enter',
+  'Queue': '대기열',
+  'Steer': '즉시 개입',
+  'Open a side chat': '사이드 채팅 열기',
+  'Uploading…': '업로드 중…',
+  'Upload failed': '업로드 실패',
+  'Retry upload': '다시 업로드',
   'Could not copy the message': '메시지를 복사할 수 없습니다',
   'Reconnecting…': '다시 연결하는 중…',
   'Reconnect': '다시 연결',
@@ -1302,6 +1309,7 @@ export const KO = {
   'Created group': '그룹 채팅 생성됨',
   "Couldn't create the group": '그룹 채팅을 만들지 못했습니다',
   'Updated group': '그룹 채팅 업데이트됨',
+  "Couldn't update the Bot": 'Bot을 업데이트하지 못했습니다',
   "Couldn't update the group": '그룹 채팅을 업데이트하지 못했습니다',
   'Deleted group': '그룹 채팅 삭제됨',
   "Couldn't delete the group": '그룹 채팅을 삭제하지 못했습니다',
@@ -2099,6 +2107,7 @@ export const KO = {
   'This file cannot be read here': '이 파일은 여기에서 읽을 수 없습니다',
   'That wait is no longer open': '해당 대기가 이미 종료되었습니다',
   'Nothing to send': '보낼 내용이 없습니다',
+  'This question is no longer open': '이 질문은 이미 닫혔습니다',
   'This view is no longer open': '이 보기는 이미 닫혔습니다',
   'This is not a photo DS Bot can send': 'DS Bot이 보낼 수 있는 사진이 아닙니다',
   'A photo did not arrive. Send it again.': '사진이 도착하지 않았습니다. 다시 보내 주세요.',
