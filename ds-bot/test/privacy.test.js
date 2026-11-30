@@ -311,6 +311,67 @@ for (const result of ['available', 'missing model', 'missing effort']) test('upd
   assert.equal(state().bots.b.model, oldModel)
 })
 
+test('update_bot rejects a move if the destination becomes private during the rename', async (t) => {
+  const { rt, ctx, diary, run, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
+  t.after(stop)
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const titles = []
+  ctx.sessionTitle.rename = async (_session, title) => {
+    titles.push(title)
+    if (title === 'Editor') {
+      started.resolve(title)
+      await resume.promise
+    }
+  }
+  const args = { bot: 'Writer', name: 'Editor', work_dir: diary }
+  assert.deepEqual(await run('update_bot', args, 'a'), { ran: true })
+  const updating = tool('update_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([started.promise, updating]), 'Editor')
+    await rt.updateBot(P, { private: true })
+    assert.equal(state().bots[P].private, true)
+  } finally {
+    resume.resolve()
+  }
+  assert.match(await updating, CLOSED)
+  assert.equal(state().bots.b.workDir, undefined)
+  assert.equal(state().bots.b.name, 'Writer')
+  assert.equal(rt.botOf('b').name, 'Writer')
+  assert.deepEqual(titles, ['Editor', 'Writer'])
+})
+
+test('update_bot hides model lookup errors if the target becomes private without a move', async (t) => {
+  const { rt, diary, run, tool, state, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const oldModel = 'local-opencode/old'
+  rt.botOf(P).model = oldModel
+  rt.isLocalAgentAvailable = () => true
+  const started = Promise.withResolvers()
+  const probe = Promise.withResolvers()
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    started.resolve(cwd)
+    return probe.promise
+  }
+  const args = { bot: 'Diary', model: 'local-opencode/unavailable' }
+  assert.deepEqual(await run('update_bot', args, 'a'), { ran: true })
+  const updating = tool('update_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([started.promise, updating]), diary)
+    await rt.updateBot(P, { private: true })
+    assert.equal(state().bots[P].private, true)
+    const denied = await run('update_bot', args, 'a')
+    assert.equal(denied.ran, false)
+    assert.match(denied.error, CLOSED)
+  } finally {
+    probe.resolve([{ id: 'private-project/model' }])
+  }
+  const denied = await updating
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model/)
+  assert.equal(state().bots[P].model, oldModel)
+})
+
 test('a member\'s folder pick in a group counts as that member\'s folder for a private Bot', async (t) => {
   const { rt, picked, diary, run, state, stop } = await start({ privateBot: false, memberPick: true })
   t.after(stop)

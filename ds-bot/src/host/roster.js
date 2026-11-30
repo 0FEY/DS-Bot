@@ -686,6 +686,8 @@ export function install(rt) {
   async function updateBot(id, patch, actorId, fromSessionId) {
     const bot = liveBot(id)
     if (bot === undefined) throw new Error('Unknown Bot')
+    const checkAccess = () => rt.checkBotSettingsAccess?.(bot, actorId)
+    checkAccess()
     if (patch.permission !== undefined && actorId !== undefined) throw new Error('Only the user can change approval and sandbox settings')
     if (patch.autoApprove !== undefined) throw new Error('Choose the review permission mode instead of autoApprove')
     if (patch.browserGrants !== undefined && actorId !== undefined) {
@@ -723,6 +725,7 @@ export function install(rt) {
       } catch (error) {
         // A failed probe can include models or levels the folder now keeps private.
         if (moving) await checkPrivacy()
+        checkAccess()
         throw error
       }
     }
@@ -759,21 +762,40 @@ export function install(rt) {
         effortId = await checkLookup(() => rt.resolveEffort(effortRef, patch.effort, modelScope))
       }
     }
-    if (moving || extraDirs !== undefined || flag !== undefined) await checkPrivacy()
-    if (!liveBot(id)) throw new Error('Unknown Bot')
-    if (patch.name !== undefined) {
-      const next = String(patch.name).trim().slice(0, 40)
-      const clash = rt.findBot(next)
-      const pending = isHeld('bot', next) && normalize(next) !== normalize(bot.name)
-      if (next === '' || (clash && clash.id !== id) || pending) throw new Error(`Name ${next} is not available`)
+    const nextName = patch.name === undefined ? undefined : String(patch.name).trim().slice(0, 40)
+    function checkName() {
+      if (nextName === undefined) return
+      const clash = rt.findBot(nextName)
+      const pending = isHeld('bot', nextName) && normalize(nextName) !== normalize(bot.name)
+      if (nextName === '' || (clash && clash.id !== id) || pending) throw new Error(`Name ${nextName} is not available`)
       // A name saved before the rule stays usable until it changes.
-      const problem = next === bot.name ? undefined : nameProblem(next)
+      const problem = nextName === bot.name ? undefined : nameProblem(nextName)
       if (problem !== undefined) throw new Error(problem)
-      bot.name = next
-      const agent = await rt.resolveAgent(rt.chatOf(id))
-      await ctx.sessionTitle.rename(agent.session, next)
-      await followMemberNames(Object.values(state.rooms).filter(room => room.members.includes(id)))
     }
+    checkName()
+    let renamedSession
+    try {
+      if (nextName !== undefined) {
+        const agent = await rt.resolveAgent(rt.chatOf(id))
+        await ctx.sessionTitle.rename(agent.session, nextName)
+        renamedSession = agent.session
+      }
+      if (patch.permission !== undefined) await rt.setPermission(bot, patch.permission)
+      if (moving || extraDirs !== undefined || flag !== undefined) await checkPrivacy()
+      if (!liveBot(id)) throw new Error('Unknown Bot')
+      checkAccess()
+      checkName()
+    } catch (error) {
+      if (renamedSession !== undefined && liveBot(id)) {
+        try {
+          await ctx.sessionTitle.rename(renamedSession, bot.name)
+        } catch (restoreError) {
+          rt.warn('ds-bot: title for %s not restored: %s', bot.name, restoreError)
+        }
+      }
+      throw error
+    }
+    if (nextName !== undefined) bot.name = nextName
     const roleBefore = bot.role
     const instructionsBefore = bot.instructions
     if (patch.role !== undefined) bot.role = String(patch.role).trim().slice(0, ROLE_MAX)
@@ -801,7 +823,6 @@ export function install(rt) {
       else bot.effort = effortId
       modelChanged = true
     }
-    if (patch.permission !== undefined) await rt.setPermission(bot, patch.permission)
     if (browserGrants !== undefined) {
       if (browserGrants === null) delete bot.browserGrants
       else bot.browserGrants = browserGrants
@@ -839,7 +860,9 @@ export function install(rt) {
       if (extraDirs.length === 0) delete bot.extraDirs
       else bot.extraDirs = extraDirs
     }
+    const renamedRooms = nextName === undefined ? [] : [...updateMemberNames(Object.values(state.rooms).filter(room => room.members.includes(id)))]
     await rt.save()
+    for (const room of renamedRooms) await retitleRoom(room)
     // The system prompt reads the live profile every turn, but a Session with
     // several rounds behind it follows the old kickoff's pull until a message
     // lands; notify the Bot's chat so the next turn honors the new profile.
@@ -998,14 +1021,18 @@ export function install(rt) {
   }
 
   // Groups without a chosen name are named after their members, so they follow renames.
-  async function followMemberNames(rooms = Object.values(state.rooms)) {
+  function* updateMemberNames(rooms) {
     for (const room of rooms) {
       if (room.named) continue
       const next = autoRoomName(room.members)
       if (next === room.name) continue
       room.name = next
-      await retitleRoom(room)
+      yield room
     }
+  }
+
+  async function followMemberNames(rooms) {
+    for (const room of updateMemberNames(rooms)) await retitleRoom(room)
   }
 
   function checkMembers(members) {

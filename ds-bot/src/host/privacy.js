@@ -708,6 +708,9 @@ export function install(rt) {
   }
 
   const closed = (bot, what) => new Error(`${bot.name} is a private Bot, and other Bots cannot reach its ${what}. Ask the user if ${bot.name} should share something.`)
+  function checkBotSettingsAccess(bot, actorId) {
+    if (actorId !== undefined && bot?.private === true && bot.id !== actorId) throw closed(bot, 'settings')
+  }
 
   // What a private Bot sends out is shown to the user first, as the user sees it.
   async function approve(exec, { en, zh }, evidence = {}) {
@@ -919,8 +922,7 @@ export function install(rt) {
         return
       }
       case 'update_bot': {
-        const bot = target(args.bot)
-        if (bot) throw closed(bot, 'settings')
+        checkBotSettingsAccess(botNamed(args.bot), self)
         return
       }
       case 'bot_recall':
@@ -1590,7 +1592,7 @@ export function install(rt) {
     : false)
 
   Object.assign(rt, {
-    isPrivate, isPrivatePathBlocked, privateClash, checkPrivacyChange: checkChange, checkNoPrivate, checkWorkVisibility, releaseArchive, archivesView,
+    isPrivate, isPrivatePathBlocked, privateClash, checkPrivacyChange: checkChange, checkBotSettingsAccess, checkNoPrivate, checkWorkVisibility, releaseArchive, archivesView,
     // The private Bot a real path belongs to, for callers outside the file tools that read
     // a file the user names: a photo must not come out of a folder that is closed.
     privateOwnerOf: (path, options) => ownerOfPath(path, options),
