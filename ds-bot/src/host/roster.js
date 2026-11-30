@@ -1180,14 +1180,13 @@ export function install(rt) {
     const moving = patch.workDir !== undefined
     const workDir = moving ? await rt.cleanWorkDir(patch.workDir ?? '') : undefined
     const extraDirs = patch.extraDirs === undefined ? undefined : await rt.cleanExtraDirs(patch.extraDirs ?? [])
-    for (const path of [...(workDir === undefined ? [] : [workDir]), ...(extraDirs ?? [])]) {
-      const clash = await rt.privateClash(path)
-      if (clash) throw new Error(`${path} is in or around the folder of ${clash.name}, a private Bot, so a group cannot work there`)
-    }
-    // No await from here until every change is written.
+    const paths = [...(workDir === undefined ? [] : [workDir]), ...(extraDirs ?? [])]
+    const checkFolders = paths.length > 0 ? await rt.prepareRoomFolderCheck(paths) : undefined
     const room = rt.roomOf(id)
     if (room === undefined) throw new Error('Unknown group chat')
     const { members, admin, name, notice, permission } = planRoomChange(room, patch, actorId)
+    // The privacy check and the room write must run in the same turn.
+    checkFolders?.()
 
     const changes = []
     const names = ids => ids.map(member => liveBot(member)?.name).filter(Boolean).join(', ')
@@ -1261,28 +1260,32 @@ export function install(rt) {
       }
     }
     if (!room.named) room.name = autoRoomName(room.members)
-    // The preset is written before its first await; the members' Sessions follow it.
-    if (permission !== undefined && await rt.setRoomPermission(room, permission)) {
-      changes.push(permission ? `every member now works with the ${permission} permissions here` : 'every member uses its own permissions again')
-    }
-    if (room.name !== before) {
-      changes.push(`renamed it "${room.name}"`)
-      await retitleRoom(room)
-    }
+    const title = room.name !== before ? room.name : undefined
+    let sectionChange
     if (patch.section !== undefined || patch.sectionId !== undefined) {
       const nextSecId = resolveSectionInput({ section: patch.section, sectionId: patch.sectionId })
       if ((nextSecId ?? undefined) !== room.sectionId) {
         if (nextSecId === null || nextSecId === undefined) {
           delete room.sectionId
-          changes.push('removed it from its sidebar section')
+          sectionChange = 'removed it from its sidebar section'
         } else {
           room.sectionId = nextSecId
           const secName = (state.sections ?? []).find(sec => sec.id === nextSecId)?.name ?? nextSecId
-          changes.push(`moved it to section "${secName}"`)
+          sectionChange = `moved it to section "${secName}"`
         }
       }
     }
-    await rt.save()
+    // The preset is written before its first await; the members' Sessions follow it.
+    const settingPermission = permission === undefined ? undefined : rt.setRoomPermission(room, permission)
+    const [changedPermission] = await Promise.all([settingPermission, rt.save()])
+    if (changedPermission) {
+      changes.push(permission ? `every member now works with the ${permission} permissions here` : 'every member uses its own permissions again')
+    }
+    if (title !== undefined) {
+      changes.push(`renamed it "${title}"`)
+      await retitleRoom(room)
+    }
+    if (sectionChange !== undefined) changes.push(sectionChange)
     if (coordStopPromise !== undefined) await coordStopPromise.catch(() => {})
     if (noteCleanups.length > 0) await Promise.allSettled(noteCleanups)
     for (const member of removed) {
