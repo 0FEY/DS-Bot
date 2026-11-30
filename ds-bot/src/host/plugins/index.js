@@ -1685,7 +1685,9 @@ function oversizedConsentMessage(hashError) {
       // bytes are covered by a valid approval again — and never for a slot-bound bundle
       // the user has since switched away from.
       if (consented && enforcementDisabled.has(bundle.name) && bundle.enabled === false) {
-        const slotBoundKeys = keys.filter(k => Boolean(findKnownEntry(k, catalogEntries)?.slot || nativePlugins.get(k)?.slot || slotOfTarget(k)))
+        const slotBoundKeys = evaluated
+          .filter(({ key, inputs }) => Boolean(inputs?.slot || findKnownEntry(key, catalogEntries)?.slot || nativePlugins.get(key)?.slot || slotOfTarget(key)))
+          .map(({ key }) => key)
         const slotAllowsAutoEnable = slotBoundKeys.length === 0
           || slotBoundKeys.some(k => slotOfTarget(k) !== null)
           || states.some(s => s.state === 'granted' && !slotBoundKeys.includes(s.key))
