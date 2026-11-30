@@ -161,6 +161,16 @@ test('sidebar and shortcuts preserve roster order for ties and put untimed chats
   }
 })
 
+test('sidebar and shortcuts order unopened chats by their saved activity', () => {
+  viewport.innerWidth = 1280
+  const room = { id: 'room', name: 'Team', members: [], createdAt: 2, lastAt: 4 }
+  const { render, rows, roster } = navigationSidebar(true, { room })
+  roster.botTails = { writer: { lastAt: 5 } }
+  render()
+  assert.deepEqual(rows.map(({ props }) => (props.bot ?? props.room ?? props.agent).id), ['writer', 'room', 'agent'])
+  assert.deepEqual(visibleSidebarTargets(roster, {}).map(item => item.id), ['writer', 'room', 'agent'])
+})
+
 // A Bot working in its own chat previews what it is doing, the way a group row does
 // for members at work; an idle Bot keeps the last message preview.
 test('a running Bot\'s sidebar row shows what it is doing', () => {
@@ -214,10 +224,13 @@ test('a running Bot\'s sidebar row shows what it is doing', () => {
   assert.doesNotMatch(textOf(previews[0]), /^Writer ·/)
 })
 
-test('an idle Bot\'s sidebar row keeps the message preview', () => {
+test('an idle Bot shows its saved preview before the chat is opened', () => {
   viewport.innerWidth = 1280
   const bot = { id: 'writer', name: 'Writer', createdAt: 1 }
-  const roster = { bots: [bot], rooms: [], agents: [], byId: { writer: bot }, ready: true, exchangeTurns: {} }
+  const roster = {
+    bots: [bot], rooms: [], agents: [], byId: { writer: bot }, ready: true, exchangeTurns: {},
+    botTails: { writer: { lastAt: 100, preview: 'Saved reply' } },
+  }
   const rows = []
   const walk = (node) => {
     if (Array.isArray(node)) { node.forEach(walk); return }
@@ -250,7 +263,8 @@ test('an idle Bot\'s sidebar row keeps the message preview', () => {
     collect(node.props?.children)
   }
   collect(expand(rows[0].type(rows[0].props)))
-  assert.equal(previews.length, 0)
+  assert.equal(previews.length, 1)
+  assert.equal(previews[0].props.children[0], 'Saved reply')
 })
 
 // The rail shows avatars only, and a group's name can be 60 characters long: a row whose

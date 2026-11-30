@@ -331,7 +331,12 @@ test('a legacy reminder move interrupted during deletion resumes after restart w
   const schedule = scheduleService()
   const request = { title: 'Ping', prompt: 'Check', every_seconds: 3600 }
   const first = setup({ schedule })
-  t.after(() => rmSync(first.home, { recursive: true, force: true, maxRetries: 5 }))
+  let second
+  t.after(async () => {
+    await second?.ctx.dispose()
+    await first.ctx.dispose()
+    rmSync(first.home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   await first.rt.load()
   await schedule.create('s9', request)
   const original = await schedule.create('w2', request)
@@ -346,8 +351,7 @@ test('a legacy reminder move interrupted during deletion resumes after restart w
   await first.ctx.dispose()
 
   schedule.delete = remove
-  const second = setup({ schedule }, undefined, first.home)
-  t.after(() => second.ctx.dispose())
+  second = setup({ schedule }, undefined, first.home)
   await second.rt.load()
   await second.rt.moveSchedules('w2', 's10')
   assert.deepEqual(await schedule.list({ sessionId: 's9' }), copies)
