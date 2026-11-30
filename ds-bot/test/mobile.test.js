@@ -1263,6 +1263,61 @@ test('markdown-image still opens workspace images from a nonmember Main Bot in a
   }
 })
 
+test('markdown-image blocks images nested in a private Bot folder inside a shared workspace', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief, writer, room } = await team(call)
+  const shared = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-shared-')))
+  t.after(() => rmSync(shared, { recursive: true, force: true }))
+  const nestedPrivate = join(shared, 'writer-notes')
+  mkdirSync(join(nestedPrivate, 'charts'), { recursive: true })
+  const nestedImage = join(nestedPrivate, 'charts', 'plot.png')
+  writeFileSync(nestedImage, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+  writeFileSync(join(shared, 'open.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 7]))
+  // The writer is a private Bot whose work folder sits *inside* the group's
+  // shared workspace: containment in the workspace must not make its images
+  // readable for the group.
+  rt.state.bots[writer.id].private = true
+  rt.state.bots[writer.id].workDir = nestedPrivate
+  rt.state.rooms[room.id].workDir = shared
+  const groupId = rt.sessionOfRoom(rt.state.rooms[room.id])
+
+  const relative = await call('markdown-image', { sessionId: groupId, botId: writer.id, path: './writer-notes/charts/plot.png' })
+  assert.deepEqual([relative.ok, relative.error?.code], [false, 'bot/forbidden'])
+  const absolute = await call('markdown-image', { sessionId: groupId, botId: writer.id, path: nestedImage })
+  assert.deepEqual([absolute.ok, absolute.error?.code], [false, 'bot/forbidden'])
+
+  // Ordinary images in the same shared workspace are still served to the group.
+  const open = await call('markdown-image', { sessionId: groupId, botId: chief, path: './open.png' })
+  assert.equal(open.ok, true)
+
+  // The private Bot's own chat reads its own folder, including a nested copy.
+  const writerChat = rt.chatOf(writer.id)
+  const own = await call('markdown-image', { sessionId: writerChat, path: './charts/plot.png' })
+  assert.equal(own.ok, true)
+  assert.equal(Buffer.from(own.value.bytes, 'base64').toString('latin1'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('latin1'))
+})
+
+test('markdown-image blocks images under sensitive runtime folders even when granted as extra folders', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief } = await team(call)
+  const root = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-sensitive-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const sensitive = join(root, '.ds-bot')
+  mkdirSync(sensitive, { recursive: true })
+  writeFileSync(join(sensitive, 'plot.png'), 'runtime image')
+  const previousHome = process.env.HOME
+  process.env.HOME = root
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HOME
+    else process.env.HOME = previousHome
+  })
+  rt.state.bots[chief].extraDirs = [sensitive]
+  const image = await call('markdown-image', { sessionId: rt.chatOf(chief), path: join(sensitive, 'plot.png') })
+  assert.deepEqual([image.ok, image.error?.code], [false, 'bot/forbidden'])
+})
+
 test('markdown-image keeps configured extra-folder roots anchored after symlink replacement (#2405)', async (t) => {
   const { call, rt, stop } = start()
   t.after(stop)

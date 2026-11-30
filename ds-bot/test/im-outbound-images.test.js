@@ -681,6 +681,165 @@ test('IM outbound delivers private and group workspace images, blocks traversal/
   rt.mobileEndpoint = origMobile
 })
 
+test('QQ coalescing never lets an unclosed code fence swallow a following image or file link (#2488)', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-im-qqfence-'))
+  const home = join(root, 'data')
+  const workspace = join(root, 'workspace')
+  mkdirSync(home, { recursive: true })
+  mkdirSync(join(workspace, 'output'), { recursive: true })
+  writeFileSync(join(workspace, 'output', 'plot.png'), PNG)
+  writeFileSync(join(workspace, 'report.pdf'), Buffer.from('%PDF-1.4 fenced'))
+
+  const seed = {
+    version: 1,
+    mainBotIds: ['a'],
+    bots: {
+      a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'a', workDir: workspace, createdAt: 1 },
+    },
+    rooms: {},
+    agents: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+    prefs: { workspace },
+    revision: 0,
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
+
+  const events = []
+  const fake = {
+    id: 'qq',
+    handlers: null,
+    async check() { return { account: { id: 'q1', name: 'QQBot' } } },
+    connect(_fields, _env, handlers) {
+      fake.handlers = handlers
+      handlers.onStatus({ state: 'ready', account: { id: 'q1', name: 'QQBot' } })
+      return {
+        send: async (chat, body) => {
+          events.push({ kind: 'text', chat: chat.key, text: body.text })
+          return { messageId: `t-${events.length}` }
+        },
+        sendImage: async (chat, image) => {
+          events.push({ kind: 'image', chat: chat.key, name: image.name, bytes: image.data })
+          return { messageId: `i-${events.length}` }
+        },
+        sendFile: async (chat, file) => {
+          events.push({ kind: 'file', chat: chat.key, name: file.name, bytes: file.data })
+          return { messageId: `f-${events.length}` }
+        },
+        stop: () => {},
+      }
+    },
+  }
+
+  const realQq = adapters.qq
+  adapters.qq = fake
+  const ctx = fakeContext()
+  const prompts = []
+  Object.assign(ctx, {
+    llm: { listProviders: () => [] },
+    workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
+    sessionController: {
+      prompt: async (request) => { prompts.push(request); return { ok: true } },
+      resolveAgent: async sessionId => ({ agent: {
+        id: sessionId,
+        session: { id: sessionId, workspace: { path: workspace }, requestHeader: () => undefined },
+        followup() {},
+        cancel() {},
+        inbox: { nextStep: [], nextTurn: [], remove: () => false },
+        async whenIdle() {},
+      } }),
+      selectModel: async () => {},
+    },
+    sessions: { flush: async () => {} },
+  })
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => {
+    adapters.qq = realQq
+    await ctx.dispose()
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  await rt.load()
+  const conn = await rt.imEndpoint('im-add', { platform: 'qq', botId: 'a', fields: { appId: '1020', appSecret: 'sec-1' } })
+  await fake.handlers.onMessage({ chat: { key: 'dm-u1', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'hi', images: [], files: [], mentioned: false, messageId: 'm0' })
+  await rt.imEndpoint('im-pair', { id: conn.id, senderId: 'u1', allow: true })
+  events.length = 0
+
+  const emitEvent = (sessionId, type, data) => {
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener({ id: sessionId }, { type, data, time: Date.now() })
+    }
+  }
+
+  await fake.handlers.onMessage({ chat: { key: 'dm-u1', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'chart it', images: [], files: [], mentioned: false, messageId: 'm1' })
+  const rpcId = prompts.at(-1).requestId
+  emitEvent('a', 'turn/start', { turn: 1 })
+  emitEvent('a', 'user/message', { content: [{ type: 'text', text: 'chart it' }], source: { rpcId } })
+  // Two consecutive text blocks in one assistant event: the first ends inside an
+  // unclosed ``` fence (streaming cut-off), the second carries the deliverable
+  // links. Coalescing must close the fence at the join so the image and file
+  // links stay live Markdown instead of becoming code-fence content.
+  emitEvent('a', 'assistant/message', {
+    message: {
+      content: [
+        { type: 'text', text: 'Here is the script:\n```python\nprint(1)' },
+        { type: 'text', text: 'And the result ![Plot](./output/plot.png) with [Report](./report.pdf)' },
+      ],
+    },
+  })
+  emitEvent('a', 'turn/end', { turn: 1 })
+  await until(() => events.filter(e => e.chat === 'dm-u1').length === 3)
+  assert.deepEqual(events.map(e => [e.kind, e.kind === 'text' ? e.text : e.name]), [
+    ['text', 'Here is the script:\n```python\nprint(1)\n```\n\nAnd the result  with Report'],
+    ['image', 'plot.png'],
+    ['file', 'report.pdf'],
+  ])
+  assert.deepEqual(events[1].bytes, PNG)
+
+  // A reply whose fence is already closed keeps verbatim coalescing, with no injected fence.
+  events.length = 0
+  await fake.handlers.onMessage({ chat: { key: 'dm-u1', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'again', images: [], files: [], mentioned: false, messageId: 'm2' })
+  const rpcId2 = prompts.at(-1).requestId
+  emitEvent('a', 'turn/start', { turn: 2 })
+  emitEvent('a', 'user/message', { content: [{ type: 'text', text: 'again' }], source: { rpcId: rpcId2 } })
+  emitEvent('a', 'assistant/message', {
+    message: {
+      content: [
+        { type: 'text', text: 'Script:\n```python\nprint(1)\n```' },
+        { type: 'text', text: 'Done ![Plot](./output/plot.png)' },
+      ],
+    },
+  })
+  emitEvent('a', 'turn/end', { turn: 2 })
+  await until(() => events.filter(e => e.chat === 'dm-u1').length === 2)
+  assert.deepEqual(events.map(e => [e.kind, e.kind === 'text' ? e.text : e.name]), [
+    ['text', 'Script:\n```python\nprint(1)\n```\n\nDone'],
+    ['image', 'plot.png'],
+  ])
+
+  // A tilde fence left open is closed with the matching tilde run, not backticks.
+  events.length = 0
+  await fake.handlers.onMessage({ chat: { key: 'dm-u1', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'third', images: [], files: [], mentioned: false, messageId: 'm3' })
+  const rpcId3 = prompts.at(-1).requestId
+  emitEvent('a', 'turn/start', { turn: 3 })
+  emitEvent('a', 'user/message', { content: [{ type: 'text', text: 'third' }], source: { rpcId: rpcId3 } })
+  emitEvent('a', 'assistant/message', {
+    message: {
+      content: [
+        { type: 'text', text: 'Notes:\n~~~sh\necho hi' },
+        { type: 'text', text: 'Result ![Plot](./output/plot.png)' },
+      ],
+    },
+  })
+  emitEvent('a', 'turn/end', { turn: 3 })
+  await until(() => events.filter(e => e.chat === 'dm-u1').length === 2)
+  assert.deepEqual(events.map(e => [e.kind, e.kind === 'text' ? e.text : e.name]), [
+    ['text', 'Notes:\n~~~sh\necho hi\n~~~\n\nResult'],
+    ['image', 'plot.png'],
+  ])
+})
+
 test('Feishu sendImage uploads multipart to /open-apis/im/v1/images and delivers msg_type=image (#1761)', async (t) => {
   const calls = []
   const wss = await fakeWsServer({ onSocket() {} })

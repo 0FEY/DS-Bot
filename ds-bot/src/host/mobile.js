@@ -1139,7 +1139,30 @@ export function install(rt) {
         }
       }
     }
-    if (!allowed || authorizedRoot === undefined || openPath === undefined || await rt.inData?.(realPath)) {
+    // Same private-Bot and sensitive-directory fences as outbound-files.js: a
+    // shared workspace can still hold a nested folder of a private Bot, and its
+    // images must not reach other readers. In a group chat the image is read on
+    // behalf of every reader, not of its author, so no Bot is `self` there.
+    const self = room !== undefined ? undefined : authorId ?? botId
+    const privateOwnerOf = typeof rt.privateOwnerOf === 'function'
+      ? async (target, base) => rt.privateOwnerOf(target, { self, base })
+      : async () => undefined
+    const privateOwner = (await privateOwnerOf(realPath, realBase))
+      ?? (openPath !== undefined && openPath !== realPath ? await privateOwnerOf(openPath, realBase) : undefined)
+    const realOf = async path => (rt.realBeyond?.(path) ?? rt.real(path))
+    const home = await realOf(homedir()).catch(() => resolve(homedir()))
+    const team = rt.teamFolder?.()
+    const realTeam = team === undefined ? undefined : await realOf(team)
+    const hitsSensitive = async (dir) => {
+      const realDir = await realOf(dir)
+      const workspaceException = realTeam !== undefined && within(realPath, realTeam) && realTeam !== realDir && within(realTeam, realDir)
+      return [resolve(dir), realDir].some(candidate => within(realPath, candidate) && !workspaceException)
+    }
+    let sensitive = false
+    for (const dir of [resolve(home, '.dsh'), resolve(home, '.ds-bot')]) {
+      if (await hitsSensitive(dir)) { sensitive = true; break }
+    }
+    if (!allowed || authorizedRoot === undefined || openPath === undefined || privateOwner !== undefined || sensitive || await rt.inData?.(realPath)) {
       throw Object.assign(new Error('Image outside workspace'), { code: 'bot/forbidden' })
     }
     const mime = MARKDOWN_IMAGE_MIMES.get(extname(realPath).toLowerCase())

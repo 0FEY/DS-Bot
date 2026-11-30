@@ -2796,10 +2796,16 @@ export function install(rt) {
     }
     const origin = originOf(session.id)
     const liveInfo = rt.live?.get(session.id)?.info
-    const silentBotTurn = liveInfo?.kind === SOURCE_KIND && liveInfo.audience !== 'user'
+    // The audience filter is a QQ-only quota adaptation: bots messaging each
+    // other stay off the limited passive-reply budget. Other platforms keep
+    // their exact source-kind classification and rendering behavior.
+    const qqOrigin = origin?.conn?.platform === 'qq'
+    const silentBotTurn = qqOrigin
+      ? liveInfo?.kind === SOURCE_KIND && liveInfo.audience !== 'user'
+      : liveInfo?.kind === SOURCE_KIND
     const displayItems = rt.displayItems(session.id, [event])
-    const outboundItems = origin?.conn?.platform === 'qq' ? [] : displayItems
-    if (origin?.conn?.platform === 'qq') {
+    const outboundItems = qqOrigin ? [] : displayItems
+    if (qqOrigin) {
       // QQ passive replies have a hard per-inbound-message quota. One assistant
       // event can carry many progress text blocks; send consecutive blocks as one
       // reply so the final answer is not pushed past that quota.
@@ -2809,9 +2815,33 @@ export function install(rt) {
         if (pendingText !== '') outboundItems.push({ kind: 'bot', text: pendingText })
         pendingText = ''
       }
+      // One assistant event blocks are separate chunks of Markdown; coalescing
+      // must not let an unclosed code fence in the first block swallow the next
+      // block (image and file links in it are extracted before rendering). When
+      // the pending text ends inside a fence, close that fence at the join.
+      const unclosedFence = (markdown) => {
+        let open
+        for (const line of markdown.split('\n')) {
+          const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)
+          if (fence === null) continue
+          if (open === undefined) open = fence[1][0].repeat(fence[1].length)
+          else if (fence[1][0] === open[0] && fence[1].length >= open.length) open = undefined
+        }
+        return open
+      }
+      const appendText = (text) => {
+        if (pendingText === '') {
+          pendingText = text
+          return
+        }
+        const fence = unclosedFence(pendingText)
+        pendingText = fence === undefined
+          ? `${pendingText}\n\n${text}`
+          : `${pendingText}\n${fence}\n\n${text}`
+      }
       for (const item of displayItems) {
         if (item.kind === 'bot') {
-          if (!(botTriggered && isSilentTurnText(item.text))) pendingText = pendingText === '' ? item.text : `${pendingText}\n\n${item.text}`
+          if (!(botTriggered && isSilentTurnText(item.text))) appendText(item.text)
         } else {
           flushText()
           outboundItems.push(item)

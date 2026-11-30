@@ -52,14 +52,22 @@ export const rootedAccessPath = async (input, root, realRoot = root) => {
   return rootSpelling === undefined ? undefined : resolve(canonicalRoot, relative(rootSpelling, absolute))
 }
 
+// On case-insensitive filesystems (Windows NTFS, default macOS APFS) the disk
+// keeps its own spelling while lstat accepts any casing of it. Once the entry
+// itself is verified (lstat, not a link, same inode) a difference in letter
+// case alone cannot rename the entry to another file, so it is not an escape.
+const caseInsensitivePlatform = process.platform === 'win32' || process.platform === 'darwin'
+const sameEntrySpelling = (linkSpelling, diskSpelling) => diskSpelling === linkSpelling
+  || (caseInsensitivePlatform && typeof diskSpelling === 'string' && diskSpelling.toLowerCase() === linkSpelling.toLowerCase())
+
 // An extra folder is a root only when the configured path itself is the real
 // directory: no symlink leaf and no symlink-containing spelling of it.
 export const approvedRealDirectory = async (dir) => {
   const resolved = resolve(dir)
   const info = await lstat(resolved).catch(() => undefined)
-  if (info?.isDirectory() !== true || info.isSymbolicLink()) return undefined
+  if (info?.isDirectory() !== true || info.isSymbolicLink() || await windowsReparsePoint(resolved, info)) return undefined
   const realDir = await realpath(resolved).catch(() => undefined)
-  return realDir === resolved ? resolved : undefined
+  return typeof realDir === 'string' && sameEntrySpelling(resolved, realDir) ? resolved : undefined
 }
 
 const sameInode = (a, b) => a.dev === b.dev && a.ino === b.ino
@@ -84,7 +92,7 @@ const chainFor = async (root, target) => {
   const rootInfo = await lstat(rootPath).catch(() => undefined)
   if (rootInfo?.isDirectory() !== true || rootInfo.isSymbolicLink() || await windowsReparsePoint(rootPath, rootInfo)) throw outside()
   const rel = relative(rootPath, targetPath)
-  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) throw outside()
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw outside()
   const segments = rel.split(sep).filter(Boolean)
   if (segments.some(segment => segment === '.' || segment === '..')) throw outside()
   const chain = [{ path: rootPath, stat: rootInfo }]
@@ -108,7 +116,8 @@ const segmentsFor = (root, target) => relative(resolve(root), resolve(target)).s
 
 const verifyRealChain = async (chain) => {
   for (const entry of chain) {
-    if (await realpath(entry.path).catch(() => undefined) !== entry.path) throw outside()
+    const disk = await realpath(entry.path).catch(() => undefined)
+    if (!sameEntrySpelling(entry.path, disk ?? '')) throw outside()
   }
 }
 
@@ -254,21 +263,30 @@ export const openFileWithinRoot = async (root, target) => {
   return openPinnedWithinRoot(root, target, before)
 }
 
+// Read the verified handle to EOF, treating any content drift since the
+// verified stat as a concurrent change: growth past the stat size inflates the
+// read beyond the capacity, truncation leaves a short read. Serving either
+// would pair the open-time authorization with different content.
+export const drainFileHandle = async (handle, info, maxBytes) => {
+  if (info.size > maxBytes) throw makeError('too-large', `File over the ${maxBytes}-byte limit`)
+  const capacity = Math.min(info.size + 1, maxBytes + 1)
+  const buffer = Buffer.alloc(capacity)
+  let size = 0
+  while (size < capacity) {
+    const { bytesRead } = await handle.read(buffer, size, capacity - size, null)
+    if (bytesRead === 0) break
+    size += bytesRead
+  }
+  if (size > maxBytes) throw makeError('too-large', `File over the ${maxBytes}-byte limit`)
+  if (size < info.size) throw changed()
+  if (size === capacity && info.size < maxBytes) throw changed()
+  return buffer.subarray(0, size)
+}
+
 export const readFileWithinRoot = async (root, target, maxBytes) => {
   const { handle, stat: info } = await openFileWithinRoot(root, target)
   try {
-    if (info.size > maxBytes) throw makeError('too-large', `File over the ${maxBytes}-byte limit`)
-    const capacity = Math.min(info.size + 1, maxBytes + 1)
-    const buffer = Buffer.alloc(capacity)
-    let size = 0
-    while (size < capacity) {
-      const { bytesRead } = await handle.read(buffer, size, capacity - size, null)
-      if (bytesRead === 0) break
-      size += bytesRead
-    }
-    if (size > maxBytes) throw makeError('too-large', `File over the ${maxBytes}-byte limit`)
-    if (size === capacity && info.size < maxBytes) throw changed()
-    return buffer.subarray(0, size)
+    return await drainFileHandle(handle, info, maxBytes)
   } finally {
     await handle.close()
   }
