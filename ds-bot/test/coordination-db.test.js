@@ -385,6 +385,44 @@ test('multi-child fan-out settlement wakes parent exactly once when all required
   assert.equal(db.listInbox(parent.workId, { unreadOnly: true }).length, 2)
 })
 
+test('settling the same child resolves both required calls from a parent and wakes it once', (t) => {
+  const { db } = makeDb(t)
+  const parent = db.ensureForegroundWork({ botId: 'botA' }).work
+  db.receiveMessage({ workId: parent.workId, kind: 'request' })
+  const parentClaim = db.claimReady({ workId: parent.workId })
+  const child = db.createWork({ botId: 'botB', kind: 'task' }).work
+  const callIds = ['first-call', 'second-call']
+  for (const callId of callIds) {
+    db.createCall({
+      callId,
+      parentWorkId: parent.workId,
+      childWorkId: child.workId,
+      callerBotId: 'botA',
+      calleeBotId: 'botB',
+      initialMessage: { bodyPreview: callId },
+    })
+  }
+  const yielded = db.yieldWork({
+    workId: parent.workId,
+    claimToken: parentClaim.claimToken,
+    expectedRevision: parentClaim.claimedRevision,
+    expectedInboxSeq: parentClaim.claimedInboxSeq,
+    ackThroughSeq: parentClaim.claimedInboxSeq,
+  })
+  assert.equal(yielded.work.status, 'waiting')
+
+  const settled = db.settleWork({ workId: child.workId, outcome: 'done', force: true })
+  assert.deepEqual(
+    db.listWaits({ workId: parent.workId }).map(({ targetId, status }) => [targetId, status]),
+    callIds.map(callId => [callId, 'resolved']),
+  )
+  assert.deepEqual(settled.wokenParents, [parent.workId])
+  assert.deepEqual(settled.satisfiedParents, [parent.workId])
+  const resultClaim = db.claimReady({ workId: parent.workId })
+  assert.deepEqual(resultClaim.unreadMessages.map(({ callId }) => callId), callIds)
+  assert.equal(db.claimReady({ workId: parent.workId }), undefined)
+})
+
 for (const source of ['direct result', 'child settlement', 'startup recovery']) {
   test(`a dead child's required wait does not block ${source}`, (t) => {
     const { db, path } = makeDb(t)

@@ -805,6 +805,7 @@ export function openCoordinationDb({
     `),
     countOpenRequiredWaits: db.prepare("SELECT COUNT(*) AS n FROM waits WHERE work_id = ? AND status = 'open' AND required = 1"),
     cancelStaleRequiredCallWaits: cancelStaleRequiredCallWaits('work_id = ?'),
+    cancelOtherStaleRequiredCallWaits: cancelStaleRequiredCallWaits('work_id = ? AND target_work_id <> ?'),
     cancelWaitingWorksStaleRequiredCallWaits: cancelStaleRequiredCallWaits("work_id IN (SELECT work_id FROM works WHERE status = 'waiting')"),
     openWorkWaitTargets: db.prepare(
       "SELECT target_work_id, kind FROM waits WHERE work_id = ? AND status = 'open' AND target_work_id IS NOT NULL",
@@ -2493,7 +2494,7 @@ export function openCoordinationDb({
               ts,
               waitRow.wait_id,
             )
-            if (shouldNotifyParent) stmt.cancelStaleRequiredCallWaits.run(ts, ts, parent.work_id)
+            if (shouldNotifyParent) stmt.cancelOtherStaleRequiredCallWaits.run(ts, ts, parent.work_id, workId)
             const afterReq = stmt.countOpenRequiredWaits.get(parent.work_id).n
             const latestParent = stmt.getWork.get(parent.work_id)
             if (shouldNotifyParent && ((latestParent.kind === 'foreground' && work.origin_kind === 'group_report') || (beforeReq > 0 && afterReq === 0))) {
