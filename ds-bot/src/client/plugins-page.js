@@ -413,7 +413,9 @@ function PluginDetailView({ plugin, bots, managerAvailable, busyId, readOnly, on
           : h(PluginAction, { plugin, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent })),
       plugin.error && !plugin.consentRequired ? h('div', { className: 'bt-plg-detail-err', role: 'alert' }, hostText(plugin.error)) : null),
     plugin.consentRequired ? h('div', { className: 'bt-plg-banner', 'data-tone': 'warn', role: 'alert' },
-      h('span', null, t('This plugin changed since it was approved — its capabilities, execution tier, executable entry, content, or placement. It stays stopped until you approve the plugin exactly as it is now.')),
+      h('span', null, plugin.error
+        ? hostText(plugin.error)
+        : t('This plugin changed since it was approved — its capabilities, execution tier, executable entry, content, or placement. It stays stopped until you approve the plugin exactly as it is now.')),
       h('div', { className: 'bt-plg-banner-actions' },
         h('button', {
           type: 'button',

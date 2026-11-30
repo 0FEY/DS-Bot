@@ -49,6 +49,8 @@ DS Bot 以 DSH 插件形态运行，优先通过公开插件接口协作，避�
 | C23 | — | `dsh-llm-retry` 对 HTTP 429 统一按重试策略等待并重发，不区分瞬时限流与重置时间在数小时后的硬性额度耗尽 | 保持 `dsh-llm-retry` 原样不打补丁；本地 Agent 路径单独识别配额耗尽快速失败，模型路由错误按 DSH 事件透传给用户 | 模型路由遇到数小时后才重置的硬性 429 额度耗尽时仍会触发无效退避重试，拖长失败反馈 | 向上游申请在重置时间远超策略边界或明确为硬性额度耗尽时直接快速失败 |
 | C24 | — | DSH 未提供后台增量会话文本索引接口，检索归档与长历史只能按需通过 `sessionController.page` 同步分页回扫 | DS Bot 自建本地 SQLite FTS5 `chat-index.sqlite`（`chat-index.js`），查询或读取旧段时按需追平并封存已结束段 | 大体量会话首次冷搜或重建索引时仍须同步分页回扫，存在冷搜延迟与分页上限约束 | 向上游申请后台/增量会话索引能力，替代冷搜时的同步分页回扫 |
 | C25 | #2435 | DSH Desktop 更新锁排空（10 s）通过 `connection/request` 拦截新请求并等待已接纳 HTTP 请求结束，未向 `ctx.connection.fetch.register` 注册的 SSE 路由提供「开始排空 / 即将停机」公开事件或中止信号 | `feed.js` 保留 6 秒连接轮换以便更新锁及时排空，并通过单调序号与 `hello { resumed: true }` 续接消除轮换导致的客户端重读 | 空闲时仍有每 6 秒一次轻量级本地 SSE 重连握手（无全量重读） | 向上游申请在更新排空开始时向长连接 Fetch 路由下发公开排空/中止信号，改为常驻长连接 |
+| C26 | #2508 | `dsh-api-session-controller` 调 `ctx.agents.resume()` 时丢弃了 `dispose` 句柄，归档 Session 仅通过 `ArchivedSessionGate` 拦步，不释放内存里的 live Agent/Session 实例，也不触发 `agent/disposed` | 新增 `session-lifecycle.js`（监听 DSH 会话归档事件与显式 `rt.releaseSession`），在归档时立刻卸载 DS Bot 挂在旧段/旧任务上的团队工具、capabilities/command-shield/code-mode 子 fiber 及 per-session 运行时缓存 | 进程长跑不重启时，DSH 自身持有的旧 Agent/Session 内存句柄仍要等进程退出才释放 | 向上游申请归档或空闲超时的冷 Agent 主动卸载（`dispose`）接口 |
+| C27 | #2508 | `dsh-workspace` 启动期对磁盘全部 Session（含 `archivedSessionIds`）调 `sessionPersistence.list()` 并串行逐个 `realpath(cwd)` + `stat()` 且无 `cwd` 去重缓存；`sessionQuery.readSession()` 也会先跑全盘 `listPersisted()` | DS Bot 侧消除 `models.js` 活会话/换模型冗余 `listSessions()` 并合并并发调用、`dsh-adapter.js` 改用点读 `observeSession` 避开 `readSession`、`engine-settings.js` 对被动列表做并发合并与事件失效缓存 | 当历史归档 Session 累积到数千个时，DSH 自身 `WorkspaceRegistry` 启动扫盘仍随总文件数线性变慢 | 向上游申请：`indexHeaders` 按 `cwd` 去重缓存并并发化、启动期跳过已归档 Session 的全量 `realpath`/`stat`，并评估已归档死会话的物理回收接口 |
 
 ## 已清理的让步
 
@@ -69,3 +71,4 @@ DS Bot 以 DSH 插件形态运行，优先通过公开插件接口协作，避�
 - 2026-11-24：补录 5 项已核实的上游 DSH 限制（`C20`–`C24`）：`compactNow()` 硬编码 `retainTokens = 0`、切小窗口模型 `threshold <= retainTokens` 抛 `MODEL_SWITCH_COMPACTION_FAILED`、`developer/message` 角色兼容、`llm/retry` 对长期 429 配额耗尽的重试、以及缺少后台增量会话索引。
 - 2026-11-25：新增「协调层双模能力（D1–D4）」对照表，记录 `dsh-adapter.js` 对原生 D1–D4 钩子与 `0.2.2-rc.5` 降级路径的适配，并更新 C10 与已清理让步记录。
 - 2026-11-27：补录 `C25`（#2435）：DSH Desktop 更新排空缺少向 `ctx.connection.fetch.register` SSE 路由发出的公开排空/中止信号，保留 6 秒轮换并改为可续接推送消除重读代价。
+- 2026-11-30：补录 `C26`、`C27`（#2508）：DSH 归档不卸载 live Agent/Session 也不触发 `agent/disposed`，以及 `dsh-workspace` 启动期对含归档在内的全量 Session 串行 `realpath`/`stat`；DS Bot 侧同步落地 `session-lifecycle.js` 统一归档释放与 `models.js` / `dsh-adapter.js` / `engine-settings.js` 去全盘扫描优化。
