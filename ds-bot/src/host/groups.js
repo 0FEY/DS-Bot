@@ -4571,7 +4571,7 @@ export function install(rt) {
       call_id: { type: 'string', description: 'Recall the full saved output of an earlier tool call by its call_id (e.g. from tool search, browse, Recent tool activity, or after pruning)' },
       offset: { type: 'integer', description: 'Character offset for reading long messages via `around` or long tool outputs via `call_id`' },
       group: { type: 'string', description: 'Optional group id or name you belong to: query your own conversation parts in that group instead of your private chat' },
-      task: { type: 'string', description: 'Optional id of one of your own background tasks (from `view: "overview"` or `task_list`): query that task\'s conversation and tool history' },
+      task: { type: 'string', description: 'Optional id of a legacy archived background task (from `view: "overview"`): query that task\'s conversation and tool history' },
     },
     output,
     async execute(args, exec) {
