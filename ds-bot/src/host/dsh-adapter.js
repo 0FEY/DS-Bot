@@ -1144,7 +1144,10 @@ export function install(rt) {
           rt.warn?.('ds-bot: marking task %s dispatched after live adoption failed: %s', sessionId, err?.message ?? err)
         })
         markBatchPairExchangesDelivered(work, unreadMessages, sessionId)
-        if (error && typeof error === 'object') error.delivered = true
+        if (error && typeof error === 'object') {
+          error.delivered = true
+          error.adoptedLive = true
+        }
       } else {
         coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: status })
       }

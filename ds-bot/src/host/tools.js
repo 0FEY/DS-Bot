@@ -685,9 +685,12 @@ export function install(rt) {
         await rt.kickScheduler({ botId: target.id, workId: created.workId, throwOnError: true })
       } catch (error) {
         dispatchError = error
-        if (error?.code !== 'EIO') {
-          const w = rt.coordDb?.getWork?.(created.workId)
-          if (error?.delivered !== true && w !== undefined && w.status !== 'running' && w.status !== 'needs_verification' && w.activeDeliveryKey === null) {
+        const w = rt.coordDb?.getWork?.(created.workId)
+        const heldOrAdopted = error?.adoptedLive === true
+          || w?.status === 'needs_verification'
+          || w?.status === 'paused'
+        if (error?.code !== 'EIO' && !heldOrAdopted) {
+          if (error?.delivered !== true && w !== undefined && w.status !== 'running' && w.activeDeliveryKey === null) {
             rt.dropWork?.(created.workId)
           }
           const after = rt.coordDb?.getWork?.(created.workId)

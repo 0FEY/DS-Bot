@@ -355,6 +355,9 @@ test('#2761: non-EIO pre-enqueue failure on busy Bot settles spawned background 
   assert.equal(task.status, 'failed', 'failed pre-enqueue spawn must settle failed rather than remain active')
   const activeWorks = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).filter(w => w.kind !== 'foreground')
   assert.equal(activeWorks.length, 0, 'dropped work must not remain active in coordDb')
+  assert.equal(rig.rt.coordDb.listWaits({ workId: 'fg:a', status: 'open' }).length, 0, 'caller open wait closed on rollback')
+  assert.equal(rig.rt.coordDb.listInbox('fg:a', { unreadOnly: true }).length, 0, 'dropWork must not leave unread dropped result on caller')
+  assert.equal(rig.rt.coordDb.peekReady({ limit: 10 }).length, 0, 'dropWork must not enqueue spurious caller wakeup')
 })
 
 test('#2761: idle foreground Bot pre-enqueue EIO reports queued-for-retry and auto-delivers once EIO clears', async (t) => {
@@ -398,9 +401,11 @@ test('#2761: requeueInterruptedWork throw after spawnBotHandoffTask settles spaw
   assert.equal(task.status, 'failed', 'spawned handoff task must settle failed when requeueInterruptedWork throws')
   const activeWorks = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).filter(w => w.kind !== 'foreground')
   assert.equal(activeWorks.length, 0, 'created work must be dropped on setup failure')
+  assert.equal(rig.rt.coordDb.listInbox('fg:a', { unreadOnly: true }).length, 0, 'setup dropWork must not leave unread dropped result on caller')
+  assert.equal(rig.rt.coordDb.peekReady({ limit: 10 }).length, 0, 'setup dropWork must not enqueue spurious caller wakeup')
 })
 
-test('#2761: adopt-live branch on post-admission wrapper throw still marks spawned handoff task running', async (t) => {
+test('#2761: adopt-live branch on non-EIO post-admission wrapper throw marks spawned handoff task running and returns receipt without throwing', async (t) => {
   const rig = await createRig(t, {
     deliveryStatusImpl: async ({ sessionId }) => {
       if (sessionId.startsWith('task-ses-')) {
@@ -418,7 +423,7 @@ test('#2761: adopt-live branch on post-admission wrapper throw still marks spawn
     taskAgent.followup = (msg) => {
       taskAgent.calls.push(['followup', msg])
       taskAgent.inbox.append('next-turn', msg)
-      throw Object.assign(new Error('post-admission hook EIO'), { code: 'EIO' })
+      throw Object.assign(new Error('post-admission hook ENOSPC'), { code: 'ENOSPC' })
     }
     return res
   }
@@ -430,6 +435,35 @@ test('#2761: adopt-live branch on post-admission wrapper throw still marks spawn
   assert.equal(task.status, 'running', 'adopt-live branch must promote pendingInitialDispatch to running')
   assert.equal(rig.taskEvents.filter(e => e.type === 'task.started' && e.taskId === task.id).length, 1)
   assert.equal(rig.rt.coordDb.getWork(task.exchangeId).status, 'running')
+})
+
+test('#2761: non-EIO dispatch error with unreadable delivery status returns needs_verification receipt instead of throwing', async (t) => {
+  const rig = await createRig(t, {
+    deliveryStatusImpl: async ({ sessionId }) => {
+      if (sessionId.startsWith('task-ses-')) {
+        throw Object.assign(new Error('permission denied reading cold log'), { code: 'EACCES' })
+      }
+      return { status: 'not_found', consumed: false, toolCalls: 0, interruptedTools: [] }
+    },
+  })
+  await rig.makeWriterBusy()
+
+  const origCreate = rig.ctx.sessionController.create
+  rig.ctx.sessionController.create = async (opts) => {
+    const res = await origCreate(opts)
+    rig.agents.get(res.sessionId).onFollowup = () => {
+      throw Object.assign(new Error('ENOSPC writing session event'), { code: 'ENOSPC' })
+    }
+    return res
+  }
+
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'Handle non-EIO needs_verification safely', when: 'now' })
+  assert.match(receipt, /paused waiting for verification/)
+  assert.match(receipt, /Do not re-send it \(to avoid duplicate execution\)/)
+
+  const task = rig.rt.botOf('b').tasks.at(-1)
+  assert.equal(rig.rt.coordDb.getWork(task.exchangeId).status, 'needs_verification')
+  assert.equal(task.status, 'waiting_work')
 })
 
 test('#2761: restart reconciles historical empty-shell running bot-handoff task instead of leaving it running', async (t) => {
