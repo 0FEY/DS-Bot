@@ -1319,7 +1319,11 @@ export function install(rt) {
     if (!writableCoordDb()) return { paused: false, reason: 'readonly', pausedWorkIds: [] }
     const work = findDbWork(idOrRef)
     if (work === undefined) return { paused: false, reason: 'not_found', pausedWorkIds: [] }
-    return rt.coordDb.pauseWork(work.workId, { reason, detail, status, pauseChain })
+    const res = rt.coordDb.pauseWork(work.workId, { reason, detail, status, pauseChain })
+    if (res.wokenParents?.length > 0) {
+      void rt.kickScheduler?.().catch(() => {})
+    }
+    return res
   }
 
   function resumeWork(idOrRef, { resumeChain = true, resetProgress = true, reason = 'user_resume' } = {}) {
@@ -1816,12 +1820,27 @@ export function install(rt) {
           const target = askWaits[0].targetWorkId ? db.getWork(askWaits[0].targetWorkId) : undefined
           lines.push(`waiting for ${nameOf(target?.botId) ?? 'the caller'} to answer a question on ${work.workRef ?? work.workId}`)
         } else if (callWaits.length > 0 && work.status !== 'running') {
-          const names = [...new Set(callWaits.map((w) => {
+          const describeCallWait = (w) => {
             const child = w.targetWorkId ? db.getWork(w.targetWorkId) : undefined
-            if (child?.roomId) return `group "${rt.roomOf(child.roomId)?.name ?? 'a group'}"`
-            return nameOf(child?.botId) ?? child?.title ?? 'a teammate'
-          }))]
-          lines.push(`waiting for ${names.join(' and ')} to hand back work`)
+            const label = child?.roomId
+              ? `group "${rt.roomOf(child.roomId)?.name ?? 'a group'}"`
+              : (nameOf(child?.botId) ?? child?.title ?? 'a teammate')
+            const stalledStatus = !child || TERMINAL_STATUSES.has(child.status)
+              ? 'stalled'
+              : ['paused', 'needs_verification', 'idle'].includes(child.status)
+                ? child.status
+                : undefined
+            if (stalledStatus === undefined) return label
+            const ref = child?.workRef ? ` #${child.workRef}` : ''
+            return `${label}${ref} (${stalledStatus})`
+          }
+          const names = [...new Set(callWaits.map(describeCallWait))]
+          const unreadResults = db.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 100 })
+            .filter(msg => msg.kind === 'result')
+          const blockedHint = unreadResults.length > 0
+            ? ` (${unreadResults.length} unread result${unreadResults.length === 1 ? '' : 's'} held behind ${callWaits.length} open wait${callWaits.length === 1 ? '' : 's'}; use cancel_work to clear a stuck wait)`
+            : ''
+          lines.push(`waiting for ${names.join(' and ')} to hand back work${blockedHint}`)
         }
       }
     }

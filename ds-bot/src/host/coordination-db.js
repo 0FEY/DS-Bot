@@ -804,6 +804,40 @@ export function openCoordinationDb({
       LIMIT 1
     `),
     countOpenRequiredWaits: db.prepare("SELECT COUNT(*) AS n FROM waits WHERE work_id = ? AND status = 'open' AND required = 1"),
+    // Counts only required waits whose target can still progress on its own:
+    // dead/missing targets and held (`paused`/`needs_verification`/`stopping`) call children
+    // must not starve sibling results on non-group works.
+    countBlockingRequiredWaits: db.prepare(`
+      SELECT COUNT(*) AS n
+      FROM waits w
+      LEFT JOIN works t ON t.work_id = w.target_work_id
+      WHERE w.work_id = ?
+        AND w.status = 'open'
+        AND w.required = 1
+        AND (
+          w.kind <> 'call'
+          OR (
+            w.target_work_id IS NOT NULL
+            AND t.work_id IS NOT NULL
+            AND t.status NOT IN ('done', 'failed', 'stopped', 'paused', 'needs_verification', 'stopping')
+          )
+        )
+    `),
+    archiveOrphanedOpenCalls: db.prepare(`
+      UPDATE calls
+      SET status = COALESCE(
+            (SELECT child.status FROM works AS child WHERE child.work_id = calls.child_work_id AND child.status IN ('done', 'failed', 'stopped')),
+            'stopped'
+          ),
+          delivery_status = 'archived',
+          updated_at = ?,
+          settled_at = COALESCE(settled_at, ?)
+      WHERE status = 'open'
+        AND NOT EXISTS (
+          SELECT 1 FROM works AS child
+          WHERE child.work_id = calls.child_work_id AND child.status NOT IN ('done', 'failed', 'stopped')
+        )
+    `),
     cancelStaleRequiredCallWaits: cancelStaleRequiredCallWaits('work_id = ?'),
     cancelOtherStaleRequiredCallWaits: cancelStaleRequiredCallWaits('work_id = ? AND target_work_id <> ?'),
     cancelWaitingWorksStaleRequiredCallWaits: cancelStaleRequiredCallWaits("work_id IN (SELECT work_id FROM works WHERE status = 'waiting')"),
@@ -908,6 +942,18 @@ export function openCoordinationDb({
     const rank = rankOf(chosenPriority)
     stmt.upsertReady.run(workRow.work_id, workRow.bot_id, chosenPriority, rank, toSql(reason), ts, ts)
   }
+
+  const isGroupRelayWork = workRow => workRow?.kind === 'room_work'
+    && (workRow.origin_kind === 'group' || workRow.origin_kind === 'group_report')
+
+  // Group-relay works (`groups.js`) manage paused children via user Continue / room messages,
+  // so they count every open required wait; non-group works (`foreground` / `task`) exclude
+  // held/dead call children so a paused or needs_verification wait never starves sibling results.
+  const blockingRequiredWaitsFor = workRow => (
+    isGroupRelayWork(workRow)
+      ? stmt.countOpenRequiredWaits.get(workRow.work_id).n
+      : stmt.countBlockingRequiredWaits.get(workRow.work_id).n
+  )
 
   function detectWaitCycle(workId, targetWorkId, { kinds = ['call'] } = {}) {
     ensureOpen()
@@ -1259,16 +1305,16 @@ export function openCoordinationDb({
       let readyEnqueued = false
       const refreshed = stmt.getWork.get(workId)
       const isNote = kind === 'note'
-      const openReqWaits = stmt.countOpenRequiredWaits.get(workId).n
+      const blockingReqWaits = blockingRequiredWaitsFor(refreshed)
 
       let shouldWake = false
       if (!isNote && wake !== false) {
         if (kind === 'request' || kind === 'revise' || kind === 'ask') {
           shouldWake = true
         } else if (kind === 'answer') {
-          shouldWake = openReqWaits === 0
+          shouldWake = blockingReqWaits === 0
         } else if (kind === 'result') {
-          shouldWake = wake === true && openReqWaits === 0
+          shouldWake = wake === true && blockingReqWaits === 0
         }
       }
 
@@ -2019,8 +2065,9 @@ export function openCoordinationDb({
           WHERE work_id = ?
         `).run(ackBound, ts, workId)
         const openReqWaits = stmt.countOpenRequiredWaits.get(workId).n
+        const blockingReqWaits = blockingRequiredWaitsFor(work)
         const revisionChanged = work.claimed_revision !== null && work.claimed_revision !== undefined && work.revision !== work.claimed_revision
-        const unreadAfter = openReqWaits > 0
+        const unreadAfter = blockingReqWaits > 0
           ? (work.kind === 'foreground'
               ? stmt.hasUnreadForegroundInterruptingAfter.get(workId, ackBound)
               : stmt.hasUnreadInterruptingAfter.get(workId, ackBound))
@@ -2093,7 +2140,8 @@ export function openCoordinationDb({
         }
         // Release claim and return foreground (or non-autoSettled work) to a schedulable state so it never sticks in `running`.
         const openReqWaits = stmt.countOpenRequiredWaits.get(workId).n
-        const unreadAfter = openReqWaits > 0
+        const blockingReqWaits = blockingRequiredWaitsFor(work)
+        const unreadAfter = blockingReqWaits > 0
           ? (work.kind === 'foreground'
               ? stmt.hasUnreadForegroundInterruptingAfter.get(workId, ackBound)
               : stmt.hasUnreadInterruptingAfter.get(workId, ackBound))
@@ -2160,13 +2208,13 @@ export function openCoordinationDb({
       }
 
       const openReqWaits = stmt.countOpenRequiredWaits.get(workId).n
+      const blockingReqWaits = blockingRequiredWaitsFor(work)
       const checkRevision = expectedRevision ?? work.claimed_revision
       const checkSeq = expectedInboxSeq ?? work.claimed_inbox_seq ?? 0
       const revisionChanged = checkRevision !== null && checkRevision !== undefined && work.revision !== checkRevision
-      // When required waits remain open, partial `result`/`answer` messages wait in inbox until
-      // all required waits resolve; only `request`/`revise`/`ask` (or foreground `room-report:`
-      // results) or revision bumps block yield.
-      const unreadWaking = openReqWaits > 0
+      // When live required waits remain open, partial `result`/`answer` messages wait in inbox until
+      // all live required waits resolve; held/paused call children on non-group works do not block waking.
+      const unreadWaking = blockingReqWaits > 0
         ? (work.kind === 'foreground'
             ? stmt.hasUnreadForegroundInterruptingAfter.get(workId, checkSeq)
             : stmt.hasUnreadInterruptingAfter.get(workId, checkSeq))
@@ -2486,7 +2534,7 @@ export function openCoordinationDb({
 
           const waitRow = stmt.getOpenWaitByTarget.get(parent.work_id, 'call', call.call_id)
           if (waitRow) {
-            const beforeReq = stmt.countOpenRequiredWaits.get(parent.work_id).n
+            const wasRequired = waitRow.required === 1
             stmt.closeWait.run(
               parentLive ? 'resolved' : 'cancelled',
               toJson({ callId: call.call_id, outcome, targetRevision: work.revision }),
@@ -2495,9 +2543,9 @@ export function openCoordinationDb({
               waitRow.wait_id,
             )
             if (shouldNotifyParent) stmt.cancelOtherStaleRequiredCallWaits.run(ts, ts, parent.work_id, workId)
-            const afterReq = stmt.countOpenRequiredWaits.get(parent.work_id).n
             const latestParent = stmt.getWork.get(parent.work_id)
-            if (shouldNotifyParent && ((latestParent.kind === 'foreground' && work.origin_kind === 'group_report') || (beforeReq > 0 && afterReq === 0))) {
+            const afterBlocking = blockingRequiredWaitsFor(latestParent)
+            if (shouldNotifyParent && ((latestParent.kind === 'foreground' && work.origin_kind === 'group_report') || (wasRequired && afterBlocking === 0))) {
               if (latestParent.status === 'waiting' || latestParent.status === 'idle') {
                 satisfiedParents.push(parent.work_id)
                 db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, parent.work_id)
@@ -2587,9 +2635,31 @@ export function openCoordinationDb({
         stmt.deleteReady.run(target.work_id)
         pausedWorkIds.push(target.work_id)
       }
+      // Pausing the last live child of a non-group parent that already holds unread waking
+      // results (e.g. from finished siblings) unblocks that parent immediately instead of
+      // stranding those results behind a paused child awaiting manual action.
+      const wokenParents = []
+      const checkedParents = new Set()
+      for (const target of targets) {
+        for (const call of stmt.openCallsForChild.all(target.work_id)) {
+          const parentId = call.parent_work_id
+          if (!parentId || checkedParents.has(parentId) || pausedWorkIds.includes(parentId)) continue
+          checkedParents.add(parentId)
+          const parent = stmt.getWork.get(parentId)
+          if (!parent || TERMINAL_WORK_STATUSES.has(parent.status) || isGroupRelayWork(parent)) continue
+          if (parent.status !== 'waiting' && parent.status !== 'idle') continue
+          if (blockingRequiredWaitsFor(parent) > 0) continue
+          if (stmt.hasUnreadWakingAfter.get(parentId, 0) === undefined) continue
+          db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, parentId)
+          const refreshed = stmt.getWork.get(parentId)
+          enqueueReadyInternal(refreshed, refreshed.kind === 'foreground' ? 'foreground' : refreshed.priority, 'sibling_paused_unblock', ts)
+          wokenParents.push(parentId)
+        }
+      }
       return {
         paused: true,
         pausedWorkIds,
+        wokenParents,
         work: mapWork(stmt.getWork.get(workId)),
       }
     })
@@ -2834,6 +2904,47 @@ export function openCoordinationDb({
     return transaction(() => {
       const ts = now()
       stmt.cancelWaitingWorksStaleRequiredCallWaits.run(ts, ts)
+      stmt.archiveOrphanedOpenCalls.run(ts, ts)
+
+      // Settle delegated non-group child works that already ran/consumed input yet fell
+      // stranded in `idle` with zero open waits, zero unread waking inbox items, no active
+      // delivery key, and no ready token. Never touch subagent rows (`meta.child`) or
+      // never-dispatched manual `openWork` tracking rows.
+      const strandedChildren = db.prepare(`
+        SELECT w.* FROM works w
+        WHERE w.status = 'idle'
+          AND w.kind <> 'foreground'
+          AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
+          AND COALESCE(w.origin_kind, '') <> 'request_dedup'
+          AND (w.last_consumed_seq > 0 OR w.delivery_attempt > 0)
+          AND w.active_delivery_key IS NULL
+          AND (w.meta_json IS NULL OR json_extract(w.meta_json, '$.child') IS NULL)
+          AND EXISTS (SELECT 1 FROM calls c WHERE c.child_work_id = w.work_id AND c.status = 'open')
+          AND NOT EXISTS (SELECT 1 FROM waits wt WHERE wt.work_id = w.work_id AND wt.status = 'open')
+          AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.work_id = w.work_id AND i.read_at IS NULL AND i.kind <> 'note')
+          AND NOT EXISTS (SELECT 1 FROM ready r WHERE r.work_id = w.work_id)
+      `).all()
+      for (const child of strandedChildren) {
+        settleWork({
+          workId: child.work_id,
+          outcome: 'stopped',
+          force: true,
+          summary: 'Work was stranded idle with no pending input.',
+          error: { code: 'coordination/abandoned_idle_child', message: 'Child work was stranded idle after restart with no pending work' },
+        })
+      }
+
+      // Restore missing `ready` rows for non-group works marked `queued`.
+      const missingReady = db.prepare(`
+        SELECT w.* FROM works w
+        WHERE w.status = 'queued'
+          AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
+          AND NOT EXISTS (SELECT 1 FROM ready r WHERE r.work_id = w.work_id)
+      `).all()
+      for (const work of missingReady) {
+        enqueueReadyInternal(work, work.kind === 'foreground' ? 'foreground' : work.priority, reason, ts)
+      }
+
       const starved = db.prepare(`
         SELECT w.* FROM works w
         WHERE w.status = 'waiting'
@@ -2843,7 +2954,30 @@ export function openCoordinationDb({
       for (const work of starved) {
         results.push({ workId: work.work_id, ...unstarveWaitingWorkInternal(work, { reason, ts }) })
       }
-      return { swept: starved.length, results }
+
+      // Also wake any non-group `idle`/`waiting` work that has unread waking inbox items
+      // (such as `result` rows previously held behind a `paused` / `needs_verification` child)
+      // when zero live blocking required waits remain.
+      const unblockedUnread = db.prepare(`
+        SELECT w.* FROM works w
+        WHERE w.status IN ('idle', 'waiting')
+          AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
+          AND EXISTS (
+            SELECT 1 FROM inbox i
+            WHERE i.work_id = w.work_id
+              AND i.read_at IS NULL
+              AND i.kind IN ('request', 'revise', 'ask', 'result')
+          )
+      `).all()
+      for (const work of unblockedUnread) {
+        if (blockingRequiredWaitsFor(work) > 0) continue
+        db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, work.work_id)
+        const refreshed = stmt.getWork.get(work.work_id)
+        enqueueReadyInternal(refreshed, refreshed.kind === 'foreground' ? 'foreground' : refreshed.priority, reason, ts)
+        results.push({ workId: work.work_id, action: 'requeued', reason: 'held_wait_unblocked', work: mapWork(refreshed) })
+      }
+
+      return { swept: results.length, results }
     })
   }
 
