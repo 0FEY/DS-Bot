@@ -58,7 +58,7 @@ export function install(rt) {
     writeCheck()
     const agent = record(agentId)
     if (agent.sessions.includes(sessionId)) return sessionId
-    if (rt.readSessionHeader !== undefined) {
+    if (rt.readSessionHeader !== undefined && (ctx.get?.('sessionPersistence') !== undefined || ctx.get?.('sessionQuery') !== undefined)) {
       const header = await rt.readSessionHeader(sessionId)
       if (header?.id !== sessionId || header?.cwd === undefined) {
         throw Object.assign(new Error(`session "${sessionId}" not found`), { code: 'session/not-found' })

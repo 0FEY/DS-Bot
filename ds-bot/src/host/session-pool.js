@@ -511,7 +511,7 @@ export function install(rt) {
     }
   }
 
-  async function resolveAgent(sessionId) {
+  async function resolveAgentInner(sessionId) {
     assertActiveContext()
     while (disposing.has(sessionId)) {
       await disposing.get(sessionId)
@@ -623,6 +623,19 @@ export function install(rt) {
       if (workspace !== undefined) return workspace
     }
     return undefined
+  }
+
+  async function resolveAgent(sessionId) {
+    try {
+      const agent = await resolveAgentInner(sessionId)
+      rt.clearCorruptSession?.(sessionId)
+      return agent
+    } catch (error) {
+      if (rt.isCorruptSessionError?.(error)) {
+        throw await rt.decorateCorruptSessionError(sessionId, error)
+      }
+      throw error
+    }
   }
 
   async function forkManagedSession(request = {}) {
