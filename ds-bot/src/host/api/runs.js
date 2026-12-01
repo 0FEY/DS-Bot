@@ -553,12 +553,26 @@ export function createRunCoordinator(rt, auth) {
     }
   }
 
+  function prepareApiGroupPrompt(requestId) {
+    const tracker = active.get(byRequestId.get(requestId))
+    if (tracker?.run.target.kind !== 'group') return undefined
+    return () => {
+      if (disposed || isTerminal(tracker.run.status)) {
+        throw Object.assign(new Error('Group run stopped before dispatch'), { code: 'api/cancelled' })
+      }
+      tracker.dispatched = true
+    }
+  }
+
+  // A group can have unrelated work while this Run's prompt is queued. Only the
+  // matching user/message starts attribution, even after submission to DSH.
+  const tracksGroupWork = ({ run }) => run.target.kind === 'group' && run.startedAtMs !== null && !isTerminal(run.status)
+
   // Reactive active-tracker helpers (no duplicate bySession/byRoom/byTaskId index maps).
   const activeGroupTrackers = (roomId) => {
     const out = []
     for (const tracker of active.values()) {
-      if (!isTerminal(tracker.run.status) && tracker.dispatched !== false
-        && tracker.run.target.kind === 'group' && tracker.run.target.id === roomId) {
+      if (tracksGroupWork(tracker) && tracker.run.target.id === roomId) {
         out.push(tracker)
       }
     }
@@ -566,7 +580,7 @@ export function createRunCoordinator(rt, auth) {
   }
   const hasAnyActiveGroupTracker = () => {
     for (const tracker of active.values()) {
-      if (!isTerminal(tracker.run.status) && tracker.dispatched !== false && tracker.run.target.kind === 'group') return true
+      if (tracksGroupWork(tracker)) return true
     }
     return pendingGroupLaunches.size > 0
   }
@@ -731,8 +745,8 @@ export function createRunCoordinator(rt, auth) {
   // Inspects whether a Bot/session/room currently has any open human-interaction card
   // by reading `rt.coordDb` `waits` alongside live host card state.
   function detectPendingAction(tracker) {
-    if (tracker.dispatched === false) return null
     const { run } = tracker
+    if (run.target.kind === 'group' && !tracksGroupWork(tracker)) return null
     const botId = run.target.kind === 'bot' ? run.target.id : undefined
     const roomId = run.target.kind === 'group' ? run.target.id : undefined
     const sessionIds = run.target.kind === 'bot' && run.mode === 'chat' ? [run.sessionId] : [...tracker.sessions]
@@ -1070,6 +1084,7 @@ export function createRunCoordinator(rt, auth) {
             tracker.lastRoomSeq = Math.max(tracker.lastRoomSeq, Number(room?.seq ?? 0))
             tracker.run.status = 'running'
             tracker.run.startedAtMs ??= Date.now()
+            syncRoomFeedTap()
             syncWorkMeta(tracker.run)
             emitRunEvent(tracker, 'run.started', { sessionId: sid, partId: sid })
           } else if (tracker.run.mode === 'chat' && turn !== undefined && tracker.run.status === 'queued') {
@@ -1296,9 +1311,9 @@ export function createRunCoordinator(rt, auth) {
   // Track approval open/settled transitions for active runs.
   const offApproval = rt.onApproval?.((kind, data) => {
     for (const tracker of active.values()) {
-      if (isTerminal(tracker.run.status) || tracker.dispatched === false) continue
+      if (isTerminal(tracker.run.status)) continue
       const match = tracker.run.target.kind === 'group'
-        ? data?.roomId === tracker.run.target.id
+        ? tracksGroupWork(tracker) && data?.roomId === tracker.run.target.id
         : tracker.run.mode === 'chat'
           ? tracker.chatTurn !== undefined && data?.sessionId === tracker.run.sessionId
           : (tracker.sessions.has(data?.sessionId) || (tracker.run.taskId && data?.taskId === tracker.run.taskId))
@@ -1415,7 +1430,7 @@ export function createRunCoordinator(rt, auth) {
         const current = detectPendingAction(tracker)
         if (current === null) clearWaitingHuman(tracker)
       }
-      if (tracker.run.target.kind === 'group' && tracker.dispatched !== false && tracker.roomHeardActivity) {
+      if (tracksGroupWork(tracker) && tracker.roomHeardActivity) {
         scheduleGroupSettleCheck(tracker)
       }
     }
@@ -1640,7 +1655,6 @@ export function createRunCoordinator(rt, auth) {
       launching = true
       pendingGroupLaunches.delete(tracker)
       try {
-        tracker.dispatched = true
         tracker.lastRoomSeq = Number(room.seq ?? 0)
         syncRoomFeedTap()
         rt.clearImOrigin?.(currentRoomSid)
@@ -2052,6 +2066,7 @@ export function createRunCoordinator(rt, auth) {
     disposed = true
     if (rt.reconcileApiRuns === reconcileInterruptedApiRunsAsync) rt.reconcileApiRuns = undefined
     if (rt.onApiCardClosed === onApiCardClosed) rt.onApiCardClosed = undefined
+    if (rt.prepareApiGroupPrompt === prepareApiGroupPrompt) rt.prepareApiGroupPrompt = undefined
     detachListeners()
     offApproval?.()
     offTaskEvent?.()
@@ -2070,6 +2085,7 @@ export function createRunCoordinator(rt, auth) {
 
   rt.reconcileApiRuns = reconcileInterruptedApiRunsAsync
   rt.onApiCardClosed = onApiCardClosed
+  rt.prepareApiGroupPrompt = prepareApiGroupPrompt
   reconcileInterruptedApiRuns()
 
   return {

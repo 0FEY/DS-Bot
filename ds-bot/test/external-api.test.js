@@ -1061,3 +1061,107 @@ test('run cancel, deliverables file download authorization, and global SSE strea
   assert.ok(firstChunk.includes('event: hello'))
   controller.abort()
 })
+
+async function queuedGroupRun(t) {
+  const staging = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const firstSendFinished = Promise.withResolvers()
+  const replies = new Map()
+  const h = createHarness(undefined, {
+    onPrompt({ sessionId, text, rt, emitSessionEvent, nextSeq }) {
+      replies.set(text, (reply) => {
+        const room = rt.roomOf(sessionId)
+        room.log.push({ seq: ++room.seq, botId: 'b1', who: 'Chief', text: reply, time: Date.now() })
+        emitSessionEvent(sessionId, {
+          type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } },
+        })
+        rt.publishFeed('room', { roomId: room.id })
+      })
+    },
+  })
+  t.after(async () => {
+    resume.resolve()
+    await h.stop()
+  })
+  await h.rt.load()
+  let busy = true
+  h.rt.roomActive = roomId => roomId === 'r1' && busy
+  const ensureCapabilities = h.rt.ensureCapabilities
+  h.rt.ensureCapabilities = async (sessionId) => {
+    h.rt.ensureCapabilities = ensureCapabilities
+    staging.resolve()
+    await resume.promise
+    return ensureCapabilities(sessionId)
+  }
+  const sendUser = h.rt.sendUser
+  h.rt.sendUser = async (args) => {
+    if (args.content[0]?.text !== 'First request') return sendUser(args)
+    try {
+      return await sendUser(args)
+    } finally {
+      firstSendFinished.resolve()
+    }
+  }
+  const { baseUrl } = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Group caller', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const send = text => fetch(`${baseUrl}/v1/groups/r1/messages`, { method: 'POST', headers, body: JSON.stringify({ text }) })
+  const getRun = runId => fetch(`${baseUrl}/v1/runs/${runId}`, { headers }).then(response => response.json())
+  const cancel = runId => fetch(`${baseUrl}/v1/runs/${runId}/cancel`, { method: 'POST', headers })
+  const response = await send('First request')
+  assert.equal(response.status, 202)
+  const first = await response.json()
+  assert.equal(first.status, 'queued')
+  busy = false
+  await staging.promise
+  return { h, first, send, getRun, cancel, replies, resume: resume.resolve, firstSendFinished: firstSendFinished.promise }
+}
+
+test('cancelling a group run before its prompt leaves other group work intact', { timeout: 10_000 }, async (t) => {
+  const { h, first, send, getRun, cancel, replies, resume, firstSendFinished } = await queuedGroupRun(t)
+  let roomStops = 0
+  h.rt.stopRoomWork = () => { roomStops += 1 }
+  const second = await send('Second request').then(response => response.json())
+  assert.equal(second.status, 'running')
+  const response = await cancel(first.runId)
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).status, 'stopped')
+  resume()
+  await firstSendFinished
+  assert.deepEqual([...replies.keys()], ['Second request'])
+  assert.equal(roomStops, 0)
+  replies.get('Second request')('Second reply')
+  assert.equal((await getRun(second.runId)).status, 'completed')
+})
+
+test('a group run only tracks replies after its own message has arrived', { timeout: 10_000 }, async (t) => {
+  const { h, first, send, getRun, replies, resume, firstSendFinished } = await queuedGroupRun(t)
+  const offered = Promise.withResolvers()
+  const admit = Promise.withResolvers()
+  t.after(admit.resolve)
+  const prompt = h.ctx.sessionController.prompt
+  h.ctx.sessionController.prompt = async (args, signal) => {
+    if (args.content[0]?.text === 'First request') {
+      offered.resolve()
+      await admit.promise
+    }
+    return prompt(args, signal)
+  }
+  resume()
+  await offered.promise
+  const second = await send('Second request').then(response => response.json())
+  assert.equal(second.status, 'running')
+  replies.get('Second request')('Second reply')
+  const beforeAdmission = await getRun(first.runId)
+  assert.equal((await getRun(second.runId)).output.text, 'Chief: Second reply')
+  assert.equal(beforeAdmission.status, 'queued')
+  assert.equal(beforeAdmission.output.text, '')
+  admit.resolve()
+  await firstSendFinished
+  replies.get('First request')('First reply')
+  const afterAdmission = await getRun(first.runId)
+  assert.equal(afterAdmission.status, 'completed')
+  assert.equal(afterAdmission.output.text, 'Chief: First reply')
+})

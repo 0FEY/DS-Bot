@@ -1773,6 +1773,7 @@ export function install(rt) {
     const requestId = providedRequestId ?? randomUUID()
     const past = rt.pastOwners.get(ref)
     const room = rt.roomOf(ref)
+    const beforeGroupPrompt = rt.prepareApiGroupPrompt?.(requestId)
     let sessionId = ownThreadTarget(ref, past)
       ?? (room !== undefined ? rt.sessionOfRoom(room)
         : past !== undefined ? rt.sessionOfRoom(rt.roomOf(past.roomId)) : ref)
@@ -1833,6 +1834,7 @@ export function install(rt) {
     try {
       const sendPrompt = async (modeToUse) => {
         try {
+          beforeGroupPrompt?.()
           await ctx.sessionController.prompt({
             requestId,
             sessionId,

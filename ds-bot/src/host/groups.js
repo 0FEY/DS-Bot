@@ -3453,6 +3453,9 @@ export function install(rt) {
     for (const list of ['nextStep', 'nextTurn']) {
       for (const message of agent?.inbox?.[list] ?? []) {
         if (message.source?.kind !== 'user') return lines
+        // API Runs bind to DSH's user/message event. Leave those prompts queued
+        // for their own turn instead of consuming them in an unrelated round.
+        if (typeof message.source.rpcId === 'string' && message.source.rpcId.startsWith('api:')) return lines
         const content = Array.isArray(message.content) ? message.content : []
         const text = textOf(content)
         if (text === '' || content.some(block => block?.type !== 'text') || text.includes('dsh-session:')) return lines
