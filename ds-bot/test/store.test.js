@@ -972,3 +972,30 @@ test('indexSessions normalizes missing ids, empty sessionId, switched segments, 
   assert.equal(rt.selfOf(undefined), undefined)
   assert.equal(rt.roomOf(''), undefined)
 })
+
+test('a required save rejects with ELOCKLOST when reclaiming a lock adopts a changed file', async (t) => {
+  const { rt, home, statePath } = runtime(t, {
+    version: 1,
+    revision: 1,
+    views: { s1: { id: 'v1', kind: 'publish-issue' } },
+  })
+  await rt.load()
+  assert.equal(rt.state.views.s1?.id, 'v1')
+
+  fs.writeFileSync(statePath, JSON.stringify({
+    version: 1,
+    revision: 2,
+    views: { s1: { id: 'v1', kind: 'publish-issue' } },
+  }) + '\n  ')
+  fs.unlinkSync(join(home, 'state.lock'))
+
+  delete rt.state.views.s1
+  await assert.rejects(
+    () => rt.save({ required: true }),
+    (error) => error?.code === 'ELOCKLOST',
+  )
+  await rt.refresh()
+  const disk = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+  assert.equal(disk.revision, 2)
+  assert.equal(disk.views.s1?.id, 'v1')
+})
