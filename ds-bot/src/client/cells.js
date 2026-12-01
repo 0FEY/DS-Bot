@@ -120,7 +120,7 @@ export const Bubbles = memo(function Bubbles({ texts, roster, selfId, actions, s
       const first = index === 0
       const last = index === cleaned.length - 1
       return h(Bubble, {
-        key: index, text, index, first, last, roster, selfId, actions, sessionId, msgKey, legacyMsgKeys, mentions, fold, textInteractionSource, lang,
+        key: index, text, index, first, last, roster, selfId, actions, sessionId, imageSessionId: anchorSessionId ?? sessionId, msgKey, legacyMsgKeys, mentions, fold, textInteractionSource, lang,
         mentionTime: mentionTimesByText === undefined ? mentionTime : mentionTimesByText[sourceIndex],
         mentionRefs: mentionRefsByText?.[sourceIndex] ?? undefined,
         picked: msgKey ? reactions?.[index] ?? EMPTY_PICKED : EMPTY_PICKED,
@@ -172,6 +172,7 @@ const sameBubble = (a, b) => a.text === b.text
   && a.lang === b.lang
   && a.actions === b.actions
   && a.sessionId === b.sessionId
+  && a.imageSessionId === b.imageSessionId
   && a.msgKey === b.msgKey
   && sameLegacyList(a.legacyMsgKeys, b.legacyMsgKeys)
   && a.mentions === b.mentions
@@ -188,7 +189,7 @@ const sameBubble = (a, b) => a.text === b.text
 
 // `lang` is compared in `sameBubble` to invalidate memoization on language switches;
 // `mdLabels()` is already content-addressed per language so Bubble reads it directly.
-const Bubble = memo(function Bubble({ text, index, first = true, last = true, roster, selfId, actions, sessionId, msgKey, legacyMsgKeys, mentions, fold, picked, live, lead, whole, mentionTime, mentionRefs, textInteractionSource }) {
+const Bubble = memo(function Bubble({ text, index, first = true, last = true, roster, selfId, actions, sessionId, imageSessionId, msgKey, legacyMsgKeys, mentions, fold, picked, live, lead, whole, mentionTime, mentionRefs, textInteractionSource }) {
   const { shown, folded, control, code, codeHead, shownMentionRefs } = useFold(text, { limit: fold, whole, live, mentionRefs })
   const key = msgKey ? `${msgKey}:${index}` : undefined
   // `mdLabels()` is already content-addressed per language; reading it directly avoids
@@ -206,6 +207,7 @@ const Bubble = memo(function Bubble({ text, index, first = true, last = true, ro
       ? { path: target, sessionId }
       : { ...target, sessionId: target?.sessionId ?? sessionId })
     : undefined), [actions, sessionId])
+  const mediaSessionId = imageSessionId ?? sessionId
   const body = useMemo(
     () => (linked === '' ? null : h(MarkdownText, {
       text: linked,
@@ -213,12 +215,12 @@ const Bubble = memo(function Bubble({ text, index, first = true, last = true, ro
       labels,
       variant: 'compact',
       fileMentions: mentions,
-      ...(sessionId ? { sessionId } : {}),
+      ...(mediaSessionId ? { sessionId: mediaSessionId } : {}),
       ...(selfId ? { botId: selfId } : {}),
       ...(openFile ? { onOpenFile: openFile } : {}),
       ...(revealFolder ? { onRevealFolder: revealFolder } : {}),
     })),
-    [linked, live, labels, mentions, sessionId, selfId, openFile, revealFolder],
+    [linked, live, labels, mentions, mediaSessionId, selfId, openFile, revealFolder],
   )
   const row = useRef(null)
   // Touch has no hover: a tap on the bubble opens its tools, a tap elsewhere
@@ -679,7 +681,7 @@ export function GroupMessage({ bot, text, texts = [text], files = [], openFile, 
     filesOnly
       ? (flat ? fileCards : h('div', { className: 'bt-pfiles-row' }, lead, fileCards))
       : h(Fragment, null,
-        h(Bubbles, { texts: visibleTexts, roster, selfId: safeBot.id, actions, sessionId: quoteSession, anchor: anchorSessionId === undefined, msgKey, legacyMsgKeys, useUi, lead: flat ? null : lead, whole, mentionTime: time, mentionTimesByText, mentionRefsByText: mentionRefsByText ?? (mentionRefs === undefined ? undefined : [mentionRefs]), textInteractionSource: true }),
+        h(Bubbles, { texts: visibleTexts, roster, selfId: safeBot.id, actions, sessionId: quoteSession, anchorSessionId, anchor: anchorSessionId === undefined, msgKey, legacyMsgKeys, useUi, lead: flat ? null : lead, whole, mentionTime: time, mentionTimesByText, mentionRefsByText: mentionRefsByText ?? (mentionRefs === undefined ? undefined : [mentionRefs]), textInteractionSource: true }),
         fileCards),
     changes === undefined ? null : h(ChangesCard, { changes, actions }),
     claimLines(claims).map(line => h('div', { key: line.kind + line.text, className: `bt-claim bt-claim-${line.kind}`, role: 'status', title: line.detail ?? undefined }, line.text)))
@@ -1195,7 +1197,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
       })
       const speaker = showSpeaker && layoutOf(roster?.prefs) === 'flat' ? roster?.byId?.[selfId] : undefined
       const reply = speaker ? h(Fragment, { key }, h(SpeakerHead, { bot: speaker, time: row.time }), bubbles) : bubbles
-      return wrapBotReply ? wrapBotReply(reply, row.sessionId, key) : reply
+      return wrapBotReply ? wrapBotReply(reply, partSessionId, key) : reply
     }
     case 'btw': return cardBoundary('btw', h(BtwCardView, { key, card: row.card, sessionId, actions, onDeleted: onBtwDelete }))
     case 'post':
