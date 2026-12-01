@@ -140,4 +140,212 @@ describe('Retire per-Bot background task sub-sessions and fg-handoff (#2808)', (
     assert.equal(db.getWork('task:t-active').status, 'stopped')
     assert.notEqual(db.getWork('ex-live-delegation').status, 'stopped')
   })
+
+  it('preserves legacy bot.tasks session IDs in state.privateArchives when deleting a private Bot (P0 regression)', async () => {
+    const home = makeHome('private-delete')
+    writeFileSync(join(home, 'state.json'), JSON.stringify({
+      version: 1,
+      mainBotId: 'main',
+      bots: {
+        main: { id: 'main', name: 'Chief', sessionId: 'sess-main', createdAt: 1, segments: [] },
+        priv: {
+          id: 'priv',
+          name: 'Vault',
+          private: true,
+          sessionId: 'sess-priv',
+          createdAt: 2,
+          segments: [],
+          tasks: [
+            {
+              id: 't-priv-1',
+              title: 'Secret audit',
+              from: 'sess-priv',
+              sessionId: 'sess-priv-task-cur',
+              status: 'completed',
+              startedAt: 10,
+              updatedAt: 20,
+              segments: [{ sessionId: 'sess-priv-task-seg0', endedAt: 15 }],
+            },
+          ],
+        },
+      },
+      rooms: {},
+    }), 'utf8')
+
+    const ctx = fakeContext()
+    ctx.workspaceRegistry = { archivedSessionIds: new Set(), archiveSession: async () => {} }
+    const rt = createRuntime(ctx, { home })
+    disposers.push(() => ctx.dispose?.())
+    await rt.load()
+
+    await rt.deleteBot('priv')
+
+    const archive = (rt.state.privateArchives ?? []).find(entry => entry.id === 'priv')
+    assert.ok(archive, 'deleted private Bot must keep a privateArchives entry')
+    assert.ok(archive.sessionIds.includes('sess-priv-task-cur'), 'legacy task sessionId must remain protected in privateArchives')
+    assert.ok(archive.sessionIds.includes('sess-priv-task-seg0'), 'legacy task segment sessionId must remain protected in privateArchives')
+  })
+
+  it('migrates legacy bot-handoff works (apiMeta.taskId), cascades task:* children, handles >1000 settled rows, and moves task_start schedules (P1 regression)', async () => {
+    const home = makeHome('legacy-deep-upgrade')
+    writeFileSync(join(home, 'state.json'), JSON.stringify({
+      version: 1,
+      mainBotId: 'caller',
+      bots: {
+        caller: { id: 'caller', name: 'Caller', sessionId: 'sess-caller', createdAt: 1, segments: [] },
+        worker: {
+          id: 'worker',
+          name: 'Worker',
+          sessionId: 'sess-worker',
+          createdAt: 2,
+          segments: [],
+          tasks: [
+            { id: 't-root', title: 'Legacy root task', origin: 'task-start', from: 'sess-worker', sessionId: 'sess-t-root', status: 'running', startedAt: 10, updatedAt: 10 },
+            { id: 't-handoff-q', title: 'Queued handoff', origin: 'bot-handoff', from: 'sess-worker', sessionId: 'sess-t-handoff-q', status: 'running', startedAt: 11, updatedAt: 11 },
+            { id: 't-handoff-run', title: 'In-flight handoff', origin: 'bot-handoff', from: 'sess-worker', sessionId: 'sess-t-handoff-run', status: 'running', startedAt: 12, updatedAt: 12 },
+            { id: 't-sched', title: 'Old task_start with reminder', origin: 'task-start', from: 'sess-worker', sessionId: 'sess-t-sched', status: 'completed', startedAt: 5, updatedAt: 8, endedAt: 8 },
+          ],
+        },
+      },
+      rooms: {},
+    }), 'utf8')
+
+    const archived = []
+    const movedSchedules = []
+    const ctx = fakeContext()
+    ctx.workspaceRegistry = {
+      archivedSessionIds: new Set(),
+      archiveSession: async (id) => {
+        archived.push(id)
+        ctx.workspaceRegistry.archivedSessionIds.add(id)
+      },
+    }
+    const rt = createRuntime(ctx, { home })
+    disposers.push(() => ctx.dispose?.())
+    await rt.load()
+    rt.moveSchedules = async (fromId, toId) => { movedSchedules.push([fromId, toId]) }
+
+    const db = rt.coordDb
+    db.ensureForegroundWork({ botId: 'caller', sessionId: 'sess-caller' })
+    db.ensureForegroundWork({ botId: 'worker', sessionId: 'sess-worker' })
+
+    // Seed >1,050 settled history rows so a `limit: 1000` scan would silently miss active legacy works.
+    for (let i = 0; i < 1050; i += 1) {
+      const id = `settled-hist-${i}`
+      db.createWork({ workId: id, botId: 'worker', kind: 'task', logicalAddress: `hist:${id}`, sessionId: 'sess-worker', status: 'done' })
+    }
+
+    // 1) Legacy `task:t-root` with an active child delegation (`ex-child-of-task`).
+    db.createWork({ workId: 'task:t-root', botId: 'worker', kind: 'task', logicalAddress: 'task:t-root', sessionId: 'sess-t-root', status: 'running' })
+    rt.openCall({
+      workId: 'ex-child-of-task',
+      parentWorkId: 'task:t-root',
+      callerBotId: 'worker',
+      calleeBotId: 'caller',
+      returnAddr: 'task:t-root',
+      title: 'Child call spawned by retired task',
+      sessionId: 'sess-caller',
+      initialMessage: { dedupKey: 'req-child-1', senderAddress: 'task:t-root', senderBotId: 'worker', bodyPreview: 'Help' },
+    })
+
+    // 2) Queued unconsumed legacy `bot-handoff` delegation (`apiMeta.taskId = 't-handoff-q'`) -> rebound to `sess-worker`.
+    rt.openCall({
+      workId: 'ex-handoff-queued',
+      parentWorkId: 'fg:caller',
+      callerBotId: 'caller',
+      calleeBotId: 'worker',
+      returnAddr: 'fg:caller',
+      title: 'Queued handoff work',
+      sessionId: 'sess-t-handoff-q',
+      initialMessage: { dedupKey: 'req-hq-1', senderAddress: 'fg:caller', senderBotId: 'caller', bodyPreview: 'Queued work' },
+    })
+    db.updateApiMeta('ex-handoff-queued', { taskId: 't-handoff-q', origin: 'bot-handoff' })
+
+    // 3) In-flight legacy `bot-handoff` delegation (`apiMeta.taskId = 't-handoff-run'`) -> stopped & wakes caller parent.
+    rt.openCall({
+      workId: 'ex-handoff-running',
+      parentWorkId: 'fg:caller',
+      callerBotId: 'caller',
+      calleeBotId: 'worker',
+      returnAddr: 'fg:caller',
+      title: 'In-flight handoff work',
+      sessionId: 'sess-t-handoff-run',
+      initialMessage: { dedupKey: 'req-hr-1', senderAddress: 'fg:caller', senderBotId: 'caller', bodyPreview: 'Running work' },
+    })
+    db.updateApiMeta('ex-handoff-running', { taskId: 't-handoff-run', origin: 'bot-handoff' })
+    db.markDelivered('ex-handoff-running', 1)
+
+    const res = await rt.reconcileTasksAfterRestart()
+    assert.ok(res.retiredCoordWorks >= 3)
+
+    // `task:t-root` AND its child `ex-child-of-task` are both cascaded to stopped.
+    assert.equal(db.getWork('task:t-root').status, 'stopped')
+    assert.equal(db.getWork('ex-child-of-task').status, 'stopped')
+
+    // Unconsumed queued legacy `bot-handoff` is seamlessly rebound to `sess-worker` and stays idempotent across re-runs!
+    const rebound = db.getWork('ex-handoff-queued')
+    assert.equal(rebound.status, 'queued')
+    assert.equal(rebound.sessionId, 'sess-worker')
+    assert.equal(rebound.apiMeta?.taskId, undefined)
+    await rt.reconcileTasksAfterRestart()
+    assert.ok(['queued', 'running'].includes(db.getWork('ex-handoff-queued').status), 'second startup reconciliation must not stop already-rebound delegation')
+    assert.equal(db.getWork('ex-handoff-queued').sessionId, 'sess-worker')
+
+    // In-flight legacy `bot-handoff` is stopped AND notified parent `fg:caller`.
+    assert.equal(db.getWork('ex-handoff-running').status, 'stopped')
+    const callerInbox = db.listInbox('fg:caller')
+    assert.ok(callerInbox.some(m => m.payload?.replyTo === 'ex-handoff-running'), 'caller parent must be notified when in-flight legacy bot-handoff is retired')
+
+    // Ordinary legacy `task_start` session (<= 50) migrated its schedules to `sess-worker` and archived!
+    assert.ok(movedSchedules.some(([from, to]) => from === 'sess-t-sched' && to === 'sess-worker'), 'ordinary task_start schedules must migrate to foreground chat')
+    assert.ok(archived.includes('sess-t-sched'), 'ordinary task_start session must be archived on upgrade')
+  })
+
+  it('degrades user steer to queue during a hidden peer delegation turn and prevents steerWaiters wake (P1 regression)', async () => {
+    const home = makeHome('steer-hidden-peer')
+    writeFileSync(join(home, 'state.json'), JSON.stringify({
+      version: 1,
+      mainBotId: 'chief',
+      bots: {
+        chief: { id: 'chief', name: 'Chief', sessionId: 'sess-chief', createdAt: 1, segments: [] },
+      },
+      rooms: {},
+    }), 'utf8')
+
+    const prompts = []
+    const ctx = fakeContext()
+    ctx.sessionController = {
+      prompt: async (args) => { prompts.push(args) },
+    }
+    const rt = createRuntime(ctx, { home })
+    disposers.push(() => ctx.dispose?.())
+    await rt.load()
+
+    // Simulate an active hidden peer delegation turn on Chief's chat session.
+    rt.live.set('sess-chief', {
+      turn: 1,
+      info: { role: 'request', fromId: 'helper', exchangeId: 'ex-hidden-1', hidden: true },
+      claimed: [{ role: 'request', fromId: 'helper', exchangeId: 'ex-hidden-1', hidden: true }],
+    })
+    assert.equal(rt.isHiddenBotWorkTurn('chief', rt.live.get('sess-chief').info), true)
+
+    // User sends mode: 'steer' (e.g. IM /steer) -> must degrade cleanly to 'queue' so it never enters the hidden peer turn.
+    await rt.sendUser({
+      sessionId: 'chief',
+      content: [{ type: 'text', text: 'User private message' }],
+      mode: 'steer',
+    })
+    assert.equal(prompts.length, 1)
+    assert.equal(prompts[0].mode, 'queue', 'user steer must degrade to queue while hidden peer delegation runs')
+
+    // Clear hidden peer turn -> normal foreground user turn still accepts mode: 'steer'.
+    rt.live.set('sess-chief', { turn: 2, info: undefined, claimed: [] })
+    await rt.sendUser({
+      sessionId: 'chief',
+      content: [{ type: 'text', text: 'Steer normal turn' }],
+      mode: 'steer',
+    })
+    assert.equal(prompts.length, 2)
+    assert.equal(prompts[1].mode, 'steer')
+  })
 })

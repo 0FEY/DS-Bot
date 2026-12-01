@@ -450,23 +450,23 @@ export function install(rt) {
     return undefined
   }
 
+  const forgetTaskSession = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    admittedRpcIds.delete(sessionId)
+    rt.taskOwners?.delete(sessionId)
+  }
+
   const forgetBotTasks = (bot) => {
-    if (!bot || !Array.isArray(bot.tasks)) return
-    const segIds = []
-    for (const task of bot.tasks) {
-      if (task?.sessionId) {
-        rt.taskOwners?.delete(task.sessionId)
-        segIds.push(task.sessionId)
-      }
-      for (const seg of task?.segments ?? []) {
-        if (seg?.sessionId) {
-          rt.taskOwners?.delete(seg.sessionId)
-          segIds.push(seg.sessionId)
-        }
-      }
+    // Do NOT delete `bot.tasks` here: `roster.js:deleteBot` reads `openSessions(bot)`
+    // immediately after to archive memory, preserve `privateArchives[].sessionIds`,
+    // release sessions, and await `deleteSegmentNotes`.
+    forgetTaskSession(bot?.id)
+    forgetTaskSession(rt.chatOf?.(bot?.id))
+    for (const task of tasksOf(bot)) {
+      rt.cancelApprovals?.(task.sessionId)
+      dropReportFile(task.reportFile)
+      for (const sid of taskSessionIds(task)) forgetTaskSession(sid)
     }
-    if (segIds.length > 0) void rt.deleteSegmentNotes?.(segIds)
-    delete bot.tasks
   }
 
   // Keep send-admission RPC tracking and group-relay discard hooks alive after retiring L3/L4.
@@ -556,11 +556,12 @@ export function install(rt) {
   const hasSessionOwner = id => hasLiveSessionOwner(id) || rt.pastOwners.has(id)
   const isInherited = id => Object.values(state.bots ?? {}).some(bot => tasksOf(bot).some(task =>
     task?.from === id || task?.inheritedSegments?.some(segment => segment?.sessionId === id)))
-  const archivesOnSettle = task => task?.origin === 'fg-handoff'
-    || (task?.origin === 'bot-handoff' && task.forkedPrefixSessionId !== undefined)
+  // All legacy per-Bot background task sessions (task_start, fg-handoff, bot-handoff)
+  // no longer have any UI entry after #2808, so every settled legacy task session
+  // migrates its schedules back to the Bot/room chat and archives cleanly.
   const unarchivedSettledHandoffIds = (task) => {
-    if (!task || !TERMINAL_TASK_STATUSES.has(task.status) || !archivesOnSettle(task)) return []
-    return ownedTaskSessionIds(task).filter(id => !hasLiveSessionOwner(id) && !sessionAlreadyArchived(id))
+    if (!task || !TERMINAL_TASK_STATUSES.has(task.status)) return []
+    return ownedTaskSessionIds(task).filter(id => !hasLiveSessionOwner(id) && !isInherited(id) && !sessionAlreadyArchived(id))
   }
   const retirementTarget = ({ botId, roomId }) => {
     if (rt.botOf(botId) === undefined) return undefined
@@ -754,12 +755,16 @@ export function install(rt) {
     const now = Date.now()
     let retiredStateTasks = 0
     const legacyTaskIds = new Set()
+    const legacyTaskSessionIds = new Set()
     const botsWithTasks = []
     for (const bot of Object.values(state.bots ?? {})) {
       if (!Array.isArray(bot.tasks) || bot.tasks.length === 0) continue
       botsWithTasks.push(bot)
       for (const task of bot.tasks) {
         if (typeof task?.id === 'string' && task.id !== '') legacyTaskIds.add(task.id)
+        for (const sid of ownedTaskSessionIds(task)) {
+          if (!hasLiveSessionOwner(sid) && !isInherited(sid)) legacyTaskSessionIds.add(sid)
+        }
         if (!task || TERMINAL_TASK_STATUSES.has(task.status)) continue
         task.status = 'stopped'
         task.retired = true
@@ -775,26 +780,84 @@ export function install(rt) {
     }
 
     let retiredCoordWorks = 0
+    let shouldKickScheduler = false
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (coordDb && !coordDb.readonly && !coordDb.isClosed?.()) {
       try {
-        // Retire ONLY legacy per-Bot background task rows (`workId` prefixed with `task:` or
-        // explicitly linked to a retired `bot.tasks[]` id). Never match `logicalAddress` alone
-        // because live multi-Bot delegations also use `task:<exchangeId>` logical addresses.
-        const legacyTaskWorks = coordDb.listWorks({ limit: 1000 }).filter(w =>
-          w
-          && !['done', 'failed', 'stopped'].includes(w.status)
-          && (
-            w.workId.startsWith('task:')
-            || (typeof w.meta?.taskId === 'string' && legacyTaskIds.has(w.meta.taskId))
-          )
-        )
-        for (const w of legacyTaskWorks) {
+        // Scan ALL active works (`limit: null`) so large settled histories never truncate migration.
+        // Retire ONLY legacy per-Bot background task works (`task:*`) and legacy `bot-handoff`
+        // delegations bound to retired task IDs/sessions (`apiMeta.taskId`, `meta.taskId`, or
+        // owned retired task sessionId). Never match `logicalAddress` alone because live multi-Bot
+        // delegations also use `task:<exchangeId>` logical addresses.
+        const activeWorks = coordDb.listWorks({ activeOnly: true, limit: null })
+        for (const w of activeWorks) {
+          if (!w || ['done', 'failed', 'stopped'].includes(w.status)) continue
+          const isLegacyTaskWork = w.workId.startsWith('task:')
+          const targetChat = rt.chatOf?.(w.botId)
+          const linkedTaskId = typeof w.apiMeta?.taskId === 'string'
+            ? w.apiMeta.taskId
+            : (typeof w.meta?.taskId === 'string' ? w.meta.taskId : undefined)
+          const boundToRetiredTaskSession = (linkedTaskId !== undefined && legacyTaskIds.has(linkedTaskId) && w.sessionId !== targetChat)
+            || (typeof w.sessionId === 'string' && legacyTaskSessionIds.has(w.sessionId))
+          const isLegacyHandoffWork = !isLegacyTaskWork && boundToRetiredTaskSession
+          if (!isLegacyTaskWork && !isLegacyHandoffWork) continue
+
+          if (isLegacyTaskWork) {
+            const res = coordDb.stopWork(w.workId, {
+              reason: 'Per-Bot background task sessions were retired on upgrade',
+              cascadeChildren: true,
+              notifyParents: false,
+            })
+            if (res?.settled) retiredCoordWorks += 1
+            continue
+          }
+
+          // Legacy `bot-handoff` delegation: if it was still queued with zero deliveries to the
+          // retired task session, rebind it directly to the Bot's foreground chat so it still runs,
+          // and clear `apiMeta.taskId` so repeated startup reconciliations are idempotent.
+          // Otherwise settle it cleanly with `notifyParents: true` so waiting caller Bots wake up.
+          const unconsumedQueued = w.status === 'queued'
+            && (w.lastDeliveredSeq ?? 0) === 0
+            && (w.lastConsumedSeq ?? 0) === 0
+            && !w.activeDeliveryKey
+          if (unconsumedQueued && typeof targetChat === 'string' && targetChat !== '' && targetChat !== w.sessionId) {
+            const rebound = coordDb.rebindSession?.(w.workId, targetChat, { enqueue: true, reason: 'legacy_bot_handoff_retired' })
+            if (rebound !== undefined) {
+              if (w.apiMeta?.taskId !== undefined) {
+                coordDb.updateApiMeta?.(w.workId, { taskId: undefined, origin: 'rebound-from-bot-handoff' })
+              }
+              retiredCoordWorks += 1
+              shouldKickScheduler = true
+              continue
+            }
+          }
+          const senderName = rt.botOf?.(w.botId)?.name ?? 'The other Bot'
+          const tag = w.workRef ? ` #${w.workRef}` : ''
+          const summaryText = 'Background handoff task session was retired on upgrade.'
           const res = coordDb.stopWork(w.workId, {
-            reason: 'Per-Bot background task sessions were retired on upgrade',
-            notifyParents: false,
+            reason: summaryText,
+            cascadeChildren: true,
+            notifyParents: true,
+            summary: summaryText,
+            resultMeta: {
+              role: 'reply',
+              replyTo: w.workId,
+              ...(w.workRef ? { workRef: w.workRef } : {}),
+              senderName,
+              renderedText: `[Work${tag} stopped · ${senderName}]\n${summaryText}`,
+              source: {
+                replyTo: w.workId,
+                ...(w.workRef ? { workRef: w.workRef } : {}),
+                senderName,
+              },
+            },
           })
-          if (res?.settled) retiredCoordWorks += 1
+          if (res?.settled) {
+            retiredCoordWorks += 1
+            if ((res.wokenParents?.length ?? 0) > 0 || (res.wokenAskers?.length ?? 0) > 0) {
+              shouldKickScheduler = true
+            }
+          }
         }
       } catch (error) {
         rt.warn?.('ds-bot: retiring legacy task works on startup failed: %s', error?.message ?? error)
@@ -807,6 +870,7 @@ export function install(rt) {
     if (botsWithTasks.length > 0 || retiredTasks().length > 0) {
       await retireTasks(botsWithTasks, keepSessions)
     }
+    if (shouldKickScheduler) rt.kickScheduler?.()
     return { retiredStateTasks, retiredCoordWorks }
   }
 

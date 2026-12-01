@@ -1504,34 +1504,9 @@ export function install(rt) {
           const ids = Array.isArray(body.ids) ? body.ids.filter(id => typeof id === 'string' && id !== '') : undefined
           return ok(rt.steerQueued?.(sessionId, ids) ?? { steered: 0 })
         }
-        case 'bot-stop-task': {
-          await rt.load()
-          const bot = rt.botOf(String(body.botId ?? ''))
-          if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
-          return ok(await rt.stopTask(bot.id, String(body.taskId ?? '')))
-        }
-        case 'bot-task-send': {
-          await rt.load()
-          const bot = rt.botOf(String(body.botId ?? ''))
-          if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
-          const taskId = String(body.taskId ?? '')
-          const hasTask = (bot.tasks ?? []).some(item => item?.id === taskId)
-            || rt.taskById?.(taskId)?.bot?.id === bot.id
-            || (() => {
-              const db = existingCoord()
-              if (!db || db.isClosed?.()) return false
-              try {
-                const work = db.getWork(`task:${taskId}`) ?? db.getWork(taskId)
-                return work !== undefined && work.botId === bot.id
-              } catch {
-                return false
-              }
-            })()
-          if (!hasTask) return fail('Unknown task', 'bot/not-found')
-          const text = String(body.text ?? '').trim()
-          if (text === '') return fail('Message text is required', 'bot/invalid')
-          return ok(await rt.deliverToTask(taskId, { text, role: 'task-followup', note: 'User follow-up' }))
-        }
+        case 'bot-stop-task':
+        case 'bot-task-send':
+          return fail('Per-Bot background task sessions were retired (#2808).', 'bot/unsupported')
         case 'bot-task-read': {
           await rt.load()
           const bot = rt.botOf(String(body.botId ?? ''))
@@ -1788,7 +1763,13 @@ export function install(rt) {
       blocks = [...(Array.isArray(content) ? content : []), ...uploaded]
     }
     await rt.ensureCapabilities(sessionId)
-    const promptMode = mode === 'steer' ? 'steer' : 'queue'
+    // Never inject user `mode: 'steer'` into a running hidden peer delegation turn:
+    // degrade cleanly to `'queue'` so foreground user input stays in the user's turn.
+    const ownerBotId = rt.chatOwners.get(sessionId)
+    const liveEntry = ownerBotId !== undefined ? rt.live?.get(sessionId) : undefined
+    const activeInfo = liveEntry?.info ?? liveEntry?.claimed?.find(item => item?.silent !== true)
+    const hiddenPeerTurn = ownerBotId !== undefined && rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo) === true
+    const promptMode = mode === 'steer' && !hiddenPeerTurn ? 'steer' : 'queue'
     // Linked clients choose their own idempotency key; it must not claim another channel's ID.
     const registerOwner = ownerComposer && !requestId.startsWith('im:') && !requestId.startsWith('api:')
     if (registerOwner) {

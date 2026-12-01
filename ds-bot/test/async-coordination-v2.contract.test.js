@@ -1786,31 +1786,15 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
       }
     }
 
-    // Phase 1: Verify BOTH task mode and chat mode commit SQLite BEFORE side effects fire,
-    // then simulate an immediate crash right inside the side-effecting call (never running syncWorkMeta).
+    // Phase 1: Verify retired `mode: 'task'` is rejected upfront with 410 `bot/unsupported`
+    // WITHOUT persisting a work row, while `mode: 'chat'` commits SQLite BEFORE side effects
+    // fire and survives an immediate crash right inside `sendUser` (never running syncWorkMeta).
     const db1 = openCoordinationDb({ home })
-    const preSideEffectCheck = { task: false, chat: false }
-    let taskRunId
+    const preSideEffectCheck = { chat: false }
     let chatRunId
     const crashErr = Object.assign(new Error('SIMULATED_CRASH_BEFORE_POST_SYNC'), { code: 'test/crash' })
     const runs1 = createRunCoordinator(makeApiRt(db1, {
-      startTask: async () => {
-        const ro = openCoordinationDb({ home, readonly: true })
-        try {
-          const found = ro.getWorkByApiIdempotencyKey('key_v1_test\0bot\0botApi\0idem-task-1')
-          assert.ok(found, 'task API work + Idempotency-Key must already exist in SQLite BEFORE startTask runs')
-          const inbox = ro.listInbox(found.workId)
-          assert.equal(inbox.length, 1)
-          assert.equal(inbox[0].kind, 'request')
-          assert.equal(inbox[0].payload?.text, 'Deploy build #42')
-          taskRunId = found.apiRunId
-          preSideEffectCheck.task = true
-        } finally {
-          ro.close()
-        }
-        // Hang/abandon process without calling finishRun (simulates SIGKILL right after side effect).
-        return await new Promise(() => {})
-      },
+      startTask: async () => { throw new Error('startTask must never be invoked for retired mode=task') },
       sendUser: async () => {
         const ro = openCoordinationDb({ home, readonly: true })
         try {
@@ -1828,14 +1812,23 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
       },
     }), authStub)
 
-    // Fire both requests (their promises stay pending because we simulated SIGKILL inside dispatch).
-    void runs1.startBotRun({
-      principal,
-      bot,
-      mode: 'task',
-      text: 'Deploy build #42',
-      idempotencyKey: 'idem-task-1',
-    }).catch(() => crashErr)
+    await assert.rejects(
+      () => runs1.startBotRun({
+        principal,
+        bot,
+        mode: 'task',
+        text: 'Deploy build #42',
+        idempotencyKey: 'idem-task-1',
+      }),
+      err => err?.status === 410 && err?.code === 'bot/unsupported',
+    )
+    assert.equal(
+      db1.getWorkByApiIdempotencyKey('key_v1_test\0bot\0botApi\0idem-task-1'),
+      undefined,
+      'retired mode=task must not persist a work row or idempotency key in SQLite',
+    )
+
+    // Fire chat request (promise stays pending because we simulated SIGKILL inside dispatch).
     void runs1.startBotRun({
       principal,
       bot,
@@ -1844,43 +1837,26 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
       idempotencyKey: 'idem-chat-1',
     }).catch(() => crashErr)
 
-    await waitUntil(() => preSideEffectCheck.task && preSideEffectCheck.chat)
-    assert.ok(taskRunId && chatRunId)
+    await waitUntil(() => preSideEffectCheck.chat)
+    assert.ok(chatRunId)
     db1.close()
 
     // Phase 2: Fresh host instance opens the same SQLite DB after restart.
     const db2 = openCoordinationDb({ home })
-    let restartedTaskCalls = 0
     let restartedSendCalls = 0
     const runs2 = createRunCoordinator(makeApiRt(db2, {
-      startTask: async () => { restartedTaskCalls += 1; return { id: 't-dup', sessionId: 's-dup' } },
+      startTask: async () => { throw new Error('retired') },
       sendUser: async () => { restartedSendCalls += 1 },
     }), authStub)
 
     try {
-      // Both crashed Runs remain queryable (never 404) and reconcile cleanly to stopped(api/host-restarted).
-      const fetchedTask = runs2.getRunForPrincipal(taskRunId, principal)
-      assert.equal(fetchedTask.ok, true)
-      assert.equal(fetchedTask.run.status, 'stopped')
-      assert.equal(fetchedTask.run.error?.code, 'api/host-restarted')
-
+      // Crashed Run remains queryable (never 404) and reconciles cleanly to stopped(api/host-restarted).
       const fetchedChat = runs2.getRunForPrincipal(chatRunId, principal)
       assert.equal(fetchedChat.ok, true)
       assert.equal(fetchedChat.run.status, 'stopped')
       assert.equal(fetchedChat.run.error?.code, 'api/host-restarted')
 
       // Retrying with the same Idempotency-Key replays the persisted Run with ZERO duplicate side effects!
-      const replayTask = await runs2.startBotRun({
-        principal,
-        bot,
-        mode: 'task',
-        text: 'Deploy build #42',
-        idempotencyKey: 'idem-task-1',
-      })
-      assert.equal(replayTask.replayed, true)
-      assert.equal(replayTask.run.runId, taskRunId)
-      assert.equal(restartedTaskCalls, 0)
-
       const replayChat = await runs2.startBotRun({
         principal,
         bot,
@@ -1897,13 +1873,13 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
         () => runs2.startBotRun({
           principal,
           bot,
-          mode: 'task',
-          text: 'Deploy DIFFERENT build #99',
-          idempotencyKey: 'idem-task-1',
+          mode: 'chat',
+          text: 'Send DIFFERENT invoice #99',
+          idempotencyKey: 'idem-chat-1',
         }),
         err => err?.status === 409 && err?.code === 'api/idempotency-conflict',
       )
-      assert.equal(restartedTaskCalls, 0)
+      assert.equal(restartedSendCalls, 0)
     } finally {
       runs2.dispose()
       db2.close()
