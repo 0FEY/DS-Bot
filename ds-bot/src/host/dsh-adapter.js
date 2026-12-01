@@ -734,9 +734,11 @@ export function install(rt) {
   }
 
   // Single coordination scheduler pump with merged filter state, anti-livelock deferral,
-  // and bounded self-driving retries so deferred/session_busy works never stall (#2694).
+  // bounded self-driving retries (#2694), and a level-triggered runtime reconciler (#2808)
+  // so starved waits, missing ready tokens, or stale claims can never stall indefinitely.
   const SCHEDULER_RETRY_INITIAL_MS = 2_000
   const SCHEDULER_RETRY_MAX_MS = 10_000
+  const SCHEDULER_RECONCILE_INTERVAL_MS = 10_000
   let disposed = false
   let pumping = null
   let pendingPumpAll = false
@@ -747,6 +749,8 @@ export function install(rt) {
   /** @type {ReturnType<typeof setTimeout> | null} */
   let retryTimer = null
   let retryDelayMs = SCHEDULER_RETRY_INITIAL_MS
+  /** @type {ReturnType<typeof setInterval> | null} */
+  let reconcileTimer = null
   const idleWatchers = new Set()
   const isStopped = db => disposed || !db || db.readonly || db.isClosed()
 
@@ -754,6 +758,13 @@ export function install(rt) {
     if (retryTimer !== null) {
       clearTimeout(retryTimer)
       retryTimer = null
+    }
+  }
+
+  const clearReconcileTimer = () => {
+    if (reconcileTimer !== null) {
+      clearInterval(reconcileTimer)
+      reconcileTimer = null
     }
   }
 
@@ -850,6 +861,55 @@ export function install(rt) {
       void kickScheduler()
     }, delay)
     retryTimer.unref?.()
+  }
+
+  // Level-triggered runtime reconciler: scans SQLite directly for invariants that
+  // edge-triggered events can miss (stale required waits on active works, missing ready
+  // rows, unblocked unread inbox items, and stale in-memory activeClaims) and pumps the
+  // scheduler whenever work is healed or still ready (#2808).
+  const reconcileScheduler = ({ reason = 'runtime_reconcile', kick = true } = {}) => {
+    if (disposed || rt.readOnly?.() !== undefined) return { swept: 0, kicked: false }
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (isStopped(coordDb)) return { swept: 0, kicked: false }
+    collectBusySessions()
+    let healed = { swept: 0, cancelledWaits: 0, archivedCalls: 0, results: [] }
+    if (typeof coordDb.reconcileRuntimeInvariants === 'function') {
+      try {
+        healed = coordDb.reconcileRuntimeInvariants({ reason })
+      } catch (error) {
+        if (!disposed && error?.code !== 'coordination/closed') {
+          rt.warn?.('ds-bot: runtime coordination reconcile failed: %s', error?.message ?? error)
+        }
+        return { swept: 0, kicked: false }
+      }
+    }
+    let hasReady = false
+    try {
+      hasReady = coordDb.peekReady({ limit: 1 }).length > 0
+    } catch {
+      hasReady = false
+    }
+    const shouldKick = kick && (healed.swept > 0 || hasReady)
+    if (shouldKick) {
+      void kickScheduler()
+    }
+    return { ...healed, hasReady, kicked: shouldKick }
+  }
+
+  const ensureReconcileTimer = () => {
+    if (disposed || reconcileTimer !== null || rt.readOnly?.() !== undefined) return
+    const configured = rt.schedulerReconcileIntervalMs
+    if (configured === 0) return
+    const intervalMs = Math.max(50, Number(configured) || SCHEDULER_RECONCILE_INTERVAL_MS)
+    reconcileTimer = setInterval(() => {
+      if (disposed) {
+        clearReconcileTimer()
+        return
+      }
+      if (pumping !== null) return
+      reconcileScheduler({ reason: 'periodic_reconcile' })
+    }, intervalMs)
+    reconcileTimer.unref?.()
   }
 
   const markBatchPairExchangesDelivered = (work, unreadMessages, sessionId) => {
@@ -1150,6 +1210,7 @@ export function install(rt) {
     if (disposed || rt.readOnly?.() !== undefined) return Promise.resolve()
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (isStopped(coordDb)) return Promise.resolve()
+    ensureReconcileTimer()
 
     if (typeof workId === 'string' && workId !== '') pendingWorkIds.add(workId)
     else if (typeof botId === 'string' && botId !== '') pendingBotIds.add(botId)
@@ -1249,6 +1310,7 @@ export function install(rt) {
     if (!coordDb || coordDb.readonly || coordDb.isClosed()) return
     const sessionId = event?.sessionId
     if (typeof sessionId !== 'string' || sessionId === '') return
+    ensureReconcileTimer()
 
     if (event.type === 'turn/user-message') {
       const src = event.source
@@ -1607,12 +1669,18 @@ export function install(rt) {
       if (isStopped(coordDb)) return { adopted: false, woken: false }
       const rechecked = await queryDeliveryStatus(sessionId, { idempotencyKey: key })
       if (isStopped(coordDb)) return { adopted: false, woken: false }
-      if (rechecked?.consumed === true || rechecked?.status === 'running' || rechecked?.status === 'queued' || rechecked?.status === 'completed') {
+      // Live agent is idle and the parked message is no longer in `agent.inbox`:
+      // if cold log inspection still reports `queued`, re-adopting it into `activeClaims`
+      // would deadlock the work forever; requeue it cleanly as `not_found` instead (#2808).
+      const effectiveStatus = rechecked?.status === 'queued' && agent.status !== 'running'
+        ? { ...rechecked, status: 'not_found' }
+        : rechecked
+      if (effectiveStatus?.consumed === true || effectiveStatus?.status === 'running' || effectiveStatus?.status === 'completed') {
         markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
       }
       const reconciled = coordDb.reconcileDeliveryStatus({
         workId: work.workId,
-        deliveryStatus: rechecked,
+        deliveryStatus: effectiveStatus,
         autoSettle: true,
       })
       if (reconciled.action === 'adopt_live') {
@@ -1696,6 +1764,7 @@ export function install(rt) {
   ctx.effect?.(() => () => {
     disposed = true
     clearRetryTimer()
+    clearReconcileTimer()
     idleWatchers.clear()
     activeClaims.clear()
     activeWorkClaims.clear()
@@ -1816,6 +1885,7 @@ export function install(rt) {
   Object.assign(rt, {
     dshCapabilities,
     kickScheduler,
+    reconcileScheduler,
     isPendingAttachWork: workId => pendingAttachWorks.has(workId),
     dispatchNote,
     moveSilentNotes,
