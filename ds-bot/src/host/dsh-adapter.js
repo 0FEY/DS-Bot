@@ -532,6 +532,12 @@ export function install(rt) {
     }
   }
 
+  function foregroundNoteCutoff(work) {
+    if (work?.kind !== 'foreground') return
+    const cutoff = rt.botOf?.(work.botId)?.retiredForegroundNotes
+    if (cutoff?.workId === work.workId) return cutoff.throughSeq
+  }
+
   // D1 fallback + D4 fallback pre-step hook (never marks SQLite notes read in pre-step; waits for user/message).
   ctx.on('agent/pre-step', async ({ agent, step, messages, signal }, next) => {
     const id = agent?.id ?? agent?.session?.id
@@ -561,7 +567,7 @@ export function install(rt) {
     if (noteWorks.length === 0) return decision
     const unreadNotes = []
     for (const w of noteWorks) {
-      for (const m of coordDb.listInbox(w.workId, { unreadOnly: true })) {
+      for (const m of coordDb.listInbox(w.workId, { unreadOnly: true, afterSeq: foregroundNoteCutoff(w) })) {
         if (m.kind === 'note') unreadNotes.push({ workId: w.workId, note: m })
       }
     }
@@ -605,30 +611,32 @@ export function install(rt) {
     const idempotencyKey = opts.idempotencyKey ?? opts.dedupKey ?? msgSpec?.source?.idempotencyKey ?? msgSpec?.source?.exchangeId ?? `note_${randomUUID()}`
     let workId = opts.workId
     let sessionId = opts.sessionId
+    let work = workId && coordDb && !coordDb.isClosed() ? coordDb.getWork(workId) : undefined
     if (!workId && coordDb && !coordDb.isClosed()) {
       if (typeof target === 'string' && target !== '') {
         const byId = coordDb.getWork(target)
         const byAddr = byId ?? coordDb.getWorkByLogicalAddress(target)
         const bySess = byAddr ?? coordDb.getWorkBySessionId(target)
-        workId = bySess?.workId
-        sessionId ??= bySess?.sessionId
+        work = bySess
+        workId = work?.workId
         if (!workId && !coordDb.readonly) {
           const fgBotId = target.startsWith('fg:') ? target.slice(3)
             : (target.startsWith('foreground:') ? target.slice('foreground:'.length) : undefined)
           const fgBot = fgBotId ? rt.botOf?.(fgBotId) : undefined
           if (fgBot !== undefined) {
-            const ensured = coordDb.ensureForegroundWork({
+            work = coordDb.ensureForegroundWork({
               botId: fgBot.id,
               sessionId: sessionId ?? rt.chatOf?.(fgBot.id) ?? fgBot.sessionId ?? null,
               privacyScoped: fgBot.private === true,
               visibility: fgBot.private === true ? 'private' : 'private',
             }).work
-            workId = ensured.workId
-            sessionId ??= ensured.sessionId
+            workId = work.workId
           }
         }
       }
     }
+    const cutoff = foregroundNoteCutoff(work)
+    sessionId ??= (cutoff !== undefined ? rt.chatOf?.(work.botId) : undefined) ?? (opts.workId ? undefined : work?.sessionId)
     if (!sessionId && typeof target === 'string') {
       sessionId = rt.resolveLogicalSession?.(target) ?? target
     }
@@ -657,7 +665,7 @@ export function install(rt) {
     if (sessionId) {
       const liveAgent = ctx.get?.('agents')?.get?.(sessionId)
       const agent = liveAgent ?? (dshCapabilities().zeroWakeNote ? await rt.resolveAgent?.(sessionId).catch(() => undefined) : undefined)
-      if (agent && typeof agent.appendNote === 'function') {
+      if (agent && typeof agent.appendNote === 'function' && !(noteSeq <= foregroundNoteCutoff(work))) {
         const baseMsg = typeof msgSpec === 'string'
           ? createUserMessage({
               content: [{ type: 'text', text: msgSpec }],
@@ -1408,7 +1416,9 @@ export function install(rt) {
       const caps = dshCapabilities(agent)
 
       if (notes.length > 0 && caps.zeroWakeNote && typeof agent.appendNote === 'function') {
+        const cutoff = foregroundNoteCutoff(work)
         for (const note of notes) {
+          if (note.seq <= cutoff) continue
           const text = note.payload?.renderedText ?? note.bodyPreview ?? ''
           if (text === '') continue
           const noteKey = note.dshIdempotencyKey ?? note.dedupKey ?? `coord-note:${work.workId}:${note.seq}`
@@ -2652,16 +2662,24 @@ export function install(rt) {
     } catch { /* best-effort */ }
   }
 
-  function resetForegroundNotes(botId, freshId) {
+  function captureForegroundNotes(botId) {
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
-    if (!coordDb || coordDb.readonly || coordDb.isClosed()) return
+    if (!coordDb || coordDb.isClosed()) return
     const work = coordDb.getForegroundWork(botId)
     if (work === undefined) return
+    const latest = coordDb.listInbox(work.workId, { unreadOnly: true, limit: Infinity }).findLast(row => row.kind === 'note')?.seq
+    return { workId: work.workId, throughSeq: Math.max(latest ?? 0, foregroundNoteCutoff(work) ?? 0) }
+  }
+
+  function retireForegroundNotes({ workId, throughSeq }, freshId) {
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (!coordDb || coordDb.readonly || coordDb.isClosed() || coordDb.getWork(workId) === undefined) return
     coordDb.transaction(() => {
-      for (const note of coordDb.listInbox(work.workId, { unreadOnly: true, limit: Infinity })) {
-        if (note.kind === 'note') coordDb.ackInboxSeq(work.workId, note.seq)
+      for (const note of coordDb.listInbox(workId, { unreadOnly: true, limit: Infinity })) {
+        if (note.seq > throughSeq) break
+        if (note.kind === 'note') coordDb.ackInboxSeq(workId, note.seq)
       }
-      coordDb.rebindSession(work.workId, freshId)
+      coordDb.rebindSession(workId, freshId)
     })
   }
 
@@ -2677,7 +2695,8 @@ export function install(rt) {
     },
     dispatchNote,
     moveSilentNotes,
-    resetForegroundNotes,
+    captureForegroundNotes,
+    retireForegroundNotes,
     queryDeliveryStatus,
     readSessionEvidence,
     registerPromptGate,

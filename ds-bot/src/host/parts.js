@@ -3774,9 +3774,11 @@ export function install(rt) {
       ...(persistedNote ? { hasNote: true } : noteBody !== undefined ? { note: noteBody } : {}),
     }
     const segment = { sessionId: agent.id, endedAt: Date.now(), ...(tokens !== undefined ? { tokens } : {}), ...noted }
-    if (job.contentBlocked && bot !== undefined && room === undefined && rt.chatOf(bot.id) === agent.id) {
-      rt.resetForegroundNotes?.(bot.id, freshId)
-    }
+    const foregroundRecovery = job.contentBlocked && bot !== undefined && room === undefined && rt.chatOf(bot.id) === agent.id
+    const previousNotes = foregroundRecovery ? bot.retiredForegroundNotes : undefined
+    // The cutoff is saved with the new part before SQLite acknowledges any notes.
+    const retiredNotes = foregroundRecovery ? rt.captureForegroundNotes?.(bot.id) : undefined
+    if (retiredNotes !== undefined) bot.retiredForegroundNotes = retiredNotes
     if (bot === undefined) {
       ;(room.parts ??= []).push(segment)
       room.sessionId = freshId
@@ -3837,7 +3839,24 @@ export function install(rt) {
         ...(job.resumeOrigin !== undefined ? { resumeOrigin: job.resumeOrigin } : {}),
       }
     }
-    await rt.save()
+    try {
+      await rt.save({ required: foregroundRecovery })
+    } catch (error) {
+      if (foregroundRecovery && rt.botOf(bot.id) === bot && rt.chatOf(bot.id) === freshId) {
+        bot.sessionId = agent.id
+        bot.segments = bot.segments.filter(item => item !== segment)
+        if (previousNotes === undefined) delete bot.retiredForegroundNotes
+        else bot.retiredForegroundNotes = previousNotes
+      }
+      throw error
+    }
+    if (retiredNotes !== undefined) {
+      try {
+        rt.retireForegroundNotes?.(retiredNotes, freshId)
+      } catch (error) {
+        rt.warn('ds-bot: previous notes for %s were not retired: %s', name, error)
+      }
+    }
     // A model the user picked until now went to the earlier part, which was still the
     // Bot's; from here on a change goes to the fresh one.
     const now = bot === undefined ? undefined : await freshRoute(bot, session, freshId, intended)
