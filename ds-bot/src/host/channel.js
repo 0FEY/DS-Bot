@@ -8,7 +8,7 @@ import { handoffReply, questionReply, viewReply } from './parts.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 import { validateViewAnswer } from 'deep-view/core'
 import { validateOnePasswordConfig } from './secret-providers/onepassword.js'
-import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, ROUTE } from './constants.js'
+import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS, ROUTE } from './constants.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
 
@@ -602,6 +602,42 @@ export function install(rt) {
       if (sizes.length === 0) delete state.prefs.memoryLimits
       else state.prefs.memoryLimits = { ...state.prefs.memoryLimits, ...Object.fromEntries(sizes) }
     }
+    if (body.usageModelColors !== undefined) {
+      if (body.usageModelColors === null) {
+        delete state.prefs.usageModelColors
+      } else if (typeof body.usageModelColors === 'object' && !Array.isArray(body.usageModelColors)) {
+        const allowedInks = new Set([...COLORS, ...EXTRA_COLORS])
+        const existing = state.prefs.usageModelColors && typeof state.prefs.usageModelColors === 'object' && !Array.isArray(state.prefs.usageModelColors)
+          ? state.prefs.usageModelColors
+          : null
+        const next = Object.create(null)
+        if (existing) {
+          for (const [k, v] of Object.entries(existing)) {
+            if (k && k.length <= 256 && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') next[k] = v
+          }
+        }
+        for (const [key, value] of Object.entries(body.usageModelColors)) {
+          if (!key || key.length > 256 || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+            throw invalid('Invalid model color key')
+          }
+          if (value === null || value === '') {
+            delete next[key]
+          } else if (typeof value === 'string' && (allowedInks.has(value) || /^#[0-9a-f]{6}$/i.test(value))) {
+            next[key] = value
+          } else {
+            throw invalid('Model color must be a known ink or #rrggbb color')
+          }
+        }
+        const entries = Object.entries(next)
+        if (entries.length > MAX_USAGE_MODEL_COLORS) {
+          throw invalid(`At most ${MAX_USAGE_MODEL_COLORS} custom model colors can be saved`)
+        }
+        if (entries.length === 0) delete state.prefs.usageModelColors
+        else state.prefs.usageModelColors = Object.fromEntries(entries)
+      } else {
+        throw invalid('Model colors must be an object')
+      }
+    }
     let secretShellModeChanged = false
     let secretProvidersChanged = false
     if (body.secretShellMode !== undefined) {
@@ -765,7 +801,7 @@ export function install(rt) {
         }
         case 'earlier':
           await rt.load()
-          return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined))
+          return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined, body.deliverables === true))
         case 'session-mentions': {
           const { sessionId, seqs } = body
           if (typeof sessionId !== 'string' || !/^[\w-]{1,128}$/.test(sessionId)
@@ -1195,12 +1231,14 @@ export function install(rt) {
         case 'avatar':
         case 'room-chat':
         case 'file-download':
-        case 'markdown-image':
         case 'usage-summary':
         case 'memory-edit':
         case 'memory-add':
           await rt.load()
           return ok(await rt.mobileEndpoint(endpoint, body))
+        case 'markdown-image':
+          await rt.load()
+          return ok(await rt.mobileEndpoint(endpoint, body, { allowAgentArtifacts: !remote }))
         case 'image':
           if (remote && body?.parent != null && String(body.parent).trim() !== '') {
             return fail('Session logs are read on the computer', 'bot/refused')
@@ -1707,6 +1745,7 @@ export function install(rt) {
     forgetOwnerPrompt(agent.id, message.source.rpcId)
   })
   ctx.on('agent/disposed', ({ agent }) => ownerPrompts.delete(agent.id))
+  rt.onSessionReleased?.((id) => ownerPrompts.delete(id))
 
   // How a user message reaches a Session: a Bot id, a group chat's id, or an earlier
   // part of either resolves to its current part. `content` is the prompt blocks DSH
@@ -1792,22 +1831,28 @@ export function install(rt) {
     }
     let accepted = false
     try {
+      const sendPrompt = async (modeToUse) => {
+        try {
+          await ctx.sessionController.prompt({
+            requestId,
+            sessionId,
+            mode: modeToUse,
+            content: blocks,
+          }, AbortSignal.timeout(30_000))
+        } catch (error) {
+          if (rt.isCorruptSessionError?.(error)) {
+            throw await rt.decorateCorruptSessionError(sessionId, error)
+          }
+          throw error
+        }
+      }
       try {
-        await ctx.sessionController.prompt({
-          requestId,
-          sessionId,
-          mode: promptMode,
-          content: blocks,
-        }, AbortSignal.timeout(30_000))
+        await sendPrompt(promptMode)
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        await ctx.sessionController.prompt({
-          requestId,
-          sessionId,
-          mode: 'queue',
-          content: blocks,
-        }, AbortSignal.timeout(30_000))
+        await sendPrompt('queue')
       }
+      rt.clearCorruptSession?.(sessionId)
       accepted = true
       rt.noteSendPrompted?.(sessionId, requestId)
       return { sessionId, alreadyAdmitted: false, durable: false }

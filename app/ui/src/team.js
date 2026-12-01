@@ -30,6 +30,7 @@ import {
 } from '../../../ds-bot/src/client/team-core/index.js'
 import { currentPart } from '../../../ds-bot/src/client/text.js'
 import { registry } from '../../../ds-bot/src/client/themes.js'
+import { activityTime, mergeActivityTime } from '../../../ds-bot/src/shared/conversation-order.js'
 import { openFeed } from './api.js'
 import { createDesktopAccountBridge, publishDesktopAccountState, subscribeDesktopAccountState } from './deepseek-account.js'
 
@@ -189,8 +190,8 @@ export function createTeam() {
     if (ids.length === 0) return undefined
     const list = sessions.getSnapshot().byId
     return [...ids].sort((a, b) => {
-      const diff = (list[b]?.updatedAt ?? 0) - (list[a]?.updatedAt ?? 0)
-      return diff !== 0 ? diff : ids.indexOf(b) - ids.indexOf(a)
+      const diff = activityTime(list[b]?.updatedAt) - activityTime(list[a]?.updatedAt)
+      return diff || ids.indexOf(b) - ids.indexOf(a)
     })[0]
   }
 
@@ -213,7 +214,7 @@ export function createTeam() {
             id: item.id,
             title: item.title || prev.title || '',
             displayTitle: item.title || prev.displayTitle || '',
-            updatedAt: Math.max(prev.updatedAt ?? 0, item.updatedAt ?? 0),
+            updatedAt: mergeActivityTime(prev.updatedAt, item.updatedAt),
             running: item.running === true,
             blank: item.blank === true,
             ...(item.workspaceId ? { workspaceId: item.workspaceId } : {}),
