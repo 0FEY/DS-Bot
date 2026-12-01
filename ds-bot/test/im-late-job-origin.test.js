@@ -893,3 +893,91 @@ test('reply origin: #2033 a member session late notice keeps failing closed for 
   await s.flush()
   assert.deepEqual(s.fake.sent.filter(entry => entry.text.includes('member private output')), [])
 })
+
+const progressJobNotice = (jobId, output = 'still compiling') => ({
+  source: { kind: 'tool-jobs', form: 'notice', summary: `bash sleep …`, progress: true },
+  content: [{ type: 'text', text: `background job ${jobId} (bash: sleep) is still running. Output since your last read:\n${output}` }],
+})
+
+// A non-terminal progress notice emitted by steer's detachAfter (source.progress: true)
+// in a later turn must route back to the originating IM chat AND retain the job's launch
+// record so the eventual terminal completion notice still reaches IM.
+test('reply origin: #2033 non-terminal shell progress notices retain launch origin until terminal completion', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedConn(s)
+
+  await dm(s, 'u1', 'Start a long build')
+  s.imTurn('a', 1)
+  s.emitEvent('a', 'job/registered', { jobId: 'bash-steer-late', owner: 'a' })
+  reply(s, 'Build started.')
+  endTurn(s, 1)
+  await s.flush()
+
+  // Turn 2: non-terminal progress update arrives in its own turn.
+  noticeTurn(s, progressJobNotice('bash-steer-late', '50% built'), 2, { text: 'Still building (50%).' })
+  await s.flush()
+
+  // Turn 3: actual terminal completion arrives in a subsequent turn.
+  noticeTurn(s, jobNotice('bash-steer-late'), 3, { text: 'Build succeeded.' })
+  await s.flush()
+
+  // Turn 4: terminal completion consumed the record; any replay fails closed.
+  noticeTurn(s, jobNotice('bash-steer-late'), 4, { text: 'Duplicate terminal reply.' })
+  await s.flush()
+
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [
+    ['dm-u1', 'Build started.'],
+    ['dm-u1', 'Still building (50%).'],
+    ['dm-u1', 'Build succeeded.'],
+  ])
+})
+
+// A same-turn non-terminal progress notice (during the launching IM turn before turn/end)
+// must not consume turnWork.jobs, so the job still migrates at turn/end for late completion.
+test('reply origin: #2033 same-turn shell progress notice still migrates job origin for late completion', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedConn(s)
+
+  await dm(s, 'u1', 'Run a long build')
+  s.imTurn('a', 1)
+  s.emitEvent('a', 'job/registered', { jobId: 'bash-steer-same', owner: 'a' })
+  s.emitEvent('a', 'user/message', progressJobNotice('bash-steer-same', '20% built'))
+  reply(s, 'Detached and still running.')
+  endTurn(s, 1)
+  await s.flush()
+
+  // Turn 2: actual terminal completion arrives after turn 1 ended.
+  noticeTurn(s, jobNotice('bash-steer-same'), 2, { text: 'Final build output ready.' })
+  await s.flush()
+
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [
+    ['dm-u1', 'Detached and still running.'],
+    ['dm-u1', 'Final build output ready.'],
+  ])
+})
+
+// Security check: a non-IM-launched job emitting a progress notice during an IM turn
+// still has no launch record and must fail closed.
+test('reply origin: #2033 non-IM job progress notice in an IM turn still fails closed', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedConn(s)
+
+  // Launch job during a Desktop (non-IM) turn.
+  s.emitEvent('a', 'turn/start', { turn: 1 })
+  s.emitEvent('a', 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'private desktop build' }] })
+  s.emitEvent('a', 'job/registered', { jobId: 'bash-desktop-prog', owner: 'a' })
+  endTurn(s, 1)
+
+  // IM turn receives the desktop job's progress notice -> must drop origin.
+  await dm(s, 'u1', 'status?')
+  s.imTurn('a', 2)
+  s.emitEvent('a', 'user/message', progressJobNotice('bash-desktop-prog', 'secret desktop build log'))
+  reply(s, 'leaked desktop progress')
+  endTurn(s, 2)
+  await s.flush()
+
+  assert.deepEqual(s.fake.sent, [])
+})

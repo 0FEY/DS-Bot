@@ -2558,16 +2558,19 @@ export function install(rt) {
   const forgetLaunchOrigin = (kind, id) => launchOrigins.delete(`${kind}:${id}`)
   // The job or child a settlement notice names: `tool-jobs` notices lead with
   // `background job <jobId>` (the truncated fallback carries no id), subagent
-  // notices name the child as their sender.
+  // notices name the child as their sender. Non-terminal progress notices
+  // emitted by steer's `detachAfter` set `source.progress === true` while the
+  // job is still running, so IM routing retains the job's launch record until
+  // the terminal completion notice arrives.
   const noticeIdentity = (message) => {
     const source = message?.source
     if (source?.kind === 'tool-jobs') {
       const text = message.content?.[0]?.text
       const id = typeof text === 'string' ? /^background job (\S+)(?=\s|$)/.exec(text)?.[1] : undefined
-      return { kind: 'job', id }
+      return { kind: 'job', id, progress: source.progress === true }
     }
-    if (source?.kind === 'subagent-settled') return { kind: 'child', id: source.senderSessionId }
-    return { kind: undefined, id: undefined }
+    if (source?.kind === 'subagent-settled') return { kind: 'child', id: source.senderSessionId, progress: false }
+    return { kind: undefined, id: undefined, progress: false }
   }
   const ownsNotice = (sessionId, message) => {
     if (rt.groupOwners.has(sessionId)) return false
@@ -2577,14 +2580,16 @@ export function install(rt) {
         : undefined
     return sameImOrigin(launch, origins.get(sessionId)) && originOf(sessionId) !== undefined
   }
-  // Every settlement notice is one-shot: the first one that names a launch consumes
-  // its same-turn ownership whether the turn can claim it or not. A continuable
-  // subagent resumed afterwards — by any chat or by non-IM input, which the parent
-  // Session never records — must never inherit the first launch's chat for the work
-  // that resume gave it, and nothing may migrate a spent launch past turn/end.
+  // Every terminal settlement notice is one-shot: the first one that names a
+  // launch consumes its same-turn ownership whether the turn can claim it or
+  // not. Non-terminal job progress notices (`progress: true`) leave the job's
+  // record intact until the terminal notice arrives. A continuable subagent
+  // resumed afterwards — by any chat or by non-IM input, which the parent
+  // Session never records — must never inherit the first launch's chat for the
+  // work that resume gave it, and nothing may migrate a spent launch past turn/end.
   const consumeNoticeLaunch = (sessionId, message) => {
-    const { kind, id } = noticeIdentity(message)
-    if (id === undefined) return
+    const { kind, id, progress } = noticeIdentity(message)
+    if (id === undefined || progress) return
     const work = turnWork.get(sessionId)
     if (work === undefined) return
     if (kind === 'job') work.jobs.delete(id)
@@ -2651,11 +2656,11 @@ export function install(rt) {
   // inside this turn, and a later settlement is a different notice with no
   // recorded launch basis, which must fail closed.
   const restoreLateNoticeOrigin = (sessionId, message) => {
-    const { kind, id } = noticeIdentity(message)
+    const { kind, id, progress } = noticeIdentity(message)
     if (id === undefined) return false
     const key = `${kind}:${id}`
     const record = launchOrigins.get(key)
-    launchOrigins.delete(key)
+    if (!progress) launchOrigins.delete(key)
     if (record === undefined || record.sessionId !== sessionId || rt.groupOwners.has(sessionId)) return false
     const roomId = rt.roomOf(sessionId)?.id
     restoreSavedOrigin(sessionId, record.origin, { roomId, requireBinding: true, dropWhenUnsaved: true })
