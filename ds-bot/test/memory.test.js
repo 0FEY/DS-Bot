@@ -1471,6 +1471,27 @@ async function reviewed(call) {
   throw new Error('the memory review did not finish')
 }
 
+for (const [label, message, saved, expectedCalls] of [
+  ['skips a recorded content block', undefined, 'INPUT_CONTENT_BLOCKED', 0],
+  ['skips a content block whose saved failure was cleared on recovery', '400: {"code":"data_inspection_failed"}', undefined, 0],
+  ['runs after an ordinary 400', '400: {"code":"invalid_request_error"}', 'INVALID_REQUEST', 1],
+]) {
+  test(`memory review ${label}`, async t => {
+    const history = { b2: message === undefined ? ownChat : [...ownChat, {
+      event: { seq: 12, type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'INVALID_REQUEST', message } } } },
+    }] }
+    const { ctx, rt, call, requests, stop } = start({
+      history, replies: [JSON.stringify({ changes: [] })], config: { memoryReviewDelayMs: 0 },
+    })
+    t.after(() => stop())
+    await call('state', {})
+    if (saved !== undefined) rt.botOf('b2').failures = { b2: { turn: 1, code: saved } }
+    ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+    await reviewed(call)
+    assert.equal(requests.length, expectedCalls)
+  })
+}
+
 test('when a turn ends, the memory review keeps what the user said, through the same rules', async (t) => {
   const history = {
     b2: [
