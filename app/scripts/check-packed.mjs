@@ -13,7 +13,37 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { crc32 } from 'node:zlib'
 import { hostExecutable } from '../src/host-process.mjs'
-import { mockKeychainArgs } from '../src/legacy.mjs'
+import { APP_ID, mockKeychainArgs } from '../src/legacy.mjs'
+import { collectMacAppExecutables, deriveMachOUuid, formatUuid, readMachOUuids } from './macho-uuid.mjs'
+
+const EXPECTED_MAC_HELPER_SUFFIXES = [' Helper', ' Helper (GPU)', ' Helper (Plugin)', ' Helper (Renderer)']
+
+function verifyMacMachOUuids(executablePath) {
+  const productFilename = basename(executablePath)
+  const appPath = resolve(executablePath, '..', '..', '..')
+  const targets = collectMacAppExecutables(appPath, productFilename)
+  const foundIds = new Set(targets.map(target => target.binaryId))
+  const expectedIds = [
+    `Contents/MacOS/${productFilename}`,
+    ...EXPECTED_MAC_HELPER_SUFFIXES.map(suffix => `Contents/Frameworks/${productFilename}${suffix}.app/Contents/MacOS/${productFilename}${suffix}`),
+  ]
+  const missingHelpers = expectedIds.filter(id => !foundIds.has(id))
+  if (missingHelpers.length > 0) {
+    throw new Error(`missing expected macOS executables: ${missingHelpers.join(', ')}`)
+  }
+  const verified = []
+  for (const { filePath, binaryId } of targets) {
+    const slices = readMachOUuids(readFileSync(filePath))
+    for (const slice of slices) {
+      const expected = formatUuid(deriveMachOUuid({ appId: APP_ID, binaryId, cpuType: slice.cpuType, cpuSubType: slice.cpuSubType }))
+      if (slice.uuidString !== expected) {
+        throw new Error(`${binaryId} LC_UUID is ${slice.uuidString}, expected ${expected}`)
+      }
+      verified.push(`${binaryId}=${slice.uuidString}`)
+    }
+  }
+  return verified
+}
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const [given, shotFile] = process.argv.slice(2)
@@ -62,6 +92,15 @@ if (!existsSync(executable)) {
   if (missing.length > 0) {
     console.error(`check-packed: FAILED: missing from ${resources}:\n  ${missing.join('\n  ')}`)
     process.exit(1)
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const verified = verifyMacMachOUuids(executable)
+      console.log(`check-packed: macOS LC_UUID verified on ${String(verified.length)} slice(s) (${verified.join(', ')})`)
+    } catch (error) {
+      console.error(`check-packed: FAILED: ${error instanceof Error ? error.message : String(error)}`)
+      process.exit(1)
+    }
   }
 }
 

@@ -1,4 +1,4 @@
-// The system tray: the way back to a hidden window and the one ordinary way out.
+// The system tray: the way back to a hidden window and an explicit Quit entry.
 
 /**
  * @param {{

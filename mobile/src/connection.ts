@@ -200,7 +200,7 @@ export interface TeamState {
   // Per-Bot own-chat tail updates carried on live() for unchanged-revision polls.
   botTails?: Record<string, { lastAt?: number; lastBotAt?: number; latestTurn?: number; preview?: string }>
   exchangeTurns?: Record<string, number[]>
-  prefs?: { theme?: string; accent?: string; layout?: string; width?: number; flatWidth?: number; enterToSend?: boolean; motion?: string; effects?: string }
+  prefs?: { theme?: string; accent?: string; layout?: string; width?: number; flatWidth?: number; enterToSend?: boolean; motion?: string; effects?: string; usageModelColors?: Record<string, string> }
 }
 
 /** A card as the computer keeps it: `view` is the root node of the blueprint. */

@@ -62,6 +62,7 @@ test('detectInstalledApps detects macOS bundles/CLI, Windows programs/JetBrains/
   )
   const wtSpec = buildLaunchSpec(winApps.find(a => a.id === 'windows-terminal'), 'C:\\repo\\src\\a.js', { platform: 'win32', isDirectory: false })
   assert.equal(wtSpec.args[0], '-d')
+  assert.equal(wtSpec.args[1], 'C:\\repo\\src')
   assert.equal(wtSpec.options.shell, false)
 
   // 3. Linux
@@ -137,6 +138,16 @@ test('OpenInAppStore remembers per-directory default apps across reloads and ope
     assert.equal(Object.hasOwn(captured.options.env, leaked), false, `must scrub ${leaked}`)
   }
   assert.equal(readdirSync(dir).some(f => f.endsWith('.tmp')), false, 'atomic store write leaves no leftover .tmp files')
+})
+
+test('OpenInAppStore treats Windows path casing and separators equivalently', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-oia-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'open-in-app-defaults.json')
+  const store = new OpenInAppStore(file, { platform: 'win32' })
+
+  store.setDefault('C:\\Work\\Repo\\', 'cursor')
+  assert.equal(new OpenInAppStore(file, { platform: 'win32' }).getDefault('c:/work/repo'), 'cursor')
 })
 
 test('Windows detection resolves bin/*.cmd to native .exe and never spawns .cmd with shell:false', async () => {

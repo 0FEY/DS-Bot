@@ -10,9 +10,13 @@ const STRIPPED_ENV_RE = /^(DS_BOT_|DSBOT_|DSH_|ELECTRON_RUN_AS_NODE$|ACP_BACKEND
 const MAX_STORED_DIR_DEFAULTS = 200
 const WIN_BATCH_RE = /\.(cmd|bat)$/i
 
+function pathForPlatform(platform) {
+  return platform === 'win32' ? win32Path : posixPath
+}
+
 export function withinRoot(inner, outer, platform = process.platform) {
   if (typeof inner !== 'string' || typeof outer !== 'string' || !inner || !outer) return false
-  const sep = platform === 'win32' ? '\\' : '/'
+  const { sep } = pathForPlatform(platform)
   const norm = p => (platform === 'win32' ? p.replace(/\//g, '\\').toLowerCase() : p)
   const a = norm(inner)
   const b = norm(outer)
@@ -52,12 +56,11 @@ function findInPath(names, env = process.env, platform = process.platform, exist
     ? (Object.keys(env).find(k => k.toLowerCase() === 'path') ?? 'PATH')
     : 'PATH'
   const rawPath = env[pathKey] ?? ''
-  const sep = platform === 'win32' ? ';' : ':'
-  const dirs = rawPath.split(sep).map(s => s.trim()).filter(Boolean)
-  const pathJoin = platform === 'win32' ? win32Path.join : posixPath.join
+  const { delimiter, join } = pathForPlatform(platform)
+  const dirs = rawPath.split(delimiter).map(s => s.trim()).filter(Boolean)
   for (const dir of dirs) {
     for (const name of names) {
-      const full = pathJoin(dir, name)
+      const full = join(dir, name)
       try {
         if (existsFn(full)) return full
       } catch { /* unreadable dir */ }
@@ -273,8 +276,7 @@ export function detectInstalledApps({
  * Builds a safe, shell-free `spawn` specification for opening `targetPath` in `app`.
  */
 export function buildLaunchSpec(app, targetPath, { platform = process.platform, isDirectory = true, env = process.env } = {}) {
-  const dirFn = platform === 'win32' ? win32Path.dirname : posixPath.dirname
-  const dirTarget = isDirectory ? targetPath : dirFn(targetPath)
+  const dirTarget = isDirectory ? targetPath : pathForPlatform(platform).dirname(targetPath)
   const cleanEnv = scrubbedLaunchEnv(env)
   const baseOpts = { detached: true, stdio: 'ignore', shell: false, env: cleanEnv }
 
@@ -320,8 +322,7 @@ export function buildLaunchSpec(app, targetPath, { platform = process.platform, 
  * so a residual race requires an actor that already holds write access inside the active workspace.
  */
 export function openInExternalApp(app, targetPath, { platform = process.platform, env = process.env, spawnFn = spawn, statFn = statSync, isDirectory: knownIsDirectory } = {}) {
-  const checkAbs = platform === 'win32' ? win32Path.isAbsolute : posixPath.isAbsolute
-  if (!app || typeof targetPath !== 'string' || !checkAbs(targetPath)) {
+  if (!app || typeof targetPath !== 'string' || !pathForPlatform(platform).isAbsolute(targetPath)) {
     throw new Error('Invalid app or target path')
   }
   if (platform === 'win32' && typeof app.target === 'string' && WIN_BATCH_RE.test(app.target)) {
@@ -354,7 +355,7 @@ export function openInExternalApp(app, targetPath, { platform = process.platform
 
 function normalizeDirKey(dirPath, platform = process.platform) {
   if (typeof dirPath !== 'string' || dirPath.trim() === '') return ''
-  const pathApi = platform === 'win32' ? win32Path : posixPath
+  const pathApi = pathForPlatform(platform)
   const resolved = pathApi.resolve(dirPath)
   const root = pathApi.parse(resolved).root
   const norm = resolved === root ? resolved : resolved.replace(/[\\/]+$/, '')
