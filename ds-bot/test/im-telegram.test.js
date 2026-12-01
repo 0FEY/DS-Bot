@@ -269,6 +269,21 @@ test('send renders HTML, chunks long text, buttons go on the last chunk', async 
   } finally { await api.close() }
 })
 
+test('send and edit preserve query parameters in Telegram HTML links', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const chat = { key: '5' }
+  const message = { text: '[docs](https://example.com/?a=1&b=2)' }
+  await handle.send(chat, message)
+  await handle.edit(chat, 7, message)
+  for (const method of ['sendMessage', 'editMessageText']) {
+    const { params } = api.calls.find(call => call.method === method)
+    assert.equal(params.parse_mode, 'HTML')
+    assert.equal(params.text, '<a href="https://example.com/?a=1&amp;b=2">docs</a>')
+  }
+})
+
 test('a chunk Telegram cannot parse goes again as plain text', async () => {
   const api = await fakeApi()
   try {
