@@ -16,8 +16,9 @@ import { availableParallelism, cpus } from 'node:os'
 import { join } from 'node:path'
 import { openSessions } from './threads.js'
 import { isLocalAgentRoute } from './local-agents/engines.js'
+import { serviceOf } from './services.js'
 
-const LEDGER_VERSION = 6
+const LEDGER_VERSION = 5
 const PAGE_MESSAGES = 2_000
 const PAGE_TIMEOUT_MS = 20_000
 const SCAN_TIMEOUT_MS = 180_000
@@ -159,7 +160,8 @@ function cacheState(mark, asOfSeq, seal) {
     if (seal.ended === true && mark.listed === null) {
       if (seal.revision !== null) {
         if (mark.revision !== null) return mark.revision === seal.revision ? 'hit' : 'miss'
-        return 'backfill'
+        // Legacy v5 ended marks had no watermark or revision; verify once before sealing with a disk revision.
+        return 'miss'
       }
       return 'hit'
     }
@@ -225,59 +227,57 @@ export function sqliteLedger(DatabaseSync, path) {
     db.exec('PRAGMA journal_mode = WAL')
     db.exec('PRAGMA synchronous = NORMAL')
     const version = db.prepare('PRAGMA user_version').get().user_version
-    if (version !== LEDGER_VERSION) {
+    const hasRevisionColumn = () => db.prepare('PRAGMA table_info(marks)').all().some(col => col.name === 'revision')
+    if (version !== LEDGER_VERSION || !hasRevisionColumn()) {
       db.exec('BEGIN IMMEDIATE')
       try {
         const version = db.prepare('PRAGMA user_version').get().user_version
-        if (version !== LEDGER_VERSION) {
-          if (version === 5) {
+        if (version === LEDGER_VERSION) {
+          // Additive upgrade that stays compatible with v5 readers (explicit column lists) so downgrades never drop metered calls.
+          if (!hasRevisionColumn()) db.exec('ALTER TABLE marks ADD COLUMN revision TEXT')
+        } else {
+          if (version === 2 || version === 3 || version === 4) {
             const markCols = db.prepare('PRAGMA table_info(marks)').all().map(col => col.name)
+            if (!markCols.includes('listed')) db.exec('ALTER TABLE marks ADD COLUMN listed INTEGER')
             if (!markCols.includes('revision')) db.exec('ALTER TABLE marks ADD COLUMN revision TEXT')
-            db.exec(`PRAGMA user_version = ${LEDGER_VERSION};`)
+            const cols = db.prepare('PRAGMA table_info(calls)').all().map(col => col.name)
+            if (!cols.includes('calls')) db.exec('ALTER TABLE calls ADD COLUMN calls INTEGER NOT NULL DEFAULT 1')
           } else {
-            if (version === 2 || version === 3 || version === 4) {
-              const markCols = db.prepare('PRAGMA table_info(marks)').all().map(col => col.name)
-              if (!markCols.includes('listed')) db.exec('ALTER TABLE marks ADD COLUMN listed INTEGER')
-              if (!markCols.includes('revision')) db.exec('ALTER TABLE marks ADD COLUMN revision TEXT')
-              const cols = db.prepare('PRAGMA table_info(calls)').all().map(col => col.name)
-              if (!cols.includes('calls')) db.exec('ALTER TABLE calls ADD COLUMN calls INTEGER NOT NULL DEFAULT 1')
-            } else {
-              db.exec(`
-                DROP TABLE IF EXISTS calls;
-                DROP TABLE IF EXISTS call_slots;
-                DROP TABLE IF EXISTS marks;
-                DROP TABLE IF EXISTS owners;
-                DROP TABLE IF EXISTS kinds;
-                CREATE TABLE calls (key TEXT PRIMARY KEY, session TEXT NOT NULL, time INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL, live INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL, calls INTEGER NOT NULL DEFAULT 1);
-                CREATE INDEX calls_session ON calls (session);
-                CREATE TABLE marks (session TEXT PRIMARY KEY, through INTEGER NOT NULL, fold TEXT NOT NULL, sealed INTEGER NOT NULL, listed INTEGER, revision TEXT);
-                CREATE TABLE owners (session TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL);
-                CREATE TABLE kinds (session TEXT PRIMARY KEY, kind TEXT NOT NULL);`)
-            }
-            const add = `
-              INSERT INTO call_slots VALUES (new.session, new.provider, new.model, new.kind, new.time / ${SLOT_MS}, new.input, new.cache_read, new.cache_write, new.output, new.calls)
-              ON CONFLICT (session, provider, model, kind, slot) DO UPDATE SET
-                input = input + excluded.input, cache_read = cache_read + excluded.cache_read,
-                cache_write = cache_write + excluded.cache_write, output = output + excluded.output, calls = calls + excluded.calls;`
-            const remove = (row, from = '') => `
-              UPDATE call_slots SET input = call_slots.input - ${row}.input, cache_read = call_slots.cache_read - ${row}.cache_read,
-                cache_write = call_slots.cache_write - ${row}.cache_write, output = call_slots.output - ${row}.output, calls = call_slots.calls - ${row}.calls
-                ${from} WHERE call_slots.session = ${row}.session AND call_slots.provider = ${row}.provider AND call_slots.model = ${row}.model AND call_slots.kind = ${row}.kind AND slot = ${row}.time / ${SLOT_MS};
-              DELETE FROM call_slots WHERE (session, provider, model, kind, slot) = (SELECT ${row}.session, ${row}.provider, ${row}.model, ${row}.kind, ${row}.time / ${SLOT_MS} ${from}) AND calls <= 0;`
             db.exec(`
-              DROP TRIGGER IF EXISTS calls_insert;
-              DROP TRIGGER IF EXISTS calls_delete;
-              DROP TRIGGER IF EXISTS calls_replace;
+              DROP TABLE IF EXISTS calls;
               DROP TABLE IF EXISTS call_slots;
-              CREATE TABLE call_slots (session TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL, slot INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL, calls INTEGER NOT NULL, PRIMARY KEY (session, provider, model, kind, slot)) WITHOUT ROWID;
-              INSERT INTO call_slots SELECT session, provider, model, kind, time / ${SLOT_MS}, SUM(input), SUM(cache_read), SUM(cache_write), SUM(output), SUM(calls) FROM calls GROUP BY session, provider, model, kind, time / ${SLOT_MS};
-              CREATE TRIGGER calls_insert AFTER INSERT ON calls BEGIN ${add} END;
-              CREATE TRIGGER calls_delete AFTER DELETE ON calls BEGIN ${remove('old')} END;
-              CREATE TRIGGER calls_replace BEFORE INSERT ON calls WHEN EXISTS (SELECT 1 FROM calls WHERE key = new.key) BEGIN
-                ${remove('prev', 'FROM (SELECT * FROM calls WHERE key = new.key) AS prev')}
-              END;
-              PRAGMA user_version = ${LEDGER_VERSION};`)
+              DROP TABLE IF EXISTS marks;
+              DROP TABLE IF EXISTS owners;
+              DROP TABLE IF EXISTS kinds;
+              CREATE TABLE calls (key TEXT PRIMARY KEY, session TEXT NOT NULL, time INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL, live INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL, calls INTEGER NOT NULL DEFAULT 1);
+              CREATE INDEX calls_session ON calls (session);
+              CREATE TABLE marks (session TEXT PRIMARY KEY, through INTEGER NOT NULL, fold TEXT NOT NULL, sealed INTEGER NOT NULL, listed INTEGER, revision TEXT);
+              CREATE TABLE owners (session TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL);
+              CREATE TABLE kinds (session TEXT PRIMARY KEY, kind TEXT NOT NULL);`)
           }
+          const add = `
+            INSERT INTO call_slots VALUES (new.session, new.provider, new.model, new.kind, new.time / ${SLOT_MS}, new.input, new.cache_read, new.cache_write, new.output, new.calls)
+            ON CONFLICT (session, provider, model, kind, slot) DO UPDATE SET
+              input = input + excluded.input, cache_read = cache_read + excluded.cache_read,
+              cache_write = cache_write + excluded.cache_write, output = output + excluded.output, calls = calls + excluded.calls;`
+          const remove = (row, from = '') => `
+            UPDATE call_slots SET input = call_slots.input - ${row}.input, cache_read = call_slots.cache_read - ${row}.cache_read,
+              cache_write = call_slots.cache_write - ${row}.cache_write, output = call_slots.output - ${row}.output, calls = call_slots.calls - ${row}.calls
+              ${from} WHERE call_slots.session = ${row}.session AND call_slots.provider = ${row}.provider AND call_slots.model = ${row}.model AND call_slots.kind = ${row}.kind AND slot = ${row}.time / ${SLOT_MS};
+            DELETE FROM call_slots WHERE (session, provider, model, kind, slot) = (SELECT ${row}.session, ${row}.provider, ${row}.model, ${row}.kind, ${row}.time / ${SLOT_MS} ${from}) AND calls <= 0;`
+          db.exec(`
+            DROP TRIGGER IF EXISTS calls_insert;
+            DROP TRIGGER IF EXISTS calls_delete;
+            DROP TRIGGER IF EXISTS calls_replace;
+            DROP TABLE IF EXISTS call_slots;
+            CREATE TABLE call_slots (session TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL, slot INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL, calls INTEGER NOT NULL, PRIMARY KEY (session, provider, model, kind, slot)) WITHOUT ROWID;
+            INSERT INTO call_slots SELECT session, provider, model, kind, time / ${SLOT_MS}, SUM(input), SUM(cache_read), SUM(cache_write), SUM(output), SUM(calls) FROM calls GROUP BY session, provider, model, kind, time / ${SLOT_MS};
+            CREATE TRIGGER calls_insert AFTER INSERT ON calls BEGIN ${add} END;
+            CREATE TRIGGER calls_delete AFTER DELETE ON calls BEGIN ${remove('old')} END;
+            CREATE TRIGGER calls_replace BEFORE INSERT ON calls WHEN EXISTS (SELECT 1 FROM calls WHERE key = new.key) BEGIN
+              ${remove('prev', 'FROM (SELECT * FROM calls WHERE key = new.key) AS prev')}
+            END;
+            PRAGMA user_version = ${LEDGER_VERSION};`)
         }
         db.exec('COMMIT')
       } catch (error) {
@@ -587,7 +587,7 @@ export function install(rt) {
     corruptRevisions.set(sessionId, revision)
   }
 
-  const serviceOf = name => ctx.get?.(name) ?? ctx[name]
+  const optionalService = name => serviceOf(ctx, name)
   const scanParallel = Math.max(1, Number.isSafeInteger(rt.config?.usageScanParallel) && rt.config.usageScanParallel > 0 ? rt.config.usageScanParallel : DEFAULT_SCAN_PARALLEL)
   const scanTimeoutMs = Number.isSafeInteger(rt.config?.usageScanTimeoutMs) && rt.config.usageScanTimeoutMs > 0 ? rt.config.usageScanTimeoutMs : SCAN_TIMEOUT_MS
   const scanSliceMs = Number.isSafeInteger(rt.config?.usageScanSliceMs) && rt.config.usageScanSliceMs > 0 ? rt.config.usageScanSliceMs : SCAN_SLICE_MS
@@ -639,7 +639,7 @@ export function install(rt) {
       return
     }
 
-    const sessionQuery = serviceOf('sessionQuery')
+    const sessionQuery = optionalService('sessionQuery')
     if (typeof sessionQuery?.observeSession === 'function') {
       const readSignal = AbortSignal.any([signal, AbortSignal.timeout(PAGE_TIMEOUT_MS)])
       const obs = await sessionQuery.observeSession(sessionId, { projectionMode: 'none', signal: readSignal })
@@ -681,7 +681,7 @@ export function install(rt) {
           return
         }
         const allEvents = readEvents()
-        if (through < from || (through === from && revisionChanged)) {
+        if (through < from || revisionChanged) {
           commitFolded(book, sessionId, allEvents, from, through, mark, effectiveSeal, true, enqueue)
           return
         }
@@ -767,10 +767,10 @@ export function install(rt) {
       await rt.load()
       if (disposed || book !== ledger) return
       const signal = AbortSignal.any([AbortSignal.timeout(scanTimeoutMs), abort.signal])
-      const persistence = serviceOf('sessionPersistence')
-      const liveSessions = serviceOf('sessions')
-      const projectionCache = serviceOf('sessionProjectionCache')
-      const projectionRegistry = serviceOf('sessionProjections')
+      const persistence = optionalService('sessionPersistence')
+      const liveSessions = optionalService('sessions')
+      const projectionCache = optionalService('sessionProjectionCache')
+      const projectionRegistry = optionalService('sessionProjections')
       let items = []
       let listSucceeded = false
       let persistedSnapshots = []

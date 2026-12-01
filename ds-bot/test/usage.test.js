@@ -146,7 +146,9 @@ for (const version of [2, 3, 4, 5]) test(`SQLite v${version} backfills slots wit
   const migrated = sqliteLedger(DatabaseSync, path)
   try {
     checkSlots(migrated, db)
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6)
+    // Stay on user_version = 5 with additive `revision` column so downgrades never drop metered calls.
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5)
+    assert.ok(db.prepare('PRAGMA table_info(marks)').all().some(col => col.name === 'revision'))
     assert.equal(migrated.mark('s').through, 1)
     assert.equal(migrated.mark('s').revision, null)
     migrated.add(callRow('live', { time: 2 * HOUR, calls: 4 }))
@@ -1457,4 +1459,142 @@ test('real DSH zstd persistence + sessionQuery contract: incremental revision ca
   assert.deepEqual(observed, ['dsh-s2'])
   assert.equal(totals(v4)['other/chat'], 120 + 340 + 60)
   await run2.ctx.dispose()
+})
+
+test('Cordis-style throwing optional service access falls back to sessionController cleanly', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-usage-cordis-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const base = fakeContext()
+  const strictOptional = new Set(['sessionPersistence', 'sessions', 'sessionProjectionCache', 'sessionProjections', 'sessionQuery'])
+  const ctx = new Proxy(base, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && strictOptional.has(prop)) {
+        throw new Error(`cannot get property "${prop}" without inject`)
+      }
+      if (prop === 'get') {
+        return name => (strictOptional.has(name) ? undefined : target.get?.(name))
+      }
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+  const events = [
+    { ...header('deepseek', 'v4-flash'), seq: 0 },
+    { ...message(1, 0, usage(70, 5), HOUR), seq: 1 },
+  ]
+  base.sessionController = {
+    list: async () => ({
+      items: [{ sessionId: 's-ctrl', updatedAt: 1000, agentAvailable: false, running: false, blank: false }],
+    }),
+    projections: async () => ({ asOfSeq: 1, values: {} }),
+    page: async () => ({ records: events.map(event => ({ event })), hasMore: false }),
+  }
+  const rt = {
+    ctx,
+    home,
+    config: { usageRescanAfterMs: 0 },
+    state: { revision: 1, bots: {}, rooms: {}, agents: {} },
+    load: async () => {},
+    hasLoaded: () => true,
+    readOnly: () => undefined,
+    chatOf: id => id,
+    roomOf: () => undefined,
+    botOf: () => undefined,
+    own: () => undefined,
+    cachedCatalog: () => [],
+    warn: (...args) => assert.fail(`unexpected warn: ${args.join(' ')}`),
+  }
+  installUsage(rt)
+  t.after(() => base.dispose())
+
+  const view = await rt.usageView({ timeZone: 'UTC' })
+  assert.equal(view.scanning, false)
+  assert.equal(totals(view)['other/chat'], 75)
+})
+
+test('replacement log that grows and alters earlier events re-folds cleanly while preserving metered calls', async (t) => {
+  const sessions = {
+    's-grow': {
+      revision: '1:80:400:1000:1000',
+      updatedAt: 1000,
+      events: [
+        header('deepseek', 'v4-flash'),
+        message(1, 0, usage(100, 0), HOUR),
+      ],
+    },
+  }
+  const env = startWithPersistence(undefined, { sessions })
+  t.after(env.stop)
+
+  const before = await env.rt.usageView({ timeZone: 'UTC' })
+  assert.equal(totals(before)['other/chat'], 100)
+
+  // Replace the log at a new revision: longer (seq 0..2), AND seq 1 changed from 100 to 40 tokens.
+  env.observed.length = 0
+  sessions['s-grow'] = {
+    revision: '1:81:600:2000:2000',
+    updatedAt: 2000,
+    events: [
+      header('deepseek', 'v4-flash'),
+      message(1, 0, usage(40, 0), HOUR),
+      message(2, 0, usage(20, 0), HOUR + 1000),
+    ],
+  }
+  const after = await env.rt.usageView({ timeZone: 'UTC' })
+  assert.deepEqual(env.observed, ['s-grow'])
+  assert.equal(totals(after)['other/chat'], 60)
+})
+
+test('legacy v5 ended mark without revision reconciles modified ended log once then seals', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-usage-legacy-ended-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const sessions = {
+    b1: {
+      revision: '1:90:400:1000:1000',
+      updatedAt: 1000,
+      events: [header('deepseek', 'v4-flash'), message(1, 0, usage(10, 0), HOUR)],
+    },
+    's-old-ended': {
+      revision: '1:91:400:1000:1000',
+      updatedAt: 1000,
+      events: [header('deepseek', 'v4-flash'), message(1, 0, usage(100, 0), HOUR)],
+    },
+  }
+  const first = startWithPersistence(home, { sessions })
+  first.rt.state.bots = {
+    b1: { id: 'b1', name: 'Chief', sessionId: 'b1', segments: [{ sessionId: 's-old-ended', endedAt: LONG_AGO }] },
+  }
+  first.rt.botOf = id => first.rt.state.bots[id]
+  await first.rt.usageView({ timeZone: 'UTC' })
+  await first.ctx.dispose()
+
+  // Simulate legacy v5 database (no `revision` column) and an ended log modified before upgrade.
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(join(home, 'usage.sqlite'))
+  db.exec('ALTER TABLE marks DROP COLUMN revision; PRAGMA user_version = 5')
+  db.close()
+  sessions['s-old-ended'] = {
+    revision: '1:92:550:2000:2000',
+    updatedAt: 2000,
+    events: [
+      header('deepseek', 'v4-flash'),
+      message(1, 0, usage(100, 0), HOUR),
+      message(2, 0, usage(150, 0), HOUR + 1000),
+    ],
+  }
+
+  const second = startWithPersistence(home, { sessions })
+  second.rt.state.bots = {
+    b1: { id: 'b1', name: 'Chief', sessionId: 'b1', segments: [{ sessionId: 's-old-ended', endedAt: LONG_AGO }] },
+  }
+  second.rt.botOf = id => second.rt.state.bots[id]
+  const v1 = await second.rt.usageView({ timeZone: 'UTC' })
+  assert.ok(second.observed.includes('s-old-ended'))
+  assert.equal(totals(v1)['Chief/chat'], 10 + 250)
+
+  // Next scan seals on the new revision with 0 reads.
+  second.observed.length = 0
+  const v2 = await second.rt.usageView({ timeZone: 'UTC' })
+  assert.deepEqual(second.observed, [])
+  assert.equal(totals(v2)['Chief/chat'], 10 + 250)
+  await second.ctx.dispose()
 })
