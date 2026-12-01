@@ -1696,8 +1696,8 @@ var init_zh = __esm({
       "Answering…": "正在回答…",
       Cancelled: "已取消",
       // The group task board
-      Tasks: "任务",
       "Task board": "任务板",
+      Tasks: "任务",
       "In progress": "进行中",
       "Awaiting review": "待审",
       Blocked: "阻塞",
