@@ -371,6 +371,10 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     switchOnResumeLost: sessionId => rt.isBotSession?.(sessionId) === true && rt.readOnly?.() === undefined,
     cwdFor: async (sessionId, session) => {
       try {
+        if (session === undefined && rt.readSessionHeader !== undefined) {
+          const header = await rt.readSessionHeader(sessionId)
+          return rt.sessionFolder?.({ id: sessionId, header }) ?? header?.cwd ?? rt.teamFolder?.() ?? tmpdir()
+        }
         session ??= (await rt.resolveAgent(sessionId)).session
         return rt.sessionFolder?.(session) ?? session.header?.cwd ?? rt.teamFolder?.() ?? tmpdir()
       } catch {

@@ -788,9 +788,11 @@ export function install(rt) {
       }
       agents.delete(sessionId)
       clearSession(sessionId)
-      loaded.delete(sessionId)
-      pendingDrops.delete(sessionId)
-      frozenCatalogs.delete(sessionId)
+      if (rt.isIdleUnloading?.(sessionId) !== true) {
+        loaded.delete(sessionId)
+        pendingDrops.delete(sessionId)
+        frozenCatalogs.delete(sessionId)
+      }
     }
     await Promise.all(runs)
   }
@@ -844,9 +846,11 @@ export function install(rt) {
     if (tracked === undefined || target === tracked) {
       agents.delete(sessionId)
       clearSession(sessionId)
-      loaded.delete(sessionId)
-      pendingDrops.delete(sessionId)
-      frozenCatalogs.delete(sessionId)
+      if (rt.isIdleUnloading?.(sessionId) !== true) {
+        loaded.delete(sessionId)
+        pendingDrops.delete(sessionId)
+        frozenCatalogs.delete(sessionId)
+      }
     }
     if (target === undefined) return undefined
     const agentMounts = mounts.get(target)
@@ -868,6 +872,14 @@ export function install(rt) {
     }
   }
   const offReleased = rt.onSessionReleased?.((sessionId, { agent } = {}) => releaseTrackedSession(sessionId, agent))
+  const offArchived = ctx.on?.('workspace/session-archived', ({ sessionId } = {}) => {
+    if (typeof sessionId !== 'string') return
+    agents.delete(sessionId)
+    clearSession(sessionId)
+    loaded.delete(sessionId)
+    pendingDrops.delete(sessionId)
+    frozenCatalogs.delete(sessionId)
+  })
   const liveAgentsService = () => {
     const svc = serviceOf(ctx, 'agents')
     return typeof svc?.get === 'function' ? svc : undefined
@@ -1057,7 +1069,8 @@ export function install(rt) {
     try {
       await rt.load()
       const bot = botOfSession(agent.session.id)
-      if ((bot?.capabilities ?? []).length > 0) await prepare(agent, agent.session.id)
+      const sessionId = agent.session.id
+      if ((bot?.capabilities ?? []).length > 0 || (loaded.get(sessionId)?.size ?? 0) > 0) await prepare(agent, sessionId)
     } catch (error) {
       rt.warn('ds-bot: capability load failed: %s', error)
     }
@@ -1072,6 +1085,7 @@ export function install(rt) {
     return async () => {
       stopped = true
       offReleased?.()
+      offArchived?.()
       const live = [...mounts.values()]
       mounts.clear()
       agents.clear()

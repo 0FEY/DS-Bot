@@ -780,13 +780,19 @@ export function install(rt) {
     try {
       if (selectedSessions.has(sessionId)) return undefined
       if (ctx.sessions?.get?.(sessionId) !== undefined || serviceOf(ctx, 'agents')?.get?.(sessionId) !== undefined) return undefined
-      const cache = serviceOf(ctx, 'sessionProjectionCache')
-      if (cache?.cachedSnapshot === undefined) return undefined
       const record = (await listedSessions())?.get(sessionId)
       if (record === undefined || !record.persisted || record.live) return undefined
       if (ctx.sessions?.get?.(sessionId) !== undefined || serviceOf(ctx, 'agents')?.get?.(sessionId) !== undefined) return undefined
-      const selection = cache.cachedSnapshot(record.header, ['modelSelection'])?.values?.modelSelection
-      return selection?.next ?? selection?.lastUsed ?? undefined
+      const cache = serviceOf(ctx, 'sessionProjectionCache')
+      if (cache?.cachedSnapshot !== undefined) {
+        const selection = cache.cachedSnapshot(record.header, ['modelSelection'])?.values?.modelSelection
+        if (selection !== undefined) return selection?.next ?? selection?.lastUsed ?? undefined
+      }
+      if (typeof rt.observeSession === 'function') {
+        const selection = await rt.observeSession(sessionId, observed => observed.projections?.values?.modelSelection, { projectionMode: 'all' })
+        if (selection !== undefined) return selection?.next ?? selection?.lastUsed ?? undefined
+      }
+      return undefined
     } catch (error) {
       rt.warn?.('ds-bot: the model selection %s runs on was not read: %s', sessionId, error)
       return undefined

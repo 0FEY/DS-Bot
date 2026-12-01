@@ -4609,7 +4609,7 @@ export function install(rt) {
   }
   ctx.on('workspace/session-stop', keepCurrent)
   ctx.on('workspace/session-activity', (request, next) => {
-    keepCurrent(request)
+    if (rt.isCheckingIdleActivity?.(request?.sessionId) !== true) keepCurrent(request)
     return next()
   })
 
@@ -4916,7 +4916,7 @@ export function install(rt) {
     const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
     // An archived earlier part may have no live agent left; its stored events
     // still page fine, so resolve failure only drops the live-session cap.
-    const agent = await rt.resolveAgent(part.sessionId).catch(() => undefined)
+    const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(part.sessionId).catch(() => undefined)
     const liveSeq = agent?.session?.seq
     const liveThroughSeq = typeof liveSeq === 'number' && Number.isInteger(liveSeq) && liveSeq >= 0
       ? liveSeq - 1
@@ -5316,9 +5316,10 @@ export function install(rt) {
     let sessionId
     let dshForked = false
     let forked = false
-    if (fork !== false && !isLocal && dir === defaultDir && typeof ctx.sessionController?.fork === 'function') {
+    const doFork = rt.forkManagedSession ?? (typeof ctx.sessionController?.fork === 'function' ? req => ctx.sessionController.fork(req) : undefined)
+    if (fork !== false && !isLocal && dir === defaultDir && doFork !== undefined) {
       try {
-        const res = await ctx.sessionController.fork({ sessionId: fromSessionId })
+        const res = await doFork({ sessionId: fromSessionId })
         if (typeof res?.sessionId === 'string' && res.sessionId !== '') {
           sessionId = res.sessionId
           dshForked = true
@@ -5434,9 +5435,10 @@ export function install(rt) {
     let forked = false
     // A local CLI session stays attached to the moving background Session (`fromSessionId`);
     // the new foreground opens a fresh Session + fresh CLI session seeded with handoff context.
-    if (!isLocal && typeof ctx.sessionController?.fork === 'function') {
+    const doFork = rt.forkManagedSession ?? (typeof ctx.sessionController?.fork === 'function' ? req => ctx.sessionController.fork(req) : undefined)
+    if (!isLocal && doFork !== undefined) {
       try {
-        const res = await ctx.sessionController.fork({ sessionId: fromSessionId })
+        const res = await doFork({ sessionId: fromSessionId })
         if (typeof res?.sessionId === 'string' && res.sessionId !== '') {
           sessionId = res.sessionId
           forked = true
@@ -5483,13 +5485,24 @@ export function install(rt) {
     const hasStoredStart = Number.isInteger(task.startSeq) && task.startSeq >= 0
     let minSeq = hasStoredStart ? task.startSeq : undefined
     if (index === 0 && !hasStoredStart) {
-      const firstAgent = await rt.resolveAgent(parts[0].sessionId).catch(() => undefined)
-      const inherited = firstAgent?.session?.inheritedEventCount
+      const firstAgent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(parts[0].sessionId).catch(() => undefined)
+      let inherited = firstAgent?.session?.inheritedEventCount
+      let events = firstAgent?.session?.snapshotEvents?.()
+      if (firstAgent === undefined && typeof rt.inspectSession === 'function') {
+        const cold = await rt.inspectSession(parts[0].sessionId, session => ({
+          inherited: session.inheritedEventCount,
+          events: session.snapshotEvents?.(),
+        })).catch(() => undefined)
+        if (cold?.ok === true) {
+          inherited = cold.value?.inherited
+          events = cold.value?.events
+        }
+      }
       const movedOrigin = task.origin === 'fg-handoff' || task.origin === 'bot-handoff'
       if (!movedOrigin && Number.isInteger(inherited) && inherited > 0) {
         minSeq = inherited
       } else if (movedOrigin) {
-        const all = firstAgent?.session?.snapshotEvents?.() ?? []
+        const all = events ?? []
         const lastStart = all.findLastIndex(ev => ev?.type === 'turn/start')
         const boundary = lastStart >= 0 ? lastStart : all.length
         for (let i = boundary - 1; i >= 0; i -= 1) {
@@ -5698,5 +5711,5 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain })
 }

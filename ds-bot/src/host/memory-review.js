@@ -809,11 +809,11 @@ export function installReview(rt, memory) {
           if (stopped || sid === undefined || activeSessions.has(sid)) continue
           const key = `chat:${sid}`
           if (reviewTimers.has(key) || reviewQueue.has(key)) continue
-          const agent = rt.resolveAgent !== undefined
-            ? await rt.resolveAgent(sid).catch(() => undefined)
-            : (await ctx.sessionController?.resolveAgent?.(sid).catch(() => undefined))?.agent
-          // DSH session.seq is the next seq to assign (lastEventSeq + 1).
-          const seq = agent?.session?.seq
+          const seq = rt.readSessionSeq !== undefined
+            ? await rt.readSessionSeq(sid).catch(() => undefined)
+            : (rt.resolveAgent !== undefined
+                ? await rt.resolveAgent(sid).catch(() => undefined)
+                : (await ctx.sessionController?.resolveAgent?.(sid).catch(() => undefined))?.agent)?.session?.seq
           if (typeof seq !== 'number' || seq <= 1) continue
           const cursor = saved[key]
           if (cursor !== undefined && seq - 1 <= cursor) continue
