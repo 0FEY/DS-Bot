@@ -40,11 +40,21 @@ export function sessionIdsOf(team) {
   const ids = segments => segments.map(part => part?.sessionId)
   return [...new Set([
     ...Object.values(team.bots ?? {}).flatMap(bot => [bot.id, bot.sessionId, ...ids(bot.segments ?? []),
-      ...(Array.isArray(bot.tasks) ? bot.tasks : []).flatMap(task => [task?.sessionId, ...ids(Array.isArray(task?.segments) ? task.segments : [])]),
+      ...(Array.isArray(bot.tasks) ? bot.tasks : []).flatMap(task => [
+        task?.sessionId,
+        ...ids(Array.isArray(task?.segments) ? task.segments : []),
+        ...ids(Array.isArray(task?.inheritedSegments) ? task.inheritedSegments : []),
+      ]),
     ]),
-    // A group keeps the earlier parts per member: { [botId]: segments }. The group's own
-    // Session, the one it relays in, has the group's id.
-    ...Object.values(team.rooms ?? {}).flatMap(room => [room.id, ...Object.values(room.sessions ?? {}), ...ids(Object.values(room.segments ?? {}).flat())]),
+    // A group keeps earlier relay parts in `room.parts` (with active relay `room.sessionId`),
+    // and per-member earlier parts in `room.segments[botId]`.
+    ...Object.values(team.rooms ?? {}).flatMap(room => [
+      room.id,
+      room.sessionId,
+      ...ids(Array.isArray(room.parts) ? room.parts : []),
+      ...Object.values(room.sessions ?? {}),
+      ...ids(Object.values(room.segments ?? {}).flat()),
+    ]),
   ].filter(id => typeof id === 'string' && id !== ''))]
 }
 
@@ -173,17 +183,25 @@ export function psLstart(output) {
 // `(Get-Process -Id <pid>).StartTime.ToFileTimeUtc()` is the kernel start time in 100ns ticks
 // since 1601 UTC: timezone- and locale-free, stable for the life of one process. HasExited,
 // ObjectNotFound and Win32 Access Denied (code 5) return null so exited handles and pid reuse
-// by a higher-privilege service never deadlock import. Same as in ds-bot's src/host/home-lock.js.
-function powershellFileTime(pid) {
+// by a higher-privilege service never deadlock import, while a timeout (ETIMEDOUT, a killed
+// probe) or any other failure stays undefined: the identity cannot be known, which never
+// means the process exited. Only a missing shell (ENOENT) earns the one fallback from the
+// absolute powershell.exe under SystemRoot to the bare one. -NoLogo and -NoProfile shave the
+// banner and the profile scripts off the start, but the first PowerShell still cold-starts
+// the CLR — seconds under boot load or on a loaded CI runner, far past a heartbeat-sized
+// timeout — and this probe only ever runs for the import check, never on a hot path, so it
+// carries the real cold-start budget. Same as in ds-bot's src/host/home-lock.js.
+const POWERSHELL_PROBE_MS = 10_000
+function powershellFileTime(pid, execFile = execFileSync) {
   const command = `try { $p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p.HasExited) { 'EXITED' } else { $p.StartTime.ToFileTimeUtc() } } catch { $e = $_.Exception; while ($null -ne $e -and $null -ne $e.InnerException) { $e = $e.InnerException }; if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { 'EXITED' } elseif (($e -is [System.ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 5) -or $e -is [System.UnauthorizedAccessException]) { 'DENIED' } else { throw } }`
-  const options = { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
+  const options = { encoding: 'utf8', timeout: POWERSHELL_PROBE_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
   const shell = process.env.SystemRoot
     ? win32.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     : 'powershell.exe'
   const candidates = shell === 'powershell.exe' ? [shell] : [shell, 'powershell.exe']
   for (const candidate of candidates) {
     try {
-      const trimmed = execFileSync(candidate, ['-NoProfile', '-NonInteractive', '-Command', command], options).trim()
+      const trimmed = execFile(candidate, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command], options).trim()
       if (trimmed === 'EXITED' || trimmed === 'DENIED') return null
       return /^\d+$/.test(trimmed) ? trimmed : undefined
     } catch (error) {
@@ -193,25 +211,29 @@ function powershellFileTime(pid) {
   return undefined
 }
 
-// The pid must be a positive integer: it ends up in a file path and a shell command line. Same
-// as in ds-bot's src/host/home-lock.js.
-export function processStartDefault(platform, pid) {
+// The pid must be a positive integer: it ends up in a file path and a shell command line.
+// The `execFile` seam exists for tests; callers pass nothing and get node's execFileSync.
+// Same as in ds-bot's src/host/home-lock.js.
+export function processStartDefault(platform, pid, { execFile = execFileSync } = {}) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined
   try {
     if (platform === 'linux' || platform === 'android') {
       return procStatStart(readFileSync(`/proc/${pid}/stat`, 'utf8'), pid)
     }
     if (platform === 'darwin') {
-      const output = execFileSync('ps', ['-o', 'state=,lstart=', '-p', String(pid)], {
-        encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'],
-        // LC_ALL pins the date format, but not the timezone: a machine that changes its timezone
-        // (or lives through a DST jump) would print a different string for the very same process.
+      const output = execFile('ps', ['-o', 'state=,lstart=', '-p', String(pid)], {
+        // ps itself starts in milliseconds, but on a runner crawling under load even that
+        // can stall past a heartbeat-sized timeout — and this fork never runs hot.
+        encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'],
+        // LC_ALL pins the date format, but not the timezone: a machine that changes its
+        // timezone (or lives through a DST jump) would print a different string for the
+        // very same process, and the probe would misread a live holder as a reused pid.
         env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' },
       })
       return psLstart(output)
     }
     if (platform === 'win32') {
-      const start = powershellFileTime(pid)
+      const start = powershellFileTime(pid, execFile)
       return typeof start === 'string' ? `win:${start}` : start
     }
   } catch {}

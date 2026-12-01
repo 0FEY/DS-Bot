@@ -18,7 +18,13 @@ export function install(rt) {
       throw Object.assign(new Error('Plugin context is inactive'), { code: 'plugin/disposed' })
     }
     const resolved = await ctx.sessionController.resolveAgent(sessionId)
-    if ('error' in resolved) throw Object.assign(new Error(resolved.error?.message ?? 'Session unavailable'), { code: resolved.error?.code })
+    if ('error' in resolved) {
+      if (rt.isCorruptSessionError?.(resolved.error)) {
+        throw await rt.decorateCorruptSessionError(sessionId, resolved.error)
+      }
+      throw Object.assign(new Error(resolved.error?.message ?? 'Session unavailable'), { code: resolved.error?.code })
+    }
+    rt.clearCorruptSession?.(sessionId)
     rt.hideBotUnusedTools?.(resolved.agent)
     return resolved.agent
   }
@@ -319,6 +325,7 @@ export function install(rt) {
     coordWorkId,
     coordThroughSeq,
     coordExactSeq,
+    shouldEnqueue,
   }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
@@ -429,6 +436,7 @@ export function install(rt) {
       } else {
         await rt.ensureCapabilities?.(targetSessionId)
         const agent = await resolveAgent(targetSessionId)
+        if (shouldEnqueue?.() === false) return exchangeId
         if (steer) agent.steer(message, { idempotencyKey: idemKey })
         else agent.followup(message, { idempotencyKey: idemKey })
         enqueued = true

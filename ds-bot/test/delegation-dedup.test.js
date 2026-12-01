@@ -198,7 +198,7 @@ async function startEnv({ team = makeTeam(), forkImpl, resolveAgentImpl } = {}) 
   }
   const stop = async () => {
     await ctx.dispose()
-    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   }
   return { home, ctx, rt, agentMap, prompts, forkedCalls, createdSessions, deliveries, tool, emit, stop }
 }
@@ -518,13 +518,16 @@ test('the admission dedup query uses the (bot_id, status) index, never a full wo
   t.after(env.stop)
   env.rt.coordDb.listWorks({ limit: 1 }) // materializes coordination.sqlite on first use
   const db = new DatabaseSync(join(env.home, 'coordination.sqlite'))
-  t.after(() => db.close())
-  const plan = db.prepare(
-    "EXPLAIN QUERY PLAN SELECT * FROM works WHERE bot_id = ? AND status NOT IN ('done', 'failed', 'stopped') ORDER BY updated_at DESC, work_id ASC LIMIT ?",
-  ).all('b', 1000)
-  const scanRows = plan.filter(row => /SCAN works/i.test(String(row.detail ?? '')))
-  assert.equal(scanRows.length, 0, `expected an indexed lookup, got: ${plan.map(row => row.detail).join(' | ')}`)
-  assert.ok(plan.some(row => /idx_works_bot_status/i.test(String(row.detail ?? ''))), 'the (bot_id, status) index must serve the scan')
+  try {
+    const plan = db.prepare(
+      "EXPLAIN QUERY PLAN SELECT * FROM works WHERE bot_id = ? AND status NOT IN ('done', 'failed', 'stopped') ORDER BY updated_at DESC, work_id ASC LIMIT ?",
+    ).all('b', 1000)
+    const scanRows = plan.filter(row => /SCAN works/i.test(String(row.detail ?? '')))
+    assert.equal(scanRows.length, 0, `expected an indexed lookup, got: ${plan.map(row => row.detail).join(' | ')}`)
+    assert.ok(plan.some(row => /idx_works_bot_status/i.test(String(row.detail ?? ''))), 'the (bot_id, status) index must serve the scan')
+  } finally {
+    db.close()
+  }
 })
 
 test('#2359: a delegation matching a prompt the callee is executing in its own chat merges there instead of spawning a background executor', async (t) => {
@@ -1166,12 +1169,15 @@ test('#2359: consumed prior rows never match a running work regardless of timing
 test('claimed_from_seq freezes the consumed watermark exactly — a controlled-clock ack and claim in the same millisecond', async (t) => {
   const { openCoordinationDb } = await import('../src/host/coordination-db.js')
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-claimseq-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  let db
+  t.after(() => {
+    try { db?.close() } catch {}
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   // The clock NEVER advances: every ack and every claim share one millisecond, the exact
   // interleaving the timestamp heuristic could not survive.
   let tick = 1000
-  const db = openCoordinationDb({ home, now: () => tick })
-  t.after(() => { try { db.close() } catch {} })
+  db = openCoordinationDb({ home, now: () => tick })
 
   const created = db.createWork({
     workId: 'w-clock',
