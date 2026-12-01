@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { plainToolSchema } from '../src/host/tool-schema.js'
+import { z } from 'zod'
+import { Request as CuaRequest, SystemPointerRequest as CuaSystemPointerRequest } from '@deepseek-ai/dsh-cua/protocol'
+import { inlineToolSchemaRefs, plainToolSchema } from '../src/host/tool-schema.js'
 
 // The schema public#1508 reported from an MCP connector: a union with no type of its
 // own, and an enum that lists null. Moonshot/KIMI refused the whole request for it.
@@ -320,4 +322,206 @@ test('the input schema is never mutated and the result is stable under a second 
   assert.deepEqual(twice, once)
   assert.deepEqual(arrayTypes(once), [])
   assert.deepEqual(arrayTypes(twice), [])
+})
+
+// Collect any ref/def keywords in schema-keyword positions (not property names or data).
+const REF_DEF_KEYWORDS = ['$ref', '$defs', 'definitions', '$dynamicRef', '$recursiveRef', '$dynamicAnchor', '$recursiveAnchor']
+const SCHEMA_MAP_KEYWORDS = ['properties', 'patternProperties', 'dependentSchemas']
+const SCHEMA_UNION_KEYWORDS = ['oneOf', 'anyOf', 'allOf']
+const SCHEMA_CHILD_KEYWORDS = [
+  'items', 'prefixItems', 'additionalItems', 'additionalProperties',
+  'unevaluatedProperties', 'unevaluatedItems', 'propertyNames', 'contentSchema',
+  'contains', 'not', 'if', 'then', 'else',
+]
+
+const findSchemaRefKeywords = (node, path = 'root', seen = new WeakSet()) => {
+  const found = []
+  if (node === null || typeof node !== 'object' || Array.isArray(node) || seen.has(node)) return found
+  seen.add(node)
+  for (const key of REF_DEF_KEYWORDS) {
+    if (Object.hasOwn(node, key)) found.push(`${path}.${key}`)
+  }
+  for (const key of SCHEMA_UNION_KEYWORDS) {
+    if (Array.isArray(node[key])) {
+      node[key].forEach((branch, index) => found.push(...findSchemaRefKeywords(branch, `${path}.${key}[${index}]`, seen)))
+    }
+  }
+  for (const key of SCHEMA_MAP_KEYWORDS) {
+    if (node[key] !== null && typeof node[key] === 'object' && !Array.isArray(node[key])) {
+      for (const [prop, schema] of Object.entries(node[key])) {
+        found.push(...findSchemaRefKeywords(schema, `${path}.${key}.${prop}`, seen))
+      }
+    }
+  }
+  if (node.dependencies !== null && typeof node.dependencies === 'object' && !Array.isArray(node.dependencies)) {
+    for (const [prop, value] of Object.entries(node.dependencies)) {
+      if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+        found.push(...findSchemaRefKeywords(value, `${path}.dependencies.${prop}`, seen))
+      }
+    }
+  }
+  for (const key of SCHEMA_CHILD_KEYWORDS) {
+    const value = node[key]
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => found.push(...findSchemaRefKeywords(item, `${path}.${key}[${index}]`, seen)))
+    } else if (value !== null && typeof value === 'object') {
+      found.push(...findSchemaRefKeywords(value, `${path}.${key}`, seen))
+    }
+  }
+  return found
+}
+
+// #2657: @deepseek-ai/dsh-cua builds its schema with z.toJSONSchema(requestSchema),
+// which emits a self-referencing $defs.__schema0 for z.json(). Gemini 4 rejects
+// the required reference cycle at $defs.__schema0.anyOf.5.additionalProperties.
+test('inlineToolSchemaRefs breaks recursive z.json() $ref cycles in the real cua schemas while keeping all operations (#2657)', () => {
+  for (const [label, zodSchema] of [['SystemPointerRequest', CuaSystemPointerRequest], ['Request', CuaRequest]]) {
+    const raw = { ...z.record(z.string(), z.json()).parse(z.toJSONSchema(zodSchema)), type: 'object' }
+    assert.ok(findSchemaRefKeywords(raw).length > 0, `${label} starts with z.json() $defs/$ref`)
+    const snapshot = JSON.parse(JSON.stringify(raw))
+    const resolved = inlineToolSchemaRefs(raw)
+    assert.deepEqual(raw, snapshot, `${label} input is never mutated`)
+    assert.deepEqual(findSchemaRefKeywords(resolved), [], `${label} has no remaining $ref/$defs`)
+    assert.equal(resolved.type, 'object')
+    assert.equal(resolved.oneOf.length, raw.oneOf.length, `${label} keeps every discriminated operation branch`)
+    const methods = resolved.oneOf.map(branch => branch.properties?.method?.const)
+    assert.ok(methods.includes('getApp') && methods.includes('performAction') && methods.includes('setValue') && methods.includes('screenshot'))
+    const performAction = resolved.oneOf.find(branch => branch.properties?.method?.const === 'performAction')
+    const setValue = resolved.oneOf.find(branch => branch.properties?.method?.const === 'setValue')
+    const expectedJson = {
+      anyOf: [
+        { type: 'string' },
+        { type: 'number' },
+        { type: 'boolean' },
+        { type: 'null' },
+        { type: 'array', items: {} },
+        { type: 'object', propertyNames: { type: 'string' }, additionalProperties: {} },
+      ],
+    }
+    assert.deepEqual(performAction.properties.params.properties.argument, expectedJson)
+    assert.deepEqual(setValue.properties.params.properties.value, expectedJson)
+    // Idempotent fast path: second pass returns the exact same object.
+    assert.equal(inlineToolSchemaRefs(resolved), resolved)
+  }
+})
+
+test('inlineToolSchemaRefs inlines acyclic refs, preserves siblings, handles RFC 6901 escapes, and breaks cycles', () => {
+  const input = {
+    type: 'object',
+    $defs: {
+      'a/b~c': { type: 'string', minLength: 1 },
+      Alias: { $ref: '#/$defs/a~1b~0c' },
+      Pair: {
+        type: 'object',
+        properties: { x: { type: 'number' } },
+        required: ['x'],
+      },
+      NodeA: {
+        type: 'object',
+        properties: {
+          label: { type: 'string' },
+          b: { $ref: '#/$defs/NodeB', description: 'link to B' },
+        },
+      },
+      NodeB: {
+        type: 'object',
+        properties: {
+          a: { $ref: '#/$defs/NodeA', description: 'back to A' },
+        },
+      },
+    },
+    properties: {
+      escaped: { $ref: '#/$defs/Alias', description: 'escaped pointer' },
+      shared1: { $ref: '#/$defs/Pair', properties: { y: { type: 'number' } }, required: ['y'] },
+      shared2: { $ref: '#/$defs/Pair' },
+      mutual: { $ref: '#/$defs/NodeA' },
+      rootSelf: { $ref: '#', description: 'self' },
+      missing: { $ref: '#/$defs/DoesNotExist', description: 'fallback' },
+      external: { $ref: 'https://example.com/schema.json' },
+      proto: { $ref: '#/$defs/__proto__' },
+    },
+  }
+  const out = inlineToolSchemaRefs(input)
+  assert.deepEqual(findSchemaRefKeywords(out), [])
+  assert.deepEqual(out.properties.escaped, { type: 'string', minLength: 1, description: 'escaped pointer' })
+  assert.deepEqual(out.properties.shared1, {
+    type: 'object',
+    properties: { x: { type: 'number' }, y: { type: 'number' } },
+    required: ['x', 'y'],
+  })
+  assert.deepEqual(out.properties.shared2, { type: 'object', properties: { x: { type: 'number' } }, required: ['x'] })
+  assert.deepEqual(out.properties.mutual, {
+    type: 'object',
+    properties: {
+      label: { type: 'string' },
+      b: {
+        type: 'object',
+        description: 'link to B',
+        properties: {
+          a: { description: 'back to A' },
+        },
+      },
+    },
+  })
+  assert.deepEqual(out.properties.rootSelf, { description: 'self' })
+  assert.deepEqual(out.properties.missing, { description: 'fallback' })
+  assert.deepEqual(out.properties.external, {})
+  assert.deepEqual(out.properties.proto, {})
+})
+
+test('inlineToolSchemaRefs returns schemas without refs/defs unchanged and treats keyword-named properties as data', () => {
+  const plain = {
+    type: 'object',
+    properties: {
+      $ref: { type: 'string' },
+      $defs: { type: 'object', properties: { inner: { type: 'string' } } },
+      definitions: { type: 'string' },
+      payload: { type: 'object', default: { $ref: '#/$defs/literal' } },
+    },
+    required: ['$ref'],
+  }
+  assert.equal(inlineToolSchemaRefs(plain), plain)
+})
+
+test('inlineToolSchemaRefs bounds exponential diamond DAG expansion without throwing', () => {
+  const defs = { d0: { type: 'string' } }
+  for (let i = 1; i <= 20; i++) {
+    defs[`d${i}`] = {
+      type: 'object',
+      properties: {
+        left: { $ref: `#/$defs/d${i - 1}` },
+        right: { $ref: `#/$defs/d${i - 1}` },
+      },
+    }
+  }
+  const out = inlineToolSchemaRefs({ type: 'object', $defs: defs, properties: { root: { $ref: '#/$defs/d20' } } })
+  assert.deepEqual(findSchemaRefKeywords(out), [])
+})
+
+test('plainToolSchema strips recursive $defs/$ref/$dynamicRef from Notion-style MCP connector schemas (#2657)', () => {
+  const notionQuery = {
+    type: 'object',
+    $defs: {
+      Filter: {
+        type: 'object',
+        properties: {
+          property: { type: 'string' },
+          and: { type: 'array', items: { $ref: '#/$defs/Filter' } },
+          or: { type: 'array', items: { $ref: '#/$defs/Filter' } },
+        },
+      },
+    },
+    properties: {
+      data_source_id: { type: 'string' },
+      filter: { $ref: '#/$defs/Filter' },
+      sorts: { type: 'array', items: { anyOf: [{ $dynamicRef: '#meta' }, { type: 'object', properties: { property: { type: 'string' } } }] } },
+    },
+    required: ['data_source_id'],
+  }
+  const plain = plainToolSchema(notionQuery)
+  assert.deepEqual(findSchemaRefKeywords(plain), [])
+  assert.equal(plain.type, 'object')
+  assert.equal(plain.properties.data_source_id.type, 'string')
+  assert.deepEqual(plain.properties.filter, {})
+  assert.deepEqual(plain.properties.sorts, { type: 'array', items: {} })
 })
