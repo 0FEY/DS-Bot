@@ -2535,14 +2535,20 @@ export function install(rt) {
   const imVia = new Map()
   // Live-only launch facts: replayed/persisted work must not inherit a new turn's chat.
   const turnWork = new Map()
-  // Live-only IM launch chat of a background job (`job:<jobId>`) or a subagent
-  // (`child:<childId>`), carried past the end of the turn that started it so a
-  // settlement notice arriving in a later turn can still find its originating chat.
-  // A record is consumed by the first notice that names it — including one the turn
-  // cannot claim — so a resumed continuable subagent never inherits its first
-  // launch's chat for work a later, possibly non-IM, turn gave it. Records survive
-  // neither a restart (notices are live-only) nor the owner session's death, and a
-  // suppressed or never-sent notice leaves one bounded dead entry at worst.
+  // Live-only IM launch chat of a background job (`job:<jobId>`) or a one-shot
+  // subagent (`child:<childId>`), carried past the end of the turn that started it
+  // so a settlement notice arriving in a later turn can still find its originating
+  // chat. Only single-use work may be carried: job ids are never reused and a job
+  // settles exactly once, and a one-shot child cannot be resumed, so neither can
+  // ever settle a second time into the carried chat. A continuable child is never
+  // carried: the harness emits no delivery mode or activation epoch on catalog or
+  // settlement entries, `delivery: 'caller'` children settle without any notice
+  // (so nothing would consume the record), and a later resume — which emits no
+  // catalog event — cannot be told apart from the first activation. Their late
+  // notices intentionally stay fail-closed; same-turn ownership (`turnWork`) is
+  // unaffected. Records survive neither a restart (notices are live-only) nor the
+  // owner session's death, and a suppressed or never-sent notice leaves one
+  // bounded dead entry at worst.
   const launchOrigins = new Map()
   const noteLaunchOrigin = (key, sessionId, origin) => {
     launchOrigins.delete(key)
@@ -2567,7 +2573,7 @@ export function install(rt) {
     if (rt.groupOwners.has(sessionId)) return false
     const { kind, id } = noticeIdentity(message)
     const launch = kind === 'job' ? turnWork.get(sessionId)?.jobs.get(id)
-      : kind === 'child' ? turnWork.get(sessionId)?.children.get(id)
+      : kind === 'child' ? turnWork.get(sessionId)?.children.get(id)?.origin
         : undefined
     return sameImOrigin(launch, origins.get(sessionId)) && originOf(sessionId) !== undefined
   }
@@ -2698,6 +2704,7 @@ export function install(rt) {
       admitImRpc(roomSid, rpcId, savedRequest)
       return { ignored: false, origin: captureImOrigin(roomSid) }
     }
+    nonImTurn.add(roomSid)
     if (origins.has(roomSid)) dropOrigin(roomSid)
     roomWebRounds.add(room.id)
     return { ignored: false, origin: undefined }
@@ -2743,7 +2750,7 @@ export function install(rt) {
     if (event.type === 'subagent/catalog' && Number.isInteger(event.data?.version) && event.data.version >= 0
       && ['one-shot', 'continuable'].includes(event.data.mode) && typeof event.data.childId === 'string') {
       const origin = captureImOrigin(session.id)
-      if (origin !== undefined) turnWork.get(session.id)?.children.set(event.data.childId, origin)
+      if (origin !== undefined) turnWork.get(session.id)?.children.set(event.data.childId, { origin, mode: event.data.mode })
     }
     if (event.type === 'user/message') {
       const source = event.data?.source
@@ -2822,7 +2829,10 @@ export function install(rt) {
             if (!preservesRoomOrigin) {
               // Any non-IM input joining a group (Web/Desktop/App user message, external
               // post_to_group, schedule, or goal step) immediately cuts off external IM
-              // forwarding so private group replies never leak to an IM chat.
+              // forwarding so private group replies never leak to an IM chat. Like a Bot
+              // session, the turn keeps its non-IM character even when a later IM message
+              // joins and claims it, so work launched here never migrates an IM origin.
+              nonImTurn.add(session.id)
               if (origins.has(session.id)) dropOrigin(session.id)
               roomWebRounds.add(room.id)
             } else if (!origins.has(session.id)) {
@@ -2867,8 +2877,14 @@ export function install(rt) {
         for (const [jobId, origin] of done.jobs) {
           if (sameImChat(origin, finalOrigin)) noteLaunchOrigin(`job:${jobId}`, session.id, origin)
         }
-        for (const [childId, origin] of done.children) {
-          if (sameImChat(origin, finalOrigin)) noteLaunchOrigin(`child:${childId}`, session.id, origin)
+        for (const [childId, child] of done.children) {
+          // Only one-shot children may cross turn/end: they settle exactly once and
+          // cannot be resumed. A continuable child can settle once per activation,
+          // `delivery: 'caller'` activations settle without any notice at all, and a
+          // resume emits no catalog event — with no epoch or delivery mode on the
+          // wire, a carried record could not tell the first launch's settlement from
+          // a later, possibly non-IM, epoch's, so it would leak across contexts.
+          if (child.mode === 'one-shot' && sameImChat(child.origin, finalOrigin)) noteLaunchOrigin(`child:${childId}`, session.id, child.origin)
         }
       }
       turnWork.delete(session.id)

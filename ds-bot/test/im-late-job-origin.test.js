@@ -257,11 +257,12 @@ test('reply origin: #2033 a real background job settled after its IM turn ended 
   ])
 })
 
-// Synthetic late notices for both kinds, including the current catalog version 3
-// (the ownership gate must not depend on the legacy version-0 shape).
+// Synthetic late notices for single-use work: jobs (never reused, settle exactly
+// once) and strictly one-shot subagents (cannot be resumed), under both the legacy
+// catalog version 0 and the version 3 the harness actually emits.
 for (const [kind, launch, notice] of [
   ['tool-jobs', ['job/registered', { jobId: 'bash-late1', owner: 'a' }], jobNotice('bash-late1')],
-  ['subagent-settled', ['subagent/catalog', { version: 3, childId: 'sub-late1', mode: 'continuable', childCreatedAt: 1, label: 'Review', name: 'review-1' }], childNotice('sub-late1')],
+  ['subagent-settled', ['subagent/catalog', { version: 3, childId: 'sub-late1', mode: 'one-shot', childCreatedAt: 1, label: 'Review', name: 'review-1' }], childNotice('sub-late1')],
   ['subagent-settled', ['subagent/catalog', { version: 0, childId: 'sub-late2', mode: 'one-shot', childCreatedAt: 1, label: 'Review' }], childNotice('sub-late2')],
 ]) {
   test(`reply origin: #2033 a late ${kind} notice in a clean turn reaches the launching chat`, async (t) => {
@@ -398,8 +399,8 @@ test('reply origin: #2033 two late notices from the same chat in one turn are de
   ])
 })
 
-// A job and a subagent launched in the same chat settling into one clean turn
-// combine the same way.
+// A job and a one-shot subagent launched in the same chat settling into one clean
+// turn combine the same way.
 test('reply origin: #2033 a late job notice and a late subagent notice from one chat share the turn', async (t) => {
   const s = await start()
   t.after(s.stop)
@@ -408,7 +409,7 @@ test('reply origin: #2033 a late job notice and a late subagent notice from one 
   await dm(s, 'u1', 'job plus subagent')
   s.imTurn('a')
   s.emitEvent('a', 'job/registered', { jobId: 'bash-gamma', owner: 'a' })
-  s.emitEvent('a', 'subagent/catalog', { version: 3, childId: 'sub-gamma', mode: 'continuable', childCreatedAt: 1, label: 'Review', name: 'review-1' })
+  s.emitEvent('a', 'subagent/catalog', { version: 3, childId: 'sub-gamma', mode: 'one-shot', childCreatedAt: 1, label: 'Review', name: 'review-1' })
   reply(s, 'started')
   endTurn(s, 1)
   await s.flush()
@@ -684,6 +685,102 @@ test('reply origin: #2033 a same-turn teardown settlement leaves no launch recor
   await s.flush()
   assert.deepEqual(s.fake.sent.map(entry => entry.text), ['Started'],
     'a job torn down inside its turn must not migrate a launch origin')
+})
+
+// SECURITY REGRESSION (silent caller-delivery leak vector): a continuable child
+// spawned with `delivery: 'caller'` settles without any subagent-settled notice,
+// so nothing ever consumes its launch fact. Continuable children must therefore
+// never migrate across turn/end at all — otherwise a later Web/Desktop or IM
+// Chat B resume (which emits no catalog event) would leak its second settlement
+// into the first launch's chat.
+test('reply origin: #2033 a caller-delivered continuable child settling silently arms nothing across turns', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  one.paired.push({ id: 'u2', name: 'U2', at: 1 })
+  await s.rt.save()
+
+  // The child is created inside the IM turn, but its first activation settles
+  // silently (`delivery: 'caller'`): the turn ends with no notice at all.
+  await dm(s, 'u1', 'Delegate a review')
+  s.imTurn('a')
+  s.emitEvent('a', 'subagent/catalog', { version: 3, childId: 'sub-caller', mode: 'continuable', childCreatedAt: 1, label: 'Review', name: 'review-1' })
+  reply(s, 'Review delegated')
+  endTurn(s, 1)
+  await s.flush()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'Review delegated']])
+
+  // Another chat resumes the child; the resumed epoch settles `delivery: 'parent'`
+  // and DOES emit a notice. It must fail closed instead of reaching the first chat.
+  await dm(s, 'u2', 'follow up with the reviewer')
+  s.imTurn('a')
+  endTurn(s, 2)
+  s.emitEvent('a', 'turn/start', { turn: 3 })
+  s.emitEvent('a', 'user/message', childNotice('sub-caller', 'resumed private findings'))
+  reply(s, 'resumed private findings')
+  endTurn(s, 3)
+  await s.flush()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'Review delegated']],
+    'the resumed epoch must not reach the first launch chat (or any chat)')
+})
+
+// A continuable child's late notice in a clean turn fails closed by design (no
+// epoch metadata exists to tell its activations apart), while the same child
+// settling inside its launching IM turn is still delivered — PR #2071 keeps
+// working under the catalog version 3 the harness emits.
+test('reply origin: #2033 a continuable child: same-turn delivery works, late notice fails closed', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedConn(s)
+  await dm(s, 'u1', 'Delegate a review')
+  s.imTurn('a')
+  s.emitEvent('a', 'subagent/catalog', { version: 3, childId: 'sub-cont', mode: 'continuable', childCreatedAt: 1, label: 'Review', name: 'review-1' })
+  s.emitEvent('a', 'user/message', childNotice('sub-cont'))
+  reply(s, 'Review is in')
+  endTurn(s, 1)
+  await s.flush()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'Review is in']],
+    'the same-turn settlement is delivered to the launching chat')
+
+  // A settlement notice arriving only after the turn ended cannot be attributed
+  // to a clean single activation, so it must fail closed.
+  noticeTurn(s, childNotice('sub-cont', 'a later epoch finished'), 2, { text: 'a later epoch finished' })
+  await s.flush()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'Review is in']],
+    'a late continuable settlement never inherits the launch chat across turns')
+})
+
+// A room turn that begins with non-IM input keeps that character even when an IM
+// message joins and claims it later: jobs launched in it must not migrate.
+test('reply origin: #2033 a room round starting with Web input carries no launch origin when IM joins', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  one.chats.g1 = { kind: 'group', title: 'G', target: { roomId: 'r1' }, at: 1 }
+  await s.rt.save()
+  const room = s.rt.roomOf('r1')
+
+  // The round starts on the desktop (no IM claim yet).
+  s.emitEvent('r1', 'turn/start', { turn: 1 })
+  s.emitEvent('r1', 'user/message', { source: { kind: 'web' }, content: [{ type: 'text', text: 'desktop input first' }] })
+  // An IM group message joins the same turn and claims it (existing behavior).
+  await gm(s, 'u1', 'joining from the group')
+  s.emitEvent('r1', 'user/message', { source: { kind: 'user', rpcId: s.prompts.at(-1).requestId }, content: [{ type: 'text', text: 'joining from the group' }] })
+  s.emitEvent('r1', 'job/registered', { jobId: 'bash-room-mixed', owner: 'r1' })
+  s.emitEvent('r1', 'turn/end', {})
+  s.rt.logRoom(room, { who: 'Chief', botId: 'a', text: 'round answer' })
+  await s.flush()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['g1', '**Chief**: round answer']],
+    'the joined IM message still claims the round itself')
+
+  // The job's late notice must fail closed: the launching turn began with non-IM input.
+  s.emitEvent('r1', 'turn/start', { turn: 2 })
+  s.emitEvent('r1', 'user/message', jobNotice('bash-room-mixed'))
+  s.rt.logRoom(room, { who: 'Chief', botId: 'a', text: 'the job finished: 431' })
+  s.emitEvent('r1', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await s.flush()
+  assert.deepEqual(s.fake.sent.filter(entry => entry.text.includes('431')), [],
+    'work launched in a non-IM-started room round must fail closed')
 })
 
 // A settlement the jobs pipeline would never report (teardown) drops its carried
