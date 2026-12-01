@@ -41,7 +41,7 @@ import { linesFor } from './steward.js'
 import { estimateTokens, splitRef, textOf, unquote } from './text.js'
 import { EMPTY_MAIN, GONE, DENIED, MAIN, MEMORY_LIMITS, NO_MATCH, RECENT_REMOVAL, REFUSED, ROUTED, addLink, bodySize, cleanDay, cleanEntry, cleanTopic, entryId, fitWindow, formatEntry, insertEntry, isEmptyTopic, isExpired, isPinned, joinLines, looksSecret, matchEntries, newEntryId, parseAsk, parseMemory, promptEntry, readdMatch, TEAM_SHARED, removeLink, splitMeta, squash, topicAbout, WINDOW_SHARE, wordsOf } from './memory-entries.js'
 import { entryWords, pickRecalled, rankEntries } from './memory-search.js'
-import { GROUP_HEADING, GROUP_MEMORY_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, OWN_HEADING, OWN_MEMORY_SOURCE, RECALL_HEADING, RECALL_NOTE, SUMMARY_SYSTEM, UPDATE_HEADING, UPDATE_NOTE, askRequest, askSystem, groupNote, groupSummaryRequest, memoryRules, summaryRequest, teamRule } from './memory-copy.js'
+import { GROUP_HEADING, GROUP_MEMORY_SOURCE, GROUP_REVIEW_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, OWN_HEADING, OWN_MEMORY_SOURCE, RECALL_HEADING, RECALL_NOTE, SUMMARY_SYSTEM, UPDATE_HEADING, UPDATE_NOTE, askRequest, askSystem, groupNote, groupSummaryRequest, memoryRules, summaryRequest, teamRule } from './memory-copy.js'
 import { install as ensureContextRuntime } from './context-runtime.js'
 import { installReview } from './memory-review.js'
 import { installTidy } from './memory-tidy.js'
@@ -2066,6 +2066,7 @@ export function install(rt) {
   // froze entries in their system prompt keep them there.
   const isOwnMemory = message => message?.source?.kind === OWN_MEMORY_SOURCE
   const isGroupMemory = message => message?.source?.kind === GROUP_MEMORY_SOURCE
+  const isGroupReviewNote = message => message?.source?.kind === GROUP_REVIEW_SOURCE
   const isCommittedInEpoch = (message, epoch) => message?.source?.pending !== true
     && message?.source?.failed !== true
     && (epoch === 0 ? true : (message.source?.epoch ?? 0) >= epoch)
@@ -2094,7 +2095,7 @@ export function install(rt) {
     const update = ownUnavailable
       ? undefined
       : await memoryUpdateAsync(agent, bot, member ? roomId : undefined, {
-          groupRefreshed: snapshot !== undefined,
+          groupRefreshed: isGroupMemory(snapshot),
           historyOf,
         })
     if (update !== undefined) front.push(update)
@@ -2301,10 +2302,27 @@ export function install(rt) {
     const history = historyOf !== undefined
       ? historyOf()
       : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
-    const current = message => isGroupMemory(message) && isCommittedInEpoch(message, epoch)
-    const latest = decision.messages.findLast(current) ?? history.findLast(current)
-    const previousReview = latest === undefined ? undefined : latest.source.memoryReview ?? textOf(latest.content).includes(groupNote(true))
-    if (previousReview === reviewOn()) return undefined
+    const latest = predicate => {
+      const current = message => predicate(message) && isCommittedInEpoch(message, epoch)
+      return decision.messages.findLast(current) ?? history.findLast(current)
+    }
+    if (latest(isGroupMemory) !== undefined) {
+      const note = latest(message => isGroupMemory(message) || isGroupReviewNote(message))
+      const previousReview = note.source.memoryReview ?? textOf(note.content).includes(groupNote(true))
+      const memoryReview = reviewOn()
+      if (previousReview === memoryReview) return undefined
+      const text = groupNote(memoryReview)
+      return createUserMessage({
+        content: [{ type: 'text', text }],
+        source: {
+          kind: GROUP_REVIEW_SOURCE,
+          form: 'snapshot',
+          epoch,
+          memoryReview,
+          sections: [{ name: GROUP_REVIEW_SOURCE, text }],
+        },
+      })
+    }
     const result = await queued(async () => {
       const groupMainPath = join(dirOf(groupScope(roomId)), MAIN)
       const groupKeys = new Set([scopeKey(groupScope(roomId))])
@@ -2330,7 +2348,7 @@ export function install(rt) {
     }
     const { groupCursor, group } = result
     const review = reviewOn()
-    if (group.failed || previousReview === review) return undefined
+    if (group.failed) return undefined
     const text = [GROUP_HEADING, groupNote(review), '', ...group.entries].join('\n')
     groupSeen.set(agent.id, groupCursor)
     return createUserMessage({

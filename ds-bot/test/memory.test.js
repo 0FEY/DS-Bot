@@ -202,11 +202,11 @@ async function ownMemoryOf(ctx, sessionId, history = []) {
   const decision = await step({ agent, messages: [], step: 1, signal: AbortSignal.timeout(10_000) }, async () => ({ kind: 'enter', messages: [] }))
   return decision.messages.find(message => message.source?.kind === 'ds-bot-own-memory')
 }
-async function groupMemoryOf(ctx, sessionId, history = []) {
+async function groupMemoryOf(ctx, sessionId, history = [], kind = 'ds-bot-group-memory') {
   const step = ctx.listeners.get('agent/pre-step').find(listener => /isGroupMemory|memoryUpdate/.test(String(listener)))
   const agent = { id: sessionId, session: { deriveMessages: () => history } }
   const decision = await step({ agent, messages: [], step: 1, signal: AbortSignal.timeout(10_000) }, async () => ({ kind: 'enter', messages: [] }))
-  return decision.messages.find(message => message.source?.kind === 'ds-bot-group-memory')
+  return decision.messages.find(message => message.source?.kind === kind)
 }
 
 // The summary is written to disk after the model answers; a fixed wait is too short on
@@ -3042,20 +3042,44 @@ test('switching off review during write preparation prevents an automatic remova
   assert.deepEqual(journal().map(row => row.op), ['add', 'add'])
 })
 
-test('a group Session refreshes its existing memory snapshot when automatic review changes', async (t) => {
+test('a group Session refreshes only its review note when automatic review changes', async (t) => {
   const { ctx, call, stop } = start()
   t.after(() => stop())
   await call('state', {})
   const first = await groupMemoryOf(ctx, 'g3')
   assert.match(textOf(first), /The memory review after each turn/)
   assert.equal((await call('set-prefs', { memoryReview: false })).ok, true)
-  const off = await groupMemoryOf(ctx, 'g3', [first])
+  const off = await groupMemoryOf(ctx, 'g3', [first], 'ds-bot-group-memory-review')
   assert.match(textOf(off), /Automatic memory review is off/)
-  assert.equal(await groupMemoryOf(ctx, 'g3', [first, off]), undefined)
+  assert.equal(await groupMemoryOf(ctx, 'g3', [first, off], 'ds-bot-group-memory-review'), undefined)
   assert.equal((await call('set-prefs', { memoryReview: true })).ok, true)
-  const on = await groupMemoryOf(ctx, 'g3', [first, off])
+  const on = await groupMemoryOf(ctx, 'g3', [first, off], 'ds-bot-group-memory-review')
   assert.match(textOf(on), /The memory review after each turn/)
-  assert.equal(await groupMemoryOf(ctx, 'g3', [first, off, on]), undefined)
+  assert.equal(await groupMemoryOf(ctx, 'g3', [first, off, on], 'ds-bot-group-memory-review'), undefined)
+})
+
+test('a review toggle keeps unseen group edits outside the capped snapshot available as updates', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  twoMembers(home)
+  const { ctx, call, tool, stop } = start({ home })
+  t.after(() => stop())
+  ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 2_500 } })
+  await tool('bot_remember', { text: 'The release date is Friday' }, 'g2')
+  const own = await ownMemoryOf(ctx, 'g3')
+  const group = await groupMemoryOf(ctx, 'g3')
+  assert.match(textOf(group), /The release date is Friday/)
+  const replacement = `The release date is Monday. ${'Additional release context with several words. '.repeat(5).trim()}`
+  await tool('bot_remember', { text: replacement, replace: 'The release date is Friday' }, 'g2')
+  assert.equal((await call('set-prefs', { memoryReview: false })).ok, true)
+  const step = ctx.listeners.get('agent/pre-step').find(listener => /memoryUpdate/.test(String(listener)))
+  const agent = { id: 'g3', session: { deriveMessages: () => [own, group] } }
+  const decision = await step({ agent, messages: [], step: 1, signal: AbortSignal.timeout(10_000) }, async () => ({ kind: 'enter', messages: [] }))
+  const reviewNote = decision.messages.find(message => textOf(message).includes('Automatic memory review is off'))
+  assert.equal(reviewNote?.source.kind, 'ds-bot-group-memory-review')
+  assert.equal(decision.messages.some(message => message.source?.kind === 'ds-bot-group-memory'), false)
+  assert.doesNotMatch(textOf(reviewNote), /release date is Monday/)
+  const update = decision.messages.find(message => message.source?.kind === 'ds-bot-memory-update')
+  assert.match(textOf(update), /Changed in group memory by Writer: "The release date is Friday" is now "The release date is Monday/)
 })
 
 test('the automatic review preference switches off pending reviews without switching off memory', async (t) => {
