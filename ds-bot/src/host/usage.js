@@ -1263,7 +1263,7 @@ export function install(rt) {
   // diagnostics are not skewed by real-time `memory` rows waiting on a manual scan.
   const scheduleTurnSync = (sessionId) => {
     if (disposed || rt.readOnly?.() !== undefined || typeof sessionId !== 'string' || sessionId === '') return
-    const hasReader = typeof serviceOf('sessionQuery')?.observeSession === 'function'
+    const hasReader = typeof optionalService('sessionQuery')?.observeSession === 'function'
       || (typeof ctx.sessionController?.projections === 'function' && typeof ctx.sessionController?.page === 'function')
     if (!hasReader) return
     if (unreadable.has(sessionId)) return
