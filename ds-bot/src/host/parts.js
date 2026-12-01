@@ -5484,12 +5484,23 @@ export function install(rt) {
     let minSeq = hasStoredStart ? task.startSeq : undefined
     if (index === 0 && !hasStoredStart) {
       const firstAgent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(parts[0].sessionId).catch(() => undefined)
-      const inherited = firstAgent?.session?.inheritedEventCount
+      let inherited = firstAgent?.session?.inheritedEventCount
+      let events = firstAgent?.session?.snapshotEvents?.()
+      if (firstAgent === undefined && typeof rt.inspectSession === 'function') {
+        const cold = await rt.inspectSession(parts[0].sessionId, session => ({
+          inherited: session.inheritedEventCount,
+          events: session.snapshotEvents?.(),
+        })).catch(() => undefined)
+        if (cold?.ok === true) {
+          inherited = cold.value?.inherited
+          events = cold.value?.events
+        }
+      }
       const movedOrigin = task.origin === 'fg-handoff' || task.origin === 'bot-handoff'
       if (!movedOrigin && Number.isInteger(inherited) && inherited > 0) {
         minSeq = inherited
       } else if (movedOrigin) {
-        const all = firstAgent?.session?.snapshotEvents?.() ?? []
+        const all = events ?? []
         const lastStart = all.findLastIndex(ev => ev?.type === 'turn/start')
         const boundary = lastStart >= 0 ? lastStart : all.length
         for (let i = boundary - 1; i >= 0; i -= 1) {
