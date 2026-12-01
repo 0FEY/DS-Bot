@@ -58,6 +58,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
   assert.deepEqual(ctx.calls, [
     'effect ds-bot: diagnostics log',
     'effect ds-bot: state lock',
+    'effect ds-bot: session recovery',
     'on workspace/session-archived',
     'on workspace/session-unarchiving',
     'effect ds-bot: session lifecycle',
@@ -130,6 +131,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: extra folders section',
     'prompt bot-extra-folders 10315',
     'effect ds-bot: resume lifecycle',
+    'on session/event',
     'effect ds-bot: memory recovery',
     'effect ds-bot: memory section',
     'prompt bot-memory 10320',

@@ -726,7 +726,11 @@ export function install(rt) {
     }
     // The handle record stays, so a retry on it names why it was refused —
     // protected or denied — instead of looking like a revoke.
-    const refuse = (reason) => ({ app: app.name, reason, envelope: { isError: true, content: [{ type: 'text', text: `Error: ${reason}` }] } })
+    const refuse = (reason) => ({
+      app: app.name,
+      reason,
+      envelope: { isError: true, content: [{ type: 'text', text: `Error: ${reason}` }], error: { message: reason } },
+    })
     if (isProtectedApp({ name: app.name, id: app.id, path: app.path })) return refuse(`${bot.name} cannot use ${app.name}: that application is protected.`)
     if (identity.name === undefined && stableKey === undefined) return refuse(`${bot.name} cannot use an application without an identity.`)
     const decisions = decisionsOf(bot.id, sessionId)
