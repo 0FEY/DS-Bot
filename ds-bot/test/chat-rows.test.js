@@ -35,7 +35,7 @@ runInNewContext(bundle.outputFiles[0].text, {
   },
   queueMicrotask,
 })
-const { Bubbles, ChatRows, ThinkingRow, thinkingPreviewLine, syncGroupChains, claimLines, GroupMessage, TriggerCell, earlierClosedKey, mergeEarlierPage, earlierItems } = module.exports
+const { Bubbles, ChatRows, ThinkingRow, liveThinkingAt, thinkingPreviewLine, syncGroupChains, claimLines, GroupMessage, TriggerCell, earlierClosedKey, mergeEarlierPage, earlierItems } = module.exports
 
 const roster = { byId: { b: { id: 'b', name: 'Writer' } }, roomsById: {} }
 const MINUTE = 60_000
@@ -136,6 +136,12 @@ test('a live reasoning row titles "Thinking" with a ticking clock', () => {
   assert.equal(title.children[0], 'Thinking')
   assert.equal(title.children[1]?.type?.name, 'Elapsed')
   assert.equal(title.children[1]?.props.at <= Date.now() - 4000, true)
+  // liveThinkingAt subtracts settled ms from valid step.time and falls back to server turnAt when step.time is 0/missing.
+  assert.equal(liveThinkingAt({ thinking: { time: 20_000 }, ms: 3_000, turnAt: 10_000 }), 17_000)
+  assert.equal(liveThinkingAt({ thinking: { time: 0 }, ms: 3_000, turnAt: 10_000 }), 10_000)
+  assert.equal(liveThinkingAt({ thinking: {}, ms: undefined, turnAt: 10_000 }), 10_000)
+  assert.equal(liveThinkingAt({ thinking: { time: 0 }, ms: undefined, turnAt: 0 }), undefined)
+  assert.equal(liveThinkingAt({ thinking: undefined, ms: 3_000, turnAt: 10_000 }), undefined)
 })
 
 test('a settled reasoning row shows the turn’s thinking time when known', () => {

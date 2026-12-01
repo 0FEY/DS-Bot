@@ -51894,7 +51894,14 @@ function useFileMentions({ node, openFile, fileMentions, useTurnData }) {
     return tail?.closing?.finalNode.seq === seq ? fileMentions({ turn, seq, openFile }) : void 0;
   }, [fileMentions, openFile, seq, tail, turn]);
 }
-function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, useTurnData, useRoster, useUi, useTurnSteps, useTurnContext, actions }) {
+function liveThinkingAt({ thinking, ms, turnAt }) {
+  if (thinking === void 0) return void 0;
+  if (typeof thinking.time === "number" && Number.isFinite(thinking.time) && thinking.time > 0) {
+    return thinking.time - (ms ?? 0);
+  }
+  return typeof turnAt === "number" && Number.isFinite(turnAt) && turnAt > 0 ? turnAt : void 0;
+}
+function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, useTurnData, useRoster, useUi, useWork, useTurnSteps, useTurnContext, actions }) {
   const roster = useRosterPick(useRoster, ASSISTANT_ROSTER_FIELDS);
   const data = node.data;
   const steps = useTurnSteps(String(data.turn));
@@ -51912,6 +51919,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
   const liveActivity = groupPart === "response" || !running ? void 0 : stepLiveActivity(data);
   const thinking = groupPart === "response" || !shown ? void 0 : thinkingStep(members);
   const ms = useThinkingMs({ sessionId, turn: data.turn, settledSteps: members.filter((step) => step.status !== "running").length, skip: hidden || reasoning === "" });
+  const serverTurnAt = useWork?.((work) => thinking !== void 0 ? work?.turns?.[sessionId] : void 0);
   const hasSubagent = running && data.blocks.some((block) => block.kind === "reasoning" && String(block.text ?? "").includes("▸ Subagent"));
   const textLen = hasSubagent ? texts2.reduce((sum, text) => sum + text.length, 0) : 0;
   useLiveNote(actions, sessionId, `text:${node.key ?? data.seq}`, !hidden && running && texts2.length > 0 ? hasSubagent ? { text: true, len: textLen } : { text: true } : null);
@@ -51948,7 +51956,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
       textInteractionSource,
       // The live clock counts the settled steps too: backing `at` by the settled
       // time makes one Elapsed show settled + running.
-      ...thinking !== void 0 ? { at: typeof thinking.time === "number" ? thinking.time - (ms ?? 0) : void 0 } : { ms }
+      ...thinking !== void 0 ? { at: liveThinkingAt({ thinking, ms, turnAt: serverTurnAt }) } : { ms }
     }) : null,
     texts2.length ? (() => {
       const eventSeq = data.finalNode?.seq ?? data.seq;
@@ -54595,10 +54603,42 @@ function useRowEntrances(replacing) {
     };
   }, []);
 }
+function serverTurnStart({ sessionId, bot, room: room2, agentId, work }) {
+  const validTime = (value) => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : void 0;
+  const direct = validTime(work?.turns?.[sessionId]);
+  if (direct !== void 0) return direct;
+  if (room2 !== void 0) {
+    const part = currentPart(room2);
+    const roomTurn = validTime(work?.turns?.[part]) ?? validTime(work?.turns?.[room2.id]);
+    if (roomTurn !== void 0) return roomTurn;
+    const entries2 = (work?.rooms?.[room2.id] ?? []).filter((item) => item?.switching !== true && validTime(item?.since) !== void 0);
+    const active = entries2.filter((item) => item.tool !== "task");
+    const pool = active.length > 0 ? active : entries2;
+    if (pool.length > 0) return Math.min(...pool.map((item) => item.since));
+  }
+  if (bot !== void 0) {
+    const part = currentPart(bot);
+    const botTurn = validTime(work?.turns?.[part]) ?? validTime(work?.turns?.[bot.id]);
+    if (botTurn !== void 0) return botTurn;
+    const entry = work?.bots?.[bot.id];
+    if (entry && entry.roomId === void 0 && entry.switching !== true) {
+      const since = validTime(entry.since);
+      if (since !== void 0) return since;
+    }
+  }
+  if (agentId !== void 0) {
+    const since = validTime(work?.agents?.[agentId]?.since);
+    if (since !== void 0) return since;
+  }
+  return void 0;
+}
 function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatus, useLive: useLive2, useSession, useWork, actions }) {
   const roster = useRoster((value) => value);
+  const bot = roster.byId[sessionId];
+  const room2 = roster.roomsById[sessionId];
+  const agentId = !bot && !room2 ? roster.agentOf?.[sessionId] : void 0;
   const running = useSessionStatus((map) => map.get(sessionId)?.running === true);
-  const turnAt = useWork?.((work) => work.turns?.[sessionId]);
+  const turnAt = useWork?.((work) => serverTurnStart({ sessionId, bot, room: room2, agentId, work }));
   const runAt = (0, import_react42.useRef)(0);
   if (!running) runAt.current = 0;
   else if (runAt.current === 0) runAt.current = Date.now();
@@ -54621,8 +54661,6 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
     return () => window.removeEventListener("pointerdown", onDown, true);
   }, [bgOpen]);
   const pendingInput = useSession((snapshot) => freshInputAt(snapshot?.pendingSubmissions, steeredAt));
-  const bot = roster.byId[sessionId];
-  const room2 = roster.roomsById[sessionId];
   const moveAt = useWork?.((work) => {
     const entry = bot !== void 0 ? work.bots?.[bot.id] : room2 !== void 0 ? work.rooms?.[room2.id]?.find((item) => item.self === true) : void 0;
     return entry?.switching === true && entry.folder === true && entry.roomId === void 0 ? entry.since : 0;

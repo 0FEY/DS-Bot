@@ -4013,7 +4013,7 @@ export function install(rt) {
 
   function startRound(room, queued, agent, key = randomUUID(), anchor) {
     const controller = new AbortController()
-    const holder = { roomId: room.id, slots: [], starting: true, abort: controller, ...(anchor !== undefined ? { anchor } : {}) }
+    const holder = { roomId: room.id, slots: [], starting: true, startedAt: Date.now(), abort: controller, ...(anchor !== undefined ? { anchor } : {}) }
     holder.ready = new Promise((resolve) => { holder.settle = resolve })
     rt.roomProgress.set(key, holder)
     rt.publishFeed?.('live', {})
@@ -4106,6 +4106,7 @@ export function install(rt) {
 
     const round = {
       roomId: room.id,
+      startedAt: holder.startedAt,
       members: room.members,
       startSeq,
       goalRevision: room.goal?.revision,

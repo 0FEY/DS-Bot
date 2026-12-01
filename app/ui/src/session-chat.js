@@ -121,24 +121,70 @@ function collectUserEvents(events) {
   return out
 }
 
-// Recover reasoning start time from an activeAttempt's compact stream on reconnect,
-// falling back to `now` when live chunks arrive without a prior baseline timestamp.
-function reasoningStartFrom(log, existing, now) {
+function stepStartTimeOf(events, turn, step) {
+  if (!Array.isArray(events) || !Number.isInteger(turn)) return undefined
+  let hasEarlierAssistant = false
+  let turnStart
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i]
+    if (
+      event?.type === 'step/start'
+      && event.data?.turn === turn
+      && event.data?.step === step
+      && Number.isFinite(event.time)
+      && event.time > 0
+    ) {
+      return event.time
+    }
+    if (event?.type === 'assistant/message' && event.data?.turn === turn && event.data?.step !== step) {
+      hasEarlierAssistant = true
+    }
+    if (event?.type === 'turn/start' && event.data?.turn === turn) {
+      if (Number.isFinite(event.time) && event.time > 0) turnStart = event.time
+      break
+    }
+  }
+  return !hasEarlierAssistant ? turnStart : undefined
+}
+
+// Recover reasoning start time from server timestamps (live chunks, activeAttempt's
+// compact stream on reconnect, or the step/turn start event), falling back to `now`
+// only when no server timestamp exists.
+export function reasoningStartFrom(log, existing, now) {
   const writing = log.writing
   if (!writing) return Object.keys(existing).length === 0 ? existing : {}
   const attemptId = writing.attemptId ?? 'live'
-  if (attemptId in existing) return existing
-  for (const record of Array.isArray(writing.base) ? writing.base : []) {
-    if (record?.type === 'reasoning-chunks' && Number.isFinite(record.time0)) {
-      return { ...existing, [attemptId]: record.time0 }
-    }
-    if (record?.type === 'chunk' && record.chunk?.type === 'block-start' && record.chunk?.blockType === 'reasoning' && Number.isFinite(record.time)) {
-      return { ...existing, [attemptId]: record.time }
+  let serverStart = Number.isFinite(writing.reasoningStartedAt) && writing.reasoningStartedAt > 0
+    ? writing.reasoningStartedAt
+    : undefined
+  if (serverStart === undefined) {
+    for (const record of Array.isArray(writing.base) ? writing.base : []) {
+      if (record?.type === 'reasoning-chunks' && Number.isFinite(record.time0) && record.time0 > 0) {
+        serverStart = record.time0
+        break
+      }
+      if (
+        record?.type === 'chunk'
+        && Number.isFinite(record.time)
+        && record.time > 0
+        && (
+          (record.chunk?.type === 'block-start' && record.chunk?.blockType === 'reasoning')
+          || record.chunk?.type === 'reasoning-delta'
+        )
+      ) {
+        serverStart = record.time
+        break
+      }
     }
   }
+  if (serverStart !== undefined) {
+    return existing[attemptId] === serverStart ? existing : { ...existing, [attemptId]: serverStart }
+  }
+  if (attemptId in existing) return existing
   const blocks = writingBlocks(log)
   if (blocks.some(block => block?.type === 'reasoning' && typeof block.text === 'string' && block.text.trim() !== '')) {
-    return { ...existing, [attemptId]: now }
+    const stepStart = stepStartTimeOf(log.events, writing.turn, writing.step)
+    return { ...existing, [attemptId]: stepStart ?? now }
   }
   return existing
 }

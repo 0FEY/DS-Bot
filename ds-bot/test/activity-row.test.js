@@ -16,7 +16,7 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..
 const { outputFiles } = await build({
   stdin: {
     contents: [
-      "export { findHost, releaseHost, rowVisible, pickActivity, freshInputAt, backgroundActivity } from './src/client/activity-row.js'",
+      "export { findHost, releaseHost, rowVisible, pickActivity, freshInputAt, backgroundActivity, serverTurnStart } from './src/client/activity-row.js'",
       "export { clientErrors } from './src/client/diagnostics.js'",
     ].join('\n'),
     resolveDir: PLUGIN,
@@ -44,7 +44,7 @@ runInNewContext(outputFiles[0].text, {
   cancelAnimationFrame: id => clearTimeout(id),
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { findHost, releaseHost, rowVisible, pickActivity, freshInputAt, backgroundActivity, clientErrors } = module.exports
+const { findHost, releaseHost, rowVisible, pickActivity, freshInputAt, backgroundActivity, serverTurnStart, clientErrors } = module.exports
 
 // The shell renders its running status inside the flow, before the pending steering
 // rows, so hosting the row there puts it above an interjection's echo until the echo
@@ -661,5 +661,153 @@ test('ActivityIndicator shows animated Bot row for idle DM with active backgroun
     assert.equal(findNode(tree, n => n.props?.className === 'bt-typing'), null)
   } finally {
     unmount()
+  }
+})
+
+test('serverTurnStart resolves server timestamps for group chats, rolled-over parts, DMs, and classic agents (#2656)', () => {
+  const room = { id: 'r1', sessionId: 'r1-p2', name: 'Launch', members: ['b1', 'b2'], parts: ['r1', 'r1-p2'] }
+  // Direct work.turns hit wins.
+  assert.equal(serverTurnStart({
+    sessionId: 'r1-p2',
+    room,
+    work: { turns: { 'r1-p2': 10_000 }, rooms: { r1: [{ botId: 'b1', since: 12_000 }] } },
+  }), 10_000)
+
+  // Group chat with no room-session turn in work.turns anchors to earliest non-task active member.
+  assert.equal(serverTurnStart({
+    sessionId: 'r1',
+    room,
+    work: {
+      turns: {},
+      rooms: {
+        r1: [
+          { botId: 'b0', since: 5_000, tool: 'task' },
+          { botId: 'b1', since: 15_000 },
+          { botId: 'b2', since: 12_000 },
+          { botId: 'b3', since: 9_000, switching: true },
+        ],
+      },
+    },
+  }), 12_000)
+
+  // Rolled-over group where sessionId is room.id falls back to work.turns[currentPart(room)].
+  assert.equal(serverTurnStart({
+    sessionId: 'r1',
+    room,
+    work: { turns: { 'r1-p2': 11_000 }, rooms: {} },
+  }), 11_000)
+
+  // DM Bot with subagent-only work (no live turn in work.turns) anchors to work.bots[bot.id].since.
+  assert.equal(serverTurnStart({
+    sessionId: 'b1',
+    bot: { id: 'b1', name: 'Chief' },
+    work: { turns: {}, bots: { b1: { since: 18_000, tool: 'subagent' } } },
+  }), 18_000)
+
+  // Bot work belonging to a group does NOT leak into the Bot's 1:1 DM timer.
+  assert.equal(serverTurnStart({
+    sessionId: 'b1',
+    bot: { id: 'b1', name: 'Chief' },
+    work: { turns: {}, bots: { b1: { since: 18_000, roomId: 'r1' } } },
+  }), undefined)
+
+  // Classic agent falls back to work.agents[agentId].since.
+  assert.equal(serverTurnStart({
+    sessionId: 's-classic',
+    agentId: 'ag1',
+    work: { turns: {}, agents: { ag1: { since: 21_000 } } },
+  }), 21_000)
+})
+
+test('ActivityIndicator keeps server-anchored elapsed timer when leaving and re-entering a running group chat (#2656)', async () => {
+  const { outputFiles: compFiles } = await build({
+    stdin: { contents: "export { ActivityIndicator } from './src/client/activity-row.js'", resolveDir: PLUGIN },
+    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
+    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+  })
+  const makeEnv = () => {
+    const { React: baseReact, render: baseRender, unmount } = makeStatefulReact()
+    const deferredEffects = []
+    const React = {
+      ...baseReact,
+      useEffect: (fn, deps) => baseReact.useEffect(() => {
+        let cleanup
+        deferredEffects.push(() => { cleanup = fn() })
+        return () => { if (typeof cleanup === 'function') cleanup() }
+      }, deps),
+    }
+    const render = (el) => {
+      const tree = baseRender(el)
+      while (deferredEffects.length > 0) deferredEffects.shift()()
+      return tree
+    }
+    const compDom = new JSDOM('<!doctype html><body><div data-bt-flow id="flow"></div></body>')
+    const compMod = { exports: {} }
+    runInNewContext(compFiles[0].text, {
+      module: compMod, exports: compMod.exports,
+      document: compDom.window.document,
+      window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
+      Element: compDom.window.Element,
+      MutationObserver: compDom.window.MutationObserver,
+      requestAnimationFrame: fn => setTimeout(fn, 0),
+      cancelAnimationFrame: id => clearTimeout(id),
+      setTimeout: () => 1, clearTimeout: () => {},
+      require: name => (name === 'react' ? React : name === 'react-dom' ? { createPortal: node => node } : {}),
+    })
+    return { React, render, unmount, ActivityIndicator: compMod.exports.ActivityIndicator }
+  }
+
+  const findNode = (node, pred) => {
+    if (!node || typeof node !== 'object') return null
+    if (pred(node)) return node
+    for (const child of node.children ?? []) {
+      const hit = findNode(child, pred)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  const serverStartedAt = Date.now() - 14_000
+  const makeProps = () => ({
+    sessionId: 'r1',
+    away: false,
+    useRoster: sel => sel({
+      byId: { b1: { id: 'b1', name: 'Alpha' } },
+      roomsById: { r1: { id: 'r1', name: 'Launch', members: ['b1'] } },
+    }),
+    useSessionStatus: sel => sel(new Map([['r1', { running: true }]])),
+    useSession: sel => sel({ pendingSubmissions: [] }),
+    useLive: sel => sel({}),
+    useWork: sel => sel({
+      turns: {},
+      rooms: { r1: [{ botId: 'b1', since: serverStartedAt }] },
+      bots: { b1: { since: serverStartedAt, roomId: 'r1' } },
+      approvals: [],
+    }),
+    actions: { clearLive() {}, reportError() {} },
+  })
+
+  // First visit to the group chat.
+  const firstVisit = makeEnv()
+  try {
+    let tree = firstVisit.render(firstVisit.React.createElement(firstVisit.ActivityIndicator, makeProps()))
+    tree = firstVisit.render(firstVisit.React.createElement(firstVisit.ActivityIndicator, makeProps()))
+    const elapsed = findNode(tree, n => n.props?.className === 'bt-typing-time')
+    assert.ok(elapsed, 'group chat activity row renders elapsed clock')
+    assert.match(elapsed.children.join(''), /^· (14|15)s$/, 'first visit displays real server elapsed seconds')
+  } finally {
+    firstVisit.unmount()
+  }
+
+  // Re-entering the group chat remounts ActivityIndicator: timer must continue from serverStartedAt, not reset to 1s.
+  const secondVisit = makeEnv()
+  try {
+    let tree = secondVisit.render(secondVisit.React.createElement(secondVisit.ActivityIndicator, makeProps()))
+    tree = secondVisit.render(secondVisit.React.createElement(secondVisit.ActivityIndicator, makeProps()))
+    const elapsed = findNode(tree, n => n.props?.className === 'bt-typing-time')
+    assert.ok(elapsed, 're-entered group chat activity row renders elapsed clock')
+    assert.match(elapsed.children.join(''), /^· (14|15)s$/, 're-entering group chat continues from server start timestamp instead of resetting to 1s')
+  } finally {
+    secondVisit.unmount()
   }
 })

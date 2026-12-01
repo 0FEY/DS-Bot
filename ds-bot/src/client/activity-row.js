@@ -6,6 +6,7 @@ import { Elapsed, Shimmer, PHRASES, localActivityNote } from './cells.js'
 import { MoveIcon } from './icons.js'
 import { noteClientError } from './diagnostics.js'
 import { noHover, reducedEffects, reducedMotion } from './motion.js'
+import { currentPart } from './text.js'
 import { hostText, t } from './i18n.js'
 
 // -------------------------------------------------------------------------
@@ -211,10 +212,45 @@ function useRowEntrances(replacing) {
   }, [])
 }
 
+// Resolve the server-side start timestamp for a running conversation so switching
+// away and back continues the elapsed timer instead of resetting to client mount time.
+export function serverTurnStart({ sessionId, bot, room, agentId, work }) {
+  const validTime = value => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined)
+  const direct = validTime(work?.turns?.[sessionId])
+  if (direct !== undefined) return direct
+  if (room !== undefined) {
+    const part = currentPart(room)
+    const roomTurn = validTime(work?.turns?.[part]) ?? validTime(work?.turns?.[room.id])
+    if (roomTurn !== undefined) return roomTurn
+    const entries = (work?.rooms?.[room.id] ?? []).filter(item => item?.switching !== true && validTime(item?.since) !== undefined)
+    const active = entries.filter(item => item.tool !== 'task')
+    const pool = active.length > 0 ? active : entries
+    if (pool.length > 0) return Math.min(...pool.map(item => item.since))
+  }
+  if (bot !== undefined) {
+    const part = currentPart(bot)
+    const botTurn = validTime(work?.turns?.[part]) ?? validTime(work?.turns?.[bot.id])
+    if (botTurn !== undefined) return botTurn
+    const entry = work?.bots?.[bot.id]
+    if (entry && entry.roomId === undefined && entry.switching !== true) {
+      const since = validTime(entry.since)
+      if (since !== undefined) return since
+    }
+  }
+  if (agentId !== undefined) {
+    const since = validTime(work?.agents?.[agentId]?.since)
+    if (since !== undefined) return since
+  }
+  return undefined
+}
+
 export function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatus, useLive, useSession, useWork, actions }) {
   const roster = useRoster(value => value)
+  const bot = roster.byId[sessionId]
+  const room = roster.roomsById[sessionId]
+  const agentId = !bot && !room ? roster.agentOf?.[sessionId] : undefined
   const running = useSessionStatus(map => map.get(sessionId)?.running === true)
-  const turnAt = useWork?.(work => work.turns?.[sessionId])
+  const turnAt = useWork?.(work => serverTurnStart({ sessionId, bot, room, agentId, work }))
   // Until the host reports the turn's start, the clock counts from when this window
   // saw the run begin.
   const runAt = useRef(0)
@@ -236,8 +272,6 @@ export function ActivityIndicator({ sessionId, away = false, useRoster, useSessi
     return () => window.removeEventListener('pointerdown', onDown, true)
   }, [bgOpen])
   const pendingInput = useSession(snapshot => freshInputAt(snapshot?.pendingSubmissions, steeredAt))
-  const bot = roster.byId[sessionId]
-  const room = roster.roomsById[sessionId]
   // The one switch the row names: a working-folder move jumps the chat to a fresh
   // part while a turn is not running, so without it the conversation just empties.
   const moveAt = useWork?.((work) => {

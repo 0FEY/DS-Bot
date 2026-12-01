@@ -2735,6 +2735,23 @@ test('the team view says when each Session\'s running turn began, for the clock 
   assert.deepEqual((await host.call('state', {})).value.work.turns, {})
 })
 
+test('running group round publishes its server start timestamp in work.turns and clears it when done (#2656)', async (t) => {
+  const host = await start(t)
+  const before = Date.now()
+  const result = host.round('c1', host.say('@Tester 帮我看看'))
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  const during = (await host.call('state', {})).value
+  assert.ok(during.work.turns.r1 >= before && during.work.turns.r1 <= Date.now(), 'active group round exposes server startedAt in work.turns')
+  const firstStartedAt = during.work.turns.r1
+  host.begin('gc')
+  const whileSpeaking = (await host.call('state', {})).value
+  assert.equal(whileSpeaking.work.turns.r1, firstStartedAt, 'round start timestamp stays anchored while member is speaking')
+  host.finish('gc', '看完了。')
+  await settle(() => result() !== undefined)
+  const after = (await host.call('state', {})).value
+  assert.equal(after.work.turns.r1, undefined, 'group round start timestamp clears once round completes')
+})
+
 // 公开#124: a Bot deleted while it worked stayed "thinking" until DSH restarted, and the
 // Bot that had asked it something never heard back.
 test('deleting a working Bot clears its activity and tells the Bots waiting for its reply', async (t) => {
