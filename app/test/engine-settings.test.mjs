@@ -692,6 +692,93 @@ test('AgentPresetsSettingsPage omits verbose intro, supports whole-card 0ms opti
   assert.equal(findAll(immediate, n => n.props?.['data-preset-id'] === 'ptc')[0].props['data-active'], '')
 })
 
+test('ArchivedSessionsPage previews inactive Classic sessions and opens candidates without archiving', async () => {
+  let days = null
+  const calls = []
+  const opened = []
+  const { mod } = loadMod(async (endpoint, body) => {
+    calls.push([endpoint, body?.days])
+    if (endpoint === 'engine-archived-list') return { sessions: [{ id: 'archived', title: 'Already archived' }] }
+    if (endpoint === 'engine-inactive-sessions-set') {
+      days = body.days
+      return { enabled: days !== null, days }
+    }
+    assert.equal(endpoint, 'engine-inactive-sessions')
+    return {
+      enabled: days !== null,
+      days,
+      sessions: days === 7 ? [{ id: 'classic', title: 'Classic notes', inactiveDays: 14 }] : [],
+    }
+  })
+  const harness = createHarness(mod.ArchivedSessionsPage, {
+    onOpenClassicSession: id => opened.push(id),
+    close: () => opened.push('closed'),
+  })
+  const render = async () => {
+    await new Promise(resolve => setImmediate(resolve))
+    return harness.render()
+  }
+  const button = (tree, label) => findAll(tree, n => n.type === 'button' && textOf(n) === label)[0]
+  harness.render()
+  const off = await render()
+  assert.equal(button(off, 'Off').props['aria-pressed'], true)
+  assert.ok(button(off, '90 days'))
+  assert.match(textOf(off), /Nothing is archived automatically\./)
+  assert.doesNotMatch(textOf(off), /Classic notes/)
+
+  button(off, '7 days').props.onClick()
+  const enabled = await render()
+  assert.equal(button(enabled, '7 days').props['aria-pressed'], true)
+  const candidate = button(enabled, 'Classic notesInactive for 14 days')
+  assert.ok(candidate)
+  candidate.props.onClick()
+  assert.deepEqual(opened, ['classic', 'closed'])
+  assert.match(textOf(enabled), /Already archived/)
+  assert.equal(findAll(enabled, n => n.type === 'button' && textOf(n) === 'Restore').length, 1)
+
+  button(enabled, '30 days').props.onClick()
+  const empty = await render()
+  assert.equal(button(empty, '30 days').props['aria-pressed'], true)
+  assert.match(textOf(empty), /No inactive Classic sessions\./)
+
+  button(empty, 'Off').props.onClick()
+  const disabled = await render()
+  assert.equal(button(disabled, 'Off').props['aria-pressed'], true)
+  assert.doesNotMatch(textOf(disabled), /No inactive Classic sessions\./)
+  assert.deepEqual(calls.filter(([endpoint]) => endpoint !== 'engine-archived-list'), [
+    ['engine-inactive-sessions', undefined],
+    ['engine-inactive-sessions-set', 7],
+    ['engine-inactive-sessions', undefined],
+    ['engine-inactive-sessions-set', 30],
+    ['engine-inactive-sessions', undefined],
+    ['engine-inactive-sessions-set', null],
+  ])
+})
+
+test('ArchivedSessionsPage lets read-only windows open candidates but not change the preview', async () => {
+  const calls = []
+  const opened = []
+  const { mod } = loadMod(async endpoint => {
+    calls.push(endpoint)
+    if (endpoint === 'engine-archived-list') return { sessions: [] }
+    assert.equal(endpoint, 'engine-inactive-sessions')
+    return { enabled: true, days: 90, sessions: [{ id: 'old', title: 'Old notes', inactiveDays: 100 }] }
+  })
+  const harness = createHarness(mod.ArchivedSessionsPage, { readOnly: true, onOpenClassicSession: id => opened.push(id) })
+  harness.render()
+  await new Promise(resolve => setImmediate(resolve))
+  const tree = harness.render()
+  const control = findAll(tree, n => n.props?.['aria-label'] === 'Preview after')[0]
+  const options = findAll(control, n => n.type === 'button')
+  assert.equal(options.length, 4)
+  assert.ok(options.every(n => n.props.disabled))
+  assert.equal(options.find(n => textOf(n) === '90 days').props['aria-pressed'], true)
+  options[0].props.onClick()
+  findAll(tree, n => n.type === 'button' && textOf(n) === 'Old notesInactive for 100 days')[0].props.onClick()
+  assert.deepEqual(opened, ['old'])
+  assert.deepEqual(calls.sort(), ['engine-archived-list', 'engine-inactive-sessions'])
+})
+
 test('registerEngineSettingsPlugin registers web-search and engine-diagnostics slots and forwards props', () => {
   const { mod } = loadMod()
   const slots = mod.createSlotRegistry()
@@ -714,6 +801,15 @@ test('registerEngineSettingsPlugin registers web-search and engine-diagnostics s
   assert.equal(lazyNodes.length, 2)
   assert.equal(lazyNodes[1].props.subTarget, 'shell')
   assert.equal(lazyNodes[1].props.openToken, 2)
+
+  const onOpenClassicSession = () => {}
+  const ArchivedProbe = () => {
+    const bridge = mod.useDshSettingsBridge(slots, { surfaceMode: 'agent', readOnly: true, onOpenClassicSession })
+    return bridge.renderSlot(mod.SETTINGS_SECTION_SLOT, {}, { only: 'archived-sessions' })
+  }
+  const [archived] = findAll(createHarness(ArchivedProbe).render(), n => n.type === 'lazy-stub')
+  assert.equal(archived.props.onOpenClassicSession, onOpenClassicSession)
+  assert.equal(archived.props.readOnly, true)
 })
 
 test('AccountSettingsPage opens view.attempt.authorizeUrl on sign-in and supports cancel and sign-out', async () => {
