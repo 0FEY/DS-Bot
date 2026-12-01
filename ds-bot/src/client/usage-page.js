@@ -12,6 +12,7 @@ import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { SelectMenu } from './select-menu.js'
 import { DAY_MS, HOUR, HOUR_MS, MODEL, OWNER, RANGES, compact, dayKey, hourMs, mondayOf, percent, spanRange, summarize, tokensOf } from './usage-data.js'
 import { memo } from './memo.js'
+import { DelayedLoading } from './delayed-loading.js'
 
 // Usage page: the host's ledger as hourly rows, summed here by hour, day, week, or
 // month, over a preset range or days picked on a calendar. The overview stacks the
@@ -543,7 +544,7 @@ const Heat = memo(function Heat({ view, ownerAt, modelAt, paint, index }) {
 }, undefined, 'Heat')
 
 function Skeleton() {
-  return h('div', { className: 'bt-us', 'aria-busy': true },
+  return h(DelayedLoading, null,
     h('div', { className: 'bt-us-skel', style: { height: 32, width: 320, borderRadius: 999 } }),
     h('div', { className: 'bt-us-sheet bt-us-skel-sheet' },
       h('div', { className: 'bt-us-skel', style: { height: 94 } }),
@@ -791,7 +792,8 @@ export function UsagePage({ roster, actions, focusId }) {
   useEffect(() => { root.current?.closest('.bt-settings-scroll')?.scrollTo?.({ top: 0 }) }, [focusId])
 
   if (!view) {
-    return error ? h('div', { className: 'bt-error', role: 'alert', style: { padding: 0 } }, error) : h(Skeleton)
+    return error ? h('div', { className: 'bt-error', role: 'alert', style: { padding: 0 } }, error)
+      : h('div', { className: 'bt-us', 'aria-busy': true }, h(Skeleton))
   }
   if (view.rows.length === 0) {
     return h('div', { className: 'bt-us', 'data-tour': 'usage-tabs' },

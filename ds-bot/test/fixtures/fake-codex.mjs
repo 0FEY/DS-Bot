@@ -204,6 +204,17 @@ function runTurn(thread, turnId, text, effort, images = []) {
     notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
     return
   }
+  if (text.includes('group-buffered-promise')) {
+    const promise = "I'll check the logs."
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'opening', type: 'agentMessage', text: 'I found the build logs.' } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-1', type: 'reasoning', content: ['The build log is the best place to look.'] } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'promise', type: 'agentMessage', text: promise } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-2', type: 'reasoning', content: ['Which log would show the error?'] } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: promise } })
+    thread.turn = undefined
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    return
+  }
   // What the thread was opened with, for a test that checks the fields.
   // A turn that stays open until a steer lands on it.
   if (text.includes('hold')) return
@@ -219,6 +230,97 @@ function runTurn(thread, turnId, text, effort, images = []) {
       internal: process.env.DSH_CODEX_INTERNAL_PROBE !== undefined,
     }))`], { encoding: 'utf8' })
     notice('item/completed', { threadId: thread.id, turnId, item: { id: 'i2', type: 'agentMessage', text: (probe.stdout ?? '').trim() } })
+    thread.turn = undefined
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    return
+  }
+  if (text.includes('group-promise')) {
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'promise', type: 'agentMessage', text: "I'll check the logs." } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought', type: 'reasoning', content: ['Which log would show the error?'] } })
+    thread.turn = undefined
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    return
+  }
+  if (text.includes('group-progress')) {
+    for (let step = 1; step <= 3; step += 1) {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: `text-${step}`, type: 'agentMessage', text: `Starting step ${step}.` } })
+      notice('item/started', { threadId: thread.id, turnId, item: { id: `command-${step}`, type: 'commandExecution', command: `echo step-${step}` } })
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: `command-${step}`, type: 'commandExecution', exitCode: 0 } })
+    }
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'final', type: 'agentMessage', text: 'All steps completed.' } })
+    thread.turn = undefined
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    return
+  }
+  if (text.includes('group-buffered-written-call')) {
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'opening', type: 'agentMessage', text: 'I found the build logs.' } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-1', type: 'reasoning', content: ['The build log is the best place to look.'] } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'written', type: 'agentMessage', text: 'Reading the log headers. <tool_call><function=read></function></tool_call>' } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-2', type: 'reasoning', content: ['The header explains the failure.'] } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: 'I checked the latest log.' } })
+    thread.turn = undefined
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    return
+  }
+  if (text.includes('group-written-call-only')) {
+    if (text.includes('after-command')) {
+      notice('item/started', { threadId: thread.id, turnId, item: { id: 'command', type: 'commandExecution', command: 'ls' } })
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'command', type: 'commandExecution', exitCode: 0 } })
+    }
+    if (text.includes('with-progress')) {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'opening', type: 'agentMessage', text: 'I found the build logs.' } })
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-1', type: 'reasoning', content: ['The build log is the best place to look.'] } })
+      const lines = ['Reading the log headers.']
+      if (text.includes('with-progress-suffix')) lines.push('Checking the build number.', 'Reading the log headers.', 'The logs show a port conflict.')
+      else if (text.includes('with-progress-health')) lines.splice(0, 1, 'Healthy.', 'Correction: unhealthy.', 'Healthy.', 'Correction: unhealthy after recheck.')
+      else if (text.includes('with-progress-twice')) lines.push('Reading the log headers.')
+      for (const [index, line] of lines.entries()) {
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: `progress-${index}`, type: 'agentMessage', text: line } })
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: `thought-${index + 2}`, type: 'reasoning', content: ['The log headers should show the error.'] } })
+      }
+    }
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'written', type: 'agentMessage', text: '<tool_call><function=read></function></tool_call>' } })
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought', type: 'reasoning', content: ['I need to read the logs.'] } })
+    thread.turn = undefined
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    return
+  }
+  if (text.includes('group-health-recheck')) {
+    const updates = ['The deployment is healthy.', 'Correction: the deployment is unhealthy.', 'The deployment is healthy.']
+    for (const [index, text] of updates.entries()) {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: `update-${index}`, type: 'agentMessage', text } })
+      if (index < updates.length - 1) notice('item/completed', { threadId: thread.id, turnId, item: { id: `recheck-${index}`, type: 'reasoning', content: ['Check again.'] } })
+    }
+    thread.turn = undefined
+    notice('turn/completed', { threadId: thread.id, turnId, turn: { id: turnId, status: 'completed' } })
+    return
+  }
+  if (text.includes('group-repeat-progress')) {
+    if (text.includes('group-repeat-progress-health')) {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'correction', type: 'agentMessage', text: 'Correction: unhealthy.' } })
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought', type: 'reasoning', content: ['Check again.'] } })
+      const closing = text.includes('health-pass') ? '[PASS]' : 'Healthy.'
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: closing } })
+      if (text.includes('group-repeat-progress-health-live')) {
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: 'last-thought', type: 'reasoning', content: ['Recheck finished.'] } })
+      }
+    } else if (text.includes('group-repeat-progress-final')) {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: 'Reading the log headers.' } })
+    } else {
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'repeat', type: 'agentMessage', text: 'Reading the log headers.' } })
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought', type: 'reasoning', content: ['The header explains the failure.'] } })
+      if (text.includes('group-repeat-progress-twice')) {
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: 'repeat-2', type: 'agentMessage', text: 'Reading the log headers.' } })
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: 'read-again', type: 'reasoning', content: ['Check again.'] } })
+      }
+      const recheck = text.includes('group-repeat-progress-recheck') || text.includes('group-repeat-progress-corrected')
+      if (recheck) {
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: 'correction', type: 'agentMessage', text: 'Correction: the headers may be stale.' } })
+        notice('item/completed', { threadId: thread.id, turnId, item: { id: 'thought-2', type: 'reasoning', content: ['Check again.'] } })
+      }
+      const closing = recheck || text.includes('twice-plus-one') ? 'Reading the log headers.' : 'The logs show a port conflict.'
+      notice('item/completed', { threadId: thread.id, turnId, item: { id: 'closing', type: 'agentMessage', text: closing } })
+    }
     thread.turn = undefined
     notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
     return
