@@ -368,4 +368,20 @@ test('reconcileLostWorks abandons all lost works (open + paused) before kicking 
   assert.equal(kicks, 1, 'reconcileLostWorks must kick scheduler once after abandoning the full batch')
   assert.equal(unreadAtKick, 2, 'both open and paused lost works must already be settled into parent inbox when scheduler kicks')
   assert.equal(rt.coordDb.getWork(fg.workId).status, 'queued')
+
+  // Abandoning an orphan lost work with no parent/asker must NOT kick the scheduler for unrelated queued works.
+  const orphanLost = rt.coordDb.createWork({ workId: 'task:orphan-lost', workRef: 'WL3', botId: 'ghost-bot', kind: 'task', logicalAddress: 'task:orphan-lost', status: 'paused' }).work
+  rt.coordDb.createWork({ workId: 'task:unrelated-queued', workRef: 'WL4', botId: 'b', kind: 'task', logicalAddress: 'task:unrelated-queued', status: 'queued' })
+  rt.reconcileLostWorks()
+  assert.equal(rt.coordDb.getWork(orphanLost.workId).status, 'stopped')
+  assert.equal(kicks, 1, 'no-wake abandonment must not trigger a scheduler kick')
+
+  // Passing { kick: false } (as startup adoptLiveWork does) defers kicking even when a parent wakes.
+  const fg2 = rt.coordDb.ensureForegroundWork({ botId: 'c', workId: 'fg:c', logicalAddress: 'foreground:c', sessionId: 'c' }).work
+  const lostDeferred = rt.coordDb.createWork({ workId: 'task:lost-deferred', workRef: 'WL5', botId: 'ghost-bot', kind: 'task', logicalAddress: 'task:lost-deferred', parentWorkId: fg2.workId }).work
+  rt.coordDb.createCall({ callId: 'c-lost-deferred', parentWorkId: fg2.workId, childWorkId: lostDeferred.workId, callerBotId: 'c', calleeBotId: 'ghost-bot', returnAddress: fg2.logicalAddress })
+  rt.coordDb.parkWaiting(fg2.workId)
+  rt.reconcileLostWorks({ kick: false })
+  assert.equal(rt.coordDb.getWork(fg2.workId).status, 'queued')
+  assert.equal(kicks, 1, 'reconcileLostWorks({ kick: false }) must defer scheduling to caller')
 })

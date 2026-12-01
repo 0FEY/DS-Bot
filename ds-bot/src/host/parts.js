@@ -4403,8 +4403,15 @@ export function install(rt) {
         continue
       }
       if (event.type === 'deliverables/presented') {
-        const files = Array.isArray(event.data?.files) ? event.data.files.filter(file => typeof file?.path === 'string') : []
-        if (files.length > 0) presented.push({ turn: event.data?.turn ?? turn, seq: event.seq, files })
+        const files = Array.isArray(event.data?.files) ? event.data.files.flatMap((file, index) => (
+          typeof file?.path === 'string' && file.path.trim() !== '' ? [{ ...file, index }] : []
+        )) : []
+        const deliveryTurn = event.data?.turn ?? turn
+        if (files.length > 0 && options.deliverables === true) {
+          if (!hidden.has(deliveryTurn)) stamp(event, { kind: 'deliverables', sessionId: partId, time: event.time, files })
+        } else if (files.length > 0) {
+          presented.push({ turn: deliveryTurn, seq: event.seq, files })
+        }
         continue
       }
       if (event.type === 'assistant/message') {
@@ -4588,7 +4595,7 @@ export function install(rt) {
       if (owner === undefined) continue
       owner.files = [
         ...(owner.files ?? []),
-        ...entry.files.map((file, index) => ({ name: String(file.path).split(/[\\/]/).pop() || 'file', sessionId: partId, seq: entry.seq, index })),
+        ...entry.files.map(file => ({ name: String(file.path).split(/[\\/]/).pop() || 'file', sessionId: partId, seq: entry.seq, index: file.index })),
       ]
     }
     return items
@@ -4662,7 +4669,7 @@ export function install(rt) {
     return { items, cursor: more ? { part: index, beforeSeq: events[0].seq } : index > 0 ? { part: index - 1 } : null }
   }
 
-  async function earlierPage(sessionId, cursor) {
+  async function earlierPage(sessionId, cursor, deliverables = false) {
     const past = rt.pastOwners.get(sessionId)
     // A group's own Session is its own chain of parts like a Bot's own chat: its
     // current Session and every earlier `room.parts` page the same "Load earlier".
@@ -4677,7 +4684,7 @@ export function install(rt) {
       // Aside cards belong to the part that was current when they were asked, so
       // they ride along with that part's history instead of the team view.
       const btw = botId === undefined ? [] : (await rt.btwPartCards?.(botId, parts[index].sessionId)) ?? []
-      const page = await partPage(parts, index, nextCursor, false, { hasBtw: btw.length > 0 })
+      const page = await partPage(parts, index, nextCursor, false, { hasBtw: btw.length > 0, deliverables })
       const hasContent = page.items.some(item => item.kind !== 'divider') || btw.length > 0
       const emptyWholePart = !hasContent && !Number.isInteger(nextCursor?.beforeSeq) && (page.cursor === null || page.cursor.part !== index)
       if (!emptyWholePart || page.cursor === null) return { ...page, btw, partIndex: index, startedAt: parts[at].startedAt }

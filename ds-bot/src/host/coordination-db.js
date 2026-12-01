@@ -765,7 +765,7 @@ export function openCoordinationDb({
       "SELECT seq FROM inbox WHERE work_id = ? AND seq > ? AND read_at IS NULL AND kind IN ('request', 'revise', 'ask') ORDER BY seq ASC LIMIT 1",
     ),
     hasUnreadForegroundInterruptingAfter: db.prepare(
-      "SELECT seq FROM inbox WHERE work_id = ? AND seq > ? AND read_at IS NULL AND (kind IN ('request', 'revise', 'ask') OR (kind = 'result' AND sender_address LIKE 'room-report:%')) ORDER BY seq ASC LIMIT 1",
+      "SELECT seq FROM inbox WHERE work_id = ? AND seq > ? AND read_at IS NULL AND kind <> 'note' ORDER BY seq ASC LIMIT 1",
     ),
     insertInbox: db.prepare(`
       INSERT INTO inbox (
@@ -1643,10 +1643,13 @@ export function openCoordinationDb({
           if (allRequiredCleared && workRow.status === 'waiting') {
             db.prepare("UPDATE works SET status = 'idle', updated_at = ? WHERE work_id = ?").run(ts, workRow.work_id)
           }
-        } else if (allRequiredCleared || allBlockingCleared) {
+        } else if ((workRow.kind === 'foreground' && inboxMessage !== undefined) || allRequiredCleared || allBlockingCleared) {
           db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, workRow.work_id)
           const priority = workRow.kind === 'foreground' ? 'foreground' : workRow.priority
-          enqueueReadyInternal(workRow, priority, 'waits_satisfied', ts)
+          const wakeReason = afterRequired === 0
+            ? 'waits_satisfied'
+            : (workRow.kind === 'foreground' ? 'foreground_wait_resolved' : 'waits_satisfied')
+          enqueueReadyInternal(workRow, priority, wakeReason, ts)
           workWoken = true
         }
       }
@@ -2213,8 +2216,9 @@ export function openCoordinationDb({
       const checkRevision = expectedRevision ?? work.claimed_revision
       const checkSeq = expectedInboxSeq ?? work.claimed_inbox_seq ?? 0
       const revisionChanged = checkRevision !== null && checkRevision !== undefined && work.revision !== checkRevision
-      // When live required waits remain open, partial `result`/`answer` messages wait in inbox until
-      // all live required waits resolve; held/paused call children on non-group works do not block waking.
+      // When live required waits remain open, non-foreground works hold partial `result`/`answer`
+      // messages until all live required waits resolve (ignoring held/paused call children on
+      // non-group works); foreground works wake on any unread non-note message (#2695, #2707).
       const unreadWaking = blockingReqWaits > 0
         ? (work.kind === 'foreground'
             ? stmt.hasUnreadForegroundInterruptingAfter.get(workId, checkSeq)
@@ -2468,7 +2472,8 @@ export function openCoordinationDb({
           const afterReq = stmt.countOpenRequiredWaits.get(asker.work_id).n
           const latestAsker = stmt.getWork.get(asker.work_id)
           const afterBlocking = latestAsker ? blockingRequiredWaitsFor(latestAsker) : 0
-          const askerUnblocked = (beforeReq > 0 && afterReq === 0)
+          const askerUnblocked = latestAsker.kind === 'foreground'
+            || (beforeReq > 0 && afterReq === 0)
             || (beforeBlocking > 0 && afterBlocking === 0)
           if (askerUnblocked && (latestAsker.status === 'waiting' || latestAsker.status === 'idle')) {
             db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, asker.work_id)
@@ -2549,18 +2554,36 @@ export function openCoordinationDb({
               waitRow.wait_id,
             )
             if (shouldNotifyParent) stmt.cancelOtherStaleRequiredCallWaits.run(ts, ts, parent.work_id, workId)
+            const afterReq = stmt.countOpenRequiredWaits.get(parent.work_id).n
             const latestParent = stmt.getWork.get(parent.work_id)
             const afterBlocking = blockingRequiredWaitsFor(latestParent)
-            if (shouldNotifyParent && ((latestParent.kind === 'foreground' && work.origin_kind === 'group_report') || (wasRequired && afterBlocking === 0))) {
+            // A foreground chat never settles to `done` and hosts independent user delegations,
+            // so every settled child call wakes it instead of holding completed answers behind
+            // unrelated sibling waits (#2695). Non-foreground works keep the live-waits barrier
+            // while ignoring held (`paused`/`needs_verification`/`stopping`) call children (#2707).
+            if (shouldNotifyParent && (latestParent.kind === 'foreground' || (wasRequired && afterBlocking === 0))) {
               if (latestParent.status === 'waiting' || latestParent.status === 'idle') {
                 satisfiedParents.push(parent.work_id)
                 db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, parent.work_id)
                 const priority = latestParent.kind === 'foreground' ? 'foreground' : latestParent.priority
-                enqueueReadyInternal(latestParent, priority, 'waits_satisfied', ts)
+                const wakeReason = afterReq === 0
+                  ? 'waits_satisfied'
+                  : (latestParent.kind === 'foreground' ? 'foreground_child_result' : 'waits_satisfied')
+                enqueueReadyInternal(latestParent, priority, wakeReason, ts)
                 wokenParents.push(parent.work_id)
               } else if (latestParent.status === 'running') {
                 satisfiedParents.push(parent.work_id)
               }
+            }
+          } else if (shouldNotifyParent && parent.kind === 'foreground') {
+            const latestParent = stmt.getWork.get(parent.work_id)
+            if (latestParent && (latestParent.status === 'waiting' || latestParent.status === 'idle')) {
+              satisfiedParents.push(parent.work_id)
+              db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, parent.work_id)
+              enqueueReadyInternal(latestParent, 'foreground', 'foreground_child_result', ts)
+              wokenParents.push(parent.work_id)
+            } else if (latestParent?.status === 'running') {
+              satisfiedParents.push(parent.work_id)
             }
           }
         }
