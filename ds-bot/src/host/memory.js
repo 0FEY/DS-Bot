@@ -2875,6 +2875,7 @@ export function install(rt) {
       if (reply === '') throw new Error(`${route.provider}/${route.model} wrote nothing; no answer was written`)
       return reply
     }
+    if (reviewRoute !== undefined) return oneShot(route, system, text, tag, signal)
     try {
       return await oneShot(route, system, text, tag, signal)
     } catch (error) {
