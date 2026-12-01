@@ -308,8 +308,9 @@ const outputOf = async (file, args, options) => {
 const PACKAGES_KEY = 'HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages'
 
 async function bundledCodex(env, query, fileExists) {
-  if (!env.SystemRoot || !win32.isAbsolute(env.SystemRoot)) return undefined
-  const output = await query(win32.join(env.SystemRoot, 'System32', 'reg.exe'), ['query', PACKAGES_KEY, '/s', '/f', 'OpenAI.Codex_', '/d'])
+  const systemRoot = envValue(env, 'SystemRoot', 'win32')
+  if (!win32.isAbsolute(systemRoot)) return undefined
+  const output = await query(win32.join(systemRoot, 'System32', 'reg.exe'), ['query', PACKAGES_KEY, '/s', '/f', 'OpenAI.Codex_', '/d'])
   const roots = [...(output ?? '').matchAll(/^\s*PackageRootFolder\s+REG_SZ\s+([^\r\n]+)$/gimu)]
     .map(match => match[1].trim())
     .filter(root => win32.isAbsolute(root) && /^OpenAI\.Codex_/iu.test(win32.basename(root)))
@@ -318,8 +319,9 @@ async function bundledCodex(env, query, fileExists) {
 }
 
 async function bundledClaude(env, readDirs, fileExists) {
-  if (!env.LOCALAPPDATA || !win32.isAbsolute(env.LOCALAPPDATA)) return undefined
-  const base = win32.join(env.LOCALAPPDATA, 'Claude-Data')
+  const localAppData = envValue(env, 'LOCALAPPDATA', 'win32')
+  if (!win32.isAbsolute(localAppData)) return undefined
+  const base = win32.join(localAppData, 'Claude-Data')
   let newest
   let executable
   for (const pkg of await readDirs(base)) {

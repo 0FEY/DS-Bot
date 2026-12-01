@@ -40,6 +40,7 @@ test('Windows desktop bundles resolve only the Codex package and the newest veri
   const options = { env, query, readDirs: dir => dirs.get(dir) ?? [], fileExists: path => files.has(path) }
   const claude = win32.join(versions('second'), '2.1.10', 'build', 'claude.exe')
   assert.deepEqual(await windowsBundledClis(options), { codex: codex('OpenAI.Codex_10'), claude })
+  assert.deepEqual(await windowsBundledClis({ ...options, env: { SYSTEMROOT: env.SystemRoot, localappdata: env.LOCALAPPDATA } }), { codex: codex('OpenAI.Codex_10'), claude })
   assert.deepEqual(await windowsBundledClis({ ...options, query: () => undefined }), { codex: undefined, claude })
   assert.deepEqual(await windowsBundledClis({ ...options, env: { SystemRoot: env.SystemRoot } }), { codex: codex('OpenAI.Codex_10'), claude: undefined })
 })
