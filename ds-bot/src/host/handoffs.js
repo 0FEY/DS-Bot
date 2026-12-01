@@ -1351,7 +1351,11 @@ export function install(rt) {
     if (!writableCoordDb()) return { paused: false, reason: 'readonly', pausedWorkIds: [] }
     const work = findDbWork(idOrRef)
     if (work === undefined) return { paused: false, reason: 'not_found', pausedWorkIds: [] }
-    return rt.coordDb.pauseWork(work.workId, { reason, detail, status, pauseChain })
+    const res = rt.coordDb.pauseWork(work.workId, { reason, detail, status, pauseChain })
+    if (res.wokenParents?.length > 0) {
+      void rt.kickScheduler?.().catch(() => {})
+    }
+    return res
   }
 
   function resumeWork(idOrRef, { resumeChain = true, resetProgress = true, reason = 'user_resume' } = {}) {
@@ -1439,7 +1443,7 @@ export function install(rt) {
   // Gives up waiting on one child work/call: settles it as stopped with an explicit result
   // in SQLite so the parent wakes immediately once required waits reach zero, and any late
   // result is archived without resurrecting the work.
-  function abandonWork(idOrRef, reason = 'user') {
+  function abandonWork(idOrRef, reason = 'user', { kick = true, onWake } = {}) {
     if (!writableCoordDb()) return false
     let work = findDbWork(idOrRef)
     if (work === undefined) {
@@ -1506,8 +1510,10 @@ export function install(rt) {
       error: { code: 'work/abandoned', message: reason, abandoned: true },
     })
     void rt.abortWorkExecution?.(work.workId, { reason: `abandoned:${reason}`, by: reason }).catch(() => {})
-    if (res.wokenParents?.length > 0 || res.wokenAskers?.length > 0) {
-      void rt.kickScheduler?.().catch(() => {})
+    const woke = res.wokenParents?.length > 0 || res.wokenAskers?.length > 0
+    if (woke) {
+      onWake?.()
+      if (kick !== false) void rt.kickScheduler?.().catch(() => {})
     }
     return true
   }
@@ -1764,14 +1770,20 @@ export function install(rt) {
   }
 
   // Startup sweep for works whose target Bot or group no longer exists.
-  function reconcileLostWorks() {
+  // Abandon the full batch before kicking the scheduler so a parent with multiple
+  // lost children (open + paused) receives all abandoned results in one batched wake,
+  // and only kick when at least one parent/asker actually woke (or defer via `kick: false`
+  // during startup recovery so `adoptLiveWork` runs its single post-recovery kick).
+  function reconcileLostWorks({ kick = true } = {}) {
     if (!hasExistingCoordDb() || !writableCoordDb()) return
     const active = rt.coordDb.listWorks({ activeOnly: true, limit: 1000 })
+    let wokeAny = false
     for (const work of active) {
       if (work.kind === 'foreground' || work.originKind === 'request_dedup') continue
       const targetGone = work.roomId ? rt.roomOf(work.roomId) === undefined : rt.botOf(work.botId) === undefined
-      if (targetGone) abandonWork(work.workId, 'gone')
+      if (targetGone) abandonWork(work.workId, 'gone', { kick: false, onWake: () => { wokeAny = true } })
     }
+    if (kick !== false && wokeAny) void rt.kickScheduler?.().catch(() => {})
   }
 
   // A deleted Bot answers no more work and waits for none.
@@ -1848,12 +1860,29 @@ export function install(rt) {
           const target = askWaits[0].targetWorkId ? db.getWork(askWaits[0].targetWorkId) : undefined
           lines.push(`waiting for ${nameOf(target?.botId) ?? 'the caller'} to answer a question on ${work.workRef ?? work.workId}`)
         } else if (callWaits.length > 0 && work.status !== 'running') {
-          const names = [...new Set(callWaits.map((w) => {
+          let stalledWaitCount = 0
+          const describeCallWait = (w) => {
             const child = w.targetWorkId ? db.getWork(w.targetWorkId) : undefined
-            if (child?.roomId) return `group "${rt.roomOf(child.roomId)?.name ?? 'a group'}"`
-            return nameOf(child?.botId) ?? child?.title ?? 'a teammate'
-          }))]
-          lines.push(`waiting for ${names.join(' and ')} to hand back work`)
+            const label = child?.roomId
+              ? `group "${rt.roomOf(child.roomId)?.name ?? 'a group'}"`
+              : (nameOf(child?.botId) ?? child?.title ?? 'a teammate')
+            const stalledStatus = !child || TERMINAL_STATUSES.has(child.status)
+              ? 'stalled'
+              : ['paused', 'needs_verification', 'idle', 'stopping'].includes(child.status)
+                ? child.status
+                : undefined
+            if (stalledStatus === undefined) return label
+            stalledWaitCount += 1
+            const ref = child?.workRef ? ` #${child.workRef}` : ''
+            return `${label}${ref} (${stalledStatus})`
+          }
+          const names = [...new Set(callWaits.map(describeCallWait))]
+          const unreadResults = db.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 100 })
+            .filter(msg => msg.kind === 'result')
+          const blockedHint = stalledWaitCount > 0 && unreadResults.length > 0
+            ? ` (${unreadResults.length} unread result${unreadResults.length === 1 ? '' : 's'} held behind ${stalledWaitCount} stalled wait${stalledWaitCount === 1 ? '' : 's'}; use cancel_work to clear a stuck wait)`
+            : ''
+          lines.push(`waiting for ${names.join(' and ')} to hand back work${blockedHint}`)
         }
       }
     }

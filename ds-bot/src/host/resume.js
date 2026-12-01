@@ -678,7 +678,9 @@ export function install(rt) {
         rt.warn?.('ds-bot: replaying undelivered legacy replies failed: %s', error?.message ?? error)
       }
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-      rt.reconcileLostWorks?.()
+      // Defer scheduler kick until post-recovery sweep completes below (`kickScheduler()`),
+      // so abandoning lost works never dispatches unrelated queued tasks mid-recovery.
+      rt.reconcileLostWorks?.({ kick: false })
 
       // Cancel orphan open `approval` waits whose in-memory approval no longer exists after
       // a host restart; otherwise their `required=1` wait would permanently deadlock the work.
