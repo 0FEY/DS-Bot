@@ -1281,8 +1281,8 @@ export function install(rt) {
           staged.set(id, { mediaType, data, byteLength, ...(name ? { name } : {}), at: now })
           return ok({ id })
         }
-        // A file for the next `send`: held here until `sendUser` resolves the receiving
-        // Session (after any foreground rollover) and uploads it through DSH's fileUploads.
+        // Hold a file for the next `send` until `sendUser` resolves the receiving
+        // Session and stages it through DSH's fileUploads.
         case 'stage-file': {
           if (typeof ctx.get?.('fileUploads')?.uploadStream !== 'function') {
             return fail('File uploads are not available on this host', 'bot/refused')

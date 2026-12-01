@@ -149,7 +149,7 @@ function createHarness(initialState, { onPrompt, onUpload } = {}) {
       const s = ensureSession(address.sessionId)
       return { records: s.events.map(event => ({ event })), hasMore: false }
     },
-    prompt: async ({ requestId, sessionId, content }) => {
+    prompt: async ({ requestId, sessionId, content, mode }) => {
       for (const block of content ?? []) {
         if (block.type === 'file' && uploads.get(block.receiptId)?.sessionId !== sessionId) {
           throw Object.assign(new Error('File was not uploaded for this session.'), {
@@ -157,7 +157,8 @@ function createHarness(initialState, { onPrompt, onUpload } = {}) {
           })
         }
       }
-      prompted.push({ requestId, sessionId, content })
+      prompted.push({ requestId, sessionId, content, mode })
+      if (mode === 'queue' && agents.get(sessionId)?.status === 'running') return
       const text = (content ?? []).filter(b => b.type === 'text').map(b => b.text).join('\n')
       emitSessionEvent(sessionId, { type: 'turn/start', seq: ++seqCounter, time: Date.now(), data: { turn: 1 } })
       emitSessionEvent(sessionId, {
@@ -529,9 +530,41 @@ test('full REST + SSE + Idempotency + Upload + Memory + Events + MCP + OpenAI co
   assert.equal(privCreate.status, 400)
 })
 
-test('API chat attachments use the receiving Session after a foreground handoff', async (t) => {
-  const h = createHarness(undefined, { onPrompt: async () => {} })
+test('API chat attachments queue on the current part after switching Sessions', async (t) => {
+  const h = createHarness()
   t.after(h.stop)
+  await h.rt.load()
+  const original = h.rt.chatOf('b1')
+  assert.equal(original, 'b1')
+  h.ensureSession(original)
+  const old = h.agents.get(original)
+  old.inbox = { nextStep: [], nextTurn: [] }
+  old.whenIdle = async () => {}
+  old.runMaintenance = async job => job(AbortSignal.timeout(5000))
+  const replacement = 'b1-after-context-overflow'
+  const created = []
+  Object.assign(h.ctx.workspaceRegistry, {
+    resolveByPath: async () => undefined,
+    create: async path => ({ id: 'team', path }),
+    archiveSession: async () => {},
+  })
+  h.ctx.sessionTitle = { rename: async () => {} }
+  h.ctx.sessionController.create = async () => {
+    created.push(replacement)
+    h.ensureSession(replacement)
+    const fresh = h.agents.get(replacement)
+    fresh.inbox = { nextStep: [], nextTurn: [] }
+    fresh.followup = message => fresh.inbox.nextTurn.push(message)
+    return { sessionId: replacement }
+  }
+  h.rt.botOf('b1').failures = { [original]: { code: 'CONTEXT_WINDOW_EXCEEDED' } }
+  const switched = await h.rt.channelCall('new-part', { botId: 'b1', sessionId: original })
+  assert.deepEqual(switched, { ok: true, value: { sessionId: replacement } })
+  assert.equal(h.rt.chatOf('b1'), replacement)
+  assert.deepEqual(created, [replacement])
+  h.agents.get(replacement).status = 'running'
+  h.emitSessionEvent(replacement, { type: 'turn/start', seq: 2, time: Date.now(), data: { turn: 1 } })
+
   const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
   const { token } = await h.rt.apiEndpoint('api-token-create', {
     name: 'Attachment sender', scopes: ['message'], targetScope: 'all_public',
@@ -544,10 +577,6 @@ test('API chat attachments use the receiving Session after a foreground handoff'
     assert.equal(response.status, 201)
     return (await response.json()).uploadId
   }
-  const original = h.rt.chatOf('b1')
-  const replacement = 'replacement-foreground-part'
-  h.rt.mustIsolateHiddenWork = (bot, sessionId) => bot.id === 'b1' && sessionId === original
-  h.rt.handoffForeground = async () => replacement
   const document = Buffer.from('Synthetic document')
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+RKjUAAAAASUVORK5CYII=', 'base64')
   const supplemental = Buffer.from('Second document')
@@ -555,8 +584,14 @@ test('API chat attachments use the receiving Session after a foreground handoff'
   const send = () => request('bots/b1/messages', JSON.stringify({ text: 'Read these files', mode: 'chat', attachments: ids }), { 'Content-Type': 'application/json' })
   const sent = await send()
   assert.equal(sent.status, 202)
+  const run = await sent.json()
+  assert.equal(run.status, 'queued')
+  assert.equal(run.sessionId, replacement)
+  assert.equal(h.rt.chatOf('b1'), replacement)
+  assert.deepEqual(created, [replacement])
   const prompt = h.prompted.at(-1)
   assert.equal(prompt.sessionId, replacement)
+  assert.equal(prompt.mode, 'queue')
   assert.deepEqual(prompt.content.map(block => block.type), ['text', 'file', 'image', 'file'])
   const [, first, image, last] = prompt.content
   assert.deepEqual(image, { type: 'image', mediaType: 'image/png', data: png.toString('base64') })
