@@ -4248,7 +4248,7 @@ function InactiveSessionsPreview({ readOnly, onOpenSession }) {
       h(Segmented, { label, value: preview?.days }, [null, 7, 30, 90].map(days => h('button', {
         key: days ?? 'off',
         type: 'button',
-        disabled: readOnly || busy || preview === null,
+        disabled: readOnly || busy,
         'aria-pressed': preview?.days === days,
         onClick: () => { void changeDays(days) },
       }, days === null ? t('Off') : t('{count} days', { count: days }))))),

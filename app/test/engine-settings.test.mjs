@@ -796,6 +796,35 @@ test('ArchivedSessionsPage clears stale candidates on timeout and retries withou
   assert.deepEqual(writes, [30])
 })
 
+test('ArchivedSessionsPage lets writers turn preview Off when the first scan times out', async () => {
+  const calls = []
+  const { mod } = loadMod(async (endpoint, body) => {
+    if (endpoint === 'engine-archived-list') return { sessions: [] }
+    calls.push([endpoint, body?.days])
+    if (endpoint === 'engine-inactive-sessions') throw new Error('Classic inactivity preview timed out')
+    assert.equal(endpoint, 'engine-inactive-sessions-set')
+    return { enabled: false, days: null }
+  })
+  const harness = createHarness(mod.ArchivedSessionsPage)
+  const off = tree => findAll(tree, n => n.type === 'button' && textOf(n) === 'Off')[0]
+  assert.equal(off(harness.render()).props.disabled, true)
+  await new Promise(resolve => setImmediate(resolve))
+  const failed = harness.render()
+  assert.match(textOf(failed), /Classic inactivity preview timed out/)
+  assert.equal(off(failed).props.disabled, false)
+  assert.equal(off(failed).props['aria-pressed'], false)
+  off(failed).props.onClick()
+
+  await new Promise(resolve => setImmediate(resolve))
+  const disabled = harness.render()
+  assert.equal(off(disabled).props['aria-pressed'], true)
+  assert.doesNotMatch(textOf(disabled), /timed out|No inactive Classic sessions\./)
+  assert.deepEqual(calls, [
+    ['engine-inactive-sessions', undefined],
+    ['engine-inactive-sessions-set', null],
+  ])
+})
+
 test('ArchivedSessionsPage lets read-only windows open candidates but not change the preview', async () => {
   const calls = []
   const opened = []
