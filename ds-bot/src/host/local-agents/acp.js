@@ -94,6 +94,7 @@ export class AcpEngine {
     this.catalog.nextConfigSeq ??= 0
     this.catalog.modelAppliedSeq ??= new Map()
     this.catalog.configAppliedSeq ??= 0
+    this.catalog.configModelSeq ??= 0
     this.listed = this.catalog.listed
     // The commands each agent session lists, by the agent's session id.
     this.commands = new Map()
@@ -160,7 +161,7 @@ export class AcpEngine {
         defaultEfforts: new Map(this.defaultEfforts),
         sessionEfforts: this.sessionEfforts,
         cancelAckTimeoutMs: this.cancelAckTimeoutMs,
-        onListedUpdate: (update, configSeq) => this.remember(update, configSeq === undefined ? {} : { configSeq }),
+        onListedUpdate: (update, configSeq, extra) => this.remember(update, { ...(configSeq === undefined ? {} : { configSeq }), ...extra }),
         ...(isolated ? {} : { catalog: this.catalog }),
       },
     )
@@ -439,28 +440,47 @@ export class AcpEngine {
           if (update.configOptions.length > 0) {
             const complete = isCompleteConfigSnapshot(update.configOptions)
             const prevConfig = session.configOptions
+            const prevModel = currentModelOf(prevConfig)
+            const incomingModel = currentModelOf(update.configOptions)
+            const modelChanged = incomingModel !== undefined && prevModel !== undefined && incomingModel !== prevModel
             const merged = mergeConfigOptions(prevConfig, update.configOptions, { complete })
-            const prevStamp = configStamps.get(prevConfig)
-            if (!complete && prevStamp !== undefined && merged !== prevConfig) configStamps.set(merged, prevStamp)
             session.configOptions = merged
             session.modes = update.modes?.availableModes ?? configOptionsOf(update.configOptions, 'mode')?.options ?? session.modes
             // A complete notification carries the CLI's full state as of now
             // and supersedes every in-flight config request on this session; a
             // partial notification (such as a mode-only update) advances only
             // the categories it actually carries so an in-flight model switch
-            // can still deliver its model and thought_level (#2564).
+            // can still deliver its model and thought_level (#2564). When a
+            // partial notice changes the selected model, `thought_level` is
+            // coupled to that change and advances with it so an earlier
+            // in-flight thought_level reply for the old model cannot leak onto
+            // the new model.
             if (complete) {
               session.configGeneration = (session.configGeneration ?? 0) + 1
             } else {
               session.configGenerations ??= new Map()
+              const bumped = new Set()
               for (const option of update.configOptions) {
                 const key = configOptionKey(option)
-                if (key !== undefined) session.configGenerations.set(key, (session.configGenerations.get(key) ?? 0) + 1)
+                if (key !== undefined && !bumped.has(key)) {
+                  bumped.add(key)
+                  session.configGenerations.set(key, (session.configGenerations.get(key) ?? 0) + 1)
+                }
+              }
+              if (modelChanged && !bumped.has('thought_level')) {
+                session.configGenerations.set('thought_level', (session.configGenerations.get('thought_level') ?? 0) + 1)
               }
             }
             const configSeq = (this.catalog.nextConfigSeq = (this.catalog.nextConfigSeq ?? 0) + 1)
-            this.remember(update, { configSeq })
-            this.onListedUpdate?.(update, configSeq)
+            const rememberOptions = withSessionModelForThought(update.configOptions, merged)
+            const rememberUpdate = rememberOptions !== update.configOptions ? { ...update, configOptions: rememberOptions } : update
+            const rememberOpts = rememberOptions !== update.configOptions
+              ? { configSeq, complete, hasModel: false }
+              : { configSeq }
+            this.remember(rememberUpdate, rememberOpts)
+            const stamp = configStamps.get(rememberOptions) ?? configStamps.get(prevConfig)
+            if (!complete && stamp !== undefined && merged !== prevConfig) configStamps.set(merged, stamp)
+            this.onListedUpdate?.(rememberUpdate, configSeq, rememberOptions !== update.configOptions ? { complete, hasModel: false } : undefined)
             // Notices carry the config but no model variants, so the catalog is
             // parsed from what the CLI has listed so far, not this update alone:
             // parsing it bare would drop the per-model thinking tiers (#2145).
@@ -666,6 +686,14 @@ export class AcpEngine {
       const effectiveReply = appliedConfig?.anyCategoryStale && !configStale
         ? { ...reply, configOptions: appliedConfig.replyConfig }
         : reply
+      const prevSessionConfig = session.configOptions
+      const nextSessionConfig = hasReplyConfig ? appliedConfig.sessionConfig : session.configOptions
+      const rememberOptions = hasReplyConfig && !configStale
+        ? withSessionModelForThought(appliedConfig.rememberConfig, nextSessionConfig)
+        : reply?.configOptions
+      const rememberReply = hasReplyConfig && rememberOptions !== reply.configOptions
+        ? { ...reply, configOptions: rememberOptions }
+        : reply
       // A stale reply's own tiers are outdated: the live session config the
       // newer notification left behind is the authoritative read instead (#2564).
       const loadedEffort = configOptionsOf((configStale ? session.configOptions : effectiveReply?.configOptions) ?? [], 'thought_level')?.currentValue
@@ -674,12 +702,18 @@ export class AcpEngine {
       // per-session state: a fresh reply's own config wins, the notice's newer
       // config stands over a stale reply, and only a reply without config falls
       // back to what the catalog holds.
-      const listed = this.remember(effectiveReply, { configStale, configSeq })
+      const listed = this.remember(rememberReply, {
+        configStale,
+        configSeq,
+        ...(hasReplyConfig && !configStale && rememberOptions !== appliedConfig.rememberConfig
+          ? { complete: isCompleteConfigSnapshot(appliedConfig.rememberConfig), hasModel: false }
+          : {}),
+      })
       session.configOptions = hasReplyConfig
         ? appliedConfig.sessionConfig
         : (session.configOptions ?? listed.configOptions)
-      if (hasReplyConfig && !configStale && appliedConfig.sessionConfig !== effectiveReply?.configOptions) {
-        const stamp = configStamps.get(effectiveReply?.configOptions)
+      if (hasReplyConfig && !configStale && appliedConfig.sessionConfig !== rememberOptions) {
+        const stamp = configStamps.get(rememberOptions) ?? configStamps.get(prevSessionConfig)
         if (stamp !== undefined) configStamps.set(appliedConfig.sessionConfig, stamp)
       }
       session.modes = listed.modes
@@ -705,12 +739,17 @@ export class AcpEngine {
         })
       }
       const switchedEffort = configOptionsOf(modelReply?.configOptions ?? [], 'thought_level')?.currentValue
-      session.liveModel = this.observedModel(modelReply?.configOptions, modelKey)
-        ?? this.observedModel(reply?.configOptions)
+      const initialModel = currentModelOf(reply?.configOptions)
+      const switchedModel = currentModelOf(modelReply?.configOptions)
+      session.liveModel = switchedModel !== undefined
+        ? this.observedModel(modelReply.configOptions, modelKey)
+        : this.observedModel(reply?.configOptions)
       if (!loaded) {
         const freshDefault = switchedEffort ?? configOptionsOf(session.configOptions ?? [], 'thought_level')?.currentValue
         if (freshDefault !== undefined && modelKey !== '') this.defaultEfforts.set(modelKey, freshDefault)
-        session.defaultEffort = freshDefault ?? this.defaultEfforts.get(modelKey) ?? this.defaultEfforts.get('')
+        const activeModel = switchedModel ?? currentModelOf(session.configOptions)
+        const switchedToOtherTierless = initialModel !== undefined && activeModel !== undefined && activeModel !== initialModel && freshDefault === undefined
+        session.defaultEffort = freshDefault ?? this.defaultEfforts.get(modelKey) ?? (switchedToOtherTierless ? undefined : this.defaultEfforts.get(''))
         session.effort = undefined
         this.setSessionEffort(session.acpSessionId, undefined)
       } else {
@@ -768,13 +807,26 @@ export class AcpEngine {
         const configStale = (session.configGeneration ?? 0) > configGen
         const isCategoryStale = key => key !== undefined && (session.configGenerations?.get(key) ?? 0) > (categoryGens.get(key) ?? 0)
         const appliedConfig = applyReplyConfig(session.configOptions, reply.configOptions, { wholeStale: configStale, isCategoryStale })
+        const prevSessionConfig = session.configOptions
+        if (!configStale && reply.configOptions.length > 0) session.configOptions = appliedConfig.sessionConfig
+        const rememberOptions = !configStale && reply.configOptions.length > 0
+          ? withSessionModelForThought(appliedConfig.rememberConfig, session.configOptions)
+          : appliedConfig.rememberConfig
+        const rememberReply = rememberOptions !== reply.configOptions
+          ? { ...reply, configOptions: rememberOptions }
+          : reply
         const effectiveReply = appliedConfig.anyCategoryStale && !configStale
           ? { ...reply, configOptions: appliedConfig.replyConfig }
           : reply
-        if (!configStale && reply.configOptions.length > 0) session.configOptions = appliedConfig.sessionConfig
-        this.remember(effectiveReply, { configStale, configSeq })
-        if (!configStale && reply.configOptions.length > 0 && appliedConfig.sessionConfig !== effectiveReply.configOptions) {
-          const stamp = configStamps.get(effectiveReply.configOptions)
+        this.remember(rememberReply, {
+          configStale,
+          configSeq,
+          ...(!configStale && reply.configOptions.length > 0 && rememberOptions !== appliedConfig.rememberConfig
+            ? { complete: isCompleteConfigSnapshot(appliedConfig.rememberConfig), hasModel: false }
+            : {}),
+        })
+        if (!configStale && reply.configOptions.length > 0 && appliedConfig.sessionConfig !== rememberOptions) {
+          const stamp = configStamps.get(rememberOptions) ?? configStamps.get(prevSessionConfig)
           if (stamp !== undefined) configStamps.set(appliedConfig.sessionConfig, stamp)
         }
         // remember() can rebuild listed.models with fresh evidence; the session's
@@ -1049,7 +1101,7 @@ export class AcpEngine {
     }
   }
 
-  remember(reply, { epoch, configSeq, configStale = false } = {}) {
+  remember(reply, { epoch, configSeq, configStale = false, complete: completeOverride, hasModel: hasModelOverride } = {}) {
     // A probe passes the generation it started in. After an invalidation its
     // evidence is from before the refresh and drops entirely; after ordinary
     // concurrent writes only its replacing slots (config, modes) drop, while
@@ -1073,14 +1125,23 @@ export class AcpEngine {
     // The shared config slot applies only evidence at least as new as what it
     // last applied: a late reply can never roll it back to a stale snapshot,
     // and configStale still stops a reply whose request predates a newer
-    // notification for that same session. Per-model evidence is ordered
-    // separately, by the per-model applied sequence below.
-    const configOutdated = configStale || seq < (this.catalog.configAppliedSeq ?? 0)
-    const configOptions = !stale && !configOutdated && Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 ? reply.configOptions : undefined
+    // notification for that same session. A model-switching reply is ordered
+    // against `configModelSeq` so an intervening partial `thought_level`-only
+    // notice for the old model cannot strand the shared config on the old
+    // model's thinking levels. Per-model evidence is ordered separately, by
+    // the per-model applied sequence below.
+    const rawReplyConfig = Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 ? reply.configOptions : undefined
+    const hasOwnModel = hasModelOverride ?? (rawReplyConfig !== undefined && configOptionsOf(rawReplyConfig, 'model') !== undefined)
+    const switchesCatalogModel = hasOwnModel
+      && currentModelOf(rawReplyConfig) !== undefined
+      && currentModelOf(this.listed.configOptions) !== undefined
+      && currentModelOf(rawReplyConfig) !== currentModelOf(this.listed.configOptions)
+    const configOutdated = configStale || seq < (switchesCatalogModel ? (this.catalog.configModelSeq ?? 0) : (this.catalog.configAppliedSeq ?? 0))
+    const configOptions = !stale && !configOutdated ? rawReplyConfig : undefined
     // seq orders per-model effort evidence, so a late reply — from any
     // session — cannot restore what a newer complete snapshot already cleared
     // or refreshed for that model (#2564).
-    const rawConfig = !stale && Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 ? reply.configOptions : undefined
+    const rawConfig = !stale ? rawReplyConfig : undefined
     const appliedSeqs = this.catalog.modelAppliedSeq ??= new Map()
     const stampModel = modelId => appliedSeqs.set(modelId, seq)
     const evidenceFresh = modelId => seq >= (appliedSeqs.get(modelId) ?? 0)
@@ -1098,15 +1159,16 @@ export class AcpEngine {
       // variant families it omits still surface through the parse. A real
       // removal joins with the next invalidation, which clears this state.
       if (configOptions !== undefined) {
-        const complete = isCompleteConfigSnapshot(configOptions)
+        const complete = completeOverride ?? isCompleteConfigSnapshot(configOptions)
         const hasModelOrThought = complete
-          || configOptionsOf(configOptions, 'model') !== undefined
+          || hasOwnModel
           || configOptionsOf(configOptions, 'thought_level') !== undefined
         const prevCatalog = this.listed.configOptions
         const nextCatalog = mergeConfigOptions(prevCatalog, configOptions, { complete })
         this.listed.configOptions = nextCatalog
         if (hasModelOrThought) {
-          this.catalog.configAppliedSeq = seq
+          this.catalog.configAppliedSeq = Math.max(this.catalog.configAppliedSeq ?? 0, seq)
+          if (complete || hasOwnModel) this.catalog.configModelSeq = Math.max(this.catalog.configModelSeq ?? 0, seq)
           this.catalog.configGeneration = (this.catalog.configGeneration ?? 0) + 1
           configStamps.set(nextCatalog, this.catalog.configGeneration)
           if (configOptions !== nextCatalog) configStamps.set(configOptions, this.catalog.configGeneration)
@@ -1992,9 +2054,23 @@ const isAnonymousMcpPlaceholder = (call) => {
 }
 const configOptionKey = option => option?.category ?? option?.id
 const configOptionsOf = (options, category) => options.find(option => configOptionKey(option) === category)
+const currentModelOf = (options) => {
+  if (!Array.isArray(options)) return undefined
+  const value = configOptionsOf(options, 'model')?.currentValue
+  if (value === undefined || value === null) return undefined
+  const id = scalarValueOf(value).trim()
+  return id === '' ? undefined : id
+}
 const isCompleteConfigSnapshot = options => Array.isArray(options)
   && configOptionsOf(options, 'model') !== undefined
   && configOptionsOf(options, 'mode') !== undefined
+
+function withSessionModelForThought(configOptions, sessionConfig) {
+  if (!Array.isArray(configOptions) || configOptions.length === 0) return configOptions
+  if (configOptionsOf(configOptions, 'thought_level') === undefined || configOptionsOf(configOptions, 'model') !== undefined) return configOptions
+  const sessionModel = configOptionsOf(Array.isArray(sessionConfig) ? sessionConfig : [], 'model')
+  return sessionModel === undefined ? configOptions : [sessionModel, ...configOptions]
+}
 
 function mergeConfigOptions(previous, incoming, { complete = isCompleteConfigSnapshot(incoming) } = {}) {
   if (!Array.isArray(incoming) || incoming.length === 0) return previous
@@ -2006,10 +2082,20 @@ function mergeConfigOptions(previous, incoming, { complete = isCompleteConfigSna
     if (key === undefined) anonymous.push(option)
     else replacements.set(key, option)
   }
+  const prevModel = currentModelOf(previous)
+  const incomingModel = currentModelOf(incoming)
+  // `thought_level` is coupled to the active model: a partial update that
+  // switches to another model without supplying `thought_level` drops the
+  // previous model's thinking levels instead of carrying them across models.
+  const dropPriorThought = incomingModel !== undefined
+    && prevModel !== undefined
+    && incomingModel !== prevModel
+    && !replacements.has('thought_level')
   const seen = new Set()
   const merged = []
   for (const option of previous) {
     const key = configOptionKey(option)
+    if (dropPriorThought && key === 'thought_level') continue
     if (key !== undefined && replacements.has(key)) {
       if (!seen.has(key)) {
         seen.add(key)
@@ -2027,34 +2113,64 @@ function mergeConfigOptions(previous, incoming, { complete = isCompleteConfigSna
 
 function applyReplyConfig(current, replyOptions, { wholeStale = false, isCategoryStale } = {}) {
   if (!Array.isArray(replyOptions) || replyOptions.length === 0) {
-    return { sessionConfig: current, replyConfig: replyOptions, anyCategoryStale: false }
+    return { sessionConfig: current, replyConfig: replyOptions, rememberConfig: replyOptions, anyCategoryStale: false }
   }
   if (wholeStale) {
-    return { sessionConfig: current, replyConfig: Array.isArray(current) ? current : replyOptions, anyCategoryStale: true }
+    return { sessionConfig: current, replyConfig: Array.isArray(current) ? current : replyOptions, rememberConfig: replyOptions, anyCategoryStale: true }
   }
   const complete = isCompleteConfigSnapshot(replyOptions)
+  const currentModel = currentModelOf(current)
+  const replyModel = currentModelOf(replyOptions)
+  const modelStale = isCategoryStale?.('model') === true
+  const replyChangesModel = !modelStale
+    && replyModel !== undefined
+    && currentModel !== undefined
+    && replyModel !== currentModel
+  // `model` and `thought_level` are coupled:
+  // - When this reply advances to a different model, its `thought_level` (or
+  //   absence of one) belongs to the new model, so an intervening notice for
+  //   the old model's `thought_level` must neither discard nor backfill it.
+  // - When a newer notice already superseded `model` with another model, this
+  //   reply's `thought_level` belongs to the old model and is stale too.
+  const isOptionStale = (key) => {
+    if (key === undefined) return false
+    if (key === 'thought_level') {
+      if (replyChangesModel) return false
+      return isCategoryStale?.('thought_level') === true
+        || (modelStale && replyModel !== undefined && replyModel !== currentModel)
+    }
+    return isCategoryStale?.(key) === true
+  }
   const fresh = []
   const staleKeys = new Set()
   for (const option of replyOptions) {
     const key = configOptionKey(option)
-    if (key !== undefined && isCategoryStale?.(key) === true) staleKeys.add(key)
+    if (isOptionStale(key)) staleKeys.add(key)
     else fresh.push(option)
   }
+  const modelMismatched = modelStale && (replyModel === undefined || replyModel !== currentModel)
   if (complete) {
     const keptStale = []
     for (const option of (Array.isArray(current) ? current : [])) {
       const key = configOptionKey(option)
-      if (key !== undefined && isCategoryStale?.(key) === true) keptStale.push(option)
+      if (key !== undefined && isCategoryStale?.(key) === true && !(replyChangesModel && key === 'thought_level')) {
+        keptStale.push(option)
+      }
     }
     if (keptStale.length === 0 && staleKeys.size === 0) {
-      return { sessionConfig: replyOptions, replyConfig: replyOptions, anyCategoryStale: false }
+      return { sessionConfig: replyOptions, replyConfig: replyOptions, rememberConfig: replyOptions, anyCategoryStale: false }
     }
     const combined = [...fresh, ...keptStale]
-    return { sessionConfig: combined, replyConfig: combined, anyCategoryStale: true }
+    // When `model` was superseded by a newer partial notice for another model,
+    // `combined` splices this reply's non-model categories with that notice's
+    // model; pass only `fresh` to remember() so it never masquerades as a
+    // complete clearing snapshot for the newer model.
+    const rememberConfig = modelMismatched ? fresh : combined
+    return { sessionConfig: combined, replyConfig: combined, rememberConfig, anyCategoryStale: true }
   }
   const sessionConfig = fresh.length > 0 ? mergeConfigOptions(current, fresh, { complete: false }) : current
   if (staleKeys.size === 0) {
-    return { sessionConfig, replyConfig: replyOptions, anyCategoryStale: false }
+    return { sessionConfig, replyConfig: replyOptions, rememberConfig: replyOptions, anyCategoryStale: false }
   }
   const currentByKey = new Map()
   for (const option of (Array.isArray(current) ? current : [])) {
@@ -2066,7 +2182,8 @@ function applyReplyConfig(current, replyOptions, { wholeStale = false, isCategor
     const live = currentByKey.get(key)
     if (live !== undefined) replyConfig.push(live)
   }
-  return { sessionConfig, replyConfig, anyCategoryStale: true }
+  const rememberConfig = modelMismatched ? fresh : replyConfig
+  return { sessionConfig, replyConfig, rememberConfig, anyCategoryStale: true }
 }
 const textOf = content => (Array.isArray(content) ? content : [content]).filter(block => block?.type === 'text').map(block => block.text).join('')
 const planText = entries => (entries ?? []).map(entry => `- ${entry.content ?? entry.title ?? ''}`).join('\n')
