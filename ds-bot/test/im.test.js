@@ -5149,19 +5149,25 @@ test('merged Web + IM delegate_work work stores mixed marker and drops IM origin
   assert.equal(s.agentOf('b').lastFollowup.source.exchangeId, dispatchId, 'v2 serializes 1 active claim per session on Writer')
   s.emitEvent('a', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
 
-  // Finish the IM work on Writer first; dsh-adapter then automatically dispatches the queued Web work.
+  // Finish the IM work on Writer first; fg:a immediately receives the completed IM result (#2695)
+  // while dsh-adapter dispatches the queued Web work to Writer.
   s.emitEvent('b', 'turn/start', { turn: 1 })
   s.emitEvent('b', 'user/message', { source: firstSent.source, content: firstSent.content })
   s.emitEvent('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'IM 状态正常' }] } })
   s.emitEvent('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await waitFor(() => s.agentOf('b').lastFollowup?.source?.exchangeId === webWork.workId)
+  await waitFor(() => s.agentOf('a').lastFollowup?.source?.replyTo === dispatchId)
+  const imReply = s.agentOf('a').lastFollowup
+  s.emitEvent('a', 'turn/start', { turn: 3 })
+  s.emitEvent('a', 'user/message', { source: imReply.source, content: imReply.content })
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'IM 状态正常已同步' }] } })
+  s.emitEvent('a', 'turn/end', { turn: 3, reason: { kind: 'completed' } })
   const webSent = s.agentOf('b').lastFollowup
   const webId = webSent.source.exchangeId
   assert.notEqual(webId, dispatchId)
   assert.equal(s.rt.workImOrigin(webId), undefined)
 
-  // Reply to the isolated Web assignment; fg:a waits until both open child calls settle,
-  // then receives the batched return whose latest replyTo is webId (no IM origin).
+  // Reply to the isolated Web assignment; fg:a receives the Web return (no IM origin).
   s.emitEvent('b', 'turn/start', { turn: 2 })
   s.emitEvent('b', 'user/message', { source: webSent.source, content: webSent.content })
   s.emitEvent('b', 'assistant/message', { message: { content: [{ type: 'text', text: '包含 Web 私密内容的答复' }] } })
@@ -5174,11 +5180,11 @@ test('merged Web + IM delegate_work work stores mixed marker and drops IM origin
   s.fake.sent.length = 0
   await dm(s, 'u1', '顺便问一下别的')
   const req2 = s.prompts.at(-1).requestId
-  s.emitEvent('a', 'turn/start', { turn: 3 })
+  s.emitEvent('a', 'turn/start', { turn: 4 })
   s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: req2 }, content: [{ type: 'text', text: '顺便问一下别的' }] })
   s.emitEvent('a', 'user/message', { source: webReply.source, content: webReply.content })
   s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: '合并后的含私密回复' }] } })
-  s.emitEvent('a', 'turn/end', { turn: 3, reason: { kind: 'completed' } })
+  s.emitEvent('a', 'turn/end', { turn: 4, reason: { kind: 'completed' } })
   await s.flush()
   assert.deepEqual(s.fake.sent, [], 'Web/mixed-origin dispatch reply coalesced into an IM turn must drop origin and withhold IM send')
 })
