@@ -263,14 +263,14 @@ export function install(rt) {
   const blockedByGuard = new Set()
   let inputRescueTimer
   let inputRescueDelayMs = 1000
-  // Re-drives one guard-blocked task once nothing user-authored is left in its inbox:
-  // the parked stray has been captured and forwarded, so an honest continue-role
-  // follow-up (the same role `turns.js` uses to resume a failed turn) picks the
-  // interrupted work back up. The session leaves the blocked set before the delivery
-  // so it is never re-driven twice; a failed delivery is retried by the next rescue
-  // pass through the blocked-session scan.
+  // Re-drives one guard-blocked task once its inbox is empty: the interrupted work
+  // picks back up through an honest continue-role follow-up (the same role `turns.js`
+  // uses to resume a failed turn). The flag is cleared only after the delivery
+  // actually went out — a transient failure keeps it so the next rescue pass retries,
+  // and the in-flight set keeps concurrent passes from delivering twice.
+  const redrivingBlocked = new Set()
   const maybeRedriveBlockedTask = async (sid) => {
-    if (!blockedByGuard.has(sid) || disposed || rt.readOnly?.() !== undefined) return
+    if (!blockedByGuard.has(sid) || redrivingBlocked.has(sid) || disposed || rt.readOnly?.() !== undefined) return
     const taskOwner = rt.taskOwners?.get(sid)
     if (taskOwner === undefined) {
       blockedByGuard.delete(sid)
@@ -278,23 +278,25 @@ export function install(rt) {
     }
     const agent = ctx.get?.('agents')?.get?.(sid)
     if (agent === undefined || agent.status !== 'idle') return
-    const inboxHasUserInput = [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]
-      .some(item => item?.source?.kind === 'user')
-    if (inboxHasUserInput) return
+    const inboxHasInput = (agent.inbox?.nextStep?.length ?? 0) + (agent.inbox?.nextTurn?.length ?? 0) > 0
+    if (inboxHasInput) return
     const found = taskBySession(sid)
     if (found === undefined || !isActiveTask(found.task)) {
       blockedByGuard.delete(sid)
       return
     }
-    blockedByGuard.delete(sid)
+    redrivingBlocked.add(sid)
     try {
       await deliverToTask(found.task.id, {
         text: 'A stray input message meant for the foreground chat arrived on this session and had to be redirected, which interrupted your turn. Recovery is complete: carry on with the task now.',
         role: 'continue',
         steer: false,
       })
+      blockedByGuard.delete(sid)
     } catch (error) {
       rt.warn?.('ds-bot: re-driving blocked task %s failed: %s', found.task.id, error)
+    } finally {
+      redrivingBlocked.delete(sid)
     }
   }
   // Re-evaluates settlement for an idle task whose inbox just drained completely.
@@ -303,6 +305,10 @@ export function install(rt) {
   // actually completed settles as completed instead of hanging active forever.
   const reevaluateDrainedTaskSettlement = async (sid) => {
     if (disposed || rt.readOnly?.() !== undefined) return
+    // The same part-switch guards as the main turn/end settlement path: a part-switch
+    // blocked end belongs to the switch, never to settlement.
+    const liveEntry = rt.live.get(sid)
+    if (rt.isSwitchingPart?.(sid) || liveEntry?.switched === true || liveEntry?.lastSwitched === true) return
     const found = taskBySession(sid)
     if (found === undefined || !isActiveTask(found.task)) return
     const { bot, task } = found
@@ -319,22 +325,74 @@ export function install(rt) {
     const said = lastReplyOf(agent.session, task.workDir)
     await handleTurnEnd(bot, task, reason, failure, said)
   }
-  // After the rescue drains input: sessions the guard blocked mid-work are re-driven,
-  // and idle tasks left with nothing but blocked noise turns settle from their real
-  // last turn. Skipped while a turn is still settling — the turn/end listener
-  // re-checks both the moment the session goes idle.
-  const settleOrRedriveDrainedTasks = () => {
+  // The idle-time recovery decision for one task session, in strict priority order:
+  //
+  // 1. Stranded legitimate input first. A refused step bypasses the driver's
+  //    chain-continuation check (`turn()` returns before the `hasPending` look) and
+  //    ordinary wakes are not latched behind a running turn, so a relay queued behind
+  //    a parked stray can sit at the head of an idle inbox with its wake consumed.
+  //    Every message on a task session that is not a raw user prompt is legitimate
+  //    input (relays, answers, continuations), and waking the idle driver claims and
+  //    runs it in place — no fabricated input. The wake can never spin: the guard
+  //    re-parks strays at the tail of next-turn, so every noise turn rotates one stray
+  //    behind the legitimate input, and with only strays left there is nothing to
+  //    wake for (the rescue owns them).
+  // 2. An empty inbox with the blocked-mid-work flag set is re-driven.
+  // 3. An empty inbox without it is re-evaluated for settlement.
+  const recoverTaskSessionAfterIdle = async (sid) => {
+    if (disposed || rt.readOnly?.() !== undefined) return
+    if (rt.taskOwners?.get(sid) === undefined) {
+      blockedByGuard.delete(sid)
+      return
+    }
+    const agent = ctx.get?.('agents')?.get?.(sid)
+    if (agent === undefined || agent.status !== 'idle') return
+    const nextStep = agent.inbox?.nextStep ?? []
+    const nextTurn = agent.inbox?.nextTurn ?? []
+    if ([...nextStep, ...nextTurn].some(item => item?.source?.kind !== 'user')) {
+      if (typeof agent.wakeDriver === 'function') {
+        try {
+          agent.wakeDriver()
+        } catch (error) {
+          rt.warn?.('ds-bot: waking stranded input on task session %s failed: %s', sid, error)
+        }
+      }
+      return
+    }
+    if (nextStep.length + nextTurn.length > 0) return
+    if (blockedByGuard.has(sid)) {
+      await maybeRedriveBlockedTask(sid)
+      return
+    }
+    await reevaluateDrainedTaskSettlement(sid)
+  }
+  // turn/end fires inside `session.append` BEFORE the agent status flips to idle, so
+  // idle-time recovery can never run synchronously there. `whenIdle()` settles exactly
+  // when the driver chain is down — re-awaiting itself if a wake already opened the
+  // next one — making it the precise post-idle checkpoint.
+  const postIdleRecoveryScheduled = new Set()
+  const schedulePostIdleRecovery = (sid) => {
+    if (disposed || sid === undefined || postIdleRecoveryScheduled.has(sid)) return
+    const agent = ctx.get?.('agents')?.get?.(sid)
+    if (typeof agent?.whenIdle !== 'function') return
+    postIdleRecoveryScheduled.add(sid)
+    void agent.whenIdle().then(() => {
+      postIdleRecoveryScheduled.delete(sid)
+      if (disposed || rt.readOnly?.() !== undefined) return
+      void recoverTaskSessionAfterIdle(sid).catch(error => rt.warn?.('ds-bot: post-idle recovery on task session %s failed: %s', sid, error))
+    }, () => {
+      postIdleRecoveryScheduled.delete(sid)
+    })
+  }
+  // After the rescue drains input, every idle task session re-runs its idle-time
+  // recovery: stranded relays are woken, guard-blocked sessions re-driven, and noise-
+  // blocked tasks re-evaluated for settlement. Sessions still settling are covered by
+  // the turn/end checkpoint instead.
+  const recoverTaskSessionsAfterRescue = () => {
     for (const sid of rt.taskOwners?.keys() ?? []) {
       const agent = ctx.get?.('agents')?.get?.(sid)
       if (agent === undefined || agent.status !== 'idle') continue
-      const inboxHasUserInput = [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]
-        .some(item => item?.source?.kind === 'user')
-      if (inboxHasUserInput) continue
-      if (blockedByGuard.has(sid)) {
-        void maybeRedriveBlockedTask(sid).catch(error => rt.warn?.('ds-bot: re-driving blocked task session %s failed: %s', sid, error))
-      } else {
-        void reevaluateDrainedTaskSettlement(sid).catch(error => rt.warn?.('ds-bot: re-evaluating drained task %s failed: %s', sid, error))
-      }
+      void recoverTaskSessionAfterIdle(sid).catch(error => rt.warn?.('ds-bot: idle recovery on task session %s failed: %s', sid, error))
     }
   }
   // Retries journal writes that failed inside the synchronous inbox-insert hook (disk
@@ -497,11 +555,10 @@ export function install(rt) {
     }
     if (retry) scheduleInputRescue()
     else inputRescueDelayMs = 1000
-    // Sessions whose step the guard refused earlier can go again once their parked
-    // input has been captured and forwarded; idle tasks left with nothing but blocked
-    // noise turns settle from their real last turn. Skipped while a turn is still
-    // settling (the turn/end listener re-checks) or while another stray is parked.
-    settleOrRedriveDrainedTasks()
+    // Idle task sessions re-run their idle-time recovery once the scan is done:
+    // stranded relays are woken, guard-blocked sessions re-driven, noise-blocked
+    // tasks re-evaluated. Sessions still settling are covered at turn/end instead.
+    recoverTaskSessionsAfterRescue()
   }
   // Cache of rpcIds/messageIds scanned from immutable cold (settled) sessions after restart.
   const MAX_INSPECTED_SESSIONS = 128
@@ -2115,6 +2172,8 @@ export function install(rt) {
     admittedRpcIds.clear()
     admittedLogicalRpcIds.clear()
     blockedByGuard.clear()
+    redrivingBlocked.clear()
+    postIdleRecoveryScheduled.clear()
     activeStagedBatches.clear()
     stagedMoveOps.clear()
     inFlightSaveMoveOps.clear()
@@ -4311,17 +4370,14 @@ export function install(rt) {
     if (!isActiveTask(task)) return
 
     const reason = event.data?.reason
-    // A turn the consumption guard refused ends blocked with the driver chain down;
-    // this is the moment the session goes idle, so a stray already drained by the
-    // rescue can be picked back up here instead of stalling the task mid-work. A
-    // blocked noise turn on top of completed work instead re-evaluates settlement —
-    // both no-op while a parked copy is still in the inbox.
+    // A refused turn ends blocked with the driver chain down and the agent not yet
+    // idle (turn/end fires inside session.append): recovery runs at the post-idle
+    // checkpoint instead. Any non-blocked turn end means legitimate work ran again,
+    // so an interrupted-work re-drive is obsolete even if one was still pending.
     if (reason?.kind === 'blocked') {
-      if (blockedByGuard.has(id)) {
-        void maybeRedriveBlockedTask(id).catch(error => rt.warn('ds-bot: re-driving blocked task session %s failed: %s', id, error))
-      } else {
-        void reevaluateDrainedTaskSettlement(id).catch(error => rt.warn('ds-bot: re-evaluating drained task %s failed: %s', id, error))
-      }
+      schedulePostIdleRecovery(id)
+    } else {
+      blockedByGuard.delete(id)
     }
     // 1. Host shutdown (`disposed`) or steer cut: keep task active.
     if (reason?.kind === 'aborted' && (reason.reason?.kind === 'disposed' || (reason.reason?.kind === 'hook' && reason.reason?.reason === STEER_CUT))) return

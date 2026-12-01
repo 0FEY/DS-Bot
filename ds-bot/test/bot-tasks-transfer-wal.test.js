@@ -843,3 +843,95 @@ test('WAL: a mid-turn refuse re-drives the blocked task once the rescue drains t
     'the stray must never reach the task model, before or after the re-drive',
   )
 })
+
+// Regression: a refused noise turn bypasses the driver's chain-continuation check
+// (`turn()` returns before the `hasPending` look) and ordinary wakes are not latched
+// behind a running turn, so legitimate input queued behind a parked stray can sit at
+// the head of an idle inbox with its wake consumed forever. The post-idle recovery
+// must wake the driver so the stranded relay is claimed and run in place — while the
+// stray still never enters the task conversation and reaches the foreground once.
+test('WAL: legitimate input stranded behind a guard noise turn is woken and processed', async (t) => {
+  const env = await createWalRig(t)
+  const rig = env.rig
+  const dmA = rig.agents.get('dm-a')
+
+  dmA.followup(userPrompt('Please run slow work'))
+  await env.toolStarted.promise
+  const moved = await rig.rt.moveForegroundToBackground({ botId: 'a', expectedSessionId: 'dm-a' })
+  const fgSid = moved.sessionId
+
+  // Journal writes fail at insert time. Both the stray and the legitimate relay are
+  // follow-ups, so they queue in next-turn behind the running turn — deterministically
+  // unreachable by any mid-turn step, which only ever claims next-step.
+  const walPath = join(env.home, 'transfer-wal')
+  rmSync(walPath, { recursive: true, force: true })
+  writeFileSync(walPath, 'blocked', 'utf8')
+  const stray = userPrompt('Noise turn stray', 'rpc-wal-stranded-1')
+  dmA.followup(stray)
+  const relay = createUserMessage({
+    content: [{ type: 'text', text: 'Stranded legitimate relay' }],
+    source: { kind: 'bot', form: 'relay', role: 'task-followup', exchangeId: 'ex-stranded-1' },
+  })
+  dmA.followup(relay)
+  assert.deepEqual(
+    dmA.inbox.nextTurn.map(item => item.source?.kind),
+    ['user', 'bot'],
+    'the stray must head the queue with the legitimate relay behind it',
+  )
+
+  // The slow-work turn completes; the chain continuation opens one noise turn that
+  // claims the stray alone (one next-turn item per turn), re-parks it at the tail and
+  // is refused — ending the driver chain with the relay stranded at the head.
+  env.toolGate.resolve()
+  await settle(
+    () => dmA.session.snapshotEvents().some(ev => ev.type === 'turn/end' && ev.data?.reason?.kind === 'blocked'),
+    5000,
+    'the noise turn must be refused, never consuming the stray',
+  )
+  await settle(() => dmA.status === 'idle', 4000)
+
+  // The post-idle recovery wakes the stranded relay: it is claimed and processed by
+  // the task model without any fabricated input.
+  await settle(
+    () => (env.seenTextsBySession.get('dm-a') ?? []).some(text => text.includes('Stranded legitimate relay')),
+    6000,
+    'the stranded legitimate relay must be woken, claimed, and processed by the task model',
+  )
+  assert.equal(
+    dmA.session.snapshotEvents().some(ev => ev.type === 'user/message' && ev.data?.source?.exchangeId === 'ex-stranded-1'),
+    true,
+    'the legitimate relay must land in the task session log',
+  )
+  assert.equal(
+    (env.seenTextsBySession.get('dm-a') ?? []).some(text => text.includes('Noise turn stray')),
+    false,
+    'the stray must never reach the task model, before or after the wake',
+  )
+  assert.equal(
+    dmA.session.snapshotEvents().some(ev => ev.type === 'user/message' && ev.data?.source?.rpcId === 'rpc-wal-stranded-1'),
+    false,
+    'the stray must never land in the task session log',
+  )
+
+  // Writes recover: the input rescue captures the parked stray onto the foreground,
+  // and every input leaves the task inbox exactly once.
+  rmSync(walPath, { force: true })
+  await rig.rt.reconcileTasksAfterRestart()
+  await settle(
+    () => (env.repliesBySession.get(fgSid) ?? []).some(r => r.includes('Noise turn stray')),
+    6000,
+    'the parked stray must be rescued onto the foreground once writes recover',
+  )
+  assert.equal(
+    (env.repliesBySession.get(fgSid) ?? []).filter(r => r.includes('Noise turn stray')).length,
+    1,
+    'the stray must reach the foreground exactly once',
+  )
+  await settle(() => dmA.status === 'idle', 4000)
+  await realDelay(150)
+  assert.equal(
+    [...dmA.inbox.nextStep, ...dmA.inbox.nextTurn].some(item => item.id === stray.id || item.id === relay.id),
+    false,
+    'neither input may be left behind in the task inbox',
+  )
+})
