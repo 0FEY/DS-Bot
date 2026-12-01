@@ -669,7 +669,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
           </Pressable>
         ) : null}
       </View>
-      {bot?.blocked !== undefined ? <BlockedCard bot={bot} p={p} /> : null}
+      {bot?.blocked != null ? <BlockedCard bot={bot} p={p} /> : null}
       {bot !== undefined || room !== undefined ? <ComputerCards bot={bot} room={room} p={p} /> : null}
       {running && doingBot ? <ActionRow bot={doingBot} doing={doingText} state={workMarkState(doing ?? roomWork[0])} p={p} dark={dark} /> : null}
       <ViewJumpStrip

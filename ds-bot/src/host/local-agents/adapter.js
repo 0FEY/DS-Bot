@@ -1102,6 +1102,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.push({ type: 'call', name, args, dshCallId })
       })
     }, {
+      schemaBudget: live.spec?.mcpSchemaBudget,
       onToolsListed: (listed) => {
         const listedSig = toolSignature(listed)
         live.servedToolSig = listedSig
