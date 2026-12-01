@@ -316,7 +316,20 @@ export function install(rt) {
   /** @type {Map<string, {workId:string, seqs:number[]}>} fallback D1 notes attached in pre-step awaiting user/message confirmation */
   const pendingFallbackNoteAcks = new Map()
 
+  const TRANSIENT_RETRY_DELAYS_MS = [500, 1500, 4000, 10000]
+  /** @type {Map<string, {attempt:number, timer?:ReturnType<typeof setTimeout>}>} */
+  const transientRetries = new Map()
+  const clearTransientRetry = (workId) => {
+    if (typeof workId !== 'string' || workId === '') return
+    const entry = transientRetries.get(workId)
+    if (entry !== undefined) {
+      if (entry.timer !== undefined) clearTimeout(entry.timer)
+      transientRetries.delete(workId)
+    }
+  }
+
   const emitWorkSettled = (payload) => {
+    clearTransientRetry(payload?.work?.workId ?? payload?.workId)
     for (const listener of workSettledListeners) {
       try { listener(payload) } catch (error) { rt.warn?.('ds-bot: work settled listener failed: %s', error) }
     }
@@ -949,6 +962,8 @@ export function install(rt) {
         agent.followup(message, { idempotencyKey: deliveryKey })
       }
       enqueued = true
+      clearTransientRetry(work.workId)
+      await rt.markTaskDispatched?.(sessionId)
       await ctx.sessions?.flush?.(agent.session)
       return 'dispatched'
     } catch (error) {
@@ -1001,13 +1016,41 @@ export function install(rt) {
 
       if (isStopped(coordDb)) return 'stopped'
       if (status.status === 'running' || status.status === 'queued') {
+        clearTransientRetry(work.workId)
         activeClaims.set(sessionId, claimRecord)
         activeWorkClaims.set(work.workId, sessionId)
       } else {
-        coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: status })
+        const rec = coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: status })
+        if (rec?.action === 'requeue' && error?.code === 'EIO') {
+          scheduleTransientRetry(work.workId)
+        }
       }
       return 'reconciled'
     }
+  }
+
+  function scheduleTransientRetry(workId) {
+    if (disposed || typeof workId !== 'string' || workId === '') return
+    const prev = transientRetries.get(workId)
+    const attempt = prev?.attempt ?? 0
+    if (attempt >= TRANSIENT_RETRY_DELAYS_MS.length) return
+    if (prev?.timer !== undefined) clearTimeout(prev.timer)
+    const delayMs = TRANSIENT_RETRY_DELAYS_MS[attempt]
+    const timer = setTimeout(() => {
+      const current = transientRetries.get(workId)
+      if (current?.timer === timer) current.timer = undefined
+      if (disposed || rt.readOnly?.() !== undefined) return
+      const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      if (isStopped(coordDb)) return
+      const w = coordDb.getWork(workId)
+      if (!w || w.status !== 'queued') {
+        transientRetries.delete(workId)
+        return
+      }
+      void kickScheduler({ workId }).catch(() => {})
+    }, delayMs)
+    timer.unref?.()
+    transientRetries.set(workId, { attempt: attempt + 1, timer })
   }
 
   const dispatchErrorListeners = new Map()
@@ -1543,6 +1586,10 @@ export function install(rt) {
 
   ctx.effect?.(() => () => {
     disposed = true
+    for (const entry of transientRetries.values()) {
+      if (entry.timer !== undefined) clearTimeout(entry.timer)
+    }
+    transientRetries.clear()
     activeClaims.clear()
     activeWorkClaims.clear()
     fallbackYieldedSessions.clear()

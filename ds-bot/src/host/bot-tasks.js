@@ -3563,7 +3563,8 @@ export function install(rt) {
       ...(inherited.length > 0 ? { inheritedSegments: inherited } : {}),
       origin: 'bot-handoff',
       exchangeId,
-      status: 'running',
+      status: deliver ? 'running' : 'waiting_work',
+      ...(deliver ? {} : { pendingInitialDispatch: true }),
       startedAt: now,
       updatedAt: now,
     }
@@ -3611,8 +3612,34 @@ export function install(rt) {
         })
       } catch { /* best-effort */ }
     }
-    emitTaskEvent('task.started', target, task, { origin: 'bot-handoff' })
+    if (deliver) {
+      emitTaskEvent('task.started', target, task, { origin: 'bot-handoff' })
+    }
     return { ...task, sessionId }
+  }
+
+  async function markTaskDispatched(sessionId) {
+    if (disposed || rt.readOnly?.() !== undefined) return false
+    const found = taskBySession(sessionId)
+    if (found === undefined || !isActiveTask(found.task)) return false
+    const { bot, task } = found
+    if (task.pendingInitialDispatch !== true) return false
+    delete task.pendingInitialDispatch
+    task.status = 'running'
+    task.updatedAt = Date.now()
+    emitTaskEvent('task.started', bot, task, { origin: 'bot-handoff' })
+    await rt.save().catch(err => rt.warn?.('ds-bot: saving dispatched task state for %s failed: %s', task.id, err?.message ?? err))
+    return true
+  }
+
+  async function failSpawnedHandoffTask(botId, taskId, error) {
+    if (disposed || rt.readOnly?.() !== undefined) return false
+    const bot = rt.botOf(botId)
+    const task = bot !== undefined ? tasksOf(bot).find(item => item?.id === taskId) : undefined
+    if (bot === undefined || task === undefined || !isActiveTask(task)) return false
+    const message = typeof error === 'string' ? error : (error?.message ?? String(error ?? 'Delivery failed'))
+    await settleTask(bot, task, 'failed', { error: message, notifyForeground: false, settleWork: false })
+    return true
   }
 
   // Intercepts Desktop/Web user messages sent to a busy foreground Bot (or landing on a
@@ -3767,6 +3794,13 @@ export function install(rt) {
 
   // Strict turn/end state machine guard + in-place queue edit (`inbox.replace`) tagging.
   ctx.on('session/event', (session, event) => {
+    if (event?.type === 'turn/start') {
+      const found = taskBySession(session?.id)
+      if (found !== undefined && isActiveTask(found.task) && found.task.pendingInitialDispatch === true) {
+        void markTaskDispatched(session.id)
+      }
+      return
+    }
     if (event?.type === 'user/message') {
       if (event.data?.source?.rpcId !== undefined) noteAdmittedRpc(session?.id, event.data.source.rpcId)
       return
@@ -4072,6 +4106,8 @@ export function install(rt) {
     handoffForeground,
     moveForegroundToBackground,
     spawnBotHandoffTask,
+    markTaskDispatched,
+    failSpawnedHandoffTask,
     stopTask: async (botId, taskId, reason = 'cancelled by the user') => {
       const bot = rt.botOf(botId)
       const task = findTask(bot, taskId, null)

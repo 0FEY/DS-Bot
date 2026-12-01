@@ -674,28 +674,64 @@ export function install(rt) {
         })
       } catch (error) {
         rt.dropWork?.(created.workId)
+        if (spawnedTask !== undefined) {
+          await rt.failSpawnedHandoffTask?.(target.id, spawnedTask.id, error)
+        }
         throw error
       }
 
+      let dispatchError
       try {
         await rt.kickScheduler({ botId: target.id, workId: created.workId, throwOnError: true })
       } catch (error) {
+        dispatchError = error
         if (error?.code !== 'EIO') {
           const w = rt.coordDb?.getWork?.(created.workId)
           if (error?.delivered !== true && w !== undefined && w.status !== 'running' && w.status !== 'needs_verification' && w.activeDeliveryKey === null) {
             rt.dropWork?.(created.workId)
           }
+          const after = rt.coordDb?.getWork?.(created.workId)
+          if (error?.delivered !== true && spawnedTask !== undefined && (after === undefined || ['failed', 'stopped'].includes(after.status))) {
+            rt.forgetDelivery?.(created.workId)
+            await rt.failSpawnedHandoffTask?.(target.id, spawnedTask.id, error)
+          }
           throw error
         }
       }
+
+      const finalWork = rt.coordDb?.getWork?.(created.workId)
+      const finalStatus = finalWork?.status
+      if ((finalStatus === 'failed' || finalStatus === 'stopped')
+        && dispatchError?.delivered !== true
+        && (dispatchError !== undefined || (finalWork?.deliveryAttempt ?? 0) === 0)) {
+        if (spawnedTask !== undefined) {
+          rt.forgetDelivery?.(created.workId)
+          await rt.failSpawnedHandoffTask?.(target.id, spawnedTask.id, dispatchError ?? finalWork?.error?.message ?? 'Delivery failed')
+        }
+        throw dispatchError ?? new Error(finalWork?.error?.message ?? `Could not deliver work to ${target.name}.`)
+      }
+
       const label = created.workRef ? ` work #${created.workRef}` : ''
       const parentResolved = parentWorkId ? rt.resolveWork?.(parentWorkId) : undefined
       const asker = parentResolved !== undefined && rt.ownsWork?.(sender.id, parentWorkId) ? rt.botOf(parentResolved.work.from)?.name : undefined
-      const sent = spawnedTask !== undefined
-        ? `Delegated${label} to ${target.name} (started in a background task while its foreground chat is busy). Its result returns automatically and closes${label || ' the work'} when done; do not wait or poll.`
-        : when === 'queue'
-          ? `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`
-          : `Delegated${label} to ${target.name}. Its result returns automatically and closes${label || ' the work'} when done; do not wait or poll.`
+      let sent
+      if (finalStatus === 'needs_verification' || finalStatus === 'paused') {
+        sent = `Delivery of${label || ' work'} to ${target.name} hit an I/O error and could not be verified, so${label || ' the work'} is paused waiting for verification. Do not re-send it (to avoid duplicate execution) and do not wait or poll.`
+      } else if (when === 'queue') {
+        sent = dispatchError !== undefined && finalStatus === 'queued'
+          ? `Queued${label} for ${target.name} (kept queued for retry after a transient I/O error; not delivered yet): it will run and return the result once delivered and done. Do not re-send, wait, or poll.`
+          : `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`
+      } else if (finalStatus === 'queued') {
+        sent = dispatchError !== undefined
+          ? `Delegated${label} to ${target.name} (queued for retry${spawnedTask !== undefined ? ' in a background task' : ''} after a transient I/O error; not delivered yet). Its result returns automatically and closes${label || ' the work'} once delivered and done; do not re-send, wait, or poll.`
+          : spawnedTask !== undefined
+            ? `Delegated${label} to ${target.name} (queued in a background task while its foreground chat is busy). Its result returns automatically and closes${label || ' the work'} when done; do not wait or poll.`
+            : `Delegated${label} to ${target.name} (queued while ${target.name} is busy). Its result returns automatically and closes${label || ' the work'} when done; do not wait or poll.`
+      } else if (spawnedTask !== undefined) {
+        sent = `Delegated${label} to ${target.name} (started in a background task while its foreground chat is busy). Its result returns automatically and closes${label || ' the work'} when done; do not wait or poll.`
+      } else {
+        sent = `Delegated${label} to ${target.name}. Its result returns automatically and closes${label || ' the work'} when done; do not wait or poll.`
+      }
       const notes = [
         status === 'idle' ? '' : `${target.name} now: ${status}.`,
         asker ? `When you have handed on everything, end your turn: each completed sub-work brings you back, and your answer goes to ${asker} once all of it is back.` : '',
