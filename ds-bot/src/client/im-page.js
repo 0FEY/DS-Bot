@@ -2,7 +2,7 @@
 // the IM bots already added, then a grid of platforms. A platform opens its own view
 // with setup steps and the form; an added IM bot opens a view with its Bot, accounts
 // and chats.
-import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import qrcode from 'qrcode-generator'
 import { IM_PLATFORMS } from '../shared/im-platforms.js'
@@ -94,10 +94,16 @@ const Tick = ({ on }) => h('span', { className: 'bt-model-tick', 'aria-hidden': 
 function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = false }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu()
   const [query, setQuery] = useState('')
+  const search = useRef(null)
   const list = useRef(null)
   const bot = value?.botId !== undefined ? roster.bots.find(entry => entry.id === value.botId) : undefined
   const room = value?.roomId !== undefined ? roster.rooms.find(entry => entry.id === value.roomId) : undefined
   const groupChats = rooms ? roster.rooms : []
+  const searchable = roster.bots.length + groupChats.length > 1
+  // Reopening during the exit can reuse the same input, so focus follows the open state.
+  useLayoutEffect(() => {
+    if (isOpen && searchable) search.current?.focus({ preventScroll: true })
+  }, [isOpen, searchable])
   const needle = query.trim().toLowerCase()
   const matches = entry => entry.name.toLowerCase().includes(needle)
   const visibleBots = needle === '' ? roster.bots : roster.bots.filter(matches)
@@ -120,10 +126,11 @@ function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = fa
       h('span', { className: 'bt-model-name' }, bot?.name ?? room?.name ?? t('Not bound')),
       h(Caret)),
     shownPlace ? createPortal(h('div', { ref: menu, className: `bt-menu bt-model-menu bt-im-menu${shownPlace.bottom !== undefined ? ' bt-menu-up' : ''}`, role: 'menu', 'aria-label': label, style: shownPlace, 'data-leaving': leaving || undefined },
-      roster.bots.length + groupChats.length > 1 ? h('div', { className: 'bt-model-search', role: 'presentation' }, h('input', {
+      searchable ? h('div', { className: 'bt-model-search', role: 'presentation' }, h('input', {
+        ref: search,
         type: 'search', className: 'bt-input bt-model-search-input', 'aria-label': t('Search'),
         placeholder: rooms ? t('Search') : t('Search Bots…'),
-        value: query, autoFocus: true, autoComplete: 'off', spellCheck: false,
+        value: query, autoComplete: 'off', spellCheck: false,
         onChange: event => {
           setQuery(event.target.value)
           if (list.current) list.current.scrollTop = 0

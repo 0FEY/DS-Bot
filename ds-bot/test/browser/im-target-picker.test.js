@@ -47,8 +47,8 @@ test('the IM target picker scrolls and searches without losing selection or keyb
   const executablePath = process.env.BROWSER_EXECUTABLE_PATH
   const browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) })
   t.after(() => browser.close())
-  const openSettings = async ({ size = 40, edit = false } = {}) => {
-    const page = await browser.newPage({ viewport: { width: 886, height: 550 }, reducedMotion: 'reduce' })
+  const openSettings = async ({ size = 40, edit = false, reducedMotion = 'reduce' } = {}) => {
+    const page = await browser.newPage({ viewport: { width: 886, height: 550 }, reducedMotion })
     page.setDefaultTimeout(3000)
     await page.setContent(`<div id="root" data-size="${size}" ${edit ? 'data-edit' : ''}></div>`)
     await page.addScriptTag({ content: outputFiles[0].text })
@@ -114,6 +114,38 @@ test('the IM target picker scrolls and searches without losing selection or keyb
       await binding.click()
       await targets.getByRole('menuitemradio', { name: 'Not bound' }).click()
       assert.equal((await binding.innerText()).trim(), 'Not bound')
+    } finally { await page.close() }
+  })
+
+  await t.test('keyboard reopening during the exit restores search focus on the retained input', async () => {
+    const page = await openSettings({ reducedMotion: 'no-preference' })
+    try {
+      const trigger = page.getByRole('button', { name: 'Talks to' })
+      const menu = page.getByRole('menu', { name: 'Talks to' })
+      const search = menu.getByRole('searchbox')
+      await trigger.focus()
+      await page.keyboard.press('Enter')
+      await search.waitFor()
+      assert.equal(await search.evaluate(input => input === document.activeElement), true)
+      await page.keyboard.type('Bot 04')
+      assert.equal(await search.inputValue(), 'Bot 04')
+
+      // Keep the exit timer from unmounting the input before the keyboard reopens it.
+      const time = Date.now()
+      await page.clock.install({ time })
+      await page.clock.pauseAt(time + 1000)
+      const original = await search.elementHandle()
+      await page.keyboard.press('Escape')
+      assert.equal(await menu.getAttribute('data-leaving'), 'true')
+      assert.equal(await trigger.evaluate(button => button === document.activeElement), true)
+      await page.keyboard.press('Enter')
+      assert.equal(await trigger.getAttribute('aria-expanded'), 'true')
+      assert.equal(await search.evaluate((input, retained) => input === retained, original), true)
+      assert.equal(await search.inputValue(), '')
+      assert.equal(await search.evaluate(input => input === document.activeElement), true)
+      await page.keyboard.type('Bot 20')
+      assert.equal(await search.inputValue(), 'Bot 20')
+      assert.deepEqual(await menu.getByRole('menuitemradio').allTextContents(), ['Bot 20'])
     } finally { await page.close() }
   })
 

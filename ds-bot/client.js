@@ -64099,10 +64099,15 @@ var Tick2 = ({ on }) => (0, import_react64.createElement)("span", { className: "
 function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = false }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu();
   const [query, setQuery] = (0, import_react64.useState)("");
+  const search = (0, import_react64.useRef)(null);
   const list = (0, import_react64.useRef)(null);
   const bot = value?.botId !== void 0 ? roster.bots.find((entry) => entry.id === value.botId) : void 0;
   const room2 = value?.roomId !== void 0 ? roster.rooms.find((entry) => entry.id === value.roomId) : void 0;
   const groupChats = rooms ? roster.rooms : [];
+  const searchable = roster.bots.length + groupChats.length > 1;
+  (0, import_react64.useLayoutEffect)(() => {
+    if (isOpen && searchable) search.current?.focus({ preventScroll: true });
+  }, [isOpen, searchable]);
   const needle = query.trim().toLowerCase();
   const matches3 = (entry) => entry.name.toLowerCase().includes(needle);
   const visibleBots = needle === "" ? roster.bots : roster.bots.filter(matches3);
@@ -64135,13 +64140,13 @@ function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = fa
     shownPlace ? (0, import_react_dom13.createPortal)((0, import_react64.createElement)(
       "div",
       { ref: menu, className: `bt-menu bt-model-menu bt-im-menu${shownPlace.bottom !== void 0 ? " bt-menu-up" : ""}`, role: "menu", "aria-label": label, style: shownPlace, "data-leaving": leaving || void 0 },
-      roster.bots.length + groupChats.length > 1 ? (0, import_react64.createElement)("div", { className: "bt-model-search", role: "presentation" }, (0, import_react64.createElement)("input", {
+      searchable ? (0, import_react64.createElement)("div", { className: "bt-model-search", role: "presentation" }, (0, import_react64.createElement)("input", {
+        ref: search,
         type: "search",
         className: "bt-input bt-model-search-input",
         "aria-label": t("Search"),
         placeholder: rooms ? t("Search") : t("Search Bots…"),
         value: query,
-        autoFocus: true,
         autoComplete: "off",
         spellCheck: false,
         onChange: (event) => {
