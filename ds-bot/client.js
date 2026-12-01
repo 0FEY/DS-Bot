@@ -50767,6 +50767,7 @@ function BtwCardView({ card, compact: compact2 = false, sessionId, actions, onDe
       setDeleting(false);
     }
   };
+  const mediaSessionId = card.partId ?? sessionId;
   return (0, import_react38.createElement)(
     "div",
     {
@@ -50809,7 +50810,7 @@ function BtwCardView({ card, compact: compact2 = false, sessionId, actions, onDe
       "div",
       { className: "bt-btw-body" },
       card.status === "failed" ? (0, import_react38.createElement)("p", { className: "bt-btw-fail" }, failureText(card)) : null,
-      answer !== "" ? (0, import_react38.createElement)("div", { className: "bt-btw-answer" }, (0, import_react38.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: answer, labels: mdLabels(), variant: "compact" })) : null
+      answer !== "" ? (0, import_react38.createElement)("div", { className: "bt-btw-answer" }, (0, import_react38.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: answer, labels: mdLabels(), variant: "compact", ...mediaSessionId ? { sessionId: mediaSessionId } : {} })) : null
     ) : null
   );
 }
@@ -51557,6 +51558,7 @@ var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, s
         selfId,
         actions,
         sessionId,
+        imageSessionId: anchorSessionId ?? sessionId,
         msgKey,
         legacyMsgKeys,
         mentions,
@@ -51600,14 +51602,15 @@ var foldArea = (body, code, codeHead, actions) => code === void 0 ? body : (0, i
   (0, import_react40.createElement)("pre", { className: "bt-fold-pre" }, (0, import_react40.createElement)("code", null, codeHead)),
   (0, import_react40.createElement)(FoldCodeCopy, { code, actions })
 );
-var sameBubble = (a, b2) => a.text === b2.text && a.index === b2.index && a.first === b2.first && a.last === b2.last && a.selfId === b2.selfId && a.lang === b2.lang && a.actions === b2.actions && a.sessionId === b2.sessionId && a.msgKey === b2.msgKey && sameLegacyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.mentions === b2.mentions && a.mentionTime === b2.mentionTime && a.mentionRefs === b2.mentionRefs && a.fold === b2.fold && sameStringList(a.picked, b2.picked) && a.live === b2.live && a.lead === b2.lead && a.whole === b2.whole && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
-var Bubble = memo(function Bubble2({ text, index, first = true, last = true, roster, selfId, actions, sessionId, msgKey, legacyMsgKeys, mentions, fold, picked, live, lead, whole: whole2, mentionTime, mentionRefs, textInteractionSource }) {
+var sameBubble = (a, b2) => a.text === b2.text && a.index === b2.index && a.first === b2.first && a.last === b2.last && a.selfId === b2.selfId && a.lang === b2.lang && a.actions === b2.actions && a.sessionId === b2.sessionId && a.imageSessionId === b2.imageSessionId && a.msgKey === b2.msgKey && sameLegacyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.mentions === b2.mentions && a.mentionTime === b2.mentionTime && a.mentionRefs === b2.mentionRefs && a.fold === b2.fold && sameStringList(a.picked, b2.picked) && a.live === b2.live && a.lead === b2.lead && a.whole === b2.whole && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
+var Bubble = memo(function Bubble2({ text, index, first = true, last = true, roster, selfId, actions, sessionId, imageSessionId, msgKey, legacyMsgKeys, mentions, fold, picked, live, lead, whole: whole2, mentionTime, mentionRefs, textInteractionSource }) {
   const { shown, folded, control, code, codeHead, shownMentionRefs } = useFold(text, { limit: fold, whole: whole2, live, mentionRefs });
   const key = msgKey ? `${msgKey}:${index}` : void 0;
   const labels2 = mdLabels();
   const linked = (0, import_react40.useMemo)(() => normalizeFileLinks(linkMentions(shown, roster.bots, selfId, mentionTime, shownMentionRefs)), [shown, roster.bots, selfId, mentionTime, shownMentionRefs]);
   const openFile = (0, import_react40.useMemo)(() => typeof actions?.openFile === "function" ? (target) => actions.openFile(typeof target === "string" ? { path: target, sessionId } : { ...target, sessionId: target?.sessionId ?? sessionId }) : void 0, [actions, sessionId]);
   const revealFolder = (0, import_react40.useMemo)(() => typeof actions?.revealFolder === "function" ? (target) => actions.revealFolder(typeof target === "string" ? { path: target, sessionId } : { ...target, sessionId: target?.sessionId ?? sessionId }) : void 0, [actions, sessionId]);
+  const mediaSessionId = imageSessionId ?? sessionId;
   const body = (0, import_react40.useMemo)(
     () => linked === "" ? null : (0, import_react40.createElement)(import_dsh_client_ui_primitives.MarkdownText, {
       text: linked,
@@ -51615,12 +51618,12 @@ var Bubble = memo(function Bubble2({ text, index, first = true, last = true, ros
       labels: labels2,
       variant: "compact",
       fileMentions: mentions,
-      ...sessionId ? { sessionId } : {},
+      ...mediaSessionId ? { sessionId: mediaSessionId } : {},
       ...selfId ? { botId: selfId } : {},
       ...openFile ? { onOpenFile: openFile } : {},
       ...revealFolder ? { onRevealFolder: revealFolder } : {}
     }),
-    [linked, live, labels2, mentions, sessionId, selfId, openFile, revealFolder]
+    [linked, live, labels2, mentions, mediaSessionId, selfId, openFile, revealFolder]
   );
   const row = (0, import_react40.useRef)(null);
   const [toolsOpen, setToolsOpen] = (0, import_react40.useState)(false);
@@ -52106,7 +52109,7 @@ function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile,
     filesOnly ? flat ? fileCards : (0, import_react40.createElement)("div", { className: "bt-pfiles-row" }, lead, fileCards) : (0, import_react40.createElement)(
       import_react40.Fragment,
       null,
-      (0, import_react40.createElement)(Bubbles, { texts: visibleTexts, roster, selfId: bot.id, actions, sessionId: quoteSession, anchor: anchorSessionId === void 0, msgKey, legacyMsgKeys, useUi, lead: flat ? null : lead, whole: whole2, mentionTime: time, mentionTimesByText, mentionRefsByText: mentionRefsByText ?? (mentionRefs === void 0 ? void 0 : [mentionRefs]), textInteractionSource: true }),
+      (0, import_react40.createElement)(Bubbles, { texts: visibleTexts, roster, selfId: bot.id, actions, sessionId: quoteSession, anchorSessionId, anchor: anchorSessionId === void 0, msgKey, legacyMsgKeys, useUi, lead: flat ? null : lead, whole: whole2, mentionTime: time, mentionTimesByText, mentionRefsByText: mentionRefsByText ?? (mentionRefs === void 0 ? void 0 : [mentionRefs]), textInteractionSource: true }),
       fileCards
     ),
     changes === void 0 ? null : (0, import_react40.createElement)(ChangesCard, { changes, actions }),
@@ -52540,7 +52543,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, c
       });
       const speaker = showSpeaker && layoutOf(roster.prefs) === "flat" ? roster.byId[selfId] : void 0;
       const reply = speaker ? (0, import_react40.createElement)(import_react40.Fragment, { key }, (0, import_react40.createElement)(SpeakerHead, { bot: speaker, time: row.time }), bubbles) : bubbles;
-      return wrapBotReply ? wrapBotReply(reply, row.sessionId, key) : reply;
+      return wrapBotReply ? wrapBotReply(reply, partSessionId, key) : reply;
     }
     case "btw":
       return (0, import_react40.createElement)(BtwCardView, { key, card: row.card, sessionId, actions, onDeleted: onBtwDelete });
@@ -54170,10 +54173,17 @@ function TaskReaderView({ bot, task, actions }) {
           );
         }
         if (entry.kind === "bot") {
+          const taskSessionId = entry.sessionId ?? page?.sessionId ?? task.sessionId ?? bot.sessionId;
           return entry.text ? (0, import_react41.createElement)(
             "div",
             { key, className: "bt-tread-row is-bot" },
-            (0, import_react41.createElement)("div", { className: "bt-tread-bot" }, (0, import_react41.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: entry.text, labels: mdLabels(), variant: "compact" }))
+            (0, import_react41.createElement)("div", { className: "bt-tread-bot" }, (0, import_react41.createElement)(import_dsh_client_ui_primitives.MarkdownText, {
+              text: entry.text,
+              labels: mdLabels(),
+              variant: "compact",
+              ...taskSessionId ? { sessionId: taskSessionId } : {},
+              ...bot.id ? { botId: bot.id } : {}
+            }))
           ) : null;
         }
         if (entry.text) {
@@ -78727,7 +78737,7 @@ function drawerMenuKeys({ bot, room: room2, canBrowse, canTerminal, canFiles }) 
 
 // src/client/side-chat.js
 var import_react87 = require("react");
-function SideEntry({ chatId, entry, actions }) {
+function SideEntry({ chatId, sessionId, entry, actions }) {
   const [cancelling, setCancelling] = (0, import_react87.useState)(false);
   const question = typeof entry.question === "string" ? entry.question : "";
   const answer = typeof entry.answer === "string" ? entry.answer : "";
@@ -78758,7 +78768,7 @@ function SideEntry({ chatId, entry, actions }) {
       { className: "bt-side-a" },
       entry.status === "cancelled" ? (0, import_react87.createElement)("p", { className: "bt-side-status" }, t("Cancelled")) : null,
       entry.status === "failed" ? (0, import_react87.createElement)("p", { className: "bt-side-fail" }, failureText(entry)) : null,
-      answer !== "" ? (0, import_react87.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: answer, labels: mdLabels(), variant: "compact" }) : null
+      answer !== "" ? (0, import_react87.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: answer, labels: mdLabels(), variant: "compact", ...sessionId ? { sessionId } : {} }) : null
     )
   );
 }
@@ -78791,7 +78801,7 @@ function SideChatView({ subject, chat, roster, actions }) {
     (0, import_react87.createElement)(
       "div",
       { className: "bt-side-scroll", ref: scroll },
-      entries2.map((entry) => (0, import_react87.createElement)(SideEntry, { key: entry.id, chatId: chat.id, entry, actions }))
+      entries2.map((entry) => (0, import_react87.createElement)(SideEntry, { key: entry.id, chatId: chat.id, sessionId: subject, entry, actions }))
     ),
     (0, import_react87.createElement)(
       "div",
@@ -80213,6 +80223,8 @@ function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
             const whole2 = entry.length === void 0 ? void 0 : { length: entry.length, load: () => actions.exchangeText(entry.id, entry.from, entry.to) };
             const lead = (0, import_react94.createElement)("span", { className: "bt-lead" }, (0, import_react94.createElement)(BotMark, { bot, size: 22 }));
             const tag = roleTagOf(entry.role);
+            const knownBot = roster.byId[entry.from];
+            const exchangeSessionId = knownBot?.sessionId ?? knownBot?.id;
             return (0, import_react94.createElement)(
               import_react94.Fragment,
               { key: entry.id },
@@ -80228,7 +80240,7 @@ function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
                   entry.workRef ? (0, import_react94.createElement)("span", { className: "bt-tag", style: { marginLeft: "6px" } }, `#${entry.workRef}`) : null,
                   tag ? (0, import_react94.createElement)("span", { className: "bt-tag", style: { marginLeft: "4px" } }, tag) : null
                 ),
-                (0, import_react94.createElement)(Bubbles, { texts: [stripLongNote(entry.text)], roster, selfId: bot.id, actions, whole: whole2, lead: flat ? null : lead })
+                (0, import_react94.createElement)(Bubbles, { texts: [stripLongNote(entry.text)], roster, selfId: bot.id, actions, ...exchangeSessionId ? { sessionId: exchangeSessionId } : {}, whole: whole2, lead: flat ? null : lead })
               )
             );
           }),
