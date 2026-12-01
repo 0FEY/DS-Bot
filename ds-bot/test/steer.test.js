@@ -134,6 +134,13 @@ const start = async ({ services = {}, def = shellDef() } = {}) => {
     }
     await new Promise(r => setTimeout(r, 0))
   }
+  const emitStream = async (id, frame) => {
+    const target = agentMap.get(id) ?? { id }
+    for (const listener of ctx.listeners.get('agent/assistant-stream') ?? []) {
+      await listener({ agent: target, frame })
+    }
+    await new Promise(r => setTimeout(r, 0))
+  }
   const stop = async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) }
   const shadowOf = (target = agentById) => {
     const handler = (target.agentListeners?.get('tools/execute') ?? []).at(-1)
@@ -152,7 +159,7 @@ const start = async ({ services = {}, def = shellDef() } = {}) => {
       },
     }
   }
-  return { ctx, emit, stop, rt, agent: agentById, agentMap, calls, deliveries, shadowOf, call }
+  return { ctx, emit, emitStream, stop, rt, agent: agentById, agentMap, calls, deliveries, shadowOf, call }
 }
 
 const userMessage = text => ({ id: `m-${text}`, content: [{ type: 'text', text }], source: { kind: 'user' }, role: 'user' })
@@ -468,13 +475,14 @@ test('steer carry: a pending request survives a carry that reclaims the trigger'
 })
 
 test('steer cut: a running part switch blocks the cut', async () => {
-  const { emit, stop, rt, agent, calls } = await start()
+  const { emit, emitStream, stop, rt, agent, calls } = await start()
   const dm = 'dm-a'
   // switchJobs() hands back a Map values iterator, never an array.
   const original = rt.switchJobs
   rt.switchJobs = () => new Map([['job', { botId: rt.chatOwners.get(dm) }]]).values()
   await emit(dm, 'turn/start', { turn: 1 })
   await emit(dm, 'step/start', { turn: 1, step: 1 })
+  await emitStream(dm, { type: 'start', turn: 1, step: 1 })
   const steer = userMessage('还没好吗')
   agent.inbox.nextStep.push(steer)
   await emit(dm, 'agent/inbox/spliced', { target: 'next-step', inserted: [steer] })
@@ -488,11 +496,28 @@ test('steer cut: a running part switch blocks the cut', async () => {
 })
 
 // Model-cut tests.
-test('steer cut: user steer during model phase cancels with hook and moves steer to next-turn', async () => {
-  const { emit, stop, agent, calls } = await start()
+test('steer cut: does not cut during prepare phase before agent/assistant-stream start', async () => {
+  const { emit, emitStream, stop, agent, calls } = await start()
   const dm = 'dm-a'
   await emit(dm, 'turn/start', { turn: 1 })
   await emit(dm, 'step/start', { turn: 1, step: 1 })
+  const steer = userMessage('second')
+  agent.inbox.nextStep.push(steer)
+  await emit(dm, 'agent/inbox/spliced', { target: 'next-step', inserted: [steer] })
+  assert.equal(calls.find(c => c[0] === 'cancel'), undefined, 'must not cut before claimed user/message commits')
+  await emitStream(dm, { type: 'start', turn: 1, step: 1 })
+  const cancel = calls.find(c => c[0] === 'cancel')
+  assert.deepEqual(cancel?.[1], { kind: 'hook', reason: STEER_CUT })
+  assert.deepEqual(agent.inbox.nextTurn.map(m => m.id), [steer.id])
+  await stop()
+})
+
+test('steer cut: user steer during model phase cancels with hook and moves steer to next-turn', async () => {
+  const { emit, emitStream, stop, agent, calls } = await start()
+  const dm = 'dm-a'
+  await emit(dm, 'turn/start', { turn: 1 })
+  await emit(dm, 'step/start', { turn: 1, step: 1 })
+  await emitStream(dm, { type: 'start', turn: 1, step: 1 })
   const steer = userMessage('还没好吗')
   agent.inbox.nextStep.push(steer)
   await emit(dm, 'agent/inbox/spliced', { target: 'next-step', inserted: [steer] })
@@ -504,10 +529,11 @@ test('steer cut: user steer during model phase cancels with hook and moves steer
 })
 
 test('steer cut: no cut during tools phase or for a non-Bot session', async () => {
-  const { emit, stop, agent, calls } = await start()
+  const { emit, emitStream, stop, agent, calls } = await start()
   const dm = 'dm-a'
   await emit(dm, 'turn/start', { turn: 1 })
   await emit(dm, 'step/start', { turn: 1, step: 1 })
+  await emitStream(dm, { type: 'start', turn: 1, step: 1 })
   await emit(dm, 'assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'tool-call' }] } })
   const steer = userMessage('go')
   agent.inbox.nextStep.push(steer)
@@ -519,10 +545,11 @@ test('steer cut: no cut during tools phase or for a non-Bot session', async () =
 })
 
 test('steer cut: earlier steers and queued next-turn keep order', async () => {
-  const { emit, stop, agent } = await start()
+  const { emit, emitStream, stop, agent } = await start()
   const dm = 'dm-a'
   await emit(dm, 'turn/start', { turn: 1 })
   await emit(dm, 'step/start', { turn: 1, step: 1 })
+  await emitStream(dm, { type: 'start', turn: 1, step: 1 })
   const s1 = userMessage('one'); const s2 = userMessage('two')
   agent.inbox.nextStep.push(s1, s2)
   agent.inbox.nextTurn.push(userMessage('queued'))
@@ -1529,13 +1556,19 @@ test('real dsh-tool-bash contract: malformed non-object arguments pass through u
 
 test('createRuntime with pre-existing live agent: steerShellExecute defers until after secrets.js so shell results are still redacted on reload', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-steer-reload-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  let ctx
+  let agentScope
+  t.after(async () => {
+    await agentScope?.dispose()
+    await ctx?.fiber.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   writeFileSync(join(home, 'state.json'), JSON.stringify({
     ...TEAM,
     prefs: { backgroundAfterSec: 0.05 },
   }))
 
-  const ctx = new Context()
+  ctx = new Context()
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(toolExecutorNative)
@@ -1593,12 +1626,11 @@ test('createRuntime with pre-existing live agent: steerShellExecute defers until
       snapshotEvents: () => [],
     },
   }
-  const agentScope = createScope(ctx, agent)
+  agentScope = createScope(ctx, agent)
   await agentScope.ctx.plugin({ inject: ['tools'], apply(scoped) { agent.ctx = scoped } })
   await agentScope.ctx.plugin(toolJobs)
   await agentScope.ctx.plugin(toolBash)
   agentsMap.set('dm-a', agent)
-  t.after(async () => { await agentScope.dispose(); await ctx.fiber.dispose() })
 
   let listCalls = 0
   ctx.provide('agents', {
@@ -1628,4 +1660,69 @@ test('createRuntime with pre-existing live agent: steerShellExecute defers until
   assert.ok(!result.content[0].text.includes('RELOAD_LIVE_SECRET_VALUE'), 'secrets.js must redact promoted shell output even when live agent pre-existed createRuntime')
   assert.match(result.content[0].text, /\[secret:RELOAD_TOKEN\]/)
   for (const proc of spawned) proc.finish()
+})
+
+test('shell shadow: detachAfter marks promoted progress notices non-terminal and keeps terminal notices unmarked (#2033)', async () => {
+  // 1. Promoted progress update (still running) carries source.progress === true.
+  const promotedRun = await start({ services: { jobs: jobsService(() => ({
+    job: { id: 'j-prog', status: 'running', output: {} },
+    chunks: [{ text: 'initial\n', channel: 'stdout' }],
+  })) } })
+  await promotedRun.emit('dm-a', 'turn/start', { turn: 1 })
+  promotedRun.rt.shadowShells(promotedRun.agent)
+  const promotedShadow = promotedRun.shadowOf()
+  const p1 = promotedShadow.execute({ command: 'npm run build' }, execOf(promotedRun.agent))
+  await promotedRun.emit('dm-a', 'agent/inbox/spliced', { target: 'next-step', inserted: [userMessage('steer')] })
+  await promotedRun.emit('dm-a', 'job/registered', { jobId: 'j-prog', toolCall: { callId: 'c1' } })
+  await p1
+  promotedRun.agent.status = 'idle'
+  promotedShadow.calls[0].res({ kind: 'promoted', jobId: 'j-prog', cwd: '/team', timeoutMs: 5000, output: 'compiling step 2' })
+  await new Promise(r => setTimeout(r, 0))
+  const progressNotice = promotedRun.calls.find(c => c[0] === 'followup')?.[1]
+  assert.ok(progressNotice !== undefined)
+  assert.equal(progressNotice.source.kind, 'tool-jobs')
+  assert.equal(progressNotice.source.progress, true)
+  assert.match(progressNotice.content[0].text, /^background job j-prog .* is still running\./)
+  await promotedRun.stop()
+
+  // 2. Terminal finished / failed notices omit source.progress so IM consumes the launch record.
+  const terminalRun = await start({ services: { jobs: jobsService(() => ({
+    job: { id: 'j-term', status: 'running', output: {} },
+    chunks: [],
+  })) } })
+  await terminalRun.emit('dm-a', 'turn/start', { turn: 1 })
+  terminalRun.rt.shadowShells(terminalRun.agent)
+  const terminalShadow = terminalRun.shadowOf()
+  const p2 = terminalShadow.execute({ command: 'npm test' }, execOf(terminalRun.agent))
+  await terminalRun.emit('dm-a', 'agent/inbox/spliced', { target: 'next-step', inserted: [userMessage('steer')] })
+  await terminalRun.emit('dm-a', 'job/registered', { jobId: 'j-term', toolCall: { callId: 'c1' } })
+  await p2
+  terminalRun.agent.status = 'idle'
+  terminalShadow.calls[0].res({ kind: 'foreground', exitCode: 0, stdout: { text: 'ok' } })
+  await new Promise(r => setTimeout(r, 0))
+  const finishedNotice = terminalRun.calls.find(c => c[0] === 'followup')?.[1]
+  assert.ok(finishedNotice !== undefined)
+  assert.equal(finishedNotice.source.kind, 'tool-jobs')
+  assert.equal(finishedNotice.source.progress, undefined)
+  await terminalRun.stop()
+
+  const failedRun = await start({ services: { jobs: jobsService(() => ({
+    job: { id: 'j-fail', status: 'running', output: {} },
+    chunks: [],
+  })) } })
+  await failedRun.emit('dm-a', 'turn/start', { turn: 1 })
+  failedRun.rt.shadowShells(failedRun.agent)
+  const failedShadow = failedRun.shadowOf()
+  const p3 = failedShadow.execute({ command: 'npm test' }, execOf(failedRun.agent))
+  await failedRun.emit('dm-a', 'agent/inbox/spliced', { target: 'next-step', inserted: [userMessage('steer')] })
+  await failedRun.emit('dm-a', 'job/registered', { jobId: 'j-fail', toolCall: { callId: 'c1' } })
+  await p3
+  failedRun.agent.status = 'idle'
+  failedShadow.calls[0].rej(new Error('boom'))
+  await new Promise(r => setTimeout(r, 0))
+  const failedNotice = failedRun.calls.find(c => c[0] === 'followup')?.[1]
+  assert.ok(failedNotice !== undefined)
+  assert.equal(failedNotice.source.kind, 'tool-jobs')
+  assert.equal(failedNotice.source.progress, undefined)
+  await failedRun.stop()
 })

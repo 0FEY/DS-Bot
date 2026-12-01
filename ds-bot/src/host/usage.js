@@ -12,16 +12,24 @@
 // rest of DSH ("other").
 import { randomUUID } from 'node:crypto'
 import { mkdir, unlink } from 'node:fs/promises'
+import { availableParallelism, cpus } from 'node:os'
 import { join } from 'node:path'
 import { openSessions } from './threads.js'
+import { isLocalAgentRoute } from './local-agents/engines.js'
+import { serviceOf } from './services.js'
 
-const LEDGER_VERSION = 4
-const PAGE_MESSAGES = 400
+const LEDGER_VERSION = 5
+const PAGE_MESSAGES = 2_000
 const PAGE_TIMEOUT_MS = 20_000
 const SCAN_TIMEOUT_MS = 180_000
-const SCAN_PARALLEL = 4
+const DEFAULT_SCAN_PARALLEL = Math.max(4, Math.min(8, Math.floor((typeof availableParallelism === 'function' ? availableParallelism() : cpus().length) / 2) || 4))
+// Cooperative event-loop slice budget so background scans never starve startup or interactive RPCs.
+const SCAN_SLICE_MS = 12
+// Flush bulk-scan writes in small transactions to avoid per-session WAL commit overhead while keeping partial progress durable.
+const COMMIT_BATCH_SIZE = 32
+const COMMIT_BATCH_MS = 200
 // A view waits this long for a scan, then answers with what it has.
-const VIEW_WAIT_MS = 6_000
+const VIEW_WAIT_MS = 2_000
 const RESCAN_AFTER_MS = 5_000
 // An ended part still gets a few events (a title, a late reply) just after it ends.
 const SEAL_AFTER_MS = 60_000
@@ -29,6 +37,7 @@ const SEAL_AFTER_MS = 60_000
 const SLOT_MS = 15 * 60_000
 
 const count = value => (Number.isSafeInteger(value) && value > 0 ? value : 0)
+const callCount = value => (Number.isSafeInteger(value) && value > 0 ? value : 1)
 
 export function usageChunk(stream) {
   if (!Array.isArray(stream)) return undefined
@@ -39,11 +48,32 @@ export function usageChunk(stream) {
   return undefined
 }
 
-const tokensOf = usage => ({
+// Local-agent logs recorded before `usage.calls` existed still carry one strictly
+// advancing cumulative usage chunk per internal model call (e.g. Codex) in `stream`.
+// Non-local providers (such as Anthropic message_start + message_delta) split one API
+// call across chunks, so this fallback applies strictly to local-agent routes.
+function streamCallCount(stream, provider) {
+  if (!Array.isArray(stream) || !isLocalAgentRoute(provider)) return 1
+  let steps = 0
+  let prevTotal = 0
+  for (const record of stream) {
+    if (record?.type !== 'chunk' || record.chunk?.type !== 'usage' || record.chunk.usage === null || typeof record.chunk.usage !== 'object') continue
+    const u = record.chunk.usage
+    const total = count(u.inputTokens) + count(u.cacheReadTokens) + count(u.cacheWriteTokens) + count(u.outputTokens)
+    if (total > prevTotal) {
+      steps += 1
+      prevTotal = total
+    }
+  }
+  return steps > 0 ? steps : 1
+}
+
+const tokensOf = (usage, calls) => ({
   input: count(usage.inputTokens),
   cacheRead: count(usage.cacheReadTokens),
   cacheWrite: count(usage.cacheWriteTokens),
   output: count(usage.outputTokens),
+  calls: callCount(calls ?? usage.calls),
 })
 
 // Folds Session events, oldest first, into one row per billed attempt, as DSH's own
@@ -83,7 +113,10 @@ export function foldCalls(events, from = {}) {
         if (usage === undefined || usage === null) break
         const attempt = state.retry?.turn === data.turn && state.retry.step === data.step ? state.retry.count : 0
         const key = `${data.turn}:${data.step}:${attempt}`
-        rows.set(key, { key, time: Number.isFinite(event.time) ? event.time : 0, provider: state.provider, model: state.model, ...tokensOf(usage) })
+        const calls = Number.isSafeInteger(usage.calls) && usage.calls > 0
+          ? usage.calls
+          : streamCallCount(data.stream, state.provider)
+        rows.set(key, { key, time: Number.isFinite(event.time) ? event.time : 0, provider: state.provider, model: state.model, ...tokensOf(usage, calls) })
         break
       }
       default:
@@ -107,9 +140,42 @@ function addTo(groups, row) {
 }
 
 // A Session's seal, as the marks keep it. `seal` is undefined while the Session can
-// still grow; `{listed: null}` for an ended part; `{listed}` for a cold Session, at
-// the checkpoint watermark its listing showed.
-const sealFields = seal => ({ sealed: seal !== undefined, listed: seal?.listed ?? null })
+// still grow; `{ended: true, listed: null, revision}` for an ended part; `{listed, revision}`
+// for a cold Session, keyed by its persisted file revision and/or cached projection watermark.
+const sealFields = seal => ({ sealed: seal !== undefined, listed: seal?.listed ?? null, revision: seal?.revision ?? null })
+
+function sealChanged(mark, seal) {
+  const next = sealFields(seal)
+  return mark.sealed !== next.sealed || mark.listed !== next.listed || mark.revision !== next.revision
+}
+
+// Classifies whether a cached mark lets a scan skip reading this Session's log:
+// - 'hit': unchanged and mark already matches seal.
+// - 'backfill': unchanged via legacy cold watermark; persist the disk revision without reading the log.
+// - 'miss': must inspect the Session.
+function cacheState(mark, asOfSeq, seal) {
+  if (mark === undefined) return 'miss'
+  if (seal !== undefined) {
+    if (!mark.sealed) return 'miss'
+    if (seal.ended === true && mark.listed === null) {
+      if (seal.revision !== null) {
+        if (mark.revision !== null) return mark.revision === seal.revision ? 'hit' : 'miss'
+        // Legacy v5 ended marks had no watermark or revision; verify once before sealing with a disk revision.
+        return 'miss'
+      }
+      return 'hit'
+    }
+    if (seal.revision !== null) {
+      if (mark.revision !== null) return mark.revision === seal.revision ? 'hit' : 'miss'
+      if (seal.listed !== null && mark.listed === seal.listed) return 'backfill'
+      return 'miss'
+    }
+    if (seal.listed !== null && mark.listed === seal.listed) return 'hit'
+    return 'miss'
+  }
+  if (!mark.sealed && Number.isSafeInteger(asOfSeq) && asOfSeq === mark.through) return 'hit'
+  return 'miss'
+}
 
 function memoryLedger() {
   const calls = new Map()
@@ -118,10 +184,25 @@ function memoryLedger() {
   const kinds = new Map()
   return {
     mark: session => marks.get(session),
+    marks: () => new Map(marks),
+    deleteMark: session => { marks.delete(session) },
+    pruneMarks(sessions) {
+      for (const session of sessions) marks.delete(session)
+    },
+    backfillMarks(entries) {
+      for (const [session, mark] of entries) marks.set(session, mark)
+    },
     commit(session, { rows, reset, mark }) {
       if (reset) for (const [key, row] of calls) if (row.session === session && !row.live) calls.delete(key)
       for (const row of rows) calls.set(row.key, row)
       marks.set(session, mark)
+    },
+    commitBatch(entries) {
+      for (const { session, rows, reset, mark } of entries) {
+        if (reset) for (const [key, row] of calls) if (row.session === session && !row.live) calls.delete(key)
+        for (const row of rows) calls.set(row.key, row)
+        marks.set(session, mark)
+      }
     },
     add: row => calls.set(row.key, { ...row, live: true }),
     owners: () => new Map(owners),
@@ -144,41 +225,53 @@ export function sqliteLedger(DatabaseSync, path) {
     // briefly, and the timeout must be armed before the WAL pragma can block.
     db.exec('PRAGMA busy_timeout = 5000')
     db.exec('PRAGMA journal_mode = WAL')
+    db.exec('PRAGMA synchronous = NORMAL')
     const version = db.prepare('PRAGMA user_version').get().user_version
-    if (version !== LEDGER_VERSION) {
+    const hasRevisionColumn = () => db.prepare('PRAGMA table_info(marks)').all().some(col => col.name === 'revision')
+    if (version !== LEDGER_VERSION || !hasRevisionColumn()) {
       db.exec('BEGIN IMMEDIATE')
       try {
         const version = db.prepare('PRAGMA user_version').get().user_version
-        if (version !== LEDGER_VERSION) {
-          if (version === 2) db.exec('ALTER TABLE marks ADD COLUMN listed INTEGER')
-          else if (version !== 3) db.exec(`
-            DROP TABLE IF EXISTS calls;
-            DROP TABLE IF EXISTS call_slots;
-            DROP TABLE IF EXISTS marks;
-            DROP TABLE IF EXISTS owners;
-            DROP TABLE IF EXISTS kinds;
-            CREATE TABLE calls (key TEXT PRIMARY KEY, session TEXT NOT NULL, time INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL, live INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL);
-            CREATE INDEX calls_session ON calls (session);
-            CREATE TABLE marks (session TEXT PRIMARY KEY, through INTEGER NOT NULL, fold TEXT NOT NULL, sealed INTEGER NOT NULL, listed INTEGER);
-            CREATE TABLE owners (session TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL);
-            CREATE TABLE kinds (session TEXT PRIMARY KEY, kind TEXT NOT NULL);`)
+        if (version === LEDGER_VERSION) {
+          // Additive upgrade that stays compatible with v5 readers (explicit column lists) so downgrades never drop metered calls.
+          if (!hasRevisionColumn()) db.exec('ALTER TABLE marks ADD COLUMN revision TEXT')
+        } else {
+          if (version === 2 || version === 3 || version === 4) {
+            const markCols = db.prepare('PRAGMA table_info(marks)').all().map(col => col.name)
+            if (!markCols.includes('listed')) db.exec('ALTER TABLE marks ADD COLUMN listed INTEGER')
+            if (!markCols.includes('revision')) db.exec('ALTER TABLE marks ADD COLUMN revision TEXT')
+            const cols = db.prepare('PRAGMA table_info(calls)').all().map(col => col.name)
+            if (!cols.includes('calls')) db.exec('ALTER TABLE calls ADD COLUMN calls INTEGER NOT NULL DEFAULT 1')
+          } else {
+            db.exec(`
+              DROP TABLE IF EXISTS calls;
+              DROP TABLE IF EXISTS call_slots;
+              DROP TABLE IF EXISTS marks;
+              DROP TABLE IF EXISTS owners;
+              DROP TABLE IF EXISTS kinds;
+              CREATE TABLE calls (key TEXT PRIMARY KEY, session TEXT NOT NULL, time INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL, live INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL, calls INTEGER NOT NULL DEFAULT 1);
+              CREATE INDEX calls_session ON calls (session);
+              CREATE TABLE marks (session TEXT PRIMARY KEY, through INTEGER NOT NULL, fold TEXT NOT NULL, sealed INTEGER NOT NULL, listed INTEGER, revision TEXT);
+              CREATE TABLE owners (session TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL);
+              CREATE TABLE kinds (session TEXT PRIMARY KEY, kind TEXT NOT NULL);`)
+          }
           const add = `
-            INSERT INTO call_slots VALUES (new.session, new.provider, new.model, new.kind, new.time / ${SLOT_MS}, new.input, new.cache_read, new.cache_write, new.output, 1)
+            INSERT INTO call_slots VALUES (new.session, new.provider, new.model, new.kind, new.time / ${SLOT_MS}, new.input, new.cache_read, new.cache_write, new.output, new.calls)
             ON CONFLICT (session, provider, model, kind, slot) DO UPDATE SET
               input = input + excluded.input, cache_read = cache_read + excluded.cache_read,
-              cache_write = cache_write + excluded.cache_write, output = output + excluded.output, calls = calls + 1;`
+              cache_write = cache_write + excluded.cache_write, output = output + excluded.output, calls = calls + excluded.calls;`
           const remove = (row, from = '') => `
             UPDATE call_slots SET input = call_slots.input - ${row}.input, cache_read = call_slots.cache_read - ${row}.cache_read,
-              cache_write = call_slots.cache_write - ${row}.cache_write, output = call_slots.output - ${row}.output, calls = calls - 1
+              cache_write = call_slots.cache_write - ${row}.cache_write, output = call_slots.output - ${row}.output, calls = call_slots.calls - ${row}.calls
               ${from} WHERE call_slots.session = ${row}.session AND call_slots.provider = ${row}.provider AND call_slots.model = ${row}.model AND call_slots.kind = ${row}.kind AND slot = ${row}.time / ${SLOT_MS};
-            DELETE FROM call_slots WHERE (session, provider, model, kind, slot) = (SELECT ${row}.session, ${row}.provider, ${row}.model, ${row}.kind, ${row}.time / ${SLOT_MS} ${from}) AND calls = 0;`
+            DELETE FROM call_slots WHERE (session, provider, model, kind, slot) = (SELECT ${row}.session, ${row}.provider, ${row}.model, ${row}.kind, ${row}.time / ${SLOT_MS} ${from}) AND calls <= 0;`
           db.exec(`
             DROP TRIGGER IF EXISTS calls_insert;
             DROP TRIGGER IF EXISTS calls_delete;
             DROP TRIGGER IF EXISTS calls_replace;
             DROP TABLE IF EXISTS call_slots;
             CREATE TABLE call_slots (session TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL, slot INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL, calls INTEGER NOT NULL, PRIMARY KEY (session, provider, model, kind, slot)) WITHOUT ROWID;
-            INSERT INTO call_slots SELECT session, provider, model, kind, time / ${SLOT_MS}, SUM(input), SUM(cache_read), SUM(cache_write), SUM(output), COUNT(*) FROM calls GROUP BY session, provider, model, kind, time / ${SLOT_MS};
+            INSERT INTO call_slots SELECT session, provider, model, kind, time / ${SLOT_MS}, SUM(input), SUM(cache_read), SUM(cache_write), SUM(output), SUM(calls) FROM calls GROUP BY session, provider, model, kind, time / ${SLOT_MS};
             CREATE TRIGGER calls_insert AFTER INSERT ON calls BEGIN ${add} END;
             CREATE TRIGGER calls_delete AFTER DELETE ON calls BEGIN ${remove('old')} END;
             CREATE TRIGGER calls_replace BEFORE INSERT ON calls WHEN EXISTS (SELECT 1 FROM calls WHERE key = new.key) BEGIN
@@ -188,34 +281,78 @@ export function sqliteLedger(DatabaseSync, path) {
         }
         db.exec('COMMIT')
       } catch (error) {
-        db.exec('ROLLBACK')
+        try { db.exec('ROLLBACK') } catch { /* ignore if already rolled back */ }
         throw error
       }
     }
-    const put = db.prepare('INSERT OR REPLACE INTO calls (key, session, time, provider, model, kind, live, input, cache_read, cache_write, output) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    const put = db.prepare('INSERT OR REPLACE INTO calls (key, session, time, provider, model, kind, live, input, cache_read, cache_write, output, calls) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
     const dropLogged = db.prepare('DELETE FROM calls WHERE session = ? AND live = 0')
-    const getMark = db.prepare('SELECT through, fold, sealed, listed FROM marks WHERE session = ?')
-    const setMark = db.prepare('INSERT OR REPLACE INTO marks (session, through, fold, sealed, listed) VALUES (?, ?, ?, ?, ?)')
+    const getMark = db.prepare('SELECT through, fold, sealed, listed, revision FROM marks WHERE session = ?')
+    const allMarks = db.prepare('SELECT session, through, fold, sealed, listed, revision FROM marks')
+    const setMark = db.prepare('INSERT OR REPLACE INTO marks (session, through, fold, sealed, listed, revision) VALUES (?, ?, ?, ?, ?, ?)')
+    const delMark = db.prepare('DELETE FROM marks WHERE session = ?')
     const allOwners = db.prepare('SELECT session, owner, name FROM owners')
     const putOwner = db.prepare('INSERT OR REPLACE INTO owners (session, owner, name) VALUES (?, ?, ?)')
     const allKinds = db.prepare('SELECT session, kind FROM kinds')
     const putKind = db.prepare('INSERT OR REPLACE INTO kinds (session, kind) VALUES (?, ?)')
     const grouped = db.prepare('SELECT session, provider, model, kind, slot, input, cache_read AS cacheRead, cache_write AS cacheWrite, output, calls FROM call_slots ORDER BY session, provider, model, kind, slot')
-    const insert = (row, live) => put.run(row.key, row.session, row.time, row.provider, row.model, row.kind, live ? 1 : 0, row.input, row.cacheRead, row.cacheWrite, row.output)
+    const insert = (row, live) => put.run(row.key, row.session, row.time, row.provider, row.model, row.kind, live ? 1 : 0, row.input, row.cacheRead, row.cacheWrite, row.output, callCount(row.calls))
+    const decodeMark = row => ({ through: row.through, fold: JSON.parse(row.fold), sealed: row.sealed === 1, listed: row.listed ?? null, revision: row.revision ?? null })
     return {
       mark(session) {
         const row = getMark.get(session)
-        return row === undefined ? undefined : { through: row.through, fold: JSON.parse(row.fold), sealed: row.sealed === 1, listed: row.listed ?? null }
+        return row === undefined ? undefined : decodeMark(row)
+      },
+      marks: () => new Map(allMarks.all().map(row => [row.session, decodeMark(row)])),
+      deleteMark: session => { delMark.run(session) },
+      pruneMarks(sessions) {
+        if (sessions.length === 0) return
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          for (const session of sessions) delMark.run(session)
+          db.exec('COMMIT')
+        } catch (error) {
+          try { db.exec('ROLLBACK') } catch { /* ignore if already rolled back */ }
+          throw error
+        }
+      },
+      backfillMarks(entries) {
+        if (entries.length === 0) return
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          for (const [session, mark] of entries) {
+            setMark.run(session, mark.through, JSON.stringify(mark.fold), mark.sealed ? 1 : 0, mark.listed ?? null, mark.revision ?? null)
+          }
+          db.exec('COMMIT')
+        } catch (error) {
+          try { db.exec('ROLLBACK') } catch { /* ignore if already rolled back */ }
+          throw error
+        }
       },
       commit(session, { rows, reset, mark }) {
-        db.exec('BEGIN')
+        db.exec('BEGIN IMMEDIATE')
         try {
           if (reset) dropLogged.run(session)
           for (const row of rows) insert(row, false)
-          setMark.run(session, mark.through, JSON.stringify(mark.fold), mark.sealed ? 1 : 0, mark.listed ?? null)
+          setMark.run(session, mark.through, JSON.stringify(mark.fold), mark.sealed ? 1 : 0, mark.listed ?? null, mark.revision ?? null)
           db.exec('COMMIT')
         } catch (error) {
-          db.exec('ROLLBACK')
+          try { db.exec('ROLLBACK') } catch { /* ignore if already rolled back */ }
+          throw error
+        }
+      },
+      commitBatch(entries) {
+        if (entries.length === 0) return
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          for (const { session, rows, reset, mark } of entries) {
+            if (reset) dropLogged.run(session)
+            for (const row of rows) insert(row, false)
+            setMark.run(session, mark.through, JSON.stringify(mark.fold), mark.sealed ? 1 : 0, mark.listed ?? null, mark.revision ?? null)
+          }
+          db.exec('COMMIT')
+        } catch (error) {
+          try { db.exec('ROLLBACK') } catch { /* ignore if already rolled back */ }
           throw error
         }
       },
@@ -254,10 +391,30 @@ export function hourKeys(timeZone) {
   }
 }
 
-async function eachLimited(items, limit, work) {
+const yieldToEventLoop = () => new Promise((resolve) => {
+  if (typeof setImmediate === 'function') setImmediate(resolve)
+  else setTimeout(resolve, 0)
+})
+
+const isNotFoundError = error => error?.code === 'session/not-found'
+  || error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND'
+  || error?.name === 'SessionPersistenceNotFoundError'
+
+const isCorruptError = error => error?.code === 'SESSION_QUERY_CORRUPT_SESSION'
+  || error?.name === 'SessionPersistenceCorruptionError'
+  || (error?.code === 'subagent/catalog-diagnostic' && error?.details?.reason === 'corrupt')
+
+async function eachLimited(items, limit, work, sliceMs = SCAN_SLICE_MS) {
   let next = 0
+  let sliceStart = performance.now()
   const lane = async () => {
-    while (next < items.length) {
+    for (;;) {
+      if (next >= items.length) return
+      if (performance.now() - sliceStart >= sliceMs) {
+        await yieldToEventLoop()
+        sliceStart = performance.now()
+      }
+      if (next >= items.length) return
       const item = items[next]
       next += 1
       await work(item)
@@ -272,15 +429,28 @@ export function install(rt) {
 
   let ledger
   let opening
+  let disposed = false
+  let scanAbort
   // Metered calls that finish before the ledger opens.
   const early = []
+  const TURN_SYNC_DELAY_MS = 250
+  const turnSyncDelayMs = rt.config?.usageTurnSyncDelayMs ?? TURN_SYNC_DELAY_MS
+  const turnSyncTimers = new Map()
+  const turnSyncing = new Set()
+  const turnSyncPending = new Set()
+  let turnSyncAbort = new AbortController()
+  // Active metered streams that already observed a usage chunk before finalizing.
+  const activeMeters = new Set()
   function openLedger() {
+    if (disposed) return Promise.resolve(memoryLedger())
     if (ledger !== undefined) return Promise.resolve(ledger)
     const job = opening ??= (async () => {
       let DatabaseSync
       try {
         ({ DatabaseSync } = await import('node:sqlite'))
+        if (disposed) return memoryLedger()
         await mkdir(home, { recursive: true })
+        if (disposed) return memoryLedger()
       } catch (error) {
         rt.warn('ds-bot: usage is kept in memory only: %s', error)
         return memoryLedger()
@@ -290,8 +460,12 @@ export function install(rt) {
       // ledger would be deleted under it.
       const damaged = error => /malformed|not a database|corrupt/i.test(String(error?.message ?? error))
       for (const fresh of [false, true]) {
+        if (disposed) return memoryLedger()
         try {
-          if (fresh) await unlink(path).catch(() => {})
+          if (fresh) {
+            await unlink(path).catch(() => {})
+            if (disposed) return memoryLedger()
+          }
           return sqliteLedger(DatabaseSync, path)
         } catch (error) {
           if (fresh || !damaged(error)) {
@@ -303,7 +477,7 @@ export function install(rt) {
       return memoryLedger()
     })().then((opened) => {
       // The plugin may have been disposed while the file opened.
-      if (opening !== job) {
+      if (disposed || opening !== job) {
         opened.close()
         return memoryLedger()
       }
@@ -313,9 +487,32 @@ export function install(rt) {
     return job
   }
   ctx.effect(() => () => {
+    // Persist any usage already observed by active metered streams before closing the DB.
+    if (ledger !== undefined) {
+      for (const meter of activeMeters) meter.flush(ledger)
+    }
+    activeMeters.clear()
+    disposed = true
+    for (const timer of turnSyncTimers.values()) clearTimeout(timer)
+    turnSyncTimers.clear()
+    turnSyncing.clear()
+    turnSyncPending.clear()
+    turnSyncAbort.abort()
+    scanAbort?.abort()
+    scanAbort = undefined
+    const pending = opening
+    opening = undefined
     ledger?.close()
     ledger = undefined
-    opening = undefined
+    early.length = 0
+    listed = []
+    journaled.clear()
+    unreadable.clear()
+    corruptRevisions.clear()
+    return pending?.then(() => {
+      ledger?.close()
+      ledger = undefined
+    }, () => {})
   }, 'ds-bot: usage ledger')
 
   // Who each Session's calls belong to, from the team as it is now. Sessions forked or
@@ -354,7 +551,10 @@ export function install(rt) {
     return owners
   }
 
+  const JOURNALED_MAX = 5_000
+  const UNREADABLE_MAX = 2_000
   let listed = []
+  let listedVersion = 0
   let scanning
   let scannedAt = 0
 
@@ -373,37 +573,169 @@ export function install(rt) {
       : { kind: 'subagent', parentSessionId: item.parentSessionId, childSessionId: item.sessionId, mode: 'unknown' })
   // Sessions that already failed to read, so each one warns once, not every scan.
   const unreadable = new Set()
+  const rememberUnreadable = (sessionId) => {
+    if (unreadable.has(sessionId)) unreadable.delete(sessionId)
+    else if (unreadable.size >= UNREADABLE_MAX) unreadable.delete(unreadable.keys().next().value)
+    unreadable.add(sessionId)
+  }
+  // Cold sessions that failed with corruption at a specific disk revision; skipped until the file changes.
+  const corruptRevisions = new Map()
+  const rememberCorruptRevision = (sessionId, revision) => {
+    if (typeof revision !== 'string' || revision === '') return
+    if (corruptRevisions.has(sessionId)) corruptRevisions.delete(sessionId)
+    else if (corruptRevisions.size >= UNREADABLE_MAX) corruptRevisions.delete(corruptRevisions.keys().next().value)
+    corruptRevisions.set(sessionId, revision)
+  }
 
-  async function scanSession(ledger, address, asOfSeq, seal, signal) {
+  const optionalService = name => serviceOf(ctx, name)
+  const scanParallel = Math.max(1, Number.isSafeInteger(rt.config?.usageScanParallel) && rt.config.usageScanParallel > 0 ? rt.config.usageScanParallel : DEFAULT_SCAN_PARALLEL)
+  const scanTimeoutMs = Number.isSafeInteger(rt.config?.usageScanTimeoutMs) && rt.config.usageScanTimeoutMs > 0 ? rt.config.usageScanTimeoutMs : SCAN_TIMEOUT_MS
+  const scanSliceMs = Number.isSafeInteger(rt.config?.usageScanSliceMs) && rt.config.usageScanSliceMs > 0 ? rt.config.usageScanSliceMs : SCAN_SLICE_MS
+  const viewWaitMs = Number.isSafeInteger(rt.config?.usageViewWaitMs) && rt.config.usageViewWaitMs >= 0 ? rt.config.usageViewWaitMs : VIEW_WAIT_MS
+  const rescanAfterMs = Number.isSafeInteger(rt.config?.usageRescanAfterMs) && rt.config.usageRescanAfterMs >= 0 ? rt.config.usageRescanAfterMs : RESCAN_AFTER_MS
+
+  function commitFolded(book, sessionId, events, from, through, mark, seal, fullReset, enqueue) {
+    const fold = foldCalls(events, fullReset ? {} : mark?.fold)
+    const entry = {
+      session: sessionId,
+      rows: fold.rows.map(row => ({ ...row, key: `${sessionId}#${row.key}`, session: sessionId, kind: 'turn' })),
+      reset: fullReset || fold.reset,
+      mark: { through, fold: fold.state, ...sealFields(seal) },
+    }
+    if (enqueue) enqueue(entry)
+    else book.commit(sessionId, entry)
+  }
+
+  function sliceFromEvents(allEvents, from) {
+    if (from < 0) return { events: allEvents, fullReset: false }
+    const direct = allEvents[from + 1]
+    if (direct?.seq === from + 1) return { events: allEvents.slice(from + 1), fullReset: false }
+    const tail = allEvents.filter(event => event.seq > from)
+    if (tail.length === 0 || tail[0].seq === from + 1) return { events: tail, fullReset: false }
+    // Sequence space shifted (e.g. rewritten log); re-fold from seq 0 cleanly.
+    return { events: allEvents, fullReset: true }
+  }
+
+  async function scanSession(book, address, asOfSeq, seal, signal, cachedMark, enqueue) {
+    if (disposed || book !== ledger) return
     const sessionId = address.kind === 'session' ? address.sessionId : address.childSessionId
-    const mark = ledger.mark(sessionId)
-    // A seal stands only while the listing shows the watermark it was sealed at, so a
-    // cold Session whose log grew since is read again.
-    if (mark?.sealed && seal !== undefined && mark.listed === seal.listed) return
+    const mark = cachedMark !== undefined ? cachedMark : book.mark(sessionId)
+    const stateHit = cacheState(mark, asOfSeq, seal)
+    const write = (entry) => {
+      if (enqueue) enqueue({ session: sessionId, ...entry })
+      else book.commit(sessionId, entry)
+    }
+    if (stateHit === 'hit') return
+    if (stateHit === 'backfill') {
+      write({ rows: [], reset: false, mark: { ...mark, ...sealFields(seal) } })
+      return
+    }
+    const from = mark?.through ?? -1
+    // When a live sequenced cursor already confirms no new events arrived, update the seal in place without reading.
+    if (Number.isSafeInteger(asOfSeq) && asOfSeq === from) {
+      if (mark !== undefined && sealChanged(mark, seal)) {
+        write({ rows: [], reset: false, mark: { ...mark, ...sealFields(seal) } })
+      }
+      return
+    }
+
+    const sessionQuery = optionalService('sessionQuery')
+    if (typeof sessionQuery?.observeSession === 'function') {
+      const readSignal = AbortSignal.any([signal, AbortSignal.timeout(PAGE_TIMEOUT_MS)])
+      const obs = await sessionQuery.observeSession(sessionId, { projectionMode: 'none', signal: readSignal })
+      try {
+        if (disposed || book !== ledger || signal?.aborted) return
+        // Read `cursor` before `events` so live observations never copy their event array on a no-op check.
+        const hasCursor = Number.isSafeInteger(obs?.cursor)
+        const readEvents = () => {
+          const raw = obs?.events
+          return Array.isArray(raw) ? raw : []
+        }
+        const through = hasCursor ? obs.cursor : (readEvents().at(-1)?.seq ?? -1)
+        const obsRevision = typeof obs?.revision === 'string' && obs.revision !== '' ? obs.revision : null
+        // Never seal a session that became live mid-read; for cold reads, pin the exact snapshot revision.
+        const effectiveSeal = obs?.source === 'live'
+          ? undefined
+          : seal !== undefined
+            ? { ...seal, revision: obsRevision ?? seal.revision }
+            : obsRevision !== null
+              ? { listed: null, revision: obsRevision }
+              : undefined
+        if (through < 0) {
+          if (mark !== undefined && mark.through >= 0) {
+            write({ rows: [], reset: true, mark: { through: -1, fold: {}, ...sealFields(effectiveSeal) } })
+          } else if (effectiveSeal !== undefined && (mark === undefined || sealChanged(mark, effectiveSeal))) {
+            write({ rows: [], reset: false, mark: { through: -1, fold: mark?.fold ?? {}, ...sealFields(effectiveSeal) } })
+          }
+          return
+        }
+        const revisionChanged = mark !== undefined
+          && mark.revision !== null
+          && effectiveSeal?.revision !== null
+          && effectiveSeal?.revision !== undefined
+          && mark.revision !== effectiveSeal.revision
+        if (through === from && !revisionChanged) {
+          if (mark === undefined || sealChanged(mark, effectiveSeal)) {
+            write({ rows: [], reset: false, mark: { through, fold: mark?.fold ?? {}, ...sealFields(effectiveSeal) } })
+          }
+          return
+        }
+        const allEvents = readEvents()
+        if (through < from || revisionChanged) {
+          commitFolded(book, sessionId, allEvents, from, through, mark, effectiveSeal, true, enqueue)
+          return
+        }
+        const { events, fullReset } = sliceFromEvents(allEvents, from)
+        commitFolded(book, sessionId, events, from, through, mark, effectiveSeal, fullReset, enqueue)
+        return
+      } finally {
+        obs?.[Symbol.dispose]?.()
+      }
+    }
+
+    // Fallback path when `sessionQuery.observeSession` is unavailable (e.g. remote hosts or controller-only mocks).
     let through = asOfSeq
     if (through === undefined) {
       const projections = await ctx.sessionController.projections({ sessionId }, signal)
-      if (projections === null || projections === undefined) return
+      if (disposed || book !== ledger || signal?.aborted) return
+      if (projections === null || projections === undefined) {
+        if (mark !== undefined) book.deleteMark(sessionId)
+        return
+      }
       through = projections.asOfSeq
     }
-    const from = mark?.through ?? -1
-    if (!Number.isSafeInteger(through) || through <= from) {
-      // Nothing new to read: a warm Session's seal is cleared, and a cold one is sealed again at its watermark.
-      if (mark !== undefined && (seal !== undefined || mark.sealed)) ledger.commit(sessionId, { rows: [], reset: false, mark: { ...mark, ...sealFields(seal) } })
+    if (!Number.isSafeInteger(through)) return
+    if (through < 0) {
+      if (mark !== undefined && mark.through >= 0) {
+        write({ rows: [], reset: true, mark: { through: -1, fold: {}, ...sealFields(seal) } })
+      } else if (seal !== undefined && (mark === undefined || sealChanged(mark, seal))) {
+        write({ rows: [], reset: false, mark: { through: -1, fold: mark?.fold ?? {}, ...sealFields(seal) } })
+      }
       return
     }
+    if (through === from) {
+      // Nothing new to read: a warm Session's seal is cleared, and a cold one is sealed again at its watermark/revision.
+      if (mark !== undefined && sealChanged(mark, seal)) {
+        write({ rows: [], reset: false, mark: { ...mark, ...sealFields(seal) } })
+      }
+      return
+    }
+    const isTruncated = through < from
+    const stopSeq = isTruncated ? -1 : from
     const events = []
     let beforeSeq
     for (let reached = false; !reached;) {
+      if (disposed || book !== ledger) return
       const page = await ctx.sessionController.page({
         address,
         throughSeq: through,
         ...(beforeSeq === undefined ? {} : { beforeSeq }),
         maxMessages: PAGE_MESSAGES,
       }, AbortSignal.any([signal, AbortSignal.timeout(PAGE_TIMEOUT_MS)]))
+      if (disposed || book !== ledger) return
       const got = page.records.map(record => record.event)
       for (let index = got.length - 1; index >= 0; index -= 1) {
-        if (got[index].seq <= from) {
+        if (got[index].seq <= stopSeq) {
           reached = true
           break
         }
@@ -412,88 +744,297 @@ export function install(rt) {
       if (!page.hasMore || got.length === 0) break
       beforeSeq = got[0].seq
     }
+    if (disposed || book !== ledger || signal?.aborted) return
     events.reverse()
-    if (events.length > 0 && events[0].seq !== from + 1) throw new Error(`the history of ${sessionId} came back with a gap`)
-    const fold = foldCalls(events, mark?.fold)
-    ledger.commit(sessionId, {
-      rows: fold.rows.map(row => ({ ...row, key: `${sessionId}#${row.key}`, session: sessionId, kind: 'turn' })),
-      reset: fold.reset,
-      mark: { through, fold: fold.state, ...sealFields(seal) },
-    })
+    if (events.length > 0 && events[0].seq !== stopSeq + 1) throw new Error(`the history of ${sessionId} came back with a gap`)
+    commitFolded(book, sessionId, events, from, through, mark, seal, isTruncated, enqueue)
   }
 
-  // Catches every known Session up to its log. A part that ended a while ago is
-  // complete, so it is sealed and never read again.
+  // Catches every known Session up to its log. Unchanged cold Sessions are skipped in O(1)
+  // via persisted file revisions (from sessionPersistence) or cached projection watermarks,
+  // and scans yield cooperatively so startup and interactive RPCs are never blocked.
   function scan() {
+    if (disposed) return Promise.resolve()
     if (scanning !== undefined) return scanning
-    if (Date.now() - scannedAt < RESCAN_AFTER_MS) return Promise.resolve()
+    if (Date.now() - scannedAt < rescanAfterMs) return Promise.resolve()
+    turnSyncAbort.abort()
+    turnSyncAbort = new AbortController()
+    const abort = new AbortController()
+    scanAbort = abort
     const job = (async () => {
-      const ledger = await openLedger()
+      const book = await openLedger()
+      if (disposed || book !== ledger) return
       await rt.load()
-      const signal = AbortSignal.timeout(SCAN_TIMEOUT_MS)
-      try {
-        listed = (await ctx.sessionController.list({}, signal)).items ?? []
-      } catch (error) {
-        rt.warn('ds-bot: usage could not list the Sessions: %s', error)
+      if (disposed || book !== ledger) return
+      const signal = AbortSignal.any([AbortSignal.timeout(scanTimeoutMs), abort.signal])
+      const persistence = optionalService('sessionPersistence')
+      const liveSessions = optionalService('sessions')
+      const projectionCache = optionalService('sessionProjectionCache')
+      const projectionRegistry = optionalService('sessionProjections')
+      let items = []
+      let listSucceeded = false
+      let persistedSnapshots = []
+      let persistenceSucceeded = false
+      const canListDirectly = typeof persistence?.list === 'function' && typeof liveSessions?.list === 'function'
+      if (canListDirectly) {
+        try {
+          const snaps = await persistence.list({ signal })
+          persistedSnapshots = Array.isArray(snaps) ? snaps : []
+          persistenceSucceeded = true
+          let summaryKeys
+          try {
+            summaryKeys = typeof projectionRegistry?.summaryKeys === 'function' ? projectionRegistry.summaryKeys() : undefined
+          } catch { /* optional projection metadata */ }
+          const byId = new Map()
+          for (const snap of persistedSnapshots) {
+            const header = snap?.header
+            const id = header?.id
+            if (typeof id !== 'string' || id === '') continue
+            let cached
+            if (typeof projectionCache?.cachedSnapshot === 'function') {
+              try { cached = projectionCache.cachedSnapshot(header, summaryKeys) } catch { /* ignore unready cache */ }
+            }
+            const metadata = cached?.values?.sessionListMetadata
+            const hasCached = cached !== undefined && Number.isSafeInteger(cached.asOfSeq) && Object.keys(cached.values ?? {}).length > 0
+            byId.set(id, {
+              sessionId: id,
+              updatedAt: Math.max(header.createdAt ?? 0, metadata?.lastPromptAt ?? 0),
+              agentAvailable: false,
+              running: false,
+              blank: metadata?.blank ?? false,
+              ...(header.parentSession === undefined ? {} : { parentSessionId: header.parentSession }),
+              ...(header.origin === undefined ? {} : { origin: header.origin }),
+              ...(hasCached ? { projections: { kind: 'cached', asOfSeq: cached.asOfSeq, values: cached.values } } : {}),
+            })
+          }
+          for (const session of liveSessions.list() ?? []) {
+            const id = session?.id
+            if (typeof id !== 'string' || id === '') continue
+            const header = session.header
+            const asOfSeq = Number.isSafeInteger(session.seq) ? session.seq - 1 : undefined
+            const prev = byId.get(id)
+            byId.set(id, {
+              sessionId: id,
+              updatedAt: Math.max(header?.createdAt ?? 0, prev?.updatedAt ?? 0),
+              agentAvailable: true,
+              running: false,
+              blank: false,
+              ...(header?.parentSession === undefined ? {} : { parentSessionId: header.parentSession }),
+              ...(header?.origin === undefined ? {} : { origin: header.origin }),
+              ...(asOfSeq !== undefined ? { projections: { kind: 'sequenced', asOfSeq, values: {} } } : {}),
+            })
+          }
+          items = [...byId.values()]
+          listSucceeded = true
+        } catch (error) {
+          if (disposed || abort.signal.aborted) return
+          if (typeof ctx.sessionController?.list === 'function') {
+            try {
+              const result = await ctx.sessionController.list({}, signal)
+              items = result?.items ?? []
+              listSucceeded = true
+            } catch (listError) {
+              if (disposed || abort.signal.aborted) return
+              rt.warn('ds-bot: usage could not list the Sessions: %s', listError)
+            }
+          } else {
+            rt.warn('ds-bot: usage could not list the Sessions: %s', error)
+          }
+        }
+      } else {
+        const listTask = typeof ctx.sessionController?.list === 'function'
+          ? ctx.sessionController.list({}, signal).then((result) => {
+              items = result?.items ?? []
+              listSucceeded = true
+            }, (error) => {
+              if (disposed || abort.signal.aborted) return
+              rt.warn('ds-bot: usage could not list the Sessions: %s', error)
+            })
+          : Promise.resolve()
+        const persistenceTask = typeof persistence?.list === 'function'
+          ? persistence.list({ signal }).then((snaps) => {
+              persistedSnapshots = Array.isArray(snaps) ? snaps : []
+              persistenceSucceeded = true
+            }, () => {
+              // Optional fast-path: fall back to controller projections if persistence listing fails.
+            })
+          : Promise.resolve()
+        await Promise.all([listTask, persistenceTask])
       }
-      const stored = ledger.owners()
+      if (disposed || book !== ledger) return
+      if (listSucceeded) {
+        listed = items
+          .filter(item => item?.parentSessionId)
+          .map(item => ({ sessionId: item.sessionId, parentSessionId: item.parentSessionId }))
+        listedVersion += 1
+      }
+      const persistedRevisions = new Map()
+      const persistedIds = new Set()
+      for (const snap of persistedSnapshots) {
+        const id = snap?.header?.id
+        if (typeof id !== 'string' || id === '') continue
+        persistedIds.add(id)
+        if (typeof snap.revision === 'string' && snap.revision !== '') persistedRevisions.set(id, snap.revision)
+      }
+      const stored = book.owners()
       const owners = liveOwners(listed, stored)
       for (const [sessionId, owner] of owners) {
         const before = stored.get(sessionId)
-        if (owner.name !== '' && (before?.owner !== owner.owner || before?.name !== owner.name)) ledger.setOwner(sessionId, owner)
+        if (owner.name !== '' && (before?.owner !== owner.owner || before?.name !== owner.name)) book.setOwner(sessionId, owner)
       }
       // Group membership vanishes with the room, but a call that happened in a
       // group chat must stay one, so the kind is remembered like the owner is.
-      const storedKinds = ledger.kinds()
-      for (const sessionId of inGroup()) if (storedKinds.get(sessionId) !== 'group') ledger.setKind(sessionId, 'group')
+      const storedKinds = book.kinds()
+      for (const sessionId of inGroup()) if (storedKinds.get(sessionId) !== 'group') book.setKind(sessionId, 'group')
       const ended = new Set()
       const longAgo = Date.now() - SEAL_AFTER_MS
       for (const bot of Object.values(state.bots)) for (const segment of bot.segments ?? []) if (segment.endedAt < longAgo && rt.isRetiring?.(segment.sessionId) !== true) ended.add(segment.sessionId)
       for (const room of Object.values(state.rooms)) {
         for (const segments of Object.values(room.segments ?? {})) for (const segment of segments) if (segment.endedAt < longAgo) ended.add(segment.sessionId)
       }
+      const isLive = (item, sessionId) => item?.agentAvailable === true
+        || item?.running === true
+        || liveSessions?.get?.(sessionId) !== undefined
       // A listing row's projections are hints, not cursors. Only a 'sequenced'
       // block shares the Session log's sequence space; a 'cached' block carries
       // the persisted cache's own watermark, so it must not cut a page. The
       // Session's exact cursor is read below when no hint is usable.
-      const listedCursor = item => (item.projections?.kind === 'sequenced' ? item.projections.asOfSeq : undefined)
-      // A Session with no Agent attached is cold. Its listing carries the watermark of its
-      // checkpoint, which DSH rewrites at each turn end and when the Session is detached, so
-      // the watermark moves when the log does. A cold Session seals at that watermark only:
-      // the watermark is compared with an earlier listing, never with a log sequence.
-      const coldWatermarks = new Map(listed
-        .filter(item => item.agentAvailable !== true && item.running !== true && item.projections?.kind === 'cached' && Number.isSafeInteger(item.projections.asOfSeq))
-        .map(item => [item.sessionId, item.projections.asOfSeq]))
-      // An ended part is complete, so it seals for good.
-      const sealOf = sessionId => (ended.has(sessionId) ? { listed: null } : coldWatermarks.has(sessionId) ? { listed: coldWatermarks.get(sessionId) } : undefined)
-      const targets = new Map()
-      for (const item of listed) if (item.blank !== true) targets.set(item.sessionId, listedCursor(item))
-      for (const sessionId of owners.keys()) if (!targets.has(sessionId)) targets.set(sessionId, undefined)
-      const addresses = new Map(listed.map(item => [item.sessionId, addressOf(item)]))
+      const listedCursor = item => (item?.projections?.kind === 'sequenced' && Number.isSafeInteger(item.projections.asOfSeq) ? item.projections.asOfSeq : undefined)
+      const coldWatermark = (item, sessionId) => (!isLive(item, sessionId)
+        && item?.projections?.kind === 'cached'
+        && Number.isSafeInteger(item.projections.asOfSeq)
+        ? item.projections.asOfSeq
+        : null)
+      const sealOf = (sessionId, item) => {
+        if (isLive(item, sessionId)) return undefined
+        const revision = persistedRevisions.get(sessionId) ?? null
+        if (ended.has(sessionId)) return { ended: true, listed: null, revision }
+        const listedSeq = item ? coldWatermark(item, sessionId) : null
+        return revision !== null || listedSeq !== null ? { listed: listedSeq, revision } : undefined
+      }
+
+      const itemById = new Map()
+      const targetOrder = []
+      const targetSet = new Set()
+      const sortedItems = [...items].sort((left, right) => (right?.updatedAt ?? 0) - (left?.updatedAt ?? 0))
+      const liveTargets = []
+      const coldTargets = []
+      for (const item of sortedItems) {
+        if (!item?.sessionId || item.blank === true) continue
+        itemById.set(item.sessionId, item)
+        if (targetSet.has(item.sessionId)) continue
+        targetSet.add(item.sessionId)
+        if (isLive(item, item.sessionId)) liveTargets.push(item.sessionId)
+        else coldTargets.push(item.sessionId)
+      }
+      targetOrder.push(...liveTargets, ...coldTargets)
+      for (const sessionId of owners.keys()) {
+        if (targetSet.has(sessionId)) continue
+        targetSet.add(sessionId)
+        targetOrder.push(sessionId)
+      }
+
+      const existingMarks = book.marks()
+      if (!signal.aborted && listSucceeded && (typeof persistence?.list !== 'function' || persistenceSucceeded)) {
+        const staleMarks = []
+        for (const sessionId of existingMarks.keys()) {
+          if (targetSet.has(sessionId)) continue
+          if (persistenceSucceeded && persistedIds.has(sessionId)) continue
+          if (liveSessions?.get?.(sessionId) !== undefined) continue
+          staleMarks.push(sessionId)
+          unreadable.delete(sessionId)
+          corruptRevisions.delete(sessionId)
+        }
+        if (staleMarks.length > 0) book.pruneMarks(staleMarks)
+      }
+
+      const pending = []
+      const backfill = []
+      let sliceStart = performance.now()
+      for (const sessionId of targetOrder) {
+        if (disposed || book !== ledger || signal.aborted) break
+        if (performance.now() - sliceStart >= scanSliceMs) {
+          await yieldToEventLoop()
+          sliceStart = performance.now()
+          if (disposed || book !== ledger || signal.aborted) break
+        }
+        const item = itemById.get(sessionId)
+        const address = item !== undefined ? addressOf(item) : { kind: 'session', sessionId }
+        if (address === undefined) continue
+        const asOfSeq = listedCursor(item)
+        const seal = sealOf(sessionId, item)
+        const mark = existingMarks.get(sessionId)
+        const stateHit = cacheState(mark, asOfSeq, seal)
+        if (stateHit === 'hit') continue
+        if (stateHit === 'backfill') {
+          backfill.push([sessionId, { ...mark, ...sealFields(seal) }])
+          continue
+        }
+        if (seal?.revision !== null && seal?.revision !== undefined && corruptRevisions.get(sessionId) === seal.revision) {
+          continue
+        }
+        pending.push({ sessionId, address, asOfSeq, seal, mark })
+      }
+      if (disposed || book !== ledger) return
+      if (backfill.length > 0) book.backfillMarks(backfill)
+
       let cut = 0
       const failed = []
-      await eachLimited([...targets], SCAN_PARALLEL, async ([sessionId, asOfSeq]) => {
-        if (signal.aborted) {
-          cut += 1
-          return
+      const pendingCommits = []
+      let lastFlushAt = performance.now()
+      const flushCommits = () => {
+        if (disposed || book !== ledger || pendingCommits.length === 0) return
+        const batch = pendingCommits.splice(0)
+        book.commitBatch(batch)
+        lastFlushAt = performance.now()
+      }
+      const enqueueCommit = (entry) => {
+        pendingCommits.push(entry)
+      }
+      const maybeFlushCommits = () => {
+        if (pendingCommits.length >= COMMIT_BATCH_SIZE || performance.now() - lastFlushAt >= COMMIT_BATCH_MS) {
+          flushCommits()
         }
-        const address = addresses.has(sessionId) ? addresses.get(sessionId) : { kind: 'session', sessionId }
-        if (address === undefined) return
-        try {
-          await scanSession(ledger, address, asOfSeq, sealOf(sessionId), signal)
-          unreadable.delete(sessionId)
-        } catch (error) {
-          // The scan timeout cancels the reads still open. Those Sessions are not broken,
-          // so they are counted with the ones it never reached, not remembered as unreadable.
+      }
+      try {
+        await eachLimited(pending, scanParallel, async ({ sessionId, address, asOfSeq, seal, mark }) => {
+          if (disposed || book !== ledger) return
           if (signal.aborted) {
             cut += 1
             return
           }
-          if (unreadable.has(sessionId)) return
-          unreadable.add(sessionId)
-          failed.push([sessionId, error])
-        }
-      })
+          try {
+            await scanSession(book, address, asOfSeq, seal, signal, mark, enqueueCommit)
+            if (disposed || book !== ledger) return
+            unreadable.delete(sessionId)
+            corruptRevisions.delete(sessionId)
+          } catch (error) {
+            if (disposed || book !== ledger) return
+            // The scan timeout cancels the reads still open. Those Sessions are not broken,
+            // so they are counted with the ones it never reached, not remembered as unreadable.
+            if (signal.aborted) {
+              cut += 1
+              return
+            }
+            if (isNotFoundError(error)) {
+              book.deleteMark(sessionId)
+              unreadable.delete(sessionId)
+              corruptRevisions.delete(sessionId)
+              return
+            }
+            if (address.kind === 'subagent' && error?.code === 'subagent/catalog-diagnostic' && error.details?.reason === 'unsupported') return
+            if (isCorruptError(error) && seal?.revision) rememberCorruptRevision(sessionId, seal.revision)
+            if (unreadable.has(sessionId)) return
+            rememberUnreadable(sessionId)
+            failed.push([sessionId, error])
+            return
+          }
+          maybeFlushCommits()
+        }, scanSliceMs)
+      } finally {
+        flushCommits()
+      }
+      if (disposed || book !== ledger) return
       // One line for the whole scan, not one per Session it could not read.
       const missed = failed.length + cut
       if (missed > 0) {
@@ -502,7 +1043,8 @@ export function install(rt) {
           failed.length > 0 ? `: ${failed.map(([sessionId]) => sessionId).join(', ')} (first error: ${failed[0][1]})` : '')
       }
     })().finally(() => {
-      scannedAt = Date.now()
+      if (!disposed) scannedAt = Date.now()
+      if (scanAbort === abort) scanAbort = undefined
       scanning = undefined
     })
     scanning = job
@@ -511,12 +1053,15 @@ export function install(rt) {
 
   // Tokens per hour, owner, model, and use, for the browser to sum by day, week, or month.
   async function usageView({ timeZone } = {}) {
-    const job = scan().catch(error => rt.warn('ds-bot: usage scan failed: %s', error))
-    let timer
-    await Promise.race([job, new Promise((resolve) => { timer = setTimeout(resolve, VIEW_WAIT_MS) })])
-    clearTimeout(timer)
-    const ledger = await openLedger()
-    const stored = ledger.owners()
+    if (!disposed) {
+      const job = scan().catch(error => rt.warn('ds-bot: usage scan failed: %s', error))
+      let timer
+      await Promise.race([job, new Promise((resolve) => { timer = setTimeout(resolve, viewWaitMs) })])
+      clearTimeout(timer)
+    }
+    const opened = disposed ? memoryLedger() : await openLedger()
+    const book = (disposed || opened !== ledger) ? memoryLedger() : opened
+    const stored = book.owners()
     const live = liveOwners(listed, stored)
     const hourOf = hourKeys(typeof timeZone === 'string' ? timeZone : undefined)
     // A deleted Bot or group keeps the name it had when its calls were last read.
@@ -569,8 +1114,8 @@ export function install(rt) {
     }
     const groupSessions = inGroup()
     const buckets = new Map()
-    const storedKinds = ledger.kinds()
-    for (const group of ledger.groups()) {
+    const storedKinds = book.kinds()
+    for (const group of book.groups()) {
       const kind = group.kind === 'turn' ? (groupSessions.has(group.session) || storedKinds.get(group.session) === 'group' ? 'group' : 'chat') : group.kind
       const row = [hourOf(group.slot * SLOT_MS), ownerOf(group.session), modelOf(group.provider, group.model), kindOf(kind)]
       const id = row.join('\n')
@@ -609,34 +1154,52 @@ export function install(rt) {
   // Owner and group use are journaled with the call itself: a Bot or room that
   // is deleted before the first scan still leaves its calls under its own name.
   const journaled = new Map()
+  const rememberJournaled = (sessionId, entry) => {
+    if (journaled.has(sessionId)) journaled.delete(sessionId)
+    else if (journaled.size >= JOURNALED_MAX) journaled.delete(journaled.keys().next().value)
+    journaled.set(sessionId, entry)
+  }
   const journal = (book, sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
-    const owner = liveOwners(listed, book.owners()).get(sessionId)
+    const rev = state.revision ?? 0
+    const cached = journaled.get(sessionId)
+    if (cached !== undefined && cached.rev === rev && cached.listedVersion === listedVersion) return
+    let owner = liveOwners(listed).get(sessionId)
+    if (owner === undefined && listed.some(item => item.sessionId === sessionId)) {
+      owner = liveOwners(listed, book.owners()).get(sessionId)
+    }
+    let stamp = cached?.stamp
     if (owner !== undefined && owner.name !== '') {
-      const stamp = `${owner.owner}\n${owner.name}`
-      if (journaled.get(sessionId) !== stamp) {
-        journaled.set(sessionId, stamp)
+      const nextStamp = `${owner.owner}\n${owner.name}`
+      if (stamp !== nextStamp) {
+        stamp = nextStamp
         book.setOwner(sessionId, owner)
       }
     }
-    if (inGroup().has(sessionId) && journaled.get(`${sessionId}\ngroup`) === undefined) {
-      journaled.set(`${sessionId}\ngroup`, true)
+    let group = cached?.group === true
+    if (!group && inGroup().has(sessionId)) {
+      group = true
       book.setKind(sessionId, 'group')
     }
+    rememberJournaled(sessionId, { rev, listedVersion, stamp, group })
   }
   // Plain Session requests skip the meter, so every caller notes its Session
   // here. The journal needs the team state and the ledger; both load behind
   // the request, and `journaled` keeps the repeat calls from writing again.
   const noteSession = (sessionId) => {
-    if (typeof sessionId !== 'string' || sessionId === '') return
+    if (disposed || typeof sessionId !== 'string' || sessionId === '') return
+    const cached = journaled.get(sessionId)
+    if (ledger !== undefined && rt.hasLoaded?.() !== false && cached !== undefined && cached.rev === (state.revision ?? 0) && cached.listedVersion === listedVersion) return
     void (async () => {
       await rt.load()
+      if (disposed) return
       const book = ledger ?? await openLedger().catch(() => undefined)
-      if (book === undefined) return
+      if (disposed || book === undefined) return
       try { journal(book, sessionId) } catch (error) { rt.warn('ds-bot: usage could not journal %s: %s', sessionId, error) }
     })()
   }
   function record({ sessionId, kind, provider, model, usage }) {
+    if (disposed) return
     noteSession(sessionId)
     const row = { key: `live:${randomUUID()}`, session: sessionId ?? '', time: Date.now(), provider: provider ?? '', model: model ?? '', kind, ...tokensOf(usage) }
     if (ledger !== undefined) {
@@ -653,12 +1216,31 @@ export function install(rt) {
   // A Session's own requests are in its log; every other request is metered here.
   ctx.on('llm/stream', (options, next) => {
     const tag = tags.get(options.messages)
-    if (tag === undefined && options.sessionId !== undefined && options.purpose === undefined) {
-      noteSession(options.sessionId)
+    const logicalSessionId = rt.originalSessionId?.(options) ?? options.sessionId
+    if (tag === undefined && logicalSessionId !== undefined && options.purpose === undefined) {
+      noteSession(logicalSessionId)
       return next()
     }
     return (async function* meter() {
       let usage
+      let flushed = false
+      const entry = {
+        flush(target) {
+          if (flushed || usage === undefined) return
+          flushed = true
+          const row = {
+            key: `live:${randomUUID()}`,
+            session: tag?.sessionId ?? logicalSessionId ?? '',
+            time: Date.now(),
+            provider: options.provider ?? '',
+            model: options.model ?? '',
+            kind: tag?.kind ?? options.purpose ?? 'other',
+            ...tokensOf(usage),
+          }
+          try { target.add(row) } catch (error) { rt.warn('ds-bot: usage could not record a call: %s', error) }
+        },
+      }
+      activeMeters.add(entry)
       try {
         for await (const chunk of next()) {
           if (chunk?.type === 'usage' && chunk.usage && typeof chunk === 'object' && !counted.has(chunk)) {
@@ -668,9 +1250,60 @@ export function install(rt) {
           yield chunk
         }
       } finally {
-        if (usage !== undefined) record({ sessionId: tag?.sessionId ?? options.sessionId, kind: tag?.kind ?? options.purpose ?? 'other', provider: options.provider, model: options.model, usage })
+        activeMeters.delete(entry)
+        if (!flushed && usage !== undefined) {
+          flushed = true
+          record({ sessionId: tag?.sessionId ?? logicalSessionId, kind: tag?.kind ?? options.purpose ?? 'other', provider: options.provider, model: options.model, usage })
+        }
       }
     })()
+  })
+
+  // Incrementally sync each completed turn into usage.sqlite so live views and
+  // diagnostics are not skewed by real-time `memory` rows waiting on a manual scan.
+  const scheduleTurnSync = (sessionId) => {
+    if (disposed || rt.readOnly?.() !== undefined || typeof sessionId !== 'string' || sessionId === '') return
+    const hasReader = typeof optionalService('sessionQuery')?.observeSession === 'function'
+      || (typeof ctx.sessionController?.projections === 'function' && typeof ctx.sessionController?.page === 'function')
+    if (!hasReader) return
+    if (unreadable.has(sessionId)) return
+    if (turnSyncing.has(sessionId)) {
+      turnSyncPending.add(sessionId)
+      return
+    }
+    const existing = turnSyncTimers.get(sessionId)
+    if (existing !== undefined) clearTimeout(existing)
+    const run = async () => {
+      turnSyncTimers.delete(sessionId)
+      if (disposed || rt.readOnly?.() !== undefined || scanning !== undefined || unreadable.has(sessionId)) return
+      if (turnSyncing.has(sessionId)) {
+        turnSyncPending.add(sessionId)
+        return
+      }
+      turnSyncing.add(sessionId)
+      try {
+        await rt.load()
+        if (disposed || rt.readOnly?.() !== undefined || scanning !== undefined) return
+        const book = await openLedger().catch(() => undefined)
+        if (disposed || rt.readOnly?.() !== undefined || scanning !== undefined || book === undefined || book !== ledger) return
+        try { journal(book, sessionId) } catch { /* best-effort owner journaling */ }
+        const signal = AbortSignal.any([AbortSignal.timeout(PAGE_TIMEOUT_MS), turnSyncAbort.signal])
+        await scanSession(book, { kind: 'session', sessionId }, undefined, undefined, signal)
+      } catch {
+        // Transient read/lock race while the session flushes; the next turn or full scan catches up.
+      } finally {
+        turnSyncing.delete(sessionId)
+        if (!disposed && turnSyncPending.delete(sessionId)) scheduleTurnSync(sessionId)
+      }
+    }
+    const timer = setTimeout(() => { void run() }, turnSyncDelayMs)
+    timer.unref?.()
+    turnSyncTimers.set(sessionId, timer)
+  }
+  ctx.on?.('session/event', (session, event) => {
+    if (event?.type !== 'turn/end' || typeof session?.id !== 'string' || session.id === '') return
+    if (session.origin === 'subagent' || session.header?.origin === 'subagent') return
+    scheduleTurnSync(session.id)
   })
 
   // A request DS Bot makes of a local agent CLI outside the model stream.

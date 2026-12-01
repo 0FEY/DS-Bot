@@ -3,13 +3,16 @@
 import { isIP } from 'node:net'
 import { lookup } from 'node:dns/promises'
 import { request as httpsRequest } from 'node:https'
-import { execFileSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { mkdir, readFile } from 'node:fs/promises'
-import { dirname, isAbsolute } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { accessSync, constants, statSync } from 'node:fs'
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
+import { dirname, posix, win32 } from 'node:path'
 import { replaceFile } from '../files.js'
+import { childPathEntry, transportPathEnv, userPathDirs } from './user-path.js'
 import { BUNDLED_PLUGIN_CATALOG, defaultRegistryUrl } from './registry-url.js'
 import { PLUGIN_CATEGORIES } from './sdk.js'
+import { normalizeExecutionWithImplied } from './tiers.js'
+import { validateKillListDocument } from './kill-list.js'
 
 const CATALOG_CACHE_TTL_MS = 60 * 60 * 1000
 const FETCH_TIMEOUT_MS = 10_000
@@ -332,19 +335,82 @@ export function expandSecretValue(text, secretValueOf) {
   })
 }
 
+const EXECUTABLE_NEGATIVE_TTL_MS = 30_000
+const EXECUTABLE_NEGATIVE_CACHE_MAX = 200
+const negativeExecutableCache = new Map()
 let cachedRunnerKey = null
 let cachedRunner = null
-function hasExecutable(bin) {
-  if (!bin) return false
-  // Windows `where` fails on absolute paths; check filesystem directly for explicit paths.
-  if (isAbsolute(bin)) return existsSync(bin)
+
+function envLookup(env, name) {
+  if (!env || typeof env !== 'object') return undefined
+  if (Object.hasOwn(env, name)) return env[name]
+  const target = name.toLowerCase()
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === target) return env[key]
+  }
+  return undefined
+}
+
+function isExecutableFile(filePath, platform) {
   try {
-    const cmd = process.platform === 'win32' ? 'where' : 'which'
-    execFileSync(cmd, [bin], { stdio: 'ignore', timeout: 3000 })
+    const stat = statSync(filePath)
+    if (!stat.isFile()) return false
+    if (platform === 'win32') return true
+    accessSync(filePath, constants.X_OK)
     return true
   } catch {
     return false
   }
+}
+
+export function hasExecutable(bin, { env = process.env, platform = process.platform, now = Date.now, isFile } = {}) {
+  if (!bin || typeof bin !== 'string') return false
+  const isWin = platform === 'win32'
+  const pathApi = isWin ? win32 : posix
+  const pathEnv = String(isWin ? (envLookup(env, 'PATH') ?? '') : (env?.PATH ?? ''))
+  const pathExtRaw = isWin ? String(envLookup(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD') : ''
+  const useCache = isFile === undefined
+  const cacheKey = `${platform}\0${pathEnv}\0${pathExtRaw}\0${bin}`
+  if (useCache) {
+    const negativeUntil = negativeExecutableCache.get(cacheKey)
+    if (negativeUntil !== undefined) {
+      if (now() < negativeUntil) return false
+      negativeExecutableCache.delete(cacheKey)
+    }
+  }
+
+  const checkFile = isFile ?? (filePath => isExecutableFile(filePath, platform))
+  const pathExts = isWin
+    ? pathExtRaw.split(';').map(e => e.trim()).filter(Boolean)
+    : []
+  const effectiveExts = isWin && pathExts.length === 0 ? ['.COM', '.EXE', '.BAT', '.CMD'] : pathExts
+  const binExt = isWin ? win32.extname(bin).toLowerCase() : ''
+  const hasKnownWinExt = isWin && binExt !== '' && effectiveExts.some(ext => ext.toLowerCase() === binExt)
+  const exts = isWin ? (hasKnownWinExt ? [''] : effectiveExts) : ['']
+
+  if (pathApi.isAbsolute(bin) || bin.includes('/') || (isWin && bin.includes('\\'))) {
+    for (const ext of exts) {
+      if (checkFile(`${bin}${ext}`)) return true
+    }
+  } else {
+    const sep = isWin ? ';' : ':'
+    for (const rawDir of pathEnv.split(sep)) {
+      const dir = isWin ? rawDir.replace(/^"|"$/g, '') : rawDir
+      if (!dir) continue
+      for (const ext of exts) {
+        if (checkFile(pathApi.join(dir, `${bin}${ext}`))) return true
+      }
+    }
+  }
+
+  if (useCache) {
+    negativeExecutableCache.delete(cacheKey)
+    negativeExecutableCache.set(cacheKey, now() + EXECUTABLE_NEGATIVE_TTL_MS)
+    while (negativeExecutableCache.size > EXECUTABLE_NEGATIVE_CACHE_MAX) {
+      negativeExecutableCache.delete(negativeExecutableCache.keys().next().value)
+    }
+  }
+  return false
 }
 
 export function parsePackageManagerEnv(raw) {
@@ -370,46 +436,127 @@ export function parsePackageManagerEnv(raw) {
 /**
  * Resolve how to launch an npm-packaged MCP preset (e.g. `@playwright/mcp@latest`),
  * preferring `npx`, then desktop-bundled pnpm (`DS_BOT_PACKAGE_MANAGER`), then `DS_BOT_PNPM` / `pnpm` on PATH.
+ *
+ * Issue #2406: a macOS Dock launch hands the host a sparse launchd PATH, so probing
+ * and the returned child env both run against the user's reconstructed PATH
+ * (login-shell entries, the running Node's bin dir, Homebrew/version-manager folders —
+ * see `./user-path.js`). Every runner shape, including an explicit custom `command`,
+ * carries that augmented PATH in its `env`: the npm packages npx/pnpm download are
+ * `#!/usr/bin/env node` shims, and `env` resolves `node` in the CHILD's PATH — without
+ * it the wrapper dies with `exec: node: not found`. An explicit PATH in the package
+ * manager's own env still wins over the computed one; the plugin manifest's declared
+ * env wins over everything downstream in `sanitizePluginEnv`.
  */
 export function resolveMcpPresetCommand(mcp, {
   probe = hasExecutable,
   pnpmPath = process.env.DS_BOT_PNPM,
   packageManager = parsePackageManagerEnv(process.env.DS_BOT_PACKAGE_MANAGER),
+  env = process.env,
+  platform = process.platform,
+  extraPathDirs = userPathDirs({ env, platform }),
 } = {}) {
-  if (mcp.command) return { command: mcp.command, args: [...(mcp.args ?? [])] }
+  const childPath = childPathEntry(env, { extraDirs: extraPathDirs, platform })
+  const childEnv = { [childPath.key]: childPath.value }
+  // Child-env layering: the computed PATH first, the runner's own env over it (an
+  // explicit runner PATH wins on identical spelling; the sanitizePluginEnv allowlist
+  // downstream keeps PATH either way).
+  // Windows treats env names case-insensitively, so the runner's own PATH first
+  // wins as one logical value here; `transportPathEnv` then writes that winning
+  // value under the spellings needed to survive DSH's parent-env merge.
+  const isPathKey = key => (platform === 'win32' ? key.toUpperCase() === 'PATH' : key === 'PATH')
+  const withChildEnv = (result) => {
+    const merged = { ...childEnv }
+    for (const [key, value] of Object.entries(result.env ?? {})) {
+      if (isPathKey(key)) {
+        for (const existing of Object.keys(merged)) {
+          if (isPathKey(existing)) delete merged[existing]
+        }
+      }
+      merged[key] = value
+    }
+    return { ...result, env: transportPathEnv(merged, { platform, parentEnv: env }) }
+  }
+  const probeEnv = { ...env }
+  for (const key of Object.keys(probeEnv)) {
+    if (isPathKey(key) && key !== childPath.key) delete probeEnv[key]
+  }
+  probeEnv[childPath.key] = childPath.value
+  const probeWithPath = (bin) => probe(bin, { env: probeEnv, platform })
+  if (mcp.command) return withChildEnv({ command: mcp.command, args: [...(mcp.args ?? [])] })
   const pkg = mcp.packageSpec
   if (!pkg) throw new Error('MCP plugin has neither command nor packageSpec.')
   const extra = [...(mcp.args ?? [])]
-  const cacheKey = `${pnpmPath ?? ''}|${packageManager ? JSON.stringify(packageManager) : ''}`
+  // The cache key must include the effective child PATH: a runner choice made against
+  // one PATH is invalid the moment another PATH would resolve differently.
+  const cacheKey = `${platform}|${childPath.value}|${pnpmPath ?? ''}|${packageManager ? JSON.stringify(packageManager) : ''}`
   if (probe === hasExecutable && cachedRunner !== null && cachedRunnerKey === cacheKey) {
-    return cachedRunner(pkg, extra)
+    return withChildEnv(cachedRunner(pkg, extra))
   }
-  const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx'
-  const pnpmBin = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
-  let runner
-  if (probe(npxBin)) {
-    runner = (spec, args) => ({ command: npxBin, args: ['-y', spec, ...args] })
-  } else if (packageManager?.command && probe(packageManager.command)) {
+  const npxBin = platform === 'win32' ? 'npx.cmd' : 'npx'
+  const pnpmBin = platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
+  const npxRunner = () => (probeWithPath(npxBin)
+    ? (spec, args) => ({ command: npxBin, args: ['-y', spec, ...args] })
+    : null)
+  const packageManagerRunner = () => {
+    if (!packageManager?.command || !probeWithPath(packageManager.command)) return null
     const pmArgs = [...(packageManager.args ?? [])]
-    const pmEnv = { ...(packageManager.env ?? {}) }
+    const pmEnv = { ...packageManager.env }
     const hasPmEnv = Object.keys(pmEnv).length > 0
-    runner = (spec, args) => ({
+    return (spec, args) => ({
       command: packageManager.command,
       args: [...pmArgs, 'dlx', spec, ...args],
       ...(hasPmEnv ? { env: { ...pmEnv } } : {}),
     })
-  } else if (pnpmPath && probe(pnpmPath)) {
-    runner = (spec, args) => ({ command: pnpmPath, args: ['dlx', spec, ...args] })
-  } else if (probe(pnpmBin)) {
-    runner = (spec, args) => ({ command: pnpmBin, args: ['dlx', spec, ...args] })
-  } else {
+  }
+  const configuredPnpmRunner = () => (pnpmPath && probeWithPath(pnpmPath)
+    ? (spec, args) => ({ command: pnpmPath, args: ['dlx', spec, ...args] })
+    : null)
+  const pathPnpmRunner = (bin = pnpmBin) => (probeWithPath(bin)
+    ? (spec, args) => ({ command: bin, args: ['dlx', spec, ...args] })
+    : null)
+  // Windows batch wrappers are not directly executable for the MCP client's
+  // `shell: false` spawn. A bundled executable runner therefore outranks an
+  // npx.cmd merely discovered on the augmented PATH; the batch wrappers remain
+  // explicit fallbacks when no directly executable runner exists.
+  const runner = platform === 'win32'
+    ? (packageManagerRunner() ?? configuredPnpmRunner() ?? pathPnpmRunner('pnpm.exe') ?? npxRunner() ?? pathPnpmRunner())
+    : (npxRunner() ?? packageManagerRunner() ?? configuredPnpmRunner() ?? pathPnpmRunner())
+  if (runner === null) {
     throw new Error('Neither npx nor pnpm is available on PATH to run this MCP plugin.')
   }
   if (probe === hasExecutable) {
     cachedRunnerKey = cacheKey
     cachedRunner = runner
   }
-  return runner(pkg, extra)
+  return withChildEnv(runner(pkg, extra))
+}
+
+/**
+ * Analyze an npm package spec for pinning. Exact semver (`name@1.2.3`, including
+ * scoped names) is pinned: the version is executable truth and can feed the consent
+ * fingerprint and kill-list version matching. Dist-tags (`@latest`, `@beta`), ranges
+ * (`@^1`, `@~1.2`), bare names, and wildcard/tag forms are floating: what runs is
+ * whatever the registry serves at spawn time, which no local consent can pre-bind.
+ *
+ * @returns {{ pinned: string | null, floating: boolean }}
+ */
+export function analyzePackageSpecPin(spec) {
+  const text = String(spec ?? '').trim()
+  if (!text) return { pinned: null, floating: false }
+  const at = text.startsWith('@') ? text.indexOf('@', 1) : text.indexOf('@')
+  if (at === -1) {
+    // A bare package name resolves through the default dist-tag: floating.
+    return { pinned: null, floating: true }
+  }
+  const range = text.slice(at + 1).trim()
+  // Exact pinned semver: one release version, optionally with prerelease/build.
+  // npm accepts a `v` prefix on exact versions (`pkg@v1.2.3`); it normalizes away
+  // for semver comparisons and kill-list version matching.
+  const exact = /^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/.exec(range)
+  if (exact) {
+    return { pinned: exact[1], floating: false }
+  }
+  return { pinned: null, floating: true }
 }
 
 /**
@@ -457,6 +604,16 @@ export function parsePluginRegistry(doc, { sourceId = 'official', sourceName = '
       install.mcp = mcp
     }
     seen.add(id)
+    // Execution tier normalization is fail-closed: entries declaring an invalid tier
+    // or an impossible tier/capability combination are dropped like any other malformed
+    // entry, so a registry cannot smuggle executable powers past the boundary. DSH
+    // bundles and stdio MCP servers always execute trusted host/subprocess code, which
+    // no confined tier may claim; streamable HTTP entries declare no implied execution.
+    const impliedExecution = kind === 'dsh' || install.mcp?.transport !== 'streamable-http'
+      ? ['entry', 'process', 'worker']
+      : []
+    const normalizedExecution = normalizeExecutionWithImplied({ execution: raw.execution, capabilities: raw.capabilities }, impliedExecution)
+    if (!normalizedExecution) continue
     plugins.push({
       id,
       name: name.slice(0, 120),
@@ -466,11 +623,14 @@ export function parsePluginRegistry(doc, { sourceId = 'official', sourceName = '
       category,
       slot,
       kind,
+      execution: normalizedExecution.execution,
+      capabilities: normalizedExecution.capabilities,
       featured: raw.featured === true,
       verified: sourceId === 'official' && raw.verified === true,
       tags: cleanStringList(raw.tags, 12),
       toolPrefixes: cleanStringList(raw.toolPrefixes, 24),
       install,
+      replaces: cleanStringList(raw.replaces, 8),
       homepage: cleanSafeHttpUrl(raw.homepage),
       repository: cleanSafeHttpUrl(raw.repository),
       locales: cleanLocales(raw.locales),
@@ -479,10 +639,20 @@ export function parsePluginRegistry(doc, { sourceId = 'official', sourceName = '
       sourceUrl,
     })
   }
+  // Optional embedded kill list. It is validated structurally here and applied by the
+  // plugin runtime's kill-list store, which enforces per-source anti-rollback; an
+  // invalid kill list never invalidates the registry document it rides in.
+  let killList = null
+  if (doc.killList != null) {
+    try {
+      killList = validateKillListDocument(doc.killList)
+    } catch { /* a malformed kill list is inert */ }
+  }
   return {
     schemaVersion: 1,
     updatedAt: typeof doc.updatedAt === 'string' ? doc.updatedAt : null,
     plugins,
+    killList,
   }
 }
 
@@ -662,8 +832,24 @@ async function fetchJsonWithGuard(rawUrl, { fetchImpl = globalThis.fetch, dnsLoo
   throw new Error('Could not fetch plugin registry.')
 }
 
-export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, dnsLookup = lookup, env = process.env, allowHttp = false, now = Date.now } = {}) {
+export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, dnsLookup = lookup, env = process.env, allowHttp = false, now = Date.now, writable = true } = {}) {
+  const isWritable = typeof writable === 'function' ? writable : () => writable !== false
   let memoryCache = null
+  const inFlightLoads = new Map()
+  const inFlightForcedLoads = new Map()
+
+  const waitWithSignal = (promise, signal) => {
+    if (signal === undefined) return promise
+    if (signal.aborted) return Promise.reject(signal.reason ?? new Error('aborted'))
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(signal.reason ?? new Error('aborted'))
+      signal.addEventListener('abort', onAbort, { once: true })
+      promise.then(
+        value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+        error => { signal.removeEventListener('abort', onAbort); reject(error) },
+      )
+    })
+  }
 
   async function readDiskCache() {
     if (!cachePath) return null
@@ -675,12 +861,35 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
     return null
   }
 
+  // Atomic write through a unique sibling temp file: `replaceFile` moves a real
+  // temp path over the destination (it takes `(temp, path)`, not `(path, content)`),
+  // and the temp file is cleaned up whatever happens so a failed write never leaves debris.
   async function writeDiskCache(payload) {
     if (!cachePath) return
+    const ensureWritable = () => {
+      if (!isWritable()) throw new Error('catalog cache is read-only')
+    }
+    // Read-only windows share the team's data directory: the cache belongs to the
+    // writable window, so they never write it (mirroring the kill-list store contract).
+    if (!isWritable()) return
+    // An incomplete snapshot must never overwrite a good persisted remote catalog:
+    // bundled-only offline entries are a strict subset of a healthy cache, and a
+    // partial multi-source refresh is missing whichever source failed. The surviving
+    // complete cache is what offline restarts hydrate from.
+    if (payload?.offline === true || (Array.isArray(payload?.errors) && payload.errors.length > 0)) return
+    const temp = `${cachePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
     try {
       await mkdir(dirname(cachePath), { recursive: true })
-      await replaceFile(cachePath, JSON.stringify(payload, null, 2))
-    } catch { /* cache write is best-effort */ }
+      await writeFile(temp, JSON.stringify(payload, null, 2), 'utf8')
+      // Writability can change while the temp file is being written (the writable
+      // window can close and hand the team to a read-only one). Re-check at the
+      // commit boundary so the read-only window never replaces the shared cache.
+      ensureWritable()
+      await replaceFile(temp, cachePath, ensureWritable)
+    } catch {
+      await unlink(temp).catch(() => {})
+      // cache write is best-effort
+    }
   }
 
   function bundledEntries() {
@@ -702,72 +911,156 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
     return [...byId.values()]
   }
 
-  async function load({ sources = [], force = false, signal } = {}) {
+  const completeSnapshots = new Map()
+  const completeSnapshotFor = (signature, snapshot) => (
+    snapshot
+    && snapshot.signature === signature
+    && snapshot.offline !== true
+    && (!Array.isArray(snapshot.errors) || snapshot.errors.length === 0)
+      ? snapshot
+      : null
+  )
+  const rememberCompleteSnapshot = (signature, snapshot) => {
+    if (completeSnapshotFor(signature, snapshot)) completeSnapshots.set(signature, snapshot)
+  }
+
+  function activeSourcesFor(sources = []) {
     const officialUrl = defaultRegistryUrl(env)
-    const activeSources = [
+    return [
       { id: 'official', name: 'DS Bot Official Registry', url: officialUrl, enabled: true, official: true },
-      ...sources.filter(s => s && s.enabled !== false && typeof s.url === 'string' && s.url.trim()),
+      ...(Array.isArray(sources) ? sources : []).filter(s => s && s.enabled !== false && typeof s.url === 'string' && s.url.trim()),
     ]
-    const sourceSignature = activeSources.map(s => `${s.id}:${s.url}`).join('|')
+  }
+
+  function signatureOf(activeSources) {
+    return activeSources.map(s => `${s.id}:${s.url}`).join('|')
+  }
+
+  function signatureFor(sources = []) {
+    return signatureOf(activeSourcesFor(sources))
+  }
+
+  async function load({ sources = [], force = false, signal } = {}) {
+    const activeSources = activeSourcesFor(sources)
+    const sourceSignature = signatureOf(activeSources)
 
     if (!force && memoryCache && memoryCache.signature === sourceSignature && now() - memoryCache.fetchedAt < CATALOG_CACHE_TTL_MS) {
       return memoryCache
     }
-    if (!force && !memoryCache) {
-      const disk = await readDiskCache()
-      if (disk && disk.signature === sourceSignature && now() - (disk.fetchedAt ?? 0) < CATALOG_CACHE_TTL_MS) {
-        memoryCache = disk
-        return disk
-      }
+    const existing = force
+      ? inFlightForcedLoads.get(sourceSignature)
+      : (inFlightForcedLoads.get(sourceSignature) ?? inFlightLoads.get(sourceSignature))
+    if (existing !== undefined) {
+      return await waitWithSignal(existing, signal)
+    }
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError')
     }
 
-    const errors = []
-    let officialList = []
-    const customLists = []
-    for (const src of activeSources) {
-      try {
-        const json = await fetchJsonWithGuard(src.url, { fetchImpl, dnsLookup, signal, allowHttp })
-        const parsed = parsePluginRegistry(json, { sourceId: src.id, sourceName: src.name || src.id, sourceUrl: src.url })
-        if (src.official) officialList = parsed.plugins
-        else customLists.push(parsed.plugins)
-      } catch (error) {
-        errors.push({ sourceId: src.id, url: src.url, message: error?.message ?? String(error) })
+    const bucket = force ? inFlightForcedLoads : inFlightLoads
+    const task = (async () => {
+      let diskRead = false
+      let diskSnapshot = null
+      const readDiskOnce = async () => {
+        if (!diskRead) {
+          diskSnapshot = await readDiskCache()
+          diskRead = true
+        }
+        return diskSnapshot
       }
-    }
+      if (!force && memoryCache?.signature !== sourceSignature) {
+        const disk = await readDiskOnce()
+        if (disk && disk.signature === sourceSignature && now() - (disk.fetchedAt ?? 0) < CATALOG_CACHE_TTL_MS) {
+          rememberCompleteSnapshot(sourceSignature, disk)
+          if (memoryCache?.signature !== sourceSignature) memoryCache = disk
+          return disk
+        }
+      }
 
-    // Precedence: live official registry > bundled curated snapshot > third-party custom sources,
-    // so a third-party source cannot hijack official/curated plugin IDs when the official registry is offline.
-    const entries = mergeEntries([officialList, bundledEntries(), ...customLists])
-    const snapshot = {
-      fetchedAt: now(),
-      signature: sourceSignature,
-      entries,
-      errors,
-      offline: officialList.length === 0 && customLists.length === 0,
-    }
-    memoryCache = snapshot
-    await writeDiskCache(snapshot)
-    return snapshot
+      const errors = []
+      let officialList = []
+      const customLists = []
+      const killLists = []
+      // A source counts as reached only when its document fetched AND parsed: an empty
+      // `plugins` array is a perfectly healthy response (e.g. a registry retracting
+      // entries while pushing fresh kill-list revocations), never a sign of being offline.
+      // Offline fallback is reserved for actual request failures — otherwise a stale
+      // cached catalog (and its stale kill lists) would resurrect revoked plugins.
+      let reachedSources = 0
+      for (const src of activeSources) {
+        try {
+          const json = await fetchJsonWithGuard(src.url, { fetchImpl, dnsLookup, allowHttp })
+          const parsed = parsePluginRegistry(json, { sourceId: src.id, sourceName: src.name || src.id, sourceUrl: src.url })
+          reachedSources += 1
+          if (src.official) officialList = parsed.plugins
+          else customLists.push(parsed.plugins)
+          if (parsed.killList) killLists.push({ sourceId: src.id, killList: parsed.killList })
+        } catch (error) {
+          errors.push({ sourceId: src.id, url: src.url, message: error?.message ?? String(error) })
+        }
+      }
+
+      // Precedence: live official registry > bundled curated snapshot > third-party custom sources,
+      // so a third-party source cannot hijack official/curated plugin IDs when the official registry is offline.
+      const entries = mergeEntries([officialList, bundledEntries(), ...customLists])
+      let snapshot = {
+        fetchedAt: now(),
+        signature: sourceSignature,
+        entries,
+        errors,
+        offline: reachedSources === 0,
+        killLists,
+      }
+      if (snapshot.offline) {
+        const diskFallback = completeSnapshotFor(sourceSignature, await readDiskOnce())
+        const fallback = completeSnapshotFor(sourceSignature, memoryCache)
+          ?? completeSnapshots.get(sourceSignature)
+          ?? diskFallback
+        if (fallback) {
+          rememberCompleteSnapshot(sourceSignature, fallback)
+          snapshot = {
+            ...fallback,
+            errors,
+            offline: true,
+            killLists: fallback.killLists ?? [],
+          }
+        }
+      } else {
+        rememberCompleteSnapshot(sourceSignature, snapshot)
+      }
+      memoryCache = snapshot
+      await writeDiskCache(snapshot)
+      return snapshot
+    })().finally(() => {
+      if (bucket.get(sourceSignature) === task) bucket.delete(sourceSignature)
+    })
+
+    bucket.set(sourceSignature, task)
+    return await waitWithSignal(task, signal)
   }
 
-  async function hydrate() {
-    if (memoryCache) return memoryCache
+  async function hydrate({ sources = [] } = {}) {
+    const sourceSignature = signatureFor(sources)
+    if (memoryCache && memoryCache.signature === sourceSignature) return memoryCache
     const disk = await readDiskCache()
-    if (disk) {
+    if (disk && disk.signature === sourceSignature) {
+      rememberCompleteSnapshot(sourceSignature, disk)
       memoryCache = disk
       return disk
     }
-    return peek()
+    return peek({ sources })
   }
 
-  function peek() {
-    if (memoryCache) return memoryCache
+  function peek({ sources = [] } = {}) {
+    const sourceSignature = signatureFor(sources)
+    if (memoryCache && memoryCache.signature === sourceSignature) return memoryCache
     return {
       fetchedAt: 0,
       signature: '',
       entries: bundledEntries(),
       errors: [],
       offline: true,
+      killLists: [],
     }
   }
 

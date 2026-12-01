@@ -2,6 +2,36 @@
 
 [English](known-issues.md) | 中文
 
+## Bot 会话无法打开（`tool/result is outside an open turn` 或回合外孤儿 `tool/result`）
+
+如果报错 `tool/result is outside an open turn` 或 `tool/result does not match an open turn and step`，可能是旧版本在回合结束后裁剪了工具结果（[#2649](https://github.com/Fei-Craft/DS-Bot/issues/2649)），或在轮次之间残留了孤儿 `tool/result` 事件（[#2666](https://github.com/Fei-Craft/DS-Bot/issues/2666)）。DS Bot 会以只读方式隔离该会话，不会修改原日志。按以下步骤诊断并恢复历史：
+
+1. 退出 DS Bot 以及使用同一数据目录的所有 DSH 实例。
+2. 在任何 DSH 安装目录或 npm 项目之外新建一个空文件夹，并在该文件夹中打开终端。使用 Node.js 24 或更新版本运行以下命令，以免 npm 复用本地已安装的 `ds-bot`：
+
+   ```sh
+   # 可选：先运行 fail-all 诊断，一次列出全部违规项
+   npm exec --legacy-peer-deps --package=ds-bot \
+     --package=@deepseek-ai/cordis@4.1.0 \
+     --package=@deepseek-ai/dsh-error@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-scope@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session-format-catalog@0.2.2-rc.5 \
+     -- ds-bot repair-session --check "/path/to/session.v4.jsonl.zstd"
+
+   # 生成经过校验的修复副本，不修改原文件
+   npm exec --legacy-peer-deps --package=ds-bot \
+     --package=@deepseek-ai/cordis@4.1.0 \
+     --package=@deepseek-ai/dsh-error@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-scope@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session-format-catalog@0.2.2-rc.5 \
+     -- ds-bot repair-session "/path/to/session.v4.jsonl.zstd" "/path/to/repaired.zstd"
+   ```
+
+   该命令仅为离线修复安装指定版本的 DSH 库，不会更改已安装的插件或 DSH。输入报错中给出的日志路径，并指定一个尚不存在的输出文件（或使用 `--in-place "/path/to/session.v4.jsonl.zstd"`，会先在同目录写入带 SHA-256 校验的 `.corrupt-*.bak` 备份后再原子替换）。命令支持移回回合外替换块、修剪孤儿 `tool/result` 簇、从 0 重编 `seq` 并重写全部事件引用，写入前会通过 DSH 严格 v4 校验；无法安全修复的损坏会拒绝写入并输出全部违规清单。
+3. 把原文件（或 `.corrupt-*.bak` 备份）保存到会话存储目录之外。将修复后的副本放回原路径并使用原文件名。如果 `storages/session_projcache/sessions/` 中有该会话的 JSON 缓存文件，也先将其移走，让 DSH 重建缓存，然后重启 DS Bot。
+
 ## 还没发出的消息里，「@名字」显示成文件
 
 **在哪里：** 你自己的消息还在等待时：刚按下发送的一瞬间，或者 Bot 正忙、消息在排队的时候。
@@ -36,10 +66,10 @@ dsh: disabling profile plugin row "bot": its declared peer dependencies cannot b
 
 1. 退出 DSH。
 2. 打开 profile 文件夹里的 `cordis.patch.yml`，找 `id: bot` 但没有 `name: ds-bot` 的一行，删掉这一行。改之前先备份这个文件。
-3. 确认同一文件夹的 `package.json` 在 `dependencies` 里有 `ds-bot`。没有的话，重新添加 DS Bot：`npx @deepseek-ai/dsh@0.2.2-rc.1 plugin --profile web add ds-bot`。
+3. 确认同一文件夹的 `package.json` 在 `dependencies` 里有 `ds-bot`。没有的话，重新添加 DS Bot：`npx @deepseek-ai/dsh@0.2.2-rc.5 plugin --profile web add ds-bot`。
 4. 重新启动 DSH。
 
-想知道这一行来自哪里，可以运行 `npx @deepseek-ai/dsh@0.2.2-rc.1 --profile web --dump-config`。它会列出每一行插件配置，以及提供它的文件。如果要报告这个问题，只复制 `id: bot` 的那几行和文件名，不要带上 key 或你不想公开的路径。
+想知道这一行来自哪里，可以运行 `npx @deepseek-ai/dsh@0.2.2-rc.5 --profile web --dump-config`。它会列出每一行插件配置，以及提供它的文件。如果要报告这个问题，只复制 `id: bot` 的那几行和文件名，不要带上 key 或你不想公开的路径。
 
 删掉整个 profile 文件夹也能解决，但会一并删掉这个 profile 的其他插件和设置（比如模型）。Bot 团队数据在 `~/.dsh/bot/`，两种做法都不会影响它。
 
@@ -53,7 +83,7 @@ Error: configured web provider "auto" is not registered
 
 错误码是 `WEB_PROVIDER_CONFIGURED_MISSING`。
 
-独立桌面应用在下次启动时会恢复搜索选择器，前提是自身基础 bundle 提供了另一个搜索 provider（`app/src/search-patch.mjs`）。先重启应用。下面的手动恢复适用于插件宿主，或没有可用基础选择的情况。
+独立桌面应用在下次启动时会恢复基础 bundle 的网页搜索配置（`app/src/search-patch.mjs`）。先重启应用。下面的手动恢复适用于插件宿主，或没有可用基础选择的情况。
 
 **原因：** 不管 `web-search-auto` 这一行开没开，DS Bot 的 `cordis.patch.yml` 都会把 `web` 行的 `searchProvider` 设成 `auto`；而它指定的 provider 不存在时，DeepSeek Harness 不会换用别的 provider。
 
@@ -75,9 +105,9 @@ Error: configured web provider "auto" is not registered
 
 3. 重新启动 DSH。
 
-想确认结果，可以运行 `npx @deepseek-ai/dsh@0.2.2-rc.1 --profile web --dump-config`，看 `web` 那一行。另外，有的插件会在 DSH 运行时设置搜索 provider，时间在 profile patch 之后。以后关掉这类插件时，也要再检查一下这个设置。
+想确认结果，可以运行 `npx @deepseek-ai/dsh@0.2.2-rc.5 --profile web --dump-config`，看 `web` 那一行。另外，有的插件会在 DSH 运行时设置搜索 provider，时间在 profile patch 之后。以后关掉这类插件时，也要再检查一下这个设置。
 
-另见插件 README 的 [Web search](../ds-bot/README.md#web-search) 一节和 issue [#128](https://github.com/Fei2411/DS-Bot/issues/128)。
+另见插件 README 的 [Web search](../ds-bot/README.md#web-search) 一节和 issue [#128](https://github.com/Fei-Craft/DS-Bot/issues/128)。
 
 ## Linux：加载 libghostty-vt.so 报「GLIBC_2.27 not found」
 

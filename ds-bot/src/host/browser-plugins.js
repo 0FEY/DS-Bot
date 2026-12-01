@@ -104,14 +104,14 @@ async function authorizeBrowserAction(rt, exec, botId, action) {
   }
   let outcome
   try {
-    outcome = await approval.request({
+    outcome = await (rt.requestActionApproval ?? (request => approval.request(request)))({
       agent,
       toolName: exec.name,
       ...(exec.callId !== undefined ? { callId: exec.callId } : {}),
       reason,
       displayReason,
       ...(exec.signal ? { signal: exec.signal } : {}),
-    })
+    }, { kind: 'browser', action })
   } catch {
     throw new Error('The approval service was unavailable. Nothing was done.')
   }
@@ -266,6 +266,7 @@ export function install(rt) {
     category: 'browser',
     slot: 'browser',
     supportsGrants: false,
+    controlsPane: false,
     toolPrefixes: ['read_browser'],
     locales: {
       zh: {
@@ -290,6 +291,7 @@ export function install(rt) {
       category: 'browser',
       slot: 'browser',
       supportsGrants: true,
+      controlsPane: true,
       toolPrefixes: defs.map(t => t.name),
       locales: meta.locales,
       mount(host) {
@@ -309,6 +311,7 @@ export function install(rt) {
       category: 'browser',
       slot: 'browser',
       supportsGrants: true,
+      controlsPane: true,
       toolPrefixes: defs.map(t => t.name),
       mount(host) {
         return mountToolsWithHost(host, { toolDefs: defs })

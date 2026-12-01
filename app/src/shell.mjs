@@ -1,7 +1,7 @@
 // The window and the tray share one life: closing the window hides it, the tray is the way
-// back to it, and the tray's Quit is the one ordinary way out. The app itself decides when
-// a close really ends it: an update, a data move, a failed start and the end of the
-// operating system's session all close the window for good.
+// back to it, and explicit Quit (from the tray, or macOS's application menu / ⌘Q) ends the app.
+// The app itself decides when a close really ends it: an update, a data move, a failed start
+// and the end of the operating system's session all close the window for good.
 import { BackgroundNotice } from './background-notice.mjs'
 import { createTray } from './tray.mjs'
 
@@ -172,8 +172,8 @@ export function createShell(options) {
   }
 
   /**
-   * The tray's Quit: the one ordinary way out of the app. The app may still refuse it (a
-   * first-run dialog is open, a copy is under way); then it says so with {@link cancelQuit}.
+   * Explicit quit from the tray. The app may still refuse it (a first-run dialog is open, a copy
+   * is under way); then it says so with {@link cancelQuit}.
    */
   const quit = () => {
     if (quitAsked) return
