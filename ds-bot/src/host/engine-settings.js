@@ -292,8 +292,8 @@ export function install(rt) {
             id,
             title: titleFromItem(item),
             updatedAt,
-            // DSH's list also uses creation time when it cannot establish user activity.
-            ...(updatedAt > 0 && updatedAt === lastPromptAt ? { activityAt: updatedAt } : {}),
+            ...(Number.isFinite(lastPromptAt) && lastPromptAt > 0 && updatedAt >= lastPromptAt
+              ? { activityHintAt: updatedAt } : {}),
             running: item.running === true,
             blank: item.blank === true,
             subagent: item.origin === 'subagent',
@@ -400,6 +400,33 @@ export function install(rt) {
     if (typeof rt.runningJobs !== 'function') return false
     const jobs = rt.runningJobs(id)
     return jobs === undefined || jobs.length > 0
+  }
+
+  async function sessionActivityAt(id, signal) {
+    const query = safeService('sessionQuery')
+    if (typeof query?.observeSession !== 'function') return undefined
+    let observation
+    try {
+      observation = await query.observeSession(id, { projectionMode: 'all', signal })
+      const projections = observation.projections?.values
+      const nextTurn = projections?.inbox?.['next-turn']
+      const nextStep = projections?.inbox?.['next-step']
+      const questions = projections?.userQuestions?.active
+      if (![nextTurn, nextStep, questions].every(items => Array.isArray(items) && items.length === 0)) return undefined
+      let latest
+      for (const event of observation.events) {
+        if (event.type !== 'user/message' && event.type !== 'assistant/message'
+          && !(event.type === 'agent/inbox/spliced'
+            && event.data.inserted.some(message => message.source.kind === 'schedule'))) continue
+        if (!Number.isFinite(event.time) || event.time <= 0) return undefined
+        latest = Math.max(latest ?? 0, event.time)
+      }
+      return latest
+    } catch {
+      return undefined
+    } finally {
+      observation?.[Symbol.dispose]()
+    }
   }
 
   function safeService(name) {
@@ -1342,10 +1369,25 @@ export function install(rt) {
         writeCheck()
         await rt.load()
         const { days } = body
-        if (days === null) delete state.prefs.classicInactivityDays
-        else if (INACTIVITY_DAYS.has(days)) state.prefs.classicInactivityDays = days
-        else throw invalid('Classic inactivity preview must be Off, 7, 30, or 90 days')
-        await rt.save()
+        if (days !== null && !INACTIVITY_DAYS.has(days)) throw invalid('Classic inactivity preview must be Off, 7, 30, or 90 days')
+        const commit = () => {
+          if (days === null) delete state.prefs.classicInactivityDays
+          else state.prefs.classicInactivityDays = days
+        }
+        await rt.save({
+          required: true,
+          stage: () => {
+            const prefs = state.prefs
+            const hadValue = Object.hasOwn(prefs, 'classicInactivityDays')
+            const previous = prefs.classicInactivityDays
+            commit()
+            return () => {
+              if (hadValue) prefs.classicInactivityDays = previous
+              else delete prefs.classicInactivityDays
+            }
+          },
+          commit,
+        })
         return { enabled: days !== null, days }
       }
       case 'inactive-sessions': {
@@ -1356,26 +1398,37 @@ export function install(rt) {
         if (classicSessionIds().size === 0 || rt.schedulesPending?.() === true) return result
         const [byId, scheduled] = await Promise.all([
           passiveSessionMap(signal),
-          rt.activeScheduleSessionIds?.(),
+          rt.blockedScheduleSessionIds?.(),
         ])
         if (rt.schedulesPending?.() === true) return result
         const archived = new Set(archivedIds())
         const workspaces = workspaceIdBySession()
         const now = Date.now()
+        const cutoff = now - days * DAY_MS
+        const timeout = AbortSignal.timeout(15_000)
+        const historySignal = signal ? AbortSignal.any([signal, timeout]) : timeout
         for (const id of classicSessionIds()) {
           const meta = byId.get(id)
-          if (meta?.activityAt === undefined || now - meta.activityAt <= days * DAY_MS
+          if (meta?.activityHintAt === undefined || meta.activityHintAt >= cutoff
             || meta.running || meta.blank || meta.subagent || meta.awaitingInput
             || ownedByTeam(id) || archived.has(id) || scheduled?.has(id) || hasBlockedWork(id)) continue
+          if (historySignal.aborted) break
+          const activityAt = await sessionActivityAt(id, historySignal)
+          if (activityAt === undefined || hasBlockedWork(id)) continue
+          const updatedAt = Math.max(meta.activityHintAt, activityAt)
+          if (updatedAt >= cutoff) continue
           result.sessions.push({
             id,
             title: meta.title,
-            updatedAt: meta.activityAt,
-            inactiveDays: Math.floor((now - meta.activityAt) / DAY_MS),
+            updatedAt,
+            inactiveDays: Math.floor((now - updatedAt) / DAY_MS),
             ...(workspaces.has(id) ? { workspaceId: workspaces.get(id) } : {}),
             ...(meta.cwd ? { cwd: meta.cwd } : {}),
           })
         }
+        signal?.throwIfAborted()
+        if (timeout.aborted) throw refused('Classic inactivity preview timed out')
+        if (rt.schedulesPending?.() === true) return { ...result, sessions: [] }
         result.sessions.sort((a, b) => a.updatedAt - b.updatedAt)
         return result
       }

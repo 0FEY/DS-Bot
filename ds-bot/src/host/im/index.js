@@ -825,6 +825,9 @@ export function install(rt) {
   const requests = new Map()
   const consumedRequests = new Set()
   const withheldOrigins = new Map()
+  // Private `ask_user` cards withheld from IM delivery, keyed by question id (memory-only).
+  const withheldQuestions = new Map()
+  const sentQuestions = new Set()
   // IM origin held across a part switch until the resumed/handoff message opens.
   const resumedOrigins = new Map()
   const jobImageBytes = (job) => {
@@ -962,14 +965,52 @@ export function install(rt) {
   }
   const warnWithheldOrigin = (sessionId, turn) => {
     const withheld = withheldOrigins.get(sessionId)
-    if (withheld === null) return
+    if (withheld?.warned === true) return
     const origin = origins.get(sessionId)
     if (withheld === undefined && origin === undefined) return
     const reason = withheld?.reason ?? 'IM origin is no longer routable'
     const platform = withheld?.platform ?? platformOfOrigin(origin?.connId)
-    setWithheldOrigin(sessionId, null)
+    setWithheldOrigin(sessionId, { reason, platform, warned: true })
     rt.warn('ds-bot: IM reply withheld: %s (session=%s turn=%s source=%s)', reason, sessionId,
       Number.isInteger(turn) ? turn : 'unknown', imPlatform(platform)?.id ?? 'unknown')
+  }
+  const withheldReasonCode = (reason) => {
+    if (reason === 'unknown IM request') return 'unknown-request'
+    if (reason === 'API turn cannot claim an IM origin') return 'api-turn'
+    if (reason === 'IM origin is no longer routable') return 'unroutable'
+    return 'mixed-origin'
+  }
+  const pruneQuestionImState = () => {
+    const openIds = new Set(Object.values(state.questions ?? {}).map(question => question?.id).filter(Boolean))
+    for (const id of withheldQuestions.keys()) if (!openIds.has(id)) withheldQuestions.delete(id)
+    for (const id of sentQuestions) if (!openIds.has(id)) sentQuestions.delete(id)
+  }
+  const questionImWithheld = (sessionId, question) => {
+    if (question === undefined || typeof question.id !== 'string' || question.id === '') return undefined
+    if (rt.groupOwners.has(sessionId) || sentQuestions.has(question.id)) return undefined
+    const cached = withheldQuestions.get(question.id)
+    if (cached !== undefined) return cached
+    if (cardOrigin(sessionId, question) !== undefined) return undefined
+    const withheld = withheldOrigins.get(sessionId)
+    const liveOrigin = origins.get(sessionId)
+    if (withheld === undefined && liveOrigin === undefined) return undefined
+    const reason = withheld?.reason ?? 'IM origin is no longer routable'
+    const rawPlatform = withheld?.platform ?? platformOfOrigin(liveOrigin?.connId)
+    const platform = imPlatform(rawPlatform)?.id
+    const entry = {
+      reason: withheldReasonCode(reason),
+      ...(platform !== undefined ? { platform } : {}),
+    }
+    withheldQuestions.set(question.id, entry)
+    return entry
+  }
+  const recordWithheldQuestions = () => {
+    pruneQuestionImState()
+    for (const [sessionId, question] of Object.entries(state.questions ?? {})) {
+      if (questionImWithheld(sessionId, question) !== undefined) {
+        warnWithheldOrigin(sessionId, turnWork.get(sessionId)?.turn)
+      }
+    }
   }
   const clearImOrigin = (sessionId) => {
     resetOrigin(sessionId)
@@ -1950,6 +1991,8 @@ export function install(rt) {
         // A card follows its own turn: only the chat that asked for it gets one.
         const origin = cardOrigin(sessionId, question)
         if (origin === undefined || origin.conn.id !== conn.id) continue
+        sentQuestions.add(question.id)
+        withheldQuestions.delete(question.id)
         const buttons = imPlatform(conn.platform)?.buttons === true ? cardButtons.question(question) : undefined
         await sendCard(conn, cardKey, [{ chatKey: origin.chatKey, chat: origin.chat }], cardText.question(bot.name, question), buttons, true)
       }
@@ -2606,7 +2649,16 @@ export function install(rt) {
       && (!requireBinding || (ownerBotId !== undefined && saved.binding === `bot:${ownerBotId}`))
     if (!valid || nonImTurn.has(sessionId)) {
       if (!valid && !origins.has(sessionId)) nonImTurn.add(sessionId)
-      if (nonImTurn.has(sessionId) || saved !== undefined || dropWhenUnsaved) dropOrigin(sessionId)
+      if (nonImTurn.has(sessionId) || saved !== undefined || dropWhenUnsaved) {
+        if (saved !== undefined) {
+          markWithheldOrigin(
+            sessionId,
+            valid || saved.mixed === true ? 'turn origin was dropped or mixed' : 'IM origin is no longer routable',
+            saved.mixed === true ? undefined : platformOfOrigin(saved.connId),
+          )
+        }
+        dropOrigin(sessionId)
+      }
       return
     }
     claimOrigin(sessionId, saved.connId, saved.chatKey, saved.senderId, saved.binding)
@@ -2866,6 +2918,7 @@ export function install(rt) {
       // working and post later; only a Bot's turn ending ends the chat's claim. A
       // pending reset means the turn never got a message to classify, so apply it now.
       if (rt.roomOf(session.id) === undefined) {
+        recordWithheldQuestions()
         resetOrigin(session.id)
         detachHeldOrigin(session.id)
       } else if (pendingReset.delete(session.id)) {
@@ -2991,6 +3044,7 @@ export function install(rt) {
         launchOrigins.delete(key)
       }
     }
+    recordWithheldQuestions()
     void trackOutbound(diffCards().then(settleGone).catch(() => {}))
     void trackOutbound(sync().catch(() => {}))
   })
@@ -3023,6 +3077,8 @@ export function install(rt) {
       resumedOrigins.clear()
       launchOrigins.clear()
       taintedCoordWorks.clear()
+      withheldQuestions.clear()
+      sentQuestions.clear()
       return Promise.all([...runners.keys()].map(stop)).then(async () => {
         await drainOutboundBounded()
         runtimeWritesClosed = true
@@ -3052,7 +3108,7 @@ export function install(rt) {
     return [id, { state: status.state, ...(status.error !== undefined ? { error: status.error } : {}), at: status.at }]
   }))
 
-  Object.assign(rt, { imView, imStatusView, imViaView, imEndpoint, imWhenIdle, holdImOrigin, peekImOrigin, dropImOrigin, captureImOrigin, coordWorkImOrigin, clearImOrigin, clearRoomWebRound, taintRoomImOrigin, classifyRoomUserSource,
+  Object.assign(rt, { imView, imStatusView, imViaView, questionImWithheld, imEndpoint, imWhenIdle, holdImOrigin, peekImOrigin, dropImOrigin, captureImOrigin, coordWorkImOrigin, clearImOrigin, clearRoomWebRound, taintRoomImOrigin, classifyRoomUserSource,
     taskReportHasImOrigin: taskId => taskReportImOrigin(taskId)?.connId !== undefined,
   })
 }

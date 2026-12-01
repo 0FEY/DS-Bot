@@ -6,6 +6,21 @@
 // and the body says which one it is. A rekey cannot fix an audit, so it keeps its own
 // code; the audit body stays for the card and the diagnostics.
 export const CONTENT_POLICY = /content[\s_-]?polic|content[\s_-]?violation|content[\s_-]?filter|内容审计|内容安全|风险规则/i
+export const INPUT_CONTENT_BLOCKED = 'INPUT_CONTENT_BLOCKED'
+
+// The pinned OpenAI-compatible adapter preserves the provider JSON in the failure message.
+function inputContentBlocked(error, message) {
+  const prefix = /^(\d{3})(?::\s*|\s+)/.exec(message)
+  if ((error.status ?? Number(prefix?.[1])) !== 400 || (prefix !== null && prefix[1] !== '400')) return false
+  let body
+  try {
+    body = JSON.parse(message.slice(prefix?.[0].length ?? 0))
+  } catch {
+    return false
+  }
+  const detail = body?.error ?? body
+  return detail?.code === 'data_inspection_failed' || detail?.type === 'data_inspection_failed'
+}
 // Explicit auth/quota/billing signals (including explicit HTTP/status 401/402/403)
 // always take precedence so non-standard provider errors are never misclassified as
 // transient server overload (#2555).
@@ -15,7 +30,7 @@ const NON_OVERLOAD_CODES = new Set([
   'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL',
   'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID',
   'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_MISSING',
-  'CONTENT_POLICY', 'CONTENT_REFUSED', 'INVALID_REQUEST', 'INVALID_CONFIG',
+  'CONTENT_POLICY', 'CONTENT_REFUSED', INPUT_CONTENT_BLOCKED, 'INVALID_REQUEST', 'INVALID_CONFIG',
   'CONTEXT_WINDOW_EXCEEDED',
 ])
 const OVERLOAD_STATUSES = new Set([503, 529])
@@ -48,14 +63,13 @@ export function isOverloadFailure(error) {
 }
 
 /**
- * Normalize a raw failure code across turn and retry paths: 403 content audits
- * become CONTENT_POLICY, pi-ai overload becomes SERVER, and local-agent
- * capacity overload becomes non-blocking LOCAL_AGENT_BUSY.
+ * Normalize raw provider failures across turn and retry paths.
  */
 export function normalizeFailureCode(error) {
   const rawCode = typeof error?.code === 'string' && error.code !== '' ? error.code : 'UNKNOWN'
   const raw = typeof error?.message === 'string' ? error.message.trim() : ''
   if (rawCode === 'AUTH' && error?.status === 403 && CONTENT_POLICY.test(raw)) return 'CONTENT_POLICY'
+  if (rawCode === 'INVALID_REQUEST' && inputContentBlocked(error, raw)) return INPUT_CONTENT_BLOCKED
   if (rawCode === 'PI_AI_ERROR' && isOverloadFailure(error)) return 'SERVER'
   if (rawCode === 'LOCAL_AGENT_ERROR' && isOverloadFailure(error)) return 'LOCAL_AGENT_BUSY'
   return rawCode

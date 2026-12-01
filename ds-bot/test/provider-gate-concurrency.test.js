@@ -482,7 +482,11 @@ test('restart-resumed turns pace 1-at-a-time per provider while fresh DMs run un
 
 test('repeated restart interruption breaks infinite auto-resume loop for foreground chats and tasks', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-2256-resume-'))
-  t.after(() => rmSync(home, { recursive: true, force: true }))
+  let coordDb
+  t.after(() => {
+    coordDb?.close?.()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
   const disposed = { kind: 'aborted', reason: { kind: 'disposed' } }
   const history = new Map([
     ['dm-repeat', [
@@ -536,6 +540,7 @@ test('repeated restart interruption breaks infinite auto-resume loop for foregro
     async *eventsBackwards(id) { yield* [...(history.get(id) ?? [])].reverse() },
   }
   installCoordDb(rt)
+  coordDb = rt.coordDb
   installAdapter(rt)
   installResume(rt)
   rt.kickScheduler = async () => {}
