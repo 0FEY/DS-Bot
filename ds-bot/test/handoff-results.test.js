@@ -248,6 +248,16 @@ for (const restart of [false, true]) {
   })
 }
 
+test('Chief receives the whole result while its file stays busy', async (t) => {
+  const { home, start } = bench(t)
+  const attempts = busyRename(t, join(home, 'handoff-results'), Infinity)
+  const { first, result } = await handedOn({ start, t }, LONG)
+  const [work] = Object.values(await worksIn(first))
+  assert.ok(attempts() > 0)
+  assert.equal(work.results[0].file, undefined)
+  assert.ok((await answerChief(first, result, t)).includes(LONG))
+})
+
 test('a result longer than 2,000 characters survives a restart before the Bot that asked for it answers', async (t) => {
   const { home, start } = bench(t)
   const { first, result } = await handedOn({ start, t }, LONG)

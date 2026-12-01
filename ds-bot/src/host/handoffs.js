@@ -305,6 +305,7 @@ export function install(rt) {
   function keepResult(id, text) {
     const body = String(text ?? '')
     if (body.length <= TEXT_KEPT || !writes()) return undefined
+    whole.set(id, body)
     const name = resultName(id)
     const path = resultPath(name)
     const temp = `${path}.${process.pid}.tmp`
@@ -312,7 +313,6 @@ export function install(rt) {
       mkdirSync(resultsDir, { recursive: true })
       writeFileSync(temp, body, 'utf8')
       replaceFileSync(temp, path)
-      whole.set(id, body)
       if (!startupSweepDone) uncommittedStartupResults.add(name)
       return name
     } catch (error) {
