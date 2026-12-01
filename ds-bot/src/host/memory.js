@@ -25,7 +25,7 @@
 // provider's prefix cache holds; a fresh part, or a checkpoint (which breaks the cache
 // anyway), freezes it anew.
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, open as openFile, readdir, readFile, rename, stat, truncate, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { setImmediate as yieldToLoop } from 'node:timers/promises'
@@ -33,7 +33,7 @@ import { HarnessError, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { REPLY_KIND } from './constants.js'
 import { isActiveTask, openSessions } from './threads.js'
-import { replaceFile } from './files.js'
+import { replaceFile, replaceFileSync } from './files.js'
 import { assembleLlmStream } from './models.js'
 import { stableCacheKey } from './cache-key.js'
 import { inside, pendingPath, read as readPending, readAsync as readPendingAsync, record as pendingRecord, relativePath, serialize as serializePending } from './memory-pending.js'
@@ -1711,22 +1711,12 @@ export function install(rt) {
       else activeSnapshotWrites.set(stem, left)
     }
   }
-  const RENAME_BUSY = new Set(['EPERM', 'EACCES', 'EBUSY'])
-  const SYNC_WAIT = new Int32Array(new SharedArrayBuffer(4))
   function writeFileAtomicSync(path, text) {
     mkdirSync(dirname(path), { recursive: true })
     const temp = join(dirname(path), `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
     try {
       writeFileSync(temp, text, 'utf8')
-      for (let attempt = 1; ; attempt += 1) {
-        try {
-          renameSync(temp, path)
-          return
-        } catch (error) {
-          if (process.platform !== 'win32' || attempt >= 5 || !RENAME_BUSY.has(error?.code)) throw error
-          Atomics.wait(SYNC_WAIT, 0, 0, 20 * attempt)
-        }
-      }
+      replaceFileSync(temp, path)
     } catch (error) {
       try { unlinkSync(temp) } catch { /* ignore */ }
       throw error
