@@ -292,7 +292,7 @@ export function install(rt) {
   const known = owner => owner !== undefined && (owner.botId === undefined ? rt.roomOf(owner.roomId) !== undefined : rt.botOf(owner.botId) !== undefined)
 
   // A Host-wide task delivering to this team Session (or already migrated from an earlier
-  // part / retired task session onto that owner's current foreground Session), or nothing.
+  // part / retired task session onto that owner's current Session), or nothing.
   const teamTask = async (id, sessionId) => {
     const owner = ownerOf(sessionId)
     if (owner === undefined) return undefined
@@ -301,6 +301,9 @@ export function install(rt) {
     const actual = sessionOf(entry)
     if (actual === sessionId) return entry
     const current = currentSessionOf(owner, sessionId)
+      ?? (owner.botId !== undefined && owner.roomId !== undefined
+        ? rt.roomOf(owner.roomId)?.sessions?.[owner.botId]
+        : undefined)
     return current !== undefined && actual === current ? entry : undefined
   }
 

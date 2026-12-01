@@ -761,7 +761,9 @@ export function install(rt) {
     // pre-indexes active legacy `bot.tasks[]` into `chatOwners`/`taskOwners` at startup.
     const liveNonTaskSessions = new Set()
     for (const bot of Object.values(state.bots ?? {})) {
-      if (typeof bot?.id === 'string' && bot.id !== '') liveNonTaskSessions.add(bot.id)
+      // Only the Bot's current foreground session (`rt.chatOf(bot.id)`) is live.
+      // Never add `bot.id` unconditionally: a Bot's initial session ID equals `bot.id`,
+      // and after a legacy `fg-handoff` or rollover `bot.id` may belong to a retired task.
       const chatId = rt.chatOf?.(bot?.id)
       if (typeof chatId === 'string' && chatId !== '') liveNonTaskSessions.add(chatId)
     }

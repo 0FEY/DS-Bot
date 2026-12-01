@@ -317,6 +317,9 @@ describe('Retire per-Bot background task sub-sessions and fg-handoff (#2808)', (
           tasks: [
             { id: 't-nometa-q', title: 'Queued no-meta handoff', origin: 'bot-handoff', from: 'sess-worker', sessionId: 'sess-nometa-q', status: 'running', startedAt: 10, updatedAt: 10 },
             { id: 't-nometa-run', title: 'In-flight no-meta handoff', origin: 'bot-handoff', from: 'sess-worker', sessionId: 'sess-nometa-run', status: 'running', startedAt: 11, updatedAt: 11 },
+            // Legacy fg-handoff where the Bot's original session (`worker`, equal to `bot.id`)
+            // was handed off to the task after `bot.sessionId` moved to `sess-worker`.
+            { id: 't-nometa-botid', title: 'Handed-off bot.id session', origin: 'fg-handoff', from: 'sess-worker', sessionId: 'worker', status: 'running', startedAt: 12, updatedAt: 12 },
           ],
         },
       },
@@ -363,10 +366,25 @@ describe('Retire per-Bot background task sub-sessions and fg-handoff (#2808)', (
     })
     db.markDelivered('ex-nometa-running', 1)
 
+    // Metadata-less work bound to `worker` (= `bot.id`, now a retired fg-handoff task session, NOT `sess-worker`).
+    rt.openCall({
+      workId: 'ex-nometa-botid',
+      parentWorkId: 'fg:caller',
+      callerBotId: 'caller',
+      calleeBotId: 'worker',
+      returnAddr: 'fg:caller',
+      title: 'Metadata-less work on retired bot.id session',
+      sessionId: 'worker',
+      initialMessage: { dedupKey: 'req-nmb-1', senderAddress: 'fg:caller', senderBotId: 'caller', bodyPreview: 'Running on bot.id' },
+    })
+    db.markDelivered('ex-nometa-botid', 1)
+
     assert.equal(db.getWork('ex-nometa-queued').apiMeta?.taskId, undefined)
     assert.equal(db.getWork('ex-nometa-queued').meta?.taskId, undefined)
     assert.equal(db.getWork('ex-nometa-running').apiMeta?.taskId, undefined)
     assert.equal(db.getWork('ex-nometa-running').meta?.taskId, undefined)
+    assert.equal(db.getWork('ex-nometa-botid').apiMeta?.taskId, undefined)
+    assert.equal(db.getWork('ex-nometa-botid').meta?.taskId, undefined)
 
     await rt.reconcileTasksAfterRestart()
 
@@ -375,14 +393,19 @@ describe('Retire per-Bot background task sub-sessions and fg-handoff (#2808)', (
     assert.equal(rebound.sessionId, 'sess-worker')
     assert.ok(['queued', 'running'].includes(rebound.status))
 
-    // In-flight work was stopped and notified `fg:caller` strictly via `sessionId` fallback.
+    // In-flight works (including one on retired `bot.id` session `'worker'`) were stopped and notified `fg:caller`.
     assert.equal(db.getWork('ex-nometa-running').status, 'stopped')
+    assert.equal(db.getWork('ex-nometa-botid').status, 'stopped')
     assert.ok(db.listInbox('fg:caller').some(m => m.payload?.replyTo === 'ex-nometa-running'))
+    assert.ok(db.listInbox('fg:caller').some(m => m.payload?.replyTo === 'ex-nometa-botid'))
 
-    // Active legacy task sessions were removed from live `chatOwners`/`taskOwners` and moved to `pastOwners`.
+    // Active legacy task sessions (including retired `bot.id`) were removed from live `chatOwners`/`taskOwners`.
     assert.equal(rt.chatOwners.has('sess-nometa-q'), false)
     assert.equal(rt.taskOwners.has('sess-nometa-q'), false)
     assert.equal(rt.pastOwners.get('sess-nometa-q')?.botId, 'worker')
+    assert.equal(rt.chatOwners.has('worker'), false)
+    assert.equal(rt.taskOwners.has('worker'), false)
+    assert.equal(rt.pastOwners.get('worker')?.botId, 'worker')
   })
 
   it('degrades user steer to queue during a hidden peer delegation turn and prevents steerWaiters wake (P1 regression)', async () => {
