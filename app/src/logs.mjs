@@ -313,6 +313,12 @@ export class LogFile {
     this.flushSync()
   }
 
+  /** Whether any queued, partial or in-flight log data has not yet settled on disk. */
+  hasPending() {
+    if (this.#broken) return false
+    return this.#flushing !== null || this.#hasPending() || this.#rests.size > 0
+  }
+
   /** Synchronously drains buffered entries when no unresolved async OS write owns them. */
   flushSync() {
     this.#clearTimer()
@@ -320,6 +326,7 @@ export class LogFile {
       this.#clearBuffer()
       return
     }
+    if (this.#skipExitSyncFlush) return
     if (!this.#hasPending()) return
     // An unresolved OS write owns everything after it. Writing even one later byte here
     // can pass a short write in the kernel and tear that line irreversibly.
@@ -348,7 +355,11 @@ export class LogFile {
         try {
           size += writeAllSync(fd, batch.buffer)
         } catch (error) {
-          if (transientLogError(error)) this.#requeueFrontBuffer(batch.buffer.subarray(error.logBytesWritten ?? 0))
+          if (transientLogError(error)) {
+            const wrote = error.logBytesWritten ?? 0
+            const midLine = wrote > 0 ? batch.buffer[wrote - 1] !== 10 : batch.continuation
+            this.#requeueFrontBuffer(batch.buffer.subarray(wrote), { midLine })
+          }
           throw error
         }
       }
@@ -377,7 +388,7 @@ export class LogFile {
         await this.#flushing
         continue
       }
-      if (this.#broken || !this.#hasPending()) break
+      if (this.#broken || this.#skipExitSyncFlush || !this.#hasPending()) break
       if (this.#retryWait !== null) {
         await this.#retryWait
         continue
@@ -463,14 +474,21 @@ export class LogFile {
     const inFlight = this.#inFlight
     if (inFlight?.writingNow !== true) return true
     if (!this.#exiting && !this.#closed) return false
-    let disk
+    let disk = Buffer.alloc(0)
     try {
       disk = readFileSync(this.#file)
     } catch {
-      return false
+      if (!this.#exiting) return false
+    }
+    const persisted = persistedPrefixLength(disk, inFlight)
+    if (this.#exiting) {
+      // The event loop will not tick again: flush everything past the matched on-disk prefix
+      // so crash traces and trailing lines are never silently dropped at process exit.
+      inFlight.done = Math.max(inFlight.done, persisted)
+      return true
     }
     const submittedEnd = Math.min(Math.max(inFlight.done, inFlight.submittedEnd), inFlight.buffer.length)
-    if (persistedPrefixLength(disk, inFlight) < submittedEnd) return false
+    if (persisted < submittedEnd) return false
     inFlight.done = Math.max(inFlight.done, submittedEnd)
     return true
   }
@@ -490,7 +508,7 @@ export class LogFile {
   }
 
   #aborted(epoch) {
-    return this.#syncEpoch !== epoch || this.#broken
+    return this.#syncEpoch !== epoch || this.#broken || this.#skipExitSyncFlush
   }
 
   #flushPartials() {
@@ -515,15 +533,25 @@ export class LogFile {
       this.#droppedLines += 1
     } else {
       while (this.#maxBufferBytes > 0 && this.#queuedBytes + bytes > this.#maxBufferBytes && this.#head < this.#queue.length) {
-        const oldest = this.#queue[this.#head]
-        this.#queue[this.#head] = undefined
-        this.#head += 1
+        const evictIndex = this.#queue[this.#head].continuation === true ? this.#head + 1 : this.#head
+        if (evictIndex >= this.#queue.length) break
+        const oldest = this.#queue[evictIndex]
+        if (evictIndex === this.#head) {
+          this.#queue[this.#head] = undefined
+          this.#head += 1
+        } else {
+          this.#queue.splice(evictIndex, 1)
+        }
         this.#queuedBytes -= oldest.bytes
         this.#droppedLines += 1
       }
-      this.#compactQueue()
-      this.#queue.push({ text: entry, bytes })
-      this.#queuedBytes += bytes
+      if (this.#maxBufferBytes > 0 && this.#queuedBytes + bytes > this.#maxBufferBytes) {
+        this.#droppedLines += 1
+      } else {
+        this.#compactQueue()
+        this.#queue.push({ text: entry, bytes })
+        this.#queuedBytes += bytes
+      }
     }
     this.#ensureExitHook()
     if (schedule) this.#scheduleFlush()
@@ -540,9 +568,7 @@ export class LogFile {
     }
   }
 
-  #requeueFrontBuffer(buffer) {
-    if (buffer.length === 0) return
-    const item = { buffer: Buffer.from(buffer), bytes: buffer.length }
+  #unshiftItem(item) {
     if (this.#head > 0) {
       this.#head -= 1
       this.#queue[this.#head] = item
@@ -552,12 +578,31 @@ export class LogFile {
     this.#queuedBytes += item.bytes
   }
 
+  #requeueFrontBuffer(buffer, { midLine = false } = {}) {
+    if (buffer.length === 0) return
+    if (midLine) {
+      const newline = buffer.indexOf(10)
+      if (newline >= 0 && newline + 1 < buffer.length) {
+        this.#unshiftItem({ buffer: Buffer.from(buffer.subarray(newline + 1)), bytes: buffer.length - (newline + 1), continuation: false })
+        this.#unshiftItem({ buffer: Buffer.from(buffer.subarray(0, newline + 1)), bytes: newline + 1, continuation: true })
+        return
+      }
+    }
+    this.#unshiftItem({ buffer: Buffer.from(buffer), bytes: buffer.length, continuation: midLine })
+  }
+
   #pendingQueueText() {
     const parts = []
+    let start = this.#head
+    if (start < this.#queue.length && this.#queue[start].continuation === true) {
+      const item = this.#queue[start]
+      parts.push(item.buffer === undefined ? item.text : item.buffer.toString('utf8'))
+      start += 1
+    }
     if (this.#droppedLines > 0) {
       parts.push(`${this.#now().toISOString()} [logs] ... dropped ${String(this.#droppedLines)} log line(s) (buffer limit reached)\n`)
     }
-    for (let index = this.#head; index < this.#queue.length; index += 1) {
+    for (let index = start; index < this.#queue.length; index += 1) {
       const item = this.#queue[index]
       parts.push(item.buffer === undefined ? item.text : item.buffer.toString('utf8'))
     }
@@ -567,11 +612,24 @@ export class LogFile {
   #takeBatch(currentSize, canRotate) {
     const parts = []
     let bytes = 0
+    let continuation = false
+    // A half-written line must finish in the current file before any rotation or drop marker.
+    if (this.#head < this.#queue.length && this.#queue[this.#head].continuation === true) {
+      const item = this.#queue[this.#head]
+      this.#queue[this.#head] = undefined
+      this.#head += 1
+      this.#queuedBytes -= item.bytes
+      parts.push(item.buffer ?? item.text)
+      bytes += item.bytes
+      continuation = true
+    }
     if (this.#droppedLines > 0) {
       const marker = `${this.#now().toISOString()} [logs] ... dropped ${String(this.#droppedLines)} log line(s) (buffer limit reached)\n`
       const markerBytes = Buffer.byteLength(marker)
-      if (canRotate && shouldRotate(currentSize, markerBytes, this.#limit)) {
-        return { rotateFirst: true, buffer: Buffer.alloc(0), bytes: 0 }
+      if (canRotate && shouldRotate(currentSize + bytes, markerBytes, this.#limit)) {
+        if (parts.length === 0) return { rotateFirst: true, buffer: Buffer.alloc(0), bytes: 0, continuation: false }
+        this.#compactQueue()
+        return { rotateFirst: false, buffer: batchBuffer(parts), bytes, continuation }
       }
       this.#droppedLines = 0
       parts.push(marker)
@@ -580,7 +638,7 @@ export class LogFile {
     while (this.#head < this.#queue.length) {
       const item = this.#queue[this.#head]
       if (canRotate && shouldRotate(currentSize + bytes, item.bytes, this.#limit)) {
-        if (parts.length === 0) return { rotateFirst: true, buffer: Buffer.alloc(0), bytes: 0 }
+        if (parts.length === 0) return { rotateFirst: true, buffer: Buffer.alloc(0), bytes: 0, continuation: false }
         break
       }
       this.#queue[this.#head] = undefined
@@ -590,11 +648,11 @@ export class LogFile {
       bytes += item.bytes
     }
     this.#compactQueue()
-    return { rotateFirst: false, buffer: batchBuffer(parts), bytes }
+    return { rotateFirst: false, buffer: batchBuffer(parts), bytes, continuation }
   }
 
   #scheduleFlush() {
-    if (this.#exiting || this.#flushing !== null || this.#retryWait !== null || this.#closed || this.#broken || !this.#hasPending()) return
+    if (this.#exiting || this.#skipExitSyncFlush || this.#flushing !== null || this.#retryWait !== null || this.#closed || this.#broken || !this.#hasPending()) return
     const urgent = this.#queuedBytes >= FLUSH_HIGH_WATER || this.#droppedLines > 0
     if (this.#timer !== undefined) {
       if (!urgent || this.#timerImmediate) return
@@ -628,7 +686,7 @@ export class LogFile {
   }
 
   #scheduleRetry() {
-    if (this.#retryWait !== null || this.#exiting || this.#broken || !this.#hasPending()) return
+    if (this.#retryWait !== null || this.#exiting || this.#skipExitSyncFlush || this.#broken || !this.#hasPending()) return
     if (this.#closed) {
       if (this.#closedDrainFailures >= CLOSED_DRAIN_RETRIES) {
         this.#fail()
@@ -661,7 +719,7 @@ export class LogFile {
   }
 
   #startAsyncFlush() {
-    if (this.#flushing !== null || this.#broken || !this.#hasPending()) return
+    if (this.#flushing !== null || this.#broken || this.#skipExitSyncFlush || !this.#hasPending()) return
     this.#clearRetryTimer()
     this.#clearTimer()
     this.#flushing = this.#runAsyncFlush()
@@ -725,12 +783,15 @@ export class LogFile {
   }
 
   /**
-   * Disarms the synchronous process `exit` flush fallback, used when a bounded
-   * graceful-quit drain already timed out on a stalled disk so process exit
-   * cannot block on synchronous disk I/O.
+   * Disarms the synchronous process `exit` flush fallback and stops further JS flush retries,
+   * used when a bounded graceful-quit drain already timed out on a stalled disk so shutdown
+   * cannot block on synchronous disk I/O or retry loops.
    */
   abandonSyncFlushOnExit() {
     this.#skipExitSyncFlush = true
+    this.#syncEpoch += 1
+    this.#clearTimer()
+    this.#clearRetryTimer()
     this.#removeExitHook()
   }
 
@@ -764,49 +825,68 @@ export class LogFile {
 }
 
 /**
- * Holds a controlled quit once for asynchronous log writes. The wait is bounded because a
- * stopped disk must not keep the app alive; the second quit is allowed through unchanged.
+ * Holds a controlled quit during `before-quit` for asynchronous log writes when anything is
+ * pending, and keeps `will-quit` non-preventing so one-shot shutdown and updater hooks run only
+ * once at real exit. The wait is bounded so a stalled disk cannot keep the app open in JS.
  */
-export function flushOnWillQuit(app, log, { timeoutMs = QUIT_FLUSH_WAIT_MS } = {}) {
+export function flushBeforeQuit(app, log, { timeoutMs = QUIT_FLUSH_WAIT_MS } = {}) {
   /** @type {'idle' | 'draining' | 'settled' | 'timed-out'} */
   let state = 'idle'
-  app.on('will-quit', (event) => {
-    if (state === 'draining') {
-      // Hold any duplicate quit arriving while the bounded async flush is still in flight.
-      event?.preventDefault?.()
-      return
-    }
-    if (state === 'settled') {
-      log.flush()
-      return
-    }
-    if (state === 'timed-out') {
-      // The bounded quit budget already expired on a stalled disk; skip synchronous fallback.
-      return
-    }
-    if (typeof event?.preventDefault !== 'function') {
-      log.flush()
-      return
+  /** @type {Promise<boolean> | null} */
+  let draining = null
+
+  const drain = () => {
+    if (state === 'settled') return Promise.resolve(true)
+    if (state === 'timed-out') return Promise.resolve(false)
+    if (draining !== null) return draining
+    if (!log.hasPending()) {
+      state = 'settled'
+      return Promise.resolve(true)
     }
     state = 'draining'
-    event.preventDefault()
     let timer
     const timeout = new Promise((resolve) => {
       timer = setTimeout(() => resolve(false), timeoutMs)
       timer.unref?.()
     })
     const flushing = log.flushAsync({ partials: true }).then(() => true, () => true)
-    void Promise.race([flushing, timeout]).then((done) => {
+    draining = Promise.race([flushing, timeout]).then((done) => {
       clearTimeout(timer)
+      draining = null
       if (done) {
         state = 'settled'
       } else {
         state = 'timed-out'
         log.abandonSyncFlushOnExit?.()
       }
-      app.quit()
+      return done
     })
+    return draining
+  }
+
+  app.on('before-quit', (event) => {
+    if (event?.defaultPrevented) return
+    if (state === 'draining') {
+      // Hold any duplicate quit arriving while the bounded async flush is still in flight.
+      event?.preventDefault?.()
+      return
+    }
+    if (state === 'settled' || state === 'timed-out') return
+    if (!log.hasPending()) return
+    if (typeof event?.preventDefault !== 'function') {
+      log.flush()
+      return
+    }
+    event.preventDefault()
+    void drain().then(() => { app.quit() })
   })
+
+  app.on('will-quit', () => {
+    if (state === 'timed-out') return
+    log.flush()
+  })
+
+  return { drain }
 }
 
 /**

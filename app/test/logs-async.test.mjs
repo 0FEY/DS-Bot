@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
-import { flushOnWillQuit, LOG_BUFFER_LIMIT, LogFile, logNames, redactor } from '../src/logs.mjs'
+import { flushBeforeQuit, LOG_BUFFER_LIMIT, LogFile, logNames, redactor } from '../src/logs.mjs'
 
 const folder = (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'ds-bot-logs-async-'))
@@ -672,6 +672,43 @@ test('flushSync() during a multi-chunk async write does not write later chunks a
   assert.equal(lines.at(-1), afterLine)
 })
 
+function makeQuitApp() {
+  const app = new EventEmitter()
+  const stats = {
+    quits: 0,
+    willQuits: 0,
+    willQuitPrevented: 0,
+    allowedExits: 0,
+    exitCodes: [],
+  }
+  let finish
+  const finished = new Promise((resolve) => { finish = resolve })
+  app.quit = () => {
+    stats.quits += 1
+    const beforeQuit = {
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true },
+    }
+    app.emit('before-quit', beforeQuit)
+    if (beforeQuit.defaultPrevented) return
+    const willQuit = {
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true },
+    }
+    stats.willQuits += 1
+    app.emit('will-quit', willQuit)
+    if (willQuit.defaultPrevented) {
+      stats.willQuitPrevented += 1
+      return
+    }
+    stats.allowedExits += 1
+    app.emit('quit', { defaultPrevented: false, preventDefault() {} }, 0)
+    stats.exitCodes.push(0)
+    finish()
+  }
+  return { app, stats, finished }
+}
+
 test('controlled quit waits for an in-flight short write and then quits exactly once more', async (t) => {
   const dir = folder(t)
   const realOpen = fsp.open
@@ -705,17 +742,8 @@ test('controlled quit waits for an in-flight short write and then quits exactly 
 
   const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
   t.after(() => { log.close() })
-  const app = new EventEmitter()
-  let quits = 0
-  let finish
-  const finished = new Promise(resolve => { finish = resolve })
-  app.quit = () => {
-    quits += 1
-    let prevented = false
-    app.emit('will-quit', { preventDefault: () => { prevented = true } })
-    if (!prevented) finish()
-  }
-  flushOnWillQuit(app, log, { timeoutMs: 1000 })
+  const { app, stats, finished } = makeQuitApp()
+  flushBeforeQuit(app, log, { timeoutMs: 1000 })
 
   const expected = '2026-10-28T08:00:00.000Z [main] controlled-quit-short-write'
   log.write('main', 'controlled-quit-short-write\n')
@@ -723,10 +751,13 @@ test('controlled quit waits for an in-flight short write and then quits exactly 
   assert.equal(readFileSync(join(dir, 'main.log'), 'utf8'), expected.slice(0, 10))
 
   app.quit()
-  assert.equal(quits, 1)
+  assert.equal(stats.quits, 1)
+  assert.equal(stats.willQuits, 0, 'will-quit must not fire while before-quit is draining logs')
   releaseFirstWrite()
   await within(finished, 1000, 'controlled quit')
-  assert.equal(quits, 2, 'the re-entrant quit must pass through instead of preventing itself again')
+  assert.equal(stats.quits, 2, 'the re-entrant quit must pass through instead of preventing itself again')
+  assert.equal(stats.willQuits, 1, 'will-quit must fire exactly once at real exit')
+  assert.equal(stats.willQuitPrevented, 0, 'will-quit must never be default-prevented')
   assert.equal(readFileSync(join(dir, 'main.log'), 'utf8'), `${expected}\n`)
   assert.ok(writeCalls >= 2, 'the remainder of the short write must be written asynchronously')
 })
@@ -764,23 +795,16 @@ test('controlled quit is bounded when an in-flight write never completes', async
 
   const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
   t.after(() => { log.close() })
-  const app = new EventEmitter()
-  let quits = 0
-  let finish
-  const finished = new Promise(resolve => { finish = resolve })
-  app.quit = () => {
-    quits += 1
-    let prevented = false
-    app.emit('will-quit', { preventDefault: () => { prevented = true } })
-    if (!prevented) finish()
-  }
-  flushOnWillQuit(app, log, { timeoutMs: 25 })
+  const { app, stats, finished } = makeQuitApp()
+  flushBeforeQuit(app, log, { timeoutMs: 25 })
 
   log.write('main', 'quit-outlives-stalled-write\n')
   await firstWriteStarted
   app.quit()
   await within(finished, 1000, 'bounded controlled quit')
-  assert.equal(quits, 2)
+  assert.equal(stats.quits, 2)
+  assert.equal(stats.willQuits, 1)
+  assert.equal(stats.willQuitPrevented, 0)
   releaseFirstWrite()
   await log.flushAsync()
 })
@@ -874,7 +898,7 @@ test('close() during a short write terminates instead of busy-spinning when EBUS
   assert.equal(readFileSync(join(dir, 'main.log'), 'utf8').length, 10)
 })
 
-test('flushOnWillQuit holds duplicate will-quit events until an in-flight short write finishes draining', async (t) => {
+test('flushBeforeQuit holds duplicate before-quit events until an in-flight short write finishes draining', async (t) => {
   const dir = folder(t)
   const realOpen = fsp.open
   let writeCalls = 0
@@ -907,19 +931,8 @@ test('flushOnWillQuit holds duplicate will-quit events until an in-flight short 
 
   const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
   t.after(() => { log.close() })
-  const app = new EventEmitter()
-  let allowedExits = 0
-  let finish
-  const finished = new Promise(resolve => { finish = resolve })
-  app.quit = () => {
-    let prevented = false
-    app.emit('will-quit', { preventDefault: () => { prevented = true } })
-    if (!prevented) {
-      allowedExits += 1
-      finish()
-    }
-  }
-  flushOnWillQuit(app, log, { timeoutMs: 2000 })
+  const { app, stats, finished } = makeQuitApp()
+  flushBeforeQuit(app, log, { timeoutMs: 2000 })
 
   const expected = '2026-10-28T08:00:00.000Z [main] duplicate-quit-waits-for-drain'
   log.write('main', 'duplicate-quit-waits-for-drain\n')
@@ -928,15 +941,17 @@ test('flushOnWillQuit holds duplicate will-quit events until an in-flight short 
   // First quit starts draining; a duplicate quit while draining must ALSO be prevented.
   app.quit()
   app.quit()
-  assert.equal(allowedExits, 0, 'duplicate will-quit must not bypass an active drain')
+  assert.equal(stats.allowedExits, 0, 'duplicate before-quit must not bypass an active drain')
+  assert.equal(stats.willQuits, 0, 'will-quit must not fire while draining')
 
   releaseFirstWrite()
-  await within(finished, 2000, 'controlled quit after duplicate will-quit')
-  assert.equal(allowedExits, 1)
+  await within(finished, 2000, 'controlled quit after duplicate before-quit')
+  assert.equal(stats.allowedExits, 1)
+  assert.equal(stats.willQuits, 1)
   assert.equal(readFileSync(join(dir, 'main.log'), 'utf8'), `${expected}\n`)
 })
 
-test('flushOnWillQuit timeout disarms process exit sync flush so stalled disks cannot block exit', async (t) => {
+test('flushBeforeQuit timeout disarms process exit sync flush so stalled disks cannot block exit', async (t) => {
   const dir = folder(t)
   const realOpen = fsp.open
   let firstWriteEntered
@@ -965,15 +980,8 @@ test('flushOnWillQuit timeout disarms process exit sync flush so stalled disks c
   const baselineExitListeners = process.listenerCount('exit')
   const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
   t.after(() => { log.close() })
-  const app = new EventEmitter()
-  let finish
-  const finished = new Promise(resolve => { finish = resolve })
-  app.quit = () => {
-    let prevented = false
-    app.emit('will-quit', { preventDefault: () => { prevented = true } })
-    if (!prevented) finish()
-  }
-  flushOnWillQuit(app, log, { timeoutMs: 25 })
+  const { app, stats, finished } = makeQuitApp()
+  flushBeforeQuit(app, log, { timeoutMs: 25 })
 
   log.write('main', 'stalled-disk-no-sync-fallback\n')
   await firstWriteStarted
@@ -981,6 +989,8 @@ test('flushOnWillQuit timeout disarms process exit sync flush so stalled disks c
 
   app.quit()
   await within(finished, 1000, 'timed-out quit')
+  assert.equal(stats.willQuits, 1)
+  assert.equal(stats.willQuitPrevented, 0)
   assert.equal(process.listenerCount('exit'), baselineExitListeners, 'exit sync flush hook must be removed on timeout')
 
   // Writing again during shutdown after timeout must not re-arm the exit sync flush hook.
@@ -989,4 +999,181 @@ test('flushOnWillQuit timeout disarms process exit sync flush so stalled disks c
 
   releaseFirstWrite()
   await log.flushAsync()
+})
+
+test('flushBeforeQuit leaves idle quit unprevented and preserves one-shot will-quit and quit hooks', async (t) => {
+  const dir = folder(t)
+  const log = new LogFile({ dir, now: at, flushIntervalMs: 1 })
+  t.after(() => { log.close() })
+
+  const { app, stats, finished } = makeQuitApp()
+  const events = []
+  app.once('will-quit', (event) => {
+    events.push({ kind: 'early-will-quit', prevented: event.defaultPrevented })
+  })
+  flushBeforeQuit(app, log, { timeoutMs: 1000 })
+  app.once('will-quit', (event) => {
+    if (event.defaultPrevented) {
+      events.push({ kind: 'updater-will-quit-skipped' })
+      return
+    }
+    events.push({ kind: 'updater-will-quit-ran' })
+  })
+  app.once('quit', (_event, exitCode) => {
+    events.push({ kind: 'updater-quit', exitCode })
+  })
+
+  // Case 1: Idle log (nothing pending) does not prevent before-quit or will-quit at all.
+  app.quit()
+  await within(finished, 500, 'idle quit')
+  assert.equal(stats.quits, 1, 'idle quit must not require a second app.quit()')
+  assert.equal(stats.willQuits, 1)
+  assert.equal(stats.willQuitPrevented, 0)
+  assert.deepEqual(events, [
+    { kind: 'early-will-quit', prevented: false },
+    { kind: 'updater-will-quit-ran' },
+    { kind: 'updater-quit', exitCode: 0 },
+  ])
+
+  // Case 2: Earlier before-quit preventDefault (e.g. copy abort / Host stop) defers log drain.
+  const dir2 = folder(t)
+  const log2 = new LogFile({ dir: dir2, now: at, flushIntervalMs: 5000 })
+  t.after(() => { log2.close() })
+  const second = makeQuitApp()
+  let hostStopping = true
+  second.app.on('before-quit', (event) => {
+    if (!hostStopping) return
+    event.preventDefault()
+    setTimeout(() => {
+      hostStopping = false
+      log2.write('engine', 'host-stopped-line\n')
+      second.app.quit()
+    }, 10)
+  })
+  flushBeforeQuit(second.app, log2, { timeoutMs: 1000 })
+  const events2 = []
+  second.app.once('will-quit', (event) => {
+    events2.push({ kind: 'will-quit', prevented: event.defaultPrevented })
+  })
+  second.app.once('quit', (_event, exitCode) => {
+    events2.push({ kind: 'quit', exitCode })
+  })
+
+  log2.write('main', 'before-host-stop\n')
+  second.app.quit()
+  await within(second.finished, 1000, 'quit after host stop')
+  assert.deepEqual(events2, [
+    { kind: 'will-quit', prevented: false },
+    { kind: 'quit', exitCode: 0 },
+  ])
+  const content = readFileSync(join(dir2, 'main.log'), 'utf8')
+  assert.match(content, /\[main\] before-host-stop\n/)
+  assert.match(content, /\[engine\] host-stopped-line\n/)
+})
+
+test('process exit during an unresolved in-flight write flushes remaining in-flight bytes and queued crash stack', (t) => {
+  for (const persistedPrefix of [0, 10]) {
+    const dir = folder(t)
+    const script = `
+      import fsp from 'node:fs/promises';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { LogFile } from ${JSON.stringify(logsModulePath)};
+
+      const realOpen = fsp.open;
+      let writeStarted;
+      const started = new Promise((resolve) => { writeStarted = resolve; });
+      fsp.open = async (...args) => {
+        const fh = await realOpen(...args);
+        const realWrite = fh.write.bind(fh);
+        fh.write = async (buffer, offset, length) => {
+          if (${persistedPrefix} > 0) {
+            await realWrite(buffer, offset, Math.min(length, ${persistedPrefix}));
+          }
+          writeStarted();
+          // Never resolves before process.exit(1): simulates an in-flight write at crash time.
+          await new Promise(() => {});
+        };
+        return fh;
+      };
+      syncBuiltinESMExports();
+
+      const log = new LogFile({ dir: ${JSON.stringify(dir)}, flushIntervalMs: 1 });
+      const keepAlive = setTimeout(() => {}, 5000);
+      log.write('main', 'in-flight-before-crash-line\\n');
+      void log.flushAsync();
+      await started;
+      clearTimeout(keepAlive);
+      log.write('main', 'Error: fatal crash stack\\n    at crashSite (app.mjs:42:1)\\n');
+      process.exit(1);
+    `
+    const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+      timeout: 5000,
+    })
+    assert.equal(res.status, 1, res.stderr)
+    const text = readFileSync(join(dir, 'main.log'), 'utf8')
+    const lines = text.trim().split('\n')
+    assert.equal(lines.length, 3, `prefix=${persistedPrefix}: expected 3 intact lines, got:\n${text}`)
+    assert.match(lines[0], /\[main\] in-flight-before-crash-line$/)
+    assert.match(lines[1], /\[main\] Error: fatal crash stack$/)
+    assert.match(lines[2], /\[main\]     at crashSite \(app\.mjs:42:1\)$/)
+  }
+})
+
+test('flushSync partial write followed by transient EBUSY does not tear a line across rotation or insert a drop marker mid-line', async (t) => {
+  const dir = folder(t)
+  const realWriteSync = fs.writeSync
+  let call = 0
+  const writeSpy = t.mock.method(fs, 'writeSync', (fd, buffer, offset, length) => {
+    call += 1
+    // Call 1: partial write of the oversized line (20 bytes written, mid-line).
+    if (call === 1) return realWriteSync(fd, buffer, offset, Math.min(length, 20))
+    // Calls 2..7: fail with transient EBUSY past the 5 inner sync retries so flushSync requeues
+    // the half-written line at the front of the queue.
+    if (call <= 7) throw Object.assign(new Error('resource busy'), { code: 'EBUSY' })
+    // Calls 8..13: fail at byte 0 on the next sync attempt too to ensure continuation flag persists.
+    if (call <= 13) throw Object.assign(new Error('resource busy'), { code: 'EBUSY' })
+    return realWriteSync(fd, buffer, offset, length)
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    writeSpy.mock.restore()
+    syncBuiltinESMExports()
+  })
+
+  // Limit is smaller than the single oversized line (165 bytes) so rotating before its remainder
+  // would tear the line across main.1.log and main.log. Keep total post-overflow output within
+  // 2 additional files so the completed oversized line remains in main.2.log or main.1.log.
+  const log = new LogFile({ dir, limit: 140, maxBufferBytes: 260, now: at, flushIntervalMs: 5000 })
+  t.after(() => { log.close() })
+
+  const hugeBody = `oversized-${'A'.repeat(120)}`
+  log.write('main', `${hugeBody}\n`)
+  // Attempt 1 writes 20 bytes then hits EBUSY and requeues the remainder as a continuation.
+  log.flushSync()
+  assert.equal(readFileSync(join(dir, 'main.log'), 'utf8').length, 20)
+
+  // Attempt 2 hits EBUSY at byte 0; continuation must still be preserved.
+  log.flushSync()
+
+  // Enqueue enough lines while retrying to trigger buffer overflow (droppedLines > 0) while
+  // keeping the surviving lines compact enough to fit inside the 3-file rotation ring.
+  for (let i = 0; i < 6; i += 1) {
+    log.write('main', `after-overflow-${String(i).padStart(2, '0')}\n`)
+  }
+
+  // Final flush succeeds: the half-written line must finish intact in its original file,
+  // never split across files and never interrupted mid-line by the drop marker.
+  log.flushSync()
+
+  const files = ['main.2.log', 'main.1.log', 'main.log']
+    .filter(name => existsSync(join(dir, name)))
+    .map(name => ({ name, text: readFileSync(join(dir, name), 'utf8') }))
+  const expectedHugeLine = `2026-10-28T08:00:00.000Z [main] ${hugeBody}`
+  const containingHuge = files.filter(f => f.text.includes('oversized-'))
+  assert.equal(containingHuge.length, 1, `oversized line was torn across files: ${JSON.stringify(files)}`)
+  assert.ok(containingHuge[0].text.split('\n').includes(expectedHugeLine), `oversized line corrupted: ${containingHuge[0].text}`)
+  const allText = files.map(f => f.text).join('')
+  assert.match(allText, /\[logs\] \.\.\. dropped \d+ log line\(s\) \(buffer limit reached\)\n/)
+  assert.ok(allText.includes('after-overflow-05\n'))
 })
