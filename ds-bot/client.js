@@ -83665,13 +83665,15 @@ function singleFlight(map, key, run2) {
 // src/client/text-annotation.js
 var import_react106 = require("react");
 var quoteMarkdown = (text) => text.replace(/\r\n?/gu, "\n").split("\n").map((line) => `> ${line}`).join("\n");
-var withAnnotation = (text, annotation) => annotation.trim() ? `${text}
-
-${annotation.trim()}` : text;
-var annotatedMessage = (text, annotation) => quoteMarkdown(withAnnotation(text, annotation));
+var annotatedMessage = (text, annotation) => [quoteMarkdown(text), annotation.trim()].filter(Boolean).join("\n\n");
 var annotationKey = (event) => event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229 ? event.ctrlKey || event.metaKey ? "send" : "add" : null;
 function insertAnnotation(inputActions, text, annotation) {
-  return inputActions.insertQuote(withAnnotation(text, annotation));
+  const note = annotation.trim();
+  if (typeof inputActions.insertAnnotation === "function") return inputActions.insertAnnotation(text, note);
+  if (!inputActions.insertQuote(text)) return false;
+  return note === "" || inputActions.insertText(`
+
+${note}`, inputActions.captureInsertion());
 }
 function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inputActions, useSession, useRoster, actions, t: hostT }) {
   const enabled = useSession((state) => !state.removed && (state.subagent === null || state.subagent.address.mode === "continuable" && state.subagent.parentAvailable === true));
@@ -83694,11 +83696,14 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
   }, [team, enabled, editing]);
   (0, import_react106.useEffect)(() => () => clearTimeout(closeTimer.current), []);
   if (!enabled) return null;
-  const close = () => {
-    clearSelection();
+  const finish = () => {
     setClosing(true);
     clearTimeout(closeTimer.current);
     closeTimer.current = setTimeout(dismiss, reducedMotion() ? 0 : 160);
+  };
+  const close = () => {
+    clearSelection();
+    finish();
   };
   const closeNative = () => {
     clearSelection();
@@ -83729,7 +83734,7 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
       return;
     }
     if (closing) return;
-    if (insertAnnotation(inputActions, text, annotation)) close();
+    if (insertAnnotation(inputActions, text, annotation)) finish();
   };
   const send = async () => {
     const text = quoteText();
