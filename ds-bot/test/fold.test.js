@@ -95,6 +95,25 @@ test('a long message that opens with a card fence still previews its start', () 
   assert.equal(preview, `\`\`\`\n${'x'.repeat(590)}\n\`\`\``)
 })
 
+// #2665: a complete (closed) dsh-ui fence card in a group chat stays unfolded
+// up to FOLD_HUGE so the Markdown fence renderer can render it instead of
+// turning it into a truncated raw JSON preview.
+test('a complete closed dsh-ui card stays unfolded in useFold under FOLD_AT while unclosed cards still fold', () => {
+  fresh()
+  const jsonLines = Array.from({ length: 32 }, (_, i) => `  "field_${i}": "value_${i}"`).join(',\n')
+  const completeCard = `Here is the summary:\n\n\`\`\`dsh-ui\n{\n${jsonLines}\n}\n\`\`\``
+  const completeResult = render(completeCard, { limit: FOLD_AT, markdown: true })
+  assert.equal(completeResult.folded, undefined)
+  assert.equal(completeResult.control, null)
+  assert.equal(completeResult.shown, completeCard)
+
+  fresh()
+  const unclosedCard = `\`\`\`dsh-ui\n{\n${jsonLines}`
+  const unclosedResult = render(unclosedCard, { limit: FOLD_AT, markdown: true })
+  assert.equal(unclosedResult.folded, true)
+  assert.ok(unclosedResult.control)
+})
+
 // Leading blank lines are not part of the preview; an all-blank message does
 // not fold at all.
 test('the preview starts at the first visible character', () => {

@@ -278,6 +278,10 @@ export function apply(ctx, config) {
     if (typeof pm?.listBundles === 'function') {
       try { bundles = await pm.listBundles() } catch { bundles = [] }
     }
+    let profilePlugins = []
+    if (typeof pm?.listPlugins === 'function') {
+      try { profilePlugins = await pm.listPlugins() } catch { profilePlugins = [] }
+    }
     const appBoot = profileContext?.installAnchor && profileContext?.dir ? await loadAppBoot() : null
     const resolveBundleDir = typeof appBoot?.resolveBundleDir === 'function' && profileContext?.installAnchor && profileContext?.dir
       ? (pkgName) => {
@@ -289,7 +293,13 @@ export function apply(ctx, config) {
         }
       }
       : null
-    cachedUiSnapshot = await discoverUiPlugins({ uiPluginsDir, bundles, resolveBundleDir })
+    cachedUiSnapshot = await discoverUiPlugins({
+      uiPluginsDir,
+      bundles,
+      plugins: profilePlugins,
+      profileDir: typeof profileContext?.dir === 'string' && profileContext.dir.trim() !== '' ? profileContext.dir.trim() : null,
+      resolveBundleDir,
+    })
     return cachedUiSnapshot
   }
 

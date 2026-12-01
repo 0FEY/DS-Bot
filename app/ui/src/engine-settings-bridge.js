@@ -11,13 +11,15 @@ import { createRetryableLazy } from './retryable-lazy.js'
 export { createRetryableLazy }
 import {
   SETTINGS_GENERAL_ITEM_SLOT,
+  SETTINGS_SECTION_ICON_SLOT,
   SETTINGS_SECTION_SLOT,
+  SlotComponent,
   SlotErrorBoundary,
   slots as defaultSlots,
   useSlotEntries,
 } from './slots.js'
 
-export const SETTINGS_SECTION_ICON_SLOT = 'settings.section.icon'
+export { SETTINGS_SECTION_ICON_SLOT }
 export const SETTINGS_ACTION_SLOT = 'settings.action'
 
 let lastFailedEngineChunkUrl = null
@@ -56,13 +58,14 @@ function defaultLoadEngineSettings(attempt = 0) {
 
 const LazyFallback = () => h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
 
-function InjectedSettingsSlot({ entry, owner }) {
-  return h(entry.component, { ...entry.inject(), ...owner })
-}
-
-function renderSlotComponent(entry, props, slotName, isLazy = true) {
+function renderSlotComponent(entry, props, slotName, isLazy = true, registry = defaultSlots) {
   const Component = entry.component
-  const child = entry.inject ? h(InjectedSettingsSlot, { entry, owner: props }) : h(Component, props)
+  const needsAdapter = Boolean(entry.inject || entry.locale || entry.store || entry.children)
+  const inner = needsAdapter
+    ? h(SlotComponent, { entry, owner: props, registry })
+    : h(Component, props)
+  const isExternalSection = slotName.startsWith(`${SETTINGS_SECTION_SLOT}:`) && entry.pluginId !== 'ds-bot.engine-settings'
+  const child = isExternalSection ? h('div', { className: 'dsb-dsh-plugin-surface' }, inner) : inner
   return h(SlotErrorBoundary, {
     slotName,
     resetKey: slotName,
@@ -202,11 +205,11 @@ export function useDshSettingsBridge(registry = defaultSlots, extraProps = {}) {
             return fallback
           }
           const merged = { ...props, readOnly, surfaceMode, runtime, onRestoredSession, onStartPresetCreator }
-          return renderSlotComponent(match, merged, `${name}:${only}`, match.meta?.sync !== true)
+          return renderSlotComponent(match, merged, `${name}:${only}`, match.meta?.sync !== true, registry)
         }
         if (list.length === 0) return fallback
         return list.map((entry, idx) => h('span', { key: entry.id ?? idx, className: 'dsb-slot-item' },
-          renderSlotComponent(entry, { ...props, readOnly, surfaceMode, runtime, onRestoredSession, onStartPresetCreator }, `${name}:${entry.id ?? idx}`, entry.meta?.sync !== true)))
+          renderSlotComponent(entry, { ...props, readOnly, surfaceMode, runtime, onRestoredSession, onStartPresetCreator }, `${name}:${entry.id ?? idx}`, entry.meta?.sync !== true, registry)))
       },
     }
   }, [sectionEntries, iconEntries, itemEntries, actionEntries, plugins, runtime, readOnly, surfaceMode, localeVersion, onRestoredSession, onStartPresetCreator])

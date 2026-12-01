@@ -149,11 +149,34 @@ export function createLocale(tag, options = {}) {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
     },
-    register(namespace, language, dictionary) {
-      const key = `${namespace}:${language}`
+    register(namespace, languageOrBundle, dictionary) {
+      if (typeof languageOrBundle === 'object' && languageOrBundle !== null && dictionary === undefined) {
+        const addedKeys = []
+        let changed = false
+        for (const [lang, dict] of Object.entries(languageOrBundle)) {
+          if (!dict || typeof dict !== 'object') continue
+          const key = `${namespace}:${lang}`
+          const prev = dictionaries.get(key)
+          dictionaries.set(key, dict)
+          addedKeys.push(key)
+          if (resolveLocale(lang) === active && (prev !== dict || displayActive !== active)) {
+            displayActive = active
+            changed = true
+          }
+        }
+        if (changed) {
+          revision += 1
+          syncDocumentLang()
+          notify()
+        }
+        return () => {
+          for (const key of addedKeys) dictionaries.delete(key)
+        }
+      }
+      const key = `${namespace}:${languageOrBundle}`
       const prev = dictionaries.get(key)
       dictionaries.set(key, dictionary)
-      if (resolveLocale(language) === active && (prev !== dictionary || displayActive !== active)) {
+      if (resolveLocale(languageOrBundle) === active && (prev !== dictionary || displayActive !== active)) {
         displayActive = active
         revision += 1
         syncDocumentLang()
@@ -161,7 +184,30 @@ export function createLocale(tag, options = {}) {
       }
       return () => { dictionaries.delete(key) }
     },
-    bind: namespace => (key, params) => fill(dictionaries.get(`${namespace}:${displayActive}`)?.[key] ?? key, params),
+    bind: namespace => (key, params) => {
+      const activeDict = dictionaries.get(`${namespace}:${displayActive}`)
+      if (activeDict && Object.hasOwn(activeDict, key)) return fill(activeDict[key], params)
+      const baseLang = displayActive.includes('-') ? displayActive.split('-')[0] : ''
+      if (baseLang) {
+        const baseDict = dictionaries.get(`${namespace}:${baseLang}`)
+        if (baseDict && Object.hasOwn(baseDict, key)) return fill(baseDict[key], params)
+      }
+      const enDict = dictionaries.get(`${namespace}:en`)
+      if (enDict && Object.hasOwn(enDict, key)) return fill(enDict[key], params)
+      return fill(key, params)
+    },
+    t(namespace, key, params) {
+      const activeDict = dictionaries.get(`${namespace}:${displayActive}`)
+      if (activeDict && Object.hasOwn(activeDict, key)) return fill(activeDict[key], params)
+      const baseLang = displayActive.includes('-') ? displayActive.split('-')[0] : ''
+      if (baseLang) {
+        const baseDict = dictionaries.get(`${namespace}:${baseLang}`)
+        if (baseDict && Object.hasOwn(baseDict, key)) return fill(baseDict[key], params)
+      }
+      const enDict = dictionaries.get(`${namespace}:en`)
+      if (enDict && Object.hasOwn(enDict, key)) return fill(enDict[key], params)
+      return fill(key, params)
+    },
     dispose() {
       refreshSeq += 1
       if (typeof target?.removeEventListener === 'function') {

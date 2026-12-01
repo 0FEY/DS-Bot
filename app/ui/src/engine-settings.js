@@ -3683,6 +3683,16 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
     uiPlugins.filter(entry => entry.status === 'error' || entry.external === true)
   ), [uiPlugins])
 
+  const activeDshClientPackages = useMemo(() => {
+    const names = new Set()
+    for (const entry of uiPlugins) {
+      if (entry.kind === 'dsh-client' && entry.status === 'active' && typeof entry.packageName === 'string' && entry.packageName !== '') {
+        names.add(entry.packageName)
+      }
+    }
+    return names
+  }, [uiPlugins])
+
   if (loading && !data && !settingsData) {
     return h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
   }
@@ -3763,8 +3773,9 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
     const incompatible = bundle.error?.code === 'incompatible-version'
     const hasIncompatibleTarget = incompatible && Array.isArray(bundle.error?.incompatible) && bundle.error.incompatible.length > 0
     const experimental = EXPERIMENTAL_BUNDLES.has(bundle.name)
-    const dshWebOnly = !core && bundle.clientSurface === 'dsh-web-only'
-    const hasDesktopUi = !core && (bundle.clientSurface === 'ds-bot' || bundle.clientSurface === 'both')
+    const loadedDshClient = !core && activeDshClientPackages.has(bundle.name)
+    const dshWebOnly = !core && !loadedDshClient && bundle.clientSurface === 'dsh-web-only'
+    const hasDesktopUi = !core && (loadedDshClient || bundle.clientSurface === 'ds-bot' || bundle.clientSurface === 'both')
     const errorText = bundleErrorDetail(bundle)
     return h('div', { key: bundle.name, className: 'dsb-plug-row', 'data-plugin-bundle': bundle.name },
       h(PluginIconBox, {
@@ -3917,7 +3928,8 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
     customPlugins.map((plugin) => {
       const title = resolveLocalizedMetaText(plugin.meta?.title, activeLang) || plugin.name || plugin.patchId || plugin.id || plugin.moduleName
       const status = plugin.enabled === false ? 'disabled' : (plugin.status || 'inactive')
-      const dshWebOnly = plugin.clientSurface === 'dsh-web-only'
+      const loadedDshClient = activeDshClientPackages.has(plugin.moduleName) || activeDshClientPackages.has(plugin.name)
+      const dshWebOnly = !loadedDshClient && plugin.clientSurface === 'dsh-web-only'
       const errText = plugin.error?.diagnostic || ''
       return h('div', { key: plugin.id || plugin.moduleName, className: 'dsb-plug-row', 'data-custom-plugin': plugin.patchId || plugin.id || plugin.moduleName },
         h(PluginIconBox, { fallback: h(CodeIcon) }),

@@ -104,7 +104,7 @@ function normalizePlugin(first, second) {
   const kind = typeof manifest.kind === 'string' && manifest.kind.trim() !== '' ? manifest.kind.trim() : (url ? 'esm' : 'builtin')
   const packageName = typeof manifest.packageName === 'string' && manifest.packageName.trim() !== '' ? manifest.packageName.trim() : null
   const dir = typeof manifest.dir === 'string' && manifest.dir.trim() !== '' ? manifest.dir.trim() : null
-  const external = manifest.external === true || source === 'local' || source === 'bundle'
+  const external = manifest.external === true || source === 'local' || source === 'bundle' || source === 'dsh-bundle' || source === 'dsh-plugin'
   return {
     id,
     name,
@@ -214,7 +214,10 @@ export function createPluginRuntime({
       return safe
     }
 
-    const registerSlot = (spec, component) => track(slots.register({ ...spec, pluginId: entry.id, runtime: runtimeRef.api }, component))
+    const registerSlot = (specOrName, component) => {
+      const base = typeof specOrName === 'string' ? { name: specOrName } : (specOrName && typeof specOrName === 'object' ? specOrName : {})
+      return track(slots.register({ ...base, pluginId: entry.id, runtime: runtimeRef.api }, component))
+    }
     const pluginSlots = Object.freeze({
       ...slots,
       register: registerSlot,

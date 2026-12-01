@@ -50135,11 +50135,39 @@ var ALWAYS = { chars: -1, lines: 0 };
 var PREVIEW_LINES = 10;
 var PREVIEW_CHARS = 600;
 var FENCE = /^ {0,3}(`{3,}|~{3,})/;
+var UI_FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})[ \t]*dsh-ui(?:[ \t]|$)/i;
 var CLOSE = /^ {0,3}(`{3,}|~{3,})\s*$/;
 var closes = (line, open) => {
   const marker = CLOSE.exec(line)?.[1];
   return marker !== void 0 && marker[0] === open[0] && marker.length >= open.length;
 };
+function hasCompleteUiFence(text) {
+  if (typeof text !== "string" || !text.includes("dsh-ui")) return false;
+  const lines = text.split("\n");
+  let open = null;
+  let isUi = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (open === null) {
+      const uiMatch = UI_FENCE_OPEN.exec(line);
+      if (uiMatch) {
+        open = uiMatch[1];
+        isUi = true;
+        continue;
+      }
+      const anyMatch = FENCE.exec(line);
+      if (anyMatch) {
+        open = anyMatch[1];
+        isUi = false;
+      }
+    } else if (closes(line, open)) {
+      if (isUi) return true;
+      open = null;
+      isUi = false;
+    }
+  }
+  return false;
+}
 function cutAt(text, end) {
   const code = text.charCodeAt(end - 1);
   return text.slice(0, code >= 55296 && code <= 56319 ? end - 1 : end);
@@ -50210,7 +50238,8 @@ function useFold(text, { limit = FOLD_AT, whole: whole2, live = false, markdown 
   const [open, setOpen] = (0, import_react35.useState)(false);
   const [read, setRead] = (0, import_react35.useState)();
   const cut = whole2 !== void 0 && whole2.length > text.length;
-  const view = (0, import_react35.useMemo)(() => live ? null : foldView(text, cut ? ALWAYS : limit, markdown), [text, live, limit, markdown, cut]);
+  const effectiveLimit = !cut && markdown && limit === FOLD_AT && text.length <= FOLD_HUGE.chars && hasCompleteUiFence(text) ? FOLD_HUGE : limit;
+  const view = (0, import_react35.useMemo)(() => live ? null : foldView(text, cut ? ALWAYS : effectiveLimit, markdown), [text, live, effectiveLimit, markdown, cut]);
   if (view === null) return { shown: text, control: null, shownMentionRefs: mentionRefs };
   const readWhole = async () => {
     if (typeof read?.text === "string") return read;

@@ -2,14 +2,27 @@ import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 
 const primitives = fileURLToPath(new URL('./ui/src/primitives.js', import.meta.url))
+const dshClientStoreCompat = fileURLToPath(new URL('./ui/src/dsh-client-store-compat.js', import.meta.url))
+const dshPrimitivesShims = fileURLToPath(new URL('./ui/src/dsh-primitives-shims.js', import.meta.url))
 const lazySettingsEntry = fileURLToPath(new URL('./ui/src/settings-entry-lazy.js', import.meta.url))
 const lazySettingsPages = fileURLToPath(new URL('./ui/src/settings-pages-lazy.js', import.meta.url))
 const appResolved = new Map([
+  ['@deepseek-ai/dsh-client-store', dshClientStoreCompat],
   ['@deepseek-ai/dsh-llm/assistant-stream', fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-llm/assistant-stream'))],
   ['@deepseek-ai/dsh-util-values', fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-values'))],
   ['qrcode-generator', fileURLToPath(import.meta.resolve('qrcode-generator'))],
   ['deep-view/react', fileURLToPath(import.meta.resolve('deep-view/react'))],
   ['deep-view/core', fileURLToPath(import.meta.resolve('deep-view/core'))],
+])
+const DSH_PRIMITIVES_SHIMMED_IMPORTS = new Set([
+  'clsx',
+  'anser',
+  'simple-icons',
+  'shiki/core',
+  'shiki/engine/javascript',
+  '@shikijs/langs/typescript',
+  '@shikijs/langs/shellscript',
+  '@shikijs/langs/json',
 ])
 
 // The plugin's Bot views take DSH's interface primitives from one module; the window does
@@ -17,6 +30,7 @@ const appResolved = new Map([
 // also alias to React.lazy wrappers in the desktop build while staying static in the plugin
 // bundle. Bare packages imported by ../ds-bot/src/client/ resolve from app/node_modules so
 // CI packaging works without a separate ds-bot/node_modules install.
+const dshClientPrimitivesReal = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-client-ui-primitives'))
 const ownPrimitives = {
   name: 'ds-bot-primitives',
   enforce: 'pre',
@@ -29,7 +43,21 @@ const ownPrimitives = {
       || norm.endsWith('/ds-bot/src/client/settings-entry.js')) return lazySettingsEntry
     if ((norm === './settings-pages.js' && fromClient)
       || norm.endsWith('/ds-bot/src/client/settings-pages.js')) return lazySettingsPages
+    if (norm === './dsh-client-primitives-entry.js' || norm.endsWith('/ui/src/dsh-client-primitives-entry.js')) {
+      return dshClientPrimitivesReal
+    }
+    const fromDshPrimitives = importer?.replaceAll('\\', '/').includes('/@deepseek-ai/dsh-client-ui-primitives/')
+    if (fromDshPrimitives && (DSH_PRIMITIVES_SHIMMED_IMPORTS.has(source) || source.startsWith('@shikijs/langs/'))) {
+      if (source === 'anser') return `${dshPrimitivesShims}?anser`
+      return dshPrimitivesShims
+    }
     return appResolved.get(source) ?? null
+  },
+  load(id) {
+    if (id === `${dshPrimitivesShims}?anser`) {
+      return `import { Anser } from ${JSON.stringify(dshPrimitivesShims)}\nexport default Anser\n`
+    }
+    return null
   },
 }
 

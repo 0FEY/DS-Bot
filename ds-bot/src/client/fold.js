@@ -11,12 +11,38 @@ const ALWAYS = { chars: -1, lines: 0 }
 const PREVIEW_LINES = 10
 const PREVIEW_CHARS = 600
 const FENCE = /^ {0,3}(`{3,}|~{3,})/
+const UI_FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})[ \t]*dsh-ui(?:[ \t]|$)/i
 // A closing fence is bare: a marker line carrying an info string (` ```js `) inside
 // an open block is content, never a close.
 const CLOSE = /^ {0,3}(`{3,}|~{3,})\s*$/
 const closes = (line, open) => {
   const marker = CLOSE.exec(line)?.[1]
   return marker !== undefined && marker[0] === open[0] && marker.length >= open.length
+}
+
+// A complete (closed) ```dsh-ui card block is interactive UI rather than prose or raw code;
+// folding it at FOLD_AT (25 lines / 1500 chars) would strip its language tag and turn the
+// rendered card into a truncated JSON block in group chats. Unclosed/streaming/truncated
+// blocks still fold normally.
+function hasCompleteUiFence(text) {
+  if (typeof text !== 'string' || !text.includes('dsh-ui')) return false
+  const lines = text.split('\n')
+  let open = null
+  let isUi = false
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (open === null) {
+      const uiMatch = UI_FENCE_OPEN.exec(line)
+      if (uiMatch) { open = uiMatch[1]; isUi = true; continue }
+      const anyMatch = FENCE.exec(line)
+      if (anyMatch) { open = anyMatch[1]; isUi = false }
+    } else if (closes(line, open)) {
+      if (isUi) return true
+      open = null
+      isUi = false
+    }
+  }
+  return false
 }
 
 // Cuts `text` at `end` code units, backing up one when the last character is a
@@ -120,8 +146,11 @@ export function useFold(text, { limit = FOLD_AT, whole, live = false, markdown =
   const [open, setOpen] = useState(false)
   const [read, setRead] = useState()
   const cut = whole !== undefined && whole.length > text.length
+  const effectiveLimit = !cut && markdown && limit === FOLD_AT && text.length <= FOLD_HUGE.chars && hasCompleteUiFence(text)
+    ? FOLD_HUGE
+    : limit
   // A message kept only in part folds whatever the length of its start.
-  const view = useMemo(() => (live ? null : foldView(text, cut ? ALWAYS : limit, markdown)), [text, live, limit, markdown, cut])
+  const view = useMemo(() => (live ? null : foldView(text, cut ? ALWAYS : effectiveLimit, markdown)), [text, live, effectiveLimit, markdown, cut])
   if (view === null) return { shown: text, control: null, shownMentionRefs: mentionRefs }
   // Expansion and copying share the same full text, including attachment posts.
   const readWhole = async () => {

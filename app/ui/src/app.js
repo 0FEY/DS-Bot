@@ -31,7 +31,7 @@ import { WorkspacePaneBody, buildWorkspacePluginMenuItems, buildWorkspaceTabs } 
 import { ShortcutsDialog, matchGlobalShortcut, resolveActiveModal, setLiveShortcutContext } from './shortcuts.js'
 import { SidebarFooterActions, SidebarMainPanel, SidebarSlotRows, useSidebarPanel } from './sidebar-slots.js'
 import { SHORTCUT_BY_ID, isCommandAvailable, isShortcutRecording, shortcutsStore, visibleClassicSessions, visibleSidebarTargets } from '../../../ds-bot/src/client/shortcuts-model.js'
-import { RIGHT_PANE_TAB_SLOT, ShellOverlayHost, slots, useSlotEntries } from './slots.js'
+import { RIGHT_PANE_TAB_SLOT, SIDEBAR_SETTINGS_SLOT, ShellOverlayHost, slots, useSlotEntries } from './slots.js'
 export { ShellOverlayHost }
 import { createTeam } from './team.js'
 import { conversationTitleOf, useWindowTitle } from './window-title.js'
@@ -314,6 +314,71 @@ export function App() {
   useEffect(() => {
     if (sidebarPanelId !== null && !sidebarPanel) closeSidebarPanel()
   }, [sidebarPanelId, sidebarPanel, closeSidebarPanel])
+  const activePanelStoreRef = useRef(null)
+  if (activePanelStoreRef.current === null) {
+    const listeners = new Set()
+    let current = null
+    activePanelStoreRef.current = {
+      getSnapshot: () => current,
+      subscribe: (listener) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      set(next) {
+        if (current === next) return
+        current = next
+        for (const listener of listeners) {
+          try { listener() } catch { /* ignore */ }
+        }
+      },
+    }
+  }
+  useEffect(() => {
+    activePanelStoreRef.current?.set(sidebarPanel?.key ?? null)
+  }, [sidebarPanel?.key])
+  useEffect(() => {
+    const builtInSettingsPages = new Set([
+      'overview', 'general', 'appearance', 'shortcuts', 'models', 'local-agents',
+      'bot-models', 'deepseek-services', 'bots', 'groups', 'schedules', 'connectors',
+      'im', 'phone', 'api', 'computer', 'browser', 'web-search', 'capabilities',
+      'secrets', 'plugins', 'usage', 'privacy', 'feedback', 'about', 'account',
+      'engine-diagnostics',
+    ])
+    const openSettingsSection = (sectionId) => {
+      if (typeof sectionId !== 'string' || sectionId.trim() === '') {
+        actions.openSettings()
+        return
+      }
+      const target = sectionId.trim()
+      if (builtInSettingsPages.has(target)) actions.openSettings(target)
+      else actions.openSettings('dsh', target)
+    }
+    const disposeLayout = pluginRuntime.provide('layout', {
+      activePanel: activePanelStoreRef.current,
+      selectPanel: (id) => {
+        if (typeof id === 'string' && id.trim() !== '') setSidebarPanelId(id.trim())
+        else setSidebarPanelId(null)
+      },
+      closePanel: () => setSidebarPanelId(null),
+      toggleSidebar: () => actions.toggleSidebar?.(),
+    })
+    const disposeSettingsSlot = slots.register({
+      name: SIDEBAR_SETTINGS_SLOT,
+      id: 'ds-bot.sidebar-settings',
+      store: {
+        actions: {
+          open: openSettingsSection,
+          select: openSettingsSection,
+          openSection: openSettingsSection,
+          close: () => actions.closeSettings?.(),
+        },
+      },
+    }, () => null)
+    return () => {
+      disposeSettingsSlot()
+      disposeLayout()
+    }
+  }, [actions])
   const drawerOpenRef = useRef(drawerOpen)
   drawerOpenRef.current = drawerOpen
   const mobileMenuRef = useRef(null)

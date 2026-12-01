@@ -1,10 +1,16 @@
 // Loads and hot-reloads external desktop UI & theme plugins exposed by `dsbot-engine`
-// at `/api/ui-plugins/manifest` (local `<DSH_HOME>/ui-plugins/` folders and enabled
-// profile bundles declaring `dsBot.ui`).
+// at `/api/ui-plugins/manifest` (local `<DSH_HOME>/ui-plugins/` folders, enabled profile
+// bundles declaring `dsBot.ui`, and third-party DSH Web `dsh.client` plugins).
 import { useCallback, useSyncExternalStore } from 'react'
 import { pluginRuntime as defaultRuntime } from './plugin-runtime.js'
 
 const MANIFEST_URL = '/api/ui-plugins/manifest'
+
+let dshBridgePromise = null
+function loadDshBridge() {
+  dshBridgePromise ??= import('./dsh-client-bridge.js')
+  return dshBridgePromise
+}
 
 const state = {
   uiPluginsDir: null,
@@ -39,6 +45,9 @@ function descriptorSignature(desc, epoch) {
     source: desc.source,
     kind: desc.kind,
     url: desc.url ?? null,
+    assetsBase: desc.assetsBase ?? null,
+    clientDir: desc.clientDir ?? null,
+    packageName: desc.packageName ?? null,
     theme: desc.theme ?? null,
     pages: desc.pages ?? [],
     inject: desc.inject ?? [],
@@ -46,7 +55,7 @@ function descriptorSignature(desc, epoch) {
   })
 }
 
-function registerDescriptor(runtime, desc, epoch, importer) {
+function registerDescriptor(runtime, desc, epoch, importer, dshLoader) {
   const base = {
     id: desc.id,
     name: desc.name || desc.id,
@@ -61,6 +70,24 @@ function registerDescriptor(runtime, desc, epoch, importer) {
 
   if (typeof desc.error === 'string' && desc.error.trim() !== '') {
     return runtime.use({ ...base, initialError: desc.error.trim() })
+  }
+
+  if (desc.kind === 'dsh-client' && desc.url) {
+    const versionedUrl = epoch > 0
+      ? `${desc.url}${desc.url.includes('?') ? '&' : '?'}v=${epoch}`
+      : desc.url
+    return runtime.use({
+      ...base,
+      kind: 'dsh-client',
+      load: async ({ bust, attempt }) => {
+        const bridge = dshLoader ?? await loadDshBridge()
+        if (epoch > 0 || attempt > 0) {
+          bridge.invalidateDshClientPlugin?.(desc.packageName || desc.id)
+          bridge.invalidate?.(desc.packageName || desc.id)
+        }
+        return bridge.loadDshClientPlugin(desc, { url: bust(versionedUrl), runtime })
+      },
+    })
   }
 
   if (desc.url) {
@@ -100,6 +127,7 @@ function registerDescriptor(runtime, desc, epoch, importer) {
 export function syncExternalUiPlugins(runtime = defaultRuntime, {
   fetchImpl = globalThis.fetch,
   importer = defaultModuleImporter,
+  dshLoader = null,
   forceReload = false,
   onlyId = null,
 } = {}) {
@@ -148,7 +176,7 @@ export function syncExternalUiPlugins(runtime = defaultRuntime, {
           try { prev.dispose() } catch { /* ignore */ }
           mounted.delete(targetId)
         }
-        const dispose = registerDescriptor(runtime, match, nextEpoch, importer)
+        const dispose = registerDescriptor(runtime, match, nextEpoch, importer, dshLoader)
         mounted.set(targetId, { sig: descriptorSignature(match, nextEpoch), dispose })
         emitMeta()
         return metaSnapshot
@@ -168,7 +196,7 @@ export function syncExternalUiPlugins(runtime = defaultRuntime, {
           try { prev.dispose() } catch { /* ignore */ }
           mounted.delete(desc.id)
         }
-        const dispose = registerDescriptor(runtime, desc, epoch, importer)
+        const dispose = registerDescriptor(runtime, desc, epoch, importer, dshLoader)
         mounted.set(desc.id, { sig, dispose })
       }
       for (const [id, entry] of Array.from(mounted.entries())) {

@@ -382,6 +382,10 @@ button.dsb-sub-crumb:focus-visible{outline:2px solid var(--bt-accent);outline-of
 
 .dsb-slot-error,.dsb-session-error{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 0;padding:8px 12px;border-radius:12px;background:var(--bt-card);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bt-danger) 30%,transparent);color:var(--bt-ink-2);font-size:13px;line-height:18px;box-sizing:border-box}
 .dsb-session-error{margin:0 0 10px}
+.dsb-fence-seat{margin:8px 0;min-width:0;max-width:100%}
+.dsb-fence-seat:first-child{margin-top:0}
+.dsb-fence-seat:last-child{margin-bottom:0}
+.dsb-dsh-plugin-surface{color:var(--bt-ink);font-family:var(--bt-font,inherit);min-width:0}
 
 /* Composer "@" mention, "+ -> Reference a chat", and "/" slash command menu. */
 .dsb-cmenu{position:absolute;left:0;right:0;bottom:calc(100% + 8px);z-index:40;max-width:420px;max-height:280px;overflow-y:auto;display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:12px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line-2),var(--bt-dialog-shadow);box-sizing:border-box}

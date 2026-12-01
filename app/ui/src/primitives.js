@@ -12,6 +12,7 @@ import { FileRefChip, isInlineCodeFilePath, matchFileMention, parseLocalFileHref
 import { fileSizeText } from './image-cache.js'
 import { MarkdownImage, MarkdownImageSession, isLocalMarkdownImage } from './markdown-image.js'
 import { MathExpression, escapeCurrencyDollars, normalizeMathDelimiters, remarkCjkFriendlyStrong, remarkGuardCurrencyMath, serializeMathCopySelection } from './math-render.js'
+import { MarkdownFenceOutlet } from './slots.js'
 
 // Official DeepSeek Harness FishLogo geometry (@deepseek-ai/dsh-client-ui-primitives).
 export const FISH_LOGO_VIEWBOX = { width: 23.16, height: 17.04 }
@@ -253,9 +254,11 @@ function plainChildrenText(node) {
   return ''
 }
 
-function extractFenceMeta(children) {
+const MarkdownFenceContext = createContext({ streaming: false, sessionId: undefined })
+
+function extractFenceMeta(children, preNode) {
   const child = Array.isArray(children) ? children.find(isValidElement) : (isValidElement(children) ? children : null)
-  if (!child) return { className: '', rawLang: '', isMath: false, codeText: plainChildrenText(children) }
+  if (!child) return { className: '', rawLang: '', isMath: false, codeText: plainChildrenText(children), meta: undefined }
   const className = typeof child.props?.className === 'string' ? child.props.className : ''
   const classes = className.split(/\s+/).filter(Boolean)
   const langClass = classes.find(cls => cls.startsWith('language-')) ?? ''
@@ -263,43 +266,59 @@ function extractFenceMeta(children) {
   const isMath = classes.includes('math-display') || rawLang.toLowerCase() === 'math'
   const rawText = plainChildrenText(child.props?.children)
   const codeText = rawText.endsWith('\n') ? rawText.slice(0, -1) : rawText
-  return { className, rawLang, isMath, codeText }
+  const codeNode = preNode?.children?.find?.(node => node?.tagName === 'code') ?? preNode?.children?.[0]
+  const rawMeta = codeNode?.data?.meta ?? child.props?.node?.data?.meta
+  const meta = typeof rawMeta === 'string' && rawMeta !== '' ? rawMeta : undefined
+  return { className, rawLang, isMath, codeText, meta }
 }
 
-function CodeBlock({ children, labels, startLine }) {
+function CodeBlock({ children, labels, startLine, preNode }) {
   const [copied, setCopied] = useState(false)
   const block = useRef(null)
   const tailState = useContext(StreamingTailContext)
-  const { className, rawLang, isMath, codeText } = extractFenceMeta(children)
+  const fenceContext = useContext(MarkdownFenceContext)
+  const { className, rawLang, isMath, codeText, meta } = extractFenceMeta(children, preNode)
   const isUnclosedFence = tailState !== null && tailState.unclosedFenceLine !== null && startLine === tailState.unclosedFenceLine
   const isUnclosedMath = isMath && (isUnclosedFence || (tailState !== null && tailState.unclosedMathLine !== null && startLine === tailState.unclosedMathLine))
   const highlighted = useHighlightedCode(isMath || isUnclosedFence ? '' : codeText, isMath || isUnclosedFence ? '' : rawLang)
+  const langLabel = rawLang ? rawLang.trim().toLowerCase() : ''
 
+  let defaultBlock
   if (isMath) {
-    if (isUnclosedMath) {
-      return h('pre', { className: 'dsb-math-block dsb-math-fallback', 'data-math-display': '' }, h('code', null, codeText.trim()))
+    defaultBlock = isUnclosedMath
+      ? h('pre', { className: 'dsb-math-block dsb-math-fallback', 'data-math-display': '' }, h('code', null, codeText.trim()))
+      : h(MathExpression, { tex: codeText.trim(), display: true })
+  } else {
+    const copy = () => {
+      const text = codeText !== '' ? codeText : (block.current?.innerText ?? '')
+      void writeClipboard(text).then((ok) => {
+        if (!ok) return
+        setCopied(true)
+        setTimeout(() => setCopied(false), 1000)
+      })
     }
-    return h(MathExpression, { tex: codeText.trim(), display: true })
+    defaultBlock = h('div', { className: 'md-code', 'data-has-lang': langLabel ? '' : undefined },
+      h('div', { className: 'md-code-bar' },
+        langLabel ? h('span', { className: 'md-code-lang' }, langLabel) : null,
+        h('button', { type: 'button', className: 'md-copy', onClick: copy }, copied ? labels?.code?.copiedLabel : labels?.code?.copyLabel)),
+      h(InPreContext.Provider, { value: true },
+        h('pre', { ref: block },
+          highlighted !== null
+            ? h('code', { className: className ? `${className} hljs` : 'hljs' }, renderHighlightedBlock(highlighted))
+            : children)))
   }
 
-  const copy = () => {
-    const text = codeText !== '' ? codeText : (block.current?.innerText ?? '')
-    void writeClipboard(text).then((ok) => {
-      if (!ok) return
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1000)
+  if (langLabel !== '') {
+    return h(MarkdownFenceOutlet, {
+      lang: langLabel,
+      code: codeText,
+      streaming: Boolean(isUnclosedFence || fenceContext.streaming),
+      meta,
+      sessionId: fenceContext.sessionId,
+      fallback: defaultBlock,
     })
   }
-  const langLabel = rawLang ? rawLang.toLowerCase() : ''
-  return h('div', { className: 'md-code', 'data-has-lang': langLabel ? '' : undefined },
-    h('div', { className: 'md-code-bar' },
-      langLabel ? h('span', { className: 'md-code-lang' }, langLabel) : null,
-      h('button', { type: 'button', className: 'md-copy', onClick: copy }, copied ? labels?.code?.copiedLabel : labels?.code?.copyLabel)),
-    h(InPreContext.Provider, { value: true },
-      h('pre', { ref: block },
-        highlighted !== null
-          ? h('code', { className: className ? `${className} hljs` : 'hljs' }, renderHighlightedBlock(highlighted))
-          : children)))
+  return defaultBlock
 }
 
 function InlineCode({ className, children, onOpenFile, onRevealFolder, fileMentions, ...rest }) {
@@ -360,7 +379,7 @@ const elements = ({ labels, onOpenFile, onRevealFolder, fileMentions }) => ({
     }
     return h(InLinkContext.Provider, { value: true }, h('a', { ...props, target: '_blank', rel: 'noreferrer' }, children))
   },
-  pre: ({ node, children }) => h(CodeBlock, { labels, startLine: node?.position?.start?.line }, children),
+  pre: ({ node, children }) => h(CodeBlock, { labels, startLine: node?.position?.start?.line, preNode: node }, children),
   code: ({ node: _node, ...props }) => h(InlineCode, { ...props, onOpenFile, onRevealFolder, fileMentions }),
 })
 
@@ -424,9 +443,15 @@ const STREAM_SPLIT_MIN = 512
 const DESKTOP_SPLIT_OPTIONS = { allowDuplicateHeadings: true }
 
 // The class keeps the `_markdown` stem that the Bot views' styles give DSH's Markdown.
-export function MarkdownText({ text, labels, variant, streaming = false, onOpenFile, onRevealFolder, fileMentions }) {
+export function MarkdownText({ text, labels, variant, streaming = false, sessionId, onOpenFile, onRevealFolder, fileMentions }) {
   const linkFiles = typeof onOpenFile === 'function' || typeof onRevealFolder === 'function'
-  const workspaceImages = Boolean(useContext(MarkdownImageSession))
+  const imageSession = useContext(MarkdownImageSession)
+  const workspaceImages = Boolean(imageSession)
+  const resolvedSessionId = sessionId ?? (typeof imageSession === 'string' && imageSession !== '' ? imageSession : undefined)
+  const fenceContextValue = useMemo(
+    () => ({ streaming: Boolean(streaming), sessionId: resolvedSessionId }),
+    [streaming, resolvedSessionId],
+  )
   const remarkPlugins = linkFiles ? LINKED_PLUGINS : BASE_PLUGINS
   const urlTransform = workspaceImages
     ? (linkFiles ? linkedWorkspaceImageUrlTransform : workspaceImageUrlTransform)
@@ -522,13 +547,14 @@ export function MarkdownText({ text, labels, variant, streaming = false, onOpenF
       ? h(StaticMarkdownBlock, { key: tailKey, text: tailRaw, components, remarkPlugins, urlTransform })
       : h(Markdown, { remarkPlugins, components, urlTransform }, tailState.source))
 
-  return h('div', { className: variant === 'compact' ? 'md_markdown bt-md md-compact' : 'md_markdown bt-md', onCopy },
-    split
-      ? [
-        ...blocks.slice(0, -1).map((block, index) => h(StaticMarkdownBlock, { key: index, text: block, components, remarkPlugins, urlTransform })),
-        tailNode,
-      ]
-      : tailNode)
+  return h(MarkdownFenceContext.Provider, { value: fenceContextValue },
+    h('div', { className: variant === 'compact' ? 'md_markdown bt-md md-compact' : 'md_markdown bt-md', onCopy },
+      split
+        ? [
+          ...blocks.slice(0, -1).map((block, index) => h(StaticMarkdownBlock, { key: index, text: block, components, remarkPlugins, urlTransform })),
+          tailNode,
+        ]
+        : tailNode))
 }
 
 // Settings icons, drawn by DS Bot (ds-bot/src/client/icons.js). DSH's take a `size`.

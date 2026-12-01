@@ -566,4 +566,152 @@ describe('dsbot-engine UI static resource', () => {
       rmSync(pluginRoot, { recursive: true, force: true })
     }
   })
+
+  test('discoverUiPlugins discovers enabled third-party DSH Web dsh.client bundles, row sub-packages, and custom plugins with realpath confinement', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsb-dsh-client-discovery-'))
+    const profileDir = join(root, 'profile')
+    const bundleDirs = new Map()
+    const writePkg = (dir, pkg, files = {}) => {
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'package.json'), JSON.stringify(pkg, null, 2))
+      for (const [rel, content] of Object.entries(files)) {
+        const target = join(dir, rel)
+        mkdirSync(join(target, '..'), { recursive: true })
+        writeFileSync(target, content)
+      }
+    }
+    try {
+      // 1. Standard third-party DSH Web bundle (e.g. dsh-genui / @linxin666/dsh-ssh).
+      const sshDir = join(root, 'bundles', '@linxin666', 'dsh-ssh')
+      writePkg(sshDir, {
+        name: '@linxin666/dsh-ssh',
+        displayName: 'SSH Manager',
+        exports: { './client': './dist/client.js' },
+        dsh: { client: { platform: 'web', inject: ['slots', 'locale'], external: ['react'] } },
+      }, {
+        'dist/client.js': 'window.__ModuleLoader__.load({ id: "@linxin666/dsh-ssh", factory: () => ({ apply() {} }) });',
+        'dist/client.panel.js': 'window.__ModuleLoader__.load({ id: "@linxin666/dsh-ssh", chunk: "client.panel.js", factory: () => ({ ok: true }) });',
+        'assets/ssh.svg': '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+      })
+      bundleDirs.set('@linxin666/dsh-ssh', sshDir)
+
+      // 2. Umbrella bundle whose row references a sub-package with dsh.client.
+      const umbrellaDir = join(root, 'bundles', 'community-suite')
+      writePkg(umbrellaDir, { name: 'community-suite', version: '1.0.0' })
+      writePkg(join(umbrellaDir, 'node_modules', 'dsh-genui'), {
+        name: 'dsh-genui',
+        exports: { './client': { default: './lib/client.js' } },
+        dsh: { client: { platform: 'web' } },
+      }, {
+        'lib/client.js': 'window.__ModuleLoader__.load({ id: "dsh-genui", factory: () => ({ apply() {} }) });',
+      })
+      bundleDirs.set('community-suite', umbrellaDir)
+
+      // 3. Official @deepseek-ai/dsh-* bundle (must NEVER be discovered as third-party).
+      const officialDir = join(root, 'bundles', '@deepseek-ai', 'dsh-web-app')
+      writePkg(officialDir, {
+        name: '@deepseek-ai/dsh-web-app',
+        exports: { './client': './lib/client.js' },
+        dsh: { client: { platform: 'web' } },
+      }, { 'lib/client.js': '// official' })
+      bundleDirs.set('@deepseek-ai/dsh-web-app', officialDir)
+
+      // 4. Disabled third-party bundle (must be skipped).
+      const disabledDir = join(root, 'bundles', 'disabled-market')
+      writePkg(disabledDir, {
+        name: 'disabled-market',
+        exports: { './client': './client.js' },
+        dsh: { client: { platform: 'web' } },
+      }, { 'client.js': '// disabled' })
+      bundleDirs.set('disabled-market', disabledDir)
+
+      // 5. Custom local profile plugin (pm.listPlugins()) + failed custom plugin.
+      const customDir = join(root, 'custom-media-desk')
+      writePkg(customDir, {
+        name: 'dsh-media-desk',
+        exports: { './client': './dist/client.js' },
+        dsh: { client: { platform: 'web' } },
+      }, {
+        'index.js': 'export function apply() {}',
+        'dist/client.js': 'window.__ModuleLoader__.load({ id: "dsh-media-desk", factory: () => ({ apply() {} }) });',
+      })
+      const failedCustomDir = join(root, 'failed-custom')
+      writePkg(failedCustomDir, {
+        name: 'failed-custom-ui',
+        exports: { './client': './dist/client.js' },
+        dsh: { client: { platform: 'web' } },
+      }, { 'index.js': '', 'dist/client.js': '' })
+
+      // 6. Outside secret file + symlink escape check.
+      const outsideSecret = join(root, 'outside-secret.js')
+      writeFileSync(outsideSecret, 'SECRET')
+      symlinkSync(outsideSecret, join(sshDir, 'dist', 'escape.js'))
+
+      const snapshot = await discoverUiPlugins({
+        profileDir,
+        bundles: [
+          { name: '@linxin666/dsh-ssh', enabled: true, availability: 'profile', rows: [] },
+          {
+            name: 'community-suite',
+            enabled: true,
+            availability: 'profile',
+            rows: [{ rowId: 'row-genui', entryId: 'entry-genui', moduleName: 'dsh-genui', enabled: true }],
+          },
+          { name: '@deepseek-ai/dsh-web-app', enabled: true, availability: 'bundled', rows: [] },
+          { name: 'disabled-market', enabled: false, availability: 'profile', rows: [] },
+        ],
+        plugins: [
+          { id: 'entry-media', moduleName: join(customDir, 'index.js'), enabled: true, fiberPhase: 'active' },
+          { id: 'entry-failed', moduleName: join(failedCustomDir, 'index.js'), enabled: true, fiberPhase: 'failed' },
+          { id: 'entry-genui', moduleName: 'dsh-genui', enabled: true, fiberPhase: 'active' },
+        ],
+        resolveBundleDir: name => bundleDirs.get(name) ?? null,
+      })
+
+      assert.deepEqual(
+        snapshot.plugins.map(p => ({ id: p.id, kind: p.kind, packageName: p.packageName, clientDir: p.clientDir })),
+        [
+          { id: 'dsh:@linxin666/dsh-ssh', kind: 'dsh-client', packageName: '@linxin666/dsh-ssh', clientDir: 'dist' },
+          { id: 'dsh:dsh-genui', kind: 'dsh-client', packageName: 'dsh-genui', clientDir: 'lib' },
+          { id: 'dsh-custom:dsh-media-desk', kind: 'dsh-client', packageName: 'dsh-media-desk', clientDir: 'dist' },
+        ],
+      )
+
+      const authGate = request => (request.headers.get('cookie') === 'dsh=1' ? undefined : new Response('unauthorized', { status: 401 }))
+      const resource = createUiPluginsResource({
+        getSnapshot: async () => snapshot,
+        authorizeRequest: authGate,
+      })
+
+      const sshDesc = snapshot.plugins[0]
+      const clientRes = await resource(new Request(`http://127.0.0.1:4123${sshDesc.url}`, { headers: { cookie: 'dsh=1' } }))
+      assert.equal(clientRes.status, 200)
+      assert.match(await clientRes.text(), /__ModuleLoader__/)
+
+      const chunkRes = await resource(new Request(
+        `http://127.0.0.1:4123${sshDesc.assetsBase}dist/client.panel.js`,
+        { headers: { cookie: 'dsh=1' } },
+      ))
+      assert.equal(chunkRes.status, 200)
+      assert.match(await chunkRes.text(), /client\.panel\.js/)
+
+      const assetRes = await resource(new Request(
+        `http://127.0.0.1:4123${sshDesc.assetsBase}assets/ssh.svg`,
+        { headers: { cookie: 'dsh=1' } },
+      ))
+      assert.equal(assetRes.status, 200)
+      assert.equal(assetRes.headers.get('content-type'), 'image/svg+xml')
+
+      const escapeRes = await resource(new Request(
+        `http://127.0.0.1:4123${sshDesc.assetsBase}dist/escape.js`,
+        { headers: { cookie: 'dsh=1' } },
+      ))
+      assert.equal(escapeRes.status, 403, 'symlink escape out of third-party DSH plugin root must be refused')
+
+      const unauthRes = await resource(new Request(`http://127.0.0.1:4123${sshDesc.url}`))
+      assert.equal(unauthRes.status, 401, 'unauthenticated access to third-party DSH client bundle must be refused')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })

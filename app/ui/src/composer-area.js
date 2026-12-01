@@ -41,6 +41,7 @@ import {
   trackInFlightUrls,
 } from './failed-send-bar.js'
 import { DesktopQueueDock } from './queue-dock.js'
+import { CONVERSATION_INPUT_RIGHT_SLOT, SlotEntryView, slots, useSlotEntries } from './slots.js'
 import { SubagentReadOnlyBar } from './subagent-viewer.js'
 
 const STAGED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
@@ -1560,7 +1561,14 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       },
     }))
 
+  const inputRightEntries = useSlotEntries(slots, CONVERSATION_INPUT_RIGHT_SLOT)
   const trailingControls = h('div', { className: 'dsb-composer-trailing' },
+    inputRightEntries.map((entry, idx) => h(SlotEntryView, {
+      key: entry.id ?? entry.order ?? idx,
+      name: CONVERSATION_INPUT_RIGHT_SLOT,
+      entry,
+      owner: { sessionId, inputActions, disabled },
+    })),
     h(ComposerVoice, { sessionId, inputActions, actions, useUi, useRoster, voiceChat: !isAgentChat, disabled }),
     running && typeof onStop === 'function' ? h('button', {
       type: 'button',
