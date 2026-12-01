@@ -3207,6 +3207,63 @@ test('a group memory review whose backfill write fails keeps its place, and the 
   assert.deepEqual(JSON.parse(read('reviewed.json')), { 'group:r1': 80 })
 })
 
+async function startWithTransientGroupHistoryError(t, failures = 1) {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  mkdirSync(join(home, 'memory'))
+  writeFileSync(join(home, 'memory', 'reviewed.json'), JSON.stringify({ 'group:r1': 3 }))
+  const allLines = Array.from({ length: 80 }, (_, index) => {
+    const seq = index + 1
+    const time = 1_000_000 + seq * 1000
+    return seq % 2 === 1 ? { who: 'User', text: `User turn ${seq}`, seq, time } : { who: 'Coder', botId: 'b3', text: `Coder reply ${seq}`, seq, time }
+  })
+  const team = structuredClone(TEAM)
+  team.rooms.r1.seq = 80
+  team.rooms.r1.log = allLines.slice(-60)
+  writeFileSync(join(home, 'state.json'), JSON.stringify(team))
+  const runtime = start({
+    home, history: { r1: legacyGroupEvents(allLines) },
+    replies: [JSON.stringify({ changes: [] })],
+    config: { memoryReviewDelayMs: 0 },
+  })
+  t.after(() => runtime.stop())
+  await runtime.call('state', {})
+  const { sessionController } = runtime.ctx
+  const page = sessionController.page
+  sessionController.page = async (args, signal) => {
+    if (args.address.sessionId === 'r1' && failures > 0) {
+      failures -= 1
+      throw new Error('temporary history read failure')
+    }
+    return page(args, signal)
+  }
+  return runtime
+}
+
+test('a transient group history read error keeps the review cursor until the next review recovers the lines', async (t) => {
+  const { ctx, call, read, requests, warnings } = await startWithTransientGroupHistoryError(t)
+  ctx.emit('agent/status', { agent: { id: 'g3' }, status: 'idle' })
+  await reviewed(call)
+  assert.equal(requests.length, 0)
+  assert.deepEqual(JSON.parse(read('reviewed.json')), { 'group:r1': 3 })
+  assert.ok(warnings.some(line => line.includes('the log of group "Launch" could not be recovered') && line.includes('temporary history read failure')), warnings.join('\n'))
+  ctx.emit('agent/status', { agent: { id: 'g3' }, status: 'idle' })
+  await reviewed(call)
+  assert.equal(requests.length, 1)
+  assert.match(requests[0].messages[0].content[0].text, /\nUser: User turn 5\n/)
+  assert.deepEqual(JSON.parse(read('reviewed.json')), { 'group:r1': 80 })
+})
+
+test('read_group_chat asks to retry both a single message and a page after a transient group history read error', async (t) => {
+  const { tool } = await startWithTransientGroupHistoryError(t, 2)
+  const single = await tool('read_group_chat', { group: 'Launch', seq: 5 }, 'g3')
+  assert.match(single, /^Message 5 of "Launch" could not be recovered just now \(its Session history could not be read: temporary history read failure\)\. Try again later\.$/)
+  const pageArgs = { group: 'Launch', before_seq: 25 }
+  const page = await tool('read_group_chat', pageArgs, 'g3')
+  assert.match(page, /^Messages in "Launch" before #25 could not be recovered just now \(its Session history could not be read: temporary history read failure\)\. Try again later\.$/)
+  assert.match(await tool('read_group_chat', pageArgs, 'g3'), /#5 .*User turn 5/)
+  assert.match(await tool('read_group_chat', { group: 'Launch', seq: 5 }, 'g3'), /User turn 5/)
+})
+
 test('when a group Session is gone, an old pre-ledger gap warns instead of silently skipping', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
   mkdirSync(join(home, 'memory'), { recursive: true })

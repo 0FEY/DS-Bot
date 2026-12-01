@@ -549,8 +549,7 @@ export function install(rt) {
             partLines.unshift([{ gap: true }])
             continue
           }
-          rt.warn('ds-bot: the Session of group "%s" could not be read: %s', room.name, error?.message ?? error)
-          return
+          throw new Error(`its Session history could not be read: ${error?.message ?? error}`, { cause: error })
         }
       }
       const sessionLines = partLines.flat()
@@ -4918,7 +4917,11 @@ export function install(rt) {
         }
         let collected = collectBefore()
         if (collected.length <= ROOM_READ_MAX && before > 1) {
-          await backfillGroupLog(room.id, 0).catch(() => {})
+          try {
+            await backfillGroupLog(room.id, 0)
+          } catch (error) {
+            return `Messages in "${room.name}" before #${before} could not be recovered just now (${error?.message ?? error}). Try again later.`
+          }
           collected = collectBefore()
         }
         const hasMore = collected.length > ROOM_READ_MAX
