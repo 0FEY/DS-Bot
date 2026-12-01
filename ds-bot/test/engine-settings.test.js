@@ -443,7 +443,7 @@ test('Classic inactivity preview is off by default and filters out active, uncer
     },
   })
   installSchedules(rt)
-  rt.save = async () => { saves++ }
+  rt.save = async ({ commit }) => { saves++; commit() }
   rt.isTeamSession = id => id === 'team'
   rt.waitsForApproval = id => id === 'approval'
   rt.hasPendingApproval = id => id === 'descendant-approval'
@@ -501,6 +501,41 @@ test('Classic inactivity preview never treats persistence fallback creation time
   const result = await rt.channelCall('engine-inactive-sessions', {})
   assert.equal(result.ok, true, JSON.stringify(result))
   assert.deepEqual(result.value, { enabled: true, days: 7, sessions: [] })
+})
+
+test('Classic inactivity preview counts durable schedule deliveries even after tasks end or pause', async () => {
+  const day = 86_400_000
+  const now = Date.now()
+  const lastPromptAt = now - 40 * day
+  const yesterday = new Date(now - day).toISOString()
+  const earlier = now - 35 * day
+  const sessions = ['ended', 'paused', 'old-delivery', 'other-target', 'executing']
+  const delivery = (targetSessionId, deliveredAt) => ({
+    targetSessionId, deliveredAt, scheduledAt: deliveredAt, messageId: `delivery-${targetSessionId}`,
+  })
+  const target = sessionId => ({ kind: 'session', sessionId })
+  const { rt, state } = makeHarness({
+    agents: { a1: { id: 'a1', sessions } },
+    sessionController: { async list() { return { items: sessions.map(sessionId => ({
+      sessionId, updatedAt: lastPromptAt, projections: { values: { sessionListMetadata: { lastPromptAt } } },
+    })) } } },
+    services: { schedule: { async catalog() { return [
+      { status: 'ended', target: target('ended'), lastDelivery: delivery('ended', yesterday) },
+      { status: 'paused', target: target('other-target'), lastDelivery: delivery('paused', yesterday) },
+      { status: 'paused', target: target('old-delivery'), lastDelivery: delivery('old-delivery', new Date(earlier).toISOString()) },
+      { status: 'ended', target: target('old-delivery'), lastDelivery: delivery('old-delivery', new Date(now - 45 * day).toISOString()) },
+      { status: 'ended', target: target('executing'), executionActive: true },
+    ] } } },
+  })
+  installSchedules(rt)
+  state.prefs.classicInactivityDays = 30
+
+  const result = await rt.channelCall('engine-inactive-sessions', {})
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.deepEqual(result.value.sessions.map(({ id, updatedAt, inactiveDays }) => ({ id, updatedAt, inactiveDays })), [
+    { id: 'other-target', updatedAt: lastPromptAt, inactiveDays: 40 },
+    { id: 'old-delivery', updatedAt: earlier, inactiveDays: 35 },
+  ])
 })
 
 test('read-only windows can read engine settings but cannot mutate; phone and remote reject all engine-* endpoints', async () => {

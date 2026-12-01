@@ -736,17 +736,29 @@ export function install(rt) {
     }
   })
 
-  async function activeScheduleSessionIds() {
-    const ids = new Set()
+  async function scheduleSessionActivity() {
+    const blocked = new Set()
+    const lastDeliveryAt = new Map()
     if (service !== null) {
       for (const entry of await service.catalog()) {
-        if (entry.status !== 'active') continue
-        const id = sessionOf(entry)
-        if (id !== undefined) ids.add(id)
+        if (entry.status === 'active') {
+          const id = sessionOf(entry)
+          if (id !== undefined) blocked.add(id)
+        }
+        const receipt = entry.lastDelivery
+        const deliveredTo = receipt?.targetSessionId
+        if (entry.executionActive === true) {
+          const id = deliveredTo ?? sessionOf(entry)
+          if (id !== undefined) blocked.add(id)
+        }
+        if (deliveredTo !== undefined) {
+          const deliveredAt = Date.parse(receipt.deliveredAt)
+          if (deliveredAt > (lastDeliveryAt.get(deliveredTo) ?? 0)) lastDeliveryAt.set(deliveredTo, deliveredAt)
+        }
       }
     }
-    return ids
+    return { blocked, lastDeliveryAt }
   }
 
-  Object.assign(rt, { scheduleEndpoint: (endpoint, body, meta) => endpoints[endpoint](body ?? {}, meta ?? {}), moveSchedules, schedulesPending, activeScheduleSessionIds })
+  Object.assign(rt, { scheduleEndpoint: (endpoint, body, meta) => endpoints[endpoint](body ?? {}, meta ?? {}), moveSchedules, schedulesPending, scheduleSessionActivity })
 }

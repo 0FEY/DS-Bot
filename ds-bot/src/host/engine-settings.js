@@ -1342,10 +1342,25 @@ export function install(rt) {
         writeCheck()
         await rt.load()
         const { days } = body
-        if (days === null) delete state.prefs.classicInactivityDays
-        else if (INACTIVITY_DAYS.has(days)) state.prefs.classicInactivityDays = days
-        else throw invalid('Classic inactivity preview must be Off, 7, 30, or 90 days')
-        await rt.save()
+        if (days !== null && !INACTIVITY_DAYS.has(days)) throw invalid('Classic inactivity preview must be Off, 7, 30, or 90 days')
+        const commit = () => {
+          if (days === null) delete state.prefs.classicInactivityDays
+          else state.prefs.classicInactivityDays = days
+        }
+        await rt.save({
+          required: true,
+          stage: () => {
+            const prefs = state.prefs
+            const hadValue = Object.hasOwn(prefs, 'classicInactivityDays')
+            const previous = prefs.classicInactivityDays
+            commit()
+            return () => {
+              if (hadValue) prefs.classicInactivityDays = previous
+              else delete prefs.classicInactivityDays
+            }
+          },
+          commit,
+        })
         return { enabled: days !== null, days }
       }
       case 'inactive-sessions': {
@@ -1356,7 +1371,7 @@ export function install(rt) {
         if (classicSessionIds().size === 0 || rt.schedulesPending?.() === true) return result
         const [byId, scheduled] = await Promise.all([
           passiveSessionMap(signal),
-          rt.activeScheduleSessionIds?.(),
+          rt.scheduleSessionActivity?.(),
         ])
         if (rt.schedulesPending?.() === true) return result
         const archived = new Set(archivedIds())
@@ -1364,14 +1379,15 @@ export function install(rt) {
         const now = Date.now()
         for (const id of classicSessionIds()) {
           const meta = byId.get(id)
-          if (meta?.activityAt === undefined || now - meta.activityAt <= days * DAY_MS
-            || meta.running || meta.blank || meta.subagent || meta.awaitingInput
-            || ownedByTeam(id) || archived.has(id) || scheduled?.has(id) || hasBlockedWork(id)) continue
+          if (meta?.activityAt === undefined || meta.running || meta.blank || meta.subagent || meta.awaitingInput) continue
+          const updatedAt = Math.max(meta.activityAt, scheduled?.lastDeliveryAt.get(id) ?? 0)
+          if (now - updatedAt <= days * DAY_MS || ownedByTeam(id) || archived.has(id)
+            || scheduled?.blocked.has(id) || hasBlockedWork(id)) continue
           result.sessions.push({
             id,
             title: meta.title,
-            updatedAt: meta.activityAt,
-            inactiveDays: Math.floor((now - meta.activityAt) / DAY_MS),
+            updatedAt,
+            inactiveDays: Math.floor((now - updatedAt) / DAY_MS),
             ...(workspaces.has(id) ? { workspaceId: workspaces.get(id) } : {}),
             ...(meta.cwd ? { cwd: meta.cwd } : {}),
           })
