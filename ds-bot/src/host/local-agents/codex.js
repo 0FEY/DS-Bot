@@ -60,6 +60,7 @@ export class CodexEngine {
 
   async startPeer({ probe, bin }) {
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
+    this.bin = bin
     const child = spawnAgent(bin, this.engine.args ?? [], {
       env: (probe ? probeEnv : cleanEnv)(this.engine.env ?? {}),
       stdio: ['pipe', 'pipe', 'inherit'],

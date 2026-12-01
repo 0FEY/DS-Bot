@@ -14,7 +14,7 @@ import { CodexEngine, unwrapShellCommand } from '../src/host/local-agents/codex.
 import { JsonRpcPeer, wireProcess } from '../src/host/local-agents/jsonrpc.js'
 import { ClaudeEngine } from '../src/host/local-agents/claude.js'
 import { LoopbackMcp, flattenSchema } from '../src/host/local-agents/mcp.js'
-import { cleanEnv } from '../src/host/local-agents/discover.js'
+import { cleanEnv, refreshSearchDirs } from '../src/host/local-agents/discover.js'
 import { ENGINES, validateCustom, isLocalAgentRoute, cliMode, acpMode, sortEfforts, isMetaToolCall, localTeamCall } from '../src/host/local-agents/engines.js'
 import { install as installLocalAgents } from '../src/host/local-agents/index.js'
 import { AGENT_BADGES, agentAvatar, badgeOf, isLocalRoute } from '../src/client/agent-routes.js'
@@ -3955,6 +3955,23 @@ test('AcpEngine cwdPerProcess retires workers when concurrent opens fail after f
   const childC = [...children].find(child => !beforeC.has(child))
   assert.ok(childC)
   await waitExited(childC)
+})
+
+test('desktop CLI sign-in errors include the executable used by each running engine', { skip: process.platform !== 'win32' }, async (t) => {
+  // The test engines start the fake CLI scripts with Node.
+  await refreshSearchDirs({ force: true, scanBundled: () => ({ claude: process.execPath, codex: process.execPath }) })
+  t.after(() => refreshSearchDirs({ force: true, scanBundled: () => ({}) }))
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  for (const [provider, driver, suffix] of [['local-claude-code', ClaudeEngine, ''], ['local-codex-cli', CodexEngine, ' login']]) {
+    t.mock.method(driver.prototype, 'prompt', () => { throw new Error('Login required') })
+    const command = `& '${process.execPath.replaceAll("'", "''")}'${suffix}`
+    await assert.rejects(collect(adapter.stream(options(provider, [user('m1', 'hello')], { provider }))), err => {
+      assert.equal(err.code, 'LOCAL_AGENT_SIGNIN')
+      assert.ok(err.message.includes(`Sign in with: ${command}.`), err.message)
+      return true
+    })
+  }
 })
 
 test('Claude reports a local agent exit when closed during executable discovery', async () => {

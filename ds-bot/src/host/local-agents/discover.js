@@ -354,6 +354,10 @@ let found = { at: 0, dirs: [], bundled: {} }
 let looking
 let lookingForced
 
+export function isBundledExecutable(command, path) {
+  return typeof path === 'string' && Object.hasOwn(found.bundled, command) && found.bundled[command] === path
+}
+
 export function refreshSearchDirs({ force = false, platform = process.platform, scanBundled = windowsBundledClis } = {}) {
   const windows = platform === 'win32'
   if (!(windows && force) && Date.now() - found.at < 60_000) return Promise.resolve()

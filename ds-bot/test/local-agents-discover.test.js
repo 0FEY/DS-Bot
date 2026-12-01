@@ -106,6 +106,26 @@ test('launches waiting on a stale background scan share a fresh Windows bundle s
   assert.equal(scans, 2)
 })
 
+test('Windows sign-in commands quote discovered desktop executables inside and outside profiles', async (t) => {
+  const platform = 'win32'
+  const scan = bundled => refreshSearchDirs({ platform, force: true, scanBundled: () => bundled })
+  t.after(() => scan({}))
+  const bundled = { claude: "D:\\Team's Tools\\claude.exe", codex: "D:\\Team's Tools\\codex.exe" }
+  await scan(bundled)
+  for (const route of ['local-claude-code', 'local-codex-cli']) {
+    const spec = ENGINES[route]
+    const path = bundled[spec.command]
+    const expected = `& 'D:\\Team''s Tools\\${spec.command}.exe'${spec.command === 'codex' ? ' login' : ''}`
+    assert.equal(signInFor(spec, path, { platform }), expected)
+    const profile = { ...spec, profile: true, profileDir: 'D:\\Profiles\\Work', profileEnvKey: spec.profileEnv }
+    assert.ok(signInFor(profile, path, { platform }).includes(`try { ${expected} } finally`))
+    assert.equal(signInFor(spec, 'D:\\User\\' + spec.command + '.exe', { platform }), spec.signIn)
+  }
+  const unsafe = 'D:\\Bad\nPath\\claude.exe'
+  await scan({ claude: unsafe })
+  assert.equal(signInFor(ENGINES['local-claude-code'], unsafe, { platform }), undefined)
+})
+
 test('Windows pi-acp resolves standalone Pi through PATH and PATHEXT (#1795)', () => {
   const exe = 'F:\\Pi\\pi.exe'
   const env = { Path: 'C:\\empty;F:\\Pi', PATHEXT: '.COM;.EXE;.BAT;.CMD' }
