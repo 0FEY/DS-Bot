@@ -968,6 +968,20 @@ test('new-part after an input-content block keeps old history and waits for new 
 
   const queued = { id: 'parked', content: [{ type: 'text', text: 'Input queued before recovery' }], source: { kind: 'user' } }
   old.inbox.nextTurn.push(queued)
+  const apiText = 'API input queued before recovery'
+  const prompt = h.ctx.sessionController.prompt
+  h.ctx.sessionController.prompt = async request => {
+    if (request.content[0]?.text !== apiText) return prompt(request)
+    old.inbox.nextTurn.push({ id: 'parked-api', content: request.content, source: { kind: 'user', rpcId: request.requestId } })
+  }
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'Caller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const { runId, status } = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: apiText, wait: 0 }),
+  }).then(response => response.json())
+  assert.equal(status, 'queued')
+  const parked = [...old.inbox.nextTurn]
   const moveSchedules = h.rt.moveSchedules
   const schedulesPending = h.rt.schedulesPending
   h.rt.schedulesPending = () => true
@@ -987,7 +1001,10 @@ test('new-part after an input-content block keeps old history and waits for new 
   assert.match(JSON.stringify(earlier.value.items), /Blocked historical message/)
   assert.equal(bot.segments[0].note, 'Do not carry this prior summary')
   assert.equal(bot.segments.at(-1).note, undefined)
-  assert.deepEqual(old.inbox.nextTurn, [queued])
+  const run = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(response => response.json())
+  assert.equal(run.status, 'stopped')
+  assert.equal(run.error.code, 'api/stopped')
+  assert.deepEqual(old.inbox.nextTurn, parked)
   assert.deepEqual(h.agents.get(freshId).followups, [])
   assert.deepEqual(h.ensureSession(freshId).events, [])
   assert.deepEqual(h.prompted.map(prompt => prompt.sessionId), [oldId])

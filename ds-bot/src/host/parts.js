@@ -3855,6 +3855,7 @@ export function install(rt) {
       autoSwitchChains.delete(agent.id)
     }
     if (job.contentBlocked) {
+      rt.stopBlockedPartRuns?.([...agent.inbox.nextStep, ...agent.inbox.nextTurn, ...job.carry])
       ctx.logger.info('ds-bot: %s started a clean part after a provider content block', name)
       return
     }
