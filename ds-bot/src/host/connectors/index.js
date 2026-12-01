@@ -224,9 +224,25 @@ export function install(rt) {
     return current
   }
 
-  const unmount = (id, { invalidate = true } = {}) => {
-    // The epoch is eager: a refresh writing under the old connection must lose
-    // at once, even while teardown itself waits its turn in the mutation queue.
+  const updateCredentials = (id, task) => {
+    // The eager bump invalidates any in-flight refresh right away; the terminal
+    // bump in finally closes the gap where a refresh started after the eager
+    // bump paired the new epoch with pre-mutation credentials, even if the
+    // mutation throws partway through.
+    bumpEpoch(id)
+    return mutateConnector(id, async () => {
+      try {
+        return await task()
+      } finally {
+        bumpEpoch(id)
+      }
+    })
+  }
+
+  const unmount = (id, { invalidate = false } = {}) => {
+    // Only credential loss or replacement invalidates an in-flight OAuth
+    // refresh; mount-only restarts keep credentials and must not discard
+    // rotated tokens.
     if (invalidate) bumpEpoch(id)
     return mutateConnector(id, async () => {
       const mount = mounts.get(id)
@@ -243,10 +259,7 @@ export function install(rt) {
   async function mountOne(id) {
     const fp = await fingerprint(id)
     if (mounts.get(id)?.fp === fp) return
-    // The first mount's internal clean-up is a no-op, not a connection boundary:
-    // treating it as one would discard every refresh started before start-up
-    // reconciliation finished.
-    await unmount(id, { invalidate: mounts.has(id) })
+    await unmount(id)
     statuses.set(id, { state: 'connecting' })
     try {
       const plugin = await loadMcpPlugin()
@@ -296,10 +309,11 @@ export function install(rt) {
     }
   }
 
-  async function reconcile() {
+  async function reconcile(force = false) {
     await resolveConnectorSecrets()
     for (const id of mounts.keys()) {
-      if (!hasCredential(id)) await unmount(id)
+      const missing = !hasCredential(id)
+      if (force || missing) await unmount(id, { invalidate: missing })
     }
     for (const entry of entries()) {
       if (entry.id === 'mail' || !hasCredential(entry.id)) continue
@@ -310,10 +324,7 @@ export function install(rt) {
     queue = queue.then(work).catch(error => rt.warn('ds-bot: connectors: %s', reason(error)))
     return queue
   }
-  const sync = (force = false) => enqueue(async () => {
-    if (force) { for (const id of mounts.keys()) await unmount(id) }
-    await reconcile()
-  })
+  const sync = (force = false) => enqueue(() => reconcile(force))
 
   async function restartMount(id) {
     await unmount(id)
@@ -349,31 +360,16 @@ export function install(rt) {
 
   // --- OAuth sign-in ----------------------------------------------------
 
-  const finishTokens = (id, entry, tokens) => {
-    // A completed sign-in is a new connection generation: any refresh whose
-    // network half started under the old one must lose before its write-back.
-    bumpEpoch(id)
-    return mutateConnector(id, async () => {
-      try {
-        await writeSecret(tokenSecretOf(id), tokens.access_token, `${entry.name} connector`)
-        if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
-          await writeSecret(refreshSecretOf(id), tokens.refresh_token, `${entry.name} connector`).catch(() => {})
-        }
-        const account = await readAccount(id, entry, tokens.access_token).catch(() => undefined)
-        await saveState(id, { account, connectedAt: Date.now(), tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined })
-      } finally {
-        // The terminal epoch advance is what makes the eager advance sufficient:
-        // a refresh may have started in the gap between them and paired the eager
-        // epoch with pre-mutation credentials. Only this second advance makes its
-        // captured epoch strictly older than the post-mutation epoch, so its
-        // write-back is discarded instead of overwriting the fresh connection.
-        // It must land even when the writes or the state persistence above throw:
-        // the terminal advance is exactly what stops the queued stale refresh
-        // whose overwrite is the one thing a failed mutation cannot roll back.
-        bumpEpoch(id)
-      }
-    })
-  }
+  const finishTokens = (id, entry, tokens) => updateCredentials(id, async () => {
+    await writeSecret(tokenSecretOf(id), tokens.access_token, `${entry.name} connector`)
+    if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
+      await writeSecret(refreshSecretOf(id), tokens.refresh_token, `${entry.name} connector`).catch(() => {})
+    } else if (await keptSecret(refreshSecretOf(id))) {
+      await rt.secretEndpoint('secret-delete', { name: refreshSecretOf(id) }).catch(() => {})
+    }
+    const account = await readAccount(id, entry, tokens.access_token).catch(() => undefined)
+    await saveState(id, { account, connectedAt: Date.now(), tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined })
+  })
 
   async function readAccount(id, entry, token) {
     if (entry.whoami === undefined) return undefined
@@ -456,11 +452,11 @@ export function install(rt) {
     pendings.set(id, { ...rest, listener, fixed, redirectUri })
     try {
       const saved = state.connectors?.[id]
-      const persist = async (client) => {
-        const { clientSecret, ...rest } = client
+      const persist = (client) => updateCredentials(id, async () => {
+        const { clientSecret, ...clientRest } = client
         if (clientSecret !== undefined) await writeSecret(clientSecretOf(id), clientSecret, `${entry.name} connector`)
-        await saveState(id, { client: rest })
-      }
+        await saveState(id, { client: clientRest })
+      })
       const resolved = await oauth.resolveClient(entry, pending.discovery, redirectUri, fixed, saved?.client ? { ...saved.client, clientSecret: rt.secretValue(clientSecretOf(id)) } : undefined, { persist })
       if (stopped) {
         await endPending(id)
@@ -474,7 +470,7 @@ export function install(rt) {
         return
       }
       // Refresh needs to know which client signed in; DCR already persisted its result.
-      if (resolved.via !== 'dcr') await saveState(id, { client: { via: resolved.via, clientId: resolved.clientInformation.client_id } })
+      if (resolved.via !== 'dcr') await updateCredentials(id, () => saveState(id, { client: { via: resolved.via, clientId: resolved.clientInformation.client_id } }))
       const stateParam = randomBytes(16).toString('base64url')
       const { url, codeVerifier } = await oauth.beginBrowser(pending.discovery, resolved.clientInformation, redirectUri, { state: stateParam })
       if (stopped) {
@@ -569,8 +565,7 @@ export function install(rt) {
       const discovery = await oauth.discover(remote)
       if (stopped) return
       if (discovery.metadata === undefined) throw new Error('This service does not publish OAuth sign-in metadata')
-      state.connectors = { ...(state.connectors ?? {}), [id]: { ...state.connectors?.[id], oauth: { authorizationServerUrl: discovery.authorizationServerUrl, resource: discovery.resource, scope: discovery.scope } } }
-      await rt.save()
+      await updateCredentials(id, () => saveState(id, { oauth: { authorizationServerUrl: discovery.authorizationServerUrl, resource: discovery.resource, scope: discovery.scope } }))
       if (stopped) return
       await startBrowserFlow(id, entry, { discovery })
     } catch (error) {
@@ -596,11 +591,15 @@ export function install(rt) {
         rt.warn('ds-bot: connector %s token refresh failed (client: %s; missing refresh token or OAuth metadata)', id, path)
         return false
       }
+      // A credential mutation while the token request is in flight must make
+      // the whole refresh stale before any rotated credential is written back.
+      const epoch = epochOf(id)
       try {
-        // A disconnect/unmount while the token request is in flight must make
-        // the whole refresh stale before any rotated credential is written back.
-        const epoch = epochOf(id)
         const discovery = await oauth.rediscover(saved.oauth)
+        if (epochOf(id) !== epoch) {
+          rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was in flight', id)
+          return false
+        }
         // Refresh with the client that signed in: catalog → the current catalog id,
         // CIMD → the published document id, DCR/manual → the stored id (+ secret).
         // Rows signed in before clients were persisted have no `client`: fall back to
@@ -644,26 +643,40 @@ export function install(rt) {
           rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was being written', id)
           return true
         }
-        return mutateConnector(id, async () => {
-          if (await stale()) return false
-          await writeRotated(tokenSecretOf(id), tokens.access_token)
-          written.push([tokenSecretOf(id), tokens.access_token])
-          if (await stale()) return false
-          if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '' && tokens.refresh_token !== refresh) {
-            // Rotation: the old refresh token stays if this write fails.
-            await writeRotated(refreshSecretOf(id), tokens.refresh_token).catch(() => {})
-            if (rt.secretValue(refreshSecretOf(id)) === tokens.refresh_token) written.push([refreshSecretOf(id), tokens.refresh_token])
+        return await mutateConnector(id, async () => {
+          try {
+            if (await stale()) return false
+            await writeRotated(tokenSecretOf(id), tokens.access_token)
+            written.push([tokenSecretOf(id), tokens.access_token])
+            if (await stale()) return false
+            if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '' && tokens.refresh_token !== refresh) {
+              // Rotation: the old refresh token stays if this write fails.
+              await writeRotated(refreshSecretOf(id), tokens.refresh_token).catch(() => {})
+              if (rt.secretValue(refreshSecretOf(id)) === tokens.refresh_token) written.push([refreshSecretOf(id), tokens.refresh_token])
+            }
+            if (await stale()) return false
+            await saveState(id, {
+              client: { ...saved.client, via: clientVia, clientId },
+              tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined,
+            })
+            if (await stale()) return false
+            statuses.delete(id)
+            rt.warn('ds-bot: connector %s token refresh succeeded (client: %s)', id, path)
+            return true
+          } catch (error) {
+            if (epochOf(id) !== epoch) {
+              await revertWritten()
+              rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was being written', id)
+              return false
+            }
+            throw error
           }
-          if (await stale()) return false
-          await saveState(id, {
-            client: { ...saved.client, via: clientVia, clientId },
-            tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined,
-          })
-          statuses.delete(id)
-          rt.warn('ds-bot: connector %s token refresh succeeded (client: %s)', id, path)
-          return true
         })
       } catch (error) {
+        if (epochOf(id) !== epoch) {
+          rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was in flight', id)
+          return false
+        }
         if (oauth.invalidGrant(error)) statuses.set(id, { state: 'needs-sign-in', error: 'Sign in again' })
         else statuses.set(id, { state: 'error', error: reason(error) })
         rt.warn('ds-bot: connector %s token refresh failed (client: %s; %s)', id, path, oauth.invalidGrant(error) ? 'invalid_grant' : 'refresh error')
@@ -985,18 +998,14 @@ export function install(rt) {
         let account
         if (entry.id === 'github') account = (await signIn(rawToken, { api: options.api })).login
         else if (entry.whoami !== undefined) account = await readAccount(entry.id, entry, rawToken)
-        bumpEpoch(entry.id)
-        await mutateConnector(entry.id, async () => {
-          try {
-            await writeSecret(tokenSecretOf(entry.id), rawToken, `${entry.name} connector`)
-            await saveState(entry.id, { account, ...(entry.id === 'github' ? { login: account } : {}), connectedAt: Date.now() })
-          } finally {
-            // The terminal advance belongs to the mutation, not to its success:
-            // a state persistence failure after the token was written must still
-            // move the epoch, or a refresh queued behind it overwrites the token
-            // the user just pasted with the rotation of the old credential.
-            bumpEpoch(entry.id)
+        await updateCredentials(entry.id, async () => {
+          await writeSecret(tokenSecretOf(entry.id), rawToken, `${entry.name} connector`)
+          // A pasted static token replaces any prior OAuth grant; drop stale
+          // refresh credentials so a later 401 cannot overwrite it with an old account.
+          if (await keptSecret(refreshSecretOf(entry.id))) {
+            await rt.secretEndpoint('secret-delete', { name: refreshSecretOf(entry.id) }).catch(() => {})
           }
+          await saveState(entry.id, { account, ...(entry.id === 'github' ? { login: account } : {}), connectedAt: Date.now(), oauth: undefined, tokenExpiresAt: undefined })
         })
         await sync()
         return connectorsView()
@@ -1007,26 +1016,14 @@ export function install(rt) {
     },
     async 'connector-disconnect'(body) {
       const entry = known(body.id)
-      bumpEpoch(entry.id)
-      await mutateConnector(entry.id, async () => {
-        try {
-          await endPending(entry.id)
-          await dropSecrets(entry.id)
-          if (state.connectors?.[entry.id] !== undefined) {
-            delete state.connectors[entry.id]
-            await rt.save()
-          }
-          gateways.gw?.forget(entry.id)
-        } finally {
-          // A refresh that started in the gap since the eager advance paired the
-          // new epoch with the credentials this mutation just deleted. The epoch
-          // must move again after the deletion, or its write-back passes the
-          // staleness check and resurrects the dropped credentials. That holds
-          // even when the state save above throws: a half-done deletion still
-          // dropped secrets, and the terminal advance is the only thing that
-          // keeps the queued stale write-back from overwriting what survived.
-          bumpEpoch(entry.id)
+      await updateCredentials(entry.id, async () => {
+        await endPending(entry.id)
+        await dropSecrets(entry.id)
+        if (state.connectors?.[entry.id] !== undefined) {
+          delete state.connectors[entry.id]
+          await rt.save()
         }
+        gateways.gw?.forget(entry.id)
       })
       await sync()
       return connectorsView()
@@ -1069,8 +1066,10 @@ export function install(rt) {
       const secretRefInput = typeof body.secretRef === 'string' ? body.secretRef.trim() : typeof body.clientSecretRef === 'string' ? body.clientSecretRef.trim() : ''
       const rawClientSecret = typeof body.clientSecret === 'string' && body.clientSecret.trim() !== '' ? body.clientSecret.trim() : undefined
       if (secretRefInput !== '' || (rawClientSecret !== undefined && matchSecretRefs(rawClientSecret).length > 0)) throw new Error(HTTP_SECRET_REF_ERROR)
-      if (rawClientSecret !== undefined) await writeSecret(clientSecretOf(entry.id), rawClientSecret, `${entry.name} connector`)
-      await saveState(entry.id, { client: { via: 'manual', clientId } })
+      await updateCredentials(entry.id, async () => {
+        if (rawClientSecret !== undefined) await writeSecret(clientSecretOf(entry.id), rawClientSecret, `${entry.name} connector`)
+        await saveState(entry.id, { client: { via: 'manual', clientId } })
+      })
       const pending = pendings.get(entry.id)
       if (pending !== undefined && pending.discovery !== undefined) {
         await startBrowserFlow(entry.id, entry, pending)
