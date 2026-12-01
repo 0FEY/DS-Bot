@@ -897,6 +897,28 @@ test('other Bots cannot read, write or search what a private Bot keeps', async (
   }
 })
 
+test('other Bots cannot read the transfer journal of the shared team data root', async (t) => {
+  const { run, home, project, stop } = await start()
+  t.after(stop)
+  const posix = path => path.replace(/\\/g, '/')
+  // `<home>/transfer-wal/` holds plaintext user prompts in transit between foreground
+  // and background sessions, so it is fenced exactly like state.json and task-reports.
+  for (const [name, args] of [
+    ['read', { file_path: join(home, 'transfer-wal', 'entry.json') }],
+    ['read', { file_path: join(home, 'transfer-wal') }],
+    ['write', { file_path: join(home, 'transfer-wal', 'forged.json'), content: '{}' }],
+    ['glob', { pattern: '**/*', path: join(home, 'transfer-wal') }],
+    ['bash', { command: `cat ${posix(join(home, 'transfer-wal', 'entry.json'))}` }],
+    ['bash', { command: 'ls', workdir: join(home, 'transfer-wal') }],
+  ]) {
+    const result = await run(name, args, 'b')
+    assert.equal(result.ran, false, `${name} ${JSON.stringify(args)}`)
+    assert.match(result.error, CLOSED)
+  }
+  // The team workspace itself stays open.
+  assert.deepEqual(await run('bash', { command: 'ls', workdir: project }, 'b'), { ran: true })
+})
+
 test('bundled skill references stay readable under a data root with a private Bot present', async (t) => {
   const { rt, run, home, stop } = await start()
   t.after(stop)

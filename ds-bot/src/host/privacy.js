@@ -631,6 +631,7 @@ export function install(rt) {
     join(rt.home, 'api-endpoint.json'),
     join(rt.home, 'api-uploads'),
     join(rt.home, 'task-reports'),
+    join(rt.home, 'transfer-wal'),
     join(rt.home, 'memory', 'journal.jsonl'),
     join(rt.home, 'memory', 'journal.torn'),
     join(rt.home, 'memory', 'pending.json'),
