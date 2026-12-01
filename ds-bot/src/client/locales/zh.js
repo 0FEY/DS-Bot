@@ -2458,6 +2458,7 @@ export const ZH = {
   "Agent presets": "Agent 预设",
   "Agent presets are not available on this host.": "当前宿主不支持 Agent 预设。",
   "Archived sessions": "已归档会话",
+  "Classic inactivity preview timed out": "经典会话闲置预览超时",
   "Inactive Classic sessions": "闲置的经典会话",
   "Preview after": "预览门槛",
   "Nothing is archived automatically.": "不会自动归档任何会话。",

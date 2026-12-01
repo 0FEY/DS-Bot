@@ -75,6 +75,7 @@ for (let i = 0; i < HANS.length; i++) CHAR_MAP.set(HANS[i], HANT[i])
 const DICT_OVERRIDES = {
   // "撤销" means Undo (復原) in edit history, but Revoke (撤銷) for permissions.
   Revoke: '撤銷',
+  'Preview after': '預覽門檻',
   "View quota": "查看額度",
   "Hide quota": "收合額度",
   "Checking quota…": "正在查詢額度…",

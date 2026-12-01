@@ -2630,6 +2630,7 @@ export const JA = {
   "Agent presets": "エージェントプリセット",
   "Agent presets are not available on this host.": "このホストではエージェントプリセットを利用できません。",
   "Archived sessions": "アーカイブ済みセッション",
+  "Classic inactivity preview timed out": "非アクティブなクラシックセッションのプレビューがタイムアウトしました",
   "Inactive Classic sessions": "非アクティブなクラシックセッション",
   "Preview after": "表示するまでの期間",
   "Nothing is archived automatically.": "セッションは自動でアーカイブされません。",

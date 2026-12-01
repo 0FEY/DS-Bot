@@ -2664,6 +2664,7 @@ export const DE = {
   "Agent presets": "Agent-Voreinstellungen",
   "Agent presets are not available on this host.": "Agent-Voreinstellungen sind auf diesem Host nicht verfügbar.",
   "Archived sessions": "Archivierte Sitzungen",
+  "Classic inactivity preview timed out": "Zeitüberschreitung bei der Vorschau inaktiver klassischer Sitzungen",
   "Inactive Classic sessions": "Inaktive klassische Sitzungen",
   "Preview after": "Anzeigen nach",
   "Nothing is archived automatically.": "Es wird nichts automatisch archiviert.",

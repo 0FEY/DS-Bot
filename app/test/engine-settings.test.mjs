@@ -755,6 +755,47 @@ test('ArchivedSessionsPage previews inactive Classic sessions and opens candidat
   ])
 })
 
+test('ArchivedSessionsPage clears stale candidates on timeout and retries without writing', async () => {
+  let days = 7
+  let timedOut = false
+  const writes = []
+  const { mod } = loadMod(async (endpoint, body) => {
+    if (endpoint === 'engine-archived-list') return { sessions: [] }
+    if (endpoint === 'engine-inactive-sessions-set') {
+      writes.push(body.days)
+      days = body.days
+      return { enabled: true, days }
+    }
+    assert.equal(endpoint, 'engine-inactive-sessions')
+    if (timedOut) throw new Error('Classic inactivity preview timed out')
+    return { enabled: true, days, sessions: [{ id: 'old', title: 'Old notes', inactiveDays: 45 }] }
+  })
+  const harness = createHarness(mod.ArchivedSessionsPage)
+  const render = async () => {
+    await new Promise(resolve => setImmediate(resolve))
+    return harness.render()
+  }
+  const button = (tree, label) => findAll(tree, n => n.type === 'button' && textOf(n) === label)[0]
+  harness.render()
+  const loaded = await render()
+  assert.ok(button(loaded, 'Old notesInactive for 45 days'))
+
+  timedOut = true
+  button(loaded, '30 days').props.onClick()
+  const failed = await render()
+  assert.equal(button(failed, '30 days').props['aria-pressed'], true)
+  assert.equal(button(failed, 'Old notesInactive for 45 days'), undefined)
+  assert.doesNotMatch(textOf(failed), /No inactive Classic sessions\./)
+  assert.equal(textOf(findAll(failed, n => n.props?.role === 'alert')[0]), 'Classic inactivity preview timed out')
+
+  timedOut = false
+  button(failed, 'Retry').props.onClick()
+  const recovered = await render()
+  assert.ok(button(recovered, 'Old notesInactive for 45 days'))
+  assert.equal(findAll(recovered, n => n.props?.role === 'alert').length, 0)
+  assert.deepEqual(writes, [30])
+})
+
 test('ArchivedSessionsPage lets read-only windows open candidates but not change the preview', async () => {
   const calls = []
   const opened = []

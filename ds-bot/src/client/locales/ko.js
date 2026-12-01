@@ -2664,6 +2664,7 @@ export const KO = {
   "Agent presets": "에이전트 프리셋",
   "Agent presets are not available on this host.": "이 호스트에서는 에이전트 프리셋을 사용할 수 없습니다.",
   "Archived sessions": "보관된 세션",
+  "Classic inactivity preview timed out": "비활성 클래식 세션 미리보기 시간이 초과되었습니다",
   "Inactive Classic sessions": "비활성 클래식 세션",
   "Preview after": "미리보기 기준",
   "Nothing is archived automatically.": "세션이 자동으로 보관되지는 않습니다.",

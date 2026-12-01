@@ -4210,15 +4210,21 @@ function InactiveSessionsPreview({ readOnly, onOpenSession }) {
     if (mounted.current) setPreview(next)
   }, [])
 
-  useEffect(() => {
-    mounted.current = true
+  const refresh = useCallback(() => {
+    setBusy(true)
+    setError('')
     void load().catch(failure => {
       if (mounted.current) setError(hostText(failure?.message ?? String(failure)))
     }).finally(() => {
       if (mounted.current) setBusy(false)
     })
-    return () => { mounted.current = false }
   }, [load])
+
+  useEffect(() => {
+    mounted.current = true
+    refresh()
+    return () => { mounted.current = false }
+  }, [refresh])
 
   const changeDays = async (days) => {
     if (readOnly || busy || days === preview?.days) return
@@ -4247,7 +4253,13 @@ function InactiveSessionsPreview({ readOnly, onOpenSession }) {
         onClick: () => { void changeDays(days) },
       }, days === null ? t('Off') : t('{count} days', { count: days }))))),
     busy ? h('div', { className: 'dsb-engine-empty', role: 'status' }, t('Loading…')) : null,
-    error ? h('div', { className: 'dsb-engine-empty' }, h(StatusAlert, { error })) : null,
+    error ? h('div', { className: 'bt-set-row' },
+      h('div', { className: 'bt-set-copy' }, h(StatusAlert, { error })),
+      preview?.sessions == null ? h('button', {
+        type: 'button',
+        className: 'bt-soft bt-soft-sm',
+        onClick: refresh,
+      }, t('Retry')) : null) : null,
     !busy && preview?.enabled && preview.sessions?.length === 0
       ? h('div', { className: 'dsb-engine-empty' }, t('No inactive Classic sessions.'))
       : null,
