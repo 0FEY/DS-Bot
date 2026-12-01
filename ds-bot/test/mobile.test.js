@@ -1324,11 +1324,12 @@ test('markdown-image blocks images under sensitive runtime folders even when gra
   const sensitive = join(root, '.ds-bot')
   mkdirSync(sensitive, { recursive: true })
   writeFileSync(join(sensitive, 'plot.png'), 'runtime image')
-  const previousHome = process.env.HOME
-  process.env.HOME = root
+  const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+  const previousHome = process.env[homeKey]
+  process.env[homeKey] = root
   t.after(() => {
-    if (previousHome === undefined) delete process.env.HOME
-    else process.env.HOME = previousHome
+    if (previousHome === undefined) delete process.env[homeKey]
+    else process.env[homeKey] = previousHome
   })
   rt.state.bots[chief].extraDirs = [sensitive]
   const image = await call('markdown-image', { sessionId: rt.chatOf(chief), path: join(sensitive, 'plot.png') })
