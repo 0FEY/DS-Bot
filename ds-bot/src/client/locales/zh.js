@@ -1811,6 +1811,8 @@ export const ZH = {
   'The local agent session could not be resumed': '本地代理会话无法恢复',
   'This conversation no longer fits in the context window. Start a new part to continue.': '这段对话已超出上下文窗口。换到新的一段即可继续。',
   'Start a new part': '换到新的一段',
+  'The model service blocked this input.': '模型服务拦截了这次输入。',
+  'Start a clean part': '换到全新的一段',
   'Starting a new part…': '正在换到新的一段…',
   'The model service refused the request': '模型服务拒绝了请求',
   'The model service failed': '模型服务出错',

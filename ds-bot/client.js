@@ -1867,6 +1867,8 @@ var init_zh = __esm({
       "The local agent session could not be resumed": "本地代理会话无法恢复",
       "This conversation no longer fits in the context window. Start a new part to continue.": "这段对话已超出上下文窗口。换到新的一段即可继续。",
       "Start a new part": "换到新的一段",
+      "The model service blocked this input.": "模型服务拦截了这次输入。",
+      "Start a clean part": "换到全新的一段",
       "Starting a new part…": "正在换到新的一段…",
       "The model service refused the request": "模型服务拒绝了请求",
       "The model service failed": "模型服务出错",
@@ -5191,6 +5193,8 @@ var init_ja = __esm({
       "The local agent session could not be resumed": "ローカルエージェントのセッションを再開できませんでした",
       "This conversation no longer fits in the context window. Start a new part to continue.": "この会話はコンテキストウィンドウに収まらなくなりました。新しいパートに切り替えて続行してください。",
       "Start a new part": "新しいパートに切り替え",
+      "The model service blocked this input.": "モデルサービスがこの入力をブロックしました。",
+      "Start a clean part": "新しい空のパートを開始",
       "Starting a new part…": "新しいパートに切り替え中…",
       "The model service refused the request": "モデルサービスがリクエストを拒否しました",
       "The model service failed": "モデルサービスでエラーが発生しました",
@@ -9130,6 +9134,8 @@ var init_ko = __esm({
       "The local agent session could not be resumed": "로컬 에이전트 세션을 다시 시작할 수 없습니다",
       "This conversation no longer fits in the context window. Start a new part to continue.": "이 대화가 컨텍스트 창을 초과했습니다. 계속하려면 새 파트로 전환하세요.",
       "Start a new part": "새 파트로 전환",
+      "The model service blocked this input.": "모델 서비스가 이 입력을 차단했습니다.",
+      "Start a clean part": "빈 파트 시작",
       "Starting a new part…": "새 파트로 전환 중…",
       "The model service refused the request": "모델 서비스가 요청을 거부했습니다",
       "The model service failed": "모델 서비스 오류",
@@ -13075,6 +13081,8 @@ var init_es = __esm({
       "The local agent session could not be resumed": "No se pudo reanudar la sesión del agente local",
       "This conversation no longer fits in the context window. Start a new part to continue.": "Esta conversación ya no cabe en la ventana de contexto. Inicia una nueva parte para continuar.",
       "Start a new part": "Iniciar una nueva parte",
+      "The model service blocked this input.": "El servicio del modelo bloqueó esta entrada.",
+      "Start a clean part": "Iniciar una parte desde cero",
       "Starting a new part…": "Iniciando una nueva parte…",
       "The model service refused the request": "El servicio de modelos rechazó la solicitud",
       "The model service failed": "El servicio de modelos falló",
@@ -16981,6 +16989,8 @@ var init_fr = __esm({
       "The local agent session could not be resumed": "Impossible de reprendre la session de l’agent local",
       "This conversation no longer fits in the context window. Start a new part to continue.": "Cette discussion ne tient plus dans la fenêtre de contexte. Passez à une nouvelle partie pour continuer.",
       "Start a new part": "Passer à une nouvelle partie",
+      "The model service blocked this input.": "Le service du modèle a bloqué cette entrée.",
+      "Start a clean part": "Démarrer une partie vierge",
       "Starting a new part…": "Passage à une nouvelle partie…",
       "The model service refused the request": "Le service de modèles a refusé la requête",
       "The model service failed": "Le service de modèles a rencontré une erreur",
@@ -20920,6 +20930,8 @@ var init_de = __esm({
       "The local agent session could not be resumed": "Die lokale Agent-Sitzung konnte nicht fortgesetzt werden",
       "This conversation no longer fits in the context window. Start a new part to continue.": "Diese Unterhaltung passt nicht mehr in das Kontextfenster. Starte einen neuen Abschnitt, um fortzufahren.",
       "Start a new part": "Neuen Abschnitt starten",
+      "The model service blocked this input.": "Der Modelldienst hat diese Eingabe blockiert.",
+      "Start a clean part": "Leeren Abschnitt starten",
       "Starting a new part…": "Neuer Abschnitt wird gestartet…",
       "The model service refused the request": "Der Modelldienst hat die Anfrage abgelehnt",
       "The model service failed": "Fehler beim Modelldienst",
@@ -78205,6 +78217,7 @@ var SIGNED_OUT = /* @__PURE__ */ new Set(["ACCOUNT_SIGN_IN_REQUIRED", "ACCOUNT_S
 var KEY_CODES = /* @__PURE__ */ new Set(["MISSING_CREDENTIAL", "INVALID_CREDENTIAL", "AUTH"]);
 var CREDENTIAL_CODES = /* @__PURE__ */ new Set([...KEY_CODES, ...SIGNED_OUT]);
 var PAUSED_CODES = /* @__PURE__ */ new Set(["TURN_PAUSED_LOOP", "TURN_PAUSED_SWITCH_LIMIT"]);
+var INPUT_CONTENT_BLOCKED = "INPUT_CONTENT_BLOCKED";
 function failureText2(code, { name, provider, status }) {
   switch (code) {
     case "MISSING_CREDENTIAL":
@@ -78217,6 +78230,8 @@ function failureText2(code, { name, provider, status }) {
       return status === void 0 ? t("{provider} blocked this request with its content filter. The API key is not the problem; edit the input or start a new chat.", { provider }) : t("{provider} blocked this request with its content filter ({status}). The API key is not the problem; edit the input or start a new chat.", { provider, status });
     case "CONTENT_REFUSED":
       return status === void 0 ? t("{provider} refused this request under its content safety policy. Edit the input or start a new chat.", { provider }) : t("{provider} refused this request under its content safety policy ({status}). Edit the input or start a new chat.", { provider, status });
+    case INPUT_CONTENT_BLOCKED:
+      return t("The model service blocked this input.");
     case "QUOTA":
       return status === void 0 ? t("{provider} is out of balance or quota.", { provider }) : t("{provider} is out of balance or quota ({status}).", { provider, status });
     case "ACCOUNT_QUOTA":
@@ -78266,6 +78281,8 @@ function fixesFor(code, { canSignIn, official, topUp, onAccount = false }) {
       return topUp ? ["top-up"] : [];
     case "NO_ADAPTER":
       return ["model"];
+    case INPUT_CONTENT_BLOCKED:
+      return ["new-part"];
     case "CONTEXT_WINDOW_EXCEEDED":
       return ["new-part", "model"];
     case "MODEL_SWITCH_COMPACTION_FAILED":
@@ -78274,7 +78291,7 @@ function fixesFor(code, { canSignIn, official, topUp, onAccount = false }) {
       return [];
   }
 }
-var retryShown = (code, blocked) => !CREDENTIAL_CODES.has(code) || blocked === void 0;
+var retryShown = (code, blocked) => code !== INPUT_CONTENT_BLOCKED && (!CREDENTIAL_CODES.has(code) || blocked === void 0);
 var FIX_LABELS = {
   key: () => t("Enter API key"),
   "model-settings": () => t("Open model settings"),
@@ -78282,7 +78299,7 @@ var FIX_LABELS = {
   "sign-in": (signedIn) => signedIn ? t("Use the DeepSeek account") : t("Sign in with a DeepSeek account"),
   "use-account": () => t("Use a DeepSeek account instead"),
   "sign-in-again": () => t("Sign in again"),
-  "new-part": () => t("Start a new part"),
+  "new-part": (code) => code === INPUT_CONTENT_BLOCKED ? t("Start a clean part") : t("Start a new part"),
   model: () => t("Pick another model"),
   "top-up": () => t("Top up ↗")
 };
@@ -78445,7 +78462,7 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
       return (0, import_react91.createElement)("a", { key: fix, className: `${className} bt-fail-link`, href: data.code === "ACCOUNT_QUOTA" ? topUp : TOP_UP_URL, target: "_blank", rel: "noopener noreferrer" }, FIX_LABELS[fix]());
     }
     if (fix === "new-part") {
-      return (0, import_react91.createElement)("button", { key: fix, type: "button", className, disabled: switching !== "idle", onClick: startNewPart }, switching === "idle" ? FIX_LABELS[fix]() : t("Starting a new part…"));
+      return (0, import_react91.createElement)("button", { key: fix, type: "button", className, disabled: switching !== "idle", onClick: startNewPart }, switching === "idle" ? FIX_LABELS[fix](data.code) : t("Starting a new part…"));
     }
     const toggles = keyHere && (fix === "key" || fix === "rekey");
     return (0, import_react91.createElement)("button", { key: fix, type: "button", className, "aria-expanded": toggles ? keying : void 0, onClick: () => runs[fix]() }, FIX_LABELS[fix](signedIn));

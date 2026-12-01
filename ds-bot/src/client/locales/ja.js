@@ -1716,6 +1716,8 @@ export const JA = {
   "The local agent session could not be resumed": "ローカルエージェントのセッションを再開できませんでした",
   "This conversation no longer fits in the context window. Start a new part to continue.": "この会話はコンテキストウィンドウに収まらなくなりました。新しいパートに切り替えて続行してください。",
   "Start a new part": "新しいパートに切り替え",
+  "The model service blocked this input.": "モデルサービスがこの入力をブロックしました。",
+  "Start a clean part": "新しい空のパートを開始",
   "Starting a new part…": "新しいパートに切り替え中…",
   "The model service refused the request": "モデルサービスがリクエストを拒否しました",
   "The model service failed": "モデルサービスでエラーが発生しました",

@@ -1744,6 +1744,8 @@ export const DE = {
   'The local agent session could not be resumed': 'Die lokale Agent-Sitzung konnte nicht fortgesetzt werden',
   'This conversation no longer fits in the context window. Start a new part to continue.': 'Diese Unterhaltung passt nicht mehr in das Kontextfenster. Starte einen neuen Abschnitt, um fortzufahren.',
   'Start a new part': 'Neuen Abschnitt starten',
+  'The model service blocked this input.': 'Der Modelldienst hat diese Eingabe blockiert.',
+  'Start a clean part': 'Leeren Abschnitt starten',
   'Starting a new part…': 'Neuer Abschnitt wird gestartet…',
   'The model service refused the request': 'Der Modelldienst hat die Anfrage abgelehnt',
   'The model service failed': 'Fehler beim Modelldienst',
