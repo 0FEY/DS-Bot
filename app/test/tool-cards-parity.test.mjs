@@ -31,6 +31,7 @@ const { outputFiles } = await build({
   platform: 'browser',
   write: false,
   logLevel: 'silent',
+  nodePaths: [fileURLToPath(new URL('../node_modules', import.meta.url))],
   external: ['react', 'react-dom'],
   plugins: [{
     name: 'tool-cards-parity-stubs',
