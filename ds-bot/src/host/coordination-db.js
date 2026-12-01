@@ -1608,7 +1608,9 @@ export function openCoordinationDb({
         }
       }
 
+      const workBefore = stmt.getWork.get(waitRow.work_id)
       const beforeRequired = stmt.countOpenRequiredWaits.get(waitRow.work_id).n
+      const beforeBlocking = workBefore ? blockingRequiredWaitsFor(workBefore) : 0
       const ts = now()
       stmt.closeWait.run(status, toJson(resolution), ts, ts, waitRow.wait_id)
       const afterRequired = stmt.countOpenRequiredWaits.get(waitRow.work_id).n
@@ -1632,17 +1634,16 @@ export function openCoordinationDb({
       }
 
       const workRow = stmt.getWork.get(waitRow.work_id)
+      const afterBlocking = workRow ? blockingRequiredWaitsFor(workRow) : 0
       let workWoken = false
-      if (
-        beforeRequired > 0
-        && afterRequired === 0
-        && (workRow.status === 'waiting' || workRow.status === 'idle')
-      ) {
+      const allRequiredCleared = beforeRequired > 0 && afterRequired === 0
+      const allBlockingCleared = beforeBlocking > 0 && afterBlocking === 0
+      if (workRow && (workRow.status === 'waiting' || workRow.status === 'idle')) {
         if (wake === false) {
-          if (workRow.status === 'waiting') {
+          if (allRequiredCleared && workRow.status === 'waiting') {
             db.prepare("UPDATE works SET status = 'idle', updated_at = ? WHERE work_id = ?").run(ts, workRow.work_id)
           }
-        } else {
+        } else if (allRequiredCleared || allBlockingCleared) {
           db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, workRow.work_id)
           const priority = workRow.kind === 'foreground' ? 'foreground' : workRow.priority
           enqueueReadyInternal(workRow, priority, 'waits_satisfied', ts)
@@ -2431,7 +2432,9 @@ export function openCoordinationDb({
       const incomingAsks = stmt.openIncomingAsksForTarget.all(workId)
       const wokenAskers = []
       for (const askWait of incomingAsks) {
+        const askerBefore = stmt.getWork.get(askWait.work_id)
         const beforeReq = stmt.countOpenRequiredWaits.get(askWait.work_id).n
+        const beforeBlocking = askerBefore ? blockingRequiredWaitsFor(askerBefore) : 0
         stmt.closeWait.run(
           'cancelled',
           toJson({ reason: 'target_work_terminal', targetWorkId: workId, outcome }),
@@ -2464,7 +2467,10 @@ export function openCoordinationDb({
           }
           const afterReq = stmt.countOpenRequiredWaits.get(asker.work_id).n
           const latestAsker = stmt.getWork.get(asker.work_id)
-          if (beforeReq > 0 && afterReq === 0 && (latestAsker.status === 'waiting' || latestAsker.status === 'idle')) {
+          const afterBlocking = latestAsker ? blockingRequiredWaitsFor(latestAsker) : 0
+          const askerUnblocked = (beforeReq > 0 && afterReq === 0)
+            || (beforeBlocking > 0 && afterBlocking === 0)
+          if (askerUnblocked && (latestAsker.status === 'waiting' || latestAsker.status === 'idle')) {
             db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?").run(ts, asker.work_id)
             const priority = latestAsker.kind === 'foreground' ? 'foreground' : 'interactive'
             enqueueReadyInternal(latestAsker, priority, 'ask_target_terminal', ts)
@@ -2927,6 +2933,7 @@ export function openCoordinationDb({
         WHERE w.status = 'idle'
           AND w.kind <> 'foreground'
           AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
+          AND w.api_run_id IS NULL
           AND COALESCE(w.origin_kind, '') <> 'request_dedup'
           AND (w.last_consumed_seq > 0 OR w.delivery_attempt > 0)
           AND w.active_delivery_key IS NULL
@@ -2946,11 +2953,15 @@ export function openCoordinationDb({
         })
       }
 
-      // Restore missing `ready` rows for non-group works marked `queued`.
+      // Restore missing `ready` rows for non-group scheduler works marked `queued`.
+      // Exclude `/v1` API tracking rows (`api_run_id IS NOT NULL`) and `request_dedup` rows,
+      // which are reconciled by their own subsystems rather than the generic scheduler.
       const missingReady = db.prepare(`
         SELECT w.* FROM works w
         WHERE w.status = 'queued'
           AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
+          AND w.api_run_id IS NULL
+          AND COALESCE(w.origin_kind, '') <> 'request_dedup'
           AND NOT EXISTS (SELECT 1 FROM ready r WHERE r.work_id = w.work_id)
       `).all()
       for (const work of missingReady) {
@@ -2967,13 +2978,18 @@ export function openCoordinationDb({
         results.push({ workId: work.work_id, ...unstarveWaitingWorkInternal(work, { reason, ts }) })
       }
 
-      // Also wake any non-group `idle`/`waiting` work that has unread waking inbox items
-      // (such as `result` rows previously held behind a `paused` / `needs_verification` child)
-      // when zero live blocking required waits remain.
+      // Also wake any non-group `idle`/`waiting` scheduler work that has unread waking inbox
+      // items (such as `result` or `answer` rows previously held behind a `paused` /
+      // `needs_verification` child) when zero live blocking required waits remain.
+      // Exclude `/v1` API tracking rows (`api_run_id IS NOT NULL`, whose initial request is
+      // persisted with `wake: false`), `request_dedup` rows, and rows with an active delivery key.
       const unblockedUnread = db.prepare(`
         SELECT w.* FROM works w
         WHERE w.status IN ('idle', 'waiting')
           AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
+          AND w.api_run_id IS NULL
+          AND COALESCE(w.origin_kind, '') <> 'request_dedup'
+          AND w.active_delivery_key IS NULL
           AND EXISTS (
             SELECT 1 FROM inbox i
             WHERE i.work_id = w.work_id

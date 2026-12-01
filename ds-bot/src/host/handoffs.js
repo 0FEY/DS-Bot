@@ -1828,7 +1828,7 @@ export function install(rt) {
               : (nameOf(child?.botId) ?? child?.title ?? 'a teammate')
             const stalledStatus = !child || TERMINAL_STATUSES.has(child.status)
               ? 'stalled'
-              : ['paused', 'needs_verification', 'idle'].includes(child.status)
+              : ['paused', 'needs_verification', 'idle', 'stopping'].includes(child.status)
                 ? child.status
                 : undefined
             if (stalledStatus === undefined) return label

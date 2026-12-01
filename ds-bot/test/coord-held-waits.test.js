@@ -251,3 +251,95 @@ test('sweepStarvedWaitingWorks also wakes works holding an unread answer behind 
   assert.ok(swept.results.some(r => r.workId === parent.workId && r.reason === 'held_wait_unblocked'))
   assert.equal(db.getWork(parent.workId).status, 'queued')
 })
+
+test('sweepStarvedWaitingWorks excludes /v1 API tracking rows (api_run_id IS NOT NULL) while still sweeping linked API tasks', (t) => {
+  const db = makeDb(t)
+
+  // External /v1 API tracking row persisted as idle with wake:false request input.
+  db.createWork({
+    workId: 'api:run_live_1',
+    kind: 'task',
+    botId: 'a',
+    sessionId: null,
+    logicalAddress: 'api:run_live_1',
+    status: 'idle',
+    originKind: 'api',
+    apiRunId: 'run_live_1',
+  })
+  db.receiveMessage({
+    workId: 'api:run_live_1',
+    kind: 'request',
+    dedupKey: 'api-input:run_live_1',
+    senderAddress: 'api:tok_1',
+    bodyPreview: 'Run via API',
+    wake: false,
+  })
+
+  // Separate scheduler-managed background task spawned by an API run (apiRunId: null, originKind: 'api').
+  const linkedTask = db.createWork({
+    workId: 'task:linked-api-1',
+    kind: 'task',
+    botId: 'a',
+    logicalAddress: 'task:linked-api-1',
+    status: 'waiting',
+    originKind: 'api',
+  }).work
+  const pausedChild = db.createWork({
+    workId: 'task:linked-api-child',
+    kind: 'task',
+    botId: 'b',
+    logicalAddress: 'task:linked-api-child',
+    parentWorkId: linkedTask.workId,
+  }).work
+  db.createCall({
+    callId: 'c-linked-api',
+    parentWorkId: linkedTask.workId,
+    childWorkId: pausedChild.workId,
+    callerBotId: 'a',
+    calleeBotId: 'b',
+    returnAddress: linkedTask.logicalAddress,
+  })
+  db.pauseWork(pausedChild.workId, { reason: 'no_progress' })
+  db.receiveMessage({ workId: linkedTask.workId, kind: 'result', senderBotId: 'c', bodyPreview: 'Sibling ready', wake: false })
+  db.parkWaiting(linkedTask.workId)
+
+  const swept = db.sweepStarvedWaitingWorks()
+  assert.equal(db.getWork('api:run_live_1').status, 'idle', 'API tracking row must never be queued by generic startup sweep')
+  assert.equal(db.peekReady({ limit: 50 }).some(r => r.workId === 'api:run_live_1'), false)
+  assert.equal(db.getWork(linkedTask.workId).status, 'queued', 'linked API background task with apiRunId=null must still be unblocked')
+  assert.ok(swept.results.some(r => r.workId === linkedTask.workId && r.reason === 'held_wait_unblocked'))
+})
+
+test('live resolveWait and terminal-ask settleWork immediately wake a parent even when a sibling call child is paused', (t) => {
+  const db = makeDb(t)
+
+  // 1. Live resolveWait (clarification answer) while sibling call child is paused.
+  const fgC = db.ensureForegroundWork({ botId: 'c', workId: 'fg:c', logicalAddress: 'foreground:c', sessionId: 'c' }).work
+  const p1 = db.createWork({ workId: 'task:live-ask-p1', botId: 'a', kind: 'task', logicalAddress: 'task:live-ask-p1', status: 'waiting' }).work
+  const paused1 = db.createWork({ workId: 'task:live-ask-paused1', botId: 'b', kind: 'task', logicalAddress: 'task:live-ask-paused1', parentWorkId: p1.workId }).work
+  db.createCall({ callId: 'c-live-ask-1', parentWorkId: p1.workId, childWorkId: paused1.workId, callerBotId: 'a', calleeBotId: 'b', returnAddress: p1.logicalAddress })
+  db.pauseWork(paused1.workId, { reason: 'no_progress' })
+  const askWait = db.addWait({ workId: p1.workId, kind: 'ask', targetId: 'ask-1', targetWorkId: fgC.workId, required: true }).wait
+  db.parkWaiting(p1.workId)
+
+  const resolved = db.resolveWait({
+    waitId: askWait.waitId,
+    status: 'resolved',
+    inboxMessage: { kind: 'answer', senderBotId: 'c', bodyPreview: 'Use option B' },
+  })
+  assert.equal(resolved.workWoken, true)
+  assert.equal(db.getWork(p1.workId).status, 'queued')
+
+  // 2. Terminal ask target settles while asker also holds a paused sibling call wait.
+  const p2 = db.createWork({ workId: 'task:live-ask-p2', botId: 'a', kind: 'task', logicalAddress: 'task:live-ask-p2', status: 'waiting' }).work
+  const paused2 = db.createWork({ workId: 'task:live-ask-paused2', botId: 'b', kind: 'task', logicalAddress: 'task:live-ask-paused2', parentWorkId: p2.workId }).work
+  const askTarget = db.createWork({ workId: 'task:live-ask-target2', botId: 'c', kind: 'task', logicalAddress: 'task:live-ask-target2', status: 'running' }).work
+  db.createCall({ callId: 'c-live-ask-2', parentWorkId: p2.workId, childWorkId: paused2.workId, callerBotId: 'a', calleeBotId: 'b', returnAddress: p2.logicalAddress })
+  db.pauseWork(paused2.workId, { reason: 'no_progress' })
+  db.addWait({ workId: p2.workId, kind: 'ask', targetId: 'ask-2', targetWorkId: askTarget.workId, required: true })
+  db.parkWaiting(p2.workId)
+
+  const settled = db.settleWork({ workId: askTarget.workId, outcome: 'stopped', force: true })
+  assert.ok(settled.wokenAskers.includes(p2.workId))
+  assert.equal(db.getWork(p2.workId).status, 'queued')
+})
