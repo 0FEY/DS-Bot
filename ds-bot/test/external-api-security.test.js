@@ -104,6 +104,25 @@ test('failed HTTP authentication returns Retry-After after ten attempts', async 
   assert.ok(Number(response.headers['retry-after']) > 0)
 })
 
+test('warm-cache parallel valid HTTP requests from loopback never trigger auth 429', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-api-burst-'))
+  const { ctx, rt } = startHost(home)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await rt.apiEndpoint('api-token-create', {
+    name: 'Burst', scopes: ['read'], targetScope: 'all_public', rateLimitPerMin: 200,
+  })
+  const headers = { Authorization: `Bearer ${token}` }
+  // Warm the verification cache once.
+  assert.equal((await fetch(`${view.baseUrl}/v1/health`, { headers })).status, 200)
+  // Issue 16 concurrent valid requests from 127.0.0.1 (> AUTH_FAILURE_LIMIT = 10).
+  const results = await Promise.all(
+    Array.from({ length: 16 }, () => fetch(`${view.baseUrl}/v1/health`, { headers }).then(r => r.status)),
+  )
+  assert.deepEqual(results, Array(16).fill(200), `expected all 200, got ${results.join(',')}`)
+})
+
 test('default off, auth rejections, query token rejection, DNS rebinding, and rate limits', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-apisec-'))
   const { ctx, rt } = startHost(home, {

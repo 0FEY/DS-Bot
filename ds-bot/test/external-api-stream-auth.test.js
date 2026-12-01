@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { test } from 'node:test'
 import { createApiAuth } from '../src/host/api/auth.js'
+import { createMcpHandler } from '../src/host/api/mcp.js'
 import { createApiRoutes } from '../src/host/api/routes.js'
 import { createOpenAiHandler } from '../src/host/api/openai.js'
+import { createRunCoordinator } from '../src/host/api/runs.js'
 
 // Counts live token-change subscriptions so a test can prove every closed
 // stream unsubscribed exactly once (zero listener leaks, zero double-removes).
@@ -342,6 +345,329 @@ test('openai streaming transport applies the same backpressure and destroy-grace
   assert.equal(stalled.res.destroyed, false)
   t.mock.timers.tick(1)
   assert.equal(stalled.res.destroyed, true, 'openai transport destroys the stalled socket after the grace window')
+  assert.equal(clients.size, 0)
+  assert.equal(counter.live(), 0)
+})
+
+function longWaitHarness(t) {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-long-wait-'))
+  const bots = { b1: { id: 'b1', name: 'Chief', private: false } }
+  const sessionListeners = new Set()
+  const rt = {
+    home,
+    ctx: {
+      on: (event, fn) => {
+        if (event === 'session/event') sessionListeners.add(fn)
+        return () => sessionListeners.delete(fn)
+      },
+    },
+    state: { bots, rooms: {}, questions: {}, views: {}, secretRequests: {} },
+    live: new Map(),
+    chatOwners: new Map(),
+    roomOwners: new Map(),
+    groupOwners: new Map(),
+    botOf: id => bots[id],
+    roomOf: () => undefined,
+    chatOf: id => id,
+    isMain: () => false,
+    own: () => false,
+    sendUser: async () => {},
+  }
+  const auth = createApiAuth(rt)
+  auth.updateConfig({ openaiCompat: true })
+  const counter = wrapTokenChangeCounter(auth)
+  counter.install()
+  const runs = createRunCoordinator(rt, auth)
+  runs.attachListeners()
+  const routes = createApiRoutes(rt, { auth, runs, sseClients: new Set() })
+  const openai = createOpenAiHandler({ auth, service: routes.service, runs, sseClients: new Set() })
+  const mcp = createMcpHandler({ auth, service: routes.service })
+  t.after(async () => {
+    runs.dispose()
+    await routes.dispose()
+    await auth.dispose()
+    rmSync(home, { recursive: true, force: true })
+  })
+  return { home, rt, bots, auth, counter, runs, routes, openai, mcp, sessionListeners }
+}
+
+test('in-flight waitForRun aborts immediately on token revoke, scope shrink, privacy flip, or client disconnect', async t => {
+  const { bots, auth, counter, runs, routes, openai, mcp, sessionListeners } = longWaitHarness(t)
+
+  // 1. REST sendToBot(wait: 30) interrupted immediately by token revocation.
+  const tok1 = auth.createToken({ name: 'RestWait', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const p1 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok1.token}` }, socket: { remoteAddress: 'local' } })).token
+  const restStart = performance.now()
+  const restWait = routes.service.sendToBot(p1, 'b1', { text: 'long task', wait: 30 })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(counter.live(), 1, 'waitForRun subscribed to onTokenChange')
+  auth.revokeToken(tok1.meta.keyId)
+  await assert.rejects(() => restWait, error => error.status === 401 && error.code === 'api/unauthorized')
+  assert.ok(performance.now() - restStart < 2_000, 'revocation wakes waitForRun immediately instead of waiting 30s')
+  assert.equal(counter.live(), 0, 'waitForRun cleaned up onTokenChange listener')
+
+  // 2. OpenAI stream:false (180s default wait) interrupted immediately by scope shrinkage.
+  const tok2 = auth.createToken({ name: 'OpenAiWait', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const p2 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok2.token}` }, socket: { remoteAddress: 'local' } })).token
+  const oaiReq = Readable.from([Buffer.from(JSON.stringify({ model: 'dsbot/bot/b1', stream: false, messages: [{ role: 'user', content: 'slow reply' }] }))])
+  oaiReq.method = 'POST'
+  oaiReq.headers = { 'content-type': 'application/json' }
+  let oaiBody = ''
+  const oaiRes = Object.assign(new EventEmitter(), {
+    writableEnded: false,
+    destroyed: false,
+    writeHead() {},
+    write(v) { oaiBody += v },
+    end(v) { if (v) oaiBody += v; this.writableEnded = true },
+  })
+  const oaiWait = openai.handleOpenAi(oaiReq, oaiRes, new URL('http://localhost/compat/openai/v1/chat/completions'), p2, {})
+  await new Promise(resolve => setTimeout(resolve, 20))
+  auth.updateToken(tok2.meta.keyId, { scopes: ['read'] })
+  await assert.rejects(() => oaiWait, error => error.status === 403 && error.code === 'api/token-changed')
+  assert.equal(oaiBody, '', 'no run output returned to revoked/shrunk OpenAI caller')
+  assert.equal(counter.live(), 0)
+
+  // 3. MCP dsbot_send_to_bot(waitSeconds: 30) interrupted immediately by revocation.
+  const tok3 = auth.createToken({ name: 'McpWait', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const p3 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok3.token}` }, socket: { remoteAddress: 'local' } })).token
+  const mcpReq = Readable.from([Buffer.from(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'dsbot_send_to_bot', arguments: { bot: 'b1', text: 'slow mcp', waitSeconds: 30 } },
+  }))])
+  mcpReq.method = 'POST'
+  mcpReq.headers = { 'content-type': 'application/json' }
+  let mcpBody = ''
+  const mcpRes = Object.assign(new EventEmitter(), {
+    writableEnded: false,
+    destroyed: false,
+    writeHead() {},
+    write(v) { mcpBody += v },
+    end(v) { if (v) mcpBody += v; this.writableEnded = true },
+  })
+  const mcpWait = mcp.handleMcp(mcpReq, mcpRes, new URL('http://localhost/mcp'), p3, {})
+  await new Promise(resolve => setTimeout(resolve, 20))
+  auth.revokeToken(tok3.meta.keyId)
+  await mcpWait
+  const mcpJson = JSON.parse(mcpBody)
+  assert.equal(mcpJson.result.isError, true, 'MCP wait returns tool error on mid-wait revocation')
+  assert.ok(mcpJson.result.content[0].text.includes('api/unauthorized'))
+  assert.equal(counter.live(), 0)
+
+  // 4. Client disconnect (AbortSignal) wakes waitForRun and cleans up listeners.
+  const tok4 = auth.createToken({ name: 'ClientAbort', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const p4 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok4.token}` }, socket: { remoteAddress: 'local' } })).token
+  const ac = new AbortController()
+  const abortedWait = routes.service.sendToBot(p4, 'b1', { text: 'abort me', wait: 30 }, { signal: ac.signal })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(counter.live(), 1)
+  ac.abort()
+  await assert.rejects(() => abortedWait, error => error.code === 'api/client-closed')
+  assert.equal(counter.live(), 0, 'aborting client cleans up token listener')
+
+  // 5. Bot turning private mid-wait prevents returning completed run output.
+  const tok5 = auth.createToken({ name: 'PrivacyFlipWait', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const p5 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok5.token}` }, socket: { remoteAddress: 'local' } })).token
+  const started = await runs.startBotRun({ principal: p5, bot: bots.b1, text: 'secret later', mode: 'chat' })
+  const privWait = runs.waitForRun(started.run.runId, 5, { principal: p5 })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  bots.b1.private = true
+  // Complete the run via session events.
+  const session = { id: 'b1' }
+  const reqId = `api:${p5.keyId}:${started.run.runId}`
+  for (const fn of sessionListeners) {
+    fn(session, { type: 'turn/start', seq: 1, time: Date.now(), data: { turn: 1 } })
+    fn(session, { type: 'user/message', seq: 2, time: Date.now(), data: { content: [], source: { kind: 'user', rpcId: reqId } } })
+    fn(session, { type: 'assistant/message', seq: 3, time: Date.now(), data: { message: { content: [{ type: 'text', text: 'PRIVATE_SECRET' }] } } })
+    fn(session, { type: 'turn/end', seq: 4, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+  }
+  await assert.rejects(() => privWait, error => error.status === 404 && error.code === 'bot/not-found')
+  assert.equal(counter.live(), 0)
+})
+
+test('external cross-process edit to api-tokens.json closes idle SSE stream automatically', async t => {
+  const { home, rt, auth, counter, runs, clients } = streamHarness(t)
+  const created = auth.createToken({ name: 'ExternalEdit', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const checked = await auth.authenticate({
+    headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
+    socket: { remoteAddress: 'local' },
+  })
+  assert.equal(checked.ok, true)
+  const stream = await openStream(t, 'events', { rt, auth, runs, clients, principal: checked.token })
+  assert.equal(stream.res.writableEnded, false)
+  assert.equal(clients.size, 1)
+
+  // Simulate another process revoking the token directly on disk without calling auth.revokeToken().
+  const tokensPath = join(home, 'api-tokens.json')
+  const entries = JSON.parse(readFileSync(tokensPath, 'utf8'))
+  entries[0].revoked = true
+  writeFileSync(tokensPath, JSON.stringify(entries, null, 2))
+
+  const deadline = Date.now() + 3_000
+  while (!stream.res.writableEnded && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  assert.equal(stream.res.writableEnded, true, 'fs.watch reload closes idle SSE stream on external api-tokens.json edit')
+  assert.equal(clients.size, 0)
+  assert.equal(counter.live(), 0)
+  await auth.dispose()
+})
+
+test('healthy HTTP SSE client receives >2 MiB Last-Event-ID replay without backpressure disconnect', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-sse-replay-'))
+  const rt = { home, ctx: {}, state: { revision: 1 }, botOf: id => ({ id }) }
+  const auth = createApiAuth(rt)
+  const created = auth.createToken({ name: 'ReplayClient', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const checked = await auth.authenticate({
+    headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
+    socket: { remoteAddress: 'local' },
+  })
+  assert.equal(checked.ok, true)
+  const principal = checked.token
+
+  // Prepare a run replay >2.5 MiB ending in run.completed as well.
+  const payload = 'X'.repeat(64 * 1024)
+  const runEvents = Array.from({ length: 42 }, (_, i) => ({
+    id: `rev_${i + 1}`,
+    event: i === 41 ? 'run.completed' : 'delta',
+    data: i === 41 ? { runId: 'run_big', status: 'completed', output: { text: 'DONE' } } : { text: payload, index: i + 1 },
+  }))
+  const run = { runId: 'run_big', target: { kind: 'bot', id: 'b1' }, status: 'running', output: { text: '' } }
+  const runs = {
+    getRunForPrincipal: () => ({ ok: true, run }),
+    subscribeRun: (_id, cb, { lastEventId } = {}) => {
+      const start = lastEventId ? runEvents.findIndex(e => e.id === lastEventId) + 1 : 0
+      for (let i = start; i < runEvents.length; i += 1) cb(runEvents[i])
+      return () => {}
+    },
+  }
+  const sseClients = new Set()
+  const routes = createApiRoutes(rt, { auth, runs, sseClients })
+
+  // Seed >2.6 MiB into globalBuffer (42 events x 64 KiB each).
+  for (let i = 1; i <= 42; i += 1) {
+    rt.apiEmitGlobal('run.delta', { botId: 'b1', seq: i, text: payload })
+  }
+
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1')
+    void routes.handleV1(req, res, url, principal, {})
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  t.after(async () => {
+    for (const client of Array.from(sseClients)) client.close()
+    await new Promise(resolve => server.close(resolve))
+    await routes.dispose()
+    await auth.dispose()
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  // 1. Global /v1/events/stream with Last-Event-ID: ev_1 (>2.5 MiB replay + live event emitted during replay).
+  const globalIds = await new Promise((resolve, reject) => {
+    const req = httpRequest(`http://127.0.0.1:${port}/v1/events/stream`, {
+      headers: { 'Last-Event-ID': 'ev_1' },
+    }, (res) => {
+      assert.equal(res.statusCode, 200)
+      let buf = ''
+      const ids = []
+      let emittedLive = false
+      res.setEncoding('utf8')
+      res.on('data', (chunk) => {
+        buf += chunk
+        if (!emittedLive) {
+          emittedLive = true
+          // Emit a live event while replay is in progress to verify strict ordering.
+          rt.apiEmitGlobal('run.delta', { botId: 'b1', seq: 43, text: 'LIVE_TAIL' })
+        }
+        let sep
+        while ((sep = buf.indexOf('\n\n')) >= 0) {
+          const frame = buf.slice(0, sep)
+          buf = buf.slice(sep + 2)
+          const idLine = frame.split('\n').find(line => line.startsWith('id: '))
+          if (idLine) ids.push(idLine.slice(4))
+        }
+        if (ids.includes('ev_43')) {
+          req.destroy()
+          resolve(ids)
+        }
+      })
+      res.on('end', () => resolve(ids))
+      res.on('error', reject)
+    })
+    req.on('error', (err) => {
+      if (err.code !== 'ECONNRESET') reject(err)
+    })
+    req.end()
+  })
+  const expectedGlobal = Array.from({ length: 42 }, (_, i) => `ev_${i + 2}`)
+  assert.deepEqual(globalIds, expectedGlobal, 'all >2 MiB global replay frames plus live tail arrive in exact order')
+
+  // 2. Run /v1/runs/run_big/events with Last-Event-ID: rev_1 (>2.5 MiB replay ending in run.completed).
+  const runIds = await new Promise((resolve, reject) => {
+    const req = httpRequest(`http://127.0.0.1:${port}/v1/runs/run_big/events`, {
+      headers: { 'Last-Event-ID': 'rev_1' },
+    }, (res) => {
+      assert.equal(res.statusCode, 200)
+      let buf = ''
+      const ids = []
+      res.setEncoding('utf8')
+      res.on('data', (chunk) => {
+        buf += chunk
+        let sep
+        while ((sep = buf.indexOf('\n\n')) >= 0) {
+          const frame = buf.slice(0, sep)
+          buf = buf.slice(sep + 2)
+          const idLine = frame.split('\n').find(line => line.startsWith('id: '))
+          if (idLine) ids.push(idLine.slice(4))
+        }
+      })
+      res.on('end', () => resolve(ids))
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  const expectedRun = Array.from({ length: 41 }, (_, i) => `rev_${i + 2}`)
+  assert.deepEqual(runIds, expectedRun, 'all >2 MiB run replay frames through run.completed arrive in order')
+})
+
+test('stalled SSE client that never drains during replay is destroyed after drain timeout', async t => {
+  const { rt, auth, counter, runs, clients } = streamHarness(t)
+  t.mock.timers.enable({ apis: ['setTimeout'], now: Date.now() })
+  const created = auth.createToken({ name: 'StalledReplay', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const checked = await auth.authenticate({
+    headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
+    socket: { remoteAddress: 'local' },
+  })
+  assert.equal(checked.ok, true)
+
+  const routes = createApiRoutes(rt, { auth, runs, sseClients: clients })
+  t.after(async () => { await routes.dispose(); await auth.dispose() })
+  for (let i = 1; i <= 5; i += 1) {
+    rt.apiEmitGlobal('notice.info', { botId: 'b1', text: 'B'.repeat(16 * 1024) })
+  }
+
+  const req = new EventEmitter()
+  req.method = 'GET'
+  req.headers = { 'last-event-id': 'ev_1' }
+  const res = Object.assign(new EventEmitter(), {
+    writableEnded: false,
+    writableLength: 0,
+    destroyed: false,
+    writeHead() {},
+    write() { return false }, // simulate perpetually full socket buffer (never emits 'drain')
+    end() { this.writableEnded = true },
+    destroy() { this.destroyed = true },
+  })
+  await routes.handleV1(req, res, new URL('http://localhost/v1/events/stream'), checked.token, {})
+  assert.equal(res.destroyed, false, 'waits for drain before destroying')
+  assert.equal(clients.size, 1)
+  t.mock.timers.tick(14_999)
+  assert.equal(res.destroyed, false)
+  t.mock.timers.tick(1)
+  assert.equal(res.destroyed, true, 'stalled replay consumer is destroyed once drain timeout expires')
   assert.equal(clients.size, 0)
   assert.equal(counter.live(), 0)
 })

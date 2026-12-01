@@ -320,3 +320,142 @@ test('dispose awaits in-flight upload writes so no orphan temp file is left mid-
   await uploadP
   assert.deepEqual(readdirSync(dir), [], 'no orphan temp upload file remains on disk')
 })
+
+test('queued usage and audit writes abort before touching disk if host becomes read-only', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-api-ro-tail-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  let readOnlyReason
+  const auth = createApiAuth({
+    home,
+    readOnly: () => readOnlyReason,
+    botOf: () => undefined,
+    roomOf: () => undefined,
+  })
+  const tok1 = auth.createToken({ name: 'ReadOnlyTail1', scopes: ['read'], targetScope: 'all_public' })
+  const tok2 = auth.createToken({ name: 'ReadOnlyTail2', scopes: ['read'], targetScope: 'all_public' })
+  const makeReq = token => ({
+    headers: { host: 'localhost', authorization: `Bearer ${token}` },
+    url: '/v1/health',
+    socket: { remoteAddress: 'ro-test' },
+  })
+  // Queue an audit entry while writable, then immediately flip to read-only before the drain runs.
+  auth.recordAudit({ method: 'GET', path: '/v1/should-not-write', status: 200, tokenId: tok1.meta.keyId })
+  readOnlyReason = 'locked by another host'
+  await auth.flushAudit()
+  assert.deepEqual(auditLines(home), [], 'read-only transition prevents pending audit flush from writing')
+
+  // Queue usage writes while writable and flip read-only before the second queued usage write commits:
+  // use two tokens so tok1 starts writing on usageQueue while tok2 is queued behind it.
+  readOnlyReason = undefined
+  const res1 = await auth.authenticate(makeReq(tok1.token))
+  assert.equal(res1.ok, true)
+  await auth.flushUsage()
+  const beforeUsage = JSON.parse(readFileSync(join(home, 'api-token-usage.json'), 'utf8'))
+  assert.ok(Number.isFinite(beforeUsage[tok1.meta.keyId]))
+  // Start authenticating tok2, and flip read-only synchronously on the exact readOnly() call
+  // right after persistUsageAsync() checks writes() to enqueue writeUsageNow().
+  let checks = 0
+  const auth2 = createApiAuth({
+    home,
+    readOnly: () => {
+      checks += 1
+      // First call is persistUsageAsync() enqueue gate (writable); all later calls
+      // inside writeUsageNow()/writeJsonFileAtomicAsync() see read-only.
+      return checks > 1 ? 'locked before usage write' : undefined
+    },
+    botOf: () => undefined,
+    roomOf: () => undefined,
+  })
+  const res2 = await auth2.authenticate(makeReq(tok2.token))
+  assert.equal(res2.ok, true)
+  await auth2.flushUsage()
+  const afterUsage = JSON.parse(readFileSync(join(home, 'api-token-usage.json'), 'utf8'))
+  assert.equal(afterUsage[tok2.meta.keyId], undefined, 'queued usage write aborts before overwriting sidecar after read-only flip')
+  await auth.dispose()
+  await auth2.dispose()
+})
+
+test('revoking token or restricting target during async resolveAttachments blocks dispatch', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-api-att-toctou-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const bots = { b1: { id: 'b1', name: 'Chief', private: false } }
+  const rooms = { r1: { id: 'r1', name: 'Ops', members: ['b1'] } }
+  let saveGate = null
+  const rt = {
+    home,
+    ctx: {
+      get: (name) => name === 'attachments' ? {
+        saveFile: async ({ name: fileName }) => {
+          if (saveGate) await saveGate
+          return { id: 'saved', name: fileName }
+        },
+      } : undefined,
+    },
+    state: { bots, rooms },
+    botOf: id => bots[id],
+    roomOf: id => rooms[id],
+  }
+  const auth = createApiAuth(rt)
+  let botDispatches = 0
+  let groupDispatches = 0
+  const runs = {
+    startBotRun: async () => { botDispatches += 1; return { run: { runId: 'r_bot', target: { kind: 'bot', id: 'b1' }, status: 'running' }, replayed: false } },
+    startGroupRun: async () => { groupDispatches += 1; return { run: { runId: 'r_grp', target: { kind: 'group', id: 'r1' }, status: 'running' }, replayed: false } },
+  }
+  const routes = createApiRoutes(rt, { auth, runs, sseClients: new Set() })
+  t.after(async () => { await routes.dispose(); await auth.dispose() })
+
+  const stageUpload = async (principal) => {
+    const req = Readable.from([Buffer.from('attachment payload')])
+    req.method = 'POST'
+    req.headers = { 'content-type': 'application/octet-stream' }
+    let body = ''
+    const res = {
+      writeHead(status) { this.status = status },
+      write(value) { body += value },
+      end(value) { if (typeof value === 'string') body += value },
+    }
+    await routes.handleV1(req, res, new URL('http://localhost/v1/uploads'), principal, {})
+    assert.equal(res.status, 201)
+    return JSON.parse(body).uploadId
+  }
+
+  // Case 1: Token revoked while resolveAttachments is awaiting disk/attachment store.
+  const tok1 = auth.createToken({ name: 'RevokeMidResolve', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const p1 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok1.token}` }, socket: { remoteAddress: 'local' } })).token
+  const upload1 = await stageUpload(p1)
+  const gate1 = Promise.withResolvers()
+  saveGate = gate1.promise
+  const send1 = routes.service.sendToBot(p1, 'b1', { text: 'hello', attachments: [{ uploadId: upload1 }] })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  auth.revokeToken(tok1.meta.keyId)
+  gate1.resolve()
+  await assert.rejects(() => send1, error => error.status === 401 && error.code === 'api/unauthorized')
+  assert.equal(botDispatches, 0, 'revoked token must not start bot run after attachment resolution')
+
+  // Case 2: Target access restricted (group removed from token) mid-resolve.
+  const tok2 = auth.createToken({ name: 'RestrictGroup', scopes: ['read', 'message'], targetScope: 'selected', roomIds: ['r1'] })
+  const p2 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok2.token}` }, socket: { remoteAddress: 'local' } })).token
+  const upload2 = await stageUpload(p2)
+  const gate2 = Promise.withResolvers()
+  saveGate = gate2.promise
+  const send2 = routes.service.sendToGroup(p2, 'r1', { text: 'hello group', attachments: [{ uploadId: upload2 }] })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  auth.updateToken(tok2.meta.keyId, { roomIds: [] })
+  gate2.resolve()
+  await assert.rejects(() => send2, error => error.status === 403 && error.code === 'api/token-changed')
+  assert.equal(groupDispatches, 0, 'restricted token must not start group run after attachment resolution')
+
+  // Case 3: Bot dynamically turned private mid-resolve.
+  const tok3 = auth.createToken({ name: 'FlipPrivate', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const p3 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok3.token}` }, socket: { remoteAddress: 'local' } })).token
+  const upload3 = await stageUpload(p3)
+  const gate3 = Promise.withResolvers()
+  saveGate = gate3.promise
+  const send3 = routes.service.sendToBot(p3, 'b1', { text: 'hello private', attachments: [{ uploadId: upload3 }] })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  bots.b1.private = true
+  gate3.resolve()
+  await assert.rejects(() => send3, error => error.status === 404 && error.code === 'bot/not-found')
+  assert.equal(botDispatches, 0, 'newly-private bot must not start run after attachment resolution')
+})

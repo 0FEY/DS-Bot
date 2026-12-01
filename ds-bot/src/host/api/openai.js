@@ -1,6 +1,6 @@
 // Thin opt-in OpenAI-compatible adapter (/compat/openai/v1/*) backed by the exact same
 // Run coordinator, auth, scopes, and privacy filters as /v1/*.
-import { httpError, readJsonBody, sendJson } from './routes.js'
+import { createRequestAbortSignal, createSsePacer, httpError, readJsonBody, sendJson } from './routes.js'
 
 // Shared no-op 'error' absorber: keeps late EPIPE/ECONNRESET events on torn-down
 // SSE responses from surfacing as unhandled 'error' events that crash the host.
@@ -9,9 +9,7 @@ function noopErrorListener() {}
 const BOT_PREFIX = 'dsbot/bot/'
 const GROUP_PREFIX = 'dsbot/group/'
 const DEFAULT_SYNC_WAIT_SEC = 180
-// Same guards as the /v1 SSE streams: a stalled slow consumer must not grow
-// buffered bytes without bound, and a torn-down end() must actually disconnect.
-const SSE_BACKPRESSURE_LIMIT = 2 * 1024 * 1024
+// Same teardown grace as the /v1 SSE streams: a torn-down end() must actually disconnect.
 const SSE_DESTROY_GRACE_MS = 1_500
 
 function extractLastUserText(messages) {
@@ -90,10 +88,15 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
       const wantsStream = body.stream === true
       const created = Math.floor(Date.now() / 1000)
       const wait = wantsStream ? 0 : DEFAULT_SYNC_WAIT_SEC
-
-      const { run } = target.kind === 'bot'
-        ? await service.sendToBot(principal, target.id, { text, mode: 'chat', wait }, { idempotencyKey })
-        : await service.sendToGroup(principal, target.id, { text, wait }, { idempotencyKey })
+      const abort = createRequestAbortSignal(req, res)
+      let run
+      try {
+        ({ run } = target.kind === 'bot'
+          ? await service.sendToBot(principal, target.id, { text, mode: 'chat', wait }, { idempotencyKey, signal: abort.signal })
+          : await service.sendToGroup(principal, target.id, { text, wait }, { idempotencyKey, signal: abort.signal }))
+      } finally {
+        abort.cleanup()
+      }
 
       audit.targetKind = run.target.kind
       audit.targetId = run.target.id
@@ -108,6 +111,7 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
         let offTokenChange
         let expiryTimer
         let cleaned = false
+        let pacer
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-store',
@@ -116,32 +120,16 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
           'x-dsbot-status': run.status,
         })
         const dead = () => cleaned || res.writableEnded || res.destroyed === true
-        const safeWrite = (chunk) => {
-          if (dead()) { cleanup(); return false }
-          try {
-            res.write(chunk)
-          } catch {
-            cleanup()
-            return false
-          }
-          // Backpressure guard: a stalled slow socket would otherwise accumulate
-          // unbounded buffered bytes in memory. Tear the stream down cleanly.
-          if ((res.writableLength ?? 0) > SSE_BACKPRESSURE_LIMIT) {
-            cleanup()
-            try { res.destroy?.() } catch { /* already gone */ }
-            return false
-          }
-          return true
-        }
         const sendDoneAndEnd = () => {
           if (!res.writableEnded) {
-            safeWrite('data: [DONE]\n\n')
+            pacer.writeRaw('data: [DONE]\n\n')
             try { res.end() } catch { /* half-closed socket */ }
           }
         }
         const cleanup = () => {
           if (cleaned) return
           cleaned = true
+          pacer?.reset()
           if (expiryTimer !== undefined) {
             clearTimeout(expiryTimer)
             expiryTimer = undefined
@@ -161,6 +149,7 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
         const client = {
           res,
           close: () => {
+            pacer.reset()
             const hadEnded = res.writableEnded
             sendDoneAndEnd()
             if (!hadEnded) {
@@ -177,16 +166,22 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
             cleanup()
           },
         }
-        const sendChunk = (delta, finishReason = null) => {
+        pacer = createSsePacer(res, {
+          isDead: dead,
+          onCleanup: cleanup,
+          isCurrent: () => principal.isCurrent?.() !== false,
+          onUnauthorized: () => client.close(),
+        })
+        const sendChunk = (delta, finishReason = null, opts) => {
           if (principal.isCurrent?.() === false) { client.close(); return }
           if (dead()) { cleanup(); return }
-          safeWrite(`data: ${JSON.stringify({
+          pacer.enqueue(`data: ${JSON.stringify({
             id: chatId,
             object: 'chat.completion.chunk',
             created,
             model: modelId,
             choices: [{ index: 0, delta, finish_reason: finishReason }],
-          })}\n\n`)
+          })}\n\n`, opts)
         }
         sseClients.add(client)
         offTokenChange = auth?.onTokenChange?.(() => {
@@ -221,6 +216,7 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
           return true
         }
         let sawDelta = false
+        pacer.beginReplay()
         unsub = runs.subscribeRun(run.runId, (entry) => {
           if (entry.event === 'delta' && typeof entry.data?.text === 'string') {
             sawDelta = true
@@ -230,18 +226,25 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
             sendChunk({ content: `${entry.data.message.name}: ${entry.data.message.text}\n\n` })
           } else if (entry.event === 'human.required') {
             const latest = runs.getRunForPrincipal(run.runId, principal)
-            sendChunk({ content: `\n${waitingNotice(latest.ok ? latest.run : run)}` }, 'stop')
-            sendDoneAndEnd()
-            cleanup()
+            sendChunk({ content: `\n${waitingNotice(latest.ok ? latest.run : run)}` }, 'stop', {
+              afterWrite: () => {
+                sendDoneAndEnd()
+                cleanup()
+              },
+            })
           } else if (entry.event === 'run.completed' || entry.event === 'run.failed' || entry.event === 'run.stopped') {
             if (!sawDelta && entry.data?.output?.text) {
               sendChunk({ content: entry.data.output.text })
             }
-            sendChunk({}, 'stop')
-            sendDoneAndEnd()
-            cleanup()
+            sendChunk({}, 'stop', {
+              afterWrite: () => {
+                sendDoneAndEnd()
+                cleanup()
+              },
+            })
           }
         })
+        pacer.endReplay()
         if (cleaned || res.writableEnded) {
           unsub?.()
           unsub = undefined

@@ -20,6 +20,11 @@ const SSE_KEEPALIVE_MS = 20_000
 // A stalled slow consumer must never grow the kernel/app write buffer without
 // bound: past 2 MiB of unsent bytes the SSE stream is torn down instead.
 const SSE_BACKPRESSURE_LIMIT = 2 * 1024 * 1024
+// During Last-Event-ID replay, pause for 'drain' once the response requests
+// backpressure or buffers this many bytes so healthy >2 MiB replays make
+// progress instead of tripping SSE_BACKPRESSURE_LIMIT in one synchronous tick.
+const SSE_REPLAY_PAUSE_BYTES = 256 * 1024
+const SSE_REPLAY_DRAIN_TIMEOUT_MS = 15_000
 // After a teardown end(), a stalled/half-open socket gets this long to flush and
 // close before the response is destroyed — guaranteeing revoked streams actually
 // disconnect instead of lingering half-open forever.
@@ -82,8 +87,174 @@ async function avatarMutation(change) {
   }
 }
 
+export function assertPrincipalCurrent(principal) {
+  if (!principal) return
+  const tokenErr = principal.currentError?.()
+  if (tokenErr) throw httpError(tokenErr.status, tokenErr.code, tokenErr.message)
+  if (principal.isCurrent?.() === false) {
+    throw httpError(403, 'api/token-changed', 'Token authorization changed')
+  }
+}
+
+export function createRequestAbortSignal(req, res) {
+  const controller = new AbortController()
+  const abort = () => {
+    if (!controller.signal.aborted) controller.abort()
+  }
+  if (res?.destroyed || req?.aborted === true || (req?.destroyed === true && req?.readableEnded !== true && req?.complete !== true)) {
+    abort()
+    return { signal: controller.signal, cleanup: () => {} }
+  }
+  const onResClose = () => {
+    if (!res?.writableEnded) abort()
+  }
+  res?.on?.('close', onResClose)
+  req?.on?.('aborted', abort)
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      res?.removeListener?.('close', onResClose)
+      req?.removeListener?.('aborted', abort)
+    },
+  }
+}
+
+export function createSsePacer(res, { isDead, onCleanup, isCurrent, onUnauthorized }) {
+  const queue = []
+  let replaying = false
+  let collectingReplay = false
+  let liveQueuedBytes = 0
+  let waitingDrain = false
+  let drainListener = null
+  let drainTimer = null
+
+  const clearDrainWait = () => {
+    if (drainTimer !== null) {
+      clearTimeout(drainTimer)
+      drainTimer = null
+    }
+    if (drainListener !== null) {
+      res.removeListener?.('drain', drainListener)
+      drainListener = null
+    }
+    waitingDrain = false
+  }
+
+  const reset = () => {
+    clearDrainWait()
+    queue.length = 0
+    liveQueuedBytes = 0
+    replaying = false
+    collectingReplay = false
+  }
+
+  const destroySlow = () => {
+    reset()
+    onCleanup()
+    try { res.destroy?.() } catch { /* already gone */ }
+  }
+
+  const writeRaw = (chunk) => {
+    if (isDead()) { onCleanup(); return false }
+    try {
+      res.write(chunk)
+    } catch {
+      onCleanup()
+      return false
+    }
+    if ((res.writableLength ?? 0) > SSE_BACKPRESSURE_LIMIT) {
+      destroySlow()
+      return false
+    }
+    return true
+  }
+
+  const pump = () => {
+    if (waitingDrain) return
+    while (queue.length > 0) {
+      if (isDead()) { reset(); onCleanup(); return }
+      if (isCurrent?.() === false) { reset(); onUnauthorized(); return }
+      const item = queue.shift()
+      if (item.live) liveQueuedBytes = Math.max(0, liveQueuedBytes - item.bytes)
+      let ok = true
+      try {
+        ok = res.write(item.chunk) !== false
+      } catch {
+        reset()
+        onCleanup()
+        return
+      }
+      if (item.afterWrite) {
+        item.afterWrite()
+        if (isDead()) { reset(); return }
+      }
+      const needsDrain = !ok || (res.writableLength ?? 0) >= SSE_REPLAY_PAUSE_BYTES
+      if (needsDrain) {
+        if (typeof res.once === 'function') {
+          waitingDrain = true
+          const onDrain = () => {
+            clearDrainWait()
+            pump()
+          }
+          drainListener = onDrain
+          drainTimer = setTimeout(() => {
+            destroySlow()
+          }, SSE_REPLAY_DRAIN_TIMEOUT_MS)
+          drainTimer.unref?.()
+          res.once('drain', onDrain)
+          return
+        }
+        if ((res.writableLength ?? 0) > SSE_BACKPRESSURE_LIMIT) {
+          destroySlow()
+          return
+        }
+      }
+    }
+    replaying = false
+  }
+
+  const enqueue = (chunk, { afterWrite } = {}) => {
+    if (isDead()) { onCleanup(); return false }
+    if (isCurrent?.() === false) { onUnauthorized(); return false }
+    if (replaying) {
+      const bytes = Buffer.byteLength(chunk)
+      const live = !collectingReplay
+      if (live) {
+        liveQueuedBytes += bytes
+        if (liveQueuedBytes > SSE_BACKPRESSURE_LIMIT) {
+          destroySlow()
+          return false
+        }
+      }
+      queue.push({ chunk, bytes, live, afterWrite })
+      if (!collectingReplay && !waitingDrain) pump()
+      return true
+    }
+    const ok = writeRaw(chunk)
+    if (ok && afterWrite) afterWrite()
+    return ok
+  }
+
+  return {
+    beginReplay: () => {
+      if (isDead()) return
+      replaying = true
+      collectingReplay = true
+    },
+    endReplay: () => {
+      collectingReplay = false
+      if (!replaying) return
+      pump()
+    },
+    enqueue,
+    writeRaw,
+    isReplaying: () => replaying,
+    reset,
+  }
+}
+
 export function sendJson(res, status, data, extraHeaders = {}) {
-  if (res.writableEnded) return
+  if (res.writableEnded || res.destroyed) return
   const payload = JSON.stringify(data)
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -292,10 +463,12 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     }
   }
 
-  async function resolveAttachments(principal, rawAttachments) {
+  async function resolveAttachments(principal, rawAttachments, { signal } = {}) {
     if (!Array.isArray(rawAttachments) || rawAttachments.length === 0) return []
     const resolved = []
     for (const item of rawAttachments) {
+      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+      assertPrincipalCurrent(principal)
       const uploadId = typeof item === 'string' ? item : String(item?.uploadId ?? '')
       const staged = uploads.get(uploadId)
       if (staged === undefined || staged.tokenId !== principal.keyId) {
@@ -311,6 +484,8 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         }
         throw error
       }
+      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+      assertPrincipalCurrent(principal)
       if (IMAGE_MIMES.has(staged.mime)) {
         resolved.push({
           id: uploadId,
@@ -341,6 +516,11 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
   function assertBotAccess(principal, id) {
     const access = principal.assertBotAccess(id)
+    if (!access.ok) throw httpError(access.status, access.code, access.message)
+  }
+
+  function assertRoomAccess(principal, id) {
+    const access = principal.assertRoomAccess(id)
     if (!access.ok) throw httpError(access.status, access.code, access.message)
   }
 
@@ -470,10 +650,13 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       }
     },
 
-    async sendToBot(principal, botId, body, { idempotencyKey } = {}) {
+    async sendToBot(principal, botId, body, { idempotencyKey, signal } = {}) {
       requireScope(principal, 'message')
       const bot = findAuthorizedBot(principal, botId)
-      const attachments = await resolveAttachments(principal, body.attachments)
+      const attachments = await resolveAttachments(principal, body.attachments, { signal })
+      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+      assertPrincipalCurrent(principal)
+      assertBotAccess(principal, bot.id)
       const mode = body.mode === 'task' ? 'task' : 'chat'
       const { run, replayed } = await runs.startBotRun({
         principal,
@@ -485,14 +668,22 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         idempotencyKey,
       })
       const waitSec = Number(body.wait ?? body.waitSeconds ?? 0)
-      const finalRun = !replayed && waitSec > 0 ? await runs.waitForRun(run.runId, waitSec) : run
-      return { run: finalRun, replayed }
+      if (!replayed && waitSec > 0) {
+        const finalRun = await runs.waitForRun(run.runId, waitSec, { principal, signal })
+        return { run: finalRun, replayed }
+      }
+      assertPrincipalCurrent(principal)
+      assertBotAccess(principal, bot.id)
+      return { run, replayed }
     },
 
-    async sendToGroup(principal, groupId, body, { idempotencyKey } = {}) {
+    async sendToGroup(principal, groupId, body, { idempotencyKey, signal } = {}) {
       requireScope(principal, 'message')
       const room = findAuthorizedGroup(principal, groupId)
-      const attachments = await resolveAttachments(principal, body.attachments)
+      const attachments = await resolveAttachments(principal, body.attachments, { signal })
+      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+      assertPrincipalCurrent(principal)
+      assertRoomAccess(principal, room.id)
       const { run, replayed } = await runs.startGroupRun({
         principal,
         room,
@@ -502,8 +693,13 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         idempotencyKey,
       })
       const waitSec = Number(body.wait ?? body.waitSeconds ?? 0)
-      const finalRun = !replayed && waitSec > 0 ? await runs.waitForRun(run.runId, waitSec) : run
-      return { run: finalRun, replayed }
+      if (!replayed && waitSec > 0) {
+        const finalRun = await runs.waitForRun(run.runId, waitSec, { principal, signal })
+        return { run: finalRun, replayed }
+      }
+      assertPrincipalCurrent(principal)
+      assertRoomAccess(principal, room.id)
+      return { run, replayed }
     },
 
     listRuns(principal, query = {}) {
@@ -888,30 +1084,16 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       connection: 'keep-alive',
     })
     const dead = () => cleaned || res.writableEnded || res.destroyed === true
-    const safeWrite = (chunk) => {
-      if (dead()) { cleanup(); return false }
-      try {
-        res.write(chunk)
-      } catch {
-        cleanup()
-        return false
-      }
-      // Backpressure guard: a stalled slow socket would otherwise accumulate
-      // unbounded buffered bytes in memory. Tear the stream down cleanly.
-      if ((res.writableLength ?? 0) > SSE_BACKPRESSURE_LIMIT) {
-        cleanup()
-        try { res.destroy?.() } catch { /* already gone */ }
-        return false
-      }
-      return true
-    }
+    let pacer
     const keepalive = setInterval(() => {
-      safeWrite(': keepalive\n\n')
+      if (pacer.isReplaying()) return
+      pacer.writeRaw(': keepalive\n\n')
     }, SSE_KEEPALIVE_MS)
     keepalive.unref?.()
     const cleanup = () => {
       if (cleaned) return
       cleaned = true
+      pacer?.reset()
       clearInterval(keepalive)
       if (expiryTimer !== undefined) {
         clearTimeout(expiryTimer)
@@ -935,8 +1117,9 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     const client = {
       res,
       close: () => {
+        pacer.reset()
         if (!res.writableEnded) {
-          safeWrite('event: shutdown\ndata: {"reason":"server_shutdown"}\n\n')
+          pacer.writeRaw('event: shutdown\ndata: {"reason":"server_shutdown"}\n\n')
           try { res.end() } catch {}
           // A slow or stalled socket can swallow end() without ever flushing
           // or closing; guarantee a revoked/expired stream actually disconnects.
@@ -951,14 +1134,20 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         cleanup()
       },
     }
-    const writeEvent = (event, data, id) => {
+    pacer = createSsePacer(res, {
+      isDead: dead,
+      onCleanup: cleanup,
+      isCurrent: () => principal?.isCurrent?.() !== false,
+      onUnauthorized: () => client.close(),
+    })
+    const writeEvent = (event, data, id, opts) => {
       if (principal?.isCurrent?.() === false) { client.close(); return }
       if (dead()) { cleanup(); return }
       const lines = []
       if (id !== undefined) lines.push(`id: ${id}`)
       lines.push(`event: ${event}`)
       lines.push(`data: ${JSON.stringify(data)}`)
-      safeWrite(`${lines.join('\n')}\n\n`)
+      pacer.enqueue(`${lines.join('\n')}\n\n`, opts)
     }
     sseClients.add(client)
     offTokenChange = auth?.onTokenChange?.(() => {
@@ -989,6 +1178,8 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     }
     return {
       writeEvent,
+      beginReplay: pacer.beginReplay,
+      endReplay: pacer.endReplay,
       cleanup,
       onClose: (fn) => {
         if (cleaned) { fn(); return }
@@ -1047,6 +1238,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       mime = contentType.split(';')[0].trim() || 'application/octet-stream'
     }
 
+    assertPrincipalCurrent(principal)
     checkCapacity(bytes.length)
     mime = mimeOf(bytes) ?? 'application/octet-stream'
     const uploadId = `upl_${randomBytes(8).toString('hex')}`
@@ -1122,6 +1314,10 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       throw httpError(404, 'file/not-found', 'File not found')
     }
 
+    assertPrincipalCurrent(principal)
+    if (desc.botId !== undefined) assertBotAccess(principal, desc.botId)
+    else if (desc.roomId !== undefined) assertRoomAccess(principal, desc.roomId)
+
     const safeName = name.replace(/["\r\n]/g, '_')
     res.writeHead(200, {
       'content-type': mime,
@@ -1134,19 +1330,22 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
   function streamRunSse(req, res, runId, principal) {
     const lastEventId = req.headers['last-event-id'] ? String(req.headers['last-event-id']) : undefined
-    const { writeEvent, cleanup, onClose } = openSse(res, req, principal)
+    const { writeEvent, beginReplay, endReplay, cleanup, onClose } = openSse(res, req, principal)
     if (res.writableEnded) return
     const endSafely = () => {
       if (!res.writableEnded) {
         try { res.end() } catch { /* half-closed socket */ }
       }
     }
+    beginReplay()
     const unsub = runs.subscribeRun(runId, (entry) => {
-      writeEvent(entry.event, entry.data, entry.id)
-      if (entry.event === 'run.completed' || entry.event === 'run.failed' || entry.event === 'run.stopped') {
-        endSafely()
-        cleanup()
-      }
+      const terminal = entry.event === 'run.completed' || entry.event === 'run.failed' || entry.event === 'run.stopped'
+      writeEvent(entry.event, entry.data, entry.id, terminal ? {
+        afterWrite: () => {
+          endSafely()
+          cleanup()
+        },
+      } : undefined)
     }, { lastEventId })
     if (unsub === null) {
       endSafely()
@@ -1154,6 +1353,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       return
     }
     onClose(unsub)
+    endReplay()
   }
 
   function streamGlobalEvents(req, res, principal, url) {
@@ -1180,10 +1380,10 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       return true
     }
 
-    const { writeEvent, onClose } = openSse(res, req, principal)
-    writeEvent('hello', { apiVersion: 'v1', revision: state.revision })
+    const { writeEvent, beginReplay, endReplay, onClose } = openSse(res, req, principal)
     if (res.writableEnded) return
-
+    beginReplay()
+    writeEvent('hello', { apiVersion: 'v1', revision: state.revision })
     if (lastEventId) {
       const idx = globalBuffer.findIndex(item => item.id === lastEventId)
       if (idx >= 0) {
@@ -1192,13 +1392,13 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         }
       }
     }
-    if (res.writableEnded) return
     const listener = (record) => {
       if (visible(record)) writeEvent(record.event, record.data, record.id)
     }
     globalSubscribers.add(listener)
     onClose(() => { globalSubscribers.delete(listener); syncFeedTap() })
     syncFeedTap()
+    endReplay()
   }
 
   async function handleV1(req, res, url, principal, audit) {
@@ -1270,7 +1470,13 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
           const body = await readJsonBody(req)
           const idempotencyKey = req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : undefined
           const wantsStream = body.stream === true || String(req.headers.accept ?? '').includes('text/event-stream')
-          const { run } = await service.sendToBot(principal, id, wantsStream ? { ...body, wait: 0 } : body, { idempotencyKey })
+          const abort = createRequestAbortSignal(req, res)
+          let run
+          try {
+            ({ run } = await service.sendToBot(principal, id, wantsStream ? { ...body, wait: 0 } : body, { idempotencyKey, signal: abort.signal }))
+          } finally {
+            abort.cleanup()
+          }
           audit.targetKind = 'bot'
           audit.targetId = run.target.id
           audit.targetName = run.target.name
@@ -1363,7 +1569,13 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
           const body = await readJsonBody(req)
           const idempotencyKey = req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : undefined
           const wantsStream = body.stream === true || String(req.headers.accept ?? '').includes('text/event-stream')
-          const { run } = await service.sendToGroup(principal, id, wantsStream ? { ...body, wait: 0 } : body, { idempotencyKey })
+          const abort = createRequestAbortSignal(req, res)
+          let run
+          try {
+            ({ run } = await service.sendToGroup(principal, id, wantsStream ? { ...body, wait: 0 } : body, { idempotencyKey, signal: abort.signal }))
+          } finally {
+            abort.cleanup()
+          }
           audit.targetKind = 'group'
           audit.targetId = run.target.id
           audit.targetName = run.target.name

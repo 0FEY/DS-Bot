@@ -11,8 +11,8 @@ import { createApiRoutes, UPLOAD_BODY_LIMIT } from '../src/host/api/routes.js'
 
 function authHarness(t) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-api-limits-'))
-  t.after(() => rmSync(home, { recursive: true, force: true }))
   const auth = createApiAuth({ home, botOf: () => undefined, roomOf: () => undefined })
+  t.after(async () => { await auth.dispose(); rmSync(home, { recursive: true, force: true }) })
   const created = auth.createToken({ name: 'Limited', targetScope: 'all_public' })
   const req = (token = created.token, address = '127.0.0.1') => ({
     headers: { host: 'localhost', authorization: `Bearer ${token}` }, url: '/v1/health',
@@ -100,6 +100,23 @@ test('failed-auth attempts are bounded before scrypt and isolated per remote add
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   t.mock.timers.tick(60_001)
   assert.equal((await auth.authenticate(req(created.token, 'attacker'))).ok, true)
+})
+
+test('warm-cache concurrent valid bursts never hit failed-auth 429', async t => {
+  const { auth, created, req } = authHarness(t)
+  let derivations = 0
+  const hook = createHook({ init: (_id, type) => { if (type === 'SCRYPTREQUEST') derivations += 1 } })
+  hook.enable()
+  t.after(() => hook.disable())
+  // Warm the verification cache once.
+  assert.equal((await auth.authenticate(req(created.token, '127.0.0.1'))).ok, true)
+  assert.equal(derivations, 1)
+  // Fire 20 parallel valid requests from the same loopback IP: none may trip
+  // AUTH_FAILURE_LIMIT (10) while awaiting reloadTokensAsync().
+  const burst = await Promise.all(Array.from({ length: 20 }, () => auth.authenticate(req(created.token, '127.0.0.1'))))
+  assert.equal(burst.filter(result => result.ok).length, 20, `statuses: ${burst.map(r => r.status ?? 200).join(',')}`)
+  assert.equal(derivations, 1, 'warm-cache burst runs zero extra scrypt derivations')
+  await auth.dispose()
 })
 
 test('unauthenticated browser traffic never consumes the failed-secret budget', async t => {

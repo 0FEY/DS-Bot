@@ -1,7 +1,7 @@
 // External API configuration, token store, scope/target authorization, rate limits,
 // DNS-rebinding guards, and metadata-only audit log.
 import { createHash, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs'
 import { appendFile, chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { isIP } from 'node:net'
 import { join } from 'node:path'
@@ -189,6 +189,10 @@ export function createApiAuth(rt) {
   // before the mutation must never clobber the newer in-memory state.
   let tokenMutationSeq = 0
   const tokenChangeListeners = new Set()
+  let tokenWatcher = null
+  let externalReloadInFlight = false
+  let externalReloadPending = false
+  let disposed = false
   // Sliding 60-second request timestamps per token keyId for optional per-minute limits.
   const rateWindows = new Map()
   // Active concurrent run counter per token keyId.
@@ -200,14 +204,59 @@ export function createApiAuth(rt) {
 
   const writes = () => rt.readOnly?.() === undefined
 
+  function stopTokenWatcher() {
+    if (tokenWatcher === null) return
+    const watcher = tokenWatcher
+    tokenWatcher = null
+    try { watcher.close() } catch { /* already closed */ }
+  }
+
+  function triggerExternalReload() {
+    if (disposed) return
+    if (externalReloadInFlight) {
+      externalReloadPending = true
+      return
+    }
+    externalReloadInFlight = true
+    void reloadTokensAsync().finally(() => {
+      externalReloadInFlight = false
+      if (externalReloadPending) {
+        externalReloadPending = false
+        if (!disposed && tokenChangeListeners.size > 0) triggerExternalReload()
+      }
+    })
+  }
+
+  function syncTokenWatcher() {
+    if (disposed || tokenChangeListeners.size === 0) {
+      stopTokenWatcher()
+      return
+    }
+    if (tokenWatcher !== null) return
+    try {
+      tokenWatcher = watch(rt.home, { persistent: false }, (_eventType, filename) => {
+        if (filename && String(filename) !== TOKENS_FILE) return
+        triggerExternalReload()
+      })
+      tokenWatcher.unref?.()
+      tokenWatcher.on('error', () => {
+        stopTokenWatcher()
+      })
+    } catch {
+      tokenWatcher = null
+    }
+  }
+
   function onTokenChange(listener) {
     if (typeof listener !== 'function') return () => {}
     tokenChangeListeners.add(listener)
+    syncTokenWatcher()
     let active = true
     return () => {
       if (!active) return
       active = false
       tokenChangeListeners.delete(listener)
+      syncTokenWatcher()
     }
   }
 
@@ -324,17 +373,6 @@ export function createApiAuth(rt) {
     } catch { /* absent or corrupt sidecar is non-fatal */ }
   }
 
-  const loadUsageAsync = async () => {
-    try {
-      const raw = JSON.parse(await readFile(tokenUsagePath, 'utf8'))
-      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-        for (const [key, value] of Object.entries(raw)) {
-          if (Number.isFinite(value) && value > (tokenUsage[key] ?? 0)) tokenUsage[key] = value
-        }
-      }
-    } catch { /* absent or corrupt sidecar is non-fatal */ }
-  }
-
   // Usage sidecar merged with the tokens-file copy: take the newest so a
   // restart never regresses a token's last-use timestamp.
   const usageOf = (entry) => {
@@ -362,9 +400,10 @@ export function createApiAuth(rt) {
     return applyLoadedTokens(loadTokensSync())
   }
 
+  // Hot-path auth reload reads api-tokens.json only; api-token-usage.json is
+  // maintained in-process and merged via reloadTokens() on startup/admin reads.
   const reloadTokensAsync = async () => {
     const seqBefore = tokenMutationSeq
-    await loadUsageAsync()
     const raw = await loadTokensAsync()
     if (seqBefore !== tokenMutationSeq) return tokens
     return applyLoadedTokens(raw)
@@ -384,8 +423,10 @@ export function createApiAuth(rt) {
     auditDirReady = true
   }
 
-  async function writeJsonFileAtomicAsync(targetPath, payload) {
+  async function writeJsonFileAtomicAsync(targetPath, payload, { canWrite } = {}) {
+    if (canWrite && !canWrite()) return
     await ensureHomeDirAsync()
+    if (canWrite && !canWrite()) return
     const temp = `${targetPath}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
     try {
       try {
@@ -394,17 +435,21 @@ export function createApiAuth(rt) {
         if (error?.code !== 'ENOENT') throw error
         auditDirReady = false
         await ensureHomeDirAsync()
+        if (canWrite && !canWrite()) return
         await writeFile(temp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
       }
       try { await chmod(temp, 0o600) } catch { /* windows */ }
+      if (canWrite && !canWrite()) return
       await renameWithRetry(temp, targetPath)
     } finally {
-      // A failed rename must never strand its temp file beside the target.
+      // A failed rename (or read-only abort) must never strand its temp file beside the target.
       await rm(temp, { force: true }).catch(() => {})
     }
   }
 
   async function writeUsageNow() {
+    // Re-check write lock before touching disk: host may have turned read-only while queued.
+    if (!writes()) return
     // Prune entries whose token no longer exists so the sidecar stays bounded.
     const live = new Set(tokens.map(item => item.keyId))
     const snapshot = Object.create(null)
@@ -412,7 +457,7 @@ export function createApiAuth(rt) {
       if (live.has(key)) snapshot[key] = value
     }
     try {
-      await writeJsonFileAtomicAsync(tokenUsagePath, `${JSON.stringify(snapshot, null, 2)}\n`)
+      await writeJsonFileAtomicAsync(tokenUsagePath, `${JSON.stringify(snapshot, null, 2)}\n`, { canWrite: writes })
     } catch { /* usage timestamps are best-effort metadata */ }
   }
 
@@ -679,17 +724,69 @@ export function createApiAuth(rt) {
     return { ok: true }
   }
 
-  async function checkSecret(entry, secret, presented) {
+  function pruneAuthAttempts(now) {
+    for (const [address, attempts] of authAttempts) {
+      const live = attempts.filter(at => now - at < AUTH_WINDOW_MS)
+      if (live.length === 0) authAttempts.delete(address)
+      else authAttempts.set(address, live)
+    }
+  }
+
+  function authRateLimited(address, now) {
+    const attempts = authAttempts.get(address)
+    if (!attempts || attempts.length < AUTH_FAILURE_LIMIT) return null
+    return {
+      ok: false,
+      status: 429,
+      code: 'api/auth-rate-limited',
+      message: 'Too many failed authentication attempts',
+      details: { retryAfterMs: Math.max(1, AUTH_WINDOW_MS - (now - (attempts[0] ?? now))) },
+    }
+  }
+
+  function reserveAuthAttempt(address) {
+    const now = Date.now()
+    pruneAuthAttempts(now)
+    const limited = authRateLimited(address, now)
+    if (limited !== null) return { ok: false, response: limited }
+    const attempts = authAttempts.get(address) ?? []
+    if (!authAttempts.has(address) && authAttempts.size >= AUTH_CACHE_LIMIT) {
+      authAttempts.delete(authAttempts.keys().next().value)
+    }
+    attempts.push(now)
+    authAttempts.set(address, attempts)
+    let released = false
+    return {
+      ok: true,
+      release: () => {
+        if (released) return
+        released = true
+        const current = authAttempts.get(address)
+        const index = current?.indexOf(now) ?? -1
+        if (index >= 0) current.splice(index, 1)
+        if (current?.length === 0) authAttempts.delete(address)
+      },
+    }
+  }
+
+  async function checkSecret(entry, secret, presented, ensureAttemptSlot) {
     const fingerprint = tokenFingerprint(entry)
     const key = `${entry.keyId}:${hashSha256Raw(secret || presented)}`
     const cached = verified.get(key)
-    if (cached?.fingerprint === fingerprint && cached.until > Date.now()) return true
-    if (!await verifySecret(entry, secret, presented)) return false
+    if (cached?.fingerprint === fingerprint && cached.until > Date.now()) return { matched: true }
+    // Reserve the failed-attempt slot only on a verified-cache miss, right
+    // before running expensive secret verification — never while awaiting
+    // reloadTokensAsync() on a warm valid burst.
+    const slot = ensureAttemptSlot()
+    if (!slot.ok) return { rateLimited: slot.response }
+    if (!await verifySecret(entry, secret, presented)) return { matched: false, secretChecked: true }
     await reloadTokensAsync()
-    if (!tokens.some(item => item.keyId === entry.keyId && tokenFingerprint(item) === fingerprint)) return false
+    if (!tokens.some(item => item.keyId === entry.keyId && tokenFingerprint(item) === fingerprint)) {
+      return { matched: false, secretChecked: true }
+    }
     if (verified.size >= AUTH_CACHE_LIMIT) verified.delete(verified.keys().next().value)
     verified.set(key, { fingerprint, until: Date.now() + VERIFICATION_TTL_MS })
-    return true
+    return { matched: true }
   }
 
   async function authenticate(req) {
@@ -709,114 +806,101 @@ export function createApiAuth(rt) {
       : !presented.startsWith('dsb_') || presented.length <= 4)) {
       return { ok: false, status: 401, code: 'api/unauthorized', message: 'Invalid API token' }
     }
-    const now = Date.now()
-    for (const [address, attempts] of authAttempts) {
-      const live = attempts.filter(at => now - at < AUTH_WINDOW_MS)
-      if (live.length === 0) authAttempts.delete(address)
-      else authAttempts.set(address, live)
-    }
     const address = req.socket?.remoteAddress ?? 'unknown'
-    const attempts = authAttempts.get(address) ?? []
-    if (attempts.length >= AUTH_FAILURE_LIMIT) {
-      return { ok: false, status: 429, code: 'api/auth-rate-limited', message: 'Too many failed authentication attempts', details: { retryAfterMs: Math.max(1, AUTH_WINDOW_MS - (now - (attempts[0] ?? now))) } }
-    }
-    if (!authAttempts.has(address) && authAttempts.size >= AUTH_CACHE_LIMIT) {
-      authAttempts.delete(authAttempts.keys().next().value)
-    }
-    attempts.push(now)
-    authAttempts.set(address, attempts)
-    const { failedSecret, ...result } = await authenticateToken(req)
-    if (!failedSecret) {
-      const current = authAttempts.get(address)
-      const index = current?.indexOf(now) ?? -1
-      if (index >= 0) current.splice(index, 1)
-      if (current?.length === 0) authAttempts.delete(address)
-    }
-    return result
-  }
+    const now = Date.now()
+    pruneAuthAttempts(now)
+    const alreadyLimited = authRateLimited(address, now)
+    if (alreadyLimited !== null) return alreadyLimited
 
-  async function authenticateToken(req) {
-    const originCheck = checkRequestOrigin(req)
-    if (!originCheck.ok) return originCheck
-
-    const reqUrl = String(req.url ?? '')
-    if (QUERY_SECRET_RE.test(reqUrl)) {
-      return { ok: false, status: 401, code: 'api/token-in-query', message: 'Send the API token in the Authorization header, never in URL query parameters' }
-    }
-
-    const raw = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : ''
-    if (!raw.startsWith('Bearer ')) {
-      return { ok: false, status: 401, code: 'api/unauthorized', message: 'Missing Bearer token' }
-    }
-    const presented = raw.slice('Bearer '.length).trim()
     await reloadTokensAsync()
+
+    let reserved = null
+    const ensureAttemptSlot = () => {
+      if (reserved !== null) return reserved
+      reserved = reserveAuthAttempt(address)
+      return reserved
+    }
+
     let entry
-    let secretChecked = false
-    if (presented.startsWith(TOKEN_PREFIX)) {
-      const rest = presented.slice(TOKEN_PREFIX.length)
-      const sep = rest.indexOf('_')
-      if (sep <= 0) {
-        return { ok: false, status: 401, code: 'api/unauthorized', message: 'Invalid API token' }
-      }
-      const keyId = rest.slice(0, sep)
-      const secret = rest.slice(sep + 1)
-      if (secret === '') {
-        return { ok: false, status: 401, code: 'api/unauthorized', message: 'Invalid API token' }
-      }
-      const candidate = tokens.find(item => item.keyId === keyId && item.revoked !== true)
-      if (candidate !== undefined) {
-        secretChecked = true
-        if (await checkSecret(candidate, secret, presented)) entry = candidate
-      }
-    } else if (presented.startsWith('dsb_')) {
-      // Support tokens migrated from v0.3.9 mcp.json (raw sha256 hashes of `dsb_<secret>`).
-      for (const item of tokens) {
-        if (item.revoked !== true && item.hashAlgo === 'sha256-raw') {
-          secretChecked = true
-          if (await checkSecret(item, '', presented)) {
-            entry = item
-            break
+    let failedSecret = false
+    try {
+      if (modern) {
+        const keyId = rest.slice(0, separator)
+        const secret = rest.slice(separator + 1)
+        const candidate = tokens.find(item => item.keyId === keyId && item.revoked !== true)
+        if (candidate !== undefined) {
+          const checked = await checkSecret(candidate, secret, presented, ensureAttemptSlot)
+          if (checked.rateLimited) return checked.rateLimited
+          if (checked.matched) entry = candidate
+          else if (checked.secretChecked) failedSecret = true
+        }
+      } else {
+        // Support tokens migrated from v0.3.9 mcp.json (raw sha256 hashes of `dsb_<secret>`).
+        for (const item of tokens) {
+          if (item.revoked !== true && item.hashAlgo === 'sha256-raw') {
+            const checked = await checkSecret(item, '', presented, ensureAttemptSlot)
+            if (checked.rateLimited) return checked.rateLimited
+            if (checked.matched) {
+              entry = item
+              break
+            }
+            if (checked.secretChecked) failedSecret = true
           }
         }
       }
-    }
-    if (entry === undefined) {
-      return { ok: false, status: 401, code: 'api/unauthorized', message: 'Invalid API token', failedSecret: secretChecked }
-    }
-    const current = tokens.find(item => item.keyId === entry.keyId)
-    if (!current || tokenFingerprint(current) !== tokenFingerprint(entry)) {
-      return { ok: false, status: 401, code: 'api/unauthorized', message: 'API token changed during verification' }
-    }
-    entry = current
-    if (entry.paused === true) {
-      return { ok: false, status: 403, code: 'api/token-paused', message: 'This API token is paused' }
-    }
-    if (typeof entry.expiresAt === 'number' && Date.now() >= entry.expiresAt) {
-      return { ok: false, status: 401, code: 'api/token-expired', message: 'This API token has expired' }
-    }
+      if (entry === undefined) {
+        return { ok: false, status: 401, code: 'api/unauthorized', message: 'Invalid API token' }
+      }
+      const current = tokens.find(item => item.keyId === entry.keyId)
+      if (!current || tokenFingerprint(current) !== tokenFingerprint(entry)) {
+        return { ok: false, status: 401, code: 'api/unauthorized', message: 'API token changed during verification' }
+      }
+      entry = current
+      if (entry.paused === true) {
+        return { ok: false, status: 403, code: 'api/token-paused', message: 'This API token is paused' }
+      }
+      if (typeof entry.expiresAt === 'number' && Date.now() >= entry.expiresAt) {
+        return { ok: false, status: 401, code: 'api/token-expired', message: 'This API token has expired' }
+      }
 
-    // Build the principal BEFORE any further await: once the entry is validated,
-    // the auth decision is final. The usage persist is fire-and-forget so no disk
-    // latency (and no TOCTOU window) exists on the authentication hot path.
-    const principal = buildPrincipal(entry)
-    const now = Date.now()
-    const lastUsed = usageOf(entry)
-    if (!lastUsed || now - lastUsed >= LAST_USED_THROTTLE_MS) {
-      tokenUsage[entry.keyId] = now
-      void persistUsageAsync()
+      // Build the principal BEFORE any further await: once the entry is validated,
+      // the auth decision is final. The usage persist is fire-and-forget so no disk
+      // latency (and no TOCTOU window) exists on the authentication hot path.
+      const principal = buildPrincipal(entry)
+      const usedAt = Date.now()
+      const lastUsed = usageOf(entry)
+      if (!lastUsed || usedAt - lastUsed >= LAST_USED_THROTTLE_MS) {
+        tokenUsage[entry.keyId] = usedAt
+        void persistUsageAsync()
+      }
+      return { ok: true, token: principal }
+    } finally {
+      if (entry !== undefined || !failedSecret) {
+        reserved?.release?.()
+      }
     }
-    return { ok: true, token: principal }
   }
 
   // Builds a live authorization principal that always re-checks current Bot privacy on rt.state.
   function buildPrincipal(entry) {
     const fingerprint = tokenFingerprint(entry)
-    const isCurrent = () => {
+    const currentError = () => {
       const current = tokens.find(item => item.keyId === entry.keyId)
-      return current !== undefined && current.revoked !== true && current.paused !== true
-        && !(typeof current.expiresAt === 'number' && Date.now() >= current.expiresAt)
-        && tokenFingerprint(current) === fingerprint
+      if (current === undefined || current.revoked === true) {
+        return { status: 401, code: 'api/unauthorized', message: 'API token was revoked' }
+      }
+      if (current.paused === true) {
+        return { status: 403, code: 'api/token-paused', message: 'This API token is paused' }
+      }
+      if (typeof current.expiresAt === 'number' && Date.now() >= current.expiresAt) {
+        return { status: 401, code: 'api/token-expired', message: 'This API token has expired' }
+      }
+      if (tokenFingerprint(current) !== fingerprint) {
+        return { status: 403, code: 'api/token-changed', message: 'Token authorization changed' }
+      }
+      return null
     }
+    const isCurrent = () => currentError() === null
     const scopes = new Set(normalizeTokenScopes(entry.scopes))
     // Compatibility with event-driven branch's `allowedTargets` array.
     const legacyTargets = Array.isArray(entry.allowedTargets) ? entry.allowedTargets.filter(id => typeof id === 'string') : []
@@ -882,6 +966,7 @@ export function createApiAuth(rt) {
       rateLimitPerMin: positiveLimit(entry.rateLimitPerMin, config.rateLimitPerMin),
       hasScope,
       isCurrent,
+      currentError,
       canAccessBot,
       canAccessRoom,
       assertBotAccess,
@@ -947,6 +1032,7 @@ export function createApiAuth(rt) {
   }
 
   async function rotateAuditAsync() {
+    if (!writes()) return
     let temp = null
     try {
       const raw = await readFile(auditPath, 'utf8')
@@ -973,10 +1059,20 @@ export function createApiAuth(rt) {
         // immediately so the clear's rm executes BEFORE any post-clear entries
         // are drained, never deleting lines recorded after the clear.
         if (auditEpoch !== epoch) return
+        // Re-check write lock before touching disk: host may have turned
+        // read-only after entries were queued.
+        if (!writes()) {
+          auditPending.length = 0
+          return
+        }
         const batch = auditPending.splice(0, auditPending.length)
         const payload = batch.join('')
         try {
           await ensureHomeDirAsync()
+          if (!writes()) {
+            auditPending.length = 0
+            return
+          }
           try {
             await appendFile(auditPath, payload, { encoding: 'utf8', mode: 0o600 })
           } catch (error) {
@@ -1069,13 +1165,16 @@ export function createApiAuth(rt) {
     auditPending.length = 0
     writesSinceRotate = 0
     return enqueueAudit(async () => {
+      if (!writes()) return false
       try { await rm(auditPath, { force: true }) } catch {}
       return true
     })
   }
 
   function dispose() {
+    disposed = true
     tokenChangeListeners.clear()
+    stopTokenWatcher()
     return Promise.all([auditQueue, usageQueue]).then(() => {})
   }
 
