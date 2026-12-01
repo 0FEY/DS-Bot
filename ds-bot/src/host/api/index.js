@@ -34,7 +34,7 @@ export function install(rt) {
   const runs = createRunCoordinator(rt, auth)
   const routes = createApiRoutes(rt, { auth, runs, sseClients })
   const mcp = createMcpHandler({ auth, service: routes.service })
-  const openai = createOpenAiHandler({ auth, service: routes.service, runs, sseClients })
+  const openai = createOpenAiHandler({ auth, service: routes.service, runs, sseClients, onStateChange: rt.onSaved })
 
   let server = null
   let boundHost = null
@@ -157,6 +157,17 @@ export function install(rt) {
       nextServer.once('listening', onListening)
       nextServer.listen(port, host)
     })
+    if (rt.readOnly?.() !== undefined) {
+      await new Promise((resolve) => {
+        try {
+          nextServer.closeAllConnections?.()
+          nextServer.close(() => resolve())
+        } catch {
+          resolve()
+        }
+      })
+      return
+    }
     const addr = nextServer.address()
     const actualPort = typeof addr === 'object' && addr !== null ? addr.port : port
     server = nextServer

@@ -42,7 +42,7 @@ function waitingNotice(run) {
   return `[DS Bot paused (waiting_human · ${action.kind}): ${action.summary}. Run ID: ${run.runId}]`
 }
 
-export function createOpenAiHandler({ auth, service, runs, sseClients }) {
+export function createOpenAiHandler({ auth, service, runs, sseClients, onStateChange }) {
   async function handleOpenAi(req, res, url, principal, audit) {
     if (!url.pathname.startsWith('/compat/openai/v1/')) return false
     if (auth.getConfig().openaiCompat !== true) {
@@ -109,6 +109,7 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
       if (wantsStream) {
         let unsub
         let offTokenChange
+        let offSaved
         let expiryTimer
         let cleaned = false
         let pacer
@@ -120,6 +121,12 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
           'x-dsbot-status': run.status,
         })
         const dead = () => cleaned || res.writableEnded || res.destroyed === true
+        const canAccessTarget = () => {
+          if (run.target?.kind === 'bot') return principal.canAccessBot?.(run.target.id) !== false
+          if (run.target?.kind === 'group') return principal.canAccessRoom?.(run.target.id) !== false
+          return true
+        }
+        const authorized = () => principal.isCurrent?.() !== false && canAccessTarget()
         const sendDoneAndEnd = () => {
           if (!res.writableEnded) {
             pacer.writeRaw('data: [DONE]\n\n')
@@ -136,6 +143,8 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
           }
           offTokenChange?.()
           offTokenChange = undefined
+          offSaved?.()
+          offSaved = undefined
           unsub?.()
           unsub = undefined
           sseClients.delete(client)
@@ -169,11 +178,11 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
         pacer = createSsePacer(res, {
           isDead: dead,
           onCleanup: cleanup,
-          isCurrent: () => principal.isCurrent?.() !== false,
+          isCurrent: authorized,
           onUnauthorized: () => client.close(),
         })
         const sendChunk = (delta, finishReason = null, opts) => {
-          if (principal.isCurrent?.() === false) { client.close(); return }
+          if (!authorized()) { client.close(); return }
           if (dead()) { cleanup(); return }
           pacer.enqueue(`data: ${JSON.stringify({
             id: chatId,
@@ -185,7 +194,10 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
         }
         sseClients.add(client)
         offTokenChange = auth?.onTokenChange?.(() => {
-          if (principal.isCurrent?.() === false) client.close()
+          if (!authorized()) client.close()
+        })
+        offSaved = onStateChange?.(() => {
+          if (!authorized()) client.close()
         })
         const scheduleExpiry = () => {
           if (typeof principal?.expiresAt !== 'number' || !Number.isFinite(principal.expiresAt)) return
@@ -197,13 +209,13 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
           const delayMs = Math.min(2_147_483_647, remaining)
           expiryTimer = setTimeout(() => {
             expiryTimer = undefined
-            if (principal.isCurrent?.() === false) client.close()
+            if (!authorized()) client.close()
             else scheduleExpiry()
           }, delayMs)
           expiryTimer.unref?.()
         }
         scheduleExpiry()
-        if (!cleaned && principal.isCurrent?.() === false) {
+        if (!cleaned && !authorized()) {
           client.close()
         } else if (!cleaned) {
           req.on?.('close', cleanup)
@@ -218,6 +230,7 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
         let sawDelta = false
         pacer.beginReplay()
         unsub = runs.subscribeRun(run.runId, (entry) => {
+          if (!authorized()) { client.close(); return }
           if (entry.event === 'delta' && typeof entry.data?.text === 'string') {
             sawDelta = true
             sendChunk({ content: entry.data.text })
@@ -226,7 +239,8 @@ export function createOpenAiHandler({ auth, service, runs, sseClients }) {
             sendChunk({ content: `${entry.data.message.name}: ${entry.data.message.text}\n\n` })
           } else if (entry.event === 'human.required') {
             const latest = runs.getRunForPrincipal(run.runId, principal)
-            sendChunk({ content: `\n${waitingNotice(latest.ok ? latest.run : run)}` }, 'stop', {
+            if (!latest.ok) { client.close(); return }
+            sendChunk({ content: `\n${waitingNotice(latest.run)}` }, 'stop', {
               afterWrite: () => {
                 sendDoneAndEnd()
                 cleanup()

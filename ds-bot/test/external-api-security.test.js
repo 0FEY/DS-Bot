@@ -114,13 +114,16 @@ test('warm-cache parallel valid HTTP requests from loopback never trigger auth 4
     name: 'Burst', scopes: ['read'], targetScope: 'all_public', rateLimitPerMin: 200,
   })
   const headers = { Authorization: `Bearer ${token}` }
-  // Warm the verification cache once.
-  assert.equal((await fetch(`${view.baseUrl}/v1/health`, { headers })).status, 200)
-  // Issue 16 concurrent valid requests from 127.0.0.1 (> AUTH_FAILURE_LIMIT = 10).
+  // Cold-cache burst: 16 concurrent valid requests immediately after token creation (no warm-up).
+  const coldResults = await Promise.all(
+    Array.from({ length: 16 }, () => fetch(`${view.baseUrl}/v1/health`, { headers }).then(r => r.status)),
+  )
+  assert.deepEqual(coldResults, Array(16).fill(200), `expected all 200 on cold burst, got ${coldResults.join(',')}`)
+  // Warm-cache burst: 16 more concurrent valid requests from 127.0.0.1 (> AUTH_FAILURE_LIMIT = 10).
   const results = await Promise.all(
     Array.from({ length: 16 }, () => fetch(`${view.baseUrl}/v1/health`, { headers }).then(r => r.status)),
   )
-  assert.deepEqual(results, Array(16).fill(200), `expected all 200, got ${results.join(',')}`)
+  assert.deepEqual(results, Array(16).fill(200), `expected all 200 on warm burst, got ${results.join(',')}`)
 })
 
 test('default off, auth rejections, query token rejection, DNS rebinding, and rate limits', async (t) => {

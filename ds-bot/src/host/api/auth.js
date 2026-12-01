@@ -1,8 +1,8 @@
 // External API configuration, token store, scope/target authorization, rate limits,
 // DNS-rebinding guards, and metadata-only audit log.
 import { createHash, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs'
-import { appendFile, chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
+import { appendFile, chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { isIP } from 'node:net'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -56,12 +56,13 @@ const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
 
 // Windows antivirus/search indexing transiently locks freshly written files;
 // retry the atomic rename a few times before giving up.
-async function renameWithRetry(temp, target, attempts = 5) {
+async function renameWithRetry(temp, target, { attempts = 5, canWrite } = {}) {
   let lastError
   for (let i = 0; i < attempts; i += 1) {
+    if (canWrite && !canWrite()) return false
     try {
       await rename(temp, target)
-      return
+      return true
     } catch (error) {
       lastError = error
       if (!RENAME_RETRY_CODES.has(error?.code) || i === attempts - 1) throw error
@@ -188,6 +189,10 @@ export function createApiAuth(rt) {
   // Bumped by every synchronous token mutation; a slow async reload started
   // before the mutation must never clobber the newer in-memory state.
   let tokenMutationSeq = 0
+  let tokenReloadGen = 0
+  let appliedReloadGen = 0
+  let lastTokensStat = null
+  let syncingTokens = false
   const tokenChangeListeners = new Set()
   let tokenWatcher = null
   let externalReloadInFlight = false
@@ -198,11 +203,52 @@ export function createApiAuth(rt) {
   // Active concurrent run counter per token keyId.
   const activeRuns = new Map()
   const authAttempts = new Map()
+  // Per-address gate for uncached secret checks + single-flight map for scrypt
+  // deduplication so valid bursts never consume failed-auth slots.
+  const verifyGates = new Map()
+  const inFlightVerify = new Map()
   const verified = new Map()
   let tokenVersion = ''
   const tokenFingerprint = entry => JSON.stringify({ ...entry, lastUsedAt: undefined })
 
   const writes = () => rt.readOnly?.() === undefined
+
+  function statFromFs(st) {
+    return {
+      missing: false,
+      dev: st.dev,
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+    }
+  }
+
+  function statTokensSync() {
+    try {
+      return statFromFs(statSync(tokensPath, { bigint: true }))
+    } catch (error) {
+      return error?.code === 'ENOENT' ? { missing: true } : null
+    }
+  }
+
+  async function statTokensAsync() {
+    try {
+      return statFromFs(await stat(tokensPath, { bigint: true }))
+    } catch (error) {
+      return error?.code === 'ENOENT' ? { missing: true } : null
+    }
+  }
+
+  function sameTokensStat(a, b) {
+    if (!a || !b) return false
+    if (a.missing || b.missing) return a.missing === b.missing
+    return a.dev === b.dev
+      && a.ino === b.ino
+      && a.size === b.size
+      && a.mtimeNs === b.mtimeNs
+      && a.ctimeNs === b.ctimeNs
+  }
 
   function stopTokenWatcher() {
     if (tokenWatcher === null) return
@@ -249,8 +295,17 @@ export function createApiAuth(rt) {
 
   function onTokenChange(listener) {
     if (typeof listener !== 'function') return () => {}
+    const wasEmpty = tokenChangeListeners.size === 0
+    // Catch up synchronously before registering so a cross-process edit made
+    // while no watcher was active is immediately visible to the caller's own
+    // post-subscribe authorization check without invoking `listener` before
+    // the returned unsubscribe handle is assigned.
+    syncTokensIfChangedSync()
     tokenChangeListeners.add(listener)
     syncTokenWatcher()
+    // Belt-and-suspenders async catch-up when starting the watcher from idle,
+    // covering coarse-timestamp same-size in-place edits made prior to watch().
+    if (wasEmpty) triggerExternalReload()
     let active = true
     return () => {
       if (!active) return
@@ -373,6 +428,17 @@ export function createApiAuth(rt) {
     } catch { /* absent or corrupt sidecar is non-fatal */ }
   }
 
+  const loadUsageAsync = async () => {
+    try {
+      const raw = JSON.parse(await readFile(tokenUsagePath, 'utf8'))
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const [key, value] of Object.entries(raw)) {
+          if (Number.isFinite(value) && value > (tokenUsage[key] ?? 0)) tokenUsage[key] = value
+        }
+      }
+    } catch { /* absent or corrupt sidecar is non-fatal */ }
+  }
+
   // Usage sidecar merged with the tokens-file copy: take the newest so a
   // restart never regresses a token's last-use timestamp.
   const usageOf = (entry) => {
@@ -395,26 +461,52 @@ export function createApiAuth(rt) {
     return tokens
   }
 
+  function syncTokensIfChangedSync() {
+    if (syncingTokens) return
+    const currentStat = statTokensSync()
+    if (currentStat === null || sameTokensStat(currentStat, lastTokensStat)) return
+    syncingTokens = true
+    try {
+      const raw = loadTokensSync()
+      appliedReloadGen = ++tokenReloadGen
+      lastTokensStat = currentStat
+      applyLoadedTokens(raw)
+    } finally {
+      syncingTokens = false
+    }
+  }
+
   const reloadTokens = () => {
     loadUsageSync()
-    return applyLoadedTokens(loadTokensSync())
+    const statBefore = statTokensSync()
+    const raw = loadTokensSync()
+    appliedReloadGen = ++tokenReloadGen
+    if (statBefore !== null) lastTokensStat = statBefore
+    return applyLoadedTokens(raw)
   }
 
   // Hot-path auth reload reads api-tokens.json only; api-token-usage.json is
-  // maintained in-process and merged via reloadTokens() on startup/admin reads.
+  // merged on startup/admin reads and inside the background usage writer.
   const reloadTokensAsync = async () => {
     const seqBefore = tokenMutationSeq
+    const gen = ++tokenReloadGen
+    const statBefore = await statTokensAsync()
     const raw = await loadTokensAsync()
-    if (seqBefore !== tokenMutationSeq) return tokens
+    if (seqBefore !== tokenMutationSeq || gen < appliedReloadGen) return tokens
+    appliedReloadGen = gen
+    if (statBefore !== null) lastTokensStat = statBefore
     return applyLoadedTokens(raw)
   }
 
   const saveTokens = () => {
     if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { code: 'bot/read-only' })
     tokenMutationSeq += 1
+    appliedReloadGen = ++tokenReloadGen
     // The single writer of api-tokens.json: fully synchronous, so create/update/
     // revoke ordering can never be inverted by background async writes.
     writeJsonAtomic(tokensPath, tokens)
+    const after = statTokensSync()
+    if (after !== null) lastTokensStat = after
   }
 
   async function ensureHomeDirAsync() {
@@ -424,9 +516,9 @@ export function createApiAuth(rt) {
   }
 
   async function writeJsonFileAtomicAsync(targetPath, payload, { canWrite } = {}) {
-    if (canWrite && !canWrite()) return
+    if (canWrite && !canWrite()) return false
     await ensureHomeDirAsync()
-    if (canWrite && !canWrite()) return
+    if (canWrite && !canWrite()) return false
     const temp = `${targetPath}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
     try {
       try {
@@ -434,13 +526,14 @@ export function createApiAuth(rt) {
       } catch (error) {
         if (error?.code !== 'ENOENT') throw error
         auditDirReady = false
+        if (canWrite && !canWrite()) return false
         await ensureHomeDirAsync()
-        if (canWrite && !canWrite()) return
+        if (canWrite && !canWrite()) return false
         await writeFile(temp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
       }
       try { await chmod(temp, 0o600) } catch { /* windows */ }
-      if (canWrite && !canWrite()) return
-      await renameWithRetry(temp, targetPath)
+      if (canWrite && !canWrite()) return false
+      return await renameWithRetry(temp, targetPath, { canWrite })
     } finally {
       // A failed rename (or read-only abort) must never strand its temp file beside the target.
       await rm(temp, { force: true }).catch(() => {})
@@ -449,6 +542,11 @@ export function createApiAuth(rt) {
 
   async function writeUsageNow() {
     // Re-check write lock before touching disk: host may have turned read-only while queued.
+    if (!writes()) return
+    // Merge the on-disk sidecar with newest-wins semantics before snapshotting so
+    // a read-only standby that just took over state.lock never drops timestamps
+    // persisted by the previous writer.
+    await loadUsageAsync()
     if (!writes()) return
     // Prune entries whose token no longer exists so the sidecar stays bounded.
     const live = new Set(tokens.map(item => item.keyId))
@@ -744,49 +842,139 @@ export function createApiAuth(rt) {
     }
   }
 
-  function reserveAuthAttempt(address) {
+  function recordAuthFailure(address) {
     const now = Date.now()
     pruneAuthAttempts(now)
-    const limited = authRateLimited(address, now)
-    if (limited !== null) return { ok: false, response: limited }
     const attempts = authAttempts.get(address) ?? []
     if (!authAttempts.has(address) && authAttempts.size >= AUTH_CACHE_LIMIT) {
       authAttempts.delete(authAttempts.keys().next().value)
     }
     attempts.push(now)
     authAttempts.set(address, attempts)
-    let released = false
-    return {
-      ok: true,
-      release: () => {
-        if (released) return
-        released = true
-        const current = authAttempts.get(address)
-        const index = current?.indexOf(now) ?? -1
-        if (index >= 0) current.splice(index, 1)
-        if (current?.length === 0) authAttempts.delete(address)
-      },
+  }
+
+  function wakeVerifyGate(address) {
+    const gate = verifyGates.get(address)
+    if (!gate) return
+    const now = Date.now()
+    pruneAuthAttempts(now)
+    const failures = authAttempts.get(address)?.length ?? 0
+    if (failures >= AUTH_FAILURE_LIMIT) {
+      const all = gate.waiters.splice(0, gate.waiters.length)
+      if (gate.inFlight === 0) verifyGates.delete(address)
+      for (const wake of all) wake()
+      return
+    }
+    const available = Math.max(0, (AUTH_FAILURE_LIMIT - failures) - gate.inFlight)
+    for (let i = 0; i < available && gate.waiters.length > 0; i += 1) {
+      const wake = gate.waiters.shift()
+      wake()
+    }
+    if (gate.inFlight === 0 && gate.waiters.length === 0) {
+      verifyGates.delete(address)
     }
   }
 
-  async function checkSecret(entry, secret, presented, ensureAttemptSlot) {
+  async function acquireVerifyGate(address, isCacheHit) {
+    while (true) {
+      if (isCacheHit()) return { ok: true, cached: true }
+      const now = Date.now()
+      pruneAuthAttempts(now)
+      const limited = authRateLimited(address, now)
+      if (limited !== null) return { ok: false, response: limited }
+      const failures = authAttempts.get(address)?.length ?? 0
+      let gate = verifyGates.get(address)
+      if (!gate) {
+        gate = { inFlight: 0, waiters: [] }
+        verifyGates.set(address, gate)
+      }
+      if (gate.inFlight < AUTH_FAILURE_LIMIT - failures) {
+        gate.inFlight += 1
+        let released = false
+        return {
+          ok: true,
+          cached: false,
+          release: () => {
+            if (released) return
+            released = true
+            gate.inFlight = Math.max(0, gate.inFlight - 1)
+            wakeVerifyGate(address)
+          },
+        }
+      }
+      await new Promise(resolve => gate.waiters.push(resolve))
+    }
+  }
+
+  async function checkSecret(entry, secret, presented, address, gateState) {
     const fingerprint = tokenFingerprint(entry)
     const key = `${entry.keyId}:${hashSha256Raw(secret || presented)}`
-    const cached = verified.get(key)
-    if (cached?.fingerprint === fingerprint && cached.until > Date.now()) return { matched: true }
-    // Reserve the failed-attempt slot only on a verified-cache miss, right
-    // before running expensive secret verification — never while awaiting
-    // reloadTokensAsync() on a warm valid burst.
-    const slot = ensureAttemptSlot()
-    if (!slot.ok) return { rateLimited: slot.response }
-    if (!await verifySecret(entry, secret, presented)) return { matched: false, secretChecked: true }
-    await reloadTokensAsync()
-    if (!tokens.some(item => item.keyId === entry.keyId && tokenFingerprint(item) === fingerprint)) {
-      return { matched: false, secretChecked: true }
+    const useSingleFlight = entry.hashAlgo === 'scrypt'
+    const flightKey = `${key}:${fingerprint}`
+    const isCacheHit = () => {
+      const cached = verified.get(key)
+      return cached?.fingerprint === fingerprint && cached.until > Date.now()
     }
-    if (verified.size >= AUTH_CACHE_LIMIT) verified.delete(verified.keys().next().value)
-    verified.set(key, { fingerprint, until: Date.now() + VERIFICATION_TTL_MS })
-    return { matched: true }
+
+    while (true) {
+      if (isCacheHit()) return { matched: true }
+
+      // Coalesce concurrent cold-cache scrypt checks for the exact same
+      // credential without consuming failed-auth slots. Only await an existing
+      // single-flight while not holding a gate slot to avoid any lock cycles.
+      if (!gateState.slot) {
+        if (useSingleFlight) {
+          const inflight = inFlightVerify.get(flightKey)
+          if (inflight !== undefined) {
+            await inflight
+            const now = Date.now()
+            pruneAuthAttempts(now)
+            const limited = authRateLimited(address, now)
+            if (limited !== null) return { rateLimited: limited }
+            continue
+          }
+        }
+        const acquired = await acquireVerifyGate(address, isCacheHit)
+        if (!acquired.ok) return { rateLimited: acquired.response }
+        if (acquired.cached) return { matched: true }
+        gateState.slot = acquired
+        if (useSingleFlight) {
+          const inflightAfter = inFlightVerify.get(flightKey)
+          if (inflightAfter !== undefined) {
+            gateState.slot.release()
+            gateState.slot = null
+            await inflightAfter
+            const now = Date.now()
+            pruneAuthAttempts(now)
+            const limited = authRateLimited(address, now)
+            if (limited !== null) return { rateLimited: limited }
+            continue
+          }
+        }
+      }
+
+      if (useSingleFlight && !inFlightVerify.has(flightKey)) {
+        let resolveFlight
+        const flightPromise = new Promise(resolve => { resolveFlight = resolve })
+        inFlightVerify.set(flightKey, flightPromise)
+        let done = false
+        gateState.flights.push(() => {
+          if (done) return
+          done = true
+          if (inFlightVerify.get(flightKey) === flightPromise) inFlightVerify.delete(flightKey)
+          resolveFlight()
+        })
+      }
+
+      if (!await verifySecret(entry, secret, presented)) return { matched: false, secretChecked: true }
+      await reloadTokensAsync()
+      if (!tokens.some(item => item.keyId === entry.keyId && tokenFingerprint(item) === fingerprint)) {
+        return { matched: false, secretChecked: true }
+      }
+      if (verified.size >= AUTH_CACHE_LIMIT) verified.delete(verified.keys().next().value)
+      verified.set(key, { fingerprint, until: Date.now() + VERIFICATION_TTL_MS })
+      return { matched: true }
+    }
   }
 
   async function authenticate(req) {
@@ -814,12 +1002,7 @@ export function createApiAuth(rt) {
 
     await reloadTokensAsync()
 
-    let reserved = null
-    const ensureAttemptSlot = () => {
-      if (reserved !== null) return reserved
-      reserved = reserveAuthAttempt(address)
-      return reserved
-    }
+    const gateState = { slot: null, flights: [] }
 
     let entry
     let failedSecret = false
@@ -829,7 +1012,7 @@ export function createApiAuth(rt) {
         const secret = rest.slice(separator + 1)
         const candidate = tokens.find(item => item.keyId === keyId && item.revoked !== true)
         if (candidate !== undefined) {
-          const checked = await checkSecret(candidate, secret, presented, ensureAttemptSlot)
+          const checked = await checkSecret(candidate, secret, presented, address, gateState)
           if (checked.rateLimited) return checked.rateLimited
           if (checked.matched) entry = candidate
           else if (checked.secretChecked) failedSecret = true
@@ -838,7 +1021,7 @@ export function createApiAuth(rt) {
         // Support tokens migrated from v0.3.9 mcp.json (raw sha256 hashes of `dsb_<secret>`).
         for (const item of tokens) {
           if (item.revoked !== true && item.hashAlgo === 'sha256-raw') {
-            const checked = await checkSecret(item, '', presented, ensureAttemptSlot)
+            const checked = await checkSecret(item, '', presented, address, gateState)
             if (checked.rateLimited) return checked.rateLimited
             if (checked.matched) {
               entry = item
@@ -875,9 +1058,16 @@ export function createApiAuth(rt) {
       }
       return { ok: true, token: principal }
     } finally {
-      if (entry !== undefined || !failedSecret) {
-        reserved?.release?.()
+      // Record any confirmed secret failure BEFORE releasing the verify gate
+      // and single-flight waiters so confirmedFailures + inFlight stays bounded
+      // by AUTH_FAILURE_LIMIT while valid tokens never consume failure slots.
+      if (entry === undefined && failedSecret) {
+        recordAuthFailure(address)
       }
+      gateState.slot?.release?.()
+      gateState.slot = null
+      for (const finish of gateState.flights) finish()
+      gateState.flights.length = 0
     }
   }
 
@@ -885,6 +1075,7 @@ export function createApiAuth(rt) {
   function buildPrincipal(entry) {
     const fingerprint = tokenFingerprint(entry)
     const currentError = () => {
+      syncTokensIfChangedSync()
       const current = tokens.find(item => item.keyId === entry.keyId)
       if (current === undefined || current.revoked === true) {
         return { status: 401, code: 'api/unauthorized', message: 'API token was revoked' }
@@ -1031,22 +1222,17 @@ export function createApiAuth(rt) {
     return next
   }
 
-  async function rotateAuditAsync() {
-    if (!writes()) return
-    let temp = null
+  async function rotateAuditAsync(epoch) {
+    const canRotate = () => writes() && (epoch === undefined || auditEpoch === epoch)
+    if (!canRotate()) return
     try {
       const raw = await readFile(auditPath, 'utf8')
+      if (!canRotate()) return
       const lines = raw.split('\n').filter(Boolean)
       if (lines.length <= AUDIT_MAX_ENTRIES) return
       const kept = lines.slice(-AUDIT_MAX_ENTRIES)
-      temp = `${auditPath}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
-      await writeFile(temp, `${kept.join('\n')}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
-      try { await chmod(temp, 0o600) } catch { /* windows */ }
-      await renameWithRetry(temp, auditPath)
-      temp = null
-    } catch {
-      if (temp !== null) await rm(temp, { force: true }).catch(() => {})
-    }
+      await writeJsonFileAtomicAsync(auditPath, `${kept.join('\n')}\n`, { canWrite: canRotate })
+    } catch { /* best-effort */ }
   }
 
   // `epoch` is captured when the drain is SCHEDULED (inside recordAudit), not
@@ -1069,6 +1255,7 @@ export function createApiAuth(rt) {
         const payload = batch.join('')
         try {
           await ensureHomeDirAsync()
+          if (auditEpoch !== epoch) return
           if (!writes()) {
             auditPending.length = 0
             return
@@ -1078,13 +1265,23 @@ export function createApiAuth(rt) {
           } catch (error) {
             if (error?.code !== 'ENOENT') throw error
             auditDirReady = false
+            if (auditEpoch !== epoch) return
+            if (!writes()) {
+              auditPending.length = 0
+              return
+            }
             await ensureHomeDirAsync()
+            if (auditEpoch !== epoch) return
+            if (!writes()) {
+              auditPending.length = 0
+              return
+            }
             await appendFile(auditPath, payload, { encoding: 'utf8', mode: 0o600 })
           }
           writesSinceRotate += batch.length
           if (writesSinceRotate >= AUDIT_ROTATE_CHECK_EVERY) {
             writesSinceRotate = 0
-            await rotateAuditAsync()
+            if (writes() && auditEpoch === epoch) await rotateAuditAsync(epoch)
           }
         } catch { /* best-effort */ }
       }
@@ -1188,6 +1385,7 @@ export function createApiAuth(rt) {
     listTokens,
     tokenById,
     reloadTokens,
+    reloadTokensAsync,
     onTokenChange,
     authenticate,
     checkRateLimit,

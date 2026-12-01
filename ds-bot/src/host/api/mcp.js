@@ -275,6 +275,7 @@ export function createMcpHandler({ auth, service }) {
       let run
       do {
         if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+        await auth?.reloadTokensAsync?.()
         assertPrincipalCurrent(principal)
         run = service.getRun(principal, runId)
         if (['completed', 'failed', 'stopped', 'waiting_human'].includes(run.status) || Date.now() >= deadline) break
@@ -294,6 +295,7 @@ export function createMcpHandler({ auth, service }) {
           signal?.addEventListener?.('abort', wake, { once: true })
           const timer = setTimeout(wake, Math.min(100, Math.max(0, deadline - Date.now())))
           timer.unref?.()
+          if (principal.isCurrent?.() === false) wake()
         })
       } while (true)
       audit.runId = runId

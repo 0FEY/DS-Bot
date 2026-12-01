@@ -1768,6 +1768,7 @@ export function createRunCoordinator(rt, auth) {
   async function waitForRun(runId, waitSeconds, { principal, signal } = {}) {
     const record = loadRunRecord(runId)
     if (record === undefined) return null
+    if (principal) await auth?.reloadTokensAsync?.()
     assertWaitAuthorized(record, principal)
     if (signal?.aborted) {
       throw Object.assign(new Error('Client closed request'), { status: 499, code: 'api/client-closed' })
@@ -1777,16 +1778,19 @@ export function createRunCoordinator(rt, auth) {
     if (tracker === undefined) return toPublicView(record)
     const ms = Math.max(0, Math.min(300_000, Math.round(Number(waitSeconds) * 1_000)))
     if (ms === 0) return toPublicView(record)
-    return await new Promise((resolve, reject) => {
+    const snapshot = await new Promise((resolve, reject) => {
       let settled = false
       let timer
       let expiryTimer
       let offTokenChange
+      let offSavedWait
       const cleanup = () => {
         if (timer !== undefined) { clearTimeout(timer); timer = undefined }
         if (expiryTimer !== undefined) { clearTimeout(expiryTimer); expiryTimer = undefined }
         offTokenChange?.()
         offTokenChange = undefined
+        offSavedWait?.()
+        offSavedWait = undefined
         signal?.removeEventListener?.('abort', onAbort)
         const idx = tracker.waiters.indexOf(done)
         if (idx >= 0) tracker.waiters.splice(idx, 1)
@@ -1797,7 +1801,7 @@ export function createRunCoordinator(rt, auth) {
         cleanup()
         reject(error)
       }
-      const done = (snapshot) => {
+      const done = (snap) => {
         if (settled) return
         settled = true
         cleanup()
@@ -1807,7 +1811,7 @@ export function createRunCoordinator(rt, auth) {
           reject(error)
           return
         }
-        resolve(snapshot)
+        resolve(snap)
       }
       const onAbort = () => {
         fail(Object.assign(new Error('Client closed request'), { status: 499, code: 'api/client-closed' }))
@@ -1824,6 +1828,7 @@ export function createRunCoordinator(rt, auth) {
       timer.unref?.()
       if (principal) {
         offTokenChange = auth?.onTokenChange?.(checkAuth)
+        offSavedWait = rt.onSaved?.(checkAuth)
         if (typeof principal.expiresAt === 'number' && Number.isFinite(principal.expiresAt)) {
           const remaining = principal.expiresAt - Date.now()
           if (remaining <= 0) {
@@ -1845,6 +1850,11 @@ export function createRunCoordinator(rt, auth) {
       }
       if (principal) checkAuth()
     })
+    if (principal) {
+      await auth?.reloadTokensAsync?.()
+      assertWaitAuthorized(record, principal)
+    }
+    return snapshot
   }
 
   function subscribeRun(runId, listener, { lastEventId } = {}) {

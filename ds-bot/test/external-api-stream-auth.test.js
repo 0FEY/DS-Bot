@@ -671,3 +671,224 @@ test('stalled SSE client that never drains during replay is destroyed after drai
   assert.equal(clients.size, 0)
   assert.equal(counter.live(), 0)
 })
+
+test('SSE re-checks Bot/group access and privacy before writing queued replay and live frames across all transports', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-sse-privacy-'))
+  const bots = {
+    b1: { id: 'b1', name: 'Alpha', private: false },
+    b2: { id: 'b2', name: 'Beta', private: false },
+  }
+  const rooms = {
+    r1: { id: 'r1', name: 'Ops', members: ['b1', 'b2'] },
+  }
+  const rt = {
+    home,
+    ctx: {},
+    state: { revision: 1, bots, rooms },
+    botOf: id => bots[id],
+    roomOf: id => rooms[id],
+  }
+  const auth = createApiAuth(rt)
+  auth.updateConfig({ openaiCompat: true })
+  const counter = wrapTokenChangeCounter(auth)
+  counter.install()
+  const created = auth.createToken({ name: 'PublicOnly', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const principal = (await auth.authenticate({
+    headers: { host: 'localhost', authorization: `Bearer ${created.token}` },
+    socket: { remoteAddress: 'local' },
+  })).token
+  const clients = new Set()
+
+  let runListener = null
+  const botRun = { runId: 'run_bot', target: { kind: 'bot', id: 'b1' }, status: 'running', output: { text: '' } }
+  const groupRun = { runId: 'run_grp', target: { kind: 'group', id: 'r1' }, status: 'running', output: { text: '' } }
+  const runsById = { run_bot: botRun, run_grp: groupRun }
+  let replayEvents = []
+  const runs = {
+    getRunForPrincipal: (id) => {
+      const r = runsById[id]
+      if (!r) return { ok: false, status: 404, code: 'run/not-found', message: 'Not found' }
+      const access = r.target.kind === 'bot' ? principal.assertBotAccess(r.target.id) : principal.assertRoomAccess(r.target.id)
+      return access.ok ? { ok: true, run: r } : access
+    },
+    subscribeRun: (_id, cb) => {
+      for (const item of replayEvents) cb(item)
+      runListener = cb
+      return () => { runListener = null }
+    },
+  }
+  const routes = createApiRoutes(rt, { auth, runs, sseClients: clients })
+  const openai = createOpenAiHandler({
+    auth,
+    runs,
+    sseClients: clients,
+    service: { sendToBot: async () => ({ run: botRun }) },
+  })
+  t.after(async () => {
+    for (const c of Array.from(clients)) c.close()
+    await routes.dispose()
+    await auth.dispose()
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  // 1. Global SSE Last-Event-ID replay paused on drain: b1 turns private before
+  // drain resumes; queued b1 frames MUST be dropped while b2 frames still flush.
+  rt.apiEmitGlobal('notice.info', { botId: 'b1', text: 'ANCHOR' })
+  rt.apiEmitGlobal('notice.info', { botId: 'b1', text: 'QUEUED_PRIVATE_B1_1' })
+  rt.apiEmitGlobal('notice.info', { botId: 'b2', text: 'QUEUED_PUBLIC_B2' })
+  rt.apiEmitGlobal('notice.info', { botId: 'b1', text: 'QUEUED_PRIVATE_B1_2' })
+
+  const makePausedRes = () => {
+    let out = ''
+    let paused = true
+    const res = Object.assign(new EventEmitter(), {
+      writableEnded: false,
+      writableLength: 0,
+      destroyed: false,
+      writeHead() {},
+      write(chunk) {
+        out += chunk
+        return !paused
+      },
+      end() { this.writableEnded = true },
+      destroy() { this.destroyed = true },
+      resumeDrain() {
+        paused = false
+        this.emit('drain')
+      },
+      output: () => out,
+    })
+    return res
+  }
+
+  const gReq = Object.assign(new EventEmitter(), { method: 'GET', headers: { 'last-event-id': 'ev_1' } })
+  const gRes = makePausedRes()
+  await routes.handleV1(gReq, gRes, new URL('http://localhost/v1/events/stream'), principal, {})
+  // hello was written and paused the pacer; ev_2..ev_4 are still queued.
+  assert.equal(gRes.output().includes('QUEUED_PRIVATE_B1_1'), false)
+  bots.b1.private = true
+  gRes.resumeDrain()
+  assert.equal(gRes.output().includes('QUEUED_PRIVATE_B1_1'), false, 'queued b1 replay frame dropped after privacy flip')
+  assert.equal(gRes.output().includes('QUEUED_PRIVATE_B1_2'), false, 'second queued b1 replay frame dropped after privacy flip')
+  assert.equal(gRes.output().includes('QUEUED_PUBLIC_B2'), true, 'unrelated public bot b2 replay frame still delivered')
+  rt.apiEmitGlobal('notice.info', { botId: 'b1', text: 'LIVE_PRIVATE_B1' })
+  assert.equal(gRes.output().includes('LIVE_PRIVATE_B1'), false, 'live b1 event never leaks')
+  gReq.emit('close')
+
+  // 2. Filtered global SSE (?botId=b1) terminates stream when b1 turns private mid-drain.
+  bots.b1.private = false
+  const fReq = Object.assign(new EventEmitter(), { method: 'GET', headers: { 'last-event-id': 'ev_1' } })
+  const fRes = makePausedRes()
+  await routes.handleV1(fReq, fRes, new URL('http://localhost/v1/events/stream?botId=b1'), principal, {})
+  bots.b1.private = true
+  fRes.resumeDrain()
+  assert.equal(fRes.writableEnded, true, 'filtered global stream terminates immediately when target bot turns private')
+  assert.equal(fRes.output().includes('QUEUED_PRIVATE_B1_1'), false)
+  assert.equal(clients.size, 0)
+
+  // 3. Run SSE (/v1/runs/:id/events): terminates on both queued replay drain AND live events when b1 turns private.
+  bots.b1.private = false
+  replayEvents = [
+    { id: 'r1', event: 'delta', data: { text: 'PUBLIC_BEFORE_FLIP' } },
+    { id: 'r2', event: 'delta', data: { text: 'QUEUED_RUN_SECRET' } },
+  ]
+  const rReq = Object.assign(new EventEmitter(), { method: 'GET', headers: {} })
+  const rRes = makePausedRes()
+  await routes.handleV1(rReq, rRes, new URL('http://localhost/v1/runs/run_bot/events'), principal, {})
+  assert.equal(rRes.output().includes('PUBLIC_BEFORE_FLIP'), true)
+  assert.equal(rRes.output().includes('QUEUED_RUN_SECRET'), false)
+  bots.b1.private = true
+  rRes.resumeDrain()
+  assert.equal(rRes.writableEnded, true, 'run SSE terminates on drain when target bot became private')
+  assert.equal(rRes.output().includes('QUEUED_RUN_SECRET'), false, 'queued run replay frame never leaks after privacy flip')
+  runListener?.({ id: 'r3', event: 'delta', data: { text: 'LIVE_RUN_SECRET' } })
+  assert.equal(rRes.output().includes('LIVE_RUN_SECRET'), false)
+  assert.equal(clients.size, 0)
+
+  // 4. Run SSE for a group terminates on live event when group access is lost.
+  replayEvents = []
+  const grReq = Object.assign(new EventEmitter(), { method: 'GET', headers: {} })
+  const grRes = Object.assign(makePausedRes(), { write(chunk) { this._out = (this._out ?? '') + chunk; return true }, output() { return this._out ?? '' } })
+  await routes.handleV1(grReq, grRes, new URL('http://localhost/v1/runs/run_grp/events'), principal, {})
+  runListener?.({ id: 'g1', event: 'group.message', data: { message: { name: 'Beta', text: 'OK_GROUP' } } })
+  assert.equal(grRes.output().includes('OK_GROUP'), true)
+  delete rooms.r1
+  runListener?.({ id: 'g2', event: 'group.message', data: { message: { name: 'Beta', text: 'FORBIDDEN_GROUP' } } })
+  assert.equal(grRes.writableEnded, true, 'group run SSE terminates when group access is lost')
+  assert.equal(grRes.output().includes('FORBIDDEN_GROUP'), false)
+  assert.equal(clients.size, 0)
+
+  // 5. OpenAI SSE: terminates on queued replay drain AND live events when b1 turns private.
+  bots.b1.private = false
+  replayEvents = [
+    { id: 'o1', event: 'delta', data: { text: 'OAI_PUBLIC_PART' } },
+    { id: 'o2', event: 'delta', data: { text: 'OAI_QUEUED_PRIVATE_LEAK' } },
+  ]
+  const oReq = new Readable({
+    autoDestroy: false,
+    read() {
+      this.push(JSON.stringify({ model: 'dsbot/bot/b1', stream: true, messages: [{ role: 'user', content: 'Hi' }] }))
+      this.push(null)
+    },
+  })
+  oReq.method = 'POST'
+  oReq.headers = {}
+  const oRes = makePausedRes()
+  await openai.handleOpenAi(oReq, oRes, new URL('http://localhost/compat/openai/v1/chat/completions'), principal, {})
+  assert.equal(oRes.output().includes('OAI_QUEUED_PRIVATE_LEAK'), false)
+  bots.b1.private = true
+  oRes.resumeDrain()
+  assert.equal(oRes.writableEnded, true, 'OpenAI SSE terminates on drain when target bot became private')
+  assert.equal(oRes.output().includes('OAI_QUEUED_PRIVATE_LEAK'), false, 'queued OpenAI replay chunk never leaks after privacy flip')
+  runListener?.({ id: 'o3', event: 'delta', data: { text: 'OAI_LIVE_PRIVATE_LEAK' } })
+  assert.equal(oRes.output().includes('OAI_LIVE_PRIVATE_LEAK'), false)
+  assert.equal(clients.size, 0)
+  assert.equal(counter.live(), 0)
+})
+
+test('cross-process api-tokens.json edit between auth and waitForRun/openSse registration is caught immediately', async t => {
+  const { home, bots, auth, counter, runs, routes } = longWaitHarness(t)
+  const tok1 = auth.createToken({ name: 'WaitCatchUp', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const p1 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok1.token}` }, socket: { remoteAddress: 'local' } })).token
+  const started = await runs.startBotRun({ principal: p1, bot: bots.b1, text: 'wait gap', mode: 'chat' })
+
+  // No onTokenChange listener is registered yet, so fs.watch is inactive.
+  assert.equal(counter.live(), 0)
+  // Another process revokes tok1 directly on disk BEFORE waitForRun subscribes.
+  const tokensPath = join(home, 'api-tokens.json')
+  const entries = JSON.parse(readFileSync(tokensPath, 'utf8'))
+  entries.find(e => e.keyId === tok1.meta.keyId).revoked = true
+  writeFileSync(tokensPath, JSON.stringify(entries, null, 2))
+
+  const startMs = performance.now()
+  await assert.rejects(
+    () => runs.waitForRun(started.run.runId, 30, { principal: p1 }),
+    error => error.status === 401 && error.code === 'api/unauthorized',
+  )
+  assert.ok(performance.now() - startMs < 2_000, 'waitForRun catches external disk revoke immediately on entry')
+  assert.equal(counter.live(), 0)
+
+  // Same gap for SSE: external edit between authenticate() and openSse() registration.
+  const tok2 = auth.createToken({ name: 'SseCatchUp', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const p2 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok2.token}` }, socket: { remoteAddress: 'local' } })).token
+  assert.equal(counter.live(), 0)
+  const entries2 = JSON.parse(readFileSync(tokensPath, 'utf8'))
+  entries2.find(e => e.keyId === tok2.meta.keyId).scopes = ['read']
+  writeFileSync(tokensPath, JSON.stringify(entries2, null, 2))
+
+  const req = Object.assign(new EventEmitter(), { method: 'GET', headers: {} })
+  let out = ''
+  const res = Object.assign(new EventEmitter(), {
+    writableEnded: false,
+    writableLength: 0,
+    destroyed: false,
+    writeHead() {},
+    write(v) { out += v },
+    end() { this.writableEnded = true },
+    destroy() { this.destroyed = true },
+  })
+  await routes.handleV1(req, res, new URL('http://localhost/v1/events/stream'), p2, {})
+  assert.equal(res.writableEnded, true, 'SSE catches external disk scope change immediately on registration')
+  assert.equal(out.includes('event: hello'), false, 'no hello frame sent to externally changed token')
+  assert.equal(counter.live(), 0, 'no listener leak when closing on registration catch-up')
+})

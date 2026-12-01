@@ -459,3 +459,216 @@ test('revoking token or restricting target during async resolveAttachments block
   await assert.rejects(() => send3, error => error.status === 404 && error.code === 'bot/not-found')
   assert.equal(botDispatches, 0, 'newly-private bot must not start run after attachment resolution')
 })
+
+test('cross-process api-tokens.json revocation/scope shrink is enforced during resolveAttachments, uploads, and downloads without any watcher', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-api-xproc-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const bots = { b1: { id: 'b1', name: 'Chief', private: false } }
+  let saveGate = null
+  let downloadGate = null
+  const rt = {
+    home,
+    ctx: {
+      get: (name) => name === 'attachments' ? {
+        saveFile: async ({ name: fileName }) => {
+          if (saveGate) await saveGate
+          return { id: 'saved', name: fileName }
+        },
+      } : undefined,
+    },
+    state: { bots, rooms: {} },
+    botOf: id => bots[id],
+    roomOf: () => undefined,
+    mobileEndpoint: async () => {
+      if (downloadGate) await downloadGate
+      return { data: Buffer.from('SECRET_IMAGE_BYTES').toString('base64'), mime: 'image/png' }
+    },
+  }
+  const auth = createApiAuth(rt)
+  let dispatches = 0
+  const runs = {
+    startBotRun: async () => { dispatches += 1; return { run: { runId: 'r1', target: { kind: 'bot', id: 'b1' }, status: 'running' }, replayed: false } },
+    getFileDescriptor: (ref) => ref === 'f1' ? { kind: 'image', sessionId: 'b1', botId: 'b1', attachmentId: 'a1', name: 'pic.png', mime: 'image/png' } : undefined,
+  }
+  const routes = createApiRoutes(rt, { auth, runs, sseClients: new Set() })
+  t.after(async () => { await routes.dispose(); await auth.dispose() })
+
+  const tokensPath = join(home, 'api-tokens.json')
+  const editTokensOnDisk = (mutate) => {
+    const list = JSON.parse(readFileSync(tokensPath, 'utf8'))
+    mutate(list)
+    writeFileSync(tokensPath, JSON.stringify(list, null, 2))
+  }
+
+  // 1. resolveAttachments: external disk revocation with ZERO onTokenChange listeners.
+  const tok1 = auth.createToken({ name: 'XProcAttach', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const p1 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok1.token}` }, socket: { remoteAddress: 'local' } })).token
+  const stageReq = Readable.from([Buffer.from('payload')])
+  stageReq.method = 'POST'
+  stageReq.headers = { 'content-type': 'application/octet-stream' }
+  let stageBody = ''
+  const stageRes = { writeHead(s) { this.status = s }, write(v) { stageBody += v }, end(v) { if (v) stageBody += v } }
+  await routes.handleV1(stageReq, stageRes, new URL('http://localhost/v1/uploads'), p1, {})
+  const { uploadId } = JSON.parse(stageBody)
+
+  const gate1 = Promise.withResolvers()
+  saveGate = gate1.promise
+  const sendP = routes.service.sendToBot(p1, 'b1', { text: 'hi', attachments: [{ uploadId }] })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  editTokensOnDisk(list => { list.find(e => e.keyId === tok1.meta.keyId).revoked = true })
+  gate1.resolve()
+  await assert.rejects(() => sendP, error => error.status === 401 && error.code === 'api/unauthorized')
+  assert.equal(dispatches, 0, 'cross-process revoke blocks dispatch after resolveAttachments')
+
+  // 2. handleUpload: external disk revocation mid-body read prevents writing to api-uploads.
+  const tok2 = auth.createToken({ name: 'XProcUpload', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const p2 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok2.token}` }, socket: { remoteAddress: 'local' } })).token
+  const uploadBefore = readdirSync(join(home, 'api-uploads')).length
+  const slowReq = new Readable({
+    read() {},
+  })
+  slowReq.method = 'POST'
+  slowReq.headers = { 'content-type': 'application/octet-stream' }
+  const upRes = { writeHead(s) { this.status = s }, write() {}, end() {} }
+  const upP = routes.handleV1(slowReq, upRes, new URL('http://localhost/v1/uploads'), p2, {})
+  slowReq.push(Buffer.from('part-1'))
+  editTokensOnDisk(list => { list.find(e => e.keyId === tok2.meta.keyId).revoked = true })
+  slowReq.push(null)
+  await assert.rejects(() => upP, error => error.status === 401 && error.code === 'api/unauthorized')
+  assert.equal(readdirSync(join(home, 'api-uploads')).length, uploadBefore, 'no upload file written after cross-process revoke')
+
+  // 3. handleFileDownload: external disk scope shrink mid-read blocks returning file bytes.
+  const tok3 = auth.createToken({ name: 'XProcDownload', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const p3 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok3.token}` }, socket: { remoteAddress: 'local' } })).token
+  const gate3 = Promise.withResolvers()
+  downloadGate = gate3.promise
+  let dlEnded = false
+  const dlRes = { writeHead(s) { this.status = s }, end() { dlEnded = true } }
+  const dlP = routes.handleV1({ method: 'GET', headers: {} }, dlRes, new URL('http://localhost/v1/files/f1'), p3, {})
+  await new Promise(resolve => setTimeout(resolve, 20))
+  editTokensOnDisk(list => { list.find(e => e.keyId === tok3.meta.keyId).scopes = ['message'] })
+  gate3.resolve()
+  await assert.rejects(() => dlP, error => error.status === 403 && error.code === 'api/token-changed')
+  assert.equal(dlEnded, false, 'file bytes never sent after cross-process scope shrinkage')
+})
+
+test('read-only tail-write guards abort audit rotation, ENOENT retry, and upload staging without writing to disk', async t => {
+  // 1. rotateAuditAsync aborts after reading audit log if host turns read-only before temp write/rename.
+  const rotHome = mkdtempSync(join(tmpdir(), 'dsb-api-ro-rot-'))
+  t.after(() => rmSync(rotHome, { recursive: true, force: true }))
+  const initialLines = Array.from({ length: 5_050 }, (_, i) => JSON.stringify({ time: i, path: `/v1/seed/${i}`, status: 200 }))
+  const sentinelPath = join(rotHome, 'api-audit.jsonl')
+  writeFileSync(sentinelPath, `${initialLines.join('\n')}\n`)
+  // Sequence of writes() checks for 200 queued lines in one batch:
+  //   1..200: recordAudit() enqueue checks (writable)
+  //   201: writePendingAudits loop check (writable)
+  //   202: writePendingAudits post-mkdir check (writable)
+  //   203: writePendingAudits pre-rotate check (writable)
+  //   204: rotateAuditAsync entry check (writable -> starts readFile)
+  //   205+: rotateAuditAsync post-readFile / writeJsonFileAtomicAsync checks -> READ-ONLY!
+  let rotChecks = 0
+  const rotAuth = createApiAuth({
+    home: rotHome,
+    readOnly: () => {
+      rotChecks += 1
+      return rotChecks >= 205 ? 'lost lock during rotation' : undefined
+    },
+    botOf: () => undefined,
+    roomOf: () => undefined,
+  })
+  for (let i = 0; i < 200; i += 1) {
+    rotAuth.recordAudit({ method: 'GET', path: `/v1/trigger/${i}`, status: 200 })
+  }
+  await rotAuth.flushAudit()
+  const afterRot = readFileSync(sentinelPath, 'utf8').split('\n').filter(Boolean)
+  assert.equal(afterRot.length, 5_250, 'rotation aborted after lock loss instead of overwriting audit file')
+  assert.equal(JSON.parse(afterRot[0]).path, '/v1/seed/0', 'original audit lines untouched by aborted rotation')
+  assert.equal(readdirSync(rotHome).some(name => name.endsWith('.tmp')), false, 'no temp file stranded after read-only rotation abort')
+  await rotAuth.dispose()
+
+  // 2. writePendingAudits ENOENT retry path aborts if host turns read-only before mkdir/retry.
+  const enoentHome = mkdtempSync(join(tmpdir(), 'dsb-api-ro-enoent-'))
+  t.after(() => rmSync(enoentHome, { recursive: true, force: true }))
+  let enoentReadOnly
+  let enoentChecks = 0
+  const enoentAuth = createApiAuth({
+    home: enoentHome,
+    readOnly: () => {
+      if (enoentReadOnly === 'flip-on-retry') {
+        enoentChecks += 1
+        // 1: recordAudit, 2: loop start, 3: post-ensureHomeDir (auditDirReady=true),
+        // 4+: ENOENT catch guard -> flip read-only before recreating directory!
+        return enoentChecks >= 4 ? 'lost lock before ENOENT retry' : undefined
+      }
+      return enoentReadOnly
+    },
+    botOf: () => undefined,
+    roomOf: () => undefined,
+  })
+  enoentAuth.recordAudit({ method: 'GET', path: '/v1/prime-dir', status: 200 })
+  await enoentAuth.flushAudit()
+  // Remove the directory so appendFile fails with ENOENT while auditDirReady is still true.
+  rmSync(enoentHome, { recursive: true, force: true })
+  enoentReadOnly = 'flip-on-retry'
+  enoentAuth.recordAudit({ method: 'GET', path: '/v1/should-not-recreate', status: 200 })
+  await enoentAuth.flushAudit()
+  assert.equal(auditLines(enoentHome).length, 0, 'ENOENT retry does not write audit file after turning read-only')
+  await enoentAuth.dispose()
+
+  // 3. handleUpload aborts without writing to api-uploads if host turns read-only mid-request.
+  const upHome = mkdtempSync(join(tmpdir(), 'dsb-api-ro-up-'))
+  t.after(() => rmSync(upHome, { recursive: true, force: true }))
+  let upReadOnly
+  const upRoutes = createApiRoutes(
+    { home: upHome, ctx: {}, state: {}, readOnly: () => upReadOnly },
+    { auth: {}, runs: {}, sseClients: new Set() },
+  )
+  t.after(() => upRoutes.dispose())
+  const slowReq = new Readable({ read() {} })
+  slowReq.method = 'POST'
+  slowReq.headers = { 'content-type': 'application/octet-stream' }
+  const upRes = { writeHead(s) { this.status = s }, write() {}, end() {} }
+  const upP = upRoutes.handleV1(slowReq, upRes, new URL('http://localhost/v1/uploads'), { keyId: 'k', hasScope: () => true }, {})
+  slowReq.push(Buffer.from('chunk'))
+  upReadOnly = 'lost lock mid-upload'
+  slowReq.push(null)
+  await assert.rejects(() => upP, error => error.status === 503 && error.code === 'bot/read-only')
+  assert.deepEqual(readdirSync(upHome), [], 'read-only flip mid-upload creates neither api-uploads dir nor staged file')
+})
+
+test('writer takeover merges api-token-usage.json so former host usage timestamps are preserved', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-api-takeover-usage-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+
+  // Host A starts writable and creates two tokens.
+  const authA = createApiAuth({ home, botOf: () => undefined, roomOf: () => undefined })
+  const tokA = authA.createToken({ name: 'TokenA', scopes: ['read'], targetScope: 'all_public' })
+  const tokB = authA.createToken({ name: 'TokenB', scopes: ['read'], targetScope: 'all_public' })
+
+  // Host B starts read-only before Host A uses tokA.
+  let bReadOnly = 'locked by Host A'
+  const authB = createApiAuth({ home, readOnly: () => bReadOnly, botOf: () => undefined, roomOf: () => undefined })
+
+  const reqOf = token => ({
+    headers: { host: 'localhost', authorization: `Bearer ${token}` },
+    url: '/v1/health',
+    socket: { remoteAddress: 'takeover-test' },
+  })
+
+  // Host A serves tokA and flushes its usage sidecar, then shuts down.
+  assert.equal((await authA.authenticate(reqOf(tokA.token))).ok, true)
+  await authA.flushUsage()
+  const usageFromA = JSON.parse(readFileSync(join(home, 'api-token-usage.json'), 'utf8'))
+  assert.ok(Number.isFinite(usageFromA[tokA.meta.keyId]), 'Host A persisted tokA usage timestamp')
+  await authA.dispose()
+
+  // Host B takes over state.lock and serves tokB WITHOUT calling listTokens() first.
+  bReadOnly = undefined
+  assert.equal((await authB.authenticate(reqOf(tokB.token))).ok, true)
+  await authB.flushUsage()
+
+  const usageAfterB = JSON.parse(readFileSync(join(home, 'api-token-usage.json'), 'utf8'))
+  assert.equal(usageAfterB[tokA.meta.keyId], usageFromA[tokA.meta.keyId], 'Host B preserves Host A timestamp for tokA')
+  assert.ok(Number.isFinite(usageAfterB[tokB.meta.keyId]), 'Host B persisted its own timestamp for tokB')
+  await authB.dispose()
+})
