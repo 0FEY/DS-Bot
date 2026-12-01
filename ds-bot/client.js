@@ -55023,6 +55023,8 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
 // src/client/task-board.js
 var import_react46 = require("react");
 var OPEN = ["active", "review", "blocked"];
+var URGENCY = ["blocked", "review", "active"];
+var taskUrgency = (status) => URGENCY.includes(status) ? URGENCY.indexOf(status) : URGENCY.length;
 var STATUS_KEY = { active: "In progress", review: "Awaiting review", blocked: "Blocked", done: "Done", cancelled: "Cancelled" };
 var blockedLine = (blocked) => blocked.cause === "stopped" ? t("Stopped by the user") : blocked.cause === "restarted" ? t("Not updated after a restart") : t("Its model call failed ({code})", { code: `${blocked.code}${blocked.status ? ` ${blocked.status}` : ""}` });
 function TaskRow3({ task, bot, room: room2, actions }) {
@@ -55300,10 +55302,11 @@ function MemberDock({ sessionId, useRoster, useWork, useComputer, actions }) {
     )
   );
 }
-var stateLine = (className, at2, ...what) => (0, import_react47.createElement)(
+var stateLine = (className, at2, what, after = null) => (0, import_react47.createElement)(
   "span",
   { className },
-  (0, import_react47.createElement)("span", { className: "bt-member-what" }, ...what),
+  (0, import_react47.createElement)("span", { className: "bt-member-what" }, what),
+  after,
   typeof at2 === "number" ? (0, import_react47.createElement)(Elapsed, { at: at2, className: "bt-member-time" }) : null
 );
 var cardHead = (bot, at2, label) => (0, import_react47.createElement)(
@@ -55372,10 +55375,9 @@ function ComputerAppApprovalCard({ ask, bot, actions, showBot = false }) {
     )
   );
 }
-var TASK_URGENCY = ["blocked", "review", "active"];
 var taskSince = (task) => task.status === "blocked" && typeof task.blocked?.at === "number" ? task.blocked.at : task.startedAt;
 function memberTasks(room2, botId) {
-  const open = Object.values(room2?.tasks ?? {}).filter((task) => task.botId === botId && OPEN.includes(task.status)).sort((a, b2) => TASK_URGENCY.indexOf(a.status) - TASK_URGENCY.indexOf(b2.status) || a.startedAt - b2.startedAt);
+  const open = Object.values(room2?.tasks ?? {}).filter((task) => task.botId === botId && OPEN.includes(task.status)).sort((a, b2) => taskUrgency(a.status) - taskUrgency(b2.status) || a.startedAt - b2.startedAt);
   if (open.length === 0) return null;
   return { top: open[0], more: open.length - 1 };
 }
@@ -55391,7 +55393,8 @@ function MemberState({ entry, bot, room: room2 }) {
       return stateLine(
         top.status === "blocked" ? "bt-member-state bt-mw-ask" : "bt-member-state",
         taskSince(top),
-        `${t(STATUS_KEY[top.status] ?? top.status)} · ${top.goal}${more > 0 ? ` +${more}` : ""}`
+        `${t(STATUS_KEY[top.status] ?? top.status)} · ${top.goal}`,
+        more > 0 ? (0, import_react47.createElement)("span", { className: "bt-member-more" }, `+${more}`) : null
       );
     }
     return bot.role ? stateLine("bt-member-state", void 0, bot.role) : null;
@@ -55515,6 +55518,7 @@ var MEMBER_CSS = `
 .bt-member-line>.bt-tag{font-size:11px;line-height:15px;padding:0 5px}
 .bt-member-state{display:flex;min-width:0;font-size:12px;line-height:16px;color:var(--bt-ink-3);white-space:nowrap}
 .bt-member-what{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.bt-member-more{flex:none;margin-left:.3em}
 .bt-member-time{flex:none;margin-left:.3em;font-variant-numeric:tabular-nums}
 .bt-member-state.bt-mw-ask{color:var(--bt-warn)}
 .bt-member-stop{flex:none;height:28px;padding:0 11px;border:0;border-radius:999px;background:var(--bt-main);box-shadow:inset 0 0 0 .5px var(--bt-line-2);color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;white-space:nowrap;cursor:pointer;touch-action:manipulation;transition:background-color .12s ease,color .12s ease,${spring(SPRING_TAP, "scale")}}
