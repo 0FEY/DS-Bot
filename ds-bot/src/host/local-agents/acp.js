@@ -15,6 +15,7 @@ const CLIENT = { name: 'ds-bot', version: '1' }
 const MCP_SERVER = 'dsbot'
 const AUTH_ERROR = /not signed in|not logged in|login required|unauthorized|authentication/i
 const TIMEOUT_ERROR = /timed out|timeout/i
+const THOUGHT_PROBE_TIMEOUT_MS = 10_000
 const CANCEL_ACK_TIMEOUT_MS = 3_000
 const BUNDLED_MCP_STDIO = join(dirname(fileURLToPath(import.meta.url)), 'mcp-stdio.js')
 
@@ -321,6 +322,19 @@ export class AcpEngine {
         }
         if (call.status !== 'pending' && !['read', 'search', 'think'].includes(call.kind)) session.cwd = undefined
         const team = ownToolCall(call)
+        const asyncSubagent = !team && isAsyncSubagentCall(call)
+        if (!team && session.promptTurn !== undefined) {
+          if (asyncSubagent && id !== undefined) {
+            if (update.status === 'failed') {
+              session.promptTurn.asyncSubagents.delete(id)
+            } else {
+              const label = subagentLabel(call) || session.promptTurn.asyncSubagents.get(id) || ''
+              session.promptTurn.asyncSubagents.set(id, label)
+            }
+          } else if (terminal && update.status !== 'failed' && isSubagentClearCall(call)) {
+            session.promptTurn.asyncSubagents.clear()
+          }
+        }
         const described = describeCall(call)
         const reported = id !== undefined && session.reportedToolCalls.has(id)
         const markReported = () => {
@@ -356,7 +370,13 @@ export class AcpEngine {
         }
         // The CLI can resume thinking without another activity event; once the
         // last tracked call ends, the live indicator must stop naming that call.
-        if (terminal && known !== undefined && session.toolCalls.size === 0) session.push({ type: 'idle' })
+        // Only an async subagent launch that just completed transitions to a
+        // waiting status; unrelated later tools return to idle normally.
+        if (terminal && session.toolCalls.size === 0) {
+          const waiting = asyncSubagent && update.status !== 'failed' ? waitingSubagentStatus(session.promptTurn) : undefined
+          if (waiting !== undefined) session.push({ type: 'status', text: waiting, waiting: true })
+          else if (known !== undefined) session.push({ type: 'idle' })
+        }
         break
       }
       case 'plan':
@@ -391,8 +411,10 @@ export class AcpEngine {
             // Notices carry the config but no model variants, so the catalog is
             // parsed from what the CLI has listed so far, not this update alone:
             // parsing it bare would drop the per-model thinking tiers (#2145).
-            const discovered = modelsFromProbe({ configOptions: update.configOptions, models: { availableModels: this.listed.models } })
-            if (discovered.length > 0) session.push({ type: 'models', models: discovered })
+            const discovered = this.modelsFromListing({ configOptions: update.configOptions, models: { availableModels: this.listed.models } }, session.cwd)
+            if (discovered.length > 0) session.push({
+              type: 'models', models: discovered, liveModel: this.observedModel(update.configOptions),
+            })
           }
         }
         break
@@ -595,6 +617,8 @@ export class AcpEngine {
         })
       }
       const switchedEffort = configOptionsOf(modelReply?.configOptions ?? [], 'thought_level')?.currentValue
+      session.liveModel = this.observedModel(modelReply?.configOptions, modelKey)
+        ?? this.observedModel(reply?.configOptions)
       if (!loaded) {
         const freshDefault = switchedEffort ?? configOptionsOf(session.configOptions ?? [], 'thought_level')?.currentValue
         if (freshDefault !== undefined && modelKey !== '') this.defaultEfforts.set(modelKey, freshDefault)
@@ -757,6 +781,7 @@ export class AcpEngine {
       sawStepWork: false,
       openToolCalls: new Set(),
       closedToolCalls: new Set(),
+      asyncSubagents: new Map(),
     }
     const onAbort = () => { turn.cancelled = true }
     signal?.addEventListener('abort', onAbort, { once: true })
@@ -787,10 +812,11 @@ export class AcpEngine {
     return session.running === true
   }
 
-  // A tool call of the running prompt has started and not yet completed or failed.
+  // A tool call (or an async background subagent) of the running prompt is still active.
   toolRunning(session) {
     const turn = session?.promptTurn
-    return session?.running === true && turn !== undefined && !turn.cancelled && turn.openToolCalls.size > 0
+    return session?.running === true && turn !== undefined && !turn.cancelled
+      && (turn.openToolCalls.size > 0 || (turn.asyncSubagents?.size ?? 0) > 0)
   }
 
   // The agent's own compaction, through the command it lists for it. False when it
@@ -893,6 +919,7 @@ export class AcpEngine {
     this.catalog.invalidateEpoch += 1
     this.catalog.writeEpoch += 1
     this.listed.models = []
+    this.catalog.modelThoughtOptions = undefined
     for (const worker of this.workers.values()) {
       if (worker.catalog !== this.catalog) worker.invalidateListed()
     }
@@ -906,6 +933,10 @@ export class AcpEngine {
     // listing is additive either way and losing it would re-degrade notices.
     const preRefresh = epoch !== undefined && epoch.invalidate !== this.catalog.invalidateEpoch
     if (preRefresh) return this.listed
+    if (reply?.modelThoughtOptions !== undefined) {
+      this.catalog.modelThoughtOptions = reply.modelThoughtOptions
+      this.catalog.modelThoughtWorkspace = reply.modelThoughtWorkspace
+    }
     const stale = epoch !== undefined && epoch.write !== this.catalog.writeEpoch
     const configOptions = !stale && Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 ? reply.configOptions : undefined
     if (configOptionsOf(configOptions ?? [], 'model') !== undefined) this.hasModelConfig = true
@@ -928,6 +959,12 @@ export class AcpEngine {
     return this.listed
   }
 
+  observedModel(options = [], selected) {
+    if (!this.engine.modelScopedThoughtLevels || !Array.isArray(options)) return undefined
+    const current = configOptionsOf(options, 'model')?.currentValue
+    if (current !== undefined && (current === selected || Array.isArray(configOptionsOf(options, 'thought_level')?.options))) return current
+  }
+
   discoveredModels(session) {
     const seen = new Set()
     const availableModels = []
@@ -940,19 +977,60 @@ export class AcpEngine {
         availableModels.push(entry)
       }
     }
-    return modelsFromProbe({
+    return this.modelsFromListing({
       configOptions: session?.configOptions ?? this.listed.configOptions,
       models: availableModels.length > 0 ? { availableModels } : undefined,
+    }, session?.cwd)
+  }
+
+  modelsFromListing(reply, workspace) {
+    return modelsFromProbe(reply, {
+      modelScopedThoughtLevels: this.engine.modelScopedThoughtLevels,
+      modelThoughtOptions: reply?.modelThoughtOptions ?? (this.hasProbedThoughtOptions(workspace) ? this.catalog.modelThoughtOptions : undefined),
     })
   }
 
-  async probeOnOwnPeer({ cwd, mcp, probe }) {
+  hasProbedThoughtOptions(workspace, targets = []) {
+    const options = this.catalog.modelThoughtOptions
+    return options !== undefined && this.catalog.modelThoughtWorkspace === workspace && targets.every(target => options.has(target))
+  }
+
+  async probeThoughtOptions(peer, reply, { target, previousThoughtOptions }) {
+    const model = configOptionsOf(reply.configOptions ?? [], 'model')
+    const modelThoughtOptions = new Map(previousThoughtOptions)
+    if (model?.currentValue === undefined) return modelThoughtOptions
+    const deadline = Date.now() + THOUGHT_PROBE_TIMEOUT_MS
+    modelThoughtOptions.set(model.currentValue, configOptionsOf(reply.configOptions, 'thought_level')?.options ?? [])
+    for (const entry of model.options ?? []) {
+      const value = entry.value ?? entry.id
+      if (typeof value !== 'string' || modelThoughtOptions.has(value)) continue
+      if (target !== undefined && value !== target) continue
+      const timeout = deadline - Date.now()
+      if (timeout <= 0) break
+      try {
+        const { configOptions = [] } = await peer.request('session/set_config_option', {
+          sessionId: reply.sessionId, configId: model.id, value,
+        }, { timeout })
+        if (configOptionsOf(configOptions, 'model')?.currentValue !== value) continue
+        modelThoughtOptions.set(value, configOptionsOf(configOptions, 'thought_level')?.options ?? [])
+      } catch (error) {
+        if (TIMEOUT_ERROR.test(String(error?.message ?? error))) break
+      }
+    }
+    return modelThoughtOptions
+  }
+
+  async probeOnOwnPeer({ cwd, mcp, probe, target, previousThoughtOptions }) {
     const peer = await this.ensure({ probe })
     const listing = this.probeModelsListing()
     const reply = await this.newSession(peer, { cwd, mcp })
     if (reply?.sessionId !== undefined) {
-      this.commands.delete(reply.sessionId)
-      if (this.caps.close) await peer.request('session/close', { sessionId: reply.sessionId }, { timeout: 15_000 }).catch(() => {})
+      try {
+        if (this.engine.modelScopedThoughtLevels) reply.modelThoughtOptions = await this.probeThoughtOptions(peer, reply, { target, previousThoughtOptions })
+      } finally {
+        this.commands.delete(reply.sessionId)
+        if (this.caps.close) await peer.request('session/close', { sessionId: reply.sessionId }, { timeout: 15_000 }).catch(() => {})
+      }
     }
     return mergeModelEvidence(reply, await listing)
   }
@@ -980,9 +1058,9 @@ export class AcpEngine {
   }
 
   // Models (and per-model thinking levels) the agent advertises on a probe session.
-  async listModels({ cwd, mcp }) {
+  async listModels({ cwd, mcp, workspace, target, publishModels, publishWorkspaceModels }) {
     const epoch = this.catalogEpoch()
-    const fresherModels = () => modelsFromProbe({ configOptions: this.listed.configOptions, models: { availableModels: this.listed.models } })
+    const fresherModels = modelThoughtOptions => this.modelsFromListing({ configOptions: this.listed.configOptions, models: { availableModels: this.listed.models }, modelThoughtOptions }, workspace)
     if (this.engine.cwdPerProcess) {
       const live = this.activeWorker()
       if (live !== undefined) {
@@ -1012,7 +1090,7 @@ export class AcpEngine {
       this.probeWorkers.add(temp)
       try {
         const reply = await temp.probeOnOwnPeer({ cwd, mcp, probe: true })
-        const models = modelsFromProbe(reply)
+        const models = this.modelsFromListing(reply)
         if (this.catalogEpochMatches(epoch)) {
           this.caps.image = temp.caps.image
           this.remember(reply, { epoch })
@@ -1028,10 +1106,9 @@ export class AcpEngine {
         await temp.close({ forceKillAfterMs: PROBE_FORCE_KILL_AFTER_MS }).catch(() => {})
       }
     }
-    // Reuse an already-running live peer when present. Otherwise run the probe in
-    // an isolated temporary process with probeEnv so a concurrent live session open
-    // never inherits MISE_OFFLINE=1 on the shared engine peer.
-    if (this.peer !== undefined || this.starting !== undefined) {
+    // Reuse a live peer unless the probe switches models. Without a live peer,
+    // isolate probeEnv so a concurrent session never inherits MISE_OFFLINE=1.
+    if (!this.engine.modelScopedThoughtLevels && (this.peer !== undefined || this.starting !== undefined)) {
       const probe = await this.probeOnOwnPeer({ cwd, mcp, probe: false })
       const stale = !this.catalogEpochMatches(epoch)
       this.remember(probe, { epoch })
@@ -1039,7 +1116,7 @@ export class AcpEngine {
         const fresher = fresherModels()
         if (fresher.length > 0) return fresher
       }
-      return modelsFromProbe(probe)
+      return this.modelsFromListing(probe)
     }
     const temp = new AcpEngine(
       this.route,
@@ -1048,15 +1125,22 @@ export class AcpEngine {
     )
     this.probeWorkers.add(temp)
     try {
-      const probe = await temp.probeOnOwnPeer({ cwd, mcp, probe: true })
-      const stale = !this.catalogEpochMatches(epoch)
-      this.remember(probe, { epoch })
-      if (!stale) {
-        this.caps.image = temp.caps.image
-        return modelsFromProbe(probe)
+      const previousThoughtOptions = this.hasProbedThoughtOptions(workspace) ? this.catalog.modelThoughtOptions : undefined
+      const probe = await temp.probeOnOwnPeer({ cwd, mcp, probe: true, target, previousThoughtOptions })
+      if (publishWorkspaceModels !== undefined) {
+        const models = this.modelsFromListing(probe)
+        publishWorkspaceModels(probe.modelThoughtOptions)
+        return models
       }
-      const fresher = fresherModels()
-      return fresher.length > 0 ? fresher : modelsFromProbe(probe)
+      probe.modelThoughtWorkspace = workspace
+      const stale = !this.catalogEpochMatches(epoch)
+      const fresher = stale ? fresherModels(probe.modelThoughtOptions) : []
+      const models = fresher.length > 0 ? fresher : this.modelsFromListing(probe)
+      if (publishModels?.(models) !== false) {
+        this.remember(probe, { epoch })
+        if (!stale) this.caps.image = temp.caps.image
+      }
+      return models
     } finally {
       this.probeWorkers.delete(temp)
       await temp.close({ forceKillAfterMs: PROBE_FORCE_KILL_AFTER_MS }).catch(() => {})
@@ -1137,19 +1221,28 @@ function mergeModelEvidence(reply, listingEntries = []) {
 // family shows at least two levels, which tells a real tier suffix from a trailing
 // word of the model's own name), and a concrete entry neither config nor family
 // explains is listed as itself.
-export function modelsFromProbe(probe) {
+const normalizeThoughtOptions = options => (options ?? []).map(entry => ({
+  id: String(entry.id ?? entry.value ?? entry.name),
+  name: String(entry.name ?? entry.id ?? entry.value),
+  ...(entry.description ? { description: String(entry.description) } : {}),
+}))
+
+export function modelsFromProbe(probe, { modelScopedThoughtLevels, modelThoughtOptions } = {}) {
   const option = configOptionsOf(probe?.configOptions ?? [], 'model')
   const available = probe?.models?.availableModels ?? []
   const thought = configOptionsOf(probe?.configOptions ?? [], 'thought_level')
-  const thoughtOptions = (thought?.options ?? []).map(entry => ({
-    id: String(entry.id ?? entry.value ?? entry.name),
-    name: String(entry.name ?? entry.id ?? entry.value),
-    ...(entry.description ? { description: String(entry.description) } : {}),
-  }))
+  const thoughtOptions = normalizeThoughtOptions(thought?.options)
+  const configBases = (option?.options ?? []).map(entry => ({ id: String(entry.id ?? entry.value ?? entry.name), name: String(entry.name ?? entry.id ?? entry.value) }))
+  if (modelScopedThoughtLevels && option !== undefined) {
+    return configBases.map((model) => {
+      const options = modelThoughtOptions?.get(model.id)
+      const efforts = sortEfforts(model.id === option.currentValue ? thoughtOptions : normalizeThoughtOptions(options))
+      return efforts.length === 0 ? model : { ...model, reasoning: { efforts } }
+    })
+  }
   const thoughtById = new Map(thoughtOptions.map(entry => [entry.id, entry]))
   const vocabulary = [...new Set([...EFFORT_ORDER, ...thoughtOptions.map(entry => entry.id)])]
   const effortOf = id => thoughtById.get(id) ?? { id, name: EFFORT_NAMES[id] ?? id }
-  const configBases = (option?.options ?? []).map(entry => ({ id: String(entry.id ?? entry.value ?? entry.name), name: String(entry.name ?? entry.id ?? entry.value) }))
 
   // Group the available entries that end in a known level token by their base id.
   const groups = new Map() // baseId -> Map(tierId -> entry)
@@ -1318,8 +1411,80 @@ const callOf = (session, toolCall) => mergeCall(toolCall?.toolCallId === undefin
 const CHANGE_KINDS = new Set(['edit', 'delete', 'move', 'execute'])
 const VERBS = { read: 'Read', edit: 'Edit', delete: 'Delete', move: 'Move', search: 'Search', execute: 'Run', think: 'Think', fetch: 'Fetch' }
 const inputOf = call => (call?.rawInput !== null && typeof call?.rawInput === 'object' ? call.rawInput : {})
+const callInputOf = (call) => {
+  const raw = inputOf(call)
+  if (Object.keys(raw).length > 0) return raw
+  return call?.args !== null && typeof call?.args === 'object' ? call.args : {}
+}
+const toolNameOf = call => String(call?.name ?? call?.toolName ?? call?._meta?.['cognition.ai/toolName'] ?? '').trim()
+const firstText = (...values) => values.find(value => typeof value === 'string' && value.trim() !== '')?.trim()
+const clipText = (text, max = 120) => {
+  const oneLine = String(text ?? '').replace(/\s+/g, ' ').trim()
+  return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine
+}
+const EXPLICIT_SUBAGENT_TOOL = /^(?:invoke_subagent|subagent(?:_fork)?|spawn_(?:sub)?agent)$/i
+const GENERIC_SUBAGENT_TOOL = /^(?:agent|task)$/i
+const ASYNC_SUBAGENT_TOOL = /^invoke_subagent$/i
+const isSwarmSpawn = (name, input) => /^swarm$/i.test(name) && String(input.action ?? '').toLowerCase() === 'add'
+const hasSubagentInput = (input) => firstText(input.Role, input.role, input.TypeName, input.type_name, input.subagent_type, input.subagentType, input.Prompt, input.prompt) !== undefined
+const isSubagentCall = (call) => {
+  if (ownToolCall(call)) return false
+  const name = toolNameOf(call)
+  const input = callInputOf(call)
+  if (EXPLICIT_SUBAGENT_TOOL.test(name)) return true
+  if (GENERIC_SUBAGENT_TOOL.test(name)) return hasSubagentInput(input)
+  if (/^run_workflow$/i.test(name)) return firstText(input.Description, input.description, input.ScriptPath, input.Script) !== undefined
+  return isSwarmSpawn(name, input)
+}
+const isAsyncSubagentCall = (call) => {
+  if (ownToolCall(call)) return false
+  const name = toolNameOf(call)
+  if (ASYNC_SUBAGENT_TOOL.test(name)) return true
+  return isSwarmSpawn(name, callInputOf(call))
+}
+const isSubagentClearCall = (call) => {
+  const name = toolNameOf(call)
+  if (!/^manage_subagents$/i.test(name)) return false
+  return /^kill_?all$/i.test(String(callInputOf(call).Action ?? callInputOf(call).action ?? '').trim())
+}
+const subagentLabel = (call) => {
+  const name = toolNameOf(call)
+  const input = callInputOf(call)
+  const role = firstText(input.Role, input.role, input.name, input.Name)
+  if (role !== undefined) return clipText(role, 48)
+  const kind = firstText(input.TypeName, input.type_name, input.subagent_type, input.subagentType, input.type)
+  if (kind !== undefined) return clipText(kind, 48)
+  if (/^run_workflow$/i.test(name)) {
+    const desc = firstText(input.Description, input.description)
+    return desc !== undefined ? clipText(desc, 48) : 'workflow'
+  }
+  return ''
+}
+const describeSubagentCall = (call) => {
+  const name = toolNameOf(call)
+  const input = callInputOf(call)
+  const role = firstText(input.Role, input.role, input.name, input.Name)
+  const kind = firstText(input.TypeName, input.type_name, input.subagent_type, input.subagentType, input.type)
+  const summary = firstText(input.Description, input.description, input.brief, input.Prompt, input.prompt)
+  if (/^run_workflow$/i.test(name)) {
+    return summary ? `Subagent workflow: ${clipText(summary)}` : 'Subagent workflow'
+  }
+  const tag = role && kind && role.toLowerCase() !== kind.toLowerCase()
+    ? `${clipText(role, 48)} · ${clipText(kind, 32)}`
+    : (role ? clipText(role, 48) : kind ? clipText(kind, 32) : '')
+  const head = tag ? `Subagent (${tag})` : 'Subagent'
+  return summary ? `${head}: ${clipText(summary)}` : head
+}
+const waitingSubagentStatus = (turn) => {
+  const count = turn?.asyncSubagents?.size ?? 0
+  if (count === 0) return undefined
+  if (count > 1) return `Waiting on ${count} subagents`
+  const [label] = turn.asyncSubagents.values()
+  return label ? `Waiting on subagent · ${label}` : 'Waiting on subagent'
+}
 // One line a person can act on: what kind of action, on what.
 export const describeCall = (call) => {
+  if (isSubagentCall(call)) return describeSubagentCall(call)
   const input = inputOf(call)
   const command = input.command ?? input.cmd ?? input.CommandLine
   const target = typeof command === 'string' ? `\`${command.length > 160 ? `${command.slice(0, 157)}…` : command}\``

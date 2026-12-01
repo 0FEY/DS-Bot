@@ -196,6 +196,18 @@ test('pickActivity prefers a newer host activity over an older chat note and hid
   // Host status alone stays hidden while reply text is already streaming.
   assert.equal(pickActivity({ tools: [], localNote: newerHost, localAt: 200, streaming: true }), undefined)
 
+  // Waiting on an async local-CLI subagent stays hidden while text is actively streaming
+  // (e.g. during the final answer), and surfaces once streaming pauses during a silent wait.
+  const waitingSubagent = { label: 'Waiting on subagent · Probe Reader', state: 'waiting', waiting: true }
+  assert.equal(pickActivity({ tools: [], localNote: waitingSubagent, localAt: 250, streaming: true, streamPaused: false }), undefined)
+  const pickedWait = pickActivity({ tools: [], localNote: waitingSubagent, localAt: 250, streaming: true, streamPaused: true })
+  assert.equal(pickedWait?.source, 'local')
+  assert.equal(pickedWait?.label, 'Waiting on subagent · Probe Reader')
+  assert.equal(pickedWait?.state, 'waiting')
+  assert.equal(rowVisible({ running: true, streaming: true, tools: [pickedWait], relaying: false, bot: { id: 'b1' } }), true)
+  // Ordinary non-waiting host status stays hidden even if streamPaused is true.
+  assert.equal(pickActivity({ tools: [], localNote: newerHost, localAt: 200, streaming: true, streamPaused: true }), undefined)
+
   // Once the host clears the CLI's tool action, no stale host candidate remains:
   // the row's caller falls back to its ordinary thinking phrase.
   assert.equal(pickActivity({ tools: [], localNote: null, localAt: 200, streaming: false }), undefined)
