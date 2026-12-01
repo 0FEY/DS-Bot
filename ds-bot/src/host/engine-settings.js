@@ -19,6 +19,8 @@ const APP_BOOT_MODULE = '@deepseek-ai/dsh-app-boot'
 const PLUGIN_INVENTORY_MODULE = '@deepseek-ai/dsh-host-plugin-inventory'
 const CORE_DS_BOT_BUNDLES = new Set(['ds-bot', '@deepseek-ai/ds-bot', 'dsbot-engine', '@deepseek-ai/dsh-base'])
 const MAX_PKG_JSON_BYTES = 256 * 1024
+const INACTIVITY_DAYS = new Set([7, 30, 90])
+const DAY_MS = 86_400_000
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 const refused = message => Object.assign(new Error(message), { code: 'bot/refused' })
@@ -283,12 +285,21 @@ export function install(rt) {
         for (const item of items) {
           const id = item?.sessionId ?? item?.id
           if (typeof id !== 'string' || id === '') continue
+          const updatedAt = Number.isFinite(item.updatedAt) ? item.updatedAt : 0
+          const projections = item.projections?.values
+          const lastPromptAt = projections?.sessionListMetadata?.lastPromptAt
           byId.set(id, {
             id,
             title: titleFromItem(item),
-            updatedAt: Number.isFinite(item.updatedAt) ? item.updatedAt : 0,
+            updatedAt,
+            // DSH's list also uses creation time when it cannot establish user activity.
+            ...(updatedAt > 0 && updatedAt === lastPromptAt ? { activityAt: updatedAt } : {}),
             running: item.running === true,
             blank: item.blank === true,
+            subagent: item.origin === 'subagent',
+            awaitingInput: (projections?.userQuestions?.active?.length ?? 0) > 0
+              || (projections?.inbox?.['next-turn']?.length ?? 0) > 0
+              || (projections?.inbox?.['next-step']?.length ?? 0) > 0,
             cwd: typeof item.cwd === 'string' ? item.cwd : undefined,
           })
         }
@@ -352,6 +363,43 @@ export function install(rt) {
       for (const sid of ws?.sessionIds ?? []) map.set(sid, ws.id)
     }
     return map
+  }
+
+  const ownedByTeam = id => (typeof rt.isTeamSession === 'function'
+    ? rt.isTeamSession(id)
+    : rt.selfOf?.(id) !== undefined
+      || rt.botOf?.(id) !== undefined
+      || rt.roomOf?.(id) !== undefined
+      || rt.pastOwners?.has?.(id) === true)
+
+  function classicSessionIds() {
+    const ids = new Set()
+    for (const agent of Object.values(state.agents ?? {})) {
+      for (const id of agent.sessions ?? []) ids.add(id)
+    }
+    return ids
+  }
+
+  const archivedIds = () => Array.isArray(ctx.workspaceRegistry?.archivedSessionIds)
+    ? ctx.workspaceRegistry.archivedSessionIds
+    : []
+
+  function hasBlockedWork(id) {
+    const agent = safeService('agents')?.get?.(id)
+    if (agent?.status === 'running'
+      || (agent?.inbox?.nextTurn?.length ?? 0) > 0
+      || (agent?.inbox?.nextStep?.length ?? 0) > 0
+      || rt.live?.get(id)?.turn !== undefined
+      || rt.hasPendingRecovery?.(id) === true
+      || rt.hasSubagents?.(id) === true
+      || rt.hasPendingApproval?.(id) === true
+      || rt.waitsForApproval?.(id) === true
+      || state.questions?.[id] !== undefined
+      || state.views?.[id] !== undefined
+      || (rt.unreadOf?.(id)?.length ?? 0) > 0) return true
+    if (typeof rt.runningJobs !== 'function') return false
+    const jobs = rt.runningJobs(id)
+    return jobs === undefined || jobs.length > 0
   }
 
   function safeService(name) {
@@ -1104,16 +1152,7 @@ export function install(rt) {
       }
       case 'archived-list': {
         await rt.load()
-        const ids = Array.isArray(ctx.workspaceRegistry?.archivedSessionIds)
-          ? [...ctx.workspaceRegistry.archivedSessionIds]
-          : []
-        const ownedByTeam = id => (typeof rt.isTeamSession === 'function'
-          ? rt.isTeamSession(id)
-          : rt.selfOf?.(id) !== undefined
-            || rt.botOf?.(id) !== undefined
-            || rt.roomOf?.(id) !== undefined
-            || rt.pastOwners?.has?.(id) === true)
-        const restorableIds = ids.reverse().filter(id => !ownedByTeam(id))
+        const restorableIds = [...archivedIds()].reverse().filter(id => !ownedByTeam(id))
         const byId = restorableIds.length > 0 ? await passiveSessionMap(signal) : new Map()
         const sessions = restorableIds.map((id) => {
           const meta = byId.get(id)
@@ -1132,17 +1171,8 @@ export function install(rt) {
         await rt.load()
         const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
         if (sessionId === '') throw invalid('A session id is required')
-        const archived = Array.isArray(ctx.workspaceRegistry?.archivedSessionIds)
-          ? ctx.workspaceRegistry.archivedSessionIds
-          : []
-        if (!archived.includes(sessionId)) throw notFound('This session is not archived')
-        const ownedByTeam = typeof rt.isTeamSession === 'function'
-          ? rt.isTeamSession(sessionId)
-          : rt.selfOf?.(sessionId) !== undefined
-            || rt.botOf?.(sessionId) !== undefined
-            || rt.roomOf?.(sessionId) !== undefined
-            || rt.pastOwners?.has?.(sessionId) === true
-        if (ownedByTeam) throw refused('Bot and group conversation segments cannot be restored into Classic mode')
+        if (!archivedIds().includes(sessionId)) throw notFound('This session is not archived')
+        if (ownedByTeam(sessionId)) throw refused('Bot and group conversation segments cannot be restored into Classic mode')
         await ctx.workspaceRegistry.unarchiveSession(sessionId)
         dropPassiveCache()
         let adoptedAgentId = null
@@ -1289,10 +1319,7 @@ export function install(rt) {
       }
       case 'classic-sessions': {
         await rt.load()
-        const agentIds = new Set()
-        for (const agent of Object.values(state.agents ?? {})) {
-          for (const sid of agent.sessions ?? []) agentIds.add(sid)
-        }
+        const agentIds = classicSessionIds()
         if (agentIds.size === 0) return { sessions: [] }
         const [byId, wsBySession] = await Promise.all([
           passiveSessionMap(signal),
@@ -1310,6 +1337,47 @@ export function install(rt) {
           }
         })
         return { sessions }
+      }
+      case 'inactive-sessions-set': {
+        writeCheck()
+        await rt.load()
+        const { days } = body
+        if (days === null) delete state.prefs.classicInactivityDays
+        else if (INACTIVITY_DAYS.has(days)) state.prefs.classicInactivityDays = days
+        else throw invalid('Classic inactivity preview must be Off, 7, 30, or 90 days')
+        await rt.save()
+        return { enabled: days !== null, days }
+      }
+      case 'inactive-sessions': {
+        await rt.load()
+        const days = state.prefs?.classicInactivityDays
+        if (!INACTIVITY_DAYS.has(days)) return { enabled: false, days: null, sessions: [] }
+        const result = { enabled: true, days, sessions: [] }
+        if (classicSessionIds().size === 0 || rt.schedulesPending?.() === true) return result
+        const [byId, scheduled] = await Promise.all([
+          passiveSessionMap(signal),
+          rt.activeScheduleSessionIds?.(),
+        ])
+        if (rt.schedulesPending?.() === true) return result
+        const archived = new Set(archivedIds())
+        const workspaces = workspaceIdBySession()
+        const now = Date.now()
+        for (const id of classicSessionIds()) {
+          const meta = byId.get(id)
+          if (meta?.activityAt === undefined || now - meta.activityAt <= days * DAY_MS
+            || meta.running || meta.blank || meta.subagent || meta.awaitingInput
+            || ownedByTeam(id) || archived.has(id) || scheduled?.has(id) || hasBlockedWork(id)) continue
+          result.sessions.push({
+            id,
+            title: meta.title,
+            updatedAt: meta.activityAt,
+            inactiveDays: Math.floor((now - meta.activityAt) / DAY_MS),
+            ...(workspaces.has(id) ? { workspaceId: workspaces.get(id) } : {}),
+            ...(meta.cwd ? { cwd: meta.cwd } : {}),
+          })
+        }
+        result.sessions.sort((a, b) => a.updatedAt - b.updatedAt)
+        return result
       }
       default:
         throw notFound(`Unknown endpoint engine-${name}`)

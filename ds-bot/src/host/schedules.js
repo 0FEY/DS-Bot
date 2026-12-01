@@ -736,5 +736,17 @@ export function install(rt) {
     }
   })
 
-  Object.assign(rt, { scheduleEndpoint: (endpoint, body, meta) => endpoints[endpoint](body ?? {}, meta ?? {}), moveSchedules, schedulesPending })
+  async function activeScheduleSessionIds() {
+    const ids = new Set()
+    if (service !== null) {
+      for (const entry of await service.catalog()) {
+        if (entry.status !== 'active') continue
+        const id = sessionOf(entry)
+        if (id !== undefined) ids.add(id)
+      }
+    }
+    return ids
+  }
+
+  Object.assign(rt, { scheduleEndpoint: (endpoint, body, meta) => endpoints[endpoint](body ?? {}, meta ?? {}), moveSchedules, schedulesPending, activeScheduleSessionIds })
 }

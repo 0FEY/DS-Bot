@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import Schema from '@deepseek-ai/schemastery'
 import { install as installChannel } from '../src/host/channel.js'
 import { install as installEngineSettings } from '../src/host/engine-settings.js'
+import { install as installSchedules } from '../src/host/schedules.js'
 import { remoteAccessError } from '../src/host/phone.js'
 import { createRemoteService } from '../src/host/remote.js'
 
@@ -380,6 +381,128 @@ test('engine-plugins, engine-presets, engine-archived, and engine-classic-sessio
   assert.deepEqual(adopted, [{ agentId: 'a1', sessionId: 's-archived-1' }])
 })
 
+test('Classic inactivity preview is off by default and filters out active, uncertain, and protected sessions', async () => {
+  const day = 86_400_000
+  const now = Date.now()
+  const old = now - 40 * day
+  const older = now - 60 * day
+  const summary = (sessionId, updatedAt = old, values = {}) => ({
+    sessionId, updatedAt, running: false, blank: false,
+    projections: { values: { title: sessionId, sessionListMetadata: { lastPromptAt: updatedAt }, ...values } },
+  })
+  const items = [
+    { ...summary('ordinary', old, {
+      userQuestions: { active: [], settled: [{ callId: 'settled' }] },
+    }), cwd: '/work' },
+    summary('paused-schedule', older),
+    summary('archived'), summary('team'),
+    { ...summary('running'), running: true }, { ...summary('blank'), blank: true },
+    { ...summary('subagent'), origin: 'subagent' }, summary('live-turn'),
+    summary('pending-recovery'), summary('active-subagents'),
+    summary('recent', now - day), summary('zero', 0),
+    { ...summary('missing-timestamp'), updatedAt: undefined },
+    { ...summary('missing-projection'), projections: undefined },
+    { ...summary('no-user-activity'), projections: { values: { sessionListMetadata: { lastPromptAt: null } } } },
+    summary('approval'), summary('descendant-approval'), summary('question'), summary('view'), summary('unread'),
+    summary('native-question', old, {
+      userQuestions: { active: [{ callId: 'q', state: 'continued' }], settled: [] },
+    }),
+    summary('queued-input', old, { inbox: { 'next-turn': [{}], 'next-step': [] } }),
+    summary('live-inbox'), summary('live-running'),
+    summary('scheduled'), summary('legacy-scheduled'), summary('job'), summary('unknown-jobs'),
+    summary('unowned'),
+  ]
+  const archived = ['archived']
+  let listCalls = 0
+  let scheduleCalls = 0
+  let archiveCalls = 0
+  let saves = 0
+  let scheduleError
+  const { rt, state } = makeHarness({
+    agents: { a1: { id: 'a1', sessions: items.filter(item => item.sessionId !== 'unowned').map(item => item.sessionId).concat('missing-row') } },
+    sessionController: { async list() { listCalls++; return { items } } },
+    workspaceRegistry: {
+      archivedSessionIds: archived,
+      list: () => [{ id: 'ws-1', sessionIds: ['ordinary'] }],
+      async archiveSession() { archiveCalls++ },
+    },
+    services: {
+      agents: new Map([
+        ['live-inbox', { status: 'idle', inbox: { nextStep: [{}] } }],
+        ['live-running', { status: 'running' }],
+      ]),
+      schedule: { async catalog() {
+        scheduleCalls++
+        if (scheduleError !== undefined) throw scheduleError
+        return [
+          { status: 'active', target: { kind: 'session', sessionId: 'scheduled' } },
+          { status: 'active', sessionId: 'legacy-scheduled' },
+          { status: 'paused', target: { kind: 'session', sessionId: 'paused-schedule' } },
+        ]
+      } },
+    },
+  })
+  installSchedules(rt)
+  rt.save = async () => { saves++ }
+  rt.isTeamSession = id => id === 'team'
+  rt.waitsForApproval = id => id === 'approval'
+  rt.hasPendingApproval = id => id === 'descendant-approval'
+  rt.hasPendingRecovery = id => id === 'pending-recovery'
+  rt.hasSubagents = id => id === 'active-subagents'
+  rt.live = new Map([['live-turn', { turn: {} }]])
+  rt.unreadOf = id => id === 'unread' ? [{}] : []
+  rt.runningJobs = id => id === 'unknown-jobs' ? undefined : id === 'job' ? [{}] : []
+  state.questions.question = {}
+  state.views.view = {}
+
+  const preview = async () => {
+    const response = await rt.channelCall('engine-inactive-sessions', {})
+    assert.equal(response.ok, true, JSON.stringify(response))
+    return response.value
+  }
+  const setThreshold = days => rt.channelCall('engine-inactive-sessions-set', { days })
+  const off = { enabled: false, days: null, sessions: [] }
+  assert.deepEqual(await preview(), off)
+  assert.deepEqual([listCalls, scheduleCalls, saves], [0, 0, 0])
+
+  assert.equal((await setThreshold(30)).ok, true)
+  assert.equal(state.prefs.classicInactivityDays, 30)
+  assert.deepEqual(await preview(), { enabled: true, days: 30, sessions: [
+    { id: 'paused-schedule', title: 'paused-schedule', updatedAt: older, inactiveDays: 60 },
+    { id: 'ordinary', title: 'ordinary', updatedAt: old, inactiveDays: 40, workspaceId: 'ws-1', cwd: '/work' },
+  ] })
+  for (const value of [undefined, 0, 14, '30', true]) {
+    assert.equal((await setThreshold(value)).error.code, 'bot/invalid')
+  }
+  assert.equal(state.prefs.classicInactivityDays, 30)
+  assert.equal(saves, 1)
+  scheduleError = new Error('Schedule catalog unavailable')
+  assert.equal((await rt.channelCall('engine-inactive-sessions', {})).ok, false)
+  scheduleError = undefined
+  assert.equal((await setThreshold(7)).ok, true)
+  assert.equal((await setThreshold(90)).ok, true)
+  assert.deepEqual(await preview(), { enabled: true, days: 90, sessions: [] })
+  assert.equal((await setThreshold(null)).ok, true)
+  assert.equal(Object.hasOwn(state.prefs, 'classicInactivityDays'), false)
+  assert.deepEqual(await preview(), off)
+  assert.deepEqual(archived, ['archived'])
+  assert.equal(archiveCalls, 0)
+})
+
+test('Classic inactivity preview never treats persistence fallback creation time as activity', async () => {
+  const { rt, state } = makeHarness({
+    agents: { a1: { id: 'a1', sessions: ['persisted'] } },
+    sessionController: { async list() { throw new Error('list unavailable') } },
+    services: {
+      sessionPersistence: { async list() { return [{ header: { id: 'persisted', createdAt: 1700000000000 }, eventCount: 20 }] } },
+    },
+  })
+  state.prefs.classicInactivityDays = 7
+  const result = await rt.channelCall('engine-inactive-sessions', {})
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.deepEqual(result.value, { enabled: true, days: 7, sessions: [] })
+})
+
 test('read-only windows can read engine settings but cannot mutate; phone and remote reject all engine-* endpoints', async () => {
   const { rt } = makeHarness({
     readOnly: 'Another dsh holds this team',
@@ -398,17 +521,18 @@ test('read-only windows can read engine settings but cannot mutate; phone and re
     ['engine-presets-read', { id: 'standard' }],
     ['engine-archived-list', {}],
     ['engine-classic-sessions', {}],
+    ['engine-inactive-sessions', {}],
   ]) {
     const res = await rt.channelCall(readEp, body)
     assert.equal(res.ok, true, `${readEp} should be allowed read-only`)
   }
-  for (const writeEp of ['engine-settings-mutate', 'engine-account-signin', 'engine-plugins-install', 'engine-presets-default', 'engine-archived-unarchive']) {
+  for (const writeEp of ['engine-settings-mutate', 'engine-account-signin', 'engine-plugins-install', 'engine-presets-default', 'engine-archived-unarchive', 'engine-inactive-sessions-set']) {
     const res = await rt.channelCall(writeEp, {})
     assert.equal(res.ok, false, `${writeEp} must be refused read-only`)
     assert.equal(res.error.code, 'bot/read-only')
   }
 
-  for (const ep of ['engine-settings-list', 'engine-settings-mutate', 'engine-account-state', 'engine-classic-sessions', 'plugins-list', 'plugins-install', 'plugins-custom-save', 'plugins-source-save']) {
+  for (const ep of ['engine-settings-list', 'engine-settings-mutate', 'engine-account-state', 'engine-classic-sessions', 'engine-inactive-sessions', 'engine-inactive-sessions-set', 'plugins-list', 'plugins-install', 'plugins-custom-save', 'plugins-source-save']) {
     assert.equal(remoteAccessError({ deviceId: 'p1', kind: 'phone' }, ep).code, 'bot/refused')
     assert.equal(remoteAccessError({ deviceId: 'b1', kind: 'browser' }, ep).code, 'bot/refused')
   }
