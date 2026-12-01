@@ -867,7 +867,7 @@ export function install(rt) {
   const collectExternalWaitSessions = (coordDb) => {
     const busy = collectBusySessions()
     try {
-      const waitingWorks = coordDb.listWorks({ status: 'waiting', limit: 500 })
+      const waitingWorks = coordDb.listWorks({ status: 'waiting', limit: null })
       for (const work of waitingWorks) {
         const sid = work.sessionId
         if (!sid || busy.has(sid)) continue

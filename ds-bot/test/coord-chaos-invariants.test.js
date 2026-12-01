@@ -486,6 +486,44 @@ describe('Coordination core stabilization & seeded chaos invariants (#2808)', ()
     assert.equal(env.sessions.get('sess-dedicated-bg').dispatches.length, 1, 'handoff must dispatch exactly once to dedicated session')
   })
 
+  it('startup recovery binds pendingSessionBind delegations interrupted by crash instead of failing them as unresolvable', async () => {
+    const home = makeHome('restart-pending-bind')
+    const db = openCoordinationDb({ home })
+    openDbs.push(db)
+
+    const env = createMockRuntime(db, { reconcileIntervalMs: 0 })
+    env.ensureSession('sess-fg-callee')
+    env.logicalToSession.set('foreground:callee', 'sess-fg-callee')
+
+    const { work: callerFg } = db.ensureForegroundWork({ botId: 'caller', sessionId: 'sess-fg-caller' })
+    const { work: child } = db.createWork({
+      workId: 'task:crashed-bind',
+      botId: 'callee',
+      kind: 'task',
+      logicalAddress: 'task:crashed-bind',
+      meta: { pendingSessionBind: true },
+    })
+    db.createCall({
+      parentWorkId: callerFg.workId,
+      childWorkId: child.workId,
+      callerBotId: 'caller',
+      calleeBotId: 'callee',
+      initialMessage: { bodyPreview: 'Interrupted before session bind', wake: false },
+    })
+
+    // Simulate boot recovery binding unbound pendingSessionBind work to callee's idle chat session.
+    const pendingBinds = db.listWorks({ limit: null }).filter(w =>
+      w && !['done', 'failed', 'stopped'].includes(w.status) && w.meta?.pendingSessionBind === true && !w.sessionId
+    )
+    assert.equal(pendingBinds.length, 1)
+    db.rebindSession(pendingBinds[0].workId, 'sess-fg-callee', { enqueue: true, reason: 'restart_pending_bind_recovered' })
+    db.sweepStarvedWaitingWorks({ reason: 'startup_invariant_sweep' })
+    await env.rt.kickScheduler()
+
+    assert.equal(env.sessions.get('sess-fg-callee').dispatches.length, 1)
+    assert.notEqual(db.getWork(child.workId).status, 'failed')
+  })
+
   it('reconcileScheduler does not spin waiting non-foreground works that have active DSH runningJobs or subagents', async () => {
     const home = makeHome('external-wait-skip')
     const db = openCoordinationDb({ home })
