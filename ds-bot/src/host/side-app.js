@@ -718,7 +718,6 @@ export function install(rt) {
     ['.gif', 'image/gif'],
     ['.webp', 'image/webp'],
     ['.avif', 'image/avif'],
-    ['.svg', 'image/svg+xml'],
   ])
   const IMAGE_LIMIT = 4 * 1024 * 1024
 
@@ -739,7 +738,7 @@ export function install(rt) {
     await statTarget(document.realPath)
     const ext = extname(target.realPath).toLowerCase()
     const mime = IMAGE_MIMES.get(ext)
-    if (mime === undefined) throw invalid(`Only image files can be read here (png, jpg, gif, webp, avif, svg), not ${ext || 'this file'}`)
+    if (mime === undefined) throw invalid(`Only image files can be read here (png, jpg, gif, webp, avif), not ${ext || 'this file'}`)
     // The read-time anchor matches the granularity resolveSiblingOf authorized: the
     // article's own folder, not the whole working root.
     const { bytes } = await readVerified(target.realPath, { anchor: dirname(document.realPath), limit: IMAGE_LIMIT, oversized: 'The image is larger than 4 MiB' })

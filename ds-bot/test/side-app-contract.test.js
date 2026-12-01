@@ -360,9 +360,10 @@ test('the canvas asset route also refuses content inside harness or team data ro
 test('reader images inside harness or team data roots are refused even when the type is allowed', async (t) => {
   const { root } = copyFixture(t, 'reader-long')
   const { rt } = harness({ root })
-  rt.inData = async path => path.endsWith('diagram.svg')
+  write(root, 'assets/photo.png', 'png')
+  rt.inData = async path => path.endsWith('photo.png')
   const descriptor = await openWithTool(rt, root, 'article.md', 'open_reader')
-  const image = { app: 'reader', sessionId: 's1', displayPath: 'assets/diagram.svg', workspaceTag: descriptor.workspaceTag }
+  const image = { app: 'reader', sessionId: 's1', displayPath: 'assets/photo.png', workspaceTag: descriptor.workspaceTag, article: 'article.md' }
   await assert.rejects(
     rt.sideAppEndpoint('side-app-bytes', { file: image }),
     error => error?.code === 'bot/forbidden',

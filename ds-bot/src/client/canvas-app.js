@@ -3,7 +3,7 @@
 // the host serves it (and the assets beside it) only to the ticket in `frameUrl`.
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { useHostBase, usePreview, useWorkspaceFile } from './side-file-source.js'
-import { DiffView, FileEmpty, ModeSwitch, SourceView, StatusLine, diffCount } from './side-file-views.js'
+import { DiffView, FileEmpty, ModeSwitch, SourceView, StatusLine, useDiffCount } from './side-file-views.js'
 import { PanelMenu } from './browser-pane.js'
 import { CopyIcon, RefreshIcon } from './icons.js'
 import { reducedMotion } from './motion.js'
@@ -66,6 +66,7 @@ export function CanvasView({ tab, mode, onMode, visible }) {
   const file = useWorkspaceFile(tab, visible && live)
   const preview = usePreview(tab, visible && rendering && live)
   const host = useHostBase(tab, file.revision, mode === 'diff')
+  const changes = useDiffCount(file, host)
   const ready = file.status === 'ready' || typeof file.text === 'string'
   const width = DEVICES.find(([id]) => id === device)?.[2] ?? null
   const copyPath = () => { void writeClipboard(tab.displayPath) }
@@ -96,7 +97,7 @@ export function CanvasView({ tab, mode, onMode, visible }) {
   return h('div', { className: 'bt-panel-view bt-sapp', 'data-app': 'canvas' },
     h('div', { className: 'bt-sapp-bar' },
       h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Refresh'), title: t('Refresh'), onClick: refresh }, h(RefreshIcon)),
-      h(ModeSwitch, { app: 'canvas', mode, onMode, changes: diffCount(file, host) }),
+      h(ModeSwitch, { app: 'canvas', mode, onMode, changes }),
       rendering ? h('span', { className: 'bt-sapp-devices', role: 'group', 'aria-label': t('Width') },
         DEVICES.map(([id, label]) => h('button', {
           key: id, type: 'button', className: 'bt-sapp-device', 'aria-pressed': device === id, onClick: () => setDevice(id),

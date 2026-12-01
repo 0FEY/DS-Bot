@@ -431,7 +431,8 @@ test('side-app-bytes serves whitelisted images and refuses other types, escapes 
   assert.equal(first.mime, 'image/png')
   assert.equal(Buffer.from(first.data, 'base64').equals(png), true)
   assert.deepEqual(await rt.sideAppEndpoint('side-app-bytes', { file: image, knownRevision: first.revision }), { kind: 'unchanged', revision: first.revision })
-  for (const rel of ['page.html', '.env', 'cert.pem', 'guide.md']) {
+  write(root, 'badge.svg', '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+  for (const rel of ['page.html', '.env', 'cert.pem', 'guide.md', 'badge.svg']) {
     await assert.rejects(
       rt.sideAppEndpoint('side-app-bytes', { file: { ...image, displayPath: rel } }),
       error => error?.code === 'bot/invalid' && /image files/.test(error.message),

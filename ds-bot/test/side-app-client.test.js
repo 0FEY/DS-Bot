@@ -419,6 +419,11 @@ test('diffLines produces numbered rows, counts changes and normalizes line endin
   assert.equal(diffLines('same\n', 'same\n').rows.every(row => row.kind === 'same'), true)
   assert.equal(diffLines('x'.repeat(1024 * 1024 + 1), 'x').tooLarge, true)
   assert.equal(diffLines(Array.from({ length: 5001 }, (_, i) => `line ${i}`).join('\n'), 'x').tooLarge, true)
+
+  const sameBefore = 'alpha\nbeta\ngamma'
+  const sameAfter = 'alpha\nBETA\ngamma'
+  const first = diffLines(sameBefore, sameAfter)
+  assert.equal(diffLines(sameBefore, sameAfter), first, 'the same string identities reuse the last matrix')
 })
 
 test('foldRows hides long unchanged runs with context and can reopen them', () => {

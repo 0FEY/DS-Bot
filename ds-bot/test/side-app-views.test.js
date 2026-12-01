@@ -110,10 +110,12 @@ test('the diff view marks added and removed lines for assistive tech and folds t
 })
 
 test('the diff count is what the mode switch shows', () => {
-  const { diffCount } = views.exports
+  const { diffCount, useDiffCount } = views.exports
   assert.equal(diffCount({ text: 'a\nb', base: 'a\nb', revision: 'r' }, null), 0)
   assert.equal(diffCount({ text: 'a\nB\nc\nD', base: 'a\nb\nc\nd', revision: 'r' }, null), 2)
   assert.equal(diffCount({ text: null, base: null }, null), 0)
+  assert.equal(typeof useDiffCount, 'function')
+  assert.equal(views.render(() => useDiffCount({ text: 'a\nB\nc\nD', base: 'a\nb\nc\nd', revision: 'r' }, null)), 2)
 })
 
 test('the card draws from the call alone, and only a good result can be opened again', () => {

@@ -216,6 +216,20 @@ test('a diff too large to compute says so instead of freezing the panel', () => 
   assert.equal(diff.diffLines('a'.repeat(diff.DIFF_CHARS_MAX + 1), 'b').tooLarge, true)
 })
 
+test('a rewrite whose LCS table would be huge still diffs in linear space', () => {
+  const side = Math.ceil(Math.sqrt(diff.DIFF_MATRIX_MAX)) + 20
+  const before = Array.from({ length: side }, (_, index) => `old-${index}`).join('\n')
+  const after = Array.from({ length: side }, (_, index) => `new-${index}`).join('\n')
+  assert.ok(side * side > diff.DIFF_MATRIX_MAX)
+  const result = diff.diffLines(before, after)
+  assert.equal(result.tooLarge, undefined)
+  assert.equal(result.removed, side)
+  assert.equal(result.added, side)
+  assert.equal(result.rows[0].kind, 'del')
+  assert.equal(result.rows.at(-1).kind, 'add')
+  assert.equal(diff.diffLines(before, after), result)
+})
+
 test('long unchanged runs fold, an opened fold shows its lines, short runs stay', () => {
   const lines = Array.from({ length: 30 }, (_, index) => `l${index}`)
   const changed = [...lines]
@@ -251,9 +265,11 @@ test('image paths cannot leave the article folder or pick another kind of file',
   assert.equal(apps.siblingImagePath('docs/a.md', 'x.png'), 'docs/x.png')
   assert.equal(apps.siblingImagePath('docs/a.md', './img/x%20y.JPG?raw=1#top'), 'docs/img/x y.JPG')
   assert.equal(apps.siblingImagePath('a.md', 'x.png'), 'x.png')
-  for (const bad of ['../x.png', 'img/../../x.png', 'img/..\\x.png', '/x.png', '\\x.png', '//host/x.png', 'C:/x.png', 'file:///x.png', 'data:image/png;base64,AA', 'x.html', 'x', '', 'img/', '%2e%2e/x.png', 'x%00.png']) {
+  for (const bad of ['../x.png', 'img/../../x.png', 'img/..\\x.png', '/x.png', '\\x.png', '//host/x.png', 'C:/x.png', 'file:///x.png', 'data:image/png;base64,AA', 'x.html', 'x.svg', 'icon.SVG', 'x', '', 'img/', '%2e%2e/x.png', 'x%00.png']) {
     assert.equal(apps.siblingImagePath('docs/a.md', bad), null, bad)
   }
+  assert.equal(apps.READER_IMAGE_TYPES.test('diagram.svg'), false)
+  assert.equal(apps.READER_IMAGE_TYPES.test('pic.png'), true)
 })
 
 test('pictures inside code fences stay text and the number of pictures is capped', () => {

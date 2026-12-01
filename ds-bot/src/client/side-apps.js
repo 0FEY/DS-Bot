@@ -218,7 +218,7 @@ export function readableMarkdown(text) {
 // ---- images next to the article ----------------------------------------------------
 
 // What an article may show: these types, from its own folder or one below it.
-export const READER_IMAGE_TYPES = /\.(png|jpe?g|gif|webp|svg|avif)$/i
+export const READER_IMAGE_TYPES = /\.(png|jpe?g|gif|webp|avif)$/i
 // Past this many pictures an article keeps the rest as their labels.
 export const READER_IMAGES_MAX = 24
 

@@ -170,7 +170,7 @@ export function useHostBase(tab, revision, wanted, request = (body) => call('sid
 // ---- pictures beside an article ---------------------------------------------------------
 
 // The only types an article's picture may be, checked again here whatever the host sends.
-export const IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml', 'image/avif'])
+export const IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif'])
 export const IMAGE_MAX_BYTES = 4 * 1024 * 1024
 
 function decodeBase64(data) {

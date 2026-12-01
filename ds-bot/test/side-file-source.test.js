@@ -456,5 +456,7 @@ test('a picture the host sends outside the allowed types or size is refused', as
   const big = Buffer.alloc(IMAGE_MAX_BYTES + 1).toString('base64')
   await assert.rejects(fetchImage(tab, 'docs/a.png', undefined, answer({ data: big })), { code: 'bot/too-large' })
   await assert.rejects(fetchImage(tab, 'docs/a.png', undefined, async () => { throw refuse('bot/forbidden') }), { code: 'bot/forbidden' })
-  assert.ok(IMAGE_MIMES.has('image/svg+xml') && !IMAGE_MIMES.has('text/html'))
+  assert.ok(IMAGE_MIMES.has('image/png') && !IMAGE_MIMES.has('text/html'))
+  assert.equal(IMAGE_MIMES.has('image/svg+xml'), false, 'SVG is not an inert image: a blob URL opened in a new tab would run script')
+  await assert.rejects(fetchImage(tab, 'docs/a.svg', undefined, answer({ mime: 'image/svg+xml' })), { code: 'bot/invalid' })
 })

@@ -105,3 +105,13 @@ export const diffCount = (file, host) => {
   const result = diffLines(base.text, file.text)
   return result.tooLarge ? 0 : changeRuns(result.rows)
 }
+
+/** Memoized change count for the mode switch, keyed on the two texts the diff reads. */
+export function useDiffCount(file, host) {
+  const base = chooseBase({ file, host })
+  return useMemo(() => {
+    if (typeof file.text !== 'string' || typeof base.text !== 'string') return 0
+    const result = diffLines(base.text, file.text)
+    return result.tooLarge ? 0 : changeRuns(result.rows)
+  }, [file.text, base.text])
+}

@@ -5,7 +5,7 @@ import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom'
 import { MarkdownText } from './dsh-primitives.js'
 import { useArticleImage, useHostBase, useWorkspaceFile } from './side-file-source.js'
-import { DiffView, FileEmpty, ModeSwitch, SourceView, StatusLine, diffCount } from './side-file-views.js'
+import { DiffView, FileEmpty, ModeSwitch, SourceView, StatusLine, useDiffCount } from './side-file-views.js'
 import { headingsIn, outlineOf, sectionAt } from './reading.js'
 import { readerParts, revisionMessage, siblingPath } from './side-apps.js'
 import { PanelMenu } from './browser-pane.js'
@@ -182,6 +182,7 @@ export function ReaderView({ tab, mode, onMode, visible, actions, openFile }) {
   const box = useRef(null)
   const file = useWorkspaceFile(tab, visible)
   const host = useHostBase(tab, file.revision, mode === 'diff')
+  const changes = useDiffCount(file, host)
   const ready = typeof file.text === 'string'
   const reading = mode === 'preview'
   useEscape(() => { setMenu(false); trigger.current?.focus() }, menu)
@@ -252,7 +253,7 @@ export function ReaderView({ tab, mode, onMode, visible, actions, openFile }) {
         }, outline.map((entry, index) => h('button', {
           key: index, type: 'button', role: 'menuitem', 'data-depth': entry.depth || undefined, 'aria-current': index === current || undefined, onClick: () => toSection(index),
         }, h('span', { className: 'bt-menu-label' }, entry.text)))) : null) : null,
-      h(ModeSwitch, { app: 'reader', mode, onMode, changes: diffCount(file, host) }),
+      h(ModeSwitch, { app: 'reader', mode, onMode, changes }),
       h(PanelMenu, { items, className: 'bt-icon-btn', 'aria-label': t('More') })),
     h(StatusLine, { file, path: tab.displayPath }),
     h('div', { className: 'bt-sapp-body' }, body))
