@@ -182,7 +182,8 @@ export function mergeDuplicateRevision(db, {
   // awaiting its background session binding (`tools.js` `willSpawnPeerTask`): appending
   // the revision with `wake: false` keeps it durable without waking the fallback
   // foreground session before binding finishes and enqueues everything together.
-  const preserveNoWake = existing.kind === 'task' && existing.status === 'idle'
+  const preserveNoWake = existing.meta?.pendingSessionBind === true
+    || (existing.kind === 'task' && existing.status === 'idle')
   let received
   try {
     received = db.receiveMessage({
@@ -913,6 +914,7 @@ export function install(rt) {
     initialMessage,
     meta,
     sessionId,
+    deferSessionBind = false,
     assignRef = true,
   }) {
     if (!writableCoordDb()) {
@@ -1015,7 +1017,9 @@ export function install(rt) {
       const effectiveReturn = returnAddr ?? parent.logicalAddress ?? foregroundAddress(callerBotId)
       const childAddress = roomId ? roomMemberAddress(roomId, calleeBotId) : taskAddress(id)
       const childPrivacy = privacyScoped || parent.privacyScoped === true
-      const effectiveSessionId = sessionId ?? (roomId ? rt.roomOf(roomId)?.sessions?.[calleeBotId] : rt.chatOf?.(calleeBotId))
+      const effectiveSessionId = deferSessionBind
+        ? sessionId
+        : (sessionId ?? (roomId ? rt.roomOf(roomId)?.sessions?.[calleeBotId] : rt.chatOf?.(calleeBotId)))
       const callerDisplayName = callerBot?.name ?? 'teammate'
 
       const { work: childWork } = rt.coordDb.createWork({
@@ -1039,6 +1043,7 @@ export function install(rt) {
         workspaceMode: workspaceMode ?? ((workspaceDir ?? calleeBot?.workDir ?? rt.teamFolder?.()) ? 'write' : 'isolated'),
         meta: {
           ...(meta ?? {}),
+          ...(deferSessionBind ? { pendingSessionBind: true } : {}),
           callerBotId,
           returnAddress: effectiveReturn,
           ...(goalKey !== undefined ? { goalKey } : {}),

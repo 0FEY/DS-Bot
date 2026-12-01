@@ -863,6 +863,23 @@ export function install(rt) {
     retryTimer.unref?.()
   }
 
+  const collectExternalWaitSessions = (coordDb) => {
+    const busy = collectBusySessions()
+    try {
+      const waitingWorks = coordDb.listWorks({ status: 'waiting', limit: 500 })
+      for (const work of waitingWorks) {
+        const sid = work.sessionId
+        if (!sid || busy.has(sid)) continue
+        if ((rt.runningJobs?.(sid)?.length ?? 0) > 0
+          || rt.hasSubagents?.(sid) === true
+          || rt.waitsForApproval?.(sid) === true) {
+          busy.add(sid)
+        }
+      }
+    } catch { /* best-effort */ }
+    return busy
+  }
+
   // Level-triggered runtime reconciler: scans SQLite directly for invariants that
   // edge-triggered events can miss (stale required waits on active works, missing ready
   // rows, unblocked unread inbox items, and stale in-memory activeClaims) and pumps the
@@ -871,11 +888,11 @@ export function install(rt) {
     if (disposed || rt.readOnly?.() !== undefined) return { swept: 0, kicked: false }
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (isStopped(coordDb)) return { swept: 0, kicked: false }
-    collectBusySessions()
+    const busySessionIds = collectExternalWaitSessions(coordDb)
     let healed = { swept: 0, cancelledWaits: 0, archivedCalls: 0, results: [] }
     if (typeof coordDb.reconcileRuntimeInvariants === 'function') {
       try {
-        healed = coordDb.reconcileRuntimeInvariants({ reason })
+        healed = coordDb.reconcileRuntimeInvariants({ reason, busySessionIds })
       } catch (error) {
         if (!disposed && error?.code !== 'coordination/closed') {
           rt.warn?.('ds-bot: runtime coordination reconcile failed: %s', error?.message ?? error)
@@ -906,7 +923,7 @@ export function install(rt) {
         clearReconcileTimer()
         return
       }
-      if (pumping !== null) return
+      if (pumping !== null || rt.isAdoptingLiveWork?.() === true) return
       reconcileScheduler({ reason: 'periodic_reconcile' })
     }, intervalMs)
     reconcileTimer.unref?.()
@@ -1669,18 +1686,30 @@ export function install(rt) {
       if (isStopped(coordDb)) return { adopted: false, woken: false }
       const rechecked = await queryDeliveryStatus(sessionId, { idempotencyKey: key })
       if (isStopped(coordDb)) return { adopted: false, woken: false }
-      // Live agent is idle and the parked message is no longer in `agent.inbox`:
-      // if cold log inspection still reports `queued`, re-adopting it into `activeClaims`
-      // would deadlock the work forever; requeue it cleanly as `not_found` instead (#2808).
-      const effectiveStatus = rechecked?.status === 'queued' && agent.status !== 'running'
-        ? { ...rechecked, status: 'not_found' }
-        : rechecked
-      if (effectiveStatus?.consumed === true || effectiveStatus?.status === 'running' || effectiveStatus?.status === 'completed') {
+      // Live agent is idle and the parked message is missing from `agent.inbox`, yet cold D2
+      // inspection still reports `queued`. Never re-insert a dead `activeClaims` entry (deadlock)
+      // and never mint a fresh delivery key while the original parked entry may still replay
+      // (duplicate delivery): fail closed to `needs_verification` and unblock waiting parents (#2808).
+      if (rechecked?.status === 'queued' && agent.status !== 'running') {
+        const paused = coordDb.pauseWork(work.workId, {
+          status: 'needs_verification',
+          reason: 'parked_delivery_missing_from_inbox',
+          detail: {
+            sessionId,
+            deliveryKey: key,
+            recheckedStatus: rechecked.status,
+            messageId: rechecked.messageId ?? null,
+          },
+        })
+        if (paused.wokenParents?.length > 0) void kickScheduler()
+        return { adopted: false, woken: false, paused }
+      }
+      if (rechecked?.consumed === true || rechecked?.status === 'running' || rechecked?.status === 'completed') {
         markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
       }
       const reconciled = coordDb.reconcileDeliveryStatus({
         workId: work.workId,
-        deliveryStatus: effectiveStatus,
+        deliveryStatus: rechecked,
         autoSettle: true,
       })
       if (reconciled.action === 'adopt_live') {

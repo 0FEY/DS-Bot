@@ -1014,6 +1014,7 @@ export function install(rt) {
 
   Object.assign(rt, {
     adoptLiveWork,
+    isAdoptingLiveWork: () => adopting !== null,
     migrateLegacyToCoordDb,
     hasPendingRecovery,
     hasPendingTaskReport,
