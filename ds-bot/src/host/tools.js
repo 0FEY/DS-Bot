@@ -461,7 +461,7 @@ export function install(rt) {
         bodyPreview: oneLine(text, 400),
         payload: notePayload,
       })
-      rt.recordPairExchange?.({
+      void Promise.resolve(rt.recordPairExchange?.({
         id: exchangeId,
         from: senderId,
         to: targetId,
@@ -471,7 +471,7 @@ export function install(rt) {
         workRef,
         length,
         files,
-      })
+      })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
       return exchangeId
     }
     if (fgWork !== undefined) {
@@ -562,7 +562,7 @@ export function install(rt) {
             wake: true,
           })
         }
-        rt.recordPairExchange?.({
+        void Promise.resolve(rt.recordPairExchange?.({
           id: exchangeId,
           from: sender.id,
           to: target.id,
@@ -574,7 +574,7 @@ export function install(rt) {
           files: long.files,
           audience: 'user',
           delivered: typeof rt.markPairExchangeDelivered !== 'function',
-        })
+        })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
         await rt.kickScheduler({ botId: target.id, workId: fgTarget.workId })
         return `Delegated to ${target.name}. It will answer the user in its own chat; nothing comes back to you, so point the user to ${target.name}'s chat instead of relaying.`
       }
@@ -595,7 +595,7 @@ export function install(rt) {
           returnAddr: senderReturn,
           title: text,
           imOrigin,
-          ...(willSpawnPeerTask ? {} : { sessionId: targetChat }),
+          ...(willSpawnPeerTask ? { deferSessionBind: true } : { sessionId: targetChat }),
           priority: when === 'queue' ? 'background' : 'interactive',
           initialMessage: {
             dedupKey: request?.dedupKey ?? `call:${exchangeId}:request`,
@@ -661,9 +661,14 @@ export function install(rt) {
           rt.dropWork?.(created.workId)
           throw error
         }
-        if (spawnedTask?.sessionId) boundSessionId = spawnedTask.sessionId
-        else if (targetChat) rt.coordDb.rebindSession(created.workId, targetChat)
-        rt.coordDb.requeueInterruptedWork(created.workId, { reason: 'bot_handoff_bound' })
+        if (spawnedTask?.sessionId) {
+          boundSessionId = spawnedTask.sessionId
+          rt.coordDb.rebindSession(created.workId, boundSessionId, { enqueue: true, reason: 'bot_handoff_bound' })
+        } else if (targetChat) {
+          rt.coordDb.rebindSession(created.workId, targetChat, { enqueue: true, reason: 'bot_handoff_bound' })
+        } else {
+          rt.coordDb.requeueInterruptedWork(created.workId, { reason: 'bot_handoff_bound' })
+        }
       }
 
       try {
@@ -973,7 +978,7 @@ export function install(rt) {
         refuse(`Cannot ask back on work #${resolved.work.ref ?? resolved.id}: ${outcome.error}.`)
       }
       if (turn !== undefined) turn.askedBackWork = resolved.id
-      rt.recordPairExchange?.({
+      void Promise.resolve(rt.recordPairExchange?.({
         id: askExchangeId,
         from: sender.id,
         to: caller.id,
@@ -984,7 +989,7 @@ export function install(rt) {
         files: long.files,
         work: resolved.id,
         delivered: typeof rt.markPairExchangeDelivered !== 'function',
-      })
+      })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
       if (!(await rt.wakeRoomClarification?.(outcome?.targetWorkId, 'ask', outcome?.message)) && typeof rt.kickScheduler === 'function') {
         await rt.kickScheduler({ botId: caller.id, workId: outcome.targetWorkId })
       }
@@ -1054,7 +1059,7 @@ export function install(rt) {
         },
       })
       if (outcome?.error !== undefined) refuse(`Could not answer work #${resolved.work.ref ?? resolved.id}: ${outcome.error}.`)
-      rt.recordPairExchange?.({
+      void Promise.resolve(rt.recordPairExchange?.({
         id: answerExchangeId,
         from: sender.id,
         to: worker.id,
@@ -1066,7 +1071,7 @@ export function install(rt) {
         files: long.files,
         work: resolved.id,
         delivered: typeof rt.markPairExchangeDelivered !== 'function',
-      })
+      })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
       if (!(await rt.wakeRoomClarification?.(resolved.id, 'answer')) && typeof rt.kickScheduler === 'function') {
         await rt.kickScheduler({ botId: worker.id, workId: resolved.id })
       }
@@ -1198,15 +1203,15 @@ export function install(rt) {
       if (running.length === 0 && activeTasks.length === 0 && openWorks.length === 0) {
         refuse(`${target.name} is not running right now, so there is nothing to stop. Use delegate_work to assign work.`)
       }
+      const nonTaskRunning = running.filter(sessionId => !rt.taskOwners?.has(sessionId))
       const why = String(args.reason ?? '').trim() || `Stopped by ${sender.name}; previous turn was ended on purpose.`
       for (const work of openWorks) {
         rt.cancelWork?.(work.workId, { by: sender.id, reason: why, cascadeChildren: true })
         await rt.abortWorkExecution?.(work.workId, { reason: why, by: sender.id, sender, cascadeChildren: true }).catch(() => {})
       }
-      const nonTaskRunning = running.filter(sessionId => !rt.taskOwners?.has(sessionId))
       const places = nonTaskRunning.map(whereOf)
       if (activeTasks.length > 0) {
-        await rt.stopAllTasksOfBot?.(target, why)
+        await rt.stopAllTasksOfBot?.(target, why, { tasks: activeTasks })
         places.push(`${activeTasks.length} background task${activeTasks.length === 1 ? '' : 's'}`)
       }
       for (const sessionId of nonTaskRunning) {

@@ -402,20 +402,69 @@ export function install(rt) {
   const FOLDER_RETRY_MS = 300_000
   const PAUSE_NOTE = 'DS Bot paused your turn for a context check. Go on with it now from where you stopped.'
 
+  // Fallback token estimator when `tokenMeter` is absent or throws: counts text,
+  // reasoning, serialized tool-call args, tool-result payloads, and an image
+  // token heuristic so tool/image-heavy conversations never look artificially tiny.
+  const IMAGE_FALLBACK_TOKENS = 1_600
+  const fallbackMessageTokens = (message) => {
+    const content = message?.content
+    if (typeof content === 'string') return estimateTokens(content)
+    if (!Array.isArray(content)) return 0
+    let tokens = 0
+    for (const block of content) {
+      if (block === null || typeof block !== 'object') continue
+      if (block.type === 'text') {
+        if (typeof block.text === 'string' && block.text !== '') tokens += estimateTokens(block.text)
+      } else if (block.type === 'reasoning') {
+        const text = typeof block.text === 'string' ? block.text : typeof block.thinking === 'string' ? block.thinking : ''
+        if (text !== '') tokens += estimateTokens(text)
+      } else if (block.type === 'tool-call' || block.type === 'tool_use') {
+        const name = typeof block.name === 'string' ? block.name : ''
+        const rawArgs = block.arguments ?? block.input
+        let serialized = ''
+        if (typeof rawArgs === 'string') {
+          serialized = rawArgs
+        } else if (rawArgs !== undefined) {
+          try { serialized = JSON.stringify(rawArgs) ?? '' } catch {}
+        }
+        tokens += estimateTokens(name) + estimateTokens(serialized) + 8
+      } else if (block.type === 'tool-result') {
+        const inner = typeof block.content === 'string' ? block.content : textOf(block.content)
+        if (inner !== '') tokens += estimateTokens(inner)
+        if (Array.isArray(block.content)) {
+          for (const sub of block.content) {
+            if (sub?.type === 'image') tokens += IMAGE_FALLBACK_TOKENS
+          }
+        }
+      } else if (block.type === 'image') {
+        tokens += IMAGE_FALLBACK_TOKENS
+      }
+    }
+    return tokens
+  }
+
   // A broken provider adapter must not crash every turn; estimate from the
   // derived messages instead, with one warning.
   let measureWarned = false
   const measureOf = (session) => {
-    try {
-      return ctx.get('tokenMeter')?.measure(session)
-    } catch (error) {
-      if (!measureWarned) {
-        measureWarned = true
-        rt.warn('ds-bot: token measure failed; context sizes are estimated: %s', error)
+    const meter = ctx.get?.('tokenMeter')
+    if (typeof meter?.measure === 'function') {
+      try {
+        const measured = meter.measure(session)
+        if (measured !== undefined) return measured
+      } catch (error) {
+        if (!measureWarned) {
+          measureWarned = true
+          rt.warn('ds-bot: token measure failed; context sizes are estimated: %s', error)
+        }
       }
     }
     try {
-      return { totalTokens: estimateTokens(session.deriveMessages().map(message => textOf(message.content)).join('\n')) }
+      const messages = session?.deriveMessages?.()
+      if (!Array.isArray(messages)) return undefined
+      let totalTokens = 0
+      for (const message of messages) totalTokens += fallbackMessageTokens(message)
+      return { totalTokens }
     } catch {
       return undefined
     }
@@ -462,8 +511,8 @@ export function install(rt) {
       resume: activeTurn,
       overflow: true,
     })
-    const meter = ctx.get('tokenMeter')
-    const size = message => meter?.estimateMessage(message) ?? estimateTokens(textOf(message.content))
+    const meter = ctx.get?.('tokenMeter')
+    const size = message => meter?.estimateMessage?.(message) ?? fallbackMessageTokens(message)
     const measured = measureOf(session)
     // Images in the replaced history must use the same route pricing as the total.
     const history = measured?.nodes === undefined
@@ -526,13 +575,9 @@ export function install(rt) {
     const target = splitRef(ref)
     if (target !== undefined) {
       const current = session?.requestHeader?.()?.config
-      if (current?.provider === target.provider && current?.model === target.model && localPart(session)) {
-        const reported = rt.localAgentContext?.(session.id)?.size
-        if (Number.isInteger(reported) && reported > 0) return reported
-      }
-      const info = await ctx.llm?.resolveModelInfo?.(target.provider, target.model).catch(() => undefined)
-      const declared = info?.context?.contextWindow
-      if (Number.isInteger(declared) && declared > 0) return declared
+      const sameLocal = current?.provider === target.provider && current?.model === target.model && localPart(session)
+      const resolved = await contextRuntime.resolveWindow?.(sameLocal ? session : { route: target }, { route: target }).catch(() => undefined)
+      if (Number.isInteger(resolved?.window) && resolved.window > 0) return resolved.window
     }
     return Number.isInteger(fallbackWindow) && fallbackWindow > 0 ? fallbackWindow : undefined
   }
@@ -560,6 +605,32 @@ export function install(rt) {
     return bytes
   }
 
+  // Reserves room for the resident memory snapshot(s) injected on Part N+1 turn 1
+  // (`ds-bot-own-memory` / `ds-bot-group-memory`), which are not `role: 'system'`
+  // messages and would otherwise cause Part N+1 to overshoot on its first turn.
+  const RESIDENT_MEMORY_SOURCES = new Set(['ds-bot-own-memory', 'ds-bot-group-memory'])
+  const RESIDENT_MEMORY_RESERVE_RATIO = 0.02
+  function residentMemoryBytes(session, targetWindowTokens) {
+    const reported = typeof rt.memorySnapshotBytes === 'function' ? rt.memorySnapshotBytes(session?.id) : undefined
+    if (typeof reported === 'number' && Number.isFinite(reported) && reported >= 0) {
+      return Math.floor(reported)
+    }
+    let measured = 0
+    try {
+      const derived = session?.deriveMessages?.()
+      if (Array.isArray(derived)) {
+        const latestByKind = new Map()
+        for (const message of derived) {
+          const kind = message?.source?.kind
+          if (RESIDENT_MEMORY_SOURCES.has(kind)) latestByKind.set(kind, message)
+        }
+        if (latestByKind.size > 0) measured = measureMessagesBytes([...latestByKind.values()])
+      }
+    } catch {}
+    const conservativeReserve = Math.floor(targetWindowTokens * DEFAULT_BYTES_PER_TOKEN * RESIDENT_MEMORY_RESERVE_RATIO)
+    return Math.max(measured, conservativeReserve)
+  }
+
   // Enforces the exact UTF-8 byte budget on a deterministic handoff payload while
   // strictly preserving the active turn's initiating input and carried attachments.
   function applyHandoffBudget(carried, { session, targetWindowTokens, noteBody = '', carry = [], held = [], maxHistoryTokens, pinCurrentTurn = true } = {}) {
@@ -581,7 +652,7 @@ export function install(rt) {
     // Only pending (`carry` + `held`) messages forward their original content blocks;
     // historical lines are carried as a single text block without image payloads.
     const attachmentCount = countMessageAttachments(pending)
-    const nativeUsedBytes = utf8Bytes(noteBody) + sessionNativeBytes(session) + 1024
+    const nativeUsedBytes = utf8Bytes(noteBody) + sessionNativeBytes(session) + residentMemoryBytes(session, targetWindowTokens) + 1024
     const maxHistoryBytes = maxHistoryTokens !== undefined
       ? Math.floor(maxHistoryTokens * DEFAULT_BYTES_PER_TOKEN) : undefined
     const computed = computeHandoffBudget({
@@ -1065,8 +1136,8 @@ export function install(rt) {
     const effort = efforts.length === 0 ? undefined
       : efforts.some(entry => entry.id === 'off') ? 'off' : efforts.at(0)?.id
     const limit = route.maxTokens ?? info?.defaultMaxTokens ?? NOTE_RETRY_MAX_TOKENS
-    const window = Number.isInteger(info?.context?.contextWindow) && info.context.contextWindow > 0
-      ? info.context.contextWindow : undefined
+    const resolved = await contextRuntime.resolveWindow?.(undefined, { route, info }).catch(() => undefined)
+    const window = Number.isInteger(resolved?.window) && resolved.window > 0 ? resolved.window : undefined
     return { effort, limit, window }
   }
 
@@ -1284,9 +1355,12 @@ export function install(rt) {
   // retry or tool-stripped retry does it step down reasoning via notePlan.
   async function noteThrough(session, header, messages, route, base, signal) {
     let plan
-    const planned = async () => (plan ??= await notePlan(route))
+    const planned = async (refresh = false) => {
+      if (refresh || plan === undefined) plan = await notePlan(route)
+      return plan
+    }
     return noteAttempts(session, route, base, async (prompt, _attempt, { withoutTools = false, lowerEffort = false, compactInput = false } = {}) => {
-      const { effort, limit, window } = await planned()
+      const { effort, limit, window } = await planned(compactInput)
       const windowCap = Number.isInteger(window) && window > 0 ? Math.max(512, Math.floor(window * 0.25)) : NOTE_RETRY_MAX_TOKENS
       const retryBudget = Math.min(NOTE_RETRY_MAX_TOKENS, limit, windowCap)
       const dropTools = withoutTools || compactInput
@@ -1369,6 +1443,7 @@ export function install(rt) {
     )
     for (let attempt = 1; attempt <= NOTE_ATTEMPTS; attempt += 1) {
       const prompt = retry === undefined ? base : `${base}\n\n${retry}`
+      const routeEpoch = route?.provider && route?.model ? contextRuntime.captureRouteEpoch?.(route) : undefined
       let text
       let finish
       let usage
@@ -1376,6 +1451,21 @@ export function install(rt) {
         ;({ text, finish, usage } = await request(prompt, attempt, { withoutTools, lowerEffort, compactInput }))
       } catch (error) {
         const sizeFailure = isSizeError(error)
+        if (sizeFailure && route?.provider && route?.model) {
+          const currentLines = !compactInput
+            ? await contextRuntime.linesForSession?.(session, { route, checkRatio: config.checkRatio, checkTokens: config.checkTokens }).catch(() => undefined)
+            : undefined
+          contextRuntime.learnWindowCeiling?.(route, {
+            error,
+            code: error?.code ?? error?.failure?.code,
+            status: error?.status ?? error?.statusCode ?? error?.failure?.status ?? error?.failure?.statusCode,
+            message: error?.message ?? error?.failure?.message,
+            lastInputTokens: !compactInput ? tokensOf(session) : undefined,
+            currentHard: currentLines?.hard,
+            currentWindowSource: currentLines?.source,
+            routeEpoch,
+          })
+        }
         const shapeFailure = !sizeFailure && !withoutTools && isPrefixShapeError(error)
         if (attempt < NOTE_ATTEMPTS && canCompact && !compactInput && !signal?.aborted && (sizeFailure || shapeFailure)) {
           compactInput = true
@@ -1582,16 +1672,19 @@ export function install(rt) {
         shownMore = true
         text = checkpoint(summary, kept, shownMore, recent, tools)
       }
-      if (forSwitch) {
-        while (summary.length > 0 && cost(text) > budget) {
-          summary = summary.slice(0, Math.floor(summary.length * 0.75)).trimEnd()
-          text = checkpoint(summary, [], true)
+      while (summary.length > 0 && cost(text) > budget) {
+        let cut = Math.floor(summary.length * 0.75)
+        if (cut > 0) {
+          const code = summary.charCodeAt(cut - 1)
+          if (code >= 0xD800 && code <= 0xDBFF) cut -= 1
         }
-        if (cost(text) > budget) {
-          const minimal = 'Earlier context: read_own_chat.'
-          const marked = `[Checkpoint ${checkpointCount(input.messages) + 1}] ${minimal}`
-          text = cost(marked) <= budget ? marked : minimal
-        }
+        summary = summary.slice(0, cut).trimEnd()
+        text = checkpoint(summary, [], true)
+      }
+      if (cost(text) > budget) {
+        const minimal = 'Earlier context: read_own_chat.'
+        const marked = `[Checkpoint ${checkpointCount(input.messages) + 1}] ${minimal}`
+        text = cost(marked) <= budget ? marked : minimal
       }
     }
     return {
@@ -1715,11 +1808,14 @@ export function install(rt) {
         if (candidate?.finish !== 'max-tokens' || candidate.summary.length < CHECKPOINT_PARTIAL_MIN) return
         if (bestTruncated === undefined || candidate.summary.length > bestTruncated.summary.length) bestTruncated = candidate
       }
+      let routeEpoch
       try {
         let withoutTools = false
+        routeEpoch = one?.provider && one?.model ? contextRuntime.captureRouteEpoch?.(one) : undefined
         let res = await callOnce(one, { routeMaxTokens })
         if (res.finish !== 'max-tokens' && (res.summary === '' || res.finish === 'tool-calls') && input.tools?.length > 0) {
           withoutTools = true
+          routeEpoch = one?.provider && one?.model ? contextRuntime.captureRouteEpoch?.(one) : undefined
           res = await callOnce(one, { routeMaxTokens, withoutTools })
         }
         if (res.finish === 'max-tokens') {
@@ -1727,6 +1823,7 @@ export function install(rt) {
           rt.warn('ds-bot: checkpoint summary for %s on %s/%s was cut off at output limit (output %s tokens, %d chars); retrying shorter without tools', session.id, one.provider, one.model, res.usage?.outputTokens ?? 'unknown', res.summary.length)
           withoutTools = true
           compacted = true
+          routeEpoch = one?.provider && one?.model ? contextRuntime.captureRouteEpoch?.(one) : undefined
           res = await callOnce(one, { routeMaxTokens, withoutTools, compactInput: true, shorter: true, lowerEffort: true })
           rememberTruncated(res)
         }
@@ -1741,6 +1838,21 @@ export function install(rt) {
         throw new Error('the checkpoint was empty')
       } catch (error) {
         let failure = error
+        if (isSizeError(failure) && one?.provider && one?.model) {
+          const currentLines = !compacted
+            ? await contextRuntime.linesForSession?.(session, { route: one, checkRatio: config.checkRatio, checkTokens: config.checkTokens }).catch(() => undefined)
+            : undefined
+          contextRuntime.learnWindowCeiling?.(one, {
+            error: failure,
+            code: failure?.code ?? failure?.failure?.code,
+            status: failure?.status ?? failure?.statusCode ?? failure?.failure?.status ?? failure?.failure?.statusCode,
+            message: failure?.message ?? failure?.failure?.message,
+            lastInputTokens: !compacted ? tokensOf(session) : undefined,
+            currentHard: currentLines?.hard,
+            currentWindowSource: currentLines?.source,
+            routeEpoch,
+          })
+        }
         if (!signal?.aborted && isSizeError(failure) && (!compacted || (forSwitch && index > 0))) {
           try {
             const res = forSwitch && index > 0
@@ -1824,9 +1936,59 @@ export function install(rt) {
       reasons.push('running-subagents')
       hasLiveActivity = true
     }
+    if (rt.waitsForApproval?.(id) === true) {
+      reasons.push('pending-approval')
+      hasLiveActivity = true
+    }
     if ((typeof rt.own === 'function' ? rt.own(state.questions, id) : state.questions?.[id]) !== undefined) reasons.push('pending-question')
     if ((typeof rt.own === 'function' ? rt.own(state.views, id) : state.views?.[id]) !== undefined) reasons.push('pending-view')
     const place = placeOf(id)
+    const taskEntry = rt.taskBySession?.(id)?.task
+    if (taskEntry?.status === 'waiting_approval') {
+      if (!reasons.includes('pending-approval')) reasons.push('pending-approval')
+      hasLiveActivity = true
+    } else if (taskEntry?.status === 'waiting_work') {
+      reasons.push('waiting-work')
+      hasLiveActivity = true
+    }
+    const existingDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (existingDb && !existingDb.isClosed?.()) {
+      try {
+        const works = []
+        const seenWorkIds = new Set()
+        const addWork = (work) => {
+          if (work && !seenWorkIds.has(work.workId) && work.status !== 'done' && work.status !== 'failed' && work.status !== 'stopped') {
+            seenWorkIds.add(work.workId)
+            works.push(work)
+          }
+        }
+        if (typeof existingDb.getWorkBySessionId === 'function') addWork(existingDb.getWorkBySessionId(id))
+        if (place?.botId !== undefined && place?.roomId === undefined && rt.chatOf?.(place.botId) === id && typeof existingDb.getForegroundWork === 'function') {
+          addWork(existingDb.getForegroundWork(place.botId))
+        }
+        if (typeof existingDb.listWaits === 'function') {
+          for (const work of works) {
+            const openRequired = existingDb.listWaits({ workId: work.workId, status: 'open', limit: null })
+              .filter(wait => wait && wait.required !== false)
+            if (openRequired.length > 0) {
+              if (!reasons.includes('waiting-work')) reasons.push('waiting-work')
+              hasLiveActivity = true
+              break
+            }
+          }
+        }
+        if (!reasons.includes('waiting-work') && works.some(work => work.status === 'waiting')) {
+          reasons.push('waiting-work')
+          hasLiveActivity = true
+        }
+        if (!reasons.includes('need-input') && works.some(work => work.state === 'need_input' || work.meta?.legacyState === 'need_input')) {
+          reasons.push('need-input')
+          hasLiveActivity = true
+        }
+      } catch {
+        // Ignore transient coordDb read errors during context check.
+      }
+    }
     const room = place?.roomId === undefined ? undefined : rt.roomOf(place.roomId)
     if (room?.goal?.status === 'active' || room?.goal?.status === 'drafting') reasons.push('active-goal')
     return { reasons, hasLiveActivity }
@@ -1925,8 +2087,8 @@ export function install(rt) {
       const pruned = pruner.pruneContent(original.content)
       if (pruned === null) continue
       count += 1
-      const before = meter?.estimateMessage?.(original) ?? estimateTokens(textOf(original.content))
-      const after = meter?.estimateMessage?.({ ...original, content: pruned }) ?? estimateTokens(textOf(pruned))
+      const before = meter?.estimateMessage?.(original) ?? fallbackMessageTokens(original)
+      const after = meter?.estimateMessage?.({ ...original, content: pruned }) ?? fallbackMessageTokens({ ...original, content: pruned })
       saved += Math.max(0, before - after)
     }
     return { count, saved }
@@ -1954,7 +2116,7 @@ export function install(rt) {
       session.append('compaction/prune', {
         shadowedRange: { start: seq, end: seq },
         shadowedSeqs: [seq],
-        shadowedTokenCount: meter?.estimateMessage?.(original) ?? estimateTokens(textOf(original.content)),
+        shadowedTokenCount: meter?.estimateMessage?.(original) ?? fallbackMessageTokens(original),
       })
       const replacement = session.append('tool/result', { ...event.data, message }, {
         surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
@@ -2122,6 +2284,7 @@ export function install(rt) {
     rt.renewMemory(sessionId)
     const after = tokensOf(agent.session) ?? before
     partBase.set(agent.id, after)
+    deferredPrune.delete(agent.id)
     if (inTurn && after < target && after >= lines.check) midTurnCondensed.add(agent.id)
     else midTurnCondensed.delete(agent.id)
     ctx.logger.info('ds-bot: %s condensed from %d to %d tokens (check line %d, hard line %d)', agent.id, before ?? -1, after ?? -1, lines.check, lines.hard)
@@ -2349,6 +2512,18 @@ export function install(rt) {
   // Parts whose mid-turn condensation succeeded below hard but stayed at or above check;
   // checkContext ignores the C/4 growth gate once when the turn finishes.
   const midTurnCondensed = new Set()
+  // Parts whose below-hard idle switch was deferred while live activity (jobs, approvals,
+  // subagents, required waits) was active; checkContext/checkLocal bypasses the C/4 growth
+  // gate once that live activity clears (or hard is crossed).
+  const deferredSwitch = new Set()
+  // Parts whose idle checkContext deferred tool-result pruning to the next open turn's
+  // agent/pre-step (avoiding closed-turn JSONL corruption while still reclaiming at check);
+  // persisted in state.contextParts so the flag survives host restarts.
+  const deferredPrune = {
+    has: sessionId => contextRuntime.deferredPruneOf(sessionId),
+    add: sessionId => contextRuntime.setDeferredPrune(sessionId, true),
+    delete: sessionId => contextRuntime.setDeferredPrune(sessionId, false),
+  }
   // Parts the steward is deciding about at the end of a turn.
   const checking = new Set()
   // Per part on a local agent CLI: the compactions already looked at (persisted in
@@ -2359,6 +2534,16 @@ export function install(rt) {
     set: (sessionId, count) => contextRuntime.setCliCompactions(sessionId, count),
   }
   const condensedUnmeasured = new Set()
+  // Route generation + provider fingerprint captured when a session dispatches
+  // an LLM request, so late errors from an old endpoint never re-poison a new one.
+  const inFlightRouteEpoch = new Map()
+  const rememberInFlightRoute = (sessionId, route) => {
+    if (typeof sessionId !== 'string' || sessionId === '' || !route?.provider || !route?.model) return
+    const epoch = contextRuntime.captureRouteEpoch?.(route)
+    if (epoch !== undefined) {
+      inFlightRouteEpoch.set(sessionId, { key: `${route.provider}/${route.model}`, epoch })
+    }
+  }
   // Turns a route stopped at its window, in a row, per part: nothing written, or a
   // short answer far below the model's output limit (#1104, #1461).
   const cutOffs = new Map()
@@ -3173,6 +3358,13 @@ export function install(rt) {
     const place = placeOf(agent.id)
     if (place === undefined || switches.has(agent.id) || readOnly()) return false
     if (idle && !isAgentIdle(agent)) return false
+    if (idle && !hard) {
+      const liveSignals = activeWorkSignals(agent)
+      if (liveSignals.hasLiveActivity) {
+        ctx.logger.info('ds-bot: deferring idle part switch for %s while live activity is active (%s)', agent.id, liveSignals.reasons.join(', '))
+        return false
+      }
+    }
     const resumeOrigin = resume || place.botId === undefined ? rt.holdImOrigin?.(agent.id) : undefined
     const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, runtimeLost, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
     switches.set(agent.id, job)
@@ -3818,6 +4010,16 @@ export function install(rt) {
   ctx.on('agent/pre-step', async (payload, next) => {
     await rt.load()
     const { agent } = payload
+    // A raw user-authored prompt must never be consumed by a background task: the
+    // bot-tasks consumption guard (#2231) captures or parks it first and strips it
+    // from the step's messages, so nothing below can forward, park, or carry it as
+    // ordinary step input. Runs here because this prepended hook is the outermost
+    // pre-step middleware.
+    if (rt.guardTaskInputPreStep !== undefined
+      && Array.isArray(payload.messages) && payload.messages.length > 0) {
+      const guard = await rt.guardTaskInputPreStep(payload)
+      if (guard === 'reject') return { kind: 'reject' }
+    }
     if (payload.step === 1 && rt.consumeEmptyTaskWake?.(agent.id) && (payload.messages?.length ?? 0) === 0) {
       return { kind: 'reject' }
     }
@@ -3853,12 +4055,32 @@ export function install(rt) {
     if (place.botId === undefined) return next()
     if (!readOnly() && engineMoved(agent, place, payload.modelSelection)) return switchBeforeStep(agent, payload, { engine: true })
     if (offEngine(agent, place, payload.modelSelection)) return holdStep(agent, payload)
+    rememberInFlightRoute(agent.id, payload.modelSelection?.provider && payload.modelSelection?.model ? payload.modelSelection : agent.session?.requestHeader?.()?.config)
     // A local agent CLI condenses on its own inside a running turn, and DS Bot cannot
     // step in between its model calls: a part on one is checked when its turn ends.
     if (localPart(agent.session)) return next()
     const lines = await contextLines(agent.session).catch(() => undefined)
-    const tokens = tokensOf(agent.session)
+    let tokens = tokensOf(agent.session)
     if (fresh === undefined && tokens !== undefined && tokens > 0) lowerPartBase(agent.id, tokens)
+    if (deferredPrune.has(agent.id)) {
+      if (lines !== undefined && tokens !== undefined && tokens < lines.check) {
+        deferredPrune.delete(agent.id)
+      } else if (!readOnly() && lines !== undefined && tokens !== undefined && tokens >= lines.check) {
+        deferredPrune.delete(agent.id)
+        const deferred = await pruneToolResults(agent, { inTurn: true, target: lines.check })
+        if (deferred.pruned > 0) {
+          const afterDeferred = tokensOf(agent.session)
+          if (afterDeferred !== undefined) {
+            tokens = afterDeferred
+            if (afterDeferred < lines.check) partBase.set(agent.id, afterDeferred)
+            else lowerPartBase(agent.id, afterDeferred)
+          }
+        }
+        // If deferred pruning still leaves the part at/above check, ensure turn-end
+        // checkContext runs instead of being blocked by the C/4 growth gate.
+        if (tokens >= lines.check) midTurnCondensed.add(agent.id)
+      }
+    }
     const effectiveRatio = typeof config.checkRatio === 'number' && config.checkRatio > 0 && config.checkRatio < 1 ? config.checkRatio : DEFAULT_CHECK_RATIO
     const capIsBinding = Number.isInteger(config.checkTokens) && config.checkTokens > 0 && lines !== undefined
       && lines.check === config.checkTokens
@@ -4110,6 +4332,25 @@ export function install(rt) {
     await rt.load()
     const { agent } = payload
     if (!rt.isBotSession(agent.id) || switches.has(agent.id) || readOnly() || !await overflowed(agent, payload.failure)) return next()
+    if (isSizeError(payload.failure)) {
+      const route = agent.session?.requestHeader?.()?.config
+      if (route?.provider && route?.model) {
+        const captured = inFlightRouteEpoch.get(agent.id)
+        const routeEpoch = captured?.key === `${route.provider}/${route.model}` ? captured.epoch : undefined
+        const currentLines = await contextLines(agent.session).catch(() => undefined)
+        const isLocal = localPart(agent.session)
+        contextRuntime.learnWindowCeiling?.(route, {
+          error: payload.failure,
+          code: payload.failure?.code,
+          status: payload.failure?.status ?? payload.failure?.statusCode,
+          message: payload.failure?.message,
+          lastInputTokens: isLocal ? undefined : tokensOf(agent.session),
+          currentHard: currentLines?.hard,
+          currentWindowSource: currentLines?.source,
+          routeEpoch,
+        })
+      }
+    }
     if ((autoSwitchChains.get(agent.id)?.resumeSwitches ?? 0) >= AUTO_SWITCH_RESUME_LIMIT) {
       autoSwitchChains.delete(agent.id)
       rt.warn('ds-bot: pausing %s after %d consecutive overflow auto-switches', agent.id, AUTO_SWITCH_RESUME_LIMIT)
@@ -4133,6 +4374,43 @@ export function install(rt) {
     const wait = NOTE_COOLDOWN_MS[Math.min(count, NOTE_COOLDOWN_MS.length) - 1]
     roomRetry.set(agent.id, { count, until: Date.now() + wait })
     ctx.logger.info('ds-bot: %s cannot make room by switching at %d tokens (next check in %ds)', agent.id, current, wait / 1000)
+  }
+
+  // Unified idle part-switch entry shared by checkContext, checkLocal, and
+  // condensedUnmeasured: enforces the below-hard activeWorkSignals guard both
+  // before and after `await canMakeRoom(agent)` so approvals or required waits
+  // opened before or during room estimation are never interrupted below hard.
+  async function tryIdleContextSwitch(agent, { tokens, lines, overflow = false, local = false, recordRoomFailure = true }) {
+    if (switches.has(agent.id) || !isAgentIdle(agent)) return false
+    const evaluateGuard = () => {
+      const currentTokens = local ? sizeOf(agent.session) : tokensOf(agent.session)
+      const effectiveHard = (currentTokens ?? tokens ?? 0) >= lines.hard || overflow
+      if (!effectiveHard) {
+        const liveSignals = activeWorkSignals(agent)
+        if (liveSignals.hasLiveActivity) {
+          ctx.logger.info('ds-bot: deferring %spart switch for %s while live activity is active (%s)', local ? 'local ' : '', agent.id, liveSignals.reasons.join(', '))
+          return { blocked: true, effectiveHard }
+        }
+      }
+      return { blocked: false, effectiveHard }
+    }
+    if (evaluateGuard().blocked) {
+      deferredSwitch.add(agent.id)
+      return false
+    }
+    if (!await canMakeRoom(agent)) {
+      if (recordRoomFailure) recordNoRoom(agent, tokens)
+      return false
+    }
+    if (switches.has(agent.id) || !isAgentIdle(agent)) return false
+    const afterRoom = evaluateGuard()
+    if (afterRoom.blocked) {
+      deferredSwitch.add(agent.id)
+      return false
+    }
+    roomRetry.delete(agent.id)
+    deferredSwitch.delete(agent.id)
+    return startSwitch(agent, { hard: afterRoom.effectiveHard, ...(overflow ? { overflow: true } : {}), idle: true }) !== false
   }
 
   // At the end of a turn past the check line, the steward decides once. Either way
@@ -4160,10 +4438,15 @@ export function install(rt) {
     }
     lowerPartBase(agent.id, tokens)
     if (lines === undefined || tokens === undefined || tokens < lines.check) {
-      if (tokens !== undefined && lines !== undefined && tokens < lines.check) midTurnCondensed.delete(agent.id)
+      if (tokens !== undefined && lines !== undefined && tokens < lines.check) {
+        midTurnCondensed.delete(agent.id)
+        deferredPrune.delete(agent.id)
+        deferredSwitch.delete(agent.id)
+      }
       return
     }
-    const forceRecheck = midTurnCondensed.has(agent.id)
+    const retryDeferredSwitch = deferredSwitch.has(agent.id) && (tokens >= lines.hard || !activeWorkSignals(agent).hasLiveActivity)
+    const forceRecheck = midTurnCondensed.has(agent.id) || retryDeferredSwitch
     if (!forceRecheck && !grown(agent.id, tokens, lines)) return
     const hard = tokens >= lines.hard
     if (!hard && Date.now() < (noteFailures.get(agent.id)?.until ?? 0)) return
@@ -4182,14 +4465,17 @@ export function install(rt) {
       if (prunableOnly) {
         // Pruning alone may land below the line, but its replacement records may only be
         // written inside an open turn (see turnIsOpen): leave the history alone here and let
-        // a later turn's pre-step reclaim it once that turn grows past the mid-turn soft
-        // line. Still no LLM pass for a size pruning covers.
+        // the next turn's pre-step reclaim it inside the now-open turn once tokens >= lines.check.
+        // Still no LLM pass for a size pruning covers.
+        deferredPrune.add(agent.id)
         ctx.logger.info('ds-bot: deferring tool-result pruning for %s to its next turn (%d tokens at the check line %d)', agent.id, tokens, lines.check)
         return
       }
+      deferredPrune.delete(agent.id)
       if (!await tryMaintenanceIdle(agent)) return
       if (!isAgentIdle(agent)) return
       midTurnCondensed.delete(agent.id)
+      deferredSwitch.delete(agent.id)
       if (engineOf(agent) === undefined && !await canMakeRoom(agent)) {
         recordNoRoom(agent, tokens)
         return
@@ -4202,20 +4488,7 @@ export function install(rt) {
           return
         }
       }
-      if (switches.has(agent.id) || !isAgentIdle(agent)) return
-      const effectiveHard = (tokensOf(agent.session) ?? tokens) >= lines.hard || outcome.overflow
-      // Do not archive a part with running shell jobs or subagents below the hard line;
-      // archiveSession({ stopActivity: true }) would kill them.
-      if (!effectiveHard && activeWorkSignals(agent).hasLiveActivity) {
-        ctx.logger.info('ds-bot: deferring part switch for %s while background jobs or subagents are active', agent.id)
-        return
-      }
-      if (!await canMakeRoom(agent)) {
-        recordNoRoom(agent, tokens)
-        return
-      }
-      roomRetry.delete(agent.id)
-      startSwitch(agent, { hard: effectiveHard, ...(outcome.overflow ? { overflow: true } : {}), idle: true })
+      await tryIdleContextSwitch(agent, { tokens, lines, overflow: outcome.overflow })
     } finally {
       checking.delete(agent.id)
     }
@@ -4231,26 +4504,34 @@ export function install(rt) {
     if (context === undefined || lines === undefined) return
     const tokens = context.used
     lowerPartBase(agent.id, tokens)
+    if (tokens !== undefined && tokens < lines.check) deferredSwitch.delete(agent.id)
     const condensed = context.compactions > (cliCompactions.get(agent.id) ?? 0)
     cliCompactions.set(agent.id, context.compactions)
     // Condensed past the check line and still there: a checkpoint that did not make
-    // room, so the part moves on.
+    // room, so the part moves on once no below-hard live activity would be interrupted.
     if (condensedUnmeasured.has(agent.id) && tokens !== undefined) {
       if (tokens >= lines.check) {
-        if (await canMakeRoom(agent) && startSwitch(agent, { hard: tokens >= lines.hard, idle: true }) !== false) {
-          condensedUnmeasured.delete(agent.id)
+        checking.add(agent.id)
+        try {
+          if (await tryIdleContextSwitch(agent, { tokens, lines, local: true, recordRoomFailure: false })) {
+            condensedUnmeasured.delete(agent.id)
+          }
+        } finally {
+          checking.delete(agent.id)
         }
         return
       }
       condensedUnmeasured.delete(agent.id)
     }
-    const past = tokens !== undefined && tokens >= lines.check && grown(agent.id, tokens, lines)
+    const retryDeferredSwitch = deferredSwitch.has(agent.id) && tokens !== undefined && (tokens >= lines.hard || !activeWorkSignals(agent).hasLiveActivity)
+    const past = tokens !== undefined && tokens >= lines.check && (retryDeferredSwitch || grown(agent.id, tokens, lines))
     if (!past && !condensed) return
     const hard = tokens !== undefined && tokens >= lines.hard
     if (!hard && Date.now() < (noteFailures.get(agent.id)?.until ?? 0)) return
     if (!hard && Date.now() < (roomRetry.get(agent.id)?.until ?? 0)) return
     checking.add(agent.id)
     try {
+      deferredSwitch.delete(agent.id)
       if (await decide(agent, { midTurn: false }) === 'compact') {
         // The CLI has just condensed: there is nothing more to do until it grows.
         if (!past) {
@@ -4262,18 +4543,7 @@ export function install(rt) {
           return
         }
       }
-      if (switches.has(agent.id) || !isAgentIdle(agent)) return
-      const effectiveHard = (sizeOf(agent.session) ?? tokens ?? 0) >= lines.hard
-      if (!effectiveHard && activeWorkSignals(agent).hasLiveActivity) {
-        ctx.logger.info('ds-bot: deferring local part switch for %s while background jobs or subagents are active', agent.id)
-        return
-      }
-      if (!await canMakeRoom(agent)) {
-        recordNoRoom(agent, tokens)
-        return
-      }
-      roomRetry.delete(agent.id)
-      startSwitch(agent, { hard: effectiveHard, idle: true })
+      await tryIdleContextSwitch(agent, { tokens, lines, local: true })
     } finally {
       checking.delete(agent.id)
     }
@@ -4342,7 +4612,10 @@ export function install(rt) {
   })
 
   ctx.on('agent/status', ({ agent, status }) => {
-    if (status === 'idle') rt.retireSettledTasksAfterIdle?.(agent.id)
+    if (status === 'idle') {
+      inFlightRouteEpoch.delete(agent.id)
+      rt.retireSettledTasksAfterIdle?.(agent.id)
+    }
     if (status === 'idle' && rt.isBotSession(agent.id)) {
       releaseRescued(agent)
       const end = lastTurnEnd(agent)
@@ -4362,7 +4635,10 @@ export function install(rt) {
   // in the part's history. When nothing is left to do, that turn's reply is a fixed
   // line instead of a model call.
   ctx.on('llm/stream', (options, next) => {
-    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || options.purpose !== undefined || rt.ownRequest(options)) return next()
+    if (options.sessionId !== undefined && options.purpose === undefined && !rt.ownRequest?.(options) && options.provider && options.model) {
+      rememberInFlightRoute(options.sessionId, options)
+    }
+    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || options.purpose !== undefined || rt.ownRequest?.(options)) return next()
     const messages = options.messages ?? []
     const since = messages.findLastIndex(message => message.role === 'assistant' || message.role === 'tool') + 1
     const opened = messages.slice(since).filter(message => message.role === 'user' && isWakingSource(message.source))
@@ -5245,6 +5521,7 @@ export function install(rt) {
     }
     rt.forgetChatIndexSession?.(sessionId)
     condensedUnmeasured.delete(sessionId)
+    inFlightRouteEpoch.delete(sessionId)
     cutOffs.delete(sessionId)
     rescued.delete(sessionId)
     freshParts.delete(sessionId)
@@ -5252,6 +5529,8 @@ export function install(rt) {
     noteFailures.delete(sessionId)
     roomRetry.delete(sessionId)
     midTurnCondensed.delete(sessionId)
+    deferredSwitch.delete(sessionId)
+    deferredPrune.delete(sessionId)
     folderRetry.delete(sessionId)
     engineRetry.delete(sessionId)
     clearTimeout(engineWakes.get(sessionId))
