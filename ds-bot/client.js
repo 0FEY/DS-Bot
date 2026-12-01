@@ -1879,6 +1879,8 @@ var init_zh = __esm({
       "The local agent session could not be resumed": "本地代理会话无法恢复",
       "This conversation no longer fits in the context window. Start a new part to continue.": "这段对话已超出上下文窗口。换到新的一段即可继续。",
       "Start a new part": "换到新的一段",
+      "The model service blocked this input.": "模型服务拦截了这次输入。",
+      "Start a clean part": "换到全新的一段",
       "Starting a new part…": "正在换到新的一段…",
       "The model service refused the request": "模型服务拒绝了请求",
       "The model service failed": "模型服务出错",
@@ -5257,6 +5259,8 @@ var init_ja = __esm({
       "The local agent session could not be resumed": "ローカルエージェントのセッションを再開できませんでした",
       "This conversation no longer fits in the context window. Start a new part to continue.": "この会話はコンテキストウィンドウに収まらなくなりました。新しいパートに切り替えて続行してください。",
       "Start a new part": "新しいパートに切り替え",
+      "The model service blocked this input.": "モデルサービスがこの入力をブロックしました。",
+      "Start a clean part": "新しい空のパートを開始",
       "Starting a new part…": "新しいパートに切り替え中…",
       "The model service refused the request": "モデルサービスがリクエストを拒否しました",
       "The model service failed": "モデルサービスでエラーが発生しました",
@@ -9231,6 +9235,8 @@ var init_ko = __esm({
       "The local agent session could not be resumed": "로컬 에이전트 세션을 다시 시작할 수 없습니다",
       "This conversation no longer fits in the context window. Start a new part to continue.": "이 대화가 컨텍스트 창을 초과했습니다. 계속하려면 새 파트로 전환하세요.",
       "Start a new part": "새 파트로 전환",
+      "The model service blocked this input.": "모델 서비스가 이 입력을 차단했습니다.",
+      "Start a clean part": "빈 파트 시작",
       "Starting a new part…": "새 파트로 전환 중…",
       "The model service refused the request": "모델 서비스가 요청을 거부했습니다",
       "The model service failed": "모델 서비스 오류",
@@ -13211,6 +13217,8 @@ var init_es = __esm({
       "The local agent session could not be resumed": "No se pudo reanudar la sesión del agente local",
       "This conversation no longer fits in the context window. Start a new part to continue.": "Esta conversación ya no cabe en la ventana de contexto. Inicia una nueva parte para continuar.",
       "Start a new part": "Iniciar una nueva parte",
+      "The model service blocked this input.": "El servicio del modelo bloqueó esta entrada.",
+      "Start a clean part": "Iniciar una parte desde cero",
       "Starting a new part…": "Iniciando una nueva parte…",
       "The model service refused the request": "El servicio de modelos rechazó la solicitud",
       "The model service failed": "El servicio de modelos falló",
@@ -17152,6 +17160,8 @@ var init_fr = __esm({
       "The local agent session could not be resumed": "Impossible de reprendre la session de l’agent local",
       "This conversation no longer fits in the context window. Start a new part to continue.": "Cette discussion ne tient plus dans la fenêtre de contexte. Passez à une nouvelle partie pour continuer.",
       "Start a new part": "Passer à une nouvelle partie",
+      "The model service blocked this input.": "Le service du modèle a bloqué cette entrée.",
+      "Start a clean part": "Démarrer une partie vierge",
       "Starting a new part…": "Passage à une nouvelle partie…",
       "The model service refused the request": "Le service de modèles a refusé la requête",
       "The model service failed": "Le service de modèles a rencontré une erreur",
@@ -21126,6 +21136,8 @@ var init_de = __esm({
       "The local agent session could not be resumed": "Die lokale Agent-Sitzung konnte nicht fortgesetzt werden",
       "This conversation no longer fits in the context window. Start a new part to continue.": "Diese Unterhaltung passt nicht mehr in das Kontextfenster. Starte einen neuen Abschnitt, um fortzufahren.",
       "Start a new part": "Neuen Abschnitt starten",
+      "The model service blocked this input.": "Der Modelldienst hat diese Eingabe blockiert.",
+      "Start a clean part": "Leeren Abschnitt starten",
       "Starting a new part…": "Neuer Abschnitt wird gestartet…",
       "The model service refused the request": "Der Modelldienst hat die Anfrage abgelehnt",
       "The model service failed": "Fehler beim Modelldienst",
@@ -35192,6 +35204,7 @@ html[data-windows-titlebar] body[data-bt-os=macos] .bt-panel [data-window-drag] 
 .bt-dialog{flex:1;display:flex;flex-direction:column;min-width:0}
 .bt-dialog .bt-head{height:62px}
 .bt-dialog-log{flex:1;overflow-y:auto;padding:8px 16px 20px;width:100%;max-width:var(--bt-chat-w,748px);margin:0 auto;box-sizing:border-box}
+.bt-clean-history .bt-dialog-log{max-height:55vh}
 .bt-dialog-foot{display:flex;justify-content:center;padding:10px 10px 16px}
 .bt-exchange{animation:bt-sheet-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} both,bt-veil-in .24s ease-out both}
 .bt-exchange[data-leaving]{animation:bt-sheet-out .22s cubic-bezier(.4,0,1,1) forwards;pointer-events:none}
@@ -37137,6 +37150,10 @@ var chatRoom = {
 
 // src/client/popup-ownership.js
 var owners = /* @__PURE__ */ new Map();
+function messagePopupRoot(anchor) {
+  const history = anchor.closest("[data-bt-history]");
+  return history?.querySelector("[data-bt-history-popups]") ?? anchor.ownerDocument.body;
+}
 function registerPopupOwner(owner, popup) {
   owners.set(popup, owner);
   return () => {
@@ -51551,8 +51568,12 @@ function loadEarlierImage(sessionId, attachmentId, preview = true) {
   if (preview) earlierImageInflight.set(key, promise);
   return promise;
 }
-function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, onClose }) {
+function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, alt, onClose }) {
   const [fullSrc, setFullSrc] = (0, import_react42.useState)(null);
+  const open = popupRoot !== null;
+  const dialog = (0, import_react42.useRef)(null);
+  const closeButton = (0, import_react42.useRef)(null);
+  useModalFocusTrap(dialog, open && popupRoot !== popupRoot.ownerDocument.body, { initialFocusRef: closeButton });
   useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX });
   (0, import_react42.useEffect)(() => {
     if (!open || !sessionId || !attachmentId) {
@@ -51567,11 +51588,12 @@ function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, 
       alive = false;
     };
   }, [open, sessionId, attachmentId]);
-  if (!open || typeof document === "undefined" || !document.body) return null;
+  if (!open || !popupRoot) return null;
   const shown = fullSrc || previewSrc;
   return (0, import_react_dom7.createPortal)((0, import_react42.createElement)(
     "div",
     {
+      ref: dialog,
       className: "bt-lightbox",
       role: "dialog",
       "aria-modal": true,
@@ -51581,6 +51603,7 @@ function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, 
       }
     },
     (0, import_react42.createElement)("button", {
+      ref: closeButton,
       type: "button",
       className: "bt-lightbox-close",
       "aria-label": t("Close"),
@@ -51593,14 +51616,14 @@ function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, 
       (0, import_react42.createElement)("img", { className: "bt-lightbox-img", src: shown, alt }),
       alt ? (0, import_react42.createElement)("figcaption", { className: "bt-lightbox-cap" }, alt) : null
     )
-  ), document.body);
+  ), popupRoot);
 }
 function EarlierUserImage({ sessionId, attachment }) {
   const name = attachment?.name || t("Image");
   const attachmentId = attachment?.attachmentId;
   const cacheKey = sessionId && attachmentId ? `${sessionId}:${attachmentId}:p` : void 0;
   const [src, setSrc] = (0, import_react42.useState)(() => cacheKey ? lruGet(earlierImageCache, cacheKey) ?? null : null);
-  const [zoomed, setZoomed] = (0, import_react42.useState)(false);
+  const [popupRoot, setPopupRoot] = (0, import_react42.useState)(null);
   (0, import_react42.useEffect)(() => {
     if (!sessionId || !attachmentId) return void 0;
     const cached = lruGet(earlierImageCache, `${sessionId}:${attachmentId}:p`);
@@ -51632,9 +51655,9 @@ function EarlierUserImage({ sessionId, attachment }) {
       className: "bt-uimg-btn",
       title: name,
       "aria-label": name,
-      onClick: () => setZoomed(true)
+      onClick: (event) => setPopupRoot(messagePopupRoot(event.currentTarget))
     }, (0, import_react42.createElement)("img", { className: "bt-uimg", src, alt: name, loading: "lazy" })),
-    (0, import_react42.createElement)(EarlierImageLightbox, { open: zoomed, previewSrc: src, sessionId, attachmentId, alt: name, onClose: () => setZoomed(false) })
+    (0, import_react42.createElement)(EarlierImageLightbox, { popupRoot, previewSrc: src, sessionId, attachmentId, alt: name, onClose: () => setPopupRoot(null) })
   );
 }
 function EarlierUserAttachments({ row, sessionId }) {
@@ -52112,23 +52135,45 @@ function useDismiss(open, close, refs) {
       window.removeEventListener("touchstart", onDown);
     };
   }, [open]);
-  useEscape(close, open, { priority: ESCAPE_PRIORITY.MENU });
+  useEscape(() => close(true), open, { priority: ESCAPE_PRIORITY.MENU });
 }
 function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
   const [panel, setPanel] = (0, import_react43.useState)(null);
   const [copied, setCopied] = (0, import_react43.useState)(false);
   const tools = (0, import_react43.useRef)(null);
   const pop = (0, import_react43.useRef)(null);
+  const popupRoot = panel === null ? null : messagePopupRoot(panel.node);
+  const scoped2 = panel !== null && popupRoot !== panel.node.ownerDocument.body;
   const tick = useViewport(panel !== null);
-  const close = () => setPanel(null);
+  const close = (restoreFocus = false) => {
+    if (restoreFocus && scoped2) panel.node.focus({ preventScroll: true });
+    setPanel(null);
+  };
   useDismiss(panel !== null, close, [tools, pop]);
   const open = (kind, event) => {
     if (panel?.kind === kind) {
-      close();
+      close(true);
       return;
     }
     setPanel({ kind, node: event.currentTarget });
   };
+  (0, import_react43.useLayoutEffect)(() => {
+    if (scoped2) pop.current?.querySelector('[role="menuitem"]')?.focus({ preventScroll: true });
+  }, [scoped2, panel]);
+  const onMenuKeyDown = scoped2 ? (event) => {
+    if (!["Tab", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Tab") {
+      close(true);
+      return;
+    }
+    const items = [...event.currentTarget.querySelectorAll('[role="menuitem"]')];
+    const index = items.indexOf(event.target);
+    const delta = event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 1;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (index + delta + items.length) % items.length;
+    items[next]?.focus();
+  } : void 0;
   const place = (0, import_react43.useMemo)(() => {
     if (!panel) return null;
     const rect = panel.node.getBoundingClientRect();
@@ -52151,7 +52196,7 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
     setTimeout(() => URL.revokeObjectURL(url), 1e3);
   };
   const item = (label, Icon, run2) => (0, import_react43.createElement)("button", { key: label, type: "button", role: "menuitem", onClick: () => {
-    close();
+    close(true);
     run2();
   } }, (0, import_react43.createElement)(Icon), label);
   return (0, import_react43.createElement)(
@@ -52162,18 +52207,18 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
     (0, import_react43.createElement)("button", { type: "button", className: "bt-tool", "aria-label": t("More message actions"), title: t("More"), "aria-haspopup": "menu", "aria-expanded": panel?.kind === "more", onClick: (event) => open("more", event) }, copied ? (0, import_react43.createElement)(CheckIcon) : (0, import_react43.createElement)(DotsIcon)),
     panel?.kind === "react" ? (0, import_react_dom8.createPortal)((0, import_react43.createElement)(
       "div",
-      { ref: pop, className: "bt-react-strip", role: "menu", "aria-label": t("Reactions"), style: place },
+      { ref: pop, className: "bt-react-strip", role: "menu", "aria-label": t("Reactions"), style: place, onKeyDown: onMenuKeyDown },
       REACTIONS.map((emoji) => (0, import_react43.createElement)("button", { key: emoji, type: "button", role: "menuitem", "aria-label": emoji, onClick: () => {
-        close();
+        close(true);
         react(emoji);
       } }, emoji))
-    ), document.body) : null,
+    ), popupRoot) : null,
     panel?.kind === "more" ? (0, import_react_dom8.createPortal)((0, import_react43.createElement)(
       "div",
-      { ref: pop, className: "bt-menu", role: "menu", "aria-label": t("Message actions"), style: place },
+      { ref: pop, className: "bt-menu", role: "menu", "aria-label": t("Message actions"), style: place, onKeyDown: onMenuKeyDown },
       item(t("Copy"), CopyIcon, copy2),
       item(t("Download"), DownloadIcon, download3)
-    ), document.body) : null
+    ), popupRoot) : null
   );
 }
 var MAX_THINKING_TIMES = 500;
@@ -76906,7 +76951,51 @@ function MemoryNotice({ shown }) {
     (0, import_react87.createElement)("span", { className: "bt-pill-mem-in", ref: inner }, (0, import_react87.createElement)("span", { className: "bt-pill-mem-ico" }, (0, import_react87.createElement)(MemoryIcon)), label)
   );
 }
-function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive: useLive2, useWork, useBrowserHolds, useComputer, useStore, useConversationViews, selectView, actions, PendingLearning: PendingLearning2, dockOwnsForegroundApprovals = false }) {
+function CleanPartHistory({ sessionId, roster, actions, useUi }) {
+  const [open, setOpen] = (0, import_react87.useState)(false);
+  const close = () => setOpen(false);
+  const label = t("Earlier messages");
+  return (0, import_react87.createElement)(
+    import_react87.Fragment,
+    null,
+    (0, import_react87.createElement)("button", {
+      type: "button",
+      className: "bt-soft bt-soft-sm bt-head-search",
+      "aria-haspopup": "dialog",
+      onClick: () => setOpen(true)
+    }, label),
+    (0, import_react87.createElement)(
+      OverlayBoundary,
+      { name: "earlier messages", reset: open, onDismiss: close, actions },
+      (0, import_react87.createElement)(
+        import_dsh_client_ui_primitives.Modal,
+        { open, title: label, closeLabel: t("Close"), onClose: close, className: "bt-clean-history" },
+        (0, import_react87.createElement)(
+          "div",
+          { "data-bt-history": "" },
+          (0, import_react87.createElement)(
+            "div",
+            { className: "bt-dialog-log" },
+            (0, import_react87.createElement)(EarlierParts, {
+              sessionId,
+              roster,
+              actions,
+              useUi,
+              renderUserAttachments: (row) => (0, import_react87.createElement)(EarlierUserAttachments, { row, sessionId })
+            })
+          ),
+          (0, import_react87.createElement)("div", { "data-bt-history-popups": "" })
+        )
+      )
+    )
+  );
+}
+function followsCleanPart(owner, parts, sessionId) {
+  if (!Array.isArray(owner?.cleanParts) || !Array.isArray(parts)) return false;
+  const index = sessionId === owner.sessionId ? parts.length : parts.indexOf(sessionId);
+  return index > 0 && owner.cleanParts.includes(parts[index - 1]);
+}
+function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive: useLive2, useWork, useBrowserHolds, useComputer, useStore, useConversationViews, selectView, actions, PendingLearning: PendingLearning2, dockOwnsForegroundApprovals = false, showCleanHistory = false }) {
   const roster = useRoster((value) => value);
   const selectedView = useStore?.((state) => state.view);
   const away = useConversationViews?.((views) => views.some((view2) => view2.id === selectedView && view2.id !== "chat")) === true && typeof selectView === "function";
@@ -76945,6 +77034,7 @@ function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSe
     pending: botPendingOf(roster, bot)
   }) : "idle";
   const room2 = roster.roomsById[sessionId];
+  const cleanHistory = showCleanHistory && !away && typeof actions.earlier === "function" && (followsCleanPart(bot, bot?.parts, sessionId) || followsCleanPart(room2, room2?.ownParts, sessionId));
   const goal = room2?.goal;
   const goalCompose = useUi((state) => room2 !== void 0 && state.goalCompose === room2.id);
   const goalOpen = useUi((state) => room2 !== void 0 && state.goalOpen === room2.id);
@@ -77025,6 +77115,7 @@ function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSe
     "div",
     { ref: headRef, className: "bt-head" },
     showIsland ? (0, import_react87.createElement)(GoalIsland, { room: room2, goal, view, open: goalOpen, composing: goalCompose, approvalPod, approvalOpen, approvalsCount: approvals.length, roomWork, roster, actions, pill }) : pill,
+    cleanHistory ? (0, import_react87.createElement)(CleanPartHistory, { key: sessionId, sessionId, roster, actions, useUi }) : null,
     !away && PendingLearning2 ? (0, import_react87.createElement)(PendingLearning2, { key: sessionId, sessionId, useRoster, actions }) : null,
     (0, import_react87.createElement)("span", { className: "bt-sr", role: "status" }, memoryNotice ? t("Memory updated") : ""),
     room2 !== void 0 && !away ? (0, import_react87.createElement)("button", {
@@ -78619,6 +78710,7 @@ var SIGNED_OUT = /* @__PURE__ */ new Set(["ACCOUNT_SIGN_IN_REQUIRED", "ACCOUNT_S
 var KEY_CODES = /* @__PURE__ */ new Set(["MISSING_CREDENTIAL", "INVALID_CREDENTIAL", "AUTH"]);
 var CREDENTIAL_CODES = /* @__PURE__ */ new Set([...KEY_CODES, ...SIGNED_OUT]);
 var PAUSED_CODES = /* @__PURE__ */ new Set(["TURN_PAUSED_LOOP", "TURN_PAUSED_SWITCH_LIMIT"]);
+var INPUT_CONTENT_BLOCKED = "INPUT_CONTENT_BLOCKED";
 function failureText2(code, { name, provider, status }) {
   switch (code) {
     case "MISSING_CREDENTIAL":
@@ -78631,6 +78723,8 @@ function failureText2(code, { name, provider, status }) {
       return status === void 0 ? t("{provider} blocked this request with its content filter. The API key is not the problem; edit the input or start a new chat.", { provider }) : t("{provider} blocked this request with its content filter ({status}). The API key is not the problem; edit the input or start a new chat.", { provider, status });
     case "CONTENT_REFUSED":
       return status === void 0 ? t("{provider} refused this request under its content safety policy. Edit the input or start a new chat.", { provider }) : t("{provider} refused this request under its content safety policy ({status}). Edit the input or start a new chat.", { provider, status });
+    case INPUT_CONTENT_BLOCKED:
+      return t("The model service blocked this input.");
     case "QUOTA":
       return status === void 0 ? t("{provider} is out of balance or quota.", { provider }) : t("{provider} is out of balance or quota ({status}).", { provider, status });
     case "ACCOUNT_QUOTA":
@@ -78680,6 +78774,8 @@ function fixesFor(code, { canSignIn, official, topUp, onAccount = false }) {
       return topUp ? ["top-up"] : [];
     case "NO_ADAPTER":
       return ["model"];
+    case INPUT_CONTENT_BLOCKED:
+      return ["new-part"];
     case "CONTEXT_WINDOW_EXCEEDED":
       return ["new-part", "model"];
     case "MODEL_SWITCH_COMPACTION_FAILED":
@@ -78688,7 +78784,7 @@ function fixesFor(code, { canSignIn, official, topUp, onAccount = false }) {
       return [];
   }
 }
-var retryShown = (code, blocked) => !CREDENTIAL_CODES.has(code) || blocked === void 0;
+var retryShown = (code, blocked) => code !== INPUT_CONTENT_BLOCKED && (!CREDENTIAL_CODES.has(code) || blocked === void 0);
 var FIX_LABELS = {
   key: () => t("Enter API key"),
   "model-settings": () => t("Open model settings"),
@@ -78696,7 +78792,7 @@ var FIX_LABELS = {
   "sign-in": (signedIn) => signedIn ? t("Use the DeepSeek account") : t("Sign in with a DeepSeek account"),
   "use-account": () => t("Use a DeepSeek account instead"),
   "sign-in-again": () => t("Sign in again"),
-  "new-part": () => t("Start a new part"),
+  "new-part": (code) => code === INPUT_CONTENT_BLOCKED ? t("Start a clean part") : t("Start a new part"),
   model: () => t("Pick another model"),
   "top-up": () => t("Top up ↗")
 };
@@ -78859,7 +78955,7 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
       return (0, import_react91.createElement)("a", { key: fix, className: `${className} bt-fail-link`, href: data.code === "ACCOUNT_QUOTA" ? topUp : TOP_UP_URL, target: "_blank", rel: "noopener noreferrer" }, FIX_LABELS[fix]());
     }
     if (fix === "new-part") {
-      return (0, import_react91.createElement)("button", { key: fix, type: "button", className, disabled: switching !== "idle", onClick: startNewPart }, switching === "idle" ? FIX_LABELS[fix]() : t("Starting a new part…"));
+      return (0, import_react91.createElement)("button", { key: fix, type: "button", className, disabled: switching !== "idle", onClick: startNewPart }, switching === "idle" ? FIX_LABELS[fix](data.code) : t("Starting a new part…"));
     }
     const toggles = keyHere && (fix === "key" || fix === "rekey");
     return (0, import_react91.createElement)("button", { key: fix, type: "button", className, "aria-expanded": toggles ? keying : void 0, onClick: () => runs[fix]() }, FIX_LABELS[fix](signedIn));
@@ -85457,7 +85553,7 @@ function apply(ctx) {
     ...options,
     ...options.priority === void 0 ? {} : { priority: freePriority(ctx.slots.entries(name), options) }
   }, component));
-  const installHeader = () => ctx.slots.inject("conversation.session.header", () => installHeaderNavigation(ctx.slots, () => ({ ...face(), PendingLearning }), HeaderPill, BOT_PRIORITY));
+  const installHeader = () => ctx.slots.inject("conversation.session.header", () => installHeaderNavigation(ctx.slots, () => ({ ...face(), PendingLearning, showCleanHistory: true }), HeaderPill, BOT_PRIORITY));
   let atMenu = null;
   const installAtMenu = () => {
     const fiber = ctx.inject(["inputTriggers"], (scope) => {

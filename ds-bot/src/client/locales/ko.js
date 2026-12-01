@@ -1756,6 +1756,8 @@ export const KO = {
   'The local agent session could not be resumed': '로컬 에이전트 세션을 다시 시작할 수 없습니다',
   'This conversation no longer fits in the context window. Start a new part to continue.': '이 대화가 컨텍스트 창을 초과했습니다. 계속하려면 새 파트로 전환하세요.',
   'Start a new part': '새 파트로 전환',
+  'The model service blocked this input.': '모델 서비스가 이 입력을 차단했습니다.',
+  'Start a clean part': '빈 파트 시작',
   'Starting a new part…': '새 파트로 전환 중…',
   'The model service refused the request': '모델 서비스가 요청을 거부했습니다',
   'The model service failed': '모델 서비스 오류',
