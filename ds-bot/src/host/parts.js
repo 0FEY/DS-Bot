@@ -3775,10 +3775,7 @@ export function install(rt) {
     }
     const segment = { sessionId: agent.id, endedAt: Date.now(), ...(tokens !== undefined ? { tokens } : {}), ...noted }
     const foregroundRecovery = job.contentBlocked && bot !== undefined && room === undefined && rt.chatOf(bot.id) === agent.id
-    const previousNotes = foregroundRecovery ? bot.retiredForegroundNotes : undefined
-    // The cutoff is saved with the new part before SQLite acknowledges any notes.
-    const retiredNotes = foregroundRecovery ? rt.captureForegroundNotes?.(bot.id) : undefined
-    if (retiredNotes !== undefined) bot.retiredForegroundNotes = retiredNotes
+    const presetReplacement = presetAtCreation !== undefined ? freshId : undefined
     if (bot === undefined) {
       ;(room.parts ??= []).push(segment)
       room.sessionId = freshId
@@ -3787,7 +3784,7 @@ export function install(rt) {
       room.segments ??= {}
       ;(room.segments[bot.id] ??= []).push(segment)
       room.sessions[bot.id] = freshId
-    } else {
+    } else if (!foregroundRecovery) {
       pushThreadPart(bot, agent.id, freshId, segment)
       // Read the thread again: a part the user opened meanwhile turned this one into a
       // background thread, whose successor must be recorded for its own thread.
@@ -3805,7 +3802,7 @@ export function install(rt) {
       movePendingCards(agent.id, freshId)
     }
     // A clear arriving during creation still belongs to the part made with the old pick.
-    finishPresetClear(bot, agent.id, presetAtCreation !== undefined ? freshId : undefined)
+    if (!foregroundRecovery) finishPresetClear(bot, agent.id, presetReplacement)
     const hasRuntimeLostUnread = job.runtimeLost === true && !job.bare && unreadRequestsForRuntimeLost(session, agent.id, job).length > 0
     const resume = job.resume || (job.overflow && !job.bare) || job.runtimeLost
     const handoffResume = resume && !hasRuntimeLostUnread
@@ -3839,23 +3836,40 @@ export function install(rt) {
         ...(job.resumeOrigin !== undefined ? { resumeOrigin: job.resumeOrigin } : {}),
       }
     }
-    try {
-      await rt.save({ required: foregroundRecovery })
-    } catch (error) {
-      if (foregroundRecovery && rt.botOf(bot.id) === bot && rt.chatOf(bot.id) === freshId) {
-        bot.sessionId = agent.id
-        bot.segments = bot.segments.filter(item => item !== segment)
-        if (previousNotes === undefined) delete bot.retiredForegroundNotes
-        else bot.retiredForegroundNotes = previousNotes
+    if (foregroundRecovery) {
+      // New notes still belong to the old part until the replacement is durable.
+      const publish = () => {
+        bot.segments = [...(bot.segments ?? []), segment]
+        bot.sessionId = freshId
+        bot.foregroundNoteGeneration = freshId
+        if (bot.agentPresetDefaultPending?.includes(agent.id)) {
+          bot.agentPresetDefaultPending = [...bot.agentPresetDefaultPending]
+          finishPresetClear(bot, agent.id, presetReplacement)
+        }
       }
-      throw error
-    }
-    if (retiredNotes !== undefined) {
+      await rt.save({
+        required: true,
+        stage() {
+          if (isGoneOrStale()) throw new Error('The conversation part changed before recovery could be saved')
+          const keys = ['segments', 'sessionId', 'foregroundNoteGeneration', 'agentPresetDefaultPending']
+          const previous = keys.map(key => bot[key])
+          publish()
+          return () => {
+            for (const [index, key] of keys.entries()) {
+              if (previous[index] === undefined) delete bot[key]
+              else bot[key] = previous[index]
+            }
+          }
+        },
+        commit: publish,
+      })
       try {
-        rt.retireForegroundNotes?.(retiredNotes, freshId)
+        rt.retireForegroundNotes?.(bot.id, freshId)
       } catch (error) {
         rt.warn('ds-bot: previous notes for %s were not retired: %s', name, error)
       }
+    } else {
+      await rt.save()
     }
     // A model the user picked until now went to the earlier part, which was still the
     // Bot's; from here on a change goes to the fresh one.

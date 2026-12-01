@@ -987,12 +987,17 @@ test('new-part after an input-content block keeps old history and waits for new 
   assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }).map(row => row.dedupKey), ['note-before-clean'])
   const save = h.rt.save
   let beforeSave
+  const notedSessions = []
+  old.appendNote = () => notedSessions.push(oldId)
   h.rt.save = async (...args) => {
-    if (beforeSave === undefined && h.rt.chatOf('b1') === freshId) {
+    if (beforeSave === undefined && (args[0]?.stage || h.rt.chatOf('b1') === freshId)) {
       beforeSave = {
         current: JSON.parse(readFileSync(join(h.home, 'state.json'), 'utf8')).bots.b1.sessionId,
         unread: h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }).map(row => row.dedupKey),
       }
+      h.agents.get(freshId).appendNote = () => notedSessions.push(freshId)
+      const target = h.rt.chatOf('b1')
+      await h.rt.dispatchNote('fg:b1', 'New note during recovery', { sessionId: target, idempotencyKey: 'note-during-clean' })
       throw new Error('simulated recovery save failure')
     }
     return save(...args)
@@ -1000,8 +1005,9 @@ test('new-part after an input-content block keeps old history and waits for new 
   assert.equal((await h.rt.channelCall('new-part', { botId: 'b1', sessionId: oldId })).ok, false)
   h.rt.save = save
   assert.deepEqual(beforeSave, { current: oldId, unread: ['note-before-clean'] })
+  assert.deepEqual(notedSessions, [oldId])
   assert.equal(h.rt.chatOf('b1'), oldId)
-  assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }).map(row => row.dedupKey), ['note-before-clean'])
+  assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }).map(row => row.dedupKey), ['note-before-clean', 'note-during-clean'])
 
   const moveSchedules = h.rt.moveSchedules
   const schedulesPending = h.rt.schedulesPending
@@ -1017,7 +1023,7 @@ test('new-part after an input-content block keeps old history and waits for new 
   assert.equal(bot.sessionId, freshId)
   assert.equal(bot.failures, undefined)
   assert.equal(committedNotes.sessionId, freshId)
-  assert.deepEqual(committedNotes.retiredForegroundNotes, { workId: foreground.workId, throughSeq: 1 })
+  assert.equal(committedNotes.foregroundNoteGeneration, freshId)
   assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }), [])
   assert.equal(h.rt.coordDb.listInbox(foreground.workId)[0]?.dedupKey, 'note-before-clean')
   assert.equal(h.rt.coordDb.getForegroundWork('b1').sessionId, freshId)

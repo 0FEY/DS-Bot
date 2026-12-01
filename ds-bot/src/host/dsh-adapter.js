@@ -532,11 +532,8 @@ export function install(rt) {
     }
   }
 
-  function foregroundNoteCutoff(work) {
-    if (work?.kind !== 'foreground') return
-    const cutoff = rt.botOf?.(work.botId)?.retiredForegroundNotes
-    if (cutoff?.workId === work.workId) return cutoff.throughSeq
-  }
+  const foregroundNoteGeneration = work => work?.kind === 'foreground' ? rt.botOf?.(work.botId)?.foregroundNoteGeneration : undefined
+  const currentNote = (work, note) => work?.kind !== 'foreground' || note?.payload?.foregroundGeneration === foregroundNoteGeneration(work)
 
   // D1 fallback + D4 fallback pre-step hook (never marks SQLite notes read in pre-step; waits for user/message).
   ctx.on('agent/pre-step', async ({ agent, step, messages, signal }, next) => {
@@ -567,8 +564,8 @@ export function install(rt) {
     if (noteWorks.length === 0) return decision
     const unreadNotes = []
     for (const w of noteWorks) {
-      for (const m of coordDb.listInbox(w.workId, { unreadOnly: true, afterSeq: foregroundNoteCutoff(w) })) {
-        if (m.kind === 'note') unreadNotes.push({ workId: w.workId, note: m })
+      for (const m of coordDb.listInbox(w.workId, { unreadOnly: true, noteGeneration: foregroundNoteGeneration(w) })) {
+        if (m.kind === 'note' && currentNote(w, m)) unreadNotes.push({ workId: w.workId, note: m })
       }
     }
     if (unreadNotes.length === 0) return decision
@@ -635,14 +632,14 @@ export function install(rt) {
         }
       }
     }
-    const cutoff = foregroundNoteCutoff(work)
-    sessionId ??= (cutoff !== undefined ? rt.chatOf?.(work.botId) : undefined) ?? (opts.workId ? undefined : work?.sessionId)
+    const generation = foregroundNoteGeneration(work)
+    sessionId ??= (generation !== undefined ? rt.chatOf?.(work.botId) : undefined) ?? (opts.workId ? undefined : work?.sessionId)
     if (!sessionId && typeof target === 'string') {
       sessionId = rt.resolveLogicalSession?.(target) ?? target
     }
 
     let queuedInDb = false
-    let noteSeq
+    let note
     if (workId && coordDb && !coordDb.readonly && !coordDb.isClosed()) {
       const renderedText = typeof msgSpec === 'string'
         ? msgSpec
@@ -654,18 +651,18 @@ export function install(rt) {
         senderAddress: opts.senderAddress,
         senderBotId: opts.senderBotId,
         bodyPreview: opts.bodyPreview ?? renderedText.slice(0, 400),
-        payload: { ...(opts.payload ?? {}), renderedText },
+        payload: { ...(opts.payload ?? {}), renderedText, ...(generation !== undefined ? { foregroundGeneration: generation } : {}) },
         dshIdempotencyKey: idempotencyKey,
         wake: false,
       })
-      noteSeq = recv?.message?.seq
+      note = recv?.message
       queuedInDb = true
     }
 
     if (sessionId) {
       const liveAgent = ctx.get?.('agents')?.get?.(sessionId)
       const agent = liveAgent ?? (dshCapabilities().zeroWakeNote ? await rt.resolveAgent?.(sessionId).catch(() => undefined) : undefined)
-      if (agent && typeof agent.appendNote === 'function' && !(noteSeq <= foregroundNoteCutoff(work))) {
+      if (agent && typeof agent.appendNote === 'function' && (note === undefined || currentNote(work, note))) {
         const baseMsg = typeof msgSpec === 'string'
           ? createUserMessage({
               content: [{ type: 'text', text: msgSpec }],
@@ -683,7 +680,7 @@ export function install(rt) {
             ...(baseMsg?.source ?? { kind: SOURCE_KIND, form: 'relay', role: 'note', silent: true }),
             idempotencyKey,
             ...(workId ? { coordWorkId: workId } : {}),
-            ...(Number.isInteger(noteSeq) ? { coordNoteSeq: noteSeq } : {}),
+            ...(Number.isInteger(note?.seq) ? { coordNoteSeq: note.seq } : {}),
           },
         }
         agent.appendNote(userMessage, { idempotencyKey })
@@ -1416,9 +1413,8 @@ export function install(rt) {
       const caps = dshCapabilities(agent)
 
       if (notes.length > 0 && caps.zeroWakeNote && typeof agent.appendNote === 'function') {
-        const cutoff = foregroundNoteCutoff(work)
         for (const note of notes) {
-          if (note.seq <= cutoff) continue
+          if (!currentNote(work, note)) continue
           const text = note.payload?.renderedText ?? note.bodyPreview ?? ''
           if (text === '') continue
           const noteKey = note.dshIdempotencyKey ?? note.dedupKey ?? `coord-note:${work.workId}:${note.seq}`
@@ -2662,24 +2658,16 @@ export function install(rt) {
     } catch { /* best-effort */ }
   }
 
-  function captureForegroundNotes(botId) {
+  function retireForegroundNotes(botId, freshId) {
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
-    if (!coordDb || coordDb.isClosed()) return
+    if (!coordDb || coordDb.readonly || coordDb.isClosed()) return
     const work = coordDb.getForegroundWork(botId)
     if (work === undefined) return
-    const latest = coordDb.listInbox(work.workId, { unreadOnly: true, limit: Infinity }).findLast(row => row.kind === 'note')?.seq
-    return { workId: work.workId, throughSeq: Math.max(latest ?? 0, foregroundNoteCutoff(work) ?? 0) }
-  }
-
-  function retireForegroundNotes({ workId, throughSeq }, freshId) {
-    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
-    if (!coordDb || coordDb.readonly || coordDb.isClosed() || coordDb.getWork(workId) === undefined) return
     coordDb.transaction(() => {
-      for (const note of coordDb.listInbox(workId, { unreadOnly: true, limit: Infinity })) {
-        if (note.seq > throughSeq) break
-        if (note.kind === 'note') coordDb.ackInboxSeq(workId, note.seq)
+      for (const note of coordDb.listInbox(work.workId, { unreadOnly: true, limit: Infinity })) {
+        if (note.kind === 'note' && !currentNote(work, note)) coordDb.ackInboxSeq(work.workId, note.seq)
       }
-      coordDb.rebindSession(workId, freshId)
+      coordDb.rebindSession(work.workId, freshId)
     })
   }
 
@@ -2695,7 +2683,6 @@ export function install(rt) {
     },
     dispatchNote,
     moveSilentNotes,
-    captureForegroundNotes,
     retireForegroundNotes,
     queryDeliveryStatus,
     readSessionEvidence,

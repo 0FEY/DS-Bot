@@ -348,8 +348,8 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(wakingDecision.messages[0].source.coordNoteSeq, 2)
     assert.equal(rt.coordDb.listInbox(work.workId, { unreadOnly: true }).length, 2)
 
-    // A clean-part cutoff is effective even if the host exited before acknowledging its old notes.
-    rt.state.bots.botA.retiredForegroundNotes = { workId: work.workId, throughSeq: 2 }
+    // The saved generation takes effect even before old notes are acknowledged.
+    rt.state.bots.botA.foregroundNoteGeneration = 'clean-part'
     await rt.dispatchNote(work.workId, 'New note', { idempotencyKey: 'new-note' })
     const afterRecovery = await ctx.runHook('agent/pre-step', {
       agent,
@@ -391,6 +391,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     installDelivery(rt)
 
     const { work } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-fg-2' })
+    rt.state.bots.botA.foregroundNoteGeneration = 'clean-part'
     const res = await rt.dispatchNote(work.workId, 'Native zero-wake note', { idempotencyKey: 'note-1' })
     assert.equal(res.delivered, true)
     assert.equal(res.queuedInDb, true)
