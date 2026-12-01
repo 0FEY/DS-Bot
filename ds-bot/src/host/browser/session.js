@@ -554,6 +554,8 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       observed: false,
     })
     unknownPageOrigins.set(target, action.origin)
+    const resultPage = activePage()
+    if (resultPage) unknownPageOrigins.set(resultPage, action.origin)
     const detail = String(error?.message ?? error ?? 'page did not respond').replace(/\s+/g, ' ').slice(0, 120)
     const text = `The "${action.label}" action on ${action.host} was sent, but its result is unknown (${detail || 'page did not respond'}). Do not repeat it. Call browser_snapshot and look for evidence that it went through (a confirmation, the new item, an order number) before doing anything else.`
     try {
@@ -653,11 +655,12 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       }
       const popups = []
       const watchPopup = page => {
-        popups.push(page)
+        if (!popups.includes(page)) popups.push(page)
         watchPage(page)
       }
       watchPage(target)
       target.on('popup', watchPopup)
+      context.on('page', watchPopup)
       try {
         await perform()
         if (target.isClosed() || crashedPages.has(target)) throw new Error('the browser page closed or crashed during the action')
@@ -675,6 +678,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         return unknownResult(action, error, target)
       } finally {
         target.off('popup', watchPopup)
+        context.off('page', watchPopup)
         for (const page of watchedPages) {
           page.off('request', onRequest)
           page.off('requestfinished', onRequestFinished)
