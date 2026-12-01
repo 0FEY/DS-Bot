@@ -165,12 +165,13 @@ export function install(rt) {
     const job = (async () => {
       try {
         const text = await readFile(join(notesDir, segmentNoteFile(sid)), 'utf8')
-        if (lockEpoch !== epoch) return undefined
         if ((noteSeq.get(sid) ?? 0) !== seq) {
           const op = noteOps.get(sid)
           if (op !== undefined) await op
           return noteCache.get(sid)
         }
+        if (isNoteMissing(sid)) return undefined
+        if (lockEpoch !== epoch) return noteCache.has(sid) ? noteCache.get(sid) : text
         if (!stopped && !noteOps.has(sid)) {
           noteMissing.delete(sid)
           noteCache.set(sid, text)

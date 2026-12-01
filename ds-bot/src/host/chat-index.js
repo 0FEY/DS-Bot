@@ -9,6 +9,7 @@
 // The index is derived from the Session logs: a part catches up when it is read, an
 // ended part is sealed once it is complete, and deleting the file only costs a rebuild.
 // Without SQLite, read_own_chat falls back to scanning the logs directly.
+import { statSync } from 'node:fs'
 import { mkdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { ANCHOR_LINE_MAX, HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, OWN_CHAT_BRIEF, OWN_CHAT_LINE_MAX, OWN_CHAT_READ, OWN_CHAT_SEARCH } from './constants.js'
@@ -31,10 +32,11 @@ const SEAL_AFTER_MS = 60_000
 const WAL_BUSY_TIMEOUT_MS = 5000
 const WAL_AUTOCHECKPOINT_PAGES = 250
 const WAL_TRUNCATE_PAGES = 250
+const WAL_JOURNAL_SIZE_LIMIT = WAL_TRUNCATE_PAGES * 4096
 const WAL_CHECKPOINT_INTERVAL_MS = 10 * 60_000
 const WAL_CHECKPOINT_COMMITS = 20
 
-function checkpointWal(db, { truncate = false, closing = false, truncateAtPages = WAL_TRUNCATE_PAGES } = {}) {
+function checkpointWal(db, { truncate = false, closing = false, truncateAtPages = WAL_TRUNCATE_PAGES, walPath } = {}) {
   if (db === undefined || db === null) return undefined
   try {
     if (closing) {
@@ -50,7 +52,15 @@ function checkpointWal(db, { truncate = false, closing = false, truncateAtPages 
       }
     }
     const passive = db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get()
-    const shouldTruncate = truncate || (passive?.busy === 0 && Number(passive?.log ?? 0) >= truncateAtPages)
+    const walOversized = () => {
+      if (typeof walPath !== 'string' || walPath === '') return false
+      try {
+        return statSync(walPath).size >= truncateAtPages * 4096
+      } catch {
+        return false
+      }
+    }
+    const shouldTruncate = truncate || (passive?.busy === 0 && (Number(passive?.log ?? 0) >= truncateAtPages || walOversized()))
     if (!shouldTruncate) return passive
     try {
       db.exec('PRAGMA busy_timeout = 0')
@@ -376,13 +386,13 @@ export function install(rt) {
     checkpointWal(index.db, { closing: true })
     try { index.db.close() } catch {}
   }
-  function maybeCheckpoint(index, { force = false } = {}) {
+  function maybeCheckpoint(index, { force = false, truncate = false } = {}) {
     if (disposed || index === undefined || index === null || index !== chatIndex) return undefined
     const now = Date.now()
     if (!force && commitsSinceCheckpoint < WAL_CHECKPOINT_COMMITS && now - lastCheckpointAt < WAL_CHECKPOINT_INTERVAL_MS) return undefined
     commitsSinceCheckpoint = 0
     lastCheckpointAt = now
-    return checkpointWal(index.db)
+    return checkpointWal(index.db, { truncate, walPath: `${indexPath}-wal` })
   }
 
   function createIndex(db) {
@@ -393,6 +403,7 @@ export function install(rt) {
       // chat-index.sqlite is a rebuildable FTS5 index derived from Session logs.
       db.exec('PRAGMA synchronous = NORMAL')
       db.exec(`PRAGMA wal_autocheckpoint = ${WAL_AUTOCHECKPOINT_PAGES}`)
+      db.exec(`PRAGMA journal_size_limit = ${WAL_JOURNAL_SIZE_LIMIT}`)
       if (db.prepare('PRAGMA user_version').get().user_version !== INDEX_VERSION) {
         // Acquire a write lock before checking/migrating schema so Desktop and Web
         // sharing the same chat-index.sqlite cannot race on DROP/CREATE DDL.
@@ -454,7 +465,7 @@ export function install(rt) {
       const insertToolOutput = db.prepare('INSERT OR IGNORE INTO tool_outputs (call_id, session, seq, time, name, ok, args, files, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       const insertToolLine = db.prepare('INSERT INTO tool_lines (rowid, name, args, files, text, session, seq, call_id, time, ok) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       const deleteSessionToolLines = db.prepare("INSERT INTO tool_lines (tool_lines, rowid, name, args, files, text, session, seq, call_id, time, ok) SELECT 'delete', id, name, args, files, text, session, seq, call_id, time, ok FROM tool_outputs WHERE session = ?")
-      checkpointWal(db)
+      checkpointWal(db, { walPath: `${indexPath}-wal` })
       lastCheckpointAt = Date.now()
       return {
         db,
@@ -495,7 +506,7 @@ export function install(rt) {
   }
   ctx.effect(() => {
     const timer = setInterval(() => {
-      if (!disposed && chatIndex !== undefined && chatIndex !== null) maybeCheckpoint(chatIndex, { force: true })
+      if (!disposed && chatIndex !== undefined && chatIndex !== null) maybeCheckpoint(chatIndex, { force: true, truncate: true })
     }, WAL_CHECKPOINT_INTERVAL_MS)
     timer.unref?.()
     return () => {
@@ -1534,7 +1545,7 @@ export function install(rt) {
     }
   }
 
-  const checkpointChatIndex = opts => (disposed || !chatIndex ? undefined : checkpointWal(chatIndex.db, opts))
+  const checkpointChatIndex = opts => (disposed || !chatIndex ? undefined : checkpointWal(chatIndex.db, { walPath: `${indexPath}-wal`, ...opts }))
 
   Object.assign(rt, {
     eventsBackwards,

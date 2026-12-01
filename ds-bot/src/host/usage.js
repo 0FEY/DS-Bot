@@ -11,6 +11,7 @@
 // any Session forked or spawned under them), to a group chat's own Session, or to the
 // rest of DSH ("other").
 import { randomUUID } from 'node:crypto'
+import { statSync } from 'node:fs'
 import { mkdir, unlink } from 'node:fs/promises'
 import { availableParallelism, cpus } from 'node:os'
 import { join } from 'node:path'
@@ -38,10 +39,11 @@ const SLOT_MS = 15 * 60_000
 const WAL_BUSY_TIMEOUT_MS = 5000
 const WAL_AUTOCHECKPOINT_PAGES = 250
 const WAL_TRUNCATE_PAGES = 250
+const WAL_JOURNAL_SIZE_LIMIT = WAL_TRUNCATE_PAGES * 4096
 const WAL_CHECKPOINT_INTERVAL_MS = 10 * 60_000
 const WAL_CHECKPOINT_WRITES = 50
 
-function checkpointWal(db, { truncate = false, closing = false, truncateAtPages = WAL_TRUNCATE_PAGES } = {}) {
+function checkpointWal(db, { truncate = false, closing = false, truncateAtPages = WAL_TRUNCATE_PAGES, walPath } = {}) {
   if (db === undefined || db === null) return undefined
   try {
     if (closing) {
@@ -57,7 +59,15 @@ function checkpointWal(db, { truncate = false, closing = false, truncateAtPages 
       }
     }
     const passive = db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get()
-    const shouldTruncate = truncate || (passive?.busy === 0 && Number(passive?.log ?? 0) >= truncateAtPages)
+    const walOversized = () => {
+      if (typeof walPath !== 'string' || walPath === '') return false
+      try {
+        return statSync(walPath).size >= truncateAtPages * 4096
+      } catch {
+        return false
+      }
+    }
+    const shouldTruncate = truncate || (passive?.busy === 0 && (Number(passive?.log ?? 0) >= truncateAtPages || walOversized()))
     if (!shouldTruncate) return passive
     try {
       db.exec('PRAGMA busy_timeout = 0')
@@ -266,6 +276,7 @@ export function sqliteLedger(DatabaseSync, path) {
     // calls (plus deleted Bot names) cannot be fully rebuilt from Session logs.
     db.exec('PRAGMA synchronous = FULL')
     db.exec(`PRAGMA wal_autocheckpoint = ${WAL_AUTOCHECKPOINT_PAGES}`)
+    db.exec(`PRAGMA journal_size_limit = ${WAL_JOURNAL_SIZE_LIMIT}`)
     const version = db.prepare('PRAGMA user_version').get().user_version
     const hasRevisionColumn = () => db.prepare('PRAGMA table_info(marks)').all().some(col => col.name === 'revision')
     if (version !== LEDGER_VERSION || !hasRevisionColumn()) {
@@ -338,7 +349,8 @@ export function sqliteLedger(DatabaseSync, path) {
     const grouped = db.prepare('SELECT session, provider, model, kind, slot, input, cache_read AS cacheRead, cache_write AS cacheWrite, output, calls FROM call_slots ORDER BY session, provider, model, kind, slot')
     const insert = (row, live) => put.run(row.key, row.session, row.time, row.provider, row.model, row.kind, live ? 1 : 0, row.input, row.cacheRead, row.cacheWrite, row.output, callCount(row.calls))
     const decodeMark = row => ({ through: row.through, fold: JSON.parse(row.fold), sealed: row.sealed === 1, listed: row.listed ?? null, revision: row.revision ?? null })
-    checkpointWal(db)
+    const walPath = `${path}-wal`
+    checkpointWal(db, { walPath })
     return {
       mark(session) {
         const row = getMark.get(session)
@@ -403,7 +415,7 @@ export function sqliteLedger(DatabaseSync, path) {
       kinds: () => new Map(allKinds.all().map(row => [row.session, row.kind])),
       setKind: (session, kind) => putKind.run(session, kind),
       groups: () => grouped.all().map(row => ({ ...row, slot: Number(row.slot) })),
-      checkpoint: opts => checkpointWal(db, opts),
+      checkpoint: opts => checkpointWal(db, { walPath, ...opts }),
       close: () => {
         checkpointWal(db, { closing: true })
         db.close()
@@ -533,7 +545,7 @@ export function install(rt) {
   }
   ctx.effect(() => {
     const timer = setInterval(() => {
-      if (!disposed && scanning === undefined && ledger !== undefined) ledger.checkpoint?.()
+      if (!disposed && scanning === undefined && ledger !== undefined) ledger.checkpoint?.({ truncate: true })
     }, WAL_CHECKPOINT_INTERVAL_MS)
     timer.unref?.()
     return () => {
@@ -1094,7 +1106,7 @@ export function install(rt) {
           cut > 0 ? ' before the scan ran out of time' : '',
           failed.length > 0 ? `: ${failed.map(([sessionId]) => sessionId).join(', ')} (first error: ${failed[0][1]})` : '')
       }
-      book.checkpoint?.()
+      book.checkpoint?.({ truncate: true })
     })().finally(() => {
       if (!disposed) scannedAt = Date.now()
       if (scanAbort === abort) scanAbort = undefined

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
@@ -776,7 +776,7 @@ test('pruneSnapshotsAsync() re-checks live sessions across async gaps and preser
   })
 
   try {
-    const pruning = rt.pruneMemorySnapshotsAsync()
+    const pruning = rt.pruneMemorySnapshots()
     await atReaddir.promise
     // Session becomes live after readdir() already saw its snapshot file.
     rt.state.bots.b1.tasks = [{ id: 't1', sessionId: 'new-live-session', status: 'running' }]
@@ -1223,7 +1223,7 @@ test('P2-1: pruneSnapshotsAsync() serializes per-sid unlink against concurrent s
   const rt = createRuntime(ctx, { home, memoryReview: false })
   await rt.load()
   // Wait for startup prune to finish before staging our controlled race.
-  await rt.pruneMemorySnapshotsAsync()
+  await rt.pruneMemorySnapshots()
   writeFileSync(seenFile, '2025-01-01T00:00:00.000Z')
 
   const atUnlink = Promise.withResolvers()
@@ -1240,7 +1240,7 @@ test('P2-1: pruneSnapshotsAsync() serializes per-sid unlink against concurrent s
 
   const preStep = ctx.listeners.get('agent/pre-step').find(listener => /memoryUpdate/.test(String(listener)))
   try {
-    const pruning = rt.pruneMemorySnapshotsAsync()
+    const pruning = rt.pruneMemorySnapshots()
     await atUnlink.promise
     // Session becomes live and triggers ownSnapshotAsync -> markSeenAsync while prune's unlink is paused.
     rt.state.bots.b1.tasks = [{ id: 't-seen', sessionId: targetSid, status: 'running' }]
@@ -1495,7 +1495,7 @@ test('Round 2 P2: pruneSnapshotsAsync() unlink race against re-activated session
 
   const rt = createRuntime(ctx, { home, memoryReview: false })
   await rt.load()
-  await rt.pruneMemorySnapshotsAsync()
+  await rt.pruneMemorySnapshots()
 
   // Stage a legacy frozen snapshot `.md` containing valid marks + OWN_HEADING.
   const legacySnapshot = [
@@ -1523,7 +1523,7 @@ test('Round 2 P2: pruneSnapshotsAsync() unlink race against re-activated session
   const preStep = ctx.listeners.get('agent/pre-step').find(listener => /memoryUpdate/.test(String(listener)))
   let stepResult
   try {
-    const pruning = rt.pruneMemorySnapshotsAsync()
+    const pruning = rt.pruneMemorySnapshots()
     await atUnlink.promise
     // Re-activate targetSid while pruneSnapshotsAsync is mid-unlink on its old `.md`.
     rt.state.bots.b1.tasks = [{ id: 't-md', sessionId: targetSid, status: 'running' }]
@@ -1547,4 +1547,361 @@ test('Round 2 P2: pruneSnapshotsAsync() unlink race against re-activated session
   assert.ok(ownSnap, 'expected fresh own-memory snapshot message after legacy .md was unlinked')
   assert.equal(ownSnap.source.pending, undefined)
   assert.match(ownSnap.content.map(part => part.text ?? '').join('\n'), /Primary chief fact/)
+})
+
+test('Review fix 1: ledger LINK_UNSUPPORTED fallback recovers stale locks and never drops legacy history on lock contention', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-ledger-nolink-'))
+  const ledgerDir = join(home, 'ledger')
+  mkdirSync(ledgerDir, { recursive: true })
+  const disposers = []
+  const warnings = []
+  const rt = {
+    home,
+    ctx: { effect: fn => { const d = fn(); if (typeof d === 'function') disposers.push(d) } },
+    readOnly: () => undefined,
+    warn: (...args) => warnings.push(args.join(' ')),
+  }
+  t.after(async () => {
+    await Promise.allSettled(disposers.splice(0).map(fn => fn()))
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+  installLedger(rt)
+
+  const legacyRows = [
+    { seq: 1, text: 'legacy-1' },
+    { seq: 2, text: 'legacy-2' },
+    { seq: 3, text: 'legacy-3' },
+  ]
+  rt.ledger.importer('group-', () => legacyRows.map(row => ({ ...row })))
+
+  const origLinkSync = fs.linkSync
+  fs.linkSync = () => {
+    throw Object.assign(new Error('hardlinks unsupported'), { code: 'ENOTSUP' })
+  }
+  syncBuiltinESMExports()
+  const restoreLinkAsync = patchFsp('link', () => async () => {
+    throw Object.assign(new Error('hardlinks unsupported'), { code: 'ENOTSUP' })
+  })
+  t.after(() => {
+    fs.linkSync = origLinkSync
+    syncBuiltinESMExports()
+    restoreLinkAsync()
+  })
+
+  // 1A) Dead-PID orphan `.import.lock` is recovered immediately without losing legacy history.
+  const orphanTarget = join(ledgerDir, bookFile('group-orphan'))
+  const orphanLock = `${orphanTarget}.import.lock`
+  writeFileSync(orphanLock, JSON.stringify({ pid: 999_999_999, host: hostname(), time: Date.now(), token: 'test-dead-pid' }))
+  assert.deepEqual(rt.ledger.records('group-orphan').map(r => r.seq), [1, 2, 3])
+  rt.ledger.append('group-orphan', { seq: 4, text: 'new-4' })
+  await rt.ledger.flush('group-orphan')
+  assert.equal(existsSync(orphanLock), false, 'stale dead-pid lock must be cleaned up')
+  const orphanDisk = readFileSync(orphanTarget, 'utf8').trim().split('\n').map(line => JSON.parse(line).seq)
+  assert.deepEqual(orphanDisk, [1, 2, 3, 4])
+
+  // 1B) Stale empty legacy `.import.lock` (older than 30s) is recovered cleanly by openAsync().
+  const emptyTarget = join(ledgerDir, bookFile('group-empty-lock'))
+  const emptyLock = `${emptyTarget}.import.lock`
+  writeFileSync(emptyLock, '')
+  const staleAt = new Date(Date.now() - 60_000)
+  utimesSync(emptyLock, staleAt, staleAt)
+  const emptyEntry = await rt.ledger.openAsync('group-empty-lock')
+  assert.deepEqual(emptyEntry.records.map(r => r.seq), [1, 2, 3])
+  assert.equal(existsSync(emptyLock), false, 'stale empty lock must be cleaned up')
+  const emptyDisk = readFileSync(emptyTarget, 'utf8').trim().split('\n').map(line => JSON.parse(line).seq)
+  assert.deepEqual(emptyDisk, [1, 2, 3])
+
+  // 1C) Same-process openAsync() holding `.import.lock` racing with sync records() + append() preserves all history.
+  const raceTarget = join(ledgerDir, bookFile('group-race'))
+  const raceLock = `${raceTarget}.import.lock`
+  const atStat = Promise.withResolvers()
+  const resumeStat = Promise.withResolvers()
+  let paused = false
+  const restoreStat = patchFsp('stat', original => async (path, ...args) => {
+    if (String(path) === raceTarget && existsSync(raceLock) && !paused) {
+      paused = true
+      atStat.resolve()
+      await resumeStat.promise
+    }
+    return original(path, ...args)
+  })
+  try {
+    const opening = rt.ledger.openAsync('group-race')
+    await atStat.promise
+    assert.equal(existsSync(raceLock), true)
+    assert.equal(existsSync(raceTarget), false)
+
+    // Concurrent sync read while openAsync holds lock must return legacy records, never [].
+    assert.deepEqual(rt.ledger.records('group-race').map(r => r.seq), [1, 2, 3])
+
+    // Concurrent append while openAsync holds lock must preserve legacy records + new message.
+    rt.ledger.append('group-race', { seq: 4, text: 'after-race-4' })
+    resumeStat.resolve()
+    const opened = await opening
+    await rt.ledger.flush('group-race')
+    assert.deepEqual(opened.records.map(r => r.seq), [1, 2, 3, 4])
+  } finally {
+    resumeStat.resolve()
+    restoreStat()
+  }
+  assert.equal(existsSync(raceLock), false, 'race lock must be cleaned up')
+  const raceDisk = readFileSync(raceTarget, 'utf8').trim().split('\n').map(line => JSON.parse(line).seq)
+  assert.deepEqual(raceDisk, [1, 2, 3, 4], 'disk ledger must retain legacy 1..3 plus appended 4')
+
+  // 1D) Live foreign `.import.lock` (live pid, fresh timestamp): sync read keeps legacy records
+  // without caching an empty writable entry, and append() refuses to create a history-less ledger.
+  const contendedTarget = join(ledgerDir, bookFile('group-contended'))
+  const contendedLock = `${contendedTarget}.import.lock`
+  writeFileSync(contendedLock, JSON.stringify({ pid: process.ppid, host: hostname(), time: Date.now(), token: 'test-foreign-lock' }))
+  assert.deepEqual(rt.ledger.records('group-contended').map(r => r.seq), [1, 2, 3])
+  rt.ledger.append('group-contended', { seq: 4, text: 'blocked-4' })
+  await assert.rejects(() => rt.ledger.written('group-contended'), error => error?.code === 'EBUSY')
+  assert.equal(existsSync(contendedTarget), false, 'contended append must NOT create a history-less ledger file')
+
+  // Once the foreign lock clears, subsequent append imports legacy 1..3 and persists 1..4 cleanly.
+  rmSync(contendedLock, { force: true })
+  rt.ledger.append('group-contended', { seq: 4, text: 'after-clear-4' })
+  await rt.ledger.flush('group-contended')
+  const contendedDisk = readFileSync(contendedTarget, 'utf8').trim().split('\n').map(line => JSON.parse(line).seq)
+  assert.deepEqual(contendedDisk, [1, 2, 3, 4])
+})
+
+test('Review fix 2: SQLite sets journal_size_limit, shrinks oversized WAL after large+small tx, and close() stays non-blocking under SQLITE_BUSY', async (t) => {
+  // 2A) usage.sqlite: journal_size_limit + large tx followed by small tx + close() under SQLITE_BUSY
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-wal-shrink-usage-'))
+    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+    const dbPath = join(home, 'usage.sqlite')
+    const walPath = `${dbPath}-wal`
+    const executedPragmas = []
+    class TrackingDatabaseSync extends DatabaseSync {
+      exec(sql) {
+        if (typeof sql === 'string' && sql.trim().toUpperCase().startsWith('PRAGMA ')) {
+          executedPragmas.push(sql.trim())
+        }
+        return super.exec(sql)
+      }
+    }
+    const ledger = sqliteLedger(TrackingDatabaseSync, dbPath)
+    assert.ok(
+      executedPragmas.includes('PRAGMA journal_size_limit = 1024000'),
+      `expected PRAGMA journal_size_limit = 1024000, got: ${executedPragmas.join('; ')}`,
+    )
+
+    // Large transaction (> 250 pages -> triggers wal_autocheckpoint) followed by a tiny write
+    // that resets active WAL frames well below 250.
+    const bigRows = Array.from({ length: 6000 }, (_, i) => ({
+      key: `big-${i}`,
+      session: `s-${i % 8}`,
+      time: (i + 1) * 1000,
+      provider: 'deepseek',
+      model: `model-payload-${'x'.repeat(200)}`,
+      kind: 'turn',
+      input: 1000 + i,
+      cacheRead: 500,
+      cacheWrite: 0,
+      output: 100,
+      calls: 1,
+    }))
+    ledger.commit('s-big', { rows: bigRows, reset: false, mark: { through: 6000, fold: {}, sealed: false } })
+    ledger.add({ key: 'tiny-after-big', session: 's-0', time: 9_999_000, provider: 'deepseek', model: 'v4', kind: 'memory', input: 10, cacheRead: 0, cacheWrite: 0, output: 5, calls: 1 })
+
+    // Even a default checkpoint() (without truncate: true) must keep WAL bounded <= 1 MiB,
+    // and explicit truncate maintenance shrinks it all the way to 0 bytes.
+    ledger.checkpoint()
+    const sizeAfterPassive = existsSync(walPath) ? statSync(walPath).size : 0
+    assert.ok(sizeAfterPassive <= 1_024_000, `expected WAL <= 1 MiB after large+small tx, got ${sizeAfterPassive}`)
+    const truncRes = ledger.checkpoint({ truncate: true })
+    assert.equal(truncRes?.busy, 0)
+    assert.equal(existsSync(walPath) ? statSync(walPath).size : 0, 0)
+
+    // Write another row and hold a concurrent read transaction while calling close():
+    // close() must fall back to PASSIVE without blocking or throwing, preserving all rows.
+    ledger.add({ key: 'before-busy-close', session: 's-0', time: 9_999_500, provider: 'deepseek', model: 'v4', kind: 'memory', input: 77, cacheRead: 0, cacheWrite: 0, output: 3, calls: 1 })
+    const reader = new DatabaseSync(dbPath)
+    reader.exec('BEGIN')
+    assert.equal(reader.prepare('SELECT count(*) AS n FROM calls').get().n, 6002)
+    const tClose = performance.now()
+    ledger.close()
+    assert.ok(performance.now() - tClose < 1000, 'usage ledger.close() under SQLITE_BUSY must not block')
+    reader.exec('COMMIT')
+    reader.close()
+
+    const verify = new DatabaseSync(dbPath)
+    try {
+      assert.equal(verify.prepare('SELECT count(*) AS n FROM calls').get().n, 6002)
+      assert.equal(verify.prepare("SELECT input FROM calls WHERE key = 'before-busy-close'").get()?.input, 77)
+    } finally {
+      verify.close()
+    }
+  }
+
+  // 2B) chat-index.sqlite: dispose/close under SQLITE_BUSY stays non-blocking and preserves all rows
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-wal-busy-close-chat-'))
+    const events = Array.from({ length: 120 }, (_, seq) => ({ seq, time: seq + 1, text: `busy close row ${seq}` }))
+    const disposers = []
+    const rt = {
+      home,
+      ctx: {
+        effect: fn => { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+        sessionController: { page: async () => ({ records: events.map(event => ({ event })), hasMore: false }) },
+      },
+      partsOf: () => [{ sessionId: 's-busy', number: 1, startedAt: 0 }],
+      historyEntry: event => ({ text: event.text, who: 'user', keepAnswers: true }),
+      clock: time => String(time),
+      warn: (...args) => assert.fail(`unexpected warn: ${args.join(' ')}`),
+    }
+    t.after(async () => {
+      await Promise.allSettled(disposers.splice(0).map(fn => fn()))
+      rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+    })
+    installChatIndex(rt)
+    assert.equal((await rt.latestOwnChat('b1', { limit: 5 })).length, 5)
+
+    const dbPath = join(home, 'chat-index.sqlite')
+    const reader = new DatabaseSync(dbPath)
+    reader.exec('BEGIN')
+    assert.equal(reader.prepare('SELECT count(*) AS n FROM messages').get().n, 120)
+    const tClose = performance.now()
+    await Promise.all(disposers.splice(0).map(fn => fn()))
+    assert.ok(performance.now() - tClose < 1000, 'chat-index dispose under SQLITE_BUSY must not block')
+    reader.exec('COMMIT')
+    reader.close()
+
+    const verify = new DatabaseSync(dbPath)
+    try {
+      assert.equal(verify.prepare('SELECT count(*) AS n FROM messages').get().n, 120)
+    } finally {
+      verify.close()
+    }
+  }
+})
+
+test('Review fix 3: memory dispose waits for in-flight pruneMemorySnapshots and converges duplicate export alias', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-mem-dispose-prune-'))
+  seedLargeHome(home, { segmentCount: 0, topicCount: 0, orphanSnapshots: 0, ledgerBooks: 0 })
+  const snapshotsDir = join(home, 'memory', 'snapshots')
+  const orphanFile = join(snapshotsDir, 'orphan-dispose.md')
+  writeFileSync(orphanFile, 'orphan snapshot')
+
+  const ctx = fakeContext()
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+
+  const rt = createRuntime(ctx, { home, memoryReview: false })
+  assert.equal(typeof rt.pruneMemorySnapshots, 'function')
+  assert.equal(rt.pruneMemorySnapshotsAsync, undefined, 'duplicate pruneMemorySnapshotsAsync alias should be removed')
+  await rt.load()
+  // Wait for initial startup prune, then re-seed the orphan file for deterministic barrier testing.
+  await rt.pruneMemorySnapshots()
+  writeFileSync(orphanFile, 'orphan snapshot for dispose test')
+
+  const atUnlink = Promise.withResolvers()
+  const resumeUnlink = Promise.withResolvers()
+  let paused = false
+  const restoreUnlink = patchFsp('unlink', original => async (path, ...args) => {
+    if (String(path) === orphanFile && !paused) {
+      paused = true
+      atUnlink.resolve()
+      await resumeUnlink.promise
+    }
+    return original(path, ...args)
+  })
+
+  try {
+    const pruning = rt.pruneMemorySnapshots()
+    await atUnlink.promise
+    let disposed = false
+    const disposing = ctx.dispose().then(() => { disposed = true })
+    // Give microtasks/timers a chance to run: dispose MUST still be waiting for the in-flight unlink.
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(disposed, false, 'ctx.dispose() must wait for in-flight pruneMemorySnapshots()')
+
+    resumeUnlink.resolve()
+    await Promise.all([pruning, disposing])
+    assert.equal(disposed, true)
+  } finally {
+    resumeUnlink.resolve()
+    restoreUnlink()
+  }
+  assert.equal(existsSync(orphanFile), false)
+})
+
+test('Review fix 4: readSegmentNoteAsync returns note text across concurrent read-only refresh() without polluting new-epoch cache', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-store-ro-note-'))
+  const statePath = join(home, 'state.json')
+  mkdirSync(join(home, 'segment-notes'), { recursive: true })
+  const notePath = join(home, 'segment-notes', segmentNoteFile('seg-ro-refresh'))
+  writeFileSync(notePath, 'NOTE_V1')
+  writeFileSync(statePath, JSON.stringify({
+    version: 1,
+    revision: 1,
+    mainBotIds: ['b1'],
+    whaleStored: true,
+    localRoutesMoved: true,
+    bots: { b1: { id: 'b1', sessionId: 'b1-cur', name: 'Chief', capabilities: [], packs: [], segments: [] } },
+    rooms: {},
+  }))
+  // Hold state.lock with another live process so this store starts read-only.
+  writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, host: hostname(), token: 'other-writer', since: Date.now() }))
+
+  const disposers = []
+  const rt = {
+    ctx: { effect: fn => { const d = fn(); if (typeof d === 'function') disposers.push(d) } },
+    home,
+    statePath,
+    autoRoomName: () => 'Room',
+    retitleRoom: async () => {},
+    warn: () => {},
+  }
+  t.after(async () => {
+    await Promise.allSettled(disposers.splice(0).map(fn => fn()))
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+  installStore(rt)
+  await rt.load()
+  assert.notEqual(rt.readOnly(), undefined)
+
+  const atRead = Promise.withResolvers()
+  const resumeRead = Promise.withResolvers()
+  let paused = false
+  const restoreRead = patchFsp('readFile', original => async (path, ...args) => {
+    if (String(path) === notePath && !paused) {
+      paused = true
+      const data = await original(path, ...args)
+      atRead.resolve()
+      await resumeRead.promise
+      return data
+    }
+    return original(path, ...args)
+  })
+
+  try {
+    const readPromise = rt.readSegmentNoteAsync('seg-ro-refresh')
+    await atRead.promise
+
+    // External state update triggers read-only refresh() -> adopt() -> bumps lockEpoch.
+    writeFileSync(statePath, JSON.stringify({
+      version: 1,
+      revision: 2,
+      mainBotIds: ['b1'],
+      whaleStored: true,
+      localRoutesMoved: true,
+      bots: { b1: { id: 'b1', sessionId: 'b1-cur', name: 'Chief', capabilities: [], packs: [], segments: [{ sessionId: 'seg-ro-refresh', endedAt: 1, hasNote: true }] } },
+      rooms: {},
+      prefs: { refreshed: true },
+    }))
+    await rt.refresh()
+    assert.equal(rt.state.prefs.refreshed, true)
+
+    // Update the note on disk after adopt() so we can also verify the old-epoch read
+    // returns NOTE_V1 to its caller without caching NOTE_V1 into the new epoch's noteCache.
+    writeFileSync(notePath, 'NOTE_V2')
+    resumeRead.resolve()
+    assert.equal(await readPromise, 'NOTE_V1')
+    assert.equal(rt.readSegmentNote('seg-ro-refresh'), 'NOTE_V2')
+  } finally {
+    resumeRead.resolve()
+    restoreRead()
+  }
 })

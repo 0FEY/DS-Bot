@@ -12,8 +12,11 @@
 import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { appendFile, link, mkdir, open as openFile, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
+import { hostname } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { replaceFile } from './files.js'
+import { pidAlive } from './home-lock.js'
 import { searchTextFor } from './search-text.js'
 
 const SEARCH_MAX = 20
@@ -40,10 +43,103 @@ async function eachLimited(items, limit, work) {
 // Kernel-atomic non-overwriting file creation for first-time ledger book imports:
 // writes the complete book to a unique temp file, then hardlinks it into place so
 // neither sync `open()` nor async `openAsync()` can ever clobber an existing book
-// or an in-flight `append()`. Falls back to `flag: 'wx'` only on filesystems where
-// hardlinks are unsupported. Returns `true` if this call created `target`, or
-// `false` if `target` already existed (`EEXIST`).
+// or an in-flight `append()`. Falls back to a recoverable exclusive `.import.lock`
+// + atomic rename only on filesystems where hardlinks are unsupported.
+// Returns `'created'` if this call created `target`, `'exists'` if `target` already
+// exists on disk, or `'contended'` if another live importer currently holds the lock
+// while `target` does not yet exist.
 const LINK_UNSUPPORTED = new Set(['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM'])
+const IMPORT_LOCK_STALE_MS = 30_000
+const IMPORT_LOCK_ASYNC_RETRIES = 5
+const IMPORT_LOCK_RETRY_MS = 20
+// Tracks `.import.lock` tokens currently held by this process so a concurrent
+// sync `open()` racing with an in-flight `openAsync()` recognizes live ownership
+// rather than treating its own pid as a crashed process.
+/** @type {Map<string, Set<string>>} */
+const activeImportLocks = new Map()
+
+function trackImportLock(lock, token) {
+  let set = activeImportLocks.get(lock)
+  if (set === undefined) {
+    set = new Set()
+    activeImportLocks.set(lock, set)
+  }
+  set.add(token)
+}
+function untrackImportLock(lock, token) {
+  const set = activeImportLocks.get(lock)
+  if (set === undefined) return
+  set.delete(token)
+  if (set.size === 0) activeImportLocks.delete(lock)
+}
+function hasOtherActiveImportLock(lock, ownToken) {
+  const set = activeImportLocks.get(lock)
+  if (set === undefined) return false
+  for (const token of set) if (token !== ownToken) return true
+  return false
+}
+
+function classifyImportLock(lock, raw, mtimeMs, ownToken, now = Date.now()) {
+  const mtimeAge = Number.isFinite(mtimeMs) ? now - mtimeMs : Infinity
+  let holder = null
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    try {
+      const parsed = JSON.parse(raw)
+      if (parsed !== null && typeof parsed === 'object') holder = parsed
+    } catch { /* corrupt or partial */ }
+  }
+  if (holder === null) {
+    if (hasOtherActiveImportLock(lock, ownToken)) return 'live'
+    return mtimeAge >= IMPORT_LOCK_STALE_MS ? 'stale' : 'live'
+  }
+  if (typeof holder.token === 'string' && holder.token !== ownToken && activeImportLocks.get(lock)?.has(holder.token)) return 'live'
+  const holderTimeAge = Number.isFinite(holder.time) ? now - holder.time : -Infinity
+  const age = Math.max(mtimeAge, holderTimeAge)
+  if (holder.host === hostname()) {
+    if (holder.pid === process.pid) return 'stale'
+    if (!pidAlive(holder.pid)) return 'stale'
+    return age >= IMPORT_LOCK_STALE_MS ? 'stale' : 'live'
+  }
+  return age >= IMPORT_LOCK_STALE_MS ? 'stale' : 'live'
+}
+
+function tryClearStaleImportLockSync(lock, ownToken) {
+  let raw
+  let mtimeMs
+  try {
+    raw = readFileSync(lock, 'utf8')
+    mtimeMs = statSync(lock).mtimeMs
+  } catch (error) {
+    return error?.code === 'ENOENT'
+  }
+  if (classifyImportLock(lock, raw, mtimeMs, ownToken) !== 'stale') return false
+  try {
+    if (readFileSync(lock, 'utf8') !== raw) return false
+    unlinkSync(lock)
+    return true
+  } catch (error) {
+    return error?.code === 'ENOENT'
+  }
+}
+
+async function tryClearStaleImportLockAsync(lock, ownToken) {
+  let raw
+  let mtimeMs
+  try {
+    raw = await readFile(lock, 'utf8')
+    mtimeMs = (await stat(lock)).mtimeMs
+  } catch (error) {
+    return error?.code === 'ENOENT'
+  }
+  if (classifyImportLock(lock, raw, mtimeMs, ownToken) !== 'stale') return false
+  try {
+    if (await readFile(lock, 'utf8') !== raw) return false
+    await unlink(lock)
+    return true
+  } catch (error) {
+    return error?.code === 'ENOENT'
+  }
+}
 
 function createExclusiveSync(target, text) {
   const temp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
@@ -51,28 +147,43 @@ function createExclusiveSync(target, text) {
     writeFileSync(temp, text, 'utf8')
     try {
       linkSync(temp, target)
-      return true
+      return 'created'
     } catch (error) {
-      if (error?.code === 'EEXIST') return false
+      if (error?.code === 'EEXIST') return 'exists'
       if (!LINK_UNSUPPORTED.has(error?.code)) throw error
-      // On filesystems without hardlink support, serialize via an exclusive lock
-      // file and publish the already-written temp atomically via rename so readers
-      // never observe an empty or half-written target.
+      // On filesystems without hardlink support, serialize via a recoverable
+      // exclusive lock file and publish the already-written temp atomically via
+      // rename so readers never observe an empty or half-written target.
       const lock = `${target}.import.lock`
+      const token = randomUUID()
+      const lockBody = JSON.stringify({ pid: process.pid, host: hostname(), time: Date.now(), token })
       let locked = false
+      trackImportLock(lock, token)
       try {
-        writeFileSync(lock, '', { flag: 'wx' })
-        locked = true
-        if (existsSync(target)) return false
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            writeFileSync(lock, lockBody, { flag: 'wx' })
+            locked = true
+            break
+          } catch (wxError) {
+            if (wxError?.code !== 'EEXIST') throw wxError
+            if (existsSync(target)) return 'exists'
+            if (!tryClearStaleImportLockSync(lock, token)) {
+              return existsSync(target) ? 'exists' : 'contended'
+            }
+          }
+        }
+        if (!locked) return existsSync(target) ? 'exists' : 'contended'
+        if (existsSync(target)) return 'exists'
         renameSync(temp, target)
-        return true
-      } catch (wxError) {
-        if (wxError?.code === 'EEXIST') return false
-        throw wxError
+        return 'created'
       } finally {
         if (locked) {
-          try { unlinkSync(lock) } catch {}
+          try {
+            if (readFileSync(lock, 'utf8') === lockBody) unlinkSync(lock)
+          } catch {}
         }
+        untrackImportLock(lock, token)
       }
     }
   } finally {
@@ -87,30 +198,52 @@ async function createExclusiveAsync(target, text, check = () => {}) {
     check()
     try {
       await link(temp, target)
-      return true
+      return 'created'
     } catch (error) {
-      if (error?.code === 'EEXIST') return false
+      if (error?.code === 'EEXIST') return 'exists'
       if (!LINK_UNSUPPORTED.has(error?.code)) throw error
       check()
       const lock = `${target}.import.lock`
-      let locked = false
-      try {
-        await writeFile(lock, '', { flag: 'wx' })
-        locked = true
-        check()
+      const token = randomUUID()
+      const lockBody = JSON.stringify({ pid: process.pid, host: hostname(), time: Date.now(), token })
+      const targetExists = async () => {
         try {
           await stat(target)
-          return false
+          return true
         } catch (statError) {
-          if (statError?.code !== 'ENOENT') throw statError
+          if (statError?.code === 'ENOENT') return false
+          throw statError
         }
-        await replaceFile(temp, target)
-        return true
-      } catch (wxError) {
-        if (wxError?.code === 'EEXIST') return false
-        throw wxError
+      }
+      let locked = false
+      trackImportLock(lock, token)
+      try {
+        for (let attempt = 0; attempt < IMPORT_LOCK_ASYNC_RETRIES; attempt += 1) {
+          check()
+          try {
+            await writeFile(lock, lockBody, { flag: 'wx' })
+            locked = true
+            break
+          } catch (wxError) {
+            if (wxError?.code !== 'EEXIST') throw wxError
+            if (await targetExists()) return 'exists'
+            if (await tryClearStaleImportLockAsync(lock, token)) continue
+            if (attempt + 1 < IMPORT_LOCK_ASYNC_RETRIES) {
+              await delay(IMPORT_LOCK_RETRY_MS * (attempt + 1))
+            }
+          }
+        }
+        if (!locked) return (await targetExists()) ? 'exists' : 'contended'
+        check()
+        if (await targetExists()) return 'exists'
+        await replaceFile(temp, target, check)
+        return 'created'
       } finally {
-        if (locked) await unlink(lock).catch(() => {})
+        if (locked) {
+          const current = await readFile(lock, 'utf8').catch(() => '')
+          if (current === lockBody) await unlink(lock).catch(() => {})
+        }
+        untrackImportLock(lock, token)
       }
     }
   } finally {
@@ -303,42 +436,54 @@ export function install(rt) {
       if (fd !== undefined) try { closeSync(fd) } catch {}
     }
     let records = text === undefined ? [] : parseBook(text)
+    let pendingImport
+    let skipCache = false
     if (text === undefined) {
       const prefix = book.slice(0, book.indexOf('-') + 1)
       const imported = importers.get(prefix)?.(book)
       if (imported !== undefined && imported.length > 0) {
         records = imported
         if (canWrite) {
+          const payload = records.map(record => `${JSON.stringify(record)}\n`).join('')
+          let outcome = 'failed'
           try {
             mkdirSync(dir, { recursive: true })
-            const payload = records.map(record => `${JSON.stringify(record)}\n`).join('')
-            if (createExclusiveSync(pathOf(book), payload)) {
-              const writtenStat = statOf(book)
-              size = writtenStat?.size ?? -1
-              ino = writtenStat?.ino ?? 0
-              dev = writtenStat?.dev ?? 0
-            } else {
-              // Another path created the book concurrently; discard temp import and
-              // read the canonical on-disk book file instead.
-              let rereadFd
-              try {
-                rereadFd = openSync(pathOf(book), 'r')
-                const rereadStat = fstatSync(rereadFd)
-                ino = rereadStat.ino
-                dev = rereadStat.dev
-                buf = readFileSync(rereadFd)
-                size = buf.length
-                text = buf.toString('utf8')
-                records = parseBook(text)
-              } catch (rereadError) {
-                if (rereadError?.code !== 'ENOENT') rt.warn('ds-bot: ledger %s could not be read: %s', book, rereadError?.message ?? rereadError)
-                records = []
-              } finally {
-                if (rereadFd !== undefined) try { closeSync(rereadFd) } catch {}
-              }
-            }
+            outcome = createExclusiveSync(pathOf(book), payload)
           } catch (error) {
             rt.warn('ds-bot: ledger %s could not be started from earlier messages: %s', book, error?.message ?? error)
+          }
+          if (outcome === 'created') {
+            const writtenStat = statOf(book)
+            size = writtenStat?.size ?? -1
+            ino = writtenStat?.ino ?? 0
+            dev = writtenStat?.dev ?? 0
+          } else if (outcome === 'exists') {
+            // Another path created the book concurrently; discard temp import and
+            // read the canonical on-disk book file instead.
+            let rereadFd
+            try {
+              rereadFd = openSync(pathOf(book), 'r')
+              const rereadStat = fstatSync(rereadFd)
+              ino = rereadStat.ino
+              dev = rereadStat.dev
+              buf = readFileSync(rereadFd)
+              size = buf.length
+              text = buf.toString('utf8')
+              records = parseBook(text)
+            } catch (rereadError) {
+              if (rereadError?.code !== 'ENOENT') rt.warn('ds-bot: ledger %s could not be read: %s', book, rereadError?.message ?? rereadError)
+              // Never overwrite awaiting legacy history with [] or cache an empty writable entry.
+              pendingImport = payload
+              skipCache = true
+            } finally {
+              if (rereadFd !== undefined) try { closeSync(rereadFd) } catch {}
+            }
+          } else {
+            // Lock contention or failed write while target is still missing: keep the
+            // imported records in memory for this call without caching an unpersisted
+            // writable entry, and require writers to publish the import before appending.
+            pendingImport = payload
+            skipCache = true
           }
         }
       }
@@ -354,8 +499,9 @@ export function install(rt) {
       dev,
       readOnly: !canWrite,
       torn: buf !== undefined && buf.length > 0 && buf[buf.length - 1] !== 0x0a,
+      ...(pendingImport === undefined ? {} : { pendingImport }),
     }
-    setBook(book, entry)
+    if (!skipCache) setBook(book, entry)
     return entry
   }
 
@@ -564,8 +710,8 @@ export function install(rt) {
               }
               guard()
               try {
-                const created = await createExclusiveAsync(pathOf(book), payload, guard)
-                if (!created) {
+                const outcome = await createExclusiveAsync(pathOf(book), payload, guard)
+                if (outcome !== 'created') {
                   importAborted = true
                   return
                 }
@@ -582,6 +728,7 @@ export function install(rt) {
               dev = writtenStat?.dev ?? 0
             })
             const current = importRun.catch((error) => {
+              importAborted = true
               rt.warn('ds-bot: ledger %s could not be started from earlier messages: %s', book, error?.message ?? error)
             }).finally(() => {
               if (writing.get(book) === current) {
@@ -657,6 +804,9 @@ export function install(rt) {
   // Appends a record: in memory at once, on disk in order.
   function append(book, record) {
     const entry = open(book)
+    if (entry.pendingImport !== undefined && books.get(book) !== entry && writes()) {
+      setBook(book, entry)
+    }
     entry.records.push(record)
     const merging = activeMerges.get(book)
     if (merging !== undefined) {
@@ -667,6 +817,25 @@ export function install(rt) {
     if (!writes()) return record
     let addedBytes = 0
     const run = (writing.get(book) ?? Promise.resolve()).then(async () => {
+      if (entry.pendingImport !== undefined) {
+        await mkdir(dir, { recursive: true })
+        const outcome = await createExclusiveAsync(pathOf(book), entry.pendingImport)
+        if (outcome === 'contended') {
+          const err = new Error(`ds-bot: ledger ${book} import is still in progress`)
+          err.code = 'EBUSY'
+          throw err
+        }
+        const st = await statOfAsync(book)
+        if (st !== undefined) {
+          const delta = st.size - entry.bytes
+          entry.size = st.size
+          entry.bytes = st.size
+          entry.ino = st.ino
+          entry.dev = st.dev
+          if (books.get(book) === entry) totalBytes += delta
+        }
+        entry.pendingImport = undefined
+      }
       // Construct the line inside the serialized queue so if a prior write failed
       // and set `entry.torn = true`, this write prepends `\n` instead of fusing lines.
       const line = `${entry.torn ? '\n' : ''}${JSON.stringify(record)}\n`
@@ -697,6 +866,10 @@ export function install(rt) {
     }).finally(() => {
       if (writing.get(book) === current) {
         writing.delete(book)
+        if (entry.pendingImport !== undefined && books.get(book) === entry) {
+          books.delete(book)
+          totalBytes -= entry.bytes
+        }
         evict()
       }
       if (lastWrite.get(book) === run) lastWrite.delete(book)
@@ -716,6 +889,9 @@ export function install(rt) {
   // Prepends earlier records before what the book already holds, once, oldest first.
   function prepend(book, records) {
     const entry = open(book)
+    if (entry.pendingImport !== undefined && books.get(book) !== entry && writes()) {
+      setBook(book, entry)
+    }
     const added = []
     const seen = new Set()
     for (const record of records) {
@@ -736,6 +912,16 @@ export function install(rt) {
     let wasTorn = false
     let deltaBytes = 0
     const run = (writing.get(book) ?? Promise.resolve()).then(async () => {
+      if (entry.pendingImport !== undefined) {
+        await mkdir(dir, { recursive: true })
+        const outcome = await createExclusiveAsync(pathOf(book), entry.pendingImport)
+        if (outcome === 'contended') {
+          const err = new Error(`ds-bot: ledger ${book} import is still in progress`)
+          err.code = 'EBUSY'
+          throw err
+        }
+        entry.pendingImport = undefined
+      }
       wasTorn = entry.torn
       const snapshot = entry.records.filter(record => included.has(record)).map(record => `${JSON.stringify(record)}\n`).join('')
       entry.torn = false
@@ -764,6 +950,10 @@ export function install(rt) {
     }).finally(() => {
       if (writing.get(book) === current) {
         writing.delete(book)
+        if (entry.pendingImport !== undefined && books.get(book) === entry) {
+          books.delete(book)
+          totalBytes -= entry.bytes
+        }
         evict()
       }
       if (lastWrite.get(book) === run) lastWrite.delete(book)

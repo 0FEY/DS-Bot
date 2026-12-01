@@ -1033,17 +1033,29 @@ export function install(rt) {
   // A change that was interrupted is finished when the host starts, and orphaned
   // snapshots from settled tasks or retired segments are pruned once loaded.
   let snapshotPruneStopped = false
+  /** @type {Set<Promise<unknown>>} */
+  const activePrunes = new Set()
+  // Per-session-stem serialization for snapshot `.md` / `.seen` disk mutations so
+  // `pruneSnapshotsAsync()` never unlinks a snapshot concurrently being written or activated.
+  /** @type {Map<string, Promise<unknown>>} */
+  const snapshotOps = new Map()
   const pruneInBackground = () => pruneSnapshotsAsync().catch(error => rt.warn('ds-bot: memory snapshot cleanup failed: %s', error))
   ctx.effect(() => {
     void rt.load().then(async () => {
+      if (snapshotPruneStopped) return
       await recover()
+      if (snapshotPruneStopped) return
       await pruneInBackground()
     }).catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
     const timer = setInterval(() => void pruneInBackground(), SNAPSHOT_PRUNE_MS)
     timer.unref?.()
-    return () => {
+    return async () => {
       snapshotPruneStopped = true
       clearInterval(timer)
+      await Promise.allSettled([...activePrunes, ...snapshotOps.values()])
+      if (activePrunes.size > 0 || snapshotOps.size > 0) {
+        await Promise.allSettled([...activePrunes, ...snapshotOps.values()])
+      }
     }
   }, 'ds-bot: memory recovery')
 
@@ -1676,10 +1688,6 @@ export function install(rt) {
   const seenAtIds = new Map()
   /** @type {Map<string, {time: string, ids: Set<string>}>} */
   const groupSeen = new Map()
-  // Per-session-stem serialization for snapshot `.md` / `.seen` disk mutations so
-  // `pruneSnapshotsAsync()` never unlinks a snapshot concurrently being written or activated.
-  /** @type {Map<string, Promise<unknown>>} */
-  const snapshotOps = new Map()
   /** @type {Map<string, number>} */
   const activeSnapshotWrites = new Map()
   const queueSnapshotOp = (stem, run) => {
@@ -1930,45 +1938,51 @@ export function install(rt) {
       }
     }
   }
-  async function pruneSnapshotsAsync() {
-    if (!canPruneSnapshots()) return 0
-    const dir = join(root, 'snapshots')
-    const entries = await readdir(dir).catch(() => [])
-    if (!canPruneSnapshots()) return 0
-    const stemOf = name => name.endsWith('.md') ? name.slice(0, -3) : name.slice(0, -5)
-    let active = collectLiveSnapshotIds()
-    const candidates = entries.filter(name => (name.endsWith('.md') || name.endsWith('.seen')) && !active.live.has(stemOf(name)))
-    let removed = 0
-    for (let offset = 0; offset < candidates.length; offset += SNAPSHOT_PRUNE_BATCH) {
-      if (offset > 0) {
-        await yieldToLoop()
-        if (!canPruneSnapshots()) return removed
-        active = collectLiveSnapshotIds()
-      }
-      const batch = candidates.slice(offset, offset + SNAPSHOT_PRUNE_BATCH)
-      await mapLimited(batch, MEMORY_IO_CONCURRENCY, async (name) => {
-        if (!canPruneSnapshots()) return
-        const stem = stemOf(name)
-        if (active.live.has(stem) || activeSnapshotWrites.has(stem)) return
-        // Serialize unlink per session stem and re-check active snapshot writes + live
-        // sessions inside the lock so a concurrent activation or snapshot write can never
-        // be unlinked by an in-flight prune.
-        await queueSnapshotOp(stem, async () => {
+  function pruneSnapshotsAsync() {
+    if (!canPruneSnapshots()) return Promise.resolve(0)
+    const run = (async () => {
+      const dir = join(root, 'snapshots')
+      const entries = await readdir(dir).catch(() => [])
+      if (!canPruneSnapshots()) return 0
+      const stemOf = name => name.endsWith('.md') ? name.slice(0, -3) : name.slice(0, -5)
+      let active = collectLiveSnapshotIds()
+      const candidates = entries.filter(name => (name.endsWith('.md') || name.endsWith('.seen')) && !active.live.has(stemOf(name)))
+      let removed = 0
+      for (let offset = 0; offset < candidates.length; offset += SNAPSHOT_PRUNE_BATCH) {
+        if (offset > 0) {
+          await yieldToLoop()
+          if (!canPruneSnapshots()) return removed
+          active = collectLiveSnapshotIds()
+        }
+        const batch = candidates.slice(offset, offset + SNAPSHOT_PRUNE_BATCH)
+        await mapLimited(batch, MEMORY_IO_CONCURRENCY, async (name) => {
           if (!canPruneSnapshots()) return
-          if (activeSnapshotWrites.has(stem) || collectLiveSnapshotIds().live.has(stem)) return
-          try {
-            await unlink(join(dir, name))
-            removed += 1
-          } catch { /* already gone */ }
+          const stem = stemOf(name)
+          if (active.live.has(stem) || activeSnapshotWrites.has(stem)) return
+          // Serialize unlink per session stem and re-check active snapshot writes + live
+          // sessions inside the lock so a concurrent activation or snapshot write can never
+          // be unlinked by an in-flight prune.
+          await queueSnapshotOp(stem, async () => {
+            if (!canPruneSnapshots()) return
+            if (activeSnapshotWrites.has(stem) || collectLiveSnapshotIds().live.has(stem)) return
+            try {
+              await unlink(join(dir, name))
+              removed += 1
+            } catch { /* already gone */ }
+          })
         })
-      })
-    }
-    if (!canPruneSnapshots()) return removed
-    const finalActive = collectLiveSnapshotIds()
-    contextRuntime.prune(finalActive.liveRaw)
-    rt.pruneLocalAgentSessions?.(finalActive.liveRaw)
-    pruneSnapshotMaps(finalActive.live)
-    return removed
+      }
+      if (!canPruneSnapshots()) return removed
+      const finalActive = collectLiveSnapshotIds()
+      contextRuntime.prune(finalActive.liveRaw)
+      rt.pruneLocalAgentSessions?.(finalActive.liveRaw)
+      pruneSnapshotMaps(finalActive.live)
+      return removed
+    })().finally(() => {
+      activePrunes.delete(run)
+    })
+    activePrunes.add(run)
+    return run
   }
   // Current authorized memory view for a Session whose working context is being
   // rebuilt (such as a local CLI whose saved session could not be resumed), so
@@ -3520,6 +3534,6 @@ export function install(rt) {
 
   Object.assign(rt, {
     memoryEnabled: true, renewMemory, freshMemoryView, archiveBotMemory, archiveGroupMemory, memoryEndpoint, memoryEdit, memoryAdd, memoryReviews,
-    memoryNews: () => Object.fromEntries(news), botShot, tidyMemoryNow: tidyNow, tidyMemoryTick: tidyTick, pruneMemorySnapshots: pruneSnapshotsAsync, pruneMemorySnapshotsAsync: pruneSnapshotsAsync,
+    memoryNews: () => Object.fromEntries(news), botShot, tidyMemoryNow: tidyNow, tidyMemoryTick: tidyTick, pruneMemorySnapshots: pruneSnapshotsAsync,
   })
 }
