@@ -1829,22 +1829,28 @@ export function install(rt) {
     }
     let accepted = false
     try {
+      const sendPrompt = async (modeToUse) => {
+        try {
+          await ctx.sessionController.prompt({
+            requestId,
+            sessionId,
+            mode: modeToUse,
+            content: blocks,
+          }, AbortSignal.timeout(30_000))
+        } catch (error) {
+          if (rt.isCorruptSessionError?.(error)) {
+            throw await rt.decorateCorruptSessionError(sessionId, error)
+          }
+          throw error
+        }
+      }
       try {
-        await ctx.sessionController.prompt({
-          requestId,
-          sessionId,
-          mode: promptMode,
-          content: blocks,
-        }, AbortSignal.timeout(30_000))
+        await sendPrompt(promptMode)
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        await ctx.sessionController.prompt({
-          requestId,
-          sessionId,
-          mode: 'queue',
-          content: blocks,
-        }, AbortSignal.timeout(30_000))
+        await sendPrompt('queue')
       }
+      rt.clearCorruptSession?.(sessionId)
       accepted = true
       rt.noteSendPrompted?.(sessionId, requestId)
       return { sessionId, alreadyAdmitted: false, durable: false }
