@@ -114,27 +114,97 @@ test('RunModeCard combines Engine and Model into one card without prose hints', 
   assert.doesNotMatch(text, /Answers through this CLI/)
 })
 
-test('extra folders are listed under the working folder and saved as one list', () => {
+test('extra folders are listed under the working folder and saved sequentially without stale overwrites', async () => {
   const saved = []
-  const actions = { updateBot: (id, patch) => saved.push([id, patch]) }
+  const actions = { updateBot: (id, patch) => { saved.push([id, patch]); return true } }
   const roster = { mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false }
   const tree = walk(BotSettingsForm({ bot: { ...bot, workDir: '/work', extraDirs: ['/site', '/api'] }, roster, actions, run: fn => fn }))
   const list = tree.find(node => node.props?.value?.[0] === '/site' && typeof node.props.onSave === 'function')
   const rows = walk(list.type(list.props))
   const remove = rows.find(node => node.props?.['aria-label'] === 'Remove /site')
-  remove.props.onClick()
   const adder = rows.find(node => node.props?.adding === true)
-  adder.props.onPick('/docs')
-  adder.props.onPick('/api')
-  // The lists come from the bundle's own realm.
-  assert.deepEqual(JSON.parse(JSON.stringify(saved)), [['b', { extraDirs: ['/api'] }], ['b', { extraDirs: ['/site', '/api', '/docs'] }]])
+  remove.props.onClick()
+  const last = Promise.all([
+    adder.props.onPick('/docs'),
+    adder.props.onPick('/api'),
+    adder.props.onToggle('/site'),
+    adder.props.onToggle('/work'),
+    adder.props.onAddMany(['/docs', '/web', '/work', '/api']),
+  ])
+  await last
+  // Rapid actions serialize against committed state instead of clobbering earlier clicks with stale props.
+  assert.deepEqual(JSON.parse(JSON.stringify(saved)), [
+    ['b', { extraDirs: ['/api'] }],
+    ['b', { extraDirs: ['/api', '/docs'] }],
+    ['b', { extraDirs: ['/api', '/docs', '/site'] }],
+    ['b', { extraDirs: ['/api', '/docs', '/site', '/web'] }],
+  ])
+
+  // A failing save does not poison a queued follow-up toggle.
+  const cells = []
+  let slot = 0
+  const realHooks = { useState: react.useState, useRef: react.useRef }
+  react.useState = initial => { const mine = slot++; cells[mine] ??= { value: typeof initial === 'function' ? initial() : initial }; return [cells[mine].value, next => { cells[mine].value = typeof next === 'function' ? next(cells[mine].value) : next }] }
+  react.useRef = initial => { const mine = slot++; cells[mine] ??= { value: { current: initial } }; return cells[mine].value }
+  try {
+    const writes = []
+    let releaseFirst
+    const onSave = (next) => {
+      writes.push([...next])
+      if (writes.length === 1) return new Promise((resolve) => { releaseFirst = () => resolve(false) })
+      return Promise.resolve(true)
+    }
+    const renderExtra = (value = []) => {
+      slot = 0
+      return walk(list.type({ value, primary: '/work', actions: {}, run: fn => fn, onSave }))
+    }
+    const firstRender = renderExtra([])
+    const menu1 = firstRender.find(node => node.props?.adding === true)
+    const p1 = menu1.props.onToggle('/bad')
+    const p2 = menu1.props.onToggle('/good')
+    // While in flight, optimistic state includes both selections immediately.
+    const duringFlight = renderExtra([]).find(node => node.props?.adding === true)
+    assert.deepEqual(JSON.parse(JSON.stringify(duringFlight.props.selected)), ['/bad', '/good'])
+    await Promise.resolve()
+    releaseFirst()
+    assert.equal(await p1, false)
+    assert.equal(await p2, true)
+    assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['/bad'], ['/good']])
+
+    // An external value update arriving while saves are pending rebases queued operations
+    // instead of overwriting concurrent additions from another view or Bot tool.
+    cells.length = 0
+    const extWrites = []
+    let releaseExtFirst
+    const onExtSave = (next) => {
+      extWrites.push([...next])
+      if (extWrites.length === 1) return new Promise((resolve) => { releaseExtFirst = () => resolve(true) })
+      return Promise.resolve(true)
+    }
+    const renderExt = (value = []) => {
+      slot = 0
+      return walk(list.type({ value, primary: '/work', actions: {}, run: fn => fn, onSave: onExtSave }))
+    }
+    const extMenu = renderExt([]).find(node => node.props?.adding === true)
+    const ep1 = extMenu.props.onToggle('/a')
+    const ep2 = extMenu.props.onToggle('/b')
+    await Promise.resolve()
+    // External change adds `/ext` while `/a` is in flight and `/b` is queued.
+    renderExt(['/ext'])
+    releaseExtFirst()
+    await Promise.all([ep1, ep2])
+    assert.deepEqual(JSON.parse(JSON.stringify(extWrites)), [['/a'], ['/ext', '/a', '/b']])
+  } finally {
+    Object.assign(react, realHooks)
+  }
+
   // A Bot with extra folders clears them before it becomes private.
   const privacy = tree.find(node => node.props?.label === 'Private')
   assert.equal(privacy.props.disabled, true)
   assert.equal(privacy.props.hint, 'Remove its extra folders first.')
-  // A local agent owns its file permissions and has no extra-folder controls.
+  // A local agent Bot can also configure extra project folders.
   const local = settings({ ...bot, workDir: '/work', engine: 'local-codex', extraDirs: ['/site'] })
-  assert.equal(local.some(node => typeof node.props?.onSave === 'function' && Array.isArray(node.props.value ?? [])), false)
+  assert.equal(local.some(node => typeof node.props?.onSave === 'function' && Array.isArray(node.props.value) && node.props.local === true), true)
   // A private Bot has no list to edit.
   const closed = settings({ ...bot, workDir: '/work', private: true })
   assert.equal(closed.some(node => typeof node.props?.onSave === 'function' && Array.isArray(node.props.value ?? [])), false)

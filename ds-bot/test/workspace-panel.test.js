@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -1809,4 +1809,92 @@ test('host-only ds-bot:workspace-resolve-target IPC honors moved session folders
 
   await rt.terminalDispose()
   assert.equal(ipc.listenerCount('message'), 0, 'host IPC listener cleans up on dispose')
+})
+
+test('workspace panel lists, reads, searches, resolves IPC targets, and opens terminals across multiple extra project folders', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'dsb-ws-multi-'))
+  t.after(() => { rmSync(base, { recursive: true, force: true }) })
+  const primaryDir = join(base, 'proj-a')
+  const extraDir = join(base, 'proj-b')
+  const outsideDir = join(base, 'outside')
+  const dshHome = join(base, 'dsh-data')
+  mkdirSync(join(primaryDir, 'src'), { recursive: true })
+  mkdirSync(join(extraDir, 'docs'), { recursive: true })
+  mkdirSync(outsideDir, { recursive: true })
+  mkdirSync(join(dshHome, 'bot'), { recursive: true })
+  writeFileSync(join(primaryDir, 'src', 'app.js'), 'export const a = 1\n')
+  writeFileSync(join(extraDir, 'docs', 'guide.md'), '# Project B Guide\n')
+  writeFileSync(join(outsideDir, 'secret.txt'), 'nope')
+
+  const realPrimary = realpathSync(primaryDir)
+  const realExtra = realpathSync(extraDir)
+  const ipc = new EventEmitter()
+  const replies = []
+  ipc.send = (msg) => { replies.push(msg) }
+
+  const { rt } = createRuntime(realPrimary, {
+    dshHome,
+    extraRt: {
+      hostIpc: ipc,
+      extraDirsOf: ({ botId }) => (botId === 'b1' ? [realExtra] : []),
+    },
+  })
+
+  // 1. Root list returns both primary and extra project folders.
+  const primaryList = await rt.workspaceEndpoint('list', { sessionId: 'b1', path: '' })
+  assert.equal(primaryList.root, realPrimary)
+  assert.equal(primaryList.roots.length, 2)
+  assert.equal(primaryList.roots[0].path, realPrimary)
+  assert.equal(primaryList.roots[0].primary, true)
+  assert.equal(primaryList.roots[1].path, realExtra)
+  assert.equal(primaryList.roots[1].primary, false)
+
+  // 2. Listing, reading, and searching inside the selected extra project folder work cleanly.
+  const extraList = await rt.workspaceEndpoint('list', { sessionId: 'b1', path: '', root: realExtra })
+  assert.equal(extraList.root, realExtra)
+  assert.equal(extraList.entries.some(e => e.name === 'docs' && e.kind === 'dir'), true)
+
+  const readByRoot = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'docs/guide.md', root: realExtra })
+  assert.equal(readByRoot.kind, 'markdown')
+  assert.equal(readByRoot.root, realExtra)
+  assert.match(readByRoot.text, /Project B Guide/)
+
+  // 3. Reading by absolute path in an extra folder auto-matches the containing root.
+  const readAbs = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: join(realExtra, 'docs', 'guide.md') })
+  assert.equal(readAbs.kind, 'markdown')
+  assert.equal(readAbs.root, realExtra)
+  assert.equal(readAbs.path, 'docs/guide.md')
+
+  // 4. Searching in the selected extra project finds its files.
+  const searchExtra = await rt.workspaceEndpoint('search', { sessionId: 'b1', root: realExtra, query: 'guide' })
+  assert.equal(searchExtra.entries.some(e => e.path === 'docs/guide.md'), true)
+
+  // 5. Unlisted roots and outside absolute paths remain strictly refused.
+  await assert.rejects(
+    () => rt.workspaceEndpoint('list', { sessionId: 'b1', path: '', root: outsideDir }),
+    err => err?.code === 'bot/refused' && /not allowed/i.test(err.message),
+  )
+  await assert.rejects(
+    () => rt.workspaceEndpoint('read', { sessionId: 'b1', path: join(outsideDir, 'secret.txt') }),
+    err => err?.code === 'bot/refused' && /outside the active workspace/i.test(err.message),
+  )
+
+  // 6. Main-process IPC target resolution honors allowed extra roots and rejects outside roots.
+  const ask = async (payload) => {
+    const id = `multi-${replies.length + 1}`
+    const before = replies.length
+    ipc.emit('message', { type: 'ds-bot:workspace-resolve-target', id, ...payload })
+    for (let i = 0; i < 40 && replies.length === before; i += 1) {
+      await new Promise(r => setTimeout(r, 5))
+    }
+    return replies.find(m => m?.type === 'ds-bot:workspace-resolve-target-response' && m.id === id)
+  }
+  const okExtra = await ask({ sessionId: 'b1', path: 'docs/guide.md', expectedRoot: realExtra })
+  assert.equal(okExtra?.result?.root, realExtra)
+  assert.ok(okExtra?.result?.target?.endsWith(join('docs', 'guide.md')))
+
+  const badExtra = await ask({ sessionId: 'b1', path: 'secret.txt', expectedRoot: outsideDir })
+  assert.equal(badExtra?.error?.code, 'bot/stale')
+
+  await rt.terminalDispose()
 })

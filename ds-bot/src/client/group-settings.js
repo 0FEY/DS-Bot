@@ -118,7 +118,7 @@ export function GroupSettingsForm({ room, roster, actions, run, onDeleted }) {
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Folder'))),
         h(FolderMenu, { value: room.workDir, group: true, actions, run, disabled: readOnly, onPick: workDir => update({ workDir }) })),
-      h(ExtraFolders, { value: room.extraDirs, group: true, actions, run, disabled: readOnly, onSave: extraDirs => update({ extraDirs }) })),
+      h(ExtraFolders, { value: room.extraDirs, primary: room.workDir, group: true, actions, run, disabled: readOnly, onSave: extraDirs => update({ extraDirs }) })),
     h(GroupPermission, { room, catalog: roster.permissions, update, disabled: readOnly }),
     h(ApprovalSettings, { target: room, group: true, roster, Card }),
     h(Card, { title: t('Members · {count}', { count: members.length }) },

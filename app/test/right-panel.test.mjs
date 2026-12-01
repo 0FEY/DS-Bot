@@ -163,6 +163,7 @@ const revokedUrls = []
 const windowEvents = []
 const resizeObservers = []
 const winListeners = new Map()
+const docListeners = new Map()
 const docCaptureListeners = new Map()
 const mod = { exports: {} }
 const sandbox = {
@@ -208,13 +209,13 @@ const sandbox = {
   document: {
     body: {},
     addEventListener(type, fn, capture) {
-      if (capture) {
-        if (!docCaptureListeners.has(type)) docCaptureListeners.set(type, new Set())
-        docCaptureListeners.get(type).add(fn)
-      }
+      const target = capture ? docCaptureListeners : docListeners
+      if (!target.has(type)) target.set(type, new Set())
+      target.get(type).add(fn)
     },
     removeEventListener(type, fn, capture) {
-      if (capture) docCaptureListeners.get(type)?.delete(fn)
+      const target = capture ? docCaptureListeners : docListeners
+      target.get(type)?.delete(fn)
     },
     documentElement: { addEventListener() {}, removeEventListener() {} },
   },
@@ -3743,5 +3744,171 @@ test('FileTree remembers and displays per-directory Open-in-App defaults indepen
   } finally {
     inst.unmount()
     sandbox.window.dsBotApp = prevBridge
+  }
+})
+
+test('FileTree switches between multiple workspace roots, reveals paths in extra folders, and forwards selected root to terminal', async () => {
+  const calls = []
+  const roots = [
+    { path: '/proj-a', name: 'proj-a', primary: true },
+    { path: '/proj-b', name: 'proj-b', primary: false },
+  ]
+  sandbox.__testCall = async (endpoint, body) => {
+    calls.push([endpoint, body])
+    if (endpoint === 'workspace-list') {
+      const targetRoot = body?.root || '/proj-a'
+      if (targetRoot === '/proj-b') {
+        if (body?.path === 'docs') {
+          return {
+            root: '/proj-b',
+            rootName: 'proj-b',
+            roots,
+            path: 'docs',
+            truncated: false,
+            entries: [{ name: 'api.md', path: 'docs/api.md', kind: 'file', size: 20, ext: '.md' }],
+          }
+        }
+        return {
+          root: '/proj-b',
+          rootName: 'proj-b',
+          roots,
+          path: '',
+          truncated: false,
+          entries: [{ name: 'docs', path: 'docs', kind: 'dir', size: 0, ext: '' }],
+        }
+      }
+      return {
+        root: '/proj-a',
+        rootName: 'proj-a',
+        roots,
+        path: '',
+        truncated: false,
+        entries: [{ name: 'index.js', path: 'index.js', kind: 'file', size: 12, ext: '.js' }],
+      }
+    }
+    if (endpoint === 'workspace-watch') return { watchId: `w-${body?.root || 'a'}`, root: body?.root || '/proj-a', recursive: true }
+    if (endpoint === 'workspace-unwatch') return { ok: true }
+    if (endpoint === 'terminal-list') return []
+    if (endpoint === 'terminal-shells') return { shells: [{ id: '/bin/zsh', name: 'zsh', path: '/bin/zsh', isDefault: true }] }
+    if (endpoint === 'terminal-open') {
+      return { id: 't-extra', cwd: body?.root || '/proj-a', title: 'proj-b', pty: true, exited: false, exitCode: null }
+    }
+    return {}
+  }
+
+  const team = createTeam()
+  const inst = mount(RightPanel, { sessionId: 'b1', panel: { tab: 'files', tabs: ['files', 'terminal'] }, team })
+  try {
+    inst.render()
+    await tick()
+    let tree = inst.render()
+
+    // Multi-root header button shows primary name + count badge (2).
+    const rootBtn = all(tree, n => n.type === 'button' && String(n.props?.className ?? '').includes('dsb-ft-root-btn'))[0]
+    assert.ok(rootBtn, 'multi-root button renders when multiple workspace roots exist')
+    assert.match(textOf(rootBtn), /proj-a/)
+    assert.match(textOf(rootBtn), /2/)
+    assert.match(textOf(tree), /index\.js/)
+
+    // Open root picker menu and switch to extra project `/proj-b`.
+    rootBtn.props.onClick()
+    tree = inst.render()
+    const rootItems = all(tree, n => n.type === 'button' && n.props?.role === 'menuitemradio')
+    assert.equal(rootItems.length, 2, 'root picker lists primary and extra folders')
+    rootItems[1].props.onClick()
+    inst.render()
+    await tick()
+    tree = inst.render()
+    assert.match(textOf(tree), /docs/, 'switching root loads extra folder tree')
+    assert.equal(calls.some(([ep, b]) => ep === 'workspace-list' && b?.root === '/proj-b'), true)
+    assert.equal(calls.some(([ep, b]) => ep === 'workspace-watch' && b?.root === '/proj-b'), true)
+
+    // Switch to Terminal tab: opening a terminal forwards the active extra root `/proj-b`.
+    inst.render({ sessionId: 'b1', panel: { tab: 'terminal', tabs: ['files', 'terminal'], terminalNonce: 1 }, team })
+    await tick()
+    inst.render({ sessionId: 'b1', panel: { tab: 'terminal', tabs: ['files', 'terminal'], terminalNonce: 1 }, team })
+    await tick()
+    assert.equal(calls.some(([ep, b]) => ep === 'terminal-open' && b?.root === '/proj-b'), true, 'new terminal inherits active extra project root')
+
+    // Revealing an absolute path back in `/proj-a` auto-switches back to `/proj-a`.
+    inst.render({ sessionId: 'b1', panel: { tab: 'files', tabs: ['files', 'terminal'], revealDir: '/proj-a', revealNonce: 2 }, team })
+    await tick()
+    tree = inst.render({ sessionId: 'b1', panel: { tab: 'files', tabs: ['files', 'terminal'], revealDir: '/proj-a', revealNonce: 2 }, team })
+    await tick()
+    tree = inst.render({ sessionId: 'b1', panel: { tab: 'files', tabs: ['files', 'terminal'], revealDir: '/proj-a', revealNonce: 2 }, team })
+    assert.match(textOf(tree), /index\.js/, 'revealDir switches root when path belongs to another allowed project')
+
+    // Closing the root picker with Tab must not yank focus back to the trigger button.
+    let triggerFocusCount = 0
+    const rootBtn2 = all(tree, n => n.type === 'button' && String(n.props?.className ?? '').includes('dsb-ft-root-btn'))[0]
+    rootBtn2.props.ref.current = {
+      focus() { triggerFocusCount += 1 },
+      contains() { return false },
+      getBoundingClientRect() { return { left: 16, top: 40, bottom: 68, width: 120 } },
+    }
+    rootBtn2.props.onClick()
+    inst.render()
+    await tick()
+    for (const fn of [...(docListeners.get('keydown') ?? [])]) fn({ type: 'keydown', key: 'Tab', preventDefault() {} })
+    inst.render()
+    await tick()
+    assert.equal(triggerFocusCount, 0, 'Tab closes WorkspaceRootMenu without refocusing the trigger')
+  } finally {
+    inst.unmount()
+  }
+
+  // Terminal-only panel (Files tab never mounted) still fetches workspace roots for the terminal folder picker.
+  const termOnly = mount(RightPanel, { sessionId: 'b1', panel: { tab: 'terminal', tabs: ['terminal'], terminalNonce: 1 }, team })
+  try {
+    termOnly.render()
+    await tick()
+    termOnly.render()
+    await tick()
+    let tree = termOnly.render()
+    const optionsBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'New terminal options')[0]
+    assert.ok(optionsBtn, 'terminal options button renders without Files tab')
+    optionsBtn.props.onClick()
+    tree = termOnly.render()
+    const folderItems = all(tree, n => n.type === 'button' && n.props?.role === 'menuitem' && /proj-a|proj-b/.test(textOf(n)))
+    assert.equal(folderItems.length, 2, 'terminal-only panel lists all workspace roots in its folder menu')
+  } finally {
+    termOnly.unmount()
+  }
+
+  // Group chat on a rolled segment (`room.sessionId !== room.id`) refreshes workspace roots
+  // when the group's extraDirs change (for both Files and terminal-only panels).
+  let groupRoster = {
+    rooms: [{ id: 'room-1', sessionId: 'room-1-seg2', workDir: '/proj-a', extraDirs: [] }],
+    roomsById: {
+      'room-1': { id: 'room-1', sessionId: 'room-1-seg2', workDir: '/proj-a', extraDirs: [] },
+      'room-1-seg2': { id: 'room-1', sessionId: 'room-1-seg2', workDir: '/proj-a', extraDirs: [] },
+    },
+    bots: [],
+    byId: {},
+  }
+  const groupTeam = {
+    ...team,
+    useRoster: selector => selector(groupRoster),
+  }
+  const callsBeforeGroup = calls.length
+  const groupTerm = mount(RightPanel, { sessionId: 'room-1-seg2', panel: { tab: 'terminal', tabs: ['terminal'], terminalNonce: 1 }, team: groupTeam })
+  try {
+    groupTerm.render()
+    await tick()
+    const listCount1 = calls.slice(callsBeforeGroup).filter(([ep, b]) => ep === 'workspace-list' && b?.sessionId === 'room-1-seg2').length
+    assert.equal(listCount1, 1, 'terminal-only group panel loads initial roots via rolled sessionId')
+    const updatedRoom = { id: 'room-1', sessionId: 'room-1-seg2', workDir: '/proj-a', extraDirs: ['/proj-b'] }
+    groupRoster = {
+      rooms: [updatedRoom],
+      roomsById: { 'room-1': updatedRoom, 'room-1-seg2': updatedRoom },
+      bots: [],
+      byId: {},
+    }
+    groupTerm.render({ sessionId: 'room-1-seg2', panel: { tab: 'terminal', tabs: ['terminal'], terminalNonce: 1 }, team: groupTeam })
+    await tick()
+    const listCount2 = calls.slice(callsBeforeGroup).filter(([ep, b]) => ep === 'workspace-list' && b?.sessionId === 'room-1-seg2').length
+    assert.equal(listCount2, 2, 'updating group extraDirs on a rolled sessionId refreshes workspace roots')
+  } finally {
+    groupTerm.unmount()
   }
 })
