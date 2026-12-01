@@ -2,6 +2,26 @@
 
 [English](known-issues.md) | 中文
 
+## 从 DS Bot 0.4.1 或 0.4.2 升级后，Bot 会话无法打开
+
+如果报错 `tool/result is outside an open turn`，可能是旧版本在回合结束后裁剪了工具结果（[#2649](https://github.com/Fei-Craft/DS-Bot/issues/2649)）。可以按以下步骤恢复历史：
+
+1. 退出 DS Bot 以及使用同一数据目录的所有 DSH 实例。
+2. 在任何 DSH 安装目录或 npm 项目之外新建一个空文件夹，并在该文件夹中打开终端。使用 Node.js 24 或更新版本运行以下命令，以免 npm 复用本地已安装的 `ds-bot`：
+
+   ```sh
+   npm exec --legacy-peer-deps --package=ds-bot \
+     --package=@deepseek-ai/cordis@4.1.0 \
+     --package=@deepseek-ai/dsh-error@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-scope@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session-format-catalog@0.2.2-rc.5 \
+     -- ds-bot repair-session "/path/to/session.v4.jsonl.zstd" "/path/to/repaired.zstd"
+   ```
+
+   该命令仅为离线修复安装指定版本的 DSH 库，不会更改已安装的插件或 DSH。输入报错中给出的日志路径，并指定一个尚不存在的输出文件。命令会验证修复后的副本，不修改原文件。普通的回合外工具结果或其他无法安全修复的损坏会被拒绝。
+3. 把原文件备份到会话存储目录之外。将修复后的副本放回原路径，并使用原文件名。如果 `storages/session_projcache/sessions/` 中有该会话的 JSON 缓存文件，也先将其移走，让 DSH 重建缓存，然后重启 DS Bot。
+
 ## 还没发出的消息里，「@名字」显示成文件
 
 **在哪里：** 你自己的消息还在等待时：刚按下发送的一瞬间，或者 Bot 正忙、消息在排队的时候。

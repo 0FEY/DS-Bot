@@ -946,4 +946,34 @@ describe('finding the team', () => {
     assert.equal(userDshHome({ DSH_HOME: ' ' }), join(homedir(), '.dsh'))
     assert.equal(userDshHome({ DSH_HOME: '~/dsh-x' }), join(homedir(), 'dsh-x'))
   })
+
+  test('sessionIdsOf includes room relay rollovers (room.sessionId, room.parts) and task inheritedSegments', () => {
+    const ids = sessionIdsOf({
+      bots: {
+        b1: {
+          id: 'b1',
+          sessionId: 'b1-p2',
+          segments: [{ sessionId: 'b1-p1' }],
+          tasks: [{
+            id: 't1',
+            sessionId: 't1-p2',
+            segments: [{ sessionId: 't1-p1' }],
+            inheritedSegments: [{ sessionId: 'b1-inherited' }],
+          }],
+        },
+      },
+      rooms: {
+        r1: {
+          id: 'r1',
+          sessionId: 'r1-relay-p2',
+          parts: [{ sessionId: 'r1-relay-p1' }],
+          sessions: { b1: 'r1-b1-p2' },
+          segments: { b1: [{ sessionId: 'r1-b1-p1' }] },
+        },
+      },
+    })
+    for (const expected of ['b1', 'b1-p1', 'b1-p2', 't1-p1', 't1-p2', 'b1-inherited', 'r1', 'r1-relay-p1', 'r1-relay-p2', 'r1-b1-p1', 'r1-b1-p2']) {
+      assert.ok(ids.includes(expected), `missing ${expected}`)
+    }
+  })
 })

@@ -19,6 +19,7 @@ export const OCR_TIMEOUT_MS = 120_000
 export const OCR_RETRY_MS = 120_000
 export const OCR_CACHE_MAX = 500
 export const MAX_AVATAR_IMAGE = 160_000
+export const MAX_USAGE_MODEL_COLORS = 500
 export const ROUTE = '/api/bot'
 export const MAX_EXCHANGES = 600
 // state.json is written whole on every save, so a long message between Bots or a long
