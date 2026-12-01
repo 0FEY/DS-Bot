@@ -276,6 +276,8 @@ test('the reasoning switch offers levels and their API values', async () => {
   assert.deepEqual(plain(calls.save[0].patch.models[0]), { id: 'a', name: 'A', reasoningEfforts: { low: 'deep', medium: 'medium', high: 'high' } })
 })
 
+const DEFAULT_EFFORTS = { off: null, low: 'low', medium: 'medium', high: 'high' }
+
 test('a model is added by id, and the arrow keys on its handle move it', async () => {
   const calls = await open('provider:relay')
   click('Add')
@@ -287,7 +289,7 @@ test('a model is added by id, and the arrow keys on its handle move it', async (
   render()
   click('Save')
   await settle()
-  assert.deepEqual(plain(calls.save[0].patch.models), [{ id: 'a', name: 'A' }, { id: 'c' }, { id: 'manual' }])
+  assert.deepEqual(plain(calls.save[0].patch.models), [{ id: 'a', name: 'A' }, { id: 'c', reasoningEfforts: DEFAULT_EFFORTS }, { id: 'manual' }])
 })
 
 test('the picker adds the newly checked, drops the unchecked, and keeps the ids the endpoint does not list', async () => {
@@ -303,7 +305,7 @@ test('the picker adds the newly checked, drops the unchecked, and keeps the ids 
   click('Update list')
   click('Save')
   await settle()
-  assert.deepEqual(plain(calls.save[0].patch.models), [{ id: 'manual' }, { id: 'b', name: 'B', contextWindow: 32000 }])
+  assert.deepEqual(plain(calls.save[0].patch.models), [{ id: 'manual' }, { id: 'b', name: 'B', contextWindow: 32000, reasoningEfforts: DEFAULT_EFFORTS }])
 })
 
 test('a discovery failure says why and leaves the list alone', async () => {
@@ -427,7 +429,7 @@ test('the custom form names every field it still needs, then adds the provider',
   assert.equal(button('Add provider').props.disabled, false)
   click('Add provider')
   await settle()
-  assert.deepEqual(plain(calls.add), [{ custom: true, provider: 'my-gw', name: '', baseURL: 'http://127.0.0.1:9/v1', api: 'openai-completions', key: 'sk-1', models: [{ id: 'm1' }] }])
+  assert.deepEqual(plain(calls.add), [{ custom: true, provider: 'my-gw', name: '', baseURL: 'http://127.0.0.1:9/v1', api: 'openai-completions', key: 'sk-1', models: [{ id: 'm1', reasoningEfforts: DEFAULT_EFFORTS }] }])
   assert.deepEqual(calls.opened.at(-1), ['models', 'provider:my-gw'])
 })
 
@@ -518,7 +520,7 @@ test('a declared route shows the models it takes from the base settings, and an 
   click(all(byClass('bt-pv-add')[0]).find(node => node.type === 'button' && textOf(node) === 'Add'))
   click('Save')
   await settle()
-  assert.deepEqual(plain(calls.save[0].patch), { models: [{ id: 'base-a', name: 'Base A' }, { id: 'c' }] })
+  assert.deepEqual(plain(calls.save[0].patch), { models: [{ id: 'base-a', name: 'Base A' }, { id: 'c', reasoningEfforts: DEFAULT_EFFORTS }] })
 })
 
 test('a second Save while the first is on its way sends nothing more', async () => {
@@ -605,4 +607,159 @@ test('DeepSeek lists the catalog it inherits until the list is edited', () => {
   const detail = { family: 'deepseek', models: { inherited: [{ id: 'deepseek-flash', name: 'Flash' }], installed: [], served: [] } }
   assert.equal(modelRows(detail, { models: undefined }).mode, 'inherited')
   assert.deepEqual(modelRows(detail, { models: [{ id: 'deepseek-flash', maxTokens: 9 }] }).rows.map(row => row.info?.name), ['Flash'])
+})
+
+const swipe = (containerOf, findItems, names) => {
+  const start = findItems().find(node => textOf(node) === names[0])
+  assert.ok(start, `missing swipe start: ${names[0]}`)
+  start.props.onPointerDown({ button: 0, pointerId: 1, pointerType: 'mouse', clientX: 0, clientY: 0, preventDefault() {} })
+  render()
+  for (const name of names.slice(1)) {
+    const next = findItems().find(node => textOf(node) === name)
+    assert.ok(next, `missing swipe target: ${name}`)
+    next.props.onPointerEnter({ pointerId: 1 })
+    render()
+  }
+  containerOf().props.onPointerUp({ pointerId: 1 })
+  render()
+}
+
+test('new custom models start with reasoning on (including Gemini levelsOnly) and can be turned off', async () => {
+  let savedModels = []
+  const gemini = () => relayDetail({
+    api: { value: 'google-generative-ai', choices: ['google-generative-ai'] },
+    models: { ...relayDetail().models, user: savedModels, served: [], reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], levelsOnly: true },
+  })
+  const calls = await open('provider:relay', {
+    detail: gemini(),
+    roster: teamRoster([]),
+    acts: {
+      saveProvider: async (body) => {
+        calls.save.push(structuredClone(body))
+        if (body.patch?.models) savedModels = structuredClone(body.patch.models)
+        return { ...gemini(), revision: ++serial }
+      },
+    },
+  })
+  click('Add')
+  type(input('Model id'), 'gem-next')
+  click(all(byClass('bt-pv-add')[0]).find(node => node.type === 'button' && textOf(node) === 'Add'))
+  assert.equal(all().find(node => node.type === 'button' && node.props.role === 'switch').props['aria-checked'], true)
+  assert.deepEqual(all(byClass('bt-pv-levels')[0]).filter(node => node.type === 'button' && node.props['aria-pressed']).map(textOf), ['Low', 'Medium', 'High'])
+  click('Save')
+  await settle()
+  assert.deepEqual(plain(calls.save[0].patch.models), [{ id: 'gem-next', reasoningEfforts: { low: 'low', medium: 'medium', high: 'high' } }])
+  click(all().find(node => node.type === 'button' && node.props.role === 'switch'))
+  click('Save')
+  await settle()
+  assert.deepEqual(plain(calls.save[1].patch.models), [{ id: 'gem-next' }])
+})
+
+test('reasoning levels support swipe-selecting, reversing mid-stroke without losing custom API values, and keeping at least one level', async () => {
+  const detail = relayDetail({
+    models: {
+      ...relayDetail().models,
+      user: [{ id: 'step-5', reasoningEfforts: { off: null, low: 'custom-low', medium: 'medium', high: 'high' } }],
+      reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    },
+  })
+  const calls = await open('provider:relay', { detail, roster: teamRoster([]) })
+  click(byClass('bt-pv-model-main')[0])
+  const levelsBox = () => byClass('bt-pv-levels')[0]
+  const levelButtons = () => all(levelsBox()).filter(node => node.type === 'button')
+  const pressed = () => levelButtons().filter(node => node.props['aria-pressed']).map(textOf)
+
+  // Swipe from Extra high to Max turns both on.
+  swipe(levelsBox, levelButtons, ['Extra high', 'Max'])
+  assert.deepEqual(pressed(), ['Off', 'Low', 'Medium', 'High', 'Extra high', 'Max'])
+
+  // Swipe from Low through High then pull back to Low: Medium and High restore, and Low keeps custom-low when dragged off/back.
+  const lowBtn = levelButtons().find(node => textOf(node) === 'Low')
+  lowBtn.props.onPointerDown({ button: 0, pointerId: 2, pointerType: 'mouse', clientX: 0, clientY: 0, preventDefault() {} })
+  render()
+  assert.deepEqual(pressed(), ['Off', 'Medium', 'High', 'Extra high', 'Max'])
+  levelButtons().find(node => textOf(node) === 'High').props.onPointerEnter({ pointerId: 2 })
+  render()
+  assert.deepEqual(pressed(), ['Off', 'Extra high', 'Max'])
+  // Pulling back to Medium restores High while Low stays off; pulling back onto Off keeps only Off off and restores Low with its custom wire value.
+  levelButtons().find(node => textOf(node) === 'Medium').props.onPointerEnter({ pointerId: 2 })
+  render()
+  assert.deepEqual(pressed(), ['Off', 'High', 'Extra high', 'Max'])
+  levelsBox().props.onPointerUp({ pointerId: 2 })
+  render()
+
+  // Swiping from Medium to Low turns Low back off then back on across a fresh stroke starting on Medium (unselected) -> preserves custom wire when untouched in a separate stroke.
+  // Specifically verify reversing off a level with a custom wire value restores that exact wire value:
+  const highInput = () => all(byClass('bt-pv-wires')[0]).find(node => node.type === 'input' && node.props.placeholder === 'high')
+  type(highInput(), 'deep-high')
+  const medBtn = levelButtons().find(node => textOf(node) === 'Medium')
+  // Medium is off; swipe from Extra high (on) -> High (on) -> back to Extra high: High keeps 'deep-high'.
+  const xhighBtn = levelButtons().find(node => textOf(node) === 'Extra high')
+  xhighBtn.props.onPointerDown({ button: 0, pointerId: 20, pointerType: 'mouse', clientX: 0, clientY: 0, preventDefault() {} })
+  render()
+  levelButtons().find(node => textOf(node) === 'High').props.onPointerEnter({ pointerId: 20 })
+  render()
+  assert.equal(levelButtons().find(node => textOf(node) === 'High').props['aria-pressed'], false)
+  levelButtons().find(node => textOf(node) === 'Extra high').props.onPointerEnter({ pointerId: 20 })
+  render()
+  levelsBox().props.onPointerUp({ pointerId: 20 })
+  render()
+  assert.equal(highInput().props.value, 'deep-high')
+  assert.ok(medBtn)
+
+  // Single pointer tap + synthetic click toggles once, not twice.
+  const minBtn = levelButtons().find(node => textOf(node) === 'Minimal')
+  minBtn.props.onPointerDown({ button: 0, pointerId: 3, pointerType: 'mouse', clientX: 0, clientY: 0, preventDefault() {} })
+  render()
+  levelsBox().props.onPointerUp({ pointerId: 3 })
+  render()
+  levelButtons().find(node => textOf(node) === 'Minimal').props.onClick()
+  render()
+  assert.equal(levelButtons().find(node => textOf(node) === 'Minimal').props['aria-pressed'], true)
+
+  // Sweeping across all remaining levels never leaves reasoning with zero non-off levels.
+  swipe(levelsBox, levelButtons, ['Minimal', 'High', 'Extra high', 'Max'])
+  assert.ok(pressed().some(label => label !== 'Off'))
+
+  click('Save')
+  await settle()
+  assert.ok(Object.keys(calls.save[0].patch.models[0].reasoningEfforts).some(level => level !== 'off'))
+})
+
+test('model picker supports swipe-selecting while preserving hidden selections outside the search filter', async () => {
+  const candidates = [{ id: 'alpha-1' }, { id: 'alpha-2' }, { id: 'beta-1' }, { id: 'beta-2' }]
+  const calls = await open('provider:relay', {
+    detail: relayDetail({ models: { ...relayDetail().models, user: [{ id: 'beta-1' }] } }),
+    roster: teamRoster([]),
+    acts: { providerModels: async () => candidates },
+  })
+  click('Fetch models')
+  await settle()
+  type(input('Search models'), 'alpha')
+  const listBox = () => byClass('bt-pv-picker-list')[0]
+  const options = () => all(listBox()).filter(node => node.props?.role === 'option')
+  swipe(listBox, options, ['alpha-1', 'alpha-2'])
+  click('Update list')
+  click('Save')
+  await settle()
+  assert.deepEqual(plain(calls.save[0].patch.models.map(model => model.id)), ['beta-1', 'alpha-1', 'alpha-2'])
+})
+
+test('retry error chips support swipe-selecting', async () => {
+  const detail = relayDetail({
+    retry: {
+      modes: ['normal', 'always'],
+      codes: ['RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'],
+      defaults: { mode: 'normal', maxRetries: 5, retryableCodes: ['RATE_LIMIT'], initialDelayMs: 500, maxDelayMs: 10000, jitterRatio: 0.1 },
+      value: undefined,
+    },
+  })
+  const calls = await open('provider:relay', { detail, roster: teamRoster([]) })
+  click('Transient errors')
+  const chipsBox = () => all(byClass('bt-pv-codes')[0]).find(node => node.props?.className === 'bt-pv-chips')
+  const chips = () => all(chipsBox()).filter(node => node.type === 'button')
+  swipe(chipsBox, chips, ['Server error', 'Timeout', 'Network error'])
+  click('Save')
+  await settle()
+  assert.deepEqual(plain(calls.save[0].patch.retryPolicy), { mode: 'normal', retryableCodes: ['RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'] })
 })

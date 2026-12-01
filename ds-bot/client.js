@@ -69384,6 +69384,205 @@ var presetOptions = (value) => {
 };
 var LEVEL_NAMES = { off: "Off", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
 var levelName = (level) => LEVEL_NAMES[level] ? t(LEVEL_NAMES[level]) : level;
+function starterEfforts(levels, levelsOnly = false) {
+  if (!Array.isArray(levels) || levels.length === 0) return void 0;
+  const shown = levelsOnly ? levels.filter((level) => level !== "off") : levels;
+  const base = levelsOnly ? ["low", "medium", "high"] : ["off", "low", "medium", "high"];
+  const picked = base.filter((level) => shown.includes(level));
+  const effective = picked.some((level) => level !== "off") ? picked : shown.filter((level) => level !== "off").slice(0, 1);
+  if (!effective.some((level) => level !== "off")) return void 0;
+  return Object.fromEntries(effective.map((level) => [level, level === "off" ? null : level]));
+}
+function hitSwipeIndex(container, clientX, clientY) {
+  if (!container || typeof container.querySelectorAll !== "function") return -1;
+  const nodes = [...container.querySelectorAll("[data-swipe-index]")];
+  if (nodes.length === 0) return -1;
+  const rects = nodes.map((node) => ({ index: Number(node.dataset.swipeIndex), rect: node.getBoundingClientRect() })).filter((item) => item.rect.width > 0 && item.rect.height > 0);
+  if (rects.length === 0) return -1;
+  let y = clientY;
+  if (container.scrollHeight > container.clientHeight + 1) {
+    const box = container.getBoundingClientRect();
+    y = Math.max(box.top, Math.min(box.bottom, clientY));
+  }
+  for (const item of rects) {
+    if (clientX >= item.rect.left && clientX <= item.rect.right && y >= item.rect.top && y <= item.rect.bottom) {
+      return item.index;
+    }
+  }
+  const rows2 = [];
+  for (const item of rects) {
+    const midY = (item.rect.top + item.rect.bottom) / 2;
+    const row = rows2.find((group) => Math.abs(group.midY - midY) < Math.min(group.height, item.rect.height) * 0.6);
+    if (row) {
+      row.items.push(item);
+      row.top = Math.min(row.top, item.rect.top);
+      row.bottom = Math.max(row.bottom, item.rect.bottom);
+      row.midY = (row.top + row.bottom) / 2;
+    } else {
+      rows2.push({ top: item.rect.top, bottom: item.rect.bottom, height: item.rect.height, midY, items: [item] });
+    }
+  }
+  let bestRow = rows2[0];
+  let bestDy = Infinity;
+  for (const row of rows2) {
+    const dy = y < row.top ? row.top - y : y > row.bottom ? y - row.bottom : 0;
+    if (dy < bestDy) {
+      bestDy = dy;
+      bestRow = row;
+    }
+  }
+  let best = bestRow.items[0];
+  let bestDx = Infinity;
+  for (const item of bestRow.items) {
+    const dx = clientX < item.rect.left ? item.rect.left - clientX : clientX > item.rect.right ? item.rect.right - clientX : 0;
+    if (dx < bestDx) {
+      bestDx = dx;
+      best = item;
+    }
+  }
+  return best.index;
+}
+function useSwipeSelect({ keys, isSelected, onCommit, captureSnapshot, disabled = false, touch = true }) {
+  const containerRef = (0, import_react72.useRef)(null);
+  const [swiping, setSwiping] = (0, import_react72.useState)(false);
+  const dragRef = (0, import_react72.useRef)(null);
+  const suppressClickRef = (0, import_react72.useRef)(false);
+  const suppressTimerRef = (0, import_react72.useRef)(null);
+  const latestRef = (0, import_react72.useRef)({ keys, isSelected, onCommit, captureSnapshot });
+  latestRef.current = { keys, isSelected, onCommit, captureSnapshot };
+  const clearSuppressTimer = () => {
+    if (suppressTimerRef.current !== null) {
+      clearTimeout(suppressTimerRef.current);
+      suppressTimerRef.current = null;
+    }
+  };
+  (0, import_react72.useEffect)(() => () => {
+    dragRef.current = null;
+    clearSuppressTimer();
+  }, []);
+  const applyRange = (state, endIndex) => {
+    const currentKeys = latestRef.current.keys;
+    if (endIndex < 0 || endIndex >= currentKeys.length || state.startIndex >= currentKeys.length || state.lastIndex === endIndex) return;
+    state.lastIndex = endIndex;
+    const from = Math.min(state.startIndex, endIndex);
+    const to = Math.max(state.startIndex, endIndex);
+    const next = new Set(state.base);
+    for (let i = from; i <= to; i += 1) {
+      if (state.paint) next.add(currentKeys[i]);
+      else next.delete(currentKeys[i]);
+    }
+    latestRef.current.onCommit(next, state.snapshot);
+  };
+  const finish = (event) => {
+    const state = dragRef.current;
+    if (!state || event && event.pointerId !== void 0 && event.pointerId !== state.pointerId) return;
+    const wasActive = state.active;
+    dragRef.current = null;
+    setSwiping(false);
+    if (wasActive) {
+      clearSuppressTimer();
+      suppressClickRef.current = true;
+      suppressTimerRef.current = setTimeout(() => {
+        suppressClickRef.current = false;
+        suppressTimerRef.current = null;
+      }, 0);
+    }
+  };
+  const cancel = (event) => {
+    const state = dragRef.current;
+    if (!state || event && event.pointerId !== void 0 && event.pointerId !== state.pointerId) return;
+    const shouldRevert = state.pointerType === "touch" && state.active;
+    dragRef.current = null;
+    setSwiping(false);
+    if (shouldRevert) latestRef.current.onCommit(new Set(state.base), state.snapshot);
+  };
+  (0, import_react72.useEffect)(() => {
+    if (!disabled) return;
+    dragRef.current = null;
+    setSwiping(false);
+  }, [disabled]);
+  (0, import_react72.useEffect)(() => {
+    if (!swiping || typeof window === "undefined") return void 0;
+    const move = (event) => {
+      const state = dragRef.current;
+      if (!state || event.pointerId !== state.pointerId) return;
+      if (!state.active) {
+        const dx = Math.abs(event.clientX - state.startX);
+        const dy = Math.abs(event.clientY - state.startY);
+        if (dx < 6 || dx <= dy) return;
+        state.active = true;
+        suppressClickRef.current = true;
+      }
+      const index = hitSwipeIndex(containerRef.current, event.clientX, event.clientY);
+      if (index >= 0) applyRange(state, index);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", cancel);
+    return () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", cancel);
+    };
+  }, [swiping]);
+  const containerProps = {
+    ref: containerRef,
+    "data-swiping": swiping ? "" : void 0,
+    onPointerUp: finish,
+    onPointerCancel: cancel
+  };
+  const itemProps = (key, index, itemDisabled = false) => ({
+    "data-swipe-index": index,
+    onPointerDown: (event) => {
+      if (disabled || itemDisabled) return;
+      if (event.button !== void 0 && event.button !== 0) return;
+      const pointerType = event.pointerType ?? "mouse";
+      if (pointerType === "touch" && !touch) return;
+      if (pointerType !== "touch") event.preventDefault?.();
+      const currentKeys = latestRef.current.keys;
+      const base = new Set(currentKeys.filter((item) => latestRef.current.isSelected(item)));
+      const snapshot = latestRef.current.captureSnapshot?.();
+      const state = {
+        pointerId: event.pointerId,
+        pointerType,
+        startIndex: index,
+        startX: event.clientX ?? 0,
+        startY: event.clientY ?? 0,
+        lastIndex: -1,
+        base,
+        snapshot,
+        paint: !base.has(key),
+        active: pointerType !== "touch"
+      };
+      dragRef.current = state;
+      setSwiping(true);
+      if (state.active) {
+        clearSuppressTimer();
+        suppressClickRef.current = true;
+        applyRange(state, index);
+      }
+    },
+    onPointerEnter: (event) => {
+      const state = dragRef.current;
+      if (!state || !state.active) return;
+      if (event.pointerId !== void 0 && event.pointerId !== state.pointerId) return;
+      applyRange(state, index);
+    },
+    onClick: () => {
+      if (suppressClickRef.current) {
+        suppressClickRef.current = false;
+        return;
+      }
+      if (disabled || itemDisabled) return;
+      const currentKeys = latestRef.current.keys;
+      const next = new Set(currentKeys.filter((item) => latestRef.current.isSelected(item)));
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      latestRef.current.onCommit(next, latestRef.current.captureSnapshot?.());
+    }
+  });
+  return { containerProps, itemProps };
+}
 function modelRows(detail, draft) {
   const family = detail.family;
   const models2 = detail.models ?? {};
@@ -69413,14 +69612,16 @@ function materialize(detail, draft, rows2) {
   if (detail.family === "deepseek" || detail.declared && !Array.isArray(draft.models)) return rows2.map((row) => structuredClone(row.model));
   return rows2.map((row) => ({ ...row.model }));
 }
-function adopt(candidate, family) {
+function adopt(candidate, family, defaultEfforts) {
   const input = candidate.inputModalities ?? candidate.input;
+  const reasoningEfforts = candidate.reasoningEfforts === false ? void 0 : candidate.reasoningEfforts && typeof candidate.reasoningEfforts === "object" ? { ...candidate.reasoningEfforts } : defaultEfforts ? { ...defaultEfforts } : void 0;
   return {
     id: candidate.id,
     ...candidate.name && candidate.name !== candidate.id ? { name: candidate.name } : {},
     ...candidate.contextWindow ? { contextWindow: candidate.contextWindow } : {},
     ...candidate.maxTokens ? { maxTokens: candidate.maxTokens } : {},
-    ...Array.isArray(input) && input.length > 0 ? { [inputKey(family)]: [...input] } : {}
+    ...Array.isArray(input) && input.length > 0 ? { [inputKey(family)]: [...input] } : {},
+    ...reasoningEfforts !== void 0 ? { reasoningEfforts } : {}
   };
 }
 function facts(row, detail) {
@@ -69492,6 +69693,7 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
     models2.splice(to, 0, moved);
     setList(models2);
   };
+  const defaultEfforts = starterEfforts(detail.models?.reasoningLevels, detail.models?.levelsOnly === true);
   const addRow2 = (id) => {
     const clean = id.trim();
     if (clean === "") return false;
@@ -69499,7 +69701,7 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
       setOpen(clean);
       return true;
     }
-    setList([...materialize(detail, draft, view.rows), { id: clean }]);
+    setList([...materialize(detail, draft, view.rows), { id: clean, ...defaultEfforts ? { reasoningEfforts: { ...defaultEfforts } } : {} }]);
     setOpen(clean);
     return true;
   };
@@ -69532,7 +69734,7 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
     const current2 = materialize(detail, draft, view.rows);
     const kept = current2.filter((model) => selected.has(model.id) || keepUnlisted && !returned.has(model.id));
     const have = new Set(kept.map((model) => model.id));
-    const added = picker.filter((model) => selected.has(model.id) && !have.has(model.id)).map((model) => adopt(model, detail.family));
+    const added = picker.filter((model) => selected.has(model.id) && !have.has(model.id)).map((model) => adopt(model, detail.family, defaultEfforts));
     setList([...kept, ...added]);
     setPicker(null);
   };
@@ -69897,17 +70099,21 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
   const inheritedInput = info.input ?? info.inputModalities ?? defaults.input ?? ["text"];
   const explicitInput = Array.isArray(model[key]) ? model[key] : Array.isArray(model.input) ? model.input : void 0;
   const input = explicitInput ?? inheritedInput;
-  const toggleInput = (kind) => {
-    const has = input.includes(kind);
-    const next = has ? input.filter((item) => item !== kind) : ["text", "image"].filter((item) => item === kind || input.includes(item));
-    if (next.length === 0) return;
-    const updated = { ...model, [key]: next };
-    if (family === "deepseek" && !next.includes("image")) {
-      delete updated.imagePixelBudget;
-      delete updated.imageMaxBytes;
+  const inputSwipe = useSwipeSelect({
+    keys: ["text", "image"],
+    isSelected: (kind) => input.includes(kind),
+    disabled,
+    onCommit: (nextSet) => {
+      const next = ["text", "image"].filter((kind) => nextSet.has(kind));
+      if (next.length === 0) return;
+      const updated = { ...model, [key]: next };
+      if (family === "deepseek" && !next.includes("image")) {
+        delete updated.imagePixelBudget;
+        delete updated.imageMaxBytes;
+      }
+      onChange(updated);
     }
-    onChange(updated);
-  };
+  });
   const idEditable = mode === "list" || mode === "inherited";
   const reasoningLevels = detail.models?.reasoningLevels ?? [];
   return (0, import_react72.createElement)(
@@ -69932,15 +70138,18 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
       (0, import_react72.createElement)("span", { className: "bt-pv-inline-label" }, t("Input")),
       (0, import_react72.createElement)(
         "div",
-        { className: "bt-pv-chips", role: "group", "aria-label": t("Input") },
-        [["text", t("Text"), TextIcon], ["image", t("Images"), ImageIcon]].map(([kind, label, Icon]) => (0, import_react72.createElement)("button", {
-          key: kind,
-          type: "button",
-          className: "bt-pv-chip",
-          "aria-pressed": input.includes(kind),
-          disabled: disabled || input.length === 1 && input.includes(kind),
-          onClick: () => toggleInput(kind)
-        }, (0, import_react72.createElement)(Icon), label))
+        { ...inputSwipe.containerProps, className: "bt-pv-chips", role: "group", "aria-label": t("Input") },
+        [["text", t("Text"), TextIcon], ["image", t("Images"), ImageIcon]].map(([kind, label, Icon], index) => {
+          const itemDisabled = disabled || input.length === 1 && input.includes(kind);
+          return (0, import_react72.createElement)("button", {
+            key: kind,
+            type: "button",
+            className: "bt-pv-chip",
+            "aria-pressed": input.includes(kind),
+            disabled: itemDisabled,
+            ...inputSwipe.itemProps(kind, index, itemDisabled)
+          }, (0, import_react72.createElement)(Icon), label);
+        })
       )
     ),
     reasoningLevels.length > 0 ? (0, import_react72.createElement)(ReasoningEditor, { value: model.reasoningEfforts, levels: reasoningLevels, levelsOnly: detail.models?.levelsOnly === true, disabled, onChange: (value) => set("reasoningEfforts", value) }) : null,
@@ -69954,22 +70163,30 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
 function ReasoningEditor({ value, levels, levelsOnly, disabled, onChange }) {
   const on = value !== void 0 && value !== false && value !== null;
   const efforts = on ? recordOf(value) : {};
-  const starter = levelsOnly ? ["low", "medium", "high"] : ["off", "low", "medium", "high"];
   const shown = levelsOnly ? levels.filter((level) => level !== "off") : levels;
   const enable = (next) => {
     if (!next) {
       onChange(void 0);
       return;
     }
-    onChange(Object.fromEntries(starter.filter((level) => shown.includes(level)).map((level) => [level, level === "off" ? null : level])));
+    onChange(starterEfforts(levels, levelsOnly));
   };
-  const toggle = (level) => {
-    const next = { ...efforts };
-    if (level in next) delete next[level];
-    else next[level] = level === "off" ? null : level;
-    if (!Object.keys(next).some((item) => item !== "off")) return;
-    onChange(Object.fromEntries(shown.filter((item) => item in next).map((item) => [item, next[item]])));
-  };
+  const levelSwipe = useSwipeSelect({
+    keys: shown,
+    isSelected: (level) => level in efforts,
+    disabled: disabled || !on,
+    captureSnapshot: () => ({ ...efforts }),
+    onCommit: (nextSet, savedEfforts) => {
+      const source = savedEfforts ?? efforts;
+      const next = {};
+      for (const level of shown) {
+        if (!nextSet.has(level)) continue;
+        next[level] = Object.hasOwn(source, level) ? source[level] : level === "off" ? null : level;
+      }
+      if (!Object.keys(next).some((item) => item !== "off")) return;
+      onChange(next);
+    }
+  });
   const setWire = (level, wire) => onChange({ ...efforts, [level]: wire });
   const wired = Object.keys(efforts).filter((level) => level !== "off" && shown.includes(level));
   return (0, import_react72.createElement)(
@@ -69983,14 +70200,14 @@ function ReasoningEditor({ value, levels, levelsOnly, disabled, onChange }) {
     ),
     on ? (0, import_react72.createElement)(
       "div",
-      { className: "bt-pv-chips bt-pv-levels", role: "group", "aria-label": t("Reasoning levels") },
-      shown.map((level) => (0, import_react72.createElement)("button", {
+      { ...levelSwipe.containerProps, className: "bt-pv-chips bt-pv-levels", role: "group", "aria-label": t("Reasoning levels") },
+      shown.map((level, index) => (0, import_react72.createElement)("button", {
         key: level,
         type: "button",
         className: "bt-pv-chip",
         "aria-pressed": level in efforts,
         disabled,
-        onClick: () => toggle(level)
+        ...levelSwipe.itemProps(level, index, disabled)
       }, levelName(level)))
     ) : null,
     on && !levelsOnly && wired.length > 0 ? (0, import_react72.createElement)(
@@ -70027,11 +70244,18 @@ function ModelPicker({ candidates, rows: rows2, catalogMode, keepUnlisted, onCan
   const kept = keepUnlisted ? rows2.filter((row) => !candidates.some((model) => model.id === row.id)).length : 0;
   const total = candidates.filter((model) => selected.has(model.id)).length + kept;
   const allVisible = visible.length > 0 && visible.every((model) => selected.has(model.id));
-  const toggle = (id) => setSelected((current2) => {
-    const next = new Set(current2);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    return next;
+  const visibleIds = visible.map((model) => model.id);
+  const visibleSet = new Set(visibleIds);
+  const pickerSwipe = useSwipeSelect({
+    keys: visibleIds,
+    isSelected: (id) => selected.has(id),
+    touch: false,
+    onCommit: (nextVisible) => setSelected((current2) => {
+      const next = /* @__PURE__ */ new Set();
+      for (const id of current2) if (!visibleSet.has(id)) next.add(id);
+      for (const id of nextVisible) next.add(id);
+      return next;
+    })
   });
   const toggleVisible = () => setSelected((current2) => {
     const next = new Set(current2);
@@ -70063,8 +70287,8 @@ function ModelPicker({ candidates, rows: rows2, catalogMode, keepUnlisted, onCan
     ),
     (0, import_react72.createElement)(
       "div",
-      { className: "bt-pv-picker-list", role: "listbox", "aria-multiselectable": true, "aria-label": t("Models") },
-      visible.length === 0 ? (0, import_react72.createElement)("div", { className: "bt-pv-empty" }, t("No model matches")) : visible.map((model) => (0, import_react72.createElement)(
+      { ...pickerSwipe.containerProps, className: "bt-pv-picker-list", role: "listbox", "aria-multiselectable": true, "aria-label": t("Models") },
+      visible.length === 0 ? (0, import_react72.createElement)("div", { className: "bt-pv-empty" }, t("No model matches")) : visible.map((model, index) => (0, import_react72.createElement)(
         "button",
         {
           key: model.id,
@@ -70073,7 +70297,7 @@ function ModelPicker({ candidates, rows: rows2, catalogMode, keepUnlisted, onCan
           className: "bt-pv-option",
           "aria-selected": selected.has(model.id),
           title: model.name && model.name !== model.id ? model.name : model.id,
-          onClick: () => toggle(model.id)
+          ...pickerSwipe.itemProps(model.id, index)
         },
         (0, import_react72.createElement)("span", { className: "bt-pv-check", "aria-hidden": true }, selected.has(model.id) ? (0, import_react72.createElement)(CheckIcon) : null),
         (0, import_react72.createElement)("code", { className: "bt-pv-option-id" }, model.id),
@@ -70138,7 +70362,7 @@ var MODEL_EDITOR_CSS = `
 .bt-pv-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
 .bt-pv-inline{display:flex;align-items:center;gap:12px;min-height:28px}
 .bt-pv-inline-label{flex:none;width:72px;font-size:12px;line-height:16px;color:var(--bt-ink-2)}
-.bt-pv-chips{display:flex;flex-wrap:wrap;gap:6px}
+.bt-pv-chips{display:flex;flex-wrap:wrap;gap:6px;touch-action:pan-y;user-select:none;-webkit-user-select:none}
 .bt-pv-chip{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 10px;border-radius:999px;border:1px solid var(--bt-line);background:transparent;color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer;transition:background .12s ease,border-color .12s ease,color .12s ease}
 .bt-pv-chip svg{width:13px;height:13px}
 .bt-pv-chip:hover:not(:disabled){background:var(--bt-hover)}
@@ -70172,6 +70396,7 @@ var MODEL_EDITOR_CSS = `
 .bt-pv-search{flex:1;display:flex;align-items:center;gap:8px;height:32px;padding:0 10px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-3);min-width:0}
 .bt-pv-search input{flex:1;min-width:0;border:0;background:none;outline:none;font:inherit;font-size:13px;color:var(--bt-ink)}
 .bt-pv-picker-list{max-height:320px;overflow-y:auto;scrollbar-width:thin;padding:4px}
+.bt-pv-picker-list[data-swiping]{user-select:none;-webkit-user-select:none}
 .bt-pv-option{display:flex;align-items:center;gap:10px;width:100%;min-height:34px;padding:0 10px;border:0;border-radius:6px;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .bt-pv-option:hover{background:var(--bt-hover)}
 .bt-pv-option:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
@@ -70277,10 +70502,15 @@ function RetryEditor({ retry, value, disabled, onChange }) {
     const same2 = next.length === inheritedCodes.length && next.every((code) => inheritedCodes.includes(code));
     set("retryableCodes", same2 ? void 0 : next);
   };
-  const toggleCode = (code) => {
-    const next = codes.includes(code) ? codes.filter((item) => item !== code) : [...codes, code];
-    if (next.length > 0) setCodes(next);
-  };
+  const codeSwipe = useSwipeSelect({
+    keys: offered,
+    isSelected: (code) => codes.includes(code),
+    disabled,
+    onCommit: (nextSet) => {
+      const next = offered.filter((code) => nextSet.has(code));
+      if (next.length > 0) setCodes(next);
+    }
+  });
   const addCustom = () => {
     const code = custom.trim();
     if (code === "") return;
@@ -70315,15 +70545,18 @@ function RetryEditor({ retry, value, disabled, onChange }) {
         (0, import_react73.createElement)(
           "div",
           { className: "bt-pv-codes" },
-          (0, import_react73.createElement)("div", { className: "bt-pv-chips" }, offered.map((code) => (0, import_react73.createElement)("button", {
-            key: code,
-            type: "button",
-            className: "bt-pv-chip",
-            "aria-pressed": codes.includes(code),
-            title: code,
-            disabled: disabled || codes.length === 1 && codes.includes(code),
-            onClick: () => toggleCode(code)
-          }, codeName(code)))),
+          (0, import_react73.createElement)("div", { ...codeSwipe.containerProps, className: "bt-pv-chips" }, offered.map((code, index) => {
+            const itemDisabled = disabled || codes.length === 1 && codes.includes(code);
+            return (0, import_react73.createElement)("button", {
+              key: code,
+              type: "button",
+              className: "bt-pv-chip",
+              "aria-pressed": codes.includes(code),
+              title: code,
+              disabled: itemDisabled,
+              ...codeSwipe.itemProps(code, index, itemDisabled)
+            }, codeName(code));
+          })),
           (0, import_react73.createElement)(
             "div",
             { className: "bt-pv-code-add" },
