@@ -32,7 +32,8 @@ import { partIndexOf, withBtwRows } from './btw-model.js'
 import { EarlierUserAttachments, PresentedFiles, ViaTag } from './user-message.js'
 import { botReactionIdentity, firstPendingLegacyKey, postReactionIdentity, readReactionsFor } from './reaction-key.js'
 import { layoutOf, thinkingShown } from './themes.js'
-import { ESCAPE_PRIORITY, useEscape, usePopupRoot } from './overlay-hooks.js'
+import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
+import { messagePopupRoot } from './popup-ownership.js'
 import { lruGet, lruSet, memo, useRosterPick } from './memo.js'
 import { safeRenderCard, wrapCellBoundary } from './error-boundary.js'
 
@@ -280,7 +281,6 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
   // The anchor element is kept, not its rect: the visible viewport can move
   // (on-screen keyboard) while the popover is open.
   const [panel, setPanel] = useState(null)
-  const popupRoot = usePopupRoot()
   const [copied, setCopied] = useState(false)
   const tools = useRef(null)
   const pop = useRef(null)
@@ -318,10 +318,10 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
     react ? h('button', { type: 'button', className: 'bt-tool', 'aria-label': t('Add reaction'), title: t('Add reaction'), 'aria-expanded': panel?.kind === 'react', onClick: event => open('react', event) }, h(SmileIcon)) : null,
     sessionId ? h('button', { type: 'button', className: 'bt-tool', 'aria-label': t('Reply'), title: t('Reply'), onClick: () => actions.quote(sessionId, text) }, h(ReplyIcon)) : null,
     h('button', { type: 'button', className: 'bt-tool', 'aria-label': t('More message actions'), title: t('More'), 'aria-haspopup': 'menu', 'aria-expanded': panel?.kind === 'more', onClick: event => open('more', event) }, copied ? h(CheckIcon) : h(DotsIcon)),
-    panel?.kind === 'react' && popupRoot ? createPortal(h('div', { ref: pop, className: 'bt-react-strip', role: 'menu', 'aria-label': t('Reactions'), style: place },
-      REACTIONS.map(emoji => h('button', { key: emoji, type: 'button', role: 'menuitem', 'aria-label': emoji, onClick: () => { close(); react(emoji) } }, emoji))), popupRoot) : null,
-    panel?.kind === 'more' && popupRoot ? createPortal(h('div', { ref: pop, className: 'bt-menu', role: 'menu', 'aria-label': t('Message actions'), style: place },
-      item(t('Copy'), CopyIcon, copy), item(t('Download'), DownloadIcon, download)), popupRoot) : null)
+    panel?.kind === 'react' ? createPortal(h('div', { ref: pop, className: 'bt-react-strip', role: 'menu', 'aria-label': t('Reactions'), style: place },
+      REACTIONS.map(emoji => h('button', { key: emoji, type: 'button', role: 'menuitem', 'aria-label': emoji, onClick: () => { close(); react(emoji) } }, emoji))), messagePopupRoot(panel.node)) : null,
+    panel?.kind === 'more' ? createPortal(h('div', { ref: pop, className: 'bt-menu', role: 'menu', 'aria-label': t('Message actions'), style: place },
+      item(t('Copy'), CopyIcon, copy), item(t('Download'), DownloadIcon, download)), messagePopupRoot(panel.node)) : null)
 }
 
 // A Turn's settled thinking time, keyed per turn and refreshed as settled steps grow.

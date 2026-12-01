@@ -37113,6 +37113,10 @@ var chatRoom = {
 
 // src/client/popup-ownership.js
 var owners = /* @__PURE__ */ new Map();
+function messagePopupRoot(anchor) {
+  const history = anchor.closest("[data-bt-history]");
+  return history?.querySelector("[data-bt-history-popups]") ?? anchor.ownerDocument.body;
+}
 function registerPopupOwner(owner, popup) {
   owners.set(popup, owner);
   return () => {
@@ -37132,10 +37136,6 @@ function ownedPopups(roots) {
 
 // src/client/overlay-hooks.js
 var import_react3 = require("react");
-var PopupRoot = (0, import_react3.createContext)(null);
-function usePopupRoot() {
-  return (0, import_react3.useContext)(PopupRoot)?.current ?? (typeof document === "undefined" ? null : document.body);
-}
 var useSafeLayoutEffect = typeof window !== "undefined" && typeof document !== "undefined" && typeof import_react3.useLayoutEffect === "function" ? import_react3.useLayoutEffect : import_react3.useEffect;
 var inertLocks = /* @__PURE__ */ new WeakMap();
 function acquireInert(element) {
@@ -51531,9 +51531,9 @@ function loadEarlierImage(sessionId, attachmentId, preview = true) {
   if (preview) earlierImageInflight.set(key, promise);
   return promise;
 }
-function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, onClose }) {
+function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, alt, onClose }) {
   const [fullSrc, setFullSrc] = (0, import_react42.useState)(null);
-  const popupRoot = usePopupRoot();
+  const open = popupRoot !== null;
   useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX });
   (0, import_react42.useEffect)(() => {
     if (!open || !sessionId || !attachmentId) {
@@ -51581,7 +51581,7 @@ function EarlierUserImage({ sessionId, attachment }) {
   const attachmentId = attachment?.attachmentId;
   const cacheKey = sessionId && attachmentId ? `${sessionId}:${attachmentId}:p` : void 0;
   const [src, setSrc] = (0, import_react42.useState)(() => cacheKey ? lruGet(earlierImageCache, cacheKey) ?? null : null);
-  const [zoomed, setZoomed] = (0, import_react42.useState)(false);
+  const [popupRoot, setPopupRoot] = (0, import_react42.useState)(null);
   (0, import_react42.useEffect)(() => {
     if (!sessionId || !attachmentId) return void 0;
     const cached = lruGet(earlierImageCache, `${sessionId}:${attachmentId}:p`);
@@ -51613,9 +51613,9 @@ function EarlierUserImage({ sessionId, attachment }) {
       className: "bt-uimg-btn",
       title: name,
       "aria-label": name,
-      onClick: () => setZoomed(true)
+      onClick: (event) => setPopupRoot(messagePopupRoot(event.currentTarget))
     }, (0, import_react42.createElement)("img", { className: "bt-uimg", src, alt: name, loading: "lazy" })),
-    (0, import_react42.createElement)(EarlierImageLightbox, { open: zoomed, previewSrc: src, sessionId, attachmentId, alt: name, onClose: () => setZoomed(false) })
+    (0, import_react42.createElement)(EarlierImageLightbox, { popupRoot, previewSrc: src, sessionId, attachmentId, alt: name, onClose: () => setPopupRoot(null) })
   );
 }
 function EarlierUserAttachments({ row, sessionId }) {
@@ -52097,7 +52097,6 @@ function useDismiss(open, close, refs) {
 }
 function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
   const [panel, setPanel] = (0, import_react43.useState)(null);
-  const popupRoot = usePopupRoot();
   const [copied, setCopied] = (0, import_react43.useState)(false);
   const tools = (0, import_react43.useRef)(null);
   const pop = (0, import_react43.useRef)(null);
@@ -52142,20 +52141,20 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
     react ? (0, import_react43.createElement)("button", { type: "button", className: "bt-tool", "aria-label": t("Add reaction"), title: t("Add reaction"), "aria-expanded": panel?.kind === "react", onClick: (event) => open("react", event) }, (0, import_react43.createElement)(SmileIcon)) : null,
     sessionId ? (0, import_react43.createElement)("button", { type: "button", className: "bt-tool", "aria-label": t("Reply"), title: t("Reply"), onClick: () => actions.quote(sessionId, text) }, (0, import_react43.createElement)(ReplyIcon)) : null,
     (0, import_react43.createElement)("button", { type: "button", className: "bt-tool", "aria-label": t("More message actions"), title: t("More"), "aria-haspopup": "menu", "aria-expanded": panel?.kind === "more", onClick: (event) => open("more", event) }, copied ? (0, import_react43.createElement)(CheckIcon) : (0, import_react43.createElement)(DotsIcon)),
-    panel?.kind === "react" && popupRoot ? (0, import_react_dom8.createPortal)((0, import_react43.createElement)(
+    panel?.kind === "react" ? (0, import_react_dom8.createPortal)((0, import_react43.createElement)(
       "div",
       { ref: pop, className: "bt-react-strip", role: "menu", "aria-label": t("Reactions"), style: place },
       REACTIONS.map((emoji) => (0, import_react43.createElement)("button", { key: emoji, type: "button", role: "menuitem", "aria-label": emoji, onClick: () => {
         close();
         react(emoji);
       } }, emoji))
-    ), popupRoot) : null,
-    panel?.kind === "more" && popupRoot ? (0, import_react_dom8.createPortal)((0, import_react43.createElement)(
+    ), messagePopupRoot(panel.node)) : null,
+    panel?.kind === "more" ? (0, import_react_dom8.createPortal)((0, import_react43.createElement)(
       "div",
       { ref: pop, className: "bt-menu", role: "menu", "aria-label": t("Message actions"), style: place },
       item(t("Copy"), CopyIcon, copy2),
       item(t("Download"), DownloadIcon, download3)
-    ), popupRoot) : null
+    ), messagePopupRoot(panel.node)) : null
   );
 }
 var MAX_THINKING_TIMES = 500;
@@ -76890,7 +76889,6 @@ function MemoryNotice({ shown }) {
 }
 function CleanPartHistory({ sessionId, roster, actions, useUi }) {
   const [open, setOpen] = (0, import_react87.useState)(false);
-  const popupRoot = (0, import_react87.useRef)(null);
   const close = () => setOpen(false);
   const label = t("Earlier messages");
   return (0, import_react87.createElement)(
@@ -76909,8 +76907,8 @@ function CleanPartHistory({ sessionId, roster, actions, useUi }) {
         import_dsh_client_ui_primitives.Modal,
         { open, title: label, onClose: close, className: "bt-clean-history" },
         (0, import_react87.createElement)(
-          PopupRoot.Provider,
-          { value: popupRoot },
+          "div",
+          { "data-bt-history": "" },
           (0, import_react87.createElement)(
             "div",
             { className: "bt-dialog-log" },
@@ -76922,7 +76920,7 @@ function CleanPartHistory({ sessionId, roster, actions, useUi }) {
               renderUserAttachments: (row) => (0, import_react87.createElement)(EarlierUserAttachments, { row, sessionId })
             })
           ),
-          (0, import_react87.createElement)("div", { ref: popupRoot })
+          (0, import_react87.createElement)("div", { "data-bt-history-popups": "" })
         )
       )
     )

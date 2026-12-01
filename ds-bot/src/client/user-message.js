@@ -13,7 +13,8 @@ import { CheckIcon, CloseIcon, CopyIcon, EyeIcon, FileIcon, HideIcon, ImageIcon 
 import { dateLocale, t } from './i18n.js'
 import { lruGet, lruSet } from './memo.js'
 import { noHover } from './motion.js'
-import { ESCAPE_PRIORITY, useEscape, usePopupRoot } from './overlay-hooks.js'
+import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
+import { messagePopupRoot } from './popup-ownership.js'
 import { clockLabel, messageClock } from './text.js'
 import { messageAnchor } from './message-jump.js'
 import { useFold } from './fold.js'
@@ -203,9 +204,9 @@ function loadEarlierImage(sessionId, attachmentId, preview = true) {
   return promise
 }
 
-function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, onClose }) {
+function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, alt, onClose }) {
   const [fullSrc, setFullSrc] = useState(null)
-  const popupRoot = usePopupRoot()
+  const open = popupRoot !== null
   useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX })
   useEffect(() => {
     if (!open || !sessionId || !attachmentId) {
@@ -244,7 +245,7 @@ function EarlierUserImage({ sessionId, attachment }) {
   const attachmentId = attachment?.attachmentId
   const cacheKey = sessionId && attachmentId ? `${sessionId}:${attachmentId}:p` : undefined
   const [src, setSrc] = useState(() => (cacheKey ? lruGet(earlierImageCache, cacheKey) ?? null : null))
-  const [zoomed, setZoomed] = useState(false)
+  const [popupRoot, setPopupRoot] = useState(null)
 
   useEffect(() => {
     if (!sessionId || !attachmentId) return undefined
@@ -268,9 +269,9 @@ function EarlierUserImage({ sessionId, attachment }) {
       className: 'bt-uimg-btn',
       title: name,
       'aria-label': name,
-      onClick: () => setZoomed(true),
+      onClick: event => setPopupRoot(messagePopupRoot(event.currentTarget)),
     }, h('img', { className: 'bt-uimg', src, alt: name, loading: 'lazy' })),
-    h(EarlierImageLightbox, { open: zoomed, previewSrc: src, sessionId, attachmentId, alt: name, onClose: () => setZoomed(false) }))
+    h(EarlierImageLightbox, { popupRoot, previewSrc: src, sessionId, attachmentId, alt: name, onClose: () => setPopupRoot(null) }))
 }
 
 // Rich attachment cards for earlier-part user messages in plugin mode, matching
