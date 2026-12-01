@@ -1315,6 +1315,7 @@ export const JA = {
   "Skip": "スキップ",
   "Submit": "送信",
   "Choose all that apply": "複数選択可",
+  "This question wasn't sent to {platform}; answer it here.": 'この質問は {platform} に送信されませんでした。ここで回答してください。',
   "Dismiss question": "質問を閉じる",
   "Dismiss": "閉じる",
   "Dismissed": "閉じました",

@@ -1329,6 +1329,7 @@ export const DE = {
   Skip: 'Überspringen',
   Submit: 'Absenden',
   'Choose all that apply': 'Mehrfachauswahl möglich',
+  "This question wasn't sent to {platform}; answer it here.": 'Diese Frage wurde nicht an {platform} gesendet. Beantworte sie hier.',
   'Dismiss question': 'Frage schließen',
   Dismiss: 'Schließen',
   Dismissed: 'Geschlossen',

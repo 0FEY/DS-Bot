@@ -1393,6 +1393,7 @@ export const ZH = {
   Skip: '跳过',
   Submit: '提交',
   'Choose all that apply': '可多选',
+  "This question wasn't sent to {platform}; answer it here.": '这个问题未发送到 {platform}，请在这里回答。',
   'Dismiss question': '关闭问题',
   Dismiss: '关闭',
   Dismissed: '已关闭',

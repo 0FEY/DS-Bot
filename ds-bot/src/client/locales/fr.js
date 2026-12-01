@@ -1315,6 +1315,7 @@ export const FR = {
   "Skip": "Passer",
   "Submit": "Envoyer",
   "Choose all that apply": "Plusieurs choix possibles",
+  "This question wasn't sent to {platform}; answer it here.": 'Cette question n’a pas été envoyée sur {platform} ; répondez-y ici.',
   "Dismiss question": "Fermer la question",
   "Dismiss": "Fermer",
   "Dismissed": "Fermé",

@@ -1329,6 +1329,7 @@ export const KO = {
   Skip: '건너뛰기',
   Submit: '제출',
   'Choose all that apply': '해당하는 항목 모두 선택',
+  "This question wasn't sent to {platform}; answer it here.": '이 질문은 {platform}(으)로 전송되지 않았습니다. 여기에서 답변하세요.',
   'Dismiss question': '질문 닫기',
   Dismiss: '닫기',
   Dismissed: '닫힘',
