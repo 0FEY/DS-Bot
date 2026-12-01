@@ -1134,3 +1134,132 @@ test('noteFailure deep-sanitizes arbitrary extended fields and blocks telemetry.
   assert.equal(first.nested.list[1].secret, 'sk-[hidden]')
   assert.equal(fourth.extra.raw, 'https://example.test/?authorization=[hidden]&ok=1')
 })
+
+test('cleanText and diagnostics report handle pathological Bearer/Basic and key=value inputs in linear time (ReDoS)', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-redos-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  t.mock.method(console, 'error', () => {})
+  const pathological = [
+    `Bearer${' '.repeat(200)}!`,
+    `Basic${'\t'.repeat(200)}!`,
+    `Bearer${'%20'.repeat(200)}!`,
+    `Bearer${'+++ '.repeat(200)}!`,
+    `authorization=Bearer${' '.repeat(200)}!`,
+    `authorization=Basic${' '.repeat(200)}"`,
+    `authorization=${' '.repeat(200)}Basic${' '.repeat(200)}"`,
+    `Bearer${' '.repeat(200)}[hidden]`,
+  ]
+  const started = performance.now()
+  for (const sample of pathological) cleanText(sample, { home: '' })
+  const elapsed = performance.now() - started
+  assert.ok(elapsed < 50, `pathological credential inputs must finish in linear time (<50ms), took ${elapsed.toFixed(1)}ms`)
+
+  const rt = host(home, { config: { diagnosticsFile: false } })
+  const reportStarted = performance.now()
+  const report = await rt.diagnostics.report({
+    clientErrors: pathological.map((text, index) => ({ time: index + 1, text })),
+  })
+  const reportElapsed = performance.now() - reportStarted
+  assert.ok(reportElapsed < 100, `diagnostics.report must not stall on pathological client errors (<100ms), took ${reportElapsed.toFixed(1)}ms`)
+  assert.match(report.markdown, /Recent browser errors/)
+  await rt.stop()
+})
+
+test('cleanText redacts percent-encoded private names in JSON/prose and encoded custom model fragments while preserving safe prose', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-encoded-names-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  t.mock.method(console, 'error', () => {})
+
+  // Multi-char percent-encoded private names match in JSON, prose, and encoded sentences,
+  // while word boundaries keep unrelated encoded words like `login%20as` or `alpha%20beta` intact.
+  const jsonAndProse = cleanText(
+    '{"team": "Secret%20Council", "alt": "Secret+Council", "cn": "%e7%a7%81%e5%af%86", "msg": "in%20Secret%20Council%20chat", "safe1": "login%20as", "safe2": "alpha%20beta", "math": "a+b"}',
+    {
+      home: '',
+      replacements: [
+        ['Secret Council', '[private group]', 'name'],
+        ['私密', '[private Bot]', 'name'],
+        ['in a', '[private group]', 'name'],
+        ['a b', '[private Bot]', 'name'],
+      ],
+    },
+  )
+  assert.equal(jsonAndProse.includes('Secret%20Council'), false)
+  assert.equal(jsonAndProse.includes('Secret+Council'), false)
+  assert.equal(jsonAndProse.includes('%e7%a7%81%e5%af%86'), false)
+  assert.match(jsonAndProse, /"team": "\[private group\]"/)
+  assert.match(jsonAndProse, /"alt": "\[private group\]"/)
+  assert.match(jsonAndProse, /"cn": "\[private Bot\]"/)
+  assert.match(jsonAndProse, /"msg": "in%20\[private group\]%20chat"/)
+  assert.match(jsonAndProse, /"safe1": "login%20as"/)
+  assert.match(jsonAndProse, /"safe2": "alpha%20beta"/)
+  assert.match(jsonAndProse, /"math": "a\+b"/)
+
+  const rt = host(home, {
+    state: {
+      bots: {
+        pub: { id: 'pub', name: 'Chief', model: 'corp-gw/internal model', appliedModel: '内部网关/私密模型' },
+        pubGeneric: { id: 'pubGeneric', name: 'Helper', model: 'gw/own chat', appliedModel: 'corp/私' },
+        priv: { id: 'priv', name: '秘', private: true, sessionId: 'priv-sess', model: 'deepseek/deepseek-chat' },
+      },
+      mainBotIds: ['pub'],
+      rooms: {
+        rPriv: { id: 'rPriv', name: 'Secret Council', members: ['pub', 'priv'] },
+      },
+    },
+  })
+
+  // 1. Strict private-source entry redacts both multi-char and 1-char percent-encoded private names in JSON/prose.
+  rt.noteFailure({
+    source: 'turn',
+    text: '{"team": "Secret%20Council", "bot": "%E7%A7%98", "lower": "%e7%a7%98"} failed for Secret%20Council',
+    bot: '秘',
+    sessionId: 'priv-sess',
+    where: 'group "Secret Council"',
+  })
+  // 2. Public entry scrubs percent-encoded custom model fragments (spaces, slashes, non-ASCII)
+  //    in JSON, prose, and URLs, while keeping normal prose (`own chat`) and unrelated non-private percent words (`%E7%A7%98%E9%92%A5`) intact.
+  rt.noteFailure({
+    source: 'api',
+    text: 'failed in own chat: {"team": "Secret%20Council", "model": "internal%20model", "alt": "internal+model", "ref1": "corp-gw%2Finternal%20model", "ref2": "corp-gw/internal%20model", "prov": "%E5%86%85%E9%83%A8%E7%BD%91%E5%85%B3", "cnModel": "%e7%a7%81%e5%af%86%e6%a8%a1%e5%9e%8b", "generic": "own%20chat", "shortCn": "%E7%A7%81"} model=own%20chat provider=%E7%A7%81 GET /models/%E7%A7%81 GET /docs/%E7%A7%98%E9%92%A5',
+    bot: 'Chief',
+    where: 'own chat',
+  })
+
+  const [privateEntry, publicEntry] = await rt.diagnostics.entries()
+  for (const leaked of ['Secret%20Council', '%E7%A7%98', '%e7%a7%98']) {
+    assert.equal(privateEntry.text.includes(leaked), false, `private entry leaked: ${leaked}`)
+  }
+  assert.match(privateEntry.text, /"team": "\[private group\]"/)
+  assert.match(privateEntry.text, /"bot": "\[private Bot\]"/)
+  assert.match(privateEntry.text, /"lower": "\[private Bot\]"/)
+
+  assert.equal(publicEntry.where, 'own chat')
+  assert.match(publicEntry.text, /^failed in own chat:/)
+  for (const leaked of [
+    'Secret%20Council',
+    'internal%20model',
+    'internal+model',
+    'corp-gw%2Finternal%20model',
+    'corp-gw/internal%20model',
+    '%E5%86%85%E9%83%A8%E7%BD%91%E5%85%B3',
+    '%e7%a7%81%e5%af%86%e6%a8%a1%e5%9e%8b',
+  ]) {
+    assert.equal(publicEntry.text.includes(leaked), false, `public entry leaked: ${leaked}`)
+  }
+  assert.match(publicEntry.text, /"model": "custom\/\[hidden\]"/)
+  assert.match(publicEntry.text, /"alt": "custom\/\[hidden\]"/)
+  assert.match(publicEntry.text, /"ref1": "custom\/\[hidden\]"/)
+  assert.match(publicEntry.text, /"ref2": "custom\/\[hidden\]"/)
+  assert.match(publicEntry.text, /"prov": "custom\/\[hidden\]"/)
+  assert.match(publicEntry.text, /"cnModel": "custom\/\[hidden\]"/)
+  assert.match(publicEntry.text, /model=custom\/\[hidden\]/)
+  assert.match(publicEntry.text, /provider=custom\/\[hidden\]/)
+  assert.match(publicEntry.text, /GET \/models\/custom\/\[hidden\]/)
+  assert.match(publicEntry.text, /GET \/docs\/%E7%A7%98%E9%92%A5/, 'unrelated non-private percent-encoded word must not be corrupted by 1-char private name')
+
+  // Second clean pass via report() must remain idempotent with no nested placeholders.
+  const report = await rt.diagnostics.report()
+  assert.doesNotMatch(report.markdown, /\[private \[private|custom\/\[hidden\]\/\[hidden\]/)
+  await rt.stop()
+})

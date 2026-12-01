@@ -34,12 +34,12 @@ const CREDENTIALS = [
   [/\bAIza[A-Za-z0-9_-]{20,}/g, '[hidden]'],
   // JSON web tokens: three base64url parts, the first always starting eyJ.
   [/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, '[hidden]'],
-  [/\b(Bearer|Basic)((?:[ \t]+|%20|\+)+)(?!\[hidden\])(?:%(?!20|0[9AaDd])[0-9A-Fa-f]{2}|[A-Za-z0-9._~+/=*-]){4,}/gi, '$1$2[hidden]'],
+  [/\b(Bearer|Basic)((?:[ \t]|%20|\+)+)(?!\[hidden\])(?:%(?!20|0[9AaDd])[0-9A-Fa-f]{2}|[A-Za-z0-9._~+/=*-]){4,}/gi, '$1$2[hidden]'],
 ]
 // Runs after `redactQueryCredentials`, skipping matches whose key starts inside a
 // parsed URL query key span while standalone key/password fields still consume `&`
 // and `#` inside the credential value instead of leaking suffixes.
-const KEY_VALUE_CREDENTIAL_RE = /(?<![A-Za-z0-9_?&#\[-])(["']?(?:api[_-]?key|authorization|x-api-key|password|secret)["']?\s*[:=]\s*["']?)(?!\[hidden\]|(?:Bearer|Basic)(?:[ \t]+|%20|\+)+\[hidden\])(?:(?:Bearer|Basic)[ \t]+[^\s"',}]+|[^\s"',}]{6,})/gi
+const KEY_VALUE_CREDENTIAL_RE = /(?<![A-Za-z0-9_?&#[-])(["']?(?:api[_-]?key|authorization|x-api-key|password|secret)["']?\s*[:=]\s*["']?)(?!\[hidden\]|(?:Bearer|Basic)(?:[ \t]|%20|\+)+\[hidden\])(?:(?:Bearer|Basic)[ \t]+[^\s"',}]+|[^\s"',}]{6,})/gi
 
 const QUERY_CREDENTIAL_KEYS = new Set([
   'token', 'access_token', 'refresh_token', 'id_token', 'session_token',
@@ -218,55 +218,96 @@ const encodedHexPattern = encoded => escapeRegExp(encoded).replace(/%[0-9A-Fa-f]
   const digits = hex.slice(1)
   return '%' + [...digits].map(ch => /[A-Za-z]/.test(ch) ? `[${ch.toLowerCase()}${ch.toUpperCase()}]` : ch).join('')
 })
+const encodedBoundaryPattern = (value, encoded) => {
+  const left = /^[A-Za-z0-9_]/.test(value) ? '(?:(?<![A-Za-z0-9_%])|(?<=%[0-9A-Fa-f]{2}))' : ''
+  const right = /[A-Za-z0-9_]$/.test(value) ? '(?![A-Za-z0-9_])' : ''
+  return `${left}${encodedHexPattern(encoded)}${right}`
+}
 const contextualEncodedName = encoded => `(?<=[/@=?&#])${encodedHexPattern(encoded)}(?=[/?#&\\s"'` + '`' + `()<>\\]{}]|$)`
 const contextualPlusEncodedName = encoded => `(?<=[=?&#])${encodedHexPattern(encoded)}(?=[/?#&\\s"'` + '`' + `()<>\\]{}]|$)`
+const encodedVariants = (value) => {
+  const variants = []
+  const seen = new Set()
+  const add = (candidate) => {
+    if (typeof candidate !== 'string' || candidate === value || !candidate.includes('%') || seen.has(candidate)) return
+    seen.add(candidate)
+    variants.push(candidate)
+  }
+  try { add(encodeURIComponent(value)) } catch {}
+  try { add(encodeURI(value)) } catch {}
+  return variants
+}
+const isShortAsciiWords = value => /^[A-Za-z0-9_]+(?:[ \t]+[A-Za-z0-9_]+)+$/.test(value)
+  && value.split(/[ \t]+/).every(word => word.length <= 2)
 const GENERIC_MODEL_WORDS = new Set([
   'chat', 'default', 'model', 'models', 'auto', 'base', 'main', 'pro', 'mini',
   'fast', 'lite', 'plus', 'max', 'code', 'text', 'test', 'dev', 'local', 'custom',
   'error', 'failed', 'host', 'turn', 'group', 'own', 'bot', 'api', 'key', 'token',
 ])
-const contextualModelPart = value => `(?<=\\b(?:provider|model|appliedModel|modelRef)["']?[ \\t]{0,4}[:=][ \\t]{0,4}["']?)${escapeRegExp(value)}(?![A-Za-z0-9_-])`
+const isGenericOrShortModelPart = (value) => {
+  if (ASCII_WORD.test(value)) return value.length <= 2 || GENERIC_MODEL_WORDS.has(value.toLowerCase())
+  if (/^[A-Za-z0-9_ ]+$/.test(value)) {
+    const words = value.trim().split(/\s+/).filter(Boolean)
+    return words.length > 0 && words.every(word => word.length <= 2 || GENERIC_MODEL_WORDS.has(word.toLowerCase()))
+  }
+  return [...value].length < 2
+}
+const MODEL_CONTEXT_PREFIX = '(?<=\\b(?:provider|model|appliedModel|modelRef)["\']?[ \\t]{0,4}[:=][ \\t]{0,4}["\']?)'
+const contextualModelPart = value => `${MODEL_CONTEXT_PREFIX}${escapeRegExp(value)}(?![A-Za-z0-9_-]|\\/\\[hidden\\])`
+const contextualEncodedModelPart = encoded => `${MODEL_CONTEXT_PREFIX}${encodedHexPattern(encoded)}(?!%[0-9A-Fa-f]{2}|[A-Za-z0-9_-]|\\/\\[hidden\\])`
 const replaceNamed = (text, named, { strictNames = false } = {}) => {
   if (named.length === 0) return text
   const labels = new Map()
   const foldedLabels = new Map()
   const alternatives = []
+  const addFolded = (encoded, label) => {
+    const lower = encoded.toLowerCase()
+    if (!foldedLabels.has(lower)) foldedLabels.set(lower, label)
+  }
   for (const [value, label, kind] of named) {
     if (!labels.has(value)) labels.set(value, label)
     const isModelPart = kind === 'model-part' || (kind === 'model' && !value.includes('/'))
     const always = kind === 'id' || kind === 'model-ref' || (kind === 'model' && value.includes('/')) || strictNames
-    let encoded
-    try {
-      const candidate = encodeURIComponent(value)
-      if (candidate !== value && candidate.includes('%')) encoded = candidate
-    } catch {}
-    if (encoded !== undefined && !isModelPart) {
-      const lower = encoded.toLowerCase()
-      if (!foldedLabels.has(lower)) foldedLabels.set(lower, label)
-      alternatives.push(contextualEncodedName(encoded))
-      if (encoded.includes('%20')) {
-        const plusEncoded = encoded.replace(/%20/g, '+')
-        const plusLower = plusEncoded.toLowerCase()
-        if (!foldedLabels.has(plusLower)) foldedLabels.set(plusLower, label)
-        alternatives.push(contextualPlusEncodedName(plusEncoded))
-      }
-    }
+    const variants = encodedVariants(value)
     if (isModelPart) {
       // Split custom provider/model fragments that are very short (`gw`, `ai`, `in`)
-      // or generic words (`chat`, `default`, `pro`) must never blanket-scrub normal
-      // prose or `own chat`; match them only beside explicit provider/model labels.
-      if (ASCII_WORD.test(value)) {
-        if (value.length <= 2 || GENERIC_MODEL_WORDS.has(value.toLowerCase())) {
-          alternatives.push(contextualModelPart(value))
-          continue
+      // or generic words (`chat`, `default`, `pro`, `own chat`) must never
+      // blanket-scrub normal prose or `own chat`; match them only beside explicit
+      // provider/model labels.
+      const restricted = isGenericOrShortModelPart(value)
+      for (const encoded of variants) {
+        addFolded(encoded, label)
+        if (!restricted) {
+          alternatives.push(encodedBoundaryPattern(value, encoded))
+        } else {
+          alternatives.push(contextualEncodedModelPart(encoded))
+          if ([...value].length === 1) alternatives.push(contextualEncodedName(encoded))
         }
-        alternatives.push(`(?<![A-Za-z0-9_])${escapeRegExp(value)}(?![A-Za-z0-9_])`)
-      } else if ([...value].length >= 2) {
-        alternatives.push(escapeRegExp(value))
-      } else {
+        if (encoded.includes('%20')) {
+          const plusEncoded = encoded.replace(/%20/g, '+')
+          addFolded(plusEncoded, label)
+          alternatives.push(restricted ? contextualEncodedModelPart(plusEncoded) : encodedBoundaryPattern(value, plusEncoded))
+        }
+      }
+      if (restricted) {
         alternatives.push(contextualModelPart(value))
+      } else if (ASCII_WORD.test(value)) {
+        alternatives.push(`(?<![A-Za-z0-9_])${escapeRegExp(value)}(?![A-Za-z0-9_])`)
+      } else {
+        alternatives.push(escapeRegExp(value))
       }
       continue
+    }
+    const broadEncoded = [...value].length >= 2 || always
+    for (const encoded of variants) {
+      addFolded(encoded, label)
+      alternatives.push(broadEncoded ? encodedBoundaryPattern(value, encoded) : contextualEncodedName(encoded))
+      if (encoded.includes('%20')) {
+        const plusEncoded = encoded.replace(/%20/g, '+')
+        addFolded(plusEncoded, label)
+        const broadPlus = always || ([...value].length >= 2 && !isShortAsciiWords(value))
+        alternatives.push(broadPlus ? encodedBoundaryPattern(value, plusEncoded) : contextualPlusEncodedName(plusEncoded))
+      }
     }
     if (ASCII_WORD.test(value)) {
       // One or two ASCII letters are ordinary prose far too often. Private-source
