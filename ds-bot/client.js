@@ -789,6 +789,9 @@ var init_zh = __esm({
       "Delete {name}?": "删除 {name}？",
       "Delete Bot": "删除 Bot",
       "Click again to delete. Its chats are archived.": "再点一次删除，它的对话会归档。",
+      "{names} will have no admin.": "{names} 将没有管理员。",
+      "1 background task stops.": "1 个后台任务会停止。",
+      "{count} background tasks stop.": "{count} 个后台任务会停止。",
       "Removes the Bot from the team.": "把这个 Bot 从团队里移除。",
       "Pick a model and {name} can start.": "选好模型，{name} 就能开始工作。",
       "Permissions": "权限",
@@ -4316,6 +4319,9 @@ var init_ja = __esm({
       "Delete {name}?": "{name} を削除しますか？",
       "Delete Bot": "Bot を削除",
       "Click again to delete. Its chats are archived.": "もう一度クリックすると削除します。チャット履歴はアーカイブされます。",
+      "{names} will have no admin.": "{names} の管理者がいなくなります。",
+      "1 background task stops.": "バックグラウンドタスク 1 件が停止します。",
+      "{count} background tasks stop.": "バックグラウンドタスク {count} 件が停止します。",
       "Removes the Bot from the team.": "この Bot をチームから削除します。",
       "Pick a model and {name} can start.": "モデルを選択すると {name} が稼働できるようになります。",
       "Permissions": "権限",
@@ -8227,6 +8233,9 @@ var init_ko = __esm({
       "Delete {name}?": "{name}을(를) 삭제하시겠습니까?",
       "Delete Bot": "Bot 삭제",
       "Click again to delete. Its chats are archived.": "삭제하려면 한 번 더 클릭하세요. 대화 내역은 보관됩니다.",
+      "{names} will have no admin.": "{names}에 관리자가 없어집니다.",
+      "1 background task stops.": "백그라운드 작업 1개가 중지됩니다.",
+      "{count} background tasks stop.": "백그라운드 작업 {count}개가 중지됩니다.",
       "Removes the Bot from the team.": "이 Bot을 팀에서 제거합니다.",
       "Pick a model and {name} can start.": "모델을 선택하면 {name}이(가) 작업을 시작할 수 있습니다.",
       "Permissions": "권한",
@@ -12172,6 +12181,9 @@ var init_es = __esm({
       "Delete {name}?": "¿Eliminar a {name}?",
       "Delete Bot": "Eliminar Bot",
       "Click again to delete. Its chats are archived.": "Haz clic de nuevo para eliminar. Sus chats se archivarán.",
+      "{names} will have no admin.": "Sin administrador: {names}.",
+      "1 background task stops.": "Se detendrá 1 tarea en segundo plano.",
+      "{count} background tasks stop.": "Se detendrán {count} tareas en segundo plano.",
       "Removes the Bot from the team.": "Elimina al Bot del equipo.",
       "Pick a model and {name} can start.": "Elige un modelo y {name} podrá empezar.",
       "Permissions": "Permisos",
@@ -16106,6 +16118,9 @@ var init_fr = __esm({
       "Delete {name}?": "Supprimer {name} ?",
       "Delete Bot": "Supprimer le Bot",
       "Click again to delete. Its chats are archived.": "Cliquez à nouveau pour supprimer. Ses discussions seront archivées.",
+      "{names} will have no admin.": "Sans admin ensuite : {names}.",
+      "1 background task stops.": "1 tâche en arrière-plan s’arrêtera.",
+      "{count} background tasks stop.": "{count} tâches en arrière-plan s’arrêteront.",
       "Removes the Bot from the team.": "Retire le Bot de l’équipe.",
       "Pick a model and {name} can start.": "Choisissez un modèle pour que {name} puisse commencer.",
       "Permissions": "Autorisations",
@@ -20017,6 +20032,9 @@ var init_de = __esm({
       "Delete {name}?": "{name} löschen?",
       "Delete Bot": "Bot löschen",
       "Click again to delete. Its chats are archived.": "Zum Löschen erneut klicken. Seine Chats werden archiviert.",
+      "{names} will have no admin.": "Danach ohne Admin: {names}.",
+      "1 background task stops.": "1 Hintergrundaufgabe wird beendet.",
+      "{count} background tasks stop.": "{count} Hintergrundaufgaben werden beendet.",
       "Removes the Bot from the team.": "Entfernt den Bot aus dem Team.",
       "Pick a model and {name} can start.": "Wähle ein Modell, damit {name} starten kann.",
       "Permissions": "Berechtigungen",
@@ -44023,6 +44041,10 @@ var SECRET_CSS = `
 @media (prefers-reduced-motion:reduce){.bt-secret-glide{transition:none}.bt-secret-check,.bt-secret-done,.bt-secret-ok,.bt-secret-edit{animation:none}}
 `;
 
+// src/client/task-status.js
+var ACTIVE_TASK_STATUSES = /* @__PURE__ */ new Set(["running", "waiting_work", "waiting_approval"]);
+var isActiveTask = (task) => task !== void 0 && task !== null && ACTIVE_TASK_STATUSES.has(task.status);
+
 // src/client/model-menu.js
 var import_react25 = require("react");
 var import_react_dom2 = require("react-dom");
@@ -48741,6 +48763,15 @@ function MemoryCard({ bot, actions }) {
     )
   );
 }
+function deleteConsequences(bot, roster) {
+  const orphaned = (roster?.rooms ?? []).filter((room2) => room2.admin === bot.id && room2.members?.includes(bot.id));
+  const stopping = (bot.tasks ?? []).filter(isActiveTask).length;
+  const parts = [];
+  if (orphaned.length) parts.push(t("{names} will have no admin.", { names: orphaned.map((room2) => room2.name).join(", ") }));
+  if (stopping === 1) parts.push(t("1 background task stops."));
+  else if (stopping > 1) parts.push(t("{count} background tasks stop.", { count: stopping }));
+  return parts;
+}
 function BotSettingsForm({ bot, roster, actions, run: run2 }) {
   const readOnly = Boolean(roster?.readOnly);
   const [editing, setEditing] = (0, import_react35.useState)(false);
@@ -48919,7 +48950,7 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
           "span",
           { className: "bt-set-copy" },
           (0, import_react35.createElement)("span", { className: "bt-bs-label" }, confirming ? t("Delete {name}?", { name: bot.name }) : t("Delete Bot")),
-          (0, import_react35.createElement)("span", { className: "bt-set-hint" }, confirming ? t("Click again to delete. Its chats are archived.") : t("Removes the Bot from the team."))
+          (0, import_react35.createElement)("span", { className: "bt-set-hint" }, confirming ? [t("Click again to delete. Its chats are archived."), ...deleteConsequences(bot, roster)].join(" ") : t("Removes the Bot from the team."))
         ),
         (0, import_react35.createElement)("span", { className: "bt-chevron" }, (0, import_react35.createElement)(ChevronRightIcon))
       )
@@ -53786,8 +53817,6 @@ function alwaysAllowScopeLabel(alwaysAllow) {
 
 // src/client/bot-tasks.js
 var import_react44 = require("react");
-var ACTIVE_TASK_STATUSES = /* @__PURE__ */ new Set(["running", "waiting_work", "waiting_approval"]);
-var isActiveTask = (task) => task !== void 0 && task !== null && ACTIVE_TASK_STATUSES.has(task.status);
 var taskSort = (a, b2) => {
   const aRank = a.status === "waiting_approval" ? 0 : isActiveTask(a) ? 1 : 2;
   const bRank = b2.status === "waiting_approval" ? 0 : isActiveTask(b2) ? 1 : 2;
