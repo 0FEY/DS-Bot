@@ -80,17 +80,26 @@ export function psLstart(output) {
 // higher-privilege or SYSTEM service (e.g. svchost.exe) so it never deadlocks the lock,
 // while timeouts or missing shells still return undefined (fail-closed). The absolute
 // powershell.exe under SystemRoot goes first, a bare one is the fallback for a machine
-// whose SystemRoot a minimal image or sandbox does not carry.
-function powershellFileTime(pid) {
+// whose SystemRoot a minimal image or sandbox does not carry — and only a missing shell
+// (ENOENT) earns that fallback: a probe the shell answered, a timeout (ETIMEDOUT, a
+// killed probe) or any other failure means the identity cannot be known, never that the
+// process exited, so it stays undefined and the bare shell is not pointlessly retried.
+// -NoLogo and -NoProfile shave the banner and the profile scripts off the start, but the
+// first PowerShell on a machine still cold-starts the CLR, which under boot load or on a
+// loaded CI runner takes seconds — far past a heartbeat-sized timeout. This probe only
+// ever runs when a lock is claimed, the import checks the old team, or a stale lock is
+// probed for takeover, never on a heartbeat, so it carries the real cold-start budget.
+const POWERSHELL_PROBE_MS = 10_000
+function powershellFileTime(pid, execFile = execFileSync) {
   const command = `try { $p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p.HasExited) { 'EXITED' } else { $p.StartTime.ToFileTimeUtc() } } catch { $e = $_.Exception; while ($null -ne $e -and $null -ne $e.InnerException) { $e = $e.InnerException }; if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { 'EXITED' } elseif (($e -is [System.ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 5) -or $e -is [System.UnauthorizedAccessException]) { 'DENIED' } else { throw } }`
-  const options = { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
+  const options = { encoding: 'utf8', timeout: POWERSHELL_PROBE_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
   const shell = process.env.SystemRoot
     ? win32.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     : 'powershell.exe'
   const candidates = shell === 'powershell.exe' ? [shell] : [shell, 'powershell.exe']
   for (const candidate of candidates) {
     try {
-      const trimmed = execFileSync(candidate, ['-NoProfile', '-NonInteractive', '-Command', command], options).trim()
+      const trimmed = execFile(candidate, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command], options).trim()
       if (trimmed === 'EXITED' || trimmed === 'DENIED') return null
       return /^\d+$/.test(trimmed) ? trimmed : undefined
     } catch (error) {
@@ -106,16 +115,19 @@ function powershellFileTime(pid) {
 // unsupported platform, a timed-out probe, no /proc). Linux reads one pure-memory file;
 // macOS forks ps once per claim and per rare stale-lock probe — never on a fresh
 // heartbeat path; Windows pays one cold-starting PowerShell for the same rare cases. The
-// pid must be a positive integer: it ends up in a file path and a shell command line.
-export function processStartDefault(platform, pid) {
+// pid must be a positive integer: it ends up in a file path and a shell command line. The
+// `execFile` seam exists for tests; callers pass nothing and get node's execFileSync.
+export function processStartDefault(platform, pid, { execFile = execFileSync } = {}) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined
   try {
     if (platform === 'linux' || platform === 'android') {
       return procStatStart(readFileSync(`/proc/${pid}/stat`, 'utf8'), pid)
     }
     if (platform === 'darwin') {
-      const output = execFileSync('ps', ['-o', 'state=,lstart=', '-p', String(pid)], {
-        encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'],
+      const output = execFile('ps', ['-o', 'state=,lstart=', '-p', String(pid)], {
+        // ps itself starts in milliseconds, but on a runner crawling under load even that
+        // can stall past a heartbeat-sized timeout — and this fork never runs hot.
+        encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'],
         // LC_ALL pins the date format, but not the timezone: a machine that changes its
         // timezone (or lives through a DST jump) would print a different string for the
         // very same process, and the probe would misread a live holder as a reused pid.
@@ -124,7 +136,7 @@ export function processStartDefault(platform, pid) {
       return psLstart(output)
     }
     if (platform === 'win32') {
-      const start = powershellFileTime(pid)
+      const start = powershellFileTime(pid, execFile)
       return typeof start === 'string' ? `win:${start}` : start
     }
   } catch {}

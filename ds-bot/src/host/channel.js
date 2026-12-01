@@ -801,7 +801,7 @@ export function install(rt) {
         }
         case 'earlier':
           await rt.load()
-          return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined))
+          return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined, body.deliverables === true))
         case 'session-mentions': {
           const { sessionId, seqs } = body
           if (typeof sessionId !== 'string' || !/^[\w-]{1,128}$/.test(sessionId)
@@ -1231,12 +1231,14 @@ export function install(rt) {
         case 'avatar':
         case 'room-chat':
         case 'file-download':
-        case 'markdown-image':
         case 'usage-summary':
         case 'memory-edit':
         case 'memory-add':
           await rt.load()
           return ok(await rt.mobileEndpoint(endpoint, body))
+        case 'markdown-image':
+          await rt.load()
+          return ok(await rt.mobileEndpoint(endpoint, body, { allowAgentArtifacts: !remote }))
         case 'image':
           if (remote && body?.parent != null && String(body.parent).trim() !== '') {
             return fail('Session logs are read on the computer', 'bot/refused')
@@ -1829,22 +1831,28 @@ export function install(rt) {
     }
     let accepted = false
     try {
+      const sendPrompt = async (modeToUse) => {
+        try {
+          await ctx.sessionController.prompt({
+            requestId,
+            sessionId,
+            mode: modeToUse,
+            content: blocks,
+          }, AbortSignal.timeout(30_000))
+        } catch (error) {
+          if (rt.isCorruptSessionError?.(error)) {
+            throw await rt.decorateCorruptSessionError(sessionId, error)
+          }
+          throw error
+        }
+      }
       try {
-        await ctx.sessionController.prompt({
-          requestId,
-          sessionId,
-          mode: promptMode,
-          content: blocks,
-        }, AbortSignal.timeout(30_000))
+        await sendPrompt(promptMode)
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        await ctx.sessionController.prompt({
-          requestId,
-          sessionId,
-          mode: 'queue',
-          content: blocks,
-        }, AbortSignal.timeout(30_000))
+        await sendPrompt('queue')
       }
+      rt.clearCorruptSession?.(sessionId)
       accepted = true
       rt.noteSendPrompted?.(sessionId, requestId)
       return { sessionId, alreadyAdmitted: false, durable: false }

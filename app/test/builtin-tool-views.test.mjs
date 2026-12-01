@@ -25,6 +25,7 @@ const { outputFiles } = await build({
   platform: 'browser',
   write: false,
   logLevel: 'silent',
+  nodePaths: [fileURLToPath(new URL('../node_modules', import.meta.url))],
   external: ['react', 'react-dom'],
   plugins: [{
     name: 'builtin-tool-views-stubs',
@@ -47,6 +48,7 @@ const { outputFiles } = await build({
       bundler.onResolve({ filter: /(dsh-primitives|primitives)\.js$/ }, () => ({ path: 'primitives.js', namespace: 'btv-stub' }))
       bundler.onLoad({ filter: /.*/, namespace: 'btv-stub' }, () => ({
         contents: `
+          export const MarkdownText = ({ text }) => text
           export const writeClipboard = async (text) => { globalThis.__copied.push(text); return true }
           export const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ''))?.[1] ?? ''
           export const fileSizeText = bytes => (Number.isFinite(bytes) ? bytes + ' B' : '')
@@ -76,6 +78,9 @@ const react = {
     return [cell.value, next => { cell.value = typeof next === 'function' ? next(cell.value) : next }]
   },
   useRef: initial => slot(() => ({ current: initial })),
+  createContext: value => ({ _current: value, Provider: ({ children }) => children }),
+  useContext: ctx => ctx._current,
+  useId: () => 'btv-id',
   useEffect: () => {},
   useLayoutEffect: () => {},
   useMemo: make => make(),
