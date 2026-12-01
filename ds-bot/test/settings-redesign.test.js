@@ -1188,7 +1188,9 @@ test('Overview lists a Bot the model stopped once, and the Bots list shows engin
       schedules: () => Promise.resolve({ available: true, tasks: [] }),
     }
     const draw = (page, extra = actions) => harness.render(harness.React.createElement(SettingsDialog, { page, id: null, roster, actions: extra, useUpdate: sel => sel({}) }))
-    draw('overview')
+    // Before the providers answer, keyless Writer waits for its key row instead of showing a failure.
+    const first = findAll(draw('overview'), n => n.props?.className === 'bt-ov-alert')
+    assert.deepEqual(first.map(alert => textOf(findAll(alert, n => n.props?.className === 'bt-ov-alert-title')[0])), ['Coder'])
     await new Promise(resolve => setTimeout(resolve, 0))
     draw('overview')
     await new Promise(resolve => setTimeout(resolve, 0))
@@ -1216,6 +1218,18 @@ test('Overview lists a Bot the model stopped once, and the Bots list shows engin
     const bare = findAll(draw('overview', noOpen), n => n.props?.className === 'bt-ov-alert')
     assert.equal(bare.length, 2)
     assert.equal(findAll(bare[1], n => n.type === 'button').length, 0)
+    assert.equal(findAll(bare[1], n => n.props?.className === 'bt-badge bt-badge-main').length, 0)
+
+    // A stopped Main Bot wears its star in the row.
+    harness.unmount()
+    roster.mainBotIds = ['chief', 'coder']
+    draw('overview')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    draw('overview')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const starred = findAll(draw('overview'), n => n.props?.className === 'bt-ov-alert')
+    assert.equal(findAll(starred[1], n => n.props?.className === 'bt-badge bt-badge-main').length, 1)
+    roster.mainBotIds = ['chief']
 
     harness.unmount()
     const list = draw('bots')

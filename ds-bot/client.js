@@ -71962,7 +71962,7 @@ function Attention({ roster, actions, run: run2, view, setView, loaded, needsMod
   }));
   const blind = keyMissing && loaded && missing.length === 0;
   const keyed = new Set(missing.flatMap((entry) => entry.users).map((bot) => bot.id));
-  const stuck = (roster.bots ?? []).filter((bot) => bot.blocked !== void 0 && !keyed.has(bot.id));
+  const stuck = (roster.bots ?? []).filter((bot) => bot.blocked !== void 0 && !keyed.has(bot.id) && (loaded || !needsKey(bot, roster)));
   const canOpen = typeof actions.openSession === "function";
   if (missing.length === 0 && !needsModel && !blind && stuck.length === 0) return null;
   return (0, import_react79.createElement)(
@@ -71984,7 +71984,7 @@ function Attention({ roster, actions, run: run2, view, setView, loaded, needsMod
     stuck.map((bot) => (0, import_react79.createElement)(
       "div",
       { key: `blocked:${bot.id}`, className: "bt-ov-alert" },
-      (0, import_react79.createElement)(BotAvatar, { bot, size: 32, main: (roster.mainBotIds ?? []).includes(bot.id), badge: false, live: false }),
+      (0, import_react79.createElement)(BotAvatar, { bot, size: 32, main: (roster.mainBotIds ?? []).includes(bot.id), live: false }),
       (0, import_react79.createElement)(
         "span",
         { className: "bt-ov-alert-copy" },

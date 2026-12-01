@@ -72,9 +72,10 @@ function Attention({ roster, actions, run, view, setView, loaded, needsModel, ke
     void actions.refreshModels?.()
   }))
   const blind = keyMissing && loaded && missing.length === 0
-  // A Bot stopped by a missing key is already named in its key row.
+  // A Bot stopped by a missing key is already named in its key row. Until the providers
+  // answer, the roster's keyless models stand in, so the row does not flash as a failure.
   const keyed = new Set(missing.flatMap(entry => entry.users).map(bot => bot.id))
-  const stuck = (roster.bots ?? []).filter(bot => bot.blocked !== undefined && !keyed.has(bot.id))
+  const stuck = (roster.bots ?? []).filter(bot => bot.blocked !== undefined && !keyed.has(bot.id) && (loaded || !needsKey(bot, roster)))
   const canOpen = typeof actions.openSession === 'function'
   if (missing.length === 0 && !needsModel && !blind && stuck.length === 0) return null
   return h('section', { className: 'bt-ov-attention', 'aria-label': t('Needs your attention') },
@@ -88,7 +89,7 @@ function Attention({ roster, actions, run, view, setView, loaded, needsModel, ke
         : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => navigate('models') }, t('Open')))),
     // The fix card lives in the Bot's own chat, which opens behind Settings unless Settings closes first.
     stuck.map(bot => h('div', { key: `blocked:${bot.id}`, className: 'bt-ov-alert' },
-      h(BotAvatar, { bot, size: 32, main: (roster.mainBotIds ?? []).includes(bot.id), badge: false, live: false }),
+      h(BotAvatar, { bot, size: 32, main: (roster.mainBotIds ?? []).includes(bot.id), live: false }),
       h('span', { className: 'bt-ov-alert-copy' },
         h('span', { className: 'bt-ov-alert-title' }, bot.name),
         h('span', { className: 'bt-ov-alert-meta' }, bot.blocked.status !== undefined
