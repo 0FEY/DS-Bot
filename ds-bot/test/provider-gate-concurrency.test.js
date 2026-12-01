@@ -623,7 +623,7 @@ test('provider-gate ignores non-congestion errors, aborts queued waiters promptl
   const { rt, harness } = await setupLoopRuntime(t, {
     adapter: new EdgeAdapter(),
     groupOwners,
-    config: { providerGateRecoveryMs: 40 },
+    config: { providerGateRecoveryMs: 400 },
   })
   const agents = await Promise.all(sids.map(sid => harness.create(sid, { provider: 'custom-relay', model: 'm' })))
 
@@ -659,7 +659,7 @@ test('provider-gate ignores non-congestion errors, aborts queued waiters promptl
   await Promise.all([agents[0].whenIdle(), agents[1].whenIdle()])
 
   // 4) After recoveryWindowMs idle, limit resets back to Infinity.
-  await new Promise(resolve => setTimeout(resolve, 60))
+  await new Promise(resolve => setTimeout(resolve, 450))
   assert.equal(rt.providerGateSnapshot()['custom-relay'].limit, Infinity, 'idle provider must reset back to unbounded')
 })
 
@@ -792,23 +792,186 @@ test('restart pacing still serializes continuations after a silent interruption 
   assert.equal(maxConcurrentResume, 1)
 })
 
-test('in-place plugin reload disposes gate without aborting live or queued DSH streams', async () => {
+test('in-place plugin reload preserves active streams, queued waiters, and congestion limits without bursting', async () => {
+  const sharedLlm = {}
+  const makeHost = () => {
+    let streamHandler
+    let disposeEffect
+    const dispatchedNotes = []
+    const ctx = {
+      llm: sharedLlm,
+      on: (name, fn) => {
+        if (name === 'llm/stream') streamHandler = fn
+        return () => {}
+      },
+      effect: (fn) => {
+        disposeEffect = fn()
+      },
+      get: name => (name === 'llm' ? sharedLlm : undefined),
+    }
+    const rt = {
+      ctx,
+      state: { bots: {}, rooms: {} },
+      chatOwners: new Map(),
+      groupOwners: new Map(),
+      taskOwners: new Map(),
+      isLocalAgentRoute: () => false,
+      noteProviderStreamDispatch: sid => dispatchedNotes.push(sid),
+      warn: () => {},
+    }
+    installProviderGate(rt)
+    return { rt, getHandler: () => streamHandler, dispose: () => disposeEffect(), dispatchedNotes }
+  }
+
+  const host1 = makeHost()
+  const collectAll = async (gen) => {
+    const out = []
+    for await (const chunk of gen) out.push(chunk)
+    return out
+  }
+
+  // First trigger congestion (2 overlapping streams hit TIMEOUT) so limit tightens to 1.
+  const overlapReady = Promise.withResolvers()
+  let overlapHits = 0
+  const triggerTimeout = id => host1.getHandler()(
+    {
+      provider: 'custom-relay',
+      sessionId: id,
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })],
+      signal: new AbortController().signal,
+    },
+    async function* () {
+      overlapHits += 1
+      if (overlapHits === 2) overlapReady.resolve()
+      await overlapReady.promise
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'TIMEOUT', message: 'stalled' } } }
+    },
+  )
+  await Promise.all([collectAll(triggerTimeout('warm-1')), collectAll(triggerTimeout('warm-2'))])
+  assert.equal(host1.rt.providerGateSnapshot()['custom-relay'].limit, 1)
+
+  const resumeMessage = createUserMessage({
+    content: [{ type: 'text', text: 'Continue' }],
+    source: { kind: SOURCE_KIND, role: 'resume', resumed: true },
+  })
+
+  let active = 0
+  let maxConcurrent = 0
+  const dispatched = []
+  const gates = {
+    a: { entered: Promise.withResolvers(), release: Promise.withResolvers() },
+    c: { entered: Promise.withResolvers(), release: Promise.withResolvers() },
+  }
+
+  const makeStream = (handler, id, signal = new AbortController().signal) => handler(
+    { provider: 'custom-relay', sessionId: id, messages: [resumeMessage], signal },
+    async function* () {
+      dispatched.push(id)
+      active += 1
+      maxConcurrent = Math.max(maxConcurrent, active)
+      try {
+        if (gates[id]) {
+          gates[id].entered.resolve()
+          await gates[id].release.promise
+        }
+        yield { type: 'text-delta', index: 0, text: `done:${id}` }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      } finally {
+        active -= 1
+      }
+    },
+  )
+
+  const acB = new AbortController()
+  const pA = collectAll(makeStream(host1.getHandler(), 'a'))
+  await gates.a.entered.promise
+  const pB = collectAll(makeStream(host1.getHandler(), 'b', acB.signal))
+  const pC = collectAll(makeStream(host1.getHandler(), 'c'))
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.equal(host1.rt.providerGateSnapshot()['custom-relay'].queued, 2)
+
+  // Dispose runtime 1 while Bot A is still in-flight: queued Bots B and C must NOT burst.
+  host1.dispose()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(dispatched, ['a'], 'disposing plugin gate must not burst queued streams while A still occupies the provider')
+  assert.equal(maxConcurrent, 1)
+
+  // Replacement runtime 2 mounts on the same host and inherits active, queued, and limit state.
+  const host2 = makeHost()
+  const snapAfterReload = host2.rt.providerGateSnapshot()['custom-relay']
+  assert.equal(snapAfterReload.limit, 1, 'learned congestion limit must survive in-place reload')
+  assert.equal(snapAfterReload.inFlight, 1, 'in-flight count must survive in-place reload')
+  assert.equal(snapAfterReload.resumeInFlight, 1, 'in-flight resume count must survive in-place reload')
+  assert.equal(snapAfterReload.queued, 2, 'queued waiters must survive in-place reload')
+
+  // Queue a new continuation D on runtime 2, and cancel queued Bot B using its original turn signal.
+  const pD = collectAll(makeStream(host2.getHandler(), 'd'))
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(host2.rt.providerGateSnapshot()['custom-relay'].queued, 3)
+
+  acB.abort()
+  const chunksB = await pB
+  assert.equal(chunksB.at(-1)?.reason?.kind, 'aborted', 'queued stream from pre-reload must still honor its original turn AbortSignal')
+  assert.equal(host2.rt.providerGateSnapshot()['custom-relay'].queued, 2)
+  assert.deepEqual(dispatched, ['a'])
+
+  // Release A: ONLY C should dispatch (never C and D concurrently), and dispatch notice reaches runtime 2.
+  gates.a.release.resolve()
+  const chunksA = await pA
+  assert.equal(chunksA.at(-1)?.reason?.kind, 'stop')
+  await gates.c.entered.promise
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(dispatched, ['a', 'c'], 'only one queued stream may dispatch when capacity opens')
+  assert.equal(maxConcurrent, 1)
+  assert.ok(host2.dispatchedNotes.includes('c'), 'replacement runtime must receive post-reload dispatch notifications')
+
+  // Release C: D now dispatches and finishes cleanly.
+  gates.c.release.resolve()
+  const [chunksC, chunksD] = await Promise.all([pC, pD])
+  assert.equal(chunksC.at(-1)?.reason?.kind, 'stop')
+  assert.equal(chunksD.at(-1)?.reason?.kind, 'stop')
+  assert.deepEqual(dispatched, ['a', 'c', 'd'])
+  assert.equal(maxConcurrent, 1)
+  host2.dispose()
+})
+
+test('context-only snapshot messages in a recovery turn do not bypass restart pacing', async () => {
   let streamHandler
-  let disposeEffect
+  const makeSession = (events) => ({
+    seq: events.length,
+    eventAt: i => events[i],
+  })
+  const sessions = new Map([
+    ['s-ctx-1', makeSession([
+      { type: 'turn/start', data: { turn: 2 } },
+      { type: 'user/message', data: { source: { kind: SOURCE_KIND, role: 'resume', resumed: true } } },
+      { type: 'user/message', data: { source: { kind: 'runtime-context' } } },
+      { type: 'user/message', data: { source: { kind: 'ds-bot-time-context', form: 'snapshot' } } },
+    ])],
+    ['s-ctx-2', makeSession([
+      { type: 'turn/start', data: { turn: 2 } },
+      { type: 'user/message', data: { source: { kind: 'working-directory' } } },
+      { type: 'user/message', data: { source: { kind: SOURCE_KIND, role: 'resume', resumed: true } } },
+    ])],
+    ['s-ctx-fresh', makeSession([
+      { type: 'turn/start', data: { turn: 2 } },
+      { type: 'user/message', data: { source: { kind: SOURCE_KIND, role: 'resume', resumed: true } } },
+      { type: 'user/message', data: { source: { kind: 'runtime-context' } } },
+      { type: 'user/message', data: { source: { kind: 'user' } } },
+    ])],
+  ])
   const ctx = {
     on: (name, fn) => {
       if (name === 'llm/stream') streamHandler = fn
       return () => {}
     },
-    effect: (fn) => {
-      disposeEffect = fn()
-    },
-    get: () => undefined,
+    effect: () => {},
+    get: name => (name === 'sessions' ? sessions : undefined),
   }
   const rt = {
     ctx,
     state: { bots: {}, rooms: {} },
-    chatOwners: new Map(),
+    chatOwners: new Map([['s-ctx-1', 'b1'], ['s-ctx-2', 'b2'], ['s-ctx-fresh', 'b3'], ['s-fallback', 'b4']]),
     groupOwners: new Map(),
     taskOwners: new Map(),
     isLocalAgentRoute: () => false,
@@ -816,43 +979,67 @@ test('in-place plugin reload disposes gate without aborting live or queued DSH s
   }
   installProviderGate(rt)
 
-  const releaseFirst = Promise.withResolvers()
+  let activeResume = 0
+  let maxConcurrentResume = 0
+  let freshRanDuringResume = false
   const firstEntered = Promise.withResolvers()
-  const resumeMessage = createUserMessage({
-    content: [{ type: 'text', text: 'Continue' }],
+  const releaseFirst = Promise.withResolvers()
+
+  const resumeMsg = createUserMessage({
+    content: [{ type: 'text', text: 'Continue after restart.' }],
     source: { kind: SOURCE_KIND, role: 'resume', resumed: true },
   })
+  const runtimeCtxMsg = createUserMessage({
+    content: [{ type: 'text', text: '<runtime-context />' }],
+    source: { kind: 'runtime-context' },
+  })
+  const freshUserMsg = createUserMessage({
+    content: [{ type: 'text', text: 'New user prompt' }],
+    source: { kind: 'user' },
+  })
 
-  const makeStream = (id, hold) => streamHandler(
-    { provider: 'custom-relay', sessionId: id, messages: [resumeMessage], signal: new AbortController().signal },
-    async function* () {
-      if (hold) {
-        firstEntered.resolve()
-        await releaseFirst.promise
-      }
-      yield { type: 'text-delta', index: 0, text: `done:${id}` }
-      yield { type: 'finish', reason: { kind: 'stop' } }
-    },
-  )
-
-  const collectAll = async (gen) => {
+  const collect = async (sessionId, messages, isResumeExpected) => {
+    const gen = streamHandler(
+      { provider: 'custom-relay', sessionId, messages, signal: new AbortController().signal },
+      async function* () {
+        if (!isResumeExpected) {
+          if (activeResume > 0) freshRanDuringResume = true
+          yield { type: 'finish', reason: { kind: 'stop' } }
+          return
+        }
+        activeResume += 1
+        maxConcurrentResume = Math.max(maxConcurrentResume, activeResume)
+        try {
+          if (sessionId === 's-ctx-1') {
+            firstEntered.resolve()
+            await releaseFirst.promise
+          }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        } finally {
+          activeResume -= 1
+        }
+      },
+    )
     const out = []
     for await (const chunk of gen) out.push(chunk)
     return out
   }
 
-  // Start stream 1 (in-flight) and stream 2 (queued behind resume pacing).
-  const p1 = collectAll(makeStream('s1', true))
+  // Live session with runtime-context + time-context snapshots, second live session with working-directory,
+  // and fallback session (no session log) whose trailing user message is a runtime-context snapshot.
+  const p1 = collect('s-ctx-1', [resumeMsg, runtimeCtxMsg], true)
   await firstEntered.promise
-  const p2 = collectAll(makeStream('s2', false))
-  await new Promise(resolve => setTimeout(resolve, 10))
-  assert.equal(rt.providerGateSnapshot()['custom-relay'].queued, 1)
+  const p2 = collect('s-ctx-2', [resumeMsg, runtimeCtxMsg], true)
+  const pFallback = collect('s-fallback', [freshUserMsg, resumeMsg, runtimeCtxMsg], true)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(maxConcurrentResume, 1, 'context-only snapshot messages must not bypass restart pacing')
+  assert.equal(rt.providerGateSnapshot()['custom-relay'].queued, 2)
 
-  // Simulate in-place plugin reload: dispose ONLY the plugin gate, keeping turn signals live.
-  disposeEffect()
+  // Fresh user input alongside a runtime-context snapshot still bypasses resume pacing.
+  await collect('s-ctx-fresh', [resumeMsg, runtimeCtxMsg, freshUserMsg], false)
+  assert.equal(freshRanDuringResume, true, 'fresh user input must still bypass resume pacing even with context snapshots')
+
   releaseFirst.resolve()
-
-  const [chunks1, chunks2] = await Promise.all([p1, p2])
-  assert.equal(chunks1.at(-1)?.reason?.kind, 'stop', 'in-flight live stream must finish cleanly after plugin reload')
-  assert.equal(chunks2.at(-1)?.reason?.kind, 'stop', 'queued live stream must be released and finish cleanly after plugin reload')
+  await Promise.all([p1, p2, pFallback])
+  assert.equal(maxConcurrentResume, 1)
 })
