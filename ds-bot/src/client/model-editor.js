@@ -205,11 +205,23 @@ export function useSwipeSelect({ keys, isSelected, onCommit, canCommit, captureS
     }
   }
 
+  const releaseCapture = (state) => {
+    const container = containerRef.current
+    if (!state?.captured || !container || typeof container.releasePointerCapture !== 'function') return
+    state.captured = false
+    try {
+      if (typeof container.hasPointerCapture !== 'function' || container.hasPointerCapture(state.pointerId)) {
+        container.releasePointerCapture(state.pointerId)
+      }
+    } catch {}
+  }
+
   const finish = (event) => {
     const state = dragRef.current
     if (!state || (event && event.pointerId !== undefined && event.pointerId !== state.pointerId)) return
     const wasActive = state.active
     dragRef.current = null
+    releaseCapture(state)
     stopAutoScroll()
     setSwiping(false)
     if (wasActive) {
@@ -227,6 +239,7 @@ export function useSwipeSelect({ keys, isSelected, onCommit, canCommit, captureS
     if (!state || (event && event.pointerId !== undefined && event.pointerId !== state.pointerId)) return
     const shouldRevert = state.pointerType === 'touch' && state.active
     dragRef.current = null
+    releaseCapture(state)
     stopAutoScroll()
     setSwiping(false)
     if (shouldRevert) latestRef.current.onCommit(new Set(state.base), state.snapshot)
@@ -253,7 +266,11 @@ export function useSwipeSelect({ keys, isSelected, onCommit, canCommit, captureS
       rafRef.current = null
       const state = dragRef.current
       const container = containerRef.current
-      if (!state || !state.active || !container) return
+      if (!state || !state.active || !container || !state.captured) return
+      if (typeof container.hasPointerCapture === 'function' && !container.hasPointerCapture(state.pointerId)) {
+        finish({ pointerId: state.pointerId })
+        return
+      }
       const delta = scrollDeltaFor(container, state.clientX, state.clientY)
       if (delta === 0) return
       const before = container.scrollTop
@@ -269,6 +286,7 @@ export function useSwipeSelect({ keys, isSelected, onCommit, canCommit, captureS
 
   useEffect(() => {
     if (!disabled) return
+    releaseCapture(dragRef.current)
     dragRef.current = null
     stopAutoScroll()
     setSwiping(false)
@@ -296,7 +314,7 @@ export function useSwipeSelect({ keys, isSelected, onCommit, canCommit, captureS
       }
       const index = hitSwipeIndex(containerRef.current, event.clientX, event.clientY)
       if (index >= 0) applyRange(state, index)
-      if (scrollDeltaFor(containerRef.current, event.clientX, event.clientY) !== 0) ensureAutoScroll()
+      if (state.captured && scrollDeltaFor(containerRef.current, event.clientX, event.clientY) !== 0) ensureAutoScroll()
       else stopAutoScroll()
     }
     const onBlur = () => finish()
@@ -318,6 +336,7 @@ export function useSwipeSelect({ keys, isSelected, onCommit, canCommit, captureS
     'data-swiping': swiping ? '' : undefined,
     onPointerUp: finish,
     onPointerCancel: cancel,
+    onLostPointerCapture: finish,
   }
 
   const itemProps = (key, index, itemDisabled = false) => ({
@@ -331,9 +350,14 @@ export function useSwipeSelect({ keys, isSelected, onCommit, canCommit, captureS
       const currentKeys = latestRef.current.keys
       const base = new Set(currentKeys.filter(item => latestRef.current.isSelected(item)))
       const snapshot = latestRef.current.captureSnapshot?.()
+      let captured = false
+      if (pointerType !== 'touch' && event.pointerId !== undefined && typeof containerRef.current?.setPointerCapture === 'function') {
+        try { containerRef.current.setPointerCapture(event.pointerId); captured = true } catch {}
+      }
       const state = {
         pointerId: event.pointerId,
         pointerType,
+        captured,
         startIndex: index,
         startX: event.clientX ?? 0,
         startY: event.clientY ?? 0,
@@ -357,6 +381,10 @@ export function useSwipeSelect({ keys, isSelected, onCommit, canCommit, captureS
       const state = dragRef.current
       if (!state || !state.active) return
       if (event.pointerId !== undefined && event.pointerId !== state.pointerId) return
+      if (state.pointerType !== 'touch' && typeof event.buttons === 'number' && (event.buttons & 1) === 0) {
+        finish(event)
+        return
+      }
       applyRange(state, index)
     },
     onClick: () => {

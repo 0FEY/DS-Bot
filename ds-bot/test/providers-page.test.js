@@ -96,6 +96,13 @@ const settle = async () => { for (let i = 0; i < 4; i += 1) await new Promise(re
 
 const windowListeners = new Map()
 const emitWindow = (type, event) => { for (const fn of Array.from(windowListeners.get(type) ?? [])) fn(event) }
+const rafQueue = new Map()
+let rafSeq = 0
+const runRafFrame = () => {
+  const entries = Array.from(rafQueue.entries())
+  rafQueue.clear()
+  for (const [, fn] of entries) fn()
+}
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, {
   module, exports: module.exports,
@@ -104,6 +111,8 @@ runInNewContext(outputFiles[0].text, {
     addEventListener(type, fn) { if (!windowListeners.has(type)) windowListeners.set(type, new Set()); windowListeners.get(type).add(fn) },
     removeEventListener(type, fn) { windowListeners.get(type)?.delete(fn) },
   },
+  requestAnimationFrame: (fn) => { const id = ++rafSeq; rafQueue.set(id, fn); return id },
+  cancelAnimationFrame: (id) => { rafQueue.delete(id) },
   setTimeout: (fn, ms) => (ms === 0 ? (queueMicrotask(fn), 0) : 0), clearTimeout() {}, structuredClone,
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
@@ -883,4 +892,66 @@ test('retry error chips support swipe-selecting', async () => {
   click('Save')
   await settle()
   assert.deepEqual(plain(calls.save[0].patch.retryPolicy), { mode: 'normal', retryableCodes: ['RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'] })
+})
+
+test('scrollable model picker auto-scrolls while pointer is captured and stops cleanly on lostpointercapture', async () => {
+  windowListeners.clear()
+  rafQueue.clear()
+  const candidates = Array.from({ length: 8 }, (_, i) => ({ id: `m-${i}` }))
+  await open('provider:relay', {
+    detail: relayDetail({ models: { ...relayDetail().models, user: [{ id: 'existing' }] } }),
+    roster: teamRoster([]),
+    acts: { providerModels: async () => candidates },
+  })
+  click('Fetch models')
+  await settle()
+  const listBox = () => byClass('bt-pv-picker-list')[0]
+  const options = () => all(listBox()).filter(node => node.props?.role === 'option')
+  const selectedIds = () => options().filter(node => node.props['aria-selected']).map(node => textOf(node))
+
+  // Viewport shows ~3 rows (height 100px, row height 34px, total height 272px).
+  const capturedIds = new Set()
+  const container = {
+    scrollTop: 0,
+    clientHeight: 100,
+    scrollHeight: 272,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 240, bottom: 100, width: 240, height: 100 }),
+    querySelectorAll: () => candidates.map((_, i) => ({
+      dataset: { swipeIndex: String(i) },
+      getBoundingClientRect: () => ({ left: 0, top: i * 34 - container.scrollTop, right: 240, bottom: (i + 1) * 34 - container.scrollTop, width: 240, height: 34 }),
+    })),
+    setPointerCapture: id => capturedIds.add(id),
+    hasPointerCapture: id => capturedIds.has(id),
+    releasePointerCapture: id => capturedIds.delete(id),
+  }
+  listBox().props.ref.current = container
+
+  // Start drag on m-0 -> pointer captured on container.
+  options()[0].props.onPointerDown({ button: 0, pointerId: 7, pointerType: 'mouse', clientX: 50, clientY: 10, preventDefault() {} })
+  render()
+  assert.equal(capturedIds.has(7), true)
+  assert.deepEqual(selectedIds(), ['m-0'])
+
+  // Move to bottom edge (y=96, inside 36px auto-scroll zone) -> selects m-2 and schedules rAF auto-scroll.
+  emitWindow('pointermove', { pointerId: 7, buttons: 1, clientX: 50, clientY: 96 })
+  render()
+  assert.deepEqual(selectedIds(), ['m-0', 'm-1', 'm-2'])
+  assert.equal(rafQueue.size, 1)
+
+  // Advance rAF frames so container scrolls down and selects newly revealed m-3, m-4.
+  for (let frame = 0; frame < 6; frame += 1) { runRafFrame(); render() }
+  assert.ok(container.scrollTop > 0, 'container scrolled downward')
+  assert.ok(selectedIds().includes('m-3') && selectedIds().includes('m-4'), 'auto-scroll selected newly visible items')
+
+  // Simulate lost pointer capture (e.g. released outside window): rAF stops immediately and further frames do not scroll or select.
+  const scrollBeforeLoss = container.scrollTop
+  const selectedBeforeLoss = selectedIds()
+  capturedIds.delete(7)
+  listBox().props.onLostPointerCapture({ pointerId: 7 })
+  render()
+  assert.equal(rafQueue.size, 0, 'auto-scroll rAF cancelled on lostpointercapture')
+  runRafFrame()
+  render()
+  assert.equal(container.scrollTop, scrollBeforeLoss)
+  assert.deepEqual(selectedIds(), selectedBeforeLoss)
 })
