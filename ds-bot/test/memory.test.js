@@ -1471,6 +1471,27 @@ async function reviewed(call) {
   throw new Error('the memory review did not finish')
 }
 
+for (const [label, message, saved, expectedCalls] of [
+  ['skips a recorded content block', undefined, 'INPUT_CONTENT_BLOCKED', 0],
+  ['skips a content block whose saved failure was cleared on recovery', '400: {"code":"data_inspection_failed"}', undefined, 0],
+  ['runs after an ordinary 400', '400: {"code":"invalid_request_error"}', 'INVALID_REQUEST', 1],
+]) {
+  test(`memory review ${label}`, async t => {
+    const history = { b2: message === undefined ? ownChat : [...ownChat, {
+      event: { seq: 12, type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'INVALID_REQUEST', message } } } },
+    }] }
+    const { ctx, rt, call, requests, stop } = start({
+      history, replies: [JSON.stringify({ changes: [] })], config: { memoryReviewDelayMs: 0 },
+    })
+    t.after(() => stop())
+    await call('state', {})
+    if (saved !== undefined) rt.botOf('b2').failures = { b2: { turn: 1, code: saved } }
+    ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+    await reviewed(call)
+    assert.equal(requests.length, expectedCalls)
+  })
+}
+
 test('when a turn ends, the memory review keeps what the user said, through the same rules', async (t) => {
   const history = {
     b2: [
@@ -3199,6 +3220,48 @@ test('a memory review of a group names the group chat', async (t) => {
   assert.equal(requests.length, 1)
   assert.equal(requests[0].sessionId, 'r1')
   assert.match(read('groups', 'r1', 'MEMORY.md'), /Keep replies under one page/)
+})
+
+test('group memory review does not send rejected history, even after a clean part', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  const team = structuredClone(TEAM)
+  const room = team.rooms.r1
+  room.log.push({ who: 'User', text: 'Rejected group input', seq: ++room.seq })
+  writeFileSync(join(home, 'state.json'), JSON.stringify(team))
+  const { ctx, rt, call, requests, stop } = start({
+    home, config: { memoryReviewDelayMs: 0 },
+    replies: [JSON.stringify({ changes: [] })],
+  })
+  t.after(() => stop())
+  await call('state', {})
+  const session = { ...idleSession, id: 'g3' }
+  const agent = { id: 'g3', session }
+  rt.lateRoomFailure = async () => {}
+  const emit = event => {
+    for (const listener of ctx.listeners.get('session/event')) listener(session, event)
+  }
+  ctx.emit('agent/status', { agent, status: 'running' })
+  emit({ type: 'turn/start', data: { turn: 1 } })
+  emit({ type: 'turn/end', data: { turn: 1, reason: {
+    kind: 'error', error: { code: 'INVALID_REQUEST', message: '400: {"code":"data_inspection_failed"}' },
+  } } })
+  ctx.emit('agent/status', { agent, status: 'idle' })
+  await reviewed(call)
+  assert.equal(rt.botOf('b3').failures.g3.code, 'INPUT_CONTENT_BLOCKED')
+  assert.deepEqual(requests.map(request => textOf(request.messages[0])), [])
+
+  const live = rt.roomOf(room.id)
+  live.segments = { b3: [{ sessionId: 'g3', endedAt: Date.now() }] }
+  live.sessions.b3 = 'g3-fresh'
+  delete rt.botOf('b3').failures.g3
+  live.log.push({ who: 'User', text: 'Fresh group input', seq: ++live.seq })
+  await rt.save()
+  ctx.emit('agent/status', { agent: { id: 'g3-fresh' }, status: 'idle' })
+  await reviewed(call)
+  assert.equal(requests.length, 1)
+  const prompt = textOf(requests[0].messages[0])
+  assert.match(prompt, /Fresh group input/)
+  assert.doesNotMatch(prompt, /Rejected group input|Keep everything you send me under one page/)
 })
 
 test('a memory call isolates its cache session across chat parts while billing usage to the current part', async (t) => {

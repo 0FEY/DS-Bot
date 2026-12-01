@@ -19,6 +19,7 @@ import { GONE, REVIEW_MEMORY_MAX, ROUTED, TEAM_SHARED, bodySize, cleanDay, clean
 import { REVIEW_CHANGES_MAX, reviewRequest, reviewSystem, writtenIn } from './memory-copy.js'
 import { speakerOf } from '../shared/mentions.js'
 import { HANDOFF_ACK } from './constants.js'
+import { INPUT_CONTENT_BLOCKED, normalizeFailureCode } from './overload.js'
 import { fenceQuotedText, inlineUntrusted } from '../shared/quoted-text-fence.js'
 
 // The memory review reads at most this much of what is new, newest kept first.
@@ -35,6 +36,7 @@ const REVIEW_OTHER_LINE_MAX = 800
 const REVIEW_PASSES_MAX = 4
 const GROUP_WAIT_MAX = 20
 const GROUP_WAIT_POLL_MAX_MS = 2_000
+const BLOCKED_TRANSCRIPT = Symbol('blocked transcript')
 
 export function installReview(rt, memory) {
   const { ctx, config } = rt
@@ -142,6 +144,11 @@ export function installReview(rt, memory) {
       pendingUsers = []
     }
     for await (const event of rt.eventsBackwards(sessionId, signal, Infinity, scan)) {
+      if (event.type === 'turn/end' && event.data?.reason?.kind === 'error'
+        && normalizeFailureCode(event.data.reason.error ?? event.data.reason.failure) === INPUT_CONTENT_BLOCKED) {
+        yield BLOCKED_TRANSCRIPT
+        return
+      }
       const entry = rt.historyEntry(event, false)
       if (entry === undefined) continue
       if (entry.answer) {
@@ -192,6 +199,8 @@ export function installReview(rt, memory) {
     let more = false
     // A page cap could advance the cursor past unread user messages.
     for await (const line of transcriptLines(sessionId, AbortSignal.timeout(REVIEW_READ_MS))) {
+      // A provider can reject any part of the input, not just its latest line.
+      if (line === BLOCKED_TRANSCRIPT) return
       through ??= line.seq
       // Lines that only masquerade as the user never enter the transcript at all:
       // an injected instruction cannot be laundered through the review into a
@@ -239,8 +248,8 @@ export function installReview(rt, memory) {
   // private chat and in a group). Those senders are not the verified owner, so
   // their lines stay out of the transcript exactly as external lines of a Bot's
   // own chat do.
-  function groupBatch(room, since) {
-    const reached = (room.log ?? []).filter(line => line.kind === undefined && typeof line.text === 'string' && line.text.trim() !== '')
+  function groupBatch(room, since, blockedThrough) {
+    const reached = (room.log ?? []).filter(line => line.seq > blockedThrough && line.kind === undefined && typeof line.text === 'string' && line.text.trim() !== '')
     // The cursor passes external turns too, so ignoring them is final: `through`
     // is the last line the review reached, kept or dropped. Drop both the external
     // user post and any Bot replies before the next direct owner post so an
@@ -487,13 +496,20 @@ export function installReview(rt, memory) {
   async function reviewChat(seen, signal) {
     const bot = rt.botOf(reviewOf(seen.sessionId)?.botId ?? seen.botId)
     if (bot === undefined) return
+    const canReview = () => {
+      const current = rt.botOf(bot.id)
+      return current !== undefined && current.failures?.[seen.sessionId]?.code !== INPUT_CONTENT_BLOCKED
+    }
+    if (!canReview()) return
     const since = (await cursorsAsync())[seen.key]
+    const batch = await chatBatch(seen.sessionId, bot, since, { taskId: seen.taskId })
+    if (batch === undefined || !canReview()) return
     await reviewBatch({
-      key: seen.key, since, batch: await chatBatch(seen.sessionId, bot, since, { taskId: seen.taskId }),
+      key: seen.key, since, batch,
       keeper: bot, name: bot.name, home: ownScope(bot.id), teamWrites: () => writesTeam(bot.id),
       who: `The Bot: ${inlineUntrusted(bot.name)}${bot.role ? `, ${inlineUntrusted(bot.role)}` : ''}.`,
       tag: { sessionId: rt.chatOf(bot.id), kind: 'memory', cacheKey: `mem-review:${bot.id}` },
-      alive: () => rt.botOf(bot.id) !== undefined,
+      alive: canReview,
       next: () => queueReview(seen),
       retrySeen: seen, signal,
     })
@@ -507,7 +523,9 @@ export function installReview(rt, memory) {
     const live = rt.roomOf(seen.roomId)
     const keeper = live === undefined ? undefined : keeperOf(live)
     if (keeper === undefined) return
-    const since = (await cursorsAsync())[seen.key]
+    const blockedThrough = live.memoryReviewBlockedThrough
+    const cursor = (await cursorsAsync())[seen.key]
+    const since = blockedThrough === undefined ? cursor : Math.max(cursor ?? 0, blockedThrough)
     if (since !== undefined) {
       await rt.backfillGroupLog?.(live.id, since).catch((error) => {
         rt.warn('ds-bot: the log of group "%s" could not be recovered: %s', live.name, error?.message ?? error)
@@ -519,11 +537,15 @@ export function installReview(rt, memory) {
     const members = live.members.map(id => rt.botOf(id)).filter(Boolean).map(bot => `${inlineUntrusted(bot.name)}${live.admin === bot.id ? ' (admin)' : ''}`)
     const updated = { ...seen, room }
     await reviewBatch({
-      key: seen.key, since, batch: groupBatch(room, since),
+      key: seen.key, since, batch: groupBatch(room, since, blockedThrough ?? -Infinity),
       keeper, name: `group "${inlineUntrusted(live.name)}"`, home: groupScope(live.id), teamWrites: () => false, group: true,
       who: `The group chat: "${inlineUntrusted(live.name)}", with the user and ${members.join(', ')}.`,
       tag: { sessionId: live.id, kind: 'memory' },
-      alive: () => rt.botOf(keeper.id) !== undefined && rt.roomOf(live.id)?.members.includes(keeper.id) === true,
+      alive: () => {
+        const current = rt.roomOf(live.id)
+        return rt.botOf(keeper.id) !== undefined && current?.members.includes(keeper.id) === true
+          && current.memoryReviewBlockedThrough === blockedThrough
+      },
       next: () => queueReview(updated),
       retrySeen: updated, signal,
     })
@@ -566,6 +588,7 @@ export function installReview(rt, memory) {
           const [homeFiles, teamFiles] = await Promise.all([readScope(home), readScope(TEAM)])
           return { homeFiles, teamFiles }
         })
+        if (!alive()) return
         const said = read.filter(line => line.who === 'user').map(line => line.text).join('\n')
         const tagged = group ? 'group' : 'own'
         const { numbered, left } = reviewEntries(homeFiles, teamFiles, REVIEW_MEMORY_MAX, said, tagged)
