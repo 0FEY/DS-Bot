@@ -782,6 +782,7 @@ var init_zh = __esm({
       Label: "标签",
       "Add a label": "添加标签",
       "Optional. Shown under the name.": "可选，显示在名字下方。",
+      "What does it do?": "它负责什么？",
       "Research, admin…": "研究、行政…",
       "What this Bot does": "这个 Bot 做什么",
       "Its job on the team. Part of the Bot's system prompt.": "它在团队里的分工，会写进 Bot 的系统提示词。",
@@ -4309,6 +4310,7 @@ var init_ja = __esm({
       "Label": "ラベル",
       "Add a label": "ラベルを追加",
       "Optional. Shown under the name.": "任意。名前の下に表示されます。",
+      "What does it do?": "何を担当しますか？",
       "Research, admin…": "リサーチ、管理…",
       "What this Bot does": "この Bot の役割",
       "Its job on the team. Part of the Bot's system prompt.": "チーム内での役割です。Bot のシステムプロンプトに組み込まれます。",
@@ -8220,6 +8222,7 @@ var init_ko = __esm({
       Label: "라벨",
       "Add a label": "라벨 추가",
       "Optional. Shown under the name.": "선택사항. 이름 아래에 표시됩니다.",
+      "What does it do?": "무엇을 하나요?",
       "Research, admin…": "리서치, 관리…",
       "What this Bot does": "이 Bot의 역할",
       "Its job on the team. Part of the Bot's system prompt.": "팀에서의 역할입니다. Bot의 시스템 프롬프트에 포함됩니다.",
@@ -12165,6 +12168,7 @@ var init_es = __esm({
       Label: "Etiqueta",
       "Add a label": "Añadir etiqueta",
       "Optional. Shown under the name.": "Opcional. Se muestra debajo del nombre.",
+      "What does it do?": "¿Qué hace?",
       "Research, admin…": "Investigación, administración…",
       "What this Bot does": "Qué hace este Bot",
       "Its job on the team. Part of the Bot's system prompt.": "Su función en el equipo. Forma parte del prompt de sistema del Bot.",
@@ -16099,6 +16103,7 @@ var init_fr = __esm({
       "Label": "Étiquette",
       "Add a label": "Ajouter une étiquette",
       "Optional. Shown under the name.": "Facultatif. Affiché sous le nom.",
+      "What does it do?": "Que fait-il ?",
       "Research, admin…": "Recherche, administration…",
       "What this Bot does": "Rôle de ce Bot",
       "Its job on the team. Part of the Bot's system prompt.": "Son rôle dans l’équipe. Fait partie de l’invite système du Bot.",
@@ -20010,6 +20015,7 @@ var init_de = __esm({
       Label: "Kurzbeschreibung",
       "Add a label": "Kurzbeschreibung hinzufügen",
       "Optional. Shown under the name.": "Optional. Wird unter dem Namen angezeigt.",
+      "What does it do?": "Was macht er?",
       "Research, admin…": "Recherche, Organisation…",
       "What this Bot does": "Aufgabe dieses Bots",
       "Its job on the team. Part of the Bot's system prompt.": "Seine Rolle im Team. Wird Teil des System-Prompts des Bots.",
@@ -34902,6 +34908,8 @@ body[data-ds-dark-theme] .bt-q.bt-q-settled[data-expandable]:not([data-open]):ho
 .bt-create-lookbar{justify-content:center}
 .bt-create-foot{display:flex;justify-content:flex-end;gap:8px;padding-top:4px}
 .bt-create-go{height:36px;padding:0 20px}
+.bt-create-more{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-height:32px;padding:0;border:0;background:none;color:var(--bt-ink-2);font:inherit;font-size:13px;line-height:18px;font-weight:500;text-align:left;cursor:pointer;transition:color .14s ease}
+.bt-create-more:hover{color:var(--bt-ink)}
 @media (prefers-reduced-motion:reduce){.bt-create-card,.bt-create-pop{animation:none}}
 .bt-send{height:40px;min-width:40px;border-radius:999px;border:0;background:var(--bt-accent);color:var(--bt-accent-ink,#fff);font-size:14px;padding:0 14px;cursor:pointer;flex:none;white-space:nowrap}
 .bt-send:disabled{opacity:.35;cursor:default}
@@ -45174,12 +45182,16 @@ function startModel(roster) {
   const usable = modelsFor(roster.models).filter((model) => model.needsKey !== true);
   return (usable.find((model) => model.ref === roster.prefs?.defaultBotModel) ?? usable.find((model) => model.ref === roster.defaultModel) ?? usable[0])?.ref ?? "";
 }
-function createPayload({ name, look, image, model, effort, brief, agentPreset, ownLook = false, sectionId }) {
+function createPayload({ name, look, image, model, effort, brief, role, instructions, agentPreset, ownLook = false, sectionId }) {
   const badge = !image && !ownLook && isLocalRoute(model) ? agentAvatar(String(model).split("/")[0]) : void 0;
   const payload = { name, color: look.color, avatar: image ? { shape: look.shape, image } : badge !== void 0 ? { shape: look.shape, image: badge.image } : { shape: look.shape } };
   if (model) payload.model = model;
   if (effort !== void 0) payload.effort = effort;
   if (brief) payload.brief = brief;
+  const cleanRole = String(role ?? "").trim();
+  if (cleanRole) payload.role = cleanRole;
+  const cleanInstructions = String(instructions ?? "").trim();
+  if (cleanInstructions) payload.instructions = cleanInstructions;
   if (agentPreset) payload.agentPreset = agentPreset;
   if (sectionId) payload.sectionId = sectionId;
   return payload;
@@ -62683,6 +62695,9 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   const portalRef = inline ? void 0 : dialogRef;
   const localAgents = useLocalAgents(mode === "local");
   const [reading, readModels] = useAgentModels(actions);
+  const [role, setRole] = (0, import_react62.useState)("");
+  const [instructions, setInstructions] = (0, import_react62.useState)("");
+  const [about, setAbout] = (0, import_react62.useState)(false);
   const local = mode === "local";
   const chosen = local ? agentModel : model;
   const chosenEffort = local ? agentEffort : effort;
@@ -62697,11 +62712,17 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
     setError("");
     setBusy(true);
     try {
-      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, agentPreset: local ? void 0 : agentPreset, ownLook, sectionId: start?.sectionId }));
+      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, role: inline ? role : void 0, instructions: inline ? instructions : void 0, agentPreset: local ? void 0 : agentPreset, ownLook, sectionId: start?.sectionId }));
       onCreated(bot);
     } catch (failure) {
       setError(failure?.message ?? String(failure));
       setBusy(false);
+    }
+  };
+  const createOnEnter = (event) => {
+    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      void create();
     }
   };
   const upload = (file) => {
@@ -62787,15 +62808,31 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
         maxLength: 40,
         "aria-label": t("Name"),
         onChange: (event) => setName(event.target.value),
-        onKeyDown: (event) => {
-          if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-            event.preventDefault();
-            void create();
-          }
-        }
+        onKeyDown: createOnEnter
       }),
       problem ? (0, import_react62.createElement)("span", { className: "bt-note bt-danger" }, hostText(problem)) : clash ? (0, import_react62.createElement)("span", { className: "bt-note bt-danger" }, t("A Bot named {name} already exists", { name: finalName })) : null
     ),
+    // Only the Settings entry asks what the Bot does; New chat keeps its short form.
+    inline ? (0, import_react62.createElement)(
+      "button",
+      { type: "button", className: "bt-create-more", "aria-expanded": about, onClick: () => setAbout((open) => !open) },
+      (0, import_react62.createElement)("span", null, t("What does it do?")),
+      (0, import_react62.createElement)("span", { className: "bt-chevron bt-collapse-chevron", "data-open": about || void 0 }, (0, import_react62.createElement)(ChevronDownIcon))
+    ) : null,
+    inline && about ? (0, import_react62.createElement)(
+      "label",
+      { className: "bt-field" },
+      (0, import_react62.createElement)("span", { className: "bt-field-label" }, t("Label")),
+      (0, import_react62.createElement)("input", { className: "bt-input", value: role, placeholder: t("Research, admin…"), maxLength: 24, "aria-label": t("Label"), onChange: (event) => setRole(event.target.value), onKeyDown: createOnEnter }),
+      (0, import_react62.createElement)("span", { className: "bt-note" }, t("Optional. Shown under the name."))
+    ) : null,
+    inline && about ? (0, import_react62.createElement)(
+      "label",
+      { className: "bt-field" },
+      (0, import_react62.createElement)("span", { className: "bt-field-label" }, t("Instructions")),
+      (0, import_react62.createElement)("textarea", { className: "bt-input bt-input-area", value: instructions, placeholder: t("What this Bot is responsible for…"), "aria-label": t("Instructions"), onChange: (event) => setInstructions(event.target.value) }),
+      (0, import_react62.createElement)("span", { className: "bt-note" }, t("Its job on the team. Part of the Bot's system prompt."))
+    ) : null,
     local ? (0, import_react62.createElement)(
       "div",
       { className: "bt-field" },
