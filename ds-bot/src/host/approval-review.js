@@ -280,9 +280,19 @@ function groupContext(direct, records, relaySessionId) {
 
 export async function reviewContext(rt, owner, signal) {
   for (const id of reviewSessionIds(rt, owner)) {
-    const agent = await rt.resolveAgent(id)
-    if (agent?.session?.id !== id) throw reviewError('evidence-incomplete', 'An approval context Session is unavailable; review manually')
-    const pending = [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]
+    let pending
+    if (rt.readSessionInbox !== undefined) {
+      const state = await rt.readSessionInbox(id)
+      const matchedId = state?.agent?.session?.id ?? state?.session?.id ?? state?.header?.id
+      if (state === undefined || matchedId !== id || state.inboxPresent === false) {
+        throw reviewError('evidence-incomplete', 'An approval context Session is unavailable; review manually')
+      }
+      pending = [...(state.nextStep ?? []), ...(state.nextTurn ?? [])]
+    } else {
+      const agent = await rt.resolveAgent(id)
+      if (agent?.session?.id !== id) throw reviewError('evidence-incomplete', 'An approval context Session is unavailable; review manually')
+      pending = [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]
+    }
     if (pending.some(message => ['user', REFERENCE_KIND, REPLY_KIND].includes(message.source?.kind))) {
       throw reviewError('stale-context', 'Pending user input needs manual review')
     }
