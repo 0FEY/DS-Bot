@@ -856,9 +856,11 @@ export function install(rt) {
   }
 
   // Single coordination scheduler pump with merged filter state, anti-livelock deferral,
-  // and bounded self-driving retries so deferred/session_busy works never stall (#2694).
+  // bounded self-driving retries (#2694), and a level-triggered runtime reconciler (#2808)
+  // so starved waits, missing ready tokens, or stale claims can never stall indefinitely.
   const SCHEDULER_RETRY_INITIAL_MS = 2_000
   const SCHEDULER_RETRY_MAX_MS = 10_000
+  const SCHEDULER_RECONCILE_INTERVAL_MS = 10_000
   let disposed = false
   let pumping = null
   let pendingPumpAll = false
@@ -871,6 +873,8 @@ export function install(rt) {
   /** @type {ReturnType<typeof setTimeout> | null} */
   let retryTimer = null
   let retryDelayMs = SCHEDULER_RETRY_INITIAL_MS
+  /** @type {ReturnType<typeof setInterval> | null} */
+  let reconcileTimer = null
   const idleWatchers = new Set()
   const isStopped = (db) => {
     if (db) hookCoordDbTimerCleanup(db)
@@ -1065,6 +1069,13 @@ export function install(rt) {
     }
   }
 
+  const clearReconcileTimer = () => {
+    if (reconcileTimer !== null) {
+      clearInterval(reconcileTimer)
+      reconcileTimer = null
+    }
+  }
+
   const isSessionTurnLive = (sessionId) => {
     const liveAgent = ctx.get?.('agents')?.get?.(sessionId)
     if (liveAgent?.status === 'running') return true
@@ -1159,6 +1170,72 @@ export function install(rt) {
       void kickScheduler()
     }, delay)
     retryTimer.unref?.()
+  }
+
+  const collectExternalWaitSessions = (coordDb) => {
+    const busy = collectBusySessions()
+    try {
+      const waitingWorks = coordDb.listWorks({ status: 'waiting', limit: null })
+      for (const work of waitingWorks) {
+        const sid = work.sessionId
+        if (!sid || busy.has(sid)) continue
+        if ((rt.runningJobs?.(sid)?.length ?? 0) > 0
+          || rt.hasSubagents?.(sid) === true
+          || rt.waitsForApproval?.(sid) === true) {
+          busy.add(sid)
+        }
+      }
+    } catch { /* best-effort */ }
+    return busy
+  }
+
+  // Level-triggered runtime reconciler: scans SQLite directly for invariants that
+  // edge-triggered events can miss (stale required waits on active works, missing ready
+  // rows, unblocked unread inbox items, and stale in-memory activeClaims) and pumps the
+  // scheduler whenever work is healed or still ready (#2808).
+  const reconcileScheduler = ({ reason = 'runtime_reconcile', kick = true } = {}) => {
+    if (disposed || rt.readOnly?.() !== undefined) return { swept: 0, kicked: false }
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (isStopped(coordDb)) return { swept: 0, kicked: false }
+    const busySessionIds = collectExternalWaitSessions(coordDb)
+    let healed = { swept: 0, cancelledWaits: 0, archivedCalls: 0, results: [] }
+    if (typeof coordDb.reconcileRuntimeInvariants === 'function') {
+      try {
+        healed = coordDb.reconcileRuntimeInvariants({ reason, busySessionIds })
+      } catch (error) {
+        if (!disposed && error?.code !== 'coordination/closed') {
+          rt.warn?.('ds-bot: runtime coordination reconcile failed: %s', error?.message ?? error)
+        }
+        return { swept: 0, kicked: false }
+      }
+    }
+    let hasReady = false
+    try {
+      hasReady = coordDb.peekReady({ limit: 1 }).length > 0
+    } catch {
+      hasReady = false
+    }
+    const shouldKick = kick && (healed.swept > 0 || hasReady)
+    if (shouldKick) {
+      void kickScheduler()
+    }
+    return { ...healed, hasReady, kicked: shouldKick }
+  }
+
+  const ensureReconcileTimer = () => {
+    if (disposed || reconcileTimer !== null || rt.readOnly?.() !== undefined) return
+    const configured = rt.schedulerReconcileIntervalMs
+    if (configured === 0) return
+    const intervalMs = Math.max(50, Number(configured) || SCHEDULER_RECONCILE_INTERVAL_MS)
+    reconcileTimer = setInterval(() => {
+      if (disposed) {
+        clearReconcileTimer()
+        return
+      }
+      if (pumping !== null || rt.isAdoptingLiveWork?.() === true) return
+      reconcileScheduler({ reason: 'periodic_reconcile' })
+    }, intervalMs)
+    reconcileTimer.unref?.()
   }
 
   const markBatchPairExchangesDelivered = (work, unreadMessages, sessionId) => {
@@ -1471,6 +1548,7 @@ export function install(rt) {
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (isStopped(coordDb)) return Promise.resolve()
     restoreTransientRetries()
+    ensureReconcileTimer()
 
     if (typeof workId === 'string' && workId !== '') pendingWorkIds.add(workId)
     else if (typeof botId === 'string' && botId !== '') pendingBotIds.add(botId)
@@ -1571,6 +1649,7 @@ export function install(rt) {
     hookCoordDbTimerCleanup(coordDb)
     const sessionId = event?.sessionId
     if (typeof sessionId !== 'string' || sessionId === '') return
+    ensureReconcileTimer()
 
     if (event.type === 'turn/user-message') {
       const src = event.source
@@ -2183,7 +2262,25 @@ export function install(rt) {
       if (isStopped(coordDb)) return { adopted: false, woken: false }
       const rechecked = await queryDeliveryStatus(sessionId, { idempotencyKey: key })
       if (isStopped(coordDb)) return { adopted: false, woken: false }
-      if (rechecked?.consumed === true || rechecked?.status === 'running' || rechecked?.status === 'queued' || rechecked?.status === 'completed') {
+      // Live agent is idle and the parked message is missing from `agent.inbox`, yet cold D2
+      // inspection still reports `queued`. Never re-insert a dead `activeClaims` entry (deadlock)
+      // and never mint a fresh delivery key while the original parked entry may still replay
+      // (duplicate delivery): fail closed to `needs_verification` and unblock waiting parents (#2808).
+      if (rechecked?.status === 'queued' && agent.status !== 'running') {
+        const paused = coordDb.pauseWork(work.workId, {
+          status: 'needs_verification',
+          reason: 'parked_delivery_missing_from_inbox',
+          detail: {
+            sessionId,
+            deliveryKey: key,
+            recheckedStatus: rechecked.status,
+            messageId: rechecked.messageId ?? null,
+          },
+        })
+        if (paused.wokenParents?.length > 0) void kickScheduler()
+        return { adopted: false, woken: false, paused }
+      }
+      if (rechecked?.consumed === true || rechecked?.status === 'running' || rechecked?.status === 'completed') {
         markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
       }
       const reconciled = coordDb.reconcileDeliveryStatus({
@@ -2384,6 +2481,7 @@ export function install(rt) {
   ctx.effect?.(() => () => {
     disposed = true
     clearRetryTimer()
+    clearReconcileTimer()
     idleWatchers.clear()
     activeClaims.clear()
     activeWorkClaims.clear()
@@ -2512,6 +2610,7 @@ export function install(rt) {
   Object.assign(rt, {
     dshCapabilities,
     kickScheduler,
+    reconcileScheduler,
     isPendingAttachWork: workId => pendingAttachWorks.has(workId),
     awaitPendingTurnVerification: async (workId) => {
       if (typeof workId !== 'string' || workId === '') return
