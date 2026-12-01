@@ -556,7 +556,7 @@ body[data-ds-dark-theme] .bt-scrim{background:rgba(0,0,0,.5)}
 :is(.bt-settings-layer,.bt-mem-layer)[data-leaving]>[role=dialog]{animation:bt-dialog-sink .16s cubic-bezier(.4,0,1,1) forwards}
 @keyframes bt-dialog-rise{from{translate:0 12px;scale:.96}}
 @keyframes bt-dialog-sink{to{opacity:0;translate:0 6px;scale:.975;filter:var(--bt-fx-blur-3,blur(3px))}}
-@media (prefers-reduced-motion:reduce){.bt-settings,.bt-scrim,.bt-settings-page>*{animation:bt-fade .12s ease-out!important}}
+@media (prefers-reduced-motion:reduce){.bt-settings,.bt-scrim{animation:bt-fade .12s ease-out!important}}
 .bt-settings-rail{width:var(--bt-set-nav-w);flex:none;display:flex;flex-direction:column;min-height:0;border-right:.5px solid var(--bt-line);background:color-mix(in srgb,var(--bt-sidebar) 88%,var(--bt-main));box-sizing:border-box}
 .bt-set-search{flex:none;display:flex;align-items:center;gap:7px;margin:20px 12px 14px;padding:0 6px 0 10px;height:34px;border-radius:10px;border:.5px solid var(--bt-line);background:var(--bt-card);color:var(--bt-ink-3);font:inherit;font-size:12px;line-height:16px;text-align:left;cursor:pointer;transition:border-color .14s ease,box-shadow .14s ease,color .14s ease}
 .bt-set-search:hover{color:var(--bt-ink-2);border-color:var(--bt-line-2)}
@@ -611,14 +611,15 @@ body[data-ds-dark-theme] .bt-scrim{background:rgba(0,0,0,.5)}
 .bt-settings-usage[data-off]{position:absolute;top:0;left:var(--bt-set-nav-w);width:calc(var(--bt-set-w) - var(--bt-set-nav-w));height:100%;box-sizing:border-box;content-visibility:hidden;visibility:hidden;opacity:0;overflow:hidden;pointer-events:none}
 .bt-settings-main{flex:none;display:flex;flex-direction:column;min-width:0;min-height:0;width:calc(var(--bt-set-w) - var(--bt-set-nav-w));height:var(--bt-set-h)}
 .bt-settings-head{display:flex;align-items:center;gap:10px;min-height:32px;padding:20px 60px 12px 28px}
-.bt-settings-head h2{margin:0;font-size:22px;line-height:30px;font-weight:600;letter-spacing:-.015em;animation:bt-fade .1s ease-out}
+.bt-settings-head h2{margin:0;font-size:22px;line-height:30px;font-weight:600;letter-spacing:-.015em}
 .bt-settings-head[data-parts]{padding-bottom:4px}
 .bt-settings-head>.bt-icon-btn{animation:bt-back-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-fade .12s ease-out}
 @keyframes bt-back-in{from{translate:6px 0;scale:.8}}
 .bt-settings-scroll{flex:1;min-height:0;overflow-x:clip;overflow-y:auto;box-sizing:border-box;padding:4px 28px 28px;display:flex;flex-direction:column;gap:24px;scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--bt-ink) 18%,transparent) transparent}
-.bt-settings-page>:not(.bt-us){animation:bt-fade .09s ease-out backwards}
-.bt-settings-page[data-move=in]>:not(.bt-us){animation:bt-page-in .16s ease-out backwards,bt-fade .14s ease-out backwards}
-.bt-settings-page[data-move=out]>:not(.bt-us){animation:bt-page-out .16s ease-out backwards,bt-fade .14s ease-out backwards}
+@media (prefers-reduced-motion:no-preference){
+  .bt-settings-page[data-move=in]>:not(.bt-us){animation:bt-page-in .16s ease-out backwards}
+  .bt-settings-page[data-move=out]>:not(.bt-us){animation:bt-page-out .16s ease-out backwards}
+}
 @keyframes bt-page-in{from{transform:translateX(12px)}}
 @keyframes bt-page-out{from{transform:translateX(-12px)}}
 .bt-settings-close{position:absolute;top:20px;right:20px;width:32px;height:32px;border-radius:50%;border:0;background:var(--bt-hover);color:var(--bt-ink-2);display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0}
