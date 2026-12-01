@@ -808,6 +808,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       assert.equal(parkedAgent.followups.length, 0)
 
       // Claim was re-registered so turn/ended settles child and wakes parent!
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-b2a-native', turn: 1, source: sentNative[0].msg.source })
       rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-b2a-native', turn: 1, reasonKind: 'completed', text: 'B2a native done' })
       await new Promise(resolve => setImmediate(resolve))
       await rt.kickScheduler()
@@ -863,6 +864,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       assert.equal(parkedAgent.followups.length, 1)
       assert.equal(parkedAgent.followups[0].msg.source.idempotencyKey, 'dlv-b2a-fb')
 
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-b2a-fb', turn: 1, source: parkedAgent.followups[0].msg.source })
       rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-b2a-fb', turn: 1, reasonKind: 'completed', text: 'B2a fallback done' })
       await new Promise(resolve => setImmediate(resolve))
       await rt.kickScheduler()
@@ -928,6 +930,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     rt.coordDb.stopWork(w2.workId, { reason: 'test_cleanup', notifyParents: false })
 
     // 3. `turn/ended` while `runningJobs(sessionId)` is non-empty -> yields to `waiting`, does NOT prematurely settle `done`!
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-shared', turn: 1, source: sharedAgent.followups[0].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-shared', turn: 1, reasonKind: 'completed', text: 'Waiting on slow job' })
     assert.equal(rt.coordDb.getWork(w1.workId).status, 'waiting')
 
@@ -935,6 +938,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     activeJobs = []
     rt.coordDb.receiveMessage({ workId: w1.workId, kind: 'answer', bodyPreview: 'Job done', wake: true })
     await rt.kickScheduler({ workId: w1.workId })
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-shared', turn: 2, source: sharedAgent.followups[1].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-shared', turn: 2, reasonKind: 'completed', text: 'Final verified answer' })
     await new Promise(resolve => setImmediate(resolve))
     await rt.kickScheduler()
@@ -950,6 +954,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.match(delivered.content[0].text, /Final verified answer/)
 
     // Finish parent's turn so fgP returns to idle before testing wait resolution guards.
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-parent', turn: 1, source: parentAgent.followups[0].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-parent', turn: 1, reasonKind: 'completed', text: 'Ack' })
     assert.equal(rt.coordDb.getWork(fgP.workId).status, 'idle')
 
