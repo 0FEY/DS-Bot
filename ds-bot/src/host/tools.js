@@ -156,6 +156,11 @@ const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'subagent_codex', 'subage
 const HIDDEN_TOOL_GROUPS = [[BLOCKING_QUESTION_TOOL, ...GOAL_TOOLS], DELEGATION_TOOLS]
 const HIDDEN_TOOLS = HIDDEN_TOOL_GROUPS.flat()
 const HIDDEN_SECTIONS = new Set([...HIDDEN_TOOLS.map(name => `tool:${name}`), 'tool:goal', 'team:policy'])
+// DSH's subagent control plugin registers a required `subagent:identity` runtime context
+// telling every root Session `Your name is "lead".` after the user message, which overrides
+// `bot-identity`. Shadowing it on each Bot Session's scope suppresses it in both `assemble()`
+// and `refreshContext()`; `team:identity` covers older DSH builds (#2795).
+const HIDDEN_CONTEXTS = new Set(['subagent:identity', 'team:identity'])
 const LOCAL_CLI_SECTIONS = new Set(['bot-team-rules', 'bot-identity', 'bot-memory', 'feature-packs'])
 const GOAL_REFUSAL = 'Bot chats do not run /goal. To give a group a goal, use Set a goal in its + menu.'
 const SCHEDULE_TARGET_TOOLS = ['schedule_create', 'schedule_edit']
@@ -2570,6 +2575,32 @@ export function install(rt) {
     }
   }
 
+  const shadowHiddenContexts = (agent, held) => {
+    const systemPrompt = typeof agent?.ctx?.get === 'function' ? agent.ctx.get('systemPrompt') : agent?.ctx?.systemPrompt
+    if (typeof systemPrompt?.context !== 'function') return
+    const shadowed = (held.shadowedContexts ??= new Set())
+    for (const name of HIDDEN_CONTEXTS) {
+      if (shadowed.has(name)) continue
+      try {
+        const dispose = systemPrompt.context({
+          name,
+          order: 0,
+          required: false,
+          interpolate: false,
+          text: '',
+        })
+        if (typeof dispose === 'function') held.disposers.push(dispose)
+        shadowed.add(name)
+      } catch (error) {
+        if (/already registered/i.test(String(error?.message ?? error))) {
+          shadowed.add(name)
+          continue
+        }
+        rt.warn('ds-bot: shadowing %s for %s failed: %s', name, agent?.session?.id, error)
+      }
+    }
+  }
+
   const hideBotUnusedTools = (agent) => {
     try {
       rt.scopeCodeMode?.(agent)
@@ -2589,6 +2620,7 @@ export function install(rt) {
     const held = scoped.get(id) ?? { relay: false, tools: false, hiddenChecked: false, hiddenDenied: new Set(), hiddenPending: new Set(), disposers: [], unlisted: new Set() }
     held.agent = agent
     scoped.set(id, held)
+    shadowHiddenContexts(agent, held)
     if (typeof agent.ctx?.tools?.restrict === 'function') {
       if (held.hiddenChecked !== true) {
         const schemas = toolSchemasOf(ctx, agent)
@@ -2664,13 +2696,16 @@ export function install(rt) {
       // Local CLIs need only DS Bot context and prose for bridged tools.
       return localCli && !LOCAL_CLI_SECTIONS.has(name) && !rt.isBridgedPluginPromptSection?.(name, hasBridgedTool)
     }
+    const dropContext = context => HIDDEN_CONTEXTS.has(context?.name)
     const filterTools = Array.isArray(assembled.tools) && assembled.tools.some(dropTool)
     const filterSections = Array.isArray(assembled.sections) && assembled.sections.some(dropSection)
-    if (!filterTools && !filterSections) return assembled
+    const filterContexts = Array.isArray(assembled.contexts) && assembled.contexts.some(dropContext)
+    if (!filterTools && !filterSections && !filterContexts) return assembled
     return {
       ...assembled,
       ...filterTools ? { tools: assembled.tools.filter(tool => !dropTool(tool)) } : {},
       ...filterSections ? { sections: assembled.sections.filter(section => !dropSection(section)) } : {},
+      ...filterContexts ? { contexts: assembled.contexts.filter(context => !dropContext(context)) } : {},
     }
   }
 

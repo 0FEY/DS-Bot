@@ -2,7 +2,8 @@
 // causal delta watermarks, group review coordination, topic/entry invariants,
 // learning durability, and operational hygiene.
 import assert from 'node:assert/strict'
-import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -870,29 +871,35 @@ test('startup snapshot cleanup yields and preserves a session that becomes activ
   mkdirSync(snapDir, { recursive: true })
   const snapshots = new Map(Array.from({ length: 64 }, (_, i) => [join(snapDir, `stale-${i}.md`), `stale-${i}`]))
   for (const file of snapshots.keys()) writeFileSync(file, '# saved context')
-  const deletions = new Set()
+  const started = new Set()
+  const completed = new Set()
   const probe = Promise.withResolvers()
   const swept = Promise.withResolvers()
-  const unlink = fs.unlinkSync
+  const unlink = fsp.unlink
   let host
   t.after(async () => {
-    fs.unlinkSync = unlink
+    fsp.unlink = unlink
     syncBuiltinESMExports()
     if (host === undefined) rmSync(home, { recursive: true, force: true })
     else await host.stop()
   })
-  fs.unlinkSync = (path) => {
-    unlink(path)
-    if (!snapshots.has(path)) return
-    deletions.add(path)
-    if (deletions.size === 1) {
-      setImmediate(() => {
-        const remaining = [...snapshots.keys()].find(file => !deletions.has(file))
-        if (remaining !== undefined) host.rt.chatOwners.set(snapshots.get(remaining), 'b2')
-        probe.resolve(remaining)
-      })
+  fsp.unlink = async (path, ...args) => {
+    const key = String(path)
+    if (snapshots.has(key)) {
+      started.add(key)
+      if (started.size === 1) {
+        setImmediate(() => {
+          const remaining = [...snapshots.keys()].find(file => !started.has(file))
+          if (remaining !== undefined) host.rt.chatOwners.set(snapshots.get(remaining), 'b2')
+          probe.resolve(remaining)
+        })
+      }
     }
-    if (deletions.size === snapshots.size - 1) swept.resolve()
+    await unlink(path, ...args)
+    if (snapshots.has(key)) {
+      completed.add(key)
+      if (completed.size === snapshots.size - 1) swept.resolve()
+    }
   }
   syncBuiltinESMExports()
 
