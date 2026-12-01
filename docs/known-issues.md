@@ -2,6 +2,36 @@
 
 English | [中文](known-issues.zh.md)
 
+## A Bot session will not open (`tool/result is outside an open turn` or out-of-step orphan `tool/result`)
+
+If a session fails to load with `tool/result is outside an open turn` or `tool/result does not match an open turn and step`, an older version may have written tool-result replacements after closing a turn ([#2649](https://github.com/Fei-Craft/DS-Bot/issues/2649)) or left orphan `tool/result` rows between turns ([#2666](https://github.com/Fei-Craft/DS-Bot/issues/2666)). DS Bot quarantines the session read-only without modifying the original log. To inspect and recover the history:
+
+1. Quit DS Bot and any DSH instances using the same data folder.
+2. Create a new empty folder outside any DSH installation or npm project, and open a terminal in that folder. With Node.js 24 or later, run the command below there so npm does not reuse a locally installed `ds-bot`:
+
+   ```sh
+   # Optional: run fail-all diagnostics to list every violation before repairing
+   npm exec --legacy-peer-deps --package=ds-bot \
+     --package=@deepseek-ai/cordis@4.1.0 \
+     --package=@deepseek-ai/dsh-error@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-scope@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session-format-catalog@0.2.2-rc.5 \
+     -- ds-bot repair-session --check "/path/to/session.v4.jsonl.zstd"
+
+   # Write a validated repaired copy without touching the original
+   npm exec --legacy-peer-deps --package=ds-bot \
+     --package=@deepseek-ai/cordis@4.1.0 \
+     --package=@deepseek-ai/dsh-error@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-scope@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session-format-catalog@0.2.2-rc.5 \
+     -- ds-bot repair-session "/path/to/session.v4.jsonl.zstd" "/path/to/repaired.zstd"
+   ```
+
+   This installs the listed DSH libraries only for offline repair, without changing your installed plugin or DSH. Use the raw log path reported in the error and a new output path (or pass `--in-place "/path/to/session.v4.jsonl.zstd"` to save a SHA-256-verified `.corrupt-*.bak` backup beside the file before replacing it). The command repairs post-turn replacement blocks, prunes unreferenced orphan `tool/result` clusters, renumbers `seq` and all event references, and validates the result through DSH's strict v4 reader before writing. Unrecoverable damage is refused with the full violation list.
+3. Keep the original (or `.corrupt-*.bak` backup) somewhere outside the session store. Put the repaired copy at the original path with the original filename. If the session has a cached projection, move its JSON file in `storages/session_projcache/sessions/` aside as well so DSH rebuilds it. Then restart DS Bot.
+
 ## "@Name" shows as a file in a message that is not sent yet
 
 **Where:** your own message while it waits: just after you press Send, or while it waits in the queue for a Bot that is busy.
@@ -36,10 +66,10 @@ Installing another version of DS Bot does not help.
 
 1. Quit DSH.
 2. Open `cordis.patch.yml` in the profile folder. Look for a row with `id: bot` that has no `name: ds-bot` line, and remove that row. Keep a copy of the file first.
-3. Check that `package.json` in the same folder lists `ds-bot` under `dependencies`. If it does not, add DS Bot again: `npx @deepseek-ai/dsh@0.2.2-rc.1 plugin --profile web add ds-bot`.
+3. Check that `package.json` in the same folder lists `ds-bot` under `dependencies`. If it does not, add DS Bot again: `npx @deepseek-ai/dsh@0.2.2-rc.5 plugin --profile web add ds-bot`.
 4. Start DSH again.
 
-To see where the row comes from, run `npx @deepseek-ai/dsh@0.2.2-rc.1 --profile web --dump-config`. It prints every plugin row with the file that supplied it. If you report the problem, copy only the rows with `id: bot` and the file names; leave out keys and paths you do not want to share.
+To see where the row comes from, run `npx @deepseek-ai/dsh@0.2.2-rc.5 --profile web --dump-config`. It prints every plugin row with the file that supplied it. If you report the problem, copy only the rows with `id: bot` and the file names; leave out keys and paths you do not want to share.
 
 Deleting the whole profile folder also fixes it, but it removes the profile's other plugins and its settings, such as models. The Bot team is in `~/.dsh/bot/` and is not affected either way.
 
@@ -53,7 +83,7 @@ Error: configured web provider "auto" is not registered
 
 The error code is `WEB_PROVIDER_CONFIGURED_MISSING`.
 
-The standalone desktop app reconciles this selector on its next launch when its own base bundles supply another search provider (`app/src/search-patch.mjs`). Restart the app first. The manual recovery below is for plugin hosts, or when no usable base selection exists.
+The standalone desktop app reconciles this selector on its next launch when its own base bundles supply a `web` row (`app/src/search-patch.mjs`). Restart the app first. The manual recovery below is for plugin hosts, or when no usable base selection exists.
 
 **Why:** DS Bot's `cordis.patch.yml` sets the `web` row's `searchProvider` to `auto` whether or not the `web-search-auto` row is on, and DeepSeek Harness does not fall back to another provider when the one it names is missing.
 
@@ -75,9 +105,9 @@ The standalone desktop app reconciles this selector on its next launch when its 
 
 3. Start DSH again.
 
-To check the result, run `npx @deepseek-ai/dsh@0.2.2-rc.1 --profile web --dump-config` and look at the `web` row. Another plugin can also set the search provider while DSH runs, after the profile patch. If you turn such a plugin off later, check this setting again.
+To check the result, run `npx @deepseek-ai/dsh@0.2.2-rc.5 --profile web --dump-config` and look at the `web` row. Another plugin can also set the search provider while DSH runs, after the profile patch. If you turn such a plugin off later, check this setting again.
 
-See also [Web search](../ds-bot/README.md#web-search) in the plugin README and issue [#128](https://github.com/Fei2411/DS-Bot/issues/128).
+See also [Web search](../ds-bot/README.md#web-search) in the plugin README and issue [#128](https://github.com/Fei-Craft/DS-Bot/issues/128).
 
 ## Linux: "GLIBC_2.27 not found" loading libghostty-vt.so
 

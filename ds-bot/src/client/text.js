@@ -1,20 +1,24 @@
 // -------------------------------------------------------------------------
 // Text helpers
 import { dateLocale, t } from './i18n.js'
-import { mentionSpans } from '../shared/mentions.js'
+import { resolvedMentionSpans } from '../shared/mentions.js'
+import { stripToolCallTags } from '../shared/assistant-text.js'
+
+export { stripToolCallTags }
 
 export const MENTION_ORIGIN = 'https://bots.local/'
 
 // The Bots a text calls, by the rule the group host reads (shared/mentions.js). The
 // speaker's own name takes part so that it is never read as a shorter name inside it
 // ("@新 Bot" in "@新 Bot 2"); it then stays plain text.
-export function linkMentions(text, bots, selfId) {
+export function linkMentions(text, bots, selfId, time, refs) {
   if (!text || !text.includes('@')) return text
   let out = ''
   let cursor = 0
-  for (const span of mentionSpans(text, bots)) {
+  for (const span of resolvedMentionSpans(text, bots, time, { refs })) {
     if (!span.bot || span.bot.id === selfId) continue
-    out += `${text.slice(cursor, span.start)}[${text.slice(span.start + 1, span.end).replace(/[[\]\\]/g, '\\$&')}](${MENTION_ORIGIN}${span.bot.id})`
+    const label = span.renamed ? span.bot.name : text.slice(span.start + 1, span.end)
+    out += `${text.slice(cursor, span.start)}[${label.replace(/[[\]\\]/g, '\\$&')}](${MENTION_ORIGIN}${span.bot.id})`
     cursor = span.end
   }
   return cursor === 0 ? text : out + text.slice(cursor)
@@ -288,33 +292,13 @@ export function elapsedLabel(ms) {
   return `${hours > 0 ? `${hours}h ` : ''}${total >= 60 ? `${Math.floor(total / 60) % 60}m ` : ''}${total % 60}s`
 }
 
-// A model that writes its tool call in DSML form can leave the closing tags in
-// the text block DSH hands the chat. They are wire syntax, not part of the reply.
-const DSML_CLOSING_TAG = /<\/DSML\s+(?:invoke|calls)\s*>/i
-const DSML_EDGE_TOP = /^(?:[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?:\r?\n|$))+/i
-const DSML_EDGE_END = /(?:\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*)+$/i
-const DSML_TAG_LINE = /\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?=\r?\n)/gi
-const DSML_TAG_INLINE = /[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*/gi
-export const stripToolCallTags = (text) => {
-  const value = String(text ?? '')
-  if (!DSML_CLOSING_TAG.test(value)) return value
-  return value
-    .replace(DSML_EDGE_TOP, '')
-    .replace(DSML_EDGE_END, '')
-    .replace(DSML_TAG_LINE, '')
-    .replace(DSML_TAG_INLINE, (match, offset, whole) => {
-      const before = offset > 0 ? whole[offset - 1] : ''
-      const after = whole[offset + match.length] ?? ''
-      return before && after && !/\s/.test(before) && !/\s/.test(after) ? ' ' : ''
-    })
-}
 export const contentText = content => (content ?? [])
   .filter(block => block?.type === 'text')
   .map(block => (typeof block.text === 'string' ? stripToolCallTags(block.text) : ''))
   .join('\n')
 // A name can contain brackets. Generated headers end at the newline; without a
 // newline, a legacy inline header still stops at its first closing bracket.
-export const HEADER = /^\[(Message from|Reply from|Group chat|Group post from|Bot team setup|Handoff · part|Secret card)(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/
+export const HEADER = /^\[(Message from|Reply from|Work(?:\s+#W\d+)?(?:\s+from|\s+completed\s+by|\s+cancelled\s+by|\s+·)|Note from|Stopped by|Waiting given up|Group chat|Group post from|Bot team setup|Handoff · part|Secret card)(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/
 export const currentPart = bot => bot.sessionId ?? bot.id
 // The prompts in a due scheduled task's message. DSH frames it for the model: one
 // task as `reminder_prompt_json: "…"`, several as `reminders_json: [{reminder_prompt}]`.
@@ -393,11 +377,11 @@ export function toolArgs(root) {
 // parts) are not events in the chat, nor is a request handed back after its line was
 // already shown: deferred, resumed after a restart, or retried after a tool call
 // written as text.
-const RELAY_ROLES = new Set(['request', 'reply', 'stopped'])
+const RELAY_ROLES = new Set(['request', 'reply', 'stopped', 'ask_back', 'answer'])
 export const isRelayContext = (data) => {
   const source = data?.source
   if (source === null || typeof source !== 'object' || source.kind !== 'bot' || source.handoff === true) return false
-  if (source.deferred === true || source.resumed === true || source.retried === true) return false
+  if (source.deferred === true || source.resumed === true || source.retried === true || source.silent === true) return false
   return RELAY_ROLES.has(source.role) && typeof source.senderSessionId === 'string'
 }
 
@@ -463,9 +447,13 @@ export function commRunOf(order, peers, turn, hiddenTurns = []) {
   return { count, peerIds }
 }
 
+export function turnOutlineOf(list, id) {
+  return list.projectionsBySession?.[id]?.values?.turnOutline ?? list.byId[id]?.projectionValues?.turnOutline
+}
+
 // Latest visible line for a sidebar row; Bot-to-Bot exchange turns stay out of it.
 export function previewOf(list, id, hiddenTurns = []) {
-  const outline = list.projectionsBySession?.[id]?.values?.turnOutline ?? list.byId[id]?.projectionValues?.turnOutline
+  const outline = turnOutlineOf(list, id)
   if (!Array.isArray(outline)) return ''
   for (let index = outline.length - 1; index >= 0; index -= 1) {
     const entry = outline[index]

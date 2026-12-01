@@ -1,4 +1,5 @@
 import { Context } from '@deepseek-ai/cordis'
+import { SystemPointerRequest as CuaSystemPointerRequest } from '@deepseek-ai/dsh-cua/protocol'
 import { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -7,10 +8,12 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { z } from 'zod'
 import { createRuntime } from '../index.js'
-import { TEAM_TOOLS } from '../src/host/constants.js'
+import { CATALOG_PACK_TOOLS, GROUP_ONLY_TOOLS, TASK_HIDDEN_TEAM_TOOLS, TEAM_TOOLS } from '../src/host/constants.js'
 import { fakeContext } from './fake-ctx.js'
 import { BUILTIN_PACKS } from '../src/host/builtin-packs.js'
+import { LoopbackMcp } from '../src/host/local-agents/mcp.js'
 
 // tools.js keeps the DSH names a Bot Session never serves in one place; the
 // assemble must add none of them.
@@ -184,39 +187,70 @@ const hasShowView = (host, id) => host.scoped.some(entry => entry.sessionId === 
 const denied = (host, id) => host.restricted.some(entry => entry.sessionId === id && entry.deny.includes('ask_user_question'))
 const scopedNames = (host, id) => host.scoped.filter(entry => entry.sessionId === id).map(entry => entry.name)
 
-test('a Bot assembly can omit sections and tools', async (t) => {
+test('a Bot assembly can omit sections and tools without per-Agent hooks', async (t) => {
   const host = start()
   t.after(host.stop)
   await host.call('state', {})
-  const agent = host.agentOf('a')
-  let filter
-  agent.ctx.on = (name, listener) => { if (name === 'system-prompt/assemble' && String(listener).includes('HIDDEN_SECTIONS')) filter = listener; return () => {} }
-  await host.agentCreated('a')
-  assert.deepEqual(await filter({}, {}, async () => ({})), {})
-  const result = await filter({}, {}, async () => ({ sections: [{ name: 'team:policy' }, { name: 'keep' }], tools: [{ name: 'subagent' }, { name: 'list_bots' }] }))
-  assert.deepEqual(result, { sections: [{ name: 'keep' }], tools: [{ name: 'list_bots' }] })
+  const perAgentFilterHooks = []
+  const toolsCreated = host.ctx.listeners.get('agent/created').find(fn => String(fn).includes('hideBotUnusedTools(agent)'))
+  for (const id of ['a', 'b']) {
+    const agent = host.agentOf(id)
+    agent.ctx.on = (name) => {
+      if (name === 'llm/stream' || name === 'system-prompt/assemble') perAgentFilterHooks.push({ id, name })
+      return () => {}
+    }
+    await toolsCreated({ agent })
+  }
+  assert.deepEqual(perAgentFilterHooks, [])
+  const listener = host.ctx.listeners.get('system-prompt/assemble').find(fn => fn.name === 'scopeTeamTools')
+  assert.ok(listener)
+  assert.deepEqual(await listener({}, { agent: host.agentOf('a') }, async () => ({})), {})
+  const sample = () => ({
+    sections: [{ name: 'team:policy' }, { name: 'tool:create_bot' }, { name: 'keep' }],
+    tools: [{ name: 'subagent' }, { name: 'create_bot' }, { name: 'list_bots' }],
+  })
+  const mainResult = await listener({}, { agent: host.agentOf('a') }, async () => sample())
+  assert.deepEqual(mainResult, {
+    sections: [{ name: 'tool:create_bot' }, { name: 'keep' }],
+    tools: [{ name: 'create_bot' }, { name: 'list_bots' }],
+  })
+  const botResult = await listener({}, { agent: host.agentOf('b') }, async () => sample())
+  assert.deepEqual(botResult, {
+    sections: [{ name: 'keep' }],
+    tools: [{ name: 'list_bots' }],
+  })
+  const plainInput = sample()
+  assert.equal(await listener({}, { agent: host.agentOf('plain') }, async () => plainInput), plainInput)
+  const noAgentInput = sample()
+  assert.equal(await listener({}, {}, async () => noAgentInput), noAgentInput)
 })
 
-test('team-admin filtering preserves other tools and sessions, including empty requests', async (t) => {
+test('team-admin filtering preserves other tools and sessions, including empty and sessionless requests', async (t) => {
   const host = start()
   t.after(host.stop)
   await host.call('state', {})
   const names = BUILTIN_PACKS['team-admin'].tools
   assert.deepEqual(names, ['create_bot', 'stop_bot', 'create_group', 'delete_group'])
-  for (const id of ['a', 'b', 'plain']) {
-    const agent = host.agentOf(id)
-    let filter
-    agent.ctx.on = (name, listener) => { if (name === 'llm/stream') filter = listener; return () => {} }
-    await host.agentCreated(id)
-    if (id === 'plain') { assert.equal(filter, undefined); continue }
-    agent.ctx.llm = { stream: options => filter(options, () => options) }
-    const available = ['update_bot', 'update_group', 'list_bot_models', 'list_bots', 'save_capability', 'schedule_create', 'group_goal']
-    const options = { tools: [...names, ...available].map(name => ({ name })) }
+  const filter = host.ctx.listeners.get('llm/stream').find(fn => fn.name === 'filterBuiltinTools')
+  assert.ok(filter)
+  host.ctx.llm.stream = options => filter(options, () => options)
+  for (const id of ['a', 'b', 'plain']) await host.agentCreated(id)
+  const available = ['update_bot', 'update_group', 'list_bot_models', 'list_bots', 'save_capability', 'schedule_create', 'group_goal']
+  const allTools = [...names, ...available].map(name => ({ name }))
+  for (const sessionId of ['a', 'b', 'plain', undefined]) {
+    const options = sessionId === undefined ? { tools: allTools } : { sessionId, tools: allTools }
     const result = filter(options, () => options)
-    assert.deepEqual(result.tools.map(tool => tool.name), id === 'a' ? options.tools.map(tool => tool.name) : available)
-    for (const empty of [{}, { tools: [] }]) assert.equal(filter(empty, () => empty), empty)
+    assert.deepEqual(result.tools.map(tool => tool.name), sessionId === 'b' ? available : allTools.map(tool => tool.name))
   }
+  for (const empty of [{}, { tools: [] }, { sessionId: 'b', tools: [] }]) assert.equal(filter(empty, () => empty), empty)
 })
+
+function attachHostBuiltinFilters(root, host) {
+  root.on('session/event', host.ctx.listeners.get('session/event').find(listener => listener.name === 'freezeBuiltinPacks'))
+  root.on('llm/stream', host.ctx.listeners.get('llm/stream').find(listener => listener.name === 'filterBuiltinTools'))
+  root.on('system-prompt/assemble', host.ctx.listeners.get('system-prompt/assemble').find(listener => listener.name === 'scopeTeamTools'))
+  host.ctx.llm.stream = options => root.llm.stream(options)
+}
 
 for (const main of [false, true]) {
   for (const group of [false, true]) {
@@ -245,7 +279,7 @@ for (const main of [false, true]) {
       }
       root.llm.registerAdapter(['role-test'], new Adapter())
       await mountAgentLoopTestHarness(root)
-      root.on('session/event', host.ctx.listeners.get('session/event').find(listener => listener.name === 'freezeBuiltinPacks'))
+      attachHostBuiltinFilters(root, host)
       const agent = await root.agentLoop.create(SessionId(id), { provider: 'role-test', model: 'test' })
       await host.ctx.listeners.get('agent/created').find(listener => String(listener).includes('hideBotUnusedTools(agent)'))({ agent })
       const message = text => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
@@ -293,7 +327,7 @@ test("an upgraded team's Main Bot keeps team-admin while an ordinary Bot's Agent
   }
   root.llm.registerAdapter(['role-test'], new Adapter())
   await mountAgentLoopTestHarness(root)
-  root.on('session/event', host.ctx.listeners.get('session/event').find(listener => listener.name === 'freezeBuiltinPacks'))
+  attachHostBuiltinFilters(root, host)
   const created = host.ctx.listeners.get('agent/created').find(listener => String(listener).includes('hideBotUnusedTools(agent)'))
   const agents = {}
   for (const id of ['a', 'b']) {
@@ -306,6 +340,58 @@ test("an upgraded team's Main Bot keeps team-admin while an ordinary Bot's Agent
   }
   assert.deepEqual(offered.get('a').toSorted(), [...BUILTIN_PACKS['team-admin'].tools].sort())
   assert.deepEqual(offered.get('b'), [])
+})
+
+test('Main Bot keeps team-admin across switched parts and background tasks while ordinary Bots are live', async (t) => {
+  const team = structuredClone(TEAM)
+  team.bots.a.sessionId = 'a-cur'
+  team.bots.a.segments = [{ sessionId: 'a', endedAt: 1 }]
+  const host = start(team)
+  t.after(host.stop)
+  await host.call('state', {})
+  rt.state.bots.a.tasks = [{ id: 't1', title: 'Work', status: 'running', sessionId: 'a-task', segments: [], startedAt: 2, updatedAt: 2 }]
+  await rt.save()
+  const root = new Context()
+  t.after(() => root.fiber.dispose())
+  await mountAgentLoopTestDependencies(root)
+  const offered = new Map()
+  class Adapter extends LlmAdapter {
+    async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100000 } } }
+    async *stream(options) {
+      const key = options.sessionId === undefined ? 'sessionless' : String(options.sessionId)
+      offered.set(key, (options.tools ?? []).map(tool => tool.name).filter(name => BUILTIN_PACKS['team-admin'].tools.includes(name)))
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  root.llm.registerAdapter(['role-test'], new Adapter())
+  await mountAgentLoopTestHarness(root)
+  attachHostBuiltinFilters(root, host)
+  const created = host.ctx.listeners.get('agent/created').find(listener => String(listener).includes('hideBotUnusedTools(agent)'))
+  const addedFilterHooks = []
+  root.on('internal/listener', (name) => {
+    if (name === 'llm/stream' || name === 'system-prompt/assemble') addedFilterHooks.push(name)
+  })
+  const agents = {}
+  for (const id of ['a-cur', 'a-task', 'b']) {
+    agents[id] = await root.agentLoop.create(SessionId(id), { provider: 'role-test', model: 'test' })
+    await created({ agent: agents[id] })
+  }
+  assert.deepEqual(addedFilterHooks, [], 'creating Bot Agents adds no per-Agent llm/stream or system-prompt/assemble hooks')
+  for (const id of ['a-cur', 'a-task', 'b']) {
+    agents[id].followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }))
+    await agents[id].whenIdle()
+  }
+  for await (const chunk of root.llm.stream({
+    provider: 'role-test',
+    model: 'test',
+    messages: [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'aux' }] })],
+    tools: BUILTIN_PACKS['team-admin'].tools.map(name => ({ name, description: name, parameters: { type: 'object', properties: {} } })),
+  })) void chunk
+  const expected = [...BUILTIN_PACKS['team-admin'].tools].sort()
+  assert.deepEqual(offered.get('a-cur').toSorted(), expected)
+  assert.deepEqual(offered.get('a-task').toSorted(), expected)
+  assert.deepEqual(offered.get('b'), [])
+  assert.deepEqual(offered.get('sessionless').toSorted(), expected)
 })
 
 test('team tools retry without a step, without registering successful tools twice', async (t) => {
@@ -322,7 +408,8 @@ test('team tools retry without a step, without registering successful tools twic
     return register(tool)
   }
   await until(() => scopedNames(host, 'a').includes('list_bots'), 5000)
-  for (const name of TEAM_TOOLS.filter(name => name !== 'read_browser' && name !== 'read_document')) assert.equal(scopedNames(host, 'a').filter(n => n === name).length, 1)
+  const mainExpected = TEAM_TOOLS.filter(name => !['read_browser', 'read_document', 'group_relay', ...CATALOG_PACK_TOOLS].includes(name))
+  for (const name of mainExpected) assert.equal(scopedNames(host, 'a').filter(n => n === name).length, 1)
 })
 
 test('team tool retries stop at a bound and are cleaned up with their scope', async (t) => {
@@ -362,12 +449,13 @@ test('team tool retries stop at a bound and are cleaned up with their scope', as
   assert.equal(attempts, unloaded)
 })
 
-test('a Bot Session gets every team tool in its own scope', async (t) => {
+test('a Bot Session gets its eligible team tools in its own scope', async (t) => {
   const host = start()
   t.after(host.stop)
   await host.call('state', {})
   await host.agentCreated('a')
-  assert.deepEqual(scopedNames(host, 'a').sort(), [...TEAM_TOOLS].filter(name => name !== 'read_browser' && name !== 'read_document').sort())
+  const expected = [...TEAM_TOOLS].filter(name => !['read_browser', 'read_document', 'group_relay', ...CATALOG_PACK_TOOLS].includes(name)).sort()
+  assert.deepEqual(scopedNames(host, 'a').sort(), expected)
 })
 
 test('a Bot with no connector off never reads the served schemas for the mask', async (t) => {
@@ -422,11 +510,11 @@ test('a Bot moved onto a local agent route gets the approval bridge, and loses i
   bot.model = 'local-acp-fake/default'
   rt.hideBotUnusedTools(host.agentOf('b'))
   assert.equal(scopedNames(host, 'b').includes('approve_agent_action'), true)
-  assert.equal(scopedNames(host, 'b').filter(name => name === 'message_bot').length, 1)
+  assert.equal(scopedNames(host, 'b').filter(name => name === 'delegate_work').length, 1)
   bot.model = 'deepseek-official/deepseek-flash'
   rt.hideBotUnusedTools(host.agentOf('b'))
   assert.equal(scopedNames(host, 'b').includes('approve_agent_action'), false)
-  assert.equal(scopedNames(host, 'b').includes('message_bot'), true)
+  assert.equal(scopedNames(host, 'b').includes('delegate_work'), true)
 })
 
 test('a Session ds-bot does not own sees none of the team tools', async (t) => {
@@ -653,7 +741,7 @@ test("a Bot's own Session the creation path missed gets the whole scope at the a
   await host.call('state', {})
   const agent = host.agentOf('a')
   const assembled = await assemble(host, agent, { tools: [{ name: 'read' }], sections: [] })
-  const expected = [...TEAM_TOOLS].filter(name => name !== 'read_browser' && name !== 'read_document').sort()
+  const expected = [...TEAM_TOOLS].filter(name => !['read_browser', 'read_document', 'group_relay', ...CATALOG_PACK_TOOLS].includes(name)).sort()
   assert.deepEqual(scopedNames(host, 'a').sort(), expected)
   assert.deepEqual(assembled.tools.map(tool => tool.name).sort(), ['read', ...expected].sort())
   // The hidden DSH tools are masked and filtered as on the creation path: none
@@ -691,6 +779,14 @@ test('a Session the load itself scoped still gets its tools into the step\'s lis
   const assembled = await assemble(host, host.agentOf('r1'), { tools: [{ name: 'read' }], sections: [] })
   assert.deepEqual(scopedNames(host, 'r1'), ['group_relay'])
   assert.deepEqual(assembled.tools.map(tool => tool.name), ['read', 'group_relay'])
+})
+
+test('a hybrid group Session keeps run_code and receives its native relay schema', async (t) => {
+  const host = start()
+  t.after(host.stop)
+  await host.call('state', {})
+  const assembled = await assemble(host, host.agentOf('r1'), { tools: [{ name: 'read' }, { name: 'run_code' }], sections: [] })
+  assert.deepEqual(assembled.tools.map(tool => tool.name), ['read', 'run_code', 'group_relay'])
 })
 
 test('a PTC group Session gets its relay scoped but keeps run_code alone in the list', async (t) => {
@@ -815,6 +911,88 @@ test('the real DSH loop normalizes connector parameters after tool assembly', as
   assert.deepEqual(seen.tools.find(tool => tool.name === 'mcp__drupal__entity_list').parameters.properties.sort_order, { type: 'string', enum: ['ASC', 'DESC'] })
 })
 
+test('the real DSH loop strips recursive $ref/$defs from cua, Notion MCP, and built-in tool schemas before llm/stream (#2657)', async (t) => {
+  const host = start()
+  t.after(host.stop)
+  await host.call('state', {})
+  const root = new Context()
+  t.after(() => root.fiber.dispose())
+  await mountAgentLoopTestDependencies(root)
+  let seen
+  class Adapter extends LlmAdapter {
+    async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100000 } } }
+    async *stream(options) { seen = options; yield { type: 'finish', reason: { kind: 'stop' } } }
+  }
+  root.llm.registerAdapter(['schema-test'], new Adapter())
+  const listener = host.ctx.listeners.get('llm/stream').find(fn => /plainConnectorSchemas/.test(String(fn)))
+  root.on('llm/stream', listener)
+  host.ctx.llm.stream = options => root.llm.stream(options)
+
+  const cuaParameters = { ...z.record(z.string(), z.json()).parse(z.toJSONSchema(CuaSystemPointerRequest)), type: 'object' }
+  const notionParameters = {
+    type: 'object',
+    $defs: {
+      Filter: {
+        type: 'object',
+        properties: {
+          property: { type: 'string' },
+          and: { type: 'array', items: { $ref: '#/$defs/Filter' } },
+        },
+      },
+    },
+    properties: {
+      data_source_id: { type: 'string' },
+      filter: { $ref: '#/$defs/Filter' },
+    },
+    required: ['data_source_id'],
+  }
+  const plainReadParameters = { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }
+  root.tools.register({
+    name: 'cua', description: 'Computer Use', parameters: cuaParameters,
+    output: { schema: { type: 'string' }, render: () => [] }, execute: async () => '',
+  })
+  root.tools.register({
+    name: 'mcp__notion__notion-query-data-sources', description: 'Query Notion', parameters: notionParameters,
+    output: { schema: { type: 'string' }, render: () => [] }, execute: async () => '',
+  })
+  root.tools.register({
+    name: 'read_plain_probe', description: 'Plain probe', parameters: plainReadParameters,
+    output: { schema: { type: 'string' }, render: () => [] }, execute: async () => '',
+  })
+  for (const tool of rt.teamTools) {
+    if (!tool?.name || tool.name === 'show_view') continue
+    root.tools.register({
+      name: tool.name,
+      description: tool.description ?? tool.name,
+      parameters: tool.parameters ?? { type: 'object', properties: {} },
+      output: { schema: { type: 'string' }, render: () => [] },
+      execute: async () => '',
+    })
+  }
+  await mountAgentLoopTestHarness(root)
+  const agent = await root.agentLoop.create(SessionId('schema-cua-session'), { provider: 'schema-test', model: 'gemini-4' })
+  const idle = new Promise(resolve => {
+    const off = root.on('agent/status', ({ agent: subject, status }) => { if (subject === agent && status === 'idle') { off(); resolve() } })
+  })
+  agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }))
+  await idle
+
+  assert.ok(seen?.tools?.length > 0, 'tools reached llm/stream')
+  for (const tool of seen.tools) {
+    const serialized = JSON.stringify(tool.parameters)
+    assert.equal(serialized.includes('"$ref"'), false, `${tool.name} has no $ref`)
+    assert.equal(serialized.includes('"$defs"'), false, `${tool.name} has no $defs`)
+    assert.equal(serialized.includes('"definitions"'), false, `${tool.name} has no definitions`)
+  }
+  const cua = seen.tools.find(tool => tool.name === 'cua')
+  assert.equal(cua.parameters.oneOf.length, cuaParameters.oneOf.length, 'cua keeps every operation branch')
+  const setValue = cua.parameters.oneOf.find(branch => branch.properties?.method?.const === 'setValue')
+  assert.ok(Array.isArray(setValue.properties.params.properties.value.anyOf), 'cua setValue.value inlines z.json()')
+  const notion = seen.tools.find(tool => tool.name === 'mcp__notion__notion-query-data-sources')
+  assert.equal(notion.parameters.type, 'object')
+  assert.deepEqual(notion.parameters.properties.filter, {})
+})
+
 test('reapplying a connector mask keeps tools that the current scope already hides', async (t) => {
   const host = start()
   t.after(host.stop)
@@ -829,4 +1007,484 @@ test('reapplying a connector mask keeps tools that the current scope already hid
   rt.connectorOffFor = () => []
   rt.reapplyToolMasks()
   assert.equal(host.restricted.some(entry => entry.sessionId === 'a' && entry.deny.includes(name)), false)
+})
+
+test('a POST-only Codex Main Bot can update its first group without refreshing the catalog', async (t) => {
+  const team = structuredClone(TEAM)
+  team.rooms = {}
+  team.bots.a.model = 'local-codex-cli/default'
+  const host = start(team)
+  t.after(host.stop)
+  await host.call('state', {})
+  await host.agentCreated('a')
+
+  const agent = host.agentOf('a')
+  const mcp = new LoopbackMcp(() => host.ctx.tools.schemas(agent), async ({ name, arguments: args, callId }) => {
+    const scoped = host.scoped.find(entry => entry.sessionId === agent.id && entry.name === name)
+    assert.ok(scoped, `${name} is no longer registered for this Session`)
+    return { text: await scoped.tool.execute(args, { agent, name, callId }) }
+  })
+  await mcp.listen()
+  t.after(() => mcp.close())
+  const post = (method, params) => fetch(mcp.url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${mcp.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  })
+  host.emit('a', 'turn/start', { turn: 1 })
+  const listed = await post('tools/list')
+  const catalog = (await listed.json()).result.tools.map(tool => tool.name)
+  const call = async (name, args) => {
+    assert.ok(catalog.includes(name), `${name} is missing from Codex's cached tools/list`)
+    const response = await post('tools/call', { name, arguments: args })
+    const result = JSON.parse((await response.text()).trim().slice('data: '.length)).result
+    assert.equal(result.isError, false)
+    return result.content[0].text
+  }
+  assert.match(await call('create_group', { name: 'Launch', members: ['Writer'] }), /Created group "Launch"/)
+  host.emit('a', 'turn/end', { turn: 1 })
+  host.emit('a', 'turn/start', { turn: 2 })
+  await call('update_group', { group: 'Launch', notice: 'Notice V2' })
+  assert.equal(Object.values(rt.state.rooms)[0].notice, 'Notice V2')
+  for (const name of [...GROUP_ONLY_TOOLS, 'delete_group']) assert.ok(catalog.includes(name), name)
+  host.emit('a', 'turn/end', { turn: 2 })
+})
+
+test('role and context tool pruning adapts across groupless/group, Main/Worker, packs, and task transitions', async (t) => {
+  const team = {
+    ...structuredClone(TEAM),
+    rooms: {},
+    bots: {
+      a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'a', createdAt: 1 },
+      b: { id: 'b', name: 'Writer', role: 'Write', sessionId: 'b', createdAt: 2 },
+      c: { id: 'c', name: 'Scout', role: 'Scout', sessionId: 'c', createdAt: 3 },
+    },
+  }
+  const host = start(team)
+  t.after(host.stop)
+  await host.call('state', {})
+  for (const id of ['a', 'b', 'c']) await host.agentCreated(id)
+
+  // 1) Main Bot in a 0-group, 0-pack team keeps create_group + create_bot + stop_bot + update_bot,
+  // while pruning group-only tools, delete_group, group_relay, and catalog pack tools.
+  const mainZero = scopedNames(host, 'a')
+  for (const keep of ['create_group', 'create_bot', 'stop_bot', 'update_bot', 'save_capability', 'delete_capability']) {
+    assert.equal(mainZero.includes(keep), true, `Main Bot must keep ${keep}`)
+  }
+  for (const drop of ['group_relay', 'delete_group', ...GROUP_ONLY_TOOLS, ...CATALOG_PACK_TOOLS]) {
+    assert.equal(mainZero.includes(drop), false, `0-group Main Bot must prune ${drop}`)
+  }
+
+  // 2) Worker (non-Main) in 0 groups keeps update_bot (self-edit/workDir) and capability tools,
+  // while pruning team-admin tools, all 6 group-only tools, group_relay, and catalog pack tools.
+  const workerZero = scopedNames(host, 'b')
+  for (const keep of ['update_bot', 'save_capability', 'delete_capability', 'list_bot_models', 'delegate_work']) {
+    assert.equal(workerZero.includes(keep), true, `Worker must keep ${keep}`)
+  }
+  for (const drop of ['group_relay', ...BUILTIN_PACKS['team-admin'].tools, ...GROUP_ONLY_TOOLS, ...CATALOG_PACK_TOOLS]) {
+    assert.equal(workerZero.includes(drop), false, `Groupless Worker must prune ${drop}`)
+  }
+
+  // 3) Main Bot creates the first group -> Main Bot and added Workers gain group tools on sync,
+  // while own-chat-only prepare_ds_bot_issue stays on own chats and is pruned in group sessions.
+  const createdRoom = await host.tool('create_group', { members: ['Writer', 'Scout'], name: 'Ops' }, 'a')
+  assert.match(createdRoom, /Created group "Ops"/)
+  assert.equal(scopedNames(host, 'a').includes('prepare_ds_bot_issue'), true, 'Main Bot own chat keeps prepare_ds_bot_issue')
+  assert.equal(scopedNames(host, 'b').includes('prepare_ds_bot_issue'), true, 'Worker own chat keeps prepare_ds_bot_issue')
+  const roomId = Object.keys(rt.state.rooms)[0]
+  rt.state.rooms[roomId].sessions ??= {}
+  rt.state.rooms[roomId].sessions.b = 'group-b'
+  await rt.save()
+  await host.agentCreated('group-b')
+  assert.equal(scopedNames(host, 'group-b').includes('prepare_ds_bot_issue'), false, 'Group session must prune prepare_ds_bot_issue')
+  assert.match(await host.tool('prepare_ds_bot_issue', { title: 't', what: 'w', steps: 's' }, 'group-b'), /own chat/)
+  for (const name of [...GROUP_ONLY_TOOLS, 'delete_group']) {
+    assert.equal(scopedNames(host, 'a').includes(name), true, `Main Bot must unlock ${name} once a group exists`)
+  }
+  for (const name of GROUP_ONLY_TOOLS) {
+    assert.equal(scopedNames(host, 'b').includes(name), true, `Worker must unlock ${name} upon joining a group`)
+  }
+  for (const name of BUILTIN_PACKS['team-admin'].tools) {
+    assert.equal(scopedNames(host, 'b').includes(name), false, `Worker must still hide ${name} after joining a group`)
+  }
+
+  // 4) Removing Worker from its last group prunes all 6 group-only tools again.
+  assert.equal((await host.call('update-room', { id: roomId, remove: ['b'] })).ok, true)
+  for (const name of GROUP_ONLY_TOOLS) {
+    assert.equal(scopedNames(host, 'b').includes(name), false, `Worker leaving last group must prune ${name}`)
+  }
+
+  // 5) Deleting the last group prunes group-only tools + delete_group from Main Bot while keeping create_group.
+  assert.equal((await host.call('delete-room', { id: roomId })).ok, true)
+  assert.equal(scopedNames(host, 'a').includes('create_group'), true, 'Main Bot must keep create_group after deleting last group')
+  for (const name of [...GROUP_ONLY_TOOLS, 'delete_group']) {
+    assert.equal(scopedNames(host, 'a').includes(name), false, `Main Bot must prune ${name} when zero groups remain`)
+  }
+
+  // 6) Attaching a catalog pack unlocks use_pack/drop_pack; detaching prunes them again.
+  await rt.capabilitySave({ name: 'guide', kind: 'skill', content: 'Docs' }, { ui: true })
+  await rt.changeCapabilityAttachment('attach', { name: 'guide', mode: 'catalog' }, 'b')
+  for (const name of CATALOG_PACK_TOOLS) {
+    assert.equal(scopedNames(host, 'b').includes(name), true, `Bot with catalog pack must get ${name}`)
+  }
+  await rt.changeCapabilityAttachment('detach', { name: 'guide' }, 'b')
+  for (const name of CATALOG_PACK_TOOLS) {
+    assert.equal(scopedNames(host, 'b').includes(name), false, `Bot detaching last catalog pack must prune ${name}`)
+  }
+
+  // 7) Promoting Worker to Main Bot via set-main unlocks team-admin tools cleanly.
+  assert.equal((await host.call('set-main', { id: 'b', main: true })).ok, true)
+  for (const name of ['create_bot', 'stop_bot', 'create_group']) {
+    assert.equal(scopedNames(host, 'b').includes(name), true, `Promoted Worker must unlock ${name}`)
+  }
+  assert.equal(scopedNames(host, 'b').includes('delete_group'), false, 'Promoted Main Bot still hides delete_group when 0 groups exist')
+})
+
+test('real DSH ReactLoopAgent: background tasks prune task-blocked tools (team + global) while keeping defense-in-depth guards, and mid-turn state changes preserve KV cache until turn end', async (t) => {
+  const team = {
+    ...structuredClone(TEAM),
+    rooms: {},
+    bots: {
+      a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'a', createdAt: 1 },
+      b: { id: 'b', name: 'Writer', role: 'Write', sessionId: 'b', createdAt: 2 },
+    },
+  }
+  const host = start(team)
+  t.after(host.stop)
+  await host.call('state', {})
+  rt.state.bots.b.tasks = [
+    { id: 'k_own', title: 'Own task', status: 'running', sessionId: 'b-task', segments: [], startedAt: 2, updatedAt: 2 },
+    { id: 'k_grp', title: 'Group task', roomId: 'r-temp', status: 'running', sessionId: 'b-gtask', segments: [], startedAt: 3, updatedAt: 3 },
+    { id: 'k_fork', title: 'Forked task', status: 'running', sessionId: 'b-fork-task', forkedPrefixSessionId: 'b-fork-task', cacheAffinityId: 'b', segments: [], startedAt: 4, updatedAt: 4 },
+    { id: 'k_grp_fork', title: 'Forked group task', roomId: 'r-temp', status: 'running', sessionId: 'b-gfork-task', forkedPrefixSessionId: 'b-gfork-task', cacheAffinityId: 'g-b', segments: [], startedAt: 4, updatedAt: 4 },
+    { id: 'k_handoff', title: 'Handoff task', origin: 'fg-handoff', status: 'running', sessionId: 'b-handoff-task', segments: [], startedAt: 5, updatedAt: 5 },
+    { id: 'k_bot_handoff', title: 'Fresh peer task', origin: 'bot-handoff', status: 'running', sessionId: 'b-peer-task', segments: [], startedAt: 5, updatedAt: 5 },
+    { id: 'k_rotated', title: 'Rotated forked task', status: 'running', sessionId: 'b-fork-seg2', forkedPrefixSessionId: 'b-fork-seg1', cacheAffinityId: 'b', segments: [{ sessionId: 'b-fork-seg1', endedAt: 5 }], startedAt: 6, updatedAt: 6 },
+  ]
+  await rt.save()
+
+  const root = new Context()
+  t.after(() => root.fiber.dispose())
+  await mountAgentLoopTestDependencies(root)
+  // Register global DSH tools that background tasks must mask (schedule_create, schedule_edit, browser_handoff).
+  for (const name of ['schedule_create', 'schedule_edit', 'browser_handoff']) {
+    root.tools.register({
+      name,
+      description: name,
+      parameters: { type: 'object', properties: {} },
+      output: { schema: { type: 'string' }, render: () => [] },
+      execute: async () => 'ok',
+    })
+  }
+  host.ctx.tools.schemas = agent => root.tools.schemas(agent)
+
+  const seenBySession = new Map()
+  class Adapter extends LlmAdapter {
+    async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100_000 } } }
+    async *stream(options) {
+      const sid = String(options.sessionId)
+      const list = seenBySession.get(sid) ?? []
+      list.push((options.tools ?? []).map(tool => tool.name))
+      seenBySession.set(sid, list)
+      if (sid === 'b' && list.length === 1) {
+        yield { type: 'tool-call-delta', index: 0, id: 'mutate', name: 'mutate_mid_turn', argumentsDelta: '{}' }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'mutate', name: 'mutate_mid_turn', arguments: '{}' } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      if (sid === 'a' && list.length === 1) {
+        yield { type: 'tool-call-delta', index: 0, id: 'mkgrp', name: 'create_group', argumentsDelta: JSON.stringify({ members: ['Writer'], name: 'Launch' }) }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'mkgrp', name: 'create_group', arguments: JSON.stringify({ members: ['Writer'], name: 'Launch' }) } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  root.llm.registerAdapter(['prune-test'], new Adapter())
+  await mountAgentLoopTestHarness(root)
+  attachHostBuiltinFilters(root, host)
+  const created = host.ctx.listeners.get('agent/created').find(listener => String(listener).includes('hideBotUnusedTools(agent)'))
+
+  // 1) Own-chat background task & group background task on real ReactLoopAgent.
+  for (const sid of ['b-task', 'b-gtask', 'b-fork-task', 'b-gfork-task', 'b-handoff-task', 'b-peer-task', 'b-fork-seg2']) {
+    const agent = await root.agentLoop.create(SessionId(sid), { provider: 'prune-test', model: 'test' })
+    await created({ agent })
+    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'run task' }] }))
+    await agent.whenIdle()
+  }
+  const ownTaskTools = seenBySession.get('b-task')[0]
+  const grpTaskTools = seenBySession.get('b-gtask')[0]
+  const forkedTaskTools = seenBySession.get('b-fork-task')[0]
+  const forkedGrpTaskTools = seenBySession.get('b-gfork-task')[0]
+  const handoffTaskTools = seenBySession.get('b-handoff-task')[0]
+  const peerTaskTools = seenBySession.get('b-peer-task')[0]
+  const rotatedTaskTools = seenBySession.get('b-fork-seg2')[0]
+  for (const blocked of [...TASK_HIDDEN_TEAM_TOOLS, 'schedule_create', 'schedule_edit', 'group_relay', ...CATALOG_PACK_TOOLS]) {
+    assert.equal(ownTaskTools.includes(blocked), false, `own-chat task must prune ${blocked}`)
+    assert.equal(grpTaskTools.includes(blocked), false, `group task must prune ${blocked}`)
+    assert.equal(peerTaskTools.includes(blocked), false, `fresh non-fork bot-handoff task must prune ${blocked}`)
+    assert.equal(rotatedTaskTools.includes(blocked), false, `rotated segment must prune ${blocked}`)
+  }
+  assert.equal(ownTaskTools.includes('delegate_work'), true, 'own-chat task keeps delegate_work')
+  assert.equal(grpTaskTools.includes('delegate_work'), false, 'group task prunes delegate_work')
+  assert.equal(ownTaskTools.includes('read_own_chat'), true, 'own-chat task keeps read_own_chat')
+
+  // Forked and foreground-handoff tasks preserve the parent's tool prefix (no tool-removal KV reset)
+  // while still blocking execution of foreground-only tools via defense-in-depth guards.
+  // A forked group task keeps prepare_ds_bot_issue hidden to match its parent group session prefix.
+  for (const kept of [...TASK_HIDDEN_TEAM_TOOLS, 'schedule_create', 'schedule_edit', 'browser_handoff']) {
+    assert.equal(forkedTaskTools.includes(kept), true, `forked task must preserve ${kept} for KV cache prefix`)
+    assert.equal(handoffTaskTools.includes(kept), true, `fg-handoff task must preserve ${kept} for KV cache prefix`)
+    if (kept === 'prepare_ds_bot_issue') {
+      assert.equal(forkedGrpTaskTools.includes(kept), false, 'forked group task must keep prepare_ds_bot_issue hidden like parent group session')
+    } else {
+      assert.equal(forkedGrpTaskTools.includes(kept), true, `forked group task must preserve ${kept} for KV cache prefix`)
+    }
+  }
+  assert.equal(forkedGrpTaskTools.includes('delegate_work'), true, 'forked group task preserves parent delegate_work schema')
+  assert.equal(rt.cacheAffinityOf('b-fork-task'), 'b')
+  assert.equal(rt.cacheAffinityOf('b-gfork-task'), 'g-b')
+  assert.equal(rt.cacheAffinityOf('b-peer-task'), undefined, 'non-fork bot-handoff task must not inherit cache affinity')
+  assert.equal(rt.cacheAffinityOf('b-fork-seg2'), undefined, 'rotated segment must drop stale cache affinity')
+  const forkSchedGuards = host.ctx.guards.map(fn => fn({ agent: { id: 'b-fork-task' }, name: 'schedule_create', arguments: {} })).filter(Boolean)
+  assert.ok(forkSchedGuards.some(msg => /Background tasks cannot create or change schedules/.test(msg)))
+  const forkBhGuards = host.ctx.guards.map(fn => fn({ agent: { id: 'b-fork-task' }, name: 'browser_handoff', arguments: {} })).filter(Boolean)
+  assert.ok(forkBhGuards.some(msg => /Background tasks cannot hand the browser/.test(msg)))
+
+  // Defense-in-depth: guard & execute() refusals remain intact even though schemas are pruned.
+  const taskGuards = host.ctx.guards.map(fn => fn({ agent: { id: 'b-task' }, name: 'schedule_create', arguments: {} })).filter(Boolean)
+  assert.ok(taskGuards.some(msg => /Background tasks cannot create or change schedules/.test(msg)))
+  const bhGuards = host.ctx.guards.map(fn => fn({ agent: { id: 'b-task' }, name: 'browser_handoff', arguments: {} })).filter(Boolean)
+  assert.ok(bhGuards.some(msg => /Background tasks cannot hand the browser/.test(msg)))
+
+  // 2) KV-cache stability mid-turn: Worker starts groupless & packless; mid-turn tool adds a room
+  // and attaches a catalog pack; Step 2 of Turn 1 MUST see the exact same frozen tool set as Step 1,
+  // and Turn 2 MUST see the newly unlocked group + catalog pack tools!
+  const workerAgent = await root.agentLoop.create(SessionId('b'), { provider: 'prune-test', model: 'test' })
+  await created({ agent: workerAgent })
+  workerAgent.ctx.tools.register({
+    name: 'mutate_mid_turn',
+    description: 'Mutate group & pack eligibility mid-turn',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: () => [] },
+    async execute() {
+      rt.state.rooms.r9 = { id: 'r9', name: 'LiveRoom', members: ['a', 'b'], mode: 'admin', admin: 'a', named: true, sessions: {}, log: [], seq: 0, seen: {} }
+      rt.state.bots.b.packs = ['demo-pack']
+      await rt.save()
+      workerAgent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'next turn' }] }))
+      return 'mutated'
+    },
+  })
+  workerAgent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'turn 1' }] }))
+  await workerAgent.whenIdle()
+  const workerSteps = seenBySession.get('b')
+  assert.equal(workerSteps.length, 3, 'expected 2 steps in Turn 1 + 1 step in Turn 2')
+  assert.deepEqual(workerSteps[1], workerSteps[0], 'Step 2 of Turn 1 must keep the exact same tool list (KV cache stable)')
+  assert.equal(workerSteps[0].includes('post_to_group'), false)
+  assert.equal(workerSteps[0].includes('use_pack'), false)
+  assert.equal(workerSteps[2].includes('post_to_group'), true, 'Turn 2 must unlock group tools after turn/end sync')
+  assert.equal(workerSteps[2].includes('use_pack'), true, 'Turn 2 must unlock catalog pack tools after turn/end sync')
+
+  // 3) Main Bot creating the very first group mid-turn immediately unlocks post_to_group on Step 2!
+  delete rt.state.rooms.r9
+  await rt.save()
+  const chiefAgent = await root.agentLoop.create(SessionId('a'), { provider: 'prune-test', model: 'test' })
+  await created({ agent: chiefAgent })
+  chiefAgent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'make first group' }] }))
+  await chiefAgent.whenIdle()
+  const chiefSteps = seenBySession.get('a')
+  assert.equal(chiefSteps.length, 2)
+  assert.equal(chiefSteps[0].includes('create_group'), true)
+  assert.equal(chiefSteps[0].includes('post_to_group'), false, 'Step 1 has 0 groups so post_to_group is pruned')
+  assert.equal(chiefSteps[1].includes('post_to_group'), true, 'Step 2 immediately unlocks post_to_group after create_group succeeds')
+})
+
+test('connector offFor unmounts and restores Agent-scoped team tools (mail_*) across live toggle, assemble, creation, addTeamTool, and removeTeamTool', async (t) => {
+  const host = start()
+  t.after(() => {
+    for (const name of ['mail_search', 'mail_send', 'mail_read']) rt.removeTeamTool(name)
+    host.stop()
+  })
+  await host.call('state', {})
+  await host.agentCreated('a')
+  await host.agentCreated('b')
+
+  const makeTool = (name) => ({
+    name,
+    description: `${name} test tool`,
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: () => [] },
+    async execute() { return 'ok' },
+  })
+  rt.addTeamTool(makeTool('mail_search'))
+  rt.addTeamTool(makeTool('mail_send'))
+  assert.equal(scopedNames(host, 'a').includes('mail_search'), true)
+  assert.equal(scopedNames(host, 'a').includes('mail_send'), true)
+  assert.equal(scopedNames(host, 'b').includes('mail_search'), true)
+
+  // Turn off mail for Bot a only (also with a global MCP tool denied at the same time).
+  host.ctx.tools.schemas = (agent) => [
+    ...scopedNames(host, agent.id).map(name => ({ name })),
+    { name: 'mcp__notion__search' },
+  ]
+  rt.connectorOffFor = (botId) => botId === 'a' ? ['mail_', 'mcp__notion__'] : []
+  rt.reapplyToolMasks()
+
+  // Bot a's scoped mail_* tools are unmounted directly; global MCP tool uses restrict(); Bot b keeps mail_*.
+  assert.equal(scopedNames(host, 'a').includes('mail_search'), false)
+  assert.equal(scopedNames(host, 'a').includes('mail_send'), false)
+  assert.equal(scopedNames(host, 'b').includes('mail_search'), true)
+  assert.equal(scopedNames(host, 'b').includes('mail_send'), true)
+  assert.equal(host.restricted.some(entry => entry.sessionId === 'a' && entry.deny.includes('mcp__notion__search')), true)
+  assert.equal(host.restricted.some(entry => entry.sessionId === 'a' && entry.deny.some(n => n.startsWith('mail_'))), false)
+
+  // Subsequent hideBotUnusedTools (system-prompt/assemble) must NOT re-register hidden mail_* tools.
+  rt.hideBotUnusedTools(host.agentOf('a'))
+  assert.equal(scopedNames(host, 'a').includes('mail_search'), false)
+  assert.equal(scopedNames(host, 'a').includes('mail_send'), false)
+
+  // A mail tool added while mail is off for Bot a skips Bot a, registers on Bot b, and joins Bot a once re-enabled.
+  rt.addTeamTool(makeTool('mail_read'))
+  assert.equal(scopedNames(host, 'a').includes('mail_read'), false)
+  assert.equal(scopedNames(host, 'b').includes('mail_read'), true)
+
+  // Removing a hidden mail tool clears it so turning mail back on does not re-register a removed tool.
+  rt.removeTeamTool('mail_send')
+
+  // Re-enabling mail for Bot a restores the remaining mail tools and lifts the MCP mask.
+  rt.connectorOffFor = () => []
+  rt.reapplyToolMasks()
+  assert.equal(scopedNames(host, 'a').includes('mail_search'), true)
+  assert.equal(scopedNames(host, 'a').includes('mail_read'), true)
+  assert.equal(scopedNames(host, 'a').includes('mail_send'), false)
+  assert.equal(host.restricted.some(entry => entry.sessionId === 'a' && entry.deny.includes('mcp__notion__search')), false)
+
+  // A freshly created Agent whose Bot already has mail off never receives mail_* on creation,
+  // and receives them immediately when mail is turned back on.
+  rt.connectorOffFor = (botId) => botId === 'b' ? ['mail_'] : []
+  await host.agentCreated('b')
+  assert.equal(scopedNames(host, 'b').includes('mail_search'), false)
+  assert.equal(scopedNames(host, 'b').includes('mail_read'), false)
+  rt.connectorOffFor = () => []
+  rt.reapplyToolMasks()
+  assert.equal(scopedNames(host, 'b').includes('mail_search'), true)
+  assert.equal(scopedNames(host, 'b').includes('mail_read'), true)
+})
+
+test('real DSH ToolsService + ReactLoopAgent contract: mail_* unmount/restore with synchronous tools/change, global MCP mask, plugin overlap, and fast-path invariant', async (t) => {
+  const host = start()
+  const root = new Context()
+  t.after(async () => {
+    for (const name of ['mail_search', 'mail_send']) rt.removeTeamTool(name)
+    await root.fiber.dispose()
+    host.stop()
+  })
+  await host.call('state', {})
+  await mountAgentLoopTestDependencies(root)
+
+  // Register an inherited global MCP tool on root.tools, and forward real synchronous tools/change to host.ctx.
+  root.tools.register({
+    name: 'mcp__notion__search',
+    description: 'Search Notion',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: () => [] },
+    execute: async () => 'ok',
+  })
+  let schemaReads = 0
+  host.ctx.tools.schemas = (agent) => { schemaReads += 1; return root.tools.schemas(agent) }
+  let localCliNotifications = 0
+  rt.notifyLocalAgentToolsChanged = () => { localCliNotifications += 1 }
+  root.on('tools/change', () => {
+    for (const fn of host.ctx.listeners.get('tools/change') ?? []) fn()
+  })
+
+  const seenBySession = new Map()
+  class Adapter extends LlmAdapter {
+    async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100_000 } } }
+    async *stream(options) {
+      const sid = String(options.sessionId)
+      const list = seenBySession.get(sid) ?? []
+      list.push((options.tools ?? []).map(tool => tool.name))
+      seenBySession.set(sid, list)
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  root.llm.registerAdapter(['mail-mask-test'], new Adapter())
+  await mountAgentLoopTestHarness(root)
+  attachHostBuiltinFilters(root, host)
+  const created = host.ctx.listeners.get('agent/created').find(listener => String(listener).includes('hideBotUnusedTools(agent)'))
+
+  const makeMailTool = (name) => ({
+    name,
+    description: `${name} test tool`,
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: () => [] },
+    execute: async () => 'ok',
+  })
+  rt.addTeamTool(makeMailTool('mail_search'))
+  rt.addTeamTool(makeMailTool('mail_send'))
+
+  const agentA = await root.agentLoop.create(SessionId('a'), { provider: 'mail-mask-test', model: 'test' })
+  const agentB = await root.agentLoop.create(SessionId('b'), { provider: 'mail-mask-test', model: 'test' })
+  await created({ agent: agentA })
+  await created({ agent: agentB })
+
+  const namesOf = (agent) => root.tools.schemas(agent).map(s => s.name)
+  assert.equal(namesOf(agentA).includes('mail_search'), true)
+  assert.equal(namesOf(agentA).includes('mail_send'), true)
+  assert.equal(namesOf(agentA).includes('mcp__notion__search'), true)
+
+  // Turn off both mail (Agent-scoped) and notion (inherited global) for Bot a only.
+  // Real DSH ToolsService synchronously emits tools/change on every dispose()/restrict().
+  localCliNotifications = 0
+  rt.connectorOffFor = (botId) => botId === 'a' ? ['mail_', 'mcp__notion__'] : []
+  rt.reapplyToolMasks()
+  assert.equal(localCliNotifications, 1, 'batched reapplyToolMasks coalesces synchronous tools/change notifications')
+
+  // Verify live schemas (the exact source local-agents/index.js toolsFor reads) and real ReactLoopAgent options.tools.
+  assert.equal(namesOf(agentA).includes('mail_search'), false)
+  assert.equal(namesOf(agentA).includes('mail_send'), false)
+  assert.equal(namesOf(agentA).includes('mcp__notion__search'), false)
+  assert.equal(namesOf(agentB).includes('mail_search'), true)
+  assert.equal(namesOf(agentB).includes('mail_send'), true)
+  assert.equal(namesOf(agentB).includes('mcp__notion__search'), true)
+
+  agentA.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'with mail off' }] }))
+  await agentA.whenIdle()
+  const turnOffTools = seenBySession.get('a').at(-1)
+  assert.equal(turnOffTools.includes('mail_search'), false)
+  assert.equal(turnOffTools.includes('mail_send'), false)
+  assert.equal(turnOffTools.includes('mcp__notion__search'), false)
+
+  // Plugin + connector overlapping denial: lifting plugin first keeps mail_search hidden until connector also lifts.
+  let pluginBlocked = true
+  rt.pluginDeniedRules = (botId) => botId === 'a' && pluginBlocked
+    ? { prefixes: [], exact: [], scopedDenied: new Set(['mail_search']), protectedTools: new Set() }
+    : { prefixes: [], exact: [], scopedDenied: new Set(), protectedTools: new Set() }
+  rt.reapplyToolMasks()
+  pluginBlocked = false
+  rt.reapplyToolMasks()
+  assert.equal(namesOf(agentA).includes('mail_search'), false, 'lifting plugin alone must keep connector-disabled mail_search hidden')
+
+  // Re-enable mail and notion for Bot a: both Agent-scoped mail_* and global mcp__notion__search return immediately.
+  localCliNotifications = 0
+  rt.connectorOffFor = () => []
+  rt.reapplyToolMasks()
+  assert.equal(localCliNotifications, 1)
+  assert.equal(namesOf(agentA).includes('mail_search'), true)
+  assert.equal(namesOf(agentA).includes('mail_send'), true)
+  assert.equal(namesOf(agentA).includes('mcp__notion__search'), true)
+
+  agentA.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'with mail back on' }] }))
+  await agentA.whenIdle()
+  const turnOnTools = seenBySession.get('a').at(-1)
+  assert.equal(turnOnTools.includes('mail_search'), true)
+  assert.equal(turnOnTools.includes('mail_send'), true)
+  assert.equal(turnOnTools.includes('mcp__notion__search'), true)
+
+  // Fast-path invariant after full restore: another reapplyToolMasks() reads 0 schemas.
+  schemaReads = 0
+  rt.reapplyToolMasks()
+  assert.equal(schemaReads, 0, 'fast path must not read ctx.tools.schemas when no connector is off')
 })

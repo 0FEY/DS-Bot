@@ -92,14 +92,14 @@ test('a group Session changes its own Bot; a Session outside the team changes no
   assert.equal(await tool('update_bot', { name: 'King' }, 'stranger'), 'Only Bots on the team can use update_bot.')
 })
 
-test('every Bot sees the update_bot rule in its identity section', async (t) => {
+test('every Bot sees the update_bot rule in its team rules section', async (t) => {
   const { ctx, tool, stop } = start()
   t.after(stop)
   // The first load indexes the Sessions; without it selfOf finds no Bot.
   await tool('list_bots', {}, 'b2')
-  const text = ctx.sections.get('bot-identity').text({ agent: { id: 'b2' } })
+  const text = ctx.sections.get('bot-team-rules').text({ agent: { id: 'b2' } })
   assert.match(text, /update_bot changes your own settings/)
-  assert.match(ctx.sections.get('bot-identity').text({ agent: { id: 'm1' } }), /update_bot changes your own settings/)
+  assert.match(ctx.sections.get('bot-team-rules').text({ agent: { id: 'm1' } }), /update_bot changes your own settings/)
 })
 
 test('an instructions change lands as a message in the Bot chat', async (t) => {
@@ -139,4 +139,22 @@ test('a Bot whose greeting is still held gets no notice before its model pick', 
   assert.equal((await call('update-bot', { id: 'b3', instructions: 'Ship the fix' })).ok, true)
   await new Promise(resolve => setTimeout(resolve, 0))
   assert.equal(sent.length, 0)
+})
+
+test('a role label over 24 characters is refused with its limit, and nothing changes', async (t) => {
+  const { tool, state, stop } = start()
+  t.after(stop)
+  const tools = rt.teamTools
+  for (const name of ['create_bot', 'update_bot']) {
+    assert.match(tools.find(d => d.name === name).parameters.properties.role.description, /at most 24 characters/)
+    assert.doesNotMatch(tools.find(d => d.name === name).parameters.properties.role.description, /two-to-four/i)
+  }
+  const long = 'Independent Code Reviewer & QA'
+  assert.equal(await tool('update_bot', { bot: 'Writer', role: long, instructions: 'Review every PR' }, 'm1'), `Could not update the Bot: the role label "${long}" is 30 characters long; a role label is at most 24. Nothing was changed.`)
+  assert.equal(state().bots.b2.role, '写作')
+  assert.equal(state().bots.b2.instructions, '')
+  assert.equal(await tool('create_bot', { name: 'Reviewer', role: long, instructions: 'Review every PR' }, 'm1'), `Could not create the Bot: the role label "${long}" is 30 characters long; a role label is at most 24.`)
+  assert.equal(Object.values(state().bots).some(bot => bot.name === 'Reviewer'), false)
+  assert.equal(await tool('update_bot', { bot: 'Writer', role: `  ${'x'.repeat(24)}  ` }, 'm1'), 'Updated Writer.')
+  assert.equal(state().bots.b2.role, 'x'.repeat(24))
 })
