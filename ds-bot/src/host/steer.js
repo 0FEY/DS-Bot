@@ -321,11 +321,18 @@ export function install(rt) {
     return `${body}${body.length > 0 && !body.endsWith('\n') ? '\n' : ''}${notice}`
   }
 
-  const noticeOf = (name, command, text) => createUserMessage({
+  const noticeOf = (name, command, text, { progress = false } = {}) => createUserMessage({
     content: [{ type: 'text', text }],
     // Same source as DSH's job-completion notice so every chat renders it the
-    // same way, and DS Bot's routing ignores it.
-    source: { kind: 'tool-jobs', form: 'notice', summary: boundContextSummary(`${name} ${command} …`) },
+    // same way, and DS Bot's routing ignores it. Non-terminal progress updates
+    // carry `progress: true` so IM origin tracking keeps the job's routing
+    // record alive until the terminal completion notice arrives.
+    source: {
+      kind: 'tool-jobs',
+      form: 'notice',
+      summary: boundContextSummary(`${name} ${command} …`),
+      ...(progress ? { progress: true } : {}),
+    },
   })
 
   const redact = (text) => (typeof rt.redactSecrets === 'function' ? rt.redactSecrets(text) : text)
@@ -361,8 +368,8 @@ export function install(rt) {
     }
     native.then(value => {
       if (consume(value)) return
-      const deliver = (text) => {
-        const message = noticeOf(label, command, text)
+      const deliver = (text, options) => {
+        const message = noticeOf(label, command, text, options)
         if (exec.agent.status === 'idle') return exec.agent.followup(message)
         return exec.agent.inject(message)
       }
@@ -370,7 +377,7 @@ export function install(rt) {
         // The native timeout passed after the steer detach; the job stays
         // registered and tool-jobs will notify on settle.
         if (typeof value.output === 'string' && value.output !== '') {
-          return deliver(`background job ${jobId} (${label}: ${command}) is still running. Output since your last read:\n${boundedText(value.output)}`)
+          return deliver(`background job ${jobId} (${label}: ${command}) is still running. Output since your last read:\n${boundedText(value.output)}`, { progress: true })
         }
         return
       }

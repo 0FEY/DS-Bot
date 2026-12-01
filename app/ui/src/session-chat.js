@@ -17,6 +17,7 @@ import { t } from '../../../ds-bot/src/client/i18n.js'
 import { LearningTurnTail } from '../../../ds-bot/src/client/learning-card.js'
 import { BotMark, RoomAvatar } from '../../../ds-bot/src/client/mark.js'
 import { noHover } from '../../../ds-bot/src/client/motion.js'
+import { botReactionIdentity } from '../../../ds-bot/src/client/reaction-key.js'
 import { ReplyGuide } from '../../../ds-bot/src/client/reading.js'
 import { addPage, applyFrame, emptyLog, pageBefore, writingBlocks } from '../../../ds-bot/src/client/session-log.js'
 import { messageAnchor, sessionEventMessageId } from '../../../ds-bot/src/client/message-jump.js'
@@ -28,6 +29,7 @@ import { AnsweredReply } from '../../../ds-bot/src/client/widget-cell.js'
 import { openSessionFollow } from './api.js'
 import { ComputerToolView, isComputerToolName } from './browser-computer-tool-views.js'
 import { ClassicFeedbackActions, ClassicFeedbackDialog, useSessionFeedback } from './classic-feedback.js'
+import { DeliveredImage } from './delivered-image.js'
 import { ImageLightbox } from './image-lightbox.js'
 import { getAppLocale } from './locale.js'
 import { MarkdownImageSession } from './markdown-image.js'
@@ -62,7 +64,6 @@ const PAGE_SIZE = 40
 const SEPARATOR_GAP_MS = 30 * 60 * 1000
 const EMPTY_OBJ = {}
 const EMPTY_WORK = { bots: {}, approvals: [] }
-const NO_UI_HOOK = () => false
 const NO_OBJECT_HOOK = selector => selector(EMPTY_OBJ)
 const NO_WORK_HOOK = selector => selector(EMPTY_WORK)
 const NO_HELD_CARDS_HOOK = () => undefined
@@ -655,7 +656,7 @@ export function UserAttachments({ attachments, sessionId, parent, mode, ancestor
 // the history behind it. Roster, actions, bot, hooks and thinkingAt keep their object
 // identity across stream chunks, which is what the memo relies on.
 const UserRow = memo(function UserRow({ row, sessionId, parent, mode, ancestors, roster, actions, classic = false, onOpenFile, onRevealFolder }) {
-  const { shown, folded, control } = useFold(row.text ?? '', { markdown: false })
+  const { shown, folded, control, shownMentionRefs } = useFold(row.text ?? '', { markdown: false, mentionRefs: row.mentionRefs })
   const container = useRef(null)
   const [toolsOpen, setToolsOpen] = useState(false)
   const [revealedSecrets, setRevealedSecrets] = useState(() => new Set())
@@ -691,6 +692,8 @@ const UserRow = memo(function UserRow({ row, sessionId, parent, mode, ancestors,
   const body = h(UserMessageText, {
     text: shown,
     fullText: row.text ?? '',
+    time: row.time,
+    mentionRefs: shownMentionRefs,
     bots,
     revealedSecrets,
     onToggleSecret: toggleSecret,
@@ -771,9 +774,20 @@ const SessionEventRow = memo(function SessionEventRow({ row, selfId, roster, act
     }
     case 'request':
     case 'reply':
-    case 'stopped': {
+    case 'stopped':
+    case 'cancelled':
+    case 'note':
+    case 'ask_back':
+    case 'answer': {
       const sender = roster.byId?.[row.botId] ?? { id: row.botId, name: row.name ?? t('a Bot'), color: 'gray' }
-      const prefix = row.eventKind === 'stopped' ? t('Stopped by') : row.eventKind === 'reply' ? t('Reply from') : t('Message from')
+      const prefix = {
+        stopped: t('Stopped by'),
+        cancelled: t('Cancelled by'),
+        note: t('Note from'),
+        ask_back: t('Question from'),
+        answer: t('Answer from'),
+        reply: t('Reply from'),
+      }[row.eventKind] ?? t('Message from')
       return h('div', { className: 'bt-event' },
         h('button', { type: 'button', className: 'bt-event-whole', title: sender.name, onClick: () => { if (selfId && sender.id) actions.openExchange(selfId, sender.id) } },
           h('span', null, prefix), h(BotMark, { bot: sender, size: 16 }), h('span', { className: 'bt-event-name' }, sender.name)))
@@ -871,13 +885,20 @@ const AssistantRow = memo(function AssistantRow({
   const showThinking = thinkingShown(roster.prefs)
   const selfId = bot?.id ?? sessionId
   const flat = layoutOf(roster.prefs) === 'flat'
-  // Preserve reactions saved under legacy `ChatRows` keys (`${sessionId}:${time}`) while
-  // using DSH-aligned `${sessionId}:${turn}:${seq}` for newly added reactions.
-  const legacyKey = Number.isFinite(row.time) ? `${sessionId}:${row.time}` : undefined
-  const primaryKey = `${sessionId}:${row.turn ?? ''}:${row.seq ?? ''}`
-  const useReadUi = typeof useUi === 'function' ? useUi : NO_UI_HOOK
-  const hasLegacyReaction = useReadUi(state => Boolean(legacyKey && state?.reactions?.[legacyKey]))
-  const msgKey = row.streaming ? undefined : (hasLegacyReaction ? legacyKey : primaryKey)
+  const reactionId = useMemo(
+    () => (row.streaming ? null : botReactionIdentity({
+      partSessionId: sessionId,
+      sessionId,
+      roster,
+      seq: row.seq,
+      turn: row.turn,
+      step: row.step,
+      time: row.time,
+    })),
+    [row.streaming, sessionId, roster, row.seq, row.turn, row.step, row.time],
+  )
+  const msgKey = reactionId?.key
+  const legacyMsgKeys = reactionId?.legacy
   const classicBodyRef = useRef(null)
 
   const hasThinking = showThinking && row.reasoning !== ''
@@ -980,11 +1001,14 @@ const AssistantRow = memo(function AssistantRow({
       turn: row.turn,
       messageId: sessionEventMessageId(row.seq),
       msgKey,
+      legacyMsgKeys,
       mentions: fileMentions,
       useUi,
       lang,
       fold: FOLD_HUGE,
       time: flat || row.streaming || hasImages ? undefined : row.time,
+      mentionTime: row.time,
+      mentionRefsByText: row.mentionRefsByText,
       textInteractionSource: !row.streaming,
     })) : null,
     imageNodes ? h('div', { className: 'bt-astack dsb-asst-img-stack' },
@@ -1135,7 +1159,8 @@ const DeliverablesRow = memo(function DeliverablesRow({ row, sessionId, onOpenFi
       const actionUrl = sessionId && Number.isInteger(row.seq)
         ? `present://file?sessionId=${encodeURIComponent(sessionId)}&seq=${row.seq}&index=${fileIndex}`
         : ''
-      return h('div', { key: `${row.seq}:${fileIndex}:${file.path}`, className: 'dsb-deliverable' },
+      const key = `${sessionId}:${row.seq}:${fileIndex}:${file.path}`
+      const card = h('div', { key, className: 'dsb-deliverable' },
         h('span', { className: 'dsb-deliverable-icon', 'aria-hidden': true }, h(FileIcon)),
         h('span', { className: 'dsb-deliverable-text' },
           typeof onOpenFile === 'function'
@@ -1148,6 +1173,9 @@ const DeliverablesRow = memo(function DeliverablesRow({ row, sessionId, onOpenFi
             : h('span', { className: 'dsb-deliverable-name', title: file.path }, name),
           file.description ? h('span', { className: 'dsb-deliverable-desc' }, file.description) : null),
         actionUrl ? h(SaveFileAction, { actionUrl }) : null)
+      return actionUrl && /\.(?:png|jpe?g|gif|webp)$/i.test(name)
+        ? h(DeliveredImage, { key, card, actionUrl, name, description: file.description })
+        : card
     }))
 })
 
@@ -1218,7 +1246,7 @@ function renderTranscriptRows({
   resolvedUseBrowserHolds, resolvedUseBrowserTabs, resolvedUseBrowserPages, resolvedUseComputer,
   selfId, cwd, showThinking, flat,
   openSessionFile, revealSessionFolder, turnFileMentions, feedback,
-  onSelectFeedback, onRetractFeedback, renderEarlierUserText,
+  onSelectFeedback, onRetractFeedback, renderEarlierUserText, renderEarlierUserAttachments, renderEarlierDeliverables,
   parent, mode, ancestors, safeRoster, loadImage, feed, readOnly, subagentCatalog, onOpenSubagent,
 }) {
   const seenTurnSpeaker = new Set(initialSpeakers)
@@ -1228,7 +1256,18 @@ function renderTranscriptRows({
     if (row.kind === 'part-start') {
       prevTime = undefined
       return [canLoadEarlierParts
-        ? h(EarlierParts, { key: row.key, sessionId, roster, actions, renderUserText: renderEarlierUserText, wrapBotReply: classic ? undefined : wrapEarlierBotReply })
+        ? h(EarlierParts, {
+          key: row.key,
+          sessionId,
+          roster,
+          actions,
+          openFile: openSessionFile,
+          useUi: resolvedUseUi,
+          renderUserAttachments: renderEarlierUserAttachments,
+          renderUserText: renderEarlierUserText,
+          renderDeliverables: renderEarlierDeliverables,
+          wrapBotReply: wrapEarlierBotReply,
+        })
         : h(PartLine, { key: row.key, time: row.time })]
     }
 
@@ -1503,9 +1542,11 @@ export function SessionTranscript({
     () => (Array.isArray(roster?.bots) ? mentionableBots(roster, sessionId) : []),
     [roster, sessionId],
   )
-  const renderEarlierUserText = useCallback(({ text, fullText, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
+  const renderEarlierUserText = useCallback(({ text, fullText, time, mentionRefs, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
     text,
     fullText,
+    time,
+    mentionRefs,
     bots: earlierMentionBots,
     revealedSecrets,
     onToggleSecret,
@@ -1513,6 +1554,21 @@ export function SessionTranscript({
     onOpenFile: openSessionFile,
     onRevealFolder: revealSessionFolder,
   }), [earlierMentionBots, actions, openSessionFile, revealSessionFolder])
+  const renderEarlierDeliverables = useCallback(row => h(DeliverablesRow, {
+    row,
+    sessionId: row.sessionId,
+    onOpenFile: openSessionFile && (path => openSessionFile({ path, sessionId: row.sessionId })),
+    lang,
+  }), [openSessionFile, lang])
+
+  const renderEarlierUserAttachments = useCallback((row) => {
+    const blocks = [
+      ...(Array.isArray(row?.imageRefs) ? row.imageRefs.map(ref => ({ type: 'image', attachment: ref })) : []),
+      ...(Array.isArray(row?.fileRefs) ? row.fileRefs.map(ref => ({ type: 'file', attachment: ref })) : []),
+    ]
+    if (blocks.length === 0) return null
+    return h(UserAttachments, { attachments: blocks, sessionId: row?.sessionId ?? sessionId })
+  }, [sessionId])
 
   // `bot.parts` holds only earlier segments (host/channel.js), not current `bot.sessionId`.
   // Wait until the opening snapshot lands (`log.header !== null`) before mounting EarlierParts
@@ -1589,7 +1645,7 @@ export function SessionTranscript({
     resolvedUseBrowserHolds, resolvedUseBrowserTabs, resolvedUseBrowserPages, resolvedUseComputer,
     selfId, cwd, showThinking, flat,
     openSessionFile, revealSessionFolder, turnFileMentions, feedback,
-    onSelectFeedback: handleSelectFeedback, onRetractFeedback: handleRetractFeedback, renderEarlierUserText,
+    onSelectFeedback: handleSelectFeedback, onRetractFeedback: handleRetractFeedback, renderEarlierUserText, renderEarlierUserAttachments, renderEarlierDeliverables,
     parent, mode, ancestors, safeRoster, loadImage, feed, readOnly, subagentCatalog, onOpenSubagent,
   }
 
@@ -1609,7 +1665,7 @@ export function SessionTranscript({
     resolvedUseBrowserHolds, resolvedUseBrowserTabs, resolvedUseBrowserPages, resolvedUseComputer,
     selfId, cwd, showThinking, flat,
     openSessionFile, revealSessionFolder, turnFileMentions, feedback,
-    handleSelectFeedback, handleRetractFeedback, renderEarlierUserText,
+    handleSelectFeedback, handleRetractFeedback, renderEarlierUserText, renderEarlierUserAttachments, renderEarlierDeliverables,
     parent, mode, ancestors, safeRoster, loadImage, feed, readOnly, subagentCatalog, onOpenSubagent,
   ])
   const liveElements = rowParts.live.length === 0
@@ -1628,7 +1684,18 @@ export function SessionTranscript({
   }) : null
 
   return [
-    ...(showTopEarlierParts ? [h(EarlierParts, { key: `earlier-parts:${sessionId}`, sessionId, roster, actions, renderUserText: renderEarlierUserText, wrapBotReply: classic ? undefined : wrapEarlierBotReply })] : []),
+    ...(showTopEarlierParts ? [h(EarlierParts, {
+      key: `earlier-parts:${sessionId}`,
+      sessionId,
+      roster,
+      actions,
+      openFile: openSessionFile,
+      useUi: resolvedUseUi,
+      renderUserAttachments: renderEarlierUserAttachments,
+      renderUserText: renderEarlierUserText,
+      renderDeliverables: renderEarlierDeliverables,
+      wrapBotReply: wrapEarlierBotReply,
+    })] : []),
     ...projected,
     ...(feedbackDialog ? [feedbackDialog] : []),
   ]

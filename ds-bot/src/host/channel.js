@@ -8,7 +8,7 @@ import { handoffReply, questionReply, viewReply } from './parts.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 import { validateViewAnswer } from 'deep-view/core'
 import { validateOnePasswordConfig } from './secret-providers/onepassword.js'
-import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, ROUTE } from './constants.js'
+import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS, ROUTE } from './constants.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
 
@@ -369,6 +369,22 @@ export function install(rt) {
     permissions: rt.permissionCatalog?.() ?? null,
     modelsKey: modelsKey(),
     prefs: state.prefs,
+    imageLimits: (() => {
+      const hostLimits = ctx.get?.('attachments')?.imageLimits
+      const hostImageMax = hostLimits?.maxImageBytes
+      const maxImageBytes = Number.isFinite(hostImageMax) && hostImageMax > 0
+        ? Math.min(hostImageMax, STAGED_FILE_MAX)
+        : STAGED_FILE_MAX
+      const mediaTypes = Array.isArray(hostLimits?.mediaTypes)
+        ? hostLimits.mediaTypes.filter(type => STAGED_TYPES.has(type))
+        : undefined
+      return {
+        maxImageBytes,
+        maxFileBytes: STAGED_FILE_MAX,
+        maxBatchBytes: STAGED_TOTAL_MAX,
+        ...(mediaTypes && mediaTypes.length > 0 ? { mediaTypes } : {}),
+      }
+    })(),
     approvalReviews: rt.approvalReviewsView?.() ?? [],
     // Whether a Desktop window should serve Bot browser reads (see browser.js).
     browser: rt.browserEnabled,
@@ -460,7 +476,7 @@ export function install(rt) {
   }
   // What a host that only reads the team may still answer.
   // Updates change the dsh profile, not the team, so a reading host may run them too.
-  const READS = new Set(['secret-store', 'secret-unlock', 'secret-refresh-external', 'state', 'models', 'presets', 'efforts', 'providers', 'provider-detail', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'memory-history', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'telemetry-status', 'telemetry-client-error', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize', 'speech-catalog', 'api-audit', 'background-picture', 'session-page', 'job-list', 'job-read', 'session-controls', 'session-commands', 'session-skills', 'session-files', 'workspace-list', 'workspace-search', 'workspace-read', 'workspace-changes', 'workspace-watch', 'workspace-unwatch', 'workspace-open', 'terminal-shells', 'engine-settings-list', 'engine-account-state', 'engine-account-running-tasks', 'engine-plugins-list', 'engine-plugins-inventory', 'engine-presets-list', 'engine-presets-read', 'engine-archived-list', 'engine-classic-sessions', 'engine-feedback-list', 'engine-web-providers', 'engine-credentials-describe', 'engine-model-catalog', 'plugins-list', 'plugins-catalog-refresh', 'plugins-versions', 'plugins-detail'])
+  const READS = new Set(['secret-store', 'secret-unlock', 'secret-refresh-external', 'state', 'models', 'presets', 'efforts', 'providers', 'provider-detail', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'memory-history', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'telemetry-status', 'telemetry-client-error', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize', 'speech-catalog', 'api-audit', 'background-picture', 'session-page', 'session-mentions', 'job-list', 'job-read', 'session-controls', 'session-commands', 'session-skills', 'session-files', 'workspace-list', 'workspace-search', 'workspace-read', 'workspace-changes', 'workspace-watch', 'workspace-unwatch', 'workspace-open', 'terminal-shells', 'engine-settings-list', 'engine-account-state', 'engine-account-running-tasks', 'engine-plugins-list', 'engine-plugins-inventory', 'engine-presets-list', 'engine-presets-read', 'engine-archived-list', 'engine-classic-sessions', 'engine-feedback-list', 'engine-web-providers', 'engine-credentials-describe', 'engine-model-catalog', 'plugins-list', 'plugins-catalog-refresh', 'plugins-versions', 'plugins-detail'])
   READS.add('chatgpt')
 
   const modelRequests = { approvalModel: 0, defaultBotModel: 0 }
@@ -567,6 +583,10 @@ export function install(rt) {
       if (body.enterToSend === false) state.prefs.enterToSend = false
       else if (body.enterToSend === true || body.enterToSend === null) delete state.prefs.enterToSend
     }
+    if (body.runningEnter !== undefined) {
+      if (body.runningEnter === 'steer') state.prefs.runningEnter = 'steer'
+      else if (body.runningEnter === 'queue' || body.runningEnter === null) delete state.prefs.runningEnter
+    }
     if (body.backgroundAfterSec !== undefined) {
       const seconds = body.backgroundAfterSec
       if (seconds === null) delete state.prefs.backgroundAfterSec
@@ -581,6 +601,42 @@ export function install(rt) {
       const sizes = Object.entries(body.memoryLimits ?? {}).filter(([scope, size]) => MEMORY_LIMIT_SCOPES.has(scope) && Number.isInteger(size) && size >= MEMORY_LIMIT_MIN && size <= MEMORY_LIMIT_MAX)
       if (sizes.length === 0) delete state.prefs.memoryLimits
       else state.prefs.memoryLimits = { ...state.prefs.memoryLimits, ...Object.fromEntries(sizes) }
+    }
+    if (body.usageModelColors !== undefined) {
+      if (body.usageModelColors === null) {
+        delete state.prefs.usageModelColors
+      } else if (typeof body.usageModelColors === 'object' && !Array.isArray(body.usageModelColors)) {
+        const allowedInks = new Set([...COLORS, ...EXTRA_COLORS])
+        const existing = state.prefs.usageModelColors && typeof state.prefs.usageModelColors === 'object' && !Array.isArray(state.prefs.usageModelColors)
+          ? state.prefs.usageModelColors
+          : null
+        const next = Object.create(null)
+        if (existing) {
+          for (const [k, v] of Object.entries(existing)) {
+            if (k && k.length <= 256 && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') next[k] = v
+          }
+        }
+        for (const [key, value] of Object.entries(body.usageModelColors)) {
+          if (!key || key.length > 256 || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+            throw invalid('Invalid model color key')
+          }
+          if (value === null || value === '') {
+            delete next[key]
+          } else if (typeof value === 'string' && (allowedInks.has(value) || /^#[0-9a-f]{6}$/i.test(value))) {
+            next[key] = value
+          } else {
+            throw invalid('Model color must be a known ink or #rrggbb color')
+          }
+        }
+        const entries = Object.entries(next)
+        if (entries.length > MAX_USAGE_MODEL_COLORS) {
+          throw invalid(`At most ${MAX_USAGE_MODEL_COLORS} custom model colors can be saved`)
+        }
+        if (entries.length === 0) delete state.prefs.usageModelColors
+        else state.prefs.usageModelColors = Object.fromEntries(entries)
+      } else {
+        throw invalid('Model colors must be an object')
+      }
     }
     let secretShellModeChanged = false
     let secretProvidersChanged = false
@@ -745,7 +801,19 @@ export function install(rt) {
         }
         case 'earlier':
           await rt.load()
-          return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined))
+          return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined, body.deliverables === true))
+        case 'session-mentions': {
+          const { sessionId, seqs } = body
+          if (typeof sessionId !== 'string' || !/^[\w-]{1,128}$/.test(sessionId)
+            || !Array.isArray(seqs) || seqs.length > 64 || seqs.some(seq => !Number.isSafeInteger(seq) || seq < 0)) {
+            return fail('Expected a Session and up to 64 message sequence numbers', 'bot/invalid')
+          }
+          await rt.load()
+          return ok(Object.fromEntries([...new Set(seqs)].flatMap(seq => {
+            const refs = rt.sessionMentionData?.(sessionId, seq)
+            return refs === undefined ? [] : [[seq, refs]]
+          })))
+        }
         case 'chat':
           await rt.load()
           return ok(await rt.chatPage(String(body.botId ?? ''), body.cursor ?? undefined, body.steps === true))
@@ -1163,12 +1231,14 @@ export function install(rt) {
         case 'avatar':
         case 'room-chat':
         case 'file-download':
-        case 'markdown-image':
         case 'usage-summary':
         case 'memory-edit':
         case 'memory-add':
           await rt.load()
           return ok(await rt.mobileEndpoint(endpoint, body))
+        case 'markdown-image':
+          await rt.load()
+          return ok(await rt.mobileEndpoint(endpoint, body, { allowAgentArtifacts: !remote }))
         case 'image':
           if (remote && body?.parent != null && String(body.parent).trim() !== '') {
             return fail('Session logs are read on the computer', 'bot/refused')
@@ -1196,7 +1266,12 @@ export function install(rt) {
             ? Math.min(hostImageMax, STAGED_FILE_MAX)
             : STAGED_FILE_MAX
           const decoded = decodeCanonicalBase64(data, maxBytes, { allowEmpty: false })
-          if (decoded.tooLarge) return fail('This file is too large to send (max 16 MB)', 'bot/refused')
+          if (decoded.tooLarge) {
+            const label = maxBytes >= 1024 * 1024
+              ? `${Math.round((maxBytes / (1024 * 1024)) * 10) / 10} MB`
+              : `${Math.max(1, Math.round(maxBytes / 1024))} KB`
+            return fail(`This file is too large to send (max ${label})`, 'bot/refused')
+          }
           if (decoded.invalid) return fail('This is not a photo DS Bot can send', 'bot/invalid')
           const name = body.name === undefined ? '' : sanitizeFileName(body.name)
           const now = Date.now()
@@ -1670,6 +1745,7 @@ export function install(rt) {
     forgetOwnerPrompt(agent.id, message.source.rpcId)
   })
   ctx.on('agent/disposed', ({ agent }) => ownerPrompts.delete(agent.id))
+  rt.onSessionReleased?.((id) => ownerPrompts.delete(id))
 
   // How a user message reaches a Session: a Bot id, a group chat's id, or an earlier
   // part of either resolves to its current part. `content` is the prompt blocks DSH
@@ -1755,22 +1831,28 @@ export function install(rt) {
     }
     let accepted = false
     try {
+      const sendPrompt = async (modeToUse) => {
+        try {
+          await ctx.sessionController.prompt({
+            requestId,
+            sessionId,
+            mode: modeToUse,
+            content: blocks,
+          }, AbortSignal.timeout(30_000))
+        } catch (error) {
+          if (rt.isCorruptSessionError?.(error)) {
+            throw await rt.decorateCorruptSessionError(sessionId, error)
+          }
+          throw error
+        }
+      }
       try {
-        await ctx.sessionController.prompt({
-          requestId,
-          sessionId,
-          mode: promptMode,
-          content: blocks,
-        }, AbortSignal.timeout(30_000))
+        await sendPrompt(promptMode)
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        await ctx.sessionController.prompt({
-          requestId,
-          sessionId,
-          mode: 'queue',
-          content: blocks,
-        }, AbortSignal.timeout(30_000))
+        await sendPrompt('queue')
       }
+      rt.clearCorruptSession?.(sessionId)
       accepted = true
       rt.noteSendPrompted?.(sessionId, requestId)
       return { sessionId, alreadyAdmitted: false, durable: false }

@@ -7,6 +7,7 @@ import { chmodSync, copyFileSync, readFileSync, statSync } from 'node:fs'
 import { chmod, mkdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { carryPrefixReusableCompaction } from './cache-prefix.js'
 import { cleanPassphrase, decryptSecrets, encryptSecrets, isEncryptedSecretsFile, passphraseFromEnv } from './secrets-crypto.js'
 import { createSecretRefs, hashShellValue, shellFileKey } from './secret-refs.js'
 import { createDefaultProviderRegistry } from './secret-providers/registry.js'
@@ -1488,7 +1489,7 @@ export function install(rt) {
     rt.carryUsageTag(options.messages, fresh)
     const llm = serviceOf(ctx, 'llm')
     if (llm === undefined) return next()
-    return llm.stream({ ...options, messages: fresh, ...(system !== undefined ? { system } : {}) })
+    return llm.stream(carryPrefixReusableCompaction(options, { ...options, messages: fresh, ...(system !== undefined ? { system } : {}) }))
   })
 
   function resolveEnv(botForSession, declaredKeys, command = '') {
