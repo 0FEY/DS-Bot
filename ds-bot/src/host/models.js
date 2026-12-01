@@ -385,6 +385,9 @@ export function install(rt) {
   const readOnly = () => rt.readOnly?.() !== undefined
   const storeLoaded = () => rt.hasLoaded === undefined || rt.hasLoaded() === true
   let catalogCache = { at: 0, value: [] }
+  let catalogReads = 0
+  let keptRead = 0
+  let droppedAt = 0
   // Routes DSH serves that cannot answer a request at all — a hosted loop engine
   // publishes one so its Sessions can be prompted. Once one refuses with
   // HOSTED_ENGINE_ROUTE it is remembered with the models its provider served then,
@@ -410,7 +413,11 @@ export function install(rt) {
   // only with the provider, which also drops the catalog cache.
   const reasoningCache = new Map()
   let syncedKey
-  const dropCatalog = () => { catalogCache = { at: 0, value: [] }; reasoningCache.clear() }
+  const dropCatalog = () => {
+    droppedAt = ++catalogReads
+    catalogCache = { at: 0, value: [] }
+    reasoningCache.clear()
+  }
   // A key set or a sign-in may be the user's fix for a Bot's failed turn (turns.js); a
   // key removed or a sign-out is not. A provider added or removed changes whether a
   // Session's selection names a real adapter, so the team's models are applied again:
@@ -501,6 +508,7 @@ export function install(rt) {
     // The host is gone: the last answer stands, and no service is read again.
     const service = llm()
     if (service === undefined) return kept()
+    const read = ++catalogReads
     const entries = []
     const failed = new Set()
     for (const provider of service.listProviders()) {
@@ -542,10 +550,8 @@ export function install(rt) {
       if (reasoning !== undefined) entry.reasoning = reasoning
     }))
     if (localReasoning) {
-      // A provider that stops or starts being listed changes what its Bots are to run on,
-      // though everyone else is served the same models: the next sync runs.
-      const unlisted = catalogCache.failed ?? new Set()
-      if (unlisted.size !== failed.size || [...unlisted].some(id => !failed.has(id))) syncedKey = undefined
+      if (read < keptRead || read < droppedAt) return kept()
+      keptRead = read
       catalogCache = { at: Date.now(), value: entries, failed }
     }
     return { entries: answerable(entries), failed }
@@ -654,7 +660,7 @@ export function install(rt) {
     if (isLocal(bot.model)) return bot.model
     const { entries, failed } = await listedCatalog()
     if (entries.some(entry => entry.ref === bot.model)) return bot.model
-    if (failed.has(splitRef(bot.model).provider) && !refused.has(bot.model)) return bot.model
+    if (failed.has(splitRef(bot.model)?.provider) && !refused.has(bot.model)) return bot.model
     return usableOf(entries).some(entry => entry.ref === bot.appliedModel) ? bot.appliedModel : pickDefault(entries)
   }
 
@@ -1119,8 +1125,7 @@ export function install(rt) {
     const deadline = Date.now() + ms
     for (;;) {
       if (!bot.model) return undefined
-      catalogCache = { at: 0, value: [] }
-      const served = new Set((await catalog()).map(entry => entry.ref))
+      const served = new Set((await catalog({ fresh: true })).map(entry => entry.ref))
       if (llm() === undefined) return undefined
       if (served.has(bot.model) || Date.now() >= deadline) return desiredModel(bot)
       await new Promise((resolve) => {
@@ -1145,7 +1150,10 @@ export function install(rt) {
   const healDue = () => hasMissingSessions() && !healCheckPending && (lastHealCheckAt === 0 || Date.now() - lastHealCheckAt >= HEAL_POLL_MS)
   const syncModels = () => {
     if (readOnly()) return modelsSynced ?? Promise.resolve()
-    const key = answerable(catalogCache.value).map(entry => entry.ref).join(',')
+    const key = JSON.stringify([
+      answerable(catalogCache.value).map(entry => entry.ref),
+      [...(catalogCache.failed ?? [])].sort(),
+    ])
     if (key !== syncedKey) {
       syncedKey = key
       retryQueued = false

@@ -808,6 +808,33 @@ test('a Bot whose provider is listed again without its model is moved at the nex
   assert.deepEqual(selected.filter(entry => entry.startsWith('b1:')), ['b1:stepfun/step-5'])
 })
 
+for (const refresh of ['dropCatalog', 'waitForModel']) {
+  test(`sync moves a Bot to the fallback after an empty recovery via ${refresh}`, async () => {
+    const { rt, selected, providers } = bench({ providers: { custom: ['x'], stepfun: ['step-5'] } })
+    const bot = { id: 'b1', model: 'custom/x', appliedModel: 'custom/x' }
+    rt.state.bots = { b1: bot }
+    const listModels = rt.ctx.llm.listModels
+    rt.ctx.llm.listModels = async (id) => {
+      if (id === 'custom') throw new Error('timed out')
+      return listModels(id)
+    }
+    await rt.catalog({ fresh: true })
+    await rt.syncModels()
+    assert.deepEqual(selected, [])
+
+    rt.ctx.llm.listModels = listModels
+    providers.custom = []
+    if (refresh === 'dropCatalog') {
+      rt.dropCatalog()
+      await rt.catalog()
+    } else {
+      assert.equal(await rt.waitForModel(bot, 0), 'stepfun/step-5')
+    }
+    await rt.syncModels()
+    assert.deepEqual(selected, ['b1:stepfun/step-5'])
+  })
+}
+
 test('a Bot on a fallback is moved back at the next sync once its provider cannot be listed', async () => {
   const { rt, selected } = bench({ providers: { custom: [], stepfun: ['step-5'] } })
   rt.state.bots = { b1: { id: 'b1', model: 'custom/x', appliedModel: 'stepfun/step-5' } }
@@ -824,14 +851,14 @@ test('a Bot on a fallback is moved back at the next sync once its provider canno
   assert.deepEqual(selected.filter(entry => entry.startsWith('b1:')), ['b1:custom/x'])
 })
 
-// A catalog read whose listing of deepseek is held until `fail` rejects it.
-function heldListing(rt, start = () => rt.catalog({ fresh: true })) {
+// A catalog read whose provider listing is held until `fail` rejects it.
+function heldListing(rt, start = () => rt.catalog({ fresh: true }), provider = 'deepseek') {
   const listModels = rt.ctx.llm.listModels
   let fail
   let listing
   const asked = new Promise((resolve) => { listing = resolve })
   rt.ctx.llm.listModels = (id) => {
-    if (id !== 'deepseek') return listModels(id)
+    if (id !== provider) return listModels(id)
     rt.ctx.llm.listModels = listModels
     listing()
     return new Promise((resolve, reject) => { fail = () => reject(new Error('timed out')) })
@@ -847,6 +874,44 @@ test('a Bot keeps the model a newer read found when the listing its own read wai
   await rt.catalog({ fresh: true })
   older.fail()
   assert.equal(await older.read, 'deepseek/deepseek-v4-pro')
+})
+
+test('a late listing failure cannot move a Bot back to a removed provider', async () => {
+  const { rt, providers } = bench({ providers: { custom: ['x'], stepfun: ['step-5'] } })
+  const bot = { model: 'custom/x' }
+  const older = heldListing(rt, () => rt.desiredModel(bot), 'custom')
+  await older.asked
+  delete providers.custom
+  await rt.catalog({ fresh: true })
+  assert.equal(await rt.desiredModel(bot), 'stepfun/step-5')
+  older.fail()
+  assert.equal(await older.read, 'stepfun/step-5')
+  assert.equal(await rt.desiredModel(bot), 'stepfun/step-5')
+})
+
+test('dropping the catalog while a read is pending prevents it from filling the cache', async () => {
+  const { rt, providers } = bench()
+  let reading
+  let release
+  const asked = new Promise((resolve) => { reading = resolve })
+  rt.missingKeys = () => {
+    reading()
+    return new Promise((resolve) => { release = resolve })
+  }
+  const older = rt.catalog()
+  await asked
+  providers.deepseek = []
+  rt.dropCatalog()
+  release(new Set())
+  await older
+  assert.deepEqual(rt.cachedCatalog(), [])
+  rt.missingKeys = undefined
+  assert.deepEqual((await rt.catalog()).map(entry => entry.ref), ['stepfun/step-5'])
+})
+
+test('a malformed saved model ref falls back to a served model', async () => {
+  const { rt } = bench()
+  assert.equal(await rt.desiredModel({ model: 'invalid' }), 'stepfun/step-5')
 })
 
 test('a Bot keeps its model while a catalog that lists its provider again is still being read', async () => {
