@@ -296,7 +296,7 @@ export function extractGroupSessionLines(events, botNameOf = () => undefined) {
         const presented = presentedFiles(source.presented)
         const botId = source.senderSessionId
         const who = source.senderName ?? botNameOf(botId) ?? 'Bot'
-        lines.push({ who, ...(botId ? { botId } : {}), text, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...time })
+        lines.push({ who, ...(botId ? { botId } : {}), text, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(source.duration === undefined ? {} : { duration: source.duration }), ...time })
       }
       continue
     }
@@ -1850,8 +1850,13 @@ export function install(rt) {
       .catch(error => rt.warn('ds-bot: settling an orphaned group caller failed: %s', error))
   }
   // Bounded dedup set of delivered top-level `roomResult` parentWorkIds so replaying a queued
-  // result relay after the batch closed cannot wake its caller a second time.
+  // result relay after the batch closed cannot wake its caller a second time. Read and mark are
+  // split so a closed/aborted round or unscheduled slot never burns the wake token (#2695).
   const deliveredResultWakes = new Set()
+  const hasDeliveredResultWake = (resultWorkId) => {
+    if (typeof resultWorkId !== 'string' || resultWorkId === '') return false
+    return deliveredResultWakes.has(resultWorkId)
+  }
   const markResultWakeDelivered = (resultWorkId) => {
     if (typeof resultWorkId !== 'string' || resultWorkId === '') return true
     if (deliveredResultWakes.has(resultWorkId)) return false
@@ -1919,6 +1924,15 @@ export function install(rt) {
     }
     if (Number.isInteger(throughSeq) && throughSeq > (slot.throughSeq ?? 0)) {
       slot.throughSeq = throughSeq
+    }
+    // Keep any queued close-race carry-over post aligned with the merged wake snapshot and generation.
+    if (Array.isArray(slot.pendingResultPosts) && slot.pendingResultPosts.length > 0 && slot.workId !== undefined) {
+      for (const pending of slot.pendingResultPosts) {
+        if (pending.resumeWorkId === slot.workId || pending.parentWorkId === slot.workId) {
+          if (slot.finished !== undefined) pending.wakeSnapshot = slot.finished
+          if (Number.isInteger(slot.throughSeq) && slot.throughSeq > 0) pending.throughSeq = slot.throughSeq
+        }
+      }
     }
   }
 
@@ -2015,16 +2029,38 @@ export function install(rt) {
     }
     if (latest.status === 'running') handle.parkWaiting(latest.workId)
     if (latest.status === 'queued') handle.claimReady({ workId: latest.workId, owner: 'groups:round' })
-    const activeRound = (round !== undefined && !round.closed) ? round : runningRound(room.id)
-    if (activeRound !== undefined && !activeRound.closed) {
+    const activeRound = (round !== undefined && !round.closed && !round.abort?.signal.aborted)
+      ? round
+      : runningRound(room.id)
+    const carrier = rt.botOf(wake.results.at(-1)?.botId ?? unreadResults.at(-1)?.senderBotId) ?? member
+    const pendingPost = {
+      botId: carrier.id,
+      name: carrier.name,
+      text: '',
+      late: true,
+      done: true,
+      logged: wake.results.at(-1)?.seq ?? room.seq,
+      askedBy: member.id,
+      batch: latest.workId,
+      route: roomResult(member.id, latest.workId),
+      parentWorkId: latest.workId,
+      wakeSnapshot: wake,
+      throughSeq: maxSeq,
+      resumeWorkId: latest.workId,
+      resumeBy: latest.meta?.callerBotId,
+    }
+    if (activeRound !== undefined && !activeRound.closed && !activeRound.abort?.signal.aborted) {
       callIn(activeRound, [member], finishedNote(wake.names), undefined, {
         resumeWorkId: latest.workId,
         resumeBy: latest.meta?.callerBotId,
       })
       giveResults(activeRound, member.id, wake, latest.workId, maxSeq)
-      return true
+      const attached = attachResultWake(activeRound, member.id, {
+        workId: latest.workId,
+        pendingPost,
+      })
+      if (attached && !activeRound.closed && !activeRound.abort?.signal.aborted) return true
     }
-    const carrier = rt.botOf(wake.results.at(-1)?.botId ?? unreadResults.at(-1)?.senderBotId) ?? member
     await postToRoom(room, carrier, '', {
       late: true,
       done: true,
@@ -2188,7 +2224,7 @@ export function install(rt) {
     }
     if (!parentWoken && !parentSatisfiedWhileRunning) return { wokenCount: 0, usedFirstPost: false }
     const wake = wakeSnapshotOfParent(parentWorkId)
-    const inRound = round !== undefined && !round.closed
+    const inRound = round !== undefined && !round.closed && !round.abort?.signal.aborted
     const isNestedUpstream = isCallWork(parentWork)
 
     // Fast child finished while its nested parent is STILL running Turn 1:
@@ -2211,6 +2247,25 @@ export function install(rt) {
           ? { resumeWorkId: parentWorkId, resumeBy: parentWork.meta?.callerBotId }
           : { resultOnly: true })
         giveResults(round, caller.id, wake, isNestedUpstream ? parentWorkId : undefined, wakeSeq)
+        attachResultWake(round, caller.id, {
+          resultWorkId: !isNestedUpstream ? parentWorkId : undefined,
+          workId: isNestedUpstream ? parentWorkId : undefined,
+          pendingPost: {
+            botId: (member ?? rt.botOf(work.botId))?.id,
+            name: (member ?? rt.botOf(work.botId))?.name,
+            text: '',
+            late: true,
+            done: true,
+            logged: Number.isInteger(seq) ? seq : room.seq,
+            askedBy: caller.id,
+            batch: parentWorkId,
+            route: roomResult(caller.id, parentWorkId),
+            parentWorkId,
+            wakeSnapshot: wake,
+            ...(isNestedUpstream && wakeSeq > 0 ? { throughSeq: wakeSeq } : {}),
+            ...(isNestedUpstream ? { resumeWorkId: parentWorkId, resumeBy: parentWork.meta?.callerBotId } : { resultOnly: true }),
+          },
+        })
         return { wokenCount: 1, usedFirstPost: false }
       }
       return { wokenCount: 0, usedFirstPost: false }
@@ -2257,6 +2312,25 @@ export function install(rt) {
         ? { resumeWorkId: parentWorkId, resumeBy: parentWork.meta?.callerBotId }
         : { resultOnly: true })
       giveResults(round, caller.id, wake, isNestedUpstream ? parentWorkId : undefined, wakeSeq)
+      attachResultWake(round, caller.id, {
+        resultWorkId: !isNestedUpstream ? parentWorkId : undefined,
+        workId: isNestedUpstream ? parentWorkId : undefined,
+        pendingPost: {
+          botId: (member ?? rt.botOf(work.botId))?.id,
+          name: (member ?? rt.botOf(work.botId))?.name,
+          text: '',
+          late: true,
+          done: true,
+          logged: Number.isInteger(seq) ? seq : room.seq,
+          askedBy: caller.id,
+          batch: parentWorkId,
+          route: roomResult(caller.id, parentWorkId),
+          parentWorkId,
+          wakeSnapshot: wake,
+          ...(isNestedUpstream && wakeSeq > 0 ? { throughSeq: wakeSeq } : {}),
+          ...(isNestedUpstream ? { resumeWorkId: parentWorkId, resumeBy: parentWork.meta?.callerBotId } : { resultOnly: true }),
+        },
+      })
       return { wokenCount: 1, usedFirstPost: false }
     }
 
@@ -2819,6 +2893,22 @@ export function install(rt) {
       ?? round.slots.findLast(other => other.id === botId && other.status === 'waiting')
     if (slot === undefined) return
     mergeWakeIntoSlot(slot, wake, throughSeq)
+  }
+  const attachResultWake = (round, botId, { resultWorkId, workId, pendingPost } = {}) => {
+    const slot = (workId !== undefined
+      ? round.slots.findLast(other => other.id === botId && other.status === 'waiting' && other.workId === workId)
+      : undefined)
+      ?? round.slots.findLast(other => other.id === botId && other.status === 'waiting')
+    if (slot === undefined) return false
+    if (typeof resultWorkId === 'string' && resultWorkId !== '') {
+      if (slot.resultWorkIds === undefined) slot.resultWorkIds = new Set()
+      slot.resultWorkIds.add(resultWorkId)
+    }
+    if (pendingPost !== undefined) {
+      if (slot.pendingResultPosts === undefined) slot.pendingResultPosts = []
+      slot.pendingResultPosts.push(pendingPost)
+    }
+    return true
   }
 
   // ---------------------------------------------------------------------------
@@ -3513,7 +3603,24 @@ export function install(rt) {
       line => publish(line, undefined, undefined, { interim: true }),
       onWork,
       (turnNumber) => { finishedTurn = turnNumber },
-      () => consumeParentResults(slot.workId, consumedResultSeq, consumedFinished),
+      () => {
+        slot.deliveredResultWake = true
+        consumeParentResults(slot.workId, consumedResultSeq, consumedFinished)
+        if (slot.workId !== undefined && consumedResultSeq > 0) {
+          rt.markWorkDeliveredPairs?.(slot.workId, consumedResultSeq, session.id)
+        }
+        if (slot.resultWorkIds !== undefined) {
+          const handle = existingDb()
+          for (const rwId of slot.resultWorkIds) {
+            markResultWakeDelivered(rwId)
+            const maxSeq = handle && !handle.isClosed?.()
+              ? (handle.listInbox(rwId, { unreadOnly: false, includeNotes: false, limit: 500 }).at(-1)?.seq ?? 0)
+              : 0
+            if (maxSeq > 0) rt.markWorkDeliveredPairs?.(rwId, maxSeq, session.id)
+          }
+        }
+        if (slot.pendingResultPosts !== undefined) slot.pendingResultPosts = []
+      },
     )
     // The turn took up every input queued for it: the invites it consumed no longer count
     // as pending executions — BUT only once the turn actually finished. When the reply is
@@ -3667,7 +3774,7 @@ export function install(rt) {
     laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
     const open = [...rt.roomProgress.values()].find(other => other.roomId === room.id
       && other.closed !== true && other.abort?.signal.aborted !== true)
-    if (open !== undefined) return
+    if (open !== undefined || typeof rt.resolveAgent !== 'function') return
     // Resolve the agent before taking the queue: a post that lands while the lookup runs
     // would otherwise see an empty queue and open a second round of its own.
     const resolved = await rt.resolveAgent(rt.sessionOfRoom(room)).catch(() => undefined)
@@ -3740,6 +3847,10 @@ export function install(rt) {
   const openingSpeakers = (room, opener) => openingCall(room, opener).speakers
 
   function callPost(room, round, sender, text, extra) {
+    if (round === undefined || round.closed || round.abort?.signal.aborted) {
+      rt.warn?.('ds-bot: group %s callPost skipped for closed/aborted round (kind=%s)', room?.id, extra?.route?.kind ?? 'none')
+      return 'closed'
+    }
     if (isVisibleRoute(extra.route) && extra.route !== undefined) return false
     if (extra.failed !== undefined && !extra.askedBy) return false
     if (extra.resumed || (extra.stopped && !extra.askedBy)) return false
@@ -3764,18 +3875,35 @@ export function install(rt) {
       const resultWorkId = extra.parentWorkId ?? extra.batch ?? extra.route?.callId ?? extra.route?.batch
       const resultWork = resultWorkId ? db()?.getWork(resultWorkId) : undefined
       const isNested = extra.resumeWorkId !== undefined || isCallWork(resultWork)
-      if (!isNested && resultWorkId !== undefined && !markResultWakeDelivered(resultWorkId)) {
+      if (!isNested && resultWorkId !== undefined && hasDeliveredResultWake(resultWorkId)) {
         return false
       }
       const resumeWorkId = extra.resumeWorkId ?? (isNested ? resultWorkId : undefined)
       const resumeBy = extra.resumeBy ?? (isNested ? resultWork?.meta?.callerBotId : undefined)
       const wake = extra.wakeSnapshot ?? wakeSnapshotOfParent(resultWorkId)
       const note = wake ? finishedNote(wake.names) : (extra.done ? `${sender.name} finished the work you asked for` : undefined)
+      let scheduled = false
       for (const peer of speakers) {
         callIn(round, [peer], note, undefined, resumeWorkId !== undefined
           ? { ordered, resumeWorkId, resumeBy }
           : { ordered, resultOnly: true })
         if (wake !== undefined) giveResults(round, peer.id, wake, resumeWorkId, extra.throughSeq)
+        if (attachResultWake(round, peer.id, {
+          resultWorkId: !isNested ? resultWorkId : undefined,
+          workId: resumeWorkId,
+          pendingPost: {
+            ...post,
+            askedBy: peer.id,
+            route: roomResult(peer.id, resultWorkId),
+            ...(typeof extra.logged === 'number' ? { logged: extra.logged } : {}),
+          },
+        })) {
+          scheduled = true
+        }
+      }
+      if (!scheduled || round.closed || round.abort?.signal.aborted) {
+        rt.warn?.('ds-bot: group %s result wake for %s was not scheduled on an open round', room?.id, resultWorkId ?? 'unknown')
+        return 'closed'
       }
       expandScopedReports(room.id, sender.id, speakers)
       return true
@@ -3893,14 +4021,21 @@ export function install(rt) {
       const sender = post.botId === undefined ? undefined : rt.botOf(post.botId)
       if (sender !== undefined) {
         const text = [post.text, ...(post.files ?? []).map(fileLine)].filter(Boolean).join('\n')
+        let loggedSeq
         if (post.failed !== undefined) round.failed.push(sender.name)
         else if (post.resumed || post.stopped || post.done) {
-          say(room, { who: sender.name, botId: sender.id, kind: post.done ? 'done' : post.stopped ? 'stopped' : post.again ? 'cut' : 'resumed', text: '', ...(post.changes === undefined ? {} : { changes: post.changes }) })
+          loggedSeq = say(room, { who: sender.name, botId: sender.id, kind: post.done ? 'done' : post.stopped ? 'stopped' : post.again ? 'cut' : 'resumed', text: '', ...(post.changes === undefined ? {} : { changes: post.changes }) })?.seq
         } else {
           const presented = presentedFiles(post.presented)
-          say(room, { who: sender.name, botId: sender.id, text, exchangeId: post.exchangeId, ...(post.route ? { route: post.route } : {}), ...(post.files === undefined ? {} : { files: post.files }), ...(presented.length > 0 ? { presented } : {}), ...(post.claims === undefined ? {} : { claims: post.claims }), ...(post.changes === undefined ? {} : { changes: post.changes }), session: true, ...(post.late !== true && post.progress !== true ? { openingPost: true } : {}) })
+          loggedSeq = say(room, { who: sender.name, botId: sender.id, text, exchangeId: post.exchangeId, ...(post.route ? { route: post.route } : {}), ...(post.files === undefined ? {} : { files: post.files }), ...(presented.length > 0 ? { presented } : {}), ...(post.claims === undefined ? {} : { claims: post.claims }), ...(post.changes === undefined ? {} : { changes: post.changes }), ...(post.duration === undefined ? {} : { duration: post.duration }), session: true, ...(post.late !== true && post.progress !== true ? { openingPost: true } : {}) })?.seq
         }
-        callPost(room, round, sender, post.text ?? '', post)
+        const postWithSeq = typeof loggedSeq === 'number' ? { ...post, logged: loggedSeq } : post
+        const callOutcome = callPost(room, round, sender, post.text ?? '', postWithSeq)
+        if (callOutcome === 'closed') {
+          clearDequeuedPost(round, room.id, post)
+          laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), postWithSeq])
+          continue
+        }
         settleQueuedReportInRound(room, post)
         clearDequeuedPost(round, room.id, post)
         continue
@@ -4079,6 +4214,7 @@ export function install(rt) {
         ...(post.via === undefined ? {} : { via: post.via }),
         ...(post.claims === undefined ? {} : { claims: post.claims }),
         ...(post.changes === undefined ? {} : { changes: post.changes }),
+        ...(post.duration === undefined ? {} : { duration: post.duration }),
         ...(post.goal === 'draft' ? {} : { session: true }),
         ...(post.botId !== undefined && post.late !== true && post.progress !== true ? { openingPost: true } : {}),
       }, post.references)
@@ -4199,7 +4335,7 @@ export function install(rt) {
           const resultWorkId = post.parentWorkId ?? post.batch ?? post.route?.callId ?? post.route?.batch
           const resultWork = resultWorkId ? db()?.getWork(resultWorkId) : undefined
           const isNested = post.resumeWorkId !== undefined || isCallWork(resultWork)
-          if (!isNested && resultWorkId !== undefined && !markResultWakeDelivered(resultWorkId)) {
+          if (!isNested && resultWorkId !== undefined && hasDeliveredResultWake(resultWorkId)) {
             continue
           }
           const resumeWorkId = post.resumeWorkId ?? (isNested ? resultWorkId : undefined)
@@ -4211,6 +4347,20 @@ export function install(rt) {
               ? { ordered, resumeWorkId, resumeBy }
               : { ordered, resultOnly: true })
             if (wake !== undefined) giveResults(round, member.id, wake, resumeWorkId, post.throughSeq)
+            attachResultWake(round, member.id, {
+              resultWorkId: !isNested ? resultWorkId : undefined,
+              workId: resumeWorkId,
+              pendingPost: {
+                ...post,
+                askedBy: member.id,
+                route: roomResult(member.id, resultWorkId),
+                ...(typeof post.logged === 'number'
+                  ? { logged: post.logged }
+                  : typeof post._afterSeq === 'number'
+                    ? { logged: post._afterSeq - 1 }
+                    : {}),
+              },
+            })
           }
         } else if (kind === 'call' && poster !== undefined) {
           const callParentId = post.parentWorkId ?? post.parentBatchKey
@@ -4304,6 +4454,35 @@ export function install(rt) {
       // dropped before admitting are simply gone (a re-delivery re-enters through
       // `laterPosts` / the queues, which are scanned on their own).
       sweepDequeuedPosts(holder)
+      // If a waiting result-wake slot never started before the round closed naturally, carry
+      // its post into the next round so the caller wake is never lost on a close race (#2695).
+      const carriedSynthesisWorks = new Set()
+      if (!signal.aborted && !stoppedFinishing.has(room.id) && !disposed && rt.roomOf(room.id) === room) {
+        const undeliveredResults = []
+        for (const slot of round.slots) {
+          if (slot.status !== 'waiting') continue
+          if (!Array.isArray(slot.pendingResultPosts) || slot.pendingResultPosts.length === 0) continue
+          for (const pending of slot.pendingResultPosts) {
+            const rwId = pending.parentWorkId ?? pending.batch ?? pending.route?.callId ?? pending.route?.batch
+            if (pending.resumeWorkId === undefined && rwId !== undefined && hasDeliveredResultWake(rwId)) continue
+            if (pending.resumeWorkId !== undefined) carriedSynthesisWorks.add(pending.resumeWorkId)
+            undeliveredResults.push(pending)
+          }
+          slot.pendingResultPosts = []
+        }
+        if (undeliveredResults.length > 0) {
+          laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...undeliveredResults])
+        }
+      }
+      // Release any un-delivered synthesis wake generation that was NOT carried into `laterPosts`
+      // (e.g. aborted round or pre-delivery slot failure), so a later rescan is never suppressed (#2695).
+      for (const slot of round.slots) {
+        if (slot.resumedUpstream !== true || slot.deliveredResultWake === true) continue
+        if (slot.workId === undefined || carriedSynthesisWorks.has(slot.workId)) continue
+        if (Number.isInteger(slot.throughSeq) && slot.throughSeq > 0) {
+          releaseSynthesisWake(slot.workId, slot.throughSeq)
+        }
+      }
       finalizing.add(room.id)
       rt.roomProgress.delete(key)
       round.to = room.seq
@@ -4473,9 +4652,9 @@ export function install(rt) {
             : query !== '' ? query
               : around !== '' ? `around ${around}`
                 : toolFilter !== '' ? `tool ${toolFilter}`
-                  : fileFilter !== '' ? `file ${fileFilter}`
+                  : fileFilter !== '' ? 'file'
                     : onlyErrors ? 'errors'
-                      : targetTaskId !== undefined ? `task ${targetTaskId}`
+                      : targetTaskId !== undefined ? 'task'
                         : number !== undefined ? `part ${number}` : ''
         say(room, { who: member.name, botId: member.id, kind: 'lookup', text })
         saveSoon()
@@ -4535,23 +4714,29 @@ export function install(rt) {
         const browsed = await rt.browseOwnChat(botId, { ...scopeOpts, partNumber: number, beforeSeq, afterSeq, limit, includeTools })
         const warn = warnSuffix(browsed.failedParts)
         if (browsed.error) return `${browsed.error}${warn}${partsNote}`
-        if (browsed.lines.length === 0) {
-          return `No messages in ${scopeLabel.toLowerCase()} part ${browsed.part?.number ?? number ?? parts.length} for that range.${warn}${partsNote}`
-        }
+        const partNum = browsed.part?.number ?? number ?? parts.length
+        const totalParts = browsed.totalParts ?? parts.length
         const nav = []
-        const partNum = browsed.part.number
-        if (browsed.hasEarlier && browsed.firstSeq !== undefined) {
-          nav.push(`part: ${partNum}, before_seq: ${browsed.firstSeq}`)
+        if (browsed.hasEarlier) {
+          if (browsed.firstSeq !== undefined) nav.push(`part: ${partNum}, before_seq: ${browsed.firstSeq}`)
+          else if (afterSeq !== undefined) nav.push(`part: ${partNum}, before_seq: ${afterSeq + 1}`)
+          else nav.push(`view: "browse", part: ${partNum}`)
         } else if (partNum > 1) {
           nav.push(`view: "browse", part: ${partNum - 1} (earlier part)`)
         }
-        if (browsed.hasLater && browsed.lastSeq !== undefined) {
-          nav.push(`part: ${partNum}, after_seq: ${browsed.lastSeq}`)
-        } else if (partNum < browsed.totalParts) {
+        if (browsed.hasLater) {
+          if (browsed.lastSeq !== undefined) nav.push(`part: ${partNum}, after_seq: ${browsed.lastSeq}`)
+          else if (beforeSeq !== undefined) nav.push(`part: ${partNum}, after_seq: ${beforeSeq - 1}`)
+          else nav.push(`part: ${partNum}, after_seq: -1`)
+        } else if (partNum < totalParts) {
           nav.push(`part: ${partNum + 1}, after_seq: -1 (next part)`)
         }
+        const capHint = browsed.capped ? '\n(Older entries in this part were outside the log-only scan window; pass before_seq to continue scanning earlier.)' : ''
         const footer = nav.length > 0 ? `\n(Next page: pass ${nav.join(' or ')}${includeTools ? ', include_tools: true' : ''}${extraHint})` : ''
-        return `${scopeLabel}, part ${partNum} (${browsed.lines.length} entries, oldest first):\n${browsed.lines.join('\n')}${footer}${warn}${partsNote}`
+        if (browsed.lines.length === 0) {
+          return `No messages in ${scopeLabel.toLowerCase()} part ${partNum} for that range.${capHint}${footer}${warn}${partsNote}`
+        }
+        return `${scopeLabel}, part ${partNum} (${browsed.lines.length} entries, oldest first):\n${browsed.lines.join('\n')}${capHint}${footer}${warn}${partsNote}`
       }
 
       // 4) Around an anchor (or paginated continuation of a long message via offset).
@@ -4583,19 +4768,32 @@ export function install(rt) {
       }
       if (wantCombined) {
         const effectiveQuery = query !== '' ? query : fileFilter
+        const totalLimit = Math.max(1, Math.min(50, limit ?? 20))
         const [msgRes, toolRes] = await Promise.all([
-          effectiveQuery !== '' ? rt.searchOwnChat(botId, effectiveQuery, { ...scopeOpts, partNumber: number, limit }) : Promise.resolve({ lines: [], every: true, failedParts: [] }),
-          rt.searchToolsOwnChat(botId, { ...scopeOpts, query, tool: toolFilter, file: fileFilter, onlyErrors, partNumber: number, limit }),
+          effectiveQuery !== '' ? rt.searchOwnChat(botId, effectiveQuery, { ...scopeOpts, partNumber: number, limit: totalLimit }) : Promise.resolve({ lines: [], every: true, failedParts: [] }),
+          rt.searchToolsOwnChat(botId, { ...scopeOpts, query, tool: toolFilter, file: fileFilter, onlyErrors, partNumber: number, limit: totalLimit }),
         ])
         const warn = warnSuffix([...new Set([...(msgRes.failedParts ?? []), ...(toolRes.failedParts ?? [])])])
         if (msgRes.error || toolRes.error) return `${msgRes.error ?? toolRes.error}${warn}${partsNote}`
         const desc = [effectiveQuery ? `"${effectiveQuery}"` : '', toolFilter ? `tool "${toolFilter}"` : '', onlyErrors ? 'errors' : ''].filter(Boolean).join(', ')
-        if (msgRes.lines.length === 0 && toolRes.lines.length === 0) {
-          return `Nothing in ${scopeLabel.toLowerCase()} matched${desc ? ` ${desc}` : ''}.${warn}${partsNote}`
+        const CAP_NOTICE = '(Older messages were not searched.)'
+        const hasCapNotice = msgRes.lines.at(-1) === CAP_NOTICE
+        let msgLines = hasCapNotice ? msgRes.lines.slice(0, -1) : msgRes.lines
+        let toolLines = toolRes.lines
+        if (msgLines.length + toolLines.length > totalLimit) {
+          const baseMsgQuota = totalLimit === 1 ? 1 : Math.ceil(totalLimit / 2)
+          const baseToolQuota = totalLimit - baseMsgQuota
+          const msgKeep = Math.min(msgLines.length, baseMsgQuota + Math.max(0, baseToolQuota - toolLines.length))
+          const toolKeep = Math.min(toolLines.length, totalLimit - msgKeep)
+          msgLines = msgKeep > 0 ? msgLines.slice(-msgKeep) : []
+          toolLines = toolKeep > 0 ? toolLines.slice(-toolKeep) : []
+        }
+        if (msgLines.length === 0 && toolLines.length === 0) {
+          return `Nothing in ${scopeLabel.toLowerCase()} matched${desc ? ` ${desc}` : ''}.${hasCapNotice ? `\n${CAP_NOTICE}` : ''}${warn}${partsNote}`
         }
         const sections = []
-        if (msgRes.lines.length > 0) sections.push(`Messages (${msgRes.every ? 'exact' : 'partial'}, oldest first):\n${msgRes.lines.join('\n')}`)
-        if (toolRes.lines.length > 0) sections.push(`Tool calls (oldest first; pass call_id for full output):\n${toolRes.lines.join('\n')}`)
+        if (msgLines.length > 0) sections.push(`Messages (${msgRes.every ? 'exact' : 'partial'}, oldest first):\n${msgLines.join('\n')}${hasCapNotice ? `\n${CAP_NOTICE}` : ''}`)
+        if (toolLines.length > 0) sections.push(`Tool calls (oldest first; pass call_id and around to read the matching output):\n${toolLines.join('\n')}`)
         return `${scopeLabel}, combined search${desc ? ` for ${desc}` : ''}:\n\n${sections.join('\n\n')}${warn}${partsNote}`
       }
 
@@ -4783,7 +4981,7 @@ export function install(rt) {
         // The round must not go on as if the book had the line: draw only once it landed.
         // `record.seq` is the number this line took; it is the seq the caller reports, and it
         // is known even when the write later fails (which throws and reports nothing).
-        const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) })
+        const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) })
         try {
           await rt.ledger.written?.(bookOf(room.id))
         } catch (error) {
@@ -4804,6 +5002,9 @@ export function install(rt) {
         // would restart what the user just stopped.
         const aborted = running.abort?.signal.aborted === true || live?.abort?.signal.aborted === true
         if (!noticeOnly && aborted) {
+          if (postExtra.resumeWorkId !== undefined && Number.isInteger(postExtra.throughSeq) && postExtra.throughSeq > 0) {
+            releaseSynthesisWake(postExtra.resumeWorkId, postExtra.throughSeq)
+          }
           try {
             await rt.save()
           } catch (error) {
@@ -4841,7 +5042,25 @@ export function install(rt) {
           return undefined
         }
       }
-      const callOutcome = callPost(room, running, sender, text, postExtra)
+      const callOutcome = callPost(room, running, sender, text, typeof loggedSeq === 'number' ? { ...postExtra, logged: loggedSeq } : postExtra)
+      if (callOutcome === 'closed' && !isVisibleRoute(postExtra.route)) {
+        const aborted = running.abort?.signal.aborted === true || runningRound(room.id)?.abort?.signal.aborted === true
+        if (aborted) {
+          if (postExtra.resumeWorkId !== undefined && Number.isInteger(postExtra.throughSeq) && postExtra.throughSeq > 0) {
+            releaseSynthesisWake(postExtra.resumeWorkId, postExtra.throughSeq)
+          }
+        } else {
+          const queuedPost = {
+            ...postExtra,
+            botId: sender.id,
+            name: sender.name,
+            text,
+            ...(typeof loggedSeq === 'number' ? { logged: loggedSeq } : {}),
+            ...(files.length > 0 ? { files } : {}),
+          }
+          await holdForNextRound(room, [queuedPost])
+        }
+      }
       settleQueuedReportInRound(room, postExtra)
       try {
         await rt.save()
@@ -4979,7 +5198,7 @@ export function install(rt) {
   }
   rt.postToRoom = postToRoom
 
-  async function lateRoomReply(sessionId, info, reply, { shown = false, toolCount = 0, turn } = {}) {
+  async function lateRoomReply(sessionId, info, reply, { shown = false, toolCount = 0, turn, duration } = {}) {
     const owner = rt.groupOwners.get(sessionId)
     const room = rt.roomOf(owner?.roomId ?? info.roomId)
     const member = rt.botOf(owner?.botId)
@@ -5156,6 +5375,7 @@ export function install(rt) {
             ...(hasFiles ? { presented: files } : {}),
             ...(claims === undefined ? {} : { claims }),
             ...(changes === undefined ? {} : { changes }),
+            ...(duration === undefined ? {} : { duration }),
           })
           postedSeq = line.seq
         } else if (changes !== undefined) {
@@ -5193,6 +5413,7 @@ export function install(rt) {
           ...delivered,
           ...(claims === undefined ? {} : { claims }),
           ...(changes === undefined ? {} : { changes }),
+          ...(duration === undefined ? {} : { duration }),
         })
       } else if (changes !== undefined) {
         await postToRoom(room, member, '', {
@@ -5249,7 +5470,36 @@ export function install(rt) {
     for (const entry of held.values()) clearTimeout(entry.timer)
     held.clear()
   }, 'ds-bot: group step lines')
-  const stepKey = (sessionId, info) => `${info?.exchangeId ?? ''}:${rt.live?.get(sessionId)?.turn ?? ''}`
+  const stepKey = (sessionId, info, local) => local && info?.exchangeId !== undefined
+    ? `local:${info.exchangeId}`
+    : `${info?.exchangeId ?? ''}:${rt.live?.get(sessionId)?.turn ?? ''}`
+  const withoutRetryEchoes = (parts, echoes, keyOf) => echoes === undefined ? parts
+    : parts.filter(part => {
+      if (echoes.next?.length === 0) return true
+      const key = keyOf(part)
+      if (isPass(key)) return true
+      const next = []
+      if (echoes.next === undefined) {
+        for (const [index, line] of echoes.lines.entries()) {
+          if (line === key) next.push(index + 1)
+        }
+      } else {
+        for (const index of echoes.next) {
+          if (echoes.lines[index] === key) next.push(index + 1)
+        }
+      }
+      echoes.next = next
+      if (next.length > 0) echoes.last = key
+      return next.length === 0
+    })
+  rt.withoutLocalRoomRetryEchoes = (sessionId, info, parts) => {
+    if (info?.retried !== true) return parts
+    const member = memberIn(sessionId, info)?.member
+    if (member === undefined) return parts
+    const entry = held.get(sessionId)
+    const echoes = entry?.key === stepKey(sessionId, info, true) ? entry.retryEchoes : undefined
+    return withoutRetryEchoes(parts, echoes, part => stripOwnName(member.name, part))
+  }
   const flushSteps = (sessionId) => {
     const entry = held.get(sessionId)
     if (entry === undefined) return undefined
@@ -5261,24 +5511,30 @@ export function install(rt) {
     entry.posted = text
     return postStep(sessionId, entry.info, text)
   }
-  rt.roomStepText = async (sessionId, info, raw, first) => {
+  rt.roomStepText = async (sessionId, info, raw, first, { local = false } = {}) => {
     const { room, member } = memberIn(sessionId, info) ?? {}
     if (room === undefined) return
-    const text = stripOwnName(member.name, raw)
-    if (isPass(text)) return
+    const parts = (Array.isArray(raw) ? raw : [raw]).map(part => stripOwnName(member.name, part)).filter(text => !isPass(text))
+    if (parts.length === 0) return
     const entry = held.get(sessionId) ?? { last: 0, lines: [] }
     held.set(sessionId, entry)
-    const key = stepKey(sessionId, info)
+    const key = stepKey(sessionId, info, local)
     if (entry.key !== key) {
       entry.key = key
       entry.lastLine = undefined
       entry.posted = undefined
+      entry.retryEchoes = undefined
     }
     entry.info = info
-    const line = text.trim()
-    if (line === entry.lastLine) return
-    entry.lastLine = line
-    entry.lines.push(text)
+    const lines = !local ? parts.filter(part => part !== entry.lastLine)
+      : withoutRetryEchoes(parts, info?.retried === true ? entry.retryEchoes : undefined, part => part)
+    if (lines.length === 0) return
+    if (local && info?.retried !== true) {
+      const echoes = entry.retryEchoes ??= { lines: [] }
+      echoes.lines.push(...lines)
+    }
+    entry.lastLine = lines.at(-1)
+    entry.lines.push(...lines)
     if ((first && info?.role === 'room') || Date.now() - entry.last >= ROOM_STEP_GAP_MS) return flushSteps(sessionId)
     entry.timer ??= setTimeout(() => void flushSteps(sessionId)?.catch(error => rt.warn('ds-bot: step lines from %s not posted: %s', member.name, error)), entry.last + ROOM_STEP_GAP_MS - Date.now())
   }
@@ -5290,10 +5546,15 @@ export function install(rt) {
     entry.last = Date.now()
     return entry.lines.splice(0).join('\n\n')
   }
-  rt.withRoomSteps = (sessionId, lines, reply) => {
+  rt.withRoomSteps = (sessionId, lines, reply, { local = false, info, lastTextBlock } = {}) => {
     const entry = held.get(sessionId)
+    const replay = local && info?.retried === true && entry?.key === stepKey(sessionId, info, true) ? entry.retryEchoes : undefined
+    if (reply === '' && replay?.next?.length > 0 && replay.last !== entry.lastLine && lastTextBlock !== undefined) {
+      const member = memberIn(sessionId, info)?.member
+      if (member !== undefined && !isPass(stripOwnName(member.name, lastTextBlock))) reply = replay.last
+    }
     const text = typeof reply === 'string' ? reply : ''
-    const repeated = text !== '' && (text === entry?.lastLine || (lines === '' && text === entry?.posted))
+    const repeated = !local && text !== '' && (text === entry?.lastLine || (lines === '' && text === entry?.posted))
     if (entry !== undefined) {
       entry.lastLine = undefined
       entry.posted = undefined
