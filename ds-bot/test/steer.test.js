@@ -1661,3 +1661,68 @@ test('createRuntime with pre-existing live agent: steerShellExecute defers until
   assert.match(result.content[0].text, /\[secret:RELOAD_TOKEN\]/)
   for (const proc of spawned) proc.finish()
 })
+
+test('shell shadow: detachAfter marks promoted progress notices non-terminal and keeps terminal notices unmarked (#2033)', async () => {
+  // 1. Promoted progress update (still running) carries source.progress === true.
+  const promotedRun = await start({ services: { jobs: jobsService(() => ({
+    job: { id: 'j-prog', status: 'running', output: {} },
+    chunks: [{ text: 'initial\n', channel: 'stdout' }],
+  })) } })
+  await promotedRun.emit('dm-a', 'turn/start', { turn: 1 })
+  promotedRun.rt.shadowShells(promotedRun.agent)
+  const promotedShadow = promotedRun.shadowOf()
+  const p1 = promotedShadow.execute({ command: 'npm run build' }, execOf(promotedRun.agent))
+  await promotedRun.emit('dm-a', 'agent/inbox/spliced', { target: 'next-step', inserted: [userMessage('steer')] })
+  await promotedRun.emit('dm-a', 'job/registered', { jobId: 'j-prog', toolCall: { callId: 'c1' } })
+  await p1
+  promotedRun.agent.status = 'idle'
+  promotedShadow.calls[0].res({ kind: 'promoted', jobId: 'j-prog', cwd: '/team', timeoutMs: 5000, output: 'compiling step 2' })
+  await new Promise(r => setTimeout(r, 0))
+  const progressNotice = promotedRun.calls.find(c => c[0] === 'followup')?.[1]
+  assert.ok(progressNotice !== undefined)
+  assert.equal(progressNotice.source.kind, 'tool-jobs')
+  assert.equal(progressNotice.source.progress, true)
+  assert.match(progressNotice.content[0].text, /^background job j-prog .* is still running\./)
+  await promotedRun.stop()
+
+  // 2. Terminal finished / failed notices omit source.progress so IM consumes the launch record.
+  const terminalRun = await start({ services: { jobs: jobsService(() => ({
+    job: { id: 'j-term', status: 'running', output: {} },
+    chunks: [],
+  })) } })
+  await terminalRun.emit('dm-a', 'turn/start', { turn: 1 })
+  terminalRun.rt.shadowShells(terminalRun.agent)
+  const terminalShadow = terminalRun.shadowOf()
+  const p2 = terminalShadow.execute({ command: 'npm test' }, execOf(terminalRun.agent))
+  await terminalRun.emit('dm-a', 'agent/inbox/spliced', { target: 'next-step', inserted: [userMessage('steer')] })
+  await terminalRun.emit('dm-a', 'job/registered', { jobId: 'j-term', toolCall: { callId: 'c1' } })
+  await p2
+  terminalRun.agent.status = 'idle'
+  terminalShadow.calls[0].res({ kind: 'foreground', exitCode: 0, stdout: { text: 'ok' } })
+  await new Promise(r => setTimeout(r, 0))
+  const finishedNotice = terminalRun.calls.find(c => c[0] === 'followup')?.[1]
+  assert.ok(finishedNotice !== undefined)
+  assert.equal(finishedNotice.source.kind, 'tool-jobs')
+  assert.equal(finishedNotice.source.progress, undefined)
+  await terminalRun.stop()
+
+  const failedRun = await start({ services: { jobs: jobsService(() => ({
+    job: { id: 'j-fail', status: 'running', output: {} },
+    chunks: [],
+  })) } })
+  await failedRun.emit('dm-a', 'turn/start', { turn: 1 })
+  failedRun.rt.shadowShells(failedRun.agent)
+  const failedShadow = failedRun.shadowOf()
+  const p3 = failedShadow.execute({ command: 'npm test' }, execOf(failedRun.agent))
+  await failedRun.emit('dm-a', 'agent/inbox/spliced', { target: 'next-step', inserted: [userMessage('steer')] })
+  await failedRun.emit('dm-a', 'job/registered', { jobId: 'j-fail', toolCall: { callId: 'c1' } })
+  await p3
+  failedRun.agent.status = 'idle'
+  failedShadow.calls[0].rej(new Error('boom'))
+  await new Promise(r => setTimeout(r, 0))
+  const failedNotice = failedRun.calls.find(c => c[0] === 'followup')?.[1]
+  assert.ok(failedNotice !== undefined)
+  assert.equal(failedNotice.source.kind, 'tool-jobs')
+  assert.equal(failedNotice.source.progress, undefined)
+  await failedRun.stop()
+})
