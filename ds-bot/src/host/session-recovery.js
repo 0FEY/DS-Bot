@@ -11,6 +11,7 @@ import {
   isCorruptSessionError,
   summarizeViolations,
 } from './session-log-repair.js'
+import { serviceOf } from './services.js'
 
 const GUIDANCE_MARKER = 'ds-bot repair-session'
 
@@ -55,7 +56,7 @@ export function install(rt) {
   }, 'ds-bot: session recovery')
 
   async function resolveLogPath(sessionId, error) {
-    const persistence = ctx.get?.('sessionPersistence') ?? ctx.sessionPersistence
+    const persistence = serviceOf(ctx, 'sessionPersistence')
     if (typeof persistence?.stat === 'function') {
       try {
         const snapshot = await persistence.stat(sessionId)
@@ -79,7 +80,16 @@ export function install(rt) {
       const logPath = await resolveLogPath(sessionId, error)
       let inspection
       if (typeof logPath === 'string' && logPath.length > 0) {
-        inspection = await inspectSessionLogFile(logPath)
+        try {
+          inspection = await inspectSessionLogFile(logPath)
+        } catch (inspectError) {
+          const detail = inspectError?.message ?? String(inspectError)
+          inspection = {
+            status: 'unrepairable',
+            violations: [{ code: 'inspection-error', seq: -1, type: 'session', message: detail }],
+            reason: detail,
+          }
+        }
       }
       const violations = Array.isArray(inspection?.violations) ? inspection.violations : []
       const violationSummary = summarizeViolations(violations)

@@ -123,13 +123,18 @@ export function checkSessionLog(input) {
   }
 
   const violations = [...diag.violations]
-  if (dshError !== undefined && violations.length === 0) {
-    violations.push({
-      code: dshError?.name === 'SessionFormatError' ? 'dsh-format-error' : 'dsh-restore-error',
-      seq: -1,
-      type: 'session',
-      message: dshError?.message ?? String(dshError),
-    })
+  if (dshError !== undefined) {
+    const dshMessage = dshError?.message ?? String(dshError)
+    const alreadyCovered = violations.some(v => typeof v.message === 'string' && v.message.length > 0
+      && (dshMessage.includes(v.message) || v.message.includes(dshMessage)))
+    if (!alreadyCovered) {
+      violations.push({
+        code: dshError?.name === 'SessionFormatError' ? 'dsh-format-error' : 'dsh-restore-error',
+        seq: -1,
+        type: 'session',
+        message: dshMessage,
+      })
+    }
   }
 
   if (violations.length === 0) {

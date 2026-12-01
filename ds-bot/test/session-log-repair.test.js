@@ -417,12 +417,15 @@ test('host prevention: CodeModeExecutor refuses tool/call and tool/result append
     },
   }
 
-  await executor.execute({
-    calls: [{ type: 'tool-call', id: 'tc-code', name: 'run_code', arguments: JSON.stringify({ code: 'return 1', description: 'test' }) }],
-    agent,
-    log: { turn: 1, step: 1 },
-    signal: new AbortController().signal,
-  })
+  await assert.rejects(
+    () => executor.execute({
+      calls: [{ type: 'tool-call', id: 'tc-code', name: 'run_code', arguments: JSON.stringify({ code: 'return 1', description: 'test' }) }],
+      agent,
+      log: { turn: 1, step: 1 },
+      signal: new AbortController().signal,
+    }),
+    err => err?.code === 'CODE_MODE_CLOSED_TURN',
+  )
   assert.equal(events.length, 4, 'must not append tool/call or tool/result after turn/end')
 })
 
@@ -722,4 +725,44 @@ test('host prevention: parts.js pre-step skips mid-turn pruning when signal is a
     signal: aborted,
   }, async () => ({ kind: 'continue' }))
   assert.equal(pruneCalls, 0, 'aborted/closed pre-step must never invoke pruneSession')
+})
+
+test('malformed image/offload targets never crash repair planner or host noteCorruptSession, and checkSessionLog preserves manual-title and native DSH errors', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-repair-malformed-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const header = { type: 'session', version: 4, id: 's-malformed', createdAt: 1000, isSeeded: false, delegationDepth: 0 }
+  const events = [
+    { seq: 0, time: 1001, type: 'turn/start', data: { turn: 1 } },
+    { seq: 1, time: 1002, type: 'user/message', surfaceOp: 'append', data: { turn: 1, source: { kind: 'user' }, message: createUserMessage('hi') } },
+    { seq: 2, time: 1003, type: 'step/start', data: { turn: 1, step: 1 } },
+    { seq: 3, time: 1004, type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'read', arguments: '{}' } },
+    { seq: 4, time: 1005, type: 'tool/result', surfaceOp: 'append', sourceEventSeqs: [3], data: { turn: 1, step: 1, message: createToolResultMessage({ callId: 'c1', content: [{ type: 'text', text: 'ok' }], isError: false }) } },
+    { seq: 5, time: 1006, type: 'step/end', data: { turn: 1, step: 1 } },
+    { seq: 6, time: 1007, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    { seq: 7, time: 1008, type: 'session/title', data: { title: 'Manual', source: 'manual', messageSeqs: [1] } },
+    { seq: 8, time: 1009, type: 'image/offload', data: { targets: [null] } },
+    { seq: 9, time: 1010, type: 'tool/result', surfaceOp: { op: 'replace', startSeq: 4, endSeq: 4 }, sourceEventSeqs: [4], data: { turn: 1, step: 1, message: createToolResultMessage({ callId: 'c1', content: [{ type: 'text', text: '[pruned]' }], isError: false }) } },
+  ]
+  const plan = planSessionLogRepair(header, events)
+  assert.equal(plan.status, 'unrepairable')
+  const codes = new Set(plan.violations.map(v => v.code))
+  assert.ok(codes.has('image-offload-invalid'))
+  assert.ok(codes.has('title-manual-message-seqs'))
+
+  const logPath = join(dir, 's-malformed.v4.jsonl.zstd')
+  const raw = [JSON.stringify(header), ...events.map(ev => JSON.stringify(ev))].join('\n') + '\n'
+  writeFileSync(logPath, zstdCompressSync(Buffer.from(raw, 'utf8')))
+  const checked = checkSessionLog(logPath)
+  assert.equal(checked.valid, false)
+  assert.ok(checked.violations.some(v => v.code === 'title-manual-message-seqs'))
+  assert.ok(checked.violations.some(v => v.code === 'image-offload-invalid'))
+
+  const ctx = fakeContext()
+  t.after(() => ctx.dispose())
+  ctx.sessionPersistence = { stat: async () => ({ location: { path: logPath } }) }
+  const rt = createRuntime(ctx, { home: dir })
+  const record = await rt.noteCorruptSession('s-malformed', new Error('SessionFormatError: corrupt'))
+  assert.equal(record.status, 'unrepairable')
+  assert.ok(record.violations.length >= 2)
 })

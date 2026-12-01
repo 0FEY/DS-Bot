@@ -834,6 +834,8 @@ export function diagnoseV4Log(header, events, { frameIssues = [] } = {}) {
         const refs = Array.isArray(data.messageSeqs) ? data.messageSeqs : null
         if (refs === null) {
           add('title-message-seqs', event.seq, event.type, `${event.type} requires messageSeqs array`)
+        } else if (event.type === 'session/title' && data.source === 'manual' && refs.length > 0) {
+          add('title-manual-message-seqs', event.seq, event.type, 'manual session/title must not cite messageSeqs')
         } else {
           const seen = new Set()
           for (const seq of refs) {
@@ -954,6 +956,7 @@ export function deriveVisibleMessages(events) {
       }
     } else if (event.type === 'image/offload' && Array.isArray(event.data?.targets)) {
       for (const target of event.data.targets) {
+        if (!isPlainObject(target) || !isNonNegSafeInt(target.seq) || !Array.isArray(target.imageIndexes)) continue
         const current = messages.get(target.seq)
         if (!isPlainObject(current) || !Array.isArray(current.content)) continue
         const counter = { value: 0 }
@@ -1220,7 +1223,7 @@ function applyMoveReplacementsBeforeTurnEnd(events) {
             if (moveSet.has(k)) continue
             const earlier = ordered[k]
             if (earlier.type === 'image/offload' && Array.isArray(earlier.data?.targets)
-              && earlier.data.targets.some(t => shadowed.has(t.seq))) {
+              && earlier.data.targets.some(t => isPlainObject(t) && shadowed.has(t.seq))) {
               moveSet.add(k)
               changed = true
             } else if (earlier.type === 'compaction/prune' && Array.isArray(earlier.data?.shadowedSeqs)
