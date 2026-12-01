@@ -718,7 +718,7 @@ test('a Bot\'s answer waits for the work it handed on, and carries what came bac
   assert.equal(waits.length, 1)
   assert.equal(typeof waits[0].id, 'string')
   assert.deepEqual([waits[0].to, waits[0].name], ['c', 'Tester'])
-  // The menu can tell how long the wait has run: from when the handed-on work was made.
+  // The menu can tell how long the wait has run: from when the wait was opened.
   assert.equal(typeof waits[0].at, 'number')
   assert.ok(waits[0].at >= before && waits[0].at <= Date.now())
   delete waitingWork.b.waits
