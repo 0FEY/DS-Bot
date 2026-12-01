@@ -2618,6 +2618,23 @@ var init_zh = __esm({
       "Removing…": "正在删除…",
       "Off in Settings → Tools → Computer use": "已在设置 → 工具 → 电脑操控中关闭",
       "Checking local agents…": "正在检测本地 Agent…",
+      "View quota": "查看额度",
+      "Hide quota": "收起额度",
+      "Checking quota…": "正在查询额度…",
+      "Quota is unavailable.": "额度暂不可用。",
+      "Quota is not supported.": "不支持查询额度。",
+      "Last checked: {time}": "上次查询：{time}",
+      "Refresh quota": "刷新额度",
+      "Could not check quota.": "无法查询额度。",
+      "No quota data reported.": "未返回额度数据。",
+      "Unnamed model": "未命名模型",
+      "Weekly quota": "每周额度",
+      "5-hour quota": "5 小时额度",
+      "Quota disabled": "额度已停用",
+      "Remaining quota unknown": "剩余额度未知",
+      "Quota exhausted": "额度已用尽",
+      "{percent} remaining": "剩余 {percent}",
+      "Resets: {time}": "重置时间：{time}",
       "Could not load local agents.": "无法加载本地 Agent。",
       "Find it in Engine configuration → Web search.": "在 引擎配置 → 网页搜索 里设置。",
       "Open Engine configuration": "打开引擎配置",
@@ -3472,7 +3489,25 @@ var init_zh_tw = __esm({
     CHAR_MAP = /* @__PURE__ */ new Map();
     for (let i = 0; i < HANS.length; i++) CHAR_MAP.set(HANS[i], HANT[i]);
     DICT_OVERRIDES = {
-      Revoke: "撤銷"
+      // "撤销" means Undo (復原) in edit history, but Revoke (撤銷) for permissions.
+      Revoke: "撤銷",
+      "View quota": "查看額度",
+      "Hide quota": "收合額度",
+      "Checking quota…": "正在查詢額度…",
+      "Quota is unavailable.": "額度暫時無法使用。",
+      "Quota is not supported.": "不支援查詢額度。",
+      "Last checked: {time}": "上次查詢：{time}",
+      "Refresh quota": "重新整理額度",
+      "Could not check quota.": "無法查詢額度。",
+      "No quota data reported.": "未回傳額度資料。",
+      "Unnamed model": "未命名模型",
+      "Weekly quota": "每週額度",
+      "5-hour quota": "5 小時額度",
+      "Quota disabled": "額度已停用",
+      "Remaining quota unknown": "剩餘額度未知",
+      "Quota exhausted": "額度已用盡",
+      "{percent} remaining": "剩餘 {percent}",
+      "Resets: {time}": "重設時間：{time}"
     };
   }
 });
@@ -6221,6 +6256,23 @@ var init_ja = __esm({
       "Removing…": "削除中…",
       "Off in Settings → Tools → Computer use": "「設定 → ツール → コンピュータ操作」でオフになっています",
       "Checking local agents…": "ローカルエージェントを確認中…",
+      "View quota": "利用枠を表示",
+      "Hide quota": "利用枠を隠す",
+      "Checking quota…": "利用枠を確認中…",
+      "Quota is unavailable.": "利用枠は現在確認できません。",
+      "Quota is not supported.": "利用枠の確認には対応していません。",
+      "Last checked: {time}": "最終確認：{time}",
+      "Refresh quota": "利用枠を更新",
+      "Could not check quota.": "利用枠を確認できませんでした。",
+      "No quota data reported.": "利用枠データはありません。",
+      "Unnamed model": "名前のないモデル",
+      "Weekly quota": "週間利用枠",
+      "5-hour quota": "5 時間の利用枠",
+      "Quota disabled": "利用枠は無効",
+      "Remaining quota unknown": "残りの利用枠は不明",
+      "Quota exhausted": "利用枠を使い切りました",
+      "{percent} remaining": "残り {percent}",
+      "Resets: {time}": "リセット：{time}",
       "Could not load local agents.": "ローカルエージェントを読み込めませんでした。",
       "Find it in Engine configuration → Web search.": "エンジン設定 → ウェブ検索 にあります。",
       "Open Engine configuration": "エンジン設定を開く",
@@ -10177,6 +10229,23 @@ var init_ko = __esm({
       "Removing…": "삭제 중…",
       "Off in Settings → Tools → Computer use": "설정 → 도구 → 컴퓨터 제어에서 꺼져 있음",
       "Checking local agents…": "로컬 Agent 확인 중…",
+      "View quota": "할당량 보기",
+      "Hide quota": "할당량 숨기기",
+      "Checking quota…": "할당량 확인 중…",
+      "Quota is unavailable.": "현재 할당량을 확인할 수 없습니다.",
+      "Quota is not supported.": "할당량 조회를 지원하지 않습니다.",
+      "Last checked: {time}": "마지막 확인: {time}",
+      "Refresh quota": "할당량 새로 고침",
+      "Could not check quota.": "할당량을 확인하지 못했습니다.",
+      "No quota data reported.": "보고된 할당량 데이터가 없습니다.",
+      "Unnamed model": "이름 없는 모델",
+      "Weekly quota": "주간 할당량",
+      "5-hour quota": "5시간 할당량",
+      "Quota disabled": "할당량 비활성화됨",
+      "Remaining quota unknown": "남은 할당량을 알 수 없음",
+      "Quota exhausted": "할당량 소진됨",
+      "{percent} remaining": "{percent} 남음",
+      "Resets: {time}": "초기화: {time}",
       "Could not load local agents.": "로컬 Agent를 불러올 수 없습니다.",
       "Find it in Engine configuration → Web search.": "엔진 구성 → 웹 검색에서 찾을 수 있습니다.",
       "Open Engine configuration": "엔진 구성 열기",
@@ -14134,6 +14203,23 @@ var init_es = __esm({
       "Removing…": "Eliminando…",
       "Off in Settings → Tools → Computer use": "Desactivado en Ajustes → Herramientas → Uso del ordenador",
       "Checking local agents…": "Comprobando agentes locales…",
+      "View quota": "Ver cuota",
+      "Hide quota": "Ocultar cuota",
+      "Checking quota…": "Comprobando la cuota…",
+      "Quota is unavailable.": "La cuota no está disponible.",
+      "Quota is not supported.": "No se admite la consulta de cuota.",
+      "Last checked: {time}": "Última comprobación: {time}",
+      "Refresh quota": "Actualizar cuota",
+      "Could not check quota.": "No se pudo comprobar la cuota.",
+      "No quota data reported.": "No se recibieron datos de cuota.",
+      "Unnamed model": "Modelo sin nombre",
+      "Weekly quota": "Cuota semanal",
+      "5-hour quota": "Cuota de 5 horas",
+      "Quota disabled": "Cuota desactivada",
+      "Remaining quota unknown": "Cuota restante desconocida",
+      "Quota exhausted": "Cuota agotada",
+      "{percent} remaining": "Queda el {percent}",
+      "Resets: {time}": "Se restablece: {time}",
       "Could not load local agents.": "No se pudieron cargar los agentes locales.",
       "Find it in Engine configuration → Web search.": "Está en Configuración del motor → Búsqueda web.",
       "Open Engine configuration": "Abrir Configuración del motor",
@@ -18047,6 +18133,23 @@ var init_fr = __esm({
       "Removing…": "Suppression…",
       "Off in Settings → Tools → Computer use": "Désactivé dans Paramètres → Outils → Contrôle de l’ordinateur",
       "Checking local agents…": "Recherche d’agents locaux…",
+      "View quota": "Voir le quota",
+      "Hide quota": "Masquer le quota",
+      "Checking quota…": "Vérification du quota…",
+      "Quota is unavailable.": "Le quota est indisponible.",
+      "Quota is not supported.": "La consultation du quota n’est pas prise en charge.",
+      "Last checked: {time}": "Dernière vérification : {time}",
+      "Refresh quota": "Actualiser le quota",
+      "Could not check quota.": "Impossible de vérifier le quota.",
+      "No quota data reported.": "Aucune donnée de quota reçue.",
+      "Unnamed model": "Modèle sans nom",
+      "Weekly quota": "Quota hebdomadaire",
+      "5-hour quota": "Quota de 5 heures",
+      "Quota disabled": "Quota désactivé",
+      "Remaining quota unknown": "Quota restant inconnu",
+      "Quota exhausted": "Quota épuisé",
+      "{percent} remaining": "{percent} restant",
+      "Resets: {time}": "Réinitialisation : {time}",
       "Could not load local agents.": "Impossible de charger les agents locaux.",
       "Find it in Engine configuration → Web search.": "Dans Configuration du moteur → Recherche web.",
       "Open Engine configuration": "Ouvrir Configuration du moteur",
@@ -22003,6 +22106,23 @@ var init_de = __esm({
       "Removing…": "Wird entfernt…",
       "Off in Settings → Tools → Computer use": "Deaktiviert unter Einstellungen → Werkzeuge → Computersteuerung",
       "Checking local agents…": "Lokale Agenten werden geprüft…",
+      "View quota": "Kontingent anzeigen",
+      "Hide quota": "Kontingent ausblenden",
+      "Checking quota…": "Kontingent wird geprüft…",
+      "Quota is unavailable.": "Das Kontingent ist nicht verfügbar.",
+      "Quota is not supported.": "Die Kontingentabfrage wird nicht unterstützt.",
+      "Last checked: {time}": "Zuletzt geprüft: {time}",
+      "Refresh quota": "Kontingent aktualisieren",
+      "Could not check quota.": "Kontingent konnte nicht geprüft werden.",
+      "No quota data reported.": "Keine Kontingentdaten gemeldet.",
+      "Unnamed model": "Unbenanntes Modell",
+      "Weekly quota": "Wochenkontingent",
+      "5-hour quota": "5-Stunden-Kontingent",
+      "Quota disabled": "Kontingent deaktiviert",
+      "Remaining quota unknown": "Verbleibendes Kontingent unbekannt",
+      "Quota exhausted": "Kontingent ausgeschöpft",
+      "{percent} remaining": "{percent} verbleibend",
+      "Resets: {time}": "Wird zurückgesetzt: {time}",
       "Could not load local agents.": "Lokale Agenten konnten nicht geladen werden.",
       "Find it in Engine configuration → Web search.": "Zu finden unter Engine-Konfiguration → Websuche.",
       "Open Engine configuration": "Engine-Konfiguration öffnen",
@@ -35651,9 +35771,15 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-la-ver{flex:none;font-size:12px;line-height:16px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums}
 .bt-la-path{font-size:12px;line-height:16px;font-family:var(--bt-mono);color:var(--bt-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-la-note{margin-top:2px}
-.bt-la-actions{gap:8px}
+.bt-la-actions{gap:8px;flex-wrap:wrap}
 .bt-la-state{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--bt-ink-2);white-space:nowrap}
 .bt-la-state[data-state=true] .bt-cli-dot{background:var(--bt-green)}
+.bt-la-quota{padding:10px 16px 12px;border-top:.5px solid var(--bt-line)}
+.bt-la-quota-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.bt-la-quota-group{margin-top:10px;overflow-wrap:anywhere}
+.bt-la-quota-label{margin:0;font-size:13px;line-height:18px;font-weight:500}
+.bt-la-quota-windows{list-style:none;margin:4px 0 0;padding:0;font-size:12px;line-height:16px;color:var(--bt-ink-2)}
+.bt-la-quota-windows>li{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 12px;padding:3px 0}
 .bt-set-form{display:flex;flex-direction:column;gap:12px;padding:14px 16px}
 .bt-set-form-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .bt-set-field{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink-2)}
@@ -64846,7 +64972,7 @@ function useCopySignIn(command) {
   }, note.copied ? t("Sign-in command copied. Run it in a terminal: {command}", { command: note.command }) : t("Could not copy the sign-in command. Run this in a terminal: {command}", { command: note.command }));
   return { copy: copy2, message };
 }
-function AgentSignInRow({ agent }) {
+function AgentSignInRow({ agent, quotaAction }) {
   const { copy: copy2, message } = useCopySignIn(agent.signIn);
   const version = shortVersion(agent.version);
   const canSignIn = Boolean(agent.signIn) && agent.signedIn !== true;
@@ -64867,7 +64993,7 @@ function AgentSignInRow({ agent }) {
       agent.path ? (0, import_react66.createElement)("span", { className: "bt-la-path" }, agent.path) : null,
       message
     ),
-    status !== null || canSignIn ? (0, import_react66.createElement)(
+    status !== null || canSignIn || quotaAction ? (0, import_react66.createElement)(
       "div",
       { className: "bt-set-control bt-la-actions" },
       status !== null ? (0, import_react66.createElement)(
@@ -64876,8 +65002,88 @@ function AgentSignInRow({ agent }) {
         (0, import_react66.createElement)("i", { className: "bt-cli-dot", "aria-hidden": true }),
         status
       ) : null,
-      canSignIn ? (0, import_react66.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", title: t("Copies the sign-in command"), onClick: copy2 }, t("Sign in")) : null
+      canSignIn ? (0, import_react66.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", title: t("Copies the sign-in command"), onClick: copy2 }, t("Sign in")) : null,
+      quotaAction
     ) : null
+  );
+}
+function QuotaPanel({ result, loading, refresh, id }) {
+  const locale = dateLocale();
+  const datetime = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
+  const percent3 = new Intl.NumberFormat(locale, { style: "percent", maximumSignificantDigits: 3 });
+  const time = (label, at2) => (0, import_react66.createElement)("time", { dateTime: new Date(at2).toISOString() }, t(label, { time: datetime.format(at2) }));
+  const failed = result?.status === "error";
+  return (0, import_react66.createElement)(
+    "div",
+    { id, className: "bt-la-quota", hidden: result === null && !loading },
+    (0, import_react66.createElement)(
+      "div",
+      { className: "bt-la-quota-head" },
+      (0, import_react66.createElement)(
+        "div",
+        { className: "bt-set-hint", role: "status" },
+        loading ? t("Checking quota…") : result?.status === "unsupported" ? result.unsupportedReason === "unavailable" ? t("Quota is unavailable.") : t("Quota is not supported.") : result?.fetchedAt != null ? time("Last checked: {time}", result.fetchedAt) : null
+      ),
+      (0, import_react66.createElement)(
+        "button",
+        { type: "button", className: "bt-soft bt-soft-sm", disabled: loading, onClick: refresh },
+        failed ? t("Try again") : t("Refresh quota")
+      )
+    ),
+    !loading && failed ? (0, import_react66.createElement)("div", { className: "bt-set-hint bt-danger", role: "alert" }, t("Could not check quota.")) : null,
+    !loading && result?.status === "ok" ? result.groups.length === 0 ? (0, import_react66.createElement)("div", { className: "bt-set-hint" }, t("No quota data reported.")) : result.groups.map(({ label, description, windows }, index) => (0, import_react66.createElement)(
+      "div",
+      { key: index, className: "bt-la-quota-group" },
+      (0, import_react66.createElement)("h4", { className: "bt-la-quota-label" }, label ?? t("Unnamed model")),
+      description ? (0, import_react66.createElement)("div", { className: "bt-set-hint" }, description) : null,
+      (0, import_react66.createElement)("ul", { className: "bt-la-quota-windows" }, windows.map(({ window: window2, remainingFraction, resetAt, disabled }, at2) => (0, import_react66.createElement)(
+        "li",
+        { key: at2 },
+        (0, import_react66.createElement)("span", null, window2 === "weekly" ? t("Weekly quota") : window2 === "5h" ? t("5-hour quota") : window2),
+        (0, import_react66.createElement)(
+          "span",
+          { className: !disabled && remainingFraction === 0 ? "bt-danger" : void 0 },
+          disabled ? t("Quota disabled") : remainingFraction === null ? t("Remaining quota unknown") : remainingFraction === 0 ? t("Quota exhausted") : t("{percent} remaining", { percent: percent3.format(remainingFraction) })
+        ),
+        resetAt != null ? (0, import_react66.createElement)("span", { className: "bt-set-hint" }, time("Resets: {time}", resetAt)) : null
+      )))
+    )) : null
+  );
+}
+function AgentQuotaRow({ agent }) {
+  const id = (0, import_react66.useId)();
+  const [result, setResult] = (0, import_react66.useState)(null);
+  const [loading, setLoading] = (0, import_react66.useState)(false);
+  const pending = (0, import_react66.useRef)(false);
+  const open = loading || result !== null;
+  const check = async (refresh = false) => {
+    if (pending.current) return;
+    pending.current = true;
+    setLoading(true);
+    try {
+      setResult(await call("local-agent-quota", { route: agent.route, ...refresh ? { refresh: true } : {} }));
+    } catch {
+      setResult({ status: "error" });
+    } finally {
+      pending.current = false;
+      setLoading(false);
+    }
+  };
+  return (0, import_react66.createElement)(
+    "div",
+    null,
+    (0, import_react66.createElement)(AgentSignInRow, { agent, quotaAction: (0, import_react66.createElement)("button", {
+      type: "button",
+      className: "bt-soft bt-soft-sm",
+      disabled: loading,
+      "aria-controls": id,
+      "aria-expanded": open,
+      onClick: () => {
+        if (open) setResult(null);
+        else void check();
+      }
+    }, open ? t("Hide quota") : t("View quota")) }),
+    (0, import_react66.createElement)(QuotaPanel, { result, loading, id, refresh: () => void check(true) })
   );
 }
 function ProfileRow({ profile, armed, disabled = false, onEdit, onRemove, onBlurRemove }) {
@@ -64923,7 +65129,7 @@ function ProfileRow({ profile, armed, disabled = false, onEdit, onRemove, onBlur
     )
   );
 }
-function LocalAgentsPage({ run: run2, Row: Row4, readOnly = false }) {
+function LocalAgentsPage({ run: run2, readOnly = false }) {
   const [view, setView] = (0, import_react66.useState)(null);
   const [editing, setEditing] = (0, import_react66.useState)(null);
   const [armedRemove, setArmedRemove] = (0, import_react66.useState)(null);
@@ -64981,7 +65187,7 @@ function LocalAgentsPage({ run: run2, Row: Row4, readOnly = false }) {
         "div",
         { className: "bt-set-card" },
         view.detected.length === 0 ? (0, import_react66.createElement)("div", { className: "bt-set-row" }, (0, import_react66.createElement)("span", { className: "bt-set-hint" }, t("No agent CLIs found"))) : null,
-        view.detected.map((agent) => (0, import_react66.createElement)(AgentSignInRow, { key: agent.route, agent, Row: Row4 }))
+        view.detected.map((agent) => (0, import_react66.createElement)(agent.supportsQuota === true ? AgentQuotaRow : AgentSignInRow, { key: agent.route, agent }))
       )
     ),
     canAddProfile || profiles.length > 0 ? (0, import_react66.createElement)(
