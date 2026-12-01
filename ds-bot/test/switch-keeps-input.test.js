@@ -35,7 +35,7 @@ const INACTIVE = 'cannot get required service "sessions" in inactive context'
 
 // `fail.create`/`fail.resolve`/`fail.flush`: true fails with the inactive-context
 // error; an Error value fails with it, so an ordinary error is testable too.
-async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM, onFollowup } = {}) {
+async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM, modelInfo = {}, onFollowup } = {}) {
   const root = reuse === undefined
     ? realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-switch-')))
     : join(reuse, '..', '..')
@@ -115,7 +115,7 @@ async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM
   }
   const workspaces = new Map([['w1', { id: 'w1', path: team }]])
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => modelInfo },
     workspaceRegistry: {
       get: id => workspaces.get(id),
       list: () => [...workspaces.values()],
@@ -645,6 +645,10 @@ test('a state write that fails as a switch ends is warned about, not left unhand
 // shape a route whose real window is smaller than configured leaves behind. The part
 // moves on the way an overflow moves it, without a note at the same size (#1104).
 const cutOffServices = { ...services, tokenMeter: { measure: () => ({ totalTokens: 129_000 }) } }
+// Explicitly declare a 256k window so 129k sits below the steward's check line —
+// matching the #1104/#1461 scenario of a route whose real window (~128k) is smaller
+// than its declared window (whereas undeclared models now conservatively default to 128k).
+const cutOffModelInfo = { context: { contextWindow: 256_000 } }
 const GROUP_TEAM = {
   ...TEAM,
   rooms: { r1: { id: 'r1', name: 'Ops', members: ['a', 'b'], mode: 'admin', admin: 'a', named: true, sessions: { b: 'gb' }, log: [], seq: 0, seen: {} } },
@@ -659,7 +663,7 @@ const finished = (host, sessionId, turn) => {
 }
 
 test('a Bot cut off at the output limit with nothing written moves on to a fresh part', async (t) => {
-  const host = await start({ services: cutOffServices })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo })
   t.after(host.stop)
   const agent = host.agentOf('b')
   agent.session.requestHeader = () => ({ config: { provider: 'gateway', model: 'step-5', maxTokens: 16384 } })
@@ -689,7 +693,7 @@ test('a Bot cut off at the output limit with nothing written moves on to a fresh
 })
 
 test('a turn that finished in between resets the count, so one cut-off does not move the part', async (t) => {
-  const host = await start({ services: cutOffServices })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo })
   t.after(host.stop)
   const agent = host.agentOf('b')
   const idle = () => host.ctx.emit('agent/status', { agent, status: 'idle' })
@@ -707,7 +711,7 @@ test('a turn that finished in between resets the count, so one cut-off does not 
 })
 
 test('a cut-off turn that wrote text does not move the part without usage to tell it apart', async (t) => {
-  const host = await start({ services: cutOffServices })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo })
   t.after(host.stop)
   const agent = host.agentOf('b')
   const idle = () => host.ctx.emit('agent/status', { agent, status: 'idle' })
@@ -735,7 +739,7 @@ const shortCutOff = (host, turn, usage) => {
 }
 
 test('a short answer cut off twice in a row makes room like an overflow', async (t) => {
-  const host = await start({ services: cutOffServices })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo })
   t.after(host.stop)
   const agent = host.agentOf('b')
   agent.session.requestHeader = () => ({ config: { provider: 'gateway', model: 'step-5', maxTokens: 16384 } })
@@ -758,7 +762,7 @@ test('a short answer cut off twice in a row makes room like an overflow', async 
 })
 
 test('a cut-off at the model output limit is not a window cut, so the part stays', async (t) => {
-  const host = await start({ services: cutOffServices })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo })
   t.after(host.stop)
   const agent = host.agentOf('b')
   agent.session.requestHeader = () => ({ config: { provider: 'gateway', model: 'step-5', maxTokens: 16384 } })
@@ -773,7 +777,7 @@ test('a cut-off at the model output limit is not a window cut, so the part stays
 })
 
 test('a group conversation cut off with nothing written moves on too', async (t) => {
-  const host = await start({ services: cutOffServices, state: GROUP_TEAM })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo, state: GROUP_TEAM })
   t.after(host.stop)
   const agent = host.agentOf('gb')
   const idle = () => host.ctx.emit('agent/status', { agent, status: 'idle' })
@@ -790,7 +794,7 @@ test('a group conversation cut off with nothing written moves on too', async (t)
 })
 
 test('stream-only usage on assistant/message also detects premature window cut-offs', async (t) => {
-  const host = await start({ services: cutOffServices })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo })
   t.after(host.stop)
   const agent = host.agentOf('b')
   agent.session.requestHeader = () => ({ config: { provider: 'gateway', model: 'step-5', maxTokens: 16384 } })
@@ -811,7 +815,7 @@ test('stream-only usage on assistant/message also detects premature window cut-o
 
 
 test('a configured small output limit is an ordinary cutoff, including reasoning-only output', async t => {
-  const host = await start({ services: cutOffServices })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo })
   t.after(host.stop)
   const agent = host.agentOf('b')
   agent.session.requestHeader = () => ({ config: { provider: 'gateway', model: 'small-budget', maxTokens: 1024 } })
