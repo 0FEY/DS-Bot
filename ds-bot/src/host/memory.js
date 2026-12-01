@@ -1661,7 +1661,7 @@ export function install(rt) {
       sectionTopicsAsync(group),
     ])
     return {
-      text: [GROUP_HEADING, groupNote(reviewOn()), '', ...sectionEntries(groupRead, groupTopics.lines, bot)].join('\n'),
+      entries: sectionEntries(groupRead, groupTopics.lines, bot),
       failed: groupRead.failed !== undefined || groupTopics.failed === true,
     }
   }
@@ -2297,11 +2297,14 @@ export function install(rt) {
 
   async function groupSnapshotAsync(agent, roomId, bot, decision, historyOf) {
     const epoch = contextRuntime.epochOf(agent.id)
-    if ((await sectionForAsync(agent.id)).includes(GROUP_HEADING) || decision.messages.some(message => isGroupMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
+    if ((await sectionForAsync(agent.id)).includes(GROUP_HEADING)) return undefined
     const history = historyOf !== undefined
       ? historyOf()
       : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
-    if (history.some(message => isGroupMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
+    const current = message => isGroupMemory(message) && isCommittedInEpoch(message, epoch)
+    const latest = decision.messages.findLast(current) ?? history.findLast(current)
+    const previousReview = latest === undefined ? undefined : latest.source.memoryReview ?? textOf(latest.content).includes(groupNote(true))
+    if (previousReview === reviewOn()) return undefined
     const result = await queued(async () => {
       const groupMainPath = join(dirOf(groupScope(roomId)), MAIN)
       const groupKeys = new Set([scopeKey(groupScope(roomId))])
@@ -2326,16 +2329,19 @@ export function install(rt) {
       return undefined
     }
     const { groupCursor, group } = result
-    if (group.failed) return undefined
+    const review = reviewOn()
+    if (group.failed || previousReview === review) return undefined
+    const text = [GROUP_HEADING, groupNote(review), '', ...group.entries].join('\n')
     groupSeen.set(agent.id, groupCursor)
     return createUserMessage({
-      content: [{ type: 'text', text: group.text }],
+      content: [{ type: 'text', text }],
       source: {
         kind: GROUP_MEMORY_SOURCE,
         form: 'snapshot',
         epoch,
+        memoryReview: review,
         watermark: { time: groupCursor.time, ids: [...groupCursor.ids] },
-        sections: [{ name: GROUP_MEMORY_SOURCE, text: group.text }],
+        sections: [{ name: GROUP_MEMORY_SOURCE, text }],
       },
     })
   }

@@ -3037,6 +3037,22 @@ test('switching off review during write preparation prevents an automatic remova
   assert.deepEqual(journal().map(row => row.op), ['add', 'add'])
 })
 
+test('a group Session refreshes its existing memory snapshot when automatic review changes', async (t) => {
+  const { ctx, call, stop } = start()
+  t.after(() => stop())
+  await call('state', {})
+  const first = await groupMemoryOf(ctx, 'g3')
+  assert.match(textOf(first), /The memory review after each turn/)
+  assert.equal((await call('set-prefs', { memoryReview: false })).ok, true)
+  const off = await groupMemoryOf(ctx, 'g3', [first])
+  assert.match(textOf(off), /Automatic memory review is off/)
+  assert.equal(await groupMemoryOf(ctx, 'g3', [first, off]), undefined)
+  assert.equal((await call('set-prefs', { memoryReview: true })).ok, true)
+  const on = await groupMemoryOf(ctx, 'g3', [first, off])
+  assert.match(textOf(on), /The memory review after each turn/)
+  assert.equal(await groupMemoryOf(ctx, 'g3', [first, off, on]), undefined)
+})
+
 test('the automatic review preference switches off pending reviews without switching off memory', async (t) => {
   const { ctx, call, section, tool, requests, stop } = start({ config: { memoryReviewDelayMs: 200 } })
   t.after(() => stop())
