@@ -256,8 +256,87 @@ export function install(rt) {
     }, delay)
     reconcileRetryTimer.unref?.()
   }
+  // Task sessions whose in-flight turn was refused (blocked) by the pre-step
+  // consumption guard because a stale prompt could not yet be journaled. Once the
+  // input rescue drains the parked copy the task is re-driven with a continue-role
+  // follow-up so a refused step never leaves a task stuck mid-work forever.
+  const blockedByGuard = new Set()
   let inputRescueTimer
   let inputRescueDelayMs = 1000
+  // Re-drives one guard-blocked task once nothing user-authored is left in its inbox:
+  // the parked stray has been captured and forwarded, so an honest continue-role
+  // follow-up (the same role `turns.js` uses to resume a failed turn) picks the
+  // interrupted work back up. The session leaves the blocked set before the delivery
+  // so it is never re-driven twice; a failed delivery is retried by the next rescue
+  // pass through the blocked-session scan.
+  const maybeRedriveBlockedTask = async (sid) => {
+    if (!blockedByGuard.has(sid) || disposed || rt.readOnly?.() !== undefined) return
+    const taskOwner = rt.taskOwners?.get(sid)
+    if (taskOwner === undefined) {
+      blockedByGuard.delete(sid)
+      return
+    }
+    const agent = ctx.get?.('agents')?.get?.(sid)
+    if (agent === undefined || agent.status !== 'idle') return
+    const inboxHasUserInput = [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]
+      .some(item => item?.source?.kind === 'user')
+    if (inboxHasUserInput) return
+    const found = taskBySession(sid)
+    if (found === undefined || !isActiveTask(found.task)) {
+      blockedByGuard.delete(sid)
+      return
+    }
+    blockedByGuard.delete(sid)
+    try {
+      await deliverToTask(found.task.id, {
+        text: 'A stray input message meant for the foreground chat arrived on this session and had to be redirected, which interrupted your turn. Recovery is complete: carry on with the task now.',
+        role: 'continue',
+        steer: false,
+      })
+    } catch (error) {
+      rt.warn?.('ds-bot: re-driving blocked task %s failed: %s', found.task.id, error)
+    }
+  }
+  // Re-evaluates settlement for an idle task whose inbox just drained completely.
+  // Trailing `blocked` turn records are guard noise (they only ever held redirected
+  // stale input), so the evaluation rewinds to the last real turn end: work that
+  // actually completed settles as completed instead of hanging active forever.
+  const reevaluateDrainedTaskSettlement = async (sid) => {
+    if (disposed || rt.readOnly?.() !== undefined) return
+    const found = taskBySession(sid)
+    if (found === undefined || !isActiveTask(found.task)) return
+    const { bot, task } = found
+    const agent = ctx.get?.('agents')?.get?.(sid)
+    if (agent === undefined || agent.status !== 'idle' || hasWakingInboxInput(agent)) return
+    const events = agent.session?.snapshotEvents?.() ?? []
+    const ends = events.filter(event => event?.type === 'turn/end')
+    if (ends.length === 0 || ends.at(-1)?.data?.reason?.kind !== 'blocked') return
+    const realEnd = ends.findLast(event => event?.data?.reason?.kind !== 'blocked')
+    if (realEnd === undefined) return
+    const reason = realEnd.data?.reason
+    if (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed') return
+    const failure = reason?.kind === 'error' ? turnFailure(reason.error) : undefined
+    const said = lastReplyOf(agent.session, task.workDir)
+    await handleTurnEnd(bot, task, reason, failure, said)
+  }
+  // After the rescue drains input: sessions the guard blocked mid-work are re-driven,
+  // and idle tasks left with nothing but blocked noise turns settle from their real
+  // last turn. Skipped while a turn is still settling — the turn/end listener
+  // re-checks both the moment the session goes idle.
+  const settleOrRedriveDrainedTasks = () => {
+    for (const sid of rt.taskOwners?.keys() ?? []) {
+      const agent = ctx.get?.('agents')?.get?.(sid)
+      if (agent === undefined || agent.status !== 'idle') continue
+      const inboxHasUserInput = [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]
+        .some(item => item?.source?.kind === 'user')
+      if (inboxHasUserInput) continue
+      if (blockedByGuard.has(sid)) {
+        void maybeRedriveBlockedTask(sid).catch(error => rt.warn?.('ds-bot: re-driving blocked task session %s failed: %s', sid, error))
+      } else {
+        void reevaluateDrainedTaskSettlement(sid).catch(error => rt.warn?.('ds-bot: re-evaluating drained task %s failed: %s', sid, error))
+      }
+    }
+  }
   // Retries journal writes that failed inside the synchronous inbox-insert hook (disk
   // full, EBUSY, permissions). The prompt stays durable in the source inbox meanwhile,
   // so this is a convenience rescue, never the only path: a claimed copy is re-captured
@@ -274,6 +353,11 @@ export function install(rt) {
     }, delay)
     inputRescueTimer.unref?.()
   }
+  // Whether a demote can requeue the message at all. Checked BEFORE its inbox copy
+  // is removed so a minimal handle without send/followup/inbox access can never drop it.
+  const canDemoteToNextTurn = agent => typeof agent?.send === 'function'
+    || typeof agent?.followup === 'function'
+    || agent?.inbox?.prepend !== undefined
   const demoteToNextTurn = (agent, msg) => {
     skipInterceptIds.add(msg.id)
     try {
@@ -413,6 +497,11 @@ export function install(rt) {
     }
     if (retry) scheduleInputRescue()
     else inputRescueDelayMs = 1000
+    // Sessions whose step the guard refused earlier can go again once their parked
+    // input has been captured and forwarded; idle tasks left with nothing but blocked
+    // noise turns settle from their real last turn. Skipped while a turn is still
+    // settling (the turn/end listener re-checks) or while another stray is parked.
+    settleOrRedriveDrainedTasks()
   }
   // Cache of rpcIds/messageIds scanned from immutable cold (settled) sessions after restart.
   const MAX_INSPECTED_SESSIONS = 128
@@ -741,6 +830,7 @@ export function install(rt) {
     if (typeof sessionId !== 'string' || sessionId === '') return
     admittedRpcIds.delete(sessionId)
     rejectEmptyTaskWake.delete(sessionId)
+    blockedByGuard.delete(sessionId)
   }
 
   const cleanPrunedSession = (id) => {
@@ -2024,6 +2114,7 @@ export function install(rt) {
     }
     admittedRpcIds.clear()
     admittedLogicalRpcIds.clear()
+    blockedByGuard.clear()
     activeStagedBatches.clear()
     stagedMoveOps.clear()
     inFlightSaveMoveOps.clear()
@@ -2796,7 +2887,21 @@ export function install(rt) {
         }) !== undefined) {
         // Never remove what is not journaled: keep the prompt durable where it is and
         // let the pre-step guard or the input rescue capture it once writes recover.
-        if (item.target === 'next-step') demoteToNextTurn(agent, item.msg)
+        // A steer is demoted so the hidden turn it was meant to correct can never
+        // consume it unrecorded — its next-step copy leaves the inbox first, otherwise
+        // the demote would duplicate it.
+        let demoted = false
+        if (item.target === 'next-step' && canDemoteToNextTurn(agent)) {
+          try {
+            demoted = removeForHandoff(agent, item.msg.id)
+          } catch {
+            demoted = false
+          }
+        }
+        if (demoted) {
+          clearSteeredAtOf(agent, sid)
+          demoteToNextTurn(agent, item.msg)
+        }
         scheduleInputRescue()
         continue
       }
@@ -2999,6 +3104,8 @@ export function install(rt) {
     const delays = [50, 250]
     for (let attempt = 0; attempt <= delays.length; attempt += 1) {
       try {
+        // The retry/backoff path must not warn or re-resolve after the host is gone.
+        if (disposed) return
         if (nextIndex < items.length) {
           let freshAgent
           let hops = 0
@@ -4010,7 +4117,7 @@ export function install(rt) {
       source: msg.source,
       at: Date.now(),
     }) !== undefined) {
-      if (target === 'next-step' && removeForHandoff(agent, msg.id)) {
+      if (target === 'next-step' && canDemoteToNextTurn(agent) && removeForHandoff(agent, msg.id)) {
         clearSteeredAtOf(agent, id)
         demoteToNextTurn(agent, msg)
       }
@@ -4073,8 +4180,19 @@ export function install(rt) {
   // hook calls this at its very top — through `rt.guardTaskInputPreStep`, the same
   // cross-module protocol `consumeEmptyTaskWake` already uses — so stray input is
   // captured or parked before the part-switch logic forwards or carries anything.
-  // Strays are stripped from `payload.messages` in place; the hook returns 'reject'
-  // when the step must be refused, nothing otherwise.
+  // The step is refused only when it cannot safely run: the claimed batch was nothing
+  // but strays — either parked (journal still unwritable) or a step-1 wake made purely
+  // of stale input, which must never read as a completed turn. Legitimate input claimed
+  // in the same batch always goes ahead — the strays are stripped by splicing
+  // `payload.messages` IN PLACE, because the continuation DSH passes the final decision
+  // to closes over the original claimed array reference: plain reassignment would leave
+  // the stray in the step and on the task session log while the transfer forwards it to
+  // the foreground (duplicate). Parked strays go to the END of next-turn — never
+  // next-step, where the next step of this same turn would re-claim them immediately,
+  // and never the front, where they would starve legitimate input queued ahead of
+  // them. Sessions whose in-flight work is interrupted by a mid-turn refuse are
+  // re-driven once the rescue drains their parked input, so a refused step never
+  // stalls a task forever; a step-1 refuse is re-evaluated for settlement instead.
   const guardTaskInputPreStep = async (payload) => {
     const agent = payload?.agent
     const id = agent?.id ?? agent?.session?.id
@@ -4099,29 +4217,42 @@ export function install(rt) {
     const gone = new Set([...captured, ...parked.map(msg => msg.id)])
     const surviving = messages.filter(msg => !gone.has(msg.id))
     // Parked messages (journal still unwritable) go back into the durable inbox at the
-    // queue they were claimed from — step 1 claims next-turn input, later steps claim
-    // next-step steers — and are flushed before the step decision so a crash can never
-    // drop them. Captured messages are already owned by the transfer machinery.
+    // END of next-turn — never next-step, where the next step of this same turn would
+    // re-claim them immediately, and never at the front, where they would starve the
+    // legitimate input queued ahead of them — and are flushed before the step decision
+    // so a crash can never drop them. Captured messages are already owned by the
+    // transfer machinery. `inbox.splice` bypasses the wake path, so a parked copy can
+    // never wake the driver on its own.
     if (parked.length > 0) {
-      const queue = payload.step > 1 ? 'next-step' : 'next-turn'
-      for (const msg of [...parked].reverse()) {
+      for (const msg of parked) {
         skipInterceptIds.add(msg.id)
-        try { agent.inbox?.prepend?.(queue, msg) } catch {}
+        try {
+          const inbox = agent.inbox
+          if (typeof inbox?.splice === 'function') inbox.splice('next-turn', (inbox.nextTurn ?? []).length, 0, [msg])
+          else inbox?.append?.('next-turn', msg)
+        } catch {}
         finally { skipInterceptIds.delete(msg.id) }
       }
       try {
         if (typeof ctx.sessions?.flush === 'function') await ctx.sessions.flush(agent.session)
       } catch {}
     }
-    payload.messages = surviving
-    if (parked.length > 0 || (surviving.length === 0 && payload.step === 1)) {
-      // Refuse the step whenever anything had to be parked: proceeding with empty
-      // input mid-turn would keep the loop alive while every later step re-claims
-      // the parked copy (a claim/park spin), so the turn ends blocked instead and
-      // the input rescue recaptures it once journal writes recover. A step-1 wake
-      // made of nothing but stale input is refused the same way instead of reading
-      // as a completed turn. Parking is durable and cannot re-wake on its own:
-      // `inbox.prepend` bypasses the wake path.
+    // In place, not `payload.messages = surviving`: the continuation DSH passes the
+    // final decision to closes over the original claimed array reference.
+    payload.messages.splice(0, payload.messages.length, ...surviving)
+    // Refuse only a step that cannot safely run — never one carrying legitimate input:
+    // the survivors were already spliced out of the durable inbox by the claim, so a
+    // refuse here would drop them with no crash involved. Legitimate input claimed in
+    // a mixed batch always goes ahead; the parked stray waits in the durable inbox,
+    // where the rescue recaptures it once journal writes recover.
+    if (surviving.length === 0 && (parked.length > 0 || payload.step === 1)) {
+      if (parked.length > 0 && payload.step > 1) {
+        // A mid-turn refuse ends the turn as blocked with the driver chain down,
+        // interrupting work in flight: the rescue re-drives the task once it drains
+        // the parked input. A step-1 refuse never interrupted anything — nothing of
+        // the turn has run yet — so it is re-evaluated for settlement instead.
+        blockedByGuard.add(id)
+      }
       return 'reject'
     }
     return undefined
@@ -4180,6 +4311,18 @@ export function install(rt) {
     if (!isActiveTask(task)) return
 
     const reason = event.data?.reason
+    // A turn the consumption guard refused ends blocked with the driver chain down;
+    // this is the moment the session goes idle, so a stray already drained by the
+    // rescue can be picked back up here instead of stalling the task mid-work. A
+    // blocked noise turn on top of completed work instead re-evaluates settlement —
+    // both no-op while a parked copy is still in the inbox.
+    if (reason?.kind === 'blocked') {
+      if (blockedByGuard.has(id)) {
+        void maybeRedriveBlockedTask(id).catch(error => rt.warn('ds-bot: re-driving blocked task session %s failed: %s', id, error))
+      } else {
+        void reevaluateDrainedTaskSettlement(id).catch(error => rt.warn('ds-bot: re-evaluating drained task %s failed: %s', id, error))
+      }
+    }
     // 1. Host shutdown (`disposed`) or steer cut: keep task active.
     if (reason?.kind === 'aborted' && (reason.reason?.kind === 'disposed' || (reason.reason?.kind === 'hook' && reason.reason?.reason === STEER_CUT))) return
     // 2. Context rollover / part switch: old segment yields to the new segment.

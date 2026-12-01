@@ -73,6 +73,9 @@ async function createWalRig(t, { prefs = {}, holdFork = false } = {}) {
   let forkSeq = 0
   const repliesBySession = new Map()
   const modelCallsBySession = new Map()
+  // Every user-authored text ever shown to the model, per session: the strongest
+  // possible evidence of whether a stray prompt reached the task's conversation.
+  const seenTextsBySession = new Map()
   const noteReply = (sessionId, reply) => {
     const list = repliesBySession.get(sessionId) ?? []
     list.push(reply)
@@ -87,6 +90,11 @@ async function createWalRig(t, { prefs = {}, holdFork = false } = {}) {
     }
     async *stream(options) {
       modelCallsBySession.set(options.sessionId, (modelCallsBySession.get(options.sessionId) ?? 0) + 1)
+      const seen = seenTextsBySession.get(options.sessionId) ?? []
+      for (const message of options.messages) {
+        if (message.role === 'user') seen.push(textOf(message))
+      }
+      seenTextsBySession.set(options.sessionId, seen)
       const lastUser = options.messages.findLast(m => m.role === 'user' && (m.source?.kind === 'user' || m.source?.role === 'task-report' || m.source?.role === 'request'))
       const lastText = textOf(lastUser ?? options.messages.at(-1))
       if (options.sessionId === 'dm-a' && !options.messages.some(m => m.role === 'tool') && lastText.includes('run slow work')) {
@@ -286,6 +294,7 @@ async function createWalRig(t, { prefs = {}, holdFork = false } = {}) {
     toolGate,
     repliesBySession,
     modelCallsBySession,
+    seenTextsBySession,
     crash,
     restart,
     get rig() { return rig },
@@ -652,4 +661,185 @@ test('WAL: deleting a Bot drops its stranded journal entries', async (t) => {
   const bot = rig.rt.botOf('a')
   rig.rt.forgetBotTasks(bot)
   assert.equal(walFiles(env.home).length, 0, 'deleting a Bot must drop its stranded journal entries')
+})
+
+// Regression: the pre-step guard must strip captured strays from the step the task
+// actually runs. DSH's pre-step continuation closes over the original claimed array,
+// so only an in-place splice keeps the stray out of the task's conversation — a
+// reassigned `payload.messages` leaves it in the step AND forwards it to the
+// foreground, answering one user prompt in two conversations at once.
+test('WAL: a stray captured at pre-step never enters the task session or its model context', async (t) => {
+  const env = await createWalRig(t)
+  const rig = env.rig
+  const dmA = rig.agents.get('dm-a')
+
+  dmA.followup(userPrompt('Please run slow work'))
+  await env.toolStarted.promise
+  const moved = await rig.rt.moveForegroundToBackground({ botId: 'a', expectedSessionId: 'dm-a' })
+  const fgSid = moved.sessionId
+
+  // Journal writes fail at insert time, so the stray stays in the task inbox and is
+  // claimed by the running turn; they heal before the claim, so the pre-step guard
+  // captures it through the ordinary transfer path.
+  const walPath = join(env.home, 'transfer-wal')
+  rmSync(walPath, { recursive: true, force: true })
+  writeFileSync(walPath, 'blocked', 'utf8')
+  const prompt = userPrompt('Stray stripped in place', 'rpc-wal-inplace-1')
+  dmA.steer(prompt)
+  assert.equal(dmA.inbox.nextStep.some(item => item.id === prompt.id), true)
+  rmSync(walPath, { force: true })
+
+  env.toolGate.resolve()
+  await settle(
+    () => (env.repliesBySession.get(fgSid) ?? []).some(r => r.includes('Stray stripped in place')),
+    6000,
+    'the captured stray must be delivered onto the foreground exactly once',
+  )
+  assert.equal(
+    (env.repliesBySession.get(fgSid) ?? []).filter(r => r.includes('Stray stripped in place')).length,
+    1,
+    'the stray must reach the foreground exactly once',
+  )
+  assert.equal(
+    dmA.session.snapshotEvents().some(ev => ev.type === 'user/message'
+      && (ev.data?.source?.rpcId === 'rpc-wal-inplace-1' || ev.data?.id === prompt.id)),
+    false,
+    'the stray must never land in the task session log',
+  )
+  assert.equal(
+    (env.seenTextsBySession.get('dm-a') ?? []).some(text => text.includes('Stray stripped in place')),
+    false,
+    'the task model must never see the stray text',
+  )
+  assert.equal(
+    (env.repliesBySession.get('dm-a') ?? []).some(r => r.includes('Stray stripped in place')),
+    false,
+    'the background task must never answer the stray',
+  )
+})
+
+// Regression: a mixed claim batch (stray kind:user prompt + legitimate task relay)
+// while journal writes fail must never lose the legitimate input — it runs in the
+// same step, because the stray alone is parked back into the durable inbox.
+test('WAL: a failed journal write in a mixed claim batch never loses the legitimate relay', async (t) => {
+  const env = await createWalRig(t)
+  const rig = env.rig
+  const dmA = rig.agents.get('dm-a')
+
+  dmA.followup(userPrompt('Please run slow work'))
+  await env.toolStarted.promise
+  const moved = await rig.rt.moveForegroundToBackground({ botId: 'a', expectedSessionId: 'dm-a' })
+  const fgSid = moved.sessionId
+
+  const walPath = join(env.home, 'transfer-wal')
+  rmSync(walPath, { recursive: true, force: true })
+  writeFileSync(walPath, 'blocked', 'utf8')
+  const stray = userPrompt('Mixed batch stray', 'rpc-wal-mixed-1')
+  dmA.steer(stray)
+  const relay = createUserMessage({
+    content: [{ type: 'text', text: 'Legitimate relayed follow-up' }],
+    source: { kind: 'bot', form: 'relay', role: 'task-followup', exchangeId: 'ex-mixed-1' },
+  })
+  dmA.steer(relay)
+  assert.equal(dmA.inbox.nextStep.some(item => item.id === stray.id), true)
+  assert.equal(dmA.inbox.nextStep.some(item => item.id === relay.id), true)
+
+  env.toolGate.resolve()
+  // Journal writes keep failing through the claim: the stray is parked back into the
+  // durable inbox, but the legitimate relay runs in the very same step.
+  await settle(
+    () => (env.seenTextsBySession.get('dm-a') ?? []).some(text => text.includes('Legitimate relayed follow-up')),
+    6000,
+    'the legitimate relay must reach the task model in the same turn',
+  )
+  assert.equal(
+    dmA.session.snapshotEvents().some(ev => ev.type === 'user/message' && ev.data?.source?.exchangeId === 'ex-mixed-1'),
+    true,
+    'the legitimate relay must land in the task session log',
+  )
+  assert.equal(
+    (env.seenTextsBySession.get('dm-a') ?? []).some(text => text.includes('Mixed batch stray')),
+    false,
+    'the stray must never reach the task model',
+  )
+  assert.equal(
+    dmA.session.snapshotEvents().some(ev => ev.type === 'user/message' && ev.data?.source?.rpcId === 'rpc-wal-mixed-1'),
+    false,
+    'the stray must never land in the task session log',
+  )
+
+  // Writes recover: the input rescue captures the parked stray onto the foreground,
+  // and the task settles from its real completed turn instead of hanging active.
+  rmSync(walPath, { force: true })
+  await rig.rt.reconcileTasksAfterRestart()
+  await settle(
+    () => (env.repliesBySession.get(fgSid) ?? []).some(r => r.includes('Mixed batch stray')),
+    6000,
+    'the parked stray must be rescued onto the foreground once writes recover',
+  )
+  await settle(() => dmA.status === 'idle', 4000)
+  await realDelay(150)
+  assert.equal(
+    [...dmA.inbox.nextStep, ...dmA.inbox.nextTurn].some(item => item.id === stray.id || item.id === relay.id),
+    false,
+    'neither input may be left behind in the task inbox',
+  )
+})
+
+// Regression: a mid-turn claim that is nothing but unjournalable strays refuses the
+// step (the turn ends blocked), and once journal writes recover the input rescue
+// drains the parked copy AND re-drives the interrupted task with a continue-role
+// follow-up — a refused step must never stall a task mid-work forever.
+test('WAL: a mid-turn refuse re-drives the blocked task once the rescue drains the stray', async (t) => {
+  const env = await createWalRig(t)
+  const rig = env.rig
+  const dmA = rig.agents.get('dm-a')
+
+  dmA.followup(userPrompt('Please run slow work'))
+  await env.toolStarted.promise
+  const moved = await rig.rt.moveForegroundToBackground({ botId: 'a', expectedSessionId: 'dm-a' })
+  const fgSid = moved.sessionId
+
+  const walPath = join(env.home, 'transfer-wal')
+  rmSync(walPath, { recursive: true, force: true })
+  writeFileSync(walPath, 'blocked', 'utf8')
+  const prompt = userPrompt('Blocked mid-turn stray', 'rpc-wal-redrive-1')
+  dmA.steer(prompt)
+
+  env.toolGate.resolve()
+  await settle(() => dmA.status === 'idle', 5000, 'the refused step ends the turn as blocked and the driver goes idle')
+  const blockedEnd = dmA.session.snapshotEvents().findLast(ev => ev.type === 'turn/end')
+  assert.equal(blockedEnd?.data?.reason?.kind, 'blocked', 'the stray-only mid-turn claim must be refused, not consumed')
+  assert.equal(
+    (env.seenTextsBySession.get('dm-a') ?? []).some(text => text.includes('Blocked mid-turn stray')),
+    false,
+    'the stray must never reach the task model',
+  )
+
+  // Writes recover: the rescue captures the stray onto the foreground and re-drives
+  // the interrupted task; the continue-role follow-up restarts its work honestly.
+  rmSync(walPath, { force: true })
+  await rig.rt.reconcileTasksAfterRestart()
+  await settle(
+    () => (env.repliesBySession.get(fgSid) ?? []).some(r => r.includes('Blocked mid-turn stray')),
+    6000,
+    'the parked stray must be rescued onto the foreground once writes recover',
+  )
+  await settle(
+    () => dmA.session.snapshotEvents().some(ev => ev.type === 'user/message' && ev.data?.source?.role === 'continue'),
+    6000,
+    'the blocked task must be re-driven with a continue-role follow-up',
+  )
+  await settle(
+    () => dmA.session.snapshotEvents().filter(ev => ev.type === 'turn/end')
+      .some(ev => ev.data?.reason?.kind === 'completed'),
+    6000,
+    'the re-driven task must finish a real turn instead of stalling forever',
+  )
+  await settle(() => dmA.status === 'idle', 4000)
+  assert.equal(
+    (env.seenTextsBySession.get('dm-a') ?? []).some(text => text.includes('Blocked mid-turn stray')),
+    false,
+    'the stray must never reach the task model, before or after the re-drive',
+  )
 })
