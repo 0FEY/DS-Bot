@@ -6,7 +6,6 @@ import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { flushBeforeQuit, LOG_BUFFER_LIMIT, LogFile, logNames, redactor } from '../src/logs.mjs'
 
@@ -16,7 +15,7 @@ const folder = (t) => {
   return dir
 }
 const at = () => new Date('2026-10-28T08:00:00.000Z')
-const logsModulePath = fileURLToPath(new URL('../src/logs.mjs', import.meta.url))
+const logsModuleUrl = new URL('../src/logs.mjs', import.meta.url).href
 const within = async (promise, ms, label) => {
   let timer
   try {
@@ -447,7 +446,7 @@ test('no process exit listener leaks across repeated open/write/close and tail c
 test('process exit flushes unflushed lines synchronously and unref timer does not keep Node alive', (t) => {
   const dir = folder(t)
   const script = `
-    import { LogFile } from ${JSON.stringify(logsModulePath)};
+    import { LogFile } from ${JSON.stringify(logsModuleUrl)};
     const log = new LogFile({ dir: ${JSON.stringify(dir)}, flushIntervalMs: 60000 });
     log.write('main', 'survives-exit\\n');
     log.write('engine', 'survives-partial');
@@ -468,7 +467,7 @@ test('process exit flushes unflushed lines synchronously and unref timer does no
 test('writes from a later process exit listener flush synchronously', (t) => {
   const dir = folder(t)
   const script = `
-    import { LogFile } from ${JSON.stringify(logsModulePath)};
+    import { LogFile } from ${JSON.stringify(logsModuleUrl)};
     const log = new LogFile({ dir: ${JSON.stringify(dir)}, flushIntervalMs: 60000 });
     log.write('main', 'before-exit\\n');
     process.on('exit', () => {
@@ -490,7 +489,7 @@ test('writes from a later process exit listener flush synchronously', (t) => {
 test('a line written from process exit after a fully drained async flush still reaches disk', (t) => {
   const dir = folder(t)
   const script = `
-    import { LogFile } from ${JSON.stringify(logsModulePath)};
+    import { LogFile } from ${JSON.stringify(logsModuleUrl)};
     const log = new LogFile({ dir: ${JSON.stringify(dir)}, flushIntervalMs: 60000 });
     log.write('main', 'drained-before-exit\\n');
     await log.flushAsync();
@@ -1077,7 +1076,7 @@ test('process exit during an unresolved in-flight write flushes remaining in-fli
     const script = `
       import fsp from 'node:fs/promises';
       import { syncBuiltinESMExports } from 'node:module';
-      import { LogFile } from ${JSON.stringify(logsModulePath)};
+      import { LogFile } from ${JSON.stringify(logsModuleUrl)};
 
       const realOpen = fsp.open;
       let writeStarted;

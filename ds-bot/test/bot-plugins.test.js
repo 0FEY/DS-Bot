@@ -144,7 +144,7 @@ test('resolveMcpPresetCommand falls back from npx to bundled or system pnpm', ()
 
   const withBundledPnpm = resolveMcpPresetCommand(
     { transport: 'stdio', packageSpec: '@playwright/mcp@latest', args: [] },
-    { probe: bin => bin === '/opt/app/pnpm', pnpmPath: '/opt/app/pnpm', env: { PATH: '/usr/bin:/bin' }, extraPathDirs: [] },
+    { probe: bin => bin === '/opt/app/pnpm', pnpmPath: '/opt/app/pnpm', env: { PATH: '/usr/bin:/bin' }, platform: 'linux', extraPathDirs: [] },
   )
   // Every runner shape carries the augmented child PATH since #2406; with no extra
   // dirs it is exactly the parent's PATH.
@@ -1092,6 +1092,7 @@ test('resolveMcpPresetCommand uses desktop bundled packageManager when npx/pnpm 
       pnpmPath: undefined,
       packageManager: pm,
       env: { PATH: '/usr/bin:/bin' },
+      platform: 'linux',
       extraPathDirs: [],
     },
   )
