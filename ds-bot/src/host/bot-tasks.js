@@ -1733,9 +1733,11 @@ export function install(rt) {
       emitTaskEvent('task.resumed', bot, task, { approvalId: data.id, outcome: data.outcome })
     }
   })
+  let offWorkSettled
   ctx.effect?.(() => () => {
     disposed = true
     offApproval?.()
+    offWorkSettled?.()
     if (reconcileRetryTimer !== undefined) {
       clearTimeout(reconcileRetryTimer)
       reconcileRetryTimer = undefined
@@ -3815,7 +3817,7 @@ export function install(rt) {
   })
   rt.onSessionReleased?.(forgetTaskSession)
 
-  const offWorkSettled = rt.onWorkSettled?.(({ work, outcome, summary, error } = {}) => {
+  offWorkSettled = rt.onWorkSettled?.(({ work, outcome, summary, error } = {}) => {
     const workId = work?.workId
     if (typeof workId !== 'string' || workId === '') return
     let matched
@@ -3842,7 +3844,6 @@ export function install(rt) {
       }).catch(err => rt.warn('ds-bot: syncing settled task %s failed: %s', task.id, err))
     })
   })
-  if (typeof offWorkSettled === 'function') ctx.effect?.(() => offWorkSettled, 'ds-bot: bot-tasks work-settled sync')
 
   async function handleTurnEnd(bot, task, reason, failure, said) {
     if (!isActiveTask(task) || settling.has(task.id)) return

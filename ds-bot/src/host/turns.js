@@ -719,29 +719,35 @@ export function install(rt) {
     }
     if (event.type !== 'activity' && event.type !== 'status') return
     const text = String(event.text ?? '').replace(/^\s*▸\s*/, '').trim()
-    const doing = localActivityOf(text)
-    // Count every local CLI tool activity (including failed or team tool calls) so
-    // transient-retry side-effect detection never mistakes a tool-using turn for clean.
-    if (event.type === 'activity' && doing !== undefined) {
-      entry.toolCount = (entry.toolCount ?? 0) + 1
+    if (event.team === true) {
+      if (event.type === 'activity' && text !== '') entry.localSideEffectTools = (entry.localSideEffectTools ?? 0) + 1
+      return
     }
-    if (event.team === true) return
-    if (event.team !== false && localTeamCall(text)) return
+    if (event.team !== false && localTeamCall(text)) {
+      if (event.type === 'activity' && text !== '') entry.localSideEffectTools = (entry.localSideEffectTools ?? 0) + 1
+      return
+    }
+    const doing = localActivityOf(text)
     if (doing === undefined) return
     entry.localDoing = event.waiting === true ? { ...doing, waiting: true } : doing
     showCall(id, entry)
-    if (event.type === 'activity' && event.failed !== true) {
-      entry.workToolCount = (entry.workToolCount ?? 0) + 1
-      const activeWork = rt.workOf?.(entry.info)
-      if (activeWork !== undefined && rt.ownsWork?.(rt.selfOf(id), activeWork)) rt.markWorkWorked?.(activeWork)
-      const taskWork = rt.taskBySession?.(id)?.task?.workId
-      if (taskWork !== undefined) rt.markWorkWorked?.(taskWork)
-      if (rt.groupOwners.has(id)) {
-        rt.workRoomTurn?.(id, doing.tool)
-        rt.markRoomReportsWorked?.(rt.groupOwners.get(id).roomId, rt.selfOf(id))
+    if (event.type === 'activity') {
+      if (event.failed !== true) {
+        entry.toolCount = (entry.toolCount ?? 0) + 1
+        entry.workToolCount = (entry.workToolCount ?? 0) + 1
+        const activeWork = rt.workOf?.(entry.info)
+        if (activeWork !== undefined && rt.ownsWork?.(rt.selfOf(id), activeWork)) rt.markWorkWorked?.(activeWork)
+        const taskWork = rt.taskBySession?.(id)?.task?.workId
+        if (taskWork !== undefined) rt.markWorkWorked?.(taskWork)
+        if (rt.groupOwners.has(id)) {
+          rt.workRoomTurn?.(id, doing.tool)
+          rt.markRoomReportsWorked?.(rt.groupOwners.get(id).roomId, rt.selfOf(id))
+        }
+        const taskOwner = rt.taskOwners?.get(id)
+        if (taskOwner?.roomId !== undefined) rt.markRoomReportsWorked?.(taskOwner.roomId, taskOwner.botId)
+      } else {
+        entry.localSideEffectTools = (entry.localSideEffectTools ?? 0) + 1
       }
-      const taskOwner = rt.taskOwners?.get(id)
-      if (taskOwner?.roomId !== undefined) rt.markRoomReportsWorked?.(taskOwner.roomId, taskOwner.botId)
     }
   }
 
@@ -1351,6 +1357,7 @@ export function install(rt) {
         entry.step = undefined
         entry.info = undefined
         entry.toolCount = 0
+        entry.localSideEffectTools = 0
         entry.workToolCount = 0
         entry.uiToolCount = 0
         entry.localDoing = undefined
@@ -1389,6 +1396,7 @@ export function install(rt) {
           entry.joined = carry.joined ?? []
           entry.later = carry.later ?? []
           entry.toolCount = carry.toolCount ?? 0
+          entry.localSideEffectTools = carry.localSideEffectTools ?? 0
           entry.workToolCount = carry.workToolCount ?? 0
           entry.uiToolCount = carry.uiToolCount ?? 0
           entry.opened = true
@@ -1703,7 +1711,7 @@ export function install(rt) {
         const steerCut = cut !== undefined && event.data?.reason?.kind === 'aborted'
           && event.data.reason.reason?.kind === 'hook' && event.data.reason.reason.reason === STEER_CUT
         if (steerCut) {
-          entry.carry = { info: entry.info, joined: entry.joined ?? [], later: entry.later ?? [], texts: entry.texts.slice(0, cut.texts), shown: entry.shown, answers: entry.answers, toolCount: entry.toolCount ?? 0, workToolCount: entry.workToolCount ?? 0, uiToolCount: entry.uiToolCount ?? 0, userInput: true }
+          entry.carry = { info: entry.info, joined: entry.joined ?? [], later: entry.later ?? [], texts: entry.texts.slice(0, cut.texts), shown: entry.shown, answers: entry.answers, toolCount: entry.toolCount ?? 0, localSideEffectTools: entry.localSideEffectTools ?? 0, workToolCount: entry.workToolCount ?? 0, uiToolCount: entry.uiToolCount ?? 0, userInput: true }
         }
         const info = entry.info
         const joined = entry.joined ?? []
@@ -1717,6 +1725,7 @@ export function install(rt) {
         const localRoom = entry.local === true && speaksInGroup(id, info)
         const usage = entry.usage
         const toolCount = entry.toolCount ?? 0
+        const localSideEffectTools = entry.localSideEffectTools ?? 0
         const workToolCount = entry.workToolCount ?? 0
         const uiToolCount = entry.uiToolCount ?? 0
         const suppressedSubagent = entry.suppressedSubagent === true
@@ -1734,6 +1743,7 @@ export function install(rt) {
         entry.localProgress = undefined
         entry.step = undefined
         entry.toolCount = 0
+        entry.localSideEffectTools = 0
         entry.workToolCount = 0
         entry.uiToolCount = 0
         entry.suppressedSubagent = false
@@ -1940,7 +1950,7 @@ export function install(rt) {
             ...(cancelCause !== undefined ? { cancelCause } : {}),
             ...(failure !== undefined ? { failure } : {}),
             text: replyText(),
-            toolCount,
+            toolCount: toolCount + localSideEffectTools,
             workToolCount,
             uiToolCount,
             info,
