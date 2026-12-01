@@ -19,6 +19,7 @@ import {
 import { CONTENT_HASH_LIMITS, hashPluginTree, isOversizedHashError, localPluginDirOf } from './content-hash.js'
 import { consentFingerprint, evaluateConsent } from './consent.js'
 import { envNullificationOverlay, sanitizePluginEnv } from './env.js'
+import { refreshUserPathDirs, transportPathEnv, userPathDirs } from './user-path.js'
 import { createKillListStore } from './kill-list.js'
 import { normalizeExecutionWithImplied, tryNormalizeExecution } from './tiers.js'
 import { defaultRegistryUrl } from './registry-url.js'
@@ -160,6 +161,9 @@ function extractSecretRefs(map, prefix) {
 
 export function install(rt) {
   const { ctx, state } = rt
+  // No eager login-shell probe here (review round 1): warming it at install() would
+  // spawn two child shells on every startup even when no stdio MCP plugin exists.
+  // The probe is deferred to the first stdio MCP config resolution, which awaits it.
   const pluginStore = () => {
     if (!state.plugins || typeof state.plugins !== 'object' || Array.isArray(state.plugins)) {
       state.plugins = { slots: {}, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} }
@@ -180,7 +184,13 @@ export function install(rt) {
     fetchImpl: rt.config.pluginFetch ?? globalThis.fetch,
     dnsLookup: rt.config.pluginDnsLookup,
     allowHttp: rt.config.allowHttpPluginRegistry === true,
+    // Read-only windows share the team's data directory: only the current state.lock
+    // owner may replace the shared catalog cache. `teamWriteAccess` re-checks real
+    // lock ownership instead of trusting a stale read-only flag.
+    writable: () => rt.teamWriteAccess?.() !== undefined,
   })
+  const hydrateCatalog = () => catalogManager.hydrate({ sources: pluginStore().sources })
+  const peekCatalog = () => catalogManager.peek({ sources: pluginStore().sources })
 
   // Kill-list circuit breaker: local, offline-first cache fed by the kill lists
   // embedded in registry documents. Evaluation never touches the network and never
@@ -346,7 +356,47 @@ export function install(rt) {
     }
   }
 
-  function resolveMcpRuntimeConfig(pluginId, mcp) {
+  // Issue #2406: before any stdio MCP launch config is computed, the login-shell
+  // PATH probe must have settled — its entries feed the augmented child PATH, which
+  // is part of the mount config hash. Resolving before it settles would hash a
+  // half-built PATH and remount every MCP plugin a second time once it lands.
+  // The probe is one-shot and never throws. It runs only for stdio plugins — a
+  // streamable-http transport never spawns a shell, so it must not pay for (or be
+  // delayed by) shell probes either (review round 1).
+  // When a custom `mcpLoginShellProbe` is injected on `rt.config`, cache its result
+  // per runtime instance and feed the resolved dirs into `resolveMcpPresetCommand`
+  // so they actually enter `env.PATH` and `configHash` without polluting global state.
+  let customLoginPathDirs = null
+  let customLoginPathInflight = null
+
+  async function ensureCustomLoginPathDirs(probe) {
+    if (customLoginPathDirs !== null) return customLoginPathDirs
+    customLoginPathInflight ??= refreshUserPathDirs({ probe })
+      .then(dirs => (Array.isArray(dirs) ? dirs : []))
+      .catch(() => [])
+      .then((dirs) => {
+        customLoginPathDirs = dirs
+        return dirs
+      })
+      .finally(() => { customLoginPathInflight = null })
+    return customLoginPathInflight
+  }
+
+  async function resolveMcpRuntimeConfigReady(pluginId, mcp) {
+    let extraPathDirs
+    if (mcp?.transport !== 'streamable-http') {
+      const probe = typeof rt.config.mcpLoginShellProbe === 'function' ? rt.config.mcpLoginShellProbe : undefined
+      if (probe) {
+        const loginDirs = await ensureCustomLoginPathDirs(probe)
+        extraPathDirs = userPathDirs({ loginDirs })
+      } else {
+        await refreshUserPathDirs().catch(() => {})
+      }
+    }
+    return resolveMcpRuntimeConfig(pluginId, mcp, { extraPathDirs })
+  }
+
+  function resolveMcpRuntimeConfig(pluginId, mcp, { extraPathDirs } = {}) {
     const serverName = mcpServerNameOf(pluginId)
     const secretOf = name => rt.secretValue?.(name)
     if (mcp.transport === 'streamable-http') {
@@ -363,9 +413,12 @@ export function install(rt) {
       })
       return { transport: 'streamable-http', serverName, url, headers, failOnStartupError: true }
     }
+    const effectiveExtraPathDirs = extraPathDirs
+      ?? (customLoginPathDirs !== null ? userPathDirs({ loginDirs: customLoginPathDirs }) : undefined)
     const { command, args, env: runnerEnv } = resolveMcpPresetCommand(mcp, {
       probe: rt.config.mcpCommandProbe,
       ...(rt.config.mcpPackageManager !== undefined ? { packageManager: rt.config.mcpPackageManager } : {}),
+      ...(effectiveExtraPathDirs !== undefined ? { extraPathDirs: effectiveExtraPathDirs } : {}),
     })
     const expandedArgs = args.map(arg => expandSecretValue(String(arg), secretOf))
     // The package-manager runner env is host-level ambient configuration and passes
@@ -382,10 +435,10 @@ export function install(rt) {
     // absent; see env.js for the exact boundary), then the allowlisted runner env,
     // then the manifest's own declared entries verbatim on top: a deliberate user
     // declaration can still consciously re-enable one of these variables.
-    const env = {
+    const env = transportPathEnv({
       ...envNullificationOverlay(),
       ...sanitizePluginEnv(runnerEnv ?? {}, declaredEnv),
-    }
+    })
     return { transport: 'stdio', serverName, command, args: expandedArgs, env, failOnStartupError: true }
   }
 
@@ -522,7 +575,7 @@ export function install(rt) {
     await rt.loadSecrets?.()
     const mcpPlugin = await loadMcpPlugin()
     const rawMcp = entry.install?.mcp ?? entry.mcp
-    const config = resolveMcpRuntimeConfig(entry.id, rawMcp)
+    const config = await resolveMcpRuntimeConfigReady(entry.id, rawMcp)
     const configHash = fingerprint(config)
     if (stopped || isReadOnly()) return null
     const fiber = ctx.plugin(mcpPlugin, config)
@@ -635,7 +688,7 @@ export function install(rt) {
   // `assertNotKilled` and `listPlugins`, applying any embedded kill lists immediately
   // so mutation entrypoints never evaluate consent or kill gates against stale state.
   async function loadCatalogFresh() {
-    const snapshot = await catalogManager.load({ sources: pluginStore().sources }).catch(() => catalogManager.hydrate())
+    const snapshot = await catalogManager.load({ sources: pluginStore().sources }).catch(() => hydrateCatalog())
     await killListStore.load()
     if (snapshot) await applyCatalogKillLists(snapshot)
     return snapshot
@@ -792,7 +845,7 @@ export function install(rt) {
       if (typeof pkg !== 'string' || !pkg) return
       add(`dsh:${pkg}`)
       for (const nativeId of nativeIdsForPackage(pkg)) addNativeAndAlias(nativeId)
-      for (const key of consentKeysForBundle(pkg, catalogManager.peek().entries)) add(key)
+      for (const key of consentKeysForBundle(pkg, peekCatalog().entries)) add(key)
     }
     for (const id of seedIds) {
       if (typeof id !== 'string' || !id) continue
@@ -835,7 +888,7 @@ export function install(rt) {
     await killListStore.load()
     const snapshot = await catalogManager.load({ sources: pluginStore().sources }).catch(() => null)
     if (snapshot) await applyCatalogKillLists(snapshot)
-    else await applyCatalogKillLists(catalogManager.peek())
+    else await applyCatalogKillLists(peekCatalog())
     for (const id of expandKillIds(ids, { packageName })) {
       const hit = killListStore.evaluate({ id, version, contentHash })
       if (hit) {
@@ -1025,7 +1078,7 @@ function oversizedConsentMessage(hashError) {
     }
   }
 
-  function findCatalogEntry(id, catalogEntries = catalogManager.peek().entries) {
+  function findCatalogEntry(id, catalogEntries = peekCatalog().entries) {
     return catalogEntries.find(e => e.id === id)
   }
 
@@ -1037,7 +1090,7 @@ function oversizedConsentMessage(hashError) {
     return own(pluginStore().snapshots, id)
   }
 
-  function findKnownEntry(id, catalogEntries = catalogManager.peek().entries) {
+  function findKnownEntry(id, catalogEntries = peekCatalog().entries) {
     return findCustomEntry(id) ?? findCatalogEntry(id, catalogEntries) ?? findSnapshotEntry(id)
   }
 
@@ -1115,7 +1168,7 @@ function oversizedConsentMessage(hashError) {
     if (entry?.kind === 'mcp') {
       try {
         await rt.loadSecrets?.()
-        const configHash = fingerprint(resolveMcpRuntimeConfig(entry.id, entry.install?.mcp ?? entry.mcp))
+        const configHash = fingerprint(await resolveMcpRuntimeConfigReady(entry.id, entry.install?.mcp ?? entry.mcp))
         return { kind: 'mcp', entry, configHash }
       } catch {
         return { kind: 'mcp', entry, configHash: null }
@@ -1165,7 +1218,7 @@ function oversizedConsentMessage(hashError) {
     const mountKey = `slot:${slot}`
     const targetId = desiredSlotTarget(slot)
     const fallbackId = slotDefaults.get(slot) ?? null
-    const catalogEntries = catalogManager.peek().entries
+    const catalogEntries = peekCatalog().entries
 
     const current = activeMounts.get(mountKey)
     const currentStatus = runtimeStatus.get(mountKey)
@@ -1425,7 +1478,7 @@ function oversizedConsentMessage(hashError) {
   async function reconcileGeneralPluginsInner() {
     if (stopped || isReadOnly()) return
     const store = pluginStore()
-    const catalogEntries = catalogManager.peek().entries
+    const catalogEntries = peekCatalog().entries
     const desiredActive = new Set()
 
     for (const [id, enabled] of Object.entries(store.enabled)) {
@@ -1449,7 +1502,7 @@ function oversizedConsentMessage(hashError) {
         if (existing) {
           try {
             await rt.loadSecrets?.()
-            const nextHash = fingerprint(resolveMcpRuntimeConfig(entry.id, entry.install?.mcp ?? entry.mcp))
+            const nextHash = fingerprint(await resolveMcpRuntimeConfigReady(entry.id, entry.install?.mcp ?? entry.mcp))
             needRemount = nextHash !== existing.configHash
           } catch {
             needRemount = true
@@ -1597,7 +1650,7 @@ function oversizedConsentMessage(hashError) {
   // installed/desired/active plugin. Used by `buildPluginsView` to detect when a
   // refreshed catalog changed launch args, capabilities, tier, replaces, or secret
   // references without hashing any disk trees on routine list requests.
-  function installedCatalogInputsSignature(catalogEntries = catalogManager.peek().entries) {
+  function installedCatalogInputsSignature(catalogEntries = peekCatalog().entries) {
     const store = pluginStore()
     const ids = new Set([
       ...Object.values(store.slots).filter(Boolean),
@@ -1645,7 +1698,7 @@ function oversizedConsentMessage(hashError) {
     const pm = pluginManager()
     if (!pm || typeof pm.setBundleEnabled !== 'function') return
     await killListStore.load()
-    const catalogEntries = catalogManager.peek().entries
+    const catalogEntries = peekCatalog().entries
     const store = pluginStore()
     for (const bundle of cachedBundles.values()) {
       if (!bundle?.name || isSystemBundle(bundle, catalogEntries)) continue
@@ -1817,13 +1870,13 @@ function oversizedConsentMessage(hashError) {
         await unmountAll()
         return
       }
-      const [, snapshot] = await Promise.all([refreshBundles(), catalogManager.hydrate(), killListStore.load()])
+      const [, snapshot] = await Promise.all([refreshBundles(), hydrateCatalog(), killListStore.load()])
       // Kill state lands before any activation gate evaluates, inside the same pass —
       // record both the kill-list generation and the installed catalog-inputs signature
       // so later view reads know whether newer kills or catalog changes need reconcile.
       await applyCatalogKillLists(snapshot)
       const reconciledKillGen = killListGeneration
-      lastReconciledCatalogInputsSig = installedCatalogInputsSignature(catalogManager.peek().entries)
+      lastReconciledCatalogInputsSig = installedCatalogInputsSignature(peekCatalog().entries)
       const slots = new Set([...slotDefaults.keys(), ...Object.keys(pluginStore().slots)])
       for (const slot of slots) await reconcileSlotInner(slot)
       await reconcileGeneralPluginsInner()
@@ -1852,7 +1905,7 @@ function oversizedConsentMessage(hashError) {
     const prefixes = new Set()
     const exact = new Set()
     const scopedDenied = new Set()
-    const catalogEntries = catalogManager.peek().entries
+    const catalogEntries = peekCatalog().entries
     const activeBrowserMount = activeMounts.get('slot:browser')
     const activeBrowserId = activeBrowserMount?.slotTargetId ?? 'builtin:readonly'
 
@@ -1939,7 +1992,7 @@ function oversizedConsentMessage(hashError) {
     return { controlsPane: false, windowMode: 'external' }
   }
 
-  function resolveActiveBrowserMeta(activeId, catalogEntries = catalogManager.peek().entries) {
+  function resolveActiveBrowserMeta(activeId, catalogEntries = peekCatalog().entries) {
     const id = activeId ?? 'builtin:readonly'
     const mount = activeMounts.get('slot:browser')
     const mountedDesc = mount?.slotTargetId === id ? mount.descriptor : null
@@ -2369,7 +2422,7 @@ function oversizedConsentMessage(hashError) {
     const store = pluginStore()
     let installedCount = builtinPlugins.size + nativePlugins.size
     for (const bundle of cachedBundles.values()) {
-      if (!isSystemBundle(bundle, catalogManager.peek().entries) && isBundleAvailable(bundle)) {
+      if (!isSystemBundle(bundle, peekCatalog().entries) && isBundleAvailable(bundle)) {
         installedCount += 1
       }
     }
@@ -2510,7 +2563,7 @@ function oversizedConsentMessage(hashError) {
     await loadCatalogFresh()
     const pm = pluginManager()
     const store = pluginStore()
-    const catalogEntries = catalogManager.peek().entries
+    const catalogEntries = peekCatalog().entries
     const customEntry = id ? findCustomEntry(id) : null
     const existingEntry = customEntry ?? (id ? (findCatalogEntry(id, catalogEntries) ?? findSnapshotEntry(id)) : null)
 
@@ -2647,11 +2700,11 @@ function oversizedConsentMessage(hashError) {
             if (enableRes?.application === 'applied' || enableRes?.application === 'overridden') {
               enabledByUsBundles.add(actualPkg)
               if (gate) recordConsentBaseline(activeTargetId, gate.fingerprint, gate.consentState)
-              clearBlockedStatusForKeys([activeTargetId, ...consentKeysForBundle(actualPkg, catalogManager.peek().entries)])
+              clearBlockedStatusForKeys([activeTargetId, ...consentKeysForBundle(actualPkg, peekCatalog().entries)])
             } else if (enableRes?.application === 'restart-required') {
               enabledByUsBundles.add(actualPkg)
               if (gate) recordConsentBaseline(activeTargetId, gate.fingerprint, gate.consentState)
-              clearBlockedStatusForKeys([activeTargetId, ...consentKeysForBundle(actualPkg, catalogManager.peek().entries)])
+              clearBlockedStatusForKeys([activeTargetId, ...consentKeysForBundle(actualPkg, peekCatalog().entries)])
               pendingRestartPackages.set(actualPkg, { action: 'enable', reason: enableRes.restartReason ?? 'no-hmr' })
             } else {
               // Enablement refused or cancelled: never let the install silently read
@@ -2754,7 +2807,7 @@ function oversizedConsentMessage(hashError) {
     const targetId = String(id ?? '').trim()
     if (!targetId) throw Object.assign(new Error('Plugin id is required.'), { code: 'bot/invalid' })
     await rt.load()
-    await Promise.all([refreshBundles(), catalogManager.hydrate()])
+    await Promise.all([refreshBundles(), hydrateCatalog()])
     const store = pluginStore()
     const custom = findCustomEntry(targetId)
     const entry = findKnownEntry(targetId)
@@ -2983,8 +3036,8 @@ function oversizedConsentMessage(hashError) {
         // Localized display names (e.g. CJK) have no ASCII slug; allocate a safe unique identifier.
         baseSlug = `custom-${randomUUID().slice(0, 8)}`
       }
-      await catalogManager.hydrate()
-      const catalogEntries = catalogManager.peek().entries
+      await hydrateCatalog()
+      const catalogEntries = peekCatalog().entries
       const isTaken = candidate => own(store.custom, candidate) !== undefined
         || own(store.snapshots, candidate) !== undefined
         || catalogEntries.some(e => e.id === candidate)
@@ -3015,7 +3068,7 @@ function oversizedConsentMessage(hashError) {
       if (!spec) throw Object.assign(new Error('Enter an npm package, GitHub repo, or local path.'), { code: 'bot/invalid' })
       const packageName = String(body.packageName ?? spec).trim()
       const id = `dsh:${packageName}`
-      await catalogManager.hydrate()
+      await hydrateCatalog()
       const catMatch = findCatalogEntry(id)
       const effectiveSlot = rawSlot ?? catMatch?.slot ?? null
       entry = {
@@ -3111,7 +3164,7 @@ function oversizedConsentMessage(hashError) {
     const clearedKeys = [
       targetId,
       ...(directNativeId && directNativeId !== targetId ? [directNativeId] : []),
-      ...(inputs.packageName ? consentKeysForBundle(inputs.packageName, catalogManager.peek().entries) : []),
+      ...(inputs.packageName ? consentKeysForBundle(inputs.packageName, peekCatalog().entries) : []),
     ]
     if (inputs.packageName && !directNativeId) {
       // `buildPluginsView` folds only `findNativeForPackage(pkgName)` under the
