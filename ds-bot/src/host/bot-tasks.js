@@ -5,9 +5,9 @@
 // runs an explicit lifecycle state machine, delivers all messages through `rt.deliver`
 // (capabilities + inflight durability), integrates with handoff works and IM origins,
 // bubbles approvals to the foreground/mobile/IM, and exposes hooks for v0.4.0 events.
-import { randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { createHash, randomBytes } from 'node:crypto'
+import { closeSync, constants, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { HANDOFF_ACK, HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, SOURCE_KIND, STEER_CUT, TASK_FORK_MAX_EVENTS } from './constants.js'
@@ -100,6 +100,335 @@ export function install(rt) {
   // can never clear or unlock a newer transfer of the same input.
   let transferTokenSeq = 0
   const transferOwnerToken = new Map()
+
+  // Write-ahead journal for foreground transfers (#2231). `agent/inbox/inserted` is
+  // synchronous and `agent/pre-step` runs only after the old background task has already
+  // claimed the message, so the transfer can never wait for the asynchronous team write
+  // before the source inbox loses the prompt. Instead every intercepted prompt is
+  // written synchronously and atomically (temp file + fsync + rename) under
+  // `<home>/transfer-wal/` BEFORE its inbox removal, and surviving entries are merged
+  // back into `state.pendingHandoffInputs` on startup so a crash inside the commit
+  // window can never silently drop the user's prompt.
+  const transferWalDir = join(rt.home, 'transfer-wal')
+  const walFileName = (key) => {
+    const digest = createHash('sha256').update(String(key)).digest('hex').slice(0, 24)
+    const readable = String(key).replace(/[^A-Za-z0-9_-]/g, '_').replace(/^_+|_+$/g, '').slice(0, 60)
+    return `${readable === '' ? 'transfer' : readable}-${digest}.json`
+  }
+  // fsyncs a directory FD so a rename or mkdir entry inside it survives a power cut.
+  // File `flush: true` only persists file CONTENTS; without a directory fsync the
+  // journal file's own directory entry can vanish on a POSIX power failure even
+  // though the rename succeeded. Windows cannot open a directory FD for fsync with
+  // plain `fs.openSync` (it lacks FILE_FLAG_BACKUP_SEMANTICS), so directory sync is
+  // skipped there — durability on Windows rests on the flushed file plus the atomic
+  // rename. Virtual/network POSIX mounts (FUSE/SMB) that reject directory fsync with
+  // `EINVAL`/`ENOTSUP`/`ENOSYS`/`EOPNOTSUPP` also degrade gracefully, while real I/O
+  // errors (`EIO`, `ENOSPC`, `EROFS`, `EACCES`, `EPERM`) still fail closed. Exported
+  // on `rt` as `syncTransferWalDir` purely as the test seam.
+  const UNSUPPORTED_DIR_FSYNC_CODES = new Set(['EINVAL', 'ENOTSUP', 'ENOSYS', 'EOPNOTSUPP'])
+  const fsyncDirSync = (dirPath) => {
+    if (process.platform === 'win32') return
+    let fd
+    try {
+      fd = openSync(dirPath, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0))
+    } catch (error) {
+      if (UNSUPPORTED_DIR_FSYNC_CODES.has(error?.code)) return
+      throw error
+    }
+    try {
+      fsyncSync(fd)
+    } catch (error) {
+      if (UNSUPPORTED_DIR_FSYNC_CODES.has(error?.code)) return
+      throw error
+    } finally {
+      closeSync(fd)
+    }
+  }
+  // Writes one transfer record synchronously and atomically, syncing the journal
+  // directory after the rename (and the parent directory once when the journal
+  // directory is first created) so a power cut cannot lose the directory entries.
+  // Returns `undefined` on success (or in a read-only window, where journaling is
+  // skipped entirely) and the caught error when the write failed, so callers can
+  // refuse the inbox removal and keep the prompt durable where it is. A failure
+  // AFTER the rename leaves the committed target file in place — an overwrite must
+  // never destroy a prior committed record — while the temp file is cleaned up
+  // whenever it still exists.
+  let transferWalParentNeedsSync = false
+  const writeTransferWal = (key, record) => {
+    if (rt.readOnly?.() !== undefined) return undefined
+    const syncDir = typeof rt.syncTransferWalDir === 'function' ? rt.syncTransferWalDir : fsyncDirSync
+    const target = join(transferWalDir, walFileName(key))
+    const temp = `${target}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
+    try {
+      if (!existsSync(transferWalDir)) {
+        mkdirSync(transferWalDir, { recursive: true, mode: 0o700 })
+        transferWalParentNeedsSync = true
+      }
+      if (transferWalParentNeedsSync) {
+        syncDir(dirname(transferWalDir))
+        transferWalParentNeedsSync = false
+      }
+      writeFileSync(temp, JSON.stringify(record), { encoding: 'utf8', mode: 0o600, flush: true })
+      renameSync(temp, target)
+      syncDir(transferWalDir)
+      return undefined
+    } catch (error) {
+      try { rmSync(temp, { force: true }) } catch {}
+      return error
+    }
+  }
+  const unlinkTransferWal = (key) => {
+    if (key === undefined || rt.readOnly?.() !== undefined) return
+    try { rmSync(join(transferWalDir, walFileName(key)), { force: true }) } catch {}
+  }
+  // Owners whose deletion has started (`forgetBotTasks` / `stopRoomTasks`) before
+  // `state.json` commits the removal. Unlinking WAL files BEFORE `saveForDelete()`
+  // succeeds would lose prompts if the host crashes while the Bot/group still exists
+  // on disk (#2231). Moreover, an in-flight `rt.save()` whose snapshot was taken
+  // BEFORE `delete state.bots[id]` / `delete state.rooms[id]` can finish and fire
+  // `rt.onSaved` while the owner is already gone in memory yet still present on disk.
+  // Checking the committed `rt.statePath` on disk inside `rt.onSaved` (failing closed
+  // on any read/parse error, with a two-phase save barrier fallback when no `statePath`
+  // exists) guarantees WAL files are only unlinked once the deletion is durably on disk.
+  const pendingDeletedWalBots = new Map()
+  const pendingDeletedWalRooms = new Map()
+  const readCommittedStateForWalCleanup = () => {
+    if (typeof rt.statePath !== 'string' || rt.statePath === '') return null
+    try {
+      const parsed = JSON.parse(readFileSync(rt.statePath, 'utf8'))
+      if (parsed === null || typeof parsed !== 'object') return undefined
+      if (parsed.bots === null || typeof parsed.bots !== 'object') return undefined
+      if (parsed.rooms === null || typeof parsed.rooms !== 'object') return undefined
+      return parsed
+    } catch {
+      return undefined
+    }
+  }
+  const pruneDeletedOwnerTransferWal = () => {
+    if (disposed || rt.readOnly?.() !== undefined) return
+    if (pendingDeletedWalBots.size === 0 && pendingDeletedWalRooms.size === 0) return
+    const candidateBots = []
+    for (const botId of pendingDeletedWalBots.keys()) {
+      if (rt.botOf?.(botId) === undefined) candidateBots.push(botId)
+    }
+    const candidateRooms = []
+    for (const roomId of pendingDeletedWalRooms.keys()) {
+      if (rt.roomOf?.(roomId) === undefined) candidateRooms.push(roomId)
+    }
+    if (candidateBots.length === 0 && candidateRooms.length === 0) return
+    // `null` = no disk statePath configured (in-memory mock: use two-phase save barrier);
+    // `undefined` = disk file unreadable/malformed (fail closed, retry next save).
+    const disk = readCommittedStateForWalCleanup()
+    if (disk === undefined) return
+    const deletedBots = new Set()
+    const deletedRooms = new Set()
+    let needsBarrierSave = false
+    if (disk !== null) {
+      for (const botId of candidateBots) {
+        if (!Object.hasOwn(disk.bots, botId)) deletedBots.add(botId)
+      }
+      for (const roomId of candidateRooms) {
+        if (!Object.hasOwn(disk.rooms, roomId)) deletedRooms.add(roomId)
+      }
+    } else {
+      for (const botId of candidateBots) {
+        if (pendingDeletedWalBots.get(botId) === 'barrier') deletedBots.add(botId)
+        else {
+          pendingDeletedWalBots.set(botId, 'barrier')
+          needsBarrierSave = true
+        }
+      }
+      for (const roomId of candidateRooms) {
+        if (pendingDeletedWalRooms.get(roomId) === 'barrier') deletedRooms.add(roomId)
+        else {
+          pendingDeletedWalRooms.set(roomId, 'barrier')
+          needsBarrierSave = true
+        }
+      }
+    }
+    if (needsBarrierSave) void rt.save().catch(() => {})
+    if (deletedBots.size === 0 && deletedRooms.size === 0) return
+    for (const { key, record } of readTransferWalEntries()) {
+      if ((record.botId !== undefined && deletedBots.has(record.botId))
+        || (record.roomId !== undefined && deletedRooms.has(record.roomId))) {
+        unlinkTransferWal(key)
+      }
+    }
+    for (const botId of deletedBots) pendingDeletedWalBots.delete(botId)
+    for (const roomId of deletedRooms) pendingDeletedWalRooms.delete(roomId)
+    if (Array.isArray(state.pendingHandoffInputs)) {
+      const kept = []
+      for (const entry of state.pendingHandoffInputs) {
+        if ((entry?.botId !== undefined && deletedBots.has(entry.botId))
+          || (entry?.roomId !== undefined && deletedRooms.has(entry.roomId))) {
+          const key = transferKey(entry)
+          transferOwnerToken.delete(key)
+          inFlightTransferIds.delete(key)
+        } else {
+          kept.push(entry)
+        }
+      }
+      if (kept.length !== state.pendingHandoffInputs.length) {
+        if (kept.length === 0) delete state.pendingHandoffInputs
+        else state.pendingHandoffInputs = kept
+        void rt.save().catch(() => {})
+      }
+    }
+  }
+  const offSavedWalCleanup = rt.onSaved?.(() => pruneDeletedOwnerTransferWal())
+  // Strictly monotonic transfer sequence counter. `seq` — not the wall clock — decides
+  // crash replay order, because same-millisecond captures and arbitrary `readdirSync`
+  // enumeration order cannot be told apart otherwise (#2231). The counter initializes
+  // lazily above the maximum `seq` already present in the team journal AND in durable
+  // journal files, so it stays strictly monotonic across host restarts even when a
+  // crash struck before `state.json` committed. Gaps (failed captures, cleared
+  // transfers) are fine; only ascending order matters.
+  let transferSeqBase
+  const scanTransferSeqBase = () => {
+    let max = 0
+    if (Array.isArray(state.pendingHandoffInputs)) {
+      for (const entry of state.pendingHandoffInputs) {
+        if (Number.isSafeInteger(entry?.seq) && entry.seq > max) max = entry.seq
+      }
+    }
+    for (const { record } of readTransferWalEntries()) {
+      if (Number.isSafeInteger(record?.seq) && record.seq > max) max = record.seq
+    }
+    return max
+  }
+  const nextTransferSeq = () => {
+    if (transferSeqBase === undefined) transferSeqBase = scanTransferSeqBase()
+    transferSeqBase += 1
+    return transferSeqBase
+  }
+  // Reads every surviving journal entry, tolerating files written by a crashed host.
+  // Malformed files are reported once and left in place for inspection instead of
+  // being silently dropped.
+  const malformedWalWarned = new Set()
+  const readTransferWalEntries = () => {
+    let names
+    try {
+      names = readdirSync(transferWalDir)
+    } catch {
+      return []
+    }
+    const entries = []
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue
+      let record
+      try {
+        record = JSON.parse(readFileSync(join(transferWalDir, name), 'utf8'))
+      } catch {
+        record = undefined
+      }
+      const sourceKey = record !== null && typeof record === 'object'
+        && typeof record.id === 'string' && record.id !== ''
+        && (typeof record.botId === 'string' || typeof record.roomId === 'string')
+        ? transferKey(record)
+        : undefined
+      if (record === undefined || sourceKey === undefined || walFileName(sourceKey) !== name) {
+        if (!malformedWalWarned.has(name)) {
+          malformedWalWarned.add(name)
+          rt.warn?.('ds-bot: ignoring malformed transfer journal file %s', name)
+        }
+        continue
+      }
+      entries.push({ key: sourceKey, record })
+    }
+    return entries
+  }
+  // Canonical replay order for one owner's pending transfers. `seq` is strictly
+  // monotonic in capture order and already encodes the live batch order (next-step
+  // steers ahead of next-turn queued prompts inside one intercept batch, FIFO across
+  // batches), so ascending `seq` restores the exact user-visible order even across a
+  // partial snapshot where a later entry landed in `state.json` and an earlier one
+  // survived only in the journal. Legacy entries without `seq` (written before `seq`
+  // existed) fall back to steer-first, then capture time, then original list position;
+  // entries of different owners keep their relative positions.
+  const compareTransferEntries = (a, b) => {
+    const aSeq = Number.isSafeInteger(a.entry?.seq)
+    const bSeq = Number.isSafeInteger(b.entry?.seq)
+    // Strict total order: partition legacy entries without `seq` strictly ahead of
+    // sequenced entries so mixed lists can never violate transitivity.
+    if (aSeq !== bSeq) return aSeq ? 1 : -1
+    if (aSeq) {
+      if (a.entry.seq !== b.entry.seq) return a.entry.seq - b.entry.seq
+    } else {
+      const targetRank = entry => (entry.target === 'next-step' ? 0 : 1)
+      const rankDiff = targetRank(a.entry) - targetRank(b.entry)
+      if (rankDiff !== 0) return rankDiff
+      const atDiff = (typeof a.entry.at === 'number' ? a.entry.at : 0) - (typeof b.entry.at === 'number' ? b.entry.at : 0)
+      if (atDiff !== 0) return atDiff
+    }
+    return a.index - b.index
+  }
+  // Stably sorts each owner's subsequence in place: extraction + sort + reinsertion
+  // preserves the relative positions of every other owner's entries exactly, and the
+  // original index tiebreak keeps the total order deterministic.
+  const sortPendingTransferEntries = (list) => {
+    const byOwner = new Map()
+    list.forEach((entry, index) => {
+      const ownerKey = transferKey(entry, null)
+      let bucket = byOwner.get(ownerKey)
+      if (bucket === undefined) byOwner.set(ownerKey, bucket = [])
+      bucket.push({ entry, index })
+    })
+    for (const bucket of byOwner.values()) {
+      if (bucket.length < 2) continue
+      const sorted = [...bucket].sort(compareTransferEntries)
+      for (let i = 0; i < bucket.length; i += 1) list[bucket[i].index] = sorted[i].entry
+    }
+  }
+  // Imports journal entries missing from the in-memory journal (crashed before the
+  // team write committed them) so the ordinary replay machinery delivers them once.
+  // Returns the keys merged in this pass.
+  const mergeTransferWalEntries = () => {
+    const merged = new Set()
+    if (disposed || rt.readOnly?.() !== undefined) return merged
+    // Seed the monotonic counter BEFORE startup replay drains and unlinks surviving
+    // entries, so the first live capture after replay never resets `seq` back to 1.
+    const maxSeen = scanTransferSeqBase()
+    if (transferSeqBase === undefined || maxSeen > transferSeqBase) transferSeqBase = maxSeen
+    const entries = readTransferWalEntries()
+    if (entries.length === 0) return merged
+    const list = Array.isArray(state.pendingHandoffInputs) ? state.pendingHandoffInputs : (state.pendingHandoffInputs = [])
+    let changed = false
+    for (const { key, record } of entries) {
+      const existing = list.find(entry => entry !== null && typeof entry === 'object' && transferKey(entry) === key)
+      if (existing !== undefined) {
+        // A partial team snapshot can carry the entry without its `seq` while the
+        // journal file still holds it: backfill so ordering never falls back to the
+        // wall clock for that entry.
+        if (!Number.isSafeInteger(existing.seq) && Number.isSafeInteger(record.seq)) {
+          existing.seq = record.seq
+          changed = true
+        }
+        continue
+      }
+      list.push({
+        id: record.id,
+        ...(typeof record.messageId === 'string' ? { messageId: record.messageId } : {}),
+        ...(typeof record.originalSessionId === 'string'
+          ? { originalSessionId: record.originalSessionId, visitedSessionIds: [record.originalSessionId] }
+          : {}),
+        target: record.target === 'next-step' ? 'next-step' : 'next-turn',
+        ...(typeof record.botId === 'string' ? { botId: record.botId } : {}),
+        ...(typeof record.roomId === 'string' ? { roomId: record.roomId } : {}),
+        ...(Number.isSafeInteger(record.seq) ? { seq: record.seq } : {}),
+        content: record.content,
+        source: record.source,
+        at: typeof record.at === 'number' ? record.at : Date.now(),
+      })
+      merged.add(key)
+      changed = true
+    }
+    // The journal merge must own the replay order: `readdirSync` enumeration order is
+    // arbitrary, so entries are sorted by their durable `seq` instead of relying on
+    // the order the filesystem happened to report them in.
+    if (changed && list.length > 1) sortPendingTransferEntries(list)
+    if (changed) void rt.save().catch(() => {})
+    return merged
+  }
   // Transfer rpcIds already admitted onto a destination session during this process
   // (covers the window after `inbox.claim()` removes the item from inbox and before
   // `step()` appends `user/message` to the session log).
@@ -151,6 +480,353 @@ export function install(rt) {
       void reconcilePendingHandoffInputs().catch(() => {})
     }, delay)
     reconcileRetryTimer.unref?.()
+  }
+  // Task sessions whose in-flight turn was refused (blocked) by the pre-step
+  // consumption guard because a stale prompt could not yet be journaled. Once the
+  // input rescue drains the parked copy the task is re-driven with a continue-role
+  // follow-up so a refused step never leaves a task stuck mid-work forever.
+  const blockedByGuard = new Set()
+  let inputRescueTimer
+  let inputRescueDelayMs = 1000
+  // Re-drives one guard-blocked task once its inbox is empty: the interrupted work
+  // picks back up through an honest continue-role follow-up (the same role `turns.js`
+  // uses to resume a failed turn). The flag is cleared only after the delivery
+  // actually went out — a transient failure keeps it so the next rescue pass retries,
+  // and the in-flight set keeps concurrent passes from delivering twice.
+  const redrivingBlocked = new Set()
+  const maybeRedriveBlockedTask = async (sid) => {
+    if (!blockedByGuard.has(sid) || redrivingBlocked.has(sid) || disposed || rt.readOnly?.() !== undefined) return
+    const taskOwner = rt.taskOwners?.get(sid)
+    if (taskOwner === undefined) {
+      blockedByGuard.delete(sid)
+      return
+    }
+    const agent = ctx.get?.('agents')?.get?.(sid)
+    if (agent === undefined || agent.status !== 'idle') return
+    const inboxHasInput = (agent.inbox?.nextStep?.length ?? 0) + (agent.inbox?.nextTurn?.length ?? 0) > 0
+    if (inboxHasInput) return
+    const found = taskBySession(sid)
+    // Only the task's CURRENT active segment may re-drive it: a stale segment entry
+    // (the task already switched to a newer part) must never resurrect work from the
+    // old part's noise.
+    if (found === undefined || !isActiveTask(found.task) || found.task.sessionId !== sid) {
+      blockedByGuard.delete(sid)
+      return
+    }
+    redrivingBlocked.add(sid)
+    try {
+      await deliverToTask(found.task.id, {
+        text: 'A stray input message meant for the foreground chat arrived on this session and had to be redirected, which interrupted your turn. Recovery is complete: carry on with the task now.',
+        role: 'continue',
+        steer: false,
+      })
+      blockedByGuard.delete(sid)
+    } catch (error) {
+      rt.warn?.('ds-bot: re-driving blocked task %s failed: %s', found.task.id, error)
+    } finally {
+      redrivingBlocked.delete(sid)
+    }
+  }
+  // Re-evaluates settlement for an idle task whose inbox just drained completely.
+  // Trailing `blocked` turn records are guard noise (they only ever held redirected
+  // stale input), so the evaluation rewinds to the last real turn end: work that
+  // actually completed settles as completed instead of hanging active forever.
+  const reevaluateDrainedTaskSettlement = async (sid) => {
+    if (disposed || rt.readOnly?.() !== undefined) return
+    // The same part-switch guards as the main turn/end settlement path: a part-switch
+    // blocked end belongs to the switch, never to settlement.
+    const liveEntry = rt.live.get(sid)
+    if (rt.isSwitchingPart?.(sid) || liveEntry?.switched === true || liveEntry?.lastSwitched === true) return
+    const found = taskBySession(sid)
+    // Only the task's CURRENT active segment may settle it: an old segment's trailing
+    // `blocked` noise after a part switch must never rewind-and-settle a task that is
+    // already running on a newer part.
+    if (found === undefined || !isActiveTask(found.task) || found.task.sessionId !== sid) return
+    const { bot, task } = found
+    const agent = ctx.get?.('agents')?.get?.(sid)
+    if (agent === undefined || agent.status !== 'idle' || hasWakingInboxInput(agent)) return
+    // Scan only this session's own events: an inherited parent `turn/end` belongs
+    // to the forked prefix, so a forked task whose own work is nothing but a blocked
+    // wake must never settle against its parent's completed turn.
+    const events = ownSessionEvents(agent.session)
+    const ends = events.filter(event => event?.type === 'turn/end')
+    if (ends.length === 0 || ends.at(-1)?.data?.reason?.kind !== 'blocked') return
+    const realEnd = ends.findLast(event => event?.data?.reason?.kind !== 'blocked')
+    if (realEnd === undefined) return
+    const reason = realEnd.data?.reason
+    if (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed') return
+    if (reason?.kind === 'aborted' && reason.reason?.kind === 'hook' && reason.reason?.reason === STEER_CUT) {
+      // The rewind landed on a steer-cut turn: like the main turn/end path, a steer cut
+      // never settles anything — the cut continuation is what the blocked noise turn
+      // refused, so the interrupted work is re-driven once its inbox is drained rather
+      // than falsely stopped as a cancelled turn.
+      blockedByGuard.add(sid)
+      await maybeRedriveBlockedTask(sid)
+      return
+    }
+    const failure = reason?.kind === 'error' ? turnFailure(reason.error) : undefined
+    // Extract the reply of the specific turn ending at `realEnd`: the trailing
+    // `blocked` noise turns carry no assistant output, and slicing from the newest
+    // `turn/start` would return an empty string ("(no reply text)") instead of the
+    // real reply the task produced before the noise.
+    const said = lastReplyOf(agent.session, task.workDir, { endEvent: realEnd })
+    await handleTurnEnd(bot, task, reason, failure, said)
+  }
+  // The idle-time recovery decision for one task session, in strict priority order:
+  //
+  // 1. Stranded legitimate input first. A refused step bypasses the driver's
+  //    chain-continuation check (`turn()` returns before the `hasPending` look) and
+  //    ordinary wakes are not latched behind a running turn, so a relay queued behind
+  //    a parked stray can sit at the head of an idle inbox with its wake consumed.
+  //    Every message on a task session that is not a raw user prompt is legitimate
+  //    input (relays, answers, continuations), and waking the idle driver claims and
+  //    runs it in place — no fabricated input. The wake can never spin: the guard
+  //    re-parks strays at the tail of next-turn, so every noise turn rotates one stray
+  //    behind the legitimate input, and with only strays left there is nothing to
+  //    wake for (the rescue owns them).
+  // 2. An empty inbox with the blocked-mid-work flag set is re-driven.
+  // 3. An empty inbox without it is re-evaluated for settlement.
+  const recoverTaskSessionAfterIdle = async (sid) => {
+    if (disposed || rt.readOnly?.() !== undefined) return
+    if (rt.taskOwners?.get(sid) === undefined) {
+      blockedByGuard.delete(sid)
+      return
+    }
+    // Stale segment guard: `rt.taskOwners` can briefly still hold the session a task
+    // switched away from (or an inherited-segment ref). An old segment's noise must
+    // never wake, re-drive, or settle a task that already moved to a newer part.
+    const owned = taskBySession(sid)
+    if (owned === undefined || !isActiveTask(owned.task) || owned.task.sessionId !== sid) {
+      blockedByGuard.delete(sid)
+      return
+    }
+    const agent = ctx.get?.('agents')?.get?.(sid)
+    if (agent === undefined || agent.status !== 'idle') return
+    const nextStep = agent.inbox?.nextStep ?? []
+    const nextTurn = agent.inbox?.nextTurn ?? []
+    if ([...nextStep, ...nextTurn].some(item => item?.source?.kind !== 'user')) {
+      if (typeof agent.wakeDriver === 'function') {
+        try {
+          agent.wakeDriver()
+        } catch (error) {
+          rt.warn?.('ds-bot: waking stranded input on task session %s failed: %s', sid, error)
+        }
+      }
+      return
+    }
+    if (nextStep.length + nextTurn.length > 0) return
+    if (blockedByGuard.has(sid)) {
+      await maybeRedriveBlockedTask(sid)
+      return
+    }
+    await reevaluateDrainedTaskSettlement(sid)
+  }
+  // turn/end fires inside `session.append` BEFORE the agent status flips to idle, so
+  // idle-time recovery can never run synchronously there. `whenIdle()` settles exactly
+  // when the driver chain is down — re-awaiting itself if a wake already opened the
+  // next one — making it the precise post-idle checkpoint.
+  const postIdleRecoveryScheduled = new Set()
+  const schedulePostIdleRecovery = (sid) => {
+    if (disposed || sid === undefined || postIdleRecoveryScheduled.has(sid)) return
+    const agent = ctx.get?.('agents')?.get?.(sid)
+    if (typeof agent?.whenIdle !== 'function') return
+    postIdleRecoveryScheduled.add(sid)
+    void agent.whenIdle().then(() => {
+      postIdleRecoveryScheduled.delete(sid)
+      if (disposed || rt.readOnly?.() !== undefined) return
+      void recoverTaskSessionAfterIdle(sid).catch(error => rt.warn?.('ds-bot: post-idle recovery on task session %s failed: %s', sid, error))
+    }, () => {
+      postIdleRecoveryScheduled.delete(sid)
+    })
+  }
+  // After the rescue drains input, every idle task session re-runs its idle-time
+  // recovery: stranded relays are woken, guard-blocked sessions re-driven, and noise-
+  // blocked tasks re-evaluated for settlement. Sessions still settling are covered by
+  // the turn/end checkpoint instead.
+  const recoverTaskSessionsAfterRescue = () => {
+    for (const sid of rt.taskOwners?.keys() ?? []) {
+      const agent = ctx.get?.('agents')?.get?.(sid)
+      if (agent === undefined || agent.status !== 'idle') continue
+      void recoverTaskSessionAfterIdle(sid).catch(error => rt.warn?.('ds-bot: idle recovery on task session %s failed: %s', sid, error))
+    }
+  }
+  // Retries journal writes that failed inside the synchronous inbox-insert hook (disk
+  // full, EBUSY, permissions). The prompt stays durable in the source inbox meanwhile,
+  // so this is a convenience rescue, never the only path: a claimed copy is re-captured
+  // in `agent/pre-step` and a crash replays whatever the journal holds.
+  const scheduleInputRescue = () => {
+    if (disposed || rt.readOnly?.() !== undefined) return
+    if (inputRescueTimer !== undefined) return
+    const delay = inputRescueDelayMs
+    inputRescueDelayMs = Math.min(inputRescueDelayMs * 2, 15_000)
+    inputRescueTimer = setTimeout(() => {
+      inputRescueTimer = undefined
+      if (disposed) return
+      rescueInboxUserMessages()
+    }, delay)
+    inputRescueTimer.unref?.()
+  }
+  // Whether a demote can requeue the message at all. Checked BEFORE its inbox copy
+  // is removed so a minimal handle without send/followup/inbox access can never drop it.
+  const canDemoteToNextTurn = agent => typeof agent?.send === 'function'
+    || typeof agent?.followup === 'function'
+    || agent?.inbox?.prepend !== undefined
+  const demoteToNextTurn = (agent, msg) => {
+    skipInterceptIds.add(msg.id)
+    try {
+      if (typeof agent.send === 'function') agent.send(msg, 'next-turn', true)
+      else agent.followup?.(msg)
+    } catch {
+      try { agent.inbox?.prepend?.('next-turn', msg) } catch {}
+    } finally {
+      skipInterceptIds.delete(msg.id)
+    }
+  }
+  const clearSteeredAtOf = (agent, id) => {
+    const liveEntry = rt.live.get(id)
+    if (liveEntry !== undefined && !(agent.inbox?.nextStep ?? []).some(item => item?.source?.kind === 'user')) {
+      liveEntry.steeredAt = undefined
+    }
+  }
+  const transferIdOfMessage = msg => msg?.source?.rpcId ?? msg?.id ?? newId()
+  // Synchronously journals one stale-tab prompt BEFORE its inbox removal so a crash
+  // inside the foreground commit window can never lose it (#2231). With
+  // `alreadyClaimed` the message is no longer in the inbox (pre-step capture), so the
+  // journal write itself is the only durability requirement. Returns 'captured', or
+  // why nothing was captured: 'wal-failed' (write failed, message left untouched),
+  // 'no-inbox', or 'not-removed'.
+  function captureStaleTaskInput(agent, msg, target, { alreadyClaimed = false, forward = true } = {}) {
+    const id = agent?.id ?? agent?.session?.id
+    const taskOwner = id === undefined ? undefined : rt.taskOwners?.get(id)
+    if (taskOwner === undefined || msg?.id === undefined || msg?.source?.kind !== 'user') return 'skipped'
+    const transferId = transferIdOfMessage(msg)
+    const owner = taskOwner.roomId !== undefined ? { roomId: taskOwner.roomId } : { botId: taskOwner.botId }
+    const seq = nextTransferSeq()
+    const targetKind = target === 'next-step' ? 'next-step' : 'next-turn'
+    const journal = {
+      id: transferId,
+      messageId: msg.id,
+      originalSessionId: id,
+      target: targetKind,
+      ...(owner.botId !== undefined ? { botId: owner.botId } : {}),
+      ...(owner.roomId !== undefined ? { roomId: owner.roomId } : {}),
+      seq,
+      content: msg.content,
+      source: msg.source,
+      at: Date.now(),
+    }
+    const key = transferKey(owner, transferId)
+    if (writeTransferWal(key, journal) !== undefined) {
+      scheduleInputRescue()
+      return 'wal-failed'
+    }
+    // The durable record now carries exactly this metadata; `recordPendingTransfers`
+    // must not rewrite the same record a second time (double fsync per transfer).
+    const walWritten = {
+      seq,
+      target: targetKind,
+      originalSessionId: id,
+      botId: owner.botId,
+      roomId: owner.roomId,
+      messageId: msg.id,
+    }
+    const wasIdle = agent.status === 'idle'
+    if (!alreadyClaimed) {
+      if (agent?.inbox?.remove === undefined) {
+        unlinkTransferWal(key)
+        return 'no-inbox'
+      }
+      let removed = false
+      try {
+        removed = removeForHandoff(agent, msg.id)
+      } catch {
+        removed = false
+      }
+      if (!removed) {
+        unlinkTransferWal(key)
+        return 'not-removed'
+      }
+      if (wasIdle && !hasWakingInboxInput(agent)) rejectEmptyTaskWake.add(id)
+    }
+    clearSteeredAtOf(agent, id)
+    // A capture never counts as an admission on the source session: the transfer owns
+    // the prompt now, and dedup must look at where it is forwarded, not at the moved session.
+    const sidSet = admittedRpcIds.get(id)
+    if (sidSet !== undefined) {
+      sidSet.delete(msg.id)
+      if (msg.source?.rpcId !== undefined) sidSet.delete(msg.source.rpcId)
+    }
+    const item = { msg, target: target === 'next-step' ? 'next-step' : 'next-turn', oldAgent: agent, transferId, seq, walWritten }
+    recordPendingTransfers([item], owner)
+    if (forward) forwardCapturedTaskInput(id, [item], taskOwner)
+    return 'captured'
+  }
+  // Routes a captured stale-tab prompt exactly like the original inline Case-1 path:
+  // into an in-flight handoff's held inputs, onto the room session for group tasks, or
+  // onto the live foreground (handing off once more only when hidden peer work must be
+  // isolated, never for an ordinary user turn).
+  function forwardCapturedTaskInput(id, pulled, taskOwner) {
+    const pending = taskOwner.roomId === undefined ? handoffing.get(taskOwner.botId) : undefined
+    if (pending?.oldSid === id && !pending.aborted && !pending.readyToDrain) {
+      pending.holdInputs(pulled)
+      return
+    }
+    void (async () => {
+      if (taskOwner.roomId !== undefined) {
+        const room = rt.roomOf(taskOwner.roomId)
+        const roomSid = room === undefined ? undefined : rt.sessionOfRoom(room)
+        if (roomSid !== undefined && roomSid !== id) await forwardPulledMessages(roomSid, pulled, room.name, { roomId: taskOwner.roomId })
+        else await clearPendingTransfers(pulled.map(transferRefOf))
+        return
+      }
+      if (pending !== undefined) await pending.promise.catch(() => {})
+      const ownerBot = rt.botOf(taskOwner.botId)
+      let fgSid = ownerBot === undefined ? undefined : rt.chatOf(ownerBot.id)
+      if (fgSid === undefined || fgSid === id || rt.taskOwners?.has(fgSid)) {
+        await clearPendingTransfers(pulled.map(transferRefOf))
+        return
+      }
+      // Only isolate a hidden peer-Bot turn on the new foreground; never recursively
+      // hand off an ordinary user foreground turn during a polling-gap redirect (#2077).
+      if (mustIsolateHiddenWork(ownerBot, fgSid)) {
+        const fgAgent = ctx.get('agents')?.get(fgSid)
+        const rebased = pulled.map(item => ({ ...item, oldAgent: fgAgent }))
+        fgSid = await handoffForeground(ownerBot, fgSid, rebased)
+        return
+      }
+      await forwardPulledMessages(fgSid, pulled, ownerBot?.name, { botId: taskOwner.botId })
+    })().catch(error => rt.warn('ds-bot: redirecting user input from background task %s failed: %s', id, error))
+  }
+  // Scans loaded background-task inboxes for stale user prompts whose journal write
+  // failed earlier. Each recaptured message follows the ordinary transfer path; one
+  // scan pass per inbox keeps FIFO order because capture is synchronous.
+  function rescueInboxUserMessages() {
+    if (disposed || rt.readOnly?.() !== undefined) return
+    const agents = ctx.get?.('agents')
+    if (agents === undefined || agents === null) return
+    let retry = false
+    try {
+      for (const id of rt.taskOwners?.keys() ?? []) {
+        const agent = agents.get?.(id)
+        if (agent?.inbox === undefined) continue
+        for (const [list, target] of [[agent.inbox.nextStep ?? [], 'next-step'], [agent.inbox.nextTurn ?? [], 'next-turn']]) {
+          // Copy: capture removes entries from the live list while it iterates.
+          for (const msg of list.slice()) {
+            if (msg?.source?.kind !== 'user' || msg.id === undefined || skipInterceptIds.has(msg.id)) continue
+            if (captureStaleTaskInput(agent, msg, target) === 'wal-failed') retry = true
+          }
+        }
+      }
+    } catch (error) {
+      rt.warn?.('ds-bot: rescuing stranded stale-tab input failed: %s', error)
+      retry = true
+    }
+    if (retry) scheduleInputRescue()
+    else inputRescueDelayMs = 1000
+    // Idle task sessions re-run their idle-time recovery once the scan is done:
+    // stranded relays are woken, guard-blocked sessions re-driven, noise-blocked
+    // tasks re-evaluated. Sessions still settling are covered at turn/end instead.
+    recoverTaskSessionsAfterRescue()
   }
   // Cache of rpcIds/messageIds scanned from immutable cold (settled) sessions after restart.
   const MAX_INSPECTED_SESSIONS = 128
@@ -479,6 +1155,7 @@ export function install(rt) {
     if (typeof sessionId !== 'string' || sessionId === '') return
     admittedRpcIds.delete(sessionId)
     rejectEmptyTaskWake.delete(sessionId)
+    blockedByGuard.delete(sessionId)
   }
 
   const cleanPrunedSession = (id) => {
@@ -881,12 +1558,29 @@ export function install(rt) {
     })
   }
 
-  const lastReplyOf = (session, workDir, { includeCutoff = false } = {}) => {
+  // Events this session produced itself, excluding the inherited fork prefix: turn
+  // extraction and settlement rewinds must never read inherited parent events as the
+  // session's own work.
+  const ownSessionEvents = (session) => {
     const all = session?.snapshotEvents?.() ?? []
     const inherited = Number.isInteger(session?.inheritedEventCount) && session.inheritedEventCount > 0 ? session.inheritedEventCount : 0
-    const events = inherited > 0 ? all.slice(inherited) : all
-    const lastTurnStart = events.findLastIndex(event => event.type === 'turn/start')
-    const slice = lastTurnStart === -1 ? events : events.slice(lastTurnStart)
+    return inherited > 0 ? all.slice(inherited) : all
+  }
+
+  const lastReplyOf = (session, workDir, { includeCutoff = false, endEvent } = {}) => {
+    const events = ownSessionEvents(session)
+    // With `endEvent` the extraction rewinds to the turn that ENDED at that exact
+    // event, ignoring any trailing guard noise turns (a refused `blocked` wake
+    // carries no assistant output) so settlement and task_read recover the real
+    // reply instead of falling back to the truncated summary.
+    let scoped = events
+    if (endEvent !== undefined) {
+      const endAt = events.lastIndexOf(endEvent)
+      if (endAt === -1) return ''
+      scoped = events.slice(0, endAt + 1)
+    }
+    const lastTurnStart = scoped.findLastIndex(event => event.type === 'turn/start')
+    const slice = lastTurnStart === -1 ? scoped : scoped.slice(lastTurnStart)
     const folder = rt.sessionFolder?.(session) ?? workDir
     const replies = []
     for (const event of slice) {
@@ -895,8 +1589,8 @@ export function install(rt) {
       if (text !== '') replies.push(folder ? absoluteLinks(text, folder) : text)
     }
     const reply = replies.join('\n\n').trim()
-    const end = includeCutoff ? slice.findLast(event => event.type === 'turn/end') : undefined
-    return end?.data?.reason?.kind === 'max-tokens' ? cutOffText(reply) : reply
+    const end = endEvent ?? slice.findLast(event => event.type === 'turn/end')
+    return includeCutoff && end?.data?.reason?.kind === 'max-tokens' ? cutOffText(reply) : reply
   }
 
   const statusOf = (task) => {
@@ -1436,6 +2130,12 @@ export function install(rt) {
       dropReportFile(task.reportFile)
       for (const sid of taskSessionIds(task)) forgetTaskSession(sid)
     }
+    // Defer WAL unlinking until `rt.onSaved` confirms the Bot removal reached disk,
+    // so a crash before `saveForDelete()` commits can never lose prompts of a still-live Bot.
+    if (rt.readOnly?.() === undefined && typeof bot?.id === 'string' && bot.id !== '') {
+      if (!pendingDeletedWalBots.has(bot.id)) pendingDeletedWalBots.set(bot.id, 'watching')
+      if (typeof rt.onSaved !== 'function') pruneDeletedOwnerTransferWal()
+    }
   }
 
   // In real DSH (`dsh-agent-loop`), `agent.inject()` enqueues into `inbox.nextStep`
@@ -1561,6 +2261,9 @@ export function install(rt) {
     }
     // Replay any foreground handoff inputs left on disk by a prior host crash/restart.
     await reconcilePendingHandoffInputs()
+    // Sweep loaded background-task inboxes for stale user prompts a crash or a failed
+    // journal write left behind; captures are journaled before removal as usual.
+    rescueInboxUserMessages()
     const bots = Object.values(state.bots).filter(bot => hasExcessSettledTasks(bot) || hasUnarchivedSettledHandoff(bot))
     if (bots.length > 0 || retiredTasks().length > 0) await retireTasks(bots, keep)
   }
@@ -1569,6 +2272,10 @@ export function install(rt) {
   // startup orphan-task sweeper, so deferred retry timers never disturb live tasks.
   async function reconcilePendingHandoffInputs(only) {
     if (disposed || rt.readOnly?.() !== undefined) return
+    // Merge write-ahead journal entries a crash left behind before the team write
+    // committed them (#2231). Merged entries join this pass even when `only` scopes
+    // it: their key set is tracked so the scope filter never strands them.
+    const mergedKeys = mergeTransferWalEntries()
     if (!Array.isArray(state.pendingHandoffInputs) || state.pendingHandoffInputs.length === 0) {
       reconcileRetryDelayMs = 1000
       return
@@ -1580,7 +2287,9 @@ export function install(rt) {
         else state.pendingHandoffInputs = valid
         await rt.save().catch(() => {})
       }
-      const pending = only === undefined ? [...valid] : valid.filter(entry => only.has(entry))
+      const pending = only === undefined
+        ? [...valid]
+        : valid.filter(entry => only.has(entry) || mergedKeys.has(transferKey(entry)))
       const stillPending = entry => state.pendingHandoffInputs?.includes(entry) === true
       let deferredAny = false
       for (const entry of pending) {
@@ -1738,12 +2447,20 @@ export function install(rt) {
     disposed = true
     offApproval?.()
     offWorkSettled?.()
+    offSavedWalCleanup?.()
     if (reconcileRetryTimer !== undefined) {
       clearTimeout(reconcileRetryTimer)
       reconcileRetryTimer = undefined
     }
+    if (inputRescueTimer !== undefined) {
+      clearTimeout(inputRescueTimer)
+      inputRescueTimer = undefined
+    }
     admittedRpcIds.clear()
     admittedLogicalRpcIds.clear()
+    blockedByGuard.clear()
+    redrivingBlocked.clear()
+    postIdleRecoveryScheduled.clear()
     activeStagedBatches.clear()
     stagedMoveOps.clear()
     inFlightSaveMoveOps.clear()
@@ -1916,11 +2633,56 @@ export function install(rt) {
       item.transferToken = token
       transferOwnerToken.set(key, token)
       inFlightTransferIds.add(key)
+      // Preserve the `seq` the item was first journaled with — it encodes the exact
+      // live capture/batch order — and assign a fresh monotonic one only to items
+      // seeded without it (held input, caller-passed messages). The tag sticks on the
+      // item so re-recording the same transfer never scrambles the order.
+      if (!Number.isSafeInteger(item.seq)) item.seq = nextTransferSeq()
+      const seq = item.seq
       const originalSessionId = item.originalSessionId ?? item.oldAgent?.id ?? item.oldAgent?.session?.id
+      // The write-ahead journal entry is normally written before the inbox removal; a
+      // transfer seeded from outside the intercept path (held input, caller-passed
+      // messages) still gets one here so crash replay never depends on the team write.
+      // When the capture path already wrote this exact record, a second synchronous
+      // write+fsync+rename of unchanged metadata is pure cost (and risks EPERM on
+      // Windows): it is skipped. Anything that changed (a rebased session, a reseeded
+      // transfer) rewrites the record and remembers the new fingerprint.
+      const walMeta = {
+        seq,
+        target: item.target === 'next-step' ? 'next-step' : 'next-turn',
+        originalSessionId,
+        botId: owner?.botId,
+        roomId: owner?.roomId,
+        messageId: item.msg?.id,
+      }
+      const written = item.walWritten
+      const walCurrent = written !== undefined
+        && written.seq === walMeta.seq
+        && written.target === walMeta.target
+        && written.originalSessionId === walMeta.originalSessionId
+        && written.botId === walMeta.botId
+        && written.roomId === walMeta.roomId
+        && written.messageId === walMeta.messageId
+      if (!walCurrent) {
+        const walErr = writeTransferWal(key, {
+          id,
+          ...(item.msg?.id !== undefined ? { messageId: item.msg.id } : {}),
+          ...(originalSessionId !== undefined ? { originalSessionId } : {}),
+          target: item.target === 'next-step' ? 'next-step' : 'next-turn',
+          ...(owner?.botId !== undefined ? { botId: owner.botId } : {}),
+          ...(owner?.roomId !== undefined ? { roomId: owner.roomId } : {}),
+          seq,
+          content: item.msg?.content,
+          source: item.msg?.source,
+          at: Date.now(),
+        })
+        if (walErr === undefined) item.walWritten = walMeta
+      }
       const existing = list.find(entry => transferKey(entry) === key)
       if (existing !== undefined) {
         existing.token = token
         existing.target = item.target === 'next-step' ? 'next-step' : 'next-turn'
+        existing.seq = seq
         if (originalSessionId !== undefined) {
           existing.originalSessionId = originalSessionId
           const visited = Array.isArray(existing.visitedSessionIds) ? existing.visitedSessionIds : (existing.visitedSessionIds = [])
@@ -1940,6 +2702,7 @@ export function install(rt) {
         target: item.target === 'next-step' ? 'next-step' : 'next-turn',
         ...(owner?.botId !== undefined ? { botId: owner.botId } : {}),
         ...(owner?.roomId !== undefined ? { roomId: owner.roomId } : {}),
+        seq,
         content: item.msg.content,
         source: item.msg.source,
         at: Date.now(),
@@ -1984,16 +2747,24 @@ export function install(rt) {
     for (const [key, token] of drop) releaseTransferLock(key, token)
     if (rt.readOnly?.() !== undefined || !Array.isArray(state.pendingHandoffInputs)) return
     const affectedBots = new Set()
+    const droppedKeys = new Set()
     const next = state.pendingHandoffInputs.filter((entry) => {
       if (entry === null || typeof entry !== 'object') return false
       const key = transferKey(entry)
       if (!drop.has(key)) return true
       const token = drop.get(key)
+      // A newer generation of the same input owns the entry now: an older transfer's
+      // completion must never drop its state entry OR its journal file.
       if (token !== undefined && entry.token !== undefined && entry.token !== token) return true
       if (typeof entry.botId === 'string' && entry.botId !== '') affectedBots.add(entry.botId)
+      droppedKeys.add(key)
       return false
     })
     if (next.length === state.pendingHandoffInputs.length) return
+    // The journal file leaves only when its state entry does: the transfer is durably
+    // delivered (or deliberately discarded) either way, and a failed team write can
+    // only ever replay it into the admission dedup, never duplicate it.
+    for (const key of droppedKeys) unlinkTransferWal(key)
     if (next.length === 0) {
       delete state.pendingHandoffInputs
       reconcileRetryDelayMs = 1000
@@ -2461,8 +3232,15 @@ export function install(rt) {
 
   // Pulls earlier pending user-authored messages in FIFO order (next-step before
   // next-turn, matching DSH claim order) so queued foreground prompts travel with
-  // a foreground handoff instead of being stranded on the background task.
-  const pullPendingUserMessages = (agent, excludeId) => {
+  // a foreground handoff instead of being stranded on the background task. Every item
+  // is journaled BEFORE its removal; when the journal write fails the item stays in
+  // the inbox (a next-step steer is demoted to next-turn so the hidden turn it was
+  // meant to correct can never silently consume it unrecorded).
+  // `seqs` optionally carries the exact canonical batch sequence numbers pre-reserved
+  // by `interceptForegroundUserMessage` (one per pulled position, in pull order), so
+  // the triggering message's own journal write — which must happen first — never
+  // steals the lowest sequence number of its batch.
+  const pullPendingUserMessages = (agent, excludeId, seqs) => {
     if (agent?.inbox?.remove === undefined) return []
     const pending = [
       ...(agent.inbox.nextStep ?? []).map(msg => ({ msg, target: 'next-step' })),
@@ -2473,14 +3251,69 @@ export function install(rt) {
     const pulled = []
     const sid = agent.id ?? agent.session?.id
     const sidSet = sid === undefined ? undefined : admittedRpcIds.get(sid)
+    const owner = logicalOwnerOf(sid)
+    let pullIndex = 0
     for (const item of pending) {
-      if (removeForHandoff(agent, item.msg.id)) {
-        if (sidSet !== undefined) {
-          sidSet.delete(item.msg.id)
-          if (item.msg.source?.rpcId !== undefined) sidSet.delete(item.msg.source.rpcId)
-        }
-        pulled.push({ msg: item.msg, target: item.target, oldAgent: agent })
+      const transferId = transferIdOfMessage(item.msg)
+      const key = owner === undefined ? undefined : transferKey(owner, transferId)
+      const seq = seqs?.[pullIndex] ?? nextTransferSeq()
+      pullIndex += 1
+      const walWritten = key === undefined ? undefined : {
+        seq,
+        target: item.target,
+        originalSessionId: sid,
+        botId: owner.botId,
+        roomId: owner.roomId,
+        messageId: item.msg.id,
       }
+      if (key !== undefined
+        && writeTransferWal(key, {
+          id: transferId,
+          messageId: item.msg.id,
+          originalSessionId: sid,
+          target: item.target,
+          ...(owner.botId !== undefined ? { botId: owner.botId } : {}),
+          ...(owner.roomId !== undefined ? { roomId: owner.roomId } : {}),
+          seq,
+          content: item.msg.content,
+          source: item.msg.source,
+          at: Date.now(),
+        }) !== undefined) {
+        // Never remove what is not journaled: keep the prompt durable where it is and
+        // let the pre-step guard or the input rescue capture it once writes recover.
+        // A steer is demoted so the hidden turn it was meant to correct can never
+        // consume it unrecorded — its next-step copy leaves the inbox first, otherwise
+        // the demote would duplicate it.
+        let demoted = false
+        if (item.target === 'next-step' && canDemoteToNextTurn(agent)) {
+          try {
+            demoted = removeForHandoff(agent, item.msg.id)
+          } catch {
+            demoted = false
+          }
+        }
+        if (demoted) {
+          clearSteeredAtOf(agent, sid)
+          demoteToNextTurn(agent, item.msg)
+        }
+        scheduleInputRescue()
+        continue
+      }
+      let removed = false
+      try {
+        removed = removeForHandoff(agent, item.msg.id)
+      } catch {
+        removed = false
+      }
+      if (!removed) {
+        if (key !== undefined) unlinkTransferWal(key)
+        continue
+      }
+      if (sidSet !== undefined) {
+        sidSet.delete(item.msg.id)
+        if (item.msg.source?.rpcId !== undefined) sidSet.delete(item.msg.source.rpcId)
+      }
+      pulled.push({ msg: item.msg, target: item.target, oldAgent: agent, transferId, seq, walWritten })
     }
     return pulled
   }
@@ -2665,6 +3498,8 @@ export function install(rt) {
     const delays = [50, 250]
     for (let attempt = 0; attempt <= delays.length; attempt += 1) {
       try {
+        // The retry/backoff path must not warn or re-resolve after the host is gone.
+        if (disposed) return
         if (nextIndex < items.length) {
           let freshAgent
           let hops = 0
@@ -3225,13 +4060,24 @@ export function install(rt) {
             }
           }
           if (isActiveTask(task)) {
-            const events = oldAgent?.session?.snapshotEvents?.() ?? []
-            const lastEnd = events.findLast(ev => ev?.type === 'turn/end')
+            const events = ownSessionEvents(oldAgent?.session)
+            const ends = events.filter(ev => ev?.type === 'turn/end')
+            // Trailing `blocked` ends are guard noise turns (they only ever held
+            // redirected stale input): settle from the last REAL turn end and extract
+            // that turn's own reply, never the empty noise tail.
+            const realEnd = ends.at(-1)?.data?.reason?.kind === 'blocked'
+              ? ends.findLast(ev => ev?.data?.reason?.kind !== 'blocked')
+              : ends.at(-1)
+            const lastEnd = realEnd ?? ends.at(-1)
             const endReason = lastEnd?.data?.reason
-            const endFailure = endReason?.kind === 'error' ? turnFailure(endReason.error) : undefined
-            const said = lastReplyOf(oldAgent?.session, task.workDir)
-            queueMicrotask(() => void handleTurnEnd(bot, task, endReason, endFailure, said)
-              .catch(error => rt.warn('ds-bot: post-handoff settle failed for %s: %s', task.id, error)))
+            const nonSettlingEnd = endReason?.kind === 'blocked'
+              || (endReason?.kind === 'aborted' && (endReason.reason?.kind === 'disposed' || (endReason.reason?.kind === 'hook' && endReason.reason?.reason === STEER_CUT)))
+            if (!nonSettlingEnd) {
+              const endFailure = endReason?.kind === 'error' ? turnFailure(endReason.error) : undefined
+              const said = lastReplyOf(oldAgent?.session, task.workDir, { endEvent: lastEnd })
+              queueMicrotask(() => void handleTurnEnd(bot, task, endReason, endFailure, said)
+                .catch(error => rt.warn('ds-bot: post-handoff settle failed for %s: %s', task.id, error)))
+            }
           }
         } else if (origin === 'fg-handoff') {
           // Inform the new foreground only when the user's own previous turn moved to
@@ -3621,62 +4467,23 @@ export function install(rt) {
   // just-moved background task during the UI polling gap). Runs on `agent/inbox/inserted`
   // — after `Session.append()` releases its reentrancy guard and before `wakeDriver()` or
   // the next step claims the inbox — so `inbox.remove()` succeeds synchronously without
-  // reentering `Session.append()`.
+  // reentering `Session.append()`. Every removal is write-ahead journaled synchronously
+  // first: the asynchronous team write can never be awaited here without the old task
+  // claiming the prompt first, so the durable journal file is what survives the commit
+  // window (#2231).
   const interceptForegroundUserMessage = (agent, msg) => {
     const id = agent?.id ?? agent?.session?.id
     if (replacedIds.delete(msg?.id)) return
     if (id === undefined || msg?.source?.kind !== 'user' || skipInterceptIds.has(msg.id)) return
     const target = agent.inbox?.locate?.(msg.id)?.target
       ?? (agent.inbox?.nextStep?.some(item => item?.id === msg.id) ? 'next-step' : 'next-turn')
-    const clearSteeredAt = () => {
-      const liveEntry = rt.live.get(id)
-      if (liveEntry !== undefined && !(agent.inbox?.nextStep ?? []).some(item => item?.source?.kind === 'user')) {
-        liveEntry.steeredAt = undefined
-      }
-    }
 
     // Case 1: Post-handoff polling gap — a Desktop/Web composer still pointing at the
     // old sessionId after `bot.sessionId` moved on. Redirect user messages to foreground.
-    const taskOwner = rt.taskOwners?.get(id)
-    if (taskOwner !== undefined) {
-      if (agent?.inbox?.remove === undefined) return false
-      const wasIdle = agent.status === 'idle'
-      if (!removeForHandoff(agent, msg.id)) return false
-      if (wasIdle && !hasWakingInboxInput(agent)) rejectEmptyTaskWake.add(id)
-      clearSteeredAt()
-      const pulled = [{ msg, target, oldAgent: agent }]
-      recordPendingTransfers(pulled, taskOwner.roomId !== undefined ? { roomId: taskOwner.roomId } : { botId: taskOwner.botId })
-      const pending = taskOwner.roomId === undefined ? handoffing.get(taskOwner.botId) : undefined
-      if (pending?.oldSid === id && !pending.aborted && !pending.readyToDrain) {
-        pending.holdInputs(pulled)
-        return true
-      }
-      void (async () => {
-        if (taskOwner.roomId !== undefined) {
-          const room = rt.roomOf(taskOwner.roomId)
-          const roomSid = room === undefined ? undefined : rt.sessionOfRoom(room)
-          if (roomSid !== undefined && roomSid !== id) await forwardPulledMessages(roomSid, pulled, room.name, { roomId: taskOwner.roomId })
-          else await clearPendingTransfers(pulled.map(transferRefOf))
-          return
-        }
-        if (pending !== undefined) await pending.promise.catch(() => {})
-        const ownerBot = rt.botOf(taskOwner.botId)
-        let fgSid = ownerBot === undefined ? undefined : rt.chatOf(ownerBot.id)
-        if (fgSid === undefined || fgSid === id || rt.taskOwners?.has(fgSid)) {
-          await clearPendingTransfers(pulled.map(transferRefOf))
-          return
-        }
-        // Only isolate a hidden peer-Bot turn on the new foreground; never recursively
-        // hand off an ordinary user foreground turn during a polling-gap redirect (#2077).
-        if (mustIsolateHiddenWork(ownerBot, fgSid)) {
-          const fgAgent = ctx.get('agents')?.get(fgSid)
-          const rebased = pulled.map(item => ({ ...item, oldAgent: fgAgent }))
-          fgSid = await handoffForeground(ownerBot, fgSid, rebased)
-          return
-        }
-        await forwardPulledMessages(fgSid, pulled, ownerBot?.name, { botId: taskOwner.botId })
-      })().catch(error => rt.warn('ds-bot: redirecting user input from background task %s failed: %s', id, error))
-      return true
+    // When the journal write fails the prompt stays in the task inbox; the pre-step
+    // guard or the input rescue captures it once writes recover.
+    if (rt.taskOwners?.get(id) !== undefined) {
+      return captureStaleTaskInput(agent, msg, target) === 'captured'
     }
 
     // Case 2: Audience isolation or in-flight handoff — ordinary user messages (`steer`
@@ -3693,25 +4500,69 @@ export function install(rt) {
       if (bot !== undefined && target === 'next-step' && liveEntry?.turn !== undefined
         && rt.isHiddenBotWorkTurn?.(bot.id, activeTurnInfo(liveEntry)) && agent?.inbox?.remove !== undefined) {
         if (removeForHandoff(agent, msg.id)) {
-          clearSteeredAt()
-          skipInterceptIds.add(msg.id)
-          try {
-            if (typeof agent.send === 'function') agent.send(msg, 'next-turn', true)
-            else agent.followup?.(msg)
-          } finally {
-            skipInterceptIds.delete(msg.id)
-          }
+          clearSteeredAtOf(agent, id)
+          demoteToNextTurn(agent, msg)
         }
       }
       return false
     }
     if (agent?.inbox?.remove === undefined) return false
-    const earlier = handoffing.get(bot.id)?.oldSid === id ? [] : pullPendingUserMessages(agent, msg.id)
-    if (!removeForHandoff(agent, msg.id)) {
+    const transferId = transferIdOfMessage(msg)
+    const key = transferKey({ botId: bot.id }, transferId)
+    // Reserve the canonical batch sequence numbers BEFORE any journal write: the
+    // triggering prompt is journaled first yet sits in the middle of the batch
+    // ([...earlierNextStep, (msg if next-step), ...earlierNextTurn, (msg if next-turn)]),
+    // so writing first must never hand it the lowest `seq` of its batch — crash replay
+    // orders by `seq` alone. The counting inspection mirrors exactly what
+    // `pullPendingUserMessages` will see, without mutating anything.
+    const pullsEarlier = handoffing.get(bot.id)?.oldSid !== id
+    const earlierNextStepCount = pullsEarlier
+      ? (agent.inbox.nextStep ?? []).filter(item => item?.source?.kind === 'user' && item.id !== msg.id && !skipInterceptIds.has(item.id)).length
+      : 0
+    const earlierNextTurnCount = pullsEarlier
+      ? (agent.inbox.nextTurn ?? []).filter(item => item?.source?.kind === 'user' && item.id !== msg.id && !skipInterceptIds.has(item.id)).length
+      : 0
+    const batchSlotCount = earlierNextStepCount + earlierNextTurnCount + 1
+    const msgSlotIndex = target === 'next-step' ? earlierNextStepCount : batchSlotCount - 1
+    const batchSeqBase = nextTransferSeq()
+    transferSeqBase += batchSlotCount - 1
+    const slotSeqs = Array.from({ length: batchSlotCount }, (_, slot) => batchSeqBase + slot)
+    const msgSeq = slotSeqs[msgSlotIndex]
+    slotSeqs.splice(msgSlotIndex, 1)
+    // Journal the triggering prompt BEFORE any inbox removal. If the write fails the
+    // handoff is refused entirely: a steer is demoted instead, so the hidden peer-Bot
+    // turn it was meant to correct can never consume it unrecorded (#2231).
+    if (writeTransferWal(key, {
+      id: transferId,
+      messageId: msg.id,
+      originalSessionId: id,
+      target,
+      botId: bot.id,
+      seq: msgSeq,
+      content: msg.content,
+      source: msg.source,
+      at: Date.now(),
+    }) !== undefined) {
+      if (target === 'next-step' && canDemoteToNextTurn(agent) && removeForHandoff(agent, msg.id)) {
+        clearSteeredAtOf(agent, id)
+        demoteToNextTurn(agent, msg)
+      }
+      scheduleInputRescue()
+      return false
+    }
+    const earlier = pullsEarlier ? pullPendingUserMessages(agent, msg.id, slotSeqs) : []
+    let removed = false
+    try {
+      removed = removeForHandoff(agent, msg.id)
+    } catch {
+      removed = false
+    }
+    if (!removed) {
+      unlinkTransferWal(key)
       if (earlier.length > 0) void restorePulledMessages(earlier)
       return false
     }
-    clearSteeredAt()
+    clearSteeredAtOf(agent, id)
     // Keep steered (`next-step`) input ahead of still-queued (`next-turn`) items so
     // steering the first of several queued user messages preserves [Q1, Q2] FIFO order.
     const nextStepCount = target === 'next-step'
@@ -3719,7 +4570,14 @@ export function install(rt) {
       : earlier.length
     const pulled = [
       ...earlier.slice(0, nextStepCount),
-      { msg, target, oldAgent: agent },
+      {
+        msg,
+        target,
+        oldAgent: agent,
+        transferId,
+        seq: msgSeq,
+        walWritten: { seq: msgSeq, target, originalSessionId: id, botId: bot.id, roomId: undefined, messageId: msg.id },
+      },
       ...earlier.slice(nextStepCount),
     ]
     recordPendingTransfers(pulled, { botId: bot.id })
@@ -3738,6 +4596,100 @@ export function install(rt) {
       noteAdmittedRpc(agent?.id ?? agent?.session?.id, message.source.rpcId)
     }
   })
+
+  // Last-resort consumption guard (#2231): a background task must never consume a
+  // raw user-authored prompt. Legitimate task input always arrives as a relayed
+  // `task`/`task-followup` delivery, so a `kind: 'user'` message claimed by a
+  // task-owned session is a stale-tab prompt the inbox-insert intercept could not
+  // journal (disk error, EBUSY, a crash before the input rescue ran). Capture it
+  // through the ordinary transfer path when the journal write succeeds; otherwise
+  // park it back into the durable inbox and refuse the step — it is retried by the
+  // input rescue or by the next step, never silently dropped or answered in the
+  // wrong conversation.
+  //
+  // This is not a waterfall listener of its own: `botTasks` installs after `parts`,
+  // so any listener registered here would land after the part-switch hook (which is
+  // prepended and must stay the outermost pre-step middleware). Instead the parts
+  // hook calls this at its very top — through `rt.guardTaskInputPreStep`, the same
+  // cross-module protocol `consumeEmptyTaskWake` already uses — so stray input is
+  // captured or parked before the part-switch logic forwards or carries anything.
+  // The step is refused only when it cannot safely run: the claimed batch was nothing
+  // but strays — either parked (journal still unwritable) or a step-1 wake made purely
+  // of stale input, which must never read as a completed turn. Legitimate input claimed
+  // in the same batch always goes ahead — the strays are stripped by splicing
+  // `payload.messages` IN PLACE, because the continuation DSH passes the final decision
+  // to closes over the original claimed array reference: plain reassignment would leave
+  // the stray in the step and on the task session log while the transfer forwards it to
+  // the foreground (duplicate). Parked strays go to the END of next-turn — never
+  // next-step, where the next step of this same turn would re-claim them immediately,
+  // and never the front, where they would starve legitimate input queued ahead of
+  // them. Sessions whose in-flight work is interrupted by a mid-turn refuse are
+  // re-driven once the rescue drains their parked input, so a refused step never
+  // stalls a task forever; a step-1 refuse is re-evaluated for settlement instead.
+  const guardTaskInputPreStep = async (payload) => {
+    const agent = payload?.agent
+    const id = agent?.id ?? agent?.session?.id
+    const messages = Array.isArray(payload?.messages) ? payload.messages : []
+    if (id === undefined || rt.taskOwners?.get(id) === undefined || messages.length === 0) return undefined
+    const strays = messages.filter(msg => msg?.source?.kind === 'user' && msg.id !== undefined && !skipInterceptIds.has(msg.id))
+    if (strays.length === 0) return undefined
+    const captured = new Set()
+    const parked = []
+    for (const msg of strays) {
+      let outcome = 'wal-failed'
+      try {
+        // The claim already took the message out of the inbox; `alreadyClaimed` skips
+        // the removal and journals the in-hand copy directly.
+        outcome = captureStaleTaskInput(agent, msg, payload.step > 1 ? 'next-step' : 'next-turn', { alreadyClaimed: true })
+      } catch (error) {
+        rt.warn('ds-bot: capturing stray input on background task %s failed: %s', id, error)
+      }
+      if (outcome === 'captured') captured.add(msg.id)
+      else parked.push(msg)
+    }
+    const gone = new Set([...captured, ...parked.map(msg => msg.id)])
+    const surviving = messages.filter(msg => !gone.has(msg.id))
+    // Parked messages (journal still unwritable) go back into the durable inbox at the
+    // END of next-turn — never next-step, where the next step of this same turn would
+    // re-claim them immediately, and never at the front, where they would starve the
+    // legitimate input queued ahead of them — and are flushed before the step decision
+    // so a crash can never drop them. Captured messages are already owned by the
+    // transfer machinery. `inbox.splice` bypasses the wake path, so a parked copy can
+    // never wake the driver on its own.
+    if (parked.length > 0) {
+      for (const msg of parked) {
+        skipInterceptIds.add(msg.id)
+        try {
+          const inbox = agent.inbox
+          if (typeof inbox?.splice === 'function') inbox.splice('next-turn', (inbox.nextTurn ?? []).length, 0, [msg])
+          else inbox?.append?.('next-turn', msg)
+        } catch {}
+        finally { skipInterceptIds.delete(msg.id) }
+      }
+      try {
+        if (typeof ctx.sessions?.flush === 'function') await ctx.sessions.flush(agent.session)
+      } catch {}
+    }
+    // In place, not `payload.messages = surviving`: the continuation DSH passes the
+    // final decision to closes over the original claimed array reference.
+    payload.messages.splice(0, payload.messages.length, ...surviving)
+    // Refuse only a step that cannot safely run — never one carrying legitimate input:
+    // the survivors were already spliced out of the durable inbox by the claim, so a
+    // refuse here would drop them with no crash involved. Legitimate input claimed in
+    // a mixed batch always goes ahead; the parked stray waits in the durable inbox,
+    // where the rescue recaptures it once journal writes recover.
+    if (surviving.length === 0 && (parked.length > 0 || payload.step === 1)) {
+      if (parked.length > 0 && payload.step > 1) {
+        // A mid-turn refuse ends the turn as blocked with the driver chain down,
+        // interrupting work in flight: the rescue re-drives the task once it drains
+        // the parked input. A step-1 refuse never interrupted anything — nothing of
+        // the turn has run yet — so it is re-evaluated for settlement instead.
+        blockedByGuard.add(id)
+      }
+      return 'reject'
+    }
+    return undefined
+  }
 
   ctx.on('agent/inbox/discarded', ({ agent, message } = {}) => {
     const src = message?.source
@@ -3801,6 +4753,15 @@ export function install(rt) {
     if (!isActiveTask(task)) return
 
     const reason = event.data?.reason
+    // A refused turn ends blocked with the driver chain down and the agent not yet
+    // idle (turn/end fires inside session.append): recovery runs at the post-idle
+    // checkpoint instead. Any non-blocked turn end means legitimate work ran again,
+    // so an interrupted-work re-drive is obsolete even if one was still pending.
+    if (reason?.kind === 'blocked') {
+      schedulePostIdleRecovery(id)
+    } else {
+      blockedByGuard.delete(id)
+    }
     // 1. Host shutdown (`disposed`) or steer cut: keep task active.
     if (reason?.kind === 'aborted' && (reason.reason?.kind === 'disposed' || (reason.reason?.kind === 'hook' && reason.reason?.reason === STEER_CUT))) return
     // 2. Context rollover / part switch: old segment yields to the new segment.
@@ -3982,6 +4943,13 @@ export function install(rt) {
     for (const bot of Object.values(state.bots)) {
       stopped = (await stopMemberRoomTasks(roomId, bot.id, reason)) || stopped
     }
+    // Defer WAL unlinking until `rt.onSaved` confirms `deleteRoom`'s `saveForDelete()`
+    // committed the group removal: a crash before that save restores the group, so its
+    // durable journal entries must stay intact until the removal is on disk (#2231).
+    if (rt.readOnly?.() === undefined && typeof roomId === 'string' && roomId !== '') {
+      if (!pendingDeletedWalRooms.has(roomId)) pendingDeletedWalRooms.set(roomId, 'watching')
+      if (typeof rt.onSaved !== 'function') pruneDeletedOwnerTransferWal()
+    }
     return stopped
   }
 
@@ -4112,7 +5080,20 @@ export function install(rt) {
       let report = saved
       if (report === undefined) {
         const agent = ctx.get('agents')?.get(task.sessionId) ?? await rt.resolveAgent(task.sessionId).catch(() => undefined)
-        if (agent !== undefined) report = lastReplyOf(agent.session, task.workDir, { includeCutoff: status === 'completed' }) || undefined
+        if (agent !== undefined) {
+          // A settled task can end with trailing `blocked` guard noise turns after its
+          // real turn (a stale prompt wake the guard refused). Read the reply of the
+          // turn ending at the last REAL turn end instead of the empty noise tail, so
+          // task_read returns the full report instead of the truncated summary.
+          let endEvent
+          if (settled) {
+            const ends = ownSessionEvents(agent.session).filter(ev => ev?.type === 'turn/end')
+            endEvent = ends.at(-1)?.data?.reason?.kind === 'blocked'
+              ? ends.findLast(ev => ev?.data?.reason?.kind !== 'blocked')
+              : undefined
+          }
+          report = lastReplyOf(agent.session, task.workDir, { includeCutoff: status === 'completed', endEvent }) || undefined
+        }
       }
       if (settled && (report !== undefined || !task.summary)) await consumeTaskReport(task, exec.agent)
       const diagnostic = status === 'failed' ? `Error: ${task.error ?? 'unknown error'}`
@@ -4143,6 +5124,13 @@ export function install(rt) {
     noteSendPrompted,
     isHandingOff: id => id !== undefined && [...handoffing.values()].some(record => !record.aborted && record.oldSid === id),
     consumeEmptyTaskWake: id => id !== undefined && rejectEmptyTaskWake.delete(id),
+    // The part-switch pre-step hook calls this before its own logic (see
+    // guardTaskInputPreStep): captured or parked strays are stripped from
+    // `payload.messages`, and 'reject' refuses an empty stale-input-only wake.
+    guardTaskInputPreStep,
+    // Test seam for journal directory durability: tests substitute this to observe
+    // or fail the post-rename directory fsyncs that a power cut relies on (#2231).
+    syncTransferWalDir: fsyncDirSync,
     handoffForeground,
     moveForegroundToBackground,
     spawnBotHandoffTask,
