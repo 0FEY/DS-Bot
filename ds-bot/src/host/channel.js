@@ -315,6 +315,10 @@ export function install(rt) {
       ...(latestTurn !== undefined ? { latestTurn } : {}),
     }
   }
+  const cleanPartsView = segments => {
+    const cleanParts = segments.filter(segment => segment.cleanPart === true).map(segment => segment.sessionId)
+    return cleanParts.length > 0 ? { cleanParts } : {}
+  }
   const view = () => ({
     revision: state.revision,
     workspaceId: state.workspaceId ?? null,
@@ -329,6 +333,7 @@ export function install(rt) {
       const botTasks = readOnlyTasksForBot(state.bots[bot.id])
       return {
         ...bot, sessionId: partId, parts: (segments ?? []).map(segment => segment.sessionId),
+        ...cleanPartsView(segments ?? []),
         ...(botTasks.length > 0 ? { tasks: botTasks } : {}),
         ...(kickoff ? { waiting: true } : {}),
         // `engine` is the Bot's local-agent route, present only on abots.
@@ -340,10 +345,11 @@ export function install(rt) {
     // ones; `parts` the members' hidden group Sessions and their earlier segments,
     // for usage.
     rooms: Object.values(state.rooms).map(({ log, seen, paused, sessions, segments, parts: ownParts, ...room }) => {
-      const parts = [...Object.values(sessions ?? {}), ...Object.values(segments ?? {}).flat().map(segment => segment.sessionId), ...(ownParts ?? []).map(segment => segment.sessionId)]
+      const archived = [...Object.values(segments ?? {}).flat(), ...(ownParts ?? [])]
+      const parts = [...Object.values(sessions ?? {}), ...archived.map(segment => segment.sessionId)]
       const last = (log ?? []).filter(line => line.kind === undefined).at(-1)
       const lastBody = last ? (last.text || (Array.isArray(last.presented) ? last.presented.map(file => presentedFileName(file.path)).join(', ') : '')) : ''
-      return { ...room, sessionId: rt.sessionOfRoom(room), ownParts: (ownParts ?? []).map(segment => segment.sessionId), parts, ...(last ? { lastAt: last.time, preview: last.who === 'User' ? lastBody : `${last.who}：${lastBody}` } : {}) }
+      return { ...room, sessionId: rt.sessionOfRoom(room), ownParts: (ownParts ?? []).map(segment => segment.sessionId), parts, ...cleanPartsView(archived), ...(last ? { lastAt: last.time, preview: last.who === 'User' ? lastBody : `${last.who}：${lastBody}` } : {}) }
     }),
     // Deleted private Bots whose folder, memory and chats stay closed to the others.
     privateArchives: rt.archivesView(),

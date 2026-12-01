@@ -901,6 +901,8 @@ test('dismissing a question carried to a new chat part stops its API run', async
   h.ctx.workspaceRegistry.archiveSession = async () => {}
   h.rt.botOf('b1').failures = { [oldId]: { code: 'CONTEXT_WINDOW_EXCEEDED' } }
   assert.deepEqual(await h.rt.recoverNewPart('b1', oldId), { sessionId: freshId })
+  const { value: roster } = await h.rt.channelCall('state', {})
+  assert.equal(roster.bots.find(bot => bot.id === 'b1').cleanParts, undefined)
   assert.equal(h.rt.state.questions[oldId], undefined)
   assert.equal(h.rt.state.questions[freshId].id, run.pendingAction.actionId)
   assert.equal(h.rt.state.questions[freshId].callSessionId, oldId)
@@ -1024,6 +1026,11 @@ test('new-part after an input-content block keeps old history and waits for new 
   assert.equal(bot.failures, undefined)
   assert.equal(committedNotes.sessionId, freshId)
   assert.equal(committedNotes.foregroundNoteGeneration, freshId)
+  assert.equal(committedNotes.segments.at(-1).cleanPart, true)
+  const { value: roster } = await h.rt.channelCall('state', {})
+  const rosterBot = roster.bots.find(entry => entry.id === 'b1')
+  assert.deepEqual(rosterBot.parts, ['b1-older', oldId])
+  assert.deepEqual(rosterBot.cleanParts, [oldId])
   assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }), [])
   assert.equal(h.rt.coordDb.listInbox(foreground.workId)[0]?.dedupKey, 'note-before-clean')
   assert.equal(h.rt.coordDb.getForegroundWork('b1').sessionId, freshId)
