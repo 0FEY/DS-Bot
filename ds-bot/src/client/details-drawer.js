@@ -9,7 +9,7 @@ import { drawerMenuKeys } from './side-model.js'
 import { BotSettingsForm, InlineText } from './bot-settings.js'
 import { GroupSettingsForm, GroupTodos, ROOM_MODES, roomSubtitle, shownMode } from './group-settings.js'
 import { ModelMenu, modelOf } from './model-menu.js'
-import { ExtraFolders, FolderMenu } from './folder-menu.js'
+import { WorkingFolders } from './folder-menu.js'
 import { MemoryRow } from './memory-panel.js'
 import { ScheduleSummary } from './schedules.js'
 import { useGlide, useMorph } from './motion.js'
@@ -372,16 +372,16 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
         h(BotConnectors, { key: 'connectors', bot, roster, actions, run }),
         h('div', { key: 'folder', className: 'bt-drawer-model' },
           h('div', { className: 'bt-section-title' }, t('Working folder')),
-          h(FolderMenu, { value: bot.workDir, actions, run, wide: true, disabled: roster.readOnly === true, onPick: workDir => run(actions.updateBot(bot.id, { workDir })) }),
-          bot.private === true ? null : h(ExtraFolders, {
-            value: bot.extraDirs ?? [],
-            primary: bot.workDir,
-            local: bot.engine !== undefined,
+          h(WorkingFolders, {
+            workDir: bot.workDir,
+            extraDirs: bot.extraDirs ?? [],
+            multiple: bot.private !== true,
             compact: true,
+            wide: true,
             actions,
             run,
             disabled: roster.readOnly === true,
-            onSave: extraDirs => run(actions.updateBot(bot.id, { extraDirs })),
+            onChange: patch => run(actions.updateBot(bot.id, patch)),
           })),
         roster.readOnly
           ? (bot.instructions ? h(About, { key: `about:${bot.id}`, text: bot.instructions }) : null)

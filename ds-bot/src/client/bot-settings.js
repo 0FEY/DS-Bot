@@ -8,7 +8,7 @@ import { ModelMenu, modelOf } from './model-menu.js'
 import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
 import { presetHint, presetUpdate } from './agent-preset.js'
 import { RunModeCard } from './agent-cards.js'
-import { ExtraFolders, FolderMenu } from './folder-menu.js'
+import { WorkingFolders } from './folder-menu.js'
 import { BotSchedules } from './schedules.js'
 import { BotCapabilitiesCard } from './capability-settings.js'
 import { BotComputerCard } from './computer.js'
@@ -274,11 +274,15 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
           disabled: readOnly || savingPreset, onPick: savePreset,
         }))) : null,
     h(Card, { title: t('Working folder') },
-      h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Folder'))),
-        h(FolderMenu, { value: bot.workDir, actions, run, disabled: readOnly, onPick: workDir => save({ workDir }) })),
-      // A private Bot works in its own folder only.
-      bot.private === true ? null : h(ExtraFolders, { value: bot.extraDirs, primary: bot.workDir, local: bot.engine !== undefined, actions, run, disabled: readOnly, onSave: extraDirs => save({ extraDirs }) })),
+      h(WorkingFolders, {
+        workDir: bot.workDir,
+        extraDirs: bot.extraDirs,
+        multiple: bot.private !== true,
+        actions,
+        run,
+        disabled: readOnly,
+        onChange: patch => save(patch),
+      })),
     h(ApprovalSettings, { target: bot, roster, Card }),
     h(Card, { title: t('Privacy') },
       h(SwitchRow, {

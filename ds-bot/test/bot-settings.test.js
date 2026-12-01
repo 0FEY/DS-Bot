@@ -114,33 +114,34 @@ test('RunModeCard combines Engine and Model into one card without prose hints', 
   assert.doesNotMatch(text, /Answers through this CLI/)
 })
 
-test('extra folders are listed under the working folder and saved sequentially without stale overwrites', async () => {
+test('working folder supports unified multi-select and saves sequentially without stale overwrites', async () => {
   const saved = []
   const actions = { updateBot: (id, patch) => { saved.push([id, patch]); return true } }
   const roster = { mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false }
   const tree = walk(BotSettingsForm({ bot: { ...bot, workDir: '/work', extraDirs: ['/site', '/api'] }, roster, actions, run: fn => fn }))
-  const list = tree.find(node => node.props?.value?.[0] === '/site' && typeof node.props.onSave === 'function')
-  const rows = walk(list.type(list.props))
+  const picker = tree.find(node => node.props?.workDir === '/work' && typeof node.props.onChange === 'function')
+  assert.ok(picker, 'BotSettingsForm renders unified WorkingFolders picker')
+  assert.equal(picker.props.multiple, true)
+  const rows = walk(picker.type(picker.props))
   const remove = rows.find(node => node.props?.['aria-label'] === 'Remove /site')
-  const adder = rows.find(node => node.props?.adding === true)
+  const menu = rows.find(node => node.props?.multiple === true && typeof node.props.onToggle === 'function')
   remove.props.onClick()
-  const last = Promise.all([
-    adder.props.onPick('/docs'),
-    adder.props.onPick('/api'),
-    adder.props.onToggle('/site'),
-    adder.props.onToggle('/work'),
-    adder.props.onAddMany(['/docs', '/web', '/work', '/api']),
+  await Promise.all([
+    menu.props.onToggle('/docs'),
+    menu.props.onToggle('/api'),
+    menu.props.onToggle('/work'),
+    menu.props.onAddMany(['/docs', '/web', '/api']),
   ])
-  await last
-  // Rapid actions serialize against committed state instead of clobbering earlier clicks with stale props.
+  // Rapid actions serialize atomically on { workDir, extraDirs } and promote the next folder when primary is removed.
   assert.deepEqual(JSON.parse(JSON.stringify(saved)), [
-    ['b', { extraDirs: ['/api'] }],
-    ['b', { extraDirs: ['/api', '/docs'] }],
-    ['b', { extraDirs: ['/api', '/docs', '/site'] }],
-    ['b', { extraDirs: ['/api', '/docs', '/site', '/web'] }],
+    ['b', { workDir: '/work', extraDirs: ['/api'] }],
+    ['b', { workDir: '/work', extraDirs: ['/api', '/docs'] }],
+    ['b', { workDir: '/work', extraDirs: ['/docs'] }],
+    ['b', { workDir: '/docs', extraDirs: [] }],
+    ['b', { workDir: '/docs', extraDirs: ['/web', '/api'] }],
   ])
 
-  // A failing save does not poison a queued follow-up toggle.
+  // A failing save does not poison a queued follow-up toggle, and external updates rebase queued operations.
   const cells = []
   let slot = 0
   const realHooks = { useState: react.useState, useRef: react.useRef }
@@ -149,51 +150,55 @@ test('extra folders are listed under the working folder and saved sequentially w
   try {
     const writes = []
     let releaseFirst
-    const onSave = (next) => {
-      writes.push([...next])
+    const onChange = (next) => {
+      writes.push({ workDir: next.workDir, extraDirs: [...next.extraDirs] })
       if (writes.length === 1) return new Promise((resolve) => { releaseFirst = () => resolve(false) })
       return Promise.resolve(true)
     }
-    const renderExtra = (value = []) => {
+    const renderPicker = (workDir, extraDirs = []) => {
       slot = 0
-      return walk(list.type({ value, primary: '/work', actions: {}, run: fn => fn, onSave }))
+      return walk(picker.type({ workDir, extraDirs, multiple: true, actions: {}, run: fn => fn, onChange }))
     }
-    const firstRender = renderExtra([])
-    const menu1 = firstRender.find(node => node.props?.adding === true)
+    const menu1 = renderPicker(undefined, []).find(node => node.props?.multiple === true && typeof node.props.onToggle === 'function')
     const p1 = menu1.props.onToggle('/bad')
     const p2 = menu1.props.onToggle('/good')
     // While in flight, optimistic state includes both selections immediately.
-    const duringFlight = renderExtra([]).find(node => node.props?.adding === true)
-    assert.deepEqual(JSON.parse(JSON.stringify(duringFlight.props.selected)), ['/bad', '/good'])
+    const duringFlight = renderPicker(undefined, []).find(node => node.props?.multiple === true && typeof node.props.onToggle === 'function')
+    assert.equal(duringFlight.props.value, '/bad')
+    assert.deepEqual(JSON.parse(JSON.stringify(duringFlight.props.extraDirs)), ['/good'])
     await Promise.resolve()
     releaseFirst()
     assert.equal(await p1, false)
     assert.equal(await p2, true)
-    assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['/bad'], ['/good']])
+    assert.deepEqual(JSON.parse(JSON.stringify(writes)), [
+      { workDir: '/bad', extraDirs: [] },
+      { workDir: '/good', extraDirs: [] },
+    ])
 
-    // An external value update arriving while saves are pending rebases queued operations
-    // instead of overwriting concurrent additions from another view or Bot tool.
+    // External value update arriving while saves are pending rebases queued operations.
     cells.length = 0
     const extWrites = []
     let releaseExtFirst
-    const onExtSave = (next) => {
-      extWrites.push([...next])
+    const onExtChange = (next) => {
+      extWrites.push({ workDir: next.workDir, extraDirs: [...next.extraDirs] })
       if (extWrites.length === 1) return new Promise((resolve) => { releaseExtFirst = () => resolve(true) })
       return Promise.resolve(true)
     }
-    const renderExt = (value = []) => {
+    const renderExt = (workDir, extraDirs = []) => {
       slot = 0
-      return walk(list.type({ value, primary: '/work', actions: {}, run: fn => fn, onSave: onExtSave }))
+      return walk(picker.type({ workDir, extraDirs, multiple: true, actions: {}, run: fn => fn, onChange: onExtChange }))
     }
-    const extMenu = renderExt([]).find(node => node.props?.adding === true)
+    const extMenu = renderExt('/work', []).find(node => node.props?.multiple === true && typeof node.props.onToggle === 'function')
     const ep1 = extMenu.props.onToggle('/a')
     const ep2 = extMenu.props.onToggle('/b')
     await Promise.resolve()
-    // External change adds `/ext` while `/a` is in flight and `/b` is queued.
-    renderExt(['/ext'])
+    renderExt('/work', ['/ext'])
     releaseExtFirst()
     await Promise.all([ep1, ep2])
-    assert.deepEqual(JSON.parse(JSON.stringify(extWrites)), [['/a'], ['/ext', '/a', '/b']])
+    assert.deepEqual(JSON.parse(JSON.stringify(extWrites)), [
+      { workDir: '/work', extraDirs: ['/a'] },
+      { workDir: '/work', extraDirs: ['/ext', '/a', '/b'] },
+    ])
   } finally {
     Object.assign(react, realHooks)
   }
@@ -202,12 +207,12 @@ test('extra folders are listed under the working folder and saved sequentially w
   const privacy = tree.find(node => node.props?.label === 'Private')
   assert.equal(privacy.props.disabled, true)
   assert.equal(privacy.props.hint, 'Remove its extra folders first.')
-  // A local agent Bot can also configure extra project folders.
+  // A local agent Bot also uses multi-select WorkingFolders.
   const local = settings({ ...bot, workDir: '/work', engine: 'local-codex', extraDirs: ['/site'] })
-  assert.equal(local.some(node => typeof node.props?.onSave === 'function' && Array.isArray(node.props.value) && node.props.local === true), true)
-  // A private Bot has no list to edit.
+  assert.equal(local.some(node => node.props?.workDir === '/work' && node.props?.multiple === true), true)
+  // A private Bot stays single-select.
   const closed = settings({ ...bot, workDir: '/work', private: true })
-  assert.equal(closed.some(node => typeof node.props?.onSave === 'function' && Array.isArray(node.props.value ?? [])), false)
+  assert.equal(closed.some(node => node.props?.workDir === '/work' && node.props?.multiple === false), true)
 })
 
 // One InlineText with working state, so a test can type into it, press keys and blur it.

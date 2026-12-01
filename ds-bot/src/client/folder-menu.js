@@ -13,45 +13,95 @@ const Tick = ({ on }) => h('span', { className: 'bt-model-tick', 'aria-hidden': 
 
 const parsePathLines = text => [...new Set(String(text ?? '').split(/\r?\n/).map(line => line.trim()).filter(Boolean))]
 
-const applyExtraOp = (list, op, primary) => {
-  if (op.type === 'remove') return list.filter(entry => entry !== op.path)
-  if (op.type === 'toggle') {
-    if (!op.path || op.path === primary) return list
-    return list.includes(op.path)
-      ? list.filter(entry => entry !== op.path)
-      : [...list, op.path]
+const normalizeSelection = (workDir, extraDirs = []) => {
+  const primary = workDir || ''
+  const seen = new Set(primary ? [primary] : [])
+  const extras = []
+  for (const entry of extraDirs ?? []) {
+    if (!entry || seen.has(entry)) continue
+    seen.add(entry)
+    extras.push(entry)
   }
-  if (op.type === 'addMany') {
-    const merged = [...list]
-    for (const path of op.paths) {
-      if (!path || path === primary || merged.includes(path)) continue
-      merged.push(path)
-    }
-    return merged
-  }
-  return list
+  return { workDir: primary, extraDirs: extras }
 }
 
-const sameList = (a, b) => a.length === b.length && a.every((entry, idx) => entry === b[idx])
+const selectionKey = sel => JSON.stringify([sel.workDir, sel.extraDirs])
 
-// Where a Bot, or every member of a group, works. `value` is the saved folder; without
-// one a Bot works in the team workspace and a group member in its own folder. `onPick`
-// gets the chosen path, or '' for that default. `team` is the menu for the team workspace
-// itself, which has no default. `adding` picks one or more extra folders in multi-select
-// mode: ticking folders in the list or browser view saves immediately without closing.
+const sameSelection = (a, b) => a.workDir === b.workDir
+  && a.extraDirs.length === b.extraDirs.length
+  && a.extraDirs.every((entry, idx) => entry === b.extraDirs[idx])
+
+export const applyFolderOp = (raw, op) => {
+  const sel = normalizeSelection(raw.workDir, raw.extraDirs)
+  const teamPath = op.teamPath || ''
+  if (op.type === 'resetDefault') {
+    if (sel.workDir === '' && sel.extraDirs.length > 0) {
+      return { workDir: sel.extraDirs[0], extraDirs: sel.extraDirs.slice(1) }
+    }
+    return { workDir: '', extraDirs: [] }
+  }
+  if (op.type === 'remove') {
+    if (!op.path) return sel
+    if (op.path === sel.workDir) {
+      return sel.extraDirs.length > 0
+        ? { workDir: sel.extraDirs[0], extraDirs: sel.extraDirs.slice(1) }
+        : { workDir: '', extraDirs: [] }
+    }
+    if (!sel.extraDirs.includes(op.path)) return sel
+    return { workDir: sel.workDir, extraDirs: sel.extraDirs.filter(entry => entry !== op.path) }
+  }
+  if (op.type === 'toggle') {
+    const { path } = op
+    if (!path) return sel
+    if (teamPath && path === teamPath && sel.workDir === '') {
+      return sel.extraDirs.length > 0
+        ? { workDir: sel.extraDirs[0], extraDirs: sel.extraDirs.slice(1) }
+        : sel
+    }
+    if (path === sel.workDir) {
+      return sel.extraDirs.length > 0
+        ? { workDir: sel.extraDirs[0], extraDirs: sel.extraDirs.slice(1) }
+        : { workDir: '', extraDirs: [] }
+    }
+    if (sel.extraDirs.includes(path)) {
+      return { workDir: sel.workDir, extraDirs: sel.extraDirs.filter(entry => entry !== path) }
+    }
+    if (sel.workDir === '' && sel.extraDirs.length === 0) {
+      return { workDir: path, extraDirs: [] }
+    }
+    return { workDir: sel.workDir, extraDirs: [...sel.extraDirs, path] }
+  }
+  if (op.type === 'addMany') {
+    let workDir = sel.workDir
+    const extraDirs = [...sel.extraDirs]
+    for (const path of op.paths ?? []) {
+      if (!path) continue
+      if (teamPath && path === teamPath && workDir === '') continue
+      if (path === workDir || extraDirs.includes(path)) continue
+      if (workDir === '' && extraDirs.length === 0) workDir = path
+      else extraDirs.push(path)
+    }
+    return { workDir, extraDirs }
+  }
+  return sel
+}
+
+// Where a Bot, or every member of a group, works. `value` is the primary saved folder;
+// without one a Bot works in the team workspace and a group member in its own folder.
+// With `multiple: true`, the same menu lets the user check/uncheck multiple project
+// folders directly without closing on each pick; `team` and private Bots stay single-select.
 export function FolderMenu({
   value,
-  selected = [],
-  primary,
-  max = MAX_EXTRA_DIRS,
+  extraDirs = [],
+  maxExtra = MAX_EXTRA_DIRS,
   group = false,
   team = false,
-  adding = false,
-  compact = false,
+  multiple = false,
   actions,
   run,
   onPick,
   onToggle,
+  onResetDefault,
   onAddMany,
   wide = false,
   disabled = false,
@@ -62,10 +112,22 @@ export function FolderMenu({
   const [draft, setDraft] = useState('')
   const [listing, setListing] = useState(null)
   const [problem, setProblem] = useState('')
-  const multi = adding && typeof onToggle === 'function'
-  const effectivePrimary = primary ?? (group ? undefined : info?.team ?? undefined)
-  const atLimit = adding && Number.isFinite(max) && selected.length >= max
+  const multi = multiple && !team && typeof onToggle === 'function'
   const fallback = group ? t("Each Bot's own folder") : t('Team workspace')
+  const teamPath = !group && info?.team ? info.team : ''
+  const picked = [...(value ? [value] : []), ...(extraDirs ?? []).filter(entry => entry && entry !== value)]
+  const extraCount = (extraDirs ?? []).filter(entry => entry && entry !== value).length
+  const usingDefault = !value
+  const totalSelected = picked.length + (usingDefault && extraCount > 0 ? 1 : 0)
+  const atLimit = multi && Number.isFinite(maxExtra) && extraCount >= maxExtra
+
+  const isPathChecked = (path) => {
+    if (!path) return false
+    if (path === value || (extraDirs ?? []).includes(path)) return true
+    if (teamPath && path === teamPath && usingDefault) return true
+    return false
+  }
+
   const toggle = () => {
     if (isOpen) { close(); return }
     setView('list')
@@ -85,15 +147,22 @@ export function FolderMenu({
     )
   }
   const toggleMulti = (path) => {
-    if (!path || path === effectivePrimary) return
-    const already = selected.includes(path)
+    if (!path) return
+    const already = isPathChecked(path)
     if (!already && atLimit) {
-      setProblem(t('Up to {count} extra folders.', { count: max }))
+      setProblem(t('Up to {count} extra folders.', { count: maxExtra }))
       return
     }
     setProblem('')
-    if (multi) handleSaveResult(onToggle(path))
-    else choose(path)
+    handleSaveResult(onToggle(path, { teamPath }))
+  }
+  const resetDefault = () => {
+    setProblem('')
+    if (multi && typeof onResetDefault === 'function') {
+      handleSaveResult(onResetDefault({ teamPath }))
+      return
+    }
+    choose('')
   }
   const browse = (path) => {
     setProblem('')
@@ -104,23 +173,23 @@ export function FolderMenu({
     close()
     void run(Promise.resolve(actions.folderPick()).then((path) => {
       if (!path) return undefined
-      if (typeof onAddMany === 'function') return onAddMany([path])
+      if (multi && typeof onAddMany === 'function') return onAddMany([path], { teamPath })
       return onPick?.(path)
     }))
   }
   const typed = () => {
-    if (adding) {
+    if (multi) {
       const paths = parsePathLines(draft)
       if (paths.length === 0) return
-      const fresh = paths.filter(path => path !== effectivePrimary && !selected.includes(path))
-      if (Number.isFinite(max) && selected.length + fresh.length > max) {
-        setProblem(t('Up to {count} extra folders.', { count: max }))
+      const next = applyFolderOp({ workDir: value, extraDirs }, { type: 'addMany', paths, teamPath })
+      if (Number.isFinite(maxExtra) && next.extraDirs.length > maxExtra) {
+        setProblem(t('Up to {count} extra folders.', { count: maxExtra }))
         return
       }
       setProblem('')
       close()
       setDraft('')
-      if (typeof onAddMany === 'function') handleSaveResult(onAddMany(paths))
+      if (typeof onAddMany === 'function') handleSaveResult(onAddMany(paths, { teamPath }))
       else for (const path of paths) void onPick?.(path)
       return
     }
@@ -136,35 +205,44 @@ export function FolderMenu({
       seen.add(entry.path)
       out.push(entry)
     }
-    if (value) push({ path: value, title: folderName(value) })
-    if (adding) {
-      for (const path of selected) push({ path, title: folderName(path) })
+    for (const path of picked) push({ path, title: folderName(path) })
+    for (const folder of known) {
+      if (multi && usingDefault && teamPath && folder.path === teamPath) continue
+      push(folder)
     }
-    for (const folder of known) push(folder)
+    if (multi && !usingDefault && teamPath) push({ path: teamPath, title: folderName(teamPath) })
     return out
   })()
-  const parsedDraft = adding ? parsePathLines(draft) : []
-  const hasTopItems = (!team && !adding) || folders.length > 0
+  const parsedDraft = multi ? parsePathLines(draft) : []
+  const hasTopItems = !team || folders.length > 0
   const listView = h('div', { key: 'list', className: 'bt-folder-view' },
-    team || adding ? null : h('button', { type: 'button', role: 'menuitemradio', 'aria-checked': !value, title: group ? undefined : info?.team ?? undefined, onClick: () => choose('') },
-      h('span', { className: 'bt-menu-label' }, fallback), h(Tick, { on: !value })),
+    team ? null : h('button', {
+      type: 'button',
+      role: multi ? 'menuitemcheckbox' : 'menuitemradio',
+      'aria-checked': usingDefault,
+      title: group ? undefined : info?.team ?? undefined,
+      onClick: resetDefault,
+    },
+    h('span', { className: 'bt-folder-copy' },
+      h('span', { className: 'bt-menu-label' }, fallback),
+      !group && info?.team ? h('span', { className: 'bt-folder-path' }, info.team) : null),
+    h(Tick, { on: usingDefault })),
     folders.length > 0 ? h('div', { className: 'bt-model-group', role: 'presentation' }, t('Folders')) : null,
     folders.map((folder) => {
-      if (adding) {
-        const isPrimary = Boolean(effectivePrimary) && folder.path === effectivePrimary
-        const isPicked = selected.includes(folder.path)
-        const blockedByLimit = !isPrimary && !isPicked && atLimit
+      if (multi) {
+        const isPicked = isPathChecked(folder.path)
+        const blockedByLimit = !isPicked && atLimit
         return h('button', {
           key: folder.path,
           type: 'button',
           role: 'menuitemcheckbox',
-          'aria-checked': isPicked || isPrimary,
-          disabled: isPrimary || blockedByLimit,
-          title: blockedByLimit ? t('Up to {count} extra folders.', { count: max }) : folder.path,
+          'aria-checked': isPicked,
+          disabled: blockedByLimit,
+          title: blockedByLimit ? t('Up to {count} extra folders.', { count: maxExtra }) : folder.path,
           onClick: () => toggleMulti(folder.path),
         },
         h('span', { className: 'bt-folder-copy' }, h('span', { className: 'bt-menu-label' }, folder.title), h('span', { className: 'bt-folder-path' }, folder.path)),
-        isPrimary ? h('span', { className: 'bt-tag bt-folder-primary-tag' }, t('Working folder')) : h(Tick, { on: isPicked }))
+        h(Tick, { on: isPicked }))
       }
       return h('button', { key: folder.path, type: 'button', role: 'menuitemradio', 'aria-checked': folder.path === value, title: folder.path, onClick: () => choose(folder.path) },
         h('span', { className: 'bt-folder-copy' }, h('span', { className: 'bt-menu-label' }, folder.title), h('span', { className: 'bt-folder-path' }, folder.path)),
@@ -172,16 +250,16 @@ export function FolderMenu({
     }),
     hasTopItems ? h('div', { className: 'bt-menu-sep', role: 'separator' }) : null,
     info?.picker === 'native' ? h('button', { type: 'button', role: 'menuitem', disabled: atLimit, onClick: pickNative }, h(FolderIcon), h('span', { className: 'bt-menu-label' }, t('Choose a folder…'))) : null,
-    info?.picker === 'browse' ? h('button', { type: 'button', role: 'menuitem', onClick: () => browse(value ?? effectivePrimary) }, h(FolderIcon), h('span', { className: 'bt-menu-label' }, t('Browse folders…'))) : null,
-    h('button', { type: 'button', role: 'menuitem', disabled: atLimit, onClick: () => { setProblem(''); setDraft(adding ? '' : (value ?? '')); setView('type') } }, h(PencilIcon), h('span', { className: 'bt-menu-label' }, adding ? t('Enter paths…') : t('Enter a path…'))),
-    atLimit ? h('div', { className: 'bt-folder-limit' }, t('Up to {count} extra folders.', { count: max })) : null,
+    info?.picker === 'browse' ? h('button', { type: 'button', role: 'menuitem', onClick: () => browse(value ?? (teamPath || undefined)) }, h(FolderIcon), h('span', { className: 'bt-menu-label' }, t('Browse folders…'))) : null,
+    h('button', { type: 'button', role: 'menuitem', disabled: atLimit, onClick: () => { setProblem(''); setDraft(multi ? '' : (value ?? '')); setView('type') } }, h(PencilIcon), h('span', { className: 'bt-menu-label' }, multi ? t('Enter paths…') : t('Enter a path…'))),
+    atLimit ? h('div', { className: 'bt-folder-limit' }, t('Up to {count} extra folders.', { count: maxExtra })) : null,
     multi ? h(Fragment, null,
       h('div', { className: 'bt-menu-sep', role: 'separator' }),
       h('button', { type: 'button', className: 'bt-folder-use', onClick: close },
-        selected.length > 0 ? t('Done ({count})', { count: selected.length }) : t('Done'))) : null)
+        totalSelected > 0 ? t('Done ({count})', { count: totalSelected }) : t('Done'))) : null)
   const typeView = h('div', { key: 'type', className: 'bt-folder-view' },
     h('button', { type: 'button', className: 'bt-folder-back', onClick: () => { setProblem(''); setView('list') } }, h(ChevronLeftIcon), h('span', { className: 'bt-menu-label' }, t('Back'))),
-    adding
+    multi
       ? h('textarea', {
           className: 'bt-folder-input bt-folder-textarea',
           autoFocus: true,
@@ -206,14 +284,13 @@ export function FolderMenu({
     h('button', {
       type: 'button',
       className: 'bt-folder-use',
-      disabled: adding ? parsedDraft.length === 0 : draft.trim() === '',
+      disabled: multi ? parsedDraft.length === 0 : draft.trim() === '',
       onClick: typed,
-    }, adding ? (parsedDraft.length > 1 ? t('Add {count} folders', { count: parsedDraft.length }) : t('Add folder')) : t('Use this folder')))
+    }, multi ? (parsedDraft.length > 1 ? t('Add {count} folders', { count: parsedDraft.length }) : t('Add folder')) : t('Use this folder')))
   const parent = listing?.crumbs?.length > 1 ? listing.crumbs.at(-2) : undefined
   const inside = listing?.entries?.filter(entry => !entry.hidden) ?? []
-  const currentIsPrimary = Boolean(listing?.path && effectivePrimary && listing.path === effectivePrimary)
-  const currentIsPicked = Boolean(listing?.path && selected.includes(listing.path))
-  const currentBlockedByLimit = !currentIsPrimary && !currentIsPicked && atLimit
+  const currentIsPicked = Boolean(listing?.path && isPathChecked(listing.path))
+  const currentBlockedByLimit = !currentIsPicked && atLimit
   const browseView = listing ? h('div', { key: `browse:${listing.path}`, className: 'bt-folder-view' },
     h('button', { type: 'button', className: 'bt-folder-back', onClick: () => { setProblem(''); setView('list') } }, h(ChevronLeftIcon), h('span', { className: 'bt-menu-label' }, t('Back'))),
     h('div', { className: 'bt-folder-path bt-folder-here' }, listing.path),
@@ -223,9 +300,8 @@ export function FolderMenu({
         return h('button', { key: entry.path, type: 'button', role: 'menuitem', onClick: () => browse(entry.path) },
           h(FolderIcon), h('span', { className: 'bt-menu-label' }, entry.name), h(ChevronRightIcon))
       }
-      const isPrimary = Boolean(effectivePrimary) && entry.path === effectivePrimary
-      const isPicked = selected.includes(entry.path)
-      const blockedByLimit = !isPrimary && !isPicked && atLimit
+      const isPicked = isPathChecked(entry.path)
+      const blockedByLimit = !isPicked && atLimit
       return h('div', { key: entry.path, className: 'bt-folder-browse-row' },
         h('button', { type: 'button', className: 'bt-folder-browse-nav', title: entry.path, onClick: () => browse(entry.path) },
           h(FolderIcon), h('span', { className: 'bt-menu-label' }, entry.name), h(ChevronRightIcon)),
@@ -233,88 +309,96 @@ export function FolderMenu({
           type: 'button',
           role: 'menuitemcheckbox',
           className: 'bt-folder-pick-toggle',
-          'aria-checked': isPicked || isPrimary,
-          'data-picked': isPicked || isPrimary || undefined,
-          disabled: isPrimary || blockedByLimit,
-          'aria-label': isPrimary ? t('Working folder') : isPicked ? t('Remove {folder}', { folder: entry.path }) : t('Add {folder}', { folder: entry.path }),
-          title: isPrimary ? t('Working folder') : blockedByLimit ? t('Up to {count} extra folders.', { count: max }) : isPicked ? t('Remove') : t('Add folder'),
+          'aria-checked': isPicked,
+          'data-picked': isPicked || undefined,
+          disabled: blockedByLimit,
+          'aria-label': isPicked ? t('Remove {folder}', { folder: entry.path }) : t('Add {folder}', { folder: entry.path }),
+          title: blockedByLimit ? t('Up to {count} extra folders.', { count: maxExtra }) : isPicked ? t('Remove') : t('Add folder'),
           onClick: () => toggleMulti(entry.path),
-        }, isPicked || isPrimary ? h(CheckIcon) : h(PlusIcon)))
+        }, isPicked ? h(CheckIcon) : h(PlusIcon)))
     }),
     inside.length === 0 ? h('div', { className: 'bt-model-none' }, t('No folders inside.')) : null,
     listing.truncated ? h('div', { className: 'bt-folder-path bt-folder-here' }, t('Some folders are not shown.')) : null,
-    atLimit ? h('div', { className: 'bt-folder-limit' }, t('Up to {count} extra folders.', { count: max })) : null,
+    atLimit ? h('div', { className: 'bt-folder-limit' }, t('Up to {count} extra folders.', { count: maxExtra })) : null,
     h('div', { className: 'bt-menu-sep', role: 'separator' }),
     multi
       ? h('div', { className: 'bt-folder-browse-foot' },
         h('button', {
           type: 'button',
           className: 'bt-folder-use',
-          disabled: currentIsPrimary || currentBlockedByLimit,
+          disabled: currentBlockedByLimit,
           onClick: () => toggleMulti(listing.path),
-        }, currentIsPrimary ? t('Working folder') : currentIsPicked ? t('Remove this folder') : t('Add this folder')),
+        }, currentIsPicked ? t('Remove this folder') : t('Add this folder')),
         h('button', { type: 'button', className: 'bt-folder-done', onClick: close },
-          selected.length > 0 ? t('Done ({count})', { count: selected.length }) : t('Done')))
+          totalSelected > 0 ? t('Done ({count})', { count: totalSelected }) : t('Done')))
       : h('button', { type: 'button', className: 'bt-folder-use', onClick: () => choose(listing.path) }, t('Use this folder'))) : null
   const shownView = view === 'type' ? typeView : view === 'browse' && browseView ? browseView : listView
+
+  const triggerName = extraCount > 0
+    ? `${value ? folderName(value) : fallback} +${extraCount}`
+    : value ? folderName(value) : fallback
+  const triggerSub = extraCount > 0
+    ? picked.map(folderName).join(', ')
+    : value || null
+  const triggerTitle = extraCount > 0
+    ? (usingDefault ? [fallback, ...picked] : picked).join('\n')
+    : value
+
   return h(Fragment, null,
-    compact && adding
-      ? h('button', {
-          ref: button,
-          type: 'button',
-          className: 'bt-folder-chip bt-folder-chip-add',
-          'aria-haspopup': 'menu',
-          'aria-expanded': isOpen,
-          'aria-label': t('Add extra folders'),
-          onClick: toggle,
-          disabled,
-        }, h(PlusIcon), h('span', null, t('Add folders')))
-      : h('button', {
-          ref: button, type: 'button', className: 'bt-model-trigger', 'data-wide': wide || undefined,
-          'aria-haspopup': 'menu', 'aria-expanded': isOpen, 'aria-label': adding ? t('Add extra folders') : team ? t('Team workspace: {folder}', { folder: value ?? '' }) : t('Working folder: {folder}', { folder: value ?? fallback }),
-          title: value, onClick: toggle, disabled,
-        },
-        h('span', { className: 'bt-model-copy' },
-          h('span', { className: 'bt-model-name' }, adding ? t('Add folders') : value ? folderName(value) : fallback),
-          value ? h('span', { className: 'bt-model-provider' }, value) : null),
-        h(Caret)),
-    shownPlace ? createPortal(h('div', { ref: menu, className: `bt-menu bt-model-menu bt-folder-menu${shownPlace.bottom !== undefined ? ' bt-menu-up' : ''}`, role: 'menu', 'aria-label': adding ? t('Extra folders') : team ? t('Team workspace') : t('Working folder'), style: shownPlace, 'data-leaving': leaving || undefined },
+    h('button', {
+      ref: button, type: 'button', className: 'bt-model-trigger', 'data-wide': wide || undefined,
+      'aria-haspopup': 'menu', 'aria-expanded': isOpen,
+      'aria-label': team ? t('Team workspace: {folder}', { folder: value ?? '' }) : t('Working folder: {folder}', { folder: triggerName }),
+      title: triggerTitle, onClick: toggle, disabled,
+    },
+    h('span', { className: 'bt-model-copy' },
+      h('span', { className: 'bt-model-name' }, triggerName),
+      triggerSub ? h('span', { className: 'bt-model-provider' }, triggerSub) : null),
+    h(Caret)),
+    shownPlace ? createPortal(h('div', { ref: menu, className: `bt-menu bt-model-menu bt-folder-menu${shownPlace.bottom !== undefined ? ' bt-menu-up' : ''}`, role: 'menu', 'aria-label': team ? t('Team workspace') : t('Working folder'), style: shownPlace, 'data-leaving': leaving || undefined },
       shownView,
       problem ? h('div', { className: 'bt-folder-error', role: 'alert' }, problem) : null), document.body) : null)
 }
 
-// The folders a Bot, or every member of a group, works in besides its working folder:
-// a row with the multi-select menu, then one row each with a remove button. `onSave` gets
-// the whole new list. Rapid clicks apply optimistically and execute sequentially so an
-// in-flight save never overwrites a newer selection with stale props.
-export function ExtraFolders({ value = [], primary, group = false, local = false, compact = false, actions, run, onSave, disabled = false }) {
+// Unified working-folder picker for a Bot or group: one multi-select `Working folder`
+// menu (single-select for private Bots) backed by `workDir` + `extraDirs`. Rapid clicks
+// apply optimistically and serialize onto the latest committed baseline so concurrent
+// updates never clobber one another.
+export function WorkingFolders({
+  workDir,
+  extraDirs = [],
+  group = false,
+  multiple = true,
+  compact = false,
+  wide = false,
+  actions,
+  run,
+  onChange,
+  disabled = false,
+}) {
+  const serverSel = normalizeSelection(workDir, extraDirs)
+  const serverKey = selectionKey(serverSel)
   const [optimistic, setOptimistic] = useState(null)
-  const committedRef = useRef(value)
+  const committedRef = useRef(serverSel)
   const lastSubmittedKeyRef = useRef(null)
   const pendingQueueRef = useRef([])
   const queueRef = useRef(Promise.resolve())
-  const primaryRef = useRef(primary)
-  primaryRef.current = primary
-  const onSaveRef = useRef(onSave)
-  onSaveRef.current = onSave
-  const valueKey = value.join('\0')
-  const prevValueKeyRef = useRef(valueKey)
+  const onChangeRef = useRef(onChange)
+  onChangeRef.current = onChange
+  const prevServerKeyRef = useRef(serverKey)
 
   const deriveOptimistic = () => pendingQueueRef.current.reduce(
-    (acc, item) => applyExtraOp(acc, item, primaryRef.current),
+    (acc, item) => applyFolderOp(acc, item),
     committedRef.current,
   )
 
-  if (prevValueKeyRef.current !== valueKey) {
-    prevValueKeyRef.current = valueKey
-    // External updates (e.g. from another drawer/settings view or a Bot tool) always rebase
-    // our committed baseline so queued saves merge into the newest server list instead of
-    // overwriting concurrent additions. Ignore our own echoed write.
-    if (pendingQueueRef.current.length === 0 || valueKey !== lastSubmittedKeyRef.current) {
-      committedRef.current = value
+  if (prevServerKeyRef.current !== serverKey) {
+    prevServerKeyRef.current = serverKey
+    if (pendingQueueRef.current.length === 0 || serverKey !== lastSubmittedKeyRef.current) {
+      committedRef.current = serverSel
     }
   } else if (pendingQueueRef.current.length === 0 && optimistic === null) {
-    committedRef.current = value
+    committedRef.current = serverSel
   }
 
   useEffect(() => {
@@ -322,16 +406,16 @@ export function ExtraFolders({ value = [], primary, group = false, local = false
       if (optimistic !== null) setOptimistic(null)
     } else {
       const nextPreview = deriveOptimistic()
-      if (!optimistic || !sameList(nextPreview, optimistic)) setOptimistic(nextPreview)
+      if (!optimistic || !sameSelection(nextPreview, optimistic)) setOptimistic(nextPreview)
     }
-  }, [valueKey, optimistic])
+  }, [serverKey, optimistic])
 
-  const shown = optimistic ?? value
+  const shown = optimistic ?? serverSel
 
   const enqueue = (op) => {
     const base = pendingQueueRef.current.length > 0 ? deriveOptimistic() : committedRef.current
-    const preview = applyExtraOp(base, op, primaryRef.current)
-    if (sameList(preview, base)) return undefined
+    const preview = applyFolderOp(base, op)
+    if (sameSelection(preview, base)) return undefined
     const entry = { ...op }
     pendingQueueRef.current = [...pendingQueueRef.current, entry]
     setOptimistic(preview)
@@ -344,16 +428,14 @@ export function ExtraFolders({ value = [], primary, group = false, local = false
 
     const task = queueRef.current.then(async () => {
       const before = committedRef.current
-      const next = applyExtraOp(before, entry, primaryRef.current)
-      if (sameList(next, before)) return true
-      lastSubmittedKeyRef.current = next.join('\0')
-      const result = await onSaveRef.current(next)
+      const next = applyFolderOp(before, entry)
+      if (sameSelection(next, before)) return true
+      lastSubmittedKeyRef.current = selectionKey(next)
+      const result = await onChangeRef.current({ workDir: next.workDir, extraDirs: next.extraDirs })
       if (result === false) return false
-      // If an external value update arrived while this save was in flight, rebase this
-      // operation onto the newer committed baseline rather than reverting to `next`.
       committedRef.current = committedRef.current === before
         ? next
-        : applyExtraOp(committedRef.current, entry, primaryRef.current)
+        : applyFolderOp(committedRef.current, entry)
       return result
     })
 
@@ -365,67 +447,69 @@ export function ExtraFolders({ value = [], primary, group = false, local = false
     return settled
   }
 
-  const togglePath = path => enqueue({ type: 'toggle', path })
-  const addPaths = paths => enqueue({ type: 'addMany', paths })
-  const removePath = path => enqueue({ type: 'remove', path })
+  const picked = [...(shown.workDir ? [shown.workDir] : []), ...shown.extraDirs]
+  const showSelectedList = multiple && shown.extraDirs.length > 0
 
-  if (compact) {
-    return h('div', { className: 'bt-folder-chips' },
-      shown.map(path => h('span', { key: path, className: 'bt-folder-chip', title: path },
-        h('span', { className: 'bt-folder-chip-name' }, folderName(path)),
-        disabled ? null : h('button', {
-          type: 'button',
-          className: 'bt-folder-chip-x',
-          'aria-label': t('Remove {folder}', { folder: path }),
-          title: t('Remove'),
-          onClick: () => { void removePath(path) },
-        }, '×'))),
-      h(FolderMenu, {
-        adding: true,
-        compact: true,
+  const menuProps = multiple
+    ? {
+        value: shown.workDir || undefined,
+        extraDirs: shown.extraDirs,
         group,
-        selected: shown,
-        primary,
+        multiple: true,
+        wide,
         actions,
         run,
         disabled,
-        onToggle: togglePath,
-        onAddMany: addPaths,
-        onPick: path => addPaths([path]),
-      }))
+        onToggle: (path, meta) => enqueue({ type: 'toggle', path, teamPath: meta?.teamPath }),
+        onResetDefault: meta => enqueue({ type: 'resetDefault', teamPath: meta?.teamPath }),
+        onAddMany: (paths, meta) => enqueue({ type: 'addMany', paths, teamPath: meta?.teamPath }),
+        onPick: path => enqueue({ type: 'addMany', paths: [path] }),
+      }
+    : {
+        value: shown.workDir || undefined,
+        group,
+        multiple: false,
+        wide,
+        actions,
+        run,
+        disabled,
+        onPick: path => onChangeRef.current({ workDir: path }),
+      }
+
+  if (compact) {
+    return h(Fragment, null,
+      h(FolderMenu, menuProps),
+      showSelectedList
+        ? h('div', { className: 'bt-folder-chips' },
+            picked.map(path => h('span', { key: path, className: 'bt-folder-chip', title: path },
+              h('span', { className: 'bt-folder-chip-name' }, folderName(path)),
+              disabled ? null : h('button', {
+                type: 'button',
+                className: 'bt-folder-chip-x',
+                'aria-label': t('Remove {folder}', { folder: path }),
+                title: t('Remove'),
+                onClick: () => { void enqueue({ type: 'remove', path }) },
+              }, '×'))))
+        : null)
   }
 
-  const hint = group
-    ? t('Every member also reads and changes files here, without asking you each time.')
-    : local
-      ? t('The Bot also works in these project folders.')
-      : t('The Bot also reads and changes files here, without asking you each time.')
+  const totalCount = picked.length + (!shown.workDir && shown.extraDirs.length > 0 ? 1 : 0)
   return h(Fragment, null,
     h('div', { className: 'bt-set-row bt-bs-row' },
       h('span', { className: 'bt-set-copy' },
-        h('span', { className: 'bt-bs-label' }, shown.length > 0 ? `${t('Extra folders')} · ${shown.length}` : t('Extra folders')),
-        h('span', { className: 'bt-set-hint' }, hint)),
-      h(FolderMenu, {
-        adding: true,
-        group,
-        selected: shown,
-        primary,
-        actions,
-        run,
-        disabled,
-        onToggle: togglePath,
-        onAddMany: addPaths,
-        onPick: path => addPaths([path]),
-      })),
-    shown.map(path => h('div', { key: path, className: 'bt-set-row bt-bs-row' },
-      h('span', { className: 'bt-set-copy', title: path },
-        h('span', { className: 'bt-bs-label' }, folderName(path)),
-        h('span', { className: 'bt-set-hint bt-folder-path' }, path)),
-      h('button', {
-        type: 'button', className: 'bt-x', disabled,
-        'aria-label': t('Remove {folder}', { folder: path }), title: t('Remove'),
-        onClick: () => { void removePath(path) },
-      }, '×'))))
+        h('span', { className: 'bt-bs-label' }, showSelectedList ? `${t('Folders')} · ${totalCount}` : t('Folder'))),
+      h(FolderMenu, menuProps)),
+    showSelectedList
+      ? picked.map(path => h('div', { key: path, className: 'bt-set-row bt-bs-row' },
+          h('span', { className: 'bt-set-copy', title: path },
+            h('span', { className: 'bt-bs-label' }, folderName(path)),
+            h('span', { className: 'bt-set-hint bt-folder-path' }, path)),
+          h('button', {
+            type: 'button', className: 'bt-x', disabled,
+            'aria-label': t('Remove {folder}', { folder: path }), title: t('Remove'),
+            onClick: () => { void enqueue({ type: 'remove', path }) },
+          }, '×')))
+      : null)
 }
 
 export const FOLDER_CSS = `
@@ -441,7 +525,6 @@ export const FOLDER_CSS = `
 .bt-menu .bt-folder-use{justify-content:center;font-weight:500;color:var(--bt-accent)}
 .bt-menu .bt-folder-use:disabled{color:var(--bt-ink-3);cursor:default;background:none}
 .bt-menu .bt-folder-done{justify-content:center;color:var(--bt-ink-2);font-weight:500}
-.bt-folder-primary-tag{flex:none;font-size:11px}
 .bt-folder-limit{padding:4px 8px 2px;font-size:11px;line-height:15px;color:var(--bt-ink-3)}
 .bt-folder-browse-row{display:flex;align-items:center;gap:2px}
 .bt-menu .bt-folder-browse-nav{flex:1;min-width:0}
@@ -455,10 +538,6 @@ export const FOLDER_CSS = `
 .bt-folder-chip-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-folder-chip-x{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;margin-right:-2px;padding:0;border:0;border-radius:999px;background:none;color:var(--bt-ink-3);font:inherit;font-size:13px;line-height:1;cursor:pointer}
 .bt-folder-chip-x:hover{background:var(--bt-hover);color:var(--bt-ink)}
-.bt-folder-chip-add{border-style:dashed;background:none;color:var(--bt-ink-2);cursor:pointer}
-.bt-folder-chip-add:hover{background:var(--bt-hover);color:var(--bt-ink);border-color:var(--bt-line-2)}
-.bt-folder-chip-add:disabled{opacity:.6;cursor:default}
-.bt-folder-chip-add svg{width:12px;height:12px;flex:none}
 .bt-model-trigger:disabled{opacity:.6;cursor:default}
 .bt-folder-error{padding:4px 8px;font-size:12px;line-height:16px;color:var(--bt-danger);overflow-wrap:anywhere}
 @media (prefers-reduced-motion:reduce){.bt-folder-view{animation:none}}
