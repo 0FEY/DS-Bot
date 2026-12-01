@@ -1820,6 +1820,7 @@ export function install(rt) {
           const target = askWaits[0].targetWorkId ? db.getWork(askWaits[0].targetWorkId) : undefined
           lines.push(`waiting for ${nameOf(target?.botId) ?? 'the caller'} to answer a question on ${work.workRef ?? work.workId}`)
         } else if (callWaits.length > 0 && work.status !== 'running') {
+          let stalledWaitCount = 0
           const describeCallWait = (w) => {
             const child = w.targetWorkId ? db.getWork(w.targetWorkId) : undefined
             const label = child?.roomId
@@ -1831,14 +1832,15 @@ export function install(rt) {
                 ? child.status
                 : undefined
             if (stalledStatus === undefined) return label
+            stalledWaitCount += 1
             const ref = child?.workRef ? ` #${child.workRef}` : ''
             return `${label}${ref} (${stalledStatus})`
           }
           const names = [...new Set(callWaits.map(describeCallWait))]
           const unreadResults = db.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 100 })
             .filter(msg => msg.kind === 'result')
-          const blockedHint = unreadResults.length > 0
-            ? ` (${unreadResults.length} unread result${unreadResults.length === 1 ? '' : 's'} held behind ${callWaits.length} open wait${callWaits.length === 1 ? '' : 's'}; use cancel_work to clear a stuck wait)`
+          const blockedHint = stalledWaitCount > 0 && unreadResults.length > 0
+            ? ` (${unreadResults.length} unread result${unreadResults.length === 1 ? '' : 's'} held behind ${stalledWaitCount} stalled wait${stalledWaitCount === 1 ? '' : 's'}; use cancel_work to clear a stuck wait)`
             : ''
           lines.push(`waiting for ${names.join(' and ')} to hand back work${blockedHint}`)
         }

@@ -188,16 +188,66 @@ test('sweepStarvedWaitingWorks heals stranded idle children, archives orphaned c
 test('statusOf preserves plain text for live waits while surfacing ref, stalled status, and blocked unread results for stuck waits', async (t) => {
   const { rt } = await startHost(t)
 
-  // Live wait: keeps exact plain phrasing without extra noise.
+  // Live wait: keeps exact plain phrasing without extra noise, even when a sibling result is already queued in inbox.
   const liveParent = rt.coordDb.createWork({ workId: 'task:live-p', workRef: 'W1', botId: 'a', kind: 'task', logicalAddress: 'task:live-p', status: 'waiting' }).work
   const liveChild = rt.coordDb.createWork({ workId: 'task:live-c', workRef: 'W2', botId: 'b', kind: 'task', logicalAddress: 'task:live-c', status: 'running', parentWorkId: liveParent.workId }).work
   rt.coordDb.createCall({ callId: 'c-live', parentWorkId: liveParent.workId, childWorkId: liveChild.workId, callerBotId: 'a', calleeBotId: 'b', returnAddress: liveParent.logicalAddress })
   assert.equal(rt.statusOf('a'), 'waiting for Writer to hand back work')
+  rt.coordDb.receiveMessage({ workId: liveParent.workId, kind: 'result', senderBotId: 'c', bodyPreview: 'Reviewer finished', wake: false })
+  assert.equal(rt.statusOf('a'), 'waiting for Writer to hand back work')
 
   // Held wait with unread result: surfaces ref, paused status, and cancel_work recovery hint.
   rt.coordDb.pauseWork(liveChild.workId, { reason: 'no_progress' })
-  rt.coordDb.receiveMessage({ workId: liveParent.workId, kind: 'result', senderBotId: 'c', bodyPreview: 'Reviewer finished', wake: false })
   const stuckStatus = rt.statusOf('a')
   assert.match(stuckStatus, /Writer #W2 \(paused\)/)
-  assert.match(stuckStatus, /1 unread result held behind 1 open wait; use cancel_work/)
+  assert.match(stuckStatus, /1 unread result held behind 1 stalled wait; use cancel_work/)
+})
+
+test('resumeWork queues parent with unread sibling result when child stays paused, but waits when child is resumed or inbox is empty', (t) => {
+  const db = makeDb(t)
+
+  // Case 1: resumeChain=false with unread sibling result behind a still-paused child -> parent must queue immediately.
+  const p1 = db.createWork({ workId: 'task:res-p1', botId: 'a', kind: 'task', logicalAddress: 'task:res-p1', status: 'waiting' }).work
+  const c1 = db.createWork({ workId: 'task:res-c1', botId: 'b', kind: 'task', logicalAddress: 'task:res-c1', parentWorkId: p1.workId }).work
+  db.createCall({ callId: 'c-res-1', parentWorkId: p1.workId, childWorkId: c1.workId, callerBotId: 'a', calleeBotId: 'b', returnAddress: p1.logicalAddress })
+  db.pauseWork(p1.workId, { pauseChain: true, reason: 'no_progress' })
+  db.receiveMessage({ workId: p1.workId, kind: 'result', senderBotId: 'c', bodyPreview: 'Sibling result', wake: false })
+  const r1 = db.resumeWork(p1.workId, { resumeChain: false })
+  assert.equal(db.getWork(p1.workId).status, 'queued')
+  assert.ok(r1.queuedWorkIds.includes(p1.workId))
+  assert.equal(db.getWork(c1.workId).status, 'paused')
+
+  // Case 2: resumeChain=true resumes both parent and child -> child is live again, so parent waits while child queues.
+  const p2 = db.createWork({ workId: 'task:res-p2', botId: 'a', kind: 'task', logicalAddress: 'task:res-p2', status: 'waiting' }).work
+  const c2 = db.createWork({ workId: 'task:res-c2', botId: 'b', kind: 'task', logicalAddress: 'task:res-c2', parentWorkId: p2.workId }).work
+  db.createCall({ callId: 'c-res-2', parentWorkId: p2.workId, childWorkId: c2.workId, callerBotId: 'a', calleeBotId: 'b', returnAddress: p2.logicalAddress })
+  db.pauseWork(p2.workId, { pauseChain: true, reason: 'no_progress' })
+  db.receiveMessage({ workId: p2.workId, kind: 'result', senderBotId: 'c', bodyPreview: 'Sibling result 2', wake: false })
+  const r2 = db.resumeWork(p2.workId, { resumeChain: true })
+  assert.equal(db.getWork(p2.workId).status, 'waiting')
+  assert.equal(db.getWork(c2.workId).status, 'queued')
+  assert.deepEqual(r2.queuedWorkIds, [c2.workId])
+
+  // Case 3: resumeChain=false with NO unread waking inbox -> parent stays waiting (no ghost turn).
+  const p3 = db.createWork({ workId: 'task:res-p3', botId: 'a', kind: 'task', logicalAddress: 'task:res-p3', status: 'waiting' }).work
+  const c3 = db.createWork({ workId: 'task:res-c3', botId: 'b', kind: 'task', logicalAddress: 'task:res-c3', parentWorkId: p3.workId }).work
+  db.createCall({ callId: 'c-res-3', parentWorkId: p3.workId, childWorkId: c3.workId, callerBotId: 'a', calleeBotId: 'b', returnAddress: p3.logicalAddress })
+  db.pauseWork(p3.workId, { pauseChain: true, reason: 'no_progress' })
+  const r3 = db.resumeWork(p3.workId, { resumeChain: false })
+  assert.equal(db.getWork(p3.workId).status, 'waiting')
+  assert.deepEqual(r3.queuedWorkIds, [])
+})
+
+test('sweepStarvedWaitingWorks also wakes works holding an unread answer behind a paused child wait', (t) => {
+  const db = makeDb(t)
+  const parent = db.createWork({ workId: 'task:ans-p', botId: 'a', kind: 'task', logicalAddress: 'task:ans-p', status: 'waiting' }).work
+  const pausedChild = db.createWork({ workId: 'task:ans-c', botId: 'b', kind: 'task', logicalAddress: 'task:ans-c', parentWorkId: parent.workId }).work
+  db.createCall({ callId: 'c-ans', parentWorkId: parent.workId, childWorkId: pausedChild.workId, callerBotId: 'a', calleeBotId: 'b', returnAddress: parent.logicalAddress })
+  db.pauseWork(pausedChild.workId, { reason: 'no_progress' })
+  db.receiveMessage({ workId: parent.workId, kind: 'answer', senderBotId: 'c', bodyPreview: 'Yes, proceed', wake: false })
+  db.parkWaiting(parent.workId)
+
+  const swept = db.sweepStarvedWaitingWorks()
+  assert.ok(swept.results.some(r => r.workId === parent.workId && r.reason === 'held_wait_unblocked'))
+  assert.equal(db.getWork(parent.workId).status, 'queued')
 })

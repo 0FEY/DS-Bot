@@ -2679,22 +2679,34 @@ export function openCoordinationDb({
       const ts = now()
       const resumedWorkIds = []
       const queuedWorkIds = []
+      const clearPause = db.prepare(`
+        UPDATE works
+        SET status = 'waiting',
+            pause_reason = NULL,
+            pause_detail_json = NULL,
+            stagnation_count = CASE WHEN ? = 1 THEN 0 ELSE stagnation_count END,
+            stagnation_key = CASE WHEN ? = 1 THEN NULL ELSE stagnation_key END,
+            progress_signature = CASE WHEN ? = 1 THEN NULL ELSE progress_signature END,
+            updated_at = ?
+        WHERE work_id = ?
+      `)
+      const markQueued = db.prepare("UPDATE works SET status = 'queued', updated_at = ? WHERE work_id = ?")
+      // Pass 1: move all resumed targets out of paused/needs_verification first so
+      // `blockingRequiredWaitsFor` sees concurrently resumed children as live again.
       for (const target of targets) {
-        const openReqWaits = stmt.countOpenRequiredWaits.get(target.work_id).n
-        const nextStatus = openReqWaits > 0 ? 'waiting' : 'queued'
-        db.prepare(`
-          UPDATE works
-          SET status = ?,
-              pause_reason = NULL,
-              pause_detail_json = NULL,
-              stagnation_count = CASE WHEN ? = 1 THEN 0 ELSE stagnation_count END,
-              stagnation_key = CASE WHEN ? = 1 THEN NULL ELSE stagnation_key END,
-              progress_signature = CASE WHEN ? = 1 THEN NULL ELSE progress_signature END,
-              updated_at = ?
-          WHERE work_id = ?
-        `).run(nextStatus, resetProgress ? 1 : 0, resetProgress ? 1 : 0, resetProgress ? 1 : 0, ts, target.work_id)
+        clearPause.run(resetProgress ? 1 : 0, resetProgress ? 1 : 0, resetProgress ? 1 : 0, ts, target.work_id)
         resumedWorkIds.push(target.work_id)
-        if (nextStatus === 'queued') {
+      }
+      // Pass 2: queue targets with no open required waits, or non-group targets that have
+      // unread waking inbox items and zero live blocking required waits remaining.
+      for (const target of targets) {
+        stmt.cancelStaleRequiredCallWaits.run(ts, ts, target.work_id)
+        const openReqWaits = stmt.countOpenRequiredWaits.get(target.work_id).n
+        const shouldQueue = openReqWaits === 0
+          || (blockingRequiredWaitsFor(target) === 0
+            && stmt.hasUnreadWakingAfter.get(target.work_id, 0) !== undefined)
+        if (shouldQueue) {
+          markQueued.run(ts, target.work_id)
           const refreshed = stmt.getWork.get(target.work_id)
           enqueueReadyInternal(refreshed, refreshed.kind === 'foreground' ? 'foreground' : refreshed.priority, reason, ts)
           queuedWorkIds.push(target.work_id)
@@ -2966,7 +2978,7 @@ export function openCoordinationDb({
             SELECT 1 FROM inbox i
             WHERE i.work_id = w.work_id
               AND i.read_at IS NULL
-              AND i.kind IN ('request', 'revise', 'ask', 'result')
+              AND i.kind <> 'note'
           )
       `).all()
       for (const work of unblockedUnread) {
