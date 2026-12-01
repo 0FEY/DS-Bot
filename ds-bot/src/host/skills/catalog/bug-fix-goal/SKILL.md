@@ -1,6 +1,6 @@
 ---
 name: bug-fix-goal
-description: A playbook for running a bug fix as a group goal — reproduce, find the cause, fix with a failing test first, and review by a different member, using group_goal, delegate_work and post_to_group.
+description: A playbook for running a bug fix as a group goal — reproduce, find the cause, fix with a failing test first, and review by a different member, using group_goal and delegate_work.
 ---
 
 # Run a bug fix as a group goal
@@ -18,7 +18,7 @@ Set the goal with group_goal start. Use the user's words for the objective. Acce
 
 ## Handing out work
 
-- Give each task to one member by name with delegate_work, or with @Name in post_to_group when the whole group should see it.
+- Give each task to one member by name with delegate_work. When the whole group should see it, write @Name in your reply in the group; post_to_group is only for posting into the group from somewhere else.
 - Hand out only the tasks of the current stage. Move to the next stage only when the current stage's acceptance is met and its evidence is in the group.
 - If a member's evidence does not meet acceptance, send the task back with what is missing.
 - When the user changes direction, update the goal with group_goal revise before you go on.

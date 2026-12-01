@@ -24,6 +24,7 @@ test('the bug-fix goal playbook uses only existing group tools and sharpen-ask d
   const playbook = BUILTIN_CAPABILITIES['bug-fix-goal'].content
   for (const [tool] of playbook.matchAll(/\b[a-z]+_[a-z_]+\b/g)) assert.match(tools, new RegExp(`name: '${tool}'`), tool)
   assert.match(playbook, /group_goal start/)
+  for (const line of BUILTIN_CAPABILITIES['bug-fix-goal'].description.split('\n').concat(playbook.split('\n')).filter(line => line.includes('post_to_group'))) assert.match(line, /from somewhere else/, line)
   assert.match(BUILTIN_CAPABILITIES['sharpen-ask'].content, /goal-grill/)
   const grill = readFileSync(new URL('../src/host/skills/goal-grill/SKILL.md', import.meta.url), 'utf8')
   for (const name of CATALOG_SKILLS) assert.doesNotMatch(grill, new RegExp(name))
