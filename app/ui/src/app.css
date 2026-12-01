@@ -379,24 +379,19 @@ button.dsb-sub-crumb:focus-visible{outline:2px solid var(--bt-accent);outline-of
 .dsb-compaction[data-open] .dsb-compaction-chev{transform:rotate(90deg)}
 .dsb-compaction-summary{margin:0 auto;max-width:min(680px,100%);padding:10px 12px;border-radius:12px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line);color:var(--bt-ink-2);font-size:13px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;box-sizing:border-box}
 
-.dsb-slot-error,.dsb-session-error,.dsb-card-error{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 0;padding:8px 12px;border-radius:12px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line);color:var(--bt-ink-2);font-size:13px;line-height:18px;box-sizing:border-box}
+.dsb-slot-error,.dsb-session-error,.dsb-card-error:not(.dv-view){display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 0;padding:8px 12px;border-radius:12px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line);color:var(--bt-ink-2);font-size:13px;line-height:18px;box-sizing:border-box}
 .dsb-session-error{margin:0 0 10px}
-.dsb-card-error{width:100%;max-width:min(992px,100%);justify-content:flex-start;pointer-events:auto}
-.dsb-card-error-card{flex-direction:column;align-items:stretch;gap:10px;max-width:var(--bt-chat-w,748px);margin:0 auto 8px;padding:14px 16px;border-radius:16px;background:var(--bt-card);box-shadow:0 1px 3px rgba(20,20,20,.04),inset 0 0 0 1px var(--bt-line);color:var(--bt-ink);font-size:14px;line-height:20px}
-body[data-ds-dark-theme] .dsb-card-error-card{box-shadow:0 1px 3px rgba(0,0,0,.22),inset 0 0 0 1px var(--bt-line-2)}
-.dsb-card-error-head{display:flex;align-items:flex-start;gap:8px;min-width:0}
+.dsb-card-error{pointer-events:auto}
+.dsb-card-error:not(.dv-view){width:100%;max-width:min(992px,100%);justify-content:flex-start}
 .dsb-card-error-dot{flex:none;width:7px;height:7px;border-radius:50%;corner-shape:round;background:var(--bt-danger)}
-.dsb-card-error-card .dsb-card-error-dot{margin-top:6.5px}
 .dsb-card-error-text{flex:1 1 auto;min-width:0;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.dsb-card-error-card .dsb-card-error-text{color:var(--bt-ink);font-weight:500}
 .dsb-card-error-actions{flex:none;display:inline-flex;align-items:center;gap:6px;margin-left:auto}
-.dsb-card-error-card .dsb-card-error-actions{flex-wrap:wrap;gap:8px;margin-left:15px}
 .dsb-chat-error{flex:1 1 auto;min-height:0;display:flex;align-items:center;justify-content:center;padding:72px 24px 32px;box-sizing:border-box}
 .dsb-chat-error-card{display:flex;flex-direction:column;align-items:center;gap:12px;max-width:360px;width:100%;padding:16px 20px;border-radius:16px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line);color:var(--bt-ink);text-align:center;box-sizing:border-box}
 .dsb-chat-error-head{display:flex;align-items:center;justify-content:center;gap:8px;min-width:0}
 .dsb-chat-error-text{font-size:14px;line-height:20px;color:var(--bt-ink);overflow-wrap:anywhere}
 .dsb-chat-error-actions{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:8px}
-.bt-fail.bt-card-error{pointer-events:auto}
+.bt-card-error{pointer-events:auto}
 
 /* Composer "@" mention, "+ -> Reference a chat", and "/" slash command menu. */
 .dsb-cmenu{position:absolute;left:0;right:0;bottom:calc(100% + 8px);z-index:40;max-width:420px;max-height:280px;overflow-y:auto;display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:12px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line-2),var(--bt-dialog-shadow);box-sizing:border-box}

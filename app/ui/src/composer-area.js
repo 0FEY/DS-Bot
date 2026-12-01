@@ -1703,6 +1703,7 @@ export const ComposerArea = memo(function ComposerArea({
   const dock = (dockName, element) => h(CardErrorBoundary, {
     name: `dock:${dockName}`,
     resetKey: activeSessionId,
+    raised: true,
     actions,
   }, element)
 

@@ -51465,30 +51465,66 @@ var import_react40 = require("react");
 var HAS_COMPONENT = typeof import_react40.Component === "function";
 var BaseComponent = HAS_COMPONENT ? import_react40.Component : class {
 };
-function renderCardErrorFallback({ key, name = "card", message, onRetry } = {}) {
+var ViewAlertIcon = () => (0, import_react40.createElement)(
+  "svg",
+  {
+    width: 16,
+    height: 16,
+    viewBox: "0 0 20 20",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.6,
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    "aria-hidden": true
+  },
+  (0, import_react40.createElement)("path", { d: "M10 3.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z" }),
+  (0, import_react40.createElement)("path", { d: "M10 9.25v4" }),
+  (0, import_react40.createElement)("path", { d: "M10 6.6h.01" })
+);
+function renderCardErrorFallback({ key, name = "card", title, message, onRetry } = {}) {
   return (0, import_react40.createElement)(
     "div",
     {
       ...key !== void 0 ? { key } : {},
-      className: "bt-fail bt-card-error",
-      role: "alert",
-      "data-boundary": name
+      className: "bt-q-inline"
     },
     (0, import_react40.createElement)(
-      "div",
-      { className: "bt-fail-head bt-card-error-head" },
-      (0, import_react40.createElement)("span", { className: "bt-fail-dot", "aria-hidden": true }),
-      (0, import_react40.createElement)("span", { className: "bt-fail-text" }, message || t("This view could not be shown."))
-    ),
-    typeof onRetry === "function" ? (0, import_react40.createElement)(
-      "div",
-      { className: "bt-fail-actions" },
-      (0, import_react40.createElement)("button", {
-        type: "button",
-        className: "bt-soft bt-soft-sm bt-card-error-retry",
-        onClick: onRetry
-      }, t("Retry"))
-    ) : null
+      "section",
+      {
+        className: "dv-view dv-q bt-card-error",
+        role: "alert",
+        "data-boundary": name
+      },
+      (0, import_react40.createElement)(
+        "div",
+        { className: "dv-view-head" },
+        (0, import_react40.createElement)("p", { className: "dv-view-title" }, title || t("View"))
+      ),
+      (0, import_react40.createElement)(
+        "div",
+        { className: "dv-view-body" },
+        (0, import_react40.createElement)(
+          "div",
+          { className: "dv-widget-stack" },
+          (0, import_react40.createElement)(
+            "div",
+            { className: "dv-view-callout", "data-tone": "bad" },
+            (0, import_react40.createElement)("span", { className: "dv-view-callout-icon", "aria-hidden": true }, (0, import_react40.createElement)(ViewAlertIcon)),
+            (0, import_react40.createElement)("div", { className: "dv-view-callout-text" }, message || t("This view could not be shown."))
+          ),
+          typeof onRetry === "function" ? (0, import_react40.createElement)(
+            "div",
+            { className: "dv-q-foot" },
+            (0, import_react40.createElement)("button", {
+              type: "button",
+              className: "dv-q-btn bt-card-error-retry",
+              onClick: onRetry
+            }, t("Retry"))
+          ) : null
+        )
+      )
+    )
   );
 }
 function reportCardError(name, error, actions, componentStack = "") {

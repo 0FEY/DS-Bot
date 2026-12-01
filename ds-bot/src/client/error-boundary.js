@@ -5,24 +5,46 @@ import { t } from './i18n.js'
 const HAS_COMPONENT = typeof ReactComponent === 'function'
 const BaseComponent = HAS_COMPONENT ? ReactComponent : class {}
 
-export function renderCardErrorFallback({ key, name = 'card', message, onRetry } = {}) {
+const ViewAlertIcon = () => h('svg', {
+  width: 16,
+  height: 16,
+  viewBox: '0 0 20 20',
+  fill: 'none',
+  stroke: 'currentColor',
+  strokeWidth: 1.6,
+  strokeLinecap: 'round',
+  strokeLinejoin: 'round',
+  'aria-hidden': true,
+},
+h('path', { d: 'M10 3.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z' }),
+h('path', { d: 'M10 9.25v4' }),
+h('path', { d: 'M10 6.6h.01' }))
+
+export function renderCardErrorFallback({ key, name = 'card', title, message, onRetry } = {}) {
   return h('div', {
     ...(key !== undefined ? { key } : {}),
-    className: 'bt-fail bt-card-error',
+    className: 'bt-q-inline',
+  },
+  h('section', {
+    className: 'dv-view dv-q bt-card-error',
     role: 'alert',
     'data-boundary': name,
   },
-  h('div', { className: 'bt-fail-head bt-card-error-head' },
-    h('span', { className: 'bt-fail-dot', 'aria-hidden': true }),
-    h('span', { className: 'bt-fail-text' }, message || t('This view could not be shown.'))),
-  typeof onRetry === 'function'
-    ? h('div', { className: 'bt-fail-actions' },
-      h('button', {
-        type: 'button',
-        className: 'bt-soft bt-soft-sm bt-card-error-retry',
-        onClick: onRetry,
-      }, t('Retry')))
-    : null)
+  h('div', { className: 'dv-view-head' },
+    h('p', { className: 'dv-view-title' }, title || t('View'))),
+  h('div', { className: 'dv-view-body' },
+    h('div', { className: 'dv-widget-stack' },
+      h('div', { className: 'dv-view-callout', 'data-tone': 'bad' },
+        h('span', { className: 'dv-view-callout-icon', 'aria-hidden': true }, h(ViewAlertIcon)),
+        h('div', { className: 'dv-view-callout-text' }, message || t('This view could not be shown.'))),
+      typeof onRetry === 'function'
+        ? h('div', { className: 'dv-q-foot' },
+          h('button', {
+            type: 'button',
+            className: 'dv-q-btn bt-card-error-retry',
+            onClick: onRetry,
+          }, t('Retry')))
+        : null))))
 }
 
 export function reportCardError(name, error, actions, componentStack = '') {

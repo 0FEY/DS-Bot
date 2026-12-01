@@ -153,9 +153,25 @@ export class ChatErrorBoundary extends Component {
   }
 }
 
+const ViewAlertIcon = () => h('svg', {
+  width: 16,
+  height: 16,
+  viewBox: '0 0 20 20',
+  fill: 'none',
+  stroke: 'currentColor',
+  strokeWidth: 1.6,
+  strokeLinecap: 'round',
+  strokeLinejoin: 'round',
+  'aria-hidden': true,
+},
+h('path', { d: 'M10 3.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z' }),
+h('path', { d: 'M10 9.25v4' }),
+h('path', { d: 'M10 6.6h.01' }))
+
 /**
- * Card-styled per-card / per-dock ErrorBoundary that isolates a single failing card
- * (such as `show_view`, `ask_user`, or tool cards) as a native DS Bot card with Retry
+ * Per-card / per-dock ErrorBoundary that isolates a single failing card
+ * (such as `show_view`, `ask_user`, or tool cards) using DS Bot's native
+ * `show_view` card shell (`.dv-view.dv-q` / `.dv-q-raised` + bad callout + Retry)
  * without interrupting surrounding messages, sibling cards, or the composer.
  */
 export class CardErrorBoundary extends ChatErrorBoundary {
@@ -163,19 +179,26 @@ export class CardErrorBoundary extends ChatErrorBoundary {
     if (!this.state.failed) return super.render()
     const prevVariant = this.props.variant
     if (prevVariant !== undefined) return super.render()
+    const raised = this.props?.raised === true
     const needsReload = (this.state.retryCount ?? 0) >= 1
+    const title = this.props?.title || t('View')
     const message = this.state.reloadNotice ?? this.props?.message ?? t('This view could not be shown.')
-    return h('div', {
-      className: 'dsb-card-error dsb-card-error-card',
-      role: 'alert',
-      'data-boundary': this.props?.name || 'card',
-    },
-    h('div', { className: 'dsb-card-error-head' },
-      h('span', { className: 'dsb-card-error-dot', 'aria-hidden': true }),
-      h('span', { className: 'dsb-card-error-text' }, message)),
-    h('div', { className: 'dsb-card-error-actions' },
-      needsReload
-        ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: this.reload }, t('Reload window'))
-        : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: this.retry }, t('Retry'))))
+    return h('div', { className: raised ? 'bt-q-dock' : 'bt-q-inline' },
+      h('section', {
+        className: raised ? 'dv-view dv-q dv-q-raised dsb-card-error' : 'dv-view dv-q dsb-card-error',
+        role: 'alert',
+        'data-boundary': this.props?.name || 'card',
+      },
+      h('div', { className: 'dv-view-head' },
+        h('p', { className: 'dv-view-title' }, title)),
+      h('div', { className: 'dv-view-body' },
+        h('div', { className: 'dv-widget-stack' },
+          h('div', { className: 'dv-view-callout', 'data-tone': 'bad' },
+            h('span', { className: 'dv-view-callout-icon', 'aria-hidden': true }, h(ViewAlertIcon)),
+            h('div', { className: 'dv-view-callout-text' }, message)),
+          h('div', { className: 'dv-q-foot' },
+            needsReload
+              ? h('button', { type: 'button', className: 'dv-q-btn', onClick: this.reload }, t('Reload window'))
+              : h('button', { type: 'button', className: 'dv-q-btn', onClick: this.retry }, t('Retry')))))))
   }
 }
