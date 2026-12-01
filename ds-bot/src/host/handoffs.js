@@ -945,15 +945,18 @@ export function install(rt) {
       // it merged), and never across caller/room authorization boundaries.
       const scan = scanDuplicateAdmission(rt.coordDb, { calleeBotId, goalKey, claimKeys, excludeWorkId: id, callerBotId })
       if (scan.collision !== undefined) {
+        const collisionWork = scan.collision.work
         const initPayload = initialMessage?.payload ?? {}
         const initText = typeof initPayload.text === 'string' ? initPayload.text : (initialMessage?.bodyPreview ?? '')
+        const cleanReviseText = stripLeadingMentions(initText, roster).trim()
+        const reviseExchangeId = initPayload.pairExchange?.id ?? `revise:${id}`
         const merge = initialMessage === undefined
           ? { merged: false, skipped: 'no_message' }
           : mergeDuplicateRevision(rt.coordDb, {
-              existing: scan.collision.work,
+              existing: collisionWork,
               callerBotId,
               roomId,
-              text: stripLeadingMentions(initText, roster).trim(),
+              text: cleanReviseText,
               dedupKey: initialMessage.dedupKey !== undefined ? `revise:${initialMessage.dedupKey}` : `revise:call:${id}`,
               senderAddress: initialMessage.senderAddress ?? parent.logicalAddress ?? foregroundAddress(callerBotId),
               senderBotId: initialMessage.senderBotId ?? callerBotId,
@@ -962,6 +965,14 @@ export function install(rt) {
                 source: initPayload.source ?? {},
                 ...(Array.isArray(initPayload.files) && initPayload.files.length > 0 ? { files: initPayload.files } : {}),
                 ...(initPayload.length !== undefined ? { length: initPayload.length } : {}),
+                ...(collisionWork !== undefined && callerBotId !== calleeBotId ? {
+                  pairExchange: {
+                    id: reviseExchangeId,
+                    from: callerBotId,
+                    to: calleeBotId,
+                    work: collisionWork.workId,
+                  },
+                } : {}),
               },
             })
         return {
@@ -969,8 +980,23 @@ export function install(rt) {
             collision: scan.collision,
             merged: merge.merged === true,
             mergeSkipped: merge.skipped,
-            mergedWorkId: merge.merged === true ? scan.collision.work.workId : undefined,
-            shouldKick: merge.merged === true && !(scan.collision.work?.kind === 'task' && scan.collision.work?.status === 'idle'),
+            mergedWorkId: merge.merged === true ? collisionWork?.workId : undefined,
+            shouldKick: merge.merged === true && !(collisionWork?.kind === 'task' && collisionWork?.status === 'idle'),
+            ...(merge.merged === true && collisionWork !== undefined && callerBotId !== calleeBotId ? {
+              pairRecord: {
+                id: reviseExchangeId,
+                from: callerBotId,
+                to: calleeBotId,
+                role: 'request',
+                text: cleanReviseText,
+                sessionId: collisionWork.sessionId ?? rt.chatOf?.(calleeBotId),
+                workRef: collisionWork.workRef ?? undefined,
+                work: collisionWork.workId,
+                ...(Array.isArray(initPayload.files) && initPayload.files.length > 0 ? { files: initPayload.files } : {}),
+                ...(initPayload.length !== undefined ? { length: initPayload.length } : {}),
+                ...(roomId ? { roomId } : {}),
+              },
+            } : {}),
           },
         }
       }
@@ -1066,6 +1092,12 @@ export function install(rt) {
       }
     })
     if (outcome?.duplicate !== undefined) {
+      if (outcome.duplicate.pairRecord !== undefined) {
+        ;(rt.recordPairExchange ?? recordPairExchange)({
+          ...outcome.duplicate.pairRecord,
+          delivered: typeof rt.markPairExchangeDelivered !== 'function',
+        })
+      }
       // The transaction has committed, so a merged revision is durable: wake the callee's
       // scheduler so an idle/queued/waiting work actually picks the revision up promptly
       // instead of waiting for the next unrelated tick.
@@ -1845,7 +1877,10 @@ export function install(rt) {
 
   // Records a Bot-to-Bot message in `pair-*.jsonl` (consumed by `exchangesOf` / UI history)
   // when messages flow directly through `rt.coordDb` + `rt.kickScheduler()` instead of `rt.deliver()`.
+  // Callers pass `delivered: false` when enqueuing through `coordDb`; `dsh-adapter.js` appends the
+  // `delivered` mark via `markPairExchangeDelivered()` once the message actually enters the DSH Session.
   const pairBook = (a, b) => `pair-${[String(a), String(b)].sort().join('-')}`
+  const deliveredPairMarks = new Set()
   function recordPairExchange({
     id,
     from,
@@ -1861,6 +1896,7 @@ export function install(rt) {
     audience,
     roomId,
     work,
+    delivered = true,
   }) {
     if (!writes() || typeof rt.ledger?.append !== 'function') return undefined
     if (typeof from !== 'string' || typeof to !== 'string' || from === '' || to === '' || from === to) return undefined
@@ -1882,18 +1918,60 @@ export function install(rt) {
       ...(audience === 'user' ? { audience } : {}),
       ...(roomId ? { roomId } : {}),
     })
-    rt.ledger.append(book, {
-      event: 'delivered',
-      id: entryId,
-      sessionId: sessionId ?? rt.chatOf?.(to),
-      time: now,
-      ...(typeof work === 'string' && work !== '' ? { work } : {}),
-    })
+    if (delivered) {
+      deliveredPairMarks.add(`${book}\u0000${entryId}`)
+      if (deliveredPairMarks.size > 4000) deliveredPairMarks.delete(deliveredPairMarks.values().next().value)
+      rt.ledger.append(book, {
+        event: 'delivered',
+        id: entryId,
+        sessionId: sessionId ?? rt.chatOf?.(to),
+        time: now,
+        ...(typeof work === 'string' && work !== '' ? { work } : {}),
+      })
+    }
     const written = rt.ledger.written?.(book)
     if (written && typeof written.then === 'function') {
       return written.then(() => entryId)
     }
     return entryId
+  }
+
+  function markPairExchangeDelivered({
+    id,
+    from,
+    to,
+    sessionId,
+    work,
+  }) {
+    if (!writes() || typeof rt.ledger?.append !== 'function') return undefined
+    if (typeof id !== 'string' || id === '') return undefined
+    if (typeof from !== 'string' || typeof to !== 'string' || from === '' || to === '' || from === to) return undefined
+    if (rt.botOf(from) === undefined || rt.botOf(to) === undefined) return undefined
+    const book = pairBook(from, to)
+    const markKey = `${book}\u0000${id}`
+    if (deliveredPairMarks.has(markKey)) return id
+    // Durable dedup across process restarts / `onAdopted` clears: if `pair-*.jsonl` already
+    // holds `{ event: 'delivered', id }`, warm the in-memory set and skip appending again (#2694).
+    const existing = typeof rt.ledger.records === 'function' ? rt.ledger.records(book) : undefined
+    if (Array.isArray(existing) && existing.some(rec => rec?.event === 'delivered' && rec?.id === id)) {
+      deliveredPairMarks.add(markKey)
+      if (deliveredPairMarks.size > 4000) deliveredPairMarks.delete(deliveredPairMarks.values().next().value)
+      return id
+    }
+    deliveredPairMarks.add(markKey)
+    if (deliveredPairMarks.size > 4000) deliveredPairMarks.delete(deliveredPairMarks.values().next().value)
+    rt.ledger.append(book, {
+      event: 'delivered',
+      id,
+      sessionId: sessionId ?? rt.chatOf?.(to),
+      time: Date.now(),
+      ...(typeof work === 'string' && work !== '' ? { work } : {}),
+    })
+    const written = rt.ledger.written?.(book)
+    if (written && typeof written.then === 'function') {
+      return written.then(() => id)
+    }
+    return id
   }
 
   // Subagent sub-work lifecycle helpers backed by `coordDb` (`meta.child`).
@@ -1961,6 +2039,7 @@ export function install(rt) {
       || (outcome === 'failed' ? (error?.message ?? work.error?.message ?? 'Work failed.') : outcome === 'stopped' ? (error?.message ?? 'Work stopped.') : '(no reply text)')
     for (const call of settledCalls) {
       if (!call?.callerBotId || !call?.calleeBotId || call.callerBotId === call.calleeBotId) continue
+      const deliveredImmediately = typeof rt.markPairExchangeDelivered !== 'function'
       ;(rt.recordPairExchange ?? recordPairExchange)({
         id: `reply:${call.callId ?? work.workId}`,
         from: call.calleeBotId,
@@ -1972,6 +2051,7 @@ export function install(rt) {
         replyTo: work.workId,
         ...(call.roomId ? { roomId: call.roomId } : {}),
         ...(call.parentWorkId ? { work: call.parentWorkId } : {}),
+        delivered: deliveredImmediately,
       })
     }
   })
@@ -1979,6 +2059,7 @@ export function install(rt) {
   const offAdopted = rt.onAdopted?.(() => {
     whole.clear()
     heldAnswers.clear()
+    deliveredPairMarks.clear()
     resetWorkRefSeq()
   })
   ctx?.effect?.(() => {
@@ -2109,10 +2190,12 @@ export function install(rt) {
               },
             }
           }
+          const cleanReviseText = stripLeadingMentions(String(text ?? ''), roster).trim()
+          const reviseExchangeId = payload?.pairExchange?.id ?? (dedupKey !== undefined ? `revise:${dedupKey}` : `revise:${randomUUID()}`)
           const merge = mergeDuplicateRevision(rt.coordDb, {
             existing,
             callerBotId,
-            text: stripLeadingMentions(String(text ?? ''), roster).trim(),
+            text: cleanReviseText,
             dedupKey: dedupKey !== undefined ? `revise:${dedupKey}` : undefined,
             senderAddress,
             senderBotId: senderBotId ?? callerBotId,
@@ -2121,6 +2204,14 @@ export function install(rt) {
               source: payload?.source ?? {},
               ...(Array.isArray(payload?.files) && payload.files.length > 0 ? { files: payload.files } : {}),
               ...(payload?.length !== undefined ? { length: payload.length } : {}),
+              ...(callerBotId !== calleeBotId ? {
+                pairExchange: {
+                  id: reviseExchangeId,
+                  from: callerBotId,
+                  to: calleeBotId,
+                  work: existing.workId,
+                },
+              } : {}),
             },
           })
           return {
@@ -2130,6 +2221,20 @@ export function install(rt) {
               mergeSkipped: merge.skipped,
               mergedWorkId: merge.merged === true ? existing.workId : undefined,
               shouldKick: merge.merged === true,
+              ...(merge.merged === true && callerBotId !== calleeBotId ? {
+                pairRecord: {
+                  id: reviseExchangeId,
+                  from: callerBotId,
+                  to: calleeBotId,
+                  role: 'request',
+                  text: cleanReviseText,
+                  sessionId: existing.sessionId ?? rt.chatOf?.(calleeBotId),
+                  work: existing.workId,
+                  audience: 'user',
+                  ...(Array.isArray(payload?.files) && payload.files.length > 0 ? { files: payload.files } : {}),
+                  ...(payload?.length !== undefined ? { length: payload.length } : {}),
+                },
+              } : {}),
             },
           }
         }
@@ -2151,6 +2256,12 @@ export function install(rt) {
         return { admitted: true }
       })
       if (outcome?.duplicate !== undefined) {
+        if (outcome.duplicate.pairRecord !== undefined) {
+          ;(rt.recordPairExchange ?? recordPairExchange)({
+            ...outcome.duplicate.pairRecord,
+            delivered: typeof rt.markPairExchangeDelivered !== 'function',
+          })
+        }
         if (outcome.duplicate.shouldKick === true && outcome.duplicate.mergedWorkId !== undefined) {
           void rt.kickScheduler?.({ botId: calleeBotId, workId: outcome.duplicate.mergedWorkId })?.catch?.(() => {})
         }
@@ -2165,5 +2276,6 @@ export function install(rt) {
       return outcome
     },
     ...(typeof rt.recordPairExchange === 'function' ? {} : { recordPairExchange }),
+    ...(typeof rt.markPairExchangeDelivered === 'function' ? {} : { markPairExchangeDelivered }),
   })
 }
