@@ -1139,14 +1139,33 @@ test('built-in Catalog skills cannot be changed or deleted, but packs and saved 
   await assert.rejects(rt.capabilityDelete('blast-radius', { ui: true }), /built-in/)
   const pack = await rt.capabilitySave({ name: 'my-checks', kind: 'pack', items: ['test-first', 'blast-radius'] }, { ui: true })
   assert.deepEqual(pack.items, ['test-first', 'blast-radius'])
-  await rt.changeCapabilityAttachment('attach', { name: 'my-checks' }, 'chief')
-  assert.deepEqual(rt.expandCapabilities(rt.state.bots.chief.capabilities), new Set(['test-first', 'blast-radius']))
+  await rt.changeCapabilityAttachment('attach', { name: 'my-checks', mode: 'catalog' }, 'chief')
+  assert.ok(rt.state.bots.chief.packs.includes('my-checks'))
   rt.state.capabilities.items['sharpen-ask'] = { name: 'sharpen-ask', kind: 'skill', description: 'Saved earlier', content: 'Old', createdBy: null, createdAt: 1, updatedAt: 1 }
   assert.equal(rt.capabilityLibraryView().find(item => item.name === 'sharpen-ask').description, 'Saved earlier')
   await rt.changeCapabilityAttachment('attach', { name: 'sharpen-ask' }, 'chief')
   assert.ok(rt.state.bots.chief.capabilities.includes('sharpen-ask'))
   await rt.capabilityDelete('sharpen-ask', { ui: true })
   assert.equal(rt.capabilityLibraryView().find(item => item.name === 'sharpen-ask').builtin, true)
+})
+
+test('a saved pack never makes a built-in Catalog skill Always on', async t => {
+  const env = await setup()
+  t.after(() => env.dispose())
+  const { rt, mounts, skills } = env
+  await rt.capabilitySave({ name: 'my-checks', kind: 'pack', items: ['test-first'] }, { ui: true })
+  await assert.rejects(rt.changeCapabilityAttachment('attach', { name: 'my-checks' }, 'chief'), /mode catalog/)
+  assert.equal(rt.state.bots.chief.capabilities?.includes('my-checks') ?? false, false)
+  await rt.capabilitySave({ name: 'notes', kind: 'skill', content: 'Take notes.' }, { ui: true })
+  await rt.capabilitySave({ name: 'my-notes', kind: 'pack', items: ['notes'] }, { ui: true })
+  await rt.changeCapabilityAttachment('attach', { name: 'my-notes' }, 'chief')
+  await assert.rejects(rt.capabilitySave({ name: 'my-notes', kind: 'pack', items: ['notes', 'test-first'] }, { ui: true }), /In catalog/)
+  assert.deepEqual(rt.state.capabilities.items['my-notes'].items, ['notes'])
+  rt.state.capabilities.items['my-notes'].items = ['notes', 'test-first']
+  const chief = testAgent('chief', mounts, skills)
+  rt.resolveAgent = async () => chief
+  await created(env)({ agent: chief })
+  assert.deepEqual([...skills.get('chief').keys()], ['notes'])
 })
 
 test('a saved capability that shadows a built-in name is left out of the built-in pack', async t => {

@@ -114,6 +114,7 @@ export function install(rt) {
     return merged
   }
   const builtinOnly = name => Object.hasOwn(BUILTIN_CAPABILITIES, name) && !Object.hasOwn(state.capabilities?.items ?? {}, name)
+  const catalogOnlyIn = names => [...names].filter(builtinOnly)
   // One mutation at a time: every writer snapshots state, awaits a save and
   // rolls back on failure, so two mutations racing unserialized would let the
   // later one snapshot the first one's speculative (uncommitted, possibly
@@ -223,6 +224,9 @@ export function install(rt) {
         const child = own(library(), childName)
         if (!child || !['mcp', 'skill'].includes(child.kind)) throw new Error(`Packs can include only saved MCP servers and skills. ${childName} is not one.`)
       }
+      const builtins = catalogOnlyIn(names)
+      const alwaysOn = Object.values(state.bots ?? {}).find(bot => bot.capabilities?.includes(name))
+      if (builtins.length > 0 && alwaysOn) throw new Error(`${builtins.join(', ')} can be loaded only from the Catalog, and ${name} is Always on for ${alwaysOn.name ?? alwaysOn.id}. Switch it to In catalog first.`)
       item.items = names
     }
     return { item, previous }
@@ -462,6 +466,8 @@ export function install(rt) {
   const applyAttachment = async (bot, name, attached, mode = 'always') => {
     if (!['always', 'catalog'].includes(mode)) throw new Error('Capability mode must be always or catalog.')
     if (attached && mode !== 'catalog' && builtinOnly(name)) throw new Error(`${name} is a built-in Catalog capability: attach it with mode catalog, and the Bot loads it with use_pack when a task needs it.`)
+    const builtins = attached && mode !== 'catalog' ? catalogOnlyIn(expandCapabilityNames([name], library())) : []
+    if (builtins.length > 0) throw new Error(`${name} includes the built-in Catalog skill ${builtins.join(', ')}: attach it with mode catalog, and the Bot loads it with use_pack when a task needs it.`)
     const hadCapabilities = Object.hasOwn(bot, 'capabilities')
     const hadPacks = Object.hasOwn(bot, 'packs')
     const prevCapabilities = bot.capabilities
@@ -722,6 +728,7 @@ export function install(rt) {
   const desiredFor = (agent, bot) => {
     const sessionId = agent.session.id
     const desired = bot ? expandCapabilityNames(bot.capabilities, library()) : new Set()
+    for (const name of catalogOnlyIn(desired)) desired.delete(name)
     const entries = loaded.get(sessionId)
     if (agent.status !== 'running') {
       for (const root of entries?.keys() ?? []) {
