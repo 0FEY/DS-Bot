@@ -3774,6 +3774,9 @@ export function install(rt) {
       ...(persistedNote ? { hasNote: true } : noteBody !== undefined ? { note: noteBody } : {}),
     }
     const segment = { sessionId: agent.id, endedAt: Date.now(), ...(tokens !== undefined ? { tokens } : {}), ...noted }
+    if (job.contentBlocked && bot !== undefined && room === undefined && rt.chatOf(bot.id) === agent.id) {
+      rt.resetForegroundNotes?.(bot.id, freshId)
+    }
     if (bot === undefined) {
       ;(room.parts ??= []).push(segment)
       room.sessionId = freshId

@@ -2652,6 +2652,19 @@ export function install(rt) {
     } catch { /* best-effort */ }
   }
 
+  function resetForegroundNotes(botId, freshId) {
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (!coordDb || coordDb.readonly || coordDb.isClosed()) return
+    const work = coordDb.getForegroundWork(botId)
+    if (work === undefined) return
+    coordDb.transaction(() => {
+      for (const note of coordDb.listInbox(work.workId, { unreadOnly: true, limit: Infinity })) {
+        if (note.kind === 'note') coordDb.ackInboxSeq(work.workId, note.seq)
+      }
+      coordDb.rebindSession(work.workId, freshId)
+    })
+  }
+
   Object.assign(rt, {
     dshCapabilities,
     kickScheduler,
@@ -2664,6 +2677,7 @@ export function install(rt) {
     },
     dispatchNote,
     moveSilentNotes,
+    resetForegroundNotes,
     queryDeliveryStatus,
     readSessionEvidence,
     registerPromptGate,

@@ -982,6 +982,9 @@ test('new-part after an input-content block keeps old history and waits for new 
   }).then(response => response.json())
   assert.equal(status, 'queued')
   const parked = [...old.inbox.nextTurn]
+  assert.equal((await h.rt.dispatchNote('fg:b1', 'Unread note from the old part', { idempotencyKey: 'note-before-clean' })).queuedInDb, true)
+  const foreground = h.rt.coordDb.getForegroundWork('b1')
+  assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }).map(row => row.dedupKey), ['note-before-clean'])
   const moveSchedules = h.rt.moveSchedules
   const schedulesPending = h.rt.schedulesPending
   h.rt.schedulesPending = () => true
@@ -989,6 +992,11 @@ test('new-part after an input-content block keeps old history and waits for new 
   assert.deepEqual(await recover('b1', oldId), { ok: true, value: { sessionId: freshId } })
   assert.equal(bot.sessionId, freshId)
   assert.equal(bot.failures, undefined)
+  assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }), [])
+  assert.equal(h.rt.coordDb.listInbox(foreground.workId)[0]?.dedupKey, 'note-before-clean')
+  assert.equal(h.rt.coordDb.getForegroundWork('b1').sessionId, freshId)
+  await h.rt.dispatchNote('fg:b1', 'New note after recovery', { idempotencyKey: 'note-after-clean' })
+  assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }).map(row => row.dedupKey), ['note-after-clean'])
   assert.deepEqual(archived, [])
   assert.equal(h.rt.state.switching[oldId]?.contentBlocked, true)
   h.rt.moveSchedules = moveSchedules
