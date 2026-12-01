@@ -305,7 +305,8 @@ test('a busy worker admits each unread assignment separately and in order', asyn
   assert.equal(rt.coordDb.peekReady({ botId: 'b' }).length, 11)
   const [waiting] = writer.inbox.nextTurn
   assert.equal(waiting.source.exchangeId, writer.calls[0][1].source.exchangeId)
-  assert.equal((await exchanges()).length, 12)
+  // Only the 1 dispatched assignment is marked delivered so far; the 11 queued ones are not (#2694).
+  assert.equal((await exchanges()).length, 1)
 
   // Draining turns dispatches all 12 assignments separately and in exact FIFO order.
   const dispatchedGoals = []
