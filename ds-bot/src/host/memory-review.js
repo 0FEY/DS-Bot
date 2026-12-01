@@ -248,8 +248,8 @@ export function installReview(rt, memory) {
   // private chat and in a group). Those senders are not the verified owner, so
   // their lines stay out of the transcript exactly as external lines of a Bot's
   // own chat do.
-  function groupBatch(room, since) {
-    const reached = (room.log ?? []).filter(line => line.kind === undefined && typeof line.text === 'string' && line.text.trim() !== '')
+  function groupBatch(room, since, blockedThrough) {
+    const reached = (room.log ?? []).filter(line => line.seq > blockedThrough && line.kind === undefined && typeof line.text === 'string' && line.text.trim() !== '')
     // The cursor passes external turns too, so ignoring them is final: `through`
     // is the last line the review reached, kept or dropped. Drop both the external
     // user post and any Bot replies before the next direct owner post so an
@@ -523,7 +523,9 @@ export function installReview(rt, memory) {
     const live = rt.roomOf(seen.roomId)
     const keeper = live === undefined ? undefined : keeperOf(live)
     if (keeper === undefined) return
-    const since = (await cursorsAsync())[seen.key]
+    const blockedThrough = live.memoryReviewBlockedThrough
+    const cursor = (await cursorsAsync())[seen.key]
+    const since = blockedThrough === undefined ? cursor : Math.max(cursor ?? 0, blockedThrough)
     if (since !== undefined) {
       await rt.backfillGroupLog?.(live.id, since).catch((error) => {
         rt.warn('ds-bot: the log of group "%s" could not be recovered: %s', live.name, error?.message ?? error)
@@ -535,11 +537,15 @@ export function installReview(rt, memory) {
     const members = live.members.map(id => rt.botOf(id)).filter(Boolean).map(bot => `${inlineUntrusted(bot.name)}${live.admin === bot.id ? ' (admin)' : ''}`)
     const updated = { ...seen, room }
     await reviewBatch({
-      key: seen.key, since, batch: groupBatch(room, since),
+      key: seen.key, since, batch: groupBatch(room, since, blockedThrough ?? -Infinity),
       keeper, name: `group "${inlineUntrusted(live.name)}"`, home: groupScope(live.id), teamWrites: () => false, group: true,
       who: `The group chat: "${inlineUntrusted(live.name)}", with the user and ${members.join(', ')}.`,
       tag: { sessionId: live.id, kind: 'memory' },
-      alive: () => rt.botOf(keeper.id) !== undefined && rt.roomOf(live.id)?.members.includes(keeper.id) === true,
+      alive: () => {
+        const current = rt.roomOf(live.id)
+        return rt.botOf(keeper.id) !== undefined && current?.members.includes(keeper.id) === true
+          && current.memoryReviewBlockedThrough === blockedThrough
+      },
       next: () => queueReview(updated),
       retrySeen: updated,
     })
