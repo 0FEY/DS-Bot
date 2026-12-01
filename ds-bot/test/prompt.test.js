@@ -52,6 +52,7 @@ test('the shared Bot prompt distinguishes user mentions from same-group delegati
   assert.match(groupRule, /Mentions in your replies are for display only/)
   assert.match(groupRule, /Use delegate_work for a concrete task or question/)
   assert.match(groupRule, /Your final answer to a delegated request goes back to its caller automatically/)
+  assert.match(groupRule, /use intent "request" and put @Name for each assignee in the tool message/)
   assert.match(groupRule, /A summary of returned results is visible to the group and calls nobody/)
   assert.match(groupRule, /From outside a group use post_to_group/)
 })

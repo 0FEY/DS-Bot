@@ -336,6 +336,149 @@ test('psLstart keeps the start time of a live process, flags zombies as exited, 
   assert.equal(psLstart('Ss+\n'), undefined)
 })
 
+// A scripted stand-in for child_process.execFileSync: steps are strings it answers as
+// stdout or Errors it throws, in call order, with every call recorded. app/test/import.test.mjs
+// drives the mirrored probe in app/src/import.mjs through the same cases and asserts parity.
+function fakeExecFile(steps) {
+  const calls = []
+  const execFile = (file, args, options) => {
+    calls.push({ file, args, options })
+    const step = steps[calls.length - 1]
+    if (step instanceof Error) throw step
+    if (typeof step === 'string') return step
+    throw Object.assign(new Error(`spawnSync ${file} ENOENT`), { code: 'ENOENT' })
+  }
+  return { calls, execFile }
+}
+
+// #2706: on a loaded Windows CI runner the first PowerShell cold-starts the CLR and easily
+// takes longer than a heartbeat-sized timeout, so the probe must carry a real cold-start
+// budget and trim what startup work it can (-NoLogo, -NoProfile). Because these probes
+// decide nothing but the rare lock claim, import check and stale-lock takeover — never a
+// heartbeat — the budget can be generous without costing anything.
+test('the Windows probe runs PowerShell without a profile or logo and with a cold-start timeout budget', (t) => {
+  const saved = process.env.SystemRoot
+  process.env.SystemRoot = 'C:\\Windows'
+  t.after(() => {
+    if (saved === undefined) delete process.env.SystemRoot
+    else process.env.SystemRoot = saved
+  })
+  const { calls, execFile } = fakeExecFile(['133820577300000000\n'])
+  assert.equal(processStartDefault('win32', 101, { execFile }), 'win:133820577300000000')
+  assert.equal(calls.length, 1)
+  const [call] = calls
+  assert.equal(call.file, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', 'the absolute shell under SystemRoot goes first')
+  assert.deepEqual(call.args.slice(0, 4), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command'])
+  assert.match(call.args[4], /Get-Process -Id 101/u)
+  assert.equal(call.options.timeout >= 10_000, true, `a cold-starting PowerShell needs a generous budget, got ${call.options.timeout}`)
+  assert.equal(call.options.windowsHide, true)
+  assert.deepEqual(call.options.stdio, ['ignore', 'pipe', 'ignore'])
+})
+
+test('the Windows probe maps the shell answer onto the process identity tri-state', (t) => {
+  const saved = process.env.SystemRoot
+  delete process.env.SystemRoot
+  t.after(() => {
+    if (saved === undefined) delete process.env.SystemRoot
+    else process.env.SystemRoot = saved
+  })
+  for (const [stdout, expected, label] of [
+    ['EXITED\n', null, 'an exited process is confirmed dead'],
+    ['DENIED\n', null, 'a foreign elevated service is treated as dead'],
+    ['133820577300000000\n', 'win:133820577300000000', 'a numeric filetime is the identity'],
+    ['  133820577300000000\r\n  ', 'win:133820577300000000', 'surrounding whitespace is trimmed'],
+    ['\n', undefined, 'an empty answer cannot be an identity'],
+    ['   \n', undefined, 'a blank answer cannot be an identity'],
+    ['not-a-filetime\n', undefined, 'a non-numeric answer cannot be an identity'],
+    ['12x3\n', undefined, 'a partially numeric answer cannot be an identity'],
+  ]) {
+    const { calls, execFile } = fakeExecFile([stdout])
+    assert.equal(processStartDefault('win32', 101, { execFile }), expected, label)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].file, 'powershell.exe', 'without SystemRoot the bare shell is the only candidate')
+  }
+})
+
+test('a timed-out or killed Windows probe fails closed and never retries the bare shell', (t) => {
+  const saved = process.env.SystemRoot
+  process.env.SystemRoot = 'C:\\Windows'
+  t.after(() => {
+    if (saved === undefined) delete process.env.SystemRoot
+    else process.env.SystemRoot = saved
+  })
+  for (const [makeError, label] of [
+    [() => Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT', killed: true, signal: 'SIGTERM' }), 'an ETIMEDOUT timeout'],
+    [() => Object.assign(new Error('killed'), { killed: true, signal: 'SIGTERM' }), 'a probe killed on its timeout without a code'],
+    [() => Object.assign(new Error('exit 1'), { status: 1 }), 'a non-zero exit'],
+  ]) {
+    // The second step must never be consumed: the bare shell is the fallback for a
+    // missing shell only, and retrying a probe that answered badly or timed out would
+    // only double the stall without telling anything new.
+    const { calls, execFile } = fakeExecFile([makeError(), '133820577300000000\n'])
+    assert.equal(processStartDefault('win32', 101, { execFile }), undefined, `${label} fails closed, never confirms death`)
+    assert.equal(calls.length, 1, `${label} must not retry the bare shell`)
+  }
+})
+
+test('a missing absolute PowerShell falls back to the bare shell exactly once', (t) => {
+  const saved = process.env.SystemRoot
+  process.env.SystemRoot = 'C:\\Windows'
+  t.after(() => {
+    if (saved === undefined) delete process.env.SystemRoot
+    else process.env.SystemRoot = saved
+  })
+  const enoent = () => Object.assign(new Error('spawnSync ENOENT'), { code: 'ENOENT' })
+  {
+    const { calls, execFile } = fakeExecFile([enoent(), '133820577300000000\n'])
+    assert.equal(processStartDefault('win32', 101, { execFile }), 'win:133820577300000000')
+    assert.deepEqual(calls.map(call => call.file), [
+      'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      'powershell.exe',
+    ], 'the bare shell answers after the absolute one is missing')
+  }
+  {
+    const { calls, execFile } = fakeExecFile([enoent(), enoent(), '133820577300000000\n'])
+    assert.equal(processStartDefault('win32', 101, { execFile }), undefined, 'a missing bare shell fails closed')
+    assert.equal(calls.length, 2, 'the fallback itself is never retried')
+  }
+  {
+    // ENOENT from the bare shell while SystemRoot is set still ends the probe.
+    const { calls, execFile } = fakeExecFile(['133820577300000000\n', enoent()])
+    assert.equal(processStartDefault('win32', 101, { execFile }), 'win:133820577300000000')
+    assert.equal(calls.length, 1, 'a working first probe never pays for the fallback')
+  }
+})
+
+test('the Windows probe never spawns a shell for a malformed pid', () => {
+  const { calls, execFile } = fakeExecFile(['133820577300000000\n'])
+  for (const pid of [0, -1, 1.5, NaN]) {
+    assert.equal(processStartDefault('win32', pid, { execFile }), undefined)
+  }
+  assert.deepEqual(calls, [])
+})
+
+test('the macOS probe pins UTC, waits a loaded-runner budget and fails closed on timeout', () => {
+  {
+    const { calls, execFile } = fakeExecFile(['Ss+  Wed Dec  3 10:20:30 2025\n'])
+    assert.equal(processStartDefault('darwin', 101, { execFile }), 'Wed Dec  3 10:20:30 2025')
+    assert.equal(calls.length, 1)
+    const [call] = calls
+    assert.equal(call.file, 'ps')
+    assert.deepEqual(call.args, ['-o', 'state=,lstart=', '-p', '101'])
+    assert.equal(call.options.timeout >= 3000, true, `ps on a loaded runner needs more than a heartbeat, got ${call.options.timeout}`)
+    assert.equal(call.options.env.LC_ALL, 'C')
+    assert.equal(call.options.env.TZ, 'UTC0', 'the identity must not depend on the machine timezone')
+  }
+  for (const step of [
+    Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT', killed: true, signal: 'SIGTERM' }),
+    '\n',
+  ]) {
+    const { calls, execFile } = fakeExecFile([step, 'Ss  Wed Dec  3 10:20:30 2025\n'])
+    assert.equal(processStartDefault('darwin', 101, { execFile }), undefined, 'a timed-out or empty ps fails closed')
+    assert.equal(calls.length, 1, 'ps is never retried')
+  }
+})
+
 // A process identity must not depend on the machine's timezone: a user crossing timezones,
 // or a DST jump, would otherwise print a different string for the very same process, and a
 // live holder would be misread as a reused pid. Only macOS' ps output is timezone-shaped at

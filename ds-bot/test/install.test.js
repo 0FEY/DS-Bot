@@ -58,6 +58,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
   assert.deepEqual(ctx.calls, [
     'effect ds-bot: diagnostics log',
     'effect ds-bot: state lock',
+    'effect ds-bot: session recovery',
     'on workspace/session-archived',
     'on workspace/session-unarchiving',
     'effect ds-bot: session lifecycle',
@@ -80,6 +81,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on subagent/start',
     'on subagent/end',
     'on agent/inbox/claimed',
+    'on agent/assistant-stream',
     'on session/event',
     'on subagent/start',
     'on subagent/end',
@@ -153,12 +155,11 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on llm/stream',
     'on session/event',
     'on agent/disposed',
-    // bot-tasks.js: approval status bridge, foreground inbox handoff, and turn/end task settlement.
-    'effect ds-bot: bot-tasks approval bridge',
+    // bot-tasks.js: retired L3/L4 cleanup, send-admission RPC tracking, and group-relay discard hooks.
+    'effect ds-bot: retired bot-tasks cleanup',
     'on agent/inbox/inserted',
     'on agent/inbox/discarded',
     'on session/event',
-    'on agent/disposed',
     // changes.js: the announced workspace/changes turn, remembered for the group row.
     'on session/event',
     'on llm/stream',
@@ -196,6 +197,8 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: computer use',
     'effect ds-bot: inbox',
     'on llm/stream',
+    'on llm/stream',
+    'effect ds-bot: provider concurrency gate',
     'effect ds-bot: usage ledger',
     'on llm/stream',
     'on session/event',

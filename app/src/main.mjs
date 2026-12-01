@@ -25,7 +25,7 @@ import { canonicalExecPath } from './canonical-path.mjs'
 import { disk } from './copy-tree.mjs'
 import { configureIdentity } from './legacy.mjs'
 import { hostPort } from './host-port.mjs'
-import { captureStdio, LogFile } from './logs.mjs'
+import { captureStdio, flushBeforeQuit, LogFile } from './logs.mjs'
 import { locationsFile, readSavedLocations } from './locations.mjs'
 import { Pickers } from './picker-host.mjs'
 import { currentRootOf, driveOf, formatBytes, freeSpace, isEmptyTree, pickFrom, placeOf, rootOf, runningLow } from './place.mjs'
@@ -324,7 +324,6 @@ if (canonical !== undefined) {
 } else {
   logs = new LogFile({ dir: join(app.getPath('userData'), 'logs') })
   rawOutput = captureStdio(logs)
-  app.once('will-quit', () => { logs.flush() })
   console.log(`DS Bot ${app.getVersion()} (${process.platform} ${process.arch}), Electron ${process.versions.electron}`)
   const bannerAt = Date.now()
   startWindow = new StartWindow({
@@ -395,9 +394,15 @@ if (canonical !== undefined) {
   // native). Until the team window shows, the failure page says it; after that it is logged, and
   // the team goes on.
   process.on('uncaughtException', (error) => {
-    if (startWindow.revealed) console.error(error)
-    else void fail(error)
+    if (startWindow.revealed) {
+      console.error(error)
+      logs.flush()
+    } else {
+      void fail(error)
+    }
   })
+  let quitStop
+  let quitLogs
   app.on('before-quit', (event) => {
     if (copying !== undefined) {
       // A copy is under way: it stops at a safe point, and the app goes on meanwhile.
@@ -412,10 +417,16 @@ if (canonical !== undefined) {
     shell.beginQuit()
     if (stopped || host === undefined) return
     event.preventDefault()
-    // The Host is already stopping: the quit follows it.
-    if (stopping) { void (hostStop ?? Promise.resolve()).then(() => { app.quit() }); return }
-    void stopHost().then(() => { app.quit() })
+    if (quitStop !== undefined) return
+    // The Host is stopping (or about to stop): drain logs after it stops, then quit once.
+    quitStop = (stopping ? (hostStop ?? Promise.resolve()) : stopHost())
+      .then(() => quitLogs.drain())
+      .finally(() => {
+        quitStop = undefined
+        app.quit()
+      })
   })
+  quitLogs = flushBeforeQuit(app, logs)
   app.whenReady().then(async () => {
     startupStep('whenReady', bannerAt)
     const trayAt = Date.now()
@@ -2279,6 +2290,7 @@ function openOutside(url) {
 // from starting: the page's update banner offers it.
 async function fail(error) {
   console.error(error)
+  logs?.flush()
   if (failed || stopping) return
   failed = true
   forgetHost()

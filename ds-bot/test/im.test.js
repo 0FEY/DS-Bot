@@ -4407,24 +4407,12 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
   await dm(s, 'u1', '?', { messageId: 'qq-msg-2' })
   assert.equal(s.prompts.length, 3, 'distinct platform messageId with identical text must still deliver')
 
-  // 3) /background calls moveForegroundToBackground explicitly with operationId, and redelivery
-  //    with the same messageId does NOT move a later turn OR another Bot after rebinding the chat.
-  const bgCalls = []
-  s.rt.moveForegroundToBackground = async ({ botId, operationId }) => {
-    bgCalls.push({ botId, operationId })
-    return { sessionId: `${botId}-new-${bgCalls.length}`, taskId: `k_im_bg_${bgCalls.length}`, moved: true }
-  }
+  // 3) /background & /bg are retired (#2808): respond with a helpful retirement notice without prompting.
+  const promptsBeforeBg = s.prompts.length
   await dm(s, 'u1', '/background', { messageId: 'im-bg-1' })
-  await dm(s, 'u1', '/bg', { messageId: 'im-bg-1' })
-  // Rebind chat from Bot 'a' to Bot 'b' and redeliver the exact same platform messageId -> MUST still dedup!
-  one.chats['dm-u1'].target = { botId: 'b' }
-  await dm(s, 'u1', '/bg', { messageId: 'im-bg-1' })
-  one.chats['dm-u1'].target = { botId: 'a' }
-  assert.equal(bgCalls.length, 1, 'redelivered /bg with same messageId must NOT move a second turn or another Bot after rebinding')
-  assert.equal(bgCalls[0].botId, 'a')
-  assert.ok(bgCalls[0].operationId?.includes('im-bg-1'), '/background must pass a stable operationId derived from platform messageId')
-  assert.equal(bgCalls[0].operationId?.includes(':bot:a:'), false, '/background operationId must NOT depend on current Bot binding')
-  assert.match(s.fake.sent.at(-1).text, /background/i)
+  await dm(s, 'u1', '/bg', { messageId: 'im-bg-2' })
+  assert.equal(s.prompts.length, promptsBeforeBg)
+  assert.match(s.fake.sent.at(-1).text, /retired|steer|queue/i)
 
   // 4) If origin persistence fails before sendUser (e.g. Weixin save failure), seenInboundIds is cleared so redelivery succeeds.
   const origPlatform = one.platform
@@ -5149,19 +5137,25 @@ test('merged Web + IM delegate_work work stores mixed marker and drops IM origin
   assert.equal(s.agentOf('b').lastFollowup.source.exchangeId, dispatchId, 'v2 serializes 1 active claim per session on Writer')
   s.emitEvent('a', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
 
-  // Finish the IM work on Writer first; dsh-adapter then automatically dispatches the queued Web work.
+  // Finish the IM work on Writer first; fg:a immediately receives the completed IM result (#2695)
+  // while dsh-adapter dispatches the queued Web work to Writer.
   s.emitEvent('b', 'turn/start', { turn: 1 })
   s.emitEvent('b', 'user/message', { source: firstSent.source, content: firstSent.content })
   s.emitEvent('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'IM 状态正常' }] } })
   s.emitEvent('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await waitFor(() => s.agentOf('b').lastFollowup?.source?.exchangeId === webWork.workId)
+  await waitFor(() => s.agentOf('a').lastFollowup?.source?.replyTo === dispatchId)
+  const imReply = s.agentOf('a').lastFollowup
+  s.emitEvent('a', 'turn/start', { turn: 3 })
+  s.emitEvent('a', 'user/message', { source: imReply.source, content: imReply.content })
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'IM 状态正常已同步' }] } })
+  s.emitEvent('a', 'turn/end', { turn: 3, reason: { kind: 'completed' } })
   const webSent = s.agentOf('b').lastFollowup
   const webId = webSent.source.exchangeId
   assert.notEqual(webId, dispatchId)
   assert.equal(s.rt.workImOrigin(webId), undefined)
 
-  // Reply to the isolated Web assignment; fg:a waits until both open child calls settle,
-  // then receives the batched return whose latest replyTo is webId (no IM origin).
+  // Reply to the isolated Web assignment; fg:a receives the Web return (no IM origin).
   s.emitEvent('b', 'turn/start', { turn: 2 })
   s.emitEvent('b', 'user/message', { source: webSent.source, content: webSent.content })
   s.emitEvent('b', 'assistant/message', { message: { content: [{ type: 'text', text: '包含 Web 私密内容的答复' }] } })
@@ -5174,11 +5168,11 @@ test('merged Web + IM delegate_work work stores mixed marker and drops IM origin
   s.fake.sent.length = 0
   await dm(s, 'u1', '顺便问一下别的')
   const req2 = s.prompts.at(-1).requestId
-  s.emitEvent('a', 'turn/start', { turn: 3 })
+  s.emitEvent('a', 'turn/start', { turn: 4 })
   s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: req2 }, content: [{ type: 'text', text: '顺便问一下别的' }] })
   s.emitEvent('a', 'user/message', { source: webReply.source, content: webReply.content })
   s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: '合并后的含私密回复' }] } })
-  s.emitEvent('a', 'turn/end', { turn: 3, reason: { kind: 'completed' } })
+  s.emitEvent('a', 'turn/end', { turn: 4, reason: { kind: 'completed' } })
   await s.flush()
   assert.deepEqual(s.fake.sent, [], 'Web/mixed-origin dispatch reply coalesced into an IM turn must drop origin and withhold IM send')
 })
@@ -5403,60 +5397,6 @@ test('IM dispatch return or task-report coalesced into a non-IM Web/Bot turn nev
   s.emitEvent('a', 'turn/end', { turn: 4, reason: { kind: 'completed' } })
   await s.flush()
   assert.deepEqual(s.fake.sent.map(e => [e.chat.key, e.text]), [['dm-u1', '纯净的 IM 回报汇总']])
-})
-
-test('a desktop task_read preserves completion replies to the IM chat for legacy and SQLite origins', async (t) => {
-  const s = await start()
-  t.after(s.stop)
-  const { one } = await pairedConn(s)
-  one.chats['dm-u1'] = { kind: 'direct', title: 'U1', at: 1 }
-  const origin = { connId: one.id, chatKey: 'dm-u1', senderId: 'u1', binding: 'bot:a' }
-  await s.rt.save()
-  s.fake.sent.length = 0
-  const agent = s.agentOf('a')
-  agent.followup = message => { agent.inbox.nextTurn.push(message) }
-  agent.inbox.remove = id => {
-    const index = agent.inbox.nextTurn.findIndex(message => message.id === id)
-    if (index === -1) return false
-    agent.inbox.nextTurn.splice(index, 1)
-    return true
-  }
-  const read = s.rt.teamTools.find(tool => tool.name === 'task_read')
-  for (const [index, store] of ['legacy', 'sqlite'].entries()) {
-    const taskId = `im-report-${store}`
-    const taskSid = `task-session-${store}`
-    const text = `Completed ${store} IM task`
-    const task = {
-      id: taskId, title: store, from: 'a', sessionId: taskSid, segments: [],
-      status: 'completed', startedAt: 1, updatedAt: 2, summary: text,
-      ...(store === 'legacy' ? { imOrigin: origin } : {}),
-    }
-    s.rt.botOf('a').tasks = [task]
-    s.agentOf(taskSid).session.snapshotEvents = () => [
-      { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } },
-    ]
-    if (store === 'sqlite') {
-      s.rt.coordDb.createWork({
-        workId: `task:${taskId}`, botId: 'a', kind: 'task', logicalAddress: `task:${taskId}`,
-        title: store, status: 'done', sessionId: taskSid, imOrigin: origin,
-      })
-    }
-    const turn = index * 2 + 1
-    agent.status = 'running'
-    s.emitEvent('a', 'turn/start', { turn })
-    s.emitEvent('a', 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'Read the task on Desktop.' }] })
-    await s.rt.deliver({ toId: 'a', sessionId: 'a', role: 'task-report', exchangeId: `task-report:${taskId}`, taskId, text, recordExchange: false })
-    assert.ok((await read.execute({ task: taskId }, { agent })).includes(text))
-    s.emitEvent('a', 'turn/end', { turn, reason: { kind: 'completed' } })
-
-    const report = agent.inbox.nextTurn.shift()
-    assert.equal(report?.source?.taskId, taskId, 'the original IM chat still needs its completion wake')
-    s.emitEvent('a', 'turn/start', { turn: turn + 1 })
-    s.emitEvent('a', 'user/message', { source: report.source, content: report.content })
-    s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text }] } })
-    s.emitEvent('a', 'turn/end', { turn: turn + 1, reason: { kind: 'completed' } })
-    await waitFor(() => s.fake.sent.some(entry => entry.chat.key === 'dm-u1' && entry.text === text))
-  }
 })
 
 test('group IM dispatch return blocks live late Web work, keeps multi-user IM group alive, and respects member non-IM turns (#1836, #1894)', async (t) => {

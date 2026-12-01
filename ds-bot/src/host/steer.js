@@ -176,6 +176,9 @@ export function install(rt) {
     if (track === undefined || !track.cutting || track.cutAnchorId === undefined || track.folding || agent === undefined) return
     if (!isActiveForeground(id, agent) || rt.isLocalCliSession?.(id)) return
     const botId = rt.chatOwners.get(id)
+    const entry = rt.live.get(id)
+    const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
+    if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return
     if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) return
     const nextTurn = agent.inbox?.nextTurn ?? []
     const incoming = nextTurn.find(message => message?.id === messageId && message?.source?.kind === 'user')
@@ -321,11 +324,18 @@ export function install(rt) {
     return `${body}${body.length > 0 && !body.endsWith('\n') ? '\n' : ''}${notice}`
   }
 
-  const noticeOf = (name, command, text) => createUserMessage({
+  const noticeOf = (name, command, text, { progress = false } = {}) => createUserMessage({
     content: [{ type: 'text', text }],
     // Same source as DSH's job-completion notice so every chat renders it the
-    // same way, and DS Bot's routing ignores it.
-    source: { kind: 'tool-jobs', form: 'notice', summary: boundContextSummary(`${name} ${command} …`) },
+    // same way, and DS Bot's routing ignores it. Non-terminal progress updates
+    // carry `progress: true` so IM origin tracking keeps the job's routing
+    // record alive until the terminal completion notice arrives.
+    source: {
+      kind: 'tool-jobs',
+      form: 'notice',
+      summary: boundContextSummary(`${name} ${command} …`),
+      ...(progress ? { progress: true } : {}),
+    },
   })
 
   const redact = (text) => (typeof rt.redactSecrets === 'function' ? rt.redactSecrets(text) : text)
@@ -361,8 +371,8 @@ export function install(rt) {
     }
     native.then(value => {
       if (consume(value)) return
-      const deliver = (text) => {
-        const message = noticeOf(label, command, text)
+      const deliver = (text, options) => {
+        const message = noticeOf(label, command, text, options)
         if (exec.agent.status === 'idle') return exec.agent.followup(message)
         return exec.agent.inject(message)
       }
@@ -370,7 +380,7 @@ export function install(rt) {
         // The native timeout passed after the steer detach; the job stays
         // registered and tool-jobs will notify on settle.
         if (typeof value.output === 'string' && value.output !== '') {
-          return deliver(`background job ${jobId} (${label}: ${command}) is still running. Output since your last read:\n${boundedText(value.output)}`)
+          return deliver(`background job ${jobId} (${label}: ${command}) is still running. Output since your last read:\n${boundedText(value.output)}`, { progress: true })
         }
         return
       }
@@ -739,6 +749,9 @@ export function install(rt) {
     const id = agent?.id ?? agent?.session?.id
     if (id === undefined || !isActiveForeground(id, agent) || rt.isLocalCliSession?.(id) || message?.source?.kind !== 'user') return
     const botId = rt.chatOwners.get(id)
+    const entry = rt.live.get(id)
+    const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
+    if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return
     if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) return
     const track = state.get(id)
     if (track === undefined || !track.cutting || track.cutAnchorId === undefined || track.folding) return
@@ -850,7 +863,12 @@ export function install(rt) {
       }
       case 'agent/inbox/spliced':
         if (isUserSteer(event)) {
-          if (rt.taskOwners?.has(id) || rt.isHandingOff?.(id) || rt.isLocalCliSession?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(rt.chatOwners.get(id)), id)) break
+          const ownerBotId = rt.chatOwners.get(id)
+          const liveEntry = rt.live.get(id)
+          const activeInfo = liveEntry?.info ?? liveEntry?.claimed?.find(item => item?.silent !== true)
+          if (rt.taskOwners?.has(id) || rt.isHandingOff?.(id) || rt.isLocalCliSession?.(id)
+            || rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo)
+            || rt.mustIsolateHiddenWork?.(rt.botOf(ownerBotId), id)) break
           wake(track.steerWaiters, true)
           scheduleCut(id)
         }
