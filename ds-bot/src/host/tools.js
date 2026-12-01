@@ -34,12 +34,129 @@ import { BUILTIN_PACKS, install as installBuiltinPacks } from './builtin-packs.j
 
 export const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
 export const GROUP_REF = { type: 'string', required: true, description: 'Exact group chat name from list_bots' }
+
+function clonePlainJson(value, seen = new WeakSet()) {
+  if (value === null || typeof value !== 'object') return value
+  if (seen.has(value)) return undefined
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      const out = []
+      for (const item of value) {
+        if (typeof item === 'function' || typeof item === 'symbol') continue
+        out.push(clonePlainJson(item, seen))
+      }
+      return out
+    }
+    const out = {}
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry === undefined || typeof entry === 'function' || typeof entry === 'symbol') continue
+      const cloned = clonePlainJson(entry, seen)
+      if (cloned !== undefined) out[key] = cloned
+    }
+    return out
+  } finally {
+    seen.delete(value)
+  }
+}
+
+function detachParameters(parameters) {
+  if (parameters === null || typeof parameters !== 'object') return parameters
+  try {
+    return structuredClone(parameters)
+  } catch {
+    // Non-cloneable schema properties (e.g. helper functions/symbols) must still
+    // produce a detached copy instead of leaking the host's live mutable object.
+    return clonePlainJson(parameters)
+  }
+}
+
+export function projectToolSchemaEntry(entry) {
+  if (entry === null || typeof entry !== 'object' || typeof entry.name !== 'string') return undefined
+  return {
+    name: entry.name,
+    description: entry.description,
+    parameters: detachParameters(entry.parameters),
+    ...(entry.deferLoading === true ? { deferLoading: true } : {}),
+  }
+}
+
+// The model-facing tool schemas an Agent is served, enumerated through whichever
+// API the host's tools service offers: `tools.schemas(scope)` on DSH up to
+// 0.2.2, `tools.getAll(scope)` since 0.2.3-alpha.1 renamed it (the entries of
+// the root the scope selects), `tools.definitions(scope)` as the last resort.
+// getAll() entries are full definitions; only the model-facing schema fields
+// are projected, as `projectToolSchema()` does inside DSH. `undefined` means the
+// host offers no enumeration — or it refused this read (e.g. a PTC-rooted host
+// whose root is not selected yet) — not that the Agent serves no tools; callers
+// that mask by enumeration must then decide how to fail, never crash with
+// `ctx.tools.schemas is not a function` (#2553).
+export function toolSchemasOf(ctx, agent) {
+  const tools = ctx?.tools
+  const enumerate = typeof tools?.schemas === 'function' ? () => tools.schemas(agent)
+    : typeof tools?.getAll === 'function' ? () => tools.getAll(agent)
+      : typeof tools?.definitions === 'function' ? () => tools.definitions(agent)
+        : undefined
+  if (enumerate === undefined) return undefined
+  let entries
+  try {
+    entries = enumerate()
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(entries)) return undefined
+  // A PTC-rooted host serves `run_code` as its whole model-facing list: the
+  // underlying tools never enumerate, so masking and bridging decisions must
+  // treat this as non-enumerable (undefined), not as "the Agent serves exactly
+  // one tool" — or every bridged and blind-denied tool falls away (#2553).
+  if (entries.length === 1 && entries[0] !== null && typeof entries[0] === 'object' && entries[0]?.name === 'run_code') return undefined
+  // Only entries with a string name mean anything to the masking callers, and
+  // the projected schema is detached from the host's live definition: callers
+  // compare and re-register these, so they must not alias or leak a mutable
+  // parameters object another fiber rewrites.
+  const projected = []
+  for (const entry of entries) {
+    const schema = projectToolSchemaEntry(entry)
+    if (schema !== undefined) projected.push(schema)
+  }
+  return projected
+}
+
+// Probe a finite set of tool names when bulk enumeration is unavailable (e.g. a
+// PTC-rooted host whose bulk list exposes only `run_code`), preserving per-Agent
+// scoping and restrictions (#2553). DSH 0.2.3 renamed the registration lookup:
+// `tools.get(name, scope)` reads only the entries of the scope's selected root
+// (a PTC root: only `run_code`), while the scope's registrations — the program
+// bindings a PTC root's programs call, inherited scheduling tools included —
+// resolve through `registered(name, scope)` (#2624 P1). Up to 0.2.2, `get` is
+// itself the registration lookup, so it stays the fallback.
+export function toolSchemasByName(ctx, agent, names) {
+  const lookup = (tools) => typeof tools?.registered === 'function' ? name => tools.registered(name, agent)
+    : typeof tools?.get === 'function' ? name => tools.get(name, agent)
+      : undefined
+  const get = lookup(ctx?.tools) ?? lookup(agent?.ctx?.tools)
+  if (get === undefined) return undefined
+  const projected = []
+  for (const name of names ?? []) {
+    if (typeof name !== 'string' || name === '') continue
+    let entry
+    try {
+      entry = get(name)
+    } catch {
+      return undefined
+    }
+    const schema = projectToolSchemaEntry(entry)
+    if (schema !== undefined) projected.push(schema)
+  }
+  return projected
+}
 const BLOCKING_QUESTION_TOOL = 'ask_user_question'
 const GOAL_TOOLS = ['create_goal', 'update_goal', 'get_goal']
 const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'subagent_codex', 'subagent_claude_code', 'list_subagent_models', 'send_message', 'interrupt_agent', 'list_agents', 'workflow', 'ralph', 'spawn_teammate', 'wait_agent', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update']
 const HIDDEN_TOOL_GROUPS = [[BLOCKING_QUESTION_TOOL, ...GOAL_TOOLS], DELEGATION_TOOLS]
 const HIDDEN_TOOLS = HIDDEN_TOOL_GROUPS.flat()
 const HIDDEN_SECTIONS = new Set([...HIDDEN_TOOLS.map(name => `tool:${name}`), 'tool:goal', 'team:policy'])
+const LOCAL_CLI_SECTIONS = new Set(['bot-team-rules', 'bot-identity', 'bot-memory', 'feature-packs'])
 const GOAL_REFUSAL = 'Bot chats do not run /goal. To give a group a goal, use Set a goal in its + menu.'
 const SCHEDULE_TARGET_TOOLS = ['schedule_create', 'schedule_edit']
 const TASK_HIDDEN_GLOBAL_TOOLS = ['browser_handoff', ...SCHEDULE_TARGET_TOOLS]
@@ -411,6 +528,7 @@ export function install(rt) {
           ...(long.length !== undefined ? { length: long.length } : {}),
           ...(follows ? { follows } : {}),
           exchangeId,
+          pairExchange: { id: exchangeId, from: sender.id, to: target.id },
         }
         if (typeof rt.admitUserDelegation === 'function') {
           rt.admitUserDelegation({
@@ -450,6 +568,7 @@ export function install(rt) {
           length: long.length,
           files: long.files,
           audience: 'user',
+          delivered: typeof rt.markPairExchangeDelivered !== 'function',
         })
         await rt.kickScheduler({ botId: target.id, workId: fgTarget.workId })
         return `Delegated to ${target.name}. It will answer the user in its own chat; nothing comes back to you, so point the user to ${target.name}'s chat instead of relaying.`
@@ -496,6 +615,7 @@ export function install(rt) {
               ...(follows ? { follows } : {}),
               when,
               exchangeId,
+              pairExchange: { id: exchangeId, from: sender.id, to: target.id, work: exchangeId },
             },
           },
           meta: { ...(fromPart ? { fromPart } : {}), when },
@@ -554,6 +674,7 @@ export function install(rt) {
           length: long.length,
           files: long.files,
           work: created.workId,
+          delivered: typeof rt.markPairExchangeDelivered !== 'function',
         })
       } catch (error) {
         rt.dropWork?.(created.workId)
@@ -823,6 +944,7 @@ export function install(rt) {
       const body = absoluteLinks(question, rt.sessionFolder?.(exec.agent?.session ?? exec.agent))
       const long = await rt.attachLong(body, `Question from ${sender.name}.txt`)
       if (long === undefined) return tooLong(body)
+      const askExchangeId = randomUUID()
       const outcome = rt.askBackWork?.(resolved.id, question, {
         bodyPreview: oneLine(body, 400),
         payload: {
@@ -835,6 +957,8 @@ export function install(rt) {
           text: long.text,
           ...(long.files?.length ? { files: long.files } : {}),
           ...(long.length !== undefined ? { length: long.length } : {}),
+          exchangeId: askExchangeId,
+          pairExchange: { id: askExchangeId, from: sender.id, to: caller.id, work: resolved.id },
         },
       })
       if (outcome?.error === 'ask_cycle') {
@@ -845,7 +969,7 @@ export function install(rt) {
       }
       if (turn !== undefined) turn.askedBackWork = resolved.id
       rt.recordPairExchange?.({
-        id: outcome?.wait?.waitId ?? randomUUID(),
+        id: askExchangeId,
         from: sender.id,
         to: caller.id,
         role: 'ask_back',
@@ -854,8 +978,9 @@ export function install(rt) {
         length: long.length,
         files: long.files,
         work: resolved.id,
+        delivered: typeof rt.markPairExchangeDelivered !== 'function',
       })
-      if (typeof rt.kickScheduler === 'function') {
+      if (!(await rt.wakeRoomClarification?.(outcome?.targetWorkId, 'ask', outcome?.message)) && typeof rt.kickScheduler === 'function') {
         await rt.kickScheduler({ botId: caller.id, workId: outcome.targetWorkId })
       }
       yieldTurn(exec, 'waiting_ask_back')
@@ -905,6 +1030,7 @@ export function install(rt) {
       const long = await rt.attachLong(body, `Answer from ${sender.name}.txt`)
       if (long === undefined) return tooLong(body)
       const senderAddr = rt.returnAddress?.({ sessionId: exec.agent?.id, botId: sender.id }) ?? foregroundAddress(sender.id)
+      const answerExchangeId = randomUUID()
       const outcome = rt.answerWork?.(resolved.id, long.text, {
         senderBotId: sender.id,
         senderAddress: senderAddr,
@@ -918,11 +1044,13 @@ export function install(rt) {
           text: long.text,
           ...(long.files?.length ? { files: long.files } : {}),
           ...(long.length !== undefined ? { length: long.length } : {}),
+          exchangeId: answerExchangeId,
+          pairExchange: { id: answerExchangeId, from: sender.id, to: worker.id, work: resolved.id },
         },
       })
       if (outcome?.error !== undefined) refuse(`Could not answer work #${resolved.work.ref ?? resolved.id}: ${outcome.error}.`)
       rt.recordPairExchange?.({
-        id: `answer:${outcome?.wait?.waitId ?? randomUUID()}`,
+        id: answerExchangeId,
         from: sender.id,
         to: worker.id,
         role: 'answer',
@@ -932,8 +1060,9 @@ export function install(rt) {
         length: long.length,
         files: long.files,
         work: resolved.id,
+        delivered: typeof rt.markPairExchangeDelivered !== 'function',
       })
-      if (typeof rt.kickScheduler === 'function') {
+      if (!(await rt.wakeRoomClarification?.(resolved.id, 'answer')) && typeof rt.kickScheduler === 'function') {
         await rt.kickScheduler({ botId: worker.id, workId: resolved.id })
       }
       const ref = resolved.work.ref ? `#${resolved.work.ref}` : resolved.id
@@ -1957,7 +2086,7 @@ export function install(rt) {
     }
     if (!wanted) return
     if (held === undefined) {
-      held = { agent, relay: relayOnly, tools: false, restricted: false, disposers: [], unlisted: new Set() }
+      held = { agent, relay: relayOnly, tools: false, hiddenChecked: false, hiddenDenied: new Set(), hiddenPending: new Set(), disposers: [], unlisted: new Set() }
       scoped.set(id, held)
       agent.ctx?.effect?.(() => () => { if (scoped.get(id) === held) unscope(id) })
     }
@@ -2146,23 +2275,38 @@ export function install(rt) {
       }
 
       // 2. Mask inherited global connector tools via `agent.ctx.tools.restrict()`.
-      if (typeof agent.ctx?.tools?.restrict !== 'function' || typeof ctx.tools?.schemas !== 'function') return
+      if (typeof agent.ctx?.tools?.restrict !== 'function') return
       // Taking the served schemas is the expensive part: every schema is walked when the
       // tool scope is taken, and most Bots have no connector off.
       if (prefixes.length === 0 && (held.connectorLifts?.length ?? 0) === 0 && (held.connectorDenied?.size ?? 0) === 0) return
-      // schemas(agent) omits tools our current mask already hid. Keep those names
+      // Prefix matching enumerates what the Agent serves; a host whose tools service
+      // offers no enumeration (DSH 0.2.3 renamed schemas() to getAll(), and a PTC-rooted
+      // host may refuse the read) cannot be prefix-masked, but must never crash (#2553).
+      const schemas = toolSchemasOf(ctx, agent)
+      // The enumeration omits tools our current mask already hid. Keep those names
       // while computing the next mask, or the next tools/change would lift it.
-      const served = new Set([...ctx.tools.schemas(agent).map(schema => schema.name), ...(held.connectorDenied ?? [])])
+      const served = schemas === undefined ? undefined
+        : new Set([...schemas.map(schema => schema.name), ...(held.connectorDenied ?? [])])
       // One restrict() per connector: one per tool would take the scope once for each.
       // A tool two prefixes match is denied once, by the first prefix that names it.
       const deny = new Set()
       const groups = []
-      for (const prefix of prefixes) {
-        if (!prefix) continue
-        const names = [...served].filter(name => !deny.has(name) && !held.added?.has(name) && name.startsWith(prefix))
-        if (names.length === 0) continue
-        groups.push(names)
-        for (const name of names) deny.add(name)
+      if (served !== undefined) {
+        for (const prefix of prefixes) {
+          if (!prefix) continue
+          const names = [...served].filter(name => !deny.has(name) && !held.added?.has(name) && name.startsWith(prefix))
+          if (names.length === 0) continue
+          groups.push(names)
+          for (const name of names) deny.add(name)
+        }
+      } else if (prefixes.length > 0) {
+        // A transient enumeration failure cannot expand a prefix, but it also must
+        // not lift the connector denials already in force: their names still match
+        // the off connectors, so keep them until enumeration recovers, fail closed.
+        const kept = [...(held.connectorDenied ?? [])].filter(name =>
+          !held.added?.has(name) && prefixes.some(prefix => prefix && name.startsWith(prefix)))
+        if (kept.length > 0) groups.push(kept)
+        for (const name of kept) deny.add(name)
       }
       const before = held.connectorDenied ?? new Set()
       if (deny.size === before.size && [...deny].every(name => before.has(name))) return
@@ -2235,18 +2379,36 @@ export function install(rt) {
         }
       }
 
-      if (typeof agent.ctx?.tools?.restrict !== 'function' || typeof ctx.tools?.schemas !== 'function') return
+      if (typeof agent.ctx?.tools?.restrict !== 'function') return
       if (prefixes.length === 0 && exact.length === 0 && (held.pluginLifts?.length ?? 0) === 0 && (held.pluginDenied?.size ?? 0) === 0) return
-      const served = new Set([...ctx.tools.schemas(agent).map(schema => schema.name), ...(held.pluginDenied ?? [])])
+      const schemas = toolSchemasOf(ctx, agent)
+      // Exact-name denials fail closed when the host cannot enumerate (#2553):
+      // they are applied blind (a name nothing serves fails without effect),
+      // and old restrictions are lifted when the rules clear, whether
+      // enumeration works or not. Only prefix expansion is skipped — a prefix
+      // cannot enumerate blind — and prefix masks applied earlier stay in place
+      // until enumeration works again, fail closed.
+      const served = schemas === undefined ? undefined
+        : new Set([...schemas.map(schema => schema.name), ...(held.pluginDenied ?? [])])
       const deny = new Set()
       for (const name of exact) {
-        if (served.has(name) && !held.added?.has(name)) deny.add(name)
+        if ((served === undefined || served.has(name)) && !held.added?.has(name)) deny.add(name)
       }
-      for (const prefix of prefixes) {
-        if (!prefix) continue
-        for (const name of served) {
-          if (deny.has(name) || protectedTools.has(name) || held.added?.has(name)) continue
-          if (name.startsWith(prefix)) deny.add(name)
+      if (served !== undefined) {
+        for (const prefix of prefixes) {
+          if (!prefix) continue
+          for (const name of served) {
+            if (deny.has(name) || protectedTools.has(name) || held.added?.has(name)) continue
+            if (name.startsWith(prefix)) deny.add(name)
+          }
+        }
+      } else {
+        // A transient enumeration failure cannot expand a prefix, but it also
+        // must not lift the prefix denials already in force: their names still
+        // match the current rules, so keep them until enumeration recovers.
+        for (const name of held.pluginDenied ?? []) {
+          if (protectedTools.has(name) || held.added?.has(name)) continue
+          if (prefixes.some(prefix => prefix && name.startsWith(prefix))) deny.add(name)
         }
       }
       const before = held.pluginDenied ?? new Set()
@@ -2281,18 +2443,26 @@ export function install(rt) {
   const maskingTaskGlobals = new WeakSet()
   const maskTaskGlobalTools = (agent, held) => {
     if (maskingTaskGlobals.has(agent)) return
-    if (typeof agent.ctx?.tools?.restrict !== 'function' || typeof ctx.tools?.schemas !== 'function') return
+    if (typeof agent.ctx?.tools?.restrict !== 'function') return
     const id = agent.session?.id
     const s = scopeOf(id)
     const isTask = rt.isBotSession(id) && s.isTask && !s.preserveTaskPrefix
     if (!isTask && (held.taskGlobalLifts?.length ?? 0) === 0 && (held.taskGlobalDenied?.size ?? 0) === 0) return
     maskingTaskGlobals.add(agent)
     try {
-      const served = new Set([...ctx.tools.schemas(agent).map(schema => schema.name), ...(held.taskGlobalDenied ?? [])])
+      const schemas = toolSchemasOf(ctx, agent)
+      // Exact-name denials fail closed when the host cannot enumerate (#2553):
+      // the known hidden names are denied blind — names the Agent never serves,
+      // or its own scope registrations, fail one at a time without effect — and
+      // old restrictions are lifted when the session stops being a task or the
+      // rules clear, whether enumeration works or not. Prefix masks cannot
+      // expand blind, but these are exact names.
+      const served = schemas === undefined ? undefined
+        : new Set([...schemas.map(schema => schema.name), ...(held.taskGlobalDenied ?? [])])
       const deny = new Set()
       if (isTask) {
         for (const name of TASK_HIDDEN_GLOBAL_TOOLS) {
-          if (served.has(name) && !held.added?.has(name)) deny.add(name)
+          if ((served === undefined || served.has(name)) && !held.added?.has(name)) deny.add(name)
         }
       }
       const before = held.taskGlobalDenied ?? new Set()
@@ -2330,6 +2500,15 @@ export function install(rt) {
       for (const held of scoped.values()) {
         if (held.agent === undefined) continue
         try { rt.refreshShellShadows?.(held.agent) } catch (error) { rt.warn('ds-bot: shell shadow refresh failed: %s', error) }
+        if (rt.isBotSession(held.agent.session?.id) && typeof held.agent.ctx?.tools?.restrict === 'function'
+          && (held.hiddenChecked !== true || (held.hiddenPending?.size ?? 0) > 0)) {
+          try {
+            const served = held.hiddenChecked !== true
+              ? (() => { const schemas = toolSchemasOf(ctx, held.agent); return schemas === undefined ? undefined : new Set(schemas.map(schema => schema.name)) })()
+              : undefined
+            maskHiddenTools(held.agent, held, served)
+          } catch (error) { rt.warn('ds-bot: hidden tool mask failed: %s', error) }
+        }
         try { maskTaskGlobalTools(held.agent, held) } catch (error) { rt.warn('ds-bot: task tool mask failed: %s', error) }
         try { maskConnectorTools(held.agent, held) } catch (error) { rt.warn('ds-bot: connector mask failed: %s', error) }
         try { maskPluginTools(held.agent, held) } catch (error) { rt.warn('ds-bot: plugin mask failed: %s', error) }
@@ -2343,22 +2522,51 @@ export function install(rt) {
     }
   }
 
+  const maskingHidden = new WeakSet()
   const maskHiddenTools = (agent, held, served) => {
-    const groups = HIDDEN_TOOL_GROUPS.map(group => group.filter(name => served.has(name))).filter(group => group.length > 0)
+    if (maskingHidden.has(agent)) return
+    if (typeof agent?.ctx?.tools?.restrict !== 'function') return
+    const denied = (held.hiddenDenied ??= new Set())
+    const pending = (held.hiddenPending ??= new Set())
+    const initial = held.hiddenChecked !== true
+    if (!initial && pending.size === 0) return
+    // Track actually-applied restrictions per tool name and retry only failed
+    // targets instead of a coarse boolean latch (#2553): if every restrict()
+    // call throws (even when enumerable), or one group lands while another
+    // fails under PTC, every unmasked target stays in `hiddenPending` for retry
+    // while already-masked Agents keep the zero-schema-read fast path.
+    const groups = HIDDEN_TOOL_GROUPS
+      .map(group => group.filter(name => !denied.has(name) && !held.added?.has(name)
+        && (initial ? (served === undefined || served.has(name)) : pending.has(name))))
+      .filter(group => group.length > 0)
+    held.hiddenChecked = true
     if (groups.length === 0) return
-    held.restricted = true
-    for (const deny of groups) {
-      try {
-        const lift = agent.ctx.tools.restrict({ deny })
-        if (typeof lift === 'function') held.disposers.push(lift)
-      } catch {
-        for (const name of deny) {
-          try {
-            const lift = agent.ctx.tools.restrict({ deny: [name] })
-            if (typeof lift === 'function') held.disposers.push(lift)
-          } catch { /* Expected for names in the Agent's own scope. */ }
+    maskingHidden.add(agent)
+    try {
+      for (const deny of groups) {
+        try {
+          const lift = agent.ctx.tools.restrict({ deny })
+          if (typeof lift === 'function') held.disposers.push(lift)
+          for (const name of deny) {
+            denied.add(name)
+            pending.delete(name)
+          }
+        } catch {
+          for (const name of deny) {
+            try {
+              const lift = agent.ctx.tools.restrict({ deny: [name] })
+              if (typeof lift === 'function') held.disposers.push(lift)
+              denied.add(name)
+              pending.delete(name)
+            } catch {
+              // Keep failed names pending so later hideBotUnusedTools / reapplyToolMasks retry them.
+              pending.add(name)
+            }
+          }
         }
       }
+    } finally {
+      maskingHidden.delete(agent)
     }
   }
 
@@ -2372,17 +2580,22 @@ export function install(rt) {
     const id = agent?.session?.id
     const shadows = rt.shadowShells?.(agent) ?? []
     if (shadows.length > 0) {
-      const held = scoped.get(id) ?? { relay: false, tools: false, restricted: false, disposers: [], unlisted: new Set() }
+      const held = scoped.get(id) ?? { relay: false, tools: false, hiddenChecked: false, hiddenDenied: new Set(), hiddenPending: new Set(), disposers: [], unlisted: new Set() }
       held.agent = agent
       held.disposers.push(...shadows)
       scoped.set(id, held)
     }
     if (agent === undefined || !rt.isBotSession(id)) return
-    const held = scoped.get(id) ?? { relay: false, tools: false, restricted: false, disposers: [], unlisted: new Set() }
+    const held = scoped.get(id) ?? { relay: false, tools: false, hiddenChecked: false, hiddenDenied: new Set(), hiddenPending: new Set(), disposers: [], unlisted: new Set() }
     held.agent = agent
     scoped.set(id, held)
-    if (held.restricted !== true && typeof agent.ctx?.tools?.restrict === 'function') {
-      maskHiddenTools(agent, held, new Set(ctx.tools.schemas(agent).map(schema => schema.name)))
+    if (typeof agent.ctx?.tools?.restrict === 'function') {
+      if (held.hiddenChecked !== true) {
+        const schemas = toolSchemasOf(ctx, agent)
+        maskHiddenTools(agent, held, schemas === undefined ? undefined : new Set(schemas.map(schema => schema.name)))
+      } else if ((held.hiddenPending?.size ?? 0) > 0) {
+        maskHiddenTools(agent, held, undefined)
+      }
     }
     maskTaskGlobalTools(agent, held)
     maskConnectorTools(agent, held)
@@ -2402,6 +2615,13 @@ export function install(rt) {
     const botId = rt.selfOf(exec.agent?.id)
     if (botId && rt.isPluginToolBlockedForBot?.(botId, exec.name)) {
       return `Tool "${exec.name}" is disabled for this Bot by the current plugin configuration.`
+    }
+    // Defense in depth for connector switches (#2553): the mask in
+    // maskConnectorTools needs tool enumeration, which a PTC-rooted or
+    // mid-swap host cannot always give — this guard denies execution even when
+    // the schema never left the model's list.
+    if (botId && isConnectorDeniedTool(botId, exec.name)) {
+      return `Tool "${exec.name}" is disabled for this Bot: its connector is switched off in DS Bot settings.`
     }
     if (rt.taskOwners?.has(exec.agent?.id)) {
       if (exec.name === 'browser_handoff') return 'Background tasks cannot hand the browser to the user. Report back to your own chat so it can ask the user to take over.'
@@ -2430,18 +2650,19 @@ export function install(rt) {
     const hidden = new Set([...HIDDEN_TOOLS, ...hiddenSessionTools(id)])
     const localCli = rt.contextRuntime?.isLocal?.(agent?.session ?? id) === true
     const bridged = localCli ? new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action']) : undefined
+    const scopedTools = scoped.get(id)?.added
+    const hasBridgedTool = name => bridged?.has(name) && !hidden.has(name) && scopedTools?.has(name) === true
     const dropTool = tool => hidden.has(tool?.name)
     const dropSection = (section) => {
       const name = section?.name
       if (HIDDEN_SECTIONS.has(name)) return true
       if (typeof name === 'string' && name.startsWith('tool:')) {
         const toolName = name.slice(5)
-        if (hidden.has(toolName)) return true
-        // Local agent CLIs use their own file/shell/search tools and only receive
-        // DS Bot's bridged team tools over MCP; strip DSH's built-in tool prose.
-        if (bridged !== undefined && !bridged.has(toolName)) return true
+        return hidden.has(toolName) || (bridged !== undefined && !bridged.has(toolName))
       }
-      return false
+      // Plugins can contribute tool instructions outside the tool: namespace.
+      // Local CLIs need only DS Bot context and prose for bridged tools.
+      return localCli && !LOCAL_CLI_SECTIONS.has(name) && !rt.isBridgedPluginPromptSection?.(name, hasBridgedTool)
     }
     const filterTools = Array.isArray(assembled.tools) && assembled.tools.some(dropTool)
     const filterSections = Array.isArray(assembled.sections) && assembled.sections.some(dropSection)
@@ -2471,10 +2692,11 @@ export function install(rt) {
       } else {
         const pending = [...held.unlisted]
         held.unlisted.clear()
-        if (!(assembled.tools.length === 1 && assembled.tools[0].name === 'run_code') && typeof ctx.tools?.schemas === 'function') {
+        const schemas = toolSchemasOf(ctx, agent)
+        if (!(assembled.tools.length === 1 && assembled.tools[0].name === 'run_code') && schemas !== undefined) {
           try {
             const wanted = new Set(pending)
-            const current = new Map(ctx.tools.schemas(agent).filter(schema => wanted.has(schema.name)).map(schema => [schema.name, schema]))
+            const current = new Map(schemas.filter(schema => wanted.has(schema.name)).map(schema => [schema.name, schema]))
             let changed = false
             const tools = assembled.tools.map((tool) => {
               const schema = current.get(tool.name)
@@ -2555,6 +2777,11 @@ export function install(rt) {
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id
     if (id === undefined) return
+    calledInPosts.delete(id)
+    keptUp.delete(id)
+  })
+  rt.onSessionReleased?.((id) => {
+    unscope(id)
     calledInPosts.delete(id)
     keptUp.delete(id)
   })
@@ -2652,7 +2879,31 @@ export function install(rt) {
             .filter(item => item.kind === 'mcp' && item.transport === 'stdio' && item.approved !== true)
             .map(item => ` The user must allow ${item.name} in DS Bot settings before it can work.`)
             .join('')
-          return `${verb} ${args.name} ${args.bot ? `to ${result.bot}` : 'to yourself'}. Changes apply from ${result.bot}'s next message.${endpoint === 'attach' ? approvals : ''}`
+          if (endpoint === 'detach') {
+            // An honest answer (#2576): a no-op detach or a capability that stays
+            // mounted through an attached pack must never read as a plain success.
+            const whom = args.bot ? `from ${result.bot}` : 'from yourself'
+            if (result.changed !== true && result.inheritedVia.length > 0) {
+              return `Nothing detached: ${args.name} is not directly attached to ${result.bot}, but it stays mounted through ${result.inheritedVia.join(', ')}. Detach ${result.inheritedVia.length === 1 ? `${result.inheritedVia[0]} itself` : 'those packs'} to remove it.`
+            }
+            // Catalog-only inheritance means nothing is mounted: use_pack would
+            // load it on demand, so a no-op detach must not call it mounted.
+            if (result.changed !== true && (result.inheritedViaCatalog ?? []).length > 0) {
+              return `${args.name} is not attached to ${result.bot}; it is available through ${result.inheritedViaCatalog.join(', ')} in the catalog when loaded with use_pack. Nothing changed.`
+            }
+            if (result.changed !== true) return `${args.name} was not attached to ${result.bot}; nothing changed.`
+            // A pack in the catalog (attached with use_pack-on-demand mode) does
+            // not mount the capability — it only keeps it available; saying
+            // "still mounted" there reads as a failed detach (#2576).
+            const inheritedMounted = result.inheritedVia.length > 0
+              ? ` It is still mounted through ${result.inheritedVia.join(', ')}; detach ${result.inheritedVia.length === 1 ? `${result.inheritedVia[0]} itself` : 'those packs'} to remove it fully.`
+              : ''
+            const inheritedCatalog = (result.inheritedViaCatalog ?? []).length > 0
+              ? ` It stays available through ${result.inheritedViaCatalog.join(', ')} in the catalog when loaded with use_pack.`
+              : ''
+            return `Detached ${args.name} ${whom}. Changes apply from ${result.bot}'s next message.${inheritedMounted}${inheritedCatalog}`
+          }
+          return `${verb} ${args.name} ${args.bot ? `to ${result.bot}` : 'to yourself'}. Changes apply from ${result.bot}'s next message.${approvals}`
         } catch (error) { return error.message }
       },
     }))
@@ -2676,6 +2927,19 @@ export function install(rt) {
   }
 
   const hiddenToolsFor = id => new Set([...HIDDEN_TOOLS, ...hiddenSessionTools(id)])
+  const scopedToolsOf = (id) => {
+    const held = scoped.get(id)
+    if (held?.added === undefined || held.added.size === 0) return []
+    const hidden = hiddenToolsFor(id)
+    const catalog = new Map([...rt.teamTools, ...(rt.localAgentTools ?? [])].map(def => [def.name, def]))
+    const projected = []
+    for (const name of held.added) {
+      if (hidden.has(name)) continue
+      const schema = projectToolSchemaEntry(catalog.get(name))
+      if (schema !== undefined) projected.push(schema)
+    }
+    return projected
+  }
   Object.assign(rt, {
     pickRoom,
     hideBotUnusedTools,
@@ -2684,6 +2948,7 @@ export function install(rt) {
     hiddenTeamToolsFor,
     hiddenSessionTools,
     hiddenToolsFor,
+    scopedToolsOf,
     addTeamTool,
     removeTeamTool,
     reapplyToolMasks,

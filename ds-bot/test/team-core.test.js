@@ -68,8 +68,9 @@ test('team-core pull serializes out-of-order replies, short-circuits unchanged l
     if (callCount === 1) return p1.promise
     if (callCount === 2) return p2.promise
     if (callCount === 3) {
-      return { revision: 2, unchanged: true, liveKey: 'lk-2', connectors: [{ id: 'c1' }] }
+      return { revision: 2, unchanged: true, liveKey: 'lk-2b', botTails: { 'bot-a': { lastAt: 100, preview: 'Saved reply' } } }
     }
+    if (callCount === 4) return { revision: 2, unchanged: true, liveKey: 'lk-2b' }
     return {
       revision: 3,
       modelsKey: 'm1',
@@ -110,6 +111,10 @@ test('team-core pull serializes out-of-order replies, short-circuits unchanged l
   p1.resolve({ revision: 1, modelsKey: 'm1', liveKey: 'lk-1', bots: [], rooms: [] })
   assert.equal(await first, false)
   assert.equal(store.roster.getSnapshot().revision, 2)
+
+  // A cold tail can arrive after the roster without a state revision change.
+  assert.equal(await pull(), true)
+  assert.deepEqual(store.roster.getSnapshot().botTails, { 'bot-a': { lastAt: 100, preview: 'Saved reply' } })
 
   // Same liveKey + unchanged revision returns false without touching roster.
   const beforeSnap = store.roster.getSnapshot()
