@@ -22,6 +22,11 @@ const SCHEDULED_REQUEST_RETRIES = 2
 const GROUP_OVERLOAD_RETRIES = 3
 const GROUP_OVERLOAD_BACKOFF = { initialDelayMs: 10_000, maxDelayMs: 120_000, jitterRatio: 0.2 }
 const GROUP_OVERLOAD_CODES = new Set(['SERVER', 'RATE_LIMIT', 'TRANSPORT', 'TIMEOUT'])
+// A stream that stalled silently for at least this long before timing out gets at most
+// one clean retry (after provider-gate narrows concurrency) instead of burning DSH's
+// 5 retries + 3 group retries (~45 minutes of silent "thinking").
+const DEFAULT_STREAM_STALL_THRESHOLD_MS = 60_000
+const STALL_TIMEOUT_MAX_RETRIES = 1
 // Fatal or deterministic failures that must never spin under `retryPolicy.mode === 'always'`.
 const NON_RETRYABLE_ALWAYS_CODES = new Set([
   'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL',
@@ -168,6 +173,7 @@ export function install(rt) {
   const malformedRetries = new WeakMap()
   const alwaysRetries = new WeakMap()
   const groupRetries = new WeakMap()
+  const stallTimeoutRetries = new WeakMap()
   const singleToolRetries = new WeakMap()
   const scheduledTurns = new WeakMap()
   // O(1) tracker of whether any streaming attempt in the current step per sessionId
@@ -175,9 +181,24 @@ export function install(rt) {
   // scans. Never reset on `agent/assistant-stream` `start` for the same (turn, step), so
   // DSH's internal short retry cannot wipe partial output recorded on an earlier attempt.
   const stepOutput = new Map()
+  const stepAttemptActivity = new Map()
   const stepProducedOutput = (agent, turn, step) => {
     const entry = agent?.id === undefined ? undefined : stepOutput.get(agent.id)
     return entry !== undefined && entry.turn === turn && entry.step === step && entry.hasOutput === true
+  }
+  const attemptSilenceMs = (agent, turn, step) => {
+    const entry = agent?.id === undefined ? undefined : stepAttemptActivity.get(agent.id)
+    if (entry === undefined || entry.turn !== turn || entry.step !== step) return 0
+    return Math.max(0, Date.now() - (entry.lastChunkAt ?? entry.startedAt))
+  }
+  const noteProviderStreamDispatch = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    const entry = stepAttemptActivity.get(sessionId)
+    if (entry !== undefined && entry.lastChunkAt === undefined) entry.startedAt = Date.now()
+  }
+  const streamStallThresholdMs = () => {
+    const configured = rt.config?.streamStallThresholdMs
+    return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_STREAM_STALL_THRESHOLD_MS
   }
   const stepBudget = (map, agent, turn, step) => {
     let retries = map.get(agent)
@@ -188,7 +209,10 @@ export function install(rt) {
     return retries
   }
   ctx.on?.('agent/pre-step', async ({ agent, step, signal }, next) => {
-    if (agent?.id !== undefined) stepOutput.delete(agent.id)
+    if (agent?.id !== undefined) {
+      stepOutput.delete(agent.id)
+      stepAttemptActivity.delete(agent.id)
+    }
     const decision = await next()
     if (step === 1 && signal !== undefined && rt.chatOwners?.has(agent.id) && !rt.taskOwners?.has(agent.id)
       && decision?.kind === 'enter' && decision.messages.some(message => message.source.kind === 'schedule')) {
@@ -200,6 +224,7 @@ export function install(rt) {
     const id = agent?.id
     if (id === undefined || frame === undefined) return
     if (frame.type === 'start') {
+      stepAttemptActivity.set(id, { turn: frame.turn, step: frame.step, startedAt: Date.now(), lastChunkAt: undefined })
       const current = stepOutput.get(id)
       if (current === undefined || current.turn !== frame.turn || current.step !== frame.step) {
         stepOutput.set(id, { turn: frame.turn, step: frame.step, hasOutput: false })
@@ -207,6 +232,12 @@ export function install(rt) {
       return
     }
     if (frame.type === 'chunk') {
+      const activity = stepAttemptActivity.get(id)
+      if (activity !== undefined && activity.turn === frame.turn && activity.step === frame.step) {
+        if (frame.chunk?.type !== 'finish' && frame.chunk?.type !== 'usage') {
+          activity.lastChunkAt = Date.now()
+        }
+      }
       if (!chunkHasOutput(frame.chunk)) return
       const current = stepOutput.get(id)
       if (current !== undefined) current.hasOutput = true
@@ -214,7 +245,10 @@ export function install(rt) {
     }
   })
   ctx.on?.('session/event', (session, event) => {
-    if (event?.type === 'turn/end' && session?.id !== undefined) stepOutput.delete(session.id)
+    if (event?.type === 'turn/end' && session?.id !== undefined) {
+      stepOutput.delete(session.id)
+      stepAttemptActivity.delete(session.id)
+    }
   })
   serviceOf(ctx, 'systemPrompt')?.context?.({
     name: 'ds-bot:single-tool-retry',
@@ -238,6 +272,15 @@ export function install(rt) {
     const code = failureCode(failure)
     const policy = payload.retryPolicy ?? retryPolicyOf(ctx, payload.provider)
     const hadOutputBeforeNext = stepProducedOutput(agent, turn, step)
+    const silentMs = code === 'TIMEOUT' ? attemptSilenceMs(agent, turn, step) : 0
+    if (code === 'TIMEOUT' && !signal?.aborted && rt.isBotSession(agent.id) && silentMs >= streamStallThresholdMs()) {
+      const stalls = stepBudget(stallTimeoutRetries, agent, turn, step)
+      if (stalls.count >= STALL_TIMEOUT_MAX_RETRIES) {
+        rt.warn?.(`Stopping repeated stream-stall timeout retries for ${agent.id} after ${stalls.count} retry (turn ${turn}, step ${step}, silent ${silentMs}ms)`)
+        return undefined
+      }
+      stalls.count += 1
+    }
     // DSH's `retryPolicy.mode === 'always'` ignores both retryableCodes and maxRetries,
     // which turns fatal quota/auth errors or persistent provider failures into an endless
     // loop. Short-circuit fatal codes and cap transient retries per step for Bot sessions,
@@ -1262,6 +1305,7 @@ export function install(rt) {
   const forgetSessionModelRuntime = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
     stepOutput.delete(sessionId)
+    stepAttemptActivity.delete(sessionId)
     sessionSelections.delete(sessionId)
     selectedSessions.delete(sessionId)
     sessionRetry.delete(sessionId)
@@ -1278,6 +1322,7 @@ export function install(rt) {
     const id = agent?.id
     if (id === undefined) return
     stepOutput.delete(id)
+    stepAttemptActivity.delete(id)
     sessionSelections.delete(id)
     selectedSessions.delete(id)
   })
@@ -1291,6 +1336,7 @@ export function install(rt) {
       adaptersSyncTimer = undefined
     }
     stepOutput.clear()
+    stepAttemptActivity.clear()
     listingEpoch += 1
     listing = undefined
     listingInFlight = undefined
@@ -1310,6 +1356,6 @@ export function install(rt) {
     hostClosing: () => llm() === undefined,
     catalog, cachedCatalog: () => answerable(catalogCache.value), cachedDefault: () => pickDefault(catalogCache.value),
     defaultRef, defaultModel, defaultBotModel, defaultEffort, isUsable, resolveModel, desiredModel, reasoningOf, resolveEffort, desiredEffort,
-    sessionModelScope, withSessionModelScope, selectSessionModel, applyModel, selectRoomSession, syncRoomSessions, waitForModel, syncModels, retryModel, reapplyModel, routeRefused, dropCatalog, assembleLlm, forgetSessionModel,
+    sessionModelScope, withSessionModelScope, selectSessionModel, applyModel, selectRoomSession, syncRoomSessions, waitForModel, syncModels, retryModel, reapplyModel, routeRefused, dropCatalog, assembleLlm, forgetSessionModel, noteProviderStreamDispatch,
   })
 }

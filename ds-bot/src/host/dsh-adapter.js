@@ -7,6 +7,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, SOURCE_KIND, TEXT_KEPT } from './constants.js'
 import { isContextOnlySource } from './context-messages.js'
 import { headOf, textOf } from './text.js'
+import { serviceOf } from './services.js'
 import { isMissingSessionError } from './threads.js'
 import { answerSender, BLOCKING_CODES } from './turns.js'
 
@@ -1562,8 +1563,8 @@ export function install(rt) {
   // distinguishing missing sessions from I/O failures so recovery fails closed on errors.
   async function readSessionEvidence(sessionId, signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)) {
     if (typeof sessionId !== 'string' || sessionId === '') return { status: 'not_found', events: [] }
-    const agentsSvc = ctx.get?.('agents') ?? ctx.agents
-    const sessionsSvc = ctx.get?.('sessions') ?? ctx.sessions
+    const agentsSvc = serviceOf(ctx, 'agents')
+    const sessionsSvc = serviceOf(ctx, 'sessions')
     const liveSession = (typeof agentsSvc?.get === 'function' ? agentsSvc.get(sessionId)?.session : undefined)
       ?? (typeof sessionsSvc?.get === 'function' ? sessionsSvc.get(sessionId) : undefined)
     const liveEvents = typeof liveSession?.snapshotEvents === 'function' ? liveSession.snapshotEvents() : undefined
@@ -1578,7 +1579,7 @@ export function install(rt) {
       return result
     }
 
-    const query = ctx.get?.('sessionQuery') ?? ctx.sessionQuery
+    const query = serviceOf(ctx, 'sessionQuery')
     if (typeof query?.inspectSession === 'function') {
       try {
         const events = await query.inspectSession(sessionId, session => session?.snapshotEvents?.() ?? [], signal)

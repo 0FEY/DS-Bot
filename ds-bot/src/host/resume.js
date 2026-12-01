@@ -21,8 +21,8 @@ const isHostInterrupted = status => status.status === 'aborted'
   && (status.turnEndKind === 'interrupted' || status.cancelCause === 'interrupted' || status.cancelCause === 'disposed')
 
 const continuation = { role: 'resume', text: resumeText(), source: { resumed: true } }
-const isForegroundInput = source => source?.kind === 'user'
-  || (source?.kind === SOURCE_KIND && source.role === 'resume' && source.resumed === true)
+const isResumeContinuation = source => source?.kind === SOURCE_KIND && source.role === 'resume' && source.resumed === true
+const isForegroundInput = source => source?.kind === 'user' || isResumeContinuation(source)
 const shutdownReason = reason => reason?.kind === 'interrupted'
   || (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed')
 
@@ -597,6 +597,7 @@ export function install(rt) {
       const { sessionId, turn } = tracked
       try {
         let userInput = false
+        let resumeInput = false
         let endedTurn
         let foundStart = false
         const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
@@ -606,15 +607,16 @@ export function install(rt) {
             if (foundStart || !shutdownReason(event.data?.reason)) break
             endedTurn = event.data?.turn
           } else if (event.type === 'user/message') {
-            if (isForegroundInput(event.data?.source)) userInput = true
+            if (event.data?.source?.kind === 'user') userInput = true
+            else if (isResumeContinuation(event.data?.source)) resumeInput = true
           } else if (event.type === 'turn/start') {
             if (foundStart || event.data?.turn !== turn || (endedTurn !== undefined && endedTurn !== turn)) break
             foundStart = true
           }
-          if (foundStart && userInput) {
+          if (foundStart && (userInput || resumeInput)) {
             const status = await rt.queryDeliveryStatus(sessionId, { turn }, { signal })
             if (status.consumed === true && isHostInterrupted(status) && status.interruptedTools?.length === 0) {
-              recoveries.push({ botId: bot.id, sessionId, turn })
+              recoveries.push({ botId: bot.id, sessionId, turn, repeatedRestart: !userInput })
             }
             break
           }
@@ -819,10 +821,25 @@ export function install(rt) {
         const reconciled = coordDb.transaction(() => {
           const result = coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus, autoSettle: true })
           // A direct task turn can have consumed its entire inbox before shutdown.
-          // Commit its continuation with the requeue so startup sees a runnable task.
+          // Commit its continuation with the requeue so startup sees a runnable task —
+          // unless that interrupted turn was already a restart continuation, in which
+          // case pause visibly as `needs_verification` to stop an endless restart loop.
           if (work.kind === 'task' && work.originKind !== 'api' && result.action === 'requeue' && deliveryStatus.consumed === true
             && isHostInterrupted(deliveryStatus)
             && coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length === 0) {
+            const latestConsumed = coordDb.listInbox(work.workId, { unreadOnly: false, includeNotes: false, limit: Infinity }).at(-1)
+            const alreadyResumed = latestConsumed?.payload?.role === 'resume' && latestConsumed?.payload?.source?.resumed === true
+            if (alreadyResumed) {
+              const paused = coordDb.pauseWork(work.workId, {
+                status: 'needs_verification',
+                reason: 'repeated_restart_interruption',
+                detail: {
+                  sessionId,
+                  turn: deliveryStatus.turn ?? null,
+                },
+              })
+              return { action: 'needs_verification', work: paused.work }
+            }
             coordDb.receiveMessage({
               workId: work.workId,
               kind: 'request',
@@ -863,12 +880,27 @@ export function install(rt) {
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       const foreground = await foregroundRecoveries(coordDb)
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-      for (const { botId, sessionId, turn } of foreground) {
+      for (const { botId, sessionId, turn, repeatedRestart } of foreground) {
         if (rt.chatOf(botId) !== sessionId || rt.live?.get(sessionId)?.turn !== undefined
           || (rt.latestTurnOf?.(sessionId) ?? 0) > turn || rt.isSwitchingPart?.(sessionId)) continue
         const work = coordDb.getForegroundWork(botId)
         if (!work || !['idle', 'queued'].includes(work.status)
           || coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length > 0) continue
+        if (repeatedRestart) {
+          coordDb.noteForegroundTurn(botId, sessionId, turn, { ended: true })
+          const botName = rt.botOf?.(botId)?.name ?? botId
+          rt.warn?.('ds-bot: stopped auto-resuming %s (%s) after repeated restart interruption on turn %d', botName, sessionId, turn)
+          rt.noteFailure?.({
+            level: 'warn',
+            source: 'resume',
+            code: 'RESTART_INTERRUPTED_AGAIN',
+            text: 'work was cut off by a restart again, so automatic resume stopped; ask the Bot to continue when ready',
+            bot: botName,
+            where: 'own chat',
+            sessionId,
+          })
+          continue
+        }
         coordDb.transaction(() => {
           coordDb.receiveMessage({
             workId: work.workId,
