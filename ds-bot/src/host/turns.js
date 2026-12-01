@@ -405,7 +405,12 @@ export function install(rt) {
   const rememberStoppedJobId = (sessionId, jobId) => {
     if (typeof sessionId !== 'string' || sessionId === '' || typeof jobId !== 'string' || jobId === '') return
     let set = stoppedJobIdsBySession.get(sessionId)
-    if (set === undefined) stoppedJobIdsBySession.set(sessionId, set = new Set())
+    if (set === undefined) {
+      stoppedJobIdsBySession.set(sessionId, set = new Set())
+      while (stoppedJobIdsBySession.size > STOPPED_KEPT) {
+        stoppedJobIdsBySession.delete(stoppedJobIdsBySession.keys().next().value)
+      }
+    }
     rememberStopped(set, jobId)
   }
 
@@ -1715,11 +1720,18 @@ export function install(rt) {
           }
         }
         for (const inserted of insertedList) {
-          if (inserted?.source?.kind === 'tool-jobs' && isToolJobSuppressed(id, inserted.source, inserted.content, { consume: true })) {
+          if (inserted?.source?.kind === 'tool-jobs' && isToolJobSuppressed(id, inserted.source, inserted.content)) {
             const liveAgent = liveAgentInMemory(id)
-            if (liveAgent !== undefined) liveAgent.inbox?.remove(inserted.id)
-            else if (serviceOf(ctx, 'agents') === undefined) {
-              void rt.resolveAgent(id).then(agent => agent?.inbox?.remove(inserted.id)).catch(() => {})
+            if (liveAgent !== undefined) {
+              if (liveAgent.inbox?.remove(inserted.id)) {
+                isToolJobSuppressed(id, inserted.source, inserted.content, { consume: true })
+              }
+            } else if (serviceOf(ctx, 'agents') === undefined) {
+              void rt.resolveAgent(id).then((agent) => {
+                if (agent?.inbox?.remove(inserted.id)) {
+                  isToolJobSuppressed(id, inserted.source, inserted.content, { consume: true })
+                }
+              }).catch(() => {})
             }
           }
         }
@@ -2277,8 +2289,7 @@ export function install(rt) {
     latestTurns.delete(sessionId)
     stoppedSubagentParents.delete(sessionId)
     stoppedToolJobSessions.delete(sessionId)
-    stoppedJobIdsBySession.delete(sessionId)
-    subagentJobParents.delete(sessionId)
+    if ((rt.runningJobs?.(sessionId)?.length ?? 0) === 0) subagentJobParents.delete(sessionId)
     clearRunawayGuard(sessionId)
   }
   ctx.on?.('agent/disposed', ({ agent }) => {

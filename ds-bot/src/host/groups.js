@@ -5595,17 +5595,22 @@ export function install(rt) {
     )
     if (room === undefined || member === undefined || (!turnRunning && !subRunning && !taskRunning && !hasOpenWork && !jobsRunning && !approvalsPending)) return false
     clearPresented(room.id, botId)
+    let cancelError
     if (sessionId !== undefined) {
       // 1. Stop active parent and subagent turns first so no running turn can spawn
       //    new jobs or approvals mid-cleanup, preserving #2725's ask_back handling.
       if (turnRunning) {
-        const info = rt.live.get(sessionId)?.info
-        if (!wake && info?.role === 'ask_back' && info.coordWorkId !== undefined) {
-          writableDb()?.stopWork(info.coordWorkId, { reason: 'Stopped in group' })
+        try {
+          const agent = await rt.resolveAgent(sessionId)
+          const info = rt.live.get(sessionId)?.info
+          if (!wake && info?.role === 'ask_back' && info.coordWorkId !== undefined) {
+            writableDb()?.stopWork(info.coordWorkId, { reason: 'Stopped in group' })
+          }
+          agent.cancel({ kind: 'user' })
+          if (wake && info?.role === 'ask_back') await abortRoomClarification(sessionId, info)
+        } catch (error) {
+          cancelError = error
         }
-        const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
-        agent?.cancel({ kind: 'user' })
-        if (wake && info?.role === 'ask_back') await abortRoomClarification(sessionId, info)
       }
       await rt.stopSubagents?.(sessionId)
       // 2. Kill running background shell jobs, clean queued `tool-jobs` inbox notices,
@@ -5619,6 +5624,7 @@ export function install(rt) {
       await rt.stopSessionJobs?.(sessionId, 'stopped in group')
       rt.cancelApprovals?.(sessionId)
     }
+    if (cancelError !== undefined) throw cancelError
     rt.goalTaskReset?.(roomId, botId, 'Stopped by the user')
     rt.blockTasks?.(roomId, botId, { cause: 'stopped' })
     if (wake) {

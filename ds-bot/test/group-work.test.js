@@ -6635,6 +6635,88 @@ test('stopMemberWork cancels pending approvals (including real subagent lineage)
   assert.equal(decision, 'cancelled')
 })
 
+test('stopMemberWork/stopRoomWork surface resolveAgent failures after running cleanup, keep job suppression if inbox.remove returns false, and preserve ended subagent job lineage across agent/disposed', async (t) => {
+  const killed = []
+  let jobsByOwner = {
+    gb: [{ id: 'bg-job-fail-cleanup', status: 'running' }],
+    'sub-ended-job': [{ id: 'sub-orphan-job', status: 'running' }],
+  }
+  const fakeJobs = {
+    list: (sessionId) => jobsByOwner[sessionId] ?? [],
+    kill: (jobId, owner, reason) => {
+      killed.push({ jobId, owner, reason })
+      jobsByOwner[owner] = (jobsByOwner[owner] ?? []).map(j => (j.id === jobId ? { ...j, status: 'killed' } : j))
+      return 'requested'
+    },
+  }
+  const subEndedAgent = {
+    id: 'sub-ended-job',
+    session: { id: 'sub-ended-job', header: { parentSession: 'gb', origin: 'subagent' } },
+  }
+  const liveAgents = new Map([['sub-ended-job', subEndedAgent]])
+  const host = await start(t, { mode: 'open' }, {
+    jobs: fakeJobs,
+    agents: { list: () => [...liveAgents.values()], get: id => liveAgents.get(id) },
+  })
+
+  // 1) Ended subagent with a still-running background job survives `agent/disposed` -> `forgetSessionTurn`
+  //    so `stopMemberWork` still finds and kills its orphaned job.
+  for (const fn of host.ctx.listeners.get('subagent/start') ?? []) fn({ id: 'sub-ended-job' })
+  for (const fn of host.ctx.listeners.get('subagent/end') ?? []) fn({ id: 'sub-ended-job', stopReason: 'completed' })
+  liveAgents.delete('sub-ended-job')
+  for (const fn of host.ctx.listeners.get('agent/disposed') ?? []) fn({ agent: { id: 'sub-ended-job' } })
+  const stoppedOrphan = await rt.stopMemberWork('r1', 'b')
+  assert.equal(stoppedOrphan, true)
+  assert.equal(killed.some(k => k.jobId === 'sub-orphan-job' && k.owner === 'sub-ended-job'), true, 'ended+disposed subagent running job must still be killed')
+
+  // 2) `agent/inbox/spliced` must NOT consume stopped jobId when `inbox.remove` returns false
+  //    (message already dequeued by the agent loop), so `user/message` still suppresses the fake turn.
+  const gbAgent = host.agentOf('gb')
+  const origCancel = gbAgent.cancel.bind(gbAgent)
+  gbAgent.cancelCalls = []
+  gbAgent.cancel = (reason, options) => {
+    gbAgent.cancelCalls.push({ reason, options })
+    return origCancel(reason)
+  }
+  liveAgents.set('gb', gbAgent)
+  jobsByOwner.gb = [{ id: 'bg-job-raced', status: 'running' }]
+  assert.equal(await rt.stopMemberWork('r1', 'b'), true)
+  // Also verify forgetSessionTurn does not wipe stoppedJobIdsBySession before late settlement arrives.
+  rt.forgetSessionTurn('gb')
+  const racedNotice = { id: 'already-dequeued-msg', source: { kind: 'tool-jobs', form: 'notice' }, content: [{ type: 'text', text: 'background job bg-job-raced (bash: sleep) finished [status: killed]' }] }
+  // Message is NOT in inbox -> inbox.remove returns false!
+  host.emit('gb', 'agent/inbox/spliced', { target: 'next-turn', inserted: [racedNotice] })
+  const cancelsBefore = gbAgent.cancelCalls.length
+  host.emit('gb', 'turn/start', { turn: 88 })
+  host.emit('gb', 'user/message', { source: racedNotice.source, content: racedNotice.content })
+  await settle(() => gbAgent.cancelCalls.length > cancelsBefore)
+  assert.equal(gbAgent.cancelCalls.at(-1).options?.keepInbox, true, 'raced tool-jobs turn must still be suppressed when inbox.remove returned false')
+  host.emit('gb', 'turn/end', { turn: 88, reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'ds-bot/stopped' } } })
+
+  // 3) When `resolveAgent` fails for a running member, `stopRoomWork` still cleans up that member's
+  //    background jobs AND cancels other running members, but reports the failure instead of `{ ok: true, value: true }`.
+  const gcAgent = host.agentOf('gc')
+  const origGcCancel = gcAgent.cancel.bind(gcAgent)
+  let gcCancelled = 0
+  gcAgent.cancel = (reason) => { gcCancelled += 1; return origGcCancel(reason) }
+  jobsByOwner.gb = [{ id: 'bg-job-after-resolve-fail', status: 'running' }]
+  rt.live.set('gb', { turn: 91 })
+  rt.live.set('gc', { turn: 92 })
+  const origResolve = host.ctx.sessionController.resolveAgent
+  host.ctx.sessionController.resolveAgent = async (sid) => {
+    if (sid === 'gb') throw new Error('resolveAgent boom for gb')
+    return origResolve(sid)
+  }
+  const postsBeforeFail = rt.roomOf('r1').log.length
+  const stopRoomRes = await host.call('stop-room-work', { roomId: 'r1' })
+  assert.equal(stopRoomRes.ok, false, 'stop-room-work must report failure when a running member could not be resolved/cancelled')
+  assert.match(String(stopRoomRes.error?.message ?? stopRoomRes.error ?? ''), /resolveAgent boom for gb/)
+  assert.equal(gcCancelled, 1, 'other running member must still be cancelled')
+  assert.equal(killed.some(k => k.jobId === 'bg-job-after-resolve-fail' && k.owner === 'gb'), true, 'cleanup for the failing member must still run')
+  const newStoppedForB = rt.roomOf('r1').log.slice(postsBeforeFail).filter(p => p.botId === 'b' && p.kind === 'stopped')
+  assert.equal(newStoppedForB.length, 0, 'failing member must not falsely post kind=stopped')
+})
+
 test('#2551: post_to_group with @mention of a member already executing the same task privately wakes nobody and merges the input', async (t) => {
   const host = await start(t)
   // Private entry point first: Tester delegates the exact task to Writer directly.
