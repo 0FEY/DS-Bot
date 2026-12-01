@@ -137,6 +137,12 @@ var init_zh = __esm({
       "Refresh external secrets": "刷新外部密钥",
       "Approvals": "审批",
       "Approval model": "审批模型",
+      "Automatic memory review": "自动审查记忆",
+      "Automatic memory review model": "自动审查记忆的模型",
+      "Use Bot model": "使用 Bot 的模型",
+      "Automatic memory review sends conversation excerpts and relevant saved memory entries to the selected model provider.": "自动审查记忆会把对话片段和相关的已保存记忆条目发送给所选模型的服务商。",
+      "Choose a model API for automatic memory review": "请选择一个 API 模型来自动审查记忆",
+      "Automatic memory review must be on or off": "请开启或关闭自动记忆审查",
       "Review for me": "替我审批",
       "Permissions: {permission}": "权限：{permission}",
       "Read files only; changes require approval.": "只读文件；任何修改都需审批。",
@@ -3598,6 +3604,12 @@ var init_ja = __esm({
       "Refresh external secrets": "外部シークレットを更新",
       "Approvals": "承認",
       "Approval model": "承認モデル",
+      "Automatic memory review": "メモリの自動レビュー",
+      "Automatic memory review model": "メモリの自動レビュー用モデル",
+      "Use Bot model": "Bot のモデルを使う",
+      "Automatic memory review sends conversation excerpts and relevant saved memory entries to the selected model provider.": "メモリの自動レビューでは、会話の抜粋と関連する保存済みメモリ項目が、選択したモデルのプロバイダーに送信されます。",
+      "Choose a model API for automatic memory review": "メモリの自動レビューには API モデルを選択してください",
+      "Automatic memory review must be on or off": "メモリの自動レビューをオンまたはオフにしてください",
       "Review for me": "代わりに審査",
       "Permissions: {permission}": "権限：{permission}",
       "Read files only; changes require approval.": "ファイルの閲覧のみ。変更には承認が必要です。",
@@ -7504,6 +7516,12 @@ var init_ko = __esm({
       "Refresh external secrets": "외부 시크릿 새로고침",
       "Approvals": "승인",
       "Approval model": "승인 모델",
+      "Automatic memory review": "자동 메모리 검토",
+      "Automatic memory review model": "자동 메모리 검토 모델",
+      "Use Bot model": "Bot 모델 사용",
+      "Automatic memory review sends conversation excerpts and relevant saved memory entries to the selected model provider.": "자동 메모리 검토는 대화 발췌문과 관련된 저장 메모리 항목을 선택한 모델 제공업체에 전송합니다.",
+      "Choose a model API for automatic memory review": "자동 메모리 검토에 사용할 API 모델을 선택하세요",
+      "Automatic memory review must be on or off": "자동 메모리 검토를 켜거나 끄세요",
       "Review for me": "대신 검토",
       "Permissions: {permission}": "권한: {permission}",
       "Read files only; changes require approval.": "파일 읽기만 가능하며 변경 시 승인이 필요합니다.",
@@ -11455,6 +11473,12 @@ var init_es = __esm({
       "Refresh external secrets": "Actualizar secretos externos",
       "Approvals": "Aprobaciones",
       "Approval model": "Modelo de aprobación",
+      "Automatic memory review": "Revisión automática de la memoria",
+      "Automatic memory review model": "Modelo para la revisión automática de la memoria",
+      "Use Bot model": "Usar el modelo del Bot",
+      "Automatic memory review sends conversation excerpts and relevant saved memory entries to the selected model provider.": "La revisión automática de la memoria envía fragmentos de conversaciones y entradas de memoria guardadas que sean pertinentes al proveedor del modelo seleccionado.",
+      "Choose a model API for automatic memory review": "Elige un modelo de API para la revisión automática de la memoria",
+      "Automatic memory review must be on or off": "Activa o desactiva la revisión automática de la memoria",
       "Review for me": "Revisar por mí",
       "Permissions: {permission}": "Permisos: {permission}",
       "Read files only; changes require approval.": "Solo lectura; los cambios requieren aprobación.",
@@ -15406,6 +15430,12 @@ var init_fr = __esm({
       "Refresh external secrets": "Actualiser les secrets externes",
       "Approvals": "Approbations",
       "Approval model": "Modèle d’approbation",
+      "Automatic memory review": "Révision automatique de la mémoire",
+      "Automatic memory review model": "Modèle de révision automatique de la mémoire",
+      "Use Bot model": "Utiliser le modèle du Bot",
+      "Automatic memory review sends conversation excerpts and relevant saved memory entries to the selected model provider.": "La révision automatique de la mémoire envoie des extraits de conversation et les entrées de mémoire enregistrées pertinentes au fournisseur du modèle sélectionné.",
+      "Choose a model API for automatic memory review": "Choisissez un modèle accessible par API pour la révision automatique de la mémoire",
+      "Automatic memory review must be on or off": "Activez ou désactivez la révision automatique de la mémoire",
       "Review for me": "Examiner pour moi",
       "Permissions: {permission}": "Autorisations : {permission}",
       "Read files only; changes require approval.": "Lecture seule ; toute modification demande votre accord.",
@@ -19312,6 +19342,12 @@ var init_de = __esm({
       "Refresh external secrets": "Externe Geheimnisse aktualisieren",
       "Approvals": "Genehmigungen",
       "Approval model": "Genehmigungsmodell",
+      "Automatic memory review": "Automatische Speicherprüfung",
+      "Automatic memory review model": "Modell für die automatische Speicherprüfung",
+      "Use Bot model": "Bot-Modell verwenden",
+      "Automatic memory review sends conversation excerpts and relevant saved memory entries to the selected model provider.": "Die automatische Speicherprüfung sendet Gesprächsausschnitte und relevante gespeicherte Speichereinträge an den Anbieter des ausgewählten Modells.",
+      "Choose a model API for automatic memory review": "Wähle für die automatische Speicherprüfung ein API-Modell",
+      "Automatic memory review must be on or off": "Schalte die automatische Speicherprüfung ein oder aus",
       "Review for me": "Für mich prüfen",
       "Permissions: {permission}": "Berechtigungen: {permission}",
       "Read files only; changes require approval.": "Nur Lesen; Änderungen erfordern eine Genehmigung.",
@@ -44464,6 +44500,7 @@ function ModelGroupList({ groups, current: current2, currentId, defaultModel, on
           onClick: () => onPick(model.ref)
         },
         (0, import_react25.createElement)("span", { className: "bt-menu-label" }, nameOf(model)),
+        model.needsKey ? (0, import_react25.createElement)("span", { className: "bt-menu-hint" }, t("Needs an API key")) : null,
         model.ref === defaultModel ? (0, import_react25.createElement)("span", { className: "bt-menu-hint" }, t("Default")) : null,
         (0, import_react25.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, model.ref === current2 ? (0, import_react25.createElement)(CheckIcon) : null)
       )) : null
@@ -44654,8 +44691,10 @@ function useModelPicker({ bot, roster, actions, run: run2, onPick, onPickEffort,
     chooseEffort: (effort) => onPickEffort ? onPickEffort(effort) : run2(actions.updateBot(bot.id, { effort: effort ?? null }))
   };
 }
-var modelTrigger = (picker, { wide, compact: compact2, disabled, button, isOpen, onClick }) => {
+var modelTrigger = (picker, { wide, compact: compact2, disabled, button, isOpen, onClick, unsetLabel }) => {
   const { shown, models: models2, withEfforts, effortLabel, inherited } = picker;
+  const emptyLabel = unsetLabel ?? t("Choose a model");
+  const accessibleName = unsetLabel !== void 0 ? `${picker.bot.name}: ${shown?.name ?? unsetLabel}` : t("Model: {model}", { model: shown?.name ?? t("none") });
   if (compact2) {
     const sub2 = withEfforts && effortLabel !== void 0 ? effortLabel : null;
     return (0, import_react25.createElement)(
@@ -44667,13 +44706,13 @@ var modelTrigger = (picker, { wide, compact: compact2, disabled, button, isOpen,
         disabled,
         "aria-haspopup": "menu",
         "aria-expanded": isOpen,
-        "aria-label": t("Model: {model}", { model: shown?.name ?? t("none") }),
-        title: shown ? sub2 ? `${shown.name} · ${sub2}` : shown.name : t("Choose a model"),
+        "aria-label": accessibleName,
+        title: shown ? sub2 ? `${shown.name} · ${sub2}` : shown.name : emptyLabel,
         "data-missing": shown !== void 0 && !shown.served && models2.length > 0 ? "" : void 0,
         "data-empty": !shown || void 0,
         onClick
       },
-      (0, import_react25.createElement)("span", { className: "bt-model-name" }, shown?.name ?? t("Choose a model")),
+      (0, import_react25.createElement)("span", { className: "bt-model-name" }, shown?.name ?? emptyLabel),
       sub2 ? (0, import_react25.createElement)("span", { className: "bt-model-compact-effort" }, sub2) : null,
       (0, import_react25.createElement)(Caret)
     );
@@ -44688,7 +44727,7 @@ var modelTrigger = (picker, { wide, compact: compact2, disabled, button, isOpen,
       disabled,
       "aria-haspopup": "menu",
       "aria-expanded": isOpen,
-      "aria-label": t("Model: {model}", { model: shown?.name ?? t("none") }),
+      "aria-label": accessibleName,
       "data-missing": shown !== void 0 && !shown.served && models2.length > 0 ? "" : void 0,
       onClick,
       "data-empty": !shown || void 0
@@ -44699,7 +44738,7 @@ var modelTrigger = (picker, { wide, compact: compact2, disabled, button, isOpen,
       (0, import_react25.createElement)(
         wide ? "span" : import_react25.Fragment,
         wide ? { className: "bt-model-label" } : null,
-        (0, import_react25.createElement)("span", { className: "bt-model-name" }, shown?.name ?? t("Choose a model")),
+        (0, import_react25.createElement)("span", { className: "bt-model-name" }, shown?.name ?? emptyLabel),
         shown ? (0, import_react25.createElement)("span", { className: "bt-model-provider" }, shown.served || models2.length === 0 ? !withEfforts || effortLabel === void 0 ? shown.provider : `${shown.provider} · ${effortLabel}` : t("{provider} · not available", { provider: shown.provider })) : null
       ),
       inherited ? (0, import_react25.createElement)("span", { className: "bt-model-default" }, t("Default")) : null
@@ -44727,9 +44766,15 @@ var modelSearch = ({ models: models2, query, setQuery }, menu) => {
     })
   ) : null;
 };
-var modelScroll = ({ roster, models: models2, current: current2, local, reading, opening, query }, pick2) => (0, import_react25.createElement)(
+var modelScroll = ({ roster, models: models2, current: current2, local, reading, opening, query }, pick2, unsetLabel) => (0, import_react25.createElement)(
   "div",
   { className: "bt-model-scroll" },
+  unsetLabel !== void 0 ? (0, import_react25.createElement)(
+    "button",
+    { type: "button", role: "menuitemradio", "aria-checked": current2 === void 0, onClick: () => pick2(null) },
+    (0, import_react25.createElement)("span", { className: "bt-menu-label" }, unsetLabel),
+    (0, import_react25.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, current2 === void 0 ? (0, import_react25.createElement)(CheckIcon) : null)
+  ) : null,
   models2.length > 0 ? (0, import_react25.createElement)(ModelRows, { roster: { ...roster, models: models2 }, current: current2, onPick: pick2, query, opening }) : local ? null : (0, import_react25.createElement)("div", { className: "bt-model-none" }, t("No models are set up in DeepSeek Harness yet.")),
   reading ? (0, import_react25.createElement)("div", { className: "bt-model-none" }, t("Reading models…")) : null
 );
@@ -44746,7 +44791,7 @@ var modelMenuLabel = (bot) => t("Model for {name}", { name: bot.name });
 function ModelMenu(props) {
   return props.inline ? (0, import_react25.createElement)(InlineModelMenu, props) : (0, import_react25.createElement)(PopupModelMenu, props);
 }
-function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact: compact2 = false, disabled = false, align = "right", onPick, onPickEffort, withEfforts = true, fallbackModel, portalRef }) {
+function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact: compact2 = false, disabled = false, align = "right", onPick, onPickEffort, withEfforts = true, fallbackModel, unsetLabel, portalRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(wide ? 260 : 240, align);
   const picker = useModelPicker({ bot, roster, actions, run: run2, onPick, onPickEffort, withEfforts, fallbackModel });
   const { manage, hasEfforts } = picker;
@@ -44772,17 +44817,17 @@ function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact
   };
   const pick2 = (ref) => {
     close();
-    picker.choose(ref);
+    if (!disabled) picker.choose(ref);
   };
   return (0, import_react25.createElement)(
     import_react25.Fragment,
     null,
-    modelTrigger(picker, { wide, compact: compact2, disabled, button, isOpen, onClick: toggle }),
+    modelTrigger(picker, { wide, compact: compact2, disabled, button, isOpen, onClick: toggle, unsetLabel }),
     shownPlace ? (0, import_react_dom2.createPortal)((0, import_react25.createElement)(
       "div",
       { ref: menu, className: `bt-menu bt-model-menu${shownPlace.bottom !== void 0 ? " bt-menu-up" : ""}`, "data-wide": wide || void 0, role: "menu", "aria-label": modelMenuLabel(bot), style: shownPlace, "data-leaving": leaving || void 0 },
       modelSearch(picker, menu),
-      modelScroll(picker, pick2),
+      modelScroll(picker, pick2, unsetLabel),
       hasEfforts || manage ? (0, import_react25.createElement)(
         "div",
         { className: "bt-model-foot" },
@@ -71247,6 +71292,7 @@ var SEARCH_ENTRIES = [
   { id: "locations", label: "Locations", group: "General", page: "general", icon: "general", keywords: "team workspace data location folder path 目录 位置 文件夹 总工作区 数据位置" },
   { id: "network", label: "Proxy", group: "General", page: "general", icon: "general", requiresDesktopProxy: true, keywords: "network proxy http https socks socks5 pac system direct custom clash tun 代理 网络 系统代理 直连 自定义" },
   { id: "memory", label: "Memory", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "bring up related memory group bot team memory size recall limits 记忆 上限 召回 自动召回" },
+  { id: "memory-review", label: "Automatic memory review", group: "General", page: "general", icon: "general", expandAdvanced: true, requiresMemoryReview: true, keywords: "model memory review provider 自动审查 记忆 模型" },
   { id: "background", label: "Background work", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "background commands after seconds timeout 后台 命令 超时 秒" },
   { id: "mode", label: "Classic Agent mode", group: "General", page: "general", icon: "general", requiresSurface: true, keywords: "bot mode agent mode surface 经典模式 切换" },
   { id: "shortcuts", label: "Keyboard shortcuts", group: "General", page: "shortcuts", icon: "shortcuts", keywords: "shortcut hotkey keybind keyboard browser inbox switch bot mode 快捷键 热键 按键 绑定 浏览器 经典模式 收件箱 切换" },
@@ -71348,7 +71394,7 @@ function searchHits(query, { roster, extra = [], dsh = null, pageAvailable = () 
   ];
   const hasDesktopProxy = Boolean(globalThis.dsBotApp?.proxy);
   const settings = [
-    ...SEARCH_ENTRIES.filter((entry) => pageAvailable(entry.page) && (!entry.requiresSurface || hasSurface) && (!entry.requiresDesktopProxy || hasDesktopProxy)).map((entry) => ({
+    ...SEARCH_ENTRIES.filter((entry) => pageAvailable(entry.page) && (!entry.requiresSurface || hasSurface) && (!entry.requiresDesktopProxy || hasDesktopProxy) && (!entry.requiresMemoryReview || roster.memoryReviewAvailable === true)).map((entry) => ({
       ...entry,
       kind: "setting",
       title: t(entry.label),
@@ -73286,6 +73332,31 @@ function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
           { key: "recall", label: t("Bring up related memory") },
           (0, import_react82.createElement)(Switch, { label: t("Bring up related memory"), on: prefs.memoryAutoRecall !== false, disabled: readOnly, onChange: (memoryAutoRecall) => run2(actions.setPrefs({ memoryAutoRecall })) })
         ),
+        roster.memoryReviewAvailable === true ? (0, import_react82.createElement)(
+          SetRow,
+          { key: "memory-review", label: t("Automatic memory review") },
+          (0, import_react82.createElement)(Switch, { label: t("Automatic memory review"), on: roster.memoryReview === true, disabled: readOnly, onChange: (memoryReview) => run2(actions.setPrefs({ memoryReview })) })
+        ) : null,
+        roster.memoryReviewAvailable === true ? (0, import_react82.createElement)(
+          SetRow,
+          {
+            key: "memory-review-model",
+            label: t("Automatic memory review model"),
+            className: "bt-set-model",
+            hint: t("Automatic memory review sends conversation excerpts and relevant saved memory entries to the selected model provider.")
+          },
+          (0, import_react82.createElement)(ModelMenu, {
+            bot: { id: "memory-review-model", name: t("Automatic memory review model"), model: prefs.memoryReviewModel },
+            roster: { models: (roster.models ?? []).filter((model) => !isLocalRoute(model.ref)) },
+            actions,
+            run: run2,
+            wide: true,
+            withEfforts: false,
+            disabled: readOnly,
+            unsetLabel: t("Use Bot model"),
+            onPick: (ref) => run2(actions.setPrefs({ memoryReviewModel: ref }))
+          })
+        ) : null,
         ...MEMORY_SIZES.map(({ scope, label, size }) => (0, import_react82.createElement)(
           SetRow,
           { key: scope, label: t(label) },
