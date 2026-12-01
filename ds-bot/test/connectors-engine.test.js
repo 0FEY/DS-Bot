@@ -634,11 +634,193 @@ test('forced remount, retry_connector, and mount failure during a rotating OAuth
   await runRefreshWhile(async () => {
     assert.equal(await retry.execute({ id: 'notion' }, { agent: { id: 'm1' } }), 'Notion reconnected.')
   }, 'AT-3', 'RT-3')
-  // 3. A failed mountOne cleanup during connector-retry still keeps the rotated tokens.
+  // 3. A failed mountOne cleanup during connector-retry still keeps the rotated tokens
+  //    AND keeps the retryable mount error instead of turning into a zombie ready row.
+  const listConnectors = rt.teamTools.find(d => d.name === 'list_connectors')
   await runRefreshWhile(async () => {
     failNextNotionMount = true
     await rt.connectorEndpoint('connector-retry', { id: 'notion' })
   }, 'AT-4', 'RT-4')
+  assert.equal(rt.connectorsInternals.mounts.get('notion')?.fiber, undefined, 'failed remount stores a fiberless placeholder')
+  assert.equal(rt.connectorsInternals.statuses.get('notion')?.state, 'error')
+  assert.match(rt.connectorsInternals.statuses.get('notion')?.error ?? '', /transient mcp startup failure/)
+  const failedRow = rt.connectorsView().connectors.find(c => c.id === 'notion')
+  assert.equal(failedRow.state, 'error', 'Settings keeps showing the retryable error state')
+  assert.match(failedRow.error ?? '', /transient mcp startup failure/)
+  const listedFailed = String(await listConnectors.execute({}, { agent: { id: 'm1' } }))
+  assert.match(listedFailed, /Notion \(notion\)[^\n]*— error/, 'Bots do not misread a fiberless failed mount as connected')
+  // Clicking Try again (connector-retry) recovers using the rotated token.
+  const recovered = await rt.connectorEndpoint('connector-retry', { id: 'notion' })
+  assert.equal(recovered.connectors.find(c => c.id === 'notion').state, 'ready')
+  assert.notEqual(rt.connectorsInternals.mounts.get('notion')?.fiber, undefined)
+  assert.equal(rt.connectorsInternals.upstreamOf('notion')?.headers.Authorization, 'Bearer AT-4')
+  assert.match(String(await listConnectors.execute({}, { agent: { id: 'm1' } })), /Notion \(notion\)[^\n]*— connected/)
+})
+
+test('concurrent OAuth refresh never clears mount-owned error or connecting state and preserves retry recovery', async (t) => {
+  let upstreamHits = 0
+  const upstream = createServer((req, res) => {
+    upstreamHits += 1
+    if (req.headers.authorization === 'Bearer AT-1') {
+      res.writeHead(401, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'expired' }))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { auth: req.headers.authorization } }))
+  })
+  const port = await listen(upstream)
+  t.after(() => upstream.close())
+
+  const home = teamHome({
+    connectors: {
+      srv: {
+        custom: { name: 'Srv', url: `http://127.0.0.1:${port}/mcp`, headers: {}, oauth: true },
+        oauth: { authorizationServerUrl: 'https://as.test', resource: `http://127.0.0.1:${port}/mcp`, scope: 's' },
+        client: { via: 'dcr', clientId: 'dcr-1' },
+      },
+    },
+  })
+  const ctx = fakeContext()
+  const plugin = { name: 'mcp', apply() {} }
+  ctx.get = name => name === 'loader' ? { import: async () => ({ default: plugin }), unwrapExports: e => e.default } : undefined
+
+  let mountMode = 'ok'
+  let mountStarted
+  let mountGate
+  const mounted = []
+  ctx.plugin = (_given, config) => {
+    const m = { config, disposed: false }
+    mounted.push(m)
+    const mode = config.serverName === 'srv' ? mountMode : 'ok'
+    if (config.serverName === 'srv' && mode !== 'ok') mountMode = 'ok'
+    return {
+      await: async () => {
+        if (mode === 'fail') throw new Error('mcp client startup refused')
+        if (mode === 'gate') {
+          mountStarted.resolve()
+          await mountGate.promise
+        }
+      },
+      dispose: () => { m.disposed = true },
+    }
+  }
+
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { mountGate?.resolve(); await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_SRV_TOKEN', value: 'AT-1', scope: [] })
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_SRV_REFRESH', value: 'RT-1', scope: [] })
+  const settleStart = Date.now()
+  while ((rt.connectorsInternals.gateways.gw === null || !rt.connectorsInternals.mounts.has('srv')) && Date.now() - settleStart < 5000) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  const gw = rt.connectorsInternals.gateways.gw
+  assert.ok(gw)
+
+  let tokenRequested
+  let answerToken
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const s = String(url?.url ?? url)
+    if (s.includes('oauth-authorization-server')) return json(AS)
+    if (s === 'https://as.test/token') {
+      tokenRequested.resolve()
+      return answerToken.promise
+    }
+    return realFetch(url, init)
+  }
+  t.after(() => { globalThis.fetch = realFetch })
+
+  const listConnectors = rt.teamTools.find(d => d.name === 'list_connectors')
+  const retryConnector = rt.teamTools.find(d => d.name === 'retry_connector')
+  const srvRow = () => rt.connectorsView().connectors.find(c => c.id === 'srv')
+
+  // 1. Gateway 401 starts OAuth refresh; concurrent restartMount fails mountOne;
+  //    refresh then succeeds and saves rotated tokens without erasing the mount error.
+  tokenRequested = Promise.withResolvers()
+  answerToken = Promise.withResolvers()
+  const gwCall = realFetch(gw.urlFor('srv'), {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${gw.nonce}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ping', arguments: {} } }),
+  })
+  await tokenRequested.promise
+
+  mountMode = 'fail'
+  const failedBotRetry = await retryConnector.execute({ id: 'srv' }, { agent: { id: 'm1' } })
+  assert.match(failedBotRetry, /Srv did not reconnect\..*mcp client startup refused/)
+  assert.equal(rt.connectorsInternals.mounts.get('srv')?.fiber, undefined)
+
+  answerToken.resolve(json({ access_token: 'AT-2', refresh_token: 'RT-2', expires_in: 3600, token_type: 'Bearer' }))
+  const gwResponse = await gwCall
+  assert.equal(gwResponse.status, 200)
+  assert.equal((await gwResponse.json()).result.auth, 'Bearer AT-2')
+  assert.ok(upstreamHits >= 2)
+  assert.equal(rt.secretValue('CONNECTOR_SRV_TOKEN'), 'AT-2')
+  assert.equal(rt.secretValue('CONNECTOR_SRV_REFRESH'), 'RT-2')
+
+  assert.equal(rt.connectorsInternals.statuses.get('srv')?.state, 'error')
+  assert.equal(srvRow().state, 'error', 'refresh success must not hide Try again on a failed mount')
+  assert.match(srvRow().error ?? '', /mcp client startup refused/)
+  assert.match(String(await listConnectors.execute({}, { agent: { id: 'm1' } })), /Srv \(srv\)[^\n]*— error/)
+
+  // 2. A transient refresh error followed by a successful refresh while still on the
+  //    fiberless placeholder falls back to the mount error rather than reporting ready.
+  tokenRequested = Promise.withResolvers()
+  answerToken = Promise.withResolvers()
+  const failingRefresh = rt.connectorsInternals.refreshConnector('srv')
+  await tokenRequested.promise
+  answerToken.resolve(new Response('upstream error', { status: 503 }))
+  assert.equal(await failingRefresh, false)
+  assert.equal(srvRow().state, 'error')
+
+  tokenRequested = Promise.withResolvers()
+  answerToken = Promise.withResolvers()
+  const nextRefresh = rt.connectorsInternals.refreshConnector('srv')
+  await tokenRequested.promise
+  answerToken.resolve(json({ access_token: 'AT-3', refresh_token: 'RT-3', expires_in: 3600, token_type: 'Bearer' }))
+  assert.equal(await nextRefresh, true)
+  assert.equal(rt.connectorsInternals.statuses.get('srv')?.state, 'error')
+  assert.match(rt.connectorsInternals.statuses.get('srv')?.error ?? '', /mcp client startup refused/)
+  assert.equal(srvRow().state, 'error')
+  assert.match(String(await listConnectors.execute({}, { agent: { id: 'm1' } })), /Srv \(srv\)[^\n]*— error/)
+
+  // Even if statuses is cleared externally, a fiberless placeholder never reports ready/connected.
+  rt.connectorsInternals.statuses.delete('srv')
+  assert.equal(srvRow().state, 'error')
+  assert.match(srvRow().error ?? '', /mcp client startup refused/)
+  assert.match(String(await listConnectors.execute({}, { agent: { id: 'm1' } })), /Srv \(srv\)[^\n]*— error/)
+
+  // 3. Recovery via retry_connector while another refresh completes mid-connecting:
+  //    refresh must not clear connecting status or break queueBotRetry coalescing.
+  const srvMountsBefore = mounted.filter(m => m.config.serverName === 'srv').length
+  mountStarted = Promise.withResolvers()
+  mountGate = Promise.withResolvers()
+  mountMode = 'gate'
+  const firstRecovery = retryConnector.execute({ id: 'srv' }, { agent: { id: 'm1' } })
+  await mountStarted.promise
+  assert.equal(rt.connectorsInternals.statuses.get('srv')?.state, 'connecting')
+
+  tokenRequested = Promise.withResolvers()
+  answerToken = Promise.withResolvers()
+  const midMountRefresh = rt.connectorsInternals.refreshConnector('srv')
+  await tokenRequested.promise
+  answerToken.resolve(json({ access_token: 'AT-4', refresh_token: 'RT-4', expires_in: 3600, token_type: 'Bearer' }))
+  assert.equal(await midMountRefresh, true)
+  assert.equal(rt.connectorsInternals.statuses.get('srv')?.state, 'connecting', 'refresh success must not clear in-flight connecting state')
+  assert.equal(srvRow().state, 'connecting')
+  assert.match(String(await listConnectors.execute({}, { agent: { id: 'm1' } })), /Srv \(srv\)[^\n]*— connecting/)
+
+  // A concurrent Bot retry joins the in-flight connecting mount instead of starting a second mount.
+  const secondRecovery = retryConnector.execute({ id: 'srv' }, { agent: { id: 'm1' } })
+  await new Promise(resolve => setImmediate(resolve))
+  mountGate.resolve()
+  assert.deepEqual(await Promise.all([firstRecovery, secondRecovery]), ['Srv reconnected.', 'Srv reconnected.'])
+  assert.equal(mounted.filter(m => m.config.serverName === 'srv').length, srvMountsBefore + 1)
+  assert.equal(srvRow().state, 'ready')
+  assert.equal(rt.connectorsInternals.upstreamOf('srv')?.headers.Authorization, 'Bearer AT-4')
+  assert.match(String(await listConnectors.execute({}, { agent: { id: 'm1' } })), /Srv \(srv\)[^\n]*— connected/)
 })
 
 test('refresh persistence failures through a gateway 401 record the error and return sign-in guidance instead of 502', async (t) => {

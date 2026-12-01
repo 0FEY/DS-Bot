@@ -163,7 +163,7 @@ export function install(rt) {
       onUnauthorized: id => refreshConnector(id),
       sessionRecovery: id => {
         const mount = mounts.get(id)
-        if (mount?.fiber === undefined || statuses.has(id)) return undefined
+        if (mount?.fiber === undefined || mount.connecting === true || statuses.has(id)) return undefined
         return isCurrent => {
           void remount(id, () => mounts.get(id) === mount && isCurrent())
         }
@@ -239,6 +239,33 @@ export function install(rt) {
     })
   }
 
+  const connectorState = (id) => {
+    const mount = mounts.get(id)
+    const status = statuses.get(id)
+    const connected = hasCredential(id)
+    const failedMount = connected && mount !== undefined && mount.fiber === undefined
+    const state_ = status?.state ?? (!connected ? 'off' : mount?.fiber !== undefined && mount.connecting !== true ? 'ready' : failedMount ? 'error' : 'connecting')
+    const error = status?.error ?? (status === undefined && failedMount ? mount.error : undefined)
+    return { state: state_, error }
+  }
+
+  // Refresh success only clears refresh-owned statuses; mount and sign-in
+  // lifecycles own theirs, and a fiberless placeholder always stays retryable.
+  const clearRefreshStatus = (id) => {
+    const current = statuses.get(id)
+    if (current !== undefined && current.owner !== 'mount' && current.owner !== 'sign-in') {
+      statuses.delete(id)
+    }
+    if (!statuses.has(id)) {
+      const mount = mounts.get(id)
+      if (mount !== undefined && mount.fiber === undefined) {
+        statuses.set(id, { state: 'error', error: mount.error ?? 'Could not connect', owner: 'mount' })
+      } else if (mount?.connecting === true) {
+        statuses.set(id, { state: 'connecting', owner: 'mount' })
+      }
+    }
+  }
+
   const unmount = (id, { invalidate = false } = {}) => {
     // Only credential loss or replacement invalidates an in-flight OAuth
     // refresh; mount-only restarts keep credentials and must not discard
@@ -247,6 +274,7 @@ export function install(rt) {
     return mutateConnector(id, async () => {
       const mount = mounts.get(id)
       mounts.delete(id)
+      if (invalidate && statuses.get(id)?.owner !== 'sign-in') statuses.delete(id)
       if (mount?.fiber !== undefined) await Promise.resolve().then(() => mount.fiber.dispose()).catch(() => {})
       // The gateway's per-connector session state (handshake replay, dead-session
       // chains, backoff) belongs to the mount: a re-mounted client opens its own
@@ -260,24 +288,29 @@ export function install(rt) {
     const fp = await fingerprint(id)
     if (mounts.get(id)?.fp === fp) return
     await unmount(id)
-    statuses.set(id, { state: 'connecting' })
+    statuses.set(id, { state: 'connecting', owner: 'mount' })
     try {
       const plugin = await loadMcpPlugin()
       if (stopped) return
       const config = { ...(await configFor(id)), failOnStartupError: true }
       if (stopped) return
       const fiber = ctx.plugin(plugin, config)
-      const mount = { fp, fiber }
+      const mount = { fp, fiber, connecting: true }
       mounts.set(id, mount)
       await fiber.await()
       if (stopped || mounts.get(id) !== mount) return
-      statuses.delete(id)
+      mount.connecting = false
+      if (statuses.get(id)?.owner === 'mount') statuses.delete(id)
       settleRequests(id)
     } catch (error) {
       await unmount(id)
-      mounts.set(id, { fp })
-      statuses.set(id, { state: 'error', error: reason(error) })
-      rt.warn('ds-bot: connector %s failed: %s', id, statuses.get(id).error)
+      if (stopped || !hasCredential(id)) return
+      const message = reason(error)
+      mounts.set(id, { fp, error: message })
+      if (statuses.get(id)?.state !== 'needs-sign-in') {
+        statuses.set(id, { state: 'error', error: message, owner: 'mount' })
+      }
+      rt.warn('ds-bot: connector %s failed: %s', id, message)
     }
   }
 
@@ -466,7 +499,7 @@ export function install(rt) {
         const timer = setTimeout(() => void expire(id), SIGN_IN_TIMEOUT_MS)
         timer.unref?.()
         pendings.set(id, { ...rest, listener, fixed, redirectUri, timer })
-        statuses.set(id, { state: 'needs-client' })
+        statuses.set(id, { state: 'needs-client', owner: 'sign-in' })
         return
       }
       // Refresh needs to know which client signed in; DCR already persisted its result.
@@ -485,15 +518,15 @@ export function install(rt) {
         row: { kind: 'browser', url },
         timer,
       })
-      statuses.set(id, { state: 'connecting' })
+      statuses.set(id, { state: 'connecting', owner: 'sign-in' })
     } catch (error) {
-      await endPending(id, { state: 'error', error: reason(error) })
+      await endPending(id, { state: 'error', error: reason(error), owner: 'sign-in' })
       throw error
     }
   }
 
   async function expire(id) {
-    await endPending(id, { state: 'off', error: 'Sign-in timed out' })
+    await endPending(id, { state: 'off', error: 'Sign-in timed out', owner: 'sign-in' })
   }
 
   async function completeBrowser(id, result) {
@@ -508,7 +541,7 @@ export function install(rt) {
       await finishTokens(id, entry, tokens)
       await sync(true)
     } catch (error) {
-      await endPending(id, { state: 'error', error: reason(error) })
+      await endPending(id, { state: 'error', error: reason(error), owner: 'sign-in' })
     }
   }
 
@@ -528,10 +561,10 @@ export function install(rt) {
           await sync(true)
           return
         }
-        if (step.state === 'error') { await endPending(id, { state: 'error', error: reason(step.error) }); return }
+        if (step.state === 'error') { await endPending(id, { state: 'error', error: reason(step.error), owner: 'sign-in' }); return }
         if (step.state === 'slow_down') current.interval += 5
       } catch (error) {
-        await endPending(id, { state: 'error', error: reason(error) })
+        await endPending(id, { state: 'error', error: reason(error), owner: 'sign-in' })
         return
       }
       current.timer = setTimeout(() => void poll(), current.interval * 1000)
@@ -552,7 +585,7 @@ export function install(rt) {
     if (rt.readOnly() !== undefined) throw new Error(rt.readOnly())
     await rt.loadSecrets()
     if (pendings.has(id)) await endPending(id)
-    statuses.set(id, { state: 'connecting' })
+    statuses.set(id, { state: 'connecting', owner: 'sign-in' })
     try {
       // GitHub's own flow: device code through github.com, no discovery.
       if (entry.auth.client?.deviceFlow === true) {
@@ -570,7 +603,7 @@ export function install(rt) {
       await startBrowserFlow(id, entry, { discovery })
     } catch (error) {
       await endPending(id)
-      statuses.set(id, { state: 'error', error: reason(error) })
+      statuses.set(id, { state: 'error', error: reason(error), owner: 'sign-in' })
     }
   }
 
@@ -587,7 +620,7 @@ export function install(rt) {
       const refresh = rt.secretValue(refreshSecretOf(id))
       let path = saved?.client?.via ?? 'inferred'
       if (refresh === undefined || saved?.oauth === undefined) {
-        statuses.set(id, { state: 'needs-sign-in' })
+        statuses.set(id, { state: 'needs-sign-in', owner: 'refresh' })
         rt.warn('ds-bot: connector %s token refresh failed (client: %s; missing refresh token or OAuth metadata)', id, path)
         return false
       }
@@ -611,7 +644,7 @@ export function install(rt) {
         const clientVia = via ?? (saved.client?.clientId ? 'manual' : 'cimd')
         if (via === undefined && clientId !== undefined) path = `inferred/${clientVia}`
         if (clientId === undefined) {
-          statuses.set(id, { state: 'needs-sign-in' })
+          statuses.set(id, { state: 'needs-sign-in', owner: 'refresh' })
           rt.warn('ds-bot: connector %s token refresh failed (client: %s; no OAuth client)', id, path)
           return false
         }
@@ -660,7 +693,7 @@ export function install(rt) {
               tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined,
             })
             if (await stale()) return false
-            statuses.delete(id)
+            clearRefreshStatus(id)
             rt.warn('ds-bot: connector %s token refresh succeeded (client: %s)', id, path)
             return true
           } catch (error) {
@@ -677,8 +710,8 @@ export function install(rt) {
           rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was in flight', id)
           return false
         }
-        if (oauth.invalidGrant(error)) statuses.set(id, { state: 'needs-sign-in', error: 'Sign in again' })
-        else statuses.set(id, { state: 'error', error: reason(error) })
+        if (oauth.invalidGrant(error)) statuses.set(id, { state: 'needs-sign-in', error: 'Sign in again', owner: 'refresh' })
+        else statuses.set(id, { state: 'error', error: reason(error), owner: 'refresh' })
         rt.warn('ds-bot: connector %s token refresh failed (client: %s; %s)', id, path, oauth.invalidGrant(error) ? 'invalid_grant' : 'refresh error')
         return false
       }
@@ -725,9 +758,18 @@ export function install(rt) {
       const rows = entries().filter(entry => entry.id !== 'mail' || mailHasAccounts())
       if (rows.length === 0) return 'No connectors are set up.'
       const lines = rows.map((entry) => {
-        const connected = entry.id === 'mail' ? mailHasAccounts() : (statuses.get(entry.id)?.state === undefined && mounts.has(entry.id)) || hasCredential(entry.id)
+        const label = entry.id === 'mail'
+          ? (mailHasAccounts() ? 'connected' : 'not connected')
+          : (() => {
+            const { state: s } = connectorState(entry.id)
+            if (s === 'ready') return 'connected'
+            if (s === 'connecting') return 'connecting'
+            if (s === 'needs-sign-in') return 'needs sign-in'
+            if (s === 'error') return 'error'
+            return 'not connected'
+          })()
         const usable = !offFor(entry.id).includes(bot.id)
-        return `- ${entry.name} (${entry.id}) — ${entry.about} — ${connected ? 'connected' : 'not connected'}${usable ? '' : '; turned off for you'}`
+        return `- ${entry.name} (${entry.id}) — ${entry.about} — ${label}${usable ? '' : '; turned off for you'}`
       })
       return ['Connectors:', ...lines].join('\n')
     },
@@ -747,7 +789,7 @@ export function install(rt) {
   function queueBotRetry(id, agentId) {
     const mount = mounts.get(id)
     const pending = botRetries.get(id)
-    const replacing = pending?.restarting && (mount === undefined || statuses.get(id)?.state === 'connecting')
+    const replacing = pending?.restarting && (mount === undefined || mount.connecting === true || statuses.get(id)?.state === 'connecting')
     if (pending !== undefined && (pending.mount === mount || replacing)) {
       pending.callers.add(agentId)
       return pending
@@ -796,10 +838,10 @@ export function install(rt) {
       const entry = entryFor(id)
       if (!hasCredential(id) || statuses.get(id)?.state === 'needs-sign-in') return `${entry.name} needs sign-in. Use request_connector to ask the user to connect it.`
       if (result === 'recently-retried') return `${entry.name} was just retried; use its tools instead of restarting it again.`
-      const status = statuses.get(id)
+      const { state: s, error } = connectorState(id)
       const mount = mounts.get(id)
-      if (mount !== retry.mount && status === undefined && mount?.fiber !== undefined) return `${entry.name} reconnected.`
-      return `${entry.name} did not reconnect.${status?.error === undefined ? '' : ` ${status.error}`}`
+      if (mount !== retry.mount && s === 'ready' && mount?.fiber !== undefined) return `${entry.name} reconnected.`
+      return `${entry.name} did not reconnect.${error === undefined ? '' : ` ${error}`}`
     },
   }))
 
@@ -928,10 +970,9 @@ export function install(rt) {
 
   const rowFor = (entry) => {
     const saved = state.connectors?.[entry.id]
-    const status = statuses.get(entry.id)
+    const { state: state_, error } = connectorState(entry.id)
     const connected = hasCredential(entry.id)
     const remote = entry.custom === undefined || entry.custom.url !== undefined
-    const state_ = status?.state ?? (connected && mounts.has(entry.id) ? 'ready' : connected ? 'connecting' : 'off')
     return {
       id: entry.id,
       name: entry.name,
@@ -939,7 +980,7 @@ export function install(rt) {
       about: entry.about,
       auth: entry.auth,
       state: state_,
-      ...(status?.error !== undefined ? { error: status.error } : {}),
+      ...(error !== undefined ? { error } : {}),
       account: saved?.account ?? (id => id === 'github' ? saved?.login : undefined)(entry.id) ?? null,
       // Signing in rewrites a row's auth to OAuth, so an added remote server asks about
       // read-only by what it has (an address) rather than by how it signs in; a catalog
@@ -1037,7 +1078,15 @@ export function install(rt) {
     },
     async 'connector-cancel'(body) {
       const entry = known(body.id)
-      await endPending(entry.id, { state: hasCredential(entry.id) ? 'ready' : 'off' })
+      const mount = mounts.get(entry.id)
+      const next = !hasCredential(entry.id)
+        ? { state: 'off' }
+        : mount !== undefined && mount.fiber === undefined
+          ? { state: 'error', error: mount.error ?? 'Could not connect', owner: 'mount' }
+          : mount?.connecting === true
+            ? { state: 'connecting', owner: 'mount' }
+            : undefined
+      await endPending(entry.id, next)
       return connectorsView()
     },
     async 'connector-sign-in-code'(body) {
