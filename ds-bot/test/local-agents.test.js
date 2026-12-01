@@ -3957,6 +3957,15 @@ test('AcpEngine cwdPerProcess retires workers when concurrent opens fail after f
   await waitExited(childC)
 })
 
+test('Claude reports a local agent exit when closed during executable discovery', async () => {
+  const lookup = Promise.withResolvers()
+  const engine = new ClaudeEngine('local-claude-code', ENGINES['local-claude-code'], { findExecutable: () => lookup.promise })
+  const opening = engine.open('s1', {})
+  await engine.close()
+  lookup.resolve(process.execPath)
+  await assert.rejects(opening, { code: 'LOCAL_AGENT_EXIT' })
+})
+
 test('ACP upstream error data preserves code, detail and status (#1806)', async (t) => {
   const detail = "This request was blocked by Factory's usage policy check."
   const cases = [

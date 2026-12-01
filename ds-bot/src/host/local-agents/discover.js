@@ -352,10 +352,18 @@ export async function windowsBundledClis({ env = process.env, query = outputOf, 
 // prefix. Both are looked up in the background and kept for a minute.
 let found = { at: 0, dirs: [], bundled: {} }
 let looking
+let lookingForced
+
 export function refreshSearchDirs({ force = false, platform = process.platform, scanBundled = windowsBundledClis } = {}) {
   const windows = platform === 'win32'
   if (!(windows && force) && Date.now() - found.at < 60_000) return Promise.resolve()
-  looking ??= Promise.all([
+  if (looking) {
+    // A normal scan may already have read the old package location before an update.
+    if (windows && force && !lookingForced) return looking.then(() => refreshSearchDirs({ force, platform, scanBundled }))
+    return looking
+  }
+  lookingForced = windows && force
+  looking = Promise.all([
     windows ? undefined : outputOf(process.env.SHELL ?? '/bin/sh', ['-l', '-c', 'printf %s "$PATH"']),
     // `npm bin -g` is gone since npm 9; the prefix holds the bin folder. Node starts
     // no `.cmd` without a shell, and npm's Windows prefix is fixed, so it is not asked.

@@ -83,6 +83,29 @@ test('Windows launches prefer user CLIs and rediscover a moved desktop bundle wi
   assert.equal(scans, 3)
 })
 
+test('launches waiting on a stale background scan share a fresh Windows bundle scan', async () => {
+  const discovery = await import('../src/host/local-agents/discover.js?pending-upgrade')
+  const platform = 'win32'
+  const gate = Promise.withResolvers()
+  let current = 'D:\\Old\\codex.exe'
+  let scans = 0
+  const scanBundled = async () => {
+    const codex = current
+    if (++scans === 1) await gate.promise
+    return { codex }
+  }
+  const refresh = options => discovery.refreshSearchDirs({ platform, scanBundled, ...options })
+  const find = name => discovery.findExecutable(name, { platform, env: {}, isFile: path => path === current })
+  const background = refresh()
+  current = 'D:\\New\\codex.exe'
+  const launch = () => discovery.findEngineExecutableForLaunch({ command: 'codex' }, find, { platform, refresh })
+  const launches = Promise.all([launch(), launch()])
+  gate.resolve()
+  await background
+  assert.deepEqual(await launches, [current, current])
+  assert.equal(scans, 2)
+})
+
 test('Windows pi-acp resolves standalone Pi through PATH and PATHEXT (#1795)', () => {
   const exe = 'F:\\Pi\\pi.exe'
   const env = { Path: 'C:\\empty;F:\\Pi', PATHEXT: '.COM;.EXE;.BAT;.CMD' }

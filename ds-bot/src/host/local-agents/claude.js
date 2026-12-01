@@ -149,7 +149,7 @@ class ClaudeSession {
     let bin = findEngineExecutableForLaunch(this.engine.engine, this.engine.findExecutable)
     if (bin instanceof Promise) {
       bin = await bin
-      if (this.dead) throw new Error(`${this.engine.engine.name} closed while starting`)
+      if (this.dead) throw Object.assign(new Error(`${this.engine.engine.name} closed while starting`), { code: 'LOCAL_AGENT_EXIT' })
       if (this.child !== undefined) return this
     }
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.engine.name} is not installed`), { code: 'NO_ADAPTER' })
