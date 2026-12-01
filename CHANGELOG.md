@@ -5,7 +5,7 @@ All notable changes to DS Bot are listed here. The format follows [Keep a Change
 ## [Unreleased]
 
 
-## [0.4.4] - 2026-12-01
+## [0.4.5] - 2026-12-01
 
 ### Added
 
