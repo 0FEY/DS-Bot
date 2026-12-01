@@ -1266,7 +1266,7 @@ function renderTranscriptRows({
           renderUserAttachments: renderEarlierUserAttachments,
           renderUserText: renderEarlierUserText,
           renderDeliverables: renderEarlierDeliverables,
-          wrapBotReply: classic ? undefined : wrapEarlierBotReply,
+          wrapBotReply: wrapEarlierBotReply,
         })
         : h(PartLine, { key: row.key, time: row.time })]
     }
@@ -1694,7 +1694,7 @@ export function SessionTranscript({
       renderUserAttachments: renderEarlierUserAttachments,
       renderUserText: renderEarlierUserText,
       renderDeliverables: renderEarlierDeliverables,
-      wrapBotReply: classic ? undefined : wrapEarlierBotReply,
+      wrapBotReply: wrapEarlierBotReply,
     })] : []),
     ...projected,
     ...(feedbackDialog ? [feedbackDialog] : []),
