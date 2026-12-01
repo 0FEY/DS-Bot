@@ -220,6 +220,49 @@ const withGlobals = async (fn) => {
   }
 }
 
+test('group settings distinguish user mentions from admin assignments', async () => {
+  const code = await loadBundle(`
+    export { GroupSettingsForm } from './src/client/group-settings.js'
+    export { ensureLocale, installLocale } from './src/client/i18n.js'
+  `)
+  const { createLocale } = await import('../../app/ui/src/locale.js')
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { GroupSettingsForm, ensureLocale, installLocale } = mod.exports
+    for (const [lang, modeHint, adminNote, noAdminNote] of [
+      ['en', 'The admin answers plain messages. Use @Name in your message to choose who answers.',
+        'As admin, Chief can assign work to members, change group settings, and post here.',
+        'No admin yet. An admin can assign work to members, change group settings, and post here.'],
+      ['zh', '管理员回答未点名的消息。 在消息中用 @名字 指定谁来回答。',
+        '作为管理员，Chief 可以给成员分配任务、修改群设置，也可以在群里发言。',
+        '还没有管理员。管理员可以给成员分配任务、修改群设置，也可以在群里发言。'],
+      ['zh-TW', '管理員回答未點名的訊息。 在訊息中用 @名字 指定誰來回答。',
+        '作為管理員，Chief 可以給成員分配任務、修改群設定，也可以在群裡發言。',
+        '還沒有管理員。管理員可以給成員分配任務、修改群設定，也可以在群裡發言。'],
+    ]) {
+      await ensureLocale(lang)
+      const locale = createLocale(lang, { storage: null, target: null })
+      const off = installLocale(locale)
+      const render = admin => harness.render(harness.React.createElement(GroupSettingsForm, {
+        room: { ...baseRoster.rooms[0], admin, mode: 'admin' }, roster: baseRoster, actions: {}, run: value => value,
+      }))
+      try {
+        const withAdmin = render('chief')
+        assert.equal(textOf(findAll(withAdmin, node => node.props?.className === 'bt-set-hint bt-veil')[0]), modeHint, lang)
+        assert.equal(textOf(findAll(withAdmin, node => node.props?.className === 'bt-set-row bt-gs-note')[0]), adminNote, lang)
+        assert.equal(textOf(findAll(render(null), node => node.props?.className === 'bt-set-row bt-gs-note')[0]), noAdminNote, lang)
+      } finally {
+        harness.unmount()
+        off()
+      }
+    }
+  })
+})
+
 test('SettingsDialog opens on Overview, lists 10 nav groups, and switches discrete domain tabs for every legacy deep link', async () => {
   const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
   await withGlobals(async () => {
