@@ -123,19 +123,30 @@ const mountPicker = (initial, repick = false) => {
   const rerender = (patch) => { props = { ...props, ...patch }; tree = render(PermissionPicker, props); return tree }
   const trigger = () => findAll(tree, node => node.type === 'button' && node.props?.['aria-haspopup'] === 'menu')[0]
   const items = () => findAll(tree, node => node.type === 'button' && node.props?.role === 'menuitemradio')
+  const confirmDialog = () => findAll(tree, node => node.props?.role === 'alertdialog')[0]
+  const confirmButton = () => findAll(tree, node => node.type === 'button' && node.props?.['data-perm-action'] === 'confirm')[0]
+  const cancelButton = () => findAll(tree, node => node.type === 'button' && node.props?.['data-perm-action'] === 'cancel')[0]
   const openMenu = () => {
     if (trigger().props['aria-expanded']) return
     trigger().props.onClick()
     rerender()
   }
+  const choose = (value) => {
+    openMenu()
+    const option = items().find(button => button.props['data-value'] === value)
+    assert.ok(option, `option ${value} should render in the menu`)
+    option.props.onClick()
+    rerender()
+  }
   const picker = {
-    requests, seen, rerender, trigger, items, openMenu,
+    requests, seen, rerender, trigger, items, openMenu, choose, confirmDialog, confirmButton, cancelButton,
     press(value) {
-      openMenu()
-      const option = items().find(button => button.props['data-value'] === value)
-      assert.ok(option, `option ${value} should render in the menu`)
-      option.props.onClick()
-      rerender()
+      choose(value)
+      const confirm = confirmButton()
+      if (confirm) {
+        confirm.props.onClick()
+        rerender()
+      }
     },
     pressed() {
       openMenu()
@@ -260,4 +271,66 @@ test('a settled pick whose saved value never updates rolls back instead of stayi
   picker.requests[0].resolve(undefined)
   await picker.flush()
   assert.equal(picker.pressed(), 'workspace-write')
+})
+
+test('Full access requires a second confirmation before saving, and cancel/reset clears it cleanly', async () => {
+  const picker = mountPicker({ catalog: { options: OPTIONS }, saved: 'workspace-write' })
+  picker.choose('danger-full-access')
+  assert.equal(picker.requests.length, 0, 'first click must not save Full access immediately')
+  assert.equal(picker.trigger().props['aria-expanded'], true)
+  assert.ok(picker.confirmDialog(), 'shows accessible alertdialog confirmation')
+  assert.equal(picker.confirmDialog().props['aria-label'], 'Enable Full access?')
+  assert.equal(picker.confirmButton().props['data-danger'], true)
+
+  // Cancelling aborts without saving and closes cleanly.
+  picker.cancelButton().props.onClick()
+  picker.rerender()
+  assert.equal(picker.requests.length, 0)
+  assert.equal(picker.trigger().props['aria-expanded'], false)
+  assert.equal(picker.confirmDialog(), undefined)
+
+  // Reopening shows the normal option list, not a stale confirmation dialog.
+  picker.openMenu()
+  assert.equal(picker.confirmDialog(), undefined)
+  assert.equal(picker.items().length, 4)
+
+  // Confirming submits Full access.
+  picker.choose('danger-full-access')
+  assert.ok(picker.confirmDialog())
+  picker.confirmButton().props.onClick()
+  picker.rerender()
+  assert.equal(picker.requests.length, 1)
+  assert.equal(picker.requests[0].value, 'danger-full-access')
+  assert.equal(picker.trigger().props['aria-expanded'], false)
+  picker.requests[0].resolve(true)
+  picker.rerender({ saved: 'danger-full-access' })
+  await picker.flush()
+
+  // Picking Full access when already active (repick=false) is a no-op with no confirmation.
+  picker.choose('danger-full-access')
+  assert.equal(picker.confirmDialog(), undefined)
+  assert.equal(picker.requests.length, 1)
+
+  // Changing saved or disabling while confirming resets the confirmation state.
+  picker.rerender({ saved: 'read-only' })
+  picker.choose('danger-full-access')
+  assert.ok(picker.confirmDialog())
+  picker.rerender({ saved: 'workspace-write' })
+  assert.equal(picker.confirmDialog(), undefined)
+
+  picker.choose('danger-full-access')
+  assert.ok(picker.confirmDialog())
+  picker.rerender({ disabled: true })
+  assert.equal(picker.confirmDialog(), undefined)
+  assert.equal(picker.trigger().props['aria-expanded'], false)
+
+  // Repick on unset Full access still requires confirmation before saving.
+  const repickPicker = mountPicker({ catalog: { options: OPTIONS }, saved: 'danger-full-access' }, true)
+  repickPicker.choose('danger-full-access')
+  assert.equal(repickPicker.requests.length, 0)
+  assert.ok(repickPicker.confirmDialog())
+  repickPicker.confirmButton().props.onClick()
+  repickPicker.rerender()
+  assert.equal(repickPicker.requests.length, 1)
+  assert.equal(repickPicker.requests[0].value, 'danger-full-access')
 })

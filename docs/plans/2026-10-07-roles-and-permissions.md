@@ -43,9 +43,11 @@
 
 ## 已知限制
 
-- DSH 的菜单项仍可能出现。默认的 `commandShield` 会拒绝 Bot 私聊和群聊里的 DSH 斜杠命令；它不能移除菜单行，也不屏蔽技能或所有「+」菜单操作。用户显式设 `commandShield: false` 可关闭这层拦截（见 [DSH 让步总账](2026-10-13-dsh-concessions.md) C4）。
+- DSH 的菜单项仍可能出现。默认的 `commandShield` 会拒绝 Bot 私聊和群聊里的 DSH 斜杠命令（其中 `/permission` 已桥接到 DS Bot 自身的 Bot / 群权限更新并持久化，不再拒绝或回弹）；它不能移除菜单行，也不屏蔽技能或所有「+」菜单操作。用户显式设 `commandShield: false` 可关闭这层拦截（见 [DSH 让步总账](2026-10-13-dsh-concessions.md) C4）。
 
 ## 变更
+
+- 2026-11-30：`/permission` 桥接到 DS Bot 权限更新（#2561），Bot 设置补充权限选择器并为「完全权限」补齐二次确认。
 
 - 2026-11-22：区分仍可见的菜单与默认被拦截的 DSH 斜杠命令（#810），对照 dev 代码校正。
 

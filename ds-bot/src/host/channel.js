@@ -134,9 +134,18 @@ export function install(rt) {
   }
   const ok = value => ({ ok: true, value })
   const fail = (message, code = 'bot/error', details = {}) => ({ ok: false, error: { code, message, details } })
-  // Models and the default permission preset come from DSH, not state.json, so a change
-  // in DSH settings updates the view without a new team revision.
-  const modelsKey = () => `${rt.cachedCatalog().map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${rt.cachedDefault() ?? ''}|${rt.permissionCatalog?.()?.defaultPreset ?? ''}`
+  const sessionPermissionsKey = () => Object.values(state.bots)
+    .filter(bot => bot.permission === undefined)
+    .map(bot => {
+      const preset = rt.sessionPermissionOf?.(rt.chatOf(bot.id))
+      return preset === undefined ? '' : `${bot.id}=${preset}`
+    })
+    .filter(Boolean)
+    .sort()
+    .join(',')
+  // Models, the default permission preset, and readable cold-session presets come from
+  // DSH, not state.json, so a change updates the view without a new team revision.
+  const modelsKey = () => `${rt.cachedCatalog().map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${rt.cachedDefault() ?? ''}|${rt.permissionCatalog?.()?.defaultPreset ?? ''}|${sessionPermissionsKey()}`
   const publicCards = cards => Object.fromEntries(Object.entries(cards ?? {}).map(([sessionId, { imOrigin, ...card }]) => [sessionId, card]))
 
   // Secondary (read-only) windows read coordination.sqlite directly in readonly mode

@@ -53,6 +53,8 @@ export function orderedPermissionOptions(options = []) {
 export function PermissionPicker({ catalog, saved, onPick, repick = false, wide = false, disabled = false }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(wide ? 260 : 240)
   const [pending, setPending] = useState(null)
+  const [confirming, setConfirming] = useState(null)
+  const cancelButton = useRef(null)
   // One save runs at a time. A pick made while one is in flight waits as `latest`
   // (newer ones overwrite it), so a request that settles cannot clear or reorder a
   // pick made after it; two saves never land out of order on the server.
@@ -67,6 +69,11 @@ export function PermissionPicker({ catalog, saved, onPick, repick = false, wide 
     if (pending === saved && (flying === undefined || flying === pending)) setPending(null)
   }, [pending, saved])
   useEffect(() => { if (disabled && isOpen) close() }, [disabled, isOpen])
+  useEffect(() => { if (!isOpen || disabled) setConfirming(null) }, [isOpen, disabled])
+  useEffect(() => { setConfirming(null) }, [saved])
+  useEffect(() => {
+    if (confirming !== null && isOpen) cancelButton.current?.focus?.({ preventScroll: true })
+  }, [confirming, isOpen])
   const send = (value) => {
     flight.current.value = value
     void Promise.resolve(onPick(value)).then(done => done !== false, () => false).then((ok) => {
@@ -81,8 +88,9 @@ export function PermissionPicker({ catalog, saved, onPick, repick = false, wide 
   const current = pending ?? saved
   const currentLabel = presetName(current, catalog)
   const currentDanger = presetDanger(current)
-  const pick = (value) => {
+  const commit = (value) => {
     if (disabled) return
+    setConfirming(null)
     close()
     button.current?.focus?.({ preventScroll: true })
     if (value === current && !repick) return
@@ -90,12 +98,34 @@ export function PermissionPicker({ catalog, saved, onPick, repick = false, wide 
     if (flight.current.value !== undefined) { flight.current.latest = value; return }
     send(value)
   }
+  const pick = (value) => {
+    if (disabled) return
+    if (value === current && !repick) {
+      setConfirming(null)
+      close()
+      button.current?.focus?.({ preventScroll: true })
+      return
+    }
+    if (presetDanger(value)) {
+      setConfirming(value)
+      return
+    }
+    commit(value)
+  }
+  const cancelConfirm = () => {
+    setConfirming(null)
+    close()
+    button.current?.focus?.({ preventScroll: true })
+  }
   const toggle = () => {
     if (disabled) return
-    if (isOpen) close()
-    else open()
+    if (isOpen) { setConfirming(null); close() }
+    else { setConfirming(null); open() }
   }
   const { safe, danger } = orderedPermissionOptions(catalog?.options)
+  const confirmingOption = confirming === null ? undefined : (catalog?.options ?? []).find(option => option.value === confirming)
+  const confirmingLabel = confirming === null ? '' : presetName(confirming, catalog)
+  const confirmingDesc = confirmingOption ? presetDescription(confirmingOption) : t('Edit files and run commands without asking.')
   const renderOption = (option) => {
     const selected = option.value === current
     const isDanger = presetDanger(option.value)
@@ -133,6 +163,7 @@ export function PermissionPicker({ catalog, saved, onPick, repick = false, wide 
       onKeyDown: (event) => {
         if (!isOpen && !disabled && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
           event.preventDefault()
+          setConfirming(null)
           open()
         }
       },
@@ -144,14 +175,35 @@ export function PermissionPicker({ catalog, saved, onPick, repick = false, wide 
     shownPlace && portalTarget ? createPortal(h('div', {
       ref: menu,
       className: `bt-menu bt-model-menu bt-perm-menu${shownPlace.bottom !== undefined ? ' bt-menu-up' : ''}`,
-      role: 'menu',
-      'aria-label': t('Permissions'),
+      role: confirming !== null ? 'alertdialog' : 'menu',
+      'aria-label': confirming !== null ? t('Enable {permission}?', { permission: confirmingLabel }) : t('Permissions'),
       style: shownPlace,
       'data-leaving': leaving || undefined,
-    }, h('div', { className: 'bt-model-scroll bt-perm-list' },
-      safe.map(renderOption),
-      safe.length > 0 && danger.length > 0 ? h('div', { className: 'bt-menu-sep', role: 'separator' }) : null,
-      danger.map(renderOption))), portalTarget) : null)
+    }, confirming !== null
+      ? h('div', { className: 'bt-perm-confirm', 'data-confirm-value': confirming },
+          h('div', { className: 'bt-perm-confirm-head' },
+            h('span', { className: 'bt-perm-icon', 'aria-hidden': true }, h(PresetIcon, { value: confirming })),
+            h('span', { className: 'bt-perm-confirm-title' }, t('Enable {permission}?', { permission: confirmingLabel }))),
+          confirmingDesc ? h('p', { className: 'bt-perm-confirm-body' }, confirmingDesc) : null,
+          h('div', { className: 'bt-perm-confirm-actions' },
+            h('button', {
+              ref: cancelButton,
+              type: 'button',
+              className: 'bt-perm-confirm-btn',
+              'data-perm-action': 'cancel',
+              onClick: cancelConfirm,
+            }, t('Cancel')),
+            h('button', {
+              type: 'button',
+              className: 'bt-perm-confirm-btn bt-perm-confirm-danger',
+              'data-perm-action': 'confirm',
+              'data-danger': true,
+              onClick: () => commit(confirming),
+            }, t('Confirm'))))
+      : h('div', { className: 'bt-model-scroll bt-perm-list' },
+          safe.map(renderOption),
+          safe.length > 0 && danger.length > 0 ? h('div', { className: 'bt-menu-sep', role: 'separator' }) : null,
+          danger.map(renderOption))), portalTarget) : null)
 }
 
 export const PERMISSION_CSS = `
@@ -173,4 +225,16 @@ export const PERMISSION_CSS = `
 .bt-menu .bt-perm-item .bt-model-tick{margin-top:1px}
 .bt-menu .bt-perm-item[data-danger] .bt-perm-icon,.bt-menu .bt-perm-item[data-danger] .bt-perm-name,.bt-menu .bt-perm-item[data-danger] .bt-model-tick{color:var(--bt-danger)}
 .bt-menu .bt-perm-item[data-danger]:hover{background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
+.bt-perm-confirm{padding:10px;display:flex;flex-direction:column;gap:8px}
+.bt-perm-confirm-head{display:flex;align-items:center;gap:6px;font-size:13px;line-height:18px;font-weight:600;color:var(--bt-danger)}
+.bt-perm-confirm-head .bt-perm-icon{color:var(--bt-danger)}
+.bt-perm-confirm-title{min-width:0;overflow-wrap:anywhere}
+.bt-perm-confirm-body{margin:0;font-size:12px;line-height:17px;color:var(--bt-ink-2);white-space:normal;overflow-wrap:anywhere}
+.bt-perm-confirm-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:2px}
+.bt-menu .bt-perm-confirm-btn{width:auto;min-height:28px;justify-content:center;padding:5px 10px;border-radius:8px;font-size:12px;line-height:16px;font-weight:500;border:1px solid var(--bt-line);background:var(--bt-card);color:var(--bt-ink)}
+.bt-menu .bt-perm-confirm-btn:hover{background:var(--bt-hover)}
+.bt-menu .bt-perm-confirm-danger{border-color:color-mix(in srgb,var(--bt-danger) 28%,transparent);background:color-mix(in srgb,var(--bt-danger) 10%,transparent);color:var(--bt-danger)}
+.bt-menu .bt-perm-confirm-danger:hover{background:color-mix(in srgb,var(--bt-danger) 16%,transparent);border-color:color-mix(in srgb,var(--bt-danger) 38%,transparent)}
+body[data-ds-dark-theme] .bt-menu .bt-perm-confirm-danger{background:color-mix(in srgb,var(--bt-danger) 14%,transparent);border-color:color-mix(in srgb,var(--bt-danger) 32%,transparent)}
+body[data-ds-dark-theme] .bt-menu .bt-perm-confirm-danger:hover{background:color-mix(in srgb,var(--bt-danger) 22%,transparent);border-color:color-mix(in srgb,var(--bt-danger) 44%,transparent)}
 `

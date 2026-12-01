@@ -106,13 +106,8 @@ export function install(rt) {
       } else {
         return { kind: 'error', text: refusal(sessionId, 'permission') }
       }
-      // Keep the group's own relay Session projection aligned so DSH's chip reflects the pick.
-      const presets = ctx.get?.('permissionPresets')
-      if (agent?.session !== undefined && presets !== undefined && name !== 'review') {
-        try {
-          presets.set(agent.session, name)
-          await ctx.sessions?.flush?.(agent.session)?.catch?.(() => {})
-        } catch { /* relay Session does not run tools */ }
+      if (typeof rt.syncRoomRelayPermission === 'function') {
+        await rt.syncRoomRelayPermission(target.room, { sessionId, session: agent?.session })
       }
       return { kind: 'success', text: `preset ${name}` }
     } catch (error) {

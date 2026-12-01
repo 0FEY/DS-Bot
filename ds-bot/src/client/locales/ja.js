@@ -119,6 +119,7 @@ export const JA = {
   "Approval model": "承認モデル",
   "Review for me": "代わりに審査",
   "Permissions: {permission}": "権限：{permission}",
+  "Enable {permission}?": "{permission}を有効にしますか？",
   "Read files only; changes require approval.": "ファイルの閲覧のみ。変更には承認が必要です。",
   "Edit inside the workspace; wider access asks you.": "ワークスペース内のみ編集可。範囲外は確認します。",
   "Workspace access with model review; uncertain cases ask you.": "ワークスペース内で編集し、範囲外はモデルが審査します。迷う場合は確認します。",

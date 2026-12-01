@@ -256,11 +256,69 @@ export function install(rt) {
   // A group's preset, or null when each member uses its own.
   const cleanRoomPermission = name => (name === null || name === '' ? null : checkPreset(name, 'a group\'s'))
 
+  function relayPresetOf(room, service) {
+    const wanted = room?.permission
+    if (wanted === undefined) return service.catalog().defaultPreset
+    if (wanted !== 'review') return wanted
+    try {
+      service.resolve('workspace-write')
+      return 'workspace-write'
+    } catch {
+      return service.catalog().defaultPreset
+    }
+  }
+
+  function roomByRelaySession(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return undefined
+    const direct = rt.roomOf?.(sessionId)
+    if (direct !== undefined && (rt.sessionOfRoom?.(direct) ?? direct.id) === sessionId) return direct
+    return Object.values(rt.state?.rooms ?? {}).find(room => (rt.sessionOfRoom?.(room) ?? room.id) === sessionId)
+  }
+
+  // Aligns a group's own relay Session permission projection so DSH's native permission
+  // chip matches `room.permission` (or returns to the profile default when cleared / review).
+  async function syncRoomRelayPermission(room, { sessionId, session, request, load = true } = {}) {
+    const service = presets()
+    if (service === undefined || room === undefined) return false
+    const relayId = sessionId ?? rt.sessionOfRoom?.(room)
+    if (typeof relayId !== 'string' || relayId === '') return false
+    if (request !== undefined && roomRequests.get(room) !== request) return false
+    let targetSession = session ?? ctx.get?.('agents')?.get?.(relayId)?.session ?? ctx.sessions?.get?.(relayId)
+    if (targetSession === undefined && load && typeof rt.resolveAgent === 'function') {
+      try {
+        targetSession = (await rt.resolveAgent(relayId))?.session
+      } catch (error) {
+        rt.warn?.('ds-bot: relay permission for %s not applied: %s', room.name ?? relayId, error)
+        return false
+      }
+    }
+    if (targetSession === undefined) return false
+    if (request !== undefined && roomRequests.get(room) !== request) return false
+    const targetPreset = relayPresetOf(room, service)
+    if (!targetPreset) return false
+    let currentPreset
+    if (typeof service.current === 'function') {
+      try { currentPreset = service.current(targetSession) } catch { currentPreset = undefined }
+    }
+    if (currentPreset !== undefined && currentPreset === targetPreset) return false
+    try {
+      service.set(targetSession, targetPreset)
+      await flushSession(targetSession)
+      return true
+    } catch (error) {
+      rt.warn?.('ds-bot: relay permission for %s not applied: %s', room.name ?? relayId, error)
+      return false
+    }
+  }
+
   // Members' Sessions in the group change now; a member that has none there yet gets the
   // group's preset when its first turn there makes one. Returns whether it changed.
   async function setRoomPermission(room, name) {
     const wanted = cleanRoomPermission(name) ?? undefined
-    if (wanted === room.permission) return false
+    if (wanted === room.permission) {
+      await syncRoomRelayPermission(room)
+      return false
+    }
     const request = {}
     roomRequests.set(room, request)
     rt.cancelApprovalReviews?.({ roomId: room.id })
@@ -299,6 +357,7 @@ export function install(rt) {
           .catch(error => rt.warn('ds-bot: permission for task %s of %s in %s not applied: %s', task.id, bot.name, room.name, error))
       }
     }
+    if (roomRequests.get(room) === request) await syncRoomRelayPermission(room, { request })
     return true
   }
 
@@ -321,7 +380,27 @@ export function install(rt) {
     const sessionId = session?.id ?? agent?.id
     if (session === undefined || typeof sessionId !== 'string') return false
     const owner = directOwnerOf(sessionId)
-    if (owner === undefined) return false
+    if (owner === undefined) {
+      const relayRoom = roomByRelaySession(sessionId)
+      if (relayRoom === undefined) return false
+      const service = presets()
+      if (service === undefined) return false
+      const targetPreset = relayPresetOf(relayRoom, service)
+      if (!targetPreset) return false
+      let currentPreset
+      if (typeof service.current === 'function') {
+        try { currentPreset = service.current(session) } catch { currentPreset = undefined }
+      }
+      if (currentPreset === undefined || currentPreset === targetPreset) return false
+      try {
+        service.set(session, targetPreset)
+        void flushSession(session)
+        return true
+      } catch (error) {
+        rt.warn('ds-bot: relay permission sync for %s failed: %s', relayRoom.name ?? sessionId, error)
+        return false
+      }
+    }
     const wanted = owner.room?.permission ?? owner.bot.permission
     if (!wanted || wanted === 'review') return false
     const service = presets()
@@ -435,5 +514,5 @@ export function install(rt) {
   const forgetBotPermissions = botId => requests.delete(botId)
 
   const prepareBotPermission = (bot, name) => setPermission(bot, name, true)
-  Object.assign(rt, { permissionCatalog, applyPermission, setPermission, prepareBotPermission, cleanRoomPermission, setRoomPermission, forgetBotPermissions, applyReviewPolicy, syncSessionPermission, sessionPermissionOf })
+  Object.assign(rt, { permissionCatalog, applyPermission, setPermission, prepareBotPermission, cleanRoomPermission, setRoomPermission, syncRoomRelayPermission, forgetBotPermissions, applyReviewPolicy, syncSessionPermission, sessionPermissionOf })
 }

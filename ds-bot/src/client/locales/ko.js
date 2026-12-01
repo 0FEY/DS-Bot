@@ -119,6 +119,7 @@ export const KO = {
   "Approval model": "승인 모델",
   "Review for me": "대신 검토",
   "Permissions: {permission}": "권한: {permission}",
+  "Enable {permission}?": "{permission}을(를) 사용하시겠습니까?",
   "Read files only; changes require approval.": "파일 읽기만 가능하며 변경 시 승인이 필요합니다.",
   "Edit inside the workspace; wider access asks you.": "작업 공간 내 편집 가능, 범위 밖 접근은 확인을 요청합니다.",
   "Workspace access with model review; uncertain cases ask you.": "작업 공간 내 편집 및 모델 검토, 불확실한 경우 확인을 요청합니다.",

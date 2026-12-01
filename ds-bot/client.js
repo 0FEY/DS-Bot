@@ -139,6 +139,7 @@ var init_zh = __esm({
       "Approval model": "审批模型",
       "Review for me": "替我审批",
       "Permissions: {permission}": "权限：{permission}",
+      "Enable {permission}?": "启用{permission}？",
       "Read files only; changes require approval.": "只读文件；任何修改都需审批。",
       "Edit inside the workspace; wider access asks you.": "可修改工作区内文件；超出范围需你审批。",
       "Workspace access with model review; uncertain cases ask you.": "工作区内可修改，超出范围由模型先审；不确定时问你。",
@@ -3594,6 +3595,7 @@ var init_ja = __esm({
       "Approval model": "承認モデル",
       "Review for me": "代わりに審査",
       "Permissions: {permission}": "権限：{permission}",
+      "Enable {permission}?": "{permission}を有効にしますか？",
       "Read files only; changes require approval.": "ファイルの閲覧のみ。変更には承認が必要です。",
       "Edit inside the workspace; wider access asks you.": "ワークスペース内のみ編集可。範囲外は確認します。",
       "Workspace access with model review; uncertain cases ask you.": "ワークスペース内で編集し、範囲外はモデルが審査します。迷う場合は確認します。",
@@ -7494,6 +7496,7 @@ var init_ko = __esm({
       "Approval model": "승인 모델",
       "Review for me": "대신 검토",
       "Permissions: {permission}": "권한: {permission}",
+      "Enable {permission}?": "{permission}을(를) 사용하시겠습니까?",
       "Read files only; changes require approval.": "파일 읽기만 가능하며 변경 시 승인이 필요합니다.",
       "Edit inside the workspace; wider access asks you.": "작업 공간 내 편집 가능, 범위 밖 접근은 확인을 요청합니다.",
       "Workspace access with model review; uncertain cases ask you.": "작업 공간 내 편집 및 모델 검토, 불확실한 경우 확인을 요청합니다.",
@@ -11439,6 +11442,7 @@ var init_es = __esm({
       "Approval model": "Modelo de aprobación",
       "Review for me": "Revisar por mí",
       "Permissions: {permission}": "Permisos: {permission}",
+      "Enable {permission}?": "¿Activar {permission}?",
       "Read files only; changes require approval.": "Solo lectura; los cambios requieren aprobación.",
       "Edit inside the workspace; wider access asks you.": "Edita en el espacio de trabajo; fuera te pide confirmación.",
       "Workspace access with model review; uncertain cases ask you.": "Acceso al espacio de trabajo con revisión del modelo; si hay dudas, te pregunta.",
@@ -15384,6 +15388,7 @@ var init_fr = __esm({
       "Approval model": "Modèle d’approbation",
       "Review for me": "Examiner pour moi",
       "Permissions: {permission}": "Autorisations : {permission}",
+      "Enable {permission}?": "Activer {permission} ?",
       "Read files only; changes require approval.": "Lecture seule ; toute modification demande votre accord.",
       "Edit inside the workspace; wider access asks you.": "Modifie dans l’espace de travail ; au-delà, demande confirmation.",
       "Workspace access with model review; uncertain cases ask you.": "Accès à l’espace de travail avec vérification par modèle ; les cas douteux vous sont soumis.",
@@ -19284,6 +19289,7 @@ var init_de = __esm({
       "Approval model": "Genehmigungsmodell",
       "Review for me": "Für mich prüfen",
       "Permissions: {permission}": "Berechtigungen: {permission}",
+      "Enable {permission}?": "{permission} aktivieren?",
       "Read files only; changes require approval.": "Nur Lesen; Änderungen erfordern eine Genehmigung.",
       "Edit inside the workspace; wider access asks you.": "Bearbeitet im Arbeitsbereich; darüber hinaus wird nachgefragt.",
       "Workspace access with model review; uncertain cases ask you.": "Arbeitsbereich-Zugriff mit Modellprüfung; unsichere Fälle werden nachgefragt.",
@@ -48375,6 +48381,8 @@ function orderedPermissionOptions(options = []) {
 function PermissionPicker({ catalog, saved, onPick, repick = false, wide = false, disabled = false }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(wide ? 260 : 240);
   const [pending, setPending] = (0, import_react32.useState)(null);
+  const [confirming, setConfirming] = (0, import_react32.useState)(null);
+  const cancelButton = (0, import_react32.useRef)(null);
   const flight = (0, import_react32.useRef)({ value: void 0, latest: void 0 });
   const mounted2 = (0, import_react32.useRef)(true);
   (0, import_react32.useEffect)(() => {
@@ -48390,6 +48398,15 @@ function PermissionPicker({ catalog, saved, onPick, repick = false, wide = false
   (0, import_react32.useEffect)(() => {
     if (disabled && isOpen) close();
   }, [disabled, isOpen]);
+  (0, import_react32.useEffect)(() => {
+    if (!isOpen || disabled) setConfirming(null);
+  }, [isOpen, disabled]);
+  (0, import_react32.useEffect)(() => {
+    setConfirming(null);
+  }, [saved]);
+  (0, import_react32.useEffect)(() => {
+    if (confirming !== null && isOpen) cancelButton.current?.focus?.({ preventScroll: true });
+  }, [confirming, isOpen]);
   const send = (value) => {
     flight.current.value = value;
     void Promise.resolve(onPick(value)).then((done) => done !== false, () => false).then((ok) => {
@@ -48407,8 +48424,9 @@ function PermissionPicker({ catalog, saved, onPick, repick = false, wide = false
   const current2 = pending ?? saved;
   const currentLabel = presetName(current2, catalog);
   const currentDanger = presetDanger(current2);
-  const pick2 = (value) => {
+  const commit = (value) => {
     if (disabled) return;
+    setConfirming(null);
     close();
     button.current?.focus?.({ preventScroll: true });
     if (value === current2 && !repick) return;
@@ -48419,12 +48437,39 @@ function PermissionPicker({ catalog, saved, onPick, repick = false, wide = false
     }
     send(value);
   };
+  const pick2 = (value) => {
+    if (disabled) return;
+    if (value === current2 && !repick) {
+      setConfirming(null);
+      close();
+      button.current?.focus?.({ preventScroll: true });
+      return;
+    }
+    if (presetDanger(value)) {
+      setConfirming(value);
+      return;
+    }
+    commit(value);
+  };
+  const cancelConfirm = () => {
+    setConfirming(null);
+    close();
+    button.current?.focus?.({ preventScroll: true });
+  };
   const toggle = () => {
     if (disabled) return;
-    if (isOpen) close();
-    else open();
+    if (isOpen) {
+      setConfirming(null);
+      close();
+    } else {
+      setConfirming(null);
+      open();
+    }
   };
   const { safe: safe2, danger } = orderedPermissionOptions(catalog?.options);
+  const confirmingOption = confirming === null ? void 0 : (catalog?.options ?? []).find((option) => option.value === confirming);
+  const confirmingLabel = confirming === null ? "" : presetName(confirming, catalog);
+  const confirmingDesc = confirmingOption ? presetDescription(confirmingOption) : t("Edit files and run commands without asking.");
   const renderOption = (option) => {
     const selected = option.value === current2;
     const isDanger = presetDanger(option.value);
@@ -48472,6 +48517,7 @@ function PermissionPicker({ catalog, saved, onPick, repick = false, wide = false
         onKeyDown: (event) => {
           if (!isOpen && !disabled && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
             event.preventDefault();
+            setConfirming(null);
             open();
           }
         }
@@ -48487,11 +48533,39 @@ function PermissionPicker({ catalog, saved, onPick, repick = false, wide = false
     shownPlace && portalTarget ? (0, import_react_dom6.createPortal)((0, import_react32.createElement)("div", {
       ref: menu,
       className: `bt-menu bt-model-menu bt-perm-menu${shownPlace.bottom !== void 0 ? " bt-menu-up" : ""}`,
-      role: "menu",
-      "aria-label": t("Permissions"),
+      role: confirming !== null ? "alertdialog" : "menu",
+      "aria-label": confirming !== null ? t("Enable {permission}?", { permission: confirmingLabel }) : t("Permissions"),
       style: shownPlace,
       "data-leaving": leaving || void 0
-    }, (0, import_react32.createElement)(
+    }, confirming !== null ? (0, import_react32.createElement)(
+      "div",
+      { className: "bt-perm-confirm", "data-confirm-value": confirming },
+      (0, import_react32.createElement)(
+        "div",
+        { className: "bt-perm-confirm-head" },
+        (0, import_react32.createElement)("span", { className: "bt-perm-icon", "aria-hidden": true }, (0, import_react32.createElement)(PresetIcon, { value: confirming })),
+        (0, import_react32.createElement)("span", { className: "bt-perm-confirm-title" }, t("Enable {permission}?", { permission: confirmingLabel }))
+      ),
+      confirmingDesc ? (0, import_react32.createElement)("p", { className: "bt-perm-confirm-body" }, confirmingDesc) : null,
+      (0, import_react32.createElement)(
+        "div",
+        { className: "bt-perm-confirm-actions" },
+        (0, import_react32.createElement)("button", {
+          ref: cancelButton,
+          type: "button",
+          className: "bt-perm-confirm-btn",
+          "data-perm-action": "cancel",
+          onClick: cancelConfirm
+        }, t("Cancel")),
+        (0, import_react32.createElement)("button", {
+          type: "button",
+          className: "bt-perm-confirm-btn bt-perm-confirm-danger",
+          "data-perm-action": "confirm",
+          "data-danger": true,
+          onClick: () => commit(confirming)
+        }, t("Confirm"))
+      )
+    ) : (0, import_react32.createElement)(
       "div",
       { className: "bt-model-scroll bt-perm-list" },
       safe2.map(renderOption),
@@ -48519,6 +48593,18 @@ var PERMISSION_CSS = `
 .bt-menu .bt-perm-item .bt-model-tick{margin-top:1px}
 .bt-menu .bt-perm-item[data-danger] .bt-perm-icon,.bt-menu .bt-perm-item[data-danger] .bt-perm-name,.bt-menu .bt-perm-item[data-danger] .bt-model-tick{color:var(--bt-danger)}
 .bt-menu .bt-perm-item[data-danger]:hover{background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
+.bt-perm-confirm{padding:10px;display:flex;flex-direction:column;gap:8px}
+.bt-perm-confirm-head{display:flex;align-items:center;gap:6px;font-size:13px;line-height:18px;font-weight:600;color:var(--bt-danger)}
+.bt-perm-confirm-head .bt-perm-icon{color:var(--bt-danger)}
+.bt-perm-confirm-title{min-width:0;overflow-wrap:anywhere}
+.bt-perm-confirm-body{margin:0;font-size:12px;line-height:17px;color:var(--bt-ink-2);white-space:normal;overflow-wrap:anywhere}
+.bt-perm-confirm-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:2px}
+.bt-menu .bt-perm-confirm-btn{width:auto;min-height:28px;justify-content:center;padding:5px 10px;border-radius:8px;font-size:12px;line-height:16px;font-weight:500;border:1px solid var(--bt-line);background:var(--bt-card);color:var(--bt-ink)}
+.bt-menu .bt-perm-confirm-btn:hover{background:var(--bt-hover)}
+.bt-menu .bt-perm-confirm-danger{border-color:color-mix(in srgb,var(--bt-danger) 28%,transparent);background:color-mix(in srgb,var(--bt-danger) 10%,transparent);color:var(--bt-danger)}
+.bt-menu .bt-perm-confirm-danger:hover{background:color-mix(in srgb,var(--bt-danger) 16%,transparent);border-color:color-mix(in srgb,var(--bt-danger) 38%,transparent)}
+body[data-ds-dark-theme] .bt-menu .bt-perm-confirm-danger{background:color-mix(in srgb,var(--bt-danger) 14%,transparent);border-color:color-mix(in srgb,var(--bt-danger) 32%,transparent)}
+body[data-ds-dark-theme] .bt-menu .bt-perm-confirm-danger:hover{background:color-mix(in srgb,var(--bt-danger) 22%,transparent);border-color:color-mix(in srgb,var(--bt-danger) 44%,transparent)}
 `;
 
 // src/client/bot-settings.js

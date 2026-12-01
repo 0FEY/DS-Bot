@@ -91,6 +91,7 @@ export const ZH = {
   'Approval model': '审批模型',
   'Review for me': '替我审批',
   'Permissions: {permission}': '权限：{permission}',
+  'Enable {permission}?': '启用{permission}？',
   'Read files only; changes require approval.': '只读文件；任何修改都需审批。',
   'Edit inside the workspace; wider access asks you.': '可修改工作区内文件；超出范围需你审批。',
   'Workspace access with model review; uncertain cases ask you.': '工作区内可修改，超出范围由模型先审；不确定时问你。',

@@ -318,3 +318,108 @@ test('permission updates flush modified sessions and syncSessionPermission heals
   staged.dispose()
   assert.deepEqual(flushed.sort(), ['b1-chat', 'b1-group', 'b1-task'])
 })
+
+test('group relay permission projection stays synced across Group Settings updates, clears, review, unloaded relays, and fresh parts', async () => {
+  const flushed = []
+  const sessionPresets = new Map([
+    ['r1-relay', 'workspace-write'],
+    ['r1-relay-2', 'workspace-write'],
+    ['b1-group', 'workspace-write'],
+  ])
+  const listeners = new Map()
+  const agents = new Map([
+    ['r1-relay', { id: 'r1-relay', session: { id: 'r1-relay', header: {} } }],
+    ['r1-relay-2', { id: 'r1-relay-2', session: { id: 'r1-relay-2', header: {} } }],
+    ['b1-group', { id: 'b1-group', session: { id: 'b1-group', header: {} } }],
+  ])
+  const service = {
+    catalog: () => ({
+      options: [{ value: 'read-only' }, { value: 'workspace-write' }, { value: 'danger-full-access' }],
+      defaultOptions: [],
+      defaultPreset: 'workspace-write',
+    }),
+    resolve: name => {
+      if (!['read-only', 'workspace-write', 'danger-full-access'].includes(name)) throw new Error('unknown preset')
+      return { sandbox: name, approval: name === 'danger-full-access' ? 'never' : 'ask' }
+    },
+    current: session => sessionPresets.get(session.id),
+    set: (session, name) => { sessionPresets.set(session.id, name) },
+  }
+  const approval = { setPolicy() {}, overrideOf: () => 'ask' }
+  const sandboxPolicy = { resolve: ({ session }) => ({ mode: sessionPresets.get(session.id) ?? 'workspace-write' }) }
+  const bot = { id: 'b1', name: 'Ada', permission: 'read-only' }
+  const room = { id: 'r1', sessionId: 'r1-relay', name: 'Ops', members: ['b1'], sessions: { b1: 'b1-group' } }
+  const ctx = {
+    get: name => ({ permissionPresets: service, agents, approval, sandboxPolicy })[name],
+    sessions: { flush: async session => { flushed.push(session.id) } },
+    on: (event, fn) => { listeners.set(event, [...(listeners.get(event) ?? []), fn]) },
+  }
+  const rt = {
+    ctx,
+    state: { rooms: { r1: room }, bots: { b1: bot } },
+    chatOf: () => 'b1-chat',
+    groupSessionsOf: () => ['b1-group'],
+    groupOwners: new Map([['b1-group', { botId: 'b1', roomId: 'r1' }]]),
+    roomOf: id => (id === 'r1' ? room : undefined),
+    sessionOfRoom: target => target?.sessionId ?? target?.id,
+    botOf: id => (id === 'b1' ? bot : undefined),
+    resolveAgent: async id => {
+      if (!agents.has(id)) throw new Error(`unloaded session ${id}`)
+      return agents.get(id)
+    },
+    warn() {},
+  }
+  install(rt)
+
+  // 1. Setting Full access updates both member and relay projections and flushes the relay.
+  await rt.setRoomPermission(room, 'danger-full-access')
+  assert.equal(sessionPresets.get('b1-group'), 'danger-full-access')
+  assert.equal(sessionPresets.get('r1-relay'), 'danger-full-access')
+  assert.ok(flushed.includes('r1-relay'))
+
+  // 2. Changing via Group Settings to Workspace updates and flushes the relay projection.
+  flushed.length = 0
+  await rt.setRoomPermission(room, 'workspace-write')
+  assert.equal(sessionPresets.get('b1-group'), 'workspace-write')
+  assert.equal(sessionPresets.get('r1-relay'), 'workspace-write')
+  assert.deepEqual(flushed, ['b1-group', 'r1-relay'])
+
+  // 3. Changing to review maps the relay projection to workspace-write (not stale Full access).
+  await rt.setRoomPermission(room, 'danger-full-access')
+  assert.equal(sessionPresets.get('r1-relay'), 'danger-full-access')
+  flushed.length = 0
+  await rt.setRoomPermission(room, 'review')
+  assert.equal(sessionPresets.get('r1-relay'), 'workspace-write')
+  assert.ok(flushed.includes('r1-relay'))
+
+  // 4. Clearing the group override resets the relay projection back to the profile default.
+  await rt.setRoomPermission(room, 'danger-full-access')
+  assert.equal(sessionPresets.get('r1-relay'), 'danger-full-access')
+  flushed.length = 0
+  await rt.setRoomPermission(room, null)
+  assert.equal(room.permission, undefined)
+  assert.equal(sessionPresets.get('b1-group'), 'read-only')
+  assert.equal(sessionPresets.get('r1-relay'), 'workspace-write')
+  assert.ok(flushed.includes('r1-relay'))
+
+  // 5. Unloaded / missing relay session never fails setRoomPermission.
+  room.sessionId = 'r1-unloaded'
+  await rt.setRoomPermission(room, 'danger-full-access')
+  assert.equal(room.permission, 'danger-full-access')
+  assert.equal(sessionPresets.get('b1-group'), 'danger-full-access')
+
+  // 6. Fresh relay part aligns to room.permission on switch.
+  room.sessionId = 'r1-relay-2'
+  await rt.syncRoomRelayPermission(room, { sessionId: 'r1-relay-2' })
+  assert.equal(sessionPresets.get('r1-relay-2'), 'danger-full-access')
+
+  // 7. Cold relay session waking on agent/created reconciles drifted projection.
+  sessionPresets.set('r1-relay-2', 'workspace-write')
+  for (const fn of listeners.get('agent/created') ?? []) fn({ agent: agents.get('r1-relay-2') })
+  assert.equal(sessionPresets.get('r1-relay-2'), 'danger-full-access')
+
+  // Clearing room.permission while relay is drifted also heals on agent/created back to default.
+  delete room.permission
+  for (const fn of listeners.get('agent/created') ?? []) fn({ agent: agents.get('r1-relay-2') })
+  assert.equal(sessionPresets.get('r1-relay-2'), 'workspace-write')
+})

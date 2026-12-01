@@ -382,6 +382,48 @@ test('the state reports a changed model list without a new revision', async (t) 
   assert.equal((await call('state', { since: first.revision, models: 'stale' })).value.unchanged, undefined)
 })
 
+test('waking a cold Bot session refreshes sessionPermission in roster polling without changing revision or defaultPreset', async (t) => {
+  const loadedAgents = new Map()
+  const sessionPresets = new Map([['chief', 'workspace-write']])
+  const { call, stop, ctx } = start({
+    version: 1,
+    mainBotIds: ['chief'],
+    bots: { chief: { id: 'chief', sessionId: 'chief', name: 'Chief' } },
+  }, { models: ['deepseek-v4-flash'] })
+  t.after(stop)
+  const baseGet = ctx.get
+  const permissionPresets = {
+    catalog: () => ({
+      defaultPreset: 'danger-full-access',
+      options: [{ value: 'read-only' }, { value: 'workspace-write' }, { value: 'danger-full-access' }],
+    }),
+    resolve: name => ({ sandbox: name, approval: name === 'danger-full-access' ? 'never' : 'ask' }),
+    current: session => sessionPresets.get(session.id),
+    set: (session, name) => { sessionPresets.set(session.id, name) },
+  }
+  ctx.get = name => (name === 'permissionPresets' ? permissionPresets : name === 'agents' ? loadedAgents : baseGet(name))
+
+  // While chief's Session is cold, sessionPermission is omitted and unchanged polls stay compact.
+  const first = (await call('state', {})).value
+  assert.equal(first.permissions.defaultPreset, 'danger-full-access')
+  assert.equal(first.bots.find(b => b.id === 'chief')?.sessionPermission, undefined)
+  const quiet = (await call('state', { since: first.revision, models: first.modelsKey, live: first.liveKey })).value
+  assert.equal(quiet.unchanged, true)
+
+  // Wake the cold Session without touching state.revision or defaultPreset.
+  loadedAgents.set('chief', { id: 'chief', session: { id: 'chief' } })
+  const woken = (await call('state', { since: first.revision, models: first.modelsKey, live: first.liveKey })).value
+  assert.equal(woken.unchanged, undefined, 'waking a cold session must deliver a full refresh with sessionPermission')
+  assert.equal(woken.revision, first.revision)
+  assert.equal(woken.permissions.defaultPreset, 'danger-full-access')
+  assert.notEqual(woken.modelsKey, first.modelsKey)
+  assert.equal(woken.bots.find(b => b.id === 'chief')?.sessionPermission, 'workspace-write')
+
+  // Once the client adopts the updated modelsKey, polling settles back to unchanged.
+  const settled = (await call('state', { since: woken.revision, models: woken.modelsKey, live: woken.liveKey })).value
+  assert.equal(settled.unchanged, true)
+})
+
 test('an unchanged state answer skips the live fields a window already holds', async (t) => {
   const { call, stop, ctx } = start(undefined, { models: ['deepseek-v4-flash'] })
   t.after(stop)

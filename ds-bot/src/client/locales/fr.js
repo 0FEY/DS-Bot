@@ -119,6 +119,7 @@ export const FR = {
   "Approval model": "Modèle d’approbation",
   "Review for me": "Examiner pour moi",
   "Permissions: {permission}": "Autorisations : {permission}",
+  "Enable {permission}?": "Activer {permission} ?",
   "Read files only; changes require approval.": "Lecture seule ; toute modification demande votre accord.",
   "Edit inside the workspace; wider access asks you.": "Modifie dans l’espace de travail ; au-delà, demande confirmation.",
   "Workspace access with model review; uncertain cases ask you.": "Accès à l’espace de travail avec vérification par modèle ; les cas douteux vous sont soumis.",

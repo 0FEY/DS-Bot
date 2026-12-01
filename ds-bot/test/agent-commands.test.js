@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { install } from '../src/host/agent-commands.js'
+import { install as installPermissions } from '../src/host/permissions.js'
 
 // A small host `commands` registry with the same contract the real one gives the
 // shield: global definitions, per-agent scoped definitions that shadow them, a merged
@@ -276,39 +277,84 @@ test('/permission in a Bot chat routes through updateBot instead of rebounding',
   assert.equal(bot.permission, 'danger-full-access')
 })
 
-test('/permission in a group chat updates room permission and blocks overridden group tasks cleanly', async () => {
+test('/permission in a group chat updates room permission, syncs relay projection with Group Settings, and blocks overridden group tasks cleanly', async () => {
   const w = world()
   const roomUpdates = []
-  const relayWrites = []
+  const sessionPresets = new Map([['r1', 'workspace-write'], ['g1', 'workspace-write']])
   const bot = { id: 'b1', name: 'Ada' }
-  const room = { id: 'r1', name: 'Ops', permission: undefined }
+  const room = { id: 'r1', name: 'Ops', permission: undefined, members: ['b1'], sessions: { b1: 'g1' } }
+  const roomAgent = w.agent('r1')
+  const memberAgent = w.agent('g1')
+  const taskAgent = w.agent('t1')
+  const agents = new Map([['r1', roomAgent], ['g1', memberAgent], ['t1', taskAgent]])
+  const presetService = {
+    catalog: () => ({
+      defaultPreset: 'workspace-write',
+      options: [{ value: 'read-only' }, { value: 'workspace-write' }, { value: 'danger-full-access' }],
+    }),
+    resolve: name => {
+      if (!['read-only', 'workspace-write', 'danger-full-access'].includes(name)) throw new Error('unknown preset')
+      return { sandbox: name, approval: name === 'danger-full-access' ? 'never' : 'ask' }
+    },
+    current: session => sessionPresets.get(session.id),
+    set: (session, preset) => { sessionPresets.set(session.id, preset) },
+  }
   w.rt.state = { bots: { b1: bot }, rooms: { r1: room } }
   w.rt.botOf = id => (id === 'b1' ? bot : undefined)
+  w.rt.chatOf = () => 'b1-chat'
+  w.rt.groupSessionsOf = () => ['g1']
+  w.rt.groupOwners = new Map([['g1', { botId: 'b1', roomId: 'r1' }]])
+  w.rt.sessionOfRoom = target => target?.sessionId ?? target?.id
+  w.rt.resolveAgent = async id => agents.get(id)
+  w.rt.warn = () => {}
   w.rt.rooms.set('r1', room)
   w.rt.taskOwners = new Map([['t1', { botId: 'b1', roomId: 'r1', taskId: 'task-1' }]])
   w.rt.chatOwners.set('t1', 'b1')
-  w.rt.setPermission = async () => {}
+  const origGet = w.ctx.get
+  w.ctx.get = name => (name === 'permissionPresets' ? presetService : name === 'agents' ? agents : origGet(name))
+  installPermissions(w.rt)
   w.rt.updateRoom = async (id, patch) => {
     roomUpdates.push([id, patch])
-    room.permission = patch.permission
+    if (patch.permission !== undefined) await w.rt.setRoomPermission(room, patch.permission)
     return { room }
   }
-  const origGet = w.ctx.get
-  w.ctx.get = name => (name === 'permissionPresets'
-    ? { set: (session, preset) => relayWrites.push([session.id, preset]) }
-    : origGet(name))
   install(w.rt)
   w.registerGlobal('permission')
-  const roomAgent = w.agent('r1')
-  const taskAgent = w.agent('t1')
   w.emit('agent/created', { agent: roomAgent })
   w.emit('agent/created', { agent: taskAgent })
 
-  const groupResult = await w.service.execute(roomAgent, '/permission danger-full-access')
+  // Simulates DSH's native permission chip, which skips submission when clicking the current relay projection.
+  const chooseNativeChip = async (preset) => {
+    if (presetService.current(roomAgent.session) === preset) return { skipped: true }
+    return { skipped: false, ...(await w.service.execute(roomAgent, `/permission ${preset}`)) }
+  }
+
+  const groupResult = await chooseNativeChip('danger-full-access')
+  assert.equal(groupResult.skipped, false)
   assert.equal(groupResult.result.kind, 'success')
   assert.equal(room.permission, 'danger-full-access')
+  assert.equal(sessionPresets.get('r1'), 'danger-full-access')
   assert.deepEqual(roomUpdates, [['r1', { permission: 'danger-full-access' }]])
-  assert.deepEqual(relayWrites, [['r1', 'danger-full-access']])
+
+  // Changing the group preset via Group Settings updates the relay projection so
+  // re-selecting Full access in the native chip is NOT skipped as a no-op.
+  await w.rt.updateRoom('r1', { permission: 'workspace-write' })
+  assert.equal(room.permission, 'workspace-write')
+  assert.equal(sessionPresets.get('r1'), 'workspace-write')
+
+  const reselected = await chooseNativeChip('danger-full-access')
+  assert.equal(reselected.skipped, false, 'native chip must not treat former preset as still selected')
+  assert.equal(reselected.result.kind, 'success')
+  assert.equal(room.permission, 'danger-full-access')
+  assert.equal(sessionPresets.get('r1'), 'danger-full-access')
+
+  // Clearing the group override in Group Settings also resets the relay projection.
+  await w.rt.updateRoom('r1', { permission: null })
+  assert.equal(room.permission, undefined)
+  assert.equal(sessionPresets.get('r1'), 'workspace-write')
+  const reselectedAfterClear = await chooseNativeChip('danger-full-access')
+  assert.equal(reselectedAfterClear.skipped, false)
+  assert.equal(room.permission, 'danger-full-access')
 
   const taskResult = await w.service.execute(taskAgent, '/permission read-only')
   assert.equal(taskResult.result.kind, 'error')

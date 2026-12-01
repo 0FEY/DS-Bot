@@ -261,7 +261,13 @@ export function BotDetails({ route, navigation }: any) {
         {permissions?.options && permissions.options.length > 0 ? (
           <>
             <DetailTitle text={t('Permissions')} />
-            <PermissionPicker options={permissions.options} saved={bot.permission ?? permissions.defaultPreset} onPick={permission => void run('update-bot', { id: bot.id, permission })} />
+            <PermissionPicker
+              key={bot.id}
+              options={permissions.options}
+              saved={bot.permission ?? bot.sessionPermission ?? permissions.defaultPreset}
+              repick={bot.permission === undefined}
+              onPick={permission => void run('update-bot', { id: bot.id, permission })}
+            />
           </>
         ) : null}
         <DetailTitle text={t('Working folder')} />
@@ -302,18 +308,28 @@ const PRESET_LABELS: Record<string, string> = { 'read-only': 'Read only', 'works
 
 // The presets DeepSeek Harness offers, as one segmented choice (permission-picker.js);
 // a pick shows at once and the saved value catches up.
-function PermissionPicker({ options, saved, onPick }: { options: { value: string; name: string }[]; saved?: string; onPick: (value: string) => void }) {
+function PermissionPicker({ options, saved, repick = false, onPick }: { options: { value: string; name: string }[]; saved?: string; repick?: boolean; onPick: (value: string) => void }) {
   const { p } = useTheme()
   const [pending, setPending] = useState<string | null>(null)
   useEffect(() => { if (pending === saved) setPending(null) }, [saved, pending])
   const current = pending ?? saved
+  const choose = (option: { value: string; name: string }) => {
+    if (option.value === current && !repick) return
+    const commit = () => { setPending(option.value); onPick(option.value) }
+    if (option.value === 'danger-full-access') {
+      const label = PRESET_LABELS[option.value] ? t(PRESET_LABELS[option.value]) : option.name
+      confirmDanger(t('Enable {permission}?', { permission: label }), t('Confirm'), commit, t('Edit files and run commands without asking.'))
+      return
+    }
+    commit()
+  }
   return (
     <View style={[styles.segments, { backgroundColor: p.hover }]} accessibilityRole="radiogroup">
       {options.map(option => {
         const on = option.value === current
         const danger = option.value === 'danger-full-access'
         return (
-          <Pressable key={option.value} accessibilityRole="radio" accessibilityState={{ checked: on }} onPress={() => { if (!on) { setPending(option.value); onPick(option.value) } }}
+          <Pressable key={option.value} accessibilityRole="radio" accessibilityState={{ checked: on }} onPress={() => choose(option)}
             style={[styles.segment, on ? { backgroundColor: p.card } : null]}>
             <Text style={[typeScale.small, { color: danger ? p.danger : on ? p.ink : p.ink2, fontWeight: on ? '500' : '400' }]} numberOfLines={1}>
               {PRESET_LABELS[option.value] ? t(PRESET_LABELS[option.value]) : option.name}

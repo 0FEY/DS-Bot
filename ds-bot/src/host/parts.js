@@ -3513,7 +3513,11 @@ export function install(rt) {
     const freshId = await rt.createSession(effectiveRoom === undefined ? name : bot === undefined ? effectiveRoom.name : `${name} · ${effectiveRoom.name}`, { dir, bot })
     // The group's own Session never asks the model, so selectRoomSession picks an
     // image-capable route when available; the earlier part's route may no longer be served (#1310).
-    if (bot === undefined) await rt.selectRoomSession(freshId, room)
+    if (bot === undefined) {
+      await rt.selectRoomSession(freshId, room)
+      await rt.syncRoomRelayPermission?.(room, { sessionId: freshId })
+        .catch(error => rt.warn('ds-bot: permission for the fresh part of %s not applied: %s', name, error))
+    }
     const picked = bot === undefined ? undefined : await freshRoute(bot, session, freshId, intended)
     if (picked !== undefined && !await selectRoute({ name }, freshId, picked) && job.engine) engineRetry.set(freshId, Date.now() + FOLDER_RETRY_MS)
     if (bot !== undefined) await rt.applyPermission(bot, freshId, effectiveRoom)
@@ -3612,6 +3616,11 @@ export function install(rt) {
       }
     }
     await rt.save()
+    // Re-align the fresh relay part in case the group's permission changed while it was created.
+    if (bot === undefined) {
+      await rt.syncRoomRelayPermission?.(room, { sessionId: freshId })
+        .catch(error => rt.warn('ds-bot: permission for the fresh part of %s not applied: %s', name, error))
+    }
     // A model the user picked until now went to the earlier part, which was still the
     // Bot's; from here on a change goes to the fresh one.
     const now = bot === undefined ? undefined : await freshRoute(bot, session, freshId, intended)

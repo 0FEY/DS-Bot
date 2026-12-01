@@ -28,6 +28,8 @@ export interface Bot {
   role?: string
   // The DSH permission preset the Bot runs with; unset runs on the default one.
   permission?: string
+  // The live Session preset when `permission` is unset and the Bot's Session is loaded.
+  sessionPermission?: string
   // A credential or balance failure that stops the Bot until the user fixes it (turns.js).
   blocked?: { code: string; status?: number; provider?: string; at?: number }
   // The newest turn failure per part, cleared once a later turn succeeds (turns.js).
