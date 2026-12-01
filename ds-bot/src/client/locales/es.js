@@ -1434,6 +1434,7 @@ export const ES = {
   'Change history': 'Historial de cambios',
   'No changes yet': 'Aún no hay cambios',
   'Load more': 'Cargar más',
+  'Load more ({count} remaining)': 'Cargar más ({count} restantes)',
   Undo: 'Deshacer',
   Undone: 'Deshecho',
   'Undo this change': 'Deshacer este cambio',

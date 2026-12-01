@@ -206,9 +206,19 @@ test('workspace-list keeps the first 500 sorted entries of a large folder', asyn
   const { rt } = createRuntime(workDir, { dshHome })
   const list = await rt.workspaceEndpoint('list', { sessionId: 'b1', path: '' })
   assert.equal(list.truncated, true)
+  assert.equal(list.total, 523)
+  assert.equal(list.offset, 0)
   assert.equal(list.entries.length, 500)
   assert.deepEqual(list.entries.slice(0, 4).map(e => e.name), ['z-dir-0', 'z-dir-1', 'z-dir-2', 'f-000.txt'])
   assert.equal(list.entries.at(-1).name, 'f-496.txt')
+
+  const page2 = await rt.workspaceEndpoint('list', { sessionId: 'b1', path: '', offset: 500 })
+  assert.equal(page2.truncated, false)
+  assert.equal(page2.total, 523)
+  assert.equal(page2.offset, 500)
+  assert.equal(page2.entries.length, 23)
+  assert.equal(page2.entries[0].name, 'f-497.txt')
+  assert.equal(page2.entries.at(-1).name, 'f-519.txt')
 })
 
 test('workspace-list leaves out folder junctions inside and outside the workspace', async (t) => {
@@ -1879,7 +1889,24 @@ test('workspace panel lists, reads, searches, resolves IPC targets, and opens te
     err => err?.code === 'bot/refused' && /outside the active workspace/i.test(err.message),
   )
 
-  // 6. Main-process IPC target resolution honors allowed extra roots and rejects outside roots.
+  // 6. Cross-root file symlinks between authorized folders are visible and readable, while escapes stay blocked.
+  try {
+    symlinkSync(join(realExtra, 'docs', 'guide.md'), join(realPrimary, 'linked-guide.md'))
+    symlinkSync(join(outsideDir, 'secret.txt'), join(realPrimary, 'escape-secret.txt'))
+    const linkedList = await rt.workspaceEndpoint('list', { sessionId: 'b1', path: '' })
+    assert.equal(linkedList.entries.some(e => e.name === 'linked-guide.md' && e.kind === 'file'), true)
+    assert.equal(linkedList.entries.some(e => e.name === 'escape-secret.txt'), false)
+    const linkedRead = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'linked-guide.md' })
+    assert.equal(linkedRead.kind, 'markdown')
+    assert.equal(linkedRead.root, realExtra)
+    assert.match(linkedRead.text, /Project B Guide/)
+    await assert.rejects(
+      () => rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'escape-secret.txt' }),
+      err => err?.code === 'bot/refused',
+    )
+  } catch { /* Windows without symlink privilege */ }
+
+  // 7. Main-process IPC target resolution honors allowed extra roots and rejects outside roots.
   const ask = async (payload) => {
     const id = `multi-${replies.length + 1}`
     const before = replies.length

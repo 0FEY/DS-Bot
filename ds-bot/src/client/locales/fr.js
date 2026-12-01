@@ -1414,6 +1414,7 @@ export const FR = {
   "Change history": "Historique des modifications",
   "No changes yet": "Aucune modification pour le moment",
   "Load more": "Charger plus",
+  "Load more ({count} remaining)": "Charger plus ({count} restants)",
   "Undo": "Annuler",
   "Undone": "Annulé",
   "Undo this change": "Annuler cette modification",

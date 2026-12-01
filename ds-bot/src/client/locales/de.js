@@ -1434,6 +1434,7 @@ export const DE = {
   'Change history': 'Änderungsverlauf',
   'No changes yet': 'Noch keine Änderungen',
   'Load more': 'Mehr laden',
+  'Load more ({count} remaining)': 'Mehr laden ({count} verbleibend)',
   Undo: 'Rückgängig',
   Undone: 'Rückgängig gemacht',
   'Undo this change': 'Diese Änderung rückgängig machen',

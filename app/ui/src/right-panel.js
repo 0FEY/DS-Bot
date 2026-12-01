@@ -169,6 +169,7 @@ function TreeBranch({
   childrenByPath,
   loadingDirs,
   truncatedDirs,
+  loadingMoreDirs,
   selectedPath,
   highlightedDir,
   menuPath,
@@ -176,6 +177,7 @@ function TreeBranch({
   sessionId = '',
   rootPath = '',
   onToggleDir,
+  onLoadMoreDir,
   onSelectFile,
   onContextMenu,
 }) {
@@ -214,6 +216,7 @@ function TreeBranch({
           childrenByPath,
           loadingDirs,
           truncatedDirs,
+          loadingMoreDirs,
           selectedPath,
           highlightedDir,
           menuPath,
@@ -221,6 +224,7 @@ function TreeBranch({
           sessionId,
           rootPath,
           onToggleDir,
+          onLoadMoreDir,
           onSelectFile,
           onContextMenu,
         })
@@ -253,11 +257,18 @@ function TreeBranch({
       loadingDirs.has(path) ? h('span', { className: 'dsb-ft-meta' }, '…') : null))
       if (isOpen && childRows.length > 0) rows.push(...childRows)
       if (isOpen && truncatedDirs?.has(path)) {
-        rows.push(h('div', {
+        const remaining = truncatedDirs.get(path)
+        const loadingMore = loadingMoreDirs?.has(path) === true
+        rows.push(h('button', {
           key: `trunc:${depth}:${path}`,
-          className: 'dsb-pv-note',
+          type: 'button',
+          className: 'dsb-ft-more',
           style: { paddingLeft: `${26 + depth * 14}px` },
-        }, t('Showing first {count} entries', { count: 500 })))
+          disabled: loadingMore,
+          onClick: () => onLoadMoreDir?.(path),
+        }, loadingMore
+          ? t('Loading…')
+          : (Number.isInteger(remaining) && remaining > 0 ? t('Load more ({count} remaining)', { count: remaining }) : t('Load more'))))
       }
     } else {
       if (needle !== '' && !entry.name.toLowerCase().includes(needle) && !entry.path.toLowerCase().includes(needle)) continue
@@ -734,9 +745,10 @@ function searchIncompleteMessage(searchState) {
 }
 
 function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, revealNonce = 0, onOpenFile, active = true, activeRoot = '', folderScopeKey = '', onActiveRootChange = null, onRootsChange = null }) {
-  const [rootInfo, setRootInfo] = useState({ root: '', rootName: '', roots: [], missing: false, truncated: false })
+  const [rootInfo, setRootInfo] = useState({ root: '', rootName: '', roots: [], missing: false, truncated: false, total: null })
   const [childrenByPath, setChildrenByPath] = useState({})
-  const [truncatedDirs, setTruncatedDirs] = useState(() => new Set())
+  const [truncatedDirs, setTruncatedDirs] = useState(() => new Map())
+  const [loadingMoreDirs, setLoadingMoreDirs] = useState(() => new Set())
   const [expanded, setExpanded] = useState(() => new Set())
   const [loadingDirs, setLoadingDirs] = useState(() => new Set())
   const [includeHidden, setIncludeHidden] = useState(false)
@@ -789,6 +801,10 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
   onRootsChangeRef.current = onRootsChange
   const expandedRef = useRef(expanded)
   expandedRef.current = expanded
+  const childrenByPathRef = useRef(childrenByPath)
+  childrenByPathRef.current = childrenByPath
+  const loadingMoreRef = useRef(loadingMoreDirs)
+  loadingMoreRef.current = loadingMoreDirs
 
   const flashHighlightedDir = useCallback((dirPath) => {
     if (highlightTimerRef.current !== null) {
@@ -831,20 +847,26 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
           : (res.root ? [{ path: res.root, name: res.rootName || res.root, primary: true }] : [])
         rootPathRef.current = res.root ?? ''
         rootsRef.current = nextRoots
+        const loadedCount = Array.isArray(res.entries) ? res.entries.length : 0
+        const totalCount = Number.isInteger(res.total) ? res.total : null
         setRootInfo({
           root: res.root ?? '',
           rootName: res.rootName ?? '',
           roots: nextRoots,
           missing: res.missing === true,
           truncated: res.truncated === true,
+          total: totalCount ?? (res.truncated === true ? null : loadedCount),
         })
         onRootsChangeRef.current?.(nextRoots)
       } else {
+        const loadedCount = Array.isArray(res.entries) ? res.entries.length : 0
+        const remaining = Number.isInteger(res.total) ? Math.max(0, res.total - loadedCount) : null
         setTruncatedDirs((current) => {
           const isTrunc = res.truncated === true
-          if (current.has(dirPath) === isTrunc) return current
-          const next = new Set(current)
-          if (isTrunc) next.add(dirPath)
+          if (!isTrunc && !current.has(dirPath)) return current
+          if (isTrunc && current.get(dirPath) === remaining) return current
+          const next = new Map(current)
+          if (isTrunc) next.set(dirPath, remaining)
           else next.delete(dirPath)
           return next
         })
@@ -885,7 +907,7 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
         })
         setTruncatedDirs((current) => {
           if (!current.has(dirPath)) return current
-          const next = new Set(current)
+          const next = new Map(current)
           next.delete(dirPath)
           return next
         })
@@ -905,6 +927,63 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
     }
   }, [sessionId, includeHidden])
 
+  const loadMoreDir = useCallback(async (dirPath) => {
+    if (loadingMoreRef.current.has(dirPath)) return
+    const existing = childrenByPathRef.current[dirPath] ?? []
+    const gen = genRef.current
+    const requestedRoot = activeRootRef.current
+    const expectedRoot = rootPathRef.current || undefined
+    setLoadingMoreDirs(current => new Set(current).add(dirPath))
+    try {
+      const res = await call('workspace-list', {
+        sessionId,
+        path: dirPath,
+        includeHidden,
+        offset: existing.length,
+        ...(requestedRoot ? { root: requestedRoot } : {}),
+        ...(expectedRoot ? { expectedRoot } : {}),
+      })
+      if (genRef.current !== gen) return
+      const incoming = Array.isArray(res.entries) ? res.entries : []
+      let mergedCount = existing.length
+      setChildrenByPath((current) => {
+        const base = current[dirPath] ?? []
+        const seen = new Set(base.map(entry => entry.path))
+        const appended = incoming.filter(entry => !seen.has(entry.path))
+        mergedCount = base.length + appended.length
+        return { ...current, [dirPath]: appended.length > 0 ? [...base, ...appended] : base }
+      })
+      const totalCount = Number.isInteger(res.total) ? res.total : null
+      const stillTrunc = res.truncated === true && incoming.length > 0
+      if (dirPath === '') {
+        setRootInfo(current => ({
+          ...current,
+          truncated: stillTrunc,
+          total: totalCount ?? current.total,
+        }))
+      } else {
+        const remaining = totalCount !== null ? Math.max(0, totalCount - mergedCount) : null
+        setTruncatedDirs((current) => {
+          const next = new Map(current)
+          if (stillTrunc) next.set(dirPath, remaining)
+          else next.delete(dirPath)
+          return next
+        })
+      }
+    } catch {
+      // Keep already loaded entries intact on transient errors.
+    } finally {
+      if (genRef.current === gen) {
+        setLoadingMoreDirs((current) => {
+          if (!current.has(dirPath)) return current
+          const next = new Set(current)
+          next.delete(dirPath)
+          return next
+        })
+      }
+    }
+  }, [sessionId, includeHidden])
+
   const refreshTree = useCallback(async ({ silent = false, reset = false } = {}) => {
     const gen = ++genRef.current
     const scrollTop = listRef.current?.scrollTop ?? 0
@@ -913,7 +992,8 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
       rootPathRef.current = ''
       expandedRef.current = new Set()
       setChildrenByPath({})
-      setTruncatedDirs(new Set())
+      setTruncatedDirs(new Map())
+      setLoadingMoreDirs(new Set())
       setExpanded(new Set())
       setLoadingDirs(new Set())
       flashHighlightedDir(null)
@@ -927,7 +1007,8 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
       // Workspace root changed (e.g. working_directory moved); reset stale expanded paths.
       expandedRef.current = new Set()
       setExpanded(new Set())
-      setTruncatedDirs(new Set())
+      setTruncatedDirs(new Map())
+      setLoadingMoreDirs(new Set())
       flashHighlightedDir(null)
       setChildrenByPath(current => (Object.hasOwn(current, '') ? { '': current[''] } : {}))
       return
@@ -1343,7 +1424,7 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
           const selectedRoot = activeRootRef.current || undefined
           const payload = nextSearchId
             ? { sessionId, searchId: nextSearchId, ...(selectedRoot ? { root: selectedRoot } : {}), ...(expectedRoot ? { expectedRoot } : {}) }
-            : { sessionId, query: trimmed, includeHidden, ...(selectedRoot ? { root: selectedRoot } : {}), ...(expectedRoot ? { expectedRoot } : {}) }
+            : { sessionId, query: trimmed, includeHidden, respectGitignore: !includeHidden, ...(selectedRoot ? { root: selectedRoot } : {}), ...(expectedRoot ? { expectedRoot } : {}) }
           const res = await call('workspace-search', payload, controller?.signal)
           if (searchRunRef.current !== runId) {
             if (res?.searchId && !res.done) {
@@ -1494,6 +1575,7 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
       childrenByPath,
       loadingDirs,
       truncatedDirs,
+      loadingMoreDirs,
       selectedPath,
       highlightedDir,
       menuPath: menu?.entry?.path ?? null,
@@ -1501,6 +1583,7 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
       sessionId,
       rootPath: rootInfo.root,
       onToggleDir: toggleDir,
+      onLoadMoreDir: loadMoreDir,
       onSelectFile: openFileTarget,
       onContextMenu: (entry, x, y, trigger) => setMenu({ entry, x, y, trigger, root: rootPathRef.current }),
     })
@@ -1628,7 +1711,18 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
           : rows.length === 0 ? h('div', { className: 'dsb-rp-empty' }, isSearchingMode ? t('No matching files') : t('Workspace folder is empty'))
             : h('div', { ref: listRef, className: 'dsb-ft-list', role: 'tree', 'aria-label': t('Files') },
               rows,
-              !isSearchingMode && rootInfo.truncated ? h('p', { className: 'dsb-pv-note' }, t('Showing first {count} entries', { count: 500 })) : null),
+              !isSearchingMode && rootInfo.truncated
+                ? h('button', {
+                  type: 'button',
+                  className: 'dsb-ft-more',
+                  disabled: loadingMoreDirs.has(''),
+                  onClick: () => loadMoreDir(''),
+                }, loadingMoreDirs.has('')
+                  ? t('Loading…')
+                  : (Number.isInteger(rootInfo.total) && rootInfo.total > rootEntries.length
+                    ? t('Load more ({count} remaining)', { count: rootInfo.total - rootEntries.length })
+                    : t('Load more')))
+                : null),
     h(FileTreeContextMenu, {
       menu,
       expanded,
@@ -1805,7 +1899,8 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
             data: silent ? (current[entry.id]?.data ?? null) : null,
             loading: false,
             error: hostText(failure?.message ?? String(failure)),
-            outsideWorkspace: failure?.code === 'bot/refused' && failure.message === hostText('Path is outside the active workspace'),
+            outsideWorkspace: failure?.code === 'bot/refused'
+              && (failure.message === 'Path is outside the active workspace' || failure.message === hostText('Path is outside the active workspace')),
             updated: false,
           },
         }))

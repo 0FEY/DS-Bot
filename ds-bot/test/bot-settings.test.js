@@ -6,7 +6,7 @@ import { build } from 'esbuild'
 
 const { outputFiles } = await build({
   stdin: {
-    contents: "export * from './src/client/bot-settings.js'; export { registerShape } from './src/client/themes.js'",
+    contents: "export * from './src/client/bot-settings.js'; export { applyFolderOp } from './src/client/folder-menu.js'; export { registerShape } from './src/client/themes.js'",
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -20,10 +20,10 @@ const react = {
 }
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, {
-  module, exports: module.exports,
+  module, exports: module.exports, setTimeout, clearTimeout,
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { AvatarEditor, BotSettingsForm, CharacterGrid, InlineText, registerShape } = module.exports
+const { AvatarEditor, BotSettingsForm, CharacterGrid, InlineText, applyFolderOp, registerShape } = module.exports
 
 function walk(node, found = []) {
   if (Array.isArray(node)) { for (const child of node) walk(child, found); return found }
@@ -114,7 +114,7 @@ test('RunModeCard combines Engine and Model into one card without prose hints', 
   assert.doesNotMatch(text, /Answers through this CLI/)
 })
 
-test('working folder supports unified multi-select and saves sequentially without stale overwrites', async () => {
+test('working folder uses a fixed-height staged multi-select picker without layout-shifting chips', async () => {
   const saved = []
   const actions = { updateBot: (id, patch) => { saved.push([id, patch]); return true } }
   const roster = { mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false }
@@ -122,31 +122,43 @@ test('working folder supports unified multi-select and saves sequentially withou
   const picker = tree.find(node => node.props?.workDir === '/work' && typeof node.props.onChange === 'function')
   assert.ok(picker, 'BotSettingsForm renders unified WorkingFolders picker')
   assert.equal(picker.props.multiple, true)
+
   const rows = walk(picker.type(picker.props))
-  const remove = rows.find(node => node.props?.['aria-label'] === 'Remove /site')
-  const menu = rows.find(node => node.props?.multiple === true && typeof node.props.onToggle === 'function')
-  remove.props.onClick()
+  // No chip list rendered underneath the trigger so toggling folders never shifts surrounding rows.
+  assert.equal(rows.some(node => node.props?.className === 'bt-folder-chips'), false)
+  const menu = rows.find(node => node.props?.multiple === true && typeof node.props.onCommit === 'function')
+  assert.ok(menu, 'WorkingFolders wires FolderMenu with atomic onCommit')
+
+  // Verify applyFolderOp semantics for staged multi-select (Team workspace toggle, add, promote, collapse).
+  const plain = value => JSON.parse(JSON.stringify(value))
+  let sel = { workDir: '', extraDirs: [] }
+  sel = applyFolderOp(sel, { type: 'toggle', path: '/web', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '', extraDirs: ['/web'] }, 'adding a folder while on Team workspace keeps Team workspace selected')
+  sel = applyFolderOp(sel, { type: 'toggleDefault', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/web', extraDirs: [] }, 'unchecking Team workspace promotes the first extra folder')
+  sel = applyFolderOp(sel, { type: 'toggleDefault', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '', extraDirs: ['/web'] }, 're-checking Team workspace moves current primary into extras')
+  sel = applyFolderOp(sel, { type: 'addMany', paths: ['/api', '/docs', '/web'], teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '', extraDirs: ['/web', '/api', '/docs'] })
+  sel = applyFolderOp(sel, { type: 'toggle', path: '/team', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/web', extraDirs: ['/api', '/docs'] })
+  sel = applyFolderOp(sel, { type: 'toggle', path: '/web', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/api', extraDirs: ['/docs'] })
+  sel = applyFolderOp(sel, { type: 'collapseSingle', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/api', extraDirs: [] })
+  sel = applyFolderOp(sel, { type: 'pickSingle', path: '/team', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '', extraDirs: [] })
+
   await Promise.all([
-    menu.props.onToggle('/docs'),
-    menu.props.onToggle('/api'),
-    menu.props.onToggle('/work'),
-    menu.props.onAddMany(['/docs', '/web', '/api']),
-    menu.props.onCollapseSingle(),
-    menu.props.onPick('/solo'),
+    menu.props.onCommit({ workDir: '/work', extraDirs: ['/api', '/docs'] }),
+    menu.props.onCommit({ workDir: '/solo', extraDirs: [] }),
   ])
-  // Rapid actions serialize atomically on { workDir, extraDirs }, promote the next folder
-  // when primary is removed, collapse cleanly when Multiple is switched off, and replace on single pick.
   assert.deepEqual(JSON.parse(JSON.stringify(saved)), [
-    ['b', { workDir: '/work', extraDirs: ['/api'] }],
     ['b', { workDir: '/work', extraDirs: ['/api', '/docs'] }],
-    ['b', { workDir: '/work', extraDirs: ['/docs'] }],
-    ['b', { workDir: '/docs', extraDirs: [] }],
-    ['b', { workDir: '/docs', extraDirs: ['/web', '/api'] }],
-    ['b', { workDir: '/docs', extraDirs: [] }],
     ['b', { workDir: '/solo', extraDirs: [] }],
   ])
 
-  // A failing save does not poison a queued follow-up toggle, and external updates rebase queued operations.
+  // Optimistic updates serialize commits, roll back on false/rejection, and clear when server state arrives early.
   const cells = []
   let slot = 0
   const realHooks = { useState: react.useState, useRef: react.useRef }
@@ -164,45 +176,25 @@ test('working folder supports unified multi-select and saves sequentially withou
       slot = 0
       return walk(picker.type({ workDir, extraDirs, multiple: true, actions: {}, run: fn => fn, onChange }))
     }
-    const menu1 = renderPicker(undefined, []).find(node => node.props?.multiple === true && typeof node.props.onToggle === 'function')
-    const p1 = menu1.props.onToggle('/bad')
-    const p2 = menu1.props.onToggle('/good')
-    // While in flight, optimistic state includes both selections immediately.
-    const duringFlight = renderPicker(undefined, []).find(node => node.props?.multiple === true && typeof node.props.onToggle === 'function')
-    assert.equal(duringFlight.props.value, '/bad')
-    assert.deepEqual(JSON.parse(JSON.stringify(duringFlight.props.extraDirs)), ['/good'])
+    const menu1 = renderPicker(undefined, []).find(node => node.props?.multiple === true && typeof node.props.onCommit === 'function')
+    const p1 = menu1.props.onCommit({ workDir: '/bad', extraDirs: [] })
+    const p2 = menu1.props.onCommit({ workDir: '/good', extraDirs: ['/api'] })
+    const duringFlight = renderPicker(undefined, []).find(node => node.props?.multiple === true && typeof node.props.onCommit === 'function')
+    assert.equal(duringFlight.props.value, '/good')
+    assert.deepEqual(JSON.parse(JSON.stringify(duringFlight.props.extraDirs)), ['/api'])
     await Promise.resolve()
+    // Simulate SSE delivering normalized server state while commit is still in flight.
+    renderPicker('/good', ['/api'])
     releaseFirst()
     assert.equal(await p1, false)
     assert.equal(await p2, true)
+    // Optimistic state cleared cleanly so subsequent server changes are never masked.
+    const afterExternal = renderPicker('/other', []).find(node => node.props?.multiple === true && typeof node.props.onCommit === 'function')
+    assert.equal(afterExternal.props.value, '/other')
+    assert.deepEqual(JSON.parse(JSON.stringify(afterExternal.props.extraDirs)), [])
     assert.deepEqual(JSON.parse(JSON.stringify(writes)), [
       { workDir: '/bad', extraDirs: [] },
-      { workDir: '/good', extraDirs: [] },
-    ])
-
-    // External value update arriving while saves are pending rebases queued operations.
-    cells.length = 0
-    const extWrites = []
-    let releaseExtFirst
-    const onExtChange = (next) => {
-      extWrites.push({ workDir: next.workDir, extraDirs: [...next.extraDirs] })
-      if (extWrites.length === 1) return new Promise((resolve) => { releaseExtFirst = () => resolve(true) })
-      return Promise.resolve(true)
-    }
-    const renderExt = (workDir, extraDirs = []) => {
-      slot = 0
-      return walk(picker.type({ workDir, extraDirs, multiple: true, actions: {}, run: fn => fn, onChange: onExtChange }))
-    }
-    const extMenu = renderExt('/work', []).find(node => node.props?.multiple === true && typeof node.props.onToggle === 'function')
-    const ep1 = extMenu.props.onToggle('/a')
-    const ep2 = extMenu.props.onToggle('/b')
-    await Promise.resolve()
-    renderExt('/work', ['/ext'])
-    releaseExtFirst()
-    await Promise.all([ep1, ep2])
-    assert.deepEqual(JSON.parse(JSON.stringify(extWrites)), [
-      { workDir: '/work', extraDirs: ['/a'] },
-      { workDir: '/work', extraDirs: ['/ext', '/a', '/b'] },
+      { workDir: '/good', extraDirs: ['/api'] },
     ])
   } finally {
     Object.assign(react, realHooks)

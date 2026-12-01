@@ -758,29 +758,36 @@ export function install(rt) {
     return { root: roots[0].path, roots }
   }
 
-  const resolveSafeTarget = async (realRoot, inputPath = '') => {
+  const withinAllowedRoots = (target, allowedRoots) => allowedRoots.some(root => withinRoot(target, root))
+
+  const resolveSafeTarget = async (realRoot, inputPath = '', allowedRoots = [realRoot]) => {
     const raw = typeof inputPath === 'string' ? inputPath : ''
     if (raw.includes('\0')) throw invalid('Invalid file path')
-    const candidate = raw === '' ? realRoot : (isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw))
+    const absInput = isAbsolute(raw)
+    const candidate = raw === '' ? realRoot : (absInput ? resolve(raw) : resolve(realRoot, raw))
+    if (!absInput && !withinRoot(candidate, realRoot)) {
+      throw refused('Path is outside the active workspace')
+    }
     let realTarget
     try {
       realTarget = await realpath(candidate)
     } catch {
       const beyond = await (rt.realBeyond ? rt.realBeyond(candidate) : rt.real(candidate))
-      if (!withinRoot(beyond, realRoot) || await isProtectedData(beyond)) {
+      if (!withinAllowedRoots(beyond, allowedRoots) || await isProtectedData(beyond)) {
         throw refused('Path is outside the active workspace')
       }
       throw notFound('File or folder not found')
     }
-    if (!withinRoot(realTarget, realRoot) || await isProtectedData(realTarget)) {
+    if (!withinAllowedRoots(realTarget, allowedRoots) || await isProtectedData(realTarget)) {
       throw refused('Path is outside the active workspace')
     }
     return realTarget
   }
 
-  // One listing row for a folder entry, or undefined when the entry is gone, escapes the
-  // workspace, is protected data, is neither a file nor a folder, or is a folder symlink.
-  const listEntry = async (realRoot, dirPath, entry) => {
+  // One listing row for a folder entry, or undefined when the entry is gone, escapes all
+  // allowed workspace roots, is protected data, is neither a file nor a folder, or is a
+  // folder symlink.
+  const listEntry = async (realRoot, dirPath, entry, allowedRoots = [realRoot]) => {
     const full = join(dirPath, entry.name)
     let realEntry
     try {
@@ -788,7 +795,7 @@ export function install(rt) {
     } catch {
       return undefined
     }
-    if (!withinRoot(realEntry, realRoot) || await isProtectedData(realEntry)) return undefined
+    if (!withinAllowedRoots(realEntry, allowedRoots) || await isProtectedData(realEntry)) return undefined
     let info
     try {
       info = await stat(realEntry)
@@ -1196,11 +1203,18 @@ export function install(rt) {
       }
     }
 
+    const allowedRoots = roots.map(entry => entry.path)
+
     if (name === 'list') {
-      const dirPath = await resolveSafeTarget(realRoot, body.path ?? '')
+      const dirPath = await resolveSafeTarget(realRoot, body.path ?? '', [realRoot])
       const dirInfo = await stat(dirPath)
       if (!dirInfo.isDirectory()) throw invalid('Path is not a folder')
       const includeHidden = body.includeHidden === true
+      const rawOffset = body.offset === undefined ? 0 : Number(body.offset)
+      if (!Number.isInteger(rawOffset) || rawOffset < 0) throw invalid('offset must be a non-negative integer')
+      const rawLimit = body.limit === undefined ? MAX_LIST_ENTRIES : Number(body.limit)
+      if (!Number.isInteger(rawLimit) || rawLimit < 1) throw invalid('limit must be a positive integer')
+      const pageLimit = Math.min(rawLimit, MAX_LIST_ENTRIES)
       const rawEntries = await readdir(dirPath, { withFileTypes: true })
       const visible = includeHidden
         ? rawEntries
@@ -1211,26 +1225,26 @@ export function install(rt) {
       const inspector = async () => {
         while (next < visible.length) {
           const at = next++
-          inspected[at] = await listEntry(realRoot, dirPath, visible[at])
+          inspected[at] = await listEntry(realRoot, dirPath, visible[at], allowedRoots)
         }
       }
       await Promise.all(Array.from({ length: Math.min(PARALLEL_LIST_INSPECTS, visible.length) }, inspector))
       const items = inspected.filter(item => item !== undefined)
-      let truncated = false
       items.sort((a, b) => {
         if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1
         return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
       })
-      if (items.length > MAX_LIST_ENTRIES) {
-        items.length = MAX_LIST_ENTRIES
-        truncated = true
-      }
+      const total = items.length
+      const page = items.slice(rawOffset, rawOffset + pageLimit)
+      const truncated = rawOffset + page.length < total
       return {
         root: realRoot,
         rootName: basename(realRoot) || realRoot,
         roots,
         path: toPosixRel(realRoot, dirPath),
-        entries: items,
+        entries: page,
+        offset: rawOffset,
+        total,
         truncated,
       }
     }
@@ -1257,25 +1271,31 @@ export function install(rt) {
         throw invalid(`Unsupported workspace open action: ${String(body.action)}`)
       }
       const action = body.action === 'open' ? 'open' : 'reveal'
-      const target = await resolveSafeTarget(realRoot, body.path ?? '')
+      const target = await resolveSafeTarget(realRoot, body.path ?? '', allowedRoots)
+      const targetRoot = withinRoot(target, realRoot)
+        ? realRoot
+        : (allowedRoots.find(r => withinRoot(target, r)) ?? realRoot)
       const info = await stat(target)
       const isDirectory = info.isDirectory()
       if (!isDirectory && !info.isFile()) throw invalid('Path is neither a file nor a folder')
       if (typeof rt.openWorkspacePath === 'function') {
-        await rt.openWorkspacePath({ target, root: realRoot, action, isDirectory })
+        await rt.openWorkspacePath({ target, root: targetRoot, action, isDirectory })
       } else {
         await openOsPath(target, action, isDirectory)
       }
-      return { ok: true, action, path: toPosixRel(realRoot, target) }
+      return { ok: true, action, path: toPosixRel(targetRoot, target) }
     }
 
     if (name === 'read') {
       if (typeof body.path !== 'string' || body.path === '') throw invalid('A file path is required')
-      const target = await resolveSafeTarget(realRoot, body.path)
+      const target = await resolveSafeTarget(realRoot, body.path, allowedRoots)
+      const targetRoot = withinRoot(target, realRoot)
+        ? realRoot
+        : (allowedRoots.find(r => withinRoot(target, r)) ?? realRoot)
       const info = await stat(target)
-      const fileName = basename(target) || basename(realRoot) || realRoot
-      const relPath = toPosixRel(realRoot, target)
-      const withRoot = payload => ({ ...payload, root: realRoot })
+      const fileName = basename(target) || basename(targetRoot) || targetRoot
+      const relPath = toPosixRel(targetRoot, target)
+      const withRoot = payload => ({ ...payload, root: targetRoot })
       if (info.isDirectory()) return withRoot({ kind: 'dir', name: fileName, path: relPath })
       if (!info.isFile()) throw invalid('Path is not a file')
       const ext = extname(fileName).toLowerCase()
@@ -1858,5 +1878,6 @@ export function install(rt) {
   rt.terminalEndpoint = terminalEndpoint
   rt.terminalDispose = terminalDispose
   rt.resolveWorkspaceRoot = resolveWorkspaceRoot
+  rt.resolveWorkspaceRoots = resolveWorkspaceRoots
   rt.isProtectedData = isProtectedData
 }

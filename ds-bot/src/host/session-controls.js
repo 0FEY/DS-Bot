@@ -91,15 +91,31 @@ async function resolveSafeSessionRoot(rt, ctx, sessionId) {
   return realRoot
 }
 
-async function listSafeWorkspaceFiles(rt, realRoot, query, signal) {
+async function resolveSafeSessionRoots(rt, ctx, sessionId) {
+  if (typeof rt.resolveWorkspaceRoots === 'function') {
+    const roots = await rt.resolveWorkspaceRoots(sessionId)
+    return Array.isArray(roots) ? roots : []
+  }
+  const single = await resolveSafeSessionRoot(rt, ctx, sessionId)
+  return single === null ? [] : [{ path: single, name: '', primary: true }]
+}
+
+async function listSafeWorkspaceFiles(rt, realRoot, query, signal, {
+  maxResults = LIST_FILES_MAX_RESULTS,
+  maxWalked = LIST_FILES_MAX_WALKED,
+  absolutePrefix = '',
+  matchPrefix = '',
+} = {}) {
   const needle = query.trim().toLowerCase().replaceAll('\\', '/')
   const wantDot = needle.startsWith('.') || needle.includes('/.')
   const matches = []
   const visitedDirs = new Set([realRoot])
   const queue = [{ dir: realRoot, relPrefix: '' }]
   let walked = 0
+  const normAbs = absolutePrefix ? absolutePrefix.split(sep).join('/').replace(/\/+$/, '') : ''
+  const normMatchPrefix = matchPrefix ? `${matchPrefix.toLowerCase().replace(/\/+$/, '')}/` : ''
 
-  while (queue.length > 0 && walked < LIST_FILES_MAX_WALKED && matches.length < LIST_FILES_MAX_RESULTS) {
+  while (queue.length > 0 && walked < maxWalked && matches.length < maxResults) {
     if (signal?.aborted) break
     const { dir, relPrefix } = queue.shift()
     let entries
@@ -110,7 +126,7 @@ async function listSafeWorkspaceFiles(rt, realRoot, query, signal) {
     }
     entries.sort((a, b) => a.name.localeCompare(b.name))
     for (let offset = 0; offset < entries.length; offset += LIST_FILES_BATCH_SIZE) {
-      if (signal?.aborted || walked >= LIST_FILES_MAX_WALKED || matches.length >= LIST_FILES_MAX_RESULTS) break
+      if (signal?.aborted || walked >= maxWalked || matches.length >= maxResults) break
       const batch = entries.slice(offset, offset + LIST_FILES_BATCH_SIZE)
       const resolvedBatch = await Promise.all(batch.map(async (entry) => {
         const name = entry.name
@@ -139,9 +155,14 @@ async function listSafeWorkspaceFiles(rt, realRoot, query, signal) {
         if (!item) continue
         walked += 1
         const relLower = item.rel.toLowerCase()
-        if (needle === '' || relLower.includes(needle)) {
-          matches.push({ path: item.rel, kind: item.isDir ? 'directory' : 'file' })
-          if (matches.length >= LIST_FILES_MAX_RESULTS) break
+        const fullOut = normAbs ? `${normAbs}/${item.rel}` : item.rel
+        const matched = needle === ''
+          || relLower.includes(needle)
+          || (normMatchPrefix !== '' && `${normMatchPrefix}${relLower}`.includes(needle))
+          || (normAbs !== '' && fullOut.toLowerCase().includes(needle))
+        if (matched) {
+          matches.push({ path: fullOut, kind: item.isDir ? 'directory' : 'file' })
+          if (matches.length >= maxResults) break
         }
         if (item.isDir && !visitedDirs.has(item.realEntry)) {
           visitedDirs.add(item.realEntry)
@@ -879,12 +900,18 @@ export function install(rt) {
     const liveAgent = classic ? serviceOf(ctx, 'agents')?.get?.(sessionId) : undefined
     const refs = liveAgent !== undefined ? serviceOf(ctx, 'fileReferences') : undefined
     let realRoot = null
+    let extraRoots = []
     try {
-      realRoot = classic
-        ? await resolveClassicSessionRoot(rt, ctx, sessionId, liveAgent, effectiveSignal)
-        : await resolveSafeSessionRoot(rt, ctx, sessionId)
+      if (classic) {
+        realRoot = await resolveClassicSessionRoot(rt, ctx, sessionId, liveAgent, effectiveSignal)
+      } else {
+        const roots = await resolveSafeSessionRoots(rt, ctx, sessionId)
+        realRoot = roots[0]?.path ?? null
+        extraRoots = roots.slice(1)
+      }
     } catch {
       realRoot = null
+      extraRoots = []
     }
 
     if (liveAgent !== undefined && typeof refs?.list === 'function') {
@@ -912,7 +939,28 @@ export function install(rt) {
 
     if (realRoot === null) return { files: [] }
     try {
-      const files = await listSafeWorkspaceFiles(rt, realRoot, query, effectiveSignal)
+      const rootCount = 1 + extraRoots.length
+      const perRootWalked = Math.max(500, Math.floor(LIST_FILES_MAX_WALKED / rootCount))
+      const perRootResults = extraRoots.length > 0
+        ? Math.max(16, Math.floor(LIST_FILES_MAX_RESULTS / rootCount))
+        : LIST_FILES_MAX_RESULTS
+      const primaryFiles = await listSafeWorkspaceFiles(rt, realRoot, query, effectiveSignal, {
+        maxResults: query.trim() === '' ? perRootResults : LIST_FILES_MAX_RESULTS,
+        maxWalked: perRootWalked,
+      })
+      if (extraRoots.length === 0) return { files: primaryFiles }
+      const files = [...primaryFiles]
+      for (const extra of extraRoots) {
+        const remaining = LIST_FILES_MAX_RESULTS - files.length
+        if (remaining <= 0 || effectiveSignal.aborted) break
+        const extraFiles = await listSafeWorkspaceFiles(rt, extra.path, query, effectiveSignal, {
+          maxResults: query.trim() === '' ? Math.min(perRootResults, remaining) : remaining,
+          maxWalked: perRootWalked,
+          absolutePrefix: extra.path,
+          matchPrefix: extra.name,
+        })
+        files.push(...extraFiles)
+      }
       return { files }
     } catch {
       return { files: [] }

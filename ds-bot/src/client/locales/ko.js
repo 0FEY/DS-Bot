@@ -1434,6 +1434,7 @@ export const KO = {
   'Change history': '변경 기록',
   'No changes yet': '아직 변경 내역 없음',
   'Load more': '더 불러오기',
+  'Load more ({count} remaining)': '더 불러오기 ({count}개 남음)',
   Undo: '실행 취소',
   Undone: '실행 취소됨',
   'Undo this change': '이 변경 실행 취소',

@@ -1498,6 +1498,7 @@ export const ZH = {
   'Change history': '更改记录',
   'No changes yet': '还没有更改',
   'Load more': '加载更多',
+  'Load more ({count} remaining)': '加载更多（剩余 {count} 项）',
   Undo: '撤销',
   Undone: '已撤销',
   'Undo this change': '撤销这条更改',

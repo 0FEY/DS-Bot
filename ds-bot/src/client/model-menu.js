@@ -353,20 +353,26 @@ export const Caret = () => h('svg', { className: 'bt-model-caret', width: 12, he
 
 // A menu that opens under its trigger, or above when the window has no room below. A
 // click outside, Escape, or scrolling the page or a trigger ancestor closes it.
-export function useAnchoredMenu(minWidth = 240, align = 'right') {
+export function useAnchoredMenu(minWidth = 240, align = 'right', onDismiss) {
   const [anchor, setAnchor] = useState(null)
   const [place, setPlace] = useState(null)
   const [shownPlace, leaving] = useLinger(place, MENU_EXIT_MS)
   const button = useRef(null)
   const menu = useRef(null)
+  const dismissRef = useRef(onDismiss)
+  dismissRef.current = onDismiss
   useLayoutEffect(() => registerPopupOwner(button, menu), [button, menu])
   const tick = useViewport(anchor !== null || Boolean(shownPlace))
   const close = () => { setAnchor(null); setPlace(null) }
+  const dismiss = (reason) => {
+    close()
+    dismissRef.current?.(reason)
+  }
   useEffect(() => {
     if (place === null) return undefined
     const onDown = (event) => {
       if (menu.current?.contains(event.target) || button.current?.contains(event.target)) return
-      close()
+      dismiss('outside')
     }
     const onKey = (event) => {
       stepMenuFocus(menu.current, event, button.current)
@@ -374,7 +380,7 @@ export function useAnchoredMenu(minWidth = 240, align = 'right') {
     const onScroll = ({ target }) => {
       if (target !== document && !(target instanceof Element)) return
       if (menu.current?.contains(target)) return
-      if (target === document || target === document.scrollingElement || target.contains(button.current)) close()
+      if (target === document || target === document.scrollingElement || target.contains(button.current)) dismiss('scroll')
     }
     window.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey, true)
@@ -385,7 +391,7 @@ export function useAnchoredMenu(minWidth = 240, align = 'right') {
       window.removeEventListener('scroll', onScroll, true)
     }
   }, [place])
-  useEscape(() => { close(); button.current?.focus() }, place !== null, { priority: ESCAPE_PRIORITY.MENU })
+  useEscape(() => { dismiss('escape'); button.current?.focus() }, place !== null, { priority: ESCAPE_PRIORITY.MENU })
   const open = () => setAnchor({})
   // Re-reads the trigger's rect whenever the visible viewport moves: the menu
   // tracks its anchor through the on-screen keyboard, not past it.

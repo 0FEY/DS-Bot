@@ -1482,7 +1482,7 @@ test('FileTree watches workspace changes, refreshes without losing expansion/sel
     tree = panel.render()
     assert.ok(calls.filter(([ep]) => ep === 'workspace-list').length > listsBeforeHello, 'SSE hello triggers tree catch-up refresh')
     assert.ok(calls.filter(([ep]) => ep === 'workspace-watch').length > watchesBeforeHello, 'unresumed SSE hello renews workspace watch')
-    assert.match(textOf(tree), /Showing first 500 entries/, 'truncated subfolder renders visible truncation notice')
+    assert.match(textOf(tree), /Load more/, 'truncated subfolder renders interactive Load more control')
 
     // Toggling "Show hidden" must NOT tear down or restart the OS watcher!
     const watchesBeforeHidden = calls.filter(([ep]) => ep === 'workspace-watch').length
@@ -3910,5 +3910,99 @@ test('FileTree switches between multiple workspace roots, reveals paths in extra
     assert.equal(listCount2, 2, 'updating group extraDirs on a rolled sessionId refreshes workspace roots')
   } finally {
     groupTerm.unmount()
+  }
+})
+
+test('FileTree paginates large folders with Load more and passes respectGitignore:false when Show hidden is enabled', async () => {
+  const calls = []
+  sandbox.__testCall = async (endpoint, body) => {
+    calls.push([endpoint, body])
+    if (endpoint === 'workspace-list') {
+      const offset = body?.offset ?? 0
+      if (offset === 0) {
+        return {
+          root: '/big',
+          rootName: 'big',
+          roots: [{ path: '/big', name: 'big', primary: true }],
+          path: '',
+          entries: [
+            { name: 'a.txt', path: 'a.txt', kind: 'file', size: 10 },
+            { name: 'b.txt', path: 'b.txt', kind: 'file', size: 10 },
+          ],
+          offset: 0,
+          total: 4,
+          truncated: true,
+        }
+      }
+      return {
+        root: '/big',
+        rootName: 'big',
+        roots: [{ path: '/big', name: 'big', primary: true }],
+        path: '',
+        entries: [
+          { name: 'c.txt', path: 'c.txt', kind: 'file', size: 10 },
+          { name: 'd.txt', path: 'd.txt', kind: 'file', size: 10 },
+        ],
+        offset,
+        total: 4,
+        truncated: false,
+      }
+    }
+    if (endpoint === 'workspace-search') {
+      return {
+        root: '/big',
+        searchId: null,
+        entries: [{ name: '.env', path: '.env', kind: 'file', size: 20 }],
+        done: true,
+        incomplete: false,
+        incompleteReasons: [],
+      }
+    }
+    if (endpoint === 'workspace-watch') return { watchId: 'w-big', root: '/big', recursive: true, mode: 'recursive' }
+    if (endpoint === 'workspace-unwatch') return { ok: true }
+    return {}
+  }
+
+  const team = {
+    feed: { on: () => () => {} },
+    actions: {},
+    useRoster: selector => selector({ bots: [], byId: {}, rooms: [], roomsById: {} }),
+  }
+  const view = mount(RightPanel, { sessionId: 's-big', panel: { tab: 'files', tabs: ['files'] }, team })
+  try {
+    view.render()
+    await tick()
+    let tree = view.render()
+    const loadMoreBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-ft-more')[0]
+    assert.ok(loadMoreBtn, 'truncated folder renders interactive Load more button')
+    assert.match(textOf(loadMoreBtn), /Load more \(2 remaining\)/)
+
+    loadMoreBtn.props.onClick()
+    await tick()
+    tree = view.render()
+    const listCalls = calls.filter(([ep]) => ep === 'workspace-list')
+    assert.equal(listCalls.at(-1)[1].offset, 2, 'Load more requests next page starting at current entry count')
+    const fileNames = all(tree, n => n.type === 'button' && n.props?.role === 'treeitem').map(n => textOf(n))
+    assert.equal(fileNames.some(txt => txt.includes('c.txt')), true)
+    assert.equal(fileNames.some(txt => txt.includes('d.txt')), true)
+    assert.equal(all(tree, n => n.type === 'button' && n.props?.className === 'dsb-ft-more').length, 0, 'Load more button disappears once all entries are loaded')
+
+    // Toggle Show hidden ON and search: workspace-search receives respectGitignore: false.
+    const hiddenBtn = all(tree, n => n.type === 'button' && textOf(n).includes('Show hidden'))[0]
+    assert.ok(hiddenBtn)
+    hiddenBtn.props.onClick()
+    await tick()
+    tree = view.render()
+    const searchInput = all(tree, n => n.type === 'input' && n.props?.type === 'search')[0]
+    searchInput.props.onChange({ target: { value: 'env' } })
+    view.render()
+    await new Promise(r => setTimeout(r, 200))
+    await tick()
+    const searchCall = calls.find(([ep, b]) => ep === 'workspace-search' && b?.query === 'env')
+    assert.ok(searchCall, 'search triggered after typing')
+    assert.equal(searchCall[1].includeHidden, true)
+    assert.equal(searchCall[1].respectGitignore, false, 'Show hidden disables gitignore filtering in search')
+  } finally {
+    view.unmount()
   }
 })

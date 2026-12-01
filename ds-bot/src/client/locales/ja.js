@@ -1414,6 +1414,7 @@ export const JA = {
   "Change history": "変更履歴",
   "No changes yet": "変更履歴はまだありません",
   "Load more": "さらに読み込む",
+  "Load more ({count} remaining)": "さらに読み込む（残り {count} 件）",
   "Undo": "元に戻す",
   "Undone": "元に戻しました",
   "Undo this change": "この変更を元に戻す",
