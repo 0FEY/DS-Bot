@@ -595,7 +595,7 @@ export function install(rt) {
           returnAddr: senderReturn,
           title: text,
           imOrigin,
-          ...(willSpawnPeerTask ? {} : { sessionId: targetChat }),
+          ...(willSpawnPeerTask ? { deferSessionBind: true } : { sessionId: targetChat }),
           priority: when === 'queue' ? 'background' : 'interactive',
           initialMessage: {
             dedupKey: request?.dedupKey ?? `call:${exchangeId}:request`,
@@ -661,9 +661,14 @@ export function install(rt) {
           rt.dropWork?.(created.workId)
           throw error
         }
-        if (spawnedTask?.sessionId) boundSessionId = spawnedTask.sessionId
-        else if (targetChat) rt.coordDb.rebindSession(created.workId, targetChat)
-        rt.coordDb.requeueInterruptedWork(created.workId, { reason: 'bot_handoff_bound' })
+        if (spawnedTask?.sessionId) {
+          boundSessionId = spawnedTask.sessionId
+          rt.coordDb.rebindSession(created.workId, boundSessionId, { enqueue: true, reason: 'bot_handoff_bound' })
+        } else if (targetChat) {
+          rt.coordDb.rebindSession(created.workId, targetChat, { enqueue: true, reason: 'bot_handoff_bound' })
+        } else {
+          rt.coordDb.requeueInterruptedWork(created.workId, { reason: 'bot_handoff_bound' })
+        }
       }
 
       try {
