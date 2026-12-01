@@ -2834,6 +2834,7 @@ var init_zh = __esm({
       "Hand-off paused": "派活已暂停",
       "Paused after {count} relays": "接力 {count} 次后已暂停",
       "Open in chat": "在聊天中查看",
+      "Dismiss all": "全部关闭",
       "Handled": "已处理",
       "Nothing waits for you": "没有等你处理的事",
       "No new replies": "没有新回复",
@@ -6472,6 +6473,7 @@ var init_ja = __esm({
       "Hand-off paused": "依頼を一時停止しました",
       "Paused after {count} relays": "{count} 回のリレー後に一時停止しました",
       "Open in chat": "チャットで表示",
+      "Dismiss all": "すべて閉じる",
       "Handled": "対応済み",
       "Nothing waits for you": "対応待ちはありません",
       "No new replies": "新しい返信はありません",
@@ -10416,6 +10418,7 @@ var init_ko = __esm({
       "Hand-off paused": "맡긴 작업이 일시 중지됨",
       "Paused after {count} relays": "{count}회 릴레이 후 일시 중지됨",
       "Open in chat": "채팅에서 보기",
+      "Dismiss all": "모두 닫기",
       "Handled": "처리됨",
       "Nothing waits for you": "확인할 항목이 없습니다",
       "No new replies": "새 답장이 없습니다",
@@ -14361,6 +14364,7 @@ var init_es = __esm({
       "Hand-off paused": "Encargo en pausa",
       "Paused after {count} relays": "En pausa tras {count} relevos",
       "Open in chat": "Ver en el chat",
+      "Dismiss all": "Descartar todo",
       "Handled": "Resuelto",
       "Nothing waits for you": "No hay nada pendiente",
       "No new replies": "No hay respuestas nuevas",
@@ -18262,6 +18266,7 @@ var init_fr = __esm({
       "Hand-off paused": "Travail confié en pause",
       "Paused after {count} relays": "En pause après {count} relais",
       "Open in chat": "Voir dans la discussion",
+      "Dismiss all": "Tout fermer",
       "Handled": "Traité",
       "Nothing waits for you": "Rien ne vous attend",
       "No new replies": "Aucune nouvelle réponse",
@@ -22206,6 +22211,7 @@ var init_de = __esm({
       "Hand-off paused": "Übergabe pausiert",
       "Paused after {count} relays": "Nach {count} Weitergaben pausiert",
       "Open in chat": "Im Chat ansehen",
+      "Dismiss all": "Alle schließen",
       "Handled": "Erledigt",
       "Nothing waits for you": "Nichts wartet auf dich",
       "No new replies": "Keine neuen Antworten",
@@ -31974,6 +31980,8 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     removeProvider: (provider) => after(call2("provider-remove", { provider })),
     // After a failed turn: the Bot answers the user's last unanswered message, which is never sent again.
     resume: (botId) => after(call2("resume", { botId })),
+    // Dismiss one blocked-Bot failure notice (`botId`, optional `at`) or a batch (`[{ botId, at }]`).
+    dismissBlocked: (botIdOrItems, at2) => after(call2("dismiss-blocked", Array.isArray(botIdOrItems) ? { items: botIdOrItems } : { botId: botIdOrItems, ...typeof at2 === "number" && Number.isFinite(at2) ? { at: at2 } : {} })),
     // Escape hatch when continuous context overflow prevents auto-switching.
     newPart: (botId, sessionId) => after(call2("new-part", { botId, ...sessionId ? { sessionId } : {} })),
     folders: () => call2("folders"),
@@ -55816,12 +55824,18 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
     inFlightRef.current = pending;
     return pending;
   };
+  const readOnly = Boolean(roster?.readOnly);
   const open = () => openItem(item, actions);
-  const compact2 = (label, onClick, disabled = false) => (0, import_react46.createElement)(
+  const compact2 = (label, onClick, disabled = false, secondary = null) => (0, import_react46.createElement)(
     "div",
     { className: "bt-ib-compact" },
     (0, import_react46.createElement)("span", { className: "bt-ib-compact-text" }, summary),
-    (0, import_react46.createElement)("button", { type: "button", className: "bt-send bt-ib-btn", disabled, onClick }, t(label))
+    secondary ? (0, import_react46.createElement)(
+      "span",
+      { className: "bt-ib-actions" },
+      (0, import_react46.createElement)("button", { type: "button", className: "bt-soft bt-ib-btn", disabled: secondary.disabled ?? disabled, onClick: secondary.onClick }, t(secondary.label)),
+      (0, import_react46.createElement)("button", { type: "button", className: "bt-send bt-ib-btn", disabled, onClick }, t(label))
+    ) : (0, import_react46.createElement)("button", { type: "button", className: "bt-send bt-ib-btn", disabled, onClick }, t(label))
   );
   const guardedActions = {
     ...actions,
@@ -55883,10 +55897,25 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
       return work ? (0, import_react46.createElement)(WorkPauseCard, { work, roster, actions, inline: true }) : compact2("Open in chat", open);
     }
     case "room-paused":
-      return compact2("Continue", () => void run2(() => actions.resumeRoomPause(item.roomId)), busy);
+      return compact2("Continue", () => {
+        if (!readOnly) void run2(() => actions.resumeRoomPause(item.roomId));
+      }, busy || readOnly);
     // The chat's own failure card holds every fix (a key, a sign-in, another model).
     case "blocked":
-      return compact2("Retry", () => void run2(() => actions.resume(item.botId)), busy);
+      return compact2(
+        "Retry",
+        () => {
+          if (!readOnly) void run2(() => actions.resume(item.botId));
+        },
+        busy || readOnly,
+        typeof actions.dismissBlocked === "function" ? {
+          label: "Dismiss",
+          disabled: busy || readOnly,
+          onClick: () => {
+            if (!readOnly) void run2(() => actions.dismissBlocked(item.botId, item.at));
+          }
+        } : null
+      );
     case "learning": {
       const proposal = (roster.learning?.[item.botId] ?? []).find((entry) => entry.id === item.ref);
       return proposal ? (0, import_react46.createElement)(ProposalCard, { proposal, actions, onFailure: () => {
@@ -55993,8 +56022,11 @@ function Empty({ text }) {
 function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, useComputer, useSessionStatus, useBotCompletions, useBrowserHolds, useBrowserTabs, useBrowserPages }) {
   const [tab, setTab] = (0, import_react46.useState)("wait");
   const [who, setWho] = (0, import_react46.useState)("all");
+  const [dismissingAll, setDismissingAll] = (0, import_react46.useState)(false);
+  const dismissingAllRef = (0, import_react46.useRef)(false);
   const paneRef = (0, import_react46.useRef)(null);
   const refs = (0, import_react46.useRef)(/* @__PURE__ */ new Map());
+  const readOnly = Boolean(roster?.readOnly);
   (0, import_react46.useEffect)(() => {
     const opener2 = typeof document !== "undefined" ? document.activeElement : null;
     paneRef.current?.focus?.({ preventScroll: true });
@@ -56072,6 +56104,15 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
     target?.scrollIntoView?.({ block: "nearest" });
   };
   const count = items.length;
+  const dismissAllBlocked = (targets) => {
+    if (readOnly || dismissingAllRef.current || targets.length === 0 || typeof actions.dismissBlocked !== "function") return;
+    dismissingAllRef.current = true;
+    setDismissingAll(true);
+    void Promise.resolve().then(() => actions.dismissBlocked(targets.map((item) => ({ botId: item.botId, at: item.at })))).catch((error) => actions.reportError?.(error, "inbox")).finally(() => {
+      dismissingAllRef.current = false;
+      setDismissingAll(false);
+    });
+  };
   return (0, import_react46.createElement)(
     "div",
     { className: "bt-pane bt-ib-pane", style: { left: paneLeft } },
@@ -56144,16 +56185,29 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
         { className: "bt-ib-scroll" },
         tab === "wait" ? shown.length === 0 ? (0, import_react46.createElement)(Empty, { text: t("Nothing waits for you") }) : sections.map(({ group, title, rows: rows2 }) => {
           const left = rows2.filter((item) => !gone.has(item.id)).length;
+          const dismissible = group === "fix" ? rows2.filter((item) => !gone.has(item.id) && item.kind === "blocked") : NONE3;
+          const showDismissAll = dismissible.length >= 2 && typeof actions.dismissBlocked === "function";
+          const heading = (0, import_react46.createElement)(
+            "h3",
+            null,
+            (0, import_react46.createElement)("span", { className: "bt-ib-dot", "data-group": group, "aria-hidden": true }),
+            t(title),
+            left > 0 ? (0, import_react46.createElement)("span", { className: "bt-ib-sec-n" }, String(left)) : null
+          );
           return (0, import_react46.createElement)(
             "section",
             { key: group, className: "bt-ib-sec" },
-            (0, import_react46.createElement)(
-              "h3",
-              null,
-              (0, import_react46.createElement)("span", { className: "bt-ib-dot", "data-group": group, "aria-hidden": true }),
-              t(title),
-              left > 0 ? (0, import_react46.createElement)("span", { className: "bt-ib-sec-n" }, String(left)) : null
-            ),
+            showDismissAll ? (0, import_react46.createElement)(
+              "div",
+              { className: "bt-ib-sec-head" },
+              heading,
+              (0, import_react46.createElement)("button", {
+                type: "button",
+                className: "bt-ib-sec-act",
+                disabled: dismissingAll || readOnly,
+                onClick: () => dismissAllBlocked(dismissible)
+              }, t("Dismiss all"))
+            ) : heading,
             (0, import_react46.createElement)("div", { className: "bt-ib-list" }, rows2.map((item) => (0, import_react46.createElement)(TriageCard, {
               key: item.id,
               item,
@@ -56230,11 +56284,15 @@ var INBOX_CSS = `
 .bt-ib-pill{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;border:0;border-radius:999px;background:transparent;color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background-color .12s ease,color .12s ease}
 .bt-ib-pill:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .bt-ib-pill[aria-pressed=true]{background:var(--bt-active);color:var(--bt-ink)}
-.bt-ib-pill:focus-visible,.bt-ib-row:focus-visible,.bt-ib-link:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.bt-ib-pill:focus-visible,.bt-ib-row:focus-visible,.bt-ib-link:focus-visible,.bt-ib-sec-act:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
 .bt-ib-scroll{flex:1;min-height:0;overflow-y:auto;padding:20px 28px 40px;display:flex;flex-direction:column;gap:24px;box-sizing:border-box}
 .bt-ib-scroll>*{width:100%;max-width:680px;margin:0 auto;box-sizing:border-box}
 .bt-ib-sec{display:flex;flex-direction:column;gap:10px}
+.bt-ib-sec-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .bt-ib-sec h3{display:flex;align-items:center;gap:7px;margin:0;padding:0 2px;font-size:12px;line-height:16px;font-weight:600;color:var(--bt-ink-2)}
+.bt-ib-sec-act{flex:none;display:inline-flex;align-items:center;height:28px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background-color .12s ease,color .12s ease}
+.bt-ib-sec-act:hover:not(:disabled){background:var(--bt-hover);color:var(--bt-ink)}
+.bt-ib-sec-act:disabled{opacity:.45;cursor:default}
 .bt-ib-dot{width:6px;height:6px;border-radius:50%;corner-shape:round;flex:none;background:var(--bt-ink-3)}
 .bt-ib-dot[data-group=decide]{background:var(--bt-star)}
 .bt-ib-dot[data-group=fix]{background:var(--bt-danger)}
@@ -56262,9 +56320,10 @@ var INBOX_CSS = `
 .bt-ib-page .bt-ib-detail .bt-q-inline,.bt-ib-page .bt-ib-detail .bt-q-inline:has(>.dv-view-bare){margin:0;max-width:none;width:100%;order:0}
 .bt-ib-page .bt-ib-detail .bt-q,.bt-ib-page .bt-ib-detail .bt-q-inline .bt-q,.bt-ib-page .bt-ib-detail .bt-mw-card,.bt-ib-page .bt-ib-detail .bt-q-inline .dv-view,.bt-ib-page .bt-ib-detail .bt-q-inline .dv-q,.bt-ib-page .bt-ib-detail .dv-view,.bt-ib-page .bt-ib-detail .dv-q{margin:0;max-width:none;width:100%;order:0;padding:0;border:0;border-radius:0;background:none;box-shadow:none;animation:none}
 .bt-ib-page .bt-ib-detail .bt-q-submit,.bt-ib-page .bt-ib-detail .dv-q-submit{animation:none}
-.bt-ib-compact{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.bt-ib-compact{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
 .bt-ib-compact-text{min-width:0;font-size:14px;line-height:20px;font-weight:500;color:var(--bt-ink)}
-.bt-ib-btn{flex:none;height:30px;padding:0 14px;font-size:13px;font-weight:500}
+.bt-ib-actions{flex:none;display:inline-flex;align-items:center;gap:8px}
+.bt-ib-compact .bt-ib-btn{flex:none;height:30px;padding:0 14px;font-size:13px;font-weight:500}
 .bt-ib-gone-summary{padding:10px 16px 12px;font-size:13px;line-height:18px;color:var(--bt-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-ib-replies{display:flex;flex-direction:column;gap:4px}
 .bt-ib-reply-row{width:100%;display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:10px;background:transparent;border:0;color:inherit;font:inherit;text-align:left;cursor:pointer;transition:background-color .12s ease}
@@ -56279,7 +56338,7 @@ var INBOX_CSS = `
 .bt-ib-empty{display:flex;flex-direction:column;align-items:center;gap:12px;margin-top:108px!important;text-align:center}
 .bt-ib-empty-mark{width:48px;height:48px;border-radius:50%;corner-shape:round;display:inline-flex;align-items:center;justify-content:center;background:var(--bt-hover);color:var(--bt-ink-3)}
 .bt-ib-empty-text{font-size:14px;line-height:20px;font-weight:500;color:var(--bt-ink-2)}
-@media (prefers-reduced-motion:reduce){.bt-ib-pill,.bt-ib-row,.bt-ib-reply-row,.bt-ib-link,.bt-ib-go{transition:none}}
+@media (prefers-reduced-motion:reduce){.bt-ib-pill,.bt-ib-row,.bt-ib-reply-row,.bt-ib-link,.bt-ib-sec-act,.bt-ib-go{transition:none}}
 `;
 
 // src/client/sidebar.js

@@ -922,6 +922,30 @@ export function install(rt) {
     void rt.save().catch(() => {})
   }
 
+  // User-initiated dismissal of one or more `bot.blocked` failure notices from Inbox.
+  // When `at` is provided, a newer failure (`bot.blocked.at > at`) is never swallowed.
+  async function dismissBlocked(input) {
+    if (rt.readOnly?.() !== undefined) return { dismissed: [] }
+    const list = Array.isArray(input) ? input : [input]
+    const dismissed = []
+    const seen = new Set()
+    for (const entry of list) {
+      const botId = typeof entry === 'string' ? entry.trim() : typeof entry?.botId === 'string' ? entry.botId.trim() : ''
+      if (botId === '' || seen.has(botId)) continue
+      seen.add(botId)
+      const bot = rt.botOf(botId)
+      if (bot?.blocked == null) continue
+      const at = typeof entry === 'object' && entry !== null && typeof entry.at === 'number' && Number.isFinite(entry.at)
+        ? entry.at
+        : undefined
+      if (at !== undefined && Number.isFinite(bot.blocked.at) && bot.blocked.at > at) continue
+      delete bot.blocked
+      dismissed.push(botId)
+    }
+    if (dismissed.length > 0) await rt.save()
+    return { dismissed }
+  }
+
   function unblockBots({ ref, signedIn = false, keyed } = {}) {
     if (rt.readOnly?.() !== undefined) return
     let refs
@@ -2072,5 +2096,5 @@ export function install(rt) {
 
   const callSeq = (sessionId, callId) => live.get(sessionId)?.calls?.get(callId)?.seq
 
-  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, stopSubagents, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
+  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, forgetSessionTurn, unblockBots, dismissBlocked, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, stopSubagents, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
 }

@@ -11,7 +11,7 @@ export const BROWSER_ALLOWED = new Set([
   // Chat, group chat, attachments, cards, and safe pending-request cancellations
   'chat', 'room-chat', 'send', 'stage-image', 'stage-file', 'image', 'markdown-image',
   'file-text', 'file-download', 'stop-chat', 'stop-room-work',
-  'answer-question', 'dismiss-question', 'view-reply', 'dismiss-view',
+  'answer-question', 'dismiss-question', 'view-reply', 'dismiss-view', 'dismiss-blocked',
   'approval-answer', 'btw-delete', 'secret-cancel', 'connector-request-cancel',
   'resume-work', 'cancel-work', 'resume-room-pause',
   // Bot background tasks

@@ -147,10 +147,15 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
     inFlightRef.current = pending
     return pending
   }
+  const readOnly = Boolean(roster?.readOnly)
   const open = () => openItem(item, actions)
-  const compact = (label, onClick, disabled = false) => h('div', { className: 'bt-ib-compact' },
+  const compact = (label, onClick, disabled = false, secondary = null) => h('div', { className: 'bt-ib-compact' },
     h('span', { className: 'bt-ib-compact-text' }, summary),
-    h('button', { type: 'button', className: 'bt-send bt-ib-btn', disabled, onClick }, t(label)))
+    secondary
+      ? h('span', { className: 'bt-ib-actions' },
+          h('button', { type: 'button', className: 'bt-soft bt-ib-btn', disabled: secondary.disabled ?? disabled, onClick: secondary.onClick }, t(secondary.label)),
+          h('button', { type: 'button', className: 'bt-send bt-ib-btn', disabled, onClick }, t(label)))
+      : h('button', { type: 'button', className: 'bt-send bt-ib-btn', disabled, onClick }, t(label)))
   // Guard synchronous double-clicks on approval buttons (returning the in-flight promise
   // so ApprovalCard keeps its disabled state until settled) and ensure browser/computer
   // takeover dismisses the inbox pane (z 44) before revealing the right panel (z 40).
@@ -218,10 +223,21 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
       return work ? h(WorkPauseCard, { work, roster, actions, inline: true }) : compact('Open in chat', open)
     }
     case 'room-paused':
-      return compact('Continue', () => void run(() => actions.resumeRoomPause(item.roomId)), busy)
+      return compact('Continue', () => { if (!readOnly) void run(() => actions.resumeRoomPause(item.roomId)) }, busy || readOnly)
     // The chat's own failure card holds every fix (a key, a sign-in, another model).
     case 'blocked':
-      return compact('Retry', () => void run(() => actions.resume(item.botId)), busy)
+      return compact(
+        'Retry',
+        () => { if (!readOnly) void run(() => actions.resume(item.botId)) },
+        busy || readOnly,
+        typeof actions.dismissBlocked === 'function'
+          ? {
+              label: 'Dismiss',
+              disabled: busy || readOnly,
+              onClick: () => { if (!readOnly) void run(() => actions.dismissBlocked(item.botId, item.at)) },
+            }
+          : null,
+      )
     case 'learning': {
       const proposal = (roster.learning?.[item.botId] ?? []).find(entry => entry.id === item.ref)
       return proposal ? h(ProposalCard, { proposal, actions, onFailure: () => {}, onResolved: () => {} }) : compact('Open in chat', open)
@@ -323,8 +339,11 @@ function Empty({ text }) {
 export function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, useComputer, useSessionStatus, useBotCompletions, useBrowserHolds, useBrowserTabs, useBrowserPages }) {
   const [tab, setTab] = useState('wait')
   const [who, setWho] = useState('all')
+  const [dismissingAll, setDismissingAll] = useState(false)
+  const dismissingAllRef = useRef(false)
   const paneRef = useRef(null)
   const refs = useRef(new Map())
+  const readOnly = Boolean(roster?.readOnly)
 
   useEffect(() => {
     const opener = typeof document !== 'undefined' ? document.activeElement : null
@@ -416,6 +435,15 @@ export function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWo
   }
 
   const count = items.length
+  const dismissAllBlocked = (targets) => {
+    if (readOnly || dismissingAllRef.current || targets.length === 0 || typeof actions.dismissBlocked !== 'function') return
+    dismissingAllRef.current = true
+    setDismissingAll(true)
+    void Promise.resolve()
+      .then(() => actions.dismissBlocked(targets.map(item => ({ botId: item.botId, at: item.at }))))
+      .catch(error => actions.reportError?.(error, 'inbox'))
+      .finally(() => { dismissingAllRef.current = false; setDismissingAll(false) })
+  }
 
   return h('div', { className: 'bt-pane bt-ib-pane', style: { left: paneLeft } },
     h(OptionKeyGuard),
@@ -455,11 +483,23 @@ export function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWo
               ? h(Empty, { text: t('Nothing waits for you') })
               : sections.map(({ group, title, rows }) => {
                   const left = rows.filter(item => !gone.has(item.id)).length
+                  const dismissible = group === 'fix' ? rows.filter(item => !gone.has(item.id) && item.kind === 'blocked') : NONE
+                  const showDismissAll = dismissible.length >= 2 && typeof actions.dismissBlocked === 'function'
+                  const heading = h('h3', null,
+                    h('span', { className: 'bt-ib-dot', 'data-group': group, 'aria-hidden': true }),
+                    t(title),
+                    left > 0 ? h('span', { className: 'bt-ib-sec-n' }, String(left)) : null)
                   return h('section', { key: group, className: 'bt-ib-sec' },
-                    h('h3', null,
-                      h('span', { className: 'bt-ib-dot', 'data-group': group, 'aria-hidden': true }),
-                      t(title),
-                      left > 0 ? h('span', { className: 'bt-ib-sec-n' }, String(left)) : null),
+                    showDismissAll
+                      ? h('div', { className: 'bt-ib-sec-head' },
+                          heading,
+                          h('button', {
+                            type: 'button',
+                            className: 'bt-ib-sec-act',
+                            disabled: dismissingAll || readOnly,
+                            onClick: () => dismissAllBlocked(dismissible),
+                          }, t('Dismiss all')))
+                      : heading,
                     h('div', { className: 'bt-ib-list' }, rows.map(item => h(TriageCard, {
                       key: item.id, item, gone: gone.has(item.id), roster, actions, hooks,
                       itemRef: (node) => { if (node) refs.current.set(item.id, node); else refs.current.delete(item.id) },
@@ -509,11 +549,15 @@ export const INBOX_CSS = `
 .bt-ib-pill{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;border:0;border-radius:999px;background:transparent;color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background-color .12s ease,color .12s ease}
 .bt-ib-pill:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .bt-ib-pill[aria-pressed=true]{background:var(--bt-active);color:var(--bt-ink)}
-.bt-ib-pill:focus-visible,.bt-ib-row:focus-visible,.bt-ib-link:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.bt-ib-pill:focus-visible,.bt-ib-row:focus-visible,.bt-ib-link:focus-visible,.bt-ib-sec-act:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
 .bt-ib-scroll{flex:1;min-height:0;overflow-y:auto;padding:20px 28px 40px;display:flex;flex-direction:column;gap:24px;box-sizing:border-box}
 .bt-ib-scroll>*{width:100%;max-width:680px;margin:0 auto;box-sizing:border-box}
 .bt-ib-sec{display:flex;flex-direction:column;gap:10px}
+.bt-ib-sec-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .bt-ib-sec h3{display:flex;align-items:center;gap:7px;margin:0;padding:0 2px;font-size:12px;line-height:16px;font-weight:600;color:var(--bt-ink-2)}
+.bt-ib-sec-act{flex:none;display:inline-flex;align-items:center;height:28px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background-color .12s ease,color .12s ease}
+.bt-ib-sec-act:hover:not(:disabled){background:var(--bt-hover);color:var(--bt-ink)}
+.bt-ib-sec-act:disabled{opacity:.45;cursor:default}
 .bt-ib-dot{width:6px;height:6px;border-radius:50%;corner-shape:round;flex:none;background:var(--bt-ink-3)}
 .bt-ib-dot[data-group=decide]{background:var(--bt-star)}
 .bt-ib-dot[data-group=fix]{background:var(--bt-danger)}
@@ -541,9 +585,10 @@ export const INBOX_CSS = `
 .bt-ib-page .bt-ib-detail .bt-q-inline,.bt-ib-page .bt-ib-detail .bt-q-inline:has(>.dv-view-bare){margin:0;max-width:none;width:100%;order:0}
 .bt-ib-page .bt-ib-detail .bt-q,.bt-ib-page .bt-ib-detail .bt-q-inline .bt-q,.bt-ib-page .bt-ib-detail .bt-mw-card,.bt-ib-page .bt-ib-detail .bt-q-inline .dv-view,.bt-ib-page .bt-ib-detail .bt-q-inline .dv-q,.bt-ib-page .bt-ib-detail .dv-view,.bt-ib-page .bt-ib-detail .dv-q{margin:0;max-width:none;width:100%;order:0;padding:0;border:0;border-radius:0;background:none;box-shadow:none;animation:none}
 .bt-ib-page .bt-ib-detail .bt-q-submit,.bt-ib-page .bt-ib-detail .dv-q-submit{animation:none}
-.bt-ib-compact{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.bt-ib-compact{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
 .bt-ib-compact-text{min-width:0;font-size:14px;line-height:20px;font-weight:500;color:var(--bt-ink)}
-.bt-ib-btn{flex:none;height:30px;padding:0 14px;font-size:13px;font-weight:500}
+.bt-ib-actions{flex:none;display:inline-flex;align-items:center;gap:8px}
+.bt-ib-compact .bt-ib-btn{flex:none;height:30px;padding:0 14px;font-size:13px;font-weight:500}
 .bt-ib-gone-summary{padding:10px 16px 12px;font-size:13px;line-height:18px;color:var(--bt-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-ib-replies{display:flex;flex-direction:column;gap:4px}
 .bt-ib-reply-row{width:100%;display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:10px;background:transparent;border:0;color:inherit;font:inherit;text-align:left;cursor:pointer;transition:background-color .12s ease}
@@ -558,5 +603,5 @@ export const INBOX_CSS = `
 .bt-ib-empty{display:flex;flex-direction:column;align-items:center;gap:12px;margin-top:108px!important;text-align:center}
 .bt-ib-empty-mark{width:48px;height:48px;border-radius:50%;corner-shape:round;display:inline-flex;align-items:center;justify-content:center;background:var(--bt-hover);color:var(--bt-ink-3)}
 .bt-ib-empty-text{font-size:14px;line-height:20px;font-weight:500;color:var(--bt-ink-2)}
-@media (prefers-reduced-motion:reduce){.bt-ib-pill,.bt-ib-row,.bt-ib-reply-row,.bt-ib-link,.bt-ib-go{transition:none}}
+@media (prefers-reduced-motion:reduce){.bt-ib-pill,.bt-ib-row,.bt-ib-reply-row,.bt-ib-link,.bt-ib-sec-act,.bt-ib-go{transition:none}}
 `

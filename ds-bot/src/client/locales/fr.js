@@ -2998,6 +2998,7 @@ export const FR = {
   "Hand-off paused": "Travail confié en pause",
   "Paused after {count} relays": "En pause après {count} relais",
   "Open in chat": "Voir dans la discussion",
+  "Dismiss all": "Tout fermer",
   "Handled": "Traité",
   "Nothing waits for you": "Rien ne vous attend",
   "No new replies": "Aucune nouvelle réponse",

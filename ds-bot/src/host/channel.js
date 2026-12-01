@@ -914,6 +914,17 @@ export function install(rt) {
           await rt.resumeBot(bot)
           return ok(true)
         }
+        // Dismiss one or more blocked-Bot failure notices from Inbox without retrying.
+        case 'dismiss-blocked': {
+          await rt.load()
+          const targets = Array.isArray(body.items)
+            ? body.items.slice(0, 200)
+            : typeof body.botId === 'string' && body.botId.trim() !== ''
+              ? [{ botId: body.botId.trim(), ...(typeof body.at === 'number' && Number.isFinite(body.at) ? { at: body.at } : {}) }]
+              : null
+          if (targets === null) return fail('Choose a Bot first', 'bot/invalid')
+          return ok(await rt.dismissBlocked(targets))
+        }
         // Recovery escape hatch when continuous context overflow prevents auto-switching.
         case 'new-part': {
           await rt.load()

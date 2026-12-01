@@ -3032,6 +3032,7 @@ export const ES = {
   "Hand-off paused": "Encargo en pausa",
   "Paused after {count} relays": "En pausa tras {count} relevos",
   "Open in chat": "Ver en el chat",
+  "Dismiss all": "Descartar todo",
   "Handled": "Resuelto",
   "Nothing waits for you": "No hay nada pendiente",
   "No new replies": "No hay respuestas nuevas",

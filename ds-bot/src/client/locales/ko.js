@@ -3032,6 +3032,7 @@ export const KO = {
   "Hand-off paused": "맡긴 작업이 일시 중지됨",
   "Paused after {count} relays": "{count}회 릴레이 후 일시 중지됨",
   "Open in chat": "채팅에서 보기",
+  "Dismiss all": "모두 닫기",
   "Handled": "처리됨",
   "Nothing waits for you": "확인할 항목이 없습니다",
   "No new replies": "새 답장이 없습니다",

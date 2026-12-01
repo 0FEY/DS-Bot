@@ -2998,6 +2998,7 @@ export const JA = {
   "Hand-off paused": "依頼を一時停止しました",
   "Paused after {count} relays": "{count} 回のリレー後に一時停止しました",
   "Open in chat": "チャットで表示",
+  "Dismiss all": "すべて閉じる",
   "Handled": "対応済み",
   "Nothing waits for you": "対応待ちはありません",
   "No new replies": "新しい返信はありません",

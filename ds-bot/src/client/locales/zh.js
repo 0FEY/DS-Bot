@@ -2779,6 +2779,7 @@ export const ZH = {
   "Hand-off paused": "派活已暂停",
   "Paused after {count} relays": "接力 {count} 次后已暂停",
   "Open in chat": "在聊天中查看",
+  "Dismiss all": "全部关闭",
   "Handled": "已处理",
   "Nothing waits for you": "没有等你处理的事",
   "No new replies": "没有新回复",

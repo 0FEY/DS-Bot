@@ -592,3 +592,105 @@ test('New replies falls back to sessions preview and timestamp for unread groups
   assert.match(textOf(rows[0]), /Group finished deploying/)
   assert.match(textOf(rows[1]), /Chief/)
 })
+
+test('dismissing a blocked item clears it from Inbox, updates the badge, and batch Dismiss all appears for 2+ blocked items', async (t) => {
+  const { draw, rt, roster, refresh } = await openPage(t)
+  let tree = draw()
+  const blockedRow = rowOf(tree, 'blocked:coder')
+  assert.ok(button(blockedRow, 'Dismiss'), 'blocked card renders a Dismiss button')
+  assert.ok(button(blockedRow, 'Retry'), 'blocked card keeps its Retry button')
+  assert.equal(button(tree, 'Dismiss all'), undefined, 'Dismiss all stays hidden for a single blocked item')
+
+  // Clicking Dismiss clears blocked:coder immediately in host & client roster.
+  button(blockedRow, 'Dismiss').props.onClick()
+  for (let tries = 0; roster.getSnapshot().inbox.items.some(item => item.id === 'blocked:coder'); tries += 1) {
+    assert.ok(tries < 200, 'the client roster settled the dismissed blocked item')
+    await sleep(10)
+  }
+  assert.equal(rt.state.bots.coder.blocked, undefined)
+  assert.equal(roster.getSnapshot().inbox.count, 8)
+  tree = draw()
+  tree = draw()
+  assert.equal(rowOf(tree, 'blocked:coder')?.props['data-gone'], true)
+  assert.match(textOf(rowOf(tree, 'blocked:coder')), /Handled/)
+
+  // When 2+ Bots are blocked, Dismiss all appears in the Needs a fix header and clears only blocked items.
+  rt.state.bots.coder.blocked = { code: 'LOCAL_AGENT_ERROR', provider: 'codex', at: 110 }
+  rt.state.bots.writer.blocked = { code: 'QUOTA', status: 402, provider: 'deepseek', at: 120 }
+  await rt.save()
+  await refresh()
+  tree = draw()
+  const sections = all(tree, node => hasClass(node, 'bt-ib-sec'))
+  assert.deepEqual(sections.map(section => textOf(all(section, node => node.type === 'h3')[0])), ['Your call6', 'Needs a fix4'])
+  const dismissAllBtn = button(tree, 'Dismiss all')
+  assert.ok(dismissAllBtn, 'Dismiss all renders when 2+ blocked items are visible')
+
+  dismissAllBtn.props.onClick()
+  for (let tries = 0; roster.getSnapshot().inbox.items.some(item => item.kind === 'blocked'); tries += 1) {
+    assert.ok(tries < 200, 'Dismiss all cleared all blocked items')
+    await sleep(10)
+  }
+  const remaining = roster.getSnapshot().inbox.items.map(item => item.id)
+  assert.equal(remaining.includes('blocked:coder'), false)
+  assert.equal(remaining.includes('blocked:writer'), false)
+  assert.equal(remaining.includes('room-paused:desk'), true, 'Dismiss all leaves room-paused untouched')
+  assert.equal(remaining.includes('paused:work-1'), true, 'Dismiss all leaves paused work untouched')
+})
+
+test('read-only windows disable blocked Dismiss, Retry, Continue, and Dismiss all actions', async (t) => {
+  const restore = withDom()
+  const { harness, InboxPane } = await load()
+  t.after(() => { harness.unmount(); restore() })
+  const called = []
+  const roster = {
+    readOnly: 'Opened in another window',
+    bots: [
+      { id: 'chief', name: 'Chief', sessionId: 'chief', createdAt: 1 },
+      { id: 'coder', name: 'Coder', sessionId: 'coder', createdAt: 2 },
+    ],
+    rooms: [{ id: 'desk', name: 'Desk', sessionId: 'desk', members: ['chief'] }],
+    byId: {
+      chief: { id: 'chief', name: 'Chief', sessionId: 'chief', createdAt: 1 },
+      coder: { id: 'coder', name: 'Coder', sessionId: 'coder', createdAt: 2 },
+    },
+    roomsById: { desk: { id: 'desk', name: 'Desk', sessionId: 'desk', members: ['chief'] } },
+    inbox: {
+      count: 3,
+      counts: { decide: 0, fix: 3, suggest: 0 },
+      items: [
+        { id: 'room-paused:desk', kind: 'room-paused', group: 'fix', ref: 'desk', at: 10, roomId: 'desk', count: 40, limit: 40 },
+        { id: 'blocked:chief', kind: 'blocked', group: 'fix', ref: 'chief', at: 20, botId: 'chief', sessionId: 'chief', text: 'QUOTA' },
+        { id: 'blocked:coder', kind: 'blocked', group: 'fix', ref: 'coder', at: 30, botId: 'coder', sessionId: 'coder', text: 'LOCAL_AGENT_ERROR' },
+      ],
+    },
+  }
+  const actions = {
+    closeInbox: () => {},
+    openSession: () => {},
+    resume: id => called.push(`resume:${id}`),
+    dismissBlocked: arg => called.push(['dismiss', arg]),
+    resumeRoomPause: id => called.push(`room:${id}`),
+    reportError: (err) => { throw err },
+  }
+  const tree = harness.render(harness.React.createElement(InboxPane, {
+    paneLeft: 280, roster, actions,
+    useWork: pick => pick({ approvals: [], paused: [] }),
+    useComputer: pick => pick({ asks: {}, holds: {} }),
+    useBrowserHolds: pick => pick({}),
+    useSessionStatus: pick => pick(new Map()),
+    useBotCompletions: pick => pick({}),
+  }))
+  const dismissBtn = button(rowOf(tree, 'blocked:chief'), 'Dismiss')
+  const retryBtn = button(rowOf(tree, 'blocked:chief'), 'Retry')
+  const continueBtn = button(rowOf(tree, 'room-paused:desk'), 'Continue')
+  const dismissAllBtn = button(tree, 'Dismiss all')
+  assert.equal(dismissBtn.props.disabled, true)
+  assert.equal(retryBtn.props.disabled, true)
+  assert.equal(continueBtn.props.disabled, true)
+  assert.equal(dismissAllBtn.props.disabled, true)
+  dismissBtn.props.onClick()
+  retryBtn.props.onClick()
+  continueBtn.props.onClick()
+  dismissAllBtn.props.onClick()
+  assert.deepEqual(called, [])
+})
