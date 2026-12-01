@@ -139,7 +139,10 @@ function makePartsHarness({ local = true, context = { used: 220_000, size: 262_0
     config: {},
     state: { bots: { b1: bot }, rooms: {}, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
     warn: (...args) => warnings.push(format(...args)),
-    async save() {
+    async save({ stage, commit } = {}) {
+      const revert = stage?.()
+      revert?.()
+      commit?.()
       if (bot.sessionId) rt.chatOwners.set(bot.sessionId, bot.id)
     },
     async load() {},
