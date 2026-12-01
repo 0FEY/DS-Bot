@@ -333,6 +333,17 @@ test('an oversized Telegram heading keeps legacy chunks with its inline code int
   ])
 })
 
+test('Markdown emphasis leaves Telegram link destinations intact', () => {
+  const module = 'https://example.invalid/pkg/__init__.py'
+  const pattern = 'https://example.invalid/*cache*/~~old~~/_key_'
+  const body = '**Open** [**Module**](' + module + ') then *compare* [pattern](' + pattern + ') with `read_file`.'
+  assert.deepEqual(chunkTelegram(body), [{
+    html: '<b>Open</b> <a href="' + module + '"><b>Module</b></a> then <i>compare</i> <a href="' + pattern + '">pattern</a> with <code>read_file</code>.',
+    text: 'Open Module (' + module + ') then compare pattern (' + pattern + ') with read_file.',
+  }])
+  assert.equal(toPlain('[' + module + '](' + module + ')'), module)
+})
+
 test('Markdown becomes plain text', () => {
   assert.equal(toPlain('**bold** `code` [site](https://a.b)'), 'bold code site (https://a.b)')
   assert.equal(toPlain('```\nlet x = 1\n```'), 'let x = 1')

@@ -15,7 +15,24 @@ function withCodeSpans(line, renderCode, renderInline) {
   return renderInline(kept).replace(/\u0000(\d+)\u0000/g, (_all, index) => spans[Number(index)])
 }
 
+// Keep link destinations out of the emphasis matches without changing their labels.
+function withLinkDestinations(render) {
+  const destinations = []
+  const keep = value => {
+    destinations.push(value)
+    return `\x00link${destinations.length - 1}\x00`
+  }
+  return render(keep).replace(/\u0000link(\d+)\u0000/g, (token, index) => destinations[Number(index)] ?? token)
+}
+
 function inlineHtml(line) {
+  return withLinkDestinations(keep => renderInlineHtml(line.replace(
+    /\[([^\]]*)\]\(([^)\s]+)\)/g,
+    (_all, label, url) => `[${label}](${url.replace(/[*_~]/g, keep)})`,
+  )))
+}
+
+function renderInlineHtml(line) {
   return withCodeSpans(line, code => `<code>${escapeHtml(code)}</code>`, kept => escapeHtml(kept)
     .replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (_all, label, url) => `<a href="${escapeHtml(url)}">${label}</a>`)
     .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
@@ -57,13 +74,13 @@ function boldInlineHtml(line) {
 }
 
 function stripInlineFormatting(line) {
-  return line
-    .replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (_all, label, url) => (label === url ? label : `${label} (${url})`))
+  return withLinkDestinations(keep => line
+    .replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (_all, label, url) => (label === url ? keep(url) : `${label} (${keep(url)})`))
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
     .replace(/\*([^*]+)\*/g, '$1')
     .replace(/\b_([^_]+)_\b/g, '$1')
-    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1'))
 }
 
 const inlinePlain = line => stripInlineFormatting(line.replace(/`([^`]+)`/g, '$1'))
