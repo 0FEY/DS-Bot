@@ -14,6 +14,7 @@ import { UserMessageText } from './user-text.js'
 
 // The chat follows its end while the user is this close to it.
 const FOLLOW_PX = 80
+const scrollEnd = node => Math.max(0, node.scrollHeight - node.clientHeight)
 const EMPTY_OBJ = {}
 const EMPTY_WORK = { bots: {}, approvals: [] }
 const EMPTY_SESSIONS = { ids: [], byId: {} }
@@ -432,12 +433,22 @@ export const Transcript = memo(function Transcript({
   const follow = useRef(true)
   const userBrokeFollowRef = useRef(false)
   const lastScrollTopRef = useRef(0)
+  const lastScrollEndRef = useRef(0)
   const touchStartYRef = useRef(null)
   const smoothScrollRef = useRef(null)
   const [following, setFollowing] = useState(true)
   const keep = useRef(null)
   const jumpProgress = useRef(null)
   const stopJumpCentering = useRef()
+
+  const pinTail = useCallback((node, end = scrollEnd(node)) => {
+    lastScrollEndRef.current = end
+    if (Math.abs(end - node.scrollTop) > 1) {
+      smoothScrollRef.current = null
+      node.scrollTop = end
+    }
+    lastScrollTopRef.current = node.scrollTop
+  }, [])
 
   const isInsideNestedScrollable = (target, root) => {
     let el = target
@@ -552,31 +563,60 @@ export const Transcript = memo(function Transcript({
   const contentRevision = isRoom ? roomChat.view.items : dmChat.log.revision
   useLayoutEffect(() => {
     const node = scrollerRef.current
-    if (!node) return
-    if (messageJump) return
+    if (!node || messageJump || stopJumpCentering.current) return
     if (keep.current !== null) {
       node.scrollTop = node.scrollHeight - keep.current
+      lastScrollEndRef.current = scrollEnd(node)
+      lastScrollTopRef.current = node.scrollTop
       keep.current = null
-    } else if (follow.current) node.scrollTop = node.scrollHeight
+    } else if (follow.current) pinTail(node)
     if (!follow.current && !userBrokeFollowRef.current && node.scrollHeight - node.scrollTop - node.clientHeight < FOLLOW_PX) {
       follow.current = true
       setFollowing(true)
     }
-  }, [contentRevision, pending, running, question, scrollerRef, messageJump])
+  }, [viewedSessionId, contentRevision, pending, running, question, scrollerRef, messageJump, pinTail])
+
+  useLayoutEffect(() => {
+    const node = scrollerRef.current
+    if (!node || messageJump || typeof ResizeObserver !== 'function') return undefined
+    const column = node.querySelector?.(':scope > .dsb-column')
+    if (!column) return undefined
+    const observer = new ResizeObserver(() => {
+      if (keep.current !== null || stopJumpCentering.current) return
+      const end = scrollEnd(node)
+      if (follow.current) {
+        if (end !== lastScrollEndRef.current) pinTail(node, end)
+      } else if (end === 0) {
+        pinTail(node, end)
+        userBrokeFollowRef.current = false
+        follow.current = true
+        setFollowing(true)
+      }
+    })
+    observer.observe(column)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [messageJump, scrollerRef, pinTail])
 
   const onScroll = () => {
     const node = scrollerRef.current
-    if (!node || messageJump) return
+    if (!node || messageJump || stopJumpCentering.current) return
     const top = node.scrollTop ?? 0
     const delta = top - lastScrollTopRef.current
+    const end = scrollEnd(node)
+    const grew = end > lastScrollEndRef.current
     lastScrollTopRef.current = top
-    const dist = node.scrollHeight - top - node.clientHeight
-    // Once the user intentionally scrolled upward, do NOT snap back on small trackpad
-    // ticks near the bottom (e.g. deltaY -4 -> dist 4); only re-engage follow when
-    // scrolling downward back to the bottom (dist <= 1).
-    const atBottom = userBrokeFollowRef.current
+    lastScrollEndRef.current = end
+    const dist = end - top
+    // A queued scroll event can run before ResizeObserver exposes the new tail.
+    if (follow.current && keep.current === null && grew && delta >= 0 && dist > 1) {
+      pinTail(node, end)
+      return
+    }
+    // With a scroll range, a reader who scrolled away must travel back down to rejoin the tail.
+    const atBottom = (end === 0 && keep.current === null) || (userBrokeFollowRef.current
       ? (dist <= 1 && delta > 0)
-      : dist < FOLLOW_PX
+      : dist < FOLLOW_PX)
     if (atBottom) {
       smoothScrollRef.current = null
       userBrokeFollowRef.current = false
@@ -628,12 +668,14 @@ export const Transcript = memo(function Transcript({
     setFollowing(true)
     const node = scrollerRef.current
     if (!node) return
+    const end = scrollEnd(node)
+    lastScrollEndRef.current = end
     if (typeof node.scrollTo === 'function' && !reducedMotion()) {
       smoothScrollRef.current = { lastTop: node.scrollTop, until: Date.now() + 1500 }
-      node.scrollTo({ top: node.scrollHeight, behavior: 'smooth' })
+      node.scrollTo({ top: end, behavior: 'smooth' })
     } else {
       smoothScrollRef.current = null
-      node.scrollTop = node.scrollHeight
+      pinTail(node, end)
     }
   }
 
