@@ -60,3 +60,37 @@ export function normalizeFailureCode(error) {
   if (rawCode === 'LOCAL_AGENT_ERROR' && isOverloadFailure(error)) return 'LOCAL_AGENT_BUSY'
   return rawCode
 }
+
+const parseRetryAfterHeaderValue = (raw) => {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw >= 0 ? raw * 1000 : undefined
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (trimmed === '') return undefined
+  const seconds = Number(trimmed)
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000
+  const at = Date.parse(trimmed)
+  if (Number.isFinite(at)) return Math.max(0, at - Date.now())
+  return undefined
+}
+
+/**
+ * Extracts a validated, non-negative provider retry delay in milliseconds from
+ * structured error fields (`providerRetryAfterMs`, `retryAfterMs`, `details.retryAfterMs`,
+ * `retryAfter` in seconds or HTTP-date) or `Retry-After` response headers.
+ */
+export function providerRetryAfterMsOf(failure) {
+  const candidates = [failure?.providerRetryAfterMs, failure?.retryAfterMs, failure?.details?.retryAfterMs]
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null || candidate === '') continue
+    const value = Number(candidate)
+    return Number.isFinite(value) && value >= 0 ? value : undefined
+  }
+  if (failure?.retryAfter !== undefined && failure.retryAfter !== null && failure.retryAfter !== '') {
+    return parseRetryAfterHeaderValue(failure.retryAfter)
+  }
+  const header = typeof failure?.headers?.get === 'function'
+    ? failure.headers.get('retry-after')
+    : failure?.headers?.['retry-after'] ?? failure?.headers?.['Retry-After']
+  return parseRetryAfterHeaderValue(header)
+}

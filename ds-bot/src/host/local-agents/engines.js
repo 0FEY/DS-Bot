@@ -103,6 +103,10 @@ const CLIS = {
     // models.availableModels. The ACP reply can be a partial snapshot while the CLI
     // is still fetching its catalog (#2145), so the probe merges both sources.
     modelsArgs: ['models'],
+    // Dynamic ACP MCP servers in agy hit a 16 KiB eager schema ceiling and hard-
+    // disable tools past the cap (#2212). Keeping tools/list under 13.5 KiB leaves
+    // headroom for Go JSON escaping while exposing deferred tools progressively.
+    mcpSchemaBudget: 13_500,
     cwdPerProcess: true,
     modes: {
       'read-only': ['default'],

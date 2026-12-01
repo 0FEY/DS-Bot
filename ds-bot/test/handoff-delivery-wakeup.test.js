@@ -320,6 +320,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
 
     // Finish first work -> scheduler dispatches second work -> NOW second request is marked delivered,
     // and first work's reply is marked delivered once Chief's session receives it!
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-b', turn: 1, source: agentB.followups[0].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-b', turn: 1, reasonKind: 'completed', text: 'Done with task one' })
     await waitUntil(() => agentB.followups.length === 2 && agentA.followups.length === 1, 2_000)
 
@@ -377,6 +378,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
     assert.equal(agentB3.followups.length, 1)
 
     // Bot1 finishes while Bot2 & Bot3 are still running -> Chief MUST wake immediately!
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-b1', turn: 1, source: agentB1.followups[0].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-b1', turn: 1, reasonKind: 'completed', text: 'Answer from Bot1' })
     await waitUntil(() => agentMain.followups.length === 1, 2_000)
     assert.equal(agentMain.followups[0].msg.source.replyTo, 'w-b1')
@@ -384,9 +386,11 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
 
     // While Chief is STILL running on Bot1's reply, Bot2 finishes (Bot3 STILL open!).
     // When Chief yields its turn, `yieldWork` MUST see Bot2's unread result and immediately requeue Chief!
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-b2', turn: 1, source: agentB2.followups[0].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-b2', turn: 1, reasonKind: 'completed', text: 'Answer from Bot2' })
     await new Promise(r => setImmediate(r))
     assert.equal(agentMain.followups.length, 1, 'Chief stays serialized while its turn is active')
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-main', turn: 1, source: agentMain.followups[0].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-main', turn: 1, reasonKind: 'completed', text: 'Reported Bot1' })
     await waitUntil(() => agentMain.followups.length === 2, 2_000)
     assert.equal(agentMain.followups[1].msg.source.replyTo, 'w-b2')
@@ -1030,6 +1034,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
 
     // When turn 1 of `w-orig` ends, `w-orig` sees the unread revision, requeues, and dispatches turn 2 -> NOW `ex-dup-rev` is marked delivered!
     agentB.setIdle()
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-b', turn: 1, source: agentB.followups[0].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-b', turn: 1, reasonKind: 'completed', text: 'Draft done' })
     await waitUntil(() => agentB.followups.length === 2 && rt.exchangesOf('a', 'b').some(e => e.id === 'ex-dup-rev'), 2_000)
     assert.equal(first.workId, 'w-orig')
