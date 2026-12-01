@@ -35011,6 +35011,7 @@ html[data-windows-titlebar] body[data-bt-os=macos] .bt-panel [data-window-drag] 
 .bt-dialog{flex:1;display:flex;flex-direction:column;min-width:0}
 .bt-dialog .bt-head{height:62px}
 .bt-dialog-log{flex:1;overflow-y:auto;padding:8px 16px 20px;width:100%;max-width:var(--bt-chat-w,748px);margin:0 auto;box-sizing:border-box}
+.bt-clean-history .bt-dialog-log{max-height:55vh}
 .bt-dialog-foot{display:flex;justify-content:center;padding:10px 10px 16px}
 .bt-exchange{animation:bt-sheet-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} both,bt-veil-in .24s ease-out both}
 .bt-exchange[data-leaving]{animation:bt-sheet-out .22s cubic-bezier(.4,0,1,1) forwards;pointer-events:none}
@@ -76600,7 +76601,46 @@ function MemoryNotice({ shown }) {
     (0, import_react87.createElement)("span", { className: "bt-pill-mem-in", ref: inner }, (0, import_react87.createElement)("span", { className: "bt-pill-mem-ico" }, (0, import_react87.createElement)(MemoryIcon)), label)
   );
 }
-function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive: useLive2, useWork, useBrowserHolds, useComputer, useStore, useConversationViews, selectView, actions, PendingLearning: PendingLearning2, dockOwnsForegroundApprovals = false }) {
+function CleanPartHistory({ sessionId, roster, actions, useUi }) {
+  const [open, setOpen] = (0, import_react87.useState)(false);
+  const close = () => setOpen(false);
+  const label = t("Earlier messages");
+  return (0, import_react87.createElement)(
+    import_react87.Fragment,
+    null,
+    (0, import_react87.createElement)("button", {
+      type: "button",
+      className: "bt-soft bt-soft-sm bt-head-search",
+      "aria-haspopup": "dialog",
+      onClick: () => setOpen(true)
+    }, label),
+    (0, import_react87.createElement)(
+      OverlayBoundary,
+      { name: "earlier messages", reset: open, onDismiss: close, actions },
+      (0, import_react87.createElement)(
+        import_dsh_client_ui_primitives.Modal,
+        { open, title: label, onClose: close, className: "bt-clean-history" },
+        (0, import_react87.createElement)(
+          "div",
+          { className: "bt-dialog-log" },
+          (0, import_react87.createElement)(EarlierParts, {
+            sessionId,
+            roster,
+            actions,
+            useUi,
+            renderUserAttachments: (row) => (0, import_react87.createElement)(EarlierUserAttachments, { row, sessionId })
+          })
+        )
+      )
+    )
+  );
+}
+function followsCleanPart(owner, parts, sessionId) {
+  if (!Array.isArray(owner?.cleanParts) || !Array.isArray(parts)) return false;
+  const index = sessionId === owner.sessionId ? parts.length : parts.indexOf(sessionId);
+  return index > 0 && owner.cleanParts.includes(parts[index - 1]);
+}
+function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive: useLive2, useWork, useBrowserHolds, useComputer, useStore, useConversationViews, selectView, actions, PendingLearning: PendingLearning2, dockOwnsForegroundApprovals = false, showCleanHistory = false }) {
   const roster = useRoster((value) => value);
   const selectedView = useStore?.((state) => state.view);
   const away = useConversationViews?.((views) => views.some((view2) => view2.id === selectedView && view2.id !== "chat")) === true && typeof selectView === "function";
@@ -76639,6 +76679,7 @@ function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSe
     pending: botPendingOf(roster, bot)
   }) : "idle";
   const room2 = roster.roomsById[sessionId];
+  const cleanHistory = showCleanHistory && !away && typeof actions.earlier === "function" && (followsCleanPart(bot, bot?.parts, sessionId) || followsCleanPart(room2, room2?.ownParts, sessionId));
   const goal = room2?.goal;
   const goalCompose = useUi((state) => room2 !== void 0 && state.goalCompose === room2.id);
   const goalOpen = useUi((state) => room2 !== void 0 && state.goalOpen === room2.id);
@@ -76719,6 +76760,7 @@ function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSe
     "div",
     { ref: headRef, className: "bt-head" },
     showIsland ? (0, import_react87.createElement)(GoalIsland, { room: room2, goal, view, open: goalOpen, composing: goalCompose, approvalPod, approvalOpen, approvalsCount: approvals.length, roomWork, roster, actions, pill }) : pill,
+    cleanHistory ? (0, import_react87.createElement)(CleanPartHistory, { key: sessionId, sessionId, roster, actions, useUi }) : null,
     !away && PendingLearning2 ? (0, import_react87.createElement)(PendingLearning2, { key: sessionId, sessionId, useRoster, actions }) : null,
     (0, import_react87.createElement)("span", { className: "bt-sr", role: "status" }, memoryNotice ? t("Memory updated") : ""),
     room2 !== void 0 && !away ? (0, import_react87.createElement)("button", {
@@ -85156,7 +85198,7 @@ function apply(ctx) {
     ...options,
     ...options.priority === void 0 ? {} : { priority: freePriority(ctx.slots.entries(name), options) }
   }, component));
-  const installHeader = () => ctx.slots.inject("conversation.session.header", () => installHeaderNavigation(ctx.slots, () => ({ ...face(), PendingLearning }), HeaderPill, BOT_PRIORITY));
+  const installHeader = () => ctx.slots.inject("conversation.session.header", () => installHeaderNavigation(ctx.slots, () => ({ ...face(), PendingLearning, showCleanHistory: true }), HeaderPill, BOT_PRIORITY));
   let atMenu = null;
   const installAtMenu = () => {
     const fiber = ctx.inject(["inputTriggers"], (scope) => {
