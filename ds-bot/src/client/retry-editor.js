@@ -79,6 +79,7 @@ export function RetryEditor({ retry, value, disabled, onChange }) {
   const codeSwipe = useSwipeSelect({
     keys: offered,
     isSelected: code => codes.includes(code),
+    canCommit: nextSet => nextSet.size > 0,
     disabled,
     onCommit: (nextSet) => {
       const next = offered.filter(code => nextSet.has(code))

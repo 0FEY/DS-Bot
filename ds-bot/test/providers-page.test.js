@@ -14,7 +14,7 @@ const { outputFiles } = await build({
   stdin: {
     contents: [
       "export { ProviderPage, ProvidersPage, fallbacksFor } from './src/client/providers-page.js'",
-      "export { modelRows, parseCapacity, formatCapacity, shortCapacity } from './src/client/model-editor.js'",
+      "export { modelRows, parseCapacity, formatCapacity, shortCapacity, hitSwipeIndex, starterEfforts } from './src/client/model-editor.js'",
     ].join('\n'),
     resolveDir: PLUGIN,
   },
@@ -94,14 +94,20 @@ const render = () => {
 }
 const settle = async () => { for (let i = 0; i < 4; i += 1) await new Promise(resolve => setImmediate(resolve)); return render() }
 
+const windowListeners = new Map()
+const emitWindow = (type, event) => { for (const fn of Array.from(windowListeners.get(type) ?? [])) fn(event) }
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, {
   module, exports: module.exports,
-  window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
-  setTimeout: () => 0, clearTimeout() {}, structuredClone,
+  window: {
+    matchMedia: () => ({ matches: false }),
+    addEventListener(type, fn) { if (!windowListeners.has(type)) windowListeners.set(type, new Set()); windowListeners.get(type).add(fn) },
+    removeEventListener(type, fn) { windowListeners.get(type)?.delete(fn) },
+  },
+  setTimeout: (fn, ms) => (ms === 0 ? (queueMicrotask(fn), 0) : 0), clearTimeout() {}, structuredClone,
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { ProviderPage, ProvidersPage, fallbacksFor, modelRows, parseCapacity, formatCapacity, shortCapacity } = module.exports
+const { ProviderPage, ProvidersPage, fallbacksFor, modelRows, parseCapacity, formatCapacity, shortCapacity, hitSwipeIndex, starterEfforts } = module.exports
 
 const all = (node = tree, out = []) => {
   if (Array.isArray(node)) { for (const child of node) all(child, out); return out }
@@ -268,7 +274,9 @@ test('the reasoning switch offers levels and their API values', async () => {
   const calls = await open('provider:relay')
   click(byClass('bt-pv-model-main')[0])
   click(all().find(node => node.type === 'button' && node.props.role === 'switch'))
-  assert.deepEqual(byClass('bt-pv-levels')[0] && all(byClass('bt-pv-levels')[0]).filter(node => node.type === 'button' && node.props['aria-pressed']).map(textOf), ['Off', 'Low', 'Medium', 'High'])
+  assert.deepEqual(byClass('bt-pv-levels')[0] && all(byClass('bt-pv-levels')[0]).filter(node => node.type === 'button' && node.props['aria-pressed']).map(textOf), ['Low', 'Medium', 'High'])
+  click('Off')
+  assert.deepEqual(all(byClass('bt-pv-levels')[0]).filter(node => node.type === 'button' && node.props['aria-pressed']).map(textOf), ['Off', 'Low', 'Medium', 'High'])
   click('Off')
   type(all(byClass('bt-pv-wires')[0]).find(node => node.type === 'input'), 'deep')
   click('Save')
@@ -276,7 +284,7 @@ test('the reasoning switch offers levels and their API values', async () => {
   assert.deepEqual(plain(calls.save[0].patch.models[0]), { id: 'a', name: 'A', reasoningEfforts: { low: 'deep', medium: 'medium', high: 'high' } })
 })
 
-const DEFAULT_EFFORTS = { off: null, low: 'low', medium: 'medium', high: 'high' }
+const DEFAULT_EFFORTS = { low: 'low', medium: 'medium', high: 'high' }
 
 test('a model is added by id, and the arrow keys on its handle move it', async () => {
   const calls = await open('provider:relay')
@@ -655,7 +663,7 @@ test('new custom models start with reasoning on (including Gemini levelsOnly) an
   assert.deepEqual(plain(calls.save[1].patch.models), [{ id: 'gem-next' }])
 })
 
-test('reasoning levels support swipe-selecting, reversing mid-stroke without losing custom API values, and keeping at least one level', async () => {
+test('reasoning levels support swipe-selecting, reversing mid-stroke without losing custom API values, and narrowing safely to the minimum boundary', async () => {
   const detail = relayDetail({
     models: {
       ...relayDetail().models,
@@ -673,27 +681,27 @@ test('reasoning levels support swipe-selecting, reversing mid-stroke without los
   swipe(levelsBox, levelButtons, ['Extra high', 'Max'])
   assert.deepEqual(pressed(), ['Off', 'Low', 'Medium', 'High', 'Extra high', 'Max'])
 
-  // Swipe from Low through High then pull back to Low: Medium and High restore, and Low keeps custom-low when dragged off/back.
+  // Swipe from Low through High then pull back to Medium: High restores while Low & Medium stay off.
   const lowBtn = levelButtons().find(node => textOf(node) === 'Low')
   lowBtn.props.onPointerDown({ button: 0, pointerId: 2, pointerType: 'mouse', clientX: 0, clientY: 0, preventDefault() {} })
+  render()
+  assert.deepEqual(pressed(), ['Off', 'Medium', 'High', 'Extra high', 'Max'])
+  // A second concurrent pointer is ignored while pointerId 2 is active.
+  levelButtons().find(node => textOf(node) === 'Minimal').props.onPointerDown({ button: 0, pointerId: 99, pointerType: 'mouse', clientX: 0, clientY: 0, preventDefault() {} })
   render()
   assert.deepEqual(pressed(), ['Off', 'Medium', 'High', 'Extra high', 'Max'])
   levelButtons().find(node => textOf(node) === 'High').props.onPointerEnter({ pointerId: 2 })
   render()
   assert.deepEqual(pressed(), ['Off', 'Extra high', 'Max'])
-  // Pulling back to Medium restores High while Low stays off; pulling back onto Off keeps only Off off and restores Low with its custom wire value.
   levelButtons().find(node => textOf(node) === 'Medium').props.onPointerEnter({ pointerId: 2 })
   render()
   assert.deepEqual(pressed(), ['Off', 'High', 'Extra high', 'Max'])
   levelsBox().props.onPointerUp({ pointerId: 2 })
   render()
 
-  // Swiping from Medium to Low turns Low back off then back on across a fresh stroke starting on Medium (unselected) -> preserves custom wire when untouched in a separate stroke.
-  // Specifically verify reversing off a level with a custom wire value restores that exact wire value:
+  // Reversing off a level with a custom API value restores that exact wire value.
   const highInput = () => all(byClass('bt-pv-wires')[0]).find(node => node.type === 'input' && node.props.placeholder === 'high')
   type(highInput(), 'deep-high')
-  const medBtn = levelButtons().find(node => textOf(node) === 'Medium')
-  // Medium is off; swipe from Extra high (on) -> High (on) -> back to Extra high: High keeps 'deep-high'.
   const xhighBtn = levelButtons().find(node => textOf(node) === 'Extra high')
   xhighBtn.props.onPointerDown({ button: 0, pointerId: 20, pointerType: 'mouse', clientX: 0, clientY: 0, preventDefault() {} })
   render()
@@ -705,7 +713,6 @@ test('reasoning levels support swipe-selecting, reversing mid-stroke without los
   levelsBox().props.onPointerUp({ pointerId: 20 })
   render()
   assert.equal(highInput().props.value, 'deep-high')
-  assert.ok(medBtn)
 
   // Single pointer tap + synthetic click toggles once, not twice.
   const minBtn = levelButtons().find(node => textOf(node) === 'Minimal')
@@ -715,15 +722,129 @@ test('reasoning levels support swipe-selecting, reversing mid-stroke without los
   render()
   levelButtons().find(node => textOf(node) === 'Minimal').props.onClick()
   render()
-  assert.equal(levelButtons().find(node => textOf(node) === 'Minimal').props['aria-pressed'], true)
+  assert.deepEqual(pressed(), ['Off', 'Minimal', 'High', 'Max'])
 
-  // Sweeping across all remaining levels never leaves reasoning with zero non-off levels.
-  swipe(levelsBox, levelButtons, ['Minimal', 'High', 'Extra high', 'Max'])
-  assert.ok(pressed().some(label => label !== 'Off'))
+  // Fast-swiping across all remaining levels applies the largest valid prefix, keeping Max as the last non-off level.
+  swipe(levelsBox, levelButtons, ['Minimal', 'Max'])
+  assert.deepEqual(pressed(), ['Off', 'Max'])
+
+  // Keyboard toggle (onClick without pointerdown) still works after the previous swipe finishes.
+  await settle()
+  levelButtons().find(node => textOf(node) === 'Low').props.onClick()
+  render()
+  assert.deepEqual(pressed(), ['Off', 'Low', 'Max'])
 
   click('Save')
   await settle()
-  assert.ok(Object.keys(calls.save[0].patch.models[0].reasoningEfforts).some(level => level !== 'off'))
+  assert.deepEqual(plain(calls.save[0].patch.models[0].reasoningEfforts), { off: null, low: 'low', max: 'max' })
+})
+
+test('hitSwipeIndex tolerates chip gaps and small drift, caps far-away pointers, handles wrapped rows, and clips scrollable lists', () => {
+  const mkNode = (index, left, top, width, height) => ({
+    dataset: { swipeIndex: String(index) },
+    getBoundingClientRect: () => ({ left, top, right: left + width, bottom: top + height, width, height }),
+  })
+  // Two wrapped rows of chips (height 28, gap 6px)
+  const chips = [
+    mkNode(0, 10, 10, 40, 28),
+    mkNode(1, 56, 10, 50, 28),
+    mkNode(2, 112, 10, 45, 28),
+    mkNode(3, 10, 44, 60, 28),
+    mkNode(4, 76, 44, 50, 28),
+  ]
+  const chipBox = { scrollHeight: 80, clientHeight: 80, querySelectorAll: () => chips }
+  assert.equal(hitSwipeIndex(chipBox, 60, 20), 1) // direct hit
+  assert.equal(hitSwipeIndex(chipBox, 52, 20), 0) // 6px horizontal gap between 0 and 1
+  assert.equal(hitSwipeIndex(chipBox, 120, 41), 2) // 3px vertical gap between rows
+  assert.equal(hitSwipeIndex(chipBox, 90, 58), 4) // second wrapped row
+  assert.equal(hitSwipeIndex(chipBox, 140, 58), 4) // slight right drift within 32px
+  assert.equal(hitSwipeIndex(chipBox, 300, 20), -1) // far right -> capped
+  assert.equal(hitSwipeIndex(chipBox, 60, 150), -1) // far below -> capped
+
+  // Scrollable list with viewport [0..100] and off-screen items above/below
+  const listItems = [
+    mkNode(0, 0, -40, 200, 34), // scrolled above viewport
+    mkNode(1, 0, 10, 200, 34),  // visible
+    mkNode(2, 0, 44, 200, 34),  // visible
+    mkNode(3, 0, 110, 200, 34), // scrolled below viewport
+  ]
+  const listBox = {
+    scrollHeight: 200, clientHeight: 100,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 200, bottom: 100, width: 200, height: 100 }),
+    querySelectorAll: () => listItems,
+  }
+  assert.equal(hitSwipeIndex(listBox, 50, 20), 1)
+  assert.equal(hitSwipeIndex(listBox, 50, 120), 2) // slightly past bottom clamps to last visible item (not hidden item 3)
+  assert.equal(hitSwipeIndex(listBox, 50, -10), 1) // slightly past top clamps to first visible item (not hidden item 0)
+  assert.equal(hitSwipeIndex(listBox, 400, 50), -1) // far outside horizontally -> -1
+  assert.equal(hitSwipeIndex(listBox, 50, 300), -1) // far outside vertically -> -1
+})
+
+test('starterEfforts never guesses off and falls back cleanly for unusual schemas', () => {
+  assert.deepEqual(plain(starterEfforts(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])), { low: 'low', medium: 'medium', high: 'high' })
+  assert.deepEqual(plain(starterEfforts(['off', 'minimal', 'low', 'medium', 'high'], true)), { low: 'low', medium: 'medium', high: 'high' })
+  assert.deepEqual(plain(starterEfforts(['off', 'xhigh'])), { xhigh: 'xhigh' })
+  assert.equal(starterEfforts(['off']), undefined)
+  assert.equal(starterEfforts([]), undefined)
+})
+
+test('window pointermove ends drag on lost pointerup (buttons === 0), handles blur, and touch requires horizontal swipe with cancel revert', async () => {
+  windowListeners.clear()
+  const detail = relayDetail({
+    models: {
+      ...relayDetail().models,
+      user: [{ id: 'step-5', reasoningEfforts: { low: 'low', medium: 'medium', high: 'high' } }],
+      reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    },
+  })
+  await open('provider:relay', { detail, roster: teamRoster([]) })
+  click(byClass('bt-pv-model-main')[0])
+  const levelsBox = () => byClass('bt-pv-levels')[0]
+  const levelButtons = () => all(levelsBox()).filter(node => node.type === 'button')
+  const pressed = () => levelButtons().filter(node => node.props['aria-pressed']).map(textOf)
+
+  // Attach mock DOM geometry to the container ref so window pointermove uses hitSwipeIndex.
+  const chips = [0, 1, 2, 3, 4, 5, 6].map(i => ({
+    dataset: { swipeIndex: String(i) },
+    getBoundingClientRect: () => ({ left: i * 50, top: 0, right: i * 50 + 44, bottom: 28, width: 44, height: 28 }),
+  }))
+  levelsBox().props.ref.current = { scrollHeight: 28, clientHeight: 28, querySelectorAll: () => chips }
+
+  // 1. Mouse drag with lost pointerup: buttons === 0 finishes stroke so later moves do not mutate.
+  levelButtons()[5].props.onPointerDown({ button: 0, pointerId: 10, pointerType: 'mouse', clientX: 260, clientY: 14, preventDefault() {} })
+  render()
+  assert.deepEqual(pressed(), ['Low', 'Medium', 'High', 'Extra high'])
+  emitWindow('pointermove', { pointerId: 10, buttons: 0, clientX: 310, clientY: 14 })
+  render()
+  assert.deepEqual(pressed(), ['Low', 'Medium', 'High', 'Extra high'])
+  // Subsequent move over Max does nothing because stroke already ended.
+  emitWindow('pointermove', { pointerId: 10, buttons: 1, clientX: 310, clientY: 14 })
+  render()
+  assert.deepEqual(pressed(), ['Low', 'Medium', 'High', 'Extra high'])
+
+  // 2. Window blur ends active drag cleanly.
+  levelButtons()[5].props.onPointerDown({ button: 0, pointerId: 11, pointerType: 'mouse', clientX: 260, clientY: 14, preventDefault() {} })
+  render()
+  assert.deepEqual(pressed(), ['Low', 'Medium', 'High'])
+  emitWindow('blur', {})
+  render()
+  emitWindow('pointermove', { pointerId: 11, buttons: 1, clientX: 310, clientY: 14 })
+  render()
+  assert.deepEqual(pressed(), ['Low', 'Medium', 'High'])
+
+  // 3. Touch: vertical move does not activate; horizontal >= 6px activates; pointercancel reverts snapshot.
+  levelButtons()[5].props.onPointerDown({ button: 0, pointerId: 12, pointerType: 'touch', clientX: 260, clientY: 14 })
+  render()
+  assert.deepEqual(pressed(), ['Low', 'Medium', 'High'])
+  emitWindow('pointermove', { pointerId: 12, clientX: 262, clientY: 30 })
+  render()
+  assert.deepEqual(pressed(), ['Low', 'Medium', 'High'])
+  emitWindow('pointermove', { pointerId: 12, clientX: 310, clientY: 14 })
+  render()
+  assert.deepEqual(pressed(), ['Low', 'Medium', 'High', 'Extra high', 'Max'])
+  emitWindow('pointercancel', { pointerId: 12 })
+  render()
+  assert.deepEqual(pressed(), ['Low', 'Medium', 'High'])
 })
 
 test('model picker supports swipe-selecting while preserving hidden selections outside the search filter', async () => {

@@ -69387,23 +69387,30 @@ var levelName = (level) => LEVEL_NAMES[level] ? t(LEVEL_NAMES[level]) : level;
 function starterEfforts(levels, levelsOnly = false) {
   if (!Array.isArray(levels) || levels.length === 0) return void 0;
   const shown = levelsOnly ? levels.filter((level) => level !== "off") : levels;
-  const base = levelsOnly ? ["low", "medium", "high"] : ["off", "low", "medium", "high"];
+  const base = ["low", "medium", "high"];
   const picked = base.filter((level) => shown.includes(level));
-  const effective = picked.some((level) => level !== "off") ? picked : shown.filter((level) => level !== "off").slice(0, 1);
-  if (!effective.some((level) => level !== "off")) return void 0;
-  return Object.fromEntries(effective.map((level) => [level, level === "off" ? null : level]));
+  const effective = picked.length > 0 ? picked : shown.filter((level) => level !== "off").slice(0, 1);
+  if (effective.length === 0) return void 0;
+  return Object.fromEntries(effective.map((level) => [level, level]));
 }
+var SWIPE_MAX_DY = 24;
+var SWIPE_MAX_DX = 32;
+var SWIPE_SCROLL_EDGE = 36;
+var SWIPE_SCROLL_OUTSIDE = 64;
 function hitSwipeIndex(container, clientX, clientY) {
   if (!container || typeof container.querySelectorAll !== "function") return -1;
   const nodes = [...container.querySelectorAll("[data-swipe-index]")];
   if (nodes.length === 0) return -1;
-  const rects = nodes.map((node) => ({ index: Number(node.dataset.swipeIndex), rect: node.getBoundingClientRect() })).filter((item) => item.rect.width > 0 && item.rect.height > 0);
-  if (rects.length === 0) return -1;
+  const scrollable = container.scrollHeight > container.clientHeight + 1;
+  const box = scrollable && typeof container.getBoundingClientRect === "function" ? container.getBoundingClientRect() : null;
   let y = clientY;
-  if (container.scrollHeight > container.clientHeight + 1) {
-    const box = container.getBoundingClientRect();
+  if (box) {
+    if (clientX < box.left - SWIPE_MAX_DX || clientX > box.right + SWIPE_MAX_DX) return -1;
+    if (clientY < box.top - SWIPE_SCROLL_OUTSIDE || clientY > box.bottom + SWIPE_SCROLL_OUTSIDE) return -1;
     y = Math.max(box.top, Math.min(box.bottom, clientY));
   }
+  const rects = nodes.map((node) => ({ index: Number(node.dataset.swipeIndex), rect: node.getBoundingClientRect() })).filter((item) => item.rect.width > 0 && item.rect.height > 0 && (!box || item.rect.bottom > box.top && item.rect.top < box.bottom));
+  if (rects.length === 0) return -1;
   for (const item of rects) {
     if (clientX >= item.rect.left && clientX <= item.rect.right && y >= item.rect.top && y <= item.rect.bottom) {
       return item.index;
@@ -69417,6 +69424,7 @@ function hitSwipeIndex(container, clientX, clientY) {
       row.items.push(item);
       row.top = Math.min(row.top, item.rect.top);
       row.bottom = Math.max(row.bottom, item.rect.bottom);
+      row.height = row.bottom - row.top;
       row.midY = (row.top + row.bottom) / 2;
     } else {
       rows2.push({ top: item.rect.top, bottom: item.rect.bottom, height: item.rect.height, midY, items: [item] });
@@ -69431,39 +69439,47 @@ function hitSwipeIndex(container, clientX, clientY) {
       bestRow = row;
     }
   }
+  if (bestDy > SWIPE_MAX_DY) return -1;
   let best = bestRow.items[0];
   let bestDx = Infinity;
   for (const item of bestRow.items) {
-    const dx = clientX < item.rect.left ? item.rect.left - clientX : clientX > item.rect.right ? item.rect.right - clientX : 0;
+    const dx = clientX < item.rect.left ? item.rect.left - clientX : clientX > item.rect.right ? clientX - item.rect.right : 0;
     if (dx < bestDx) {
       bestDx = dx;
       best = item;
     }
   }
+  if (bestDx > SWIPE_MAX_DX) return -1;
   return best.index;
 }
-function useSwipeSelect({ keys, isSelected, onCommit, captureSnapshot, disabled = false, touch = true }) {
+function useSwipeSelect({ keys, isSelected, onCommit, canCommit, captureSnapshot, disabled = false, touch = true }) {
   const containerRef = (0, import_react72.useRef)(null);
   const [swiping, setSwiping] = (0, import_react72.useState)(false);
   const dragRef = (0, import_react72.useRef)(null);
   const suppressClickRef = (0, import_react72.useRef)(false);
   const suppressTimerRef = (0, import_react72.useRef)(null);
-  const latestRef = (0, import_react72.useRef)({ keys, isSelected, onCommit, captureSnapshot });
-  latestRef.current = { keys, isSelected, onCommit, captureSnapshot };
+  const rafRef = (0, import_react72.useRef)(null);
+  const latestRef = (0, import_react72.useRef)({ keys, isSelected, onCommit, canCommit, captureSnapshot });
+  latestRef.current = { keys, isSelected, onCommit, canCommit, captureSnapshot };
   const clearSuppressTimer = () => {
     if (suppressTimerRef.current !== null) {
       clearTimeout(suppressTimerRef.current);
       suppressTimerRef.current = null;
     }
   };
+  const stopAutoScroll = () => {
+    if (rafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafRef.current);
+    }
+    rafRef.current = null;
+  };
   (0, import_react72.useEffect)(() => () => {
     dragRef.current = null;
     clearSuppressTimer();
+    stopAutoScroll();
   }, []);
-  const applyRange = (state, endIndex) => {
+  const buildRange = (state, endIndex) => {
     const currentKeys = latestRef.current.keys;
-    if (endIndex < 0 || endIndex >= currentKeys.length || state.startIndex >= currentKeys.length || state.lastIndex === endIndex) return;
-    state.lastIndex = endIndex;
     const from = Math.min(state.startIndex, endIndex);
     const to = Math.max(state.startIndex, endIndex);
     const next = new Set(state.base);
@@ -69471,13 +69487,31 @@ function useSwipeSelect({ keys, isSelected, onCommit, captureSnapshot, disabled 
       if (state.paint) next.add(currentKeys[i]);
       else next.delete(currentKeys[i]);
     }
-    latestRef.current.onCommit(next, state.snapshot);
+    return next;
+  };
+  const applyRange = (state, endIndex) => {
+    const currentKeys = latestRef.current.keys;
+    if (endIndex < 0 || endIndex >= currentKeys.length || state.startIndex >= currentKeys.length || state.lastIndex === endIndex) return;
+    state.lastIndex = endIndex;
+    const check = latestRef.current.canCommit;
+    let target = endIndex;
+    const step = target > state.startIndex ? -1 : 1;
+    while (true) {
+      const next = buildRange(state, target);
+      if (!check || check(next)) {
+        latestRef.current.onCommit(next, state.snapshot);
+        return;
+      }
+      if (target === state.startIndex) return;
+      target += step;
+    }
   };
   const finish = (event) => {
     const state = dragRef.current;
     if (!state || event && event.pointerId !== void 0 && event.pointerId !== state.pointerId) return;
     const wasActive = state.active;
     dragRef.current = null;
+    stopAutoScroll();
     setSwiping(false);
     if (wasActive) {
       clearSuppressTimer();
@@ -69493,12 +69527,47 @@ function useSwipeSelect({ keys, isSelected, onCommit, captureSnapshot, disabled 
     if (!state || event && event.pointerId !== void 0 && event.pointerId !== state.pointerId) return;
     const shouldRevert = state.pointerType === "touch" && state.active;
     dragRef.current = null;
+    stopAutoScroll();
     setSwiping(false);
     if (shouldRevert) latestRef.current.onCommit(new Set(state.base), state.snapshot);
+  };
+  const scrollDeltaFor = (container, clientX, clientY) => {
+    if (!container || container.scrollHeight <= container.clientHeight + 1 || typeof container.getBoundingClientRect !== "function") return 0;
+    const box = container.getBoundingClientRect();
+    if (clientX < box.left - SWIPE_MAX_DX || clientX > box.right + SWIPE_MAX_DX) return 0;
+    if (clientY < box.top + SWIPE_SCROLL_EDGE && clientY >= box.top - SWIPE_SCROLL_OUTSIDE && container.scrollTop > 0) {
+      const ratio = Math.min(1, (box.top + SWIPE_SCROLL_EDGE - clientY) / SWIPE_SCROLL_EDGE);
+      return -Math.max(2, Math.round(ratio * 12));
+    }
+    if (clientY > box.bottom - SWIPE_SCROLL_EDGE && clientY <= box.bottom + SWIPE_SCROLL_OUTSIDE && container.scrollTop + container.clientHeight < container.scrollHeight) {
+      const ratio = Math.min(1, (clientY - (box.bottom - SWIPE_SCROLL_EDGE)) / SWIPE_SCROLL_EDGE);
+      return Math.max(2, Math.round(ratio * 12));
+    }
+    return 0;
+  };
+  const ensureAutoScroll = () => {
+    if (rafRef.current !== null || typeof requestAnimationFrame !== "function") return;
+    const step = () => {
+      rafRef.current = null;
+      const state = dragRef.current;
+      const container = containerRef.current;
+      if (!state || !state.active || !container) return;
+      const delta = scrollDeltaFor(container, state.clientX, state.clientY);
+      if (delta === 0) return;
+      const before = container.scrollTop;
+      container.scrollTop = before + delta;
+      if (container.scrollTop !== before) {
+        const index = hitSwipeIndex(container, state.clientX, state.clientY);
+        if (index >= 0) applyRange(state, index);
+        rafRef.current = requestAnimationFrame(step);
+      }
+    };
+    rafRef.current = requestAnimationFrame(step);
   };
   (0, import_react72.useEffect)(() => {
     if (!disabled) return;
     dragRef.current = null;
+    stopAutoScroll();
     setSwiping(false);
   }, [disabled]);
   (0, import_react72.useEffect)(() => {
@@ -69506,6 +69575,12 @@ function useSwipeSelect({ keys, isSelected, onCommit, captureSnapshot, disabled 
     const move = (event) => {
       const state = dragRef.current;
       if (!state || event.pointerId !== state.pointerId) return;
+      if (state.pointerType !== "touch" && typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+        finish(event);
+        return;
+      }
+      state.clientX = event.clientX;
+      state.clientY = event.clientY;
       if (!state.active) {
         const dx = Math.abs(event.clientX - state.startX);
         const dy = Math.abs(event.clientY - state.startY);
@@ -69515,14 +69590,20 @@ function useSwipeSelect({ keys, isSelected, onCommit, captureSnapshot, disabled 
       }
       const index = hitSwipeIndex(containerRef.current, event.clientX, event.clientY);
       if (index >= 0) applyRange(state, index);
+      if (scrollDeltaFor(containerRef.current, event.clientX, event.clientY) !== 0) ensureAutoScroll();
+      else stopAutoScroll();
     };
+    const onBlur = () => finish();
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", finish);
     window.addEventListener("pointercancel", cancel);
+    window.addEventListener("blur", onBlur);
     return () => {
+      stopAutoScroll();
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("blur", onBlur);
     };
   }, [swiping]);
   const containerProps = {
@@ -69534,7 +69615,7 @@ function useSwipeSelect({ keys, isSelected, onCommit, captureSnapshot, disabled 
   const itemProps = (key, index, itemDisabled = false) => ({
     "data-swipe-index": index,
     onPointerDown: (event) => {
-      if (disabled || itemDisabled) return;
+      if (disabled || itemDisabled || dragRef.current !== null) return;
       if (event.button !== void 0 && event.button !== 0) return;
       const pointerType = event.pointerType ?? "mouse";
       if (pointerType === "touch" && !touch) return;
@@ -69548,6 +69629,8 @@ function useSwipeSelect({ keys, isSelected, onCommit, captureSnapshot, disabled 
         startIndex: index,
         startX: event.clientX ?? 0,
         startY: event.clientY ?? 0,
+        clientX: event.clientX ?? 0,
+        clientY: event.clientY ?? 0,
         lastIndex: -1,
         base,
         snapshot,
@@ -69578,6 +69661,7 @@ function useSwipeSelect({ keys, isSelected, onCommit, captureSnapshot, disabled 
       const next = new Set(currentKeys.filter((item) => latestRef.current.isSelected(item)));
       if (next.has(key)) next.delete(key);
       else next.add(key);
+      if (latestRef.current.canCommit && !latestRef.current.canCommit(next)) return;
       latestRef.current.onCommit(next, latestRef.current.captureSnapshot?.());
     }
   });
@@ -70102,6 +70186,7 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
   const inputSwipe = useSwipeSelect({
     keys: ["text", "image"],
     isSelected: (kind) => input.includes(kind),
+    canCommit: (nextSet) => nextSet.size > 0,
     disabled,
     onCommit: (nextSet) => {
       const next = ["text", "image"].filter((kind) => nextSet.has(kind));
@@ -70174,6 +70259,7 @@ function ReasoningEditor({ value, levels, levelsOnly, disabled, onChange }) {
   const levelSwipe = useSwipeSelect({
     keys: shown,
     isSelected: (level) => level in efforts,
+    canCommit: (nextSet) => [...nextSet].some((level) => level !== "off"),
     disabled: disabled || !on,
     captureSnapshot: () => ({ ...efforts }),
     onCommit: (nextSet, savedEfforts) => {
@@ -70505,6 +70591,7 @@ function RetryEditor({ retry, value, disabled, onChange }) {
   const codeSwipe = useSwipeSelect({
     keys: offered,
     isSelected: (code) => codes.includes(code),
+    canCommit: (nextSet) => nextSet.size > 0,
     disabled,
     onCommit: (nextSet) => {
       const next = offered.filter((code) => nextSet.has(code));
