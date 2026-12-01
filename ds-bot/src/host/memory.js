@@ -139,7 +139,7 @@ export function install(rt) {
     return
   }
 
-  const reviewOn = config.memoryReview !== false
+  const reviewOn = () => config.memoryReview !== false && state.prefs.memoryReview !== false
   const root = join(home, 'memory')
   const journalPath = join(root, 'journal.jsonl')
   // The half-written row of the change log, kept beside it as the evidence it is.
@@ -1629,7 +1629,7 @@ export function install(rt) {
   function memoryRulesSection(bot) {
     return [
       '# Your memory',
-      memoryRules(reviewOn),
+      memoryRules(reviewOn()),
       teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id)),
     ].join('\n')
   }
@@ -1638,7 +1638,7 @@ export function install(rt) {
     const groupRead = sectionRead(join(dirOf(group), MAIN))
     const groupTopics = sectionTopics(group)
     return {
-      text: [GROUP_HEADING, groupNote(reviewOn), '', ...sectionEntries(groupRead, groupTopics.lines, bot)].join('\n'),
+      text: [GROUP_HEADING, groupNote(reviewOn()), '', ...sectionEntries(groupRead, groupTopics.lines, bot)].join('\n'),
       failed: groupRead.failed !== undefined || groupTopics.failed === true,
     }
   }
@@ -1649,7 +1649,7 @@ export function install(rt) {
       sectionTopicsAsync(group),
     ])
     return {
-      text: [GROUP_HEADING, groupNote(reviewOn), '', ...sectionEntries(groupRead, groupTopics.lines, bot)].join('\n'),
+      text: [GROUP_HEADING, groupNote(reviewOn()), '', ...sectionEntries(groupRead, groupTopics.lines, bot)].join('\n'),
       failed: groupRead.failed !== undefined || groupTopics.failed === true,
     }
   }
@@ -1821,7 +1821,7 @@ export function install(rt) {
     // (ownSnapshot in agent/pre-step), matching groupSnapshot and refreshing when
     // the context epoch advances after compaction. Legacy sessions that already
     // froze entries in snapshots/<sessionId>.md keep them there until renewed.
-    const marks = [memoryRules(reviewOn), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
+    const marks = [memoryRules(reviewOn()), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
     const holds = text => marks.every(mark => text.includes(mark))
     const kept = frozen.get(sessionId)
     if (kept !== undefined && (kept.includes(OWN_HEADING) || kept.includes(GROUP_HEADING)) && holds(kept)) return kept
@@ -1850,7 +1850,7 @@ export function install(rt) {
     if (sessionId === undefined) return ''
     const bot = rt.botOf(rt.selfOf(sessionId))
     if (bot === undefined) return ''
-    const marks = [memoryRules(reviewOn), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
+    const marks = [memoryRules(reviewOn()), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
     const holds = text => marks.every(mark => text.includes(mark))
     const kept = frozen.get(sessionId)
     if (kept !== undefined && (kept.includes(OWN_HEADING) || kept.includes(GROUP_HEADING)) && holds(kept)) return kept
@@ -1995,7 +1995,7 @@ export function install(rt) {
     if (pending.pending === true || pending.failed === true) return undefined
     const path = snapshotPath(sessionId)
     const legacy = frozen.get(sessionId) ?? (existsSync(path) ? sectionRead(path).text : '')
-    const marks = [memoryRules(reviewOn), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
+    const marks = [memoryRules(reviewOn()), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
     const hasLegacySystemEntries = legacy.includes(OWN_HEADING) && marks.every(mark => legacy.includes(mark))
     const roomId = roomIdOf(sessionId)
     const member = roomId !== undefined && rt.roomOf(roomId)?.members.includes(bot.id) === true
@@ -2770,9 +2770,10 @@ export function install(rt) {
 
   // A Bot's memory calls run on what the Bot runs on: a local agent Bot's on its own
   // CLI and model (see botShot).
-  async function modelFor(bot) {
-    const ref = await rt.desiredModel(bot) ?? await rt.defaultModel()
-    const route = splitRef(ref)
+  async function modelFor(bot, reviewRoute) {
+    const own = splitRef(await rt.desiredModel(bot))
+    if (reviewRoute !== undefined && !rt.isLocalAgentRoute?.(own?.provider)) return reviewRoute
+    const route = own ?? splitRef(await rt.defaultModel())
     if (route === undefined) throw new Error('No model is available. Add one in Settings > Models.')
     return route
   }
@@ -2781,7 +2782,12 @@ export function install(rt) {
   // without the tag the meter would file them under "other". Auxiliary memory calls
   // can pass a dedicated `cacheKey` so their prompt_cache_key / session-id does not
   // collide with the Bot's main chat session while usage still bills under `tag.sessionId`.
-  async function oneShot(route, system, text, tag) {
+  const shotSignal = (signal) => {
+    const timeout = AbortSignal.timeout(modelTimeoutMs)
+    return signal === undefined ? timeout : AbortSignal.any([signal, timeout])
+  }
+  async function oneShot(route, system, text, tag, signal) {
+    signal?.throwIfAborted()
     const info = await ctx.llm.resolveModelInfo(route.provider, route.model).catch(() => undefined)
     const efforts = info?.reasoning?.efforts ?? []
     // Thinking counts against the same output budget as the answer, so ask for
@@ -2797,6 +2803,7 @@ export function install(rt) {
     const cacheSessionId = stableCacheKey(tag?.cacheKey) ?? tag?.sessionId
     let lastKind = 'stop'
     for (let attempt = 0; attempt < budgets.length; attempt += 1) {
+      signal?.throwIfAborted()
       const maxTokens = budgets[attempt]
       const callOptions = {
         provider: route.provider,
@@ -2806,9 +2813,10 @@ export function install(rt) {
         system,
         messages,
         maxTokens,
-        signal: AbortSignal.timeout(modelTimeoutMs),
+        signal: shotSignal(signal),
       }
       const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+      signal?.throwIfAborted()
       const finish = assembler.finish
       // The only signal here is the time limit; the provider reports it as a bare
       // "Request was aborted", which tells nobody that the model was too slow (#2026).
@@ -2838,28 +2846,37 @@ export function install(rt) {
   // A served model can still refuse the call (a key without access, say), and
   // desiredModel only falls back for models that are not served; so a failed call
   // is tried once more on the profile default.
-  async function botShot(bot, system, text, tag) {
-    const own = await modelFor(bot)
+  async function botShot(bot, system, text, tag, { reviewRoute, signal } = {}) {
+    const route = await modelFor(bot, reviewRoute)
+    signal?.throwIfAborted()
     // A local agent CLI answers in a one-off read-only session; a fallback never
     // leaves the Bot's run mode.
-    if (rt.isLocalAgentRoute?.(own.provider) === true) {
-      const reply = String(await rt.localAgentAsk(tag?.sessionId ?? rt.chatOf?.(bot.id) ?? bot.id, { route: own.provider, model: own.model, system, prompt: text, kind: tag?.kind ?? 'memory', signal: AbortSignal.timeout(modelTimeoutMs) }) ?? '').trim()
+    if (rt.isLocalAgentRoute?.(route.provider) === true) {
+      const reply = String(await rt.localAgentAsk(tag?.sessionId ?? rt.chatOf?.(bot.id) ?? bot.id, { route: route.provider, model: route.model, system, prompt: text, kind: tag?.kind ?? 'memory', signal: shotSignal(signal) }) ?? '').trim()
       // As on a model: an empty answer is no answer, so nothing saved is replaced by it.
-      if (reply === '') throw new Error(`${own.provider}/${own.model} wrote nothing; no answer was written`)
+      if (reply === '') throw new Error(`${route.provider}/${route.model} wrote nothing; no answer was written`)
       return reply
     }
     try {
-      return await oneShot(own, system, text, tag)
+      return await oneShot(route, system, text, tag, signal)
     } catch (error) {
+      signal?.throwIfAborted()
       const fallback = splitRef(await rt.defaultModel())
-      if (fallback === undefined || (fallback.provider === own.provider && fallback.model === own.model)) throw error
+      if (fallback === undefined || (fallback.provider === route.provider && fallback.model === route.model)) throw error
       try {
-        return await oneShot(fallback, system, text, tag)
+        return await oneShot(fallback, system, text, tag, signal)
       } catch (again) {
+        signal?.throwIfAborted()
         const said = failure => failure?.message ?? String(failure)
-        throw new Error(`${own.provider}/${own.model}: ${said(error)}; ${fallback.provider}/${fallback.model}: ${said(again)}`)
+        throw new Error(`${route.provider}/${route.model}: ${said(error)}; ${fallback.provider}/${fallback.model}: ${said(again)}`)
       }
     }
+  }
+
+  const reviewShot = (bot, system, text, tag, signal) => {
+    const route = splitRef(state.prefs.memoryReviewModel)
+    const reviewRoute = route?.model && !rt.isLocalAgentRoute?.(route.provider) ? route : undefined
+    return botShot(bot, system, text, tag, { reviewRoute, signal })
   }
 
   /** @type {Map<string, {hash:string, text:string, at:number}>} */
@@ -3507,7 +3524,7 @@ export function install(rt) {
     return await memoryView(panelBody(panel))
   }
 
-  const { memoryReviews, forgetBotReview, forgetGroupReview } = installReview(rt, { root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, loadScopeAsync, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, botShot, languageNow, taskOwnerOf })
+  const { memoryReviews, memoryReviewChanged, forgetBotReview, forgetGroupReview } = installReview(rt, { root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, loadScopeAsync, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, reviewShot, languageNow, taskOwnerOf })
 
   const { tidyViewAsync, undoTidy, tidyNow, tidyTick, forgetScope: forgetTidyScope } = installTidy(rt, { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, USER, changedSince, changedSinceAsync, noteWindow, windowUsable, readdGuarded: readdGuardedAsync })
 
@@ -3534,6 +3551,7 @@ export function install(rt) {
 
   Object.assign(rt, {
     memoryEnabled: true, renewMemory, freshMemoryView, archiveBotMemory, archiveGroupMemory, memoryEndpoint, memoryEdit, memoryAdd, memoryReviews,
+    memoryReviewEnabled: reviewOn, memoryReviewChanged,
     memoryNews: () => Object.fromEntries(news), botShot, tidyMemoryNow: tidyNow, tidyMemoryTick: tidyTick, pruneMemorySnapshots: pruneSnapshotsAsync,
   })
 }

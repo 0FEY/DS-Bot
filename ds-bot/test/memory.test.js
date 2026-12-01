@@ -2972,6 +2972,84 @@ test('a turn whose Session moves to a fresh part before its review is still revi
   assert.deepEqual(Object.keys(JSON.parse(read('reviewed.json'))), ['chat:b2'])
 })
 
+test('an opt-in model routes automatic reviews, not memory panel calls', async (t) => {
+  const replies = [JSON.stringify({ changes: [] }), JSON.stringify({ changes: [] }), JSON.stringify({ reply: 'No changes.', changes: [] })]
+  const { ctx, call, requests, stop } = start({ replies, models: ['v4', 'flash'], config: { memoryReviewDelayMs: 0 } })
+  t.after(() => stop())
+  await call('state', {})
+  assert.equal((await call('set-prefs', { memoryReviewModel: 'deepseek/flash' })).value.memoryReviewModel, 'deepseek/flash')
+  for (const id of ['b2', 'g3']) {
+    ctx.emit('agent/status', { agent: { id }, status: 'idle' })
+    await reviewed(call)
+  }
+  assert.equal((await call('memory-ask', { botId: 'b2', text: 'What do you remember?' })).ok, true)
+  assert.deepEqual(requests.map(request => request.model), ['flash', 'flash', 'v4'])
+  assert.equal((await call('set-prefs', { memoryReviewModel: null })).value.memoryReviewModel, undefined)
+})
+
+test('a selected review API model keeps the profile fallback and does not replace a local CLI', async (t) => {
+  const replies = [{ text: '', finish: 'error', failure: '403 Forbidden' }, JSON.stringify({ changes: [] })]
+  const started = start({ replies, models: ['v4', 'flash', 'review'], defaultModel: 'flash', config: { memoryReviewDelayMs: 0 } })
+  const { ctx, call, requests, stop } = started
+  t.after(() => stop())
+  await call('state', {})
+  assert.equal((await call('set-prefs', { memoryReviewModel: 'deepseek/review' })).ok, true)
+  ctx.emit('agent/status', { agent: { id: 'g3' }, status: 'idle' })
+  await reviewed(call)
+  assert.deepEqual(requests.map(request => request.model), ['review', 'flash'])
+  const asked = onLocalAgent(started, JSON.stringify({ changes: [] }))
+  assert.equal((await call('set-prefs', { memoryReviewModel: 'local-codex-cli/gpt-5' })).ok, false)
+  assert.equal((await call('state', {})).value.prefs.memoryReviewModel, 'deepseek/review')
+  ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+  await reviewed(call)
+  assert.deepEqual(asked.map(request => `${request.route}/${request.model}`), ['local-codex-cli/gpt-5'])
+  assert.equal(requests.length, 2)
+})
+
+test('the automatic review preference switches off pending reviews without switching off memory', async (t) => {
+  const { ctx, call, section, tool, requests, stop } = start({ config: { memoryReviewDelayMs: 200 } })
+  t.after(() => stop())
+  await call('state', {})
+  assert.match(section('b2'), /After each of your turns/)
+  ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+  assert.equal((await call('state', {})).value.memoryReviews, 1)
+  assert.equal((await call('set-prefs', { memoryReview: false })).value.memoryReview, false)
+  assert.equal((await call('state', {})).value.memoryReviews, 0)
+  assert.match(section('b2'), /Call it in that same turn, before you reply/)
+  assert.match(await tool('bot_remember', { text: 'Likes tea' }, 'b2'), /^Saved/)
+  ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+  assert.equal((await call('state', {})).value.memoryReviews, 0)
+  assert.equal(requests.length, 0)
+  assert.equal((await call('set-prefs', { memoryReview: true })).value.memoryReview, undefined)
+  assert.match(section('b2'), /After each of your turns/)
+})
+
+test('switching off a running review ignores its late answer and persists across restart', async (t) => {
+  const answer = Promise.withResolvers()
+  const first = start({ replies: [answer.promise], models: ['v4', 'flash'], config: { memoryReviewDelayMs: 0 } })
+  t.after(() => first.stop({ keep: true }))
+  try {
+    await first.call('state', {})
+    assert.equal((await first.call('set-prefs', { memoryReviewModel: 'deepseek/flash' })).ok, true)
+    first.ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+    await until(() => first.requests.length === 1)
+    assert.equal((await first.call('set-prefs', { memoryReview: false })).ok, true)
+    assert.equal(first.requests[0].signal.aborted, true)
+  } finally {
+    answer.resolve(JSON.stringify({ changes: [{ op: 'add', text: 'The user likes tea' }] }))
+  }
+  await reviewed(first.call)
+  assert.equal(existsSync(join(first.home, 'memory', 'bots', 'b2', 'MEMORY.md')), false)
+  await first.stop({ keep: true })
+  const second = start({ home: first.home, config: { memoryReviewDelayMs: 0 } })
+  t.after(() => second.stop())
+  const state = (await second.call('state', {})).value
+  assert.equal(state.memoryReview, false)
+  assert.equal(state.prefs.memoryReviewModel, 'deepseek/flash')
+  second.ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+  assert.equal((await second.call('state', {})).value.memoryReviews, 0)
+})
+
 test('config.memoryReview false leaves memory to the Bots\' own bot_remember calls', async (t) => {
   const { ctx, call, section, requests, stop } = start({ config: { memoryReview: false, memoryReviewDelayMs: 0 } })
   t.after(() => stop())
