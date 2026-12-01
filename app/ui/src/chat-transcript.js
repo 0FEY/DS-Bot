@@ -582,9 +582,16 @@ export const Transcript = memo(function Transcript({
     const column = node.querySelector?.(':scope > .dsb-column')
     if (!column) return undefined
     const observer = new ResizeObserver(() => {
-      if (!follow.current || keep.current !== null || stopJumpCentering.current) return
+      if (keep.current !== null || stopJumpCentering.current) return
       const end = scrollEnd(node)
-      if (end !== lastScrollEndRef.current) pinTail(node, end)
+      if (follow.current) {
+        if (end !== lastScrollEndRef.current) pinTail(node, end)
+      } else if (end === 0) {
+        pinTail(node, end)
+        userBrokeFollowRef.current = false
+        follow.current = true
+        setFollowing(true)
+      }
     })
     observer.observe(column)
     observer.observe(node)
@@ -606,12 +613,10 @@ export const Transcript = memo(function Transcript({
       pinTail(node, end)
       return
     }
-    // Once the user intentionally scrolled upward, do NOT snap back on small trackpad
-    // ticks near the bottom (e.g. deltaY -4 -> dist 4); only re-engage follow when
-    // scrolling downward back to the bottom (dist <= 1).
-    const atBottom = userBrokeFollowRef.current
+    // With a scroll range, a reader who scrolled away must travel back down to rejoin the tail.
+    const atBottom = (end === 0 && keep.current === null) || (userBrokeFollowRef.current
       ? (dist <= 1 && delta > 0)
-      : dist < FOLLOW_PX
+      : dist < FOLLOW_PX)
     if (atBottom) {
       smoothScrollRef.current = null
       userBrokeFollowRef.current = false
