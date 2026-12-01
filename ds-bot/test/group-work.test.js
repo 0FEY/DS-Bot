@@ -1098,6 +1098,7 @@ test('replies a post waits for are work handed on: the answer to the Bot that as
   const host = await start(t)
   await host.tool('delegate_work', { to: 'Chief', goal: '让群里看一下文档' }, 'c')
   host.begin('a')
+  const before = Date.now()
   const posted = await host.tool('post_to_group', { group: 'Ops', message: '@Writer 看一下文档', report_back: true }, 'a')
   assert.match(posted, /your answer goes to Tester once all of it is back\.$/)
   host.finish('a', '已经让 Writer 去看了。')
@@ -1105,7 +1106,9 @@ test('replies a post waits for are work handed on: the answer to the Bot that as
   assert.equal(waiting.activity.a, 'waiting')
   assert.deepEqual([waiting.work.waiting.a.bots, waiting.work.waiting.a.rooms, waiting.work.waiting.a.for], [[], ['r1'], ['c']])
   // The menu gives up the wait by its group's name.
-  assert.deepEqual(waiting.work.waiting.a.waits.map(item => [item.room, item.name, typeof item.id, typeof item.at]), [['r1', 'Ops', 'string', 'number']])
+  assert.deepEqual(waiting.work.waiting.a.waits.map(item => [item.room, item.name, typeof item.id]), [['r1', 'Ops', 'string']])
+  const [{ at }] = waiting.work.waiting.a.waits
+  assert.ok(at >= before && at <= Date.now())
   const done = host.round('c1', host.takePost())
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
