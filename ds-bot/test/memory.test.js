@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -2234,13 +2235,19 @@ test('recall reads a topic again only once its file has changed', async (t) => {
   const memory = join(home, 'memory')
   const reads = []
   const realRead = fs.readFileSync
+  const realReadAsync = fsp.readFile
   fs.readFileSync = (path, ...rest) => {
     if (String(path).startsWith(memory) && String(path).endsWith('.md')) reads.push(String(path))
     return realRead(path, ...rest)
   }
+  fsp.readFile = (path, ...rest) => {
+    if (String(path).startsWith(memory) && String(path).endsWith('.md')) reads.push(String(path))
+    return realReadAsync(path, ...rest)
+  }
   syncBuiltinESMExports()
   t.after(() => {
     fs.readFileSync = realRead
+    fsp.readFile = realReadAsync
     syncBuiltinESMExports()
   })
   assert.match(textOf(await recallOf(ctx, 'b2', asked)), /发版前先跑真机检查/)
@@ -2271,13 +2278,19 @@ test('bot_recall search reads a file again only once it has changed, and still f
   const memory = join(home, 'memory')
   const reads = []
   const realRead = fs.readFileSync
+  const realReadAsync = fsp.readFile
   fs.readFileSync = (path, ...rest) => {
     if (String(path).startsWith(memory) && String(path).endsWith('.md')) reads.push(String(path))
     return realRead(path, ...rest)
   }
+  fsp.readFile = (path, ...rest) => {
+    if (String(path).startsWith(memory) && String(path).endsWith('.md')) reads.push(String(path))
+    return realReadAsync(path, ...rest)
+  }
   syncBuiltinESMExports()
   t.after(() => {
     fs.readFileSync = realRead
+    fsp.readFile = realReadAsync
     syncBuiltinESMExports()
   })
   assert.equal(await search(), first)

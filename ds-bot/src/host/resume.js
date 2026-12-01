@@ -941,6 +941,22 @@ export function install(rt) {
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.reconcileApiRuns?.()
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      // Recover any delegation interrupted mid-`spawnBotHandoffTask` before session binding finished:
+      // the previous process is gone so its foreground turn is no longer active; bind to the callee's
+      // current chat session atomically so the generic sweep does not fail it as unresolvable.
+      try {
+        const pendingBinds = coordDb.listWorks({ limit: null }).filter(w =>
+          w && !['done', 'failed', 'stopped'].includes(w.status) && w.meta?.pendingSessionBind === true && !w.sessionId
+        )
+        for (const w of pendingBinds) {
+          const fallbackSid = rt.resolveLogicalSession?.(w.logicalAddress) ?? rt.chatOf?.(w.botId)
+          if (typeof fallbackSid === 'string' && fallbackSid !== '') {
+            coordDb.rebindSession(w.workId, fallbackSid, { enqueue: true, reason: 'restart_pending_bind_recovered' })
+          }
+        }
+      } catch (error) {
+        rt.warn?.('ds-bot: recovering unbound delegations on startup failed: %s', error?.message ?? error)
+      }
       // Invariant sweep, always last before the scheduler wakes: no live work may sit in
       // `waiting` with zero open required waits. Every wait-closing path repairs its waiter
       // atomically now, but a database recovered from a crash before those repairs existed
@@ -1046,6 +1062,7 @@ export function install(rt) {
 
   Object.assign(rt, {
     adoptLiveWork,
+    isAdoptingLiveWork: () => adopting !== null,
     migrateLegacyToCoordDb,
     hasPendingRecovery,
     hasPendingTaskReport,

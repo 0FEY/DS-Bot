@@ -2014,7 +2014,7 @@ export function install(rt) {
     return { ...task, sessionId, forked }
   }
 
-  async function stopTask(bot, task, reason = 'stopped', { notifyForeground = false } = {}) {
+  async function stopTask(bot, task, reason = 'stopped', { notifyForeground = false, settleWork = true } = {}) {
     if (bot === undefined || task === undefined) return false
     const wasActive = isActiveTask(task)
     const sessionId = task.sessionId
@@ -2022,11 +2022,12 @@ export function install(rt) {
       if (wasActive) {
         // Mark stopped and save before cancelling so the ensuing turn/end never
         // misclassifies the cancellation as a completed task.
-        await settleTask(bot, task, 'stopped', { error: reason, notifyForeground })
+        await settleTask(bot, task, 'stopped', { error: reason, notifyForeground, settleWork })
       }
     } finally {
       // Always cancel approvals, shell jobs, and the running agent even if saving or
-      // foreground delivery failed (e.g. disk full).
+      // foreground delivery failed (e.g. disk full) or an external settlement already
+      // transitioned the task status.
       rt.cancelApprovals?.(sessionId)
       const jobs = ctx.get?.('jobs')
       let killedJobs = false
@@ -2042,9 +2043,16 @@ export function install(rt) {
     return wasActive
   }
 
-  async function stopAllTasksOfBot(bot, reason = 'stopped') {
+  async function stopAllTasksOfBot(bot, reason = 'stopped', { tasks } = {}) {
     const rooms = new Set()
+    const targets = new Map()
+    for (const task of Array.isArray(tasks) ? tasks : []) {
+      if (task?.id !== undefined) targets.set(task.id, task)
+    }
     for (const task of activeTasksOf(bot)) {
+      targets.set(task.id, task)
+    }
+    for (const task of targets.values()) {
       if (task.roomId !== undefined) rooms.add(task.roomId)
       await stopTask(bot, task, reason, { notifyForeground: false })
     }
@@ -2442,9 +2450,11 @@ export function install(rt) {
       emitTaskEvent('task.resumed', bot, task, { approvalId: data.id, outcome: data.outcome })
     }
   })
+  let offWorkSettled
   ctx.effect?.(() => () => {
     disposed = true
     offApproval?.()
+    offWorkSettled?.()
     offSavedWalCleanup?.()
     if (reconcileRetryTimer !== undefined) {
       clearTimeout(reconcileRetryTimer)
@@ -4734,6 +4744,15 @@ export function install(rt) {
       }
       return
     }
+    if (event?.type === 'turn/start') {
+      const found = taskBySession(session?.id)
+      if (found?.task?.status === 'waiting_work') {
+        found.task.status = 'running'
+        found.task.updatedAt = Date.now()
+        void rt.save().catch(() => {})
+      }
+      return
+    }
     if (event?.type !== 'turn/end') return
     const id = session?.id
     const found = taskBySession(id)
@@ -4767,17 +4786,98 @@ export function install(rt) {
   })
   rt.onSessionReleased?.(forgetTaskSession)
 
+  offWorkSettled = rt.onWorkSettled?.(({ work, outcome, summary, error } = {}) => {
+    const workId = work?.workId
+    if (typeof workId !== 'string' || workId === '') return
+    let matched
+    for (const bot of Object.values(state.bots ?? {})) {
+      for (const task of bot?.tasks ?? []) {
+        if (isActiveTask(task) && taskWorkIdOf(task) === workId) {
+          matched = { bot, task }
+          break
+        }
+      }
+      if (matched !== undefined) break
+    }
+    if (matched === undefined) return
+    const canSync = matched.task.status === 'waiting_work'
+      || (outcome === 'stopped' && rt.live.get(matched.task.sessionId)?.turn === undefined)
+    if (!canSync) return
+    const { bot, task } = matched
+    queueMicrotask(() => {
+      if (!isActiveTask(task) || settling.has(task.id)) return
+      if (task.status !== 'waiting_work' && outcome !== 'stopped') return
+      if (rt.live.get(task.sessionId)?.turn !== undefined) return
+      const taskOutcome = outcome === 'done' ? 'completed' : outcome === 'failed' ? 'failed' : 'stopped'
+      if (taskOutcome === 'stopped') {
+        const stopReason = error?.message ?? work.error?.message ?? 'stopped'
+        void stopTask(bot, task, stopReason, {
+          notifyForeground: false,
+          settleWork: false,
+        })
+          .then((stopped) => {
+            if (stopped && task.roomId !== undefined) {
+              return rt.reconcileStoppedRoomTask?.(task.roomId, bot.id)
+            }
+          })
+          .catch(err => rt.warn('ds-bot: syncing settled task %s failed: %s', task.id, err))
+        return
+      }
+      void settleTask(bot, task, taskOutcome, {
+        text: summary ?? work.resultSummary ?? '',
+        error: error?.message ?? work.error?.message,
+        notifyForeground: task.origin !== 'bot-handoff',
+        settleWork: false,
+      }).catch(err => rt.warn('ds-bot: syncing settled task %s failed: %s', task.id, err))
+    })
+  })
+
   async function handleTurnEnd(bot, task, reason, failure, said) {
     if (!isActiveTask(task) || settling.has(task.id)) return
+    const coordWorkId = taskWorkIdOf(task)
+    if (coordWorkId !== undefined) {
+      // Wait for any in-flight async D2 pre-commit ownership check in `dsh-adapter.js` so
+      // transient-retry pauses / verification transitions commit before we inspect `coordDb`.
+      await rt.awaitPendingTurnVerification?.(coordWorkId)
+      if (!isActiveTask(task) || settling.has(task.id)) return
+    }
+    // Honor durable coordination states owned by `dsh-adapter.js` (`paused` for bounded
+    // transient retry, `needs_verification`, `waiting`, or an already-resumed retry) so a
+    // task's turn-end microtask never preempts retry timers or clobbers verification holds.
+    const dbWork = writableCoordDb() && coordWorkId !== undefined ? rt.coordDb.getWork(coordWorkId) : undefined
+    if (dbWork !== undefined) {
+      if (dbWork.status === 'paused' || dbWork.status === 'needs_verification' || dbWork.status === 'waiting') {
+        if (task.status !== 'waiting_work') {
+          task.status = 'waiting_work'
+          task.updatedAt = Date.now()
+          await rt.save()
+        }
+        return
+      }
+      if (dbWork.status === 'queued'
+        || (dbWork.status === 'running' && rt.hasActiveWorkClaim?.(coordWorkId, dbWork.claimToken) === true)) {
+        return
+      }
+    }
+    const workAlreadyTerminal = dbWork !== undefined && ['done', 'failed', 'stopped'].includes(dbWork.status)
     // 3. Turn cancelled externally (not disposed, not already stopped).
     if (reason?.kind === 'aborted') {
-      await settleTask(bot, task, 'stopped', { error: reason.reason?.reason ?? reason.reason?.kind ?? 'cancelled', notifyForeground: true })
+      await settleTask(bot, task, 'stopped', {
+        error: reason.reason?.reason ?? reason.reason?.kind ?? 'cancelled',
+        notifyForeground: true,
+        settleWork: !workAlreadyTerminal,
+      })
       return
     }
     // 4. Turn ended in model/runtime error.
     if (reason?.kind === 'error' || failure !== undefined) {
-      const msg = failure?.message || failure?.code || reason?.error?.message || reason?.message || 'model call failed'
-      await settleTask(bot, task, 'failed', { text: said, error: msg, notifyForeground: true })
+      const msg = dbWork?.error?.message || failure?.message || failure?.code || reason?.error?.message || reason?.message || 'model call failed'
+      await settleTask(bot, task, 'failed', {
+        text: said,
+        error: msg,
+        notifyForeground: true,
+        settleWork: !workAlreadyTerminal,
+      })
       return
     }
     // 5. Ignore part-switch handoff acknowledgment turns, or a new turn / follow-up / retry already in flight.
