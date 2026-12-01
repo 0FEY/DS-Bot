@@ -520,7 +520,8 @@ export function install(rt) {
   // came from: what those serve is unknown, which is not the same as serving nothing.
   async function listedCatalog({ fresh = false, localReasoning = true } = {}) {
     const kept = () => ({ entries: answerable(catalogCache.value), failed: catalogCache.failed ?? new Set() })
-    if (!fresh && localReasoning && Date.now() - catalogCache.at < CATALOG_TTL_MS && catalogCache.value.length > 0) return kept()
+    if (!fresh && localReasoning && Date.now() - catalogCache.at < CATALOG_TTL_MS
+      && (catalogCache.value.length > 0 || catalogCache.failed?.size > 0)) return kept()
     // The host is gone: the last answer stands, and no service is read again.
     const service = llm()
     if (service === undefined) return kept()
@@ -565,8 +566,15 @@ export function install(rt) {
       const reasoning = await reasoningOf(entry.ref)
       if (reasoning !== undefined) entry.reasoning = reasoning
     }))
+    if (localReasoning && read < keptRead && keptRead > droppedAt) return kept()
+    if (read < droppedAt) {
+      const live = new Set(llm()?.listProviders().map(provider => provider.id))
+      return {
+        entries: answerable(entries.filter(entry => live.has(entry.provider))),
+        failed: new Set([...failed].filter(id => live.has(id))),
+      }
+    }
     if (localReasoning) {
-      if (read < keptRead || read < droppedAt) return kept()
       keptRead = read
       catalogCache = { at: Date.now(), value: entries, failed }
     }

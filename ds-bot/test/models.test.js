@@ -172,6 +172,29 @@ test('a fresh catalog sees a model list changed in DSH settings at once', async 
   assert.deepEqual((await rt.catalog({ fresh: true })).filter(entry => entry.provider === 'deepseek').map(entry => entry.id), ['deepseek-flash', 'deepseek-v4-pro'])
 })
 
+test('an all-failed catalog is reused until refreshed, dropped, or expired', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { rt } = bench()
+  const warnings = []
+  rt.warn = (...args) => warnings.push(args)
+  rt.ctx.llm.listModels = async () => { throw new Error('timed out') }
+  await rt.catalog({ fresh: true })
+  assert.equal(warnings.length, 2)
+  assert.deepEqual(await rt.catalog(), [])
+  assert.equal(await rt.desiredModel({ model: 'deepseek/v4-flash' }), 'deepseek/v4-flash')
+  assert.equal(await rt.desiredModel({ model: 'stepfun/step-5' }), 'stepfun/step-5')
+  assert.equal(warnings.length, 2)
+
+  await rt.catalog({ fresh: true })
+  assert.equal(warnings.length, 4)
+  rt.dropCatalog()
+  await rt.catalog()
+  assert.equal(warnings.length, 6)
+  t.mock.timers.tick(10_000)
+  await rt.catalog()
+  assert.equal(warnings.length, 8)
+})
+
 test('applying a Bot model leaves the DSH default as the user set it', async () => {
   const { rt, selected, current } = bench()
   const bot = { id: 'b1', model: 'deepseek/v4-flash' }
@@ -900,14 +923,28 @@ test('dropping the catalog while a read is pending prevents it from filling the 
   }
   const older = rt.catalog()
   await asked
-  providers.deepseek = []
+  delete providers.deepseek
   rt.dropCatalog()
   release(new Set())
-  await older
+  assert.deepEqual((await older).map(entry => entry.ref), ['stepfun/step-5'])
   assert.deepEqual(rt.cachedCatalog(), [])
   rt.missingKeys = undefined
   assert.deepEqual((await rt.catalog()).map(entry => entry.ref), ['stepfun/step-5'])
 })
+
+for (const removeProvider of [false, true]) {
+  test(`an invalidated listing failure ${removeProvider ? 'does not protect a removed provider' : 'still protects a live provider'}`, async () => {
+    const { rt, providers } = bench({ providers: { custom: ['x'], stepfun: ['step-5'] } })
+    const bot = { model: 'custom/x' }
+    const older = heldListing(rt, () => rt.desiredModel(bot), 'custom')
+    await older.asked
+    if (removeProvider) delete providers.custom
+    rt.dropCatalog()
+    older.fail()
+    assert.equal(await older.read, removeProvider ? 'stepfun/step-5' : 'custom/x')
+    assert.deepEqual(rt.cachedCatalog(), [])
+  })
+}
 
 test('a malformed saved model ref falls back to a served model', async () => {
   const { rt } = bench()
