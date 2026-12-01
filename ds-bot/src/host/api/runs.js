@@ -1439,7 +1439,13 @@ export function createRunCoordinator(rt, auth) {
 
   async function startBotRun({ principal, bot, text, mode = 'chat', title, attachments = [], idempotencyKey }) {
     if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
-    const cleanMode = mode === 'task' ? 'task' : 'chat'
+    if (mode === 'task') {
+      throw Object.assign(
+        new Error('External API mode="task" was retired because per-Bot background task sessions were removed (#2808). Use mode="chat" instead.'),
+        { status: 410, code: 'bot/unsupported' },
+      )
+    }
+    const cleanMode = 'chat'
     const cleanText = String(text ?? '').trim()
     if (cleanText === '' && attachments.length === 0) {
       throw Object.assign(new Error('Message text or attachments required'), { status: 400, code: 'api/invalid' })

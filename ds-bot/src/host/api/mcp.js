@@ -22,14 +22,13 @@ const TOOL_SPECS = [
   {
     name: 'dsbot_send_to_bot',
     scope: 'message',
-    description: 'Send a message or start a background task for an authorized Bot. Supports waitSeconds to wait synchronously for completion or waiting_human.',
+    description: 'Send a message to an authorized Bot. Supports waitSeconds to wait synchronously for completion or waiting_human.',
     inputSchema: {
       type: 'object',
       properties: {
         bot: { type: 'string', description: 'Bot ID or exact name' },
-        text: { type: 'string', description: 'Message or task instructions' },
-        mode: { type: 'string', enum: ['chat', 'task'], description: 'chat (default) or task (forked background task)' },
-        title: { type: 'string', description: 'Optional short title when mode is task' },
+        text: { type: 'string', description: 'Message instructions' },
+        mode: { type: 'string', enum: ['chat'], description: 'chat (default)' },
         waitSeconds: { type: 'number', description: 'Seconds to wait before returning (default 0, max 300)' },
         idempotencyKey: { type: 'string', description: 'Optional idempotency key to prevent duplicate execution on retries' },
       },

@@ -114,13 +114,11 @@ function openItem(item, actions) {
   if (item.roomId !== undefined) {
     actions.openSession(item.roomId)
     actions.closeInbox?.()
-    if (item.taskId !== undefined) actions.openTaskDeck?.(item.roomId, item.taskId)
-    else if (item.kind === 'approval' || item.kind === 'computer') actions.openApproval?.(item.roomId)
+    if (item.kind === 'approval' || item.kind === 'computer') actions.openApproval?.(item.roomId)
     else if (item.kind === 'goal') actions.openGoal?.(item.roomId)
   } else if (item.botId !== undefined) {
     actions.openSession(item.botId)
     actions.closeInbox?.()
-    if (item.taskId !== undefined) actions.openTaskDeck?.(item.botId, item.taskId)
   } else {
     actions.closeInbox?.()
   }

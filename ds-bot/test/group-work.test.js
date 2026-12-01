@@ -4939,14 +4939,11 @@ test('instant work tools record worked without 15s grace yield, while read_docum
     assert.ok(kinds(first()).some(([kind, who]) => kind === 'working' && who === 'Writer'), 'read_document must yield after grace')
   }
 
-  // 3) bgRunning branch: member finishes with active group background task and 0 direct tool events -> yields working.
+  // 3) bgRunning branch: member finishes with active DSH subagent and 0 direct tool events -> yields working.
   {
     const host = await start(t)
-    rt.botOf('b').tasks = [{
-      id: 'bt-bg-1', title: 'Index docs', sessionId: 'bt-bg-sess', status: 'running',
-      roomId: 'r1', fromPart: 'gb', startedAt: Date.now(), updatedAt: Date.now(),
-    }]
-    rt.taskOwners.set('bt-bg-sess', { botId: 'b', taskId: 'bt-bg-1', roomId: 'r1' })
+    const prevHasSubagents = rt.hasSubagents
+    rt.hasSubagents = sid => sid === 'gb' || prevHasSubagents?.(sid) === true
     const first = host.round('c-bg', host.say('@Writer start background job'))
     await settle(() => host.agentOf('gb').calls.length === 1)
     host.begin('gb')

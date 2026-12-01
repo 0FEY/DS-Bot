@@ -155,12 +155,11 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on llm/stream',
     'on session/event',
     'on agent/disposed',
-    // bot-tasks.js: approval status bridge, foreground inbox handoff, and turn/end task settlement.
-    'effect ds-bot: bot-tasks approval bridge',
+    // bot-tasks.js: retired L3/L4 cleanup, send-admission RPC tracking, and group-relay discard hooks.
+    'effect ds-bot: retired bot-tasks cleanup',
     'on agent/inbox/inserted',
     'on agent/inbox/discarded',
     'on session/event',
-    'on agent/disposed',
     // changes.js: the announced workspace/changes turn, remembered for the group row.
     'on session/event',
     'on llm/stream',

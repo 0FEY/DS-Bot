@@ -1274,12 +1274,13 @@ async function makeFullProductionRuntime({ home = makeHome(), preserveState = fa
 }
 
 describe('dsh-adapter cross-module production regressions', () => {
-  it('bot-handoff background task honors transient retry backoff, pre-commit D2 verification, and needs_verification without bot-tasks preempting it', async () => {
+  it('delegated work honors transient retry backoff, pre-commit D2 verification, and needs_verification on target chat', async () => {
     const { rt, agentMap, emitSessionEvent, cleanup } = await makeFullProductionRuntime({ backoffMs: 25 })
     try {
       const botA = rt.botOf('a')
       const botB = rt.botOf('b')
-      // 1. Pre-tool transient 503 on a bot-handoff task: must stay paused & retry instead of being force-settled failed.
+      const dmB = agentMap.get('dm-b')
+      // 1. Pre-tool transient 503 on a delegated work: must stay paused & retry instead of failing.
       const exchangeId = 'ex-handoff-retry'
       const { work } = rt.openCall({
         workId: exchangeId,
@@ -1287,59 +1288,47 @@ describe('dsh-adapter cross-module production regressions', () => {
         callerBotId: botA.id,
         calleeBotId: botB.id,
         returnAddr: 'fg:a',
-        title: 'Build feature in background',
+        sessionId: 'dm-b',
+        title: 'Build feature on peer chat',
         initialMessage: {
           dedupKey: `call:${exchangeId}:request`,
           senderAddress: 'fg:a',
           senderBotId: botA.id,
-          bodyPreview: 'Build feature in background',
-          wake: false,
-          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Build feature in background', exchangeId },
+          bodyPreview: 'Build feature on peer chat',
+          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Build feature on peer chat', exchangeId },
         },
       })
-      const spawned = await rt.spawnBotHandoffTask(botB, 'dm-b', {
-        fromBot: botA,
-        text: 'Build feature in background',
-        exchangeId,
-        reuseWork: true,
-        deliver: false,
-      })
-      rt.coordDb.requeueInterruptedWork(work.workId, { reason: 'bot_handoff_bound' })
       await rt.kickScheduler({ botId: 'b', workId: work.workId })
 
-      const taskAgent = agentMap.get(spawned.sessionId)
-      assert.equal(taskAgent.followups.length, 1)
-      const firstSent = taskAgent.followups[0].msg
+      assert.equal(dmB.followups.length, 1)
+      const firstSent = dmB.followups[0].msg
 
-      emitSessionEvent(spawned.sessionId, { type: 'turn/start', data: { turn: 1 } })
-      emitSessionEvent(spawned.sessionId, { type: 'user/message', data: { source: firstSent.source, content: firstSent.content } })
-      emitSessionEvent(spawned.sessionId, {
+      emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent('dm-b', { type: 'user/message', data: { source: firstSent.source, content: firstSent.content } })
+      emitSessionEvent('dm-b', {
         type: 'turn/end',
         data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'temporary 503' } } },
       })
 
-      // Flush microtasks so `bot-tasks.js`'s `handleTurnEnd` runs BEFORE the 25ms backoff timer fires.
       await new Promise(resolve => setTimeout(resolve, 5))
-      assert.equal(rt.coordDb.getWork(work.workId).status, 'paused', 'bot-tasks must not preempt transient retry pause')
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'paused', 'transient 503 before tools must enter retry pause')
       assert.equal(rt.coordDb.getWork(work.workId).pauseReason, 'transient_failure_retry')
-      assert.equal(rt.taskBySession(spawned.sessionId).task.status, 'waiting_work')
 
       // Backoff timer fires and dispatches attempt 2 cleanly.
-      await waitUntil(() => taskAgent.followups.length === 2, 2000)
-      const secondSent = taskAgent.followups[1].msg
-      emitSessionEvent(spawned.sessionId, { type: 'turn/start', data: { turn: 2 } })
-      assert.equal(rt.taskBySession(spawned.sessionId).task.status, 'running')
-      emitSessionEvent(spawned.sessionId, { type: 'user/message', data: { source: secondSent.source, content: secondSent.content } })
-      emitSessionEvent(spawned.sessionId, {
+      await waitUntil(() => dmB.followups.length === 2, 2000)
+      const secondSent = dmB.followups[1].msg
+      emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 2 } })
+      emitSessionEvent('dm-b', { type: 'user/message', data: { source: secondSent.source, content: secondSent.content } })
+      emitSessionEvent('dm-b', {
         type: 'assistant/message',
         data: { message: { content: [{ type: 'text', text: 'Recovered on attempt 2' }] } },
       })
-      emitSessionEvent(spawned.sessionId, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+      emitSessionEvent('dm-b', { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
 
-      await waitUntil(() => rt.coordDb.getWork(work.workId).status === 'done' && rt.taskById(spawned.id)?.task.status === 'completed', 2000)
+      await waitUntil(() => rt.coordDb.getWork(work.workId).status === 'done', 2000)
       assert.equal(rt.coordDb.getWork(work.workId).status, 'done')
 
-      // 2. Post-tool transient 503 on a second bot-handoff task: must stay `needs_verification` (not failed).
+      // 2. Post-tool transient 503 on a second delegation: must stay `needs_verification` (not failed).
       const exchange2 = 'ex-handoff-verify'
       const { work: work2 } = rt.openCall({
         workId: exchange2,
@@ -1347,42 +1336,33 @@ describe('dsh-adapter cross-module production regressions', () => {
         callerBotId: botA.id,
         calleeBotId: botB.id,
         returnAddr: 'fg:a',
-        title: 'Run mutating tool in background',
+        sessionId: 'dm-b',
+        title: 'Run mutating tool on peer chat',
         initialMessage: {
           dedupKey: `call:${exchange2}:request`,
           senderAddress: 'fg:a',
           senderBotId: botA.id,
-          bodyPreview: 'Run mutating tool in background',
-          wake: false,
-          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Run mutating tool in background', exchangeId: exchange2 },
+          bodyPreview: 'Run mutating tool on peer chat',
+          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Run mutating tool on peer chat', exchangeId: exchange2 },
         },
       })
-      const spawned2 = await rt.spawnBotHandoffTask(botB, 'dm-b', {
-        fromBot: botA,
-        text: 'Run mutating tool in background',
-        exchangeId: exchange2,
-        reuseWork: true,
-        deliver: false,
-      })
-      rt.coordDb.requeueInterruptedWork(work2.workId, { reason: 'bot_handoff_bound' })
       await rt.kickScheduler({ botId: 'b', workId: work2.workId })
-      const taskAgent2 = agentMap.get(spawned2.sessionId)
-      const sent2 = taskAgent2.followups[0].msg
+      await waitUntil(() => dmB.followups.length === 3, 2000)
+      const sent2 = dmB.followups[2].msg
 
-      emitSessionEvent(spawned2.sessionId, { type: 'turn/start', data: { turn: 1 } })
-      emitSessionEvent(spawned2.sessionId, { type: 'user/message', data: { source: sent2.source, content: sent2.content } })
-      emitSessionEvent(spawned2.sessionId, { type: 'tool/call', data: { callId: 'c1', name: 'bash', arguments: '{"cmd":"touch x"}' } })
-      emitSessionEvent(spawned2.sessionId, {
+      emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 3 } })
+      emitSessionEvent('dm-b', { type: 'user/message', data: { source: sent2.source, content: sent2.content } })
+      emitSessionEvent('dm-b', { type: 'tool/call', data: { callId: 'c1', name: 'bash', arguments: '{"cmd":"touch x"}' } })
+      emitSessionEvent('dm-b', {
         type: 'turn/end',
-        data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'post-tool 503' } } },
+        data: { turn: 3, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'post-tool 503' } } },
       })
 
       await new Promise(resolve => setTimeout(resolve, 25))
-      assert.equal(rt.coordDb.getWork(work2.workId).status, 'needs_verification', 'bot-tasks must preserve needs_verification')
-      assert.equal(rt.taskBySession(spawned2.sessionId).task.status, 'waiting_work')
+      assert.equal(rt.coordDb.getWork(work2.workId).status, 'needs_verification', 'post-tool 503 must hold in needs_verification')
 
-      // 3. Pre-commit transient 503 on a bot-handoff task (no user/message yet; async D2 verification):
-      // bot-tasks must await pending D2 verification instead of failing the task before retry pause commits.
+      // 3. Pre-commit transient 503 on a third delegation (no user/message yet; async D2 verification):
+      // must verify via D2 and enter transient retry pause cleanly.
       const exchange3 = 'ex-handoff-precommit'
       const { work: work3 } = rt.openCall({
         workId: exchange3,
@@ -1390,45 +1370,36 @@ describe('dsh-adapter cross-module production regressions', () => {
         callerBotId: botA.id,
         calleeBotId: botB.id,
         returnAddr: 'fg:a',
+        sessionId: 'dm-b',
         title: 'Pre-commit transient retry',
         initialMessage: {
           dedupKey: `call:${exchange3}:request`,
           senderAddress: 'fg:a',
           senderBotId: botA.id,
           bodyPreview: 'Pre-commit transient retry',
-          wake: false,
           payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Pre-commit transient retry', exchangeId: exchange3 },
         },
       })
-      const spawned3 = await rt.spawnBotHandoffTask(botB, 'dm-b', {
-        fromBot: botA,
-        text: 'Pre-commit transient retry',
-        exchangeId: exchange3,
-        reuseWork: true,
-        deliver: false,
-      })
-      rt.coordDb.requeueInterruptedWork(work3.workId, { reason: 'bot_handoff_bound' })
       await rt.kickScheduler({ botId: 'b', workId: work3.workId })
-      const taskAgent3 = agentMap.get(spawned3.sessionId)
-      const sent3 = taskAgent3.followups[0].msg
+      await waitUntil(() => dmB.followups.length === 4, 2000)
+      const sent3 = dmB.followups[3].msg
 
-      emitSessionEvent(spawned3.sessionId, {
+      emitSessionEvent('dm-b', {
         type: 'agent/inbox/spliced',
         data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [{ id: 'm-pre-3', source: sent3.source }] },
       })
-      emitSessionEvent(spawned3.sessionId, { type: 'turn/start', data: { turn: 1 } })
-      emitSessionEvent(spawned3.sessionId, {
+      emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 4 } })
+      emitSessionEvent('dm-b', {
         type: 'agent/inbox/spliced',
         data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'claimed' },
       })
-      emitSessionEvent(spawned3.sessionId, {
+      emitSessionEvent('dm-b', {
         type: 'turn/end',
-        data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'pre-commit 503' } } },
+        data: { turn: 4, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'pre-commit 503' } } },
       })
 
       await waitUntil(() => rt.coordDb.getWork(work3.workId).status === 'paused', 1000)
-      assert.equal(rt.taskBySession(spawned3.sessionId).task.status, 'waiting_work')
-      await waitUntil(() => taskAgent3.followups.length === 2, 2000)
+      await waitUntil(() => dmB.followups.length === 5, 2000)
     } finally {
       await cleanup()
     }
@@ -1720,11 +1691,12 @@ describe('dsh-adapter cross-module production regressions', () => {
     }
   })
 
-  it('cancelling a needs_verification delegation via cancelWorkByUser settles its waiting_work background task cleanly without double-emitting', async () => {
+  it('cancelling a needs_verification delegation via cancelWorkByUser settles cleanly without double-emitting', async () => {
     const { rt, agentMap, emitSessionEvent, cleanup } = await makeFullProductionRuntime({ backoffMs: 25 })
     try {
       const botA = rt.botOf('a')
       const botB = rt.botOf('b')
+      const dmB = agentMap.get('dm-b')
       const settledByWorkId = new Map()
       const off = rt.onWorkSettled?.((ev) => {
         const id = ev?.work?.workId
@@ -1739,49 +1711,36 @@ describe('dsh-adapter cross-module production regressions', () => {
         callerBotId: botA.id,
         calleeBotId: botB.id,
         returnAddr: 'fg:a',
+        sessionId: 'dm-b',
         title: 'Run mutating tool then hold',
         initialMessage: {
           dedupKey: `call:${exchangeId}:request`,
           senderAddress: 'fg:a',
           senderBotId: botA.id,
           bodyPreview: 'Run mutating tool then hold',
-          wake: false,
           payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Run mutating tool then hold', exchangeId },
         },
       })
-      const spawned = await rt.spawnBotHandoffTask(botB, 'dm-b', {
-        fromBot: botA,
-        text: 'Run mutating tool then hold',
-        exchangeId,
-        reuseWork: true,
-        deliver: false,
-      })
-      rt.coordDb.requeueInterruptedWork(work.workId, { reason: 'bot_handoff_bound' })
       await rt.kickScheduler({ botId: 'b', workId: work.workId })
-      const taskAgent = agentMap.get(spawned.sessionId)
-      const sent = taskAgent.followups[0].msg
+      const sent = dmB.followups[0].msg
 
-      emitSessionEvent(spawned.sessionId, { type: 'turn/start', data: { turn: 1 } })
-      emitSessionEvent(spawned.sessionId, { type: 'user/message', data: { source: sent.source, content: sent.content } })
-      emitSessionEvent(spawned.sessionId, { type: 'tool/call', data: { callId: 'c1', name: 'bash' } })
-      emitSessionEvent(spawned.sessionId, { type: 'tool/result', data: { callId: 'c1', message: { content: 'ok' } } })
-      emitSessionEvent(spawned.sessionId, {
+      emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent('dm-b', { type: 'user/message', data: { source: sent.source, content: sent.content } })
+      emitSessionEvent('dm-b', { type: 'tool/call', data: { callId: 'c1', name: 'bash' } })
+      emitSessionEvent('dm-b', { type: 'tool/result', data: { callId: 'c1', message: { content: 'ok' } } })
+      emitSessionEvent('dm-b', {
         type: 'turn/end',
         data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'post-tool 503' } } },
       })
 
-      await waitUntil(() => rt.coordDb.getWork(work.workId).status === 'needs_verification'
-        && rt.taskById(spawned.id)?.task.status === 'waiting_work', 2000)
+      await waitUntil(() => rt.coordDb.getWork(work.workId).status === 'needs_verification', 2000)
 
       // Cancel via the user-facing production entry point (`tools.js` cancelWorkByUser -> handoffs.cancelWork -> abortWorkExecution).
       const cancelled = await rt.cancelWorkByUser(work.workId, 'Cancelled from work panel')
       assert.equal(cancelled, true)
 
-      await waitUntil(() => rt.taskById(spawned.id)?.task.status === 'stopped', 2000)
       assert.equal(rt.coordDb.getWork(work.workId).status, 'stopped')
-      const settledTask = rt.taskById(spawned.id)?.task
-      assert.equal(settledTask.status, 'stopped')
-      assert.equal(settledTask.error, 'Cancelled from work panel')
+      assert.equal(rt.coordDb.getWork(work.workId).error?.message, 'Cancelled from work panel')
       assert.equal(settledByWorkId.get(work.workId), 1, 'work settlement must fire exactly once even when cancelWork precedes abortWorkExecution')
       off?.()
     } finally {
@@ -1789,13 +1748,14 @@ describe('dsh-adapter cross-module production regressions', () => {
     }
   })
 
-  it('cancelling a parent delegation with cascadeChildren settles cascaded needs_verification and queued child background tasks without double-emitting', async () => {
+  it('cancelling a parent delegation with cascadeChildren settles cascaded needs_verification and queued child delegations without double-emitting', async () => {
     const { rt, agentMap, makeProdAgent, emitSessionEvent, cleanup } = await makeFullProductionRuntime({ backoffMs: 25 })
     try {
       const botA = rt.botOf('a')
       const botB = rt.botOf('b')
+      const dmB = agentMap.get('dm-b')
       // Add a third Bot `c` so the call chain `a -> b -> c` is acyclic.
-      makeProdAgent('dm-c')
+      const dmC = makeProdAgent('dm-c')
       rt.state.bots.c = { id: 'c', name: 'Worker', role: 'Specialist', sessionId: 'dm-c', createdAt: 3 }
       rt.chatOwners.set('dm-c', 'c')
       await rt.save()
@@ -1803,7 +1763,7 @@ describe('dsh-adapter cross-module production regressions', () => {
       const settledEvents = []
       const off = rt.onWorkSettled?.(ev => settledEvents.push(ev))
 
-      // Parent delegation on Bot B (held in waiting_work because it has open children).
+      // Parent delegation on Bot B (`dm-b`).
       const parentEx = 'ex-cascade-parent'
       const { work: parentWork } = rt.openCall({
         workId: parentEx,
@@ -1811,29 +1771,20 @@ describe('dsh-adapter cross-module production regressions', () => {
         callerBotId: botA.id,
         calleeBotId: botB.id,
         returnAddr: 'fg:a',
+        sessionId: 'dm-b',
         title: 'Parent orchestration',
         initialMessage: {
           dedupKey: `call:${parentEx}:request`,
           senderAddress: 'fg:a',
           senderBotId: botA.id,
           bodyPreview: 'Parent orchestration',
-          wake: false,
           payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Parent orchestration', exchangeId: parentEx },
         },
       })
-      const parentTask = await rt.spawnBotHandoffTask(botB, 'dm-b', {
-        fromBot: botA,
-        text: 'Parent orchestration',
-        exchangeId: parentEx,
-        reuseWork: true,
-        deliver: false,
-      })
-      rt.coordDb.requeueInterruptedWork(parentWork.workId, { reason: 'bot_handoff_bound' })
       await rt.kickScheduler({ botId: 'b', workId: parentWork.workId })
-      const parentAgent = agentMap.get(parentTask.sessionId)
-      const parentSent = parentAgent.followups[0].msg
+      const parentSent = dmB.followups[0].msg
 
-      // Child 1 on Bot C: post-tool 503 -> `needs_verification`, task in `waiting_work`.
+      // Child 1 on Bot C (`dm-c`): post-tool 503 -> `needs_verification`.
       const child1Ex = 'ex-cascade-child-verify'
       const { work: child1Work } = rt.openCall({
         workId: child1Ex,
@@ -1841,25 +1792,18 @@ describe('dsh-adapter cross-module production regressions', () => {
         callerBotId: botB.id,
         calleeBotId: botC.id,
         returnAddr: parentWork.logicalAddress,
+        sessionId: 'dm-c',
         title: 'Child needing verification',
         initialMessage: {
           dedupKey: `call:${child1Ex}:request`,
           senderAddress: parentWork.logicalAddress,
           senderBotId: botB.id,
           bodyPreview: 'Child needing verification',
-          wake: false,
           payload: { role: 'request', fromId: 'b', toId: 'c', text: 'Child needing verification', exchangeId: child1Ex },
         },
       })
-      const child1Task = await rt.spawnBotHandoffTask(botC, 'dm-c', {
-        fromBot: botB,
-        text: 'Child needing verification',
-        exchangeId: child1Ex,
-        reuseWork: true,
-        deliver: false,
-      })
 
-      // Child 2 on Bot C: still queued (never started a turn; task stays `running` with no live turn).
+      // Child 2 on Bot C (`dm-c`): stays queued behind Child 1 (`deferSessionBind` holds it unstarted until cancelled).
       const child2Ex = 'ex-cascade-child-queued'
       const { work: child2Work } = rt.openCall({
         workId: child2Ex,
@@ -1867,6 +1811,8 @@ describe('dsh-adapter cross-module production regressions', () => {
         callerBotId: botB.id,
         calleeBotId: botC.id,
         returnAddr: parentWork.logicalAddress,
+        sessionId: 'dm-c',
+        deferSessionBind: true,
         title: 'Child still queued',
         initialMessage: {
           dedupKey: `call:${child2Ex}:request`,
@@ -1877,37 +1823,27 @@ describe('dsh-adapter cross-module production regressions', () => {
           payload: { role: 'request', fromId: 'b', toId: 'c', text: 'Child still queued', exchangeId: child2Ex },
         },
       })
-      const child2Task = await rt.spawnBotHandoffTask(botC, 'dm-c', {
-        fromBot: botB,
-        text: 'Child still queued',
-        exchangeId: child2Ex,
-        reuseWork: true,
-        deliver: false,
-      })
 
-      // Parent turn finishes cleanly while waiting on its children -> `waiting` + task `waiting_work`.
-      emitSessionEvent(parentTask.sessionId, { type: 'turn/start', data: { turn: 1 } })
-      emitSessionEvent(parentTask.sessionId, { type: 'user/message', data: { source: parentSent.source, content: parentSent.content } })
-      emitSessionEvent(parentTask.sessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+      // Parent turn finishes cleanly while waiting on its children -> `waiting`.
+      emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent('dm-b', { type: 'user/message', data: { source: parentSent.source, content: parentSent.content } })
+      emitSessionEvent('dm-b', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
 
-      // Now dispatch Child 1 and have it hit post-tool 503 -> `needs_verification` + task `waiting_work`.
-      rt.coordDb.requeueInterruptedWork(child1Work.workId, { reason: 'bot_handoff_bound' })
+      // Now dispatch Child 1 on `dm-c` and have it hit post-tool 503 -> `needs_verification`.
       await rt.kickScheduler({ botId: 'c', workId: child1Work.workId })
-      const child1Agent = agentMap.get(child1Task.sessionId)
-      const child1Sent = child1Agent.followups[0].msg
-      emitSessionEvent(child1Task.sessionId, { type: 'turn/start', data: { turn: 1 } })
-      emitSessionEvent(child1Task.sessionId, { type: 'user/message', data: { source: child1Sent.source, content: child1Sent.content } })
-      emitSessionEvent(child1Task.sessionId, { type: 'tool/call', data: { callId: 'c_child1', name: 'bash' } })
-      emitSessionEvent(child1Task.sessionId, { type: 'tool/result', data: { callId: 'c_child1', message: { content: 'done' } } })
-      emitSessionEvent(child1Task.sessionId, {
+      await waitUntil(() => dmC.followups.length >= 1, 2000)
+      const child1Sent = dmC.followups[0].msg
+      emitSessionEvent('dm-c', { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent('dm-c', { type: 'user/message', data: { source: child1Sent.source, content: child1Sent.content } })
+      emitSessionEvent('dm-c', { type: 'tool/call', data: { callId: 'c_child1', name: 'bash' } })
+      emitSessionEvent('dm-c', { type: 'tool/result', data: { callId: 'c_child1', message: { content: 'done' } } })
+      emitSessionEvent('dm-c', {
         type: 'turn/end',
         data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'child post-tool 503' } } },
       })
 
       await waitUntil(() => rt.coordDb.getWork(parentWork.workId).status === 'waiting'
-        && rt.taskById(parentTask.id)?.task.status === 'waiting_work'
-        && rt.coordDb.getWork(child1Work.workId).status === 'needs_verification'
-        && rt.taskById(child1Task.id)?.task.status === 'waiting_work', 2000)
+        && rt.coordDb.getWork(child1Work.workId).status === 'needs_verification', 2000)
 
       // Transaction rollback must NOT emit phantom work settlements.
       const beforeRollbackCount = settledEvents.length
@@ -1924,19 +1860,11 @@ describe('dsh-adapter cross-module production regressions', () => {
       const cancelled = await rt.cancelWorkByUser(parentWork.workId, 'Cascade cancel by user')
       assert.equal(cancelled, true)
 
-      await waitUntil(() => rt.taskById(parentTask.id)?.task.status === 'stopped'
-        && rt.taskById(child1Task.id)?.task.status === 'stopped'
-        && rt.taskById(child2Task.id)?.task.status === 'stopped', 2000)
-
       for (const workId of [parentWork.workId, child1Work.workId, child2Work.workId]) {
         assert.equal(rt.coordDb.getWork(workId).status, 'stopped', `${workId} must be stopped in coordDb`)
+        assert.equal(rt.coordDb.getWork(workId).error?.message, 'Cascade cancel by user', `${workId} must preserve cancellation reason`)
         const count = settledEvents.filter(ev => ev?.work?.workId === workId).length
         assert.equal(count, 1, `${workId} must emit onWorkSettled exactly once`)
-      }
-      for (const taskId of [parentTask.id, child1Task.id, child2Task.id]) {
-        const task = rt.taskById(taskId)?.task
-        assert.equal(task.status, 'stopped', `task ${taskId} must settle to stopped`)
-        assert.equal(task.error, 'Cascade cancel by user', `task ${taskId} must preserve cancellation reason`)
       }
       off?.()
     } finally {
@@ -1944,29 +1872,17 @@ describe('dsh-adapter cross-module production regressions', () => {
     }
   })
 
-  it('stop_bot kills unfinished shell jobs on a background task with no live turn and does not wake foreground', async () => {
-    const { rt, agentMap, emitSessionEvent, sessionJobs, killedJobs, cleanup } = await makeFullProductionRuntime({ backoffMs: 25 })
+  it('stop_bot stops open delegated works on a between-turns Bot without waking foreground chat', async () => {
+    const { rt, agentMap, emitSessionEvent, sessionJobs, cleanup } = await makeFullProductionRuntime({ backoffMs: 25 })
     try {
       const botA = rt.botOf('a')
       const botB = rt.botOf('b')
       const dmA = agentMap.get('dm-a')
       const dmB = agentMap.get('dm-b')
 
-      // 1. Bot B starts a regular background task (`task_start`), launches a background shell job,
-      //    and finishes its model turn while the shell job keeps running (so no live turn remains).
-      const taskStart = rt.teamTools.find(t => t.name === 'task_start')
-      assert.ok(taskStart, 'task_start tool must be registered')
-      await taskStart.execute({ title: 'Long build', brief: 'Run background shell job' }, { agent: dmB })
-      const task = botB.tasks[0]
-      assert.ok(task, 'background task must be created')
-      sessionJobs.set(task.sessionId, [{ id: 'job-build-1', status: 'running' }])
-      emitSessionEvent(task.sessionId, { type: 'turn/start', data: { turn: 1 } })
-      emitSessionEvent(task.sessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
-      await new Promise(resolve => setTimeout(resolve, 25))
-      assert.equal(rt.live.get(task.sessionId)?.turn, undefined, 'model turn must have ended')
-      assert.equal(rt.taskById(task.id)?.task.status, 'running', 'task must stay active while shell job is running')
+      // Per-Bot background tasks (`task_start`) are retired (#2808); delegated work runs on `dm-b`.
+      assert.equal(rt.teamTools.some(t => t.name === 'task_start'), false, 'task_start must remain retired')
 
-      // 2. Also attach a delegated `bot-handoff` task on Bot B with its own unfinished shell job and no live turn.
       const exchangeId = 'ex-stop-bot-shell-job'
       const { work: handoffWork } = rt.openCall({
         workId: exchangeId,
@@ -1974,63 +1890,54 @@ describe('dsh-adapter cross-module production regressions', () => {
         callerBotId: botA.id,
         calleeBotId: botB.id,
         returnAddr: 'fg:a',
+        sessionId: 'dm-b',
         title: 'Run peer shell job',
         initialMessage: {
           dedupKey: `call:${exchangeId}:request`,
           senderAddress: 'fg:a',
           senderBotId: botA.id,
           bodyPreview: 'Run peer shell job',
-          wake: false,
           payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Run peer shell job', exchangeId },
         },
       })
-      const handoffTask = await rt.spawnBotHandoffTask(botB, 'dm-b', {
-        fromBot: botA,
-        text: 'Run peer shell job',
-        exchangeId,
-        reuseWork: true,
-        deliver: false,
-      })
-      rt.coordDb.requeueInterruptedWork(handoffWork.workId, { reason: 'bot_handoff_bound' })
       await rt.kickScheduler({ botId: 'b', workId: handoffWork.workId })
-      const handoffAgent = agentMap.get(handoffTask.sessionId)
-      const sent = handoffAgent.followups[0].msg
-      sessionJobs.set(handoffTask.sessionId, [{ id: 'job-handoff-1', status: 'running' }])
-      emitSessionEvent(handoffTask.sessionId, { type: 'turn/start', data: { turn: 1 } })
-      emitSessionEvent(handoffTask.sessionId, { type: 'user/message', data: { source: sent.source, content: sent.content } })
-      emitSessionEvent(handoffTask.sessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+      const sent = dmB.followups[0].msg
+      sessionJobs.set('dm-b', [{ id: 'job-handoff-1', status: 'running' }])
+      emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent('dm-b', { type: 'user/message', data: { source: sent.source, content: sent.content } })
+      emitSessionEvent('dm-b', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
       await waitUntil(() => rt.coordDb.getWork(handoffWork.workId).status === 'waiting', 2000)
-      assert.equal(rt.live.get(handoffTask.sessionId)?.turn, undefined, 'handoff turn must have ended')
-      assert.equal(rt.taskById(handoffTask.id)?.task.status, 'running', 'handoff task must stay active while shell job runs')
+      assert.equal(rt.live.get('dm-b')?.turn, undefined, 'delegation turn must have ended')
 
       const dmBFollowupsBefore = dmB.followups.length
 
-      // 3. Main Bot A calls `stop_bot` on Bot B.
+      // Main Bot A calls `stop_bot` on Bot B.
       const stopBotTool = rt.teamTools.find(t => t.name === 'stop_bot')
       assert.ok(stopBotTool, 'stop_bot tool must be registered')
-      const out = await stopBotTool.execute({ bot: botB.name, reason: 'abort background jobs' }, { agent: dmA })
+      const out = await stopBotTool.execute({ bot: botB.name, reason: 'abort open delegation' }, { agent: dmA })
       assert.match(out, new RegExp(`Stopped ${botB.name}`))
 
-      // Both shell jobs MUST be killed immediately and both tasks + coordDb works MUST be stopped.
-      assert.equal(rt.runningJobs(task.sessionId).length, 0, 'task_start shell job must be killed on stop_bot')
-      assert.equal(rt.runningJobs(handoffTask.sessionId).length, 0, 'bot-handoff shell job must be killed on stop_bot')
-      assert.ok(killedJobs.some(k => k.jobId === 'job-build-1' && k.sessionId === task.sessionId), 'jobs.kill must be called for task_start shell job')
-      assert.ok(killedJobs.some(k => k.jobId === 'job-handoff-1' && k.sessionId === handoffTask.sessionId), 'jobs.kill must be called for bot-handoff shell job')
-      assert.equal(rt.taskById(task.id)?.task.status, 'stopped', 'task_start task must be stopped')
-      assert.equal(rt.taskById(handoffTask.id)?.task.status, 'stopped', 'bot-handoff task must be stopped')
-      assert.equal(rt.coordDb.getWork(handoffWork.workId).status, 'stopped', 'coordDb handoff work must be stopped')
+      assert.equal(rt.coordDb.getWork(handoffWork.workId).status, 'stopped', 'coordDb delegated work must be stopped')
       await new Promise(resolve => setTimeout(resolve, 25))
-      assert.equal(dmB.followups.length, dmBFollowupsBefore, 'stop_bot must not wake stopped Bot foreground chat with a task-report')
+      assert.equal(dmB.followups.length, dmBFollowupsBefore, 'stop_bot must not wake stopped Bot foreground chat')
     } finally {
       await cleanup()
     }
   })
 
-  it('cancelWorkByUser kills unfinished shell jobs on a between-turns background task via onWorkSettled', async () => {
-    const { rt, agentMap, emitSessionEvent, sessionJobs, killedJobs, cleanup } = await makeFullProductionRuntime({ backoffMs: 25 })
+  it('cancelWorkByUser settles a between-turns waiting delegation cleanly without double-emitting', async () => {
+    const { rt, agentMap, emitSessionEvent, sessionJobs, cleanup } = await makeFullProductionRuntime({ backoffMs: 25 })
     try {
       const botA = rt.botOf('a')
       const botB = rt.botOf('b')
+      const dmB = agentMap.get('dm-b')
+      const settledByWorkId = new Map()
+      const off = rt.onWorkSettled?.((ev) => {
+        const id = ev?.work?.workId
+        if (!id) return
+        settledByWorkId.set(id, (settledByWorkId.get(id) ?? 0) + 1)
+      })
+
       const exchangeId = 'ex-cancel-shell-job'
       const { work } = rt.openCall({
         workId: exchangeId,
@@ -2038,42 +1945,31 @@ describe('dsh-adapter cross-module production regressions', () => {
         callerBotId: botA.id,
         calleeBotId: botB.id,
         returnAddr: 'fg:a',
+        sessionId: 'dm-b',
         title: 'Run cancellable shell job',
         initialMessage: {
           dedupKey: `call:${exchangeId}:request`,
           senderAddress: 'fg:a',
           senderBotId: botA.id,
           bodyPreview: 'Run cancellable shell job',
-          wake: false,
           payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Run cancellable shell job', exchangeId },
         },
       })
-      const spawned = await rt.spawnBotHandoffTask(botB, 'dm-b', {
-        fromBot: botA,
-        text: 'Run cancellable shell job',
-        exchangeId,
-        reuseWork: true,
-        deliver: false,
-      })
-      rt.coordDb.requeueInterruptedWork(work.workId, { reason: 'bot_handoff_bound' })
       await rt.kickScheduler({ botId: 'b', workId: work.workId })
-      const taskAgent = agentMap.get(spawned.sessionId)
-      const sent = taskAgent.followups[0].msg
-      sessionJobs.set(spawned.sessionId, [{ id: 'job-cancel-1', status: 'running' }])
-      emitSessionEvent(spawned.sessionId, { type: 'turn/start', data: { turn: 1 } })
-      emitSessionEvent(spawned.sessionId, { type: 'user/message', data: { source: sent.source, content: sent.content } })
-      emitSessionEvent(spawned.sessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+      const sent = dmB.followups[0].msg
+      sessionJobs.set('dm-b', [{ id: 'job-cancel-1', status: 'running' }])
+      emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent('dm-b', { type: 'user/message', data: { source: sent.source, content: sent.content } })
+      emitSessionEvent('dm-b', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
       await waitUntil(() => rt.coordDb.getWork(work.workId).status === 'waiting', 2000)
-      assert.equal(rt.live.get(spawned.sessionId)?.turn, undefined)
-      assert.equal(rt.taskById(spawned.id)?.task.status, 'running')
+      assert.equal(rt.live.get('dm-b')?.turn, undefined)
 
-      const cancelled = await rt.cancelWorkByUser(work.workId, 'Stop shell job from work panel')
+      const cancelled = await rt.cancelWorkByUser(work.workId, 'Stop delegation from work panel')
       assert.equal(cancelled, true)
-      await waitUntil(() => rt.taskById(spawned.id)?.task.status === 'stopped'
-        && rt.runningJobs(spawned.sessionId).length === 0, 2000)
-      assert.ok(killedJobs.some(k => k.jobId === 'job-cancel-1' && k.sessionId === spawned.sessionId), 'jobs.kill must be called when work settles stopped')
-      assert.equal(rt.taskById(spawned.id)?.task.error, 'Stop shell job from work panel')
       assert.equal(rt.coordDb.getWork(work.workId).status, 'stopped')
+      assert.equal(rt.coordDb.getWork(work.workId).error?.message, 'Stop delegation from work panel')
+      assert.equal(settledByWorkId.get(work.workId), 1, 'onWorkSettled must fire once')
+      off?.()
     } finally {
       await cleanup()
     }

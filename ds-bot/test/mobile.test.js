@@ -601,9 +601,9 @@ test('stage-file validates inputs, uploads via fileUploads after handoffForegrou
   const failed = await call('send', { sessionId: chief, text: '', files: [fileId] })
   assert.equal(failed.ok, false)
 
-  // Simulate foreground rollover: uploadStream MUST receive the new segment sessionId.
-  rt.mustIsolateHiddenWork = () => true
-  rt.handoffForeground = async () => 's-rolled-over'
+  // Simulate normal foreground part rollover: uploadStream MUST receive the current segment sessionId.
+  rt.botOf(chief).sessionId = 's-rolled-over'
+  rt.chatOwners.set('s-rolled-over', chief)
   const before = sent.length
   const sentOk = await call('send', { sessionId: chief, text: 'check this', files: [fileId] })
   assert.equal(sentOk.ok, true)
