@@ -4,7 +4,7 @@
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
-import { cleanEnv, findEngineExecutable, spawnAgent, terminateChild } from './discover.js'
+import { cleanEnv, findEngineExecutableForLaunch, spawnAgent, terminateChild } from './discover.js'
 import { isMetaToolCall } from './engines.js'
 import { lineSplitter } from './lines.js'
 
@@ -146,7 +146,12 @@ class ClaudeSession {
 
   async start({ cwd, resumeId, forkSession = false, system, mode, mcp, model }) {
     if (this.child !== undefined) return this
-    const bin = findEngineExecutable(this.engine.engine, name => this.engine.findExecutable(name))
+    let bin = findEngineExecutableForLaunch(this.engine.engine, this.engine.findExecutable)
+    if (bin instanceof Promise) {
+      bin = await bin
+      if (this.dead) throw new Error(`${this.engine.engine.name} closed while starting`)
+      if (this.child !== undefined) return this
+    }
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.engine.name} is not installed`), { code: 'NO_ADAPTER' })
     // Fixture scripts in tests ride in spec.args ahead of the real CLI flags.
     // The stream-json formats only exist in print mode: without `--print` the

@@ -1,11 +1,86 @@
 import assert from 'node:assert/strict'
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, join, win32 } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { agentEnv, cleanEnv, findEngineExecutable, findExecutable, launchOf, refreshSearchDirs, spawnAgent } from '../src/host/local-agents/discover.js'
+import { agentEnv, cleanEnv, findEngineExecutable, findExecutable, launchOf, refreshSearchDirs, spawnAgent, windowsBundledClis } from '../src/host/local-agents/discover.js'
 import { ENGINES, signInFor } from '../src/host/local-agents/engines.js'
+
+test('Windows desktop bundles resolve only the Codex package and the newest verified Claude CLI', async () => {
+  const env = { SystemRoot: 'C:\\Windows', LOCALAPPDATA: 'C:\\Local' }
+  const apps = 'D:\\Installed Apps'
+  const packages = ['OpenAI.CodexPrimaryRuntime_30', 'OpenAI.Codex_9', 'OpenAI.Codex_11', 'OpenAI.Codex_10']
+  const codex = pkg => win32.join(apps, pkg, 'app', 'resources', 'codex.exe')
+  const files = new Set(packages.filter(pkg => pkg !== 'OpenAI.Codex_11').map(codex))
+  const query = async (exe, args) => {
+    assert.equal(exe, 'C:\\Windows\\System32\\reg.exe')
+    assert.ok(args.includes('OpenAI.Codex_'))
+    return [
+      '    OtherValue    REG_SZ    D:\\Other\\OpenAI.Codex_99',
+      '    PackageRootFolder    REG_SZ    relative\\OpenAI.Codex_99',
+      ...packages.map(pkg => '    PackageRootFolder    REG_SZ    ' + win32.join(apps, pkg)),
+    ].join('\r\n')
+  }
+  files.add('D:\\Other\\OpenAI.Codex_99\\app\\resources\\codex.exe')
+  files.add('relative\\OpenAI.Codex_99\\app\\resources\\codex.exe')
+  const base = win32.join(env.LOCALAPPDATA, 'Claude-Data')
+  const versions = pkg => win32.join(base, pkg, 'claude-code')
+  const dirs = new Map([[base, ['first', 'second']], [versions('first'), ['2.1.9', '2.1.12']], [versions('second'), ['2.1.11', '2.1.10']]])
+  for (const [pkg, version, contents] of [
+    ['first', '2.1.9', ['.verified', 'claude.exe']],
+    ['first', '2.1.12', ['claude.exe']],
+    ['second', '2.1.11', ['.verified']],
+    ['second', '2.1.10', ['.verified', 'claude.exe']],
+  ]) {
+    const dir = win32.join(versions(pkg), version)
+    dirs.set(dir, ['build'])
+    for (const file of contents) files.add(win32.join(dir, 'build', file))
+  }
+  const options = { env, query, readDirs: dir => dirs.get(dir) ?? [], fileExists: path => files.has(path) }
+  const claude = win32.join(versions('second'), '2.1.10', 'build', 'claude.exe')
+  assert.deepEqual(await windowsBundledClis(options), { codex: codex('OpenAI.Codex_10'), claude })
+  assert.deepEqual(await windowsBundledClis({ ...options, query: () => undefined }), { codex: undefined, claude })
+  assert.deepEqual(await windowsBundledClis({ ...options, env: { SystemRoot: env.SystemRoot } }), { codex: codex('OpenAI.Codex_10'), claude: undefined })
+})
+
+test('Windows launches prefer user CLIs and rediscover a moved desktop bundle within the cache lifetime', async () => {
+  // Give this simulated Windows install its own discovery cache on every host.
+  const discovery = await import('../src/host/local-agents/discover.js?desktop-upgrade')
+  const files = new Set()
+  const env = { PATH: 'D:\\UserBin', PATHEXT: '.EXE' }
+  const platform = 'win32'
+  const find = name => discovery.findExecutable(name, { platform, env, isFile: path => files.has(path) })
+  let scans = 0
+  const scanBundled = () => {
+    scans += 1
+    return { codex: 'D:\\Codex' + scans + '\\codex.exe', claude: 'D:\\Claude' + scans + '\\claude.exe' }
+  }
+  const refresh = options => discovery.refreshSearchDirs({ platform, scanBundled, ...options })
+  await refresh()
+  for (const command of ['codex', 'claude']) {
+    const spec = { command }
+    const cli = command + '.exe'
+    const user = win32.join(env.PATH, cli)
+    const bundle = 'D:\\' + (command === 'codex' ? 'Codex' : 'Claude')
+    const old = win32.join(bundle + scans, cli)
+    const next = win32.join(bundle + (scans + 1), cli)
+    files.add(old).add(user)
+    const launch = () => discovery.findEngineExecutableForLaunch(spec, find, { platform, refresh })
+    assert.equal(await launch(), user)
+    files.delete(user)
+    assert.equal(discovery.findEngineExecutable(spec, find), old)
+    files.add(win32.join(bundle + scans, 'other.exe'))
+    assert.equal(find('other'), undefined)
+    files.delete(old)
+    files.add(next)
+    await refresh()
+    assert.equal(find(command), undefined)
+    assert.deepEqual(await Promise.all([launch(), launch()]), [next, next])
+    assert.equal(find(command), next)
+  }
+  assert.equal(scans, 3)
+})
 
 test('Windows pi-acp resolves standalone Pi through PATH and PATHEXT (#1795)', () => {
   const exe = 'F:\\Pi\\pi.exe'
