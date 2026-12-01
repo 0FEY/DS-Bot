@@ -7,6 +7,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, SOURCE_KIND, TEXT_KEPT } from './constants.js'
 import { isContextOnlySource } from './context-messages.js'
 import { headOf, textOf } from './text.js'
+import { serviceOf } from './services.js'
 import { isMissingSessionError } from './threads.js'
 import { answerSender, BLOCKING_CODES } from './turns.js'
 
@@ -733,7 +734,10 @@ export function install(rt) {
     return parts.filter(Boolean).join('\n\n')
   }
 
-  // Single coordination scheduler pump with merged filter state & anti-livelock deferral.
+  // Single coordination scheduler pump with merged filter state, anti-livelock deferral,
+  // and bounded self-driving retries so deferred/session_busy works never stall (#2694).
+  const SCHEDULER_RETRY_INITIAL_MS = 2_000
+  const SCHEDULER_RETRY_MAX_MS = 10_000
   let disposed = false
   let pumping = null
   let pendingPumpAll = false
@@ -741,7 +745,25 @@ export function install(rt) {
   const pendingWorkIds = new Set()
   /** @type {Set<string>} workIds currently awaiting async `attachLong` before SQLite settlement */
   const pendingAttachWorks = new Set()
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let retryTimer = null
+  let retryDelayMs = SCHEDULER_RETRY_INITIAL_MS
+  const idleWatchers = new Set()
   const isStopped = db => disposed || !db || db.readonly || db.isClosed()
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
+  }
+
+  const isSessionTurnLive = (sessionId) => {
+    const liveAgent = ctx.get?.('agents')?.get?.(sessionId)
+    if (liveAgent?.status === 'running') return true
+    if (rt.live?.get?.(sessionId)?.turn !== undefined) return true
+    return false
+  }
 
   const pruneStaleActiveClaim = (sessionId) => {
     const claim = activeClaims.get(sessionId)
@@ -749,7 +771,15 @@ export function install(rt) {
     const coordDb = rt.coordDb
     if (coordDb && !coordDb.isClosed?.()) {
       const w = coordDb.getWork(claim.workId)
-      if (!w || w.status === 'done' || w.status === 'failed' || w.status === 'stopped') {
+      const terminal = !w || w.status === 'done' || w.status === 'failed' || w.status === 'stopped'
+      const released = w !== undefined && (
+        w.status !== 'running'
+        || (claim.claimToken !== undefined && w.claimToken !== claim.claimToken)
+      )
+      // `pauseWork` / stagnation updates SQLite without cancelling an in-flight DSH turn;
+      // never evict a non-terminal claim while the session's live turn is still running (#2694).
+      const stale = terminal || (released && !isSessionTurnLive(sessionId))
+      if (stale) {
         activeClaims.delete(sessionId)
         if (activeWorkClaims.get(claim.workId) === sessionId) activeWorkClaims.delete(claim.workId)
         return undefined
@@ -764,6 +794,109 @@ export function install(rt) {
       if (pruneStaleActiveClaim(sid) !== undefined) busy.add(sid)
     }
     return busy
+  }
+
+  const watchBusySessionsForIdle = () => {
+    const agentsSvc = ctx.get?.('agents')
+    if (typeof agentsSvc?.get !== 'function') return
+    for (const sid of collectBusySessions()) {
+      if (idleWatchers.has(sid)) continue
+      const liveAgent = agentsSvc.get(sid)
+      if (liveAgent?.status === 'running' && typeof liveAgent.whenIdle === 'function') {
+        idleWatchers.add(sid)
+        void Promise.resolve(liveAgent.whenIdle()).catch(() => {}).finally(() => {
+          idleWatchers.delete(sid)
+          // Only kick immediately if the agent actually left `running` (guards against
+          // instant-resolving `whenIdle()` stubs spinning the microtask queue).
+          if (!disposed && liveAgent.status !== 'running') {
+            const t = setTimeout(() => { if (!disposed) void kickScheduler() }, 0)
+            t.unref?.()
+          }
+        })
+      }
+    }
+  }
+
+  const scheduleRetryIfReady = ({ madeProgress = false } = {}) => {
+    if (disposed || rt.readOnly?.() !== undefined) {
+      clearRetryTimer()
+      return
+    }
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (isStopped(coordDb)) {
+      clearRetryTimer()
+      return
+    }
+    const initialMs = Math.max(10, Number(rt.schedulerRetryInitialMs) || SCHEDULER_RETRY_INITIAL_MS)
+    const maxMs = Math.max(initialMs, Number(rt.schedulerRetryMaxMs) || SCHEDULER_RETRY_MAX_MS)
+    let hasReady = false
+    try {
+      hasReady = coordDb.peekReady({ limit: 1 }).length > 0
+    } catch {
+      hasReady = false
+    }
+    if (!hasReady) {
+      clearRetryTimer()
+      retryDelayMs = initialMs
+      return
+    }
+    watchBusySessionsForIdle()
+    if (madeProgress) retryDelayMs = initialMs
+    if (retryTimer !== null) return
+    const delay = Math.min(Math.max(retryDelayMs, initialMs), maxMs)
+    retryDelayMs = Math.min(delay * 2, maxMs)
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      if (disposed) return
+      void kickScheduler()
+    }, delay)
+    retryTimer.unref?.()
+  }
+
+  const markBatchPairExchangesDelivered = (work, unreadMessages, sessionId) => {
+    if (typeof rt.markPairExchangeDelivered !== 'function' || !Array.isArray(unreadMessages)) return
+    for (const msg of unreadMessages) {
+      const pe = msg?.payload?.pairExchange
+      if (pe && typeof pe.id === 'string' && pe.id !== '' && pe.from && pe.to) {
+        void Promise.resolve(rt.markPairExchangeDelivered({
+          id: pe.id,
+          from: pe.from,
+          to: pe.to,
+          sessionId,
+          work: pe.work ?? (work.kind !== 'foreground' ? work.workId : undefined),
+        })).catch(() => {})
+      } else if (msg?.kind === 'result' && msg.senderBotId && work?.botId && msg.senderBotId !== work.botId) {
+        const replyId = msg.callId ?? msg.payload?.replyTo
+        if (typeof replyId === 'string' && replyId !== '') {
+          void Promise.resolve(rt.markPairExchangeDelivered({
+            id: `reply:${replyId}`,
+            from: msg.senderBotId,
+            to: work.botId,
+            sessionId,
+            work: work.workId,
+          })).catch(() => {})
+        }
+      }
+    }
+  }
+
+  // Reconciles durable pair-ledger `delivered` marks for inbox rows already committed to a
+  // DSH Session (`turn/user-message`, `adoptActiveDelivery`, or post-crash D2 recovery).
+  const markWorkDeliveredPairs = (workOrId, throughSeq, sessionId) => {
+    if (typeof rt.markPairExchangeDelivered !== 'function') return
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (!coordDb || coordDb.isClosed?.()) return
+    const work = typeof workOrId === 'string' ? coordDb.getWork(workOrId) : workOrId
+    if (!work) return
+    const bound = Number.isInteger(throughSeq) && throughSeq > 0
+      ? throughSeq
+      : Math.max(work.lastDeliveredSeq ?? 0, work.claimedInboxSeq ?? 0)
+    if (bound <= 0) return
+    try {
+      const rows = coordDb.listInbox(work.workId, { unreadOnly: false, includeNotes: false, limit: 500 })
+        .filter(row => row.seq <= bound)
+      markBatchPairExchangesDelivered(work, rows, sessionId ?? work.sessionId)
+    } catch { /* best-effort */ }
   }
 
   async function dispatchClaimedWork(claim, { onError } = {}) {
@@ -950,11 +1083,13 @@ export function install(rt) {
       }
       enqueued = true
       await ctx.sessions?.flush?.(agent.session)
+      markBatchPairExchangesDelivered(work, unreadMessages, sessionId)
       return 'dispatched'
     } catch (error) {
       if (enqueued) {
         // Message was already enqueued into DSH live inbox before flush threw:
         // keep activeClaims & coordDb delivery intact (never drop or double-deliver).
+        markBatchPairExchangesDelivered(work, unreadMessages, sessionId)
         if (error && typeof error === 'object') error.delivered = true
         rt.warn?.('ds-bot: post-enqueue flush for work %s on %s failed: %s', work.workId, sessionId, error?.message ?? error)
         onError?.(work.workId, error)
@@ -1032,6 +1167,7 @@ export function install(rt) {
 
     if (pumping === null) {
       pumping = (async () => {
+        let madeProgress = false
         try {
           while (!disposed && (pendingPumpAll || pendingWorkIds.size > 0 || pendingBotIds.size > 0)) {
             const runAll = pendingPumpAll
@@ -1064,6 +1200,7 @@ export function install(rt) {
                 const outcome = await dispatchClaimedWork(claim, { onError: notifyError })
                 if (outcome === 'stopped') return false
                 if (outcome === 'deferred' || outcome === 'reconciled') deferredWorkIds.add(claim.work.workId)
+                if (outcome === 'dispatched' || outcome === 'settled' || outcome === 'yielded') madeProgress = true
                 dispatched += 1
                 return true
               } catch (error) {
@@ -1092,6 +1229,7 @@ export function install(rt) {
           }
         } finally {
           pumping = null
+          scheduleRetryIfReady({ madeProgress })
         }
       })()
     }
@@ -1126,6 +1264,7 @@ export function install(rt) {
       }
       if (src?.coordWorkId && Number.isInteger(src.coordThroughSeq)) {
         try { coordDb.ackInbox(src.coordWorkId, src.coordThroughSeq, { turn: event.turn }) } catch {}
+        markWorkDeliveredPairs(src.coordWorkId, src.coordThroughSeq, sessionId)
       }
       const pendingAck = pendingFallbackNoteAcks.get(sessionId)
       if (pendingAck && src?.coordNoteSeq !== undefined && Array.isArray(pendingAck.entries)) {
@@ -1158,7 +1297,8 @@ export function install(rt) {
         if (event.info.coordWorkId === undefined) {
           // A direct non-coordDb relay turn (`task-report`, `kickoff`, `continue`, `secret`,
           // `answerSender`, etc.) finished while `active` was queued or deferred on this session:
-          // never settle or yield `active` from an unrelated relay turn.
+          // never settle or yield `active` from an unrelated relay turn, but keep ready works driven.
+          scheduleRetryIfReady()
           return
         }
         if (event.info.coordWorkId !== active.workId) {
@@ -1170,6 +1310,7 @@ export function install(rt) {
         // session: never settle or yield `active`, except for a pre-step hard error before any
         // `user/message` committed (which belongs to the dispatched `active` claim).
         if (!(event.type === 'turn/failed' && event.hadUserMessage !== true)) {
+          scheduleRetryIfReady()
           return
         }
       }
@@ -1226,6 +1367,12 @@ export function install(rt) {
       const isYielded = event.type === 'turn/yielded' || fallbackYield !== undefined || event.reasonKind === 'yielded'
 
       if (event.type === 'turn/aborted' && event.cancelCause === 'disposed') {
+        return
+      }
+      // If a running work was paused/held while its DSH turn was in flight, releasing the
+      // session claim above is all that is needed; do not overwrite the pause state.
+      if (work.status === 'paused' || work.status === 'needs_verification') {
+        queueMicrotask(() => void kickScheduler())
         return
       }
 
@@ -1422,6 +1569,7 @@ export function install(rt) {
     activeWorkClaims.set(work.workId, sessionId)
 
     if (deliveryStatus?.status !== 'queued') {
+      markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
       return { adopted: true, woken: false }
     }
 
@@ -1429,6 +1577,7 @@ export function install(rt) {
       await rt.ensureCapabilities?.(sessionId)
       const agent = await rt.resolveAgent(sessionId)
       if (agent.status === 'running') {
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
         return { adopted: true, woken: false }
       }
 
@@ -1449,6 +1598,7 @@ export function install(rt) {
           else agent.followup(msg)
         }
         await ctx.sessions?.flush?.(agent.session)
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
         return { adopted: true, woken: true }
       }
 
@@ -1458,6 +1608,9 @@ export function install(rt) {
       if (isStopped(coordDb)) return { adopted: false, woken: false }
       const rechecked = await queryDeliveryStatus(sessionId, { idempotencyKey: key })
       if (isStopped(coordDb)) return { adopted: false, woken: false }
+      if (rechecked?.consumed === true || rechecked?.status === 'running' || rechecked?.status === 'queued' || rechecked?.status === 'completed') {
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
+      }
       const reconciled = coordDb.reconcileDeliveryStatus({
         workId: work.workId,
         deliveryStatus: rechecked,
@@ -1543,6 +1696,8 @@ export function install(rt) {
 
   ctx.effect?.(() => () => {
     disposed = true
+    clearRetryTimer()
+    idleWatchers.clear()
     activeClaims.clear()
     activeWorkClaims.clear()
     fallbackYieldedSessions.clear()
@@ -1562,8 +1717,8 @@ export function install(rt) {
   // distinguishing missing sessions from I/O failures so recovery fails closed on errors.
   async function readSessionEvidence(sessionId, signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)) {
     if (typeof sessionId !== 'string' || sessionId === '') return { status: 'not_found', events: [] }
-    const agentsSvc = ctx.get?.('agents') ?? ctx.agents
-    const sessionsSvc = ctx.get?.('sessions') ?? ctx.sessions
+    const agentsSvc = serviceOf(ctx, 'agents')
+    const sessionsSvc = serviceOf(ctx, 'sessions')
     const liveSession = (typeof agentsSvc?.get === 'function' ? agentsSvc.get(sessionId)?.session : undefined)
       ?? (typeof sessionsSvc?.get === 'function' ? sessionsSvc.get(sessionId) : undefined)
     const liveEvents = typeof liveSession?.snapshotEvents === 'function' ? liveSession.snapshotEvents() : undefined
@@ -1578,7 +1733,7 @@ export function install(rt) {
       return result
     }
 
-    const query = ctx.get?.('sessionQuery') ?? ctx.sessionQuery
+    const query = serviceOf(ctx, 'sessionQuery')
     if (typeof query?.inspectSession === 'function') {
       try {
         const events = await query.inspectSession(sessionId, session => session?.snapshotEvents?.() ?? [], signal)
@@ -1671,6 +1826,15 @@ export function install(rt) {
     yieldToolTurn,
     wasFallbackYielded,
     abortWorkExecution,
+    markWorkDeliveredPairs,
+    hasActiveWorkClaim(workId, claimToken) {
+      if (typeof workId !== 'string' || workId === '') return false
+      const sid = activeWorkClaims.get(workId)
+      if (sid === undefined) return false
+      const claim = activeClaims.get(sid)
+      if (claim === undefined || claim.workId !== workId) return false
+      return claimToken === undefined || claim.claimToken === claimToken
+    },
     adoptActiveDelivery,
     adoptQueuedDelivery: (work, sessionId) => adoptActiveDelivery(work, sessionId, { status: 'queued' }),
     onWorkSettled,

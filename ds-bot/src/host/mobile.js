@@ -16,6 +16,7 @@ import { approvedRealDirectory, readFileWithinRoot, rootedAccessPath } from './s
 import { extractLocalMarkdownImages } from './im/outbound-images.js'
 import { PREVIEW_EDGE, previewImage } from './preview.js'
 import { addressOf } from './session-follow.js'
+import { serviceOf } from './services.js'
 import { presentedFileName, presentedFiles, relayRange, stripRelayPrefix } from '../shared/group-replies.js'
 import { textOf } from './text.js'
 import { hourKeys } from './usage.js'
@@ -740,9 +741,9 @@ export function install(rt) {
     ])]
     // Check live and retained session inboxes first so queued images render previews
     // before the agent claims them into the paged transcript.
-    const liveAgents = ctx.get?.('agents') ?? ctx.agents
-    const projections = ctx.get?.('sessionProjections') ?? ctx.sessionProjections
-    const liveSessions = ctx.get?.('sessions') ?? ctx.sessions
+    const liveAgents = serviceOf(ctx, 'agents')
+    const projections = serviceOf(ctx, 'sessionProjections')
+    const liveSessions = serviceOf(ctx, 'sessions')
     for (const targetId of sessions) {
       const liveAgent = liveAgents?.get?.(targetId)
       const queuedMsgs = liveAgent
@@ -949,7 +950,14 @@ export function install(rt) {
   async function roomHasImageReply(roomId, sessionId, botId, path, memberSession) {
     if (!memberSession && !rt.partsOf(undefined, roomId).some(part => part.sessionId === sessionId)) return false
     const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
-    const hasImage = item => item.kind === 'bot' && extractLocalMarkdownImages(item.text).some(image => image.path === path)
+    let targetClean = null
+    try { targetClean = cleanLocalTarget(path) } catch { targetClean = null }
+    const matchesPath = (candidate) => {
+      if (candidate === path) return true
+      if (targetClean === null) return false
+      try { return cleanLocalTarget(candidate) === targetClean } catch { return false }
+    }
+    const hasImage = item => item.kind === 'bot' && extractLocalMarkdownImages(item.text).some(image => matchesPath(image.path))
     const matches = item => item.botId === botId && hasImage(item)
     const rowsOf = range => rt.groupRows?.(roomId, range.from, range.to, range.anchor) ?? []
     const matchingResults = new Set()
@@ -1076,7 +1084,7 @@ export function install(rt) {
         const approvedImageRoot = async (dirs) => {
           for (const dir of dirs ?? []) {
             const approved = await approvedRealDirectory(dir)
-            const rooted = approved === undefined ? undefined : await rootedAccessPath(cleanPath, approved, approved)
+            const rooted = approved === undefined ? undefined : await rootedAccessPath(cleanPath, dir, approved)
             if (rooted !== undefined && within(rooted, approved) && within(realPath, approved)) return { approved, rooted }
           }
           return undefined
@@ -1155,7 +1163,7 @@ export function install(rt) {
     const realTeam = team === undefined ? undefined : await realOf(team)
     const hitsSensitive = async (dir) => {
       const realDir = await realOf(dir)
-      const workspaceException = realTeam !== undefined && within(realPath, realTeam) && realTeam !== realDir && within(realTeam, realDir)
+      const workspaceException = realTeam !== undefined && within(realPath, realTeam) && !within(realDir, realTeam) && within(realTeam, realDir)
       return [resolve(dir), realDir].some(candidate => within(realPath, candidate) && !workspaceException)
     }
     let sensitive = false

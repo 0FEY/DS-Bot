@@ -5,7 +5,7 @@
 // write to SQLite and never kick the scheduler.
 import { existsSync, readFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
-import { isWorkTool, STEER_CUT } from './constants.js'
+import { HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isWorkTool, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { textOf } from './text.js'
 import { isActiveTask } from './threads.js'
 
@@ -16,6 +16,15 @@ export const resumeText = record => [
   record?.approval ? `You were waiting for the user's approval to run ${record.approval.tool || 'a tool'}${record.approval.reason ? ` (${record.approval.reason})` : ''}; that request is gone, so ask again if you still need it.` : '',
   'Check what is already done (files, commands, messages) before you repeat anything, then finish the task and give your reply.',
 ].filter(Boolean).join(' ')
+
+const isHostInterrupted = status => status.status === 'aborted'
+  && (status.turnEndKind === 'interrupted' || status.cancelCause === 'interrupted' || status.cancelCause === 'disposed')
+
+const continuation = { role: 'resume', text: resumeText(), source: { resumed: true } }
+const isResumeContinuation = source => source?.kind === SOURCE_KIND && source.role === 'resume' && source.resumed === true
+const isForegroundInput = source => source?.kind === 'user' || isResumeContinuation(source)
+const shutdownReason = reason => reason?.kind === 'interrupted'
+  || (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed')
 
 // Pure session-event helpers retained for diagnostics and unit tests.
 export function turnsOf(events) {
@@ -548,6 +557,81 @@ export function install(rt) {
     return true
   }
 
+  // The composer sends through DSH directly, so it has no delivery key in SQLite.
+  // Keep only a Session/turn pointer, and verify the original input in DSH after a crash.
+  const pendingForegroundInputs = new Set()
+  rt.ctx?.on?.('session/event', (session, event) => {
+    if (disposed || typeof rt.ctx.sessionController?.page !== 'function' || rt.readOnly?.() !== undefined) return
+    const sessionId = session?.id
+    const starting = event.type === 'turn/start' && pendingForegroundInputs.delete(sessionId)
+    const opened = event.type === 'user/message' && isForegroundInput(event.data?.source)
+    const ended = event.type === 'turn/end' && !shutdownReason(event.data?.reason)
+    if (!starting && !opened && !ended) return
+    const botId = rt.chatOwners?.get(sessionId)
+    if (botId === undefined || rt.chatOf?.(botId) !== sessionId) return
+    const turn = event.data?.turn ?? (ended ? rt.latestTurnOf?.(sessionId) : rt.live?.get(sessionId)?.turn)
+    if (!Number.isInteger(turn)) {
+      if (opened) pendingForegroundInputs.add(sessionId)
+      return
+    }
+    try {
+      const db = ended ? rt.existingCoordDb?.() : rt.coordDb
+      if (!db || db.readonly || db.isClosed()) return
+      if (!ended && !db.getForegroundWork(botId)) {
+        const bot = rt.state?.bots?.[botId]
+        db.ensureForegroundWork({ botId, sessionId, workspaceDir: bot?.workDir, privacyScoped: bot?.private === true || bot?.privacy === true })
+      }
+      db.noteForegroundTurn(botId, sessionId, turn, { ended })
+    } catch (error) {
+      rt.warn?.('ds-bot: recording foreground turn for %s failed: %s', sessionId, error?.message ?? error)
+    }
+  })
+
+  async function foregroundRecoveries(coordDb) {
+    const recoveries = []
+    if (typeof rt.ctx?.sessionController?.page !== 'function' || typeof rt.eventsBackwards !== 'function') return recoveries
+    for (const bot of Object.values(rt.state?.bots ?? {})) {
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) break
+      const tracked = coordDb.getForegroundWork(bot.id)?.meta?.directTurn
+      if (!tracked || rt.chatOf?.(bot.id) !== tracked.sessionId || rt.live?.get(tracked.sessionId)?.turn !== undefined) continue
+      const { sessionId, turn } = tracked
+      try {
+        let userInput = false
+        let resumeInput = false
+        let endedTurn
+        let foundStart = false
+        const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
+        for await (const event of rt.eventsBackwards(sessionId, signal, HISTORY_SCAN_PAGES)) {
+          if (event.type === 'session/end-seed' && event.data?.inherited === true) break
+          if (event.type === 'turn/end') {
+            if (foundStart || !shutdownReason(event.data?.reason)) break
+            endedTurn = event.data?.turn
+          } else if (event.type === 'user/message') {
+            if (event.data?.source?.kind === 'user') userInput = true
+            else if (isResumeContinuation(event.data?.source)) resumeInput = true
+          } else if (event.type === 'turn/start') {
+            if (foundStart || event.data?.turn !== turn || (endedTurn !== undefined && endedTurn !== turn)) break
+            foundStart = true
+          }
+          if (foundStart && (userInput || resumeInput)) {
+            const status = await rt.queryDeliveryStatus(sessionId, { turn }, { signal })
+            if (status.consumed === true && isHostInterrupted(status) && status.interruptedTools?.length === 0) {
+              recoveries.push({ botId: bot.id, sessionId, turn, repeatedRestart: !userInput })
+            }
+            break
+          }
+        }
+      } catch (error) {
+        if (rt.isCorruptSessionError?.(error)) {
+          await rt.noteCorruptSession?.(sessionId, error)
+        } else {
+          rt.warn?.('ds-bot: checking interrupted foreground turn for %s failed: %s', sessionId, error?.message ?? error)
+        }
+      }
+    }
+    return recoveries
+  }
+
   // Single startup/reload reconciler:
   // 1. Adopts live running DSH agents into `turns.js` UI maps (safe in read-only windows too).
   // 2. When holding `state.lock` (RW): runs idempotent legacy migration, ensures foreground works,
@@ -600,7 +684,9 @@ export function install(rt) {
         rt.warn?.('ds-bot: replaying undelivered legacy replies failed: %s', error?.message ?? error)
       }
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-      rt.reconcileLostWorks?.()
+      // Defer scheduler kick until post-recovery sweep completes below (`kickScheduler()`),
+      // so abandoning lost works never dispatches unrelated queued tasks mid-recovery.
+      rt.reconcileLostWorks?.({ kick: false })
 
       // Cancel orphan open `approval` waits whose in-memory approval no longer exists after
       // a host restart; otherwise their `required=1` wait would permanently deadlock the work.
@@ -679,6 +765,13 @@ export function install(rt) {
         // Group-relay-managed room_call / room_caller works are reconciled via `groups.js` (`settleRoomBatches`),
         // never requeued into raw `dsh-adapter` dispatch bypassing `group_relay`.
         if (work.kind === 'room_work' && work.originKind === 'group') continue
+        // Works already owned by an active in-process `dsh-adapter` claim are live dispatches
+        // from this process, not interrupted leftovers from a previous process.
+        if (rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
+          const liveSid = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
+          if (liveSid) liveTaskSessions.add(liveSid)
+          continue
+        }
         const sessionId = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
         if (!sessionId) {
           if (work.kind !== 'foreground') {
@@ -724,12 +817,18 @@ export function install(rt) {
           deliveryStatus = await rt.queryDeliveryStatus(sessionId, query)
         } catch (error) {
           if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-          rt.warn?.('ds-bot: delivery status check for %s failed: %s', work.workId, error?.message ?? error)
+          const corrupt = rt.isCorruptSessionError?.(error)
+            ? await rt.noteCorruptSession?.(sessionId, error)
+            : undefined
+          if (corrupt === undefined) {
+            rt.warn?.('ds-bot: delivery status check for %s failed: %s', work.workId, error?.message ?? error)
+          }
           coordDb.pauseWork(work.workId, {
             status: 'needs_verification',
-            reason: 'delivery_status_unreadable',
+            reason: corrupt !== undefined ? 'session_log_corrupt' : 'delivery_status_unreadable',
             detail: {
               sessionId,
+              ...(corrupt === undefined ? {} : { logPath: corrupt.logPath, recoveryCommand: corrupt.recoveryCommand, violations: corrupt.violationSummary }),
               query,
               code: error?.code ?? null,
               message: String(error?.message ?? error),
@@ -738,10 +837,35 @@ export function install(rt) {
           continue
         }
         if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-        const reconciled = coordDb.reconcileDeliveryStatus({
-          workId: work.workId,
-          deliveryStatus,
-          autoSettle: true,
+        const reconciled = coordDb.transaction(() => {
+          const result = coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus, autoSettle: true })
+          // A direct task turn can have consumed its entire inbox before shutdown.
+          // Commit its continuation with the requeue so startup sees a runnable task —
+          // unless that interrupted turn was already a restart continuation, in which
+          // case pause visibly as `needs_verification` to stop an endless restart loop.
+          if (work.kind === 'task' && work.originKind !== 'api' && result.action === 'requeue' && deliveryStatus.consumed === true
+            && isHostInterrupted(deliveryStatus)
+            && coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length === 0) {
+            const latestConsumed = coordDb.listInbox(work.workId, { unreadOnly: false, includeNotes: false, limit: Infinity }).at(-1)
+            const alreadyResumed = latestConsumed?.payload?.role === 'resume' && latestConsumed?.payload?.source?.resumed === true
+            if (alreadyResumed) {
+              const paused = coordDb.pauseWork(work.workId, {
+                status: 'needs_verification',
+                reason: 'repeated_restart_interruption',
+                detail: {
+                  sessionId,
+                  turn: deliveryStatus.turn ?? null,
+                },
+              })
+              return { action: 'needs_verification', work: paused.work }
+            }
+            coordDb.receiveMessage({
+              workId: work.workId,
+              kind: 'request',
+              payload: continuation,
+            })
+          }
+          return result
         })
         // `reconcileDeliveryStatus` requeues works whose delivery never started (or whose
         // turn aborted before consuming anything) — and clears `active_delivery_key` /
@@ -763,16 +887,54 @@ export function install(rt) {
           liveTaskSessions.add(sessionId)
           await rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)
         } else if (reconciled.action === 'settled' || reconciled.action === 'failed' || reconciled.action === 'stopped') {
+          if (deliveryStatus?.consumed === true || deliveryStatus?.status === 'completed') {
+            rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0, sessionId)
+          }
           if (reconciled.settled) {
             rt.emitWorkSettled?.({
               outcome: reconciled.action === 'settled' ? 'done' : reconciled.action,
               ...reconciled,
             })
           }
+        } else if (reconciled.action === 'yielded' || deliveryStatus?.consumed === true) {
+          rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0, sessionId)
         }
       }
 
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      const foreground = await foregroundRecoveries(coordDb)
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      for (const { botId, sessionId, turn, repeatedRestart } of foreground) {
+        if (rt.chatOf(botId) !== sessionId || rt.live?.get(sessionId)?.turn !== undefined
+          || (rt.latestTurnOf?.(sessionId) ?? 0) > turn || rt.isSwitchingPart?.(sessionId)) continue
+        const work = coordDb.getForegroundWork(botId)
+        if (!work || !['idle', 'queued'].includes(work.status)
+          || coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length > 0) continue
+        if (repeatedRestart) {
+          coordDb.noteForegroundTurn(botId, sessionId, turn, { ended: true })
+          const botName = rt.botOf?.(botId)?.name ?? botId
+          rt.warn?.('ds-bot: stopped auto-resuming %s (%s) after repeated restart interruption on turn %d', botName, sessionId, turn)
+          rt.noteFailure?.({
+            level: 'warn',
+            source: 'resume',
+            code: 'RESTART_INTERRUPTED_AGAIN',
+            text: 'work was cut off by a restart again, so automatic resume stopped; ask the Bot to continue when ready',
+            bot: botName,
+            where: 'own chat',
+            sessionId,
+          })
+          continue
+        }
+        coordDb.transaction(() => {
+          coordDb.receiveMessage({
+            workId: work.workId,
+            kind: 'request',
+            dedupKey: `restart:${sessionId}:${turn}`,
+            payload: continuation,
+          })
+          coordDb.noteForegroundTurn(botId, sessionId, turn, { ended: true })
+        })
+      }
       await rt.reconcileTasksAfterRestart?.(liveTaskSessions)
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.settleRoomBatches?.()

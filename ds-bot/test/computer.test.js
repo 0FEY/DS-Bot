@@ -1788,7 +1788,10 @@ test('two different apps with the exact same display name each require separate 
   for (let i = 0; i < 50 && Object.keys(rt.computerLive().asks).length === 0; i++) await new Promise(resolve => setImmediate(resolve))
   assert.equal(Object.keys(rt.computerLive().asks).length, 1)
   await rt.computerEndpoint('app-answer', { id: Object.keys(rt.computerLive().asks)[0], answer: 'deny' })
-  assert.equal((await getB).isError, true)
+  const refused = await getB
+  assert.equal(refused.isError, true)
+  assert.deepEqual(refused.error, { message: 'The user did not allow Writer to use Notes.' })
+  assert.deepEqual(refused.content, [{ type: 'text', text: 'Error: The user did not allow Writer to use Notes.' }])
   assert.equal((await gate({ name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-b' } }, agent: { id: 'w1' }, callId: 'cb' }, allow)).kind, 'deny')
   // Denying h-b must not affect h-a.
   assert.equal(await gate({ name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-a' } }, agent: { id: 'w1' }, callId: 'ca2' }, allow), 'allowed')

@@ -73,6 +73,8 @@ const isPrivateBot = bot => bot?.private === true || bot?.privacy === true
 const roomChainWorkId = roomId => `rw_chain:${roomId}`
 
 const SHOWN_ONLY = new Set(['working', 'approval'])
+// Kind rows that stay visible after a refused write (a notice carries its own kind).
+const KIND_RESIDUE = new Set(['done', 'stopped', 'cut', 'resumed', 'lookup'])
 const memberLine = record => record !== undefined && !SHOWN_ONLY.has(record.kind)
 
 const unseenWindow = (room, memberId) => {
@@ -133,6 +135,9 @@ const transcript = (lines, textOfLine = line => line.text) => lines.map(line => 
 // Models often echo the transcript format ("Name: …") despite the instruction.
 export const stripOwnName = (name, text) => text.replace(new RegExp(`^\\s*\\**${escapeRegExp(name)}\\**\\s*[:：]\\s*`), '').trim()
 export const isPass = text => text === '' || /^\s*[[【(（]\s*pass\s*[\]】)）]|^\s*pass\s*[.。!！]?\s*$/i.test(text)
+// The write a drawn line queued is remembered per book AND seq: `room.seq` counts from 1 in
+// every room, so a bare seq would make two rooms share one entry in this host-wide table.
+export const lineWriteKeyOf = (roomId, seq) => `group-${roomId}:${seq}`
 
 // Who "@" names in order, using the same span rules as the chat bubbles.
 export const mentionsIn = (text, members, references = []) => {
@@ -291,7 +296,7 @@ export function extractGroupSessionLines(events, botNameOf = () => undefined) {
         const presented = presentedFiles(source.presented)
         const botId = source.senderSessionId
         const who = source.senderName ?? botNameOf(botId) ?? 'Bot'
-        lines.push({ who, ...(botId ? { botId } : {}), text, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...time })
+        lines.push({ who, ...(botId ? { botId } : {}), text, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(source.duration === undefined ? {} : { duration: source.duration }), ...time })
       }
       continue
     }
@@ -577,7 +582,17 @@ export function install(rt) {
   // so `room.seq` advances monotonically. `host/mobile.js` relies on `room.seq` to invalidate
   // `room-chat` incremental fast-path tips whenever a visible row lands (including zero-wake
   // posts, notices, and `rt.logRoom` cards).
-  const say = (room, line, references) => {
+  // Invariant: room.seq only ever moves here, once per line; drawLine never numbers.
+  // The write each drawn seq queued, so a caller can name it instead of guessing from the
+  // book's tail. Dropped as soon as its outcome is known.
+  const lineWrites = new Map()
+  // `room.seq` starts at 1 in every room, so a key of the seq alone would collide across rooms.
+  // Exported so a test can pin the key space without pretending to drive the whole round.
+  const lineWriteKey = (room, seq) => lineWriteKeyOf(room.id, seq)
+  // Read-only observation point for tests: it only reads the keys already in the table, never
+  // takes part in a write, and scopes itself to one room through the `bookOf` prefix above.
+  rt.lineWriteKeysOf = roomId => [...lineWrites.keys()].filter(key => String(key).startsWith(`${bookOf(roomId)}:`))
+  const appendLine = (room, line, references) => {
     ensureRoomLog(room)
     room.seq += 1
     const record = { ...line, seq: room.seq, time: line.time ?? Date.now() }
@@ -591,6 +606,23 @@ export function install(rt) {
         ?? captureMentionRefs(text, bots, { references: labels })
     }
     rt.ledger.append(bookOf(room.id), record)
+    // The write this record queued is the last one of the book right now: `append` returned
+    // after pushing it, and nothing else can have appended to this book in between (no await).
+    // A caller that must undo its result when the line never lands takes this, never the tail
+    // it would read later, which by then may belong to an unrelated line. Kept beside the
+    // record so nothing about the write reaches the book itself.
+    const write = rt.ledger.written?.(bookOf(room.id))
+    if (write !== undefined) {
+      // Keyed by book AND seq: room.seq counts from 1 in every room, so a bare seq would let
+      // two rooms overwrite each other's entry in this host-wide map.
+      const key = lineWriteKey(room, record.seq)
+      lineWrites.set(key, write)
+      if (lineWrites.size > ROOM_LOG_MAX) lineWrites.delete(lineWrites.keys().next().value)
+      void write.then(() => lineWrites.delete(key), () => lineWrites.delete(key))
+    }
+    return record
+  }
+  const drawLine = (room, record) => {
     rt.roomLineAdded?.(room, record)
     if (!memberLine(record)) return record
     room.log = [...room.log, cutLine(record)].slice(-ROOM_LOG_MAX)
@@ -598,6 +630,38 @@ export function install(rt) {
       try { listener(room, record) } catch (error) { rt.warn('ds-bot: room line listener failed: %s', error) }
     }
     return record
+  }
+  const unsavedNotice = error => `The last line may not have been saved: ${error?.message ?? error}`
+  // Whether the room was already told this exact thing by the line just before. Only the
+  // trailing line counts: a notice anywhere in the window means a failure that has since been
+  // recovered from, and a new one after it must be told again.
+  const toldUnsaved = (room, text) => {
+    const tail = room.log.at(-1)
+    return tail !== undefined && tail.kind === 'notice' && tail.reason === 'unsaved' && tail.text === text
+  }
+  // One way to tell the room a line it wrote did not reach the book, so every path dedupes
+  // the same way and none of them can flood the room on a retry loop.
+  const sayUnsaved = (room, error) => {
+    const text = unsavedNotice(error)
+    if (toldUnsaved(room, text)) return
+    try {
+      say(room, { who: 'DS Bot', kind: 'notice', reason: 'unsaved', text })
+    } catch {}
+  }
+  // A line the book did not keep calls nobody: the caller hears the rejection (and closes its
+  // batch), the room hears a warning of its own. This one draws synchronously; a refusal leaves
+  // the line in `room.log` (members' prompts read it) while `rowsView` keeps it out of the rows
+  // a client fetches. Only the gated paths await `written` before drawing.
+  const say = (room, line, references) => {
+    const record = appendLine(room, line, references)
+    // `written` is part of the ledger contract; only a partial test facade can lack it.
+    if (record.reason !== 'unsaved') {
+      rt.ledger.written?.(bookOf(room.id)).catch((error) => {
+        rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+        sayUnsaved(room, error)
+      })
+    }
+    return drawLine(room, record)
   }
 
   function rowOf(record) {
@@ -627,6 +691,8 @@ export function install(rt) {
       case 'admin-passed': return { kind: 'admin-passed', ...who, time }
       case 'paused': return { kind: 'paused', idle: record.idle, ...(record.cause !== undefined ? { cause: record.cause } : {}), ...who, name: bot?.name ?? record.from, count: record.count ?? record.limit, limit: record.limit, names: record.names, time }
       case 'folder': return { kind: 'folder', text: noticeText(record), time }
+      // A line the book refused is said in the room; the history draws it as plain text.
+      case 'unsaved': return { kind: 'folder', text: noticeText(record), time }
       case 'goal': {
         const { who: _who, kind: _kind, reason: _reason, seq: _seq, time: _time, about: _about, ...fields } = record
         return { kind: 'goal', ...fields, time }
@@ -643,7 +709,19 @@ export function install(rt) {
       const nextFrom = rt.ledger.nextAnchor(bookOf(roomId), from, anchor)
       if (nextFrom !== undefined) end = nextFrom - 1
     }
-    const rows = rt.ledger.range(bookOf(roomId), from, end).filter(record => record.session !== true).map(rowOf).filter(Boolean)
+    const booked = rt.ledger.range(bookOf(roomId), from, end).filter(record => record.session !== true)
+    const known = new Set(booked.map(record => record.seq).filter(Number.isInteger))
+    // A line the book refused stays only in room.log; the window must still see the ones the
+    // chat itself shows (the unsaved notice and the kind rows). A refused text line never is
+    // one of them, so the tail merge is a named set, not "whatever the book does not have".
+    const refused = (room?.log ?? []).filter(line => Number.isInteger(line.seq)
+      && (from === undefined || line.seq >= from)
+      && (end === undefined || line.seq <= end)
+      && !known.has(line.seq)
+      // A session row is the group Session's own copy of a line, never a row for the client.
+      && line.session !== true
+      && (line.kind === 'notice' || KIND_RESIDUE.has(line.kind)))
+    const rows = [...booked, ...refused].sort((a, b) => a.seq - b.seq).map(rowOf).filter(Boolean)
     return { rows, open: end === undefined }
   }
   const groupRows = (roomId, from, to, anchor) => rowsView(roomId, from, to, anchor).rows
@@ -851,6 +929,125 @@ export function install(rt) {
     || (work?.meta?.migratedFrom === 'state.roomBatches' && work.parentWorkId !== null && work.parentWorkId !== undefined)
   const isCallerWork = work => work?.meta?.kind === CALLER_WORK_KIND
     || (work?.meta?.migratedFrom === 'state.roomBatches' && (work.parentWorkId === null || work.parentWorkId === undefined))
+
+  const roomClarification = (workId, kind) => writableDb()?.listInbox(workId, { unreadOnly: true, includeNotes: false, limit: Infinity })
+    .find(message => message.kind === kind)
+  const roomClarificationKey = (workId, seq) => `room-clarification:${workId}:${seq}`
+
+  async function wakeRoomClarification(workId, kind, message, { recover = false } = {}) {
+    const handle = writableDb()
+    const work = workId === undefined ? undefined : handle?.getWork(workId)
+    if (work?.originKind !== 'group' || (!isCallWork(work) && !isCallerWork(work))) return false
+    const room = rt.roomOf(work.roomId)
+    const member = rt.botOf(work.botId)
+    if (room === undefined || member === undefined || !room.members.includes(member.id)
+      || TERMINAL_STATUSES.has(work.status) || isHeldRoomStatus(work.status)) return true
+    if (kind === 'answer' && work.status === 'running') return true
+    message ??= roomClarification(workId, kind)
+    if (message === undefined) return true
+    const { payload, seq } = message
+    const role = kind === 'ask' ? 'ask_back' : 'answer'
+    const key = roomClarificationKey(workId, seq)
+    const restartPrefix = `${key}:restart:`
+    const restartKey = kind === 'ask' && message.dshIdempotencyKey?.startsWith(restartPrefix) ? message.dshIdempotencyKey : undefined
+    const activeRoom = () => !disposed && rt.roomOf(room.id) === room && room.members.includes(member.id)
+    const activeWork = () => {
+      if (!activeRoom()) return undefined
+      const current = handle.getWork(workId)
+      if (current && !TERMINAL_STATUSES.has(current.status) && !isHeldRoomStatus(current.status)) return current
+    }
+    const openAsk = () => {
+      if (recover) {
+        const asker = handle.getWork(payload.askWork)
+        if (!asker || TERMINAL_STATUSES.has(asker.status) || isHeldRoomStatus(asker.status)) return false
+      }
+      const waits = handle.listWaits({ workId: payload.askWork, targetWorkId: workId, kind: 'ask', status: 'open' })
+      return waits.some(wait => wait.waitId === message.waitId)
+    }
+    let exchangeId = restartKey ?? key
+    let answerAttempt
+    try {
+      const session = await groupSessionFor(room, member)
+      if (session === undefined) return true
+      let queuedAgent
+      let queued
+      let retryAsk = false
+      if (recover) {
+        const query = { idempotencyKey: exchangeId }
+        let delivery = await rt.queryDeliveryStatus(session.id, query)
+        if (delivery?.status === 'queued' || delivery?.status === 'claimed') {
+          queuedAgent = await rt.resolveAgent(session.id)
+          queued = findParkedRoomDelivery(queuedAgent, exchangeId)
+          if (queued === undefined) {
+            delivery = await rt.queryDeliveryStatus(session.id, query, { liveStatus: queuedAgent.status })
+            if (delivery?.status === 'queued') queued = findParkedRoomDelivery(queuedAgent, exchangeId)
+          }
+        }
+        const lostQueue = delivery?.status === 'queued' && queued === undefined
+        const lostClaim = delivery?.status === 'claimed' && queuedAgent?.status !== 'running'
+        const interrupted = delivery?.status === 'aborted'
+          && (delivery.consumed !== true || delivery.cancelCause === 'disposed'
+            || delivery.cancelCause === 'interrupted' || delivery.turnEndKind === 'interrupted')
+        retryAsk = kind === 'ask' && (lostQueue || lostClaim || interrupted)
+        if (queued === undefined && !retryAsk
+          && (delivery?.status !== 'not_found' || (message.readAt != null && restartKey === undefined))) return true
+        if (lostQueue && retryAsk) rt.warn('ds-bot: queued group question %s missing from Session inbox', exchangeId)
+      }
+      const latest = activeWork()
+      if (latest === undefined) return true
+      if (kind === 'ask') {
+        if (!openAsk()) return true
+        if (retryAsk) {
+          exchangeId = restartPrefix + randomUUID()
+          if (!handle.replaceInboxDeliveryKey(workId, seq, message.dshIdempotencyKey, exchangeId)) return true
+        }
+        if (queued !== undefined) {
+          // Questions are keyed per inbox row; the caller's active key may belong to its own delegation.
+          await wakeParkedRoomDelivery(queuedAgent, exchangeId, queued)
+          return true
+        }
+      } else {
+        if (latest.status === 'running' || hasPendingChildWork(workId)
+          || handle.listWaits({ workId, status: 'open' }).some(wait => wait.required)) return true
+        answerAttempt = handle.recordDirectDeliveryAttempt({ workId, idempotencyKey: exchangeId, sessionId: session.id })
+        // Empty child results do not warrant a synthesis turn after the answer.
+        if (wakeSnapshotOfParent(workId) === undefined) {
+          for (const result of unreadChildResultsOf(workId)) handle.ackInboxSeq(workId, result.seq)
+        }
+      }
+      await rt.deliver({
+        fromId: message.senderBotId,
+        toId: member.id,
+        sessionId: session.id,
+        roomId: room.id,
+        role,
+        exchangeId,
+        recordExchange: false,
+        text: payload.text ?? payload.question ?? message.bodyPreview,
+        files: payload.files,
+        work: workId,
+        workRef: payload.workRef,
+        askWork: payload.askWork,
+        coordWorkId: workId,
+        coordExactSeq: seq,
+        shouldEnqueue: kind === 'ask'
+          ? () => activeWork() !== undefined && openAsk()
+          : () => activeRoom() && Boolean(currentRoomDelivery(handle, answerAttempt)),
+      })
+    } catch (error) {
+      if (answerAttempt && !error?.delivered && activeRoom() && currentRoomDelivery(handle, answerAttempt)) handle.parkWaiting(workId)
+      rt.warn('ds-bot: group clarification for %s failed: %s', member.name, error)
+    }
+    return true
+  }
+  rt.wakeRoomClarification = wakeRoomClarification
+
+  function resumeRoomClarificationAnswer(workId) {
+    const answer = roomClarification(workId, 'answer')
+    if (answer === undefined) return undefined
+    writableDb().parkWaiting(workId)
+    return wakeRoomClarification(workId, 'answer', answer)
+  }
 
   // Stable chain anchor per room so consecutive Bot-to-Bot delegation rounds between user
   // messages share one `root_work_id` for stagnation tracking (never enters `ready`/`running`).
@@ -1625,7 +1822,8 @@ export function install(rt) {
     const handle = writableDb()
     if (handle === null) return
     const work = handle.getWork(parentWorkId)
-    if (work === undefined || (!isCallerWork(work) && !isCallWork(work)) || work.status !== 'waiting') return
+    if (work === undefined || (!isCallerWork(work) && !isCallWork(work))) return
+    if (work.status !== 'waiting' && !(work.status === 'queued' && roomClarification(parentWorkId, 'answer') !== undefined)) return
     const parked = turnEndParkedCallers.get(parentWorkId) ?? {}
     turnEndParkedCallers.delete(parentWorkId)
     if (openChildWaitsOf(parentWorkId).length > 0 || handle.listWaits({ workId: parentWorkId, status: 'open' }).length > 0) return
@@ -1633,6 +1831,11 @@ export function install(rt) {
     const room = rt.roomOf(work.roomId)
     if (room === undefined) return
     const member = rt.botOf(work.botId)
+    const answer = resumeRoomClarificationAnswer(parentWorkId)
+    if (answer !== undefined) {
+      void answer
+      return
+    }
     if (unreadChildResultsOf(parentWorkId).length > 0) {
       void resumeParentWithUnreadResults(room, member, work).catch(error => rt.warn('ds-bot: resuming a released group parent failed: %s', error))
       return
@@ -1647,8 +1850,13 @@ export function install(rt) {
       .catch(error => rt.warn('ds-bot: settling an orphaned group caller failed: %s', error))
   }
   // Bounded dedup set of delivered top-level `roomResult` parentWorkIds so replaying a queued
-  // result relay after the batch closed cannot wake its caller a second time.
+  // result relay after the batch closed cannot wake its caller a second time. Read and mark are
+  // split so a closed/aborted round or unscheduled slot never burns the wake token (#2695).
   const deliveredResultWakes = new Set()
+  const hasDeliveredResultWake = (resultWorkId) => {
+    if (typeof resultWorkId !== 'string' || resultWorkId === '') return false
+    return deliveredResultWakes.has(resultWorkId)
+  }
   const markResultWakeDelivered = (resultWorkId) => {
     if (typeof resultWorkId !== 'string' || resultWorkId === '') return true
     if (deliveredResultWakes.has(resultWorkId)) return false
@@ -1716,6 +1924,15 @@ export function install(rt) {
     }
     if (Number.isInteger(throughSeq) && throughSeq > (slot.throughSeq ?? 0)) {
       slot.throughSeq = throughSeq
+    }
+    // Keep any queued close-race carry-over post aligned with the merged wake snapshot and generation.
+    if (Array.isArray(slot.pendingResultPosts) && slot.pendingResultPosts.length > 0 && slot.workId !== undefined) {
+      for (const pending of slot.pendingResultPosts) {
+        if (pending.resumeWorkId === slot.workId || pending.parentWorkId === slot.workId) {
+          if (slot.finished !== undefined) pending.wakeSnapshot = slot.finished
+          if (Number.isInteger(slot.throughSeq) && slot.throughSeq > 0) pending.throughSeq = slot.throughSeq
+        }
+      }
     }
   }
 
@@ -1786,6 +2003,11 @@ export function install(rt) {
     if (openChildWaitsOf(latest.workId).length > 0 || handle.listWaits({ workId: latest.workId, status: 'open' }).length > 0) {
       return false
     }
+    const answer = roomClarification(latest.workId, 'answer')
+    if (answer !== undefined) {
+      await wakeRoomClarification(latest.workId, 'answer', answer)
+      return true
+    }
     const unreadResults = unreadChildResultsOf(latest.workId)
     if (unreadResults.length === 0) return false
     const maxSeq = unreadResults.reduce((m, r) => Math.max(m, r.seq), 0)
@@ -1807,16 +2029,38 @@ export function install(rt) {
     }
     if (latest.status === 'running') handle.parkWaiting(latest.workId)
     if (latest.status === 'queued') handle.claimReady({ workId: latest.workId, owner: 'groups:round' })
-    const activeRound = (round !== undefined && !round.closed) ? round : runningRound(room.id)
-    if (activeRound !== undefined && !activeRound.closed) {
+    const activeRound = (round !== undefined && !round.closed && !round.abort?.signal.aborted)
+      ? round
+      : runningRound(room.id)
+    const carrier = rt.botOf(wake.results.at(-1)?.botId ?? unreadResults.at(-1)?.senderBotId) ?? member
+    const pendingPost = {
+      botId: carrier.id,
+      name: carrier.name,
+      text: '',
+      late: true,
+      done: true,
+      logged: wake.results.at(-1)?.seq ?? room.seq,
+      askedBy: member.id,
+      batch: latest.workId,
+      route: roomResult(member.id, latest.workId),
+      parentWorkId: latest.workId,
+      wakeSnapshot: wake,
+      throughSeq: maxSeq,
+      resumeWorkId: latest.workId,
+      resumeBy: latest.meta?.callerBotId,
+    }
+    if (activeRound !== undefined && !activeRound.closed && !activeRound.abort?.signal.aborted) {
       callIn(activeRound, [member], finishedNote(wake.names), undefined, {
         resumeWorkId: latest.workId,
         resumeBy: latest.meta?.callerBotId,
       })
       giveResults(activeRound, member.id, wake, latest.workId, maxSeq)
-      return true
+      const attached = attachResultWake(activeRound, member.id, {
+        workId: latest.workId,
+        pendingPost,
+      })
+      if (attached && !activeRound.closed && !activeRound.abort?.signal.aborted) return true
     }
-    const carrier = rt.botOf(wake.results.at(-1)?.botId ?? unreadResults.at(-1)?.senderBotId) ?? member
     await postToRoom(room, carrier, '', {
       late: true,
       done: true,
@@ -1901,11 +2145,38 @@ export function install(rt) {
     const parentWorkId = work.parentWorkId ?? work.meta?.parentWorkId
     const callerBotId = work.meta?.callerBotId
     if (outcome === 'done' && parentWorkId) {
+      // Optimistic, like the book itself: the result is recorded here (same order as dev8),
+      // and a write that never lands rolls it back below. Nothing here awaits, so settling a
+      // child stays synchronous and the parent never misses an unread result.
+      // Known limit: a wake that already carried this entry cannot be recalled; the rollback
+      // only promises the stored state holds no seq the book refused.
       recordParentResult(parentWorkId, {
         botId: member?.id ?? work.botId,
         name: member?.name ?? rt.botOf(work.botId)?.name,
         seq,
         worked,
+      })
+      const target = seq
+      const store = handle
+      // The write to watch is the one THIS result's line queued, named when it was appended.
+      // `written(book)` is the tail, which by now may be an unrelated line: hanging the undo
+      // there would roll back a target nobody recorded and never undo the one that was lost.
+      // No write handle (no line of its own, or a partial facade) means nothing to undo.
+      const watched = Number.isInteger(target) ? lineWrites.get(lineWriteKey(room, target)) : undefined
+      void watched?.catch((error) => {
+        rt.warn('ds-bot: rolling back a result whose line was not saved in %s: %s', room.name, error?.message ?? error)
+        try {
+          // Withdrawing a phantom entry is correcting a false record, not changing a state:
+          // a terminal work is trustworthy only while it holds no result the book never kept.
+          const kept = store.getWork(parentWorkId)
+          if (!kept) return
+          store.updateApiMeta(parentWorkId, (prev) => {
+            const results = Array.isArray(prev?.results) ? prev.results : []
+            return { ...prev, results: results.filter(item => item.seq !== target) }
+          })
+        } catch (rollbackError) {
+          rt.warn('ds-bot: rolling back %s failed: %s', parentWorkId, rollbackError?.message ?? rollbackError)
+        }
       })
     }
     const res = handle.settleWork({
@@ -1917,6 +2188,9 @@ export function install(rt) {
       ...(error !== undefined ? { error } : {}),
     })
     if (res.alreadyTerminal) return { wokenCount: 0, usedFirstPost: false }
+    if (!disposed && rt.roomOf(room.id) === room && !signal?.aborted && !round?.abort?.signal.aborted) {
+      for (const asker of res.wokenAskers ?? []) await wakeRoomClarification(asker, 'answer')
+    }
     if (!disposed && rt.roomOf(room.id) === room) {
       void rt.goalSettled?.(room).catch(err => rt.warn('ds-bot: goal settle in %s failed: %s', room.name, err))
     }
@@ -1932,15 +2206,25 @@ export function install(rt) {
       }
       return { wokenCount: 0, usedFirstPost: false }
     }
-    if (stopped || !parentWorkId || (!parentWoken && !parentSatisfiedWhileRunning)) {
+    if (stopped || !parentWorkId) {
       return { wokenCount: 0, usedFirstPost: false }
     }
 
     const parentWork = handle.getWork(parentWorkId)
     if (!parentWork || TERMINAL_STATUSES.has(parentWork.status)) return { wokenCount: 0, usedFirstPost: false }
     const caller = rt.botOf(parentWork.botId ?? callerBotId)
+    // A synthesis wake acknowledges the result prefix, which can include the unread answer.
+    const answer = roomClarification(parentWorkId, 'answer')
+    if (answer !== undefined && caller !== undefined && room.members.includes(caller.id)) {
+      const ready = parentWork.status !== 'running' && !isHeldRoomStatus(parentWork.status)
+        && !hasPendingChildWork(parentWorkId)
+        && !handle.listWaits({ workId: parentWorkId, status: 'open' }).some(wait => wait.required)
+      if (ready) await wakeRoomClarification(parentWorkId, 'answer', answer)
+      return { wokenCount: ready ? 1 : 0, usedFirstPost: false }
+    }
+    if (!parentWoken && !parentSatisfiedWhileRunning) return { wokenCount: 0, usedFirstPost: false }
     const wake = wakeSnapshotOfParent(parentWorkId)
-    const inRound = round !== undefined && !round.closed
+    const inRound = round !== undefined && !round.closed && !round.abort?.signal.aborted
     const isNestedUpstream = isCallWork(parentWork)
 
     // Fast child finished while its nested parent is STILL running Turn 1:
@@ -1963,6 +2247,25 @@ export function install(rt) {
           ? { resumeWorkId: parentWorkId, resumeBy: parentWork.meta?.callerBotId }
           : { resultOnly: true })
         giveResults(round, caller.id, wake, isNestedUpstream ? parentWorkId : undefined, wakeSeq)
+        attachResultWake(round, caller.id, {
+          resultWorkId: !isNestedUpstream ? parentWorkId : undefined,
+          workId: isNestedUpstream ? parentWorkId : undefined,
+          pendingPost: {
+            botId: (member ?? rt.botOf(work.botId))?.id,
+            name: (member ?? rt.botOf(work.botId))?.name,
+            text: '',
+            late: true,
+            done: true,
+            logged: Number.isInteger(seq) ? seq : room.seq,
+            askedBy: caller.id,
+            batch: parentWorkId,
+            route: roomResult(caller.id, parentWorkId),
+            parentWorkId,
+            wakeSnapshot: wake,
+            ...(isNestedUpstream && wakeSeq > 0 ? { throughSeq: wakeSeq } : {}),
+            ...(isNestedUpstream ? { resumeWorkId: parentWorkId, resumeBy: parentWork.meta?.callerBotId } : { resultOnly: true }),
+          },
+        })
         return { wokenCount: 1, usedFirstPost: false }
       }
       return { wokenCount: 0, usedFirstPost: false }
@@ -2009,6 +2312,25 @@ export function install(rt) {
         ? { resumeWorkId: parentWorkId, resumeBy: parentWork.meta?.callerBotId }
         : { resultOnly: true })
       giveResults(round, caller.id, wake, isNestedUpstream ? parentWorkId : undefined, wakeSeq)
+      attachResultWake(round, caller.id, {
+        resultWorkId: !isNestedUpstream ? parentWorkId : undefined,
+        workId: isNestedUpstream ? parentWorkId : undefined,
+        pendingPost: {
+          botId: (member ?? rt.botOf(work.botId))?.id,
+          name: (member ?? rt.botOf(work.botId))?.name,
+          text: '',
+          late: true,
+          done: true,
+          logged: Number.isInteger(seq) ? seq : room.seq,
+          askedBy: caller.id,
+          batch: parentWorkId,
+          route: roomResult(caller.id, parentWorkId),
+          parentWorkId,
+          wakeSnapshot: wake,
+          ...(isNestedUpstream && wakeSeq > 0 ? { throughSeq: wakeSeq } : {}),
+          ...(isNestedUpstream ? { resumeWorkId: parentWorkId, resumeBy: parentWork.meta?.callerBotId } : { resultOnly: true }),
+        },
+      })
       return { wokenCount: 1, usedFirstPost: false }
     }
 
@@ -2102,17 +2424,73 @@ export function install(rt) {
     source && typeof source === 'object' && key
     && (source.idempotencyKey === key || source.rpcId === key || source.exchangeId === key),
   )
+
+  function findParkedRoomDelivery(agent, key) {
+    const nextStep = agent.inbox?.nextStep?.find(message => matchesKey(message.source, key))
+    if (nextStep !== undefined) return { parked: nextStep, target: 'next-step' }
+    const nextTurn = agent.inbox?.nextTurn?.find(message => matchesKey(message.source, key))
+    if (nextTurn !== undefined) return { parked: nextTurn, target: 'next-turn' }
+    return undefined
+  }
+
+  async function wakeParkedRoomDelivery(agent, key, { parked, target }) {
+    const msg = createUserMessage({ content: parked.content, source: parked.source })
+    const caps = rt.dshCapabilities?.(agent)
+    if (caps?.idempotency && typeof agent.send === 'function') {
+      agent.send(msg, target, true, { idempotencyKey: key })
+    } else {
+      agent.inbox?.remove?.(parked.id)
+      if (target === 'next-step' && typeof agent.steer === 'function') agent.steer(msg)
+      else agent.followup(msg)
+    }
+    await ctx.sessions?.flush?.(agent.session)
+  }
+
   const assistantTextOf = (content) => {
     if (typeof content === 'string') return content
     if (!Array.isArray(content)) return ''
     return content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('')
   }
 
+  function pendingRoomClarification(handle, workId) {
+    return {
+      asking: handle.listWaits({ workId, kind: 'ask', status: 'open', limit: 1 }).length > 0,
+      answer: roomClarification(workId, 'answer'),
+    }
+  }
+
+  function currentRoomDelivery(handle, work) {
+    const latest = handle.getWork(work.workId)
+    return !disposed && latest && !TERMINAL_STATUSES.has(latest.status) && !isHeldRoomStatus(latest.status)
+      && latest.activeDeliveryKey === work.activeDeliveryKey
+      && (work.activeDeliveryKey || latest.activeTurn === work.activeTurn)
+  }
+
   async function applyRoomDeliveryStatus(room, member, work, sessionId, deliveryStatus, wokenThisPass) {
     const handle = writableDb()
     if (handle === null) return true
-    const latest = handle.getWork(work.workId)
-    if (!latest || TERMINAL_STATUSES.has(latest.status) || isHeldRoomStatus(latest.status)) return true
+    if (!currentRoomDelivery(handle, work)) return true
+    const status = deliveryStatus?.status
+    // Adopt queued or running work first. Only a non-live turn can be replaced by its saved answer.
+    if (status === 'queued' || status === 'running') return false
+    const canResume = status === undefined || status === 'not_found' || status === 'completed'
+      || status === 'yielded' || (status === 'aborted' && deliveryStatus.consumed === true)
+    if (canResume) {
+      const { asking, answer } = pendingRoomClarification(handle, work.workId)
+      const consumedAnswer = answer !== undefined && deliveryStatus?.consumed === true
+        && work.activeDeliveryKey === roomClarificationKey(work.workId, answer.seq)
+      if (consumedAnswer) handle.ackInboxSeq(work.workId, answer.seq)
+      if (asking || (answer !== undefined && !consumedAnswer)) {
+        const progress = stripOwnName(member.name, String(deliveryStatus?.assistantText ?? '').trim())
+        if (progress && !isPass(progress)) say(room, { who: member.name, botId: member.id, text: progress, route: roomVisible() })
+        if (asking) handle.parkWaiting(work.workId)
+        else {
+          wokenThisPass?.add(work.workId)
+          await resumeRoomClarificationAnswer(work.workId)
+        }
+        return true
+      }
+    }
     const hasOpenWaits = handle.listWaits({ workId: work.workId, status: 'open' }).length > 0
     if (deliveryStatus?.status === 'yielded' || deliveryStatus?.yielded === true
       || (deliveryStatus?.status === 'completed' && hasOpenWaits)) {
@@ -2199,6 +2577,7 @@ export function install(rt) {
     let lastText = ''
     let worked = false
     let settled = false
+    let handledByLiveTurn = false
 
     const cleanup = () => {
       const off = adoptedRoomMonitors.get(work.workId)
@@ -2219,10 +2598,13 @@ export function install(rt) {
         return
       }
       if (event.type === 'user/message') {
-        if (matchedTurn === undefined && deliveryKey && matchesKey(event.data?.source, deliveryKey)) {
+        const source = event.data?.source
+        if ((matchedTurn === undefined || matchedTurn === openTurn) && matchesKey(source, deliveryKey)) {
           matchedTurn = openTurn
           lastText = ''
           worked = false
+          handledByLiveTurn = source.kind === SOURCE_KIND && source.role === 'answer'
+            && source.coordWorkId === work.workId && Number.isInteger(source.coordExactSeq)
           if (Number.isInteger(matchedTurn)) {
             try { writableDb()?.recordActiveTurn?.(work.workId, matchedTurn) } catch { /* best-effort */ }
           }
@@ -2243,11 +2625,14 @@ export function install(rt) {
         settled = true
         cleanup()
         const reason = event.data?.reason
+        // A clarification consumed after adoption has a live turn; let lateRoomReply own completion.
+        if (handledByLiveTurn && (reason?.kind === 'completed' || reason?.kind === 'yielded')) return
         const handle = writableDb()
         if (handle === null) return
         const latest = handle.getWork(work.workId)
         if (!latest || TERMINAL_STATUSES.has(latest.status) || isHeldRoomStatus(latest.status)) return
         if (reason?.kind === 'yielded' || rt.wasFallbackYielded?.(sessionId, matchedTurn)) {
+          if (reason?.reason === 'waiting_ask_back' || rt.live.get(sessionId)?.lastAskedBackWork === work.workId) return
           handle.pauseWork(work.workId, {
             status: 'needs_verification',
             reason: 'yielded_after_restart',
@@ -2312,12 +2697,14 @@ export function install(rt) {
 
   async function adoptGroupRoomDelivery(room, member, work, sessionId, query, deliveryStatus) {
     const handle = writableDb()
-    if (handle === null) return
+    if (handle === null || !currentRoomDelivery(handle, work)) return
     let agent
     try {
       await rt.ensureCapabilities?.(sessionId)
+      if (!currentRoomDelivery(handle, work)) return
       agent = await rt.resolveAgent(sessionId)
     } catch (error) {
+      if (!currentRoomDelivery(handle, work)) return
       rt.warn?.('ds-bot: adopting group room work %s on %s failed: %s', work.workId, sessionId, error?.message ?? error)
       handle.pauseWork(work.workId, {
         status: 'needs_verification',
@@ -2326,27 +2713,16 @@ export function install(rt) {
       })
       return
     }
+    if (!currentRoomDelivery(handle, work)) return
 
     if (deliveryStatus?.status === 'queued') {
       const key = work.activeDeliveryKey
-      const nextStepHit = (agent.inbox?.nextStep ?? []).find(m => matchesKey(m?.source, key))
-      const nextTurnHit = nextStepHit ? undefined : (agent.inbox?.nextTurn ?? []).find(m => matchesKey(m?.source, key))
-      const parked = nextStepHit ?? nextTurnHit
-      const target = nextStepHit ? 'next-step' : 'next-turn'
-      if (parked !== undefined) {
+      const queued = findParkedRoomDelivery(agent, key)
+      if (queued !== undefined) {
         // Attach the group-owned observer BEFORE waking the parked message so its `turn/end`
         // settles strictly through `settleRoomCallWork` (never generic `dsh-adapter` `activeClaims`).
         watchAdoptedRoomTurn(room, member, work, sessionId, key, undefined)
-        const msg = createUserMessage({ content: parked.content, source: parked.source })
-        const caps = rt.dshCapabilities?.(agent)
-        if (caps?.idempotency && typeof agent.send === 'function') {
-          agent.send(msg, target, true, { idempotencyKey: key })
-        } else {
-          agent.inbox?.remove?.(parked.id)
-          if (target === 'next-step' && typeof agent.steer === 'function') agent.steer(msg)
-          else agent.followup(msg)
-        }
-        await ctx.sessions?.flush?.(agent.session)
+        await wakeParkedRoomDelivery(agent, key, queued)
         return
       }
       // Message left inbox between cold D2 check and hydration: re-query D2 and apply group rules.
@@ -2354,6 +2730,7 @@ export function install(rt) {
       try {
         rechecked = await rt.queryDeliveryStatus(sessionId, query)
       } catch (error) {
+        if (!currentRoomDelivery(handle, work)) return
         handle.pauseWork(work.workId, {
           status: 'needs_verification',
           reason: 'delivery_status_unreadable',
@@ -2361,7 +2738,7 @@ export function install(rt) {
         })
         return
       }
-      if (await applyRoomDeliveryStatus(room, member, work, sessionId, rechecked)) return
+      if (await applyRoomDeliveryStatus(room, member, work, sessionId, rechecked) || !currentRoomDelivery(handle, work)) return
       if (rechecked?.status === 'running' && agent.status === 'running') {
         watchAdoptedRoomTurn(room, member, work, sessionId, key, rechecked.turn)
         return
@@ -2384,6 +2761,7 @@ export function install(rt) {
       try {
         rechecked = await rt.queryDeliveryStatus(sessionId, query, { liveStatus: 'idle' })
       } catch (error) {
+        if (!currentRoomDelivery(handle, work)) return
         handle.pauseWork(work.workId, {
           status: 'needs_verification',
           reason: 'delivery_status_unreadable',
@@ -2391,7 +2769,7 @@ export function install(rt) {
         })
         return
       }
-      if (await applyRoomDeliveryStatus(room, member, work, sessionId, rechecked)) return
+      if (await applyRoomDeliveryStatus(room, member, work, sessionId, rechecked) || !currentRoomDelivery(handle, work)) return
       handle.pauseWork(work.workId, {
         status: 'needs_verification',
         reason: 'interrupted_turn',
@@ -2438,22 +2816,25 @@ export function install(rt) {
         const liveBusy = (memberSession !== undefined && (rt.live.get(memberSession)?.turn !== undefined || rt.hasSubagents?.(memberSession) === true || rt.waitsForApproval?.(memberSession) === true))
           || rt.hasRoomTasks?.(room.id, work.botId) === true
         if (liveBusy || adoptedRoomMonitors.has(work.workId) || wokenThisPass.has(work.workId)) continue
+        const { asking, answer } = pendingRoomClarification(handle, work.workId)
+        const clarifying = asking || answer !== undefined
         const unreadBeforeProbe = unreadChildResultsOf(work.workId)
-        if (openChildWaitsOf(work.workId).length === 0 && unreadBeforeProbe.length > 0) {
+        if (!clarifying && openChildWaitsOf(work.workId).length === 0 && unreadBeforeProbe.length > 0) {
           wokenThisPass.add(work.workId)
           await resumeParentWithUnreadResults(room, member, work, { unreadResults: unreadBeforeProbe })
           continue
         }
-        if (activeInRoom(room, work.botId)) continue
+        if (!clarifying && activeInRoom(room, work.botId)) continue
         const sessionId = memberSession
         const query = work.activeDeliveryKey
           ? { idempotencyKey: work.activeDeliveryKey }
           : (Number.isInteger(work.activeTurn) ? { turn: work.activeTurn } : undefined)
+        let deliveryStatus
         if (sessionId && query && typeof rt.queryDeliveryStatus === 'function') {
-          let deliveryStatus
           try {
             deliveryStatus = await rt.queryDeliveryStatus(sessionId, query)
           } catch (error) {
+            if (!currentRoomDelivery(handle, work)) continue
             rt.warn?.('ds-bot: room work %s cold delivery status unreadable: %s', work.workId, error?.message ?? error)
             handle.pauseWork(work.workId, {
               status: 'needs_verification',
@@ -2465,12 +2846,13 @@ export function install(rt) {
             })
             continue
           }
-          if (await applyRoomDeliveryStatus(room, member, work, sessionId, deliveryStatus, wokenThisPass)) continue
+          if (!currentRoomDelivery(handle, work)) continue
           if (deliveryStatus?.status === 'queued' || deliveryStatus?.status === 'running') {
             await adoptGroupRoomDelivery(room, member, work, sessionId, query, deliveryStatus)
             continue
           }
         }
+        if (await applyRoomDeliveryStatus(room, member, work, sessionId, deliveryStatus, wokenThisPass)) continue
         // A nested `room_call` work that parked in `waiting` after delegating child work
         // (or already received unread child results before/during restart) has no active delivery
         // key/turn because it is waiting on its children or ready to run its synthesis turn.
@@ -2489,6 +2871,18 @@ export function install(rt) {
         handle.stopWork(work.workId, { reason: 'Orphaned caller room work after restart' })
       }
     }
+    const activeIds = new Set(active.map(work => work.workId))
+    const askWaitsByCaller = new Map()
+    for (const wait of handle.listWaits({ kind: 'ask', status: 'open', limit: Infinity })) {
+      if (!activeIds.has(wait.targetWorkId)) continue
+      if (!askWaitsByCaller.has(wait.targetWorkId)) askWaitsByCaller.set(wait.targetWorkId, new Set())
+      askWaitsByCaller.get(wait.targetWorkId).add(wait.waitId)
+    }
+    for (const [workId, waits] of askWaitsByCaller) {
+      for (const message of handle.listInbox(workId, { includeNotes: false, limit: Infinity })) {
+        if (message.kind === 'ask' && waits.has(message.waitId)) await wakeRoomClarification(workId, 'ask', message, { recover: true })
+      }
+    }
   }
 
   const finishedNote = names => `${names.join(' and ')} finished the work you asked for`
@@ -2499,6 +2893,22 @@ export function install(rt) {
       ?? round.slots.findLast(other => other.id === botId && other.status === 'waiting')
     if (slot === undefined) return
     mergeWakeIntoSlot(slot, wake, throughSeq)
+  }
+  const attachResultWake = (round, botId, { resultWorkId, workId, pendingPost } = {}) => {
+    const slot = (workId !== undefined
+      ? round.slots.findLast(other => other.id === botId && other.status === 'waiting' && other.workId === workId)
+      : undefined)
+      ?? round.slots.findLast(other => other.id === botId && other.status === 'waiting')
+    if (slot === undefined) return false
+    if (typeof resultWorkId === 'string' && resultWorkId !== '') {
+      if (slot.resultWorkIds === undefined) slot.resultWorkIds = new Set()
+      slot.resultWorkIds.add(resultWorkId)
+    }
+    if (pendingPost !== undefined) {
+      if (slot.pendingResultPosts === undefined) slot.pendingResultPosts = []
+      slot.pendingResultPosts.push(pendingPost)
+    }
+    return true
   }
 
   // ---------------------------------------------------------------------------
@@ -2629,6 +3039,10 @@ export function install(rt) {
     return lines
   }
 
+  // A member's line inside an open round. Number and draw are both synchronous here (callers
+  // read `postedSeq` straight away), because this is the member-prompt path: the line must be
+  // in `room.log` for the next member's prompt even if the book later refuses it. Only the
+  // three gated paths below wait for the write before drawing.
   const postInRound = (room, member, text, duration, claims, changes, route = roomVisible(), files = []) => {
     say(room, { who: member.name, botId: member.id, text, route, ...(duration === undefined ? {} : { duration }), ...(claims === undefined ? {} : { claims }), ...(changes === undefined ? {} : { changes }), ...(files.length > 0 ? { presented: files } : {}) })
     saveSoon()
@@ -3189,7 +3603,24 @@ export function install(rt) {
       line => publish(line, undefined, undefined, { interim: true }),
       onWork,
       (turnNumber) => { finishedTurn = turnNumber },
-      () => consumeParentResults(slot.workId, consumedResultSeq, consumedFinished),
+      () => {
+        slot.deliveredResultWake = true
+        consumeParentResults(slot.workId, consumedResultSeq, consumedFinished)
+        if (slot.workId !== undefined && consumedResultSeq > 0) {
+          rt.markWorkDeliveredPairs?.(slot.workId, consumedResultSeq, session.id)
+        }
+        if (slot.resultWorkIds !== undefined) {
+          const handle = existingDb()
+          for (const rwId of slot.resultWorkIds) {
+            markResultWakeDelivered(rwId)
+            const maxSeq = handle && !handle.isClosed?.()
+              ? (handle.listInbox(rwId, { unreadOnly: false, includeNotes: false, limit: 500 }).at(-1)?.seq ?? 0)
+              : 0
+            if (maxSeq > 0) rt.markWorkDeliveredPairs?.(rwId, maxSeq, session.id)
+          }
+        }
+        if (slot.pendingResultPosts !== undefined) slot.pendingResultPosts = []
+      },
     )
     // The turn took up every input queued for it: the invites it consumed no longer count
     // as pending executions — BUT only once the turn actually finished. When the reply is
@@ -3290,9 +3721,12 @@ export function install(rt) {
         const persisted = handle?.getWork(slot.workId)
         if (persisted && !isHeldRoomStatus(persisted.status) && !TERMINAL_STATUSES.has(persisted.status)) {
           const pendingChildren = hasPendingChildWork(slot.workId) || handle.listWaits({ workId: slot.workId, status: 'open' }).length > 0
+          const answer = pendingChildren ? undefined : resumeRoomClarificationAnswer(slot.workId)
           const alreadyQueuedResume = round.slots.some(s => s !== slot && s.id === member.id && s.status === 'waiting' && s.workId === slot.workId && s.resumedUpstream === true)
           const unreadResults = (pendingChildren || alreadyQueuedResume) ? [] : unreadChildResultsOf(slot.workId)
-          if (pendingChildren || alreadyQueuedResume) {
+          if (answer !== undefined) {
+            await answer
+          } else if (pendingChildren || alreadyQueuedResume) {
             // The delegating turn has ENDED and the work is parked on its pending
             // obligations: only now may a relay that resolves to nothing release it —
             // see `releaseOrphanedCallerWork`.
@@ -3333,6 +3767,26 @@ export function install(rt) {
   const roundRuns = new Map()
   rt.roomRounds = roomId => [...(roundRuns.get(roomId) ?? [])]
   const runningRound = roomId => [...rt.roomProgress.values()].find(round => round.roomId === roomId)
+  // A post whose line landed after its round closed waits here for the next round, which
+  // opens right away when nothing else is running. The line is already on the book, so the
+  // post carries `logged` and the relay says it without numbering it again.
+  const holdForNextRound = async (room, posts) => {
+    laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
+    const open = [...rt.roomProgress.values()].find(other => other.roomId === room.id
+      && other.closed !== true && other.abort?.signal.aborted !== true)
+    if (open !== undefined || typeof rt.resolveAgent !== 'function') return
+    // Resolve the agent before taking the queue: a post that lands while the lookup runs
+    // would otherwise see an empty queue and open a second round of its own.
+    const resolved = await rt.resolveAgent(rt.sessionOfRoom(room)).catch(() => undefined)
+    if (resolved === undefined) return
+    const later = laterPosts.get(room.id) ?? []
+    if (later.length === 0 || finalizing.has(room.id)) return
+    const claimed = [...rt.roomProgress.values()].some(other => other.roomId === room.id
+      && other.closed !== true && other.abort?.signal.aborted !== true)
+    if (claimed) return
+    laterPosts.delete(room.id)
+    startRound(room, later, resolved)
+  }
   const stoppedFinishing = new Set()
   rt.stopRoomRound = (roomId) => {
     const round = runningRound(roomId)
@@ -3393,6 +3847,10 @@ export function install(rt) {
   const openingSpeakers = (room, opener) => openingCall(room, opener).speakers
 
   function callPost(room, round, sender, text, extra) {
+    if (round === undefined || round.closed || round.abort?.signal.aborted) {
+      rt.warn?.('ds-bot: group %s callPost skipped for closed/aborted round (kind=%s)', room?.id, extra?.route?.kind ?? 'none')
+      return 'closed'
+    }
     if (isVisibleRoute(extra.route) && extra.route !== undefined) return false
     if (extra.failed !== undefined && !extra.askedBy) return false
     if (extra.resumed || (extra.stopped && !extra.askedBy)) return false
@@ -3417,18 +3875,35 @@ export function install(rt) {
       const resultWorkId = extra.parentWorkId ?? extra.batch ?? extra.route?.callId ?? extra.route?.batch
       const resultWork = resultWorkId ? db()?.getWork(resultWorkId) : undefined
       const isNested = extra.resumeWorkId !== undefined || isCallWork(resultWork)
-      if (!isNested && resultWorkId !== undefined && !markResultWakeDelivered(resultWorkId)) {
+      if (!isNested && resultWorkId !== undefined && hasDeliveredResultWake(resultWorkId)) {
         return false
       }
       const resumeWorkId = extra.resumeWorkId ?? (isNested ? resultWorkId : undefined)
       const resumeBy = extra.resumeBy ?? (isNested ? resultWork?.meta?.callerBotId : undefined)
       const wake = extra.wakeSnapshot ?? wakeSnapshotOfParent(resultWorkId)
       const note = wake ? finishedNote(wake.names) : (extra.done ? `${sender.name} finished the work you asked for` : undefined)
+      let scheduled = false
       for (const peer of speakers) {
         callIn(round, [peer], note, undefined, resumeWorkId !== undefined
           ? { ordered, resumeWorkId, resumeBy }
           : { ordered, resultOnly: true })
         if (wake !== undefined) giveResults(round, peer.id, wake, resumeWorkId, extra.throughSeq)
+        if (attachResultWake(round, peer.id, {
+          resultWorkId: !isNested ? resultWorkId : undefined,
+          workId: resumeWorkId,
+          pendingPost: {
+            ...post,
+            askedBy: peer.id,
+            route: roomResult(peer.id, resultWorkId),
+            ...(typeof extra.logged === 'number' ? { logged: extra.logged } : {}),
+          },
+        })) {
+          scheduled = true
+        }
+      }
+      if (!scheduled || round.closed || round.abort?.signal.aborted) {
+        rt.warn?.('ds-bot: group %s result wake for %s was not scheduled on an open round', room?.id, resultWorkId ?? 'unknown')
+        return 'closed'
       }
       expandScopedReports(room.id, sender.id, speakers)
       return true
@@ -3546,14 +4021,21 @@ export function install(rt) {
       const sender = post.botId === undefined ? undefined : rt.botOf(post.botId)
       if (sender !== undefined) {
         const text = [post.text, ...(post.files ?? []).map(fileLine)].filter(Boolean).join('\n')
+        let loggedSeq
         if (post.failed !== undefined) round.failed.push(sender.name)
         else if (post.resumed || post.stopped || post.done) {
-          say(room, { who: sender.name, botId: sender.id, kind: post.done ? 'done' : post.stopped ? 'stopped' : post.again ? 'cut' : 'resumed', text: '', ...(post.changes === undefined ? {} : { changes: post.changes }) })
+          loggedSeq = say(room, { who: sender.name, botId: sender.id, kind: post.done ? 'done' : post.stopped ? 'stopped' : post.again ? 'cut' : 'resumed', text: '', ...(post.changes === undefined ? {} : { changes: post.changes }) })?.seq
         } else {
           const presented = presentedFiles(post.presented)
-          say(room, { who: sender.name, botId: sender.id, text, exchangeId: post.exchangeId, ...(post.route ? { route: post.route } : {}), ...(post.files === undefined ? {} : { files: post.files }), ...(presented.length > 0 ? { presented } : {}), ...(post.claims === undefined ? {} : { claims: post.claims }), ...(post.changes === undefined ? {} : { changes: post.changes }), session: true, ...(post.late !== true && post.progress !== true ? { openingPost: true } : {}) })
+          loggedSeq = say(room, { who: sender.name, botId: sender.id, text, exchangeId: post.exchangeId, ...(post.route ? { route: post.route } : {}), ...(post.files === undefined ? {} : { files: post.files }), ...(presented.length > 0 ? { presented } : {}), ...(post.claims === undefined ? {} : { claims: post.claims }), ...(post.changes === undefined ? {} : { changes: post.changes }), ...(post.duration === undefined ? {} : { duration: post.duration }), session: true, ...(post.late !== true && post.progress !== true ? { openingPost: true } : {}) })?.seq
         }
-        callPost(room, round, sender, post.text ?? '', post)
+        const postWithSeq = typeof loggedSeq === 'number' ? { ...post, logged: loggedSeq } : post
+        const callOutcome = callPost(room, round, sender, post.text ?? '', postWithSeq)
+        if (callOutcome === 'closed') {
+          clearDequeuedPost(round, room.id, post)
+          laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), postWithSeq])
+          continue
+        }
         settleQueuedReportInRound(room, post)
         clearDequeuedPost(round, room.id, post)
         continue
@@ -3732,6 +4214,7 @@ export function install(rt) {
         ...(post.via === undefined ? {} : { via: post.via }),
         ...(post.claims === undefined ? {} : { claims: post.claims }),
         ...(post.changes === undefined ? {} : { changes: post.changes }),
+        ...(post.duration === undefined ? {} : { duration: post.duration }),
         ...(post.goal === 'draft' ? {} : { session: true }),
         ...(post.botId !== undefined && post.late !== true && post.progress !== true ? { openingPost: true } : {}),
       }, post.references)
@@ -3852,7 +4335,7 @@ export function install(rt) {
           const resultWorkId = post.parentWorkId ?? post.batch ?? post.route?.callId ?? post.route?.batch
           const resultWork = resultWorkId ? db()?.getWork(resultWorkId) : undefined
           const isNested = post.resumeWorkId !== undefined || isCallWork(resultWork)
-          if (!isNested && resultWorkId !== undefined && !markResultWakeDelivered(resultWorkId)) {
+          if (!isNested && resultWorkId !== undefined && hasDeliveredResultWake(resultWorkId)) {
             continue
           }
           const resumeWorkId = post.resumeWorkId ?? (isNested ? resultWorkId : undefined)
@@ -3864,6 +4347,20 @@ export function install(rt) {
               ? { ordered, resumeWorkId, resumeBy }
               : { ordered, resultOnly: true })
             if (wake !== undefined) giveResults(round, member.id, wake, resumeWorkId, post.throughSeq)
+            attachResultWake(round, member.id, {
+              resultWorkId: !isNested ? resultWorkId : undefined,
+              workId: resumeWorkId,
+              pendingPost: {
+                ...post,
+                askedBy: member.id,
+                route: roomResult(member.id, resultWorkId),
+                ...(typeof post.logged === 'number'
+                  ? { logged: post.logged }
+                  : typeof post._afterSeq === 'number'
+                    ? { logged: post._afterSeq - 1 }
+                    : {}),
+              },
+            })
           }
         } else if (kind === 'call' && poster !== undefined) {
           const callParentId = post.parentWorkId ?? post.parentBatchKey
@@ -3957,6 +4454,35 @@ export function install(rt) {
       // dropped before admitting are simply gone (a re-delivery re-enters through
       // `laterPosts` / the queues, which are scanned on their own).
       sweepDequeuedPosts(holder)
+      // If a waiting result-wake slot never started before the round closed naturally, carry
+      // its post into the next round so the caller wake is never lost on a close race (#2695).
+      const carriedSynthesisWorks = new Set()
+      if (!signal.aborted && !stoppedFinishing.has(room.id) && !disposed && rt.roomOf(room.id) === room) {
+        const undeliveredResults = []
+        for (const slot of round.slots) {
+          if (slot.status !== 'waiting') continue
+          if (!Array.isArray(slot.pendingResultPosts) || slot.pendingResultPosts.length === 0) continue
+          for (const pending of slot.pendingResultPosts) {
+            const rwId = pending.parentWorkId ?? pending.batch ?? pending.route?.callId ?? pending.route?.batch
+            if (pending.resumeWorkId === undefined && rwId !== undefined && hasDeliveredResultWake(rwId)) continue
+            if (pending.resumeWorkId !== undefined) carriedSynthesisWorks.add(pending.resumeWorkId)
+            undeliveredResults.push(pending)
+          }
+          slot.pendingResultPosts = []
+        }
+        if (undeliveredResults.length > 0) {
+          laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...undeliveredResults])
+        }
+      }
+      // Release any un-delivered synthesis wake generation that was NOT carried into `laterPosts`
+      // (e.g. aborted round or pre-delivery slot failure), so a later rescan is never suppressed (#2695).
+      for (const slot of round.slots) {
+        if (slot.resumedUpstream !== true || slot.deliveredResultWake === true) continue
+        if (slot.workId === undefined || carriedSynthesisWorks.has(slot.workId)) continue
+        if (Number.isInteger(slot.throughSeq) && slot.throughSeq > 0) {
+          releaseSynthesisWake(slot.workId, slot.throughSeq)
+        }
+      }
       finalizing.add(room.id)
       rt.roomProgress.delete(key)
       round.to = room.seq
@@ -4028,14 +4554,24 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'read_own_chat',
-    description: 'Read or search your own chat with the user (or your own earlier parts in a group when `group` is passed), across all its parts, including earlier parts that left your working context. Each line starts with its anchor, such as [part 2 #1234 · 10-08 14:22]; long messages are cut. Pass the anchor as `around` to read that message in full, `part` for the closing handoff note of an earlier part, or `call_id` to recall the full saved output of an earlier tool call. In a group chat the group sees that you looked, so share only what the group needs.',
+    description: 'Explore your own saved history archive (private chat parts, your own background tasks via `task`, or your own earlier parts in a joined group via `group`), including earlier parts and condensed messages. Supports: `view: "overview"` (catalog of all parts, counts, handoff notes, background tasks, and groups), `query` (full-text search across messages and/or tool calls via `scope`), `view: "tools"` or `tool`/`file`/`only_errors` (search past tool calls, file history, and errors to find `call_id`s), `view: "browse"` or `before_seq`/`after_seq` (sequential pagination through any part, optionally with `include_tools: true`), `around` + `offset` (read around an anchor and paginate past long messages), `part` alone (closing handoff note of that part), and `call_id` + `offset` (full saved output of any tool call). In a group chat, looking outside that group is visible to the group, so share only what the group needs.',
     parameters: {
-      query: { type: 'string', description: 'Words to look for in every part, separated by spaces. A message must have all of them; when none has, those with the most are shown. Omit for the latest messages' },
-      around: { type: 'string', description: 'An anchor from an earlier result, such as "part 2 #1234": shows that message in full and the messages just before and after it' },
-      part: { type: 'integer', description: 'Number of an earlier part: shows the handoff note you wrote when it ended' },
-      call_id: { type: 'string', description: 'Recall the full saved output of an earlier tool call by its call_id (e.g. from Recent tool activity or after tool-output pruning)' },
-      offset: { type: 'integer', description: 'Optional character offset when recalling a long tool output via call_id' },
+      view: { type: 'string', enum: ['overview', 'browse', 'tools'], description: '"overview": catalog of parts (counts, notes), background tasks, and groups; "browse": paginate sequentially through a part; "tools": search or list past tool calls and outputs' },
+      query: { type: 'string', description: 'Words to look for, separated by spaces. Matches all words first, then best partial matches. Omit to read latest messages or list filtered tool calls' },
+      scope: { type: 'string', enum: ['messages', 'tools', 'all'], description: 'What `query` searches: "messages" (default), "tools" (tool names, args, file paths, and outputs), or "all" (both)' },
+      around: { type: 'string', description: 'An anchor from an earlier result, such as "part 2 #1234": shows that message in full and nearby messages; also pins `call_id` pagination' },
+      part: { type: 'integer', description: 'Part number: alone shows that part\'s closing handoff note; combined with `query`, `view`, `before_seq`/`after_seq`, `tool`, `file`, or `only_errors` restricts the query to that part' },
+      before_seq: { type: 'integer', description: 'Paginate backwards through a part: read messages before this seq (oldest first)' },
+      after_seq: { type: 'integer', description: 'Paginate forwards through a part: read messages after this seq (oldest first); pass -1 to start from the beginning of a part' },
+      limit: { type: 'integer', description: 'Maximum results to return for search, browse, or tool queries (1–50, default 20)' },
+      include_tools: { type: 'boolean', description: 'With `view: "browse"` (or `before_seq`/`after_seq`), interleave compact tool call markers (with call_id) in chronological order' },
+      tool: { type: 'string', description: 'Filter past tool calls by tool name (case-insensitive substring, e.g. "bash", "edit")' },
+      file: { type: 'string', description: 'Filter past tool calls by file path or filename (e.g. "parts.js" or "src/host/"); with `scope: "all"` also searches messages' },
+      only_errors: { type: 'boolean', description: 'When true, list or search only failed tool calls and their error snippets' },
+      call_id: { type: 'string', description: 'Recall the full saved output of an earlier tool call by its call_id (e.g. from tool search, browse, Recent tool activity, or after pruning)' },
+      offset: { type: 'integer', description: 'Character offset for reading long messages via `around` or long tool outputs via `call_id`' },
       group: { type: 'string', description: 'Optional group id or name you belong to: query your own conversation parts in that group instead of your private chat' },
+      task: { type: 'string', description: 'Optional id of one of your own background tasks (from `view: "overview"` or `task_list`): query that task\'s conversation and tool history' },
     },
     output,
     async execute(args, exec) {
@@ -4047,10 +4583,22 @@ export function install(rt) {
       if (botId === undefined) return 'Only Bots on the team can use read_own_chat.'
       const member = rt.botOf(botId)
       const room = rt.roomOf(owner?.roomId ?? taskOwner?.roomId)
-      const query = String(args.query ?? '').trim().slice(0, 80)
+      const view = typeof args.view === 'string' ? args.view.trim().toLowerCase() : ''
+      const scope = typeof args.scope === 'string' ? args.scope.trim().toLowerCase() : ''
+      const query = String(args.query ?? '').trim().slice(0, 160)
       const around = String(args.around ?? '').trim().slice(0, 40)
       const callId = String(args.call_id ?? '').trim().slice(0, 120)
+      const toolFilter = String(args.tool ?? '').trim().slice(0, 80)
+      const fileFilter = String(args.file ?? '').trim().slice(0, 160)
+      const onlyErrors = args.only_errors === true
+      const includeTools = args.include_tools === true
+      const beforeSeq = Number.isInteger(args.before_seq) ? args.before_seq : undefined
+      const afterSeq = Number.isInteger(args.after_seq) ? args.after_seq : undefined
+      const limit = Number.isInteger(args.limit) && args.limit > 0 ? Math.min(50, args.limit) : undefined
+      const offset = Number.isInteger(args.offset) && args.offset > 0 ? args.offset : 0
       const groupRef = args.group !== undefined && args.group !== null ? String(args.group).trim() : ''
+      const taskRef = args.task !== undefined && args.task !== null ? String(args.task).trim() : ''
+
       let targetRoom
       if (groupRef !== '') {
         const picked = rt.pickRoom(groupRef, botId)
@@ -4060,57 +4608,238 @@ export function install(rt) {
         }
         targetRoom = picked.room
       }
-      const targetRoomId = targetRoom?.id
-      const scopeLabel = targetRoom !== undefined ? `Your parts in group "${targetRoom.name}"` : 'Your own chat'
-      const askingSession = targetRoomId !== undefined
-        ? (owner?.roomId === targetRoomId ? id : undefined)
-        : (taskOwner?.roomId !== undefined ? rt.chatOf(botId) : id)
-      const parts = targetRoomId !== undefined
-        ? rt.partsOf(botId, targetRoomId)
-        : rt.partsOfThread(botId, askingSession)
+      let targetTask
+      if (taskRef !== '') {
+        targetTask = (member?.tasks ?? []).find(item => item?.id === taskRef)
+        if (targetTask === undefined) {
+          return `You have no background task "${taskRef}". Call read_own_chat with view "overview" to list your tasks.`
+        }
+        if (targetTask.roomId !== undefined) {
+          const taskRoom = rt.roomOf(targetTask.roomId)
+          if (taskRoom === undefined || !taskRoom.members.includes(botId)) {
+            return `You are no longer a member of the group for task "${taskRef}".`
+          }
+          if (targetRoom !== undefined && targetRoom.id !== taskRoom.id) {
+            return `Task "${taskRef}" belongs to group "${taskRoom.name}", not "${targetRoom.name}".`
+          }
+        } else if (targetRoom !== undefined) {
+          return `Task "${taskRef}" is a private background task, not in group "${targetRoom.name}".`
+        }
+      }
+
+      const targetRoomId = targetTask === undefined ? targetRoom?.id : undefined
+      const targetTaskId = targetTask?.id
+      const scopeLabel = targetTask !== undefined
+        ? `Background task "${targetTask.title || targetTask.id}" (${targetTask.id})`
+        : targetRoom !== undefined
+          ? `Your parts in group "${targetRoom.name}"`
+          : 'Your own chat'
+      const askingSession = targetTaskId !== undefined
+        ? (id === targetTask.sessionId ? id : undefined)
+        : targetRoomId !== undefined
+          ? (owner?.roomId === targetRoomId ? id : undefined)
+          : (taskOwner?.roomId !== undefined ? rt.chatOf(botId) : id)
+      const parts = targetTaskId !== undefined
+        ? (rt.partsOfTask?.(botId, targetTaskId) ?? [])
+        : targetRoomId !== undefined
+          ? rt.partsOf(botId, targetRoomId)
+          : rt.partsOfThread(botId, askingSession)
       const number = Number.isInteger(args.part) ? args.part : undefined
-      if (room !== undefined && member !== undefined && targetRoomId !== room.id) {
-        const text = callId !== '' ? `call ${callId}` : query !== '' ? query : around !== '' ? `around ${around}` : number !== undefined ? `part ${number}` : ''
+      const lookupRoomId = targetTask?.roomId ?? targetRoomId
+      if (room !== undefined && member !== undefined && lookupRoomId !== room.id) {
+        const text = callId !== '' ? `call ${callId}`
+          : view !== '' ? view
+            : query !== '' ? query
+              : around !== '' ? `around ${around}`
+                : toolFilter !== '' ? `tool ${toolFilter}`
+                  : fileFilter !== '' ? 'file'
+                    : onlyErrors ? 'errors'
+                      : targetTaskId !== undefined ? 'task'
+                        : number !== undefined ? `part ${number}` : ''
         say(room, { who: member.name, botId: member.id, kind: 'lookup', text })
         saveSoon()
       }
-      const partsNote = parts.length > 1 ? `\n\n${scopeLabel} has ${parts.length} parts: ${rt.partIndex(parts)}. Call read_own_chat with part N for the note that closed an earlier part, or with words to search all parts.` : ''
+      const warnSuffix = (failedParts) => (Array.isArray(failedParts) && failedParts.length > 0
+        ? `\n(Warning: ${failedParts.length === 1 ? `part ${failedParts[0]}` : `parts ${failedParts.join(', ')}`} could not be read right now, so results from ${failedParts.length === 1 ? 'that part' : 'those parts'} may be incomplete.)`
+        : '')
+      const partsNote = parts.length > 1 ? `\n\n${scopeLabel} has ${parts.length} parts: ${rt.partIndex(parts)}. Call read_own_chat with part N for the note that closed an earlier part, view "overview" for counts and tasks, or words/filters to search all parts.` : ''
+      const scopeOpts = { askingId: askingSession, roomId: targetRoomId, taskId: targetTaskId }
+      const extraHint = [
+        targetRoomId !== undefined ? `, group: ${JSON.stringify(targetRoom.name)}` : '',
+        targetTaskId !== undefined ? `, task: ${JSON.stringify(targetTaskId)}` : '',
+      ].join('')
+
+      // 1) Recall full saved tool output by call_id.
       if (callId !== '') {
-        const offset = Number.isInteger(args.offset) && args.offset > 0 ? args.offset : 0
-        const recalled = await rt.recallToolOutput?.(botId, callId, { askingId: askingSession, roomId: targetRoomId, around, offset })
-        if (!recalled?.found) return `No saved tool output with call_id "${callId}" was found in ${scopeLabel.toLowerCase()}.${partsNote}`
+        const recalled = await rt.recallToolOutput?.(botId, callId, { ...scopeOpts, around, offset })
+        const warn = warnSuffix(recalled?.failedParts)
+        if (!recalled?.found) return `No saved tool output with call_id "${callId}" was found in ${scopeLabel.toLowerCase()}.${warn}${partsNote}`
         const status = recalled.ok ? 'ok' : 'error'
-        return `Tool output [${parts.length > 1 ? `part ${recalled.partNumber} ` : ''}#${recalled.seq} · ${rt.clock(recalled.time)}] ${recalled.name} (${recalled.callId}, ${status}):\n${recalled.text}${partsNote}`
+        const argNote = recalled.args ? ` · ${recalled.args}` : ''
+        return `Tool output [${parts.length > 1 ? `part ${recalled.partNumber} ` : ''}#${recalled.seq} · ${rt.clock(recalled.time)}] ${recalled.name} (${recalled.callId}, ${status})${argNote}:\n${recalled.text}${warn}${partsNote}`
       }
+
+      // 2) Structured catalog overview of parts, tasks, and joined groups.
+      if (view === 'overview') {
+        const summary = await rt.overviewOwnChat(botId, scopeOpts)
+        const lines = [`${scopeLabel} overview (${summary.parts.length} ${summary.parts.length === 1 ? 'part' : 'parts'}):`]
+        for (const p of summary.parts) {
+          const span = `${rt.clock(p.startedAt)} – ${p.endedAt === undefined ? 'now' : rt.clock(p.endedAt)}`
+          const counts = p.messages === null
+            ? 'unindexed'
+            : `${p.messages} msg, ${p.tools} tool${p.tools === 1 ? '' : 's'}${p.errors > 0 ? ` (${p.errors} err)` : ''}`
+          const note = p.endedAt === undefined ? 'open' : p.hasNote ? `note: ${p.notePreview}` : 'no note'
+          const unread = p.unreadable ? ' [unreadable right now]' : ''
+          lines.push(`- part ${p.number} (${span}) · ${counts} · ${note}${unread}`)
+        }
+        if (summary.tasks.length > 0) {
+          lines.push('', `Background tasks (${summary.tasks.length}; pass task: "<id>" to inspect):`)
+          for (const item of summary.tasks) {
+            const span = `${rt.clock(item.startedAt)} – ${item.endedAt === undefined ? item.status : rt.clock(item.endedAt)}`
+            lines.push(`- task "${item.id}" · ${item.title} (${item.status}, ${span}, ${item.parts} ${item.parts === 1 ? 'part' : 'parts'})`)
+          }
+        }
+        if (summary.groups.length > 0) {
+          lines.push('', `Groups you belong to (${summary.groups.length}; pass group: "<name>" to inspect your own parts there):`)
+          for (const g of summary.groups) {
+            lines.push(`- "${g.name}" (${g.parts} ${g.parts === 1 ? 'part' : 'parts'})`)
+          }
+        }
+        lines.push('', 'Tip: pass part N for a closing handoff note, view "browse" (with part / before_seq / after_seq / include_tools) to read sequentially, or view "tools" / scope "all" (with query / tool / file / only_errors) to search tool history.')
+        return `${lines.join('\n')}${warnSuffix(summary.failedParts)}`
+      }
+
+      // 3) Sequential browsing / pagination through a part.
+      if (view === 'browse' || (query === '' && around === '' && (beforeSeq !== undefined || afterSeq !== undefined))) {
+        const browsed = await rt.browseOwnChat(botId, { ...scopeOpts, partNumber: number, beforeSeq, afterSeq, limit, includeTools })
+        const warn = warnSuffix(browsed.failedParts)
+        if (browsed.error) return `${browsed.error}${warn}${partsNote}`
+        const partNum = browsed.part?.number ?? number ?? parts.length
+        const totalParts = browsed.totalParts ?? parts.length
+        const nav = []
+        if (browsed.hasEarlier) {
+          if (browsed.firstSeq !== undefined) nav.push(`part: ${partNum}, before_seq: ${browsed.firstSeq}`)
+          else if (afterSeq !== undefined) nav.push(`part: ${partNum}, before_seq: ${afterSeq + 1}`)
+          else nav.push(`view: "browse", part: ${partNum}`)
+        } else if (partNum > 1) {
+          nav.push(`view: "browse", part: ${partNum - 1} (earlier part)`)
+        }
+        if (browsed.hasLater) {
+          if (browsed.lastSeq !== undefined) nav.push(`part: ${partNum}, after_seq: ${browsed.lastSeq}`)
+          else if (beforeSeq !== undefined) nav.push(`part: ${partNum}, after_seq: ${beforeSeq - 1}`)
+          else nav.push(`part: ${partNum}, after_seq: -1`)
+        } else if (partNum < totalParts) {
+          nav.push(`part: ${partNum + 1}, after_seq: -1 (next part)`)
+        }
+        const capHint = browsed.capped ? '\n(Older entries in this part were outside the log-only scan window; pass before_seq to continue scanning earlier.)' : ''
+        const footer = nav.length > 0 ? `\n(Next page: pass ${nav.join(' or ')}${includeTools ? ', include_tools: true' : ''}${extraHint})` : ''
+        if (browsed.lines.length === 0) {
+          return `No messages in ${scopeLabel.toLowerCase()} part ${partNum} for that range.${capHint}${footer}${warn}${partsNote}`
+        }
+        return `${scopeLabel}, part ${partNum} (${browsed.lines.length} entries, oldest first):\n${browsed.lines.join('\n')}${capHint}${footer}${warn}${partsNote}`
+      }
+
+      // 4) Around an anchor (or paginated continuation of a long message via offset).
       if (query === '' && around !== '') {
-        const found = await rt.aroundOwnChat(botId, around, askingSession, { roomId: targetRoomId })
-        if (found.error) return `${found.error}${partsNote}`
-        if (found.lines.length === 0) return `Nothing was said around ${around}.${partsNote}`
-        const heading = found.exact ? `around ${around}` : `with no message at ${around}; the nearest ones`
-        return `${scopeLabel} ${heading} (oldest first):\n${found.lines.join('\n')}${partsNote}`
+        const found = await rt.aroundOwnChat(botId, around, askingSession, { roomId: targetRoomId, taskId: targetTaskId, offset })
+        const warn = warnSuffix(found.failedParts)
+        if (found.error) return `${found.error}${warn}${partsNote}`
+        if (found.lines.length === 0) return `Nothing was said around ${around}.${warn}${partsNote}`
+        const heading = found.continued ? `continued from ${around}` : found.exact ? `around ${around}` : `with no message at ${around}; the nearest ones`
+        return `${scopeLabel} ${heading} (oldest first):\n${found.lines.join('\n')}${warn}${partsNote}`
       }
+
+      // 5) Tool search / file history / failure inspection, or combined messages + tools search.
+      const hasToolFilters = toolFilter !== '' || fileFilter !== '' || onlyErrors
+      const wantToolsOnly = view === 'tools' || scope === 'tools' || (scope !== 'all' && hasToolFilters && (toolFilter !== '' || onlyErrors || query === ''))
+      const wantCombined = scope === 'all' || (scope !== 'messages' && fileFilter !== '' && query !== '')
+      if (wantToolsOnly) {
+        const res = await rt.searchToolsOwnChat(botId, {
+          ...scopeOpts, query, tool: toolFilter, file: fileFilter, onlyErrors, partNumber: number, limit,
+        })
+        const warn = warnSuffix(res.failedParts)
+        if (res.error) return `${res.error}${warn}${partsNote}`
+        if (res.lines.length === 0) {
+          const desc = [query ? `"${query}"` : '', toolFilter ? `tool "${toolFilter}"` : '', fileFilter ? `file "${fileFilter}"` : '', onlyErrors ? 'errors' : ''].filter(Boolean).join(', ')
+          return `No tool calls in ${scopeLabel.toLowerCase()} matched${desc ? ` (${desc})` : ''}.${warn}${partsNote}`
+        }
+        const heading = query !== '' && !res.every ? 'tool calls (best partial matches, oldest first)' : 'tool calls (oldest first)'
+        return `${scopeLabel}, ${heading}:\n${res.lines.join('\n')}\n(Pass call_id and around to read full output, or around alone for surrounding messages.)${warn}${partsNote}`
+      }
+      if (wantCombined) {
+        const effectiveQuery = query !== '' ? query : fileFilter
+        const totalLimit = Math.max(1, Math.min(50, limit ?? 20))
+        const [msgRes, toolRes] = await Promise.all([
+          effectiveQuery !== '' ? rt.searchOwnChat(botId, effectiveQuery, { ...scopeOpts, partNumber: number, limit: totalLimit }) : Promise.resolve({ lines: [], every: true, failedParts: [] }),
+          rt.searchToolsOwnChat(botId, { ...scopeOpts, query, tool: toolFilter, file: fileFilter, onlyErrors, partNumber: number, limit: totalLimit }),
+        ])
+        const warn = warnSuffix([...new Set([...(msgRes.failedParts ?? []), ...(toolRes.failedParts ?? [])])])
+        if (msgRes.error || toolRes.error) return `${msgRes.error ?? toolRes.error}${warn}${partsNote}`
+        const desc = [effectiveQuery ? `"${effectiveQuery}"` : '', toolFilter ? `tool "${toolFilter}"` : '', onlyErrors ? 'errors' : ''].filter(Boolean).join(', ')
+        const CAP_NOTICE = '(Older messages were not searched.)'
+        const hasCapNotice = msgRes.lines.at(-1) === CAP_NOTICE
+        let msgLines = hasCapNotice ? msgRes.lines.slice(0, -1) : msgRes.lines
+        let toolLines = toolRes.lines
+        if (msgLines.length + toolLines.length > totalLimit) {
+          const baseMsgQuota = totalLimit === 1 ? 1 : Math.ceil(totalLimit / 2)
+          const baseToolQuota = totalLimit - baseMsgQuota
+          const msgKeep = Math.min(msgLines.length, baseMsgQuota + Math.max(0, baseToolQuota - toolLines.length))
+          const toolKeep = Math.min(toolLines.length, totalLimit - msgKeep)
+          msgLines = msgKeep > 0 ? msgLines.slice(-msgKeep) : []
+          toolLines = toolKeep > 0 ? toolLines.slice(-toolKeep) : []
+        }
+        if (msgLines.length === 0 && toolLines.length === 0) {
+          return `Nothing in ${scopeLabel.toLowerCase()} matched${desc ? ` ${desc}` : ''}.${hasCapNotice ? `\n${CAP_NOTICE}` : ''}${warn}${partsNote}`
+        }
+        const sections = []
+        if (msgLines.length > 0) sections.push(`Messages (${msgRes.every ? 'exact' : 'partial'}, oldest first):\n${msgLines.join('\n')}${hasCapNotice ? `\n${CAP_NOTICE}` : ''}`)
+        if (toolLines.length > 0) sections.push(`Tool calls (oldest first; pass call_id and around to read the matching output):\n${toolLines.join('\n')}`)
+        return `${scopeLabel}, combined search${desc ? ` for ${desc}` : ''}:\n\n${sections.join('\n\n')}${warn}${partsNote}`
+      }
+
+      // 6) Standalone `part` reads that part's closing handoff note (unchanged behavior).
       if (query === '' && number !== undefined) {
         const part = parts[number - 1]
         if (part === undefined) return `${scopeLabel} has no part ${number}.${partsNote}`
         if (part.endedAt === undefined) {
           return part.sessionId === id
             ? `Part ${number} is the current one; it is in your context.${partsNote}`
-            : `Part ${number} is still open and has no closing handoff note yet. Search it with query, or omit query for its latest messages.${partsNote}`
+            : `Part ${number} is still open and has no closing handoff note yet. Search it with query, browse it with view "browse", or omit query for its latest messages.${partsNote}`
         }
         const note = rt.noteText(part)
         if (note === undefined && Number.isInteger(part.throughSeq)) {
-          return `Part ${number} of ${scopeLabel.toLowerCase()} (${rt.clock(part.startedAt)} – ${rt.clock(part.endedAt)}) has no closing handoff note. Search it with query, or omit query for its latest messages.${partsNote}`
+          return `Part ${number} of ${scopeLabel.toLowerCase()} (${rt.clock(part.startedAt)} – ${rt.clock(part.endedAt)}) has no closing handoff note. Search it with query, browse it with view "browse", or omit query for its latest messages.${partsNote}`
         }
-        return `Part ${number} of ${scopeLabel.toLowerCase()} (${rt.clock(part.startedAt)} – ${rt.clock(part.endedAt)}). The handoff note that closed it:\n${note ?? '(none: the part ended on a context overflow)'}${partsNote}`
+        const fallbackNote = targetTask !== undefined && part.number === parts.length && part.fallback === undefined
+          ? '(none: this background task finished without a handoff note)'
+          : '(none: the part ended on a context overflow)'
+        return `Part ${number} of ${scopeLabel.toLowerCase()} (${rt.clock(part.startedAt)} – ${rt.clock(part.endedAt)}). The handoff note that closed it:\n${note ?? fallbackNote}${partsNote}`
       }
+
+      // 7) Empty query: latest messages across the scope.
       if (query === '') {
-        const lines = await rt.latestOwnChat(botId, { askingId: askingSession, roomId: targetRoomId })
-        return lines.length === 0 ? `${scopeLabel} is empty.${partsNote}` : `${scopeLabel} (oldest first):\n${lines.join('\n')}${partsNote}`
+        const failedParts = []
+        const lines = await rt.latestOwnChat(botId, { ...scopeOpts, ...(limit !== undefined ? { limit } : {}), failedParts })
+        const warn = warnSuffix(failedParts)
+        return lines.length === 0 ? `${scopeLabel} is empty.${warn}${partsNote}` : `${scopeLabel} (oldest first):\n${lines.join('\n')}${warn}${partsNote}`
       }
-      const { lines, every } = await rt.searchOwnChat(botId, query, { askingId: askingSession, roomId: targetRoomId })
-      if (lines.length === 0) return `Nothing in ${scopeLabel.toLowerCase()} mentions "${query}".${partsNote}`
+
+      // 8) Default message search (with optional part restriction and tool-hit hint on miss).
+      const { lines, every, error: partError, failedParts } = await rt.searchOwnChat(botId, query, { ...scopeOpts, partNumber: number, ...(limit !== undefined ? { limit } : {}) })
+      const warn = warnSuffix(failedParts)
+      if (partError) return `${partError}${warn}${partsNote}`
+      if (lines.length === 0) {
+        let toolHint = ''
+        if (scope !== 'messages') {
+          const toolHits = await rt.searchToolsOwnChat(botId, { ...scopeOpts, query, partNumber: number, limit: 3 }).catch(() => ({ lines: [] }))
+          if (toolHits.lines.length > 0) {
+            toolHint = `\n(${toolHits.lines.length} matching tool call${toolHits.lines.length === 1 ? '' : 's'} found; pass scope: "tools" or view: "tools" to search tool history.)\n${toolHits.lines.join('\n')}`
+          }
+        }
+        return `Nothing in ${scopeLabel.toLowerCase()} mentions "${query}".${toolHint}${warn}${partsNote}`
+      }
       const heading = every ? `messages mentioning "${query}"` : `no message has all of "${query}"; messages with the most of these words`
-      return `${scopeLabel}, ${heading} (oldest first):\n${lines.join('\n')}${partsNote}`
+      return `${scopeLabel}, ${heading} (oldest first):\n${lines.join('\n')}${warn}${partsNote}`
     },
   }))
 
@@ -4249,11 +4978,99 @@ export function install(rt) {
         loggedSeq = say(room, { who: sender.name, botId: sender.id, kind, text: '', ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }) })?.seq
       } else {
         const line = [text, ...files.map(fileLine)].filter(Boolean).join('\n')
-        loggedSeq = say(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) })?.seq
+        // The round must not go on as if the book had the line: draw only once it landed.
+        // `record.seq` is the number this line took; it is the seq the caller reports, and it
+        // is known even when the write later fails (which throws and reports nothing).
+        const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) })
+        try {
+          await rt.ledger.written?.(bookOf(room.id))
+        } catch (error) {
+          // The receipt was queued before this write; a line the book did not keep has no
+          // delivery to report, so its receipt goes with it.
+          if (postExtra.reportId !== undefined) dropRoomReport(postExtra.reportId)
+          rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+          sayUnsaved(room, error)
+          throw error
+        }
+        drawLine(room, record)
+        loggedSeq = record.seq
+        // The round can close while that write is awaited. `running` is the snapshot found
+        // above, so a round that closed meanwhile still reads as open here: ask the live map.
+        const live = runningRound(room.id)
+        // A stop and a natural close are not the same ending. A stopped round was ended on
+        // purpose: the line is drawn and goes no further, because opening the next round here
+        // would restart what the user just stopped.
+        const aborted = running.abort?.signal.aborted === true || live?.abort?.signal.aborted === true
+        if (!noticeOnly && aborted) {
+          if (postExtra.resumeWorkId !== undefined && Number.isInteger(postExtra.throughSeq) && postExtra.throughSeq > 0) {
+            releaseSynthesisWake(postExtra.resumeWorkId, postExtra.throughSeq)
+          }
+          try {
+            await rt.save()
+          } catch (error) {
+            // The line is on the book either way, so a failure to keep this state is not a
+            // reason to post it again.
+            const failure = error && typeof error === 'object' ? error : new Error(String(error))
+            failure.delivered = true
+            throw failure
+          }
+          // The round was stopped, so this post opens none. It also reports no seq: the
+          // contract is that a returned seq names a delivery the caller may rely on, and this
+          // line reached no round to be delivered by.
+          return undefined
+        }
+        if (!noticeOnly && (running.closed || live === undefined || live !== running || live.closed === true)) {
+          // A post that would join a round that has ended belongs to the next one, which calls
+          // its members at the line: one already closed cannot.
+          await holdForNextRound(room, [{
+            ...postExtra,
+            botId: sender.id,
+            name: sender.name,
+            text,
+            ...(files.length > 0 ? { files } : {}),
+            logged: record.seq,
+          }])
+          try {
+            await rt.save()
+          } catch (error) {
+            // The line is on the book either way, so a failure to keep this state is not a
+            // reason to post it again.
+            const failure = error && typeof error === 'object' ? error : new Error(String(error))
+            failure.delivered = true
+            throw failure
+          }
+          return undefined
+        }
       }
-      const callOutcome = callPost(room, running, sender, text, postExtra)
+      const callOutcome = callPost(room, running, sender, text, typeof loggedSeq === 'number' ? { ...postExtra, logged: loggedSeq } : postExtra)
+      if (callOutcome === 'closed' && !isVisibleRoute(postExtra.route)) {
+        const aborted = running.abort?.signal.aborted === true || runningRound(room.id)?.abort?.signal.aborted === true
+        if (aborted) {
+          if (postExtra.resumeWorkId !== undefined && Number.isInteger(postExtra.throughSeq) && postExtra.throughSeq > 0) {
+            releaseSynthesisWake(postExtra.resumeWorkId, postExtra.throughSeq)
+          }
+        } else {
+          const queuedPost = {
+            ...postExtra,
+            botId: sender.id,
+            name: sender.name,
+            text,
+            ...(typeof loggedSeq === 'number' ? { logged: loggedSeq } : {}),
+            ...(files.length > 0 ? { files } : {}),
+          }
+          await holdForNextRound(room, [queuedPost])
+        }
+      }
       settleQueuedReportInRound(room, postExtra)
-      await rt.save()
+      try {
+        await rt.save()
+      } catch (error) {
+        // The members have the line by now, so a caller that reads this as "nothing landed"
+        // would post it a second time.
+        const failure = error && typeof error === 'object' ? error : new Error(String(error))
+        failure.delivered = true
+        throw failure
+      }
       const outcome = {
         ...(callOutcome === 'cycle' ? { cycle: true } : callOutcome === 'duplicate' ? { duplicate: true } : {}),
         ...(typeof loggedSeq === 'number' ? { seq: loggedSeq } : {}),
@@ -4266,7 +5083,9 @@ export function install(rt) {
     const hasAnchor = rt.ledger.records(bookOf(room.id)).some(record => record.event === 'anchor')
     if (hasAnchor && isVisibleRoute(postExtra.route) && postExtra.reportBack !== true && postExtra.late !== true && !noticeOnly && postExtra.done !== true && postExtra.stopped !== true && postExtra.failed === undefined) {
       const line = [text, ...files.map(fileLine)].filter(Boolean).join('\n')
-      const record = say(room, {
+      // Nobody waits on this path, so the line is drawn only once the book has it; a refusal
+      // tells the room and stays out of the rows (see rowsView).
+      const record = appendLine(room, {
         who: sender.name,
         botId: sender.id,
         text: line,
@@ -4276,7 +5095,24 @@ export function install(rt) {
         ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }),
         ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }),
       })
-      await rt.save()
+      try {
+        // `written` is part of the ledger contract; only a partial test facade can lack it.
+        await rt.ledger.written?.(bookOf(room.id))
+      } catch (error) {
+        rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+        sayUnsaved(room, error)
+        return undefined
+      }
+      drawLine(room, record)
+      try {
+        await rt.save()
+      } catch (error) {
+        // The line is on the book and in the room, so a caller that reads this as "nothing
+        // landed" would post it a second time.
+        const failure = error && typeof error === 'object' ? error : new Error(String(error))
+        failure.delivered = true
+        throw failure
+      }
       return typeof record?.seq === 'number' ? { seq: record.seq } : undefined
     }
 
@@ -4362,7 +5198,7 @@ export function install(rt) {
   }
   rt.postToRoom = postToRoom
 
-  async function lateRoomReply(sessionId, info, reply, { shown = false, toolCount = 0, turn } = {}) {
+  async function lateRoomReply(sessionId, info, reply, { shown = false, toolCount = 0, turn, duration } = {}) {
     const owner = rt.groupOwners.get(sessionId)
     const room = rt.roomOf(owner?.roomId ?? info.roomId)
     const member = rt.botOf(owner?.botId)
@@ -4413,6 +5249,11 @@ export function install(rt) {
           handle.parkWaiting(workId)
           return
         }
+        const answer = resumeRoomClarificationAnswer(workId)
+        if (answer !== undefined) {
+          await answer
+          return
+        }
         const unreadAfterProgress = unreadChildResultsOf(workId)
         if (unreadAfterProgress.length > 0) {
           await resumeParentWithUnreadResults(room, member, latestAfterProgress, { unreadResults: unreadAfterProgress })
@@ -4440,10 +5281,12 @@ export function install(rt) {
       const pendingNow = workId !== undefined
         && (hasPendingChildWork(workId) || (handle?.listWaits({ workId, status: 'open' }).length ?? 0) > 0)
       const unreadNow = (workId !== undefined && !pendingNow) ? unreadChildResultsOf(workId) : []
-      if (work !== undefined && (pendingNow || unreadNow.length > 0)) {
+      const answer = work !== undefined && !pendingNow ? roomClarification(workId, 'answer') : undefined
+      if (work !== undefined && (pendingNow || unreadNow.length > 0 || answer !== undefined)) {
         let parkedSeq
         if (!isPass(text) || hasFiles) {
-          say(room, {
+          // Draw only once the book kept the line; a refusal tells the room and stops the turn.
+          const record = appendLine(room, {
             who: member.name,
             botId: member.id,
             text: isPass(text) ? '' : text,
@@ -4452,9 +5295,51 @@ export function install(rt) {
             ...(claims === undefined ? {} : { claims }),
             ...(changes === undefined ? {} : { changes }),
           })
-          parkedSeq = room.seq
+          try {
+            await rt.ledger.written?.(bookOf(room.id))
+          } catch (error) {
+            // The line is not on the book, but the turn is over either way: whatever this reply
+            // was going to advance must still happen, or a work is left with no one to wake it.
+            // The state is read again here because the refused write is an await: a child may
+            // have settled, or a wait closed, while this reply was in flight.
+            try {
+              const afterFailure = handle?.getWork(workId)
+              if (afterFailure !== undefined && !TERMINAL_STATUSES.has(afterFailure.status) && !isHeldRoomStatus(afterFailure.status)) {
+                // One of the two ways forward, never both: if something is still pending the
+                // work parks, and `resumeParentWithUnreadResults` re-reads the work and refuses
+                // to resume while an open wait exists, so the arms cannot both fire.
+                const pendingAfter = hasPendingChildWork(workId)
+                  || (handle?.listWaits({ workId, status: 'open' }).length ?? 0) > 0
+                if (pendingAfter) {
+                  // Same order as the success path: record that this turn ended before parking,
+                  // so `releaseOrphanedCallerWork` is allowed to release the parent once a queued
+                  // relay resolves empty. Without the note it returns at its first line and the
+                  // parent waits forever. The refused line has no seq, so none is passed.
+                  noteTurnEndParked(workId, {
+                    outcome: (!isPass(text) || hasFiles) ? 'done' : 'stopped',
+                    text: isPass(text) ? '' : text,
+                    worked: toolCount > 0,
+                  })
+                  handle?.parkWaiting?.(workId)
+                }
+                await rt.save()
+                // It re-reads the work and its unread results itself, so the state read before
+                // the refused write is never what decides this.
+                if (!pendingAfter) await resumeParentWithUnreadResults(room, member, afterFailure)
+              }
+            } catch (stateError) {
+              rt.warn('ds-bot: advancing %s after a refused line in %s failed: %s', workId, room.name, stateError?.message ?? stateError)
+            }
+            rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+            sayUnsaved(room, error)
+            throw error
+          }
+          drawLine(room, record)
+          parkedSeq = record.seq
         }
-        if (pendingNow) {
+        if (answer !== undefined) {
+          await resumeRoomClarificationAnswer(workId)
+        } else if (pendingNow) {
           noteTurnEndParked(workId, {
             outcome: (!isPass(text) || hasFiles) ? 'done' : 'stopped',
             text: isPass(text) ? '' : text,
@@ -4490,6 +5375,7 @@ export function install(rt) {
             ...(hasFiles ? { presented: files } : {}),
             ...(claims === undefined ? {} : { claims }),
             ...(changes === undefined ? {} : { changes }),
+            ...(duration === undefined ? {} : { duration }),
           })
           postedSeq = line.seq
         } else if (changes !== undefined) {
@@ -4527,6 +5413,7 @@ export function install(rt) {
           ...delivered,
           ...(claims === undefined ? {} : { claims }),
           ...(changes === undefined ? {} : { changes }),
+          ...(duration === undefined ? {} : { duration }),
         })
       } else if (changes !== undefined) {
         await postToRoom(room, member, '', {
@@ -4583,7 +5470,36 @@ export function install(rt) {
     for (const entry of held.values()) clearTimeout(entry.timer)
     held.clear()
   }, 'ds-bot: group step lines')
-  const stepKey = (sessionId, info) => `${info?.exchangeId ?? ''}:${rt.live?.get(sessionId)?.turn ?? ''}`
+  const stepKey = (sessionId, info, local) => local && info?.exchangeId !== undefined
+    ? `local:${info.exchangeId}`
+    : `${info?.exchangeId ?? ''}:${rt.live?.get(sessionId)?.turn ?? ''}`
+  const withoutRetryEchoes = (parts, echoes, keyOf) => echoes === undefined ? parts
+    : parts.filter(part => {
+      if (echoes.next?.length === 0) return true
+      const key = keyOf(part)
+      if (isPass(key)) return true
+      const next = []
+      if (echoes.next === undefined) {
+        for (const [index, line] of echoes.lines.entries()) {
+          if (line === key) next.push(index + 1)
+        }
+      } else {
+        for (const index of echoes.next) {
+          if (echoes.lines[index] === key) next.push(index + 1)
+        }
+      }
+      echoes.next = next
+      if (next.length > 0) echoes.last = key
+      return next.length === 0
+    })
+  rt.withoutLocalRoomRetryEchoes = (sessionId, info, parts) => {
+    if (info?.retried !== true) return parts
+    const member = memberIn(sessionId, info)?.member
+    if (member === undefined) return parts
+    const entry = held.get(sessionId)
+    const echoes = entry?.key === stepKey(sessionId, info, true) ? entry.retryEchoes : undefined
+    return withoutRetryEchoes(parts, echoes, part => stripOwnName(member.name, part))
+  }
   const flushSteps = (sessionId) => {
     const entry = held.get(sessionId)
     if (entry === undefined) return undefined
@@ -4595,24 +5511,30 @@ export function install(rt) {
     entry.posted = text
     return postStep(sessionId, entry.info, text)
   }
-  rt.roomStepText = async (sessionId, info, raw, first) => {
+  rt.roomStepText = async (sessionId, info, raw, first, { local = false } = {}) => {
     const { room, member } = memberIn(sessionId, info) ?? {}
     if (room === undefined) return
-    const text = stripOwnName(member.name, raw)
-    if (isPass(text)) return
+    const parts = (Array.isArray(raw) ? raw : [raw]).map(part => stripOwnName(member.name, part)).filter(text => !isPass(text))
+    if (parts.length === 0) return
     const entry = held.get(sessionId) ?? { last: 0, lines: [] }
     held.set(sessionId, entry)
-    const key = stepKey(sessionId, info)
+    const key = stepKey(sessionId, info, local)
     if (entry.key !== key) {
       entry.key = key
       entry.lastLine = undefined
       entry.posted = undefined
+      entry.retryEchoes = undefined
     }
     entry.info = info
-    const line = text.trim()
-    if (line === entry.lastLine) return
-    entry.lastLine = line
-    entry.lines.push(text)
+    const lines = !local ? parts.filter(part => part !== entry.lastLine)
+      : withoutRetryEchoes(parts, info?.retried === true ? entry.retryEchoes : undefined, part => part)
+    if (lines.length === 0) return
+    if (local && info?.retried !== true) {
+      const echoes = entry.retryEchoes ??= { lines: [] }
+      echoes.lines.push(...lines)
+    }
+    entry.lastLine = lines.at(-1)
+    entry.lines.push(...lines)
     if ((first && info?.role === 'room') || Date.now() - entry.last >= ROOM_STEP_GAP_MS) return flushSteps(sessionId)
     entry.timer ??= setTimeout(() => void flushSteps(sessionId)?.catch(error => rt.warn('ds-bot: step lines from %s not posted: %s', member.name, error)), entry.last + ROOM_STEP_GAP_MS - Date.now())
   }
@@ -4624,10 +5546,15 @@ export function install(rt) {
     entry.last = Date.now()
     return entry.lines.splice(0).join('\n\n')
   }
-  rt.withRoomSteps = (sessionId, lines, reply) => {
+  rt.withRoomSteps = (sessionId, lines, reply, { local = false, info, lastTextBlock } = {}) => {
     const entry = held.get(sessionId)
+    const replay = local && info?.retried === true && entry?.key === stepKey(sessionId, info, true) ? entry.retryEchoes : undefined
+    if (reply === '' && replay?.next?.length > 0 && replay.last !== entry.lastLine && lastTextBlock !== undefined) {
+      const member = memberIn(sessionId, info)?.member
+      if (member !== undefined && !isPass(stripOwnName(member.name, lastTextBlock))) reply = replay.last
+    }
     const text = typeof reply === 'string' ? reply : ''
-    const repeated = text !== '' && (text === entry?.lastLine || (lines === '' && text === entry?.posted))
+    const repeated = !local && text !== '' && (text === entry?.lastLine || (lines === '' && text === entry?.posted))
     if (entry !== undefined) {
       entry.lastLine = undefined
       entry.posted = undefined
@@ -4663,7 +5590,12 @@ export function install(rt) {
     if (taskRunning) await rt.stopMemberRoomTasks?.(roomId, botId, 'stopped in group')
     if (turnRunning && sessionId !== undefined) {
       const agent = await rt.resolveAgent(sessionId)
+      const info = rt.live.get(sessionId)?.info
+      if (!wake && info?.role === 'ask_back' && info.coordWorkId !== undefined) {
+        writableDb()?.stopWork(info.coordWorkId, { reason: 'Stopped in group' })
+      }
       agent.cancel({ kind: 'user' })
+      if (wake && info?.role === 'ask_back') await abortRoomClarification(sessionId, info)
     }
     rt.goalTaskReset?.(roomId, botId, 'Stopped by the user')
     rt.blockTasks?.(roomId, botId, { cause: 'stopped' })
@@ -4857,6 +5789,19 @@ export function install(rt) {
     }
   }
   rt.lateRoomFailure = lateRoomFailure
+
+  async function abortRoomClarification(sessionId, info) {
+    const handle = writableDb()
+    if (handle === null || typeof info.askWork !== 'string' || typeof info.coordWorkId !== 'string') return
+    const owner = rt.groupOwners.get(sessionId)
+    const room = rt.roomOf(owner?.roomId)
+    const member = rt.botOf(owner?.botId)
+    if (room === undefined || member === undefined || !room.members.includes(member.id)) return
+    const asking = handle.listWaits({ workId: info.askWork, kind: 'ask', status: 'open' })
+      .some(wait => wait.targetWorkId === info.coordWorkId)
+    if (asking) await settleRoomCallWork(room, info.coordWorkId, 'stopped', { member, allowPaused: true })
+  }
+  rt.abortRoomClarification = abortRoomClarification
 
   async function greetRoom(roomId) {
     const room = rt.roomOf(roomId)

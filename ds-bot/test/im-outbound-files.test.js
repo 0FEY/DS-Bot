@@ -64,16 +64,20 @@ test('resolveOutboundFile allows the default nested workspace but blocks data fi
   mkdirSync(workspace, { recursive: true })
   writeFileSync(join(workspace, 'report.pdf'), '%PDF-1.4 nested')
   writeFileSync(join(home, 'state.json'), '{}')
-  const previousHome = process.env.HOME
-  process.env.HOME = root
+  const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+  const previousHome = process.env[homeKey]
+  process.env[homeKey] = root
   t.after(() => {
-    if (previousHome === undefined) delete process.env.HOME
-    else process.env.HOME = previousHome
+    if (previousHome === undefined) delete process.env[homeKey]
+    else process.env[homeKey] = previousHome
   })
+  const directSensitive = join(root, '.dsh')
+  mkdirSync(directSensitive, { recursive: true })
+  writeFileSync(join(directSensitive, 'secret.pdf'), '%PDF-1.4 dsh')
   const sensitiveReal = join(root, 'actual-ds-bot-data')
   mkdirSync(sensitiveReal, { recursive: true })
   writeFileSync(join(sensitiveReal, 'secret.pdf'), '%PDF-1.4 sensitive')
-  const rt = makeRt({ home, workspace, extraDirs: [sensitiveReal] })
+  const rt = makeRt({ home, workspace, extraDirs: [directSensitive, sensitiveReal] })
 
   const got = await resolveOutboundFile(rt, { sessionId: 's', path: './report.pdf', trustedAuthorId: 'a' })
   assert.equal(Buffer.isBuffer(got.bytes), true)
@@ -81,6 +85,10 @@ test('resolveOutboundFile allows the default nested workspace but blocks data fi
   assert.equal(got.mime, 'application/pdf')
   await assert.rejects(
     () => resolveOutboundFile(rt, { sessionId: 's', path: '../state.json', trustedAuthorId: 'a' }),
+    /File outside workspace/,
+  )
+  await assert.rejects(
+    () => resolveOutboundFile(rt, { sessionId: 's', path: join(directSensitive, 'secret.pdf'), trustedAuthorId: 'a' }),
     /File outside workspace/,
   )
 
