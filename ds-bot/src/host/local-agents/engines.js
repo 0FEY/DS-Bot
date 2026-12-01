@@ -7,8 +7,8 @@ import { chmodSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, parse, posix, resolve, win32 } from 'node:path'
 import { bareToolName, metaToolName, metaToolTextName } from '../../shared/meta-tools.js'
-import { isInjectedGitConfigEnvKey } from '../git-config-env.js'
 import { probeAntigravityQuota } from './quota.js'
+import { isInjectedGitConfigEnvKey } from '../git-config-env.js'
 
 export const KINDS = ['acp', 'codex', 'claude']
 export const PROFILE_SEPARATOR = '@'

@@ -51,6 +51,23 @@ test('Antigravity quota keeps real zero distinct from disabled and unknown windo
   }
 })
 
+test('Antigravity quota puts weekly and five-hour windows in the same model group', async t => {
+  const fixture = readFileSync(new URL('./fixtures/antigravity-quota.json', import.meta.url), 'utf8')
+  const { path } = fakeAgy(t, `console.log(${JSON.stringify(fixture)})`)
+  assert.deepEqual(await probeAntigravityQuota(path), {
+    status: 'ok',
+    groups: [
+      { label: 'Gemini Pro', description: 'Pro models', windows: [
+        { window: 'weekly', remainingFraction: 0, resetAt: Date.parse('2026-12-08T08:00:00Z'), disabled: false },
+        { window: '5h', remainingFraction: null, resetAt: null, disabled: true },
+      ] },
+      { label: 'Gemini Flash', description: 'Flash models', windows: [
+        { window: '5h', remainingFraction: 0.75, resetAt: null, disabled: false },
+      ] },
+    ],
+  })
+})
+
 test('Antigravity quota does not return raw CLI output on failure', async t => {
   const invalid = fakeAgy(t, 'console.log("not a quota response")')
   const failed = fakeAgy(t, 'console.error("raw CLI error"); process.exit(1)')
