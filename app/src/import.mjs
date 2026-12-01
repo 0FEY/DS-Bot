@@ -1,6 +1,7 @@
 // The first-run import: a copy of the Bot team in the user's own DSH home. It only reads there.
+import { execFileSync } from 'node:child_process'
 import { homedir, hostname } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { join, relative, resolve, win32 } from 'node:path'
 import { parseSessionFormatLogFilename } from '@deepseek-ai/dsh-session-format'
 import { sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
 import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
@@ -39,11 +40,21 @@ export function sessionIdsOf(team) {
   const ids = segments => segments.map(part => part?.sessionId)
   return [...new Set([
     ...Object.values(team.bots ?? {}).flatMap(bot => [bot.id, bot.sessionId, ...ids(bot.segments ?? []),
-      ...(Array.isArray(bot.tasks) ? bot.tasks : []).flatMap(task => [task?.sessionId, ...ids(Array.isArray(task?.segments) ? task.segments : [])]),
+      ...(Array.isArray(bot.tasks) ? bot.tasks : []).flatMap(task => [
+        task?.sessionId,
+        ...ids(Array.isArray(task?.segments) ? task.segments : []),
+        ...ids(Array.isArray(task?.inheritedSegments) ? task.inheritedSegments : []),
+      ]),
     ]),
-    // A group keeps the earlier parts per member: { [botId]: segments }. The group's own
-    // Session, the one it relays in, has the group's id.
-    ...Object.values(team.rooms ?? {}).flatMap(room => [room.id, ...Object.values(room.sessions ?? {}), ...ids(Object.values(room.segments ?? {}).flat())]),
+    // A group keeps earlier relay parts in `room.parts` (with active relay `room.sessionId`),
+    // and per-member earlier parts in `room.segments[botId]`.
+    ...Object.values(team.rooms ?? {}).flatMap(room => [
+      room.id,
+      room.sessionId,
+      ...ids(Array.isArray(room.parts) ? room.parts : []),
+      ...Object.values(room.sessions ?? {}),
+      ...ids(Object.values(room.segments ?? {}).flat()),
+    ]),
   ].filter(id => typeof id === 'string' && id !== ''))]
 }
 
@@ -81,24 +92,156 @@ function modelProfiles(from) {
 
 /**
  * Whether a running DSH holds the team, by the rule of ds-bot's own lock (src/host/home-lock.js):
- * the holder bumps the lock's mtime, so a stale lock is a holder that is gone, even when its pid
- * now belongs to another process.
+ * the holder bumps the lock's mtime, so a stale lock is a holder that is gone. One exception keeps
+ * a stalled holder safe: a same-host lock that records the kernel identity of its holder's process
+ * (`pidStart`) is still in use when the pid is alive and the identity matches — the heartbeat only
+ * stopped because the process cannot run (heavy load, a machine just woken), and the import must
+ * not copy a team its owner still writes. An identity that does not match means the pid was reused
+ * after the holder died, and the lock is free. And an identity that cannot be read at all — a machine
+ * so loaded that ps or PowerShell times out, restricted permissions — is no evidence of death either,
+ * so the team counts as in use: a truly dead holder fails the pid check itself, which frees the lock
+ * at once. A lock without an identity (written before they existed) keeps the old rule: stale means gone.
  */
-export function teamInUse(from, { host = hostname(), now = Date.now(), isAlive = pidAlive } = {}) {
+export function teamInUse(from, { host = hostname(), now = Date.now(), isAlive = pidAlive, platform = process.platform, processStart = processStartDefault } = {}) {
   const path = join(from, 'bot', 'state.lock')
   const lock = statSync(path, { throwIfNoEntry: false })
-  if (lock === undefined || now - lock.mtimeMs >= LOCK_STALE_MS) return false
+  if (lock === undefined) return false
+  const fresh = now - lock.mtimeMs < LOCK_STALE_MS
+  if (fresh) {
+    let holder
+    try {
+      holder = JSON.parse(readFileSync(path, 'utf8'))
+    } catch {
+      // Being written right now.
+      return true
+    }
+    return holder?.host !== host || isAlive(holder.pid)
+  }
+  // The heartbeat stopped. On this machine a recorded process identity can still prove the
+  // holder is only stalled; without one the old rule applies and no process is asked at all.
   let holder
   try {
     holder = JSON.parse(readFileSync(path, 'utf8'))
   } catch {
-    // Being written right now.
-    return true
+    return false
   }
-  return holder?.host !== host || isAlive(holder.pid)
+  if (holder?.host !== host || typeof holder.pid !== 'number') return false
+  const startOf = (pid) => {
+    try {
+      const start = processStart(platform, pid)
+      if (start === null) return null
+      return typeof start === 'string' && start !== '' ? start : undefined
+    } catch {
+      return undefined
+    }
+  }
+  if (typeof holder.pidStart === 'string' && holder.pidStart !== '') {
+    if (!isAlive(holder.pid)) return false
+    // null means the kernel confirmed exit (an unreaped zombie) or a foreign elevated
+    // service on Windows; a match is the stalled holder, still writing; a mismatch is a
+    // reused pid, and the lock is free. An unreadable probe (undefined) rechecks isAlive
+    // to close exit-during-probe races, then stays conservative while the pid still lives.
+    const start = startOf(holder.pid)
+    if (start === null) return false
+    if (start === undefined) return isAlive(holder.pid)
+    return start === holder.pidStart
+  }
+  return false
+}
+
+// The 22nd field of /proc/<pid>/stat, the process start time in clock ticks since boot; the
+// command in parentheses may itself contain spaces and closing parentheses, so the fields
+// after it count from the LAST ')'. Field 3 (fields[0]) is the run state: an unreaped
+// zombie ('Z') or dead ('X'/'x') process returns null (confirmed exited). Same as in
+// ds-bot's src/host/home-lock.js.
+export function procStatStart(stat, pid) {
+  if (typeof stat !== 'string' || !stat.startsWith(`${pid} (`)) return undefined
+  const close = stat.lastIndexOf(')')
+  if (close === -1) return undefined
+  const fields = stat.slice(close + 1).trim().split(/\s+/)
+  const state = fields[0]
+  const start = fields[19]
+  if (start === undefined || !/^\d+$/.test(start)) return undefined
+  if (state === 'Z' || state === 'X' || state === 'x') return null
+  return start
+}
+
+// `ps -o state=,lstart=` prints one line: BSD run-state flags (first char Z for an
+// unreaped zombie, returning null) followed by the process start time. Same as in
+// ds-bot's src/host/home-lock.js.
+export function psLstart(output) {
+  if (typeof output !== 'string') return undefined
+  const trimmed = output.trim()
+  if (trimmed === '') return undefined
+  const match = /^(\S+)\s+(.+)$/.exec(trimmed)
+  if (match === null) return undefined
+  const [, state, start] = match
+  if (state[0] === 'Z') return null
+  return start
+}
+
+// `(Get-Process -Id <pid>).StartTime.ToFileTimeUtc()` is the kernel start time in 100ns ticks
+// since 1601 UTC: timezone- and locale-free, stable for the life of one process. HasExited,
+// ObjectNotFound and Win32 Access Denied (code 5) return null so exited handles and pid reuse
+// by a higher-privilege service never deadlock import, while a timeout (ETIMEDOUT, a killed
+// probe) or any other failure stays undefined: the identity cannot be known, which never
+// means the process exited. Only a missing shell (ENOENT) earns the one fallback from the
+// absolute powershell.exe under SystemRoot to the bare one. -NoLogo and -NoProfile shave the
+// banner and the profile scripts off the start, but the first PowerShell still cold-starts
+// the CLR — seconds under boot load or on a loaded CI runner, far past a heartbeat-sized
+// timeout — and this probe only ever runs for the import check, never on a hot path, so it
+// carries the real cold-start budget. Same as in ds-bot's src/host/home-lock.js.
+const POWERSHELL_PROBE_MS = 10_000
+function powershellFileTime(pid, execFile = execFileSync) {
+  const command = `try { $p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p.HasExited) { 'EXITED' } else { $p.StartTime.ToFileTimeUtc() } } catch { $e = $_.Exception; while ($null -ne $e -and $null -ne $e.InnerException) { $e = $e.InnerException }; if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { 'EXITED' } elseif (($e -is [System.ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 5) -or $e -is [System.UnauthorizedAccessException]) { 'DENIED' } else { throw } }`
+  const options = { encoding: 'utf8', timeout: POWERSHELL_PROBE_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
+  const shell = process.env.SystemRoot
+    ? win32.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    : 'powershell.exe'
+  const candidates = shell === 'powershell.exe' ? [shell] : [shell, 'powershell.exe']
+  for (const candidate of candidates) {
+    try {
+      const trimmed = execFile(candidate, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command], options).trim()
+      if (trimmed === 'EXITED' || trimmed === 'DENIED') return null
+      return /^\d+$/.test(trimmed) ? trimmed : undefined
+    } catch (error) {
+      if (error?.code !== 'ENOENT' || candidate === 'powershell.exe') return undefined
+    }
+  }
+  return undefined
+}
+
+// The pid must be a positive integer: it ends up in a file path and a shell command line.
+// The `execFile` seam exists for tests; callers pass nothing and get node's execFileSync.
+// Same as in ds-bot's src/host/home-lock.js.
+export function processStartDefault(platform, pid, { execFile = execFileSync } = {}) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined
+  try {
+    if (platform === 'linux' || platform === 'android') {
+      return procStatStart(readFileSync(`/proc/${pid}/stat`, 'utf8'), pid)
+    }
+    if (platform === 'darwin') {
+      const output = execFile('ps', ['-o', 'state=,lstart=', '-p', String(pid)], {
+        // ps itself starts in milliseconds, but on a runner crawling under load even that
+        // can stall past a heartbeat-sized timeout — and this fork never runs hot.
+        encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'],
+        // LC_ALL pins the date format, but not the timezone: a machine that changes its
+        // timezone (or lives through a DST jump) would print a different string for the
+        // very same process, and the probe would misread a live holder as a reused pid.
+        env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' },
+      })
+      return psLstart(output)
+    }
+    if (platform === 'win32') {
+      const start = powershellFileTime(pid, execFile)
+      return typeof start === 'string' ? `win:${start}` : start
+    }
+  } catch {}
+  return undefined
 }
 
 function pidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
     return true
@@ -178,11 +321,38 @@ function cpSeen(source, target, { filter = () => true, seen, ...options }) {
 }
 
 async function copySessionDirs(from, to, sessions, signal, seen, each = () => {}) {
-  for (const [index, { id, group }] of sessions.entries()) {
-    signal?.throwIfAborted()
-    await cpSeen(join(from, 'sessions', group, id), join(to, 'sessions', group, id), { recursive: true, seen })
-    each(index + 1, sessions.length)
+  // Keep the original order if two IDs could address the same path or nest inside each other.
+  const names = new Set()
+  const distinct = sessions.every(({ id }) => {
+    const name = id.toLowerCase()
+    if (!/^[A-Za-z0-9_-]+$/u.test(id) || names.has(name)) return false
+    names.add(name)
+    return true
+  })
+  let next = 0
+  let done = 0
+  let failure
+  const reportBytes = seen === undefined || signal === undefined ? seen : (size) => {
+    if (!signal.aborted) seen(size)
   }
+  const worker = async () => {
+    while (failure === undefined && next < sessions.length) {
+      const index = next++
+      const { id, group } = sessions[index]
+      try {
+        signal?.throwIfAborted()
+        await cpSeen(join(from, 'sessions', group, id), join(to, 'sessions', group, id), { recursive: true, seen: reportBytes })
+        if (signal?.aborted) return
+        each(++done, sessions.length)
+      } catch (error) {
+        if (failure === undefined || index < failure.index) failure = { index, error }
+      }
+    }
+  }
+  // The caller can remove the destination as soon as this returns or throws.
+  await Promise.all(Array.from({ length: Math.min(distinct ? 4 : 1, sessions.length) }, worker))
+  if (failure !== undefined) throw failure.error
+  signal?.throwIfAborted()
 }
 
 async function moveSessionDirs(stage, to, sessions, signal) {
@@ -196,7 +366,7 @@ async function moveSessionDirs(stage, to, sessions, signal) {
 }
 
 /**
- * Copy the team's Sessions into the DSH home `to`, as they lie in `from`; an abort stops it between Sessions.
+ * Copy the team's Sessions into the DSH home `to`, as they lie in `from`; an abort lets active copies finish before rejecting.
  * @param {string} from @param {any} team @param {string} to @param {AbortSignal} [signal]
  * @param {(done: number, total: number) => void} [onProgress] after each Session
  * @returns {Promise<string[]>} their ids
@@ -356,10 +526,10 @@ async function writeModelRows(to, rows) {
  * Everything but the keys, the model settings and the workspace files is put together in a
  * folder beside the data and moved in at the end. A copy that stops or fails removes that
  * folder; one that was killed leaves it behind, and the next copy removes it.
- * @param {{ from: string, to: string, workspace: string, profile?: string, dsh?: string, signal?: AbortSignal,
+ * @param {{ from: string, to: string, workspace: string, profile?: string, dsh?: string, currentVersion?: string, signal?: AbortSignal,
  *   leaveRegenerable?: boolean, skipWork?: boolean, onProgress?: (bytes: number) => void }} options
  */
-export async function importTeam({ from, to, workspace, profile, dsh, signal, leaveRegenerable = false, skipWork = false, onProgress }) {
+export async function importTeam({ from, to, workspace, profile, dsh, currentVersion, signal, leaveRegenerable = false, skipWork = false, onProgress }) {
   const found = findTeam(from)
   if (found === undefined) throw new Error(`There is no Bot team in ${from}`)
   const present = existsSync(join(to, 'bot', 'state.json')) ? readJson(join(to, 'bot', 'state.json')) : undefined
@@ -371,13 +541,13 @@ export async function importTeam({ from, to, workspace, profile, dsh, signal, le
   try {
     let bytes = 0
     const seen = (size) => { bytes += size; onProgress?.(bytes) }
-    return await copyThroughStage({ found, from, to, workspace, profile, dsh, signal, stage, leaveRegenerable, skipWork, seen })
+    return await copyThroughStage({ found, from, to, workspace, profile, dsh, currentVersion, signal, stage, leaveRegenerable, skipWork, seen })
   } finally {
     await rm(stage, { recursive: true, force: true, maxRetries: 5 }).catch((error) => { console.error(error) })
   }
 }
 
-async function copyThroughStage({ found, from, to, workspace, profile, dsh, signal, stage, leaveRegenerable, skipWork, seen }) {
+async function copyThroughStage({ found, from, to, workspace, profile, dsh, currentVersion, signal, stage, leaveRegenerable, skipWork, seen }) {
   const oldBot = join(from, 'bot')
   signal?.throwIfAborted()
   await cpSeen(oldBot, join(stage, 'bot'), { recursive: true, seen, filter: path => !LEFT_BEHIND.has(relative(oldBot, path).split(/[\\/]/u)[0]) })
@@ -386,6 +556,11 @@ async function copyThroughStage({ found, from, to, workspace, profile, dsh, sign
   // to a fresh part, so they would go on working in the old team folder in the user's DSH home.
   delete team.workspaceId
   team.agents = {}
+  // First-time import into the desktop app is not an in-place upgrade; seed the current app
+  // version on the staged copy so the first launch does not pop an unexpected "What's new" dialog.
+  if (typeof currentVersion === 'string' && currentVersion.trim() !== '') {
+    team.lastSeenVersion = currentVersion.trim()
+  }
   await writeFile(join(stage, 'bot', 'state.json'), JSON.stringify(team, null, 2))
   const { found: sessions, missing } = sessionDirs(from, sessionIdsOf(found.team))
   signal?.throwIfAborted()

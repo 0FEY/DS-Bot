@@ -6,7 +6,26 @@ import { mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-export const safeStorage = { isEncryptionAvailable: () => false }
+const countStartWindows = () => state.windows.filter(win => (win.options.webPreferences?.additionalArguments ?? []).some(arg => arg.startsWith('--ds-bot-start='))).length
+
+export const safeStorage = {
+  isEncryptionAvailable: () => {
+    state.safeStorageCalls.push({ method: 'isEncryptionAvailable', startWindows: countStartWindows() })
+    return state.encryptionAvailable === true
+  },
+  getSelectedStorageBackend: () => {
+    state.safeStorageCalls.push({ method: 'getSelectedStorageBackend', startWindows: countStartWindows() })
+    return state.storageBackend ?? 'basic_text'
+  },
+  decryptString: (buffer) => {
+    state.safeStorageCalls.push({ method: 'decryptString', startWindows: countStartWindows() })
+    return Buffer.from(buffer).toString('utf8')
+  },
+  encryptString: (text) => {
+    state.safeStorageCalls.push({ method: 'encryptString', startWindows: countStartWindows() })
+    return Buffer.from(String(text), 'utf8')
+  },
+}
 
 // The data of the app in this process: a folder of its own, so that a test never writes
 // into the data of the user.
@@ -41,6 +60,10 @@ export const state = {
   // The cookies of the browser: the Host's address keeps one after the launch URL was used.
   cookies: [],
   paths: {},
+  switches: new Map(),
+  safeStorageCalls: [],
+  proxyConfigs: [],
+  resolvedProxy: 'DIRECT',
   dock: { setIcon: () => {} },
 }
 
@@ -48,8 +71,16 @@ export class FakeWindow extends EventEmitter {
   constructor(options = {}) {
     super()
     this.options = options
+    this.title = options.title ?? ''
+    this.bounds = {
+      x: options.x ?? 0,
+      y: options.y ?? 0,
+      width: options.width ?? 800,
+      height: options.height ?? 600,
+    }
     this.visible = false
     this.minimized = false
+    this.maximized = false
     this.fullScreen = false
     this.destroyed = false
     this.url = ''
@@ -63,6 +94,7 @@ export class FakeWindow extends EventEmitter {
   isDestroyed() { return this.destroyed }
   isVisible() { return this.visible }
   isMinimized() { return this.minimized }
+  isMaximized() { return this.maximized }
   isFullScreen() { return this.fullScreen }
   setFullScreen(value) { this.fullScreen = value; if (!value) this.emit('leave-full-screen') }
   show() { this.visible = true; this.shown += 1; this.emit('show') }
@@ -71,19 +103,22 @@ export class FakeWindow extends EventEmitter {
   focus() { this.focused += 1 }
   restore() { this.minimized = false; this.visible = true; this.emit('restore') }
   minimize() { this.minimized = true }
+  maximize() { this.maximized = true; this.emit('maximize') }
+  unmaximize() { this.maximized = false; this.emit('unmaximize') }
   destroy() { this.destroyed = true; this.emit('closed') }
   close() { this.emit('close', { preventDefault: () => { this.prevented = true } }) }
+  setTitle(title) { this.title = title }
   setTitleBarOverlay() {}
   setVibrancy() {}
   setProgressBar() {}
   setMinimumSize() {}
   moveTop() {}
-  getBounds() { return { x: 0, y: 0, width: 800, height: 600 } }
+  getBounds() { return { ...this.bounds } }
   // What the start window asks of a window: its rect, its growth into the team window's rect
   // and the hand-off, at which the team window shows behind it.
   getNormalBounds() { return this.getBounds() }
-  setBounds() {}
-  setContentBounds() {}
+  setBounds(rect) { if (rect && typeof rect === 'object') this.bounds = { ...this.bounds, ...rect } }
+  setContentBounds(rect) { if (rect && typeof rect === 'object') this.bounds = { ...this.bounds, ...rect } }
   setBackgroundColor() {}
   setSkipTaskbar() {}
   isFocused() { return false }
@@ -93,6 +128,7 @@ export class FakeWindow extends EventEmitter {
   flashFrame() {}
   async loadURL(url) {
     this.url = url
+    this.webContents.mainFrame.url = url
     this.loaded.push(url)
     if (state.rejectLoads || this.rejectLoads) throw new Error(`the page ${url} did not load`)
     // The Host trades the token of the launch URL for a cookie of the browser's session.
@@ -150,7 +186,10 @@ class FakeWebContents extends EventEmitter {
     this.insertCSS = async () => {}
     this.toggleDevTools = () => {}
     this.loadURL = async url => { await this.win.loadURL(url) }
-    this.reload = () => {}
+    this.reloads = 0
+    this.reload = () => { this.reloads += 1 }
+    this.drags = []
+    this.startDrag = (item) => { this.drags.push(item) }
   }
 }
 
@@ -165,6 +204,11 @@ class FakeApp extends EventEmitter {
     this.setPath = (name, value) => { state.paths[name] = value }
     this.setName = (name) => { this.name = name }
     this.setAppUserModelId = (id) => { state.appId = id }
+    this.commandLine = {
+      appendSwitch: (name, value = '') => { state.switches.set(name, value) },
+      hasSwitch: (name) => state.switches.has(name),
+      getSwitchValue: (name) => state.switches.get(name) ?? '',
+    }
     // The app starts a tick later, so that a test has its say before the app begins.
     this.whenReady = () => new Promise((done) => { setImmediate(done) })
     this.requestSingleInstanceLock = () => true
@@ -172,13 +216,25 @@ class FakeApp extends EventEmitter {
     this.exit = (code) => { state.exits.push(code); this.emit('exit', code) }
     this.quit = () => {
       state.quits += 1
-      let prevented = false
-      this.emit('before-quit', { preventDefault: () => { prevented = true } })
-      state.quitPrevented = prevented
-      if (prevented) return
-      this.emit('will-quit')
+      const beforeQuitEvent = {
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true },
+      }
+      this.emit('before-quit', beforeQuitEvent)
+      state.quitPrevented = beforeQuitEvent.defaultPrevented
+      if (beforeQuitEvent.defaultPrevented) return
+      const willQuitEvent = {
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true },
+      }
+      this.emit('will-quit', willQuitEvent)
+      if (willQuitEvent.defaultPrevented) {
+        state.quitPrevented = true
+        return
+      }
       // The windows go with the app, and their timers with them.
       for (const win of state.windows) if (!win.destroyed) win.destroy()
+      this.emit('quit', { defaultPrevented: false, preventDefault() {} }, 0)
     }
     this.show = () => { state.appShown = (state.appShown ?? 0) + 1 }
     this.hide = () => { state.appHidden = (state.appHidden ?? 0) + 1 }
@@ -224,8 +280,16 @@ export const nativeImage = {
     isEmpty: () => false,
     getSize: () => ({ width: 32, height: 32 }),
     toPNG: () => Buffer.alloc(8),
+    resize() { return this },
     addRepresentation() {},
     setTemplateImage() {},
+  }),
+  createFromBuffer: (buf) => ({
+    empty: !buf || buf.length === 0,
+    isEmpty: () => !buf || buf.length === 0,
+    getSize: () => ({ width: 32, height: 32 }),
+    toPNG: () => Buffer.isBuffer(buf) ? buf : Buffer.alloc(8),
+    resize() { return this },
   }),
 }
 
@@ -235,9 +299,10 @@ export const nativeTheme = Object.assign(new EventEmitter(), { shouldUseDarkColo
 const display = { workArea: { x: 0, y: 0, width: 1920, height: 1040 } }
 export const screen = {
   getCursorScreenPoint: () => ({ x: 0, y: 0 }),
-  getDisplayNearestPoint: () => display,
-  getDisplayMatching: () => display,
-  getPrimaryDisplay: () => display,
+  getDisplayNearestPoint: () => state.displays?.[0] ?? display,
+  getDisplayMatching: () => state.displays?.[0] ?? display,
+  getPrimaryDisplay: () => state.displays?.[0] ?? display,
+  getAllDisplays: () => state.displays ?? [display],
 }
 
 export const systemPreferences = {
@@ -255,7 +320,18 @@ export const Notification = class extends EventEmitter {
   close() { this.closed = true; this.emit('close') }
 }
 
-export const clipboard = { writeText: () => {} }
+export class ClipboardItem {
+  constructor(items = {}) {
+    this.items = items
+    this.types = Object.keys(items)
+  }
+  async getType(type) { return this.items[type] }
+}
+
+export const clipboard = {
+  writeText: async () => {},
+  write: async (items) => { state.clipboardItems = items },
+}
 
 export const powerMonitor = new EventEmitter()
 
@@ -268,9 +344,15 @@ const cookieJar = {
   },
 }
 
+const makeSession = () => Object.assign(new EventEmitter(), {
+  cookies: cookieJar,
+  resolveProxy: async (url) => (typeof state.resolvedProxy === 'function' ? state.resolvedProxy(url) : (state.resolvedProxy ?? 'DIRECT')),
+  setProxy: async (config) => { state.proxyConfigs.push(config) },
+})
+
 export const session = {
-  defaultSession: Object.assign(new EventEmitter(), { cookies: cookieJar }),
-  fromPartition: () => Object.assign(new EventEmitter(), { cookies: cookieJar }),
+  defaultSession: makeSession(),
+  fromPartition: () => makeSession(),
 }
 
 export const ipcMain = {

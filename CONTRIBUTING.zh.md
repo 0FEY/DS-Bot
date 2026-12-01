@@ -6,7 +6,9 @@
 
 ## 谁可以提 Pull Request
 
-本仓库的协作者直接在这里推分支，向 `dev` 提 Pull Request（见[协作方式](#协作方式)）。目前只有协作者能提 Pull Request。如果你不是协作者，发现 bug 请开 Issue（见[报告问题](#报告问题)），提问或建议请到 [Discussions](https://github.com/Fei2411/DS-Bot/discussions)。
+本仓库的协作者直接在这里推分支，向 `dev` 提 Pull Request（见[协作方式](#协作方式)）。目前只有协作者能提 Pull Request。如果你不是协作者，发现 bug 请开 Issue（见[报告问题](#报告问题)），提问或建议请到 [Discussions](https://github.com/Fei-Craft/DS-Bot/discussions)。
+
+清晰的问题报告、根因排查或被采纳的功能建议，与 Pull Request 同等宝贵。如果外部用户提交的 Issue 或想法直接促成了修复或功能落地，维护者可能会在提交中将提出者列为 `Co-authored-by`（见[为高质量 Issue 署名 Co-author](#为高质量-issue-署名-co-author)）。
 
 ## 最重要的规则
 
@@ -65,6 +67,30 @@
 
 一个 Pull Request 只对应一个 Issue。大改动拆成多个 Pull Request。
 
+### 为高质量 Issue 署名 Co-author
+
+清晰的问题报告、根因排查或经过思考的功能建议，往往与 Pull Request 同等宝贵。当外部用户的 Issue 或被采纳的 Discussion 想法直接促成了修复或功能落地时，维护者可以酌情在对应实现的提交中添加 `Co-authored-by`——若分支已推送，直接写在合入 `dev` 的合并提交里（不要为了补署名而 rebase 或强推）：
+
+- **适用范围**：由维护者酌情授予，面向有实质贡献的反馈（清晰复现、定位根因，或直接促成落地的方案/功能建议）。一句话许愿、重复或低信息量的报告不予署名；提交作者本人开的 Issue 也不重复署名。
+- **格式与隐私**：一律使用对方的 GitHub noreply 邮箱，绝不填写私人邮箱。通过 GitHub API 查询数字 ID：
+
+  ```sh
+  gh api users/<login> --jq '"\(.id)+\(.login)@users.noreply.github.com"'
+  ```
+
+  在提交说明末尾空一行后添加 trailer，将上面命令的输出填入 `<...>`，并配合 `Fixes #<号>` 与 `Reported-by: @<login>`（或 `Idea-by: @<login>`），让 Git 历史清楚区分「提出问题/想法」与「编写代码」：
+
+  ```text
+  Fixes #<号>
+  Reported-by: @<login>
+  Co-authored-by: <login> <123456+login@users.noreply.github.com>
+  ```
+
+  （2017 年 7 月前注册的旧版 GitHub 账号若数字 ID 形式未关联到主页，可改用 `<login>@users.noreply.github.com`。）
+
+- **尊重意愿**：合并前尽量在 Issue 回复中说明计划署名。若对方不希望被写入 Git 历史，不加 `Co-authored-by`（可改为仅在 Release Notes 致谢）。
+- **仍禁止为 AI 署名**：该机制仅面向提出 Issue 或想法的人类贡献者，绝不把 AI 工具或 Bot 写成作者、提交者或 `Co-authored-by`。
+
 ### 合并冲突
 
 - **`ds-bot/client.js`**：不要手工解决。先解决 `ds-bot/src/client/` 里的冲突，再在 `ds-bot/` 里运行 `npm run build`，提交新生成的 `client.js`。
@@ -86,7 +112,7 @@
 - 仅测试台需要：pnpm `11`，以及插件测试所用 DSH 版本的 DeepSeek Harness 源码。
 
 ```sh
-git clone https://github.com/Fei2411/DS-Bot.git ds-bot-repo
+git clone https://github.com/Fei-Craft/DS-Bot.git ds-bot-repo
 cd ds-bot-repo/ds-bot
 
 # 插件的依赖和构建工具（esbuild）。
@@ -95,7 +121,7 @@ npm ci
 # 手机链接的依赖：构建时打进 link.js，有一条单元测试也会构建它。
 npm ci --prefix ../link
 
-# 单元测试和 lint 要加载的 DSH 包，从 npm 装进 dev/harness/。
+# 单元测试和 lint 要加载的 DSH 包，按 dev/harness/package-lock.json 可复现安装。
 npm run harness
 ```
 
@@ -109,6 +135,8 @@ git -C deepseek-harness checkout dsh-v0.2.2-rc.5
 ```
 
 如果 DeepSeek Harness 源码放在别处，把 `DSH_HARNESS` 设为它的路径。`DSH_HARNESS` 也会代替 `dev/harness/`，供单元测试和 lint 使用。
+
+要测试另一个 DSH 版本，在 `ds-bot/` 里运行 `node scripts/update-harness-lock.mjs <dsh-version>`。它会更新 `dev/harness/package.json` 并解析 `dev/harness/package-lock.json`；两边都有的包在桌面端 lock 只有一个明确版本时使用同一版本，让测试跑在桌面端实际发布的依赖上。
 
 `@deepseek-ai/*` 包是 peer 依赖：真实安装时由 DSH 的 profile 提供。`ds-bot/.npmrc` 阻止 npm 把它们装进插件目录。
 
@@ -138,7 +166,7 @@ node scripts/build-client.mjs --check  # client.js 与 src/client 一致
 npm run lint                           # oxlint
 ```
 
-对改动到 `ds-bot/`、`link/` 或 `start.ps1` 的 Pull Request（以及 `dev`/`main` 分支），CI 会在 Linux 和 Windows 上跑 `npm test`（含生成文件一致性校验），在 Linux 上跑 `npm run lint`。它还会扫描入库的文件，查找密钥、token、个人路径和邮箱，以及只应留在本地的材料。想自己扫描，在仓库根目录运行：
+对合向 `dev` 且改动到 `ds-bot/`、`link/` 或 `start.ps1` 的 Pull Request，CI 会在 Linux 上分片运行 `npm test`（含生成文件一致性校验）和 `npm run lint`（改动 Docker 配置的 PR 也会直接验证 Docker）。Windows 跨平台测试、Node 22、Docker 与桌面/移动端原生打包则统一在每日 `dev` Nightly CI、合向 `main` 的发版/热修 PR 以及手动触发工作流中执行（PR 加上 `ci/full-package` 标签也可按需触发 `Package & Native`）。CI 还会扫描入库的文件，查找密钥、token、个人路径和邮箱，以及只应留在本地的材料。想自己扫描，在仓库根目录运行：
 
 ```sh
 mkdir -p /tmp/ds-bot-tree && git archive HEAD | tar -x -C /tmp/ds-bot-tree && node scripts/scan.mjs /tmp/ds-bot-tree
@@ -179,7 +207,7 @@ dev/bench.sh dev 3081 8771 reset    # 模拟模型 + DSH Web；数据在 ../.dsh
 - 在 `src/client/` 里，颜色用 `--bt-*` 变量，圆角只用 4、6、8、10、12、16、18、20、22、999px 和 50% 这几档，弹簧用 `motion.js` 里的。有单元测试检查这三项。测试之前就写成的地方列在 `test/style-debt.json` 里，这份清单只减不增。改掉一处后，运行 `node scripts/style-debt.mjs --write` 更新清单。
 - 跟随改动周围代码的风格。只有当代码本身看不出原因时才写注释。
 - 提交说明用英文。标题简短，用祈使句（如 "Keep group replies visible"），在正文里写原因。
-- 提交的作者是做出改动的人。用 AI 工具辅助时，不要把它加为作者，也不要加 `Co-authored-by` 行；在工具里关掉这个设置。
+- 提交的作者是做出改动的人。用 AI 工具辅助时，不要把它加为作者，也不要加 `Co-authored-by` 行；在工具里关掉这个设置。促成改动的高质量外部 Issue 或被采纳想法的人类提出者，可以按规范署名（见[为高质量 Issue 署名 Co-author](#为高质量-issue-署名-co-author)）。
 - 不要改 [CHANGELOG.md](CHANGELOG.md)。把用户能看到的变化写在 Pull Request 的 Changelog 一栏。
 
 ## 报告问题
@@ -198,7 +226,7 @@ DS Bot 会从诊断信息里去掉 API key、token、保存的密钥和你的用
 
 安全问题不要开公开 Issue。请在仓库的 **Security** 页使用 **Report a vulnerability**。
 
-Issue 只用来报告 bug。提问、想法和功能建议请发到 [Discussions](https://github.com/Fei2411/DS-Bot/discussions)。维护者认可的想法会开成 Issue。
+Issue 只用来报告 bug。提问、想法和功能建议请发到 [Discussions](https://github.com/Fei-Craft/DS-Bot/discussions)。维护者认可的想法会开成 Issue。
 
 ## 许可
 

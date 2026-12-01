@@ -714,6 +714,7 @@ export function install(rt) {
     if (agent.status !== 'idle') return true
     if ((agent.inbox?.nextStep?.length ?? 0) > 0 || (agent.inbox?.nextTurn?.length ?? 0) > 0) return true
     if (rt.live?.get?.(sessionId)?.turn !== undefined) return true
+    if (rt.hasActiveSessionClaim?.(sessionId) === true) return true
     if ((rt.unreadOf?.(sessionId)?.length ?? 0) > 0) return true
     if (rt.hasPendingSilent?.(sessionId) === true) return true
     if (rt.hasPendingApproval?.(sessionId) === true || rt.waitsForApproval?.(sessionId) === true) return true
@@ -841,6 +842,8 @@ export function install(rt) {
     if (!archived) idleUnloading.add(sessionId)
     const disposePromise = (async () => {
       try {
+        rt.releaseSession?.(sessionId, { reason: archived ? 'archived' : 'idle-unload', force: true })
+        await rt.awaitSessionRelease?.(sessionId)
         await handle.dispose()
         unloadedCount += 1
         if (!archived && coldSummary !== undefined && !stopped

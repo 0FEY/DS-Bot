@@ -1,36 +1,32 @@
-// Resume: Bot work that DeepSeek Harness dropped when it closed or restarted. DSH closes
-// a turn it never finished as interrupted when the Session next opens, and a clean
-// shutdown also cancels the messages still waiting in a Session's inbox; nothing would
-// ever run either again, and whoever waited for them was not told. DS Bot notes each
-// running Bot turn and each message it delivers until a turn takes it up, in
-// inflight.json; what is still noted at the next start is picked up once.
+// Startup recovery & one-time legacy state migration backed by `coordination.sqlite` and DSH D2.
 //
-// A turn that ends while DS Bot is not watching it (the plugin reloaded, DSH went on)
-// is settled from the Session's durable log: an answer that was produced goes to the Bot
-// that waits for it, and an outcome that cannot be read is said to be unknown. The
-// request itself is never sent again there.
-import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { mkdir, unlink, writeFile } from 'node:fs/promises'
+// Replaces the legacy `inflight.json` dual-file persistence and backward event-log guessing.
+// Holds `state.lock` (RW) before running migration or reconciliation; read-only windows never
+// write to SQLite and never kick the scheduler.
+import { existsSync, readFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
-import { HISTORY_TIMEOUT_MS, isWorkTool, MESSAGE_INLINE_MAX, SOURCE_KIND, STEER_CUT } from './constants.js'
-import { replaceFile } from './files.js'
-import { stripOwnName } from './groups.js'
-import { answerSender, cutOffText, failureLine, turnFailure } from './turns.js'
+import { HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isWorkTool, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { textOf } from './text.js'
-import { isActiveTask, ownChatSessions, threadCurrentOfPart, threadOfPart } from './threads.js'
+import { isActiveTask } from './threads.js'
 
-// Long enough for DSH to finish opening its workspaces after a start.
 export const RESUME_DELAY_MS = 3000
 
 export const resumeText = record => [
   'DeepSeek Harness restarted while you were working on this, so your last turn stopped before it finished.',
-  record.approval ? `You were waiting for the user's approval to run ${record.approval.tool || 'a tool'}${record.approval.reason ? ` (${record.approval.reason})` : ''}; that request is gone, so ask again if you still need it.` : '',
+  record?.approval ? `You were waiting for the user's approval to run ${record.approval.tool || 'a tool'}${record.approval.reason ? ` (${record.approval.reason})` : ''}; that request is gone, so ask again if you still need it.` : '',
   'Check what is already done (files, commands, messages) before you repeat anything, then finish the task and give your reply.',
 ].filter(Boolean).join(' ')
 
-// The turns of a Session's durable log, each with the exchanges it took up, what it
-// said and how it ended.
+const isHostInterrupted = status => status.status === 'aborted'
+  && (status.turnEndKind === 'interrupted' || status.cancelCause === 'interrupted' || status.cancelCause === 'disposed')
+
+const continuation = { role: 'resume', text: resumeText(), source: { resumed: true } }
+const isResumeContinuation = source => source?.kind === SOURCE_KIND && source.role === 'resume' && source.resumed === true
+const isForegroundInput = source => source?.kind === 'user' || isResumeContinuation(source)
+const shutdownReason = reason => reason?.kind === 'interrupted'
+  || (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed')
+
+// Pure session-event helpers retained for diagnostics and unit tests.
 export function turnsOf(events) {
   const turns = []
   let current
@@ -53,13 +49,9 @@ export function turnsOf(events) {
       const source = event.data?.source
       if (source?.exchangeId !== undefined) {
         current.took.push(source)
-        // What the message held, for handing it back when its turn completed and no
-        // deferred delivery made it: text, and the attachments it carried.
         current.messages[source.exchangeId] = { content: event.data?.content }
         if (event.seq !== undefined) current.messageSeqs[source.exchangeId] = event.seq
       }
-      // A turn resumed across a part switch carries steered requests in source.joined
-      // ({ info, text }[]) instead of separate user/message events.
       if (Array.isArray(source?.joined)) {
         for (const item of source.joined) {
           const info = item?.info
@@ -95,9 +87,6 @@ const isSteerCutTurn = turn => turn?.reason?.kind === 'aborted'
 function chainSteerCuts(turns, startAt) {
   let found = turns[startAt]
   let next = startAt + 1
-  // A steer cut lands inside a step's model call, so the cut turn's last step left
-  // an interrupted draft: texts before the last step/start stay, the rest is a
-  // fragment the continuation replaces.
   const finished = turn => turn.texts.slice(0, turn.stepFrom ?? turn.texts.length)
   while (isSteerCutTurn(found) && next < turns.length) {
     const follow = turns[next]
@@ -116,9 +105,6 @@ function chainSteerCuts(turns, startAt) {
   return isSteerCutTurn(found) ? { ...found, texts: finished(found), reason: undefined } : found
 }
 
-// The last turn that took up an exchange: what it said and how it ended. A turn cut
-// by a user steer keeps going in the turn that starts right after it, so the reason
-// that counts is the continuation's.
 export function turnOf(events, exchangeId) {
   const turns = turnsOf(events)
   for (let at = turns.length - 1; at >= 0; at -= 1) {
@@ -128,1281 +114,961 @@ export function turnOf(events, exchangeId) {
   return undefined
 }
 
-function findRecordedTurn(events, record) {
-  if (!Array.isArray(events) || events.length === 0) return undefined
-  if (record?.trigger?.exchangeId !== undefined) {
-    const byExchange = turnOf(events, record.trigger.exchangeId)
-    if (byExchange !== undefined) return byExchange
-  }
-  const turns = turnsOf(events)
-  if (typeof record?.turn === 'number') {
-    for (let at = turns.length - 1; at >= 0; at -= 1) {
-      if (turns[at].turn === record.turn) return chainSteerCuts(turns, at)
-    }
-    return undefined
-  }
-  return turns.length > 0 ? chainSteerCuts(turns, turns.length - 1) : undefined
-}
-
-// Whether a Session already holds the answer to an exchange.
 export function answeredIn(events, exchangeId) {
   return events.some(event => event.type === 'user/message' && event.data?.source?.replyTo === exchangeId)
 }
 
-// The trigger fields a resumed turn needs to answer the same sender.
-const triggerOf = info => ({
-  role: info.role,
-  ...(info.exchangeId ? { exchangeId: info.exchangeId } : {}),
-  ...(info.senderSessionId ? { senderSessionId: info.senderSessionId } : {}),
-  ...(info.senderPart ? { senderPart: info.senderPart } : {}),
-  ...(info.roomId ? { roomId: info.roomId } : {}),
-  ...(info.work ? { work: info.work } : {}),
-  ...(info.workRef ? { workRef: info.workRef } : {}),
-  ...(info.askWork ? { askWork: info.askWork } : {}),
-  ...(info.audience ? { audience: info.audience } : {}),
-  ...(info.askedBy ? { askedBy: info.askedBy } : {}),
-  ...(info.senderRoomId ? { senderRoomId: info.senderRoomId } : {}),
-})
-
-const readNotes = (file) => {
+const readJsonSafe = (filePath) => {
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8'))
-    const object = value => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {})
-    return { turns: object(parsed?.turns), queued: object(parsed?.queued), silent: object(parsed?.silent) }
+    return JSON.parse(readFileSync(filePath, 'utf8'))
   } catch {
-    return { turns: {}, queued: {}, silent: {} }
+    return undefined
   }
 }
 
 export function install(rt) {
-  const { ctx, home } = rt
-  const file = join(home, 'inflight.json')
+  const { home } = rt
+  const inflightPath = join(home, 'inflight.json')
+  const apiRunsPath = join(home, 'api-runs.json')
+  /** @type {{ promise: Promise<void>, skipped: boolean } | null} */
+  let adopting = null
+  let migratedLegacy = false
+  let disposed = false
+  rt.ctx?.effect?.(() => () => { disposed = true }, 'ds-bot: resume lifecycle')
 
-  // What the last run left; read before this run notes anything.
-  let interrupted = readNotes(file)
-
-  /** @type {Record<string, {botId:string, roomId?:string, turn?:number, since:number, trigger?:any, approval?:{tool:string, reason:string}, resumed?:boolean}>} */
-  let turns = {}
-  // A new delivery can persist before recovery runs; it must keep the old queue.
-  /** @type {Record<string, {at:number, args:any}[]>} deliveries no turn has taken up, by Session */
-  let queued = interrupted.queued
-  /** @type {Record<string, {message:any, ledger?:any}[]>} buffered silent notices awaiting idle flush */
-  let silent = interrupted.silent
-  let writing = Promise.resolve()
-  let stopped = false
-  let latest
-  let due = false
-  const persist = () => {
-    // Only the host that saves the team runs its work again.
-    if (stopped || rt.readOnly() !== undefined) return
-    latest = JSON.stringify({ turns, queued, ...(Object.keys(silent).length > 0 ? { silent } : {}) })
-    // One write waits at a time and takes the latest notes, so a busy round does not
-    // write the file once per change.
-    if (due) return
-    due = true
-    // Atomic temp + replaceFile (with Windows retry) so a crash mid-write never
-    // leaves a torn inflight.json that drops all in-flight turns and queued work.
-    writing = writing.then(async () => {
-      due = false
-      const snapshot = latest
-      const temp = `${file}.${process.pid}.tmp`
-      await mkdir(home, { recursive: true })
+  // An "empty work shell" is a work row that carries nothing: no goal, no inbox content
+  // (real delegations always land their initial request in the child's inbox inside the
+  // same transaction that creates the work), no open child calls, and no active background
+  // task. Legacy Bot-to-Bot exchanges (pre-SQLite) left such shells behind keyed by
+  // exchangeId, and migration can import them. Restart recovery must never treat one as
+  // unfinished work: requeueing it would dispatch a contentless ghost "(continue work)"
+  // turn, and settling it loudly would spam the caller with a meaningless restart notice.
+  // Whatever was truly delivered to the target Session still returns through the normal
+  // late-answer path, so dropping the shell silently loses nothing.
+  // Shell classification has two layers:
+  //
+  // `baseShellEvidence` carries every unconditional guard: user-visible state (title,
+  // work reference, pause detail, recovered content), proof bytes once moved (delivery
+  // keys, turns, consumed or delivered rows, started timestamp, any delivery attempt),
+  // inbox content, legacy undelivered replies, live bot-task references, and every kind
+  // of wait that is not caller-side bookkeeping (a question or approval it asked, a
+  // secret it waits for, an ask directed at it). A work failing any of these is REAL.
+  //
+  // Chain guards are the second layer, and they are relational: a child of a
+  // non-foreground parent is a delegation stage and never bare bookkeeping — UNLESS the
+  // parent is itself nothing but a shell. That recursion cannot be resolved one work at
+  // a time (an outer shell's wait on its inner shell protects the inner one while the
+  // inner one's open call protects the outer one: a cyclic deadlock of evidence), so the
+  // sweep classifies the whole active work set as a fixed point instead: candidates
+  // start as every base-empty work, and any candidate chained to REAL work is promoted
+  // out until nothing moves.
+  const baseShellEvidence = (coordDb, work) => {
+    if (work === undefined || work === null) return false
+    if (work.kind === 'foreground') return false
+    if (work.roomId !== undefined && work.roomId !== null) return false
+    if (work.originKind === 'group' || work.originKind === 'request_dedup' || work.originKind === 'api') return false
+    if (work.apiRunId !== undefined && work.apiRunId !== null) return false
+    // Paused and verification-needed works are user-visible recovery state: they carry
+    // their meaning in `pauseDetail`, never in inbox rows, so they are never shells.
+    if (work.status === 'paused' || work.status === 'needs_verification') return false
+    // A work whose target Bot or room is gone can never be recovered or redelivered:
+    // it is abandoned visibly through `reconcileLostWorks` like any real delegation,
+    // so only shells whose target still exists are ever dropped silently.
+    if (typeof work.botId === 'string' && work.botId !== '' && rt.botOf?.(work.botId) === undefined) return false
+    if (typeof work.title === 'string' && work.title.trim() !== '') return false
+    // Recovered legacy results are content, so a work carrying them is never empty.
+    if (Array.isArray(work.meta?.legacyResults) && work.meta.legacyResults.length > 0) return false
+    // A v1 work recorded mid-delegation (it had handed part of itself on) is never bare
+    // bookkeeping: its meaning lives in the chain below it, which v1 stored structurally.
+    if (Array.isArray(work.meta?.legacyOpenChildren) && work.meta.legacyOpenChildren.length > 0) return false
+    // A work a user-started task directly waits on is a durable, user-visible commitment:
+    // dropping it silently would leave the task hanging or misreport what it asked for.
+    if (typeof work.parentWorkId === 'string' && work.parentWorkId.startsWith('task:')) return false
+    // A user-facing work reference or any attempted delivery is durable bookkeeping the
+    // caller may quote back; contentless rows never carry either.
+    if (typeof work.workRef === 'string' && work.workRef !== '') return false
+    if ((work.deliveryAttempt ?? 0) > 0) return false
+    // Any evidence a delivery was started or content was consumed means real bytes once
+    // moved: inbox rows may have been compacted away since, so such a work is never a shell.
+    if (typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') return false
+    if (Number.isInteger(work.activeTurn)) return false
+    if ((work.lastDeliveredSeq ?? 0) > 0 || (work.lastConsumedSeq ?? 0) > 0) return false
+    if (work.startedAt !== undefined && work.startedAt !== null) return false
+    try {
+      if (coordDb.listInbox(work.workId, { limit: 1 }).length > 0) return false
+      // An open ask directed AT this work is live engagement from its caller: the asker
+      // awaits an answer only this work can give, so it is never empty.
+      if (coordDb.listWaits({ targetWorkId: work.workId, kind: 'ask', status: 'open', limit: 1 }).length > 0) return false
+      // Every non-call wait of its own (an ask it asked, a question, an approval, a secret)
+      // is genuine engagement; call waits are caller-side bookkeeping decided relationally.
+      // The scan is unbounded: a truncated window can leave an open question or approval
+      // beyond the cutoff invisible, dropping live engagement as if it were a bare shell.
+      if (coordDb.listWaits({ workId: work.workId, status: 'open', limit: null }).some(wait => wait.kind !== 'call')) return false
+    } catch {
+      return false
+    }
+    // A migrated legacy exchange whose reply was written but never delivered is real work
+    // in flight: its bytes exist in the pair ledger and still go out through the late-answer
+    // path, so its bookkeeping row is never bare.
+    const legacyId = work.meta?.migratedFrom === 'state.works' ? work.meta?.legacyWorkId : undefined
+    if (typeof legacyId === 'string' && legacyId !== '') {
       try {
-        await writeFile(temp, snapshot, 'utf8')
-        await replaceFile(temp, file)
-      } catch (error) {
-        await unlink(temp).catch(() => {})
-        throw error
-      }
-    }).catch(error => rt.warn('ds-bot: noting running turns failed: %s', error))
-  }
-  const noteSilent = (sessionId, entries) => {
-    if (typeof sessionId !== 'string' || sessionId === '') return
-    const next = { ...silent }
-    if (!Array.isArray(entries) || entries.length === 0) {
-      if (!(sessionId in next)) return
-      delete next[sessionId]
-    } else {
-      next[sessionId] = entries.map(entry => ({ message: entry.message, ...(entry.ledger ? { ledger: entry.ledger } : {}) }))
-    }
-    silent = next
-    persist()
-  }
-  rt.noteSilent = noteSilent
-  const update = (id, change) => {
-    const next = change(turns[id])
-    if (next === turns[id]) return
-    turns = { ...turns }
-    if (next === undefined) delete turns[id]
-    else turns[id] = next
-    persist()
-  }
-  const forgetQueued = (exchangeId) => {
-    for (const [sessionId, list] of Object.entries(queued)) {
-      const at = list.findIndex(item => item.args.exchangeId === exchangeId)
-      if (at === -1) continue
-      const rest = list.toSpliced(at, 1)
-      queued = { ...queued }
-      if (rest.length === 0) delete queued[sessionId]
-      else queued[sessionId] = rest
-      persist()
-      return
-    }
-  }
-  const forgetWorkDeliveries = (workId) => {
-    if (typeof workId !== 'string' || workId === '') return
-    let changed = false
-    const next = { ...queued }
-    for (const [sessionId, list] of Object.entries(next)) {
-      const kept = list.filter(item => item.args?.exchangeId !== workId && item.args?.work !== workId && item.args?.askWork !== workId)
-      if (kept.length === list.length) continue
-      changed = true
-      if (kept.length === 0) delete next[sessionId]
-      else next[sessionId] = kept
-    }
-    if (changed) {
-      queued = next
-      persist()
-    }
-  }
-
-  const deliver = rt.deliver
-  // Deliveries on their way right now, by Session and exchangeId. A deferred delivery is
-  // one request handed back for a turn of its own; the normal path and a restart
-  // recovery can both reach it, and the later caller waits for the one already going.
-  // A failed delivery leaves the note (the next start sends it again) but not this
-  // entry, so a retry in this run really sends it.
-  const sending = new Map()
-  rt.deliver = async (args) => {
-    const noted = { ...args, exchangeId: args.exchangeId ?? randomUUID() }
-    // Non-waking silent notices (note_bot, cancel_work, stop_bot) do not open turns, so
-    // they must never enter inflight `queued` (would inflate unread counts and resend as work).
-    if (noted.wake === false) return deliver(noted)
-    const sessionId = noted.sessionId ?? rt.chatOf(noted.toId)
-    const repeat = noted.deferred === true && noted.resent !== true
-    const key = `${sessionId}\u0000${noted.exchangeId}`
-    if (repeat) {
-      const running = sending.get(key)
-      if (running !== undefined) return running
-    }
-    // Noted before it is sent: a turn may take it up before the send returns. Notes
-    // are kept whole; nothing waits out a delivery silently. A retry replaces its own
-    // note instead of stacking a second one.
-    const waiting = queued[sessionId] ?? []
-    const at = waiting.findIndex(item => item.args?.exchangeId === noted.exchangeId)
-    const note = { at: Date.now(), args: noted }
-    queued = { ...queued, [sessionId]: at === -1 ? [...waiting, note] : waiting.with(at, note) }
-    persist()
-    const run = (async () => {
-      try {
-        return await deliver(noted)
-      } catch (error) {
-        // A delivery that never reached the inbox stays noted: the next start sends
-        // it again. One whose Bot is gone is dropped, since it can never be sent.
-        if (rt.botOf(noted.toId) === undefined) forgetQueued(noted.exchangeId)
-        throw error
-      }
-    })()
-    if (repeat) {
-      sending.set(key, run)
-      const done = () => { if (sending.get(key) === run) sending.delete(key) }
-      run.then(done, done)
-    }
-    return run
-  }
-
-  // What a Session was sent and no turn has read yet.
-  rt.unreadOf = sessionId => (queued[sessionId] ?? []).map(item => item.args)
-  rt.forgetDelivery = forgetQueued
-  rt.restoreDelivery = (sessionId, args) => {
-    if (sessionId === undefined || args?.exchangeId === undefined) return
-    const waiting = queued[sessionId] ?? []
-    const at = waiting.findIndex(item => item.args?.exchangeId === args.exchangeId)
-    const note = { at: Date.now(), args }
-    queued = { ...queued, [sessionId]: at === -1 ? [...waiting, note] : waiting.with(at, note) }
-    persist()
-  }
-  rt.forgetWorkDeliveries = forgetWorkDeliveries
-
-  // A message is done with once a turn takes it up, or once it leaves the inbox untaken
-  // while DS Bot runs: the user stopped the Bot, or DS Bot moved or withdrew it.
-  ctx.on('agent/inbox/discarded', ({ agent, message } = {}) => {
-    const source = message?.source
-    if (source?.kind === SOURCE_KIND && source.exchangeId) forgetQueued(source.exchangeId)
-    if (source?.kind === SOURCE_KIND && (source.role === 'post' || source.role === 'goal') && typeof source.roomId === 'string') {
-      if (rt.isMovingInboxMessage?.(message?.id) === true) return
-      rt.roomRelayDiscarded?.(source, agent?.id ?? agent?.session?.id)
-    }
-  })
-  // Exchanges a turn took up since this start, until the resends are done, so a resend
-  // never repeats one.
-  let taken = Object.keys(interrupted.queued).length > 0 ? new Set() : undefined
-  // The first turn event of each Session since this start, until the noted turns are
-  // picked up. A turn that ends, or still runs, before one starts here outlived the
-  // last run: only DS Bot restarted (the plugin reloaded) and DSH went on.
-  let firstTurn = Object.keys(interrupted.turns).length > 0 ? new Map() : undefined
-  ctx.on('session/event', (session, event) => {
-    const id = session?.id
-    if (id === undefined) return
-    if ((event.type === 'turn/start' || event.type === 'turn/end') && firstTurn?.has(id) === false) {
-      firstTurn.set(id, { type: event.type, turn: event.data?.turn, reason: event.data?.reason })
-    }
-    if (event.type === 'user/message' && event.data?.source?.kind === SOURCE_KIND && event.data.source.exchangeId) {
-      taken?.add(event.data.source.exchangeId)
-      forgetQueued(event.data.source.exchangeId)
-    }
-    if (!rt.isBotSession(id)) return
-    switch (event.type) {
-      case 'turn/start': {
-        const owner = rt.groupOwners.get(id)
-        const botId = owner?.botId ?? rt.chatOwners.get(id)
-        // turns.js runs first and has already claimed or restored the trigger.
-        const info = rt.live.get(id)?.info
-        update(id, () => ({
-          botId,
-          ...(owner ? { roomId: owner.roomId } : {}),
-          ...(typeof event.data?.turn === 'number' ? { turn: event.data.turn } : {}),
-          since: event.time ?? Date.now(),
-          ...(info !== undefined ? { trigger: triggerOf(info) } : {}),
-        }))
-        break
-      }
-      case 'user/message': {
-        if (event.data?.source?.kind !== SOURCE_KIND || event.data?.source?.silent === true) break
-        // turns.js, installed earlier, has already claimed the turn's trigger.
-        const info = rt.live.get(id)?.info
-        update(id, record => (record === undefined || record.trigger !== undefined || info === undefined ? record
-          : { ...record, trigger: triggerOf(info), ...(info.resumed ? { resumed: true } : {}) }))
-        break
-      }
-      case 'turn/end': {
-        // DSH stops every turn as it shuts down; that one is picked up at the next start.
-        const reason = event.data?.reason
-        if (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed') break
-        update(id, () => undefined)
-        break
-      }
-    }
-  })
-
-  // An approval the restart drops is named when the turn is picked up.
-  rt.noteApproval = (sessionId, approval) => update(sessionId, record => (record === undefined ? record
-    : approval === undefined ? (({ approval: _, ...rest }) => rest)(record) : { ...record, approval }))
-
-  async function resumeTurn(sessionId, record) {
-    const bot = rt.botOf(record.botId)
-    if (bot === undefined) return false
-    const text = resumeText(record)
-    if (record.roomId !== undefined) {
-      const room = rt.roomOf(record.roomId)
-      if (room === undefined || !room.members.includes(bot.id)) return false
-      await rt.postToRoom(room, bot, '', { resumed: true, quiet: true, ...(record.resumed ? { again: true } : {}) })
-      // A turn already picked up once and cut off again stays stopped: a restart loop
-      // must not run it forever. Reset any goal/group task state so it does not stay stuck.
-      if (record.resumed) {
-        rt.goalTaskReset?.(room.id, bot.id, 'Interrupted by restart twice')
-        rt.blockTasks?.(room.id, bot.id, { cause: 'restarted' })
+        const caller = coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: 1 })[0]?.callerBotId
+        if (typeof caller === 'string' && caller !== '' && rt.undeliveredReplyOf?.(work.botId, caller, legacyId) !== undefined) return false
+      } catch {
         return false
       }
-      await rt.deliver({ toId: bot.id, sessionId: room.sessions?.[bot.id] ?? sessionId, role: 'room', roomId: room.id, note: 'picking up after a restart', resumed: true, text, ...(record.trigger?.askedBy ? { askedBy: record.trigger.askedBy } : {}) })
-      return true
     }
-    if (record.resumed) return false
-    // The turn ran in a part that is still one of the Bot's: it goes on there, not in the
-    // foreground chat when that part is a background one. A part gone since (archived and
-    // dropped) falls back to the Bot's current chat.
-    const ownPart = rt.selfOf(sessionId) === bot.id && rt.isBotSession(sessionId) ? { sessionId } : {}
-    const trigger = record.trigger
-    const activeWorkId = trigger === undefined ? undefined : rt.workOf?.(trigger)
-    if (activeWorkId !== undefined) {
-      const activeState = rt.workStateOf?.(activeWorkId)
-      if (rt.closedWorkOf?.(activeWorkId)?.status === 'cancelled' || activeState === 'need_input' || activeState === 'paused') return false
+    for (const bot of Object.values(rt.state?.bots ?? {})) {
+      for (const task of bot?.tasks ?? []) {
+        if (!isActiveTask(task)) continue
+        if (task.workId === work.workId) return false
+        if (task.exchangeId !== undefined && task.exchangeId === work.workId) return false
+        if (typeof task.id === 'string' && task.id !== ''
+          && (work.workId === `task:${task.id}` || work.logicalAddress === `task:${task.id}`)) return false
+      }
     }
-    if ((trigger?.role === 'request' || trigger?.role === 'stopped') && trigger.senderSessionId && trigger.audience !== 'user' && rt.botOf(trigger.senderSessionId)) {
-      // The sender still waits for this turn's answer, so it goes on under the same exchange.
-      await rt.deliver({ fromId: trigger.senderSessionId, toId: bot.id, ...ownPart, ...(trigger.senderPart ? { fromPart: trigger.senderPart } : {}), role: trigger.role, ...(trigger.exchangeId ? { exchangeId: trigger.exchangeId } : {}), ...(trigger.workRef ? { workRef: trigger.workRef } : {}), ...(trigger.senderRoomId ? { fromRoomId: trigger.senderRoomId } : {}), resumed: true, text })
-      return true
-    }
-    // A turn that went on with work another Bot asked for still owes that Bot its answer.
-    await rt.deliver({ toId: bot.id, ...ownPart, role: 'resume', resumed: true, text, ...(trigger?.work ? { work: trigger.work } : {}), ...(trigger?.workRef ? { workRef: trigger.workRef } : {}) })
     return true
   }
 
-  // Where a queued note goes now: its Session if it still is one, else the
-  // current Session of its Bot, or of its group when the message went to one.
-  const sessionFor = (sessionId, args) => (rt.isBotSession(sessionId) ? sessionId
-    : args?.roomId === undefined ? rt.chatOf(args?.toId) : rt.roomOf(args.roomId)?.sessions?.[args.toId])
-
-  // A hard stop keeps the inbox, which the Session runs once it wakes; only what DSH
-  // cancelled is sent again. The notes stay queued until a turn takes the messages
-  // up, so a send that fails here, or a Session that cannot be opened, leaves them
-  // for the next start instead of losing them.
-  async function resendQueued(sessionId, list) {
-    const active = new Set()
-    const fresh = []
-    for (const item of list) {
-      const args = item?.args
-      if (args === undefined || rt.botOf(args.toId) === undefined || sessionFor(sessionId, args) === undefined || taken?.has(args.exchangeId) === true) continue
-      const isSilent = args.wake === false || ['note', 'cancelled', 'stopped'].includes(args.role)
-      const refWork = args.role === 'request' ? args.exchangeId : args.askWork ?? args.work
-      const cancelled = refWork !== undefined && rt.closedWorkOf?.(refWork)?.status === 'cancelled'
-      const workState = refWork === undefined ? undefined : rt.workStateOf?.(refWork)
-      const staleWorkState = refWork !== undefined && (
-        (args.role === 'request' && workState === 'paused')
-        || (args.role === 'ask_back' && workState !== 'need_input')
-        || (args.role === 'answer' && workState !== 'open')
-      )
-      if (isSilent || cancelled || staleWorkState) {
-        forgetQueued(args.exchangeId)
-        continue
+  // Single-work conservative check for the interrupted-work loop: chain protection is
+  // unconditional here (any non-foreground caller or open child involvement protects),
+  // because the sweep has already collapsed nested bookkeeping chains as a fixed point.
+  const emptyWorkShell = (coordDb, work) => {
+    if (!baseShellEvidence(coordDb, work)) return false
+    try {
+      if (coordDb.listCalls({ parentWorkId: work.workId, status: 'open', limit: 1 }).length > 0) return false
+      if (coordDb.listWaits({ workId: work.workId, status: 'open', limit: 1 }).length > 0) return false
+      if (typeof work.parentWorkId === 'string' && work.parentWorkId !== '' && !work.parentWorkId.startsWith('fg:')) return false
+      for (const call of coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: 2 })) {
+        const parent = coordDb.getWork(call.parentWorkId)
+        if (parent !== undefined && parent.kind !== 'foreground') return false
       }
-      fresh.push(item)
-    }
-    if (fresh.length === 0) return active
-    const target = sessionFor(sessionId, fresh[0].args)
-    const inbox = rt.readSessionInbox !== undefined
-      ? await rt.readSessionInbox(target)
-      : await rt.resolveAgent(target).then(agent => ({ nextStep: agent.inbox?.nextStep ?? [], nextTurn: agent.inbox?.nextTurn ?? [] }))
-    if (inbox === undefined) throw Object.assign(new Error(`session "${target}" not found`), { code: 'session/not-found' })
-    const waiting = new Set([...(inbox.nextStep ?? []), ...(inbox.nextTurn ?? [])].map(message => message.source?.exchangeId))
-    for (const { args } of fresh) {
-      const dest = sessionFor(sessionId, args)
-      if (waiting.has(args.exchangeId)) {
-        if (dest !== undefined) active.add(dest)
-        continue
-      }
-      if (taken?.has(args.exchangeId) === true) {
-        forgetQueued(args.exchangeId)
-        continue
-      }
-      // A request that waited through a restart reaches its target late: the work
-      // it is for is marked, so the answer that comes back says so.
-      if (args.role === 'request' || args.role === 'stopped') rt.lateWork?.(args.exchangeId)
-      const ok = await deliver({ ...args, sessionId: dest, steer: false, resent: true })
-        .then(() => true, (error) => { rt.warn('ds-bot: sending again what %s was sent failed: %s', sessionId, error); return false })
-      if (ok && dest !== undefined) active.add(dest)
-    }
-    return active
-  }
-
-  // A Session's durable log, as DSH keeps it: what happened there, and what it said.
-  // Undefined when this DSH cannot read it, or when the Session is gone.
-  async function logOf(sessionId) {
-    const inspect = ctx.sessionController?.inspect
-    if (typeof inspect !== 'function') return undefined
-    const seen = await inspect(sessionId, AbortSignal.timeout(HISTORY_TIMEOUT_MS)).catch(() => undefined)
-    return Array.isArray(seen?.events) ? seen.events : undefined
-  }
-
-  const isTerminalReason = reason => reason !== undefined && reason.kind !== 'interrupted'
-    && !(reason.kind === 'aborted' && reason.reason?.kind === 'disposed')
-
-  const whereFor = (asker) => {
-    const sender = asker?.senderSessionId
-    if (sender === undefined) return { sender: undefined, back: undefined, where: undefined }
-    const back = rt.roomOf(asker.senderRoomId)?.sessions?.[sender]
-    // The answer would have gone to the part of the asking Bot's chat the request came
-    // from, which is not its foreground chat when that part is a background one.
-    const where = back ?? (asker.senderPart === undefined ? undefined : threadCurrentOfPart(rt.botOf(sender), asker.senderPart)) ?? rt.chatOf(sender)
-    return { sender, back, where }
-  }
-
-  async function deliveredAnswer(botId, sender, workId) {
-    const delivered = rt.deliveredReplyOf?.(botId, sender, workId)
-    if (delivered === undefined) {
-      return { answered: rt.deliveredReplyOf === undefined && sender !== undefined && rt.wasReplyDelivered?.(botId, sender, workId) === true }
-    }
-    const file = delivered.files?.[0]
-    const stored = file === undefined ? undefined : await rt.fileText(file, delivered.length)
-    if (stored?.whole !== true) return { answered: true, text: delivered.text }
-    // Delivery warnings are prepended to the preview and included in its declared length.
-    const prefixLength = (delivered.length ?? stored.text.length) - stored.text.length
-    const prefix = prefixLength > 0 ? delivered.text.slice(0, prefixLength) : ''
-    return { answered: true, text: prefix + stored.text }
-  }
-
-  async function alreadyAnswered(botId, sender, where, back, roomId, workId) {
-    const delivered = await deliveredAnswer(botId, sender, workId)
-    if (delivered.answered) return delivered
-    if (where === undefined) return { answered: false }
-    const sent = await logOf(where)
-    if (sent !== undefined && answeredIn(sent, workId)) return { answered: true }
-    const segments = back === undefined
-      ? (threadOfPart(rt.botOf(sender), where)?.segments ?? [])
-      : (rt.roomOf(roomId)?.segments?.[sender] ?? [])
-    for (const segment of [...segments].reverse()) {
-      if (segment?.sessionId === undefined || segment.sessionId === where) continue
-      const earlier = await logOf(segment.sessionId)
-      if (earlier !== undefined && answeredIn(earlier, workId)) return { answered: true }
-    }
-    return { answered: false }
-  }
-
-  // A turn that ended while DS Bot was not watching it: its answer may exist and never
-  // have gone to the Bot that waits for it. The Session's durable log says what it did;
-  // the work it was for is settled once, the way a finished turn settles it.
-  async function reconcileEnded(sessionId, record, ended, prefetchedEvents) {
-    // DSH stopped that turn as it shut down: it is picked up at the next start.
-    if (ended.reason?.kind === 'aborted' && ended.reason.reason?.kind === 'disposed') {
-      update(sessionId, () => record)
-      return
-    }
-    const trigger = record.trigger
-    const workId = trigger === undefined ? undefined : rt.workOf(trigger)
-    const ownsPrimary = workId !== undefined && rt.ownsWork(record.botId, workId)
-    const primaryAsker = ownsPrimary ? rt.workAsker(workId) : undefined
-    const primarySender = primaryAsker?.senderSessionId
-    const canSettlePrimary = ownsPrimary && primarySender !== undefined && rt.botOf(primarySender) !== undefined
-    const name = rt.botOf(rt.selfOf(sessionId))?.name ?? rt.botOf(record.botId)?.name ?? 'The other Bot'
-    const events = prefetchedEvents ?? await logOf(sessionId)
-    if (events === undefined) {
-      if (!canSettlePrimary) return
-      const delivered = await deliveredAnswer(record.botId, primarySender, workId)
-      if (delivered.answered) {
-        rt.closeWork?.(workId, name, delivered.text || rt.answerText(workId, '', name))
-        return
-      }
-      // The record of that work cannot be read: whether it answered cannot be
-      // established. The sender is told that, and the work is not run again.
-      const why = 'the record of that work could not be read'
-      const text = `${name} could not answer your message: ${why}, so what it did is unknown (its session is ${sessionId}). It may have done part of the work. Tell the user if it matters; do not run the work again without asking.`
-      const room = rt.roomOf(rt.groupOwners.get(sessionId)?.roomId)
-      rt.noteFailure?.({
-        level: 'warn',
-        source: 'turn',
-        text: `the result of the work ${name} was given is unknown`,
-        bot: name,
-        where: room === undefined ? 'own chat' : `group "${room.name}"`,
-        sessionId,
-      })
-      answerSender(rt, sessionId, primaryAsker, text)
-      return
-    }
-    const turn = findRecordedTurn(events, record)
-    // The turn was never taken up: it is still waiting, and the delivery that is
-    // waiting for it keeps what it had.
-    if (turn === undefined) {
-      if (workId !== undefined) activeKeptWorks?.add(workId)
-      return
-    }
-    const said = turn.texts.join('\n\n')
-    let primarySettled = !canSettlePrimary
-    if (canSettlePrimary) {
-      // The answer went up in another run (even before a part switch): the work closes
-      // with what it said, and nothing is sent twice.
-      const { sender, back, where } = whereFor(primaryAsker)
-      const answered = await alreadyAnswered(record.botId, sender, where, back, primaryAsker.senderRoomId, workId)
-      if (answered.answered) {
-        rt.closeWork?.(workId, name, answered.text || rt.answerText(workId, said, name))
-        primarySettled = true
-      }
-    }
-    const reason = turn.reason
-    // A turn that went on to a fresh part goes on there; it is not settled here.
-    if (reason?.kind === 'blocked') {
-      if (workId !== undefined) activeKeptWorks?.add(workId)
-      return
-    }
-    // The turn was cut off before it finished: the work is picked up again, as after
-    // a restart that cut it off.
-    if (reason === undefined || reason.kind === 'interrupted') {
-      if (!primarySettled) await resumeTurn(sessionId, record)
-      await recoverTurnDeferred(sessionId, record, turn, events, name)
-      return
-    }
-    const failure = reason.kind === 'error' ? turnFailure(reason.error) : undefined
-    const dedupKey = failure !== undefined
-      ? `reconcile:${sessionId}:${turn.turn ?? ''}:error:${failure.requestId ?? failure.code}`
-      : reason.kind === 'aborted'
-        ? `reconcile:${sessionId}:${turn.turn ?? ''}:aborted`
-        : undefined
-    const settleFailureOrAbort = (asker) => {
-      if (failure !== undefined) {
-        answerSender(rt, sessionId, asker, `${name} could not answer your message: its model call failed (${failureLine(failure)}). Tell the user if it matters; do not retry right away.`, undefined, { failure, dedupKey })
-      } else {
-        // The turn was stopped before it could answer: the sender is told, as it is told
-        // when DS Bot watches the turn end.
-        answerSender(rt, sessionId, asker, `${name} was stopped before it could answer your message.`, undefined, { dedupKey, aborted: true })
-      }
-    }
-    if (reason.kind === 'error' || reason.kind === 'aborted') {
-      if (!primarySettled) settleFailureOrAbort(primaryAsker)
-      // Steered requests that joined the same failed or aborted turn also owe their own
-      // callers settlement, so distinct parent works cannot stall across a restart.
-      const seen = new Set([workId, trigger?.exchangeId])
-      for (const took of turn.took) {
-        if (took?.kind !== SOURCE_KIND || (took.role !== 'request' && took.role !== 'stopped') || took.silent === true || took.audience === 'user') continue
-        const joinedId = took.exchangeId
-        if (typeof joinedId !== 'string' || joinedId === '' || seen.has(joinedId)) continue
-        seen.add(joinedId)
-        if (!rt.ownsWork(record.botId, joinedId)) continue
-        const joinedAsker = rt.workAsker(joinedId)
-        const { sender, back, where } = whereFor(joinedAsker)
-        if (sender === undefined || rt.botOf(sender) === undefined) continue
-        const answered = await alreadyAnswered(record.botId, sender, where, back, joinedAsker.senderRoomId, joinedId)
-        if (answered.answered) {
-          rt.closeWork?.(joinedId, name, answered.text || rt.answerText(joinedId, '', name))
-          continue
-        }
-        settleFailureOrAbort(joinedAsker)
-      }
-      // Non-request deferred items (ask_back, reply, answer, report, task-report) for other
-      // works must still be recovered even when an unrelated turn failed or aborted.
-      await recoverTurnDeferred(sessionId, record, turn, events, name, { includeRequests: false })
-      return
-    }
-    const currentWorkState = workId === undefined ? undefined : rt.workStateOf?.(workId)
-    if (workId !== undefined && (rt.closedWorkOf?.(workId)?.status === 'cancelled' || currentWorkState === 'need_input' || currentWorkState === 'paused')) {
-      primarySettled = true
-    }
-    if (!primarySettled) {
-      // A turn cut off at the output limit is not a finish: the answer says so, and the
-      // diagnostics record it, with the route the Session's log holds for it.
-      const cutOff = reason?.kind === 'max-tokens'
-      const withoutText = cutOff && turn.texts.length === 0
-      if (cutOff) {
-        rt.noteCutOffTurn?.(sessionId, { withoutText })
-        const context = events.findLast(event => event?.type === 'request/context')?.data
-        const ref = context?.provider && context?.model ? `${context.provider}/${context.model}` : undefined
-        const room = rt.roomOf(rt.groupOwners.get(sessionId)?.roomId)
-        rt.noteFailure?.({
-          level: 'warn',
-          source: 'turn',
-          code: 'MAX_TOKENS',
-          text: `${withoutText
-            ? 'the turn was cut off at the output limit before it wrote anything'
-            : 'the turn was cut off at the output limit, so its answer is not complete'}${ref ? ` (${ref})` : ''}`,
-          bot: name,
-          where: room === undefined ? 'own chat' : `group "${room.name}"`,
-          sessionId,
-        })
-      }
-      const answer = cutOff ? cutOffText(said) : said
-      // The turn ended with what it said: the answer goes up the way a finished turn's
-      // does, with the results that came back for it and the text it held. A work that
-      // still waits for what it handed on keeps its part until that comes back.
-      if (rt.waitsWork(workId)) rt.holdWork(workId, answer)
-      else {
-        const text = rt.answerText(workId, answer, name)
-        const long = text.length > MESSAGE_INLINE_MAX ? await rt.attachLong(text, `Answer from ${name}.txt`) : undefined
-        answerSender(rt, sessionId, primaryAsker, text, long)
-      }
-    }
-    // Deferred requests, replies, ask_backs, answers, and reports steered into this turn
-    // are handed back in turns of their own; a crash before that delivery left them open.
-    await recoverTurnDeferred(sessionId, record, turn, events, name)
-  }
-
-  // Reconciles a group member turn that finished or failed while DS Bot was offline,
-  // posting its unseen reply/failure once via `lateRoomReply`/`lateRoomFailure` and
-  // recovering any deferred messages steered into that turn.
-  async function reconcileEndedGroupTurn(sessionId, record, ended, prefetchedEvents) {
-    if (ended.reason?.kind === 'aborted' && ended.reason.reason?.kind === 'disposed') {
-      update(sessionId, () => record)
-      return
-    }
-    const room = rt.roomOf(record.roomId)
-    const bot = rt.botOf(record.botId)
-    if (room === undefined || bot === undefined || !room.members.includes(bot.id)) return
-    const events = prefetchedEvents ?? await logOf(sessionId)
-    if (events === undefined) return
-    const turn = findRecordedTurn(events, record)
-    if (turn === undefined) return
-    const reason = turn.reason ?? ended.reason
-    if (reason?.kind === 'blocked') return
-    if (reason === undefined || reason.kind === 'interrupted') {
-      await resumeTurn(sessionId, record)
-      await recoverTurnDeferred(sessionId, record, turn, events, bot.name)
-      return
-    }
-    const since = record.since ?? 0
-    const roomLines = [
-      ...(rt.ledger?.records?.(`group-${room.id}`) ?? []),
-      ...(Array.isArray(room.log) ? room.log : []),
-    ]
-    const roomSessionId = rt.sessionOfRoom?.(room) ?? room.sessionId ?? room.id
-    const roomInbox = rt.readSessionInbox !== undefined
-      ? await rt.readSessionInbox(roomSessionId).catch(() => undefined)
-      : await rt.resolveAgent(roomSessionId).then(agent => ({ nextStep: agent?.inbox?.nextStep ?? [], nextTurn: agent?.inbox?.nextTurn ?? [] }), () => undefined)
-    const queuedPosts = [...(roomInbox?.nextStep ?? []), ...(roomInbox?.nextTurn ?? [])]
-      .filter(msg => msg?.source?.kind === SOURCE_KIND && msg.source.role === 'post' && msg.source.senderSessionId === bot.id)
-    const info = record.trigger ?? { role: 'room', roomId: room.id }
-    const isMemberFailureLine = (line, botId) => (line?.about === botId || line?.botId === botId)
-      && ((line?.kind === 'notice' && line?.reason === 'failed') || line?.kind === 'failed' || line?.failed !== undefined)
-    if (reason.kind === 'error') {
-      const alreadyPostedFailure = roomLines.some(line => isMemberFailureLine(line, bot.id) && (line.time ?? 0) >= since)
-        || queuedPosts.some(msg => msg.source?.failed !== undefined)
-      if (!alreadyPostedFailure) {
-        await rt.lateRoomFailure?.(sessionId, info, turnFailure(reason.error))
-      }
-      await recoverTurnDeferred(sessionId, record, turn, events, bot.name, { includeRequests: false })
-      return
-    }
-    if (reason.kind !== 'aborted') {
-      const said = turn.texts.join('\n\n').trim()
-      const reply = reason.kind === 'max-tokens' ? cutOffText(said) : said
-      const trimmed = stripOwnName(bot.name, reply).trim()
-      const alreadyPosted = trimmed !== '' && (
-        roomLines.some(line => line?.botId === bot.id && !line.progress && line.kind !== 'resumed'
-          && (line.time ?? 0) >= since && typeof line.text === 'string' && stripOwnName(bot.name, line.text).trim() === trimmed)
-        || queuedPosts.some(msg => stripOwnName(bot.name, textOf(msg.content).replace(/^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '')).trim() === trimmed)
-      )
-      if (!alreadyPosted) {
-        await rt.lateRoomReply?.(sessionId, info, reply, { toolCount: turn.toolCount ?? 0, ...(turn.turn !== undefined ? { turn: turn.turn } : {}) })
-      }
-    }
-    await recoverTurnDeferred(sessionId, record, turn, events, bot.name)
-  }
-
-  // Matches both delegated Bot works (`work.to === botId`) and task/subagent child work
-  // nodes (`work.child !== undefined && work.from === botId`, cf. handoffs.js ownerBotOfWork).
-  const ownsWorkOrTask = (botId, workId) => {
-    if (workId === undefined) return false
-    if (rt.ownsWork(botId, workId)) return true
-    const works = rt.state?.works
-    const work = works != null && Object.hasOwn(works, workId) ? works[workId] : undefined
-    return work?.child !== undefined && work.from === botId
-  }
-
-  // Unified deferred-message recovery for turns reconciled or resumed after a restart.
-  // Recovers steered requests, group calls, replies for other works, ask_backs, answers,
-  // and group/task reports from the durable turn log — preserving attachments and enforcing
-  // work-state guards — unless already handed back, taken up, or answered.
-  const DEFERRED_ROLES = new Set(['request', 'stopped', 'room', 'reply', 'ask_back', 'answer', 'report', 'task-report'])
-  async function recoverTurnDeferred(sessionId, record, turn, events, name, { includeRequests = true } = {}) {
-    const bot = rt.botOf(record.botId)
-    if (bot === undefined || turn === undefined || !Array.isArray(turn.took) || turn.took.length === 0) return
-    const primaryWork = rt.workOf?.(record.trigger)
-    const seen = new Set([record.trigger?.exchangeId])
-    for (const source of turn.took) {
-      if (source?.kind !== SOURCE_KIND || source.silent === true) continue
-      if (!DEFERRED_ROLES.has(source.role)) continue
-      if (source.audience === 'user') continue
-      const exchangeId = source.exchangeId
-      if (typeof exchangeId !== 'string' || exchangeId === '' || seen.has(exchangeId)) continue
-      if (source.role === 'request' && primaryWork !== undefined && exchangeId === primaryWork) continue
-      seen.add(exchangeId)
-
-      if (source.role === 'request' || source.role === 'stopped' || source.role === 'room') {
-        if (!includeRequests) continue
-      }
-      if (source.role === 'room') {
-        if (!rt.groupOwners.has(sessionId)) continue
-        const targetRoom = rt.roomOf(source.roomId ?? record.roomId)
-        if (targetRoom === undefined || !targetRoom.members.includes(record.botId)) continue
-      } else if (source.role === 'request') {
-        if (!rt.ownsWork(record.botId, exchangeId)) continue
-        if (rt.closedWorkOf?.(exchangeId)?.status === 'cancelled') continue
-      } else if (source.role === 'ask_back') {
-        const refWork = source.askWork ?? source.work
-        if (refWork !== undefined && rt.workStateOf?.(refWork) !== 'need_input') continue
-      } else if (source.role === 'answer') {
-        if (source.work !== undefined && (source.work === primaryWork || rt.workStateOf?.(source.work) !== 'open')) continue
-      } else if (source.role === 'reply' || source.role === 'report' || source.role === 'task-report') {
-        if (source.work === undefined || source.work === primaryWork) continue
-        if (!ownsWorkOrTask(record.botId, source.work)) continue
-        if (rt.closedWorkOf?.(source.work)?.status === 'cancelled') continue
-      }
-
-      const rawSender = source.senderSessionId
-      const validBotSender = rawSender !== undefined && rt.botOf(rawSender) !== undefined ? rawSender : undefined
-      if ((source.role === 'request' || source.role === 'stopped' || source.role === 'ask_back' || source.role === 'answer') && validBotSender === undefined) {
-        continue
-      }
-      // Handed back after this turn ended (or after the steered message seq on a cut turn):
-      // already in the Session's log, so an earlier or later turn took it up.
-      const afterSeq = turn.end ?? turn.messageSeqs?.[exchangeId]
-      if (afterSeq !== undefined && events.some(event => event.seq !== undefined && event.seq > afterSeq
-        && event.type === 'user/message'
-        && (event.data?.source?.exchangeId === exchangeId
-          || event.data?.source?.joined?.some(item => item?.info?.exchangeId === exchangeId)))) {
-        activeKeptWorks?.add(exchangeId)
-        if (source.work !== undefined) activeKeptWorks?.add(source.work)
-        continue
-      }
-      if (rt.unreadOf?.(sessionId)?.some(args => args.exchangeId === exchangeId)) continue
-      // For a request, check whether the reply already went out in another run.
-      if (source.role === 'request') {
-        const asker = rt.workAsker(exchangeId)
-        if (asker !== undefined) {
-          const { back, where } = whereFor(asker)
-          const answered = await alreadyAnswered(record.botId, validBotSender, where, back, asker.senderRoomId, exchangeId)
-          if (answered.answered) {
-            rt.closeWork?.(exchangeId, name, answered.text || rt.answerText(exchangeId, '', name))
-            continue
-          }
-        }
-      }
-      const inbox = rt.readSessionInbox !== undefined
-        ? await rt.readSessionInbox(sessionId).catch(() => undefined)
-        : await rt.resolveAgent(sessionId).then(agent => ({ nextStep: agent?.inbox?.nextStep ?? [], nextTurn: agent?.inbox?.nextTurn ?? [] }), () => undefined)
-      const saved = turn.messages?.[exchangeId]
-      const content = Array.isArray(saved?.content) ? saved.content : []
-      const text = typeof saved?.text === 'string'
-        ? saved.text
-        : textOf(content).replace(/^\[(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '')
-      const images = content.filter(block => block?.type === 'image' && block.attachment !== undefined && !block.offloaded).map(block => block.attachment)
-      const files = content.filter(block => block?.type === 'file' && block.attachment !== undefined).map(block => block.attachment)
-      // Re-check synchronously after awaits so we never duplicate a live/queued/inbox delivery.
-      const liveEntry = rt.live?.get(sessionId)
-      const liveHeld = [
-        liveEntry?.info,
-        liveEntry?.pending,
-        liveEntry?.carry?.info,
-        ...(liveEntry?.joined ?? []).map(joined => joined?.info),
-        ...(liveEntry?.later ?? []).map(later => later?.info),
-        ...(liveEntry?.pending?.joined ?? []).map(joined => joined?.info),
-        ...(liveEntry?.carry?.joined ?? []).map(joined => joined?.info),
-        ...(liveEntry?.carry?.later ?? []).map(later => later?.info),
-      ]
-      const alreadyHandedBack = rt.unreadOf?.(sessionId)?.some(args => args.exchangeId === exchangeId) === true
-        || [...(inbox?.nextStep ?? []), ...(inbox?.nextTurn ?? [])]
-          .some(message => message?.source?.exchangeId === exchangeId
-            || message?.source?.joined?.some(item => item?.info?.exchangeId === exchangeId))
-        || liveHeld.some(item => item?.exchangeId === exchangeId)
-      const workStillValid = source.role === 'request'
-        ? (rt.ownsWork(record.botId, exchangeId) && rt.workAsker(exchangeId) !== undefined && rt.closedWorkOf?.(exchangeId)?.status !== 'cancelled')
-        : source.role === 'ask_back'
-          ? ((source.askWork ?? source.work) === undefined || rt.workStateOf?.(source.askWork ?? source.work) === 'need_input')
-          : source.role === 'answer'
-            ? (source.work === undefined || rt.workStateOf?.(source.work) === 'open')
-            : (source.role === 'reply' || source.role === 'report' || source.role === 'task-report')
-              ? (ownsWorkOrTask(record.botId, source.work) && rt.closedWorkOf?.(source.work)?.status !== 'cancelled')
-              : true
-      if (alreadyHandedBack || !workStillValid) continue
-      try {
-        await rt.deliver({
-          ...(validBotSender !== undefined ? { fromId: validBotSender } : {}),
-          ...(source.senderName ? { fromName: source.senderName } : {}),
-          toId: record.botId,
-          sessionId,
-          text,
-          role: source.role,
-          exchangeId,
-          deferred: true,
-          ...(source.replyTo ? { replyTo: source.replyTo } : {}),
-          ...(source.work ? { work: source.work } : {}),
-          ...(source.askWork ? { askWork: source.askWork } : {}),
-          ...(source.workRef ? { workRef: source.workRef } : {}),
-          ...(source.taskId ? { taskId: source.taskId } : {}),
-          ...(source.imOrigin ? { imOrigin: source.imOrigin } : {}),
-          ...(source.senderPart ? { fromPart: source.senderPart } : {}),
-          ...(source.senderRoomId ? { fromRoomId: source.senderRoomId } : {}),
-          ...(source.roomId ? { roomId: source.roomId } : {}),
-          ...(source.askedBy ? { askedBy: source.askedBy } : {}),
-          ...(source.role === 'room' ? { note: 'you read this call during your last task; answer it now' } : {}),
-          ...(images.length > 0 ? { images } : {}),
-          ...(files.length > 0 ? { files } : {}),
-        })
-      } catch (error) {
-        rt.warn('ds-bot: handing a deferred %s back to %s failed: %s', source.role, name, error)
-      }
-    }
-  }
-
-  // Checks whether the work or reply-expecting trigger a stale inflight turn names has
-  // already been answered in the pair ledger or the asker's session log. For a
-  // continuation turn (`role: 'reply' | 'report' | 'resume'`), the owed answer is the
-  // upstream work and its asker, never the child reply that triggered the turn.
-  async function settleDeliveredTrigger(record, trigger) {
-    const workId = rt.workOf(trigger)
-    if (workId !== undefined) {
-      const owns = rt.ownsWork(record.botId, workId)
-      const asker = owns ? rt.workAsker(workId) : undefined
-      const sender = asker?.senderSessionId
-        ?? (trigger.role === 'request' && trigger.audience !== 'user' ? trigger.senderSessionId : undefined)
-      const name = rt.botOf(record.botId)?.name ?? 'The other Bot'
-      if (owns && asker !== undefined && sender !== undefined && rt.botOf(sender) !== undefined) {
-        const { back, where } = whereFor(asker)
-        const answered = await alreadyAnswered(record.botId, sender, where, back, asker.senderRoomId, workId)
-        if (answered.answered) {
-          rt.closeWork?.(workId, name, answered.text || rt.answerText(workId, '', name))
-          return true
-        }
-        return false
-      }
-      const delivered = await deliveredAnswer(record.botId, sender, workId)
-      if (delivered.answered) {
-        if (owns) rt.closeWork?.(workId, name, delivered.text || rt.answerText(workId, '', name))
-        return true
-      }
+    } catch {
       return false
     }
-    if (trigger.role === 'stopped' && trigger.exchangeId !== undefined && trigger.senderSessionId !== undefined) {
-      return rt.wasReplyDelivered?.(record.botId, trigger.senderSessionId, trigger.exchangeId) === true
-    }
-    return false
+    return true
   }
 
-  async function settleEnded(sessionId, record, ended, events) {
-    if (record.roomId !== undefined) {
-      await reconcileEndedGroupTurn(sessionId, record, ended, events).catch(error => rt.warn('ds-bot: settling the group turn of %s failed: %s', sessionId, error))
+  // Fixed-point classification of every empty shell in the active work set. Candidates
+  // are the base-empty works; a candidate is promoted back to REAL while any of these
+  // holds: its non-foreground parent is real (a delegation stage), a non-foreground
+  // caller waiting on it is real, its own call wait targets a real child, or one of its
+  // open child calls reaches a real child. Shells chained only to other shells stay
+  // candidates and collapse together bottom-up.
+  const collectEmptyShells = (coordDb) => {
+    // Chain classification is a global fixed point, so it must see EVERY live work: a
+    // truncated window treats a real child beyond the cutoff as nonexistent and drops
+    // the live delegation stage above it. `limit: null` loads all non-terminal rows.
+    const works = coordDb.listWorks({ activeOnly: true, limit: null })
+    const byId = new Map(works.map(work => [work.workId, work]))
+    const candidates = new Set()
+    for (const work of works) {
+      try {
+        if (baseShellEvidence(coordDb, work)) candidates.add(work.workId)
+      } catch { /* a work the check cannot read is never a shell */ }
+    }
+    const real = workId => {
+      if (workId === undefined || workId === null || workId === '') return false
+      // A terminal or unknown work protects nothing: the chain over it is already closed.
+      // Everything else live that is not itself a bare candidate counts as real — including
+      // the migration's v1 delegation rows, whose `waiting` state IS their content: the
+      // chain tie always breaks toward keeping a live delegation, never toward collapsing
+      // one into silence.
+      return byId.has(workId) && !candidates.has(workId)
+    }
+    let moved = true
+    while (moved) {
+      moved = false
+      for (const workId of [...candidates]) {
+        const work = byId.get(workId)
+        if (work === undefined) { candidates.delete(workId); continue }
+        let protective = false
+        try {
+          // A work interrupted in any way is evidence of life down-chain: a candidate
+          // waiting on it is watching real bytes move, so it is never bare bookkeeping.
+          const liveChild = targetId => {
+            if (targetId === undefined || targetId === null) return false
+            const target = byId.get(targetId)
+            if (target === undefined) return false
+            if (!candidates.has(targetId)) return true
+            // A candidate child counts as life only while it is genuinely in flight:
+            // `running` means bytes are moving right now. An evidence-less `queued`
+            // candidate is NOT in flight — a real queued delegation carries its initial
+            // request in the inbox, so a queued candidate is by construction a contentless
+            // shell whose turn would be a ghost, and counting it as life would keep the
+            // whole chain of empty shells alive and let the scheduler claim it.
+            return target.status === 'running'
+          }
+          // A non-foreground delegation parent that is itself real.
+          if (typeof work.parentWorkId === 'string' && work.parentWorkId !== '' && !work.parentWorkId.startsWith('fg:') && real(work.parentWorkId)) {
+            protective = true
+          }
+          if (!protective) {
+            // Every edge is loaded unbounded: a real caller or child hiding beyond an
+            // arbitrary row cutoff must never make a live delegation look bare.
+            for (const call of coordDb.listCalls({ childWorkId: workId, status: 'open', limit: null })) {
+              const caller = byId.get(call.parentWorkId) ?? coordDb.getWork(call.parentWorkId)
+              if (caller !== undefined && caller.kind !== 'foreground' && real(caller.workId)) { protective = true; break }
+            }
+          }
+          // Own call waits or child calls reaching live works are genuine delegations.
+          if (!protective) {
+            for (const wait of coordDb.listWaits({ workId, kind: 'call', status: 'open', limit: null })) {
+              if (liveChild(wait.targetWorkId)) { protective = true; break }
+            }
+          }
+          if (!protective) {
+            for (const call of coordDb.listCalls({ parentWorkId: workId, status: 'open', limit: null })) {
+              if (liveChild(call.childWorkId)) { protective = true; break }
+            }
+          }
+        } catch {
+          protective = true
+        }
+        if (protective) {
+          candidates.delete(workId)
+          moved = true
+        }
+      }
+    }
+    return candidates
+  }
+
+  // Repair one caller a dropped shell hung under: the silent settle closes the caller's
+  // call wait without waking anyone, so a caller left in `waiting` with nothing left to
+  // wait for is un-starved here — requeued when real content (e.g. a sibling child that
+  // finished) already landed unread in its inbox, requeued so it can finish and report
+  // upstream when it is itself a delegation, or yielded back to `idle` when a foreground
+  // work truly has nothing pending. A foreground work must never ghost-dispatch over a
+  // shell that carried nothing, and nothing may sit in `waiting` with zero open waits.
+  // The repair must NEVER swallow its own failure: `dropEmptyShell` runs the settle and
+  // this repair in ONE SQLite transaction, so a repair error must propagate and roll the
+  // whole drop back atomically. Swallowing it once committed the child as `stopped` while
+  // its caller stayed `waiting` with zero open waits — a silent permanent deadlock.
+  const unstarveCaller = (coordDb, workId) => {
+    coordDb.unstarveWaitingWork(workId, { reason: 'empty_shell_dropped' })
+  }
+
+  // Silently retire one empty shell: the call closes without waking or notifying anyone,
+  // exactly as if the never-received exchange had never been tracked. The settle, the
+  // caller reads and the un-starving of every affected caller commit in ONE SQLite
+  // transaction: a crash between two separate commits once left a caller in `waiting`
+  // with zero open required waits and nothing ever requeued it. Whatever still slipped
+  // past a crash before this fix existed is healed by the startup invariant sweep.
+  const dropEmptyShell = (coordDb, work) => {
+    try {
+      return coordDb.transaction(() => {
+        // The callers are read BEFORE the settle closes the calls and their waits.
+        const callerIds = new Set(coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: null }).map(call => call.parentWorkId).filter(Boolean))
+        const res = coordDb.settleWork({
+          workId: work.workId,
+          outcome: 'stopped',
+          force: true,
+          notifyParents: false,
+          summary: '',
+          error: { code: 'coordination/empty_shell', message: 'Empty work shell dropped silently on restart' },
+        })
+        const droppedNow = res?.settled === true
+        if (droppedNow) {
+          for (const callerId of callerIds) unstarveCaller(coordDb, callerId)
+        }
+        return droppedNow
+      })
+    } catch (error) {
+      rt.warn?.('ds-bot: dropping empty work shell %s failed: %s', work.workId, error?.message ?? error)
+      return false
+    }
+  }
+
+  // Replay one undelivered legacy reply the ledger holds for a migrated delegation: the
+  // v1 writer crashed after writing the reply bytes but before delivering them, so on
+  // restart the child work is still `waiting` on nothing, its call is open and the
+  // caller's inbox is empty — and no new turn-end will ever fire the late-answer path.
+  // Settling the child as done with the reply text is the coordDb-native delivery: the
+  // call closes atomically, the reply lands in the caller's inbox as its result and the
+  // caller is requeued to consume it. The ledger then gets its `delivered` mark so the
+  // replay never repeats and the pair view agrees with what the caller actually saw.
+  const replayUndeliveredLegacyReplies = async (coordDb) => {
+    let replayed = 0
+    if (typeof rt.undeliveredReplyOf !== 'function') return 0
+    // The scan covers every migrated work, including terminal ones: a host that settled
+    // the delegation in SQLite and THEN crashed before `markReplyDelivered` wrote its
+    // ledger confirmation leaves the reply unconfirmed forever, since the active-only
+    // scan never looks at already-done works again. Such entries are reconciled here —
+    // the delegation can never produce or re-send anything anymore, so the ledger gets
+    // its missing delivered mark instead of disagreeing with reality on every boot.
+    for (const work of coordDb.listWorks({ limit: null })) {
+      if (work.meta?.migratedFrom !== 'state.works') continue
+      const legacyId = work.meta?.legacyWorkId
+      if (typeof legacyId !== 'string' || legacyId === '') continue
+      const isTerminal = id => ['done', 'failed', 'stopped'].includes(coordDb.getWork(id)?.status)
+      if (isTerminal(work.workId)) {
+        // Only a `done` work can have delivered a legacy reply; cancelled (`stopped`) or
+        // `failed` delegations must never falsely mark an unsent reply as delivered.
+        if (work.status !== 'done') continue
+        let record
+        try {
+          record = rt.undeliveredReplyOf(work.botId, undefined, legacyId)
+        } catch (error) {
+          rt.warn?.('ds-bot: reading unconfirmed reply for %s failed: %s', work.workId, error?.message ?? error)
+          continue
+        }
+        if (record === undefined) continue
+        const expectedText = typeof record.text === 'string' ? record.text : ''
+        // Require positive evidence that THIS exact reply actually landed in the caller's
+        // inbox (`kind === 'result'`, `outcome === 'done'`, matching call & text) before
+        // reconciling the missing ledger `delivered` mark.
+        const matchingCalls = coordDb.listCalls({ childWorkId: work.workId, limit: null })
+          .filter(call => call.status === 'done' && (record.to === undefined || call.callerBotId === record.to))
+        const deliveredInInbox = matchingCalls.some((call) => {
+          const rows = coordDb.listInbox(call.parentWorkId, { limit: null })
+          return rows.some(msg => msg.kind === 'result'
+            && msg.callId === call.callId
+            && msg.payload?.outcome === 'done'
+            && (msg.bodyPreview ?? '') === expectedText)
+        })
+        if (!deliveredInInbox) continue
+        try {
+          await rt.markReplyDelivered?.(record.from, record.to, legacyId)
+        } catch (error) {
+          rt.warn?.('ds-bot: reconciling delivered mark of %s failed: %s', work.workId, error?.message ?? error)
+        }
+        continue
+      }
+      let replyRecord
+      try {
+        const caller = coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: null })[0]?.callerBotId
+        replyRecord = rt.undeliveredReplyOf(work.botId, typeof caller === 'string' && caller !== '' ? caller : undefined, legacyId)
+      } catch (error) {
+        rt.warn?.('ds-bot: reading undelivered reply for %s failed: %s', work.workId, error?.message ?? error)
+        continue
+      }
+      if (replyRecord === undefined) continue
+      const text = typeof replyRecord.text === 'string' ? replyRecord.text : ''
+      // A legacy long reply carries its full text as an attachment: the ledger `text` is
+      // only a preview telling the caller to read the file, so dropping `files` here would
+      // deliver a truncated preview as if it were the whole answer. The attachment refs
+      // ride the result's payload into the caller's dispatch exactly as they do on the
+      // live delivery path.
+      const files = Array.isArray(replyRecord.files) ? replyRecord.files : []
+      const resultMeta = files.length > 0
+        ? { files, ...(typeof replyRecord.length === 'number' ? { length: replyRecord.length } : {}) }
+        : undefined
+      let settled = false
+      try {
+        // `closeWork` resolves the legacy id to the migrated coordDb work, keeps a long
+        // reply whole in its result file and settles as done with parents notified — the
+        // caller wakes through the normal required-wait path instead of hanging forever.
+        // Whether it fired is read from the work itself, never from its return value (a
+        // parentless work settles just the same while returning undefined).
+        rt.closeWork?.(legacyId, rt.botOf?.(work.botId)?.name ?? 'The other Bot', text,
+          resultMeta === undefined ? {} : { resultMeta })
+        settled = isTerminal(work.workId)
+        if (!settled) {
+          const res = coordDb.settleWork({
+            workId: work.workId,
+            outcome: 'done',
+            force: true,
+            summary: text,
+            ...(resultMeta === undefined ? {} : { resultMeta }),
+          })
+          settled = res?.settled === true
+        }
+      } catch (error) {
+        rt.warn?.('ds-bot: replaying undelivered reply of %s failed: %s', work.workId, error?.message ?? error)
+        continue
+      }
+      if (!settled) continue
+      try {
+        await rt.markReplyDelivered?.(replyRecord.from, replyRecord.to, legacyId)
+      } catch (error) {
+        rt.warn?.('ds-bot: marking replayed reply of %s delivered failed: %s', work.workId, error?.message ?? error)
+      }
+      replayed += 1
+    }
+    return replayed
+  }
+
+  // Drops every shell the fixed point found, bottom-up (deepest nesting first) so each
+  // caller is un-starved exactly once and no parent is requeued for a child that is
+  // itself about to be dropped. One pass suffices: the fixed point already accounted for
+  // every layer, and the un-starving step never creates new shells — it either idles a
+  // foreground work or requeues a real one so its result can finish upstream.
+  const sweepEmptyWorkShells = (coordDb) => {
+    const shells = collectEmptyShells(coordDb)
+    if (shells.size === 0) return 0
+    const depthOf = (workId) => {
+      let depth = 0
+      let current = coordDb.getWork(workId)
+      const seen = new Set()
+      while (current?.parentWorkId && shells.has(current.parentWorkId) && !seen.has(current.workId)) {
+        seen.add(current.workId)
+        depth += 1
+        current = coordDb.getWork(current.parentWorkId)
+      }
+      return depth
+    }
+    const ordered = [...shells]
+      .map(workId => coordDb.getWork(workId))
+      .filter(work => work !== undefined)
+      .sort((a, b) => depthOf(b.workId) - depthOf(a.workId))
+    let dropped = 0
+    for (const work of ordered) {
+      if (dropEmptyShell(coordDb, work)) dropped += 1
+    }
+    return dropped
+  }
+
+  function migrateLegacyToCoordDb() {
+    if (migratedLegacy || disposed) return false
+    if (rt.readOnly?.() !== undefined) return false
+    const coordDb = rt.coordDb
+    if (!coordDb || coordDb.readonly || coordDb.isClosed()) return false
+
+    const inflight = existsSync(inflightPath) ? readJsonSafe(inflightPath) : undefined
+    const hasLegacyState = Object.keys(rt.state?.bots ?? {}).length > 0
+      || Object.keys(rt.state?.works ?? {}).length > 0
+      || Object.keys(rt.state?.roomBatches ?? {}).length > 0
+      || Object.keys(rt.state?.roomReports ?? {}).length > 0
+
+    if (!hasLegacyState && !inflight) {
+      migratedLegacy = true
+      return false
+    }
+
+    // Legacy `api-runs.json` is migrated exclusively by `api/runs.js:migrateLegacyApiRuns()`
+    // during `rt.reconcileApiRuns()` so full `idempotency`, `output`, `error`, `taskId`,
+    // and `group` target fields are preserved without stub rows shadowing them.
+    coordDb.importLegacyState({
+      state: rt.state,
+      inflight,
+      hasDeliveredReply: (from, to, id) => rt.deliveredReplyOf?.(from, to, id) !== undefined,
+    })
+
+    if (existsSync(inflightPath)) {
+      try {
+        renameSync(inflightPath, `${inflightPath}.migrated`)
+      } catch (error) {
+        rt.warn?.('ds-bot: backing up migrated inflight.json failed: %s', error?.message ?? error)
+      }
+    }
+    migratedLegacy = true
+    return true
+  }
+
+  // The composer sends through DSH directly, so it has no delivery key in SQLite.
+  // Keep only a Session/turn pointer, and verify the original input in DSH after a crash.
+  const pendingForegroundInputs = new Set()
+  rt.ctx?.on?.('session/event', (session, event) => {
+    if (disposed || typeof rt.ctx.sessionController?.page !== 'function' || rt.readOnly?.() !== undefined) return
+    const sessionId = session?.id
+    const starting = event.type === 'turn/start' && pendingForegroundInputs.delete(sessionId)
+    const opened = event.type === 'user/message' && isForegroundInput(event.data?.source)
+    const ended = event.type === 'turn/end' && !shutdownReason(event.data?.reason)
+    if (!starting && !opened && !ended) return
+    const botId = rt.chatOwners?.get(sessionId)
+    if (botId === undefined || rt.chatOf?.(botId) !== sessionId) return
+    const turn = event.data?.turn ?? (ended ? rt.latestTurnOf?.(sessionId) : rt.live?.get(sessionId)?.turn)
+    if (!Number.isInteger(turn)) {
+      if (opened) pendingForegroundInputs.add(sessionId)
       return
     }
-    const task = rt.taskOwners?.has(sessionId)
-    if (!task || isTerminalReason(ended.reason)) {
-      await reconcileEnded(sessionId, record, ended, events).catch(error => rt.warn('ds-bot: settling the work of %s failed: %s', sessionId, error))
-    }
-    if (task) {
-      await rt.reconcileEndedTask?.(sessionId, ended).catch(error => rt.warn('ds-bot: settling task %s failed: %s', sessionId, error))
-    }
-  }
-
-  let activeKeptWorks
-
-  const NON_WAKING_INBOX_KINDS = new Set([
-    'working-directory', 'runtime-context', 'time-context', 'ds-bot-time-context',
-    'bot-memory', 'skill-catalog', 'compact-checkpoint',
-  ])
-  const isWakingNextStepMsg = (msg) => {
-    const source = msg?.source
-    if (source === undefined || source === null) return true
-    if (source.silent === true || source.form === 'snapshot') return false
-    if (source.kind === SOURCE_KIND && ['note', 'cancelled', 'stopped', 'task-handoff'].includes(source.role)) return false
-    return !NON_WAKING_INBOX_KINDS.has(source.kind)
-  }
-  const sourceMatchesWork = (source, workId) => source !== null && source !== undefined && (
-    source.exchangeId === workId
-    || source.work === workId
-    || source.askWork === workId
-    || source.replyTo === workId
-    || (Array.isArray(source.joined) && source.joined.some(item => item?.info?.exchangeId === workId || item?.info?.work === workId || item?.info?.replyTo === workId))
-  )
-  const liveHeldMatchesWork = (entry, workId) => {
-    if (entry === undefined) return false
-    const held = [
-      entry.info,
-      entry.pending,
-      entry.carry?.info,
-      ...(entry.joined ?? []).map(item => item?.info),
-      ...(entry.later ?? []).map(item => item?.info),
-      ...(entry.pending?.joined ?? []).map(item => item?.info),
-      ...(entry.carry?.joined ?? []).map(item => item?.info),
-      ...(entry.carry?.later ?? []).map(item => item?.info),
-    ]
-    return held.some(info => sourceMatchesWork(info, workId))
-  }
-
-  // Startup reconciliation for genuinely abandoned open leaf works left behind when a
-  // host crashed or restarted with empty or stale inflight.json. Strictly skips paused,
-  // need_input, non-leaf, synthetic child/room, active-task, in-flight, switching, card,
-  // or inbox-queued works. Recovers already-delivered replies from the pair ledger first,
-  // otherwise settles visibly back to the caller/parent so upstream trees unblock.
-  const MAX_ORPHAN_PASSES = 16
-  async function reconcileOrphanWorks(keptWorks = new Set()) {
-    if (stopped || rt.readOnly?.() !== undefined) return 0
-    const wokenWorks = new Set()
-    let totalSettled = 0
-
-    const resolveTargetSession = (targetBot, work) => {
-      if (work.toSession !== undefined) {
-        return threadCurrentOfPart(targetBot, work.toSession)
-          ?? (rt.isBotSession?.(work.toSession) ? work.toSession : rt.chatOf(targetBot.id))
-      }
-      return rt.chatOf(targetBot.id)
-    }
-
-    const collectProtectedSets = () => {
-      const activeTaskWorks = new Set()
-      const activeTaskIds = new Set()
-      for (const bot of Object.values(rt.state?.bots ?? {})) {
-        for (const task of bot?.tasks ?? []) {
-          if (!isActiveTask(task)) continue
-          activeTaskIds.add(task.id)
-          if (task.exchangeId) activeTaskWorks.add(task.exchangeId)
-          if (task.workId) activeTaskWorks.add(task.workId)
-        }
-      }
-      const roomTrackedWorks = new Set()
-      for (const report of Object.values(rt.state?.roomReports ?? {})) {
-        if (report?.id) roomTrackedWorks.add(report.id)
-        if (report?.sub) roomTrackedWorks.add(report.sub)
-        if (report?.parentWork) roomTrackedWorks.add(report.parentWork)
-      }
-      for (const batch of Object.values(rt.state?.roomBatches ?? {})) {
-        if (batch?.workId) roomTrackedWorks.add(batch.workId)
-        if (batch?.exchangeId) roomTrackedWorks.add(batch.exchangeId)
-      }
-      const inflightWorks = new Set()
-      for (const record of Object.values(turns)) {
-        const trigger = record?.trigger
-        const tracked = trigger === undefined ? undefined : rt.workOf?.(trigger)
-        if (tracked) inflightWorks.add(tracked)
-        if (trigger?.exchangeId) inflightWorks.add(trigger.exchangeId)
-        if (trigger?.work) inflightWorks.add(trigger.work)
-        if (trigger?.askWork) inflightWorks.add(trigger.askWork)
-      }
-      for (const list of Object.values(queued)) {
-        if (!Array.isArray(list)) continue
-        for (const item of list) {
-          const args = item?.args
-          if (args?.exchangeId) inflightWorks.add(args.exchangeId)
-          if (args?.work) inflightWorks.add(args.work)
-          if (args?.askWork) inflightWorks.add(args.askWork)
-        }
-      }
-      return { activeTaskWorks, activeTaskIds, roomTrackedWorks, inflightWorks }
-    }
-
-    const checkSyncActivity = (targetBot, work, workId) => {
-      const primarySid = resolveTargetSession(targetBot, work)
-      // `parts.js` keys `state.switching[oldSid] = { botId }` and `switchJobs()` by the
-      // earlier segment moved into `segments` after `pushThreadPart`, so check Bot-level
-      // non-room switches as well as all known session ids (including `work.toSession`).
-      if (Object.values(rt.state?.switching ?? {}).some(entry => entry?.botId === targetBot.id && entry.roomId === undefined)) return { active: true }
-      if ([...(rt.switchJobs?.() ?? [])].some(job => job?.botId === targetBot.id && job.roomId === undefined)) return { active: true }
-      const allSids = [...new Set([primarySid, work.toSession, rt.chatOf(targetBot.id), ...ownChatSessions(targetBot)].filter(Boolean))]
-      for (const sid of allSids) {
-        if (rt.state?.switching?.[sid] !== undefined || rt.isSwitchingPart?.(sid) === true) return { active: true }
-        if ((rt.unreadOf?.(sid) ?? []).some(args => args?.exchangeId === workId || args?.work === workId || args?.askWork === workId)) return { active: true }
-        const liveEntry = rt.live?.get(sid)
-        if (liveEntry?.turn !== undefined) {
-          if (liveHeldMatchesWork(liveEntry, workId)) return { active: true }
-          if (sid === primarySid && liveEntry.info === undefined) return { active: true }
-        }
-      }
-      const inspectSids = [...new Set([primarySid, rt.chatOf(targetBot.id)].filter(Boolean))]
-      for (const sid of inspectSids) {
-        if (rt.waitsForApproval?.(sid) === true) return { active: true }
-        if (rt.state?.questions?.[sid] !== undefined || rt.state?.views?.[sid] !== undefined) return { active: true }
-        if ((rt.runningJobs?.(sid)?.length ?? 0) > 0) return { active: true }
-        if (rt.hasSubagents?.(sid) === true) return { active: true }
-      }
-      return { active: false, primarySid, inspectSids }
-    }
-
-    for (let pass = 0; pass < MAX_ORPHAN_PASSES; pass += 1) {
-      if (stopped || rt.readOnly?.() !== undefined) break
-      const works = rt.state?.works
-      if (works === null || typeof works !== 'object') break
-      const entries = Object.entries(works)
-      if (entries.length === 0) break
-      let settledInPass = 0
-
-      for (const [workId, work] of entries) {
-        if (stopped || rt.readOnly?.() !== undefined) return totalSettled
-        if (!work || !Object.hasOwn(works, workId)) continue
-        if (keptWorks.has(workId) || wokenWorks.has(workId)) continue
-        if ((work.state ?? 'open') !== 'open') continue
-        if ((work.open?.length ?? 0) !== 0) continue
-        if (work.child !== undefined || work.room !== undefined) continue
-        if (typeof work.to !== 'string' || work.to === '') continue
-        const targetBot = rt.botOf(work.to)
-        if (targetBot === undefined) continue
-
-        const initial = collectProtectedSets()
-        if (initial.activeTaskWorks.has(workId) || (work.toTaskId !== undefined && initial.activeTaskIds.has(work.toTaskId))) continue
-        if (initial.roomTrackedWorks.has(workId) || initial.inflightWorks.has(workId)) continue
-
-        const syncCheck = checkSyncActivity(targetBot, work, workId)
-        if (syncCheck.active) continue
-
-        let blockedByAgent = false
-        for (const sid of syncCheck.inspectSids) {
-          let inbox
-          try {
-            inbox = rt.readSessionInbox !== undefined
-              ? await rt.readSessionInbox(sid)
-              : await rt.resolveAgent(sid).then(agent => (agent === undefined ? undefined : {
-                  status: agent.status,
-                  inboxPresent: true,
-                  nextStep: agent.inbox?.nextStep ?? [],
-                  nextTurn: agent.inbox?.nextTurn ?? [],
-                }))
-          } catch (error) {
-            if (error?.code === 'plugin/disposed') return totalSettled
-            blockedByAgent = true
-            break
-          }
-          if (inbox === undefined || inbox.inboxPresent === false) {
-            blockedByAgent = true
-            break
-          }
-          if (inbox.status === 'running') {
-            const liveEntry = rt.live?.get(sid)
-            if (liveEntry?.turn === undefined || liveEntry.info === undefined || liveHeldMatchesWork(liveEntry, workId)) {
-              blockedByAgent = true
-              break
-            }
-          }
-          const hasMatchingInbox = (inbox.nextTurn ?? []).some(msg => sourceMatchesWork(msg?.source, workId))
-            || (inbox.nextStep ?? []).some(msg => isWakingNextStepMsg(msg) && sourceMatchesWork(msg?.source, workId))
-          if (hasMatchingInbox) {
-            blockedByAgent = true
-            break
-          }
-        }
-        if (blockedByAgent) continue
-
-        const delivered = await deliveredAnswer(work.to, work.from, workId)
-
-        // Re-verify synchronously after awaits in case a live turn, delivery, or closure arrived.
-        if (stopped || rt.readOnly?.() !== undefined) return totalSettled
-        const current = Object.hasOwn(works, workId) ? works[workId] : undefined
-        if (current === undefined || (current.state ?? 'open') !== 'open' || (current.open?.length ?? 0) !== 0) continue
-        if (keptWorks.has(workId) || wokenWorks.has(workId)) continue
-        const recheck = collectProtectedSets()
-        if (recheck.activeTaskWorks.has(workId) || (current.toTaskId !== undefined && recheck.activeTaskIds.has(current.toTaskId))) continue
-        if (recheck.roomTrackedWorks.has(workId) || recheck.inflightWorks.has(workId)) continue
-        if (checkSyncActivity(targetBot, current, workId).active) continue
-
-        if (delivered.answered) {
-          const targetName = targetBot.name ?? current.name ?? 'The other Bot'
-          const replyText = delivered.text || rt.answerText(workId, '', targetName)
-          const parentId = current.parent
-          const parent = parentId !== undefined && Object.hasOwn(works, parentId) ? works[parentId] : undefined
-          rt.closeWork?.(workId, targetName, replyText)
-          settledInPass += 1
-          totalSettled += 1
-          if (parent !== undefined && parent.open.includes(workId)) {
-            const parentBotId = parent.to ?? (parent.child !== undefined ? parent.from : undefined)
-            const parentBot = parentBotId === undefined ? undefined : rt.botOf(parentBotId)
-            const parentAlreadyAnswered = parentBot !== undefined && parent.to !== undefined
-              && (await deliveredAnswer(parent.to, parent.from, parentId)).answered === true
-            if (parentAlreadyAnswered || parentBot === undefined) {
-              rt.takenWork?.(parentId, workId)
-            } else {
-              const backRoom = rt.roomOf(current.fromRoom)?.sessions?.[parentBotId]
-              const parentSid = backRoom
-                ?? (current.fromPart === undefined ? undefined : threadCurrentOfPart(parentBot, current.fromPart))
-                ?? (parent.toSession === undefined ? undefined : threadCurrentOfPart(parentBot, parent.toSession))
-                ?? rt.chatOf(parentBotId)
-              const parentInbox = parentSid === undefined
-                ? undefined
-                : (rt.readSessionInbox !== undefined
-                    ? await rt.readSessionInbox(parentSid).catch(() => undefined)
-                    : await rt.resolveAgent(parentSid).then(agent => ({ nextStep: agent?.inbox?.nextStep ?? [], nextTurn: agent?.inbox?.nextTurn ?? [] }), () => undefined))
-              const replyAlreadyQueued = (rt.unreadOf?.(parentSid) ?? []).some(args => args?.replyTo === workId)
-                || (parentInbox?.nextTurn ?? []).some(msg => msg?.source?.replyTo === workId)
-                || (parentInbox?.nextStep ?? []).some(msg => isWakingNextStepMsg(msg) && msg?.source?.replyTo === workId)
-                || liveHeldMatchesWork(rt.live?.get(parentSid), workId)
-              wokenWorks.add(parentId)
-              if (!replyAlreadyQueued) {
-                const long = replyText.length > MESSAGE_INLINE_MAX
-                  ? await rt.attachLong?.(replyText, `Answer from ${targetName}.txt`).catch(() => undefined)
-                  : undefined
-                await rt.deliver({
-                  fromId: current.to,
-                  fromName: targetName,
-                  toId: parentBotId,
-                  ...(parentSid ? { sessionId: parentSid } : {}),
-                  text: long?.text ?? replyText,
-                  ...(long?.length === undefined ? {} : { files: long.files, length: long.length }),
-                  role: 'reply',
-                  replyTo: workId,
-                  work: parentId,
-                  ...(current.ref ? { workRef: current.ref } : {}),
-                  recordExchange: false,
-                  exchangeId: randomUUID(),
-                }).catch((error) => {
-                  rt.takenWork?.(parentId, workId)
-                  rt.answerMissed?.(workId)
-                  rt.warn('ds-bot: waking parent work %s with recovered reply failed: %s', parentId, error)
-                })
-              }
-            }
-          } else if (parentId === undefined && current.fromPart !== undefined) {
-            // Top-level work initiated by an active waiting_work background task:
-            // deliver the recovered reply to the task session so it wakes instead of hanging.
-            const callerBot = current.from === undefined ? undefined : rt.botOf(current.from)
-            const taskThread = callerBot === undefined ? undefined : threadOfPart(callerBot, current.fromPart)
-            const task = taskThread?.thread === 'task' ? callerBot.tasks?.[taskThread.index] : undefined
-            if (task !== undefined && isActiveTask(task)) {
-              const taskSid = threadCurrentOfPart(callerBot, current.fromPart) ?? task.sessionId
-              const taskInbox = taskSid === undefined
-                ? undefined
-                : (rt.readSessionInbox !== undefined
-                    ? await rt.readSessionInbox(taskSid).catch(() => undefined)
-                    : await rt.resolveAgent(taskSid).then(agent => ({ nextStep: agent?.inbox?.nextStep ?? [], nextTurn: agent?.inbox?.nextTurn ?? [] }), () => undefined))
-              const replyAlreadyQueued = (rt.unreadOf?.(taskSid) ?? []).some(args => args?.replyTo === workId)
-                || (taskInbox?.nextTurn ?? []).some(msg => msg?.source?.replyTo === workId)
-                || (taskInbox?.nextStep ?? []).some(msg => isWakingNextStepMsg(msg) && msg?.source?.replyTo === workId)
-                || liveHeldMatchesWork(rt.live?.get(taskSid), workId)
-              if (!replyAlreadyQueued) {
-                const long = replyText.length > MESSAGE_INLINE_MAX
-                  ? await rt.attachLong?.(replyText, `Answer from ${targetName}.txt`).catch(() => undefined)
-                  : undefined
-                await rt.deliver({
-                  fromId: current.to,
-                  fromName: targetName,
-                  toId: callerBot.id,
-                  ...(taskSid ? { sessionId: taskSid } : {}),
-                  text: long?.text ?? replyText,
-                  ...(long?.length === undefined ? {} : { files: long.files, length: long.length }),
-                  role: 'reply',
-                  replyTo: workId,
-                  ...(current.ref ? { workRef: current.ref } : {}),
-                  recordExchange: false,
-                  exchangeId: randomUUID(),
-                }).catch(error => rt.warn('ds-bot: waking background task %s with recovered reply failed: %s', task.id, error))
-              }
-            }
-          }
-          continue
-        }
-
-        const parentId = current.parent
-        const abandoned = rt.abandonWork?.(workId, 'restart') === true
-        if (abandoned) {
-          settledInPass += 1
-          totalSettled += 1
-          if (parentId !== undefined) {
-            const parent = Object.hasOwn(works, parentId) ? works[parentId] : undefined
-            const parentBotId = parent?.to ?? (parent?.child !== undefined ? parent.from : undefined)
-            if (parentBotId !== undefined && rt.botOf(parentBotId) !== undefined) wokenWorks.add(parentId)
-          }
-        } else if (Object.hasOwn(works, workId)) {
-          rt.dropWork?.(workId)
-          settledInPass += 1
-          totalSettled += 1
-        }
-      }
-      if (settledInPass === 0) break
-    }
-    return totalSettled
-  }
-  rt.reconcileOrphanWorks = reconcileOrphanWorks
-
-  async function resumeAll() {
-    await rt.load()
-    if (rt.readOnly() !== undefined) return
-    const keptWorks = new Set()
-    activeKeptWorks = keptWorks
     try {
-      const { turns: noted, queued: dropped, silent: droppedSilent } = interrupted
-      interrupted = { turns: {}, queued: {}, silent: {} }
-      // What the last run still had on the way is noted again first, under the
-      // Session it would go to now: nothing is cleared before it is handed over.
-      // A Bot that is gone takes its notes with it; what a turn already read here
-      // is done with.
-      const pending = queued
-      queued = {}
-      for (const [oldId, list] of Object.entries(pending)) {
-        if (!Array.isArray(list)) continue
-        for (const item of list) {
-          if (item?.args?.exchangeId === undefined || taken?.has(item.args.exchangeId) === true || rt.botOf(item.args.toId) === undefined) continue
-          const key = sessionFor(oldId, item.args) ?? oldId
-          queued = { ...queued, [key]: [...(queued[key] ?? []), item] }
-        }
+      const db = ended ? rt.existingCoordDb?.() : rt.coordDb
+      if (!db || db.readonly || db.isClosed()) return
+      if (!ended && !db.getForegroundWork(botId)) {
+        const bot = rt.state?.bots?.[botId]
+        db.ensureForegroundWork({ botId, sessionId, workspaceDir: bot?.workDir, privacyScoped: bot?.private === true || bot?.privacy === true })
       }
-      persist()
-      // Restore persisted silent notices before waking Sessions via resendQueued/resumeTurn,
-      // preserving causal order without waking idle recipients (or wiping notes buffered
-      // during the startup window before resumeAll ran).
-      await rt.restoreSilentNotes?.(droppedSilent).catch(error => rt.warn('ds-bot: restoring silent notes failed: %s', error))
-      persist()
-      // Agents and inboxes are read before anything wakes their Sessions.
-      const cut = []
-      const keepTaskSessions = new Set()
-      for (const [sessionId, record] of Object.entries(noted)) {
-        const first = firstTurn.get(sessionId)
-        if (first?.type === 'turn/end') {
-          // The turn ended while DS Bot was not watching it: what it did is settled from
-          // the Session's durable log.
-          await settleEnded(sessionId, record, first)
-          continue
-        }
-        // Still running: noted again, as if it had started here. A cold Session is
-        // always idle on resume, so only an already-live Agent can still be running.
-        if (first === undefined && (await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined))?.status === 'running') {
-          update(sessionId, () => record)
-          keepTaskSessions.add(sessionId)
-          const activeWork = record.trigger === undefined ? undefined : rt.workOf?.(record.trigger)
-          if (activeWork !== undefined) keptWorks.add(activeWork)
-          continue
-        }
-        // If inflight.json still held a turn (Bot work, ordinary user turn, or group turn)
-        // whose durable log already shows a terminal turn/end, or whose owed reply is already
-        // recorded in the pair ledger, settle it instead of re-running via resumeTurn.
-        let inspectedEvents
-        let inspectedTurn
-        if (first === undefined) {
-          inspectedEvents = await logOf(sessionId)
-          inspectedTurn = inspectedEvents === undefined ? undefined : findRecordedTurn(inspectedEvents, record)
-          if (isTerminalReason(inspectedTurn?.reason)) {
-            await settleEnded(sessionId, record, { reason: inspectedTurn.reason }, inspectedEvents)
-            continue
+      db.noteForegroundTurn(botId, sessionId, turn, { ended })
+    } catch (error) {
+      rt.warn?.('ds-bot: recording foreground turn for %s failed: %s', sessionId, error?.message ?? error)
+    }
+  })
+
+  async function foregroundRecoveries(coordDb) {
+    const recoveries = []
+    if (typeof rt.ctx?.sessionController?.page !== 'function' || typeof rt.eventsBackwards !== 'function') return recoveries
+    for (const bot of Object.values(rt.state?.bots ?? {})) {
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) break
+      const tracked = coordDb.getForegroundWork(bot.id)?.meta?.directTurn
+      if (!tracked || rt.chatOf?.(bot.id) !== tracked.sessionId || rt.live?.get(tracked.sessionId)?.turn !== undefined) continue
+      const { sessionId, turn } = tracked
+      try {
+        let userInput = false
+        let resumeInput = false
+        let endedTurn
+        let foundStart = false
+        const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
+        for await (const event of rt.eventsBackwards(sessionId, signal, HISTORY_SCAN_PAGES)) {
+          if (event.type === 'session/end-seed' && event.data?.inherited === true) break
+          if (event.type === 'turn/end') {
+            if (foundStart || !shutdownReason(event.data?.reason)) break
+            endedTurn = event.data?.turn
+          } else if (event.type === 'user/message') {
+            if (event.data?.source?.kind === 'user') userInput = true
+            else if (isResumeContinuation(event.data?.source)) resumeInput = true
+          } else if (event.type === 'turn/start') {
+            if (foundStart || event.data?.turn !== turn || (endedTurn !== undefined && endedTurn !== turn)) break
+            foundStart = true
           }
-          if (record.roomId === undefined && record.trigger !== undefined && await settleDeliveredTrigger(record, record.trigger)) {
-            if (inspectedTurn !== undefined) {
-              const name = rt.botOf(record.botId)?.name ?? 'The other Bot'
-              await recoverTurnDeferred(sessionId, record, inspectedTurn, inspectedEvents, name)
+          if (foundStart && (userInput || resumeInput)) {
+            const status = await rt.queryDeliveryStatus(sessionId, { turn }, { signal })
+            if (status.consumed === true && isHostInterrupted(status) && status.interruptedTools?.length === 0) {
+              recoveries.push({ botId: bot.id, sessionId, turn, repeatedRestart: !userInput })
             }
-            continue
+            break
           }
         }
-        cut.push([sessionId, record, inspectedEvents, inspectedTurn])
-      }
-      firstTurn = undefined
-      for (const [sessionId, list] of Object.entries(dropped)) {
-        if (!Array.isArray(list)) continue
-        const active = await resendQueued(sessionId, list).catch((error) => {
-          rt.warn('ds-bot: sending again what %s was sent failed: %s', sessionId, error)
-          return new Set()
-        })
-        for (const dest of active ?? []) keepTaskSessions.add(dest)
-      }
-      taken = undefined
-      for (const [sessionId, record, events, turn] of cut) {
-        const resumed = await resumeTurn(sessionId, record).catch((error) => {
-          rt.warn('ds-bot: picking up the turn of %s failed: %s', sessionId, error)
-          return false
-        })
-        if (resumed === true) {
-          keepTaskSessions.add(sessionId)
-          const activeWork = record.trigger === undefined ? undefined : rt.workOf?.(record.trigger)
-          if (activeWork !== undefined) keptWorks.add(activeWork)
-        }
-        // Recover any other steered messages (requests, replies, ask_backs, answers, reports)
-        // that arrived during the interrupted turn so they are not dropped when only `trigger` resumes.
-        if (turn !== undefined && turn.took.length > 0) {
-          const name = rt.botOf(record.botId)?.name ?? 'The other Bot'
-          await recoverTurnDeferred(sessionId, record, turn, events, name)
+      } catch (error) {
+        if (rt.isCorruptSessionError?.(error)) {
+          await rt.noteCorruptSession?.(sessionId, error)
+        } else {
+          rt.warn?.('ds-bot: checking interrupted foreground turn for %s failed: %s', sessionId, error?.message ?? error)
         }
       }
-      // Reconcile orphaned background tasks before settling room batches so a zombie
-      // group task does not keep `hasRoomTasks` true and mask a stuck batch.
-      await rt.reconcileTasksAfterRestart?.(keepTaskSessions).catch(error => rt.warn('ds-bot: reconciling background tasks failed: %s', error))
-      // What a group's members were asked for and will not pick up is settled now.
+    }
+    return recoveries
+  }
+
+  // Single startup/reload reconciler:
+  // 1. Adopts live running DSH agents into `turns.js` UI maps (safe in read-only windows too).
+  // 2. When holding `state.lock` (RW): runs idempotent legacy migration, ensures foreground works,
+  //    reconciles every interrupted work against DSH D2 `queryDeliveryStatus` (never routing
+  //    failed/unstarted background tasks into foreground private chat), and kicks the scheduler.
+  function adoptLiveWork({ lazy = false } = {}) {
+    if (adopting !== null) {
+      const current = adopting
+      if (lazy) return current.promise
+      return current.promise.then(() => (current.skipped ? adoptLiveWork({ lazy: false }) : undefined))
+    }
+    const run = { promise: null, skipped: false }
+    adopting = run
+    run.promise = (async () => {
+      await rt.load()
+      if (disposed) return
+      rt.refreshCoordDb?.()
+      await rt.adoptLiveTurnMaps?.()
+      if (disposed) return
+
+      if (rt.readOnly?.() !== undefined) return
+      if (lazy && typeof rt.hasExistingCoordDb === 'function' && !rt.hasExistingCoordDb()) {
+        const hasLegacyWorkData = Object.keys(rt.state?.works ?? {}).length > 0
+          || Object.keys(rt.state?.roomBatches ?? {}).length > 0
+          || Object.keys(rt.state?.roomReports ?? {}).length > 0
+          || existsSync(inflightPath)
+          || existsSync(apiRunsPath)
+        const hasOpenBotTasks = Object.values(rt.state?.bots ?? {}).some(
+          bot => Array.isArray(bot?.tasks) && bot.tasks.some(t => t && !['done', 'completed', 'cancelled', 'failed', 'interrupted', 'stopped'].includes(t.status)),
+        )
+        if (!hasLegacyWorkData && !hasOpenBotTasks) {
+          run.skipped = true
+          return
+        }
+      }
+      const coordDb = rt.coordDb
+      if (disposed || !coordDb || coordDb.readonly || coordDb.isClosed()) return
+
+      migrateLegacyToCoordDb()
+      // Drop empty exchange shells before anything else interprets them as unfinished work:
+      // `reconcileLostWorks` would otherwise abandon them loudly, and the scheduler would
+      // otherwise ghost-dispatch them as contentless "(continue work)" turns.
+      sweepEmptyWorkShells(coordDb)
+      // Replay undelivered legacy ledger replies before reconciliation: their works are real
+      // delegations in flight whose result bytes already exist, so they complete now instead
+      // of hanging `waiting` forever behind an open call nobody will ever close.
+      try {
+        await replayUndeliveredLegacyReplies(coordDb)
+      } catch (error) {
+        rt.warn?.('ds-bot: replaying undelivered legacy replies failed: %s', error?.message ?? error)
+      }
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      // Defer scheduler kick until post-recovery sweep completes below (`kickScheduler()`),
+      // so abandoning lost works never dispatches unrelated queued tasks mid-recovery.
+      rt.reconcileLostWorks?.({ kick: false })
+
+      // Cancel orphan open `approval` waits whose in-memory approval no longer exists after
+      // a host restart; otherwise their `required=1` wait would permanently deadlock the work.
+      try {
+        const liveApprovalIds = new Set(
+          (rt.approvalsView?.() ?? [])
+            .filter(item => item?.answerable !== false && typeof item?.id === 'string')
+            .map(item => item.id),
+        )
+        const openApprovalWaits = coordDb.listWaits({ kind: 'approval', status: 'open', limit: 500 })
+        if (openApprovalWaits.length > 0) {
+          coordDb.transaction(() => {
+            for (const wait of openApprovalWaits) {
+              const apprId = typeof wait.meta?.approvalId === 'string'
+                ? wait.meta.approvalId
+                : (typeof wait.targetId === 'string' && wait.targetId.startsWith('approval:')
+                    ? wait.targetId.slice('approval:'.length)
+                    : undefined)
+              if (apprId !== undefined && liveApprovalIds.has(apprId)) continue
+              coordDb.resolveWait({
+                waitId: wait.waitId,
+                status: 'cancelled',
+                resolution: { reason: 'host_restarted' },
+                wake: false,
+              })
+              // The cancelled wait leaves nothing to wait for: requeue the work when real
+              // content is already unread in its inbox, or un-starve it from `waiting` so it
+              // never deadlocks with zero open required waits.
+              const openReq = coordDb.listWaits({ workId: wait.workId, status: 'open', limit: null })
+                .filter(item => item.required)
+              if (openReq.length === 0) {
+                const work = coordDb.getWork(wait.workId)
+                if (work && (work.status === 'waiting' || work.status === 'idle')) {
+                  const unreadWaking = coordDb.listInbox(wait.workId, { unreadOnly: true, includeNotes: false, limit: 1 })
+                  if (unreadWaking.length > 0) {
+                    coordDb.requeueInterruptedWork(wait.workId, { reason: 'orphan_approval_cleared' })
+                  } else if (work.status === 'waiting') {
+                    coordDb.unstarveWaitingWork(wait.workId, { reason: 'orphan_approval_cleared' })
+                  }
+                }
+              }
+            }
+          })
+        }
+      } catch (error) {
+        rt.warn?.('ds-bot: cleaning orphan approval waits failed: %s', error?.message ?? error)
+      }
+
+      // Ensure every known Bot has its permanent foreground work bound to its latest session.
+      for (const [id, bot] of Object.entries(rt.state?.bots ?? {})) {
+        if (!bot || typeof bot !== 'object') continue
+        const botId = typeof bot.id === 'string' && bot.id !== '' ? bot.id : id
+        const fgSession = rt.chatOf?.(botId) ?? bot.sessionId ?? botId
+        const { work } = coordDb.ensureForegroundWork({
+          botId,
+          sessionId: fgSession,
+          workspaceDir: bot.workDir,
+          privacyScoped: bot.private === true || bot.privacy === true,
+        })
+        if (fgSession && work.sessionId !== fgSession) {
+          coordDb.rebindSession(work.workId, fgSession)
+        }
+      }
+
+      const liveTaskSessions = new Set()
+      for (const [sid, entry] of rt.live?.entries?.() ?? []) {
+        if (entry?.turn !== undefined) liveTaskSessions.add(sid)
+      }
+      for (const [sid, agent] of rt.ctx?.get?.('agents')?.entries?.() ?? []) {
+        if (agent?.status === 'running') liveTaskSessions.add(sid)
+      }
+
+      const interrupted = coordDb.listInterruptedWorks()
+      for (const work of interrupted) {
+        if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+        // Group-relay-managed room_call / room_caller works are reconciled via `groups.js` (`settleRoomBatches`),
+        // never requeued into raw `dsh-adapter` dispatch bypassing `group_relay`.
+        if (work.kind === 'room_work' && work.originKind === 'group') continue
+        // Works already owned by an active in-process `dsh-adapter` claim are live dispatches
+        // from this process, not interrupted leftovers from a previous process.
+        if (rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
+          const liveSid = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
+          if (liveSid) liveTaskSessions.add(liveSid)
+          continue
+        }
+        const sessionId = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
+        if (!sessionId) {
+          if (work.kind !== 'foreground') {
+            if (emptyWorkShell(coordDb, work)) {
+              dropEmptyShell(coordDb, work)
+              continue
+            }
+            const settled = coordDb.settleWork({
+              workId: work.workId,
+              outcome: 'failed',
+              force: true,
+              error: { code: 'coordination/session_missing', message: `Session for ${work.logicalAddress} is gone after restart` },
+            })
+            if (settled.settled) rt.emitWorkSettled?.({ outcome: 'failed', ...settled })
+          }
+          continue
+        }
+
+        const query = work.activeDeliveryKey
+          ? { idempotencyKey: work.activeDeliveryKey }
+          : (Number.isInteger(work.activeTurn) ? { turn: work.activeTurn } : undefined)
+
+        if (!query) {
+          // Direct-dispatched `task` works without a durable delivery key or unread inbox messages
+          // (e.g. legacy `state.json` left-over tasks) cannot be replayed via `kickScheduler`; let
+          // `reconcileTasksAfterRestart` inspect and settle them as `interrupted`.
+          if (work.kind === 'task' && coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length === 0) {
+            if (emptyWorkShell(coordDb, work)) dropEmptyShell(coordDb, work)
+            continue
+          }
+          if (emptyWorkShell(coordDb, work)) {
+            // A contentless shell has nothing a re-delivery could redo: it never wakes
+            // the target with a ghost turn and never announces a restart failure upstream.
+            dropEmptyShell(coordDb, work)
+            continue
+          }
+          coordDb.requeueInterruptedWork(work.workId, { reason: 'restart_no_delivery_key' })
+          continue
+        }
+
+        let deliveryStatus
+        try {
+          deliveryStatus = await rt.queryDeliveryStatus(sessionId, query)
+        } catch (error) {
+          if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+          const corrupt = rt.isCorruptSessionError?.(error)
+            ? await rt.noteCorruptSession?.(sessionId, error)
+            : undefined
+          if (corrupt === undefined) {
+            rt.warn?.('ds-bot: delivery status check for %s failed: %s', work.workId, error?.message ?? error)
+          }
+          coordDb.pauseWork(work.workId, {
+            status: 'needs_verification',
+            reason: corrupt !== undefined ? 'session_log_corrupt' : 'delivery_status_unreadable',
+            detail: {
+              sessionId,
+              ...(corrupt === undefined ? {} : { logPath: corrupt.logPath, recoveryCommand: corrupt.recoveryCommand, violations: corrupt.violationSummary }),
+              query,
+              code: error?.code ?? null,
+              message: String(error?.message ?? error),
+            },
+          })
+          continue
+        }
+        if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+        const reconciled = coordDb.transaction(() => {
+          const result = coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus, autoSettle: true })
+          // A direct task turn can have consumed its entire inbox before shutdown.
+          // Commit its continuation with the requeue so startup sees a runnable task —
+          // unless that interrupted turn was already a restart continuation, in which
+          // case pause visibly as `needs_verification` to stop an endless restart loop.
+          if (work.kind === 'task' && work.originKind !== 'api' && result.action === 'requeue' && deliveryStatus.consumed === true
+            && isHostInterrupted(deliveryStatus)
+            && coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length === 0) {
+            const latestConsumed = coordDb.listInbox(work.workId, { unreadOnly: false, includeNotes: false, limit: Infinity }).at(-1)
+            const alreadyResumed = latestConsumed?.payload?.role === 'resume' && latestConsumed?.payload?.source?.resumed === true
+            if (alreadyResumed) {
+              const paused = coordDb.pauseWork(work.workId, {
+                status: 'needs_verification',
+                reason: 'repeated_restart_interruption',
+                detail: {
+                  sessionId,
+                  turn: deliveryStatus.turn ?? null,
+                },
+              })
+              return { action: 'needs_verification', work: paused.work }
+            }
+            coordDb.receiveMessage({
+              workId: work.workId,
+              kind: 'request',
+              payload: continuation,
+            })
+          }
+          return result
+        })
+        // `reconcileDeliveryStatus` requeues works whose delivery never started (or whose
+        // turn aborted before consuming anything) — and clears `active_delivery_key` /
+        // `active_turn` while doing so. Emptiness must therefore be judged on the work as
+        // it was BEFORE reconciliation cleared its delivery evidence: a work that once
+        // carried a delivery key or turn, or whose delivery consumed anything, is never a
+        // shell, whatever the reconciled row now looks like. For a genuinely bare shell the
+        // requeue would be a contentless ghost turn, so it is dropped silently instead; a
+        // genuinely completed shell still settles through `autoSettle` above with its
+        // recovered D2 reply text.
+        const hadDeliveryEvidence = deliveryStatus?.consumed === true
+          || (typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '')
+          || Number.isInteger(work.activeTurn)
+        if (reconciled.action === 'requeue' && !hadDeliveryEvidence && emptyWorkShell(coordDb, reconciled.work ?? work)) {
+          dropEmptyShell(coordDb, reconciled.work ?? work)
+          continue
+        }
+        if (reconciled.action === 'adopt_live') {
+          liveTaskSessions.add(sessionId)
+          await rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)
+        } else if (reconciled.action === 'settled' || reconciled.action === 'failed' || reconciled.action === 'stopped') {
+          if (deliveryStatus?.consumed === true || deliveryStatus?.status === 'completed') {
+            rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0, sessionId)
+          }
+          if (reconciled.settled) {
+            rt.emitWorkSettled?.({
+              outcome: reconciled.action === 'settled' ? 'done' : reconciled.action,
+              ...reconciled,
+            })
+          }
+        } else if (reconciled.action === 'yielded' || deliveryStatus?.consumed === true) {
+          rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0, sessionId)
+        }
+      }
+
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      const foreground = await foregroundRecoveries(coordDb)
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      for (const { botId, sessionId, turn, repeatedRestart } of foreground) {
+        if (rt.chatOf(botId) !== sessionId || rt.live?.get(sessionId)?.turn !== undefined
+          || (rt.latestTurnOf?.(sessionId) ?? 0) > turn || rt.isSwitchingPart?.(sessionId)) continue
+        const work = coordDb.getForegroundWork(botId)
+        if (!work || !['idle', 'queued'].includes(work.status)
+          || coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length > 0) continue
+        if (repeatedRestart) {
+          coordDb.noteForegroundTurn(botId, sessionId, turn, { ended: true })
+          const botName = rt.botOf?.(botId)?.name ?? botId
+          rt.warn?.('ds-bot: stopped auto-resuming %s (%s) after repeated restart interruption on turn %d', botName, sessionId, turn)
+          rt.noteFailure?.({
+            level: 'warn',
+            source: 'resume',
+            code: 'RESTART_INTERRUPTED_AGAIN',
+            text: 'work was cut off by a restart again, so automatic resume stopped; ask the Bot to continue when ready',
+            bot: botName,
+            where: 'own chat',
+            sessionId,
+          })
+          continue
+        }
+        coordDb.transaction(() => {
+          coordDb.receiveMessage({
+            workId: work.workId,
+            kind: 'request',
+            dedupKey: `restart:${sessionId}:${turn}`,
+            payload: continuation,
+          })
+          coordDb.noteForegroundTurn(botId, sessionId, turn, { ended: true })
+        })
+      }
+      await rt.reconcileTasksAfterRestart?.(liveTaskSessions)
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.settleRoomBatches?.()
-      await rt.settleRoomReports?.(undefined, { startup: true })
-      await reconcileOrphanWorks(keptWorks).catch(error => rt.warn('ds-bot: reconciling orphan works failed: %s', error))
-    } finally {
-      activeKeptWorks = undefined
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      await rt.reconcileApiRuns?.()
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      // Recover any delegation interrupted mid-`spawnBotHandoffTask` before session binding finished:
+      // the previous process is gone so its foreground turn is no longer active; bind to the callee's
+      // current chat session atomically so the generic sweep does not fail it as unresolvable.
+      try {
+        const pendingBinds = coordDb.listWorks({ limit: null }).filter(w =>
+          w && !['done', 'failed', 'stopped'].includes(w.status) && w.meta?.pendingSessionBind === true && !w.sessionId
+        )
+        for (const w of pendingBinds) {
+          const fallbackSid = rt.resolveLogicalSession?.(w.logicalAddress) ?? rt.chatOf?.(w.botId)
+          if (typeof fallbackSid === 'string' && fallbackSid !== '') {
+            coordDb.rebindSession(w.workId, fallbackSid, { enqueue: true, reason: 'restart_pending_bind_recovered' })
+          }
+        }
+      } catch (error) {
+        rt.warn?.('ds-bot: recovering unbound delegations on startup failed: %s', error?.message ?? error)
+      }
+      // Invariant sweep, always last before the scheduler wakes: no live work may sit in
+      // `waiting` with zero open required waits. Every wait-closing path repairs its waiter
+      // atomically now, but a database recovered from a crash before those repairs existed
+      // (or killed between them) self-heals here instead of deadlocking silently forever.
+      try {
+        coordDb.sweepStarvedWaitingWorks?.()
+      } catch (error) {
+        rt.warn?.('ds-bot: starved-waiter invariant sweep failed: %s', error?.message ?? error)
+      }
+      await rt.kickScheduler?.()
+    })().finally(() => {
+      if (adopting === run) adopting = null
+    })
+    return run.promise
+  }
+
+  // Process-local tracker for direct `rt.deliver()` messages (e.g. `role: 'kickoff'`)
+  // queued in DSH awaiting `user/message`, so `greetingOut()` / `unreadOf()` stays exact
+  // without writing any `inflight.json` file.
+  /** @type {Map<string, Map<string, {exchangeId:string, role?:string, work?:string, replyTo?:string}>>} */
+  const pendingDirectBySession = new Map()
+  /** @type {Map<string, string>} exchangeId -> sessionId */
+  const pendingDirectIndex = new Map()
+
+  const notePendingDelivery = (sessionId, entry) => {
+    if (typeof sessionId !== 'string' || sessionId === '' || !entry?.exchangeId) return
+    let map = pendingDirectBySession.get(sessionId)
+    if (map === undefined) pendingDirectBySession.set(sessionId, map = new Map())
+    map.set(entry.exchangeId, entry)
+    pendingDirectIndex.set(entry.exchangeId, sessionId)
+  }
+
+  const forgetDelivery = (exchangeId) => {
+    if (typeof exchangeId !== 'string' || exchangeId === '') return
+    const sessionId = pendingDirectIndex.get(exchangeId)
+    if (sessionId === undefined) return
+    pendingDirectIndex.delete(exchangeId)
+    const map = pendingDirectBySession.get(sessionId)
+    map?.delete(exchangeId)
+    if (map !== undefined && map.size === 0) pendingDirectBySession.delete(sessionId)
+  }
+
+  const forgetWorkDeliveries = (workId) => {
+    if (typeof workId !== 'string' || workId === '') return
+    for (const [sessionId, map] of pendingDirectBySession.entries()) {
+      for (const [exchangeId, entry] of map.entries()) {
+        if (entry.work === workId || entry.exchangeId === workId) {
+          map.delete(exchangeId)
+          pendingDirectIndex.delete(exchangeId)
+        }
+      }
+      if (map.size === 0) pendingDirectBySession.delete(sessionId)
     }
   }
 
-  ctx.effect(() => {
-    const pending = Object.keys(interrupted.turns).length > 0
-      || Object.keys(interrupted.queued).length > 0
-      || Object.keys(interrupted.silent).length > 0
-    // With nothing to pick up, orphaned tasks and group batches a restart left are settled at once.
-    let fastStartup = Promise.resolve()
-    const timer = pending
-      ? setTimeout(() => void resumeAll().catch(error => rt.warn('ds-bot: picking up interrupted work failed: %s', error)), RESUME_DELAY_MS)
-      : setTimeout(() => {
-        fastStartup = rt.load()
-          .then(() => rt.reconcileTasksAfterRestart?.(new Set()))
-          .then(() => rt.settleRoomBatches?.())
-          .then(() => rt.settleRoomReports?.(undefined, { startup: true }))
-          .catch(error => rt.warn('ds-bot: settling group batches failed: %s', error))
-      }, 0)
-    timer?.unref?.()
-    // Even with empty inflight.json, open leaf works can be stranded after a crash or
-    // restart; wait RESUME_DELAY_MS so workspaces, live turns, and part hand-offs settle first.
-    const orphanTimer = pending
-      ? undefined
-      : setTimeout(() => void rt.load()
-        .then(() => fastStartup)
-        .then(() => reconcileOrphanWorks())
-        .catch(error => rt.warn('ds-bot: reconciling orphan works failed: %s', error)), RESUME_DELAY_MS)
-    orphanTimer?.unref?.()
-    // What the turns stopped by this shutdown left stays as last noted.
-    return () => {
-      stopped = true
-      clearTimeout(timer)
-      clearTimeout(orphanTimer)
-      return writing
+  // Compatibility helpers backed by `rt.coordDb` + process-local pending direct deliveries (zero `inflight.json`).
+  const existingCoordDb = () => (typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : (rt.coordDb && !rt.coordDb.isClosed?.() ? rt.coordDb : null))
+  const hasPendingRecovery = (sessionId) => {
+    if (!sessionId) return false
+    if ((pendingDirectBySession.get(sessionId)?.size ?? 0) > 0) return true
+    const coordDb = existingCoordDb()
+    if (!coordDb || coordDb.isClosed()) return false
+    const work = coordDb.getWorkBySessionId(sessionId)
+    if (!work) return false
+    return work.status === 'queued' || work.status === 'running' || work.activeDeliveryKey !== null
+  }
+  const hasPendingTaskReport = (taskId) => {
+    if (!taskId) return false
+    for (const map of pendingDirectBySession.values()) {
+      for (const entry of map.values()) {
+        if (entry.role === 'task-report' && (entry.taskId === taskId || entry.exchangeId === `task-report:${taskId}`)) {
+          return true
+        }
+      }
     }
-  }, 'ds-bot: resume interrupted turns')
+    const coordDb = existingCoordDb()
+    if (!coordDb || coordDb.isClosed()) return false
+    const work = coordDb.getWork(`task:${taskId}`) ?? coordDb.getWork(taskId)
+    if (!work) return false
+    return coordDb.listCalls({ childWorkId: work.workId, deliveryStatus: 'pending' }).length > 0
+  }
+  const unreadOf = (sessionId) => {
+    if (!sessionId) return []
+    const out = []
+    const direct = pendingDirectBySession.get(sessionId)
+    if (direct !== undefined) {
+      for (const entry of direct.values()) out.push(entry)
+    }
+    const coordDb = existingCoordDb()
+    if (coordDb && !coordDb.isClosed()) {
+      const work = coordDb.getWorkBySessionId(sessionId)
+      if (work && !['done', 'failed', 'stopped'].includes(work.status)) {
+        for (const msg of coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false })) {
+          out.push({
+            ...msg,
+            role: msg.payload?.role ?? msg.kind,
+          })
+        }
+      }
+    }
+    return out
+  }
+
+  Object.assign(rt, {
+    adoptLiveWork,
+    isAdoptingLiveWork: () => adopting !== null,
+    migrateLegacyToCoordDb,
+    hasPendingRecovery,
+    hasPendingTaskReport,
+    unreadOf,
+    notePendingDelivery,
+    forgetDelivery,
+    forgetWorkDeliveries,
+  })
 }

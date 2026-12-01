@@ -385,11 +385,11 @@ test('LoopbackMcp cleans calls on client disconnect and flushes final error SSE 
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'slow', arguments: {} } }),
     signal: ac.signal,
   }).catch(() => {})
-  await delay(50)
+  await until(() => mcp.calls.size === 1)
   assert.equal(mcp.calls.size, 1, 'in-flight call must be tracked')
   ac.abort()
   await reqPromise
-  await delay(50)
+  await until(() => mcp.calls.size === 0)
   assert.equal(mcp.calls.size, 0, 'aborted client must clear mcp.calls entry')
   resolveCall?.({ text: 'late', isError: false })
 
@@ -1509,17 +1509,17 @@ test('computer/index.js cursor-wait aborts cleanly, onBotDelete cleans maps, and
   // 2. get_window_state replaces old token:* entries for that window.
   await rt.computerEndpoint('set-enabled', { enabled: true })
   await rt.computerEndpoint('set-level', { botId: 'bot-b', level: 'background' })
-  rt.botOf('bot-b').computer = { apps: { 'pid:77': { name: 'Editor', grantedAt: 0 } } }
+  rt.botOf('bot-b').computer = { apps: { '/Applications/Editor.app': { name: 'Editor', path: '/Applications/Editor.app', grantedAt: 0 } } }
   const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
   const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
   const sessionId = rt.chatOf('bot-b')
   await track(
     { name: 'cua_driver_native__get_window_state', arguments: { window_id: 9 }, agent: { id: sessionId }, callId: 'w1' },
-    async () => ({ isError: false, value: { window_id: 9, pid: 77, name: 'Editor', elements: [{ element_token: 'old-tok' }] } }),
+    async () => ({ isError: false, value: { window_id: 9, pid: 77, name: 'Editor', path: '/Applications/Editor.app', elements: [{ element_token: 'old-tok' }] } }),
   )
   await track(
     { name: 'cua_driver_native__get_window_state', arguments: { window_id: 9 }, agent: { id: sessionId }, callId: 'w2' },
-    async () => ({ isError: false, value: { window_id: 9, pid: 77, name: 'Editor', elements: [{ element_token: 'new-tok' }] } }),
+    async () => ({ isError: false, value: { window_id: 9, pid: 77, name: 'Editor', path: '/Applications/Editor.app', elements: [{ element_token: 'new-tok' }] } }),
   )
   const staleGate = await gate({ name: 'cua_driver_native__click', arguments: { element_token: 'old-tok' }, agent: { id: sessionId }, callId: 'c1' }, async () => 'ok')
   assert.equal(staleGate.kind, 'deny')
@@ -1635,7 +1635,11 @@ test('plugins catalog hasExecutable handles POSIX X_OK, Windows PATHEXT, and sep
 
 test('plugins setSlot disables a browser DSH bundle we enabled when switching away', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-plug-slot-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   const bundle = {
     name: 'dsh-ego-browser',
     official: false,
@@ -1658,8 +1662,7 @@ test('plugins setSlot disables a browser DSH bundle we enabled when switching aw
       return { changed: true, application: 'applied', stage: enabled ? 'enable' : 'disable', target: name, enabled }
     },
   }
-  const ctx = fakeContext({ services: { pluginManager: fakePm } })
-  t.after(() => ctx.dispose())
+  ctx = fakeContext({ services: { pluginManager: fakePm } })
   const rt = createRuntime(ctx, { home, pluginFetch: async () => { throw new Error('offline') } })
   await rt.load()
 

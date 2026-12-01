@@ -47,6 +47,8 @@ if (startPage !== undefined) {
     browser: browserBridge(),
     // The app's own updater, for the About row's state and buttons.
     updates: updatesBridge(),
+    // The app's own network proxy setting (system / custom / direct), applied live.
+    proxy: proxyBridge(),
     // Computer use: the OS idle time behind the foreground gate, and the floating
     // indicator's entries; the window answers its buttons.
     idleSeconds: () => ipcRenderer.invoke('ds-bot:idle-seconds'),
@@ -68,12 +70,60 @@ if (startPage !== undefined) {
     computer: (entries) => { ipcRenderer.send('ds-bot:computer', computerEntriesOf(entries)) },
     computerCursor: (event) => { const clean = cursorEventOf(event); if (clean !== undefined) ipcRenderer.send('ds-bot:computer-cursor', clean) },
     onComputerAction: (run) => {
-      if (typeof run !== 'function') return
+      if (typeof run !== 'function') return () => {}
       ipcRenderer.removeAllListeners('ds-bot:computer-action')
-      ipcRenderer.on('ds-bot:computer-action', (_event, action) => {
+      const handler = (_event, action) => {
         if (action === null || typeof action !== 'object' || typeof action.kind !== 'string') return
         run({ kind: action.kind, botId: typeof action.botId === 'string' ? action.botId : null })
-      })
+      }
+      ipcRenderer.on('ds-bot:computer-action', handler)
+      return () => { ipcRenderer.removeListener('ds-bot:computer-action', handler) }
+    },
+    // Syncs active desktop shortcut bindings to the main process so focused Bot browser views
+    // forward matching global shortcuts back to the window without hijacking ordinary web keys.
+    syncShortcuts: (bindings) => {
+      if (!Array.isArray(bindings)) return
+      const clean = bindings.slice(0, 64).map((entry) => {
+        if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || typeof entry.code !== 'string') return null
+        return {
+          id: entry.id.slice(0, 64),
+          code: entry.code.slice(0, 32),
+          mod: entry.mod === true,
+          ctrl: entry.ctrl === true,
+          alt: entry.alt === true,
+          shift: entry.shift === true,
+        }
+      }).filter(Boolean)
+      ipcRenderer.send('ds-bot:sync-shortcuts', clean)
+    },
+    onShortcut: (run) => {
+      if (typeof run !== 'function') return () => {}
+      ipcRenderer.removeAllListeners('ds-bot:shortcut')
+      const handler = (_event, id) => { if (typeof id === 'string' && id) run(id) }
+      ipcRenderer.on('ds-bot:shortcut', handler)
+      return () => { ipcRenderer.removeListener('ds-bot:shortcut', handler) }
+    },
+    // Right-panel local integrations: open in external app, native file drag-out, image copy/save.
+    openInApp: {
+      list: (target) => ipcRenderer.invoke('ds-bot:open-in-app-list', workspaceTargetOf(target)),
+      open: (appId, target, dirPath) => ipcRenderer.invoke(
+        'ds-bot:open-in-app-open',
+        String(appId ?? ''),
+        workspaceTargetOf(target, dirPath),
+      ),
+    },
+    startDrag: (target) => {
+      const req = workspaceTargetOf(target)
+      if (req.path || req.sessionId) ipcRenderer.send('ds-bot:start-drag', req)
+    },
+    copyImage: (base64, mime) => ipcRenderer.invoke('ds-bot:copy-image', String(base64 ?? ''), typeof mime === 'string' ? mime : ''),
+    saveImage: (base64, name) => ipcRenderer.invoke('ds-bot:save-image', String(base64 ?? ''), typeof name === 'string' ? name : 'image.png'),
+    systemLanguage: () => ipcRenderer.invoke('ds-bot:system-language'),
+    onSystemLanguage: (run) => {
+      if (typeof run !== 'function') return () => {}
+      const handler = (_event, tag) => { if (typeof tag === 'string' && tag) run(tag) }
+      ipcRenderer.on('ds-bot:system-language', handler)
+      return () => { ipcRenderer.removeListener('ds-bot:system-language', handler) }
     },
   })
   // Only plain numbers cross; the main process checks that they make a box inside the page.
@@ -89,6 +139,22 @@ if (startPage !== undefined) {
   }
   // Cursor events carry the Bot's last point: finite numbers, an enum, booleans,
   // bounded strings, a hex color and an optional bounded avatar data URL.
+  const workspaceTargetOf = (target, dirPath) => {
+    if (target !== null && typeof target === 'object') {
+      return {
+        sessionId: typeof target.sessionId === 'string' ? target.sessionId : '',
+        path: typeof target.path === 'string' ? target.path : '',
+        dirPath: typeof target.dirPath === 'string' ? target.dirPath : (typeof dirPath === 'string' ? dirPath : ''),
+        expectedRoot: typeof target.expectedRoot === 'string' ? target.expectedRoot : '',
+      }
+    }
+    return {
+      sessionId: '',
+      path: typeof target === 'string' ? target : '',
+      dirPath: typeof dirPath === 'string' ? dirPath : '',
+      expectedRoot: '',
+    }
+  }
   const cursorEventOf = (value) => {
     if (value === null || typeof value !== 'object') return undefined
     const clean = {}
@@ -115,11 +181,16 @@ if (startPage !== undefined) {
     return {
       rows: rows.map((entry) => {
         if (entry === null || typeof entry !== 'object' || typeof entry.label !== 'string') return undefined
-        return {
+        const clean = {
           label: String(entry.label).slice(0, 80),
           botId: typeof entry.botId === 'string' ? entry.botId : null,
           waiting: entry.waiting === true,
         }
+        if (typeof entry.name === 'string' && entry.name.trim() !== '') clean.name = entry.name.slice(0, 60)
+        if (typeof entry.app === 'string' && entry.app.trim() !== '') clean.app = entry.app.slice(0, 60)
+        if (typeof entry.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(entry.color)) clean.color = entry.color
+        if (typeof entry.avatar === 'string' && /^data:image\/(png|jpeg|webp|svg\+xml);base64,[a-zA-Z0-9+/=]+$/.test(entry.avatar) && entry.avatar.length <= 12000) clean.avatar = entry.avatar
+        return clean
       }).filter(entry => entry !== undefined),
       labels: {
         stop: typeof labels.stop === 'string' ? String(labels.stop).slice(0, 30) : undefined,
@@ -643,7 +714,17 @@ function browserBridge() {
     importLaunch: (source) => ipcRenderer.invoke('ds-bot:browser-import-launch', String(source)),
     importOpenPermission: () => ipcRenderer.invoke('ds-bot:browser-import-open-permission'),
     importLive: (source, close, requestId) => ipcRenderer.invoke('ds-bot:browser-import-live', String(source), close === true, typeof requestId === 'string' ? requestId : undefined),
-    importApply: (key, pending, options) => ipcRenderer.invoke('ds-bot:browser-import-apply', String(key), String(pending), options && typeof options === 'object' ? options : undefined),
+    importApply: (key, pending, options) => ipcRenderer.invoke(
+      'ds-bot:browser-import-apply',
+      Array.isArray(key) ? key.map(String) : String(key),
+      String(pending),
+      options && typeof options === 'object'
+        ? {
+            ...(Array.isArray(options.sites) ? { sites: options.sites.map(String) } : {}),
+            persistSession: options.persistSession === true,
+          }
+        : undefined,
+    ),
     importCancel: (pending) => ipcRenderer.invoke('ds-bot:browser-import-cancel', typeof pending === 'string' ? pending : ''),
     onOpenRequested(lease, listener) {
       const id = String(lease)
@@ -654,6 +735,20 @@ function browserBridge() {
         set.delete(listener)
         if (set.size === 0 && listeners.get(id) === set) listeners.delete(id)
       }
+    },
+  }
+}
+
+function proxyBridge() {
+  return {
+    get: () => ipcRenderer.invoke('ds-bot:proxy-get'),
+    set: (next) => {
+      if (next === null || typeof next !== 'object') return Promise.reject(new Error('Invalid proxy settings'))
+      return ipcRenderer.invoke('ds-bot:proxy-set', {
+        mode: typeof next.mode === 'string' ? next.mode : '',
+        url: typeof next.url === 'string' ? next.url : '',
+        bypass: typeof next.bypass === 'string' ? next.bypass : '',
+      })
     },
   }
 }
@@ -682,10 +777,9 @@ function updatesBridge() {
 function frameless(height, material) {
   const root = document.documentElement
   root.dataset.windowsTitlebar = ''
-  root.style.setProperty('--dsh-windows-titlebar-height', `${height}px`)
-  // DSH keeps the dialog mask off the caption band, which then stays bright above a dimmed
-  // page; here the band is part of the page, so the mask covers it too.
-  root.style.setProperty('--dsh-frame-chrome-top', '0px')
+  root.style.setProperty('--bt-titlebar-h', `${height}px`)
+  // The band is part of the page, so dialog masks cover it too.
+  root.style.setProperty('--bt-chrome-top', '0px')
   // The traffic lights take their colors from the system.
   if (process.platform === 'win32') captionColors(material === 'mica')
 }
@@ -777,11 +871,11 @@ function captionColors(mica) {
     return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`
   }
   const column = () => {
-    if (!mica) return document.querySelector('div[class*="_sidebarCol"]') ?? document.querySelector('.dsb-frame')
-    const right = document.querySelector('div[class*="_rightbarCol"]')
+    if (!mica) return document.querySelector('.dsb-side, div[class*="_sidebarCol"]') ?? document.querySelector('.dsb-frame')
+    const right = document.querySelector('.bt-panel, div[class*="_rightbarCol"]')
     return right !== null && right.getBoundingClientRect().width > 0
       ? right
-      : (document.querySelector('div[class*="_centerCol"]') ?? document.querySelector('.dsb-frame'))
+      : (document.querySelector('.dsb-main, div[class*="_centerCol"]') ?? document.querySelector('.dsb-frame'))
   }
   const FRAME_ATTRS = [
     'style', 'class', 'data-rightbar-collapsed', 'data-rightbar-fullscreen',
@@ -803,8 +897,10 @@ function captionColors(mica) {
   const surface = () => {
     const start = column()
     // Opening or closing the right sidebar, drawer mask, or overlay layer changes the frame.
-    const nextFrame = start?.classList?.contains?.('dsb-frame') ? start : start?.parentElement ?? null
-    if (nextFrame !== null && nextFrame !== frame) {
+    const nextFrame = start?.classList?.contains?.('bt-panel')
+      ? (document.querySelector('.dsb-frame') ?? start.parentElement)
+      : (start?.classList?.contains?.('dsb-frame') ? start : start?.parentElement ?? null)
+    if (nextFrame !== null && nextFrame !== document.body && nextFrame !== frame) {
       frame = nextFrame
       watchFrame(frame)
     }
@@ -886,7 +982,7 @@ function captionColors(mica) {
     }
     if (relevant) queue(urgent)
   })
-  observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme', 'style'], childList: true })
+  observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme', 'data-bt-material', 'data-bt-bg', 'style'], childList: true })
   for (const child of document.body.children ?? []) watchPortal(child)
   observer.observe(document.head, { childList: true, subtree: true })
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-ds-theme-source', 'style'] })

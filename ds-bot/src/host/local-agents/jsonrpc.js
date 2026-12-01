@@ -14,9 +14,11 @@ export class JsonRpcPeer {
     this.closed = undefined
   }
 
-  // The process ended: every request still waiting fails.
+  // The process ended: every request still waiting fails, and any request made
+  // after this point fails at once instead of hanging for its full timeout.
   close(error = new Error('the connection closed')) {
-    for (const [, call] of this.pending) call.reject(error)
+    this.closeError ??= error
+    for (const [, call] of this.pending) call.reject(this.closeError)
     this.pending.clear()
     this.closed?.()
   }
@@ -29,6 +31,8 @@ export class JsonRpcPeer {
       const call = this.pending.get(message.id)
       if (call === undefined) return
       this.pending.delete(message.id)
+      // Runs before any later message: the caller sees the reply in arrival order.
+      try { call.onReply?.(message.result, message.error) } catch { /* the reply still settles */ }
       if (message.error !== undefined) call.reject(Object.assign(new Error(rpcErrorText(message.error.message)), { code: message.error.code, data: message.error.data }))
       else call.resolve(message.result)
       return
@@ -47,12 +51,14 @@ export class JsonRpcPeer {
     try { this.notificationHandler?.(message.method, message.params, message) } catch { /* one bad notice is dropped */ }
   }
 
-  request(method, params, { signal, timeout = 120_000 } = {}) {
+  request(method, params, { signal, timeout = 120_000, onReply } = {}) {
+    if (this.closeError !== undefined) return Promise.reject(this.closeError)
     if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('aborted'))
     const id = ++this.nextId
     return new Promise((resolve, reject) => {
       let timer
       const call = {
+        onReply,
         resolve: (value) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve(value) },
         reject: (error) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); reject(error) },
       }

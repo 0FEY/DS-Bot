@@ -9,11 +9,80 @@
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 
 const MAX_TITLE = 120
+
+// DSH's schedule service fans out one `[SCHEDULE CHANGE]` notice per involved Session
+// on EVERY edit — even one that changes nothing. Those notices pile up in a busy or
+// high-frequency chat and surface as the notification storm of #2373. DS Bot therefore
+// (a) never writes a no-op change itself, and (b) coalesces pending notices for the same
+// task so only the newest one survives. Only genuine changes may still notify.
+const SCHEDULE_CHANGE_PREFIX = '[SCHEDULE CHANGE]'
+
+// `formatScheduleLocalTime` exists on dsh-schedule 0.2.2-rc.x; older optional installs
+// may lack it entirely, and in strict pnpm plugin isolation the dynamic import may not
+// resolve at all. The no-op fast path only needs to mirror DSH's own edit output shape,
+// so when the real formatter cannot be imported a local `Intl` reproduction of the exact
+// same shape (`YYYY-MM-DDTHH:mm:ss±HH:MM` in the record's zone) is used instead of
+// silently degrading back into a real notice-storming edit.
+const localFallbackFormatters = {
+  formatScheduleLocalTime(record, instant) {
+    const tzid = record?.kind === 'rrule' && typeof record.rrule === 'string'
+      ? /(?:^|\n)DTSTART(?:;[^:\n;]*)*;TZID=([^:\n;]+)/m.exec(record.rrule)?.[1]
+      : undefined
+    const timeZone = record?.kind === 'rrule'
+      ? (tzid ?? 'UTC')
+      : (typeof record?.timeZone === 'string' && record.timeZone !== '' ? record.timeZone : 'UTC')
+    const parts = Object.fromEntries(
+      new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+        hourCycle: 'h23', timeZoneName: 'longOffset',
+      }).formatToParts(new Date(instant))
+        .filter(part => part.type !== 'literal')
+        .map(part => [part.type, part.value]),
+    )
+    const offset = parts.timeZoneName === 'GMT' ? '+00:00' : parts.timeZoneName.slice(3)
+    return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${offset}`
+  },
+}
+let scheduleFmtPromise = null
+const scheduleFormatters = () => {
+  if (scheduleFmtPromise === null) {
+    scheduleFmtPromise = import('@deepseek-ai/dsh-schedule')
+      .then(mod => (typeof mod?.formatScheduleLocalTime === 'function' ? mod : localFallbackFormatters))
+      .catch(() => localFallbackFormatters)
+  }
+  return scheduleFmtPromise
+}
+
+const textOfContent = content => (Array.isArray(content) ? content.map(block => block?.text ?? '').join('\n') : String(content ?? ''))
+
+// A `[SCHEDULE CHANGE]` notice's task id, or undefined for any other message
+// (including genuine `[SCHEDULE REMINDER]` deliveries, which must never be coalesced).
+const scheduleChangeTaskId = (message) => {
+  if (message?.source?.kind !== 'schedule') return undefined
+  const text = textOfContent(message.content)
+  if (!text.startsWith(SCHEDULE_CHANGE_PREFIX)) return undefined
+  const match = /^schedule_id_json: (.*)$/m.exec(text)
+  if (match === null) return undefined
+  try {
+    const id = JSON.parse(match[1])
+    return typeof id === 'string' && id !== '' ? id : undefined
+  } catch {
+    return undefined
+  }
+}
 // A time input reports HH:mm, or HH:mm:ss when the browser's picker shows seconds.
 const TIME = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/
 const withSeconds = time => (time.length === 5 ? `${time}:00` : time)
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
+const refused = message => Object.assign(new Error(message), { code: 'bot/refused' })
+
+const SCHEDULE_PLUGIN_MODULE = '@deepseek-ai/dsh-schedule'
+const SCHEDULE_PATCH_ID = 'schedule'
+const SCHEDULE_BUNDLE_RE = /^@deepseek-ai\/dsh-(?:experimental-)?(?:automation|schedule)(?:-bundle)?$/i
+const ENABLE_ATTACH_WAIT_MS = 3_000
 
 // What a group sees of a due reminder: DSH frames it for one Session's model
 // ("[SCHEDULE REMINDER]" with JSON fields); the group gets each prompt as one line.
@@ -90,12 +159,34 @@ function selectorOf(when) {
 }
 
 export function install(rt) {
-  const { ctx } = rt
+  const { ctx, state } = rt
   const SCHEDULE_ATTACH_GRACE_MS = rt.config?.scheduleAttachWaitMs ?? 10_000
   let service = null
   let disposed = false
+  let restartRequired = false
+  let enableInFlight = null
   let scheduleDeadline = typeof ctx.inject === 'function' ? Date.now() + SCHEDULE_ATTACH_GRACE_MS : 0
   let scheduleGraceTimer
+  const attachWaiters = new Set()
+
+  const settleAttachWaiters = (attached) => {
+    for (const resolve of [...attachWaiters]) resolve(attached)
+    attachWaiters.clear()
+  }
+  const waitForAttach = (ms = ENABLE_ATTACH_WAIT_MS) => {
+    if (service !== null) return Promise.resolve(true)
+    if (disposed) return Promise.resolve(false)
+    return new Promise((resolve) => {
+      const done = (attached) => {
+        clearTimeout(timer)
+        attachWaiters.delete(done)
+        resolve(attached)
+      }
+      const timer = setTimeout(() => done(service !== null), ms)
+      timer.unref?.()
+      attachWaiters.add(done)
+    })
+  }
 
   const clearGraceTimer = () => {
     if (scheduleGraceTimer === undefined) return
@@ -105,7 +196,7 @@ export function install(rt) {
 
   // DSH injects its schedule service after the plugin starts; while inside the attach
   // grace window, parts wait before archiving so unmoved reminders are not destroyed.
-  const schedulesPending = () => !disposed && typeof ctx.inject === 'function' && service === null && Date.now() < scheduleDeadline
+  const schedulesPending = () => !disposed && service === null && Date.now() < scheduleDeadline
 
   const armGraceRetry = () => {
     if (scheduleGraceTimer !== undefined || !schedulesPending()) return
@@ -114,6 +205,7 @@ export function install(rt) {
       scheduleGraceTimer = undefined
       if (disposed) return
       void rt.retireParts?.()
+      void rt.retireTasks?.()
       void rt.heldBack?.()?.catch?.(error => rt.warn('ds-bot: handing on input kept in earlier parts failed: %s', error))
     }, wait)
     scheduleGraceTimer.unref?.()
@@ -123,7 +215,9 @@ export function install(rt) {
     if (disposed) return
     const own = sub.schedule
     service = own
+    restartRequired = false
     clearGraceTimer()
+    settleAttachWaiters(true)
     sub.effect(() => () => {
       if (service === own) {
         service = null
@@ -131,15 +225,43 @@ export function install(rt) {
       }
     }, 'ds-bot: schedule service')
     void rt.retireParts?.()
+    void rt.retireTasks?.()
     void rt.heldBack?.()?.catch?.(error => rt.warn('ds-bot: handing on input kept in earlier parts failed: %s', error))
   }
   if (typeof ctx.inject === 'function') {
     ctx.effect(() => () => {
       disposed = true
       clearGraceTimer()
+      settleAttachWaiters(false)
     }, 'ds-bot: schedule attach grace')
     ctx.inject(['schedule'], attach)
   } else if (ctx.get?.('schedule') !== undefined) attach({ schedule: ctx.get('schedule'), effect: (execute, label) => ctx.effect(execute, label) })
+
+  // Only read pluginManager via ctx.get(...): real Cordis throws when accessing an
+  // uninjected service property directly on ctx.
+  const pluginManagerOf = () => ctx.get?.('pluginManager')
+  const diagnosticOf = (entry) => {
+    const raw = entry?.diagnostic ?? entry?.error?.diagnostic ?? (typeof entry?.error === 'string' ? entry.error : undefined)
+    return typeof raw === 'string' && raw.trim() !== '' ? raw.trim() : undefined
+  }
+  async function findScheduleTarget(pm) {
+    if (pm === undefined) return null
+    if (typeof pm.listPlugins === 'function') {
+      const plugins = await Promise.resolve(pm.listPlugins()).catch(() => [])
+      const row = Array.isArray(plugins)
+        ? plugins.find(entry => entry?.moduleName === SCHEDULE_PLUGIN_MODULE || entry?.patchId === SCHEDULE_PATCH_ID)
+        : undefined
+      if (row !== undefined) return { kind: 'plugin', row }
+    }
+    if (typeof pm.listBundles === 'function') {
+      const bundles = await Promise.resolve(pm.listBundles()).catch(() => [])
+      const bundle = Array.isArray(bundles)
+        ? bundles.find(entry => typeof entry?.name === 'string' && SCHEDULE_BUNDLE_RE.test(entry.name))
+        : undefined
+      if (bundle !== undefined) return { kind: 'bundle', bundle }
+    }
+    return null
+  }
 
   // The Bot (and group chat) a task's Session speaks for, the group chat for a group's
   // own Session, or nothing for a Session outside the team.
@@ -169,15 +291,71 @@ export function install(rt) {
   }
   const known = owner => owner !== undefined && (owner.botId === undefined ? rt.roomOf(owner.roomId) !== undefined : rt.botOf(owner.botId) !== undefined)
 
-  // A Host-wide task delivering to this team Session, or nothing.
+  // A Host-wide task delivering to this team Session (or already migrated from an earlier
+  // part / retired task session onto that owner's current Session), or nothing.
   const teamTask = async (id, sessionId) => {
-    if (ownerOf(sessionId) === undefined) return undefined
+    const owner = ownerOf(sessionId)
+    if (owner === undefined) return undefined
     const entry = (await service.catalog()).find(task => task.id === id)
-    return entry === undefined || sessionOf(entry) !== sessionId ? undefined : entry
+    if (entry === undefined) return undefined
+    const actual = sessionOf(entry)
+    if (actual === sessionId) return entry
+    const current = currentSessionOf(owner, sessionId)
+      ?? (owner.botId !== undefined && owner.roomId !== undefined
+        ? rt.roomOf(owner.roomId)?.sessions?.[owner.botId]
+        : undefined)
+    return current !== undefined && actual === current ? entry : undefined
   }
 
-  async function schedulesView() {
-    if (service === null) return { available: false, tasks: [] }
+  async function schedulesView({ remote = false } = {}) {
+    if (service === null) {
+      if (restartRequired) return { available: false, tasks: [], restartRequired: true }
+      const pm = pluginManagerOf()
+      const target = await findScheduleTarget(pm)
+      let canEnable = false
+      let reason
+      let error
+      let pending = false
+      if (target?.kind === 'plugin') {
+        const { row } = target
+        const entryId = row.entryId ?? row.id
+        if (row.enabled === false) {
+          reason = 'disabled'
+          canEnable = !remote && row.readOnlyReason === undefined && typeof entryId === 'string' && entryId !== '' && typeof pm.setPluginEnabled === 'function'
+        } else if (row.fiberPhase === 'failed' || row.status === 'error' || diagnosticOf(row) !== undefined) {
+          reason = 'error'
+          if (!remote) error = diagnosticOf(row)
+        } else if (schedulesPending() || row.fiberPhase === 'pending' || row.fiberPhase === 'loading' || row.fiberPhase === 'unloading') {
+          pending = true
+        } else {
+          // Enabled plugin with no live fiber past the startup/enable grace window
+          // (e.g. Cordis failed to import the module before creating a fiber):
+          // surface startup failure with recovery guidance instead of looping forever.
+          reason = 'error'
+        }
+      } else if (target?.kind === 'bundle') {
+        const { bundle } = target
+        if (bundle.enabled === false) {
+          reason = 'disabled'
+          canEnable = !remote && bundle.readOnlyReason === undefined && typeof pm.setBundleEnabled === 'function'
+        } else if (diagnosticOf(bundle) !== undefined) {
+          reason = 'error'
+          if (!remote) error = diagnosticOf(bundle)
+        } else if (schedulesPending()) {
+          pending = true
+        }
+      } else if (schedulesPending()) {
+        pending = true
+      }
+      return {
+        available: false,
+        tasks: [],
+        ...(canEnable ? { canEnable: true } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+        ...(error !== undefined ? { error } : {}),
+        ...(pending ? { pending: true } : {}),
+      }
+    }
     const now = Date.now()
     const tasks = []
     for (const entry of await service.catalog()) {
@@ -196,7 +374,56 @@ export function install(rt) {
   }
 
   const endpoints = {
-    schedules: () => schedulesView(),
+    schedules: (_body, meta) => schedulesView(meta),
+    async 'schedule-enable'() {
+      const readOnly = rt.readOnly?.()
+      if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
+      if (service !== null || restartRequired) return schedulesView()
+      if (enableInFlight !== null) return enableInFlight
+      enableInFlight = (async () => {
+        const pm = pluginManagerOf()
+        if (pm === undefined) throw refused('Scheduled tasks cannot be turned on from here.')
+        const target = await findScheduleTarget(pm)
+        if (target === null) throw refused('Scheduled tasks are not available in this installation.')
+        let outcome
+        if (target.kind === 'plugin') {
+          const { row } = target
+          const entryId = row.entryId ?? row.id
+          if (row.readOnlyReason !== undefined) throw refused('Scheduled tasks cannot be changed here.')
+          if (typeof entryId !== 'string' || entryId === '' || typeof pm.setPluginEnabled !== 'function') {
+            throw refused('Scheduled tasks cannot be turned on from here.')
+          }
+          outcome = await pm.setPluginEnabled(entryId, true)
+        } else {
+          const { bundle } = target
+          if (bundle.readOnlyReason !== undefined) throw refused('Scheduled tasks cannot be changed here.')
+          if (typeof pm.setBundleEnabled !== 'function') {
+            throw refused('Scheduled tasks cannot be turned on from here.')
+          }
+          outcome = await pm.setBundleEnabled(bundle.name, true)
+        }
+        if (outcome?.application === 'overridden' || outcome?.outcome === 'overridden') {
+          throw refused('Scheduled tasks are locked by your configuration.')
+        }
+        if (outcome?.error !== undefined || outcome?.application === 'failed' || outcome?.application === 'cancelled') {
+          const diagnostic = typeof outcome?.error?.diagnostic === 'string' ? outcome.error.diagnostic.trim() : ''
+          if (diagnostic !== '') throw refused(diagnostic)
+          const code = outcome?.error?.code
+          if (code === 'management-required' || code === 'unaddressable') {
+            throw refused('Scheduled tasks cannot be changed here.')
+          }
+          throw refused('Could not turn on scheduled tasks.')
+        }
+        if (outcome?.application === 'restart-required') {
+          restartRequired = true
+          return schedulesView()
+        }
+        scheduleDeadline = Math.max(scheduleDeadline, Date.now() + SCHEDULE_ATTACH_GRACE_MS)
+        await waitForAttach()
+        return schedulesView()
+      })().finally(() => { enableInFlight = null })
+      return enableInFlight
+    },
     async 'schedule-create'(body) {
       if (service === null) throw invalid('Automation tasks are off in DSH')
       const bot = rt.botOf(body.target)
@@ -261,9 +488,50 @@ export function install(rt) {
     },
   }
 
-  // A fresh part takes over the earlier part's active tasks: each is created again on
-  // the fresh Session before the old one goes, so a failure leaves it where it was.
-  async function moveSchedules(fromId, toId) {
+  let scheduleMoves = Promise.resolve()
+  const movesFrom = fromId => (state.legacyScheduleMoves ?? []).filter(move => move.fromId === fromId)
+  const saveMoves = moves => {
+    if (moves.length === 0) delete state.legacyScheduleMoves
+    else state.legacyScheduleMoves = moves
+    return rt.save({ required: true })
+  }
+  const forgetMoves = moves => saveMoves((state.legacyScheduleMoves ?? []).filter(move => !moves.includes(move)))
+
+  async function moveLegacySchedules(schedule, fromId, toId, canStopActivity) {
+    const records = await schedule.list({ sessionId: fromId })
+    const active = new Set(records.map(record => record.id))
+    const stale = movesFrom(fromId).filter(move => !active.has(move.id))
+    if (stale.length > 0) await forgetMoves(stale)
+    const toStop = []
+    for (const record of records) {
+      let move = movesFrom(fromId).find(move => move.id === record.id && typeof move.copyId === 'string')
+      if (move === undefined) {
+        const request = requestOf(record)
+        if (request === null || (request.at !== undefined && Date.parse(request.at) <= Date.now())) continue
+        const copy = await schedule.create(toId, request)
+        move = { fromId, id: record.id, copyId: copy.id }
+        const other = (state.legacyScheduleMoves ?? []).filter(item => item.fromId !== fromId || item.id !== record.id)
+        await saveMoves([...other, move])
+      } else {
+        // The earlier destination may already have moved or forwarded its reminders.
+        // Keep the exact copy and ensure its receipt made it to disk before deleting.
+        await rt.save({ required: true })
+      }
+      try {
+        await schedule.delete({ sessionId: fromId, id: record.id })
+      } catch (error) {
+        if (!canStopActivity) throw error
+        toStop.push(move)
+        rt.warn('ds-bot: earlier copy of task %s not removed: %s', record.title, error?.message ?? error)
+        continue
+      }
+      await forgetMoves([move])
+    }
+    if (toStop.length > 0) return () => forgetMoves(toStop)
+  }
+
+  async function moveSchedules(fromId, toId, { stopActivity = false, resolveTarget } = {}) {
+    if (fromId === toId && typeof resolveTarget !== 'function') return
     if (service === null) {
       if (schedulesPending()) {
         armGraceRetry()
@@ -271,29 +539,26 @@ export function install(rt) {
       }
       return
     }
-    // A Host-wide task changes its target in place and keeps its next firing; a
-    // paused one moves too, so it resumes in the Bot's current part.
-    if (hostWide(service)) {
-      for (const entry of await service.catalog()) {
+    const schedule = service
+    // A switch must see any reminders moved into its earlier part before it archives it.
+    // When `resolveTarget` is provided, re-evaluate the live destination inside the
+    // serialized `scheduleMoves` chain so recovery cannot move a reminder onto a part
+    // whose own migration already ran.
+    const move = scheduleMoves.then(async () => {
+      const targetId = typeof resolveTarget === 'function' ? resolveTarget() : toId
+      if (targetId === undefined || fromId === targetId) return
+      if (!hostWide(schedule)) return moveLegacySchedules(schedule, fromId, targetId, stopActivity)
+      // Moving in place keeps the next firing and carries paused tasks forward too.
+      for (const entry of await schedule.catalog()) {
+        // A task already delivering to the destination never shows up here: with
+        // `fromId !== targetId` its `sessionOf` is the target, not `fromId`, so the
+        // filter above already keeps it out — no separate skip is needed or reachable.
         if (entry.status === 'ended' || sessionOf(entry) !== fromId) continue
-        await service.edit({ id: entry.id, action: 'update', patch: { target: { kind: 'session', sessionId: toId } } })
+        await schedule.edit({ id: entry.id, action: 'update', patch: { target: { kind: 'session', sessionId: targetId } } })
       }
-      return
-    }
-    const records = await service.list({ sessionId: fromId })
-    for (const record of records) {
-      const request = requestOf(record)
-      if (request === null || (request.at !== undefined && Date.parse(request.at) <= Date.now())) continue
-      // A failed read or copy must prevent stopActivity from deleting an unmoved
-      // task. Equal requests can be separate tasks; copy each source record.
-      await service.create(toId, request)
-      try {
-        await service.delete({ sessionId: fromId, id: record.id })
-      } catch (error) {
-        // The copy is safe; archiving the earlier part will remove its old task.
-        rt.warn('ds-bot: earlier copy of task %s not removed: %s', record.title, error?.message ?? error)
-      }
-    }
+    })
+    scheduleMoves = move.catch(() => {})
+    return move
   }
 
   // DSH 0.2.2's task ids are Host-wide, so a Bot's schedule tools reach only the tasks
@@ -316,8 +581,104 @@ export function install(rt) {
   // caller's page (catalog() keeps list()'s order), and the other chats' tasks in that
   // range are dropped. A page whose tasks span more than one Host page comes back
   // short; total still counts all of the caller's tasks, so the next offset goes on.
+  //
+  // `schedule_edit` writes every field it is given, and DSH announces every write to all
+  // involved Sessions. Batch rewrites (the migration pattern of #2373) mostly re-write
+  // what is already stored, so a patch whose every field already matches the record is
+  // answered from cache and never reaches the service at all. Whenever ANY field is a
+  // real change, the complete caller patch goes through untouched: fields are never
+  // stripped against an unguarded catalog snapshot, because a concurrent write in
+  // between would silently drop part of the update while reporting success.
+  //
+  // Both filters share this single `tools/execute` listener so plugin hook registration
+  // order stays identical for downstream listeners (such as secret redaction).
   ctx.on('tools/execute', async function listOwnSchedules(exec, next) {
-    if (exec.name !== 'schedule_list' || service === null || !hostWide(service)) return next()
+    if (service === null || !hostWide(service)) return next()
+    if (exec.name === 'schedule_edit') {
+      // The no-op fast path answers from cache instead of running the tool, so it must never
+      // bypass DSH's own caller authorization: a call without an Agent is `internal_error` in
+      // DSH, and a delegated subagent is refused as `subagent_session`. Both must reach the
+      // real tool unchanged.
+      const agent = exec.agent
+      if (agent === undefined || agent === null) return next()
+      const delegationDepth = Math.max(agent.session?.header?.delegationDepth ?? 0, agent.options?.subagentDepth ?? 0)
+      if (!Number.isSafeInteger(delegationDepth) || delegationDepth < 0 || delegationDepth > 0) return next()
+      const args = exec.arguments
+      if (args?.action !== 'update' || typeof args.id !== 'string' || args.id === '') return next()
+      let entry
+      try {
+        await rt.load()
+        entry = (await service.catalog()).find(task => task.id === args.id)
+      } catch {
+        return next()
+      }
+      if (entry === undefined) return next()
+      // The optimistic lock is part of the write contract: a caller editing against a stale
+      // `updatedAt` must hit the real service so it gets `schedule_conflict` and nothing
+      // changes — even when every field it passed already matches the current record.
+      if (args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== (entry.updatedAt ?? null)) return next()
+
+      // Explicit timing (`rrule`, and any other timing selector) or `target` fields are NEVER
+      // no-ops, even when their value matches the stored record: DSH validates the target
+      // Session on ANY explicit timing or target update (an archived target session must be
+      // rejected even if nothing about the timing or destination would change), and a timing
+      // re-arm recomputes the next occurrence. Only `title`, `prompt` and the `active:false`
+      // pause of an already-paused task can ever be answered from cache.
+      const TIMING_OR_TARGET_FIELDS = ['rrule', 'at', 'every', 'cron', 'timezone', 'timing', 'target']
+      if (TIMING_OR_TARGET_FIELDS.some(field => args[field] !== undefined)) return next()
+
+      // A field counts as "same as stored" only toward the pure no-op decision below. The
+      // fields themselves are NEVER rewritten: without `expectedUpdatedAt` the caller's lock
+      // is unguarded, so this catalog snapshot can already be stale the moment it is read.
+      // Stripping a field whose stored value a concurrent writer changed in between would
+      // silently drop part of the caller's requested patch while reporting success — the
+      // complete caller patch must reach DSH's authoritative atomic update untouched.
+      const same = (field) => {
+        if (field === 'title') return typeof args.title === 'string' && args.title.trim() === entry.title
+        if (field === 'prompt') return typeof args.prompt === 'string' && args.prompt.trim() === entry.prompt
+        if (field === 'active') {
+          // active:true is NEVER a no-op, even on an already-active task: DSH validates the
+          // target and recomputes the next fire time (and answers not_future when a one-time
+          // task has no occurrence left), so it must always reach the real service. Only
+          // active:false on an already-paused task cannot change anything at all.
+          return args.active === false && entry.status === 'paused'
+        }
+        return false
+      }
+      const fields = ['title', 'prompt', 'active'].filter(field => args[field] !== undefined)
+      if (fields.length === 0) return next()
+      const anyChanging = fields.some(field => !same(field))
+      if (anyChanging) return next()
+
+      // Nothing in the patch would change: answer with the task as it stands, in the exact
+      // shape DSH's own edit result takes, so the caller believes the write it asked for.
+      // Any failure to reproduce that shape falls back to the real edit rather than risking
+      // a malformed cached answer.
+      try {
+        const mod = await scheduleFormatters()
+        if (mod === null) return next()
+        const { involvedSessionIds: _involved, createdAt: _created, executionActive: _execution, deliveryFloorEndsAt: _floor, lastDelivery, ...record } = entry
+        return {
+          isError: false,
+          value: {
+            ...record,
+            ...(typeof entry.scheduledAt === 'string'
+              ? { scheduledAtLocal: mod.formatScheduleLocalTime(entry, entry.scheduledAt) }
+              : {}),
+            ...(lastDelivery === undefined ? {} : {
+              lastDelivery: {
+                scheduledAt: lastDelivery.scheduledAt,
+                deliveredAt: lastDelivery.deliveredAt,
+                targetSessionId: lastDelivery.targetSessionId,
+              },
+            }),
+          },
+        }
+      } catch {
+        return next()
+      }
+    }
+    if (exec.name !== 'schedule_list') return next()
     await rt.load()
     const own = rt.isBotSession(exec.agent?.id) ? ownerOf(exec.agent.id) : undefined
     if (own === undefined) return next()
@@ -352,5 +713,28 @@ export function install(rt) {
     return { ...result, value: { ...result.value, items, shown: items.length, total: positions.length, limit, offset } }
   })
 
-  Object.assign(rt, { scheduleEndpoint: (endpoint, body) => endpoints[endpoint](body ?? {}), moveSchedules, schedulesPending })
+  // DSH injects one `[SCHEDULE CHANGE]` notice per involved Session per edit, with no
+  // cross-edit deduplication. A batch rewrite therefore leaves several obsolete notices
+  // for the same task pending in one chat, and they surface one batch per turn as noise.
+  // Every notice already describes the task's CURRENT state and needs no action, so when
+  // a newer notice for the same task arrives, pending older ones for it are obsolete and
+  // are dropped here; reminders and messages of any other kind are never touched.
+  ctx.on('agent/inbox/inserted', ({ agent, message } = {}) => {
+    if (message === undefined || message === null) return
+    const taskId = scheduleChangeTaskId(message)
+    if (taskId === undefined) return
+    const inbox = agent?.inbox
+    if (typeof inbox?.remove !== 'function') return
+    const insertedId = message.id
+    for (const list of [inbox.nextStep ?? [], inbox.nextTurn ?? []]) {
+      for (const pending of [...list]) {
+        if (pending === message || (insertedId !== undefined && pending?.id === insertedId)) continue
+        if (scheduleChangeTaskId(pending) !== taskId) continue
+        if (typeof pending?.id !== 'string' || pending.id === '') continue
+        try { inbox.remove(pending.id) } catch { /* a notice that already left the inbox is gone anyway */ }
+      }
+    }
+  })
+
+  Object.assign(rt, { scheduleEndpoint: (endpoint, body, meta) => endpoints[endpoint](body ?? {}, meta ?? {}), moveSchedules, schedulesPending })
 }

@@ -661,10 +661,10 @@ test('capability tool descriptions and attach results explain approval', async t
     {
       transport: 'How to reach an MCP server: a local command or an HTTP URL',
       command: 'Program that starts a local MCP server',
-      args: 'Arguments for command',
-      env: 'Environment variables for command; write $DSH_SECRET_<NAME> to insert a saved secret instead of the value',
-      url: 'MCP server URL; write $DSH_SECRET_<NAME> in the path or query to insert a saved secret, URL-encoded. Prefer headers for keys',
-      headers: 'HTTP headers; write $DSH_SECRET_<NAME> to insert a saved secret instead of the value',
+      args: 'Arguments for command; write $DSH_SECRET_<NAME> or a one-time secret-ref:<32hex> handle instead of a raw key',
+      env: 'Environment variables for command; write $DSH_SECRET_<NAME> or a one-time secret-ref:<32hex> handle to insert a secret instead of the value',
+      url: 'MCP server URL; write $DSH_SECRET_<NAME> or a one-time secret-ref:<32hex> handle in the path or query to insert a secret, URL-encoded. Prefer headers for keys',
+      headers: 'HTTP headers; write $DSH_SECRET_<NAME> or a one-time secret-ref:<32hex> handle to insert a secret instead of the value',
       content: 'Skill instructions',
     },
   )
@@ -1022,4 +1022,78 @@ test('a failed HTTP MCP mount does not show the encoded secret from its URL', as
   const status = env.rt.capabilityStatusesView().chief['exa-cap']
   assert.equal(status.state, 'error')
   assert.equal(status.error, 'Connection failed: fetch https://mcp.exa.test/mcp?apiKey=[secret:EXA_API_KEY]')
+})
+
+test('startup tracks only already-live Agents when ctx.agents exists and skips cold sessions', async t => {
+  const state = team()
+  state.capabilities = { items: { echo: { ...mcp('echo'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 } } }
+  state.bots.chief.capabilities = ['echo']
+  state.bots.worker.capabilities = ['echo']
+  const resolved = []
+  const warnings = []
+  let liveChief
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      liveChief = testAgent('chief', mounts, skills)
+      const liveMap = new Map([['chief', liveChief]])
+      ctx.agents = { get: id => liveMap.get(id) }
+      rt.chatOf = botId => botId
+      rt.groupSessionsOf = botId => botId === 'chief' ? ['cold-group-chief'] : []
+      rt.resolveAgent = async sessionId => {
+        resolved.push(sessionId)
+        const error = new Error(`resume failed for session "${sessionId}"`)
+        error.code = 'gateway/internal'
+        throw error
+      }
+      rt.warn = (...args) => warnings.push(args.join(' '))
+    },
+  })
+  t.after(() => env.dispose())
+  await new Promise(resolve => setImmediate(resolve))
+  await env.rt.scheduleCapabilitiesReconcile()
+  assert.equal(resolved.includes('chief'), false)
+  assert.equal(resolved.includes('worker'), false)
+  assert.equal(resolved.includes('cold-group-chief'), false)
+  assert.deepEqual(warnings.filter(line => line.includes('capability')), [])
+  assert.deepEqual(env.mounts.map(mount => mount.sessionId), ['chief'])
+
+  // Missing sessions during explicit attachment do not emit noisy resolve warnings.
+  env.rt.resolveAgent = async sessionId => {
+    const error = new Error(`session "${sessionId}" not found`)
+    error.code = 'session/not-found'
+    throw error
+  }
+  await env.rt.changeCapabilityAttachment('attach', { name: 'echo' }, 'helper')
+  assert.deepEqual(warnings.filter(line => line.includes('capability')), [])
+})
+
+test('capabilities startup and attachment tolerate a throwing Cordis ctx.agents getter', async t => {
+  const state = team()
+  state.capabilities = { items: { echo: { ...mcp('echo'), approved: true, createdBy: 'chief', createdAt: 1, updatedAt: 1 } } }
+  state.bots.chief.capabilities = ['echo']
+  const warnings = []
+  const env = await setup({
+    state,
+    beforeLoad: ({ ctx, rt, mounts, skills }) => {
+      Object.defineProperty(ctx, 'agents', {
+        configurable: true,
+        get() { throw new Error('cannot get property "agents" without inject') },
+      })
+      const existing = Object.fromEntries(['chief', 'worker'].map(id => [id, testAgent(id, mounts, skills)]))
+      rt.chatOf = botId => botId
+      rt.groupSessionsOf = () => []
+      rt.resolveAgent = async id => existing[id]
+      rt.warn = (...args) => warnings.push(args.join(' '))
+    },
+  })
+  t.after(() => env.dispose())
+  await new Promise(resolve => setImmediate(resolve))
+  await env.rt.scheduleCapabilitiesReconcile()
+  assert.deepEqual(warnings.filter(line => line.includes('capability')), [])
+  assert.deepEqual(env.mounts.map(mount => mount.sessionId), ['chief'])
+  await env.rt.changeCapabilityAttachment('attach', { name: 'echo' }, 'worker')
+  await env.rt.scheduleCapabilitiesReconcile()
+  assert.deepEqual(warnings.filter(line => line.includes('capability')), [])
+  assert.deepEqual(env.mounts.map(mount => mount.sessionId).sort(), ['chief', 'worker'])
 })

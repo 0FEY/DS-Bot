@@ -6,6 +6,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join, posix, win32 } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
+import { isInjectedGitConfigEnvKey } from '../git-config-env.js'
 
 // The CLI signs in by itself; an API key or another agent's backend variable in
 // our environment would shadow that or leak, so neither reaches the child.
@@ -36,12 +37,18 @@ function setCaseInsensitiveEnv(env, name, value) {
   env[name] = value
 }
 
+export function isDroppedEnvKey(key) {
+  const upper = String(key ?? '').toUpperCase()
+  return isInjectedGitConfigEnvKey(upper)
+    || DROP_EXACT.has(upper)
+    || DROP_PREFIX.some(prefix => upper.startsWith(prefix))
+}
+
 export function cleanEnv(extra = {}) {
   const env = {}
   for (const [key, value] of Object.entries(process.env)) {
-    const upper = key.toUpperCase()
     // Git's injected config is one group; dropping only KEY leaves COUNT/VALUE malformed.
-    if (/^GIT_CONFIG_(?:COUNT|PARAMETERS|(?:KEY|VALUE)_\d+)$/.test(upper) || DROP_EXACT.has(upper) || DROP_PREFIX.some(prefix => upper.startsWith(prefix))) continue
+    if (isDroppedEnvKey(key)) continue
     env[key] = value
   }
   // A CLI found outside our sparse PATH (a script with `#!/usr/bin/env node`)
@@ -69,9 +76,24 @@ export function probeEnv(extra = {}) {
   return withProbeEnv(cleanEnv(extra))
 }
 
-function probeEnvWithOverride(overrideEnv) {
-  const key = findEnvKey(overrideEnv, 'MISE_OFFLINE')
-  return probeEnv(key === undefined ? {} : { [key]: String(overrideEnv[key]) })
+// Builds a probe environment from sanitized host env + explicit caller/profile
+// overrides (CLAUDE_CONFIG_DIR, CODEX_HOME, MISE_OFFLINE, etc.)
+// without leaking dropped host secrets or losing PATH when overrideEnv is sparse.
+function probeEnvWithOverride(overrideEnv, extraEnv) {
+  const merged = {}
+  if (overrideEnv !== undefined && overrideEnv !== null && overrideEnv !== process.env) {
+    for (const [key, value] of Object.entries(overrideEnv)) {
+      if (value === undefined || isDroppedEnvKey(key)) continue
+      setCaseInsensitiveEnv(merged, key, String(value))
+    }
+  }
+  if (extraEnv !== undefined && extraEnv !== null) {
+    for (const [key, value] of Object.entries(extraEnv)) {
+      if (value === undefined || isDroppedEnvKey(key)) continue
+      setCaseInsensitiveEnv(merged, key, String(value))
+    }
+  }
+  return probeEnv(merged)
 }
 
 export function agentEnv(executable, env, { platform = process.platform, find = name => findExecutable(name, { platform, env }) } = {}) {
@@ -143,6 +165,7 @@ export function runProbeCommand(file, args, {
   maxOutputBytes = MAX_PROBE_OUTPUT_BYTES,
   signal,
   spawnOptions = {},
+  spawnCommand = spawn,
 } = {}) {
   if (signal?.aborted) {
     return Promise.resolve({ ok: false, timedOut: false, aborted: true, overflowed: false, stdout: '', stderr: '', code: null, signal: null, error: new Error('probe aborted') })
@@ -154,7 +177,7 @@ export function runProbeCommand(file, args, {
     const processGroup = process.platform !== 'win32'
     let child
     try {
-      child = spawn(file, args, {
+      child = spawnCommand(file, args, {
         ...spawnOptions,
         env: withProbeEnv(env ?? cleanEnv()),
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -342,8 +365,14 @@ export function findExecutable(name, { platform = process.platform, env = proces
   const extensions = windows && !hasExtension ? pathExt : ['']
   const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH'
   const dirs = windows ? [...(env[pathKey] ?? '').split(';').filter(Boolean), ...(platform === process.platform ? searchDirs() : [])] : searchDirs()
+  const seen = windows ? new Set() : undefined
   for (const dir of dirs) {
-    if (windows && !win32.isAbsolute(dir)) continue
+    if (seen !== undefined) {
+      if (!win32.isAbsolute(dir)) continue
+      const key = win32.normalize(dir).replace(/\\+$/u, '')
+      if (seen.has(key)) continue
+      seen.add(key)
+    }
     for (const ext of extensions) {
       const path = pathJoin(dir, `${name}${ext}`)
       if (fileExists(path)) return path
@@ -370,10 +399,12 @@ function shimLaunch(shim, dir, { exists, find }) {
   const line = shim.split(/\r?\n/u).filter(text => text.includes('%*')).at(-1) ?? ''
   const paths = [...line.matchAll(/"([^"]+)"/gu)].map(match => match[1])
   if (paths.length === 0) return undefined
-  const expand = path => win32.resolve(dir, path.replace(/^%~?dp0%?\\?/iu, ''))
-  const target = expand(paths.at(-1))
+  const stripShimDir = path => path.replace(/^%~?dp0%?\\?/iu, '')
+  const script = stripShimDir(paths.at(-1))
+  if (/%[^%\\/]+%/u.test(script)) return undefined
+  const target = win32.resolve(dir, script)
   if (paths.length === 1 && /\.exe$/iu.test(target)) return { file: target }
-  const named = paths.length > 1 && paths[0] !== '%_prog%' ? expand(paths[0]) : undefined
+  const named = paths.length > 1 && paths[0] !== '%_prog%' ? win32.resolve(dir, stripShimDir(paths[0])) : undefined
   const program = SHIM_PROGRAM.exec(shim)?.[1] ?? 'node'
   const runner = named !== undefined && exists(named) ? named : exists(win32.join(dir, `${program}.exe`)) ? win32.join(dir, `${program}.exe`) : find(program)
   return runner !== undefined && /\.exe$/iu.test(runner) ? { file: runner, script: target } : undefined
@@ -508,6 +539,67 @@ async function probeMacKeychain({ service, services, account }, spawnKeychain, t
   return results.every(result => result === true) ? true : null
 }
 
+function cmdkeyExecutable(env) {
+  const root = envValue(env, 'SystemRoot', 'win32')
+  return root !== '' && win32.isAbsolute(root) ? win32.join(root, 'System32', 'cmdkey.exe') : 'cmdkey.exe'
+}
+
+// `cmdkey /list` outputs only Target/Type/User metadata (never secrets). Each
+// credential is an indented block whose first line carries the target after a
+// localized label (e.g. `Target: LegacyGeneric:target=gemini:antigravity` or
+// `目标: LegacyGeneric:target=gemini:antigravity`, even if the localized prefix
+// came from a non-UTF-8 OEM codepage).
+export function cmdkeyHasTarget(stdout, target) {
+  const wanted = String(target ?? '').trim().toLowerCase()
+  if (wanted === '') return false
+  let prevIndented = false
+  for (const rawLine of String(stdout ?? '').split(/\r?\n/u)) {
+    const trimmed = rawLine.trim()
+    if (trimmed === '') {
+      prevIndented = false
+      continue
+    }
+    const indented = /^[ \t]/u.test(rawLine)
+    const isEntryFirstLine = indented && !prevIndented
+    prevIndented = indented
+    if (!isEntryFirstLine) continue
+    const typed = /(?:^|[\s:：\ufffd])(?:[A-Za-z]+:)?target=(.+)$/u.exec(trimmed)
+    let entryTarget
+    if (typed !== null) {
+      entryTarget = typed[1].trim().toLowerCase()
+    } else {
+      const sep = trimmed.search(/[:：]/u)
+      if (sep === -1) continue
+      entryTarget = trimmed.slice(sep + 1).trim().toLowerCase()
+    }
+    if (entryTarget === wanted) return true
+  }
+  return false
+}
+
+async function probeWinCred({ target, targets }, { env, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline }) {
+  const list = targets ?? (target === undefined ? [] : [target])
+  if (list.length === 0 || signal?.aborted) return null
+  const primary = cmdkeyExecutable(env)
+  const candidates = primary === 'cmdkey.exe' ? [primary] : [primary, 'cmdkey.exe']
+  for (const file of candidates) {
+    const remaining = Math.min(deadline - Date.now(), timeoutMs, KEYCHAIN_TIMEOUT_MS)
+    if (remaining <= 0 || signal?.aborted) return null
+    const result = await runProbeCommand(file, ['/list'], {
+      timeoutMs: remaining,
+      forceKillAfterMs,
+      maxOutputBytes,
+      signal,
+      env: probeEnvWithOverride(env),
+      spawnCommand: spawnWinCred,
+    })
+    if (result.error?.code === 'ENOENT' && file !== 'cmdkey.exe') continue
+    if (!result.ok) return null
+    return list.every(name => cmdkeyHasTarget(result.stdout, name)) ? true : null
+  }
+  return null
+}
+
 // The per-user data folder as CodeBuddy resolves it from the home directory
 // (it ignores XDG_DATA_HOME and LOCALAPPDATA).
 const APP_DATA = { darwin: ['Library', 'Application Support'], win32: ['AppData', 'Local'] }
@@ -590,33 +682,108 @@ function probeFile(file, { loggedOut, has = [], stringGroups = [], tomlStrings =
 
 const isAbsoluteFor = (value, platform) => (platform === 'win32' ? win32.isAbsolute(value) : (posix.isAbsolute(value) || isAbsolute(value)))
 
-function envValue(env, name, platform) {
+function rawEnvValue(env, name, platform) {
   if (env === undefined || env === null || name === undefined) return ''
-  if (platform !== 'win32') return String(env[name] ?? '').trim()
-  const upper = name.toUpperCase()
-  const key = Object.keys(env).find(candidate => candidate.toUpperCase() === upper)
-  return key === undefined ? '' : String(env[key] ?? '').trim()
+  const key = platform === 'win32' ? findEnvKey(env, name.toUpperCase()) : name
+  return key === undefined ? '' : String(env[key] ?? '')
 }
 
-function resolvePlatformFile(spec, home, platform, env) {
+const envValue = (env, name, platform) => rawEnvValue(env, name, platform).trim()
+
+function probeGrokAuth(home, platform, env, isolated) {
+  let file = rawEnvValue(env, 'GROK_AUTH_PATH', platform)
+  if (!file) {
+    const root = rawEnvValue(env, 'GROK_HOME', platform) || (isolated ? '' : join(home, '.grok'))
+    if (!root) return null
+    file = join(root, 'auth.json')
+  }
+  // Relative overrides depend on the CLI's working directory, which the inventory does not know.
+  if (!isAbsoluteFor(file, platform) || !isFile(file)) return null
+  const store = readJsonFile(file)
+  if (!store || typeof store !== 'object' || Array.isArray(store)) return null
+  // Grok stores browser logins by scope. Logout can leave an empty map on disk.
+  const signedIn = Object.values(store).some(session => {
+    if (session?.auth_mode !== 'oidc' || !isNonEmptyString(session.key)) return false
+    if ([session.refresh_token, session.oidc_issuer, session.oidc_client_id].every(isNonEmptyString)) return true
+    // Grok falls back to a 30-day lifetime when the issuer did not supply an expiry.
+    const expiresAt = session.expires_at == null
+      ? Date.parse(session.create_time) + 30 * 24 * 60 * 60 * 1000
+      : Date.parse(session.expires_at)
+    return expiresAt > Date.now()
+  })
+  return signedIn ? true : null
+}
+
+function resolvePlatformFile(spec, home, platform, env, { isolated = false } = {}) {
   const entry = spec[platform] ?? spec.default
   if (entry === undefined) return undefined
   const envRoot = envValue(env, entry.env, platform)
-  const base = envRoot !== '' && isAbsoluteFor(envRoot, platform) ? envRoot : join(home, ...(entry.base ?? []))
-  return join(base, ...entry.path)
+  if (envRoot !== '' && isAbsoluteFor(envRoot, platform)) return join(envRoot, ...entry.path)
+  // An isolated profile must not silently fall back to the default global home directory.
+  if (isolated) return undefined
+  return join(home, ...(entry.base ?? []), ...entry.path)
 }
 
-function probeOne(executable, check, { home, platform, env, spawnKeychain, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline }) {
+function resolveSimpleFile(check, home, platform, env, { isolated = false } = {}) {
+  if (check.envDir !== undefined) {
+    const envRoot = envValue(env, check.envDir, platform)
+    if (envRoot !== '' && isAbsoluteFor(envRoot, platform)) {
+      return join(envRoot, ...check.file.slice(1))
+    }
+  }
+  if (isolated) return undefined
+  return join(home, ...check.file)
+}
+
+function hasIsolatedProfileEnv(env, extraEnv, isolated) {
+  if (isolated === true) return true
+  const checkKeys = (obj, keys) => obj !== undefined && obj !== null
+    && Object.keys(obj).some(key => keys.includes(key.toUpperCase()) && String(obj[key] ?? '').trim() !== '')
+  if (checkKeys(extraEnv, ['CLAUDE_CONFIG_DIR', 'CODEX_HOME'])) return true
+  if (env !== process.env && checkKeys(env, ['CLAUDE_CONFIG_DIR', 'CODEX_HOME'])) return true
+  return false
+}
+
+function mergeExtraEnv(base, extra) {
+  if (extra === undefined || extra === null) return base
+  const merged = base !== undefined && base !== null ? { ...base } : {}
+  for (const [key, value] of Object.entries(extra)) {
+    if (value !== undefined) setCaseInsensitiveEnv(merged, key, value)
+  }
+  return merged
+}
+
+function probeOne(executable, check, { home, platform, env, extraEnv, isolated, spawnKeychain, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline }) {
   if (signal?.aborted) return Promise.resolve(null)
+  const isIsolated = hasIsolatedProfileEnv(env, extraEnv, isolated)
+  // Isolated profiles must read file-probe roots only from their own `extraEnv`,
+  // never falling back to host process.env values like APPDATA or XDG_DATA_HOME.
+  const fileEnv = isIsolated
+    ? (isolated === true || (extraEnv !== undefined && extraEnv !== null) ? (extraEnv ?? {}) : env)
+    : mergeExtraEnv(env, extraEnv)
   if (check.macKeychain !== undefined) {
+    // macOS Keychain stores the global default account; never attribute it to an isolated profile.
+    if (isIsolated) return Promise.resolve(null)
     return platform === 'darwin' ? probeMacKeychain(check.macKeychain, spawnKeychain, timeoutMs, signal) : Promise.resolve(null)
   }
-  if (check.file !== undefined) return Promise.resolve(probeFile(join(home, ...check.file)))
+  if (check.winCred !== undefined) {
+    // Windows Credential Manager stores the global default account; never attribute it to an isolated profile.
+    if (isIsolated) return Promise.resolve(null)
+    return platform === 'win32'
+      ? probeWinCred(check.winCred, { env, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
+      : Promise.resolve(null)
+  }
+  if (check.grokAuth === true) return Promise.resolve(probeGrokAuth(home, platform, fileEnv, isIsolated))
+  if (check.file !== undefined) {
+    const file = resolveSimpleFile(check, home, platform, fileEnv, { isolated: isIsolated })
+    return Promise.resolve(file === undefined ? null : probeFile(file))
+  }
   if (check.appDataFile !== undefined) {
+    if (isIsolated) return Promise.resolve(null)
     return Promise.resolve(probeFile(join(home, ...(APP_DATA[platform] ?? ['.local', 'share']), ...check.appDataFile.path), check.appDataFile))
   }
   if (check.platformFile !== undefined) {
-    const file = resolvePlatformFile(check.platformFile, home, platform, env)
+    const file = resolvePlatformFile(check.platformFile, home, platform, fileEnv, { isolated: isIsolated })
     return Promise.resolve(file === undefined ? null : probeFile(file, check.platformFile))
   }
   if (check.args === undefined) return Promise.resolve(null)
@@ -629,7 +796,7 @@ function probeOne(executable, check, { home, platform, env, spawnKeychain, timeo
       forceKillAfterMs,
       maxOutputBytes,
       signal,
-      env: probeEnvWithOverride(env),
+      env: probeEnvWithOverride(env, extraEnv),
       spawnOptions: launch.options,
     }).then((result) => {
       if (result.timedOut || result.aborted || result.overflowed) return null
@@ -642,11 +809,11 @@ function probeOne(executable, check, { home, platform, env, spawnKeychain, timeo
 
 // true, false, or null when the check cannot tell. Only a CLI's status command
 // can say false; a missing credential in one store proves nothing.
-export async function probeSignIn(executable, check, { home = homedir(), platform = process.platform, env = process.env, spawnKeychain = spawn, timeoutMs = SIGN_IN_TIMEOUT_MS, forceKillAfterMs = PROBE_FORCE_KILL_AFTER_MS, maxOutputBytes = MAX_PROBE_OUTPUT_BYTES, signal } = {}) {
+export async function probeSignIn(executable, check, { home = homedir(), platform = process.platform, env = process.env, extraEnv, isolated = false, spawnKeychain = spawn, spawnWinCred = spawn, timeoutMs = SIGN_IN_TIMEOUT_MS, forceKillAfterMs = PROBE_FORCE_KILL_AFTER_MS, maxOutputBytes = MAX_PROBE_OUTPUT_BYTES, signal } = {}) {
   const deadline = Date.now() + timeoutMs
   for (let current = check; current !== undefined; current = current.fallback) {
     if (signal?.aborted) return null
-    const result = await probeOne(executable, current, { home, platform, env, spawnKeychain, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
+    const result = await probeOne(executable, current, { home, platform, env, extraEnv, isolated, spawnKeychain, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
     if (signal?.aborted) return null
     if (result !== null) return result
   }

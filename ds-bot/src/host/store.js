@@ -3,7 +3,7 @@
 // or group chat it belongs to.
 import { createHash, randomUUID } from 'node:crypto'
 import { copyFileSync, mkdirSync, readFileSync, statSync } from 'node:fs'
-import { mkdir, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, open as openFile, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { LEGACY_THEMES, MAX_EXCHANGES, ROOM_MODES, SECTION_COLORS, SECTION_NAME_MAX, TEXT_KEPT } from './constants.js'
 import { replaceFile } from './files.js'
@@ -11,6 +11,7 @@ import { homeLock } from './home-lock.js'
 import { currentColor, headOf, normalize, unquote } from './text.js'
 import { isActiveTask } from './threads.js'
 import { AMBIGUOUS_OLD_ROUTES, legacyRoute } from './local-agents/engines.js'
+import { cleanSemver } from '../shared/semver.js'
 
 // A table read that sees only the keys the table holds itself. Ids that come from
 // outside (a request body, a tool argument, a name a model gives) go through this, so
@@ -25,6 +26,8 @@ export const own = (table, key) => (table != null && Object.hasOwn(table, key) ?
 // plain ids because `.` is disallowed in plain ids.
 const SAFE_SEGMENT_ID = /^[a-z0-9_-]{1,120}$/
 const WIN_RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
+const SEGMENT_NOTE_CONCURRENCY = 16
+const NOTE_MISSING_TTL_MS = 5_000
 export function segmentNoteFile(sessionId) {
   const raw = String(sessionId ?? '')
   if (SAFE_SEGMENT_ID.test(raw) && !WIN_RESERVED.test(raw)) return `${raw}.md`
@@ -32,13 +35,27 @@ export function segmentNoteFile(sessionId) {
   return `h.${digest}.md`
 }
 
+async function eachLimited(items, limit, work) {
+  if (items.length === 0) return
+  let next = 0
+  const lane = async () => {
+    while (next < items.length) {
+      const item = items[next]
+      next += 1
+      await work(item)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane))
+}
+
 export function install(rt) {
   const { ctx, home, statePath } = rt
 
-  /** @type {{version:1, workspaceId?:string, mainBotIds:string[], bots:Record<string,any>, privateArchives:any[], rooms:Record<string,any>, agents:Record<string,any>, sections:any[], capabilities:{items:Record<string,any>}, exchanges:any[], exchangeTurns:Record<string,number[]>, revision:number}} */
-  const state = { version: 1, mainBotIds: [], bots: {}, privateArchives: [], rooms: {}, agents: {}, sections: [], capabilities: { items: {} }, plugins: { slots: {}, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {} }, exchanges: [], exchangeTurns: {}, works: {}, closedWorks: {}, pairLoops: {}, workSeq: 0, requests: {}, questions: {}, views: {}, closedCards: {}, prefs: {}, switching: {}, revision: 0 }
+  /** @type {{version:1, lastSeenVersion?:string, workspaceId?:string, mainBotIds:string[], bots:Record<string,any>, privateArchives:any[], rooms:Record<string,any>, agents:Record<string,any>, sections:any[], capabilities:{items:Record<string,any>}, exchanges:any[], exchangeTurns:Record<string,number[]>, contextParts:Record<string,any>, revision:number}} */
+  const state = { version: 1, mainBotIds: [], bots: {}, privateArchives: [], rooms: {}, agents: {}, sections: [], capabilities: { items: {} }, plugins: { slots: {}, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {} }, exchanges: [], exchangeTurns: {}, works: {}, closedWorks: {}, pairLoops: {}, workSeq: 0, requests: {}, questions: {}, views: {}, closedCards: {}, closedCardSeqs: {}, prefs: {}, switching: {}, contextParts: {}, revision: 0 }
   let loaded = null
   let storeReady = false
+  let hadPersistedTeam = false
   let writing = Promise.resolve()
   const { warn } = rt
   const sessionIdOf = id => (typeof id === 'string' && id !== '' ? id : undefined)
@@ -49,10 +66,34 @@ export function install(rt) {
   const notesDir = join(home, 'segment-notes')
   /** @type {Map<string, string>} */
   const noteCache = new Map()
+  // Negative cache mapping sessionId -> expiry timestamp (ms) so an externally restored
+  // file recovers after NOTE_MISSING_TTL_MS, or Infinity for a privacy-safe delete
+  // tombstone when unlink failed with a non-ENOENT error.
+  /** @type {Map<string, number>} */
+  const noteMissing = new Map()
+  const isNoteMissing = (sid) => {
+    const until = noteMissing.get(sid)
+    if (until === undefined) return false
+    if (until === Infinity || Date.now() < until) return true
+    noteMissing.delete(sid)
+    return false
+  }
+  const markNoteMissing = (sid, tombstone = false) => {
+    noteMissing.set(sid, tombstone ? Infinity : Date.now() + NOTE_MISSING_TTL_MS)
+  }
+  /** @type {Map<string, Promise<string | undefined>>} */
+  const noteReads = new Map()
+  /** @type {Set<Promise<unknown>>} */
+  const activePreloads = new Set()
+  let noteWarming
+  let noteWarmingEpoch = -1
   /** @type {Map<string, Promise<unknown>>} */
   const noteOps = new Map()
   /** @type {Map<string, number>} */
   const noteSeq = new Map()
+  const cleanupNoteSeq = (sid) => {
+    if (!noteOps.has(sid) && !noteReads.has(sid)) noteSeq.delete(sid)
+  }
   const queueNoteOp = (sessionId, run) => {
     const prev = noteOps.get(sessionId) ?? Promise.resolve()
     const next = prev.then(run, run)
@@ -61,24 +102,28 @@ export function install(rt) {
     settled.finally(() => {
       if (noteOps.get(sessionId) === settled) {
         noteOps.delete(sessionId)
-        noteSeq.delete(sessionId)
+        cleanupNoteSeq(sessionId)
       }
     })
     return next
   }
   const loadSegmentNoteFromDisk = (sid) => {
+    if (isNoteMissing(sid)) return undefined
     try {
       const text = readFileSync(join(notesDir, segmentNoteFile(sid)), 'utf8')
+      noteMissing.delete(sid)
       noteCache.set(sid, text)
       return text
     } catch (error) {
-      if (error?.code !== 'ENOENT') warn('ds-bot: segment note for %s could not be read: %s', sid, error)
+      if (error?.code === 'ENOENT') markNoteMissing(sid)
+      else warn('ds-bot: segment note for %s could not be read: %s', sid, error)
       return undefined
     }
   }
   const readSegmentNote = (segmentOrId) => {
     if (segmentOrId === undefined || segmentOrId === null) return undefined
     if (typeof segmentOrId === 'object') {
+      if (Number.isInteger(segmentOrId.throughSeq)) return undefined
       if (typeof segmentOrId.note === 'string') return segmentOrId.note
       const sid = sessionIdOf(segmentOrId.sessionId)
       if (sid === undefined) return undefined
@@ -90,6 +135,110 @@ export function install(rt) {
     if (sid === undefined) return undefined
     if (noteCache.has(sid)) return noteCache.get(sid)
     return loadSegmentNoteFromDisk(sid)
+  }
+  const readSegmentNoteAsync = async (segmentOrId) => {
+    if (segmentOrId === undefined || segmentOrId === null) return undefined
+    let sid
+    if (typeof segmentOrId === 'object') {
+      if (Number.isInteger(segmentOrId.throughSeq)) return undefined
+      if (typeof segmentOrId.note === 'string') return segmentOrId.note
+      sid = sessionIdOf(segmentOrId.sessionId)
+      if (sid === undefined) return undefined
+      if (noteCache.has(sid)) return noteCache.get(sid)
+      if (segmentOrId.hasNote !== true) return undefined
+    } else {
+      sid = sessionIdOf(segmentOrId)
+      if (sid === undefined) return undefined
+      if (noteCache.has(sid)) return noteCache.get(sid)
+    }
+    const pendingOp = noteOps.get(sid)
+    if (pendingOp !== undefined) {
+      await pendingOp
+      if (noteCache.has(sid)) return noteCache.get(sid)
+      if (isNoteMissing(sid)) return undefined
+    }
+    if (isNoteMissing(sid)) return undefined
+    const existing = noteReads.get(sid)
+    if (existing !== undefined) return existing
+    const epoch = lockEpoch
+    const seq = noteSeq.get(sid) ?? 0
+    const job = (async () => {
+      try {
+        const text = await readFile(join(notesDir, segmentNoteFile(sid)), 'utf8')
+        if ((noteSeq.get(sid) ?? 0) !== seq) {
+          const op = noteOps.get(sid)
+          if (op !== undefined) await op
+          return noteCache.get(sid)
+        }
+        if (isNoteMissing(sid)) return undefined
+        if (lockEpoch !== epoch) return noteCache.has(sid) ? noteCache.get(sid) : text
+        if (!stopped && !noteOps.has(sid)) {
+          noteMissing.delete(sid)
+          noteCache.set(sid, text)
+        }
+        return text
+      } catch (error) {
+        if (error?.code === 'ENOENT') {
+          if (!stopped && lockEpoch === epoch && (noteSeq.get(sid) ?? 0) === seq && !noteOps.has(sid)) {
+            markNoteMissing(sid)
+          }
+          return undefined
+        }
+        if (!stopped) warn('ds-bot: segment note for %s could not be read: %s', sid, error)
+        return undefined
+      }
+    })().finally(() => {
+      if (noteReads.get(sid) === job) {
+        noteReads.delete(sid)
+        cleanupNoteSeq(sid)
+      }
+    })
+    noteReads.set(sid, job)
+    return job
+  }
+  const preloadSegmentNotes = (targets) => {
+    if (stopped) return Promise.resolve(0)
+    const isFull = targets === undefined
+    if (isFull && noteWarming !== undefined && noteWarmingEpoch === lockEpoch) return noteWarming
+    const raw = isFull ? allStateSegments() : (Array.isArray(targets) ? targets : [targets])
+    const seenIds = new Set()
+    const ids = []
+    for (const item of raw) {
+      if (item === undefined || item === null) continue
+      let sid
+      if (typeof item === 'object') {
+        if (Number.isInteger(item.throughSeq) || typeof item.note === 'string' || item.hasNote !== true) continue
+        sid = sessionIdOf(item.sessionId)
+      } else {
+        sid = sessionIdOf(item)
+      }
+      if (sid === undefined || seenIds.has(sid) || noteCache.has(sid) || isNoteMissing(sid)) continue
+      seenIds.add(sid)
+      ids.push(sid)
+    }
+    if (ids.length === 0) return Promise.resolve(0)
+    const epoch = lockEpoch
+    const job = (async () => {
+      let count = 0
+      await eachLimited(ids, SEGMENT_NOTE_CONCURRENCY, async (sid) => {
+        if (stopped || lockEpoch !== epoch) return
+        const text = await readSegmentNoteAsync(sid)
+        if (text !== undefined) count += 1
+      })
+      return count
+    })().finally(() => {
+      activePreloads.delete(job)
+      if (noteWarming === job) {
+        noteWarming = undefined
+        noteWarmingEpoch = -1
+      }
+    })
+    activePreloads.add(job)
+    if (isFull) {
+      noteWarming = job
+      noteWarmingEpoch = epoch
+    }
+    return job
   }
   const writeSegmentNote = (sessionId, text) => {
     const sid = sessionIdOf(sessionId)
@@ -110,8 +259,12 @@ export function install(rt) {
           return false
         }
         await replaceFile(temp, target)
-        // Guard cache population against a newer queued delete/write or an adopt() reload.
-        if (lockEpoch === epoch && noteSeq.get(sid) === seq) noteCache.set(sid, text)
+        // Confirmed write replacement: clear any prior tombstone/negative entry unless a
+        // newer write or delete was queued after us; only populate cache in the same epoch.
+        if (noteSeq.get(sid) === seq) {
+          noteMissing.delete(sid)
+          if (lockEpoch === epoch) noteCache.set(sid, text)
+        }
         return true
       } catch (error) {
         await unlink(temp).catch(() => {})
@@ -124,19 +277,33 @@ export function install(rt) {
     const raw = Array.isArray(sessionIds) ? sessionIds : [sessionIds]
     const ids = [...new Set(raw.map(sessionIdOf).filter(Boolean))]
     if (ids.length === 0) return Promise.resolve()
-    for (const sid of ids) noteCache.delete(sid)
+    for (const sid of ids) {
+      noteCache.delete(sid)
+    }
     if (stopped || readOnly() !== undefined) return Promise.resolve()
     const epoch = lockEpoch
     return Promise.all(ids.map((sid) => {
+      // Set the privacy-safe Infinity tombstone immediately on enqueue so synchronous reads
+      // cannot resurrect the old on-disk note while the async unlink is still in flight.
+      markNoteMissing(sid, true)
       const seq = (noteSeq.get(sid) ?? 0) + 1
       noteSeq.set(sid, seq)
       return queueNoteOp(sid, async () => {
         if (readOnly() !== undefined || lockEpoch !== epoch) return
+        let deleteFailed = false
         await unlink(join(notesDir, segmentNoteFile(sid))).catch((error) => {
-          if (error?.code !== 'ENOENT') warn('ds-bot: segment note for %s not deleted: %s', sid, error)
+          if (error?.code !== 'ENOENT') {
+            deleteFailed = true
+            warn('ds-bot: segment note for %s not deleted: %s', sid, error)
+          }
         })
-        // Re-evict after any earlier in-flight write settled so deleted notes cannot stay cached.
-        if (lockEpoch === epoch && noteSeq.get(sid) === seq) noteCache.delete(sid)
+        // Only downgrade the Infinity tombstone to a normal short-TTL ENOENT entry after a
+        // confirmed delete (unlink succeeded or ENOENT). On non-ENOENT failure, keep Infinity
+        // so the leftover disk file can never resurface on later reads.
+        if (noteSeq.get(sid) === seq) {
+          noteCache.delete(sid)
+          markNoteMissing(sid, deleteFailed)
+        }
       })
     })).then(() => {})
   }
@@ -227,10 +394,17 @@ export function install(rt) {
     adoptListeners.add(listener)
     return () => adoptListeners.delete(listener)
   }
+  const formatStamp = (st) => `${st.mtimeMs}:${st.size}`
   const stamp = () => {
     try {
-      const { mtimeMs, size } = statSync(statePath)
-      return `${mtimeMs}:${size}`
+      return formatStamp(statSync(statePath))
+    } catch {
+      return ''
+    }
+  }
+  const stampAsync = async () => {
+    try {
+      return formatStamp(await stat(statePath))
     } catch {
       return ''
     }
@@ -295,17 +469,96 @@ export function install(rt) {
     stuck = 'saved by a newer DS Bot; update DS Bot'
     return undefined
   }
+  // Side-effect-free async snapshot read: reads contents and stat from the SAME opened
+  // file handle so `seen` always pairs with the exact bytes parsed, and callers can
+  // discard stale reads without clobbering module-level `seen` or `stuck`.
+  const readFileStateAsync = async () => {
+    let fh
+    let contents
+    let nextSeen = ''
+    try {
+      fh = await openFile(statePath, 'r')
+      contents = await fh.readFile('utf8')
+      nextSeen = formatStamp(await fh.stat())
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        return { state: undefined, seen: '', stuck: undefined }
+      }
+      nextSeen = await stampAsync()
+      return {
+        state: undefined,
+        seen: nextSeen,
+        stuck: error?.code ?? error?.message ?? String(error),
+        readError: error,
+      }
+    } finally {
+      await fh?.close().catch(() => {})
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(contents)
+    } catch (error) {
+      return { state: undefined, seen: nextSeen, stuck: undefined, brokenError: error }
+    }
+    if (parsed?.version === 1) {
+      return { state: parsed, seen: nextSeen, stuck: undefined }
+    }
+    return { state: undefined, seen: nextSeen, stuck: 'saved by a newer DS Bot; update DS Bot' }
+  }
+  const prepareReadStateAsync = async (snapshot) => {
+    if (snapshot.readError !== undefined) {
+      warn('ds-bot: unreadable state %s: %s', statePath, snapshot.readError)
+      return { state: undefined, seen: snapshot.seen, stuck: snapshot.stuck }
+    }
+    if (snapshot.brokenError !== undefined) {
+      const backup = `${statePath}.broken-${Date.now()}`
+      try {
+        await copyFile(statePath, backup)
+        warn('ds-bot: unreadable state %s: %s; backed up as %s', statePath, snapshot.brokenError, backup)
+        return { state: undefined, seen: snapshot.seen, stuck: undefined }
+      } catch (copyError) {
+        const nextStuck = copyError?.code ?? copyError?.message ?? snapshot.brokenError?.message ?? String(snapshot.brokenError)
+        warn('ds-bot: unreadable state %s: %s; backup failed: %s', statePath, snapshot.brokenError, copyError)
+        return { state: undefined, seen: snapshot.seen, stuck: nextStuck }
+      }
+    }
+    return { state: snapshot.state, seen: snapshot.seen, stuck: snapshot.stuck }
+  }
 
   // Fill `state` from the saved file and bring an older team up to date. Returns the
   // groups whose Session titles still need the new name.
   const adopt = (parsed) => {
     lockEpoch += 1
     noteCache.clear()
+    for (const [sid, until] of noteMissing) {
+      if (until !== Infinity) noteMissing.delete(sid)
+    }
+    noteReads.clear()
+    noteWarming = undefined
+    noteWarmingEpoch = -1
+    hadPersistedTeam = parsed !== null && parsed !== undefined && (
+      Object.keys(parsed.bots ?? {}).length > 0
+      || Object.keys(parsed.rooms ?? {}).length > 0
+      || Object.keys(parsed.agents ?? {}).length > 0
+      || (typeof parsed.workspaceId === 'string' && parsed.workspaceId !== '')
+    )
     const hadCapabilities = parsed !== null && parsed !== undefined && Object.hasOwn(parsed, 'capabilities')
     for (const key of Object.keys(state)) delete state[key]
     Object.assign(state, JSON.parse(EMPTY), parsed ?? {})
+    let migrated = !hadCapabilities
+    if (state.lastSeenVersion !== undefined) {
+      const cleanVersion = cleanSemver(state.lastSeenVersion)
+      if (cleanVersion === null) {
+        delete state.lastSeenVersion
+        migrated = true
+      } else if (cleanVersion !== state.lastSeenVersion) {
+        state.lastSeenVersion = cleanVersion
+        migrated = true
+      }
+    }
     if (!Array.isArray(state.exchanges)) state.exchanges = []
     state.prefs ??= {}
+    if (state.contextParts === null || typeof state.contextParts !== 'object' || Array.isArray(state.contextParts)) state.contextParts = {}
     // Teams saved before the DSH Agent existed carry no `agents`; corrupt values reset.
     if (state.agents === null || typeof state.agents !== 'object' || Array.isArray(state.agents)) state.agents = {}
     // `computer` is the computer-use switch; absent or corrupt means off.
@@ -329,7 +582,6 @@ export function install(rt) {
         ? `builtin:${legacyActive}`
         : legacyActive
     }
-    let migrated = !hadCapabilities
     if (state.capabilities === null || typeof state.capabilities !== 'object' || Array.isArray(state.capabilities)) {
       state.capabilities = { items: {} }
       migrated = true
@@ -346,6 +598,11 @@ export function install(rt) {
         continue
       }
       if (sessionIdOf(bot.id) === undefined) bot.id = id
+      const blocked = bot.blocked
+      if (blocked !== undefined && (blocked === null || typeof blocked !== 'object' || Array.isArray(blocked) || typeof blocked.code !== 'string')) {
+        delete bot.blocked
+        migrated = true
+      }
       if (!Array.isArray(bot.capabilities)) {
         bot.capabilities = []
         migrated = true
@@ -360,9 +617,36 @@ export function install(rt) {
         bot.color = currentColor(bot.color)
         migrated = true
       }
+      // `bot.agentPreset` is a preset id; a corrupt value is dropped so the Bot falls
+      // back to the standard default rather than failing every Session.
+      if (bot.agentPreset !== undefined && (typeof bot.agentPreset !== 'string' || bot.agentPreset.trim() === '')) {
+        delete bot.agentPreset
+        migrated = true
+      }
+      // `bot.agentPresetDefault` marks a pick the user cleared to the default; it only
+      // means anything without an explicit id, and anything but true is corrupt.
+      if (bot.agentPresetDefault !== undefined && (bot.agentPresetDefault !== true || typeof bot.agentPreset === 'string')) {
+        delete bot.agentPresetDefault
+        migrated = true
+      }
+      if (bot.agentPresetDefaultPending !== undefined && (bot.agentPresetDefault !== true
+        || !Array.isArray(bot.agentPresetDefaultPending)
+        || bot.agentPresetDefaultPending.some(id => typeof id !== 'string' || id === ''))) {
+        delete bot.agentPresetDefaultPending
+        migrated = true
+      }
       // `bot.computer` holds the computer-use level and Always-grant apps; corrupt values reset.
       if (bot.computer !== undefined && (bot.computer === null || typeof bot.computer !== 'object' || Array.isArray(bot.computer))) delete bot.computer
       else if (bot.computer !== undefined && (bot.computer.apps === null || typeof bot.computer.apps !== 'object' || Array.isArray(bot.computer.apps))) delete bot.computer.apps
+      else if (bot.computer?.apps !== undefined) {
+        for (const [key, entry] of Object.entries(bot.computer.apps)) {
+          if (key.trim() === '' || entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+            delete bot.computer.apps[key]
+            migrated = true
+          }
+        }
+        if (Object.keys(bot.computer.apps).length === 0) delete bot.computer.apps
+      }
       // LEGACY: Bots saved with a lab ran on that lab's default model; the model they
       // last ran on becomes their own, so dropping the lab changes nothing for them.
       if ('lab' in bot) {
@@ -523,6 +807,7 @@ export function install(rt) {
     }
     if (state.views === null || typeof state.views !== 'object' || Array.isArray(state.views)) state.views = {}
     if (state.closedCards === null || typeof state.closedCards !== 'object' || Array.isArray(state.closedCards)) state.closedCards = {}
+    if (state.closedCardSeqs === null || typeof state.closedCardSeqs !== 'object' || Array.isArray(state.closedCardSeqs)) state.closedCardSeqs = {}
     // LEGACY: v0.3.2 kept closed dock views here, pinning them above the composer.
     if ('closedViews' in state) {
       delete state.closedViews
@@ -601,9 +886,12 @@ export function install(rt) {
   }
 
   const hasLoaded = () => storeReady
+  const hasExistingTeamData = () => hadPersistedTeam
   const notifyStoreSync = () => {
+    rt.refreshCoordDb?.()
     rt.onStoreSync?.()
     rt.syncDeepseekTools?.()
+    rt.onApiStoreSync?.()
     void rt.onPluginsStoreSync?.()
   }
   const syncReadOnly = () => {
@@ -616,6 +904,7 @@ export function install(rt) {
   // Finishes what the fold of withdrawn parallel parts left (see adopt): only the host
   // that saves the team does it, and an entry stays listed until both steps succeed.
   let retiring
+  let sweeping
   let waitingForSchedules
   // A part waiting to be retired may still run a turn, so it is not complete yet.
   const isRetiring = sessionId => Array.isArray(state.retiredParts) && state.retiredParts.some(entry => entry?.sessionId === sessionId)
@@ -656,7 +945,8 @@ export function install(rt) {
             const target = botOf(entry.botId) === undefined ? undefined : chatOf(entry.botId)
             const registry = ctx.workspaceRegistry
             if (typeof rt.moveSchedules !== 'function' || typeof registry?.archiveSession !== 'function') continue
-            if (target !== undefined && target !== sessionId) await rt.moveSchedules(sessionId, target)
+            const finishMove = target === undefined || target === sessionId ? undefined
+              : await rt.moveSchedules(sessionId, target, { stopActivity: true })
             if (stopped || readOnly() !== undefined || lockEpoch !== epoch) return
             try {
               await registry.archiveSession(sessionId, { stopActivity: true })
@@ -664,6 +954,7 @@ export function install(rt) {
               // Session already gone from DSH live registry and persistence: treat as retired.
               if (archiveError?.name !== 'WorkspaceUnknownSessionError') throw archiveError
             }
+            await finishMove?.()
           }
           dropEntry(entry, sessionId)
         } catch (error) {
@@ -691,7 +982,23 @@ export function install(rt) {
     const { migrated, stale } = adopt(readFileState())
     storeReady = true
     notifyStoreSync()
-    if (holder !== undefined) return
+    if (holder !== undefined) {
+      queueMicrotask(() => { if (!stopped) void preloadSegmentNotes() })
+      return
+    }
+    if (teamWriteAccess() === 'locked') {
+      const sweep = (async () => {
+        const entries = await readdir(home)
+        if (teamWriteAccess() !== 'locked') return
+        for (const name of entries) {
+          if (teamWriteAccess() !== 'locked') return
+          const match = /^state\.json\.(\d+)(?:\.[a-f0-9]+)?\.tmp$/.exec(name)
+          if (match === null || Number(match[1]) === process.pid) continue
+          await unlink(join(home, name)).catch(() => {})
+        }
+      })().catch(() => {}).finally(() => { if (sweeping === sweep) sweeping = undefined })
+      sweeping = sweep
+    }
     const storageMigrated = stuck === undefined ? await runStorageMigrations() : false
     void retireParts()
     if ((migrated || storageMigrated) && stuck === undefined) {
@@ -703,6 +1010,8 @@ export function install(rt) {
         warn('ds-bot: saving the migrated Bot team failed: %s', error)
       }
     }
+    // Warm externalized segment notes concurrently in the background without blocking startup.
+    if (!stopped) queueMicrotask(() => { if (!stopped) void preloadSegmentNotes() })
     // Not awaited: renaming a session must not hold up the first roster read.
     for (const room of stale) void rt.retitleRoom(room)
   })()
@@ -715,7 +1024,7 @@ export function install(rt) {
   let adopting
   const adoptAfterReclaim = () => {
     const run = (adopting ?? writing).then(async () => {
-      if (stamp() !== seen) {
+      if (await stampAsync() !== seen) {
         const aside = `${statePath}.replaced-${Date.now()}`
         try {
           await writeFile(aside, JSON.stringify(state))
@@ -724,7 +1033,10 @@ export function install(rt) {
           warn('ds-bot: %s changed while no host held the team; it is adopted, and this host\'s state is lost because it could not be kept aside: %s', statePath, error)
         }
       }
-      const { foldedOpenParts } = adopt(readFileState())
+      const next = await prepareReadStateAsync(await readFileStateAsync())
+      seen = next.seen
+      stuck = next.stuck
+      const { foldedOpenParts } = adopt(next.state)
       notifyStoreSync()
       const storageMigrated = !stopped && stuck === undefined && readOnly() === undefined ? await runStorageMigrations() : false
       return foldedOpenParts || storageMigrated
@@ -773,6 +1085,9 @@ export function install(rt) {
         if ((foldedOpenParts || storageMigrated) && !(state.retiredParts?.length > 0) && stuck === undefined && !stopped) {
           void save().catch(error => warn('ds-bot: saving the migrated Bot team failed: %s', error))
         }
+        if (!stopped && stuck === undefined) {
+          void rt.adoptLiveWork?.({ lazy: true }).catch(error => warn('ds-bot: adopting work after lock takeover failed: %s', error))
+        }
         return
       }
     } else if (!lockBroken && !lock.owns()) {
@@ -794,9 +1109,22 @@ export function install(rt) {
       notifyStoreSync()
       return
     }
-    if ((stuck !== undefined || holder !== undefined) && stamp() !== seen) {
-      adopt(readFileState())
-      synced = true
+    if (stuck !== undefined || holder !== undefined) {
+      const epochBefore = lockEpoch
+      const readOnlyBefore = readOnly()
+      const currentStamp = await stampAsync()
+      if (adopting === undefined && !stopped && lockEpoch === epochBefore && readOnly() === readOnlyBefore && currentStamp !== seen) {
+        const snapshot = await readFileStateAsync()
+        if (adopting === undefined && !stopped && lockEpoch === epochBefore && readOnly() === readOnlyBefore) {
+          const next = await prepareReadStateAsync(snapshot)
+          if (adopting === undefined && !stopped && lockEpoch === epochBefore && readOnly() === readOnlyBefore) {
+            seen = next.seen
+            stuck = next.stuck
+            adopt(next.state)
+            synced = true
+          }
+        }
+      }
     }
     if (synced) notifyStoreSync()
   }
@@ -826,20 +1154,44 @@ export function install(rt) {
     return warnReadOnly()
   }
 
+  const adoptedSaveError = () => Object.assign(
+    new Error('This host cannot save the Bot team: external team state replaced the pending change'),
+    { code: 'ELOCKLOST' },
+  )
+
   let queued
-  const save = ({ required = false } = {}) => {
+  const save = ({ required = false, stage, commit } = {}) => {
     if (stopped) return required ? Promise.reject(new Error('The Bot team cannot be saved after this host stopped.')) : writing
     indexSessions()
     // A reading host keeps the file's revision, so its window does not skip the next change.
     if (!writable()) return required ? Promise.reject(new Error(`This host cannot save the Bot team: ${readOnly()}`)) : writing
+    // If reclaiming the lock or an earlier check queued an external-state adoption,
+    // a required save's pre-adopt mutation is superseded and must never report success
+    // by riding the write of the adopted state (#2576).
+    if (required && adopting !== undefined) {
+      const rejectSuperseded = () => {
+        const ro = readOnly()
+        if (ro !== undefined) throw new Error(`This host cannot save the Bot team: ${ro}`)
+        throw adoptedSaveError()
+      }
+      return adopting.then(rejectSuperseded, rejectSuperseded)
+    }
+    const epoch = lockEpoch
+    const settle = result => {
+      if (result?.skipped !== undefined && required) throw new Error(`This host cannot save the Bot team: ${result.skipped}`)
+      if (required && (lockEpoch !== epoch || result?.epoch !== epoch)) throw adoptedSaveError()
+    }
+    // Transactional saves serialize on `writing` with their own dedicated write step,
+    // never joining or letting concurrent `save()` calls coalesce onto uncommitted state.
+    if (typeof stage === 'function' || typeof commit === 'function') {
+      queued = undefined
+      const job = queueWrite({ stage, commit, expectedEpoch: required ? epoch : undefined })
+      return job.then(settle)
+    }
     // A save made while another waits in the queue joins it: that write takes its
     // snapshot when it runs, so it already holds this caller's change.
     const joined = queued !== undefined
-    const epoch = lockEpoch
     queued ??= queueWrite()
-    const settle = skipped => {
-      if (skipped !== undefined && required) throw new Error(`This host cannot save the Bot team: ${skipped}`)
-    }
     // A caller that joined would have had a write of its own, so a shared write
     // that failed (e.g. a rename blocked on Windows) gets one more try for it. Not
     // once an adopt replaced or is about to replace the state: that state lacks the
@@ -851,25 +1203,47 @@ export function install(rt) {
       return queued.then(settle)
     })
   }
-  const queueWrite = () => {
+  const queueWrite = ({ stage, commit, expectedEpoch } = {}) => {
     const run = writing.then(async () => {
       if (queued === job) queued = undefined
       // Re-check writability once the queued write runs: an adopt queued before
       // it may have made this host read-only (e.g. a file a newer DS Bot wrote).
       if (stuck !== undefined || holder !== undefined) {
         warnReadOnly()
-        return readOnly()
+        return { skipped: readOnly(), epoch: lockEpoch }
+      }
+      if (expectedEpoch !== undefined && lockEpoch !== expectedEpoch) {
+        throw adoptedSaveError()
       }
       // The snapshot is taken here, so a save made while an adopt was pending
-      // writes the adopted state, not the stale one it had.
+      // writes the adopted state, not the stale one it had. For transactional
+      // writes, stage -> snapshot -> revert happens synchronously before any I/O
+      // so concurrent readers and queued saves never observe uncommitted edits.
       const epoch = lockEpoch
-      state.revision += 1
-      if (state.exchanges.length > MAX_EXCHANGES) state.exchanges = state.exchanges.slice(-MAX_EXCHANGES)
-      const snapshot = JSON.stringify(state)
-      const temp = `${statePath}.${process.pid}.tmp`
+      let snapshot
+      if (typeof stage === 'function') {
+        const prevRevision = state.revision
+        const prevExchanges = state.exchanges
+        const revert = stage()
+        try {
+          state.revision = prevRevision + 1
+          if (state.exchanges.length > MAX_EXCHANGES) state.exchanges = state.exchanges.slice(-MAX_EXCHANGES)
+          snapshot = JSON.stringify(state)
+        } finally {
+          state.revision = prevRevision
+          state.exchanges = prevExchanges
+          revert?.()
+        }
+      } else {
+        state.revision += 1
+        if (state.exchanges.length > MAX_EXCHANGES) state.exchanges = state.exchanges.slice(-MAX_EXCHANGES)
+        snapshot = JSON.stringify(state)
+      }
+      const temp = `${statePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
       try {
         await mkdir(home, { recursive: true })
         const ensureLock = () => {
+          if (lockEpoch !== epoch) throw adoptedSaveError()
           if (lockBroken) return
           const owned = lock.owns()
           // An outside edit under this host's lock goes through the adopt step
@@ -885,14 +1259,24 @@ export function install(rt) {
           }
         }
         ensureLock()
-        await writeFile(temp, snapshot, 'utf8')
+        // Flushed before the rename: after a crash or power loss, a renamed file whose
+        // data never reached the disk can come back empty, and an empty state.json loads
+        // as an empty team (#2238).
+        await writeFile(temp, snapshot, { encoding: 'utf8', flush: true })
         ensureLock()
         await replaceFile(temp, statePath, ensureLock)
-        seen = stamp()
+        if (typeof stage === 'function' || typeof commit === 'function') {
+          state.revision += 1
+          if (state.exchanges.length > MAX_EXCHANGES) state.exchanges = state.exchanges.slice(-MAX_EXCHANGES)
+          commit?.()
+          indexSessions()
+        }
+        seen = await stampAsync()
         rt.capabilitiesStateSaved?.()
         for (const listener of savedListeners) {
           try { listener() } catch (error) { warn('ds-bot: saved listener failed: %s', error) }
         }
+        return { epoch }
       } catch (error) {
         await unlink(temp).catch(() => {})
         throw error
@@ -906,10 +1290,16 @@ export function install(rt) {
     return job
   }
 
+  const teamWriteAccess = () => {
+    if (stopped || readOnly() !== undefined) return undefined
+    if (lockBroken) return 'unlocked'
+    return lock.owns() ? 'locked' : undefined
+  }
+
   ctx.effect(() => () => {
     stopped = true
     clearTimeout(waitingForSchedules)
-    return Promise.allSettled([writing, retiring, ...noteOps.values()]).finally(() => lock.release())
+    return Promise.allSettled([writing, retiring, sweeping, rt.stopRetiringTasks?.(), ...noteOps.values(), ...activePreloads, ...noteReads.values()]).finally(() => lock.release())
   }, 'ds-bot: state lock')
 
   const botOf = id => (id === undefined ? undefined : own(state.bots, id))
@@ -934,8 +1324,26 @@ export function install(rt) {
   // archived and stay readable.
   /** @type {Map<string, string>} */
   const chatOwners = new Map()
-  /** @type {Map<string, {botId:string, taskId:string}>} */
+  /** @type {Map<string, {botId:string, taskId:string, roomId?:string, preservePrefix?:boolean}>} */
   const taskOwners = new Map()
+  /** @type {Map<string, string>} */
+  const cacheAffinityRoots = new Map()
+  const cacheAffinityOf = (id) => {
+    const sid = sessionIdOf(id)
+    if (sid === undefined) return undefined
+    return cacheAffinityRoots.get(sid)
+  }
+  const setCacheAffinity = (id, rootId) => {
+    const sid = sessionIdOf(id)
+    if (sid === undefined) return
+    const resolved = cacheAffinityOf(rootId) ?? sessionIdOf(rootId)
+    if (resolved === undefined || resolved === sid) cacheAffinityRoots.delete(sid)
+    else cacheAffinityRoots.set(sid, resolved)
+  }
+  const forgetCacheAffinity = (id) => {
+    const sid = sessionIdOf(id)
+    if (sid !== undefined) cacheAffinityRoots.delete(sid)
+  }
   /** @type {Map<string, {botId:string, roomId:string}>} */
   const groupOwners = new Map()
   /** @type {Map<string, string>} */
@@ -971,6 +1379,7 @@ export function install(rt) {
   const indexSessions = () => {
     chatOwners.clear()
     taskOwners.clear()
+    cacheAffinityRoots.clear()
     groupOwners.clear()
     roomOwners.clear()
     pastOwners.clear()
@@ -986,7 +1395,12 @@ export function install(rt) {
       if (botId === undefined) continue
       indexPast(bot.segments, { botId })
       const currentSid = chatOf(botId)
-      if (sessionIdOf(currentSid) !== undefined) chatOwners.set(currentSid, botId)
+      if (sessionIdOf(currentSid) !== undefined) {
+        chatOwners.set(currentSid, botId)
+        if (sessionIdOf(bot.cacheAffinitySessionId) === currentSid) {
+          setCacheAffinity(currentSid, bot.cacheAffinityId)
+        }
+      }
       // Background tasks keep their own stable records. Only
       // active tasks stay in chatOwners/taskOwners; settled tasks move to pastOwners
       // so folder/engine/model sweeps do not wake them again.
@@ -996,7 +1410,14 @@ export function install(rt) {
         if (taskSid !== undefined) {
           if (isActiveTask(task)) {
             chatOwners.set(taskSid, botId)
-            taskOwners.set(taskSid, { botId, taskId: task.id, ...roomMeta })
+            const preservePrefix = sessionIdOf(task?.forkedPrefixSessionId) === taskSid
+              || (task?.forkedPrefixSessionId === undefined
+                && task?.origin === 'fg-handoff'
+                && (task?.segments?.length ?? 0) === 0)
+            taskOwners.set(taskSid, { botId, taskId: task.id, ...roomMeta, ...(preservePrefix ? { preservePrefix: true } : {}) })
+            if (preservePrefix && sessionIdOf(task?.cacheAffinityId) !== undefined) {
+              setCacheAffinity(taskSid, task.cacheAffinityId)
+            }
           } else {
             pastOwners.set(taskSid, { botId, ...roomMeta })
           }
@@ -1028,9 +1449,21 @@ export function install(rt) {
   const selfOf = id => chatOwners.get(id) ?? groupOwners.get(id)?.botId ?? pastOwners.get(id)?.botId
   // A Session where the Bot speaks now, as opposed to an archived segment.
   const isBotSession = id => chatOwners.has(id) || groupOwners.has(id)
+  // Any Session owned by the team (current or archived): Bot chats, active or settled tasks,
+  // hidden group member Sessions, group room Sessions, and earlier segments/parts of any of them.
+  const isTeamSession = id => typeof id === 'string' && id !== '' && (
+    chatOwners.has(id)
+    || taskOwners.has(id)
+    || groupOwners.has(id)
+    || roomOwners.has(id)
+    || pastOwners.has(id)
+    || botOf(id) !== undefined
+    || roomOf(id) !== undefined
+  )
   const roomsOf = botId => (botId === undefined ? [] : Object.values(state.rooms).filter(room => Array.isArray(room?.members) && room.members.includes(botId)))
   const groupSessionsOf = botId => Object.values(state.rooms).map(room => room.sessions?.[botId]).filter(Boolean)
   const dropGroupSession = (room, botId) => {
+    rt.clearGroupPresented?.(room.id, botId)
     if (room.memberDirs !== undefined) delete room.memberDirs[botId]
     const sessionId = room.sessions?.[botId]
     if (sessionId !== undefined) {
@@ -1055,6 +1488,7 @@ export function install(rt) {
     if (state.questions !== undefined) delete state.questions[sessionId]
     if (state.views !== undefined) delete state.views[sessionId]
     if (state.closedCards !== undefined) delete state.closedCards[sessionId]
+    if (state.closedCardSeqs !== undefined) delete state.closedCardSeqs[sessionId]
     groupOwners.delete(sessionId)
     rt.cancelApprovals?.(sessionId)
     rt.renewMemory?.(sessionId)
@@ -1104,17 +1538,31 @@ export function install(rt) {
   // answered by a message) stays in the chat, read-only: by the Session where it
   // was asked, its call id and how it closed. A card answered on the card shows
   // on its reply message.
-  const closeCard = (sessionId, card, outcome) => {
+  const closeCard = (sessionId, card, outcome, input) => {
+    rt.resolveUserQuestionWait?.({
+      sessionId,
+      kind: card?.view !== undefined ? 'view' : 'question',
+      cardId: card?.id,
+      status: outcome === 'replied' ? 'resolved' : 'cancelled',
+      resolution: { outcome },
+    })
+    rt.onApiCardClosed?.(sessionId, card, input)
     if (typeof card?.callId !== 'string') return
     const target = typeof card.callSessionId === 'string' ? card.callSessionId : sessionId
     state.closedCards[target] = { ...own(state.closedCards, target), [card.callId]: outcome }
+    if (typeof card.callSeq === 'number' && Number.isInteger(card.callSeq)) {
+      state.closedCardSeqs ??= {}
+      state.closedCardSeqs[target] = { ...own(state.closedCardSeqs, target), [`${card.callId}@${card.callSeq}`]: outcome }
+    }
   }
 
   Object.assign(rt, {
-    state, load, save, refresh, readOnly, hasLoaded, retireParts, isRetiring, syncReadOnly, own, onSaved, onAdopted, closeCard,
-    readSegmentNote, writeSegmentNote, deleteSegmentNotes,
-    botOf, roomOf, isMain, chatOf, sessionOfRoom, selfOf, isBotSession,
+    state, load, save, refresh, readOnly, hasLoaded, hasExistingTeamData, retireParts, isRetiring, syncReadOnly, own, onSaved, onAdopted, closeCard,
+    readSegmentNote, readSegmentNoteAsync, preloadSegmentNotes, writeSegmentNote, deleteSegmentNotes,
+    teamWriteAccess,
+    botOf, roomOf, isMain, chatOf, sessionOfRoom, selfOf, isBotSession, isTeamSession,
     chatOwners, taskOwners, groupOwners, roomOwners, pastOwners,
+    cacheAffinityOf, setCacheAffinity, forgetCacheAffinity,
     groupSessionsOf, roomsOf, dropGroupSession, retireGroupSession, findBot, findRooms, isAdminOf,
   })
 }
@@ -1124,8 +1572,12 @@ export function install(rt) {
 // the Bot's Sessions are selected again on the new route. An old `opencode/...`
 // ref is also DSH's own OpenCode provider: it moves only for a Bot that ran on
 // the local CLI (a CLI record for one of its Sessions) or on its "CLI default".
-// Returns whether anything changed.
+// The move runs once per team: afterwards a local agent is only saved under
+// `local-`, so an unprefixed CLI name is a provider of that name (#2104). The
+// mark is saved with the team's next write. Returns whether anything changed.
 export function migrateLocalRoutes(state) {
+  if (state.localRoutesMoved === true) return false
+  state.localRoutesMoved = true
   let changed = false
   const ranOn = new Map() // old route -> Session ids the CLI served
   for (const [sessionId, record] of Object.entries(state.localAgents?.sessions ?? {})) {

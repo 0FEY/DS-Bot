@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
+import { makeStatefulReact } from './stateful-react.js'
 
 // jsdom comes from the harness that test/harness-resolve.mjs found, like the dsh packages.
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -15,7 +16,7 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..
 const { outputFiles } = await build({
   stdin: {
     contents: [
-      "export { findHost, releaseHost, rowVisible, freshInputAt } from './src/client/activity-row.js'",
+      "export { findHost, releaseHost, rowVisible, pickActivity, freshInputAt, backgroundActivity } from './src/client/activity-row.js'",
       "export { clientErrors } from './src/client/diagnostics.js'",
     ].join('\n'),
     resolveDir: PLUGIN,
@@ -43,7 +44,7 @@ runInNewContext(outputFiles[0].text, {
   cancelAnimationFrame: id => clearTimeout(id),
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { findHost, releaseHost, rowVisible, freshInputAt, clientErrors } = module.exports
+const { findHost, releaseHost, rowVisible, pickActivity, freshInputAt, backgroundActivity, clientErrors } = module.exports
 
 // The shell renders its running status inside the flow, before the pending steering
 // rows, so hosting the row there puts it above an interjection's echo until the echo
@@ -51,18 +52,18 @@ const { findHost, releaseHost, rowVisible, freshInputAt, clientErrors } = module
 // jumps below the new one. The row mounts at the flow (the column around the shell's
 // slot), where it stays after those rows, even under an extra wrapper.
 test('the activity row mounts at the flow around the running slot, not at the slot', () => {
-  dom.window.document.body.innerHTML = '<div data-chat-flow id="flow"><div class="wrap"><div data-chat-running id="slot"></div></div></div>'
+  dom.window.document.body.innerHTML = '<div data-bt-flow id="flow"><div class="wrap"><div data-bt-running id="slot"></div></div></div>'
   const host = findHost()
   assert.equal(host?.id, 'flow')
 })
 
 test('the activity row stays after a pending steer echo, and after the message once it commits', () => {
   dom.window.document.body.innerHTML = [
-    '<div data-chat-flow id="flow">',
-    '<div data-slot="conversation.chat.flow">',
-    '<div data-chat-flow-key="u1" data-chat-flow-kind="user" id="first">first message</div>',
-    '<div data-chat-running id="slot"></div>',
-    '<div data-chat-flow-key="s1" data-chat-flow-kind="steering" id="echo">a steer</div>',
+    '<div data-bt-flow id="flow">',
+    '<div data-bt-slot="conversation.chat.flow">',
+    '<div data-bt-flow-key="u1" data-bt-flow-kind="user" id="first">first message</div>',
+    '<div data-bt-running id="slot"></div>',
+    '<div data-bt-flow-key="s1" data-bt-flow-kind="steering" id="echo">a steer</div>',
     '</div>',
     '</div>',
   ].join('')
@@ -79,14 +80,14 @@ test('the activity row stays after a pending steer echo, and after the message o
   echo.remove()
   const committed = doc.createElement('div')
   committed.id = 'committed'
-  committed.setAttribute('data-chat-flow-key', 's1')
-  committed.setAttribute('data-chat-flow-kind', 'steering')
+  committed.setAttribute('data-bt-flow-key', 's1')
+  committed.setAttribute('data-bt-flow-kind', 'steering')
   doc.getElementById('slot').before(committed)
   assert.ok(committed.compareDocumentPosition(row) & doc.defaultView.Node.DOCUMENT_POSITION_FOLLOWING, 'the committed steer still draws above the row')
 })
 
 test('without the running slot the row mounts at the flow tail', () => {
-  dom.window.document.body.innerHTML = '<div data-chat-flow id="flow"><div data-chat-flow-key="1"></div></div>'
+  dom.window.document.body.innerHTML = '<div data-bt-flow id="flow"><div data-bt-flow-key="1"></div></div>'
   const host = findHost()
   assert.equal(host?.id, 'flow')
 })
@@ -95,7 +96,7 @@ test('without the running slot the row mounts at the flow tail', () => {
 // leaves its flow.
 test('the activity row keeps its flow while the slot stays, and follows the slot when it leaves', () => {
   const doc = dom.window.document
-  doc.body.innerHTML = '<div data-chat-flow id="one"><div data-chat-running id="slot"></div></div><div data-chat-flow id="two"></div>'
+  doc.body.innerHTML = '<div data-bt-flow id="one"><div data-bt-running id="slot"></div></div><div data-bt-flow id="two"></div>'
   assert.equal(findHost()?.id, 'one')
   const query = doc.querySelector
   let queries = 0
@@ -107,7 +108,7 @@ test('the activity row keeps its flow while the slot stays, and follows the slot
     assert.equal(findHost()?.id, 'two')
     doc.getElementById('slot').remove()
     assert.equal(findHost()?.id, 'one')
-    doc.getElementById('one').insertAdjacentHTML('beforeend', '<div data-chat-running></div>')
+    doc.getElementById('one').insertAdjacentHTML('beforeend', '<div data-bt-running></div>')
     assert.equal(findHost()?.id, 'one')
   } finally {
     delete doc.querySelector
@@ -116,11 +117,11 @@ test('the activity row keeps its flow while the slot stays, and follows the slot
 
 test('a slot that stops running or a released row searches again', () => {
   const doc = dom.window.document
-  doc.body.innerHTML = '<div data-chat-flow id="one"></div><div data-chat-flow id="two"><div data-chat-running id="slot"></div></div>'
+  doc.body.innerHTML = '<div data-bt-flow id="one"></div><div data-bt-flow id="two"><div data-bt-running id="slot"></div></div>'
   assert.equal(findHost()?.id, 'two')
-  doc.getElementById('slot').removeAttribute('data-chat-running')
+  doc.getElementById('slot').removeAttribute('data-bt-running')
   assert.equal(findHost()?.id, 'one')
-  doc.getElementById('slot').setAttribute('data-chat-running', '')
+  doc.getElementById('slot').setAttribute('data-bt-running', '')
   assert.equal(findHost()?.id, 'two')
   const query = doc.querySelector
   let queries = 0
@@ -176,4 +177,169 @@ test('fresh input ignores queued sends and takes the newest of the rest', () => 
   assert.equal(freshInputAt([{ placement: 'queued', time: 300 }], undefined), 0)
   assert.equal(freshInputAt(undefined, 400), 400)
   assert.equal(freshInputAt([], undefined), 0)
+})
+
+test('pickActivity prefers a newer host activity over an older chat note and hides host-only work while streaming', () => {
+  const olderTool = { label: 'Opening a file', state: 'searching', at: 100 }
+  const newerHost = { label: 'Running shell commands', state: 'working' }
+  const picked = pickActivity({ tools: [olderTool], localNote: newerHost, localAt: 200, streaming: false })
+  assert.equal(picked?.source, 'local')
+  assert.equal(picked?.label, 'Running shell commands')
+  assert.equal(picked?.at, 200)
+
+  // A newer chat tool still wins over an older host activity.
+  const newerTool = { label: 'Writing changes', state: 'working', at: 300 }
+  const toolPicked = pickActivity({ tools: [newerTool], localNote: newerHost, localAt: 200, streaming: false })
+  assert.equal(toolPicked?.source, 'tool')
+  assert.equal(toolPicked?.label, 'Writing changes')
+
+  // Host status alone stays hidden while reply text is already streaming.
+  assert.equal(pickActivity({ tools: [], localNote: newerHost, localAt: 200, streaming: true }), undefined)
+
+  // Waiting on an async local-CLI subagent stays hidden while text is actively streaming
+  // (e.g. during the final answer), and surfaces once streaming pauses during a silent wait.
+  const waitingSubagent = { label: 'Waiting on subagent · Probe Reader', state: 'waiting', waiting: true }
+  assert.equal(pickActivity({ tools: [], localNote: waitingSubagent, localAt: 250, streaming: true, streamPaused: false }), undefined)
+  const pickedWait = pickActivity({ tools: [], localNote: waitingSubagent, localAt: 250, streaming: true, streamPaused: true })
+  assert.equal(pickedWait?.source, 'local')
+  assert.equal(pickedWait?.label, 'Waiting on subagent · Probe Reader')
+  assert.equal(pickedWait?.state, 'waiting')
+  assert.equal(rowVisible({ running: true, streaming: true, tools: [pickedWait], relaying: false, bot: { id: 'b1' } }), true)
+  // Ordinary non-waiting host status stays hidden even if streamPaused is true.
+  assert.equal(pickActivity({ tools: [], localNote: newerHost, localAt: 200, streaming: true, streamPaused: true }), undefined)
+
+  // Once the host clears the CLI's tool action, no stale host candidate remains:
+  // the row's caller falls back to its ordinary thinking phrase.
+  assert.equal(pickActivity({ tools: [], localNote: null, localAt: 200, streaming: false }), undefined)
+})
+
+// The move-to-background action stays invisible and borderless at rest so the
+// activity row remains quiet, reveals smoothly on hover/focus/touch-open/busy
+// (except while exiting), keeps :disabled dimmed, and respects reduced motion.
+test('activity-row background action stays hidden and borderless at rest, with valid cascade and reduced-motion rules', async () => {
+  const { outputFiles: styleFiles } = await build({
+    stdin: { contents: "export { CONVERSATION_CSS } from './src/client/styles.js'", resolveDir: PLUGIN },
+    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
+    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+  })
+  const styleMod = { exports: {} }
+  runInNewContext(styleFiles[0].text, {
+    module: styleMod, exports: styleMod.exports,
+    require: () => react,
+  })
+  const styleDom = new JSDOM('<!doctype html><html><head></head><body></body></html>')
+  const styleEl = styleDom.window.document.createElement('style')
+  styleEl.textContent = styleMod.exports.CONVERSATION_CSS
+  styleDom.window.document.head.appendChild(styleEl)
+  const rules = [...styleEl.sheet.cssRules]
+  const rowRule = rules.find(rule => rule.selectorText === '.bt-typing')
+  const bgRule = rules.find(rule => rule.selectorText === '.bt-typing-bg')
+  const wrapRule = rules.find(rule => rule.selectorText === '.bt-typing-bg-wrap')
+  const revealSel = '.bt-typing:is(:focus-within,[data-bg-open],[data-bg-busy]):not([data-exiting])'
+  const revealWrapRule = rules.find(rule => rule.selectorText === `${revealSel}>.bt-typing-bg-wrap`)
+  const revealBgRule = rules.find(rule => rule.selectorText === `${revealSel} .bt-typing-bg`)
+  const revealDisabledRule = rules.find(rule => rule.selectorText === `${revealSel} .bt-typing-bg:disabled`)
+  const hoverBlock = rules.find(rule => rule.conditionText?.replace(/\s+/g, '') === '(hover:hover)'
+    && [...rule.cssRules].some(inner => inner.selectorText?.includes('.bt-typing:hover:not([data-exiting])')))
+  const reducedBlock = rules.find(rule => rule.conditionText?.replace(/\s+/g, '') === '(prefers-reduced-motion:reduce)'
+    && [...rule.cssRules].some(inner => inner.selectorText?.includes('.bt-typing-bg')))
+  const offTransformRule = rules.find(rule => rule.selectorText?.includes('body[data-bt-effects=off]')
+    && rule.selectorText.includes('.bt-typing-bg:hover:not(:disabled) .bt-typing-bg-ico'))
+  const offScaleRule = rules.find(rule => rule.selectorText === 'body[data-bt-effects=off] .bt-typing-bg:active:not(:disabled)')
+  assert.ok(rowRule && bgRule && wrapRule && revealWrapRule && revealBgRule && revealDisabledRule && hoverBlock && reducedBlock && offTransformRule && offScaleRule)
+  // Unconditional reveal must not include :hover so touch sticky-hover cannot block tap dismissal.
+  assert.equal(rules.some(r => r.selectorText?.includes('.bt-typing') && r.selectorText.includes(':hover') && r.selectorText.includes('.bt-typing-bg-wrap')), false)
+  assert.equal(rowRule.style.getPropertyValue('box-sizing'), 'border-box')
+  assert.equal(bgRule.style.getPropertyValue('border-width') || bgRule.style.getPropertyValue('border'), '0px')
+  assert.equal(bgRule.style.getPropertyValue('opacity'), '0')
+  assert.equal(bgRule.style.getPropertyValue('pointer-events'), 'none')
+  assert.equal(wrapRule.style.getPropertyValue('grid-template-columns'), '0fr')
+  assert.equal(revealWrapRule.style.getPropertyValue('grid-template-columns'), '1fr')
+  assert.equal(revealBgRule.style.getPropertyValue('opacity'), '1')
+  assert.equal(revealBgRule.style.getPropertyValue('pointer-events'), 'auto')
+  assert.equal(Number(revealDisabledRule.style.getPropertyValue('opacity')), 0.55)
+  const hoverInner = [...hoverBlock.cssRules]
+  assert.ok(hoverInner.some(r => r.selectorText === '.bt-typing:hover:not([data-exiting])>.bt-typing-bg-wrap' && r.style.getPropertyValue('grid-template-columns') === '1fr'))
+  assert.ok(hoverInner.some(r => r.selectorText === '.bt-typing:hover:not([data-exiting]) .bt-typing-bg' && r.style.getPropertyValue('opacity') === '1' && r.style.getPropertyValue('pointer-events') === 'auto'))
+  assert.ok(hoverInner.some(r => r.selectorText === '.bt-typing:hover:not([data-exiting]) .bt-typing-bg:disabled' && Number(r.style.getPropertyValue('opacity')) === 0.55))
+  const reducedInner = [...reducedBlock.cssRules]
+  assert.ok(reducedInner.some(r => r.selectorText?.includes('.bt-typing-bg:hover:not(:disabled) .bt-typing-bg-ico') && r.style.getPropertyValue('transform') === 'none'))
+  assert.ok(reducedInner.some(r => r.selectorText === '.bt-typing-bg:active:not(:disabled)' && r.style.getPropertyValue('scale') === 'none'))
+  assert.ok(reducedInner.some(r => r.selectorText?.includes('.bt-typing-task') && r.style.getPropertyValue('transition') === 'none'))
+  assert.ok(reducedInner.some(r => r.selectorText === '.bt-typing-task:active:not(:disabled)' && r.style.getPropertyValue('scale') === 'none'))
+  const offTaskTransitionRule = rules.find(rule => rule.selectorText?.includes('body[data-bt-effects=off]') && rule.selectorText.includes('.bt-typing-task') && rule.style.getPropertyValue('transition') === 'none')
+  const offTaskScaleRule = rules.find(rule => rule.selectorText === 'body[data-bt-effects=off] .bt-typing-task:active:not(:disabled)')
+  assert.ok(offTaskTransitionRule && offTaskScaleRule)
+  assert.equal(offTransformRule.style.getPropertyValue('transform'), 'none')
+  assert.equal(offScaleRule.style.getPropertyValue('scale'), 'none')
+  assert.equal(offTaskScaleRule.style.getPropertyValue('scale'), 'none')
+})
+
+test('ActivityIndicator omits retired background button and backgroundActivity returns null (#2808)', async () => {
+  assert.equal(backgroundActivity(undefined), null)
+  assert.equal(backgroundActivity({
+    id: 'b1',
+    tasks: [{ id: 't1', title: 'Review open PRs', status: 'running', startedAt: 5000 }],
+  }), null)
+  const { outputFiles: compFiles } = await build({
+    stdin: { contents: "export { ActivityIndicator } from './src/client/activity-row.js'", resolveDir: PLUGIN },
+    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
+    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+  })
+  const { React: baseReact, render: baseRender, unmount } = makeStatefulReact()
+  const deferredEffects = []
+  const React = {
+    ...baseReact,
+    useEffect: (fn, deps) => baseReact.useEffect(() => {
+      let cleanup
+      deferredEffects.push(() => { cleanup = fn() })
+      return () => { if (typeof cleanup === 'function') cleanup() }
+    }, deps),
+  }
+  const render = (el) => {
+    const tree = baseRender(el)
+    while (deferredEffects.length > 0) deferredEffects.shift()()
+    return tree
+  }
+  const compDom = new JSDOM('<!doctype html><body><div data-bt-flow id="flow"><div data-bt-running></div></div></body>')
+  const compMod = { exports: {} }
+  runInNewContext(compFiles[0].text, {
+    module: compMod, exports: compMod.exports,
+    document: compDom.window.document,
+    window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
+    Element: compDom.window.Element,
+    MutationObserver: compDom.window.MutationObserver,
+    requestAnimationFrame: fn => setTimeout(fn, 0),
+    cancelAnimationFrame: id => clearTimeout(id),
+    setTimeout, clearTimeout,
+    require: name => (name === 'react' ? React : name === 'react-dom' ? { createPortal: node => node } : {}),
+  })
+  const { ActivityIndicator } = compMod.exports
+  const findNode = (node, pred) => {
+    if (!node || typeof node !== 'object') return null
+    if (pred(node)) return node
+    for (const child of node.children ?? []) {
+      const hit = findNode(child, pred)
+      if (hit) return hit
+    }
+    return null
+  }
+  const props = {
+    sessionId: 's1',
+    useRoster: sel => sel({ byId: { s1: { id: 'b1', name: 'Chief', tasks: [{ id: 't1', status: 'running', title: 'Old' }] } }, roomsById: {} }),
+    useSessionStatus: sel => sel(new Map([['s1', { running: true }]])),
+    useSession: sel => sel({ pendingSubmissions: [] }),
+    useLive: sel => sel({}),
+    useWork: sel => sel({ canBackground: {}, turns: { s1: 1000 } }),
+    actions: { clearLive() {}, reportError() {} },
+  }
+  try {
+    let tree = render(React.createElement(ActivityIndicator, props))
+    tree = render(React.createElement(ActivityIndicator, props))
+    const row = findNode(tree, n => n.props?.className === 'bt-typing')
+    assert.ok(row)
+    assert.equal(findNode(row, n => n.props?.className === 'bt-typing-bg'), null, 'retired Move to background button must not render')
+  } finally {
+    unmount()
+  }
 })

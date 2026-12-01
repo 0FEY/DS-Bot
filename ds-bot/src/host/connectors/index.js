@@ -14,12 +14,15 @@ import * as oauth from './oauth.js'
 import { createGateway } from './gateway.js'
 import { install as installMail } from './mail/index.js'
 import { CONNECTOR_IDS } from '../capabilities.js'
+import { matchSecretRefs } from '../secret-refs.js'
+import { DS_BOT_REPO } from '../diagnostics.js'
 import { output } from '../tools.js'
 
 export const GITHUB_SECRET = 'GITHUB_TOKEN'
 const MCP_CLIENT = '@deepseek-ai/dsh-mcp-client'
 const CHECK_TIMEOUT_MS = 15_000
 const SIGN_IN_TIMEOUT_MS = 10 * 60_000
+const BOT_RETRY_COOLDOWN_MS = 5_000
 const SECRET_REF = /\$DSH_SECRET_([A-Z][A-Z0-9_]*)/g
 const MAX_REQUESTS = 20
 const GITHUB_API = 'https://api.github.com'
@@ -50,9 +53,13 @@ export function install(rt) {
   let stopped = false
   let queue = Promise.resolve()
   const mounts = new Map()
+  const botRetries = new Map()
+  const botRetryCooldowns = new WeakMap()
   const statuses = new Map()
   const pendings = new Map()
   const refreshes = new Map()
+  const connectionEpochs = new Map()
+  const connectorMutations = new Map()
   const gateways = { gw: null }
   const pluginP = { p: null }
 
@@ -154,6 +161,13 @@ export function install(rt) {
       credential: upstreamOf,
       readOnly: id => state.connectors?.[id]?.readOnly === true,
       onUnauthorized: id => refreshConnector(id),
+      sessionRecovery: id => {
+        const mount = mounts.get(id)
+        if (mount?.fiber === undefined || mount.connecting === true || statuses.has(id)) return undefined
+        return isCurrent => {
+          void remount(id, () => mounts.get(id) === mount && isCurrent())
+        }
+      },
       log: (...args) => rt.warn(...args),
     })
     await gateways.gw.listen()
@@ -177,7 +191,8 @@ export function install(rt) {
     if (entry?.custom !== undefined && entry.custom.command !== undefined) {
       const env = {}
       for (const [key, raw] of Object.entries(entry.custom.env ?? {})) env[key] = resolveRefs(raw)
-      return { transport: 'stdio', serverName: id, command: entry.custom.command, args: entry.custom.args ?? [], env }
+      const args = (entry.custom.args ?? []).map(resolveRefs)
+      return { transport: 'stdio', serverName: id, command: entry.custom.command, args, env }
     }
     const gw = await gateway()
     return { transport: 'streamable-http', serverName: id, url: gw.urlFor(id), headers: gw.headers() }
@@ -190,52 +205,170 @@ export function install(rt) {
     return JSON.stringify(config)
   }
 
-  const unmount = async (id) => {
+  const epochOf = id => connectionEpochs.get(id) ?? 0
+  const bumpEpoch = (id) => {
+    const next = epochOf(id) + 1
+    connectionEpochs.set(id, next)
+    return next
+  }
+
+  // Credential write-back and connection teardown are one serialized mutation
+  // per connector. A refresh can otherwise interleave its three async writes
+  // with disconnect's deletes and resurrect credentials after the row is gone.
+  const mutateConnector = (id, task) => {
+    const previous = connectorMutations.get(id) ?? Promise.resolve()
+    const current = previous.catch(() => {}).then(task)
+    connectorMutations.set(id, current)
+    const cleanup = () => { if (connectorMutations.get(id) === current) connectorMutations.delete(id) }
+    current.then(cleanup, cleanup)
+    return current
+  }
+
+  const updateCredentials = (id, task) => {
+    // The eager bump invalidates any in-flight refresh right away; the terminal
+    // bump in finally closes the gap where a refresh started after the eager
+    // bump paired the new epoch with pre-mutation credentials, even if the
+    // mutation throws partway through.
+    bumpEpoch(id)
+    return mutateConnector(id, async () => {
+      try {
+        return await task()
+      } finally {
+        bumpEpoch(id)
+      }
+    })
+  }
+
+  const connectorState = (id) => {
     const mount = mounts.get(id)
-    mounts.delete(id)
-    if (mount?.fiber !== undefined) await Promise.resolve().then(() => mount.fiber.dispose()).catch(() => {})
+    const status = statuses.get(id)
+    const connected = hasCredential(id)
+    const failedMount = connected && mount !== undefined && mount.fiber === undefined
+    const state_ = status?.state ?? (!connected ? 'off' : mount?.fiber !== undefined && mount.connecting !== true ? 'ready' : failedMount ? 'error' : 'connecting')
+    const error = status?.error ?? (status === undefined && failedMount ? mount.error : undefined)
+    return { state: state_, error }
+  }
+
+  // Refresh success only clears refresh-owned statuses; mount and sign-in
+  // lifecycles own theirs, and a fiberless placeholder always stays retryable.
+  const clearRefreshStatus = (id) => {
+    const current = statuses.get(id)
+    if (current !== undefined && current.owner !== 'mount' && current.owner !== 'sign-in') {
+      statuses.delete(id)
+    }
+    if (!statuses.has(id)) {
+      const mount = mounts.get(id)
+      if (mount !== undefined && mount.fiber === undefined) {
+        statuses.set(id, { state: 'error', error: mount.error ?? 'Could not connect', owner: 'mount' })
+      } else if (mount?.connecting === true) {
+        statuses.set(id, { state: 'connecting', owner: 'mount' })
+      }
+    }
+  }
+
+  const unmount = (id, { invalidate = false } = {}) => {
+    // Only credential loss or replacement invalidates an in-flight OAuth
+    // refresh; mount-only restarts keep credentials and must not discard
+    // rotated tokens.
+    if (invalidate) bumpEpoch(id)
+    return mutateConnector(id, async () => {
+      const mount = mounts.get(id)
+      mounts.delete(id)
+      if (invalidate && statuses.get(id)?.owner !== 'sign-in') statuses.delete(id)
+      if (mount?.fiber !== undefined) await Promise.resolve().then(() => mount.fiber.dispose()).catch(() => {})
+      // The gateway's per-connector session state (handshake replay, dead-session
+      // chains, backoff) belongs to the mount: a re-mounted client opens its own
+      // fresh session and stale state must never rewrite it. This also cancels any
+      // session rebuild still in flight for this connector.
+      gateways.gw?.forget(id)
+    })
   }
 
   async function mountOne(id) {
     const fp = await fingerprint(id)
     if (mounts.get(id)?.fp === fp) return
     await unmount(id)
-    statuses.set(id, { state: 'connecting' })
+    statuses.set(id, { state: 'connecting', owner: 'mount' })
     try {
       const plugin = await loadMcpPlugin()
       if (stopped) return
       const config = { ...(await configFor(id)), failOnStartupError: true }
       if (stopped) return
       const fiber = ctx.plugin(plugin, config)
-      const mount = { fp, fiber }
+      const mount = { fp, fiber, connecting: true }
       mounts.set(id, mount)
       await fiber.await()
       if (stopped || mounts.get(id) !== mount) return
-      statuses.delete(id)
+      mount.connecting = false
+      if (statuses.get(id)?.owner === 'mount') statuses.delete(id)
       settleRequests(id)
     } catch (error) {
       await unmount(id)
-      mounts.set(id, { fp })
-      statuses.set(id, { state: 'error', error: reason(error) })
-      rt.warn('ds-bot: connector %s failed: %s', id, statuses.get(id).error)
+      if (stopped || !hasCredential(id)) return
+      const message = reason(error)
+      mounts.set(id, { fp, error: message })
+      if (statuses.get(id)?.state !== 'needs-sign-in') {
+        statuses.set(id, { state: 'error', error: message, owner: 'mount' })
+      }
+      rt.warn('ds-bot: connector %s failed: %s', id, message)
     }
   }
 
-  async function reconcile() {
+  function referencedConnectorSecrets(id) {
+    const names = new Set()
+    const scan = (raw) => {
+      if (typeof raw !== 'string') return
+      for (const match of raw.matchAll(/\$DSH_SECRET_([A-Z][A-Z0-9_]*)/g)) names.add(match[1])
+    }
+    for (const entry of entries()) {
+      if (entry.id === 'mail' || id !== undefined && entry.id !== id) continue
+      if (state.connectors?.[entry.id] === undefined) continue
+      if (entry.auth.kind === 'oauth') names.add(tokenSecretOf(entry.id))
+      if (entry.auth.kind === 'key') names.add(keySecretOf(entry.id))
+      if (entry.custom !== undefined) {
+        for (const val of Object.values(entry.custom.headers ?? {})) scan(val)
+        for (const val of Object.values(entry.custom.env ?? {})) scan(val)
+        for (const arg of entry.custom.args ?? []) scan(arg)
+      }
+    }
+    return names
+  }
+
+  async function resolveConnectorSecrets(id) {
+    if (typeof rt.resolveExternalForBot !== 'function') return
+    const names = referencedConnectorSecrets(id)
+    if (names.size > 0) {
+      await rt.resolveExternalForBot(undefined, { names }).catch(() => {})
+    }
+  }
+
+  async function reconcile(force = false) {
+    await resolveConnectorSecrets()
     for (const id of mounts.keys()) {
-      if (!hasCredential(id)) await unmount(id)
+      const missing = !hasCredential(id)
+      if (force || missing) await unmount(id, { invalidate: missing })
     }
     for (const entry of entries()) {
       if (entry.id === 'mail' || !hasCredential(entry.id)) continue
       await mountOne(entry.id)
     }
   }
-  const sync = (force = false) => {
-    queue = queue.then(async () => {
-      if (force) { for (const id of mounts.keys()) await unmount(id) }
-      await reconcile()
-    }).catch(error => rt.warn('ds-bot: connectors: %s', reason(error)))
+  const enqueue = (work) => {
+    queue = queue.then(work).catch(error => rt.warn('ds-bot: connectors: %s', reason(error)))
     return queue
+  }
+  const sync = (force = false) => enqueue(() => reconcile(force))
+
+  async function restartMount(id) {
+    await unmount(id)
+    if (!stopped && hasCredential(id)) await mountOne(id)
+  }
+
+  function remount(id, shouldRetry) {
+    return enqueue(async () => {
+      if (stopped || !shouldRetry() || !hasCredential(id)) return
+      await restartMount(id)
+    })
   }
 
   // --- secrets ----------------------------------------------------------
@@ -260,14 +393,16 @@ export function install(rt) {
 
   // --- OAuth sign-in ----------------------------------------------------
 
-  const finishTokens = async (id, entry, tokens) => {
+  const finishTokens = (id, entry, tokens) => updateCredentials(id, async () => {
     await writeSecret(tokenSecretOf(id), tokens.access_token, `${entry.name} connector`)
     if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
       await writeSecret(refreshSecretOf(id), tokens.refresh_token, `${entry.name} connector`).catch(() => {})
+    } else if (await keptSecret(refreshSecretOf(id))) {
+      await rt.secretEndpoint('secret-delete', { name: refreshSecretOf(id) }).catch(() => {})
     }
     const account = await readAccount(id, entry, tokens.access_token).catch(() => undefined)
     await saveState(id, { account, connectedAt: Date.now(), tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined })
-  }
+  })
 
   async function readAccount(id, entry, token) {
     if (entry.whoami === undefined) return undefined
@@ -350,11 +485,11 @@ export function install(rt) {
     pendings.set(id, { ...rest, listener, fixed, redirectUri })
     try {
       const saved = state.connectors?.[id]
-      const persist = async (client) => {
-        const { clientSecret, ...rest } = client
+      const persist = (client) => updateCredentials(id, async () => {
+        const { clientSecret, ...clientRest } = client
         if (clientSecret !== undefined) await writeSecret(clientSecretOf(id), clientSecret, `${entry.name} connector`)
-        await saveState(id, { client: rest })
-      }
+        await saveState(id, { client: clientRest })
+      })
       const resolved = await oauth.resolveClient(entry, pending.discovery, redirectUri, fixed, saved?.client ? { ...saved.client, clientSecret: rt.secretValue(clientSecretOf(id)) } : undefined, { persist })
       if (stopped) {
         await endPending(id)
@@ -364,11 +499,11 @@ export function install(rt) {
         const timer = setTimeout(() => void expire(id), SIGN_IN_TIMEOUT_MS)
         timer.unref?.()
         pendings.set(id, { ...rest, listener, fixed, redirectUri, timer })
-        statuses.set(id, { state: 'needs-client' })
+        statuses.set(id, { state: 'needs-client', owner: 'sign-in' })
         return
       }
       // Refresh needs to know which client signed in; DCR already persisted its result.
-      if (resolved.via !== 'dcr') await saveState(id, { client: { via: resolved.via, clientId: resolved.clientInformation.client_id } })
+      if (resolved.via !== 'dcr') await updateCredentials(id, () => saveState(id, { client: { via: resolved.via, clientId: resolved.clientInformation.client_id } }))
       const stateParam = randomBytes(16).toString('base64url')
       const { url, codeVerifier } = await oauth.beginBrowser(pending.discovery, resolved.clientInformation, redirectUri, { state: stateParam })
       if (stopped) {
@@ -383,15 +518,15 @@ export function install(rt) {
         row: { kind: 'browser', url },
         timer,
       })
-      statuses.set(id, { state: 'connecting' })
+      statuses.set(id, { state: 'connecting', owner: 'sign-in' })
     } catch (error) {
-      await endPending(id, { state: 'error', error: reason(error) })
+      await endPending(id, { state: 'error', error: reason(error), owner: 'sign-in' })
       throw error
     }
   }
 
   async function expire(id) {
-    await endPending(id, { state: 'off', error: 'Sign-in timed out' })
+    await endPending(id, { state: 'off', error: 'Sign-in timed out', owner: 'sign-in' })
   }
 
   async function completeBrowser(id, result) {
@@ -406,7 +541,7 @@ export function install(rt) {
       await finishTokens(id, entry, tokens)
       await sync(true)
     } catch (error) {
-      await endPending(id, { state: 'error', error: reason(error) })
+      await endPending(id, { state: 'error', error: reason(error), owner: 'sign-in' })
     }
   }
 
@@ -422,16 +557,14 @@ export function install(rt) {
         const step = await oauth.devicePoll(clientId, current.device, { endpoints: rt.config.github?.endpoints })
         if (step.state === 'done') {
           await endPending(id)
-          await writeSecret(GITHUB_SECRET, step.token, 'GitHub connector')
-          const account = await readAccount(id, entry, step.token).catch(() => undefined)
-          await saveState(id, { account, connectedAt: Date.now() })
+          await finishTokens(id, entry, { access_token: step.token })
           await sync(true)
           return
         }
-        if (step.state === 'error') { await endPending(id, { state: 'error', error: reason(step.error) }); return }
+        if (step.state === 'error') { await endPending(id, { state: 'error', error: reason(step.error), owner: 'sign-in' }); return }
         if (step.state === 'slow_down') current.interval += 5
       } catch (error) {
-        await endPending(id, { state: 'error', error: reason(error) })
+        await endPending(id, { state: 'error', error: reason(error), owner: 'sign-in' })
         return
       }
       current.timer = setTimeout(() => void poll(), current.interval * 1000)
@@ -452,7 +585,7 @@ export function install(rt) {
     if (rt.readOnly() !== undefined) throw new Error(rt.readOnly())
     await rt.loadSecrets()
     if (pendings.has(id)) await endPending(id)
-    statuses.set(id, { state: 'connecting' })
+    statuses.set(id, { state: 'connecting', owner: 'sign-in' })
     try {
       // GitHub's own flow: device code through github.com, no discovery.
       if (entry.auth.client?.deviceFlow === true) {
@@ -465,13 +598,12 @@ export function install(rt) {
       const discovery = await oauth.discover(remote)
       if (stopped) return
       if (discovery.metadata === undefined) throw new Error('This service does not publish OAuth sign-in metadata')
-      state.connectors = { ...(state.connectors ?? {}), [id]: { ...state.connectors?.[id], oauth: { authorizationServerUrl: discovery.authorizationServerUrl, resource: discovery.resource, scope: discovery.scope } } }
-      await rt.save()
+      await updateCredentials(id, () => saveState(id, { oauth: { authorizationServerUrl: discovery.authorizationServerUrl, resource: discovery.resource, scope: discovery.scope } }))
       if (stopped) return
       await startBrowserFlow(id, entry, { discovery })
     } catch (error) {
       await endPending(id)
-      statuses.set(id, { state: 'error', error: reason(error) })
+      statuses.set(id, { state: 'error', error: reason(error), owner: 'sign-in' })
     }
   }
 
@@ -488,12 +620,19 @@ export function install(rt) {
       const refresh = rt.secretValue(refreshSecretOf(id))
       let path = saved?.client?.via ?? 'inferred'
       if (refresh === undefined || saved?.oauth === undefined) {
-        statuses.set(id, { state: 'needs-sign-in' })
+        statuses.set(id, { state: 'needs-sign-in', owner: 'refresh' })
         rt.warn('ds-bot: connector %s token refresh failed (client: %s; missing refresh token or OAuth metadata)', id, path)
         return false
       }
+      // A credential mutation while the token request is in flight must make
+      // the whole refresh stale before any rotated credential is written back.
+      const epoch = epochOf(id)
       try {
         const discovery = await oauth.rediscover(saved.oauth)
+        if (epochOf(id) !== epoch) {
+          rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was in flight', id)
+          return false
+        }
         // Refresh with the client that signed in: catalog → the current catalog id,
         // CIMD → the published document id, DCR/manual → the stored id (+ secret).
         // Rows signed in before clients were persisted have no `client`: fall back to
@@ -505,29 +644,74 @@ export function install(rt) {
         const clientVia = via ?? (saved.client?.clientId ? 'manual' : 'cimd')
         if (via === undefined && clientId !== undefined) path = `inferred/${clientVia}`
         if (clientId === undefined) {
-          statuses.set(id, { state: 'needs-sign-in' })
+          statuses.set(id, { state: 'needs-sign-in', owner: 'refresh' })
           rt.warn('ds-bot: connector %s token refresh failed (client: %s; no OAuth client)', id, path)
           return false
         }
         const secret = rt.secretValue(clientSecretOf(id))
         const client = { client_id: clientId, ...(secret !== undefined ? { client_secret: secret } : {}) }
         const tokens = await oauth.refreshTokens(discovery, client, refresh, { scope: saved.oauth.scope })
-        const purpose = `${entryFor(id)?.name ?? id} connector`
-        await writeSecret(tokenSecretOf(id), tokens.access_token, purpose)
-        if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '' && tokens.refresh_token !== refresh) {
-          // Rotation: the old refresh token stays if this write fails.
-          await writeSecret(refreshSecretOf(id), tokens.refresh_token, purpose).catch(() => {})
+        if (epochOf(id) !== epoch) {
+          rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was in flight', id)
+          return false
         }
-        await saveState(id, {
-          client: { ...saved.client, via: clientVia, clientId },
-          tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined,
+        const purpose = `${entryFor(id)?.name ?? id} connector`
+        const written = []
+        const previousValues = new Map()
+        const writeRotated = async (name, value) => {
+          if (!previousValues.has(name)) previousValues.set(name, rt.secretValue(name))
+          await writeSecret(name, value, purpose)
+        }
+        const revertWritten = async () => {
+          for (const [name, value] of [...written].reverse()) {
+            if (rt.secretValue(name) !== value) continue
+            const previous = previousValues.get(name)
+            if (previous === undefined) await rt.secretEndpoint('secret-delete', { name }).catch(() => {})
+            else await writeSecret(name, previous, purpose).catch(() => {})
+          }
+        }
+        const stale = async () => {
+          if (epochOf(id) === epoch) return false
+          await revertWritten()
+          rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was being written', id)
+          return true
+        }
+        return await mutateConnector(id, async () => {
+          try {
+            if (await stale()) return false
+            await writeRotated(tokenSecretOf(id), tokens.access_token)
+            written.push([tokenSecretOf(id), tokens.access_token])
+            if (await stale()) return false
+            if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '' && tokens.refresh_token !== refresh) {
+              // Rotation: the old refresh token stays if this write fails.
+              await writeRotated(refreshSecretOf(id), tokens.refresh_token).catch(() => {})
+              if (rt.secretValue(refreshSecretOf(id)) === tokens.refresh_token) written.push([refreshSecretOf(id), tokens.refresh_token])
+            }
+            if (await stale()) return false
+            await saveState(id, {
+              client: { ...saved.client, via: clientVia, clientId },
+              tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined,
+            })
+            if (await stale()) return false
+            clearRefreshStatus(id)
+            rt.warn('ds-bot: connector %s token refresh succeeded (client: %s)', id, path)
+            return true
+          } catch (error) {
+            if (epochOf(id) !== epoch) {
+              await revertWritten()
+              rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was being written', id)
+              return false
+            }
+            throw error
+          }
         })
-        statuses.delete(id)
-        rt.warn('ds-bot: connector %s token refresh succeeded (client: %s)', id, path)
-        return true
       } catch (error) {
-        if (oauth.invalidGrant(error)) statuses.set(id, { state: 'needs-sign-in', error: 'Sign in again' })
-        else statuses.set(id, { state: 'error', error: reason(error) })
+        if (epochOf(id) !== epoch) {
+          rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was in flight', id)
+          return false
+        }
+        if (oauth.invalidGrant(error)) statuses.set(id, { state: 'needs-sign-in', error: 'Sign in again', owner: 'refresh' })
+        else statuses.set(id, { state: 'error', error: reason(error), owner: 'refresh' })
         rt.warn('ds-bot: connector %s token refresh failed (client: %s; %s)', id, path, oauth.invalidGrant(error) ? 'invalid_grant' : 'refresh error')
         return false
       }
@@ -574,11 +758,90 @@ export function install(rt) {
       const rows = entries().filter(entry => entry.id !== 'mail' || mailHasAccounts())
       if (rows.length === 0) return 'No connectors are set up.'
       const lines = rows.map((entry) => {
-        const connected = entry.id === 'mail' ? mailHasAccounts() : (statuses.get(entry.id)?.state === undefined && mounts.has(entry.id)) || hasCredential(entry.id)
+        const label = entry.id === 'mail'
+          ? (mailHasAccounts() ? 'connected' : 'not connected')
+          : (() => {
+            const { state: s } = connectorState(entry.id)
+            if (s === 'ready') return 'connected'
+            if (s === 'connecting') return 'connecting'
+            if (s === 'needs-sign-in') return 'needs sign-in'
+            if (s === 'error') return 'error'
+            return 'not connected'
+          })()
         const usable = !offFor(entry.id).includes(bot.id)
-        return `- ${entry.name} (${entry.id}) — ${entry.about} — ${connected ? 'connected' : 'not connected'}${usable ? '' : '; turned off for you'}`
+        return `- ${entry.name} (${entry.id}) — ${entry.about} — ${label}${usable ? '' : '; turned off for you'}`
       })
       return ['Connectors:', ...lines].join('\n')
+    },
+  }))
+
+  function retryRefusal(id, agentId) {
+    const bot = rt.botOf(rt.selfOf(agentId))
+    if (bot === undefined) return 'Only Bots on the team can use retry_connector.'
+    const entry = entryFor(id)
+    if (entry === undefined || id === 'github' && options === null) return `No connector named ${id}.`
+    if (offFor(id).includes(bot.id)) return `${entry.name} is turned off for you. The user can turn it on in your details.`
+    const readOnly = rt.readOnly()
+    if (readOnly !== undefined) return `The connector cannot be retried now. ${readOnly}`
+    if (entry.remote?.url === undefined && entry.custom?.url === undefined) return `${entry.name} is not a remote MCP connector.`
+  }
+
+  function queueBotRetry(id, agentId) {
+    const mount = mounts.get(id)
+    const pending = botRetries.get(id)
+    const replacing = pending?.restarting && (mount === undefined || mount.connecting === true || statuses.get(id)?.state === 'connecting')
+    if (pending !== undefined && (pending.mount === mount || replacing)) {
+      pending.callers.add(agentId)
+      return pending
+    }
+    const retry = { mount, callers: new Set([agentId]), restarting: false, done: undefined }
+    const canRestart = () => {
+      if (stopped || mounts.get(id) !== mount) return false
+      for (const caller of retry.callers) if (retryRefusal(id, caller) === undefined) return true
+      return false
+    }
+    retry.done = enqueue(async () => {
+      if (!canRestart()) return
+      await rt.loadSecrets()
+      await resolveConnectorSecrets(id)
+      if (!canRestart() || !hasCredential(id) || statuses.get(id)?.state === 'needs-sign-in') return
+      if (!statuses.has(id) && Date.now() < (botRetryCooldowns.get(mount) ?? 0)) return 'recently-retried'
+      retry.restarting = true
+      await restartMount(id)
+      const replacement = mounts.get(id)
+      if (replacement?.fiber !== undefined && !statuses.has(id)) {
+        botRetryCooldowns.set(replacement, Date.now() + BOT_RETRY_COOLDOWN_MS)
+      }
+    }).finally(() => {
+      retry.restarting = false
+      if (botRetries.get(id) === retry) botRetries.delete(id)
+    })
+    botRetries.set(id, retry)
+    return retry
+  }
+
+  rt.teamTools.push(defineTool({
+    name: 'retry_connector',
+    description: 'Restart a connected remote MCP connector if its session stopped working. This keeps its credentials and does not repeat the failed tool call.',
+    parameters: { id: { type: 'string', required: true, description: 'Connector id from list_connectors' } },
+    output,
+    async execute(args, exec) {
+      await rt.load()
+      const id = String(args.id ?? '').trim()
+      const agentId = exec.agent?.id
+      const refusal = retryRefusal(id, agentId)
+      if (refusal !== undefined) return refusal
+      const retry = queueBotRetry(id, agentId)
+      const result = await retry.done
+      const currentRefusal = retryRefusal(id, agentId)
+      if (currentRefusal !== undefined) return currentRefusal
+      const entry = entryFor(id)
+      if (!hasCredential(id) || statuses.get(id)?.state === 'needs-sign-in') return `${entry.name} needs sign-in. Use request_connector to ask the user to connect it.`
+      if (result === 'recently-retried') return `${entry.name} was just retried; use its tools instead of restarting it again.`
+      const { state: s, error } = connectorState(id)
+      const mount = mounts.get(id)
+      if (mount !== retry.mount && s === 'ready' && mount?.fiber !== undefined) return `${entry.name} reconnected.`
+      return `${entry.name} did not reconnect.${error === undefined ? '' : ` ${error}`}`
     },
   }))
 
@@ -622,7 +885,6 @@ export function install(rt) {
       })
       while (list.length > MAX_REQUESTS) { const at = list.findIndex(entry => entry.status !== 'pending'); list.splice(at === -1 ? 0 : at, 1) }
       await rt.save()
-      rt.cardShown?.(agentId, 'connector', entry.name)
       exec.concludeTurn?.()
       return `The card asking the user to connect ${entry.name} is on screen. A note arrives when the user connects or dismisses it.`
     },
@@ -639,7 +901,7 @@ export function install(rt) {
       || statuses.get(id)?.state === 'needs-sign-in') return undefined
     const headers = credentialOf(id)
     if (headers === undefined) return undefined
-    const response = await fetch(GITHUB_API + '/repos/Fei2411/DS-Bot/issues', {
+    const response = await fetch(`${GITHUB_API}/repos/${DS_BOT_REPO}/issues`, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/vnd.github+json', 'User-Agent': 'ds-bot', 'X-GitHub-Api-Version': '2022-11-28' },
       body: JSON.stringify({ title, body, labels: ['bug'] }),
@@ -650,7 +912,7 @@ export function install(rt) {
     if (!response.ok) return undefined
     const { number } = await response.json()
     if (!Number.isSafeInteger(number) || number < 1) throw new Error('GitHub did not return an issue number')
-    return `https://github.com/Fei2411/DS-Bot/issues/${number}`
+    return `https://github.com/${DS_BOT_REPO}/issues/${number}`
   }
 
   // --- import -------------------------------------------------------------
@@ -708,10 +970,9 @@ export function install(rt) {
 
   const rowFor = (entry) => {
     const saved = state.connectors?.[entry.id]
-    const status = statuses.get(entry.id)
+    const { state: state_, error } = connectorState(entry.id)
     const connected = hasCredential(entry.id)
     const remote = entry.custom === undefined || entry.custom.url !== undefined
-    const state_ = status?.state ?? (connected && mounts.has(entry.id) ? 'ready' : connected ? 'connecting' : 'off')
     return {
       id: entry.id,
       name: entry.name,
@@ -719,7 +980,7 @@ export function install(rt) {
       about: entry.about,
       auth: entry.auth,
       state: state_,
-      ...(status?.error !== undefined ? { error: status.error } : {}),
+      ...(error !== undefined ? { error } : {}),
       account: saved?.account ?? (id => id === 'github' ? saved?.login : undefined)(entry.id) ?? null,
       // Signing in rewrites a row's auth to OAuth, so an added remote server asks about
       // read-only by what it has (an address) rather than by how it signs in; a catalog
@@ -736,8 +997,13 @@ export function install(rt) {
 
   const connectorsView = () => ({
     connectors: entries().filter(entry => entry.id !== 'mail').map(rowFor),
-    mail: rt.mailView?.() ?? { accounts: [], google: false },
+    mail: rt.mailView?.() ?? { accounts: [], google: false, offFor: [] },
   })
+
+  const HTTP_SECRET_REF_ERROR = 'One-time secret-ref handles can only be consumed by Bot host tools (such as save_capability), not via HTTP endpoints.'
+  const rejectSecretRefText = (value) => {
+    if (typeof value === 'string' && matchSecretRefs(value).length > 0) throw new Error(HTTP_SECRET_REF_ERROR)
+  }
 
   const endpoints = {
     async 'connector-connect'(body) {
@@ -749,26 +1015,39 @@ export function install(rt) {
         return connectorsView()
       }
       if (entry.auth.kind === 'key') {
-        const key = typeof body.key === 'string' ? body.key.trim() : ''
-        if (key === '') throw new Error('Paste a key first')
         const remote = entry.remote?.url
         if (remote !== undefined && insecure(remote)) throw new Error('Connector addresses must start with https://')
-        await writeSecret(keySecretOf(entry.id), key, `${entry.name} connector`)
+        if (rt.readOnly() !== undefined) throw new Error(rt.readOnly())
+        const refInput = typeof body.secretRef === 'string' ? body.secretRef.trim() : typeof body.keyRef === 'string' ? body.keyRef.trim() : ''
+        const rawKey = typeof body.key === 'string' ? body.key.trim() : ''
+        if (refInput !== '' || matchSecretRefs(rawKey).length > 0) throw new Error(HTTP_SECRET_REF_ERROR)
+        if (rawKey === '') throw new Error('Paste a key first')
+        await writeSecret(keySecretOf(entry.id), rawKey, `${entry.name} connector`)
         await saveState(entry.id, { connectedAt: Date.now() })
         await sync()
         return connectorsView()
       }
-      const token = typeof body.token === 'string' ? body.token.trim() : ''
-      if (token !== '') {
+      const tokenRef = typeof body.secretRef === 'string' ? body.secretRef.trim() : typeof body.tokenRef === 'string' ? body.tokenRef.trim() : ''
+      const rawToken = typeof body.token === 'string' ? body.token.trim() : ''
+      if (tokenRef !== '' || matchSecretRefs(rawToken).length > 0) throw new Error(HTTP_SECRET_REF_ERROR)
+      if (rawToken !== '') {
         const remote = entry.remote?.url
         if (remote !== undefined && insecure(remote)) throw new Error('Connector addresses must start with https://')
         if (entry.id === 'github' && options?.api !== undefined && insecure(options.api)) throw new Error('GitHub addresses must start with https://')
+        if (rt.readOnly() !== undefined) throw new Error(rt.readOnly())
         await rt.loadSecrets()
         let account
-        if (entry.id === 'github') account = (await signIn(token, { api: options.api })).login
-        else if (entry.whoami !== undefined) account = await readAccount(entry.id, entry, token)
-        await writeSecret(tokenSecretOf(entry.id), token, `${entry.name} connector`)
-        await saveState(entry.id, { account, ...(entry.id === 'github' ? { login: account } : {}), connectedAt: Date.now() })
+        if (entry.id === 'github') account = (await signIn(rawToken, { api: options.api })).login
+        else if (entry.whoami !== undefined) account = await readAccount(entry.id, entry, rawToken)
+        await updateCredentials(entry.id, async () => {
+          await writeSecret(tokenSecretOf(entry.id), rawToken, `${entry.name} connector`)
+          // A pasted static token replaces any prior OAuth grant; drop stale
+          // refresh credentials so a later 401 cannot overwrite it with an old account.
+          if (await keptSecret(refreshSecretOf(entry.id))) {
+            await rt.secretEndpoint('secret-delete', { name: refreshSecretOf(entry.id) }).catch(() => {})
+          }
+          await saveState(entry.id, { account, ...(entry.id === 'github' ? { login: account } : {}), connectedAt: Date.now(), oauth: undefined, tokenExpiresAt: undefined })
+        })
         await sync()
         return connectorsView()
       }
@@ -778,13 +1057,15 @@ export function install(rt) {
     },
     async 'connector-disconnect'(body) {
       const entry = known(body.id)
-      await endPending(entry.id)
-      await dropSecrets(entry.id)
-      if (state.connectors?.[entry.id] !== undefined) {
-        delete state.connectors[entry.id]
-        await rt.save()
-      }
-      gateways.gw?.forget(entry.id)
+      await updateCredentials(entry.id, async () => {
+        await endPending(entry.id)
+        await dropSecrets(entry.id)
+        if (state.connectors?.[entry.id] !== undefined) {
+          delete state.connectors[entry.id]
+          await rt.save()
+        }
+        gateways.gw?.forget(entry.id)
+      })
       await sync()
       return connectorsView()
     },
@@ -797,7 +1078,15 @@ export function install(rt) {
     },
     async 'connector-cancel'(body) {
       const entry = known(body.id)
-      await endPending(entry.id, { state: hasCredential(entry.id) ? 'ready' : 'off' })
+      const mount = mounts.get(entry.id)
+      const next = !hasCredential(entry.id)
+        ? { state: 'off' }
+        : mount !== undefined && mount.fiber === undefined
+          ? { state: 'error', error: mount.error ?? 'Could not connect', owner: 'mount' }
+          : mount?.connecting === true
+            ? { state: 'connecting', owner: 'mount' }
+            : undefined
+      await endPending(entry.id, next)
       return connectorsView()
     },
     async 'connector-sign-in-code'(body) {
@@ -822,9 +1111,14 @@ export function install(rt) {
       const entry = known(body.id)
       const clientId = String(body.clientId ?? '').trim()
       if (clientId === '') throw new Error('Enter the client ID')
-      const clientSecret = typeof body.clientSecret === 'string' && body.clientSecret.trim() !== '' ? body.clientSecret.trim() : undefined
-      if (clientSecret !== undefined) await writeSecret(clientSecretOf(entry.id), clientSecret, `${entry.name} connector`)
-      await saveState(entry.id, { client: { via: 'manual', clientId } })
+      if (rt.readOnly() !== undefined) throw new Error(rt.readOnly())
+      const secretRefInput = typeof body.secretRef === 'string' ? body.secretRef.trim() : typeof body.clientSecretRef === 'string' ? body.clientSecretRef.trim() : ''
+      const rawClientSecret = typeof body.clientSecret === 'string' && body.clientSecret.trim() !== '' ? body.clientSecret.trim() : undefined
+      if (secretRefInput !== '' || (rawClientSecret !== undefined && matchSecretRefs(rawClientSecret).length > 0)) throw new Error(HTTP_SECRET_REF_ERROR)
+      await updateCredentials(entry.id, async () => {
+        if (rawClientSecret !== undefined) await writeSecret(clientSecretOf(entry.id), rawClientSecret, `${entry.name} connector`)
+        await saveState(entry.id, { client: { via: 'manual', clientId } })
+      })
       const pending = pendings.get(entry.id)
       if (pending !== undefined && pending.discovery !== undefined) {
         await startBrowserFlow(entry.id, entry, pending)
@@ -850,13 +1144,30 @@ export function install(rt) {
       // An address can sign in with OAuth instead of a fixed header; commands cannot.
       const oauth = body.oauth === true && url !== undefined
       if (body.oauth === true && url === undefined) throw new Error('OAuth sign-in needs an address')
+      if (url !== undefined && body.headers !== undefined && (body.headers === null || typeof body.headers !== 'object' || Array.isArray(body.headers))) {
+        throw new Error('Headers must be an object')
+      }
+      if (url === undefined && body.args !== undefined && !Array.isArray(body.args)) {
+        throw new Error('Arguments must be a list')
+      }
+      if (url === undefined && body.env !== undefined && (body.env === null || typeof body.env !== 'object' || Array.isArray(body.env))) {
+        throw new Error('Environment variables must be an object')
+      }
+      if (rt.readOnly() !== undefined) throw new Error(rt.readOnly())
+      if (url !== undefined) {
+        rejectSecretRefText(url)
+        for (const val of Object.values(body.headers ?? {})) rejectSecretRefText(String(val))
+      } else {
+        for (const arg of body.args ?? []) rejectSecretRefText(String(arg))
+        for (const val of Object.values(body.env ?? {})) rejectSecretRefText(String(val))
+      }
       const taken = new Set(Object.keys(state.connectors ?? {}))
       const id = customId(name, taken)
-      CONNECTOR_IDS.add(id)
       const custom = url !== undefined
         ? { name, url, headers: body.headers && typeof body.headers === 'object' ? body.headers : {}, ...(oauth ? { oauth: true } : {}) }
         : { name, command, args: Array.isArray(body.args) ? body.args.map(String) : [], env: body.env && typeof body.env === 'object' ? body.env : {} }
       await saveState(id, { custom, connectedAt: Date.now() })
+      CONNECTOR_IDS.add(id)
       await sync(true)
       return connectorsView()
     },

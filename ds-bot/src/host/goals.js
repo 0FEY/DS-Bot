@@ -5,7 +5,7 @@
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { GOAL_IDLE_NUDGES, SOURCE_KIND } from './constants.js'
+import { GOAL_IDLE_NUDGES, GOAL_STAGE_REWORK_LIMIT, SOURCE_KIND } from './constants.js'
 import { headOf } from './text.js'
 import { output } from './tools.js'
 
@@ -333,8 +333,21 @@ export function reworkGoal(room, input, by, memberOf, memberNames, now = Date.no
     delete task.note
   }
   stage.reworks += 1
+  stage.reworksSinceResume = (stage.reworksSinceResume ?? 0) + 1
   stage.feedback = reason
   touchGoal(goal, { kind: 'rework', by, stage: stage.id, text: headOf(reason, EVENT_TEXT_MAX) }, now)
+  if (stage.reworksSinceResume >= GOAL_STAGE_REWORK_LIMIT) {
+    const pauseReason = `Paused after ${stage.reworksSinceResume} consecutive reworks on stage ${goal.current + 1} ("${stage.title}"). Review progress or resume to continue.`
+    goal.status = 'paused'
+    goal.pausedBy = 'system'
+    goal.pauseCause = 'rework-limit'
+    touchGoal(goal, { kind: 'pause', by: 'system', stage: stage.id, text: headOf(pauseReason, EVENT_TEXT_MAX) }, now)
+    return {
+      goal,
+      autoPaused: true,
+      reply: { event: 'pause', title: goal.title, count: goal.stages.length, text: pauseReason },
+    }
+  }
   return { goal, reply: { event: 'rework', title: goal.title, stage: goal.current + 1, count: goal.stages.length, text: reason } }
 }
 
@@ -374,8 +387,14 @@ export function resumeGoal(room, by, now = Date.now()) {
   const goal = room.goal
   if (goal === undefined) return { error: noGoal(room) }
   if (goal.status !== 'paused') return { error: wrongState(room, goal, 'resume', 'paused') }
+  if (by !== 'user' && (goal.pauseCause === 'rework-limit' || goal.pausedBy === 'user')) {
+    return { error: `The goal of "${room.name}" is paused and must be resumed by the user.` }
+  }
   goal.status = 'active'
   delete goal.pausedBy
+  delete goal.pauseCause
+  const stage = goal.stages[goal.current]
+  if (stage !== undefined) stage.reworksSinceResume = 0
   touchGoal(goal, { kind: 'resume', by }, now)
   return { goal, reply: { event: 'resume', title: goal.title, count: goal.stages.length } }
 }
@@ -424,7 +443,10 @@ export function markTasks(room, botId, from, to, note, now = Date.now()) {
 const DUTY_ACTIVE = 'You run this goal. Hand each task of the current stage to its member with @Name; members you call in one message start together. When they report back, check the results against the stage\'s "done when" yourself or have a reviewing member check them. Then call group_goal pass with the evidence and hand out the next stage in the same reply, or call group_goal rework with what is missing and call the members again. Keep all work inside the objective and the rules. When the user corrects the direction, call group_goal revise first. Ask the user only for decisions you cannot make.'
 const DUTY_PASSED = 'Every stage passed. Check the overall "done when", then call group_goal complete with the evidence and a summary for the user.'
 const DUTY_PAUSED = 'The user paused this goal. Do not hand out stage work or pass stages. Talk with the user, and write their corrections into the goal with group_goal revise. The user resumes it.'
-const dutyOf = goal => (goal.status === 'paused' ? DUTY_PAUSED : goal.stages[goal.current] === undefined ? DUTY_PASSED : DUTY_ACTIVE)
+const DUTY_PAUSED_SYSTEM = 'DS Bot automatically paused this goal after repeated reworks or missing admin. Do not hand out stage work, pass stages, or resume it yourself. Wait for the user to review and resume it.'
+const dutyOf = goal => (goal.status === 'paused'
+  ? (goal.pausedBy === 'system' ? DUTY_PAUSED_SYSTEM : DUTY_PAUSED)
+  : goal.stages[goal.current] === undefined ? DUTY_PASSED : DUTY_ACTIVE)
 
 const DUTY_DRAFT = [
   'Align with the user before you write it, following the goal-grill skill:',
@@ -534,14 +556,14 @@ export function install(rt) {
 
   // A goal message into the room's own Session, which relays it as a new round:
   // the user's draft request, a resume after the user continues, or an idle nudge.
-  async function queueGoalRelay(room, goal, text, senderName = 'You') {
+  async function queueGoalRelay(room, goal, text, senderName = 'You', origin) {
     const exchangeId = randomUUID()
     if (goal !== 'draft') rt.noteRoomRelayQueued?.(room.id, exchangeId)
     try {
       const agent = await rt.resolveAgent(rt.sessionOfRoom(room))
       agent.followup(createUserMessage({
         content: [{ type: 'text', text }],
-        source: { kind: SOURCE_KIND, form: 'relay', role: 'goal', goal, goalId: room.goal?.id, exchangeId, senderName, roomId: room.id },
+        source: { kind: SOURCE_KIND, form: 'relay', role: 'goal', goal, goalId: room.goal?.id, exchangeId, senderName, roomId: room.id, ...(origin?.via === undefined ? {} : { via: origin.via }) },
       }))
       await ctx.sessions.flush(agent.session)
     } catch (error) {
@@ -553,26 +575,45 @@ export function install(rt) {
   // When a group goal finishes or stops without a pending post_to_group report already
   // delivering to the primary Main Bot, send a short outcome report to that Main Bot's
   // own chat so it can inform the user (#1894).
-  function notifyMainGoalOutcome(room, goal, { by, fromOwnChat = false, skip = false } = {}) {
-    if (skip || (goal.status !== 'complete' && goal.status !== 'stopped')) return
+  // `parked` is the third outcome worth telling the Main Bot about: a goal that gave up
+  // waiting is not finished, but it now needs a second pair of eyes — the admin it was
+  // nudging may simply not have seen the check. Without this, a parked goal goes silent
+  // in a room where nobody else was told anything.
+  function notifyMainGoalOutcome(room, goal, { by, fromOwnChat = false, skip = false, parked = false } = {}) {
+    if (skip) return
+    if (!parked && goal.status !== 'complete' && goal.status !== 'stopped') return
+    // A parked report waits on an await before it is sent, so the state it describes can move
+    // out from under it: the user speaks, the goal is resumed, cleared or deleted. Only report
+    // a park that is still a park.
+    if (parked && !(goal.status === 'active' && goal.idle === true && rt.roomOf?.(room.id) === room && room.goal === goal)) return
     const mainBotId = rt.state?.mainBotIds?.[0]
     if (mainBotId === undefined || rt.botOf(mainBotId) === undefined) return
     if (fromOwnChat && by === mainBotId) return
     if (rt.hasRoomReportFor?.(room.id, mainBotId) === true) return
-    const text = goal.status === 'complete'
-      ? `Goal "${goal.title}" in "${room.name}" is complete.\nSummary: ${goal.summary}\nEvidence: ${goal.evidence}\nTell the user the outcome if it matters to them.`
-      : `Goal "${goal.title}" in "${room.name}" was stopped${goal.reason ? `: ${goal.reason}` : ''}.\nTell the user if it matters to them.`
+    const stage = goal.stages?.[goal.current]
+    // Every stage passed but the goal is still active: current is past the last stage, so
+    // there is no stage to name and `pass` would be refused. Point at `complete` instead.
+    const parkedText = stage === undefined
+      ? `Goal "${goal.title}" in "${room.name}" is parked, not finished: every stage passed, but the final acceptance was never completed.\nAcceptance: ${goal.acceptance || '(none written)'}\nRead the evidence, then call group_goal with action "complete" and a summary, or say what is still missing.`
+      : `Goal "${goal.title}" in "${room.name}" is parked, not finished: stage ${goal.current + 1} "${stage.title}" stopped moving after its checks went unanswered, so the room will not nudge again on its own.\nOpen tasks: ${(stage.tasks ?? []).filter(task => task.status !== 'done').map(task => task.task).join('; ') || 'none'}\nLook at the stage and either pass it with the evidence or say what is missing.`
+    const text = parked
+      ? parkedText
+      : goal.status === 'complete'
+        ? `Goal "${goal.title}" in "${room.name}" is complete.\nSummary: ${goal.summary}\nEvidence: ${goal.evidence}\nTell the user the outcome if it matters to them.`
+        : `Goal "${goal.title}" in "${room.name}" was stopped${goal.reason ? `: ${goal.reason}` : ''}.\nTell the user if it matters to them.`
     void rt.deliver({
       toId: mainBotId,
       role: 'report',
       roomId: room.id,
-      note: goal.status === 'complete' ? 'goal complete' : 'goal stopped',
+      note: parked ? 'goal parked' : goal.status === 'complete' ? 'goal complete' : 'goal stopped',
       text,
     }).catch(error => rt.warn('ds-bot: goal outcome report for %s failed: %s', room.name, error))
   }
 
   // goal-draft { roomId, text }: the user's one-line ask opens a drafting goal.
-  async function goalDraft(roomId, text) {
+  // `origin` marks an external channel's ask (the API passes via 'api') so the
+  // ledger line it becomes is never mistaken for the owner's own words.
+  async function goalDraft(roomId, text, origin) {
     const room = rt.roomOf(roomId)
     if (room === undefined) return { error: 'Unknown group chat' }
     const input = String(text ?? '').trim()
@@ -586,13 +627,13 @@ export function install(rt) {
     if (result.error !== undefined) return { error: result.error }
     announce(room, result.reply)
     await rt.save()
-    await queueGoalRelay(room, 'draft', `[Goal request]\n${input}`)
+    await queueGoalRelay(room, 'draft', `[Goal request]\n${input}`, 'You', origin)
     return {}
   }
 
   // goal-control { roomId, goalId, action, stopWork? }: the user's pause, resume,
   // stop and clear from the goal panel.
-  async function goalControl(roomId, body = {}) {
+  async function goalControl(roomId, body = {}, origin = undefined) {
     const room = rt.roomOf(roomId)
     if (room === undefined) return { error: 'Unknown group chat' }
     const goal = room.goal
@@ -615,7 +656,7 @@ export function install(rt) {
       rt.clearRoomIdleStreak?.(room.id)
       announce(room, result.reply)
       await rt.save()
-      await queueGoalRelay(room, 'resume', '[Goal resumed]')
+      await queueGoalRelay(room, 'resume', '[Goal resumed]', 'You', origin)
       return {}
     }
     if (action === 'stop') {
@@ -668,6 +709,10 @@ export function install(rt) {
       goal.revision += 1
       goal.updatedAt = Date.now()
       await rt.save()
+      // The checks went unanswered. Parking the goal keeps the room quiet, which is the
+      // point — but going quiet is not the same as being done, and nobody else in the
+      // room was ever told. Hand it to the Main Bot so the user-facing side knows.
+      notifyMainGoalOutcome(room, goal, { by: 'system', parked: true })
       return
     }
     goal.nudges += 1
@@ -714,9 +759,12 @@ export function install(rt) {
   // out of its idle wait and resets the count of fruitless wakes.
   const goalUserMessage = (roomId) => {
     const goal = rt.roomOf(roomId)?.goal
-    if (goal === undefined || (goal.idle === undefined && goal.nudges === 0)) return
+    const stage = goal?.stages?.[goal.current]
+    const hasReworkStreak = (stage?.reworksSinceResume ?? 0) > 0
+    if (goal === undefined || (goal.idle === undefined && goal.nudges === 0 && !hasReworkStreak)) return
     delete goal.idle
     goal.nudges = 0
+    if (hasReworkStreak) stage.reworksSinceResume = 0
     goal.revision += 1
     goal.updatedAt = Date.now()
     void rt.save().catch(() => {})
@@ -859,7 +907,9 @@ export function install(rt) {
           break
         case 'rework':
           result = reworkGoal(room, args, self, of, names)
-          next = 'Sent back. Call the members again with @Name and say what is missing.'
+          next = result.autoPaused
+            ? 'Paused after repeated reworks on this stage. Wait for the user to review and resume before calling members again.'
+            : 'Sent back. Call the members again with @Name and say what is missing.'
           break
         case 'complete':
           result = completeGoal(room, args, self)
@@ -895,7 +945,7 @@ export function install(rt) {
           return `Unknown action ${action}.`
       }
       if (result.error !== undefined) return result.error
-      if (['start', 'revise', 'pass', 'rework', 'resume'].includes(action)) rt.clearRoomIdleStreak?.(room.id)
+      if (['start', 'revise', 'pass', 'resume'].includes(action) || (action === 'rework' && !result.autoPaused)) rt.clearRoomIdleStreak?.(room.id)
       const mainBotId = rt.state?.mainBotIds?.[0]
       const mainWaiting = mainBotId !== undefined && rt.hasRoomReportFor?.(room.id, mainBotId) === true
       const fromOwnChat = !rt.groupOwners.has(exec.agent?.id) && !rt.taskOwners?.has(exec.agent?.id)
@@ -905,7 +955,7 @@ export function install(rt) {
       if (action === 'complete' || action === 'stop') {
         notifyMainGoalOutcome(room, result.goal, { by: self, fromOwnChat, skip: mainWaiting })
       }
-      if (action === 'complete' || action === 'stop' || action === 'pause') {
+      if (action === 'complete' || action === 'stop' || action === 'pause' || result.autoPaused === true) {
         void rt.settleRoomReports?.(room.id).catch(() => {})
       }
       const ledger = goalLedger(room, member)

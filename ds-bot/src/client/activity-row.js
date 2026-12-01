@@ -1,11 +1,10 @@
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { BotMark, RoomAvatar } from './mark.js'
-import { Elapsed, Shimmer, PHRASES } from './cells.js'
-import { MoveIcon } from './icons.js'
+import { Elapsed, Shimmer, PHRASES, localActivityNote } from './cells.js'
 import { noteClientError } from './diagnostics.js'
 import { reducedEffects, reducedMotion } from './motion.js'
-import { hostText, t } from './i18n.js'
+import { t } from './i18n.js'
 
 // -------------------------------------------------------------------------
 // The activity row: the Bot's mark and a shimmering phrase at the transcript
@@ -13,6 +12,10 @@ import { hostText, t } from './i18n.js'
 // reply streams, and holds each phrase long enough to read.
 
 const PHRASE_HOLD_MS = 800
+// When a local CLI emits a brief handoff line ("Waiting for subagent...") and
+// then pauses silently while waiting on background work, resurface the waiting
+// activity row once text streaming goes quiet for this long.
+const STREAM_PAUSE_MS = 3_000
 const drawPhrase = pool => t(pool[Math.min(pool.length - 1, Math.floor(Math.random() * pool.length))])
 export { reducedMotion }
 
@@ -20,6 +23,25 @@ export { reducedMotion }
 // tool starts: streaming alone hides it, but running work must not.
 export const rowVisible = ({ running, streaming, tools, relaying, bot, room }) =>
   running && (!streaming || tools.length > 0) && !relaying && (bot !== undefined || room !== undefined)
+
+// Pick the newest in-flight activity across chat live-notes and host work status,
+// so visibility, steer freshness, and copy all agree on the same entry. Host work
+// stays set through final text streaming (turns.js clears it on turn/end), so it
+// only competes while no reply text is streaming, a chat tool is already active,
+// or reply streaming has paused while waiting on an async local subagent.
+export function pickActivity({ tools, localNote, localAt = 0, streaming = false, streamPaused = false }) {
+  const chatTool = tools.at(-1)
+  const hostTool = localNote && (!streaming || tools.length > 0 || (localNote.waiting === true && streamPaused))
+    ? { ...localNote, at: localAt, source: 'local' }
+    : undefined
+  if (hostTool && (!chatTool || hostTool.at > (chatTool.at ?? 0))) return hostTool
+  return chatTool ? { ...chatTool, source: 'tool' } : undefined
+}
+
+// Retired: per-Bot background task sessions no longer exist (#2808).
+export function backgroundActivity() {
+  return null
+}
 
 // A queued message waits for the next turn, so only a transcript or steering
 // send counts as fresh input; a steer the host saw counts from when it landed.
@@ -42,13 +64,13 @@ let mountMissed = false
 let runningSlot = null
 export function findHost() {
   const kept = runningSlot?.slot
-  if (kept?.ownerDocument === document && kept?.isConnected && runningSlot.host?.isConnected && kept.hasAttribute('data-chat-running') && kept.closest('[data-chat-flow]') === runningSlot.host) return runningSlot.host
-  const slot = document.querySelector('[data-chat-flow] [data-chat-running]')
-  const node = slot?.closest('[data-chat-flow]') ?? document.querySelector('[data-chat-flow]')
+  if (kept?.ownerDocument === document && kept?.isConnected && runningSlot.host?.isConnected && kept.hasAttribute('data-bt-running') && kept.closest('[data-bt-flow]') === runningSlot.host) return runningSlot.host
+  const slot = document.querySelector('[data-bt-flow] [data-bt-running]')
+  const node = slot?.closest('[data-bt-flow]') ?? document.querySelector('[data-bt-flow]')
   runningSlot = slot ? { slot, host: node } : null
   if (node === null && !mountMissed) {
     mountMissed = true
-    noteClientError('activity row', new Error('[data-chat-flow] not found'))
+    noteClientError('activity row', new Error('[data-bt-flow] not found'))
   }
   return node
 }
@@ -72,10 +94,10 @@ function useRunningHost(active) {
       setHost(prev => (prev === node ? prev : node))
     }
     const observer = new MutationObserver(() => {
-      if (currentHost?.isConnected && currentSlot?.isConnected && currentSlot.hasAttribute('data-chat-running') && currentHost.contains(currentSlot)) return
+      if (currentHost?.isConnected && currentSlot?.isConnected && currentSlot.hasAttribute('data-bt-running') && currentHost.contains(currentSlot)) return
       if (!frame) frame = requestAnimationFrame(find)
     })
-    observer.observe(document.querySelector('[data-conversation-scroll]') ?? document.body, { childList: true, subtree: true })
+    observer.observe(document.querySelector('[data-bt-scroll]') ?? document.body, { childList: true, subtree: true })
     find()
     return () => { cancelAnimationFrame(frame); observer.disconnect(); releaseHost() }
   }, [active])
@@ -100,7 +122,7 @@ function useRowEntrances(replacing) {
     }
     const scan = () => {
       frame = 0
-      const next = column?.isConnected ? column : document.querySelector('[data-chat-flow]')
+      const next = column?.isConnected ? column : document.querySelector('[data-bt-flow]')
       if (next !== column) {
         observer.disconnect()
         column = next
@@ -112,13 +134,13 @@ function useRowEntrances(replacing) {
       if (!column) {
         if (!waiting) {
           waiting = true
-          observer.observe(document.querySelector('[data-conversation-scroll]') ?? document.body, { childList: true, subtree: true })
+          observer.observe(document.querySelector('[data-bt-scroll]') ?? document.body, { childList: true, subtree: true })
         }
         return
       }
       const items = []
       for (const child of column.children) {
-        if (child.hasAttribute('data-chat-flow-key')) items.push(child)
+        if (child.hasAttribute('data-bt-flow-key')) items.push(child)
       }
       let last = -1
       for (let index = 0; index < items.length; index += 1) {
@@ -141,7 +163,7 @@ function useRowEntrances(replacing) {
       if (fresh.length > 3) return
       for (const { item, index } of fresh) {
         if (index < last) continue
-        const reply = [undefined, 'assistant-step', 'tool-call'].includes(item.dataset.chatFlowKind)
+        const reply = [undefined, 'assistant-step', 'tool-call'].includes(item.dataset.btFlowKind)
         item.dataset.btEnter = reply && check.current() ? 'after-collapse' : 'new'
         item.addEventListener('animationend', settle)
       }
@@ -152,7 +174,7 @@ function useRowEntrances(replacing) {
   }, [])
 }
 
-export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useLive, useSession, useWork, actions }) {
+export function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatus, useLive, useSession, useWork, actions }) {
   const roster = useRoster(value => value)
   const running = useSessionStatus(map => map.get(sessionId)?.running === true)
   const turnAt = useWork?.(work => work.turns?.[sessionId])
@@ -163,9 +185,6 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
   else if (runAt.current === 0) runAt.current = Date.now()
   const liveKey = useLive(state => JSON.stringify(state[sessionId] ?? {}))
   const steeredAt = useWork?.(work => work.steered?.[sessionId])
-  const bgInfo = useWork?.(work => work.canBackground?.[sessionId])
-  const [movingBg, setMovingBg] = useState(false)
-  useEffect(() => { setMovingBg(false) }, [sessionId, bgInfo?.turn])
   const pendingInput = useSession(snapshot => freshInputAt(snapshot?.pendingSubmissions, steeredAt))
   const bot = roster.byId[sessionId]
   const room = roster.roomsById[sessionId]
@@ -176,32 +195,66 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
       : room !== undefined ? work.rooms?.[room.id]?.find(item => item.self === true) : undefined
     return entry?.switching === true && entry.folder === true && entry.roomId === undefined ? entry.since : 0
   }) ?? 0
+  // Local-agent status updates (e.g. downgraded meta-tools or CLI steps that stay out of
+  // the transcript) still surface here as quiet live phrases while the turn is running.
+  const localWorkKey = useWork?.((work) => {
+    if (!running || bot === undefined) return ''
+    const entry = work.bots?.[bot.id]
+    if (!entry || entry.switching === true || entry.roomId !== undefined) return ''
+    if (entry.tool !== 'read' && entry.tool !== 'cli') return ''
+    return JSON.stringify({ tool: entry.tool, note: entry.note ?? '' })
+  }) ?? ''
+  const localSeen = useRef({ key: '', at: 0 })
+  if (localSeen.current.key !== localWorkKey) {
+    localSeen.current = { key: localWorkKey, at: localWorkKey ? Date.now() : 0 }
+  }
+  const localNote = useMemo(() => {
+    if (!localWorkKey) return null
+    const parsed = JSON.parse(localWorkKey)
+    return localActivityNote(parsed.note, parsed.tool)
+  }, [localWorkKey])
   const entries = useMemo(() => Object.values(JSON.parse(liveKey)), [liveKey])
-  const streaming = entries.some(entry => entry.text)
+  const textEntries = entries.filter(entry => entry.text)
+  const streaming = textEntries.length > 0
+  const textProgressKey = textEntries.map(entry => `${entry.at ?? 0}:${entry.len ?? 0}`).join('|')
+  const waitingLocal = localNote?.waiting === true
+  const [pausedKey, setPausedKey] = useState(null)
+  const waitKey = running && streaming && waitingLocal ? `${sessionId}:${textProgressKey}` : null
+  const streamPaused = waitKey !== null && pausedKey === waitKey
+  useEffect(() => {
+    if (waitKey === null) return undefined
+    const timer = setTimeout(() => setPausedKey(waitKey), STREAM_PAUSE_MS)
+    return () => clearTimeout(timer)
+  }, [waitKey])
   const tools = entries.filter(entry => !entry.text).sort((a, b) => a.at - b.at)
   // Group chats show who is typing on their own while members speak.
   const relaying = tools.some(entry => entry.relay)
-  const visible = moveAt !== 0 || rowVisible({ running, streaming, tools, relaying, bot, room })
-  const tool = tools.at(-1)
+  const selected = pickActivity({ tools, localNote, localAt: localSeen.current.at, streaming, streamPaused })
+  const fgVisible = rowVisible({ running, streaming, tools: selected ? [selected] : [], relaying, bot, room })
+  const visible = moveAt !== 0 || fgVisible
   const inputRef = useRef(0)
   // A steer keeps the run going, so nothing else resets the row: fresh input is
   // the newest activity, and the phrase and the clock restart from the send.
   const inputAt = Math.max(inputRef.current, pendingInput)
   inputRef.current = inputAt
   const want = !visible ? null
-    : moveAt !== 0 ? { key: 'move', label: t('Switching working folder'), state: 'thinking' }
-      : inputAt > (tool?.at ?? 0)
-        ? { key: `input:${inputAt}`, pool: PHRASES.thinking, state: 'thinking' }
-        : tool ? { key: tool.label ? `tool:${tool.label}` : 'working', label: tool.label, pool: PHRASES.working, state: tool.state ?? 'working' }
-          : { key: 'thinking', pool: PHRASES.thinking, state: 'thinking' }
+    : moveAt !== 0 ? { mode: 'move', key: 'move', label: t('Switching working folder'), state: 'thinking' }
+      : inputAt > (selected?.at ?? 0)
+        ? { mode: 'fg', key: `input:${inputAt}`, pool: PHRASES.thinking, state: 'thinking' }
+        : selected
+          ? { mode: 'fg', key: selected.label ? `${selected.source}:${selected.label}` : `${selected.source}:working`, label: selected.label, pool: PHRASES.working, state: selected.state ?? 'working' }
+          : { mode: 'fg', key: 'thinking', pool: PHRASES.thinking, state: 'thinking' }
   const [shown, setShown] = useState(null)
   const wantKey = want?.key ?? null
   const markState = useRef('thinking')
   if (want) markState.current = want.state
   useEffect(() => {
     if (wantKey === null || shown?.key === wantKey) return undefined
-    const make = () => setShown({ key: wantKey, text: want.label ?? drawPhrase(want.pool), at: Date.now() })
-    const wait = shown ? shown.at + PHRASE_HOLD_MS - Date.now() : 0
+    const make = () => setShown({ key: wantKey, mode: want.mode, text: want.label ?? drawPhrase(want.pool), bg: want.bg ?? null, at: Date.now() })
+    // Mode switches (FG <-> BG / folder move) and live background status changes
+    // update immediately so the text stays in sync with the avatar, button and clock.
+    const immediate = !shown || shown.mode !== want.mode || want.mode === 'bg'
+    const wait = immediate ? 0 : shown.at + PHRASE_HOLD_MS - Date.now()
     if (wait <= 0) { make(); return undefined }
     const timer = setTimeout(make, wait)
     return () => clearTimeout(timer)
@@ -212,14 +265,15 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
   const leaving = useRef(false)
   leaving.current = phase !== null && !visible
   useEffect(() => {
+    if (away) { setPhase(null); return undefined }
     if (visible) { setPhase('in'); return undefined }
     setPhase(current => (current === 'in' ? 'out' : current))
     const timer = setTimeout(() => {
-      shift.current = document.querySelector('[data-conversation-scroll]')?.scrollTop ?? null
+      shift.current = document.querySelector('[data-bt-scroll]')?.scrollTop ?? null
       setPhase(current => (current === 'out' ? null : current))
     }, reducedMotion() ? 0 : 140)
     return () => clearTimeout(timer)
-  }, [visible])
+  }, [away, visible])
   // Removing the row at a pinned tail moves the transcript down; a tail
   // shift eases that collapse instead of jumping.
   useLayoutEffect(() => {
@@ -228,43 +282,28 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
     setShown(null)
     const before = shift.current
     shift.current = null
-    const scroller = document.querySelector('[data-conversation-scroll]')
+    const scroller = document.querySelector('[data-bt-scroll]')
     if (before === null || !scroller || reducedMotion()) return
     const delta = before - scroller.scrollTop
-    if (delta > 0) scroller.querySelector('[data-chat-flow]')?.animate([{ transform: `translateY(${-delta}px)` }, { transform: 'none' }], { duration: 140, easing: 'cubic-bezier(.23,1,.32,1)' })
+    if (delta > 0) scroller.querySelector('[data-bt-flow]')?.animate([{ transform: `translateY(${-delta}px)` }, { transform: 'none' }], { duration: 140, easing: 'cubic-bezier(.23,1,.32,1)' })
   }, [phase])
   // Cancelled tools never report a result, so their notes end with the run.
   useEffect(() => { if (!running) actions.clearLive(sessionId) }, [running, sessionId])
   // Only rows that take the activity row's place grow out of it.
   useRowEntrances(() => leaving.current || Date.now() - endedAt.current < 300)
-  const host = useRunningHost(running || moveAt !== 0)
+  const host = useRunningHost(!away && (running || moveAt !== 0 || phase !== null))
   if (!host || phase === null || !shown) return null
-  const showBgAction = bot !== undefined && moveAt === 0 && bgInfo !== undefined && typeof actions?.moveToBackground === 'function'
-  const moveToBg = () => {
-    if (movingBg || !bgInfo) return
-    setMovingBg(true)
-    void Promise.resolve(actions.moveToBackground(bgInfo.botId, sessionId, bgInfo.turn))
-      .catch(error => {
-        setMovingBg(false)
-        actions.reportError?.(new Error(hostText(error?.message ?? String(error))), 'move-to-background')
-      })
-  }
-  return createPortal(h('div', { className: 'bt-typing', 'data-exiting': phase === 'out' ? '' : undefined },
+  const exiting = phase === 'out'
+  const elapsedAt = moveAt !== 0 ? moveAt : Math.max(turnAt ?? runAt.current, inputAt)
+  const textContent = [
+    h('span', { key: `${shown.key}:${shown.at}`, className: 'bt-typing-label' }, h(Shimmer, null, `${shown.text}…`)),
+    elapsedAt > 0 ? h(Elapsed, { key: 'time', at: elapsedAt, className: 'bt-typing-time' }) : null,
+  ]
+  return createPortal(h('div', {
+    className: 'bt-typing',
+    'data-exiting': exiting ? '' : undefined,
+  },
     h('span', { className: 'bt-typing-mark', 'aria-hidden': true },
       bot ? h(BotMark, { bot, size: 28, state: markState.current, live: true, pokeable: true }) : h(RoomAvatar, { room, roster, size: 28 })),
-    h('span', { className: 'bt-typing-text', 'aria-hidden': true },
-      h('span', { key: `${shown.key}:${shown.at}`, className: 'bt-typing-label' }, h(Shimmer, null, `${shown.text}…`)),
-      h(Elapsed, { at: moveAt !== 0 ? moveAt : Math.max(turnAt ?? runAt.current, inputAt), className: 'bt-typing-time' })),
-    showBgAction
-      ? h('button', {
-          type: 'button',
-          className: 'bt-typing-bg',
-          disabled: movingBg,
-          'aria-label': t('Move current work to background'),
-          title: t('Move current work to background'),
-          onClick: moveToBg,
-        },
-        h('span', { className: 'bt-typing-bg-ico', 'aria-hidden': true }, h(MoveIcon)),
-        h('span', null, movingBg ? t('Moving…') : t('Move to background')))
-      : null), host)
+    h('span', { className: 'bt-typing-text', 'aria-hidden': true }, ...textContent)), host)
 }
