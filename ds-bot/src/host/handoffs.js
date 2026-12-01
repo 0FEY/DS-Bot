@@ -1411,7 +1411,7 @@ export function install(rt) {
   // Gives up waiting on one child work/call: settles it as stopped with an explicit result
   // in SQLite so the parent wakes immediately once required waits reach zero, and any late
   // result is archived without resurrecting the work.
-  function abandonWork(idOrRef, reason = 'user') {
+  function abandonWork(idOrRef, reason = 'user', { kick = true } = {}) {
     if (!writableCoordDb()) return false
     let work = findDbWork(idOrRef)
     if (work === undefined) {
@@ -1478,7 +1478,7 @@ export function install(rt) {
       error: { code: 'work/abandoned', message: reason, abandoned: true },
     })
     void rt.abortWorkExecution?.(work.workId, { reason: `abandoned:${reason}`, by: reason }).catch(() => {})
-    if (res.wokenParents?.length > 0 || res.wokenAskers?.length > 0) {
+    if (kick !== false && (res.wokenParents?.length > 0 || res.wokenAskers?.length > 0)) {
       void rt.kickScheduler?.().catch(() => {})
     }
     return true
@@ -1736,14 +1736,18 @@ export function install(rt) {
   }
 
   // Startup sweep for works whose target Bot or group no longer exists.
+  // Abandon the full batch before kicking the scheduler so a parent with multiple
+  // lost children (open + paused) receives all abandoned results in one batched wake.
   function reconcileLostWorks() {
     if (!hasExistingCoordDb() || !writableCoordDb()) return
     const active = rt.coordDb.listWorks({ activeOnly: true, limit: 1000 })
+    let abandonedAny = false
     for (const work of active) {
       if (work.kind === 'foreground' || work.originKind === 'request_dedup') continue
       const targetGone = work.roomId ? rt.roomOf(work.roomId) === undefined : rt.botOf(work.botId) === undefined
-      if (targetGone) abandonWork(work.workId, 'gone')
+      if (targetGone && abandonWork(work.workId, 'gone', { kick: false })) abandonedAny = true
     }
+    if (abandonedAny) void rt.kickScheduler?.().catch(() => {})
   }
 
   // A deleted Bot answers no more work and waits for none.

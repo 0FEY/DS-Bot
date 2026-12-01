@@ -343,3 +343,29 @@ test('live resolveWait and terminal-ask settleWork immediately wake a parent eve
   assert.ok(settled.wokenAskers.includes(p2.workId))
   assert.equal(db.getWork(p2.workId).status, 'queued')
 })
+
+test('reconcileLostWorks abandons all lost works (open + paused) before kicking scheduler once for a single batched wake', async (t) => {
+  const { rt } = await startHost(t)
+  const fg = rt.coordDb.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'a' }).work
+
+  // Create paused lost child first, then open lost child second so listWorks (DESC) sees the open child first.
+  const lostPaused = rt.coordDb.createWork({ workId: 'task:lost-paused', workRef: 'WL1', botId: 'ghost-bot', kind: 'task', logicalAddress: 'task:lost-paused', parentWorkId: fg.workId }).work
+  rt.coordDb.createCall({ callId: 'c-lost-paused', parentWorkId: fg.workId, childWorkId: lostPaused.workId, callerBotId: 'a', calleeBotId: 'ghost-bot', returnAddress: fg.logicalAddress })
+  rt.coordDb.pauseWork(lostPaused.workId, { reason: 'no_progress' })
+
+  const lostOpen = rt.coordDb.createWork({ workId: 'task:lost-open', workRef: 'WL2', botId: 'ghost-bot', kind: 'task', logicalAddress: 'task:lost-open', status: 'running', parentWorkId: fg.workId }).work
+  rt.coordDb.createCall({ callId: 'c-lost-open', parentWorkId: fg.workId, childWorkId: lostOpen.workId, callerBotId: 'a', calleeBotId: 'ghost-bot', returnAddress: fg.logicalAddress })
+  rt.coordDb.parkWaiting(fg.workId)
+
+  let kicks = 0
+  let unreadAtKick = 0
+  rt.kickScheduler = async () => {
+    kicks += 1
+    unreadAtKick = rt.coordDb.listInbox(fg.workId, { unreadOnly: true, includeNotes: false, limit: 10 }).length
+  }
+
+  rt.reconcileLostWorks()
+  assert.equal(kicks, 1, 'reconcileLostWorks must kick scheduler once after abandoning the full batch')
+  assert.equal(unreadAtKick, 2, 'both open and paused lost works must already be settled into parent inbox when scheduler kicks')
+  assert.equal(rt.coordDb.getWork(fg.workId).status, 'queued')
+})
