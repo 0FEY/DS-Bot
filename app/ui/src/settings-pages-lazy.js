@@ -163,6 +163,11 @@ export const ProvidersPage = lazyPage(
   'ProvidersPage',
   { styles: [['providers', 'PROVIDERS_CSS']] },
 )
+export const ProviderPage = lazyPage(
+  attempt => loadProvidersChunk(attempt),
+  'ProviderPage',
+  { styles: [['providers', 'PROVIDERS_CSS']] },
+)
 export const SchedulesPage = lazyPage(
   () => import('../../../ds-bot/src/client/schedules.js'),
   'SchedulesPage',

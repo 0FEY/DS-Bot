@@ -5,9 +5,9 @@ import { BtwDock } from '../../../ds-bot/src/client/btw.js'
 import { ComposerPlus, ComposerVoice } from '../../../ds-bot/src/client/composer.js'
 import { AppAccessDock, ComputerHandoffDock } from '../../../ds-bot/src/client/computer.js'
 import { ConnectorDock, MailDock } from '../../../ds-bot/src/client/connectors.js'
-import { chatOfSession, keepDraft, keepDraftText, takeDraft } from '../../../ds-bot/src/client/draft-keep.js'
+import { chatOfSession, keepDraft, keepDraftText, readDraftText, takeDraft } from '../../../ds-bot/src/client/draft-keep.js'
 import { fileExtension, fileSizeText } from '../../../ds-bot/src/client/dsh-primitives.js'
-import { isImeComposing, sendsOnEnter } from '../../../ds-bot/src/client/enter-key.js'
+import { isImeComposing, runningEnterMode, sendsOnEnter, submitModeForKey } from '../../../ds-bot/src/client/enter-key.js'
 import { HandoffDock } from '../../../ds-bot/src/client/handoff-card.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ArrowUpIcon, CloseIcon, FileIcon, FolderIcon, PaperclipIcon, PlusIcon, StopIcon, TerminalIcon } from '../../../ds-bot/src/client/icons.js'
@@ -27,7 +27,8 @@ import { WorkPauseDock } from '../../../ds-bot/src/client/work-pause-card.js'
 import { ApprovalDock } from './approval-dock.js'
 import { ClassicControls } from './classic-controls.js'
 import { ClassicPlanReviewDock, ClassicQuestionDock } from './classic-questions.js'
-import { ComposerMenu, activeComposerTrigger, applyTriggerText, buildComposerMenuItems } from './composer-menus.js'
+import { ComposerMenu, activeComposerTrigger, applyTriggerText, buildComposerMenuItems, buildSlashCommands } from './composer-menus.js'
+import { ImageLightbox } from './image-lightbox.js'
 import {
   FailedSendBar,
   clearFailedSends,
@@ -40,13 +41,31 @@ import {
   trackInFlightUrls,
 } from './failed-send-bar.js'
 import { DesktopQueueDock } from './queue-dock.js'
+import { CardErrorBoundary } from './error-boundary.js'
 import { SubagentReadOnlyBar } from './subagent-viewer.js'
 
 const STAGED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
-const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024
-// Matches host STAGED_TOTAL_MAX (64 MB) using the same accounting (base64 length for images, raw bytes for files).
-const MAX_BATCH_STAGED_BYTES = 64 * 1024 * 1024
+const FALLBACK_MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024
+// Fallback matching host STAGED_TOTAL_MAX (64 MB) when host limits are not yet hydrated.
+const FALLBACK_MAX_BATCH_BYTES = 64 * 1024 * 1024
 const stagedByteCost = (size, isImage) => (isImage ? Math.ceil(size / 3) * 4 : size)
+
+export function attachmentLimitsOf(roster) {
+  const raw = roster?.imageLimits
+  const maxImageBytes = Number.isFinite(raw?.maxImageBytes) && raw.maxImageBytes > 0
+    ? raw.maxImageBytes
+    : FALLBACK_MAX_ATTACHMENT_BYTES
+  const maxFileBytes = Number.isFinite(raw?.maxFileBytes) && raw.maxFileBytes > 0
+    ? raw.maxFileBytes
+    : FALLBACK_MAX_ATTACHMENT_BYTES
+  const maxBatchBytes = Number.isFinite(raw?.maxBatchBytes) && raw.maxBatchBytes > 0
+    ? raw.maxBatchBytes
+    : FALLBACK_MAX_BATCH_BYTES
+  const imageTypes = Array.isArray(raw?.mediaTypes) && raw.mediaTypes.length > 0
+    ? new Set(raw.mediaTypes)
+    : STAGED_IMAGE_TYPES
+  return { maxImageBytes, maxFileBytes, maxBatchBytes, imageTypes }
+}
 const EMPTY_OBJ = {}
 const EMPTY_LIST = Object.freeze([])
 const EMPTY_WORK = { bots: {}, approvals: [] }
@@ -90,14 +109,7 @@ const writeDraft = (entry) => {
 }
 
 function readSavedDraftText(chatId) {
-  if (!chatId) return ''
-  try {
-    const map = JSON.parse(globalThis.localStorage?.getItem?.(STORAGE.drafts) ?? '{}')
-    const entry = map && typeof map === 'object' ? map[chatId] : null
-    return typeof entry?.text === 'string' ? entry.text : ''
-  } catch {
-    return ''
-  }
+  return readDraftText(chatId)
 }
 
 export function withdrawQueuedText({ chatId, chatKey, sessionId, text }) {
@@ -114,29 +126,64 @@ export function withdrawQueuedText({ chatId, chatKey, sessionId, text }) {
   keepDraftText({ chatId, part: sessionId, text: merged })
 }
 
-export async function stageAttachmentItems(items, actions) {
-  if (!Array.isArray(items) || items.length === 0) return { images: [], files: [] }
+function makeUploadAbortError() {
+  const err = new Error('Upload aborted')
+  err.name = 'AbortError'
+  return err
+}
+
+export async function stageSingleAttachment(item, actions, { onProgress, signal } = {}) {
+  if (signal?.aborted) throw makeUploadAbortError()
+  onProgress?.(20)
+  const base64 = await fileToBase64(item.file, signal)
+  if (signal?.aborted) throw makeUploadAbortError()
+  onProgress?.(65)
+  if (item.isImage) {
+    const staged = await (typeof actions?.stageImage === 'function'
+      ? actions.stageImage(item.mediaType, base64, item.name, signal)
+      : call('stage-image', { mediaType: item.mediaType, data: base64, name: item.name }, signal))
+    if (signal?.aborted) throw makeUploadAbortError()
+    onProgress?.(100)
+    return staged.id
+  }
+  const staged = await (typeof actions?.stageFile === 'function'
+    ? actions.stageFile(item.name, base64, item.mediaType, signal)
+    : call('stage-file', { name: item.name, data: base64, mediaType: item.mediaType }, signal))
+  if (signal?.aborted) throw makeUploadAbortError()
+  onProgress?.(100)
+  return staged.id
+}
+
+export async function stageAttachmentItems(items, actions, { forceReupload = false, pendingUploads = null, limits = null } = {}) {
+  if (!Array.isArray(items) || items.length === 0) return { images: [], files: [], hadPreStaged: false, stagedById: new Map() }
+  const maxBatch = limits?.maxBatchBytes ?? FALLBACK_MAX_BATCH_BYTES
   const batchCost = items.reduce((sum, item) => sum + stagedByteCost(item.size, item.isImage), 0)
-  if (batchCost > MAX_BATCH_STAGED_BYTES) {
-    throw new Error(t('File too large (max {size})', { size: '64 MB' }))
+  if (batchCost > maxBatch) {
+    throw new Error(t('File too large (max {size})', { size: fileSizeText(maxBatch) }))
   }
   const images = []
   const files = []
+  const stagedById = new Map()
+  let hadPreStaged = false
   for (const item of items) {
-    const base64 = await fileToBase64(item.file)
-    if (item.isImage) {
-      const staged = await (typeof actions?.stageImage === 'function'
-        ? actions.stageImage(item.mediaType, base64, item.name)
-        : call('stage-image', { mediaType: item.mediaType, data: base64, name: item.name }))
-      images.push(staged.id)
-    } else {
-      const staged = await (typeof actions?.stageFile === 'function'
-        ? actions.stageFile(item.name, base64, item.mediaType)
-        : call('stage-file', { name: item.name, data: base64, mediaType: item.mediaType }))
-      files.push(staged.id)
+    let stagedId = !forceReupload && typeof item.stagedId === 'string' && item.stagedId !== '' ? item.stagedId : null
+    if (stagedId) hadPreStaged = true
+    if (!stagedId && !forceReupload && pendingUploads?.has?.(item.id)) {
+      try {
+        stagedId = await pendingUploads.get(item.id)
+        if (stagedId) hadPreStaged = true
+      } catch {
+        stagedId = null
+      }
     }
+    if (!stagedId) {
+      stagedId = await stageSingleAttachment(item, actions)
+    }
+    if (stagedId && item?.id) stagedById.set(item.id, stagedId)
+    if (item.isImage) images.push(stagedId)
+    else files.push(stagedId)
   }
-  return { images, files }
+  return { images, files, hadPreStaged, stagedById }
 }
 
 export function bytesToBase64(bytes) {
@@ -154,20 +201,32 @@ export function bytesToBase64(bytes) {
   return ''
 }
 
-async function fileToBase64(file) {
+async function fileToBase64(file, signal) {
+  if (signal?.aborted) throw makeUploadAbortError()
   if (typeof file?.arrayBuffer === 'function') {
     const buf = await file.arrayBuffer()
+    if (signal?.aborted) throw makeUploadAbortError()
     return bytesToBase64(new Uint8Array(buf))
   }
   if (typeof globalThis.FileReader === 'function') {
     return new Promise((resolve, reject) => {
       const reader = new globalThis.FileReader()
+      const onAbort = () => {
+        try { reader.abort() } catch {}
+        reject(makeUploadAbortError())
+      }
+      signal?.addEventListener?.('abort', onAbort, { once: true })
       reader.onload = () => {
+        signal?.removeEventListener?.('abort', onAbort)
+        if (signal?.aborted) { reject(makeUploadAbortError()); return }
         const result = String(reader.result ?? '')
         const comma = result.indexOf(',')
         resolve(comma >= 0 ? result.slice(comma + 1) : result)
       }
-      reader.onerror = () => reject(reader.error ?? new Error(t('Failed to read file')))
+      reader.onerror = () => {
+        signal?.removeEventListener?.('abort', onAbort)
+        reject(reader.error ?? new Error(t('Failed to read file')))
+      }
       reader.readAsDataURL(file)
     })
   }
@@ -216,7 +275,7 @@ function useInput(field, textRef, setText, setCaret, onEdit) {
   }), [field, textRef, setText, setCaret, onEdit])
 }
 
-function ComposerAttachments({ items, onRemove, onPutBackPaste }) {
+function ComposerAttachments({ items, onRemove, onRetry, onZoom, onPutBackPaste }) {
   if (!items || items.length === 0) return null
   return h('div', { className: 'dsb-attach-rail' }, items.map((item) => {
     if (item.pastedText) {
@@ -227,23 +286,37 @@ function ComposerAttachments({ items, onRemove, onPutBackPaste }) {
         onRemove: () => onRemove(item.id),
       })
     }
-    const meta = [fileExtension(item.name)?.toUpperCase().slice(0, 8), fileSizeText(item.size)].filter(Boolean).join(' · ')
+    const status = item.status ?? 'ready'
+    const progress = Number.isFinite(item.progress) ? Math.max(0, Math.min(100, item.progress)) : 0
+    const baseMeta = [fileExtension(item.name)?.toUpperCase().slice(0, 8), fileSizeText(item.size)].filter(Boolean).join(' · ')
+    const meta = status === 'uploading'
+      ? t('Uploading…')
+      : status === 'error'
+        ? (item.uploadError || t('Upload failed'))
+        : baseMeta
     if (item.isImage && item.previewUrl) {
-      return h('div', { key: item.id, className: 'dsb-attach-thumb', title: item.name },
-        h('img', { src: item.previewUrl, alt: item.name }),
-        h('button', {
-          type: 'button',
-          className: 'dsb-attach-x',
-          'aria-label': t('Remove {name}', { name: item.name }),
-          title: t('Remove'),
-          onClick: () => onRemove(item.id),
-        }, h(CloseIcon)))
-    }
-    return h('div', { key: item.id, className: 'dsb-attach-chip', title: item.name },
-      h('span', { className: 'dsb-attach-icon', 'aria-hidden': true }, h(FileIcon)),
-      h('span', { className: 'dsb-attach-text' },
-        h('span', { className: 'dsb-attach-name' }, item.name),
-        meta ? h('span', { className: 'dsb-attach-meta' }, meta) : null),
+      return h('div', {
+        key: item.id,
+        className: 'dsb-attach-thumb',
+        'data-status': status,
+        'aria-busy': status === 'uploading' || undefined,
+        title: item.uploadError || item.name,
+      },
+      h('button', {
+        type: 'button',
+        className: 'dsb-attach-thumb-btn',
+        'aria-label': item.name,
+        onClick: () => onZoom?.(item),
+      }, h('img', { src: item.previewUrl, alt: item.name })),
+      status === 'uploading' ? h('span', { className: 'dsb-attach-prog', role: 'progressbar', 'aria-valuenow': progress, 'aria-valuemin': 0, 'aria-valuemax': 100 },
+        h('span', { className: 'dsb-attach-prog-bar', style: { width: `${progress}%` } })) : null,
+      status === 'error' ? h('button', {
+        type: 'button',
+        className: 'dsb-attach-retry',
+        'aria-label': t('Retry upload'),
+        title: item.uploadError || t('Retry upload'),
+        onClick: () => onRetry?.(item.id),
+      }, t('Retry')) : null,
       h('button', {
         type: 'button',
         className: 'dsb-attach-x',
@@ -251,6 +324,33 @@ function ComposerAttachments({ items, onRemove, onPutBackPaste }) {
         title: t('Remove'),
         onClick: () => onRemove(item.id),
       }, h(CloseIcon)))
+    }
+    return h('div', {
+      key: item.id,
+      className: 'dsb-attach-chip',
+      'data-status': status,
+      'aria-busy': status === 'uploading' || undefined,
+      title: item.uploadError || item.name,
+    },
+    h('span', { className: 'dsb-attach-icon', 'aria-hidden': true }, h(FileIcon)),
+    h('span', { className: 'dsb-attach-text' },
+      h('span', { className: 'dsb-attach-name' }, item.name),
+      meta ? h('span', { className: 'dsb-attach-meta' }, meta) : null),
+    status === 'error' ? h('button', {
+      type: 'button',
+      className: 'dsb-attach-retry-btn',
+      'aria-label': t('Retry upload'),
+      onClick: () => onRetry?.(item.id),
+    }, t('Retry')) : null,
+    h('button', {
+      type: 'button',
+      className: 'dsb-attach-x',
+      'aria-label': t('Remove {name}', { name: item.name }),
+      title: t('Remove'),
+      onClick: () => onRemove(item.id),
+    }, h(CloseIcon)),
+    status === 'uploading' ? h('span', { className: 'dsb-attach-prog', role: 'progressbar', 'aria-valuenow': progress, 'aria-valuemin': 0, 'aria-valuemax': 100 },
+      h('span', { className: 'dsb-attach-prog-bar', style: { width: `${progress}%` } })) : null)
   }))
 }
 
@@ -349,6 +449,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
   const [text, setText] = useState(() => readSavedDraftText(chatId))
   const [caret, setCaret] = useState(0)
   const [attachments, setAttachments] = useState([])
+  const [zoomedAttachment, setZoomedAttachment] = useState(null)
   const [failedSends, setFailedSends] = useState(() => pendingFailedByChat.get(chatKey) ?? [])
   const [retryingFailedId, setRetryingFailedId] = useState(null)
   const [classicControls, setClassicControls] = useState(null)
@@ -376,6 +477,29 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
   const fileQuerySeq = useRef(0)
   const draftEditSeqRef = useRef(0)
   const steeringRef = useRef(false)
+  const uploadPromisesRef = useRef(undefined)
+  if (uploadPromisesRef.current === undefined) uploadPromisesRef.current = new Map()
+  const uploadControllersRef = useRef(undefined)
+  if (uploadControllersRef.current === undefined) uploadControllersRef.current = new Map()
+  const uploadResultsRef = useRef(undefined)
+  if (uploadResultsRef.current === undefined) uploadResultsRef.current = new Map()
+  const abortAllUploads = useCallback(() => {
+    for (const ctrl of uploadControllersRef.current.values()) {
+      try { ctrl.abort() } catch {}
+    }
+    uploadControllersRef.current.clear()
+    uploadPromisesRef.current.clear()
+    uploadResultsRef.current.clear()
+  }, [])
+  const abortUpload = useCallback((id) => {
+    const ctrl = uploadControllersRef.current.get(id)
+    if (ctrl) {
+      uploadControllersRef.current.delete(id)
+      try { ctrl.abort() } catch {}
+    }
+    uploadPromisesRef.current.delete(id)
+    uploadResultsRef.current.delete(id)
+  }, [])
   const classicCommandsRef = useRef(EMPTY_LIST)
   const commandsLoadedForRef = useRef(null)
   const commandsPromiseRef = useRef(null)
@@ -414,12 +538,14 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     return () => { insertQuoteRef.current = undefined }
   }, [insertQuoteRef, inputActions])
   const enterToSend = sendsOnEnter(roster.prefs)
+  const runningEnter = runningEnterMode(roster.prefs)
   const rescued = useRescuedDrafts?.(state => readRescuedForChat(state, chatId, sessionId)) ?? ''
 
   useEffect(() => {
     setFailedSends(pendingFailedByChat.get(chatKey) ?? [])
     setRetryingFailedId(null)
     setCommandNotice(null)
+    setZoomedAttachment(null)
   }, [chatKey])
 
   // Load classic session controls (model, effort, permissions, plan state).
@@ -458,7 +584,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
   }, [isAgentChat, sessionId, actions])
 
   const ensureClassicSkills = useCallback(async () => {
-    if (!isAgentChat || !sessionId || typeof actions?.sessionSkills !== 'function') return EMPTY_LIST
+    if (!sessionId || typeof actions?.sessionSkills !== 'function') return EMPTY_LIST
     if (skillsLoadedForRef.current === sessionId) return EMPTY_LIST
     if (skillsPromiseRef.current?.sessionId === sessionId) return skillsPromiseRef.current.promise
     const targetSession = sessionId
@@ -477,7 +603,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       })
     skillsPromiseRef.current = { sessionId: targetSession, promise }
     return promise
-  }, [isAgentChat, sessionId, actions])
+  }, [sessionId, actions])
 
   const refreshClassicControlsRef = useRef(refreshClassicControls)
   refreshClassicControlsRef.current = refreshClassicControls
@@ -492,6 +618,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     commandsPromiseRef.current = null
     skillsLoadedForRef.current = null
     skillsPromiseRef.current = null
+    fileQuerySeq.current += 1
     setClassicCommands(EMPTY_LIST)
     setClassicSkills(EMPTY_LIST)
     setClassicFiles(EMPTY_LIST)
@@ -536,7 +663,16 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
   useEffect(() => { if (!running) setStopping(false) }, [running, sessionId])
   useEffect(() => {
     const owned = ownedUrlsRef.current
+    const controllers = uploadControllersRef.current
+    const promises = uploadPromisesRef.current
+    const results = uploadResultsRef.current
     return () => {
+      for (const ctrl of controllers.values()) {
+        try { ctrl.abort() } catch {}
+      }
+      controllers.clear()
+      promises.clear()
+      results.clear()
       for (const url of owned) {
         if (!heldFailedUrls.has(url) && !inFlightUrls.has(url)) revokeUrl(url)
       }
@@ -544,24 +680,103 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     }
   }, [])
 
+  const patchAttachment = useCallback((id, patch) => {
+    if (!mountedRef.current) return
+    setAttachments((current) => {
+      let changed = false
+      const next = current.map((item) => {
+        if (item.id !== id) return item
+        changed = true
+        return { ...item, ...patch }
+      })
+      if (changed) attachmentsRef.current = next
+      return changed ? next : current
+    })
+  }, [])
+
+  const startAttachmentUpload = useCallback((item) => {
+    if (!item || !item.file) return undefined
+    const targetChatKey = chatKeyRef.current
+    const canStage = item.isImage
+      ? (typeof actions?.stageImage === 'function' || typeof fetch === 'function')
+      : (typeof actions?.stageFile === 'function' || typeof fetch === 'function')
+    if (!canStage) return undefined
+    abortUpload(item.id)
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    if (controller) uploadControllersRef.current.set(item.id, controller)
+    uploadResultsRef.current.delete(item.id)
+    patchAttachment(item.id, { status: 'uploading', progress: 15, uploadError: null, stagedId: null })
+    let promise
+    promise = stageSingleAttachment(item, actions, {
+      signal: controller?.signal,
+      onProgress: (progress) => {
+        if (controller?.signal?.aborted) return
+        if (uploadPromisesRef.current.get(item.id) !== promise || chatKeyRef.current !== targetChatKey) return
+        patchAttachment(item.id, { status: 'uploading', progress })
+      },
+    })
+      .then((stagedId) => {
+        if (controller?.signal?.aborted || uploadPromisesRef.current.get(item.id) !== promise) return stagedId
+        const settled = { status: 'ready', progress: 100, stagedId, uploadError: null }
+        uploadResultsRef.current.set(item.id, settled)
+        if (chatKeyRef.current === targetChatKey) {
+          patchAttachment(item.id, settled)
+        }
+        return stagedId
+      })
+      .catch((failure) => {
+        if (controller?.signal?.aborted || failure?.name === 'AbortError' || uploadPromisesRef.current.get(item.id) !== promise) {
+          throw failure
+        }
+        const msg = failure?.message || t('Upload failed')
+        const settled = { status: 'error', progress: 0, stagedId: null, uploadError: msg }
+        uploadResultsRef.current.set(item.id, settled)
+        if (chatKeyRef.current === targetChatKey) {
+          patchAttachment(item.id, settled)
+        }
+        throw failure
+      })
+      .finally(() => {
+        if (uploadPromisesRef.current.get(item.id) === promise) {
+          uploadPromisesRef.current.delete(item.id)
+        }
+        if (controller && uploadControllersRef.current.get(item.id) === controller) {
+          uploadControllersRef.current.delete(item.id)
+        }
+      })
+    uploadPromisesRef.current.set(item.id, promise)
+    // Swallow unhandled rejection from eager background staging; error state renders per-item Retry.
+    promise.catch(() => {})
+    return promise
+  }, [actions, abortUpload, patchAttachment])
+
+  const retryAttachment = useCallback((id) => {
+    const target = (attachmentsRef.current ?? []).find(item => item.id === id)
+    if (!target) return
+    setError(null)
+    startAttachmentUpload(target)
+  }, [startAttachmentUpload])
+
   const buildAttachmentEntries = useCallback((rawList, extraMeta = null) => {
+    const limits = attachmentLimitsOf(rosterRef.current)
     const next = []
     let usedCost = (attachmentsRef.current ?? []).reduce((sum, item) => sum + stagedByteCost(item.size, item.isImage), 0)
-    let oversized = false
-    let overBudget = false
+    let oversizedBytes = 0
+    let overBudgetBytes = 0
     for (const entry of rawList) {
       const file = entry?.file ?? entry
       if (!file) continue
       const size = Number.isFinite(file.size) ? file.size : 0
-      if (size > MAX_ATTACHMENT_BYTES) {
-        oversized = true
+      const mediaType = typeof file.type === 'string' ? file.type : ''
+      const isImage = limits.imageTypes.has(mediaType)
+      const itemMax = isImage ? limits.maxImageBytes : limits.maxFileBytes
+      if (size > itemMax) {
+        oversizedBytes = itemMax
         continue
       }
-      const mediaType = typeof file.type === 'string' ? file.type : ''
-      const isImage = STAGED_IMAGE_TYPES.has(mediaType)
       const cost = stagedByteCost(size, isImage)
-      if (usedCost + cost > MAX_BATCH_STAGED_BYTES) {
-        overBudget = true
+      if (usedCost + cost > limits.maxBatchBytes) {
+        overBudgetBytes = limits.maxBatchBytes
         continue
       }
       usedCost += cost
@@ -577,10 +792,14 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
         mediaType,
         isImage,
         previewUrl,
+        status: 'ready',
+        progress: 0,
+        stagedId: null,
+        uploadError: null,
         ...(pastedText ? { pastedText } : {}),
       })
     }
-    return { next, oversized, overBudget }
+    return { next, oversizedBytes, overBudgetBytes }
   }, [])
 
   // Restore saved draft text and in-memory files once per chat when the roster knows chatId.
@@ -590,6 +809,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     hydratedChatRef.current = chatId
     const savedText = readSavedDraftText(chatId)
     if (switching) {
+      abortAllUploads()
       for (const item of attachmentsRef.current ?? []) {
         if (item.previewUrl) {
           ownedUrlsRef.current.delete(item.previewUrl)
@@ -608,6 +828,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       const { next } = taken.files.length > 0 ? buildAttachmentEntries(taken.files) : { next: [] }
       attachmentsRef.current = next
       setAttachments(next)
+      for (const item of next) startAttachmentUpload(item)
       return
     }
     if (savedText !== '' && textRef.current === '') {
@@ -616,15 +837,16 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       setText(savedText)
       setCaret(savedText.length)
     }
-    const taken = takeDraft({ chatId, part: sessionId, text: textRef.current, attached: attachmentsRef.current.length })
+    const taken = takeDraft({ chatId, part: sessionId, text: textRef.current ?? '', attached: (attachmentsRef.current ?? []).length })
     if (taken.files.length > 0) {
       const { next } = buildAttachmentEntries(taken.files)
       if (next.length > 0) {
         skipNextSaveRef.current = true
         setAttachments(current => (current.length === 0 ? next : current))
+        for (const item of next) startAttachmentUpload(item)
       }
     }
-  }, [chatId, sessionId, buildAttachmentEntries])
+  }, [chatId, sessionId, buildAttachmentEntries, abortAllUploads, startAttachmentUpload])
 
   // Land rescued unsubmitted text from an externally cancelled/superseded question card into
   // the composer draft and persist it before clearing the rescue queue.
@@ -675,7 +897,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     if (!feed) return undefined
     return feed.on((event, data) => {
       if (event !== 'reference-chat' || data?.sessionId !== sessionId) return
-      const currentLen = textRef.current.length
+      const currentLen = (textRef.current ?? '').length
       const start = Math.max(0, Math.min(data.insertion?.start ?? currentLen, currentLen))
       const end = Math.max(start, Math.min(data.insertion?.end ?? start, currentLen))
       setReferenceTrigger({ start, end })
@@ -689,20 +911,25 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     if (disabled) return
     const list = Array.from(fileList ?? []).filter(Boolean)
     if (list.length === 0) return
-    const { next, oversized, overBudget } = buildAttachmentEntries(list, extraMeta)
-    if (oversized) setError(t('File too large (max {size})', { size: '16 MB' }))
-    else if (overBudget) setError(t('File too large (max {size})', { size: '64 MB' }))
+    const { next, oversizedBytes, overBudgetBytes } = buildAttachmentEntries(list, extraMeta)
+    if (oversizedBytes > 0) setError(t('File too large (max {size})', { size: fileSizeText(oversizedBytes) }))
+    else if (overBudgetBytes > 0) setError(t('File too large (max {size})', { size: fileSizeText(overBudgetBytes) }))
     else if (next.length > 0) setError(null)
     if (next.length > 0) {
       draftEditSeqRef.current += 1
-      setAttachments(current => [...current, ...next])
+      const merged = [...(attachmentsRef.current ?? []), ...next]
+      attachmentsRef.current = merged
+      setAttachments(merged)
+      for (const item of next) startAttachmentUpload(item)
     }
-  }, [disabled, buildAttachmentEntries])
+  }, [disabled, buildAttachmentEntries, startAttachmentUpload])
 
   if (addFilesRef) addFilesRef.current = addFiles
 
   const removeAttachment = useCallback((id) => {
     draftEditSeqRef.current += 1
+    abortUpload(id)
+    setZoomedAttachment(cur => (cur?.id === id ? null : cur))
     const current = attachmentsRef.current ?? []
     const target = current.find(item => item.id === id)
     if (target?.previewUrl) {
@@ -724,7 +951,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       })
     }
     setAttachments(next)
-  }, [chatId, sessionId])
+  }, [chatId, sessionId, abortUpload])
 
   const putBackPaste = useCallback((item) => {
     if (!item?.pastedText) return
@@ -838,10 +1065,11 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     const currentItems = attachmentsRef.current ?? []
     const incomingItems = entry.items ?? []
     if (incomingItems.length > 0) {
+      const limits = attachmentLimitsOf(rosterRef.current)
       const usedCost = currentItems.reduce((sum, item) => sum + stagedByteCost(item.size, item.isImage), 0)
       const addCost = incomingItems.reduce((sum, item) => sum + stagedByteCost(item.size, item.isImage), 0)
-      if (usedCost + addCost > MAX_BATCH_STAGED_BYTES) {
-        setError(t('File too large (max {size})', { size: '64 MB' }))
+      if (usedCost + addCost > limits.maxBatchBytes) {
+        setError(t('File too large (max {size})', { size: fileSizeText(limits.maxBatchBytes) }))
         return
       }
     }
@@ -857,13 +1085,23 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
           ownedUrlsRef.current.add(item.previewUrl)
         }
         seqRef.current += 1
-        return { ...item, id: `att-${seqRef.current}` }
+        const alreadyStaged = item.status === 'ready' && typeof item.stagedId === 'string' && item.stagedId !== ''
+        return {
+          ...item,
+          id: `att-${seqRef.current}`,
+          ...(alreadyStaged || item.status !== 'uploading' ? {} : { status: 'ready', progress: 0, stagedId: null, uploadError: null }),
+        }
       })
       setAttachments((current) => {
         const next = [...current, ...rekeyed]
         attachmentsRef.current = next
         return next
       })
+      for (const item of rekeyed) {
+        if (!(item.status === 'ready' && typeof item.stagedId === 'string' && item.stagedId !== '')) {
+          startAttachmentUpload(item)
+        }
+      }
     }
     const targetKey = chatKeyRef.current
     const nextList = (pendingFailedByChat.get(targetKey) ?? []).filter(item => item.id !== entry.id)
@@ -877,19 +1115,27 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     }
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusEnd)
     else focusEnd()
-  }, [])
+  }, [startAttachmentUpload])
 
   const runClassicCommand = useCallback(async (line, items = []) => {
     if (!isAgentChat || disabled || typeof actions?.runSessionCommand !== 'function') return false
+    const originSessionId = sessionId
+    const originChatKey = chatKey
+    const isStillActive = () => mountedRef.current
+      && sessionIdRef.current === originSessionId
+      && chatKeyRef.current === originChatKey
     setError(null)
     setCommandNotice(null)
     const prevPlanActive = Boolean(classicControlsRef.current?.plan?.active)
     try {
-      const extra = items.length > 0 ? await stageAttachmentItems(items, actions) : null
+      const staged = items.length > 0 ? await stageAttachmentItems(items, actions) : null
+      if (!isStillActive()) return false
+      const extra = staged ? { images: staged.images, files: staged.files } : null
       const res = extra && (extra.images.length > 0 || extra.files.length > 0)
-        ? await actions.runSessionCommand(sessionId, line, extra)
-        : await actions.runSessionCommand(sessionId, line)
-      if (res?.controls && mountedRef.current && chatKeyRef.current === chatKey) {
+        ? await actions.runSessionCommand(originSessionId, line, extra)
+        : await actions.runSessionCommand(originSessionId, line)
+      if (!isStillActive()) return false
+      if (res?.controls) {
         setClassicControls(res.controls)
       }
       if (res?.matched === false) {
@@ -901,50 +1147,51 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
         return false
       }
       const planToggled = res?.controls?.plan !== undefined && Boolean(res.controls.plan.active) !== prevPlanActive
-      if (res?.result?.text && !planToggled && mountedRef.current && chatKeyRef.current === chatKey) {
+      if (res?.result?.text && !planToggled) {
         setCommandNotice(res.result.text)
       }
       return true
     } catch (failure) {
-      setError(failure?.message ?? t('Couldn’t run command'))
+      if (isStillActive()) setError(failure?.message ?? t('Couldn’t run command'))
       return false
     }
   }, [isAgentChat, disabled, actions, sessionId, chatKey])
 
-  // Composer trigger menus: "+ → Reference a chat", "@mention" / "@file", and "/command" (+ skills/files in Classic).
+  // Composer trigger menus: "+ → Reference a chat", "@mention" / "@file", and "/command" (+ skills/files).
   const rawTrigger = disabled ? null : (referenceTrigger
     ? { kind: 'reference', start: referenceTrigger.start, end: referenceTrigger.end, query: '' }
-    : activeComposerTrigger(text, caret, { fileMentions: isAgentChat }))
+    : activeComposerTrigger(text, caret, { fileMentions: true }))
   const triggerKey = rawTrigger ? `${rawTrigger.kind}:${rawTrigger.start}:${rawTrigger.query}` : null
   const trigger = rawTrigger && dismissedKey !== triggerKey ? rawTrigger : null
 
   useEffect(() => {
-    if (!isAgentChat || trigger?.kind !== 'command') return
-    void ensureClassicCommandsRef.current()
+    if (trigger?.kind !== 'command') return
+    if (isAgentChat) void ensureClassicCommandsRef.current()
     void ensureClassicSkillsRef.current()
   }, [isAgentChat, sessionId, trigger?.kind])
 
   useEffect(() => {
-    if (!isAgentChat || !trigger || (trigger.kind !== 'command' && trigger.kind !== 'mention')) return undefined
+    if (!trigger || (trigger.kind !== 'mention' && !(isAgentChat && trigger.kind === 'command'))) return undefined
     if (typeof actions?.sessionFiles !== 'function') return undefined
+    const targetSessionId = sessionId
     const seq = ++fileQuerySeq.current
-    void Promise.resolve(actions.sessionFiles(sessionId, trigger.query ?? ''))
+    void Promise.resolve(actions.sessionFiles(targetSessionId, trigger.query ?? ''))
       .then((res) => {
-        if (mountedRef.current && fileQuerySeq.current === seq && Array.isArray(res?.files)) {
+        if (mountedRef.current && fileQuerySeq.current === seq && sessionIdRef.current === targetSessionId && Array.isArray(res?.files)) {
           setClassicFiles(res.files)
         }
       })
       .catch(() => {})
-    return undefined
+    return () => { fileQuerySeq.current += 1 }
   }, [isAgentChat, sessionId, trigger?.kind, trigger?.query, actions])
 
   const planActive = Boolean(classicControls?.plan && (classicControls.plan.pending ? !classicControls.plan.active : classicControls.plan.active))
-  const classicCatalog = useMemo(() => (isAgentChat ? {
-    commands: classicCommands,
+  const classicCatalog = useMemo(() => ({
+    commands: isAgentChat ? classicCommands : EMPTY_LIST,
     skills: classicSkills,
     files: classicFiles,
     planActive,
-  } : null), [isAgentChat, classicCommands, classicSkills, classicFiles, planActive])
+  }), [isAgentChat, classicCommands, classicSkills, classicFiles, planActive])
 
   const menuItems = useMemo(() => (trigger
     ? buildComposerMenuItems({
@@ -999,7 +1246,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     || composingRef.current
     || (compositionEndAtRef.current > 0 && Date.now() - compositionEndAtRef.current < 50)
   const canSend = !disabled && (text.trim() !== '' || attachments.length > 0)
-  const submit = async () => {
+  const submit = async (options = {}) => {
     const value = text.trim()
     const items = attachments.slice()
     if ((value === '' && items.length === 0) || disabled) return
@@ -1009,6 +1256,22 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     const originChatId = chatId
     const originChatKey = chatKey
     const originSessionId = sessionId
+    // In Bot & group chats, submitting a bare local slash command (e.g. `/goal`, `/side`,
+    // `/scheduled-task`, `/details`, `/shortcuts`) executes its action directly instead of
+    // sending the literal slash text to the Bot.
+    if (!isAgentChat && items.length === 0 && /^\/[a-z][a-z0-9_-]*$/i.test(value)) {
+      const bare = value.toLowerCase()
+      const matched = buildSlashCommands({ roster: rosterRef.current, sessionId: originSessionId, actions })
+        .find(cmd => cmd.kind !== 'insert' && cmd.name.toLowerCase() === bare && typeof cmd.run === 'function')
+      if (matched) {
+        textRef.current = ''
+        setText('')
+        setCaret(0)
+        if (originChatId) writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
+        matched.run()
+        return
+      }
+    }
     // In Classic mode, a leading `/cmd` matching a registered DSH host command executes
     // through `session-command-run` (forwarding any staged attachments) rather than sending
     // as an ordinary user message. Ensure commands are loaded even if the user submitted immediately.
@@ -1068,7 +1331,12 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     const clearedRev = originChatId ? writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] }) : null
     trackInFlightUrls(items, true)
     try {
-      await onSend(value, items)
+      const sendOptions = {
+        ...(options?.mode ? { mode: options.mode } : {}),
+        pendingUploads: uploadPromisesRef.current,
+        limits: attachmentLimitsOf(rosterRef.current),
+      }
+      await onSend(value, items, sendOptions)
       trackInFlightUrls(items, false)
       // Hand previewUrl cleanup to Chat's pending-message lifecycle on success.
       for (const item of items) {
@@ -1082,6 +1350,21 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       const isSameChat = chatKeyRef.current === originChatKey
         || (Array.isArray(activeBot?.parts) && activeBot.parts.includes(originSessionId))
         || (Array.isArray(activeRoom?.parts) && activeRoom.parts.includes(originSessionId))
+      const restored = items.map((item) => {
+        const settled = uploadResultsRef.current.get(item.id)
+        if (settled) return { ...item, ...settled }
+        if (item.status === 'uploading' && !uploadPromisesRef.current.has(item.id)) {
+          return { ...item, status: 'error', progress: 0, stagedId: null, uploadError: errMsg }
+        }
+        return { ...item }
+      })
+      // Snapshots saved to FailedSendBar leave the live composer rail and are rekeyed on
+      // restore, so never persist an orphaned `uploading` status there.
+      const failedItems = restored.map(item => (
+        item.status === 'uploading'
+          ? { ...item, status: 'error', progress: 0, stagedId: null, uploadError: errMsg }
+          : item
+      ))
       if (!mountedRef.current || !isSameChat) {
         if (originChatId && draftRevisions.get(originChatId) === clearedRev) {
           writeDraft({
@@ -1107,7 +1390,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
           pushFailedSend(originChatKey, {
             id: `fail-${++failedSendSeq}`,
             text: value,
-            items,
+            items: failedItems,
             error: errMsg,
             time: Date.now(),
           })
@@ -1121,7 +1404,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
         pushFailedSend(chatKeyRef.current, {
           id: `fail-${++failedSendSeq}`,
           text: value,
-          items,
+          items: failedItems,
           error: errMsg,
           time: Date.now(),
         })
@@ -1131,10 +1414,10 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
         textRef.current = value
         return value
       })
-      if (items.length > 0) {
+      if (restored.length > 0) {
         setAttachments(() => {
-          attachmentsRef.current = items
-          return items
+          attachmentsRef.current = restored
+          return restored
         })
       }
       setError(errMsg)
@@ -1260,7 +1543,8 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
         if (event.key !== 'Escape') lastEscAt.current = 0
         const plainEnter = event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey
         const modEnter = event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey
-        if ((enterToSend ? (plainEnter || modEnter) : modEnter) && !isComposing(event)) {
+        const submitMode = submitModeForKey({ running, enterToSend, runningEnter, plainEnter, modEnter })
+        if (submitMode !== null && !isComposing(event)) {
           // On an empty composer while running with queued user messages, Enter steers them now.
           if (text.trim() === '' && attachments.length === 0 && running && userQueuedIds.length > 0 && typeof actions?.steerSessionQueue === 'function') {
             event.preventDefault()
@@ -1272,7 +1556,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
             return
           }
           event.preventDefault()
-          void submit()
+          void submit({ mode: running ? submitMode : undefined })
         }
       },
     }))
@@ -1294,7 +1578,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       disabled: !canSend,
       'aria-label': t('Send message'),
       title: t('Send message'),
-      onClick: () => { void submit() },
+      onClick: () => { void submit({ mode: running ? runningEnter : undefined }) },
     }, h(ArrowUpIcon)))
 
   return h('div', { className: 'dsb-composer-wrap' },
@@ -1334,7 +1618,20 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       },
     },
     h('input', { ref: fileInput, type: 'file', multiple: true, hidden: true, disabled, tabIndex: -1, onChange: onFilePick }),
-    h(ComposerAttachments, { items: attachments, onRemove: removeAttachment, onPutBackPaste: putBackPaste }),
+    h(ComposerAttachments, {
+      items: attachments,
+      onRemove: removeAttachment,
+      onRetry: retryAttachment,
+      onZoom: item => { if (item?.isImage && item.previewUrl) setZoomedAttachment(item) },
+      onPutBackPaste: putBackPaste,
+    }),
+    zoomedAttachment?.previewUrl ? h(ImageLightbox, {
+      open: true,
+      src: zoomedAttachment.previewUrl,
+      alt: zoomedAttachment.name,
+      caption: `${zoomedAttachment.name} · ${fileSizeText(zoomedAttachment.size)}`,
+      onClose: () => setZoomedAttachment(null),
+    }) : null,
     isAgentChat
       ? h(Fragment, null,
         inputField,
@@ -1403,24 +1700,31 @@ export const ComposerArea = memo(function ComposerArea({
     ? t('Pick a model and {name} can start.', { name })
     : name ? t('Message {name}', { name }) : t('Message')
 
+  const dock = (dockName, element) => h(CardErrorBoundary, {
+    name: `dock:${dockName}`,
+    resetKey: activeSessionId,
+    raised: true,
+    actions,
+  }, element)
+
   return h('div', { ref: composerRootRef, className: 'dsb-composer-root' },
-    !viewingSubagent ? h(MemoMemberDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useWork, useComputer, actions }) : null,
-    !viewingSubagent ? h(MemoModelChoiceDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions }) : null,
-    !viewingSubagent ? h(MemoQuestionDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoWidgetDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoSecretDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoConnectorDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoMailDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoWorkPauseDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useWork, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoHandoffDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoComputerHandoffDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useComputer, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoAppAccessDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useComputer, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoApprovalDock, { botId, sessionId: activeSessionId, useWork, actions, readOnly }) : null,
-    !isRoom && !viewingSubagent ? h(MemoClassicPlanReviewDock, { sessionId: activeSessionId, useUserQuestions, useRoster: hooks.useRoster, actions, readOnly }) : null,
-    !isRoom && !viewingSubagent ? h(MemoClassicQuestionDock, { sessionId: activeSessionId, useUserQuestions, useRoster: hooks.useRoster, actions, readOnly }) : null,
-    !isRoom && !viewingSubagent && typeof actions.turnFacts === 'function' && typeof actions.watchTurns === 'function' ? h(MemoBtwDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions }) : null,
-    !isRoom && !viewingSubagent && typeof actions.turnFacts === 'function' && typeof actions.watchTurns === 'function' ? h(MemoLearningDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions }) : null,
-    !viewingSubagent ? h(MemoDesktopQueueDock, {
+    !viewingSubagent ? dock('member', h(MemoMemberDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useWork, useComputer, actions })) : null,
+    !viewingSubagent ? dock('model-choice', h(MemoModelChoiceDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions })) : null,
+    !viewingSubagent ? dock('question', h(MemoQuestionDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('widget', h(MemoWidgetDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('secret', h(MemoSecretDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('connector', h(MemoConnectorDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('mail', h(MemoMailDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('work-pause', h(MemoWorkPauseDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useWork, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('handoff', h(MemoHandoffDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('computer-handoff', h(MemoComputerHandoffDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useComputer, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('app-access', h(MemoAppAccessDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useComputer, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('approval', h(MemoApprovalDock, { botId, sessionId: activeSessionId, useWork, actions, readOnly })) : null,
+    !isRoom && !viewingSubagent ? dock('classic-plan', h(MemoClassicPlanReviewDock, { sessionId: activeSessionId, useUserQuestions, useRoster: hooks.useRoster, actions, readOnly })) : null,
+    !isRoom && !viewingSubagent ? dock('classic-question', h(MemoClassicQuestionDock, { sessionId: activeSessionId, useUserQuestions, useRoster: hooks.useRoster, useConnection: hooks.useConnection, actions, readOnly })) : null,
+    !isRoom && !viewingSubagent && typeof actions.turnFacts === 'function' && typeof actions.watchTurns === 'function' ? dock('btw', h(MemoBtwDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions })) : null,
+    !isRoom && !viewingSubagent && typeof actions.turnFacts === 'function' && typeof actions.watchTurns === 'function' ? dock('learning', h(MemoLearningDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions })) : null,
+    !viewingSubagent ? dock('queue', h(MemoDesktopQueueDock, {
       sessionId: activeSessionId,
       running,
       readOnly,
@@ -1429,7 +1733,7 @@ export const ComposerArea = memo(function ComposerArea({
       actions,
       classic: isClassic,
       onWithdraw,
-    }) : null,
+    })) : null,
     viewingSubagent
       ? h(MemoSubagentReadOnlyBar, { onBack: popSubagent })
       : h(Composer, {
