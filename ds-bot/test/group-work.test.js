@@ -300,11 +300,17 @@ test('work past the grace lets the round go on, and the member that asked answer
 // 公开#165: asked in a group to hand out work, Chief sent it with message_bot. Members
 // did it in their own chats, apart from the group (Bots outside the group too), and
 // again when called in the group.
-test('delegate_work from a group to one of its members calls it there, as "@Name" would', async (t) => {
+test('same-room post_to_group points the Bot to delegate_work, which calls the member in the group', async (t) => {
   const host = await start(t)
   const first = host.round('c1', host.say('@Chief 安排一下文档'))
   await settle(() => host.agentOf('ga').calls.length === 1)
   host.begin('ga')
+  const refused = await host.tool('post_to_group', { group: 'Ops', message: '@Writer 把文档整理好', intent: 'request' }, 'ga')
+  assert.match(refused, /Write your message as your reply/)
+  assert.match(refused, /Mentions in your reply are for display only/)
+  assert.match(refused, /Use delegate_work to assign work to group members/)
+  assert.equal(host.agentOf('r1').calls.length, 0)
+  assert.equal(host.agentOf('gb').calls.length, 0)
   const sent = await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'ga')
   assert.match(sent, /^Called Writer in "Ops"/)
   host.finish('ga', '@Writer 接手了，安排好了。')

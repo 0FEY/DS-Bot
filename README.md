@@ -96,11 +96,13 @@ You can rename Chief or change its avatar in **Settings → Team → Bots** with
 
 ### Group chats
 
-Every group chat has an admin that answers your messages by default and delegates to members with `@Name`, keeping multi-bot costs under control. You can also `@` any member directly, or use **+ → Reference a chat** to attach another chat as context.
+Every group chat has an admin that answers your messages by default. Type `@Name` in your message to call a member directly, or use **+ → Reference a chat** to attach another chat as context.
+
+Since v0.4.3, `@Name` in a Bot's reply in the group is display-only. Bots use `delegate_work` to assign tasks within the current group. If your v0.4.2 group rules tell Bots to assign work by writing `@Name`, update them to use `delegate_work`. A Bot can still ask named members to respond by calling `post_to_group` from another chat.
 
 Select a group in **Settings → Team → Group chats** to set or remove its avatar. Without a photo, the group shows its members’ avatars.
 
-Members mentioned together run in parallel, report progress, and share a group memory, working folder, shared task board (`group_task`), and shared todo list (`group_todo`). For larger projects, a group can run a **Goal** (`/goal`): the admin aligns with you on completion criteria, splits the work into stages, and verifies evidence before moving on.
+When you mention several members in one message, they run in parallel and report progress. Members share a group memory, working folder, task board (`group_task`), and to-do list (`group_todo`). For larger projects, a group can run a **Goal** (`/goal`): the admin aligns with you on completion criteria, splits the work into stages, and verifies evidence before moving on.
 
 ![Group chat: the admin, Chief, hands the work to Writer and Coder](docs/images/group.png)
 
