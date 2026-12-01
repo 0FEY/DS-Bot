@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { HANDOFF_ACK, SOURCE_KIND, TASK_FORK_MAX_EVENTS } from '../src/host/constants.js'
+import { presetOf } from '../src/host/local-agents/index.js'
 import { ownChatSessions, pushThreadPart, threadCurrentOfPart } from '../src/host/threads.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -763,6 +764,45 @@ test('long task output persists to report file, is readable via task_read, and c
   assert.equal(existsSync(reportPath), false, 'deleteBot must clean up task report files')
 })
 
+test('task_read returns the diagnostics of failed, stopped, and output-limited reports it consumes', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const parent = env.agentMap.get('dm-a')
+  parent.status = 'running'
+  parent.followup = message => { parent.inbox.nextTurn.push(message) }
+  parent.inbox.remove = id => {
+    const at = parent.inbox.nextTurn.findIndex(message => message.id === id)
+    if (at === -1) return false
+    parent.inbox.nextTurn.splice(at, 1)
+    return true
+  }
+
+  for (const { reason, status, diagnostic } of [
+    { reason: { kind: 'error', error: { code: 'INVALID_REQUEST', message: 'The requested input is unavailable' } }, status: 'failed', diagnostic: /The requested input is unavailable/ },
+    { reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'The check was cancelled' } }, status: 'stopped', diagnostic: /The check was cancelled/ },
+    { reason: { kind: 'max-tokens' }, status: 'completed', diagnostic: /cut off at the model's output limit; the answer is not complete/ },
+  ]) {
+    await t.test(reason.kind, async () => {
+      await env.tool('task_start').execute({ title: reason.kind, brief: 'Run a check' }, execOf(parent))
+      const task = env.rt.botOf('a').tasks.find(task => task.title === reason.kind)
+      await env.emit(task.sessionId, 'turn/start', { turn: 1 })
+      await env.emit(task.sessionId, 'assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Partial output.' }] } })
+      await env.emit(task.sessionId, 'turn/end', { turn: 1, reason })
+      await waitFor(() => parent.inbox.nextTurn.some(message => message.source?.taskId === task.id))
+      const queued = parent.inbox.nextTurn.find(message => message.source?.taskId === task.id)
+      assert.ok(queued, 'the task report was queued')
+      assert.match(queued.content[0].text, diagnostic)
+      assert.equal(task.reportFile, undefined, 'short reports are read back from the session')
+
+      const result = await env.tool('task_read').execute({ task: task.id }, execOf(parent))
+      assert.ok(result.split('\n')[0].endsWith(` · ${status}`))
+      assert.match(result, /Partial output\./)
+      assert.match(result, diagnostic)
+      assert.equal(parent.inbox.nextTurn.some(message => message.source?.taskId === task.id), false)
+    })
+  }
+})
+
 test('handoff tree holds parent work until background task settles and wakes foreground with parent work', async (t) => {
   const env = await startEnv()
   t.after(env.stop)
@@ -917,6 +957,7 @@ test('reconcileTasksAfterRestart marks orphaned idle tasks interrupted while pre
   const interruptReport = env.deliveries.find(d => d.role === 'task-report' && d.taskId === tOrphan.id)
   assert.ok(interruptReport !== undefined)
   assert.match(interruptReport.text, /restarted/)
+  assert.match(await env.tool('task_read').execute({ task: tOrphan.id }, execOf(dmA)), /Harness restarted/)
 
   // reconcileEndedTask settles a task whose turn ended during plugin reload using durable log.
   const inflightAgent = env.agentMap.get(tInflight.sessionId)
@@ -1996,6 +2037,56 @@ test('stopping an idle fg-handoff task with a running shell job archives once th
   assert.equal(killed.length, 1)
   await waitFor(() => env.archivedSessions.some(item => item.sid === firstSid))
   assert.deepEqual(env.archivedSessions.map(item => item.sid), [firstSid])
+})
+
+test('a CLI can only reopen with the reduced preset when a Bot permission change closes it', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const { rt } = env
+  const bot = rt.botOf('a')
+  bot.permission = 'full-access'
+  const reopened = []
+  rt.closeLocalAgentSession = async id => { reopened.push(presetOf(rt, id)) }
+
+  await rt.updateBot(bot.id, { permission: 'read-only' })
+  assert.deepEqual(reopened, ['read-only'])
+})
+
+test('a foreground handoff finishing during a permission edit receives the new preset', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const { rt, agentMap, presetApplies } = env
+  const bot = rt.botOf('a')
+  bot.permission = 'read-only'
+  const firstSid = rt.chatOf(bot.id)
+  agentMap.get(firstSid).status = 'running'
+  await env.emit(firstSid, 'turn/start', { turn: 1 })
+  const preparing = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const resolveAgent = rt.resolveAgent
+  let held = false
+  rt.resolveAgent = async id => {
+    if (id === firstSid && !held) {
+      held = true
+      preparing.resolve(id)
+      await resume.promise
+    }
+    return resolveAgent(id)
+  }
+
+  const edit = rt.updateBot(bot.id, { permission: 'workspace-write' })
+  let newSid
+  try {
+    assert.equal(await Promise.race([preparing.promise, edit]), firstSid)
+    await rt.handoffForeground(bot, firstSid, [])
+    newSid = rt.chatOf(bot.id)
+    assert.notEqual(newSid, firstSid)
+  } finally {
+    resume.resolve()
+  }
+  await edit
+  assert.equal(bot.permission, 'workspace-write')
+  assert.equal(presetApplies.findLast(entry => entry.sessionId === newSid)?.preset, 'workspace-write')
 })
 
 test('rejected foreground handoff save under a held lock never archives the Session still listed as foreground in state.json (#2374)', async (t) => {

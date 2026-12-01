@@ -23,15 +23,19 @@ const entryCode = `
   export { gfm as dshGfm } from 'micromark-extension-gfm'
   export { math as dshMath } from 'micromark-extension-math'
   export { cjkFriendlyStrong as dshCjkFriendlyStrong } from '@deepseek-ai/dsh-client-ui-primitives/src/markdown/cjkFriendlyStrong.ts'
-  export { parseFileTarget, parseLocalFileHref, isInlineCodeFilePath, extractUserFileRefs, matchFileMention } from './ui/src/file-references.js'
+  export { parseFileTarget, parseLocalFileHref, isInlineCodeFilePath, extractUserFileRefs, extractProseFileRefs, matchFileMention } from './ui/src/file-references.js'
   export { UserMessageText, tokenizeUserText, copyableUserText } from './ui/src/user-text.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
+  export { adaptRoomItem } from './ui/src/chat-transcript.js'
   export { buildSessionRows } from './ui/src/session-transcript.js'
   export { feedbackErrorMessage } from './ui/src/classic-feedback.js'
   export { FilePreview } from './ui/src/file-preview.js'
+  export { resolveMarkdownImagePath } from './ui/src/markdown-image.js'
   export { WorkspacePaneBody, normalizeRevealPath } from './ui/src/right-panel.js'
   export { createTeam } from './ui/src/team.js'
   export { ChatRows } from '../ds-bot/src/client/cells.js'
+  export { BtwCardView } from '../ds-bot/src/client/btw.js'
+  export { SideChatView } from '../ds-bot/src/client/side-chat.js'
   export { hasEscapeLayer } from '../ds-bot/src/client/overlay-hooks.js'
   export { QueueDock } from '../ds-bot/src/client/queue-dock.js'
 `
@@ -151,16 +155,21 @@ const {
   parseLocalFileHref,
   isInlineCodeFilePath,
   extractUserFileRefs,
+  extractProseFileRefs,
   matchFileMention,
   UserMessageText,
   copyableUserText,
   SessionTranscript,
+  adaptRoomItem,
   buildSessionRows,
   feedbackErrorMessage,
   FilePreview,
+  resolveMarkdownImagePath,
   WorkspacePaneBody,
   normalizeRevealPath,
   ChatRows,
+  BtwCardView,
+  SideChatView,
   hasEscapeLayer,
   QueueDock,
 } = mod.exports
@@ -192,6 +201,35 @@ const reactProps = (el) => {
 }
 const clickEl = el => reactProps(el).onClick?.({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el })
 const submitForm = el => reactProps(el).onSubmit?.({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el })
+
+test('expanding a desktop group post links an attachment-only mention under the Bot’s current name', async () => {
+  const chief = { id: 'chief', name: 'Chief' }
+  const editor = { id: 'writer', name: 'Editor' }
+  const room = { id: 'room', members: [chief.id, editor.id] }
+  const file = { attachmentId: 'long-post', name: 'Post.txt' }
+  const prefix = 'x'.repeat(2048) + '\n'
+  const text = prefix + '@Writer check this'
+  const row = adaptRoomItem({
+    id: '2', kind: 'bot', botId: chief.id, name: chief.name,
+    text: `[A long message: ${text.length} characters.]\n${prefix.slice(0, 1000)}…`,
+    mentionRefs: [],
+    whole: { file, length: text.length, mentionRefs: [{ start: prefix.length, end: prefix.length + 7, botId: editor.id }] },
+  })
+  const view = mountDom(React.createElement(ChatRows, {
+    items: [row], sessionId: room.id,
+    roster: { bots: [chief, editor], byId: { chief, writer: editor }, roomsById: { room }, prefs: {} },
+    actions: { fileText: async () => ({ text, whole: true }) },
+  }))
+  try {
+    assert.equal(view.host.querySelector('[href="https://bots.local/writer"]'), null)
+    const show = findBtn(view.host, el => el.textContent.startsWith('Show all'))
+    assert.ok(show)
+    await React.act(async () => { clickEl(show) })
+    assert.equal(view.host.querySelector('[href="https://bots.local/writer"]')?.textContent, 'Editor')
+  } finally {
+    view.unmount()
+  }
+})
 
 test('primitives exports projectUserText, FileTypeIcon, and JsonBlock to prevent Vite warnings', () => {
   assert.equal(projectUserText, undefined)
@@ -373,6 +411,56 @@ test('folded user messages, URL credentials, group chats, and earlier parts neve
     pluginGroupView.unmount()
   }
 
+  const renamedGroupView = mountDom(React.createElement(ChatRows, {
+    items: [{ kind: 'user', text: '@Chief inspect this', time: 1000 }],
+    sessionId: 'r1',
+    roster,
+    actions,
+    renderUserText: ({ text, time }) => React.createElement(UserMessageText, {
+      text,
+      time,
+      bots: [
+        { id: 'b1', name: 'Editor', mentionNames: [{ name: 'Chief', until: 2000 }] },
+        { id: 'b2', name: 'Chief', createdAt: 3000 },
+      ],
+      onOpenBot: id => groupBots.push(id),
+    }),
+  }))
+  try {
+    const mentionBtn = renamedGroupView.host.querySelector('.bt-umention')
+    assert.equal(mentionBtn?.getAttribute('title'), '@Editor')
+    assert.equal(mentionBtn?.lastChild?.textContent, 'Editor')
+    await React.act(async () => { clickEl(mentionBtn) })
+    assert.deepEqual(plain(groupBots.splice(0)), ['b1'])
+  } finally {
+    renamedGroupView.unmount()
+  }
+
+  const storedMentionView = mountDom(React.createElement(ChatRows, {
+    items: [{ kind: 'user', text: '@Chief inspect this', time: 1000, mentionRefs: [{ start: 0, end: 6, botId: 'b1' }] }],
+    sessionId: 'r1',
+    roster,
+    actions,
+    renderUserText: ({ text, time, mentionRefs }) => React.createElement(UserMessageText, {
+      text,
+      time,
+      mentionRefs,
+      bots: [
+        { id: 'b1', name: 'Editor', mentionNames: [{ name: 'Chief', until: 1000 }] },
+        { id: 'b2', name: 'Chief', createdAt: 1000 },
+      ],
+      onOpenBot: id => groupBots.push(id),
+    }),
+  }))
+  try {
+    const mention = storedMentionView.host.querySelector('.bt-umention')
+    assert.equal(mention?.getAttribute('title'), '@Editor')
+    await React.act(async () => { clickEl(mention) })
+    assert.deepEqual(plain(groupBots.splice(0)), ['b1'])
+  } finally {
+    storedMentionView.unmount()
+  }
+
   const ownGroupView = mountDom(React.createElement(ChatRows, {
     items: [{ kind: 'user', text: `@Chief inspect @README.md:42 with ${sk}`, time: 1000 }],
     sessionId: 'r1',
@@ -452,6 +540,79 @@ test('file and folder references parse cleanly with no false positives and open 
     ['./folder', null, true],
   ])
 
+  // Full-width CJK punctuation ends an unquoted path; quoted `@"..."` keeps it.
+  for (const extract of [extractUserFileRefs, extractProseFileRefs]) {
+    for (const [text, path] of [
+      ['请先阅读 /tmp/demo-config.md，再核对端口配置。', '/tmp/demo-config.md'],
+      ['请检查 ./config/app.yaml、再核对端口。', './config/app.yaml'],
+      ['请看 /tmp/demo-config.md；然后重启服务。', '/tmp/demo-config.md'],
+      ['请看 /tmp/demo-config.md（最新版）。', '/tmp/demo-config.md'],
+      ['打开 C:\\repo\\notes.md：第二节', 'C:/repo/notes.md'],
+      ['请先阅读 /tmp/demo-config.md， 再核对端口配置。', '/tmp/demo-config.md'],
+    ]) {
+      assert.deepEqual(plain(extract(text).map(r => r.target.path)), [path], text)
+    }
+  }
+  assert.deepEqual(plain(extractUserFileRefs('看 @docs/spec.md，然后改。').map(r => r.target.path)), ['docs/spec.md'])
+  assert.deepEqual(plain(extractUserFileRefs('请检查 @"/tmp/my，config.md" 文件。').map(r => r.target.path)), ['/tmp/my，config.md'])
+  // URLs keep dev's token boundaries: CJK punctuation or an apostrophe inside or after one never starts a chip mid-URL.
+  for (const [text, userPaths, prosePaths] of [
+    ['看 https://example.com/a，docs/usage.md 也改', [], []],
+    ['见 https://example.com/x，/tmp/a/b.md', [], []],
+    ["看 https://example.com/team'更新/assets，docs/usage.md", [], []],
+    ['看 https://example.com/路径，测试/x，./a.md', [], []],
+    ['看 "https://example.com/a"，@"/tmp/a.md"', ['/tmp/a.md'], []],
+    ["看 'https://example.com/a'，./a.md", ['./a.md'], ['./a.md']],
+    ['见 `https://example.com/a`，/tmp/a.md', ['/tmp/a.md'], ['/tmp/a.md']],
+    ['看（https://example.com/a）。', [], []],
+    ['看 https://example.com/a docs/usage.md', ['docs/usage.md'], ['docs/usage.md']],
+    ["看 https://example.com/team'@file.md，notes", [], []],
+    ['看 //example.com/a，docs/usage.md', [], []],
+    ['看，//example.com/a，docs/usage.md', [], []],
+    ['请看、//example.com/a，docs/usage.md', [], []],
+    // A token holding `//` keeps the old boundaries, like dev.
+    ['/tmp//example.com/a，docs/usage.md', ['/tmp//example.com/a，docs/usage.md'], ['/tmp//example.com/a，docs/usage.md']],
+    ['看 ./项目//config.d/app.yaml，然后重启', ['./项目//config.d/app.yaml，然后重启'], ['./项目//config.d/app.yaml，然后重启']],
+    ['看 api/v1,//example.com/a，docs/usage.md', [], []],
+    ['看 src/a.js,//example.com/a，docs/usage.md', ['src/a.js'], ['src/a.js']],
+    ['看//example.com/a，docs/usage.md', [], []],
+    ['看 src/a.js（//example.com/a，docs/usage.md）', ['src/a.js'], ['src/a.js']],
+    ['看 //localhost/a，docs/usage.md', [], []],
+    ['看 //[::1]/a，docs/usage.md', [], []],
+    ['看 ///example.com/a，docs/usage.md', [], []],
+    ['看 ////example.com/a，docs/usage.md', [], []],
+    ['看 ./x(///example.com/a，docs/usage.md)', ['./x(///example.com/a，docs/usage.md)'], ['./x(///example.com/a，docs/usage.md)']],
+    ['看 //例子.test/a，docs/usage.md', [], []],
+    ['看 ./x(//[::1]/a，docs/usage.md)', ['./x(//[::1]/a，docs/usage.md)'], ['./x(//[::1]/a，docs/usage.md)']],
+    ["[x](https://example.com/(team)'@file.md，notes)", [], []],
+    ["看 [x](https://example.com/a\\)'@file.md，notes)", [], []],
+    ["看 https:/example.com/(a)'@file.md，notes", [], []],
+    ["看 www.example.com/a'@file.md，notes", [], []],
+    ['(/tmp/config.md，然后重启)', ['/tmp/config.md'], ['/tmp/config.md']],
+    ['看 (https://example.com/a，docs/usage.md)', [], []],
+    ['/tmp/a.md、「http:(/」，/health，/tmp/a/b.md', ['/tmp/a.md'], ['/tmp/a.md']],
+    ['看 www.example.com/a，docs/usage.md', ['docs/usage.md'], ['docs/usage.md']],
+    ['看 /tmp/a.md;[x](http:例/《]/;a/b/c.js/)', ['/tmp/a.md;[x](http:例/《]/;a/b/c.js/)'], ['/tmp/a.md;[x](http:例/《]/;a/b/c.js/)']],
+    ['/tmp/x.md，@"/tmp/a.md"', ['/tmp/x.md', '/tmp/a.md'], ['/tmp/x.md', '/tmp/a.md']],
+    ['/tmp/x.md，@"/tmp/a，b.md"', ['/tmp/x.md', '/tmp/a，b.md'], ['/tmp/x.md', '/tmp/a，b.md']],
+    ['/tmp/x.md，然后，@"/tmp/a.md"', ['/tmp/x.md', '/tmp/a.md'], ['/tmp/x.md', '/tmp/a.md']],
+    ['/tmp/c.md、请看@"/tmp/a.md"', ['/tmp/c.md', '/tmp/a.md'], ['/tmp/c.md', '/tmp/a.md']],
+    ['./a，@alice，@"/tmp/a，b.md"', ['./a', '/tmp/a，b.md'], ['./a', '/tmp/a，b.md']],
+    ['./a》@x，@"/tmp/b，c.md"', ['./a', '/tmp/b，c.md'], ['./a', '/tmp/b，c.md']],
+    ['/tmp/a.md，@alice @"/tmp/my dir/c，d.md"', ['/tmp/a.md', '/tmp/my dir/c，d.md'], ['/tmp/a.md']],
+    ['看@"〈@alice\'@"/tmp/a，b.md"', ['/tmp/a，b.md'], ['/tmp/a，b.md']],
+    ["看 //example.com/team'@file.md，notes", [], []],
+    ['看 （https://example.com/a），/tmp/a/b.md', [], []],
+    ['/tmp/a.md，https://example.com/a，docs/usage.md', ['/tmp/a.md'], ['/tmp/a.md']],
+  ]) {
+    assert.deepEqual(plain(extractUserFileRefs(text).map(r => r.target.path)), userPaths, text)
+    assert.deepEqual(plain(extractProseFileRefs(text).map(r => r.target.path)), prosePaths, text)
+  }
+  assert.deepEqual(plain(extractUserFileRefs('看 /tmp/a.md，./b.md').map(r => r.target.path)), ['/tmp/a.md', './b.md'])
+  assert.deepEqual(plain(extractUserFileRefs('调用 /health，/tmp/a/b.md').map(r => r.target.path)), ['/tmp/a/b.md'])
+  assert.deepEqual(plain(extractProseFileRefs('调用 /health，./b.md').map(r => r.target.path)), ['./b.md'])
+  assert.deepEqual(plain(extractUserFileRefs('调用 /health，@"/tmp/my dir/a.md"').map(r => r.target.path)), ['/tmp/my dir/a.md'])
+
   const openedFiles = []
   const revealedFolders = []
   const md = [
@@ -529,11 +690,12 @@ test('desktop Bot replies load local Markdown images through the session-scoped 
   const paths = ['sample.png', '/repo/sample.png', 'file:///repo/sample%20image.png', '../outside.png', 'C:%5Cwork%5Cplot.png', '%5C%5Cserver%5Cshare%5Cplot.png']
   const bytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII='
   const requests = []
+  let allowOutside = false
   const previousCall = sandbox.__testCall
   sandbox.__testCall = async (endpoint, body) => {
     if (endpoint !== 'markdown-image') return {}
     requests.push(plain(body))
-    if (body.path === '../outside.png') throw new Error('Image outside workspace')
+    if (body.path === '../outside.png' && !allowOutside) throw new Error('Image outside workspace')
     return { mime: 'image/png', bytes }
   }
   const text = [
@@ -558,14 +720,13 @@ test('desktop Bot replies load local Markdown images through the session-scoped 
   }))
   try {
     await flush()
-    assert.deepEqual(requests, paths.map(path => ({ sessionId: 's1', path })))
+    assert.deepEqual(requests, paths.map(path => ({ sessionId: 's1', botId: 'b1', path })))
     const sources = Object.fromEntries(Array.from(view.host.querySelectorAll('img'))
       .map(img => [img.getAttribute('alt'), img.getAttribute('src')]))
     assert.deepEqual(sources, {
       'Local 0': `data:image/png;base64,${bytes}`,
       'Local 1': `data:image/png;base64,${bytes}`,
       'Local 2': `data:image/png;base64,${bytes}`,
-      'Local 3': null,
       'Local 4': `data:image/png;base64,${bytes}`,
       'Local 5': `data:image/png;base64,${bytes}`,
       Remote: 'https://example.com/sample.png',
@@ -579,11 +740,26 @@ test('desktop Bot replies load local Markdown images through the session-scoped 
     for (const alt of ['Local 0', 'Remote']) {
       assert.equal(imgByAlt(alt).parentNode.getAttribute('class'), 'dsb-md-img-btn', `${alt} is wrapped in a zoom button`)
     }
-    assert.equal(imgByAlt('Local 3').parentNode.getAttribute('class'), null, 'an image that failed to load is not zoomable')
+    // Failed local image renders a clean retryable fallback instead of a broken <img>.
+    const fallbacks = () => Array.from(view.host.querySelectorAll('.dsb-md-img-fallback'))
+    const fallbackLabelOf = el => el?.querySelector('.dsb-md-img-fallback-main')?.getAttribute('aria-label')
+    const localFail = fallbacks().find(el => fallbackLabelOf(el) === 'Local 3')
+    assert.ok(localFail, 'failed local image renders a clean fallback placeholder')
+    assert.match(localFail.getAttribute('class') ?? '', /\bis-error\b/)
+    assert.equal(imgByAlt('Local 3'), undefined, 'failed local image does not leave a bare broken <img>')
+    const retryBtn = localFail.querySelector('.dsb-md-img-retry')
+    assert.ok(retryBtn, 'failed local image offers a Retry button')
+    assert.equal(retryBtn.parentNode.getAttribute('role'), null, 'Retry button is not nested inside role="img"')
+    allowOutside = true
+    await React.act(async () => { clickEl(retryBtn) })
+    await flush()
+    assert.equal(imgByAlt('Local 3')?.getAttribute('src'), `data:image/png;base64,${bytes}`, 'Retry reloads a recovered local image')
     assert.equal(imgByAlt('Linked').parentNode.tagName, 'A', 'an image inside a link keeps the link click')
-    // A remote image that fails to load is no longer zoomable.
+    // A remote image that fails to load degrades to a clean fallback and is no longer zoomable.
     await React.act(async () => { imgByAlt('Remote').dispatchEvent(new Event('error')) })
-    assert.equal(imgByAlt('Remote').parentNode.getAttribute('class'), null, 'a remote image that failed to load is not zoomable')
+    assert.equal(imgByAlt('Remote'), undefined, 'a remote image that failed to load leaves no bare broken <img>')
+    const remoteFail = fallbacks().find(el => fallbackLabelOf(el) === 'Remote')
+    assert.ok(remoteFail && /\bis-error\b/.test(remoteFail.getAttribute('class') ?? ''), 'a remote image that failed to load degrades to an error fallback')
     assert.equal(document.querySelector('.dsb-lightbox'), null)
     await React.act(async () => { clickEl(imgByAlt('Local 0').parentNode) })
     const box = document.querySelector('.dsb-lightbox')
@@ -610,21 +786,165 @@ test('desktop Bot replies in earlier parts resolve Markdown images in the origin
   const bot = { id: 'b1', name: 'Chief', sessionId, parts: [partSessionId] }
   const roster = { bots: [bot], byId: { b1: bot, [sessionId]: bot }, rooms: [], roomsById: {}, prefs: {} }
   const log = { header: { cwd: '/repo' }, events: [], writing: null }
-  const view = mountDom(React.createElement(SessionTranscript, {
-    log, sessionId, bot, roster,
-    actions: {
-      earlier: async () => ({
-        items: [{ kind: 'bot', text: '![Earlier](sample.png)', time: 1000, sessionId: partSessionId }],
-        partIndex: 0, cursor: null,
-      }),
+  for (const classic of [false, true]) {
+    requests.length = 0
+    const view = mountDom(React.createElement(SessionTranscript, {
+      log, sessionId, bot, roster, classic,
+      actions: {
+        earlier: async () => ({
+          items: [{ kind: 'bot', text: '![Earlier](sample.png)', time: 1000, sessionId: partSessionId }],
+          partIndex: 0, cursor: null,
+        }),
+      },
+    }))
+    try {
+      await flush()
+      assert.deepEqual(requests, [{ sessionId: partSessionId, botId: 'b1', path: 'sample.png' }])
+      assert.equal(view.host.querySelector('img')?.getAttribute('src'), 'data:image/png;base64,AAAA')
+    } finally {
+      view.unmount()
+    }
+  }
+  sandbox.__testCall = previousCall
+})
+
+test('group chat posts, Markdown file previews, and unattached Markdown resolve or cleanly fall back for local images', async () => {
+  const bytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII='
+  const requests = []
+  const previousCall = sandbox.__testCall
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint !== 'markdown-image') return {}
+    requests.push(plain(body))
+    return { mime: 'image/png', bytes }
+  }
+  const writer = { id: 'b2', name: 'Writer', color: 'blue' }
+  const room = { id: 'room-1', name: 'Design', sessionId: 'room-s2', members: ['b2'] }
+  const roster = { bots: [writer], byId: { b2: writer }, rooms: [room], roomsById: { 'room-1': room }, prefs: {} }
+  const groupView = mountDom(React.createElement(ChatRows, {
+    sessionId: 'room-1',
+    roster,
+    actions: { openSession() {}, openFile() {} },
+    items: [
+      { kind: 'post', id: 1, sessionId: 'room-s1', botId: 'b2', text: '![Old chart](./old.png)', time: 1000 },
+      { kind: 'post', id: 2, botId: 'b2', text: '![Live chart](file:///repo/live.png)', time: 2000 },
+    ],
+  }))
+  try {
+    await flush()
+    assert.deepEqual(requests, [
+      { sessionId: 'room-s1', botId: 'b2', path: './old.png' },
+      { sessionId: 'room-1', botId: 'b2', path: 'file:///repo/live.png' },
+    ])
+    const imgs = Array.from(groupView.host.querySelectorAll('img'))
+    assert.deepEqual(
+      imgs.map(img => [img.getAttribute('alt'), img.getAttribute('src')]),
+      [
+        ['Old chart', `data:image/png;base64,${bytes}`],
+        ['Live chart', `data:image/png;base64,${bytes}`],
+      ],
+    )
+    assert.equal(imgs[0].parentNode.getAttribute('class'), 'dsb-md-img-btn')
+  } finally {
+    groupView.unmount()
+  }
+
+  requests.length = 0
+  const pvView = mountDom(React.createElement(FilePreview, {
+    sessionId: 's1',
+    file: {
+      kind: 'markdown',
+      path: 'docs/guide/readme.md',
+      name: 'readme.md',
+      text: '![Rel](./img/chart.png)\n\n![Up](../shared.png)\n\n![Abs](/repo/root.png)',
     },
   }))
   try {
     await flush()
-    assert.deepEqual(requests, [{ sessionId: partSessionId, path: 'sample.png' }])
-    assert.equal(view.host.querySelector('img')?.getAttribute('src'), 'data:image/png;base64,AAAA')
+    assert.deepEqual(requests, [
+      { sessionId: 's1', path: 'docs/guide/img/chart.png' },
+      { sessionId: 's1', path: 'docs/shared.png' },
+      { sessionId: 's1', path: '/repo/root.png' },
+    ])
+    assert.equal(pvView.host.querySelectorAll('img').length, 3)
   } finally {
-    view.unmount()
+    pvView.unmount()
+  }
+
+  requests.length = 0
+  const detachedView = mountDom(React.createElement(MarkdownText, { text: '![Detached](./orphan.png)' }))
+  try {
+    await flush()
+    assert.deepEqual(requests, [])
+    assert.equal(detachedView.host.querySelector('img'), null, 'detached local image never renders a 404 broken <img>')
+    const detachedFallback = detachedView.host.querySelector('.dsb-md-img-fallback')
+    assert.equal(detachedFallback?.querySelector('.dsb-md-img-fallback-main')?.getAttribute('aria-label'), 'Detached')
+    assert.match(detachedFallback?.getAttribute('class') ?? '', /\bis-error\b/)
+  } finally {
+    detachedView.unmount()
+  }
+
+  // resolveMarkdownImagePath encodes filesystem baseDir segments (keeping `#`/`?`/`%` intact),
+  // preserves URI-encoded target paths without double-decoding, and keeps POSIX/Windows roots.
+  assert.equal(resolveMarkdownImagePath('./img/plot%231.png', 'docs/guide'), 'docs/guide/img/plot%231.png')
+  assert.equal(resolveMarkdownImagePath('./plot%252fmini.png?v=1', 'docs'), 'docs/plot%252fmini.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', 'docs#team'), 'docs%23team/img.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', 'docs?team'), 'docs%3Fteam/img.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', '100%25'), '100%2525/img.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', '/'), '/img.png')
+  assert.equal(resolveMarkdownImagePath('./img/chart.png', '/repo/docs/guide'), '/repo/docs/guide/img/chart.png')
+  assert.equal(resolveMarkdownImagePath('../shared.png', 'C:/C#/docs/guide'), 'C:/C%23/docs/shared.png')
+  assert.equal(resolveMarkdownImagePath('../../../../root.png', 'C:/repo/docs'), 'C:/root.png')
+
+  // Cross-session Markdown preview in WorkspacePaneBody uses entry.sessionId rather than the panel sessionId.
+  requests.length = 0
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint === 'workspace-read') {
+      return { kind: 'markdown', path: 'docs/note.md', name: 'note.md', text: '![Cross](./pic%231.png)', size: 22 }
+    }
+    if (endpoint === 'markdown-image') {
+      requests.push(plain(body))
+      return { mime: 'image/png', bytes }
+    }
+    return {}
+  }
+  const crossView = mountDom(React.createElement(WorkspacePaneBody, {
+    sessionId: 'panel-session',
+    panel: { tabs: ['preview'], tab: 'preview', file: 'docs/note.md', fileSessionId: 'entry-session' },
+    team: { actions: { openFile() {}, revealFolder() {}, closeWorkspaceTab() {} }, chat: { on: () => () => {} } },
+    visible: true,
+  }))
+  try {
+    await flush(30)
+    assert.deepEqual(requests, [{ sessionId: 'entry-session', path: 'docs/pic%231.png' }])
+    assert.equal(crossView.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${bytes}`)
+  } finally {
+    crossView.unmount()
+  }
+
+  // BtwCardView and SideChatView forward their sessionId so local Markdown images resolve.
+  requests.length = 0
+  const btwView = mountDom(React.createElement(BtwCardView, {
+    sessionId: 's-current',
+    card: { id: 'c1', partId: 's-part', status: 'answered', question: 'q', answer: '![Aside](aside.png)' },
+    actions: { deleteBtw: async () => ({ deleted: false }), reportError() {} },
+  }))
+  const sideView = mountDom(React.createElement(SideChatView, {
+    subject: 's-side',
+    chat: { id: 'sc1', entries: [{ id: 'e1', status: 'answered', question: 'q', answer: '![Side](side.png)' }] },
+    roster: { prefs: {} },
+    actions: {},
+  }))
+  try {
+    await flush()
+    assert.deepEqual(requests, [
+      { sessionId: 's-part', path: 'aside.png' },
+      { sessionId: 's-side', path: 'side.png' },
+    ])
+    assert.equal(btwView.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${bytes}`)
+    assert.equal(sideView.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${bytes}`)
+  } finally {
+    btwView.unmount()
+    sideView.unmount()
     sandbox.__testCall = previousCall
   }
 })
