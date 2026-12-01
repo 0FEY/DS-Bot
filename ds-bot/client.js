@@ -46504,8 +46504,8 @@ function CapabilityRow({ item, onEdit, onDelete, onApprove, confirming, disabled
         "span",
         { className: "bt-connector-actions" },
         item.kind === "mcp" && item.transport === "stdio" && !item.approved ? (0, import_react30.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled, onClick: onApprove }, t("Allow")) : null,
-        (0, import_react30.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled, onClick: onEdit }, t("Edit")),
-        (0, import_react30.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled, onClick: onDelete }, confirming ? t("Click again to delete.") : t("Delete"))
+        item.builtin ? null : (0, import_react30.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled, onClick: onEdit }, t("Edit")),
+        item.builtin ? null : (0, import_react30.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled, onClick: onDelete }, confirming ? t("Click again to delete.") : t("Delete"))
       )
     )
   );
@@ -46602,6 +46602,7 @@ function BotCapabilitiesCard({ bot, roster, actions, run: run2, Card: Card3, dis
     void run2(save());
   };
   const items = [...roster.capabilities ?? []].sort((a, b2) => Number(b2.kind === "pack") - Number(a.kind === "pack") || a.name.localeCompare(b2.name));
+  const builtinNames = new Set(items.filter((item) => item.builtin).map((item) => item.name));
   const attached = new Set(bot.capabilities ?? []);
   const catalog = new Set(bot.packs ?? []);
   const savedMode = (name) => attached.has(name) ? "always" : catalog.has(name) ? "catalog" : "off";
@@ -46618,6 +46619,9 @@ function BotCapabilitiesCard({ bot, roster, actions, run: run2, Card: Card3, dis
       const sources = mode !== "always" ? items.filter((pack) => pack.kind === "pack" && pack.items?.includes(item.name) && (modeOf(pack.name) === "always" || mode === "off" && modeOf(pack.name) === "catalog")) : [];
       const needsApproval = (mode !== "off" || sources.length > 0) && item.kind === "mcp" && item.transport === "stdio" && !item.approved;
       const hint = mode === "always" && !needsApproval ? statusText(statuses[item.name]) : void 0;
+      const catalogOnly = item.builtin || item.kind === "pack" && item.items?.some((name) => builtinNames.has(name));
+      const options = [["catalog", "In catalog"], ["off", "Off"]];
+      if (!catalogOnly) options.unshift(["always", "Always on"]);
       return (0, import_react30.createElement)(
         "div",
         { key: item.name, className: "bt-set-row bt-bs-row bt-bs-stack" },
@@ -46634,7 +46638,7 @@ function BotCapabilitiesCard({ bot, roster, actions, run: run2, Card: Card3, dis
           needsApproval ? (0, import_react30.createElement)("span", { className: "bt-set-hint bt-capability-hint" }, t("Needs approval"), " · ", t("Allow it in Shared capabilities.")) : null,
           hint ? (0, import_react30.createElement)("span", { className: "bt-set-hint" }, hint) : null
         ),
-        (0, import_react30.createElement)(Segmented, { label: item.name, value: mode }, [["always", "Always on"], ["catalog", "In catalog"], ["off", "Off"]].map(([value, label]) => (0, import_react30.createElement)("button", {
+        (0, import_react30.createElement)(Segmented, { label: item.name, value: mode }, options.map(([value, label]) => (0, import_react30.createElement)("button", {
           key: value,
           type: "button",
           "aria-pressed": mode === value,
