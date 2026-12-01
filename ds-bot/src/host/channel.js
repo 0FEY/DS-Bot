@@ -8,6 +8,7 @@ import { handoffReply, questionReply, viewReply } from './parts.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 import { validateViewAnswer } from 'deep-view/core'
 import { validateOnePasswordConfig } from './secret-providers/onepassword.js'
+import { splitRef } from './text.js'
 import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS, ROUTE } from './constants.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
@@ -137,7 +138,11 @@ export function install(rt) {
   // Models come from DSH, not state.json, so a provider added on the Models pages of Settings
   // changes the view without a new revision.
   const modelsKey = () => `${rt.cachedCatalog().map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${rt.cachedDefault() ?? ''}`
-  const publicCards = cards => Object.fromEntries(Object.entries(cards ?? {}).map(([sessionId, { imOrigin, ...card }]) => [sessionId, card]))
+  const publicCards = (cards, decorate) => Object.fromEntries(Object.entries(cards ?? {}).map(([sessionId, raw]) => {
+    const { imOrigin: _imOrigin, ...card } = raw
+    const extra = decorate?.(sessionId, raw)
+    return [sessionId, extra === undefined ? card : { ...card, ...extra }]
+  }))
 
   // Secondary (read-only) windows read coordination.sqlite directly in readonly mode
   // (WAL on Unix/macOS; DELETE journal mode on Windows) without taking write locks or scheduling.
@@ -227,12 +232,14 @@ export function install(rt) {
 
       // `baseLive.work.waiting` (`rt.waitingView()`) already reads `rt.coordDb` directly
       // and returns `{ bots, rooms, for, waits }`; keep its exact shape intact.
+      const delegations = rt.roomDelegationsView?.(db) ?? baseLive.work?.delegations ?? {}
       return {
         ...baseLive,
         activity,
         work: {
           ...baseLive.work,
           bots: botsWork,
+          delegations,
           paused,
         },
       }
@@ -341,7 +348,10 @@ export function install(rt) {
     // Deleted private Bots whose folder, memory and chats stay closed to the others.
     privateArchives: rt.archivesView(),
     exchangeTurns: state.exchangeTurns,
-    questions: publicCards(state.questions),
+    questions: publicCards(state.questions, (sessionId, card) => {
+      const imWithheld = rt.questionImWithheld?.(sessionId, card)
+      return imWithheld === undefined ? undefined : { imWithheld }
+    }),
     views: publicCards(state.views),
     closedCards: state.closedCards ?? {},
     // Aside answers of each Bot's current part, newest first. Not part of the
@@ -390,6 +400,8 @@ export function install(rt) {
     browser: rt.browserEnabled,
     // False when config.memory turns memory off: no Memory row or panel.
     memory: rt.memoryEnabled !== false,
+    memoryReview: rt.memoryReviewEnabled?.() === true,
+    memoryReviewAvailable: rt.memoryEnabled === true && rt.config?.memoryReview !== false,
     // Set while another dsh host holds the team (store.js): why this one cannot change it.
     readOnly: rt.readOnly() ?? null,
     // IM connections (settings → IM): one per chat-app bot the user added.
@@ -408,7 +420,7 @@ export function install(rt) {
     secretStore: rt.secretStoreStatus(),
     secrets: rt.secretsView(),
     activity: rt.activityView(),
-    work: { bots: rt.workView(), agents: rt.agentWorkView?.() ?? {}, rooms: rt.roomWorkView(), activeRooms: Object.values(state.rooms ?? {}).filter(room => rt.roomActive?.(room.id) === true).map(room => room.id), approvals: rt.approvalsView(), waiting: rt.waitingView?.() ?? {}, paused: rt.pausedWorksView?.() ?? [], turns: rt.turnsView?.() ?? {}, steered: rt.steeredView?.() ?? {}, canBackground: rt.canBackgroundView?.() ?? {} },
+    work: { bots: rt.workView(), agents: rt.agentWorkView?.() ?? {}, rooms: rt.roomWorkView(), delegations: rt.roomDelegationsView?.() ?? {}, activeRooms: Object.values(state.rooms ?? {}).filter(room => rt.roomActive?.(room.id) === true).map(room => room.id), approvals: rt.approvalsView(), waiting: rt.waitingView?.() ?? {}, paused: rt.pausedWorksView?.() ?? [], turns: rt.turnsView?.() ?? {}, steered: rt.steeredView?.() ?? {}, canBackground: rt.canBackgroundView?.() ?? {} },
     memoryNews: rt.memoryNews(),
     memoryReviews: rt.memoryReviews(),
     learning: rt.learningView(),
@@ -479,8 +491,9 @@ export function install(rt) {
   const READS = new Set(['secret-store', 'secret-unlock', 'secret-refresh-external', 'state', 'models', 'presets', 'efforts', 'providers', 'provider-detail', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'memory-history', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'telemetry-status', 'telemetry-client-error', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize', 'speech-catalog', 'api-audit', 'background-picture', 'session-page', 'session-mentions', 'job-list', 'job-read', 'session-controls', 'session-commands', 'session-skills', 'session-files', 'workspace-list', 'workspace-search', 'workspace-read', 'workspace-changes', 'workspace-watch', 'workspace-unwatch', 'workspace-open', 'terminal-shells', 'engine-settings-list', 'engine-account-state', 'engine-account-running-tasks', 'engine-plugins-list', 'engine-plugins-inventory', 'engine-presets-list', 'engine-presets-read', 'engine-archived-list', 'engine-classic-sessions', 'engine-feedback-list', 'engine-web-providers', 'engine-credentials-describe', 'engine-model-catalog', 'plugins-list', 'plugins-catalog-refresh', 'plugins-versions', 'plugins-detail'])
   READS.add('engine-inactive-sessions')
   READS.add('chatgpt')
+  READS.add('local-agent-quota')
 
-  const modelRequests = { approvalModel: 0, defaultBotModel: 0 }
+  const modelRequests = { approvalModel: 0, defaultBotModel: 0, memoryReviewModel: 0 }
 
   // A change is all or nothing: one field the host refuses leaves every other field of it
   // unsaved too, so a refused change never shows up later with the next save.
@@ -494,6 +507,12 @@ export function install(rt) {
       }
     }
     const model = await defaultModelOf(body)
+    const reviewRef = body.memoryReviewModel
+    let memoryReviewModel
+    if (reviewRef !== undefined && reviewRef !== null) {
+      if (!splitRef(reviewRef)?.model || rt.isLocalAgentRef?.(reviewRef)) throw invalid('Choose a model API for automatic memory review')
+      memoryReviewModel = await rt.resolveModel(reviewRef)
+    }
     let approvalModel
     if (body.approvalModel !== undefined) {
       const ref = body.approvalModel
@@ -504,12 +523,13 @@ export function install(rt) {
     const before = structuredClone(state.prefs)
     let secretChanges
     try {
-      secretChanges = applyPrefs(body, model, approvalModel, requests)
+      secretChanges = applyPrefs(body, model, approvalModel, memoryReviewModel, requests)
     } catch (error) {
       for (const key of Object.keys(state.prefs)) delete state.prefs[key]
       Object.assign(state.prefs, before)
       throw error
     }
+    if (before.memoryReview !== state.prefs.memoryReview) rt.memoryReviewChanged?.()
     // The appearance and the user themes (appearance.js); a picture a change stops using is removed later.
     await rt.save()
     if (secretChanges.secretShellModeChanged || secretChanges.secretProvidersChanged) {
@@ -531,7 +551,7 @@ export function install(rt) {
     return rt.resolveModel(ref)
   }
 
-  function applyPrefs(body, model, approvalModel, requests = {}) {
+  function applyPrefs(body, model, approvalModel, memoryReviewModel, requests) {
     if (body.theme !== undefined) {
       if (typeof body.theme !== 'string' || !/^[a-z][\w-]{0,31}$/.test(body.theme)) throw invalid('Unknown theme')
       state.prefs.theme = body.theme
@@ -597,6 +617,15 @@ export function install(rt) {
     if (body.memoryAutoRecall !== undefined) {
       if (body.memoryAutoRecall === false) state.prefs.memoryAutoRecall = false
       else delete state.prefs.memoryAutoRecall
+    }
+    if (body.memoryReview !== undefined) {
+      if (body.memoryReview === false) state.prefs.memoryReview = false
+      else if (body.memoryReview === true) delete state.prefs.memoryReview
+      else throw invalid('Automatic memory review must be on or off')
+    }
+    if (body.memoryReviewModel !== undefined && requests.memoryReviewModel === modelRequests.memoryReviewModel) {
+      if (memoryReviewModel === undefined) delete state.prefs.memoryReviewModel
+      else state.prefs.memoryReviewModel = memoryReviewModel
     }
     if (body.memoryLimits !== undefined) {
       const sizes = Object.entries(body.memoryLimits ?? {}).filter(([scope, size]) => MEMORY_LIMIT_SCOPES.has(scope) && Number.isInteger(size) && size >= MEMORY_LIMIT_MIN && size <= MEMORY_LIMIT_MAX)
@@ -915,12 +944,12 @@ export function install(rt) {
           await rt.resumeBot(bot)
           return ok(true)
         }
-        // Recovery escape hatch when continuous context overflow prevents auto-switching.
+        // Recovery after an unrecoverable overflow or recognized input-content block.
         case 'new-part': {
           await rt.load()
           const botId = String(body.botId ?? '')
           const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : undefined
-          return ok(await rt.recoverOverflowPart(botId, sessionId))
+          return ok(await rt.recoverNewPart(botId, sessionId))
         }
         // Recovery when a Bot's foreground Session is gone from the Session library (#1929).
         case 'recover-session': {
@@ -1481,6 +1510,7 @@ export function install(rt) {
           return ok(await rt.imEndpoint(endpoint, body))
         case 'local-agents':
         case 'local-agent-models':
+        case 'local-agent-quota':
         case 'local-agent-refresh':
         case 'local-agent-add':
         case 'local-agent-update':

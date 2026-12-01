@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path'
 import { replaceFile } from './files.js'
 import { looksLikeKey, looksSecret, writtenIn } from './memory.js'
 import { validateCapabilityName } from './capabilities.js'
+import { BUILTIN_CAPABILITIES } from './catalog-skills.js'
 
 export const LEARNING = {
   minTurnMs: 3 * 60_000,
@@ -285,6 +286,7 @@ export function skillProblem(proposal, { skills, learned, limit = LEARNING.learn
   const existing = Object.hasOwn(skills, name) ? skills[name] : undefined
   if (action === 'create') {
     if (existing !== undefined) return `${name} already exists`
+    if (Object.hasOwn(BUILTIN_CAPABILITIES, name)) return `${name} is a built-in DS Bot capability`
     if (learned.length >= limit) return `the Bot already keeps ${limit} learned skills`
   } else {
     if (existing === undefined || existing.kind !== 'skill' || !learned.includes(name)) return `${name} is not a learned skill of this Bot`

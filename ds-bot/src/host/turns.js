@@ -14,7 +14,7 @@ import { presentedFiles } from '../shared/group-replies.js'
 import { localTeamCall } from './local-agents/engines.js'
 import { reminderText } from './schedules.js'
 import { usageChunk } from './usage.js'
-import { isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf } from './overload.js'
+import { INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf } from './overload.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
 // until it is fixed (`bot.blocked`, for the repair card). Temporary overload codes
@@ -999,6 +999,12 @@ export function install(rt) {
     const keys = Object.keys(failures)
     if (keys.length > 6) {
       for (const key of keys.sort((a, b) => (failures[a].at ?? 0) - (failures[b].at ?? 0)).slice(0, keys.length - 6)) delete failures[key]
+    }
+    if (failure.code === INPUT_CONTENT_BLOCKED) {
+      const owner = rt.groupOwners.get(id) ?? rt.taskOwners?.get(id) ?? rt.pastOwners?.get(id)
+      const room = rt.roomOf(owner?.roomId)
+      // The group ledger outlives any member's part. The provider did not identify which line it rejected.
+      if (Number.isSafeInteger(room?.seq)) room.memoryReviewBlockedThrough = Math.max(room.memoryReviewBlockedThrough ?? 0, room.seq)
     }
     void rt.save().catch(() => {})
   }
