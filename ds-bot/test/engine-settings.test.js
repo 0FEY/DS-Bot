@@ -538,6 +538,45 @@ test('Classic inactivity preview counts durable schedule deliveries even after t
   ])
 })
 
+test('Classic inactivity preview counts retained deliveries to a former schedule target', async () => {
+  const day = 86_400_000
+  const now = Date.now()
+  const lastPromptAt = now - 40 * day
+  const receipt = (targetSessionId, messageId, daysAgo) => ({
+    targetSessionId, messageId, deliveredAt: new Date(now - daysAgo * day).toISOString(),
+  })
+  const latest = receipt('new-chat', 'new-delivery', 1)
+  const historyReads = []
+  let historyError
+  const { rt, state } = makeHarness({
+    agents: { a1: { id: 'a1', sessions: ['old-chat'] } },
+    sessionController: { async list() { return { items: [{
+      sessionId: 'old-chat', updatedAt: lastPromptAt, projections: { values: { sessionListMetadata: { lastPromptAt } } },
+    }] } } },
+    services: { schedule: {
+      async catalog() { return [{
+        id: 'recurring', kind: 'daily', status: 'active', target: { kind: 'session', sessionId: 'new-chat' },
+        involvedSessionIds: ['old-chat', 'new-chat'], lastDelivery: latest,
+      }] },
+      async history({ id, before }) {
+        if (historyError !== undefined) throw historyError
+        historyReads.push({ id, before })
+        return before === undefined
+          ? { id, records: [latest], nextBefore: latest.messageId }
+          : { id, records: [receipt('old-chat', 'old-delivery', 2)] }
+      },
+    } },
+  })
+  installSchedules(rt)
+  state.prefs.classicInactivityDays = 30
+
+  const result = await rt.channelCall('engine-inactive-sessions', {})
+  assert.deepEqual(result.value, { enabled: true, days: 30, sessions: [] })
+  assert.deepEqual(historyReads, [{ id: 'recurring', before: undefined }, { id: 'recurring', before: latest.messageId }])
+  historyError = new Error('Schedule history unavailable')
+  assert.equal((await rt.channelCall('engine-inactive-sessions', {})).ok, false)
+})
+
 test('read-only windows can read engine settings but cannot mutate; phone and remote reject all engine-* endpoints', async () => {
   const { rt } = makeHarness({
     readOnly: 'Another dsh holds this team',

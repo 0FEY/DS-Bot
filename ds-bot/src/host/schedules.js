@@ -739,22 +739,32 @@ export function install(rt) {
   async function scheduleSessionActivity() {
     const blocked = new Set()
     const lastDeliveryAt = new Map()
-    if (service !== null) {
-      for (const entry of await service.catalog()) {
+    const recordDelivery = ({ targetSessionId, deliveredAt }) => {
+      const at = Date.parse(deliveredAt)
+      if (at > (lastDeliveryAt.get(targetSessionId) ?? 0)) lastDeliveryAt.set(targetSessionId, at)
+    }
+    const schedule = service
+    if (schedule !== null) {
+      for (const entry of await schedule.catalog()) {
         if (entry.status === 'active') {
           const id = sessionOf(entry)
           if (id !== undefined) blocked.add(id)
         }
         const receipt = entry.lastDelivery
-        const deliveredTo = receipt?.targetSessionId
         if (entry.executionActive === true) {
-          const id = deliveredTo ?? sessionOf(entry)
+          const id = receipt?.targetSessionId ?? sessionOf(entry)
           if (id !== undefined) blocked.add(id)
         }
-        if (deliveredTo !== undefined) {
-          const deliveredAt = Date.parse(receipt.deliveredAt)
-          if (deliveredAt > (lastDeliveryAt.get(deliveredTo) ?? 0)) lastDeliveryAt.set(deliveredTo, deliveredAt)
-        }
+        if (receipt === undefined) continue
+        recordDelivery(receipt)
+        if (typeof schedule.history !== 'function') continue
+        let before
+        do {
+          const page = await schedule.history({ id: entry.id, limit: 100, ...(before === undefined ? {} : { before }) })
+          if (page.code !== undefined) break
+          for (const delivery of page.records) recordDelivery(delivery)
+          before = page.nextBefore
+        } while (before !== undefined)
       }
     }
     return { blocked, lastDeliveryAt }
