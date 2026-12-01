@@ -924,8 +924,8 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(sharedAgent.followups[0].msg.source.coordWorkId, w1.workId)
     assert.equal(rt.coordDb.getWork(w2.workId).status, 'queued')
 
-    // Stop w2 so steps 3 & 4 isolate w1's slow-job yield and parent wakeup cleanly.
-    rt.coordDb.stopWork(w2.workId, { reason: 'test_cleanup' })
+    // Stop w2 silently so steps 3 & 4 isolate w1's slow-job yield and parent wakeup cleanly.
+    rt.coordDb.stopWork(w2.workId, { reason: 'test_cleanup', notifyParents: false })
 
     // 3. `turn/ended` while `runningJobs(sessionId)` is non-empty -> yields to `waiting`, does NOT prematurely settle `done`!
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-shared', turn: 1, reasonKind: 'completed', text: 'Waiting on slow job' })

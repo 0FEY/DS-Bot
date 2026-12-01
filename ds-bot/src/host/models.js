@@ -795,10 +795,19 @@ export function install(rt) {
       const defaults = ctx.get?.('agentDefaultModel')
       const before = defaults?.currentSelection?.()
       selectedSessions.add(sessionId)
-      const select = () => ctx.sessionController.selectModel({
-        sessionId, provider, model,
-        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
-      })
+      const select = async () => {
+        try {
+          return await ctx.sessionController.selectModel({
+            sessionId, provider, model,
+            ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+          })
+        } catch (error) {
+          if (rt.isCorruptSessionError?.(error)) {
+            throw await rt.decorateCorruptSessionError(sessionId, error)
+          }
+          throw error
+        }
+      }
       // DSH validates the model and level again inside selectModel.
       const result = await withSessionModelScope(provider, model, modelScope, select)
       const saved = result?.selected ?? route
