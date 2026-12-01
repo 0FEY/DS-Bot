@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -573,3 +573,133 @@ test('#2761: restart reconciles historical empty-shell running bot-handoff task 
   assert.equal(legacy.status, 'interrupted')
 })
 
+test('#2761: external abandonWork and cancelWorkByUser on undelivered waiting_work handoff task settle task stopped immediately without double reply', async (t) => {
+  const rig = await createRig(t, {
+    deliveryStatusImpl: async ({ sessionId }) => {
+      if (sessionId.startsWith('task-ses-')) {
+        throw Object.assign(new Error('unreadable session log'), { code: 'EIO' })
+      }
+      return { status: 'not_found', consumed: false, toolCalls: 0, interruptedTools: [] }
+    },
+  })
+  await rig.makeWriterBusy()
+
+  const origCreate = rig.ctx.sessionController.create
+  rig.ctx.sessionController.create = async (opts) => {
+    const res = await origCreate(opts)
+    rig.agents.get(res.sessionId).onFollowup = () => {
+      throw Object.assign(new Error('followup EIO'), { code: 'EIO' })
+    }
+    return res
+  }
+
+  // 1) Undelivered needs_verification task externally abandoned via rt.abandonWork(workId).
+  await rig.delegate({ to: 'Writer', goal: 'Abandon undelivered paused work', when: 'now' })
+  const task1 = rig.rt.botOf('b').tasks.at(-1)
+  assert.equal(rig.rt.coordDb.getWork(task1.exchangeId).status, 'needs_verification')
+  assert.equal(task1.status, 'waiting_work')
+  assert.equal(task1.pendingInitialDispatch, true)
+
+  assert.equal(rig.rt.abandonWork(task1.exchangeId, 'user'), true)
+  assert.equal(task1.status, 'stopped', 'abandonWork must settle undelivered waiting_work task in memory immediately')
+  assert.equal(task1.pendingInitialDispatch, undefined)
+
+  await settle(
+    () => rig.taskEvents.some(e => e.type === 'task.stopped' && e.taskId === task1.id),
+    2000,
+    'task.stopped event emitted and state saved',
+  )
+  const persisted1 = JSON.parse(readFileSync(join(rig.home, 'state.json'), 'utf8'))
+  const savedTask1 = persisted1.bots.b.tasks.find(item => item.id === task1.id)
+  assert.equal(savedTask1.status, 'stopped', 'state.json must persist stopped status without waiting for restart')
+  assert.equal(savedTask1.pendingInitialDispatch, undefined)
+
+  await settle(() => rig.agents.get('dm-a').calls.length >= 1, 2000, 'caller receives single coordDb abandonment result')
+  await realDelay(50)
+  assert.equal(rig.agents.get('dm-a').calls.length, 1, 'must not double-send reply to caller')
+  const firstReply = rig.agents.get('dm-a').calls[0][1]
+  await rig.emit('dm-a', 'turn/start', { turn: 1 })
+  await rig.emit('dm-a', 'user/message', { content: firstReply.content, source: firstReply.source })
+  await rig.emit('dm-a', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  // 2) Undelivered needs_verification task cancelled from paused card via rt.cancelWorkByUser(workId).
+  await rig.delegate({ to: 'Writer', goal: 'Cancel undelivered paused card work', when: 'now' })
+  const task2 = rig.rt.botOf('b').tasks.at(-1)
+  assert.equal(rig.rt.coordDb.getWork(task2.exchangeId).status, 'needs_verification')
+  assert.equal(task2.status, 'waiting_work')
+  assert.equal(task2.pendingInitialDispatch, true)
+
+  const callsBeforeCancel = rig.agents.get('dm-a').calls.length
+  assert.equal(await rig.rt.cancelWorkByUser(task2.exchangeId, 'Cancelled from paused card.'), true)
+  assert.equal(task2.status, 'stopped', 'cancelWorkByUser must settle undelivered waiting_work task immediately')
+  assert.equal(task2.pendingInitialDispatch, undefined)
+
+  await settle(
+    () => rig.taskEvents.some(e => e.type === 'task.stopped' && e.taskId === task2.id),
+    2000,
+    'task.stopped event emitted for cancelWorkByUser',
+  )
+  const persisted2 = JSON.parse(readFileSync(join(rig.home, 'state.json'), 'utf8'))
+  const savedTask2 = persisted2.bots.b.tasks.find(item => item.id === task2.id)
+  assert.equal(savedTask2.status, 'stopped')
+  assert.equal(savedTask2.pendingInitialDispatch, undefined)
+
+  await settle(() => rig.agents.get('dm-a').calls.length >= callsBeforeCancel + 1, 2000, 'caller receives single coordDb cancel result')
+  await realDelay(50)
+  assert.equal(rig.agents.get('dm-a').calls.length, callsBeforeCancel + 1, 'cancelWorkByUser must not double-send reply to caller')
+})
+
+test('#2761: external failed settlement of queued pendingInitialDispatch work settles waiting_work handoff task failed immediately', async (t) => {
+  const rig = await createRig(t)
+  await rig.makeWriterBusy()
+
+  // Tester holds the shared workspace write lock so Writer's spawned background task stays queued.
+  await rig.delegate({ to: 'Tester', goal: 'Hold workspace write lock', when: 'now' })
+  assert.equal(rig.agents.get('dm-c').calls.length, 1)
+
+  await rig.delegate({ to: 'Writer', goal: 'Queued behind lock before quota failure', when: 'now' })
+  const task = rig.rt.botOf('b').tasks.at(-1)
+  const work = rig.rt.coordDb.getWork(task.exchangeId)
+  assert.equal(work.status, 'queued')
+  assert.equal(task.status, 'waiting_work')
+  assert.equal(task.pendingInitialDispatch, true)
+
+  // External BLOCKING_CODES batch failure settles the queued work in coordDb and emits onWorkSettled.
+  const failure = { code: 'QUOTA', message: 'Account quota exhausted' }
+  const qRes = rig.rt.coordDb.settleWork({
+    workId: work.workId,
+    outcome: 'failed',
+    force: true,
+    error: failure,
+    resultMeta: {
+      role: 'reply',
+      replyTo: work.workId,
+      workRef: work.workRef,
+      senderName: 'Writer',
+      renderedText: '[Work failed · Writer]\nWriter could not complete this work (QUOTA: Account quota exhausted).',
+      source: { replyTo: work.workId, workRef: work.workRef, senderName: 'Writer' },
+    },
+  })
+  assert.equal(qRes.settled, true)
+  rig.rt.emitWorkSettled({ outcome: 'failed', ...qRes })
+  void rig.rt.kickScheduler()
+
+  assert.equal(task.status, 'failed', 'external failed work settlement must immediately fail undelivered waiting_work task')
+  assert.equal(task.error, 'Account quota exhausted')
+  assert.equal(task.pendingInitialDispatch, undefined)
+
+  await settle(
+    () => rig.taskEvents.some(e => e.type === 'task.failed' && e.taskId === task.id),
+    2000,
+    'task.failed event emitted and state saved',
+  )
+  const persisted = JSON.parse(readFileSync(join(rig.home, 'state.json'), 'utf8'))
+  const savedTask = persisted.bots.b.tasks.find(item => item.id === task.id)
+  assert.equal(savedTask.status, 'failed', 'state.json must persist failed status without waiting for restart')
+  assert.equal(savedTask.error, 'Account quota exhausted')
+  assert.equal(savedTask.pendingInitialDispatch, undefined)
+
+  await settle(() => rig.agents.get('dm-a').calls.length >= 1, 2000, 'caller receives single coordDb failed result')
+  await realDelay(50)
+  assert.equal(rig.agents.get('dm-a').calls.length, 1, 'must not double-send failure reply to caller')
+})

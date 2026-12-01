@@ -936,6 +936,7 @@ export function install(rt) {
     let settled = false
     try {
       const now = Date.now()
+      delete task.pendingInitialDispatch
       task.status = outcome
       task.updatedAt = now
       task.endedAt = now
@@ -1733,9 +1734,52 @@ export function install(rt) {
       emitTaskEvent('task.resumed', bot, task, { approvalId: data.id, outcome: data.outcome })
     }
   })
+  const offWorkSettled = rt.onWorkSettled?.(({ work, outcome, error } = {}) => {
+    if (disposed || rt.readOnly?.() !== undefined) return
+    const workId = work?.workId
+    if (typeof workId !== 'string' || workId === '' || (outcome !== 'failed' && outcome !== 'stopped')) return
+    const settledOutcome = outcome === 'failed' ? 'failed' : 'stopped'
+    const rawError = error ?? work.error
+    const errMsg = typeof rawError === 'string'
+      ? rawError
+      : (rawError?.message ?? rawError?.code ?? (settledOutcome === 'failed' ? 'Work failed' : 'Work stopped'))
+    const candidateBots = work.botId && rt.botOf(work.botId) !== undefined
+      ? [rt.botOf(work.botId)]
+      : Object.values(state.bots ?? {})
+    for (const bot of candidateBots) {
+      if (bot === undefined) continue
+      for (const task of tasksOf(bot)) {
+        if (!isActiveTask(task) || settling.has(task.id) || task.origin !== 'bot-handoff') continue
+        if (taskWorkIdOf(task) !== workId && task.exchangeId !== workId) continue
+        const sid = task.sessionId
+        const agent = ctx.get?.('agents')?.get?.(sid)
+        const hasLiveTurn = rt.live.get(sid)?.turn !== undefined
+          || agent?.status === 'running'
+          || state.switching?.[sid] !== undefined
+          || rt.isSwitchingPart?.(sid) === true
+          || (rt.runningJobs?.(sid)?.length ?? 0) > 0
+        if (hasLiveTurn) continue
+        if (task.pendingInitialDispatch !== true && !(task.status === 'waiting_work' && !hasOpenOutgoingWorks(bot, task))) continue
+        rt.cancelApprovals?.(sid)
+        if (agent?.inbox?.remove !== undefined) {
+          for (const msg of [...(agent.inbox.nextStep ?? []), ...(agent.inbox.nextTurn ?? [])]) {
+            if (msg?.source?.coordWorkId === workId || msg?.source?.exchangeId === workId) {
+              agent.inbox.remove(msg.id)
+            }
+          }
+        }
+        void settleTask(bot, task, settledOutcome, {
+          error: errMsg,
+          notifyForeground: false,
+          settleWork: false,
+        }).catch(err => rt.warn?.('ds-bot: settling task %s on external work settlement failed: %s', task.id, err?.message ?? err))
+      }
+    }
+  })
   ctx.effect?.(() => () => {
     disposed = true
     offApproval?.()
+    offWorkSettled?.()
     if (reconcileRetryTimer !== undefined) {
       clearTimeout(reconcileRetryTimer)
       reconcileRetryTimer = undefined

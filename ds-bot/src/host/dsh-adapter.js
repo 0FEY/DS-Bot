@@ -1678,7 +1678,13 @@ export function install(rt) {
       if (existing) {
         sessionId ??= rt.resolveLogicalSession?.(existing.logicalAddress) ?? existing.sessionId
         settledResult = coordDb.stopWork(workId, { reason, by, cascadeChildren })
-        if (settledResult.settled) emitWorkSettled({ outcome: 'stopped', ...settledResult })
+        if (settledResult.settled) {
+          emitWorkSettled({ outcome: 'stopped', ...settledResult })
+          for (const childId of settledResult.stoppedChildren ?? []) {
+            const childWork = coordDb.getWork(childId)
+            if (childWork) emitWorkSettled({ outcome: 'stopped', settled: true, work: childWork, settledCalls: [], error: childWork.error })
+          }
+        }
       }
     }
 

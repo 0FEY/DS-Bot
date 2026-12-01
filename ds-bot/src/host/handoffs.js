@@ -1326,6 +1326,13 @@ export function install(rt) {
       },
     })
     whole.delete(work.workId)
+    if (res.settled) {
+      rt.emitWorkSettled?.({ outcome: 'stopped', ...res, summary: cleanReason, error: res.work?.error, suppressPairReply: true })
+      for (const childId of res.stoppedChildren ?? []) {
+        const childWork = rt.coordDb.getWork(childId)
+        if (childWork) rt.emitWorkSettled?.({ outcome: 'stopped', settled: true, work: childWork, settledCalls: [], error: childWork.error, suppressPairReply: true })
+      }
+    }
     if (res.wokenParents?.length > 0 || res.wokenAskers?.length > 0) {
       void rt.kickScheduler?.().catch(() => {})
     }
@@ -1509,6 +1516,9 @@ export function install(rt) {
       },
       error: { code: 'work/abandoned', message: reason, abandoned: true },
     })
+    if (res.settled) {
+      rt.emitWorkSettled?.({ outcome: 'stopped', ...res, summary, error: res.work?.error, suppressPairReply: true })
+    }
     void rt.abortWorkExecution?.(work.workId, { reason: `abandoned:${reason}`, by: reason }).catch(() => {})
     const woke = res.wokenParents?.length > 0 || res.wokenAskers?.length > 0
     if (woke) {
@@ -2056,12 +2066,13 @@ export function install(rt) {
     try { rt.coordDb.updateApiMeta?.(work.workId, { name: label.trim() }) } catch {}
   }
 
-  const offWorkSettled = rt.onWorkSettled?.(({ work, outcome, settledCalls, summary, error } = {}) => {
+  const offWorkSettled = rt.onWorkSettled?.(({ work, outcome, settledCalls, summary, error, suppressPairReply } = {}) => {
     if (work) {
       const name = keptName(work.resultRef)
       if (name !== undefined) uncommittedStartupResults.delete(name)
       void pruneOrphanResultFiles().catch(() => {})
     }
+    if (suppressPairReply === true || error?.abandoned === true || work?.error?.abandoned === true) return
     if (!work || !Array.isArray(settledCalls) || settledCalls.length === 0) return
     const replyText = summary
       || work.resultSummary
