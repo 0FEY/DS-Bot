@@ -961,7 +961,7 @@ describe('dsh-adapter transient turn failure retry', () => {
     }
   })
 
-  it('D2-verified pre-commit failure on a foreground work yields fg:<bot> cleanly instead of stranding it running', async () => {
+  it('D2-verified transient pre-commit failure on a foreground work preserves the unread result batch and redelivers it on retry', async () => {
     const { agent, ctx, rt } = makeHarness()
     try {
       const { work: fg } = rt.coordDb.ensureForegroundWork({ botId: 'botB', sessionId: 'sess-child' })
@@ -997,8 +997,126 @@ describe('dsh-adapter transient turn failure retry', () => {
         hadUserMessage: false,
       })
 
-      await waitUntil(() => rt.coordDb.getWork(fg.workId).status === 'idle')
+      // Unconsumed batch must stay unread and be redelivered once the transient retry timer fires.
+      await waitUntil(() => agent.followups.length === 2)
+      assert.match(agent.followups[1].msg.content[0].text, /Child completed/, 'original result batch must be redelivered, never acked on pre-commit failure')
+      assert.equal(rt.coordDb.listInbox(fg.workId, { unreadOnly: true }).length, 1, 'result row must remain unread until committed')
+
+      // Once the retry commits user/message and finishes, the batch is acked and fg:<bot> yields cleanly to idle.
+      completeSentTurn(rt, 'sess-child', 2, agent.followups[1], 'Reported to user')
       assert.equal(rt.coordDb.getWork(fg.workId).status, 'idle')
+      assert.equal(rt.coordDb.listInbox(fg.workId, { unreadOnly: true }).length, 0)
+    } finally {
+      ctx.dispose()
+    }
+  })
+
+  it('D2-verified non-transient pre-commit failure on foreground work keeps batch unread and redeliverable on resume (even with an open sibling wait)', async () => {
+    const { agent, ctx, rt } = makeHarness()
+    try {
+      const { work: fg } = rt.coordDb.ensureForegroundWork({ botId: 'botB', sessionId: 'sess-child' })
+      // Open an unrelated required sibling wait on fg:botB AND a second child that finishes,
+      // exercising the real production `settleWork` -> foreground result batch path.
+      rt.coordDb.createWork({
+        workId: 'w-sibling-open',
+        botId: 'botA',
+        kind: 'task',
+        parentWorkId: fg.workId,
+        logicalAddress: 'work:w-sibling-open',
+        status: 'waiting',
+      })
+      rt.coordDb.createCall({
+        callId: 'c_sibling_open',
+        parentWorkId: fg.workId,
+        childWorkId: 'w-sibling-open',
+        callerBotId: 'botB',
+        calleeBotId: 'botA',
+        returnAddress: fg.logicalAddress,
+      })
+      rt.coordDb.createWork({
+        workId: 'w-sibling-done',
+        botId: 'botA',
+        kind: 'task',
+        parentWorkId: fg.workId,
+        logicalAddress: 'work:w-sibling-done',
+        status: 'running',
+      })
+      rt.coordDb.createCall({
+        callId: 'c_sibling_done',
+        parentWorkId: fg.workId,
+        childWorkId: 'w-sibling-done',
+        callerBotId: 'botB',
+        calleeBotId: 'botA',
+        returnAddress: fg.logicalAddress,
+        initialMessage: { bodyPreview: 'Finish quickly' },
+      })
+      rt.coordDb.settleWork({
+        workId: 'w-sibling-done',
+        outcome: 'done',
+        force: true,
+        summary: 'Child completed',
+        resultMeta: { role: 'reply', text: 'Child completed' },
+      })
+      await rt.kickScheduler({ workId: fg.workId })
+      assert.equal(agent.followups.length, 1)
+      assert.equal(rt.coordDb.getWork(fg.workId).status, 'running')
+      const sent = agent.followups[0]
+
+      // Simulate D2 returning `status: 'claimed', consumed: false` for the failed turn.
+      ctx.sessionController.deliveryStatus = async () => ({
+        status: 'claimed',
+        consumed: false,
+        turn: 1,
+        idempotencyKey: sent.opts.idempotencyKey,
+      })
+
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 1 })
+      rt.notifyTurnLifecycle({
+        type: 'turn/failed',
+        sessionId: 'sess-child',
+        turn: 1,
+        reasonKind: 'error',
+        failure: { code: 'BAD_REQUEST', status: 400, message: 'bad request before commit' },
+        text: '',
+        hadUserMessage: false,
+      })
+
+      await waitUntil(() => rt.coordDb.getWork(fg.workId).status === 'needs_verification')
+      const held = rt.coordDb.getWork(fg.workId)
+      assert.equal(held.status, 'needs_verification')
+      assert.equal(held.pauseReason, 'pre_commit_delivery_failed')
+      assert.equal(held.pauseDetail?.inputCommitted, false)
+      assert.equal(held.lastConsumedSeq, 0, 'uncommitted foreground failure must not advance lastConsumedSeq')
+      const unread = rt.coordDb.listInbox(fg.workId, { unreadOnly: true })
+      assert.equal(unread.length, 1, 'unconsumed result batch must remain unread in inbox')
+      assert.equal(unread[0].bodyPreview, 'Child completed')
+
+      // Must not tight-loop on a permanent failure.
+      await new Promise(resolve => setTimeout(resolve, 25))
+      assert.equal(agent.followups.length, 1)
+
+      // Resuming fg:<bot> queues and redelivers the original unread batch even with an open sibling wait.
+      const resumed = rt.coordDb.resumeWork(fg.workId, { resumeChain: false, reason: 'user_resume' })
+      assert.equal(resumed.resumed, true)
+      assert.ok(resumed.queuedWorkIds.includes(fg.workId))
+      await rt.kickScheduler({ workId: fg.workId })
+      assert.equal(agent.followups.length, 2)
+      assert.match(agent.followups[1].msg.content[0].text, /Child completed/)
+
+      // Committed foreground failure still acks the consumed batch and yields cleanly (to waiting because sibling wait is open).
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 2 })
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-child', turn: 2, source: agent.followups[1].msg.source })
+      rt.notifyTurnLifecycle({
+        type: 'turn/failed',
+        sessionId: 'sess-child',
+        turn: 2,
+        reasonKind: 'error',
+        failure: { code: 'BAD_REQUEST', status: 400, message: 'committed error' },
+        text: '',
+        hadUserMessage: true,
+      })
+      assert.equal(rt.coordDb.listInbox(fg.workId, { unreadOnly: true }).length, 0)
+      assert.equal(rt.coordDb.getWork(fg.workId).status, 'waiting')
     } finally {
       ctx.dispose()
     }
@@ -1587,6 +1705,230 @@ describe('dsh-adapter cross-module production regressions', () => {
       assert.equal(paused.status, 'needs_verification', 'local CLI tool activity must block blind transient retry')
       assert.equal(paused.pauseReason, 'transient_failure_after_tool_execution')
       assert.equal(paused.pauseDetail.toolCalls, 1)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it('cancelling a needs_verification delegation via cancelWorkByUser settles its waiting_work background task cleanly without double-emitting', async () => {
+    const { rt, agentMap, emitSessionEvent, cleanup } = await makeFullProductionRuntime({ backoffMs: 25 })
+    try {
+      const botA = rt.botOf('a')
+      const botB = rt.botOf('b')
+      const settledByWorkId = new Map()
+      const off = rt.onWorkSettled?.((ev) => {
+        const id = ev?.work?.workId
+        if (!id) return
+        settledByWorkId.set(id, (settledByWorkId.get(id) ?? 0) + 1)
+      })
+
+      const exchangeId = 'ex-cancel-verify-task'
+      const { work } = rt.openCall({
+        workId: exchangeId,
+        parentWorkId: rt.coordDb.ensureForegroundWork({ botId: 'a', sessionId: 'dm-a' }).work.workId,
+        callerBotId: botA.id,
+        calleeBotId: botB.id,
+        returnAddr: 'fg:a',
+        title: 'Run mutating tool then hold',
+        initialMessage: {
+          dedupKey: `call:${exchangeId}:request`,
+          senderAddress: 'fg:a',
+          senderBotId: botA.id,
+          bodyPreview: 'Run mutating tool then hold',
+          wake: false,
+          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Run mutating tool then hold', exchangeId },
+        },
+      })
+      const spawned = await rt.spawnBotHandoffTask(botB, 'dm-b', {
+        fromBot: botA,
+        text: 'Run mutating tool then hold',
+        exchangeId,
+        reuseWork: true,
+        deliver: false,
+      })
+      rt.coordDb.requeueInterruptedWork(work.workId, { reason: 'bot_handoff_bound' })
+      await rt.kickScheduler({ botId: 'b', workId: work.workId })
+      const taskAgent = agentMap.get(spawned.sessionId)
+      const sent = taskAgent.followups[0].msg
+
+      emitSessionEvent(spawned.sessionId, { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent(spawned.sessionId, { type: 'user/message', data: { source: sent.source, content: sent.content } })
+      emitSessionEvent(spawned.sessionId, { type: 'tool/call', data: { callId: 'c1', name: 'bash' } })
+      emitSessionEvent(spawned.sessionId, { type: 'tool/result', data: { callId: 'c1', message: { content: 'ok' } } })
+      emitSessionEvent(spawned.sessionId, {
+        type: 'turn/end',
+        data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'post-tool 503' } } },
+      })
+
+      await waitUntil(() => rt.coordDb.getWork(work.workId).status === 'needs_verification'
+        && rt.taskById(spawned.id)?.task.status === 'waiting_work', 2000)
+
+      // Cancel via the user-facing production entry point (`tools.js` cancelWorkByUser -> handoffs.cancelWork -> abortWorkExecution).
+      const cancelled = await rt.cancelWorkByUser(work.workId, 'Cancelled from work panel')
+      assert.equal(cancelled, true)
+
+      await waitUntil(() => rt.taskById(spawned.id)?.task.status === 'stopped', 2000)
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'stopped')
+      const settledTask = rt.taskById(spawned.id)?.task
+      assert.equal(settledTask.status, 'stopped')
+      assert.equal(settledTask.error, 'Cancelled from work panel')
+      assert.equal(settledByWorkId.get(work.workId), 1, 'work settlement must fire exactly once even when cancelWork precedes abortWorkExecution')
+      off?.()
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it('cancelling a parent delegation with cascadeChildren settles cascaded needs_verification and queued child background tasks without double-emitting', async () => {
+    const { rt, agentMap, makeProdAgent, emitSessionEvent, cleanup } = await makeFullProductionRuntime({ backoffMs: 25 })
+    try {
+      const botA = rt.botOf('a')
+      const botB = rt.botOf('b')
+      // Add a third Bot `c` so the call chain `a -> b -> c` is acyclic.
+      makeProdAgent('dm-c')
+      rt.state.bots.c = { id: 'c', name: 'Worker', role: 'Specialist', sessionId: 'dm-c', createdAt: 3 }
+      rt.chatOwners.set('dm-c', 'c')
+      await rt.save()
+      const botC = rt.botOf('c')
+      const settledEvents = []
+      const off = rt.onWorkSettled?.(ev => settledEvents.push(ev))
+
+      // Parent delegation on Bot B (held in waiting_work because it has open children).
+      const parentEx = 'ex-cascade-parent'
+      const { work: parentWork } = rt.openCall({
+        workId: parentEx,
+        parentWorkId: rt.coordDb.ensureForegroundWork({ botId: 'a', sessionId: 'dm-a' }).work.workId,
+        callerBotId: botA.id,
+        calleeBotId: botB.id,
+        returnAddr: 'fg:a',
+        title: 'Parent orchestration',
+        initialMessage: {
+          dedupKey: `call:${parentEx}:request`,
+          senderAddress: 'fg:a',
+          senderBotId: botA.id,
+          bodyPreview: 'Parent orchestration',
+          wake: false,
+          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Parent orchestration', exchangeId: parentEx },
+        },
+      })
+      const parentTask = await rt.spawnBotHandoffTask(botB, 'dm-b', {
+        fromBot: botA,
+        text: 'Parent orchestration',
+        exchangeId: parentEx,
+        reuseWork: true,
+        deliver: false,
+      })
+      rt.coordDb.requeueInterruptedWork(parentWork.workId, { reason: 'bot_handoff_bound' })
+      await rt.kickScheduler({ botId: 'b', workId: parentWork.workId })
+      const parentAgent = agentMap.get(parentTask.sessionId)
+      const parentSent = parentAgent.followups[0].msg
+
+      // Child 1 on Bot C: post-tool 503 -> `needs_verification`, task in `waiting_work`.
+      const child1Ex = 'ex-cascade-child-verify'
+      const { work: child1Work } = rt.openCall({
+        workId: child1Ex,
+        parentWorkId: parentWork.workId,
+        callerBotId: botB.id,
+        calleeBotId: botC.id,
+        returnAddr: parentWork.logicalAddress,
+        title: 'Child needing verification',
+        initialMessage: {
+          dedupKey: `call:${child1Ex}:request`,
+          senderAddress: parentWork.logicalAddress,
+          senderBotId: botB.id,
+          bodyPreview: 'Child needing verification',
+          wake: false,
+          payload: { role: 'request', fromId: 'b', toId: 'c', text: 'Child needing verification', exchangeId: child1Ex },
+        },
+      })
+      const child1Task = await rt.spawnBotHandoffTask(botC, 'dm-c', {
+        fromBot: botB,
+        text: 'Child needing verification',
+        exchangeId: child1Ex,
+        reuseWork: true,
+        deliver: false,
+      })
+
+      // Child 2 on Bot C: still queued (never started a turn; task stays `running` with no live turn).
+      const child2Ex = 'ex-cascade-child-queued'
+      const { work: child2Work } = rt.openCall({
+        workId: child2Ex,
+        parentWorkId: parentWork.workId,
+        callerBotId: botB.id,
+        calleeBotId: botC.id,
+        returnAddr: parentWork.logicalAddress,
+        title: 'Child still queued',
+        initialMessage: {
+          dedupKey: `call:${child2Ex}:request`,
+          senderAddress: parentWork.logicalAddress,
+          senderBotId: botB.id,
+          bodyPreview: 'Child still queued',
+          wake: false,
+          payload: { role: 'request', fromId: 'b', toId: 'c', text: 'Child still queued', exchangeId: child2Ex },
+        },
+      })
+      const child2Task = await rt.spawnBotHandoffTask(botC, 'dm-c', {
+        fromBot: botB,
+        text: 'Child still queued',
+        exchangeId: child2Ex,
+        reuseWork: true,
+        deliver: false,
+      })
+
+      // Parent turn finishes cleanly while waiting on its children -> `waiting` + task `waiting_work`.
+      emitSessionEvent(parentTask.sessionId, { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent(parentTask.sessionId, { type: 'user/message', data: { source: parentSent.source, content: parentSent.content } })
+      emitSessionEvent(parentTask.sessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+
+      // Now dispatch Child 1 and have it hit post-tool 503 -> `needs_verification` + task `waiting_work`.
+      rt.coordDb.requeueInterruptedWork(child1Work.workId, { reason: 'bot_handoff_bound' })
+      await rt.kickScheduler({ botId: 'c', workId: child1Work.workId })
+      const child1Agent = agentMap.get(child1Task.sessionId)
+      const child1Sent = child1Agent.followups[0].msg
+      emitSessionEvent(child1Task.sessionId, { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent(child1Task.sessionId, { type: 'user/message', data: { source: child1Sent.source, content: child1Sent.content } })
+      emitSessionEvent(child1Task.sessionId, { type: 'tool/call', data: { callId: 'c_child1', name: 'bash' } })
+      emitSessionEvent(child1Task.sessionId, { type: 'tool/result', data: { callId: 'c_child1', message: { content: 'done' } } })
+      emitSessionEvent(child1Task.sessionId, {
+        type: 'turn/end',
+        data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'child post-tool 503' } } },
+      })
+
+      await waitUntil(() => rt.coordDb.getWork(parentWork.workId).status === 'waiting'
+        && rt.taskById(parentTask.id)?.task.status === 'waiting_work'
+        && rt.coordDb.getWork(child1Work.workId).status === 'needs_verification'
+        && rt.taskById(child1Task.id)?.task.status === 'waiting_work', 2000)
+
+      // Transaction rollback must NOT emit phantom work settlements.
+      const beforeRollbackCount = settledEvents.length
+      assert.throws(() => {
+        rt.coordDb.transaction(() => {
+          rt.coordDb.stopWork(child2Work.workId, { reason: 'should rollback' })
+          throw new Error('rollback_sentinel')
+        })
+      }, /rollback_sentinel/)
+      assert.equal(settledEvents.length, beforeRollbackCount, 'rolled-back settleWork must never emit onWorkSettled')
+      assert.notEqual(rt.coordDb.getWork(child2Work.workId).status, 'stopped')
+
+      // Cancel parent via `cancelWorkByUser` (cascades to both children).
+      const cancelled = await rt.cancelWorkByUser(parentWork.workId, 'Cascade cancel by user')
+      assert.equal(cancelled, true)
+
+      await waitUntil(() => rt.taskById(parentTask.id)?.task.status === 'stopped'
+        && rt.taskById(child1Task.id)?.task.status === 'stopped'
+        && rt.taskById(child2Task.id)?.task.status === 'stopped', 2000)
+
+      for (const workId of [parentWork.workId, child1Work.workId, child2Work.workId]) {
+        assert.equal(rt.coordDb.getWork(workId).status, 'stopped', `${workId} must be stopped in coordDb`)
+        const count = settledEvents.filter(ev => ev?.work?.workId === workId).length
+        assert.equal(count, 1, `${workId} must emit onWorkSettled exactly once`)
+      }
+      for (const taskId of [parentTask.id, child1Task.id, child2Task.id]) {
+        const task = rt.taskById(taskId)?.task
+        assert.equal(task.status, 'stopped', `task ${taskId} must settle to stopped`)
+        assert.equal(task.error, 'Cascade cancel by user', `task ${taskId} must preserve cancellation reason`)
+      }
+      off?.()
     } finally {
       await cleanup()
     }

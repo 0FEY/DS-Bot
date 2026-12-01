@@ -4791,14 +4791,18 @@ export function install(rt) {
       }
       if (matched !== undefined) break
     }
-    if (matched === undefined || matched.task.status !== 'waiting_work') return
+    if (matched === undefined) return
+    const canSync = matched.task.status === 'waiting_work'
+      || (outcome === 'stopped' && rt.live.get(matched.task.sessionId)?.turn === undefined)
+    if (!canSync) return
     const { bot, task } = matched
     queueMicrotask(() => {
-      if (!isActiveTask(task) || settling.has(task.id) || task.status !== 'waiting_work') return
+      if (!isActiveTask(task) || settling.has(task.id)) return
+      if (task.status !== 'waiting_work' && outcome !== 'stopped') return
       if (rt.live.get(task.sessionId)?.turn !== undefined) return
       const taskOutcome = outcome === 'done' ? 'completed' : outcome === 'failed' ? 'failed' : 'stopped'
       void settleTask(bot, task, taskOutcome, {
-        text: summary ?? work.resultSummary ?? '',
+        text: taskOutcome === 'stopped' ? '' : (summary ?? work.resultSummary ?? ''),
         error: error?.message ?? work.error?.message,
         notifyForeground: task.origin !== 'bot-handoff',
         settleWork: false,
