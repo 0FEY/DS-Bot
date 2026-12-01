@@ -1,7 +1,7 @@
 // Generated from src/shared/release-notes.json and ../CHANGELOG.md by `npm run build` (scripts/build-client.mjs). Do not edit by hand.
 export const RELEASE_NOTES = [
   {
-    "version": "0.4.4",
+    "version": "0.4.5",
     "date": "2026-12-01",
     "notes": {
       "zh": {

@@ -74268,7 +74268,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
 // src/shared/release-notes-generated.js
 var RELEASE_NOTES = [
   {
-    "version": "0.4.4",
+    "version": "0.4.5",
     "date": "2026-12-01",
     "notes": {
       "zh": {
