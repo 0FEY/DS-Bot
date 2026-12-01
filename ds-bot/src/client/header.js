@@ -10,6 +10,7 @@ import { GoalIsland, goalView } from './goal.js'
 import { ApprovalIslandPod, roomApprovals } from './member-status.js'
 import { Modal } from './dsh-primitives.js'
 import { OverlayBoundary } from './overlay-boundary.js'
+import { PopupRoot } from './overlay-hooks.js'
 import { EarlierUserAttachments } from './user-message.js'
 import { viewBottom } from './motion.js'
 import { t } from './i18n.js'
@@ -51,6 +52,7 @@ function MemoryNotice({ shown }) {
 
 function CleanPartHistory({ sessionId, roster, actions, useUi }) {
   const [open, setOpen] = useState(false)
+  const popupRoot = useRef(null)
   const close = () => setOpen(false)
   const label = t('Earlier messages')
   return h(Fragment, null,
@@ -60,11 +62,13 @@ function CleanPartHistory({ sessionId, roster, actions, useUi }) {
     }, label),
     h(OverlayBoundary, { name: 'earlier messages', reset: open, onDismiss: close, actions },
       h(Modal, { open, title: label, onClose: close, className: 'bt-clean-history' },
-        h('div', { className: 'bt-dialog-log' },
-          h(EarlierParts, {
-            sessionId, roster, actions, useUi,
-            renderUserAttachments: row => h(EarlierUserAttachments, { row, sessionId }),
-          })))))
+        h(PopupRoot.Provider, { value: popupRoot },
+          h('div', { className: 'bt-dialog-log' },
+            h(EarlierParts, {
+              sessionId, roster, actions, useUi,
+              renderUserAttachments: row => h(EarlierUserAttachments, { row, sessionId }),
+            })),
+          h('div', { ref: popupRoot })))))
 }
 
 function followsCleanPart(owner, parts, sessionId) {

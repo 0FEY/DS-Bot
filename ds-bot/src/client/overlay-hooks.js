@@ -1,5 +1,11 @@
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useRef } from 'react'
 import { ownedPopups } from './popup-ownership.js'
+
+export const PopupRoot = createContext(null)
+
+export function usePopupRoot() {
+  return useContext(PopupRoot)?.current ?? (typeof document === 'undefined' ? null : document.body)
+}
 
 const useSafeLayoutEffect = (typeof window !== 'undefined' && typeof document !== 'undefined' && typeof useLayoutEffect === 'function')
   ? useLayoutEffect

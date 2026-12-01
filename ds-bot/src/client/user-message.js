@@ -13,7 +13,7 @@ import { CheckIcon, CloseIcon, CopyIcon, EyeIcon, FileIcon, HideIcon, ImageIcon 
 import { dateLocale, t } from './i18n.js'
 import { lruGet, lruSet } from './memo.js'
 import { noHover } from './motion.js'
-import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
+import { ESCAPE_PRIORITY, useEscape, usePopupRoot } from './overlay-hooks.js'
 import { clockLabel, messageClock } from './text.js'
 import { messageAnchor } from './message-jump.js'
 import { useFold } from './fold.js'
@@ -205,6 +205,7 @@ function loadEarlierImage(sessionId, attachmentId, preview = true) {
 
 function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, onClose }) {
   const [fullSrc, setFullSrc] = useState(null)
+  const popupRoot = usePopupRoot()
   useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX })
   useEffect(() => {
     if (!open || !sessionId || !attachmentId) {
@@ -217,7 +218,7 @@ function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, 
     })
     return () => { alive = false }
   }, [open, sessionId, attachmentId])
-  if (!open || typeof document === 'undefined' || !document.body) return null
+  if (!open || !popupRoot) return null
   const shown = fullSrc || previewSrc
   return createPortal(h('div', {
     className: 'bt-lightbox',
@@ -235,7 +236,7 @@ function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, 
   }, h(CloseIcon)),
   h('figure', { className: 'bt-lightbox-fig' },
     h('img', { className: 'bt-lightbox-img', src: shown, alt }),
-    alt ? h('figcaption', { className: 'bt-lightbox-cap' }, alt) : null)), document.body)
+    alt ? h('figcaption', { className: 'bt-lightbox-cap' }, alt) : null)), popupRoot)
 }
 
 function EarlierUserImage({ sessionId, attachment }) {
