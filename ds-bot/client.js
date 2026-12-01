@@ -1697,6 +1697,7 @@ var init_zh = __esm({
       Cancelled: "已取消",
       // The group task board
       Tasks: "任务",
+      "Task board": "任务板",
       "In progress": "进行中",
       "Awaiting review": "待审",
       Blocked: "阻塞",
@@ -5023,6 +5024,7 @@ var init_ja = __esm({
       "Answering…": "回答中…",
       "Cancelled": "キャンセル済み",
       "Tasks": "タスク",
+      "Task board": "タスクボード",
       "In progress": "進行中",
       "Awaiting review": "レビュー待ち",
       "Blocked": "ブロック中",
@@ -8960,6 +8962,7 @@ var init_ko = __esm({
       "Answering…": "답변 중…",
       Cancelled: "취소됨",
       Tasks: "작업",
+      "Task board": "작업 보드",
       "In progress": "진행 중",
       "Awaiting review": "검토 대기",
       Blocked: "막힘",
@@ -12905,6 +12908,7 @@ var init_es = __esm({
       "Answering…": "Respondiendo…",
       Cancelled: "Cancelado",
       Tasks: "Tareas",
+      "Task board": "Tablero de tareas",
       "In progress": "En curso",
       "Awaiting review": "Pendiente de revisión",
       Blocked: "Bloqueada",
@@ -16813,6 +16817,7 @@ var init_fr = __esm({
       "Answering…": "Réponse en cours…",
       "Cancelled": "Annulé",
       "Tasks": "Tâches",
+      "Task board": "Tableau des tâches",
       "In progress": "En cours",
       "Awaiting review": "En attente de relecture",
       "Blocked": "Bloquée",
@@ -20750,6 +20755,7 @@ var init_de = __esm({
       "Answering…": "Antwortet…",
       Cancelled: "Abgebrochen",
       Tasks: "Aufgaben",
+      "Task board": "Aufgabenboard",
       "In progress": "In Arbeit",
       "Awaiting review": "Wartet auf Prüfung",
       Blocked: "Blockiert",
@@ -81637,7 +81643,7 @@ function TaskBoard({ room: room2, roster, actions }) {
     (0, import_react100.createElement)(
       "div",
       { className: "bt-tasks-head" },
-      (0, import_react100.createElement)("div", { className: "bt-section-title" }, t("Tasks")),
+      (0, import_react100.createElement)("div", { className: "bt-section-title" }, t("Task board")),
       open.length > 0 ? (0, import_react100.createElement)("span", { className: "bt-tasks-count" }, open.length) : null
     ),
     (0, import_react100.createElement)(
