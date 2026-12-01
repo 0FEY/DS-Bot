@@ -129,6 +129,9 @@ export function install(rt) {
   // Sessions currently undergoing non-archived idle unloading (so capabilities,
   // learning, and computer-use preserve per-session state while clearing on real dispose).
   const idleUnloading = new Set()
+  // Sessions currently in teardown (both idle unload and archived disposal), set
+  // synchronously before `releaseSession` so `syncScopedTools` never re-scopes them.
+  const tearingDown = new Set()
   // Deduplicates async disposal tasks queued for archived Sessions.
   const archivedDisposing = new Set()
   // Marks Sessions currently queried by `hasBlockingHostActivity` so `parts.js`'s
@@ -854,6 +857,7 @@ export function install(rt) {
     // `resolveAgent(sessionId)` awaits teardown completion instead of racing.
     owned.delete(sessionId)
     lastActiveAt.delete(sessionId)
+    tearingDown.add(sessionId)
     if (!archived) idleUnloading.add(sessionId)
     const disposePromise = (async () => {
       try {
@@ -877,6 +881,7 @@ export function install(rt) {
         }
         return false
       } finally {
+        tearingDown.delete(sessionId)
         if (!archived) idleUnloading.delete(sessionId)
         if (disposing.get(sessionId) === disposePromise) disposing.delete(sessionId)
       }
@@ -1115,6 +1120,7 @@ export function install(rt) {
       disposing.clear()
       leases.clear()
       idleUnloading.clear()
+      tearingDown.clear()
       archivedDisposing.clear()
       checkingIdleActivity.clear()
     }
@@ -1148,6 +1154,7 @@ export function install(rt) {
     withSessionLease,
     evictIdleSessions,
     isIdleUnloading: id => idleUnloading.has(id),
+    isSessionDisposing: id => tearingDown.has(id) || disposing.has(id) || idleUnloading.has(id),
     isCheckingIdleActivity: id => checkingIdleActivity.has(id),
     sessionPoolStats,
   })

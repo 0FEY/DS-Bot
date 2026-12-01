@@ -669,8 +669,10 @@ export function install(rt) {
     if (rt.installed === false) return []
     if (agent === undefined || !rt.isBotSession(agent.session?.id)) return []
     if (typeof agent.ctx?.on !== 'function') return []
+    if (agent.ctx.fiber?.uid === null || agent.ctx.fiber?.disposed === true) return []
     if (ownedDisposers.has(agent)) return []
     const id = agent.session?.id ?? agent.id
+    if (id !== undefined && rt.isSessionDisposing?.(id) === true) return []
     const offExecute = agent.ctx.on('tools/execute', steerShellExecute)
     ownedDisposers.add(agent)
     return [() => {

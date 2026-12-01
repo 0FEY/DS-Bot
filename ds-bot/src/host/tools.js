@@ -2009,6 +2009,11 @@ export function install(rt) {
       try { dispose() } catch (error) { rt.warn('ds-bot: a scoped tool of %s was not removed: %s', id, error) }
     }
   }
+  const isAgentInactive = (agent) => agent === undefined
+    || agent.ctx?.fiber?.uid === null
+    || agent.ctx?.fiber?.disposed === true
+    || (agent.session?.id !== undefined && rt.isSessionDisposing?.(agent.session.id) === true)
+
   const syncScopedSession = (id) => {
     if (id === undefined) return
     const held = scoped.get(id)
@@ -2018,13 +2023,19 @@ export function install(rt) {
     for (const id of scoped.keys()) {
       if (!rt.isBotSession(id) && rt.roomOf(id) === undefined) unscope(id)
     }
+    const agents = ctx.get?.('agents')
     const seen = new Set()
-    for (const agent of ctx.get?.('agents')?.list?.() ?? []) {
+    for (const agent of agents?.list?.() ?? []) {
       if (agent?.session?.id !== undefined) seen.add(agent.session.id)
       hideBotUnusedTools(agent)
     }
-    for (const [id, held] of scoped) {
-      if (!seen.has(id) && held.agent !== undefined) hideBotUnusedTools(held.agent)
+    for (const [id, held] of Array.from(scoped.entries())) {
+      if (seen.has(id) || held.agent === undefined) continue
+      if (isAgentInactive(held.agent)) {
+        unscope(id)
+        continue
+      }
+      hideBotUnusedTools(held.agent)
     }
   }
   ctx.effect(() => () => { for (const id of scoped.keys()) unscope(id) }, 'ds-bot: scoped team tools')
@@ -2042,7 +2053,7 @@ export function install(rt) {
 
   const registerless = new WeakSet()
   const shareBotTools = (agent) => {
-    if (agent === undefined) return
+    if (isAgentInactive(agent)) return
     const id = agent.session?.id
     const owns = rt.isBotSession(id)
     const relayOnly = !owns && rt.roomOf(id) !== undefined
@@ -2567,13 +2578,17 @@ export function install(rt) {
   }
 
   const hideBotUnusedTools = (agent) => {
+    const id = agent?.session?.id
+    if (isAgentInactive(agent)) {
+      if (id !== undefined && scoped.get(id)?.agent === agent) unscope(id)
+      return
+    }
     try {
       rt.scopeCodeMode?.(agent)
     } catch (error) {
-      rt.warn?.('ds-bot: scoping code-mode for %s failed: %s', agent?.session?.id, error)
+      rt.warn?.('ds-bot: scoping code-mode for %s failed: %s', id, error)
     }
     shareBotTools(agent)
-    const id = agent?.session?.id
     const shadows = rt.shadowShells?.(agent) ?? []
     if (shadows.length > 0) {
       const held = scoped.get(id) ?? { relay: false, tools: false, hiddenChecked: false, hiddenDenied: new Set(), hiddenPending: new Set(), disposers: [], unlisted: new Set() }
@@ -2779,8 +2794,9 @@ export function install(rt) {
     setTimeout(() => void blockGoal(id), 0)
   })
   ctx.on?.('agent/disposed', ({ agent }) => {
-    const id = agent?.id
+    const id = agent?.id ?? agent?.session?.id
     if (id === undefined) return
+    if (scoped.get(id)?.agent === agent) unscope(id)
     calledInPosts.delete(id)
     keptUp.delete(id)
   })
