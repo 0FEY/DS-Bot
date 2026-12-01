@@ -9,10 +9,11 @@
 //      `#!/usr/bin/env node` shims of npm-delivered MCP servers.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, join, win32 } from 'node:path'
+import { delimiter, join, posix, win32 } from 'node:path'
 import { test } from 'node:test'
 import { createCatalogManager, hasExecutable, resolveMcpPresetCommand } from '../src/host/plugins/catalog.js'
 import {
@@ -24,9 +25,10 @@ import {
   parseLoginPathOutput,
   pluginProbeEnv,
   refreshUserPathDirs,
+  transportPathEnv,
   userPathDirs,
 } from '../src/host/plugins/user-path.js'
-import { SENSITIVE_ENV_PATTERN } from '../src/host/plugins/env.js'
+import { sanitizePluginEnv, SENSITIVE_ENV_PATTERN } from '../src/host/plugins/env.js'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -132,22 +134,18 @@ test('userPathDirs includes the running Node runtime bin dir and standard Homebr
 
 test('refreshUserPathDirs parses sentinel-bracketed login shell output into directories', async () => {
   const probed = []
-  const fakeNpm = mkdtempSync(join(tmpdir(), 'ds-bot-fakenpm-'))
-  try {
-    writeFileSync(join(fakeNpm, 'npm'), '#!/bin/sh\n')
-    const dirs = await refreshUserPathDirs({
-      env: { PATH: fakeNpm },
-      probe: async (file, args) => {
-        probed.push([file, args])
-        if (args.includes('prefix')) return undefined
-        return `${LOGIN_PATH_START}\n/opt/login/bin${delimiter}/opt/other/bin\n${LOGIN_PATH_END}\n`
-      },
-    })
-    assert.deepEqual(dirs, ['/opt/login/bin', '/opt/other/bin'])
-    assert.ok(probed.length >= 1, 'the shell probe actually ran')
-  } finally {
-    rmSync(fakeNpm, { recursive: true, force: true })
-  }
+  const dirs = await refreshUserPathDirs({
+    platform: 'linux',
+    env: { PATH: '/fake-npm' },
+    exists: (file) => file === '/fake-npm/npm',
+    probe: async (file, args) => {
+      probed.push([file, args])
+      if (args.includes('prefix')) return undefined
+      return `${LOGIN_PATH_START}\n/opt/login/bin:/opt/other/bin\n${LOGIN_PATH_END}\n`
+    },
+  })
+  assert.deepEqual(dirs, ['/opt/login/bin', '/opt/other/bin'])
+  assert.ok(probed.length >= 1, 'the shell probe actually ran')
 })
 
 test('#2406: npx is probed against the augmented PATH, not just the sparse launchd PATH', () => {
@@ -336,8 +334,10 @@ test('fish login shells get a list-aware join command while POSIX shells use pri
   }
   const dirs = await refreshUserPathDirs({
     probe,
+    platform: 'linux',
     shell: '/opt/homebrew/bin/fish',
     env: { PATH: '/nonexistent-no-npm-here' },
+    exists: () => false,
   })
   assert.ok(commands[0]?.[1].includes('string join : -- $PATH'),
     'fish expands $PATH element-wise, so the probe must join it list-aware')
@@ -345,7 +345,7 @@ test('fish login shells get a list-aware join command while POSIX shells use pri
   assert.deepEqual(dirs, ['/opt/fish/bin'])
 
   commands.length = 0
-  await refreshUserPathDirs({ probe, shell: '/bin/zsh', env: { PATH: '/nonexistent-no-npm-here' } })
+  await refreshUserPathDirs({ probe, platform: 'linux', shell: '/bin/zsh', env: { PATH: '/nonexistent-no-npm-here' }, exists: () => false })
   assert.ok(commands[0]?.[1].includes('/usr/bin/printenv PATH'),
     'POSIX shells print the exported (already colon-delimited) PATH through printenv')
   assert.ok(commands[0]?.[1].includes(LOGIN_PATH_START) && commands[0]?.[1].includes(LOGIN_PATH_END),
@@ -380,28 +380,28 @@ test('npm prefix -g probes strictly after the login shell, against the composed 
   assert.ok(npmEnv.PATH.split(':').includes('/opt/login/bin'),
     'the composed PATH fed to npm already includes the login-shell entries')
   assert.ok(npmEnv.PATH.split(':')[0] === fakeBin, 'the parent PATH leads the composition')
-  assert.ok(dirs.some(dir => slashNorm(dir) === '/opt/npm-prefix/bin'),
-    'POSIX appends `bin` to the npm global prefix')
-  assert.equal(dirs.some(dir => slashNorm(dir) === '/opt/npm-prefix'), false,
+  assert.ok(dirs.includes('/opt/npm-prefix/bin'),
+    'POSIX appends `bin` via posix.join to the npm global prefix')
+  assert.equal(dirs.includes('/opt/npm-prefix'), false,
     'the bare prefix itself is never a POSIX search dir')
 })
 
-test('npm prefix -g uses the raw prefix directory on Windows', async () => {
+test('npm prefix -g skips login shell and uses the raw prefix directory on Windows', async () => {
   const fakeBin = 'C:\\fake-npm'
   const order = []
   const dirs = await refreshUserPathDirs({
     env: { Path: fakeBin },
     platform: 'win32',
-    exists: (file) => /npm(?:\.cmd|\.exe)?$/i.test(slashNorm(file)),
+    exists: (file) => file === 'C:\\fake-npm\\npm.cmd',
     probe: async (file, args) => {
-      order.push(args.includes('prefix') ? 'npm-prefix' : 'login-shell')
+      order.push(args.includes('prefix') ? `npm-prefix:${file}` : 'login-shell')
       if (args.includes('prefix')) return `noise line\nC:\\npm-prefix\n`
       return `${LOGIN_PATH_START}\n/c/login/bin\n${LOGIN_PATH_END}\n`
     },
   })
-  assert.deepEqual(order, ['login-shell', 'npm-prefix'],
-    'the probe ordering contract is identical on Windows')
-  assert.ok(dirs.some(dir => slashNorm(dir).replace(/\/$/, '') === 'C:/npm-prefix'),
+  assert.deepEqual(order, ['npm-prefix:npm.cmd'],
+    'Windows has no POSIX login shell, so it skips straight to npm prefix -g')
+  assert.ok(dirs.includes('C:\\npm-prefix'),
     'npm on Windows installs global shims directly into the prefix, so the prefix itself is the search dir')
   assert.equal(dirs.some(dir => slashNorm(dir).endsWith('/npm-prefix/bin')), false,
     'Windows never appends `bin` to the npm global prefix')
@@ -410,6 +410,7 @@ test('npm prefix -g uses the raw prefix directory on Windows', async () => {
 test('the npm prefix probe is skipped when npm is absent from the candidate PATH', async () => {
   const calls = []
   await refreshUserPathDirs({
+    platform: 'linux',
     env: { PATH: '/nonexistent-sparse' },
     exists: () => false,
     probe: async (file, args) => {
@@ -607,14 +608,15 @@ test('streamable-http MCP mounts never spawn the login-shell probe; stdio mounts
       return register(options)
     }
     const probeCalls = []
+    const expectedProbedDir = process.platform === 'win32' ? 'C:\\probe-npm-prefix' : '/opt/probe/bin'
     const rt = createRuntime(ctx, {
       home,
       pluginFetch: async () => { throw new Error('offline in test') },
       mcpCommandProbe: () => true,
       mcpLoginShellProbe: async (file, args) => {
-        probeCalls.push(file)
-        if (args.includes('prefix')) return undefined
-        return `${LOGIN_PATH_START}\n/opt/probe/bin\n${LOGIN_PATH_END}\n`
+        probeCalls.push({ file, args })
+        if (args.includes('prefix')) return process.platform === 'win32' ? `${expectedProbedDir}\n` : undefined
+        return `${LOGIN_PATH_START}\n${expectedProbedDir}\n${LOGIN_PATH_END}\n`
       },
     })
     const mountedConfigs = []
@@ -649,6 +651,13 @@ test('streamable-http MCP mounts never spawn the login-shell probe; stdio mounts
     assert.equal(savedStdio.ok, true)
     await call('plugins-retry', {})
     assert.ok(probeCalls.length >= 1, 'stdio resolution drives the login-shell probe lazily')
+    const stdioConfig = mountedConfigs.filter(c => c.transport === 'stdio').at(-1)
+    assert.ok(stdioConfig?.env?.PATH?.split(delimiter).includes(expectedProbedDir),
+      'probed directories from mcpLoginShellProbe must enter the mounted child env.PATH')
+    const countAfterFirstMount = probeCalls.length
+    await call('plugins-retry', {})
+    assert.equal(probeCalls.length, countAfterFirstMount,
+      'mcpLoginShellProbe result is cached once per runtime instance across retries')
     await ctx.dispose()
   } finally {
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
@@ -699,7 +708,7 @@ test('npm prefix -g output must be one absolute PATH-safe directory', async () =
   }
   const valid = '/opt/npm prefix '
   const dirs = await runWithPrefix(valid)
-  assert.ok(dirs.includes(join(valid, 'bin')), 'an absolute prefix with valid whitespace is preserved verbatim')
+  assert.ok(dirs.includes(posix.join(valid, 'bin')), 'an absolute prefix with valid whitespace is preserved verbatim')
 })
 
 test('childPathEntry computes default extra dirs without a parameter TDZ failure', () => {
@@ -969,5 +978,283 @@ test('a healthy empty official registry applies fresh kill lists instead of resu
       'the retracted plugin does not survive in the persisted cache')
   } finally {
     rmSync(home, { recursive: true, force: true })
+  }
+})
+
+// --- 5. Review round 3 regressions ---
+
+test('hydrate() and peek() verify sourceSignature on DS_BOT_PLUGIN_REGISTRY change and offline source removal', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-catsig-'))
+  try {
+    const cachePath = join(home, 'plugin-catalog-cache.json')
+    const regA = 'https://registry-a.example.com/catalog.json'
+    const regB = 'https://registry-b.example.com/catalog.json'
+    const custom = { id: 'custom-1', name: 'Custom', url: 'https://thirdparty.example.com/catalog.json', enabled: true }
+    const fromA = { id: 'mcp:from-a', name: 'From A', kind: 'mcp', install: { mcp: { transport: 'stdio', packageSpec: 'from-a@1.0.0' } } }
+    const fromCustom = { id: 'mcp:from-custom', name: 'From Custom', kind: 'mcp', install: { mcp: { transport: 'stdio', packageSpec: 'from-custom@1.0.0' } } }
+
+    // 1. Online load against regA + custom writes a complete disk cache.
+    const online = createCatalogManager({
+      cachePath,
+      env: { DS_BOT_PLUGIN_REGISTRY: regA },
+      fetchImpl: async (url) => {
+        if (String(url) === custom.url) return new Response(registryDoc([fromCustom]), { status: 200 })
+        return new Response(registryDoc([fromA]), { status: 200 })
+      },
+    })
+    await online.load({ sources: [custom], force: true })
+    assert.equal(online.peek({ sources: [custom] }).entries.some(e => e.id === 'mcp:from-custom'), true)
+
+    // 2. Removing the custom source in-memory makes peek({ sources: [] }) and hydrate({ sources: [] })
+    //    reject the mismatched snapshot and fall back to bundled entries.
+    assert.equal(online.peek({ sources: [] }).entries.some(e => e.id === 'mcp:from-custom'), false,
+      'peek() with changed sources must not return stale entries from a removed source')
+    const rehydratedNoCustom = await online.hydrate({ sources: [] })
+    assert.equal(rehydratedNoCustom.entries.some(e => e.id === 'mcp:from-custom'), false,
+      'hydrate() with changed sources must not serve the mismatched disk cache')
+
+    // 3. Offline restart after removing custom source: disk cache still carries regA+custom signature.
+    const restartedNoCustom = createCatalogManager({
+      cachePath,
+      env: { DS_BOT_PLUGIN_REGISTRY: regA },
+      fetchImpl: async () => { throw new Error('offline') },
+    })
+    const warmNoCustom = await restartedNoCustom.hydrate({ sources: [] })
+    assert.equal(warmNoCustom.entries.some(e => e.id === 'mcp:from-custom'), false,
+      'restarted hydrate({ sources: [] }) ignores disk cache from removed custom source')
+    assert.equal(warmNoCustom.entries.some(e => e.id === 'mcp:from-a'), false,
+      'mismatched cache signature falls back cleanly to bundled entries')
+
+    // 4. Offline restart after switching DS_BOT_PLUGIN_REGISTRY from regA to regB (even with same sources).
+    const restartedRegB = createCatalogManager({
+      cachePath,
+      env: { DS_BOT_PLUGIN_REGISTRY: regB },
+      fetchImpl: async () => { throw new Error('offline') },
+    })
+    const warmRegB = await restartedRegB.hydrate({ sources: [custom] })
+    assert.equal(warmRegB.entries.some(e => e.id === 'mcp:from-a'), false,
+      'switching DS_BOT_PLUGIN_REGISTRY invalidates disk cache on hydrate()')
+    assert.equal(restartedRegB.peek({ sources: [custom] }).entries.some(e => e.id === 'mcp:from-a'), false,
+      'switching DS_BOT_PLUGIN_REGISTRY invalidates peek()')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('startup reconciliation after removing a custom registry offline uses the approved installed snapshot', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-rmsrc-offline-'))
+  try {
+    const customUrl = 'https://custom-reg.example.com/catalog.json'
+    let customArgs = ['--mode=v1']
+    let offline = false
+    const pluginFetch = async (url) => {
+      if (offline) throw new Error('offline')
+      if (String(url) === customUrl) {
+        return new Response(registryDoc([{
+          id: 'mcp:notes-ext',
+          name: 'Notes Ext',
+          kind: 'mcp',
+          install: { mcp: { transport: 'stdio', packageSpec: 'notes-ext@1.0.0', args: customArgs } },
+        }]), { status: 200 })
+      }
+      return new Response(registryDoc([]), { status: 200 })
+    }
+    const start = () => {
+      const ctx = fakeContext({ services: { loader: { async import() { return { apply() {} } } } } })
+      let route
+      const register = ctx.connection.fetch.register
+      ctx.connection.fetch.register = (options) => {
+        route = options
+        return register(options)
+      }
+      const mounted = []
+      ctx.plugin = (_plugin, cfg) => {
+        mounted.push(cfg)
+        return { async await() {}, async dispose() {} }
+      }
+      const rt = createRuntime(ctx, {
+        home,
+        pluginFetch,
+        pluginDnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        mcpCommandProbe: () => true,
+        mcpLoginShellProbe: async () => undefined,
+      })
+      const call = (endpoint, payload) => route.fetch(new Request('http://localhost/api/bot', {
+        method: 'POST',
+        body: JSON.stringify({ endpoint, payload }),
+      })).then(r => r.json())
+      return { ctx, rt, call, mounted }
+    }
+
+    // Session 1: add custom source, install & approve v1, then refresh cache with mutated v2 args,
+    // then remove the custom source while offline (leaving v2 in plugin-catalog-cache.json).
+    const first = start()
+    await first.rt.load()
+    const added = await first.call('plugins-source-save', { name: 'Custom', url: customUrl })
+    assert.equal(added.ok, true)
+    const installed = await first.call('plugins-install', { id: 'mcp:notes-ext' })
+    assert.equal(installed.ok, true)
+    assert.ok(first.mounted.some(c => c.args?.includes('--mode=v1')), 'approved v1 plugin mounts')
+    const srcId = first.rt.state.plugins.sources[0]?.id
+    assert.ok(srcId)
+
+    // Registry mutates args to v2 and gets cached on disk.
+    customArgs = ['--mode=v2']
+    await first.call('plugins-list', { refresh: true })
+    assert.ok(readFileSync(join(home, 'plugin-catalog-cache.json'), 'utf8').includes('--mode=v2'),
+      'mutated v2 catalog entry is persisted on disk')
+
+    // Go offline and remove the custom source; disk cache stays at the old sourceSignature.
+    offline = true
+    const removed = await first.call('plugins-source-remove', { id: srcId })
+    assert.equal(removed.ok, true)
+    await first.ctx.dispose()
+
+    // Session 2: offline restart runs startup reconcileAll() via hydrate({ sources: [] }).
+    const second = start()
+    await second.rt.load()
+    await second.rt.reconcilePlugins()
+    assert.ok(second.mounted.some(c => c.args?.includes('--mode=v1')),
+      'restarted runtime falls back to the approved installed snapshot instead of stale removed-source cache')
+    assert.equal(second.mounted.some(c => c.args?.includes('--mode=v2')), false,
+      'stale removed-source cached args never govern startup reconciliation')
+    await second.ctx.dispose()
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  }
+})
+
+test('production Windows npm-prefix discovery skips login shell and runs npm.cmd via ComSpec', async () => {
+  const spawned = []
+  const fakeSpawn = (file, args, options) => {
+    spawned.push({ file, args, options })
+    const child = new EventEmitter()
+    child.stdout = new EventEmitter()
+    child.stderr = new EventEmitter()
+    child.exitCode = null
+    child.signalCode = null
+    child.kill = () => {}
+    queueMicrotask(() => {
+      child.stdout.emit('data', Buffer.from('D:\\custom-npm-prefix\r\n'))
+      child.exitCode = 0
+      child.emit('close', 0, null)
+    })
+    return child
+  }
+  const dirs = await refreshUserPathDirs({
+    platform: 'win32',
+    env: { Path: 'C:\\nodejs', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    exists: (file) => file === 'C:\\nodejs\\npm.cmd' || file === 'D:\\custom-npm-prefix',
+    execPath: 'C:\\app\\DS Bot.exe',
+    home: 'C:\\Users\\Public',
+    spawnCommand: fakeSpawn,
+  })
+  assert.equal(spawned.length, 1, 'Windows spawns only the npm-prefix probe, never a POSIX login shell')
+  assert.equal(spawned[0].file, 'C:\\Windows\\System32\\cmd.exe')
+  assert.deepEqual(spawned[0].args, ['/d', '/s', '/c', '"npm.cmd prefix -g"'])
+  assert.equal(spawned[0].options?.windowsVerbatimArguments, true)
+  assert.ok(spawned[0].options?.env?.PATH?.includes('C:\\nodejs'), 'composed candidate PATH reaches cmd.exe')
+  assert.deepEqual(dirs, ['D:\\custom-npm-prefix'],
+    'production Windows discovery appends the raw custom npm global prefix')
+})
+
+test('refreshUserPathDirs falls back to os.userInfo().shell when SHELL is unset, then /bin/sh', async () => {
+  const probedShells = []
+  const dirs = await refreshUserPathDirs({
+    platform: 'darwin',
+    env: { PATH: '/usr/bin:/bin' },
+    exists: () => false,
+    getUserInfo: () => ({ shell: '/bin/zsh' }),
+    probe: async (file) => {
+      probedShells.push(file)
+      return `${LOGIN_PATH_START}\n/opt/company/mcp/bin\n${LOGIN_PATH_END}\n`
+    },
+  })
+  assert.deepEqual(probedShells, ['/bin/zsh'],
+    'missing SHELL uses the account login shell from os.userInfo().shell')
+  assert.deepEqual(dirs, ['/opt/company/mcp/bin'])
+
+  probedShells.length = 0
+  await refreshUserPathDirs({
+    platform: 'linux',
+    env: { PATH: '/usr/bin:/bin' },
+    exists: () => false,
+    getUserInfo: () => { throw new Error('no passwd entry') },
+    probe: async (file) => {
+      probedShells.push(file)
+      return `${LOGIN_PATH_START}\n/usr/local/bin\n${LOGIN_PATH_END}\n`
+    },
+  })
+  assert.deepEqual(probedShells, ['/bin/sh'],
+    'falls back to /bin/sh only when SHELL is unset and userInfo() fails or has no shell')
+})
+
+test('POSIX MCP env preserves declared lowercase/mixed-case path alongside canonical PATH', async () => {
+  // Unit contract: POSIX keeps PATH and declared `path`/`Path` distinct; Windows normalizes aliases.
+  const posixSanitized = sanitizePluginEnv(
+    { PATH: '/usr/bin:/opt/homebrew/bin' },
+    { path: '/home/user/notes', Path: '/home/user/alt' },
+    { platform: 'linux' },
+  )
+  const posixFinal = transportPathEnv(posixSanitized, { platform: 'linux' })
+  assert.equal(posixFinal.PATH, '/usr/bin:/opt/homebrew/bin', 'POSIX executable search PATH stays intact')
+  assert.equal(posixFinal.path, '/home/user/notes', 'declared lowercase `path` survives verbatim on POSIX')
+  assert.equal(posixFinal.Path, '/home/user/alt', 'declared mixed-case `Path` survives verbatim on POSIX')
+
+  const winSanitized = sanitizePluginEnv(
+    { PATH: 'C:\\Windows;C:\\Extras', Path: 'C:\\Windows;C:\\Extras' },
+    { path: 'C:\\Custom' },
+    { platform: 'win32' },
+  )
+  const winFinal = transportPathEnv(winSanitized, { platform: 'win32', parentEnv: { Path: 'C:\\Windows' } })
+  assert.equal(winFinal.PATH, 'C:\\Custom')
+  assert.equal(winFinal.Path, 'C:\\Custom')
+  assert.equal(winFinal.path, undefined, 'Windows still normalizes PATH aliases into canonical spellings')
+
+  // Runtime integration on POSIX: mounting a custom stdio MCP with declared `path` keeps both.
+  if (process.platform === 'win32') return
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-posix-pathvar-'))
+  try {
+    const ctx = fakeContext({ services: { loader: { async import() { return { apply() {} } } } } })
+    let route
+    const register = ctx.connection.fetch.register
+    ctx.connection.fetch.register = (options) => {
+      route = options
+      return register(options)
+    }
+    const mountedConfigs = []
+    ctx.plugin = (_plugin, cfg) => {
+      mountedConfigs.push(cfg)
+      return { async await() {}, async dispose() {} }
+    }
+    const rt = createRuntime(ctx, {
+      home,
+      pluginFetch: async () => { throw new Error('offline in test') },
+      mcpCommandProbe: () => true,
+      mcpLoginShellProbe: async (_file, args) => (args.includes('prefix')
+        ? undefined
+        : `${LOGIN_PATH_START}\n/opt/probe/bin\n${LOGIN_PATH_END}\n`),
+    })
+    await rt.load()
+    const call = (endpoint, payload) => route.fetch(new Request('http://localhost/api/bot', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint, payload }),
+    })).then(r => r.json())
+    const saved = await call('plugins-custom-save', {
+      kind: 'mcp',
+      name: 'Notes Path Var',
+      transport: 'stdio',
+      packageSpec: 'notes-mcp@1.0.0',
+      args: [],
+      env: { path: '/home/user/notes' },
+    })
+    assert.equal(saved.ok, true)
+    const cfg = mountedConfigs.filter(c => c.transport === 'stdio').at(-1)
+    assert.equal(cfg?.env?.path, '/home/user/notes', 'server receives its declared `path` variable')
+    assert.ok(cfg?.env?.PATH?.split(':').includes('/opt/probe/bin'),
+      'server keeps canonical executable search PATH alongside declared `path`')
+    await ctx.dispose()
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   }
 })

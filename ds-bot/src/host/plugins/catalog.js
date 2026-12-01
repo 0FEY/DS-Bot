@@ -463,12 +463,13 @@ export function resolveMcpPresetCommand(mcp, {
   // Windows treats env names case-insensitively, so the runner's own PATH first
   // wins as one logical value here; `transportPathEnv` then writes that winning
   // value under the spellings needed to survive DSH's parent-env merge.
+  const isPathKey = key => (platform === 'win32' ? key.toUpperCase() === 'PATH' : key === 'PATH')
   const withChildEnv = (result) => {
     const merged = { ...childEnv }
     for (const [key, value] of Object.entries(result.env ?? {})) {
-      if (key.toUpperCase() === 'PATH') {
+      if (isPathKey(key)) {
         for (const existing of Object.keys(merged)) {
-          if (existing.toUpperCase() === 'PATH') delete merged[existing]
+          if (isPathKey(existing)) delete merged[existing]
         }
       }
       merged[key] = value
@@ -477,7 +478,7 @@ export function resolveMcpPresetCommand(mcp, {
   }
   const probeEnv = { ...env }
   for (const key of Object.keys(probeEnv)) {
-    if (key.toUpperCase() === 'PATH' && key !== childPath.key) delete probeEnv[key]
+    if (isPathKey(key) && key !== childPath.key) delete probeEnv[key]
   }
   probeEnv[childPath.key] = childPath.value
   const probeWithPath = (bin) => probe(bin, { env: probeEnv, platform })
@@ -923,13 +924,25 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
     if (completeSnapshotFor(signature, snapshot)) completeSnapshots.set(signature, snapshot)
   }
 
-  async function load({ sources = [], force = false, signal } = {}) {
+  function activeSourcesFor(sources = []) {
     const officialUrl = defaultRegistryUrl(env)
-    const activeSources = [
+    return [
       { id: 'official', name: 'DS Bot Official Registry', url: officialUrl, enabled: true, official: true },
-      ...sources.filter(s => s && s.enabled !== false && typeof s.url === 'string' && s.url.trim()),
+      ...(Array.isArray(sources) ? sources : []).filter(s => s && s.enabled !== false && typeof s.url === 'string' && s.url.trim()),
     ]
-    const sourceSignature = activeSources.map(s => `${s.id}:${s.url}`).join('|')
+  }
+
+  function signatureOf(activeSources) {
+    return activeSources.map(s => `${s.id}:${s.url}`).join('|')
+  }
+
+  function signatureFor(sources = []) {
+    return signatureOf(activeSourcesFor(sources))
+  }
+
+  async function load({ sources = [], force = false, signal } = {}) {
+    const activeSources = activeSourcesFor(sources)
+    const sourceSignature = signatureOf(activeSources)
 
     if (!force && memoryCache && memoryCache.signature === sourceSignature && now() - memoryCache.fetchedAt < CATALOG_CACHE_TTL_MS) {
       return memoryCache
@@ -955,11 +968,11 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
         }
         return diskSnapshot
       }
-      if (!force && !memoryCache) {
+      if (!force && memoryCache?.signature !== sourceSignature) {
         const disk = await readDiskOnce()
         if (disk && disk.signature === sourceSignature && now() - (disk.fetchedAt ?? 0) < CATALOG_CACHE_TTL_MS) {
           rememberCompleteSnapshot(sourceSignature, disk)
-          if (!memoryCache) memoryCache = disk
+          if (memoryCache?.signature !== sourceSignature) memoryCache = disk
           return disk
         }
       }
@@ -1026,19 +1039,21 @@ export function createCatalogManager({ cachePath, fetchImpl = globalThis.fetch, 
     return await waitWithSignal(task, signal)
   }
 
-  async function hydrate() {
-    if (memoryCache) return memoryCache
+  async function hydrate({ sources = [] } = {}) {
+    const sourceSignature = signatureFor(sources)
+    if (memoryCache && memoryCache.signature === sourceSignature) return memoryCache
     const disk = await readDiskCache()
-    if (disk) {
-      rememberCompleteSnapshot(disk.signature, disk)
+    if (disk && disk.signature === sourceSignature) {
+      rememberCompleteSnapshot(sourceSignature, disk)
       memoryCache = disk
       return disk
     }
-    return peek()
+    return peek({ sources })
   }
 
-  function peek() {
-    if (memoryCache) return memoryCache
+  function peek({ sources = [] } = {}) {
+    const sourceSignature = signatureFor(sources)
+    if (memoryCache && memoryCache.signature === sourceSignature) return memoryCache
     return {
       fetchedAt: 0,
       signature: '',

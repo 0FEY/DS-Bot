@@ -35,7 +35,7 @@
 // credential-shaped variables (`AWS_*`, `GITHUB_TOKEN`, `NPM_TOKEN`, `SSH_AUTH_SOCK`,
 // `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) into whatever the user's login shell executes.
 import { existsSync, readdirSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, userInfo } from 'node:os'
 import { basename, delimiter, dirname, join, posix, win32 } from 'node:path'
 import { runProbeCommand } from '../local-agents/discover.js'
 import { sanitizePluginEnv } from './env.js'
@@ -211,22 +211,55 @@ export function parseLoginPathOutput(text, { delim = delimiter, max = MAX_EXTRA_
 // `discover.js`'s agent-CLI environment — its PATH would inject agent search dirs
 // and its copy of the parent env would carry credential-shaped variables into the
 // user's login shell startup and npm. `pathOverride` replaces any inherited PATH
-// spelling case-insensitively so the child sees exactly one composed PATH.
-export function pluginProbeEnv({ baseEnv = process.env, pathOverride } = {}) {
-  const env = sanitizePluginEnv(baseEnv)
+// spelling for the target platform so the child sees exactly one composed PATH.
+export function pluginProbeEnv({ baseEnv = process.env, pathOverride, platform = process.platform } = {}) {
+  const env = sanitizePluginEnv(baseEnv, undefined, { platform })
   if (typeof pathOverride === 'string') {
+    const isPathKey = key => (platform === 'win32' ? key.toUpperCase() === 'PATH' : key === 'PATH')
     for (const key of Object.keys(env)) {
-      if (key.toUpperCase() === 'PATH') delete env[key]
+      if (isPathKey(key)) delete env[key]
     }
     env.PATH = pathOverride
   }
   return env
 }
 
-async function defaultProbe(file, args, { env } = {}) {
-  const result = await runProbeCommand(file, args, {
+function comspecOf(env) {
+  for (const source of [env, process.env]) {
+    if (!source || typeof source !== 'object') continue
+    const key = Object.keys(source).find(k => k.toUpperCase() === 'COMSPEC')
+    if (key && typeof source[key] === 'string' && source[key].trim() !== '') return source[key].trim()
+  }
+  return 'cmd.exe'
+}
+
+function resolveLoginShell(env = process.env, { getUserInfo = userInfo } = {}) {
+  if (typeof env?.SHELL === 'string' && env.SHELL.trim() !== '') return env.SHELL.trim()
+  try {
+    const accountShell = getUserInfo()?.shell
+    if (typeof accountShell === 'string' && accountShell.trim() !== '') return accountShell.trim()
+  } catch { /* container UID or environment without a passwd entry */ }
+  return '/bin/sh'
+}
+
+async function defaultProbe(file, args, { env, platform = process.platform, spawnCommand } = {}) {
+  const probeEnvVal = env ?? pluginProbeEnv({ platform })
+  let launchFile = file
+  let launchArgs = args
+  let spawnOptions
+  // Node cannot spawn `.cmd`/`.bat` shims directly on Windows without a shell
+  // (EINVAL after CVE-2024-27980). Route batch shims through ComSpec with fixed
+  // literal probe arguments; `PATH` in `probeEnvVal` resolves `npm.cmd` safely.
+  if (platform === 'win32' && /\.(?:cmd|bat)$/iu.test(file)) {
+    launchFile = comspecOf(probeEnvVal)
+    launchArgs = ['/d', '/s', '/c', `"${win32.basename(file)} ${args.join(' ')}"`]
+    spawnOptions = { windowsVerbatimArguments: true }
+  }
+  const result = await runProbeCommand(launchFile, launchArgs, {
     timeoutMs: LOGIN_PROBE_TIMEOUT_MS,
-    env: env ?? pluginProbeEnv(),
+    env: probeEnvVal,
+    ...(spawnOptions ? { spawnOptions } : {}),
+    ...(spawnCommand ? { spawnCommand } : {}),
   })
   return result.ok ? result.stdout : undefined
 }
@@ -250,112 +283,154 @@ function validNpmPrefix(line, platform) {
     && !line.includes('\r') && !line.includes('\n') && !line.includes('\0')
 }
 
-// True when `npm` exists in one of the candidate PATH directories. Existence-only
-// (not X_OK): npm resolution is best-effort and the actual spawn reports its own
-// failure — the check exists so no useless child process is spawned when npm is
-// clearly absent, and so a prefix probe never runs against an uncomposed PATH.
-function npmExistsOnPath(pathValue, { platform, exists }) {
+// Locate `npm` in one of the candidate PATH directories. Existence-only (not X_OK):
+// npm resolution is best-effort and the actual spawn reports its own failure — the
+// check exists so no useless child process is spawned when npm is clearly absent,
+// and so a prefix probe never runs against an uncomposed PATH.
+function findNpmOnPath(pathValue, { platform, exists }) {
+  const pathApi = platform === 'win32' ? win32 : posix
   const sep = platform === 'win32' ? ';' : ':'
   const names = platform === 'win32' ? ['npm.cmd', 'npm.exe', 'npm'] : ['npm']
   for (const dir of String(pathValue ?? '').split(sep)) {
     if (!dir) continue
     for (const name of names) {
       try {
-        if (exists(join(dir, name))) return true
+        const candidate = pathApi.join(dir, name)
+        if (exists(candidate)) return { name, path: candidate }
       } catch { /* skip unreadable entries */ }
     }
   }
-  return false
+  return null
 }
 
-// Module-level frozen result of the one-time login-shell probe. Frozen forever once
-// the probe settles — including when it failed — because the probe result feeds the
-// MCP mount config hash, and a PATH that flips mid-session would thrash mounts into
-// pointless restarts. Well-known dirs are still re-evaluated live in userPathDirs().
-let frozenLoginDirs = null
-let probeInflight = null
-
-/**
- * Resolve the login shell's PATH entries once per process. The probe never throws:
- * a hung or missing shell yields an empty list, and the well-known fallbacks still
- * cover Homebrew and version managers. Pass `probe` in tests to bypass the real
- * shell; a custom probe is neither cached nor shared. The probe runs strictly in
- * sequence: login shell first, then `npm prefix -g` against the candidate PATH
- * composed from the login result plus the parent PATH — never concurrently with a
- * PATH that does not yet know where npm lives.
- */
-export async function refreshUserPathDirs({
-  probe,
-  shell = process.env.SHELL || '/bin/sh',
+// Shared discovery flow used by both production probing and test hooks so Windows
+// and POSIX share identical npm-prefix resolution and validation.
+async function collectUserPathDirs({
+  runProbe,
+  shell,
   env = process.env,
   platform = process.platform,
   exists = existsSync,
   execPath = process.execPath,
   home = homedir(),
-} = {}) {
-  if (typeof probe === 'function') {
-    const out = []
-    const loginOut = await probe(shell, ['-l', '-c', loginPathCommand(shell)]).catch(() => undefined)
-    const loginDirs = typeof loginOut === 'string' ? parseLoginPathOutput(loginOut) : []
-    if (loginDirs.length > 0) out.push(...loginDirs)
-    const parentKey = pathKeyOf(env)
-    const parentPath = typeof env?.[parentKey] === 'string' ? env[parentKey] : ''
-    const candidate = buildChildPath(parentPath, {
-      extraDirs: userPathDirs({ loginDirs, platform, env, exists, execPath, home }),
-      delim: platform === 'win32' ? ';' : ':',
-    })
-    if (npmExistsOnPath(candidate, { platform, exists })) {
-      const prefix = await probe('npm', ['prefix', '-g'], { env: pluginProbeEnv({ baseEnv: env, pathOverride: candidate }) }).catch(() => undefined)
-      const line = typeof prefix === 'string' ? lastMeaningfulLine(prefix) : undefined
-      if (validNpmPrefix(line, platform)) {
-        const npmBin = platform === 'win32' ? line : join(line, 'bin')
-        if (!out.includes(npmBin)) out.push(npmBin)
-      }
-    }
-    return [...new Set(out)]
-  }
-  if (frozenLoginDirs !== null) return frozenLoginDirs
-  if (platform === 'win32') {
-    frozenLoginDirs = []
-    return frozenLoginDirs
-  }
-  probeInflight ??= (async () => {
-    const baseEnv = pluginProbeEnv()
-    const out = []
-    // Step 1: the login shell knows nvm/fnm/asdf/mise. Bracketed output parsing
-    // discards profile noise, and fish gets a list-aware command.
-    const loginOut = await defaultProbe(shell, ['-l', '-c', loginPathCommand(shell)], { env: baseEnv })
-    const loginDirs = []
+  requireExisting = false,
+}) {
+  const delim = platform === 'win32' ? ';' : ':'
+  const out = []
+  const loginDirs = []
+  // Step 1 (POSIX only): the login shell knows nvm/fnm/asdf/mise. Bracketed output
+  // parsing discards profile noise, and fish gets a list-aware command. Windows
+  // has no POSIX login shell, so it skips straight to the npm-prefix probe.
+  if (platform !== 'win32') {
+    const loginOut = await runProbe(shell, ['-l', '-c', loginPathCommand(shell)], {
+      env: pluginProbeEnv({ baseEnv: env, platform }),
+      platform,
+    }).catch(() => undefined)
     if (typeof loginOut === 'string') {
-      for (const dir of parseLoginPathOutput(loginOut)) {
-        if (existsSync(dir)) {
+      for (const dir of parseLoginPathOutput(loginOut, { delim })) {
+        if (!requireExisting || exists(dir)) {
           loginDirs.push(dir)
           out.push(dir)
         }
       }
     }
-    // Step 2: only after the login result is in, compose the candidate PATH
-    // (parent + login entries + runtime/well-known dirs) and probe npm's global
-    // prefix against THAT — the sparse launchd PATH alone rarely carries npm.
-    const parentKey = pathKeyOf(process.env)
-    const parentPath = typeof process.env?.[parentKey] === 'string' ? process.env[parentKey] : ''
-    const candidate = buildChildPath(parentPath, {
-      extraDirs: userPathDirs({ loginDirs }),
-      delim: ':',
-    })
-    if (npmExistsOnPath(candidate, { platform, exists: existsSync })) {
-      const prefix = await defaultProbe('npm', ['prefix', '-g'], {
-        env: pluginProbeEnv({ pathOverride: candidate }),
-      })
-      const line = typeof prefix === 'string' ? lastMeaningfulLine(prefix) : undefined
-      if (validNpmPrefix(line, platform)) {
-        const npmBin = join(line, 'bin')
-        if (!out.includes(npmBin) && existsSync(npmBin)) out.push(npmBin)
-      }
+  }
+  // Step 2: only after the login result is in (POSIX) or directly on Windows,
+  // compose the candidate PATH (parent + login entries + runtime/well-known dirs)
+  // and probe npm's global prefix against THAT — sparse launchd PATHs rarely carry
+  // npm, and Windows users with a custom npm prefix also need it on child PATH.
+  const parentKey = pathKeyOf(env, platform)
+  const parentPath = typeof env?.[parentKey] === 'string' ? env[parentKey] : ''
+  const candidate = buildChildPath(parentPath, {
+    extraDirs: userPathDirs({ loginDirs, platform, env, exists, execPath, home }),
+    delim,
+  })
+  const npmFound = findNpmOnPath(candidate, { platform, exists })
+  if (npmFound !== null) {
+    const npmFile = platform === 'win32' ? npmFound.name : 'npm'
+    const prefix = await runProbe(npmFile, ['prefix', '-g'], {
+      env: pluginProbeEnv({ baseEnv: env, pathOverride: candidate, platform }),
+      platform,
+    }).catch(() => undefined)
+    const line = typeof prefix === 'string' ? lastMeaningfulLine(prefix) : undefined
+    if (validNpmPrefix(line, platform)) {
+      const npmBin = platform === 'win32' ? line : posix.join(line, 'bin')
+      if (!out.includes(npmBin) && (!requireExisting || exists(npmBin))) out.push(npmBin)
     }
-    frozenLoginDirs = [...new Set(out)]
-    return frozenLoginDirs
-  })().finally(() => { probeInflight = null })
+  }
+  return [...new Set(out)]
+}
+
+// Module-level frozen result of the one-time login-shell / npm-prefix probe. Frozen
+// forever once the probe settles — including when it failed — because the probe
+// result feeds the MCP mount config hash, and a PATH that flips mid-session would
+// thrash mounts into pointless restarts. Well-known dirs are still re-evaluated live
+// in userPathDirs().
+let frozenLoginDirs = null
+let probeInflight = null
+
+/**
+ * Resolve the login shell's PATH entries (POSIX) and npm global prefix bin dir once
+ * per process. The probe never throws: a hung or missing shell yields an empty list,
+ * and the well-known fallbacks still cover Homebrew and version managers. Pass `probe`
+ * (or `spawnCommand`) in tests to bypass real subprocesses; custom probes are neither
+ * cached nor shared globally. On POSIX, the probe runs strictly in sequence: login
+ * shell first, then `npm prefix -g` against the candidate PATH composed from the
+ * login result plus the parent PATH — never concurrently with a PATH that does not
+ * yet know where npm lives.
+ */
+export async function refreshUserPathDirs({
+  probe,
+  shell,
+  env = process.env,
+  platform = process.platform,
+  exists = existsSync,
+  execPath = process.execPath,
+  home = homedir(),
+  getUserInfo = userInfo,
+  spawnCommand,
+} = {}) {
+  const effectiveShell = typeof shell === 'string' && shell.trim() !== ''
+    ? shell.trim()
+    : resolveLoginShell(env, { getUserInfo })
+  if (typeof probe === 'function') {
+    return collectUserPathDirs({
+      runProbe: (file, args, opts) => probe(file, args, opts),
+      shell: effectiveShell,
+      env,
+      platform,
+      exists,
+      execPath,
+      home,
+      requireExisting: false,
+    })
+  }
+  if (typeof spawnCommand === 'function') {
+    return collectUserPathDirs({
+      runProbe: (file, args, opts) => defaultProbe(file, args, { ...opts, spawnCommand }),
+      shell: effectiveShell,
+      env,
+      platform,
+      exists,
+      execPath,
+      home,
+      requireExisting: true,
+    })
+  }
+  if (frozenLoginDirs !== null) return frozenLoginDirs
+  probeInflight ??= collectUserPathDirs({
+    runProbe: defaultProbe,
+    shell: effectiveShell,
+    env,
+    platform,
+    exists,
+    execPath,
+    home,
+    requireExisting: true,
+  }).then((dirs) => {
+    frozenLoginDirs = dirs
+    return dirs
+  }).finally(() => { probeInflight = null })
   return probeInflight
 }
 
@@ -410,24 +485,27 @@ export function buildChildPath(parentPath, { extraDirs = [], delim = delimiter }
   return dirs.join(delim)
 }
 
-// Case-insensitive PATH key lookup (Windows spells it `Path`).
-export function pathKeyOf(env) {
+// Target-platform PATH key lookup (Windows spells it `Path`; POSIX is exact uppercase `PATH`).
+export function pathKeyOf(env, platform = process.platform) {
   if (!env || typeof env !== 'object') return 'PATH'
+  if (platform !== 'win32') return 'PATH'
   return Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH'
 }
 
 /**
- * Return the final explicit env for an MCP stdio transport. POSIX keeps one
- * canonical uppercase PATH. Windows needs every PATH spelling the parent can
- * contribute overwritten with the same winning value: DSH merges
- * `{ ...scrubbedParentEnv(), ...config.env }`, object spread keeps an overwritten
- * key at its original position, and cross-spawn's path-key picks the LAST
- * case-variant in the merged object. Writing only uppercase PATH can therefore
+ * Return the final explicit env for an MCP stdio transport. POSIX environment names
+ * are case-sensitive, so `PATH` and any differently cased declared variables (e.g.
+ * `path` or `Path`) coexist verbatim without renaming. Windows needs every PATH
+ * spelling the parent can contribute overwritten with the same winning value: DSH
+ * merges `{ ...scrubbedParentEnv(), ...config.env }`, object spread keeps an
+ * overwritten key at its original position, and cross-spawn's path-key picks the
+ * LAST case-variant in the merged object. Writing only uppercase PATH can therefore
  * lose to a later stale parent `Path`; writing PATH, the standard Windows `Path`,
- * and every spelling present in the parent makes whichever key wins resolve to
- * the same enhanced value.
+ * and every spelling present in the parent makes whichever key wins resolve to the
+ * same enhanced value.
  */
 export function transportPathEnv(env, { platform = process.platform, parentEnv = process.env } = {}) {
+  if (platform !== 'win32') return { ...env }
   const out = {}
   let hasPath = false
   let pathValue
@@ -440,10 +518,6 @@ export function transportPathEnv(env, { platform = process.platform, parentEnv =
     }
   }
   if (!hasPath) return out
-  if (platform !== 'win32') {
-    out.PATH = pathValue
-    return out
-  }
   const keys = []
   const add = (key) => {
     if (!keys.includes(key)) keys.push(key)
@@ -471,7 +545,7 @@ export function childPathEntry(env = process.env, {
 } = {}) {
   const isWin = platform === 'win32'
   const delim = isWin ? ';' : ':'
-  const parentKey = pathKeyOf(env)
+  const parentKey = pathKeyOf(env, platform)
   const parentValue = env && typeof env === 'object' && typeof env[parentKey] === 'string' ? env[parentKey] : ''
   return { key: 'PATH', value: buildChildPath(parentValue, { extraDirs, delim }) }
 }
