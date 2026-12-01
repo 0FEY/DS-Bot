@@ -26,6 +26,7 @@ function createRuntime() {
     }
   }
 
+  const PROVIDER_TAG = Symbol('ContextProvider')
   const react = {
     Component,
     Fragment: Symbol('Fragment'),
@@ -33,7 +34,13 @@ function createRuntime() {
       type,
       props: { ...(props ?? {}), ...(children.length === 1 ? { children: children[0] } : children.length > 1 ? { children } : {}) },
     }),
-    createContext: value => ({ Provider: ({ children }) => children, value }),
+    createContext: value => {
+      const ctx = {
+        value,
+        Provider: ({ value: next, children }) => ({ type: PROVIDER_TAG, props: { ctx, value: next, children } }),
+      }
+      return ctx
+    },
     useContext: context => context.value,
     useEffect() {},
     useLayoutEffect() {},
@@ -63,6 +70,15 @@ function createRuntime() {
     }
     if (Array.isArray(node)) {
       return node.map((child, idx) => renderNode(child, `${path}.${idx}`, seen))
+    }
+    if (node.type === PROVIDER_TAG) {
+      const prev = node.props.ctx.value
+      node.props.ctx.value = node.props.value
+      try {
+        return renderNode(node.props.children, `${path}.p`, seen)
+      } finally {
+        node.props.ctx.value = prev
+      }
     }
     if (node.type === react.Fragment) {
       return renderNode(node.props?.children, `${path}.f`, seen)
@@ -147,6 +163,7 @@ const { outputFiles } = await build({
   stdin: {
     contents: [
       "export { ToolCell, ChatRows, GroupMessage, callTree } from './src/client/cells.js'",
+      "export { WidgetDock } from './src/client/widget-cell.js'",
       "export { CellErrorBoundary, wrapCellBoundary } from './src/client/error-boundary.js'",
       "export { clientErrors, clearClientErrors } from './src/client/diagnostics.js'",
     ].join('\n'),
@@ -402,4 +419,46 @@ test('GroupMessage filters null/non-object files safely and ChatRows isolates th
   assert.ok(fallbacks.every(node => node.props['data-boundary'] === 'post'))
   assert.match(textOf(tree), /Healthy null-file post/)
   assert.match(textOf(tree), /Healthy post after crash/)
+})
+
+test('WidgetDock isolates a throwing pending view internally and clears cleanly once the transcript claims the callId', () => {
+  const { react, render } = createRuntime()
+  const { WidgetDock, clearClientErrors } = loadModule(react)
+  clearClientErrors()
+
+  const poisonedView = { id: 'v-race', callId: 'call-race', callSessionId: 's1' }
+  Object.defineProperty(poisonedView, 'view', {
+    get() { throw new Error('corrupted pending view payload') },
+    enumerable: true,
+  })
+  const roster = { views: { s1: poisonedView } }
+  let cardsState = {}
+  const useRoster = sel => sel(roster)
+  const useCards = sel => sel(cardsState)
+  const useHeldCards = sel => sel({})
+
+  // Before transcript mounts (`drawn === false`), WidgetDock isolates the throwing view inside its own boundary
+  // using the real ViewCard shell without crashing or trapping an outer dock boundary.
+  const beforeHandoff = render(react.createElement(WidgetDock, {
+    sessionId: 's1',
+    useRoster,
+    useCards,
+    useHeldCards,
+    actions: {},
+  }))
+  const fallbacks = collect(beforeHandoff, isCardErrorRoot)
+  assert.equal(fallbacks.length, 1, 'WidgetDock isolates throwing view internally')
+  assert.ok(collect(beforeHandoff, n => typeof n.props?.className === 'string' && n.props.className.includes('dv-view')).length >= 1, 'fallback renders through real ViewCard')
+
+  // Once the transcript mounts and ToolCell claims the callId (`drawn === true`), WidgetDock unmounts cleanly to null
+  // instead of leaving a ghost error card floating above the composer.
+  cardsState = { s1: { 'call-race': 1 } }
+  const afterHandoff = render(react.createElement(WidgetDock, {
+    sessionId: 's1',
+    useRoster,
+    useCards,
+    useHeldCards,
+    actions: {},
+  }))
+  assert.equal(afterHandoff, null, 'WidgetDock must unmount to null once transcript claims the callId')
 })

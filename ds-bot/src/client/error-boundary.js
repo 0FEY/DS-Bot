@@ -1,50 +1,76 @@
 import { Component as ReactComponent, Fragment, createElement as h } from 'react'
 import { noteClientError } from './diagnostics.js'
 import { t } from './i18n.js'
+import { ViewCard } from './view-card.js'
 
 const HAS_COMPONENT = typeof ReactComponent === 'function'
 const BaseComponent = HAS_COMPONENT ? ReactComponent : class {}
 
-const ViewAlertIcon = () => h('svg', {
-  width: 16,
-  height: 16,
-  viewBox: '0 0 20 20',
-  fill: 'none',
-  stroke: 'currentColor',
-  strokeWidth: 1.6,
-  strokeLinecap: 'round',
-  strokeLinejoin: 'round',
-  'aria-hidden': true,
-},
-h('path', { d: 'M10 3.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z' }),
-h('path', { d: 'M10 9.25v4' }),
-h('path', { d: 'M10 6.6h.01' }))
+// Last-resort inner guard so a secondary failure inside `ViewCard` itself
+// (e.g. broken Markdown renderer) still renders a minimal inline notice
+// instead of escalating out of the ErrorBoundary.
+class SafeViewCardHost extends BaseComponent {
+  constructor(props) {
+    super(props)
+    this.state = { failed: false }
+  }
 
-export function renderCardErrorFallback({ key, name = 'card', title, message, onRetry } = {}) {
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+
+  componentDidCatch(error) {
+    console.error('ds-bot: card error fallback ViewCard failed', error)
+  }
+
+  render() {
+    if (this.state?.failed) {
+      return typeof this.props?.fallback === 'function' ? this.props.fallback() : null
+    }
+    return this.props.children
+  }
+}
+
+export function renderCardErrorFallback({
+  key,
+  name = 'card',
+  title,
+  message,
+  actionLabel,
+  onAction,
+  onRetry,
+  raised = false,
+  className,
+} = {}) {
+  const action = typeof onAction === 'function'
+    ? onAction
+    : (typeof onRetry === 'function' ? onRetry : null)
+  const label = actionLabel || t('Retry')
+  const text = message || t('This view could not be shown.')
+  const view = {
+    type: 'stack',
+    children: [
+      { type: 'callout', tone: 'bad', text: String(text) },
+      ...(action ? [{ type: 'submit', id: 'retry', label }] : []),
+    ],
+  }
+  const wrapClass = [raised ? 'bt-q-dock' : 'bt-q-inline', 'bt-card-error', className].filter(Boolean).join(' ')
+  const card = h(ViewCard, {
+    title: title || t('View'),
+    view,
+    raised,
+    onSubmit: action ? () => action() : undefined,
+  })
+  const minimalFallback = () => h('div', { className: 'bt-card-error-min' },
+    h('span', null, text),
+    action ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: action }, label) : null)
+
   return h('div', {
     ...(key !== undefined ? { key } : {}),
-    className: 'bt-q-inline',
-  },
-  h('section', {
-    className: 'dv-view dv-q bt-card-error',
+    className: wrapClass,
     role: 'alert',
     'data-boundary': name,
-  },
-  h('div', { className: 'dv-view-head' },
-    h('p', { className: 'dv-view-title' }, title || t('View'))),
-  h('div', { className: 'dv-view-body' },
-    h('div', { className: 'dv-widget-stack' },
-      h('div', { className: 'dv-view-callout', 'data-tone': 'bad' },
-        h('span', { className: 'dv-view-callout-icon', 'aria-hidden': true }, h(ViewAlertIcon)),
-        h('div', { className: 'dv-view-callout-text' }, message || t('This view could not be shown.'))),
-      typeof onRetry === 'function'
-        ? h('div', { className: 'dv-q-foot' },
-          h('button', {
-            type: 'button',
-            className: 'dv-q-btn bt-card-error-retry',
-            onClick: onRetry,
-          }, t('Retry')))
-        : null))))
+  }, HAS_COMPONENT ? h(SafeViewCardHost, { fallback: minimalFallback }, card) : card)
 }
 
 export function reportCardError(name, error, actions, componentStack = '') {
@@ -111,28 +137,32 @@ export class CellErrorBoundary extends BaseComponent {
     }
     return renderCardErrorFallback({
       name: this.props?.name || 'card',
+      title: this.props?.title,
       message: this.props?.message,
       onRetry: this.retry,
+      raised: this.props?.raised === true,
     })
   }
 }
 
-export function safeRenderCard(render, { key, name = 'card', resetKey, actions } = {}) {
+export function safeRenderCard(render, { key, name = 'card', title, resetKey, raised = false, actions } = {}) {
   try {
-    return wrapCellBoundary(render(), { key, name, resetKey, actions })
+    return wrapCellBoundary(render(), { key, name, title, resetKey, raised, actions })
   } catch (error) {
     reportCardError(name, error, actions)
-    return renderCardErrorFallback({ key, name })
+    return renderCardErrorFallback({ key, name, title, raised })
   }
 }
 
-export function wrapCellBoundary(node, { key, name, resetKey, actions } = {}) {
+export function wrapCellBoundary(node, { key, name, title, resetKey, raised = false, actions } = {}) {
   if (node === null || node === undefined) return node
   if (!HAS_COMPONENT) return node
   return h(CellErrorBoundary, {
     ...(key !== undefined ? { key } : {}),
     name,
+    title,
     resetKey,
+    raised,
     actions,
   }, node)
 }

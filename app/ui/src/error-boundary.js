@@ -1,5 +1,6 @@
 import { Component, Fragment, createElement as h } from 'react'
 import { noteClientError } from '../../../ds-bot/src/client/diagnostics.js'
+import { renderCardErrorFallback } from '../../../ds-bot/src/client/error-boundary.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { reloadWindowSafely } from './retryable-lazy.js'
 
@@ -124,7 +125,7 @@ export class ChatErrorBoundary extends Component {
 
     if (variant === 'compact') {
       return h('div', {
-        className: 'dsb-card-error',
+        className: 'dsb-card-error dsb-card-error-compact',
         role: 'alert',
         'data-boundary': this.props?.name || 'card',
       },
@@ -153,52 +154,26 @@ export class ChatErrorBoundary extends Component {
   }
 }
 
-const ViewAlertIcon = () => h('svg', {
-  width: 16,
-  height: 16,
-  viewBox: '0 0 20 20',
-  fill: 'none',
-  stroke: 'currentColor',
-  strokeWidth: 1.6,
-  strokeLinecap: 'round',
-  strokeLinejoin: 'round',
-  'aria-hidden': true,
-},
-h('path', { d: 'M10 3.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z' }),
-h('path', { d: 'M10 9.25v4' }),
-h('path', { d: 'M10 6.6h.01' }))
-
 /**
  * Per-card / per-dock ErrorBoundary that isolates a single failing card
- * (such as `show_view`, `ask_user`, or tool cards) using DS Bot's native
- * `show_view` card shell (`.dv-view.dv-q` / `.dv-q-raised` + bad callout + Retry)
- * without interrupting surrounding messages, sibling cards, or the composer.
+ * (such as `show_view`, `ask_user`, or tool cards) by rendering through DS Bot's
+ * real `show_view` component (`ViewCard`) without interrupting surrounding
+ * messages, sibling cards, or the composer.
  */
 export class CardErrorBoundary extends ChatErrorBoundary {
   render() {
     if (!this.state.failed) return super.render()
     const prevVariant = this.props.variant
     if (prevVariant !== undefined) return super.render()
-    const raised = this.props?.raised === true
     const needsReload = (this.state.retryCount ?? 0) >= 1
-    const title = this.props?.title || t('View')
-    const message = this.state.reloadNotice ?? this.props?.message ?? t('This view could not be shown.')
-    return h('div', { className: raised ? 'bt-q-dock' : 'bt-q-inline' },
-      h('section', {
-        className: raised ? 'dv-view dv-q dv-q-raised dsb-card-error' : 'dv-view dv-q dsb-card-error',
-        role: 'alert',
-        'data-boundary': this.props?.name || 'card',
-      },
-      h('div', { className: 'dv-view-head' },
-        h('p', { className: 'dv-view-title' }, title)),
-      h('div', { className: 'dv-view-body' },
-        h('div', { className: 'dv-widget-stack' },
-          h('div', { className: 'dv-view-callout', 'data-tone': 'bad' },
-            h('span', { className: 'dv-view-callout-icon', 'aria-hidden': true }, h(ViewAlertIcon)),
-            h('div', { className: 'dv-view-callout-text' }, message)),
-          h('div', { className: 'dv-q-foot' },
-            needsReload
-              ? h('button', { type: 'button', className: 'dv-q-btn', onClick: this.reload }, t('Reload window'))
-              : h('button', { type: 'button', className: 'dv-q-btn', onClick: this.retry }, t('Retry')))))))
+    return renderCardErrorFallback({
+      name: this.props?.name || 'card',
+      title: this.props?.title,
+      message: this.state.reloadNotice ?? this.props?.message,
+      actionLabel: needsReload ? t('Reload window') : t('Retry'),
+      onAction: needsReload ? this.reload : this.retry,
+      raised: this.props?.raised === true,
+      className: 'dsb-card-error',
+    })
   }
 }

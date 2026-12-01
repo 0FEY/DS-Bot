@@ -84,8 +84,10 @@ async function loadBundledUi(entryContents, { extraPlugins = [], sandboxExtras =
 }
 
 test('ChatErrorBoundary catches throwing chat child, logs diagnostics, recovers on Retry, offers Reload on repeat failure, and resets on resetKey change', async () => {
-  const { ChatErrorBoundary } = await import('../ui/src/error-boundary.js')
-  const { clientErrors, clearClientErrors } = await import('../../ds-bot/src/client/diagnostics.js')
+  const { ChatErrorBoundary, clientErrors, clearClientErrors } = await loadBundledUi(`
+    export { ChatErrorBoundary } from './app/ui/src/error-boundary.js'
+    export { clientErrors, clearClientErrors } from './ds-bot/src/client/diagnostics.js'
+  `)
   installMiniDom()
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   clearClientErrors()
@@ -214,7 +216,13 @@ test('CardErrorBoundary and ToolCallCard isolate a single throwing card while si
         React.createElement(CardErrorBoundary, { name: 'dock:widget', resetKey: 's1' },
           React.createElement(GoodCard))))
     })
-    assert.ok(container.querySelector('.dsb-card-error'), 'throwing card shows compact fallback')
+    const cardFallback = container.querySelector('.dsb-card-error')
+    assert.ok(cardFallback, 'throwing card shows ViewCard fallback')
+    const viewCardEl = cardFallback.querySelector('.dv-view')
+    assert.ok(viewCardEl && String(viewCardEl.className).includes('dv-q'), 'card fallback renders real deep-view WidgetCard')
+    const calloutEl = cardFallback.querySelector('.dv-view-callout')
+    assert.equal(calloutEl?.getAttribute('data-tone'), 'bad', 'card fallback renders real ViewCard bad callout')
+    assert.ok(cardFallback.querySelector('.dv-q-submit'), 'card fallback renders real ViewCard submit button')
     assert.equal(container.querySelector('.card-2-ok')?.textContent, 'Card 2 healthy', 'sibling card keeps rendering')
 
     // Retry recovers BadCard without unmounting GoodCard.
@@ -323,7 +331,9 @@ test('app.js, main.js, chat.js, and composer-area.js wire ErrorBoundaries across
 })
 
 test('CardErrorBoundary resets retryCount after clean recovery so a second independent crash still offers Retry without double-remounting', async () => {
-  const { CardErrorBoundary } = await import('../ui/src/error-boundary.js')
+  const { CardErrorBoundary } = await loadBundledUi(`
+    export { CardErrorBoundary } from './app/ui/src/error-boundary.js'
+  `)
   installMiniDom()
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -439,7 +449,9 @@ test('ComposerArea isolates a crashing MemoDesktopQueueDock in dock:queue withou
 })
 
 test('ChatErrorBoundary and CardErrorBoundary escalate to Reload window when useLayoutEffect or useEffect throws repeatedly on Retry', async () => {
-  const { ChatErrorBoundary, CardErrorBoundary } = await import('../ui/src/error-boundary.js')
+  const { ChatErrorBoundary, CardErrorBoundary } = await loadBundledUi(`
+    export { ChatErrorBoundary, CardErrorBoundary } from './app/ui/src/error-boundary.js'
+  `)
   installMiniDom()
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
