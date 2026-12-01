@@ -1148,3 +1148,20 @@ test('built-in Catalog skills cannot be changed or deleted, but packs and saved 
   await rt.capabilityDelete('sharpen-ask', { ui: true })
   assert.equal(rt.capabilityLibraryView().find(item => item.name === 'sharpen-ask').builtin, true)
 })
+
+test('a saved capability that shadows a built-in name is left out of the built-in pack', async t => {
+  const env = await setup()
+  t.after(() => env.dispose())
+  const { rt, mounts, skills } = env
+  rt.state.capabilities.items['test-first'] = { name: 'test-first', kind: 'pack', description: 'Saved earlier', items: [], createdBy: null, createdAt: 1, updatedAt: 1 }
+  rt.state.capabilities.items['blast-radius'] = { ...mcp('blast-radius'), approved: true, createdBy: null, createdAt: 1, updatedAt: 1 }
+  assert.deepEqual(rt.capabilityLibraryView().find(item => item.name === 'verified-work').items.sort(), ['bug-fix-goal', 'prove-it-works', 'sharpen-ask', 'verification-skill'])
+  const chief = testAgent('chief', mounts, skills)
+  rt.resolveAgent = async () => chief
+  await created(env)({ agent: chief })
+  await rt.changeCapabilityAttachment('attach', { name: 'verified-work', mode: 'catalog' }, 'chief')
+  const loaded = await rt.usePack('chief', 'verified-work')
+  assert.doesNotMatch(loaded, /test-first|blast-radius/)
+  assert.deepEqual([...skills.get('chief').keys()].sort(), ['bug-fix-goal', 'prove-it-works', 'sharpen-ask', 'verification-skill'])
+  assert.equal(mounts.some(record => record.config?.serverName === 'blast-radius'), false)
+})

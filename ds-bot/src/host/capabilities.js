@@ -102,8 +102,17 @@ export function install(rt) {
   let loadingSecrets = 0
   let stopped = false
 
-  // Saved items shadow a built-in of the same name, so an older saved capability keeps working.
-  const library = () => ({ ...BUILTIN_CAPABILITIES, ...state.capabilities?.items })
+  // Saved items shadow a built-in of the same name, so an older saved capability keeps working;
+  // a built-in pack then leaves that name out instead of loading the saved item in its place.
+  const library = () => {
+    const saved = state.capabilities?.items ?? {}
+    const merged = { ...BUILTIN_CAPABILITIES, ...saved }
+    for (const item of Object.values(BUILTIN_CAPABILITIES)) {
+      if (item.kind !== 'pack' || Object.hasOwn(saved, item.name) || !item.items.some(child => Object.hasOwn(saved, child))) continue
+      merged[item.name] = { ...item, items: item.items.filter(child => !Object.hasOwn(saved, child)) }
+    }
+    return merged
+  }
   const builtinOnly = name => Object.hasOwn(BUILTIN_CAPABILITIES, name) && !Object.hasOwn(state.capabilities?.items ?? {}, name)
   // One mutation at a time: every writer snapshots state, awaits a save and
   // rolls back on failure, so two mutations racing unserialized would let the
