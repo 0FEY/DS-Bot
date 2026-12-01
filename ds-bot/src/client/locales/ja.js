@@ -1230,7 +1230,7 @@ export const JA = {
   "{name} looked up its own chat for “{text}”": "{name} が自身のチャット履歴で「{text}」を検索しました",
   "{name} is typing…": "{name} が入力中…",
   "{name} didn't answer in time": "{name} が時間内に応答しませんでした",
-  "{name} did not answer or call anyone; call a member with @Name": "{name} は応答せず、誰も指名しませんでした。@名前 でメンバーを指名してください",
+  "{name} did not answer or delegate to anyone. The user can address a member with @Name.": "{name} は返信せず、誰にも作業を割り当てませんでした。ユーザーは @名前 で返信するメンバーを指定できます。",
   "The group replies could not be shown": "グループの返信を表示できませんでした",
   "Paused after {count} Bot relays. Waiting: {names}": "Bot 間のリレーが {count} 回続いたため一時停止しました。待機中: {names}",
   "{names} went back and forth {count} times without progress and paused. Write here to go on": "{names} のやり取りが {count} 回続き進展がないため一時停止しました。メッセージを送信すると再開します",

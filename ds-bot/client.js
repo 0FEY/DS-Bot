@@ -1368,7 +1368,7 @@ var init_zh = __esm({
       "{name} looked up its own chat for “{text}”": "{name} 在自己的对话里查找「{text}」",
       "{name} is typing…": "{name} 正在输入…",
       "{name} didn't answer in time": "{name} 没有及时回应",
-      "{name} did not answer or call anyone; call a member with @Name": "{name} 没有回答，也没有叫谁；用 @名字 叫一个成员来回答",
+      "{name} did not answer or delegate to anyone. The user can address a member with @Name.": "{name} 没有回答，也没有给其他成员分配任务。用户可以用 @名字 指定由哪位成员回答。",
       "The group replies could not be shown": "群里的回复显示不出来",
       "Paused after {count} Bot relays. Waiting: {names}": "Bot 之间已接力 {count} 次，先停下了。还在等：{names}",
       "{names} went back and forth {count} times without progress and paused. Write here to go on": "{names} 来回 {count} 次没有进展，先停下了。你发言后继续",
@@ -4705,7 +4705,7 @@ var init_ja = __esm({
       "{name} looked up its own chat for “{text}”": "{name} が自身のチャット履歴で「{text}」を検索しました",
       "{name} is typing…": "{name} が入力中…",
       "{name} didn't answer in time": "{name} が時間内に応答しませんでした",
-      "{name} did not answer or call anyone; call a member with @Name": "{name} は応答せず、誰も指名しませんでした。@名前 でメンバーを指名してください",
+      "{name} did not answer or delegate to anyone. The user can address a member with @Name.": "{name} は返信せず、誰にも作業を割り当てませんでした。ユーザーは @名前 で返信するメンバーを指定できます。",
       "The group replies could not be shown": "グループの返信を表示できませんでした",
       "Paused after {count} Bot relays. Waiting: {names}": "Bot 間のリレーが {count} 回続いたため一時停止しました。待機中: {names}",
       "{names} went back and forth {count} times without progress and paused. Write here to go on": "{names} のやり取りが {count} 回続き進展がないため一時停止しました。メッセージを送信すると再開します",
@@ -8634,7 +8634,7 @@ var init_ko = __esm({
       "{name} looked up its own chat for “{text}”": '{name}이(가) 자신의 대화에서 "{text}"을(를) 검색했습니다',
       "{name} is typing…": "{name} 입력 중…",
       "{name} didn't answer in time": "{name}이(가) 제시간에 응답하지 않았습니다",
-      "{name} did not answer or call anyone; call a member with @Name": "{name}이(가) 응답하거나 다른 멤버를 호출하지 않았습니다. @이름으로 응답할 멤버를 호출하세요",
+      "{name} did not answer or delegate to anyone. The user can address a member with @Name.": "{name}이(가) 답하지 않았고 다른 멤버에게 작업을 맡기지도 않았습니다. 사용자는 @이름으로 답할 멤버를 지정할 수 있습니다.",
       "The group replies could not be shown": "그룹 답장을 표시할 수 없습니다",
       "Paused after {count} Bot relays. Waiting: {names}": "Bot 간 릴레이가 {count}회 이어져 일시 중지되었습니다. 대기 중: {names}",
       "{names} went back and forth {count} times without progress and paused. Write here to go on": "{names}이(가) 진전 없이 {count}회 대화를 주고받아 일시 중지되었습니다. 계속하려면 메시지를 입력하세요",
@@ -12579,7 +12579,7 @@ var init_es = __esm({
       "{name} looked up its own chat for “{text}”": "{name} buscó “{text}” en su propio chat",
       "{name} is typing…": "{name} está escribiendo…",
       "{name} didn't answer in time": "{name} no respondió a tiempo",
-      "{name} did not answer or call anyone; call a member with @Name": "{name} no respondió ni mencionó a nadie; menciona a un miembro con @Nombre",
+      "{name} did not answer or delegate to anyone. The user can address a member with @Name.": "{name} no respondió ni asignó tareas a nadie. El usuario puede mencionar a un miembro con @Nombre para que responda.",
       "The group replies could not be shown": "No se pudieron mostrar las respuestas del grupo",
       "Paused after {count} Bot relays. Waiting: {names}": "En pausa tras {count} relevos entre Bots. En espera: {names}",
       "{names} went back and forth {count} times without progress and paused. Write here to go on": "{names} intercambiaron mensajes {count} veces sin avanzar y se pausaron. Escribe aquí para continuar",
@@ -16495,7 +16495,7 @@ var init_fr = __esm({
       "{name} looked up its own chat for “{text}”": "{name} a recherché « {text} » dans sa propre discussion",
       "{name} is typing…": "{name} écrit…",
       "{name} didn't answer in time": "{name} n’a pas répondu à temps",
-      "{name} did not answer or call anyone; call a member with @Name": "{name} n’a ni répondu ni interpellé personne ; appelez un membre avec @Nom",
+      "{name} did not answer or delegate to anyone. The user can address a member with @Name.": "{name} n’a ni répondu ni confié de tâche à un membre. L’utilisateur peut désigner le membre qui répondra avec @Nom.",
       "The group replies could not be shown": "Les réponses du groupe n’ont pas pu être affichées",
       "Paused after {count} Bot relays. Waiting: {names}": "En pause après {count} relais entre Bots. En attente : {names}",
       "{names} went back and forth {count} times without progress and paused. Write here to go on": "{names} ont échangé {count} fois sans avancer et se sont mis en pause. Écrivez ici pour continuer",
@@ -20424,7 +20424,7 @@ var init_de = __esm({
       "{name} looked up its own chat for “{text}”": "{name} hat im eigenen Chat nach „{text}“ gesucht",
       "{name} is typing…": "{name} schreibt…",
       "{name} didn't answer in time": "{name} hat nicht rechtzeitig geantwortet",
-      "{name} did not answer or call anyone; call a member with @Name": "{name} hat weder geantwortet noch jemanden aufgerufen; rufe ein Mitglied mit @Name auf",
+      "{name} did not answer or delegate to anyone. The user can address a member with @Name.": "{name} hat weder geantwortet noch jemandem eine Aufgabe zugewiesen. Der Nutzer kann ein Mitglied mit @Name ansprechen.",
       "The group replies could not be shown": "Die Gruppenantworten konnten nicht angezeigt werden",
       "Paused after {count} Bot relays. Waiting: {names}": "Nach {count} Bot-Staffelläufen pausiert. Wartend: {names}",
       "{names} went back and forth {count} times without progress and paused. Write here to go on": "{names} haben sich {count}-mal ohne Fortschritt abgewechselt und pausiert. Schreibe hier, um fortzufahren",
@@ -53143,7 +53143,7 @@ function RelayEvent({ reply, bot, room: room2, sessionId, actions, latestPaused 
     return (0, import_react40.createElement)(
       "div",
       { className: "bt-event" },
-      t("{name} did not answer or call anyone; call a member with @Name", { name: bot.name })
+      t("{name} did not answer or delegate to anyone. The user can address a member with @Name.", { name: bot.name })
     );
   }
   if (reply.kind === "paused") {

@@ -297,9 +297,7 @@ test('work past the grace lets the round go on, and the member that asked answer
   assert.deepEqual(host.agentOf('gc').calls, [])
 })
 
-// 公开#165: asked in a group to hand out work, Chief sent it with message_bot. Members
-// did it in their own chats, apart from the group (Bots outside the group too), and
-// again when called in the group.
+// #165: delegate_work keeps the assignment in the group and wakes only the named member.
 test('same-room post_to_group points the Bot to delegate_work, which calls the member in the group', async (t) => {
   const host = await start(t)
   const delegation = rt.teamTools.find(tool => tool.name === 'delegate_work')

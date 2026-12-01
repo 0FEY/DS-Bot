@@ -1241,7 +1241,7 @@ export const ES = {
   '{name} looked up its own chat for “{text}”': '{name} buscó “{text}” en su propio chat',
   '{name} is typing…': '{name} está escribiendo…',
   "{name} didn't answer in time": '{name} no respondió a tiempo',
-  '{name} did not answer or call anyone; call a member with @Name': '{name} no respondió ni mencionó a nadie; menciona a un miembro con @Nombre',
+  '{name} did not answer or delegate to anyone. The user can address a member with @Name.': '{name} no respondió ni asignó tareas a nadie. El usuario puede mencionar a un miembro con @Nombre para que responda.',
   'The group replies could not be shown': 'No se pudieron mostrar las respuestas del grupo',
   'Paused after {count} Bot relays. Waiting: {names}': 'En pausa tras {count} relevos entre Bots. En espera: {names}',
   '{names} went back and forth {count} times without progress and paused. Write here to go on': '{names} intercambiaron mensajes {count} veces sin avanzar y se pausaron. Escribe aquí para continuar',
