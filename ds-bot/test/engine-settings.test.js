@@ -9,6 +9,12 @@ import { createRemoteService } from '../src/host/remote.js'
 
 const activityMessage = (time, source = 'user') => ({ type: 'user/message', time, data: { source: { kind: source } } })
 
+const idleObservation = events => ({
+  events,
+  projections: { values: { inbox: { 'next-turn': [], 'next-step': [] }, userQuestions: { active: [] } } },
+  [Symbol.dispose]() {},
+})
+
 function fakeContext(overrides = {}) {
   const services = new Map(Object.entries(overrides.services ?? {}))
   const routes = new Map()
@@ -436,7 +442,7 @@ test('Classic inactivity preview is off by default and filters out active, uncer
         historyReads.push(id)
         if (id === 'unreadable-history') throw new Error('Session journal unavailable')
         const events = id === 'empty-history' ? [] : [activityMessage(items.find(item => item.sessionId === id).updatedAt)]
-        return { events, [Symbol.dispose]() {} }
+        return idleObservation(events)
       } },
       agents: new Map([
         ['live-inbox', { status: 'idle', inbox: { nextStep: [{}] } }],
@@ -536,7 +542,7 @@ test('Classic inactivity preview counts durable schedule deliveries even after t
         const events = [activityMessage(lastPromptAt)]
         if (id === 'ended' || id === 'paused') events.push(activityMessage(now - day, 'schedule'))
         if (id === 'old-delivery') events.push(activityMessage(earlier, 'schedule'))
-        return { events, [Symbol.dispose]() {} }
+        return idleObservation(events)
       } },
       schedule: { async catalog() { return [
         { status: 'ended', target: target('ended'), lastDelivery: delivery('ended', yesterday) },
@@ -573,10 +579,9 @@ test('Classic inactivity preview counts retained deliveries to a former schedule
       sessionId: 'old-chat', updatedAt: lastPromptAt, projections: { values: { sessionListMetadata: { lastPromptAt } } },
     }] } } },
     services: {
-      sessionQuery: { async observeSession() { return {
-        events: [activityMessage(lastPromptAt), activityMessage(now - 2 * day, 'schedule')],
-        [Symbol.dispose]() {},
-      } } },
+      sessionQuery: { async observeSession() {
+        return idleObservation([activityMessage(lastPromptAt), activityMessage(now - 2 * day, 'schedule')])
+      } },
       schedule: {
         async catalog() { return [{
           id: 'recurring', kind: 'daily', status: 'active', target: { kind: 'session', sessionId: 'new-chat' },
@@ -615,14 +620,13 @@ for (const { name, days, deliveredDaysAgo } of [
         sessionId: 'classic', updatedAt: lastPromptAt, projections: { values: { sessionListMetadata: { lastPromptAt } } },
       }] } } },
       services: {
-        sessionQuery: { async observeSession() { return {
-          events: [
+        sessionQuery: { async observeSession() {
+          return idleObservation([
             activityMessage(lastPromptAt),
             { type: 'agent/inbox/spliced', time: deliveredAt, data: { target: 'next-turn', start: 0, inserted: [{ source: { kind: 'schedule' } }] } },
             { type: 'agent/inbox/spliced', time: deliveredAt, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
-          ],
-          [Symbol.dispose]() {},
-        } } },
+          ])
+        } },
         schedule: {
           async catalog() {
             if (days === 30 && receiptRemoved) return []
@@ -644,6 +648,72 @@ for (const { name, days, deliveredDaysAgo } of [
     assert.deepEqual((await rt.channelCall('engine-inactive-sessions', {})).value, expected)
   })
 }
+
+test('Classic inactivity preview checks exact pending input for cold sessions', async () => {
+  const lastPromptAt = Date.now() - 120 * 86_400_000
+  const emptyInbox = { 'next-turn': [], 'next-step': [] }
+  const emptyQuestions = { active: [] }
+  const queued = { source: { kind: 'user' } }
+  const byId = {
+    'next-turn': { inbox: { ...emptyInbox, 'next-turn': [queued] }, userQuestions: emptyQuestions },
+    'next-step': { inbox: { ...emptyInbox, 'next-step': [queued] }, userQuestions: emptyQuestions },
+    question: { inbox: emptyInbox, userQuestions: { active: [{ callId: 'q', state: 'continued' }] } },
+    'unknown-inbox': { userQuestions: emptyQuestions },
+    'unknown-questions': { inbox: emptyInbox },
+    idle: { inbox: emptyInbox, userQuestions: emptyQuestions },
+  }
+  const sessions = Object.keys(byId)
+  const reads = []
+  const { rt, state } = makeHarness({
+    agents: { a1: { id: 'a1', sessions } },
+    sessionController: { async list() { return { items: sessions.map(sessionId => ({
+      sessionId, updatedAt: lastPromptAt, projections: { values: { sessionListMetadata: { lastPromptAt } } },
+    })) } } },
+    services: { sessionQuery: { async observeSession(id, { projectionMode }) {
+      reads.push(projectionMode)
+      return {
+        events: [activityMessage(lastPromptAt)],
+        ...(projectionMode === 'none' ? {} : { projections: { values: byId[id] } }),
+        [Symbol.dispose]() {},
+      }
+    } } },
+  })
+  state.prefs.classicInactivityDays = 90
+
+  const result = await rt.channelCall('engine-inactive-sessions', {})
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.value.sessions.map(({ id }) => id), ['idle'])
+  assert.deepEqual(reads, sessions.map(() => 'all'))
+})
+
+test('Classic inactivity preview rejects a timeout after finding a candidate', async (t) => {
+  const deadline = new AbortController()
+  t.mock.method(AbortSignal, 'timeout', () => deadline.signal)
+  const lastPromptAt = Date.now() - 120 * 86_400_000
+  const sessions = ['first', 'slow', 'third']
+  const reads = []
+  const { rt, state } = makeHarness({
+    agents: { a1: { id: 'a1', sessions } },
+    sessionController: { async list() { return { items: sessions.map(sessionId => ({
+      sessionId, updatedAt: lastPromptAt, projections: { values: { sessionListMetadata: { lastPromptAt } } },
+    })) } } },
+    services: { sessionQuery: { async observeSession(id, { signal }) {
+      reads.push(id)
+      if (id === 'slow') {
+        deadline.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+        signal.throwIfAborted()
+      }
+      return idleObservation([activityMessage(lastPromptAt)])
+    } } },
+  })
+  state.prefs.classicInactivityDays = 90
+
+  const result = await rt.channelCall('engine-inactive-sessions', {})
+  assert.deepEqual(reads, ['first', 'slow'])
+  assert.equal(result.ok, false, JSON.stringify(result))
+  assert.match(result.error.message, /timed out/)
+  assert.equal(result.value, undefined)
+})
 
 test('read-only windows can read engine settings but cannot mutate; phone and remote reject all engine-* endpoints', async () => {
   const { rt } = makeHarness({

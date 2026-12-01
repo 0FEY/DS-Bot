@@ -407,7 +407,12 @@ export function install(rt) {
     if (typeof query?.observeSession !== 'function') return undefined
     let observation
     try {
-      observation = await query.observeSession(id, { projectionMode: 'none', signal })
+      observation = await query.observeSession(id, { projectionMode: 'all', signal })
+      const projections = observation.projections?.values
+      const nextTurn = projections?.inbox?.['next-turn']
+      const nextStep = projections?.inbox?.['next-step']
+      const questions = projections?.userQuestions?.active
+      if (![nextTurn, nextStep, questions].every(items => Array.isArray(items) && items.length === 0)) return undefined
       let latest
       for (const event of observation.events) {
         if (event.type !== 'user/message' && event.type !== 'assistant/message'
@@ -1422,6 +1427,7 @@ export function install(rt) {
           })
         }
         signal?.throwIfAborted()
+        if (timeout.aborted) throw refused('Classic inactivity preview timed out')
         if (rt.schedulesPending?.() === true) return { ...result, sessions: [] }
         result.sessions.sort((a, b) => a.updatedAt - b.updatedAt)
         return result
