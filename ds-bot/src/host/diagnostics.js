@@ -20,9 +20,11 @@ export const REPORT_ENTRIES = 20
 export const DS_BOT_REPO = 'Fei-Craft/DS-Bot'
 export const ISSUES_URL = `https://github.com/${DS_BOT_REPO}/issues/new`
 
-// Shapes of credentials that are not saved keys: provider keys, bearer tokens, and
-// structured key or password fields. URL query credentials are parsed separately so
-// one redacted parameter can never swallow the parameters after it.
+// Shapes of credentials that are not saved keys: provider keys, bearer/basic tokens,
+// and structured key or password fields. Bearer/Basic runs before URL query parsing
+// so decoded `?auth=Bearer secret` never loses its scheme prefix, and URL query
+// parsing tracks query key spans so standalone key/value matching never swallows
+// unrelated neighboring query parameters.
 const CREDENTIALS = [
   [/\bsk-[A-Za-z0-9_*.-]{6,}/g, 'sk-[hidden]'],
   [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}/g, '[hidden]'],
@@ -32,17 +34,17 @@ const CREDENTIALS = [
   [/\bAIza[A-Za-z0-9_-]{20,}/g, '[hidden]'],
   // JSON web tokens: three base64url parts, the first always starting eyJ.
   [/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, '[hidden]'],
-  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=*-]{8,}/gi, '$1 [hidden]'],
-  // Runs after `redactQueryCredentials`, so URL query params (?/&/#) are already
-  // replaced with `[hidden]` and skipped here, while standalone key/password fields
-  // still consume `&` and `#` inside the credential value instead of leaking suffixes.
-  [/(?<![?&#\[])(["']?(?:api[_-]?key|authorization|x-api-key|password|secret)["']?\s*[:=]\s*["']?)(?!\[hidden\])[^\s"',}]{6,}/gi, '$1[hidden]'],
+  [/\b(Bearer|Basic)((?:[ \t]+|%20|\+)+)(?!\[hidden\])(?:%(?!20|0[9AaDd])[0-9A-Fa-f]{2}|[A-Za-z0-9._~+/=*-]){4,}/gi, '$1$2[hidden]'],
 ]
+// Runs after `redactQueryCredentials`, skipping matches whose key starts inside a
+// parsed URL query key span while standalone key/password fields still consume `&`
+// and `#` inside the credential value instead of leaking suffixes.
+const KEY_VALUE_CREDENTIAL_RE = /(?<![A-Za-z0-9_?&#\[-])(["']?(?:api[_-]?key|authorization|x-api-key|password|secret)["']?\s*[:=]\s*["']?)(?!\[hidden\]|(?:Bearer|Basic)(?:[ \t]+|%20|\+)+\[hidden\])(?:(?:Bearer|Basic)[ \t]+[^\s"',}]+|[^\s"',}]{6,})/gi
 
 const QUERY_CREDENTIAL_KEYS = new Set([
   'token', 'access_token', 'refresh_token', 'id_token', 'session_token',
   'api_key', 'apikey', 'api-key', 'key', 'secret', 'client_secret', 'auth',
-  'password', 'x-api-key', 'sig', 'signature', 'x-amz-signature',
+  'authorization', 'password', 'x-api-key', 'sig', 'signature', 'x-amz-signature',
   'x-amz-security-token', 'x-amz-credential', 'jwt',
 ])
 const QUERY_KEY_BREAK = /[\s=&?#"'`()<>\]{}[]/
@@ -50,10 +52,32 @@ const QUERY_KEY_BREAK = /[\s=&?#"'`()<>\]{}[]/
 // `(` and `)` in query values (`?token=demo(tail)&v=1`), while an unmatched outer
 // `)` closing a parenthesized URL `(https://example.test?token=abc)` ends the value.
 const QUERY_VALUE_BREAK = /[\s&#"'`<>{}]/
+const scanQueryValueEnd = (text, valueStart) => {
+  let valueEnd = valueStart
+  let parenDepth = 0
+  while (valueEnd < text.length) {
+    const ch = text[valueEnd]
+    if (QUERY_VALUE_BREAK.test(ch)) break
+    if (ch === '(') {
+      parenDepth += 1
+    } else if (ch === ')') {
+      if (parenDepth === 0) {
+        const after = text[valueEnd + 1]
+        if (after === undefined || /[\s"'`<>{}]/.test(after)) break
+      } else {
+        parenDepth -= 1
+      }
+    }
+    valueEnd += 1
+  }
+  return valueEnd
+}
 const redactQueryCredentials = (text) => {
   let out = ''
   let copied = 0
   let i = 0
+  const keySpans = []
+  const outPos = index => out.length + (index - copied)
   while (i < text.length) {
     const boundary = text[i]
     if (boundary !== '?' && boundary !== '&' && boundary !== '#') {
@@ -66,32 +90,24 @@ const redactQueryCredentials = (text) => {
       i += 1
       continue
     }
+    keySpans.push([outPos(i), outPos(keyEnd + 1)])
     const rawKey = text.slice(i + 1, keyEnd)
     let key = rawKey
     try {
       key = decodeURIComponent(rawKey)
     } catch {}
     if (!QUERY_CREDENTIAL_KEYS.has(key.toLowerCase())) {
-      i += 1
+      i = keyEnd + 1
       continue
     }
     const valueStart = keyEnd + 1
-    let valueEnd = valueStart
-    let parenDepth = 0
-    while (valueEnd < text.length) {
-      const ch = text[valueEnd]
-      if (QUERY_VALUE_BREAK.test(ch)) break
-      if (ch === '(') {
-        parenDepth += 1
-      } else if (ch === ')') {
-        if (parenDepth === 0) {
-          const after = text[valueEnd + 1]
-          if (after === undefined || /[\s"'`<>{}]/.test(after)) break
-        } else {
-          parenDepth -= 1
-        }
-      }
-      valueEnd += 1
+    let valueEnd = scanQueryValueEnd(text, valueStart)
+    const firstWord = text.slice(valueStart, valueEnd).toLowerCase()
+    if ((firstWord === 'bearer' || firstWord === 'basic') && (text[valueEnd] === ' ' || text[valueEnd] === '\t')) {
+      let afterSpace = valueEnd
+      while (text[afterSpace] === ' ' || text[afterSpace] === '\t') afterSpace += 1
+      const nextEnd = scanQueryValueEnd(text, afterSpace)
+      if (nextEnd > afterSpace) valueEnd = nextEnd
     }
     if (valueEnd > valueStart) {
       out += text.slice(copied, valueStart) + '[hidden]'
@@ -99,7 +115,7 @@ const redactQueryCredentials = (text) => {
     }
     i = valueEnd
   }
-  return copied === 0 ? text : out + text.slice(copied)
+  return { text: copied === 0 ? text : out + text.slice(copied), keySpans }
 }
 
 const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -202,7 +218,14 @@ const encodedHexPattern = encoded => escapeRegExp(encoded).replace(/%[0-9A-Fa-f]
   const digits = hex.slice(1)
   return '%' + [...digits].map(ch => /[A-Za-z]/.test(ch) ? `[${ch.toLowerCase()}${ch.toUpperCase()}]` : ch).join('')
 })
-const contextualEncodedName = encoded => `(?<=[/@])${encodedHexPattern(encoded)}(?=[/?#&\\s"'` + '`' + `()<>\\]{}]|$)`
+const contextualEncodedName = encoded => `(?<=[/@=?&#])${encodedHexPattern(encoded)}(?=[/?#&\\s"'` + '`' + `()<>\\]{}]|$)`
+const contextualPlusEncodedName = encoded => `(?<=[=?&#])${encodedHexPattern(encoded)}(?=[/?#&\\s"'` + '`' + `()<>\\]{}]|$)`
+const GENERIC_MODEL_WORDS = new Set([
+  'chat', 'default', 'model', 'models', 'auto', 'base', 'main', 'pro', 'mini',
+  'fast', 'lite', 'plus', 'max', 'code', 'text', 'test', 'dev', 'local', 'custom',
+  'error', 'failed', 'host', 'turn', 'group', 'own', 'bot', 'api', 'key', 'token',
+])
+const contextualModelPart = value => `(?<=\\b(?:provider|model|appliedModel|modelRef)["']?[ \\t]{0,4}[:=][ \\t]{0,4}["']?)${escapeRegExp(value)}(?![A-Za-z0-9_-])`
 const replaceNamed = (text, named, { strictNames = false } = {}) => {
   if (named.length === 0) return text
   const labels = new Map()
@@ -210,16 +233,40 @@ const replaceNamed = (text, named, { strictNames = false } = {}) => {
   const alternatives = []
   for (const [value, label, kind] of named) {
     if (!labels.has(value)) labels.set(value, label)
-    const always = kind === 'id' || kind === 'model' || strictNames
+    const isModelPart = kind === 'model-part' || (kind === 'model' && !value.includes('/'))
+    const always = kind === 'id' || kind === 'model-ref' || (kind === 'model' && value.includes('/')) || strictNames
     let encoded
     try {
       const candidate = encodeURIComponent(value)
       if (candidate !== value && candidate.includes('%')) encoded = candidate
     } catch {}
-    if (encoded !== undefined) {
+    if (encoded !== undefined && !isModelPart) {
       const lower = encoded.toLowerCase()
       if (!foldedLabels.has(lower)) foldedLabels.set(lower, label)
       alternatives.push(contextualEncodedName(encoded))
+      if (encoded.includes('%20')) {
+        const plusEncoded = encoded.replace(/%20/g, '+')
+        const plusLower = plusEncoded.toLowerCase()
+        if (!foldedLabels.has(plusLower)) foldedLabels.set(plusLower, label)
+        alternatives.push(contextualPlusEncodedName(plusEncoded))
+      }
+    }
+    if (isModelPart) {
+      // Split custom provider/model fragments that are very short (`gw`, `ai`, `in`)
+      // or generic words (`chat`, `default`, `pro`) must never blanket-scrub normal
+      // prose or `own chat`; match them only beside explicit provider/model labels.
+      if (ASCII_WORD.test(value)) {
+        if (value.length <= 2 || GENERIC_MODEL_WORDS.has(value.toLowerCase())) {
+          alternatives.push(contextualModelPart(value))
+          continue
+        }
+        alternatives.push(`(?<![A-Za-z0-9_])${escapeRegExp(value)}(?![A-Za-z0-9_])`)
+      } else if ([...value].length >= 2) {
+        alternatives.push(escapeRegExp(value))
+      } else {
+        alternatives.push(contextualModelPart(value))
+      }
+      continue
     }
     if (ASCII_WORD.test(value)) {
       // One or two ASCII letters are ordinary prose far too often. Private-source
@@ -502,8 +549,16 @@ const replacePathRoot = (text, root, label) => {
 export function cleanText(text, { redact = value => value, home = homedir(), maxLength = TEXT_MAX, paths = [], replacements = [], strictNames = false, redactPaths = true } = {}) {
   let out = redactSecretsForLog(redact(String(text ?? '')))
   out = out.replace(URL_USERINFO, '$1[hidden]@')
-  out = redactQueryCredentials(out)
   for (const [pattern, replacement] of CREDENTIALS) out = out.replace(pattern, replacement)
+  const queryCleaned = redactQueryCredentials(out)
+  out = queryCleaned.text
+  if (queryCleaned.keySpans.length === 0) {
+    out = out.replace(KEY_VALUE_CREDENTIAL_RE, '$1[hidden]')
+  } else {
+    out = out.replace(KEY_VALUE_CREDENTIAL_RE, (match, prefix, offset) => (
+      containingSpan(queryCleaned.keySpans, offset) !== undefined ? match : `${prefix}[hidden]`
+    ))
+  }
   const named = [...replacements]
     .map(item => Array.isArray(item) ? item : [item?.value, item?.label, item?.kind])
     .filter(([value, label]) => typeof value === 'string' && value !== '' && typeof label === 'string' && label !== '')
@@ -747,14 +802,14 @@ export function install(rt) {
     const facts = customModelFacts()
     const pairs = []
     const seen = new Set()
-    const add = (value) => {
+    const add = (value, kind) => {
       if (typeof value !== 'string' || value === '' || seen.has(value)) return
       seen.add(value)
-      pairs.push([value, 'custom/[hidden]', 'model'])
+      pairs.push([value, 'custom/[hidden]', kind])
     }
-    for (const value of facts.refs) add(value)
-    for (const value of facts.providers) add(value)
-    for (const value of facts.models) add(value)
+    for (const value of facts.refs) add(value, 'model-ref')
+    for (const value of facts.providers) add(value, 'model-part')
+    for (const value of facts.models) add(value, 'model-part')
     return pairs
   }
 
@@ -815,6 +870,35 @@ export function install(rt) {
     } catch {}
     return false
   }
+  const KNOWN_ENTRY_KEYS = new Set([
+    'time', 'level', 'source', 'text', 'stack',
+    'code', 'status', 'requestId',
+    'provider', 'model', 'appliedModel', 'modelRef',
+    'bot', 'where', 'sessionId', 'botId',
+  ])
+  const sanitizeExtraValue = (value, cleanBody, stack = new WeakSet()) => {
+    if (typeof value === 'string') return cleanBody(value)
+    if (value === null || typeof value !== 'object') return value
+    if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString()
+    if (value instanceof URL) return cleanBody(value.href)
+    if (value instanceof Error) return cleanBody(errorText(value))
+    if (stack.has(value)) return '[circular]'
+    stack.add(value)
+    try {
+      if (Array.isArray(value)) return value.map(item => sanitizeExtraValue(item, cleanBody, stack))
+      const proto = Object.getPrototypeOf(value)
+      if (proto !== Object.prototype && proto !== null && typeof value.toJSON === 'function') {
+        return sanitizeExtraValue(value.toJSON(), cleanBody, stack)
+      }
+      const out = {}
+      for (const [key, item] of Object.entries(value)) {
+        out[cleanBody(key)] = sanitizeExtraValue(item, cleanBody, stack)
+      }
+      return out
+    } finally {
+      stack.delete(value)
+    }
+  }
   const privateWhere = (info, value) => {
     if (typeof value !== 'string' || value === '') return false
     for (const [key, room] of info.rooms) {
@@ -822,6 +906,19 @@ export function install(rt) {
         if (typeof term !== 'string' || term === '') continue
         if (value === term || value.includes(`"${term}"`)) return true
       }
+    }
+    for (const archive of rt.state?.privateArchives ?? []) {
+      for (const term of [archive?.id, archive?.name]) {
+        if (typeof term !== 'string' || term === '') continue
+        if (value === term || value.includes(`"${term}"`)) return true
+      }
+      if (typeof archive?.archivePath === 'string' && archive.archivePath !== '' && value.includes(archive.archivePath)) {
+        return true
+      }
+    }
+    for (const term of [...info.botIds, ...info.botNames]) {
+      if (typeof term !== 'string' || term === '') continue
+      if (value === term || value.includes(`"${term}"`)) return true
     }
     return false
   }
@@ -836,7 +933,7 @@ export function install(rt) {
     }
     return out
   }
-  const sanitizeEntry = (entry) => {
+  const sanitizeEntryWithMeta = (entry) => {
     const info = privateInfo()
     // Ownership is decided from the raw structured identifiers before any cleaning.
     // Only then is free text scrubbed, with short private names included for a
@@ -845,7 +942,9 @@ export function install(rt) {
     const botIdIsPrivate = privateBotRef(info, entry.botId)
     const botIsPrivate = privateBotRef(info, entry.bot) || botIdIsPrivate || sessionIsPrivate
     const whereIsPrivate = privateWhere(info, entry.where)
-    const privateSource = botIsPrivate || sessionIsPrivate || whereIsPrivate
+    const roomIdIsPrivate = typeof entry.roomId === 'string' && info.rooms.has(entry.roomId)
+    const archiveIdIsPrivate = typeof entry.archiveId === 'string' && info.botIds.has(entry.archiveId)
+    const privateSource = botIsPrivate || sessionIsPrivate || whereIsPrivate || roomIdIsPrivate || archiveIdIsPrivate
     const cleanBody = value => cleanStrict(value, privateSource)
     const out = {
       ...entry,
@@ -854,6 +953,7 @@ export function install(rt) {
     }
     for (const key of ['code', 'status', 'requestId']) {
       if (typeof out[key] === 'string') out[key] = cleanTechnical(out[key])
+      else if (out[key] !== null && typeof out[key] === 'object') out[key] = sanitizeExtraValue(out[key], cleanBody)
     }
     const modelFacts = customModelFacts()
     let providerIsCustom = false
@@ -881,8 +981,12 @@ export function install(rt) {
     else if (typeof out.sessionId === 'string') out.sessionId = cleanTechnical(out.sessionId)
     if (botIsPrivate || botIdIsPrivate) delete out.botId
     else if (typeof out.botId === 'string') out.botId = cleanTechnical(out.botId)
-    return out
+    for (const key of Object.keys(out)) {
+      if (!KNOWN_ENTRY_KEYS.has(key)) out[key] = sanitizeExtraValue(out[key], cleanBody)
+    }
+    return { entry: out, privateSource }
   }
+  const sanitizeEntry = entry => sanitizeEntryWithMeta(entry).entry
 
   // Entries from earlier runs, read once; new ones are kept apart until then.
   const earlier = toFile
@@ -922,11 +1026,11 @@ export function install(rt) {
     // Frames only: the first line repeats the message, which is already the text.
     const frames = typeof stack === 'string' ? stack.split('\n').filter(line => /^\s+at /.test(line)).slice(0, STACK_LINES).map(line => line.trim()) : []
     if (frames.length > 0) entry.stack = frames.join('\n')
-    const stored = sanitizeEntry(entry)
+    const { entry: stored, privateSource } = sanitizeEntryWithMeta(entry)
     fresh.push(stored)
     if (fresh.length > KEEP) fresh = fresh.slice(-KEEP)
     append(stored)
-    if (level === 'error' || (level === 'warn' && typeof stack === 'string' && stack !== '')) {
+    if (!privateSource && (level === 'error' || (level === 'warn' && typeof stack === 'string' && stack !== ''))) {
       const errName = errorName ?? /^([A-Za-z][A-Za-z0-9_]*Error)\b/.exec(String(text ?? ''))?.[1]
       void rt.telemetry?.noteError({
         source: source === 'api' ? 'host' : source,

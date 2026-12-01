@@ -987,3 +987,150 @@ test('cleanText redacts query credentials with balanced parens, IPv6 file URIs, 
   })
   assert.equal(encodedRoute, 'GET /bots/[private Bot]/messages and GET /bots/[private Bot]/status')
 })
+
+test('cleanText redacts query authorization, Bearer/Basic decoded & encoded forms, and preserves unrelated query params', () => {
+  // 1. `?authorization=` opaque token and decoded/encoded Bearer & Basic tokens.
+  assert.equal(
+    cleanText('GET https://example.test/?authorization=OpaqueToken123&mode=preview', { home: '' }),
+    'GET https://example.test/?authorization=[hidden]&mode=preview',
+  )
+  assert.equal(
+    cleanText('GET https://example.test/?auth=Bearer secretToken123&mode=preview', { home: '' }),
+    'GET https://example.test/?auth=[hidden]&mode=preview',
+  )
+  assert.equal(
+    cleanText('GET https://example.test/?auth=Bearer secret(tail)&mode=preview (https://example.test/?auth=Basic YTox)', { home: '' }),
+    'GET https://example.test/?auth=[hidden]&mode=preview (https://example.test/?auth=[hidden])',
+  )
+  assert.equal(
+    cleanText('GET https://example.test/?auth=Bearer%20abc%2Fdefsecret&mode=preview and ?other=Bearer%20secretToken123&other2=Basic+YTox&v=1', { home: '' }),
+    'GET https://example.test/?auth=[hidden]&mode=preview and ?other=Bearer%20[hidden]&other2=Basic+[hidden]&v=1',
+  )
+  assert.equal(
+    cleanText('Authorization: Basic YTox and Authorization: Bearer secretToken123 and Authorization: Opaque&tail#frag', { home: '' }),
+    'Authorization: Basic [hidden] and Authorization: Bearer [hidden] and Authorization: [hidden]',
+  )
+  // Idempotent on second clean pass.
+  const cleanedAuth = cleanText('Authorization: Bearer secretToken123 and Authorization: Basic YTox', { home: '' })
+  assert.equal(cleanText(cleanedAuth, { home: '' }), cleanedAuth)
+
+  // 2. Non-credential query keys containing `password`/`secret` substrings must not swallow neighboring params.
+  assert.equal(
+    cleanText('GET https://example.test/?show_password=false&mode=preview&my.password=false&view=1', { home: '' }),
+    'GET https://example.test/?show_password=false&mode=preview&my.password=false&view=1',
+  )
+  // Standalone credential fields still consume `&` and `#` (even `&k=v`-shaped passwords).
+  assert.equal(
+    cleanText('password=foo&bar=baz api_key=abc&def#ghi', { home: '' }),
+    'password=[hidden] api_key=[hidden]',
+  )
+})
+
+test('cleanText scrubs URL-encoded private names in query values and avoids prose over-redaction for short/generic custom model parts', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-query-model-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  t.mock.method(console, 'error', () => {})
+  const rt = host(home, {
+    state: {
+      bots: {
+        pub: { id: 'pub', name: 'Chief', model: 'gw/chat', appliedModel: 'ai/in' },
+        priv: { id: 'priv', name: '秘', private: true, model: 'deepseek/deepseek-chat' },
+      },
+      mainBotIds: ['pub'],
+      rooms: {
+        r1: { id: 'r1', name: 'Secret Council', members: ['pub', 'priv'] },
+      },
+    },
+  })
+  rt.noteFailure({
+    source: 'api',
+    text: 'GET /api/rooms?room=Secret%20Council&alt=Secret+Council&bot=%e7%a7%98&ok=1 failed in own chat for gw/chat and ai/in (provider=gw model=chat provider=ai model=in)',
+    bot: 'Chief',
+    where: 'own chat',
+    provider: 'gw',
+    model: 'chat',
+  })
+  const [entry] = await rt.diagnostics.entries()
+  assert.equal(entry.where, 'own chat', 'generic custom model part `chat` must not corrupt `own chat`')
+  assert.equal(entry.provider, 'custom/[hidden]')
+  assert.equal(entry.model, 'custom/[hidden]')
+  assert.equal(entry.text.includes('Secret%20Council'), false)
+  assert.equal(entry.text.includes('Secret+Council'), false)
+  assert.equal(entry.text.includes('%e7%a7%98'), false)
+  assert.equal(entry.text.includes('gw/chat'), false)
+  assert.equal(entry.text.includes('ai/in'), false)
+  assert.match(entry.text, /\?room=\[private group\]&alt=\[private group\]&bot=\[private Bot\]&ok=1/)
+  assert.match(entry.text, /failed in own chat for custom\/\[hidden\] and custom\/\[hidden\]/)
+  assert.match(entry.text, /\(provider=custom\/\[hidden\] model=custom\/\[hidden\] provider=custom\/\[hidden\] model=custom\/\[hidden\]\)/)
+  await rt.stop()
+})
+
+test('noteFailure deep-sanitizes arbitrary extended fields and blocks telemetry.noteError for private sources without sessionId', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-diag-extra-fields-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  t.mock.method(console, 'error', () => {})
+  const telemetryCalls = []
+  const rt = host(home, {
+    telemetry: { noteError: payload => telemetryCalls.push(payload) },
+    state: {
+      bots: {
+        pub: { id: 'pub', name: 'Chief', model: 'deepseek/deepseek-chat' },
+        priv: { id: 'priv', name: 'PrivateDiary', private: true, workDir: '/private/diary' },
+      },
+      mainBotIds: ['pub'],
+      rooms: {
+        rPriv: { id: 'rPriv', name: 'Secret Council', members: ['pub', 'priv'] },
+      },
+      privateArchives: [
+        { id: 'arch-1', name: 'OldDiary', archivePath: '/private/archives/arch-1', sessionIds: ['as-1'] },
+      ],
+    },
+  })
+
+  const cyclic = { label: 'PrivateDiary', url: new URL('https://u:p@example.test/?authorization=OpaqueSecret123&ok=1') }
+  cyclic.self = cyclic
+  const nullProto = Object.assign(Object.create(null), { secret: 'sk-abcdef123456', path: '/Users/Shared/secret.txt' })
+
+  // 1. Private group identified ONLY via `where` (no sessionId, no bot/botId) must NOT call telemetry.noteError,
+  //    and extended fields (nested objects, arrays, null-proto, URL, Error, cycles) must be sanitized before disk write.
+  rt.noteFailure({
+    source: 'turn',
+    text: 'group turn error',
+    where: 'group "Secret Council"',
+    detail: 'token Bearer secretToken123 at /private/diary/note.md',
+    nested: { list: ['PrivateDiary', nullProto], err: new Error('fail at /Users/Shared/key.pem'), cyclic },
+  })
+  // 2. Private archive identified ONLY via `where` or `archiveId` (no sessionId) must also be gated from telemetry.
+  rt.noteFailure({
+    source: 'host',
+    text: 'archive load failed',
+    where: '/private/archives/arch-1',
+    archiveDetail: 'OldDiary sk-9876543210ab',
+  })
+  rt.noteFailure({
+    source: 'host',
+    text: 'archive cleanup failed',
+    archiveId: 'arch-1',
+  })
+  // 3. Public error still reaches telemetry.noteError while its extended fields are still sanitized.
+  rt.noteFailure({
+    source: 'host',
+    text: 'public failure',
+    bot: 'Chief',
+    where: 'own chat',
+    extra: { raw: 'https://example.test/?authorization=PublicLeak123&ok=1' },
+  })
+
+  await rt.stop()
+  assert.equal(telemetryCalls.length, 1, 'only the non-private error may reach telemetry.noteError')
+  assert.equal(telemetryCalls[0].bot, 'Chief')
+
+  const rawLog = readFileSync(join(home, 'logs', 'diagnostics.jsonl'), 'utf8')
+  for (const leaked of ['PrivateDiary', 'Secret Council', 'OldDiary', 'arch-1', 'secretToken123', 'OpaqueSecret123', 'PublicLeak123', 'sk-abcdef123456', 'sk-9876543210ab', '/private/diary', '/private/archives', '/Users/Shared', 'u:p']) {
+    assert.equal(rawLog.includes(leaked), false, `diagnostics.jsonl leaked: ${leaked}`)
+  }
+  const [first, , , fourth] = await host(home, { state: rt.state }).diagnostics.entries()
+  assert.equal(first.nested.cyclic.self, '[circular]')
+  assert.equal(first.nested.list[1].secret, 'sk-[hidden]')
+  assert.equal(fourth.extra.raw, 'https://example.test/?authorization=[hidden]&ok=1')
+})

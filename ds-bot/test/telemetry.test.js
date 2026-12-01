@@ -1056,3 +1056,124 @@ test('consent withdrawal paired with a blocked DSH settings write still disables
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('re-enabling usage or errors while an earlier revocation awaits slow settings.mutate resumes reporting immediately', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-reoptin-race-'))
+  let releaseMutate = () => {}
+  let mutateStarted
+  const started = new Promise(resolve => { mutateStarted = resolve })
+  const gate = new Promise(resolve => { releaseMutate = resolve })
+  let clock = Date.parse('2026-11-25T10:00:00Z')
+  const env = makeRt(home, {
+    now: () => clock,
+    settings: {
+      writable: true,
+      describe: () => [],
+      mutate: async () => {
+        mutateStarted()
+        await gate
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: true })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(env.sent.filter(payload => payload.type === 'daily').length, 1)
+
+    // Move to the next day so a fresh daily ping is eligible.
+    clock = Date.parse('2026-11-26T10:00:00Z')
+
+    // Revocation stalls in settings.mutate...
+    const revoking = env.rt.telemetry.update({ usage: false, errors: false, dshSessionLog: false })
+    await started
+
+    // ...and the user immediately re-enables both channels before settings.mutate finishes.
+    await env.rt.telemetry.update({ usage: true, errors: true })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(env.sent.filter(payload => payload.type === 'daily').length, 2, 're-enabling usage must not stay suppressed by the superseded revocation')
+    assert.equal(
+      await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns', stack: 'at f (/x/ds-bot/src/host/turns.js:1:1)' }),
+      true,
+      're-enabling errors must not stay suppressed by the superseded revocation',
+    )
+
+    releaseMutate()
+    await revoking
+    assert.equal(env.rt.telemetry.status().usage, true)
+    assert.equal(env.rt.telemetry.status().errors, true)
+  } finally {
+    releaseMutate()
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('explicit noticeAccepted: false invalidates stalled in-flight dshSessionLog and dshFeedbackTelemetry opt-ins', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-withdraw-dsh-'))
+  let releaseMutate = () => {}
+  let mutateStarted
+  const started = new Promise(resolve => { mutateStarted = resolve })
+  const gate = new Promise(resolve => { releaseMutate = resolve })
+  const env = makeRt(home, {
+    settings: {
+      writable: true,
+      describe: () => [],
+      mutate: async () => {
+        mutateStarted()
+        await gate
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: false })
+    const optingIn = env.rt.telemetry.update({ dshSessionLog: true, dshFeedbackTelemetry: true })
+    await started
+
+    await env.rt.telemetry.update({ noticeAccepted: false })
+    releaseMutate()
+    await optingIn
+
+    const st = env.rt.telemetry.status()
+    assert.equal(st.noticeAccepted, false)
+    assert.equal(st.dshSessionLog, false, 'stale in-flight dshSessionLog opt-in must not commit after noticeAccepted: false')
+    assert.equal(st.dshFeedbackTelemetry, false, 'stale in-flight dshFeedbackTelemetry opt-in must not commit after noticeAccepted: false')
+  } finally {
+    releaseMutate()
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('telemetry blocks noteError and marks private-member rooms and private archives as private', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-private-where-'))
+  const env = makeRt(home)
+  env.rt.state.rooms.rPriv = {
+    id: 'rPriv',
+    name: 'Secret Council',
+    sessionId: 'rPriv-sess',
+    members: ['pub1', 'priv1'],
+    sessions: { pub1: 'rPriv-pub-sess', priv1: 'rPriv-priv-sess' },
+  }
+  env.rt.state.privateArchives.push({ id: 'arch-2', name: 'OldDiary', archivePath: '/private/archives/arch-2', sessionIds: ['arch-2-sess'] })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: true })
+    assert.equal(env.rt.telemetry.isPrivateSession('rPriv-sess'), true)
+    assert.equal(env.rt.telemetry.isPrivateSession('rPriv-pub-sess'), true)
+    assert.equal(
+      await env.rt.telemetry.noteError({ source: 'turn', errorName: 'TypeError', where: 'group "Secret Council"' }),
+      false,
+    )
+    assert.equal(
+      await env.rt.telemetry.noteError({ source: 'turn', errorName: 'TypeError', sessionId: 'rPriv-pub-sess' }),
+      false,
+    )
+    assert.equal(
+      await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', where: '/private/archives/arch-2' }),
+      false,
+    )
+    assert.equal(env.sent.filter(payload => payload.type === 'error').length, 0)
+  } finally {
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
