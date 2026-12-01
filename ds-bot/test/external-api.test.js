@@ -900,7 +900,7 @@ test('dismissing a question carried to a new chat part stops its API run', async
   }
   h.ctx.workspaceRegistry.archiveSession = async () => {}
   h.rt.botOf('b1').failures = { [oldId]: { code: 'CONTEXT_WINDOW_EXCEEDED' } }
-  assert.deepEqual(await h.rt.recoverOverflowPart('b1', oldId), { sessionId: freshId })
+  assert.deepEqual(await h.rt.recoverNewPart('b1', oldId), { sessionId: freshId })
   assert.equal(h.rt.state.questions[oldId], undefined)
   assert.equal(h.rt.state.questions[freshId].id, run.pendingAction.actionId)
   assert.equal(h.rt.state.questions[freshId].callSessionId, oldId)
@@ -911,6 +911,74 @@ test('dismissing a question carried to a new chat part stops its API run', async
   assert.equal(stopped.status, 'stopped')
   assert.equal(stopped.pendingAction, null)
   assert.equal(stopped.error.code, 'api/cancelled')
+})
+
+test('new-part after an input-content block keeps old history and waits for new input', async t => {
+  const oldId = 'b1-old'
+  const freshId = 'b1-fresh'
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, text, emitSessionEvent, nextSeq }) {
+      const failure = {
+        code: 'INVALID_REQUEST',
+        message: '400 {"error":{"code":"data_inspection_failed","message":"Blocked input"}}',
+      }
+      const reason = text === 'Blocked historical message'
+        ? { kind: 'error', error: failure }
+        : { kind: 'completed' }
+      emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason } })
+    },
+  })
+  t.after(h.stop)
+  const archived = []
+  h.ctx.workspaceRegistry.archiveSession = async id => { archived.push(id) }
+  await h.rt.load()
+  const bot = h.rt.botOf('b1')
+  bot.sessionId = oldId
+  bot.segments = [{ sessionId: 'b1-older', endedAt: 1, note: 'Do not carry this prior summary' }]
+  await h.rt.save()
+  const part = id => {
+    const session = h.ensureSession(id)
+    session.eventAt = seq => session.events.find(event => event.seq === seq)
+    const agent = h.agents.get(id)
+    agent.inbox = { nextStep: [], nextTurn: [] }
+    agent.whenIdle = async () => {}
+    agent.runMaintenance = async job => job(AbortSignal.timeout(5000))
+    return agent
+  }
+  const old = part(oldId)
+  h.rt.teamFolder = () => old.session.header.cwd
+  h.rt.createSession = async () => { part(freshId); return freshId }
+  const recover = (botId, sessionId) => h.rt.channelCall('new-part', { botId, sessionId })
+  const send = (sessionId, text) => h.rt.channelCall('send', { sessionId, requestId: `test-${sessionId}`, text, ownerComposer: true })
+
+  assert.equal((await send(oldId, 'Blocked historical message')).ok, true)
+  assert.equal(bot.failures?.[oldId]?.code, 'INPUT_CONTENT_BLOCKED')
+  assert.equal((await recover('b2', oldId)).ok, false)
+  old.status = 'running'
+  assert.match((await recover('b1', oldId)).error.message, /finish/)
+  old.status = 'idle'
+  const readOnly = h.rt.readOnly
+  h.rt.readOnly = () => 'test read-only'
+  assert.match((await recover('b1', oldId)).error.message, /read-only/)
+  h.rt.readOnly = readOnly
+
+  assert.deepEqual(await recover('b1', oldId), { ok: true, value: { sessionId: freshId } })
+  assert.equal(bot.sessionId, freshId)
+  assert.equal(bot.failures, undefined)
+  assert.deepEqual(archived, [oldId])
+  const earlier = await h.rt.channelCall('earlier', { sessionId: freshId })
+  assert.equal(earlier.ok, true)
+  assert.match(JSON.stringify(earlier.value.items), /Blocked historical message/)
+  assert.equal(bot.segments[0].note, 'Do not carry this prior summary')
+  assert.equal(bot.segments.at(-1).note, undefined)
+  assert.deepEqual(h.agents.get(freshId).followups, [])
+  assert.deepEqual(h.ensureSession(freshId).events, [])
+  assert.deepEqual(h.prompted.map(prompt => prompt.sessionId), [oldId])
+  assert.equal((await recover('b1', oldId)).ok, false)
+  assert.equal((await recover('b1', freshId)).ok, false)
+
+  assert.equal((await send(freshId, 'A new ordinary question')).ok, true)
+  assert.deepEqual(h.prompted.at(-1).content, [{ type: 'text', text: 'A new ordinary question' }])
 })
 
 test('group chat multi-member batch settlement collects ordered replies', async (t) => {

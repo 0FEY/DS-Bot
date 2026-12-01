@@ -20,7 +20,7 @@ import { LlmError, createAssistantMessage, createSystemMessage, createUserMessag
 import { openTurnAt } from './btw.js'
 import { AUTO_SWITCH_RESUME_LIMIT, HANDOFF_ACK, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isSilentTurnText, LOCAL_AGENT_SESSION_LOST_LIMIT, REPLY_KIND, SOURCE_KIND } from './constants.js'
 import { BLOCKING_CODES, PAUSED_CODES } from './turns.js'
-import { normalizeFailureCode } from './overload.js'
+import { INPUT_CONTENT_BLOCKED, normalizeFailureCode } from './overload.js'
 import { DEFAULT_BYTES_PER_TOKEN, computeHandoffBudget, countMessageAttachments, fitHandoffHistory, measureMessagesBytes, utf8Bytes } from './handoff-budget.js'
 import { FORWARDED_UNKNOWN_SOURCE_KIND, isContextOnlyMessage, isContextOnlySource, isSilentBotSource } from './context-messages.js'
 import { buildCheckpointPack, extractToolTrail, toolArgSummary as summarizeToolArg } from './context-pack.js'
@@ -3354,7 +3354,7 @@ export function install(rt) {
     if (typeof id === 'string' && id !== '') autoSwitchChains.delete(id)
   }
 
-  function startSwitch(agent, { idle = false, resume = false, carry = [], carriedIds, info, joined, overflow = false, runtimeLost = false, failed, bare = false, folder = false, cutoff = false, engine = false, preset = false, hard = overflow || runtimeLost || folder || engine || cutoff || preset } = {}) {
+  function startSwitch(agent, { idle = false, resume = false, carry = [], carriedIds, info, joined, overflow = false, contentBlocked = false, runtimeLost = false, failed, bare = false, folder = false, cutoff = false, engine = false, preset = false, hard = overflow || contentBlocked || runtimeLost || folder || engine || cutoff || preset } = {}) {
     const place = placeOf(agent.id)
     if (place === undefined || switches.has(agent.id) || readOnly()) return false
     if (idle && !isAgentIdle(agent)) return false
@@ -3366,7 +3366,7 @@ export function install(rt) {
       }
     }
     const resumeOrigin = resume || place.botId === undefined ? rt.holdImOrigin?.(agent.id) : undefined
-    const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, runtimeLost, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
+    const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, contentBlocked, runtimeLost, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
     switches.set(agent.id, job)
     const done = runSwitch(agent, job)
       .catch(error => {
@@ -3652,7 +3652,7 @@ export function install(rt) {
     const budget = Math.min(RECENT_TOKENS, Math.floor((lines?.check ?? 4 * RECENT_TOKENS) / 4))
     const readLines = () => (job.bare ? { recent: [], earlier: [], tools: [], unlisted: 0, complete: true } : handoffLines(agent.id, { budget, group: effectiveRoom !== undefined, number, activeTurn: job.resume === true }))
     const previous = parts.slice(0, -1).findLast(part => part?.endedAt !== undefined && !Number.isInteger(part.throughSeq)) ?? parts.at(-2)
-    const previousNote = segmentNoteOf(previous)
+    const previousNote = job.contentBlocked ? undefined : segmentNoteOf(previous)
     const earlierNote = previousNote ? { note: previousNote, noteFrom: previous.noteFrom ?? previous.number } : {}
     let carried = job.folder ? await readLines() : undefined
     // Apply the destination byte budget before deciding whether a folder change
@@ -3679,7 +3679,7 @@ export function install(rt) {
     let failure
     const local = localPart(session)
     // The group's own Session only relays; it has no route a note could be written with.
-    if (!job.preset && !job.engine && !job.overflow && job.cutoff !== true && job.runtimeLost !== true && job.failed === undefined && !whole && bot !== undefined) {
+    if (!job.bare && !job.preset && !job.engine && !job.overflow && job.cutoff !== true && job.runtimeLost !== true && job.failed === undefined && !whole && bot !== undefined) {
       try {
         const noteSignal = AbortSignal.any([signal, AbortSignal.timeout(NOTE_TIMEOUT_MS)])
         written = local
@@ -3705,7 +3705,7 @@ export function install(rt) {
       return
     }
     if (failure !== undefined) rt.warn('ds-bot: handoff note for %s failed past the hard line; moving on with the earlier note: %s', name, failure)
-    const fallback = written !== undefined ? undefined
+    const fallback = written !== undefined || job.contentBlocked ? undefined
       : job.engine ? 'engine'
       : job.runtimeLost === true ? 'runtime-lost'
       : whole ? 'whole' : job.failed !== undefined ? 'failure' : job.overflow ? 'overflow' : job.cutoff === true ? 'cutoff' : job.preset ? 'preset' : 'failed'
@@ -3792,7 +3792,7 @@ export function install(rt) {
     // Mark handoffPending before flipping the current-part pointer so a crash between
     // rt.save() and flush #1 lets handOnHeld() reconstruct and deliver the same routable
     // handoff package (including reply routing & joined requests, without stale rpcId).
-    if (state.switching[agent.id] !== undefined) {
+    if (!job.contentBlocked && state.switching[agent.id] !== undefined) {
       const sanitizedInfo = resume && job.info ? carryOriginSource({}, job.info) : undefined
       if (hasRuntimeLostUnread) {
         state.switching[agent.id].runtimeLost = true
@@ -3856,29 +3856,16 @@ export function install(rt) {
         folderRetry.set(freshId, Date.now() + FOLDER_RETRY_MS)
         rt.warn('ds-bot: the fresh part of %s did not start in %s; it works in %s', name, intended, cwd)
       }
-      const engine = job.engine ? rt.engineNameOf?.(bot.model ?? bot.appliedModel) : undefined
-      const targetWindow = await targetWindowTokensOf(bot, session, lines?.window)
-      // When runtime-lost recovery will forward unread requests verbatim (with
-      // full text and attachments), reserve budget for those originals instead of
-      // pinning a second clipped transcript copy in the handoff body.
-      const budgetUnread = hasRuntimeLostUnread
-        ? unreadRequestsForRuntimeLost(session, agent.id, job, { markOriginSent: false })
-        : []
-      const budgetCarry = budgetUnread.length > 0 ? [...budgetUnread, ...job.carry] : job.carry
-      budgeted = applyHandoffBudget(carried, {
-        session,
-        targetWindowTokens: targetWindow,
-        noteBody: noteText(segment) ?? '',
-        carry: budgetCarry,
-        held,
-        maxHistoryTokens: budget + LIST_TOKENS + TOOL_TRAIL_TOKENS,
-        pinCurrentTurn: !hasRuntimeLostUnread,
-      })
-      // Keep the persisted fallback and rendered note text honest if concurrent
-      // input or a model change tightened the final budget after the whole check.
-      if (segment.fallback === 'whole' && budgeted.whole !== true) {
-        segment.fallback = 'trimmed'
-        await rt.save()
+      if (!job.contentBlocked) {
+        const engine = job.engine ? rt.engineNameOf?.(bot.model ?? bot.appliedModel) : undefined
+        const targetWindow = await targetWindowTokensOf(bot, session, lines?.window)
+        // When runtime-lost recovery will forward unread requests verbatim (with
+        // full text and attachments), reserve budget for those originals instead of
+        // pinning a second clipped transcript copy in the handoff body.
+        const budgetUnread = hasRuntimeLostUnread
+          ? unreadRequestsForRuntimeLost(session, agent.id, job, { markOriginSent: false })
+          : []
+        const budgetCarry = budgetUnread.length > 0 ? [...budgetUnread, ...job.carry] : job.carry
         budgeted = applyHandoffBudget(carried, {
           session,
           targetWindowTokens: targetWindow,
@@ -3888,30 +3875,45 @@ export function install(rt) {
           maxHistoryTokens: budget + LIST_TOKENS + TOOL_TRAIL_TOKENS,
           pinCurrentTurn: !hasRuntimeLostUnread,
         })
-      }
-      const text = handoffPackage({ room: effectiveRoom, self: bot === undefined, segment, lines: budgeted, number: number + 1, resume: handoffResume, overflow: job.overflow, cutoff: job.cutoff === true, runtimeLost: job.runtimeLost === true, failed: job.failed, bare: job.bare, folder, engine, preset: job.preset })
-      freshParts.set(freshId, estimateTokens(text))
-      const handoffSrc = handoffSource(job, handoffResume, { omitOrigin: hasRuntimeLostUnread })
-      const matchesHandoff = (m) => m?.source?.handoff === true
-        && (handoffSrc.exchangeId === undefined || m.source?.exchangeId === handoffSrc.exchangeId)
-      fresh.followup(createUserMessage({ content: [{ type: 'text', text }], source: handoffSrc }))
-      const handoffConfirmed = await confirmHandoffFlushed(fresh, matchesHandoff, { justQueued: true })
-      if (handoffConfirmed) {
-        // Handoff package is now durably flushed to the fresh part: clear the pending flag
-        // in memory (persisted on the switch's final save; even on a hard crash before that
-        // save, ensureHandoffDelivered sees the flushed handoff on fresh and skips cleanly).
-        if (state.switching[agent.id] !== undefined) {
-          delete state.switching[agent.id].handoffPending
-          delete state.switching[agent.id].handoffMeta
-          job.handoffCleared = true
+        // Keep the persisted fallback and rendered note text honest if concurrent
+        // input or a model change tightened the final budget after the whole check.
+        if (segment.fallback === 'whole' && budgeted.whole !== true) {
+          segment.fallback = 'trimmed'
+          await rt.save()
+          budgeted = applyHandoffBudget(carried, {
+            session,
+            targetWindowTokens: targetWindow,
+            noteBody: noteText(segment) ?? '',
+            carry: budgetCarry,
+            held,
+            maxHistoryTokens: budget + LIST_TOKENS + TOOL_TRAIL_TOKENS,
+            pinCurrentTurn: !hasRuntimeLostUnread,
+          })
         }
-      } else {
-        // The successor claimed the handoff out of its inbox across flush before
-        // user/message was logged. Keep handoffPending and skip archiving until
-        // heldBack() confirms the logged user/message, while still staging parked/unread
-        // prompts onto fresh immediately so newer prompts cannot overtake them and IM
-        // origin routing stays intact.
-        job.kept = true
+        const text = handoffPackage({ room: effectiveRoom, self: bot === undefined, segment, lines: budgeted, number: number + 1, resume: handoffResume, overflow: job.overflow, cutoff: job.cutoff === true, runtimeLost: job.runtimeLost === true, failed: job.failed, bare: job.bare, folder, engine, preset: job.preset })
+        freshParts.set(freshId, estimateTokens(text))
+        const handoffSrc = handoffSource(job, handoffResume, { omitOrigin: hasRuntimeLostUnread })
+        const matchesHandoff = (m) => m?.source?.handoff === true
+          && (handoffSrc.exchangeId === undefined || m.source?.exchangeId === handoffSrc.exchangeId)
+        fresh.followup(createUserMessage({ content: [{ type: 'text', text }], source: handoffSrc }))
+        const handoffConfirmed = await confirmHandoffFlushed(fresh, matchesHandoff, { justQueued: true })
+        if (handoffConfirmed) {
+          // Handoff package is now durably flushed to the fresh part: clear the pending flag
+          // in memory (persisted on the switch's final save; even on a hard crash before that
+          // save, ensureHandoffDelivered sees the flushed handoff on fresh and skips cleanly).
+          if (state.switching[agent.id] !== undefined) {
+            delete state.switching[agent.id].handoffPending
+            delete state.switching[agent.id].handoffMeta
+            job.handoffCleared = true
+          }
+        } else {
+          // The successor claimed the handoff out of its inbox across flush before
+          // user/message was logged. Keep handoffPending and skip archiving until
+          // heldBack() confirms the logged user/message, while still staging parked/unread
+          // prompts onto fresh immediately so newer prompts cannot overtake them and IM
+          // origin routing stays intact.
+          job.kept = true
+        }
       }
       const heldIds = new Set(held.map(m => m?.id).filter(Boolean))
       for (const message of job.carry.splice(0)) {
@@ -4302,7 +4304,7 @@ export function install(rt) {
   // below the line, so the same refusal then keeps its real error there.
   async function overflowed(agent, failure) {
     if (failure?.code === OVERFLOW) return true
-    if (failure?.code !== 'INVALID_REQUEST') return false
+    if (failure?.code !== 'INVALID_REQUEST' || normalizeFailureCode(failure) === INPUT_CONTENT_BLOCKED) return false
     const message = String(failure.message ?? '')
     if (failure.status === 413 || TOO_LARGE.test(message) || isContextWindowExceededError(message)) return true
     if (localPart(agent.session)) return false
@@ -4573,7 +4575,7 @@ export function install(rt) {
     // non-blocking here as the LOCAL_AGENT_BUSY turnFailure already yields (#2555).
     const failError = end?.data?.reason?.error ?? end?.data?.reason?.failure
     const failCode = failError === undefined || failError === null ? undefined : normalizeFailureCode(failError)
-    if (failCode !== undefined && (BLOCKING_CODES.has(failCode) || PAUSED_CODES.has(failCode) || failCode === 'LOCAL_AGENT_SESSION_LOST' || failCode === 'CONTEXT_WINDOW_EXCEEDED')) return
+    if (failCode !== undefined && (BLOCKING_CODES.has(failCode) || PAUSED_CODES.has(failCode) || failCode === 'LOCAL_AGENT_SESSION_LOST' || failCode === OVERFLOW || failCode === INPUT_CONTENT_BLOCKED)) return
     const id = agent.id
     if (!rt.isBotSession(id) || switches.has(id) || rt.live.get(id)?.lastSwitched || rt.isHandingOff?.(id)) return
     const nextTurn = agent.inbox?.nextTurn ?? []
@@ -5546,27 +5548,30 @@ export function install(rt) {
     keepLocalAgentBinding: !PERMANENT_RETIRE_REASONS.has(reason),
   }))
 
-  // User-initiated recovery escape hatch for continuous unrecoverable context overflow
-  // when automatic part switching cannot make room (L6): starts a clean bare part
-  // without carrying the overflowing tail so the user is never stuck.
-  async function recoverOverflowPart(botId, sessionId) {
+  async function recoverNewPart(botId, sessionId) {
     await rt.load()
     if (readOnly()) throw new Error('DS Bot is read-only in this window')
     const bot = rt.botOf(botId)
     if (bot === undefined) throw new Error('Unknown Bot')
     const targetId = sessionId ?? rt.chatOf(bot.id)
     const place = placeOf(targetId)
-    if (place === undefined || place.botId !== bot.id) throw new Error('Unknown conversation part')
+    const isCurrent = () => place?.botId === bot.id && threadTargetOf(targetId, place) === targetId
+    if (!isCurrent()) throw new Error('Unknown conversation part')
     if (switches.has(targetId)) throw new Error('This conversation is already moving to a new part')
     const agent = await rt.resolveAgent(targetId)
     if (!isAgentIdle(agent)) throw new Error('Wait for the current turn to finish before starting a new part')
-    const lastFailure = lastTurnEnd(agent)?.data?.reason?.kind === 'error' ? lastTurnEnd(agent).data.reason.error : undefined
-    const recordedOverflow = bot.failures?.[targetId]?.code === OVERFLOW
-    const liveOverflow = lastFailure !== undefined && await overflowed(agent, lastFailure)
-    if (!recordedOverflow && !liveOverflow) {
-      throw new Error('This conversation does not need an overflow recovery switch')
+    const end = lastTurnEnd(agent)
+    const reason = end?.data?.reason
+    const lastFailure = reason?.kind === 'error' ? reason.error : undefined
+    const recorded = bot.failures?.[targetId]
+    const contentBlocked = normalizeFailureCode(lastFailure) === INPUT_CONTENT_BLOCKED
+      || (end === undefined && recorded?.code === INPUT_CONTENT_BLOCKED)
+    const overflow = !contentBlocked && (recorded?.code === OVERFLOW || await overflowed(agent, lastFailure))
+    if (!contentBlocked && !overflow) {
+      throw new Error('This conversation does not need a recovery switch')
     }
-    const moved = await startSwitch(agent, { hard: true, idle: true, overflow: true, bare: true, resume: false })
+    if (!isCurrent()) throw new Error('Unknown conversation part')
+    const moved = await startSwitch(agent, { hard: true, idle: true, overflow, contentBlocked, bare: true, resume: false })
     if (moved !== true) throw new Error('Could not start a new part right now')
     if (bot.failures?.[targetId] !== undefined) {
       delete bot.failures[targetId]
@@ -5693,5 +5698,5 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverOverflowPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain })
 }

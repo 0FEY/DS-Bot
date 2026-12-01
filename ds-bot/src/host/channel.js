@@ -914,12 +914,12 @@ export function install(rt) {
           await rt.resumeBot(bot)
           return ok(true)
         }
-        // Recovery escape hatch when continuous context overflow prevents auto-switching.
+        // Recovery after an unrecoverable overflow or recognized input-content block.
         case 'new-part': {
           await rt.load()
           const botId = String(body.botId ?? '')
           const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : undefined
-          return ok(await rt.recoverOverflowPart(botId, sessionId))
+          return ok(await rt.recoverNewPart(botId, sessionId))
         }
         // Recovery when a Bot's foreground Session is gone from the Session library (#1929).
         case 'recover-session': {
