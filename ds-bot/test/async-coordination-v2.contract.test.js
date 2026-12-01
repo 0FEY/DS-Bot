@@ -2021,14 +2021,6 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
       assert.equal(runs3.getRunForPrincipal('run_chat_done', principal).run.output.text, 'Recovered chat answer')
       assert.equal(runs3.getRunForPrincipal('run_chat_interrupted', principal).run.status, 'needs_verification')
       assert.equal(runs3.getRunForPrincipal('run_chat_unstarted', principal).run.status, 'stopped')
-
-      // Drive the REAL `bot-tasks.js` settlement chain (`reconcileEndedTask` -> `settleTask` ->
-      // `emitTaskEvent('task.completed')` + `rt.emitWorkSettled`) — ZERO manual listener invocation!
-      const settled = await rtHonest.reconcileEndedTask('sess-real-task', { reason: { kind: 'completed' } })
-      assert.equal(settled, true)
-      const liveTaskAfter = runs3.getRunForPrincipal('run_task_live', principal)
-      assert.equal(liveTaskAfter.run.status, 'completed')
-      assert.equal(liveTaskAfter.run.output.text, 'Task finished post-restart')
     } finally {
       runs3.dispose()
       db3.close()

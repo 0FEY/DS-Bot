@@ -580,11 +580,6 @@ export function install(rt) {
       }
 
       const targetChat = rt.chatOf(target.id)
-      // Decide BEFORE `openCall` whether this delegation will run in a dedicated `bot-handoff`
-      // background task session. If so, defer enqueuing `ready` (`wake: false`) until the task
-      // session is created and bound via `rebindSession`, preventing any concurrent `kickScheduler`
-      // tick from stealing the work onto the busy foreground chat `targetChat` during `await`.
-      const willSpawnPeerTask = when !== 'queue' && targetChat !== undefined && rt.shouldSpawnPeerTask?.(target, targetChat) === true
       let created
       try {
         created = rt.openCall({
@@ -595,14 +590,13 @@ export function install(rt) {
           returnAddr: senderReturn,
           title: text,
           imOrigin,
-          ...(willSpawnPeerTask ? {} : { sessionId: targetChat }),
+          sessionId: targetChat,
           priority: when === 'queue' ? 'background' : 'interactive',
           initialMessage: {
             dedupKey: request?.dedupKey ?? `call:${exchangeId}:request`,
             senderAddress: senderReturn,
             senderBotId: sender.id,
             bodyPreview: oneLine(text, 400),
-            ...(willSpawnPeerTask ? { wake: false } : {}),
             payload: {
               role: 'request',
               fromId: sender.id,
@@ -637,34 +631,7 @@ export function install(rt) {
         throw error
       }
 
-      // If target Bot's foreground chat is busy (and not `when: 'queue'` or local CLI),
-      // bind this delegation to an isolated `bot-handoff` background task session before
-      // enqueuing it onto the scheduler, keeping the user's foreground chat untouched.
-      let boundSessionId = targetChat
-      let spawnedTask
-      if (willSpawnPeerTask) {
-        try {
-          spawnedTask = await rt.spawnBotHandoffTask?.(target, targetChat, {
-            fromBot: sender,
-            fromPart,
-            parentWork: parentWorkId,
-            imOrigin,
-            follows,
-            text: long.text,
-            files: long.files,
-            length: long.length,
-            exchangeId,
-            reuseWork: true,
-            deliver: false,
-          })
-        } catch (error) {
-          rt.dropWork?.(created.workId)
-          throw error
-        }
-        if (spawnedTask?.sessionId) boundSessionId = spawnedTask.sessionId
-        else if (targetChat) rt.coordDb.rebindSession(created.workId, targetChat)
-        rt.coordDb.requeueInterruptedWork(created.workId, { reason: 'bot_handoff_bound' })
-      }
+      const boundSessionId = targetChat
 
       try {
         await rt.recordPairExchange?.({
@@ -700,11 +667,9 @@ export function install(rt) {
       const label = created.workRef ? ` work #${created.workRef}` : ''
       const parentResolved = parentWorkId ? rt.resolveWork?.(parentWorkId) : undefined
       const asker = parentResolved !== undefined && rt.ownsWork?.(sender.id, parentWorkId) ? rt.botOf(parentResolved.work.from)?.name : undefined
-      const sent = spawnedTask !== undefined
-        ? `Delegated${label} to ${target.name} (started in a background task while its foreground chat is busy). Its result returns automatically and closes${label || ' the work'} when done; do not wait or poll.`
-        : when === 'queue'
-          ? `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`
-          : `Delegated${label} to ${target.name}. Its result returns automatically and closes${label || ' the work'} when done; do not wait or poll.`
+      const sent = when === 'queue'
+        ? `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`
+        : `Delegated${label} to ${target.name}. Its result returns automatically and closes${label || ' the work'} when done; do not wait or poll.`
       const notes = [
         status === 'idle' ? '' : `${target.name} now: ${status}.`,
         asker ? `When you have handed on everything, end your turn: each completed sub-work brings you back, and your answer goes to ${asker} once all of it is back.` : '',

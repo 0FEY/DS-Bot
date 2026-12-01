@@ -1730,24 +1730,8 @@ export function install(rt) {
           await sendText(conn, msg.chat, text(msg.chat.kind === 'group' ? 'unboundGroup' : 'unbound'))
           return
         }
-        if (target.botId === undefined) {
-          await sendText(conn, msg.chat, text('backgroundGroupOnly'))
-          await persistInboundSeen()
-          return
-        }
-        const operationId = inboundKey !== '' ? `im:${conn.platform}:bg:${inboundKey}` : undefined
-        let res
-        try {
-          res = await rt.moveForegroundToBackground({ botId: target.botId, operationId })
-        } catch (error) {
-          const terminal = ['bot/idle', 'bot/stale', 'bot/card-open', 'bot/pending-input', 'bot/unsupported', 'bot/read-only'].includes(error?.code)
-          if (!terminal) releaseInboundSeen()
-          else await persistInboundSeen()
-          await sendText(conn, msg.chat, text(error?.code === 'bot/idle' ? 'idle' : 'backgroundFailed'))
-          return
-        }
         await persistInboundSeen()
-        await sendText(conn, msg.chat, text(res?.moved ? 'backgrounded' : 'idle'))
+        await sendText(conn, msg.chat, text(target.botId === undefined ? 'backgroundGroupOnly' : 'backgroundFailed'))
         return
       }
       let promptMode = 'queue'

@@ -1490,19 +1490,7 @@ export function install(rt) {
           await rt.load()
           return ok(await rt.localAgentsEndpoint(endpoint, body))
         case 'bot-move-to-background': {
-          await rt.load()
-          const botId = typeof body.botId === 'string' && body.botId !== ''
-            ? body.botId
-            : typeof body.sessionId === 'string'
-              ? rt.chatOwners.get(body.sessionId)
-              : undefined
-          if (!botId || rt.botOf(botId) === undefined) return fail('Unknown Bot', 'bot/not-found')
-          return ok(await rt.moveForegroundToBackground({
-            botId,
-            ...(typeof body.sessionId === 'string' && body.sessionId !== '' ? { expectedSessionId: body.sessionId } : {}),
-            ...(typeof body.expectedTurn === 'number' && Number.isInteger(body.expectedTurn) ? { expectedTurn: body.expectedTurn } : {}),
-            ...(typeof body.operationId === 'string' && body.operationId !== '' ? { operationId: body.operationId } : {}),
-          }))
+          return fail('Moving a live turn to a background task has been retired. Queue your message or delegate to another Bot.', 'bot/unsupported')
         }
         case 'bot-steer-queue': {
           await rt.load()
@@ -1773,33 +1761,12 @@ export function install(rt) {
     const requestId = providedRequestId ?? randomUUID()
     const past = rt.pastOwners.get(ref)
     const room = rt.roomOf(ref)
-    let sessionId = ownThreadTarget(ref, past)
+    const sessionId = ownThreadTarget(ref, past)
       ?? (room !== undefined ? rt.sessionOfRoom(room)
         : past !== undefined ? rt.sessionOfRoom(rt.roomOf(past.roomId)) : ref)
-    const ownerBotId = rt.chatOwners.get(sessionId)
     const admittedBefore = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
     if (admittedBefore?.admitted === true) {
       return { sessionId: admittedBefore.sessionId, alreadyAdmitted: true, durable: admittedBefore.durable === true }
-    }
-    let handoffFallback = false
-    if (ownerBotId !== undefined && !rt.groupOwners.has(sessionId) && !rt.taskOwners?.has(sessionId)) {
-      const bot = rt.botOf(ownerBotId)
-      if (rt.mustIsolateHiddenWork?.(bot, sessionId)) {
-        try {
-          sessionId = await rt.handoffForeground(bot, sessionId)
-        } catch (error) {
-          // Before the handoff commits, the incoming message has not been queued
-          // anywhere. Keep it queued for the next turn on the usable current chat
-          // with its original request id (never steering into the hidden peer turn).
-          if (rt.chatOf(ownerBotId) !== sessionId || rt.taskOwners?.has(sessionId)) throw error
-          handoffFallback = true
-          rt.warn('ds-bot: foreground handoff for %s failed before commit; queueing the user message on the current chat: %s', sessionId, error)
-        }
-      }
-    }
-    const admittedAfter = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
-    if (admittedAfter?.admitted === true) {
-      return { sessionId: admittedAfter.sessionId, alreadyAdmitted: true, durable: admittedAfter.durable === true }
     }
     let blocks = content
     if (Array.isArray(files) && files.length > 0) {
@@ -1821,7 +1788,7 @@ export function install(rt) {
       blocks = [...(Array.isArray(content) ? content : []), ...uploaded]
     }
     await rt.ensureCapabilities(sessionId)
-    const promptMode = !handoffFallback && mode === 'steer' ? 'steer' : 'queue'
+    const promptMode = mode === 'steer' ? 'steer' : 'queue'
     // Linked clients choose their own idempotency key; it must not claim another channel's ID.
     const registerOwner = ownerComposer && !requestId.startsWith('im:') && !requestId.startsWith('api:')
     if (registerOwner) {
