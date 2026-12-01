@@ -1329,6 +1329,7 @@ export const ES = {
   Skip: 'Omitir',
   Submit: 'Enviar',
   'Choose all that apply': 'Selecciona todas las que correspondan',
+  "This question wasn't sent to {platform}; answer it here.": 'Esta pregunta no se envió a {platform}; respóndela aquí.',
   'Dismiss question': 'Descartar pregunta',
   Dismiss: 'Descartar',
   Dismissed: 'Descartado',

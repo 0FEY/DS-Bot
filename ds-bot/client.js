@@ -1455,6 +1455,7 @@ var init_zh = __esm({
       Skip: "跳过",
       Submit: "提交",
       "Choose all that apply": "可多选",
+      "This question wasn't sent to {platform}; answer it here.": "这个问题未发送到 {platform}，请在这里回答。",
       "Dismiss question": "关闭问题",
       Dismiss: "关闭",
       Dismissed: "已关闭",
@@ -4790,6 +4791,7 @@ var init_ja = __esm({
       "Skip": "スキップ",
       "Submit": "送信",
       "Choose all that apply": "複数選択可",
+      "This question wasn't sent to {platform}; answer it here.": "この質問は {platform} に送信されませんでした。ここで回答してください。",
       "Dismiss question": "質問を閉じる",
       "Dismiss": "閉じる",
       "Dismissed": "閉じました",
@@ -8721,6 +8723,7 @@ var init_ko = __esm({
       Skip: "건너뛰기",
       Submit: "제출",
       "Choose all that apply": "해당하는 항목 모두 선택",
+      "This question wasn't sent to {platform}; answer it here.": "이 질문은 {platform}(으)로 전송되지 않았습니다. 여기에서 답변하세요.",
       "Dismiss question": "질문 닫기",
       Dismiss: "닫기",
       Dismissed: "닫힘",
@@ -12666,6 +12669,7 @@ var init_es = __esm({
       Skip: "Omitir",
       Submit: "Enviar",
       "Choose all that apply": "Selecciona todas las que correspondan",
+      "This question wasn't sent to {platform}; answer it here.": "Esta pregunta no se envió a {platform}; respóndela aquí.",
       "Dismiss question": "Descartar pregunta",
       Dismiss: "Descartar",
       Dismissed: "Descartado",
@@ -16580,6 +16584,7 @@ var init_fr = __esm({
       "Skip": "Passer",
       "Submit": "Envoyer",
       "Choose all that apply": "Plusieurs choix possibles",
+      "This question wasn't sent to {platform}; answer it here.": "Cette question n’a pas été envoyée sur {platform} ; répondez-y ici.",
       "Dismiss question": "Fermer la question",
       "Dismiss": "Fermer",
       "Dismissed": "Fermé",
@@ -20511,6 +20516,7 @@ var init_de = __esm({
       Skip: "Überspringen",
       Submit: "Absenden",
       "Choose all that apply": "Mehrfachauswahl möglich",
+      "This question wasn't sent to {platform}; answer it here.": "Diese Frage wurde nicht an {platform} gesendet. Beantworte sie hier.",
       "Dismiss question": "Frage schließen",
       Dismiss: "Schließen",
       Dismissed: "Geschlossen",
@@ -40931,6 +40937,92 @@ button.dv-q-opt:active{background:var(--dv-active)}
 // node_modules/deep-view/src/react/index.js
 var DEEP_VIEW_CSS = THEME_CSS + QUESTION_CSS + WIDGET_CSS;
 
+// src/shared/im-platforms.js
+var IM_PLATFORMS = [
+  {
+    id: "telegram",
+    name: "Telegram",
+    fields: [{ key: "token", label: "Bot token", secret: true }],
+    buttons: true,
+    groups: true,
+    help: "https://t.me/BotFather"
+  },
+  {
+    id: "weixin",
+    name: "WeChat",
+    fields: [],
+    buttons: false,
+    groups: false,
+    login: "qr"
+  },
+  {
+    id: "feishu",
+    name: "Feishu / Lark",
+    fields: [
+      { key: "domain", label: "Edition", options: [["feishu", "Feishu"], ["lark", "Lark"]] },
+      { key: "appId", label: "App ID" },
+      { key: "appSecret", label: "App Secret", secret: true }
+    ],
+    buttons: true,
+    groups: true
+  },
+  {
+    id: "dingtalk",
+    name: "DingTalk",
+    fields: [
+      { key: "clientId", label: "Client ID" },
+      { key: "clientSecret", label: "Client Secret", secret: true }
+    ],
+    buttons: false,
+    groups: true
+  },
+  {
+    id: "wecom",
+    name: "WeCom",
+    fields: [
+      { key: "botId", label: "Bot ID" },
+      { key: "secret", label: "Secret", secret: true }
+    ],
+    buttons: true,
+    groups: true
+  },
+  {
+    id: "qq",
+    name: "QQ",
+    fields: [
+      { key: "appId", label: "App ID" },
+      { key: "appSecret", label: "App Secret", secret: true }
+    ],
+    buttons: false,
+    groups: true
+  },
+  {
+    id: "discord",
+    name: "Discord",
+    fields: [{ key: "token", label: "Bot token", secret: true }],
+    buttons: true,
+    groups: true
+  },
+  {
+    id: "slack",
+    name: "Slack",
+    fields: [
+      { key: "appToken", label: "App-Level Token", secret: true, hint: "xapp-" },
+      { key: "botToken", label: "Bot Token", secret: true, hint: "xoxb-" }
+    ],
+    buttons: true,
+    groups: true
+  }
+];
+var imPlatform = (id) => IM_PLATFORMS.find((platform) => platform.id === id);
+var viaOf = (source) => {
+  const rpcId = typeof source?.rpcId === "string" ? source.rpcId : "";
+  if (rpcId.startsWith("im:")) return rpcId.split(":")[1];
+  if (rpcId.startsWith("api:")) return "api";
+  return void 0;
+};
+var viaIsIm = (via) => typeof via === "string" && imPlatform(via) !== void 0;
+
 // src/client/enter-key.js
 var sendsOnEnter = (prefs) => prefs?.enterToSend !== false;
 var runningEnterMode = (prefs) => prefs?.runningEnter === "steer" ? "steer" : "queue";
@@ -41147,6 +41239,8 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
   const ownRef = (0, import_react17.useRef)(null);
   const titleId = (0, import_react17.useId)();
   const options = optionsOf2(question);
+  const withheld = question.imWithheld;
+  const platform = withheld && imPlatform(withheld.platform)?.name;
   const multi = question.multiSelect === true;
   const custom = own.trim();
   const canSubmit = multi ? picked.length > 0 || custom !== "" : custom !== "";
@@ -41254,6 +41348,7 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
         { className: "bt-q-text" },
         (0, import_react17.createElement)("p", { className: "bt-q-title", id: titleId }, question.header ? `${question.header} · ` : "", question.question),
         question.detail ? (0, import_react17.createElement)("div", { className: "bt-q-detail" }, question.detail) : null,
+        withheld ? (0, import_react17.createElement)("div", { className: "bt-q-detail" }, t("This question wasn't sent to {platform}; answer it here.", { platform: platform ? t(platform) : "IM" })) : null,
         raised && multi ? (0, import_react17.createElement)("div", { className: "bt-q-detail" }, t("Choose all that apply")) : null
       ),
       (0, import_react17.createElement)("button", { type: "button", className: "bt-q-x", "aria-label": t("Dismiss question"), title: t("Dismiss"), onClick: onDismiss, disabled: busy }, (0, import_react17.createElement)(CloseIcon))
@@ -51033,92 +51128,6 @@ async function* fileChunks(call2, target) {
     version = part.version;
   }
 }
-
-// src/shared/im-platforms.js
-var IM_PLATFORMS = [
-  {
-    id: "telegram",
-    name: "Telegram",
-    fields: [{ key: "token", label: "Bot token", secret: true }],
-    buttons: true,
-    groups: true,
-    help: "https://t.me/BotFather"
-  },
-  {
-    id: "weixin",
-    name: "WeChat",
-    fields: [],
-    buttons: false,
-    groups: false,
-    login: "qr"
-  },
-  {
-    id: "feishu",
-    name: "Feishu / Lark",
-    fields: [
-      { key: "domain", label: "Edition", options: [["feishu", "Feishu"], ["lark", "Lark"]] },
-      { key: "appId", label: "App ID" },
-      { key: "appSecret", label: "App Secret", secret: true }
-    ],
-    buttons: true,
-    groups: true
-  },
-  {
-    id: "dingtalk",
-    name: "DingTalk",
-    fields: [
-      { key: "clientId", label: "Client ID" },
-      { key: "clientSecret", label: "Client Secret", secret: true }
-    ],
-    buttons: false,
-    groups: true
-  },
-  {
-    id: "wecom",
-    name: "WeCom",
-    fields: [
-      { key: "botId", label: "Bot ID" },
-      { key: "secret", label: "Secret", secret: true }
-    ],
-    buttons: true,
-    groups: true
-  },
-  {
-    id: "qq",
-    name: "QQ",
-    fields: [
-      { key: "appId", label: "App ID" },
-      { key: "appSecret", label: "App Secret", secret: true }
-    ],
-    buttons: false,
-    groups: true
-  },
-  {
-    id: "discord",
-    name: "Discord",
-    fields: [{ key: "token", label: "Bot token", secret: true }],
-    buttons: true,
-    groups: true
-  },
-  {
-    id: "slack",
-    name: "Slack",
-    fields: [
-      { key: "appToken", label: "App-Level Token", secret: true, hint: "xapp-" },
-      { key: "botToken", label: "Bot Token", secret: true, hint: "xoxb-" }
-    ],
-    buttons: true,
-    groups: true
-  }
-];
-var imPlatform = (id) => IM_PLATFORMS.find((platform) => platform.id === id);
-var viaOf = (source) => {
-  const rpcId = typeof source?.rpcId === "string" ? source.rpcId : "";
-  if (rpcId.startsWith("im:")) return rpcId.split(":")[1];
-  if (rpcId.startsWith("api:")) return "api";
-  return void 0;
-};
-var viaIsIm = (via) => typeof via === "string" && imPlatform(via) !== void 0;
 
 // src/client/user-message.js
 var import_react42 = require("react");
