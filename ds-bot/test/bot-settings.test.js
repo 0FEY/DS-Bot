@@ -6,7 +6,7 @@ import { build } from 'esbuild'
 
 const { outputFiles } = await build({
   stdin: {
-    contents: "export * from './src/client/bot-settings.js'; export { BotConnectors } from './src/client/connectors.js'; export { registerShape } from './src/client/themes.js'",
+    contents: "export * from './src/client/bot-settings.js'; export { registerShape } from './src/client/themes.js'",
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -17,14 +17,13 @@ const react = {
   useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
   useEffect() {}, useLayoutEffect() {}, useMemo: make => make(), useCallback: fn => fn,
   useRef: current => ({ current }), useId: () => 'id', Fragment: Symbol('Fragment'),
-  createContext: value => ({ Provider: 'Provider', _value: value }), useContext: context => context._value,
 }
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, {
   module, exports: module.exports,
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { AvatarEditor, BotConnectors, BotSettingsForm, CharacterGrid, InlineText, registerShape } = module.exports
+const { AvatarEditor, BotSettingsForm, CharacterGrid, InlineText, registerShape } = module.exports
 
 function walk(node, found = []) {
   if (Array.isArray(node)) { for (const child of node) walk(child, found); return found }
@@ -141,34 +140,14 @@ test('extra folders are listed under the working folder and saved as one list', 
   assert.equal(closed.some(node => typeof node.props?.onSave === 'function' && Array.isArray(node.props.value ?? [])), false)
 })
 
-const permissions = { defaultPreset: 'workspace-write', options: [{ value: 'read-only' }, { value: 'workspace-write' }, { value: 'full-access' }] }
 const named = (tree, name) => tree.find(node => typeof node.type === 'function' && node.type.name === name)
-
-test('the settings form shows the Permissions picker and saves the pick through run', () => {
-  const writes = []
-  const actions = { updateBot: (id, patch) => { writes.push([id, patch]); return 'sent' } }
-  const roster = { mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false, permissions }
-  const picker = named(walk(BotSettingsForm({ bot, roster, actions, run: value => value === 'sent', Connectors: BotConnectors })), 'PermissionPicker')
-  assert.ok(picker, 'BotSettingsForm mounts PermissionPicker')
-  assert.equal(picker.props.saved, 'workspace-write')
-  assert.equal(picker.props.repick, true)
-  assert.equal(picker.props.disabled, false)
-  // The picker rolls back on false, so the form hands back run's own answer.
-  assert.equal(picker.props.onPick('read-only'), true)
-  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['b', { permission: 'read-only' }]])
-  const own = named(walk(BotSettingsForm({ bot: { ...bot, permission: 'full-access' }, roster, actions, run: fn => fn })), 'PermissionPicker')
-  assert.equal(own.props.saved, 'full-access')
-  assert.equal(own.props.repick, false)
-  assert.equal(named(settings(bot), 'PermissionPicker'), undefined)
-  assert.equal(named(walk(BotSettingsForm({ bot, roster: { ...roster, permissions: { options: [] } }, actions, run: fn => fn })), 'PermissionPicker'), undefined)
-})
 
 test('the settings form shows a Connectors card with one switch per ready connector', () => {
   const calls = []
   const actions = { connectorSet: (id, patch) => { calls.push([id, patch]); return 'sent' } }
   const connectors = { connectors: [{ id: 'gh', name: 'GitHub', state: 'ready', offFor: ['other'] }, { id: 'slack', name: 'Slack', state: 'error' }] }
   const roster = { mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false, connectors }
-  const card = named(walk(BotSettingsForm({ bot, roster, actions, run: value => value, Connectors: BotConnectors })), 'BotConnectors')
+  const card = named(walk(BotSettingsForm({ bot, roster, actions, run: value => value })), 'BotConnectors')
   assert.ok(card, 'BotSettingsForm mounts BotConnectors')
   const rendered = walk(card.type(card.props))
   assert.equal(rendered[0].props.title, 'Connectors')
@@ -176,16 +155,16 @@ test('the settings form shows a Connectors card with one switch per ready connec
   assert.deepEqual(rows.map(row => [row.props.label, row.props.on, row.props.disabled]), [['GitHub', true, false]])
   rows[0].props.onChange(false)
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['gh', { offFor: ['other', 'b'] }]])
-  const empty = named(walk(BotSettingsForm({ bot, roster: { ...roster, connectors: { connectors: [connectors.connectors[1]] } }, actions, run: fn => fn, Connectors: BotConnectors })), 'BotConnectors')
+  const empty = named(walk(BotSettingsForm({ bot, roster: { ...roster, connectors: { connectors: [connectors.connectors[1]] } }, actions, run: fn => fn })), 'BotConnectors')
   assert.equal(empty.type(empty.props), null)
 })
 
-test('a read-only roster disables the Permissions picker and the connector switches', () => {
+test('a read-only roster disables the connector switches', () => {
   const calls = []
   const actions = { connectorSet: (id, patch) => calls.push([id, patch]), updateBot: () => {} }
-  const roster = { readOnly: true, mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false, permissions, connectors: { connectors: [{ id: 'gh', name: 'GitHub', state: 'ready' }] } }
-  const tree = walk(BotSettingsForm({ bot, roster, actions, run: fn => fn, Connectors: BotConnectors }))
-  assert.equal(named(tree, 'PermissionPicker').props.disabled, true)
+  const roster = { readOnly: true, mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false, connectors: { connectors: [{ id: 'gh', name: 'GitHub', state: 'ready' }] } }
+  const tree = walk(BotSettingsForm({ bot, roster, actions, run: fn => fn }))
+  assert.equal(named(tree, 'PermissionPicker'), undefined, 'the form leaves permissions to the drawer')
   const card = named(tree, 'BotConnectors')
   const row = walk(card.type(card.props)).find(node => node.props?.label === 'GitHub')
   assert.equal(row.props.disabled, true)

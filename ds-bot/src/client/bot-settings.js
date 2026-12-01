@@ -19,7 +19,10 @@ import { ChatBackgroundSection } from './appearance-page.js'
 import { t } from './i18n.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { ApprovalSettings } from './approval-settings.js'
-import { PermissionPicker } from './permission-picker.js'
+import { BotConnectors } from './bot-connectors.js'
+import { Switch, SwitchRow } from './switch-row.js'
+
+export { Switch, SwitchRow }
 
 const capitalize = word => word[0].toUpperCase() + word.slice(1)
 
@@ -84,18 +87,6 @@ export function Row({ label, hint, stack = false, children }) {
 
 export function Card({ title, children }) {
   return h('section', { className: 'bt-set-section' }, title ? h('h3', null, title) : null, h('div', { className: 'bt-set-card' }, children))
-}
-
-export function Switch({ on, label, disabled, onChange }) {
-  return h('button', { type: 'button', role: 'switch', className: 'bt-switch', 'aria-checked': on, 'aria-label': label, disabled, onClick: () => onChange(!on) },
-    h('span', { className: 'bt-switch-knob', 'aria-hidden': true }))
-}
-
-// A row with a switch. Not a label: a click on the copy must not flip it twice.
-export function SwitchRow({ label, hint, on, disabled, onChange }) {
-  return h('div', { className: 'bt-set-row bt-bs-row' },
-    h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, label), hint ? h('span', { className: 'bt-set-hint' }, hint) : null),
-    h(Switch, { on, label, disabled, onChange }))
 }
 
 function modelHint(bot, roster) {
@@ -215,9 +206,8 @@ function MemoryCard({ bot, actions }) {
 
 // A Bot's settings as grouped cards: who it is (avatar, name, label), what it runs on
 // (model), what it does (instructions), its memory and tasks, its Main Bot role, its
-// sidebar place, and copies. The caller passes `Connectors` (BotConnectors): connectors.js
-// imports this file.
-export function BotSettingsForm({ bot, roster, actions, run, Connectors }) {
+// sidebar place, and copies.
+export function BotSettingsForm({ bot, roster, actions, run }) {
   const readOnly = Boolean(roster?.readOnly)
   const [editing, setEditing] = useState(false)
   const [editorShown, editorLeaving] = useLinger(editing && !readOnly, 120)
@@ -249,7 +239,6 @@ export function BotSettingsForm({ bot, roster, actions, run, Connectors }) {
   const duplicate = () => (readOnly ? undefined : run(actions.duplicateBot(bot.id).then(copy => actions.openSession(copy.id))))
   const remove = () => { if (readOnly) return; if (confirming) void run(actions.deleteBot(bot.id)); else setConfirming(true) }
   const modelNote = modelHint(bot, roster)
-  const permissions = roster.permissions
   // DSH settings can change the model list at any time; the hint should match it.
   useEffect(() => { void actions.refreshModels?.() }, [bot.id])
   return h('div', { className: 'bt-bs' },
@@ -276,12 +265,7 @@ export function BotSettingsForm({ bot, roster, actions, run, Connectors }) {
           value: bot.agentPreset, presets, error: presetError, onRefresh: refreshPresets,
           disabled: readOnly || savingPreset, onPick: savePreset,
         }))) : null,
-    permissions?.options?.length ? h(Card, { title: t('Permissions') },
-      h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Permissions'))),
-        // run reports whether the save landed; the picker rolls a failed pick back.
-        h(PermissionPicker, { catalog: permissions, saved: bot.permission ?? permissions.defaultPreset, repick: bot.permission === undefined, disabled: readOnly, onPick: permission => run(actions.updateBot(bot.id, { permission })) }))) : null,
-    Connectors ? h(Connectors, { bot, roster, actions, run, Card, disabled: readOnly }) : null,
+    h(BotConnectors, { bot, roster, actions, run, Card, disabled: readOnly }),
     h(Card, { title: t('Working folder') },
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Folder'))),
