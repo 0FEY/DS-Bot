@@ -10,6 +10,7 @@
 // the prompt durable in the old inbox until the pre-step guard or the input rescue
 // captures it.
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -38,6 +39,26 @@ const walFiles = home => (existsSync(join(home, 'transfer-wal'))
   : [])
 const readWal = (home, name) => JSON.parse(readFileSync(join(home, 'transfer-wal', name), 'utf8'))
 const journal = home => JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).pendingHandoffInputs ?? []
+// Exact replica of the runtime's journal file naming so crafted entries are accepted.
+const walFileNameOf = (key) => {
+  const digest = createHash('sha256').update(String(key)).digest('hex').slice(0, 24)
+  const readable = String(key).replace(/[^A-Za-z0-9_-]/g, '_').replace(/^_+|_+$/g, '').slice(0, 60)
+  return `${readable === '' ? 'transfer' : readable}-${digest}.json`
+}
+// Writes one durable journal entry exactly as the runtime would name it, for crafted
+// crash-replay scenarios. `owner` is `{ botId }` or `{ roomId }`.
+const writeWalRecord = (home, owner, record) => {
+  const key = JSON.stringify([owner.botId, owner.roomId, record.id])
+  mkdirSync(join(home, 'transfer-wal'), { recursive: true, mode: 0o700 })
+  writeFileSync(join(home, 'transfer-wal', walFileNameOf(key)), JSON.stringify({
+    target: 'next-turn',
+    ...owner,
+    ...record,
+    source: { kind: 'user', rpcId: record.id, ...record.source },
+    content: [{ type: 'text', text: record.text }],
+    at: record.at ?? Date.now(),
+  }), { encoding: 'utf8', mode: 0o600 })
+}
 
 // Real DSH ReactLoopAgent + JSONL persistence runtime, restartable over the same home:
 // `crash()` disposes phase 1 without settling the crashed operation and `restart()`
@@ -106,7 +127,7 @@ async function createWalRig(t, { prefs = {}, holdFork = false } = {}) {
         return
       }
       const reply = options.sessionId === 'dm-a' && options.messages.some(m => m.role === 'tool')
-        ? 'Background slow work finished.'
+        ? 'All checks passed'
         : `Answered on ${options.sessionId}: ${lastText}`
       noteReply(options.sessionId, reply)
       yield { type: 'block-start', index: 0, blockType: 'text' }
@@ -933,5 +954,404 @@ test('WAL: legitimate input stranded behind a guard noise turn is woken and proc
     [...dmA.inbox.nextStep, ...dmA.inbox.nextTurn].some(item => item.id === stray.id || item.id === relay.id),
     false,
     'neither input may be left behind in the task inbox',
+  )
+})
+
+// Regression (#2231 review): a moved task finishes its REAL turn with a reply, a stale
+// next-turn prompt whose journal write fails opens one noise turn that is refused
+// (`blocked`), and the input rescue drains the parked copy afterwards. The drained
+// settlement rewind must read the reply of the turn ending at the last REAL turn end —
+// never the empty trailing noise turn — so the foreground report, `task.summary` and
+// `task_read` all carry the real answer instead of '(no reply text)'.
+test('WAL: settlement after a blocked noise turn reports the real turn reply, not (no reply text)', async (t) => {
+  const env = await createWalRig(t)
+  const rig = env.rig
+  const dmA = rig.agents.get('dm-a')
+
+  dmA.followup(userPrompt('Please run slow work'))
+  await env.toolStarted.promise
+  const moved = await rig.rt.moveForegroundToBackground({ botId: 'a', expectedSessionId: 'dm-a' })
+  const fgSid = moved.sessionId
+  const task = rig.rt.botOf('a').tasks.find(item => item.sessionId === 'dm-a')
+  assert.ok(task, 'the moved foreground turn must be a background task')
+
+  const deliveries = []
+  const origDeliver = rig.rt.deliver
+  rig.rt.deliver = async (opts) => {
+    if (opts?.role === 'task-report') deliveries.push(opts)
+    return origDeliver(opts)
+  }
+
+  // The stale foreground prompt is a next-turn follow-up whose journal write fails: it
+  // stays durable in the task inbox behind the running turn.
+  const walPath = join(env.home, 'transfer-wal')
+  rmSync(walPath, { recursive: true, force: true })
+  writeFileSync(walPath, 'blocked', 'utf8')
+  const stray = userPrompt('Do not lose my results', 'rpc-wal-noise-1')
+  dmA.followup(stray)
+  assert.equal(dmA.inbox.nextTurn.some(item => item.id === stray.id), true,
+    'the failed journal write must keep the prompt in the durable task inbox')
+
+  // The real turn completes with its reply; the chain then opens exactly one noise turn
+  // that claims the stray alone, re-parks it and is refused as blocked.
+  env.toolGate.resolve()
+  await settle(
+    () => dmA.session.snapshotEvents().some(ev => ev.type === 'turn/end' && ev.data?.reason?.kind === 'blocked'),
+    6000,
+    'the stray-only wake must be refused as a blocked noise turn',
+  )
+  assert.equal(
+    dmA.session.snapshotEvents().some(ev => ev.type === 'assistant/message'
+      && (ev.data?.message?.content ?? []).some(block => typeof block?.text === 'string' && block.text.includes('All checks passed'))),
+    true,
+    'the real turn must have produced its reply before the noise turn',
+  )
+  assert.equal(
+    (env.seenTextsBySession.get('dm-a') ?? []).some(text => text.includes('Do not lose my results')),
+    false,
+    'the stray must never reach the task model',
+  )
+
+  // Journal writes recover: the input rescue captures the parked stray, the inbox drains,
+  // and the re-evaluated settlement rewinds past the noise turn to the real reply.
+  rmSync(walPath, { force: true })
+  await rig.rt.reconcileTasksAfterRestart()
+  await settle(() => {
+    const current = rig.rt.botOf('a').tasks.find(item => item.id === task.id)
+    return current?.status === 'completed' && deliveries.some(d => d.taskId === task.id)
+  }, 6000, 'the drained task must settle as completed and deliver its report')
+  assert.equal(
+    deliveries.filter(d => d.taskId === task.id).length,
+    1,
+    'exactly one completion report must be delivered',
+  )
+  const report = deliveries.find(d => d.taskId === task.id)
+  assert.ok(report.text.includes('All checks passed'), 'the completion report must carry the real turn reply')
+  assert.equal(report.text.includes('(no reply text)'), false, 'the report must never fall back to (no reply text)')
+  const settledTask = rig.rt.botOf('a').tasks.find(item => item.id === task.id)
+  assert.ok(settledTask.summary?.includes('All checks passed'), 'task.summary must carry the real turn reply')
+
+  // task_read rewinds past the trailing noise turn as well instead of truncating to the summary.
+  const taskRead = rig.rt.teamTools.find(tool => tool.name === 'task_read')
+  const fgAgent = rig.agents.get(fgSid)
+  const readBack = await taskRead.execute({ task: task.id }, { agent: fgAgent, callId: 'c-read', name: 'task_read', signal: AbortSignal.timeout(10_000) })
+  assert.ok(readBack.includes('All checks passed'), 'task_read must return the real turn reply')
+  assert.equal(readBack.includes('(No output recorded yet.)'), false)
+
+  // The stray still reaches the foreground exactly once.
+  await settle(
+    () => (env.repliesBySession.get(fgSid) ?? []).some(r => r.includes('Do not lose my results')),
+    6000,
+    'the rescued stray must reach the foreground',
+  )
+  assert.equal(
+    (env.repliesBySession.get(fgSid) ?? []).filter(r => r.includes('Do not lose my results')).length,
+    1,
+    'the stray must reach the foreground exactly once',
+  )
+  assert.equal(
+    dmA.session.snapshotEvents().some(ev => ev.type === 'user/message' && ev.data?.source?.rpcId === 'rpc-wal-noise-1'),
+    false,
+    'the stray must never land in the task session log',
+  )
+})
+
+// Regression (#2231 review): journal durability. After the atomic rename the journal
+// directory itself must be fsynced (and the parent directory once when `transfer-wal`
+// is first created) BEFORE the inbox copy may be removed — a power cut otherwise loses
+// the un-synced directory entry even though the file contents were flushed.
+test('WAL: journal directory durability is fsynced on creation and after every rename before inbox removal', async (t) => {
+  const env = await createWalRig(t)
+  const rig = env.rig
+  const dmA = rig.agents.get('dm-a')
+
+  dmA.followup(userPrompt('Please run slow work'))
+  await env.toolStarted.promise
+  await rig.rt.moveForegroundToBackground({ botId: 'a', expectedSessionId: 'dm-a' })
+
+  const calls = []
+  const origSync = rig.rt.syncTransferWalDir
+  rig.rt.syncTransferWalDir = (dirPath) => {
+    calls.push(dirPath)
+    return origSync(dirPath)
+  }
+  const origRemove = dmA.inbox.remove
+  let removals = 0
+  dmA.inbox.remove = (...args) => {
+    removals += 1
+    return origRemove.apply(dmA.inbox, args)
+  }
+
+  assert.equal(existsSync(join(env.home, 'transfer-wal')), false, 'no journal directory exists before the first transfer')
+  dmA.followup(userPrompt('Durability ordering probe', 'rpc-wal-durable-1'))
+  assert.equal(removals >= 1, true, 'the intercepted prompt must leave the source inbox')
+  const syncsBeforeRemoval = calls.slice()
+  assert.deepEqual(
+    syncsBeforeRemoval,
+    [env.home, join(env.home, 'transfer-wal')],
+    'creation must fsync the parent directory once, then every commit must fsync the journal directory before the inbox removal',
+  )
+  dmA.inbox.remove = origRemove
+
+  // A capture through the same process must only write+sync the journal once per transfer:
+  // the initial write carries the full record, so recordPendingTransfers never rewrites it.
+  const before = calls.length
+  dmA.followup(userPrompt('Single write probe', 'rpc-wal-single-1'))
+  assert.equal(calls.length - before, 1, 'one capture must cost exactly one directory fsync, never a duplicate rewrite')
+  const single = readWal(env.home, walFiles(env.home).find(name => readWal(env.home, name).id === 'rpc-wal-single-1'))
+  assert.equal(single.originalSessionId, 'dm-a', 'the single write must already carry the full canonical record')
+  assert.ok(Number.isSafeInteger(single.seq), 'the single write must already carry its seq')
+
+  // If syncing the parent directory fails right after mkdirSync creates `transfer-wal`,
+  // the retry must STILL sync the parent directory even though `transfer-wal` now exists.
+  const envParent = await createWalRig(t)
+  const dmParent = envParent.rig.agents.get('dm-a')
+  dmParent.followup(userPrompt('Please run slow work'))
+  await envParent.toolStarted.promise
+  await envParent.rig.rt.moveForegroundToBackground({ botId: 'a', expectedSessionId: 'dm-a' })
+  const parentCalls = []
+  const origParentSync = envParent.rig.rt.syncTransferWalDir
+  let failParentOnce = true
+  envParent.rig.rt.syncTransferWalDir = (dirPath) => {
+    parentCalls.push(dirPath)
+    if (failParentOnce && dirPath === envParent.home) {
+      failParentOnce = false
+      throw Object.assign(new Error('transient parent fsync error'), { code: 'EIO' })
+    }
+    return origParentSync(dirPath)
+  }
+  const pFail = userPrompt('Parent sync retry probe', 'rpc-wal-parent-retry')
+  dmParent.followup(pFail)
+  assert.equal(existsSync(join(envParent.home, 'transfer-wal')), true, 'mkdirSync created transfer-wal before parent sync failed')
+  assert.equal(dmParent.inbox.nextTurn.some(item => item.id === pFail.id), true, 'failed parent sync must fail closed and keep prompt in inbox')
+  await envParent.rig.rt.reconcileTasksAfterRestart()
+  assert.deepEqual(
+    parentCalls,
+    [envParent.home, envParent.home, join(envParent.home, 'transfer-wal')],
+    'retry must re-sync the parent directory before syncing the journal directory',
+  )
+})
+
+// Regression (#2231 review): when directory durability confirmation itself fails, the
+// journal write fails closed even though the rename already committed — the prompt
+// stays durable in the source inbox, the committed record is never unlinked, and the
+// input rescue retries once durability succeeds.
+test('WAL: a failed directory fsync fails closed, keeps the prompt durable, and the rescue retries once writes recover', async (t) => {
+  const env = await createWalRig(t)
+  const rig = env.rig
+  const dmA = rig.agents.get('dm-a')
+
+  dmA.followup(userPrompt('Please run slow work'))
+  await env.toolStarted.promise
+  const moved = await rig.rt.moveForegroundToBackground({ botId: 'a', expectedSessionId: 'dm-a' })
+  const fgSid = moved.sessionId
+
+  // The journal directory exists, so the failure lands exactly on the post-rename
+  // directory fsync — after the record has already committed.
+  mkdirSync(join(env.home, 'transfer-wal'), { recursive: true, mode: 0o700 })
+  const failing = t.mock.method(rig.rt, 'syncTransferWalDir', () => {
+    throw Object.assign(new Error('simulated directory fsync failure'), { code: 'EIO' })
+  })
+  const prompt = userPrompt('Fsync keeps failing', 'rpc-wal-fsync-1')
+  dmA.followup(prompt)
+  assert.equal(
+    dmA.inbox.nextTurn.some(item => item.id === prompt.id),
+    true,
+    'a failed durability confirmation must NOT remove the prompt from the source inbox',
+  )
+  assert.equal(walFiles(env.home).length, 1, 'the committed record must survive the failed confirmation')
+  assert.equal(
+    readdirSync(join(env.home, 'transfer-wal')).some(name => name.endsWith('.tmp')),
+    false,
+    'the temp file must be cleaned up while the committed record stays',
+  )
+
+  // Keep durability broken through the noise-turn claim, then heal it: the input rescue
+  // recaptures the parked prompt and delivers it exactly once.
+  env.toolGate.resolve()
+  await settle(
+    () => dmA.session.snapshotEvents().some(ev => ev.type === 'turn/end' && ev.data?.reason?.kind === 'blocked'),
+    6000,
+    'the still-unjournalable stray must park and refuse the noise turn',
+  )
+  failing.mock.restore()
+  await rig.rt.reconcileTasksAfterRestart()
+  await settle(
+    () => (env.repliesBySession.get(fgSid) ?? []).some(r => r.includes('Fsync keeps failing')),
+    6000,
+    'the rescue must deliver the prompt once durability succeeds',
+  )
+  assert.equal(
+    (env.repliesBySession.get(fgSid) ?? []).filter(r => r.includes('Fsync keeps failing')).length,
+    1,
+    'the rescued prompt must reach the foreground exactly once',
+  )
+  assert.equal(
+    (env.seenTextsBySession.get('dm-a') ?? []).some(text => text.includes('Fsync keeps failing')),
+    false,
+    'the stray must never reach the task model',
+  )
+})
+
+// Regression (#2231 review): two prompts queued during the same millisecond whose journal
+// files enumerate in arbitrary filesystem order must replay in durable `seq` order —
+// never in `readdirSync` order.
+test('WAL: same-millisecond queued prompts replay in durable seq order after a crash, not readdir order', async (t) => {
+  const env = await createWalRig(t)
+  const sameMs = 1_700_000_000_000
+  // Write seq 2 FIRST with a lexicographically EARLIER filename (`aaa` < `zzz`) so both
+  // creation order and alphabetical `readdirSync` enumeration would put seq 2 ahead of
+  // seq 1 without explicit `seq` sorting.
+  writeWalRecord(env.home, { botId: 'a' }, { id: 'rpc-order-aaa', text: 'Shorten it', seq: 2, at: sameMs })
+  writeWalRecord(env.home, { botId: 'a' }, { id: 'rpc-order-zzz', text: 'Draft the email', seq: 1, at: sameMs })
+  assert.equal(walFiles(env.home).length, 2)
+
+  const rig = env.rig
+  await rig.rt.reconcileTasksAfterRestart()
+  await settle(
+    () => (env.repliesBySession.get('dm-a') ?? []).some(r => r.includes('Draft the email'))
+      && (env.repliesBySession.get('dm-a') ?? []).some(r => r.includes('Shorten it')),
+    6000,
+    'both journaled prompts must replay onto the foreground',
+  )
+  const replies = env.repliesBySession.get('dm-a') ?? []
+  assert.equal(
+    replies.findIndex(r => r.includes('Draft the email')) < replies.findIndex(r => r.includes('Shorten it')),
+    true,
+    'seq 1 must replay before seq 2 even when both share one millisecond',
+  )
+  assert.equal(replies.filter(r => r.includes('Draft the email')).length, 1)
+  assert.equal(replies.filter(r => r.includes('Shorten it')).length, 1)
+  await settle(() => walFiles(env.home).length === 0 && journal(env.home).length === 0, 4000)
+})
+
+// Regression (#2231 review): a mixed batch — a next-step steer ahead of a queued
+// next-turn prompt — replays the steer first because its `seq` was reserved ahead of
+// the queued prompt at capture time. Legacy entries without `seq` keep the
+// steer-first/at fallback order.
+test('WAL: a crash before the team write replays the steer ahead of the queued prompt in seq order', async (t) => {
+  const env = await createWalRig(t)
+  const rig = env.rig
+  writeWalRecord(env.home, { botId: 'a' }, { id: 'rpc-order-turn', text: 'Queued while busy', seq: 2, at: 1_700_000_000_000, target: 'next-turn' })
+  writeWalRecord(env.home, { botId: 'a' }, { id: 'rpc-order-steer', text: 'Steer it now', seq: 1, at: 1_700_000_000_001, target: 'next-step' })
+
+  await rig.rt.reconcileTasksAfterRestart()
+  await settle(
+    () => (env.repliesBySession.get('dm-a') ?? []).some(r => r.includes('Steer it now'))
+      && (env.repliesBySession.get('dm-a') ?? []).some(r => r.includes('Queued while busy')),
+    6000,
+    'both batch prompts must replay onto the foreground',
+  )
+  const replies = env.repliesBySession.get('dm-a') ?? []
+  assert.equal(
+    replies.findIndex(r => r.includes('Steer it now')) < replies.findIndex(r => r.includes('Queued while busy')),
+    true,
+    'the steer must replay ahead of the queued prompt in seq order even though its timestamp is later',
+  )
+
+  // Legacy entries without seq fall back to steer-first, then capture time.
+  const env2 = await createWalRig(t)
+  const rig2 = env2.rig
+  writeWalRecord(env2.home, { botId: 'a' }, { id: 'rpc-legacy-turn', text: 'Legacy queued prompt', at: 1_700_000_000_000, target: 'next-turn' })
+  writeWalRecord(env2.home, { botId: 'a' }, { id: 'rpc-legacy-steer', text: 'Legacy steer', at: 1_700_000_000_001, target: 'next-step' })
+  await rig2.rt.reconcileTasksAfterRestart()
+  await settle(
+    () => (env2.repliesBySession.get('dm-a') ?? []).some(r => r.includes('Legacy steer'))
+      && (env2.repliesBySession.get('dm-a') ?? []).some(r => r.includes('Legacy queued prompt')),
+    6000,
+    'both legacy prompts must replay onto the foreground',
+  )
+  const legacyReplies = env2.repliesBySession.get('dm-a') ?? []
+  assert.equal(
+    legacyReplies.findIndex(r => r.includes('Legacy steer')) < legacyReplies.findIndex(r => r.includes('Legacy queued prompt')),
+    true,
+    'legacy entries without seq must keep the steer-first fallback order',
+  )
+})
+
+// Regression (#2231 review): a partial team snapshot holding only the LATER entries
+// (or an entry without its seq) merges with the surviving journal files and still
+// restores the exact capture order.
+test('WAL: partial snapshots merge with journal entries back into exact seq order', async (t) => {
+  const env = await createWalRig(t)
+  const rig = env.rig
+  const sameMs = 1_700_000_000_000
+  // state.json holds Q2 and Q3 (seq 2 and 3); Q1 survived only in the journal.
+  writeWalRecord(env.home, { botId: 'a' }, { id: 'rpc-partial-q1', text: 'First partial prompt', seq: 1, at: sameMs })
+  writeWalRecord(env.home, { botId: 'a' }, { id: 'rpc-partial-q2', text: 'Second partial prompt', seq: 2, at: sameMs })
+  writeWalRecord(env.home, { botId: 'a' }, { id: 'rpc-partial-q3', text: 'Third partial prompt', seq: 3, at: sameMs })
+  const entryOf = (id, text, seq) => ({
+    id,
+    botId: 'a',
+    target: 'next-turn',
+    content: [{ type: 'text', text }],
+    source: { kind: 'user', rpcId: id },
+    ...(seq === undefined ? {} : { seq }),
+    at: sameMs,
+  })
+  rig.rt.state.pendingHandoffInputs = [entryOf('rpc-partial-q3', 'Third partial prompt', 3), entryOf('rpc-partial-q2', 'Second partial prompt', undefined)]
+
+  await rig.rt.reconcileTasksAfterRestart()
+  await settle(
+    () => ['First partial prompt', 'Second partial prompt', 'Third partial prompt']
+      .every(text => (env.repliesBySession.get('dm-a') ?? []).some(r => r.includes(text))),
+    6000,
+    'all three prompts must replay onto the foreground',
+  )
+  const replies = env.repliesBySession.get('dm-a') ?? []
+  const order = ['First partial prompt', 'Second partial prompt', 'Third partial prompt'].map(text => replies.findIndex(r => r.includes(text)))
+  assert.deepEqual(
+    [...order].sort((a, b) => a - b),
+    order,
+    'the merged entries must replay in exact capture order despite the scrambled partial snapshot',
+  )
+})
+
+// Regression (#2231 review): the strictly monotonic seq counter initializes above the
+// maximum seq already durable in surviving journal entries, so a capture after a
+// restart never reuses a seq that a surviving predecessor already owns.
+test('WAL: newly captured transfers sequence above the maximum seq surviving in the journal', async (t) => {
+  const env = await createWalRig(t)
+  const rig = env.rig
+  writeWalRecord(env.home, { botId: 'a' }, { id: 'rpc-scan-old', text: 'Surviving old entry', seq: 7, at: 1_700_000_000_000 })
+
+  const dmA = rig.agents.get('dm-a')
+  dmA.followup(userPrompt('Please run slow work'))
+  await env.toolStarted.promise
+  await rig.rt.moveForegroundToBackground({ botId: 'a', expectedSessionId: 'dm-a' })
+  dmA.followup(userPrompt('New capture after restart', 'rpc-scan-new'))
+  await settle(() => walFiles(env.home).some(name => readWal(env.home, name).id === 'rpc-scan-new'), 3000,
+    'the new capture must be journaled')
+  const name = walFiles(env.home).find(file => readWal(env.home, file).id === 'rpc-scan-new')
+  const record = readWal(env.home, name)
+  assert.ok(record.seq > 7, `the new capture must sequence above the surviving maximum (got ${record.seq})`)
+})
+
+// Regression (#2231 review): deleting a group drops its stranded journal entries from
+// both the write-ahead files and the in-memory team journal, mirroring bot deletion.
+test('WAL: deleting a group drops its stranded journal entries', async (t) => {
+  const env = await createWalRig(t)
+  const rig = env.rig
+  writeWalRecord(env.home, { roomId: 'r-gone' }, { id: 'rpc-room-1', text: 'Room prompt one', seq: 1 })
+  writeWalRecord(env.home, { roomId: 'r-gone' }, { id: 'rpc-room-2', text: 'Room prompt two', seq: 2 })
+  writeWalRecord(env.home, { botId: 'a' }, { id: 'rpc-room-bot', text: 'Unrelated bot prompt', seq: 3 })
+  rig.rt.state.pendingHandoffInputs = [{
+    id: 'rpc-room-1',
+    roomId: 'r-gone',
+    target: 'next-turn',
+    content: [{ type: 'text', text: 'Room prompt one' }],
+    source: { kind: 'user', rpcId: 'rpc-room-1' },
+    seq: 1,
+    at: 1_700_000_000_000,
+  }]
+  assert.equal(walFiles(env.home).length, 3)
+
+  await rig.rt.stopRoomTasks('r-gone', 'group deleted')
+  assert.equal(walFiles(env.home).length, 1, 'both room journal files must be dropped')
+  assert.equal(readWal(env.home, walFiles(env.home)[0]).id, 'rpc-room-bot', 'unrelated journal entries must survive')
+  assert.equal(
+    (rig.rt.state.pendingHandoffInputs ?? []).some(entry => entry?.roomId === 'r-gone'),
+    false,
+    'the in-memory team journal must drop the room entries too',
   )
 })
