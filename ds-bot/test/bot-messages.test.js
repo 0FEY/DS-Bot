@@ -1057,6 +1057,23 @@ test('an earlier part keeps the request its Bot answered', async () => {
   assert.equal(items[0].botId, 'a')
 })
 
+test('earlierPage can return standalone deliverables with their original file indexes', async () => {
+  const rt = earlierParts([
+    { type: 'deliverables/presented', seq: 1, time: 10, data: {
+      turn: 1, files: [{ path: '' }, { path: '/repo/screen.png', description: 'Screenshot' }],
+    } },
+    { type: 'deliverables/presented', seq: 2, time: 11, data: {
+      turn: 2, files: [{ path: '/repo/internal.png' }],
+    } },
+  ])
+  rt.state.exchangeTurns.b1 = [2]
+  assert.deepEqual((await rt.earlierPage('b2', undefined, true)).items, [{
+    kind: 'deliverables', sessionId: 'b1', seq: 1, time: 10,
+    files: [{ path: '/repo/screen.png', description: 'Screenshot', index: 1 }],
+  }])
+  assert.deepEqual((await rt.earlierPage('b2')).items, [])
+})
+
 test('earlierPage skips an empty intermediate part so two divider lines never stack', async () => {
   const writer = {
     id: 'b', name: 'Writer', createdAt: 1, sessionId: 'b3',

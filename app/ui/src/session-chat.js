@@ -29,6 +29,7 @@ import { AnsweredReply } from '../../../ds-bot/src/client/widget-cell.js'
 import { openSessionFollow } from './api.js'
 import { ComputerToolView, isComputerToolName } from './browser-computer-tool-views.js'
 import { ClassicFeedbackActions, ClassicFeedbackDialog, useSessionFeedback } from './classic-feedback.js'
+import { DeliveredImage } from './delivered-image.js'
 import { ImageLightbox } from './image-lightbox.js'
 import { getAppLocale } from './locale.js'
 import { MarkdownImageSession } from './markdown-image.js'
@@ -1158,7 +1159,8 @@ const DeliverablesRow = memo(function DeliverablesRow({ row, sessionId, onOpenFi
       const actionUrl = sessionId && Number.isInteger(row.seq)
         ? `present://file?sessionId=${encodeURIComponent(sessionId)}&seq=${row.seq}&index=${fileIndex}`
         : ''
-      return h('div', { key: `${row.seq}:${fileIndex}:${file.path}`, className: 'dsb-deliverable' },
+      const key = `${sessionId}:${row.seq}:${fileIndex}:${file.path}`
+      const card = h('div', { key, className: 'dsb-deliverable' },
         h('span', { className: 'dsb-deliverable-icon', 'aria-hidden': true }, h(FileIcon)),
         h('span', { className: 'dsb-deliverable-text' },
           typeof onOpenFile === 'function'
@@ -1171,6 +1173,9 @@ const DeliverablesRow = memo(function DeliverablesRow({ row, sessionId, onOpenFi
             : h('span', { className: 'dsb-deliverable-name', title: file.path }, name),
           file.description ? h('span', { className: 'dsb-deliverable-desc' }, file.description) : null),
         actionUrl ? h(SaveFileAction, { actionUrl }) : null)
+      return actionUrl && /\.(?:png|jpe?g|gif|webp)$/i.test(name)
+        ? h(DeliveredImage, { key, card, actionUrl, name, description: file.description })
+        : card
     }))
 })
 
@@ -1241,7 +1246,7 @@ function renderTranscriptRows({
   resolvedUseBrowserHolds, resolvedUseBrowserTabs, resolvedUseBrowserPages, resolvedUseComputer,
   selfId, cwd, showThinking, flat,
   openSessionFile, revealSessionFolder, turnFileMentions, feedback,
-  onSelectFeedback, onRetractFeedback, renderEarlierUserText, renderEarlierUserAttachments,
+  onSelectFeedback, onRetractFeedback, renderEarlierUserText, renderEarlierUserAttachments, renderEarlierDeliverables,
   parent, mode, ancestors, safeRoster, loadImage, feed, readOnly, subagentCatalog, onOpenSubagent,
 }) {
   const seenTurnSpeaker = new Set(initialSpeakers)
@@ -1260,6 +1265,7 @@ function renderTranscriptRows({
           useUi: resolvedUseUi,
           renderUserAttachments: renderEarlierUserAttachments,
           renderUserText: renderEarlierUserText,
+          renderDeliverables: renderEarlierDeliverables,
           wrapBotReply: classic ? undefined : wrapEarlierBotReply,
         })
         : h(PartLine, { key: row.key, time: row.time })]
@@ -1548,6 +1554,12 @@ export function SessionTranscript({
     onOpenFile: openSessionFile,
     onRevealFolder: revealSessionFolder,
   }), [earlierMentionBots, actions, openSessionFile, revealSessionFolder])
+  const renderEarlierDeliverables = useCallback(row => h(DeliverablesRow, {
+    row,
+    sessionId: row.sessionId,
+    onOpenFile: openSessionFile && (path => openSessionFile({ path, sessionId: row.sessionId })),
+    lang,
+  }), [openSessionFile, lang])
 
   const renderEarlierUserAttachments = useCallback((row) => {
     const blocks = [
@@ -1633,7 +1645,7 @@ export function SessionTranscript({
     resolvedUseBrowserHolds, resolvedUseBrowserTabs, resolvedUseBrowserPages, resolvedUseComputer,
     selfId, cwd, showThinking, flat,
     openSessionFile, revealSessionFolder, turnFileMentions, feedback,
-    onSelectFeedback: handleSelectFeedback, onRetractFeedback: handleRetractFeedback, renderEarlierUserText, renderEarlierUserAttachments,
+    onSelectFeedback: handleSelectFeedback, onRetractFeedback: handleRetractFeedback, renderEarlierUserText, renderEarlierUserAttachments, renderEarlierDeliverables,
     parent, mode, ancestors, safeRoster, loadImage, feed, readOnly, subagentCatalog, onOpenSubagent,
   }
 
@@ -1653,7 +1665,7 @@ export function SessionTranscript({
     resolvedUseBrowserHolds, resolvedUseBrowserTabs, resolvedUseBrowserPages, resolvedUseComputer,
     selfId, cwd, showThinking, flat,
     openSessionFile, revealSessionFolder, turnFileMentions, feedback,
-    handleSelectFeedback, handleRetractFeedback, renderEarlierUserText, renderEarlierUserAttachments,
+    handleSelectFeedback, handleRetractFeedback, renderEarlierUserText, renderEarlierUserAttachments, renderEarlierDeliverables,
     parent, mode, ancestors, safeRoster, loadImage, feed, readOnly, subagentCatalog, onOpenSubagent,
   ])
   const liveElements = rowParts.live.length === 0
@@ -1681,6 +1693,7 @@ export function SessionTranscript({
       useUi: resolvedUseUi,
       renderUserAttachments: renderEarlierUserAttachments,
       renderUserText: renderEarlierUserText,
+      renderDeliverables: renderEarlierDeliverables,
       wrapBotReply: classic ? undefined : wrapEarlierBotReply,
     })] : []),
     ...projected,
