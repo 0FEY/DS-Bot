@@ -40,11 +40,21 @@ export function sessionIdsOf(team) {
   const ids = segments => segments.map(part => part?.sessionId)
   return [...new Set([
     ...Object.values(team.bots ?? {}).flatMap(bot => [bot.id, bot.sessionId, ...ids(bot.segments ?? []),
-      ...(Array.isArray(bot.tasks) ? bot.tasks : []).flatMap(task => [task?.sessionId, ...ids(Array.isArray(task?.segments) ? task.segments : [])]),
+      ...(Array.isArray(bot.tasks) ? bot.tasks : []).flatMap(task => [
+        task?.sessionId,
+        ...ids(Array.isArray(task?.segments) ? task.segments : []),
+        ...ids(Array.isArray(task?.inheritedSegments) ? task.inheritedSegments : []),
+      ]),
     ]),
-    // A group keeps the earlier parts per member: { [botId]: segments }. The group's own
-    // Session, the one it relays in, has the group's id.
-    ...Object.values(team.rooms ?? {}).flatMap(room => [room.id, ...Object.values(room.sessions ?? {}), ...ids(Object.values(room.segments ?? {}).flat())]),
+    // A group keeps earlier relay parts in `room.parts` (with active relay `room.sessionId`),
+    // and per-member earlier parts in `room.segments[botId]`.
+    ...Object.values(team.rooms ?? {}).flatMap(room => [
+      room.id,
+      room.sessionId,
+      ...ids(Array.isArray(room.parts) ? room.parts : []),
+      ...Object.values(room.sessions ?? {}),
+      ...ids(Object.values(room.segments ?? {}).flat()),
+    ]),
   ].filter(id => typeof id === 'string' && id !== ''))]
 }
 

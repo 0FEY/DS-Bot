@@ -816,6 +816,23 @@ test('cold chatTail recovers latestTurn across a 60-event page split after resta
   await stop()
 })
 
+test('cold chatTail skips hidden replies whose turn starts on an older page', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const created = (await call('create-bot', { name: 'PreviewBot' })).value
+  const sessionId = rt.chatOf(created.id)
+  rt.state.exchangeTurns[sessionId] = [2]
+  history[sessionId] = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    user(2, 'Visible message'),
+    { type: 'turn/start', seq: 3, data: { turn: 2 } },
+    ...Array.from({ length: 65 }, (_, index) => ({ type: 'step/start', seq: index + 4 })),
+    { type: 'assistant/message', seq: 69, time: 69, data: { message: { content: [{ type: 'text', text: 'Hidden reply' }] } } },
+  ]
+  await call('state', {})
+  assert.equal((await waitFor(() => rt.chatTail(sessionId))).preview, 'Visible message')
+})
+
 test('cold chatTail reads latestTurn from sessionController.projections when available', async () => {
   const { call, ctx, history, rt, stop } = start()
   const created = (await call('create-bot', { name: 'ProjBot' })).value
