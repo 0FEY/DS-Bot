@@ -27,7 +27,7 @@ import { splitRef, unquote } from './text.js'
 import { foregroundAddress, ownChatSessions } from './threads.js'
 import { captureMentionRefs, mentionSpans } from '../shared/mentions.js'
 import { stripToolCallTags } from '../shared/assistant-text.js'
-import { plainToolSchema } from './tool-schema.js'
+import { inlineToolSchemaRefs, plainToolSchema } from './tool-schema.js'
 import { viewCardText } from './parts.js'
 import { checkShownView, showViewDescription, showViewParameters } from 'deep-view/core'
 import { BUILTIN_PACKS, install as installBuiltinPacks } from './builtin-packs.js'
@@ -2721,17 +2721,21 @@ export function install(rt) {
   })
 
   const plainSchemas = new WeakMap()
+  const resolvedSchemas = new WeakMap()
   ctx.on('llm/stream', function plainConnectorSchemas(options, next) {
     if (rt.isCacheAffinityRewritten?.(options) || !Array.isArray(options.tools)) return next()
     let changed = false
     const tools = options.tools.map((tool) => {
-      if (!tool.name?.startsWith('mcp__') || tool.parameters === undefined) return tool
-      let entry = plainSchemas.get(tool.parameters)
+      if (tool === null || typeof tool !== 'object' || tool.parameters === null || typeof tool.parameters !== 'object') return tool
+      const connector = tool.name?.startsWith('mcp__') === true
+      const cache = connector ? plainSchemas : resolvedSchemas
+      let entry = cache.get(tool.parameters)
       if (entry === undefined) {
-        const plain = plainToolSchema(tool.parameters)
-        entry = { plain, same: JSON.stringify(plain) === JSON.stringify(tool.parameters) }
-        plainSchemas.set(tool.parameters, entry)
-        plainSchemas.set(plain, { plain, same: true })
+        const plain = connector ? plainToolSchema(tool.parameters) : inlineToolSchemaRefs(tool.parameters)
+        const same = plain === tool.parameters || (connector && JSON.stringify(plain) === JSON.stringify(tool.parameters))
+        entry = { plain: same ? tool.parameters : plain, same }
+        cache.set(tool.parameters, entry)
+        cache.set(entry.plain, { plain: entry.plain, same: true })
       }
       if (entry.same) return tool
       changed = true
