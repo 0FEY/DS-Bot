@@ -551,6 +551,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const [tour, setTour] = useState(() => (!leaving && (!page || page === 'overview' || page === 'general' || page === 'guide') && !id && canAutoStartTour() ? { mode: 'full', nonce: 1 } : null))
   const dialogRef = useRef(null)
   const scrollRef = useRef(null)
+  const pluginsView = useRef(null)
   const tourNonceRef = useRef(1)
   const tourRef = useRef(tour)
   tourRef.current = tour
@@ -1087,6 +1088,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
         shown === 'plugins' && !enginePlugins ? h(PluginsPage, {
           roster,
           actions,
+          viewCache: pluginsView,
           Section: SetSection,
           Row: SetRow,
           initialFilter: id === 'browser' ? 'browser' : null,
