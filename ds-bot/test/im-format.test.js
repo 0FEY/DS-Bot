@@ -19,6 +19,15 @@ test('Markdown becomes Telegram HTML', () => {
   assert.equal(toTelegramHtml('done ~~deal~~'), 'done <s>deal</s>')
 })
 
+test('Telegram escapes link destinations once in the quoted HTML attribute', () => {
+  const url = 'https://example.com/?a=1&b=<x>&c="two"&literal=&amp;'
+  const link = '[A & B](' + url + ')'
+  assert.deepEqual(chunkTelegram(link), [{
+    html: '<a href="https://example.com/?a=1&amp;b=&lt;x&gt;&amp;c=&quot;two&quot;&amp;literal=&amp;amp;">A &amp; B</a>',
+    text: 'A & B (' + url + ')',
+  }])
+})
+
 test('Telegram preserves headings and tables inside tilde and backtick code fences', () => {
   for (const [open, shorter, other, close] of [
     ['~~~sh', '~~', '   ```', '~~~'],

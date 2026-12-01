@@ -17,7 +17,7 @@ function withCodeSpans(line, renderCode, renderInline) {
 
 function inlineHtml(line) {
   return withCodeSpans(line, code => `<code>${escapeHtml(code)}</code>`, kept => escapeHtml(kept)
-    .replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (_all, label, url) => `<a href="${escapeHtml(url)}">${label}</a>`)
+    .replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (_all, label, escapedUrl) => `<a href="${escapedUrl.replace(/"/g, '&quot;')}">${label}</a>`)
     .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
     .replace(/__([^_]+)__/g, '<b>$1</b>')
     .replace(/\*([^*]+)\*/g, '<i>$1</i>')
