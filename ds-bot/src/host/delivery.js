@@ -539,7 +539,6 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
-    resolveAgent,
     deliver,
     dropBotLedgers,
     migrateLegacyExchanges,

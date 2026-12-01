@@ -294,11 +294,11 @@ export function install(rt) {
   // Synchronous non-waking lookup of a currently live Agent.
   const liveAgent = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return undefined
-    return service('agents')?.get?.(sessionId)
+    return ownerAgents()?.get?.(sessionId)
   }
 
   const hasRealAgentRegistry = () => {
-    const agents = service('agents')
+    const agents = ownerAgents()
     return typeof agents?.get === 'function' && typeof agents?.resume === 'function'
   }
 
@@ -747,7 +747,9 @@ export function install(rt) {
     try {
       const entries = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
       // Dormant enabled schedules resume transparently when due and must not pin idle Sessions in RAM.
-      return Array.isArray(entries) && entries.some(entry => entry?.kind !== 'schedule')
+      if (Array.isArray(entries) && entries.some(entry => entry?.kind !== 'schedule')) return true
+      const inbox = await readSessionInbox(sessionId)
+      return (inbox?.nextStep?.length ?? 0) > 0 || (inbox?.nextTurn?.length ?? 0) > 0
     } catch {
       // Fail closed on unexpected activity query errors so active work is never cut short.
       return true

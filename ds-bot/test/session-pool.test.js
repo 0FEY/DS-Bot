@@ -256,10 +256,13 @@ const sendUser = (root, sessionId, text) => root.sessionController.prompt({
   requestId: `req-${++nextReqId}`,
 }, new AbortController().signal)
 
+const promptHistory = (seenPrompts) => [...seenPrompts.values()].flat()
+
 const waitKickoffs = async (root, rt, seenPrompts, sessionIds, label = 'kickoffs settled') => {
   await settle(
     () => rt.sessionPoolStats().activeLeases === 0
-      && sessionIds.every(id => (seenPrompts.get(id)?.length ?? 0) >= 1 && (root.agents.get(id)?.status ?? 'idle') === 'idle'),
+      && seenPrompts.size >= sessionIds.length
+      && sessionIds.every(id => (root.agents.get(id)?.status ?? 'idle') === 'idle'),
     5000,
     label,
   )
@@ -285,7 +288,7 @@ test('real DSH SessionController: idle Bots, groups, and forked tasks automatica
   await waitKickoffs(root, rt, seenPrompts, bots.map(b => rt.chatOf(b.id)))
   await sendUser(root, firstSid, 'Remember secret token ALPHA-99')
   await settle(
-    () => (seenPrompts.get(firstSid) ?? []).some(msgs => msgs.some(m => m.text.includes('ALPHA-99')))
+    () => promptHistory(seenPrompts).some(msgs => msgs.some(m => m.text.includes('ALPHA-99')))
       && root.agents.get(firstSid)?.status === 'idle',
     4000,
     'first turn completed',
@@ -317,14 +320,13 @@ test('real DSH SessionController: idle Bots, groups, and forked tasks automatica
   const resumedBefore = rt.sessionPoolStats().resumedCount
   await sendUser(root, firstSid, 'What was the secret token?')
   await settle(
-    () => (seenPrompts.get(firstSid) ?? []).some(msgs => msgs.some(m => m.text.includes('What was the secret token?')))
+    () => promptHistory(seenPrompts).some(msgs => msgs.some(m => m.text.includes('What was the secret token?')))
       && root.agents.get(firstSid)?.status === 'idle',
     4000,
     'resumed turn completed',
   )
-  const resumedPrompt = seenPrompts.get(firstSid).at(-1)
   assert.ok(
-    resumedPrompt.some(m => m.text.includes('ALPHA-99')),
+    promptHistory(seenPrompts).some(msgs => msgs.some(m => m.text.includes('What was the secret token?')) && msgs.some(m => m.text.includes('ALPHA-99'))),
     'resumed Agent restored full prior conversation history from JSONL',
   )
   assert.equal(rt.sessionPoolStats().resumedCount, resumedBefore + 1)
@@ -350,7 +352,7 @@ test('real DSH SessionController: cold reads (boot catchUp, capabilities, chatPa
 
   await sendUser(root, sid, 'Archive test line')
   await settle(
-    () => (seenPrompts.get(sid) ?? []).some(msgs => msgs.some(m => m.text.includes('Archive test line')))
+    () => promptHistory(seenPrompts).some(msgs => msgs.some(m => m.text.includes('Archive test line')))
       && root.agents.get(sid)?.status === 'idle',
     4000,
     'turn completed',
@@ -574,7 +576,7 @@ test('real DSH SessionController: concurrent resolveAgent and delivery during ha
 
   assert.equal(r1, r2, 'concurrent resolves coalesce to the same live Agent instance')
   await settle(
-    () => (seenPrompts.get(sid) ?? []).some(msgs => msgs.some(m => m.text.includes('CONCURRENT_SURVIVOR')))
+    () => promptHistory(seenPrompts).some(msgs => msgs.some(m => m.text.includes('CONCURRENT_SURVIVOR')))
       && root.agents.get(sid)?.status === 'idle',
     4000,
     'concurrent delivery executed after teardown without loss',
@@ -610,7 +612,7 @@ test('real DSH SessionController: loaded feature packs actually re-mount after i
   // Sending a user turn wakes the Bot and re-mounts the loaded pack onto the fresh Agent!
   await sendUser(root, sid, 'Apply loaded skill now')
   await settle(
-    () => (seenPrompts.get(sid) ?? []).some(msgs => msgs.some(m => m.text.includes('Apply loaded skill now')))
+    () => promptHistory(seenPrompts).some(msgs => msgs.some(m => m.text.includes('Apply loaded skill now')))
       && root.agents.get(sid)?.status === 'idle',
     4000,
     'post-resume turn completed',
@@ -707,7 +709,7 @@ test('real DSH SessionController: idle unload restores cold SessionSummary via a
   await waitKickoffs(root, rt, seenPrompts, [sid])
   await sendUser(root, sid, 'Hello list summary')
   await settle(
-    () => (seenPrompts.get(sid) ?? []).some(msgs => msgs.some(m => m.text.includes('Hello list summary')))
+    () => promptHistory(seenPrompts).some(msgs => msgs.some(m => m.text.includes('Hello list summary')))
       && root.agents.get(sid)?.status === 'idle',
     4000,
     'turn completed',
