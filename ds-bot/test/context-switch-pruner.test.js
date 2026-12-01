@@ -19,6 +19,7 @@ import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createRuntime } from '../index.js'
+import { decompressZstdFrames } from '../bin/repair-session.mjs'
 import { HANDOFF_ACK, REPLY_KIND, SOURCE_KIND } from '../src/host/constants.js'
 import { FORWARDED_UNKNOWN_SOURCE_KIND } from '../src/host/context-messages.js'
 import { isReplacementToolResult } from '../src/host/context-pack.js'
@@ -762,7 +763,7 @@ test('cold-loading a v4 log retains turns after a legacy idle prune', async (t) 
 
   const repairedPath = join(home, 'repaired.zstd')
   const cli = fileURLToPath(new URL('../bin/ds-bot-cli.mjs', import.meta.url))
-  const loader = fileURLToPath(new URL('./harness-resolve.mjs', import.meta.url))
+  const loader = new URL('./harness-resolve.mjs', import.meta.url).href
   const repair = (input, output) => spawnSync(process.execPath, ['--import', loader, cli, 'repair-session', input, output], { encoding: 'utf8' })
   const result = repair(location.path, repairedPath)
   assert.equal(result.status, 0, result.stderr)
@@ -784,6 +785,28 @@ test('cold-loading a v4 log retains turns after a legacy idle prune', async (t) 
   assert.equal(existsSync(repairedPath), false)
   await resumed.runTurn('wake the repaired Bot')
   assert.ok(resumed.agent.session.deriveMessages().some(m => m.role === 'assistant' && m.content[0]?.text === 'Bot woke after repair.'))
+})
+
+test('decompressZstdFrames reads concatenated multi-frame streams and rejects truncated or corrupt frames', () => {
+  const frame = (text, checksum = true) => zstdCompressSync(Buffer.from(text), checksum
+    ? { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } }
+    : undefined)
+  const skippable = Buffer.from([0x50, 0x2a, 0x4d, 0x18, 0x03, 0x00, 0x00, 0x00, 0xaa, 0xbb, 0xcc])
+  const rlePayload = 'A'.repeat(200_000) + '\n'
+  const second = '{"seq":1,"type":"user/message"}\n'
+  const third = '{"seq":2,"type":"turn/end"}\n'
+  const combined = Buffer.concat([frame('{"version":4}\n'), frame(''), skippable, frame(rlePayload), frame(second, false), frame(third)])
+  assert.equal(decompressZstdFrames(combined).toString('utf8'), '{"version":4}\n' + rlePayload + second + third)
+
+  // Truncating inside a frame's 4-byte checksum or payload must fail closed on every Node version (including Node 22).
+  const f = frame('{"seq":0}\n')
+  assert.throws(() => decompressZstdFrames(Buffer.alloc(0)), /empty/)
+  assert.throws(() => decompressZstdFrames(Buffer.concat([frame('{"version":4}\n'), f.subarray(0, f.length - 1)])), /Truncated Zstandard frame checksum/)
+  assert.throws(() => decompressZstdFrames(Buffer.concat([frame('{"version":4}\n'), f.subarray(0, f.length - 6)])), /Truncated Zstandard/)
+  assert.throws(() => decompressZstdFrames(Buffer.concat([frame('{"version":4}\n'), Buffer.from('garbage')])), /Invalid Zstandard frame magic/)
+  const badChecksum = Buffer.from(f)
+  badChecksum[badChecksum.length - 1] ^= 0xff
+  assert.throws(() => decompressZstdFrames(Buffer.concat([frame('{"version":4}\n'), badChecksum])))
 })
 
 // Records the runtime's own info lines (the idle check reports its deferral there); the
