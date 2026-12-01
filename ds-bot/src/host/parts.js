@@ -3773,7 +3773,12 @@ export function install(rt) {
       ...(noteFrom !== undefined ? { noteFrom } : {}),
       ...(persistedNote ? { hasNote: true } : noteBody !== undefined ? { note: noteBody } : {}),
     }
-    const segment = { sessionId: agent.id, endedAt: Date.now(), ...(tokens !== undefined ? { tokens } : {}), ...noted }
+    const segment = {
+      sessionId: agent.id, endedAt: Date.now(),
+      ...(tokens !== undefined ? { tokens } : {}),
+      ...(job.contentBlocked ? { cleanPart: true } : {}),
+      ...noted,
+    }
     const foregroundRecovery = job.contentBlocked && bot !== undefined && room === undefined && rt.chatOf(bot.id) === agent.id
     const presetReplacement = presetAtCreation !== undefined ? freshId : undefined
     if (bot === undefined) {
