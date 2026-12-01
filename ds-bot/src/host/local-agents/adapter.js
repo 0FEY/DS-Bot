@@ -1129,6 +1129,18 @@ export class LocalAgentAdapter extends LlmAdapter {
       yield* digestChunks(options.messages)
       return
     }
+    // A part-switch handoff note degrades to the same one-shot digest rather than ever
+    // opening a turn on the live CLI session it would freeze behind.
+    if (options.purpose === 'handoff') {
+      yield* digestChunks(options.messages)
+      return
+    }
+    // The steward needs a JSON decision a digest can never be; local parts ask their
+    // CLI through a one-off session instead, so a steward request reaching the live
+    // adapter is a routing bug worth failing loudly.
+    if (options.purpose === 'steward') {
+      throw new LlmError('steward decisions must not run on a live local-agent session', 'INVALID_REQUEST')
+    }
     if (options.purpose === 'aside') {
       throw new LlmError('aside requests must not run on a live local-agent session', 'INVALID_REQUEST')
     }

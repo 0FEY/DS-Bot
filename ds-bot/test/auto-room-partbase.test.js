@@ -67,7 +67,7 @@ async function bootBot(t, { provider, model, contextWindow, defaultMaxTokens, on
     async *stream(req) {
       const sys = req.system ?? ''
       const logicalSessionId = String(rt?.originalSessionId?.(req) ?? req.sessionId)
-      if (req.purpose === 'compaction') {
+      if (['compaction', 'handoff', 'steward'].includes(req.purpose)) {
         const isSteward = sys.includes('context steward')
         const isNote = sys.includes('handoff') || (req.messages ?? []).some(m => JSON.stringify(m).includes('## Goals'))
         const kind = isSteward ? 'steward' : isNote ? 'note' : 'checkpoint'
