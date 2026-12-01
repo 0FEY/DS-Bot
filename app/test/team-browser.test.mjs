@@ -886,6 +886,7 @@ test('sidebar toggles cleanly between shown and 0px hidden, persists width, and 
 test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores focus only on dismiss', async () => {
   const appStubs = {
     'characters.js': 'export const maskOf = () => ""',
+    'error-boundary.js': 'export const ChatErrorBoundary = ({ children }) => children; export const CardErrorBoundary = ({ children }) => children',
     'enter-key.js': 'export const sendsOnEnter = () => true',
     'feedback.js': 'export const ErrorToast = () => null',
     'header.js': 'export const HeaderPill = () => null',

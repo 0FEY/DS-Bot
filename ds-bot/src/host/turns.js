@@ -569,6 +569,7 @@ export function install(rt) {
   const noteLocalAgentEvent = (id, event) => {
     const entry = live.get(id)
     if (entry?.turn === undefined || event === undefined) return
+    entry.local = true
     if (event.type === 'idle') {
       if (entry.localDoing !== undefined) {
         entry.localDoing = undefined
@@ -576,18 +577,32 @@ export function install(rt) {
       }
       return
     }
-    if (event.type === 'thought' && entry.localDoing !== undefined) {
+    if (event.type === 'thought' && entry.localDoing !== undefined && entry.localDoing.waiting !== true) {
       entry.localDoing = undefined
       showCall(id, entry)
     }
     if (rt.groupOwners.has(id)) rt.touchRoomTurn?.(id)
+    if (event.type === 'text-block') {
+      const text = event.text.trim()
+      if (text !== '' && text !== HANDOFF_ACK && speaksInGroup(id, entry.info)) {
+        const position = entry.texts.push(absoluteLinks(text, event.cwd)) - 1
+        showSteps(id, entry, entry.texts.length)
+        if (entry.shown > position) {
+          const progress = entry.localProgress ??= new Map()
+          progress.set(event.index, event.text)
+        } else {
+          entry.texts.pop()
+        }
+      }
+      return
+    }
     if (event.type !== 'activity' && event.type !== 'status') return
     const text = String(event.text ?? '').replace(/^\s*▸\s*/, '').trim()
     if (event.team === true) return
     if (event.team !== false && localTeamCall(text)) return
     const doing = localActivityOf(text)
     if (doing === undefined) return
-    entry.localDoing = doing
+    entry.localDoing = event.waiting === true ? { ...doing, waiting: true } : doing
     showCall(id, entry)
     if (event.type === 'activity' && event.failed !== true) {
       entry.toolCount = (entry.toolCount ?? 0) + 1
@@ -627,12 +642,14 @@ export function install(rt) {
       || (rt.workOf?.(info) !== undefined && rt.ownsWork?.(botId, rt.workOf(info)) === true))
   const speaksInGroup = (id, info) => rt.groupOwners.has(id) && !(info !== undefined && expectsReply(info))
 
-  const showSteps = (id, entry, upTo) => {
+  const showSteps = (id, entry, upTo, lastParts) => {
     const info = entry.info
     if (entry.suppressedSubagent || !speaksInGroup(id, info) || (info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))) return
     for (; entry.shown < upTo; entry.shown += 1) {
-      const text = stripWrittenCalls(entry.texts[entry.shown])
-      if (text !== '') void rt.roomStepText?.(id, info, text, entry.shown === 0)?.catch(error => rt.warn('ds-bot: step text from %s not posted: %s', id, error))
+      const parts = entry.shown === entry.texts.length - 1 && lastParts !== undefined ? lastParts : [entry.texts[entry.shown]]
+      const text = parts.map(stripWrittenCalls).filter(Boolean)
+      if (text.length > 0) void rt.roomStepText?.(id, info, text, entry.shown === 0, { local: entry.local === true })
+        ?.catch(error => rt.warn('ds-bot: step text from %s not posted: %s', id, error))
     }
   }
 
@@ -1204,6 +1221,8 @@ export function install(rt) {
         entry.since = event.time ?? Date.now()
         entry.texts = []
         entry.shown = 0
+        entry.local = false
+        entry.localProgress = undefined
         entry.step = undefined
         entry.info = undefined
         entry.toolCount = 0
@@ -1364,6 +1383,7 @@ export function install(rt) {
             ...(source.fromTaskId ? { fromTaskId: source.fromTaskId } : {}),
             ...(source.claims === undefined ? {} : { claims: source.claims }),
             ...(source.changes === undefined ? {} : { changes: source.changes }),
+            ...(source.duration === undefined ? {} : { duration: source.duration }),
             ...(source.member ? { member: true } : {}),
             ...(source.mentions ? { mentions: source.mentions } : {}),
             ...(source.route ? { route: source.route } : {}),
@@ -1524,16 +1544,29 @@ export function install(rt) {
         }
         break
       case 'assistant/message': {
-        const content = event.data?.message?.content
-        const text = textOf(content)
-        const called = Array.isArray(content) && content.some(block => block?.type === 'tool-call')
+        const content = event.data?.message?.content ?? []
+        const blocks = Array.isArray(content) ? content : []
+        const progress = entry.localProgress
+        entry.localProgress = undefined
+        const texts = blocks.map(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '' ? block.text : '')
+        const fullText = textOf(blocks)
+        const parts = texts.filter((part, index) => part !== '' && progress?.get(index) !== part)
+        const text = parts.join('\n\n').trim()
+        const folder = rt.sessionFolder?.(session)
+        const localParts = entry.local === true && speaksInGroup(id, entry.info)
+          ? parts.map(part => absoluteLinks(part, folder)) : undefined
+        const roomParts = localParts === undefined ? undefined : rt.withoutLocalRoomRetryEchoes?.(id, entry.info, localParts) ?? localParts
+        const reply = roomParts === undefined ? absoluteLinks(text, folder) : roomParts.join('\n\n').trim()
+        const called = blocks.some(block => block?.type === 'tool-call')
         const messageUsage = event.data?.usage ?? usageChunk(event.data?.stream)
         if (messageUsage !== undefined) entry.usage = messageUsage
-        if (text !== '' && text !== HANDOFF_ACK) {
-          entry.texts.push(absoluteLinks(text, rt.sessionFolder?.(session)))
-          if (entry.turn !== undefined) showSteps(id, entry, called ? entry.texts.length : entry.texts.length - 1)
+        if (reply !== '' && reply !== HANDOFF_ACK) {
+          entry.texts.push(reply)
+          if (entry.turn !== undefined) showSteps(id, entry, called ? entry.texts.length : entry.texts.length - 1, roomParts)
         }
-        entry.lastText = text
+        entry.lastText = fullText
+        entry.lastTextBlock = texts.findLast(Boolean)
+        entry.lastRoomParts = roomParts
         entry.lastCalled = called
         entry.step = called && text !== HANDOFF_ACK ? stripWrittenCalls(text) || undefined : undefined
         break
@@ -1555,7 +1588,8 @@ export function install(rt) {
         const texts = entry.texts.slice(entry.shown)
         const wroteText = entry.texts.length > 0
         const shown = entry.shown > 0 || (info?.retried === true && promisedOpenings.delete(info.exchangeId))
-        const { lastText, lastCalled } = entry
+        const { lastText, lastTextBlock, lastRoomParts, lastCalled } = entry
+        const localRoom = entry.local === true && speaksInGroup(id, info)
         const usage = entry.usage
         const toolCount = entry.toolCount ?? 0
         const workToolCount = entry.workToolCount ?? 0
@@ -1571,6 +1605,8 @@ export function install(rt) {
         entry.info = undefined
         entry.texts = []
         entry.shown = 0
+        entry.local = false
+        entry.localProgress = undefined
         entry.step = undefined
         entry.toolCount = 0
         entry.workToolCount = 0
@@ -1591,6 +1627,8 @@ export function install(rt) {
         entry.localDoing = undefined
         entry.calls = undefined
         entry.lastText = undefined
+        entry.lastTextBlock = undefined
+        entry.lastRoomParts = undefined
         entry.lastCalled = undefined
         entry.usage = undefined
         if (steerCut || suppressedSubagent) {
@@ -1628,7 +1666,6 @@ export function install(rt) {
             }
           }
         }
-        const held = rt.groupOwners.has(id) ? rt.takeRoomSteps?.(id) ?? '' : ''
         if (switched) {
           rt.dropRoomStepEcho?.(id)
           break
@@ -1674,6 +1711,8 @@ export function install(rt) {
           && toolCount === 0 && lastCalled !== true && info?.role === 'room' && !info.resultRef
           && promisesWork(lastText) && !rt.callsRoomMember?.(id, info, lastText)
         const retry = (wroteCall || promisedOnly) && info?.retried !== true && !(info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))
+        const carryRoomSteps = retry && localRoom && info?.exchangeId !== undefined
+        const held = rt.groupOwners.has(id) && !carryRoomSteps ? rt.takeRoomSteps?.(id) ?? '' : ''
         entry.retrying = retry
         if (retry) {
           const onRetryFailed = (label, error) => {
@@ -1684,11 +1723,9 @@ export function install(rt) {
             }
           }
           if (promisedOnly) {
-            const opening = stripWrittenCalls(lastText ?? '')
-            if (opening !== '') {
-              rememberStopped(promisedOpenings, info.exchangeId)
-              void rt.roomStepText?.(id, info, opening, !shown)?.catch(() => {})
-            }
+            const opening = carryRoomSteps ? lastRoomParts ?? [] : [stripWrittenCalls(lastText ?? '')].filter(Boolean)
+            if ((carryRoomSteps && shown) || opening.length > 0) rememberStopped(promisedOpenings, info.exchangeId)
+            if (opening.length > 0) void rt.roomStepText?.(id, info, opening, !shown, { local: carryRoomSteps })?.catch(() => {})
             roomWaiters.get(info.exchangeId)?.touch()
             void retryPromisedWork(id, info).catch(error => onRetryFailed('ds-bot: asking %s to run its promised work failed: %s', error))
           } else {
@@ -1704,14 +1741,28 @@ export function install(rt) {
         let echoed = false
         const groupReply = () => {
           echoed = true
-          return rt.withRoomSteps?.(id, held, replyText()) ?? replyText()
+          return rt.withRoomSteps?.(id, held, replyText(), { local: localRoom, info, lastTextBlock }) ?? replyText()
         }
         const name = rt.botOf(rt.selfOf(id))?.name ?? 'The other Bot'
+        // Deduplicate per-turn failure notices to the same caller when a `coordWorkId`
+        // turn and a steered legacy work fail together under one `failure.requestId`.
+        const notifiedFailureCallers = new Set()
         const answer = (source, reply) => {
           if (!expectsReply(source) || answersUser(source)) return
           if (rt.closedWorkOf?.(source.exchangeId)?.status === 'cancelled') return
           if (failure !== undefined) {
-            tellSender(id, source, `${name} could not answer your message: its model call failed (${failureLine(failure)}). Tell the user if it matters; do not retry right away.`, undefined, { failure })
+            const failureText = `${name} could not answer your message: its model call failed (${failureLine(failure)}). Tell the user if it matters; do not retry right away.`
+            const callerKey = typeof failure.requestId === 'string' && failure.requestId !== '' && typeof source.senderSessionId === 'string'
+              ? `${source.senderSessionId}\u0000${source.senderRoomId ?? ''}\u0000${source.senderPart ?? ''}`
+              : undefined
+            if (callerKey !== undefined && notifiedFailureCallers.has(callerKey)) {
+              if (typeof source.exchangeId === 'string' && source.exchangeId !== '') {
+                rt.closeWork?.(source.exchangeId, name, failureText, { failed: true, error: failure, deliverDirect: true })
+              }
+              return
+            }
+            if (callerKey !== undefined) notifiedFailureCallers.add(callerKey)
+            tellSender(id, source, failureText, undefined, { failure })
           } else if (reply !== '' || reason?.kind === 'aborted') {
             tellSender(id, source, reply !== '' ? reply : `${name} was stopped before it could answer your message.`, undefined, {
               ...(reason?.kind === 'aborted' ? { aborted: true } : { worked: workToolCount > 0 }),
@@ -1771,8 +1822,13 @@ export function install(rt) {
             isUserTurn: info === undefined,
             hadUserMessage,
           })
+          if (failure !== undefined && typeof failure.requestId === 'string' && failure.requestId !== ''
+            && info?.coordWorkId !== undefined && typeof info.senderSessionId === 'string') {
+            notifiedFailureCallers.add(`${info.senderSessionId}\u0000${info.senderRoomId ?? ''}\u0000${info.senderPart ?? ''}`)
+          }
         }
 
+        const duration = since === undefined ? undefined : Date.now() - since
         // Route live room waiters / non-coordDb legacy exchanges (never double-deliver coordWorkId turns).
         if (!retry && info?.role === 'room') {
           const waiter = roomWaiters.get(info.exchangeId)
@@ -1787,7 +1843,8 @@ export function install(rt) {
           } else if (!stopped && reason?.kind !== 'aborted') {
             rt.finishLateRoomExchange?.(info.exchangeId)
             if (failure !== undefined) void rt.lateRoomFailure?.(id, info, failure)
-            else void rt.lateRoomReply?.(id, info, groupReply(), { shown, toolCount: workToolCount, turn })
+            else void Promise.resolve(rt.lateRoomReply?.(id, info, groupReply(), { shown, toolCount: workToolCount, turn, duration }))
+              .catch(error => rt.warn('ds-bot: a late reply in %s was lost: %s', id, error))
           } else {
             rt.finishLateRoomExchange?.(info.exchangeId)
             rt.clearGroupPresented?.(id)
@@ -1795,8 +1852,14 @@ export function install(rt) {
         } else if (!retry && speaksInGroup(id, info)) {
           const inRound = failure !== undefined && info === undefined && rt.failRoomTurn?.(id, failure) === true
           if (failure !== undefined) { if (!inRound) void rt.lateRoomFailure?.(id, info ?? {}, failure) }
-          else if (reason?.kind !== 'aborted') void rt.lateRoomReply?.(id, info ?? {}, groupReply(), { shown, toolCount: workToolCount, turn })
-          else rt.clearGroupPresented?.(id)
+          else if (reason?.kind !== 'aborted') void Promise.resolve(rt.lateRoomReply?.(id, info ?? {}, groupReply(), { shown, toolCount: workToolCount, turn, duration }))
+            .catch(error => rt.warn('ds-bot: a late reply in %s was lost: %s', id, error))
+          else {
+            rt.clearGroupPresented?.(id)
+            if (reason?.reason?.kind !== 'disposed' && info?.role === 'ask_back' && info.coordWorkId !== undefined) {
+              void rt.abortRoomClarification?.(id, info).catch(error => rt.warn('ds-bot: settling aborted group clarification failed: %s', error))
+            }
+          }
         } else if (!retry && info !== undefined && info.coordWorkId === undefined) {
           finish(info, replyText())
         }

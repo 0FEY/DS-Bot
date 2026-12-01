@@ -156,6 +156,7 @@ const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'subagent_codex', 'subage
 const HIDDEN_TOOL_GROUPS = [[BLOCKING_QUESTION_TOOL, ...GOAL_TOOLS], DELEGATION_TOOLS]
 const HIDDEN_TOOLS = HIDDEN_TOOL_GROUPS.flat()
 const HIDDEN_SECTIONS = new Set([...HIDDEN_TOOLS.map(name => `tool:${name}`), 'tool:goal', 'team:policy'])
+const LOCAL_CLI_SECTIONS = new Set(['bot-team-rules', 'bot-identity', 'bot-memory', 'feature-packs'])
 const GOAL_REFUSAL = 'Bot chats do not run /goal. To give a group a goal, use Set a goal in its + menu.'
 const SCHEDULE_TARGET_TOOLS = ['schedule_create', 'schedule_edit']
 const TASK_HIDDEN_GLOBAL_TOOLS = ['browser_handoff', ...SCHEDULE_TARGET_TOOLS]
@@ -527,6 +528,7 @@ export function install(rt) {
           ...(long.length !== undefined ? { length: long.length } : {}),
           ...(follows ? { follows } : {}),
           exchangeId,
+          pairExchange: { id: exchangeId, from: sender.id, to: target.id },
         }
         if (typeof rt.admitUserDelegation === 'function') {
           rt.admitUserDelegation({
@@ -566,6 +568,7 @@ export function install(rt) {
           length: long.length,
           files: long.files,
           audience: 'user',
+          delivered: typeof rt.markPairExchangeDelivered !== 'function',
         })
         await rt.kickScheduler({ botId: target.id, workId: fgTarget.workId })
         return `Delegated to ${target.name}. It will answer the user in its own chat; nothing comes back to you, so point the user to ${target.name}'s chat instead of relaying.`
@@ -612,6 +615,7 @@ export function install(rt) {
               ...(follows ? { follows } : {}),
               when,
               exchangeId,
+              pairExchange: { id: exchangeId, from: sender.id, to: target.id, work: exchangeId },
             },
           },
           meta: { ...(fromPart ? { fromPart } : {}), when },
@@ -670,6 +674,7 @@ export function install(rt) {
           length: long.length,
           files: long.files,
           work: created.workId,
+          delivered: typeof rt.markPairExchangeDelivered !== 'function',
         })
       } catch (error) {
         rt.dropWork?.(created.workId)
@@ -939,6 +944,7 @@ export function install(rt) {
       const body = absoluteLinks(question, rt.sessionFolder?.(exec.agent?.session ?? exec.agent))
       const long = await rt.attachLong(body, `Question from ${sender.name}.txt`)
       if (long === undefined) return tooLong(body)
+      const askExchangeId = randomUUID()
       const outcome = rt.askBackWork?.(resolved.id, question, {
         bodyPreview: oneLine(body, 400),
         payload: {
@@ -951,6 +957,8 @@ export function install(rt) {
           text: long.text,
           ...(long.files?.length ? { files: long.files } : {}),
           ...(long.length !== undefined ? { length: long.length } : {}),
+          exchangeId: askExchangeId,
+          pairExchange: { id: askExchangeId, from: sender.id, to: caller.id, work: resolved.id },
         },
       })
       if (outcome?.error === 'ask_cycle') {
@@ -961,7 +969,7 @@ export function install(rt) {
       }
       if (turn !== undefined) turn.askedBackWork = resolved.id
       rt.recordPairExchange?.({
-        id: outcome?.wait?.waitId ?? randomUUID(),
+        id: askExchangeId,
         from: sender.id,
         to: caller.id,
         role: 'ask_back',
@@ -970,8 +978,9 @@ export function install(rt) {
         length: long.length,
         files: long.files,
         work: resolved.id,
+        delivered: typeof rt.markPairExchangeDelivered !== 'function',
       })
-      if (typeof rt.kickScheduler === 'function') {
+      if (!(await rt.wakeRoomClarification?.(outcome?.targetWorkId, 'ask', outcome?.message)) && typeof rt.kickScheduler === 'function') {
         await rt.kickScheduler({ botId: caller.id, workId: outcome.targetWorkId })
       }
       yieldTurn(exec, 'waiting_ask_back')
@@ -1021,6 +1030,7 @@ export function install(rt) {
       const long = await rt.attachLong(body, `Answer from ${sender.name}.txt`)
       if (long === undefined) return tooLong(body)
       const senderAddr = rt.returnAddress?.({ sessionId: exec.agent?.id, botId: sender.id }) ?? foregroundAddress(sender.id)
+      const answerExchangeId = randomUUID()
       const outcome = rt.answerWork?.(resolved.id, long.text, {
         senderBotId: sender.id,
         senderAddress: senderAddr,
@@ -1034,11 +1044,13 @@ export function install(rt) {
           text: long.text,
           ...(long.files?.length ? { files: long.files } : {}),
           ...(long.length !== undefined ? { length: long.length } : {}),
+          exchangeId: answerExchangeId,
+          pairExchange: { id: answerExchangeId, from: sender.id, to: worker.id, work: resolved.id },
         },
       })
       if (outcome?.error !== undefined) refuse(`Could not answer work #${resolved.work.ref ?? resolved.id}: ${outcome.error}.`)
       rt.recordPairExchange?.({
-        id: `answer:${outcome?.wait?.waitId ?? randomUUID()}`,
+        id: answerExchangeId,
         from: sender.id,
         to: worker.id,
         role: 'answer',
@@ -1048,8 +1060,9 @@ export function install(rt) {
         length: long.length,
         files: long.files,
         work: resolved.id,
+        delivered: typeof rt.markPairExchangeDelivered !== 'function',
       })
-      if (typeof rt.kickScheduler === 'function') {
+      if (!(await rt.wakeRoomClarification?.(resolved.id, 'answer')) && typeof rt.kickScheduler === 'function') {
         await rt.kickScheduler({ botId: worker.id, workId: resolved.id })
       }
       const ref = resolved.work.ref ? `#${resolved.work.ref}` : resolved.id
@@ -2637,18 +2650,19 @@ export function install(rt) {
     const hidden = new Set([...HIDDEN_TOOLS, ...hiddenSessionTools(id)])
     const localCli = rt.contextRuntime?.isLocal?.(agent?.session ?? id) === true
     const bridged = localCli ? new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action']) : undefined
+    const scopedTools = scoped.get(id)?.added
+    const hasBridgedTool = name => bridged?.has(name) && !hidden.has(name) && scopedTools?.has(name) === true
     const dropTool = tool => hidden.has(tool?.name)
     const dropSection = (section) => {
       const name = section?.name
       if (HIDDEN_SECTIONS.has(name)) return true
       if (typeof name === 'string' && name.startsWith('tool:')) {
         const toolName = name.slice(5)
-        if (hidden.has(toolName)) return true
-        // Local agent CLIs use their own file/shell/search tools and only receive
-        // DS Bot's bridged team tools over MCP; strip DSH's built-in tool prose.
-        if (bridged !== undefined && !bridged.has(toolName)) return true
+        return hidden.has(toolName) || (bridged !== undefined && !bridged.has(toolName))
       }
-      return false
+      // Plugins can contribute tool instructions outside the tool: namespace.
+      // Local CLIs need only DS Bot context and prose for bridged tools.
+      return localCli && !LOCAL_CLI_SECTIONS.has(name) && !rt.isBridgedPluginPromptSection?.(name, hasBridgedTool)
     }
     const filterTools = Array.isArray(assembled.tools) && assembled.tools.some(dropTool)
     const filterSections = Array.isArray(assembled.sections) && assembled.sections.some(dropSection)

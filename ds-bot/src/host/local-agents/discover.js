@@ -682,12 +682,36 @@ function probeFile(file, { loggedOut, has = [], stringGroups = [], tomlStrings =
 
 const isAbsoluteFor = (value, platform) => (platform === 'win32' ? win32.isAbsolute(value) : (posix.isAbsolute(value) || isAbsolute(value)))
 
-function envValue(env, name, platform) {
+function rawEnvValue(env, name, platform) {
   if (env === undefined || env === null || name === undefined) return ''
-  if (platform !== 'win32') return String(env[name] ?? '').trim()
-  const upper = name.toUpperCase()
-  const key = Object.keys(env).find(candidate => candidate.toUpperCase() === upper)
-  return key === undefined ? '' : String(env[key] ?? '').trim()
+  const key = platform === 'win32' ? findEnvKey(env, name.toUpperCase()) : name
+  return key === undefined ? '' : String(env[key] ?? '')
+}
+
+const envValue = (env, name, platform) => rawEnvValue(env, name, platform).trim()
+
+function probeGrokAuth(home, platform, env, isolated) {
+  let file = rawEnvValue(env, 'GROK_AUTH_PATH', platform)
+  if (!file) {
+    const root = rawEnvValue(env, 'GROK_HOME', platform) || (isolated ? '' : join(home, '.grok'))
+    if (!root) return null
+    file = join(root, 'auth.json')
+  }
+  // Relative overrides depend on the CLI's working directory, which the inventory does not know.
+  if (!isAbsoluteFor(file, platform) || !isFile(file)) return null
+  const store = readJsonFile(file)
+  if (!store || typeof store !== 'object' || Array.isArray(store)) return null
+  // Grok stores browser logins by scope. Logout can leave an empty map on disk.
+  const signedIn = Object.values(store).some(session => {
+    if (session?.auth_mode !== 'oidc' || !isNonEmptyString(session.key)) return false
+    if ([session.refresh_token, session.oidc_issuer, session.oidc_client_id].every(isNonEmptyString)) return true
+    // Grok falls back to a 30-day lifetime when the issuer did not supply an expiry.
+    const expiresAt = session.expires_at == null
+      ? Date.parse(session.create_time) + 30 * 24 * 60 * 60 * 1000
+      : Date.parse(session.expires_at)
+    return expiresAt > Date.now()
+  })
+  return signedIn ? true : null
 }
 
 function resolvePlatformFile(spec, home, platform, env, { isolated = false } = {}) {
@@ -749,6 +773,7 @@ function probeOne(executable, check, { home, platform, env, extraEnv, isolated, 
       ? probeWinCred(check.winCred, { env, spawnWinCred, timeoutMs, forceKillAfterMs, maxOutputBytes, signal, deadline })
       : Promise.resolve(null)
   }
+  if (check.grokAuth === true) return Promise.resolve(probeGrokAuth(home, platform, fileEnv, isIsolated))
   if (check.file !== undefined) {
     const file = resolveSimpleFile(check, home, platform, fileEnv, { isolated: isIsolated })
     return Promise.resolve(file === undefined ? null : probeFile(file))
