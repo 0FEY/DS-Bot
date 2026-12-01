@@ -268,7 +268,7 @@ test('group member task_start inherits group workDir/permissions/memory, isolate
   const taskAgent = env.agentMap.get(task.sessionId)
   await assert.rejects(
     () => env.tool('delegate_work').execute({ to: 'Helper', goal: 'Hi outside' }, execOf(taskAgent)),
-    /Background tasks in a group chat cannot call delegate_work/,
+    /Background tasks in a group chat cannot call delegate_work directly\. Put your result in your final reply for the group\./,
   )
 
   // Updating group permission propagates to active group tasks.

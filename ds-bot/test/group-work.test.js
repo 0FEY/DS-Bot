@@ -302,6 +302,9 @@ test('work past the grace lets the round go on, and the member that asked answer
 // again when called in the group.
 test('same-room post_to_group points the Bot to delegate_work, which calls the member in the group', async (t) => {
   const host = await start(t)
+  const delegation = rt.teamTools.find(tool => tool.name === 'delegate_work')
+  assert.match(delegation.description, /set the "to" parameter to the exact name of one group member/)
+  assert.match(delegation.description, /Mentions in your group replies are for display only/)
   const first = host.round('c1', host.say('@Chief 安排一下文档'))
   await settle(() => host.agentOf('ga').calls.length === 1)
   host.begin('ga')
@@ -1018,7 +1021,7 @@ test('read_group_chat reads textless events among messages and keeps seq reads c
   const events = [
     [{ kind: 'notice', reason: 'missed', names: ['Writer'], minutes: 5 }, '[Writer did not answer within 5 minutes, so this round moved on without it. If it is still working, it posts its result later as a late reply; if it is urgent, the user can write here or the admin can follow up.]'],
     [{ kind: 'notice', reason: 'paused', names: ['Writer'], limit: 6 }, '[Paused: Bots waited on the same unresolved step without measurable progress. Waiting for the user to continue or stop.]'],
-    [{ kind: 'notice', reason: 'admin-passed', names: ['Chief'] }, '[Chief did not answer or call anyone; call a member with @Name.]'],
+    [{ kind: 'notice', reason: 'admin-passed', names: ['Chief'] }, '[Chief did not answer or delegate to anyone. The user can address a member with @Name.]'],
     [{ kind: 'lookup' }, '[Writer looked up its own chat]'],
     [{ kind: 'resumed' }, "[Writer's work here was cut off when DeepSeek Harness restarted; it is picking it back up and posts when done]"],
     [{ kind: 'cut' }, "[Writer's work here was cut off by a restart again, so it stopped; ask it to go on if it still matters]"],

@@ -16,7 +16,7 @@ Use **Settings → Group chats** to inspect and change groups. In a chat's **+**
 - `group_goal` manages staged goals. The admin normally runs it. Load goal-grill before starting: align objective, acceptance, constraints, stages and assigned tasks with the user.
 - `group_task` manages the group's shared task board. `group_todo` manages its checklist. These are not scheduled reminders.
 
-By default the admin answers ordinary group messages. @Name chooses who answers. In everyone mode, members answer in order with the admin first. Bots can hand work to members with @Name. Do not send the same assignment through several routes.
+By default the admin answers ordinary user messages. In everyone mode, members answer in order with the admin first. Users can address members with `@Name` to choose who answers. Mentions in a Bot's reply are for display only. A Bot uses `delegate_work` to assign work to a group member. Send each assignment once.
 
 `delegate_work` addresses one member; other names in its goal or answer are not recipients. Results return to the caller once. Its summary is visible but calls nobody. To start distinct follow-up work from a result turn, pass its reference as the follow_up_to argument (`G…` in a group or `W…` in a Bot chat).
 
