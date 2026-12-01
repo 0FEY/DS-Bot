@@ -13,7 +13,7 @@ import { CheckIcon, CloseIcon, CopyIcon, EyeIcon, FileIcon, HideIcon, ImageIcon 
 import { dateLocale, t } from './i18n.js'
 import { lruGet, lruSet } from './memo.js'
 import { noHover } from './motion.js'
-import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
+import { ESCAPE_PRIORITY, useEscape, useModalFocusTrap } from './overlay-hooks.js'
 import { messagePopupRoot } from './popup-ownership.js'
 import { clockLabel, messageClock } from './text.js'
 import { messageAnchor } from './message-jump.js'
@@ -207,6 +207,9 @@ function loadEarlierImage(sessionId, attachmentId, preview = true) {
 function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, alt, onClose }) {
   const [fullSrc, setFullSrc] = useState(null)
   const open = popupRoot !== null
+  const dialog = useRef(null)
+  const closeButton = useRef(null)
+  useModalFocusTrap(dialog, open && popupRoot !== popupRoot.ownerDocument.body, { initialFocusRef: closeButton })
   useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX })
   useEffect(() => {
     if (!open || !sessionId || !attachmentId) {
@@ -222,6 +225,7 @@ function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, 
   if (!open || !popupRoot) return null
   const shown = fullSrc || previewSrc
   return createPortal(h('div', {
+    ref: dialog,
     className: 'bt-lightbox',
     role: 'dialog',
     'aria-modal': true,
@@ -229,6 +233,7 @@ function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, 
     onClick: (event) => { if (event.target === event.currentTarget) onClose() },
   },
   h('button', {
+    ref: closeButton,
     type: 'button',
     className: 'bt-lightbox-close',
     'aria-label': t('Close'),

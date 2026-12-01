@@ -59,7 +59,7 @@ function CleanPartHistory({ sessionId, roster, actions, useUi }) {
       'aria-haspopup': 'dialog', onClick: () => setOpen(true),
     }, label),
     h(OverlayBoundary, { name: 'earlier messages', reset: open, onDismiss: close, actions },
-      h(Modal, { open, title: label, onClose: close, className: 'bt-clean-history' },
+      h(Modal, { open, title: label, closeLabel: t('Close'), onClose: close, className: 'bt-clean-history' },
         h('div', { 'data-bt-history': '' },
           h('div', { className: 'bt-dialog-log' },
             h(EarlierParts, {

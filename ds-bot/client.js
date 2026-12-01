@@ -51534,6 +51534,9 @@ function loadEarlierImage(sessionId, attachmentId, preview = true) {
 function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, alt, onClose }) {
   const [fullSrc, setFullSrc] = (0, import_react42.useState)(null);
   const open = popupRoot !== null;
+  const dialog = (0, import_react42.useRef)(null);
+  const closeButton = (0, import_react42.useRef)(null);
+  useModalFocusTrap(dialog, open && popupRoot !== popupRoot.ownerDocument.body, { initialFocusRef: closeButton });
   useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX });
   (0, import_react42.useEffect)(() => {
     if (!open || !sessionId || !attachmentId) {
@@ -51553,6 +51556,7 @@ function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, 
   return (0, import_react_dom7.createPortal)((0, import_react42.createElement)(
     "div",
     {
+      ref: dialog,
       className: "bt-lightbox",
       role: "dialog",
       "aria-modal": true,
@@ -51562,6 +51566,7 @@ function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, 
       }
     },
     (0, import_react42.createElement)("button", {
+      ref: closeButton,
       type: "button",
       className: "bt-lightbox-close",
       "aria-label": t("Close"),
@@ -76905,7 +76910,7 @@ function CleanPartHistory({ sessionId, roster, actions, useUi }) {
       { name: "earlier messages", reset: open, onDismiss: close, actions },
       (0, import_react87.createElement)(
         import_dsh_client_ui_primitives.Modal,
-        { open, title: label, onClose: close, className: "bt-clean-history" },
+        { open, title: label, closeLabel: t("Close"), onClose: close, className: "bt-clean-history" },
         (0, import_react87.createElement)(
           "div",
           { "data-bt-history": "" },
