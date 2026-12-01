@@ -35048,7 +35048,8 @@ html[data-windows-titlebar] body[data-bt-os=macos] .bt-panel [data-window-drag] 
 .bt-run-stats{display:flex;flex-wrap:wrap;justify-content:center;gap:0 6px;margin-top:-6px;font-size:12px;line-height:18px;color:var(--bt-ink-2);font-variant-numeric:tabular-nums}
 .bt-now{display:flex;flex-direction:column;gap:2px;padding:10px 12px;border:.5px solid var(--bt-glass-rim);border-radius:12px;background:var(--bt-card);box-shadow:var(--bt-card-shadow);font-size:13px;line-height:18px;color:var(--bt-ink)}
 .bt-now-line{display:flex;min-width:0}
-.bt-now-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* The padding, cancelled by the margin, keeps the name button's focus ring inside the overflow clip. */
+.bt-now-text{min-width:0;margin:-3px;padding:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-now-approval{color:var(--bt-warn);font-weight:500}
 .bt-now-for{color:var(--bt-ink-3)}
 .bt-now-time{flex:none;margin-left:4px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums;font-weight:400}
