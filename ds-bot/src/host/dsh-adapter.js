@@ -368,6 +368,7 @@ export function install(rt) {
   const turnDeliveryEvidence = new Map()
   /** @type {Map<string, {turn:number, active:boolean}>} latest lifecycle turn observed on each session */
   const latestObservedTurn = new Map()
+  const turnObservedUserMessages = new Map()
 
   const deliveryEvidenceKeys = (source) => [
     source?.idempotencyKey,
@@ -382,6 +383,10 @@ export function install(rt) {
 
   const recordTurnDeliveryEvidence = (sessionId, turn, source) => {
     if (!Number.isInteger(turn)) return
+    let observed = turnObservedUserMessages.get(sessionId)
+    if (observed === undefined) turnObservedUserMessages.set(sessionId, observed = new Set())
+    observed.add(turn)
+    if (observed.size > 80) observed.delete(observed.values().next().value)
     const keys = deliveryEvidenceKeys(source)
     if (keys.length === 0) return
     let byTurn = turnDeliveryEvidence.get(sessionId)
@@ -390,6 +395,18 @@ export function install(rt) {
     if (evidence === undefined) byTurn.set(turn, evidence = new Set())
     for (const key of keys) evidence.add(key)
     if (byTurn.size > 80) byTurn.delete(byTurn.keys().next().value)
+  }
+
+  const isDeliveryQueuedInLiveInbox = (sessionId, deliveryKey) => {
+    if (typeof deliveryKey !== 'string' || deliveryKey === '') return false
+    const inbox = serviceOf(ctx, 'agents')?.get?.(sessionId)?.inbox
+    if (!inbox) return false
+    for (const bucket of [inbox.nextStep, inbox.nextTurn]) {
+      for (const msg of Array.isArray(bucket) ? bucket : []) {
+        if (matchesIdempotency(msg?.source, deliveryKey)) return true
+      }
+    }
+    return false
   }
 
   const turnClaimsDeliveryKey = (sessionId, turn, deliveryKey) => (
@@ -414,6 +431,9 @@ export function install(rt) {
     const byTurn = turnDeliveryEvidence.get(sessionId)
     byTurn?.delete(turn)
     if (byTurn?.size === 0) turnDeliveryEvidence.delete(sessionId)
+    const observed = turnObservedUserMessages.get(sessionId)
+    observed?.delete(turn)
+    if (observed?.size === 0) turnObservedUserMessages.delete(sessionId)
   }
 
   const exactTurnDeliveryEvidence = (sessionId, event, deliveryKey, turnEvidence) => (
@@ -1461,13 +1481,25 @@ export function install(rt) {
       })
 
       const latestBeforeSend = coordDb.getWork(work.workId)
-      const stillValid = latestBeforeSend?.status === 'running'
+      const stillOwnsClaim = latestBeforeSend?.status === 'running'
         && latestBeforeSend.claimToken === claimToken
         && latestBeforeSend.activeDeliveryKey === deliveryKey
-        && latestBeforeSend.sessionId === sessionId
+      const stillValid = stillOwnsClaim && latestBeforeSend.sessionId === sessionId
       if (!stillValid) {
         if (activeClaims.get(sessionId) === claimRecord) activeClaims.delete(sessionId)
         if (activeWorkClaims.get(work.workId) === sessionId) activeWorkClaims.delete(work.workId)
+        if (stillOwnsClaim && !isStopped(coordDb)) {
+          // Session was rebound (e.g. foreground part rollover) while awaiting `resolveAgent`,
+          // before anything was sent: release our SQLite claim and requeue for the new session.
+          try {
+            coordDb.transaction(() => {
+              const current = coordDb.getWork(work.workId)
+              if (current?.status === 'running' && current.claimToken === claimToken && current.activeDeliveryKey === deliveryKey && current.sessionId !== sessionId) {
+                coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: { status: 'not_found' } })
+              }
+            })
+          } catch {}
+        }
         return latestBeforeSend === undefined || ['done', 'failed', 'stopped'].includes(latestBeforeSend.status) ? 'stopped' : 'deferred'
       }
 
@@ -1695,6 +1727,13 @@ export function install(rt) {
         }
         if (staleEvidence.size === 0) turnDeliveryEvidence.delete(sessionId)
       }
+      const staleObserved = turnObservedUserMessages.get(sessionId)
+      if (staleObserved !== undefined) {
+        for (const observedTurn of staleObserved) {
+          if (observedTurn !== event.turn) staleObserved.delete(observedTurn)
+        }
+        if (staleObserved.size === 0) turnObservedUserMessages.delete(sessionId)
+      }
       // Record active_turn only — NEVER mark inbox rows read before `user/message` commits!
       const active = activeClaims.get(sessionId)
       if (active && Number.isInteger(event.turn)) {
@@ -1721,6 +1760,8 @@ export function install(rt) {
       // its evidence must never grant ownership or cancellation authority for LATER turns.
       // The snapshot still answers ownership questions ABOUT this turn below.
       const turnEvidence = turnDeliveryEvidence.get(sessionId)?.get(event.turn)
+      const turnHadObservedUserMessage = Number.isInteger(event.turn)
+        && turnObservedUserMessages.get(sessionId)?.has(event.turn) === true
       clearTurnDeliveryEvidence(sessionId, event.turn)
 
       let active = activeClaims.get(sessionId)
@@ -1735,16 +1776,19 @@ export function install(rt) {
         const openedForWork = event.info !== undefined && event.info.coordWorkId !== undefined
           && (event.info.coordWorkId === active.workId || rt.workOf?.(event.info) === active.workId)
         if (!exact && !openedForWork) {
-          if (event.hadUserMessage !== true) {
-            // This turn never committed any user/message and carries zero exact delivery evidence,
-            // so it provably never carried the active work's input. A pre-commit terminal event means
-            // the turn this claim was waiting on is definitively over: release the claim immediately.
-            // Otherwise the stale claim would both corrupt `recordActiveTurn` on later turns and grant
-            // `abortWorkExecution` false cancellation authority over a NEW unrelated turn on this session.
+          const turnCommittedAny = event.hadUserMessage === true
+            || (turnEvidence !== undefined && turnEvidence.size > 0)
+            || turnHadObservedUserMessage
+          const deliveryStillParked = isDeliveryQueuedInLiveInbox(sessionId, active.deliveryKey)
+          if (!turnCommittedAny && !deliveryStillParked) {
+            // This turn never committed any user/message, carries zero exact delivery evidence,
+            // and the active delivery is no longer queued in the live inbox: release the claim
+            // immediately so it cannot corrupt `recordActiveTurn` or grant false cancellation
+            // authority over a newer unrelated turn on this session.
             if (activeClaims.get(sessionId) === active) activeClaims.delete(sessionId)
             if (activeWorkClaims.get(active.workId) === sessionId) activeWorkClaims.delete(active.workId)
           }
-          if (event.type === 'turn/failed' && event.hadUserMessage !== true && event.verifiedDeliveryKey === undefined) {
+          if (event.type === 'turn/failed' && !turnCommittedAny && !deliveryStillParked && event.verifiedDeliveryKey === undefined) {
             // A pre-commit failure carries no user/message evidence yet. Prove ownership from D2
             // before attributing it; an unrelated user turn on the same session must never settle this work.
             const activeSnapshot = active
@@ -2490,6 +2534,7 @@ export function install(rt) {
     recentFallbackYieldTurns.clear()
     pendingFallbackNoteAcks.clear()
     turnDeliveryEvidence.clear()
+    turnObservedUserMessages.clear()
     latestObservedTurn.clear()
     pendingBotIds.clear()
     pendingWorkIds.clear()
