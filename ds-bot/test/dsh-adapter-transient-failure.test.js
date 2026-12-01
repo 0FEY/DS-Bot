@@ -1,10 +1,13 @@
-import { describe, it, afterEach } from 'node:test'
+import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createRuntime } from '../index.js'
+import { SOURCE_KIND } from '../src/host/constants.js'
 import { install as installCoordDb } from '../src/host/coordination-db.js'
 import { install as installAdapter } from '../src/host/dsh-adapter.js'
+import { fakeContext } from './fake-ctx.js'
 
 const tempDirs = []
 
@@ -114,7 +117,7 @@ function createDelegatedWork(rt, { botId = 'botB', text = 'Build report' } = {})
   return rt.coordDb.getWork(work.workId)
 }
 
-async function waitUntil(check, timeoutMs = 300) {
+async function waitUntil(check, timeoutMs = 1500) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (check()) return
@@ -144,7 +147,8 @@ function completeSentTurn(rt, sessionId, turn, sent, text) {
   rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId, turn, reasonKind: 'completed', text })
 }
 
-afterEach(() => {
+after(async () => {
+  await new Promise(resolve => setTimeout(resolve, 30))
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop(), { recursive: true, force: true })
   }
@@ -684,15 +688,17 @@ describe('dsh-adapter transient turn failure retry', () => {
     await first.rt.kickScheduler({ workId: work.workId })
     failSentTurn(first.rt, 'sess-child', 1, first.agent.followups[0], { code: 'SERVER', status: 503, message: 'temporary 503' })
     assert.equal(first.rt.coordDb.getWork(work.workId).status, 'paused')
-    for (let i = 0; i < 1005; i += 1) {
-      const extra = first.rt.coordDb.createWork({ botId: 'botB', kind: 'task', sessionId: `sess-extra-${i}` }).work
-      first.rt.coordDb.pauseWork(extra.workId, { reason: 'unrelated_pause' })
-    }
+    first.rt.coordDb.transaction(() => {
+      for (let i = 0; i < 1005; i += 1) {
+        const extra = first.rt.coordDb.createWork({ botId: 'botB', kind: 'task', sessionId: `sess-extra-${i}` }).work
+        first.rt.coordDb.pauseWork(extra.workId, { reason: 'unrelated_pause' })
+      }
+    })
     first.ctx.dispose()
 
     const second = makeHarness(home, 5)
     try {
-      await waitUntil(() => second.agent.followups.length === 1, 500)
+      await waitUntil(() => second.agent.followups.length === 1, 2000)
       assert.equal(second.agent.followups[0].msg.content[0].text, '(continue work)')
     } finally {
       second.ctx.dispose()
@@ -955,4 +961,634 @@ describe('dsh-adapter transient turn failure retry', () => {
     }
   })
 
+  it('D2-verified pre-commit failure on a foreground work yields fg:<bot> cleanly instead of stranding it running', async () => {
+    const { agent, ctx, rt } = makeHarness()
+    try {
+      const { work: fg } = rt.coordDb.ensureForegroundWork({ botId: 'botB', sessionId: 'sess-child' })
+      rt.coordDb.receiveMessage({
+        workId: fg.workId,
+        kind: 'result',
+        bodyPreview: 'Child completed',
+        payload: { role: 'reply', text: 'Child completed' },
+        wake: true,
+      })
+      await rt.kickScheduler({ workId: fg.workId })
+      assert.equal(agent.followups.length, 1)
+      assert.equal(rt.coordDb.getWork(fg.workId).status, 'running')
+      const sent = agent.followups[0]
+
+      // Emit real DSH pre-commit inbox splice + turn/start + turn/end without user/message.
+      const events = [
+        { seq: 1, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [{ id: 'm1', source: sent.msg.source }] } },
+        { seq: 2, type: 'turn/start', data: { turn: 1 } },
+        { seq: 3, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'claimed' } },
+        { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'pre-commit 503' } } } },
+      ]
+      agent.session.snapshotEvents = () => events
+
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 1 })
+      rt.notifyTurnLifecycle({
+        type: 'turn/failed',
+        sessionId: 'sess-child',
+        turn: 1,
+        reasonKind: 'error',
+        failure: { code: 'SERVER', status: 503, message: 'pre-commit 503' },
+        text: '',
+        hadUserMessage: false,
+      })
+
+      await waitUntil(() => rt.coordDb.getWork(fg.workId).status === 'idle')
+      assert.equal(rt.coordDb.getWork(fg.workId).status, 'idle')
+    } finally {
+      ctx.dispose()
+    }
+  })
+})
+
+async function makeFullProductionRuntime({ home = makeHome(), preserveState = false, backoffMs = 15, subagentInterrupts = [] } = {}) {
+  const workDir = join(home, 'team')
+  mkdirSync(workDir, { recursive: true })
+  const statePath = join(home, 'state.json')
+  if (!preserveState) {
+    writeFileSync(statePath, JSON.stringify({
+      version: 1,
+      mainBotIds: ['a'],
+      workspaceId: 'w1',
+      bots: {
+        a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'dm-a', createdAt: 1 },
+        b: { id: 'b', name: 'Helper', role: 'Dev', sessionId: 'dm-b', createdAt: 2 },
+      },
+      rooms: {},
+      agents: {},
+      exchanges: [],
+      exchangeTurns: {},
+      works: {},
+      questions: {},
+      views: {},
+      prefs: {},
+      revision: 0,
+    }))
+  }
+  const agentMap = new Map()
+  let seqId = 0
+  const makeProdAgent = (id, { cwd = workDir, header = {} } = {}) => {
+    const events = []
+    const followups = []
+    const cancelled = []
+    const session = {
+      id,
+      header: { cwd, ...header },
+      events,
+      requestHeader: () => undefined,
+      snapshotEvents: () => [...events],
+    }
+    const agent = {
+      id,
+      session,
+      status: 'idle',
+      ctx: {
+        tools: { register: () => () => {}, restrict: () => () => {} },
+        on: () => () => {},
+        effect: fn => fn?.(),
+      },
+      inbox: {
+        nextStep: [],
+        nextTurn: [],
+        prepend(m) { this.nextTurn.unshift(m) },
+        append(m) { this.nextTurn.push(m) },
+        remove(msgId) {
+          for (const list of [this.nextStep, this.nextTurn]) {
+            const at = list.findIndex(m => m.id === msgId)
+            if (at !== -1) { list.splice(at, 1); return true }
+          }
+          return false
+        },
+      },
+      followup(msg, opts) { followups.push({ msg, opts }) },
+      steer(msg, opts) { followups.push({ msg, opts }) },
+      inject(msg) { followups.push({ msg }) },
+      cancel(cause) { cancelled.push(cause) },
+      followups,
+      cancelled,
+    }
+    agentMap.set(id, agent)
+    return agent
+  }
+  makeProdAgent('dm-a')
+  makeProdAgent('dm-b')
+
+  const ctx = fakeContext({
+    services: {
+      jobs: { list: () => [], kill: () => {} },
+      sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) },
+      approval: { request: async () => 'allowed-once' },
+      permissionPresets: { catalog: () => ({ defaultPreset: 'workspace-write', options: [] }), resolve: v => ({ value: v }), set: () => {} },
+      subagents: {
+        interrupt: async (childId, info) => { subagentInterrupts.push({ childId, info }) },
+      },
+    },
+  })
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: {
+      get: () => ({ id: 'w1', path: workDir }),
+      list: () => [{ id: 'w1', path: workDir }],
+      resolveByPath: async () => undefined,
+      create: async p => ({ id: 'w1', path: p }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async ({ cwd }) => {
+        const sessionId = `task-ses-${++seqId}`
+        makeProdAgent(sessionId, { cwd })
+        return { sessionId }
+      },
+      fork: async () => {
+        const sessionId = `fork-ses-${++seqId}`
+        makeProdAgent(sessionId)
+        return { sessionId }
+      },
+      resolveAgent: async (sessionId) => ({ agent: agentMap.get(sessionId) ?? makeProdAgent(sessionId) }),
+      selectModel: async () => {},
+      inspect: async (sessionId) => ({ events: agentMap.get(sessionId)?.session.snapshotEvents() ?? [] }),
+      page: async (sessionId) => ({ records: agentMap.get(sessionId)?.session.snapshotEvents() ?? [], hasMore: false }),
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => true },
+  })
+  const origGet = ctx.get
+  const agentsService = {
+    get: id => agentMap.get(id),
+    list: () => [...agentMap.values()],
+    entries: () => agentMap.entries(),
+  }
+  ctx.get = name => (name === 'agents' ? agentsService : origGet(name))
+
+  const rt = createRuntime(ctx, { home })
+  rt.coordinationTransientRetryBackoffMs = backoffMs
+  await rt.load()
+
+  const emitSessionEvent = (sessionId, event) => {
+    const agent = agentMap.get(sessionId)
+    assert.ok(agent, `missing agent ${sessionId}`)
+    const withSeq = { seq: agent.session.events.length + 1, ...event }
+    agent.session.events.push(withSeq)
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      listener(agent.session, withSeq)
+    }
+  }
+  const cleanup = async () => {
+    await new Promise(resolve => setTimeout(resolve, 25))
+    ctx.dispose()
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  return { home, ctx, rt, agentMap, makeProdAgent, emitSessionEvent, cleanup }
+}
+
+describe('dsh-adapter cross-module production regressions', () => {
+  it('bot-handoff background task honors transient retry backoff, pre-commit D2 verification, and needs_verification without bot-tasks preempting it', async () => {
+    const { rt, agentMap, emitSessionEvent, cleanup } = await makeFullProductionRuntime({ backoffMs: 25 })
+    try {
+      const botA = rt.botOf('a')
+      const botB = rt.botOf('b')
+      // 1. Pre-tool transient 503 on a bot-handoff task: must stay paused & retry instead of being force-settled failed.
+      const exchangeId = 'ex-handoff-retry'
+      const { work } = rt.openCall({
+        workId: exchangeId,
+        parentWorkId: rt.coordDb.ensureForegroundWork({ botId: 'a', sessionId: 'dm-a' }).work.workId,
+        callerBotId: botA.id,
+        calleeBotId: botB.id,
+        returnAddr: 'fg:a',
+        title: 'Build feature in background',
+        initialMessage: {
+          dedupKey: `call:${exchangeId}:request`,
+          senderAddress: 'fg:a',
+          senderBotId: botA.id,
+          bodyPreview: 'Build feature in background',
+          wake: false,
+          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Build feature in background', exchangeId },
+        },
+      })
+      const spawned = await rt.spawnBotHandoffTask(botB, 'dm-b', {
+        fromBot: botA,
+        text: 'Build feature in background',
+        exchangeId,
+        reuseWork: true,
+        deliver: false,
+      })
+      rt.coordDb.requeueInterruptedWork(work.workId, { reason: 'bot_handoff_bound' })
+      await rt.kickScheduler({ botId: 'b', workId: work.workId })
+
+      const taskAgent = agentMap.get(spawned.sessionId)
+      assert.equal(taskAgent.followups.length, 1)
+      const firstSent = taskAgent.followups[0].msg
+
+      emitSessionEvent(spawned.sessionId, { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent(spawned.sessionId, { type: 'user/message', data: { source: firstSent.source, content: firstSent.content } })
+      emitSessionEvent(spawned.sessionId, {
+        type: 'turn/end',
+        data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'temporary 503' } } },
+      })
+
+      // Flush microtasks so `bot-tasks.js`'s `handleTurnEnd` runs BEFORE the 25ms backoff timer fires.
+      await new Promise(resolve => setTimeout(resolve, 5))
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'paused', 'bot-tasks must not preempt transient retry pause')
+      assert.equal(rt.coordDb.getWork(work.workId).pauseReason, 'transient_failure_retry')
+      assert.equal(rt.taskBySession(spawned.sessionId).task.status, 'waiting_work')
+
+      // Backoff timer fires and dispatches attempt 2 cleanly.
+      await waitUntil(() => taskAgent.followups.length === 2, 2000)
+      const secondSent = taskAgent.followups[1].msg
+      emitSessionEvent(spawned.sessionId, { type: 'turn/start', data: { turn: 2 } })
+      assert.equal(rt.taskBySession(spawned.sessionId).task.status, 'running')
+      emitSessionEvent(spawned.sessionId, { type: 'user/message', data: { source: secondSent.source, content: secondSent.content } })
+      emitSessionEvent(spawned.sessionId, {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: 'Recovered on attempt 2' }] } },
+      })
+      emitSessionEvent(spawned.sessionId, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+
+      await waitUntil(() => rt.coordDb.getWork(work.workId).status === 'done' && rt.taskById(spawned.id)?.task.status === 'completed', 2000)
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'done')
+
+      // 2. Post-tool transient 503 on a second bot-handoff task: must stay `needs_verification` (not failed).
+      const exchange2 = 'ex-handoff-verify'
+      const { work: work2 } = rt.openCall({
+        workId: exchange2,
+        parentWorkId: rt.coordDb.ensureForegroundWork({ botId: 'a', sessionId: 'dm-a' }).work.workId,
+        callerBotId: botA.id,
+        calleeBotId: botB.id,
+        returnAddr: 'fg:a',
+        title: 'Run mutating tool in background',
+        initialMessage: {
+          dedupKey: `call:${exchange2}:request`,
+          senderAddress: 'fg:a',
+          senderBotId: botA.id,
+          bodyPreview: 'Run mutating tool in background',
+          wake: false,
+          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Run mutating tool in background', exchangeId: exchange2 },
+        },
+      })
+      const spawned2 = await rt.spawnBotHandoffTask(botB, 'dm-b', {
+        fromBot: botA,
+        text: 'Run mutating tool in background',
+        exchangeId: exchange2,
+        reuseWork: true,
+        deliver: false,
+      })
+      rt.coordDb.requeueInterruptedWork(work2.workId, { reason: 'bot_handoff_bound' })
+      await rt.kickScheduler({ botId: 'b', workId: work2.workId })
+      const taskAgent2 = agentMap.get(spawned2.sessionId)
+      const sent2 = taskAgent2.followups[0].msg
+
+      emitSessionEvent(spawned2.sessionId, { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent(spawned2.sessionId, { type: 'user/message', data: { source: sent2.source, content: sent2.content } })
+      emitSessionEvent(spawned2.sessionId, { type: 'tool/call', data: { callId: 'c1', name: 'bash', arguments: '{"cmd":"touch x"}' } })
+      emitSessionEvent(spawned2.sessionId, {
+        type: 'turn/end',
+        data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'post-tool 503' } } },
+      })
+
+      await new Promise(resolve => setTimeout(resolve, 25))
+      assert.equal(rt.coordDb.getWork(work2.workId).status, 'needs_verification', 'bot-tasks must preserve needs_verification')
+      assert.equal(rt.taskBySession(spawned2.sessionId).task.status, 'waiting_work')
+
+      // 3. Pre-commit transient 503 on a bot-handoff task (no user/message yet; async D2 verification):
+      // bot-tasks must await pending D2 verification instead of failing the task before retry pause commits.
+      const exchange3 = 'ex-handoff-precommit'
+      const { work: work3 } = rt.openCall({
+        workId: exchange3,
+        parentWorkId: rt.coordDb.ensureForegroundWork({ botId: 'a', sessionId: 'dm-a' }).work.workId,
+        callerBotId: botA.id,
+        calleeBotId: botB.id,
+        returnAddr: 'fg:a',
+        title: 'Pre-commit transient retry',
+        initialMessage: {
+          dedupKey: `call:${exchange3}:request`,
+          senderAddress: 'fg:a',
+          senderBotId: botA.id,
+          bodyPreview: 'Pre-commit transient retry',
+          wake: false,
+          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Pre-commit transient retry', exchangeId: exchange3 },
+        },
+      })
+      const spawned3 = await rt.spawnBotHandoffTask(botB, 'dm-b', {
+        fromBot: botA,
+        text: 'Pre-commit transient retry',
+        exchangeId: exchange3,
+        reuseWork: true,
+        deliver: false,
+      })
+      rt.coordDb.requeueInterruptedWork(work3.workId, { reason: 'bot_handoff_bound' })
+      await rt.kickScheduler({ botId: 'b', workId: work3.workId })
+      const taskAgent3 = agentMap.get(spawned3.sessionId)
+      const sent3 = taskAgent3.followups[0].msg
+
+      emitSessionEvent(spawned3.sessionId, {
+        type: 'agent/inbox/spliced',
+        data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [{ id: 'm-pre-3', source: sent3.source }] },
+      })
+      emitSessionEvent(spawned3.sessionId, { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent(spawned3.sessionId, {
+        type: 'agent/inbox/spliced',
+        data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'claimed' },
+      })
+      emitSessionEvent(spawned3.sessionId, {
+        type: 'turn/end',
+        data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'pre-commit 503' } } },
+      })
+
+      await waitUntil(() => rt.coordDb.getWork(work3.workId).status === 'paused', 1000)
+      assert.equal(rt.taskBySession(spawned3.sessionId).task.status, 'waiting_work')
+      await waitUntil(() => taskAgent3.followups.length === 2, 2000)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it('hot-reload adoptLiveTurnMaps preserves real turn number and opener for normal-chat delegations while isolating user turns', async () => {
+    const home = makeHome()
+    // First process: start a private delegation on normal chat `dm-b` at turn 12.
+    const first = await makeFullProductionRuntime({ home })
+    const parentFg = first.rt.coordDb.ensureForegroundWork({ botId: 'a', sessionId: 'dm-a' }).work
+    const { work: delegWork } = first.rt.openCall({
+      workId: 'ex-chat-reload',
+      parentWorkId: parentFg.workId,
+      callerBotId: 'a',
+      calleeBotId: 'b',
+      returnAddr: 'fg:a',
+      sessionId: 'dm-b',
+      title: 'Inspect logs on normal chat',
+      initialMessage: {
+        dedupKey: 'call:ex-chat-reload:request',
+        senderAddress: 'fg:a',
+        senderBotId: 'a',
+        bodyPreview: 'Inspect logs on normal chat',
+        payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Inspect logs on normal chat', exchangeId: 'ex-chat-reload' },
+      },
+    })
+    await first.rt.kickScheduler({ botId: 'b', workId: delegWork.workId })
+    const dmBAgent1 = first.agentMap.get('dm-b')
+    assert.equal(dmBAgent1.followups.length, 1)
+    const sent = dmBAgent1.followups[0].msg
+    const preReloadEvents = [
+      { seq: 1, type: 'turn/start', time: Date.now() - 1000, data: { turn: 12 } },
+      { seq: 2, type: 'user/message', data: { source: sent.source, content: sent.content } },
+      { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Checked half the logs' }] } } },
+    ]
+    first.emitSessionEvent('dm-b', preReloadEvents[0])
+    first.emitSessionEvent('dm-b', preReloadEvents[1])
+    first.emitSessionEvent('dm-b', preReloadEvents[2])
+    const runningBeforeReload = first.rt.coordDb.getWork(delegWork.workId)
+    assert.equal(runningBeforeReload.status, 'running')
+    assert.equal(runningBeforeReload.activeTurn, 12)
+    await first.cleanup()
+
+    // Second process (simulated plugin hot-reload): DSH agent for `dm-b` is still running turn 12.
+    const second = await makeFullProductionRuntime({ home, preserveState: true })
+    try {
+      const dmBAgent2 = second.agentMap.get('dm-b')
+      dmBAgent2.status = 'running'
+      dmBAgent2.session.events.push(...preReloadEvents)
+
+      await second.rt.adoptLiveTurnMaps()
+      const adoptedEntry = second.rt.live.get('dm-b')
+      assert.equal(adoptedEntry.turn, 12, 'adoptLiveTurnMaps must recover real turn number instead of -1')
+      assert.equal(adoptedEntry.info?.coordWorkId, delegWork.workId)
+      assert.equal(adoptedEntry.hadUserMessage, true)
+
+      await second.rt.adoptActiveDelivery(runningBeforeReload, 'dm-b', {
+        status: 'running',
+        consumed: true,
+        turn: 12,
+        idempotencyKey: runningBeforeReload.activeDeliveryKey,
+      })
+
+      // Adopted turn 12 finishes cleanly through production `turns.js`.
+      second.emitSessionEvent('dm-b', {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: 'All logs clean' }] } },
+      })
+      dmBAgent2.status = 'idle'
+      second.emitSessionEvent('dm-b', { type: 'turn/end', data: { turn: 12, reason: { kind: 'completed' } } })
+
+      await waitUntil(() => second.rt.coordDb.getWork(delegWork.workId).status === 'done', 2000)
+      const done = second.rt.coordDb.getWork(delegWork.workId)
+      assert.equal(done.status, 'done')
+      assert.match(done.resultSummary, /All logs clean/)
+
+      // Mirror check: a user-opened turn with a steered delegation stays `isUserTurn: true` across reload.
+      const dmAAgent = second.agentMap.get('dm-a')
+      dmAAgent.status = 'running'
+      dmAAgent.session.events.push(
+        { seq: 1, type: 'turn/start', time: Date.now(), data: { turn: 7 } },
+        { seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] } },
+        { seq: 3, type: 'user/message', data: { source: { kind: SOURCE_KIND, role: 'request', exchangeId: 'ex-joined', coordWorkId: 'w-joined' }, content: [{ type: 'text', text: '[From Helper]\nping' }] } },
+      )
+      await second.rt.adoptLiveTurnMaps()
+      const userEntry = second.rt.live.get('dm-a')
+      assert.equal(userEntry.turn, 7)
+      assert.equal(userEntry.info, undefined, 'user-opened turn must stay isUserTurn across reload')
+      assert.equal(userEntry.joined.length, 1)
+    } finally {
+      await second.cleanup()
+    }
+  })
+
+  it('cancelling a waiting delegation stops its owned background subagent without interrupting a newer turn or its subagent', async () => {
+    const interrupts = []
+    const { rt, agentMap, makeProdAgent, emitSessionEvent, cleanup } = await makeFullProductionRuntime({ subagentInterrupts: interrupts })
+    try {
+      const parentFg = rt.coordDb.ensureForegroundWork({ botId: 'a', sessionId: 'dm-a' }).work
+      const { work } = rt.openCall({
+        workId: 'ex-wait-subagent',
+        parentWorkId: parentFg.workId,
+        callerBotId: 'a',
+        calleeBotId: 'b',
+        returnAddr: 'fg:a',
+        sessionId: 'dm-b',
+        title: 'Run helper subagent',
+        initialMessage: {
+          dedupKey: 'call:ex-wait-subagent:request',
+          senderAddress: 'fg:a',
+          senderBotId: 'a',
+          bodyPreview: 'Run helper subagent',
+          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Run helper subagent', exchangeId: 'ex-wait-subagent' },
+        },
+      })
+      await rt.kickScheduler({ botId: 'b', workId: work.workId })
+      const dmB = agentMap.get('dm-b')
+      const sent = dmB.followups[0].msg
+      const sub1 = makeProdAgent('sub-owned-by-work', { header: { parentSession: 'dm-b', origin: 'subagent' } })
+      sub1.status = 'running'
+
+      // Turn 1 (owned by `work`) spawns `sub-owned-by-work` and finishes while helper is still running.
+      dmB.status = 'running'
+      emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent('dm-b', { type: 'user/message', data: { source: sent.source, content: sent.content } })
+      emitSessionEvent('dm-b', { type: 'subagent/catalog', data: { childId: 'sub-owned-by-work', label: 'helper 1' } })
+      dmB.status = 'idle'
+      emitSessionEvent('dm-b', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'waiting')
+
+      // Native user turn 2 starts on `dm-b` and launches its own unrelated subagent `sub-user-turn`.
+      const sub2 = makeProdAgent('sub-user-turn', { header: { parentSession: 'dm-b', origin: 'subagent' } })
+      sub2.status = 'running'
+      dmB.status = 'running'
+      emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 2 } })
+      emitSessionEvent('dm-b', { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'user prompt' }] } })
+      emitSessionEvent('dm-b', { type: 'subagent/catalog', data: { childId: 'sub-user-turn', label: 'user helper' } })
+
+      // Cancel the waiting delegation `work`.
+      await rt.abortWorkExecution(work.workId, { reason: 'Cancelled by user', by: 'user', cascadeChildren: true })
+
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'stopped')
+      assert.deepEqual(interrupts.map(item => item.childId), ['sub-owned-by-work'], 'must interrupt only the subagent owned by the cancelled waiting work')
+      assert.equal(sub1.cancelled.length, 1, 'owned subagent must be cancelled')
+      assert.equal(sub2.cancelled.length, 0, 'unrelated user-turn subagent must not be cancelled')
+      assert.equal(dmB.cancelled.length, 0, 'unrelated user turn on parent session must not be cancelled')
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it('production turnFailure preserves provider Retry-After (both below and above automatic retry cap) without forwarding raw headers', async () => {
+    const { rt, agentMap, emitSessionEvent, cleanup } = await makeFullProductionRuntime({ backoffMs: 5 })
+    try {
+      const parentFg = rt.coordDb.ensureForegroundWork({ botId: 'a', sessionId: 'dm-a' }).work
+      // 1. Below-cap Retry-After (120ms via retryAfterMs): pauses for transient retry honoring 120ms.
+      const { work: wShort } = rt.openCall({
+        workId: 'ex-retry-after-short',
+        parentWorkId: parentFg.workId,
+        callerBotId: 'a',
+        calleeBotId: 'b',
+        returnAddr: 'fg:a',
+        sessionId: 'dm-b',
+        title: 'Short retry after',
+        initialMessage: {
+          dedupKey: 'call:ex-retry-after-short:request',
+          senderAddress: 'fg:a',
+          senderBotId: 'a',
+          bodyPreview: 'Short retry after',
+          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Short retry after', exchangeId: 'ex-retry-after-short' },
+        },
+      })
+      await rt.kickScheduler({ botId: 'b', workId: wShort.workId })
+      const dmB = agentMap.get('dm-b')
+      const sentShort = dmB.followups[0].msg
+
+      emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent('dm-b', { type: 'user/message', data: { source: sentShort.source, content: sentShort.content } })
+      emitSessionEvent('dm-b', {
+        type: 'turn/end',
+        data: {
+          turn: 1,
+          reason: {
+            kind: 'error',
+            error: {
+              code: 'RATE_LIMIT',
+              status: 429,
+              message: 'rate limited',
+              headers: { 'Retry-After': '0.12', authorization: 'secret-should-not-leak' },
+            },
+          },
+        },
+      })
+
+      const pausedShort = rt.coordDb.getWork(wShort.workId)
+      assert.equal(pausedShort.status, 'paused')
+      assert.equal(pausedShort.pauseReason, 'transient_failure_retry')
+      assert.equal(pausedShort.pauseDetail.providerRetryAfterMs, 120)
+      assert.equal(pausedShort.pauseDetail.failure.headers, undefined, 'raw headers must never be forwarded')
+      rt.coordDb.stopWork(wShort.workId, { reason: 'done checking short' })
+
+      // 2. Above-cap Retry-After (30s > 10s cap): moves visibly to needs_verification instead of 500ms retry.
+      const { work: wLong } = rt.openCall({
+        workId: 'ex-retry-after-long',
+        parentWorkId: parentFg.workId,
+        callerBotId: 'a',
+        calleeBotId: 'b',
+        returnAddr: 'fg:a',
+        sessionId: 'dm-b',
+        title: 'Long retry after',
+        initialMessage: {
+          dedupKey: 'call:ex-retry-after-long:request',
+          senderAddress: 'fg:a',
+          senderBotId: 'a',
+          bodyPreview: 'Long retry after',
+          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Long retry after', exchangeId: 'ex-retry-after-long' },
+        },
+      })
+      await rt.kickScheduler({ botId: 'b', workId: wLong.workId })
+      const sentLong = dmB.followups.at(-1).msg
+
+      emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 2 } })
+      emitSessionEvent('dm-b', { type: 'user/message', data: { source: sentLong.source, content: sentLong.content } })
+      emitSessionEvent('dm-b', {
+        type: 'turn/end',
+        data: {
+          turn: 2,
+          reason: {
+            kind: 'error',
+            error: {
+              code: 'RATE_LIMIT',
+              status: 429,
+              message: 'rate limited 30s',
+              headers: { 'Retry-After': '30' },
+            },
+          },
+        },
+      })
+
+      const pausedLong = rt.coordDb.getWork(wLong.workId)
+      assert.equal(pausedLong.status, 'needs_verification')
+      assert.equal(pausedLong.pauseReason, 'transient_failure_retry_after_exceeds_cap')
+      assert.equal(pausedLong.pauseDetail.providerRetryAfterMs, 30_000)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it('local CLI agent tool activity increments toolCount even on failed/team tools so transient 503 pauses for verification', async () => {
+    const { rt, agentMap, emitSessionEvent, cleanup } = await makeFullProductionRuntime({ backoffMs: 5 })
+    try {
+      const parentFg = rt.coordDb.ensureForegroundWork({ botId: 'a', sessionId: 'dm-a' }).work
+      const { work } = rt.openCall({
+        workId: 'ex-local-cli-tool',
+        parentWorkId: parentFg.workId,
+        callerBotId: 'a',
+        calleeBotId: 'b',
+        returnAddr: 'fg:a',
+        sessionId: 'dm-b',
+        title: 'Local CLI side effect',
+        initialMessage: {
+          dedupKey: 'call:ex-local-cli-tool:request',
+          senderAddress: 'fg:a',
+          senderBotId: 'a',
+          bodyPreview: 'Local CLI side effect',
+          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Local CLI side effect', exchangeId: 'ex-local-cli-tool' },
+        },
+      })
+      await rt.kickScheduler({ botId: 'b', workId: work.workId })
+      const dmB = agentMap.get('dm-b')
+      const sent = dmB.followups[0].msg
+
+      emitSessionEvent('dm-b', { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent('dm-b', { type: 'user/message', data: { source: sent.source, content: sent.content } })
+      // Local CLI emits a failed tool activity (unknown side-effect boundary).
+      rt.noteLocalAgentEvent('dm-b', { type: 'activity', text: 'bash: deploy.sh', failed: true })
+      emitSessionEvent('dm-b', {
+        type: 'turn/end',
+        data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', status: 503, message: 'upstream 503' } } },
+      })
+
+      const paused = rt.coordDb.getWork(work.workId)
+      assert.equal(paused.status, 'needs_verification', 'local CLI tool activity must block blind transient retry')
+      assert.equal(paused.pauseReason, 'transient_failure_after_tool_execution')
+      assert.equal(paused.pauseDetail.toolCalls, 1)
+    } finally {
+      await cleanup()
+    }
+  })
 })

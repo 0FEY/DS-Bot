@@ -14,7 +14,7 @@ import { presentedFiles } from '../shared/group-replies.js'
 import { localTeamCall } from './local-agents/engines.js'
 import { reminderText } from './schedules.js'
 import { usageChunk } from './usage.js'
-import { isOverloadFailure, normalizeFailureCode } from './overload.js'
+import { isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf } from './overload.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
 // until it is fixed (`bot.blocked`, for the repair card). Temporary overload codes
@@ -46,11 +46,13 @@ export function turnFailure(error) {
   const code = normalizeFailureCode(error)
   const message = code === 'AUTH' || raw === '' ? '' : cleanText(raw).slice(0, 500)
   const requestId = typeof error?.requestId === 'string' && error.requestId !== '' ? error.requestId : requestIdOf(raw)
+  const providerRetryAfterMs = providerRetryAfterMsOf(error)
   return {
     code,
     message,
     ...(typeof error?.status === 'number' ? { status: error.status } : {}),
     ...(requestId === undefined ? {} : { requestId }),
+    ...(providerRetryAfterMs === undefined ? {} : { providerRetryAfterMs }),
   }
 }
 
@@ -304,17 +306,29 @@ export function install(rt) {
     }
   }
 
-  const noteSubagentStart = (parentId, childId, label, since = Date.now()) => {
+  const noteSubagentStart = (parentId, childId, label, since = Date.now(), explicitWorkId) => {
     if (typeof parentId !== 'string' || parentId === '' || typeof childId !== 'string' || childId === '') return
     if (stoppedSubagents.has(childId) || (!rt.isBotSession(parentId) && !rt.roomOf(parentId))) return
     subagentParent.set(childId, parentId)
     let map = subagentsByParent.get(parentId)
     if (map === undefined) subagentsByParent.set(parentId, map = new Map())
     const existing = map.get(childId)
+    const parentEntry = live.get(parentId)
+    const entryWorkId = parentEntry?.info !== undefined
+      ? (parentEntry.info.coordWorkId ?? rt.workOf?.(parentEntry.info))
+      : undefined
+    const taskRecord = rt.taskBySession?.(parentId)?.task
+    const taskWorkId = taskRecord?.workId ?? (taskRecord?.origin === 'bot-handoff' ? taskRecord.exchangeId : undefined)
+    const workId = explicitWorkId
+      ?? existing?.workId
+      ?? entryWorkId
+      ?? taskWorkId
+      ?? rt.subWorkRun?.(childId, new Set())?.parent
     map.set(childId, {
       childId,
-      label: label || existing?.label || subagentLabelFromCall(live.get(parentId)),
+      label: label || existing?.label || subagentLabelFromCall(parentEntry),
       since: existing?.since ?? since,
+      ...(typeof workId === 'string' && workId !== '' ? { workId } : {}),
     })
     if (rt.groupOwners.has(parentId)) {
       rt.workRoomTurn?.(parentId, 'subagent')
@@ -322,7 +336,7 @@ export function install(rt) {
     }
     const taskOwner = rt.taskOwners?.get(parentId)
     if (taskOwner?.roomId !== undefined) rt.markRoomReportsWorked?.(taskOwner.roomId, taskOwner.botId)
-    const taskWork = rt.taskBySession?.(parentId)?.task?.workId
+    const taskWork = taskRecord?.workId
     if (taskWork !== undefined) rt.markWorkWorked?.(taskWork)
   }
 
@@ -356,25 +370,60 @@ export function install(rt) {
 
   const hasSubagents = id => (subagentsByParent.get(id)?.size ?? 0) > 0
 
+  const subagentsForWork = (sessionId, workId) => {
+    if (typeof sessionId !== 'string' || sessionId === '' || typeof workId !== 'string' || workId === '') return []
+    const map = subagentsByParent.get(sessionId)
+    if (map === undefined) return []
+    const owned = []
+    for (const [childId, info] of map) {
+      if (info?.workId === workId) owned.push(childId)
+    }
+    return owned
+  }
+
   const subagentDoingOf = (id) => {
     const active = [...(subagentsByParent.get(id)?.values() ?? [])].at(-1)
     if (active === undefined) return undefined
     return { since: active.since, tool: 'subagent', ...(active.label ? { note: active.label.slice(0, 120) } : {}) }
   }
 
-  async function stopSubagents(sessionId) {
+  async function stopSubagents(sessionId, options = {}) {
+    const scoped = options?.workId !== undefined || options?.childIds !== undefined
     const map = subagentsByParent.get(sessionId)
-    const childIds = [...(map?.keys() ?? [])]
-    for (const agent of ctx.get?.('agents')?.list?.() ?? []) {
-      const header = agent?.session?.header
-      // A fork names its parent too, but it is the user's own Session, not work to stop.
-      if (header?.parentSession === sessionId && header.origin === 'subagent' && typeof agent.id === 'string' && !childIds.includes(agent.id)) {
-        childIds.push(agent.id)
+    const childIds = []
+    const addChildId = (childId) => {
+      if (typeof childId === 'string' && childId !== '' && !childIds.includes(childId)) childIds.push(childId)
+    }
+    if (scoped) {
+      if (typeof options.workId === 'string' && options.workId !== '' && map !== undefined) {
+        for (const [childId, info] of map) {
+          if (info?.workId === options.workId) addChildId(childId)
+        }
+      }
+      if (options.childIds !== undefined) {
+        for (const childId of options.childIds) addChildId(childId)
+      }
+    } else {
+      for (const childId of map?.keys() ?? []) addChildId(childId)
+      for (const agent of ctx.get?.('agents')?.list?.() ?? []) {
+        const header = agent?.session?.header
+        // A fork names its parent too, but it is the user's own Session, not work to stop.
+        if (header?.parentSession === sessionId && header.origin === 'subagent' && typeof agent.id === 'string') {
+          addChildId(agent.id)
+        }
       }
     }
     if (childIds.length === 0) return false
-    subagentsByParent.delete(sessionId)
-    stoppedSubagentParents.add(sessionId)
+    if (scoped) {
+      if (map !== undefined) {
+        for (const childId of childIds) map.delete(childId)
+        if (map.size === 0) subagentsByParent.delete(sessionId)
+      }
+    } else {
+      subagentsByParent.delete(sessionId)
+      stoppedSubagentParents.add(sessionId)
+    }
+    const stoppedSet = new Set(childIds)
     for (const childId of childIds) {
       subagentParent.delete(childId)
       rememberStopped(stoppedSubagents, childId)
@@ -386,9 +435,11 @@ export function install(rt) {
     }
     const parent = await rt.resolveAgent(sessionId).catch(() => undefined)
     for (const message of [...(parent?.inbox?.nextStep ?? []), ...(parent?.inbox?.nextTurn ?? [])]) {
-      if (message?.source?.kind === 'subagent-settled' || stoppedSubagents.has(message?.source?.senderSessionId)) {
-        parent.inbox.remove(message.id)
-      }
+      const senderId = message?.source?.senderSessionId
+      const shouldRemove = scoped
+        ? (typeof senderId === 'string' && stoppedSet.has(senderId))
+        : (message?.source?.kind === 'subagent-settled' || stoppedSubagents.has(senderId))
+      if (shouldRemove) parent.inbox.remove(message.id)
     }
     return true
   }
@@ -401,29 +452,95 @@ export function install(rt) {
     if (agents?.list === undefined) return
     await rt.load()
     const known = id => rt.isBotSession(id) || rt.roomOf(id) !== undefined
+    const runningSubagents = []
     for (const agent of agents.list()) {
       if (agent?.status !== 'running') continue
       const sessionId = agent?.session?.id ?? agent?.id
       const header = agent?.session?.header
       const parentId = header?.parentSession
       if (typeof parentId === 'string' && header?.origin === 'subagent' && known(parentId)) {
-        noteSubagentStart(parentId, sessionId, undefined, Date.now())
+        runningSubagents.push({ parentId, childId: sessionId })
         continue
       }
       if (typeof sessionId !== 'string' || !known(sessionId)) continue
       const entry = liveOf(sessionId)
       if (entry.turn !== undefined) continue
-      entry.turn = RECOVERED_TURN
-      entry.opened = true
-      entry.since ??= Date.now()
+
+      const events = typeof agent.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : undefined
+      const startAt = Array.isArray(events) ? events.findLastIndex(ev => ev?.type === 'turn/start') : -1
+      const activeEvents = startAt >= 0 && !events.slice(startAt + 1).some(ev => ev?.type === 'turn/end')
+        ? events.slice(startAt)
+        : undefined
+      if (activeEvents !== undefined) {
+        const startEvent = activeEvents[0]
+        const realTurn = Number.isInteger(startEvent?.data?.turn) ? startEvent.data.turn : undefined
+        entry.turn = realTurn ?? RECOVERED_TURN
+        if (realTurn !== undefined) recordTurn(sessionId, realTurn)
+        entry.since ??= startEvent?.time ?? Date.now()
+        const collectTexts = entry.texts.length === 0
+        const folder = rt.sessionFolder?.(agent.session)
+        let opened = false
+        for (const ev of activeEvents.slice(1)) {
+          if (ev?.type === 'user/message') {
+            const source = ev.data?.source
+            if (source?.kind === SOURCE_KIND && (source.role === 'task-handoff' || source.silent === true || source.role === 'note' || source.role === 'cancelled' || source.role === 'stopped')) continue
+            entry.hadUserMessage = true
+            const bare = info => info?.handoff === true && info.resume !== true
+            if (!bare(source) && (source?.kind === 'user' || source?.kind === REPLY_KIND || source?.kind === 'schedule' || source?.kind === SOURCE_KIND)) {
+              entry.opened = true
+              if (!opened) {
+                opened = true
+                if (source?.kind === SOURCE_KIND) {
+                  entry.info = source
+                } else if ((source?.kind === 'user' || source?.kind === REPLY_KIND) && rt.chatOwners.has(sessionId) && !rt.taskOwners?.has(sessionId)) {
+                  entry.userInput = true
+                }
+              } else if (source?.kind === SOURCE_KIND && (expectsReply(source) || source.role === 'room') && !answersUser(source)
+                && source.exchangeId !== entry.info?.exchangeId
+                && !(entry.joined ?? []).some(joined => joined.info.exchangeId === source.exchangeId)) {
+                const blocks = Array.isArray(ev.data?.content) ? ev.data.content : []
+                const text = textOf(blocks).replace(/^\[(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '')
+                const images = blocks.filter(block => block?.type === 'image' && block.attachment !== undefined && !block.offloaded).map(block => block.attachment)
+                const files = blocks.filter(block => block?.type === 'file' && block.attachment !== undefined).map(block => block.attachment)
+                entry.joined = [...(entry.joined ?? []), {
+                  info: source,
+                  text,
+                  ...(images.length > 0 ? { images } : {}),
+                  ...(files.length > 0 ? { files } : {}),
+                }]
+              }
+            }
+          } else if (ev?.type === 'tool/call') {
+            const name = String(ev.data?.name ?? '')
+            if (name !== PROGRAM_TOOL) {
+              entry.toolCount = (entry.toolCount ?? 0) + 1
+              if (USER_UI_TOOLS.has(name)) entry.uiToolCount = (entry.uiToolCount ?? 0) + 1
+            }
+          } else if (ev?.type === 'tool/ptc-dispatch-start') {
+            const name = String(ev.data?.name ?? '')
+            entry.toolCount = (entry.toolCount ?? 0) + 1
+            if (USER_UI_TOOLS.has(name)) entry.uiToolCount = (entry.uiToolCount ?? 0) + 1
+          } else if (ev?.type === 'tool/result' || ev?.type === 'tool/ptc-dispatch') {
+            const isError = ev.data?.isError === true || ev.data?.ok === false || ev.data?.error !== undefined
+            const name = String(ev.data?.message?.source?.toolName ?? ev.data?.name ?? '')
+            if (!isError && isWorkTool(name)) entry.workToolCount = (entry.workToolCount ?? 0) + 1
+          } else if (collectTexts && ev?.type === 'assistant/message') {
+            const said = textOf(ev.data?.message?.content).trim()
+            if (said !== '' && said !== HANDOFF_ACK) entry.texts.push(absoluteLinks(said, folder))
+          }
+        }
+      } else {
+        entry.turn = RECOVERED_TURN
+        entry.opened = true
+        entry.since ??= Date.now()
+      }
+
       const adoptedTask = rt.taskBySession?.(sessionId)?.task
-      if (adoptedTask?.origin === 'bot-handoff' && adoptedTask.exchangeId !== undefined && rt.ownsWork?.(rt.selfOf(sessionId), adoptedTask.exchangeId)) {
+      if (entry.info === undefined && adoptedTask?.origin === 'bot-handoff' && adoptedTask.exchangeId !== undefined && rt.ownsWork?.(rt.selfOf(sessionId), adoptedTask.exchangeId)) {
         const asker = rt.workAsker?.(adoptedTask.exchangeId)
         if (asker !== undefined) {
           entry.info = asker
-          if (entry.texts.length === 0 && typeof agent.session?.snapshotEvents === 'function') {
-            const events = agent.session.snapshotEvents()
-            const startAt = events.findLastIndex(ev => ev?.type === 'turn/start')
+          if (entry.texts.length === 0 && Array.isArray(events) && startAt >= 0) {
             for (const ev of events.slice(startAt + 1)) {
               if (ev?.type !== 'assistant/message') continue
               const said = textOf(ev.data?.message?.content).trim()
@@ -433,6 +550,10 @@ export function install(rt) {
         }
       }
       setActivity(sessionId, 'thinking')
+    }
+    // Adopt subagents after their parent turns are hydrated so workId ownership links accurately.
+    for (const { parentId, childId } of runningSubagents) {
+      noteSubagentStart(parentId, childId, undefined, Date.now())
     }
   }
 
@@ -598,14 +719,18 @@ export function install(rt) {
     }
     if (event.type !== 'activity' && event.type !== 'status') return
     const text = String(event.text ?? '').replace(/^\s*▸\s*/, '').trim()
+    const doing = localActivityOf(text)
+    // Count every local CLI tool activity (including failed or team tool calls) so
+    // transient-retry side-effect detection never mistakes a tool-using turn for clean.
+    if (event.type === 'activity' && doing !== undefined) {
+      entry.toolCount = (entry.toolCount ?? 0) + 1
+    }
     if (event.team === true) return
     if (event.team !== false && localTeamCall(text)) return
-    const doing = localActivityOf(text)
     if (doing === undefined) return
     entry.localDoing = event.waiting === true ? { ...doing, waiting: true } : doing
     showCall(id, entry)
     if (event.type === 'activity' && event.failed !== true) {
-      entry.toolCount = (entry.toolCount ?? 0) + 1
       entry.workToolCount = (entry.workToolCount ?? 0) + 1
       const activeWork = rt.workOf?.(entry.info)
       if (activeWork !== undefined && rt.ownsWork?.(rt.selfOf(id), activeWork)) rt.markWorkWorked?.(activeWork)
@@ -1599,7 +1724,7 @@ export function install(rt) {
         const switched = entry.switched === true
         const overflowFailure = entry.overflowFailure === true
         const watched = entry.turn !== undefined
-        const turn = entry.turn
+        const turn = Number.isInteger(event.data?.turn) ? event.data.turn : entry.turn
         const since = entry.since
         entry.turn = undefined
         entry.info = undefined
@@ -2090,5 +2215,5 @@ export function install(rt) {
 
   const callSeq = (sessionId, callId) => live.get(sessionId)?.calls?.get(callId)?.seq
 
-  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, stopSubagents, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
+  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, subagentsForWork, stopSubagents, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
 }

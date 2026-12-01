@@ -8,6 +8,7 @@ import { HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, SOURCE_KIND, TEXT_KEPT } from '
 import { isContextOnlySource } from './context-messages.js'
 import { headOf, textOf } from './text.js'
 import { isMissingSessionError } from './threads.js'
+import { providerRetryAfterMsOf } from './overload.js'
 import { answerSender, BLOCKING_CODES } from './turns.js'
 
 const isWakingPreStepMessage = (msg) => {
@@ -72,29 +73,6 @@ const isTransientTurnFailure = (failure) => {
   if (isPermanentTurnFailure(failure)) return false
   if (TRANSIENT_FAILURE_CODES.has(code) || TRANSIENT_HTTP_STATUSES.has(httpStatusOf(failure))) return true
   return TRANSIENT_CAPACITY_MESSAGE.test(failure?.message ?? '')
-}
-
-const providerRetryAfterMsOf = (failure) => {
-  const candidates = [failure?.providerRetryAfterMs, failure?.retryAfterMs]
-  for (const candidate of candidates) {
-    if (candidate === undefined || candidate === null) continue
-    const value = Number(candidate)
-    return Number.isFinite(value) && value >= 0 ? value : undefined
-  }
-  if (failure?.retryAfter !== undefined && failure.retryAfter !== null) {
-    const seconds = Number(failure.retryAfter)
-    return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined
-  }
-  const header = typeof failure?.headers?.get === 'function'
-    ? failure.headers.get('retry-after')
-    : failure?.headers?.['retry-after'] ?? failure?.headers?.['Retry-After']
-  if (header !== undefined && header !== null && header !== '') {
-    const seconds = Number(header)
-    if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000
-    const at = Date.parse(header)
-    if (Number.isFinite(at)) return Math.max(0, at - Date.now())
-  }
-  return undefined
 }
 
 // Pure D2 delivery status inspector over a session's event log (+ optional live inbox).
@@ -881,6 +859,8 @@ export function install(rt) {
   const pendingWorkIds = new Set()
   /** @type {Set<string>} workIds currently awaiting async `attachLong` before SQLite settlement */
   const pendingAttachWorks = new Set()
+  /** @type {Map<string, Promise<void>>} workId -> in-flight async D2 pre-commit ownership check */
+  const pendingTurnVerifications = new Map()
   /** @type {ReturnType<typeof setTimeout> | null} */
   let retryTimer = null
   let retryDelayMs = SCHEDULER_RETRY_INITIAL_MS
@@ -1035,20 +1015,7 @@ export function install(rt) {
     return true
   }
 
-  const listAllPausedWorks = (coordDb) => {
-    const all = []
-    let limit = 1000
-    for (;;) {
-      const batch = coordDb.listWorks({ statuses: ['paused'], limit })
-      const seen = new Set(all.map(work => work.workId))
-      for (const work of batch) {
-        if (!seen.has(work.workId)) all.push(work)
-      }
-      if (batch.length < limit) return all
-      if (limit >= 1_000_000) return all
-      limit *= 2
-    }
-  }
+  const listAllPausedWorks = (coordDb) => coordDb.listWorks({ statuses: ['paused'], limit: null })
 
   let transientRetryRestoreNeeded = true
   const restoreTransientRetries = () => {
@@ -1684,7 +1651,7 @@ export function install(rt) {
             // A pre-commit failure carries no user/message evidence yet. Prove ownership from D2
             // before attributing it; an unrelated user turn on the same session must never settle this work.
             const activeSnapshot = active
-            void (async () => {
+            const verifyPromise = (async () => {
               let status
               try {
                 status = await queryDeliveryStatus(sessionId, { idempotencyKey: activeSnapshot.deliveryKey })
@@ -1710,13 +1677,19 @@ export function install(rt) {
                   ...event,
                   verifiedDeliveryKey: activeSnapshot.deliveryKey,
                   verifiedWorkId: activeSnapshot.workId,
+                  verifiedThroughSeq: activeSnapshot.throughSeq,
                   toolCount: event.toolCount ?? status.toolCalls,
                 })
               } else if (!BLOCKING_CODES.has(event.failure?.code)) {
                 scheduleRetryIfReady()
               }
               // D2 `not_found` is absence of evidence, not proof that this failed turn carried the work.
-            })()
+            })().finally(() => {
+              if (pendingTurnVerifications.get(activeSnapshot.workId) === verifyPromise) {
+                pendingTurnVerifications.delete(activeSnapshot.workId)
+              }
+            })
+            pendingTurnVerifications.set(activeSnapshot.workId, verifyPromise)
             return
           }
           // Never infer ownership merely from an active claim on the same session,
@@ -1753,14 +1726,15 @@ export function install(rt) {
       }
       if (!active) {
         const infoWorkId = event.info?.coordWorkId !== undefined
-          ? rt.workOf?.(event.info)
+          ? (rt.workOf?.(event.info) ?? event.info.coordWorkId)
           : (typeof event.verifiedWorkId === 'string' ? event.verifiedWorkId : undefined)
         const dbWork = infoWorkId !== undefined ? coordDb.getWork(infoWorkId) : undefined
         // D2-verified ownership re-entry (`verifiedWorkId`) is proof by construction, so it
-        // bypasses the heuristic kind/origin exclusions that only guard weakly-inferred works.
+        // bypasses the heuristic kind/origin exclusions (including `foreground` works) that
+        // only guard weakly-inferred works.
         const verified = typeof event.verifiedWorkId === 'string' && event.verifiedWorkId === infoWorkId
-        if (dbWork && dbWork.kind !== 'foreground' && dbWork.kind !== 'room_work'
-          && (verified || !(dbWork.kind === 'task' && dbWork.originKind !== 'bot'))
+        if (dbWork
+          && (verified || (dbWork.kind !== 'foreground' && dbWork.kind !== 'room_work' && !(dbWork.kind === 'task' && dbWork.originKind !== 'bot')))
           && !['done', 'failed', 'stopped'].includes(dbWork.status)
           && (exactTurnDeliveryEvidence(sessionId, event, dbWork.activeDeliveryKey, turnEvidence)
             || (event.info?.coordWorkId !== undefined && (event.info.coordWorkId === dbWork.workId || infoWorkId === dbWork.workId)))) {
@@ -1774,7 +1748,7 @@ export function install(rt) {
             claimedRevision: dbWork.claimedRevision ?? dbWork.revision,
             claimedInboxSeq: dbWork.claimedInboxSeq ?? dbWork.lastDeliveredSeq ?? 0,
             deliveryKey: dbWork.activeDeliveryKey,
-            throughSeq: event.info?.coordThroughSeq ?? dbWork.lastDeliveredSeq ?? 0,
+            throughSeq: event.verifiedThroughSeq ?? event.info?.coordThroughSeq ?? dbWork.claimedInboxSeq ?? dbWork.lastDeliveredSeq ?? 0,
             logicalAddress: dbWork.logicalAddress,
             forceSettle: true,
           }
@@ -1883,6 +1857,9 @@ export function install(rt) {
           expectedInboxSeq: active.claimedInboxSeq,
           ackThroughSeq: active.throughSeq,
         })
+        if (event.type === 'turn/failed' && BLOCKING_CODES.has(event.failure?.code) && work.botId) {
+          blockedBotId = work.botId
+        }
       } else if (event.type === 'turn/failed') {
         const failure = event.failure ?? { code: 'turn/failed', message: 'Turn failed' }
         const transient = isTransientTurnFailure(failure)
@@ -2083,6 +2060,8 @@ export function install(rt) {
     const latest = latestObservedTurn.get(sessionId)
     if (latest !== undefined && (latest.turn !== turn || !latest.active)) return
     recordTurnDeliveryEvidence(sessionId, turn, { idempotencyKey: deliveryKey })
+    const liveEntry = rt.live?.get?.(sessionId)
+    if (liveEntry !== undefined && liveEntry.turn === -1) liveEntry.turn = turn
   }
 
   // Re-attaches an active claim after restart/reload (`adopt_live`) and wakes parked B2a
@@ -2203,12 +2182,28 @@ export function install(rt) {
     let ownsExecutionOnSession = workId === undefined
     let legacyDirectCancel = false
     let claimSnapshot
+    const ownedSubagentChildIds = new Set()
+    const collectCoordSubagentChildren = (targetWorkId) => {
+      if (!targetWorkId || !coordDb || coordDb.isClosed?.()) return
+      try {
+        for (const w of coordDb.listWorks?.({ limit: null }) ?? []) {
+          if (w.parentWorkId === targetWorkId && typeof w.meta?.child === 'string' && w.meta.child !== '') {
+            ownedSubagentChildIds.add(w.meta.child)
+          }
+        }
+        for (const wait of coordDb.listWaits?.({ workId: targetWorkId, kind: 'subagent' }) ?? []) {
+          const cid = wait.meta?.childId ?? wait.targetId
+          if (typeof cid === 'string' && cid !== '') ownedSubagentChildIds.add(cid)
+        }
+      } catch { /* best-effort */ }
+    }
     if (workId) stoppingWorkIds.set(workId, (stoppingWorkIds.get(workId) ?? 0) + 1)
     try {
       if (workId && coordDb && !coordDb.readonly && !coordDb.isClosed()) {
         const existing = coordDb.getWork(workId)
         if (existing) {
           sessionId ??= rt.resolveLogicalSession?.(existing.logicalAddress) ?? existing.sessionId
+          collectCoordSubagentChildren(workId)
           let memoryClaim = sessionId ? activeClaims.get(sessionId) : undefined
           const memoryOwnsTurn = memoryClaim?.workId === workId
           const durableOwnsTurn = existing.status === 'running'
@@ -2245,7 +2240,10 @@ export function install(rt) {
               }
             : undefined
           settledResult = coordDb.stopWork(workId, { reason, by, cascadeChildren })
-          for (const childWorkId of settledResult.stoppedChildren ?? []) clearTransientRetryTimer(childWorkId)
+          for (const childWorkId of settledResult.stoppedChildren ?? []) {
+            clearTransientRetryTimer(childWorkId)
+            collectCoordSubagentChildren(childWorkId)
+          }
           if (settledResult.settled) emitWorkSettled({ outcome: 'stopped', ...settledResult })
         } else {
           // Legacy pre-coordination snapshots carry no SQLite row; preserve their direct cancel path.
@@ -2268,9 +2266,20 @@ export function install(rt) {
           && activeClaims.get(sessionId) === claimSnapshot.memoryClaim
           && hasOpenTurnDeliveryEvidence(sessionId, claimSnapshot.memoryClaim.deliveryKey),
         )
-        // Verify ownership BEFORE touching subagents: they belong to whatever turn is actually
-        // running on the session, so a work without proven ownership must never stop them.
-        if (directAuthority || ownsLiveCommittedTurn()) await rt.stopSubagents?.(sessionId).catch(() => {})
+        // Verify ownership BEFORE touching subagents: when this work owns the live turn, stop
+        // the session's subagents; otherwise (e.g. parent turn finished and work is `waiting`
+        // on its background helper), stop ONLY subagents provably owned by this work so
+        // helpers belonging to another turn are never interrupted.
+        if (directAuthority || ownsLiveCommittedTurn()) {
+          await rt.stopSubagents?.(sessionId).catch(() => {})
+        } else if (workId) {
+          for (const childId of rt.subagentsForWork?.(sessionId, workId) ?? []) {
+            ownedSubagentChildIds.add(childId)
+          }
+          if (ownedSubagentChildIds.size > 0) {
+            await rt.stopSubagents?.(sessionId, { workId, childIds: [...ownedSubagentChildIds] }).catch(() => {})
+          }
+        }
         const agent = ctx.get?.('agents')?.get?.(sessionId) ?? await rt.resolveAgent?.(sessionId).catch(() => undefined)
         if (agent) {
           // `stopSubagents` yields the event loop; re-verify everything — the claim may have
@@ -2323,10 +2332,12 @@ export function install(rt) {
     recentFallbackYieldTurns.clear()
     pendingFallbackNoteAcks.clear()
     turnDeliveryEvidence.clear()
+    latestObservedTurn.clear()
     pendingBotIds.clear()
     pendingWorkIds.clear()
     pendingPumpAll = false
     pendingAttachWorks.clear()
+    pendingTurnVerifications.clear()
     for (const workId of transientRetryTimers.keys()) clearTransientRetryTimer(workId)
     dispatchErrorListeners.clear()
     workSettledListeners.clear()
@@ -2439,6 +2450,11 @@ export function install(rt) {
     dshCapabilities,
     kickScheduler,
     isPendingAttachWork: workId => pendingAttachWorks.has(workId),
+    awaitPendingTurnVerification: async (workId) => {
+      if (typeof workId !== 'string' || workId === '') return
+      const pending = pendingTurnVerifications.get(workId)
+      if (pending !== undefined) await pending.catch(() => {})
+    },
     dispatchNote,
     moveSilentNotes,
     queryDeliveryStatus,
