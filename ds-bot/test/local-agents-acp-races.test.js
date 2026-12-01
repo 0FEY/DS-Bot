@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AcpEngine, modelsFromProbe } from '../src/host/local-agents/acp.js'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 
 const deferred = () => {
   let resolve
@@ -395,4 +396,185 @@ test('closing a coordinator during mode setup cannot spawn a replacement worker 
   assert.equal(starts, 0, 'a retired worker never starts a new child')
   assert.equal(modelRequests, 0, 'model setup never reaches a replacement peer')
   assert.equal(engine.workers.size, 0)
+})
+
+test('modelScopedThoughtLevels engines keep each session\'s own config in discoveredModels across concurrent out-of-order model switches (#2564)', async t => {
+  const cwd = process.cwd()
+  const modelOptions = [
+    { value: 'model-default', name: 'Default' },
+    { value: 'model-alpha', name: 'Model Alpha' },
+    { value: 'model-beta', name: 'Model Beta' },
+  ]
+  const modeOption = { id: 'mode', category: 'mode', name: 'Mode', currentValue: 'build', options: [{ value: 'build', name: 'build' }] }
+  const modelOf = currentValue => ({ id: 'model', category: 'model', name: 'Model', currentValue, options: modelOptions })
+  const alphaThoughts = {
+    id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'high',
+    options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }],
+  }
+
+  let nextSession = 0
+  const pendingSwitches = new Map()
+  const peer = {
+    request: async (method, params) => {
+      if (method === 'session/new') {
+        nextSession += 1
+        return { sessionId: `acp-${nextSession}`, configOptions: [modelOf('model-default'), modeOption] }
+      }
+      if (method === 'session/set_config_option' && params.configId === 'model') {
+        const p = deferred()
+        pendingSwitches.set(params.value, p)
+        return p.promise
+      }
+      return {}
+    },
+  }
+  const engine = new AcpEngine('local-opencode', {
+    name: 'OpenCode', kind: 'acp', modelScopedThoughtLevels: true, command: process.execPath,
+  }, { findExecutable: path => path })
+  engine.ensure = async () => peer
+  t.after(() => engine.close())
+
+  const adapter = new LocalAgentAdapter({
+    rt: { warn: () => {} },
+    findExecutable: path => path,
+    spawnEngine: () => engine,
+    record: () => undefined,
+    saveRecord: () => {},
+    presetFor: () => 'workspace-write',
+    cwdFor: async () => cwd,
+    probeCwd: () => cwd,
+    toolsFor: () => [],
+  })
+  t.after(() => adapter.dispose())
+
+  // Bot A requests Alpha first, Bot B requests Beta second — both on a workspace
+  // with no prior probe evidence.
+  const openA = engine.open('bot-a', { cwd, preset: undefined, model: 'model-alpha' })
+  await waitFor(() => pendingSwitches.has('model-alpha'))
+  const openB = engine.open('bot-b', { cwd, preset: undefined, model: 'model-beta' })
+  await waitFor(() => pendingSwitches.has('model-beta'))
+
+  // Reverse resolution order: Beta lands first (writing Beta's config to the
+  // shared catalog slot with a newer configSeq), then Alpha lands second (so
+  // remember() rejects Alpha for the shared catalog slot and leaves Alpha's
+  // sessionConfig unstamped).
+  pendingSwitches.get('model-beta').resolve({ configOptions: [modelOf('model-beta'), modeOption] })
+  const sessionB = await openB
+  const discoveredB = engine.discoveredModels(sessionB)
+  adapter.recordDiscoveredModels('local-opencode', discoveredB, { cwd, liveModel: sessionB.liveModel })
+
+  pendingSwitches.get('model-alpha').resolve({ configOptions: [modelOf('model-alpha'), alphaThoughts, modeOption] })
+  const sessionA = await openA
+  const discoveredA = engine.discoveredModels(sessionA)
+  assert.deepEqual(
+    discoveredA.find(model => model.id === 'model-alpha')?.reasoning?.efforts?.map(effort => effort.id),
+    ['low', 'high'],
+    'discoveredModels must read session A\'s own config, not session B\'s shared catalogConfig',
+  )
+
+  adapter.recordDiscoveredModels('local-opencode', discoveredA, { cwd, liveModel: sessionA.liveModel })
+  const cachedAlpha = await adapter.modelsInWorkspace('local-opencode', 'model-alpha', cwd)
+  assert.deepEqual(
+    cachedAlpha.find(model => model.id === 'model-alpha')?.reasoning?.efforts?.map(effort => effort.id),
+    ['low', 'high'],
+    'workspace model cache preserves Alpha\'s thinking levels instead of caching an empty list',
+  )
+  const cachedBeta = await adapter.modelsInWorkspace('local-opencode', 'model-beta', cwd)
+  assert.equal(cachedBeta.find(model => model.id === 'model-beta')?.reasoning, undefined)
+
+  // Also verify in-order resolution where another session stamps a newer
+  // catalogConfig before discoveredModels(sessionA) runs again.
+  engine.remember({ configOptions: [modelOf('model-beta'), modeOption] })
+  const discoveredAAgain = engine.discoveredModels(sessionA)
+  assert.deepEqual(
+    discoveredAAgain.find(model => model.id === 'model-alpha')?.reasoning?.efforts?.map(effort => effort.id),
+    ['low', 'high'],
+    'a newer catalogConfig from another session still cannot override session A\'s own config',
+  )
+})
+
+test('a mode-only config_option_update during an in-flight model switch preserves mode while accepting the reply\'s model and thought_level (#2564)', async t => {
+  const engine = new AcpEngine('local-test', {
+    name: 'Test ACP', kind: 'acp', command: process.execPath,
+  }, { findExecutable: path => path })
+  t.after(() => engine.close())
+  const modelOf = currentValue => ({
+    id: 'model', category: 'model', name: 'Model', currentValue,
+    options: [{ value: 'model-a', name: 'Model A' }, { value: 'model-b', name: 'Model B' }, { value: 'model-c', name: 'Model C' }],
+  })
+  const modeOf = currentValue => ({
+    id: 'mode', category: 'mode', name: 'Mode', currentValue,
+    options: [{ value: 'ask', name: 'Ask' }, { value: 'accept-edits', name: 'Accept edits' }],
+  })
+  const thoughtAt = currentValue => ({
+    id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue,
+    options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }],
+  })
+
+  const switchToB = deferred()
+  let switchRequests = 0
+  const peer = {
+    request: async (method, params) => {
+      if (method === 'session/new') {
+        return { sessionId: 'acp-mode-race', configOptions: [modelOf('model-a'), thoughtAt('low'), modeOf('ask')] }
+      }
+      if (method === 'session/set_config_option' && params.configId === 'model') {
+        switchRequests += 1
+        return switchToB.promise
+      }
+      return {}
+    },
+  }
+  engine.ensure = async () => peer
+
+  const opening = engine.open('target', { cwd: process.cwd(), preset: undefined, model: 'model-b' })
+  await waitFor(() => switchRequests === 1)
+
+  // A partial mode-only notice arrives while switching from model A (low) to model B (high).
+  engine.onNotice('session/update', {
+    sessionId: 'acp-mode-race',
+    update: { sessionUpdate: 'config_option_update', configOptions: [modeOf('accept-edits')] },
+  })
+  // The model switch reply confirms model B at high (with the older mode).
+  switchToB.resolve({ configOptions: [modelOf('model-b'), thoughtAt('high'), modeOf('ask')] })
+  const session = await opening
+
+  assert.equal(configOptionsOfTest(session.configOptions, 'mode')?.currentValue, 'accept-edits', 'the notice\'s newer mode is kept')
+  assert.equal(configOptionsOfTest(session.configOptions, 'model')?.currentValue, 'model-b', 'the reply\'s model is accepted')
+  assert.equal(configOptionsOfTest(session.configOptions, 'thought_level')?.currentValue, 'high', 'the reply\'s thought_level is accepted')
+  assert.equal(session.defaultEffort, 'high', 'open() learns model B\'s default effort instead of falling back to model A\'s low')
+
+  // A turn requesting low must actually send the thought_level switch to the peer.
+  const sent = []
+  peer.request = async (method, params) => {
+    if (method === 'session/set_config_option') {
+      sent.push(params)
+      return { configOptions: [modelOf('model-b'), thoughtAt(params.value), modeOf('accept-edits')] }
+    }
+    if (method === 'session/prompt') return { stopReason: 'end_turn' }
+    return {}
+  }
+  await engine.prompt(session, [{ type: 'text', text: 'hi' }], { effort: 'low' })
+  assert.ok(
+    sent.some(params => params.configId === 'thought_level' && params.value === 'low'),
+    'the subsequent prompt must send the thought_level switch because the session runs at high',
+  )
+
+  // A complete reply that explicitly omits thought_level still clears thought_level
+  // even when a mode-only notice intervenes.
+  const switchToC = deferred()
+  peer.request = async (method, params) => {
+    if (method === 'session/set_config_option' && params.configId === 'model') return switchToC.promise
+    return {}
+  }
+  const switchingC = engine.setOption(session, 'model', 'model-c')
+  engine.onNotice('session/update', {
+    sessionId: 'acp-mode-race',
+    update: { sessionUpdate: 'config_option_update', configOptions: [modeOf('ask')] },
+  })
+  switchToC.resolve({ configOptions: [modelOf('model-c'), modeOf('accept-edits')] })
+  await switchingC
+  assert.equal(configOptionsOfTest(session.configOptions, 'mode')?.currentValue, 'ask', 'the newer mode notice still wins')
+  assert.equal(configOptionsOfTest(session.configOptions, 'thought_level'), undefined, 'a complete reply without thought_level still clears it')
+  assert.deepEqual(engine.listed.models.find(entry => entry.modelId === 'model-c')?._meta?.reasoningEfforts, [])
 })

@@ -648,3 +648,63 @@ test('folding a variant family keeps native efforts attached to a concrete varia
     'a config-listed base keeps the native efforts attached to its variants too',
   )
 })
+
+test('probe-synthesized effort entries for separate config-only models never trigger suffix variant grouping (#2564)', async (t) => {
+  const engine = new AcpEngine('local-suffix-separate', {
+    name: 'Separate Suffix Fake', kind: 'acp', command: process.execPath,
+  }, { findExecutable: path => path })
+  t.after(() => engine.close())
+  const modelOptions = [
+    { value: 'example', name: 'Example' },
+    { value: 'example-high', name: 'Example High' },
+  ]
+  const modeOption = { id: 'mode', category: 'mode', name: 'Mode', currentValue: 'build', options: [{ value: 'build', name: 'build' }] }
+  const modelOf = currentValue => ({ id: 'model', category: 'model', name: 'Model', currentValue, options: modelOptions })
+  const peer = {
+    request: async (method, params) => {
+      if (method === 'session/set_config_option' && params.configId === 'model' && params.value === 'example-high') {
+        return {
+          configOptions: [
+            modelOf('example-high'),
+            { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: 'max', options: [{ value: 'max', name: 'Max' }] },
+            modeOption,
+          ],
+        }
+      }
+      return {}
+    },
+  }
+  engine.peer = peer
+  const initialReply = {
+    sessionId: 'acp-probe-suffix',
+    configOptions: [modelOf('example'), modeOption],
+  }
+  const enriched = await engine.probeModelEffortEvidence(peer, initialReply)
+  const parsed = modelsFromProbe(enriched)
+  const byId = Object.fromEntries(parsed.map(model => [model.id, model]))
+  assert.equal(byId.example?.reasoning, undefined, 'example must not inherit invented high/max levels from separate model example-high')
+  assert.deepEqual(byId['example-high']?.reasoning?.efforts?.map(effort => effort.id), ['max'], 'example-high keeps its exact-ID observed efforts')
+
+  // Even alongside a real CLI-listed variant family (variantMode = true),
+  // synthetic probe entries for example / example-high stay separate.
+  const mixed = modelsFromProbe({
+    configOptions: [
+      {
+        id: 'model', category: 'model', name: 'Model', currentValue: 'example',
+        options: [{ value: 'other', name: 'Other' }, ...modelOptions],
+      },
+      modeOption,
+    ],
+    models: {
+      availableModels: [
+        { modelId: 'other-low', name: 'Other Low' },
+        { modelId: 'other-high', name: 'Other High' },
+        ...(enriched.models?.availableModels ?? []),
+      ],
+    },
+  })
+  const mixedById = Object.fromEntries(mixed.map(model => [model.id, model]))
+  assert.deepEqual(mixedById.other?.reasoning?.efforts?.map(effort => effort.id), ['low', 'high'])
+  assert.equal(mixedById.example?.reasoning, undefined, 'example stays without reasoning even in variantMode')
+  assert.deepEqual(mixedById['example-high']?.reasoning?.efforts?.map(effort => effort.id), ['max'])
+})
