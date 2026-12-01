@@ -1833,6 +1833,7 @@ export const JA = {
   "The Bot also works in these project folders.": "Bot はこれらのプロジェクトフォルダでも作業します。",
   "Could not update folders.": "フォルダを更新できませんでした。",
   "Up to {count} extra folders.": "追加フォルダは最大 {count} 個までです。",
+  "Multiple": "複数選択",
   "Workspace folders": "ワークスペースフォルダ",
   "Workspace folder: {folder}": "ワークスペースフォルダ: {folder}",
   "New terminal options": "新しいターミナルのオプション",

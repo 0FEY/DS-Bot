@@ -34,6 +34,12 @@ const sameSelection = (a, b) => a.workDir === b.workDir
 export const applyFolderOp = (raw, op) => {
   const sel = normalizeSelection(raw.workDir, raw.extraDirs)
   const teamPath = op.teamPath || ''
+  if (op.type === 'pickSingle') {
+    return { workDir: op.path || '', extraDirs: [] }
+  }
+  if (op.type === 'collapseSingle') {
+    return { workDir: sel.workDir, extraDirs: [] }
+  }
   if (op.type === 'resetDefault') {
     if (sel.workDir === '' && sel.extraDirs.length > 0) {
       return { workDir: sel.extraDirs[0], extraDirs: sel.extraDirs.slice(1) }
@@ -86,10 +92,10 @@ export const applyFolderOp = (raw, op) => {
   return sel
 }
 
-// Where a Bot, or every member of a group, works. `value` is the primary saved folder;
-// without one a Bot works in the team workspace and a group member in its own folder.
-// With `multiple: true`, the same menu lets the user check/uncheck multiple project
-// folders directly without closing on each pick; `team` and private Bots stay single-select.
+// Where a Bot, or every member of a group, works. Defaults to single-select (one click
+// picks and closes); when `multiple: true`, a compact `Multiple` switch at the top of
+// the menu toggles multi-select on demand (and opens enabled whenever 2+ folders exist).
+// `team` and private Bots omit the switch and stay strictly single-select.
 export function FolderMenu({
   value,
   extraDirs = [],
@@ -102,6 +108,7 @@ export function FolderMenu({
   onPick,
   onToggle,
   onResetDefault,
+  onCollapseSingle,
   onAddMany,
   wide = false,
   disabled = false,
@@ -112,11 +119,13 @@ export function FolderMenu({
   const [draft, setDraft] = useState('')
   const [listing, setListing] = useState(null)
   const [problem, setProblem] = useState('')
-  const multi = multiple && !team && typeof onToggle === 'function'
-  const fallback = group ? t("Each Bot's own folder") : t('Team workspace')
-  const teamPath = !group && info?.team ? info.team : ''
   const picked = [...(value ? [value] : []), ...(extraDirs ?? []).filter(entry => entry && entry !== value)]
   const extraCount = (extraDirs ?? []).filter(entry => entry && entry !== value).length
+  const allowMultiple = multiple && !team && typeof onToggle === 'function'
+  const [multiMode, setMultiMode] = useState(extraCount > 0)
+  const multi = allowMultiple && multiMode
+  const fallback = group ? t("Each Bot's own folder") : t('Team workspace')
+  const teamPath = !group && info?.team ? info.team : ''
   const usingDefault = !value
   const totalSelected = picked.length + (usingDefault && extraCount > 0 ? 1 : 0)
   const atLimit = multi && Number.isFinite(maxExtra) && extraCount >= maxExtra
@@ -132,19 +141,30 @@ export function FolderMenu({
     if (isOpen) { close(); return }
     setView('list')
     setProblem('')
+    setMultiMode(allowMultiple && extraCount > 0)
     // Projects added in DSH meanwhile show up, so opening asks again.
     void Promise.resolve(actions.folders()).then(setInfo).catch(() => setInfo(last => last ?? { team: null, picker: null, folders: [] }))
     open()
   }
   const choose = (path) => {
     close()
-    if (path !== (value ?? '')) void onPick?.(path)
+    if (path !== (value ?? '') || extraCount > 0) void onPick?.(path)
   }
   const handleSaveResult = (result) => {
     void Promise.resolve(result).then(
       (ok) => { if (ok === false) setProblem(t('Could not update folders.')) },
       (failure) => { setProblem(failure?.message ?? String(failure)) },
     )
+  }
+  const toggleMode = () => {
+    if (!allowMultiple) return
+    setProblem('')
+    if (multiMode) {
+      setMultiMode(false)
+      if (extraCount > 0 && typeof onCollapseSingle === 'function') handleSaveResult(onCollapseSingle())
+    } else {
+      setMultiMode(true)
+    }
   }
   const toggleMulti = (path) => {
     if (!path) return
@@ -215,7 +235,22 @@ export function FolderMenu({
   })()
   const parsedDraft = multi ? parsePathLines(draft) : []
   const hasTopItems = !team || folders.length > 0
+  const modeBar = allowMultiple
+    ? h(Fragment, null,
+      h('div', { className: 'bt-folder-mode' },
+        h('span', { className: 'bt-folder-mode-label' }, t('Multiple')),
+        h('button', {
+          type: 'button',
+          role: 'switch',
+          className: 'bt-switch bt-folder-mode-switch',
+          'aria-checked': multi,
+          'aria-label': t('Multiple'),
+          onClick: toggleMode,
+        }, h('span', { className: 'bt-switch-knob', 'aria-hidden': true }))),
+      h('div', { className: 'bt-menu-sep', role: 'separator' }))
+    : null
   const listView = h('div', { key: 'list', className: 'bt-folder-view' },
+    modeBar,
     team ? null : h('button', {
       type: 'button',
       role: multi ? 'menuitemcheckbox' : 'menuitemradio',
@@ -360,10 +395,9 @@ export function FolderMenu({
       problem ? h('div', { className: 'bt-folder-error', role: 'alert' }, problem) : null), document.body) : null)
 }
 
-// Unified working-folder picker for a Bot or group: one multi-select `Working folder`
-// menu (single-select for private Bots) backed by `workDir` + `extraDirs`. Rapid clicks
-// apply optimistically and serialize onto the latest committed baseline so concurrent
-// updates never clobber one another.
+// Unified working-folder picker for a Bot or group: defaults to single-select with a
+// `Multiple` switch inside the menu (private Bots stay single-select). Backed atomically
+// by `{ workDir, extraDirs }` with optimistic updates, serialized saves, and external rebase.
 export function WorkingFolders({
   workDir,
   extraDirs = [],
@@ -460,10 +494,11 @@ export function WorkingFolders({
         actions,
         run,
         disabled,
+        onPick: path => enqueue({ type: 'pickSingle', path }),
         onToggle: (path, meta) => enqueue({ type: 'toggle', path, teamPath: meta?.teamPath }),
         onResetDefault: meta => enqueue({ type: 'resetDefault', teamPath: meta?.teamPath }),
+        onCollapseSingle: () => enqueue({ type: 'collapseSingle' }),
         onAddMany: (paths, meta) => enqueue({ type: 'addMany', paths, teamPath: meta?.teamPath }),
-        onPick: path => enqueue({ type: 'addMany', paths: [path] }),
       }
     : {
         value: shown.workDir || undefined,
@@ -514,6 +549,15 @@ export function WorkingFolders({
 
 export const FOLDER_CSS = `
 .bt-folder-view{display:flex;flex-direction:column;gap:2px;animation:bt-veil-in .14s ease-out}
+.bt-folder-mode{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px 3px}
+.bt-folder-mode-label{font-size:12px;font-weight:500;color:var(--bt-ink-2)}
+.bt-menu .bt-folder-mode-switch{position:relative;flex:none;width:30px;min-width:30px;height:18px;min-height:18px;padding:0;border:0;border-radius:999px;background:var(--bt-line-2)}
+.bt-menu .bt-folder-mode-switch:hover{background:var(--bt-line-2)}
+.bt-menu .bt-folder-mode-switch[aria-checked=true],.bt-menu .bt-folder-mode-switch[aria-checked=true]:hover{background:var(--bt-accent)}
+.bt-menu .bt-folder-mode-switch .bt-switch-knob{top:2px;left:2px;width:14px;height:14px}
+.bt-menu .bt-folder-mode-switch[aria-checked=true] .bt-switch-knob{transform:translateX(12px)}
+.bt-menu .bt-folder-mode-switch:active:not(:disabled) .bt-switch-knob{width:18px}
+.bt-menu .bt-folder-mode-switch[aria-checked=true]:active:not(:disabled) .bt-switch-knob{transform:translateX(8px)}
 .bt-folder-copy{flex:1;display:flex;flex-direction:column;min-width:0}
 .bt-folder-copy .bt-menu-label{flex:none}
 .bt-folder-path{min-width:0;font-size:11px;line-height:14px;color:var(--bt-ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

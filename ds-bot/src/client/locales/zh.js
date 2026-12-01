@@ -1938,6 +1938,7 @@ export const ZH = {
   'The Bot also works in these project folders.': 'Bot 也会在这些项目文件夹里工作。',
   'Could not update folders.': '无法更新文件夹。',
   'Up to {count} extra folders.': '最多可添加 {count} 个额外文件夹。',
+  Multiple: '多选',
   'Workspace folders': '工作区文件夹',
   'Workspace folder: {folder}': '工作区文件夹：{folder}',
   'New terminal options': '新建终端选项',

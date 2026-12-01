@@ -1864,6 +1864,7 @@ export const KO = {
   'The Bot also works in these project folders.': 'Bot이 이 프로젝트 폴더들에서도 함께 작업합니다.',
   'Could not update folders.': '폴더를 업데이트할 수 없습니다.',
   'Up to {count} extra folders.': '추가 폴더는 최대 {count}개까지 선택할 수 있습니다.',
+  Multiple: '다중 선택',
   'Workspace folders': '작업 공간 폴더',
   'Workspace folder: {folder}': '작업 공간 폴더: {folder}',
   'New terminal options': '새 터미널 옵션',

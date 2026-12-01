@@ -131,14 +131,19 @@ test('working folder supports unified multi-select and saves sequentially withou
     menu.props.onToggle('/api'),
     menu.props.onToggle('/work'),
     menu.props.onAddMany(['/docs', '/web', '/api']),
+    menu.props.onCollapseSingle(),
+    menu.props.onPick('/solo'),
   ])
-  // Rapid actions serialize atomically on { workDir, extraDirs } and promote the next folder when primary is removed.
+  // Rapid actions serialize atomically on { workDir, extraDirs }, promote the next folder
+  // when primary is removed, collapse cleanly when Multiple is switched off, and replace on single pick.
   assert.deepEqual(JSON.parse(JSON.stringify(saved)), [
     ['b', { workDir: '/work', extraDirs: ['/api'] }],
     ['b', { workDir: '/work', extraDirs: ['/api', '/docs'] }],
     ['b', { workDir: '/work', extraDirs: ['/docs'] }],
     ['b', { workDir: '/docs', extraDirs: [] }],
     ['b', { workDir: '/docs', extraDirs: ['/web', '/api'] }],
+    ['b', { workDir: '/docs', extraDirs: [] }],
+    ['b', { workDir: '/solo', extraDirs: [] }],
   ])
 
   // A failing save does not poison a queued follow-up toggle, and external updates rebase queued operations.

@@ -1833,6 +1833,7 @@ export const FR = {
   "The Bot also works in these project folders.": "Le Bot travaille aussi dans ces dossiers de projet.",
   "Could not update folders.": "Impossible de mettre à jour les dossiers.",
   "Up to {count} extra folders.": "Jusqu’à {count} dossiers supplémentaires.",
+  "Multiple": "Multiple",
   "Workspace folders": "Dossiers de l’espace de travail",
   "Workspace folder: {folder}": "Dossier de l’espace de travail : {folder}",
   "New terminal options": "Options du nouveau terminal",

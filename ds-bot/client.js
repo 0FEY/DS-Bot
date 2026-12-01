@@ -1994,6 +1994,7 @@ var init_zh = __esm({
       "The Bot also works in these project folders.": "Bot 也会在这些项目文件夹里工作。",
       "Could not update folders.": "无法更新文件夹。",
       "Up to {count} extra folders.": "最多可添加 {count} 个额外文件夹。",
+      Multiple: "多选",
       "Workspace folders": "工作区文件夹",
       "Workspace folder: {folder}": "工作区文件夹：{folder}",
       "New terminal options": "新建终端选项",
@@ -5325,6 +5326,7 @@ var init_ja = __esm({
       "The Bot also works in these project folders.": "Bot はこれらのプロジェクトフォルダでも作業します。",
       "Could not update folders.": "フォルダを更新できませんでした。",
       "Up to {count} extra folders.": "追加フォルダは最大 {count} 個までです。",
+      "Multiple": "複数選択",
       "Workspace folders": "ワークスペースフォルダ",
       "Workspace folder: {folder}": "ワークスペースフォルダ: {folder}",
       "New terminal options": "新しいターミナルのオプション",
@@ -9284,6 +9286,7 @@ var init_ko = __esm({
       "The Bot also works in these project folders.": "Bot이 이 프로젝트 폴더들에서도 함께 작업합니다.",
       "Could not update folders.": "폴더를 업데이트할 수 없습니다.",
       "Up to {count} extra folders.": "추가 폴더는 최대 {count}개까지 선택할 수 있습니다.",
+      Multiple: "다중 선택",
       "Workspace folders": "작업 공간 폴더",
       "Workspace folder: {folder}": "작업 공간 폴더: {folder}",
       "New terminal options": "새 터미널 옵션",
@@ -13246,6 +13249,7 @@ var init_es = __esm({
       "The Bot also works in these project folders.": "El Bot también trabaja en estas carpetas de proyecto.",
       "Could not update folders.": "No se pudieron actualizar las carpetas.",
       "Up to {count} extra folders.": "Hasta {count} carpetas adicionales.",
+      Multiple: "Múltiple",
       "Workspace folders": "Carpetas del espacio de trabajo",
       "Workspace folder: {folder}": "Carpeta del espacio de trabajo: {folder}",
       "New terminal options": "Opciones de nueva terminal",
@@ -17166,6 +17170,7 @@ var init_fr = __esm({
       "The Bot also works in these project folders.": "Le Bot travaille aussi dans ces dossiers de projet.",
       "Could not update folders.": "Impossible de mettre à jour les dossiers.",
       "Up to {count} extra folders.": "Jusqu’à {count} dossiers supplémentaires.",
+      "Multiple": "Multiple",
       "Workspace folders": "Dossiers de l’espace de travail",
       "Workspace folder: {folder}": "Dossier de l’espace de travail : {folder}",
       "New terminal options": "Options du nouveau terminal",
@@ -21125,6 +21130,7 @@ var init_de = __esm({
       "The Bot also works in these project folders.": "Der Bot arbeitet auch in diesen Projektordnern.",
       "Could not update folders.": "Ordner konnten nicht aktualisiert werden.",
       "Up to {count} extra folders.": "Maximal {count} zusätzliche Ordner.",
+      Multiple: "Mehrfach",
       "Workspace folders": "Arbeitsbereich-Ordner",
       "Workspace folder: {folder}": "Arbeitsbereich-Ordner: {folder}",
       "New terminal options": "Optionen für neues Terminal",
@@ -45357,6 +45363,12 @@ var sameSelection = (a, b2) => a.workDir === b2.workDir && a.extraDirs.length ==
 var applyFolderOp = (raw, op) => {
   const sel = normalizeSelection(raw.workDir, raw.extraDirs);
   const teamPath = op.teamPath || "";
+  if (op.type === "pickSingle") {
+    return { workDir: op.path || "", extraDirs: [] };
+  }
+  if (op.type === "collapseSingle") {
+    return { workDir: sel.workDir, extraDirs: [] };
+  }
   if (op.type === "resetDefault") {
     if (sel.workDir === "" && sel.extraDirs.length > 0) {
       return { workDir: sel.extraDirs[0], extraDirs: sel.extraDirs.slice(1) };
@@ -45414,6 +45426,7 @@ function FolderMenu({
   onPick,
   onToggle,
   onResetDefault,
+  onCollapseSingle,
   onAddMany,
   wide = false,
   disabled = false
@@ -45424,11 +45437,13 @@ function FolderMenu({
   const [draft, setDraft] = (0, import_react25.useState)("");
   const [listing, setListing] = (0, import_react25.useState)(null);
   const [problem, setProblem] = (0, import_react25.useState)("");
-  const multi = multiple && !team && typeof onToggle === "function";
-  const fallback = group ? t("Each Bot's own folder") : t("Team workspace");
-  const teamPath = !group && info?.team ? info.team : "";
   const picked = [...value ? [value] : [], ...(extraDirs ?? []).filter((entry) => entry && entry !== value)];
   const extraCount = (extraDirs ?? []).filter((entry) => entry && entry !== value).length;
+  const allowMultiple = multiple && !team && typeof onToggle === "function";
+  const [multiMode, setMultiMode] = (0, import_react25.useState)(extraCount > 0);
+  const multi = allowMultiple && multiMode;
+  const fallback = group ? t("Each Bot's own folder") : t("Team workspace");
+  const teamPath = !group && info?.team ? info.team : "";
   const usingDefault = !value;
   const totalSelected = picked.length + (usingDefault && extraCount > 0 ? 1 : 0);
   const atLimit = multi && Number.isFinite(maxExtra) && extraCount >= maxExtra;
@@ -45445,12 +45460,13 @@ function FolderMenu({
     }
     setView("list");
     setProblem("");
+    setMultiMode(allowMultiple && extraCount > 0);
     void Promise.resolve(actions.folders()).then(setInfo).catch(() => setInfo((last) => last ?? { team: null, picker: null, folders: [] }));
     open();
   };
   const choose = (path2) => {
     close();
-    if (path2 !== (value ?? "")) void onPick?.(path2);
+    if (path2 !== (value ?? "") || extraCount > 0) void onPick?.(path2);
   };
   const handleSaveResult = (result) => {
     void Promise.resolve(result).then(
@@ -45461,6 +45477,16 @@ function FolderMenu({
         setProblem(failure?.message ?? String(failure));
       }
     );
+  };
+  const toggleMode = () => {
+    if (!allowMultiple) return;
+    setProblem("");
+    if (multiMode) {
+      setMultiMode(false);
+      if (extraCount > 0 && typeof onCollapseSingle === "function") handleSaveResult(onCollapseSingle());
+    } else {
+      setMultiMode(true);
+    }
   };
   const toggleMulti = (path2) => {
     if (!path2) return;
@@ -45533,9 +45559,28 @@ function FolderMenu({
   })();
   const parsedDraft = multi ? parsePathLines(draft) : [];
   const hasTopItems = !team || folders.length > 0;
+  const modeBar = allowMultiple ? (0, import_react25.createElement)(
+    import_react25.Fragment,
+    null,
+    (0, import_react25.createElement)(
+      "div",
+      { className: "bt-folder-mode" },
+      (0, import_react25.createElement)("span", { className: "bt-folder-mode-label" }, t("Multiple")),
+      (0, import_react25.createElement)("button", {
+        type: "button",
+        role: "switch",
+        className: "bt-switch bt-folder-mode-switch",
+        "aria-checked": multi,
+        "aria-label": t("Multiple"),
+        onClick: toggleMode
+      }, (0, import_react25.createElement)("span", { className: "bt-switch-knob", "aria-hidden": true }))
+    ),
+    (0, import_react25.createElement)("div", { className: "bt-menu-sep", role: "separator" })
+  ) : null;
   const listView = (0, import_react25.createElement)(
     "div",
     { key: "list", className: "bt-folder-view" },
+    modeBar,
     team ? null : (0, import_react25.createElement)(
       "button",
       {
@@ -45839,10 +45884,11 @@ function WorkingFolders({
     actions,
     run: run2,
     disabled,
+    onPick: (path2) => enqueue({ type: "pickSingle", path: path2 }),
     onToggle: (path2, meta) => enqueue({ type: "toggle", path: path2, teamPath: meta?.teamPath }),
     onResetDefault: (meta) => enqueue({ type: "resetDefault", teamPath: meta?.teamPath }),
-    onAddMany: (paths, meta) => enqueue({ type: "addMany", paths, teamPath: meta?.teamPath }),
-    onPick: (path2) => enqueue({ type: "addMany", paths: [path2] })
+    onCollapseSingle: () => enqueue({ type: "collapseSingle" }),
+    onAddMany: (paths, meta) => enqueue({ type: "addMany", paths, teamPath: meta?.teamPath })
   } : {
     value: shown.workDir || void 0,
     group,
@@ -45916,6 +45962,15 @@ function WorkingFolders({
 }
 var FOLDER_CSS = `
 .bt-folder-view{display:flex;flex-direction:column;gap:2px;animation:bt-veil-in .14s ease-out}
+.bt-folder-mode{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px 3px}
+.bt-folder-mode-label{font-size:12px;font-weight:500;color:var(--bt-ink-2)}
+.bt-menu .bt-folder-mode-switch{position:relative;flex:none;width:30px;min-width:30px;height:18px;min-height:18px;padding:0;border:0;border-radius:999px;background:var(--bt-line-2)}
+.bt-menu .bt-folder-mode-switch:hover{background:var(--bt-line-2)}
+.bt-menu .bt-folder-mode-switch[aria-checked=true],.bt-menu .bt-folder-mode-switch[aria-checked=true]:hover{background:var(--bt-accent)}
+.bt-menu .bt-folder-mode-switch .bt-switch-knob{top:2px;left:2px;width:14px;height:14px}
+.bt-menu .bt-folder-mode-switch[aria-checked=true] .bt-switch-knob{transform:translateX(12px)}
+.bt-menu .bt-folder-mode-switch:active:not(:disabled) .bt-switch-knob{width:18px}
+.bt-menu .bt-folder-mode-switch[aria-checked=true]:active:not(:disabled) .bt-switch-knob{transform:translateX(8px)}
 .bt-folder-copy{flex:1;display:flex;flex-direction:column;min-width:0}
 .bt-folder-copy .bt-menu-label{flex:none}
 .bt-folder-path{min-width:0;font-size:11px;line-height:14px;color:var(--bt-ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
