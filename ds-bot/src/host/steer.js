@@ -176,6 +176,9 @@ export function install(rt) {
     if (track === undefined || !track.cutting || track.cutAnchorId === undefined || track.folding || agent === undefined) return
     if (!isActiveForeground(id, agent) || rt.isLocalCliSession?.(id)) return
     const botId = rt.chatOwners.get(id)
+    const entry = rt.live.get(id)
+    const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
+    if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return
     if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) return
     const nextTurn = agent.inbox?.nextTurn ?? []
     const incoming = nextTurn.find(message => message?.id === messageId && message?.source?.kind === 'user')
@@ -746,6 +749,9 @@ export function install(rt) {
     const id = agent?.id ?? agent?.session?.id
     if (id === undefined || !isActiveForeground(id, agent) || rt.isLocalCliSession?.(id) || message?.source?.kind !== 'user') return
     const botId = rt.chatOwners.get(id)
+    const entry = rt.live.get(id)
+    const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
+    if (rt.isHiddenBotWorkTurn?.(botId, activeInfo)) return
     if (rt.isHandingOff?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(botId), id)) return
     const track = state.get(id)
     if (track === undefined || !track.cutting || track.cutAnchorId === undefined || track.folding) return
@@ -857,7 +863,12 @@ export function install(rt) {
       }
       case 'agent/inbox/spliced':
         if (isUserSteer(event)) {
-          if (rt.taskOwners?.has(id) || rt.isHandingOff?.(id) || rt.isLocalCliSession?.(id) || rt.mustIsolateHiddenWork?.(rt.botOf(rt.chatOwners.get(id)), id)) break
+          const ownerBotId = rt.chatOwners.get(id)
+          const liveEntry = rt.live.get(id)
+          const activeInfo = liveEntry?.info ?? liveEntry?.claimed?.find(item => item?.silent !== true)
+          if (rt.taskOwners?.has(id) || rt.isHandingOff?.(id) || rt.isLocalCliSession?.(id)
+            || rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo)
+            || rt.mustIsolateHiddenWork?.(rt.botOf(ownerBotId), id)) break
           wake(track.steerWaiters, true)
           scheduleCut(id)
         }
