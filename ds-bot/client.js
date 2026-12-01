@@ -34051,6 +34051,7 @@ var HIGHLIGHT_CLASS = "bt-message-jump";
 var hasMessageId = (target) => typeof target?.messageId === "string" && target.messageId !== "";
 var messageJumpTarget = (sessionId, target) => (Number.isInteger(target?.turn) || hasMessageId(target)) && !(target.group && target.synthetic && !hasMessageId(target)) ? {
   sessionId,
+  ...Array.isArray(target?.sessionIds) && target.sessionIds.length > 0 ? { sessionIds: target.sessionIds } : {},
   ...Number.isInteger(target?.turn) ? { turn: target.turn } : {},
   snippet: target.snippet,
   synthetic: target.synthetic === true,
@@ -34068,9 +34069,13 @@ var messageAnchor = (sessionId, turn, role, messageId, messageIds) => sessionId 
 var sessionEventMessageId = (seq) => Number.isInteger(seq) ? `event:${seq}` : void 0;
 var normalized = (text) => String(text ?? "").replace(/\s+/g, "").toLowerCase();
 var rowMatchesMessageId = (row, messageId) => row.getAttribute("data-bt-message-id") === messageId || (row.getAttribute("data-bt-message-ids")?.split(" ").includes(messageId) ?? false);
-function findMessageRow(root, { sessionId, turn, snippet, synthetic, role, group, messageId }, allowFallback = true) {
+function findMessageRow(root, { sessionId, sessionIds, turn, snippet, synthetic, role, group, messageId }, allowFallback = true) {
   const selector = messageId ? "[data-bt-message-id]" : synthetic ? "[data-bt-message-session]" : `[data-bt-message-turn="${turn}"]`;
-  const rows2 = [...root?.querySelectorAll(selector) ?? []].filter((row) => row.getAttribute("data-bt-message-session") === sessionId);
+  const allowedSessions = Array.isArray(sessionIds) && sessionIds.length > 0 ? /* @__PURE__ */ new Set([sessionId, ...sessionIds]) : null;
+  const rows2 = [...root?.querySelectorAll(selector) ?? []].filter((row) => {
+    const rowSession = row.getAttribute("data-bt-message-session");
+    return allowedSessions ? allowedSessions.has(rowSession) : rowSession === sessionId;
+  });
   const preferred = role === void 0 ? rows2 : rows2.filter((row) => row.getAttribute("data-bt-message-role") === role);
   if (messageId) return preferred.find((row) => rowMatchesMessageId(row, messageId));
   if (group) return synthetic ? void 0 : preferred[0];
@@ -80750,10 +80755,14 @@ function GroupDelegations({ room: room2, roster, actions, useWork }) {
   const visibleSettled = showAll ? settled : settled.slice(0, RECENT_VISIBLE);
   const shown = [...active, ...visibleSettled];
   const jumpToResult = (resultSeq) => {
+    const sessionIds = [
+      ...new Set([room2.sessionId, room2.id, ...room2.ownParts ?? []].filter(Boolean))
+    ];
     actions.openSession(room2.sessionId ?? room2.id, {
       group: true,
       role: "response",
-      messageId: `line:${resultSeq}`
+      messageId: `line:${resultSeq}`,
+      sessionIds
     });
     if (typeof document !== "undefined" && document.querySelector("[data-rightbar-fullscreen]")) {
       actions.closeOverlay?.();

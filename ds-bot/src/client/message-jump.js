@@ -7,6 +7,7 @@ export const messageJumpTarget = (sessionId, target) => (Number.isInteger(target
   && !(target.group && target.synthetic && !hasMessageId(target))
   ? {
     sessionId,
+    ...(Array.isArray(target?.sessionIds) && target.sessionIds.length > 0 ? { sessionIds: target.sessionIds } : {}),
     ...(Number.isInteger(target?.turn) ? { turn: target.turn } : {}),
     snippet: target.snippet,
     synthetic: target.synthetic === true,
@@ -32,11 +33,17 @@ const normalized = text => String(text ?? '').replace(/\s+/g, '').toLowerCase()
 const rowMatchesMessageId = (row, messageId) => row.getAttribute('data-bt-message-id') === messageId
   || (row.getAttribute('data-bt-message-ids')?.split(' ').includes(messageId) ?? false)
 
-export function findMessageRow(root, { sessionId, turn, snippet, synthetic, role, group, messageId }, allowFallback = true) {
+export function findMessageRow(root, { sessionId, sessionIds, turn, snippet, synthetic, role, group, messageId }, allowFallback = true) {
   const selector = messageId ? '[data-bt-message-id]'
     : synthetic ? '[data-bt-message-session]' : `[data-bt-message-turn="${turn}"]`
+  const allowedSessions = Array.isArray(sessionIds) && sessionIds.length > 0
+    ? new Set([sessionId, ...sessionIds])
+    : null
   const rows = [...(root?.querySelectorAll(selector) ?? [])]
-    .filter(row => row.getAttribute('data-bt-message-session') === sessionId)
+    .filter((row) => {
+      const rowSession = row.getAttribute('data-bt-message-session')
+      return allowedSessions ? allowedSessions.has(rowSession) : rowSession === sessionId
+    })
   const preferred = role === undefined ? rows : rows.filter(row => row.getAttribute('data-bt-message-role') === role)
   if (messageId) return preferred.find(row => rowMatchesMessageId(row, messageId))
   if (group) return synthetic ? undefined : preferred[0]

@@ -50,10 +50,14 @@ export function GroupDelegations({ room, roster, actions, useWork }) {
   const shown = [...active, ...visibleSettled]
 
   const jumpToResult = (resultSeq) => {
+    const sessionIds = [
+      ...new Set([room.sessionId, room.id, ...(room.ownParts ?? [])].filter(Boolean)),
+    ]
     actions.openSession(room.sessionId ?? room.id, {
       group: true,
       role: 'response',
       messageId: `line:${resultSeq}`,
+      sessionIds,
     })
     if (typeof document !== 'undefined' && document.querySelector('[data-rightbar-fullscreen]')) {
       actions.closeOverlay?.()

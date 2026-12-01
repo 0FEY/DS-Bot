@@ -74,6 +74,22 @@ test('a group result jump matches by messageId alone, including stacked roomSeqs
   assert.equal(findMessageRow(root, { ...target, messageId: 'line:13' }), undefined)
 })
 
+test('a group result jump matches across earlier room parts via sessionIds', () => {
+  const target = messageJumpTarget('room-part-2', {
+    group: true,
+    role: 'response',
+    messageId: 'line:12',
+    sessionIds: ['room-part-2', 'room-1', 'room-part-1'],
+  })
+  const earlierAttrs = messageAnchor('room-part-1', undefined, 'response', 'line:12')
+  const unrelatedAttrs = messageAnchor('other-room', undefined, 'response', 'line:12')
+  const earlierRow = { getAttribute: name => earlierAttrs[name] }
+  const unrelatedRow = { getAttribute: name => unrelatedAttrs[name] }
+  const root = { querySelectorAll: selector => (selector === '[data-bt-message-id]' ? [unrelatedRow, earlierRow] : []) }
+  assert.equal(findMessageRow(root, target), earlierRow)
+  assert.equal(findMessageRow(root, messageJumpTarget('room-part-2', { group: true, role: 'response', messageId: 'line:12' })), undefined)
+})
+
 test('stackReplies collects all roomSeqs across stacked posts from the same Bot', () => {
   const stacked = stackReplies([
     { botId: 'b', text: 'First update', roomSeq: 11, time: 100 },

@@ -303,7 +303,7 @@ test('GroupDelegations renders read-only rows, jumps to visible results, and tog
       c: { id: 'c', name: 'Tester', color: 'green' },
     },
   }
-  const room = { id: 'r1', sessionId: 'r1-part-2', name: 'Ops', members: ['b', 'c'] }
+  const room = { id: 'r1', sessionId: 'r1-part-2', ownParts: ['r1-part-1'], name: 'Ops', members: ['b', 'c'] }
   const opened = []
   const actions = {
     openSession: (id, target) => opened.push({ id, target }),
@@ -350,11 +350,16 @@ test('GroupDelegations renders read-only rows, jumps to visible results, and tog
   const buttons = all(tree, node => node.type === 'button')
   assert.deepEqual(buttons.map(btn => textOf(btn)), ['View result', 'Show all (6)'])
 
-  // Clicking View result jumps to the room's current session at line:42.
+  // Clicking View result jumps to the room's current session at line:42, including earlier room parts.
   buttons[0].props.onClick()
   assert.deepEqual(opened, [{
     id: 'r1-part-2',
-    target: { group: true, role: 'response', messageId: 'line:42' },
+    target: {
+      group: true,
+      role: 'response',
+      messageId: 'line:42',
+      sessionIds: ['r1-part-2', 'r1', 'r1-part-1'],
+    },
   }])
 
   // Clicking Show all (6) expands to all 7 rows (1 active + 6 settled).
