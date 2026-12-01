@@ -2800,7 +2800,7 @@ export function install(rt) {
       const self = rt.selfOf(exec.agent?.id)
       const bot = rt.botOf(self)
       if (!bot) return 'Only Bots on the team can use list_capabilities.'
-      const items = Object.values(state.capabilities?.items ?? {})
+      const items = rt.capabilityLibraryView()
       if (items.length === 0) return 'No shared capabilities are saved yet.'
       const statuses = rt.capabilityStatusesView()[bot.id] ?? {}
       const lines = items.map((item) => {
@@ -2808,8 +2808,9 @@ export function install(rt) {
           : item.kind === 'mcp' && item.transport === 'stdio' ? `; ${item.approved ? 'allowed' : 'needs user approval'}` : ''
         const itemStatus = statuses[item.name]
         const st = itemStatus ? ` (${itemStatus.state}${itemStatus.error ? `: ${itemStatus.error}` : ''})` : ''
-        const status = bot.capabilities?.includes(item.name) ? `; attached to you${st}` : ''
-        return `- ${item.name} (${item.kind})${item.description ? ` — ${item.description}` : ''}${extra}${status}`
+        const status = bot.capabilities?.includes(item.name) ? `; attached to you${st}` : bot.packs?.includes(item.name) ? '; in your catalog' : ''
+        const builtin = item.builtin ? '; built in, catalog only' : ''
+        return `- ${item.name} (${item.kind})${item.description ? ` — ${item.description}` : ''}${extra}${builtin}${status}`
       })
       return ['Shared capabilities:', ...lines].join('\n')
     },

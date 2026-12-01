@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { BUILTIN_CAPABILITIES } from './catalog-skills.js'
 import { encodeUrlComponent } from './secrets.js'
 import { matchSecretRefs } from './secret-refs.js'
 import { serviceOf } from './services.js'
@@ -101,7 +102,9 @@ export function install(rt) {
   let loadingSecrets = 0
   let stopped = false
 
-  const library = () => state.capabilities.items
+  // Saved items shadow a built-in of the same name, so an older saved capability keeps working.
+  const library = () => ({ ...BUILTIN_CAPABILITIES, ...state.capabilities?.items })
+  const builtinOnly = name => Object.hasOwn(BUILTIN_CAPABILITIES, name) && !Object.hasOwn(state.capabilities?.items ?? {}, name)
   // One mutation at a time: every writer snapshots state, awaits a save and
   // rolls back on failure, so two mutations racing unserialized would let the
   // later one snapshot the first one's speculative (uncommitted, possibly
@@ -150,7 +153,7 @@ export function install(rt) {
   const ensureLibrary = () => {
     state.capabilities ??= { items: {} }
     state.capabilities.items ??= {}
-    return library()
+    return state.capabilities.items
   }
   const writeCheck = () => {
     const readOnly = rt.readOnly()
@@ -171,6 +174,7 @@ export function install(rt) {
     const name = validateCapabilityName(body.name)
     const kind = body.kind
     if (!['mcp', 'skill', 'pack'].includes(kind)) throw new Error('Choose an MCP server, skill, or pack.')
+    if (builtinOnly(name)) throw new Error(`${name} is a built-in DS Bot capability and cannot be changed. Save a copy under another name.`)
     const items = ensureLibrary()
     const previous = own(items, name)
     if (previous && !ui) editCheck(previous, botId, 'change')
@@ -207,7 +211,7 @@ export function install(rt) {
     } else {
       const names = [...new Set(strings(body.items))]
       for (const childName of names) {
-        const child = own(items, childName)
+        const child = own(library(), childName)
         if (!child || !['mcp', 'skill'].includes(child.kind)) throw new Error(`Packs can include only saved MCP servers and skills. ${childName} is not one.`)
       }
       item.items = names
@@ -362,6 +366,7 @@ export function install(rt) {
   const capabilityDelete = async (name, { botId, ui } = {}) => serializeMutation(async () => {
     await rt.load()
     writeCheck()
+    if (builtinOnly(String(name ?? ''))) throw new Error(`${name} is a built-in DS Bot capability and cannot be deleted. Detach it from a Bot instead.`)
     const items = ensureLibrary()
     const item = own(items, String(name ?? ''))
     if (!item) throw new Error(`No capability named ${name}.`)
@@ -447,6 +452,7 @@ export function install(rt) {
   // a dangling attachment in state.json (#2576).
   const applyAttachment = async (bot, name, attached, mode = 'always') => {
     if (!['always', 'catalog'].includes(mode)) throw new Error('Capability mode must be always or catalog.')
+    if (attached && mode !== 'catalog' && builtinOnly(name)) throw new Error(`${name} is a built-in Catalog capability: attach it with mode catalog, and the Bot loads it with use_pack when a task needs it.`)
     const hadCapabilities = Object.hasOwn(bot, 'capabilities')
     const hadPacks = Object.hasOwn(bot, 'packs')
     const prevCapabilities = bot.capabilities
@@ -507,7 +513,7 @@ export function install(rt) {
     if (!target) throw new Error(`No Bot named ${targetRef}.`)
     if (target.id !== caller.id && target.private === true) throw new Error('Other Bots cannot change a private Bot’s capabilities.')
     if (target.id !== caller.id && !rt.isMain(callerId)) throw new Error('Only a Main Bot can change another Bot’s capabilities.')
-    const item = own(ensureLibrary(), String(name ?? ''))
+    const item = own(library(), String(name ?? ''))
     if (!item) throw new Error(`No capability named ${name}.`)
     const result = await applyAttachment(target, item.name, endpoint === 'attach', mode)
     return { bot: target.name, attached: endpoint === 'attach', changed: result.changed, inheritedVia: result.inheritedVia, inheritedViaCatalog: result.inheritedViaCatalog }
@@ -939,7 +945,7 @@ export function install(rt) {
       const bot = rt.botOf(String(body.botId ?? ''))
       if (!bot) throw new Error('Unknown Bot')
       const name = String(body.name ?? '')
-      if (!own(ensureLibrary(), name)) throw new Error(`No capability named ${name}.`)
+      if (!own(library(), name)) throw new Error(`No capability named ${name}.`)
       return applyAttachment(bot, name, body.attached === true, body.mode)
     })
     throw new Error('Unknown capability operation.')
@@ -948,7 +954,7 @@ export function install(rt) {
   let lastReconcileFingerprint = null
   const capabilityFingerprint = () => JSON.stringify([
     secretsRev,
-    library(),
+    state.capabilities?.items,
     Object.values(state.bots ?? {}).map(bot => [
       bot.id,
       bot.sessionId,
