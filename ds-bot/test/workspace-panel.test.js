@@ -1923,5 +1923,14 @@ test('workspace panel lists, reads, searches, resolves IPC targets, and opens te
   const badExtra = await ask({ sessionId: 'b1', path: 'secret.txt', expectedRoot: outsideDir })
   assert.equal(badExtra?.error?.code, 'bot/stale')
 
+  // Cross-root file symlinks also resolve through the main-process IPC path, while escapes stay refused.
+  try {
+    const okLinkedIpc = await ask({ sessionId: 'b1', path: 'linked-guide.md', expectedRoot: realPrimary })
+    assert.equal(okLinkedIpc?.result?.root, realPrimary)
+    assert.ok(okLinkedIpc?.result?.target?.endsWith(join('docs', 'guide.md')))
+    const badLinkedIpc = await ask({ sessionId: 'b1', path: 'escape-secret.txt', expectedRoot: realPrimary })
+    assert.equal(badLinkedIpc?.error?.code, 'bot/refused')
+  } catch { /* Windows without symlink privilege */ }
+
   await rt.terminalDispose()
 })

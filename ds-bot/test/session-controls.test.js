@@ -1180,4 +1180,17 @@ test('session-files scans both primary working folder and extra project folders 
   const filtered = await h.call('session-files', { sessionId: 'm1', query: 'server.ts' })
   assert.equal(filtered.body.ok, true)
   assert.deepEqual(filtered.body.value.files, [{ path: `${realExtra}/api/server.ts`, kind: 'file' }])
+
+  // Non-empty query fairness: >200 matching files in primary folder must never starve extra roots.
+  for (let i = 0; i < 210; i += 1) {
+    writeFileSync(join(primaryDir, 'src', `index-${String(i).padStart(3, '0')}.js`), '')
+  }
+  writeFileSync(join(extraDir, 'api', 'index.ts'), 'export {}\n')
+  const fair = await h.call('session-files', { sessionId: 'm1', query: 'index' })
+  assert.equal(fair.body.ok, true)
+  assert.equal(fair.body.value.files.length, 200)
+  assert.ok(
+    fair.body.value.files.some(entry => entry.path === `${realExtra}/api/index.ts`),
+    'extra project match survives even when primary has >200 matches',
+  )
 })

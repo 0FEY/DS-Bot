@@ -945,13 +945,15 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
       })
       if (genRef.current !== gen) return
       const incoming = Array.isArray(res.entries) ? res.entries : []
-      let mergedCount = existing.length
+      const baseSnapshot = childrenByPathRef.current[dirPath] ?? existing
+      const seenSnapshot = new Set(baseSnapshot.map(entry => entry.path))
+      const appendedCount = incoming.filter(entry => !seenSnapshot.has(entry.path)).length
+      const mergedCount = baseSnapshot.length + appendedCount
       setChildrenByPath((current) => {
         const base = current[dirPath] ?? []
         const seen = new Set(base.map(entry => entry.path))
         const appended = incoming.filter(entry => !seen.has(entry.path))
-        mergedCount = base.length + appended.length
-        return { ...current, [dirPath]: appended.length > 0 ? [...base, ...appended] : base }
+        return appended.length > 0 ? { ...current, [dirPath]: [...base, ...appended] } : current
       })
       const totalCount = Number.isInteger(res.total) ? res.total : null
       const stillTrunc = res.truncated === true && incoming.length > 0
@@ -1424,7 +1426,7 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
           const selectedRoot = activeRootRef.current || undefined
           const payload = nextSearchId
             ? { sessionId, searchId: nextSearchId, ...(selectedRoot ? { root: selectedRoot } : {}), ...(expectedRoot ? { expectedRoot } : {}) }
-            : { sessionId, query: trimmed, includeHidden, respectGitignore: !includeHidden, ...(selectedRoot ? { root: selectedRoot } : {}), ...(expectedRoot ? { expectedRoot } : {}) }
+            : { sessionId, query: trimmed, includeHidden, ...(selectedRoot ? { root: selectedRoot } : {}), ...(expectedRoot ? { expectedRoot } : {}) }
           const res = await call('workspace-search', payload, controller?.signal)
           if (searchRunRef.current !== runId) {
             if (res?.searchId && !res.done) {

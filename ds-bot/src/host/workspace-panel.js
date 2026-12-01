@@ -1410,10 +1410,11 @@ export function install(rt) {
     const rawPath = typeof body.path === 'string' ? body.path : ''
     const requestedRoot = typeof body.root === 'string' ? body.root.trim() : ''
     let realRoot
+    let roots
     if (requestedRoot !== '') {
-      ({ root: realRoot } = await resolveSelectedRoot(sessionId, requestedRoot, rawPath))
+      ({ root: realRoot, roots } = await resolveSelectedRoot(sessionId, requestedRoot, rawPath))
     } else if (typeof body.expectedRoot === 'string' && body.expectedRoot.trim() !== '') {
-      const roots = await resolveWorkspaceRoots(sessionId)
+      roots = await resolveWorkspaceRoots(sessionId)
       const expected = await rt.real(body.expectedRoot)
       const matched = roots.find(entry => sameRootPath(entry.path, expected))
       if (!matched) {
@@ -1421,7 +1422,7 @@ export function install(rt) {
       }
       realRoot = matched.path
     } else {
-      ({ root: realRoot } = await resolveSelectedRoot(sessionId, '', rawPath))
+      ({ root: realRoot, roots } = await resolveSelectedRoot(sessionId, '', rawPath))
     }
     if (typeof body.expectedRoot === 'string' && body.expectedRoot !== '') {
       const expected = await rt.real(body.expectedRoot)
@@ -1429,13 +1430,14 @@ export function install(rt) {
         throw Object.assign(new Error('Workspace folder changed'), { code: 'bot/stale' })
       }
     }
-    const target = await resolveSafeTarget(realRoot, rawPath)
+    const allowedRoots = roots.map(entry => entry.path)
+    const target = await resolveSafeTarget(realRoot, rawPath, allowedRoots)
     const info = await stat(target)
     const isDirectory = info.isDirectory()
     if (!isDirectory && !info.isFile()) throw invalid('Path is neither a file nor a folder')
     let dir
     if (typeof body.dirPath === 'string' && body.dirPath !== '') {
-      const dirTarget = await resolveSafeTarget(realRoot, body.dirPath)
+      const dirTarget = await resolveSafeTarget(realRoot, body.dirPath, allowedRoots)
       const dirInfo = await stat(dirTarget)
       if (!dirInfo.isDirectory()) throw invalid('Directory path is not a folder')
       dir = dirTarget

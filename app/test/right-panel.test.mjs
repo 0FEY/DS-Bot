@@ -3913,7 +3913,7 @@ test('FileTree switches between multiple workspace roots, reveals paths in extra
   }
 })
 
-test('FileTree paginates large folders with Load more and passes respectGitignore:false when Show hidden is enabled', async () => {
+test('FileTree paginates large folders with Load more and forwards includeHidden to search without disabling gitignore', async () => {
   const calls = []
   sandbox.__testCall = async (endpoint, body) => {
     calls.push([endpoint, body])
@@ -3987,7 +3987,7 @@ test('FileTree paginates large folders with Load more and passes respectGitignor
     assert.equal(fileNames.some(txt => txt.includes('d.txt')), true)
     assert.equal(all(tree, n => n.type === 'button' && n.props?.className === 'dsb-ft-more').length, 0, 'Load more button disappears once all entries are loaded')
 
-    // Toggle Show hidden ON and search: workspace-search receives respectGitignore: false.
+    // Toggle Show hidden ON and search: includeHidden is forwarded while keeping gitignore decoupled.
     const hiddenBtn = all(tree, n => n.type === 'button' && textOf(n).includes('Show hidden'))[0]
     assert.ok(hiddenBtn)
     hiddenBtn.props.onClick()
@@ -4001,7 +4001,7 @@ test('FileTree paginates large folders with Load more and passes respectGitignor
     const searchCall = calls.find(([ep, b]) => ep === 'workspace-search' && b?.query === 'env')
     assert.ok(searchCall, 'search triggered after typing')
     assert.equal(searchCall[1].includeHidden, true)
-    assert.equal(searchCall[1].respectGitignore, false, 'Show hidden disables gitignore filtering in search')
+    assert.equal(searchCall[1].respectGitignore, undefined, 'Show hidden keeps gitignore filtering decoupled')
   } finally {
     view.unmount()
   }

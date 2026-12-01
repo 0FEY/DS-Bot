@@ -161,7 +161,7 @@ async function listSafeWorkspaceFiles(rt, realRoot, query, signal, {
           || (normMatchPrefix !== '' && `${normMatchPrefix}${relLower}`.includes(needle))
           || (normAbs !== '' && fullOut.toLowerCase().includes(needle))
         if (matched) {
-          matches.push({ path: fullOut, kind: item.isDir ? 'directory' : 'file' })
+          matches.push({ path: fullOut, kind: item.isDir ? 'directory' : 'file', realPath: item.realEntry })
           if (matches.length >= maxResults) break
         }
         if (item.isDir && !visitedDirs.has(item.realEntry)) {
@@ -939,27 +939,45 @@ export function install(rt) {
 
     if (realRoot === null) return { files: [] }
     try {
+      const stripInternal = entry => ({ path: entry.path, kind: entry.kind })
+      if (extraRoots.length === 0) {
+        const files = await listSafeWorkspaceFiles(rt, realRoot, query, effectiveSignal)
+        return { files: files.map(stripInternal) }
+      }
       const rootCount = 1 + extraRoots.length
       const perRootWalked = Math.max(500, Math.floor(LIST_FILES_MAX_WALKED / rootCount))
-      const perRootResults = extraRoots.length > 0
-        ? Math.max(16, Math.floor(LIST_FILES_MAX_RESULTS / rootCount))
-        : LIST_FILES_MAX_RESULTS
-      const primaryFiles = await listSafeWorkspaceFiles(rt, realRoot, query, effectiveSignal, {
-        maxResults: query.trim() === '' ? perRootResults : LIST_FILES_MAX_RESULTS,
-        maxWalked: perRootWalked,
-      })
-      if (extraRoots.length === 0) return { files: primaryFiles }
-      const files = [...primaryFiles]
-      for (const extra of extraRoots) {
-        const remaining = LIST_FILES_MAX_RESULTS - files.length
-        if (remaining <= 0 || effectiveSignal.aborted) break
-        const extraFiles = await listSafeWorkspaceFiles(rt, extra.path, query, effectiveSignal, {
-          maxResults: query.trim() === '' ? Math.min(perRootResults, remaining) : remaining,
+      const buckets = await Promise.all([
+        listSafeWorkspaceFiles(rt, realRoot, query, effectiveSignal, {
+          maxResults: LIST_FILES_MAX_RESULTS,
+          maxWalked: perRootWalked,
+        }),
+        ...extraRoots.map(extra => listSafeWorkspaceFiles(rt, extra.path, query, effectiveSignal, {
+          maxResults: LIST_FILES_MAX_RESULTS,
           maxWalked: perRootWalked,
           absolutePrefix: extra.path,
           matchPrefix: extra.name,
-        })
-        files.push(...extraFiles)
+        })),
+      ])
+      // Interleave results round-robin across all roots so a large primary folder can never
+      // starve extra project folders, and deduplicate overlapping/nested roots by real path.
+      const files = []
+      const seenReal = new Set()
+      const cursors = buckets.map(() => 0)
+      while (files.length < LIST_FILES_MAX_RESULTS) {
+        let progressed = false
+        for (let i = 0; i < buckets.length && files.length < LIST_FILES_MAX_RESULTS; i += 1) {
+          const bucket = buckets[i]
+          while (cursors[i] < bucket.length) {
+            const candidate = bucket[cursors[i]++]
+            const key = process.platform === 'win32' ? candidate.realPath.toLowerCase() : candidate.realPath
+            if (seenReal.has(key)) continue
+            seenReal.add(key)
+            files.push(stripInternal(candidate))
+            progressed = true
+            break
+          }
+        }
+        if (!progressed) break
       }
       return { files }
     } catch {
