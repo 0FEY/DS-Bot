@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { serviceOf } from '../services.js'
 import { splitRef } from '../text.js'
-import { output } from '../tools.js'
+import { output, toolSchemasByName, toolSchemasOf } from '../tools.js'
 import { LocalAgentAdapter } from './adapter.js'
 import { AcpEngine } from './acp.js'
 import { CodexEngine } from './codex.js'
@@ -378,6 +378,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       }
     },
     probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-probe-')),
+    ptcRuntime: () => serviceOf(ctx, 'ptcRuntime') ?? ctx.get?.('ptcRuntime'),
     toolsFor: (options, sessionId = options?.sessionId) => {
       // DS Bot's own team tools cross the bridge; the CLI keeps its own. DSH's
       // schedule tools ride along too: they are not team tools (they belong to the
@@ -389,10 +390,25 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       // without waiting for the next adapter.stream() turn.
       const names = new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action', ...BRIDGED_SCHEDULE_TOOLS])
       const liveAgent = sessionId === undefined ? undefined : ctx.get?.('agents')?.get?.(sessionId)
-      const schemas = liveAgent !== undefined && typeof ctx.tools?.schemas === 'function'
-        ? ctx.tools.schemas(liveAgent)
-        : (options?.tools ?? [])
-      return schemas.filter(tool => names.has(tool.name))
+      const live = liveAgent === undefined ? undefined : toolSchemasOf(ctx, liveAgent)
+      if (live !== undefined) return live.filter(tool => names.has(tool.name))
+      // Under a PTC root whose bulk enumeration returns only `run_code` (or throws),
+      // probe the registry per bridged tool name so Agent-scoped registrations and
+      // restrictions remain authoritative (#2553).
+      if (liveAgent !== undefined) {
+        const probed = toolSchemasByName(ctx, liveAgent, names)
+        if (probed !== undefined && probed.length > 0) return probed
+      }
+      const fromOptions = (options?.tools ?? []).filter(tool => names.has(tool.name))
+      if (fromOptions.length > 0) return fromOptions
+      // Last resort under a PTC-only stream (`options.tools === [run_code]`) when
+      // the host cannot enumerate or look up bound tools by name: project the Bot's
+      // currently scoped team/local-agent tools directly.
+      const ptcOnly = Array.isArray(options?.tools) && options.tools.some(tool => tool?.name === 'run_code')
+      if (ptcOnly && sessionId !== undefined && typeof rt.scopedToolsOf === 'function') {
+        return rt.scopedToolsOf(sessionId).filter(tool => names.has(tool.name))
+      }
+      return []
     },
   })
 
@@ -499,7 +515,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       }
     }
     const route = splitRef(ref)?.provider ?? null
-    const baseRoute = route ? splitProfileRoute(route).baseRoute : null
+    const baseRoute = splitProfileRoute(route)?.baseRoute ?? route
     const spec = baseRoute ? engineSpecOf(baseRoute, customAgents()) : undefined
     const engineKind = spec?.kind ?? null
     // Codex (`turn/steer`) and Claude Code (`stream-json` stdin) accept mid-turn steer;
@@ -547,12 +563,17 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
         ...(exec.signal ? { signal: exec.signal } : {}),
       }
       const evidence = adapter.approvalEvidence(exec.agent.session.id, exec.callId)
+        ?? (exec.rootCallId !== undefined ? adapter.approvalEvidence(exec.agent.session.id, exec.rootCallId) : undefined)
       const outcome = await (rt.requestActionApproval
         ? rt.requestActionApproval(request, evidence)
         : approval.request(request))
       // The adapter decides the CLI's option from this structured result;
-      // only an explicit {"decision":"allow"} counts.
-      return JSON.stringify({ decision: outcome === 'allowed-once' ? 'allow' : 'deny' })
+      // only an explicit {"decision":"allow"} counts. Report it in-process too:
+      // under PTC the text DSH hands back is run_code's rendered output, not
+      // this value, so parsing display text would turn an allow into a denial.
+      const decision = outcome === 'allowed-once' ? 'allow' : 'deny'
+      adapter.recordApprovalDecision(exec.agent?.session?.id, exec.rootCallId ?? exec.callId, decision)
+      return JSON.stringify({ decision })
     },
   })]
 
@@ -796,18 +817,72 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     return true
   }
 
+  // Holds restorable sessions across the brief window between leaving `state.bots`/`state.rooms`
+  // and landing in `workspaceRegistry.archivedSessionIds` while `archiveBotMemory`/`archiveRoomMemory`
+  // triggers `pruneSnapshots()`.
+  const retainedDuringArchive = new Map()
+  function retainLocalAgentSession(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return () => {}
+    retainedDuringArchive.set(sessionId, (retainedDuringArchive.get(sessionId) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const next = (retainedDuringArchive.get(sessionId) ?? 1) - 1
+      if (next <= 0) retainedDuringArchive.delete(sessionId)
+      else retainedDuringArchive.set(sessionId, next)
+    }
+  }
+
   // Prunes orphaned `state.localAgents.sessions` entries whose DS Bot sessions are no
-  // longer active (archived parts, deleted Bots, left groups, or settled tasks).
+  // longer live and cannot be restored from Archived Sessions (retired Bot parts, settled
+  // tasks, private deleted Bots, or physically deleted sessions). Active Classic chats and
+  // restorable archived sessions keep their CLI thread bindings so restore keeps continuity.
   function pruneLocalAgentSessions(liveIds) {
     if (!(liveIds instanceof Set)) return 0
     const sessions = store().sessions
+    const isTeamSession = id => (typeof rt.isTeamSession === 'function'
+      ? rt.isTeamSession(id)
+      : rt.selfOf?.(id) !== undefined
+        || rt.botOf?.(id) !== undefined
+        || rt.roomOf?.(id) !== undefined
+        || rt.pastOwners?.has?.(id) === true)
+    const privateArchiveIds = new Set()
+    for (const archive of state.privateArchives ?? []) {
+      if (typeof archive?.id === 'string') privateArchiveIds.add(archive.id)
+      for (const sid of archive?.sessionIds ?? []) {
+        if (typeof sid === 'string') privateArchiveIds.add(sid)
+      }
+    }
+    const archivedRaw = ctx.get?.('workspaceRegistry')?.archivedSessionIds ?? ctx.workspaceRegistry?.archivedSessionIds
+    const restorableArchived = new Set()
+    if (Array.isArray(archivedRaw) || archivedRaw instanceof Set) {
+      for (const sid of archivedRaw) {
+        if (typeof sid === 'string' && sid !== '' && !isTeamSession(sid) && !privateArchiveIds.has(sid)) {
+          restorableArchived.add(sid)
+        }
+      }
+    }
+    const classicAgentIds = new Set()
+    for (const agent of Object.values(state.agents ?? {})) {
+      for (const sid of agent?.sessions ?? []) {
+        if (typeof sid === 'string' && sid !== '') classicAgentIds.add(sid)
+      }
+    }
     let removed = 0
     for (const sid of Object.keys(sessions)) {
-      if (!liveIds.has(sid)) {
-        void adapter.closeSession(sid, 'session pruned').catch(() => {})
-        delete sessions[sid]
-        removed += 1
+      if (
+        liveIds.has(sid)
+        || classicAgentIds.has(sid)
+        || rt.agentOf?.(sid) !== undefined
+        || restorableArchived.has(sid)
+        || (retainedDuringArchive.get(sid) ?? 0) > 0
+      ) {
+        continue
       }
+      void adapter.closeSession(sid, 'session pruned').catch(() => {})
+      delete sessions[sid]
+      removed += 1
     }
     if (removed > 0 && rt.readOnly?.() === undefined) void rt.save().catch(() => {})
     return removed
@@ -848,6 +923,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     forkLocalAgentSession: (fromSessionId, toSessionId, options) => adapter.forkSession(fromSessionId, toSessionId, options),
     forgetLocalAgentSession,
     pruneLocalAgentSessions,
+    retainLocalAgentSession,
     engineNameOf: ref => (isLocalAgentRef(ref) ? adapter.providerInfo(splitRef(ref).provider).name : `the model ${ref}`),
     closeLocalAgentSession: (sessionId, reason) => adapter.closeSession(sessionId, reason),
     localAgentLaunchPreset: sessionId => adapter.live.get(String(sessionId))?.preset,
