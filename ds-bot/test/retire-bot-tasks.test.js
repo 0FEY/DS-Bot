@@ -301,6 +301,90 @@ describe('Retire per-Bot background task sub-sessions and fg-handoff (#2808)', (
     assert.ok(archived.includes('sess-t-sched'), 'ordinary task_start session must be archived on upgrade')
   })
 
+  it('matches active legacy bot-handoff works strictly by sessionId fallback even when apiMeta/meta lack taskId (Round 2 P1 regression)', async () => {
+    const home = makeHome('legacy-session-fallback')
+    writeFileSync(join(home, 'state.json'), JSON.stringify({
+      version: 1,
+      mainBotId: 'caller',
+      bots: {
+        caller: { id: 'caller', name: 'Caller', sessionId: 'sess-caller', createdAt: 1, segments: [] },
+        worker: {
+          id: 'worker',
+          name: 'Worker',
+          sessionId: 'sess-worker',
+          createdAt: 2,
+          segments: [],
+          tasks: [
+            { id: 't-nometa-q', title: 'Queued no-meta handoff', origin: 'bot-handoff', from: 'sess-worker', sessionId: 'sess-nometa-q', status: 'running', startedAt: 10, updatedAt: 10 },
+            { id: 't-nometa-run', title: 'In-flight no-meta handoff', origin: 'bot-handoff', from: 'sess-worker', sessionId: 'sess-nometa-run', status: 'running', startedAt: 11, updatedAt: 11 },
+          ],
+        },
+      },
+      rooms: {},
+    }), 'utf8')
+
+    const ctx = fakeContext()
+    ctx.workspaceRegistry = { archivedSessionIds: new Set(), archiveSession: async () => {} }
+    const rt = createRuntime(ctx, { home })
+    disposers.push(() => ctx.dispose?.())
+    await rt.load()
+
+    // Confirm startup `store.js:indexSessions()` actually pre-indexed these active legacy task
+    // sessions into `chatOwners`/`taskOwners` (the exact condition that broke the earlier check).
+    assert.equal(rt.chatOwners.get('sess-nometa-q'), 'worker')
+    assert.equal(rt.taskOwners.get('sess-nometa-q')?.taskId, 't-nometa-q')
+    assert.equal(rt.chatOwners.get('sess-nometa-run'), 'worker')
+    assert.equal(rt.taskOwners.get('sess-nometa-run')?.taskId, 't-nometa-run')
+
+    const db = rt.coordDb
+    db.ensureForegroundWork({ botId: 'caller', sessionId: 'sess-caller' })
+    db.ensureForegroundWork({ botId: 'worker', sessionId: 'sess-worker' })
+
+    // Seed BOTH handoff works with ZERO `apiMeta.taskId` and ZERO `meta.taskId` (matched ONLY via `sessionId`).
+    rt.openCall({
+      workId: 'ex-nometa-queued',
+      parentWorkId: 'fg:caller',
+      callerBotId: 'caller',
+      calleeBotId: 'worker',
+      returnAddr: 'fg:caller',
+      title: 'Metadata-less queued handoff',
+      sessionId: 'sess-nometa-q',
+      initialMessage: { dedupKey: 'req-nmq-1', senderAddress: 'fg:caller', senderBotId: 'caller', bodyPreview: 'Queued no-meta' },
+    })
+    rt.openCall({
+      workId: 'ex-nometa-running',
+      parentWorkId: 'fg:caller',
+      callerBotId: 'caller',
+      calleeBotId: 'worker',
+      returnAddr: 'fg:caller',
+      title: 'Metadata-less in-flight handoff',
+      sessionId: 'sess-nometa-run',
+      initialMessage: { dedupKey: 'req-nmr-1', senderAddress: 'fg:caller', senderBotId: 'caller', bodyPreview: 'Running no-meta' },
+    })
+    db.markDelivered('ex-nometa-running', 1)
+
+    assert.equal(db.getWork('ex-nometa-queued').apiMeta?.taskId, undefined)
+    assert.equal(db.getWork('ex-nometa-queued').meta?.taskId, undefined)
+    assert.equal(db.getWork('ex-nometa-running').apiMeta?.taskId, undefined)
+    assert.equal(db.getWork('ex-nometa-running').meta?.taskId, undefined)
+
+    await rt.reconcileTasksAfterRestart()
+
+    // Queued work was rebound to `sess-worker` strictly via `sessionId` fallback.
+    const rebound = db.getWork('ex-nometa-queued')
+    assert.equal(rebound.sessionId, 'sess-worker')
+    assert.ok(['queued', 'running'].includes(rebound.status))
+
+    // In-flight work was stopped and notified `fg:caller` strictly via `sessionId` fallback.
+    assert.equal(db.getWork('ex-nometa-running').status, 'stopped')
+    assert.ok(db.listInbox('fg:caller').some(m => m.payload?.replyTo === 'ex-nometa-running'))
+
+    // Active legacy task sessions were removed from live `chatOwners`/`taskOwners` and moved to `pastOwners`.
+    assert.equal(rt.chatOwners.has('sess-nometa-q'), false)
+    assert.equal(rt.taskOwners.has('sess-nometa-q'), false)
+    assert.equal(rt.pastOwners.get('sess-nometa-q')?.botId, 'worker')
+  })
+
   it('degrades user steer to queue during a hidden peer delegation turn and prevents steerWaiters wake (P1 regression)', async () => {
     const home = makeHome('steer-hidden-peer')
     writeFileSync(join(home, 'state.json'), JSON.stringify({

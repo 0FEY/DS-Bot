@@ -756,15 +756,30 @@ export function install(rt) {
     let retiredStateTasks = 0
     const legacyTaskIds = new Set()
     const legacyTaskSessionIds = new Set()
+    // Build the set of real non-task live sessions (Bot foreground chats + Room/group sessions)
+    // WITHOUT consulting `rt.chatOwners` / `rt.taskOwners`, because `store.js:indexSessions()`
+    // pre-indexes active legacy `bot.tasks[]` into `chatOwners`/`taskOwners` at startup.
+    const liveNonTaskSessions = new Set()
+    for (const bot of Object.values(state.bots ?? {})) {
+      if (typeof bot?.id === 'string' && bot.id !== '') liveNonTaskSessions.add(bot.id)
+      const chatId = rt.chatOf?.(bot?.id)
+      if (typeof chatId === 'string' && chatId !== '') liveNonTaskSessions.add(chatId)
+    }
+    for (const room of Object.values(state.rooms ?? {})) {
+      const roomSid = rt.sessionOfRoom?.(room)
+      if (typeof roomSid === 'string' && roomSid !== '') liveNonTaskSessions.add(roomSid)
+      for (const sid of Object.values(room?.sessions ?? {})) {
+        if (typeof sid === 'string' && sid !== '') liveNonTaskSessions.add(sid)
+      }
+    }
     const botsWithTasks = []
     for (const bot of Object.values(state.bots ?? {})) {
       if (!Array.isArray(bot.tasks) || bot.tasks.length === 0) continue
       botsWithTasks.push(bot)
       for (const task of bot.tasks) {
         if (typeof task?.id === 'string' && task.id !== '') legacyTaskIds.add(task.id)
-        for (const sid of ownedTaskSessionIds(task)) {
-          if (!hasLiveSessionOwner(sid) && !isInherited(sid)) legacyTaskSessionIds.add(sid)
-        }
+        const owned = ownedTaskSessionIds(task).filter(sid => !liveNonTaskSessions.has(sid) && !isInherited(sid))
+        for (const sid of owned) legacyTaskSessionIds.add(sid)
         if (!task || TERMINAL_TASK_STATUSES.has(task.status)) continue
         task.status = 'stopped'
         task.retired = true
@@ -772,6 +787,12 @@ export function install(rt) {
         task.updatedAt = now
         task.summary ??= 'Archived on upgrade: per-Bot background task sessions were retired.'
         retiredStateTasks += 1
+        const roomMeta = typeof task.roomId === 'string' && task.roomId !== '' ? { roomId: task.roomId } : {}
+        for (const sid of owned) {
+          rt.chatOwners?.delete(sid)
+          rt.taskOwners?.delete(sid)
+          rt.pastOwners?.set(sid, { botId: bot.id, ...roomMeta })
+        }
       }
     }
     if (Array.isArray(state.pendingHandoffInputs) && state.pendingHandoffInputs.length > 0) {
