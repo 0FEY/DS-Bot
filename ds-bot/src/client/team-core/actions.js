@@ -349,11 +349,12 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     send: (sessionId, text, options = {}) => after(call('send', {
       sessionId: partFor(sessionId),
       text,
+      ...(options.mode === 'steer' || options.mode === 'queue' ? { mode: options.mode } : {}),
       ...(options.images?.length ? { images: options.images } : {}),
       ...(options.files?.length ? { files: options.files } : {}),
     })),
-    stageImage: (mediaType, data, name) => call('stage-image', { mediaType, data, ...(name ? { name } : {}) }),
-    stageFile: (name, data, mediaType) => call('stage-file', { name, data, ...(mediaType ? { mediaType } : {}) }),
+    stageImage: (mediaType, data, name, signal) => call('stage-image', { mediaType, data, ...(name ? { name } : {}) }, signal),
+    stageFile: (name, data, mediaType, signal) => call('stage-file', { name, data, ...(mediaType ? { mediaType } : {}) }, signal),
     stopChat: botId => after(call('stop-chat', { botId })),
     answerQuestion: (sessionId, questionId, answer) => after(call('answer-question', { sessionId: partFor(sessionId), questionId, answer })),
     dismissQuestion: sessionId => after(call('dismiss-question', { sessionId })),
@@ -498,7 +499,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     roomProgress: roomId => call('room-progress', { roomId }).catch(() => []),
     groupRows: (roomId, from, to, anchor) => call('group-rows', { roomId, from, ...(to === undefined ? {} : { to }), ...(anchor === undefined ? {} : { anchor }) }).catch(() => null),
     groupRelayReplies: (sessionId, preview) => call('group-relay-replies', { sessionId, preview }).catch(() => null),
-    earlier: (sessionId, cursor) => call('earlier', { sessionId, cursor: cursor ?? null }),
+    earlier: (sessionId, cursor, deliverables = false) => call('earlier', { sessionId, cursor: cursor ?? null, ...(deliverables ? { deliverables: true } : {}) }),
     // Hours come back in this browser's time zone, so days start at local midnight.
     usage: () => call('usage', { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
     // The details panel's status line: turns, speed, cache hits and context for one Bot.
@@ -599,7 +600,8 @@ export function createStoreActions({ store, clearPanelYieldOnToggle = false }) {
     clearUnread: id => store.writeUnread(id, false),
     beginVisit: id => store.beginVisit(id),
     endVisit: id => store.endVisit(id),
-    toggleReaction: (key, index, emoji) => store.toggleReaction(key, index, emoji),
+    toggleReaction: (key, index, emoji, legacyKeys) => store.toggleReaction(key, index, emoji, legacyKeys),
+    migrateReactions: (key, legacyKeys) => store.migrateReactions(key, legacyKeys),
   }
 }
 

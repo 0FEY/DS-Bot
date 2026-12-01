@@ -648,6 +648,103 @@ test('Unified right sidebar coexists across Details, Side chat, Files, Preview, 
     assert.equal(snap.details, 'b1')
     assert.equal(snap.view, 'details')
 
+    team.actions.openFile('src/app.js')
+    team.actions.closeWorkspaceTab(appPreviewId)
+    snap = probe.render().props
+    assert.equal(snap.details, 'b1', 'closing a preview opened from Details restores Details')
+    assert.equal(snap.view, 'details')
+    assert.equal(snap.rightPanel, null)
+
+    team.actions.openFiles()
+    team.actions.openFile('src/app.js')
+    team.actions.closeWorkspaceTab(appPreviewId)
+    snap = probe.render().props
+    assert.equal(snap.view, 'workspace')
+    assert.deepEqual(plain(snap.rightPanel.tabs), ['files'])
+    assert.equal(snap.rightPanel.tab, 'files')
+
+    team.actions.closePanel()
+    team.actions.openFile('src/app.js')
+    snap = probe.render().props
+    assert.equal(snap.details, 'b1')
+    assert.equal(snap.view, 'workspace')
+    assert.deepEqual(plain(snap.rightPanel.tabs), [appPreviewId])
+    team.actions.closeWorkspaceTab(appPreviewId)
+    assert.equal(probe.render().props.details, null, 'closing the only preview restores the collapsed panel')
+    assert.equal(probe.render().props.rightPanel, null)
+    assert.equal(team.snapshots.ui().panelYield, false)
+    assert.equal(team.snapshots.shown(), 'b1')
+
+    team.actions.openFile('src/app.js')
+    team.actions.openFile('README.md')
+    const readmePreviewId = probe.render().props.rightPanel.tab
+    team.actions.closeWorkspaceTab(readmePreviewId)
+    snap = probe.render().props
+    assert.equal(snap.view, 'workspace')
+    assert.equal(snap.rightPanel.tab, appPreviewId)
+    assert.deepEqual(plain(snap.rightPanel.tabs), [appPreviewId])
+    team.actions.closeWorkspaceTab(appPreviewId)
+    assert.equal(probe.render().props.details, null)
+
+    team.actions.openFile('src/app.js')
+    team.actions.openFile('README.md')
+    team.actions.closeWorkspaceTab(appPreviewId)
+    snap = probe.render().props
+    assert.equal(snap.view, 'workspace')
+    assert.deepEqual(plain(snap.rightPanel.tabs), [readmePreviewId])
+    team.actions.closeWorkspaceTab(readmePreviewId)
+    assert.equal(probe.render().props.details, null, 'the remaining preview restores collapse even when the first preview closed earlier')
+    assert.equal(probe.render().props.rightPanel, null)
+
+    team.actions.openFile('src/app.js')
+    team.actions.openFiles()
+    team.actions.closeWorkspaceTab(appPreviewId)
+    assert.equal(probe.render().props.rightPanel.tab, 'files')
+    team.actions.closeWorkspaceTab('files')
+    snap = probe.render().props
+    assert.equal(snap.details, 'b1', 'closing Files after the original preview uses the normal fallback')
+    assert.equal(snap.view, 'details')
+    assert.equal(snap.rightPanel, null)
+
+    team.actions.closePanel()
+    team.actions.openFile('src/app.js')
+    team.actions.openFiles()
+    team.actions.closeWorkspaceTab('files')
+    assert.equal(probe.render().props.rightPanel.tab, appPreviewId)
+    team.actions.closeWorkspaceTab(appPreviewId)
+    assert.equal(probe.render().props.details, null, 'closing the original preview after Files restores collapse')
+    assert.equal(probe.render().props.rightPanel, null)
+
+    team.actions.openFile('src/app.js')
+    team.actions.setPanelView('details')
+    team.actions.closeWorkspaceTab(appPreviewId)
+    snap = probe.render().props
+    assert.equal(snap.details, 'b1', 'closing the original preview while Details is active keeps Details open')
+    assert.equal(snap.view, 'details')
+    assert.equal(snap.rightPanel, null)
+
+    team.actions.closePanel()
+    team.actions.openFile('src/app.js')
+    team.actions.setPanelView('details')
+    team.actions.openFile('README.md')
+    team.actions.closeWorkspaceTab(appPreviewId)
+    assert.equal(probe.render().props.rightPanel.tab, readmePreviewId)
+    team.actions.closeWorkspaceTab(readmePreviewId)
+    snap = probe.render().props
+    assert.equal(snap.details, 'b1', 'a preview opened from Details does not inherit collapse from an older preview')
+    assert.equal(snap.view, 'details')
+    assert.equal(snap.rightPanel, null)
+
+    team.actions.closePanel()
+    team.actions.openFile('src/app.js')
+    team.actions.setPanelView('details')
+    team.actions.openFile('README.md')
+    team.actions.closeWorkspaceTab(readmePreviewId)
+    assert.equal(probe.render().props.rightPanel.tab, appPreviewId)
+    team.actions.closeWorkspaceTab(appPreviewId)
+    assert.equal(probe.render().props.details, null, 'the preview opened from collapsed still restores collapse when closed last')
+    assert.equal(probe.render().props.rightPanel, null)
+
     // Toggle closes unified panel when viewing workspace, and opens Files otherwise.
     team.actions.toggleRightPanel()
     assert.equal(probe.render().props.view, 'workspace')
@@ -2281,6 +2378,59 @@ test('CodeLines jumps once to targetLine, renders scrolled rows without blanking
   } finally {
     view.unmount()
     sandbox.localStorage.removeItem('dsb.preview.wrap')
+  }
+})
+
+test('Chat file previews show workspace boundary errors without Retry and can retry other failures', async () => {
+  const outsidePath = '/outside/chat-link.js'
+  const insidePath = '/repo/chat-link.js'
+  let insideReads = 0
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint !== 'workspace-read') return {}
+    if (body.path === outsidePath) {
+      throw Object.assign(new Error('Path is outside the active workspace'), { code: 'bot/refused' })
+    }
+    assert.equal(body.path, insidePath)
+    if (++insideReads === 1) {
+      throw Object.assign(new Error('Host is shutting down'), { code: 'bot/refused' })
+    }
+    return { kind: 'code', name: 'chat-link.js', path: 'chat-link.js', text: '// retry succeeded' }
+  }
+
+  const team = createTeam()
+  team.actions.openSession('b1')
+  const uiProbe = mount(() => ({ type: 'probe', props: team.hooks.useUi(s => s.rightPanel) }), {})
+  const renderPreview = async (path, check) => {
+    team.actions.openFile({ path, sessionId: 'b1' })
+    const panel = uiProbe.render().props
+    const body = mount(WorkspacePaneBody, { sessionId: 'b1', panel, team, visible: true })
+    try {
+      body.render()
+      await tick()
+      await check(body)
+    } finally {
+      body.unmount()
+    }
+  }
+  const findRetry = tree => all(tree, n => n.type === 'button' && textOf(n) === 'Retry')[0]
+  try {
+    await renderPreview(outsidePath, body => {
+      const tree = body.render()
+      assert.match(textOf(tree), /Path is outside the active workspace/)
+      assert.equal(findRetry(tree), undefined)
+      team.actions.closeWorkspaceTab(body.props.panel.tab)
+    })
+    await renderPreview(insidePath, async body => {
+      const tree = body.render()
+      assert.match(textOf(tree), /Host is shutting down/)
+      const retry = findRetry(tree)
+      assert.ok(retry)
+      retry.props.onClick()
+      await tick()
+      assert.match(textOf(body.render()), /\/\/ retry succeeded/)
+    })
+  } finally {
+    uiProbe.unmount()
   }
 })
 

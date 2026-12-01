@@ -47,7 +47,8 @@ test('team management accepts only safe fields and always supplies a non-user ac
   await operations[1](profile)
   await operations[2]({ name: 'Renamed team', notice: 'Welcome', mode: 'everyone', members: ['b1'], add: [], remove: [] })
   assert.deepEqual(calls[0], [profile, API_ACTOR])
-  assert.deepEqual(calls[1], [bot.id, profile, API_ACTOR])
+  assert.deepEqual(calls[1].slice(0, 3), [bot.id, profile, API_ACTOR])
+  assert.equal(typeof calls[1][4], 'function')
   assert.equal(calls[2][2], API_ACTOR)
   for (const operation of operations) await operation({})
   for (const operation of operations.slice(0, 2)) {
