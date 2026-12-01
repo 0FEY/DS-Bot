@@ -52098,23 +52098,45 @@ function useDismiss(open, close, refs) {
       window.removeEventListener("touchstart", onDown);
     };
   }, [open]);
-  useEscape(close, open, { priority: ESCAPE_PRIORITY.MENU });
+  useEscape(() => close(true), open, { priority: ESCAPE_PRIORITY.MENU });
 }
 function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
   const [panel, setPanel] = (0, import_react43.useState)(null);
   const [copied, setCopied] = (0, import_react43.useState)(false);
   const tools = (0, import_react43.useRef)(null);
   const pop = (0, import_react43.useRef)(null);
+  const popupRoot = panel === null ? null : messagePopupRoot(panel.node);
+  const scoped2 = panel !== null && popupRoot !== panel.node.ownerDocument.body;
   const tick = useViewport(panel !== null);
-  const close = () => setPanel(null);
+  const close = (restoreFocus = false) => {
+    if (restoreFocus && scoped2) panel.node.focus({ preventScroll: true });
+    setPanel(null);
+  };
   useDismiss(panel !== null, close, [tools, pop]);
   const open = (kind, event) => {
     if (panel?.kind === kind) {
-      close();
+      close(true);
       return;
     }
     setPanel({ kind, node: event.currentTarget });
   };
+  (0, import_react43.useLayoutEffect)(() => {
+    if (scoped2) pop.current?.querySelector('[role="menuitem"]')?.focus({ preventScroll: true });
+  }, [scoped2, panel]);
+  const onMenuKeyDown = scoped2 ? (event) => {
+    if (!["Tab", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Tab") {
+      close(true);
+      return;
+    }
+    const items = [...event.currentTarget.querySelectorAll('[role="menuitem"]')];
+    const index = items.indexOf(event.target);
+    const delta = event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 1;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (index + delta + items.length) % items.length;
+    items[next]?.focus();
+  } : void 0;
   const place = (0, import_react43.useMemo)(() => {
     if (!panel) return null;
     const rect = panel.node.getBoundingClientRect();
@@ -52137,7 +52159,7 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
     setTimeout(() => URL.revokeObjectURL(url), 1e3);
   };
   const item = (label, Icon, run2) => (0, import_react43.createElement)("button", { key: label, type: "button", role: "menuitem", onClick: () => {
-    close();
+    close(true);
     run2();
   } }, (0, import_react43.createElement)(Icon), label);
   return (0, import_react43.createElement)(
@@ -52148,18 +52170,18 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
     (0, import_react43.createElement)("button", { type: "button", className: "bt-tool", "aria-label": t("More message actions"), title: t("More"), "aria-haspopup": "menu", "aria-expanded": panel?.kind === "more", onClick: (event) => open("more", event) }, copied ? (0, import_react43.createElement)(CheckIcon) : (0, import_react43.createElement)(DotsIcon)),
     panel?.kind === "react" ? (0, import_react_dom8.createPortal)((0, import_react43.createElement)(
       "div",
-      { ref: pop, className: "bt-react-strip", role: "menu", "aria-label": t("Reactions"), style: place },
+      { ref: pop, className: "bt-react-strip", role: "menu", "aria-label": t("Reactions"), style: place, onKeyDown: onMenuKeyDown },
       REACTIONS.map((emoji) => (0, import_react43.createElement)("button", { key: emoji, type: "button", role: "menuitem", "aria-label": emoji, onClick: () => {
-        close();
+        close(true);
         react(emoji);
       } }, emoji))
-    ), messagePopupRoot(panel.node)) : null,
+    ), popupRoot) : null,
     panel?.kind === "more" ? (0, import_react_dom8.createPortal)((0, import_react43.createElement)(
       "div",
-      { ref: pop, className: "bt-menu", role: "menu", "aria-label": t("Message actions"), style: place },
+      { ref: pop, className: "bt-menu", role: "menu", "aria-label": t("Message actions"), style: place, onKeyDown: onMenuKeyDown },
       item(t("Copy"), CopyIcon, copy2),
       item(t("Download"), DownloadIcon, download3)
-    ), messagePopupRoot(panel.node)) : null
+    ), popupRoot) : null
   );
 }
 var MAX_THINKING_TIMES = 500;
