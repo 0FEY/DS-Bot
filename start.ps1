@@ -61,8 +61,16 @@ function Ensure-MediumIntegrity {
     # Windows then starts electron.exe at Low Integrity (failing user32.dll delay-load with
     # ERROR_DLL_INIT_FAILED) and blocks sandboxed renderer/GPU processes from loading sibling
     # DLLs such as ffmpeg.dll with ERROR_ACCESS_DENIED (exit -2147483645 / 0x80000003).
-    & $icacls.Source $Path /setintegritylevel 'Medium' /T /Q 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+    # Windows PowerShell 5.1 wraps native stderr merged into the success stream
+    # as a terminating ErrorRecord when $ErrorActionPreference is Stop, so keep
+    # this local and swallow every stream instead of aborting on icacls noise.
+    $local:ErrorActionPreference = 'Continue'
+    try {
+        & $icacls.Source $Path /setintegritylevel 'Medium' /T /Q *> $null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Could not set Medium integrity level on $Path; Electron may fail to start under Low Mandatory Level."
+        }
+    } catch {
         Write-Warning "Could not set Medium integrity level on $Path; Electron may fail to start under Low Mandatory Level."
     }
 }
@@ -92,7 +100,18 @@ try {
 
     $electronDist = Join-Path $appDir 'node_modules/electron/dist'
     $electron = Join-Path $electronDist 'electron.exe'
-    if (-not (Test-Path -LiteralPath $electron)) {
+    $electronPathTxt = Join-Path $appDir 'node_modules/electron/path.txt'
+    $electronVersionFile = Join-Path $electronDist 'version'
+    $electronPkg = Join-Path $appDir 'node_modules/electron/package.json'
+    $electronVersionOk = $false
+    if ((Test-Path -LiteralPath $electron) -and (Test-Path -LiteralPath $electronPathTxt) -and (Test-Path -LiteralPath $electronVersionFile) -and (Test-Path -LiteralPath $electronPkg)) {
+        $wanted = (Get-Content -LiteralPath $electronPkg -Raw | ConvertFrom-Json).version
+        $have = (Get-Content -LiteralPath $electronVersionFile -Raw).Trim() -replace '^v', ''
+        $electronVersionOk = ($wanted -and $have -eq $wanted)
+    }
+    if (-not $electronVersionOk) {
+        if (Test-Path -LiteralPath $electronDist) { Remove-Item -LiteralPath $electronDist -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $electronPathTxt) { Remove-Item -LiteralPath $electronPathTxt -Force -ErrorAction SilentlyContinue }
         Write-Host 'Downloading the Electron runtime...'
         & $node (Join-Path $appDir 'node_modules/electron/install.js')
         if ($LASTEXITCODE -ne 0) { throw 'Electron download failed.' }
