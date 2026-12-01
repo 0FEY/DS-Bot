@@ -15,7 +15,8 @@ import { ANCHOR_LINE_MAX, HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_SCAN_PAGES, H
 import { formatOwnChatBrief, isReplacementToolResult } from './context-pack.js'
 import { excerpt, textOf } from './text.js'
 
-const INDEX_VERSION = 6
+const INDEX_VERSION = 7
+const ARCHIVE_LOOKUP_TOOL = 'read_own_chat'
 const TOOL_OUTPUT_RECALL_MAX = 16_000
 const TOOL_SNIPPET_MAX = 240
 const TOOL_ARGS_MAX = 400
@@ -197,6 +198,9 @@ export function toolTermQuery(terms, sessions, { limit = OWN_CHAT_SEARCH, bounds
     where.push("LOWER(name) LIKE ? ESCAPE '\\'")
     args.push(likeOf(toolFilter))
   }
+  if (toolFilter !== ARCHIVE_LOOKUP_TOOL) {
+    where.push(`name != '${ARCHIVE_LOOKUP_TOOL}'`)
+  }
   const fileFilter = String(file ?? '').replaceAll('\0', '').trim().replace(/\\/g, '/').toLowerCase()
   if (fileFilter !== '') {
     const pattern = likeOf(fileFilter)
@@ -343,9 +347,10 @@ export function install(rt) {
         db.exec('BEGIN IMMEDIATE')
         try {
           const currentVersion = db.prepare('PRAGMA user_version').get().user_version
-          if (currentVersion === 5) {
-            // In-place upgrade from v5 -> v6: preserve existing `messages`, `lines`, and `marks`
-            // without wiping indexed message history; rebuild only the tool index tables.
+          if (currentVersion === 5 || currentVersion === 6) {
+            // In-place upgrade from v5/v6 -> v7: preserve existing `messages`, `lines`, and `marks`
+            // without wiping indexed message history; rebuild only the tool index tables so
+            // programmatic tool dispatches and archive-lookup exclusions backfill cleanly.
             db.exec(`
               CREATE INDEX IF NOT EXISTS messages_session_time ON messages (session, time DESC);
               DROP TABLE IF EXISTS tool_lines;
@@ -424,11 +429,11 @@ export function install(rt) {
         after: db.prepare('SELECT text, session, seq, time, who FROM messages WHERE session = ? AND seq > ? ORDER BY seq LIMIT ?'),
         afterBounded: db.prepare('SELECT text, session, seq, time, who FROM messages WHERE session = ? AND seq > ? AND seq <= ? ORDER BY seq LIMIT ?'),
         exact: db.prepare('SELECT text, session, seq, time, who FROM messages WHERE session = ? AND seq = ? LIMIT 1'),
-        toolsBefore: db.prepare('SELECT call_id, session, seq, time, name, ok, args, files, text FROM tool_outputs WHERE session = ? AND seq < ? ORDER BY seq DESC LIMIT ?'),
-        toolsAfter: db.prepare('SELECT call_id, session, seq, time, name, ok, args, files, text FROM tool_outputs WHERE session = ? AND seq > ? ORDER BY seq LIMIT ?'),
-        toolsAfterBounded: db.prepare('SELECT call_id, session, seq, time, name, ok, args, files, text FROM tool_outputs WHERE session = ? AND seq > ? AND seq <= ? ORDER BY seq LIMIT ?'),
+        toolsBefore: db.prepare(`SELECT call_id, session, seq, time, name, ok, args, files, text FROM tool_outputs WHERE session = ? AND seq < ? AND name != '${ARCHIVE_LOOKUP_TOOL}' ORDER BY seq DESC LIMIT ?`),
+        toolsAfter: db.prepare(`SELECT call_id, session, seq, time, name, ok, args, files, text FROM tool_outputs WHERE session = ? AND seq > ? AND name != '${ARCHIVE_LOOKUP_TOOL}' ORDER BY seq LIMIT ?`),
+        toolsAfterBounded: db.prepare(`SELECT call_id, session, seq, time, name, ok, args, files, text FROM tool_outputs WHERE session = ? AND seq > ? AND seq <= ? AND name != '${ARCHIVE_LOOKUP_TOOL}' ORDER BY seq LIMIT ?`),
         countMessages: db.prepare('SELECT count(*) AS n FROM messages WHERE session = ? AND seq <= ?'),
-        countTools: db.prepare('SELECT count(*) AS total, SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS errors FROM tool_outputs WHERE session = ? AND seq <= ?'),
+        countTools: db.prepare(`SELECT count(*) AS total, SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS errors FROM tool_outputs WHERE session = ? AND seq <= ? AND name != '${ARCHIVE_LOOKUP_TOOL}'`),
       }
     } catch (error) {
       db.close()
@@ -448,26 +453,85 @@ export function install(rt) {
   }, 'ds-bot: chat index')
 
   const redactText = text => (typeof rt.redactSecrets === 'function' ? rt.redactSecrets(String(text ?? '')) : String(text ?? ''))
+  const stringifyPayload = (value) => {
+    if (typeof value === 'string') return value
+    try { return JSON.stringify(value) ?? '' } catch { return String(value ?? '') }
+  }
 
-  function indexToolEvent(index, sessionId, event, callMeta) {
-    if ((event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') && typeof event.data?.callId === 'string' && typeof event.data?.name === 'string') {
+  // Unified decoder for direct (`tool/call` + `tool/result`) and programmatic `run_code`
+  // (`tool/ptc-dispatch-start` + `tool/ptc-dispatch`, keyed by `subCallId`) tool events.
+  function decodeToolStart(event) {
+    if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') {
+      const callId = event.type === 'tool/ptc-dispatch-start'
+        ? (event.data?.subCallId ?? event.data?.callId)
+        : event.data?.callId
+      const name = event.data?.name
+      if (typeof callId !== 'string' || callId === '' || typeof name !== 'string' || name === '') return undefined
       const meta = extractToolCallMeta(event.data.arguments, redactText)
-      const entry = { name: event.data.name, args: meta.args, files: meta.files }
-      callMeta.set(event.data.callId, entry)
-      index.upsertToolCall(sessionId, event.data.callId, entry.name, entry.args, entry.files)
-      return
+      return {
+        callId,
+        name,
+        args: meta.args,
+        // Never treat archive lookup filters (`read_own_chat({ file })`) as file operations.
+        files: name === ARCHIVE_LOOKUP_TOOL ? '' : meta.files,
+      }
     }
+    return undefined
+  }
+
+  function decodeToolEnd(event) {
     if (event.type === 'tool/result' && !isReplacementToolResult(event)) {
       const msg = event.data?.message
       const callId = msg?.toolCallId
-      if (typeof callId !== 'string' || callId === '') return
-      const meta = callMeta.get(callId) ?? index.getToolCall(sessionId, callId)
-      const name = String(meta?.name ?? msg?.toolName ?? msg?.name ?? 'tool')
-      const args = String(meta?.args ?? '')
-      const files = String(meta?.files ?? '')
-      const ok = msg?.ok === false || msg?.isError === true ? 0 : 1
-      const body = redactText(textOf(msg?.content))
-      index.insertToolOutput(callId, sessionId, event.seq, event.time ?? 0, name, ok, args, files, body)
+      if (typeof callId !== 'string' || callId === '') return undefined
+      return {
+        callId,
+        fallbackName: msg?.toolName ?? msg?.name,
+        ok: msg?.ok === false || msg?.isError === true ? 0 : 1,
+        body: redactText(textOf(msg?.content)),
+      }
+    }
+    if (event.type === 'tool/ptc-dispatch') {
+      const data = event.data
+      const callId = data?.subCallId ?? data?.callId
+      if (typeof callId !== 'string' || callId === '') return undefined
+      const fallbackName = data?.name ?? data?.toolName
+      const ok = data?.isError === true || data?.ok === false || data?.error != null ? 0 : 1
+      let rawBody = ''
+      if (data?.content != null) rawBody = typeof data.content === 'string' ? data.content : textOf(data.content)
+      if (rawBody === '' && data?.output != null) rawBody = stringifyPayload(data.output)
+      if (rawBody === '' && data?.result != null) rawBody = stringifyPayload(data.result)
+      if (rawBody === '' && data?.error != null) {
+        rawBody = typeof data.error === 'string' ? data.error : String(data.error?.message ?? stringifyPayload(data.error))
+      }
+      const fallbackMeta = data?.arguments != null ? extractToolCallMeta(data.arguments, redactText) : undefined
+      return {
+        callId,
+        fallbackName,
+        fallbackArgs: fallbackMeta?.args ?? '',
+        fallbackFiles: fallbackName === ARCHIVE_LOOKUP_TOOL ? '' : (fallbackMeta?.files ?? ''),
+        ok,
+        body: redactText(rawBody),
+      }
+    }
+    return undefined
+  }
+
+  function indexToolEvent(index, sessionId, event, callMeta) {
+    const started = decodeToolStart(event)
+    if (started !== undefined) {
+      const entry = { name: started.name, args: started.args, files: started.files }
+      callMeta.set(started.callId, entry)
+      index.upsertToolCall(sessionId, started.callId, entry.name, entry.args, entry.files)
+      return
+    }
+    const ended = decodeToolEnd(event)
+    if (ended !== undefined) {
+      const meta = callMeta.get(ended.callId) ?? index.getToolCall(sessionId, ended.callId)
+      const name = String(meta?.name ?? ended.fallbackName ?? 'tool')
+      const args = String(meta?.args || ended.fallbackArgs || '')
+      const files = name === ARCHIVE_LOOKUP_TOOL ? '' : String(meta?.files || ended.fallbackFiles || '')
+      index.insertToolOutput(ended.callId, sessionId, event.seq, event.time ?? 0, name, ended.ok, args, files, ended.body)
     }
   }
 
@@ -918,41 +982,90 @@ export function install(rt) {
     const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
     const allEntries = []
     let failed = false
-    try {
-      for await (const line of rt.partLines(part.sessionId, signal, { group, pages: HISTORY_SCAN_PAGES, throughSeq: maxSeq === Number.MAX_SAFE_INTEGER ? part.throughSeq : maxSeq })) {
-        allEntries.push({ seq: line.seq, line: `[${parts.length > 1 ? `part ${part.number} ` : ''}#${line.seq} · ${rt.clock(line.time)}] ${excerpt(line.text, '', OWN_CHAT_LINE_MAX)}` })
+    const knownThroughSeq = maxSeq === Number.MAX_SAFE_INTEGER ? part.throughSeq : maxSeq
+    let scanThroughSeq = knownThroughSeq
+    let realCursor
+    // Never pass an unverified user-supplied `beforeSeq` directly as DSH `throughSeq`
+    // (DSH rejects `throughSeq > observation.cursor` with gateway/bad-request). Pin the
+    // real tail cursor first, then clamp `beforeSeq` to `<= realCursor`.
+    if (Number.isInteger(beforeSeq)) {
+      if (beforeSeq <= 0) {
+        let hasLater = false
+        try {
+          const probe = await ctx.sessionController.page({
+            address: { kind: 'session', sessionId: part.sessionId },
+            ...(knownThroughSeq === undefined ? {} : { throughSeq: knownThroughSeq }),
+            maxMessages: 1,
+          }, signal)
+          hasLater = probe.records.length > 0 || probe.hasMore === true
+        } catch (error) {
+          if (error?.code !== 'session/not-found' && error?.code !== 'SESSION_QUERY_SESSION_NOT_FOUND') {
+            failed = true
+            rt.warn('ds-bot: probing %s without index failed: %s', part.sessionId, error)
+          }
+        }
+        return { part, lines: [], firstSeq: undefined, lastSeq: undefined, hasEarlier: false, hasLater, capped: false, failed }
       }
-    } catch (error) {
-      failed = true
-      rt.warn('ds-bot: browsing %s without index failed: %s', part.sessionId, error)
+      try {
+        const probe = await ctx.sessionController.page({
+          address: { kind: 'session', sessionId: part.sessionId },
+          ...(knownThroughSeq === undefined ? {} : { throughSeq: knownThroughSeq }),
+          maxMessages: 1,
+        }, signal)
+        const probed = Number.isInteger(probe.cursor) ? probe.cursor : probe.records.at(-1)?.event?.seq
+        if (Number.isInteger(probed)) {
+          realCursor = knownThroughSeq === undefined ? probed : Math.min(knownThroughSeq, probed)
+          scanThroughSeq = Math.min(realCursor, beforeSeq)
+        }
+      } catch (error) {
+        if (error?.code === 'session/not-found' || error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
+          return { part, lines: [], firstSeq: undefined, lastSeq: undefined, hasEarlier: false, hasLater: false, capped: false, failed: false }
+        }
+        failed = true
+        rt.warn('ds-bot: probing %s without index failed: %s', part.sessionId, error)
+      }
+    }
+    const msgRead = {}
+    const toolRead = {}
+    if (!failed) {
+      try {
+        for await (const line of rt.partLines(part.sessionId, signal, { group, pages: HISTORY_SCAN_PAGES, read: msgRead, throughSeq: scanThroughSeq })) {
+          allEntries.push({ seq: line.seq, line: `[${parts.length > 1 ? `part ${part.number} ` : ''}#${line.seq} · ${rt.clock(line.time)}] ${excerpt(line.text, '', OWN_CHAT_LINE_MAX)}` })
+        }
+      } catch (error) {
+        failed = true
+        rt.warn('ds-bot: browsing %s without index failed: %s', part.sessionId, error)
+      }
     }
     if (includeTools && !failed) {
       const events = []
       try {
-        for await (const event of eventsBackwards(part.sessionId, signal, HISTORY_SCAN_PAGES, undefined, maxSeq === Number.MAX_SAFE_INTEGER ? part.throughSeq : maxSeq)) {
+        for await (const event of eventsBackwards(part.sessionId, signal, HISTORY_SCAN_PAGES, toolRead, scanThroughSeq)) {
           events.push(event)
         }
         events.reverse()
         const callMeta = new Map()
         for (const event of events) {
-          if ((event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') && typeof event.data?.callId === 'string' && typeof event.data?.name === 'string') {
-            const meta = extractToolCallMeta(event.data.arguments, redactText)
-            callMeta.set(event.data.callId, { name: event.data.name, args: meta.args })
-          } else if (event.type === 'tool/result' && !isReplacementToolResult(event)) {
-            const msg = event.data?.message
-            const callId = msg?.toolCallId
-            if (typeof callId !== 'string' || callId === '') continue
-            const meta = callMeta.get(callId)
+          const started = decodeToolStart(event)
+          if (started !== undefined) {
+            callMeta.set(started.callId, { name: started.name, args: started.args })
+            continue
+          }
+          const ended = decodeToolEnd(event)
+          if (ended !== undefined) {
+            const meta = callMeta.get(ended.callId)
+            const name = String(meta?.name ?? ended.fallbackName ?? 'tool')
+            if (name === ARCHIVE_LOOKUP_TOOL) continue
             allEntries.push({
               seq: event.seq,
               line: toolLine(parts, {
-                call_id: callId,
+                call_id: ended.callId,
                 session: part.sessionId,
                 seq: event.seq,
                 time: event.time ?? 0,
-                name: String(meta?.name ?? msg?.toolName ?? msg?.name ?? 'tool'),
-                args: String(meta?.args ?? ''),
-                ok: msg?.ok === false || msg?.isError === true ? 0 : 1,
+                name,
+                args: String(meta?.args || ended.fallbackArgs || ''),
+                ok: ended.ok,
               }, [], { inline: true }),
             })
           }
@@ -969,12 +1082,15 @@ export function install(rt) {
     const page = Number.isInteger(afterSeq) ? inRange.slice(0, limit) : inRange.slice(-limit)
     const firstSeq = page[0]?.seq
     const lastSeq = page.at(-1)?.seq
-    const hasEarlier = firstSeq !== undefined
+    const capped = (msgRead.capped === true && msgRead.complete !== true)
+      || (includeTools && toolRead.capped === true && toolRead.complete !== true)
+    const hasEarlier = capped || (firstSeq !== undefined
       ? allEntries.some(item => item.seq < firstSeq)
-      : allEntries.some(item => Number.isInteger(afterSeq) && item.seq <= afterSeq)
+      : allEntries.some(item => Number.isInteger(afterSeq) && item.seq <= afterSeq))
+    const clippedBelowTail = Number.isInteger(beforeSeq) && realCursor !== undefined && beforeSeq < realCursor
     const hasLater = lastSeq !== undefined
-      ? allEntries.some(item => item.seq > lastSeq && item.seq <= maxSeq)
-      : allEntries.some(item => Number.isInteger(beforeSeq) && item.seq >= beforeSeq && item.seq <= maxSeq)
+      ? (allEntries.some(item => item.seq > lastSeq && item.seq <= maxSeq) || clippedBelowTail)
+      : (allEntries.some(item => Number.isInteger(beforeSeq) && item.seq >= beforeSeq && item.seq <= maxSeq) || clippedBelowTail)
     return {
       part,
       lines: page.map(item => item.line),
@@ -982,6 +1098,7 @@ export function install(rt) {
       lastSeq,
       hasEarlier,
       hasLater,
+      capped,
       failed,
     }
   }
@@ -1055,7 +1172,7 @@ export function install(rt) {
     const { index, parts, failedParts } = await indexedParts(botId, askingId, { roomId, taskId, includeTools: true, partNumber })
     if (index === null || disposed || index !== chatIndex) {
       const scanned = await scanToolCalls(botId, { query, tool, file, onlyErrors, partNumber, askingId, limit: cappedLimit, roomId, taskId })
-      return { lines: scanned.lines, every: true, failedParts: [...new Set([...failedParts, ...scanned.failedParts])] }
+      return { lines: scanned.lines, every: scanned.every, failedParts: [...new Set([...failedParts, ...scanned.failedParts])] }
     }
     if (parts.length === 0) return { lines: [], every: true, failedParts }
     const scopedParts = Number.isInteger(partNumber) ? parts.filter(part => part.number === partNumber) : parts
@@ -1112,12 +1229,14 @@ export function install(rt) {
   async function scanToolCalls(botId, { query = '', tool = '', file = '', onlyErrors = false, partNumber, askingId, limit = OWN_CHAT_SEARCH, roomId, taskId } = {}) {
     const parts = resolveParts(botId, askingId, { roomId, taskId })
     const scoped = Number.isInteger(partNumber) ? parts.filter(part => part.number === partNumber) : parts
-    const terms = cleanTerms(String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean))
+    const terms = cleanTerms([...new Set(String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean))]).slice(0, SEARCH_TERMS_MAX)
     const toolNeedle = String(tool ?? '').replaceAll('\0', '').trim().toLowerCase()
     const fileNeedle = String(file ?? '').replaceAll('\0', '').trim().replace(/\\/g, '/').toLowerCase()
+    const allowArchiveTool = toolNeedle === ARCHIVE_LOOKUP_TOOL
     const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
-    const rows = []
+    const candidates = []
     const failedParts = []
+    const sessions = scoped.map(part => part.sessionId)
     for (const part of [...scoped].reverse()) {
       const events = []
       try {
@@ -1131,36 +1250,71 @@ export function install(rt) {
       }
       events.reverse()
       const callMeta = new Map()
-      const partRows = []
       for (const event of events) {
-        if ((event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') && typeof event.data?.callId === 'string' && typeof event.data?.name === 'string') {
-          const meta = extractToolCallMeta(event.data.arguments, redactText)
-          callMeta.set(event.data.callId, { name: event.data.name, args: meta.args, files: meta.files })
-        } else if (event.type === 'tool/result' && !isReplacementToolResult(event)) {
-          const msg = event.data?.message
-          const callId = msg?.toolCallId
-          if (typeof callId !== 'string' || callId === '') continue
-          const meta = callMeta.get(callId)
-          const name = String(meta?.name ?? msg?.toolName ?? msg?.name ?? 'tool')
-          const args = String(meta?.args ?? '')
-          const files = String(meta?.files ?? '')
-          const ok = msg?.ok === false || msg?.isError === true ? 0 : 1
-          const text = redactText(textOf(msg?.content))
-          if (onlyErrors && ok !== 0) continue
+        const started = decodeToolStart(event)
+        if (started !== undefined) {
+          callMeta.set(started.callId, { name: started.name, args: started.args, files: started.files })
+          continue
+        }
+        const ended = decodeToolEnd(event)
+        if (ended !== undefined) {
+          const meta = callMeta.get(ended.callId)
+          const name = String(meta?.name ?? ended.fallbackName ?? 'tool')
+          if (!allowArchiveTool && name === ARCHIVE_LOOKUP_TOOL) continue
+          const args = String(meta?.args || ended.fallbackArgs || '')
+          const files = name === ARCHIVE_LOOKUP_TOOL ? '' : String(meta?.files || ended.fallbackFiles || '')
+          if (onlyErrors && ended.ok !== 0) continue
           if (toolNeedle !== '' && !name.toLowerCase().includes(toolNeedle)) continue
           if (fileNeedle !== '' && !files.replace(/\\/g, '/').toLowerCase().includes(fileNeedle) && !args.replace(/\\/g, '/').toLowerCase().includes(fileNeedle)) continue
+          const text = ended.body
           const haystack = `${name}\n${args}\n${files}\n${text}`.toLowerCase()
-          if (terms.length > 0 && !terms.every(term => haystack.includes(term))) continue
-          partRows.push({ call_id: callId, session: part.sessionId, seq: event.seq, time: event.time ?? 0, name, ok, args, files, text })
+          candidates.push({ call_id: ended.callId, session: part.sessionId, seq: event.seq, time: event.time ?? 0, name, ok: ended.ok, args, files, text, haystack })
         }
       }
-      for (const row of partRows.reverse()) {
-        rows.push(row)
-        if (rows.length >= limit) break
-      }
-      if (rows.length >= limit) break
     }
-    return { lines: rows.reverse().map(row => toolLine(parts, row, terms)), failedParts }
+    const byTime = (a, b) => (a.time - b.time) || (sessions.indexOf(a.session) - sessions.indexOf(b.session)) || (a.seq - b.seq)
+    const byNewest = (a, b) => (b.time - a.time) || (sessions.indexOf(b.session) - sessions.indexOf(a.session)) || (b.seq - a.seq)
+    const rankPartial = (wanted) => {
+      const scored = []
+      for (const row of candidates) {
+        let count = 0
+        for (const term of wanted) {
+          if (row.haystack.includes(term)) count += 1
+        }
+        if (count > 0) scored.push({ row, count })
+      }
+      return scored.sort((a, b) => (b.count - a.count) || byNewest(a.row, b.row)).slice(0, limit).map(hit => hit.row)
+    }
+    let rows
+    let every = true
+    let highlightTerms = terms
+    if (terms.length === 0) {
+      rows = [...candidates].sort(byNewest).slice(0, limit)
+    } else {
+      rows = candidates.filter(row => terms.every(term => row.haystack.includes(term))).sort(byNewest).slice(0, limit)
+      if (rows.length === 0 && terms.length > 1) {
+        every = false
+        rows = rankPartial(terms)
+      }
+      if (rows.length === 0) {
+        const subTerms = []
+        const seen = new Set()
+        for (const term of terms) {
+          for (const piece of cjkSubTerms(term)) {
+            if (seen.has(piece) || subTerms.length >= SEARCH_TERMS_MAX) continue
+            seen.add(piece)
+            subTerms.push(piece)
+          }
+        }
+        if (subTerms.length > 0 && (terms.length > 1 || subTerms.length > 1)) {
+          every = false
+          highlightTerms = subTerms
+          rows = rankPartial(subTerms)
+        }
+      }
+    }
+    const highlight = [...highlightTerms, ...(fileNeedle ? [fileNeedle] : [])]
+    return { lines: rows.sort(byTime).map(row => toolLine(parts, row, highlight)), every, failedParts }
   }
 
   // The latest messages across all parts, oldest first.
@@ -1371,16 +1525,18 @@ export function install(rt) {
       let matchedArgs = ''
       try {
         for await (const event of eventsBackwards(part.sessionId, signal, HISTORY_SCAN_PAGES, undefined, part.throughSeq)) {
-          if (matchedResult === undefined
-            && event.type === 'tool/result'
-            && !isReplacementToolResult(event)
-            && event.data?.message?.toolCallId === id
-            && (pinnedSeq === undefined || event.seq === pinnedSeq)) {
-            matchedResult = event
-          } else if (matchedResult !== undefined && (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') && event.data?.callId === id) {
-            matchedName = event.data?.name
-            matchedArgs = extractToolCallMeta(event.data?.arguments, redactText).args
-            break
+          if (matchedResult === undefined) {
+            const ended = decodeToolEnd(event)
+            if (ended !== undefined && ended.callId === id && (pinnedSeq === undefined || event.seq === pinnedSeq)) {
+              matchedResult = { event, ended }
+            }
+          } else {
+            const started = decodeToolStart(event)
+            if (started !== undefined && started.callId === id) {
+              matchedName = started.name
+              matchedArgs = started.args
+              break
+            }
           }
         }
       } catch (error) {
@@ -1389,17 +1545,16 @@ export function install(rt) {
         continue
       }
       if (matchedResult !== undefined) {
-        const msg = matchedResult.data?.message
         return {
           ...formatHit(parts, {
             call_id: id,
             session: part.sessionId,
-            seq: matchedResult.seq,
-            time: matchedResult.time ?? 0,
-            name: String(matchedName ?? msg?.toolName ?? msg?.name ?? 'tool'),
-            args: matchedArgs,
-            ok: msg?.ok === false || msg?.isError === true ? 0 : 1,
-            text: redactText(textOf(msg?.content)),
+            seq: matchedResult.event.seq,
+            time: matchedResult.event.time ?? 0,
+            name: String(matchedName ?? matchedResult.ended.fallbackName ?? 'tool'),
+            args: matchedArgs || matchedResult.ended.fallbackArgs || '',
+            ok: matchedResult.ended.ok,
+            text: matchedResult.ended.body,
           }),
           failedParts: mergedFailedParts,
         }
