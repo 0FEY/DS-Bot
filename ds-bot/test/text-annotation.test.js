@@ -112,7 +112,7 @@ test('composer insertion keeps the annotation outside the host quote', () => {
     insertText: (text, span) => { inserted.push(['text', text, span]); return true },
   }
   assert.equal(insertAnnotation(actions, 'A quote', ' Note'), true)
-  assert.deepEqual(inserted, [['quote', 'A quote'], ['text', '\n\nNote', { draftRev: 3 }]])
+  assert.deepEqual(inserted, [['quote', 'A quote'], ['text', '\n\nNote\n\n', { draftRev: 3 }]])
   inserted.length = 0
   assert.equal(insertAnnotation(actions, 'A quote', ' \n'), true)
   assert.deepEqual(inserted, [['quote', 'A quote']])
@@ -122,7 +122,25 @@ test('composer insertion keeps the annotation outside the host quote', () => {
   assert.deepEqual(inserted, [])
 })
 
-test('a failed note insertion keeps the annotation open for retry', () => {
+test('the note does not run into existing text after the host composer caret', () => {
+  let draft = 'BeforeAfter'
+  let caret = 'Before'.length
+  const insertText = (content, at) => {
+    draft = draft.slice(0, at.start) + content + draft.slice(at.end)
+    caret = at.start + content.length
+    return true
+  }
+  const captureInsertion = () => ({ start: caret, end: caret, draftRev: 1 })
+  const actions = {
+    insertQuote: text => insertText(`\n\n${quoteMarkdown(text)}`, captureInsertion()),
+    insertText,
+    captureInsertion,
+  }
+  assert.equal(insertAnnotation(actions, 'Excerpt', 'Note'), true)
+  assert.equal(draft, 'Before\n\n> Excerpt\n\nNote\n\nAfter')
+})
+
+test('an unsuccessful host note insertion returns false', () => {
   const actions = { insertQuote: () => true, captureInsertion: () => ({}), insertText: () => false }
   assert.equal(insertAnnotation(actions, 'A quote', 'Note'), false)
 })
@@ -179,7 +197,7 @@ test('adding from a Bot selection sends quote and annotation to the current comp
   assert.equal(event.stopped, 1)
   assert.equal(findAll(app.render(), 'section')[0].props['data-leaving'], true)
   await settle(t)
-  assert.deepEqual(app.inserted, [['quote', 'The selected text'], ['text', '\n\nExplain this', { draftRev: 2 }]])
+  assert.deepEqual(app.inserted, [['quote', 'The selected text'], ['text', '\n\nExplain this\n\n', { draftRev: 2 }]])
   assert.deepEqual(app.sent, [])
   assert.deepEqual(app.calls, { clear: 0, dismiss: 1 }, 'Add must not clear the composer caret')
 })

@@ -12,7 +12,7 @@ export function insertAnnotation(inputActions, text, annotation) {
   const note = annotation.trim()
   if (typeof inputActions.insertAnnotation === 'function') return inputActions.insertAnnotation(text, note)
   if (!inputActions.insertQuote(text)) return false
-  return note === '' || inputActions.insertText(`\n\n${note}`, inputActions.captureInsertion())
+  return note === '' || inputActions.insertText(`\n\n${note}\n\n`, inputActions.captureInsertion())
 }
 
 // The host's quote interaction owns admission. This renderer keeps the host's

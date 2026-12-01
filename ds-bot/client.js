@@ -83673,7 +83673,9 @@ function insertAnnotation(inputActions, text, annotation) {
   if (!inputActions.insertQuote(text)) return false;
   return note === "" || inputActions.insertText(`
 
-${note}`, inputActions.captureInsertion());
+${note}
+
+`, inputActions.captureInsertion());
 }
 function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inputActions, useSession, useRoster, actions, t: hostT }) {
   const enabled = useSession((state) => !state.removed && (state.subagent === null || state.subagent.address.mode === "continuable" && state.subagent.parentAvailable === true));
