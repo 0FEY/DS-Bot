@@ -137,7 +137,11 @@ export function install(rt) {
   // Models come from DSH, not state.json, so a provider added on the Models pages of Settings
   // changes the view without a new revision.
   const modelsKey = () => `${rt.cachedCatalog().map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${rt.cachedDefault() ?? ''}`
-  const publicCards = cards => Object.fromEntries(Object.entries(cards ?? {}).map(([sessionId, { imOrigin, ...card }]) => [sessionId, card]))
+  const publicCards = (cards, decorate) => Object.fromEntries(Object.entries(cards ?? {}).map(([sessionId, raw]) => {
+    const { imOrigin: _imOrigin, ...card } = raw
+    const extra = decorate?.(sessionId, raw)
+    return [sessionId, extra === undefined ? card : { ...card, ...extra }]
+  }))
 
   // Secondary (read-only) windows read coordination.sqlite directly in readonly mode
   // (WAL on Unix/macOS; DELETE journal mode on Windows) without taking write locks or scheduling.
@@ -341,7 +345,10 @@ export function install(rt) {
     // Deleted private Bots whose folder, memory and chats stay closed to the others.
     privateArchives: rt.archivesView(),
     exchangeTurns: state.exchangeTurns,
-    questions: publicCards(state.questions),
+    questions: publicCards(state.questions, (sessionId, card) => {
+      const imWithheld = rt.questionImWithheld?.(sessionId, card)
+      return imWithheld === undefined ? undefined : { imWithheld }
+    }),
     views: publicCards(state.views),
     closedCards: state.closedCards ?? {},
     // Aside answers of each Bot's current part, newest first. Not part of the
