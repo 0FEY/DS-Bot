@@ -56832,11 +56832,13 @@ function renderSidebarEntry(entry, rowProps, markedUnread, onDragStart) {
 var entrySessionIds = (entry) => entry.kind === "bot" ? [currentPart(entry.item)] : entry.kind === "room" ? [entry.item.sessionId ?? entry.item.id] : entry.item.sessions ?? [];
 function pileFaces(bots, roster, parsedStatuses) {
   const running = new Map(parsedStatuses.map(([id, run2]) => [id, run2 === 1]));
+  const face = (bot, rank, line) => ({ bot, rank, title: [bot.name, line].filter(Boolean).join(" · ") });
   return bots.map((bot) => {
     const w = waitsOf(roster, { botId: bot.id });
-    if (w.any) return { bot, rank: 0, title: [bot.name, waitLineOf(w.blocking ?? w.deferred)].join(" · ") };
-    if (running.get(currentPart(bot))) return { bot, rank: 1, title: [bot.name, t("Working")].join(" · ") };
-    return { bot, rank: 2, title: bot.name };
+    if (w.blocking) return face(bot, 0, waitLineOf(w.blocking));
+    if (w.any) return face(bot, 1, waitLineOf(w.deferred));
+    if (running.get(currentPart(bot))) return face(bot, 2, t("Working"));
+    return face(bot, 3);
   }).sort((a, b2) => a.rank - b2.rank).slice(0, 3);
 }
 function SectionBlock({ section, entries: entries2, rowProps, markedUnread, renaming, dropTarget, onDragStart, onDragOverSec, onDropSec }) {

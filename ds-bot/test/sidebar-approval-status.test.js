@@ -485,6 +485,25 @@ test('a collapsed section pile shows Bots that need the user first, then working
   assert.equal(pile.props['aria-hidden'], true)
 })
 
+test('a collapsed section pile puts a Bot stopped on the user before Bots with only deferred cards', () => {
+  const bots = ['Ana', 'Ben', 'Cy', 'Dee'].map((name, index) => ({ id: name.toLowerCase(), name, sectionId: 'sec-1', createdAt: 4 - index }))
+  const tree = renderSidebar({
+    bots,
+    sections: [{ id: 'sec-1', name: 'Ops', collapsed: true }],
+    rosterExtra: waiting(
+      ['learning', 'p1', { botId: 'ana' }],
+      ['learning', 'p2', { botId: 'ben' }],
+      ['learning', 'p3', { botId: 'cy' }],
+      ['question', 'q1', { botId: 'dee', sessionId: 'dee' }],
+    ),
+  })
+  const [pile] = walk(tree, node => classes(node).includes('bt-sec-pile'))
+  const faces = walk(pile, node => classes(node).includes('bt-sec-pile-item'))
+  assert.deepEqual(faces.map(face => face.props.key), ['dee', 'ana', 'ben'])
+  assert.equal(faces[0].props.title, 'Dee · Waiting for your answer')
+  assert.equal(faces[1].props.title, 'Ana · Waiting for your approval')
+})
+
 test('a background task approval does not mask a foreground question, and still shows approval when idle', () => {
   const ops = {
     id: 'ops', name: 'Ops', createdAt: 1,
