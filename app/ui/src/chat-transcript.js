@@ -79,6 +79,7 @@ export function adaptRoomItem(item) {
       name: item.name,
       color: item.color,
       text: item.text,
+      ...(item.mentionRefs === undefined ? {} : { mentionRefs: item.mentionRefs }),
       time: item.time,
       ...(Number.isFinite(item.duration) ? { duration: item.duration } : {}),
       ...(item.changes ? { changes: item.changes } : {}),
@@ -86,7 +87,11 @@ export function adaptRoomItem(item) {
         && (item.claims.inProgress === true || (Array.isArray(item.claims.missingFiles) && item.claims.missingFiles.length > 0))
         ? { claims: item.claims } : {}),
       ...(Array.isArray(item.files) && item.files.length > 0 ? { presented: item.files } : {}),
-      ...(item.whole?.file ? { file: item.whole.file, length: item.whole.length } : {}),
+      ...(item.whole?.file ? {
+        file: item.whole.file,
+        length: item.whole.length,
+        ...(item.whole.mentionRefs === undefined ? {} : { wholePostMentionRefs: item.whole.mentionRefs }),
+      } : {}),
     }
   }
   if (item.kind === 'event') {
@@ -512,13 +517,34 @@ export const Transcript = memo(function Transcript({
     onWritingChange?.(dmWriting)
   }, [dmWriting, onWritingChange])
 
-  // While a DM reply streams text through `api/bot/session`, mark it live so the activity row yields.
-  const dmWritingText = !isRoom && writingBlocks(dmChat.log).some(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '')
+  // While a DM reply streams text through `api/bot/session`, mark it live with its
+  // cumulative text length so `ActivityIndicator` yields immediately and recovers
+  // cleanly when streaming resumes after a subagent wait pause.
+  const dmWritingBlocks = isRoom ? [] : writingBlocks(dmChat.log)
+  let dmWritingTextLen = 0
+  for (const block of dmWritingBlocks) {
+    if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
+      dmWritingTextLen += block.text.length
+    }
+  }
+  const dmWritingText = dmWritingTextLen > 0
+  const dmLiveReplyRef = useRef({ active: false, sessionId: null, actions: null })
   useEffect(() => {
-    if (isRoom || !activeSessionId || typeof actions.noteLive !== 'function') return undefined
-    actions.noteLive(activeSessionId, 'session-reply', dmWritingText ? { text: true } : null)
-    return () => actions.noteLive(activeSessionId, 'session-reply', null)
-  }, [isRoom, activeSessionId, dmWritingText, actions])
+    const prev = dmLiveReplyRef.current
+    const nextActive = !isRoom && Boolean(activeSessionId) && typeof actions.noteLive === 'function' && dmWritingText
+    if (prev.active && (!nextActive || prev.sessionId !== activeSessionId || prev.actions !== actions)) {
+      prev.actions?.noteLive?.(prev.sessionId, 'session-reply', null)
+    }
+    if (nextActive) {
+      actions.noteLive(activeSessionId, 'session-reply', { text: true, len: dmWritingTextLen })
+    }
+    dmLiveReplyRef.current = { active: nextActive, sessionId: activeSessionId, actions }
+  }, [isRoom, activeSessionId, dmWritingText, dmWritingTextLen, actions])
+  useEffect(() => () => {
+    const prev = dmLiveReplyRef.current
+    if (prev.active) prev.actions?.noteLive?.(prev.sessionId, 'session-reply', null)
+    dmLiveReplyRef.current = { active: false, sessionId: null, actions: null }
+  }, [])
 
   const question = roster.questions?.[activeSessionId] ?? roster.questions?.[sessionId]
   const running = sessionRunning || dmWriting
@@ -737,9 +763,11 @@ export const Transcript = memo(function Transcript({
     () => (Array.isArray(roster?.bots) ? mentionableBots(roster, activeSessionId) : []),
     [roster, activeSessionId],
   )
-  const renderRoomUserText = useCallback(({ text, fullText, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
+  const renderRoomUserText = useCallback(({ text, fullText, time, mentionRefs, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
     text,
     fullText,
+    time,
+    mentionRefs,
     bots: roomMentionBots,
     revealedSecrets,
     onToggleSecret,
