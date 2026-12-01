@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { build } from 'esbuild'
+import { chromium } from 'playwright-core'
+
+const { outputFiles } = await build({
+  stdin: {
+    resolveDir: fileURLToPath(new URL('../..', import.meta.url)),
+    contents: `
+      import { createElement as h, useState } from 'react'
+      import { createRoot } from 'react-dom/client'
+      import { ImPage, IM_CSS } from './src/client/im-page.js'
+      import { MODEL_CSS } from './src/client/model-menu.js'
+      import { SHELL_CSS, botOwnCss } from './src/client/styles.js'
+
+      function Fixture({ size, edit }) {
+        const bots = Array.from({ length: size }, (_, i) => ({ id: String(i + 1), name: 'Bot ' + String(i + 1).padStart(2, '0') }))
+        const [connections, setConnections] = useState(edit ? [{
+          id: 'example', platform: 'telegram', botId: '1', enabled: true,
+          account: { name: 'Demo Telegram' }, paired: [], requests: [],
+          chats: { sample: { kind: 'group', title: 'Example channel', target: null } },
+        }] : [])
+        const update = patch => setConnections(([conn]) => [{ ...conn, ...patch(conn) }])
+        const actions = {
+          imUpdate: async (_id, patch) => update(() => patch),
+          imChat: async (_id, { chatKey, target }) => update(conn => ({
+            chats: { ...conn.chats, [chatKey]: { ...conn.chats[chatKey], target } },
+          })),
+        }
+        return h(ImPage, { roster: {
+          bots, rooms: [{ id: 'ops', name: 'Ops Room' }], im: { platforms: ['telegram'], connections },
+        }, actions })
+      }
+
+      const style = document.createElement('style')
+      style.textContent = botOwnCss(SHELL_CSS) + MODEL_CSS + IM_CSS + '*{animation:none!important;transition:none!important}'
+      document.head.append(style)
+      const root = document.getElementById('root')
+      createRoot(root).render(h(Fixture, { size: Number(root.dataset.size), edit: root.hasAttribute('data-edit') }))
+    `,
+  },
+  bundle: true, format: 'iife', platform: 'browser', write: false, logLevel: 'silent',
+})
+
+test('the IM target picker scrolls and searches without losing selection or keyboard access', async (t) => {
+  const executablePath = process.env.BROWSER_EXECUTABLE_PATH
+  const browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) })
+  t.after(() => browser.close())
+  const openSettings = async ({ size = 40, edit = false } = {}) => {
+    const page = await browser.newPage({ viewport: { width: 886, height: 550 }, reducedMotion: 'reduce' })
+    page.setDefaultTimeout(3000)
+    await page.setContent(`<div id="root" data-size="${size}" ${edit ? 'data-edit' : ''}></div>`)
+    await page.addScriptTag({ content: outputFiles[0].text })
+    await page.getByRole('button', { name: edit ? /Demo Telegram/ : 'Telegram' }).click()
+    return page
+  }
+
+  await t.test('choose the last Bot in the Telegram setup list with the mouse', async () => {
+    const page = await openSettings()
+    try {
+      const trigger = page.getByRole('button', { name: 'Talks to' })
+      await trigger.click()
+      const menu = page.getByRole('menu', { name: 'Talks to' })
+      await menu.waitFor()
+      const last = menu.getByRole('menuitemradio', { name: 'Bot 40' })
+      assert.equal(await last.evaluate(node => node.getBoundingClientRect().top > innerHeight), true)
+      const box = await menu.boundingBox()
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height - 24)
+      await page.mouse.wheel(0, 5000)
+      await page.waitForFunction(node => {
+        const item = node.getBoundingClientRect()
+        const popup = node.closest('[role="menu"]').getBoundingClientRect()
+        return item.top >= popup.top && item.bottom <= popup.bottom
+      }, await last.elementHandle(), { timeout: 1500 })
+      await last.click()
+      assert.equal((await trigger.innerText()).trim(), 'Bot 40')
+    } finally { await page.close() }
+  })
+
+  await t.test('search and choose targets from connection and group bindings', async () => {
+    const page = await openSettings({ edit: true })
+    try {
+      const trigger = page.getByRole('button', { name: 'Talks to' })
+      await trigger.click()
+      const menu = page.getByRole('menu', { name: 'Talks to' })
+      const search = menu.getByRole('searchbox')
+      await search.fill('nobody')
+      await menu.getByRole('status').filter({ hasText: 'No matches' }).waitFor()
+      await search.fill(' BOT 40 ')
+      assert.equal(await menu.getByRole('menuitemradio').count(), 1)
+      await search.press('ArrowDown')
+      const choice = menu.getByRole('menuitemradio', { name: 'Bot 40' })
+      assert.equal(await choice.evaluate(node => node === document.activeElement), true)
+      await choice.press('Enter')
+      await menu.waitFor({ state: 'hidden' })
+      assert.equal((await trigger.innerText()).trim(), 'Bot 40')
+      await trigger.click()
+      assert.equal(await search.inputValue(), '')
+      assert.equal(await menu.getByRole('menuitemradio', { name: 'Bot 40' }).getAttribute('aria-checked'), 'true')
+      await search.press('Escape')
+      await menu.waitFor({ state: 'hidden' })
+      assert.equal(await trigger.evaluate(node => node === document.activeElement), true)
+
+      const binding = page.getByRole('button', { name: 'Bound to' })
+      await binding.click()
+      const targets = page.getByRole('menu', { name: 'Bound to' })
+      const filter = targets.getByRole('searchbox')
+      await filter.fill('ops')
+      assert.deepEqual(await targets.getByRole('menuitemradio').allTextContents(), ['Ops Room'])
+      await targets.getByRole('menuitemradio', { name: 'Ops Room' }).click()
+      await targets.waitFor({ state: 'hidden' })
+      assert.equal((await binding.innerText()).trim(), 'Ops Room')
+      await binding.click()
+      await targets.getByRole('menuitemradio', { name: 'Not bound' }).click()
+      assert.equal((await binding.innerText()).trim(), 'Not bound')
+    } finally { await page.close() }
+  })
+
+  await t.test('a single Bot stays selectable and an empty list has a status', async () => {
+    for (const size of [1, 0]) {
+      const page = await openSettings({ size })
+      try {
+        await page.getByRole('button', { name: 'Talks to' }).click()
+        const menu = page.getByRole('menu', { name: 'Talks to' })
+        await menu.waitFor()
+        assert.equal(await menu.getByRole('searchbox').count(), 0)
+        if (size === 1) await menu.getByRole('menuitemradio', { name: 'Bot 01' }).click()
+        else await menu.getByRole('status').filter({ hasText: 'No matches' }).waitFor()
+      } finally { await page.close() }
+    }
+  })
+})
