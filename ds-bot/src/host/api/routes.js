@@ -336,7 +336,7 @@ function normalizeMemoryEntries(view, wantedScope) {
 }
 
 export function createApiRoutes(rt, { auth, runs, sseClients }) {
-  const { ctx, state } = rt
+  const { state } = rt
   const uploadsDir = join(rt.home, 'api-uploads')
   const uploads = new Map() // uploadId -> { id, path, name, mime, size, tokenId, createdAt }
   const pendingUploads = new Map() // uploadId -> { tokenId, size }
@@ -496,26 +496,8 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
           block: { type: 'image', mediaType: staged.mime, data: bytes.toString('base64') },
         })
       } else {
-        const attachmentSvc = ctx.get?.('attachments')
-        if (attachmentSvc?.saveFile) {
-          if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
-          const saved = await attachmentSvc.saveFile({ data: new Uint8Array(bytes), name: staged.name })
-          if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
-          await auth?.reloadTokensAsync?.()
-          assertPrincipalCurrent(principal)
-          resolved.push({
-            id: uploadId,
-            name: staged.name,
-            block: { type: 'file', attachment: saved },
-          })
-        } else {
-          // Fallback: inline text note for small plain-text files when host has no attachment store.
-          resolved.push({
-            id: uploadId,
-            name: staged.name,
-            block: { type: 'text', text: `[Attached file: ${staged.name} (${staged.size} bytes)]` },
-          })
-        }
+        // The upload needs a receipt belonging to the Session selected for delivery.
+        resolved.push({ id: uploadId, name: staged.name, file: { name: staged.name, bytes } })
       }
     }
     return resolved
@@ -674,6 +656,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         title: body.title,
         attachments,
         idempotencyKey,
+        signal,
       })
       const waitSec = Number(body.wait ?? body.waitSeconds ?? 0)
       if (!replayed && waitSec > 0) {

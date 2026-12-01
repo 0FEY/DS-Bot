@@ -1768,7 +1768,7 @@ export function install(rt) {
     return undefined
   }
 
-  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, mode = 'queue', ownerComposer = false }) {
+  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, mode = 'queue', ownerComposer = false, checkFileDispatch }) {
     const callerSupplied = providedRequestId !== undefined
     const requestId = providedRequestId ?? randomUUID()
     const past = rt.pastOwners.get(ref)
@@ -1803,11 +1803,12 @@ export function install(rt) {
     }
     let blocks = content
     if (Array.isArray(files) && files.length > 0) {
+      if (checkFileDispatch !== undefined) await checkFileDispatch()
       const uploads = ctx.get?.('fileUploads')
       if (typeof uploads?.uploadStream !== 'function') {
         throw Object.assign(new Error('File uploads are not available on this host'), { code: 'bot/refused' })
       }
-      const uploaded = []
+      blocks = Array.isArray(content) ? [...content] : []
       for (const file of files) {
         const bytes = file.bytes
         const receipt = await uploads.uploadStream({
@@ -1816,9 +1817,8 @@ export function install(rt) {
           data: (async function* () { yield bytes })(),
           signal: AbortSignal.timeout(30_000),
         })
-        uploaded.push({ type: 'file', receiptId: receipt.receiptId })
+        blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: receipt.receiptId })
       }
-      blocks = [...(Array.isArray(content) ? content : []), ...uploaded]
     }
     await rt.ensureCapabilities(sessionId)
     const promptMode = !handoffFallback && mode === 'steer' ? 'steer' : 'queue'
@@ -1832,6 +1832,7 @@ export function install(rt) {
     let accepted = false
     try {
       const sendPrompt = async (modeToUse) => {
+        if (checkFileDispatch !== undefined) await checkFileDispatch()
         try {
           await ctx.sessionController.prompt({
             requestId,

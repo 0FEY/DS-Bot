@@ -9,7 +9,7 @@ import { RelayTransport, RpcClient, SecureTransport, deviceIdFor, generateKeyPai
 import { startRelayServer } from '../../link/server/server.ts'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 
-function createHarness(initialState, { onPrompt } = {}) {
+function createHarness(initialState, { onPrompt, onUpload } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-extapi-'))
   const workDir = join(home, 'work')
   const state = initialState ?? {
@@ -32,6 +32,7 @@ function createHarness(initialState, { onPrompt } = {}) {
   const sessions = new Map()
   const agents = new Map()
   const prompted = []
+  const uploads = new Map()
   let seqCounter = 10
 
   const ensureSession = (sid) => {
@@ -124,6 +125,17 @@ function createHarness(initialState, { onPrompt } = {}) {
     services: {
       attachments,
       agents,
+      fileUploads: {
+        async uploadStream({ sessionId, name, data }) {
+          const chunks = []
+          for await (const chunk of data) chunks.push(chunk)
+          const receiptId = `test-receipt-${uploads.size + 1}`
+          const file = { sessionId, name, bytes: Buffer.concat(chunks) }
+          await onUpload?.(file)
+          uploads.set(receiptId, file)
+          return { receiptId }
+        },
+      },
     },
   })
   ctx.workspaceRegistry = { get: () => undefined, list: () => [] }
@@ -138,6 +150,13 @@ function createHarness(initialState, { onPrompt } = {}) {
       return { records: s.events.map(event => ({ event })), hasMore: false }
     },
     prompt: async ({ requestId, sessionId, content }) => {
+      for (const block of content ?? []) {
+        if (block.type === 'file' && uploads.get(block.receiptId)?.sessionId !== sessionId) {
+          throw Object.assign(new Error('File was not uploaded for this session.'), {
+            status: 400, code: 'session/attachment-invalid', details: { reason: 'FILE_NOT_STAGED' },
+          })
+        }
+      }
       prompted.push({ requestId, sessionId, content })
       const text = (content ?? []).filter(b => b.type === 'text').map(b => b.text).join('\n')
       emitSessionEvent(sessionId, { type: 'turn/start', seq: ++seqCounter, time: Date.now(), data: { turn: 1 } })
@@ -176,7 +195,7 @@ function createHarness(initialState, { onPrompt } = {}) {
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   }
 
-  return { home, ctx, rt, prompted, emitSessionEvent, emitStream, triggerApproval, agents, ensureSession, stop }
+  return { home, ctx, rt, prompted, uploads, emitSessionEvent, emitStream, triggerApproval, agents, ensureSession, stop }
 }
 
 test('REST avatar mutations return validation errors as 400 and retain internal failures as 500', async t => {
@@ -363,6 +382,11 @@ test('full REST + SSE + Idempotency + Upload + Memory + Events + MCP + OpenAI co
     body: JSON.stringify({ text: 'Read attached', attachments: [{ uploadId: uploaded.uploadId }], wait: 5 }),
   })
   assert.equal(attachSend.status, 200)
+  const received = h.prompted.at(-1)
+  const file = received.content.find(block => block.type === 'file')
+  assert.deepEqual(h.uploads.get(file.receiptId), {
+    sessionId: received.sessionId, name: 'note.txt', bytes: Buffer.from('hello file'),
+  })
 
   // 5. External event ingest + deduplication + dryRun
   const evRes1 = await fetch(`${view.baseUrl}/v1/events`, {
@@ -503,6 +527,92 @@ test('full REST + SSE + Idempotency + Upload + Memory + Events + MCP + OpenAI co
     body: JSON.stringify({ name: 'SecretBot', private: true }),
   })
   assert.equal(privCreate.status, 400)
+})
+
+test('API chat attachments use the receiving Session after a foreground handoff', async (t) => {
+  const h = createHarness(undefined, { onPrompt: async () => {} })
+  t.after(h.stop)
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Attachment sender', scopes: ['message'], targetScope: 'all_public',
+  })
+  const request = (path, body, headers) => fetch(`${view.baseUrl}/v1/${path}`, {
+    method: 'POST', body, headers: { Authorization: `Bearer ${token}`, ...headers },
+  })
+  const stage = async (name, data) => {
+    const response = await request('uploads', data, { 'Content-Type': 'application/octet-stream', 'X-Filename': name })
+    assert.equal(response.status, 201)
+    return (await response.json()).uploadId
+  }
+  const original = h.rt.chatOf('b1')
+  const replacement = 'replacement-foreground-part'
+  h.rt.mustIsolateHiddenWork = (bot, sessionId) => bot.id === 'b1' && sessionId === original
+  h.rt.handoffForeground = async () => replacement
+  const document = Buffer.from('Synthetic document')
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+RKjUAAAAASUVORK5CYII=', 'base64')
+  const supplemental = Buffer.from('Second document')
+  const ids = [await stage('note.txt', document), await stage('image.png', png), await stage('appendix.txt', supplemental)]
+  const send = () => request('bots/b1/messages', JSON.stringify({ text: 'Read these files', mode: 'chat', attachments: ids }), { 'Content-Type': 'application/json' })
+  const sent = await send()
+  assert.equal(sent.status, 202)
+  const prompt = h.prompted.at(-1)
+  assert.equal(prompt.sessionId, replacement)
+  assert.deepEqual(prompt.content.map(block => block.type), ['text', 'file', 'image', 'file'])
+  const [, first, image, last] = prompt.content
+  assert.deepEqual(image, { type: 'image', mediaType: 'image/png', data: png.toString('base64') })
+  assert.deepEqual([...h.uploads.entries()], [
+    [first.receiptId, { sessionId: replacement, name: 'note.txt', bytes: document }],
+    [last.receiptId, { sessionId: replacement, name: 'appendix.txt', bytes: supplemental }],
+  ])
+
+  const get = h.ctx.get
+  h.ctx.get = name => name === 'fileUploads' ? undefined : get(name)
+  const unavailable = await send()
+  assert.equal(unavailable.status, 403)
+  const { error } = await unavailable.json()
+  assert.equal(error.code, 'bot/refused')
+  assert.match(error.message, /File uploads are not available on this host/)
+  assert.equal(h.prompted.length, 1)
+})
+
+test('API file staging rechecks token authorization before dispatch', async (t) => {
+  const started = Promise.withResolvers()
+  const complete = Promise.withResolvers()
+  const h = createHarness(undefined, { onUpload: async () => { started.resolve(); await complete.promise } })
+  t.after(h.stop)
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token, meta } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Attachment sender', scopes: ['message'], targetScope: 'all_public',
+  })
+  const { token: foreign } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Another sender', scopes: ['message'], targetScope: 'all_public',
+  })
+  const staged = await fetch(`${view.baseUrl}/v1/uploads`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'X-Filename': 'note.txt' }, body: 'Synthetic document',
+  })
+  assert.equal(staged.status, 201)
+  const { uploadId } = await staged.json()
+  const send = sender => fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    method: 'POST', headers: { Authorization: `Bearer ${sender}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'chat', attachments: [uploadId] }),
+  })
+  const denied = await send(foreign)
+  assert.equal(denied.status, 400)
+  assert.equal((await denied.json()).error.code, 'api/invalid-attachment')
+  assert.equal(h.uploads.size, 0)
+
+  const sending = send(token)
+  const entered = await Promise.race([started.promise.then(() => true), sending.then(() => false)])
+  assert.equal(entered, true, 'the receiving Session must stage the attachment before prompting')
+  try {
+    await h.rt.apiEndpoint('api-token-revoke', { keyId: meta.keyId })
+  } finally {
+    complete.resolve()
+  }
+  const response = await sending
+  assert.equal(response.status, 401)
+  assert.equal((await response.json()).error.code, 'api/unauthorized')
+  assert.equal(h.prompted.length, 0)
 })
 
 test('waiting_human loop: approval scope enforcement, question response, and secret refusal', async (t) => {
@@ -945,13 +1055,24 @@ test('group chat multi-member batch settlement collects ordered replies', async 
     scopes: ['read', 'message'],
     targetScope: 'all_public',
   })
+  const groupFile = 'Synthetic group document'
+  const upload = await fetch(`${view.baseUrl}/v1/uploads`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'X-Filename': 'group.txt' }, body: groupFile,
+  })
+  assert.equal(upload.status, 201)
+  const { uploadId } = await upload.json()
 
   const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text: 'Analyze Q3', mentions: ['b2'], wait: 5 }),
+    body: JSON.stringify({ text: 'Analyze Q3', mentions: ['b2'], attachments: [uploadId], wait: 5 }),
   })
   assert.equal(res.status, 200)
+  const prompt = h.prompted.at(-1)
+  const attachment = prompt.content.find(block => block.type === 'file')
+  assert.deepEqual(h.uploads.get(attachment.receiptId), {
+    sessionId: prompt.sessionId, name: 'group.txt', bytes: Buffer.from(groupFile),
+  })
   const run = await res.json()
   assert.equal(run.status, 'completed')
   assert.equal(run.output.messages.length, 2)

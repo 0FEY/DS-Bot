@@ -667,6 +667,7 @@ export function createRunCoordinator(rt, auth) {
     const { run } = tracker
     if (isTerminal(run.status)) return
     pendingGroupLaunches.delete(tracker)
+    if (tracker.tryLaunch) tracker.tryLaunch = null
     if (typeof text === 'string' && text.trim() !== '' && run.output.text.trim() === '') {
       run.output.text = text.trim()
     }
@@ -1422,7 +1423,29 @@ export function createRunCoordinator(rt, auth) {
     tryPendingGroupLaunches()
   })
 
-  async function startBotRun({ principal, bot, text, mode = 'chat', title, attachments = [], idempotencyKey }) {
+  function sendChatPrompt(record, principal, text, attachments, signal) {
+    const content = text === '' ? [] : [{ type: 'text', text }]
+    const files = []
+    for (const attachment of attachments) {
+      if (attachment.file !== undefined) files.push({ ...attachment.file, contentIndex: content.length + files.length })
+      else content.push(attachment.block)
+    }
+    const checkFileDispatch = async () => {
+      await auth?.reloadTokensAsync?.()
+      if (signal?.aborted) throw Object.assign(new Error('Client closed request'), { status: 499, code: 'api/client-closed' })
+      assertRunAuthorized(record, principal)
+      if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
+    }
+    return rt.sendUser({
+      sessionId: record.target.id,
+      content,
+      requestId: record.requestId,
+      idempotencyKey: record.requestId,
+      ...(files.length > 0 ? { files, checkFileDispatch } : {}),
+    })
+  }
+
+  async function startBotRun({ principal, bot, text, mode = 'chat', title, attachments = [], idempotencyKey, signal }) {
     if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
     const cleanMode = mode === 'task' ? 'task' : 'chat'
     const cleanText = String(text ?? '').trim()
@@ -1515,11 +1538,7 @@ export function createRunCoordinator(rt, auth) {
         tracker.sessions.add(started.sessionId)
         emitRunEvent(tracker, 'run.started', { sessionId: started.sessionId, partId: started.sessionId, taskId: started.id })
       } else {
-        const content = [
-          ...(cleanText !== '' ? [{ type: 'text', text: cleanText }] : []),
-          ...attachments.map(att => att.block),
-        ]
-        await rt.sendUser({ sessionId: bot.id, content, requestId, idempotencyKey: requestId })
+        await sendChatPrompt(record, principal, cleanText, attachments, signal)
         const afterSid = rt.chatOf(bot.id)
         if (afterSid && record.status === 'queued') {
           record.sessionId = afterSid
@@ -1639,16 +1658,13 @@ export function createRunCoordinator(rt, auth) {
       }
       launching = true
       pendingGroupLaunches.delete(tracker)
+      tracker.tryLaunch = null
       try {
         tracker.dispatched = true
         tracker.lastRoomSeq = Number(room.seq ?? 0)
         syncRoomFeedTap()
         rt.clearImOrigin?.(currentRoomSid)
-        const content = [
-          ...(cleanText !== '' ? [{ type: 'text', text: cleanText }] : []),
-          ...attachments.map(att => att.block),
-        ]
-        await rt.sendUser({ sessionId: room.id, content, requestId, idempotencyKey: requestId })
+        await sendChatPrompt(record, principal, cleanText, attachments)
         syncWorkMeta(record)
         if (idemRecord.key !== undefined) inflightIdem.delete(idemRecord.key)
       } catch (error) {
@@ -1743,7 +1759,7 @@ export function createRunCoordinator(rt, auth) {
     return list.slice(0, cap).map(toPublicView)
   }
 
-  function assertWaitAuthorized(record, principal) {
+  function assertRunAuthorized(record, principal) {
     if (!principal) return
     const tokenErr = principal.currentError?.()
     if (tokenErr) {
@@ -1769,7 +1785,7 @@ export function createRunCoordinator(rt, auth) {
     const record = loadRunRecord(runId)
     if (record === undefined) return null
     if (principal) await auth?.reloadTokensAsync?.()
-    assertWaitAuthorized(record, principal)
+    assertRunAuthorized(record, principal)
     if (signal?.aborted) {
       throw Object.assign(new Error('Client closed request'), { status: 499, code: 'api/client-closed' })
     }
@@ -1806,7 +1822,7 @@ export function createRunCoordinator(rt, auth) {
         settled = true
         cleanup()
         try {
-          assertWaitAuthorized(record, principal)
+          assertRunAuthorized(record, principal)
         } catch (error) {
           reject(error)
           return
@@ -1818,7 +1834,7 @@ export function createRunCoordinator(rt, auth) {
       }
       const checkAuth = () => {
         try {
-          assertWaitAuthorized(record, principal)
+          assertRunAuthorized(record, principal)
         } catch (error) {
           fail(error)
         }
@@ -1852,7 +1868,7 @@ export function createRunCoordinator(rt, auth) {
     })
     if (principal) {
       await auth?.reloadTokensAsync?.()
-      assertWaitAuthorized(record, principal)
+      assertRunAuthorized(record, principal)
     }
     return snapshot
   }
