@@ -1521,6 +1521,32 @@ test('markdown-image expands home links but limits default artifacts to the Anti
   for (const path of ['~/extra/plot.png', '~\\extra/plot.png']) {
     assert.equal((await call('markdown-image', { sessionId: rt.chatOf(writer.id), path })).value?.bytes, bytes.toString('base64'))
   }
+  // Local desktop calls allow Antigravity artifacts for the Antigravity author (while remote phone stays forbidden in phone.test.js).
+  assert.equal((await call('markdown-image', { sessionId: chatId, path: `~/${cli}` })).value?.bytes, bytes.toString('base64'))
+  assert.equal((await call('markdown-image', { sessionId: rt.chatOf(writer.id), path: join(home, cli) })).error?.code, 'bot/forbidden')
+})
+
+test('markdown-image matches percent-encoded group image paths against attributed replies', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const { writer, room } = await team(call)
+  const extra = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-space-')))
+  t.after(() => rmSync(extra, { recursive: true, force: true }))
+  const spacedDir = join(extra, 'DS Bot')
+  mkdirSync(spacedDir, { recursive: true })
+  const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  const plot = join(spacedDir, 'plot 1.png')
+  writeFileSync(plot, bytes)
+  rt.state.bots[writer.id].extraDirs = [extra]
+  const sessionId = rt.sessionOfRoom(rt.state.rooms[room.id])
+  history[sessionId] = [
+    relayCall(1, 'round'),
+    relayResult(2, 'round', [{ botId: writer.id, text: `![Chart](<${plot}>)` }]),
+  ]
+  const encoded = plot.replace(/ /g, '%20')
+  const res = await call('markdown-image', { sessionId, path: encoded, botId: writer.id })
+  assert.equal(res.ok, true)
+  assert.equal(res.value?.bytes, bytes.toString('base64'))
 })
 
 test('files larger than the secure message limit download through bounded chunks without a total-size cap', async t => {

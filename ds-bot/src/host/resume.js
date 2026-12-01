@@ -620,7 +620,11 @@ export function install(rt) {
           }
         }
       } catch (error) {
-        rt.warn?.('ds-bot: checking interrupted foreground turn for %s failed: %s', sessionId, error?.message ?? error)
+        if (rt.isCorruptSessionError?.(error)) {
+          await rt.noteCorruptSession?.(sessionId, error)
+        } else {
+          rt.warn?.('ds-bot: checking interrupted foreground turn for %s failed: %s', sessionId, error?.message ?? error)
+        }
       }
     }
     return recoveries
@@ -678,7 +682,9 @@ export function install(rt) {
         rt.warn?.('ds-bot: replaying undelivered legacy replies failed: %s', error?.message ?? error)
       }
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-      rt.reconcileLostWorks?.()
+      // Defer scheduler kick until post-recovery sweep completes below (`kickScheduler()`),
+      // so abandoning lost works never dispatches unrelated queued tasks mid-recovery.
+      rt.reconcileLostWorks?.({ kick: false })
 
       // Cancel orphan open `approval` waits whose in-memory approval no longer exists after
       // a host restart; otherwise their `required=1` wait would permanently deadlock the work.
@@ -757,6 +763,13 @@ export function install(rt) {
         // Group-relay-managed room_call / room_caller works are reconciled via `groups.js` (`settleRoomBatches`),
         // never requeued into raw `dsh-adapter` dispatch bypassing `group_relay`.
         if (work.kind === 'room_work' && work.originKind === 'group') continue
+        // Works already owned by an active in-process `dsh-adapter` claim are live dispatches
+        // from this process, not interrupted leftovers from a previous process.
+        if (rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
+          const liveSid = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
+          if (liveSid) liveTaskSessions.add(liveSid)
+          continue
+        }
         const sessionId = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
         if (!sessionId) {
           if (work.kind !== 'foreground') {
@@ -802,12 +815,18 @@ export function install(rt) {
           deliveryStatus = await rt.queryDeliveryStatus(sessionId, query)
         } catch (error) {
           if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-          rt.warn?.('ds-bot: delivery status check for %s failed: %s', work.workId, error?.message ?? error)
+          const corrupt = rt.isCorruptSessionError?.(error)
+            ? await rt.noteCorruptSession?.(sessionId, error)
+            : undefined
+          if (corrupt === undefined) {
+            rt.warn?.('ds-bot: delivery status check for %s failed: %s', work.workId, error?.message ?? error)
+          }
           coordDb.pauseWork(work.workId, {
             status: 'needs_verification',
-            reason: 'delivery_status_unreadable',
+            reason: corrupt !== undefined ? 'session_log_corrupt' : 'delivery_status_unreadable',
             detail: {
               sessionId,
+              ...(corrupt === undefined ? {} : { logPath: corrupt.logPath, recoveryCommand: corrupt.recoveryCommand, violations: corrupt.violationSummary }),
               query,
               code: error?.code ?? null,
               message: String(error?.message ?? error),
@@ -851,12 +870,17 @@ export function install(rt) {
           liveTaskSessions.add(sessionId)
           await rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)
         } else if (reconciled.action === 'settled' || reconciled.action === 'failed' || reconciled.action === 'stopped') {
+          if (deliveryStatus?.consumed === true || deliveryStatus?.status === 'completed') {
+            rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0, sessionId)
+          }
           if (reconciled.settled) {
             rt.emitWorkSettled?.({
               outcome: reconciled.action === 'settled' ? 'done' : reconciled.action,
               ...reconciled,
             })
           }
+        } else if (reconciled.action === 'yielded' || deliveryStatus?.consumed === true) {
+          rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0, sessionId)
         }
       }
 
