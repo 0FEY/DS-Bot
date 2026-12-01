@@ -39,7 +39,7 @@ const GREP_VALUE_FLAGS = new Set([
   '--max-columns', '--path-separator', '--sort', '--sortr',
 ])
 const RG_ONLY_VALUE_FLAGS = new Set(['-g', '-t', '-T', '-r', '-M', '-j'])
-const API_FILE_NAMES = ['api-endpoint.json', 'api-tokens.json', 'api-audit.jsonl', 'api-config.json', 'api-runs.json', 'api-uploads']
+const API_FILE_NAMES = ['api-endpoint.json', 'api-tokens.json', 'api-token-usage.json', 'api-audit.jsonl', 'api-config.json', 'api-runs.json', 'api-uploads']
 
 function referencesApiFile(text) {
   // Shell expansions and string operations can extend or trim a filename.
@@ -620,6 +620,10 @@ export function install(rt) {
     join(rt.home, 'ocr.json'),
     join(rt.home, 'secrets.json'),
     join(rt.home, 'api-tokens.json'),
+    // The lastUsedAt sidecar carries token IDs and usage timestamps, so it gets
+    // exactly the same file/search/shell protection as api-tokens.json itself
+    // (its atomic-write *.tmp variants ride the same prefix rules).
+    join(rt.home, 'api-token-usage.json'),
     join(rt.home, 'mcp.json'),
     join(rt.home, 'api-config.json'),
     join(rt.home, 'api-audit.jsonl'),
@@ -627,6 +631,7 @@ export function install(rt) {
     join(rt.home, 'api-endpoint.json'),
     join(rt.home, 'api-uploads'),
     join(rt.home, 'task-reports'),
+    join(rt.home, 'transfer-wal'),
     join(rt.home, 'memory', 'journal.jsonl'),
     join(rt.home, 'memory', 'journal.torn'),
     join(rt.home, 'memory', 'pending.json'),

@@ -4,7 +4,9 @@ const DSML_EDGE_END = /(?:\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*)+$/i
 const DSML_TAG_LINE = /\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?=\r?\n)/gi
 const DSML_TAG_INLINE = /[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*/gi
 
-export const stripLongNote = text => text.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\n/, '')
+export const stripLongNote = text => (typeof text === 'string'
+  ? text.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\n/, '')
+  : '')
 
 export const stripToolCallTags = (text) => {
   const value = String(text ?? '')

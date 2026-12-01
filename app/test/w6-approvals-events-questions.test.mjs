@@ -188,7 +188,10 @@ function mount(Component, initialProps) {
       const prev = current
       current = { slots: st.slots, index: 0 }
       try {
-        return expand(node.type(node.props), `${key}:fn`)
+        const rendered = node.type.prototype instanceof MiniComponent
+          ? new node.type(node.props).render()
+          : node.type(node.props)
+        return expand(rendered, `${key}:fn`)
       } finally {
         current = prev
       }

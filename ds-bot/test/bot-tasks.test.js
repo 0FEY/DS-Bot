@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { HANDOFF_ACK, SOURCE_KIND, TASK_FORK_MAX_EVENTS } from '../src/host/constants.js'
+import { HANDOFF_ACK, SOURCE_KIND, STEER_CUT, TASK_FORK_MAX_EVENTS } from '../src/host/constants.js'
 import { presetOf } from '../src/host/local-agents/index.js'
 import { ownChatSessions, pushThreadPart, threadCurrentOfPart } from '../src/host/threads.js'
 import { fakeContext } from './fake-ctx.js'
@@ -2190,4 +2190,203 @@ test('automatic foreground handoff recovered by journal replay clears unsaved gu
   env.ctx.emit('agent/status', { agent: firstAgent, status: 'idle' })
   await waitFor(() => env.archivedSessions.some(item => item.sid === firstSid))
   assert.deepEqual(env.archivedSessions.map(item => item.sid), [firstSid])
+})
+
+// Regression (#2231 review): settlement rewind must scan only the session's OWN events.
+// An inherited parent `turn/end` before `inheritedEventCount` is part of the forked
+// prefix: a task whose own work is nothing but a blocked noise wake must never settle
+// against it, while a real own turn end rewound past trailing noise must settle with
+// that own turn's reply.
+test('settlement rewind after guard noise never reads inherited parent turn ends', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  await env.tool('task_start').execute({ title: 'Noise rewind boundary', brief: 'Check inheritance boundary' }, execOf(env.agentMap.get('dm-a')))
+  const task = env.rt.botOf('a').tasks.at(-1)
+  const agent = env.agentMap.get(task.sessionId)
+  agent.whenIdle = async () => {}
+  const pushEvent = (type, data) => {
+    agent.session.events.push({ type, seq: agent.session.events.length + 1, data })
+  }
+
+  // The forked prefix holds a completed parent turn with its own reply; the task's own
+  // events are ONLY the blocked noise wake.
+  pushEvent('turn/start', { turn: 1 })
+  pushEvent('assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'PARENT REPLY' }] } })
+  pushEvent('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  agent.session.inheritedEventCount = agent.session.events.length
+
+  agent.status = 'idle'
+  await env.emit(task.sessionId, 'turn/start', { turn: 2 })
+  await env.emit(task.sessionId, 'turn/end', { turn: 2, reason: { kind: 'blocked' } })
+  await new Promise(r => setTimeout(r, 120))
+  assert.notEqual(task.status, 'completed', 'an inherited parent turn/end must never settle the task across a blocked wake')
+  assert.equal(env.deliveries.some(d => d.role === 'task-report' && d.taskId === task.id), false, 'no completion report may be delivered')
+
+  // Positive control: a REAL own turn end (deferred by a stranded input, then followed
+  // by trailing noise) rewinds to exactly that own turn's reply.
+  agent.inbox.nextTurn.push({ id: 'junk-1', source: { kind: 'user' }, content: [] })
+  await env.emit(task.sessionId, 'turn/start', { turn: 3 })
+  await env.emit(task.sessionId, 'assistant/message', { turn: 3, message: { role: 'assistant', content: [{ type: 'text', text: 'REAL OUTPUT line one\n\nsecond paragraph' }] } })
+  await env.emit(task.sessionId, 'turn/end', { turn: 3, reason: { kind: 'completed' } })
+  await new Promise(r => setTimeout(r, 80))
+  assert.notEqual(task.status, 'completed', 'the stranded inbox input must defer settlement past the real turn end')
+  agent.inbox.nextTurn.length = 0
+  await env.emit(task.sessionId, 'turn/start', { turn: 4 })
+  await env.emit(task.sessionId, 'turn/end', { turn: 4, reason: { kind: 'blocked' } })
+  await waitFor(() => task.status === 'completed')
+  assert.equal(task.summary, 'REAL OUTPUT line one second paragraph', 'the summary must come from the real own turn, never the noise tail')
+
+  const readBack = await env.tool('task_read').execute({ task: task.id }, execOf(env.agentMap.get('dm-a')))
+  assert.ok(readBack.includes('REAL OUTPUT line one\n\nsecond paragraph'), 'task_read must rewind past trailing noise to the full real reply')
+})
+
+// Regression (#2231 review): `rt.taskOwners` can briefly still reference the segment a
+// task switched away from. Post-idle recovery triggered by the old segment's trailing
+// noise must never wake, re-drive, or settle a task that already moved to a newer part.
+test('recovery ignores stale task segments after a part switch', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  await env.tool('task_start').execute({ title: 'Switching task', brief: 'Check stale segment guard' }, execOf(env.agentMap.get('dm-a')))
+  const task = env.rt.botOf('a').tasks.at(-1)
+  const oldSid = task.sessionId
+  const oldAgent = env.agentMap.get(oldSid)
+  oldAgent.whenIdle = async () => {}
+  let wakes = 0
+  oldAgent.wakeDriver = () => { wakes += 1 }
+
+  // The old segment's log holds a REAL completed turn with a reply (no listeners).
+  const pushEvent = (type, data) => {
+    oldAgent.session.events.push({ type, seq: oldAgent.session.events.length + 1, data })
+  }
+  pushEvent('turn/start', { turn: 1 })
+  pushEvent('assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'OLD SEGMENT OUTPUT' }] } })
+  pushEvent('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  // The task switched to a newer part; the runtime still transiently maps the old
+  // segment to the task (the next save re-indexes it away), exactly as after a live
+  // part switch.
+  const newSid = 'switched-part-1'
+  task.segments = [{ sessionId: oldSid, endedAt: Date.now() }]
+  task.sessionId = newSid
+  env.rt.taskOwners.set(newSid, { botId: 'a', taskId: task.id })
+
+  // Phase 1 — a legitimate relay stranded in the OLD segment's inbox must never wake
+  // the dead segment's driver when its trailing noise turn ends.
+  oldAgent.status = 'idle'
+  oldAgent.inbox.nextTurn.push({
+    id: 'stale-relay',
+    content: [{ type: 'text', text: 'Stranded relay on the old part' }],
+    source: { kind: 'bot', form: 'relay', role: 'task-followup', exchangeId: 'ex-stale-1' },
+  })
+  await env.emit(oldSid, 'turn/start', { turn: 2 })
+  await env.emit(oldSid, 'turn/end', { turn: 2, reason: { kind: 'blocked' } })
+  await new Promise(r => setTimeout(r, 120))
+  assert.equal(wakes, 0, "an old segment's stranded input must never wake the dead segment's driver")
+
+  // Phase 2 — with the inbox drained, the same noise must never rewind-and-settle the
+  // task that is already running on its newer part.
+  oldAgent.inbox.nextTurn.length = 0
+  await env.emit(oldSid, 'turn/start', { turn: 3 })
+  await env.emit(oldSid, 'turn/end', { turn: 3, reason: { kind: 'blocked' } })
+  await new Promise(r => setTimeout(r, 150))
+  assert.equal(wakes, 0, 'the stale segment must never be woken')
+  assert.equal(task.status, 'running', 'the switched task must stay active on its newer part')
+  assert.equal(env.deliveries.some(d => d.role === 'task-report' && d.taskId === task.id), false,
+    "an old segment's noise must never prematurely settle the switched task")
+  assert.equal(env.deliveries.some(d => d.role === 'continue' && d.taskId === task.id), false,
+    'the stale segment must never re-drive the task')
+})
+
+// Regression (#2231 review): rewinding past blocked noise onto a turn that was aborted
+// by STEER_CUT must never settle the task as stopped — the cut continuation was exactly
+// what the noise turn refused, so the drained task is re-driven instead.
+test('a steer-cut realEnd behind blocked noise re-drives the task instead of falsely stopping it', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  await env.tool('task_start').execute({ title: 'Cut continuation task', brief: 'Check steer-cut recovery' }, execOf(env.agentMap.get('dm-a')))
+  const task = env.rt.botOf('a').tasks.at(-1)
+  const agent = env.agentMap.get(task.sessionId)
+  agent.whenIdle = async () => {}
+
+  agent.status = 'idle'
+  await env.emit(task.sessionId, 'turn/start', { turn: 1 })
+  await env.emit(task.sessionId, 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'hook', reason: STEER_CUT } } })
+  await env.emit(task.sessionId, 'turn/start', { turn: 2 })
+  await env.emit(task.sessionId, 'turn/end', { turn: 2, reason: { kind: 'blocked' } })
+
+  await waitFor(() => env.deliveries.some(d => d.taskId === task.id && d.role === 'continue'), 2000)
+  assert.notEqual(task.status, 'stopped', 'a steer-cut rewind must never settle the task as stopped')
+  assert.notEqual(task.status, 'completed', 'nothing real completed, so the task must not complete either')
+  assert.equal(env.deliveries.some(d => d.role === 'task-report' && d.taskId === task.id), false, 'no false settlement report may be delivered')
+})
+
+// Regression (#2231 review): the batch order of an intercept — earlier next-step
+// steers first, then the triggering message in its slot, then queued next-turn
+// prompts — is encoded in ascending canonical `seq` values right from the first
+// journal write, so crash replay can never scramble it.
+test('intercept batches reserve canonical ascending seq values: steer trigger and queue trigger', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  const { join: joinPath } = await import('node:path')
+  const walDir = joinPath(env.home, 'transfer-wal')
+  const readWalRecords = () => existsSync(walDir)
+    ? fs.readdirSync(walDir).filter(name => name.endsWith('.json')).map(name => JSON.parse(fs.readFileSync(joinPath(walDir, name), 'utf8')))
+    : []
+  const userMsg = (id, text) => ({
+    id,
+    content: [{ type: 'text', text }],
+    source: { kind: 'user', rpcId: id },
+  })
+  const insert = (agent, message) => {
+    for (const listener of env.ctx.listeners.get('agent/inbox/inserted') ?? []) {
+      listener({ agent, message })
+    }
+  }
+  const makeRemovable = (agent) => {
+    agent.inbox.remove = (id) => {
+      for (const list of [agent.inbox.nextStep, agent.inbox.nextTurn]) {
+        const at = list.findIndex(item => item.id === id)
+        if (at !== -1) {
+          list.splice(at, 1)
+          return true
+        }
+      }
+      return false
+    }
+  }
+
+  // Hidden peer-Bot work is running on the foreground: user input must isolate.
+  env.rt.isHiddenBotWorkTurn = () => true
+  const dmA = env.agentMap.get('dm-a')
+  makeRemovable(dmA)
+  env.rt.live.set('dm-a', { turn: 1 })
+  dmA.status = 'running'
+  dmA.inbox.nextTurn.push(userMsg('rpc-batch-q1', 'First queued'))
+  dmA.inbox.nextTurn.push(userMsg('rpc-batch-q2', 'Second queued'))
+
+  // A next-step steer triggers the intercept: canonical batch is [steer, Q1, Q2].
+  const steerMsg = userMsg('rpc-batch-s', 'Steer past the queue')
+  dmA.inbox.nextStep.push(steerMsg)
+  insert(dmA, steerMsg)
+  const steerSeqOf = id => env.rt.state.pendingHandoffInputs?.find(entry => entry?.id === id)?.seq
+  assert.ok(steerSeqOf('rpc-batch-s') < steerSeqOf('rpc-batch-q1'), 'the steer must sequence ahead of the first queued prompt')
+  assert.ok(steerSeqOf('rpc-batch-q1') < steerSeqOf('rpc-batch-q2'), 'queued prompts must keep FIFO order')
+  const walByRpc = Object.fromEntries(readWalRecords().map(record => [record.id, record]))
+  assert.equal(walByRpc['rpc-batch-s']?.seq, steerSeqOf('rpc-batch-s'), 'the journal file must carry the canonical seq from its first write')
+  assert.equal(walByRpc['rpc-batch-q2']?.seq, steerSeqOf('rpc-batch-q2'), 'queued journal files must carry their canonical seq too')
+
+  // Second scenario on the other Bot: a next-turn follow-up triggers; the canonical
+  // batch is [Q1, Q2, trigger], so the trigger must sequence LAST.
+  const dmB = env.agentMap.get('dm-b')
+  makeRemovable(dmB)
+  env.rt.live.set('dm-b', { turn: 1 })
+  dmB.status = 'running'
+  dmB.inbox.nextTurn.push(userMsg('rpc-batch2-q1', 'Earlier first'))
+  dmB.inbox.nextTurn.push(userMsg('rpc-batch2-q2', 'Earlier second'))
+  const triggerMsg = userMsg('rpc-batch2-q3', 'Late arrival')
+  dmB.inbox.nextTurn.push(triggerMsg)
+  insert(dmB, triggerMsg)
+  const seqOfB = id => env.rt.state.pendingHandoffInputs?.find(entry => entry?.id === id)?.seq
+  assert.ok(seqOfB('rpc-batch2-q1') < seqOfB('rpc-batch2-q2'), 'earlier queued prompts must keep FIFO order')
+  assert.ok(seqOfB('rpc-batch2-q2') < seqOfB('rpc-batch2-q3'), 'a next-turn trigger must sequence after every earlier queued prompt')
 })

@@ -104,6 +104,28 @@ test('failed HTTP authentication returns Retry-After after ten attempts', async 
   assert.ok(Number(response.headers['retry-after']) > 0)
 })
 
+test('warm-cache parallel valid HTTP requests from loopback never trigger auth 429', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-api-burst-'))
+  const { ctx, rt } = startHost(home)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await rt.apiEndpoint('api-token-create', {
+    name: 'Burst', scopes: ['read'], targetScope: 'all_public', rateLimitPerMin: 200,
+  })
+  const headers = { Authorization: `Bearer ${token}` }
+  // Cold-cache burst: 16 concurrent valid requests immediately after token creation (no warm-up).
+  const coldResults = await Promise.all(
+    Array.from({ length: 16 }, () => fetch(`${view.baseUrl}/v1/health`, { headers }).then(r => r.status)),
+  )
+  assert.deepEqual(coldResults, Array(16).fill(200), `expected all 200 on cold burst, got ${coldResults.join(',')}`)
+  // Warm-cache burst: 16 more concurrent valid requests from 127.0.0.1 (> AUTH_FAILURE_LIMIT = 10).
+  const results = await Promise.all(
+    Array.from({ length: 16 }, () => fetch(`${view.baseUrl}/v1/health`, { headers }).then(r => r.status)),
+  )
+  assert.deepEqual(results, Array(16).fill(200), `expected all 200 on warm burst, got ${results.join(',')}`)
+})
+
 test('default off, auth rejections, query token rejection, DNS rebinding, and rate limits', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-apisec-'))
   const { ctx, rt } = startHost(home, {
@@ -164,7 +186,10 @@ test('default off, auth rejections, query token rejection, DNS rebinding, and ra
   assert.equal(limited.status, 429)
   assert.ok(Number(limited.headers.get('retry-after')) >= 1)
 
-  // Audit log stores metadata only — never token secret, request body, or reply text
+  // Audit log stores metadata only — never token secret, request body, or reply text.
+  // Audit writes are async; draining the queue through a readAudit round-trip first
+  // guarantees every preceding line is on disk before we read the file.
+  await rt.apiEndpoint('api-audit', {})
   const auditRaw = readFileSync(join(home, 'api-audit.jsonl'), 'utf8')
   assert.ok(auditRaw.includes(meta.keyId))
   assert.equal(auditRaw.includes(token), false)

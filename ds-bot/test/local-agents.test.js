@@ -32,7 +32,7 @@ const system = (id, text) => ({ id, role: 'system', content: [{ type: 'text', te
 const toolResult = (id, callId, text, isError = false) => ({ id, role: 'tool', content: [{ type: 'text', text }], toolCallId: callId, isError, source: { kind: 'tool', callId } })
 
 // An adapter wired to the fake CLIs: every engine route spawns `node fixture`.
-function makeAdapter({ records = {}, preset = 'workspace-write', review = false, acp = FIXTURES.acp, acpArgs = [], cancelAckTimeoutMs, codex = FIXTURES.codex, codexArgs = [], claude = FIXTURES.claude, claudeArgs = [], cwdFor, attachments, fs, rt, freshMemoryView, secretEnvForSession, idleCloseMs, activeToolCloseMs, toolsFor } = {}) {
+function makeAdapter({ records = {}, preset = 'workspace-write', review = false, acp = FIXTURES.acp, acpArgs = [], cancelAckTimeoutMs, codex = FIXTURES.codex, codexArgs = [], claude = FIXTURES.claude, claudeArgs = [], cwdFor, attachments, fs, rt, freshMemoryView, secretEnvForSession, idleCloseMs, activeToolCloseMs, toolsFor, setTimeout, clearTimeout } = {}) {
   const files = { acp, codex, claude }
   const spawned = []
   const adapter = new LocalAgentAdapter({
@@ -43,6 +43,8 @@ function makeAdapter({ records = {}, preset = 'workspace-write', review = false,
     secretEnvForSession,
     idleCloseMs,
     activeToolCloseMs,
+    setTimeout,
+    clearTimeout,
     customAgents: () => [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }, { id: 'fake2', name: 'Fake ACP 2', command: 'x', args: [] }],
     findExecutable: path => path,
     spawnEngine: (kind, route, spec) => {
@@ -62,6 +64,69 @@ function makeAdapter({ records = {}, preset = 'workspace-write', review = false,
   })
   adapter._spawned = spawned
   return adapter
+}
+
+// A manually stepped clock for a Session's idle watchdog (#2716): the adapter
+// takes setTimeout/clearTimeout deps for the watchdog, so a test can fire the
+// watchdog in exact steps instead of racing wall-clock timers against the CPU
+// jitter of a loaded CI runner. Only the watchdog's timers ride this clock;
+// everything else (the CLI child, IPC, the stream) stays real.
+function makeFakeClock() {
+  let now = 0
+  // A Map keeps insertion order, so timers due at the same time fire in the
+  // order they were armed — like the real event loop.
+  const pending = new Map() // handle -> {at, fn}
+  const clock = {
+    now: () => now,
+    setTimeout: (fn, ms) => {
+      const handle = {}
+      pending.set(handle, { at: now + ms, fn })
+      return handle
+    },
+    clearTimeout: (handle) => { pending.delete(handle) },
+    // Step the clock and fire every timer due up to `now + ms`.
+    advance(ms) {
+      const target = now + ms
+      for (;;) {
+        let due
+        for (const [handle, entry] of pending) {
+          if (entry.at <= target && (due === undefined || entry.at < pending.get(due).at)) due = handle
+        }
+        if (due === undefined) break
+        const entry = pending.get(due)
+        pending.delete(due)
+        now = Math.max(now, entry.at)
+        entry.fn()
+      }
+      now = target
+    },
+  }
+  return clock
+}
+
+// Delivering one injected CLI line to live.push() is a chain of promise
+// continuations in the session pump (the waiter resolves, the pump loop turns,
+// the event lands); it never needs a real timer, so flushing the microtask
+// queue a few times is a deterministic hand-off, unlike any wall-clock delay.
+async function flushPump() {
+  for (let i = 0; i < 3; i += 1) await new Promise(resolve => setImmediate(resolve))
+}
+
+// Collect the stream of a turn whose CLI goes silent inside a tool call,
+// flagging when the tool activity first reaches the stream consumer.
+function watchStall(stream) {
+  const flag = { toolStarted: false }
+  const outcome = (async () => {
+    try {
+      for await (const chunk of stream) {
+        if (chunk.type === 'reasoning-delta' && chunk.text.includes('▸ Bash')) flag.toolStarted = true
+      }
+      return {}
+    } catch (error) {
+      return { error }
+    }
+  })()
+  return { flag, outcome }
 }
 
 // Wait for the agent process behind a live session to exit.
@@ -1632,43 +1697,103 @@ test('claude stream-json: thinking, activity line, usage', async (t) => {
 
 for (const hasResult of [false, true]) {
   test(`claude watchdog: silence ${hasResult ? 'after a tool result uses the idle timeout' : 'with a pending tool uses the tool timeout'}`, async (t) => {
-    const adapter = makeAdapter({ idleCloseMs: 500, activeToolCloseMs: 3_000 })
+    const idleCloseMs = 500
+    const activeToolCloseMs = 3_000
+    const clock = makeFakeClock()
+    const adapter = makeAdapter({ idleCloseMs, activeToolCloseMs, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
     t.after(() => adapter.dispose())
     const text = hasResult ? 'stall-claude-tool after-result' : 'stall-claude-tool'
-    const stream = adapter.stream(options('s1', [user('m1', text)], { provider: 'local-claude-code' }))
-    let toolStarted
-    await assert.rejects(async () => {
-      for await (const chunk of stream) {
-        if (chunk.type === 'reasoning-delta' && chunk.text.includes('▸ Bash')) toolStarted = performance.now()
-      }
-    }, { code: 'LOCAL_AGENT_EXIT', message: /stalled/ })
-    assert.notEqual(toolStarted, undefined, 'Claude reported the tool before stalling')
-    const elapsed = performance.now() - toolStarted
-    if (hasResult) assert.ok(elapsed < 2_000, `closed ${Math.round(elapsed)} ms after tool activity`)
-    else assert.ok(elapsed >= 2_900, `closed ${Math.round(elapsed)} ms after tool activity`)
+    const { flag, outcome } = watchStall(adapter.stream(options('s1', [user('m1', text)], { provider: 'local-claude-code' })))
+    // The fixture writes the tool_use and (for after-result) the tool_result
+    // with separate writes that IPC may deliver in one chunk or two; under CPU
+    // load they split. toolRunning flips synchronously inside the engine's own
+    // onLine — never inside a pump microtask — so once it reads false the
+    // tool_result has been processed no matter how the pipe chunked the lines,
+    // and the {type:'idle'} it emitted is already queued for the pump.
+    const resultProcessed = () => {
+      if (!flag.toolStarted) return false
+      if (!hasResult) return true
+      const live = adapter.live.get('s1')
+      return live !== undefined && live.engine.toolRunning(live.engineSession) === false
+    }
+    for (let attempt = 0; !resultProcessed() && attempt < 1_500; attempt++) await delay(10)
+    assert.equal(flag.toolStarted, true, 'Claude reported the tool before stalling')
+    assert.equal(resultProcessed(), true, 'the tool result reached the engine before the clock steps')
+    await flushPump()
+    const deadline = hasResult ? idleCloseMs : activeToolCloseMs
+    clock.advance(deadline - 1)
+    assert.equal(adapter.live.has('s1'), true, 'silence just short of the deadline must not close the turn')
+    clock.advance(1)
+    const outcomeError = (await outcome).error
+    assert.equal(outcomeError?.code, 'LOCAL_AGENT_EXIT')
+    assert.match(outcomeError?.message ?? '', /stalled/)
+    assert.equal(clock.now(), deadline, 'the watchdog closed the turn at its deadline')
   })
 }
 
 test('claude watchdog: a tool result during grace restores the idle timeout', async (t) => {
   const idleCloseMs = 500
-  const adapter = makeAdapter({ idleCloseMs, activeToolCloseMs: 3_000 })
+  const activeToolCloseMs = 3_000
+  const clock = makeFakeClock()
+  const adapter = makeAdapter({ idleCloseMs, activeToolCloseMs, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
   t.after(() => adapter.dispose())
-  const stream = adapter.stream(options('s1', [user('m1', 'stall-claude-tool')], { provider: 'local-claude-code' }))
-  let toolFinished
-  await assert.rejects(async () => {
-    for await (const chunk of stream) {
-      if (chunk.type !== 'reasoning-delta' || !chunk.text.includes('▸ Bash')) continue
-      await delay(900)
-      const { engineSession } = adapter.live.get('s1')
-      engineSession.onLine(JSON.stringify({
-        type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'done' }] },
-      }))
-      toolFinished = performance.now()
-    }
-  }, { code: 'LOCAL_AGENT_EXIT', message: /stalled/ })
-  assert.notEqual(toolFinished, undefined, 'Claude reported the tool result before stalling')
-  const elapsed = performance.now() - toolFinished
-  assert.ok(elapsed >= idleCloseMs && elapsed < 2 * idleCloseMs + 250, `closed ${Math.round(elapsed)} ms after the tool result`)
+  const { flag, outcome } = watchStall(adapter.stream(options('s1', [user('m1', 'stall-claude-tool')], { provider: 'local-claude-code' })))
+  for (let attempt = 0; !flag.toolStarted && attempt < 1_500; attempt++) await delay(10)
+  assert.equal(flag.toolStarted, true, 'Claude reported the tool before stalling')
+  // A tool result arrives just as the first idle window lapses: the turn must
+  // neither close at the window nor inherit the remaining tool timeout — it
+  // closes exactly idleCloseMs after the result.
+  clock.advance(idleCloseMs)
+  assert.equal(adapter.live.has('s1'), true, 'a turn mid-grace must survive the first idle window')
+  const at = clock.now()
+  adapter.live.get('s1').engineSession.onLine(JSON.stringify({
+    type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'done' }] },
+  }))
+  await flushPump()
+  clock.advance(idleCloseMs - 1)
+  assert.equal(adapter.live.has('s1'), true, 'silence short of idleCloseMs after the tool result must not close the turn')
+  clock.advance(1)
+  const outcomeError = (await outcome).error
+  assert.equal(outcomeError?.code, 'LOCAL_AGENT_EXIT')
+  assert.match(outcomeError?.message ?? '', /stalled/)
+  assert.equal(clock.now() - at, idleCloseMs, 'the watchdog closed idleCloseMs after the tool result')
+})
+
+// The grace branch itself: the tool result is already processed when the
+// watchdog fires, but its {type:'idle'} event has not been pumped yet. The
+// watchdog must extend one idle window rather than kill the turn as stalled,
+// then the pumped idle resets it — so the close lands idleCloseMs after that
+// fire, never at the fire itself.
+test('claude watchdog: the engine still finishing a tool result at the idle deadline extends one idle window', async (t) => {
+  const idleCloseMs = 500
+  const activeToolCloseMs = 3_000
+  const clock = makeFakeClock()
+  const adapter = makeAdapter({ idleCloseMs, activeToolCloseMs, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  t.after(() => adapter.dispose())
+  const { flag, outcome } = watchStall(adapter.stream(options('s1', [user('m1', 'stall-claude-tool')], { provider: 'local-claude-code' })))
+  for (let attempt = 0; !flag.toolStarted && attempt < 1_500; attempt++) await delay(10)
+  assert.equal(flag.toolStarted, true, 'Claude reported the tool before stalling')
+  // Two idle windows lapse with the tool still open, so the watchdog is deep
+  // into the tool timeout and remembers a tool was running.
+  clock.advance(idleCloseMs * 2)
+  adapter.live.get('s1').engineSession.onLine(JSON.stringify({
+    type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'done' }] },
+  }))
+  // No await between the injection and the next fire: the pump cannot deliver
+  // the tool result's idle event first, so the fire sees a finished tool whose
+  // result it has not heard of and re-arms one idle window instead of
+  // stalling the turn.
+  clock.advance(idleCloseMs)
+  assert.equal(adapter.live.has('s1'), true, 'the grace fire must not close the turn')
+  await flushPump()
+  const rearmedAt = clock.now()
+  clock.advance(idleCloseMs - 1)
+  assert.equal(adapter.live.has('s1'), true, 'silence short of the extended window must not close the turn')
+  clock.advance(1)
+  const outcomeError = (await outcome).error
+  assert.equal(outcomeError?.code, 'LOCAL_AGENT_EXIT')
+  assert.match(outcomeError?.message ?? '', /stalled/)
+  assert.equal(clock.now() - rearmedAt, idleCloseMs, 'the extended idle window ran its full length after the grace fire')
 })
 
 test('a write to a CLI that has exited does not throw out of DS Bot', async () => {

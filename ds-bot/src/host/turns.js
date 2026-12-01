@@ -929,7 +929,7 @@ export function install(rt) {
     const fixes = ({ code, provider }) => (signedIn && SIGN_IN_CODES.has(code))
       || (ref !== undefined && KEY_CODES.has(code) && (refs?.get(provider) ?? ref) === ref)
       || (code === 'MISSING_CREDENTIAL' && provider !== undefined && keyed?.has(provider) === true)
-    const lifted = Object.values(state.bots ?? {}).filter(bot => bot.blocked !== undefined && fixes(bot.blocked))
+    const lifted = Object.values(state.bots ?? {}).filter(bot => bot.blocked != null && fixes(bot.blocked))
     if (lifted.length === 0) return
     for (const bot of lifted) delete bot.blocked
     void rt.save().catch(() => {})
@@ -1081,6 +1081,38 @@ export function install(rt) {
     list.push(source)
   })
 
+  // Forward-progress session events that prove a group member turn is still alive
+  // and should reset ROOM_REPLY_TIMEOUT_MS. Bookkeeping and retry events (`llm/retry`,
+  // `assistant/attempt`, `agent/inbox/spliced`, `turn/start`, `step/start`) must not
+  // keep resetting the timeout while a provider stream is stalled.
+  const ROOM_PROGRESS_EVENTS = new Set([
+    'assistant/message',
+    'tool/call',
+    'tool/ptc-dispatch-start',
+    'tool/ptc-dispatch',
+    'tool/result',
+    'subagent/catalog',
+    'deliverables/presented',
+  ])
+  const ROOM_STREAM_PROGRESS_TYPES = new Set([
+    'block-start',
+    'block-end',
+    'text-delta',
+    'reasoning-delta',
+    'tool-call-delta',
+  ])
+  const ROOM_STREAM_TOUCH_INTERVAL_MS = 5_000
+  const lastRoomStreamTouch = new Map()
+  ctx.on?.('agent/assistant-stream', ({ agent, frame } = {}) => {
+    const id = agent?.id
+    if (id === undefined || frame?.type !== 'chunk' || !rt.groupOwners.has(id)) return
+    if (!ROOM_STREAM_PROGRESS_TYPES.has(frame.chunk?.type)) return
+    const now = Date.now()
+    if (now - (lastRoomStreamTouch.get(id) ?? 0) < ROOM_STREAM_TOUCH_INTERVAL_MS) return
+    lastRoomStreamTouch.set(id, now)
+    rt.touchRoomTurn?.(id)
+  })
+
   ctx.on('session/event', (session, event) => {
     const id = session?.id
     if (id === undefined) return
@@ -1097,7 +1129,8 @@ export function install(rt) {
       return
     }
     const entry = liveOf(id)
-    if (rt.groupOwners.has(id)) rt.touchRoomTurn?.(id)
+    if (rt.groupOwners.has(id) && ROOM_PROGRESS_EVENTS.has(event.type)) rt.touchRoomTurn?.(id)
+    if (event.type === 'turn/end') lastRoomStreamTouch.delete(id)
     switch (event.type) {
       case 'subagent/catalog': {
         const childId = event.data?.childId
@@ -1744,11 +1777,25 @@ export function install(rt) {
           return rt.withRoomSteps?.(id, held, replyText(), { local: localRoom, info, lastTextBlock }) ?? replyText()
         }
         const name = rt.botOf(rt.selfOf(id))?.name ?? 'The other Bot'
+        // Deduplicate per-turn failure notices to the same caller when a `coordWorkId`
+        // turn and a steered legacy work fail together under one `failure.requestId`.
+        const notifiedFailureCallers = new Set()
         const answer = (source, reply) => {
           if (!expectsReply(source) || answersUser(source)) return
           if (rt.closedWorkOf?.(source.exchangeId)?.status === 'cancelled') return
           if (failure !== undefined) {
-            tellSender(id, source, `${name} could not answer your message: its model call failed (${failureLine(failure)}). Tell the user if it matters; do not retry right away.`, undefined, { failure })
+            const failureText = `${name} could not answer your message: its model call failed (${failureLine(failure)}). Tell the user if it matters; do not retry right away.`
+            const callerKey = typeof failure.requestId === 'string' && failure.requestId !== '' && typeof source.senderSessionId === 'string'
+              ? `${source.senderSessionId}\u0000${source.senderRoomId ?? ''}\u0000${source.senderPart ?? ''}`
+              : undefined
+            if (callerKey !== undefined && notifiedFailureCallers.has(callerKey)) {
+              if (typeof source.exchangeId === 'string' && source.exchangeId !== '') {
+                rt.closeWork?.(source.exchangeId, name, failureText, { failed: true, error: failure, deliverDirect: true })
+              }
+              return
+            }
+            if (callerKey !== undefined) notifiedFailureCallers.add(callerKey)
+            tellSender(id, source, failureText, undefined, { failure })
           } else if (reply !== '' || reason?.kind === 'aborted') {
             tellSender(id, source, reply !== '' ? reply : `${name} was stopped before it could answer your message.`, undefined, {
               ...(reason?.kind === 'aborted' ? { aborted: true } : { worked: workToolCount > 0 }),
@@ -1808,6 +1855,10 @@ export function install(rt) {
             isUserTurn: info === undefined,
             hadUserMessage,
           })
+          if (failure !== undefined && typeof failure.requestId === 'string' && failure.requestId !== ''
+            && info?.coordWorkId !== undefined && typeof info.senderSessionId === 'string') {
+            notifiedFailureCallers.add(`${info.senderSessionId}\u0000${info.senderRoomId ?? ''}\u0000${info.senderPart ?? ''}`)
+          }
         }
 
         const duration = since === undefined ? undefined : Date.now() - since
@@ -2061,6 +2112,7 @@ export function install(rt) {
     const entry = live.get(sessionId)
     if (entry !== undefined && entry.turn === undefined && entry.carry === undefined && entry.pending === undefined) live.delete(sessionId)
     latestTurns.delete(sessionId)
+    lastRoomStreamTouch.delete(sessionId)
     stoppedSubagentParents.delete(sessionId)
     clearRunawayGuard(sessionId)
   }
