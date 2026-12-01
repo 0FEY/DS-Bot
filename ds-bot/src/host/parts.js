@@ -2516,6 +2516,16 @@ export function install(rt) {
       : base
   }
 
+  function followupPartInput(agent, message) {
+    const restoreClaim = rt.movePartDeliveryClaim?.(message.source, agent.id)
+    try {
+      agent.followup(message)
+    } catch (error) {
+      restoreClaim?.()
+      throw error
+    }
+  }
+
   // Input for an earlier part goes on in the current one: a browser may still show the
   // old part, and a turn stopped for a switch hands on what it claimed.
   async function forward(owner, messages, target = currentOf(owner)) {
@@ -2547,7 +2557,7 @@ export function install(rt) {
       if (isSilentRelay(message)) {
         if (rt.injectSilent ? rt.injectSilent(target, copy, agent) : (agent.inject(copy), true)) flushNeeded = true
       } else if (isWakingSource(message.source)) {
-        agent.followup(copy)
+        followupPartInput(agent, copy)
         flushNeeded = true
       } else {
         agent.inject(copy)
@@ -2830,7 +2840,7 @@ export function install(rt) {
       ...(Array.isArray(meta.joined) && meta.joined.length > 0 ? { joined: meta.joined } : {}),
       ...(meta.resumeOrigin !== undefined ? { resumeOrigin: meta.resumeOrigin } : {}),
     }
-    fresh.followup(createUserMessage({
+    followupPartInput(fresh, createUserMessage({
       content: [{ type: 'text', text }],
       source: handoffSource(recoveredJob, resume, { omitOrigin: hasRuntimeLostUnread }),
     }))
@@ -3702,7 +3712,7 @@ export function install(rt) {
       const handoffSrc = handoffSource(job, handoffResume, { omitOrigin: hasRuntimeLostUnread })
       const matchesHandoff = (m) => m?.source?.handoff === true
         && (handoffSrc.exchangeId === undefined || m.source?.exchangeId === handoffSrc.exchangeId)
-      fresh.followup(createUserMessage({ content: [{ type: 'text', text }], source: handoffSrc }))
+      followupPartInput(fresh, createUserMessage({ content: [{ type: 'text', text }], source: handoffSrc }))
       const handoffConfirmed = await confirmHandoffFlushed(fresh, matchesHandoff, { justQueued: true })
       if (handoffConfirmed) {
         // Handoff package is now durably flushed to the fresh part: clear the pending flag
@@ -3840,7 +3850,24 @@ export function install(rt) {
     if (past !== undefined && !rt.isBotSession(agent.id)) {
       const target = threadTargetOf(agent.id, past)
       if (target !== undefined && target !== agent.id) {
-        await forward(past, payload.messages, target).catch(error => rt.warn('ds-bot: input for %s was not handed on: %s', agent.id, error))
+        await forward(past, payload.messages, target).catch(async error => {
+          restore(agent, payload.messages)
+          const job = switches.get(agent.id)
+          if (job !== undefined) job.kept = true
+          state.switching[agent.id] ??= { ...past }
+          scheduleHeldBackRetry()
+          if (!unloaded(error)) rt.warn('ds-bot: input for %s was not handed on: %s', agent.id, error)
+          try {
+            await ctx.sessions.flush(agent.session)
+          } catch (flushError) {
+            if (!unloaded(flushError)) rt.warn('ds-bot: flushing parked input on part %s failed: %s', agent.id, flushError)
+          }
+          try {
+            await rt.save()
+          } catch (saveError) {
+            if (!unloaded(saveError)) rt.warn('ds-bot: saving the retry for part %s failed: %s', agent.id, saveError)
+          }
+        })
       }
       return takeOverStep(agent, payload)
     }

@@ -796,6 +796,29 @@ export function install(rt) {
     return busy
   }
 
+  // Reserve the successor for the exact delivery being handed on. A refused
+  // enqueue puts ownership back; after admission even a failed flush can leave
+  // a live turn on the successor, so the claim must stay with that turn.
+  function movePartDeliveryClaim(source, target) {
+    if (source?.kind !== SOURCE_KIND || !source.coordWorkId || !source.idempotencyKey) return
+    const from = activeWorkClaims.get(source.coordWorkId)
+    if (from === undefined || from === target) return
+    const claim = activeClaims.get(from)
+    if (claim?.workId !== source.coordWorkId || claim.deliveryKey !== source.idempotencyKey) return
+    if (pruneStaleActiveClaim(target) !== undefined) {
+      throw new Error(`Cannot hand on delivery to part ${target} while it is handling another delivery`)
+    }
+    const move = (oldId, newId) => {
+      activeClaims.delete(oldId)
+      activeClaims.set(newId, claim)
+      activeWorkClaims.set(claim.workId, newId)
+    }
+    move(from, target)
+    return () => {
+      if (activeClaims.get(target) === claim) move(target, from)
+    }
+  }
+
   const watchBusySessionsForIdle = () => {
     const agentsSvc = ctx.get?.('agents')
     if (typeof agentsSvc?.get !== 'function') return
@@ -1820,6 +1843,7 @@ export function install(rt) {
     isPendingAttachWork: workId => pendingAttachWorks.has(workId),
     dispatchNote,
     moveSilentNotes,
+    movePartDeliveryClaim,
     queryDeliveryStatus,
     readSessionEvidence,
     registerPromptGate,

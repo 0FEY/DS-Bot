@@ -35,7 +35,7 @@ const INACTIVE = 'cannot get required service "sessions" in inactive context'
 
 // `fail.create`/`fail.resolve`/`fail.flush`: true fails with the inactive-context
 // error; an Error value fails with it, so an ordinary error is testable too.
-async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM } = {}) {
+async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM, onFollowup } = {}) {
   const root = reuse === undefined
     ? realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-switch-')))
     : join(reuse, '..', '..')
@@ -82,7 +82,10 @@ async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM
         ctx: { tools: { register: () => () => {} } },
         calls,
         status: 'idle',
-        followup(message) { calls.push(['followup', message]) },
+        followup(message) {
+          onFollowup?.(sessionId, message)
+          calls.push(['followup', message])
+        },
         steer(message) { calls.push(['steer', message]) },
         inject(message) { calls.push(['inject', message]) },
         send(message, target, wakeup) {
@@ -110,13 +113,18 @@ async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM
     }
     return agents.get(sessionId)
   }
+  const workspaces = new Map([['w1', { id: 'w1', path: team }]])
   Object.assign(ctx, {
     llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: {
-      get: () => undefined,
-      list: () => [{ id: 'w1', path: team }],
-      resolveByPath: async () => undefined,
-      create: async path => ({ id: 'w-new', path }),
+      get: id => workspaces.get(id),
+      list: () => [...workspaces.values()],
+      resolveByPath: async path => [...workspaces.values()].find(w => w.path === path),
+      create: async path => {
+        const workspace = { id: 'w-new', path }
+        workspaces.set(workspace.id, workspace)
+        return workspace
+      },
       archiveSession: async (sessionId, options) => { archived.push([sessionId, options]) },
     },
     sessionController: {
@@ -124,7 +132,7 @@ async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM
         if (fail.create) throw errorOf(fail.create)
         const sessionId = `s${created.length + 1}`
         created.push(options)
-        cwds.set(sessionId, options.cwd ?? team)
+        cwds.set(sessionId, options.cwd ?? ctx.workspaceRegistry.get(options.workspaceId)?.path ?? team)
         return { sessionId }
       },
       resolveAgent: async (sessionId) => {
@@ -200,6 +208,163 @@ const moveWriter = async (host, input, step = 2) => {
   host.agentOf('b').status = 'running'
   assert.equal((await host.tool('update_bot', { work_dir: host.project }, 'b')).includes('From your next step on'), true)
   assert.deepEqual(await host.preStep('b', input, step), { kind: 'reject' })
+}
+
+// The scheduler delivers an ask to Writer. If the part changes before its first
+// step, the successor can finish answering even before the switch has flushed.
+async function checkLaterResult(t, { prepare, rejectOnce = false, midTurn = false, meter } = {}) {
+  let ask
+  const host = await start({
+    services: { ...services, tokenMeter: meter },
+    onFollowup(sid, message) {
+      if (sid === 'b' || !ask || message.source.idempotencyKey !== ask.source.idempotencyKey) return
+      if (rejectOnce) throw new Error('successor refused the ask')
+      emit(sid, 'turn/start', { turn: 1 })
+      answer(sid, message)
+    },
+  })
+  t.after(host.stop)
+  const { rt, agentOf, emit } = host
+  const db = rt.coordDb
+  const { work } = db.ensureForegroundWork({ botId: 'b', sessionId: 'b' })
+  const receive = (kind, role, renderedText) => db.receiveMessage({
+    workId: work.workId, kind, wake: true, payload: { role, renderedText },
+  })
+  const end = sid => emit(sid, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const answer = (sid, message) => {
+    emit(sid, 'user/message', { content: message.content, source: message.source })
+    end(sid)
+  }
+  const old = agentOf('b')
+  if (prepare && !midTurn) await prepare(host)
+  receive('ask', 'ask_back', 'A question from Chief')
+  await rt.kickScheduler()
+  ask = old.calls.find(([, m]) => m.source?.coordWorkId === work.workId)[1]
+  emit('b', 'turn/start', { turn: 1 })
+  let current = old
+  if (prepare) {
+    if (midTurn) {
+      emit('b', 'user/message', { content: ask.content, source: ask.source })
+      await prepare(host)
+      assert.deepEqual(await host.preStep('b', [], 2), { kind: 'reject' })
+    } else {
+      assert.deepEqual(await host.preStep('b', [ask]), { kind: 'enter', messages: [] })
+    }
+    end('b')
+    if (rejectOnce) {
+      await until(() => host.warnings.some(line => line.includes('successor refused the ask')))
+      assert.deepEqual(old.inbox.nextTurn, [ask])
+      assert.equal(db.getWork(work.workId).activeDeliveryKey, ask.source.idempotencyKey)
+      rejectOnce = false
+      // Another delivery can use the successor after rejection. A retry must
+      // retain the original until that delivery has finished.
+      const successor = agentOf(rt.chatOf('b'))
+      const { work: other } = db.ensureForegroundWork({ botId: 'a', sessionId: 'a' })
+      db.receiveMessage({ workId: other.workId, kind: 'ask', wake: true, payload: {
+        renderedText: 'Another pending ask', sessionId: successor.id,
+      } })
+      await rt.kickScheduler()
+      const otherAsk = successor.calls.find(([, m]) => m.source?.coordWorkId === other.workId)[1]
+      await rt.heldBack()
+      assert.deepEqual(old.inbox.nextTurn, [ask])
+      assert.equal(successor.calls.some(([, m]) => m.source?.coordWorkId === work.workId), false)
+      emit(successor.id, 'turn/start', { turn: 1 })
+      answer(successor.id, otherAsk)
+      assert.equal(db.getWork(other.workId).status, 'idle')
+      await host.rt.heldBack()
+    }
+    await until(() => host.archived.some(([id]) => id === 'b'))
+    current = agentOf(rt.chatOf('b'))
+    assert.equal(current.calls.filter(([, m]) => m.source?.idempotencyKey === ask.source.idempotencyKey).length, 1)
+    assert.deepEqual(old.inbox.nextTurn, [])
+  } else {
+    assert.equal(await host.preStep('b', [ask]), 'next')
+    answer('b', ask)
+  }
+  receive('result', 'reply', 'The finished result')
+  await rt.kickScheduler()
+  const results = () => current.calls.filter(([, m]) => text(m).includes('The finished result'))
+  await until(() => results().length > 0)
+  assert.equal(results().length, 1)
+  assert.equal(db.getWork(work.workId).sessionId, current.id)
+}
+
+const moveWorkspace = async host => {
+  assert.deepEqual((await host.call('team-workspace', { path: host.project })).value, { team: host.project })
+}
+
+test('a foreground chat receives a later result in the same part', t => checkLaterResult(t))
+test('a foreground chat receives a later result after the workspace changes', t =>
+  checkLaterResult(t, { prepare: moveWorkspace }))
+test('a foreground chat receives a later result when a handoff resumes the ask mid-turn', t =>
+  checkLaterResult(t, { prepare: moveWorkspace, midTurn: true }))
+test('a foreground chat receives a later result after retrying a rejected transfer', t =>
+  checkLaterResult(t, { prepare: moveWorkspace, rejectOnce: true }))
+test('a foreground chat receives a later result after its Bot folder changes', t =>
+  checkLaterResult(t, { prepare: async host => {
+    host.agentOf('b').status = 'running'
+    await host.tool('update_bot', { work_dir: host.project }, 'b')
+    host.agentOf('b').status = 'idle'
+  } }))
+test('a foreground chat receives a later result after its engine changes', t =>
+  checkLaterResult(t, { prepare: host => {
+    host.rt.botOf('b').model = 'deepseek/flash'
+    host.agentOf('b').session.requestHeader = () => ({ config: { provider: 'local-codex-cli', model: 'default' } })
+  } }))
+test('a foreground chat receives a later result after its context fills', t =>
+  checkLaterResult(t, {
+    meter: { measure: () => ({ totalTokens: 100_000 }) },
+    prepare: host => {
+      host.agentOf('b').session.requestHeader = () => ({ config: { provider: 'deepseek', model: 'flash' } })
+      host.ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 100_000 } })
+    },
+  }))
+
+for (const failure of ['successor refusal', 'disk full', 'plugin unload']) {
+  test(`late input on an earlier part survives ${failure} and reaches the successor once`, async t => {
+    const host = await start()
+    t.after(host.stop)
+    await moveWorkspace(host)
+    await host.preStep('b', [said('first', 'start the move')])
+    await until(() => host.archived.some(([id]) => id === 'b') && !host.state().switching?.b)
+
+    const old = host.agentOf('b')
+    const successor = host.agentOf(host.rt.chatOf('b'))
+    const late = said('late', 'arrived after the switch')
+    let refuse = failure === 'successor refusal'
+    const followup = successor.followup.bind(successor)
+    successor.followup = message => {
+      if (refuse) throw new Error('successor refused the input')
+      successor.inbox.append('next-turn', message)
+      followup(message)
+    }
+    if (failure === 'disk full') host.fail.flush = new Error('disk full')
+    if (failure === 'plugin unload') host.fail.flush = true
+    const save = host.rt.save
+    const saveSpy = t.mock.method(host.rt, 'save', () => {
+      if (failure === 'plugin unload') throw new Error(INACTIVE)
+      return save()
+    })
+    const warnSpy = failure === 'plugin unload'
+      ? t.mock.method(host.rt, 'warn', () => { throw new Error(INACTIVE) })
+      : undefined
+
+    assert.deepEqual(await host.preStep('b', [late]), { kind: 'enter', messages: [] })
+    assert.deepEqual(old.inbox.nextTurn, [late])
+    assert.ok(host.rt.state.switching.b)
+    assert.ok(saveSpy.mock.callCount() > 0)
+    if (warnSpy) assert.equal(warnSpy.mock.callCount(), 0)
+    const deliveries = () => successor.calls.filter(([kind, message]) => kind === 'followup' && text(message) === text(late))
+    assert.equal(deliveries().length, refuse ? 0 : 1)
+
+    refuse = false
+    host.fail.flush = false
+    t.mock.restoreAll()
+    await host.rt.heldBack()
+    assert.deepEqual(old.inbox.nextTurn, [])
+    assert.equal(host.state().switching.b, undefined)
+    assert.equal(deliveries().length, 1)
+  })
 }
 
 test('a move that fails while the plugin unloads hands its input back to the part it left', async (t) => {
