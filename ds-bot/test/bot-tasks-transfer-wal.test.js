@@ -666,7 +666,7 @@ test('WAL: malformed journal files are ignored and valid entries beside them sti
   assert.equal(existsSync(join(env.home, 'transfer-wal', 'mismatched-name.json')), true, 'misnamed files are left for inspection')
 })
 
-test('WAL: deleting a Bot drops its stranded journal entries', async (t) => {
+test('WAL: deleting a Bot drops its stranded journal entries only after the deletion is durably saved', async (t) => {
   const env = await createWalRig(t)
   const rig = env.rig
   const dmA = rig.agents.get('dm-a')
@@ -680,8 +680,37 @@ test('WAL: deleting a Bot drops its stranded journal entries', async (t) => {
   flush.mock.restore()
 
   const bot = rig.rt.botOf('a')
+  // `forgetBotTasks` runs BEFORE `deleteBot` commits `saveForDelete()`: while the Bot
+  // still exists in state (or before save commits), WAL files MUST remain intact so a
+  // crash before commit cannot drop prompts of a still-live Bot.
   rig.rt.forgetBotTasks(bot)
-  assert.equal(walFiles(env.home).length, 0, 'deleting a Bot must drop its stranded journal entries')
+  assert.equal(walFiles(env.home).length, 1, 'WAL must stay intact while Bot deletion is uncommitted')
+  await rig.rt.save()
+  assert.equal(walFiles(env.home).length, 1, 'an unrelated save while the Bot still exists must keep its WAL')
+
+  // Straddling write: W1 takes its JSON snapshot while Bot `a` still exists, then
+  // `delete state.bots.a` mutates memory while W1 is mid-disk-I/O. When W1 finishes and
+  // fires `rt.onSaved`, memory already sees `botOf('a') === undefined`, yet on-disk
+  // `state.json` STILL contains Bot `a` — WAL MUST remain intact!
+  let straddled = false
+  bot.toJSON = function toJSON() {
+    delete bot.toJSON
+    straddled = true
+    queueMicrotask(() => { delete rig.rt.state.bots.a })
+    return { ...bot }
+  }
+  await rig.rt.save()
+  assert.equal(straddled, true, 'straddling write must have snapshotted before memory delete')
+  assert.equal(rig.rt.botOf('a'), undefined, 'memory must already reflect the Bot deletion during W1')
+  assert.equal(Object.hasOwn(JSON.parse(readFileSync(rig.rt.statePath, 'utf8')).bots, 'a'), true,
+    'on-disk state.json from W1 must still contain Bot a')
+  assert.equal(walFiles(env.home).length, 1, 'a straddling save whose snapshot still has Bot a must NEVER unlink its WAL')
+
+  // Once a subsequent save durably commits the removal to disk (`state.json` drops Bot a),
+  // `rt.onSaved` unlinks the stranded WAL immediately.
+  await rig.rt.save()
+  assert.equal(Object.hasOwn(JSON.parse(readFileSync(rig.rt.statePath, 'utf8')).bots, 'a'), false)
+  assert.equal(walFiles(env.home).length, 0, 'durable Bot deletion must drop its stranded journal entries')
 })
 
 // Regression: the pre-step guard must strip captured strays from the step the task
@@ -1327,11 +1356,14 @@ test('WAL: newly captured transfers sequence above the maximum seq surviving in 
   assert.ok(record.seq > 7, `the new capture must sequence above the surviving maximum (got ${record.seq})`)
 })
 
-// Regression (#2231 review): deleting a group drops its stranded journal entries from
-// both the write-ahead files and the in-memory team journal, mirroring bot deletion.
-test('WAL: deleting a group drops its stranded journal entries', async (t) => {
+// Regression (#2231 review): deleting a group keeps its journal entries intact until
+// `deleteRoom`'s `saveForDelete()` durably commits the group removal (`rt.onSaved`),
+// preventing prompt loss on a crash or failed save before deletion commits, and drops
+// both the WAL files and in-memory team journal entries once the deletion is saved.
+test('WAL: deleting a group drops its stranded journal entries only after durable save', async (t) => {
   const env = await createWalRig(t)
   const rig = env.rig
+  rig.rt.state.rooms['r-gone'] = { id: 'r-gone', name: 'Design', members: ['a'], sessionId: 'room-gone' }
   writeWalRecord(env.home, { roomId: 'r-gone' }, { id: 'rpc-room-1', text: 'Room prompt one', seq: 1 })
   writeWalRecord(env.home, { roomId: 'r-gone' }, { id: 'rpc-room-2', text: 'Room prompt two', seq: 2 })
   writeWalRecord(env.home, { botId: 'a' }, { id: 'rpc-room-bot', text: 'Unrelated bot prompt', seq: 3 })
@@ -1346,12 +1378,80 @@ test('WAL: deleting a group drops its stranded journal entries', async (t) => {
   }]
   assert.equal(walFiles(env.home).length, 3)
 
+  // Step 1: `stopRoomTasks` runs before `delete state.rooms[id]` + `saveForDelete()`.
+  // Neither WAL files nor in-memory pending entries may be dropped while the group
+  // still exists on disk (including across an unrelated save or a crash before commit).
   await rig.rt.stopRoomTasks('r-gone', 'group deleted')
-  assert.equal(walFiles(env.home).length, 1, 'both room journal files must be dropped')
+  assert.equal(walFiles(env.home).length, 3, 'uncommitted stopRoomTasks must leave WAL files intact')
+  assert.equal(
+    (rig.rt.state.pendingHandoffInputs ?? []).some(entry => entry?.roomId === 'r-gone'),
+    true,
+    'uncommitted stopRoomTasks must leave pendingHandoffInputs intact',
+  )
+  await rig.rt.save()
+  assert.equal(walFiles(env.home).length, 3, 'an unrelated save while the group still exists must not drop its WAL')
+
+  // Step 2: Straddling write — W1 snapshots `state` while `r-gone` still exists, then
+  // `delete state.rooms['r-gone']` mutates memory while W1 is mid-writeFile. When W1
+  // commits and fires `rt.onSaved`, `roomOf('r-gone')` is already undefined in memory
+  // even though on-disk `state.json` STILL has `r-gone` — WAL MUST NOT be unlinked!
+  const roomObj = rig.rt.state.rooms['r-gone']
+  let straddled = false
+  roomObj.toJSON = function toJSON() {
+    delete roomObj.toJSON
+    straddled = true
+    queueMicrotask(() => { delete rig.rt.state.rooms['r-gone'] })
+    return { ...roomObj }
+  }
+  await rig.rt.save()
+  assert.equal(straddled, true, 'straddling write must have snapshotted before memory delete')
+  assert.equal(rig.rt.roomOf('r-gone'), undefined, 'memory must already reflect the group deletion during W1')
+  assert.equal(Object.hasOwn(JSON.parse(readFileSync(rig.rt.statePath, 'utf8')).rooms, 'r-gone'), true,
+    'on-disk state.json from W1 must still contain r-gone')
+  assert.equal(walFiles(env.home).length, 3, 'a straddling save whose snapshot still has r-gone must NEVER unlink its WAL')
+  assert.equal(
+    (rig.rt.state.pendingHandoffInputs ?? []).some(entry => entry?.roomId === 'r-gone'),
+    true,
+    'a straddling save must keep pendingHandoffInputs intact until deletion is durable on disk',
+  )
+
+  // Step 3: once `deleteRoom`'s actual `rt.save()` commits the removal to disk
+  // (`state.json` drops `r-gone`), `rt.onSaved` drops both WAL files and team journal entries.
+  await rig.rt.save()
+  assert.equal(Object.hasOwn(JSON.parse(readFileSync(rig.rt.statePath, 'utf8')).rooms, 'r-gone'), false)
+  assert.equal(walFiles(env.home).length, 1, 'both room journal files must be dropped once deletion is durably saved')
   assert.equal(readWal(env.home, walFiles(env.home)[0]).id, 'rpc-room-bot', 'unrelated journal entries must survive')
   assert.equal(
     (rig.rt.state.pendingHandoffInputs ?? []).some(entry => entry?.roomId === 'r-gone'),
     false,
-    'the in-memory team journal must drop the room entries too',
+    'the in-memory team journal must drop the room entries once deletion is durably saved',
   )
+})
+
+// Regression (#2231 review): startup replay seeds `transferSeqBase` BEFORE draining and
+// unlinking surviving WAL files, so a live capture after startup drain still sequences
+// strictly above the replayed batch rather than resetting back to 1.
+test('WAL: seq counter stays above replayed max even after startup drain unlinks all WAL files', async (t) => {
+  const env = await createWalRig(t)
+  const rig = env.rig
+  writeWalRecord(env.home, { botId: 'a' }, { id: 'rpc-drain-old', text: 'Replayed then unlinked', seq: 9, at: 1_700_000_000_000 })
+
+  await rig.rt.reconcileTasksAfterRestart()
+  await settle(
+    () => (env.repliesBySession.get('dm-a') ?? []).some(r => r.includes('Replayed then unlinked'))
+      && walFiles(env.home).length === 0,
+    6000,
+    'startup replay must deliver and unlink the surviving WAL file',
+  )
+
+  const dmA = rig.agents.get('dm-a')
+  dmA.followup(userPrompt('Please run slow work'))
+  await env.toolStarted.promise
+  await rig.rt.moveForegroundToBackground({ botId: 'a', expectedSessionId: 'dm-a' })
+  const flush = t.mock.method(rig.rt.ctx.sessions, 'flush', async () => false)
+  dmA.followup(userPrompt('Captured after full drain', 'rpc-drain-new'))
+  await settle(() => walFiles(env.home).some(name => readWal(env.home, name).id === 'rpc-drain-new'), 3000)
+  flush.mock.restore()
+  const record = readWal(env.home, walFiles(env.home).find(file => readWal(env.home, file).id === 'rpc-drain-new'))
+  assert.ok(record.seq > 9, `post-drain capture must sequence above replayed max 9 (got ${record.seq})`)
 })

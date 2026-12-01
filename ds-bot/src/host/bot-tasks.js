@@ -121,12 +121,25 @@ export function install(rt) {
   // though the rename succeeded. Windows cannot open a directory FD for fsync with
   // plain `fs.openSync` (it lacks FILE_FLAG_BACKUP_SEMANTICS), so directory sync is
   // skipped there — durability on Windows rests on the flushed file plus the atomic
-  // rename. Exported on `rt` as `syncTransferWalDir` purely as the test seam.
+  // rename. Virtual/network POSIX mounts (FUSE/SMB) that reject directory fsync with
+  // `EINVAL`/`ENOTSUP`/`ENOSYS`/`EOPNOTSUPP` also degrade gracefully, while real I/O
+  // errors (`EIO`, `ENOSPC`, `EROFS`, `EACCES`, `EPERM`) still fail closed. Exported
+  // on `rt` as `syncTransferWalDir` purely as the test seam.
+  const UNSUPPORTED_DIR_FSYNC_CODES = new Set(['EINVAL', 'ENOTSUP', 'ENOSYS', 'EOPNOTSUPP'])
   const fsyncDirSync = (dirPath) => {
     if (process.platform === 'win32') return
-    const fd = openSync(dirPath, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0))
+    let fd
+    try {
+      fd = openSync(dirPath, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0))
+    } catch (error) {
+      if (UNSUPPORTED_DIR_FSYNC_CODES.has(error?.code)) return
+      throw error
+    }
     try {
       fsyncSync(fd)
+    } catch (error) {
+      if (UNSUPPORTED_DIR_FSYNC_CODES.has(error?.code)) return
+      throw error
     } finally {
       closeSync(fd)
     }
@@ -168,6 +181,101 @@ export function install(rt) {
     if (key === undefined || rt.readOnly?.() !== undefined) return
     try { rmSync(join(transferWalDir, walFileName(key)), { force: true }) } catch {}
   }
+  // Owners whose deletion has started (`forgetBotTasks` / `stopRoomTasks`) before
+  // `state.json` commits the removal. Unlinking WAL files BEFORE `saveForDelete()`
+  // succeeds would lose prompts if the host crashes while the Bot/group still exists
+  // on disk (#2231). Moreover, an in-flight `rt.save()` whose snapshot was taken
+  // BEFORE `delete state.bots[id]` / `delete state.rooms[id]` can finish and fire
+  // `rt.onSaved` while the owner is already gone in memory yet still present on disk.
+  // Checking the committed `rt.statePath` on disk inside `rt.onSaved` (failing closed
+  // on any read/parse error, with a two-phase save barrier fallback when no `statePath`
+  // exists) guarantees WAL files are only unlinked once the deletion is durably on disk.
+  const pendingDeletedWalBots = new Map()
+  const pendingDeletedWalRooms = new Map()
+  const readCommittedStateForWalCleanup = () => {
+    if (typeof rt.statePath !== 'string' || rt.statePath === '') return null
+    try {
+      const parsed = JSON.parse(readFileSync(rt.statePath, 'utf8'))
+      if (parsed === null || typeof parsed !== 'object') return undefined
+      if (parsed.bots === null || typeof parsed.bots !== 'object') return undefined
+      if (parsed.rooms === null || typeof parsed.rooms !== 'object') return undefined
+      return parsed
+    } catch {
+      return undefined
+    }
+  }
+  const pruneDeletedOwnerTransferWal = () => {
+    if (disposed || rt.readOnly?.() !== undefined) return
+    if (pendingDeletedWalBots.size === 0 && pendingDeletedWalRooms.size === 0) return
+    const candidateBots = []
+    for (const botId of pendingDeletedWalBots.keys()) {
+      if (rt.botOf?.(botId) === undefined) candidateBots.push(botId)
+    }
+    const candidateRooms = []
+    for (const roomId of pendingDeletedWalRooms.keys()) {
+      if (rt.roomOf?.(roomId) === undefined) candidateRooms.push(roomId)
+    }
+    if (candidateBots.length === 0 && candidateRooms.length === 0) return
+    // `null` = no disk statePath configured (in-memory mock: use two-phase save barrier);
+    // `undefined` = disk file unreadable/malformed (fail closed, retry next save).
+    const disk = readCommittedStateForWalCleanup()
+    if (disk === undefined) return
+    const deletedBots = new Set()
+    const deletedRooms = new Set()
+    let needsBarrierSave = false
+    if (disk !== null) {
+      for (const botId of candidateBots) {
+        if (!Object.hasOwn(disk.bots, botId)) deletedBots.add(botId)
+      }
+      for (const roomId of candidateRooms) {
+        if (!Object.hasOwn(disk.rooms, roomId)) deletedRooms.add(roomId)
+      }
+    } else {
+      for (const botId of candidateBots) {
+        if (pendingDeletedWalBots.get(botId) === 'barrier') deletedBots.add(botId)
+        else {
+          pendingDeletedWalBots.set(botId, 'barrier')
+          needsBarrierSave = true
+        }
+      }
+      for (const roomId of candidateRooms) {
+        if (pendingDeletedWalRooms.get(roomId) === 'barrier') deletedRooms.add(roomId)
+        else {
+          pendingDeletedWalRooms.set(roomId, 'barrier')
+          needsBarrierSave = true
+        }
+      }
+    }
+    if (needsBarrierSave) void rt.save().catch(() => {})
+    if (deletedBots.size === 0 && deletedRooms.size === 0) return
+    for (const { key, record } of readTransferWalEntries()) {
+      if ((record.botId !== undefined && deletedBots.has(record.botId))
+        || (record.roomId !== undefined && deletedRooms.has(record.roomId))) {
+        unlinkTransferWal(key)
+      }
+    }
+    for (const botId of deletedBots) pendingDeletedWalBots.delete(botId)
+    for (const roomId of deletedRooms) pendingDeletedWalRooms.delete(roomId)
+    if (Array.isArray(state.pendingHandoffInputs)) {
+      const kept = []
+      for (const entry of state.pendingHandoffInputs) {
+        if ((entry?.botId !== undefined && deletedBots.has(entry.botId))
+          || (entry?.roomId !== undefined && deletedRooms.has(entry.roomId))) {
+          const key = transferKey(entry)
+          transferOwnerToken.delete(key)
+          inFlightTransferIds.delete(key)
+        } else {
+          kept.push(entry)
+        }
+      }
+      if (kept.length !== state.pendingHandoffInputs.length) {
+        if (kept.length === 0) delete state.pendingHandoffInputs
+        else state.pendingHandoffInputs = kept
+        void rt.save().catch(() => {})
+      }
+    }
+  }
+  const offSavedWalCleanup = rt.onSaved?.(() => pruneDeletedOwnerTransferWal())
   // Strictly monotonic transfer sequence counter. `seq` — not the wall clock — decides
   // crash replay order, because same-millisecond captures and arbitrary `readdirSync`
   // enumeration order cannot be told apart otherwise (#2231). The counter initializes
@@ -277,6 +385,10 @@ export function install(rt) {
   const mergeTransferWalEntries = () => {
     const merged = new Set()
     if (disposed || rt.readOnly?.() !== undefined) return merged
+    // Seed the monotonic counter BEFORE startup replay drains and unlinks surviving
+    // entries, so the first live capture after replay never resets `seq` back to 1.
+    const maxSeen = scanTransferSeqBase()
+    if (transferSeqBase === undefined || maxSeen > transferSeqBase) transferSeqBase = maxSeen
     const entries = readTransferWalEntries()
     if (entries.length === 0) return merged
     const list = Array.isArray(state.pendingHandoffInputs) ? state.pendingHandoffInputs : (state.pendingHandoffInputs = [])
@@ -2018,12 +2130,11 @@ export function install(rt) {
       dropReportFile(task.reportFile)
       for (const sid of taskSessionIds(task)) forgetTaskSession(sid)
     }
-    // Transfer journal entries of a deleted Bot can never be delivered anywhere;
-    // drop them with the rest of its state.
-    if (rt.readOnly?.() === undefined && bot?.id !== undefined) {
-      for (const { key, record } of readTransferWalEntries()) {
-        if (record.botId === bot.id) unlinkTransferWal(key)
-      }
+    // Defer WAL unlinking until `rt.onSaved` confirms the Bot removal reached disk,
+    // so a crash before `saveForDelete()` commits can never lose prompts of a still-live Bot.
+    if (rt.readOnly?.() === undefined && typeof bot?.id === 'string' && bot.id !== '') {
+      if (!pendingDeletedWalBots.has(bot.id)) pendingDeletedWalBots.set(bot.id, 'watching')
+      if (typeof rt.onSaved !== 'function') pruneDeletedOwnerTransferWal()
     }
   }
 
@@ -2334,6 +2445,7 @@ export function install(rt) {
   ctx.effect?.(() => () => {
     disposed = true
     offApproval?.()
+    offSavedWalCleanup?.()
     if (reconcileRetryTimer !== undefined) {
       clearTimeout(reconcileRetryTimer)
       reconcileRetryTimer = undefined
@@ -4757,29 +4869,12 @@ export function install(rt) {
     for (const bot of Object.values(state.bots)) {
       stopped = (await stopMemberRoomTasks(roomId, bot.id, reason)) || stopped
     }
-    // Transfer journal entries of a deleted group can never be delivered anywhere;
-    // drop them with the rest of its state, exactly like `forgetBotTasks` does for a
-    // deleted Bot — both the durable write-ahead files and the in-memory team journal.
+    // Defer WAL unlinking until `rt.onSaved` confirms `deleteRoom`'s `saveForDelete()`
+    // committed the group removal: a crash before that save restores the group, so its
+    // durable journal entries must stay intact until the removal is on disk (#2231).
     if (rt.readOnly?.() === undefined && typeof roomId === 'string' && roomId !== '') {
-      for (const { key, record } of readTransferWalEntries()) {
-        if (record.roomId === roomId) unlinkTransferWal(key)
-      }
-      if (Array.isArray(state.pendingHandoffInputs)) {
-        const kept = []
-        for (const entry of state.pendingHandoffInputs) {
-          if (entry?.roomId === roomId) {
-            entry.discarded = true
-            transferOwnerToken.delete(transferKey(entry))
-          } else {
-            kept.push(entry)
-          }
-        }
-        if (kept.length !== state.pendingHandoffInputs.length) {
-          if (kept.length === 0) delete state.pendingHandoffInputs
-          else state.pendingHandoffInputs = kept
-          void rt.save().catch(() => {})
-        }
-      }
+      if (!pendingDeletedWalRooms.has(roomId)) pendingDeletedWalRooms.set(roomId, 'watching')
+      if (typeof rt.onSaved !== 'function') pruneDeletedOwnerTransferWal()
     }
     return stopped
   }
