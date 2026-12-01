@@ -883,11 +883,16 @@ test('group chat posts, Markdown file previews, and unattached Markdown resolve 
     detachedView.unmount()
   }
 
-  // resolveMarkdownImagePath preserves percent-encoding (no double-decode) and absolute/drive baseDirs.
+  // resolveMarkdownImagePath encodes filesystem baseDir segments (keeping `#`/`?`/`%` intact),
+  // preserves URI-encoded target paths without double-decoding, and keeps POSIX/Windows roots.
   assert.equal(resolveMarkdownImagePath('./img/plot%231.png', 'docs/guide'), 'docs/guide/img/plot%231.png')
   assert.equal(resolveMarkdownImagePath('./plot%252fmini.png?v=1', 'docs'), 'docs/plot%252fmini.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', 'docs#team'), 'docs%23team/img.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', 'docs?team'), 'docs%3Fteam/img.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', '100%25'), '100%2525/img.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', '/'), '/img.png')
   assert.equal(resolveMarkdownImagePath('./img/chart.png', '/repo/docs/guide'), '/repo/docs/guide/img/chart.png')
-  assert.equal(resolveMarkdownImagePath('../shared.png', 'C:/repo/docs/guide'), 'C:/repo/docs/shared.png')
+  assert.equal(resolveMarkdownImagePath('../shared.png', 'C:/C#/docs/guide'), 'C:/C%23/docs/shared.png')
   assert.equal(resolveMarkdownImagePath('../../../../root.png', 'C:/repo/docs'), 'C:/root.png')
 
   // Cross-session Markdown preview in WorkspacePaneBody uses entry.sessionId rather than the panel sessionId.

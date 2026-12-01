@@ -1208,7 +1208,7 @@ export function FilePreview({
   const markdownBaseDir = (() => {
     const rawPath = typeof file?.path === 'string' ? file.path.replace(/\\/g, '/') : ''
     const slash = rawPath.lastIndexOf('/')
-    return slash > 0 ? rawPath.slice(0, slash) : ''
+    return slash === 0 ? '/' : (slash > 0 ? rawPath.slice(0, slash) : '')
   })()
 
   return h('div', { className: 'dsb-pv' },

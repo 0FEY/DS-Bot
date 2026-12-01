@@ -30,8 +30,9 @@ function isAbsoluteOrHomePath(path) {
   return /^(?:file:\/\/|\/|\\|~(?:[/\\]|$)|[a-z]:[/\\])/i.test(path)
 }
 
-// Joins a relative Markdown image target onto `baseDir` without decoding percent-escapes
-// so the host (`cleanLocalTarget`) remains the single authoritative decoder.
+// Joins a relative URI-encoded Markdown image target onto a filesystem `baseDir` by
+// percent-encoding `baseDir` segments first so the host (`cleanLocalTarget`) remains
+// the single authoritative decoder and special characters (`#`, `?`, `%`) in folder names survive.
 export function resolveMarkdownImagePath(src, baseDir) {
   if (typeof src !== 'string') return src
   const trimmed = src.trim()
@@ -41,13 +42,16 @@ export function resolveMarkdownImagePath(src, baseDir) {
   let decoded = rawPath
   try { decoded = decodeURIComponent(rawPath) } catch { /* keep raw if malformed % */ }
   if (isAbsoluteOrHomePath(decoded)) return trimmed
-  const normalizedBase = baseDir.replace(/\\/g, '/').replace(/\/+$/, '')
-  if (normalizedBase === '' || normalizedBase === '.') return trimmed
-  const leadingSlash = normalizedBase.startsWith('/')
-  const driveRoot = /^[a-z]:$/i.test(normalizedBase.split('/')[0] ?? '')
-  const joined = `${normalizedBase}/${rawPath.replace(/\\/g, '/')}`
+  const slashBase = baseDir.replace(/\\/g, '/')
+  const leadingSlash = slashBase.startsWith('/')
+  const normalizedBase = slashBase.replace(/\/+$/, '')
+  if (!leadingSlash && (normalizedBase === '' || normalizedBase === '.')) return trimmed
+  const rawBaseSegments = normalizedBase.split('/').filter(Boolean)
+  const driveRoot = !leadingSlash && /^[a-z]:$/i.test(rawBaseSegments[0] ?? '')
+  const encodedBaseSegments = rawBaseSegments.map((seg, idx) => (driveRoot && idx === 0 ? seg : encodeURIComponent(seg)))
+  const rawRelSegments = rawPath.replace(/\\/g, '/').split('/')
   const parts = []
-  for (const segment of joined.split('/')) {
+  for (const segment of [...encodedBaseSegments, ...rawRelSegments]) {
     if (segment === '' || segment === '.') continue
     if (segment === '..') {
       const floor = driveRoot ? 1 : 0
