@@ -301,12 +301,16 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     return resolved
   }
 
+  function assertBotAccess(principal, id) {
+    const access = principal.assertBotAccess(id)
+    if (!access.ok) throw httpError(access.status, access.code, access.message)
+  }
+
   // Resolve a Bot by ID or exact name (within the caller's authorized scope).
   function findAuthorizedBot(principal, ref) {
     const direct = rt.botOf(ref)
     if (direct !== undefined) {
-      const access = principal.assertBotAccess(direct.id)
-      if (!access.ok) throw httpError(access.status, access.code, access.message)
+      assertBotAccess(principal, direct.id)
       return direct
     }
     const named = Object.values(state.bots).find(bot => bot.name === ref && principal.canAccessBot(bot.id))
@@ -760,7 +764,8 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       const bot = findAuthorizedBot(principal, botId)
       const patch = safeFields(body, BOT_FIELDS)
       await checkModelEngine(patch, rt.engineOfBot(bot) ?? 'model')
-      const updated = await avatarMutation(() => rt.updateBot(bot.id, patch, API_ACTOR))
+      const checkAccess = () => assertBotAccess(principal, bot.id)
+      const updated = await avatarMutation(() => rt.updateBot(bot.id, patch, API_ACTOR, undefined, checkAccess))
       return botSummary(updated)
     },
 

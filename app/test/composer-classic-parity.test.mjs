@@ -244,7 +244,7 @@ function mount(Component, initialProps) {
       fiber.index = 0
       const prev = current.fiber
       current.fiber = fiber
-      const rendered = fn.prototype?.isReactComponent ? new fn(node.props).render() : fn(node.props)
+      const rendered = (fn.prototype?.isReactComponent || fn.prototype instanceof TestComponent) ? new fn(node.props).render() : fn(node.props)
       current.fiber = prev
       return expand(rendered, fpath)
     }
