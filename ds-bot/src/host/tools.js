@@ -1175,7 +1175,7 @@ export function install(rt) {
         places.push(`${activeTasks.length} background task${activeTasks.length === 1 ? '' : 's'}`)
       }
       for (const sessionId of nonTaskRunning) {
-        const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+        const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
         agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })
       }
       if (places.length === 0 && openWorks.length > 0) {

@@ -2679,6 +2679,10 @@ export function install(rt) {
       if (claim === undefined || claim.workId !== workId) return false
       return claimToken === undefined || claim.claimToken === claimToken
     },
+    hasActiveSessionClaim(sessionId) {
+      if (typeof sessionId !== 'string' || sessionId === '') return false
+      return pruneStaleActiveClaim(sessionId) !== undefined
+    },
     adoptActiveDelivery,
     adoptQueuedDelivery: (work, sessionId) => adoptActiveDelivery(work, sessionId, { status: 'queued' }),
     onWorkSettled,

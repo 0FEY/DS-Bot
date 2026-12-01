@@ -206,3 +206,9 @@ export const HISTORY_SCAN_PAGES = 10
 export const ASIDE_LIMIT = 'Answer cut off at the output limit.'
 
 export const STEER_CUT = 'ds-bot/steer'
+
+// Inactive Bot, group, task, and DSH Agent Sessions unload from V8 memory after
+// this idle grace period and resume transparently from disk on next use.
+export const SESSION_IDLE_UNLOAD_MS = 5 * 60_000
+export const SESSION_IDLE_SWEEP_MS = 60_000
+
