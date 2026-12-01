@@ -940,7 +940,11 @@ test('new-part after an input-content block keeps old history and waits for new 
     const session = h.ensureSession(id)
     session.eventAt = seq => session.events.find(event => event.seq === seq)
     const agent = h.agents.get(id)
-    agent.inbox = { nextStep: [], nextTurn: [] }
+    agent.inbox = {
+      nextStep: [],
+      nextTurn: [],
+      remove(messageId) { this.nextTurn = this.nextTurn.filter(message => message.id !== messageId) },
+    }
     agent.whenIdle = async () => {}
     agent.runMaintenance = async job => job(AbortSignal.timeout(5000))
     return agent
@@ -962,15 +966,28 @@ test('new-part after an input-content block keeps old history and waits for new 
   assert.match((await recover('b1', oldId)).error.message, /read-only/)
   h.rt.readOnly = readOnly
 
+  const queued = { id: 'parked', content: [{ type: 'text', text: 'Input queued before recovery' }], source: { kind: 'user' } }
+  old.inbox.nextTurn.push(queued)
+  const moveSchedules = h.rt.moveSchedules
+  const schedulesPending = h.rt.schedulesPending
+  h.rt.schedulesPending = () => true
+  h.rt.moveSchedules = async () => { throw Object.assign(new Error('Schedules pending'), { code: 'schedule/pending' }) }
   assert.deepEqual(await recover('b1', oldId), { ok: true, value: { sessionId: freshId } })
   assert.equal(bot.sessionId, freshId)
   assert.equal(bot.failures, undefined)
+  assert.deepEqual(archived, [])
+  assert.equal(h.rt.state.switching[oldId]?.contentBlocked, true)
+  h.rt.moveSchedules = moveSchedules
+  h.rt.schedulesPending = schedulesPending
+  await h.rt.heldBack()
   assert.deepEqual(archived, [oldId])
+  assert.equal(h.rt.state.switching[oldId], undefined)
   const earlier = await h.rt.channelCall('earlier', { sessionId: freshId })
   assert.equal(earlier.ok, true)
   assert.match(JSON.stringify(earlier.value.items), /Blocked historical message/)
   assert.equal(bot.segments[0].note, 'Do not carry this prior summary')
   assert.equal(bot.segments.at(-1).note, undefined)
+  assert.deepEqual(old.inbox.nextTurn, [queued])
   assert.deepEqual(h.agents.get(freshId).followups, [])
   assert.deepEqual(h.ensureSession(freshId).events, [])
   assert.deepEqual(h.prompted.map(prompt => prompt.sessionId), [oldId])

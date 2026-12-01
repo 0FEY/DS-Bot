@@ -3155,12 +3155,14 @@ export function install(rt) {
       insertionIndex += 1
     }
 
-    for (const { sessionId } of samePart) {
+    for (const { sessionId, owner } of samePart) {
       if (switches.has(sessionId)) continue
       try {
-        const agent = await rt.resolveAgent(sessionId)
-        if (switches.has(sessionId)) continue
-        try { wake(agent) } catch (error) { rt.warn('ds-bot: part %s could not be woken for its kept input: %s', sessionId, error) }
+        if (owner.contentBlocked !== true) {
+          const agent = await rt.resolveAgent(sessionId)
+          if (switches.has(sessionId)) continue
+          try { wake(agent) } catch (error) { rt.warn('ds-bot: part %s could not be woken for its kept input: %s', sessionId, error) }
+        }
         delete state.switching[sessionId]
         await rt.save()
       } catch (error) {
@@ -3179,7 +3181,7 @@ export function install(rt) {
           blockedIdx = i
           continue
         }
-        if (entry.owner.missing === true) {
+        if (entry.owner.missing === true || entry.owner.contentBlocked === true) {
           entry.held = []
           continue
         }
@@ -3308,7 +3310,7 @@ export function install(rt) {
             await rt.save()
             continue
           }
-          await rt.moveSilentNotes?.(sessionId, target, { awaitFlush: true, rethrow: true })
+          if (owner.contentBlocked !== true) await rt.moveSilentNotes?.(sessionId, target, { awaitFlush: true, rethrow: true })
           // An interrupted switch may not have finished moving the tasks over; stop
           // the earlier part only after they sit on the part that replaced it.
           // Resolve the live destination again inside the serialized scheduleMoves chain.
@@ -3410,6 +3412,15 @@ export function install(rt) {
         if (job.engine) engineRetry.set(agent.id, Date.now() + FOLDER_RETRY_MS)
         if (!job.noteFailed) partBase.set(agent.id, sizeOf(agent.session) ?? 0)
         const rollbackTarget = threadTargetOf(agent.id, job)
+        if (job.contentBlocked) {
+          if (rollbackTarget === agent.id) {
+            delete state.switching[agent.id]
+            await rt.save()
+          } else {
+            scheduleHeldBackRetry()
+          }
+          return
+        }
         const noted = [...agent.inbox.nextStep, ...agent.inbox.nextTurn].some(message => textOf(message.content) === PAUSE_NOTE)
         const pauseMessage = job.resume && !noted
           ? createUserMessage({
@@ -3512,7 +3523,11 @@ export function install(rt) {
   async function runSwitch(agent, job) {
     // Marks the part while the switch runs; it stays marked whenever input was put
     // back, so a restart knows where to look without resolving every earlier part.
-    state.switching[agent.id] = job.roomId === undefined ? { botId: job.botId } : { botId: job.botId, roomId: job.roomId }
+    state.switching[agent.id] = {
+      botId: job.botId,
+      ...(job.roomId !== undefined ? { roomId: job.roomId } : {}),
+      ...(job.contentBlocked ? { contentBlocked: true } : {}),
+    }
     await rt.save()
     for (let attempt = 1; ; attempt += 1) {
       await agent.whenIdle()
@@ -3778,7 +3793,7 @@ export function install(rt) {
         if (state.switching[agent.id] !== undefined) state.switching[agent.id].next = successor
       }
     }
-    if (bot !== undefined) {
+    if (bot !== undefined && !job.contentBlocked) {
       // The card's call stays in the old part: the fresh part raises it in the
       // composer dock (and IM routing for group members) while pending, and closing it
       // records at the part that asked it.
@@ -3839,6 +3854,10 @@ export function install(rt) {
     } else {
       autoSwitchChains.delete(agent.id)
     }
+    if (job.contentBlocked) {
+      ctx.logger.info('ds-bot: %s started a clean part after a provider content block', name)
+      return
+    }
     // Then what the old part held: the stopped turn's input (already persisted in the
     // old inbox), then whatever waited. It moves first; only after that does the old
     // inbox give it up, so a failure keeps it.
@@ -3856,16 +3875,29 @@ export function install(rt) {
         folderRetry.set(freshId, Date.now() + FOLDER_RETRY_MS)
         rt.warn('ds-bot: the fresh part of %s did not start in %s; it works in %s', name, intended, cwd)
       }
-      if (!job.contentBlocked) {
-        const engine = job.engine ? rt.engineNameOf?.(bot.model ?? bot.appliedModel) : undefined
-        const targetWindow = await targetWindowTokensOf(bot, session, lines?.window)
-        // When runtime-lost recovery will forward unread requests verbatim (with
-        // full text and attachments), reserve budget for those originals instead of
-        // pinning a second clipped transcript copy in the handoff body.
-        const budgetUnread = hasRuntimeLostUnread
-          ? unreadRequestsForRuntimeLost(session, agent.id, job, { markOriginSent: false })
-          : []
-        const budgetCarry = budgetUnread.length > 0 ? [...budgetUnread, ...job.carry] : job.carry
+      const engine = job.engine ? rt.engineNameOf?.(bot.model ?? bot.appliedModel) : undefined
+      const targetWindow = await targetWindowTokensOf(bot, session, lines?.window)
+      // When runtime-lost recovery will forward unread requests verbatim (with
+      // full text and attachments), reserve budget for those originals instead of
+      // pinning a second clipped transcript copy in the handoff body.
+      const budgetUnread = hasRuntimeLostUnread
+        ? unreadRequestsForRuntimeLost(session, agent.id, job, { markOriginSent: false })
+        : []
+      const budgetCarry = budgetUnread.length > 0 ? [...budgetUnread, ...job.carry] : job.carry
+      budgeted = applyHandoffBudget(carried, {
+        session,
+        targetWindowTokens: targetWindow,
+        noteBody: noteText(segment) ?? '',
+        carry: budgetCarry,
+        held,
+        maxHistoryTokens: budget + LIST_TOKENS + TOOL_TRAIL_TOKENS,
+        pinCurrentTurn: !hasRuntimeLostUnread,
+      })
+      // Keep the persisted fallback and rendered note text honest if concurrent
+      // input or a model change tightened the final budget after the whole check.
+      if (segment.fallback === 'whole' && budgeted.whole !== true) {
+        segment.fallback = 'trimmed'
+        await rt.save()
         budgeted = applyHandoffBudget(carried, {
           session,
           targetWindowTokens: targetWindow,
@@ -3875,45 +3907,30 @@ export function install(rt) {
           maxHistoryTokens: budget + LIST_TOKENS + TOOL_TRAIL_TOKENS,
           pinCurrentTurn: !hasRuntimeLostUnread,
         })
-        // Keep the persisted fallback and rendered note text honest if concurrent
-        // input or a model change tightened the final budget after the whole check.
-        if (segment.fallback === 'whole' && budgeted.whole !== true) {
-          segment.fallback = 'trimmed'
-          await rt.save()
-          budgeted = applyHandoffBudget(carried, {
-            session,
-            targetWindowTokens: targetWindow,
-            noteBody: noteText(segment) ?? '',
-            carry: budgetCarry,
-            held,
-            maxHistoryTokens: budget + LIST_TOKENS + TOOL_TRAIL_TOKENS,
-            pinCurrentTurn: !hasRuntimeLostUnread,
-          })
+      }
+      const text = handoffPackage({ room: effectiveRoom, self: bot === undefined, segment, lines: budgeted, number: number + 1, resume: handoffResume, overflow: job.overflow, cutoff: job.cutoff === true, runtimeLost: job.runtimeLost === true, failed: job.failed, bare: job.bare, folder, engine, preset: job.preset })
+      freshParts.set(freshId, estimateTokens(text))
+      const handoffSrc = handoffSource(job, handoffResume, { omitOrigin: hasRuntimeLostUnread })
+      const matchesHandoff = (m) => m?.source?.handoff === true
+        && (handoffSrc.exchangeId === undefined || m.source?.exchangeId === handoffSrc.exchangeId)
+      fresh.followup(createUserMessage({ content: [{ type: 'text', text }], source: handoffSrc }))
+      const handoffConfirmed = await confirmHandoffFlushed(fresh, matchesHandoff, { justQueued: true })
+      if (handoffConfirmed) {
+        // Handoff package is now durably flushed to the fresh part: clear the pending flag
+        // in memory (persisted on the switch's final save; even on a hard crash before that
+        // save, ensureHandoffDelivered sees the flushed handoff on fresh and skips cleanly).
+        if (state.switching[agent.id] !== undefined) {
+          delete state.switching[agent.id].handoffPending
+          delete state.switching[agent.id].handoffMeta
+          job.handoffCleared = true
         }
-        const text = handoffPackage({ room: effectiveRoom, self: bot === undefined, segment, lines: budgeted, number: number + 1, resume: handoffResume, overflow: job.overflow, cutoff: job.cutoff === true, runtimeLost: job.runtimeLost === true, failed: job.failed, bare: job.bare, folder, engine, preset: job.preset })
-        freshParts.set(freshId, estimateTokens(text))
-        const handoffSrc = handoffSource(job, handoffResume, { omitOrigin: hasRuntimeLostUnread })
-        const matchesHandoff = (m) => m?.source?.handoff === true
-          && (handoffSrc.exchangeId === undefined || m.source?.exchangeId === handoffSrc.exchangeId)
-        fresh.followup(createUserMessage({ content: [{ type: 'text', text }], source: handoffSrc }))
-        const handoffConfirmed = await confirmHandoffFlushed(fresh, matchesHandoff, { justQueued: true })
-        if (handoffConfirmed) {
-          // Handoff package is now durably flushed to the fresh part: clear the pending flag
-          // in memory (persisted on the switch's final save; even on a hard crash before that
-          // save, ensureHandoffDelivered sees the flushed handoff on fresh and skips cleanly).
-          if (state.switching[agent.id] !== undefined) {
-            delete state.switching[agent.id].handoffPending
-            delete state.switching[agent.id].handoffMeta
-            job.handoffCleared = true
-          }
-        } else {
-          // The successor claimed the handoff out of its inbox across flush before
-          // user/message was logged. Keep handoffPending and skip archiving until
-          // heldBack() confirms the logged user/message, while still staging parked/unread
-          // prompts onto fresh immediately so newer prompts cannot overtake them and IM
-          // origin routing stays intact.
-          job.kept = true
-        }
+      } else {
+        // The successor claimed the handoff out of its inbox across flush before
+        // user/message was logged. Keep handoffPending and skip archiving until
+        // heldBack() confirms the logged user/message, while still staging parked/unread
+        // prompts onto fresh immediately so newer prompts cannot overtake them and IM
+        // origin routing stays intact.
+        job.kept = true
       }
       const heldIds = new Set(held.map(m => m?.id).filter(Boolean))
       for (const message of job.carry.splice(0)) {
