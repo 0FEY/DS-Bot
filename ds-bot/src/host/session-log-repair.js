@@ -832,10 +832,15 @@ export function diagnoseV4Log(header, events, { frameIssues = [] } = {}) {
       case 'session/title':
       case 'session/title-llm-request': {
         const refs = Array.isArray(data.messageSeqs) ? data.messageSeqs : null
+        if (event.type === 'session/title') {
+          if (!isPlainObject(data.source)) {
+            add('title-source-invalid', event.seq, event.type, `session/title ${event.seq} source requires an object`)
+          } else if (refs !== null && (refs.length === 0) !== (data.source.kind === 'user')) {
+            add('title-manual-message-seqs', event.seq, event.type, `session/title ${event.seq} messageSeqs must be empty exactly for a user title`)
+          }
+        }
         if (refs === null) {
           add('title-message-seqs', event.seq, event.type, `${event.type} requires messageSeqs array`)
-        } else if (event.type === 'session/title' && data.source === 'manual' && refs.length > 0) {
-          add('title-manual-message-seqs', event.seq, event.type, 'manual session/title must not cite messageSeqs')
         } else {
           const seen = new Set()
           for (const seq of refs) {

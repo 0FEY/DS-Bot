@@ -740,7 +740,7 @@ test('malformed image/offload targets never crash repair planner or host noteCor
     { seq: 4, time: 1005, type: 'tool/result', surfaceOp: 'append', sourceEventSeqs: [3], data: { turn: 1, step: 1, message: createToolResultMessage({ callId: 'c1', content: [{ type: 'text', text: 'ok' }], isError: false }) } },
     { seq: 5, time: 1006, type: 'step/end', data: { turn: 1, step: 1 } },
     { seq: 6, time: 1007, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
-    { seq: 7, time: 1008, type: 'session/title', data: { title: 'Manual', source: 'manual', messageSeqs: [1] } },
+    { seq: 7, time: 1008, type: 'session/title', data: { title: 'Manual', source: { kind: 'user' }, messageSeqs: [1] } },
     { seq: 8, time: 1009, type: 'image/offload', data: { targets: [null] } },
     { seq: 9, time: 1010, type: 'tool/result', surfaceOp: { op: 'replace', startSeq: 4, endSeq: 4 }, sourceEventSeqs: [4], data: { turn: 1, step: 1, message: createToolResultMessage({ callId: 'c1', content: [{ type: 'text', text: '[pruned]' }], isError: false }) } },
   ]
@@ -749,6 +749,13 @@ test('malformed image/offload targets never crash repair planner or host noteCor
   const codes = new Set(plan.violations.map(v => v.code))
   assert.ok(codes.has('image-offload-invalid'))
   assert.ok(codes.has('title-manual-message-seqs'))
+
+  // Also verify the reverse iff direction: non-user title with empty messageSeqs is flagged.
+  const autoTitleDiag = diagnoseV4Log(header, [
+    ...events.slice(0, 7),
+    { seq: 7, time: 1008, type: 'session/title', data: { title: 'Auto', source: { kind: 'llm' }, messageSeqs: [] } },
+  ])
+  assert.ok(autoTitleDiag.violations.some(v => v.code === 'title-manual-message-seqs'))
 
   const logPath = join(dir, 's-malformed.v4.jsonl.zstd')
   const raw = [JSON.stringify(header), ...events.map(ev => JSON.stringify(ev))].join('\n') + '\n'
