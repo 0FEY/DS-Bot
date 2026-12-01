@@ -183,3 +183,56 @@ test('a mail is parsed by mailparser, loaded on the first read', async () => {
   assert.equal(messages[0].subject, '中文')
   await session.close()
 })
+
+test('IMAP reads HTML when multipart mail has no usable plain text', async (t) => {
+  const fake = transport()
+  const html = [
+    'Content-Type: text/html; charset=utf-8', '',
+    '<html><style>unused style</style><p>HTML &amp; 正文</p><p>Second<br>Line</p></html>',
+  ]
+  const plain = 'Content-Type: text/plain; charset=utf-8'
+  const multipart = (textPart = []) => [
+    'Content-Type: multipart/alternative; boundary="body"', '', ...textPart,
+    '--body', ...html, '--body--',
+  ]
+  const htmlText = 'HTML & 正文\nSecond\nLine'
+  const cases = [
+    ['empty plain part', multipart(['--body', plain, '', '']), htmlText],
+    ['whitespace-only plain part', multipart(['--body', plain, '', '   ']), htmlText],
+    ['empty base64 plain part', multipart(['--body', plain, 'Content-Transfer-Encoding: base64', '', '']), htmlText],
+    ['missing plain part', multipart(), htmlText],
+    ['useful plain part', multipart(['--body', plain, '', '  Keep the plain body.  ']), '  Keep the plain body.  '],
+    ['standalone plain body', [plain, '', 'Plain body.'], 'Plain body.'],
+    ['standalone HTML body', html, 'HTML & 正文\n\nSecond\nLine'],
+  ]
+  const messagesByUid = new Map(cases.map(([, body], index) => {
+    const uid = index + 1
+    const messageId = `<${uid}@example.invalid>`
+    const inReplyTo = uid === 2 ? '<1@example.invalid>' : undefined
+    const source = Buffer.from([
+      'From: sender@example.invalid', 'To: reader@example.invalid', `Subject: Message ${uid}`,
+      `Message-ID: ${messageId}`, ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`] : []),
+      'MIME-Version: 1.0', ...body,
+    ].join('\r\n'))
+    return [uid, { uid, source, envelope: { messageId, inReplyTo } }]
+  }))
+  fake.modules.ImapFlow.prototype.getMailboxLock = async () => ({ release() {} })
+  fake.modules.ImapFlow.prototype.fetchOne = async uid => messagesByUid.get(uid)
+  fake.modules.ImapFlow.prototype.search = async () => [1, 2]
+  fake.modules.ImapFlow.prototype.fetch = async function* (uids) {
+    for (const uid of uids) yield messagesByUid.get(uid)
+  }
+  const session = await connectImap(account, { modules: fake.modules })
+  t.after(() => session.close())
+
+  for (const [index, [name, , expected]] of cases.entries()) {
+    await t.test(name, async () => {
+      const { messages } = await session.read({ uid: index + 1 })
+      assert.equal(messages[0].text, expected)
+    })
+  }
+  await t.test('both messages in a thread use the fallback', async () => {
+    const { messages } = await session.read({ uid: 1, thread: true })
+    assert.deepEqual(messages.map(message => [message.uid, message.text]), [[1, htmlText], [2, htmlText]])
+  })
+})
