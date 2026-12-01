@@ -803,7 +803,7 @@ export function install(rt) {
         }
         case 'earlier':
           await rt.load()
-          return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined))
+          return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined, body.deliverables === true))
         case 'session-mentions': {
           const { sessionId, seqs } = body
           if (typeof sessionId !== 'string' || !/^[\w-]{1,128}$/.test(sessionId)

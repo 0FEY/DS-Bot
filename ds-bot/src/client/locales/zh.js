@@ -2887,6 +2887,7 @@ export const HOST_ERRORS = [
   [/^This plugin changed since it was approved \(capabilities, execution tier, executable entry, content, or placement\)\. It needs explicit approval before it can run again\.$/, '这个插件在批准后发生了变化（能力、执行层级、可执行入口、内容或位置）。需要明确批准后才能重新运行。'],
   [/^Plugin files cannot be verified \((.+)\)\. It cannot run until its directory is safe to read\..*$/, '插件文件无法验证（$1）。目录可安全读取前它不能运行；问题依旧的话，移除后重新安装。'],
   [/^Plugin files cannot be verified \((.+)\)\. It cannot be approved until its directory is safe to read\..*$/, '插件文件无法验证（$1）。目录可安全读取前无法批准；问题依旧的话，移除后重新安装。'],
+  [/^Plugin files exceed the content hash limit \((.+)\)\. Its files were not hashed; approve it in Settings → Plugins to run anyway, or remove and reinstall the plugin\.$/, '插件文件超过内容哈希上限（$1），未能完成文件校验。如仍需运行，请在「设置 → 插件」中明确批准，或移除后重新安装。'],
   [/^Could not reach the mail server at (.+)\. Check the server address\.$/, '连不上邮件服务器 $1，请检查服务器地址。'],
   [/^The agent preset "(.+)" is not available in this DeepSeek Harness\. Pick another preset in the Bot's settings\.$/, '这个 Agent 预设「$1」在当前 DeepSeek Harness 中不可用。请在 Bot 设置里换一个预设。'],
   [/^The agent preset "(.+)" cannot run: (.+)\. Pick another preset in the Bot's settings\.$/, '这个 Agent 预设「$1」无法运行：$2。请在 Bot 设置里换一个预设。'],

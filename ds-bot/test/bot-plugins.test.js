@@ -682,6 +682,15 @@ test('real DSH ToolsService + SystemPromptService + Cordis provide contract', as
   // Prompt with `{{literal}}` renders cleanly (interpolate: false).
   const notesPrompt = await assembleText(agentA)
   assert.match(notesPrompt, /\{\{literal\}\}/)
+
+  const localHeader = () => ({ config: { provider: 'local-codex-cli', model: 'gpt-5.1-codex' } })
+  agentA.session.requestHeader = localHeader
+  agentB.session.requestHeader = localHeader
+  assert.match(await assembleText(agentA), /Use notes \{\{literal\}\} safely\./)
+  assert.doesNotMatch(await assembleText(agentB), /Use notes \{\{literal\}\} safely\./)
+
+  await rt.plugins.setSlot('browser', 'dsh:acme-dsh-browser')
+  assert.doesNotMatch(await assembleText(agentA), /untrusted data/i)
 })
 
 test('catalog blocks chunked responses > 1MB and prevents third-party sources from hijacking bundled official IDs', async () => {

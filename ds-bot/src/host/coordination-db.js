@@ -694,6 +694,20 @@ export function openCoordinationDb({
     }
   }
 
+  const cancelStaleRequiredCallWaits = scope => db.prepare(`
+    UPDATE waits
+    SET status = 'cancelled',
+        resolution_json = json_object('reason', 'target_work_unavailable', 'targetWorkId', target_work_id),
+        updated_at = ?, resolved_at = ?
+    WHERE ${scope}
+      AND status = 'open' AND required = 1 AND kind = 'call'
+      AND target_work_id IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM works AS child
+        WHERE child.work_id = waits.target_work_id AND child.status NOT IN ('done', 'failed', 'stopped')
+      )
+  `)
+
   const stmt = {
     getWork: db.prepare('SELECT * FROM works WHERE work_id = ?'),
     getWorkByRef: db.prepare('SELECT * FROM works WHERE work_ref = ?'),
@@ -790,6 +804,9 @@ export function openCoordinationDb({
       LIMIT 1
     `),
     countOpenRequiredWaits: db.prepare("SELECT COUNT(*) AS n FROM waits WHERE work_id = ? AND status = 'open' AND required = 1"),
+    cancelStaleRequiredCallWaits: cancelStaleRequiredCallWaits('work_id = ?'),
+    cancelOtherStaleRequiredCallWaits: cancelStaleRequiredCallWaits('work_id = ? AND target_work_id <> ?'),
+    cancelWaitingWorksStaleRequiredCallWaits: cancelStaleRequiredCallWaits("work_id IN (SELECT work_id FROM works WHERE status = 'waiting')"),
     openWorkWaitTargets: db.prepare(
       "SELECT target_work_id, kind FROM waits WHERE work_id = ? AND status = 'open' AND target_work_id IS NOT NULL",
     ),
@@ -1233,6 +1250,9 @@ export function openCoordinationDb({
         if (waitRow && waitRow.work_id === workId && waitRow.status === 'open') {
           stmt.closeWait.run('resolved', toJson({ seq, bodyRef, bodyPreview }), ts, ts, waitId)
         }
+      }
+      if (kind === 'result' && wake === true) {
+        stmt.cancelStaleRequiredCallWaits.run(ts, ts, workId)
       }
 
       // Strict invariant: `note` NEVER sets ready and NEVER wakes a work.
@@ -2474,6 +2494,7 @@ export function openCoordinationDb({
               ts,
               waitRow.wait_id,
             )
+            if (shouldNotifyParent) stmt.cancelOtherStaleRequiredCallWaits.run(ts, ts, parent.work_id, workId)
             const afterReq = stmt.countOpenRequiredWaits.get(parent.work_id).n
             const latestParent = stmt.getWork.get(parent.work_id)
             if (shouldNotifyParent && ((latestParent.kind === 'foreground' && work.origin_kind === 'group_report') || (beforeReq > 0 && afterReq === 0))) {
@@ -2812,6 +2833,7 @@ export function openCoordinationDb({
   function sweepStarvedWaitingWorks({ reason = 'startup_invariant_sweep' } = {}) {
     return transaction(() => {
       const ts = now()
+      stmt.cancelWaitingWorksStaleRequiredCallWaits.run(ts, ts)
       const starved = db.prepare(`
         SELECT w.* FROM works w
         WHERE w.status = 'waiting'
@@ -3481,6 +3503,13 @@ export function openCoordinationDb({
     if (bounded) args.push(limit)
     return db.prepare(sql).all(...args).map(mapWait)
   }
+  function replaceInboxDeliveryKey(workId, seq, previousKey, idempotencyKey) {
+    ensureOpen()
+    return db.prepare(`
+      UPDATE inbox SET dsh_idempotency_key = ?
+      WHERE work_id = ? AND seq = ? AND dsh_idempotency_key IS ?
+    `).run(idempotencyKey, workId, seq, previousKey ?? null).changes === 1
+  }
   function getSnapshot({ botId, roomId } = {}) {
     ensureOpen()
     const works = listWorks({ botId, roomId, limit: 1000 })
@@ -3557,6 +3586,7 @@ export function openCoordinationDb({
     getCall,
     listCalls,
     listInbox,
+    replaceInboxDeliveryKey,
     listWaits,
     getSnapshot,
   }

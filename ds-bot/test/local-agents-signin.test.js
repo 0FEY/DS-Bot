@@ -382,6 +382,70 @@ test('cmdkeyHasTarget matches exact Windows Credential Manager targets across lo
   assert.equal(cmdkeyHasTarget('    Target: LegacyGeneric:target=gemini:antigravity\n', ''), false)
 })
 
+test('Grok CLI shows a cached browser login and clears it after logout (#2648)', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-grok-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const engine = ENGINES['local-grok-cli']
+  const probe = () => probeSignIn(engine.command, engine.signedIn, { home, env: {}, platform: 'win32' })
+  const dir = join(home, '.grok')
+  const file = join(dir, 'auth.json')
+  mkdirSync(dir)
+  assert.equal(await probe(), null)
+  for (const data of ['invalid json', '[]']) {
+    writeFileSync(file, data)
+    assert.equal(await probe(), null)
+  }
+  const old = '2020-01-01T00:00:00Z'
+  const session = { auth_mode: 'oidc', key: 'fixture', user_id: 'fixture', create_time: old }
+  const legacy = { ...session, auth_mode: 'web_login' }
+  const setSession = entry => writeFileSync(file, JSON.stringify({ first: legacy, second: entry }))
+  const refresh = { refresh_token: 'fixture', oidc_issuer: 'https://issuer.example', oidc_client_id: 'fixture' }
+  for (const entry of [
+    legacy, session, { ...session, ...refresh, key: ' ' }, { ...session, refresh_token: 'fixture' },
+    { ...session, expires_at: old }, { ...session, expires_at: 'invalid' },
+  ]) {
+    setSession(entry)
+    assert.equal(await probe(), null)
+  }
+  setSession({ ...session, create_time: new Date().toISOString() })
+  assert.equal(await probe(), true)
+  setSession({ ...session, expires_at: new Date(Date.now() + 86400000).toISOString() })
+  assert.equal(await probe(), true)
+  setSession({ ...session, ...refresh, expires_at: old })
+  const signedIn = await probe()
+  assert.equal(signedIn, true)
+  props = { agent: { ...engine, signedIn }, Row }
+  render()
+  assert.equal(text(collect(n => n.props?.className === 'bt-la-state')[0]), 'Signed in')
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in').length, 0)
+  writeFileSync(file, '{}')
+  assert.equal(await probe(), null)
+})
+
+test('Grok CLI uses the selected auth file before GROK_HOME or the default home (#2648)', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-grok-path-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const engine = ENGINES['local-grok-cli']
+  const probe = (env, options = {}) => probeSignIn(engine.command, engine.signedIn, { home, env, platform: 'win32', ...options })
+  const cache = JSON.stringify({ account: { auth_mode: 'oidc', key: 'fixture', user_id: 'fixture', create_time: new Date().toISOString() } })
+  mkdirSync(join(home, '.grok'))
+  writeFileSync(join(home, '.grok', 'auth.json'), cache)
+  const alternate = join(home, 'alternate')
+  mkdirSync(alternate)
+  assert.equal(await probe({ GROK_HOME: alternate }), null)
+  writeFileSync(join(alternate, 'auth.json'), cache)
+  assert.equal(await probe({ grok_home: alternate }), true)
+  const selected = join(home, 'selected.json')
+  const env = { GROK_HOME: alternate, GROK_AUTH_PATH: selected }
+  assert.equal(await probe(env), null)
+  writeFileSync(selected, cache)
+  assert.equal(await probe(env), true)
+  assert.equal(await probe({ GROK_AUTH_PATH: 'relative.json' }), null)
+  assert.equal(await probe({ GROK_AUTH_PATH: ' ' }), null)
+  assert.equal(await probe(env, { isolated: true }), null)
+  assert.equal(await probe({}, { isolated: true, extraEnv: { GROK_AUTH_PATH: selected } }), true)
+})
+
 test('CodeBuddy Code is signed in while its session file holds a login and it has not logged out (#1835)', async (t) => {
   const { signedIn, signIn } = ENGINES['local-codebuddy']
   assert.equal(signIn, 'codebuddy', 'codebuddy has no login subcommand; it signs in on first start')
