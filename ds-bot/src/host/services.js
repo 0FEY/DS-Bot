@@ -13,3 +13,18 @@ export function serviceOf(ctx, name) {
     return undefined
   }
 }
+
+// `ctx.root` is an experimental convenience DSH 0.2.2 exposes on every context.
+// Under Cordis strict inject (DSH 0.2.3+) a plugin context has no inherited `root`,
+// so even reading it — with optional chaining or not — throws
+// `cannot get property "root" without inject` synchronously. Every root lookup in
+// the host must go through here: it yields the root context when DSH provides one
+// and `undefined` when the read is refused, never throwing either way.
+export function rootOf(ctx) {
+  try {
+    const root = ctx?.root
+    return root !== null && typeof root === 'object' ? root : undefined
+  } catch {
+    return undefined
+  }
+}

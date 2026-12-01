@@ -10,7 +10,7 @@
 import { SOURCE_KIND } from './constants.js'
 import { isContextOnlySource } from './context-messages.js'
 import { isOverloadFailure, normalizeFailureCode } from './overload.js'
-import { serviceOf } from './services.js'
+import { rootOf, serviceOf } from './services.js'
 
 const DEFAULT_RECOVERY_WINDOW_MS = 60_000
 const CONGESTION_CODES = new Set(['TIMEOUT', 'RATE_LIMIT', 'SERVER', 'TRANSPORT'])
@@ -19,8 +19,13 @@ const CONGESTION_CODES = new Set(['TIMEOUT', 'RATE_LIMIT', 'SERVER', 'TRANSPORT'
 const GATE_STORES_KEY = Symbol.for('ds-bot:provider-gate-stores')
 const gateStores = () => (globalThis[GATE_STORES_KEY] ??= new WeakMap())
 
+// Prefer the application root context so all plugin fibers share one gate store.
+// Under Cordis strict inject (DSH 0.2.3+) reading `ctx.root` throws, so fall back
+// to the shared `llm` service object — the same stable identity every in-place
+// plugin reload re-reads — instead of touching the strict context proxy itself.
 function storeKeyOf(ctx) {
-  if (ctx?.root !== undefined && typeof ctx.root === 'object' && ctx.root !== null) return ctx.root
+  const root = rootOf(ctx)
+  if (root !== undefined) return root
   const llm = serviceOf(ctx, 'llm')
   if (llm !== undefined && typeof llm === 'object' && llm !== null) return llm
   return typeof ctx === 'object' && ctx !== null ? ctx : undefined
