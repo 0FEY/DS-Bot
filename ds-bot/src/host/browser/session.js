@@ -178,6 +178,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
   const unknownPageOrigins = new WeakMap()
   const crashedPages = new WeakSet()
   const downloadNotices = new WeakMap()
+  const snapshotRefs = new WeakMap()
   let current = page
   let pendingPageReady = Promise.resolve()
   let hold = null
@@ -314,6 +315,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       }
     }
     if (hold) lines.push('', `Waiting for the user (${hold.reason}): ${hold.note || 'take over, then the Bot resumes.'}`)
+    snapshotRefs.set(target, new Set([...yaml.matchAll(/\[ref=((?:f\d+)?e\d+)\]/g)].map(match => match[1])))
     const truncated = yaml.length > SNAPSHOT_LIMIT
     lines.push('', truncated ? yaml.slice(0, SNAPSHOT_LIMIT) : yaml)
     if (truncated) lines.push('(snapshot cut at 40000 characters)')
@@ -344,9 +346,18 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
     await settle()
     const normalized = normalizedRef(ref)
     const target = activePage()
-    const locator = target.locator(`aria-ref=${normalized}`)
+    let resolved = normalized
+    let locator = target.locator(`aria-ref=${resolved}`)
+    if (await locator.count() === 0 && /^e\d+$/.test(normalized)) {
+      const candidates = [...snapshotRefs.get(target) ?? []]
+        .filter(candidate => candidate === normalized || candidate.endsWith(normalized))
+      if (candidates.length === 1 && candidates[0] !== normalized) {
+        resolved = candidates[0]
+        locator = target.locator(`aria-ref=${resolved}`)
+      }
+    }
     if (await locator.count() === 0) throw missingRef(normalized)
-    return { target, locator, ref: normalized }
+    return { target, locator, ref: resolved }
   }
 
   async function focusedAction(target) {
@@ -632,14 +643,29 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         pending.reject(new Error(request.failure()?.errorText ?? 'the browser request failed'))
         pendingRequests.delete(request)
       }
-      target.on('request', onRequest)
-      target.on('requestfinished', onRequestFinished)
-      target.on('requestfailed', onRequestFailed)
+      const watchedPages = new Set()
+      const watchPage = page => {
+        if (watchedPages.has(page)) return
+        watchedPages.add(page)
+        page.on('request', onRequest)
+        page.on('requestfinished', onRequestFinished)
+        page.on('requestfailed', onRequestFailed)
+      }
+      const popups = []
+      const watchPopup = page => {
+        popups.push(page)
+        watchPage(page)
+      }
+      watchPage(target)
+      target.on('popup', watchPopup)
       try {
         await perform()
         if (target.isClosed() || crashedPages.has(target)) throw new Error('the browser page closed or crashed during the action')
         await waitForWriteRequests(requests)
         await settle()
+        for (const popup of popups) {
+          if (!popup.isClosed()) await popup.waitForLoadState('load', { timeout: actionTimeout })
+        }
         if (target.isClosed() || crashedPages.has(target)) throw new Error('the browser page closed or crashed during the action')
         // The posts the page sent while it settled.
         await waitForWriteRequests(requests)
@@ -648,9 +674,12 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       } catch (error) {
         return unknownResult(action, error, target)
       } finally {
-        target.off('request', onRequest)
-        target.off('requestfinished', onRequestFinished)
-        target.off('requestfailed', onRequestFailed)
+        target.off('popup', watchPopup)
+        for (const page of watchedPages) {
+          page.off('request', onRequest)
+          page.off('requestfinished', onRequestFinished)
+          page.off('requestfailed', onRequestFailed)
+        }
       }
     }, { target, waitForDownload: true })
   }
@@ -723,6 +752,17 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       return snapshotText()
     },
     snapshotText,
+    async snapshotData() {
+      const text = await snapshotText()
+      const items = []
+      for (const line of text.split('\n')) {
+        const match = /^\s*- ([a-z][\w-]*)(?: "([^"]*)")?[^\n]*\[ref=((?:f\d+)?e\d+)\]/.exec(line)
+        if (!match) continue
+        const [, type, name = '', ref] = match
+        items.push({ role: type === 'textbox' ? 'input' : type, type, name, ref })
+      }
+      return { text, items }
+    },
     async click(ref, options) {
       return this.clickWithOptions(ref, options)
     },

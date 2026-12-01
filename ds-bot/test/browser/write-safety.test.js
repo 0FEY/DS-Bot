@@ -35,6 +35,9 @@ function pageHtml() {
       <form method="post" action="/hang">
         <button type="submit">Publish delayed</button>
       </form>
+      <form method="post" action="/hang" target="_blank">
+        <button type="submit">Publish delayed blank</button>
+      </form>
       <p id="status"></p>
     `
 }
@@ -541,6 +544,33 @@ test('unknown POST results block repeats until the page is observed', { timeout:
   await gateScope.run(gate, () => session.click(findRef(nextSnapshot, 'Publish delayed')))
   assert.equal(actions.length, 2)
   assert.equal(fixture.counters.hang, 2)
+})
+
+test('a bare numeric ref resolves its frame-qualified form after navigation', async (t) => {
+  const { fixture, session } = await setup(t)
+  const gate = () => {}
+  let snapshot = await session.open(fixture.url)
+  snapshot = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Read link')))
+  snapshot = await session.open(fixture.url)
+  const qualified = findRef(snapshot, 'Publish')
+  assert.match(qualified, /^f\d+e\d+$/)
+  const bare = qualified.match(/e(\d+)$/)[1]
+  await gateScope.run(gate, () => session.click(bare))
+  await waitFor(() => fixture.counters.submit === 1)
+})
+
+test('a target=_blank POST form is observed in its new tab', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(fixture.url)
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish delayed blank')))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.match(result, /Do not repeat it/)
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+  assert.match(result, /Title: /)
+  assert.equal((await session.tabs()).length, 2)
 })
 
 test('browser_task driver tools inherit the outer authorization gate', async (t) => {
