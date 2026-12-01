@@ -397,15 +397,16 @@ describe('CI workflow separation and path classification', () => {
     assert.match(cutAllRuns, /--latest=false/u)
     assert.match(cutAllRuns, /chore\/merge-main-/u)
 
-    // test.yml and release.yml anchor Daily-Release-Train trailer checks strictly to release: v*
-    // commits touching ds-bot/package.json and keep fork PRs strictly outside daily-train opt-in.
+    // test.yml and release.yml anchor Daily-Release-Train trailer checks strictly to release: v<version>
+    // commits touching release metadata and keep fork PRs strictly outside daily-train opt-in.
     assert.match(milestoneRun, /--daily-train/u)
-    assert.match(milestoneRun, /--grep='\^release: v'.*-- ds-bot\/package\.json/u)
+    assert.match(milestoneRun, /--grep="\^release: v\$\{version_re\}\(\[\[:space:\]\]\|\$\)".*':\(top\)ds-bot\/package\.json' ':\(top\)CHANGELOG\.md' ':\(top\)ds-bot\/src\/shared\/release-notes-generated\.js'/u)
     const releaseWf = loadWorkflow('release.yml')
     const releaseValidateRuns = (releaseWf.jobs.validate.steps || []).map((s) => s.run || '').join('\n')
     assert.match(releaseValidateRuns, /<!-- daily-train -->/u)
-    assert.match(releaseValidateRuns, /--grep='\^release: v'.*-- ':\(top\)ds-bot\/package\.json'/u)
+    assert.match(releaseValidateRuns, /--grep="\^release: v\$\{version_re\}\(\[\[:space:\]\]\|\$\)".*HEAD\^\.\.HEAD -- ':\(top\)ds-bot\/package\.json' ':\(top\)CHANGELOG\.md' ':\(top\)ds-bot\/src\/shared\/release-notes-generated\.js'/u)
     assert.match(releaseValidateRuns, /--daily-train/u)
+    assert.match(cutAllRuns, /origin\/dev\.\."origin\/\$TARGET_BRANCH" -- ':\(top\)ds-bot\/package\.json' ':\(top\)CHANGELOG\.md' ':\(top\)ds-bot\/src\/shared\/release-notes-generated\.js'/u)
     assert.match(cutAllRuns, /was previously cut in daily mode/u)
     assert.match(cutAllRuns, /was previously cut in stable mode/u)
 
@@ -496,6 +497,29 @@ describe('CI workflow separation and path classification', () => {
       assert.ok(genuineArgs.includes('--daily-train'), 'release: v* commit with Daily-Release-Train trailer must pass --daily-train')
       const genuineReleaseArgs = runReleaseValidate({})
       assert.ok(genuineReleaseArgs.includes('--daily-train'), 'release.yml running from ds-bot/ must detect Daily-Release-Train trailer without PR body marker')
+
+      // Non-merge stable release (squash / fast-forward) after an earlier daily release must NOT
+      // inherit the historical Daily-Release-Train trailer from an ancestor commit.
+      writeFileSync(join(gateDir, 'ds-bot', 'package.json'), '{"version":"0.4.4"}\n')
+      g(['add', 'ds-bot/package.json'])
+      g(['commit', '-m', 'release: v0.4.4'])
+      const stableAfterDailyArgs = runGate({})
+      assert.ok(!stableAfterDailyArgs.includes('--daily-train'), 'test.yml must anchor trailer check to current v0.4.4, not older v0.4.3')
+      const stableAfterDailyReleaseArgs = runReleaseValidate({})
+      assert.ok(!stableAfterDailyReleaseArgs.includes('--daily-train'), 'release.yml must not walk back into ancestors to inherit old Daily-Release-Train trailer')
+
+      // Pre-bumped dev version: ds-bot/package.json already at 0.4.5 on dev, daily release commit
+      // only touches CHANGELOG.md; both workflows still detect Daily-Release-Train: true cleanly.
+      writeFileSync(join(gateDir, 'ds-bot', 'package.json'), '{"version":"0.4.5"}\n')
+      g(['add', 'ds-bot/package.json'])
+      g(['commit', '-m', 'chore: pre-bump 0.4.5 on dev'])
+      writeFileSync(join(gateDir, 'CHANGELOG.md'), '## [0.4.5]\n- daily\n')
+      g(['add', 'CHANGELOG.md'])
+      g(['commit', '-m', 'release: v0.4.5', '-m', 'Daily-Release-Train: true'])
+      const preBumpedGateArgs = runGate({})
+      assert.ok(preBumpedGateArgs.includes('--daily-train'), 'test.yml must detect daily-train commit touching CHANGELOG.md when package.json was pre-bumped')
+      const preBumpedReleaseArgs = runReleaseValidate({})
+      assert.ok(preBumpedReleaseArgs.includes('--daily-train'), 'release.yml must detect daily-train commit touching CHANGELOG.md when package.json was pre-bumped')
     } finally {
       rmSync(gateDir, { recursive: true, force: true })
     }

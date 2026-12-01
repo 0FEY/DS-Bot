@@ -180,7 +180,8 @@ jobs:
                 exit 1
               fi
             elif [ "$MODE" != "hotfix" ]; then
-              existing_release_msg="$(git log --no-merges --grep='^release: v' --format=%B origin/main.."origin/$TARGET_BRANCH" -- ':(top)ds-bot/package.json' 2>/dev/null || true)"
+              target_tag_re="${TARGET_TAG//./\\.}"
+              existing_release_msg="$(git log --no-merges -E --grep="^release: ${target_tag_re}([[:space:]]|$)" --format=%B origin/dev.."origin/$TARGET_BRANCH" -- ':(top)ds-bot/package.json' ':(top)CHANGELOG.md' ':(top)ds-bot/src/shared/release-notes-generated.js' 2>/dev/null || true)"
               had_daily=false
               if grep -qE '^Daily-Release-Train:\s*true$' <<< "$existing_release_msg"; then
                 had_daily=true

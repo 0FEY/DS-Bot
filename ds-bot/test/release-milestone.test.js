@@ -675,6 +675,149 @@ describe('release milestone gate', () => {
       await new Promise(resolve => server.close(resolve))
     }
   })
+
+  it('excludes reverted commit-message and timeline-PR fixes in baseRef..headRef while respecting re-reverts and later replacement PRs', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-milestone-revert-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }))
+    const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+    const g = (args) => {
+      const r = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8', env: gitEnv })
+      assert.equal(r.status, 0, r.stderr)
+      return r.stdout.trim()
+    }
+    g(['init', '-b', 'main'])
+    g(['config', 'user.email', 'test@example.com'])
+    g(['config', 'user.name', 'Test'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'base'])
+    const mainSha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/main', mainSha])
+
+    // 1. Commit-message fix (#201) then reverted (revert message quotes "Fixes #201").
+    writeFileSync(join(dir, 'file.txt'), 'fix-201\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: issue 201 (Fixes #201)'])
+    const fix201Sha = g(['rev-parse', 'HEAD'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Revert "fix: issue 201 (Fixes #201)"', '-m', `This reverts commit ${fix201Sha}.`])
+    const revert201Sha = g(['rev-parse', 'HEAD'])
+
+    // 2. Timeline-only PR (#2555 fixing #2432) merged then reverted before release.
+    writeFileSync(join(dir, 'feature.txt'), 'pr-2555\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Merge pull request #2555 from acme/feat-2432'])
+    const pr2555Sha = g(['rev-parse', 'HEAD'])
+    writeFileSync(join(dir, 'feature.txt'), '')
+    g(['add', '.'])
+    g(['commit', '-m', 'Revert "Merge pull request #2555 from acme/feat-2432"', '-m', `This reverts commit ${pr2555Sha}.`])
+    g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
+
+    assert.deepEqual([...collectClosingIssuesFromGit({ baseRef: 'origin/main', headRef: 'origin/dev', repo: 'acme/rev', cwd: dir })], [])
+
+    let replacementPr = null
+    const server = createServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1')
+      res.setHeader('content-type', 'application/json')
+      if (url.pathname === '/repos/acme/rev/milestones') {
+        res.end(JSON.stringify([{ number: 4, title: 'v0.4.3', state: 'open', open_issues: 1 }]))
+        return
+      }
+      if (url.pathname === '/repos/acme/rev/issues' && url.searchParams.get('milestone') === '4') {
+        res.end(JSON.stringify([{ number: 2432, title: 'Tracking item', state: 'open', labels: [{ name: 'enhancement' }] }]))
+        return
+      }
+      if (url.pathname === '/repos/acme/rev/issues' && url.searchParams.get('labels') === 'release-blocker') {
+        res.end(JSON.stringify([{ number: 201, title: 'Critical regression', state: 'open', labels: [{ name: 'release-blocker' }] }]))
+        return
+      }
+      if (url.pathname === '/repos/acme/rev/issues/201/timeline') {
+        res.end(JSON.stringify([]))
+        return
+      }
+      if (url.pathname === '/repos/acme/rev/issues/2432/timeline') {
+        const refs = [{
+          event: 'cross-referenced',
+          source: { issue: { number: 2555, state: 'closed', pull_request: {}, repository: { full_name: 'acme/rev' } } },
+        }]
+        if (replacementPr) {
+          refs.push({
+            event: 'cross-referenced',
+            source: { issue: { number: 2556, state: 'closed', pull_request: {}, repository: { full_name: 'acme/rev' } } },
+          })
+        }
+        res.end(JSON.stringify(refs))
+        return
+      }
+      if (url.pathname === '/repos/acme/rev/pulls/2555') {
+        res.end(JSON.stringify({
+          number: 2555,
+          merged: true,
+          merged_at: '2026-11-29T00:00:00Z',
+          base: { ref: 'dev' },
+          title: 'feat: tracking item',
+          body: 'Fixes #2432',
+          merge_commit_sha: pr2555Sha,
+        }))
+        return
+      }
+      if (url.pathname === '/repos/acme/rev/pulls/2556' && replacementPr) {
+        res.end(JSON.stringify(replacementPr))
+        return
+      }
+      res.statusCode = 404
+      res.end(JSON.stringify({ message: 'Not Found' }))
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => new Promise(resolve => server.close(resolve)))
+    const apiBase = `http://127.0.0.1:${String(server.address().port)}`
+
+    // Both reverted fixes must be excluded: blocker #201 still blocks, and non-blocker #2432 is NOT emitted as resolvedPendingMain.
+    const revertedRes = await runReleaseMilestoneCheck({
+      version: 'v0.4.3',
+      repo: 'acme/rev',
+      apiBase,
+      baseRef: 'origin/main',
+      headRef: 'origin/dev',
+      cwd: dir,
+      dailyTrain: true,
+    })
+    assert.equal(revertedRes.ok, false)
+    assert.deepEqual(revertedRes.blockingItems.map(i => i.number), [201])
+    assert.deepEqual(revertedRes.resolvedPendingMain, [])
+
+    // 3. Re-reverting the revert restores #201, and a replacement PR #2556 restores #2432.
+    writeFileSync(join(dir, 'file.txt'), 'fix-201\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Revert "Revert fix 201"', '-m', `This reverts commit ${revert201Sha}.`])
+    writeFileSync(join(dir, 'feature.txt'), 'pr-2556\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Merge pull request #2556 from acme/feat-2432-v2'])
+    const pr2556Sha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/dev', pr2556Sha])
+    replacementPr = {
+      number: 2556,
+      merged: true,
+      merged_at: '2026-11-30T00:00:00Z',
+      base: { ref: 'dev' },
+      title: 'feat: tracking item v2',
+      body: 'Fixes #2432',
+      merge_commit_sha: pr2556Sha,
+    }
+
+    const restoredRes = await runReleaseMilestoneCheck({
+      version: 'v0.4.3',
+      repo: 'acme/rev',
+      apiBase,
+      baseRef: 'origin/main',
+      headRef: 'origin/dev',
+      cwd: dir,
+      dailyTrain: true,
+    })
+    assert.equal(restoredRes.ok, true, restoredRes.message)
+    assert.deepEqual(restoredRes.resolvedPendingMain.map(i => i.number).sort((a, b) => a - b), [201, 2432])
+  })
 })
 
 describe('Windows test shard runner', () => {

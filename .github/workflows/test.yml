@@ -431,12 +431,14 @@ jobs:
           fi
           # Fork PRs may receive a restricted token; gracefully skip only on 401/403.
           # Only same-repository PRs may opt into daily-train blocker-only gating, and commit-trailer
-          # detection is anchored strictly to `release: v*` commits touching ds-bot/package.json so an
-          # ordinary dev commit body cannot smuggle a trailer to downgrade a stable release gate.
+          # detection is anchored strictly to `release: v<version>` commits touching release metadata
+          # (ds-bot/package.json, CHANGELOG.md, or release-notes-generated.js) so an ordinary dev
+          # commit body cannot smuggle a trailer and pre-bumped dev versions still match cleanly.
           if [ "$IS_FORK" = "true" ]; then
             args+=(--allow-missing-token)
           else
-            release_commit_msg="$(git log --no-merges --grep='^release: v' --format=%B origin/main..HEAD -- ds-bot/package.json 2>/dev/null || true)"
+            version_re="${version//./\\.}"
+            release_commit_msg="$(git log --no-merges -E --grep="^release: v${version_re}([[:space:]]|$)" --format=%B origin/main..HEAD -- ':(top)ds-bot/package.json' ':(top)CHANGELOG.md' ':(top)ds-bot/src/shared/release-notes-generated.js' 2>/dev/null || true)"
             if grep -Fq '<!-- daily-train -->' <<< "$PR_BODY" \
               || grep -qE '^Daily-Release-Train:\s*true$' <<< "$release_commit_msg"; then
               args+=(--daily-train)

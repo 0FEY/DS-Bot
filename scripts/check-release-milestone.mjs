@@ -118,8 +118,115 @@ export function extractClosingIssueNumbers(text, repo = DEFAULT_REPO) {
   return numbers
 }
 
+const REVERT_COMMIT_RE = /^\s*This reverts commit ([0-9a-f]{7,40})\b/gimu
+
+function isShaInSet(sha, shaSet) {
+  if (!sha || !shaSet || shaSet.size === 0) return false
+  const needle = String(sha).trim().toLowerCase()
+  if (needle.length < 7) return false
+  if (shaSet.has(needle)) return true
+  for (const entry of shaSet) {
+    if (entry.startsWith(needle) || needle.startsWith(entry)) return true
+  }
+  return false
+}
+
 /**
- * Collect issue numbers closed by commits in `baseRef..headRef` in a local git checkout.
+ * Inspect `baseRef..headRef` chronologically (`git log --reverse`) to collect effective closing
+ * issue numbers and effective reverted commit SHAs (respecting revert and re-revert chains).
+ * Never throws when git history or refs are unavailable.
+ */
+export function collectGitRangeState({
+  baseRef = 'origin/main',
+  headRef = 'HEAD',
+  repo = DEFAULT_REPO,
+  cwd = process.cwd(),
+} = {}) {
+  const empty = { closingIssues: new Set(), revertedShas: new Set() }
+  if (!headRef || !baseRef) return empty
+  const res = spawnSync('git', ['log', '--reverse', '--format=%H%x1f%B%x1e', `${baseRef}..${headRef}`], {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  })
+  if (res.status !== 0 || !res.stdout) return empty
+
+  const commits = []
+  const bySha = new Map()
+  const externalReverts = new Map()
+
+  const findCommit = (refSha) => {
+    const exact = bySha.get(refSha)
+    if (exact) return exact
+    let matched = null
+    for (const c of commits) {
+      if (c.sha.startsWith(refSha)) {
+        if (matched !== null) return null
+        matched = c
+      }
+    }
+    return matched
+  }
+
+  const toggleTarget = (refSha, visited = new Set()) => {
+    if (!refSha || visited.has(refSha)) return
+    visited.add(refSha)
+    const target = findCommit(refSha)
+    if (target) {
+      target.active = !target.active
+      for (const nested of target.revertedTargets) {
+        toggleTarget(nested, visited)
+      }
+      return
+    }
+    externalReverts.set(refSha, (externalReverts.get(refSha) || 0) + 1)
+  }
+
+  for (const record of res.stdout.split('\x1e')) {
+    if (!record) continue
+    const sep = record.indexOf('\x1f')
+    if (sep <= 0) continue
+    const sha = record.slice(0, sep).trim().toLowerCase()
+    const body = record.slice(sep + 1)
+    if (!/^[0-9a-f]{7,40}$/u.test(sha)) continue
+    const revertedTargets = []
+    for (const match of body.matchAll(REVERT_COMMIT_RE)) {
+      revertedTargets.push(match[1].toLowerCase())
+    }
+    const entry = {
+      sha,
+      body,
+      revertedTargets,
+      isRevert: revertedTargets.length > 0,
+      active: true,
+    }
+    commits.push(entry)
+    bySha.set(sha, entry)
+    for (const targetSha of revertedTargets) {
+      toggleTarget(targetSha)
+    }
+  }
+
+  const closingIssues = new Set()
+  const revertedShas = new Set()
+  for (const c of commits) {
+    if (!c.active) {
+      revertedShas.add(c.sha)
+    } else if (!c.isRevert) {
+      for (const num of extractClosingIssueNumbers(c.body, repo)) {
+        closingIssues.add(num)
+      }
+    }
+  }
+  for (const [sha, count] of externalReverts.entries()) {
+    if (count % 2 === 1) revertedShas.add(sha)
+  }
+  return { closingIssues, revertedShas }
+}
+
+/**
+ * Collect effective issue numbers closed by commits in `baseRef..headRef` in a local git checkout
+ * (excluding commits reverted later in the same range).
  * Never throws when git history or refs are unavailable (returns an empty Set).
  */
 export function collectClosingIssuesFromGit({
@@ -128,14 +235,7 @@ export function collectClosingIssuesFromGit({
   repo = DEFAULT_REPO,
   cwd = process.cwd(),
 } = {}) {
-  if (!headRef || !baseRef) return new Set()
-  const res = spawnSync('git', ['log', '--format=%B', `${baseRef}..${headRef}`], {
-    cwd,
-    encoding: 'utf8',
-    maxBuffer: 16 * 1024 * 1024,
-  })
-  if (res.status !== 0 || !res.stdout) return new Set()
-  return extractClosingIssueNumbers(res.stdout, repo)
+  return collectGitRangeState({ baseRef, headRef, repo, cwd }).closingIssues
 }
 
 function isCommitAncestor(commitSha, headRef, cwd = process.cwd()) {
@@ -588,6 +688,7 @@ async function isIssueFixedInDevViaTimeline({
   headRef,
   cwd,
   checkAncestry,
+  revertedShas = null,
 }) {
   const base = apiBase.replace(/\/+$/u, '')
   const allowedOrigin = new URL(base).origin
@@ -614,15 +715,17 @@ async function isIssueFixedInDevViaTimeline({
     const closedByBody = extractClosingIssueNumbers(`${pr.title || ''}\n${pr.body || ''}`, repo)
     if (!closedByBody.has(issueNumber)) continue
     if (checkAncestry) {
-      // Must be merged into headRef (e.g. dev) AND NOT already present on baseRef (main),
-      // so an issue reopened after an earlier shipped release is never falsely exempted by its old PR.
+      // Must be merged into headRef (e.g. dev), NOT already present on baseRef (main), and NOT
+      // reverted later within baseRef..headRef, so reopened or reverted fixes are never falsely
+      // exempted or auto-closed.
       if (
         isCommitAncestor(pr.merge_commit_sha, headRef, cwd)
         && (!baseRef || !isCommitAncestor(pr.merge_commit_sha, baseRef, cwd))
+        && !isShaInSet(pr.merge_commit_sha, revertedShas)
       ) {
         return true
       }
-    } else if (pr.base?.ref === 'dev') {
+    } else if (pr.base?.ref === 'dev' && !isShaInSet(pr.merge_commit_sha, revertedShas)) {
       return true
     }
   }
@@ -664,6 +767,7 @@ export async function runReleaseMilestoneCheck({
   let openItems = []
   let releaseBlockerItems = []
   let gitClosingIssues = []
+  let gitRevertedShas = new Set()
   const resolvedSet = new Set(
     [...(resolvedIssueNumbers || [])].map(Number).filter(n => Number.isSafeInteger(n) && n > 0),
   )
@@ -675,9 +779,10 @@ export async function runReleaseMilestoneCheck({
     )
 
     if (headRef) {
-      const fromGit = collectClosingIssuesFromGit({ baseRef, headRef, repo, cwd })
-      gitClosingIssues = [...fromGit].sort((a, b) => a - b)
-      for (const num of fromGit) resolvedSet.add(num)
+      const rangeState = collectGitRangeState({ baseRef, headRef, repo, cwd })
+      gitClosingIssues = [...rangeState.closingIssues].sort((a, b) => a - b)
+      gitRevertedShas = rangeState.revertedShas
+      for (const num of rangeState.closingIssues) resolvedSet.add(num)
     }
 
     const milestone = findMilestoneForVersion(milestones, parsed.tag)
@@ -724,6 +829,7 @@ export async function runReleaseMilestoneCheck({
             headRef,
             cwd,
             checkAncestry: hasLocalHead,
+            revertedShas: gitRevertedShas,
           })
           if (fixedInDev) resolvedSet.add(num)
         }
