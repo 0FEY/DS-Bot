@@ -746,7 +746,7 @@ export function install(rt) {
   const pendingAttachWorks = new Set()
   /** @type {ReturnType<typeof setTimeout> | null} */
   let retryTimer = null
-  let retryDelayMs = SCHEDULER_RETRY_INITIAL_MS
+  let retryDelayMs = 0
   const idleWatchers = new Set()
   const isStopped = db => disposed || !db || db.readonly || db.isClosed()
 
@@ -836,11 +836,11 @@ export function install(rt) {
     }
     if (!hasReady) {
       clearRetryTimer()
-      retryDelayMs = initialMs
+      retryDelayMs = 0
       return
     }
     watchBusySessionsForIdle()
-    if (madeProgress) retryDelayMs = initialMs
+    if (madeProgress) retryDelayMs = 0
     if (retryTimer !== null) return
     const delay = Math.min(Math.max(retryDelayMs, initialMs), maxMs)
     retryDelayMs = Math.min(delay * 2, maxMs)
@@ -1081,7 +1081,9 @@ export function install(rt) {
         agent.followup(message, { idempotencyKey: deliveryKey })
       }
       enqueued = true
-      await rt.markTaskDispatched?.(sessionId)
+      await Promise.resolve(rt.markTaskDispatched?.(sessionId)).catch(err => {
+        rt.warn?.('ds-bot: marking task %s dispatched failed: %s', sessionId, err?.message ?? err)
+      })
       await ctx.sessions?.flush?.(agent.session)
       markBatchPairExchangesDelivered(work, unreadMessages, sessionId)
       return 'dispatched'
@@ -1138,6 +1140,11 @@ export function install(rt) {
       if (status.status === 'running' || status.status === 'queued') {
         activeClaims.set(sessionId, claimRecord)
         activeWorkClaims.set(work.workId, sessionId)
+        await Promise.resolve(rt.markTaskDispatched?.(sessionId)).catch(err => {
+          rt.warn?.('ds-bot: marking task %s dispatched after live adoption failed: %s', sessionId, err?.message ?? err)
+        })
+        markBatchPairExchangesDelivered(work, unreadMessages, sessionId)
+        if (error && typeof error === 'object') error.delivered = true
       } else {
         coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: status })
       }
@@ -1569,6 +1576,7 @@ export function install(rt) {
     activeWorkClaims.set(work.workId, sessionId)
 
     if (deliveryStatus?.status !== 'queued') {
+      await Promise.resolve(rt.markTaskDispatched?.(sessionId)).catch(() => {})
       markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
       return { adopted: true, woken: false }
     }
@@ -1577,6 +1585,7 @@ export function install(rt) {
       await rt.ensureCapabilities?.(sessionId)
       const agent = await rt.resolveAgent(sessionId)
       if (agent.status === 'running') {
+        await Promise.resolve(rt.markTaskDispatched?.(sessionId)).catch(() => {})
         markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
         return { adopted: true, woken: false }
       }
@@ -1597,6 +1606,7 @@ export function install(rt) {
           if (target === 'next-step' && typeof agent.steer === 'function') agent.steer(msg)
           else agent.followup(msg)
         }
+        await Promise.resolve(rt.markTaskDispatched?.(sessionId)).catch(() => {})
         await ctx.sessions?.flush?.(agent.session)
         markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
         return { adopted: true, woken: true }
@@ -1619,6 +1629,7 @@ export function install(rt) {
       if (reconciled.action === 'adopt_live') {
         activeClaims.set(sessionId, claimRecord)
         activeWorkClaims.set(work.workId, sessionId)
+        await Promise.resolve(rt.markTaskDispatched?.(sessionId)).catch(() => {})
       } else if (reconciled.settled && (reconciled.action === 'settled' || reconciled.action === 'failed' || reconciled.action === 'stopped')) {
         emitWorkSettled({
           outcome: reconciled.action === 'settled' ? 'done' : reconciled.action,

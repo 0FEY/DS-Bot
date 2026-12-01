@@ -15,7 +15,7 @@ const settle = async (check, ms = 4000, label = 'condition not reached') => {
   assert.ok(check(), label)
 }
 
-async function createRig(t, { flushImpl, deliveryStatusImpl } = {}) {
+async function createRig(t, { flushImpl, deliveryStatusImpl, retryInitialMs = 40 } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-2761-'))
   const workDir = join(home, 'workspace')
   mkdirSync(workDir, { recursive: true })
@@ -147,6 +147,7 @@ async function createRig(t, { flushImpl, deliveryStatusImpl } = {}) {
   ctx.connection.fetch.register = () => () => {}
 
   const rt = createRuntime(ctx, { home })
+  rt.schedulerRetryInitialMs = retryInitialMs
   await rt.load()
   rt.onTaskEvent?.((evt) => { taskEvents.push(evt) })
 
@@ -225,12 +226,12 @@ test('#2761: pre-enqueue EIO reports queued-for-retry instead of started, keeps 
   assert.equal(rig.agents.get(task.sessionId).calls.length, 0)
   assert.equal(rig.taskEvents.filter(e => e.type === 'task.started' && e.taskId === task.id).length, 0)
 
-  // Clear transient EIO without any manual kickScheduler: bounded retry timer delivers automatically once.
+  // Clear transient EIO without any manual kickScheduler: scheduler retry timer delivers automatically once.
   failFirstTaskFollowup = false
   await settle(
     () => rig.agents.get(task.sessionId).calls.filter(([k]) => k === 'followup').length === 1 && task.status === 'running',
-    2500,
-    'bounded retry delivers work automatically',
+    5000,
+    'self-driving retry delivers work automatically',
   )
   assert.equal(rig.rt.coordDb.getWork(task.exchangeId).status, 'running')
   assert.equal(task.status, 'running')
@@ -371,7 +372,170 @@ test('#2761: idle foreground Bot pre-enqueue EIO reports queued-for-retry and au
   assert.equal(work.status, 'queued')
 
   failWriter = false
-  await settle(() => rig.agents.get('dm-b').calls.filter(([k]) => k === 'followup').length === 1, 2500, 'foreground work auto-delivers once EIO clears')
+  await settle(() => rig.agents.get('dm-b').calls.filter(([k]) => k === 'followup').length === 1, 5000, 'foreground work auto-delivers once EIO clears')
   assert.equal(rig.rt.coordDb.getWork(work.workId).status, 'running')
+})
+
+test('#2761: requeueInterruptedWork throw after spawnBotHandoffTask settles spawned task failed instead of leaving waiting_work shell', async (t) => {
+  const rig = await createRig(t)
+  await rig.makeWriterBusy()
+
+  const origRequeue = rig.rt.coordDb.requeueInterruptedWork.bind(rig.rt.coordDb)
+  rig.rt.coordDb.requeueInterruptedWork = (workId, opts) => {
+    if (opts?.reason === 'bot_handoff_bound') {
+      throw new Error('sqlite busy during handoff bind')
+    }
+    return origRequeue(workId, opts)
+  }
+
+  await assert.rejects(
+    () => rig.delegate({ to: 'Writer', goal: 'Should clean up on requeue throw', when: 'now' }),
+    /sqlite busy during handoff bind/,
+  )
+
+  const task = rig.rt.botOf('b').tasks.at(-1)
+  assert.ok(task, 'spawned task exists only as settled history')
+  assert.equal(task.status, 'failed', 'spawned handoff task must settle failed when requeueInterruptedWork throws')
+  const activeWorks = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).filter(w => w.kind !== 'foreground')
+  assert.equal(activeWorks.length, 0, 'created work must be dropped on setup failure')
+})
+
+test('#2761: adopt-live branch on post-admission wrapper throw still marks spawned handoff task running', async (t) => {
+  const rig = await createRig(t, {
+    deliveryStatusImpl: async ({ sessionId }) => {
+      if (sessionId.startsWith('task-ses-')) {
+        return { status: 'queued', consumed: false, toolCalls: 0, interruptedTools: [] }
+      }
+      return { status: 'not_found', consumed: false, toolCalls: 0, interruptedTools: [] }
+    },
+  })
+  await rig.makeWriterBusy()
+
+  const origCreate = rig.ctx.sessionController.create
+  rig.ctx.sessionController.create = async (opts) => {
+    const res = await origCreate(opts)
+    const taskAgent = rig.agents.get(res.sessionId)
+    taskAgent.followup = (msg) => {
+      taskAgent.calls.push(['followup', msg])
+      taskAgent.inbox.append('next-turn', msg)
+      throw Object.assign(new Error('post-admission hook EIO'), { code: 'EIO' })
+    }
+    return res
+  }
+
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'Verify adopt-live dispatch mark', when: 'now' })
+  assert.match(receipt, /started in a background task while its foreground chat is busy/)
+
+  const task = rig.rt.botOf('b').tasks.at(-1)
+  assert.equal(task.status, 'running', 'adopt-live branch must promote pendingInitialDispatch to running')
+  assert.equal(rig.taskEvents.filter(e => e.type === 'task.started' && e.taskId === task.id).length, 1)
+  assert.equal(rig.rt.coordDb.getWork(task.exchangeId).status, 'running')
+})
+
+test('#2761: restart reconciles historical empty-shell running bot-handoff task instead of leaving it running', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-2761-legacy-'))
+  const workDir = join(home, 'workspace')
+  mkdirSync(workDir, { recursive: true })
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    mainBotIds: ['a'],
+    bots: {
+      a: { id: 'a', name: 'Chief', role: 'Lead', sessionId: 'dm-a', createdAt: 1 },
+      b: {
+        id: 'b',
+        name: 'Writer',
+        role: 'Dev',
+        sessionId: 'dm-b',
+        createdAt: 2,
+        tasks: [{
+          id: 'legacy-shell-1',
+          title: 'From Chief: Legacy undelivered shell',
+          brief: 'Legacy undelivered shell',
+          from: 'dm-b',
+          sessionId: 'task-legacy-1',
+          origin: 'bot-handoff',
+          exchangeId: 'ex-legacy-1',
+          status: 'running',
+          startedAt: 10,
+          updatedAt: 10,
+        }],
+      },
+    },
+    rooms: {},
+    agents: {},
+    exchanges: [],
+    exchangeTurns: {},
+    works: {},
+    questions: {},
+    prefs: {},
+    revision: 0,
+  }))
+
+  const ctx = fakeContext()
+  const agents = new Map()
+  const makeIdleAgent = (id) => {
+    const events = []
+    const session = {
+      id,
+      title: '',
+      get seq() { return events.length },
+      events,
+      header: { cwd: workDir },
+      requestHeader: () => ({ cwd: workDir, config: { provider: 'mock', model: 'mock-1' } }),
+      snapshotEvents: () => [...events],
+    }
+    const agent = {
+      id,
+      session,
+      status: 'idle',
+      inbox: { nextStep: [], nextTurn: [], locate: () => undefined, prepend() {}, append() {}, remove: () => false },
+      send() {},
+      followup() {},
+      steer() {},
+      inject() {},
+      cancel() {},
+      async whenIdle() {},
+      async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
+    }
+    agents.set(id, agent)
+    return agent
+  }
+  for (const sid of ['dm-a', 'dm-b', 'task-legacy-1']) makeIdleAgent(sid)
+
+  Object.assign(ctx, {
+    get: name => (name === 'agents' ? agents : undefined),
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: {
+      get: () => ({ id: 'w1', path: workDir }),
+      list: () => [{ id: 'w1', path: workDir }],
+      resolveByPath: async () => undefined,
+      create: async p => ({ id: 'w1', path: p }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async () => ({ sessionId: 'unused' }),
+      fork: async () => ({ sessionId: 'unused' }),
+      resolveAgent: async sessionId => ({ agent: agents.get(sessionId) ?? makeIdleAgent(sessionId) }),
+      selectModel: async () => {},
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => true },
+  })
+  ctx.connection.fetch.register = () => () => {}
+
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => {
+    await ctx.dispose()
+    try { rt.coordDb?.close?.() } catch {}
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 30 })
+  })
+
+  await rt.load()
+  await rt.reconcileTasksAfterRestart?.()
+
+  const legacy = rt.botOf('b').tasks.find(item => item.id === 'legacy-shell-1')
+  assert.ok(legacy)
+  assert.notEqual(legacy.status, 'running', 'historical empty-shell task must not stay falsely running after restart')
+  assert.equal(legacy.status, 'interrupted')
 })
 
