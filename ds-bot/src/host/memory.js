@@ -363,14 +363,21 @@ export function install(rt) {
   const mainLimit = scope => state.prefs.memoryLimits?.[scope.kind] ?? MEMORY_LIMITS[scope.kind]
   const fileName = file => (file.topic === undefined ? MAIN : `topic [[${file.topic}]]`)
 
-  async function writeText(path, text) {
+  async function writeText(path, text, check) {
     await mkdir(dirname(path), { recursive: true })
     // The temporary name sits next to the file and stays short however long the
     // file's own name is: a legal name near the system's per-name limit must
     // still write, and one made of the whole path would not.
     const temp = join(dirname(path), `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
     await writeFile(temp, text, 'utf8')
-    await replaceFile(temp, path)
+    if (check === undefined) return replaceFile(temp, path)
+    try {
+      check()
+      await replaceFile(temp, path, check)
+    } catch (error) {
+      await unlink(temp).catch(() => {})
+      throw error
+    }
   }
   let writing = Promise.resolve()
   const queued = (job) => {
@@ -989,14 +996,17 @@ export function install(rt) {
     return changes
   }
 
-  async function publish({ op, scope, steps, row }) {
+  async function publish({ op, scope, steps, row, signal }) {
     const id = randomUUID()
     const time = nextRowTime()
     const record = pendingRecord({ id, time, op, scope, steps, row: { ...row, mainChanges: await mainChangesAsync(scope, steps, row) } })
     // The record has to be readable back, so its size is checked before the change
     // is accepted: a record that cannot be read would stop the memory for good.
     const text = serializePending(record)
-    await writeText(pendingPath(root), text)
+    await writeText(pendingPath(root), text, signal === undefined ? undefined : () => {
+      signal.throwIfAborted()
+      if (!reviewOn()) throw new DOMException('Automatic memory review is off', 'AbortError')
+    })
     try {
       await applySteps(steps)
       await journalRow(record.row)
@@ -1244,7 +1254,7 @@ export function install(rt) {
     return { written, room, steps: [...steps, ...room.steps] }
   }
 
-  async function addEntryNow({ scope, topic, text, meta, actor, label, moving = false }) {
+  async function addEntryNow({ scope, topic, text, meta, actor, label, moving = false, signal }) {
     writable(scope, actor)
     const files = await loadScopeAsync(scope)
     const entries = allEntries(files)
@@ -1276,7 +1286,7 @@ export function install(rt) {
     const fresh = target === undefined
     if (fresh) target = { topic: name, file: `${name}.md`, path: join(dirOf(scope), `${name}.md`), content: '', ...parseMemory(`# ${name}\n`) }
     const { written, room, steps } = insertWithRoom(files, scope, target, line)
-    await publish({ op: 'add', scope: scopeKey(scope), steps, row: { op: 'add', scope: scopeKey(scope), file: target.file, ...actorOf(actor), after: line, ...movedRow(room) } })
+    await publish({ op: 'add', scope: scopeKey(scope), steps, row: { op: 'add', scope: scopeKey(scope), file: target.file, ...actorOf(actor), after: line, ...movedRow(room) }, signal })
     noteNews(scope, actor, 'add', line)
     const where = target === main ? MAIN : fresh ? `the new topic [[${name}]], linked from MEMORY.md` : `topic [[${name}]]`
     const after = target === main ? room.lines : written
@@ -1313,7 +1323,7 @@ export function install(rt) {
   }
 
   // The entry keeps its place; `topic` only narrows where to look.
-  function replaceEntry({ scope, topic, match, text, meta, actor, label, topicOnly = false }) {
+  function replaceEntry({ scope, topic, match, text, meta, actor, label, topicOnly = false, signal }) {
     return queued(async () => {
       await recoverPending()
       writable(scope, actor)
@@ -1346,13 +1356,14 @@ export function install(rt) {
         scope: scopeKey(scope),
         steps: [writeStep(old.file.path, joinLines(room.lines)), ...room.steps],
         row: { op: 'replace', scope: scopeKey(scope), file: old.file.file, ...actorOf(actor), before, after: line, ...movedRow(room) },
+        signal,
       })
       noteNews(scope, actor, 'replace', line)
       return { changed: true, file: old.file, message: `Updated in ${label} (${fileName(old.file)}): "${old.text}" is now "${text}".${movedNote(room)}` }
     })
   }
 
-  function removeEntry({ scope, topic, match, actor, label, topicOnly = false }) {
+  function removeEntry({ scope, topic, match, actor, label, topicOnly = false, signal }) {
     return queued(async () => {
       await recoverPending()
       writable(scope, actor)
@@ -1361,11 +1372,11 @@ export function install(rt) {
       if (topicOnly && old.file.topic === undefined) {
         throw Object.assign(new Error('Removing a team entry that every conversation reads requires always: true. Pass always: true only if you intend to delete an always-loaded entry from team MEMORY.md.'), { code: DENIED })
       }
-      return removeEntryNow({ scope, files, old, actor, label })
+      return removeEntryNow({ scope, files, old, actor, label, signal })
     })
   }
 
-  async function removeEntryNow({ scope, files, old, actor, label }) {
+  async function removeEntryNow({ scope, files, old, actor, label, signal }) {
     const before = old.file.lines[old.line]
     const lines = old.file.lines.filter((_line, index) => index !== old.line)
     // A topic left with nothing but its title (or `> about` note) goes, and so does its link.
@@ -1383,6 +1394,7 @@ export function install(rt) {
       scope: scopeKey(scope),
       steps,
       row: { op: 'remove', scope: scopeKey(scope), file: old.file.file, ...actorOf(actor), before, ...(empty ? { removedTopic: true } : {}) },
+      signal,
     })
     noteNews(scope, actor, 'remove', before)
     return { changed: true, file: old.file, message: `Removed from ${label} (${fileName(old.file)}): "${old.text}", all of it, so save again with bot_remember any part that is still true. The change log keeps a copy.${empty ? ` The topic [[${old.file.topic}]] was empty, so it is gone too.` : ''}` }

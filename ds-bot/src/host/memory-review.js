@@ -382,11 +382,11 @@ export function installReview(rt, memory) {
         continue
       }
       try {
-        if (op === 'add') done.push(await addEntry({ scope, topic, text, meta, actor, label }))
-        else if (op === 'edit') done.push(await replaceEntry({ scope, topic: target.file.topic, match: targetMatch(target), text, meta, actor, label }))
-        else if (op === 'remove') done.push(await removeEntry({ scope, topic: target.file.topic, match: targetMatch(target), actor, label }))
+        if (op === 'add') done.push(await addEntry({ scope, topic, text, meta, actor, label, signal }))
+        else if (op === 'edit') done.push(await replaceEntry({ scope, topic: target.file.topic, match: targetMatch(target), text, meta, actor, label, signal }))
+        else if (op === 'remove') done.push(await removeEntry({ scope, topic: target.file.topic, match: targetMatch(target), actor, label, signal }))
       } catch (failure) {
-        if (failure?.code === GONE) return counts()
+        if (signal.aborted || !reviewOn() || failure?.code === GONE) return counts()
         // The change is named by its text and where it was headed, so the
         // diagnostics say what was not kept, not only why.
         const held = op === 'remove' ? `the removal of "${clip(target.text, 160)}"` : `the entry "${clip(text, 160)}"`

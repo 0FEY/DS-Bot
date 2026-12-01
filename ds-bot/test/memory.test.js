@@ -3006,6 +3006,37 @@ test('a selected review API model keeps the profile fallback and does not replac
   assert.equal(requests.length, 2)
 })
 
+test('switching off review during write preparation prevents an automatic removal from committing', async (t) => {
+  const replies = [JSON.stringify({ changes: [{ op: 'remove', entry: 1 }] })]
+  const { ctx, home, call, tool, read, journal, stop } = start({ replies, config: { memoryReviewDelayMs: 0 } })
+  t.after(() => stop())
+  await tool('bot_remember', { text: 'Likes tea' }, 'b2')
+  let prepared = false
+  const resume = Promise.withResolvers()
+  const realWrite = fsp.writeFile
+  fsp.writeFile = async (path, ...args) => {
+    const result = await realWrite(path, ...args)
+    if (String(path).startsWith(join(home, 'memory', '.pending.json.'))) {
+      prepared = true
+      await resume.promise
+    }
+    return result
+  }
+  syncBuiltinESMExports()
+  try {
+    ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+    await until(() => prepared)
+    assert.equal((await call('set-prefs', { memoryReview: false })).ok, true)
+  } finally {
+    fsp.writeFile = realWrite
+    syncBuiltinESMExports()
+    resume.resolve()
+  }
+  assert.match(await tool('bot_remember', { text: 'Likes coffee' }, 'b2'), /^Saved/)
+  assert.match(read('bots', 'b2', 'MEMORY.md'), /Likes tea/)
+  assert.deepEqual(journal().map(row => row.op), ['add', 'add'])
+})
+
 test('the automatic review preference switches off pending reviews without switching off memory', async (t) => {
   const { ctx, call, section, tool, requests, stop } = start({ config: { memoryReviewDelayMs: 200 } })
   t.after(() => stop())
