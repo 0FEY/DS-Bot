@@ -2014,7 +2014,7 @@ export function install(rt) {
     return { ...task, sessionId, forked }
   }
 
-  async function stopTask(bot, task, reason = 'stopped', { notifyForeground = false } = {}) {
+  async function stopTask(bot, task, reason = 'stopped', { notifyForeground = false, settleWork = true } = {}) {
     if (bot === undefined || task === undefined) return false
     const wasActive = isActiveTask(task)
     const sessionId = task.sessionId
@@ -2022,11 +2022,12 @@ export function install(rt) {
       if (wasActive) {
         // Mark stopped and save before cancelling so the ensuing turn/end never
         // misclassifies the cancellation as a completed task.
-        await settleTask(bot, task, 'stopped', { error: reason, notifyForeground })
+        await settleTask(bot, task, 'stopped', { error: reason, notifyForeground, settleWork })
       }
     } finally {
       // Always cancel approvals, shell jobs, and the running agent even if saving or
-      // foreground delivery failed (e.g. disk full).
+      // foreground delivery failed (e.g. disk full) or an external settlement already
+      // transitioned the task status.
       rt.cancelApprovals?.(sessionId)
       const jobs = ctx.get?.('jobs')
       let killedJobs = false
@@ -2042,9 +2043,16 @@ export function install(rt) {
     return wasActive
   }
 
-  async function stopAllTasksOfBot(bot, reason = 'stopped') {
+  async function stopAllTasksOfBot(bot, reason = 'stopped', { tasks } = {}) {
     const rooms = new Set()
+    const targets = new Map()
+    for (const task of Array.isArray(tasks) ? tasks : []) {
+      if (task?.id !== undefined) targets.set(task.id, task)
+    }
     for (const task of activeTasksOf(bot)) {
+      targets.set(task.id, task)
+    }
+    for (const task of targets.values()) {
       if (task.roomId !== undefined) rooms.add(task.roomId)
       await stopTask(bot, task, reason, { notifyForeground: false })
     }
@@ -4801,8 +4809,22 @@ export function install(rt) {
       if (task.status !== 'waiting_work' && outcome !== 'stopped') return
       if (rt.live.get(task.sessionId)?.turn !== undefined) return
       const taskOutcome = outcome === 'done' ? 'completed' : outcome === 'failed' ? 'failed' : 'stopped'
+      if (taskOutcome === 'stopped') {
+        const stopReason = error?.message ?? work.error?.message ?? 'stopped'
+        void stopTask(bot, task, stopReason, {
+          notifyForeground: false,
+          settleWork: false,
+        })
+          .then((stopped) => {
+            if (stopped && task.roomId !== undefined) {
+              return rt.reconcileStoppedRoomTask?.(task.roomId, bot.id)
+            }
+          })
+          .catch(err => rt.warn('ds-bot: syncing settled task %s failed: %s', task.id, err))
+        return
+      }
       void settleTask(bot, task, taskOutcome, {
-        text: taskOutcome === 'stopped' ? '' : (summary ?? work.resultSummary ?? ''),
+        text: summary ?? work.resultSummary ?? '',
         error: error?.message ?? work.error?.message,
         notifyForeground: task.origin !== 'bot-handoff',
         settleWork: false,

@@ -1098,10 +1098,10 @@ export function install(rt) {
     })
     if (outcome?.duplicate !== undefined) {
       if (outcome.duplicate.pairRecord !== undefined) {
-        ;(rt.recordPairExchange ?? recordPairExchange)({
+        recordPairExchangeBestEffort({
           ...outcome.duplicate.pairRecord,
           delivered: typeof rt.markPairExchangeDelivered !== 'function',
-        })
+        }, 'duplicate call')
       }
       // The transaction has committed, so a merged revision is durable: wake the callee's
       // scheduler so an idle/queued/waiting work actually picks the revision up promptly
@@ -1970,6 +1970,19 @@ export function install(rt) {
     return entryId
   }
 
+  function recordPairExchangeBestEffort(entry, context) {
+    try {
+      const out = (rt.recordPairExchange ?? recordPairExchange)(entry)
+      if (out && typeof out.catch === 'function') {
+        void out.catch((err) => {
+          rt.warn?.('ds-bot: recording pair exchange%s failed: %s', context ? ` (${context})` : '', err?.message ?? err)
+        })
+      }
+    } catch (err) {
+      rt.warn?.('ds-bot: recording pair exchange%s failed: %s', context ? ` (${context})` : '', err?.message ?? err)
+    }
+  }
+
   function markPairExchangeDelivered({
     id,
     from,
@@ -2076,7 +2089,7 @@ export function install(rt) {
       if (!call?.callerBotId || !call?.calleeBotId || call.callerBotId === call.calleeBotId) continue
       if (suppressParentBotId !== undefined && call.callerBotId === suppressParentBotId) continue
       const deliveredImmediately = typeof rt.markPairExchangeDelivered !== 'function'
-      ;(rt.recordPairExchange ?? recordPairExchange)({
+      recordPairExchangeBestEffort({
         id: `reply:${call.callId ?? work.workId}`,
         from: call.calleeBotId,
         to: call.callerBotId,
@@ -2088,7 +2101,7 @@ export function install(rt) {
         ...(call.roomId ? { roomId: call.roomId } : {}),
         ...(call.parentWorkId ? { work: call.parentWorkId } : {}),
         delivered: deliveredImmediately,
-      })
+      }, `settled work ${work.workId}`)
     }
   })
 
@@ -2293,10 +2306,10 @@ export function install(rt) {
       })
       if (outcome?.duplicate !== undefined) {
         if (outcome.duplicate.pairRecord !== undefined) {
-          ;(rt.recordPairExchange ?? recordPairExchange)({
+          recordPairExchangeBestEffort({
             ...outcome.duplicate.pairRecord,
             delivered: typeof rt.markPairExchangeDelivered !== 'function',
-          })
+          }, 'duplicate user delegation')
         }
         if (outcome.duplicate.shouldKick === true && outcome.duplicate.mergedWorkId !== undefined) {
           void rt.kickScheduler?.({ botId: calleeBotId, workId: outcome.duplicate.mergedWorkId })?.catch?.(() => {})

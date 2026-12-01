@@ -1195,9 +1195,19 @@ async function makeFullProductionRuntime({ home = makeHome(), preserveState = fa
   makeProdAgent('dm-a')
   makeProdAgent('dm-b')
 
+  const sessionJobs = new Map()
+  const killedJobs = []
   const ctx = fakeContext({
     services: {
-      jobs: { list: () => [], kill: () => {} },
+      jobs: {
+        list: sessionId => sessionJobs.get(sessionId) ?? [],
+        kill: (jobId, sessionId, reason) => {
+          const list = sessionJobs.get(sessionId) ?? []
+          const hit = list.find(job => job.id === jobId)
+          if (hit) hit.status = 'killed'
+          killedJobs.push({ jobId, sessionId, reason })
+        },
+      },
       sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) },
       approval: { request: async () => 'allowed-once' },
       permissionPresets: { catalog: () => ({ defaultPreset: 'workspace-write', options: [] }), resolve: v => ({ value: v }), set: () => {} },
@@ -1260,7 +1270,7 @@ async function makeFullProductionRuntime({ home = makeHome(), preserveState = fa
     ctx.dispose()
     await new Promise(resolve => setTimeout(resolve, 10))
   }
-  return { home, ctx, rt, agentMap, makeProdAgent, emitSessionEvent, cleanup }
+  return { home, ctx, rt, agentMap, makeProdAgent, emitSessionEvent, sessionJobs, killedJobs, cleanup }
 }
 
 describe('dsh-adapter cross-module production regressions', () => {
@@ -1929,6 +1939,178 @@ describe('dsh-adapter cross-module production regressions', () => {
         assert.equal(task.error, 'Cascade cancel by user', `task ${taskId} must preserve cancellation reason`)
       }
       off?.()
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it('stop_bot kills unfinished shell jobs on a background task with no live turn and does not wake foreground', async () => {
+    const { rt, agentMap, emitSessionEvent, sessionJobs, killedJobs, cleanup } = await makeFullProductionRuntime({ backoffMs: 25 })
+    try {
+      const botA = rt.botOf('a')
+      const botB = rt.botOf('b')
+      const dmA = agentMap.get('dm-a')
+      const dmB = agentMap.get('dm-b')
+
+      // 1. Bot B starts a regular background task (`task_start`), launches a background shell job,
+      //    and finishes its model turn while the shell job keeps running (so no live turn remains).
+      const taskStart = rt.teamTools.find(t => t.name === 'task_start')
+      assert.ok(taskStart, 'task_start tool must be registered')
+      await taskStart.execute({ title: 'Long build', brief: 'Run background shell job' }, { agent: dmB })
+      const task = botB.tasks[0]
+      assert.ok(task, 'background task must be created')
+      sessionJobs.set(task.sessionId, [{ id: 'job-build-1', status: 'running' }])
+      emitSessionEvent(task.sessionId, { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent(task.sessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+      await new Promise(resolve => setTimeout(resolve, 25))
+      assert.equal(rt.live.get(task.sessionId)?.turn, undefined, 'model turn must have ended')
+      assert.equal(rt.taskById(task.id)?.task.status, 'running', 'task must stay active while shell job is running')
+
+      // 2. Also attach a delegated `bot-handoff` task on Bot B with its own unfinished shell job and no live turn.
+      const exchangeId = 'ex-stop-bot-shell-job'
+      const { work: handoffWork } = rt.openCall({
+        workId: exchangeId,
+        parentWorkId: rt.coordDb.ensureForegroundWork({ botId: 'a', sessionId: 'dm-a' }).work.workId,
+        callerBotId: botA.id,
+        calleeBotId: botB.id,
+        returnAddr: 'fg:a',
+        title: 'Run peer shell job',
+        initialMessage: {
+          dedupKey: `call:${exchangeId}:request`,
+          senderAddress: 'fg:a',
+          senderBotId: botA.id,
+          bodyPreview: 'Run peer shell job',
+          wake: false,
+          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Run peer shell job', exchangeId },
+        },
+      })
+      const handoffTask = await rt.spawnBotHandoffTask(botB, 'dm-b', {
+        fromBot: botA,
+        text: 'Run peer shell job',
+        exchangeId,
+        reuseWork: true,
+        deliver: false,
+      })
+      rt.coordDb.requeueInterruptedWork(handoffWork.workId, { reason: 'bot_handoff_bound' })
+      await rt.kickScheduler({ botId: 'b', workId: handoffWork.workId })
+      const handoffAgent = agentMap.get(handoffTask.sessionId)
+      const sent = handoffAgent.followups[0].msg
+      sessionJobs.set(handoffTask.sessionId, [{ id: 'job-handoff-1', status: 'running' }])
+      emitSessionEvent(handoffTask.sessionId, { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent(handoffTask.sessionId, { type: 'user/message', data: { source: sent.source, content: sent.content } })
+      emitSessionEvent(handoffTask.sessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+      await waitUntil(() => rt.coordDb.getWork(handoffWork.workId).status === 'waiting', 2000)
+      assert.equal(rt.live.get(handoffTask.sessionId)?.turn, undefined, 'handoff turn must have ended')
+      assert.equal(rt.taskById(handoffTask.id)?.task.status, 'running', 'handoff task must stay active while shell job runs')
+
+      const dmBFollowupsBefore = dmB.followups.length
+
+      // 3. Main Bot A calls `stop_bot` on Bot B.
+      const stopBotTool = rt.teamTools.find(t => t.name === 'stop_bot')
+      assert.ok(stopBotTool, 'stop_bot tool must be registered')
+      const out = await stopBotTool.execute({ bot: botB.name, reason: 'abort background jobs' }, { agent: dmA })
+      assert.match(out, new RegExp(`Stopped ${botB.name}`))
+
+      // Both shell jobs MUST be killed immediately and both tasks + coordDb works MUST be stopped.
+      assert.equal(rt.runningJobs(task.sessionId).length, 0, 'task_start shell job must be killed on stop_bot')
+      assert.equal(rt.runningJobs(handoffTask.sessionId).length, 0, 'bot-handoff shell job must be killed on stop_bot')
+      assert.ok(killedJobs.some(k => k.jobId === 'job-build-1' && k.sessionId === task.sessionId), 'jobs.kill must be called for task_start shell job')
+      assert.ok(killedJobs.some(k => k.jobId === 'job-handoff-1' && k.sessionId === handoffTask.sessionId), 'jobs.kill must be called for bot-handoff shell job')
+      assert.equal(rt.taskById(task.id)?.task.status, 'stopped', 'task_start task must be stopped')
+      assert.equal(rt.taskById(handoffTask.id)?.task.status, 'stopped', 'bot-handoff task must be stopped')
+      assert.equal(rt.coordDb.getWork(handoffWork.workId).status, 'stopped', 'coordDb handoff work must be stopped')
+      await new Promise(resolve => setTimeout(resolve, 25))
+      assert.equal(dmB.followups.length, dmBFollowupsBefore, 'stop_bot must not wake stopped Bot foreground chat with a task-report')
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it('cancelWorkByUser kills unfinished shell jobs on a between-turns background task via onWorkSettled', async () => {
+    const { rt, agentMap, emitSessionEvent, sessionJobs, killedJobs, cleanup } = await makeFullProductionRuntime({ backoffMs: 25 })
+    try {
+      const botA = rt.botOf('a')
+      const botB = rt.botOf('b')
+      const exchangeId = 'ex-cancel-shell-job'
+      const { work } = rt.openCall({
+        workId: exchangeId,
+        parentWorkId: rt.coordDb.ensureForegroundWork({ botId: 'a', sessionId: 'dm-a' }).work.workId,
+        callerBotId: botA.id,
+        calleeBotId: botB.id,
+        returnAddr: 'fg:a',
+        title: 'Run cancellable shell job',
+        initialMessage: {
+          dedupKey: `call:${exchangeId}:request`,
+          senderAddress: 'fg:a',
+          senderBotId: botA.id,
+          bodyPreview: 'Run cancellable shell job',
+          wake: false,
+          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Run cancellable shell job', exchangeId },
+        },
+      })
+      const spawned = await rt.spawnBotHandoffTask(botB, 'dm-b', {
+        fromBot: botA,
+        text: 'Run cancellable shell job',
+        exchangeId,
+        reuseWork: true,
+        deliver: false,
+      })
+      rt.coordDb.requeueInterruptedWork(work.workId, { reason: 'bot_handoff_bound' })
+      await rt.kickScheduler({ botId: 'b', workId: work.workId })
+      const taskAgent = agentMap.get(spawned.sessionId)
+      const sent = taskAgent.followups[0].msg
+      sessionJobs.set(spawned.sessionId, [{ id: 'job-cancel-1', status: 'running' }])
+      emitSessionEvent(spawned.sessionId, { type: 'turn/start', data: { turn: 1 } })
+      emitSessionEvent(spawned.sessionId, { type: 'user/message', data: { source: sent.source, content: sent.content } })
+      emitSessionEvent(spawned.sessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+      await waitUntil(() => rt.coordDb.getWork(work.workId).status === 'waiting', 2000)
+      assert.equal(rt.live.get(spawned.sessionId)?.turn, undefined)
+      assert.equal(rt.taskById(spawned.id)?.task.status, 'running')
+
+      const cancelled = await rt.cancelWorkByUser(work.workId, 'Stop shell job from work panel')
+      assert.equal(cancelled, true)
+      await waitUntil(() => rt.taskById(spawned.id)?.task.status === 'stopped'
+        && rt.runningJobs(spawned.sessionId).length === 0, 2000)
+      assert.ok(killedJobs.some(k => k.jobId === 'job-cancel-1' && k.sessionId === spawned.sessionId), 'jobs.kill must be called when work settles stopped')
+      assert.equal(rt.taskById(spawned.id)?.task.error, 'Stop shell job from work panel')
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'stopped')
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it('onWorkSettled absorbs rejected pair-ledger writes without unhandled rejections', async () => {
+    const { rt, cleanup } = await makeFullProductionRuntime({ backoffMs: 25 })
+    try {
+      const botA = rt.botOf('a')
+      const botB = rt.botOf('b')
+      const parent = rt.coordDb.ensureForegroundWork({ botId: 'a', sessionId: 'dm-a' }).work
+      const { work } = rt.openCall({
+        workId: 'ex-pair-ledger-refused',
+        parentWorkId: parent.workId,
+        callerBotId: botA.id,
+        calleeBotId: botB.id,
+        returnAddr: 'fg:a',
+        title: 'Ledger refusal resilience',
+        initialMessage: {
+          dedupKey: 'call:ex-pair-ledger-refused:request',
+          senderAddress: 'fg:a',
+          senderBotId: botA.id,
+          bodyPreview: 'Ledger refusal resilience',
+          wake: false,
+          payload: { role: 'request', fromId: 'a', toId: 'b', text: 'Ledger refusal resilience', exchangeId: 'ex-pair-ledger-refused' },
+        },
+      })
+      const realWritten = rt.ledger.written
+      rt.ledger.written = () => Promise.reject(new Error('pair ledger refused'))
+      try {
+        const res = rt.coordDb.settleWork({ workId: work.workId, outcome: 'done', force: true, summary: 'Done despite ledger error' })
+        assert.equal(res.settled, true)
+        await new Promise(resolve => setTimeout(resolve, 25))
+      } finally {
+        rt.ledger.written = realWritten
+      }
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'done')
     } finally {
       await cleanup()
     }
