@@ -28,3 +28,18 @@ export function rootOf(ctx) {
     return undefined
   }
 }
+
+const CORDIS_ORIGINAL = Symbol.for('cordis.original')
+
+// Cordis returns a fresh traceable Proxy on every read of a tracked Service,
+// so keying a WeakMap by the raw proxy misses on the next read or plugin reload.
+// Unwrapping via `Symbol.for('cordis.original')` yields the stable underlying
+// service object without adding a runtime dependency on `@deepseek-ai/cordis`.
+export function unwrapService(service) {
+  if (service === null || typeof service !== 'object') return service
+  try {
+    return service[CORDIS_ORIGINAL] ?? service
+  } catch {
+    return service
+  }
+}

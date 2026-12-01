@@ -6,11 +6,10 @@
 // hydrate dormant Sessions into RAM.
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
-import { symbols } from '@deepseek-ai/cordis'
 import { boundContextSummary, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { SESSION_IDLE_SWEEP_MS, SESSION_IDLE_UNLOAD_MS } from './constants.js'
-import { rootOf, serviceOf } from './services.js'
+import { rootOf, serviceOf, unwrapService } from './services.js'
 
 const DSH_AGENT_PKG = '@deepseek-ai/dsh-agent'
 const DSH_FORK_PKG = '@deepseek-ai/dsh-session/fork'
@@ -23,10 +22,6 @@ const ACTIVE_FOLLOWERS = Symbol.for('ds-bot:session-pool-followers')
 // (a strict Cordis proxy would refuse — or silently swallow — such writes).
 const SHARED_POOL_MAPS = Symbol.for('ds-bot:session-pool-shared')
 const sharedPoolMaps = () => (globalThis[SHARED_POOL_MAPS] ??= new WeakMap())
-
-function unwrapService(svc) {
-  return svc !== null && typeof svc === 'object' ? (svc[symbols.original] ?? svc) : svc
-}
 
 function patchMethod(target, method, buildWrapper, restores) {
   if (target === undefined || target === null) return

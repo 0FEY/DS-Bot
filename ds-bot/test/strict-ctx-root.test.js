@@ -9,13 +9,25 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { symbols } from '@deepseek-ai/cordis'
 import { createRuntime } from '../index.js'
 import { install as installProviderGate } from '../src/host/provider-gate.js'
 import { install as installSessionPool } from '../src/host/session-pool.js'
-import { rootOf, serviceOf } from '../src/host/services.js'
+import { rootOf, serviceOf, unwrapService } from '../src/host/services.js'
 import { fakeContext } from './fake-ctx.js'
 
 const strictThrow = prop => new Error(`cannot get property "${String(prop)}" without inject`)
+
+// Mirror Cordis `getTraceable`: every read of a tracked Service returns a brand-new
+// Proxy whose `[symbols.original]` points back to the stable underlying service.
+function traceableProxyOf(service) {
+  return new Proxy(service, {
+    get(target, prop, receiver) {
+      if (prop === symbols.original) return target
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+}
 
 // A strict Cordis-like proxy: injected services and context methods read normally,
 // while `root` (never injectable) and — in full-strict mode — every service the
@@ -32,7 +44,7 @@ function strictProxyOf(target, { injected = [], fullStrict = false } = {}) {
       if (isSpecial(prop)) return Reflect.get(obj, prop, receiver)
       if (prop === 'root') throw strictThrow(prop)
       if (Reflect.has(obj, prop)) {
-        if (fullStrict && injectSet.length > 0 && !injectSet.has(prop)) throw strictThrow(prop)
+        if (fullStrict && injectSet.size > 0 && !injectSet.has(prop)) throw strictThrow(prop)
         return Reflect.get(obj, prop, receiver)
       }
       throw strictThrow(prop)
@@ -61,15 +73,23 @@ test('rootOf returns undefined instead of throwing when ctx.root throws, and the
   assert.equal(rootOf({ root }), root, 'a present root is returned unchanged')
   assert.equal(rootOf({ root: 'root' }), undefined, 'a non-object root is ignored')
   assert.equal(rootOf({ root: null }), undefined)
-  // serviceOf still resolves services through a strict proxy without touching root.
+  // serviceOf still resolves services through a strict proxy without touching root,
+  // and unwrapService recovers the underlying target across fresh Cordis proxies.
   const llm = { listProviders: () => [] }
-  const ctx = strictProxyOf({ llm, get: name => ({ llm })[name] }, { fullStrict: false })
-  assert.equal(serviceOf(ctx, 'llm'), llm)
+  const ctx = strictProxyOf({ llm, get: name => (name === 'llm' ? traceableProxyOf(llm) : undefined) }, { fullStrict: false })
+  const firstRead = serviceOf(ctx, 'llm')
+  const secondRead = serviceOf(ctx, 'llm')
+  assert.notEqual(firstRead, secondRead, 'Cordis traceable reads return a fresh proxy each time')
+  assert.equal(unwrapService(firstRead), llm)
+  assert.equal(unwrapService(secondRead), llm)
+  assert.equal(unwrapService(llm), llm)
+  assert.equal(unwrapService(undefined), undefined)
+  assert.equal(unwrapService(null), null)
   assert.equal(serviceOf(ctx, 'agents'), undefined, 'missing services yield undefined, never throw')
 })
 
 // Provider gate harness over strict contexts sharing one `llm` service object,
-// mirroring the existing in-place reload test but with `ctx.root` throwing.
+// returning a fresh Cordis traceable proxy on every read so unwrapping is proven.
 function strictGateHost(sharedLlm) {
   let streamHandler
   let disposeEffect
@@ -81,9 +101,9 @@ function strictGateHost(sharedLlm) {
     effect: (fn) => {
       disposeEffect = fn()
     },
-    get: name => (name === 'llm' ? sharedLlm : undefined),
+    get: name => (name === 'llm' ? traceableProxyOf(sharedLlm) : undefined),
   }
-  const ctx = strictProxyOf(target, { injected: ['llm'], fullStrict: false })
+  const ctx = strictProxyOf(target, { injected: ['llm', 'on', 'effect', 'get'], fullStrict: true })
   const rt = {
     ctx,
     state: { bots: {}, rooms: {} },
@@ -215,7 +235,7 @@ function strictPoolHarness() {
     const listeners = new Map()
     const disposers = []
     const target = {
-      sessionController: controllerTarget,
+      get sessionController() { return traceableProxyOf(controllerTarget) },
       workspaceRegistry: services.workspaceRegistry,
       on: (name, fn) => {
         listeners.set(name, [...(listeners.get(name) ?? []), fn])
@@ -236,10 +256,10 @@ function strictPoolHarness() {
       serial: async () => {},
       parallel: async () => {},
       fiber: { uid: 1, state: 1 },
-      get: name => services[name],
+      get: name => (name === 'sessionController' || name === 'agents' ? traceableProxyOf(services[name]) : services[name]),
     }
     const ctx = strictProxyOf(target, {
-      injected: ['sessionController', 'sessions', 'workspaceRegistry'],
+      injected: ['sessionController', 'sessions', 'workspaceRegistry', 'on', 'once', 'emit', 'effect', 'waterfall', 'serial', 'parallel', 'fiber', 'get'],
       fullStrict: true,
     })
     const rt = {
@@ -282,8 +302,8 @@ test('session pool installs on a strict ctx, follows ownerAgents via ctx.get, an
   assert.equal(host1.rt.sessionPoolStats().liveAgents, 1)
 
   // Simulate owned handles surviving an in-place reload by recording through the
-  // pool's shared map: install runtime 2 on a fresh strict context over the same
-  // services and confirm adoptive ownership is keyed to the shared host services.
+  // pool's shared map: dispose runtime 1 before installing runtime 2 on a fresh
+  // strict context over fresh traceable proxies for the same services.
   const handlesKey = Symbol.for('ds-bot:session-pool-handles')
   const followersKey = Symbol.for('ds-bot:session-pool-followers')
   const sharedKey = harness.controllerTarget
@@ -292,7 +312,8 @@ test('session pool installs on a strict ctx, follows ownerAgents via ctx.get, an
   assert.ok(perHost.get(handlesKey) instanceof Map, 'owned-handles map is host-keyed, not ctx-keyed')
   assert.ok(perHost.get(followersKey) instanceof Map, 'active-followers map is host-keyed, not ctx-keyed')
 
-  // Reload: a second runtime on a fresh strict ctx shares the same host-keyed maps.
+  // Reload: dispose runtime 1 first, then mount runtime 2 on a fresh strict ctx.
+  await host1.dispose()
   const host2 = harness.makeHost()
   assert.doesNotThrow(() => installSessionPool(host2.rt))
   t.after(async () => { await host2.dispose() })
@@ -301,12 +322,13 @@ test('session pool installs on a strict ctx, follows ownerAgents via ctx.get, an
   assert.equal(host2.rt.liveAgent('sess-1'), agent, 'replacement runtime resolves ownerAgents the same way')
 })
 
-test('idle-unload cold summary re-emits api-session/added through controllerTarget.ctx or ctx itself without reading ctx.root', async () => {
+test('idle-unload cold summary re-emits api-session/added through controllerTarget.ctx or ctx itself without reading ctx.root', async (t) => {
   const harness = strictPoolHarness()
   const host = harness.makeHost()
   installSessionPool(host.rt)
+  t.after(async () => { await host.dispose() })
   // A live agent the pool owns, idle and unreferenced: seed the shared owned map
-  // as a resume would, then force-evict through the public API.
+  // as a resume would, then dispose runtime 1 and mount runtime 2 to model reload.
   const agent = {
     id: 'sess-cold',
     session: { id: 'sess-cold', header: { cwd: '/tmp/x', createdAt: 1 } },
@@ -318,9 +340,11 @@ test('idle-unload cold summary re-emits api-session/added through controllerTarg
   const owned = globalThis[Symbol.for('ds-bot:session-pool-shared')].get(harness.controllerTarget).get(Symbol.for('ds-bot:session-pool-handles'))
   const handle = { agent, dispose: async () => { harness.agentMap.delete('sess-cold') } }
   owned.set('sess-cold', handle)
-  // Reinstall so the runtime adopts the seeded handle as its own.
+  await host.dispose()
+  // Reinstall so the replacement runtime adopts the seeded handle as its own.
   const host2 = harness.makeHost()
   installSessionPool(host2.rt)
+  t.after(async () => { await host2.dispose() })
   assert.ok(host2.rt.sessionPoolStats().ownedIds.includes('sess-cold'), 'replacement runtime adopted the seeded handle')
 
   const evicted = await host2.rt.evictIdleSessions({ forceIds: ['sess-cold'], allowFollowed: true, idleUnloadMs: 0 })
@@ -329,8 +353,6 @@ test('idle-unload cold summary re-emits api-session/added through controllerTarg
   assert.equal(added.length, 1, 'cold summary re-emitted through the strict-safe emitter path')
   assert.equal(added[0][1].sessionId, 'sess-cold')
   assert.equal(added[0][1].agentAvailable, false)
-  await host.dispose()
-  await host2.dispose()
 })
 
 function teamSeed() {
