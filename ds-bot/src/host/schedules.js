@@ -736,39 +736,22 @@ export function install(rt) {
     }
   })
 
-  async function scheduleSessionActivity() {
+  async function blockedScheduleSessionIds() {
     const blocked = new Set()
-    const lastDeliveryAt = new Map()
-    const recordDelivery = ({ targetSessionId, deliveredAt }) => {
-      const at = Date.parse(deliveredAt)
-      if (at > (lastDeliveryAt.get(targetSessionId) ?? 0)) lastDeliveryAt.set(targetSessionId, at)
-    }
     const schedule = service
     if (schedule !== null) {
       for (const entry of await schedule.catalog()) {
-        if (entry.status === 'active') {
+        if (entry.status === 'active' || entry.executionActive === true) {
           const id = sessionOf(entry)
           if (id !== undefined) blocked.add(id)
         }
-        const receipt = entry.lastDelivery
         if (entry.executionActive === true) {
-          const id = receipt?.targetSessionId ?? sessionOf(entry)
-          if (id !== undefined) blocked.add(id)
+          for (const id of entry.involvedSessionIds ?? []) blocked.add(id)
         }
-        if (receipt === undefined) continue
-        recordDelivery(receipt)
-        if (typeof schedule.history !== 'function') continue
-        let before
-        do {
-          const page = await schedule.history({ id: entry.id, limit: 100, ...(before === undefined ? {} : { before }) })
-          if (page.code !== undefined) break
-          for (const delivery of page.records) recordDelivery(delivery)
-          before = page.nextBefore
-        } while (before !== undefined)
       }
     }
-    return { blocked, lastDeliveryAt }
+    return blocked
   }
 
-  Object.assign(rt, { scheduleEndpoint: (endpoint, body, meta) => endpoints[endpoint](body ?? {}, meta ?? {}), moveSchedules, schedulesPending, scheduleSessionActivity })
+  Object.assign(rt, { scheduleEndpoint: (endpoint, body, meta) => endpoints[endpoint](body ?? {}, meta ?? {}), moveSchedules, schedulesPending, blockedScheduleSessionIds })
 }

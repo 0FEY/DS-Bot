@@ -7,6 +7,8 @@ import { install as installSchedules } from '../src/host/schedules.js'
 import { remoteAccessError } from '../src/host/phone.js'
 import { createRemoteService } from '../src/host/remote.js'
 
+const activityMessage = (time, source = 'user') => ({ type: 'user/message', time, data: { source: { kind: source } } })
+
 function fakeContext(overrides = {}) {
   const services = new Map(Object.entries(overrides.services ?? {}))
   const routes = new Map()
@@ -400,6 +402,7 @@ test('Classic inactivity preview is off by default and filters out active, uncer
     { ...summary('subagent'), origin: 'subagent' }, summary('live-turn'),
     summary('pending-recovery'), summary('active-subagents'),
     summary('recent', now - day), summary('zero', 0),
+    { ...summary('recent-list-activity'), updatedAt: now - day },
     { ...summary('missing-timestamp'), updatedAt: undefined },
     { ...summary('missing-projection'), projections: undefined },
     { ...summary('no-user-activity'), projections: { values: { sessionListMetadata: { lastPromptAt: null } } } },
@@ -410,11 +413,13 @@ test('Classic inactivity preview is off by default and filters out active, uncer
     summary('queued-input', old, { inbox: { 'next-turn': [{}], 'next-step': [] } }),
     summary('live-inbox'), summary('live-running'),
     summary('scheduled'), summary('legacy-scheduled'), summary('job'), summary('unknown-jobs'),
+    summary('empty-history'), summary('unreadable-history'),
     summary('unowned'),
   ]
   const archived = ['archived']
   let listCalls = 0
   let scheduleCalls = 0
+  const historyReads = []
   let archiveCalls = 0
   let saves = 0
   let scheduleError
@@ -427,6 +432,12 @@ test('Classic inactivity preview is off by default and filters out active, uncer
       async archiveSession() { archiveCalls++ },
     },
     services: {
+      sessionQuery: { async observeSession(id) {
+        historyReads.push(id)
+        if (id === 'unreadable-history') throw new Error('Session journal unavailable')
+        const events = id === 'empty-history' ? [] : [activityMessage(items.find(item => item.sessionId === id).updatedAt)]
+        return { events, [Symbol.dispose]() {} }
+      } },
       agents: new Map([
         ['live-inbox', { status: 'idle', inbox: { nextStep: [{}] } }],
         ['live-running', { status: 'running' }],
@@ -464,6 +475,7 @@ test('Classic inactivity preview is off by default and filters out active, uncer
   const off = { enabled: false, days: null, sessions: [] }
   assert.deepEqual(await preview(), off)
   assert.deepEqual([listCalls, scheduleCalls, saves], [0, 0, 0])
+  assert.deepEqual(historyReads, [])
 
   assert.equal((await setThreshold(30)).ok, true)
   assert.equal(state.prefs.classicInactivityDays, 30)
@@ -519,13 +531,21 @@ test('Classic inactivity preview counts durable schedule deliveries even after t
     sessionController: { async list() { return { items: sessions.map(sessionId => ({
       sessionId, updatedAt: lastPromptAt, projections: { values: { sessionListMetadata: { lastPromptAt } } },
     })) } } },
-    services: { schedule: { async catalog() { return [
-      { status: 'ended', target: target('ended'), lastDelivery: delivery('ended', yesterday) },
-      { status: 'paused', target: target('other-target'), lastDelivery: delivery('paused', yesterday) },
-      { status: 'paused', target: target('old-delivery'), lastDelivery: delivery('old-delivery', new Date(earlier).toISOString()) },
-      { status: 'ended', target: target('old-delivery'), lastDelivery: delivery('old-delivery', new Date(now - 45 * day).toISOString()) },
-      { status: 'ended', target: target('executing'), executionActive: true },
-    ] } } },
+    services: {
+      sessionQuery: { async observeSession(id) {
+        const events = [activityMessage(lastPromptAt)]
+        if (id === 'ended' || id === 'paused') events.push(activityMessage(now - day, 'schedule'))
+        if (id === 'old-delivery') events.push(activityMessage(earlier, 'schedule'))
+        return { events, [Symbol.dispose]() {} }
+      } },
+      schedule: { async catalog() { return [
+        { status: 'ended', target: target('ended'), lastDelivery: delivery('ended', yesterday) },
+        { status: 'paused', target: target('other-target'), lastDelivery: delivery('paused', yesterday) },
+        { status: 'paused', target: target('old-delivery'), lastDelivery: delivery('old-delivery', new Date(earlier).toISOString()) },
+        { status: 'ended', target: target('old-delivery'), lastDelivery: delivery('old-delivery', new Date(now - 45 * day).toISOString()) },
+        { status: 'ended', target: target('executing'), executionActive: true },
+      ] } },
+    },
   })
   installSchedules(rt)
   state.prefs.classicInactivityDays = 30
@@ -546,36 +566,84 @@ test('Classic inactivity preview counts retained deliveries to a former schedule
     targetSessionId, messageId, deliveredAt: new Date(now - daysAgo * day).toISOString(),
   })
   const latest = receipt('new-chat', 'new-delivery', 1)
-  const historyReads = []
-  let historyError
+  let historyReads = 0
   const { rt, state } = makeHarness({
     agents: { a1: { id: 'a1', sessions: ['old-chat'] } },
     sessionController: { async list() { return { items: [{
       sessionId: 'old-chat', updatedAt: lastPromptAt, projections: { values: { sessionListMetadata: { lastPromptAt } } },
     }] } } },
-    services: { schedule: {
-      async catalog() { return [{
-        id: 'recurring', kind: 'daily', status: 'active', target: { kind: 'session', sessionId: 'new-chat' },
-        involvedSessionIds: ['old-chat', 'new-chat'], lastDelivery: latest,
-      }] },
-      async history({ id, before }) {
-        if (historyError !== undefined) throw historyError
-        historyReads.push({ id, before })
-        return before === undefined
-          ? { id, records: [latest], nextBefore: latest.messageId }
-          : { id, records: [receipt('old-chat', 'old-delivery', 2)] }
+    services: {
+      sessionQuery: { async observeSession() { return {
+        events: [activityMessage(lastPromptAt), activityMessage(now - 2 * day, 'schedule')],
+        [Symbol.dispose]() {},
+      } } },
+      schedule: {
+        async catalog() { return [{
+          id: 'recurring', kind: 'daily', status: 'active', target: { kind: 'session', sessionId: 'new-chat' },
+          involvedSessionIds: ['old-chat', 'new-chat'], lastDelivery: latest,
+        }] },
+        async history() {
+          historyReads++
+          throw new Error('Schedule history unavailable')
+        },
       },
-    } },
+    },
   })
   installSchedules(rt)
   state.prefs.classicInactivityDays = 30
 
   const result = await rt.channelCall('engine-inactive-sessions', {})
   assert.deepEqual(result.value, { enabled: true, days: 30, sessions: [] })
-  assert.deepEqual(historyReads, [{ id: 'recurring', before: undefined }, { id: 'recurring', before: latest.messageId }])
-  historyError = new Error('Schedule history unavailable')
-  assert.equal((await rt.channelCall('engine-inactive-sessions', {})).ok, false)
+  assert.equal(historyReads, 0)
 })
+
+for (const { name, days, deliveredDaysAgo } of [
+  { name: 'completed task is deleted', days: 30, deliveredDaysAgo: 1 },
+  { name: 'receipt is pruned after retargeting', days: 90, deliveredDaysAgo: 45 },
+]) {
+  test(`Classic inactivity preview still counts a schedule delivery when its ${name}`, async () => {
+    const day = 86_400_000
+    const now = Date.now()
+    const lastPromptAt = now - 120 * day
+    const deliveredAt = now - deliveredDaysAgo * day
+    const receipt = { targetSessionId: 'classic', deliveredAt: new Date(deliveredAt).toISOString() }
+    const latest = { targetSessionId: 'new-chat', deliveredAt: new Date(now - day).toISOString() }
+    let receiptRemoved = false
+    const { rt, state } = makeHarness({
+      agents: { a1: { id: 'a1', sessions: ['classic'] } },
+      sessionController: { async list() { return { items: [{
+        sessionId: 'classic', updatedAt: lastPromptAt, projections: { values: { sessionListMetadata: { lastPromptAt } } },
+      }] } } },
+      services: {
+        sessionQuery: { async observeSession() { return {
+          events: [
+            activityMessage(lastPromptAt),
+            { type: 'agent/inbox/spliced', time: deliveredAt, data: { target: 'next-turn', start: 0, inserted: [{ source: { kind: 'schedule' } }] } },
+            { type: 'agent/inbox/spliced', time: deliveredAt, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+          ],
+          [Symbol.dispose]() {},
+        } } },
+        schedule: {
+          async catalog() {
+            if (days === 30 && receiptRemoved) return []
+            return [{
+              id: 'task', status: days === 30 ? 'ended' : 'active',
+              target: { kind: 'session', sessionId: days === 30 ? 'classic' : 'new-chat' },
+              lastDelivery: days === 30 ? receipt : latest,
+            }]
+          },
+          async history() { return { records: receiptRemoved ? [latest] : [receipt] } },
+        },
+      },
+    })
+    installSchedules(rt)
+    state.prefs.classicInactivityDays = days
+    const expected = { enabled: true, days, sessions: [] }
+    assert.deepEqual((await rt.channelCall('engine-inactive-sessions', {})).value, expected)
+    receiptRemoved = true
+    assert.deepEqual((await rt.channelCall('engine-inactive-sessions', {})).value, expected)
+  })
+}
 
 test('read-only windows can read engine settings but cannot mutate; phone and remote reject all engine-* endpoints', async () => {
   const { rt } = makeHarness({

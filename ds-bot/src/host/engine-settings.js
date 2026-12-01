@@ -292,8 +292,8 @@ export function install(rt) {
             id,
             title: titleFromItem(item),
             updatedAt,
-            // DSH's list also uses creation time when it cannot establish user activity.
-            ...(updatedAt > 0 && updatedAt === lastPromptAt ? { activityAt: updatedAt } : {}),
+            ...(Number.isFinite(lastPromptAt) && lastPromptAt > 0 && updatedAt >= lastPromptAt
+              ? { activityHintAt: updatedAt } : {}),
             running: item.running === true,
             blank: item.blank === true,
             subagent: item.origin === 'subagent',
@@ -400,6 +400,28 @@ export function install(rt) {
     if (typeof rt.runningJobs !== 'function') return false
     const jobs = rt.runningJobs(id)
     return jobs === undefined || jobs.length > 0
+  }
+
+  async function sessionActivityAt(id, signal) {
+    const query = safeService('sessionQuery')
+    if (typeof query?.observeSession !== 'function') return undefined
+    let observation
+    try {
+      observation = await query.observeSession(id, { projectionMode: 'none', signal })
+      let latest
+      for (const event of observation.events) {
+        if (event.type !== 'user/message' && event.type !== 'assistant/message'
+          && !(event.type === 'agent/inbox/spliced'
+            && event.data.inserted.some(message => message.source.kind === 'schedule'))) continue
+        if (!Number.isFinite(event.time) || event.time <= 0) return undefined
+        latest = Math.max(latest ?? 0, event.time)
+      }
+      return latest
+    } catch {
+      return undefined
+    } finally {
+      observation?.[Symbol.dispose]()
+    }
   }
 
   function safeService(name) {
@@ -1371,18 +1393,25 @@ export function install(rt) {
         if (classicSessionIds().size === 0 || rt.schedulesPending?.() === true) return result
         const [byId, scheduled] = await Promise.all([
           passiveSessionMap(signal),
-          rt.scheduleSessionActivity?.(),
+          rt.blockedScheduleSessionIds?.(),
         ])
         if (rt.schedulesPending?.() === true) return result
         const archived = new Set(archivedIds())
         const workspaces = workspaceIdBySession()
         const now = Date.now()
+        const cutoff = now - days * DAY_MS
+        const timeout = AbortSignal.timeout(15_000)
+        const historySignal = signal ? AbortSignal.any([signal, timeout]) : timeout
         for (const id of classicSessionIds()) {
           const meta = byId.get(id)
-          if (meta?.activityAt === undefined || meta.running || meta.blank || meta.subagent || meta.awaitingInput) continue
-          const updatedAt = Math.max(meta.activityAt, scheduled?.lastDeliveryAt.get(id) ?? 0)
-          if (now - updatedAt <= days * DAY_MS || ownedByTeam(id) || archived.has(id)
-            || scheduled?.blocked.has(id) || hasBlockedWork(id)) continue
+          if (meta?.activityHintAt === undefined || meta.activityHintAt >= cutoff
+            || meta.running || meta.blank || meta.subagent || meta.awaitingInput
+            || ownedByTeam(id) || archived.has(id) || scheduled?.has(id) || hasBlockedWork(id)) continue
+          if (historySignal.aborted) break
+          const activityAt = await sessionActivityAt(id, historySignal)
+          if (activityAt === undefined || hasBlockedWork(id)) continue
+          const updatedAt = Math.max(meta.activityHintAt, activityAt)
+          if (updatedAt >= cutoff) continue
           result.sessions.push({
             id,
             title: meta.title,
@@ -1392,6 +1421,8 @@ export function install(rt) {
             ...(meta.cwd ? { cwd: meta.cwd } : {}),
           })
         }
+        signal?.throwIfAborted()
+        if (rt.schedulesPending?.() === true) return { ...result, sessions: [] }
         result.sessions.sort((a, b) => a.updatedAt - b.updatedAt)
         return result
       }
