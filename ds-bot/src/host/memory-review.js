@@ -838,12 +838,12 @@ export function installReview(rt, memory) {
           const agent = rt.resolveAgent !== undefined
             ? await rt.resolveAgent(sid).catch(() => undefined)
             : (await ctx.sessionController?.resolveAgent?.(sid).catch(() => undefined))?.agent
-          if (signal.aborted || !reviewOn()) return
           // DSH session.seq is the next seq to assign (lastEventSeq + 1).
           const seq = agent?.session?.seq
           if (typeof seq !== 'number' || seq <= 1) continue
           const cursor = saved[key]
           if (cursor !== undefined && seq - 1 <= cursor) continue
+          if (signal.aborted || !reviewOn()) return
           queueReview({ key, sessionId: sid, botId: bot.id })
         }
       }
