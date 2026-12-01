@@ -15,19 +15,23 @@
 // word, and where the rest is. Input that arrives meanwhile waits and moves along.
 // read_own_chat searches every part, the condensed messages included.
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { LlmError, createAssistantMessage, createSystemMessage, createUserMessage, isContextWindowExceededError } from '@deepseek-ai/dsh-llm'
 import { openTurnAt } from './btw.js'
 import { AUTO_SWITCH_RESUME_LIMIT, HANDOFF_ACK, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isSilentTurnText, LOCAL_AGENT_SESSION_LOST_LIMIT, REPLY_KIND, SOURCE_KIND } from './constants.js'
 import { BLOCKING_CODES, PAUSED_CODES } from './turns.js'
+import { normalizeFailureCode } from './overload.js'
 import { DEFAULT_BYTES_PER_TOKEN, computeHandoffBudget, countMessageAttachments, fitHandoffHistory, measureMessagesBytes, utf8Bytes } from './handoff-budget.js'
 import { FORWARDED_UNKNOWN_SOURCE_KIND, isContextOnlyMessage, isContextOnlySource, isSilentBotSource } from './context-messages.js'
 import { buildCheckpointPack, extractToolTrail, toolArgSummary as summarizeToolArg } from './context-pack.js'
 import { install as ensureContextRuntime } from './context-runtime.js'
 import { assembleLlmStream } from './models.js'
+import { markPrefixReusableCompaction, unmarkPrefixReusableCompaction } from './cache-prefix.js'
 import { compressedRelayPreview, parseReplies, presentedFileName, presentedFiles, relayRange, stackReplies } from '../shared/group-replies.js'
 import { CHECKPOINT_PROMPT, DEFAULT_CHECK_RATIO, STEWARD_SYSTEM, checkpointCount, checkpointTail, checkpointTailNote, checkpointText, parseDecision, selectRetainedRange, stewardRequest } from './steward.js'
 import { RESUME_DELAY_MS } from './resume.js'
 import { clip, createClock, escapeRegExp, estimateTokens, reminderPrompts, splitRef, textOf } from './text.js'
+import { stripToolCallTags } from '../shared/assistant-text.js'
 import { pageThinkingMs } from './thinking.js'
 import { viaOf } from '../shared/im-platforms.js'
 import { isMissingSessionError, ownChatSessions, pushThreadPart, successorOfMovedPart, threadCurrent, threadCurrentOfPart, threadOf, threadOfPart } from './threads.js'
@@ -741,6 +745,72 @@ export function install(rt) {
     return parts
   }
 
+  // Assembles all parts belonging to a background task: hydrated `inheritedSegments`
+  // (keeping strict `throughSeq` caps on non-forked parent refs), the task's own earlier
+  // `segments`, and its current `sessionId`, deduplicated in chronological order.
+  function partsOfTaskRecord(bot, task) {
+    // A foreground turn moved into a background task keeps read_own_chat access to the
+    // Bot's earlier parts frozen at handoff time, without shifting on later foreground rollovers.
+    // Hydrate slim inherited refs against `bot.segments` so `note`/`fallback`/`noteFrom`
+    // stay available to `read_own_chat({ part: N })` and overflow `earlierNote`.
+    const bySession = new Map((bot.segments ?? []).filter(seg => seg?.sessionId).map(seg => [seg.sessionId, seg]))
+    const currentId = typeof task.sessionId === 'string' && task.sessionId !== '' ? task.sessionId : undefined
+    const seen = new Set(currentId ? [currentId] : [])
+    const inherited = []
+    for (const seg of Array.isArray(task.inheritedSegments) ? task.inheritedSegments : []) {
+      const sid = typeof seg?.sessionId === 'string' && seg.sessionId !== '' ? seg.sessionId : undefined
+      if (sid === undefined || seen.has(sid)) continue
+      seen.add(sid)
+      if (!bySession.has(sid)) {
+        inherited.push(seg)
+        continue
+      }
+      const base = bySession.get(sid)
+      if (Number.isInteger(seg.throughSeq)) {
+        // Bounded inherited refs (non-forked task_start) stay strictly capped at branch time
+        // and never hydrate a closing handoff note written for post-branch foreground turns.
+        inherited.push({
+          ...seg,
+          ...(seg.endedAt === undefined && base.endedAt !== undefined ? { endedAt: base.endedAt } : {}),
+          throughSeq: seg.throughSeq,
+        })
+      } else {
+        inherited.push({ ...base, ...seg })
+      }
+    }
+    const ownSegments = []
+    for (const seg of Array.isArray(task.segments) ? task.segments : []) {
+      const sid = typeof seg?.sessionId === 'string' && seg.sessionId !== '' ? seg.sessionId : undefined
+      if (sid === undefined || seen.has(sid)) continue
+      seen.add(sid)
+      ownSegments.push(seg)
+    }
+    const segments = [...inherited, ...ownSegments]
+    const result = currentId !== undefined
+      ? partsOf(bot.id, undefined, segments, currentId)
+      : segments.map((segment, index) => ({ ...segment, number: index + 1, startedAt: segments[index - 1]?.endedAt ?? (task.startedAt ?? bot.createdAt) }))
+    const tailSeg = segments.at(-1)
+    if (task.startedAt !== undefined
+      && (tailSeg === undefined
+        || tailSeg.endedAt === undefined
+        || (ownSegments.length === 0 && Number.isInteger(tailSeg.throughSeq)))
+      && currentId !== undefined
+      && result.at(-1)?.sessionId === currentId) {
+      result.at(-1).startedAt = task.startedAt
+    }
+    if (task.endedAt !== undefined && currentId !== undefined && result.at(-1)?.sessionId === currentId) {
+      result.at(-1).endedAt = task.endedAt
+    }
+    return result
+  }
+
+  function partsOfTask(botId, taskId) {
+    const bot = botId === undefined ? undefined : rt.botOf(botId)
+    if (bot === undefined || typeof taskId !== 'string' || taskId === '') return []
+    const task = (bot.tasks ?? []).find(item => item?.id === taskId)
+    return task === undefined ? [] : partsOfTaskRecord(bot, task)
+  }
+
   // The parts of one of a Bot's own chat threads: the caller may be a background part
   // opened while the Bot was busy, and its history is its own thread, not the foreground
   // chat. A Session that is one of a thread's earlier parts reads that thread too. A
@@ -750,41 +820,7 @@ export function install(rt) {
     if (bot === undefined) return []
     const thread = sessionId === undefined ? undefined : threadOfPart(bot, sessionId)
     if (thread === undefined) return partsOf(bot.id)
-    if (thread.thread === 'task') {
-      const task = bot.tasks[thread.index]
-      // A foreground turn moved into a background task keeps read_own_chat access to the
-      // Bot's earlier parts frozen at handoff time, without shifting on later foreground rollovers.
-      // Hydrate slim inherited refs against `bot.segments` so `note`/`fallback`/`noteFrom`
-      // stay available to `read_own_chat({ part: N })` and overflow `earlierNote`.
-      const bySession = new Map((bot.segments ?? []).filter(seg => seg?.sessionId).map(seg => [seg.sessionId, seg]))
-      const inherited = (Array.isArray(task.inheritedSegments) ? task.inheritedSegments : [])
-        .map((seg) => {
-          if (!seg?.sessionId || !bySession.has(seg.sessionId)) return seg
-          const base = bySession.get(seg.sessionId)
-          if (Number.isInteger(seg.throughSeq)) {
-            // Bounded inherited refs (non-forked task_start) stay strictly capped at branch time
-            // and never hydrate a closing handoff note written for post-branch foreground turns.
-            return {
-              ...seg,
-              ...(seg.endedAt === undefined && base.endedAt !== undefined ? { endedAt: base.endedAt } : {}),
-              throughSeq: seg.throughSeq,
-            }
-          }
-          return { ...base, ...seg }
-        })
-      const seen = new Set(inherited.map(seg => seg?.sessionId).filter(Boolean))
-      const ownSegments = (thread.segments ?? []).filter(seg => !seen.has(seg?.sessionId))
-      const segments = [...inherited, ...ownSegments]
-      const result = partsOf(bot.id, undefined, segments, task.sessionId)
-      const tailSeg = segments.at(-1)
-      if (task.startedAt !== undefined
-        && tailSeg !== undefined
-        && (tailSeg.endedAt === undefined || (ownSegments.length === 0 && Number.isInteger(tailSeg.throughSeq)))
-        && result.at(-1)?.sessionId === task.sessionId) {
-        result.at(-1).startedAt = task.startedAt
-      }
-      return result
-    }
+    if (thread.thread === 'task') return partsOfTaskRecord(bot, bot.tasks[thread.index])
     return partsOf(bot.id, undefined, thread.segments, rt.chatOf(bot.id))
   }
 
@@ -1284,7 +1320,13 @@ export function install(rt) {
             purpose: 'compaction',
             signal,
           }
-      const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+      if (keepPrefix) markPrefixReusableCompaction(callOptions)
+      let assembler
+      try {
+        assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+      } finally {
+        if (keepPrefix) unmarkPrefixReusableCompaction(callOptions)
+      }
       const finish = assembler.finish
       if (finish.kind === 'error' || finish.kind === 'aborted') {
         const err = new Error(finish.failure?.message ?? finish.kind)
@@ -1494,9 +1536,12 @@ export function install(rt) {
     const rangeTokens = start >= 0 && end >= start
       ? nodes.slice(start, end + 1).reduce((total, node) => total + node.tokens, 0)
       : undefined
-    const tail = checkpointTail(head, session.deriveMessages())
+    const allMessages = session.deriveMessages()
+    const tail = checkpointTail(head, allMessages)
+    const prefixPreserved = Array.isArray(head) && head.length <= allMessages.length
+      && head.every((message, index) => isDeepStrictEqual(message, allMessages[index]))
     const prompt = tail.length === 0 ? CHECKPOINT_PROMPT : `${CHECKPOINT_PROMPT}\n\n${checkpointTailNote(tail)}`
-    const written = await summaryThrough(session, route, { input, head, tail, prompt, maxTokens, signal })
+    const written = await summaryThrough(session, route, { input, head, tail, prompt, maxTokens, signal, prefixPreserved })
     const place = placeOf(session.id)
     const lines = await contextLines(session).catch(() => undefined)
     const number = place === undefined ? 1
@@ -1590,7 +1635,7 @@ export function install(rt) {
   // left the checkpoint carries the messages without a summary rather than fail - a
   // failure there is what DSH reports as MODEL_SWITCH_COMPACTION_FAILED, and it would
   // leave the Bot on the model the user is trying to leave.
-  async function summaryThrough(session, route, { input, head, tail, prompt, maxTokens, signal }) {
+  async function summaryThrough(session, route, { input, head, tail, prompt, maxTokens, signal, prefixPreserved = false }) {
     const forSwitch = switchRanges.has(session.id)
     const routes = [{ ...route, sameRoute: true }]
     if (forSwitch) {
@@ -1601,7 +1646,7 @@ export function install(rt) {
     }
     const callOnce = async (one, { routeMaxTokens, withoutTools = false, compactInput = false, trimmed = false, shorter = false, lowerEffort = false, plannedEffort } = {}) => {
       const dropTools = withoutTools || compactInput
-      const keepPrefix = one.sameRoute === true && !dropTools && !trimmed && !shorter && !lowerEffort
+      const keepPrefix = prefixPreserved && one.sameRoute === true && !dropTools && !trimmed && !shorter && !lowerEffort
       const retryPrompt = shorter ? `${prompt}\n\n${CHECKPOINT_RETRY_SHORTER}` : prompt
       const effectivePrompt = dropTools ? `${retryPrompt}\n\nOutput only the summary as plain text, without calling any tools.` : retryPrompt
       let callOptions
@@ -1642,7 +1687,13 @@ export function install(rt) {
           signal,
         }
       }
-      const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+      if (keepPrefix) markPrefixReusableCompaction(callOptions)
+      let assembler
+      try {
+        assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+      } finally {
+        if (keepPrefix) unmarkPrefixReusableCompaction(callOptions)
+      }
       const finish = assembler.finish
       if (finish.kind === 'error' || finish.kind === 'aborted') {
         const err = new Error(finish.failure?.message ?? finish.kind)
@@ -1808,19 +1859,31 @@ export function install(rt) {
   // Whether the Session currently has an open turn. The Session-format reader rejects a
   // tool/result replacement recorded outside one ("tool/result is outside an open turn"),
   // and that rejection makes the whole log unloadable with no way to heal it — so pruning
-  // may only write its replacement events while a turn is open. Fail closed: when the
-  // agents registry cannot answer, treat the turn as closed and prune nothing.
-  const turnIsOpen = session => {
+  // may only write its replacement events while a turn is open. Fail closed on idle paths:
+  // when the agents registry cannot answer, treat the turn as closed and prune nothing.
+  // For `inTurn` callers, fall back to scanning session events only when `turnBoundaryOf`
+  // is absent (unit-test mocks without turn events still pass through).
+  const turnIsOpen = (session, { allowSyntheticInTurn = false } = {}) => {
     if (session === undefined) return false
     const agents = ctx.get?.('agents')
-    if (typeof agents?.turnBoundaryOf !== 'function') return false
-    let boundary
-    try {
-      boundary = agents.turnBoundaryOf(session)
-    } catch {
-      return false
+    if (typeof agents?.turnBoundaryOf === 'function') {
+      let boundary
+      try {
+        boundary = agents.turnBoundaryOf(session)
+      } catch {
+        return false
+      }
+      return boundary?.openTurnStartSeq !== null && boundary?.openTurnStartSeq !== undefined
     }
-    return boundary?.openTurnStartSeq !== null && boundary?.openTurnStartSeq !== undefined
+    if (!allowSyntheticInTurn) return false
+    if (typeof session.eventAt === 'function' && Number.isInteger(session.seq) && session.seq > 0) {
+      for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
+        const event = session.eventAt(seq)
+        if (event?.type === 'turn/start') return true
+        if (event?.type === 'turn/end') return false
+      }
+    }
+    return true
   }
 
   // Sequence boundary of the active turn's start so mid-turn pruning protects every
@@ -1871,12 +1934,13 @@ export function install(rt) {
 
   // Prunes only tool results older than `beforeSeq`, matching ToolResultPruner's
   // exact compaction/prune + tool/result surface replacement events.
-  function pruneOlderToolResults(session, pruner, beforeSeq) {
+  function pruneOlderToolResults(session, pruner, beforeSeq, signal) {
     const nodes = [...(session?.surface?.nodes ?? [])]
     const meter = ctx.get?.('tokenMeter')
     const pruned = []
     let charsRemoved = 0
     for (const seq of nodes) {
+      if (signal?.aborted || !turnIsOpen(session, { allowSyntheticInTurn: true })) break
       if (seq >= beforeSeq) continue
       const event = session.eventAt(seq)
       if (event?.type !== 'tool/result') continue
@@ -1924,17 +1988,19 @@ export function install(rt) {
   // Called only once a part crosses a pressure line so prefix cache stays intact below
   // the line. Mid-turn pruning protects the current turn's tool outputs first and only
   // falls back to pruning them when older results alone cannot drop below `target`.
-  async function pruneToolResults(agent, { inTurn = false, target } = {}) {
+  async function pruneToolResults(agent, { inTurn = false, target, signal } = {}) {
     if (localPart(agent.session)) return { pruned: 0 }
+    if (signal?.aborted) return { pruned: 0, deferred: true }
     if (!inTurn && !isAgentIdle(agent)) return { busy: true, pruned: 0 }
     const pruner = prunerOf(agent)
     if (typeof pruner?.pruneSession !== 'function') return { pruned: 0 }
-    const run = async () => {
+    const canWriteReplacement = activeSignal => !activeSignal?.aborted
+      && turnIsOpen(agent.session, { allowSyntheticInTurn: inTurn })
+    const run = async (activeSignal) => {
       // A replacement recorded outside an open turn corrupts the whole log (see
-      // turnIsOpen): an idle pass defers instead, and a later turn's pre-step reclaims it
-      // once that turn grows past the mid-turn soft line. This guard covers the
-      // closed-turn path only; `inTurn` callers already run inside one.
-      if (!inTurn && !turnIsOpen(agent.session)) return { pruned: 0, deferred: true }
+      // turnIsOpen): guard both closed-turn passes and mid-turn passes across awaits
+      // so a cancelled or closed turn can never emit post-turn/end replacements.
+      if (!canWriteReplacement(activeSignal)) return { pruned: 0, deferred: true }
       const before = tokensOf(agent.session)
       let count = 0
       let charsRemoved = 0
@@ -1945,7 +2011,7 @@ export function install(rt) {
           const olderDry = estimatePrunableSavings(agent.session, pruner, { beforeSeq: cutoff })
           const hasProtected = allDry !== undefined && olderDry !== undefined && allDry.count > olderDry.count
           if (hasProtected && olderDry.count > 0) {
-            const olderOutcome = pruneOlderToolResults(agent.session, pruner, cutoff)
+            const olderOutcome = pruneOlderToolResults(agent.session, pruner, cutoff, activeSignal)
             count += olderOutcome.pruned.length
             charsRemoved += olderOutcome.charsRemoved
             if (count > 0) {
@@ -1959,6 +2025,7 @@ export function install(rt) {
           }
         }
       }
+      if (!canWriteReplacement(activeSignal)) return { pruned: count, before, deferred: true }
       const outcome = pruner.pruneSession(agent.session)
       const extra = outcome?.pruned?.length ?? 0
       count += extra
@@ -1972,12 +2039,12 @@ export function install(rt) {
     let entered = false
     let maintenanceSignal
     try {
-      if (inTurn) return await run()
-      return await agent.runMaintenance(async (signal) => {
+      if (inTurn) return await run(signal)
+      return await agent.runMaintenance(async (maintSignal) => {
         entered = true
-        maintenanceSignal = signal
-        if (signal?.aborted) return { busy: true, pruned: 0 }
-        return run()
+        maintenanceSignal = maintSignal
+        if (maintSignal?.aborted) return { busy: true, pruned: 0 }
+        return run(maintSignal)
       })
     } catch (error) {
       if (!inTurn && (!entered || maintenanceSignal?.aborted || error?.code === 'busy' || error?.code === 'cancelled')) {
@@ -2024,7 +2091,7 @@ export function install(rt) {
           }
           const afterRetained = tokensOf(agent.session)
           if (!fellBack && result !== null && afterRetained !== undefined && afterRetained >= target) {
-            await pruneToolResults(agent, { inTurn: true })
+            await pruneToolResults(agent, { inTurn: true, signal })
             const afterTailPrune = tokensOf(agent.session)
             if (afterTailPrune === undefined || afterTailPrune >= target) {
               try {
@@ -3065,7 +3132,10 @@ export function install(rt) {
             resolveTarget: () => threadTargetOf(sessionId, owner),
           })
           await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true })
-            .then(() => finishMove?.())
+            .then(() => {
+              finishMove?.()
+              rt.releaseSession?.(sessionId, { reason: 'part-switched' })
+            })
             .catch(error => {
               if (finishMove !== undefined) throw error
               rt.warn('ds-bot: earlier part %s not archived: %s', sessionId, error)
@@ -3284,6 +3354,7 @@ export function install(rt) {
         .then(() => {
           finishMove?.()
           rt.forgetLocalAgentSession?.(agent.id)
+          rt.releaseSession?.(agent.id, { reason: 'part-switched' })
         })
         .catch(error => {
           if (finishMove !== undefined) job.kept = true
@@ -3295,13 +3366,19 @@ export function install(rt) {
   // A fresh part runs on its Bot's model. A Bot without a model of its own keeps the
   // earlier part's route. That route is what its last request used, which misses a model
   // the user picked since. A group's own Session has no Bot: see selectRoomSession.
-  async function freshRoute(bot, session) {
-    const ref = await rt.desiredModel(bot)
-    if (ref !== undefined) return { ref, effort: await rt.desiredEffort(bot, ref) }
-    const route = session?.requestHeader?.()?.config
-    return route?.provider && route?.model ? { ref: `${route.provider}/${route.model}`, effort: route.reasoningEffort } : undefined
+  async function freshRoute(bot, session, sessionId, cwd) {
+    const desired = await rt.desiredModel(bot)
+    const inherited = desired === undefined ? session?.requestHeader?.()?.config : undefined
+    const ref = desired ?? (inherited?.provider && inherited?.model ? `${inherited.provider}/${inherited.model}` : undefined)
+    if (ref === undefined) return undefined
+    const fallback = { cwd }
+    const modelScope = await rt.sessionModelScope?.(sessionId, fallback, ref) ?? fallback
+    const effort = desired !== undefined ? await rt.desiredEffort(bot, ref, modelScope)
+      : rt.isLocalAgentRef?.(ref) === true ? await rt.desiredEffort({ effort: inherited.reasoningEffort }, ref, modelScope)
+      : inherited.reasoningEffort
+    return { ref, effort, modelScope }
   }
-  const selectRoute = (named, sessionId, { ref, effort }) => rt.selectSessionModel(sessionId, { ...splitRef(ref), ...(effort === undefined ? {} : { reasoningEffort: effort }) })
+  const selectRoute = (named, sessionId, { ref, effort, modelScope }) => rt.selectSessionModel(sessionId, { ...splitRef(ref), ...(effort === undefined ? {} : { reasoningEffort: effort }) }, { modelScope })
     .then(() => true, (error) => {
       rt.warn('ds-bot: model for the fresh part of %s not applied: %s', named.name, error)
       return false
@@ -3453,7 +3530,7 @@ export function install(rt) {
     // The group's own Session never asks the model, so selectRoomSession picks an
     // image-capable route when available; the earlier part's route may no longer be served (#1310).
     if (bot === undefined) await rt.selectRoomSession(freshId, room)
-    const picked = bot === undefined ? undefined : await freshRoute(bot, session)
+    const picked = bot === undefined ? undefined : await freshRoute(bot, session, freshId, intended)
     if (picked !== undefined && !await selectRoute({ name }, freshId, picked) && job.engine) engineRetry.set(freshId, Date.now() + FOLDER_RETRY_MS)
     if (bot !== undefined) await rt.applyPermission(bot, freshId, effectiveRoom)
       .catch(error => rt.warn('ds-bot: permission for the fresh part of %s not applied: %s', name, error))
@@ -3553,7 +3630,7 @@ export function install(rt) {
     await rt.save()
     // A model the user picked until now went to the earlier part, which was still the
     // Bot's; from here on a change goes to the fresh one.
-    const now = bot === undefined ? undefined : await freshRoute(bot, session)
+    const now = bot === undefined ? undefined : await freshRoute(bot, session, freshId, intended)
     if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) await selectRoute({ name }, freshId, now)
     if (job.failed !== undefined) rescued.set(freshId, job.bare ? 'bare' : 'carried')
     job.moved = true
@@ -3791,7 +3868,7 @@ export function install(rt) {
     // When an explicit binding checkTokens cap lowers check well below hard, condense
     // in place past the mid-turn soft line without tearing down the active turn.
     if (tokens < lines.hard) {
-      const pruned = await pruneToolResults(agent, { inTurn: true, target: midTurnSoft })
+      const pruned = await pruneToolResults(agent, { inTurn: true, target: midTurnSoft, signal: payload.signal })
       const afterPrune = pruned.pruned > 0 ? tokensOf(agent.session) : tokens
       if (afterPrune !== undefined && afterPrune < midTurnSoft) {
         if (afterPrune < lines.check) partBase.set(agent.id, afterPrune)
@@ -3808,7 +3885,7 @@ export function install(rt) {
       }
       return next()
     }
-    const pruned = await pruneToolResults(agent, { inTurn: true, target: lines.hard })
+    const pruned = await pruneToolResults(agent, { inTurn: true, target: lines.hard, signal: payload.signal })
     if (pruned.pruned > 0) {
       const afterPrune = tokensOf(agent.session)
       if (afterPrune !== undefined && afterPrune < lines.hard) {
@@ -4220,7 +4297,12 @@ export function install(rt) {
 
   function wakeFailedTurnInbox(agent, end) {
     if (agent.status !== 'idle' || lastTurnEnd(agent) !== end || readOnly() || ctx.fiber?.uid === null) return
-    const failCode = end?.data?.reason?.error?.code ?? end?.data?.reason?.failure?.code
+    // Normalize the stored code before blocking: a local agent's capacity overload can
+    // still reach the event as a raw LOCAL_AGENT_ERROR (older session history, a route
+    // whose own error shape bypasses the adapter's normalization), and it must be as
+    // non-blocking here as the LOCAL_AGENT_BUSY turnFailure already yields (#2555).
+    const failError = end?.data?.reason?.error ?? end?.data?.reason?.failure
+    const failCode = failError === undefined || failError === null ? undefined : normalizeFailureCode(failError)
     if (failCode !== undefined && (BLOCKING_CODES.has(failCode) || PAUSED_CODES.has(failCode) || failCode === 'LOCAL_AGENT_SESSION_LOST' || failCode === 'CONTEXT_WINDOW_EXCEEDED')) return
     const id = agent.id
     if (!rt.isBotSession(id) || switches.has(id) || rt.live.get(id)?.lastSwitched || rt.isHandingOff?.(id)) return
@@ -4337,8 +4419,15 @@ export function install(rt) {
         continue
       }
       if (event.type === 'deliverables/presented') {
-        const files = Array.isArray(event.data?.files) ? event.data.files.filter(file => typeof file?.path === 'string') : []
-        if (files.length > 0) presented.push({ turn: event.data?.turn ?? turn, seq: event.seq, files })
+        const files = Array.isArray(event.data?.files) ? event.data.files.flatMap((file, index) => (
+          typeof file?.path === 'string' && file.path.trim() !== '' ? [{ ...file, index }] : []
+        )) : []
+        const deliveryTurn = event.data?.turn ?? turn
+        if (files.length > 0 && options.deliverables === true) {
+          if (!hidden.has(deliveryTurn)) stamp(event, { kind: 'deliverables', sessionId: partId, time: event.time, files })
+        } else if (files.length > 0) {
+          presented.push({ turn: deliveryTurn, seq: event.seq, files })
+        }
         continue
       }
       if (event.type === 'assistant/message') {
@@ -4352,10 +4441,11 @@ export function install(rt) {
           && (live.turn === undefined || eventTurn === undefined || eventTurn === live.turn)
         if (options.taskView !== true && (turnKind === 'bot' || isLiveBotTurn) && isSilentTurnText(textOf(content))) continue
         const step = typeof event.data?.step === 'number' && Number.isInteger(event.data.step) ? event.data.step : undefined
-        for (const block of content) {
-          if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
-            stamp(event, { kind: 'bot', text: block.text, time: event.time, ...(step !== undefined ? { step } : {}) })
-          }
+        const refs = rt.assistantMentionRefs?.(partId, event.seq)
+        const texts = content.filter(block => block?.type === 'text' && typeof block.text === 'string')
+          .map(block => stripToolCallTags(block.text)).filter(text => text.trim() !== '')
+        for (const [index, text] of texts.entries()) {
+          stamp(event, { kind: 'bot', text, time: event.time, ...(refs === undefined ? {} : { mentionRefs: refs[index] }), ...(step !== undefined ? { step } : {}) })
         }
         continue
       }
@@ -4425,12 +4515,12 @@ export function install(rt) {
           ? (preview === undefined ? null : rt.groupRelayReplies(partId, preview)) ?? parseReplies(text).replies
           : room === undefined ? [] : rt.groupRows(room.id, range.from, range.to, range.anchor)
         const callId = typeof message?.toolCallId === 'string' && message.toolCallId !== '' ? message.toolCallId : undefined
-        for (const { reply, index, texts, files, time, duration, claims, changes } of stackReplies(replies)) {
+        for (const { reply, index, texts, files, time, duration, claims, changes, mentionRefsByText, mentionTimesByText } of stackReplies(replies)) {
           // Reply rows take the reply's own time, and no seq: several rows share
           // the result event's seq, which the chat keys a post's anchor by.
           const item = { time: time ?? reply.time ?? event.time }
           if (turn !== undefined) item.turn = turn
-          if (reply.kind === 'user') items.push({ kind: 'user', text: reply.text, ...(reply.via ? { via: reply.via } : {}), ...item })
+          if (reply.kind === 'user') items.push({ kind: 'user', text: reply.text, ...(reply.mentionRefs === undefined ? {} : { mentionRefs: reply.mentionRefs }), ...(reply.via ? { via: reply.via } : {}), ...item })
           else if (reply.kind === undefined) {
             const messageId = Number.isInteger(reply.roomSeq) ? `line:${reply.roomSeq}` : undefined
             items.push({
@@ -4438,6 +4528,8 @@ export function install(rt) {
               botId: reply.botId ?? null,
               name: reply.name ?? null,
               texts,
+              ...(mentionTimesByText.length > 1 ? { mentionTimesByText } : {}),
+              ...(mentionRefsByText === undefined ? {} : { mentionRefsByText }),
               ...(files.length > 0 ? { presented: files } : {}),
               ...(claims === undefined ? {} : { claims }),
               ...(changes === undefined ? {} : { changes }),
@@ -4469,7 +4561,8 @@ export function install(rt) {
           .map(block => ({ attachmentId: block.attachment.attachmentId, name: block.attachment.name, bytes: block.attachment.bytes }))
         const images = content.filter(block => block?.type === 'image').length
         const via = viaOf(source)
-        stamp(event, { kind: 'user', text: textOf(content), ...(images > 0 ? { images } : {}), ...(imageRefs.length > 0 ? { imageRefs } : {}), ...(fileRefs.length > 0 ? { fileRefs } : {}), ...(via ? { via } : {}), time: event.time })
+        const mentionRefs = rt.sessionMentionRefs?.(partId, event.seq)
+        stamp(event, { kind: 'user', text: textOf(content), ...(mentionRefs === undefined ? {} : { mentionRefs }), ...(images > 0 ? { images } : {}), ...(imageRefs.length > 0 ? { imageRefs } : {}), ...(fileRefs.length > 0 ? { fileRefs } : {}), ...(via ? { via } : {}), time: event.time })
       } else if (source?.kind === REPLY_KIND) {
         const text = textOf(event.data.content)
         const reply = readReply(text)
@@ -4483,6 +4576,7 @@ export function install(rt) {
         const content = Array.isArray(event.data.content) ? event.data.content : []
         const file = source.length === undefined ? undefined : content.find(block => block?.type === 'file')?.attachment
         const presented = presentedFiles(source.presented)
+        const mentionRefs = rt.sessionMentionRefs?.(partId, event.seq)
         stamp(event, {
           kind: 'post',
           botId: source.senderSessionId ?? null,
@@ -4491,7 +4585,8 @@ export function install(rt) {
           ...(source.claims === undefined ? {} : { claims: source.claims }),
           ...(source.changes === undefined ? {} : { changes: source.changes }),
           text: textOf(content).replace(/^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, ''),
-          ...(file ? { file, length: source.length } : {}),
+          ...(mentionRefs === undefined ? {} : { mentionRefs }),
+          ...(file ? { file, length: source.length, ...(source.wholePostMentionRefs === undefined ? {} : { wholePostMentionRefs: source.wholePostMentionRefs }) } : {}),
           ...(presented.length > 0 ? { presented } : {}),
           time: event.time,
         })
@@ -4516,10 +4611,26 @@ export function install(rt) {
       if (owner === undefined) continue
       owner.files = [
         ...(owner.files ?? []),
-        ...entry.files.map((file, index) => ({ name: String(file.path).split(/[\\/]/).pop() || 'file', sessionId: partId, seq: entry.seq, index })),
+        ...entry.files.map(file => ({ name: String(file.path).split(/[\\/]/).pop() || 'file', sessionId: partId, seq: entry.seq, index: file.index })),
       ]
     }
     return items
+  }
+
+  async function turnBefore(sessionId, beforeSeq, signal) {
+    while (Number.isInteger(beforeSeq)) {
+      const page = await ctx.sessionController.page({
+        address: { kind: 'session', sessionId },
+        beforeSeq,
+        maxMessages: EARLIER_PAGE,
+      }, signal)
+      const start = page.records.findLast(record => record.event.type === 'turn/start')
+      if (start !== undefined) return start.event.data?.turn
+      const next = page.records[0]?.event?.seq
+      if (!page.hasMore || next >= beforeSeq) return undefined
+      beforeSeq = next
+    }
+    return undefined
   }
 
   async function partPage(parts, index, cursor, steps = false, options = {}) {
@@ -4552,27 +4663,7 @@ export function install(rt) {
       ? rawEvents
       : rawEvents.filter(event => !Number.isInteger(event?.seq) || event.seq >= minSeq)
     const hitFloor = minSeq !== undefined && (rawEvents.length === 0 || (Number.isInteger(rawEvents[0]?.seq) && rawEvents[0].seq <= minSeq))
-    let seedTurn
-    if (agent === undefined) {
-      // Without the live session's projection, rows on a page that does not
-      // hold its own turn/start would lose their turn; walk back for it.
-      let before = events[0]?.seq
-      while (Number.isInteger(before) && seedTurn === undefined) {
-        const back = await ctx.sessionController.page({
-          address: { kind: 'session', sessionId: part.sessionId },
-          beforeSeq: before,
-          maxMessages: EARLIER_PAGE,
-        }, signal)
-        const starts = back.records.map(record => record.event).filter(event => event.type === 'turn/start')
-        if (starts.length > 0) {
-          const last = starts.at(-1).data?.turn
-          if (Number.isInteger(last)) seedTurn = last
-          break
-        }
-        if (!back.hasMore) break
-        before = back.records[0]?.event?.seq
-      }
-    }
+    const seedTurn = agent === undefined ? await turnBefore(part.sessionId, events[0]?.seq, signal) : undefined
     const items = displayItems(part.sessionId, events, agent?.session, seedTurn, options)
     if (options.taskView === true) {
       for (const item of items) {
@@ -4594,7 +4685,7 @@ export function install(rt) {
     return { items, cursor: more ? { part: index, beforeSeq: events[0].seq } : index > 0 ? { part: index - 1 } : null }
   }
 
-  async function earlierPage(sessionId, cursor) {
+  async function earlierPage(sessionId, cursor, deliverables = false) {
     const past = rt.pastOwners.get(sessionId)
     // A group's own Session is its own chain of parts like a Bot's own chat: its
     // current Session and every earlier `room.parts` page the same "Load earlier".
@@ -4609,7 +4700,7 @@ export function install(rt) {
       // Aside cards belong to the part that was current when they were asked, so
       // they ride along with that part's history instead of the team view.
       const btw = botId === undefined ? [] : (await rt.btwPartCards?.(botId, parts[index].sessionId)) ?? []
-      const page = await partPage(parts, index, nextCursor, false, { hasBtw: btw.length > 0 })
+      const page = await partPage(parts, index, nextCursor, false, { hasBtw: btw.length > 0, deliverables })
       const hasContent = page.items.some(item => item.kind !== 'divider') || btw.length > 0
       const emptyWholePart = !hasContent && !Number.isInteger(nextCursor?.beforeSeq) && (page.cursor === null || page.cursor.part !== index)
       if (!emptyWholePart || page.cursor === null) return { ...page, btw, partIndex: index, startedAt: parts[at].startedAt }
@@ -4737,6 +4828,7 @@ export function install(rt) {
     // chats almost always find both on page one, and a long tool turn that splits across
     // the 60-event boundary keeps walking until it recovers its turn number.
     try {
+      const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
       let beforeSeq
       let latest
       let lastBotAt
@@ -4746,13 +4838,17 @@ export function install(rt) {
           address: { kind: 'session', sessionId },
           ...(beforeSeq !== undefined ? { beforeSeq } : {}),
           maxMessages: EARLIER_PAGE,
-        }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
+        }, signal)
         const events = page.records.map(record => record.event)
         for (const event of events) {
           latestTurn = maxTurn(latestTurn, positiveTurn(event?.data?.turn))
         }
         if (latest === undefined) {
-          const reversed = [...displayItems(sessionId, events)].reverse()
+          // A cold page can start inside a hidden exchange. Use its turn before showing its text.
+          const seedTurn = page.hasMore && events[0]?.type !== 'turn/start' && (state.exchangeTurns[sessionId]?.length ?? 0) > 0
+            ? await turnBefore(sessionId, events[0]?.seq, signal)
+            : undefined
+          const reversed = displayItems(sessionId, events, undefined, seedTurn).reverse()
           const found = reversed.find(item => PREVIEWABLE.has(item.kind))
           if (found !== undefined) {
             latest = { lastAt: found.time ?? 0, preview: previewText(found) }
@@ -4776,7 +4872,10 @@ export function install(rt) {
         ...(mergedBotAt !== undefined ? { lastBotAt: mergedBotAt } : {}),
         ...(mergedTurn !== undefined ? { latestTurn: mergedTurn } : {}),
       })
-    } catch { tails.set(sessionId, { lastAt: 0, preview: '' }) }
+      if (base.lastAt > 0 || base.preview !== '' || mergedTurn !== undefined) rt.notifyLive?.()
+    } catch {
+      if (tails.get(sessionId) === null) tails.delete(sessionId)
+    }
   }
   rt.chatTail = sessionId => {
     if (!tails.has(sessionId)) { tails.set(sessionId, null); void fillTail(sessionId); return undefined }
@@ -4955,7 +5054,7 @@ export function install(rt) {
       sessionId = await rt.createSession(`${bot.name} · ${task.title}`, { dir, bot })
     }
     const sourceAgent = ctx.get('agents')?.get(fromSessionId)
-    const picked = await freshRoute(bot, sourceAgent?.session)
+    const picked = await freshRoute(bot, sourceAgent?.session, sessionId, dir)
     if (picked !== undefined) await selectRoute({ name: bot.name }, sessionId, picked)
     await rt.applyPermission(bot, sessionId, room)
       .catch(error => rt.warn('ds-bot: permission for task %s of %s not applied: %s', task.id, bot.name, error))
@@ -5038,7 +5137,7 @@ export function install(rt) {
       noteDefaultPresetPending(bot, sessionId)
     }
     await rt.save()
-    const now = await freshRoute(bot, sourceAgent?.session)
+    const now = await freshRoute(bot, sourceAgent?.session, sessionId, dir)
     if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) {
       await selectRoute({ name: bot.name }, sessionId, now)
     }
@@ -5071,7 +5170,7 @@ export function install(rt) {
     if (sessionId === undefined) {
       sessionId = await rt.createSession(bot.name, { dir, bot })
     }
-    const picked = await freshRoute(bot, sourceAgent?.session)
+    const picked = await freshRoute(bot, sourceAgent?.session, sessionId, dir)
     if (picked !== undefined) await selectRoute({ name: bot.name }, sessionId, picked)
     await rt.applyPermission(bot, sessionId, undefined)
       .catch(error => rt.warn('ds-bot: permission for foreground part of %s not applied: %s', bot.name, error))
@@ -5081,7 +5180,7 @@ export function install(rt) {
       throw Object.assign(new Error('Bot no longer exists'), { code: 'bot/not-found' })
     }
     const syncRoute = async () => {
-      const now = await freshRoute(bot, sourceAgent?.session)
+      const now = await freshRoute(bot, sourceAgent?.session, sessionId, dir)
       if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) {
         await selectRoute({ name: bot.name }, sessionId, now)
       }
@@ -5129,11 +5228,21 @@ export function install(rt) {
     }
   }
 
-  const forgetSessionParts = (sessionId) => {
+  const PERMANENT_RETIRE_REASONS = new Set(['part-switched', 'task-archived', 'task-pruned'])
+  const forgetSessionParts = (sessionId, { keepLocalAgentBinding = false } = {}) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
     contextRuntime.forget(sessionId)
     rt.forgetCacheAffinity?.(sessionId)
-    rt.forgetLocalAgentSession?.(sessionId)
+    // Only permanent Bot/task retirements or full Agent disposal delete the persisted CLI
+    // thread binding; restorable archives (e.g. Classic chats or deleted non-private Bots/rooms)
+    // close the live CLI process without dropping the saved binding so restore keeps continuity.
+    let cliClose
+    if (keepLocalAgentBinding) {
+      cliClose = rt.closeLocalAgentSession?.(sessionId, 'session archived')
+    } else {
+      cliClose = rt.closeLocalAgentSession?.(sessionId, 'session forgotten')
+      rt.forgetLocalAgentSession?.(sessionId)
+    }
     rt.forgetChatIndexSession?.(sessionId)
     condensedUnmeasured.delete(sessionId)
     cutOffs.delete(sessionId)
@@ -5148,11 +5257,15 @@ export function install(rt) {
     clearTimeout(engineWakes.get(sessionId))
     engineWakes.delete(sessionId)
     autoSwitchChains.delete(sessionId)
+    return cliClose
   }
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id
     if (id !== undefined && !rt.isBotSession?.(id) && rt.roomOf?.(id) === undefined) forgetSessionParts(id)
   })
+  rt.onSessionReleased?.((sessionId, { reason } = {}) => forgetSessionParts(sessionId, {
+    keepLocalAgentBinding: !PERMANENT_RETIRE_REASONS.has(reason),
+  }))
 
   // User-initiated recovery escape hatch for continuous unrecoverable context overflow
   // when automatic part switching cannot make room (L6): starts a clean bare part
@@ -5224,7 +5337,7 @@ export function install(rt) {
       const dir = rt.workDirOf({ botId: bot.id })
       const presetAtCreation = bot.agentPreset
       const freshId = await rt.createSession(bot.name, { dir, bot })
-      const picked = await freshRoute(bot, undefined)
+      const picked = await freshRoute(bot, undefined, freshId, dir)
       if (picked !== undefined) await selectRoute({ name: bot.name }, freshId, picked)
       await rt.applyPermission(bot, freshId, undefined)
         .catch(error => rt.warn('ds-bot: permission for the new part of %s not applied: %s', bot.name, error))
@@ -5284,7 +5397,7 @@ export function install(rt) {
       // registered then, and the sync recorded it as applied; this part was not one of them
       // yet, so the route picked at the top may be the old one. Read it again now that the
       // part is the Bot's, as the switch does.
-      const now = await freshRoute(bot, undefined)
+      const now = await freshRoute(bot, undefined, freshId, dir)
       if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) {
         await selectRoute({ name: bot.name }, freshId, now)
       }
@@ -5301,5 +5414,5 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverOverflowPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverOverflowPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain })
 }

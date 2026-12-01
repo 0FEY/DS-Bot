@@ -561,11 +561,10 @@ test('W6 PR C: running Enter defaults to queue, setting flips to steer, Cmd/Ctrl
   assert.deepEqual(ran.at(-1), ['goal', 'r1'])
 })
 
-test('W6 PR C: streaming upward scroll intent (wheel, touch, keyboard) immediately stops auto-following without snapping back', () => {
-  const scrollerNode = { scrollTop: 950, scrollHeight: 1000, clientHeight: 500 }
+function mountRoomTranscript(scrollerNode) {
   const scrollerRef = { current: scrollerNode }
   const roster = makeRoster()
-  const inst = mount(Transcript, {
+  const props = {
     sessionId: 'r1',
     activeSessionId: 'r1',
     viewedSessionId: 'r1',
@@ -595,8 +594,14 @@ test('W6 PR C: streaming upward scroll intent (wheel, touch, keyboard) immediate
       useWork: s => s({ bots: {}, approvals: [] }),
     },
     feed: { on: () => () => {} },
-  })
+  }
+  const instance = mount(Transcript, props)
+  return { render: overrides => instance.render({ ...props, ...overrides }) }
+}
 
+test('W6 PR C: streaming upward scroll intent (wheel, touch, keyboard) immediately stops auto-following without snapping back', () => {
+  const scrollerNode = { scrollTop: 950, scrollHeight: 1000, clientHeight: 500 }
+  const inst = mountRoomTranscript(scrollerNode)
   let tree = inst.render()
   let scrollerEl = all(tree, n => n.props?.className === 'dsb-scroll')[0]
   assert.equal(scrollerEl.props['data-bt-following-tail'], 'true')
@@ -677,6 +682,101 @@ test('W6 PR C: streaming upward scroll intent (wheel, touch, keyboard) immediate
   tree = inst.render()
   scrollerEl = all(tree, n => n.props?.className === 'dsb-scroll')[0]
   assert.equal(scrollerEl.props['data-bt-following-tail'], 'true', 'wheel on unscrollable transcript must not falsely break follow')
+})
+
+test('chat follows layout growth without overriding deliberate scroll-away', (t) => {
+  const observed = new Set()
+  let resized
+  sandbox.ResizeObserver = class {
+    constructor(callback) { resized = callback }
+    observe(node) { observed.add(node) }
+    disconnect() { observed.clear() }
+  }
+  t.after(() => { delete sandbox.ResizeObserver })
+
+  const column = {}
+  let top = 0
+  const scrollerNode = {
+    scrollHeight: 1000,
+    clientHeight: 500,
+    get scrollTop() { return top },
+    set scrollTop(value) { top = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)) },
+    querySelector: () => column,
+  }
+  const inst = mountRoomTranscript(scrollerNode)
+  let viewedSessionId = 'r1'
+  const render = () => inst.render({ activeSessionId: viewedSessionId, viewedSessionId })
+  const findScroller = tree => all(tree, n => n.props?.className === 'dsb-scroll')[0]
+  const renderScroller = () => findScroller(render())
+  let scroller = renderScroller()
+  assert.equal(scrollerNode.scrollTop, 500)
+
+  scrollerNode.scrollHeight = 1220
+  // A queued scroll from the initial jump may arrive before ResizeObserver.
+  scroller.props.onScroll()
+  resized?.()
+  scroller = renderScroller()
+  assert.equal(scrollerNode.scrollTop, 720)
+  assert.equal(scroller.props['data-bt-following-tail'], 'true')
+  assert.deepEqual(observed, new Set([column, scrollerNode]))
+
+  // A smaller viewport can uncover the tail without a scroll event or a re-render.
+  scrollerNode.clientHeight = 400
+  resized()
+  assert.equal(scrollerNode.scrollTop, 820)
+
+  // A scrollbar drag does not need a wheel, touch or key event to stop following.
+  scrollerNode.scrollTop = 620
+  scroller.props.onScroll()
+  scrollerNode.scrollHeight = 1500
+  resized()
+  scroller = renderScroller()
+  assert.equal(scrollerNode.scrollTop, 620)
+  assert.equal(scroller.props['data-bt-following-tail'], 'false')
+
+  scrollerNode.scrollTop = 1100
+  scroller.props.onScroll()
+  scrollerNode.scrollHeight = 1600
+  resized()
+  assert.equal(scrollerNode.scrollTop, 1200)
+  assert.equal(renderScroller().props['data-bt-following-tail'], 'true')
+
+  scroller.props.onWheel({ deltaY: -150, target: scrollerNode })
+  scrollerNode.scrollTop = 1050
+  scroller.props.onScroll()
+  scrollerNode.scrollHeight = 500
+  scrollerNode.scrollTop = 1050 // The browser clamps to the end of the smaller range.
+  scroller.props.onScroll()
+  resized()
+  assert.equal(scrollerNode.scrollTop, 100)
+  assert.equal(renderScroller().props['data-bt-following-tail'], 'false')
+
+  scrollerNode.scrollHeight = 400
+  scrollerNode.scrollTop = 100 // The whole conversation now fits.
+  resized()
+  const tree = render()
+  assert.equal(findScroller(tree).props['data-bt-following-tail'], 'true')
+  assert.equal(all(tree, n => n.props?.className === 'bt-to-bottom').length, 0)
+
+  scrollerNode.scrollHeight = 650
+  resized()
+  assert.equal(scrollerNode.scrollTop, 250)
+
+  scroller.props.onWheel({ deltaY: -50, target: scrollerNode })
+  scrollerNode.scrollTop = 200
+  scroller.props.onScroll()
+  scrollerNode.scrollHeight = 400
+  scrollerNode.scrollTop = 200
+  scroller.props.onScroll() // A clamped scroll can also arrive before the resize notification.
+  assert.equal(renderScroller().props['data-bt-following-tail'], 'true')
+
+  scrollerNode.scrollHeight = 470
+  viewedSessionId = 'r1-next-part'
+  scroller = renderScroller()
+  assert.equal(scrollerNode.scrollTop, 70)
+  scrollerNode.scrollHeight = 700
+  scroller.props.onScroll()
+  assert.equal(scrollerNode.scrollTop, 300, 'a part switch must record the new scroll range before the next growth')
 })
 
 test('W6 PR C: FailedSendBar never stores stale uploading snapshots and Restore re-triggers upload only for unstaged items', async () => {

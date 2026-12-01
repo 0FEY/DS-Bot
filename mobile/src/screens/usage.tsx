@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { ActivityIndicator, AppState, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native'
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react'
+import { ActivityIndicator, AppState, Image, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native'
 import { useIsFocused } from '@react-navigation/native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import { SvgXml } from 'react-native-svg'
+import { matchProviderId, providerLogoSpec, providerSvgXml } from '../../../ds-bot/src/client/provider-logo-data.js'
 import { useInSheet } from '../nav/sheet.tsx'
 import { useTeam } from '../team/context.tsx'
 import { compact, percent, rankUsage, usageActivity, usageChart, usageRanges, usageReport, type UsageBucket, type UsageRange, type UsageReport, type UsageView } from '../team/usage.ts'
@@ -44,6 +46,21 @@ function Choice({ label, selected, onPress }: { label: string; selected: boolean
 }
 
 interface Series { id: number; name: string; color: string; sub?: string; glyph?: ReactNode }
+
+function ModelLogo({ id, dark, size = 32 }: { id: string; dark: boolean; size?: number }) {
+  const { p } = useTheme()
+  const rawId = useId()
+  const prefix = `m-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}-`
+  const spec = providerLogoSpec(id)
+  if (!spec) return null
+  const iconSize = Math.round(size * 0.62)
+  const xml = spec.kind === 'svg' ? providerSvgXml(id, { ink: p.ink, prefix }) : null
+  return <View style={[styles.modelGlyph, { width: size, height: size, backgroundColor: p.hover, borderColor: p.line, borderWidth: StyleSheet.hairlineWidth }]}>
+    {spec.kind === 'image'
+      ? <Image source={{ uri: dark && spec.darkSrc ? spec.darkSrc : spec.src }} style={{ width: iconSize, height: iconSize, resizeMode: 'contain', borderRadius: spec.rounded ? Math.max(3, Math.round(iconSize * 0.22)) : 0, tintColor: !spec.darkSrc && spec.invertDark && dark ? p.ink : undefined }} />
+      : xml ? <SvgXml xml={xml} width={iconSize} height={iconSize} /> : null}
+  </View>
+}
 
 function Totals({ report, range }: { report: UsageReport; range: UsageRange }) {
   const { p } = useTheme()
@@ -216,7 +233,20 @@ export function TeamUsage({ navigation }: any) {
     const name = bot?.name || owner.name || t(owner.kind === 'bot' ? 'Deleted Bot' : owner.kind === 'room' ? 'Deleted group chat' : 'Other')
     return { id, name, color: inkColor(bot?.color ?? (owner.kind === 'bot' ? MODEL_INKS[id % MODEL_INKS.length] : 'gray'), dark), sub: owner.deleted ? t('Deleted') : bot?.role || (owner.kind === 'room' ? t('Group chat') : ''), glyph: owner.kind === 'bot' ? <BotMark bot={bot ?? { id: owner.id, name }} dark={dark} size={32} /> : undefined }
   })
-  const modelSeries: Series[] = (view?.models ?? []).map((model, id) => ({ id, name: model.name || model.model || t('Unknown model'), sub: model.providerName ?? model.provider, color: inkColor(MODEL_INKS[id % MODEL_INKS.length], dark) }))
+  const modelSeries: Series[] = (view?.models ?? []).map((model, id) => {
+    const name = model.name || model.model || t('Unknown model')
+    const logoId = matchProviderId({ provider: model.provider, providerName: model.providerName, model: model.model, name, prefer: 'model' })
+    const savedColors = team?.prefs?.usageModelColors
+    const custom = savedColors && Object.hasOwn(savedColors, model.key) ? savedColors[model.key] : undefined
+    const color = inkColor(custom, dark, MODEL_INKS[id % MODEL_INKS.length])
+    return {
+      id,
+      name,
+      sub: model.providerName ?? model.provider,
+      color,
+      glyph: logoId ? <ModelLogo id={logoId} dark={dark} size={32} /> : undefined,
+    }
+  })
   const chart = useMemo(() => report ? usageChart(report, by) : null, [report, by])
   const chartSeries = (chart?.ids ?? []).map(id => id === -1
     ? { id, name: t(by === 'bot' ? 'More Bots' : 'More models'), color: p.ink2 }

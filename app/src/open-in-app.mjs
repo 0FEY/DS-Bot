@@ -355,7 +355,10 @@ export function openInExternalApp(app, targetPath, { platform = process.platform
 
 function normalizeDirKey(dirPath, platform = process.platform) {
   if (typeof dirPath !== 'string' || dirPath.trim() === '') return ''
-  const norm = pathForPlatform(platform).resolve(dirPath).replace(/[\\/]+$/, '')
+  const pathApi = pathForPlatform(platform)
+  const resolved = pathApi.resolve(dirPath)
+  const root = pathApi.parse(resolved).root
+  const norm = resolved === root ? resolved : resolved.replace(/[\\/]+$/, '')
   return platform === 'win32' ? norm.toLowerCase() : norm
 }
 

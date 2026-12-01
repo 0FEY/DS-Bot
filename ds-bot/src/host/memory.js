@@ -35,6 +35,7 @@ import { REPLY_KIND } from './constants.js'
 import { isActiveTask, openSessions } from './threads.js'
 import { replaceFile } from './files.js'
 import { assembleLlmStream } from './models.js'
+import { stableCacheKey } from './cache-key.js'
 import { inside, pendingPath, read as readPending, record as pendingRecord, relativePath, serialize as serializePending } from './memory-pending.js'
 import { linesFor } from './steward.js'
 import { estimateTokens, splitRef, textOf, unquote } from './text.js'
@@ -2319,16 +2320,6 @@ export function install(rt) {
     return route
   }
   const modelTimeoutMs = config.memoryModelTimeoutMs ?? MODEL_TIMEOUT_MS
-  const CACHE_KEY_MAX = 64
-  const VALID_CACHE_KEY = /^[\x21-\x7E]{1,64}$/
-  const stableCacheKey = (key) => {
-    if (typeof key !== 'string' || key === '') return undefined
-    if (VALID_CACHE_KEY.test(key)) return key
-    const colon = key.indexOf(':')
-    const prefix = (colon > 0 ? key.slice(0, colon) : 'mem').replace(/[^\x21-\x7E]/g, '').slice(0, 24) || 'mem'
-    const digest = createHash('sha256').update(key).digest('hex').slice(0, CACHE_KEY_MAX - prefix.length - 1)
-    return `${prefix}:${digest}`
-  }
   // The panel's model calls belong to the Bot or group whose memory they serve;
   // without the tag the meter would file them under "other". Auxiliary memory calls
   // can pass a dedicated `cacheKey` so their prompt_cache_key / session-id does not
