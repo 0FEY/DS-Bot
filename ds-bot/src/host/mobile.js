@@ -949,7 +949,14 @@ export function install(rt) {
   async function roomHasImageReply(roomId, sessionId, botId, path, memberSession) {
     if (!memberSession && !rt.partsOf(undefined, roomId).some(part => part.sessionId === sessionId)) return false
     const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
-    const hasImage = item => item.kind === 'bot' && extractLocalMarkdownImages(item.text).some(image => image.path === path)
+    let targetClean = null
+    try { targetClean = cleanLocalTarget(path) } catch { targetClean = null }
+    const matchesPath = (candidate) => {
+      if (candidate === path) return true
+      if (targetClean === null) return false
+      try { return cleanLocalTarget(candidate) === targetClean } catch { return false }
+    }
+    const hasImage = item => item.kind === 'bot' && extractLocalMarkdownImages(item.text).some(image => matchesPath(image.path))
     const matches = item => item.botId === botId && hasImage(item)
     const rowsOf = range => rt.groupRows?.(roomId, range.from, range.to, range.anchor) ?? []
     const matchingResults = new Set()
