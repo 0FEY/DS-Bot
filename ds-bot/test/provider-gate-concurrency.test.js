@@ -698,3 +698,161 @@ test('session-lifecycle and dsh-adapter never throw when Cordis ctx.agents gette
   const evidence = await rt.readSessionEvidence('cold-session-1')
   assert.equal(evidence.status, 'unavailable')
 })
+
+test('restart pacing still serializes continuations after a silent interruption before any assistant reply, while fresh user input bypasses pacing', async (t) => {
+  const resumeIds = [SessionId('silent-resume-1'), SessionId('silent-resume-2')]
+  const freshRecoveryId = SessionId('fresh-in-recovery')
+  const chatOwners = new Map([
+    [resumeIds[0], 'bot-s1'],
+    [resumeIds[1], 'bot-s2'],
+    [freshRecoveryId, 'bot-fresh'],
+  ])
+  let phase = 'stall-turn-1'
+  let activeResume = 0
+  let maxConcurrentResume = 0
+  let freshRanDuringResume = false
+  let stallEnteredCount = 0
+  const allStalled = Promise.withResolvers()
+  const firstEntered = Promise.withResolvers()
+  const releaseFirst = Promise.withResolvers()
+
+  class SilentInterruptAdapter extends LlmAdapter {
+    providerRetryPolicy = () => resolveRetryPolicy({ mode: 'normal', maxRetries: 0, backoff: fastBackoff }, 'custom-relay')
+    async resolveModel(provider, id) {
+      return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100_000 } }
+    }
+    async *stream(options) {
+      if (phase === 'stall-turn-1') {
+        stallEnteredCount += 1
+        if (stallEnteredCount === 3) allStalled.resolve()
+        await new Promise((resolve) => {
+          if (options.signal?.aborted) return resolve()
+          options.signal?.addEventListener('abort', resolve, { once: true })
+        })
+        yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'restarted' } } }
+        return
+      }
+      if (options.sessionId === freshRecoveryId) {
+        if (activeResume > 0) freshRanDuringResume = true
+        yield { type: 'text-delta', index: 0, text: 'fresh ok' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      activeResume += 1
+      maxConcurrentResume = Math.max(maxConcurrentResume, activeResume)
+      try {
+        if (options.sessionId === resumeIds[0]) {
+          firstEntered.resolve()
+          await releaseFirst.promise
+        } else {
+          await new Promise(resolve => setTimeout(resolve, 10))
+        }
+        yield { type: 'text-delta', index: 0, text: 'resumed ok' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      } finally {
+        activeResume -= 1
+      }
+    }
+  }
+
+  const { harness } = await setupLoopRuntime(t, { adapter: new SilentInterruptAdapter(), chatOwners })
+  const [a1, a2, aFresh] = await Promise.all([
+    harness.create(resumeIds[0], { provider: 'custom-relay', model: 'relay-model' }),
+    harness.create(resumeIds[1], { provider: 'custom-relay', model: 'relay-model' }),
+    harness.create(freshRecoveryId, { provider: 'custom-relay', model: 'relay-model' }),
+  ])
+
+  // Real silently-interrupted turn 1: user prompts start streaming and get aborted before
+  // any assistant message is persisted, leaving the original human prompt unanswered.
+  for (const agent of [a1, a2, aFresh]) {
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'original prompt before stall' }], source: { kind: 'user' } }))
+  }
+  await allStalled.promise
+  for (const agent of [a1, a2, aFresh]) agent.cancel({ kind: 'disposed' })
+  await Promise.all([a1.whenIdle(), a2.whenIdle(), aFresh.whenIdle()])
+
+  phase = 'recovery'
+  const resumeMsg = createUserMessage({
+    content: [{ type: 'text', text: 'Continue after restart.' }],
+    source: { kind: SOURCE_KIND, role: 'resume', resumed: true },
+  })
+  a1.followup(resumeMsg)
+  a2.followup(resumeMsg)
+  await firstEntered.promise
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.equal(maxConcurrentResume, 1, 'continuations after silent interruption must still pace 1-at-a-time')
+
+  // Fresh user input after silent interruption must NOT be held behind resume pacing.
+  aFresh.followup(createUserMessage({ content: [{ type: 'text', text: 'actually do this now' }], source: { kind: 'user' } }))
+  await aFresh.whenIdle()
+  assert.equal(freshRanDuringResume, true, 'fresh user input must bypass resume pacing')
+
+  releaseFirst.resolve()
+  await Promise.all([a1.whenIdle(), a2.whenIdle()])
+  assert.equal(maxConcurrentResume, 1)
+})
+
+test('in-place plugin reload disposes gate without aborting live or queued DSH streams', async () => {
+  let streamHandler
+  let disposeEffect
+  const ctx = {
+    on: (name, fn) => {
+      if (name === 'llm/stream') streamHandler = fn
+      return () => {}
+    },
+    effect: (fn) => {
+      disposeEffect = fn()
+    },
+    get: () => undefined,
+  }
+  const rt = {
+    ctx,
+    state: { bots: {}, rooms: {} },
+    chatOwners: new Map(),
+    groupOwners: new Map(),
+    taskOwners: new Map(),
+    isLocalAgentRoute: () => false,
+    warn: () => {},
+  }
+  installProviderGate(rt)
+
+  const releaseFirst = Promise.withResolvers()
+  const firstEntered = Promise.withResolvers()
+  const resumeMessage = createUserMessage({
+    content: [{ type: 'text', text: 'Continue' }],
+    source: { kind: SOURCE_KIND, role: 'resume', resumed: true },
+  })
+
+  const makeStream = (id, hold) => streamHandler(
+    { provider: 'custom-relay', sessionId: id, messages: [resumeMessage], signal: new AbortController().signal },
+    async function* () {
+      if (hold) {
+        firstEntered.resolve()
+        await releaseFirst.promise
+      }
+      yield { type: 'text-delta', index: 0, text: `done:${id}` }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  )
+
+  const collectAll = async (gen) => {
+    const out = []
+    for await (const chunk of gen) out.push(chunk)
+    return out
+  }
+
+  // Start stream 1 (in-flight) and stream 2 (queued behind resume pacing).
+  const p1 = collectAll(makeStream('s1', true))
+  await firstEntered.promise
+  const p2 = collectAll(makeStream('s2', false))
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(rt.providerGateSnapshot()['custom-relay'].queued, 1)
+
+  // Simulate in-place plugin reload: dispose ONLY the plugin gate, keeping turn signals live.
+  disposeEffect()
+  releaseFirst.resolve()
+
+  const [chunks1, chunks2] = await Promise.all([p1, p2])
+  assert.equal(chunks1.at(-1)?.reason?.kind, 'stop', 'in-flight live stream must finish cleanly after plugin reload')
+  assert.equal(chunks2.at(-1)?.reason?.kind, 'stop', 'queued live stream must be released and finish cleanly after plugin reload')
+})

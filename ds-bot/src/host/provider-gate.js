@@ -9,6 +9,7 @@
 // never reproduces a multi-Bot thundering herd.
 import { SOURCE_KIND } from './constants.js'
 import { isOverloadFailure, normalizeFailureCode } from './overload.js'
+import { serviceOf } from './services.js'
 
 const DEFAULT_RECOVERY_WINDOW_MS = 60_000
 const CONGESTION_CODES = new Set(['TIMEOUT', 'RATE_LIMIT', 'SERVER', 'TRANSPORT'])
@@ -22,19 +23,44 @@ function congestionKind(failure) {
   return code === 'TIMEOUT' ? 'timeout' : 'overload'
 }
 
-function isResumeOpeningRequest(options) {
+const isResumeSource = source => source?.kind === SOURCE_KIND
+  && (source.resumed === true || source.role === 'resume')
+
+function currentTurnUserSources(rt, sessionId) {
+  if (typeof sessionId !== 'string' || sessionId === '') return undefined
+  const session = serviceOf(rt.ctx, 'sessions')?.get?.(sessionId)
+  if (session === undefined || typeof session.eventAt !== 'function' || !Number.isInteger(session.seq)) return undefined
+  const sources = []
+  for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
+    const ev = session.eventAt(seq)
+    if (ev?.type === 'turn/start') return sources
+    if (ev?.type === 'turn/end') return undefined
+    if (ev?.type === 'user/message') sources.push(ev.data?.source ?? ev.data?.message?.source)
+  }
+  return undefined
+}
+
+function isResumeOpeningRequest(rt, options, logicalSessionId) {
   const messages = Array.isArray(options?.messages) ? options.messages : []
   const since = messages.findLastIndex(msg => msg?.role === 'assistant' || msg?.role === 'tool') + 1
   const turnUsers = messages.slice(since).filter(msg => msg?.role === 'user')
   if (turnUsers.length === 0) return false
-  return turnUsers.every(msg => msg?.source?.kind === SOURCE_KIND
-    && (msg.source.resumed === true || msg.source.role === 'resume'))
+  // Prefer the current open turn's consumed inputs from the live session so an unanswered
+  // user prompt from a silently-interrupted earlier turn never masks a restart continuation,
+  // while fresh user input arriving in the recovery turn still bypasses resume pacing.
+  const currentSources = currentTurnUserSources(rt, logicalSessionId)
+  if (currentSources !== undefined && currentSources.length > 0) {
+    return currentSources.every(isResumeSource)
+  }
+  // Fallback when no live session event log is attached: the latest user message must be
+  // a restart continuation (a fresh user message after it disqualifies resume pacing).
+  return isResumeSource(turnUsers.at(-1)?.source)
 }
 
 function classifyRequest(rt, options) {
   const logicalSessionId = rt.originalSessionId?.(options) ?? options?.sessionId
   const isAux = options?.purpose !== undefined || rt.ownRequest?.(options) === true
-  const isResume = !isAux && isResumeOpeningRequest(options)
+  const isResume = !isAux && isResumeOpeningRequest(rt, options, logicalSessionId)
   if (isAux || isResume) return { priority: 2, isResume }
   const isInteractiveDm = typeof logicalSessionId === 'string' && logicalSessionId !== ''
     && rt.chatOwners?.has(logicalSessionId) === true
@@ -55,7 +81,7 @@ function abortedChunk(message = 'Request aborted') {
 
 export function install(rt) {
   const { ctx } = rt
-  const lifetime = new AbortController()
+  let disposed = false
   const providers = new Map()
   let nextSeq = 0
 
@@ -135,7 +161,7 @@ export function install(rt) {
       if (pickedIndex === -1) break
       const [waiter] = state.queue.splice(pickedIndex, 1)
       waiter.cleanup()
-      if (waiter.signal.aborted) {
+      if (waiter.signal?.aborted) {
         waiter.resolve(undefined)
         continue
       }
@@ -145,9 +171,9 @@ export function install(rt) {
 
   const acquire = (state, { priority, isResume }, signal) => {
     maybeRecoverIdle(state)
-    if (signal.aborted) return Promise.resolve(undefined)
-    if (canAdmit(state, isResume)) {
-      return Promise.resolve(admitEntry(state, isResume))
+    if (signal?.aborted) return Promise.resolve(undefined)
+    if (disposed || canAdmit(state, isResume)) {
+      return Promise.resolve(disposed ? { released: true, isResume, epoch: state.congestedEpoch, peakConcurrency: 1 } : admitEntry(state, isResume))
     }
     return new Promise((resolve) => {
       const waiter = {
@@ -156,7 +182,7 @@ export function install(rt) {
         seq: ++nextSeq,
         signal,
         resolve,
-        cleanup: () => signal.removeEventListener('abort', onAbort),
+        cleanup: () => signal?.removeEventListener('abort', onAbort),
       }
       function onAbort() {
         const idx = state.queue.indexOf(waiter)
@@ -164,7 +190,7 @@ export function install(rt) {
         waiter.cleanup()
         resolve(undefined)
       }
-      signal.addEventListener('abort', onAbort, { once: true })
+      signal?.addEventListener('abort', onAbort, { once: true })
       state.queue.push(waiter)
     })
   }
@@ -201,6 +227,9 @@ export function install(rt) {
   }
 
   const nextWithAbort = (iterator, signal) => {
+    if (signal === undefined) {
+      return iterator.next().then(result => ({ aborted: false, result }))
+    }
     if (signal.aborted) return Promise.resolve({ aborted: true })
     return new Promise((resolve, reject) => {
       const onAbort = () => resolve({ aborted: true })
@@ -221,12 +250,14 @@ export function install(rt) {
   ctx.on?.('llm/stream', function gateSharedProvider(options, next) {
     const provider = typeof options?.provider === 'string' ? options.provider.trim() : ''
     if (provider === '' || rt.isLocalAgentRoute?.(provider) === true) return next()
-    const signal = options.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal
+    // Follow only the turn's own AbortSignal so in-place plugin reloads never abort
+    // live DSH turns that the replacement runtime adopts.
+    const signal = options.signal
     const state = stateOf(provider)
     const classification = classifyRequest(rt, options)
 
     return (async function* gatedStream() {
-      if (signal.aborted) {
+      if (signal?.aborted) {
         yield abortedChunk('Request aborted before provider dispatch')
         return
       }
@@ -251,13 +282,13 @@ export function install(rt) {
           const { done, value } = step.result
           if (done) {
             completed = true
-            if (!recorded) {
+            if (!recorded && !disposed && !entry.released) {
               recorded = true
               recordSuccess(state)
             }
             return
           }
-          if (value?.type === 'finish' && !recorded) {
+          if (value?.type === 'finish' && !recorded && !disposed && !entry.released) {
             recorded = true
             const kind = value.reason?.kind
             if (kind === 'error') {
@@ -269,7 +300,7 @@ export function install(rt) {
           yield value
         }
       } catch (error) {
-        if (!signal.aborted && !recorded) {
+        if (!signal?.aborted && !recorded && !disposed && !entry.released) {
           recorded = true
           recordFailure(state, entry, error?.failure ?? error)
         }
@@ -282,10 +313,12 @@ export function install(rt) {
             void Promise.resolve(iterator.return?.(undefined)).catch(() => {})
           } catch {}
         }
-        state.active.delete(entry)
-        state.inFlight = Math.max(0, state.inFlight - 1)
-        if (entry.isResume) state.resumeInFlight = Math.max(0, state.resumeInFlight - 1)
-        drain(state)
+        if (!disposed && !entry.released) {
+          state.active.delete(entry)
+          state.inFlight = Math.max(0, state.inFlight - 1)
+          if (entry.isResume) state.resumeInFlight = Math.max(0, state.resumeInFlight - 1)
+          drain(state)
+        }
       }
     })()
   })
@@ -306,11 +339,15 @@ export function install(rt) {
   }
 
   ctx.effect?.(() => () => {
-    lifetime.abort(new Error('ds-bot provider gate disposed'))
+    disposed = true
     for (const state of providers.values()) {
       for (const waiter of state.queue.splice(0)) {
         waiter.cleanup()
-        waiter.resolve(undefined)
+        // Release queued live DSH turns to proceed on reload rather than faking cancellation;
+        // if a turn's own signal already aborted, return undefined so it yields abortedChunk.
+        waiter.resolve(waiter.signal?.aborted
+          ? undefined
+          : { released: true, isResume: waiter.isResume, epoch: state.congestedEpoch, peakConcurrency: 1 })
       }
       state.active.clear()
       state.inFlight = 0
