@@ -1069,7 +1069,8 @@ export function install(rt) {
     try {
       await rt.load()
       const bot = botOfSession(agent.session.id)
-      if ((bot?.capabilities ?? []).length > 0) await prepare(agent, agent.session.id)
+      const sessionId = agent.session.id
+      if ((bot?.capabilities ?? []).length > 0 || (loaded.get(sessionId)?.size ?? 0) > 0) await prepare(agent, sessionId)
     } catch (error) {
       rt.warn('ds-bot: capability load failed: %s', error)
     }

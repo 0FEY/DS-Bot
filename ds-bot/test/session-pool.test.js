@@ -303,7 +303,13 @@ test('real DSH SessionController: idle Bots, groups, and forked tasks automatica
   // Create a group chat across 2 Bots.
   const room = await rt.createRoom({ members: [bots[1].id, bots[2].id], name: 'Ops' })
   assert.ok(room.id)
-  await settle(() => root.agents.list().every(a => a.status === 'idle'), 4000, 'all turns idle')
+  await settle(
+    () => root.agents.list().every(a => a.status === 'idle')
+      && rt.sessionPoolStats().activeLeases === 0
+      && rt.sessionPoolStats().owned === root.agents.list().length,
+    4000,
+    'all turns idle and owned',
+  )
   assert.equal(rt.sessionPoolStats().owned, root.agents.list().length, 'every live agent is owned by SessionPool')
 
   // Wait for automatic idle unload sweep to reclaim ALL dormant Agents and Sessions.
