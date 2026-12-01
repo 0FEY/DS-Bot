@@ -85,6 +85,10 @@ async function* toolCallStream(id, name, args = {}) {
   yield { type: 'finish', reason: { kind: 'tool-calls' } }
 }
 
+async function* errorStream(failure) {
+  yield { type: 'finish', reason: { kind: 'error', failure } }
+}
+
 class RecordingStreamAdapter extends LlmAdapter {
   constructor(calls, handler) {
     super()
@@ -164,11 +168,13 @@ async function bootRealEnv(home, { bots = {}, llmHandler, registerTools, onTurnE
   installAdapter(rt)
 
   const openTurnBySession = new Map()
+  const openToolCountBySession = new Map()
   const lastAssistantText = new Map()
   ctx.on('session/event', (session, event) => {
     const sid = session.id
     if (event.type === 'turn/start') {
       openTurnBySession.set(sid, event.data.turn)
+      openToolCountBySession.set(sid, 0)
       lastAssistantText.delete(sid)
       rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: sid, turn: event.data.turn })
     } else if (event.type === 'user/message') {
@@ -178,6 +184,8 @@ async function bootRealEnv(home, { bots = {}, llmHandler, registerTools, onTurnE
         turn: openTurnBySession.get(sid),
         source: event.data.source,
       })
+    } else if (event.type === 'tool/call') {
+      openToolCountBySession.set(sid, (openToolCountBySession.get(sid) ?? 0) + 1)
     } else if (event.type === 'assistant/message') {
       const text = textOf(event.data.message.content).trim()
       if (text !== '') lastAssistantText.set(sid, text)
@@ -185,12 +193,14 @@ async function bootRealEnv(home, { bots = {}, llmHandler, registerTools, onTurnE
       const turn = event.data.turn
       const reason = event.data.reason
       const text = lastAssistantText.get(sid) ?? ''
+      const toolCount = openToolCountBySession.get(sid) ?? 0
       openTurnBySession.delete(sid)
+      openToolCountBySession.delete(sid)
       onTurnEnd?.({ sessionId: sid, turn, reason, text })
       if (reason.kind === 'yielded') {
-        rt.notifyTurnLifecycle({ type: 'turn/yielded', sessionId: sid, turn, reasonKind: 'yielded', text })
+        rt.notifyTurnLifecycle({ type: 'turn/yielded', sessionId: sid, turn, reasonKind: 'yielded', text, toolCount })
       } else if (reason.kind === 'error' || reason.kind === 'blocked') {
-        rt.notifyTurnLifecycle({ type: 'turn/failed', sessionId: sid, turn, reasonKind: reason.kind, failure: reason.error })
+        rt.notifyTurnLifecycle({ type: 'turn/failed', sessionId: sid, turn, reasonKind: reason.kind, failure: reason.error, toolCount })
       } else if (reason.kind === 'aborted' || reason.kind === 'interrupted') {
         rt.notifyTurnLifecycle({
           type: 'turn/aborted',
@@ -200,7 +210,7 @@ async function bootRealEnv(home, { bots = {}, llmHandler, registerTools, onTurnE
           cancelCause: reason.reason?.kind,
         })
       } else {
-        rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: sid, turn, reasonKind: reason.kind, text })
+        rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: sid, turn, reasonKind: reason.kind, text, toolCount })
       }
     }
   })
@@ -390,6 +400,78 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
     } finally {
       await ctx.fiber.dispose()
     }
+  })
+
+  it('real DSH transient 503 retries only a clean pre-tool turn and never re-executes a post-tool side effect', async () => {
+    const home = makeHome('transient-tool-boundary')
+    let sideEffects = 0
+    const transient503 = { code: 'SERVER', status: 503, message: 'temporary upstream 503' }
+    const { rt, llmCalls, ensureSession } = await bootRealEnv(home, {
+      bots: { botA: { id: 'botA', name: 'Alpha' } },
+      registerTools: (c) => {
+        c.tools.register({
+          name: 'count_side_effect',
+          description: 'Counts one non-idempotent side effect',
+          parameters: { type: 'object', properties: {}, additionalProperties: false },
+          output: {
+            schema: { type: 'object', properties: { count: { type: 'number' } }, required: ['count'] },
+            render: (_a, v) => [{ type: 'text', text: `count:${v.count}` }],
+          },
+          async execute() {
+            sideEffects += 1
+            return { count: sideEffects }
+          },
+        })
+      },
+      llmHandler: (options, entry) => {
+        if (options.sessionId === 'sess-transient-pre') {
+          return entry.callIndex === 1 ? errorStream(transient503) : textStream('pre-tool retry recovered')
+        }
+        if (options.sessionId === 'sess-transient-after-tool') {
+          if (entry.callIndex === 1) return toolCallStream('call-side-effect-1', 'count_side_effect', {})
+          if (entry.callIndex === 2) return errorStream(transient503)
+          return textStream('unexpected duplicate continuation')
+        }
+        return textStream('ok')
+      },
+    })
+    rt.coordinationTransientRetryBackoffMs = 5
+
+      await ensureSession('sess-transient-pre')
+      await ensureSession('sess-transient-after-tool')
+
+      const pre = rt.coordDb.createWork({
+        workId: 'task-transient-pre',
+        kind: 'task',
+        botId: 'botA',
+        logicalAddress: 'task:task-transient-pre',
+        sessionId: 'sess-transient-pre',
+      }).work
+      rt.coordDb.receiveMessage({ workId: pre.workId, kind: 'request', bodyPreview: 'Retry a clean transient failure', wake: true })
+      await rt.kickScheduler({ workId: pre.workId })
+      await waitUntil(() => rt.coordDb.getWork(pre.workId).status === 'done')
+      const preCalls = llmCalls.filter(call => call.sessionId === 'sess-transient-pre')
+      assert.equal(preCalls.length, 2)
+      assert.match(preCalls[1].userTexts.at(-1) ?? '', /\(continue work\)/)
+      assert.equal(sideEffects, 0)
+
+      const after = rt.coordDb.createWork({
+        workId: 'task-transient-after-tool',
+        kind: 'task',
+        botId: 'botA',
+        logicalAddress: 'task:task-transient-after-tool',
+        sessionId: 'sess-transient-after-tool',
+      }).work
+      rt.coordDb.receiveMessage({ workId: after.workId, kind: 'request', bodyPreview: 'Run one side effect then hit a transient failure', wake: true })
+      await rt.kickScheduler({ workId: after.workId })
+      await waitUntil(() => rt.coordDb.getWork(after.workId).status === 'needs_verification')
+      const paused = rt.coordDb.getWork(after.workId)
+      assert.equal(paused.pauseReason, 'transient_failure_after_tool_execution')
+      assert.equal(paused.pauseDetail.toolCalls, 1)
+      assert.equal(sideEffects, 1)
+      await new Promise(resolve => setTimeout(resolve, 40))
+      assert.equal(sideEffects, 1, 'retry must not execute the non-idempotent tool a second time')
+      assert.equal(llmCalls.filter(call => call.sessionId === 'sess-transient-after-tool').length, 2)
   })
 
   it('Scenario 3: multi-party delegations (A & D -> B) stay isolated, D4 ask_back yields deterministically with 0 wrap-up step, D1 zero-wake note does not wake idle work, and late result on cancelled work archives without resurrecting', async () => {
