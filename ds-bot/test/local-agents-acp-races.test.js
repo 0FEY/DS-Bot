@@ -833,3 +833,247 @@ test('an in-flight reply with stale model and fresh thought_level never leaks ol
   assert.equal(configOptionsOfTest(engine.listed.configOptions, 'thought_level'), undefined)
   assert.equal(engine.discoveredModels(session).find(model => model.id === 'model-b')?.reasoning, undefined)
 })
+
+test('a model-only notice confirming model B before the switch reply preserves B\'s thinking levels so the next prompt switches effort (#2564)', async t => {
+  const cwd = process.cwd()
+  const modelOptions = [
+    { value: 'model-a', name: 'Model A' },
+    { value: 'model-b', name: 'Model B' },
+  ]
+  const modelOf = currentValue => ({ id: 'model', category: 'model', name: 'Model', currentValue, options: modelOptions })
+  const modeOf = currentValue => ({
+    id: 'mode', category: 'mode', name: 'Mode', currentValue,
+    options: [{ value: 'ask', name: 'Ask' }, { value: 'accept-edits', name: 'Accept edits' }],
+  })
+  const thoughtAt = currentValue => ({
+    id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue,
+    options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }],
+  })
+
+  for (const variant of ['complete-reply', 'partial-reply', 'prior-model-thought-then-model-notice']) {
+    const engine = new AcpEngine('local-test', {
+      name: 'Test ACP', kind: 'acp', command: process.execPath,
+    }, { findExecutable: path => path })
+    t.after(() => engine.close())
+    const switchToB = deferred()
+    let switchRequests = 0
+    const peer = {
+      request: async (method, params) => {
+        if (method === 'session/new') {
+          return { sessionId: `acp-${variant}`, configOptions: [modelOf('model-a'), thoughtAt('low'), modeOf('ask')] }
+        }
+        if (method === 'session/set_config_option' && params.configId === 'model') {
+          switchRequests += 1
+          return switchToB.promise
+        }
+        if (method === 'session/prompt') return { stopReason: 'end_turn' }
+        return {}
+      },
+    }
+    engine.ensure = async () => peer
+
+    const opening = engine.open('target', { cwd, preset: undefined, model: 'model-b' })
+    await waitFor(() => switchRequests === 1)
+
+    if (variant === 'prior-model-thought-then-model-notice') {
+      // An explicit thought_level notice for the old model A must not mark B's
+      // reply thought_level stale after the model-only notice switches to B.
+      engine.onNotice('session/update', {
+        sessionId: `acp-${variant}`,
+        update: { sessionUpdate: 'config_option_update', configOptions: [thoughtAt('high')] },
+      })
+    }
+    // Model-only notice confirms the switch to model B without supplying B's thought_level.
+    engine.onNotice('session/update', {
+      sessionId: `acp-${variant}`,
+      update: { sessionUpdate: 'config_option_update', configOptions: [modelOf('model-b')] },
+    })
+
+    const replyConfig = variant === 'partial-reply'
+      ? [modelOf('model-b'), thoughtAt('high')]
+      : [modelOf('model-b'), thoughtAt('high'), modeOf('ask')]
+    switchToB.resolve({ configOptions: replyConfig })
+    const session = await opening
+
+    assert.equal(configOptionsOfTest(session.configOptions, 'model')?.currentValue, 'model-b', `${variant}: session selects model B`)
+    assert.equal(configOptionsOfTest(session.configOptions, 'thought_level')?.currentValue, 'high', `${variant}: reply's thought_level for B is preserved`)
+    assert.equal(session.defaultEffort, 'high', `${variant}: open() learns model B's High default`)
+
+    const sent = []
+    peer.request = async (method, params) => {
+      if (method === 'session/set_config_option') {
+        sent.push(params)
+        return { configOptions: [modelOf('model-b'), thoughtAt(params.value), modeOf('ask')] }
+      }
+      if (method === 'session/prompt') return { stopReason: 'end_turn' }
+      return {}
+    }
+    await engine.prompt(session, [{ type: 'text', text: 'hi' }], { effort: 'low' })
+    assert.ok(
+      sent.some(params => params.configId === 'thought_level' && params.value === 'low'),
+      `${variant}: prompt requesting Low actually sends thought_level=low`,
+    )
+  }
+
+  // Converse: when a newer notice explicitly updates thought_level FOR model B
+  // before the switch reply arrives, that explicit notice still wins over the reply.
+  const engine = new AcpEngine('local-test', {
+    name: 'Test ACP', kind: 'acp', command: process.execPath,
+  }, { findExecutable: path => path })
+  t.after(() => engine.close())
+  const switchToB = deferred()
+  let switchRequests = 0
+  engine.ensure = async () => ({
+    request: async (method, params) => {
+      if (method === 'session/new') {
+        return { sessionId: 'acp-explicit-b', configOptions: [modelOf('model-a'), thoughtAt('low'), modeOf('ask')] }
+      }
+      if (method === 'session/set_config_option' && params.configId === 'model') {
+        switchRequests += 1
+        return switchToB.promise
+      }
+      return {}
+    },
+  })
+  const opening = engine.open('explicit-b', { cwd, preset: undefined, model: 'model-b' })
+  await waitFor(() => switchRequests === 1)
+  engine.onNotice('session/update', {
+    sessionId: 'acp-explicit-b',
+    update: { sessionUpdate: 'config_option_update', configOptions: [modelOf('model-b')] },
+  })
+  engine.onNotice('session/update', {
+    sessionId: 'acp-explicit-b',
+    update: { sessionUpdate: 'config_option_update', configOptions: [thoughtAt('low')] },
+  })
+  switchToB.resolve({ configOptions: [modelOf('model-b'), thoughtAt('high'), modeOf('ask')] })
+  const session = await opening
+  assert.equal(configOptionsOfTest(session.configOptions, 'thought_level')?.currentValue, 'low', 'explicit thought_level notice for B wins over the reply')
+  assert.equal(session.defaultEffort, 'low')
+})
+
+test('a thinking-only reply from an older session never reverts newly discovered models in the shared catalog (#2564)', async t => {
+  const cwd = process.cwd()
+  const modelsAB = [
+    { value: 'model-a', name: 'Model A' },
+    { value: 'model-b', name: 'Model B' },
+  ]
+  const modelsABC = [
+    ...modelsAB,
+    { value: 'model-c', name: 'Model C' },
+  ]
+  const modelOf = (currentValue, options) => ({ id: 'model', category: 'model', name: 'Model', currentValue, options })
+  const modeOf = currentValue => ({
+    id: 'mode', category: 'mode', name: 'Mode', currentValue,
+    options: [{ value: 'ask', name: 'Ask' }],
+  })
+  const thoughtAt = currentValue => ({
+    id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue,
+    options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }],
+  })
+
+  // Case 1: Session 2 discovers [A, B, C] while also on model A; session 1's
+  // thinking-only reply keeps [A, B, C] and updates thought_level on shared config.
+  // Case 2: Session 2 discovers [A, B, C] on tierless model C; session 1's
+  // thinking-only reply keeps [A, B, C], does not attach model A's thought_level
+  // onto model C in shared config, and still records model A's per-model efforts.
+  for (const session2Model of ['model-a', 'model-c']) {
+    const engine = new AcpEngine('local-test', {
+      name: 'Test ACP', kind: 'acp', command: process.execPath,
+    }, { findExecutable: path => path })
+    t.after(() => engine.close())
+
+    let newCount = 0
+    const peer = {
+      request: async (method, params) => {
+        if (method === 'session/new') {
+          newCount += 1
+          if (newCount === 1) {
+            return { sessionId: 'acp-s1', configOptions: [modelOf('model-a', modelsAB), thoughtAt('low'), modeOf('ask')] }
+          }
+          const s2Config = session2Model === 'model-a'
+            ? [modelOf('model-a', modelsABC), thoughtAt('low'), modeOf('ask')]
+            : [modelOf('model-c', modelsABC), modeOf('ask')]
+          return { sessionId: 'acp-s2', configOptions: s2Config }
+        }
+        if (method === 'session/set_config_option' && params.configId === 'thought_level') {
+          return { configOptions: [thoughtAt(params.value)] }
+        }
+        if (method === 'session/load') {
+          return { sessionId: params.sessionId }
+        }
+        return {}
+      },
+    }
+    engine.ensure = async () => peer
+
+    const session1 = await engine.open('session-1', { cwd, preset: undefined, model: 'default' })
+    await engine.open('session-2', { cwd, preset: undefined, model: 'default' })
+    assert.deepEqual(
+      configOptionsOfTest(engine.listed.configOptions, 'model')?.options?.map(entry => entry.value),
+      ['model-a', 'model-b', 'model-c'],
+      `${session2Model}: session 2 populates [A, B, C] in the shared catalog`,
+    )
+
+    // Session 1 changes thinking level and gets a thinking-only reply.
+    await engine.setOption(session1, 'thought_level', 'high')
+
+    assert.deepEqual(
+      configOptionsOfTest(engine.listed.configOptions, 'model')?.options?.map(entry => entry.value),
+      ['model-a', 'model-b', 'model-c'],
+      `${session2Model}: thinking-only reply from session 1 does not revert shared model choices to [A, B]`,
+    )
+    assert.equal(
+      configOptionsOfTest(engine.listed.configOptions, 'model')?.currentValue,
+      session2Model,
+      `${session2Model}: shared catalog keeps session 2's selected model`,
+    )
+    if (session2Model === 'model-a') {
+      assert.equal(configOptionsOfTest(engine.listed.configOptions, 'thought_level')?.currentValue, 'high', 'matching contextual model updates shared thought_level')
+    } else {
+      assert.equal(configOptionsOfTest(engine.listed.configOptions, 'thought_level'), undefined, 'mismatched contextual model does not leak thought_level onto tierless model C')
+      assert.deepEqual(
+        engine.listed.models.find(entry => entry.modelId === 'model-a')?._meta?.reasoningEfforts?.map(effort => effort.id),
+        ['low', 'high'],
+        'mismatched contextual model still records per-model effort evidence for model A',
+      )
+    }
+
+    // A thinking-only notice from session 1 must also keep [A, B, C] intact.
+    engine.onNotice('session/update', {
+      sessionId: 'acp-s1',
+      update: { sessionUpdate: 'config_option_update', configOptions: [thoughtAt('low')] },
+    })
+    assert.deepEqual(
+      configOptionsOfTest(engine.listed.configOptions, 'model')?.options?.map(entry => entry.value),
+      ['model-a', 'model-b', 'model-c'],
+      `${session2Model}: thinking-only notice from session 1 does not revert shared model choices to [A, B]`,
+    )
+    assert.equal(
+      configOptionsOfTest(engine.listed.configOptions, 'model')?.currentValue,
+      session2Model,
+      `${session2Model}: thinking-only notice keeps session 2's selected model`,
+    )
+    if (session2Model === 'model-a') {
+      assert.equal(configOptionsOfTest(engine.listed.configOptions, 'thought_level')?.currentValue, 'low')
+    } else {
+      assert.equal(configOptionsOfTest(engine.listed.configOptions, 'thought_level'), undefined)
+    }
+
+    // A subsequent config-less resume inherits the shared catalog and publishes [A, B, C].
+    const resumed = await engine.open('session-resumed', { cwd, preset: undefined, model: 'default', resumeId: 'acp-resumed' })
+    const discovered = engine.discoveredModels(resumed)
+    assert.deepEqual(
+      discovered.map(model => model.id),
+      ['model-a', 'model-b', 'model-c'],
+      `${session2Model}: config-less resume publishes [A, B, C] without losing C`,
+    )
+    assert.deepEqual(
+      discovered.find(model => model.id === 'model-a')?.reasoning?.efforts?.map(effort => effort.id),
+      ['low', 'high'],
+      `${session2Model}: model A retains its reasoning efforts`,
+    )
+    if (session2Model === 'model-c') {
+      assert.equal(discovered.find(model => model.id === 'model-c')?.reasoning, undefined, 'tierless model C remains tierless after resume')
+    }
+  }
+})
