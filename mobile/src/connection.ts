@@ -2,7 +2,7 @@ import { Platform } from 'react-native'
 import { phoneName } from './phone-name.ts'
 import { RelayTransport, RpcClient, SecureTransport } from '../../link/src/index.ts'
 import type { PhoneIdentity, SavedComputer } from './store.ts'
-import { getCloudAccessToken } from './team/cloud-auth.ts'
+import { canSendCloudTokenToRelay, getCloudAccessToken } from './team/cloud-auth.ts'
 import type { ConnectorsView } from './team/connectors.ts'
 import type { LearningProposal } from './screens/chat/learning.ts'
 
@@ -233,12 +233,13 @@ export async function openLink(computer: SavedComputer, identity: PhoneIdentity,
   if (!validServer) {
     throw Object.assign(new Error('Invalid relay server address'), { code: 'SERVER_UNREACHABLE' })
   }
+  const allowCloudToken = canSendCloudTokenToRelay(computer.server)
   const connectWith = async (forceRefresh: boolean): Promise<RpcClient> => {
     const relay = new RelayTransport(computer.server, {
       deviceId: identity.deviceId,
       identityKey: identity.publicKey,
       accessToken: identity.accessToken,
-      getAccountToken: () => getCloudAccessToken({ forceRefresh }),
+      ...(allowCloudToken ? { getAccountToken: () => getCloudAccessToken({ forceRefresh }) } : {}),
       targetDeviceId: computer.hostDeviceId,
     })
     const secure = new SecureTransport(relay, identity, { deviceId: computer.hostDeviceId, identityKey: computer.hostKey }, {

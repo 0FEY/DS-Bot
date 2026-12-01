@@ -40,3 +40,6 @@ npm test
    - **Zhihu** (callback `https://auth.dsbot.app/oauth/zhihu/callback`): `ZHIHU_CLIENT_ID`, `ZHIHU_CLIENT_SECRET`, `ZHIHU_AUTH_URL`, `ZHIHU_TOKEN_URL`, `ZHIHU_USERINFO_URL` (and optional `ZHIHU_SCOPE`)
 
 5. Deploy with `wrangler deploy`.
+6. **Production rate-limiting contract (required)**: In addition to the Worker's built-in per-isolate write quota (`AUTH_RATE_LIMIT_MAX`, default `120` requests/min per IP per write group), configure Cloudflare edge Rate Limiting rules for `auth.dsbot.app`:
+   - `GET /v1/oauth/*/start` and `GET /oauth/*/callback`: e.g. 30 requests / minute per IP.
+   - `POST /v1/token` and `POST /v1/logout`: e.g. 60 requests / minute per IP.

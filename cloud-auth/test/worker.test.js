@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { generateSigningJwk, sha256Base64Url, verifyAccessToken } from '../src/crypto.js'
-import { handleRequest } from '../src/index.js'
+import { handleRequest, resetRateLimits } from '../src/index.js'
 
 const SCHEMA = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8')
 const ISSUER = 'https://auth.dsbot.app'
@@ -337,6 +337,120 @@ test('Zhihu OAuth works with nullable email and GitHub uses verified /user/email
     }), env, { nowMs: now + 7_000 })
     assert.equal(afterLogout.status, 401)
   } finally {
+    env.DB.close()
+  }
+})
+
+test('concurrent replay interleaving between rotation and child insert cannot mint a live descendant', async () => {
+  resetRateLimits()
+  const baseEnv = await makeEnv()
+  const now = Date.parse('2026-11-30T10:00:00Z')
+  const { verifier, challenge } = await pkcePair('interleave-verifier-'.padEnd(50, 'r'))
+  const redirectUri = 'http://127.0.0.1:45129/callback'
+
+  try {
+    // Obtain initial refresh token
+    const startRes = await handleRequest(new Request(
+      `${ISSUER}/v1/oauth/google/start?client_type=desktop&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${challenge}&code_challenge_method=S256`,
+    ), baseEnv, { nowMs: now })
+    const state = new URL(startRes.headers.get('location')).searchParams.get('state')
+    const fetchFn = makeMockFetch({
+      'https://oauth2.googleapis.com/token': () => new Response(JSON.stringify({ access_token: 'g-access' }), { status: 200 }),
+      'https://openidconnect.googleapis.com/v1/userinfo': () => new Response(JSON.stringify({
+        sub: 'google-race-1', name: 'Race User', email: 'race@example.com', email_verified: true,
+      }), { status: 200 }),
+    })
+    const cbRes = await handleRequest(new Request(
+      `${ISSUER}/oauth/google/callback?code=g-code&state=${encodeURIComponent(state)}`,
+    ), baseEnv, { nowMs: now + 1_000, fetchFn })
+    const code = new URL(cbRes.headers.get('location')).searchParams.get('code')
+    const tokRes = await handleRequest(new Request(`${ISSUER}/v1/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ grant_type: 'authorization_code', code, redirect_uri: redirectUri, code_verifier: verifier }),
+    }), baseEnv, { nowMs: now + 2_000 })
+    assert.equal(tokRes.status, 200)
+    const { refresh_token: originalRefresh } = await tokRes.json()
+
+    // Wrap D1 so the first rotation pauses right after UPDATE refresh_tokens SET rotated_at,
+    // allowing a concurrent replay request to revoke the family BEFORE the child INSERT runs.
+    let paused = false
+    let releaseFirstInsert
+    let hitPause
+    const reachedPause = new Promise(resolve => { hitPause = resolve })
+    const allowInsert = new Promise(resolve => { releaseFirstInsert = resolve })
+
+    const racingDb = {
+      prepare(sql) {
+        const inner = baseEnv.DB.prepare(sql)
+        return {
+          bind(...args) {
+            const bound = inner.bind(...args)
+            return {
+              async run() {
+                const res = await bound.run()
+                if (!paused && sql.includes('SET rotated_at = ?')) {
+                  paused = true
+                  hitPause()
+                  await allowInsert
+                }
+                return res
+              },
+              first: () => bound.first(),
+              all: () => bound.all(),
+            }
+          },
+        }
+      },
+    }
+
+    const raceEnv = { ...baseEnv, DB: racingDb }
+    const makeRefreshReq = () => new Request(`${ISSUER}/v1/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: originalRefresh }),
+    })
+
+    // Kick off winner (rotates parent, then pauses before inserting child)
+    const firstPromise = handleRequest(makeRefreshReq(), raceEnv, { nowMs: now + 5_000 })
+    await reachedPause
+
+    // Concurrent replayer arrives while first request is paused -> detects rotated_at != null -> revokes token_families!
+    const replayRes = await handleRequest(makeRefreshReq(), baseEnv, { nowMs: now + 5_100 })
+    assert.equal(replayRes.status, 401)
+
+    // Resume first request's child INSERT -> conditional INSERT sees revoked family and fails closed!
+    releaseFirstInsert()
+    const firstRes = await firstPromise
+    assert.equal(firstRes.status, 401)
+
+    // Verify zero unrevoked refresh tokens remain in the family
+    const liveCount = await baseEnv.DB.prepare(
+      'SELECT COUNT(*) AS n FROM refresh_tokens WHERE revoked_at IS NULL AND rotated_at IS NULL',
+    ).bind().first()
+    assert.equal(liveCount.n, 0)
+  } finally {
+    baseEnv.DB.close()
+  }
+})
+
+test('write endpoints enforce application-level rate limit with 429 and Retry-After', async () => {
+  resetRateLimits()
+  const env = await makeEnv({ AUTH_RATE_LIMIT_MAX: '2' })
+  const now = Date.parse('2026-11-30T11:00:00Z')
+  const { challenge } = await pkcePair('rate-limit-verifier-'.padEnd(50, 'q'))
+  const url = `${ISSUER}/v1/oauth/google/start?client_type=desktop&redirect_uri=${encodeURIComponent('http://127.0.0.1:45130/callback')}&code_challenge=${challenge}&code_challenge_method=S256`
+
+  try {
+    const r1 = await handleRequest(new Request(url, { headers: { 'cf-connecting-ip': '198.51.100.10' } }), env, { nowMs: now })
+    assert.equal(r1.status, 302)
+    const r2 = await handleRequest(new Request(url, { headers: { 'cf-connecting-ip': '198.51.100.10' } }), env, { nowMs: now + 100 })
+    assert.equal(r2.status, 302)
+    const r3 = await handleRequest(new Request(url, { headers: { 'cf-connecting-ip': '198.51.100.10' } }), env, { nowMs: now + 200 })
+    assert.equal(r3.status, 429)
+    assert.ok(Number(r3.headers.get('retry-after')) >= 1)
+  } finally {
+    resetRateLimits()
     env.DB.close()
   }
 })

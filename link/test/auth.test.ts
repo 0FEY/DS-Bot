@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { AccountAuthenticator } from '../server/auth.ts'
 import { startRelayServer } from '../server/server.ts'
 import {
   DeviceRegistry,
@@ -246,4 +247,56 @@ test('optional mode permits anonymous connections while still rejecting invalid 
   } finally {
     await server.close()
   }
+})
+
+test('unknown random kids are throttled and negatively cached without upstream JWKS amplification, and plaintext non-loopback issuers fail closed', async () => {
+  assert.throws(() => new AccountAuthenticator({
+    mode: 'required',
+    issuer: 'http://auth.example.com',
+  }), /https:\/\//)
+
+  assert.throws(() => new AccountAuthenticator({
+    mode: 'required',
+    jwksUrl: 'http://auth.example.com/.well-known/jwks.json',
+  }), /https:\/\//)
+
+  const key = makeEd25519Key('k-real')
+  let jwksHits = 0
+  const auth = new AccountAuthenticator({
+    mode: 'required',
+    issuer: 'https://auth.dsbot.app',
+    audience: 'dsbot-cloud',
+    jwksRefreshMinIntervalMs: 10_000,
+    fetchFn: async () => {
+      jwksHits += 1
+      return new Response(JSON.stringify({ keys: [key.pubJwk] }), { status: 200 })
+    },
+  })
+
+  const nowSec = Math.floor(Date.now() / 1000)
+  // Warm up with a valid token (1 JWKS fetch)
+  const valid = signJwt(key.privateKey, key.kid, {
+    iss: 'https://auth.dsbot.app',
+    sub: 'usr_1',
+    aud: 'dsbot-cloud',
+    iat: nowSec,
+    exp: nowSec + 900,
+  })
+  assert.equal((await auth.verify(valid, nowSec)).ok, true)
+  assert.equal(jwksHits, 1)
+
+  // Hammer with 20 distinct unknown kids -> must stay at 1 fetch total (0 additional upstream calls)
+  for (let i = 0; i < 20; i += 1) {
+    const forged = signJwt(key.privateKey, `unknown-kid-${i}`, {
+      iss: 'https://auth.dsbot.app',
+      sub: 'usr_attacker',
+      aud: 'dsbot-cloud',
+      iat: nowSec,
+      exp: nowSec + 900,
+    })
+    const res = await auth.verify(forged, nowSec)
+    assert.equal(res.ok, false)
+    if (!res.ok) assert.equal(res.code, 'ACCOUNT_AUTH_INVALID')
+  }
+  assert.equal(jwksHits, 1)
 })

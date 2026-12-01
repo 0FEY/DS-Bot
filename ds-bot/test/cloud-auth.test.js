@@ -176,11 +176,14 @@ test('desktop cloud-auth loopback PKCE sign-in unlocks an auth-required Relay an
     await waitFor(() => rt.phoneView().status === 'online')
     assert.equal(rt.phoneView().authRequired, undefined)
 
-    // 5. Remote boundaries strip cloudAuth from state and refuse cloud-auth-* endpoints
+    // 5. Remote boundaries strip cloudAuth from state, refuse cloud-auth-* endpoints, and refuse plaintext non-loopback ws://
     const stripped = phone.remoteState({ phone: { pairing: { uri: 'x' } }, cloudAuth: rt.cloudAuthView() })
     assert.equal('cloudAuth' in stripped, false)
     assert.equal(phone.remoteAccessError({ kind: 'phone' }, 'cloud-auth-status')?.code, 'bot/refused')
     assert.equal(phone.remoteAccessError({ kind: 'browser' }, 'cloud-auth-signout')?.code, 'bot/refused')
+    assert.equal(phone.canSendCloudTokenToRelay('wss://relay.dsbot.app/v1/link'), true)
+    assert.equal(phone.canSendCloudTokenToRelay('ws://127.0.0.1:8787/v1/link'), true)
+    assert.equal(phone.canSendCloudTokenToRelay('ws://relay.example.com/v1/link'), false)
 
     // 6. Sign out clears secret store and causes required Relay to drop back to authRequired
     const afterSignOut = await rt.cloudAuthEndpoint('cloud-auth-signout')

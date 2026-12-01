@@ -28,6 +28,7 @@ import { computerOnlyError, unclassifiedRemoteError } from '../shared/remote-end
 
 const FILE = 'phone.json'
 const SERVER = /^wss?:\/\/[^\s/?#@]+(\/[^\s?#]*)?$/i
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
 const MAX_PUSH_QUEUE = 16
 const PUSH_TIMEOUT_MS = 5_000
 const PUSH_TEXT_MAX_BYTES = 600
@@ -35,6 +36,18 @@ const PUSH_NAME_MAX_BYTES = 120
 const PUSH_HOST_MAX_BYTES = 80
 export const DEFAULT_SERVER = `wss://relay.dsbot.app${LINK_PATH}`
 export { BROWSER_ALLOWED }
+
+export function canSendCloudTokenToRelay(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl ?? ''))
+    if (parsed.username !== '' || parsed.password !== '') return false
+    if (parsed.protocol === 'wss:') return parsed.host.length > 0
+    if (parsed.protocol === 'ws:') return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())
+    return false
+  } catch {
+    return false
+  }
+}
 
 function trimUtf8(value, maxBytes) {
   const str = String(value ?? '')
@@ -437,11 +450,13 @@ export function install(rt) {
     const want = data.on === true && serve !== null && blocked === undefined
     if (link !== null && (!want || linkServer !== serverUrl())) void stop()
     if (!want || link !== null) return
+    const targetServer = serverUrl()
+    const allowCloudToken = canSendCloudTokenToRelay(targetServer)
     link = new HostLink({
-      url: serverUrl(),
+      url: targetServer,
       identity: identity(),
       accessToken: data.accessToken,
-      getAccountToken: (opts) => rt.cloudAuthToken?.(opts),
+      ...(allowCloudToken ? { getAccountToken: (opts) => rt.cloudAuthToken?.(opts) } : {}),
       onAuthError: () => { rt.publishLive?.() },
       name: hostname(),
       admits: (deviceId, key) => registry.admits(deviceId, key),

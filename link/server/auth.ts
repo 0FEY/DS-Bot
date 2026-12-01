@@ -10,6 +10,7 @@ export interface AccountAuthConfig {
   /** Static Ed25519 public key(s) as JWK JSON, JWKS JSON, or PEM string. */
   publicKey?: string
   jwksCacheTtlMs?: number
+  jwksRefreshMinIntervalMs?: number
   clockSkewSec?: number
   fetchFn?: typeof fetch
 }
@@ -25,7 +26,9 @@ interface CachedKey {
 
 const DEFAULT_AUDIENCE = 'dsbot-cloud'
 const DEFAULT_JWKS_TTL_MS = 5 * 60_000
-const MIN_JWKS_REFRESH_INTERVAL_MS = 10_000
+const DEFAULT_JWKS_REFRESH_MIN_INTERVAL_MS = 10_000
+const UNKNOWN_KID_TTL_MS = 60_000
+const MAX_UNKNOWN_KIDS = 1024
 const JWKS_FETCH_TIMEOUT_MS = 8_000
 const MAX_TOKEN_CHARS = 4096
 
@@ -36,16 +39,34 @@ export function parseAuthMode(raw: string | undefined): AuthMode {
   return 'off'
 }
 
+export function isLoopbackHostname(hostname: string): boolean {
+  const bare = hostname.toLowerCase()
+  return bare === '127.0.0.1' || bare === 'localhost' || bare === '[::1]' || bare === '::1'
+}
+
 export function normalizeAuthOrigin(rawIssuer: string | undefined): string | undefined {
   if (typeof rawIssuer !== 'string' || rawIssuer.trim() === '') return undefined
   try {
     const parsed = new URL(rawIssuer.trim())
     if (parsed.username !== '' || parsed.password !== '') return undefined
     const isHttps = parsed.protocol === 'https:'
-    const isLoopbackHttp = parsed.protocol === 'http:'
-      && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]')
+    const isLoopbackHttp = parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname)
     if (!isHttps && !isLoopbackHttp) return undefined
     return parsed.origin
+  } catch {
+    return undefined
+  }
+}
+
+export function normalizeSecureHttpUrl(rawUrl: string | undefined): string | undefined {
+  if (typeof rawUrl !== 'string' || rawUrl.trim() === '') return undefined
+  try {
+    const parsed = new URL(rawUrl.trim())
+    if (parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') return undefined
+    const isHttps = parsed.protocol === 'https:'
+    const isLoopbackHttp = parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname)
+    if (!isHttps && !isLoopbackHttp) return undefined
+    return parsed.toString().replace(/\/+$/, '')
   } catch {
     return undefined
   }
@@ -94,21 +115,38 @@ export class AccountAuthenticator {
   private readonly jwksUrl?: string
   private readonly staticKeys: CachedKey[]
   private readonly jwksTtlMs: number
+  private readonly jwksRefreshMinIntervalMs: number
   private readonly clockSkewSec: number
   private readonly fetchFn: typeof fetch
   private cachedKeys: CachedKey[] = []
   private cacheExpiresAt = 0
   private lastFetchAt = 0
+  private readonly unknownKids = new Map<string, number>()
   private inFlight?: Promise<CachedKey[]>
 
   constructor(config: AccountAuthConfig) {
     this.mode = config.mode
-    this.issuer = config.issuer?.trim().replace(/\/+$/, '') || undefined
-    this.authOrigin = normalizeAuthOrigin(this.issuer)
+    if (config.issuer !== undefined && config.issuer.trim() !== '') {
+      const normalized = normalizeSecureHttpUrl(config.issuer)
+      if (normalized === undefined) {
+        throw new Error('DSBOT_LINK_AUTH_ISSUER must be an https:// URL (or loopback http:// for local testing)')
+      }
+      this.issuer = normalized
+      this.authOrigin = normalizeAuthOrigin(normalized)
+    }
+    if (config.jwksUrl !== undefined && config.jwksUrl.trim() !== '') {
+      const normalizedJwks = normalizeSecureHttpUrl(config.jwksUrl)
+      if (normalizedJwks === undefined) {
+        throw new Error('DSBOT_LINK_AUTH_JWKS_URL must be an https:// URL (or loopback http:// for local testing)')
+      }
+      this.jwksUrl = normalizedJwks
+    } else if (this.issuer !== undefined) {
+      this.jwksUrl = `${this.issuer}/.well-known/jwks.json`
+    }
     this.audience = config.audience?.trim() || DEFAULT_AUDIENCE
-    this.jwksUrl = config.jwksUrl?.trim() || (this.issuer ? `${this.issuer}/.well-known/jwks.json` : undefined)
     this.staticKeys = config.publicKey ? importStaticKeys(config.publicKey) : []
     this.jwksTtlMs = config.jwksCacheTtlMs ?? DEFAULT_JWKS_TTL_MS
+    this.jwksRefreshMinIntervalMs = config.jwksRefreshMinIntervalMs ?? DEFAULT_JWKS_REFRESH_MIN_INTERVAL_MS
     this.clockSkewSec = config.clockSkewSec ?? 30
     this.fetchFn = config.fetchFn ?? fetch
     if (this.mode !== 'off' && this.staticKeys.length === 0 && this.jwksUrl === undefined) {
@@ -160,11 +198,11 @@ export class AccountAuthenticator {
 
     const kid = typeof header.kid === 'string' && header.kid !== '' ? header.kid : undefined
     const signingData = Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8')
-    let keys = await this.keysFor(kid, false)
-    let verified = verifyWithAny(signingData, signature, keys, kid)
-    if (!verified && this.jwksUrl !== undefined) {
-      keys = await this.keysFor(kid, true)
-      verified = verifyWithAny(signingData, signature, keys, kid)
+    const first = await this.keysFor(kid, false)
+    let verified = verifyWithAny(signingData, signature, first.keys, kid)
+    if (!verified && this.jwksUrl !== undefined && !first.fetched && !this.isUnknownKid(kid)) {
+      const retry = await this.keysFor(kid, true)
+      if (retry.fetched) verified = verifyWithAny(signingData, signature, retry.keys, kid)
     }
     if (!verified) {
       return { ok: false, code: 'ACCOUNT_AUTH_INVALID', message: 'Account token signature is invalid.' }
@@ -194,19 +232,49 @@ export class AccountAuthenticator {
     return { ok: true, accountId: payload.sub }
   }
 
-  private async keysFor(kid: string | undefined, forceRefresh: boolean): Promise<CachedKey[]> {
+  private isUnknownKid(kid: string | undefined): boolean {
+    if (kid === undefined) return false
+    const expiresAt = this.unknownKids.get(kid)
+    if (expiresAt === undefined) return false
+    if (Date.now() >= expiresAt) {
+      this.unknownKids.delete(kid)
+      return false
+    }
+    return true
+  }
+
+  private markUnknownKid(kid: string | undefined): void {
+    if (kid === undefined) return
+    const now = Date.now()
+    if (this.unknownKids.size >= MAX_UNKNOWN_KIDS) {
+      for (const [entry, exp] of this.unknownKids) {
+        if (now >= exp) this.unknownKids.delete(entry)
+      }
+      if (this.unknownKids.size >= MAX_UNKNOWN_KIDS) this.unknownKids.clear()
+    }
+    this.unknownKids.set(kid, now + UNKNOWN_KID_TTL_MS)
+  }
+
+  private async keysFor(kid: string | undefined, forceRefresh: boolean): Promise<{ keys: CachedKey[]; fetched: boolean }> {
     const now = Date.now()
     const hasStaticMatch = this.staticKeys.length > 0 && (kid === undefined || this.staticKeys.some(k => k.kid === undefined || k.kid === kid))
-    if (hasStaticMatch && !forceRefresh) return this.staticKeys
-    if (this.jwksUrl === undefined) return this.staticKeys
+    if (hasStaticMatch && !forceRefresh) return { keys: this.staticKeys, fetched: false }
+    if (this.jwksUrl === undefined) return { keys: this.staticKeys, fetched: false }
 
     const cacheValid = this.cachedKeys.length > 0 && now < this.cacheExpiresAt
     const cacheHasKid = kid === undefined || this.cachedKeys.some(k => k.kid === undefined || k.kid === kid)
     if (!forceRefresh && cacheValid && cacheHasKid) {
-      return [...this.staticKeys, ...this.cachedKeys]
+      return { keys: [...this.staticKeys, ...this.cachedKeys], fetched: false }
     }
-    if (forceRefresh && now - this.lastFetchAt < MIN_JWKS_REFRESH_INTERVAL_MS) {
-      return [...this.staticKeys, ...this.cachedKeys]
+    // Negative cache stops repeated unknown kids from forcing upstream JWKS fetches.
+    if (!forceRefresh && cacheValid && this.isUnknownKid(kid)) {
+      return { keys: [...this.staticKeys, ...this.cachedKeys], fetched: false }
+    }
+    // Unconditionally throttle ALL upstream JWKS fetches (including unknown-kid misses)
+    // once at least one fetch has been attempted within the cooldown window.
+    if (this.lastFetchAt > 0 && now - this.lastFetchAt < this.jwksRefreshMinIntervalMs) {
+      if (cacheValid && !cacheHasKid) this.markUnknownKid(kid)
+      return { keys: [...this.staticKeys, ...this.cachedKeys], fetched: false }
     }
 
     if (this.inFlight === undefined) {
@@ -216,6 +284,9 @@ export class AccountAuthenticator {
           if (keys.length > 0) {
             this.cachedKeys = keys
             this.cacheExpiresAt = Date.now() + this.jwksTtlMs
+            for (const entry of keys) {
+              if (entry.kid !== undefined) this.unknownKids.delete(entry.kid)
+            }
           }
           return this.cachedKeys
         })
@@ -223,7 +294,10 @@ export class AccountAuthenticator {
         .finally(() => { this.inFlight = undefined })
     }
     const fetched = await this.inFlight
-    return [...this.staticKeys, ...fetched]
+    if (kid !== undefined && !fetched.some(k => k.kid === kid) && !this.staticKeys.some(k => k.kid === kid)) {
+      this.markUnknownKid(kid)
+    }
+    return { keys: [...this.staticKeys, ...fetched], fetched: true }
   }
 
   private async fetchJwks(): Promise<CachedKey[]> {

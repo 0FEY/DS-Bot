@@ -21,6 +21,44 @@ const DEFAULT_AUDIENCE = 'dsbot-cloud'
 const DEFAULT_MOBILE_REDIRECTS = ['dsbot://auth/callback']
 const DEFAULT_WEB_ORIGINS = ['https://relay.dsbot.app', 'https://dsbot.app']
 const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/
+const RATE_WINDOW_MS = 60_000
+const DEFAULT_RATE_LIMIT_MAX = 120
+const MAX_RATE_BUCKETS = 2048
+
+const rateBuckets = new Map()
+
+export function resetRateLimits() {
+  rateBuckets.clear()
+}
+
+function checkRateLimit(bucketKey, env, nowMs) {
+  const configured = Number(env?.AUTH_RATE_LIMIT_MAX)
+  const limit = Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : DEFAULT_RATE_LIMIT_MAX
+  let entry = rateBuckets.get(bucketKey)
+  if (!entry || nowMs - entry.start >= RATE_WINDOW_MS) {
+    if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+      for (const [k, v] of rateBuckets) {
+        if (nowMs - v.start >= RATE_WINDOW_MS) rateBuckets.delete(k)
+      }
+      if (rateBuckets.size >= MAX_RATE_BUCKETS) rateBuckets.clear()
+    }
+    entry = { start: nowMs, count: 0 }
+    rateBuckets.set(bucketKey, entry)
+  }
+  if (entry.count >= limit) {
+    const retryAfterSec = Math.max(1, Math.ceil((entry.start + RATE_WINDOW_MS - nowMs) / 1000))
+    return { allowed: false, retryAfterSec }
+  }
+  entry.count += 1
+  return { allowed: true, retryAfterSec: 0 }
+}
+
+function rateLimitKey(request, group) {
+  const ip = request.headers.get('cf-connecting-ip')
+    ?? request.headers.get('x-forwarded-for')?.split(',').at(-1)?.trim()
+    ?? 'global'
+  return `${group}:${ip.slice(0, 64)}`
+}
 
 const BASE_SECURITY_HEADERS = {
   'x-content-type-options': 'nosniff',
@@ -249,9 +287,52 @@ async function upsertIdentity(db, profile, nowIso) {
   return userId
 }
 
+async function revokeFamily(db, familyId, nowIso) {
+  await db.prepare(
+    'UPDATE token_families SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL',
+  ).bind(nowIso, familyId).run()
+  await db.prepare(
+    'UPDATE refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL',
+  ).bind(nowIso, familyId).run()
+}
+
 async function issueSessionTokens({ db, signing, issuer, audience, user, clientType, familyId, deviceLabel, nowMs }) {
   const nowSec = Math.floor(nowMs / 1000)
   const nowIso = new Date(nowMs).toISOString()
+  const refreshRaw = `dsbr_${randomToken(32)}`
+  const refreshHash = await sha256Hex(refreshRaw)
+  const tokenId = `rt_${randomToken(12)}`
+  const isNewFamily = familyId === undefined
+  const resolvedFamily = familyId ?? `fam_${randomToken(12)}`
+
+  if (isNewFamily) {
+    await db.prepare(
+      `INSERT INTO token_families (id, user_id, created_at, revoked_at)
+       VALUES (?, ?, ?, NULL)`,
+    ).bind(resolvedFamily, user.id, nowIso).run()
+  }
+
+  // Conditionally insert the child refresh token only if its family is still unrevoked.
+  // This closes the concurrency window where a concurrent replay revokes the family
+  // between rotating the parent row and inserting the child row.
+  const inserted = await db.prepare(
+    `INSERT INTO refresh_tokens (id, token_hash, user_id, family_id, client_type, device_label, created_at, expires_at)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?
+     WHERE EXISTS (SELECT 1 FROM token_families WHERE id = ? AND revoked_at IS NULL)`,
+  ).bind(
+    tokenId,
+    refreshHash,
+    user.id,
+    resolvedFamily,
+    clientType,
+    deviceLabel ?? null,
+    nowIso,
+    nowMs + REFRESH_TOKEN_TTL_MS,
+    resolvedFamily,
+  ).run()
+
+  if ((inserted?.meta?.changes ?? 0) !== 1) return null
+
   const accessToken = await signAccessToken(signing.privateJwk, {
     iss: issuer,
     sub: user.id,
@@ -262,23 +343,6 @@ async function issueSessionTokens({ db, signing, issuer, audience, user, clientT
     jti: `at_${randomToken(12)}`,
     providers: user.providers,
   })
-  const refreshRaw = `dsbr_${randomToken(32)}`
-  const refreshHash = await sha256Hex(refreshRaw)
-  const tokenId = `rt_${randomToken(12)}`
-  const resolvedFamily = familyId ?? `fam_${randomToken(12)}`
-  await db.prepare(
-    `INSERT INTO refresh_tokens (id, token_hash, user_id, family_id, client_type, device_label, created_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(
-    tokenId,
-    refreshHash,
-    user.id,
-    resolvedFamily,
-    clientType,
-    deviceLabel ?? null,
-    nowIso,
-    nowMs + REFRESH_TOKEN_TTL_MS,
-  ).run()
   return {
     access_token: accessToken,
     token_type: 'Bearer',
@@ -493,6 +557,7 @@ async function handleToken(request, env, nowMs) {
       deviceLabel,
       nowMs,
     })
+    if (!tokens) return jsonResponse({ error: 'invalid_grant' }, { status: 401, request, env })
     return jsonResponse(tokens, { status: 200, request, env })
   }
 
@@ -502,30 +567,33 @@ async function handleToken(request, env, nowMs) {
 
     const tokenHash = await sha256Hex(refreshToken)
     const row = await env.DB.prepare(
-      'SELECT id, user_id, family_id, client_type, device_label, expires_at, rotated_at, revoked_at FROM refresh_tokens WHERE token_hash = ?',
+      `SELECT rt.id, rt.user_id, rt.family_id, rt.client_type, rt.device_label, rt.expires_at, rt.rotated_at, rt.revoked_at,
+              tf.revoked_at AS family_revoked_at
+       FROM refresh_tokens rt
+       JOIN token_families tf ON tf.id = rt.family_id
+       WHERE rt.token_hash = ?`,
     ).bind(tokenHash).first()
 
     if (!row) return jsonResponse({ error: 'invalid_grant' }, { status: 401, request, env })
 
-    // Replay of an already-rotated token compromises the session family: revoke all descendants.
+    // Replay of an already-rotated token compromises the session family: revoke family + all descendants.
     if (row.rotated_at !== null) {
-      await env.DB.prepare(
-        'UPDATE refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL',
-      ).bind(nowIso, row.family_id).run()
+      await revokeFamily(env.DB, row.family_id, nowIso)
       return jsonResponse({ error: 'invalid_grant' }, { status: 401, request, env })
     }
 
-    if (row.revoked_at !== null || row.expires_at < nowMs) {
+    if (row.revoked_at !== null || row.family_revoked_at !== null || row.expires_at < nowMs) {
       return jsonResponse({ error: 'invalid_grant' }, { status: 401, request, env })
     }
 
     const rotate = await env.DB.prepare(
-      'UPDATE refresh_tokens SET rotated_at = ? WHERE id = ? AND rotated_at IS NULL AND revoked_at IS NULL',
-    ).bind(nowIso, row.id).run()
+      `UPDATE refresh_tokens
+       SET rotated_at = ?
+       WHERE id = ? AND rotated_at IS NULL AND revoked_at IS NULL
+         AND EXISTS (SELECT 1 FROM token_families WHERE id = ? AND revoked_at IS NULL)`,
+    ).bind(nowIso, row.id, row.family_id).run()
     if ((rotate?.meta?.changes ?? 0) !== 1) {
-      await env.DB.prepare(
-        'UPDATE refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL',
-      ).bind(nowIso, row.family_id).run()
+      await revokeFamily(env.DB, row.family_id, nowIso)
       return jsonResponse({ error: 'invalid_grant' }, { status: 401, request, env })
     }
 
@@ -543,6 +611,7 @@ async function handleToken(request, env, nowMs) {
       deviceLabel: row.device_label,
       nowMs,
     })
+    if (!tokens) return jsonResponse({ error: 'invalid_grant' }, { status: 401, request, env })
     return jsonResponse(tokens, { status: 200, request, env })
   }
 
@@ -592,6 +661,9 @@ async function handleLogout(request, env, nowMs) {
     }
     if (!verified.ok) return jsonResponse({ error: verified.code }, { status: 401, request, env })
     await env.DB.prepare(
+      'UPDATE token_families SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL',
+    ).bind(nowIso, verified.claims.sub).run()
+    await env.DB.prepare(
       'UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL',
     ).bind(nowIso, verified.claims.sub).run()
     return jsonResponse({ ok: true }, { status: 200, request, env })
@@ -602,9 +674,7 @@ async function handleLogout(request, env, nowMs) {
     const tokenHash = await sha256Hex(refreshToken)
     const row = await env.DB.prepare('SELECT family_id FROM refresh_tokens WHERE token_hash = ?').bind(tokenHash).first()
     if (row?.family_id) {
-      await env.DB.prepare(
-        'UPDATE refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL',
-      ).bind(nowIso, row.family_id).run()
+      await revokeFamily(env.DB, row.family_id, nowIso)
     }
   }
   return jsonResponse({ ok: true }, { status: 200, request, env })
@@ -643,19 +713,32 @@ export async function handleRequest(request, env, { nowMs = Date.now(), fetchFn 
     }, { status: 200, cache: 'public, max-age=60', request, env })
   }
 
+  const enforceWriteQuota = (group) => {
+    const quota = checkRateLimit(rateLimitKey(request, group), env, nowMs)
+    if (!quota.allowed) {
+      return jsonResponse({ error: 'rate_limit_exceeded' }, {
+        status: 429,
+        request,
+        env,
+        extraHeaders: { 'retry-after': String(quota.retryAfterSec) },
+      })
+    }
+    return null
+  }
+
   const startMatch = url.pathname.match(/^\/v1\/oauth\/([a-z0-9_-]+)\/start$/)
   if (request.method === 'GET' && startMatch) {
-    return handleOAuthStart(request, env, startMatch[1], nowMs)
+    return enforceWriteQuota('oauth-start') ?? handleOAuthStart(request, env, startMatch[1], nowMs)
   }
 
   const cbMatch = url.pathname.match(/^\/oauth\/([a-z0-9_-]+)\/callback$/)
   if (request.method === 'GET' && cbMatch) {
-    return handleOAuthCallback(request, env, cbMatch[1], nowMs, fetchFn)
+    return enforceWriteQuota('oauth-cb') ?? handleOAuthCallback(request, env, cbMatch[1], nowMs, fetchFn)
   }
 
   if (url.pathname === '/v1/token') {
     if (request.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'POST' } })
-    return handleToken(request, env, nowMs)
+    return enforceWriteQuota('token') ?? handleToken(request, env, nowMs)
   }
 
   if (url.pathname === '/v1/me') {
@@ -665,7 +748,7 @@ export async function handleRequest(request, env, { nowMs = Date.now(), fetchFn 
 
   if (url.pathname === '/v1/logout') {
     if (request.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'POST' } })
-    return handleLogout(request, env, nowMs)
+    return enforceWriteQuota('logout') ?? handleLogout(request, env, nowMs)
   }
 
   return jsonResponse({ error: 'not_found' }, { status: 404, request, env })

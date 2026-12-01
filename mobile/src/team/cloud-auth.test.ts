@@ -5,8 +5,10 @@ import { test } from 'node:test'
 import { generateSigningJwk } from '../../../cloud-auth/src/crypto.js'
 import { handleRequest as handleCloudAuth } from '../../../cloud-auth/src/index.js'
 import {
+  canSendCloudTokenToRelay,
   createCloudAuthClient,
   isAccountAuthError,
+  normalizeCloudAuthIssuer,
   parseMobileAuthCallbackUrl,
   relayAuthInfoUrl,
   takeWebAuthCallbackParams,
@@ -49,11 +51,21 @@ function memoryStore() {
   }
 }
 
-test('relayAuthInfoUrl derives /v1/auth-info from ws/wss relay addresses', () => {
+test('relayAuthInfoUrl and transport guards fail closed on non-loopback plaintext URLs', () => {
   assert.equal(relayAuthInfoUrl('wss://relay.dsbot.app/v1/link'), 'https://relay.dsbot.app/v1/auth-info')
   assert.equal(relayAuthInfoUrl('ws://127.0.0.1:8787/v1/link'), 'http://127.0.0.1:8787/v1/auth-info')
   assert.equal(relayAuthInfoUrl('wss://example.com/prefix/v1/link'), 'https://example.com/prefix/v1/auth-info')
+  assert.equal(relayAuthInfoUrl('ws://relay.example.com/v1/link'), null)
   assert.equal(relayAuthInfoUrl('https://not-ws.example'), null)
+
+  assert.equal(canSendCloudTokenToRelay('wss://relay.dsbot.app/v1/link'), true)
+  assert.equal(canSendCloudTokenToRelay('ws://127.0.0.1:8787/v1/link'), true)
+  assert.equal(canSendCloudTokenToRelay('ws://relay.example.com/v1/link'), false)
+
+  assert.equal(normalizeCloudAuthIssuer('https://auth.dsbot.app'), 'https://auth.dsbot.app')
+  assert.equal(normalizeCloudAuthIssuer('http://127.0.0.1:8787'), 'http://127.0.0.1:8787')
+  assert.equal(normalizeCloudAuthIssuer('http://auth.example.com'), null)
+  assert.equal(normalizeCloudAuthIssuer('javascript:alert(1)'), null)
 })
 
 test('takeWebAuthCallbackParams strips code/state from URL and parseMobileAuthCallbackUrl validates deep link', () => {
@@ -136,6 +148,17 @@ test('web and mobile cloud auth client completes PKCE sign-in, preserves pending
       { replaceState: () => {} },
     )
     assert.ok(cb)
+
+    // A spoofed callback with wrong state must fail WITHOUT clearing the legitimate pending flow
+    const spoofed = await client.completeCloudSignIn({ code: 'evil', state: 'wrong-state' }, { isWeb: true })
+    assert.equal(spoofed.ok, false)
+
+    // Plaintext non-loopback issuer must be rejected fail-closed
+    await assert.rejects(() => client.beginCloudSignIn({
+      provider: 'github',
+      issuer: 'http://evil.example.com',
+      isWeb: false,
+    }), /https:\/\//)
 
     const completed = await client.completeCloudSignIn(cb, { isWeb: true })
     assert.equal(completed.ok, true)

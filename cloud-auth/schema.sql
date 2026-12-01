@@ -52,11 +52,20 @@ CREATE TABLE IF NOT EXISTS auth_codes (
 
 CREATE INDEX IF NOT EXISTS idx_auth_codes_expires ON auth_codes(expires_at);
 
+CREATE TABLE IF NOT EXISTS token_families (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_token_families_user_id ON token_families(user_id);
+
 CREATE TABLE IF NOT EXISTS refresh_tokens (
   id TEXT PRIMARY KEY,
   token_hash TEXT UNIQUE NOT NULL,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  family_id TEXT NOT NULL,
+  family_id TEXT NOT NULL REFERENCES token_families(id) ON DELETE CASCADE,
   client_type TEXT NOT NULL,
   device_label TEXT,
   created_at TEXT NOT NULL,

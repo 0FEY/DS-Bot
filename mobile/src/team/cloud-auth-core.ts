@@ -46,10 +46,42 @@ const PENDING_KEY = 'dsbot.cloudAuthPending'
 const TOKEN_REFRESH_MARGIN_MS = 60_000
 const PENDING_TTL_MS = 10 * 60_000
 
+export function isLoopbackHostname(hostname: string): boolean {
+  const bare = hostname.toLowerCase()
+  return bare === '127.0.0.1' || bare === 'localhost' || bare === '[::1]' || bare === '::1'
+}
+
+export function normalizeCloudAuthIssuer(raw: string | undefined): string | null {
+  if (typeof raw !== 'string' || raw.trim() === '') return null
+  try {
+    const parsed = new URL(raw.trim())
+    if (parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') return null
+    const isHttps = parsed.protocol === 'https:'
+    const isLoopbackHttp = parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname)
+    if (!isHttps && !isLoopbackHttp) return null
+    return parsed.origin
+  } catch {
+    return null
+  }
+}
+
+export function canSendCloudTokenToRelay(relayWsUrl: string): boolean {
+  try {
+    const parsed = new URL(relayWsUrl)
+    if (parsed.username !== '' || parsed.password !== '') return false
+    if (parsed.protocol === 'wss:') return parsed.host.length > 0
+    if (parsed.protocol === 'ws:') return isLoopbackHostname(parsed.hostname)
+    return false
+  } catch {
+    return false
+  }
+}
+
 export function relayAuthInfoUrl(relayWsUrl: string): string | null {
   try {
     const parsed = new URL(relayWsUrl)
     if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return null
+    if (parsed.protocol === 'ws:' && !isLoopbackHostname(parsed.hostname)) return null
     parsed.protocol = parsed.protocol === 'wss:' ? 'https:' : 'http:'
     parsed.pathname = parsed.pathname.replace(/\/v1\/link\/?$/, '') + '/v1/auth-info'
     parsed.search = ''
@@ -146,9 +178,10 @@ export function createCloudAuthClient(deps: {
       if (!res.ok) return { authMode: 'off' }
       const json = await res.json() as Partial<RelayAuthInfo>
       const mode = json.authMode === 'required' || json.authMode === 'optional' ? json.authMode : 'off'
+      const safeIssuer = normalizeCloudAuthIssuer(typeof json.authIssuer === 'string' ? json.authIssuer : undefined)
       const info: RelayAuthInfo = {
         authMode: mode,
-        ...(typeof json.authIssuer === 'string' && json.authIssuer !== '' ? { authIssuer: json.authIssuer.replace(/\/+$/, '') } : {}),
+        ...(safeIssuer !== null ? { authIssuer: safeIssuer } : {}),
       }
       authInfoCache.set(url, { at: now(), info })
       return info
@@ -162,9 +195,10 @@ export function createCloudAuthClient(deps: {
       const raw = await deps.store.getItemAsync(SESSION_KEY)
       if (!raw) return null
       const parsed = JSON.parse(raw) as Partial<StoredCloudSession>
-      if (typeof parsed?.issuer !== 'string' || typeof parsed.refreshToken !== 'string' || parsed.refreshToken === '') return null
+      const safeIssuer = normalizeCloudAuthIssuer(parsed?.issuer)
+      if (!safeIssuer || typeof parsed?.refreshToken !== 'string' || parsed.refreshToken === '') return null
       return {
-        issuer: parsed.issuer.replace(/\/+$/, ''),
+        issuer: safeIssuer,
         refreshToken: parsed.refreshToken,
         user: parsed.user ?? null,
         updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : now(),
@@ -220,7 +254,10 @@ export function createCloudAuthClient(deps: {
     webRedirectUri?: string
     pendingOffer?: string | null
   }): Promise<string> => {
-    const issuer = (options.issuer || DEFAULT_CLOUD_AUTH_ISSUER).replace(/\/+$/, '')
+    const issuer = normalizeCloudAuthIssuer(options.issuer || DEFAULT_CLOUD_AUTH_ISSUER)
+    if (issuer === null) {
+      throw new Error('Auth server address must use https://')
+    }
     const state = randomToken(24)
     const codeVerifier = randomToken(48)
     const codeChallenge = await pkceChallengeS256(codeVerifier, deps.digestSha256)
@@ -253,10 +290,23 @@ export function createCloudAuthClient(deps: {
   ): Promise<{ ok: true; session: StoredCloudSession; pendingOffer: string | null } | { ok: false; error: string; pendingOffer: string | null }> => {
     const fetchFn = options.fetchFn ?? defaultFetch
     const pending = await loadPending(options.isWeb)
+    if (!pending) {
+      return { ok: false, error: 'Sign-in could not be verified. Please try again.', pendingOffer: null }
+    }
+    if (now() - pending.createdAt > PENDING_TTL_MS) {
+      await clearPending(options.isWeb)
+      return { ok: false, error: 'Sign-in expired. Please try again.', pendingOffer: pending.pendingOffer ?? null }
+    }
+    // Verify state BEFORE clearing pending so a spoofed/unsolicited callback
+    // cannot cancel an in-flight legitimate sign-in attempt.
+    if (pending.state !== callback.state) {
+      return { ok: false, error: 'Sign-in could not be verified. Please try again.', pendingOffer: null }
+    }
+    const safeIssuer = normalizeCloudAuthIssuer(pending.issuer)
     await clearPending(options.isWeb)
-    const pendingOffer = pending?.pendingOffer ?? null
-    if (!pending || now() - pending.createdAt > PENDING_TTL_MS || pending.state !== callback.state) {
-      return { ok: false, error: 'Sign-in could not be verified. Please try again.', pendingOffer }
+    const pendingOffer = pending.pendingOffer ?? null
+    if (!safeIssuer) {
+      return { ok: false, error: 'Auth server address must use https://', pendingOffer }
     }
     if (callback.error) {
       return {
@@ -269,7 +319,7 @@ export function createCloudAuthClient(deps: {
       return { ok: false, error: 'Missing authorization code.', pendingOffer }
     }
 
-    const res = await fetchFn(`${pending.issuer}/v1/token`, {
+    const res = await fetchFn(`${safeIssuer}/v1/token`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify({

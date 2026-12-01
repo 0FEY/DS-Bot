@@ -1,10 +1,12 @@
 import * as SecureStore from '../storage'
 import {
+  canSendCloudTokenToRelay,
   createCloudAuthClient,
   DEFAULT_CLOUD_AUTH_ISSUER,
   MOBILE_AUTH_REDIRECT_URI,
   CLOUD_AUTH_PROVIDERS,
   isAccountAuthError,
+  normalizeCloudAuthIssuer,
   parseMobileAuthCallbackUrl,
   pkceChallengeS256,
   relayAuthInfoUrl,
@@ -16,10 +18,12 @@ import {
 } from './cloud-auth-core.ts'
 
 export {
+  canSendCloudTokenToRelay,
   DEFAULT_CLOUD_AUTH_ISSUER,
   MOBILE_AUTH_REDIRECT_URI,
   CLOUD_AUTH_PROVIDERS,
   isAccountAuthError,
+  normalizeCloudAuthIssuer,
   parseMobileAuthCallbackUrl,
   pkceChallengeS256,
   relayAuthInfoUrl,
