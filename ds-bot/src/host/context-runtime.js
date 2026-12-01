@@ -170,8 +170,9 @@ export function install(rt) {
   if (rt.contextRuntime !== undefined) return rt.contextRuntime
   const { ctx, config = {}, state } = rt
 
+  const fallbackStore = {}
   const store = () => {
-    if (state === undefined) return {}
+    if (state === undefined) return fallbackStore
     if (state.contextParts === null || typeof state.contextParts !== 'object' || Array.isArray(state.contextParts)) {
       state.contextParts = {}
     }
@@ -191,8 +192,12 @@ export function install(rt) {
   const prefixWarned = new Set()
   let nextRouteGeneration = 1
   let globalRouteGeneration = 0
+  let nonSettingsRouteGeneration = 0
   const providerRouteGeneration = new Map()
   const modelRouteGeneration = new Map()
+  const providerSnapshots = new Map()
+  const knownSettingsProviders = new Set()
+  let deepseekSnapshot
 
   const modelRouteKey = (provider, model) => (
     typeof provider === 'string' && provider !== '' && typeof model === 'string' && model !== ''
@@ -202,27 +207,56 @@ export function install(rt) {
 
   const routeGenerationOf = (provider, model) => {
     const key = modelRouteKey(provider, model)
+    const nonSettingsGen = typeof provider === 'string' && provider !== '' && knownSettingsProviders.has(provider)
+      ? 0
+      : nonSettingsRouteGeneration
     return Math.max(
       globalRouteGeneration,
+      nonSettingsGen,
       typeof provider === 'string' && provider !== '' ? (providerRouteGeneration.get(provider) ?? 0) : 0,
       key !== undefined ? (modelRouteGeneration.get(key) ?? 0) : 0,
     )
   }
 
-  const piAiSectionOf = () => {
+  const describeSettingsSections = () => {
     if (typeof ctx?.get !== 'function') return undefined
     try {
       const settings = ctx.get('settings')
       const described = typeof settings?.describe === 'function' ? settings.describe({ redactSecrets: true }) : undefined
-      return Array.isArray(described) ? described.find(section => section?.ns === 'llm-pi-ai') : undefined
+      return Array.isArray(described) ? described : undefined
     } catch {
       return undefined
     }
   }
 
-  const hasExplicitModelWindow = (profile, model) => {
+  const piAiSectionOf = (described = describeSettingsSections()) => (
+    Array.isArray(described) ? described.find(section => section?.ns === 'llm-pi-ai') : undefined
+  )
+
+  const rawPiAiInheritedOf = () => {
+    if (typeof ctx?.get !== 'function') return undefined
+    try {
+      const editor = ctx.get('configEditor')
+      const rows = typeof editor?.configuration === 'function' ? editor.configuration() : undefined
+      const row = Array.isArray(rows) ? rows.find(item => item?.entry?.options?.id === 'llm-pi-ai') : undefined
+      return row?.inherited && typeof row.inherited === 'object' ? row.inherited : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  const allowExplicitBaseDefaultWindow = (provider, baseProfile, rawInherited = rawPiAiInheritedOf()) => {
+    if (!baseProfile || typeof baseProfile !== 'object') return false
+    if (rawInherited !== undefined) {
+      const rawBaseProfile = rawInherited.providers?.[provider]
+      return rawBaseProfile !== null && typeof rawBaseProfile === 'object' && rawBaseProfile.defaultContextWindow !== undefined
+    }
+    return baseProfile.defaultContextWindow !== DSH_SYNTHETIC_PI_AI_WINDOW
+  }
+
+  const hasExplicitModelWindow = (profile, model, { allowDefaultWindow = true } = {}) => {
     if (!profile || typeof profile !== 'object') return false
-    if (Number.isInteger(profile.defaultContextWindow) && profile.defaultContextWindow > 0) return true
+    if (allowDefaultWindow && Number.isInteger(profile.defaultContextWindow) && profile.defaultContextWindow > 0) return true
     const override = profile.modelOverrides && typeof profile.modelOverrides === 'object' ? profile.modelOverrides[model] : undefined
     if (Number.isInteger(override?.contextWindow) && override.contextWindow > 0) return true
     if (Array.isArray(profile.models)) {
@@ -236,6 +270,9 @@ export function install(rt) {
   // profile and returns `{ context: { contextWindow: 1_000_000 } }` for custom
   // models that declare no capacity of their own. Detect that synthetic 1M so
   // undeclared custom models fall back to conservative `DEFAULT_WINDOW` (128k).
+  // `settings.describe().base` is schema-validated by DSH (so it also carries
+  // synthetic `defaultContextWindow: 1_000_000`); inspect `configEditor` raw
+  // inherited config when available and otherwise ignore synthetic 1M on `base`.
   async function isSyntheticPiAiDefaultWindow(provider, model, declaredWindow) {
     if (declaredWindow !== DSH_SYNTHETIC_PI_AI_WINDOW) return false
     const section = piAiSectionOf()
@@ -244,7 +281,12 @@ export function install(rt) {
     const baseProfile = section.base?.providers?.[provider]
     const valueProfile = section.value?.providers?.[provider]
     if (userProfile === undefined && baseProfile === undefined && valueProfile === undefined) return false
-    if (hasExplicitModelWindow(userProfile, model) || hasExplicitModelWindow(baseProfile, model)) return false
+    if (hasExplicitModelWindow(userProfile, model)) return false
+    const rawInherited = rawPiAiInheritedOf()
+    const allowBaseDefault = allowExplicitBaseDefaultWindow(provider, baseProfile, rawInherited)
+    if (hasExplicitModelWindow(baseProfile, model, { allowDefaultWindow: allowBaseDefault })) return false
+    const rawBaseProfile = rawInherited?.providers?.[provider]
+    if (hasExplicitModelWindow(rawBaseProfile, model)) return false
     let cfgEntry
     try {
       cfgEntry = ctx?.llm?.listConfigurableProviders?.()?.find(entry => entry?.provider === provider)
@@ -275,45 +317,89 @@ export function install(rt) {
     return false
   }
 
+  const snapshotSettingsProviders = (described = describeSettingsSections()) => {
+    if (!Array.isArray(described)) return { hasSettings: false, piAi: new Map(), deepseek: undefined }
+    const piAi = new Map()
+    const piAiSection = piAiSectionOf(described)
+    const rawInherited = rawPiAiInheritedOf()
+    if (piAiSection && typeof piAiSection === 'object') {
+      const names = new Set([
+        ...Object.keys(piAiSection.value?.providers ?? {}),
+        ...Object.keys(piAiSection.user?.providers ?? {}),
+        ...Object.keys(piAiSection.base?.providers ?? {}),
+      ])
+      for (const name of names) {
+        piAi.set(name, JSON.stringify({
+          value: piAiSection.value?.providers?.[name] ?? null,
+          user: piAiSection.user?.providers?.[name] ?? null,
+          base: piAiSection.base?.providers?.[name] ?? null,
+          rawBaseDefaultWindow: rawInherited?.providers?.[name]?.defaultContextWindow ?? null,
+        }))
+      }
+    }
+    const dsSection = described.find(section => section?.ns === 'llm-deepseek')
+    const deepseek = dsSection && typeof dsSection === 'object'
+      ? JSON.stringify({
+          value: dsSection.value ?? null,
+          user: dsSection.user ?? null,
+          base: dsSection.base ?? null,
+        })
+      : undefined
+    return { hasSettings: true, piAi, deepseek }
+  }
+
+  const rememberSettingsSnapshot = (provider) => {
+    if (typeof provider !== 'string' || provider === '') return
+    const snap = snapshotSettingsProviders()
+    if (!snap.hasSettings) return
+    if (snap.piAi.has(provider)) {
+      if (!providerSnapshots.has(provider)) providerSnapshots.set(provider, snap.piAi.get(provider))
+      knownSettingsProviders.add(provider)
+    } else if ((provider === 'deepseek' || provider === 'deepseek-official') && snap.deepseek !== undefined) {
+      if (deepseekSnapshot === undefined) deepseekSnapshot = snap.deepseek
+      knownSettingsProviders.add('deepseek')
+      knownSettingsProviders.add('deepseek-official')
+    }
+  }
+
   const providerFingerprint = (provider, model, route) => {
     const parts = []
     if (typeof route?.baseURL === 'string' && route.baseURL !== '') parts.push(`route:${route.baseURL}`)
-    if (typeof ctx?.get === 'function') {
-      try {
-        const settings = ctx.get('settings')
-        const described = typeof settings?.describe === 'function' ? settings.describe({ redactSecrets: true }) : undefined
-        if (Array.isArray(described)) {
-          const piAiSection = described.find(section => section?.ns === 'llm-pi-ai')
-          const piAi = piAiSection?.value?.providers?.[provider]
-          const piAiUser = piAiSection?.user?.providers?.[provider]
-          const piAiBase = piAiSection?.base?.providers?.[provider]
-          if (piAi && typeof piAi === 'object') {
-            const entry = Array.isArray(piAi.models) ? piAi.models.find(m => (typeof m === 'string' ? m : m?.id) === model) : undefined
-            const override = piAi.modelOverrides && typeof piAi.modelOverrides === 'object' ? piAi.modelOverrides[model] : undefined
-            const userEntry = Array.isArray(piAiUser?.models) ? piAiUser.models.find(m => (typeof m === 'string' ? m : m?.id) === model) : undefined
-            parts.push(`pi-ai:${JSON.stringify({
-              baseURL: piAi.baseURL ?? null,
-              api: piAi.api ?? null,
-              defaultContextWindow: piAi.defaultContextWindow ?? null,
-              userDefaultContextWindow: piAiUser?.defaultContextWindow ?? piAiBase?.defaultContextWindow ?? null,
-              entry: entry ?? null,
-              userEntry: userEntry ?? null,
-              override: override ?? null,
-            })}`)
-          }
-          if (provider === 'deepseek' || provider === 'deepseek-official') {
-            const ds = described.find(section => section?.ns === 'llm-deepseek')?.value
-            if (ds && typeof ds === 'object') {
-              const entry = Array.isArray(ds.models) ? ds.models.find(m => (typeof m === 'string' ? m : m?.id) === model) : undefined
-              parts.push(`deepseek:${JSON.stringify({
-                baseURL: ds.baseURL ?? null,
-                defaultContextWindow: ds.defaultContextWindow ?? null,
-                entry: entry ?? null,
-              })}`)
-            }
-          }
+    const described = describeSettingsSections()
+    if (Array.isArray(described)) {
+      const piAiSection = piAiSectionOf(described)
+      const piAi = piAiSection?.value?.providers?.[provider]
+      const piAiUser = piAiSection?.user?.providers?.[provider]
+      const piAiBase = piAiSection?.base?.providers?.[provider]
+      if (piAi && typeof piAi === 'object') {
+        const rawInherited = rawPiAiInheritedOf()
+        const explicitBaseDefaultWindow = allowExplicitBaseDefaultWindow(provider, piAiBase, rawInherited)
+          ? (piAiBase?.defaultContextWindow ?? null)
+          : null
+        const entry = Array.isArray(piAi.models) ? piAi.models.find(m => (typeof m === 'string' ? m : m?.id) === model) : undefined
+        const override = piAi.modelOverrides && typeof piAi.modelOverrides === 'object' ? piAi.modelOverrides[model] : undefined
+        const userEntry = Array.isArray(piAiUser?.models) ? piAiUser.models.find(m => (typeof m === 'string' ? m : m?.id) === model) : undefined
+        parts.push(`pi-ai:${JSON.stringify({
+          baseURL: piAi.baseURL ?? null,
+          api: piAi.api ?? null,
+          defaultContextWindow: piAi.defaultContextWindow ?? null,
+          userDefaultContextWindow: piAiUser?.defaultContextWindow ?? explicitBaseDefaultWindow ?? null,
+          entry: entry ?? null,
+          userEntry: userEntry ?? null,
+          override: override ?? null,
+        })}`)
+      }
+      if (provider === 'deepseek' || provider === 'deepseek-official') {
+        const ds = described.find(section => section?.ns === 'llm-deepseek')?.value
+        if (ds && typeof ds === 'object') {
+          const entry = Array.isArray(ds.models) ? ds.models.find(m => (typeof m === 'string' ? m : m?.id) === model) : undefined
+          parts.push(`deepseek:${JSON.stringify({
+            baseURL: ds.baseURL ?? null,
+            defaultContextWindow: ds.defaultContextWindow ?? null,
+            entry: entry ?? null,
+          })}`)
         }
-      } catch {}
+      }
     }
     return parts.join('|')
   }
@@ -324,6 +410,7 @@ export function install(rt) {
 
   function captureRouteEpoch(route) {
     if (!route?.provider || !route?.model) return undefined
+    rememberSettingsSnapshot(route.provider)
     return {
       generation: routeGenerationOf(route.provider, route.model),
       fingerprint: providerFingerprint(route.provider, route.model, route),
@@ -355,13 +442,16 @@ export function install(rt) {
   // token/context-window overflow: prefers an explicit context limit parsed
   // from the error message (even on HTTP 413), and only falls back to 90% of
   // `lastInputTokens` when the failure carries genuine token-context overflow
-  // evidence AND occurred prematurely below the route's known hard line (never
-  // for bare HTTP 413 / byte-size payload rejections, stale in-flight requests
+  // evidence on a non-local route AND either the route has no known capacity
+  // (`currentWindowSource === 'default'`) or the overflow occurred prematurely
+  // below the route's known hard line (never for bare HTTP 413 / byte-size
+  // payload rejections, local CLI DSH-log heuristics, stale in-flight requests
   // whose provider/config generation has moved on, or expected overflows at/past
-  // the declared hard line that would falsely shrink a healthy window).
-  function learnWindowCeiling(route, { error, code, status, message, lastInputTokens, currentHard, routeEpoch, expectedGeneration, expectedFingerprint } = {}) {
+  // a known hard line that would falsely shrink a healthy window).
+  function learnWindowCeiling(route, { error, code, status, message, lastInputTokens, currentHard, currentWindowSource, routeEpoch, expectedGeneration, expectedFingerprint } = {}) {
     const key = modelRouteKey(route?.provider, route?.model)
     if (key === undefined) return undefined
+    rememberSettingsSnapshot(route.provider)
     const currentGeneration = routeGenerationOf(route.provider, route.model)
     const fingerprint = providerFingerprint(route.provider, route.model, route)
     const wantGeneration = expectedGeneration ?? routeEpoch?.generation
@@ -374,8 +464,10 @@ export function install(rt) {
       : { code, status, message }
     const genuineOverflow = parsed !== undefined || isTokenContextOverflow(failureSignal)
     if (!genuineOverflow) return undefined
-    const belowKnownHard = !Number.isFinite(currentHard) || currentHard <= 0 || lastInputTokens < currentHard
-    const estimated = parsed === undefined && Number.isFinite(lastInputTokens) && lastInputTokens > 0 && belowKnownHard
+    const localRoute = isLocalProvider(route.provider)
+    const knownHardEnforced = currentWindowSource !== 'default' && Number.isFinite(currentHard) && currentHard > 0
+    const belowKnownHard = !knownHardEnforced || lastInputTokens < currentHard
+    const estimated = parsed === undefined && !localRoute && Number.isFinite(lastInputTokens) && lastInputTokens > 0 && belowKnownHard
       ? Math.max(MIN_LEARNED_WINDOW, Math.floor(lastInputTokens * 0.9))
       : undefined
     const candidate = parsed ?? estimated
@@ -401,10 +493,14 @@ export function install(rt) {
       globalRouteGeneration = gen
       learnedCeilings.clear()
       lastDeclared.clear()
+      providerSnapshots.clear()
+      deepseekSnapshot = undefined
       return
     }
     if (typeof provider === 'string' && provider !== '' && model === undefined) {
       providerRouteGeneration.set(provider, gen)
+      providerSnapshots.delete(provider)
+      if (provider === 'deepseek' || provider === 'deepseek-official') deepseekSnapshot = undefined
       const prefix = `${provider}/`
       for (const key of learnedCeilings.keys()) {
         if (key.startsWith(prefix)) learnedCeilings.delete(key)
@@ -419,6 +515,82 @@ export function install(rt) {
       modelRouteGeneration.set(key, gen)
       learnedCeilings.delete(key)
       lastDeclared.delete(key)
+    }
+  }
+
+  // Selective invalidation on shared namespace (`llm-pi-ai`, `llm-deepseek`) and
+  // adapter-topology updates: preserves learned ceilings for unchanged providers
+  // while clearing and bumping route generations for modified/removed providers
+  // and any non-settings adapters.
+  function reconcileLearnedCeilings({ namespace, adaptersUpdated = false } = {}) {
+    const snap = snapshotSettingsProviders()
+    if (!snap.hasSettings) {
+      clearLearnedCeiling()
+      return
+    }
+    if (namespace === undefined || namespace === 'llm-pi-ai' || adaptersUpdated) {
+      const piAiNames = new Set([...providerSnapshots.keys(), ...snap.piAi.keys()])
+      for (const provider of piAiNames) {
+        const prev = providerSnapshots.get(provider)
+        const curr = snap.piAi.get(provider)
+        if (curr === undefined) {
+          if (prev !== undefined) {
+            clearLearnedCeiling(provider)
+            providerSnapshots.delete(provider)
+            knownSettingsProviders.delete(provider)
+          }
+        } else {
+          if (prev !== undefined && prev !== curr) clearLearnedCeiling(provider)
+          providerSnapshots.set(provider, curr)
+          knownSettingsProviders.add(provider)
+        }
+      }
+    }
+    if (namespace === undefined || namespace === 'llm-deepseek' || adaptersUpdated) {
+      const currDs = snap.deepseek
+      if (deepseekSnapshot !== undefined && deepseekSnapshot !== currDs) {
+        clearLearnedCeiling('deepseek')
+        clearLearnedCeiling('deepseek-official')
+      }
+      deepseekSnapshot = currDs
+      if (currDs !== undefined) {
+        knownSettingsProviders.add('deepseek')
+        knownSettingsProviders.add('deepseek-official')
+      } else {
+        knownSettingsProviders.delete('deepseek')
+        knownSettingsProviders.delete('deepseek-official')
+      }
+    }
+    let activeProviders
+    if (adaptersUpdated && typeof ctx?.llm?.listProviders === 'function') {
+      try {
+        const listed = ctx.llm.listProviders()
+        if (Array.isArray(listed) && listed.length > 0) {
+          activeProviders = new Set(listed.map(item => item?.id).filter(Boolean))
+        }
+      } catch {}
+    }
+    for (const [key, entry] of learnedCeilings.entries()) {
+      const slash = key.indexOf('/')
+      if (slash <= 0) continue
+      const provider = key.slice(0, slash)
+      const model = key.slice(slash + 1)
+      if (activeProviders !== undefined && !activeProviders.has(provider)) {
+        clearLearnedCeiling(provider)
+        continue
+      }
+      const fp = providerFingerprint(provider, model)
+      if (entry.fingerprint !== fp) {
+        clearLearnedCeiling(provider, model)
+        continue
+      }
+      if (entry.fingerprint === '' && (adaptersUpdated || (namespace !== 'llm-pi-ai' && namespace !== 'llm-deepseek'))) {
+        clearLearnedCeiling(provider, model)
+      }
+    }
+    if (adaptersUpdated || namespace === undefined || (namespace !== 'llm-pi-ai' && namespace !== 'llm-deepseek')) {
+      nonSettingsRouteGeneration = nextRouteGeneration
+      nextRouteGeneration += 1
     }
   }
 
@@ -547,7 +719,7 @@ export function install(rt) {
       const localContext = sid === undefined ? undefined : rt.localAgentContext?.(sid)
       const reported = Number.isFinite(localContext?.size) && localContext.size > 0 ? localContext.size : undefined
       if (reported !== undefined) {
-        return applyLearned({ window: reported, reserve: 0, source: 'cli-reported', reported: true, localContext })
+        return { window: reported, reserve: 0, source: 'cli-reported', reported: true, localContext }
       }
       const info = explicitInfo ?? await resolveModelInfoCached(route.provider, route.model, { cacheMs })
       const declared = info?.context?.contextWindow
@@ -714,6 +886,21 @@ export function install(rt) {
     if (persist) saveSoon()
   }
 
+  const deferredPruneOf = (sessionId) => entryOf(sessionId)?.deferredPrune === true
+
+  function setDeferredPrune(sessionId, flag) {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    const next = flag === true
+    if (deferredPruneOf(sessionId) === next) return
+    if (next) {
+      ensureEntry(sessionId).deferredPrune = true
+    } else {
+      const entry = entryOf(sessionId)
+      if (entry !== undefined) delete entry.deferredPrune
+    }
+    saveSoon()
+  }
+
   function forget(sessionId) {
     if (typeof sessionId !== 'string' || sessionId === '') return
     prefixWarned.delete(sessionId)
@@ -755,6 +942,7 @@ export function install(rt) {
     learnedCeilingOf,
     learnWindowCeiling,
     clearLearnedCeiling,
+    reconcileLearnedCeilings,
     measure,
     checkPrefixShare,
     epochOf,
@@ -766,6 +954,8 @@ export function install(rt) {
     setCliCompactions,
     groupMetaOf,
     setGroupMeta,
+    deferredPruneOf,
+    setDeferredPrune,
     forget,
     prune,
     clearWindowCache,

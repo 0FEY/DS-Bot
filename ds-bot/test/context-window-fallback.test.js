@@ -266,9 +266,11 @@ test('bare HTTP 413 / byte-payload errors never poison learned token-window ceil
   assert.equal(resolvedAfterExplicit413.source, 'learned')
 })
 
-test('learned ceilings reset cleanly on provider endpoint/metadata updates, adapter/settings events, and clearLearnedCeiling', async () => {
+test('learned ceilings reset cleanly on provider endpoint/metadata updates without wiping unrelated pi-ai providers', async () => {
   let providerUrl = 'http://old-gateway.local:8000/v1'
+  let otherUrl = 'http://other.local:8000/v1'
   let revision = 1
+  const fullCompat = { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true }
   const settings = {
     describe: () => [
       {
@@ -276,14 +278,14 @@ test('learned ceilings reset cleanly on provider endpoint/metadata updates, adap
         revision,
         value: {
           providers: {
-            gateway: { api: 'openai-completions', baseURL: providerUrl, models: [{ id: 'qwen-32k' }] },
-            other: { api: 'openai-completions', baseURL: 'http://other.local:8000/v1', models: [{ id: 'llama-32k' }] },
+            gateway: { api: 'openai-completions', baseURL: providerUrl, compat: fullCompat, models: [{ id: 'qwen-32k' }] },
+            other: { api: 'openai-completions', baseURL: otherUrl, compat: fullCompat, models: [{ id: 'llama-32k' }] },
           },
         },
         user: {
           providers: {
-            gateway: { api: 'openai-completions', baseURL: providerUrl, models: [{ id: 'qwen-32k' }] },
-            other: { api: 'openai-completions', baseURL: 'http://other.local:8000/v1', models: [{ id: 'llama-32k' }] },
+            gateway: { api: 'openai-completions', baseURL: providerUrl, compat: fullCompat, models: [{ id: 'qwen-32k' }] },
+            other: { api: 'openai-completions', baseURL: otherUrl, compat: fullCompat, models: [{ id: 'llama-32k' }] },
           },
         },
         base: {},
@@ -292,22 +294,27 @@ test('learned ceilings reset cleanly on provider endpoint/metadata updates, adap
     mutate: async (_ns, ops) => {
       for (const op of ops) {
         if (op.op === 'set' && op.path.join('.') === 'providers.gateway.baseURL') providerUrl = op.value
+        if (op.op === 'set' && op.path.join('.') === 'providers.other.baseURL') otherUrl = op.value
       }
       revision += 1
+      // Mirror real DSH SettingsForms.write() + PiAiPlugin reconciliation: both
+      // shared-namespace events fire before saveProvider's finally block runs.
+      for (const fn of ctx.listeners.get('llm/adapters-updated') ?? []) await fn()
+      for (const fn of ctx.listeners.get('settings/document-updated') ?? []) fn('llm-pi-ai', revision)
     },
   }
   const credentials = { describe: async () => ({ configured: true, writable: true }) }
   const ctx = fakeContext({ services: { settings, credentials } })
   let declaredWindow = 128_000
   ctx.llm = {
-    listProviders: () => [{ id: 'gateway', name: 'Gateway' }, { id: 'other', name: 'Other' }],
+    listProviders: () => [{ id: 'gateway', name: 'Gateway' }, { id: 'other', name: 'Other' }, { id: 'custom-unconfigured', name: 'Custom' }],
     listModels: async provider => (provider === 'gateway' ? [{ id: 'qwen-32k' }] : [{ id: 'llama-32k' }]),
     listConfigurableProviders: () => [
       { provider: 'gateway', displayName: 'Gateway', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'gateway'], declared: true },
       { provider: 'other', displayName: 'Other', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'other'], declared: true },
     ],
     discoverModels: async () => [],
-    resolveModelInfo: async () => ({ context: { contextWindow: declaredWindow }, defaultMaxTokens: 4_000 }),
+    resolveModelInfo: async (provider) => ({ context: { contextWindow: provider === 'gateway' ? declaredWindow : 128_000 }, defaultMaxTokens: 4_000 }),
   }
   const rt = { ctx, config: {}, state: { bots: {} } }
   installModels(rt)
@@ -316,19 +323,24 @@ test('learned ceilings reset cleanly on provider endpoint/metadata updates, adap
 
   const gwSession = { id: 's-gw', requestHeader: () => ({ config: { provider: 'gateway', model: 'qwen-32k' } }) }
   const otherSession = { id: 's-other', requestHeader: () => ({ config: { provider: 'other', model: 'llama-32k' } }) }
+  const customSession = { id: 's-custom', requestHeader: () => ({ config: { provider: 'custom-unconfigured', model: 'm1' } }) }
 
-  // Learn ceilings for both providers.
+  // Learn ceilings for both pi-ai providers plus a non-settings custom adapter.
   cr.learnWindowCeiling({ provider: 'gateway', model: 'qwen-32k' }, { message: 'maximum context length is 32768 tokens' })
   cr.learnWindowCeiling({ provider: 'other', model: 'llama-32k' }, { message: 'maximum context length is 16384 tokens' })
+  cr.learnWindowCeiling({ provider: 'custom-unconfigured', model: 'm1' }, { message: 'maximum context length is 24576 tokens' })
   assert.equal((await cr.resolveWindow(gwSession)).window, 32_768)
   assert.equal((await cr.resolveWindow(otherSession)).window, 16_384)
+  assert.equal((await cr.resolveWindow(customSession)).window, 24_576)
 
-  // 1) Updating gateway's endpoint via saveProvider clears gateway's learned ceiling without wiping `other`.
+  // 1) Saving gateway (which fires shared-namespace settings/document-updated('llm-pi-ai') AND
+  // llm/adapters-updated) clears gateway's learned ceiling without wiping unchanged `other`.
   await rt.saveProvider({ provider: 'gateway', revision, patch: { baseURL: 'http://new-gateway.local:8000/v1' } })
   const gwAfterSave = await cr.resolveWindow(gwSession)
   assert.equal(gwAfterSave.window, 128_000)
   assert.equal(gwAfterSave.source, 'model-declared')
-  assert.equal((await cr.resolveWindow(otherSession)).window, 16_384, 'unrelated provider keeps its learned ceiling')
+  assert.equal((await cr.resolveWindow(otherSession)).window, 16_384, 'unrelated pi-ai provider keeps its learned ceiling across real settings/document-updated')
+  assert.equal((await cr.resolveWindow(customSession)).window, 128_000, 'non-settings adapter clears on llm/adapters-updated')
 
   // 2) Provider-scoped clearLearnedCeiling(provider) clears only that provider.
   cr.learnWindowCeiling({ provider: 'gateway', model: 'qwen-32k' }, { message: 'maximum context length is 32768 tokens' })
@@ -342,16 +354,20 @@ test('learned ceilings reset cleanly on provider endpoint/metadata updates, adap
   assert.equal(gwAfterMetadataFix.window, 65_536)
   assert.equal(gwAfterMetadataFix.source, 'model-declared')
 
-  // 4) `settings/document-updated` for an LLM namespace (and `llm/adapters-updated`) clears stale ceilings.
+  // 4) External config change to gateway + `settings/document-updated('llm-pi-ai')` clears ONLY gateway,
+  // preserving `other`'s learned ceiling.
   cr.learnWindowCeiling({ provider: 'gateway', model: 'qwen-32k' }, { message: 'maximum context length is 32768 tokens' })
-  assert.equal((await cr.resolveWindow(gwSession)).window, 32_768)
+  cr.learnWindowCeiling({ provider: 'other', model: 'llama-32k' }, { message: 'maximum context length is 16384 tokens' })
+  providerUrl = 'http://external-edit-gateway.local:8000/v1'
   for (const fn of ctx.listeners.get('settings/document-updated') ?? []) fn('llm-pi-ai', revision + 1)
-  assert.equal((await cr.resolveWindow(gwSession)).window, 65_536)
+  assert.equal((await cr.resolveWindow(gwSession)).window, 65_536, 'modified gateway clears on settings/document-updated')
+  assert.equal((await cr.resolveWindow(otherSession)).window, 16_384, 'unchanged sibling provider survives shared-namespace settings update')
 
-  cr.learnWindowCeiling({ provider: 'gateway', model: 'qwen-32k' }, { message: 'maximum context length is 32768 tokens' })
-  assert.equal((await cr.resolveWindow(gwSession)).window, 32_768)
+  // 5) `llm/adapters-updated` clears a non-settings adapter while preserving unchanged pi-ai providers.
+  cr.learnWindowCeiling({ provider: 'custom-unconfigured', model: 'm1' }, { message: 'maximum context length is 24576 tokens' })
   for (const fn of ctx.listeners.get('llm/adapters-updated') ?? []) await fn()
-  assert.equal((await cr.resolveWindow(gwSession)).window, 65_536)
+  assert.equal((await cr.resolveWindow(customSession)).window, 128_000)
+  assert.equal((await cr.resolveWindow(otherSession)).window, 16_384, 'unchanged pi-ai provider survives llm/adapters-updated')
 })
 
 test('parts.js agent/request-error learns overflow ceiling on CONTEXT_WINDOW_EXCEEDED and applies it immediately to steward lines', async () => {
@@ -731,7 +747,7 @@ test('stale in-flight request from old endpoint is discarded after provider swit
   assert.equal((await rt.contextRuntime.resolveWindow(fresh.session)).window, 128_000)
 
   // 4) Direct routeEpoch check: unrelated provider clear does NOT discard gateway's in-flight request,
-  // while a settings/document-updated event DOES discard stale in-flight requests.
+  // while modifying gateway + settings/document-updated DOES discard stale in-flight requests.
   const gwEpoch = rt.contextRuntime.captureRouteEpoch({ provider: 'gateway', model: 'qwen' })
   rt.contextRuntime.clearLearnedCeiling('other')
   assert.equal(
@@ -744,6 +760,7 @@ test('stale in-flight request from old endpoint is discarded after provider swit
   )
 
   const staleEpoch = rt.contextRuntime.captureRouteEpoch({ provider: 'gateway', model: 'qwen' })
+  providerUrl = 'http://even-newer-gateway.local:8000/v1'
   for (const fn of ctx.listeners.get('settings/document-updated') ?? []) fn('llm-pi-ai', revision + 1)
   assert.equal(
     rt.contextRuntime.learnWindowCeiling({ provider: 'gateway', model: 'qwen' }, {
@@ -751,7 +768,7 @@ test('stale in-flight request from old endpoint is discarded after provider swit
       routeEpoch: staleEpoch,
     }),
     undefined,
-    'settings/document-updated bumps generation and rejects stale in-flight overflow',
+    'modifying gateway + settings/document-updated bumps generation and rejects stale in-flight overflow',
   )
   assert.equal(rt.contextRuntime.learnedCeilingOf('gateway', 'qwen'), undefined)
 })
@@ -906,4 +923,466 @@ test('unparsed overflow at/past known hard line does not falsely shrink a health
     32_768,
   )
   assert.equal((await cr.resolveWindow(session)).window, 32_768)
+})
+
+test('inherited (base) custom pi-ai routes ignore schema-filled 1M defaults while preserving explicit model/override/base windows', async (t) => {
+  const rawInheritedProviders = {
+    'inherited-ollama': {
+      api: 'openai-completions',
+      baseURL: 'http://127.0.0.1:11434/v1',
+      models: [
+        { id: 'qwen3-local' },
+        { id: 'explicit-1m', contextWindow: 1_000_000 },
+      ],
+    },
+    'inherited-explicit-1m': {
+      api: 'openai-completions',
+      baseURL: 'http://127.0.0.1:11435/v1',
+      defaultContextWindow: 1_000_000,
+      models: [{ id: 'big-model' }],
+    },
+    'inherited-64k': {
+      api: 'openai-completions',
+      baseURL: 'http://127.0.0.1:11436/v1',
+      defaultContextWindow: 65_536,
+      models: [{ id: 'small-model' }],
+    },
+  }
+  // Real DSH SettingsForms.describe() runs PiAiPlugin.Config validation on `inherited`,
+  // injecting synthetic defaultContextWindow: 1_000_000 & defaultMaxTokens: 128_000 into `base`.
+  const validatedBaseProviders = PiAiPlugin.Config({ providers: rawInheritedProviders }).providers.get()
+  assert.equal(validatedBaseProviders['inherited-ollama'].defaultContextWindow, 1_000_000)
+  assert.equal(validatedBaseProviders['inherited-ollama'].defaultMaxTokens, 128_000)
+
+  const root = new Context()
+  await root.plugin(LlmRuntime)
+  await root.plugin(PiAiPlugin, { providers: rawInheritedProviders })
+  await new Promise(resolve => root.inject(['llm'], resolve))
+  t.after(async () => {
+    await root.fiber.dispose()
+  })
+
+  const buildStack = ({ withConfigEditor }) => {
+    const services = {
+      settings: {
+        describe: () => [
+          {
+            ns: 'llm-pi-ai',
+            revision: 1,
+            value: { providers: validatedBaseProviders },
+            user: {},
+            base: { providers: validatedBaseProviders },
+          },
+        ],
+        mutate: async () => {},
+      },
+      credentials: { describe: async () => ({ configured: true, writable: true }) },
+      ...(withConfigEditor
+        ? {
+            configEditor: {
+              configuration: () => [
+                {
+                  entry: { options: { id: 'llm-pi-ai' } },
+                  inherited: { providers: rawInheritedProviders },
+                  override: {},
+                },
+              ],
+            },
+          }
+        : {}),
+    }
+    const ctx = { on: () => () => {}, get: name => services[name], llm: root.llm }
+    const rt = { ctx, config: {}, state: { bots: {} } }
+    installModels(rt)
+    installProviders(rt)
+    const cr = installContextRuntime(rt)
+    return { rt, cr }
+  }
+
+  // (a) Without configEditor: schema-filled base.defaultContextWindow === 1_000_000 is not treated as explicit.
+  const withoutEditor = buildStack({ withConfigEditor: false })
+  const idOnlyWithout = await withoutEditor.cr.resolveWindow({
+    id: 's1',
+    requestHeader: () => ({ config: { provider: 'inherited-ollama', model: 'qwen3-local' } }),
+  })
+  assert.equal(idOnlyWithout.window, 128_000, 'inherited ID-only custom model falls back to 128k without configEditor')
+  assert.equal(idOnlyWithout.source, 'default')
+  const detailWithout = await withoutEditor.rt.providerDetail('inherited-ollama')
+  assert.equal(detailWithout.models.defaults.contextWindow, 128_000, 'providerDetail ignores schema-filled base 1M')
+  assert.equal(detailWithout.models.defaults.maxTokens, 16_384, 'providerDetail ignores schema-filled base 128k maxTokens')
+
+  // Model-entry contextWindow: 1_000_000 and non-1M base defaultContextWindow stay explicit even without configEditor.
+  const entry1mWithout = await withoutEditor.cr.resolveWindow({
+    id: 's2',
+    requestHeader: () => ({ config: { provider: 'inherited-ollama', model: 'explicit-1m' } }),
+  })
+  assert.equal(entry1mWithout.window, 1_000_000)
+  assert.equal(entry1mWithout.source, 'model-declared')
+
+  const small64kWithout = await withoutEditor.cr.resolveWindow({
+    id: 's3',
+    requestHeader: () => ({ config: { provider: 'inherited-64k', model: 'small-model' } }),
+  })
+  assert.equal(small64kWithout.window, 65_536)
+  assert.equal(small64kWithout.source, 'model-declared')
+
+  // (b) With real configEditor raw inherited config: omitted defaultContextWindow falls back to 128k,
+  // while an inherited route that explicitly wrote defaultContextWindow: 1_000_000 preserves 1M!
+  const withEditor = buildStack({ withConfigEditor: true })
+  const idOnlyWith = await withEditor.cr.resolveWindow({
+    id: 's4',
+    requestHeader: () => ({ config: { provider: 'inherited-ollama', model: 'qwen3-local' } }),
+  })
+  assert.equal(idOnlyWith.window, 128_000, 'inherited ID-only custom model falls back to 128k with configEditor')
+  assert.equal(idOnlyWith.source, 'default')
+  const detailOmittedWith = await withEditor.rt.providerDetail('inherited-ollama')
+  assert.equal(detailOmittedWith.models.defaults.contextWindow, 128_000)
+  assert.equal(detailOmittedWith.models.defaults.maxTokens, 16_384)
+
+  const explicitBase1mWith = await withEditor.cr.resolveWindow({
+    id: 's5',
+    requestHeader: () => ({ config: { provider: 'inherited-explicit-1m', model: 'big-model' } }),
+  })
+  assert.equal(explicitBase1mWith.window, 1_000_000, 'explicit inherited defaultContextWindow: 1M is honored via configEditor')
+  assert.equal(explicitBase1mWith.source, 'model-declared')
+  const detailExplicit1m = await withEditor.rt.providerDetail('inherited-explicit-1m')
+  assert.equal(detailExplicit1m.models.defaults.contextWindow, 1_000_000)
+})
+
+test('unknown-window (source: default) unnumbered overflow at/above fallback hard line learns ceiling and shrinks checkpoint retry', async () => {
+  // Undeclared model -> fallback window 128,000, reserve 8,000 -> usable 120,000, hard 114,000.
+  // Real endpoint only accepts 112,000 total tokens and returns an unnumbered overflow error.
+  const calls = []
+  const hugeHistory = [
+    { role: 'system', content: [{ type: 'text', text: 'System prompt.' }] },
+    { role: 'user', content: [{ type: 'text', text: `FIRST_${'A'.repeat(160_000)}` }], source: { kind: 'user' } },
+    { role: 'assistant', content: [{ type: 'text', text: `MID_${'B'.repeat(160_000)}` }], source: { provider: 'undeclared-gw', model: 'real-112k' } },
+    { role: 'user', content: [{ type: 'text', text: `LAST_${'C'.repeat(90_000)}` }], source: { kind: 'user' } },
+  ]
+  const compaction = {
+    compactIfNeeded: async () => null,
+    compactNow: async () => null,
+    compactRegion: async () => null,
+    summarize: async () => ({ summary: [] }),
+  }
+  const ctx = fakeContext({
+    services: {
+      compaction,
+      tokenMeter: {
+        measure: () => ({ totalTokens: 115_000 }),
+        estimateMessage: msg => Math.ceil((msg.content ?? []).map(b => b.text ?? '').join('').length / 3.5),
+      },
+    },
+  })
+  ctx.sessions = { flush: async () => {} }
+  ctx.workspaceRegistry = { archiveSession: async () => {} }
+  ctx.llm = {
+    resolveModelInfo: async () => ({ defaultMaxTokens: 8_000 }),
+  }
+
+  const bot = { id: 'b1', name: 'Kai', sessionId: 's1', model: 'undeclared-gw/real-112k', segments: [] }
+  const session = {
+    id: 's1',
+    header: { cwd: '/tmp/team' },
+    requestHeader: () => ({ config: { provider: 'undeclared-gw', model: 'real-112k' } }),
+    deriveMessages: () => hugeHistory,
+    toolHistory: () => [],
+  }
+  const agent = {
+    id: 's1',
+    session,
+    status: 'idle',
+    whenIdle: async () => {},
+    runMaintenance: async job => job(AbortSignal.timeout(5_000)),
+    inbox: { nextStep: [], nextTurn: [] },
+  }
+  const rt = {
+    ctx, home: '/unused', config: {},
+    state: { bots: { b1: bot }, rooms: {}, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
+    warn: () => {}, load: async () => {}, save: async () => {}, readOnly: () => undefined,
+    tagUsage: messages => messages,
+    botOf: id => rt.state.bots[id], roomOf: () => undefined, selfOf: () => 'b1',
+    chatOf: () => bot.sessionId, sessionOfRoom: () => undefined,
+    isBotSession: id => id === 's1', isLocalAgentRef: () => false, isLocalAgentRoute: () => false,
+    chatOwners: new Map([['s1', 'b1']]), groupOwners: new Map(), pastOwners: new Map(), roomOwners: new Map(),
+    live: new Map(), liveOf: () => ({}), teamTools: [], groupSessionsOf: () => [], unreadOf: () => [],
+    eventsBackwards: async function* (_sid, _sig, _pages, scan) {
+      yield { type: 'user/message', seq: 1, time: 1, data: { content: [{ type: 'text', text: 'summarize work' }], source: { kind: 'user' } } }
+      if (scan) scan.complete = true
+    },
+    assembleLlm: async (options) => {
+      const chars = (options.messages ?? [])
+        .flatMap(m => (Array.isArray(m.content) ? m.content : []))
+        .reduce((sum, b) => sum + String(b?.text ?? '').length, 0)
+      calls.push({ chars, maxTokens: options.maxTokens })
+      if (calls.length === 1) {
+        return {
+          finish: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'context window exceeded' } },
+          blocks: () => [],
+          usage: undefined,
+        }
+      }
+      return {
+        finish: { kind: 'stop' },
+        blocks: () => [{ type: 'text', text: 'Compact checkpoint summary of prior work.' }],
+        usage: { inputTokens: Math.ceil(chars / 3.5), outputTokens: 120 },
+      }
+    },
+  }
+  installParts(rt)
+  for (const listener of ctx.listeners.get('agent/created') ?? []) listener({ agent })
+
+  // Verify default fallback lines before overflow.
+  const beforeLines = await rt.contextRuntime.linesForSession(session)
+  assert.equal(beforeLines.source, 'default')
+  assert.equal(beforeLines.window, 128_000)
+  assert.equal(beforeLines.hard, 114_000)
+
+  // Invoke adopted compaction.summarize (which routes through writeCheckpoint -> summaryThrough):
+  // attempt 1 overflows at 115k >= 114k fallback hard line.
+  const summarized = await compaction.summarize(
+    { messages: hugeHistory, tools: [] },
+    agent,
+    AbortSignal.timeout(5_000),
+  )
+  assert.ok((summarized?.summary?.length ?? 0) > 0, 'checkpoint retry must succeed after learning ceiling')
+  assert.equal(calls.length, 2, 'attempt 1 overflows and attempt 2 retries with learned ceiling')
+
+  // Learned ceiling must be Math.floor(115_000 * 0.9) = 103_500 (not ignored because source was 'default').
+  assert.equal(rt.contextRuntime.learnedCeilingOf('undeclared-gw', 'real-112k'), 103_500)
+  const retryEstTokens = Math.ceil(calls[1].chars / 3.5) + calls[1].maxTokens
+  assert.ok(
+    retryEstTokens <= 103_500,
+    `retry total budget (${retryEstTokens} tokens = input ${Math.ceil(calls[1].chars / 3.5)} + output ${calls[1].maxTokens}) must fit learned 103,500 ceiling (< 112k real limit)`,
+  )
+})
+
+test('noteThrough re-resolves window on compactInput retry after learnWindowCeiling so handoff retry shrinks to learned limit', async () => {
+  const calls = []
+  const VALID_NOTE = ['Goals', 'Constraints and preferences', 'Progress', 'Decisions', 'Facts to keep', 'Open threads', 'Next step', 'Where to look']
+    .map(name => `## ${name}\n- preserved detail`)
+    .join('\n\n')
+  const bigMessages = [
+    { role: 'system', content: [{ type: 'text', text: 'System instructions.' }] },
+    { role: 'user', content: [{ type: 'text', text: `START_${'X'.repeat(120_000)}` }], source: { kind: 'user' } },
+    { role: 'assistant', content: [{ type: 'text', text: `WORK_${'Y'.repeat(120_000)}` }], source: { provider: 'gw', model: 'small-16k' } },
+    { role: 'tool', toolCallId: 'tc-1', content: [{ type: 'text', text: 'tool output' }] },
+    { role: 'user', content: [{ type: 'text', text: `RECENT_${'Z'.repeat(80_000)}` }], source: { kind: 'user' } },
+  ]
+  const ctx = fakeContext({
+    services: {
+      tokenMeter: {
+        measure: () => ({ totalTokens: 80_000 }),
+        estimateMessage: msg => Math.ceil((msg.content ?? []).map(b => b.text ?? '').join('').length / 3.5),
+      },
+    },
+  })
+  ctx.sessions = { flush: async () => {} }
+  ctx.workspaceRegistry = { archiveSession: async () => {} }
+  ctx.llm = {
+    resolveModelInfo: async () => ({ defaultMaxTokens: 16_000 }),
+  }
+
+  const bot = { id: 'b1', name: 'Kai', sessionId: 's1', model: 'gw/small-16k', segments: [] }
+  const session = {
+    id: 's1',
+    header: { cwd: '/tmp/old-dir' },
+    requestHeader: () => ({ config: { provider: 'gw', model: 'small-16k' } }),
+    deriveMessages: () => bigMessages,
+    toolHistory: () => [],
+  }
+  const agent = {
+    id: 's1', session, status: 'idle',
+    whenIdle: async () => {},
+    runMaintenance: async job => job(AbortSignal.timeout(5_000)),
+    inbox: { nextStep: [], nextTurn: [] },
+    followup: () => {},
+    send: async () => {},
+  }
+  const fresh = {
+    id: 's2',
+    session: { id: 's2', header: { cwd: '/tmp/new-dir' }, requestHeader: () => ({ config: { provider: 'gw', model: 'small-16k' } }), deriveMessages: () => [], toolHistory: () => [] },
+    status: 'idle',
+    whenIdle: async () => {},
+    runMaintenance: async job => job(AbortSignal.timeout(5_000)),
+    inbox: { nextStep: [], nextTurn: [] },
+    followup: () => {},
+    send: async () => {},
+  }
+  const rt = {
+    ctx, home: '/unused', config: {},
+    state: { bots: { b1: bot }, rooms: {}, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
+    warn: () => {}, load: async () => {}, save: async () => {}, readOnly: () => undefined,
+    tagUsage: messages => messages,
+    botOf: id => rt.state.bots[id], roomOf: () => undefined, selfOf: () => 'b1',
+    chatOf: () => bot.sessionId, sessionOfRoom: () => undefined,
+    isBotSession: id => ['s1', 's2'].includes(id), isLocalAgentRef: () => false, isLocalAgentRoute: () => false,
+    chatOwners: new Map([['s1', 'b1']]), groupOwners: new Map(), pastOwners: new Map(), roomOwners: new Map(),
+    live: new Map(), liveOf: () => ({}), teamTools: [], groupSessionsOf: () => [], unreadOf: () => [],
+    eventsBackwards: async function* (_sid, _sig, _pages, scan) {
+      yield { type: 'user/message', seq: 1, time: 1, data: { content: [{ type: 'text', text: 'folder switch' }], source: { kind: 'user' } } }
+      if (scan) scan.complete = true
+    },
+    resolveAgent: async id => (id === 's2' ? fresh : agent),
+    createSession: async () => 's2',
+    desiredModel: async () => 'gw/small-16k',
+    desiredEffort: async () => undefined,
+    selectSessionModel: async () => {}, applyPermission: async () => {}, ensureCapabilities: async () => {},
+    renewMemory: () => {}, moveSchedules: async () => {}, deliver: async () => {},
+    teamFolder: () => '/tmp/new-dir', workDirOf: () => '/tmp/new-dir', isFolder: async () => true,
+    roomProgress: new Map(),
+    assembleLlm: async (options) => {
+      const chars = (options.messages ?? [])
+        .flatMap(m => (Array.isArray(m.content) ? m.content : []))
+        .reduce((sum, b) => sum + String(b?.text ?? '').length, 0)
+      calls.push({ chars, maxTokens: options.maxTokens })
+      if (calls.length === 1) {
+        return {
+          finish: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: "This model's maximum context length is 16384 tokens." } },
+          blocks: () => [],
+          usage: undefined,
+        }
+      }
+      return {
+        finish: { kind: 'stop' },
+        blocks: () => [{ type: 'text', text: VALID_NOTE }],
+        usage: { inputTokens: Math.ceil(chars / 3.5), outputTokens: 200 },
+      }
+    },
+  }
+  installParts(rt)
+
+  // Trigger a folder-move switch, which runs writeNote -> noteThrough -> noteAttempts.
+  await rt.followFolder({ botId: 'b1' })
+  const deadline = Date.now() + 5_000
+  while (calls.length < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
+
+  assert.equal(calls.length, 2, 'handoff note must retry with compacted input after overflow')
+  assert.equal(rt.contextRuntime.learnedCeilingOf('gw', 'small-16k'), 16_384)
+  // Attempt 1 planned against 128k fallback; attempt 2 MUST re-resolve notePlan against 16,384!
+  assert.ok(calls[1].maxTokens <= Math.floor(16_384 * 0.25), `retry maxTokens (${calls[1].maxTokens}) must be capped to 25% of learned 16,384 window (4,096), not 128k`)
+  const retryEstTotal = Math.ceil(calls[1].chars / 3.5) + calls[1].maxTokens
+  assert.ok(
+    retryEstTotal <= 16_384,
+    `retry input+output (${retryEstTotal} tokens) must fit newly learned 16,384 ceiling instead of stale 128k plan`,
+  )
+})
+
+test('local CLI overflow never learns a DSH-log heuristic ceiling and keeps cli-reported windows authoritative', async () => {
+  const localContexts = new Map([
+    ['s-cli-1', { used: 198_000, size: 200_000, compactions: 0 }],
+    ['s-cli-2', { used: 10_000, size: 200_000, compactions: 0 }],
+    ['s-cli-unreported', { used: 10_000, size: undefined, compactions: 0 }],
+  ])
+  const ctx = fakeContext({
+    services: {
+      tokenMeter: {
+        // DSH persistent log only records 30k tokens while CLI holds 198k in native tool context.
+        measure: () => ({ totalTokens: 30_000 }),
+      },
+    },
+  })
+  ctx.sessions = { flush: async () => {} }
+  ctx.workspaceRegistry = { archiveSession: async () => {} }
+  ctx.llm = {
+    resolveModelInfo: async () => ({ context: { contextWindow: 200_000 }, defaultMaxTokens: 0 }),
+  }
+
+  const route = { provider: 'codex', model: 'gpt-5' }
+  const bot = { id: 'b1', name: 'Coder', sessionId: 's-cli-1', model: 'codex/gpt-5', segments: [] }
+  const session1 = {
+    id: 's-cli-1',
+    header: { cwd: '/tmp/team' },
+    requestHeader: () => ({ config: route }),
+    deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'big task' }], source: { kind: 'user' } }],
+    toolHistory: () => [],
+  }
+  const session2 = {
+    id: 's-cli-2',
+    header: { cwd: '/tmp/team' },
+    requestHeader: () => ({ config: route }),
+    deriveMessages: () => [],
+    toolHistory: () => [],
+  }
+  const sessionUnreported = {
+    id: 's-cli-unreported',
+    header: { cwd: '/tmp/team' },
+    requestHeader: () => ({ config: route }),
+    deriveMessages: () => [],
+    toolHistory: () => [],
+  }
+  const agent1 = {
+    id: 's-cli-1', session: session1, status: 'running',
+    whenIdle: async () => {},
+    runMaintenance: async job => job(AbortSignal.timeout(5_000)),
+    inbox: { nextStep: [], nextTurn: [] },
+    followup: () => {},
+    send: async () => {},
+  }
+  const agent2 = {
+    id: 's-cli-2', session: session2, status: 'idle',
+    whenIdle: async () => {},
+    runMaintenance: async job => job(AbortSignal.timeout(5_000)),
+    inbox: { nextStep: [], nextTurn: [] },
+    followup: () => {},
+    send: async () => {},
+  }
+  const live = new Map()
+  const rt = {
+    ctx, home: '/unused', config: {},
+    state: { bots: { b1: bot }, rooms: {}, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
+    warn: () => {}, load: async () => {}, save: async () => {}, readOnly: () => undefined,
+    botOf: id => rt.state.bots[id], roomOf: () => undefined, selfOf: () => 'b1',
+    chatOf: () => bot.sessionId, sessionOfRoom: () => undefined,
+    isBotSession: id => ['s-cli-1', 's-cli-2'].includes(id),
+    isLocalAgentRef: ref => String(ref ?? '').startsWith('codex/'),
+    isLocalAgentRoute: provider => provider === 'codex',
+    localAgentContext: sid => localContexts.get(sid),
+    chatOwners: new Map([['s-cli-1', 'b1']]), groupOwners: new Map(), pastOwners: new Map(), roomOwners: new Map(),
+    live, liveOf: id => (live.has(id) ? live.get(id) : (live.set(id, { joined: [] }), live.get(id))),
+    teamTools: [], groupSessionsOf: () => [], unreadOf: () => [],
+    eventsBackwards: async function* (_sid, _sig, _pages, scan) {
+      yield { type: 'user/message', seq: 1, time: 1, data: { content: [{ type: 'text', text: 'big task' }], source: { kind: 'user' } } }
+      if (scan) scan.complete = true
+    },
+    resolveAgent: async id => (id === 's-cli-2' ? agent2 : agent1),
+    createSession: async () => 's-cli-2',
+    desiredModel: async () => 'codex/gpt-5',
+    desiredEffort: async () => undefined,
+    selectSessionModel: async () => {}, applyPermission: async () => {}, ensureCapabilities: async () => {},
+    renewMemory: () => {}, moveSchedules: async () => {}, deliver: async () => {},
+    teamFolder: () => '/tmp/team', workDirOf: () => '/tmp/team', isFolder: async () => true,
+    roomProgress: new Map(),
+  }
+  installParts(rt)
+
+  // 1) Numberless overflow on local CLI session with 30k DSH log tokens must NOT learn a 27k route ceiling.
+  const reqErrListeners = ctx.listeners.get('agent/request-error') ?? []
+  const payload = {
+    agent: agent1,
+    failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'prompt is too long' },
+  }
+  const dispatch = i => (i < reqErrListeners.length ? reqErrListeners[i](payload, () => dispatch(i + 1)) : Promise.resolve(undefined))
+  await dispatch(0)
+
+  assert.equal(rt.contextRuntime.learnedCeilingOf('codex', 'gpt-5'), undefined, 'local CLI numberless overflow must never learn from DSH log tokens')
+  const win2 = await rt.contextRuntime.resolveWindow(session2)
+  assert.equal(win2.window, 200_000)
+  assert.equal(win2.source, 'cli-reported')
+
+  // 2) Even if an explicit token limit is learned on the local CLI route, a session's authoritative
+  // `cli-reported` window stays intact, while an unreported session can still use the explicit limit.
+  assert.equal(
+    rt.contextRuntime.learnWindowCeiling(route, {
+      code: 'CONTEXT_WINDOW_EXCEEDED',
+      message: 'maximum context length is 128000 tokens',
+    }),
+    128_000,
+  )
+  const reportedWin = await rt.contextRuntime.resolveWindow(session2)
+  assert.equal(reportedWin.window, 200_000, 'cli-reported window remains authoritative over route-wide learned ceiling')
+  assert.equal(reportedWin.source, 'cli-reported')
+  const unreportedWin = await rt.contextRuntime.resolveWindow(sessionUnreported)
+  assert.equal(unreportedWin.window, 128_000, 'unreported local CLI session still benefits from explicit learned limit')
+  assert.equal(unreportedWin.source, 'learned')
 })

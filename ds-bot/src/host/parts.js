@@ -1355,9 +1355,12 @@ export function install(rt) {
   // retry or tool-stripped retry does it step down reasoning via notePlan.
   async function noteThrough(session, header, messages, route, base, signal) {
     let plan
-    const planned = async () => (plan ??= await notePlan(route))
+    const planned = async (refresh = false) => {
+      if (refresh || plan === undefined) plan = await notePlan(route)
+      return plan
+    }
     return noteAttempts(session, route, base, async (prompt, _attempt, { withoutTools = false, lowerEffort = false, compactInput = false } = {}) => {
-      const { effort, limit, window } = await planned()
+      const { effort, limit, window } = await planned(compactInput)
       const windowCap = Number.isInteger(window) && window > 0 ? Math.max(512, Math.floor(window * 0.25)) : NOTE_RETRY_MAX_TOKENS
       const retryBudget = Math.min(NOTE_RETRY_MAX_TOKENS, limit, windowCap)
       const dropTools = withoutTools || compactInput
@@ -1459,6 +1462,7 @@ export function install(rt) {
             message: error?.message ?? error?.failure?.message,
             lastInputTokens: !compactInput ? tokensOf(session) : undefined,
             currentHard: currentLines?.hard,
+            currentWindowSource: currentLines?.source,
             routeEpoch,
           })
         }
@@ -1845,6 +1849,7 @@ export function install(rt) {
             message: failure?.message ?? failure?.failure?.message,
             lastInputTokens: !compacted ? tokensOf(session) : undefined,
             currentHard: currentLines?.hard,
+            currentWindowSource: currentLines?.source,
             routeEpoch,
           })
         }
@@ -1963,7 +1968,7 @@ export function install(rt) {
         }
         if (typeof existingDb.listWaits === 'function') {
           for (const work of works) {
-            const openRequired = existingDb.listWaits({ workId: work.workId, status: 'open', limit: 20 })
+            const openRequired = existingDb.listWaits({ workId: work.workId, status: 'open', limit: null })
               .filter(wait => wait && wait.required !== false)
             if (openRequired.length > 0) {
               if (!reasons.includes('waiting-work')) reasons.push('waiting-work')
@@ -2507,9 +2512,18 @@ export function install(rt) {
   // Parts whose mid-turn condensation succeeded below hard but stayed at or above check;
   // checkContext ignores the C/4 growth gate once when the turn finishes.
   const midTurnCondensed = new Set()
+  // Parts whose below-hard idle switch was deferred while live activity (jobs, approvals,
+  // subagents, required waits) was active; checkContext/checkLocal bypasses the C/4 growth
+  // gate once that live activity clears (or hard is crossed).
+  const deferredSwitch = new Set()
   // Parts whose idle checkContext deferred tool-result pruning to the next open turn's
-  // agent/pre-step (avoiding closed-turn JSONL corruption while still reclaiming at check).
-  const deferredPrune = new Set()
+  // agent/pre-step (avoiding closed-turn JSONL corruption while still reclaiming at check);
+  // persisted in state.contextParts so the flag survives host restarts.
+  const deferredPrune = {
+    has: sessionId => contextRuntime.deferredPruneOf(sessionId),
+    add: sessionId => contextRuntime.setDeferredPrune(sessionId, true),
+    delete: sessionId => contextRuntime.setDeferredPrune(sessionId, false),
+  }
   // Parts the steward is deciding about at the end of a turn.
   const checking = new Set()
   // Per part on a local agent CLI: the compactions already looked at (persisted in
@@ -4052,6 +4066,9 @@ export function install(rt) {
             else lowerPartBase(agent.id, afterDeferred)
           }
         }
+        // If deferred pruning still leaves the part at/above check, ensure turn-end
+        // checkContext runs instead of being blocked by the C/4 growth gate.
+        if (tokens >= lines.check) midTurnCondensed.add(agent.id)
       }
     }
     const effectiveRatio = typeof config.checkRatio === 'number' && config.checkRatio > 0 && config.checkRatio < 1 ? config.checkRatio : DEFAULT_CHECK_RATIO
@@ -4311,13 +4328,15 @@ export function install(rt) {
         const captured = inFlightRouteEpoch.get(agent.id)
         const routeEpoch = captured?.key === `${route.provider}/${route.model}` ? captured.epoch : undefined
         const currentLines = await contextLines(agent.session).catch(() => undefined)
+        const isLocal = localPart(agent.session)
         contextRuntime.learnWindowCeiling?.(route, {
           error: payload.failure,
           code: payload.failure?.code,
           status: payload.failure?.status ?? payload.failure?.statusCode,
           message: payload.failure?.message,
-          lastInputTokens: tokensOf(agent.session),
+          lastInputTokens: isLocal ? undefined : tokensOf(agent.session),
           currentHard: currentLines?.hard,
+          currentWindowSource: currentLines?.source,
           routeEpoch,
         })
       }
@@ -4365,15 +4384,22 @@ export function install(rt) {
       }
       return { blocked: false, effectiveHard }
     }
-    if (evaluateGuard().blocked) return false
+    if (evaluateGuard().blocked) {
+      deferredSwitch.add(agent.id)
+      return false
+    }
     if (!await canMakeRoom(agent)) {
       if (recordRoomFailure) recordNoRoom(agent, tokens)
       return false
     }
     if (switches.has(agent.id) || !isAgentIdle(agent)) return false
     const afterRoom = evaluateGuard()
-    if (afterRoom.blocked) return false
+    if (afterRoom.blocked) {
+      deferredSwitch.add(agent.id)
+      return false
+    }
     roomRetry.delete(agent.id)
+    deferredSwitch.delete(agent.id)
     return startSwitch(agent, { hard: afterRoom.effectiveHard, ...(overflow ? { overflow: true } : {}), idle: true }) !== false
   }
 
@@ -4405,10 +4431,12 @@ export function install(rt) {
       if (tokens !== undefined && lines !== undefined && tokens < lines.check) {
         midTurnCondensed.delete(agent.id)
         deferredPrune.delete(agent.id)
+        deferredSwitch.delete(agent.id)
       }
       return
     }
-    const forceRecheck = midTurnCondensed.has(agent.id)
+    const retryDeferredSwitch = deferredSwitch.has(agent.id) && (tokens >= lines.hard || !activeWorkSignals(agent).hasLiveActivity)
+    const forceRecheck = midTurnCondensed.has(agent.id) || retryDeferredSwitch
     if (!forceRecheck && !grown(agent.id, tokens, lines)) return
     const hard = tokens >= lines.hard
     if (!hard && Date.now() < (noteFailures.get(agent.id)?.until ?? 0)) return
@@ -4437,6 +4465,7 @@ export function install(rt) {
       if (!await tryMaintenanceIdle(agent)) return
       if (!isAgentIdle(agent)) return
       midTurnCondensed.delete(agent.id)
+      deferredSwitch.delete(agent.id)
       if (engineOf(agent) === undefined && !await canMakeRoom(agent)) {
         recordNoRoom(agent, tokens)
         return
@@ -4465,6 +4494,7 @@ export function install(rt) {
     if (context === undefined || lines === undefined) return
     const tokens = context.used
     lowerPartBase(agent.id, tokens)
+    if (tokens !== undefined && tokens < lines.check) deferredSwitch.delete(agent.id)
     const condensed = context.compactions > (cliCompactions.get(agent.id) ?? 0)
     cliCompactions.set(agent.id, context.compactions)
     // Condensed past the check line and still there: a checkpoint that did not make
@@ -4483,13 +4513,15 @@ export function install(rt) {
       }
       condensedUnmeasured.delete(agent.id)
     }
-    const past = tokens !== undefined && tokens >= lines.check && grown(agent.id, tokens, lines)
+    const retryDeferredSwitch = deferredSwitch.has(agent.id) && tokens !== undefined && (tokens >= lines.hard || !activeWorkSignals(agent).hasLiveActivity)
+    const past = tokens !== undefined && tokens >= lines.check && (retryDeferredSwitch || grown(agent.id, tokens, lines))
     if (!past && !condensed) return
     const hard = tokens !== undefined && tokens >= lines.hard
     if (!hard && Date.now() < (noteFailures.get(agent.id)?.until ?? 0)) return
     if (!hard && Date.now() < (roomRetry.get(agent.id)?.until ?? 0)) return
     checking.add(agent.id)
     try {
+      deferredSwitch.delete(agent.id)
       if (await decide(agent, { midTurn: false }) === 'compact') {
         // The CLI has just condensed: there is nothing more to do until it grows.
         if (!past) {
@@ -5487,6 +5519,7 @@ export function install(rt) {
     noteFailures.delete(sessionId)
     roomRetry.delete(sessionId)
     midTurnCondensed.delete(sessionId)
+    deferredSwitch.delete(sessionId)
     deferredPrune.delete(sessionId)
     folderRetry.delete(sessionId)
     engineRetry.delete(sessionId)

@@ -574,3 +574,136 @@ test('applyHandoffBudget accounts for resident memory snapshot bytes (reported o
   assert.equal(viaDerived.includes('OLDER_HISTORY_'), false, 'derived ds-bot-own-memory snapshot must reduce availableBytes')
   assert.ok(viaDerived.includes('LATEST_MUST_STAY'), 'latest message stays verbatim')
 })
+
+test('deferred idle switch after non-empty checkpoint above check line survives >20 non-required waits and recovers without waiting for C/4 growth', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-active-defer-'))
+  const db = openCoordinationDb({ path: join(dir, 'coordination.sqlite') })
+  t.after(() => {
+    db.close()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  db.ensureForegroundWork({ botId: 'b1', sessionId: 's1' })
+  // Create 25 open non-required waits BEFORE the 1 open required wait to prove listWaits does not truncate at 20.
+  for (let i = 0; i < 25; i += 1) {
+    db.addWait({
+      workId: 'fg:b1',
+      kind: 'call',
+      targetId: `opt:${i}`,
+      required: false,
+    })
+  }
+  const { wait: requiredWait } = db.addWait({
+    workId: 'fg:b1',
+    kind: 'call',
+    targetId: 'req:26',
+    required: true,
+  })
+
+  let currentTokens = 38_000
+  let stewardCalls = 0
+  let condenseCalls = 0
+  let switchesStarted = 0
+  const ctx = fakeContext({
+    services: {
+      tokenMeter: { measure: () => ({ totalTokens: currentTokens }) },
+      compaction: {
+        compactIfNeeded: async () => null,
+        // Real non-empty checkpoint commits and shrinks 38k -> 34k (still >= check 32.2k, sets partBase = 34k).
+        compactNow: async () => {
+          condenseCalls += 1
+          currentTokens = 34_000
+          return { summary: 'checkpoint' }
+        },
+        compactRegion: async () => null,
+        summarize: async () => ({ summary: [] }),
+      },
+    },
+  })
+  ctx.sessions = { flush: async () => {} }
+  ctx.workspaceRegistry = { archiveSession: async () => {} }
+  const VALID_NOTE = ['Goals', 'Constraints and preferences', 'Progress', 'Decisions', 'Facts to keep', 'Open threads', 'Next step', 'Where to look']
+    .map(name => `## ${name}\n- ok`)
+    .join('\n\n')
+  ctx.llm = {
+    resolveModelInfo: async () => ({ context: { contextWindow: 50_000 }, defaultMaxTokens: 4_000 }),
+    stream: (req) => {
+      const isSteward = req?.system?.includes('context steward') === true
+      if (isSteward) stewardCalls += 1
+      const text = isSteward ? JSON.stringify({ action: 'switch', reason: 'done' }) : VALID_NOTE
+      return (async function* () {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+
+  const bot = { id: 'b1', name: 'Chief', sessionId: 's1', model: 'mock/m', segments: [] }
+  const session = {
+    id: 's1', seq: 2, header: { cwd: '/tmp/team' },
+    requestHeader: () => ({ config: { provider: 'mock', model: 'm' } }),
+    deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'run task' }], source: { kind: 'user' } }],
+    toolHistory: () => [],
+  }
+  const agent = {
+    id: 's1', status: 'idle', session,
+    whenIdle: async () => {},
+    runMaintenance: async fn => fn(AbortSignal.timeout(5_000)),
+    inbox: { nextStep: [], nextTurn: [] },
+    followup: () => {},
+    send: async () => {},
+  }
+  const rt = {
+    ctx, home: '/unused', config: { checkRatio: 0.7 }, // usable=46k, check=32.2k, hard=43.7k, C/4=8.05k
+    state: { bots: { b1: bot }, rooms: {}, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
+    warn: () => {}, load: async () => {}, save: async () => {}, readOnly: () => undefined,
+    tagUsage: messages => messages,
+    botOf: id => rt.state.bots[id], roomOf: () => undefined, selfOf: () => 'b1',
+    chatOf: () => bot.sessionId, sessionOfRoom: () => undefined,
+    isBotSession: id => id === 's1' || id === 's2', isLocalAgentRef: () => false, isLocalAgentRoute: () => false,
+    chatOwners: new Map([['s1', 'b1']]), groupOwners: new Map(), pastOwners: new Map(), roomOwners: new Map(),
+    live: new Map(), liveOf: () => ({}), teamTools: [], groupSessionsOf: () => [], unreadOf: () => [],
+    existingCoordDb: () => db,
+    eventsBackwards: async function* (_sid, _sig, _pages, scan) {
+      yield { type: 'user/message', seq: 1, time: 1, data: { content: [{ type: 'text', text: 'run task' }], source: { kind: 'user' } } }
+      if (scan) scan.complete = true
+    },
+    resolveAgent: async () => agent,
+    createSession: async () => { switchesStarted += 1; return 's2' },
+    desiredModel: async () => 'mock/m', desiredEffort: async () => undefined,
+    selectSessionModel: async () => {}, applyPermission: async () => {}, ensureCapabilities: async () => {},
+    renewMemory: () => {}, moveSchedules: async () => {}, deliver: async () => {},
+    teamFolder: () => '/tmp/team', workDirOf: () => '/tmp/team', isFolder: async () => true,
+    roomProgress: new Map(),
+  }
+  installParts(rt)
+  for (const listener of ctx.listeners.get('agent/created') ?? []) listener({ agent })
+  const triggerIdle = async () => {
+    for (const listener of ctx.listeners.get('agent/status') ?? []) listener({ agent, status: 'idle' })
+    await new Promise(resolve => setTimeout(resolve, 60))
+  }
+
+  // 1) Idle at 38k with 25 optional + 1 required wait: short-circuits steward, commits checkpoint (38k -> 34k),
+  // sets partBase = 34k, and defers the below-hard switch because wait #26 is required.
+  await triggerIdle()
+  assert.equal(stewardCalls, 0, 'required wait #26 beyond 20 optional waits must still short-circuit steward')
+  assert.equal(condenseCalls, 1, 'checkpoint ran once')
+  assert.equal(switchesStarted, 0, 'below-hard switch must be deferred while required wait is open')
+  assert.equal(rt.contextRuntime.partBaseOf('s1'), 34_000, 'partBase moved up to post-checkpoint 34k')
+
+  // 2) Another idle while the required wait is STILL open at 34.5k: must not waste another compactNow pass.
+  currentTokens = 34_500
+  await triggerIdle()
+  assert.equal(condenseCalls, 1, 'must not burn another compactNow while wait is still active')
+  assert.equal(switchesStarted, 0)
+
+  // 3) Resolve the required wait and finish a tiny turn (+1k to 35k, well below C/4 = 8.05k):
+  // deferredSwitch must bypass the C/4 growth gate and switch immediately!
+  db.resolveWait({ waitId: requiredWait.waitId, outcome: 'done' })
+  currentTokens = 35_000
+  await triggerIdle()
+  assert.equal(stewardCalls, 1, 'steward runs once live activity clears without waiting for C/4 growth')
+  assert.equal(switchesStarted, 1, 'deferred idle switch proceeds immediately after wait resolves')
+})

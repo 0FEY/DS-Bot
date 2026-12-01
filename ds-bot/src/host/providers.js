@@ -698,8 +698,28 @@ export function install(rt) {
       ? (Array.isArray(base.models) ? base.models : schemaDefault(section, ['models']) ?? [])
       : (Array.isArray(base.models) ? base.models : [])
     const number = (value, fallback) => (typeof value === 'number' && value > 0 ? value : fallback)
-    const explicitDefaultWindow = number(user.defaultContextWindow, number(base.defaultContextWindow, undefined))
-    const explicitDefaultMaxTokens = number(user.defaultMaxTokens, number(base.defaultMaxTokens, undefined))
+    const rawInheritedPiAi = family === 'pi-ai' ? (() => {
+      try {
+        const rows = ctx.get?.('configEditor')?.configuration?.()
+        const row = Array.isArray(rows) ? rows.find(item => item?.entry?.options?.id === PI_AI) : undefined
+        return row?.inherited && typeof row.inherited === 'object' ? row.inherited : undefined
+      } catch {
+        return undefined
+      }
+    })() : undefined
+    const rawBasePiAi = rawInheritedPiAi?.providers?.[entry.provider]
+    const baseDefaultWindow = family === 'pi-ai'
+      ? (rawInheritedPiAi !== undefined
+          ? (rawBasePiAi?.defaultContextWindow !== undefined ? number(base.defaultContextWindow, undefined) : undefined)
+          : (base.defaultContextWindow !== 1_000_000 ? number(base.defaultContextWindow, undefined) : undefined))
+      : number(base.defaultContextWindow, undefined)
+    const baseDefaultMaxTokens = family === 'pi-ai'
+      ? (rawInheritedPiAi !== undefined
+          ? (rawBasePiAi?.defaultMaxTokens !== undefined ? number(base.defaultMaxTokens, undefined) : undefined)
+          : (base.defaultMaxTokens !== 128_000 ? number(base.defaultMaxTokens, undefined) : undefined))
+      : number(base.defaultMaxTokens, undefined)
+    const explicitDefaultWindow = number(user.defaultContextWindow, baseDefaultWindow)
+    const explicitDefaultMaxTokens = number(user.defaultMaxTokens, baseDefaultMaxTokens)
     const defaults = family === 'deepseek'
       ? {
           contextWindow: explicitDefaultWindow ?? number(profile?.defaultContextWindow, DEEPSEEK_DEFAULTS.contextWindow),

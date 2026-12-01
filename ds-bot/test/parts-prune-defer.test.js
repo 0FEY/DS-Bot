@@ -335,3 +335,133 @@ test('measureOf fallback counts text, reasoning, serialized tool-call args, and 
   })
   assert.ok(absentTokens - textOnlyTokens >= 7_000, 'images, reasoning, and tool-call args must add >= 7,000 tokens over text alone')
 })
+
+test('deferredPrune persists in state.contextParts across host restart and bypasses C/4 gate if post-prune tokens stay >= check', async () => {
+  const sharedState = {
+    bots: { b1: { id: 'b1', name: 'Bot', sessionId: 's1', segments: [] } },
+    rooms: {}, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {},
+  }
+  let currentTokens = 40_000
+  let stewardCalls = 0
+  let switchesStarted = 0
+
+  let prunable = true
+  const makeHost = ({ pruneDropTo }) => {
+    let pruneCalls = 0
+    const ctx = fakeContext({
+      services: {
+        compaction: {
+          compactIfNeeded: async () => null,
+          compactNow: async () => null,
+          compactRegion: async () => null,
+          summarize: async () => ({ summary: [] }),
+        },
+        toolResultPruner: {
+          pruneContent: () => (prunable && pruneDropTo !== undefined ? [{ type: 'text', text: '[pruned]' }] : null),
+          pruneSession: () => {
+            pruneCalls += 1
+            if (pruneDropTo !== undefined) currentTokens = pruneDropTo
+            return { pruned: [{ originalSeq: 1 }], charsRemoved: 20_000 }
+          },
+        },
+        tokenMeter: {
+          measure: () => ({ totalTokens: currentTokens }),
+          estimateMessage: msg => Math.ceil((msg.content ?? []).map(b => b.text ?? '').join('').length / 4),
+        },
+      },
+    })
+    ctx.sessions = { flush: async () => {} }
+    ctx.workspaceRegistry = { archiveSession: async () => {} }
+    const VALID_NOTE = ['Goals', 'Constraints and preferences', 'Progress', 'Decisions', 'Facts to keep', 'Open threads', 'Next step', 'Where to look']
+      .map(name => `## ${name}\n- ok`)
+      .join('\n\n')
+    ctx.llm = {
+      resolveModelInfo: async () => ({ context: { contextWindow: 50_000 }, defaultMaxTokens: 4_000 }),
+      stream: (req) => {
+        const isSteward = req?.system?.includes('context steward') === true
+        if (isSteward) stewardCalls += 1
+        const text = isSteward ? JSON.stringify({ action: 'switch', reason: 'done' }) : VALID_NOTE
+        return (async function* () {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    }
+    const toolEvent = { seq: 1, type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text: 'X'.repeat(120_000) }] } } }
+    const session = {
+      id: 's1',
+      seq: 2,
+      header: { cwd: '/tmp' },
+      surface: { nodes: [1] },
+      eventAt: seq => (seq === 1 ? toolEvent : undefined),
+      append: (type) => {
+        if (type === 'tool/result') {
+          pruneCalls += 1
+          if (pruneDropTo !== undefined) currentTokens = pruneDropTo
+        }
+        return { seq: 3 }
+      },
+      requestHeader: () => ({ config: { provider: 'mock', model: 'm' } }),
+      deriveMessages: () => [{ role: 'tool', content: [{ type: 'text', text: 'X'.repeat(120_000) }] }],
+      toolHistory: () => [],
+    }
+    const agent = {
+      id: 's1', status: 'idle', session,
+      whenIdle: async () => {},
+      runMaintenance: async fn => fn(AbortSignal.timeout(5_000)),
+      inbox: { nextStep: [], nextTurn: [] },
+      followup: () => {},
+      send: async () => {},
+    }
+    const rt = {
+      ctx, home: '/unused', config: {},
+      state: sharedState,
+      warn: () => {}, load: async () => {}, save: async () => {}, readOnly: () => undefined,
+      tagUsage: messages => messages,
+      botOf: id => rt.state.bots[id], roomOf: () => undefined, selfOf: () => 'b1', chatOf: () => 's1',
+      sessionOfRoom: () => undefined, isBotSession: id => id === 's1' || id === 's2', isLocalAgentRoute: () => false,
+      chatOwners: new Map([['s1', 'b1']]), groupOwners: new Map(), pastOwners: new Map(), roomOwners: new Map(),
+      live: new Map(), liveOf: () => ({}), teamTools: [], groupSessionsOf: () => [], unreadOf: () => [],
+      eventsBackwards: async function* (_sid, _sig, _pages, scan) {
+        yield { type: 'user/message', seq: 1, time: 1, data: { content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } } }
+        if (scan) scan.complete = true
+      },
+      resolveAgent: async () => agent,
+      createSession: async () => { switchesStarted += 1; return 's2' },
+      desiredModel: async () => 'mock/m', desiredEffort: async () => undefined,
+      selectSessionModel: async () => {}, applyPermission: async () => {}, ensureCapabilities: async () => {},
+      renewMemory: () => {}, moveSchedules: async () => {}, deliver: async () => {},
+      workDirOf: () => '/tmp', teamFolder: () => '/tmp', isFolder: async () => true,
+      roomProgress: new Map(),
+    }
+    installParts(rt)
+    for (const listener of ctx.listeners.get('agent/created') ?? []) listener({ agent })
+    return { ctx, rt, agent, pruneCalls: () => pruneCalls }
+  }
+
+  // 1) Host 1: idle checkContext at 40k (usable=46k, check=36.8k, hard=43.7k) defers pruning and persists flag in state.contextParts.
+  const host1 = makeHost({ pruneDropTo: 38_000 })
+  for (const listener of host1.ctx.listeners.get('agent/status') ?? []) listener({ agent: host1.agent, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(sharedState.contextParts?.s1?.deferredPrune, true, 'deferredPrune must persist in state.contextParts')
+
+  // 2) Host 2 (simulated restart with same sharedState): set partBase = 38k (so C/4 gate would block small growth).
+  // Deferred pruning runs at pre-step, drops 40k -> 38k (still >= check 36.8k), clears deferredPrune, and sets midTurnCondensed.
+  const host2 = makeHost({ pruneDropTo: 38_000 })
+  host2.rt.contextRuntime.setPartBase('s1', 38_000)
+  const preStep = host2.ctx.listeners.get('agent/pre-step').at(-1)
+  await preStep({ agent: host2.agent, step: 1, messages: [], signal: AbortSignal.timeout(5_000) }, async () => ({ kind: 'enter', messages: [] }))
+  assert.equal(host2.pruneCalls(), 1, 'persisted deferredPrune must survive host restart and fire at next open pre-step')
+  assert.equal(sharedState.contextParts?.s1?.deferredPrune, undefined, 'deferredPrune clears once executed')
+
+  // 3) Turn ends at 38.5k (only +500 tokens above partBase 38k, far below C/4 = 9.2k) and no more prunable savings:
+  // midTurnCondensed set during pre-step must bypass C/4 so turn-end checkContext switches cleanly!
+  currentTokens = 38_500
+  prunable = false
+  for (const listener of host2.ctx.listeners.get('agent/status') ?? []) listener({ agent: host2.agent, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(stewardCalls, 1, 'turn-end checkContext must not be blocked by C/4 when deferredPrune stayed >= check')
+  assert.equal(switchesStarted, 1, 'steward switch must proceed at turn end')
+})

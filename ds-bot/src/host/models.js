@@ -387,7 +387,11 @@ export function install(rt) {
   ctx.on?.('llm/adapters-updated', async () => {
     dropCatalog()
     rt.contextRuntime?.clearWindowCache?.()
-    rt.contextRuntime?.clearLearnedCeiling?.()
+    if (typeof rt.contextRuntime?.reconcileLearnedCeilings === 'function') {
+      rt.contextRuntime.reconcileLearnedCeilings({ adaptersUpdated: true })
+    } else {
+      rt.contextRuntime?.clearLearnedCeiling?.()
+    }
     syncedKey = undefined
     await forgetChangedRefusals()
     syncAfterAdapters()
@@ -408,7 +412,11 @@ export function install(rt) {
     dropCatalog()
     if (ns === undefined || ns === 'llm-pi-ai' || ns === 'llm-deepseek' || String(ns).startsWith('llm-')) {
       rt.contextRuntime?.clearWindowCache?.()
-      rt.contextRuntime?.clearLearnedCeiling?.()
+      if (typeof rt.contextRuntime?.reconcileLearnedCeilings === 'function') {
+        rt.contextRuntime.reconcileLearnedCeilings({ namespace: ns })
+      } else {
+        rt.contextRuntime?.clearLearnedCeiling?.()
+      }
     }
   })
 
