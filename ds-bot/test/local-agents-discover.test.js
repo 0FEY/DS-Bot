@@ -292,6 +292,8 @@ test('an agent CLI installed by npm starts on Windows', { skip: process.platform
 // `sleep 2` raced the lookup's own 5 s child timeout whenever the suite was busy
 // enough to delay the child past it.
 test('finding a CLI never waits on npm, and npm\'s global folder joins in the background', { skip: process.platform === 'win32' }, async (t) => {
+  // Its own copy: a scan made by another test would count as fresh here.
+  const { findExecutable, refreshSearchDirs } = await import('../src/host/local-agents/discover.js?npm-prefix')
   const root = mkdtempSync(join(tmpdir(), 'dsb-discover-'))
   const fakeBin = join(root, 'bin')
   const prefix = join(root, 'npm-global')
