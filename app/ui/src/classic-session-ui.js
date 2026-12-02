@@ -144,8 +144,8 @@ export function ClassicPromptTrace({ sessionId, data, active, panelProps }) {
         h('button', { type: 'button', onClick: () => setRefresh(n => n + 1) }, t('Retry')))
         : pending ? h('p', { role: 'status' }, t('Loading…'))
           : !selected ? h('p', null, t('No model steps recorded yet.'))
-            : !prompt ? h('p', null, t('This step’s prompt has not been recorded yet.'))
-              : h(RecordedPrompt, { prompt })))
+            : !prompt ? h('p', null, t('This step’s prompt has not been recorded yet.')) : null,
+      !error && selected && prompt ? h(RecordedPrompt, { key: stepKey(selected), prompt }) : null))
 }
 
 function RecordedPrompt({ prompt }) {

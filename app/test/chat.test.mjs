@@ -966,6 +966,17 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
 
   const view = mount({ sessionId: 'agent-s1', team })
   const calls = []
+  const setTimeout = sandbox.setTimeout
+  const clearTimeout = sandbox.clearTimeout
+  const cursorTimers = new Set()
+  sandbox.setTimeout = (callback, delay) => {
+    if (delay !== 300) return setTimeout(callback, delay)
+    cursorTimers.add(callback)
+    return callback
+  }
+  sandbox.clearTimeout = timer => { cursorTimers.delete(timer); clearTimeout(timer) }
+  let holdTraceReload = false
+  let finishTraceReload
   sandbox.__testCall = async (endpoint, payload) => {
     calls.push([endpoint, plain(payload)])
     if (endpoint === 'session-subagents') return { sessionId: 'agent-s1', descendants: [
@@ -975,8 +986,10 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     ] }
     if (endpoint === 'session-trace') {
       const step = { turn: 1, step: 1 }
-      return { sessionId: 'agent-s1', steps: [step], nextBeforeSeq: payload.beforeSeq ? null : 16, selected: step,
-        prompt: { omitted: { messages: 1 }, messages: [{ id: 'm1', role: 'user', content: [{ type: 'text', text: 'Recorded prompt text' }] }] } }
+      const result = { sessionId: 'agent-s1', steps: [step], nextBeforeSeq: payload.beforeSeq ? null : 16, selected: step,
+        prompt: { header: { model: 'mock' }, omitted: { messages: 1 }, messages: [{ id: 'm1', role: 'user', content: [{ type: 'text', text: 'Recorded prompt text' }] }] } }
+      if (holdTraceReload && payload.step) return new Promise(resolve => { finishTraceReload = () => resolve(result) })
+      return result
     }
     return defaultCall()
   }
@@ -1079,6 +1092,34 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     tree = view.render()
     assert.ok(all(tree, n => n.type === 'pre' && n.props.children[0] === 'Recorded prompt text').length)
     assert.ok(all(tree, n => n.type === 'p' && /omitted/.test(n.props.children[0])).length)
+
+    const tracePanel = () => all(tree, n => n.props?.className === 'dsb-classic-trace')[0]
+    all(tracePanel(), n => n.type === 'select')[0].props.onChange({ target: { value: '1:1' } })
+    view.render()
+    await tick()
+    tree = view.render()
+    holdTraceReload = true
+    sse.get('agent-s1').push('frame', {
+      type: 'snapshot', header: { id: 'agent-s1', cwd: '/tmp/project-alpha' },
+      records: [], cursor: 2, hasMore: false, activeAttempt: null,
+    })
+    await tick()
+    await tick()
+    view.render()
+    view.render()
+    for (const callback of cursorTimers) callback()
+    cursorTimers.clear()
+    view.render()
+    tree = view.render()
+    assert.equal(typeof finishTraceReload, 'function', 'a transcript update reloads the selected step')
+    assert.ok(all(tracePanel(), n => n.props.role === 'status' && n.props.children[0] === 'Loading…').length)
+    assert.ok(all(tracePanel(), n => n.type === 'summary' && n.props.children[0] === 'Request configuration').length,
+      'the recorded configuration stays mounted while refreshing the selected step')
+    holdTraceReload = false
+    finishTraceReload()
+    await tick()
+    tree = view.render()
+
     all(tree, n => n.type === 'button' && n.props.children[0] === 'Older steps')[0].props.onClick()
     view.render()
     await tick()
@@ -1096,6 +1137,8 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
   } finally {
     view.unmount()
     delete sandbox.ResizeObserver
+    sandbox.setTimeout = setTimeout
+    sandbox.clearTimeout = clearTimeout
     sandbox.__testCall = defaultCall
   }
 })
