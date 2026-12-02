@@ -376,7 +376,10 @@ export function install(rt) {
     secretStore: rt.secretStoreStatus(),
     capabilities: rt.capabilityLibraryView(),
     secretRequests: Object.fromEntries(Object.entries(state.secretRequests ?? {}).map(([botId, requests]) => [
-      botId, requests.map(request => request.answerPending === true ? { ...request, status: 'pending' } : request),
+      botId, requests.filter(request => request.roomId === undefined
+        || (request.status !== 'pending' && request.answerPending !== true)
+        || rt.isLocalAgentSession?.(rt.groupSecretSession(botId, request)) !== true)
+        .map(request => request.answerPending === true ? { ...request, status: 'pending' } : request),
     ])),
     connectorRequests: state.connectorRequests ?? {},
     mailRequests: state.mailRequests ?? {},

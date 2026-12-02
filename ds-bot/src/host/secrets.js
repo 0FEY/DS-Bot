@@ -785,7 +785,7 @@ export function install(rt) {
     const db = existingWritableCoordDb()
     const wait = groupAnswerWait(db, request)
     const work = wait === undefined ? undefined : db.getWork(wait.workId)
-    const sessionId = groupSecretSession(botId, request)
+    const sessionId = groupVaultSession(botId, request)
     if (request.answerPending !== true || sessionId === undefined
       || (wait !== undefined && (!work || TERMINAL_WORK_STATUSES.has(work.status)))) {
       throw new Error('The group work for this request is gone')
@@ -801,7 +801,7 @@ export function install(rt) {
       request.answerSessionId = sessionId
       await rt.save({ required: true })
       if (request.answerPending !== true) throw new Error('The group work for this request is gone')
-      if (groupSecretSession(botId, request) !== sessionId) throw new Error('The group part changed; retry answering the request')
+      if (groupVaultSession(botId, request) !== sessionId) throw new Error('The group part changed; retry answering the request')
       if (work) {
         const attempt = db.recordDirectDeliveryAttempt({ workId: work.workId, idempotencyKey: key, sessionId })
         if (TERMINAL_WORK_STATUSES.has(attempt.status)) throw new Error('The group work for this request is gone')
@@ -809,7 +809,7 @@ export function install(rt) {
       let enqueued = false
       await rt.deliver({
         toId: botId, role: 'secret', text, sessionId, roomId: request.roomId, work: work?.workId, idempotencyKey: key,
-        shouldEnqueue: () => (enqueued = request.answerPending === true && groupSecretSession(botId, request) === sessionId
+        shouldEnqueue: () => (enqueued = request.answerPending === true && groupVaultSession(botId, request) === sessionId
           && (!work || db.getWork(work.workId)?.activeDeliveryKey === key)),
       })
       if (!enqueued) throw new Error('The group work for this request changed; retry answering the request')
@@ -853,7 +853,7 @@ export function install(rt) {
       for (const [botId, requests] of Object.entries(state.secretRequests ?? {})) {
         for (const request of requests) {
           if (request.roomId === undefined || request.status === 'pending' || request.answerPending !== true || request.answerDelivered
-            || groupSecretSession(botId, request) === undefined) continue
+            || groupVaultSession(botId, request) === undefined) continue
           const wait = groupAnswerWait(db, request)
           if (wait?.resolution?.reason) continue
           if (wait) {
@@ -953,6 +953,11 @@ export function install(rt) {
       || rt.own(room.segments, botId)?.some(part => part.sessionId === request.sessionId)) return sessionId
   }
 
+  function groupVaultSession(botId, request) {
+    const sessionId = groupSecretSession(botId, request)
+    return sessionId !== undefined && rt.isLocalAgentSession?.(sessionId) !== true ? sessionId : undefined
+  }
+
   function settle(botId, request, status) {
     request.status = status
     request.settledAt = Date.now()
@@ -971,7 +976,7 @@ export function install(rt) {
 
   function actionableGroupSecretSession(botId, request) {
     if (request?.status !== 'pending' && request?.answerPending !== true) return undefined
-    const sessionId = groupSecretSession(botId, request)
+    const sessionId = groupVaultSession(botId, request)
     if (sessionId === undefined) return undefined
     const db = existingReadableCoordDb()
     const wait = groupAnswerWait(db, request)
@@ -1008,6 +1013,7 @@ export function install(rt) {
       for (const request of list) {
         if (request.status !== 'pending' || request.name !== name || request === except) continue
         if ((request.delivery ?? 'vault') !== 'vault') continue
+        if (request.roomId !== undefined && groupVaultSession(botId, request) === undefined) continue
         if (except?.roomId === undefined && canUse(secret, botId)) {
           settle(botId, request, 'saved')
           if (request.roomId !== undefined) request.answerPending = true
@@ -1665,11 +1671,14 @@ export function install(rt) {
       const id = exec.agent?.id
       const bot = rt.botOf(callerOf(exec))
       if (bot === undefined) return 'Only Bots on the team can use request_secret.'
+      const roomId = rt.groupOwners.get(id)?.roomId
+      if (roomId !== undefined && rt.isLocalAgentSession?.(id) === true) {
+        return 'Local agents cannot request vault keys from a group.'
+      }
       const name = normalizeName(args.name)
       if (!SECRET_NAME.test(name)) return 'Name the key with capitals, digits, and underscores, starting with a letter (for example GITHUB_TOKEN).'
       const delivery = args.delivery === undefined ? 'vault' : String(args.delivery)
       if (!DELIVERIES.has(delivery)) return 'Delivery must be vault, ref, or file.'
-      const roomId = rt.groupOwners.get(id)?.roomId
       if (roomId !== undefined && (delivery !== 'vault' || (typeof args.value === 'string' && args.value !== ''))) {
         return 'Group requests support vault cards only. Never put a secret value in the group.'
       }

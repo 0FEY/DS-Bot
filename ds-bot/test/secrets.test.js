@@ -803,6 +803,28 @@ for (const { endpoint, duplicate, fail } of [
   if (fail) assert.ok((await redactOutput(replacement)) !== replacement)
 })
 
+test('group local agents cannot open vault cards or answer existing ones', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const prior = { name: 'PRIOR_KEY', purpose: 'Private work' }
+  await bench.tool('request_secret', prior, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  rt.state.bots.b2.model = 'local-codex-cli/default'
+  assert.equal(rt.isLocalAgentSession('g-b2'), true)
+  const args = { name: 'MISSING_KEY', purpose: 'Private purpose' }
+  const result = await bench.tool('request_secret', args, 'g-b2')
+  assert.match(result.text, /Local agents cannot request vault keys from a group/)
+  assert.equal(result.concluded, false)
+  assert.equal(result.text.includes(args.name) || result.text.includes(args.purpose), false)
+  const view = await bench.view()
+  assert.equal(rt.state.secretRequests.b2.some(item => item.name === args.name), false)
+  assert.equal(view.secretRequests.b2.some(item => item.id === request.id), false)
+  assert.equal(view.inbox.items.some(item => item.ref === request.id), false)
+  assert.equal((await bench.call('secret-set', { requestId: request.id, name: prior.name, value: fresh(), scope: ['b2'] })).ok, false)
+  assert.deepEqual(bench.delivered, [])
+  assert.equal((await bench.tool('request_secret', args, 'b2')).concluded, true)
+})
+
 test('group shells that could background and local CLI sessions receive no vault environment', async (t) => {
   const bench = start()
   t.after(bench.stop)
