@@ -64474,7 +64474,10 @@ function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = fa
           setQuery(event.target.value);
           if (list.current) list.current.scrollTop = 0;
         },
-        onKeyDown: (event) => stepMenuFocus(menu.current, event, event.currentTarget)
+        onKeyDown: (event) => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") stepMenuFocus(menu.current, event, event.currentTarget);
+        }
       })) : null,
       (0, import_react64.createElement)(
         "div",

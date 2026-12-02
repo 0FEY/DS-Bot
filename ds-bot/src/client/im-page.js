@@ -135,7 +135,10 @@ function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = fa
           setQuery(event.target.value)
           if (list.current) list.current.scrollTop = 0
         },
-        onKeyDown: event => stepMenuFocus(menu.current, event, event.currentTarget),
+        onKeyDown: (event) => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return
+          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') stepMenuFocus(menu.current, event, event.currentTarget)
+        },
       })) : null,
       h('div', { ref: list, className: 'bt-model-scroll' },
         canUnbind ? h('button', { type: 'button', role: 'menuitemradio', 'aria-checked': !bot && !room, onClick: () => pick(null) }, h('span', { className: 'bt-menu-label' }, t('Not bound')), h(Tick, { on: !bot && !room })) : null,

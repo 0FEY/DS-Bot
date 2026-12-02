@@ -149,6 +149,53 @@ test('the IM target picker scrolls and searches without losing selection or keyb
     } finally { await page.close() }
   })
 
+  await t.test('search keeps Home, End and IME keys while arrows still navigate choices', async () => {
+    const page = await openSettings()
+    try {
+      await page.getByRole('button', { name: 'Talks to' }).click()
+      const menu = page.getByRole('menu', { name: 'Talks to' })
+      const search = menu.getByRole('searchbox')
+      await search.fill('Bot 0')
+      const keys = await search.evaluateHandle(input => {
+        const observed = []
+        input.addEventListener('keydown', event => observed.push(event))
+        return observed
+      })
+      for (const key of ['Home', 'End']) {
+        await search.press(key)
+        assert.equal(await search.evaluate(input => input === document.activeElement), true)
+      }
+      assert.deepEqual(await keys.evaluate(events => events.map(event => [event.key, event.defaultPrevented])), [
+        ['Home', false], ['End', false],
+      ])
+
+      // Cover both composition signals without requiring an installed OS input method.
+      for (const [isComposing, keyCode] of [[true, 0], [false, 229]]) {
+        for (const key of ['ArrowDown', 'ArrowUp']) {
+          const result = await search.evaluate((input, init) => {
+            const event = new KeyboardEvent('keydown', { key: init.key, isComposing: init.isComposing, bubbles: true, cancelable: true })
+            Object.defineProperty(event, 'keyCode', { value: init.keyCode })
+            input.dispatchEvent(event)
+            return [input === document.activeElement, event.defaultPrevented]
+          }, { key, isComposing, keyCode })
+          assert.deepEqual(result, [true, false])
+        }
+      }
+
+      await search.press('ArrowDown')
+      const first = menu.getByRole('menuitemradio', { name: 'Bot 01' })
+      const last = menu.getByRole('menuitemradio', { name: 'Bot 09' })
+      const focused = choice => choice.evaluate(button => button === document.activeElement)
+      assert.equal(await focused(first), true)
+      await first.press('End')
+      assert.equal(await focused(last), true)
+      await last.press('Home')
+      assert.equal(await focused(first), true)
+      await search.press('ArrowUp')
+      assert.equal(await focused(last), true)
+    } finally { await page.close() }
+  })
+
   await t.test('a single Bot stays selectable and an empty list has a status', async () => {
     for (const size of [1, 0]) {
       const page = await openSettings({ size })
