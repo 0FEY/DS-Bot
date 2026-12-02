@@ -9,7 +9,7 @@ import { RelayTransport, RpcClient, SecureTransport, deviceIdFor, generateKeyPai
 import { startRelayServer } from '../../link/server/server.ts'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 
-function createHarness(initialState, { onPrompt } = {}) {
+function createHarness(initialState, { onPrompt, onUpload } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-extapi-'))
   const workDir = join(home, 'work')
   const state = initialState ?? {
@@ -32,6 +32,7 @@ function createHarness(initialState, { onPrompt } = {}) {
   const sessions = new Map()
   const agents = new Map()
   const prompted = []
+  const uploads = new Map()
   let seqCounter = 10
 
   const ensureSession = (sid) => {
@@ -124,6 +125,17 @@ function createHarness(initialState, { onPrompt } = {}) {
     services: {
       attachments,
       agents,
+      fileUploads: {
+        async uploadStream({ sessionId, name, data }) {
+          const chunks = []
+          for await (const chunk of data) chunks.push(chunk)
+          const receiptId = `test-receipt-${uploads.size + 1}`
+          const file = { sessionId, name, bytes: Buffer.concat(chunks) }
+          await onUpload?.(file)
+          uploads.set(receiptId, file)
+          return { receiptId }
+        },
+      },
     },
   })
   ctx.workspaceRegistry = { get: () => undefined, list: () => [] }
@@ -137,8 +149,16 @@ function createHarness(initialState, { onPrompt } = {}) {
       const s = ensureSession(address.sessionId)
       return { records: s.events.map(event => ({ event })), hasMore: false }
     },
-    prompt: async ({ requestId, sessionId, content }) => {
-      prompted.push({ requestId, sessionId, content })
+    prompt: async ({ requestId, sessionId, content, mode }) => {
+      for (const block of content ?? []) {
+        if (block.type === 'file' && uploads.get(block.receiptId)?.sessionId !== sessionId) {
+          throw Object.assign(new Error('File was not uploaded for this session.'), {
+            status: 400, code: 'session/attachment-invalid', details: { reason: 'FILE_NOT_STAGED' },
+          })
+        }
+      }
+      prompted.push({ requestId, sessionId, content, mode })
+      if (mode === 'queue' && agents.get(sessionId)?.status === 'running') return
       const text = (content ?? []).filter(b => b.type === 'text').map(b => b.text).join('\n')
       emitSessionEvent(sessionId, { type: 'turn/start', seq: ++seqCounter, time: Date.now(), data: { turn: 1 } })
       emitSessionEvent(sessionId, {
@@ -176,7 +196,7 @@ function createHarness(initialState, { onPrompt } = {}) {
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   }
 
-  return { home, ctx, rt, prompted, emitSessionEvent, emitStream, triggerApproval, agents, ensureSession, stop }
+  return { home, ctx, rt, prompted, uploads, emitSessionEvent, emitStream, triggerApproval, agents, ensureSession, stop }
 }
 
 test('REST avatar mutations return validation errors as 400 and retain internal failures as 500', async t => {
@@ -363,6 +383,11 @@ test('full REST + SSE + Idempotency + Upload + Memory + Events + MCP + OpenAI co
     body: JSON.stringify({ text: 'Read attached', attachments: [{ uploadId: uploaded.uploadId }], wait: 5 }),
   })
   assert.equal(attachSend.status, 200)
+  const received = h.prompted.at(-1)
+  const file = received.content.find(block => block.type === 'file')
+  assert.deepEqual(h.uploads.get(file.receiptId), {
+    sessionId: received.sessionId, name: 'note.txt', bytes: Buffer.from('hello file'),
+  })
 
   // 5. External event ingest + deduplication + dryRun
   const evRes1 = await fetch(`${view.baseUrl}/v1/events`, {
@@ -503,6 +528,212 @@ test('full REST + SSE + Idempotency + Upload + Memory + Events + MCP + OpenAI co
     body: JSON.stringify({ name: 'SecretBot', private: true }),
   })
   assert.equal(privCreate.status, 400)
+})
+
+test('API chat attachments queue on the current part after switching Sessions', async (t) => {
+  const h = createHarness()
+  t.after(h.stop)
+  await h.rt.load()
+  const original = h.rt.chatOf('b1')
+  assert.equal(original, 'b1')
+  h.ensureSession(original)
+  const old = h.agents.get(original)
+  old.inbox = { nextStep: [], nextTurn: [] }
+  old.whenIdle = async () => {}
+  old.runMaintenance = async job => job(AbortSignal.timeout(5000))
+  const replacement = 'b1-after-context-overflow'
+  const created = []
+  Object.assign(h.ctx.workspaceRegistry, {
+    resolveByPath: async () => undefined,
+    create: async path => ({ id: 'team', path }),
+    archiveSession: async () => {},
+  })
+  h.ctx.sessionTitle = { rename: async () => {} }
+  h.ctx.sessionController.create = async () => {
+    created.push(replacement)
+    h.ensureSession(replacement)
+    const fresh = h.agents.get(replacement)
+    fresh.inbox = { nextStep: [], nextTurn: [] }
+    fresh.followup = message => fresh.inbox.nextTurn.push(message)
+    return { sessionId: replacement }
+  }
+  h.rt.botOf('b1').failures = { [original]: { code: 'CONTEXT_WINDOW_EXCEEDED' } }
+  const switched = await h.rt.channelCall('new-part', { botId: 'b1', sessionId: original })
+  assert.deepEqual(switched, { ok: true, value: { sessionId: replacement } })
+  assert.equal(h.rt.chatOf('b1'), replacement)
+  assert.deepEqual(created, [replacement])
+  h.agents.get(replacement).status = 'running'
+  h.emitSessionEvent(replacement, { type: 'turn/start', seq: 2, time: Date.now(), data: { turn: 1 } })
+
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Attachment sender', scopes: ['message'], targetScope: 'all_public',
+  })
+  const request = (path, body, headers) => fetch(`${view.baseUrl}/v1/${path}`, {
+    method: 'POST', body, headers: { Authorization: `Bearer ${token}`, ...headers },
+  })
+  const stage = async (name, data) => {
+    const response = await request('uploads', data, { 'Content-Type': 'application/octet-stream', 'X-Filename': name })
+    assert.equal(response.status, 201)
+    return (await response.json()).uploadId
+  }
+  const document = Buffer.from('Synthetic document')
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+RKjUAAAAASUVORK5CYII=', 'base64')
+  const supplemental = Buffer.from('Second document')
+  const ids = [await stage('note.txt', document), await stage('image.png', png), await stage('appendix.txt', supplemental)]
+  const send = () => request('bots/b1/messages', JSON.stringify({ text: 'Read these files', mode: 'chat', attachments: [...ids, ids[0]] }), { 'Content-Type': 'application/json' })
+  const sent = await send()
+  assert.equal(sent.status, 202)
+  const run = await sent.json()
+  assert.equal(run.status, 'queued')
+  assert.equal(run.sessionId, replacement)
+  assert.equal(h.rt.chatOf('b1'), replacement)
+  assert.deepEqual(created, [replacement])
+  const prompt = h.prompted.at(-1)
+  assert.equal(prompt.sessionId, replacement)
+  assert.equal(prompt.mode, 'queue')
+  assert.deepEqual(prompt.content.map(block => block.type), ['text', 'file', 'image', 'file'])
+  const [, first, image, last] = prompt.content
+  assert.deepEqual(image, { type: 'image', mediaType: 'image/png', data: png.toString('base64') })
+  assert.deepEqual([...h.uploads.entries()], [
+    [first.receiptId, { sessionId: replacement, name: 'note.txt', bytes: document }],
+    [last.receiptId, { sessionId: replacement, name: 'appendix.txt', bytes: supplemental }],
+  ])
+
+  const get = h.ctx.get
+  h.ctx.get = name => name === 'fileUploads' ? undefined : get(name)
+  const unavailable = await send()
+  assert.equal(unavailable.status, 403)
+  const { error } = await unavailable.json()
+  assert.equal(error.code, 'bot/refused')
+  assert.match(error.message, /File uploads are not available on this host/)
+  assert.equal(h.prompted.length, 1)
+})
+
+test('attachment dispatch respects cancellation or a part change while an upload is pending', async t => {
+  for (const scenario of ['private cancel', 'group cancel', 'part change']) {
+    await t.test(scenario, async t => {
+      const entered = Promise.withResolvers()
+      const complete = Promise.withResolvers()
+      const h = createHarness(undefined, { onUpload: async () => { entered.resolve(); await complete.promise } })
+      t.after(h.stop)
+      const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+      const { token } = await h.rt.apiEndpoint('api-token-create', {
+        name: 'Attachment sender', scopes: ['read', 'message'], targetScope: 'all_public',
+      })
+      const auth = { Authorization: `Bearer ${token}` }
+      const staged = await fetch(`${view.baseUrl}/v1/uploads`, {
+        method: 'POST', headers: { ...auth, 'X-Filename': 'notes.txt' }, body: 'Meeting notes',
+      })
+      assert.equal(staged.status, 201)
+      const { uploadId } = await staged.json()
+      const target = scenario === 'group cancel' ? 'groups/r1' : 'bots/b1'
+      const sending = fetch(`${view.baseUrl}/v1/${target}/messages`, {
+        method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'Review these notes', attachments: [uploadId] }),
+      })
+      try {
+        await Promise.race([entered.promise, sending.then(() => assert.fail('The send ended before staging'))])
+        if (scenario === 'part change') {
+          h.rt.botOf('b1').sessionId = 'new-chat-part'
+          assert.equal(h.rt.chatOf('b1'), 'new-chat-part')
+        } else {
+          const { runs } = await (await fetch(`${view.baseUrl}/v1/runs?status=queued`, { headers: auth })).json()
+          assert.equal(runs.length, 1)
+          const cancel = await fetch(`${view.baseUrl}/v1/runs/${runs[0].runId}/cancel`, { method: 'POST', headers: auth })
+          assert.equal(cancel.status, 200)
+          assert.equal((await cancel.json()).status, 'stopped')
+        }
+      } finally {
+        complete.resolve()
+      }
+      const result = await sending
+      const body = await result.json()
+      if (scenario === 'part change') {
+        assert.equal(result.status, 409)
+        assert.equal(body.error.code, 'api/attachment-target-changed')
+      } else {
+        assert.equal(result.status, 200)
+        assert.equal(body.status, 'stopped')
+      }
+      assert.deepEqual(h.prompted, [])
+    })
+  }
+})
+
+test('a group launch deferred after staging reuses the receipt for the same session', async t => {
+  let busy = false
+  const prompted = Promise.withResolvers()
+  const h = createHarness(undefined, {
+    onUpload: () => { busy = true },
+    onPrompt: () => { prompted.resolve() },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  h.rt.roomActive = id => id === 'r1' && busy
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Attachment sender', scopes: ['message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}` }
+  const upload = await fetch(`${view.baseUrl}/v1/uploads`, {
+    method: 'POST', headers: { ...headers, 'X-Filename': 'notes.txt' }, body: 'Meeting notes',
+  })
+  assert.equal(upload.status, 201)
+  const { uploadId } = await upload.json()
+  const send = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Review the notes', attachments: [uploadId] }),
+  })
+  assert.equal(send.status, 202)
+  assert.equal((await send.json()).status, 'queued')
+  assert.equal(h.uploads.size, 1)
+  assert.deepEqual(h.prompted, [])
+  busy = false
+  await Promise.race([prompted.promise, delay(2000).then(() => assert.fail('The queued prompt was not sent'))])
+  assert.equal(h.prompted.length, 1)
+  assert.equal(h.uploads.size, 1)
+  assert.deepEqual(h.prompted[0].content[1], { type: 'file', receiptId: h.uploads.keys().next().value })
+})
+
+test('API file staging rechecks token authorization before dispatch', async (t) => {
+  const started = Promise.withResolvers()
+  const complete = Promise.withResolvers()
+  const h = createHarness(undefined, { onUpload: async () => { started.resolve(); await complete.promise } })
+  t.after(h.stop)
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token, meta } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Attachment sender', scopes: ['message'], targetScope: 'all_public',
+  })
+  const { token: foreign } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Another sender', scopes: ['message'], targetScope: 'all_public',
+  })
+  const staged = await fetch(`${view.baseUrl}/v1/uploads`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'X-Filename': 'note.txt' }, body: 'Synthetic document',
+  })
+  assert.equal(staged.status, 201)
+  const { uploadId } = await staged.json()
+  const send = sender => fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    method: 'POST', headers: { Authorization: `Bearer ${sender}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'chat', attachments: [uploadId] }),
+  })
+  const denied = await send(foreign)
+  assert.equal(denied.status, 400)
+  assert.equal((await denied.json()).error.code, 'api/invalid-attachment')
+  assert.equal(h.uploads.size, 0)
+
+  const sending = send(token)
+  const entered = await Promise.race([started.promise.then(() => true), sending.then(() => false)])
+  assert.equal(entered, true, 'the receiving Session must stage the attachment before prompting')
+  try {
+    await h.rt.apiEndpoint('api-token-revoke', { keyId: meta.keyId })
+  } finally {
+    complete.resolve()
+  }
+  const response = await sending
+  assert.equal(response.status, 401)
+  assert.equal((await response.json()).error.code, 'api/unauthorized')
+  assert.equal(h.prompted.length, 0)
 })
 
 test('waiting_human loop: approval scope enforcement, question response, and secret refusal', async (t) => {
@@ -1094,13 +1325,24 @@ test('group chat multi-member batch settlement collects ordered replies', async 
     scopes: ['read', 'message'],
     targetScope: 'all_public',
   })
+  const groupFile = 'Synthetic group document'
+  const upload = await fetch(`${view.baseUrl}/v1/uploads`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'X-Filename': 'group.txt' }, body: groupFile,
+  })
+  assert.equal(upload.status, 201)
+  const { uploadId } = await upload.json()
 
   const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text: 'Analyze Q3', mentions: ['b2'], wait: 5 }),
+    body: JSON.stringify({ text: 'Analyze Q3', mentions: ['b2'], attachments: [uploadId], wait: 5 }),
   })
   assert.equal(res.status, 200)
+  const prompt = h.prompted.at(-1)
+  const attachment = prompt.content.find(block => block.type === 'file')
+  assert.deepEqual(h.uploads.get(attachment.receiptId), {
+    sessionId: prompt.sessionId, name: 'group.txt', bytes: Buffer.from(groupFile),
+  })
   const run = await res.json()
   assert.equal(run.status, 'completed')
   assert.equal(run.output.messages.length, 2)
@@ -1209,4 +1451,182 @@ test('run cancel, deliverables file download authorization, and global SSE strea
   const firstChunk = new TextDecoder().decode((await reader.read()).value)
   assert.ok(firstChunk.includes('event: hello'))
   controller.abort()
+})
+
+async function queuedGroupRun(t) {
+  const staging = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const firstSendFinished = Promise.withResolvers()
+  const firstAdmitted = Promise.withResolvers()
+  const replies = new Map()
+  const h = createHarness(undefined, {
+    onPrompt({ sessionId, text, rt, emitSessionEvent, nextSeq }) {
+      replies.set(text, (reply) => {
+        const room = rt.roomOf(sessionId)
+        room.log.push({ seq: ++room.seq, botId: 'b1', who: 'Chief', text: reply, time: Date.now() })
+        emitSessionEvent(sessionId, {
+          type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } },
+        })
+        rt.publishFeed('room', { roomId: room.id })
+      })
+      if (text === 'First request') firstAdmitted.resolve()
+    },
+  })
+  t.after(async () => {
+    resume.resolve()
+    await h.stop()
+  })
+  await h.rt.load()
+  let busy = true
+  h.rt.roomActive = roomId => roomId === 'r1' && busy
+  const ensureCapabilities = h.rt.ensureCapabilities
+  h.rt.ensureCapabilities = async (sessionId) => {
+    h.rt.ensureCapabilities = ensureCapabilities
+    staging.resolve()
+    await resume.promise
+    return ensureCapabilities(sessionId)
+  }
+  const sendUser = h.rt.sendUser
+  h.rt.sendUser = async (args) => {
+    if (args.content[0]?.text !== 'First request') return sendUser(args)
+    try {
+      return await sendUser(args)
+    } finally {
+      firstSendFinished.resolve()
+    }
+  }
+  const { baseUrl } = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Group caller', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const send = text => fetch(`${baseUrl}/v1/groups/r1/messages`, { method: 'POST', headers, body: JSON.stringify({ text }) })
+  const getRun = runId => fetch(`${baseUrl}/v1/runs/${runId}`, { headers }).then(response => response.json())
+  const cancel = runId => fetch(`${baseUrl}/v1/runs/${runId}/cancel`, { method: 'POST', headers })
+  const response = await send('First request')
+  assert.equal(response.status, 202)
+  const first = await response.json()
+  assert.equal(first.status, 'queued')
+  busy = false
+  await staging.promise
+  return {
+    h, first, send, getRun, cancel, replies, resume: resume.resolve,
+    setBusy: value => { busy = value },
+    firstSendFinished: firstSendFinished.promise, firstAdmitted: firstAdmitted.promise,
+  }
+}
+
+test('cancelling a group run before its prompt leaves other group work intact', { timeout: 10_000 }, async (t) => {
+  const { h, first, send, getRun, cancel, replies, resume, firstSendFinished } = await queuedGroupRun(t)
+  let roomStops = 0
+  h.rt.stopRoomWork = () => { roomStops += 1 }
+  const second = await send('Second request').then(response => response.json())
+  assert.equal(second.status, 'running')
+  const response = await cancel(first.runId)
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).status, 'stopped')
+  resume()
+  await firstSendFinished
+  assert.deepEqual([...replies.keys()], ['Second request'])
+  assert.equal(roomStops, 0)
+  replies.get('Second request')('Second reply')
+  assert.equal((await getRun(second.runId)).status, 'completed')
+})
+
+for (const late of [false, true]) {
+  test(`cancelling a group run withdraws ${late ? 'a late' : 'an already queued'} prompt without touching other work`, { timeout: 10_000 }, async (t) => {
+    const { h, first, cancel, resume, firstSendFinished, setBusy } = await queuedGroupRun(t)
+    const submitting = Promise.withResolvers()
+    const enqueue = Promise.withResolvers()
+    t.after(enqueue.resolve)
+    let roomStops = 0
+    h.rt.stopRoomWork = () => { roomStops += 1 }
+    const other = { id: 'other', source: { kind: 'user', rpcId: 'im:other' } }
+    const nextTurn = [other]
+    h.ctx.sessionController.prompt = async ({ requestId, sessionId, content }) => {
+      h.ensureSession(sessionId)
+      const agent = h.agents.get(sessionId)
+      agent.inbox = {
+        nextTurn,
+        nextStep: [],
+        remove(id) {
+          const index = nextTurn.findIndex(item => item.id === id)
+          if (index < 0) return false
+          nextTurn.splice(index, 1)
+          return true
+        },
+      }
+      if (late) {
+        submitting.resolve()
+        await enqueue.promise
+      }
+      const message = { id: 'ours', content, source: { kind: 'user', rpcId: requestId } }
+      nextTurn.push(message)
+      h.ctx.emit('agent/inbox/inserted', { agent, message })
+    }
+    resume()
+    await (late ? submitting.promise : firstSendFinished)
+    setBusy(true)
+    const response = await cancel(first.runId)
+    assert.equal(response.status, 200)
+    assert.equal((await response.json()).status, 'stopped')
+    enqueue.resolve()
+    await firstSendFinished
+    assert.equal(roomStops, 0)
+    assert.deepEqual(nextTurn, [other])
+  })
+}
+
+test('a group run rechecks a busy room after asynchronous preparation and preserves the IM origin', { timeout: 10_000 }, async (t) => {
+  const { h, first, getRun, replies, resume, firstSendFinished, firstAdmitted, setBusy } = await queuedGroupRun(t)
+  let originClears = 0
+  h.rt.clearImOrigin = () => { originClears += 1 }
+  setBusy(true)
+  resume()
+  await firstSendFinished
+  assert.equal((await getRun(first.runId)).status, 'queued')
+  assert.equal(replies.has('First request'), false)
+  assert.equal(originClears, 0)
+  setBusy(false)
+  h.rt.publishFeed('room', { roomId: 'r1' })
+  await firstAdmitted
+  replies.get('First request')('First reply')
+  assert.equal((await getRun(first.runId)).output.text, 'Chief: First reply')
+})
+
+test('a group run only tracks replies after its own message has arrived', { timeout: 10_000 }, async (t) => {
+  const { h, first, send, getRun, replies, resume, firstSendFinished } = await queuedGroupRun(t)
+  const offered = Promise.withResolvers()
+  const admit = Promise.withResolvers()
+  const secondAdmitted = Promise.withResolvers()
+  t.after(admit.resolve)
+  const prompt = h.ctx.sessionController.prompt
+  h.ctx.sessionController.prompt = async (args, signal) => {
+    if (args.content[0]?.text === 'First request') {
+      offered.resolve()
+      await admit.promise
+    }
+    const result = await prompt(args, signal)
+    if (args.content[0]?.text === 'Second request') secondAdmitted.resolve()
+    return result
+  }
+  resume()
+  await offered.promise
+  const second = await send('Second request').then(response => response.json())
+  assert.equal(second.status, 'queued')
+  await prompt({ sessionId: 'r1', requestId: 'unrelated-owner', content: [{ type: 'text', text: 'Other request' }] })
+  replies.get('Other request')('Other reply')
+  const beforeAdmission = await getRun(first.runId)
+  assert.equal(beforeAdmission.status, 'queued')
+  assert.equal(beforeAdmission.output.text, '')
+  assert.equal((await getRun(second.runId)).output.text, '')
+  admit.resolve()
+  await firstSendFinished
+  replies.get('First request')('First reply')
+  const afterAdmission = await getRun(first.runId)
+  assert.equal(afterAdmission.status, 'completed')
+  assert.equal(afterAdmission.output.text, 'Chief: First reply')
+  await secondAdmitted.promise
+  replies.get('Second request')('Second reply')
+  assert.equal((await getRun(second.runId)).output.text, 'Chief: Second reply')
 })

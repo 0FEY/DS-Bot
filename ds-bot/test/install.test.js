@@ -245,6 +245,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: engine-settings passive session cache',
     'on session/event',
     'effect ds-bot: im',
+    'on agent/inbox/inserted',
     'effect ds-bot: external API gateway',
     'effect ds-bot: phone link',
     'on agent/inbox/discarded',

@@ -1328,8 +1328,8 @@ export function install(rt) {
           staged.set(id, { mediaType, data, byteLength, ...(name ? { name } : {}), at: now })
           return ok({ id })
         }
-        // A file for the next `send`: held here until `sendUser` resolves the receiving
-        // Session (after any foreground rollover) and uploads it through DSH's fileUploads.
+        // Hold a file for the next `send` until `sendUser` resolves the receiving
+        // Session and stages it through DSH's fileUploads.
         case 'stage-file': {
           if (typeof ctx.get?.('fileUploads')?.uploadStream !== 'function') {
             return fail('File uploads are not available on this host', 'bot/refused')
@@ -1788,36 +1788,50 @@ export function install(rt) {
     return undefined
   }
 
-  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, mode = 'queue', ownerComposer = false }) {
+  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, mode = 'queue', ownerComposer = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
     const callerSupplied = providedRequestId !== undefined
     const requestId = providedRequestId ?? randomUUID()
-    const past = rt.pastOwners.get(ref)
-    const room = rt.roomOf(ref)
-    const sessionId = ownThreadTarget(ref, past)
-      ?? (room !== undefined ? rt.sessionOfRoom(room)
-        : past !== undefined ? rt.sessionOfRoom(rt.roomOf(past.roomId)) : ref)
+    const beforeGroupPrompt = rt.prepareApiGroupPrompt?.(requestId)
+    const resolveTarget = () => {
+      const past = rt.pastOwners.get(ref)
+      const room = rt.roomOf(ref) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
+      return ownThreadTarget(ref, past) ?? (room !== undefined ? rt.sessionOfRoom(room) : ref)
+    }
+    const sessionId = resolveTarget()
     const admittedBefore = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
     if (admittedBefore?.admitted === true) {
       return { sessionId: admittedBefore.sessionId, alreadyAdmitted: true, durable: admittedBefore.durable === true }
     }
     let blocks = content
-    if (Array.isArray(files) && files.length > 0) {
+    const hasFiles = Array.isArray(files) && files.length > 0
+    if (hasFiles) {
       const uploads = ctx.get?.('fileUploads')
       if (typeof uploads?.uploadStream !== 'function') {
         throw Object.assign(new Error('File uploads are not available on this host'), { code: 'bot/refused' })
       }
-      const uploaded = []
+      blocks = Array.isArray(content) ? [...content] : []
       for (const file of files) {
-        const bytes = file.bytes
+        if (checkFileDispatch !== undefined) await checkFileDispatch()
+        const cached = fileReceipts?.get(file.id)
+        if (cached?.sessionId === sessionId) {
+          blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: cached.receiptId })
+          continue
+        }
+        const timeout = AbortSignal.timeout(30_000)
+        const signal = dispatchSignal ? AbortSignal.any([dispatchSignal, timeout]) : timeout
+        const bytes = file.load !== undefined ? await file.load(signal) : file.bytes
+        if (checkFileDispatch !== undefined) await checkFileDispatch()
+        signal.throwIfAborted()
         const receipt = await uploads.uploadStream({
           sessionId,
-          name: file.name,
+          name: sanitizeFileName(file.name) || 'upload.bin',
           data: (async function* () { yield bytes })(),
-          signal: AbortSignal.timeout(30_000),
+          signal,
         })
-        uploaded.push({ type: 'file', receiptId: receipt.receiptId })
+        if (checkFileDispatch !== undefined) await checkFileDispatch()
+        fileReceipts?.set(file.id, { sessionId, receiptId: receipt.receiptId })
+        blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: receipt.receiptId })
       }
-      blocks = [...(Array.isArray(content) ? content : []), ...uploaded]
     }
     await rt.ensureCapabilities(sessionId)
     // Never inject user `mode: 'steer'` into a running hidden peer delegation turn:
@@ -1837,13 +1851,22 @@ export function install(rt) {
     let accepted = false
     try {
       const sendPrompt = async (modeToUse) => {
+        if (checkFileDispatch !== undefined) await checkFileDispatch()
+        if (checkFileDispatch !== undefined && hasFiles && sessionId !== resolveTarget()) {
+          throw Object.assign(new Error('The destination chat changed while staging attachments. Retry with a new Idempotency-Key.'), {
+            status: 409, code: 'api/attachment-target-changed',
+          })
+        }
         try {
+          if (beforeGroupPrompt?.(sessionId) === false) return false
+          beforePrompt?.()
           await ctx.sessionController.prompt({
             requestId,
             sessionId,
             mode: modeToUse,
             content: blocks,
           }, AbortSignal.timeout(30_000))
+          return true
         } catch (error) {
           if (rt.isCorruptSessionError?.(error)) {
             throw await rt.decorateCorruptSessionError(sessionId, error)
@@ -1852,10 +1875,10 @@ export function install(rt) {
         }
       }
       try {
-        await sendPrompt(promptMode)
+        if (!await sendPrompt(promptMode)) return { sessionId, deferred: true }
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        await sendPrompt('queue')
+        if (!await sendPrompt('queue')) return { sessionId, deferred: true }
       }
       rt.clearCorruptSession?.(sessionId)
       accepted = true
